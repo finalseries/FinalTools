@@ -228,6 +228,7 @@ pub(crate) mod tests {
             panel: m.panel,
             background: m.background,
             icon: None,
+            page: Default::default(),
             package: crate::index::PackageFile { url: format!("{}/download/t/f.zip", crate::RELEASES), size: 1, sha256: "ab".repeat(32) },
         };
         let text = crate::index::encode(&crate::index::File { v: 1, generated: 0, plugins: vec![f] });

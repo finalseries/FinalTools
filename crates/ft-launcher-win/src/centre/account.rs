@@ -6,14 +6,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ft_actions_win::{Outcome, System as _};
+use ft_actions_win::Outcome;
 use ft_ui::centre::Person;
 use ft_ui::picture::Picture;
 
 use super::kit::{self, Event, Id, Item};
-use super::Waker;
+use super::{open_address, Waker};
 use crate::account::{self, Cancel, Kept, Site, Standing, Store, Why};
-use crate::util::{log, Apartment};
+use crate::util::log;
 
 pub const ID_SIGN_IN: Id = 170;
 pub const ID_CANCEL: Id = 171;
@@ -311,26 +311,13 @@ fn forget(store: &Store) -> Option<&'static str> {
 fn browse(turn: u32, address: String) {
     let Some(n) = with(Account::tries_the_browser) else { return };
     let started = aside(turn, move |tell| {
-        let _com = Apartment::enter();
-        if !matches!(open(&address), Outcome::Done) {
+        if !matches!(open_address("account", &address), Outcome::Done) {
             tell(News::NoBrowser(n));
         }
     });
     if !started {
         with(|a| a.said = Some(text::NO_BROWSER));
     }
-}
-
-#[cfg(not(feature = "desktop-tests"))]
-fn open(address: &str) -> Outcome {
-    ft_actions_win::Shell.open_address(address)
-}
-
-/// A test build opens no browser: the address is in its log for the test to read.
-#[cfg(feature = "desktop-tests")]
-fn open(address: &str) -> Outcome {
-    log(&format!("account: would open {address}"));
-    ft_actions_win::Recorder::default().open_address(address)
 }
 
 pub fn person(selected: bool) -> Person {

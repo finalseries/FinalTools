@@ -90,7 +90,11 @@ pub fn warn(text: &str) -> Item {
 }
 
 pub fn switch(id: Id, label: &str, on: bool) -> Item {
-    Item::Switch { id, label: label.to_string(), on }
+    switch_if(id, label, on, true)
+}
+
+pub fn switch_if(id: Id, label: &str, on: bool, enabled: bool) -> Item {
+    Item::Switch { id, label: label.to_string(), on, enabled }
 }
 
 pub fn choice(id: Id, label: &str, options: &[&str], selected: Option<usize>) -> Item {
@@ -102,7 +106,12 @@ pub fn button(id: Id, label: &str) -> Button {
 }
 
 pub fn button_if(id: Id, label: &str, enabled: bool) -> Button {
-    Button { id, label: label.to_string(), enabled }
+    Button { enabled, ..Button::new(id, label) }
+}
+
+/// The button a page, or an open row, is there for.
+pub fn strong_if(id: Id, label: &str, enabled: bool) -> Button {
+    Button { strong: true, ..button_if(id, label, enabled) }
 }
 
 pub fn buttons(all: impl IntoIterator<Item = Button>) -> Item {

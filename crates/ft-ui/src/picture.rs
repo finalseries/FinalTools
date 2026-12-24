@@ -1,8 +1,9 @@
 //! Pictures from pixels the host already holds (an entry's icon, the brand logo), and from encoded bytes a plug-in
 //! sent or a dropped file holds (08-plugins).
 
+use std::cell::RefCell;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use gpui::RenderImage;
 use image::{DynamicImage, Frame, ImageFormat, ImageReader, Limits, RgbaImage};
@@ -18,6 +19,21 @@ const DECODE_BYTES: u64 = 512 * 1024 * 1024;
 /// pictures get these tighter bounds; a dropped photograph keeps the wider ones above.
 pub const SENT_SIDE: u32 = 4_096;
 pub const SENT_BYTES: u64 = 64 * 1024 * 1024;
+/// The most pixels a screenshot of the store keeps on either side.
+pub const SHOT_SIDE: u32 = 1_920;
+/// How many pictures are kept at the size they were last drawn at ([`Picture::drawn_at`]).
+const MAX_DRAWN: usize = 64;
+
+thread_local! {
+    static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A picture made smaller, by the picture it was made of and the width it was made for.
+struct Drawn {
+    of: Weak<RenderImage>,
+    width: u32,
+    made: Picture,
+}
 
 /// The five kinds a plug-in may send, named here: GPUI switches on more of the decoder's formats (TIFF and others),
 /// which a plug-in's bytes must not reach.
@@ -69,13 +85,19 @@ impl Picture {
     /// file holds it. The first frame of an animation. Scaled down to [`MAX_SIDE`] when larger. `None` for bytes
     /// that are no picture of those kinds, or one the decoder's limits refuse.
     pub fn from_encoded(bytes: &[u8]) -> Option<Picture> {
-        Picture::decode(bytes, DECODE_SIDE, DECODE_BYTES)
+        Picture::decode(bytes, DECODE_SIDE, DECODE_BYTES, MAX_SIDE)
     }
 
     /// From an encoded image a plug-in sent, or an installed plug-in's icon: as [`Picture::from_encoded`], within
     /// [`SENT_SIDE`] and [`SENT_BYTES`].
     pub fn from_sent(bytes: &[u8]) -> Option<Picture> {
-        Picture::decode(bytes, SENT_SIDE, SENT_BYTES)
+        Picture::decode(bytes, SENT_SIDE, SENT_BYTES, MAX_SIDE)
+    }
+
+    /// A screenshot of the store, which is also looked at nearly as large as the window: as [`Picture::from_sent`], kept
+    /// at up to [`SHOT_SIDE`].
+    pub fn from_shot(bytes: &[u8]) -> Option<Picture> {
+        Picture::decode(bytes, SENT_SIDE, SENT_BYTES, SHOT_SIDE)
     }
 
     /// The width and height an encoded image's header says, read without decoding it: what decoding it would hold is
@@ -84,7 +106,7 @@ impl Picture {
         reader(bytes)?.into_dimensions().ok()
     }
 
-    fn decode(bytes: &[u8], side: u32, alloc: u64) -> Option<Picture> {
+    fn decode(bytes: &[u8], side: u32, alloc: u64, keep: u32) -> Option<Picture> {
         let mut reader = reader(bytes)?;
         let mut limits = Limits::default();
         limits.max_image_width = Some(side);
@@ -92,7 +114,7 @@ impl Picture {
         limits.max_alloc = Some(alloc);
         reader.limits(limits);
         let decoded = reader.decode().ok()?;
-        let fitted = if decoded.width() > MAX_SIDE || decoded.height() > MAX_SIDE { decoded.thumbnail(MAX_SIDE, MAX_SIDE) } else { decoded };
+        let fitted = if decoded.width() > keep || decoded.height() > keep { decoded.thumbnail(keep, keep) } else { decoded };
         let rgba = match fitted {
             DynamicImage::ImageRgba8(b) => b,
             other => other.into_rgba8(),
@@ -108,6 +130,43 @@ impl Picture {
         Some(Picture(Arc::new(RenderImage::new(vec![Frame::new(buffer)]))))
     }
 
+    /// The picture for a box `width` physical pixels wide: a much larger one is made smaller once, every pixel of it
+    /// counted, since the graphics card looks at four of them for each it draws and an icon would come out jagged. Main
+    /// thread only, as all drawing is.
+    pub(crate) fn drawn_at(&self, width: u32) -> Picture {
+        let (w, h) = self.size();
+        if width == 0 || w < width * 3 / 2 {
+            return self.clone();
+        }
+        DRAWN.with(|drawn| {
+            let mut drawn = drawn.borrow_mut();
+            drawn.retain(|d| d.of.strong_count() > 0);
+            if let Some(d) = drawn.iter().find(|d| d.width == width && std::ptr::eq(d.of.as_ptr(), Arc::as_ptr(&self.0))) {
+                return d.made.clone();
+            }
+            let Some(made) = self.shrunk(width, (h * width).div_ceil(w).max(1)) else { return self.clone() };
+            if drawn.len() >= MAX_DRAWN {
+                drawn.remove(0);
+            }
+            drawn.push(Drawn { of: Arc::downgrade(&self.0), width, made: made.clone() });
+            made
+        })
+    }
+
+    fn shrunk(&self, width: u32, height: u32) -> Option<Picture> {
+        let (w, h) = self.size();
+        // What lies under no paint has a colour too, which must not run into its neighbours.
+        let mut buffer = RgbaImage::from_raw(w, h, self.0.as_bytes(0)?.to_vec())?;
+        for p in (*buffer).as_chunks_mut::<4>().0 {
+            let a = u32::from(p[3]);
+            for c in &mut p[..3] {
+                *c = ((u32::from(*c) * a + 127) / 255) as u8;
+            }
+        }
+        let made = image::imageops::resize(&buffer, width, height, image::imageops::FilterType::Triangle);
+        Picture::from_premultiplied_bgra(width, height, &made)
+    }
+
     /// The picture's size in pixels.
     pub fn size(&self) -> (u32, u32) {
         let s = self.0.size(0);
@@ -118,6 +177,21 @@ impl Picture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_is_made_smaller_once_for_the_box_it_is_drawn_in() {
+        // Black and white pixels by turns, half of them see-through: all of them count.
+        let pixels: Vec<u8> = (0..64 * 64u32).flat_map(|i| if (i + i / 64) % 2 == 0 { [255, 255, 255, 255] } else { [0, 0, 0, 0] }).collect();
+        let large = Picture::from_premultiplied_bgra(64, 64, &pixels).unwrap();
+        assert_eq!(large.drawn_at(60), large, "about as large as its box");
+        let small = large.drawn_at(8);
+        assert_eq!(small.size(), (8, 8));
+        assert_eq!(large.drawn_at(8), small, "kept");
+        assert_ne!(large.drawn_at(16), small);
+        let middle = &small.0.as_bytes(0).unwrap()[(3 * 8 + 3) * 4..][..4];
+        assert!(middle[..3].iter().all(|c| *c > 250), "the see-through ones darken nothing: {middle:?}");
+        assert!((110..146).contains(&middle[3]), "{middle:?}");
+    }
 
     #[test]
     fn wrong_sizes_are_refused() {

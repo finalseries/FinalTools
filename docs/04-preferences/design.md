@@ -1252,6 +1252,9 @@ it looks like and where it comes from:
 - **The search** (`PageId::found`) goes by the pages' titles and the names of what is set on them, with 01's matcher, so
   the pinyin and its initials find them too. The column keeps the pages found and says which setting it was. Enter opens
   the first, the arrows walk the column.
+- **One scale** (2026-12-24, the owner: the type was too large to look careful). The top row is 48 units high in every window, its box
+  18 units; titles 17, names 14, texts 13, notes and labels 12; rows of the column 30. The window opens at 980 × 640 and
+  goes down to 680 × 420.
 - **Cards.** A page is still a plain list of items. `ft_ui::centre::parts` lays them out: a heading or a gap begins a
   block, a setting and the buttons right after it share a line, the texts after those are its notes, a list is a card of
   its own. No page had to be rewritten for it, and a test checks that no item gets lost.
@@ -1297,7 +1300,7 @@ behaves*? Then it is a setting.
 | Side | Group | Pages |
 |---|---|---|
 | 管理中心 | 指令 | 指令, 指令快捷键, 动作与搜索引擎 |
-| 管理中心 | 插件 | 商店, 已安装 |
+| 管理中心 | 插件 | 已安装, 商店 |
 | 设置 | 系统 | 常规, 快速设置, 外观, 快捷键, 免打扰 |
 | 设置 | 功能 | 输入窗, 动作, 剪贴板历史, 截图与贴图 |
 | 设置 | 维护 | 数据, 关于 |
@@ -1307,6 +1310,9 @@ behaves*? Then it is a setting.
   动作.
 - **管理中心 is home.** The logo leads there: from the input window, and from anywhere in the centre. In 设置 a row at the top
   of the column does the same.
+- **The store has the window to itself** (2026-12-24): 商店 and a plug-in's page show no column, the chip names the store, and its box
+  searches the plug-ins (`docs/08-plugins/store.md`, section 6). They lie one and two steps deeper than 已安装, so back leads through them in order.
+  How a page was left comes back with it: `TRAIL` keeps each page's visit, by which its place and search are found again.
 - **The foot of the column** does not scroll: the person, and the gear, lit while the settings are open.
 - **Back goes up, never sideways** (`TRAIL`). 管理中心, 设置, the account are three depths. Going deeper remembers the page
   left; moving on one level or up forgets what is below. So at most three steps back lead out.
