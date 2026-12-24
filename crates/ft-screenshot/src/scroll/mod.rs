@@ -94,8 +94,9 @@ pub struct Scrolling {
     /// Esc comes here and not to the program with the keyboard.
     escape: bool,
     shown: Option<Status>,
-    /// What the bar last had to say, also if there was no memory to show it.
-    told: Option<Status>,
+    /// What was missing when 完成 was last pressed and refused. The bar can
+    /// have failed to show it, and the second press counts all the same.
+    asked: Option<Status>,
     next: u64,
 }
 
@@ -148,7 +149,7 @@ impl Scrolling {
             _border: border,
             escape: false,
             shown: None,
-            told: None,
+            asked: None,
             next: 0,
         };
         unsafe {
@@ -203,8 +204,17 @@ impl Scrolling {
             }
             self.next = crate::now() + REST;
         }
-        if finish && self.progress.settled(self.told.as_ref()) && self.finish(board) {
-            return Ok(true);
+        if finish {
+            let known = [self.shown.as_ref(), self.asked.as_ref()];
+            if self.progress.settled(known) {
+                if self.finish(board) {
+                    return Ok(true);
+                }
+            } else {
+                self.asked = Some(self.progress.status().clone());
+            }
+        } else if self.asked.as_ref() != Some(self.progress.status()) {
+            self.asked = None;
         }
         // The picture is worth more than what the bar says. It tries again.
         let _ = self.show_status();
@@ -247,7 +257,6 @@ impl Scrolling {
 
     fn show_status(&mut self) -> Result<(), Notice> {
         let status = self.progress.status();
-        self.told = Some(status.clone());
         if self.shown.as_ref() != Some(status) {
             let pixels = self.place.paint(&status.text(), self.escape)?;
             show(&self.bar, self.place.rect, &pixels)?;

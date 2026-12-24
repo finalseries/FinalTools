@@ -103,14 +103,14 @@ impl Progress {
     }
 
     /// Whether it can end here. Not if the last view is not in the picture and
-    /// that is news to the user, who saw `shown`. Then it is the status now,
+    /// that is news to the user, who has `known`. Then it is the status now,
     /// and to finish once more is to go without that view.
-    pub fn settled(&mut self, shown: Option<&Status>) -> bool {
+    pub fn settled(&mut self, known: [Option<&Status>; 2]) -> bool {
         if self.lost.is_some() && self.started() {
             self.status = Status::Lost;
         }
         let missing = matches!(self.status, Status::Lost | Status::Full);
-        !missing || shown == Some(&self.status)
+        !missing || known.contains(&Some(&self.status))
     }
 
     /// Hands the picture to `take`, which says whether it worked out. It is

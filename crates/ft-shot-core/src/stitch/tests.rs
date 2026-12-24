@@ -478,6 +478,40 @@ fn a_band_that_rolls_on_a_shaded_ground_is_no_scroll() {
     }
 }
 
+/// A white page and a black one have nothing but a line in common.
+#[test]
+fn a_line_on_a_page_of_another_colour_is_no_overlap() {
+    for by in [60, 120, 180] {
+        let view = |top: usize, ground: u8| {
+            let line = by..by + 16;
+            let mut frame = drawn(240, |_, y| line.contains(&(y + top)).then_some(y + top));
+            for (i, pixel) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if !line.contains(&(i / W + top)) {
+                    *pixel = [ground, ground, ground, 255];
+                }
+            }
+            frame
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0, 255)).unwrap();
+        assert_eq!(stitcher.feed(&view(by, 0)), Ok(Step::Lost), "{by}");
+    }
+}
+
+/// A table whose rows are alike went 24 rows. Something small went 8.
+#[test]
+fn a_table_does_not_follow_what_moves_beside_it() {
+    let view = |top: usize, small: usize| {
+        drawn(240, |strip, y| match strip {
+            0 if (100..112).contains(&(y + small)) => Some(9_000 + y + small),
+            0 => Some(20_000 + top * 1_000 + y),
+            _ => Some((y + top) % 16),
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0, 0)).unwrap();
+    let step = stitcher.feed(&view(24, 8)).unwrap();
+    assert!(matches!(step, Step::Still | Step::Lost), "{step:?}");
+}
+
 /// Only the side bar reaches the lower end.
 #[test]
 fn a_long_side_bar_does_not_hide_that_a_short_page_is_another() {

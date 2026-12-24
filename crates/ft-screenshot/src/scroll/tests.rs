@@ -176,25 +176,27 @@ fn finishing_without_the_last_view_says_so_first() {
     p.frame(&page(560), 10).unwrap();
     let grown = Status::Size(SIDE, SIDE + 60);
     // The bar may be one frame behind with the size. That is no loss.
-    assert!(p.settled(Some(&Status::Start)));
+    assert!(p.settled([Some(&Status::Start), None]));
     p.frame(&page(9_000), 20).unwrap();
     assert_eq!(p.status(), &grown);
-    assert!(!p.settled(Some(&grown)));
+    assert!(!p.settled([Some(&grown), None]));
     assert_eq!(p.status(), &Status::Lost);
-    // The second press means it, and going back is still possible.
+    // The second press means it, also if the bar could not say so. Going back
+    // is still possible.
+    assert!(p.settled([Some(&grown), Some(&Status::Lost)]));
     p.frame(&page(9_000), 30).unwrap();
-    assert!(p.settled(Some(&Status::Lost)));
+    assert!(p.settled([Some(&Status::Lost), None]));
     p.frame(&page(600), 40).unwrap();
     assert_eq!(p.status(), &Status::Size(SIDE, SIDE + 100));
-    assert!(p.settled(Some(&Status::Lost)));
+    assert!(p.settled([Some(&Status::Lost), None]));
     // As if the lock screen came up just then.
     p.missed(50);
-    assert!(!p.settled(Some(&Status::Size(SIDE, SIDE + 100))));
-    assert!(p.settled(Some(&Status::Lost)));
+    assert!(!p.settled([Some(&Status::Size(SIDE, SIDE + 100)), None]));
+    assert!(p.settled([Some(&Status::Lost), None]));
     p.frame(&page(600), 60).unwrap();
     p.fill_up();
-    assert!(!p.settled(Some(&grown)));
-    assert!(p.settled(Some(&Status::Full)));
+    assert!(!p.settled([Some(&grown), None]));
+    assert!(p.settled([Some(&Status::Full), None]));
 }
 
 const SIDE: usize = 240;
