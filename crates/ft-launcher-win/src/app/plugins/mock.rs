@@ -140,7 +140,7 @@ impl Running for Mock {
                 _ => {}
             },
             Event::Changed { id, value } if id == "key" => self.key_chars = value.chars().count(),
-            Event::Changed { .. } | Event::Slid { .. } | Event::Chosen { .. } | Event::TileClicked { .. } | Event::Switched { .. } | Event::Acted { .. } | Event::LinkClicked { .. } => {}
+            Event::Changed { .. } | Event::Slid { .. } | Event::Chosen { .. } | Event::TileClicked { .. } | Event::SpotClicked { .. } | Event::Switched { .. } | Event::Acted { .. } | Event::LinkClicked { .. } => {}
             Event::Submitted { id, value } if id == "name" => self.submitted.push(value),
             Event::Submitted { .. } | Event::Entered { .. } => {}
             Event::Dropped { .. } => {}
@@ -247,9 +247,9 @@ impl Mock {
             .collect();
         let last = self.files.keys().last().copied();
         let preview = if self.sent_picture {
-            Some(node("preview", Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "插件发来的图".into(), large: false }))
+            Some(node("preview", Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "插件发来的图".into(), large: false, spots: vec![] }))
         } else {
-            last.map(|f| node("preview", Kind::Picture { picture: Picture::File { file: f }, caption: self.files[&f].name.clone(), large: false }))
+            last.map(|f| node("preview", Kind::Picture { picture: Picture::File { file: f }, caption: self.files[&f].name.clone(), large: false, spots: vec![] }))
         };
         let progress = if self.files.is_empty() { None } else { Some((self.files.len() as f32 / 4.0).min(1.0)) };
         let mut children = vec![

@@ -15,6 +15,7 @@
 {"id":"a","kind":"progress","value":0.5}
 {"id":"a","kind":"slider","value":1,"min":0,"max":2,"step":1,"shown":true,"unit":"%","enabled":false}
 {"id":"a","kind":"picture","picture":{"source":"sent","picture":1},"caption":"x","large":true}
+{"id":"a","kind":"picture","picture":{"source":"sent","picture":1},"caption":"","spots":[{"id":"s","x":0.25,"y":0.0,"width":0.5,"height":1.0,"round":true}]}
 {"id":"a","kind":"icon","picture":{"source":"sent","picture":1}}
 {"id":"a","kind":"document","text":"# x"}
 {"id":"a","kind":"actions","actions":[{"id":"b","label":"x","shortcut":"ctrl+shift+d","enabled":false,"danger":true}]}
@@ -28,6 +29,7 @@
 {"event":{"kind":"row_button","list":"a","row":"b","button":"c"}}
 {"event":{"kind":"chosen","id":"a","option":"b"}}
 {"event":{"kind":"tile_clicked","id":"a","tile":"b"}}
+{"event":{"kind":"spot_clicked","id":"a","spot":"b"}}
 {"event":{"kind":"switched","id":"a","on":true}}
 {"event":{"kind":"acted","id":"a","action":"b"}}
 {"event":{"kind":"link_clicked","id":"a","link":"https://a.b"}}
