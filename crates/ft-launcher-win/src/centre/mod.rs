@@ -1,6 +1,6 @@
-//! The management centre (04-preferences' settings centre, REQ-401 to REQ-406, grown into one window for every
-//! function): a GPUI window (`ft_ui::centre`), the input window grown larger, with a column of pages. This module is the
-//! window's host: it holds what each page shows, says it to the window as plain items, and turns what the person
+//! The centre (04-preferences' settings centre, REQ-401 to REQ-406, grown into one window for every function): a GPUI
+//! window (`ft_ui::centre`), the input window grown larger, with a column of pages on two sides, 管理中心 and 设置
+//! ([`page`]). This module is the window's host: it holds what each page shows, says it to the window as plain items, and turns what the person
 //! does there into edits. No page holds a value of its own: every edit goes to the app through the hooks it
 //! installed and is answered with the values as they stand after it.
 //!
@@ -11,10 +11,12 @@
 //! A hotkey is recorded from the key messages of the thread's own loop, before they are dispatched; no keyboard hook
 //! is installed. While a field records, the app's own loop runs instead of GPUI's ([`swallowing`]).
 
+mod account;
 pub mod appearance;
 pub mod command_hotkeys;
 pub mod commands;
 pub mod general;
+mod grow;
 pub mod guide;
 pub mod hotkeys;
 mod kit;
@@ -28,22 +30,23 @@ pub mod quiet;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::time::Instant;
 
 use ft_launcher_core::settings::Settings;
 use ft_prefs_core::fields::{self, LauncherField, LimitField, Pending};
 use ft_prefs_core::table::{Binding, Slot};
 use ft_common::matcher::Matcher;
 use ft_common::text::Query;
-use ft_ui::centre::{CentreHandle, CentreHost, NavGroup, NavPage, Scene, SEARCH};
+use ft_ui::centre::{CentreHandle, CentreHost, NavGroup, NavPage, Scene, Travel, SEARCH};
 use ft_ui::picture::Picture;
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
-use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST, RedrawWindow, RDW_INVALIDATE, RDW_UPDATENOW, UpdateWindow};
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::Ime::{ImmAssociateContext, ImmAssociateContextEx, HIMC, IACE_DEFAULT};
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::theme::{Palette, Rgb};
@@ -55,15 +58,14 @@ pub use commands::{CommandsDone, CommandsEdit, CommandsHooks, CommandsNow, UserI
 pub use fields::{Change, Done};
 pub use general::{GeneralDone, GeneralEdit, GeneralHooks, GeneralNow};
 pub use hotkeys::{HotkeysDone, HotkeysEdit, HotkeysHooks, HotkeysNow};
-pub use page::{Current, PageId, Section};
+pub use page::{Current, PageId, Section, Side};
 pub use quiet::{QuietDone, QuietEdit, QuietHooks, QuietNow};
 
 use kit::{Event, Item};
 use launcher::Reason;
 
-/// The window's title, and what the chip in its top row says is open.
+/// The window's title.
 pub const TITLE: &str = "FinalTools";
-const CHIP: &str = "设置";
 /// The window's class: GPUI's own, shared by every window GPUI makes.
 pub const CLASS: &str = "Zed::Window";
 
@@ -78,6 +80,9 @@ const GUIDE_TIMER: usize = 0x4654_4755;
 /// The timer that has the 已安装 page of the plug-ins look again at what runs, on while it shows.
 const RUNNING_TIMER: usize = 0x4654_5055;
 const RUNNING_EVERY_MS: u32 = 2000;
+
+/// The account's threads found something.
+const WM_CENTRE_ACCOUNT: u32 = WM_APP + 32;
 
 /// How the window is reached.
 pub enum Entry {
@@ -100,6 +105,8 @@ pub struct Hooks {
     pub current: fn() -> Option<Current>,
     /// The window went by the way back: the input window comes up in its place.
     pub back: fn(),
+    /// Where the input window would be were it summoned now, on the screen: what the window shrinks to on the way back. `None` when that is not known.
+    pub row: fn() -> Option<RECT>,
 }
 
 /// Where the window opens and how it looks.
@@ -111,13 +118,18 @@ pub struct Look {
     /// The middle of the input window's top edge, which the window grows from; `None` before the input window has a
     /// place.
     pub over: Option<POINT>,
+    /// The input window's rectangle, when it shows now: the window opens on it and grows.
+    pub from: Option<RECT>,
 }
 
 impl Look {
     /// The work area and DPI of the monitor `from` is on.
-    pub fn at(from: HWND, palette: Palette, over: Option<POINT>) -> Option<Look> {
-        let (work, dpi) = monitor_of(from)?;
-        Some(Look { palette, work, dpi, over })
+    pub fn at(input: HWND, palette: Palette, over: Option<POINT>) -> Option<Look> {
+        let (work, dpi) = monitor_of(input)?;
+        let mut rect = RECT::default();
+        // SAFETY: plain queries of our own window into a local.
+        let shows = unsafe { IsWindowVisible(input).as_bool() && GetWindowRect(input, &mut rect).is_ok() };
+        Some(Look { palette, work, dpi, over, from: shows.then_some(rect) })
     }
 }
 
@@ -141,6 +153,10 @@ thread_local! {
     /// positions belong to one visit.
     static PAGE: Cell<PageId> = const { Cell::new(PageId::Launcher) };
     static VISIT: Cell<u32> = const { Cell::new(0) };
+    /// The pages gone from to a deeper one ([`PageId::depth`]), shallowest first: the way back goes up through them.
+    static TRAIL: RefCell<Vec<PageId>> = const { RefCell::new(Vec::new()) };
+    /// The window was opened from the input window, which the way back then leads to.
+    static FROM_INPUT: Cell<bool> = const { Cell::new(false) };
     static TOLD: RefCell<VecDeque<Told>> = const { RefCell::new(VecDeque::new()) };
     /// What the window draws, until something changes.
     static SCENE: RefCell<Option<Rc<Scene>>> = const { RefCell::new(None) };
@@ -193,6 +209,10 @@ thread_local! {
     static BACK: Cell<bool> = const { Cell::new(false) };
     /// The size the person left the window at, in logical units, for the next time it opens in this run.
     static SIZE: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
+    /// The window is growing out of the input window, or shrinking back to it ([`grow`]).
+    static WAY: Cell<Option<grow::Way>> = const { Cell::new(None) };
+    /// The size the window is drawn at while a step of the way gives it a smaller one ([`step`]).
+    static AHEAD: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// The 快捷键 page's hooks, installed once by the app; without them the page is not listed.
     static HOTKEYS: Cell<Option<HotkeysHooks>> = const { Cell::new(None) };
     /// What 快速设置 asks for to have its values looked at again; without it the page is not listed.
@@ -233,6 +253,12 @@ impl CentreHost for Host {
 
     fn event(&self, event: Event) {
         tell(Told::Ui(event));
+    }
+
+    fn travel(&self) -> Option<Travel> {
+        let way = WAY.with(|w| w.get())?;
+        let full = way.full();
+        Some(Travel { width_px: full.right - full.left, height_px: full.bottom - full.top, seen: way.seen(Instant::now()) })
     }
 
     fn logo(&self, side_px: u32) -> Option<Picture> {
@@ -276,6 +302,7 @@ fn ready(handle: CentreHandle) {
     }
     CENTRE.with(|c| *c.borrow_mut() = Some(handle));
     sync_input_method();
+    account::start();
     log("centre: made");
 }
 
@@ -330,8 +357,17 @@ pub(crate) struct Waker(isize);
 impl Waker {
     /// The 指令 page's check has its answer. False when the message could not be posted.
     pub fn checked(&self) -> bool {
+        self.post(WM_CENTRE_CHECKED)
+    }
+
+    /// The account's thread has news.
+    fn account(&self) -> bool {
+        self.post(WM_CENTRE_ACCOUNT)
+    }
+
+    fn post(&self, msg: u32) -> bool {
         // SAFETY: a post by value; it carries no pointer, so a window that is gone loses nothing.
-        self.0 != 0 && unsafe { PostMessageW(Some(HWND(self.0 as *mut _)), WM_CENTRE_CHECKED, WPARAM(0), LPARAM(0)) }.is_ok()
+        self.0 != 0 && unsafe { PostMessageW(Some(HWND(self.0 as *mut _)), msg, WPARAM(0), LPARAM(0)) }.is_ok()
     }
 }
 
@@ -340,6 +376,10 @@ fn waker() -> Waker {
 }
 
 unsafe extern "system" fn centre_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let lp = match AHEAD.with(|a| a.get()) {
+        Some((w, h)) if msg == WM_SIZE => LPARAM(((h as u16 as isize) << 16) | w as u16 as isize),
+        _ => lp,
+    };
     let r = match guarded("centre message", || on_message(msg, wp, lp)).flatten() {
         Some(r) => r,
         // SAFETY: the procedure the window had, called with the message as it came.
@@ -363,6 +403,12 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_CENTRE_CHECKED => {
             commands::rechecked();
             dirty();
+            Some(LRESULT(0))
+        }
+        WM_CENTRE_ACCOUNT => {
+            if account::arrived() {
+                dirty();
+            }
             Some(LRESULT(0))
         }
         WM_CENTRE_MORE => {
@@ -398,11 +444,23 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             cancel_drag();
             None
         }
+        // On the way to or from the input window the window is smaller than its smallest.
+        WM_GETMINMAXINFO if WAY.with(|w| w.get()).is_some() => {
+            // SAFETY: the structure the system handed us for this message.
+            unsafe { (*(lp.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 1, y: 1 } };
+            Some(LRESULT(0))
+        }
         // S3: the window's own move, size or menu loop runs with this window still active, so no deactivation ends
         // a recording; it ends as the loop starts.
         WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => {
+            arrive();
             cancel_recording(if msg == WM_ENTERSIZEMOVE { "move or size loop" } else { "menu loop" });
             dirty();
+            None
+        }
+        // Minimised or maximised on the way: from its own place, which is where it is restored to.
+        WM_SYSCOMMAND => {
+            arrive();
             None
         }
         WM_ACTIVATE => {
@@ -419,7 +477,7 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                     general_changed(&now);
                 }
                 // And the 快捷键 page tries again what the system refused (section 5).
-                if shows(PageId::Hotkeys) {
+                if shown_page().is_some_and(on_hotkeys) {
                     hotkeys_retry();
                 }
                 if shows(PageId::Screenshot) {
@@ -478,15 +536,30 @@ fn drain() {
 fn on_told(told: Told) {
     // What a window that has closed since still had to tell is dropped.
     let Some(page) = shown_page() else { return };
+    if WAY.with(|w| w.get()).is_some_and(|w| w.back) && !matches!(told, Told::Ui(Event::Frame)) {
+        // It is going: a close asked of it is under way, and nothing else is for a window on its way out.
+        return;
+    }
     match told {
+        Told::Ui(Event::Frame) => step(),
         Told::Close | Told::Ui(Event::Close) => {
             BACK.with(|b| b.set(false));
             close_asked();
         }
         Told::Ui(Event::Leave) => {
-            BACK.with(|b| b.set(true));
+            if let Some(up) = TRAIL.with(|t| t.borrow().last().copied()) {
+                return switch_to(up);
+            }
+            BACK.with(|b| b.set(FROM_INPUT.with(|f| f.get())));
             close_asked();
         }
+        Told::Ui(Event::Home) => switch_to(last_of(Side::Manage)),
+        Told::Ui(Event::Settings) => {
+            if page.side() != Some(Side::Settings) {
+                switch_to(last_of(Side::Settings));
+            }
+        }
+        Told::Ui(Event::Account) => switch_to(PageId::Account),
         Told::Ui(Event::Page(key)) => {
             if let Some(id) = pages_shown().into_iter().find(|p| p.key() == key) {
                 switch_to(id);
@@ -510,7 +583,6 @@ fn on_told(told: Told) {
                 switch_to(*id);
             }
         }
-        Told::Ui(Event::Logo) => switch_to(PageId::About),
         Told::Ui(event) => page_event(page, &event),
     }
 }
@@ -560,7 +632,8 @@ fn page_event(page: PageId, event: &Event) {
                 appearance::AppearanceSaid::Pick => appearance_pick(),
             }
         }
-        PageId::Hotkeys => {
+        PageId::Account => account::event(event),
+        PageId::Hotkeys | PageId::CommandHotkeys => {
             let said = hotkeys::said(event);
             // A click anywhere but on a hotkey field, and the keyboard going to a text field, end a recording, as the
             // focus leaving the field did: what is typed next is that field's, not a combination (REQ-414).
@@ -573,6 +646,7 @@ fn page_event(page: PageId, event: &Event) {
                 hotkeys::HotkeysSaid::Arm(slot) => hotkeys_arm(slot),
                 hotkeys::HotkeysSaid::Default(slot) => hotkeys_apply(HotkeysEdit::Default(slot)),
                 hotkeys::HotkeysSaid::TakeBack => hotkeys_take_back(),
+                hotkeys::HotkeysSaid::ToCommands => switch_to(PageId::CommandHotkeys),
                 hotkeys::HotkeysSaid::Command(said) => command_said(said),
             }
         }
@@ -589,7 +663,7 @@ fn page_event(page: PageId, event: &Event) {
         PageId::Commands => {
             let _ = commands::event(event);
         }
-        PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About => {
+        PageId::Clipboard | PageId::Actions | PageId::ActionSettings | PageId::Data | PageId::About => {
             let _ = more::event(event);
         }
         PageId::Screenshot => screenshot::event(event),
@@ -644,17 +718,16 @@ fn launcher_event(event: &Event) {
 fn build_scene() -> Scene {
     let page = PAGE.with(|p| p.get());
     let searched = found();
-    let nav = Section::ALL
-        .into_iter()
-        .filter_map(|section| {
-            let pages: Vec<NavPage> = searched
-                .iter()
-                .filter(|(p, _)| p.section() == section)
-                .map(|(p, note)| NavPage { key: p.key(), glyph: p.glyph(), label: p.title().to_string(), note: (*note).to_string(), selected: *p == page })
-                .collect();
-            (!pages.is_empty()).then(|| NavGroup { name: section.title().to_string(), pages })
-        })
-        .collect();
+    let side = side_shown();
+    let group = |name: &str, holds: &dyn Fn(PageId) -> bool| {
+        let pages: Vec<NavPage> = searched
+            .iter()
+            .filter(|(p, _)| holds(*p))
+            .map(|(p, note)| NavPage { key: p.key(), glyph: p.glyph(), label: p.title().to_string(), note: (*note).to_string(), selected: *p == page })
+            .collect();
+        (!pages.is_empty()).then(|| NavGroup { name: name.to_string(), pages })
+    };
+    let nav = side.sections().filter_map(|s| group(s.title(), &|p| s.pages().contains(&p))).chain(group(side.other().elsewhere(), &|p| p.side() == Some(side.other()))).collect();
     let mut items: Vec<Item> = Vec::new();
     match page {
         PageId::General => {
@@ -672,12 +745,18 @@ fn build_scene() -> Scene {
                 appearance::items(&now, LAST_CUSTOM.with(|l| l.get()).map(Into::into), &mut items);
             }
         }
-        PageId::Hotkeys => {
+        PageId::Account => account::items(&mut items),
+        PageId::Hotkeys | PageId::CommandHotkeys => {
             if let Some(now) = SHOWN_HOTKEYS.with(|s| s.get()) {
                 let rec = RECORDING.with(|r| r.get());
                 let recording = rec.slot.filter(|_| rec.recorder.recording());
                 let said = HOTKEY_SAID.with(|s| s.borrow().clone());
-                hotkeys::items(&now, recording, said.as_ref().map(|(slot, text)| (*slot, text.as_str())), &mut items);
+                let said = said.as_ref().map(|(slot, text)| (*slot, text.as_str()));
+                if page == PageId::Hotkeys {
+                    hotkeys::items(&now, recording, said, &mut items);
+                } else {
+                    hotkeys::command_items(recording, said, &mut items);
+                }
             }
         }
         PageId::Quiet => {
@@ -686,7 +765,7 @@ fn build_scene() -> Scene {
             }
         }
         PageId::Commands => commands::items(&mut items),
-        PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About => more::items(&mut items),
+        PageId::Clipboard | PageId::Actions | PageId::ActionSettings | PageId::Data | PageId::About => more::items(&mut items),
         PageId::Screenshot => screenshot::items(&mut items),
         PageId::Guide => {
             let said = HOTKEY_SAID.with(|s| s.borrow().clone()).filter(|(slot, _)| *slot == Slot::Summon).map(|(_, text)| text);
@@ -694,7 +773,39 @@ fn build_scene() -> Scene {
         }
         PageId::PluginStore | PageId::PluginsInstalled => plugins::items(&mut items),
     }
-    Scene { chip: CHIP.to_string(), nav, page: VISIT.with(|v| v.get()), title: page.title().to_string(), items, focus: FOCUS.with(|f| f.get()) }
+    Scene {
+        chip: side.title().to_string(),
+        search: side.search().to_string(),
+        nav,
+        home: (side == Side::Settings).then(|| Side::Manage.title().to_string()),
+        in_settings: page.side() == Some(Side::Settings),
+        person: account::person(page == PageId::Account),
+        page: VISIT.with(|v| v.get()),
+        title: page.title().to_string(),
+        items,
+        focus: FOCUS.with(|f| f.get()),
+    }
+}
+
+/// The side the column shows: the page's, or under the account the one it was opened from.
+fn side_shown() -> Side {
+    let page = PAGE.with(|p| p.get());
+    page.side().or_else(|| TRAIL.with(|t| t.borrow().last().and_then(|p| p.side()))).unwrap_or(Side::Manage)
+}
+
+/// The first page of `side` the window lists.
+fn first_of(side: Side) -> PageId {
+    side.sections().flat_map(section_pages).next().unwrap_or(PageId::Launcher)
+}
+
+/// The page of `side` the person came from, else its first.
+fn last_of(side: Side) -> PageId {
+    TRAIL.with(|t| t.borrow().iter().copied().find(|p| p.side() == Some(side))).unwrap_or_else(|| first_of(side))
+}
+
+/// The two pages with hotkeys to record, on one recorder.
+fn on_hotkeys(id: PageId) -> bool {
+    matches!(id, PageId::Hotkeys | PageId::CommandHotkeys)
 }
 
 /// The window gives the keyboard to button `id` of the page shown and brings it into view: a confirm row's 取消, as
@@ -708,16 +819,17 @@ pub(super) fn focus_on(id: kit::Id) {
 /// tests install none).
 fn listed(id: PageId) -> bool {
     match id {
-        PageId::Launcher => true,
+        PageId::Launcher | PageId::Account => true,
         PageId::Screenshot => screenshot::installed(),
         PageId::Guide => GUIDE.with(|g| g.get().is_some()),
         PageId::PluginStore | PageId::PluginsInstalled => plugins::installed(),
         PageId::General => GENERAL.with(|g| g.get().is_some()),
         PageId::Appearance => APPEARANCE.with(|a| a.get().is_some()),
         PageId::Hotkeys => HOTKEYS.with(|h| h.get().is_some()),
+        PageId::CommandHotkeys => HOTKEYS.with(|h| h.get().is_some()) && command_hotkeys::hooks().is_some(),
         PageId::Commands => commands::installed(),
         PageId::Quiet => QUIET.with(|q| q.get().is_some()),
-        PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About => more::installed(),
+        PageId::Clipboard | PageId::Actions | PageId::ActionSettings | PageId::Data | PageId::About => more::installed(),
     }
 }
 
@@ -726,31 +838,34 @@ fn section_pages(section: Section) -> Vec<PageId> {
     section.pages().iter().copied().filter(|p| listed(*p)).collect()
 }
 
-/// Every page the window lists, group by group.
+/// Every page the window lists on either side, group by group.
 pub fn pages_shown() -> Vec<PageId> {
     Section::ALL.into_iter().flat_map(section_pages).collect()
 }
 
-/// The pages the column shows now, each with what of it the box's text found: all of them while the box is empty.
+/// The pages the column shows now, in its order, each with what of it the box's text found: those of the side shown while
+/// the box is empty; a search goes through both, this side first.
 fn found() -> Vec<(PageId, &'static str)> {
-    let pages = pages_shown();
+    let side = side_shown();
+    let of = |side: Side| side.sections().flat_map(section_pages);
     let text = SEARCHED.with(|s| s.borrow().trim().to_string());
-    let Some(q) = Query::parse(&text) else { return pages.into_iter().map(|p| (p, "")).collect() };
+    let Some(q) = Query::parse(&text) else { return of(side).map(|p| (p, "")).collect() };
+    let pages = of(side).chain(of(side.other()));
     MATCHER.with(|m| {
         let mut m = m.borrow_mut();
         let m = m.get_or_insert_with(Matcher::new);
-        pages.into_iter().filter_map(|p| p.found(&q, m).map(|note| (p, note))).collect()
+        pages.filter_map(|p| p.found(&q, m).map(|note| (p, note))).collect()
     })
 }
 
-/// The page an entry lands on. `asked` is the page the entry names; with none, the entry means the group 设置:
-/// its first page, or the page shown when the window already shows one of that group. `None`: the page shown
+/// The page an entry lands on. `asked` is the page the entry names; with none, the entry means 设置: its first page, or
+/// the page shown when the window already shows one of that side. `None`: the page shown
 /// stays.
 fn landing(open: Option<PageId>, asked: Option<PageId>) -> Option<PageId> {
-    let first = || section_pages(Section::Settings).first().copied().unwrap_or(PageId::Launcher);
+    let first = || first_of(Side::Settings);
     let wanted = match (asked, open) {
         (Some(id), _) => Some(if listed(id) { id } else { first() }),
-        (None, Some(shown)) if shown.section() == Section::Settings => None,
+        (None, Some(shown)) if shown.side() == Some(Side::Settings) => None,
         (None, _) => Some(first()),
     };
     wanted.filter(|id| Some(*id) != open)
@@ -829,9 +944,13 @@ fn picture_of(hwnd: HWND) -> Option<(RECT, RECT)> {
     Some((picture, frame))
 }
 
-/// Puts the window where [`placed`] says, at the size the person last left it.
-fn place(hwnd: HWND, look: &Look) {
-    let to = placed(look, SIZE.with(|s| s.get()).unwrap_or(ft_ui::centre::DEFAULT_SIZE));
+/// Where the window's picture goes when it opens: where [`placed`] says, at the size the person last left it.
+fn place_of(look: &Look) -> RECT {
+    placed(look, SIZE.with(|s| s.get()).unwrap_or(ft_ui::centre::DEFAULT_SIZE))
+}
+
+/// Puts the window's picture on `to`.
+fn put(hwnd: HWND, to: RECT) {
     // Twice at most: a move onto a monitor with another scale makes the system size the window itself, with another
     // frame, and the second call, now on that monitor, gives it the size asked for.
     for _ in 0..2 {
@@ -843,6 +962,133 @@ fn place(hwnd: HWND, look: &Look) {
         if picture_of(hwnd).is_some_and(|(picture, _)| picture == to) {
             break;
         }
+    }
+}
+
+/// The system's own animation of the window coming up and going, off while the window takes the input window's place or
+/// gives it back: it would fade what is to look like one window.
+fn system_fades(hwnd: HWND, fades: bool) {
+    let off = BOOL::from(!fades);
+    // SAFETY: a documented attribute of our own window, from a local value.
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, std::ptr::from_ref(&off).cast(), std::mem::size_of::<BOOL>() as u32);
+    }
+}
+
+/// A frame of the way is on the screen: the window moves on, or is there.
+fn step() {
+    let (Some(mut way), Some(hwnd)) = (WAY.with(|w| w.get()), hwnd()) else { return };
+    let now = Instant::now();
+    way.begin(now);
+    if way.over(now) {
+        arrive();
+    } else {
+        WAY.with(|w| w.set(Some(way)));
+        // The window's edges move at once, what is drawn in it a frame later: growing, it is drawn as large as it will be
+        // by then, or that frame would show nothing along the edges. What reaches past them is not seen.
+        let soon = way.at(now + grow::AHEAD);
+        AHEAD.with(|a| a.set((!way.back).then_some((soon.right - soon.left, soon.bottom - soon.top))));
+        put(hwnd, way.at(now));
+        AHEAD.with(|a| a.set(None));
+        draw_now(hwnd);
+    }
+}
+
+/// Draws the window at the size it has just been given, in the same refresh of the screen: a frame late, its edges would
+/// show nothing.
+fn draw_now(hwnd: HWND) {
+    // SAFETY: painting our own window now.
+    unsafe {
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+    }
+}
+
+/// Ends the way at once: the window is at its own place, or gone with the input window in its place.
+fn arrive() {
+    let (Some(way), Some(hwnd)) = (WAY.with(|w| w.get()), hwnd()) else { return };
+    if way.back {
+        gone_back();
+    } else {
+        put(hwnd, way.to);
+        WAY.with(|w| w.set(None));
+        // From here on it is a window as any other: minimised and brought back as the system does.
+        system_fades(hwnd, true);
+        dirty();
+        draw_now(hwnd);
+    }
+}
+
+/// The way back to where the input window comes up, when the window may take it: it stands on the monitor the input window
+/// comes up on, neither maximised nor minimised, and the system animates.
+fn way_back() -> Option<grow::Way> {
+    let hwnd = hwnd()?;
+    let row = HOOKS.with(|h| h.get()).and_then(|h| (h.row)())?;
+    let (picture, _) = picture_of(hwnd)?;
+    // SAFETY: plain queries of our own window and of a rectangle.
+    let plain = unsafe { !IsIconic(hwnd).as_bool() && !IsZoomed(hwnd).as_bool() && MonitorFromRect(&row, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    (plain && grow::wanted()).then(|| match WAY.with(|w| w.get()) {
+        Some(way) => way.left(row, Instant::now()),
+        None => grow::Way::back(picture, row),
+    })
+}
+
+/// The window goes and the input window comes up in its place. The input window hands the foreground back later to the
+/// window it takes it from now, which is to be the one that had it before, never this one: so this one gives it up
+/// first. When it can, it stays in sight until the input window lies over it, or the screen would show neither between.
+fn gone_back() {
+    let stays = hwnd().filter(|h| {
+        WAY.with(|w| w.get()).is_some() && gives_front(*h)
+    });
+    if stays.is_none() {
+        hide_now();
+    }
+    if let Some(hooks) = HOOKS.with(|h| h.get()) {
+        (hooks.back)();
+    }
+    if let Some(hwnd) = stays {
+        hide_now();
+        // SAFETY: our own window, hidden, out of the topmost ones again.
+        let _ = unsafe { SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+    }
+}
+
+/// Gives the foreground to the window the system would give it to were this one hidden, the next below, and keeps this
+/// one in sight above it. False when there is none or it does not take it.
+fn gives_front(hwnd: HWND) -> bool {
+    let mut below = hwnd;
+    let next = loop {
+        // SAFETY: a plain query; a window gone meanwhile ends the walk.
+        match unsafe { GetWindow(below, GW_HWNDNEXT) } {
+            Ok(w) if !w.is_invalid() => below = w,
+            _ => return false,
+        }
+        if takes_front(below) {
+            break below;
+        }
+    };
+    // SAFETY: our own window's order, and the foreground this thread holds.
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        let given = SetForegroundWindow(next).as_bool() && GetForegroundWindow() == next;
+        if !given {
+            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        given
+    }
+}
+
+/// Whether the person can see `w` and work in it: shown, not minimised, not on another desktop, and one that takes the
+/// foreground.
+fn takes_front(w: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: plain queries; the attribute is a u32, as its page gives.
+    unsafe {
+        IsWindowVisible(w).as_bool()
+            && !IsIconic(w).as_bool()
+            && IsWindowEnabled(w).as_bool()
+            && GetWindowLongPtrW(w, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 == 0
+            && DwmGetWindowAttribute(w, DWMWA_CLOAKED, std::ptr::from_mut(&mut cloaked).cast(), 4).is_ok()
+            && cloaked == 0
     }
 }
 
@@ -876,21 +1122,37 @@ pub fn open(entry: Entry, page: Option<PageId>, look: Look, hooks: Hooks, opened
         return Started::WentElsewhere;
     }
     let _opening = Opening::enter();
+    account::opened();
     LOST.with(|l| l.set(Lost::Nothing));
     HOOKS.with(|h| h.set(Some(hooks)));
     PALETTE.with(|p| p.set(Some(look.palette)));
     let was_open = is_open();
+    // An input window that shows goes for this one, so the way back leads to it, though this one was open before.
+    let from_input = checked || look.from.is_some();
+    FROM_INPUT.with(|f| f.set(from_input || (was_open && f.get())));
+    let mut grows = false;
     if was_open {
+        // Asked for again on its way out: it turns round.
+        if let Some(way) = WAY.with(|w| w.get()).filter(|w| w.back) {
+            WAY.with(|w| w.set(Some(way.turned(Instant::now()))));
+        }
         // A page whose typed field refuses the switch (REQ-404, REQ-405) keeps the window on it.
         if let Some(id) = landing(shown_page(), page) {
             switch_to(id);
+        }
+        if from_input {
+            TRAIL.with(|t| t.borrow_mut().clear());
         }
     } else {
         let Some(now) = (hooks.current)() else { return refused };
         begin(now, landing(None, page).unwrap_or(PageId::Launcher));
         // Left maximised, it opens so again. SAFETY: a plain query.
         if !unsafe { IsZoomed(hwnd) }.as_bool() {
-            place(hwnd, &look);
+            let to = place_of(&look);
+            let way = look.from.filter(|_| grow::wanted()).map(|from| grow::Way::out(from, to));
+            grows = way.is_some();
+            WAY.with(|w| w.set(way));
+            put(hwnd, way.map_or(to, |w| w.from));
         }
         if let Some(h) = CENTRE.with(|c| c.borrow().clone()) {
             h.comes_up();
@@ -903,6 +1165,7 @@ pub fn open(entry: Entry, page: Option<PageId>, look: Look, hooks: Hooks, opened
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         } else if !was_open {
+            system_fades(hwnd, !grows);
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let _ = SetForegroundWindow(hwnd);
@@ -911,6 +1174,13 @@ pub fn open(entry: Entry, page: Option<PageId>, look: Look, hooks: Hooks, opened
         }
     }
     dirty();
+    if grows {
+        // Its first frame lies under the input window, which is on top of every window, before that one goes.
+        // SAFETY: painting our own window now.
+        unsafe {
+            let _ = UpdateWindow(hwnd);
+        }
+    }
     if !checked {
         return Started::Up;
     }
@@ -939,6 +1209,7 @@ pub fn open(entry: Entry, page: Option<PageId>, look: Look, hooks: Hooks, opened
 fn begin(now: Current, id: PageId) {
     CLOSE_WAITS.with(|c| c.set(false));
     BACK.with(|b| b.set(false));
+    TRAIL.with(|t| t.borrow_mut().clear());
     SEARCHED.with(|s| s.borrow_mut().clear());
     REFUSED.with(|r| r.borrow_mut().clear());
     pending(|p| *p = Pending::default());
@@ -953,6 +1224,8 @@ fn begin(now: Current, id: PageId) {
     if !enter_page(id, now.clone()) {
         let _ = enter_page(PageId::Launcher, now);
     }
+    // The showing itself draws: this page, not what was last drawn.
+    SCENE.with(|s| *s.borrow_mut() = None);
 }
 
 /// Page `id` becomes the page shown, with the values as they stand: each page is read again on entering it
@@ -965,14 +1238,14 @@ fn enter_page(id: PageId, now: Current) -> bool {
     let ready = match id {
         PageId::General => general.is_some(),
         PageId::Appearance => appearance.is_some(),
-        PageId::Hotkeys => hotkeys.is_some(),
+        PageId::Hotkeys | PageId::CommandHotkeys => hotkeys.is_some(),
         PageId::Quiet => quiet.is_some(),
         PageId::Commands => commands::installed(),
-        PageId::Launcher => true,
+        PageId::Launcher | PageId::Account => true,
         PageId::Screenshot => screenshot::installed(),
         PageId::Guide => hotkeys.is_some(),
         PageId::PluginStore | PageId::PluginsInstalled => plugins::create(id),
-        PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About => more::create(id),
+        PageId::Clipboard | PageId::Actions | PageId::ActionSettings | PageId::Data | PageId::About => more::create(id),
     };
     if !ready {
         log("settings: a page could not be shown");
@@ -1004,13 +1277,21 @@ fn enter_page(id: PageId, now: Current) -> bool {
                 appearance::enter(&a);
             }
         }
-        PageId::Hotkeys => command_hotkeys::enter(),
+        PageId::CommandHotkeys => command_hotkeys::enter(),
         PageId::Screenshot | PageId::Guide => screenshot::enter(),
         PageId::Quiet => quiet::enter(),
         PageId::Commands => commands::enter(),
-        PageId::Clipboard | PageId::Actions | PageId::Data | PageId::About | PageId::PluginStore | PageId::PluginsInstalled => {}
+        PageId::Hotkeys
+        | PageId::Clipboard
+        | PageId::Actions
+        | PageId::ActionSettings
+        | PageId::Data
+        | PageId::About
+        | PageId::PluginStore
+        | PageId::PluginsInstalled => {}
+        PageId::Account => account::enter(),
     }
-    if id == PageId::Hotkeys {
+    if on_hotkeys(id) {
         hotkeys_retry();
     }
     watch(RUNNING_TIMER, RUNNING_EVERY_MS, id == PageId::PluginsInstalled);
@@ -1065,7 +1346,16 @@ fn switch_to(id: PageId) {
     }
     let (Some(now), false, true) = (current(), refusal_shown(), pending(|p| p.is_empty())) else { return };
     cancel_recording("page switch");
-    let _ = enter_page(id, now);
+    let from = PAGE.with(|p| p.get());
+    if enter_page(id, now) {
+        TRAIL.with(|t| {
+            let mut trail = t.borrow_mut();
+            trail.retain(|p| p.depth() < id.depth());
+            if from.depth() < id.depth() {
+                trail.push(from);
+            }
+        });
+    }
 }
 
 /// The window goes from the screen, and nothing of this opening is left: text typed and not committed is dropped,
@@ -1096,7 +1386,12 @@ fn hide_now() {
     FOCUS.with(|f| f.set(None));
     sync_input_method();
     if let Some(hwnd) = hwnd() {
-        keep_size(hwnd);
+        // On its way, the window has a size that is not its own; the one that is was kept before it left.
+        let way = WAY.with(|w| w.take());
+        if way.is_none() {
+            keep_size(hwnd);
+        }
+        system_fades(hwnd, way.is_none());
         // SAFETY: hiding our own window.
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1177,6 +1472,11 @@ pub fn install_guide(look: fn()) {
     GUIDE.with(|g| g.set(Some(look)));
 }
 
+/// Where the sign-in is kept, and how the program names itself to the site. Called once, before the window is made.
+pub fn install_account(data_dir: &std::path::Path, user_agent: String) {
+    account::install(data_dir, user_agent);
+}
+
 /// Installs the 常规 page's hooks; from then on the window lists 常规. Called once, before the message loop.
 pub fn install_general(hooks: GeneralHooks) {
     GENERAL.with(|g| g.set(Some(hooks)));
@@ -1254,7 +1554,7 @@ fn appearance_now() -> Option<AppearanceNow> {
 
 /// Whether the 快捷键 page shows now: the app publishes the command rows to it after each event (REQ-419's marks).
 pub fn shows_hotkeys() -> bool {
-    shows(PageId::Hotkeys)
+    shows(PageId::CommandHotkeys)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1273,9 +1573,9 @@ pub fn command_hotkeys_changed(lines: Vec<command_hotkeys::CommandLine>) {
     }
 }
 
-/// REQ-425's 绑定快捷键 on the 指令 page: 快捷键 opens with `pick` chosen as the target and its 新增 starts.
+/// REQ-425's 绑定快捷键 on the 指令 page: 指令快捷键 opens with `pick` chosen as the target and its 新增 starts.
 fn bind_command_hotkey(pick: command_hotkeys::Pick) {
-    switch_to(PageId::Hotkeys);
+    switch_to(PageId::CommandHotkeys);
     if !shows_hotkeys() {
         return;
     }
@@ -2151,16 +2451,25 @@ fn close_asked() {
     close_if_done();
 }
 
-/// Closes the window unless a refusal shows or a change still waits. On the way back the input window comes up after it
-/// went, so that the window the input window hands the foreground back to is the one that had it before, not this one,
-/// hidden.
+/// Closes the window unless a refusal shows or a change still waits. On the way back it shrinks to the input window's
+/// row first, when it may.
 fn close_if_done() {
     if refusal_shown() || !pending(|p| p.is_empty()) {
         return;
     }
-    hide_now();
-    if let (true, Some(hooks)) = (BACK.with(|b| b.take()), HOOKS.with(|h| h.get())) {
-        (hooks.back)();
+    if !BACK.with(|b| b.take()) {
+        hide_now();
+        return;
+    }
+    match way_back() {
+        Some(way) => {
+            // Still growing, it has not the size the person left it at.
+            if let (true, Some(hwnd)) = (WAY.with(|w| w.get()).is_none(), hwnd()) {
+                keep_size(hwnd);
+            }
+            WAY.with(|w| w.set(Some(way)));
+        }
+        None => gone_back(),
     }
 }
 
@@ -2192,7 +2501,7 @@ pub fn test_lines() -> String {
     let esc = |v: &str| v.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r");
     let Some(page) = shown_page() else { return "settings_open\t0\n".to_string() };
     let pages = pages_shown().iter().map(|p| p.title()).collect::<Vec<_>>().join(",");
-    let mut out = format!("settings_open\t1\nsettings_pages\t{pages}\nsettings_page\t{}\nsettings_recording\t{}\n", page.title(), u8::from(recording()));
+    let mut out = format!("settings_open\t1\nsettings_pages\t{pages}\nsettings_page\t{}\nsettings_recording\t{}\nsettings_moving\t{}\n", page.title(), u8::from(recording()), u8::from(WAY.with(|w| w.get()).is_some()));
     let (mut texts, mut headings) = (0, 0);
     for item in &build_scene().items {
         match item {
@@ -2433,8 +2742,9 @@ mod tests {
     /// The window as a test has it: shown, with no native window behind it, on `page`.
     fn shown_on(page: PageId) {
         plugins_hooks_for_tests();
-        HOOKS.with(|h| h.set(Some(Hooks { run: test_run, current: test_current, back: || BACKS.with(|b| b.set(b.get() + 1)) })));
+        HOOKS.with(|h| h.set(Some(Hooks { run: test_run, current: test_current, back: || BACKS.with(|b| b.set(b.get() + 1)), row: || None })));
         OPEN.with(|o| o.set(true));
+        FROM_INPUT.with(|f| f.set(true));
         begin(test_current().expect("values"), page);
     }
 
@@ -2452,22 +2762,23 @@ mod tests {
         (names, scene.nav.iter().flat_map(|g| &g.pages).filter(|p| p.selected).map(|p| p.label.clone()).collect())
     }
 
-    /// With only the 插件 pages' hooks installed, the window lists what needs no other hooks: 输入窗, and 商店 and
-    /// 已安装 under 插件. A group with no page is not in the column.
+    /// With only the 插件 pages' hooks installed, the window lists what needs no other hooks: 输入窗 in 设置, and 商店
+    /// and 已安装 in 管理中心. The column shows the side of the page shown; a group with no page is not in it.
     #[test]
     fn the_column_lists_the_pages_in_their_groups() {
         std::thread::spawn(|| {
             shown_on(PageId::Launcher);
             let scene = build_scene();
-            let groups = vec![("设置".to_string(), vec!["输入窗".to_string()]), ("插件".to_string(), vec!["商店".to_string(), "已安装".to_string()])];
-            assert_eq!(column(&scene), (groups.clone(), vec!["输入窗".to_string()]));
-            assert_eq!((scene.title.as_str(), scene.chip.as_str()), ("输入窗", "设置"));
-            assert_eq!(pages_shown(), [PageId::Launcher, PageId::PluginStore, PageId::PluginsInstalled]);
+            assert_eq!(column(&scene), (vec![("功能".to_string(), vec!["输入窗".to_string()])], vec!["输入窗".to_string()]));
+            assert_eq!((scene.title.as_str(), scene.chip.as_str(), scene.search.as_str()), ("输入窗", "设置", "搜索设置"));
+            assert_eq!((scene.home.as_deref(), scene.in_settings), (Some("管理中心"), true));
+            assert_eq!(pages_shown(), [PageId::PluginStore, PageId::PluginsInstalled, PageId::Launcher]);
             let before = scene.page;
             go(PageId::PluginStore);
             let scene = build_scene();
             assert_eq!(shown_page(), Some(PageId::PluginStore));
-            assert_eq!(column(&scene), (groups, vec!["商店".to_string()]));
+            assert_eq!(column(&scene), (vec![("插件".to_string(), vec!["商店".to_string(), "已安装".to_string()])], vec!["商店".to_string()]));
+            assert_eq!((scene.chip.as_str(), scene.home.as_deref(), scene.in_settings), ("管理中心", None, false));
             assert!(scene.items.contains(&kit::warn(ft_plugin_store::text::STORE_OFF)), "{:?}", scene.items);
             assert_ne!(scene.page, before, "a new visit begins");
             // A page that is not listed here keeps the page shown.
@@ -2478,8 +2789,9 @@ mod tests {
         .unwrap();
     }
 
-    /// The box in the top row: the column keeps the pages its text finds and says which setting it found, the page
-    /// shown stays until one is chosen, Enter goes to the first, and the arrows walk what is listed.
+    /// The box in the top row: the column keeps the pages its text finds, those of the other side in a group that says
+    /// so, and says which setting it found; the page shown stays until one is chosen, Enter goes to the first, and the
+    /// arrows walk what is listed.
     #[test]
     fn the_search_narrows_the_column() {
         std::thread::spawn(|| {
@@ -2488,7 +2800,7 @@ mod tests {
             assert_eq!(shown_page(), Some(PageId::PluginStore), "Enter in an empty box goes nowhere");
             told(Event::Search("最近区".into()));
             let scene = build_scene();
-            assert_eq!(column(&scene), (vec![("设置".to_string(), vec!["输入窗".to_string()])], vec![]));
+            assert_eq!(column(&scene), (vec![("在设置中".to_string(), vec!["输入窗".to_string()])], vec![]));
             assert!(scene.nav[0].pages[0].note.contains("最近区"), "{:?}", scene.nav);
             assert_eq!(scene.title, "商店", "the page shown stays");
             told(Event::Enter(SEARCH));
@@ -2499,12 +2811,50 @@ mod tests {
             assert_eq!(shown_page(), Some(PageId::Launcher));
             told(Event::Search(String::new()));
             told(Event::Step(1));
-            assert_eq!(shown_page(), Some(PageId::PluginStore));
+            assert_eq!(shown_page(), Some(PageId::Launcher), "the arrows stay on the side shown");
+            go(PageId::PluginStore);
             told(Event::Step(1));
             told(Event::Step(1));
             assert_eq!(shown_page(), Some(PageId::PluginsInstalled), "the last page is the end");
             told(Event::Step(-1));
             assert_eq!(shown_page(), Some(PageId::PluginStore));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// 管理中心, then 设置 by the gear, then the account: the way back goes up the same way, one step at a time, then to
+    /// the input window; with none to go back to, the window closes.
+    #[test]
+    fn the_way_back_goes_up_through_the_sides() {
+        std::thread::spawn(|| {
+            let backs = || BACKS.with(|b| b.get());
+            shown_on(PageId::PluginsInstalled);
+            told(Event::Settings);
+            assert_eq!(shown_page(), Some(PageId::Launcher), "the first page of 设置 listed");
+            told(Event::Settings);
+            assert_eq!(shown_page(), Some(PageId::Launcher), "the gear is where they are");
+            told(Event::Account);
+            let scene = build_scene();
+            assert_eq!((scene.chip.as_str(), scene.in_settings, scene.person.selected), ("设置", false, true), "the column stays");
+            told(Event::Settings);
+            assert_eq!(shown_page(), Some(PageId::Launcher));
+            told(Event::Account);
+            told(Event::Leave);
+            assert_eq!(shown_page(), Some(PageId::Launcher));
+            told(Event::Leave);
+            assert_eq!((shown_page(), backs()), (Some(PageId::PluginsInstalled), 0));
+            told(Event::Leave);
+            assert_eq!((shown_page(), backs()), (None, 1));
+            // The row above the settings goes to the page they came from; a page chosen there leaves no step back.
+            shown_on(PageId::PluginsInstalled);
+            told(Event::Settings);
+            told(Event::Home);
+            assert_eq!(shown_page(), Some(PageId::PluginsInstalled));
+            // Opened by the tray or a notice, there is no input window to go back to.
+            FROM_INPUT.with(|f| f.set(false));
+            told(Event::Leave);
+            assert_eq!((shown_page(), backs()), (None, 1));
         })
         .join()
         .unwrap();
@@ -2543,7 +2893,7 @@ mod tests {
             ft_prefs_core::palette::System { dark: true, high_contrast: None, transparency: false },
         ));
         let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
-        let look = |dpi, over: Option<(i32, i32)>| Look { palette: p, work, dpi, over: over.map(|(x, y)| POINT { x, y }) };
+        let look = |dpi, over: Option<(i32, i32)>| Look { palette: p, work, dpi, over: over.map(|(x, y)| POINT { x, y }), from: None };
         let at = |l: Look, size| {
             let r = placed(&l, size);
             (r.left, r.top, r.right - r.left, r.bottom - r.top)
@@ -2554,18 +2904,18 @@ mod tests {
         assert_eq!(at(look(192, Some((960, 208))), (1000.0, 660.0)), (0, 0, 1920, 1040), "no larger than the work area");
     }
 
-    /// REQ-401's entries: the tray's 设置 and the 设置 action name no page and mean the group 设置; a notice names
-    /// 快捷键; the logo names 指令. A page the window does not list falls back to the group's first.
+    /// REQ-401's entries: the tray's 设置 and the 设置 action name no page and mean 设置; a notice names
+    /// 快捷键; the logo names 指令. A page the window does not list falls back to the first of 设置.
     #[test]
     fn an_entry_lands_on_its_page() {
         std::thread::spawn(|| {
             plugins_hooks_for_tests();
             install_hotkeys(HotkeysHooks { current: || None, apply: |_, _| unreachable!(), retry: || None, take_back: |_| unreachable!() });
-            assert_eq!(landing(None, None), Some(PageId::Launcher), "closed: the first page of 设置 listed");
+            assert_eq!(landing(None, None), Some(PageId::Hotkeys), "closed: the first page of 设置 listed");
             assert_eq!(landing(None, Some(PageId::Hotkeys)), Some(PageId::Hotkeys));
-            assert_eq!(landing(None, Some(PageId::Commands)), Some(PageId::Launcher), "指令 is not listed without its hooks");
-            assert_eq!(landing(Some(PageId::Hotkeys), None), None, "open on a page of 设置: it stays");
-            assert_eq!(landing(Some(PageId::PluginStore), None), Some(PageId::Launcher), "open elsewhere: 设置 comes up");
+            assert_eq!(landing(None, Some(PageId::Commands)), Some(PageId::Hotkeys), "指令 is not listed without its hooks");
+            assert_eq!(landing(Some(PageId::Launcher), None), None, "open on a page of 设置: it stays");
+            assert_eq!(landing(Some(PageId::PluginStore), None), Some(PageId::Hotkeys), "open elsewhere: 设置 comes up");
             assert_eq!(landing(Some(PageId::Launcher), Some(PageId::Launcher)), None);
             assert_eq!(landing(Some(PageId::Launcher), Some(PageId::PluginsInstalled)), Some(PageId::PluginsInstalled));
         })

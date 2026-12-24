@@ -28,6 +28,11 @@ pub const NAV: f32 = 196.0;
 const NAV_ROW: f32 = 34.0;
 const NAV_ROW_TWO: f32 = 46.0;
 const NAV_NAME: f32 = 28.0;
+/// The column's foot, as high as the top row; the person's picture and the gear in it.
+const FOOT: f32 = bar::HEIGHT;
+const PERSON: f32 = 44.0;
+const FACE: f32 = 28.0;
+const GEAR: f32 = 34.0;
 /// The space around the page, and the widest its cards get.
 const PAGE_PAD: f32 = 24.0;
 const PAGE_WIDE: f32 = 760.0;
@@ -66,8 +71,6 @@ pub type Id = u32;
 /// carry it. No page's control has this number.
 pub const SEARCH: Id = Id::MAX;
 
-/// What the empty box says.
-const SEARCH_SAYS: &str = "搜索设置";
 /// What the column says when the box's text finds no page.
 const NOTHING_FOUND: &str = "没有匹配的设置";
 
@@ -170,11 +173,29 @@ pub struct NavGroup {
     pub pages: Vec<NavPage>,
 }
 
+/// Who uses the program, at the foot of the column.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Person {
+    pub name: String,
+    pub note: String,
+    /// Their picture; without one a figure stands for them.
+    pub picture: Option<Picture>,
+    /// Their page is the one shown.
+    pub selected: bool,
+}
+
 /// Everything one frame draws.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Scene {
     /// What the chip in the top row says is open.
     pub chip: String,
+    /// What the empty box says.
+    pub search: String,
+    /// The name of the side that is home, on a row above the pages of the other.
+    pub home: Option<String>,
+    /// The pages are the settings: the gear at the foot of the column is lit.
+    pub in_settings: bool,
+    pub person: Person,
     /// The pages there are to choose from, or those the box's text finds.
     pub nav: Vec<NavGroup>,
     /// Which page this is: text fields and scroll positions belong to one page and go with it.
@@ -186,18 +207,36 @@ pub struct Scene {
     pub focus: Option<(Id, u32)>,
 }
 
+/// The window on its way between the input window's place and its own: what is under the top row is laid out at the
+/// size it has at its own place and shows through as much of the window as there is, so nothing on it reflows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Travel {
+    /// The size of the window at its own place, in physical pixels.
+    pub width_px: i32,
+    pub height_px: i32,
+    /// How much of the pages is seen, 0 to 1.
+    pub seen: f32,
+}
+
 /// What the person did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// A frame drawn while the window is on its way ([`CentreHost::travel`]) is on the screen: time for the next.
+    Frame,
     /// A page of the column, by its key.
     Page(u32),
     /// The page this many places down (or up, below 0) in the column: an arrow key in the box.
     Step(i32),
-    /// The brand logo in the top row.
-    Logo,
+    /// To the side that is home: the brand logo in the top row, or the row above the other side's pages.
+    Home,
+    /// The gear at the foot of the column.
+    Settings,
+    /// The person at the foot of the column.
+    Account,
     /// The committed text of the box, after the person changed it.
     Search(String),
-    /// Back to where the centre was opened from: the × of the chip, or Esc that nothing else took.
+    /// One step back, to the page before or to where the centre was opened from: the × of the chip, or Esc that nothing
+    /// else took.
     Leave,
     /// The window's close button.
     Close,
@@ -238,6 +277,10 @@ pub trait CentreHost {
     fn event(&self, event: Event);
     /// The brand logo for a box `side_px` physical pixels wide.
     fn logo(&self, side_px: u32) -> Option<Picture>;
+    /// Where the window is on its way to or from the input window's place; `None` when it is not on it.
+    fn travel(&self) -> Option<Travel> {
+        None
+    }
 }
 
 struct FieldSlot {
@@ -632,7 +675,7 @@ fn in_one_capsule(options: &[Opt]) -> bool {
 
 impl Centre {
     pub fn new(host: Rc<dyn CentreHost>, window: &mut Window, cx: &mut Context<Centre>) -> Centre {
-        let search = cx.new(|cx| TextField::new(SEARCH_SAYS, px(bar::FIELD_FONT), cx).tab_stop());
+        let search = cx.new(|cx| TextField::new("", px(bar::FIELD_FONT), cx).tab_stop());
         let told = host.clone();
         let typed = cx.subscribe(&search, move |_: &mut Centre, field, event: &TextFieldEvent, cx| {
             if matches!(event, TextFieldEvent::Changed) {
@@ -778,19 +821,21 @@ impl Centre {
     }
 
     /// The input window's row: the logo, what is open with the × that leaves it, the box, and the window's close.
-    fn top(&mut self, scene: &Scene, look: &Look, scale: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `seen` is how much of what the input window does not have is there: the chip opens and pushes the box along.
+    fn top(&mut self, scene: &Scene, look: &Look, seen: f32, scale: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let t = look.t;
         let logo = self.logo_for(scale);
         let (for_logo, for_chip, for_close, for_keys) = (self.host.clone(), self.host.clone(), self.host.clone(), self.host.clone());
         let keys = self.search.clone();
         bar::row()
             .child(glass::hairline(&t, bar::MARGIN).bottom_0())
-            .children(logo.map(|p| bar::logo(&p, move || for_logo.event(Event::Logo))))
-            .child(bar::chip(&t, &scene.chip, Some(move || for_chip.event(Event::Leave))))
+            .children(logo.map(|p| bar::logo(&p, move || for_logo.event(Event::Home))))
+            .child(div().flex_none().when(seen < 1.0, |d| d.max_w(px(bar::CHIP_MAX * seen)).overflow_hidden().opacity(seen)).child(bar::chip(&t, &scene.chip, Some(move || for_chip.event(Event::Leave)))))
             .child(bar::field(&t, &self.search, cx).on_key_down(move |event: &KeyDownEvent, _, cx| search_key(event, &keys, &for_keys, cx)))
             .child(
                 pressable(("ft-close", 0), look, move |_| for_close.event(Event::Close))
                     .debug_selector(|| "ft-close".into())
+                    .when(seen < 1.0, |d| d.opacity(seen))
                     .occlude()
                     .flex_none()
                     .ml(px(bar::GAP))
@@ -852,11 +897,24 @@ impl Centre {
             div().flex_none().flex().flex_col().gap(px(2.0)).children(name).children(rows)
         });
         let nothing = scene.nav.iter().all(|g| g.pages.is_empty()).then(|| div().p(px(10.0)).text_color(t.secondary).child(NOTHING_FOUND));
-        div()
+        let host = self.host.clone();
+        let home = scene.home.as_ref().map(|name| {
+            div().flex_none().p(px(8.0)).pb(px(0.0)).child(
+                Self::place(pressable(("ft-home", 0), look, move |_| host.event(Event::Home)), false, look)
+                    .debug_selector(|| "ft-home".into())
+                    .h(px(NAV_ROW))
+                    .gap(px(10.0))
+                    .px(px(10.0))
+                    // Back.
+                    .child(Self::glyph("\u{E72B}", 16.0).text_color(t.secondary))
+                    .child(shared(name)),
+            )
+        });
+        let pages = div()
             .relative()
-            .w(px(NAV))
-            .h_full()
-            .flex_none()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .child(
                 div()
                     .id("ft-nav-column")
@@ -871,8 +929,90 @@ impl Centre {
                     .children(groups)
                     .children(nothing),
             )
-            .child(listing::bar_of_scroll(self.nav_scroll.clone(), &t))
+            .child(listing::bar_of_scroll(self.nav_scroll.clone(), &t));
+        div()
+            .relative()
+            .w(px(NAV))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .children(home)
+            .child(pages)
+            .child(self.foot(scene, look))
             .child(div().absolute().top_0().bottom_0().right_0().w(px(1.0)).bg(t.line))
+    }
+
+    /// A place to go to in the column's frame: a row's shape, filled when it is where the person is.
+    fn place(d: Stateful<Div>, here: bool, look: &Look) -> Stateful<Div> {
+        let t = look.t;
+        d.flex()
+            .items_center()
+            .rounded(px(glass::ROW_RADIUS))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .when(here, |d| d.accented(&t).text_color(look.on_accent))
+            .when(!here, |d| d.text_color(t.text).hover(|s| glass::lit(s, &t, look.hover)))
+    }
+
+    fn glyph(glyph: &'static str, size: f32) -> Div {
+        div().flex_none().font_family(GLYPH_FONT).text_size(px(size)).line_height(px(20.0)).child(glyph)
+    }
+
+    /// The foot of the column, which no scrolling moves: the person, and the gear beside them.
+    fn foot(&self, scene: &Scene, look: &Look) -> impl IntoElement {
+        let t = look.t;
+        let (for_person, for_gear) = (self.host.clone(), self.host.clone());
+        let Person { name, note, picture, selected } = &scene.person;
+        let line = |text: &str| div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(shared(text));
+        let face = div()
+            .size(px(FACE))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border_1()
+            .border_color(if *selected { look.on_accent } else { t.edge })
+            .child(match picture {
+                Some(p) => gpui::img(p.0.clone()).size_full().rounded_full().object_fit(gpui::ObjectFit::Cover).into_any_element(),
+                // Contact.
+                None => Self::glyph("\u{E77B}", 14.0).into_any_element(),
+            });
+        let person = Self::place(option(("ft-person", 0), look, *selected, move |_| for_person.event(Event::Account)), *selected, look)
+            .debug_selector(|| "ft-person".into())
+            .flex_1()
+            .min_w_0()
+            .h(px(PERSON))
+            .gap(px(8.0))
+            .px(px(7.0))
+            .child(face)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(line(name).text_size(px(13.0)).line_height(px(17.0)))
+                    .child(line(note).text_size(px(SMALL)).line_height(px(15.0)).when(!*selected, |d| d.text_color(t.secondary))),
+            );
+        let gear = Self::place(option(("ft-gear", 0), look, scene.in_settings, move |_| for_gear.event(Event::Settings)), scene.in_settings, look)
+            .debug_selector(|| "ft-gear".into())
+            .flex_none()
+            .size(px(GEAR))
+            .justify_center()
+            // Setting.
+            .child(Self::glyph("\u{E713}", 16.0));
+        div()
+            .relative()
+            .flex_none()
+            .h(px(FOOT))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .child(glass::hairline(&t, 12.0).top_0())
+            .child(person)
+            .child(gear)
     }
 
     /// The shape of a control: on the ground a piece of glass of its own; on a card, which is one already, an outline.
@@ -1333,7 +1473,15 @@ impl Render for Centre {
         }
         self.fields.retain(|id, _| scene.items.iter().any(|i| matches!(i, Item::Field { id: shown, .. } if shown == id)));
         self.sync_fields(&scene, window, cx);
-        let top = self.top(&scene, &look, window.scale_factor(), cx);
+        self.search.update(cx, |f, cx| f.set_placeholder(&scene.search, cx));
+        let travel = self.host.travel();
+        let scale = window.scale_factor();
+        if travel.is_some() {
+            // The next frame starts after this one was put on the screen.
+            let host = self.host.clone();
+            window.on_next_frame(move |_, _| host.event(Event::Frame));
+        }
+        let top = self.top(&scene, &look, travel.map_or(1.0, |t| t.seen), scale, cx);
         let nav = self.nav(&scene, &look);
         // A button the host names for the first time gets the keyboard before the items are made, so that it draws
         // with it in this frame.
@@ -1416,16 +1564,17 @@ impl Render for Centre {
             }))
             .child(glass::ground(&t))
             .child(top)
-            .child(
+            .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(
                 div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
+                    .map(|d| match travel {
+                        Some(t) => d.w(px(t.width_px as f32 / scale)).h(px((t.height_px as f32 / scale - bar::HEIGHT).max(0.0))).opacity(t.seen),
+                        None => d.size_full(),
+                    })
                     .flex()
                     .flex_row()
                     .child(nav)
                     .child(div().relative().flex_1().min_w_0().h_full().flex().child(page).child(listing::bar_of_scroll(self.scroll.clone(), &t))),
-            )
+            ))
             // The window's edge, as the input window's; a maximised window has none.
             .child(glass::rim(&t, glass::window_radius(self.rounded && !window.is_maximized())))
     }
@@ -1478,7 +1627,7 @@ mod tests {
                 Item::Buttons(vec![Button::new(CANCEL, "取消"), Button::new(OK, "移除")]),
             ];
             items.splice(1..1, more);
-            Rc::new(Scene { chip: "设置".to_string(), nav, page: self.visit.get(), title: "页".to_string(), items, focus: self.focus.get() })
+            Rc::new(Scene { chip: "设置".to_string(), home: Some("管理中心".to_string()), in_settings: true, nav, page: self.visit.get(), title: "页".to_string(), items, focus: self.focus.get(), ..Scene::default() })
         }
 
         fn event(&self, event: Event) {
@@ -1528,11 +1677,26 @@ mod tests {
         assert_eq!(host.told(), [Event::Page(1)]);
         redraw(&view, &mut cx);
         click(&mut cx, "ft-logo");
-        assert_eq!(host.told(), [Event::Logo]);
+        assert_eq!(host.told(), [Event::Home]);
         click(&mut cx, "ft-chip-close");
         assert_eq!(host.told(), [Event::Leave]);
         click(&mut cx, "ft-close");
         assert_eq!(host.told(), [Event::Close]);
+    }
+
+    /// The column's frame: the row to the side that is home, the person and the gear each reach the host, and stay in
+    /// the window however many pages there are between them.
+    #[gpui::test]
+    fn the_column_s_frame_stays_and_reaches_the_host(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = shown(cx);
+        host.long.set(true);
+        redraw(&view, &mut cx);
+        let bottom = cx.update(|window, _| window.viewport_size().height);
+        for (selector, event) in [("ft-home", Event::Home), ("ft-person", Event::Account), ("ft-gear", Event::Settings)] {
+            assert!(cx.debug_bounds(selector).is_some_and(|b| b.bottom() <= bottom && b.right() <= px(NAV)), "{selector}");
+            click(&mut cx, selector);
+            assert_eq!(host.told(), [event]);
+        }
     }
 
     /// The box in the top row: what is typed is told as a search, the arrows and Enter walk what it found, Esc empties
@@ -1734,7 +1898,7 @@ mod tests {
         fn scene(&self) -> Rc<Scene> {
             let rows = self.rows.borrow().iter().map(|r| Row::plain(r.clone())).collect();
             let items = vec![Item::List { id: LIST, rows, selected: None, visible: 5, two_lines: false, empty: String::new(), sortable: true }];
-            Rc::new(Scene { chip: "设置".to_string(), nav: Vec::new(), page: 0, title: "页".to_string(), items, focus: None })
+            Rc::new(Scene { chip: "设置".to_string(), nav: Vec::new(), page: 0, title: "页".to_string(), items, ..Scene::default() })
         }
 
         fn event(&self, event: Event) {

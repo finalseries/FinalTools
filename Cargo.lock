@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "finaltools"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "ft-launcher-core",
  "ft-launcher-win",
@@ -944,6 +944,7 @@ dependencies = [
  "ft-update-core",
  "ft-update-win",
  "ft-win-common",
+ "serde_json",
  "windows 0.101.0",
 ]
 

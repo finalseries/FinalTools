@@ -164,6 +164,8 @@ pub const WM_TEST_TRAY: u32 = WM_APP + 0x37;
 pub const WM_TEST_BACKUP: u32 = WM_APP + 0x50;
 /// The sentence of a hotkey notice whose click opens the 快捷键 page (REQ-401 ③).
 const HOTKEY_LINK: &str = "点击此提示，打开设置";
+/// How a notice about a command hotkey begins ([`notice_page`]).
+const COMMAND_NOTICE: &str = "FinalTools：指令快捷键";
 const NOTICE_CLASS: &str = "FinalTools.Notice";
 const NOTICE_TIMER: usize = 1;
 /// On the launcher window: paint a confirm step again that no frame has shown yet.
@@ -799,6 +801,7 @@ pub fn run(opts: Options) -> i32 {
     // PR B: the update's switches on 常规 and its clock; its buttons on 关于 went in with PR 9's hooks.
     settings::general::install_update(settings::general::UpdateHooks { current: update::switches_current, apply: update::switches_apply });
     update::start(opts.update.clone(), &opts.data_dir, opts.data_dir_given, h.hwnd);
+    settings::install_account(&opts.data_dir, ft_update_core::manifest::user_agent(opts.update.version));
     // Plug-ins PR 3: the store's switch on 常规, its two pages under 插件, and its state (nothing is fetched here).
     settings::general::install_store(settings::general::StoreHooks { current: plugins::store_switch_current, apply: plugins::store_switch_apply });
     settings::install_guide(guide_watch);
@@ -3243,7 +3246,7 @@ fn run_tool(ticket: u64, tool: Tool) {
                     entry,
                     None,
                     look,
-                    settings::Hooks { run: settings_run, current: settings_current, back: settings_back },
+                    SETTINGS_HOOKS,
                     || tool_opened(showing, false),
                 ),
             };
@@ -3263,6 +3266,8 @@ fn settings_run() {
     settings::run_queue(drain_mailboxes, || with(|a| a.session.settings().clone()), apply_settings);
 }
 
+const SETTINGS_HOOKS: settings::Hooks = settings::Hooks { run: settings_run, current: settings_current, back: settings_back, row: settings_row };
+
 /// The values the settings window shows.
 fn settings_current() -> Option<settings::Current> {
     with(|a| settings::Current { launcher: a.session.settings().clone() })
@@ -3278,6 +3283,20 @@ fn settings_look() -> Option<settings::Look> {
 fn settings_back() {
     log("settings: back to the input window");
     summon_from_tray(Mode::Launcher);
+}
+
+/// Where a summon from the tray would put the input window now ([`settings_back`]), as high as it was when it went: it
+/// keeps what it showed.
+fn settings_row() -> Option<RECT> {
+    with(|a| {
+        let p = a.session.placement()?;
+        let row = (ft_ui::input_window::INPUT_HEIGHT * p.dpi.0 as f32 / 96.0).round() as i32;
+        let mut last = RECT::default();
+        // SAFETY: a plain query of our own window into a local.
+        let height = unsafe { GetWindowRect(handles().input, &mut last) }.map_or(row, |()| (last.bottom - last.top).clamp(row, p.max_height.max(row)));
+        Some(RECT { left: p.x, top: p.y, right: p.x + p.width, bottom: p.y + height })
+    })
+    .flatten()
 }
 
 /// Where window info goes: on the launcher's place, at its width, in its palette.
@@ -4483,17 +4502,25 @@ fn hotkeys_retry() -> Option<settings::HotkeysNow> {
 /// the page list; after a switch that succeeds the page's first control has the focus.
 fn open_settings_at(entry: fn(HWND) -> settings::Entry, page: Option<settings::PageId>) {
     let h = handles();
-    hide_from_outside();
+    let look = settings_look();
+    // The window grows out of an input window that shows, which goes once the window lies under it.
+    let over = look.as_ref().is_some_and(|l| l.from.is_some());
+    if !over {
+        hide_from_outside();
+    }
     retry_unavailable("settings opened");
     let entry = entry(h.input);
     let from = match entry {
         settings::Entry::Notice { .. } => "notice",
         _ => "tray",
     };
-    let started = match settings_look() {
+    let started = match look {
         None => Started::Failed(Failure::Refused),
-        Some(look) => settings::open(entry, page, look, settings::Hooks { run: settings_run, current: settings_current, back: settings_back }, || {}),
+        Some(look) => settings::open(entry, page, look, SETTINGS_HOOKS, || {}),
     };
+    if over {
+        hide_from_outside();
+    }
     log(&format!("settings ({from}): {started:?}"));
 }
 
@@ -4939,7 +4966,7 @@ fn command_target_text(hk: Hotkey, name: &str, why: TargetState) -> String {
         TargetState::Disabled => "已停用",
         TargetState::Gone | TargetState::Ready => "已不存在",
     };
-    format!("FinalTools：指令快捷键 {} 的目标「{name}」{state}。{HOTKEY_LINK}修改或删除它。", hotkey_text(hk))
+    format!("{COMMAND_NOTICE} {} 的目标「{name}」{state}。{HOTKEY_LINK}修改或删除它。", hotkey_text(hk))
 }
 
 /// 03's REQ-307 for an action run on what was attached: the kind, the engine, and why; never the attached text,
@@ -6457,6 +6484,15 @@ fn hide_notice(hwnd: HWND) {
     write_test_state();
 }
 
+/// The page a notice with the entry opens: where the hotkey it names is changed.
+fn notice_page(text: &str) -> settings::PageId {
+    if text.starts_with(COMMAND_NOTICE) {
+        settings::PageId::CommandHotkeys
+    } else {
+        settings::PageId::Hotkeys
+    }
+}
+
 /// A click on the notice hides it. If the notice carried the entry (`notice_entry`), the settings window opens on 快捷键
 /// (REQ-401 ③) through `open_settings_at`, unless a nested loop of ours runs or the system colour dialog is open:
 /// then one log line and nothing opens (R9, as the tray and the hotkeys then). The foreground is not promised: the
@@ -6464,7 +6500,7 @@ fn hide_notice(hwnd: HWND) {
 /// input (R10). Test builds advance `notice_clicks` and write the test state after the gate and the decision to open,
 /// on every return path, so a test that sees the count grow sees what the click did (T5).
 fn notice_clicked(hwnd: HWND) {
-    let entry = with(|a| a.notice_entry).unwrap_or(false);
+    let (entry, page) = with(|a| (a.notice_entry, notice_page(&a.notice))).unwrap_or((false, settings::PageId::Hotkeys));
     hide_notice(hwnd);
     let launcher = handles().hwnd;
     let click = notice_click(entry, nested_loop_running(launcher), crate::dialogs::system_dialog_open());
@@ -6474,7 +6510,7 @@ fn notice_clicked(hwnd: HWND) {
     // T5: counted after the gate and the decision to open, before what the decision runs, so the count never runs
     // ahead of what the click did: for an open, the window's own start is part of this message.
     if click == NoticeClick::Open {
-        open_settings_at(|h| settings::Entry::Notice { launcher: h }, Some(settings::PageId::Hotkeys));
+        open_settings_at(|h| settings::Entry::Notice { launcher: h }, Some(page));
     }
     #[cfg(feature = "desktop-tests")]
     NOTICE_CLICKS.with(|c| c.set(c.get() + 1));

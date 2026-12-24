@@ -3,7 +3,7 @@
 //! hotkey with the input window hidden (`command_hotkeys`), 04's K-412 and K-416 over programs the test starts
 //! itself (`quiet`), a hand edit of `preferences.json` while running (`preferences`), K-427's refused backups
 //! through the test command (`backup`), two checks of the notice capture with no window (`notice`), and the brand
-//! icon (`desktop/brand.rs`). The update (`desktop/update.rs`) and the settings window grown from the input window are
+//! icon (`desktop/brand.rs`). The update (`desktop/update.rs`), signing in (`desktop/account.rs`) and the settings window grown from the input window are
 //! the exceptions: they summon the GPUI input window by its hotkey, type the pinyin of 设置 and press Enter, then drive the management centre through its test
 //! commands. The tests that typed into, clicked and read the old Win32 input, settings and clipboard history
 //! windows, the small tools and the tray went with those windows: all three are drawn by `ft-ui` now (GPUI), and no
@@ -17,6 +17,7 @@ mod kit;
 /// The brand icon in `desktop/brand.rs` and the update in `desktop/update.rs` (an inline module of the crate root,
 /// so no path attribute).
 mod desktop {
+    pub mod account;
     pub mod brand;
     pub mod plugins;
     pub mod shot;
@@ -188,6 +189,7 @@ fn the_settings_window_grows_from_the_input_window_and_escape_leads_back() {
     let setup = Setup::new("grown");
     let l = setup.start();
     let centre = desktop::update::open_page(&l, &setup, "输入窗");
+    desktop::update::arrived(&l, &setup);
     let grown = picture(centre);
     assert_eq!(whole(centre).top, grown.top, "no title bar");
     // SAFETY: sizing the launcher's own window by a rectangle of this test.
@@ -211,10 +213,48 @@ fn the_settings_window_grows_from_the_input_window_and_escape_leads_back() {
     tap(VK_ESCAPE);
     assert!(wait_until(WAIT, || !l.shown() && pid_of(foreground()) != l.pid()), "put away\n{}", desk_report());
     assert_eq!(desktop::update::open_page(&l, &setup, "输入窗"), centre);
+    desktop::update::arrived(&l, &setup);
     let again = picture(centre);
     assert_eq!((again.right - again.left, again.bottom - again.top), (sized.right - sized.left, sized.bottom - sized.top), "the size it was left at");
     desktop::update::close_settings(&l);
     assert!(!l.shown(), "a close brings nothing up");
+    l.quit();
+}
+
+/// By hand: the logo opens 管理中心, the gear at the foot of its column 设置; Esc leads back to 管理中心, then to the input
+/// window.
+#[test]
+fn the_logo_opens_the_centre_and_the_gear_the_settings() {
+    use ft_launcher_win::windows::Win32::Foundation::RECT;
+    use ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("logo");
+    let l = setup.start();
+    l.summon();
+    let input = l.input_window().expect("the input window");
+    // SAFETY: plain queries of the launcher's own windows.
+    let to = |v: f32| (v * unsafe { GetDpiForWindow(input) } as f32 / 96.0) as i32;
+    click_client(input, to(30.0), to(28.0), false);
+    let centre = || windows_of_process(desktop::update::CLASS, l.pid()).into_iter().find(|h| is_shown(*h));
+    assert!(wait_until(WAIT, || centre().is_some_and(|h| foreground() == h) && !l.shown()), "the centre in front\n{}", desk_report());
+    desktop::update::on_page(&l, &setup, "指令");
+    desktop::update::arrived(&l, &setup);
+    let h = centre().expect("the centre");
+    let mut r = RECT::default();
+    // SAFETY: a plain query of the launcher's own window into a local.
+    unsafe { GetClientRect(h, &mut r) }.expect("the client area");
+    click_client(h, to(171.0), r.bottom - to(28.0), false);
+    desktop::update::on_page(&l, &setup, "常规");
+    std::thread::sleep(Duration::from_millis(400));
+    tap(VK_ESCAPE);
+    desktop::update::on_page(&l, &setup, "指令");
+    std::thread::sleep(Duration::from_millis(400));
+    tap(VK_ESCAPE);
+    l.wait_shown("Esc leads back to the input window", |_| true);
+    assert!(wait_until(WAIT, || !is_shown(h) && foreground() == input), "the input window alone, in front\n{}", desk_report());
     l.quit();
 }
 

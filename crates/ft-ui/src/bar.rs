@@ -20,7 +20,7 @@ pub(crate) const GAP: f32 = 8.0;
 const FIELD_HEIGHT: f32 = 32.0;
 pub(crate) const FIELD_FONT: f32 = 20.0;
 /// The chip: its widest box, the space inside it left and right of its label, and its label's font.
-const CHIP_MAX: f32 = 160.0;
+pub(crate) const CHIP_MAX: f32 = 160.0;
 const CHIP_PAD: f32 = 8.0;
 const CHIP_FONT: f32 = 12.0;
 /// The × of a chip: the width of the box that takes the click, and its glyph in [`GLYPH_FONT`].

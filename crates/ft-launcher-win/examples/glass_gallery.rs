@@ -2,8 +2,8 @@
 //! contents, no hotkey, no tray, no data folder, no clipboard. A picture taken of the rectangle printed shows nothing
 //! else of the desktop.
 //!
-//! `cargo run -p ft-launcher-win --example glass_gallery -- <input|panel|form|menu|page|history|centre> <light|dark>
-//! [solid|contrast] [<seconds>]`. It takes no focus and ends by itself after the seconds given (20 at first).
+//! `cargo run -p ft-launcher-win --example glass_gallery -- <input|panel|form|menu|page|history|centre|manage>
+//! <light|dark> [solid|contrast] [<seconds>]`. It takes no focus and ends by itself after the seconds given (20 at first).
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -564,7 +564,8 @@ impl history::HistoryHost for History {
     fn event(&self, _: history::HistoryEvent) {}
 }
 
-struct Centre(Shade);
+/// The centre, on 设置 or on 管理中心 (`true`); the page is the same, made up.
+struct Centre(Shade, bool);
 
 impl centre::CentreHost for Centre {
     fn scene(&self) -> Rc<centre::Scene> {
@@ -574,7 +575,7 @@ impl centre::CentreHost for Centre {
             glyph,
             label: label.into(),
             note: String::new(),
-            selected: key == 2,
+            selected: key == 1,
         };
         let group = |name: &str, pages: Vec<NavPage>| NavGroup {
             name: name.into(),
@@ -652,39 +653,66 @@ impl centre::CentreHost for Centre {
             },
         ];
         Rc::new(centre::Scene {
-            chip: "设置".into(),
-            nav: vec![
-                group(
-                    "设置",
-                    vec![
-                        page(0, '\u{E713}', "常规"),
-                        page(1, '\u{E721}', "输入窗"),
-                        page(2, '\u{E790}', "外观"),
-                        page(3, '\u{E765}', "快捷键"),
-                        page(4, '\u{E708}', "免打扰"),
-                        page(5, '\u{E74E}', "数据"),
-                        page(6, '\u{E946}', "关于"),
-                    ],
-                ),
-                group(
-                    "功能",
-                    vec![
-                        page(7, '\u{E71D}', "指令"),
-                        page(8, '\u{E945}', "动作"),
-                        page(9, '\u{E77F}', "剪贴板历史"),
-                        page(10, '\u{E7A8}', "截图与贴图"),
-                    ],
-                ),
-                group(
-                    "插件",
-                    vec![
-                        page(11, '\u{E719}', "商店"),
-                        page(12, '\u{EA86}', "已安装"),
-                    ],
-                ),
-            ],
+            chip: if self.1 { "管理中心" } else { "设置" }.into(),
+            search: if self.1 { "搜索管理中心" } else { "搜索设置" }.into(),
+            home: (!self.1).then(|| "管理中心".into()),
+            in_settings: !self.1,
+            person: centre::Person {
+                picture: None,
+                name: "未登录".into(),
+                note: "本机使用".into(),
+                selected: false,
+            },
+            nav: if self.1 {
+                vec![
+                    group(
+                        "指令",
+                        vec![
+                            page(1, '\u{E71D}', "指令"),
+                            page(2, '\u{E92E}', "指令快捷键"),
+                            page(3, '\u{E774}', "动作与搜索引擎"),
+                        ],
+                    ),
+                    group(
+                        "插件",
+                        vec![
+                            page(4, '\u{E719}', "商店"),
+                            page(5, '\u{EA86}', "已安装"),
+                        ],
+                    ),
+                ]
+            } else {
+                vec![
+                    group(
+                        "系统",
+                        vec![
+                            page(0, '\u{E772}', "常规"),
+                            page(10, '\u{E9D5}', "快速设置"),
+                            page(1, '\u{E790}', "外观"),
+                            page(2, '\u{E765}', "快捷键"),
+                            page(3, '\u{E708}', "免打扰"),
+                        ],
+                    ),
+                    group(
+                        "功能",
+                        vec![
+                            page(4, '\u{E721}', "输入窗"),
+                            page(5, '\u{E945}', "动作"),
+                            page(6, '\u{E77F}', "剪贴板历史"),
+                            page(7, '\u{E7A8}', "截图与贴图"),
+                        ],
+                    ),
+                    group(
+                        "维护",
+                        vec![
+                            page(8, '\u{E74E}', "数据"),
+                            page(9, '\u{E946}', "关于"),
+                        ],
+                    ),
+                ]
+            },
             page: 1,
-            title: "外观".into(),
+            title: if self.1 { "指令" } else { "外观" }.into(),
             items,
             focus: None,
         })
@@ -818,9 +846,12 @@ fn main() {
                 h.set_rounded(true);
                 show(h.hwnd(), 760.0, 480.0, &palette);
             }),
-            "centre" => centre::open(
+            "centre" | "manage" => centre::open(
                 cx,
-                Rc::new(Centre(if dark { Shade::Dark } else { Shade::Light })),
+                Rc::new(Centre(
+                    if dark { Shade::Dark } else { Shade::Light },
+                    surface == "manage",
+                )),
                 "FinalTools",
                 move |h| {
                     let h = h.expect("the window");
