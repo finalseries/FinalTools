@@ -267,8 +267,9 @@ lock_changes() {
     }
     function value(line) { sub(/^[a-z]+ = "/, "", line); sub(/"$/, "", line); return line }
     function odd(n) {
-      if (reading_old) print "0\tthe lockfile before this change has a line cargo does not write for a plain package"
-      else printf "%d\ta line cargo does not write for a plain package\n", n
+      # Without the old packages, every one of the new file would look new.
+      if (reading_old) { print "0\tthe lockfile before this change has a line cargo does not write for a plain package"; exit 0 }
+      printf "%d\ta line cargo does not write for a plain package\n", n
       name = ""
     }
     BEGIN { read_file(old, 1); read_file(ARGV[1], 0) }' "$2" >"$work/lock" || die "awk failed"
