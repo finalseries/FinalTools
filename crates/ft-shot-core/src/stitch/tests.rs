@@ -208,9 +208,10 @@ fn a_side_bar_that_moves_by_itself_is_no_scroll() {
     let page = Page::new(W, 900, Lines::Text, 12, chrome);
     let first = page.view(0, H);
     let mut moved = first.clone();
+    let next = page.view(1, H);
     for y in 0..H {
         let side = y * W * 4..(y * W + W / 5) * 4;
-        moved[side.clone()].copy_from_slice(&page.view(1, H)[side]);
+        moved[side.clone()].copy_from_slice(&next[side]);
     }
     let mut stitcher = Stitcher::new(W, H, &first).unwrap();
     // There is too little beside it to say that nothing was scrolled.
@@ -609,6 +610,57 @@ fn a_part_that_follows_itself_does_not_hide_the_long_way() {
             let mut stitcher = Stitcher::new(W, 240, &view(from)).unwrap();
             assert_eq!(stitcher.feed(&view(to)), Ok(Step::Lost), "{from}");
         }
+    }
+}
+
+/// Something floats in the middle, over all of the page or a part of it. What
+/// was below it before or comes up above it later is the page.
+#[test]
+fn what_floats_in_the_middle_does_not_hide_the_page() {
+    for (from, high) in [(0, 20), (0, 40), (9, 20), (9, 60), (11, 100)] {
+        for by in [15, 50, 90] {
+            let over = |strip: usize, y: usize| strip >= from && (100..100 + high).contains(&y);
+            let view = |top: usize| {
+                drawn(240, |strip, y| {
+                    Some(if over(strip, y) { 5_000 + y } else { y + top })
+                })
+            };
+            let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+            for times in 1..=8 {
+                let step = stitcher.feed(&view(times * by));
+                assert_eq!(step, Ok(Step::Added(by)), "{from}, {high}, {by}");
+            }
+            let height = 240 + 8 * by;
+            let page = drawn(height, |_, y| Some(y));
+            let picture = finish(stitcher).2;
+            // All that was in a frame without anything over it, at some time.
+            for y in 0..height {
+                let seen = (0..=8).map(|times| y.wrapping_sub(times * by));
+                let row = |of: &[u8]| of[y * W * 4..(y + 1) * W * 4].to_vec();
+                if seen.filter(|y| *y < 240).any(|y| !over(11, y)) {
+                    assert!(row(&picture) == row(&page), "{from}, {high}, {by}, row {y}");
+                }
+            }
+        }
+    }
+}
+
+/// The head and the foot of seven strips leave a gap, but not the others.
+#[test]
+fn bars_that_hide_a_part_in_both_frames_are_no_overlap() {
+    let view = |top: usize| {
+        drawn(240, |strip, y| {
+            let bar = strip < 7 && !(60..180).contains(&y);
+            Some(if bar { 5_000 + y } else { y + top })
+        })
+    };
+    for (by, step) in [
+        (140, Step::Lost),
+        (121, Step::Lost),
+        (120, Step::Added(120)),
+    ] {
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert_eq!(stitcher.feed(&view(by)), Ok(step), "{by}");
     }
 }
 
