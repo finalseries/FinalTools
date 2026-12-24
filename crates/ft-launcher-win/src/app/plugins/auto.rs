@@ -41,7 +41,13 @@ fn advance() {
     if !with_live(|l| l.auto.on && l.releases.is_some() && l.key.is_some() && l.job.is_none() && !l.wanted.busy()).unwrap_or(false) {
         return;
     }
-    let next = || with_live(|l| l.auto.rules.next(now(), &l.record, &l.found, l.index.as_ref().map(|(i, at)| (i.plugins.as_slice(), *at)), &in_use)).flatten();
+    let next = || {
+        with_live(|l| {
+            let index = l.index.as_ref().map(|(i, at)| (i.plugins.as_slice(), *at));
+            l.auto.rules.next(now(), &l.record, &l.found, index, l.auto.ready.as_ref().map(|(of, _)| of), &in_use)
+        })
+        .flatten()
+    };
     // The folders are not read every minute while no step can be taken.
     match next() {
         None => return let_go(),
@@ -431,16 +437,34 @@ mod tests {
         over(&data);
     }
 
+    /// Another plug-in of the store's, 0.1.0 here and 0.2.0 in the list.
+    fn another(id: &str) {
+        install_package(&package::read(&package(&Manifest { id: id.into(), version: "0.1.0".into(), ..manifest() })).unwrap(), id);
+        with_live(|l| {
+            let list = &mut l.index.as_mut().unwrap().0.plugins;
+            let entry = Entry { id: id.into(), ..list[0].clone() };
+            list.push(entry);
+        });
+    }
+
+    #[test]
+    fn the_package_in_hand_goes_in_before_another_is_fetched() {
+        let (data, asked) = waiting("auto-in-hand");
+        another("before");
+        assert_eq!(with_live(|l| l.found[0].id.clone()).unwrap(), "before");
+        AWAY.with(|a| a.set(true));
+        tick();
+        let echo = with_live(|l| l.found.iter().find(|f| f.id == "echo").unwrap().plugin.as_ref().unwrap().version.to_string()).unwrap();
+        assert_eq!((echo.as_str(), at_work()), ("0.2.0", true));
+        wait_and_drain();
+        assert_eq!(asked().len(), 1, "the other one's");
+        over(&data);
+    }
+
     #[test]
     fn the_person_back_while_one_goes_in_puts_off_the_next() {
         let (data, asked) = waiting("auto-two");
-        let unit = |version: &str| Manifest { id: "unit".into(), version: version.into(), ..manifest() };
-        install_package(&package::read(&package(&unit("0.1.0"))).unwrap(), "Unit");
-        with_live(|l| {
-            let list = &mut l.index.as_mut().unwrap().0.plugins;
-            let of_unit = Entry { id: "unit".into(), ..list[0].clone() };
-            list.push(of_unit);
-        });
+        another("unit");
         WITHDRAW.with(|w| {
             *w.borrow_mut() = Some(Box::new(|_: &str| {
                 AWAY.with(|a| a.set(false));
