@@ -4,6 +4,10 @@
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 [-SkipTests] [-SkipTagCheck] [-SkipSign] [-OutDir <folder>]
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Publish -Notes <release notes file>
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Review
+#
+# -Review only lists what the owner reads before a release: the changes since the previous release that a "release" rule
+# of .github\cleanroom\redline-rust-desktop.txt covers. A normal run prints the same list before the publish command.
 #
 # Steps, each stopping the script on failure:
 #   1. the working tree is clean; the version is read from Cargo.toml ([package] version);
@@ -37,6 +41,7 @@ param(
   [switch]$SkipTagCheck,
   [switch]$SkipSign,
   [string]$CheckBinaries,
+  [switch]$Review,
   [string]$OutDir = "target\installer",
   [ValidatePattern('\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z')]
   [string]$MinimumVersion
@@ -225,6 +230,44 @@ function Assert-ReleaseBinaries([string]$launcher, [string]$helper, [string]$ver
   Write-Host "ft-screenshot.exe imports passed"
 }
 
+# The changes since the previous release tag that a "release" rule covers. They merged without the owner's approval.
+function Show-ReleaseReview {
+  $previous = git describe --tags --abbrev=0 --match 'v[0-9]*' 'HEAD^'
+  if ($LASTEXITCODE -ne 0 -or -not $previous) { throw "no earlier release tag before HEAD (git fetch --tags)" }
+  $rules = @(Get-Content "$root\.github\cleanroom\redline-rust-desktop.txt" | Where-Object { $_ -match '^release\s+\S+\s+\S' })
+  if (-not $rules) { throw "redline-rust-desktop.txt holds no release rule" }
+  $encoding = [Console]::OutputEncoding
+  [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+  try {
+    $files = @(git -c core.quotepath=off diff --name-only --no-renames $previous HEAD)
+    if ($LASTEXITCODE -ne 0) { throw "git diff $previous HEAD failed" }
+    Write-Host ""
+    Write-Host "== to review before this release: $previous to HEAD"
+    $any = $false
+    foreach ($rule in $rules) {
+      $null, $name, $regex = $rule.Trim() -split '\s+', 3
+      $hit = @($files | Where-Object { $_ -match $regex })
+      if (-not $hit) { continue }
+      $any = $true
+      Write-Host ""
+      Write-Host "[$name]"
+      foreach ($f in $hit) { Write-Host "  $f" }
+      $commits = @(git log --format='%h %s' "$previous..HEAD" -- $hit)
+      if ($LASTEXITCODE -ne 0) { throw "git log failed" }
+      foreach ($c in $commits) { Write-Host "    $c" }
+    }
+    if (-not $any) { Write-Host "nothing" }
+    Write-Host ""
+  } finally {
+    [Console]::OutputEncoding = $encoding
+  }
+}
+
+if ($Review) {
+  Show-ReleaseReview
+  return
+}
+
 if ($PSBoundParameters.ContainsKey('CheckBinaries')) {
   if ($Publish) { throw "-CheckBinaries cannot be combined with -Publish" }
   $folder = (Resolve-Path -LiteralPath $CheckBinaries).Path
@@ -358,6 +401,7 @@ if ($SkipSign) {
 }
 
 # 9. Publishing, only when asked.
+Show-ReleaseReview
 $quoted = ($assets | ForEach-Object { "`"$_`"" }) -join ' '
 $command = "gh release create $tag $quoted -R $Repo --verify-tag --title `"FinalTools $version`" --notes-file `"<notes>`""
 if ($Publish) {

@@ -10,9 +10,17 @@
 #   added <name> <regex>   an added line
 #   added-code <name> <regex>  an added line outside Rust test code (redline-guard.sh says what counts)
 #   keep <name> <regex>    the number of matching lines in a changed file must not drop
+#   keep-total <name> <regex>  the same for all changed files together, so moving lines between files is fine
+#   keep-total-minus <name> <regex>  matching lines count against the keep-total rule of that name,
+#                          for example an attribute that skips a test
+#   keep-total-files <regex>  the keep-total rules count only these paths; without it, every changed file
+#   lock <name> <regex>    a Cargo lockfile that gains a third-party package, or takes one from another source
+#   release <name> <regex> a changed path that does not stop the merge: the job lists it for the review before
+#                          the next release
 #
 # <name> is lower-case letters and hyphens and appears in the job log. <regex> is a POSIX
 # extended regular expression. Paths match in any letter case, lines match exactly.
+# "lock", "release" and "keep-total-files" take a regex for paths.
 # Paths that policy.txt marks "strict" are always a hard red line.
 
 approver yohaneowo
@@ -24,7 +32,8 @@ path agent-rules (^|/)(AGENTS|CLAUDE)(\.[^/]*)?\.md$|(^|/)\.(claude|codex|cursor
 path git-config (^|/)\.git(attributes|modules)$
 path secret-file (^|/)\.env(\.[^/]*)?$|\.(pem|key|pfx|p12|jks)$
 
-deleted deleted-test (^|/)(tests?|__tests__|e2e)/|(^|[/._-])(tests?|spec)\.[^/]+$
+# A deleted or moved Rust test is counted by the keep-total rules of redline-rust-desktop.txt instead.
+deleted deleted-test (^|/)(tests?|__tests__|e2e)/.*([^s]|[^r]s|[^.]rs)$
 
 added secret -----BEGIN [A-Z ]*PRIVATE KEY-----
 added secret (^|[^A-Za-z0-9])(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22}|sk-[A-Za-z0-9_-]{20})
