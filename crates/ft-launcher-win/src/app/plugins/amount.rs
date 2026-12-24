@@ -40,33 +40,22 @@ fn starts_number(text: &str) -> bool {
 }
 
 /// What may come after the number or the sum the text begins with. There is more than one answer: `100m` is an amount of `m`,
-/// or a hundred million of something, and `3万事达` may be 3 of `万事达`.
+/// or a hundred million of something, and `3万事达` may be 3 of `万事达`. A sum has to be all there: `100 +` and `(100` are not.
 fn after_amount(text: &str) -> Vec<&str> {
     let mut found = Vec::new();
     if !starts_number(text.trim_start_matches(['(', ' '])) {
         return found;
     }
+    // Whether a number or a bracket just ended, so that an operator may follow, and how many brackets are open.
+    let (mut value, mut open) = (false, 0);
     for (at, c) in text.char_indices() {
-        let (amount, rest) = text.split_at(at);
-        if is_whole(amount) {
-            found.push(rest.trim_start());
+        if value && open == 0 && !c.is_whitespace() {
+            let (amount, rest) = text.split_at(at);
+            found.push(rest);
             // `20k usd`, but not `20krw`.
             let short = rest.strip_prefix(['k', 'w', 'm']).filter(|r| amount.ends_with(|c: char| c.is_ascii_digit()) && !r.starts_with(in_word));
             found.extend(short.map(str::trim_start));
         }
-        if !(c.is_ascii_digit() || c.is_whitespace() || ".,()+-*/×÷百千万亿".contains(c)) {
-            break;
-        }
-    }
-    found
-}
-
-/// Whether a number or a sum is all there: `100 +` and `(100` are not.
-fn is_whole(sum: &str) -> bool {
-    // Whether a number or a bracket just ended, so that an operator may follow.
-    let mut value = false;
-    let mut open = 0;
-    for c in sum.chars().filter(|c| !c.is_whitespace()) {
         match c {
             '0'..='9' => value = true,
             '.' | ',' => {}
@@ -76,10 +65,11 @@ fn is_whole(sum: &str) -> bool {
             '+' | '-' | '*' | '/' | '×' | '÷' if value => value = false,
             // A sign.
             '+' | '-' => {}
-            _ => return false,
+            c if c.is_whitespace() => {}
+            _ => break,
         }
     }
-    value && open == 0
+    found
 }
 
 /// A word goes on until something else: `100 users` is no amount of `us`.
