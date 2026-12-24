@@ -8,6 +8,7 @@
 #   except <regex>         a path that "path" rules skip
 #   deleted <name> <regex> a deleted path, or the old name of a rename
 #   added <name> <regex>   an added line
+#   added-code <name> <regex>  an added line outside Rust test code (redline-guard.sh says what counts)
 #   keep <name> <regex>    the number of matching lines in a changed file must not drop
 #
 # <name> is lower-case letters and hyphens and appears in the job log. <regex> is a POSIX

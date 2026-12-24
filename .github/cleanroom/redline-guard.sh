@@ -16,6 +16,7 @@
 #   path rules     a changed path (added, modified or deleted)
 #   deleted rules  a deleted path
 #   added rules    an added line
+#   added-code     an added line outside Rust test code, or a line that stops being test code
 #   keep rules     a changed file with fewer matching lines than before
 # Output names the file, line number and rule. It never prints the line itself,
 # which may hold a credential.
@@ -71,7 +72,8 @@ esac
 # ---------------------------------------------------------------- rules
 
 approvers=() strict=() excepts=()
-path_n=() path_re=() deleted_n=() deleted_re=() added_n=() added_re=() keep_n=() keep_re=()
+path_n=() path_re=() deleted_n=() deleted_re=() added_n=() added_re=()
+code_n=() code_re=() keep_n=() keep_re=()
 
 # "<key> <rest>" lines; '#' starts a comment line; blanks at both ends go.
 # Calls <handler> <key> <rest> for each.
@@ -96,7 +98,7 @@ rule_line() {
   case "$key" in
     approver) approvers+=("$rest"); return ;;
     except) name=except re=$rest ;;
-    path | deleted | added | keep)
+    path | deleted | added | added-code | keep)
       name=${rest%%[[:space:]]*}
       re=${rest#"$name"}
       re="${re#"${re%%[![:space:]]*}"}"
@@ -111,6 +113,7 @@ rule_line() {
     path) path_n+=("$name"); path_re+=("$re") ;;
     deleted) deleted_n+=("$name"); deleted_re+=("$re") ;;
     added) added_n+=("$name"); added_re+=("$re") ;;
+    added-code) code_n+=("$name"); code_re+=("$re") ;;
     keep) keep_n+=("$name"); keep_re+=("$re") ;;
   esac
 }
@@ -165,6 +168,42 @@ blob_to() {
   esac
 }
 
+# without_tests <path> <file> <out>: the file with its Rust test code blanked, line numbers kept.
+# Test code is a .rs file in a tests/ directory that is not below a src/, and an inline module
+# whose #[cfg(test)] and "mod name {" start in the first column. The module ends at the first
+# line that starts there with a "}", an attribute or an item. So text in a string can end it
+# early, which reports too much. Every other layout, such as "mod tests;", counts as shipped code.
+without_tests() {
+  if [[ $1 =~ (^|/)tests/.*\.rs$ && ! $1 =~ (^|/)src/ ]]; then : >"$3"; return; fi
+  if [[ $1 != *.rs ]]; then cat "$2" >"$3"; return; fi
+  awk '
+    { line = $0; sub(/\r$/, "", line) }
+    inside && line ~ /^(}|#|(pub|fn|use|mod|impl|struct|enum|union|const|static|type|trait|unsafe|extern|async|macro_rules)([^A-Za-z0-9_]|$))/ { inside = 0 }
+    inside { print ""; next }
+    { print }
+    line == "#[cfg(test)]" { marked = 1; next }
+    marked && line ~ /^#\[[^][]*\]$/ { next }
+    marked && line ~ /^(pub(\([a-z]+\))? )?mod [A-Za-z0-9_]+ \{$/ { inside = 1 }
+    { marked = 0 }' "$2" >"$3" || die "awk failed"
+}
+
+# The added lines of $work/patch go to $work/added, their line numbers to $work/numbers.
+split_patch() {
+  : >"$work/added"; : >"$work/numbers"
+  awk -v added="$work/added" -v numbers="$work/numbers" '
+    /^diff --git / { body = 0; next }
+    /^@@ / { body = 1; n = $3; sub(/^\+/, "", n); sub(/,.*/, "", n); n += 0; next }
+    body && /^\+/ { print substr($0, 2) > added; print n++ > numbers }' "$work/patch" || die "awk failed"
+}
+# added_hits <name> <regex> <path>: a hit for each of them that matches.
+added_hits() {
+  local at
+  grep_to "$work/found" -anE -e "$2" "$work/added"
+  while IFS=: read -r at _; do
+    hit "$1" "$3" "$(sed -n "${at}p" "$work/numbers")" "added a line this rule covers"
+  done <"$work/found"
+}
+
 printf 'redline-guard: base %s, merge base %s, head %s, rule set %s\n' "$base_sha" "$mb" "$head_sha" "$project"
 
 git diff --raw -z --no-abbrev --no-renames "$mb" "$head_sha" >"$work/raw" || die "git diff failed"
@@ -193,20 +232,23 @@ while IFS= read -r -d '' meta; do
   : >"$work/patch"
   [ "$status" = D ] || git --literal-pathspecs diff --text --no-ext-diff --no-textconv --no-color --no-renames \
     --src-prefix=a/ --dst-prefix=b/ -U0 "$mb" "$head_sha" -- "$path" >"$work/patch" || die "git diff failed"
-  : >"$work/added"; : >"$work/numbers"
-  awk -v added="$work/added" -v numbers="$work/numbers" '
-    /^diff --git / { body = 0; next }
-    /^@@ / { body = 1; n = $3; sub(/^\+/, "", n); sub(/,.*/, "", n); n += 0; next }
-    body && /^\+/ { print substr($0, 2) > added; print n++ > numbers }' "$work/patch" || die "awk failed"
-  for i in ${added_re[@]+"${!added_re[@]}"}; do
-    grep_to "$work/found" -anE -e "${added_re[i]}" "$work/added"
-    while IFS=: read -r at _; do
-      hit "${added_n[i]}" "$path" "$(sed -n "${at}p" "$work/numbers")" "added a line this rule covers"
-    done <"$work/found"
-  done
+  split_patch
+  for i in ${added_re[@]+"${!added_re[@]}"}; do added_hits "${added_n[i]}" "${added_re[i]}" "$path"; done
 
   blob_to "$work/old" "$omode" "$osha"
   blob_to "$work/new" "$nmode" "$nsha"
+  # The same without test code on either side. Test code that becomes shipped code, for
+  # example when only its #[cfg(test)] goes, shows up here as added lines.
+  if [ "${#code_re[@]}" -gt 0 ] && [ "$status" != D ]; then
+    without_tests "$path" "$work/old" "$work/old-code"
+    without_tests "$path" "$work/new" "$work/new-code"
+    rc=0
+    git diff --no-index --text --no-ext-diff --no-textconv --no-color -U0 \
+      "$work/old-code" "$work/new-code" >"$work/patch" || rc=$?
+    [ "$rc" -le 1 ] || die "git diff failed"
+    split_patch
+    for i in "${!code_re[@]}"; do added_hits "${code_n[i]}" "${code_re[i]}" "$path"; done
+  fi
   for i in ${keep_re[@]+"${!keep_re[@]}"}; do
     grep_to "$work/n-old" -acE -e "${keep_re[i]}" "$work/old"
     grep_to "$work/n-new" -acE -e "${keep_re[i]}" "$work/new"
