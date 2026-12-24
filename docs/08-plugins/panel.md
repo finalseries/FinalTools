@@ -46,7 +46,7 @@ The plug-in says what is there and what it says; the panel decides the rest.
 | `actions` | A bar 44 units high under the panel, off the scrolling part, with a hairline over it: at the right the first action as a pill of the accent (a `danger` one is not filled, its words are in the warning colour), with `Ctrl+Enter` in it, and before it, when there is more than one action, 操作 `Ctrl+K`, which opens the menu of them all, each with its keys |
 | a kind this program does not know | One line in the hint style: 这一部分要用更新版本的 FinalTools 才能显示 |
 | `gallery` | Tiles of one size in the plug-in's columns, sharing the width: the picture whole in a place 104 units high, a line in the hint style under it. A `busy` tile has the sweep of a progress bar along its bottom, a `failed` one a mark, over its picture if it has one, and its line in the warning colour. The chosen tile has a frame in the accent, paler while the gallery has not the focus; with none chosen the focus is a frame around them all. It does not scroll by itself |
-| `picture` | 160 units high (`large`: 300), scaled down to fit, the caption under it in the hint style; a placeholder box until the picture is there |
+| `picture` | 160 units high (`large`: 300), scaled down to fit, the caption under it in the hint style; a placeholder box until the picture is there. Its `spots` lie on the picture as it is drawn, not on the room beside it: the pointer over one is a hand and a tint, and the focus is a frame in the accent while the keyboard is what is used. A press counts when it is let go on the spot it began on |
 | `icon` | Scaled down to fit a box of 40 by 24 units, the same for all, so that rows of them line up; the box is empty until the picture is there |
 | `divider` | A hairline in the border colour |
 
@@ -85,6 +85,7 @@ first (as it did before) and, while a panel is open:
 - **Left** and **Right** in a choice choose the option beside. In a gallery the four arrows choose the tile beside, above or
   below, which is brought into sight; Up from its first row and Down from its last go on to the next control. Both go from
   what the tree says is chosen. **Enter** in a gallery tells the chosen tile again, once it is in sight, and in a choice does nothing; with none chosen neither tells anything.
+- **Tab** stops at each spot of a picture, in their order, and **Enter** presses the focused one, as a button.
 - **Space** and **Enter** switch a focused toggle and open a focused select's menu, once however long they are held, and only
   while it is in sight, as for a button below.
 - **The first action** is done by **Ctrl+Enter** from anywhere, and by **Enter** in the input box; **Ctrl+K** opens the menu of

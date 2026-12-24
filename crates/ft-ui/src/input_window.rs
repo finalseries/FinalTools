@@ -1163,7 +1163,7 @@ mod tests {
                         node("busy", Kind::Progress { value: None }),
                         // Off, so that the list stays the last control.
                         slider("slide", 40, false),
-                        node("pic", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(7) }, caption: "预览".into(), large: false }),
+                        node("pic", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(7) }, caption: "预览".into(), large: false, spots: vec![] }),
                         node("sep", Kind::Divider),
                         node("hint", Kind::Text { text: "一行\n两行".into(), style: TextStyle::Hint }),
                     ],
@@ -1392,6 +1392,62 @@ mod tests {
         let (_shared, view, _window) = panel_window(cx, host);
         let marked = |id: &str| view.read_with(cx, |v, _| v.panel.drawn(&format!("g/{id}/failed"))).is_some();
         assert_eq!([marked("with"), marked("without"), marked("well")], [true, true, false]);
+    }
+
+    /// A spot lies on the picture as it is drawn, not on the room beside it. It is pressed with the pointer, which has to be let
+    /// go on it, and with Tab and Enter; a press beside it, or in the corner of a round one, is none.
+    #[gpui::test]
+    fn a_spot_of_a_picture_is_a_button(cx: &mut TestAppContext) {
+        let picture = pui::Picture::Sent { picture: PictureId(7) };
+        let tree = |ids: &[&str]| {
+            let spot = |(i, id): (usize, &&str)| pui::Spot { id: (*id).into(), x: 0.5 * i as f32, y: 0.0, width: 0.5, height: 1.0, round: i == 0 };
+            Tree { root: node("pic", Kind::Picture { picture, caption: String::new(), large: true, spots: ids.iter().enumerate().map(spot).collect() }) }
+        };
+        let host = PanelHost::open(tree(&["go", "past"]));
+        // Twice as large as there is room for: 300 by 300 in the middle.
+        host.pictures.borrow_mut().push((picture, Picture::from_premultiplied_bgra(600, 600, &[0; 600 * 600 * 4]).expect("a picture")));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let drawn = |id: &str, cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap();
+        let (room, go, past) = (drawn("pic", cx), drawn("pic/go", cx), drawn("pic/past", cx));
+        assert_eq!((go.size, past.size), (gpui::size(px(150.0), px(300.0)), gpui::size(px(150.0), px(300.0))));
+        assert_eq!((go.right(), past.left()), (room.center().x, room.center().x));
+        {
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let picture = cx.debug_bounds("ft-plugin-picture").expect("the picture");
+            assert_eq!((picture.size.height, picture.center()), (px(300.0), room.center()), "the picture is where its spots are");
+        }
+        let clicked = |spot: &str| PanelEvent::Component(pui::Event::SpotClicked { id: "pic".into(), spot: spot.into() });
+        host.told();
+        {
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let inside = px(4.0);
+            let mut told = |at| {
+                cx.simulate_click(at, Modifiers::none());
+                host.told()
+            };
+            assert_eq!(told(go.center()), [clicked("go")]);
+            assert_eq!(told(point(go.left() + inside, go.center().y)), [clicked("go")], "its edge");
+            assert_eq!(told(point(go.left() + inside, go.top() + inside)), [], "the corner of a round one");
+            assert_eq!(told(point(past.right() - inside, past.top() + inside)), [clicked("past")], "the corner of one that is not");
+            assert_eq!(told(point(room.left() + inside, room.center().y)), [], "beside the picture");
+            cx.simulate_mouse_down(go.center(), MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(past.center(), MouseButton::Left, Modifiers::none());
+            assert_eq!(host.told(), [], "let go on another");
+        }
+        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("pic/go"), "a press takes the focus");
+        cx.simulate_keystrokes(window, "enter tab enter");
+        assert_eq!(host.told(), [clicked("go"), clicked("past")]);
+        // The pictures of a dial that moves come with trees: what is pressed stays so, as long as it is there.
+        let hold = |cx: &mut TestAppContext, then: &[&str]| {
+            gpui::VisualTestContext::from_window(window, cx).simulate_mouse_down(go.center(), MouseButton::Left, Modifiers::none());
+            *host.tree.borrow_mut() = Some(Rc::new(tree(then)));
+            redraw(cx, &view, window);
+            gpui::VisualTestContext::from_window(window, cx).simulate_mouse_up(go.center(), MouseButton::Left, Modifiers::none());
+            host.told()
+        };
+        assert_eq!(hold(cx, &["go"]), [clicked("go")]);
+        assert_eq!(hold(cx, &["other"]), [], "another took its place");
+        assert!(box_focused(cx, &view, window), "and the focus went back to the box");
     }
 
     /// Many options with little room go on under each other and stay in the panel.
