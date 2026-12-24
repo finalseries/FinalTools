@@ -731,12 +731,12 @@ fn p03_a_plug_in_is_updated_while_the_person_is_away() {
 /// 全部更新 on 已安装 in the real program: of three plug-ins an update waits for, the two that need no answer go in one after
 /// the other on one press, each fetched once; the one that starts to run all the time stays under 有更新 and is named.
 #[test]
-fn p04_all_the_updates_go_in_on_one_press() {
+fn p05_all_the_updates_go_in_on_one_press() {
     let _one = serial();
     let _desk = Desk::new();
     let pair = KeyPair::generate().unwrap();
     let server = Server::start(vec![]);
-    let setup = Setup::new("plugins-p04");
+    let setup = Setup::new("plugins-p05");
     std::fs::write(setup.data.join(STORE_TEST_FILE), format!("url\t{}\nkey\t{}\n", server.releases(), hex::encode(&pair.public().unwrap()))).unwrap();
     let of = |id: &str, name: &str, version: &str| Manifest { id: id.into(), name: name.into(), version: version.into(), keywords: vec![id.into()], ..shell_manifest() };
     // 0.1.0 of each, as the store leaves them.
