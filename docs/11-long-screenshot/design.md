@@ -25,7 +25,7 @@ The button is off while there are marks, for they would stay in place over a pag
 | 向下滚动页面 | The first frame is there. Nothing was added yet |
 | 1200 × 5400 | The size so far |
 | 请继续向下滚动 | The view is above the end of the picture. Nothing is added twice |
-| 接不上，请往回滚一点 | For 0.4 seconds no frame has fitted the picture. Scrolling back to the last part goes on from there. Pressing 完成 within that time shows this first, and pressing it again finishes without the last view |
+| 接不上，请往回滚一点 | For 0.4 seconds no frame has fitted the picture. Scrolling back to the last part goes on from there. Pressing 完成 within that time shows this first, and pressing it again finishes without the last view. The same goes for the next line |
 | 已到长度上限，请完成 | 512 MiB of pixels, the longest side a pin can have, or no more memory |
 
 ## 2. What it does not do

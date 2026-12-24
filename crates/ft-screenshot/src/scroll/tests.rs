@@ -170,21 +170,26 @@ fn a_button_acts_on_a_whole_click_and_escape_cancels() {
 }
 
 #[test]
-fn finishing_right_after_a_jump_says_so_first() {
+fn finishing_without_the_last_view_says_so_first() {
     let mut p = Progress::new(rect(0, 0, SIDE as i32, SIDE as i32));
     p.frame(&page(500), 0).unwrap();
     p.frame(&page(560), 10).unwrap();
-    assert!(!p.just_lost());
+    let grown = Status::Size(SIDE, SIDE + 60);
+    // The bar may be one frame behind with the size. That is no loss.
+    assert!(p.settled(Some(&Status::Start)));
     p.frame(&page(9_000), 20).unwrap();
-    assert_eq!(p.status(), &Status::Size(SIDE, SIDE + 60));
-    assert!(p.just_lost());
+    assert_eq!(p.status(), &grown);
+    assert!(!p.settled(Some(&grown)));
     assert_eq!(p.status(), &Status::Lost);
     // The second press means it, and going back is still possible.
     p.frame(&page(9_000), 30).unwrap();
-    assert!(!p.just_lost());
+    assert!(p.settled(Some(&Status::Lost)));
     p.frame(&page(600), 40).unwrap();
     assert_eq!(p.status(), &Status::Size(SIDE, SIDE + 100));
-    assert!(!p.just_lost());
+    assert!(p.settled(Some(&Status::Lost)));
+    p.fill_up();
+    assert!(!p.settled(Some(&grown)));
+    assert!(p.settled(Some(&Status::Full)));
 }
 
 const SIDE: usize = 240;
@@ -225,7 +230,6 @@ fn progress_says_what_to_do_and_keeps_the_picture_until_it_is_pinned() {
     assert_eq!(p.status(), &Status::Lost);
     p.frame(&page(560), 1_500).unwrap();
     assert_eq!(p.status(), &Status::Size(SIDE, SIDE + 60));
-    assert!(!p.just_lost());
     // The patience starts anew.
     p.frame(&page(9_000), 1_600).unwrap();
     assert_eq!(p.status(), &Status::Size(SIDE, SIDE + 60));

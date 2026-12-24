@@ -151,9 +151,17 @@ impl Pair<'_> {
 
     /// What is not blank mostly stayed: a caret, a hover or a video, not a
     /// scroll that went too far. A side bar can not speak for the page beside
-    /// it, nor can the bars above and below.
+    /// it, nor can the bars above and below. What is there more than once, such
+    /// as the lines of a table, looks as if it stayed wherever the page is.
     fn mostly_fixed(&self) -> bool {
         let height = self.old.len();
+        let mut seen: HashMap<(usize, u64), usize> = HashMap::new();
+        for row in self.old {
+            for (s, cell) in row.iter().enumerate() {
+                *seen.entry((s, cell.mark)).or_default() += 1;
+            }
+        }
+        let stayed = |y: usize, s: usize| self.fixed(y, s) && seen[&(s, self.old[y][s].mark)] == 1;
         let changed = |y: usize, s: usize| self.old[y][s] != self.new[y][s];
         let mut rows = (0..height).filter(|&y| (0..STRIPS).any(|s| changed(y, s)));
         let Some(first) = rows.next() else {
@@ -162,13 +170,13 @@ impl Pair<'_> {
         let part = first..=rows.next_back().unwrap_or(first);
         let bars = (0..height)
             .filter(|y| !part.contains(y))
-            .filter(|&y| (0..STRIPS).any(|s| self.fixed(y, s)));
+            .filter(|&y| (0..STRIPS).any(|s| stayed(y, s)));
         if bars.count() > part.clone().count() {
             return true;
         }
         let (mut stay, mut go) = (0, 0);
         for s in 0..STRIPS {
-            let fixed = part.clone().filter(|&y| self.fixed(y, s)).count();
+            let fixed = part.clone().filter(|&y| stayed(y, s)).count();
             let changed = part.clone().filter(|&y| changed(y, s)).count();
             stay += usize::from(fixed > 0 && fixed >= changed);
             go += usize::from(changed > fixed);
@@ -180,11 +188,6 @@ impl Pair<'_> {
         if self.old == self.new {
             return Match::Still;
         }
-        let none = if self.mostly_fixed() {
-            Match::Still
-        } else {
-            Match::Lost
-        };
         // A browser puts a bar that stays on whole pixels by itself, so it can
         // go back and forth by one row while the page scrolls by many.
         let (near, far): (Vec<_>, Vec<_>) = self.votes().into_iter().partition(|v| v.0.abs() == 1);
@@ -208,7 +211,11 @@ impl Pair<'_> {
                 Some(shift) => return Match::Up(shift),
             }
         }
-        none
+        if self.mostly_fixed() {
+            Match::Still
+        } else {
+            Match::Lost
+        }
     }
 
     /// Every row of the overlap, not only those that voted.
@@ -258,11 +265,12 @@ impl Pair<'_> {
         let others: usize = left.clone().map(other).sum();
         let still = left.clone().filter(|&s| side(s)).count();
         let against = left.filter(|&s| side(s) || other(s) >= PROOF).count();
-        let most = 2 * moving.count();
+        let moving = moving.count();
         // Strips that show something else can be a video or a bar that trembles.
-        // Those are few, or have few rows.
-        let sure = still < most
-            && (against < most || others < 2 * right)
+        // Those are few, or a small part of a picture where many strips move.
+        let small = others < right && against <= 3 * moving;
+        let sure = still < 2 * moving
+            && (against < 2 * moving || small)
             // One row alone is only a scroll if most of the part goes along.
             && (up > 1 || right > others + stays.iter().sum::<usize>());
         sure.then_some(shift)

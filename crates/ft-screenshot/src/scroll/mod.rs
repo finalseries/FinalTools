@@ -200,7 +200,7 @@ impl Scrolling {
             self.read()?;
             self.next = crate::now() + REST;
         }
-        if finish && !self.progress.just_lost() && self.finish(board) {
+        if finish && self.progress.settled(self.shown.as_ref()) && self.finish(board) {
             return Ok(true);
         }
         self.show_status()?;

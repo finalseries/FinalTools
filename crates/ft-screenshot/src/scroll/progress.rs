@@ -88,6 +88,12 @@ impl Progress {
         Ok(())
     }
 
+    /// As if the next rows had no room.
+    #[cfg(test)]
+    pub fn fill_up(&mut self) {
+        self.status = Status::Full;
+    }
+
     /// There was no frame, or none that fits.
     pub fn missed(&mut self, now: u64) {
         let since = *self.lost.get_or_insert(now);
@@ -96,14 +102,15 @@ impl Progress {
         }
     }
 
-    /// Whether the last view is not in the picture and nobody said so yet. It
-    /// says so now, and whoever wants to finish without that view can.
-    pub fn just_lost(&mut self) -> bool {
-        let news = self.lost.is_some() && self.status != Status::Lost;
-        if news {
+    /// Whether it can end here. Not if the last view is not in the picture and
+    /// that is news to the user, who saw `shown`. Then it is the status now,
+    /// and to finish once more is to go without that view.
+    pub fn settled(&mut self, shown: Option<&Status>) -> bool {
+        if self.lost.is_some() {
             self.status = Status::Lost;
         }
-        news
+        let missing = matches!(self.status, Status::Lost | Status::Full);
+        !missing || shown == Some(&self.status)
     }
 
     /// Hands the picture to `take`, which says whether it worked out. It is

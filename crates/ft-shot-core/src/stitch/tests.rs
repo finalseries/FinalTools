@@ -306,6 +306,34 @@ fn a_long_side_bar_beside_a_short_text_does_not_stop_it() {
     }
 }
 
+/// Every sixth row of the others is new, so one full strip has more to show.
+#[test]
+fn a_full_strip_that_rolls_does_not_outweigh_the_others() {
+    for every in [6, 12, 18] {
+        let view = |top: usize| {
+            drawn(240, |strip, y| match strip {
+                1 => Some(y + top),
+                _ => (y % every == 0).then_some(3_000 + y + top * 1_000),
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert_eq!(stitcher.feed(&view(6)), Ok(Step::Lost), "{every}");
+    }
+}
+
+/// The lines between the columns are the same in every row.
+#[test]
+fn the_lines_of_a_table_do_not_hide_that_it_went_too_far() {
+    let view = |page: usize| {
+        drawn(240, |strip, y| match strip {
+            0..8 => Some(7),
+            _ => Some(1_000 * page + y),
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(1)).unwrap();
+    assert_eq!(stitcher.feed(&view(2)), Ok(Step::Lost));
+}
+
 /// Together they go from edge to edge, and still the page between them stays.
 #[test]
 fn bands_that_roll_at_both_edges_are_no_scroll() {
