@@ -371,6 +371,15 @@ fn the_preview_shows_the_end_of_the_picture_and_where_to_go_back_to() {
     }
 }
 
+/// Lets other threads go on, and fails if what a test waits for does not come.
+fn in_time() -> impl Fn() {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    move || {
+        assert!(std::time::Instant::now() < end, "waited too long");
+        std::thread::yield_now();
+    }
+}
+
 /// What a reader makes of `views`, which fail when there are no more. Up to and
 /// with the first failure at the end.
 fn read_all(views: Vec<Result<Option<u8>, Notice>>) -> String {
@@ -381,7 +390,9 @@ fn read_all(views: Vec<Result<Option<u8>, Notice>>) -> String {
     };
     let reader = Reader::with(read).unwrap();
     let mut seen = String::new();
+    let in_time = in_time();
     while !seen.contains('!') {
+        in_time();
         for frame in reader.waiting() {
             match frame {
                 Frame::New(pixels) => seen += &pixels[0].to_string(),
@@ -391,7 +402,6 @@ fn read_all(views: Vec<Result<Option<u8>, Notice>>) -> String {
                 Frame::Failed(_) => seen.push('F'),
             }
         }
-        std::thread::yield_now();
     }
     // It waits for room by now, and must not wait for ever.
     drop(reader);
@@ -545,15 +555,15 @@ fn only_so_many_frames_are_held_at_a_time() {
         Ok(Some(n.to_le_bytes().to_vec()))
     };
     let reader = Reader::with(read).unwrap();
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let in_time = in_time();
     let mut taken = 0;
     while taken < 7 {
+        in_time();
         for _ in reader.waiting() {
             taken += 1;
             // Three that wait, and one that is to be handed over.
             while count.load(Ordering::SeqCst) < taken + 4 {
-                assert!(std::time::Instant::now() < end, "{taken}");
-                std::thread::yield_now();
+                in_time();
             }
             // Time for one too many.
             std::thread::sleep(std::time::Duration::from_millis(5));
