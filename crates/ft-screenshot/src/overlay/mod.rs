@@ -131,6 +131,7 @@ pub(crate) struct Overlay<F = Frozen> {
     pressed: Cell<Option<Button>>,
     pending: Cell<Option<Button>>,
     recognition: Cell<Recognition>,
+    scroll: Cell<bool>,
     paused: Cell<bool>,
     #[cfg(test)]
     away: Cell<bool>,
@@ -150,7 +151,7 @@ pub(crate) struct Overlay<F = Frozen> {
     frozen_at: u64,
 }
 
-fn snapshot() -> Result<Layout, Notice> {
+pub(crate) fn snapshot() -> Result<Layout, Notice> {
     let displays = enumerate_displays()?;
     let monitors = displays
         .monitors()
@@ -371,6 +372,7 @@ impl<F: Background> Overlay<F> {
             pressed: Cell::new(None),
             pending: Cell::new(None),
             recognition: Cell::default(),
+            scroll: Cell::default(),
             paused: Cell::default(),
             #[cfg(test)]
             away: Cell::default(),
@@ -394,6 +396,13 @@ impl<F: Background> Overlay<F> {
             .iter()
             .find(|p| p.window.0 == fg)
             .map_or(self.primary, |p| p.window.0)
+    }
+
+    /// The region to go on with as a long picture, once this has finished, and
+    /// whether the pin stays on top.
+    pub fn scroll(&self) -> Option<(DesktopRect, bool)> {
+        let rect = self.region.borrow().rect()?;
+        self.scroll.get().then_some((rect, self.topmost))
     }
 
     pub fn merge_state(&self, mut state: State) -> State {

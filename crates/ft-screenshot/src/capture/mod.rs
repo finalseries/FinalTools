@@ -59,6 +59,19 @@ pub fn freeze_after(
     acquire(input_desktop, flush, monitors, native::read)
 }
 
+/// The pixels of an area as they are now. None as for `freeze`.
+pub fn read(rect: DesktopRect) -> Result<Option<Dib>, Notice> {
+    if !input_desktop() {
+        return Ok(None);
+    }
+    let pixels = native::read(rect);
+    if input_desktop() {
+        pixels.map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 fn acquire<P: AsRef<[u8]>>(
     allowed: impl Fn() -> bool,
     flush: impl FnOnce() -> Result<(), Notice>,

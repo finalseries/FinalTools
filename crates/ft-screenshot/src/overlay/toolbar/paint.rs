@@ -97,6 +97,7 @@ fn icon_of(button: Button) -> Option<Icon> {
         },
         Button::Undo => Icon::Undo,
         Button::Redo => Icon::Redo,
+        Button::Scroll => Icon::Scroll,
         Button::Recognize => Icon::Recognize,
         Button::Output(Selection::Pin) => Icon::Pin,
         Button::Output(_) => Icon::Save,

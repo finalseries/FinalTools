@@ -9,5 +9,6 @@ pub mod pin;
 pub mod region;
 pub mod settings;
 pub mod source;
+pub mod stitch;
 pub mod watch;
 pub mod wire;
