@@ -1323,5 +1323,5 @@ behaves*? Then it is a setting.
   backup takes it along. Nothing is asked of the site before the first 登录; after it, once an hour at most as the centre opens and
   once a minute at most as the account's page does. A site that does not answer signs nobody out; one that no longer knows the
   token does. 退出登录 is at once here, and says so when the site could not be told. A test build reaches only a loopback
-  address (`account-test.txt`) and opens no browser. Section 1.2 of the spec leaves accounts and a picture out;
-  the owner asked for them after it was written, and its text, with `specs/GAPS.md`'s question, is theirs to change.
+  address (`account-test.txt`) and opens no browser. The spec has it as REQ-438 (定稿 2, which resolved
+  the question it came with).

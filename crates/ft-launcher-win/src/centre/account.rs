@@ -45,6 +45,7 @@ pub mod text {
     pub const SIGNED_OUT_THERE: &str = "这台电脑的登录已失效，请重新登录。";
     pub const NOT_TOLD: &str = "这台电脑已退出登录，但没有通知到网站。可以在网站的账号设置里登出这台电脑。";
     pub const NOT_FORGOTTEN: &str = "已退出登录，但这台电脑上的登录信息没有删除成功。";
+    pub const NEITHER: &str = "已退出登录，但这台电脑上的登录信息没有删除成功，也没有通知到网站。可以在网站的账号设置里登出这台电脑。";
 }
 
 /// A name or picture changed on the site, or a sign-out there, shows after this long at the latest when the window
@@ -82,6 +83,11 @@ impl Account {
         Account { site, store, state: State::Out, turn: 0, said: None, asked: None, reading: false, look: None }
     }
 
+    /// The site was not told of the sign-out; a file that could not be deleted is still said.
+    fn not_told(&mut self) {
+        self.said = Some(if self.said == Some(text::NOT_FORGOTTEN) { text::NEITHER } else { text::NOT_TOLD });
+    }
+
     fn can_sign_in(&self) -> bool {
         self.site.is_some() && !self.reading
     }
@@ -94,12 +100,17 @@ enum News {
     /// The kept sign-in, looked at again.
     Changed(Kept, Option<Picture>),
     Gone,
-    Say(&'static str),
+    NotTold,
+    NoBrowser,
 }
 
 thread_local! {
     static ACCOUNT: RefCell<Option<Account>> = const { RefCell::new(None) };
 }
+
+/// How often, and how far apart, a thread tries to tell the window of its news while the window's queue is full.
+const TELLS: u32 = 50;
+const TELL_AGAIN: Duration = Duration::from_millis(200);
 
 /// What the threads found, for [`arrived`].
 static NEWS: Mutex<Vec<(u32, News)>> = Mutex::new(Vec::new());
@@ -119,7 +130,13 @@ fn aside(turn: u32, work: impl FnOnce(&dyn Fn(News)) + Send + 'static) -> bool {
     let waker: Waker = super::waker();
     let tell = move |news: News| {
         NEWS.lock().unwrap_or_else(PoisonError::into_inner).push((turn, news));
-        waker.account();
+        for _ in 0..TELLS {
+            // Without a window there is nobody to tell.
+            if waker.0 == 0 || waker.account() {
+                break;
+            }
+            std::thread::sleep(TELL_AGAIN);
+        }
     };
     let started = std::thread::Builder::new().name("account".into()).spawn(move || work(&tell));
     if let Err(e) = &started {
@@ -234,7 +251,8 @@ pub fn arrived() -> bool {
                     a.said = Some(forget(&a.store).unwrap_or(text::SIGNED_OUT_THERE));
                     a.state = State::Out;
                 }
-                News::Say(said) => a.said = Some(said),
+                News::NotTold => a.not_told(),
+                News::NoBrowser => a.said = Some(text::NO_BROWSER),
             }
         }
     });
@@ -265,12 +283,15 @@ fn forget(store: &Store) -> Option<&'static str> {
 
 /// Opens `address`, made by [`Site`], in the person's browser.
 fn browse(turn: u32, address: String) {
-    aside(turn, move |tell| {
+    let started = aside(turn, move |tell| {
         let _com = Apartment::enter();
         if !matches!(open(&address), Outcome::Done) {
-            tell(News::Say(text::NO_BROWSER));
+            tell(News::NoBrowser);
         }
     });
+    if !started {
+        with(|a| a.said = Some(text::NO_BROWSER));
+    }
 }
 
 #[cfg(not(feature = "desktop-tests"))]
@@ -407,11 +428,11 @@ fn sign_out() {
             let told = kept.sign_out(&site);
             log(if told { "account: the site was told of the sign-out" } else { "account: the site was not told of the sign-out" });
             if !told {
-                tell(News::Say(text::NOT_TOLD));
+                tell(News::NotTold);
             }
         });
         if !started {
-            with(|a| a.said = Some(text::NOT_TOLD));
+            with(Account::not_told);
         }
     }
 }
@@ -526,6 +547,18 @@ mod tests {
             let all = shown();
             assert!(all.contains(&kit::warn(text::OFFLINE)), "{all:?}");
             assert!(all.contains(&kit::buttons([kit::button_if(ID_SIGN_IN, text::SIGN_IN, false)])), "off without a site: {all:?}");
+        });
+    }
+
+    /// Neither here nor there: the person hears of both, not that this computer is signed out.
+    #[test]
+    fn a_file_that_stays_is_said_though_the_site_was_not_told_either() {
+        alone(|| {
+            hear(0, News::NotTold);
+            assert!(shown().contains(&kit::warn(text::NOT_TOLD)));
+            with(|a| a.said = Some(text::NOT_FORGOTTEN));
+            hear(0, News::NotTold);
+            assert!(shown().contains(&kit::warn(text::NEITHER)));
         });
     }
 

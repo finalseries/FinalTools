@@ -20,6 +20,7 @@ use ft_plugin_core::url;
 use ft_update_core::base64;
 use ft_update_win::crypto::{random_u32, sha256};
 use ft_update_win::http::plugin_request;
+use ft_ui::picture::Picture;
 use serde_json::{json, Value};
 
 use crate::backup_disk::move_over;
@@ -244,9 +245,10 @@ impl Site {
         matches!(self.ask(Method::Post, "sign-out", Some(token), None, MAX_ANSWER, &|| false), Ok((200 | 401, _)))
     }
 
+    /// The picture, when what came can be shown as one.
     fn picture(&self, token: &str) -> Option<Vec<u8>> {
         match self.ask(Method::Get, "avatar", Some(token), None, MAX_PICTURE, &|| false) {
-            Ok((200, bytes)) => Some(bytes),
+            Ok((200, bytes)) if Picture::from_sent(&bytes).is_some() => Some(bytes),
             _ => None,
         }
     }
@@ -527,32 +529,57 @@ mod tests {
         TcpStream::connect(("127.0.0.1", value(&door.page, "port").parse().unwrap())).unwrap()
     }
 
+    /// Ends the wait of a test that failed: its thread would hold the test for as long as a person has.
+    struct Ends<'a>(&'a Cancel);
+
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+
+    /// A picture of one dot, a BMP file.
+    fn dot(blue: u8) -> Vec<u8> {
+        let mut all = b"BM".to_vec();
+        for v in [58u32, 0, 54, 40, 1, 1, 1 | 24 << 16, 0, 4, 0, 0, 0, 0] {
+            all.extend(v.to_le_bytes());
+        }
+        all.extend([blue, 0, 0, 0]);
+        all
+    }
+
     /// Goes to the port as the browser does; where it is sent from there, or the status.
     fn visit(mut stream: TcpStream, query: &str) -> String {
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         stream.write_all(format!("GET /?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes()).unwrap();
+        let mut reader = BufReader::new(stream);
         let mut all = String::new();
-        stream.read_to_string(&mut all).unwrap();
+        while !all.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut all).expect("an answer"), 0, "the whole head: {all}");
+        }
         all.lines().find_map(|l| l.strip_prefix("Location: ")).unwrap_or_else(|| all.lines().next().unwrap()).to_string()
     }
 
     #[test]
     fn the_browser_brings_the_sign_in_back() {
-        let (site, asked) = site(answers(&[(200, OK), (200, "picture")]));
+        let (site, asked) = site(vec![(200, OK.into()), (200, dot(1))]);
         let door = site.open_door("桌机 1").unwrap();
         assert!(door.page.starts_with(&format!("{}/app-login?app=finaltools&device=%E6%A1%8C%E6%9C%BA%201&port=", site.origin)), "{}", door.page);
         let (challenge, state) = (value(&door.page, "challenge"), value(&door.page, "state"));
         assert_eq!((challenge.len(), state.len(), door.verifier.len()), (43, 43, 43));
         assert_eq!(challenge, url_safe(&sha256(door.verifier.as_bytes()).unwrap()));
         assert!(!door.page.contains(&door.verifier), "the secret stays here");
+        let cancel = Cancel::default();
         std::thread::scope(|s| {
-            let signing = s.spawn(|| site.sign_in(&door, &Cancel::default()));
+            let _ends = Ends(&cancel);
+            let signing = s.spawn(|| site.sign_in(&door, &cancel));
             // One that says nothing, as a browser opens them, and ones that are not the answer: none is in its way.
             let _silent = connect(&door);
             assert_eq!(visit(connect(&door), "code=yac_0123456789abcdef&state=another"), "HTTP/1.1 404 Not Found");
             assert_eq!(visit(connect(&door), &format!("state={state}")), "HTTP/1.1 404 Not Found");
             assert_eq!(visit(connect(&door), &format!("code={CODE}&state={state}")), format!("{}/app-login?done=ok", site.origin));
             let Ok(kept) = signing.join().unwrap() else { panic!("not signed in") };
-            assert_eq!((kept.token.as_str(), kept.profile.name.as_str(), kept.picture.as_slice()), (TOKEN, "夜羽", &b"picture"[..]));
+            assert_eq!((kept.token.as_str(), kept.profile.name.as_str(), kept.picture.as_slice()), (TOKEN, "夜羽", &dot(1)[..]));
         });
         let asked = asked.join().unwrap();
         assert_eq!(asked[0], format!(r#"POST /api/app-login/token {{"code":"{CODE}","verifier":"{}"}}"#, door.verifier));
@@ -568,8 +595,10 @@ mod tests {
         ] {
             let (site, asked) = site(answers(&all));
             let door = site.open_door("").unwrap();
+            let cancel = Cancel::default();
             std::thread::scope(|s| {
-                let signing = s.spawn(|| site.sign_in(&door, &Cancel::default()));
+                let _ends = Ends(&cancel);
+                let signing = s.spawn(|| site.sign_in(&door, &cancel));
                 assert_eq!(visit(connect(&door), &format!("{brought}&state={}", door.state)), format!("{}/app-login?done={done}", site.origin));
                 assert_eq!(signing.join().unwrap().err(), Some(why));
             });
@@ -578,8 +607,10 @@ mod tests {
         // Nobody listens there.
         let nobody = Site { origin: "http://127.0.0.1:1".into(), user_agent: "test".into() };
         let door = nobody.open_door("").unwrap();
+        let cancel = Cancel::default();
         std::thread::scope(|s| {
-            let signing = s.spawn(|| nobody.sign_in(&door, &Cancel::default()));
+            let _ends = Ends(&cancel);
+            let signing = s.spawn(|| nobody.sign_in(&door, &cancel));
             visit(connect(&door), &format!("code={CODE}&state={}", door.state));
             assert_eq!(signing.join().unwrap().err(), Some(Why::Offline));
         });
@@ -613,22 +644,25 @@ mod tests {
     fn a_look_again_follows_the_site() {
         let me = |name: &str, avatar: &str| format!(r#"{{"name":"{name}","avatar":{avatar}}}"#);
         let kept = Kept { token: TOKEN.into(), profile: Profile { name: "夜羽".into(), picture: Some("a1".into()) }, picture: b"old".to_vec() };
-        let (site_, asked) = site(answers(&[
-            (200, &me("夜羽", r#""a1""#)),
-            (200, &me("夜羽", r#""a2""#)),
-            (200, "new"),
-            (200, &me("新名", r#""a2""#)),
-            (404, ""),
-            (200, &me("夜羽", "null")),
-            (503, ""),
-            (401, ""),
-        ]));
+        let (site_, asked) = site(vec![
+            (200, me("夜羽", r#""a1""#).into()),
+            (200, me("夜羽", r#""a2""#).into()),
+            (200, dot(2)),
+            (200, me("新名", r#""a2""#).into()),
+            (404, vec![]),
+            (200, me("夜羽", r#""a2""#).into()),
+            (200, b"no picture".to_vec()),
+            (200, me("夜羽", "null").into()),
+            (503, vec![]),
+            (401, vec![]),
+        ]);
         assert!(matches!(site_.look_again(&kept), Standing::Same));
         let Standing::Changed(k) = site_.look_again(&kept) else { panic!("another picture") };
-        assert_eq!(k.picture, b"new");
+        assert_eq!(k.picture, dot(2));
         let Standing::Changed(k) = site_.look_again(&kept) else { panic!("another name") };
         assert_eq!((k.profile.name.as_str(), k.picture.as_slice()), ("新名", &b"old"[..]), "a picture that did not come leaves the old one");
         assert_eq!(k.profile.picture.as_deref(), Some("a1"), "and is asked for again");
+        assert!(matches!(site_.look_again(&kept), Standing::Same), "nor does one that cannot be shown take its place");
         let Standing::Changed(k) = site_.look_again(&kept) else { panic!("no picture any more") };
         assert!(k.picture.is_empty());
         assert!(matches!(site_.look_again(&kept), Standing::Unknown), "a busy site signs nobody out");
