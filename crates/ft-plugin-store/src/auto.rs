@@ -37,9 +37,10 @@ pub struct Auto {
 impl Auto {
     /// The next step at `now`, with `index` the list in hand and when it was fetched. Nothing is asked of the network
     /// while either switch is off or no installed plug-in came from the store. One that is `in_use` holds up no other.
-    pub fn next(&self, now: u64, record: &Record, found: &[Found], index: Option<(&[Entry], u64)>, in_use: &dyn Fn(&str) -> bool) -> Option<Next> {
-        // As with the age of the list below, a time still to come means that the clock was set back since.
-        let waits = self.failed.is_some_and(|at| (at..at.saturating_add(RETRY_AFTER_SECS)).contains(&now));
+    pub fn next(&mut self, now: u64, record: &Record, found: &[Found], index: Option<(&[Entry], u64)>, in_use: &dyn Fn(&str) -> bool) -> Option<Next> {
+        // A time still to come: the clock was set back since, and the wait is over for good.
+        self.failed = self.failed.filter(|at| *at <= now);
+        let waits = self.failed.is_some_and(|at| now - at < RETRY_AFTER_SECS);
         if !record.store_allowed || !record.auto_update || waits || !found.iter().any(|f| f.from_store(record)) {
             return None;
         }
@@ -117,7 +118,7 @@ mod tests {
     #[test]
     fn the_list_is_fetched_at_first_and_when_it_is_six_hours_old() {
         let here = [found("echo", "0.1.0")];
-        let (r, a, list) = (placed(&here), Auto::default(), [entry("echo", "0.1.0", false)]);
+        let (r, mut a, list) = (placed(&here), Auto::default(), [entry("echo", "0.1.0", false)]);
         assert_eq!(a.next(100, &r, &here, None, &free), Some(Next::Check));
         assert_eq!(a.next(100, &r, &here, Some((&list, 100)), &free), None);
         assert_eq!(a.next(99 + 6 * HOUR, &r, &here, Some((&list, 100)), &free), None);
@@ -128,7 +129,7 @@ mod tests {
     #[test]
     fn nothing_is_asked_with_a_switch_off_or_nothing_from_the_store() {
         let here = [found("echo", "0.1.0")];
-        let (r, a) = (placed(&here), Auto::default());
+        let (r, mut a) = (placed(&here), Auto::default());
         let list = [entry("echo", "0.2.0", false)];
         for r in [Record { store_allowed: false, ..r.clone() }, Record { auto_update: false, ..r.clone() }, Record::default()] {
             assert_eq!(a.next(100, &r, &here, None, &free), None);
@@ -187,6 +188,7 @@ mod tests {
         let (r, mut a, month) = (placed(&here), Auto::default(), 30 * 24 * HOUR);
         a.check_failed(100 * HOUR + month);
         assert_eq!(a.next(100 * HOUR, &r, &here, None, &free), Some(Next::Check));
+        assert_eq!(a.next(100 * HOUR + month, &r, &here, None, &free), Some(Next::Check), "nor when that time comes again");
         a.check_failed(100 * HOUR);
         assert_eq!(a.next(100 * HOUR, &r, &here, None, &free), None);
     }
