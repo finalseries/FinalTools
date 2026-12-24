@@ -5278,7 +5278,7 @@ fn plugin_lines(a: &App) -> usize {
 
 /// The selected plug-in row, if it is one of the rows shown.
 fn plugin_selected(a: &App) -> Option<usize> {
-    a.plugins.selected().filter(|s| *s < plugin_lines(a))
+    a.plugins.selected(a.session.view().first_is_settled).filter(|s| *s < plugin_lines(a))
 }
 
 impl App {
@@ -5548,8 +5548,9 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let n = session_lines_shown(a);
     let mut lines = Vec::with_capacity(n + plugin_rows);
     // The plug-in rows first (08-plugins); while one of them is selected, no line of the session's is.
-    lines.extend(a.plugins.lines(a.session.text(), plugin_rows));
-    let plugin_selected = plugin_selected(a).is_some();
+    let plugin_selected = plugin_selected(a);
+    lines.extend(a.plugins.lines(a.session.text(), plugin_rows, plugin_selected));
+    let plugin_selected = plugin_selected.is_some();
     // The pick each visible row or action line is: picks above the first visible line come first.
     let mut pick = v.picks().take_while(|(l, _)| *l < v.top).count();
     for line in v.lines.iter().skip(v.top).take(n) {

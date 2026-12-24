@@ -286,6 +286,11 @@ impl<T> Ranked<T> {
             Ranked::Content(h) => h.rank(),
         }
     }
+
+    /// Whether the person has opened it for this query often enough to count (REQ-56). Such results come first.
+    pub fn is_learned(&self) -> bool {
+        self.rank().learned.0.0 > 0
+    }
 }
 
 /// Entries, named actions and content actions in one order, the order of [`compare`] (03's 1.3 ③). Each list comes
