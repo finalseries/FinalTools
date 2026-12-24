@@ -42,25 +42,26 @@ fn advance() {
     if !with_live(|l| l.auto.on && l.releases.is_some() && l.key.is_some() && l.job.is_none() && !l.wanted.busy()).unwrap_or(false) {
         return;
     }
-    // What waits is held to the folder as it is now, and let go once it is no update to that any more.
-    if with_live(|l| l.auto.ready.is_some()).unwrap_or(false) {
-        rescan();
-        with_live(|l| {
-            let entries = l.index.as_ref().map_or(&[][..], |(i, _)| &i.plugins);
-            let wanted = |of: &Entry| l.found.iter().any(|f| auto::update_of(f, &l.record, entries) == Some(of));
-            if l.auto.ready.as_ref().is_some_and(|(of, _)| !wanted(of)) {
-                l.auto.ready = None;
-            }
-        });
+    let next = || with_live(|l| l.auto.rules.next(now_secs(), &l.record, &l.found, l.index.as_ref().map(|(i, at)| (i.plugins.as_slice(), *at)), &in_use)).flatten();
+    if next().is_none() && with_live(|l| l.auto.ready.is_none()).unwrap_or(true) {
+        return;
     }
-    let away = away();
-    while let Some(next) = with_live(|l| l.auto.rules.next(now_secs(), &l.record, &l.found, l.index.as_ref().map(|(i, at)| (i.plugins.as_slice(), *at)), &in_use)).flatten() {
+    // Nothing is asked of the network, and nothing goes in, but for the folders as they are now.
+    rescan();
+    with_live(|l| {
+        let entries = l.index.as_ref().map_or(&[][..], |(i, _)| &i.plugins);
+        let wanted = |of: &Entry| l.found.iter().any(|f| auto::update_of(f, &l.record, entries) == Some(of));
+        if l.auto.ready.as_ref().is_some_and(|(of, _)| !wanted(of)) {
+            l.auto.ready = None;
+        }
+    });
+    while let Some(next) = next() {
         match next {
             Next::Check => {
                 with_live(|l| l.auto.done.clear());
                 return step(start_index);
             }
-            Next::Update(entry) if away => match with_live(|l| l.auto.ready.take()).flatten().filter(|(of, _)| *of == *entry) {
+            Next::Update(entry) if away() => match with_live(|l| l.auto.ready.take()).flatten().filter(|(of, _)| *of == *entry) {
                 Some((_, package)) => bring_in(&package),
                 None => return step(|| start_install(&entry.id, entry.version)),
             },
@@ -369,6 +370,42 @@ mod tests {
         leave();
         wait_and_drain();
         assert!(!at_work());
+        over(&data);
+    }
+
+    #[test]
+    fn nothing_is_asked_for_once_the_folder_is_gone() {
+        let (data, asked) = begin("auto-gone");
+        std::fs::remove_dir_all(data.join("plugins").join("echo")).unwrap();
+        tick();
+        assert!(!at_work() && asked().is_empty());
+        over(&data);
+    }
+
+    #[test]
+    fn the_person_back_while_one_goes_in_puts_off_the_next() {
+        let (data, asked) = waiting("auto-two");
+        let unit = |version: &str| Manifest { id: "unit".into(), version: version.into(), ..manifest() };
+        install_package(&package::read(&package(&unit("0.1.0"))).unwrap(), "Unit");
+        with_live(|l| {
+            let list = &mut l.index.as_mut().unwrap().0.plugins;
+            let of_unit = Entry { id: "unit".into(), ..list[0].clone() };
+            list.push(of_unit);
+        });
+        WITHDRAW.with(|w| {
+            *w.borrow_mut() = Some(Box::new(|_: &str| {
+                AWAY.with(|a| a.set(false));
+                true
+            }))
+        });
+        AWAY.with(|a| a.set(true));
+        tick();
+        WITHDRAW.with(|w| *w.borrow_mut() = None);
+        assert_eq!((version().as_str(), at_work(), asked().len()), ("0.2.0", false, 0));
+        AWAY.with(|a| a.set(true));
+        tick();
+        assert!(at_work(), "the other one's turn");
+        wait_and_drain();
         over(&data);
     }
 
