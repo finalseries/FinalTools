@@ -191,5 +191,6 @@ Question: Under REQ-255 and WIN-204, what happens to the input window when a swi
 Spec: REQ-255
 
 ## GAP-35
-Status: open
+Status: resolved
 Question: Which service does signing in from the picture at the foot of the management centre connect to, and what does a signed-in account add to the program?
+Spec: REQ-438
