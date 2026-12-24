@@ -48,6 +48,27 @@ struct Shift {
     moving: [bool; STRIPS],
 }
 
+/// How many rows of a strip, and from the first to the last of them.
+struct Spread {
+    rows: usize,
+    high: usize,
+}
+
+impl Spread {
+    fn of(rows: impl Iterator<Item = usize>) -> Self {
+        let mut ends = None;
+        let mut count = 0;
+        for y in rows {
+            count += 1;
+            ends = Some((ends.map_or(y, |(first, _)| first), y));
+        }
+        Self {
+            rows: count,
+            high: ends.map_or(0, |(first, last)| last - first),
+        }
+    }
+}
+
 enum Match {
     Still,
     Up(Shift),
@@ -230,7 +251,8 @@ impl<'a> Pair<'a> {
         }
         let stay = (0..STRIPS).filter(|&s| side(s)).count();
         let go = count.iter().filter(|(fixed, changed)| changed > fixed);
-        stay > go.count()
+        // As many as a scroll needs go along here, so it can be one.
+        stay >= 2 * go.count()
     }
 
     fn compare(&self) -> Match {
@@ -287,13 +309,14 @@ impl<'a> Pair<'a> {
         let stays = self.staying(up, first, last);
         // A small thing that moves in a strip that does not is no scroll. The
         // strips that are left have to do without the others.
-        shift.moving = std::array::from_fn(|s| same[s] > 0 && same[s] >= stays[s]);
+        shift.moving = std::array::from_fn(|s| same[s] > 0 && same[s] >= stays[s].rows);
         let (first, last) = self.extent(&shift)?;
         let stays = self.staying(up, first, last);
         // A band that rolls has more above and below it that stays than bars
         // take up. A side bar is no such bar, however long it is.
-        let few = PROOF.min((last - first) / 8).max(2);
-        let side = |s: usize| !shift.moving[s] && stays[s] >= few;
+        // However little there is, it is all over the strip.
+        let page = |spread: &Spread| spread.high > 0 && spread.high * 4 >= last - first;
+        let side = |s: usize| !shift.moving[s] && (stays[s].rows >= PROOF || page(&stays[s]));
         let bars = (0..height)
             .filter(|y| !(first..=last + up).contains(y))
             .filter(|&y| {
@@ -313,21 +336,16 @@ impl<'a> Pair<'a> {
         // to what both frames share, tells nothing about its strips.
         let (mut against, mut others) = (0, 0);
         for s in (0..STRIPS).filter(|&s| !shift.moving[s]) {
-            let mut gone = part.clone().filter(|&y| self.gone(y, up, s));
-            let top = gone.next();
-            let count = usize::from(top.is_some()) + gone.clone().count();
-            let high = top.zip(gone.next_back()).map_or(0, |(top, end)| end - top);
-            // However little there is, it is all over the strip.
-            let page = high > 0 && high * 4 >= last - first;
-            against += usize::from(side(s) || page);
-            others += count;
+            let gone = Spread::of(part.clone().filter(|&y| self.gone(y, up, s)));
+            against += usize::from(side(s) || page(&gone));
+            others += gone.rows;
         }
         let moving = shift.moving.iter().filter(|m| **m).count();
         let sure = against < 2 * moving
             // One row alone is only a scroll if most of the part goes along, by
             // strips and by rows.
             && (up > 1
-                || against < moving && right > others + stays.iter().sum::<usize>());
+                || against < moving && right > others + stays.iter().map(|s| s.rows).sum::<usize>());
         sure.then_some(shift)
     }
 
@@ -344,7 +362,7 @@ impl<'a> Pair<'a> {
     /// How many rows of each strip can not have moved. `first` and `last` are
     /// the outermost rows of the new frame that did. What stays above or below
     /// those is a bar, and says nothing about its strips.
-    fn staying(&self, up: usize, first: usize, last: usize) -> [usize; STRIPS] {
+    fn staying(&self, up: usize, first: usize, last: usize) -> [Spread; STRIPS] {
         let pinned = self.pinned();
         std::array::from_fn(|s| {
             let stays = |&y: &usize| {
@@ -356,7 +374,7 @@ impl<'a> Pair<'a> {
                 let between = y > last && y < first + up && pinned[y][s];
                 self.fixed(y, s) && (above || below) || between
             };
-            (first..=last + up).filter(stays).count()
+            Spread::of((first..=last + up).filter(stays))
         })
     }
 

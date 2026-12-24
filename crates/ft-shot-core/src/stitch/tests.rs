@@ -375,6 +375,39 @@ fn a_low_frame_with_little_on_it_is_told_apart_too() {
     }
 }
 
+/// The page has as little on it, and stays.
+#[test]
+fn a_strip_that_rolls_beside_little_that_stays_is_no_scroll() {
+    for every in [6, 12, 24, 48] {
+        let view = |top: usize| {
+            drawn(240, |strip, y| match strip {
+                1 => Some(5_000 + y + top),
+                _ => (y % every == 0).then_some(y),
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        let step = stitcher.feed(&view(8)).unwrap();
+        assert!(
+            matches!(step, Step::Still | Step::Lost),
+            "{every}: {step:?}"
+        );
+    }
+}
+
+/// More of the frame stays than scrolls.
+#[test]
+fn wide_bars_do_not_hide_that_the_page_went_too_far() {
+    let view = |top: usize| {
+        drawn(240, |strip, y| match strip {
+            0..7 => Some(y),
+            _ => Some(5_000 + y + top),
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    assert_eq!(stitcher.feed(&view(20)), Ok(Step::Added(20)));
+    assert_eq!(stitcher.feed(&view(320)), Ok(Step::Lost));
+}
+
 /// The side bar goes two rows while the page goes one.
 #[test]
 fn a_side_bar_that_is_faster_does_not_stop_the_page() {
