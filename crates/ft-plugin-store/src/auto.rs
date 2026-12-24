@@ -22,15 +22,15 @@ pub const MAX_TRIES: u32 = 3;
 pub enum Next {
     /// Fetch the index.
     Check,
-    /// Fetch and install this plug-in at this version.
-    Update(String, Version),
+    /// Bring this plug-in in: its package fetched, unless it is in hand, and installed.
+    Update(Box<Entry>),
 }
 
 /// What failed in this run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Auto {
     not_before: u64,
-    tries: BTreeMap<String, (Version, u32)>,
+    tries: BTreeMap<(String, Version), u32>,
 }
 
 impl Auto {
@@ -41,8 +41,8 @@ impl Auto {
             return None;
         }
         let Some((entries, _)) = index.filter(|(_, at)| (*at..at.saturating_add(CHECK_EVERY_SECS)).contains(&now)) else { return Some(Next::Check) };
-        let left = |e: &&Entry| self.tries.get(&e.id).is_none_or(|(v, n)| *v != e.version || *n < MAX_TRIES);
-        found.iter().filter_map(|f| update_of(f, record, entries)).filter(left).find(|e| !in_use(&e.id)).map(|e| Next::Update(e.id.clone(), e.version))
+        let left = |e: &&Entry| self.tries.get(&(e.id.clone(), e.version)).is_none_or(|n| *n < MAX_TRIES);
+        found.iter().filter_map(|f| update_of(f, record, entries)).filter(left).find(|e| !in_use(&e.id)).map(|e| Next::Update(Box::new(e.clone())))
     }
 
     /// The index could not be had.
@@ -53,11 +53,7 @@ impl Auto {
     /// Plug-in `id` could not be brought to `version`.
     pub fn update_failed(&mut self, now: u64, id: &str, version: Version) {
         self.not_before = now.saturating_add(RETRY_AFTER_SECS);
-        let tried = self.tries.entry(id.to_string()).or_insert((version, 0));
-        if tried.0 != version {
-            *tried = (version, 0);
-        }
-        tried.1 += 1;
+        *self.tries.entry((id.to_string(), version)).or_default() += 1;
     }
 }
 
@@ -185,7 +181,7 @@ mod tests {
         let r = placed(&here);
         let list = [entry("echo", "0.2.0", false), entry("unit", "0.2.0", false)];
         let mut a = Auto::default();
-        let update = |id: &str, version: &str| Some(Next::Update(id.into(), v(version)));
+        let update = |id: &str, version: &str| Some(Next::Update(Box::new(entry(id, version, false))));
         a.check_failed(100);
         assert_eq!(a.next(99 + HOUR, &r, &here, None, &free), None);
         assert_eq!(a.next(100 + HOUR, &r, &here, None, &free), Some(Next::Check));
@@ -199,6 +195,9 @@ mod tests {
         }
         assert_eq!(a.next(now, &r, &here, Some((&list, now)), &free), update("unit", "0.2.0"), "the others go on");
         let newer = [entry("echo", "0.3.0", false)];
-        assert_eq!(a.next(now, &r, &here, Some((&newer, now)), &free), update("echo", "0.3.0"), "another version is tried anew");
+        assert_eq!(a.next(now, &r, &here, Some((&newer, now)), &free), update("echo", "0.3.0"), "another version has tries of its own");
+        a.update_failed(now, "echo", v("0.3.0"));
+        now += HOUR;
+        assert_eq!(a.next(now, &r, &here[..1], Some((&list, now)), &free), None, "listed again, it has had its three");
     }
 }

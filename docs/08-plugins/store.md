@@ -245,8 +245,8 @@ plug-in here that the store installed, the index is fetched when none was in thi
 hours old. The update's timer asks once a minute, so the first is a minute after the start. A newer version is fetched
 and installed while the person is away (no key or mouse for a minute, neither the input window nor the history up) and the
 plug-in is not in use (no panel open, not at work, no window of its own): installing ends its process, on the window's
-thread. When the person comes back before the package is here, it waits in memory for the next such minute, and is then
-held to the list, the switches and the folder once more. It goes through the same fetch, checks and `install_recorded` as 更新, so the
+thread. When the person comes back before the package is here, it waits in memory for the next such minute, and then goes in only
+if that is still the next step and the list names the very same package; else it is fetched anew. It goes through the same fetch, checks and `install_recorded` as 更新, so the
 keywords, 停用 and 在后台运行 stay.
 
 - Only a folder the store made (`Found::from_store`) is updated. One put there by hand is the person's own work, even one they allowed.

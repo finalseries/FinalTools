@@ -7182,6 +7182,9 @@ pub(super) fn drain() {
                         }
                     }
                 });
+                if with_live(|l| std::mem::take(&mut l.auto.again)).unwrap_or(false) {
+                    start_index();
+                }
                 fetch_pictures();
             }
             Arrived::Package(id, result) => {
@@ -7522,6 +7525,7 @@ fn start_index() {
     let Some((releases, agent, key, mailbox, cancel, stop, hwnd)) = with_live(|l| {
         // One nobody asked for is on its way: it is the person's from here on.
         if l.job == Some(Job::Index) && std::mem::take(&mut l.auto.step) {
+            l.auto.again = l.job_stop.load(Ordering::SeqCst);
             l.outcome = None;
             return None;
         }
@@ -7708,6 +7712,7 @@ pub(super) fn leave() {
         // One that goes on to an install the person asked for, or that nobody asked for, is no page's.
         if l.job == Some(Job::Index) && !l.wanted.busy() && !l.auto.step {
             l.job_stop.store(true, Ordering::SeqCst);
+            l.auto.again = false;
             log("plugins: the pages were left; the index fetch stops");
         }
         l.pictures.leave(l.index.as_ref().map(|(i, _)| i));

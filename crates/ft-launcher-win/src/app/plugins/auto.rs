@@ -3,7 +3,7 @@
 //! while the person is away and the plug-in is not in use, since that ends the plug-in's process, on the window's
 //! thread. What fails is logged and never shown: nobody asked.
 
-use ft_plugin_store::auto::{self, Auto, Next};
+use ft_plugin_store::auto::{Auto, Next};
 
 use super::*;
 
@@ -18,8 +18,10 @@ pub(super) struct Unasked {
     rules: Auto,
     /// The step under way is one of these, not the person's.
     pub(super) step: bool,
-    /// Fetched while the person was away, who then came back.
-    ready: Option<Box<Package>>,
+    /// The person pressed 刷新 while such a check was being stopped: the list is fetched again once it has.
+    pub(super) again: bool,
+    /// Fetched while the person was away, who then came back: with the entry it was fetched for.
+    ready: Option<(Entry, Box<Package>)>,
     /// Updated since the last check, for the pages.
     done: Vec<(String, Version)>,
 }
@@ -40,18 +42,23 @@ fn advance() {
     if !with_live(|l| l.auto.on && l.releases.is_some() && l.key.is_some() && l.job.is_none() && !l.wanted.busy()).unwrap_or(false) {
         return;
     }
-    let away = away();
-    if away {
-        install_ready();
+    // What waits is held to the folder as it is now.
+    if with_live(|l| l.auto.ready.is_some()).unwrap_or(false) {
+        rescan();
     }
-    let next = with_live(|l| l.auto.rules.next(now_secs(), &l.record, &l.found, l.index.as_ref().map(|(i, at)| (i.plugins.as_slice(), *at)), &in_use)).flatten();
-    match next {
-        Some(Next::Check) => {
-            with_live(|l| l.auto.done.clear());
-            step(start_index);
+    let away = away();
+    while let Some(next) = with_live(|l| l.auto.rules.next(now_secs(), &l.record, &l.found, l.index.as_ref().map(|(i, at)| (i.plugins.as_slice(), *at)), &in_use)).flatten() {
+        match next {
+            Next::Check => {
+                with_live(|l| l.auto.done.clear());
+                return step(start_index);
+            }
+            Next::Update(entry) if away => match with_live(|l| l.auto.ready.take()).flatten().filter(|(of, _)| *of == *entry) {
+                Some((_, package)) => bring_in(&package),
+                None => return step(|| start_install(&entry.id, entry.version)),
+            },
+            Next::Update(_) => return,
         }
-        Some(Next::Update(id, version)) if away => step(|| start_install(&id, version)),
-        _ => {}
     }
 }
 
@@ -80,38 +87,25 @@ pub(super) fn check_failed(l: &mut Live, why: &FetchFailure) {
 pub(super) fn fetched(id: &str, result: Result<Box<Package>, String>, stopped: bool) {
     with_live(|l| {
         l.job = None;
+        // The list is the one it was fetched from: one step at a time.
+        let Some(entry) = l.index.as_ref().and_then(|(i, _)| i.plugins.iter().find(|e| e.id == id)).cloned() else { return };
         match result {
             _ if stopped => log(&format!("plugins: the update of {id} was stopped; nothing installed")),
-            Ok(package) => l.auto.ready = Some(package),
+            Ok(package) => l.auto.ready = Some((entry, package)),
             Err(line) => {
                 log(&format!("plugins: {id} not updated: {line}"));
-                // The list is the one it was fetched from: one step at a time.
-                if let Some(version) = l.index.as_ref().and_then(|(i, _)| i.plugins.iter().find(|e| e.id == id)).map(|e| e.version) {
-                    l.auto.rules.update_failed(now_secs(), id, version);
-                }
+                l.auto.rules.update_failed(now_secs(), id, entry.version);
             }
         }
     });
     advance();
 }
 
-/// Installs the package in hand, unless it is no longer what [`auto::update_of`] would bring in: a switch, the list or
-/// the folder may have changed while it waited. One whose plug-in is in use is let go, and fetched again later.
-fn install_ready() {
-    let Some(package) = with_live(|l| l.auto.ready.take()).flatten() else { return };
+/// Installs a package [`Auto::next`] has just asked for. One that fails makes the next step wait.
+fn bring_in(package: &Package) {
     let (id, name, version) = (&package.plugin.id, &package.plugin.name, package.plugin.version);
-    rescan();
-    let wanted = with_live(|l| {
-        let entries = l.index.as_ref().map_or(&[][..], |(i, _)| &i.plugins);
-        let entry = l.found.iter().find(|f| f.id == *id).and_then(|f| auto::update_of(f, &l.record, entries));
-        l.record.store_allowed && l.record.auto_update && entry.is_some_and(|e| e.version == version)
-    });
-    if wanted != Some(true) || in_use(id) {
-        log(&format!("plugins: the update of {id} to {version} is let go: it is in use, or not wanted any more"));
-        return;
-    }
     let outcome = with_live(|l| l.outcome.clone()).flatten();
-    install_package(&package, name);
+    install_package(package, name);
     with_live(|l| {
         if l.found.iter().any(|f| f.id == *id && f.plugin.as_ref().is_ok_and(|p| p.version == version)) {
             l.auto.done.push((name.clone(), version));
@@ -134,8 +128,11 @@ pub(super) fn switch(on: bool) -> Result<(), String> {
     }
     log(&format!("plugins: 自动更新插件 {}", if on { "on" } else { "off" }));
     with_live(|l| {
-        if !on && l.auto.step {
-            l.job_stop.store(true, Ordering::SeqCst);
+        if !on {
+            l.auto.ready = None;
+            if l.auto.step {
+                l.job_stop.store(true, Ordering::SeqCst);
+            }
         }
     });
     changed();
@@ -273,24 +270,13 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_update_is_let_go_when_its_plug_in_is_opened_or_changed_by_hand() {
-        let (data, asked) = begin("auto-let-go");
-        let wait_for_it = || {
-            AWAY.with(|a| a.set(true));
-            tick();
-            AWAY.with(|a| a.set(false));
-            wait_and_drain();
-            assert!(with_live(|l| l.auto.ready.is_some()).unwrap());
-            AWAY.with(|a| a.set(true));
-        };
-        tick();
-        wait_and_drain();
-        wait_for_it();
+    fn a_waiting_update_does_not_go_in_over_an_open_plug_in_or_the_persons_own_copy() {
+        let (data, asked) = waiting("auto-let-go");
+        AWAY.with(|a| a.set(true));
         IN_USE.with(|u| u.set(true));
         tick();
-        assert!(!at_work() && with_live(|l| l.auto.ready.is_none()).unwrap());
+        assert_eq!((version().as_str(), at_work()), ("0.1.0", false), "in use");
         IN_USE.with(|u| u.set(false));
-        wait_for_it();
         // The person's own copy, in place of the store's.
         let folder = data.join("plugins").join("echo");
         let own = data.join("own");
@@ -303,6 +289,78 @@ mod tests {
         asked();
         tick();
         assert_eq!((version().as_str(), at_work(), asked().len()), ("0.1.0", false, 0));
+        over(&data);
+    }
+
+    /// The update fetched, and the person back before it was here.
+    fn waiting(name: &str) -> (PathBuf, impl Fn() -> Vec<String>) {
+        let (data, asked) = begin(name);
+        tick();
+        wait_and_drain();
+        AWAY.with(|a| a.set(true));
+        tick();
+        AWAY.with(|a| a.set(false));
+        wait_and_drain();
+        assert!(with_live(|l| l.auto.ready.is_some()).unwrap());
+        asked();
+        (data, asked)
+    }
+
+    #[test]
+    fn a_waiting_update_is_held_to_a_list_that_is_not_too_old() {
+        let (data, asked) = waiting("auto-old-list");
+        let releases = with_live(|l| {
+            l.index.as_mut().unwrap().1 -= ft_plugin_store::auto::CHECK_EVERY_SECS;
+            let real = l.releases.clone().unwrap();
+            l.releases = Some(real.replace("/r", "/gone"));
+            real
+        });
+        tick();
+        wait_and_drain();
+        AWAY.with(|a| a.set(true));
+        tick();
+        assert_eq!((version().as_str(), at_work()), ("0.1.0", false), "the check failed: it waits its hour");
+        with_live(|l| (l.releases, l.auto.rules) = (releases, Auto::default()));
+        tick();
+        wait_and_drain();
+        asked();
+        tick();
+        assert_eq!((version().as_str(), asked().len()), ("0.2.0", 0), "then goes in as it was fetched");
+        over(&data);
+    }
+
+    #[test]
+    fn a_waiting_update_the_list_has_another_package_for_is_fetched_again() {
+        let (data, asked) = waiting("auto-other-package");
+        with_live(|l| l.index.as_mut().unwrap().0.plugins[0].sha256[0] ^= 1);
+        AWAY.with(|a| a.set(true));
+        tick();
+        assert!(at_work());
+        wait_and_drain();
+        assert_eq!((version().as_str(), asked()), ("0.1.0", vec!["echo.zip".to_string()]), "and this one is not what the list says");
+        over(&data);
+    }
+
+    #[test]
+    fn a_refresh_pressed_while_a_check_is_being_stopped_is_made_after_it() {
+        let (data, _) = begin("auto-again");
+        let set = |auto_update| switches_apply(settings::general::StoreSwitches { allowed: true, auto_update });
+        tick();
+        set(false).unwrap();
+        act(PluginsAct::Refresh);
+        wait_and_drain();
+        assert!(at_work());
+        wait_and_drain();
+        assert!(matches!(current().unwrap().index, IndexNow::Ready { .. }));
+        // Not once the pages are left.
+        set(true).unwrap();
+        with_live(|l| l.index = None);
+        tick();
+        set(false).unwrap();
+        act(PluginsAct::Refresh);
+        leave();
+        wait_and_drain();
+        assert!(!at_work());
         over(&data);
     }
 
