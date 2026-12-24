@@ -800,6 +800,55 @@ fn a_narrow_page_beside_a_wide_bar_is_not_taken_for_still() {
     }
 }
 
+/// The same bar, and nothing of the page is left in the frame.
+#[test]
+fn a_narrow_page_that_is_gone_is_not_taken_for_still() {
+    let view = |top: usize| {
+        drawn(240, |strip, y| {
+            Some(if strip < 9 { 5_000 + y } else { y + top })
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    assert_eq!(stitcher.feed(&view(1_000)), Ok(Step::Lost));
+    assert_eq!(stitcher.feed(&view(0)), Ok(Step::Still));
+}
+
+/// Twelve rows that are alike, at the top of one frame and at the bottom of the
+/// other. The bar beside them does not make them twelve different ones.
+#[test]
+fn a_bar_beside_it_does_not_prove_another_way() {
+    for bar in [0, 1] {
+        let view = |top: usize| {
+            drawn(240, |strip, y| {
+                Some(match y + top {
+                    _ if strip < bar => 5_000 + y,
+                    0..12 | 258..270 => 9_000,
+                    p => p,
+                })
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert_eq!(stitcher.feed(&view(30)), Ok(Step::Added(30)), "{bar}");
+    }
+}
+
+/// Every row has one colour, and each has another.
+#[test]
+fn a_shaded_ground_over_the_page_is_known_too() {
+    let view = |top: usize| {
+        let mut view = drawn(240, |_, y| Some(y + top));
+        for y in 100..140 {
+            for pixel in view[y * W * 4..(y + 1) * W * 4].as_chunks_mut::<4>().0 {
+                *pixel = [y as u8, 40, 90, 255];
+            }
+        }
+        view
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    assert_eq!(stitcher.feed(&view(10)), Ok(Step::Added(10)));
+    assert!(stitcher.covered());
+}
+
 /// One other pixel in the strip, far from what is over the page. The strip is
 /// no longer taken apart, but a part of the page is missing as before.
 #[test]

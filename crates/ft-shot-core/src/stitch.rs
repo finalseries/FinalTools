@@ -403,6 +403,15 @@ impl<'a> Pair<'a> {
         if bars > more * (above + part.clone().count() + below) {
             return Ok(true);
         }
+        // A quarter of the width that is new from top to bottom can be a narrow
+        // page. A video is mostly not as high.
+        let tall = |s: &usize| {
+            let rows = Spread::of((0..height).filter(|&y| changed(y, *s)));
+            go[*s] && rows.high * 2 > height
+        };
+        if (0..STRIPS).filter(tall).count() * 4 >= STRIPS {
+            return Ok(false);
+        }
         let stay = side.iter().filter(|s| **s).count();
         // As many as a scroll needs go along here, so it can be one.
         Ok(stay >= 2 * go.iter().filter(|g| **g).count())
@@ -660,7 +669,15 @@ impl<'a> Pair<'a> {
             }
             proof.clear();
             let along = rows.filter(|&y| row(by, y).0 > 0);
-            proof.extend(along.map(|y| if by > 0 { self.old[y] } else { self.new[y] }));
+            // What does not go along would make every row another one.
+            proof.extend(along.map(|y| -> Row {
+                let of = if by > 0 { &self.old[y] } else { &self.new[y] };
+                let none = Cell {
+                    mark: 0,
+                    flat: true,
+                };
+                std::array::from_fn(|s| if moving >> s & 1 == 1 { of[s] } else { none })
+            }));
             let rows = proof.len();
             proof.sort_unstable();
             proof.dedup();
@@ -926,7 +943,8 @@ impl<'a> Pair<'a> {
     /// two of them, for the page can be blank there, or both frames have the
     /// same over it. Where the row is not in the `page` it can be the other way
     /// round, so both frames have to say so, for it or for rows that are the
-    /// same as it and next to each other.
+    /// same as it and next to each other. Those of one colour each are the same
+    /// here: a ground can get darker from row to row.
     fn plates(
         &self,
         up: usize,
@@ -957,7 +975,11 @@ impl<'a> Pair<'a> {
                     continue;
                 }
                 if y >= end {
-                    let same = |&at: &usize| stays(at, s) && self.old[at][s] == self.old[y][s];
+                    let (first, flat) = (self.old[y][s], self.old[y][s].flat);
+                    let same = |&at: &usize| {
+                        let cell = self.old[at][s];
+                        stays(at, s) && (cell == first || cell.flat && flat)
+                    };
                     end = y + (y..height).take_while(same).count();
                     let says = (y..end).map(|at| hides(at, s));
                     let says = says.fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1));
