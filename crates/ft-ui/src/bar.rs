@@ -23,6 +23,8 @@ pub(crate) const FIELD_FONT: f32 = 18.0;
 pub(crate) const CHIP_MAX: f32 = 160.0;
 const CHIP_PAD: f32 = 8.0;
 const CHIP_FONT: f32 = 12.0;
+/// The hint at the end of the row: its widest.
+const HINT_MAX: f32 = 200.0;
 /// The × of a chip: the width of the box that takes the click, and its glyph in [`GLYPH_FONT`].
 const CHIP_CLOSE: f32 = 24.0;
 const CLOSE_GLYPH: &str = "\u{E711}";
@@ -107,6 +109,24 @@ pub(crate) fn chip(t: &Theme, label: &str, closed: Option<impl Fn() + 'static>) 
         .overflow_hidden()
         .child(div().min_w_0().overflow_hidden().child(SharedString::from(label.to_string())))
         .children(close)
+}
+
+/// A key and what it does with the typed text, at the end of the row.
+pub(crate) fn hint(t: &Theme, key: &'static str, does: &str) -> Div {
+    div()
+        .debug_selector(|| "ft-hint".into())
+        .flex_none()
+        .ml(px(GAP))
+        .max_w(px(HINT_MAX))
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .text_size(px(CHIP_FONT))
+        .text_color(t.secondary)
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .child(div().flex_none().text_color(t.text).child(key))
+        .child(div().min_w_0().overflow_hidden().text_ellipsis().child(SharedString::from(does.to_string())))
 }
 
 /// The capsule that leads back to where it says: all of it takes the click.
