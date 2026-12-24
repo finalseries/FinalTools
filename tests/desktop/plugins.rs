@@ -187,9 +187,14 @@ fn grab(h: HWND) -> Option<(u32, u32, Vec<u8>)> {
         ReleaseDC(None, screen);
         (ok && rows == ht).then_some(px)?
     };
-    let (left, top) = (r.left.max(all.left), r.top.max(all.top));
-    let (w, ht) = ((r.right.min(all.right) - left).max(1) as usize, (r.bottom.min(all.bottom) - top).max(1) as usize);
-    let (x, y, row) = ((left - all.left) as usize, (top - all.top) as usize, (all.right - all.left).max(1) as usize);
+    // Both are in the screen's own pixels: `serial` makes this process per-monitor DPI aware. They were asked for one after
+    // the other, so a window that moved between may leave nothing to cut to.
+    let (left, top, right, bottom) = (r.left.max(all.left), r.top.max(all.top), r.right.min(all.right), r.bottom.min(all.bottom));
+    if left >= right || top >= bottom {
+        return None;
+    }
+    let (w, ht) = ((right - left) as usize, (bottom - top) as usize);
+    let (x, y, row) = ((left - all.left) as usize, (top - all.top) as usize, (all.right - all.left) as usize);
     let cut = (y..y + ht).flat_map(|n| px[(n * row + x) * 4..(n * row + x + w) * 4].iter().copied()).collect();
     Some((w as u32, ht as u32, cut))
 }
