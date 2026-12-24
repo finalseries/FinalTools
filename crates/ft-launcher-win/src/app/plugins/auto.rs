@@ -43,21 +43,15 @@ fn advance() {
         return;
     }
     let next = || with_live(|l| l.auto.rules.next(now_secs(), &l.record, &l.found, l.index.as_ref().map(|(i, at)| (i.plugins.as_slice(), *at)), &in_use)).flatten();
+    // The folders are not read every minute while no step can be taken.
     match next() {
-        None if with_live(|l| l.auto.ready.is_none()).unwrap_or(true) => return,
-        // Nothing can go in yet: the folders are not read every minute while the person is there.
+        None => return let_go(),
         Some(Next::Update(_)) if !away() => return,
-        _ => {}
+        Some(_) => {}
     }
     // Nothing is asked of the network, and nothing goes in, but for the folders as they are now.
     rescan();
-    with_live(|l| {
-        let entries = l.index.as_ref().map_or(&[][..], |(i, _)| &i.plugins);
-        let wanted = |of: &Entry| l.found.iter().any(|f| auto::update_of(f, &l.record, entries) == Some(of));
-        if l.auto.ready.as_ref().is_some_and(|(of, _)| !wanted(of)) {
-            l.auto.ready = None;
-        }
-    });
+    let_go();
     while let Some(next) = next() {
         match next {
             Next::Check => {
@@ -71,6 +65,17 @@ fn advance() {
             Next::Update(_) => return,
         }
     }
+}
+
+/// Drops the waiting package if it is no update any more.
+fn let_go() {
+    with_live(|l| {
+        let entries = l.index.as_ref().map_or(&[][..], |(i, _)| &i.plugins);
+        let wanted = |of: &Entry| l.found.iter().any(|f| auto::update_of(f, &l.record, entries) == Some(of));
+        if l.auto.ready.as_ref().is_some_and(|(of, _)| !wanted(of)) {
+            l.auto.ready = None;
+        }
+    });
 }
 
 /// Starts a step of the store's as one nobody asked for; what the pages say of the last one stays.

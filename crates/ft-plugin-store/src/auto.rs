@@ -29,7 +29,8 @@ pub enum Next {
 /// What failed in this run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Auto {
-    not_before: u64,
+    /// When a step last failed.
+    failed: Option<u64>,
     tries: BTreeMap<(String, Version), u32>,
 }
 
@@ -37,8 +38,8 @@ impl Auto {
     /// The next step at `now`, with `index` the list in hand and when it was fetched. Nothing is asked of the network
     /// while either switch is off or no installed plug-in came from the store. One that is `in_use` holds up no other.
     pub fn next(&self, now: u64, record: &Record, found: &[Found], index: Option<(&[Entry], u64)>, in_use: &dyn Fn(&str) -> bool) -> Option<Next> {
-        // Never longer than the wait itself: the clock was set back since.
-        let waits = now < self.not_before && self.not_before - now <= RETRY_AFTER_SECS;
+        // As with the age of the list below, a time still to come means that the clock was set back since.
+        let waits = self.failed.is_some_and(|at| (at..at.saturating_add(RETRY_AFTER_SECS)).contains(&now));
         if !record.store_allowed || !record.auto_update || waits || !found.iter().any(|f| f.from_store(record)) {
             return None;
         }
@@ -49,12 +50,12 @@ impl Auto {
 
     /// The index could not be had.
     pub fn check_failed(&mut self, now: u64) {
-        self.not_before = now.saturating_add(RETRY_AFTER_SECS);
+        self.failed = Some(now);
     }
 
     /// Plug-in `id` could not be brought to `version`.
     pub fn update_failed(&mut self, now: u64, id: &str, version: Version) {
-        self.not_before = now.saturating_add(RETRY_AFTER_SECS);
+        self.failed = Some(now);
         *self.tries.entry((id.to_string(), version)).or_default() += 1;
     }
 }
