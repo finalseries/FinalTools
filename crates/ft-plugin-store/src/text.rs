@@ -38,6 +38,7 @@ pub const TYPE_IT: &str = "在输入窗输入";
 pub const ON_GITHUB: &str = "在 GitHub 上查看 ↗";
 pub const INSTALL: &str = "安装";
 pub const UPDATE: &str = "更新";
+pub const UPDATE_ALL: &str = "全部更新";
 pub const REMOVE: &str = "移除…";
 pub const CONFIRM_REMOVE: &str = "移除";
 pub const CANCEL: &str = "取消";
@@ -171,6 +172,11 @@ pub fn downloading(name: &str) -> String {
     format!("正在下载「{name}」…")
 }
 
+/// One of several fetched one after another: the how-manieth of how many.
+pub fn downloading_of(name: &str, at: usize, of: usize) -> String {
+    format!("正在下载「{name}」（{at} / {of}）…")
+}
+
 pub fn installing(name: &str) -> String {
     format!("正在安装「{name}」…")
 }
@@ -189,8 +195,31 @@ pub fn updated(name: &str, v: &Version) -> String {
 
 /// After updates nobody asked for, each with its version.
 pub fn auto_updated(updates: &[(String, Version)]) -> String {
-    let each: Vec<String> = updates.iter().map(|(name, v)| format!("「{name}」{v}")).collect();
-    format!("已自动更新：{}。", each.join("、"))
+    format!("已自动更新：{}。", each_with_version(updates))
+}
+
+fn each_with_version(updates: &[(String, Version)]) -> String {
+    updates.iter().map(|(name, v)| format!("「{name}」{v}")).collect::<Vec<_>>().join("、")
+}
+
+/// After 全部更新: what was updated, what was not and why (those with the same reason together), and those whose update
+/// is confirmed on its own.
+pub fn updated_all(done: &[(String, Version)], failed: &[(String, String)], apart: &[String]) -> String {
+    let mut out = if done.is_empty() { String::new() } else { format!("已更新：{}。", each_with_version(done)) };
+    let mut reasons: Vec<(&str, String)> = Vec::new();
+    for (name, why) in failed {
+        match reasons.iter_mut().find(|(r, _)| r == why) {
+            Some((_, names)) => names.push_str(&format!("「{name}」")),
+            None => reasons.push((why, format!("「{name}」"))),
+        }
+    }
+    for (why, names) in reasons {
+        out.push_str(&format!("{names}没有更新：{}。", why.trim_end_matches('。')));
+    }
+    if !apart.is_empty() {
+        out.push_str(&format!("{}需要选中后单独更新。", apart.iter().map(|name| format!("「{name}」")).collect::<String>()));
+    }
+    out
 }
 
 pub fn removed(name: &str) -> String {
@@ -255,13 +284,17 @@ mod tests {
     #[test]
     fn no_text_holds_a_line_break() {
         let v = Version { major: 0, minor: 1, patch: 0 };
-        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, AUTO_UPDATE, AUTO_UPDATE_NOTE, STORE_OFF, STORE_TITLE, SEARCH, REFRESH, ALL, NOT_HERE, ALL_HERE, FIND, WITH_UPDATE, GO_TO_STORE, VIEW, OPEN, DOES, NEWS, THIS_UPDATE, TYPE_IT, ON_GITHUB, INSTALL, UPDATE, REMOVE, CONFIRM_REMOVE, CANCEL, ENABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, TRUST, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, MANAGE, CLEAR_SEARCH, RETRY, FETCHING, BACKGROUND_TAG, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, STILL_RUNS, OFF_STILL_RUNS, DATA_HELD, FOLDER_CHANGED, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, BACKGROUND, NOT_UPDATED, OUTDATED_MARK, OUTDATED, HAND_MADE_MARK, HAND_MADE, ALLOW, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
+        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, AUTO_UPDATE, AUTO_UPDATE_NOTE, STORE_OFF, STORE_TITLE, SEARCH, REFRESH, ALL, NOT_HERE, ALL_HERE, FIND, WITH_UPDATE, GO_TO_STORE, VIEW, OPEN, DOES, NEWS, THIS_UPDATE, TYPE_IT, ON_GITHUB, INSTALL, UPDATE, UPDATE_ALL, REMOVE, CONFIRM_REMOVE, CANCEL, ENABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, TRUST, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, MANAGE, CLEAR_SEARCH, RETRY, FETCHING, BACKGROUND_TAG, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, STILL_RUNS, OFF_STILL_RUNS, DATA_HELD, FOLDER_CHANGED, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, BACKGROUND, NOT_UPDATED, OUTDATED_MARK, OUTDATED, HAND_MADE_MARK, HAND_MADE, ALLOW, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
-        for t in [http(429), listed(5, 0), ask(INSTALL, "E"), find_in_store("x"), try_it("e"), from_to(&v, &v), downloading("E"), installing("E"), removing("E"), installed("E", &v), updated("E", &v), auto_updated(&[("E".into(), v)]), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), starts_to_stay("E", &v), refresh_failed("x"), update_line(&v), version_installed_newer(&v, &v), broken_line("x"), reinstall_line(&v)] {
+        for t in [http(429), listed(5, 0), ask(INSTALL, "E"), find_in_store("x"), try_it("e"), from_to(&v, &v), downloading("E"), downloading_of("E", 1, 2), installing("E"), removing("E"), installed("E", &v), updated("E", &v), auto_updated(&[("E".into(), v)]), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), starts_to_stay("E", &v), refresh_failed("x"), update_line(&v), version_installed_newer(&v, &v), broken_line("x"), reinstall_line(&v)] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
         assert_eq!(auto_updated(&[("A".into(), v), ("B".into(), v)]), "已自动更新：「A」0.1.0、「B」0.1.0。");
+        let (a, b, c) = (|| "A".to_string(), || "B".to_string(), || "C".to_string());
+        assert_eq!(updated_all(&[(a(), v), (b(), v)], &[], &[]), "已更新：「A」0.1.0、「B」0.1.0。");
+        assert_eq!(updated_all(&[(a(), v)], &[(b(), DOWNLOAD_FAILED.into()), (c(), DOWNLOAD_FAILED.into())], &[]), "已更新：「A」0.1.0。「B」「C」没有更新：下载插件包失败。");
+        assert_eq!(updated_all(&[], &[(a(), "x".into()), (b(), "y".into())], &[c()]), "「A」没有更新：x。「B」没有更新：y。「C」需要选中后单独更新。");
         assert_eq!([size(1), size(518_144), size(1 << 20), size(3 << 19)], ["1 KB", "506 KB", "1.0 MB", "1.5 MB"]);
         assert_eq!((listed(5, 0), listed(2, 180)), ("5 个 · 刚刚更新".into(), "2 个 · 3 分钟前更新".into()));
         assert_eq!([day("2026-12-04"), day(""), day("soon")], ["2026 年 12 月 4 日", "", ""]);

@@ -111,6 +111,8 @@ pub struct Aside {
     pub field: Option<Item>,
     /// Beside the field; its label is a glyph.
     pub button: Option<Button>,
+    /// Beside the first group's name.
+    pub lead: Option<Button>,
     /// The rows, in groups by name.
     pub groups: Vec<(String, Vec<Mate>)>,
     pub selected: Option<usize>,
@@ -468,8 +470,25 @@ impl Centre {
         self.aside_shown = aside.selected;
         let mut at = 0;
         let mut rows: Vec<AnyElement> = Vec::new();
+        let mut lead = aside.lead.as_ref().map(|b| self.buttons_as(std::slice::from_ref(b), Kind::Small, look, window, cx));
         for (name, mates) in &aside.groups {
-            rows.push(div().h(px(NAV_NAME)).flex_none().flex().items_end().pb(px(4.0)).px(px(9.0)).text_size(px(SMALL)).line_height(px(16.0)).text_color(t.secondary).child(shared(name)).into_any_element());
+            let lead = lead.take();
+            let high = if lead.is_some() { NAV_NAME + 6.0 } else { NAV_NAME };
+            rows.push(
+                div()
+                    .h(px(high))
+                    .flex_none()
+                    .flex()
+                    .items_end()
+                    .pb(px(4.0))
+                    .px(px(9.0))
+                    .text_size(px(SMALL))
+                    .line_height(px(16.0))
+                    .text_color(t.secondary)
+                    .child(div().flex_1().min_w_0().when(lead.is_some(), |d| d.pb(px(5.0))).child(shared(name)))
+                    .children(lead.into_iter().flatten())
+                    .into_any_element(),
+            );
             for mate in mates {
                 let r = at;
                 at += 1;

@@ -112,6 +112,7 @@ mod kept;
 #[cfg(any(test, feature = "desktop-tests"))]
 pub mod mock;
 mod native;
+mod together;
 
 use kept::Keeper;
 use native::Native;
@@ -5233,6 +5234,7 @@ mod panel_tests {
             wanted: Wanted::default(),
             pictures: StorePictures::default(),
             auto: auto::Unasked::default(),
+            together: together::Together::default(),
         };
         LIVE.with(|l| *l.borrow_mut() = Some(live));
         rescan();
@@ -7014,6 +7016,8 @@ struct Live {
     pictures: StorePictures,
     /// 自动更新插件.
     auto: auto::Unasked,
+    /// 全部更新.
+    together: together::Together,
 }
 
 impl Live {
@@ -7214,6 +7218,7 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         wanted: Wanted::default(),
         pictures: StorePictures::default(),
         auto: auto::Unasked::new(auto_update),
+        together: together::Together::default(),
     };
     LIVE.with(|l| *l.borrow_mut() = Some(live));
     if !forgotten.is_empty() || !recorded.is_empty() {
@@ -7371,6 +7376,7 @@ pub(super) fn drain() {
                     }
                 }
                 with_live(|l| l.job = None);
+                together::go_on();
             }
         }
         go_on();
@@ -7950,7 +7956,7 @@ fn now_of(l: &Live) -> PluginsNow {
     let index = index_now(l.job == Some(Job::Index), &l.index, &l.index_failed, auto::now());
     let busy = match &l.job {
         Some(Job::Index) => Some(text::LOADING.to_string()),
-        Some(Job::Install { name, .. }) => Some(text::downloading(name)),
+        Some(Job::Install { id, name }) => Some(l.together.place(id).map_or_else(|| text::downloading(name), |(at, of)| text::downloading_of(name, at, of))),
         None => None,
     };
     let busy_plugin = match &l.job {
@@ -7974,6 +7980,7 @@ fn now_of(l: &Live) -> PluginsNow {
         index,
         installed,
         broken,
+        together: together::updates(l).len(),
         wanted: l.wanted.now.iter().chain(&l.wanted.ids).cloned().collect(),
         busy,
         busy_plugin,
@@ -8012,6 +8019,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
         PluginsAct::Source(id) => show_source(&id),
         PluginsAct::Install { id, version } => start_install(&id, version),
+        PluginsAct::UpdateAll => together::start(),
         PluginsAct::Want(id) => {
             with_live(|l| {
                 if !l.wanted.busy() {
@@ -8067,7 +8075,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
     }
     super::write_test_state();
-    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), wanted: Vec::new(), busy: None, busy_plugin: None, alerts: Vec::new(), outcome: None, icons: HashMap::new(), pictures: HashMap::new() })
+    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), together: 0, wanted: Vec::new(), busy: None, busy_plugin: None, alerts: Vec::new(), outcome: None, icons: HashMap::new(), pictures: HashMap::new() })
 }
 
 /// The source of the plug-in the index lists under `id`, in the person's browser.
@@ -8110,6 +8118,7 @@ fn store_switch_apply(on: bool) -> Result<bool, String> {
             }
             l.pictures.stop();
             l.auto.ready.clear();
+            l.together.stop();
         });
     }
     changed();
@@ -8484,6 +8493,7 @@ mod tests {
             wanted: Wanted::default(),
             pictures: StorePictures::default(),
             auto: auto::Unasked::default(),
+            together: together::Together::default(),
         }
     }
 

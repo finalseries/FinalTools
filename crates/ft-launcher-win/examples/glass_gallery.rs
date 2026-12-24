@@ -1036,6 +1036,7 @@ mod store {
                 },
                 installed,
                 broken: Vec::new(),
+                together: 2,
                 wanted: Vec::new(),
                 busy: None,
                 busy_plugin: None,

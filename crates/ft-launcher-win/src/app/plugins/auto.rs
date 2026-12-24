@@ -230,7 +230,7 @@ fn in_use(id: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::panel_tests::{local_server, store_over, temp_dir};
     use super::super::tests::{entry_of, manifest, package, signed, wait_and_drain, R};
     use super::*;
@@ -242,7 +242,7 @@ mod tests {
     type Files = HashMap<String, (u32, Vec<u8>)>;
 
     /// `echo` 0.1.0 installed by the store, and a server whose list has 0.2.0; what the server was asked for.
-    fn begin(name: &str) -> (PathBuf, impl Fn() -> Vec<String>) {
+    pub(in super::super) fn begin(name: &str) -> (PathBuf, impl Fn() -> Vec<String>) {
         let old = manifest();
         let new = Manifest { version: "0.2.0".into(), ..manifest() };
         let bytes = package(&new);
@@ -277,7 +277,7 @@ mod tests {
         (data, move || std::mem::take(&mut *asked.lock().unwrap()))
     }
 
-    fn over(data: &Path) {
+    pub(in super::super) fn over(data: &Path) {
         LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(data);
     }
@@ -286,15 +286,15 @@ mod tests {
         with_live(|l| l.found[0].plugin.as_ref().unwrap().version.to_string()).unwrap()
     }
 
-    fn version_of(id: &str) -> String {
+    pub(in super::super) fn version_of(id: &str) -> String {
         with_live(|l| l.found.iter().find(|f| f.id == id).unwrap().plugin.as_ref().unwrap().version.to_string()).unwrap()
     }
 
-    fn line() -> String {
+    pub(in super::super) fn line() -> String {
         with_live(|l| l.said()).unwrap()
     }
 
-    fn at_work() -> bool {
+    pub(in super::super) fn at_work() -> bool {
         with_live(|l| l.job.is_some()).unwrap()
     }
 
@@ -494,7 +494,7 @@ mod tests {
     }
 
     /// Another plug-in of the store's, 0.1.0 here and 0.2.0 in the list.
-    fn another(id: &str) {
+    pub(in super::super) fn another(id: &str) {
         install_package(&package::read(&package(&Manifest { id: id.into(), version: "0.1.0".into(), ..manifest() })).unwrap(), id);
         with_live(|l| {
             let list = &mut l.index.as_mut().unwrap().0.plugins;

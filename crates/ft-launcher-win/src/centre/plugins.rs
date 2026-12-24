@@ -84,6 +84,7 @@ pub mod ids {
     pub const TO_STORE: Id = 1632;
     pub const VIEW: Id = 1633;
     pub const FIND_IN_STORE: Id = 1634;
+    pub const UPDATE_ALL: Id = 1635;
 }
 
 /// The index as the app holds it.
@@ -173,6 +174,8 @@ pub struct PluginsNow {
     pub installed: Vec<InstalledNow>,
     /// The folders that do not load.
     pub broken: Vec<BrokenNow>,
+    /// How many updates 全部更新 brings in: not those the person confirms one by one.
+    pub together: usize,
     /// The plug-ins being installed or waiting for it ([`PluginsAct::Want`]).
     pub wanted: Vec<String>,
     /// A step under way, as a line; nothing else is started while it is.
@@ -211,6 +214,8 @@ pub enum PluginsAct {
     Look(Option<String>),
     /// Install or update the plug-in the index lists under this id, at the version the page showed.
     Install { id: String, version: Version },
+    /// Bring in every update that needs no answer of its own ([`PluginsNow::together`]).
+    UpdateAll,
     /// Install the plug-in with this id as the store lists it, the index fetched first if there is none (快速设置).
     Want(String),
     Remove(String),
@@ -766,6 +771,11 @@ fn installed_event(event: &Event) -> bool {
             });
         }
         Event::Click(ids::CHECK_UPDATES) => fetch_index(),
+        Event::Click(ids::UPDATE_ALL) => {
+            if with_live(|l| update_all(l).is_some_and(|b| b.enabled)).unwrap_or(false) {
+                act(PluginsAct::UpdateAll);
+            }
+        }
         Event::Click(ids::ENABLE) => {
             let on = with_live(|l| loaded(l).and_then(|p| Some((p.id.clone(), p.enabled?)))).flatten();
             if let Some((id, on)) = on.filter(|_| free()) {
@@ -1125,6 +1135,11 @@ fn mate(l: &Live, id: &str) -> Mate {
     Mate { picture, name: b.map_or(id, broken_name).to_string(), note: b.map(broken_mark).unwrap_or_default().to_string() }
 }
 
+/// 全部更新, over those an update waits for. Not over the few a search has found: it brings in the others too.
+fn update_all(l: &Live) -> Option<Button> {
+    (l.now.together > 0 && l.find.text().trim().is_empty()).then(|| kit::button_if(ids::UPDATE_ALL, text::UPDATE_ALL, can_connect(&l.now)))
+}
+
 fn installed_drawn(l: &Live) -> Drawn {
     let now = &l.now;
     let mut items: Vec<Item> = now.alerts.iter().map(|a| kit::warn(a)).collect();
@@ -1150,6 +1165,7 @@ fn installed_drawn(l: &Live) -> Drawn {
         field: Some(l.find.wide(ids::FIND, "", text::FIND)),
         // Refresh.
         button: Some(kit::button_if(ids::CHECK_UPDATES, "\u{E72C}", can_connect(now))),
+        lead: update_all(l),
         groups: [group(text::WITH_UPDATE, &first), group(text::INSTALLED, &rest)].into_iter().flatten().collect(),
         selected,
         under,
@@ -1371,7 +1387,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn now() -> PluginsNow {
-        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], wanted: vec![], busy: None, busy_plugin: None, alerts: vec![], outcome: None, icons: HashMap::new(), pictures: HashMap::new() }
+        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], together: 0, wanted: vec![], busy: None, busy_plugin: None, alerts: vec![], outcome: None, icons: HashMap::new(), pictures: HashMap::new() }
     }
 
     fn came(id: &str, ok: bool, text: &str) -> LastStep {
@@ -1407,6 +1423,7 @@ pub(crate) mod tests {
                 n.installed.push(installed_now(&id, &version.to_string()));
                 n.outcome = Some(came(&id, true, &format!("installed {id}")));
             }
+            PluginsAct::UpdateAll => n.together = 0,
             PluginsAct::Want(id) => n.wanted.push(id),
             PluginsAct::Look(_) | PluginsAct::Open(_) | PluginsAct::Source(_) => {}
             PluginsAct::Remove(id) => {
@@ -1494,7 +1511,7 @@ pub(crate) mod tests {
         if let Some(a) = d.aside {
             out.extend(a.field);
             out.extend(a.under);
-            out.push(kit::buttons(a.button.into_iter().chain(a.foot.map(|(_, b)| b))));
+            out.push(kit::buttons(a.button.into_iter().chain(a.lead).chain(a.foot.map(|(_, b)| b))));
         }
         for item in d.items.into_iter().chain(d.foot) {
             match item {
@@ -2187,6 +2204,30 @@ pub(crate) mod tests {
         });
     }
 
+    /// 全部更新 stands over the updates that need no answer of their own, and not over what a search has found.
+    #[test]
+    fn every_update_is_asked_for_at_once_while_there_are_some_to_bring_in() {
+        let with_update = |id: &str| InstalledNow { update: Some(entry(id, "1.1.0")), ..installed_now(id, "1.0.0") };
+        let n = PluginsNow { installed: vec![with_update("echo"), with_update("unit")], together: 2, ..now() };
+        with_fake(n, || {
+            enter(PageId::PluginsInstalled);
+            assert_eq!(button(ids::UPDATE_ALL).map(|b| (b.label, b.enabled)), Some((text::UPDATE_ALL.into(), true)));
+            did(Event::Typed(ids::FIND, "unit".into()));
+            assert_eq!(button(ids::UPDATE_ALL), None);
+            click(ids::UPDATE_ALL);
+            did(Event::Escape(ids::FIND));
+            set(PluginsNow { busy: Some(text::downloading_of("echo tool", 1, 2)), ..current().unwrap() });
+            refresh();
+            assert!(button(ids::UPDATE_ALL).is_some() && !enabled(ids::UPDATE_ALL));
+            click(ids::UPDATE_ALL);
+            assert_eq!(asked(), []);
+            set(PluginsNow { busy: None, ..current().unwrap() });
+            refresh();
+            click(ids::UPDATE_ALL);
+            assert_eq!((asked(), button(ids::UPDATE_ALL)), (vec![PluginsAct::UpdateAll], None), "those left are confirmed one by one");
+        });
+    }
+
     #[test]
     fn what_runs_shows_its_memory_and_can_be_ended() {
         let mut n = now();
@@ -2249,6 +2290,7 @@ pub(crate) mod tests {
         n.installed = vec![InstalledNow { update: Some(newer.clone()), ..installed_now("echo", "0.1.0") }, InstalledNow { custom_keywords: true, enabled: None, hand_made: true, may_run: false, ..installed_now("unit", "1.0.0") }];
         n.broken = vec![BrokenNow { outdated: true, ..broken_now("gone", Some(entry("gone", "1.0.0"))) }, broken_now("lost", None)];
         n.index = ready(vec![newer, entry("unit", "1.0.0"), entry("gone", "1.0.0"), entry("new", "1.0.0")]);
+        n.together = 1;
         with_fake(n.clone(), move || {
             let buttons = || all().into_iter().filter_map(|i| if let Item::Buttons(b) = i { Some(b) } else { None }).flatten().filter(|b| b.enabled).map(|b| b.id).collect::<Vec<_>>();
             let mut pressed = 0;
