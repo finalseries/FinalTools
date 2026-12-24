@@ -136,6 +136,16 @@ type Origin = [From; STRIPS];
 /// also for strips where that is not clear, and only for the hint.
 type Covered = Vec<[bool; STRIPS]>;
 
+/// What the bars of a strip hide in both frames.
+enum Misses {
+    Nothing,
+    /// A part of the page.
+    Page,
+    /// The same, if the few rows between them are a page. In a side bar they can
+    /// be what was marked in it.
+    Slit,
+}
+
 /// How a frame is added.
 struct Join {
     /// The row of the new frame that takes over.
@@ -145,6 +155,8 @@ struct Join {
     covered: Covered,
     /// How many rows of each strip went away with something over the page.
     gone: [usize; STRIPS],
+    /// Whether a part can be missing in a strip that shows little of the page.
+    slit: bool,
     /// How many rows of each can still come up.
     open: [usize; STRIPS],
 }
@@ -367,7 +379,7 @@ impl<'a> Pair<'a> {
         }
         // Bars can be higher than the page. If what changed is not a quarter of
         // the frame, a video on a page that stayed is more likely.
-        let more = if part.clone().count() * 4 > height {
+        let more = if part.clone().count() * 4 >= height {
             3
         } else {
             1
@@ -934,6 +946,8 @@ impl<'a> Pair<'a> {
 
     /// Whether what is at `at`, in the row that is `y` in the new frame, stayed
     /// there while the other frame shows something else for that row.
+    // Called for every cell. Left to the compiler, a frame can take 1.6 times as long.
+    #[inline]
     fn covers(&self, y: usize, at: usize, up: usize, s: usize) -> bool {
         self.old[y + up][s] != self.new[y][s] && self.old[at][s] == self.new[at][s]
     }
@@ -942,9 +956,8 @@ impl<'a> Pair<'a> {
     /// something else for that row, and that did not stay. So are those between
     /// two of them, for the page can be blank there, or both frames have the
     /// same over it. Where the row is not in the `page` it can be the other way
-    /// round, so both frames have to say so, for it or for rows that are the
-    /// same as it and next to each other. Those of one colour each are the same
-    /// here: a ground can get darker from row to row.
+    /// round, so both frames have to say so, for it or for rows next to each
+    /// other that are the same as it, have one colour each or are a pattern.
     fn plates(
         &self,
         up: usize,
@@ -975,10 +988,19 @@ impl<'a> Pair<'a> {
                     continue;
                 }
                 if y >= end {
-                    let (first, flat) = (self.old[y][s], self.old[y][s].flat);
+                    // Where it is over the page in both frames, a pattern is the
+                    // same as `up` rows further on.
+                    let again = |at: usize| {
+                        let same = |to: usize| stays(to, s) && self.old[to][s] == self.old[at][s];
+                        // Blank rows are the same everywhere.
+                        !self.old[at][s].flat
+                            && (at + up < height && same(at + up) || at >= up && same(at - up))
+                    };
+                    let (first, pattern) = (self.old[y][s], again(y));
                     let same = |&at: &usize| {
                         let cell = self.old[at][s];
-                        stays(at, s) && (cell == first || cell.flat && flat)
+                        let alike = cell == first || cell.flat && first.flat;
+                        stays(at, s) && (alike || pattern && again(at))
                     };
                     end = y + (y..height).take_while(same).count();
                     let says = (y..end).map(|at| hides(at, s));
@@ -1020,8 +1042,13 @@ impl<'a> Pair<'a> {
         let Some((seam, [part, either])) = self.seam(shift) else {
             return Ok(None);
         };
-        if (0..STRIPS).any(|s| self.misses(up, s)) {
-            return Ok(None);
+        let mut slit = false;
+        for s in 0..STRIPS {
+            match self.misses(shift, s) {
+                Misses::Page => return Ok(None),
+                Misses::Slit => slit = true,
+                Misses::Nothing => {}
+            }
         }
         // Strips with more of the page than of a side bar.
         let paged: [bool; STRIPS] = std::array::from_fn(|s| {
@@ -1212,6 +1239,7 @@ impl<'a> Pair<'a> {
         });
         Ok(Some(Join {
             seam,
+            slit,
             from: now,
             covered,
             gone,
@@ -1221,7 +1249,8 @@ impl<'a> Pair<'a> {
 
     /// Whether the bars of a strip, which can have others than the rest, are
     /// over a part of the page in both frames.
-    fn misses(&self, up: usize, s: usize) -> bool {
+    fn misses(&self, shift: &Shift, s: usize) -> Misses {
+        let up = shift.rows;
         let height = self.old.len();
         // From an edge to the last row there that has something on it. Blank rows
         // are a bar as well if the other frame has something for enough of them.
@@ -1249,8 +1278,29 @@ impl<'a> Pair<'a> {
         });
         // A side bar hides no page, and little on it changes.
         let changed = (0..height).filter(|&y| self.old[y][s] != self.new[y][s]);
-        let page = changed.count() * 3 >= head + foot;
-        page && up + head + foot > height
+        let changed = changed.count();
+        if up + head + foot <= height {
+            Misses::Nothing
+        } else if changed * 3 >= head + foot {
+            Misses::Page
+        } else {
+            // The thumb of a scroll bar only goes to another place. On a bar at an
+            // edge it looks new, but the others do not scroll there.
+            let page = |y: usize| y < height - up && self.scrolled(y, shift);
+            let other = |&y: &usize| {
+                let cell = self.new[y][s];
+                let new = cell != self.old[y][s] && !cell.flat;
+                new && (page(y) || y >= up && page(y - up))
+                    && self.old.iter().all(|row| row[s] != cell)
+            };
+            let other = (0..height).filter(other).count();
+            let most = other * 2 > height.saturating_sub(head + foot);
+            if other >= PROOF && most {
+                Misses::Slit
+            } else {
+                Misses::Nothing
+            }
+        }
     }
 }
 
@@ -1360,7 +1410,7 @@ impl Stitcher {
         for (all, gone) in self.gone.iter_mut().zip(join.gone) {
             *all += gone;
         }
-        self.beside |= shift.another > 0;
+        self.beside |= join.slit || shift.another > 0;
         self.open = join.open;
         self.last = new;
         Ok(Step::Added(shift.rows))

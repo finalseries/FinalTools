@@ -811,6 +811,40 @@ fn a_narrow_page_that_is_gone_is_not_taken_for_still() {
     let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
     assert_eq!(stitcher.feed(&view(1_000)), Ok(Step::Lost));
     assert_eq!(stitcher.feed(&view(0)), Ok(Step::Still));
+    // It is low instead, a quarter of the frame.
+    let view = |top: usize| drawn(240, |_, y| Some(if y < 180 { 5_000 + y } else { y + top }));
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    assert_eq!(stitcher.feed(&view(60)), Ok(Step::Lost));
+}
+
+/// Two kinds of rows, one after the other, so it looks the same two rows on.
+#[test]
+fn a_pattern_over_the_page_is_known_too() {
+    let view = |top: usize| {
+        drawn(240, |_, y| match y {
+            100..140 => Some(5_000 + y % 2),
+            _ => Some(y + top),
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    assert_eq!(stitcher.feed(&view(10)), Ok(Step::Added(10)));
+    assert!(stitcher.covered());
+}
+
+/// Four strips show only forty rows of it, and it went sixty.
+#[test]
+fn a_gap_in_strips_that_show_little_of_the_page_is_known() {
+    for (by, covered) in [(60, true), (30, false)] {
+        let view = |top: usize| {
+            drawn(240, |strip, y| {
+                let bar = strip >= 8 && !(100..140).contains(&y);
+                Some(if bar { 5_000 + y } else { y + top })
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert_eq!(stitcher.feed(&view(by)), Ok(Step::Added(by)));
+        assert_eq!(stitcher.covered(), covered, "{by}");
+    }
 }
 
 /// Twelve rows that are alike, at the top of one frame and at the bottom of the

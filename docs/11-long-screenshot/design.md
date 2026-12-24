@@ -66,7 +66,8 @@ is dropped.
 - **What floats over the page,** such as a button, moves the seam to where the least of it stays. Where the strips under it
   show nothing else, each cell of them is from a frame that shows the page there, and the picture keeps in mind which cells
   are still covered. If a strip has other text beside the thing, that would come out in pieces, so there the seam decides.
-  If the header and the footer of a strip together hide a part of the page in both frames, the frame is dropped.
+  If the header and the footer of a strip together hide a part of the page in both frames, the frame is dropped. If
+  the strip shows only a slit of the page between them, the frame is taken and 完成 gives a hint first.
 - **Each frame is compared with the last one that was used,** not with the last one read. So a lost place can be found again.
 - **A part that moves by itself,** such as a list that rolls on a page that stays, is no scroll. Over a third of the strips
   that tell anything have to move. Strips that show something else tell against it too, and as many of them as move are
