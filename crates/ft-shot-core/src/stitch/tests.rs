@@ -707,6 +707,25 @@ fn a_part_that_never_came_up_is_known() {
     }
 }
 
+/// Every row of it is the same, so both frames have the same over the page.
+#[test]
+fn what_is_the_same_in_all_its_rows_is_known_too() {
+    for from in [0, 8] {
+        let view = |top: usize| {
+            drawn(240, |strip, y| {
+                let over = strip >= from && (100..160).contains(&y);
+                Some(if over { 5_000 } else { y + top })
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        for (top, covered) in [(30, true), (60, false), (90, false)] {
+            assert_eq!(stitcher.feed(&view(top)), Ok(Step::Added(30)));
+            assert_eq!(stitcher.covered(), covered, "{from}, {top}");
+        }
+        assert!(finish(stitcher).2[..190 * W * 4] == drawn(190, |_, y| Some(y)));
+    }
+}
+
 /// Bars that are higher than the page between them.
 #[test]
 fn a_low_page_under_a_high_bar_is_not_taken_for_still() {
@@ -748,6 +767,28 @@ fn bars_that_hide_a_part_in_both_frames_are_no_overlap() {
         ] {
             let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
             assert_eq!(stitcher.feed(&view(by)), Ok(step), "{by}, {blank}");
+        }
+    }
+}
+
+/// Only a head, or only a foot, and the page went further than what it leaves.
+#[test]
+fn one_bar_can_hide_a_part_in_both_frames() {
+    for (bar, blank) in [
+        (0..100, false),
+        (140..240, false),
+        (0..100, true),
+        (140..240, true),
+    ] {
+        let view = |top: usize| {
+            drawn(240, |strip, y| match strip < 5 && bar.contains(&y) {
+                true => (!blank).then_some(5_000 + y),
+                false => Some(y + top),
+            })
+        };
+        for (by, step) in [(180, Step::Lost), (140, Step::Added(140))] {
+            let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+            assert_eq!(stitcher.feed(&view(by)), Ok(step), "{bar:?}, {by}, {blank}");
         }
     }
 }

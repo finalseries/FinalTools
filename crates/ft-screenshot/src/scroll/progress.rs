@@ -77,7 +77,7 @@ impl Progress {
         };
         let step = picture.feed(bgra);
         // The user has been told, and nothing is new.
-        if step == Ok(Step::Still) && self.status == Status::Covered {
+        if matches!(step, Ok(Step::Still | Step::Behind)) && self.status == Status::Covered {
             self.lost = None;
             return Ok(());
         }

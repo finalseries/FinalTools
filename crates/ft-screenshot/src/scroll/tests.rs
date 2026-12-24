@@ -220,8 +220,11 @@ fn finishing_with_a_part_of_the_page_covered_says_so_first() {
     assert!(!p.settled([Some(&grown), None]));
     assert_eq!(p.status(), &Status::Covered);
     // It stays so until there is something new, and the second press means it.
-    p.frame(&view(530), 20).unwrap();
-    assert!(p.settled([Some(&grown), Some(&Status::Covered)]));
+    for top in [530, 510, 530] {
+        p.frame(&view(top), 20).unwrap();
+        assert_eq!(p.status(), &Status::Covered);
+        assert!(p.settled([Some(&grown), Some(&Status::Covered)]));
+    }
     // All of it came up above.
     p.frame(&view(590), 30).unwrap();
     let grown = Status::Size(SIDE, SIDE + 90);

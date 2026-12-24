@@ -895,10 +895,12 @@ impl<'a> Pair<'a> {
         self.old[y + up][s] != self.new[y][s] && self.old[at][s] == self.new[at][s]
     }
 
-    /// The blank cells that stay over the page, by row and strip: the other frame
-    /// has something for that row, and that did not stay. So are those between
-    /// two of them, for the page can be blank as well. Where the row is not in
-    /// the `page` it can be the other way round, so both frames have to say so.
+    /// The cells that stay over the page, by row and strip: the other frame has
+    /// something else for that row, and that did not stay. So are those between
+    /// two of them, for the page can be blank there, or both frames have the
+    /// same over it. Where the row is not in the `page` it can be the other way
+    /// round, so both frames have to say so, for it or for rows that are the
+    /// same as it and next to each other.
     fn plates(
         &self,
         up: usize,
@@ -906,10 +908,13 @@ impl<'a> Pair<'a> {
     ) -> Result<Vec<[bool; STRIPS]>, Error> {
         let height = self.old.len();
         let stays = |y: usize, s: usize| self.old[y][s] == self.new[y][s];
+        // By the old frame, and by the new one.
         let hides = |y: usize, s: usize| {
-            let below = y + up < height && !self.old[y + up][s].flat && !stays(y + up, s);
-            let above = y >= up && !self.new[y - up][s].flat && !stays(y - up, s);
-            below && (above || page.contains(&y)) || above && page.contains(&(y - up))
+            let moved = |of: &[Row], at: usize| {
+                !of[at][s].flat && !stays(at, s) && of[at][s] != self.old[y][s]
+            };
+            let below = y + up < height && moved(self.old, y + up);
+            (below, y >= up && moved(self.new, y - up))
         };
         let mut plates = Vec::new();
         plates
@@ -917,11 +922,23 @@ impl<'a> Pair<'a> {
             .map_err(|_| Error::OutOfMemory)?;
         plates.resize(height, [false; STRIPS]);
         for s in 0..STRIPS {
-            let mut last = None;
+            let (mut last, mut end, mut both) = (None, 0, false);
             for y in 0..height {
-                if !stays(y, s) || !self.old[y][s].flat {
+                if !stays(y, s) {
                     last = None;
-                } else if hides(y, s) {
+                    continue;
+                }
+                if y >= end {
+                    let same = |&at: &usize| stays(at, s) && self.old[at][s] == self.old[y][s];
+                    end = y + (y..height).take_while(same).count();
+                    let says = (y..end).map(|at| hides(at, s));
+                    let says = says.fold((false, false), |a, b| (a.0 || b.0, a.1 || b.1));
+                    both = says == (true, true);
+                }
+                let (below, above) = hides(y, s);
+                if below && (both || page.contains(&y))
+                    || above && (both || page.contains(&(y - up)))
+                {
                     for row in &mut plates[last.unwrap_or(y)..=y] {
                         row[s] = true;
                     }
@@ -1052,8 +1069,8 @@ impl<'a> Pair<'a> {
                         blank.1 || bar[y] && stays(y, s),
                     ),
                 };
-                let under = self.covers(y, y + up, up, s) && ink.0 || plate.0 && !ink.0;
-                let over = self.covers(y, y, up, s) && ink.1 || plate.1 && !ink.1;
+                let under = self.covers(y, y + up, up, s) && ink.0 || plate.0;
+                let over = self.covers(y, y, up, s) && ink.1 || plate.1;
                 let before = was[y + up][s] != From::New;
                 let was = seen(y + up, s, can && under);
                 match (was == From::Bar, can && over) {
@@ -1100,7 +1117,7 @@ impl<'a> Pair<'a> {
                 if !self.old[y][s].flat {
                     ink = all;
                 }
-                proof += usize::from(other(y));
+                proof += usize::from(self.old[y][s].flat && other(y));
             }
             if proof >= PROOF {
                 all
@@ -1117,7 +1134,7 @@ impl<'a> Pair<'a> {
         // A side bar hides no page, and little on it changes.
         let changed = (0..height).filter(|&y| self.old[y][s] != self.new[y][s]);
         let page = changed.count() * 3 >= head + foot;
-        head > 0 && foot > 0 && page && up + head + foot > height
+        page && up + head + foot > height
     }
 }
 
