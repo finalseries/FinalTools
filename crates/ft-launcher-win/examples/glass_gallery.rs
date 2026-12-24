@@ -2,11 +2,13 @@
 //! contents, no hotkey, no tray, no data folder, no clipboard. A picture taken of the rectangle printed shows nothing
 //! else of the desktop.
 //!
-//! `cargo run -p ft-launcher-win --example glass_gallery -- <input|panel|form|menu|page|history|centre|manage|store>
+//! `cargo run -p ft-launcher-win --example glass_gallery -- <input|panel|form|menu|page|history|centre|manage|store|shown>
 //! <light|dark> [solid|contrast] [<seconds>]`. It takes no focus and ends by itself after the seconds given (20 at first).
 //! `store` is the program's own pages of the plug-ins over a made-up store, to be clicked, 已安装 first; `small` gives them
-//! the smallest window, `pictures=<folder>` their pictures (`<id>.png`, `<id>-1.png`), and `shop`, `open=<plug-in>`,
+//! the smallest window, `pictures=<folder>` their pictures (`<id>.png`, `<id>-1.png`) and texts (`<id>.json`), and `shop`, `open=<plug-in>`,
 //! `choose=<plug-in>`, `press=<row>`, `shot=<n>`, `search=<text>`, `done=`, `failed=` or `busy=<plug-in>` how they start.
+//! `shown <light|dark> tree=<file>` is a plug-in's panel out of a file, over a quiet backdrop: for the pictures in the
+//! store. The file has `chip`, `typed`, `tree` as the plug-in sent it, and `pictures`: what the tree calls each, and its file.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -21,9 +23,9 @@ use ft_ui::gpui::{
 use ft_ui::listing::Extent;
 use ft_ui::picture::Picture;
 use ft_ui::plugin_panel::{Notice, PanelScene};
-use ft_ui::{centre, history_window as history, input_window as input, theme};
+use ft_ui::{centre, history_window as history, input_window as input, plugin_panel, theme};
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -32,7 +34,7 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    FindWindowW, GetClientRect, GetWindowRect, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
 };
 
 /// The backdrop's title, by which its native window is found: this process's own, whatever else runs the example.
@@ -42,14 +44,33 @@ fn backdrop_title() -> String {
 /// Its place and size in logical units.
 const PLACE: (f32, f32) = (60.0, 40.0);
 const SIZE: (f32, f32) = (1040.0, 720.0);
+/// The part of it that a store's picture of a panel is: the first of these with room for the panel, or the last.
+const SHOWN: [(f32, f32); 2] = [(720.0, 450.0), (880.0, 550.0)];
+/// What is left free above and below the panel there.
+const FREE: f32 = 28.0;
 /// Its outermost strip, left out of the rectangle printed: the system keeps an unseen frame and round corners there.
 const EDGE: f32 = 16.0;
 
 /// Strong colours, edges and small text: what a see-through window is hardest to read over.
-struct Backdrop;
+struct Backdrop {
+    /// Nothing but soft colours, dark ones or light ones.
+    quiet: Option<bool>,
+}
 
 impl Render for Backdrop {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if let Some(dark) = self.quiet {
+            let (a, b) = if dark {
+                (0x1E2433, 0x3A3350)
+            } else {
+                (0xCFE0F5, 0xF3E3DA)
+            };
+            return div().size_full().bg(linear_gradient(
+                135.0,
+                linear_color_stop(rgb(a), 0.0),
+                linear_color_stop(rgb(b), 1.0),
+            ));
+        }
         let disc = |x: f32, y: f32, side: f32, a: u32, b: u32| {
             div()
                 .absolute()
@@ -135,13 +156,39 @@ fn marked(text: &str, marks: &[u32]) -> input::Marked {
 
 struct Input {
     panel: Option<PanelScene>,
+    chip: String,
+}
+
+/// A panel out of a file, with the name on its chip, and what is typed over it.
+fn told(file: &str) -> (Input, String) {
+    let read = |path: &std::path::Path| std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let file = std::path::Path::new(file);
+    let mut told: serde_json::Value = serde_json::from_slice(&read(file)).expect("a panel");
+    let text = |of: &serde_json::Value| of.as_str().expect("a text").to_string();
+    let picture = |told: &serde_json::Value| {
+        let bytes = read(&file.with_file_name(text(&told[1])));
+        let shown = Picture::from_sent(&bytes).expect("a picture");
+        (serde_json::from_value(told[0].clone()).expect("which it is"), shown)
+    };
+    let pictures = told["pictures"].as_array().expect("pictures").iter().map(picture).collect();
+    let tree = serde_json::from_value(told["tree"].take()).expect("a tree");
+    let panel = PanelScene {
+        tree: Rc::new(tree),
+        pictures,
+        notice: None,
+    };
+    let input = Input {
+        panel: Some(panel),
+        chip: text(&told["chip"]),
+    };
+    (input, text(&told["typed"]))
 }
 
 impl input::InputHost for Input {
     fn scene(&self, _: i32, _: i32, _: f32) -> input::Scene {
         if self.panel.is_some() {
             return input::Scene {
-                chip: Some("图片工具".into()),
+                chip: Some(self.chip.clone()),
                 chip_close: true,
                 panel: self.panel.clone(),
                 ..Default::default()
@@ -214,8 +261,9 @@ impl input::InputHost for Input {
         false
     }
 
-    fn logo(&self, _: u32) -> Option<Picture> {
-        icon(0x5B5BD6)
+    fn logo(&self, side_px: u32) -> Option<Picture> {
+        let (pixels, side) = ft_launcher_win::logo::for_side(side_px);
+        Picture::from_premultiplied_bgra(side, side, pixels)
     }
 }
 
@@ -726,13 +774,33 @@ impl centre::CentreHost for Centre {
 
     fn event(&self, _: centre::Event) {}
 
-    fn logo(&self, _: u32) -> Option<Picture> {
-        icon(0x5B5BD6)
+    fn logo(&self, side_px: u32) -> Option<Picture> {
+        let (pixels, side) = ft_launcher_win::logo::for_side(side_px);
+        Picture::from_premultiplied_bgra(side, side, pixels)
     }
 }
 
 /// Puts the backdrop on top and the window `hwnd`, this many logical units large, in its middle.
+/// How much larger a window is than what is drawn in it, in logical units.
+fn frame(hwnd: isize) -> (f32, f32) {
+    let hwnd = HWND(hwnd as *mut _);
+    let (mut all, mut drawn) = (RECT::default(), RECT::default());
+    // SAFETY: plain queries of this example's own window.
+    let scale = unsafe {
+        let _ = GetWindowRect(hwnd, &mut all);
+        let _ = GetClientRect(hwnd, &mut drawn);
+        GetDpiForWindow(hwnd).max(96) as f32 / 96.0
+    };
+    let more = |all: i32, drawn: i32| (all - drawn) as f32 / scale;
+    (more(all.right - all.left, drawn.right), more(all.bottom - all.top, drawn.bottom))
+}
+
 fn show(hwnd: isize, wide: f32, high: f32, palette: &Palette) {
+    show_in(hwnd, wide, high, (SIZE.0 - 2.0 * EDGE, SIZE.1 - 2.0 * EDGE), palette);
+}
+
+/// In the middle of the backdrop, of which the part of size `seen` around it is told.
+fn show_in(hwnd: isize, wide: f32, high: f32, seen: (f32, f32), palette: &Palette) {
     let hwnd = HWND(hwnd as *mut _);
     // SAFETY: placing and showing this example's own windows, from local values.
     unsafe {
@@ -743,10 +811,10 @@ fn show(hwnd: isize, wide: f32, high: f32, palette: &Palette) {
         let to = |v: f32| (v * scale).round() as i32;
         println!(
             "{} {} {} {}",
-            to(PLACE.0 + EDGE),
-            to(PLACE.1 + EDGE),
-            to(SIZE.0 - 2.0 * EDGE),
-            to(SIZE.1 - 2.0 * EDGE)
+            to(PLACE.0 + (SIZE.0 - seen.0) / 2.0),
+            to(PLACE.1 + (SIZE.1 - seen.1) / 2.0),
+            to(seen.0),
+            to(seen.1)
         );
         let _ = SetWindowPos(
             backdrop,
@@ -821,11 +889,11 @@ mod store {
     }
 
     const MADE: [Made; 5] = [
-        Made { id: "display", name: "显示器亮度", version: "0.1.2", kb: 506, keywords: &["显示器", "亮度", "display", "brightness", "ld"], page: r#"{"summary":"调亮度、刷新率和 HDR，一键关闭屏幕","features":["多个显示器一起调亮度，或只调一个","切换刷新率和 HDR","查看型号、尺寸和接口","一键关闭所有屏幕"],"changes":["新的图标","修正亮度滑块偶尔跳回原处"],"released":"2026-12-24","needs":"没有","network":"不联网","background":"不在后台运行","cost":"免费","note":""}"# },
-        Made { id: "imagegen", name: "AI 生图", version: "0.3.0", kb: 825, keywords: &["生图", "imagegen", "画图", "banana"], page: r#"{"summary":"打一句话画一张图，存进「下载」","features":["用 ChatGPT 订阅、OpenAI 密钥或 Gemini 密钥","拖入参考图","拿生成的图继续改"],"changes":["新的图标"],"released":"2026-12-24","needs":"ChatGPT 订阅，或 OpenAI、Gemini 密钥","network":"提示词和参考图发给你选的那一家","background":"不在后台运行","cost":"用订阅算进订阅用量；用密钥按那一家的价格计费","note":""}"# },
-        Made { id: "roon", name: "Roon 播放器", version: "0.4.1", kb: 588, keywords: &["roon", "音乐"], page: r#"{"summary":"看正在播放的歌，切歌、调音量","features":["看正在播放的歌曲和封面","搜索并播放专辑和歌曲","切换和分组播放区域","全局快捷键：不打开面板就暂停和切歌"],"changes":["新的图标","封面加载更快"],"released":"2026-12-24","needs":"局域网里的 Roon Server","network":"只连局域网里的 Roon Server","background":"在后台运行，快捷键才随时可用","cost":"免费","note":"不是 Roon Labs 的产品"}"# },
-        Made { id: "tinyimg", name: "TinyImg", version: "0.3.1", kb: 1002, keywords: &["tinyimg", "压缩图片", "图片压缩"], page: r#"{"summary":"把 PNG、JPG、WebP 图片压小","features":["拖入图片就压缩，存在原图旁边","可以替换原图，原图移到回收站","限制大小和最长边","对比压缩前后"],"changes":["新的图标"],"released":"2026-12-24","needs":"没有","network":"默认不联网；填了密钥才用 Tinify","background":"不在后台运行","cost":"免费","note":""}"# },
-        Made { id: "volume", name: "音量", version: "0.2.0", kb: 404, keywords: &["音量", "volume", "yl"], page: r#"{"summary":"分别调每个应用和设备的音量","features":["每个应用单独调","切换播放设备","一键静音"],"changes":["新的图标"],"released":"2026-12-24","needs":"没有","network":"不联网","background":"不在后台运行","cost":"免费","note":""}"# },
+        Made { id: "display", name: "显示器亮度", version: "0.1.3", kb: 542, keywords: &["显示器", "亮度", "display", "brightness", "ld"], page: r#"{"summary":"调亮度、刷新率和 HDR，一键关闭屏幕","features":["多个显示器一起调亮度，或只调一个","切换刷新率和 HDR","查看型号、尺寸和接口","一键关闭所有屏幕"],"changes":["新的图标","修正亮度滑块偶尔跳回原处"],"released":"2026-12-24","needs":"没有","network":"不联网","running":"不在后台运行","cost":"免费","note":""}"# },
+        Made { id: "imagegen", name: "AI 生图", version: "0.3.1", kb: 865, keywords: &["生图", "imagegen", "画图", "banana"], page: r#"{"summary":"打一句话画一张图，存进「下载」","features":["用 ChatGPT 订阅、OpenAI 密钥或 Gemini 密钥","拖入参考图","拿生成的图继续改"],"changes":["新的图标"],"released":"2026-12-24","needs":"ChatGPT 订阅，或 OpenAI、Gemini 密钥","network":"提示词和参考图发给你选的那一家","running":"不在后台运行","cost":"用订阅算进订阅用量；用密钥按那一家的价格计费","note":""}"# },
+        Made { id: "roon", name: "Roon 播放器", version: "0.4.2", kb: 635, keywords: &["roon", "音乐"], page: r#"{"summary":"看正在播放的歌，切歌、调音量","features":["看正在播放的歌曲和封面","搜索并播放专辑和歌曲","切换和分组播放区域","全局快捷键：不打开面板就暂停和切歌"],"changes":["新的图标","封面加载更快"],"released":"2026-12-24","needs":"局域网里的 Roon Server","network":"只连局域网里的 Roon Server","running":"在后台运行，快捷键才随时可用","cost":"免费","note":"不是 Roon Labs 的产品"}"# },
+        Made { id: "tinyimg", name: "TinyImg", version: "0.3.2", kb: 1060, keywords: &["tinyimg", "压缩图片", "图片压缩"], page: r#"{"summary":"把 PNG、JPG、WebP 图片压小","features":["拖入图片就压缩，存在原图旁边","可以替换原图，原图移到回收站","限制大小和最长边","对比压缩前后"],"changes":["新的图标"],"released":"2026-12-24","needs":"没有","network":"默认不联网；填了密钥才用 Tinify","running":"不在后台运行","cost":"免费","note":""}"# },
+        Made { id: "volume", name: "音量", version: "0.2.1", kb: 502, keywords: &["音量", "volume", "yl"], page: r#"{"summary":"分别调每个应用和设备的音量","features":["每个应用单独调","切换播放设备","一键静音"],"changes":["新的图标"],"released":"2026-12-24","needs":"没有","network":"不联网","running":"不在后台运行","cost":"免费","note":""}"# },
     ];
 
     fn installed(made: &Made, version: &str) -> InstalledNow {
@@ -905,7 +973,10 @@ mod store {
         let plugins = MADE
             .iter()
             .map(|made| {
-                let mut page: serde_json::Value = serde_json::from_str(made.page).expect("the page");
+                let told = std::path::Path::new(pictures.unwrap_or_default()).join(format!("{}.json", made.id));
+                let told = std::fs::read_to_string(told).unwrap_or_else(|_| made.page.into());
+                let mut page: serde_json::Value = serde_json::from_str(&told).expect("the page");
+                let titles = page["shots"].take();
                 if let Some((bytes, icon)) = read(made.id).and_then(|b| Some((b.clone(), Picture::from_sent(&b)?))) {
                     page["icon"] = image(&bytes, icon.clone());
                     icons.insert(made.id.to_string(), icon);
@@ -913,7 +984,7 @@ mod store {
                 let shots = (1..=8).map_while(|n| {
                     let bytes = read(&format!("{}-{n}", made.id))?;
                     let mut shot = image(&bytes, Picture::from_shot(&bytes)?);
-                    shot["title"] = format!("画面 {n}").into();
+                    shot["title"] = titles[n - 1]["title"].as_str().map_or(format!("画面 {n}"), Into::into).into();
                     Some(shot)
                 });
                 page["shots"] = shots.collect::<Vec<_>>().into();
@@ -1125,7 +1196,7 @@ mod store {
 }
 
 /// Opens the backdrop, then does `next`.
-fn backdrop(cx: &mut App, next: impl FnOnce(&mut App) + 'static) {
+fn backdrop(cx: &mut App, quiet: Option<bool>, next: impl FnOnce(&mut App) + 'static) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(PLACE.0), px(PLACE.1)),
@@ -1137,9 +1208,9 @@ fn backdrop(cx: &mut App, next: impl FnOnce(&mut App) + 'static) {
         kind: WindowKind::PopUp,
         ..Default::default()
     };
-    let opening = cx.open_window(options, |window, cx| {
+    let opening = cx.open_window(options, move |window, cx| {
         window.set_window_title(&backdrop_title());
-        cx.new(|_| Backdrop)
+        cx.new(|_| Backdrop { quiet })
     });
     cx.spawn(async move |cx| {
         opening.await.expect("the backdrop");
@@ -1183,7 +1254,25 @@ fn main() {
     let with_menu = surface == "menu";
     let ran = ft_ui::run(move |cx| {
         theme::set(cx, palette);
-        backdrop(cx, move |cx| match surface.as_str() {
+        let quiet = (surface == "shown").then_some(dark);
+        backdrop(cx, quiet, move |cx| match surface.as_str() {
+            "shown" => {
+                let file = args.iter().find_map(|a| a.strip_prefix("tree="));
+                let (input, typed) = told(file.expect("tree=<file>"));
+                let wanted = input.panel.as_ref().map_or(0.0, plugin_panel::wanted_height);
+                let high = input::INPUT_HEIGHT + wanted.ceil();
+                let room = |seen: &(f32, f32)| seen.1 - 2.0 * FREE;
+                let seen = *SHOWN.iter().find(|s| high <= room(s)).unwrap_or(&SHOWN[1]);
+                let high = high.min(room(&seen));
+                input::open(cx, Rc::new(input), move |h| {
+                    let h = h.expect("the window");
+                    h.set_rounded(true);
+                    h.set_text(&typed);
+                    // The program takes the system's unseen frame off its window; here the window is larger by it.
+                    let frame = frame(h.hwnd());
+                    show_in(h.hwnd(), 640.0 + frame.0, high + frame.1, seen, &palette);
+                });
+            }
             "history" => history::open(cx, Rc::new(History), move |h| {
                 let h = h.expect("the window");
                 h.set_rounded(true);
@@ -1245,6 +1334,7 @@ fn main() {
                 cx,
                 Rc::new(Input {
                     panel: Some(panel()),
+                    chip: "图片工具".into(),
                 }),
                 move |h| {
                     let h = h.expect("the window");
@@ -1256,6 +1346,7 @@ fn main() {
                 cx,
                 Rc::new(Input {
                     panel: Some(parts(surface == "page")),
+                    chip: "图片工具".into(),
                 }),
                 move |h| {
                     let h = h.expect("the window");
@@ -1263,7 +1354,7 @@ fn main() {
                     show(h.hwnd(), 640.0, 500.0, &palette);
                 },
             ),
-            _ => input::open(cx, Rc::new(Input { panel: None }), move |h| {
+            _ => input::open(cx, Rc::new(Input { panel: None, chip: String::new() }), move |h| {
                 let h = h.expect("the window");
                 h.set_rounded(true);
                 h.set_text("记");

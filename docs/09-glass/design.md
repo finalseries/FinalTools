@@ -105,7 +105,7 @@ The blur is GPUI's own `WindowBackgroundAppearance::Blurred`; no dependency and 
 
 ## 7. Looking at it
 
-`cargo run -p ft-launcher-win --example glass_gallery -- <input|panel|history|centre|manage|store> <light|dark> [solid|contrast]`
+`cargo run -p ft-launcher-win --example glass_gallery -- <input|panel|history|centre|manage|store|shown> <light|dark> [solid|contrast]`
 draws one window with made-up contents over a backdrop of strong colours, a black band and a white one. It takes no
 focus, registers no hotkey and touches neither the data folder nor the clipboard. It prints the rectangle to take a
 picture of, in which nothing else of the desktop shows. `store` is the plug-ins' pages over a made-up store, to be clicked; the example's own
