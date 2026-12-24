@@ -60,6 +60,7 @@ fn main() {
         panel: m.panel,
         background: m.background,
         icon: None,
+        page: Default::default(),
         package: PackageFile { url: format!("{releases}/download/shell-v0.1.0/shell-0.1.0.zip"), size: package.len() as u64, sha256: hex::encode(&sha256(&package).expect("a hash")) },
     };
     let index_text = index::encode(&File { v: index::FORMAT, generated: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), plugins: vec![entry] });

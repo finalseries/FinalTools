@@ -47,12 +47,12 @@ const ROW_TEXT_LEFT: f32 = 52.0;
 const THUMB_GAP: f32 = 8.0;
 /// The search box: its height and font, as the input window's.
 const FIELD_HEIGHT: f32 = 32.0;
-const FIELD_FONT: f32 = 20.0;
+const FIELD_FONT: f32 = 18.0;
 /// What the empty search box says.
 const PLACEHOLDER: &str = "搜索剪贴板历史";
 /// The space between two key hints of the status line, and between the line's text and the first of them.
 const HINT_GAP: f32 = 14.0;
-const NAME_FONT: f32 = 15.0;
+const NAME_FONT: f32 = 14.0;
 const SMALL_FONT: f32 = 12.0;
 /// The preview's text: its font and the height of one of its lines.
 const BODY_FONT: f32 = 13.0;
@@ -590,8 +590,8 @@ fn row(r: &Row, t: &Theme, window: &Window, text_width: f32, lights: bool) -> An
                 .overflow_hidden()
                 .child(match fitted_for(window, &r.text, text_width) {
                     // The window's own cut: drawn whole, nothing for GPUI to truncate.
-                    Some(shown) => div().text_size(px(NAME_FONT)).line_height(px(21.0)).text_color(fg).whitespace_nowrap().overflow_hidden().child(marked_text(&shown, mark)),
-                    None => div().text_size(px(NAME_FONT)).line_height(px(21.0)).text_color(fg).truncate().child(marked_text(&r.text, mark)),
+                    Some(shown) => div().text_size(px(NAME_FONT)).line_height(px(20.0)).text_color(fg).whitespace_nowrap().overflow_hidden().child(marked_text(&shown, mark)),
+                    None => div().text_size(px(NAME_FONT)).line_height(px(20.0)).text_color(fg).truncate().child(marked_text(&r.text, mark)),
                 })
                 .child(small().child(SharedString::from(detail))),
         )

@@ -8,7 +8,7 @@ use gpui::{anchored, deferred, Anchor, BoxShadow};
 use super::*;
 use crate::theme::GLYPH_FONT;
 
-const ITEM_HEIGHT: f32 = 30.0;
+const ITEM_HEIGHT: f32 = 28.0;
 /// The menu shows this many at most and scrolls for the rest.
 const ITEMS: f32 = 8.0;
 const EDGE: f32 = 4.0;

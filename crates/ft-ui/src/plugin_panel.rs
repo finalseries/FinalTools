@@ -64,8 +64,8 @@ mod parts;
 pub const PAD: f32 = 12.0;
 pub const GAP: f32 = 8.0;
 /// Heights of the components, in logical units: what [`wanted_height`] adds up and what the drawing uses.
-pub const BUTTON_HEIGHT: f32 = 30.0;
-pub const FIELD_HEIGHT: f32 = 30.0;
+pub const BUTTON_HEIGHT: f32 = 28.0;
+pub const FIELD_HEIGHT: f32 = 28.0;
 pub const ZONE_HEIGHT: f32 = 88.0;
 pub const SLIM_ZONE_HEIGHT: f32 = 34.0;
 pub const ROW_HEIGHT: f32 = 44.0;
@@ -94,13 +94,13 @@ pub const NOTICE_HEIGHT: f32 = 24.0;
 pub const ACTIONS_HEIGHT: f32 = 44.0;
 /// A panel that can open a menu is at least this high, so that the menu shows a few of its items at once.
 pub const MENU_ROOM: f32 = 220.0;
-const BODY_FONT: f32 = 15.0;
-const BODY_LINE: f32 = 21.0;
+const BODY_FONT: f32 = 13.0;
+const BODY_LINE: f32 = 20.0;
 const TITLE_FONT: f32 = 17.0;
 const TITLE_LINE: f32 = 24.0;
 const SMALL_FONT: f32 = 12.0;
 const SMALL_LINE: f32 = 17.0;
-const ICON: f32 = 32.0;
+const ICON: f32 = 28.0;
 const ROW_BUTTON_HEIGHT: f32 = 24.0;
 /// One sweep of a progress bar that only moves, in milliseconds.
 const SWEEP_MS: f32 = 1_400.0;

@@ -526,7 +526,7 @@ mod launcher {
         check_names(&app, false);
         dismiss(&app);
         for on in [true, false] {
-            open_page(&app, &setup, "已安装");
+            open_page(&app, &setup, "截图与贴图");
             let start = switch(&app, &setup, on);
             check_names(&app, on);
             let elapsed = start.elapsed();

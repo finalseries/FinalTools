@@ -34,15 +34,15 @@ pub use crate::bar::MARGIN;
 /// The brand logo's side.
 pub use crate::bar::LOGO;
 /// An entry's icon and an action's glyph box.
-pub const ICON: f32 = 32.0;
+pub const ICON: f32 = 28.0;
 /// Where a line's texts start.
-const TEXT_LEFT: f32 = 60.0;
+const TEXT_LEFT: f32 = 56.0;
 /// The input box's narrowest width with the logo beside it: ten characters of its font. A narrower window (a work
 /// area narrower than the launcher, WIN-06) shows no logo.
 const LOGO_MIN_FIELD: f32 = 10.0 * FIELD_FONT;
-const NAME_FONT: f32 = 15.0;
+const NAME_FONT: f32 = 14.0;
 const SMALL_FONT: f32 = 12.0;
-const GLYPH_SIZE: f32 = 20.0;
+const GLYPH_SIZE: f32 = 18.0;
 /// What the empty box says while it is the launcher's own; an open plug-in's box says nothing.
 const PLACEHOLDER: &str = "搜索应用和动作";
 
@@ -523,12 +523,12 @@ fn texts(name: &Marked, flag: Option<&str>, second: Option<&Marked>, fg: Hsla, s
         .min_w_0()
         .h_full()
         .overflow_hidden()
-        .child(div().text_size(px(NAME_FONT)).line_height(px(21.0)).text_color(fg).whitespace_nowrap().overflow_hidden().child(marked_text(&shown, mark)))
+        .child(div().text_size(px(NAME_FONT)).line_height(px(20.0)).text_color(fg).whitespace_nowrap().overflow_hidden().child(marked_text(&shown, mark)))
         .children(second.map(|s| div().text_size(px(SMALL_FONT)).line_height(px(17.0)).text_color(sec).whitespace_nowrap().overflow_hidden().child(marked_text(s, mark))))
 }
 
-/// One result line. `lights`: a line that can be picked lights up under the pointer.
-fn line(line: &Line, t: &Theme, lights: bool) -> AnyElement {
+/// One result line. `lights`: a line that can be picked lights up under the pointer. `scale`: physical pixels to a unit.
+fn line(line: &Line, t: &Theme, lights: bool, scale: f32) -> AnyElement {
     let base = || div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().overflow_hidden();
     let colours = |selected: bool| -> (Hsla, Hsla, Hsla) {
         if selected {
@@ -565,7 +565,7 @@ fn line(line: &Line, t: &Theme, lights: bool) -> AnyElement {
         Line::Row { selected, name, second, flag, icon } => {
             let (fg, mark, sec) = colours(*selected);
             let picture = match icon {
-                Some(p) => img(ImageSource::Render(p.0.clone())).size(px(ICON)).flex_none().into_any_element(),
+                Some(p) => img(ImageSource::Render(p.drawn_at((ICON * scale).round() as u32).0)).size(px(ICON)).flex_none().into_any_element(),
                 None => div().size(px(ICON)).flex_none().rounded(px(8.0)).bg(t.blank).into_any_element(),
             };
             picked(*selected)
@@ -737,7 +737,7 @@ impl Render for InputWindow {
                     },
                     |_, _, _, _| (),
                 );
-                div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().child(line(l, &t, lights)).child(frame.absolute().top_0().left_0().size_full())
+                div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().child(line(l, &t, lights, scale)).child(frame.absolute().top_0().left_0().size_full())
             }))
             .children(listing::bar(
                 extent,

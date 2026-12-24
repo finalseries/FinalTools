@@ -19,6 +19,8 @@ use ft_update_core::{base64, hex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::page::Page;
+
 pub const FORMAT: u32 = 1;
 pub const INDEX_NAME: &str = "index.json";
 pub const SIGNATURE_NAME: &str = "index.json.sig";
@@ -112,6 +114,9 @@ pub struct EntryFile {
     pub background: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// What the store's page of it shows ([`Page`]), as written: one that is off its shape leaves the entry without a page.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub page: Value,
     pub package: PackageFile,
 }
 
@@ -137,6 +142,7 @@ pub struct Entry {
     pub panel: bool,
     pub background: bool,
     pub icon: Option<String>,
+    pub page: Option<Page>,
     pub url: String,
     pub size: u64,
     pub sha256: [u8; 32],
@@ -162,6 +168,7 @@ impl Entry {
             panel: self.panel,
             background: self.background,
             icon: self.icon.clone(),
+            page: self.page.as_ref().and_then(|p| serde_json::to_value(p).ok()).unwrap_or_default(),
             package: PackageFile { url: self.url.clone(), size: self.size, sha256: hex::encode(&self.sha256) },
         }
     }
@@ -288,6 +295,7 @@ fn check_entry(e: &EntryFile, releases: &str, seen: &[Entry]) -> Result<Entry, E
         panel: p.panel,
         background: p.background,
         icon: e.icon.clone(),
+        page: Page::deserialize(&e.page).ok().filter(|p| p.check(&|url| is_asset(releases, url)).is_ok()),
         url: e.package.url.clone(),
         size: e.package.size,
         sha256,
@@ -359,6 +367,7 @@ mod tests {
             panel: true,
             background: false,
             icon: None,
+            page: Value::Null,
             package: PackageFile { url: format!("{R}/download/{id}-v{version}/{id}-{version}.zip"), size: 1234, sha256: "ab".repeat(32) },
         }
     }
@@ -515,6 +524,19 @@ mod tests {
         assert_eq!(decode(&encode(&file(vec![bad])), R), Err(Refusal::Entry { at: 0, id: "Echo".into(), why: EntryRefusal::Manifest(manifest::Refusal::Id) }));
         let twice = file(vec![entry("echo", "0.1.0"), entry("echo", "0.2.0")]);
         assert_eq!(decode(&encode(&twice), R), Err(Refusal::Entry { at: 1, id: "echo".into(), why: EntryRefusal::Repeated }));
+    }
+
+    #[test]
+    fn a_page_is_shown_when_it_is_whole_and_never_costs_the_entry() {
+        let icon = |url: &str| serde_json::json!({"summary": "一句话", "icon": {"url": url, "size": 10, "sha256": "ab".repeat(32)}});
+        let read = |page: Value| decode(&encode(&file(vec![EntryFile { page, ..entry("echo", "0.1.0") }])), R).unwrap().plugins.remove(0);
+        let good = icon(&format!("{R}/download/store-index/echo-icon.png"));
+        let listed = read(good.clone());
+        assert_eq!(listed.page.as_ref().unwrap().summary, "一句话");
+        assert_eq!(listed.to_file().page, good);
+        for off in [Value::Null, serde_json::json!("text"), serde_json::json!({}), serde_json::json!({"summary": 1}), icon("https://evil.example/icon.png")] {
+            assert_eq!(read(off).page, None);
+        }
     }
 
     #[test]
