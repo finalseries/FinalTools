@@ -479,31 +479,41 @@ fn a_page_that_starts_again_can_have_gone_either_way() {
     }
 }
 
-/// A part that is there again further down, so the way can be the short one.
+/// Parts that are there again further down, so there is a shorter way, or one
+/// back, that looks right as well. For the last there are two, and one row.
 #[test]
 fn a_part_that_is_there_twice_does_not_hide_the_long_way() {
-    let view = |top: usize| {
-        drawn(240, |_, y| {
-            let p = y + top;
-            Some(if (240..340).contains(&p) { p - 140 } else { p })
-        })
+    let once = |p: usize| if (240..340).contains(&p) { p - 140 } else { p };
+    let back = |p: usize| if (300..440).contains(&p) { p - 300 } else { p };
+    let row = |p: usize| match p {
+        240..276 => p - 48,
+        276..419 => p - 227,
+        _ => p,
     };
-    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
-    assert_eq!(stitcher.feed(&view(200)), Ok(Step::Lost));
+    let pages: [(&dyn Fn(usize) -> usize, usize); 3] = [(&once, 200), (&back, 200), (&row, 228)];
+    for (page, by) in pages {
+        let view = |top: usize| drawn(240, |_, y| Some(page(y + top)));
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert_eq!(stitcher.feed(&view(by)), Ok(Step::Lost));
+    }
 }
 
-/// One line across the frame is no side bar, however many strips it is in.
+/// One line across the frame is no side bar, however many strips it is in and
+/// also if there is a real one.
 #[test]
 fn a_line_that_stays_does_not_hide_a_lost_page() {
-    let view = |top: usize| {
-        drawn(240, |strip, y| match strip {
-            0..4 => Some(y + top),
-            _ => (y == 120).then_some(5_000),
-        })
-    };
-    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
-    assert_eq!(stitcher.feed(&view(20)), Ok(Step::Added(20)));
-    assert_eq!(stitcher.feed(&view(400)), Ok(Step::Lost));
+    for bar in [4, 5] {
+        let view = |top: usize| {
+            drawn(240, |strip, y| match strip {
+                0..4 => Some(y + top),
+                _ if strip < bar => Some(5_000 + y),
+                _ => (y == 120).then_some(5_000),
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert_eq!(stitcher.feed(&view(20)), Ok(Step::Added(20)));
+        assert_eq!(stitcher.feed(&view(400)), Ok(Step::Lost), "{bar}");
+    }
 }
 
 /// Two halves side by side, and none is wider than the other.
@@ -598,7 +608,7 @@ fn a_short_part_that_repeats_does_not_outvote_the_page() {
         })
     };
     let mut stitcher = Stitcher::new(W, 240, &view(80)).unwrap();
-    assert_eq!(stitcher.feed(&view(0)), Ok(Step::Behind));
+    assert_eq!(stitcher.feed(&view(0)), Ok(Step::Lost));
 }
 
 /// Rows of one colour each, so none of them has anything on it.

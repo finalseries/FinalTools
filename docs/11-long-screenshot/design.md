@@ -55,7 +55,7 @@ Windows the button is off for such a region. A change of the monitors ends it wi
 Every row is cut into 12 strips and each strip gets a hash. A textured strip that occurs once in both frames votes for the
 distance between its two places, once for each row. The distance has to hold for the strips over the whole overlap and on at
 least 12 rows, or the frame is dropped. Of several that hold, the one that most strips go along with counts. If the same
-strips fit two of them, the frame is dropped as well.
+strips fit two of them, whichever way they go, the frame is dropped as well.
 
 - **Headers and footers that stay in place** are seen by strips that match at distance 0. They have no vote, and the seam is
   a row that did scroll, near the middle of the overlap. So a header is in the picture once, at the top, and a footer once, at

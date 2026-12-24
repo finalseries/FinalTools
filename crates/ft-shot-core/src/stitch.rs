@@ -63,15 +63,11 @@ impl Shift {
     }
 
     /// Whether the lighter `other` can be the page as well: as wide beside this
-    /// one, or for the same strips. If something is to be `added`, any distance
-    /// that fits those is one too many: after a long way there is little left
-    /// to show for it.
-    fn rivals(&self, other: &Shift, added: bool) -> bool {
-        if (0..STRIPS).any(|s| self.moving[s] && other.moving[s]) {
-            added || other.cells.saturating_mul(2) >= self.cells
-        } else {
-            other.wide() == self.wide()
-        }
+    /// one, or for the same strips. Any distance that fits those is one too
+    /// many: after a long way there is little left to show for it.
+    fn rivals(&self, other: &Shift) -> bool {
+        let same = (0..STRIPS).any(|s| self.moving[s] && other.moving[s]);
+        same || other.wide() == self.wide()
     }
 }
 
@@ -94,6 +90,15 @@ impl Spread {
             high: ends.map_or(0, |(first, last)| last - first),
         }
     }
+}
+
+/// What the distances of one kind come to.
+enum Best {
+    None,
+    /// More than one can be the page.
+    Doubt,
+    /// Up by this much, or down if it is less than zero.
+    One(isize, Shift),
 }
 
 enum Match {
@@ -327,13 +332,13 @@ impl<'a> Pair<'a> {
         ) {
             part = first..=last;
         }
-        // Together they need as much as in `verify`: a line or two that go across
-        // the frame are in many strips, and still no side bar.
-        let some: [bool; STRIPS] = std::array::from_fn(|s| !go[s] && count(&part, s).0 > 0);
-        let beside = |&y: &usize| (0..STRIPS).any(|s| some[s] && stayed(y, s));
-        let beside = Spread::of(part.clone().filter(beside));
-        let enough = beside.rows >= PROOF || beside.high * 4 >= part.clone().count();
-        let side = some.map(|some| some && enough);
+        // Each needs at least a line of text there. What is lower, such as a
+        // rule across the frame, is in many strips and still no side bar.
+        let side: [bool; STRIPS] = std::array::from_fn(|s| {
+            let stays = Spread::of(part.clone().filter(|&y| stayed(y, s)));
+            let page = stays.high > 0 && stays.high * 4 >= part.clone().count();
+            !go[s] && (stays.rows * 2 >= PROOF || page)
+        });
         // What is blank next to the part can be more of the page.
         let bar = |y: usize| (0..STRIPS).any(|s| !side[s] && stayed(y, s));
         let above = (0..*part.start()).rev().take_while(|&y| !bar(y)).count();
@@ -403,32 +408,32 @@ impl<'a> Pair<'a> {
         // go back and forth by one row while the page scrolls by many.
         let far = self.best(votes.iter().filter(|v| v.0.abs() != 1))?;
         let near = self.best(votes.iter().filter(|v| v.0.abs() == 1))?;
-        let found = match (far, near) {
+        let (up, shift) = match (far, near) {
+            (Best::Doubt, _) | (_, Best::Doubt) => return Ok(Match::Lost),
             // Such a bar, or a page beside something that is faster. The next
             // frame is as far from this one, and tells which.
-            (Some(far), Some(near)) if near.1.wide() >= far.1.wide() => return Ok(Match::Lost),
-            (far, near) => far.or(near.filter(|n| n.1.sure)),
+            (Best::One(_, far), Best::One(_, near)) if near.wide() >= far.wide() => {
+                return Ok(Match::Lost);
+            }
+            (Best::One(up, shift), _) => (up, shift),
+            (Best::None, Best::One(up, shift)) if shift.sure => (up, shift),
+            _ => {
+                return Ok(if self.mostly_fixed()? {
+                    Match::Still
+                } else {
+                    Match::Lost
+                });
+            }
         };
-        if let Some((up, shift)) = found {
-            return Ok(if up > 0 {
-                Match::Up(shift)
-            } else {
-                Match::Behind
-            });
-        }
-        Ok(if self.mostly_fixed()? {
-            Match::Still
+        Ok(if up > 0 {
+            Match::Up(shift)
         } else {
-            Match::Lost
+            Match::Behind
         })
     }
 
     /// The one that most goes along with, of the distances with the most votes.
-    /// None if another one is as good.
-    fn best<'v>(
-        &self,
-        votes: impl Iterator<Item = &'v (isize, usize)>,
-    ) -> Result<Option<(isize, Shift)>, Error> {
+    fn best<'v>(&self, votes: impl Iterator<Item = &'v (isize, usize)>) -> Result<Best, Error> {
         let back = Pair::new(self.new, self.old);
         const MOST: usize = 8;
         let mut found: [Option<(isize, Shift)>; MOST] = Default::default();
@@ -438,7 +443,7 @@ impl<'a> Pair<'a> {
             // Each takes long to look at. This many alike are none.
             if i == MOST {
                 if n * 2 > most {
-                    return Ok(None);
+                    return Ok(Best::Doubt);
                 }
                 break;
             }
@@ -447,7 +452,7 @@ impl<'a> Pair<'a> {
         }
         let mut found = found.into_iter().flatten();
         let Some(mut best) = found.next() else {
-            return Ok(None);
+            return Ok(Best::None);
         };
         let mut rest: [Option<Shift>; MOST] = Default::default();
         for (rest, next) in rest.iter_mut().zip(found) {
@@ -459,8 +464,11 @@ impl<'a> Pair<'a> {
             *rest = Some(next.1);
         }
         let mut rest = rest.iter().flatten();
-        let doubt = rest.any(|other| best.1.rivals(other, best.0 > 0));
-        Ok((!doubt).then_some(best))
+        Ok(if rest.any(|other| best.1.rivals(other)) {
+            Best::Doubt
+        } else {
+            Best::One(best.0, best.1)
+        })
     }
 
     /// Every row of the overlap, not only those that voted.
