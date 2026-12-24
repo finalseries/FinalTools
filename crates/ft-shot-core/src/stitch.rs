@@ -378,35 +378,42 @@ impl<'a> Pair<'a> {
         Ok(stay >= 2 * new)
     }
 
-    /// Of the parts with too few rows that `stayed` to prove anything, such as a
-    /// line across the page, the one with the most others and one that
-    /// `changed`: from the first to the last of these, and how many others.
+    /// The part that has the most rows over those that `stayed` in it, of all
+    /// with one that `changed`: from the first to the last of these, and how
+    /// many rows did not stay. So a line across a page does not cut it in two.
     fn widest(
         &self,
         stayed: impl Fn(usize) -> bool,
         changed: impl Fn(usize) -> bool,
     ) -> Option<(RangeInclusive<usize>, usize)> {
-        let height = self.old.len();
-        let mut widest = None::<(RangeInclusive<usize>, usize)>;
-        // What comes after each of the last rows that stayed.
-        let (mut after, mut count) = ([0; PROOF], 0);
-        for y in 0..=height {
-            if y < height && !stayed(y) {
-                continue;
+        // By how many rows, and where it begins.
+        type Part = (isize, usize);
+        let more = |a: Part, b: Part| if b.0 > a.0 { b } else { a };
+        // The best ones that end at the row, without and with a change in them.
+        let (mut plain, mut page) = ((0, 0), None::<Part>);
+        let mut widest = None::<(Part, usize)>;
+        for y in 0..self.old.len() {
+            let one = if stayed(y) { -1 } else { 1 };
+            if plain.0 <= 0 {
+                plain = (0, y);
             }
-            let from = after[count % PROOF];
-            let others = y - from - count.min(PROOF - 1);
-            let mut rows = (from..y).filter(|&y| changed(y));
-            if let Some(first) = rows.next() {
-                let last = rows.next_back().unwrap_or(first);
-                if widest.as_ref().is_none_or(|w| others > w.1) {
-                    widest = Some((first..=last, others));
+            if changed(y) {
+                page = Some(page.map_or(plain, |page| more(page, plain)));
+            }
+            plain.0 += one;
+            if let Some(page) = &mut page {
+                page.0 += one;
+                if widest.is_none_or(|(most, _)| page.0 > most.0) {
+                    widest = Some((*page, y));
                 }
             }
-            after[count % PROOF] = y + 1;
-            count += 1;
         }
-        widest
+        let ((_, from), to) = widest?;
+        let mut rows = (from..=to).filter(|&y| changed(y));
+        let first = rows.next()?;
+        let last = rows.next_back().unwrap_or(first);
+        let others = (from..=to).filter(|&y| !stayed(y)).count();
+        Some((first..=last, others))
     }
 
     fn compare(&self) -> Result<Match, Error> {
@@ -435,7 +442,7 @@ impl<'a> Pair<'a> {
                 });
             }
         };
-        if self.fits_elsewhere(up, &shift.moving, &votes)? {
+        if self.fits_elsewhere(up, &shift.moving)? {
             return Ok(Match::Lost);
         }
         Ok(if up > 0 {
@@ -481,15 +488,9 @@ impl<'a> Pair<'a> {
 
     /// Whether the frames can as well be another distance apart than `up`, or
     /// are more likely to be. Rows that repeat have no vote, so nothing else
-    /// says so if all that both frames share is there twice. `best` has looked at
-    /// those that have enough votes. Only the strips that go along count: what
-    /// moves beside them fits nowhere.
-    fn fits_elsewhere(
-        &self,
-        up: isize,
-        moving: &[bool; STRIPS],
-        votes: &[(isize, usize)],
-    ) -> Result<bool, Error> {
+    /// says so if all that both frames share is there twice. Only the strips
+    /// that go along count: what moves beside them fits nowhere.
+    fn fits_elsewhere(&self, up: isize, moving: &[bool; STRIPS]) -> Result<bool, Error> {
         let height = self.old.len();
         // A bit for each strip, since this looks at every distance there is:
         // what is blank in the old and in the new frame, and what changed.
@@ -534,11 +535,7 @@ impl<'a> Pair<'a> {
             .map_err(|_| Error::OutOfMemory)?;
         // One row is left to what `compare` does about it.
         let most = height.saturating_sub(PROOF) as isize;
-        let known = |by: isize| {
-            let mut votes = votes.iter().take_while(|v| v.1 >= PROOF);
-            by.abs() <= 1 || by == up || votes.any(|v| v.0 == by)
-        };
-        for by in (-most..=most).filter(|&by| !known(by)) {
+        for by in (-most..=most).filter(|&by| by.abs() > 1 && by != up) {
             let rows = by.unsigned_abs()..height;
             // With a video on the page something else always fits a bit better.
             let fits = |of: (usize, usize)| 2 * of.1 * same <= gone * of.0;
@@ -769,16 +766,17 @@ impl<'a> Pair<'a> {
                 true => 2,
             }
         };
-        // How much is hidden in these strips with the seam at `seam`. Above it is
-        // the old frame, and below it the new one.
-        let hidden = |strips: &Range<usize>, seam: usize| -> usize {
+        // How much is hidden in a part of these strips with the seam at `seam`.
+        // Above it is the old frame, and below it the new one.
+        type Part = RangeInclusive<usize>;
+        let hidden = |strips: &Range<usize>, part: &Part, seam: usize| -> usize {
             let at = |y: usize| if y < seam { y + up } else { y };
             let row = |y: usize| strips.clone().map(|s| hides(y, at(y), s)).sum::<usize>();
             part.clone().map(row).sum()
         };
         // The seam that hides the least, of the rows that `can` be one.
-        let least = |strips: Range<usize>, can: &dyn Fn(usize) -> bool| {
-            let mut now = hidden(&strips, *part.start());
+        let least = |strips: Range<usize>, part: &Part, can: &dyn Fn(usize) -> bool| {
+            let mut now = hidden(&strips, part, *part.start());
             let mut best = ((usize::MAX, 0), middle);
             for y in part.clone() {
                 if can(y) {
@@ -793,11 +791,30 @@ impl<'a> Pair<'a> {
             }
             (best.1, best.0 .0)
         };
-        let (all, _) = least(0..STRIPS, &|y| y < shared && self.scrolled(y, shift));
+        let (all, _) = least(0..STRIPS, &part, &|y| y < shared && self.scrolled(y, shift));
+        // Every strip that moves fits or is under something that stays. A bar that
+        // the page shines through is neither, and can be over all strips.
+        let solid = |&y: &usize| {
+            (0..STRIPS).filter(|&s| shift.moving[s]).all(|s| {
+                let covered = hides(y, y, s) + hides(y, y + up, s) > 0;
+                covered || self.old[y + up][s] == self.new[y][s]
+            })
+        };
         Some(std::array::from_fn(|s| {
-            let (own, left) = least(s..s + 1, &|y| part.contains(&y) || y == shared);
-            if left < hidden(&(s..s + 1), all) {
-                own
+            let strip = s..s + 1;
+            // A bar over the other strips is no end for this one, if there is a
+            // seam then that hides nothing. Else, such as beside a scroll bar,
+            // it would trade the one for the other.
+            let first = (0..*part.start()).rev().take_while(solid).last();
+            let last = (part.end() + 1..shared).take_while(solid).last();
+            let long = first.unwrap_or(*part.start())..=last.unwrap_or(*part.end());
+            let own =
+                |part: &Part| least(strip.clone(), part, &|y| part.contains(&y) || y == shared);
+            let clean = Some(own(&long)).filter(|own| own.1 == 0);
+            let (seam, left) = clean.unwrap_or_else(|| own(&part));
+            let part = if clean.is_some() { &long } else { &part };
+            if left < hidden(&strip, part, all) {
+                seam
             } else {
                 all
             }

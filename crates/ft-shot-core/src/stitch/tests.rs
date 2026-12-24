@@ -612,6 +612,62 @@ fn a_part_that_follows_itself_does_not_hide_the_long_way() {
     }
 }
 
+/// A bar over all but one strip, which has something of its own at the top or
+/// at the bottom.
+#[test]
+fn a_bar_over_the_others_does_not_cut_a_strip_short() {
+    let over = |strip: usize, y: usize, low: bool| match (strip, low) {
+        (11, true) => y < 90,
+        (11, false) => y >= 150,
+        (_, true) => y >= 220,
+        (_, false) => y < 20,
+    };
+    for low in [true, false] {
+        let view = |top: usize| {
+            drawn(240, |strip, y| {
+                Some(if over(strip, y, low) {
+                    5_000 + y
+                } else {
+                    y + top
+                })
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert_eq!(stitcher.feed(&view(140)), Ok(Step::Added(140)));
+        let whole = drawn(380, |strip, y| {
+            // What is at the top is from the first frame, the rest from the last.
+            let at = if low == (strip == 11) {
+                y
+            } else {
+                y.wrapping_sub(140)
+            };
+            Some(if at < 240 && over(strip, at, low) {
+                5_000 + at
+            } else {
+                y
+            })
+        });
+        assert!(finish(stitcher).2 == whole, "{low}");
+    }
+}
+
+/// Twelve votes for the long way, from a strip that did not go it.
+#[test]
+fn votes_from_elsewhere_do_not_hide_the_long_way() {
+    let view = |top: usize| {
+        drawn(240, |strip, y| {
+            Some(match (strip, y + top) {
+                (0..11, p @ 240..360) => p - 120,
+                (0..11, p) => p,
+                _ if top == 180 && y < 12 => 5_180 + y,
+                _ => 5_000 + 2 * top + y,
+            })
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    assert_eq!(stitcher.feed(&view(180)), Ok(Step::Lost));
+}
+
 /// The same beside something that moves by itself: that fits neither way.
 #[test]
 fn what_moves_beside_it_does_not_hide_that_a_part_is_there_twice() {
@@ -636,7 +692,7 @@ fn what_moves_beside_it_does_not_hide_that_a_part_is_there_twice() {
 /// High bars, little on the page, and a line across the middle of it.
 #[test]
 fn a_line_across_the_page_does_not_hide_that_it_went_too_far() {
-    for line in [120..121, 118..126] {
+    for line in [120..121, 118..126, 114..126, 108..132] {
         let view = |top: usize| {
             drawn(240, |_, y| match y {
                 0 | 239 => Some(5_000 + y + top),
@@ -646,8 +702,14 @@ fn a_line_across_the_page_does_not_hide_that_it_went_too_far() {
             })
         };
         let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
-        assert_eq!(stitcher.feed(&view(20)), Ok(Step::Added(20)));
-        assert_eq!(stitcher.feed(&view(400)), Ok(Step::Lost));
+        // With a higher one the bars are more than all that goes along.
+        let step = if line.len() < PROOF {
+            Step::Added(20)
+        } else {
+            Step::Lost
+        };
+        assert_eq!(stitcher.feed(&view(20)), Ok(step), "{line:?}");
+        assert_eq!(stitcher.feed(&view(400)), Ok(Step::Lost), "{line:?}");
     }
 }
 

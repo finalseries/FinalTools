@@ -56,7 +56,8 @@ Every row is cut into 12 strips and each strip gets a hash. A textured strip tha
 distance between its two places, once for each row. The distance has to hold for the strips over the whole overlap and on at
 least 12 rows, or the frame is dropped. Of several that hold, the one that most strips go along with counts. If the same
 strips fit two of them, whichever way they go, the frame is dropped as well. What is there twice has no vote, so at the end
-every other distance is tried too: if one fits twice as well, or both fit without a flaw, the frame is dropped.
+every other distance is tried on the strips that go along: if one fits twice as well, or both fit without a flaw, the frame
+is dropped.
 
 - **Headers and footers that stay in place** are seen by strips that match at distance 0. They have no vote, and the seam is
   a row that did scroll, near the middle of the overlap. So a header is in the picture once, at the top, and a footer once, at
@@ -76,6 +77,8 @@ every other distance is tried too: if one fits twice as well, or both fit withou
 - Only downwards.
 - Next to wide columns that stay, a scroll that leaves only a few lines in common is not taken. A little back, and it goes on.
 - **A side column that does not scroll is repeated in pieces.** Select just the part that scrolls.
+- If bars that stay in place take up more of the region than the page, a scroll can pass for no scroll, without a hint.
+  Select less of the bars.
 - Rows that are all alike, such as an empty table or a large blank area, have nothing to tell the distance by.
 - Videos and animations: a strip that keeps changing can not be matched. A page that is mostly that does not fit together.
 - Smooth scrolling that stops between two pixels renders text anew. Those frames are dropped until one fits.
