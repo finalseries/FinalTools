@@ -639,6 +639,7 @@ impl Centre {
                     .debug_selector(|| "ft-ask".into())
                     .w(px(ASK))
                     .max_w_full()
+                    .max_h_full()
                     .p(px(20.0))
                     .flex()
                     .flex_col()
@@ -648,23 +649,35 @@ impl Centre {
                     .border_1()
                     .border_color(t.edge)
                     .when(!t.high_contrast, |d| d.shadow(vec![BoxShadow::new(px(0.0), px(16.0), gpui::black().opacity(0.3)).blur_radius(px(40.0))]))
+                    // In a small window all of this scrolls, the name too, which may be long: the buttons stay.
                     .child(
                         div()
+                            .id("ft-ask-texts")
+                            .debug_selector(|| "ft-ask-texts".into())
+                            .min_h_0()
+                            .overflow_y_scroll()
                             .flex()
-                            .flex_row()
-                            .items_center()
+                            .flex_col()
                             .gap(px(12.0))
-                            .child(tile(picture.as_ref(), WARE_ICON, look, scale))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(div().text_size(px(16.0)).line_height(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(shared(title)))
-                                    .children((!note.is_empty()).then(|| div().text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(t.secondary).child(shared(note)))),
-                            ),
+                                    .flex_none()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .child(tile(picture.as_ref(), WARE_ICON, look, scale))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(div().text_size(px(16.0)).line_height(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(shared(title)))
+                                            .children((!note.is_empty()).then(|| div().text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(t.secondary).child(shared(note)))),
+                                    ),
+                            )
+                            .children(texts.iter().filter_map(|item| Self::text(item, look)).map(|text| div().flex_none().debug_selector(|| "ft-ask-text".into()).child(text))),
                     )
-                    .children(texts.iter().filter_map(|item| Self::text(item, look)))
-                    .child(div().pt(px(2.0)).flex().flex_row().flex_wrap().justify_end().gap(px(8.0)).children(buttons))
+                    .child(div().flex_none().pt(px(2.0)).flex().flex_row().flex_wrap().justify_end().gap(px(8.0)).children(buttons))
                     .into_any_element()
             }
             Sheet::Look { shot, at, of } => {
