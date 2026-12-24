@@ -467,14 +467,16 @@ fn bands_around_a_picture_of_steps_are_no_scroll() {
 /// Up by 60 rows or down by 180: the page is there twice.
 #[test]
 fn a_page_that_starts_again_can_have_gone_either_way() {
-    let twice = |top: usize| {
-        drawn(240, |_, y| {
-            let p = y + top;
-            Some(if (240..360).contains(&p) { p - 240 } else { p })
-        })
-    };
-    let mut stitcher = Stitcher::new(W, 240, &twice(180)).unwrap();
-    assert_eq!(stitcher.feed(&twice(0)), Ok(Step::Lost));
+    for end in [360, 384, 400] {
+        let twice = |top: usize| {
+            drawn(240, |_, y| {
+                let p = y + top;
+                Some(if (240..end).contains(&p) { p - 240 } else { p })
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &twice(180)).unwrap();
+        assert_eq!(stitcher.feed(&twice(0)), Ok(Step::Lost), "{end}");
+    }
 }
 
 /// Two halves side by side, and none is wider than the other.
