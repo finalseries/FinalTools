@@ -26,9 +26,9 @@ const CARD_PAD: f32 = 16.0;
 /// The logo's side.
 pub const LOGO: f32 = 104.0;
 
-const FONT: f32 = 14.0;
-const LINE: f32 = 22.0;
-const NOTE: f32 = 12.5;
+const FONT: f32 = 13.0;
+const LINE: f32 = 20.0;
+const NOTE: f32 = 12.0;
 const NOTE_LINE: f32 = 18.0;
 const BUTTON: f32 = 34.0;
 const PILL: f32 = 28.0;

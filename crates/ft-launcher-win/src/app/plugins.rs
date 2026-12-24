@@ -76,6 +76,7 @@ use ft_plugin_core::version::Version;
 use ft_plugin_store::index::{self, Entry, Index};
 use ft_plugin_store::install::{self, Found, Fs, Removed, StdFs};
 use ft_plugin_store::package::{self, Package};
+use ft_plugin_store::page::Image;
 use ft_plugin_store::record::{self, Record};
 use ft_plugin_store::text;
 use ft_update_core::key::PUBLIC_KEY;
@@ -85,7 +86,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::centre as settings;
-use crate::centre::plugins::{BrokenNow, IndexNow, InstalledNow, PluginsAct, PluginsNow};
+use crate::centre::plugins::{BrokenNow, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsNow};
 use crate::util::log;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -2209,6 +2210,16 @@ impl Plugins {
         self.open_index(m.index, &input).then_some(input)
     }
 
+    /// Opens plug-in `id` with nothing typed for it, as its row does.
+    pub fn open_named(&mut self, id: &str) -> bool {
+        self.runtime.plugins().iter().position(|p| p.id == id).is_some_and(|index| self.open_index(index, ""))
+    }
+
+    /// The plug-ins' own icons, by id.
+    pub fn icons(&self) -> HashMap<String, Picture> {
+        self.icons.iter().filter_map(|(id, icon)| Some((id.clone(), icon.clone()?))).collect()
+    }
+
     fn open_index(&mut self, index: usize, rest: &str) -> bool {
         self.close();
         let Some(plugin) = self.runtime.plugins().get(index) else { return false };
@@ -4199,10 +4210,10 @@ mod panel_tests {
         use std::os::windows::fs::OpenOptionsExt;
         let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(data.join(record::FILE)).unwrap();
         act(PluginsAct::Background("spin".into(), true));
-        assert!(!stays() && current().unwrap().line.contains(text::NOT_SAVED));
+        assert!(!stays() && current().unwrap().line().contains(text::NOT_SAVED));
         drop(held);
         act(PluginsAct::Background("spin".into(), true));
-        assert!(stays() && listed() && current().unwrap().line.is_empty());
+        assert!(stays() && listed() && current().unwrap().line().is_empty());
         LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -4216,7 +4227,7 @@ mod panel_tests {
         let mut p = Plugins::scanned_with(app_scan(&data), quiet(), loopback_system());
         p.closing.push(("spin".into(), Stop::stuck()));
         let p = Rc::new(RefCell::new(p));
-        let line = || current().unwrap().line;
+        let line = || current().unwrap().line();
         let version = || with_live(|l| l.found[0].plugin.as_ref().unwrap().version.to_string()).unwrap();
         let _seen = window_withdraws(&p, String::new);
         install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
@@ -4394,7 +4405,7 @@ mod panel_tests {
             }
             let place = if changed == "another folder" { place.clone() } else { current().unwrap().installed[0].place.clone() };
             act(PluginsAct::Allow { id: "hand".into(), place });
-            assert_eq!(current().unwrap().line, text::FOLDER_CHANGED, "{changed}");
+            assert_eq!(current().unwrap().line(), text::FOLDER_CHANGED, "{changed}");
             assert_eq!((shown(), listed()), (vec![(true, false)], 0), "{changed}");
             assert!(!folder.join(install::KEPT).exists(), "{changed}");
         }
@@ -5069,13 +5080,14 @@ mod panel_tests {
             index: None,
             index_failed: None,
             job: None,
-            line: String::new(),
+            outcome: None,
             hwnd: 0,
             mailbox: Arc::new(Mutex::new(Vec::new())),
             worker: None,
             job_stop: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
             wanted: Wanted::default(),
+            pictures: StorePictures::default(),
         };
         LIVE.with(|l| *l.borrow_mut() = Some(live));
         rescan();
@@ -5504,7 +5516,7 @@ mod panel_tests {
         assert_eq!(full.len(), install::MAX_DISABLED);
         std::fs::write(&list, &full).unwrap();
         rescan();
-        assert_eq!(act(PluginsAct::Enable("p".into(), false)).line, text::NOT_SAVED);
+        assert_eq!(act(PluginsAct::Enable("p".into(), false)).line(), text::NOT_SAVED);
         assert_eq!(std::fs::read_to_string(&list).unwrap(), full, "the list as it was");
         assert_eq!(current().unwrap().installed.iter().find(|q| q.id == "p").and_then(|q| q.enabled), Some(true), "still on");
 
@@ -5518,7 +5530,7 @@ mod panel_tests {
         });
         assert!(record::encode(&with_live(|l| l.record.clone()).unwrap()).len() > record::MAX_FILE);
         assert!(!save_record());
-        assert!(current().unwrap().line.contains(text::RECORD_NOT_SAVED));
+        assert!(current().unwrap().line().contains(text::RECORD_NOT_SAVED));
         assert_eq!(std::fs::read(&file).unwrap(), kept, "plugins.json as it was");
         LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&data);
@@ -6653,8 +6665,133 @@ fn guarded_get(url: &str, agent: &str, limit: usize, releases: &str, stop: &Atom
     http::get_guarded(url, agent, limit, &http::Redirects { allow: &allow, max: index::MAX_REDIRECTS }, stop)
 }
 
+/// The picture `image` fetched, its size and SHA-256 the index's, and decoded: a screenshot, or an icon.
+fn fetch_picture(get: Getter<'_>, image: &Image, screenshot: bool) -> Result<Picture, String> {
+    let bytes = match get(&image.url, image.size as usize) {
+        Ok(Response { status: 200, body }) => body,
+        Ok(Response { status, .. }) => return Err(format!("GitHub answered {status}")),
+        Err(e) => return Err(format!("{e:?}")),
+    };
+    if bytes.len() as u64 != image.size || ft_update_win::crypto::sha256(&bytes).is_none_or(|h| ft_update_core::hex::encode(&h) != image.sha256) {
+        return Err("it is not the file the index names".into());
+    }
+    if screenshot { Picture::from_shot(&bytes) } else { Picture::from_sent(&bytes) }.ok_or_else(|| "it is no picture".into())
+}
+
+/// The pictures of the store's pages, fetched while one of them shows.
+#[derive(Default)]
+struct StorePictures {
+    /// A page of the store shows; with the plug-in whose own page it is.
+    looking: Option<Option<String>>,
+    /// Those that are here, by SHA-256: icons, and until the store is left the screenshots of the plug-ins looked at.
+    have: HashMap<String, Picture>,
+    /// Stops the threads of the last round.
+    stop: Arc<AtomicBool>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl StorePictures {
+    /// What `index` names for the page that shows and is not here, that plug-in's own first; each with whether it is a
+    /// screenshot. What the index no longer names is let go.
+    fn missing(&mut self, index: &Index) -> VecDeque<(Image, bool)> {
+        let Some(of) = &self.looking else { return VecDeque::new() };
+        let page = |e: &Entry| e.page.clone().unwrap_or_default();
+        let shown = index.plugins.iter().find(|e| Some(&e.id) == of.as_ref()).map(page).unwrap_or_default();
+        let own = shown.icon.into_iter().map(|i| (i, false)).chain(shown.shots.into_iter().map(|s| (s.image, true)));
+        let mut all: VecDeque<(Image, bool)> = VecDeque::new();
+        for (image, screenshot) in own.chain(index.plugins.iter().filter_map(|e| Some((page(e).icon?, false)))) {
+            if !all.iter().any(|(i, _)| i.sha256 == image.sha256) {
+                all.push_back((image, screenshot));
+            }
+        }
+        let pages = || index.plugins.iter().filter_map(|e| e.page.as_ref());
+        self.have.retain(|sha256, _| pages().any(|p| p.icon.iter().chain(p.shots.iter().map(|s| &s.image)).any(|i| i.sha256 == *sha256)));
+        all.retain(|(i, _)| !self.have.contains_key(&i.sha256));
+        all
+    }
+
+    /// The store was left: its icons stay, for the next time.
+    fn leave(&mut self, index: Option<&Index>) {
+        self.stop();
+        self.looking = None;
+        let icons = || index.into_iter().flat_map(|i| &i.plugins).filter_map(|e| e.page.as_ref()?.icon.as_ref());
+        self.have.retain(|sha256, _| icons().any(|i| i.sha256 == *sha256));
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.workers.retain(|w| !w.is_finished());
+    }
+
+    /// A picture the round with this stop brought; one whose round was stopped is dropped. Whether it was kept.
+    fn take(&mut self, round: &AtomicBool, sha256: String, picture: Picture) -> bool {
+        let kept = !round.load(Ordering::SeqCst);
+        if kept {
+            self.have.insert(sha256, picture);
+        }
+        kept
+    }
+}
+
+/// The next picture of a round that goes on. The queue is free again once this returns: the threads fetch side by side.
+fn next_picture(queue: &Mutex<VecDeque<(Image, bool)>>, stop: &AtomicBool) -> Option<(Image, bool)> {
+    if stop.load(Ordering::SeqCst) {
+        return None;
+    }
+    queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+}
+
+/// How many pictures are fetched at once.
+const PICTURE_THREADS: usize = 4;
+
+/// A page of the store shows, that of plug-in `of` or the list ([`PluginsAct::Look`]).
+fn look(of: Option<String>) {
+    with_live(|l| l.pictures.looking = Some(of));
+    fetch_pictures();
+}
+
+/// The pictures the page that shows still waits for, a few at once. One that cannot be had is left out, and tried again
+/// when a page of the store is next opened.
+fn fetch_pictures() {
+    let Some((queue, releases, agent, mailbox, cancel, stop, hwnd)) = with_live(|l| {
+        l.pictures.stop();
+        if !l.record.store_allowed || l.key.is_none() {
+            return None;
+        }
+        let queue = l.pictures.missing(&l.index.as_ref()?.0);
+        l.pictures.stop = Arc::default();
+        (!queue.is_empty()).then_some((queue, l.releases.clone()?, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), l.pictures.stop.clone(), l.hwnd))
+    })
+    .flatten() else {
+        return;
+    };
+    let threads = queue.len().min(PICTURE_THREADS);
+    let queue = Arc::new(Mutex::new(queue));
+    for _ in 0..threads {
+        let (queue, releases, agent, mailbox, cancel, stop) = (queue.clone(), releases.clone(), agent.clone(), mailbox.clone(), cancel.clone(), stop.clone());
+        let work = move || {
+            let get = |url: &str, limit: usize| guarded_get(url, &agent, limit, &releases, &stop);
+            while let Some((image, screenshot)) = next_picture(&queue, &stop) {
+                match fetch_picture(&get, &image, screenshot) {
+                    Ok(picture) => deliver(&mailbox, &cancel, hwnd, Arrived::Picture(stop.clone(), image.sha256, picture)),
+                    Err(_) if stop.load(Ordering::SeqCst) => {}
+                    Err(why) => log(&format!("plugins: the picture {} was not taken: {why}", image.url)),
+                }
+            }
+        };
+        match std::thread::Builder::new().name("ft-plugins-picture".into()).spawn(work) {
+            Ok(worker) => {
+                with_live(|l| l.pictures.workers.push(worker));
+            }
+            Err(e) => log(&format!("plugins: a thread for pictures could not start ({e})")),
+        }
+    }
+}
+
 /// What a thread brought back.
 enum Arrived {
+    /// The picture with this SHA-256, and the stop of the round that fetched it.
+    Picture(Arc<AtomicBool>, String, Picture),
     Index(Result<Index, FetchFailure>),
     /// The package of the plug-in with this id, verified, or the line that says why not.
     Package(String, Result<Box<Package>, String>),
@@ -6691,7 +6828,8 @@ struct Live {
     /// The last fetch failed; with an index in hand, the page shows that index under a 刷新失败 line.
     index_failed: Option<FetchFailure>,
     job: Option<Job>,
-    line: String,
+    /// What the last step came to, until the next begins.
+    outcome: Option<LastStep>,
     hwnd: isize,
     mailbox: Arc<Mutex<Vec<Arrived>>>,
     worker: Option<JoinHandle<()>>,
@@ -6701,6 +6839,24 @@ struct Live {
     /// Set at exit: a thread's result is dropped.
     cancel: Arc<AtomicBool>,
     wanted: Wanted,
+    pictures: StorePictures,
+}
+
+impl Live {
+    /// The last step, about no one plug-in's row of the store, did not come to what was asked.
+    fn say(&mut self, text: impl Into<String>) {
+        self.outcome = Some(LastStep { plugin: None, ok: false, text: text.into() });
+    }
+
+    /// What came of a step for plug-in `id`.
+    fn say_of(&mut self, id: &str, ok: bool, text: impl Into<String>) {
+        self.outcome = Some(LastStep { plugin: Some(id.to_string()), ok, text: text.into() });
+    }
+
+    /// The last step's own words.
+    fn said(&self) -> String {
+        self.outcome.as_ref().map(|o| o.text.clone()).unwrap_or_default()
+    }
 }
 
 /// Plug-ins installed one after another without a page for each: those chosen in the installer ([`super::setup`]) and
@@ -6876,13 +7032,14 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         index: None,
         index_failed: None,
         job: None,
-        line: String::new(),
+        outcome: None,
         hwnd: hwnd.0 as isize,
         mailbox: Arc::new(Mutex::new(Vec::new())),
         worker: None,
         job_stop: Arc::new(AtomicBool::new(false)),
         cancel: Arc::new(AtomicBool::new(false)),
         wanted: Wanted::default(),
+        pictures: StorePictures::default(),
     };
     LIVE.with(|l| *l.borrow_mut() = Some(live));
     if !forgotten.is_empty() || !recorded.is_empty() {
@@ -6944,12 +7101,15 @@ fn set_enabled(fs: &dyn Fs, id: &str, on: bool) {
             log(&format!("plugins: {id} {}", if on { "enabled" } else { "disabled" }));
             with_live(|l| {
                 l.disabled = Some(list);
-                l.line = if still_runs { text::OFF_STILL_RUNS.to_string() } else { String::new() };
+                l.outcome = None;
+                if still_runs {
+                    l.say(text::OFF_STILL_RUNS);
+                }
             });
         }
         Some(Err(e)) => {
             log(&format!("plugins: {} not written ({e}); {id} stays as it was", install::DISABLED));
-            with_live(|l| l.line = text::NOT_SAVED.to_string());
+            with_live(|l| l.say(text::NOT_SAVED));
         }
         None => {}
     }
@@ -6965,12 +7125,12 @@ fn set_background(id: &str, on: bool) {
     if set != Some(true) || !save_record() {
         with_live(|l| {
             l.record = was.unwrap_or_default();
-            l.line = text::NOT_SAVED.to_string();
+            l.say(text::NOT_SAVED);
         });
         return;
     }
     log(&format!("plugins: {id} {} the background", if on { "runs in" } else { "no longer runs in" }));
-    with_live(|l| l.line.clear());
+    with_live(|l| l.outcome = None);
     installed_changed();
 }
 
@@ -6979,6 +7139,12 @@ pub(super) fn drain() {
     let arrived: Vec<Arrived> = with_live(|l| std::mem::take(&mut *l.mailbox.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default();
     for a in arrived {
         match a {
+            Arrived::Picture(round, sha256, picture) => {
+                if with_live(|l| l.pictures.take(&round, sha256, picture)).unwrap_or(false) {
+                    changed();
+                }
+                continue;
+            }
             Arrived::Index(result) => {
                 with_live(|l| {
                     l.job = None;
@@ -6991,6 +7157,7 @@ pub(super) fn drain() {
                     }
                     take_index(&mut l.index, &mut l.index_failed, result, now_secs());
                 });
+                fetch_pictures();
             }
             Arrived::Package(id, result) => {
                 let (name, stopped) = with_live(|l| {
@@ -7005,12 +7172,12 @@ pub(super) fn drain() {
                     // The switch was turned off while the package came: nothing of it is installed, even whole.
                     _ if stopped => {
                         log(&format!("plugins: the download of {id} was stopped; nothing installed"));
-                        with_live(|l| l.line = text::DOWNLOAD_STOPPED.to_string());
+                        with_live(|l| l.say_of(&id, false, text::DOWNLOAD_STOPPED));
                     }
                     Ok(package) => install_package(&package, &name),
                     Err(line) => {
                         log(&format!("plugins: {id} not installed: {line}"));
-                        with_live(|l| l.line = line);
+                        with_live(|l| l.say_of(&id, false, line));
                     }
                 }
                 with_live(|l| l.job = None);
@@ -7063,7 +7230,7 @@ fn go_on() {
                 if here(&id) {
                     l.wanted.done.push(id);
                 } else {
-                    l.wanted.failed.push((id, l.line.clone()));
+                    l.wanted.failed.push((id, l.said()));
                 }
                 return Some(Next::Again);
             }
@@ -7088,10 +7255,10 @@ fn go_on() {
                     let why = match &l.index_failed {
                         Some(failed) => failed.line(),
                         None if l.index.is_some() => text::NOT_LISTED.to_string(),
-                        None => l.line.clone(),
+                        None => l.said(),
                     };
                     if l.index.is_some() {
-                        l.line.clone_from(&why);
+                        l.say_of(&id, false, &why);
                     }
                     l.wanted.failed.push((id, why));
                     Next::Again
@@ -7192,12 +7359,12 @@ fn install_package(package: &Package, name: &str) {
         Ok(_) => {
             let v = package.plugin.version;
             log(&format!("plugins: {} {} installed", package.plugin.id, v));
-            with_live(|l| l.line = if had { text::updated(name, &v) } else { text::installed(name, &v) });
+            with_live(|l| l.say_of(&package.plugin.id, true, if had { text::updated(name, &v) } else { text::installed(name, &v) }));
             save_record();
         }
         Err(e) => {
             log(&format!("plugins: {} not installed: {e}", package.plugin.id));
-            with_live(|l| l.line = text::install_failed(&e));
+            with_live(|l| l.say_of(&package.plugin.id, false, text::install_failed(&e)));
         }
     }
     rescan();
@@ -7278,25 +7445,21 @@ fn new_stop(l: &mut Live) -> Arc<AtomicBool> {
     l.job_stop.clone()
 }
 
-/// Whether a network step may start: the switch on, an address and a key, no step under way. The line says why not.
-fn may_connect(l: &mut Live) -> bool {
+/// Whether a network step may start: the switch on, an address and a key, no step under way. Else why not.
+fn may_connect(l: &Live) -> Result<(), &'static str> {
     if l.job.is_some() {
-        l.line = text::BUSY.to_string();
-        return false;
+        return Err(text::BUSY);
     }
     if !l.record.store_allowed {
-        l.line = text::STORE_OFF.to_string();
-        return false;
+        return Err(text::STORE_OFF);
     }
     if l.releases.is_none() {
-        l.line = text::DEV_BUILD.to_string();
-        return false;
+        return Err(text::DEV_BUILD);
     }
     if l.key.is_none() {
-        l.line = text::NO_KEY.to_string();
-        return false;
+        return Err(text::NO_KEY);
     }
-    true
+    Ok(())
 }
 
 fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
@@ -7314,8 +7477,10 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
         Err(e) => {
             log(&format!("plugins: the {name} thread could not start ({e})"));
             with_live(|l| {
-                l.job = None;
-                l.line = text::UNREACHABLE.to_string();
+                match l.job.take() {
+                    Some(Job::Install { id, .. }) => l.say_of(&id, false, text::DOWNLOAD_FAILED),
+                    _ => l.say(text::UNREACHABLE),
+                }
             });
         }
     }
@@ -7324,12 +7489,13 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
 /// The index on a thread of its own.
 fn start_index() {
     let Some((releases, agent, key, mailbox, cancel, stop, hwnd)) = with_live(|l| {
-        if !may_connect(l) {
+        if let Err(why) = may_connect(l) {
+            l.say(why);
             return None;
         }
         let (releases, key) = (l.releases.clone()?, l.key?);
         l.job = Some(Job::Index);
-        l.line.clear();
+        l.outcome = None;
         Some((releases, l.user_agent.clone(), key, l.mailbox.clone(), l.cancel.clone(), new_stop(l), l.hwnd))
     })
     .flatten() else {
@@ -7347,24 +7513,25 @@ fn start_index() {
 /// its own; installed when it comes back verified. An index that lists another version now is not installed from.
 fn start_install(id: &str, version: Version) {
     let Some((entry, releases, agent, mailbox, cancel, stop, hwnd)) = with_live(|l| {
-        if !may_connect(l) {
+        if let Err(why) = may_connect(l) {
+            l.say_of(id, false, why);
             return None;
         }
         let Some(entry) = l.index.as_ref().and_then(|(i, _)| i.plugins.iter().find(|e| e.id == id)).cloned() else {
-            l.line = text::NOT_LISTED.to_string();
+            l.say_of(id, false, text::NOT_LISTED);
             return None;
         };
         if entry.version != version {
-            l.line = text::LIST_CHANGED.to_string();
+            l.say_of(id, false, text::LIST_CHANGED);
             return None;
         }
         if !entry.runnable() {
-            l.line = text::NEEDS_NEWER.to_string();
+            l.say_of(id, false, text::NEEDS_NEWER);
             return None;
         }
         let releases = l.releases.clone()?;
         l.job = Some(Job::Install { id: entry.id.clone(), name: entry.name.clone() });
-        l.line.clear();
+        l.outcome = None;
         Some((entry, releases, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), new_stop(l), l.hwnd))
     })
     .flatten() else {
@@ -7384,13 +7551,13 @@ fn start_install(id: &str, version: Version) {
 fn remove(id: &str) {
     if with_live(|l| l.job.is_none()).unwrap_or(false) && !withdraw(id) {
         log(&format!("plugins: {id} not removed: its process is still there"));
-        with_live(|l| l.line = text::remove_failed(text::STILL_RUNS));
+        with_live(|l| l.say_of(id, false, text::remove_failed(text::STILL_RUNS)));
         rescan();
         return installed_changed();
     }
     let Some(result) = with_live(|l| {
         if l.job.is_some() {
-            l.line = text::BUSY.to_string();
+            l.say_of(id, false, text::BUSY);
             return None;
         }
         let name = l.found.iter().find(|f| f.id == id).and_then(|f| f.plugin.as_ref().ok()).map(|p| p.name.clone()).unwrap_or_else(|| id.to_string());
@@ -7431,13 +7598,13 @@ fn remove(id: &str) {
                         log(&format!("plugins: the record of {id} is left to the next start ({e})"));
                     }
                 }
-                l.line = text::removed(&name);
+                l.say_of(id, true, text::removed(&name));
             });
             save_record();
         }
         Err(e) => {
             log(&format!("plugins: {id} not removed: {e}"));
-            with_live(|l| l.line = text::remove_failed(&e));
+            with_live(|l| l.say_of(id, false, text::remove_failed(&e)));
         }
     }
     rescan();
@@ -7482,12 +7649,12 @@ fn allow(id: &str, place: &str) {
     };
     with_live(|l| {
         if kept {
-            l.line.clear();
+            l.outcome = None;
         } else {
             if let Some(s) = l.record.plugins.get_mut(id) {
                 s.allowed = None;
             }
-            l.line = if changed { text::FOLDER_CHANGED } else { text::NOT_SAVED }.to_string();
+            l.say(if changed { text::FOLDER_CHANGED } else { text::NOT_SAVED });
         }
     });
     if kept {
@@ -7507,16 +7674,22 @@ pub(super) fn leave() {
             l.job_stop.store(true, Ordering::SeqCst);
             log("plugins: the pages were left; the index fetch stops");
         }
+        l.pictures.leave(l.index.as_ref().map(|(i, _)| i));
     });
 }
 
 /// At exit: a transfer's result is dropped and its thread given [`STOP_WITHIN`] to end.
 pub(super) fn stop() {
-    let Some((cancel, job_stop, worker)) = with_live(|l| (l.cancel.clone(), l.job_stop.clone(), l.worker.take())) else { return };
+    let Some((cancel, job_stop, workers)) = with_live(|l| {
+        l.pictures.stop();
+        (l.cancel.clone(), l.job_stop.clone(), l.worker.take().into_iter().chain(l.pictures.workers.drain(..)).collect::<Vec<_>>())
+    }) else {
+        return;
+    };
     cancel.store(true, Ordering::SeqCst);
     job_stop.store(true, Ordering::SeqCst);
-    if let Some(handle) = worker {
-        let until = Instant::now() + STOP_WITHIN;
+    let until = Instant::now() + STOP_WITHIN;
+    for handle in workers {
         while !handle.is_finished() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -7550,6 +7723,7 @@ fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
                     keywords: s.keywords.clone().unwrap_or_else(|| p.keywords.clone()),
                     custom_keywords: s.keywords.is_some(),
                     enabled: l.disabled.as_ref().map(|d| !d.contains(&f.id)),
+                    panel: p.panel,
                     background: p.background,
                     stays: l.record.in_background(&f.id, f.mark.as_deref()),
                     // Asked of the window when a page is shown ([`current`]).
@@ -7582,27 +7756,43 @@ fn now_of(l: &Live) -> PluginsNow {
         Some(Job::Install { name, .. }) => Some(text::downloading(name)),
         None => None,
     };
-    let mut notes: Vec<&str> = Vec::new();
+    let busy_plugin = match &l.job {
+        Some(Job::Install { id, .. }) => Some(id.clone()),
+        _ => None,
+    };
+    let mut alerts = Vec::new();
     if !l.record_known {
-        notes.push(text::RECORD_UNKNOWN);
+        alerts.push(text::RECORD_UNKNOWN.to_string());
     } else if l.record_unsaved {
-        notes.push(text::RECORD_NOT_SAVED);
+        alerts.push(text::RECORD_NOT_SAVED.to_string());
     }
     if l.disabled.is_none() && l.found.iter().any(|f| f.plugin.is_ok()) {
-        notes.push(text::STATE_UNKNOWN);
+        alerts.push(text::STATE_UNKNOWN.to_string());
     }
-    if !l.line.is_empty() {
-        notes.push(&l.line);
-    }
-    let line = notes.join(" ");
     let (installed, broken) = installed_now(l);
-    PluginsNow { shot: super::shot::launcher::status(), store_allowed: l.record.store_allowed, offline, index, installed, broken, wanted: l.wanted.now.iter().chain(&l.wanted.ids).cloned().collect(), busy, line }
+    PluginsNow {
+        shot: super::shot::launcher::status(),
+        store_allowed: l.record.store_allowed,
+        offline,
+        index,
+        installed,
+        broken,
+        wanted: l.wanted.now.iter().chain(&l.wanted.ids).cloned().collect(),
+        busy,
+        busy_plugin,
+        alerts,
+        outcome: l.outcome.clone(),
+        // Asked of the window, as what runs ([`current`]).
+        icons: HashMap::new(),
+        pictures: l.pictures.have.clone(),
+    }
 }
 
 /// The pages: the values as they stand; `None` before [`start`].
 pub(super) fn current() -> Option<PluginsNow> {
     let mut now = with_live(|l| now_of(l))?;
-    let running = super::with(|a| a.plugins.running()).unwrap_or_default();
+    let (running, icons) = super::with(|a| (a.plugins.running(), a.plugins.icons())).unwrap_or_default();
+    now.icons = icons;
     for p in &mut now.installed {
         if let Some((_, memory)) = running.iter().find(|(id, _)| *id == p.id) {
             (p.running, p.memory) = (true, *memory);
@@ -7616,11 +7806,19 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
     match a {
         PluginsAct::Shot(on) => super::shot::launcher::switch(on),
         PluginsAct::Refresh => start_index(),
+        PluginsAct::Look(of) => look(of),
+        PluginsAct::Open(id) => {
+            #[cfg(not(test))]
+            super::gui::open_plugin(&id);
+            #[cfg(test)]
+            log(&format!("plugins: {id} asked to open"));
+        }
+        PluginsAct::Source(id) => show_source(&id),
         PluginsAct::Install { id, version } => start_install(&id, version),
         PluginsAct::Want(id) => {
             with_live(|l| {
                 if !l.wanted.busy() {
-                    l.line.clear();
+                    l.outcome = None;
                     l.wanted.asked = false;
                 }
                 l.wanted.add(&id);
@@ -7660,19 +7858,36 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
             .unwrap_or_else(|| Err(text::NOT_SAVED.to_string()));
             match result {
                 Ok(()) => {
-                    with_live(|l| l.line.clear());
+                    with_live(|l| l.outcome = None);
                     log(&format!("plugins: keywords of {id} changed"));
                     save_record();
                     installed_changed();
                 }
                 Err(line) => {
-                    with_live(|l| l.line = line);
+                    with_live(|l| l.say(line));
                 }
             }
         }
     }
     super::write_test_state();
-    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), wanted: Vec::new(), busy: None, line: String::new() })
+    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), wanted: Vec::new(), busy: None, busy_plugin: None, alerts: Vec::new(), outcome: None, icons: HashMap::new(), pictures: HashMap::new() })
+}
+
+/// The source of the plug-in the index lists under `id`, in the person's browser.
+fn show_source(id: &str) {
+    if !with_live(|l| l.index.as_ref().is_some_and(|(i, _)| i.plugins.iter().any(|e| e.id == id))).unwrap_or(false) {
+        return;
+    }
+    let address = format!("{}/{id}", ft_plugin_store::SOURCE);
+    let open = move || {
+        let done = crate::centre::open_address("plugins", &address);
+        if !matches!(done, ft_actions_core::action::Outcome::Done) {
+            log(&format!("plugins: {address} did not open ({done:?})"));
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("ft-plugins-source".into()).spawn(open) {
+        log(&format!("plugins: the source of {id} did not open ({e})"));
+    }
 }
 
 /// The 常规 page: the switch as stored; `None` before [`start`].
@@ -7696,6 +7911,7 @@ pub(super) fn store_switch_apply(on: bool) -> Result<bool, String> {
                 l.job_stop.store(true, Ordering::SeqCst);
                 log("plugins: the step under way stops");
             }
+            l.pictures.stop();
         });
     }
     changed();
@@ -7717,7 +7933,7 @@ pub(super) fn test_lines() -> String {
             IndexNow::Ready { entries, refresh_failed: Some(_), .. } => format!("stale:{}", entries.len()),
             IndexNow::Failed(_) => "failed".to_string(),
         };
-        let mut out = format!("plugins\t{}\t{index}\t{}\t{}\n", if now.store_allowed { "on" } else { "off" }, if now.busy.is_some() { "busy" } else { "idle" }, esc(&now.line));
+        let mut out = format!("plugins\t{}\t{index}\t{}\t{}\n", if now.store_allowed { "on" } else { "off" }, if now.busy.is_some() { "busy" } else { "idle" }, esc(&now.line()));
         for p in &now.installed {
             out.push_str(&format!("plugin\t{}\t{}\t{}\t{}\n", p.id, p.version, match p.enabled {
                 Some(true) => "on",
@@ -7779,8 +7995,85 @@ mod tests {
             panel: m.panel,
             background: m.background,
             icon: None,
+            page: Default::default(),
             package: index::PackageFile { url: format!("{R}/download/echo-v{}/echo.zip", m.version), size: bytes.len() as u64, sha256: ft_update_core::hex::encode(&ft_update_win::crypto::sha256(bytes).unwrap()) },
         }
+    }
+
+    /// A picture at `url`, as the index names it, with its bytes.
+    fn image_at(name: &str, bytes: &[u8]) -> Image {
+        Image { url: format!("{R}/download/store-index/{name}.png"), size: bytes.len() as u64, sha256: ft_update_core::hex::encode(&ft_update_win::crypto::sha256(bytes).unwrap()) }
+    }
+
+    /// An index entry whose page has an icon and these screenshots.
+    fn shown_entry(id: &str, icon: &str, shots: &[&str]) -> Entry {
+        let shots = shots.iter().map(|s| ft_plugin_store::page::Shot { title: (*s).into(), image: image_at(s, s.as_bytes()) }).collect();
+        Entry {
+            id: id.into(),
+            page: Some(ft_plugin_store::page::Page { icon: Some(image_at(icon, icon.as_bytes())), shots, ..Default::default() }),
+            ..index::decode(&index::encode(&index::File { v: 1, generated: 7, plugins: vec![entry_of(&manifest(), b"zip")] }), R).unwrap().plugins.remove(0)
+        }
+    }
+
+    #[test]
+    fn a_picture_is_taken_only_when_it_is_the_one_the_index_names() {
+        let mut png = Vec::new();
+        super::panel_tests::image_png(&mut png);
+        let image = image_at("icon", &png);
+        let served = |status, body: &[u8]| server(HashMap::from([(image.url.clone(), (status, body.to_vec()))]));
+        for screenshot in [false, true] {
+            assert!(fetch_picture(&served(200, &png), &image, screenshot).is_ok());
+            // Another file of the same size; a shorter and a longer one; an answer that is no file; none at all.
+            let mut other = png.clone();
+            *other.last_mut().unwrap() ^= 1;
+            let longer = [png.as_slice(), &[0]].concat();
+            for (status, body) in [(200, other.as_slice()), (200, &png[1..]), (200, &longer), (404, &png)] {
+                assert!(fetch_picture(&served(status, body), &image, screenshot).is_err());
+            }
+            assert!(fetch_picture(&server(HashMap::new()), &image, screenshot).is_err());
+            // The file named, but no picture.
+            let text = image_at("text", b"not a picture");
+            assert!(fetch_picture(&server(HashMap::from([(text.url.clone(), (200, b"not a picture".to_vec()))])), &text, screenshot).is_err());
+        }
+    }
+
+    /// The plug-in looked at comes first, its screenshots only on its own page; leaving keeps the icons.
+    #[test]
+    fn the_pictures_wanted_are_those_of_the_page_that_shows() {
+        let index = Index { generated: 7, plugins: vec![shown_entry("a", "ia", &["a1", "a2"]), shown_entry("b", "ib", &["b1"]), shown_entry("c", "ia", &[])] };
+        let mut p = StorePictures::default();
+        let names = |p: &mut StorePictures| p.missing(&index).into_iter().map(|(i, shot)| (i.url.rsplit('/').next().unwrap().trim_end_matches(".png").to_string(), shot)).collect::<Vec<_>>();
+        let of = |list: &[(&str, bool)]| list.iter().map(|(n, s)| (n.to_string(), *s)).collect::<Vec<_>>();
+        assert_eq!(names(&mut p), [], "no page of the store shows");
+        p.looking = Some(None);
+        assert_eq!(names(&mut p), of(&[("ia", false), ("ib", false)]), "each file once");
+        p.looking = Some(Some("b".into()));
+        assert_eq!(names(&mut p), of(&[("ib", false), ("b1", true), ("ia", false)]));
+        let picture = Picture::from_premultiplied_bgra(1, 1, &[255; 4]).unwrap();
+        for name in ["ib", "b1", "gone"] {
+            p.have.insert(image_at(name, name.as_bytes()).sha256, picture.clone());
+        }
+        assert_eq!(names(&mut p), of(&[("ia", false)]));
+        assert_eq!(p.have.len(), 2, "what the index no longer names is let go");
+        let stop = p.stop.clone();
+        p.leave(Some(&index));
+        assert!(stop.load(Ordering::SeqCst) && p.looking.is_none());
+        assert_eq!(p.have.keys().collect::<Vec<_>>(), [&image_at("ib", b"ib").sha256]);
+        // One that comes in after its round was stopped is dropped; the next round's is kept.
+        assert!(!p.take(&stop, "late".into(), picture.clone()) && !p.have.contains_key("late"));
+        assert!(p.take(&AtomicBool::new(false), "now".into(), picture) && p.have.contains_key("now"));
+    }
+
+    /// A thread that has its picture holds nothing the others wait for, and a stopped round hands out no more.
+    #[test]
+    fn the_threads_take_their_pictures_side_by_side() {
+        let queue = Mutex::new(VecDeque::from([(image_at("a", b"a"), false), (image_at("b", b"b"), true)]));
+        let stop = AtomicBool::new(false);
+        while let Some((_, screenshot)) = next_picture(&queue, &stop) {
+            assert!(queue.try_lock().is_ok(), "free while this one is fetched");
+            stop.store(!screenshot, Ordering::SeqCst);
+        }
+        assert_eq!(queue.lock().unwrap().len(), 1);
     }
 
     /// A server in memory: addresses to (status, body).
@@ -7934,13 +8227,14 @@ mod tests {
             index: Some((index, 0)),
             index_failed: None,
             job: None,
-            line: String::new(),
+            outcome: None,
             hwnd: 0,
             mailbox: Arc::new(Mutex::new(Vec::new())),
             worker: None,
             job_stop: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
             wanted: Wanted::default(),
+            pictures: StorePictures::default(),
         }
     }
 
@@ -8001,7 +8295,7 @@ mod tests {
         act(PluginsAct::Install { id: "echo".into(), version });
         assert!(asked_rx.recv_timeout(Duration::from_secs(20)).unwrap().ends_with("/echo.zip"));
         wait_and_drain();
-        assert!(target.join("plugin.json").exists(), "{:?}", with_live(|l| l.line.clone()));
+        assert!(target.join("plugin.json").exists(), "{:?}", with_live(|l| l.said()));
 
         // Turned off while the answer is held: the step stops, and nothing more is asked.
         LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, &releases, index.clone())));
@@ -8012,9 +8306,9 @@ mod tests {
         go_tx.send(()).unwrap();
         wait_and_drain();
         assert!(!target.exists(), "nothing installed");
-        assert_eq!(with_live(|l| (l.job.clone(), l.line.clone(), l.record.store_allowed)).unwrap(), (None, text::DOWNLOAD_STOPPED.to_string(), false));
+        assert_eq!(with_live(|l| (l.job.clone(), l.said(), l.record.store_allowed)).unwrap(), (None, text::DOWNLOAD_STOPPED.to_string(), false));
         assert_eq!(asked_rx.recv_timeout(Duration::from_millis(300)), Err(mpsc::RecvTimeoutError::Timeout), "no request after the stop");
-        assert_eq!(act(PluginsAct::Install { id: "echo".into(), version }).line, text::STORE_OFF, "and none started while off");
+        assert_eq!(act(PluginsAct::Install { id: "echo".into(), version }).line(), text::STORE_OFF, "and none started while off");
 
         // A package that came whole before the switch was turned off: dropped all the same.
         let whole = package::read(&bytes).unwrap();
@@ -8024,7 +8318,7 @@ mod tests {
         with_live(|l| l.mailbox.lock().unwrap().push(Arrived::Package("echo".into(), Ok(Box::new(whole)))));
         drain();
         assert!(!target.exists());
-        assert_eq!(with_live(|l| l.line.clone()).unwrap(), text::DOWNLOAD_STOPPED);
+        assert_eq!(with_live(|l| l.said()).unwrap(), text::DOWNLOAD_STOPPED);
         // The index likewise: the list in hand stays as it was.
         let mut empty = index.clone();
         empty.plugins.clear();
@@ -8166,7 +8460,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&list).unwrap(), "");
         // A write that fails (the temporary file's name taken by a folder): said, and nothing changes.
         std::fs::create_dir_all(plugins_dir.join("disabled.txt.tmp")).unwrap();
-        assert_eq!(act(PluginsAct::Enable("echo".into(), false)).line, text::NOT_SAVED);
+        assert_eq!(act(PluginsAct::Enable("echo".into(), false)).line(), text::NOT_SAVED);
         assert_eq!((std::fs::read_to_string(&list).unwrap(), shown()), (String::new(), vec![("echo".to_string(), true)]));
         std::fs::remove_dir(plugins_dir.join("disabled.txt.tmp")).unwrap();
         // 移除 takes it off the list.
@@ -8206,8 +8500,8 @@ mod tests {
         rescan();
         let now = act(PluginsAct::Refresh);
         assert_eq!(now.installed[0].enabled, None);
-        assert!(now.line.contains(text::STATE_UNKNOWN), "{:?}", now.line);
-        assert_eq!(act(PluginsAct::Enable("echo".into(), true)).line, format!("{} {}", text::STATE_UNKNOWN, text::NOT_SAVED));
+        assert!(now.line().contains(text::STATE_UNKNOWN), "{:?}", now.line());
+        assert_eq!(act(PluginsAct::Enable("echo".into(), true)).line(), format!("{} {}", text::STATE_UNKNOWN, text::NOT_SAVED));
         assert!(list.is_dir());
         std::fs::remove_dir(&list).unwrap();
         rescan();
@@ -8222,7 +8516,7 @@ mod tests {
         assert!(file.is_dir(), "nothing written over it");
         assert_eq!(store_switch_apply(true), Err(text::NOT_SAVED.to_string()));
         assert_eq!(store_switch_current(), Some(false));
-        assert!(act(PluginsAct::Refresh).line.starts_with(text::RECORD_UNKNOWN));
+        assert!(act(PluginsAct::Refresh).line().starts_with(text::RECORD_UNKNOWN));
         std::fs::remove_dir(&file).unwrap();
         // None is the defaults, known.
         assert_eq!(read_record(&file), (Record::default(), true));
@@ -8252,7 +8546,7 @@ mod tests {
             assert_eq!(std::fs::read(&file).unwrap(), bad, "{shown}: byte for byte after the start");
             assert_eq!(store_switch_current(), Some(false), "{shown}: the store stays off");
             let now = act(PluginsAct::Keywords("echo".into(), Some(vec!["mine".into()])));
-            assert!(now.line.starts_with(text::RECORD_UNKNOWN), "{shown}: {:?}", now.line);
+            assert!(now.line().starts_with(text::RECORD_UNKNOWN), "{shown}: {:?}", now.line());
             assert_eq!(now.installed[0].keywords, manifest().keywords, "{shown}: nothing set");
             assert_eq!(store_switch_apply(true), Err(text::NOT_SAVED.to_string()));
             act(PluginsAct::Enable("echo".into(), false));
@@ -8278,12 +8572,12 @@ mod tests {
         std::fs::remove_file(placed.target.join(install::MARK)).unwrap();
         std::fs::create_dir_all(placed.target.join(install::MARK)).unwrap();
         let now = act(PluginsAct::Keywords("echo".into(), Some(vec!["mine".into()])));
-        assert_eq!(now.line, text::KEYWORDS_LATER);
+        assert_eq!(now.line(), text::KEYWORDS_LATER);
         assert!(with_live(|l| l.record.plugins.is_empty()).unwrap());
         std::fs::remove_dir(placed.target.join(install::MARK)).unwrap();
         std::fs::write(placed.target.join(install::MARK), "1").unwrap();
         let now = act(PluginsAct::Keywords("echo".into(), Some(vec!["mine".into()])));
-        assert_eq!((now.line.as_str(), now.installed[0].keywords.clone()), ("", vec!["mine".to_string()]));
+        assert_eq!((now.line().as_str(), now.installed[0].keywords.clone()), ("", vec!["mine".to_string()]));
         let stored = record::decode(&std::fs::read_to_string(dir.join(record::FILE)).unwrap()).unwrap();
         assert_eq!(stored.plugins.get("echo").and_then(|s| s.install.as_deref()), Some("1"), "bound to the folder's mark");
         // 停用 written, then the list cannot be read again (a folder in its place): the page shows what was written.
@@ -8364,9 +8658,9 @@ mod tests {
         let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![] }), R).unwrap();
         LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, R, index)));
         with_live(|l| l.record.store_allowed = true);
-        assert_eq!(act(PluginsAct::Install { id: "echo".into(), version: Version::parse("0.1.0").unwrap() }).line, text::NOT_LISTED);
+        assert_eq!(act(PluginsAct::Install { id: "echo".into(), version: Version::parse("0.1.0").unwrap() }).line(), text::NOT_LISTED);
         with_live(|l| l.index = None);
-        assert_eq!(act(PluginsAct::Install { id: "echo".into(), version: Version::parse("0.1.0").unwrap() }).line, text::NOT_LISTED);
+        assert_eq!(act(PluginsAct::Install { id: "echo".into(), version: Version::parse("0.1.0").unwrap() }).line(), text::NOT_LISTED);
         LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
     }

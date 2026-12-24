@@ -95,7 +95,7 @@ impl Section {
     pub fn pages(self) -> &'static [PageId] {
         match self {
             Section::Commands => &[PageId::Commands, PageId::CommandHotkeys, PageId::Actions],
-            Section::Plugins => &[PageId::PluginStore, PageId::PluginsInstalled],
+            Section::Plugins => &[PageId::PluginsInstalled, PageId::PluginStore],
             Section::System => &[PageId::General, PageId::Guide, PageId::Appearance, PageId::Hotkeys, PageId::Quiet],
             Section::Functions => &[PageId::Launcher, PageId::ActionSettings, PageId::Clipboard, PageId::Screenshot],
             Section::Upkeep => &[PageId::Data, PageId::About],
@@ -129,8 +129,10 @@ pub enum PageId {
     Data,
     /// 关于 (REQ-436), on [`super::more`].
     About,
-    /// 插件 › 商店: the plug-in store (plug-ins PR 3).
+    /// 插件商店, which has the window to itself: from the column it is a step deeper, as 设置 is.
     PluginStore,
+    /// The store's page of one plug-in, reached from the store or from 已安装; no column lists it.
+    PluginPage,
     /// 插件 › 已安装: the installed plug-ins.
     PluginsInstalled,
     Screenshot,
@@ -159,6 +161,7 @@ impl PageId {
             PageId::Screenshot => "截图与贴图",
             PageId::Guide => guide::text::TITLE,
             PageId::PluginStore => ft_plugin_store::text::STORE,
+            PageId::PluginPage => ft_plugin_store::text::STORE_TITLE,
             PageId::PluginsInstalled => ft_plugin_store::text::INSTALLED,
         }
     }
@@ -187,7 +190,7 @@ impl PageId {
             PageId::Clipboard => '\u{E77F}',
             PageId::Screenshot => '\u{E7A8}',
             // Shop, Puzzle.
-            PageId::PluginStore => '\u{E719}',
+            PageId::PluginStore | PageId::PluginPage => '\u{E719}',
             PageId::PluginsInstalled => '\u{EA86}',
         }
     }
@@ -211,12 +214,12 @@ impl PageId {
             PageId::Commands => vec!["别名", "停用指令", "固定指令"],
             PageId::Actions => vec!["内置动作", more::text::ENGINES],
             PageId::ActionSettings => vec![more::text::BRING_IN, more::text::TERMINAL],
-            PageId::Account => vec![],
+            PageId::Account | PageId::PluginPage => vec![],
             PageId::Clipboard => vec![more::text::RECORD, "最大条数", "保留时间", more::text::TAKE],
-            PageId::Screenshot => std::iter::once("默认截图程序").chain(ft_shot_core::settings::Key::ALL.iter().map(|k| k.label())).collect(),
-            PageId::PluginStore => vec!["安装插件"],
+            PageId::Screenshot => ["默认截图程序", plugins::SHOT_SWITCH].into_iter().chain(ft_shot_core::settings::Key::ALL.iter().map(|k| k.label())).collect(),
+            PageId::PluginStore => vec!["安装插件", ft_plugin_store::text::STORE_TITLE],
             PageId::Guide => vec![hotkeys::text::SUMMON, guide::text::DEFAULT, guide::text::PLUGINS, "引导"],
-            PageId::PluginsInstalled => vec![plugins::SHOT_SWITCH, ft_plugin_store::text::CHECK_UPDATES, ft_plugin_store::text::KEYWORDS],
+            PageId::PluginsInstalled => vec![ft_plugin_store::text::CHECK_UPDATES, ft_plugin_store::text::KEYWORDS],
         }
     }
 
@@ -231,13 +234,23 @@ impl PageId {
 
     /// The side the page is on; none for the account.
     pub fn side(self) -> Option<Side> {
+        if self == PageId::PluginPage {
+            return Some(Side::Manage);
+        }
         Section::ALL.into_iter().find(|s| s.pages().contains(&self)).map(Section::side)
     }
 
-    /// How deep the page lies: 设置 is opened from 管理中心, the account from either. Going deeper remembers the page
+    /// Whether the page has the window to itself: no column, and the box is its own or none.
+    pub fn is_store(self) -> bool {
+        matches!(self, PageId::PluginStore | PageId::PluginPage)
+    }
+
+    /// How deep the page lies: 设置 and the store are opened from 管理中心, the account and a plug-in's page from either. Going deeper remembers the page
     /// it was gone from; coming back up forgets it.
     pub fn depth(self) -> u8 {
         match self.side() {
+            _ if self == PageId::PluginStore => 1,
+            _ if self == PageId::PluginPage => 2,
             Some(Side::Manage) => 0,
             Some(Side::Settings) => 1,
             None => 2,
@@ -260,16 +273,16 @@ mod tests {
     }
 
     /// 管理中心 holds what there is to use, 设置 how the program behaves; no page is in two groups, and only the account
-    /// is in none.
+    /// and the page of a plug-in are in none.
     #[test]
     fn every_page_is_on_one_side_under_one_group() {
         let titles = |side: Side| side.sections().map(|s| (s.title(), s.pages().iter().map(|p| p.title()).collect())).collect::<Vec<(_, Vec<_>)>>();
-        assert_eq!(titles(Side::Manage), [("指令", vec!["指令", "指令快捷键", "动作与搜索引擎"]), ("插件", vec!["商店", "已安装"])]);
+        assert_eq!(titles(Side::Manage), [("指令", vec!["指令", "指令快捷键", "动作与搜索引擎"]), ("插件", vec!["已安装", "商店"])]);
         assert_eq!(
             titles(Side::Settings),
             [("系统", vec!["常规", "快速设置", "外观", "快捷键", "免打扰"]), ("功能", vec!["输入窗", "动作", "剪贴板历史", "截图与贴图"]), ("维护", vec!["数据", "关于"])]
         );
-        let mut keys: Vec<u32> = all().chain([PageId::Account]).map(PageId::key).collect();
+        let mut keys: Vec<u32> = all().chain([PageId::Account, PageId::PluginPage]).map(PageId::key).collect();
         keys.sort_unstable();
         assert_eq!(keys, (0..=PageId::Account.key()).collect::<Vec<_>>(), "each page once");
         assert_eq!(PageId::Account.side(), None);

@@ -14,8 +14,8 @@ const TICK_BOX: f32 = 18.0;
 const TICK: &str = "\u{e73e}";
 const CHEVRON: &str = "\u{e70d}";
 const CODE_FAMILY: &str = "Consolas";
-const CODE_FONT: f32 = 13.0;
-const CODE_LINE: f32 = 19.0;
+const CODE_FONT: f32 = 12.0;
+const CODE_LINE: f32 = 18.0;
 const CODE_PAD: f32 = 10.0;
 /// An item's indent for each step in, and the room of its mark.
 const STEP: f32 = 18.0;
