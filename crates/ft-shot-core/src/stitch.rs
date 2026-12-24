@@ -140,33 +140,43 @@ impl<'a> Pair<'a> {
     /// Fixed for certain, by cells: there once, alone or with the row above or
     /// below it. Else, such as the lines of a table, it looks as if it stayed
     /// wherever the page is.
-    fn pinned(&self) -> &[[bool; STRIPS]] {
-        self.pinned.get_or_init(|| {
-            let height = self.old.len();
-            // The row above and the row itself, or only the row itself.
-            let key = |y: usize, s: usize, above: bool| {
-                let above = above.then(|| self.old[y - 1][s].mark);
-                (s, above, self.old[y][s].mark)
-            };
-            let mut seen: HashMap<_, usize> = HashMap::new();
-            for y in 0..height {
-                for s in 0..STRIPS {
-                    *seen.entry(key(y, s, false)).or_default() += 1;
-                    if y > 0 {
-                        *seen.entry(key(y, s, true)).or_default() += 1;
-                    }
+    fn pinned(&self) -> Result<&[[bool; STRIPS]], Error> {
+        if let Some(pinned) = self.pinned.get() {
+            return Ok(pinned);
+        }
+        let height = self.old.len();
+        // The row above and the row itself, or only the row itself.
+        let key = |y: usize, s: usize, above: bool| {
+            let above = above.then(|| self.old[y - 1][s].mark);
+            (s, above, self.old[y][s].mark)
+        };
+        let mut seen: HashMap<_, usize> = HashMap::new();
+        seen.try_reserve(2 * STRIPS * height)
+            .map_err(|_| Error::OutOfMemory)?;
+        for y in 0..height {
+            for s in 0..STRIPS {
+                *seen.entry(key(y, s, false)).or_default() += 1;
+                if y > 0 {
+                    *seen.entry(key(y, s, true)).or_default() += 1;
                 }
             }
-            let same = |y: usize, s: usize| self.old[y][s] == self.new[y][s];
-            // Rows `y - 1` and `y`.
-            let both = |y: usize, s: usize| {
-                y > 0 && y < height && same(y - 1, s) && same(y, s) && seen[&key(y, s, true)] == 1
-            };
-            let once = |y: usize, s: usize| seen[&key(y, s, false)] == 1;
-            let cell = |y, s| self.fixed(y, s) && (once(y, s) || both(y, s) || both(y + 1, s));
-            let row = |y| std::array::from_fn(|s| cell(y, s));
-            (0..height).map(row).collect()
-        })
+        }
+        let same = |y: usize, s: usize| self.old[y][s] == self.new[y][s];
+        // Rows `y - 1` and `y`.
+        let both = |y: usize, s: usize| {
+            y > 0 && y < height && same(y - 1, s) && same(y, s) && seen[&key(y, s, true)] == 1
+        };
+        let once = |y: usize, s: usize| seen[&key(y, s, false)] == 1;
+        let cell = |y: usize, s: usize| {
+            let near = !self.old[y][s].flat && (both(y, s) || both(y + 1, s));
+            same(y, s) && (once(y, s) || near)
+        };
+        let row = |y| std::array::from_fn(|s| cell(y, s));
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(height)
+            .map_err(|_| Error::OutOfMemory)?;
+        rows.extend((0..height).map(row));
+        Ok(self.pinned.get_or_init(|| rows))
     }
 
     /// Whether what was at `y` is now `up` rows above. None where blank or
@@ -194,15 +204,19 @@ impl<'a> Pair<'a> {
 
     /// Distances by the number of cells that suggest them. Only what is there
     /// once in each frame has a say: rows that repeat fit many distances.
-    fn votes(&self) -> Vec<(isize, usize)> {
+    fn votes(&self) -> Result<Vec<(isize, usize)>, Error> {
         #[derive(Default)]
         struct Seen {
             old: (usize, usize),
             new: (usize, usize),
         }
+        let full = |_| Error::OutOfMemory;
+        let height = self.old.len();
         let mut votes: HashMap<isize, usize> = HashMap::new();
+        votes.try_reserve(2 * height).map_err(full)?;
         for s in 0..STRIPS {
             let mut seen: HashMap<u64, Seen> = HashMap::new();
+            seen.try_reserve(2 * height).map_err(full)?;
             for (y, (old, new)) in self.old.iter().zip(self.new).enumerate() {
                 if !old[s].flat {
                     let seen = seen.entry(old[s].mark).or_default();
@@ -219,22 +233,24 @@ impl<'a> Pair<'a> {
                 }
             }
         }
-        let mut votes: Vec<_> = votes.into_iter().collect();
-        votes.sort_unstable_by_key(|&(up, n)| (std::cmp::Reverse(n), up));
-        votes
+        let mut sorted = Vec::new();
+        sorted.try_reserve_exact(votes.len()).map_err(full)?;
+        sorted.extend(votes);
+        sorted.sort_unstable_by_key(|&(up, n)| (std::cmp::Reverse(n), up));
+        Ok(sorted)
     }
 
     /// What is not blank mostly stayed: a caret, a hover or a video, not a
     /// scroll that went too far. A side bar can not speak for the page beside
     /// it, nor can the bars above and below.
-    fn mostly_fixed(&self) -> bool {
+    fn mostly_fixed(&self) -> Result<bool, Error> {
         let height = self.old.len();
-        let pinned = self.pinned();
+        let pinned = self.pinned()?;
         let stayed = |y: usize, s: usize| pinned[y][s];
         let changed = |y: usize, s: usize| self.old[y][s] != self.new[y][s];
         let mut rows = (0..height).filter(|&y| (0..STRIPS).any(|s| changed(y, s)));
         let Some(first) = rows.next() else {
-            return true;
+            return Ok(true);
         };
         let part = first..=rows.next_back().unwrap_or(first);
         let count = |s: usize| {
@@ -247,46 +263,48 @@ impl<'a> Pair<'a> {
             .filter(|y| !part.contains(y))
             .filter(|&y| (0..STRIPS).any(|s| !side(s) && stayed(y, s)));
         if bars.count() > part.clone().count() {
-            return true;
+            return Ok(true);
         }
         let stay = (0..STRIPS).filter(|&s| side(s)).count();
         let go = count.iter().filter(|(fixed, changed)| changed > fixed);
         // As many as a scroll needs go along here, so it can be one.
-        stay >= 2 * go.count()
+        Ok(stay >= 2 * go.count())
     }
 
-    fn compare(&self) -> Match {
+    fn compare(&self) -> Result<Match, Error> {
         if self.old == self.new {
-            return Match::Still;
+            return Ok(Match::Still);
         }
+        let votes = self.votes()?;
+        // The best two of some distances. They are in the order of their votes.
+        let best = |near: bool| {
+            let mut votes = votes.iter().filter(|v| (v.0.abs() == 1) == near);
+            Some((*votes.next()?, votes.next().map_or(0, |v| v.1)))
+        };
+        let back = Pair::new(self.new, self.old);
         // A browser puts a bar that stays on whole pixels by itself, so it can
         // go back and forth by one row while the page scrolls by many.
-        let (near, far): (Vec<_>, Vec<_>) = self.votes().into_iter().partition(|v| v.0.abs() == 1);
-        let back = Pair::new(self.new, self.old);
-        for votes in [far, near] {
-            let Some(&(up, n)) = votes.first() else {
-                continue;
-            };
+        for ((up, n), next) in [best(false), best(true)].into_iter().flatten() {
             // Two distances that are nearly as good: neither is certain.
-            if n < PROOF || votes.get(1).is_some_and(|v| v.1 * 2 > n) {
+            if n < PROOF || next * 2 > n {
                 continue;
             }
             let pair = if up > 0 { self } else { &back };
-            match pair.verify(up.unsigned_abs()) {
+            match pair.verify(up.unsigned_abs())? {
                 None => (),
-                Some(_) if up < 0 => return Match::Behind,
-                Some(shift) => return Match::Up(shift),
+                Some(_) if up < 0 => return Ok(Match::Behind),
+                Some(shift) => return Ok(Match::Up(shift)),
             }
         }
-        if self.mostly_fixed() {
+        Ok(if self.mostly_fixed()? {
             Match::Still
         } else {
             Match::Lost
-        }
+        })
     }
 
     /// Every row of the overlap, not only those that voted.
-    fn verify(&self, up: usize) -> Option<Shift> {
+    fn verify(&self, up: usize) -> Result<Option<Shift>, Error> {
         let height = self.old.len();
         let same: [usize; STRIPS] = std::array::from_fn(|s| {
             let told = (up..height).filter_map(|y| self.agrees(y, up, s));
@@ -305,13 +323,17 @@ impl<'a> Pair<'a> {
             rows: up,
             moving: same.map(|n| n > 0),
         };
-        let (first, last) = self.extent(&shift)?;
-        let stays = self.staying(up, first, last);
+        let Some((first, last)) = self.extent(&shift) else {
+            return Ok(None);
+        };
+        let stays = self.staying(up, first, last)?;
         // A small thing that moves in a strip that does not is no scroll. The
         // strips that are left have to do without the others.
         shift.moving = std::array::from_fn(|s| same[s] > 0 && same[s] >= stays[s].rows);
-        let (first, last) = self.extent(&shift)?;
-        let stays = self.staying(up, first, last);
+        let Some((first, last)) = self.extent(&shift) else {
+            return Ok(None);
+        };
+        let stays = self.staying(up, first, last)?;
         // A band that rolls has more above and below it that stays than bars
         // take up. A side bar is no such bar, however long it is.
         // However little there is, it is all over the strip.
@@ -323,7 +345,7 @@ impl<'a> Pair<'a> {
                 (0..STRIPS).any(|s| !side(s) && (self.fixed(y, s) || self.gone(y, up, s)))
             });
         if bars.count() > last + up + 1 - first {
-            return None;
+            return Ok(None);
         }
         let part = first..=last + up;
         let right: usize = (0..STRIPS)
@@ -346,7 +368,7 @@ impl<'a> Pair<'a> {
             // strips and by rows.
             && (up > 1
                 || against < moving && right > others + stays.iter().map(|s| s.rows).sum::<usize>());
-        sure.then_some(shift)
+        Ok(sure.then_some(shift))
     }
 
     /// The outermost rows of the new frame that moved. None if there are too
@@ -362,9 +384,9 @@ impl<'a> Pair<'a> {
     /// How many rows of each strip can not have moved. `first` and `last` are
     /// the outermost rows of the new frame that did. What stays above or below
     /// those is a bar, and says nothing about its strips.
-    fn staying(&self, up: usize, first: usize, last: usize) -> [Spread; STRIPS] {
-        let pinned = self.pinned();
-        std::array::from_fn(|s| {
+    fn staying(&self, up: usize, first: usize, last: usize) -> Result<[Spread; STRIPS], Error> {
+        let pinned = self.pinned()?;
+        Ok(std::array::from_fn(|s| {
             let stays = |&y: &usize| {
                 let cell = self.old[y][s];
                 // Rows that repeat can seem to stay although they moved.
@@ -372,10 +394,11 @@ impl<'a> Pair<'a> {
                 let below = y <= last && self.old[y + up][s] != cell;
                 // After a long way there are rows that have no such place.
                 let between = y > last && y < first + up && pinned[y][s];
-                self.fixed(y, s) && (above || below) || between
+                // Blank rows as well: a ground whose shade goes from row to row.
+                cell == self.new[y][s] && (above || below) || between
             };
             Spread::of((first..=last + up).filter(stays))
-        })
+        }))
     }
 
     /// Whether most of row `y` of the new frame was lower in the old one.
@@ -441,7 +464,7 @@ impl Stitcher {
     pub fn feed(&mut self, bgra: &[u8]) -> Result<Step, Error> {
         let new = rows(self.width, self.height, bgra)?;
         let pair = Pair::new(&self.last, &new);
-        let shift = match pair.compare() {
+        let shift = match pair.compare()? {
             Match::Still => return Ok(Step::Still),
             Match::Behind => return Ok(Step::Behind),
             Match::Lost => return Ok(Step::Lost),

@@ -440,6 +440,25 @@ fn another_shade_beside_a_strip_that_rolls_is_no_scroll() {
     assert_eq!(stitcher.feed(&view(6, 16)), Ok(Step::Lost));
 }
 
+/// The others have a ground that gets darker from row to row, and stays.
+#[test]
+fn a_strip_that_rolls_beside_a_shaded_ground_is_no_scroll() {
+    let view = |top: usize| {
+        let mut frame = drawn(240, |strip, y| (strip == 0).then_some(y + top));
+        for (i, pixel) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if i % W >= W / STRIPS {
+                *pixel = (0xff00_0000 | (i / W) as u32).to_le_bytes();
+            }
+        }
+        frame
+    };
+    for by in [8, 100, 200] {
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        let step = stitcher.feed(&view(by)).unwrap();
+        assert!(matches!(step, Step::Still | Step::Lost), "{by}: {step:?}");
+    }
+}
+
 /// Only the side bar reaches the lower end.
 #[test]
 fn a_long_side_bar_does_not_hide_that_a_short_page_is_another() {
