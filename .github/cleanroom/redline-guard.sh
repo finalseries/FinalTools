@@ -16,7 +16,7 @@
 #   path rules     a changed path (added, modified or deleted)
 #   deleted rules  a deleted path
 #   added rules    an added line
-#   added-code     an added line outside Rust test code, or more such lines than before
+#   added-code     an added line outside Rust test code, or a line that stops being test code
 #   keep rules     a changed file with fewer matching lines than before
 # Output names the file, line number and rule. It never prints the line itself,
 # which may hold a credential.
@@ -182,9 +182,26 @@ without_tests() {
     inside { print ""; next }
     { print }
     line == "#[cfg(test)]" { marked = 1; next }
-    marked && line ~ /^#\[.*\]$/ { next }
+    marked && line ~ /^#\[[^][]*\]$/ { next }
     marked && line ~ /^(pub(\([a-z]+\))? )?mod [A-Za-z0-9_]+ \{$/ { inside = 1 }
     { marked = 0 }' "$2" >"$3" || die "awk failed"
+}
+
+# The added lines of $work/patch go to $work/added, their line numbers to $work/numbers.
+split_patch() {
+  : >"$work/added"; : >"$work/numbers"
+  awk -v added="$work/added" -v numbers="$work/numbers" '
+    /^diff --git / { body = 0; next }
+    /^@@ / { body = 1; n = $3; sub(/^\+/, "", n); sub(/,.*/, "", n); n += 0; next }
+    body && /^\+/ { print substr($0, 2) > added; print n++ > numbers }' "$work/patch" || die "awk failed"
+}
+# added_hits <name> <regex> <path>: a hit for each of them that matches.
+added_hits() {
+  local at
+  grep_to "$work/found" -anE -e "$2" "$work/added"
+  while IFS=: read -r at _; do
+    hit "$1" "$3" "$(sed -n "${at}p" "$work/numbers")" "added a line this rule covers"
+  done <"$work/found"
 }
 
 printf 'redline-guard: base %s, merge base %s, head %s, rule set %s\n' "$base_sha" "$mb" "$head_sha" "$project"
@@ -215,39 +232,23 @@ while IFS= read -r -d '' meta; do
   : >"$work/patch"
   [ "$status" = D ] || git --literal-pathspecs diff --text --no-ext-diff --no-textconv --no-color --no-renames \
     --src-prefix=a/ --dst-prefix=b/ -U0 "$mb" "$head_sha" -- "$path" >"$work/patch" || die "git diff failed"
-  : >"$work/added"; : >"$work/numbers"
-  awk -v added="$work/added" -v numbers="$work/numbers" '
-    /^diff --git / { body = 0; next }
-    /^@@ / { body = 1; n = $3; sub(/^\+/, "", n); sub(/,.*/, "", n); n += 0; next }
-    body && /^\+/ { print substr($0, 2) > added; print n++ > numbers }' "$work/patch" || die "awk failed"
-  for i in ${added_re[@]+"${!added_re[@]}"}; do
-    grep_to "$work/found" -anE -e "${added_re[i]}" "$work/added"
-    while IFS=: read -r at _; do
-      hit "${added_n[i]}" "$path" "$(sed -n "${at}p" "$work/numbers")" "added a line this rule covers"
-    done <"$work/found"
-  done
+  split_patch
+  for i in ${added_re[@]+"${!added_re[@]}"}; do added_hits "${added_n[i]}" "${added_re[i]}" "$path"; done
 
   blob_to "$work/old" "$omode" "$osha"
   blob_to "$work/new" "$nmode" "$nsha"
-  if [ "${#code_re[@]}" -gt 0 ]; then
+  # The same without test code on either side. Test code that becomes shipped code, for
+  # example when only its #[cfg(test)] goes, shows up here as added lines.
+  if [ "${#code_re[@]}" -gt 0 ] && [ "$status" != D ]; then
     without_tests "$path" "$work/old" "$work/old-code"
     without_tests "$path" "$work/new" "$work/new-code"
-    # The added lines among them, each still at its line number.
-    awk 'FILENAME == ARGV[1] { added[$1]; next } { print (FNR in added) ? $0 : "" }' \
-      "$work/numbers" "$work/new-code" >"$work/added-code" || die "awk failed"
+    rc=0
+    git diff --no-index --text --no-ext-diff --no-textconv --no-color -U0 \
+      "$work/old-code" "$work/new-code" >"$work/patch" || rc=$?
+    [ "$rc" -le 1 ] || die "git diff failed"
+    split_patch
+    for i in "${!code_re[@]}"; do added_hits "${code_n[i]}" "${code_re[i]}" "$path"; done
   fi
-  for i in ${code_re[@]+"${!code_re[@]}"}; do
-    grep_to "$work/found" -anE -e "${code_re[i]}" "$work/added-code"
-    while IFS=: read -r at _; do
-      hit "${code_n[i]}" "$path" "$at" "added a line this rule covers"
-    done <"$work/found"
-    [ ! -s "$work/found" ] || continue
-    # Test code can become shipped code without an added line, when its #[cfg(test)] goes.
-    grep_to "$work/n-old" -acE -e "${code_re[i]}" "$work/old-code"
-    grep_to "$work/n-new" -acE -e "${code_re[i]}" "$work/new-code"
-    was=$(cat "$work/n-old") now=$(cat "$work/n-new")
-    [ "$now" -le "$was" ] || hit "${code_n[i]}" "$path" 0 "matching lines outside test code went from $was to $now"
-  done
   for i in ${keep_re[@]+"${!keep_re[@]}"}; do
     grep_to "$work/n-old" -acE -e "${keep_re[i]}" "$work/old"
     grep_to "$work/n-new" -acE -e "${keep_re[i]}" "$work/new"
