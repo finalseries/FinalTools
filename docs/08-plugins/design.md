@@ -217,7 +217,11 @@ the caret and the text a person is typing in a text field or a text area whose `
 plug-in that redraws on every keystroke does not fight the person. An icon of a list row is a `picture` source too.
 
 `entered { text }` is of no component: Enter in the input box, with the text there. It also follows the first `input` when
-the panel was opened with text after the keyword, so that `关键字 文字` and one Enter can be all it takes. A plug-in that has
+the panel was opened with text after the keyword, so that `关键字 文字` and one Enter can be all it takes. The keywords `?` and
+`？` need no space after them: `?文字` is `? 文字`. Ctrl+Enter in the input window, with text in it and no panel open, opens the
+first plug-in that has one of the two as a keyword and gives it the whole text (less such a mark at its beginning), whatever row
+is selected or content attached; the end of the input row says so with the plug-in's name. With no such plug-in Ctrl+Enter
+is Enter. A plug-in that has
 a button for what is typed does here what the button does; one whose panel does not say what Enter does, does nothing. On a panel with `actions` Enter
 is the first action instead, and `entered` comes only at the opening.
 

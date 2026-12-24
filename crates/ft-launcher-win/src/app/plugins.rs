@@ -660,17 +660,32 @@ pub struct Match {
     pub marks: Vec<u32>,
 }
 
-/// The first word of the text and what follows it.
-fn split_word(text: &str) -> (&str, &str) {
+/// The question marks, half and full width. As a plug-in's keyword one needs no space after it, and Ctrl+Enter asks the
+/// plug-in that has one ([`asked`]).
+const ASK_MARKS: [char; 2] = ['?', '\u{FF1F}'];
+
+fn has_mark(p: &Plugin, mark: char) -> bool {
+    p.keywords.iter().any(|k| k.chars().eq([mark]))
+}
+
+/// The plug-in Ctrl+Enter gives the typed text: the first that has a question mark as a keyword.
+fn asked(plugins: &[Plugin]) -> impl Iterator<Item = usize> + '_ {
+    plugins.iter().enumerate().filter(|(_, p)| ASK_MARKS.iter().any(|m| has_mark(p, *m))).map(|(i, _)| i)
+}
+
+/// The first word of the text and what follows it. A question mark the text begins with is a word of its own when a
+/// plug-in has it as a keyword.
+fn split_word<'a>(plugins: &[Plugin], text: &'a str) -> (&'a str, &'a str) {
     let text = text.trim_start();
-    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    let mark = text.chars().next().filter(|c| ASK_MARKS.contains(c) && plugins.iter().any(|p| has_mark(p, *c)));
+    let end = mark.map(char::len_utf8).or_else(|| text.find(char::is_whitespace)).unwrap_or(text.len());
     (&text[..end], text[end..].trim_start())
 }
 
 /// Keep the best match per plug-in. Ties keep declaration order within a plug-in
 /// and installation order across plug-ins.
 pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
-    let (word, rest) = split_word(text);
+    let (word, rest) = split_word(plugins, text);
     let Some(first) = Query::parse(&simplify(word)) else { return Vec::new() };
     let whole = (!rest.is_empty()).then(|| Query::parse(&simplify(text.trim()))).flatten();
     let mut matcher = Matcher::new();
@@ -720,8 +735,8 @@ pub fn rows_shown(found: usize, max_lines: usize) -> usize {
 }
 
 /// What the typed text gives the plug-in as its first input when its row is opened: what follows the keyword.
-pub fn rest_of(text: &str) -> String {
-    split_word(text).1.to_string()
+pub fn rest_of(plugins: &[Plugin], text: &str) -> String {
+    split_word(plugins, text).1.to_string()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2205,8 +2220,33 @@ impl Plugins {
     /// open ([`Plugins::is_open`]).
     pub fn open_row(&mut self, row: usize, text: &str) -> Option<String> {
         let m = self.matches(text).into_iter().nth(row)?;
-        let input = if m.pass_rest { rest_of(text) } else { String::new() };
+        let input = if m.pass_rest { rest_of(self.runtime.plugins(), text) } else { String::new() };
         self.open_index(m.index, &input).then_some(input)
+    }
+
+    /// The plug-in Ctrl+Enter gives the typed text while no panel is open, less those withheld.
+    pub fn asked(&self) -> Option<&Plugin> {
+        let plugins = self.runtime.plugins();
+        self.asked_index().and_then(|i| plugins.get(i))
+    }
+
+    fn asked_index(&self) -> Option<usize> {
+        if self.open.is_some() {
+            return None;
+        }
+        let plugins = self.runtime.plugins();
+        asked(plugins).find(|i| !self.is_withheld(&plugins[*i].id))
+    }
+
+    /// Opens [`Plugins::asked`] with the whole text, less the question mark that would have summoned it, and returns
+    /// what the plug-in was given, as [`Plugins::open_row`] does.
+    pub fn ask(&mut self, text: &str) -> Option<String> {
+        let index = self.asked_index()?;
+        let text = text.trim();
+        let plugins = self.runtime.plugins();
+        let marked = text.chars().next().is_some_and(|c| ASK_MARKS.contains(&c) && has_mark(&plugins[index], c));
+        let input = if marked { rest_of(plugins, text) } else { text.to_string() };
+        self.open_index(index, &input).then_some(input)
     }
 
     fn open_index(&mut self, index: usize, rest: &str) -> bool {
@@ -3137,8 +3177,8 @@ mod panel_tests {
             [Match { index: 0, on: MatchOn::Keyword, pass_rest: true, keyword: "img".into(), exact: true, marks: vec![0, 1, 2] }],
             "the exact keyword is preferred"
         );
-        assert_eq!(rest_of("img  a.png b.png"), "a.png b.png");
-        assert_eq!(rest_of("img"), "");
+        assert_eq!(rest_of(&plugins, "img  a.png b.png"), "a.png b.png");
+        assert_eq!(rest_of(&plugins, "img"), "");
         let found = matches(&plugins, "换");
         assert_eq!(found, [Match { index: 1, on: MatchOn::Keyword, pass_rest: true, keyword: "换算".into(), exact: false, marks: vec![0] }]);
         assert_eq!(
@@ -3147,6 +3187,24 @@ mod panel_tests {
         );
         assert_eq!(matches(&plugins, "tinyimgx"), [], "longer than the keyword");
         assert_eq!(matches(&plugins, "c").len(), 1);
+    }
+
+    #[test]
+    fn a_question_mark_that_is_a_keyword_needs_no_space_after_it() {
+        let without = [plugin("img", &["img"])];
+        assert_eq!(matches(&without, "?img"), [], "no plug-in has it: a word like any other");
+        assert_eq!(rest_of(&without, "?a b"), "b");
+        assert_eq!(asked(&without).next(), None);
+
+        let plugins = [plugin("img", &["img"]), plugin("ask", &["ask", "?", "\u{FF1F}"]), plugin("late", &["?"])];
+        for text in ["?天空 为什么蓝", "? 天空 为什么蓝", "  ？天空 为什么蓝", "？　天空 为什么蓝"] {
+            let found = matches(&plugins, text);
+            assert_eq!((found[0].index, found[0].exact, found[0].pass_rest), (1, true, true), "{text}");
+            assert_eq!(rest_of(&plugins, text), "天空 为什么蓝", "{text}");
+        }
+        assert_eq!(rest_of(&plugins, "?"), "");
+        assert_eq!(matches(&plugins, "img?a"), [], "only at the beginning");
+        assert_eq!(asked(&plugins).next(), Some(1), "the first that has one");
     }
 
     #[test]
@@ -3209,6 +3267,27 @@ mod panel_tests {
         h.p.entered();
         h.p.settle();
         assert_eq!(h.seen.lock().unwrap().last(), Some(&Got::Close));
+    }
+
+    #[test]
+    fn ctrl_enter_gives_the_whole_text_to_the_plugin_with_a_question_mark() {
+        let entered = |text: &str| Got::Event(pui::Event::Entered { text: text.into() });
+        // The first word of the third is another plug-in's keyword.
+        for (text, given) in [("rust 是什么", "rust 是什么"), (" ?天空 为什么蓝 ", "天空 为什么蓝"), ("音量 为什么没声音", "音量 为什么没声音"), ("什么是 ?", "什么是 ?")] {
+            let ask = plugin("ask", &["ask", "?"]);
+            let mut h = scripted_among(vec![ask, plugin("volume", &["音量"])], Box::new(|_, _| Ok(vec![])));
+            assert_eq!(h.p.asked().map(|p| p.id.as_str()), Some("ask"));
+            assert_eq!(h.p.ask(text).as_deref(), Some(given));
+            assert_eq!(h.p.open_plugin().map(|p| p.id.as_str()), Some("ask"));
+            h.p.settle();
+            assert_eq!(*h.seen.lock().unwrap(), [Got::Open, Got::Input(given.into()), entered(given)]);
+            assert!(h.p.asked().is_none(), "its panel is open");
+            assert_eq!(h.p.ask("again"), None);
+        }
+        let mut none = scripted_among(vec![plugin("volume", &["音量"])], Box::new(|_, _| Ok(vec![])));
+        assert!(none.p.asked().is_none());
+        assert_eq!(none.p.ask("rust"), None);
+        assert!(!none.p.is_open());
     }
 
     #[test]

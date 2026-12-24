@@ -579,8 +579,13 @@ pub(super) fn withdraw_plugin(id: &str) -> bool {
 /// Opens the plug-in of row `row` for the typed text: the box then holds what followed the keyword, for the plug-in. One
 /// without a panel has the foreground for a window of its own instead, as an entry that is started has.
 fn open_plugin_row(row: usize) {
+    open_plugin(|p, text| p.open_row(row, text));
+}
+
+/// Opens a plug-in with the typed text as `open` does, which returns what the plug-in was given.
+fn open_plugin(open: impl FnOnce(&mut plugins::Plugins, &str) -> Option<String>) {
     let text = with(|a| a.session.text().to_string()).unwrap_or_default();
-    if let Some(rest) = with(|a| a.plugins.open_row(row, &text)).flatten() {
+    if let Some(rest) = with(|a| open(&mut a.plugins, &text)).flatten() {
         if !with(|a| a.plugins.is_open()).unwrap_or(true) {
             return dispatch(Event::ToolOpened { hand_back: false });
         }
@@ -644,6 +649,17 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
     if confirm {
         return false;
     }
+    // Ctrl+Enter is Enter where it asks no plug-in: in a panel, on a blank box, or when none has a question mark as keyword.
+    let key = match key {
+        ui::Key::Ask if with(|a| a.ask_offered().is_some()).unwrap_or(false) => {
+            if !held {
+                open_plugin(plugins::Plugins::ask);
+            }
+            return true;
+        }
+        ui::Key::Ask => ui::Key::Enter,
+        key => key,
+    };
     if open {
         match key {
             ui::Key::Escape | ui::Key::Backspace => {
@@ -656,7 +672,7 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
                     with(|a| a.plugins.entered());
                 }
             }
-            ui::Key::Up | ui::Key::Down => {}
+            ui::Key::Up | ui::Key::Down | ui::Key::Ask => {}
         }
         return true;
     }
@@ -690,7 +706,7 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
             }
             None => false,
         },
-        ui::Key::Escape | ui::Key::Backspace => false,
+        ui::Key::Escape | ui::Key::Backspace | ui::Key::Ask => false,
     }
 }
 
@@ -731,7 +747,7 @@ fn on_event(event: InputEvent, at: u32) {
                 ui::Key::Up => Event::KeyMade { key: Key::Up, composing, held, made: at },
                 ui::Key::Down => Event::KeyMade { key: Key::Down, composing, held, made: at },
                 // A repeat of a key held down is never a fresh press; `at` is when the key was made (03's REQ-311).
-                ui::Key::Enter => Event::KeyMade { key: Key::Enter, composing, held, made: at },
+                ui::Key::Enter | ui::Key::Ask => Event::KeyMade { key: Key::Enter, composing, held, made: at },
                 ui::Key::Escape => Event::KeyMade { key: Key::Escape, composing, held, made: at },
                 // 03's REQ-330: the window sends it only as a fresh press on an empty box with something attached.
                 ui::Key::Backspace => Event::KeyMade { key: Key::Backspace, composing: false, held: false, made: at },
