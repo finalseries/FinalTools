@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use ft_plugin_core::ui::{self, Spot};
-use gpui::{canvas, div, hsla, point, prelude::*, px, quad, size, AnyElement, BorderStyle, Bounds, Context, CursorStyle, DevicePixels, DispatchPhase, HitboxBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, Size, Window};
+use gpui::{canvas, div, hsla, point, prelude::*, px, quad, size, AnyElement, BorderStyle, Bounds, Context, CursorStyle, DevicePixels, DispatchPhase, HitboxBehavior, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point, Size, Window};
 
 use super::{tile_of, Look, Panel, PanelEvent};
 use crate::glass;
@@ -14,6 +14,8 @@ use crate::input_window::{InputEvent, InputHost, InputWindow};
 /// How much grey lies over the spot under the pointer. Grey, since a picture's colours need not be the theme's: it is seen
 /// on a dark picture and on a light one.
 const TINT: f32 = 0.14;
+/// The frame's line.
+const FRAME: Pixels = px(2.0);
 
 /// A spot as it is drawn.
 struct Place {
@@ -38,9 +40,28 @@ impl Place {
         if self.round { x.hypot(y) <= 1.0 } else { x.abs() <= 1.0 && y.abs() <= 1.0 }
     }
 
-    fn radius(&self) -> Pixels {
-        let round = self.bounds.size.width.min(self.bounds.size.height) / 2.0;
-        if self.round { round } else { round.min(px(glass::ROW_RADIUS)) }
+    /// The tint and the frame, over what [`Place::holds`] says is the spot.
+    fn paint(&self, tint: Hsla, frame: Hsla, window: &mut Window) {
+        if !self.round {
+            let radius = (self.bounds.size.width.min(self.bounds.size.height) / 2.0).min(px(glass::ROW_RADIUS));
+            window.paint_quad(quad(self.bounds, radius, tint, FRAME, frame, BorderStyle::Solid));
+            return;
+        }
+        for (mut path, inside, colour) in [(PathBuilder::fill(), px(0.0), tint), (PathBuilder::stroke(FRAME), FRAME / 2.0, frame)] {
+            let bounds = self.bounds.inset(inside);
+            let (middle, half) = (bounds.center(), point(bounds.size.width / 2.0, bounds.size.height / 2.0));
+            if colour.a == 0.0 || half.x <= px(0.0) || half.y <= px(0.0) {
+                continue;
+            }
+            let (left, right) = (point(bounds.left(), middle.y), point(bounds.right(), middle.y));
+            path.move_to(left);
+            path.arc_to(half, px(0.0), false, true, right);
+            path.arc_to(half, px(0.0), false, true, left);
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, colour);
+            }
+        }
     }
 }
 
@@ -50,20 +71,25 @@ fn at(places: &[Place], position: Point<Pixels>) -> Option<&Place> {
 }
 
 impl Panel {
-    /// The spots of picture `id`, over all the room it has. `pixels` is the picture's own size, none while it is not there.
+    /// The spots of picture `id`, over all the room it has. `pixels` is the picture's own size, none while it is not there: then
+    /// nobody knows where its spots are, and there are none to press.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn spots(&self, id: &str, spots: &[Spot], pixels: Option<Size<DevicePixels>>, host: &Rc<dyn InputHost>, look: &Look, window: &Window, cx: &mut Context<InputWindow>) -> Vec<AnyElement> {
         // The focus is an element's. These have no size, so that no press goes to them.
         let handles = spots.iter().filter_map(|s| self.handles.get(&tile_of(id, &s.id)));
         let mut all: Vec<AnyElement> = handles.clone().map(|h| div().absolute().size_0().track_focus(h).into_any_element()).collect();
         let focused = window.last_input_was_keyboard().then(|| spots.iter().map(|s| tile_of(id, &s.id)).find(|key| self.handles.get(key).is_some_and(|h| h.is_focused(window)))).flatten();
-        let (id, spots, drawn) = (id.to_string(), spots.to_vec(), self.drawn.clone());
+        let (id, owner, spots, drawn) = (id.to_string(), id.to_string(), spots.to_vec(), self.drawn.clone());
         let (view, host, accent) = (cx.entity(), host.clone(), look.accent);
         let over = canvas(
             move |room, window, _| {
-                let picture = pixels.map_or(room, |pixels| ObjectFit::ScaleDown.get_bounds(room, pixels));
-                let places: Rc<[Place]> = spots.iter().map(|s| Place::on(&id, s, picture)).collect();
-                drawn.borrow_mut().extend(places.iter().map(|p| (p.key.clone(), p.bounds)));
+                let picture = pixels.map(|pixels| ObjectFit::ScaleDown.get_bounds(room, pixels));
+                let places: Rc<[Place]> = picture.iter().flat_map(|picture| spots.iter().map(|s| Place::on(&id, s, *picture))).collect();
+                let mut drawn = drawn.borrow_mut();
+                for spot in &spots {
+                    drawn.remove(&tile_of(&id, &spot.id));
+                }
+                drawn.extend(places.iter().map(|p| (p.key.clone(), p.bounds)));
                 (places, window.insert_hitbox(room, HitboxBehavior::Normal))
             },
             move |_, (places, hitbox), window, _| {
@@ -72,7 +98,7 @@ impl Panel {
                     let (over, framed) = (hovered.as_ref() == Some(&place.key), focused.as_ref() == Some(&place.key));
                     if over || framed {
                         let (clear, tint) = (gpui::transparent_black(), hsla(0.0, 0.0, 0.5, TINT));
-                        window.paint_quad(quad(place.bounds, place.radius(), if over { tint } else { clear }, px(2.0), if framed { accent } else { clear }, BorderStyle::Solid));
+                        place.paint(if over { tint } else { clear }, if framed { accent } else { clear }, window);
                     }
                 }
                 if hovered.is_some() {
@@ -111,8 +137,7 @@ impl Panel {
                     let held = view.update(cx, |this, _| this.panel.pressed.take_if(|key| places.iter().any(|p| p.key == *key)));
                     let place = hitbox.is_hovered(window).then(|| at(&places, e.position)).flatten();
                     if let Some(place) = place.filter(|p| held.as_ref() == Some(&p.key)) {
-                        let of = place.key.strip_suffix(&place.spot).unwrap_or_default().trim_end_matches('/');
-                        host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::SpotClicked { id: of.into(), spot: place.spot.clone() })));
+                        host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::SpotClicked { id: owner.clone(), spot: place.spot.clone() })));
                     }
                 });
             },

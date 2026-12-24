@@ -1404,6 +1404,18 @@ mod tests {
             Tree { root: node("pic", Kind::Picture { picture, caption: String::new(), large: true, spots: ids.iter().enumerate().map(spot).collect() }) }
         };
         let host = PanelHost::open(tree(&["go", "past"]));
+        {
+            // Nowhere, until the picture is there.
+            let (_shared, view, window) = panel_window(cx, host.clone());
+            host.told();
+            assert_eq!(view.read_with(cx, |v, _| v.panel.drawn("pic/go")), None);
+            let room = view.read_with(cx, |v, _| v.panel.drawn("pic")).unwrap();
+            gpui::VisualTestContext::from_window(window, cx).simulate_click(room.center() - point(px(20.0), px(0.0)), Modifiers::none());
+            cx.simulate_keystrokes(window, "tab");
+            assert_eq!(focused_control(cx, &view, window).as_deref(), Some("pic/go"));
+            cx.simulate_keystrokes(window, "enter");
+            assert_eq!(host.told(), []);
+        }
         // Twice as large as there is room for: 300 by 300 in the middle.
         host.pictures.borrow_mut().push((picture, Picture::from_premultiplied_bgra(600, 600, &[0; 600 * 600 * 4]).expect("a picture")));
         let (_shared, view, window) = panel_window(cx, host.clone());
@@ -1428,6 +1440,7 @@ mod tests {
             assert_eq!(told(go.center()), [clicked("go")]);
             assert_eq!(told(point(go.left() + inside, go.center().y)), [clicked("go")], "its edge");
             assert_eq!(told(point(go.left() + inside, go.top() + inside)), [], "the corner of a round one");
+            assert_eq!(told(go.origin + point(px(20.0), px(40.0))), [], "beside an ellipse, which a rounded box would hold");
             assert_eq!(told(point(past.right() - inside, past.top() + inside)), [clicked("past")], "the corner of one that is not");
             assert_eq!(told(point(room.left() + inside, room.center().y)), [], "beside the picture");
             cx.simulate_mouse_down(go.center(), MouseButton::Left, Modifiers::none());

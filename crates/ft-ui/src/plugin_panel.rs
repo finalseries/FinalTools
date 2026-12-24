@@ -968,8 +968,9 @@ impl Panel {
                     host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Submitted { id, value })));
                 } else if matches!(tree.find(&id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. })) {
                     host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Clicked { id })));
-                } else if let Some((id, spot)) = id.split_once('/').filter(|(id, spot)| tree.has_spot(id, spot)) {
-                    host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::SpotClicked { id: id.into(), spot: spot.into() })));
+                } else if let Some((of, spot)) = id.split_once('/').filter(|(of, spot)| tree.has_spot(of, spot) && self.drawn.borrow().contains_key(&id)) {
+                    // One that is drawn: without its picture a spot is nowhere.
+                    host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::SpotClicked { id: of.into(), spot: spot.into() })));
                 }
             }
             _ => return (Took::No, false),

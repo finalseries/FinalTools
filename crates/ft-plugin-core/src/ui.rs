@@ -677,8 +677,8 @@ impl Node {
             Kind::Picture { caption, spots, .. } => {
                 text(caption, MAX_TEXT)?;
                 unique(spots.iter().map(|s| s.id.as_str()))?;
-                // What is not a number is in no range. A little over the end is the last digit of a sum.
-                let fits = |from: f32, long: f32| (0.0..=1.0).contains(&from) && long > 0.0 && from + long <= 1.001;
+                // What is not a number is in no range.
+                let fits = |from: f32, long: f32| from >= 0.0 && long > 0.0 && from + long <= 1.0;
                 if spots.len() > MAX_SPOTS || !spots.iter().all(|s| fits(s.x, s.width) && fits(s.y, s.height)) {
                     return Err(Fault::Spots(self.id.clone()));
                 }
@@ -905,8 +905,13 @@ mod tests {
         assert_eq!(t.check(), Ok(()));
         assert_eq!([t.has_spot("p", "past"), t.has_spot("p", "x"), t.has_spot("q", "go")], [true, false, false]);
         assert_eq!(serde_json::from_str::<Tree>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
-        for (x, y, width, height) in [(-0.1, 0.0, 0.5, 0.5), (0.0, 1.1, 0.5, 0.5), (0.6, 0.0, 0.5, 0.5), (0.0, 0.6, 0.5, 0.5), (0.0, 0.0, 0.0, 0.5), (0.0, 0.0, 0.5, -0.5), (f32::NAN, 0.0, 0.5, 0.5), (0.0, 0.0, 0.5, f32::NAN), (0.0, 0.0, f32::INFINITY, 0.5)] {
+        for (x, y, width, height) in [(-0.1, 0.0, 0.5, 0.5), (0.0, 1.1, 0.5, 0.5), (0.6, 0.0, 0.5, 0.5), (0.0, 0.6, 0.5, 0.5), (0.0, 0.0, 0.0, 0.5), (0.0, 0.0, 0.5, -0.5), (f32::NAN, 0.0, 0.5, 0.5), (0.0, 0.0, 0.5, f32::NAN), (0.0, 0.0, f32::INFINITY, 0.5), (1.0, 0.0, 0.0005, 1.0), (0.0, 0.5, 1.0, 0.5005)] {
             assert_eq!(picture(vec![spot("a", x, y, width, height)]).check(), Err(Fault::Spots("p".into())), "{x} {y} {width} {height}");
+        }
+        // Two parts that make a whole do so as they are written, whatever is lost of each.
+        for i in 1..1000 {
+            let at = i as f32 / 1000.0;
+            assert_eq!(picture(vec![spot("a", at, 0.0, (1000 - i) as f32 / 1000.0, 1.0)]).check(), Ok(()), "{at}");
         }
         assert_eq!(picture((0..=MAX_SPOTS).map(|i| spot(&i.to_string(), 0.0, 0.0, 1.0, 1.0)).collect()).check(), Err(Fault::Spots("p".into())));
         assert_eq!(picture(vec![spot("a", 0.0, 0.0, 1.0, 1.0), spot("a", 0.0, 0.0, 1.0, 1.0)]).check(), Err(Fault::Duplicate("a".into())));
