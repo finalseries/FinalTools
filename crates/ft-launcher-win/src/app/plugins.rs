@@ -3288,6 +3288,8 @@ mod panel_tests {
         h.p.close();
         h.p.entered();
         h.p.settle();
+        // Nothing comes back from a close to wait for: once its thread has ended, all the plug-in was told is there.
+        threads_end(&h.p, Duration::from_secs(5));
         assert_eq!(h.seen.lock().unwrap().last(), Some(&Got::Close));
     }
 
