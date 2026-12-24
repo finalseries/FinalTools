@@ -1,7 +1,7 @@
 //! One long picture from frames of a region whose content the user scrolls
 //! up. Every frame is compared with the last one that was added. Where that
 //! leaves any doubt nothing is added, and the user can scroll back.
-use std::{cell::OnceCell, collections::HashMap};
+use std::{cell::OnceCell, collections::HashMap, ops::RangeInclusive};
 
 /// Columns are compared in groups, so that a scroll bar, a side bar or a
 /// moving picture cannot hide that the rest was scrolled.
@@ -273,23 +273,40 @@ impl<'a> Pair<'a> {
 
     /// What is not blank mostly stayed: a caret, a hover or a video, not a
     /// scroll that went too far. A side bar can not speak for the page beside
-    /// it, nor can the bars above and below.
+    /// it, nor can the bars above and below, also if a row in them is new.
     fn mostly_fixed(&self) -> Result<bool, Error> {
         let height = self.old.len();
         let pinned = self.pinned()?;
         let stayed = |y: usize, s: usize| pinned[y][s];
         let changed = |y: usize, s: usize| self.old[y][s] != self.new[y][s];
-        let mut rows = (0..height).filter(|&y| (0..STRIPS).any(|s| changed(y, s)));
-        let Some(first) = rows.next() else {
-            return Ok(true);
-        };
-        let part = first..=rows.next_back().unwrap_or(first);
-        let count = |s: usize| {
+        let count = |part: &RangeInclusive<usize>, s: usize| {
             let fixed = part.clone().filter(|&y| stayed(y, s)).count();
             (fixed, part.clone().filter(|&y| changed(y, s)).count())
         };
-        let count: [_; STRIPS] = std::array::from_fn(count);
-        let side = |s: usize| count[s].0 > 0 && count[s].0 >= count[s].1;
+        let all = 0..=height - 1;
+        let mut rows = all.clone().filter(|&y| (0..STRIPS).any(|s| changed(y, s)));
+        let Some(first) = rows.next() else {
+            return Ok(true);
+        };
+        let mut part = first..=rows.next_back().unwrap_or(first);
+        // Between two rows that stayed there can be a page, if that is more
+        // than all that stayed.
+        let page: [_; STRIPS] = std::array::from_fn(|s| {
+            let (page, high) = self.widest(|y| stayed(y, s), |y| changed(y, s))?;
+            (high > count(&all, s).0).then_some(page)
+        });
+        let go: [bool; STRIPS] = std::array::from_fn(|s| {
+            let (fixed, changed) = count(&part, s);
+            changed > fixed || page[s].is_some()
+        });
+        let ends = page.iter().flatten();
+        if let (Some(first), Some(last)) = (
+            ends.clone().map(|p| *p.start()).min(),
+            ends.map(|p| *p.end()).max(),
+        ) {
+            part = first..=last;
+        }
+        let side = |s: usize| !go[s] && count(&part, s).0 > 0;
         // What is blank next to the part can be more of the page.
         let bar = |y: usize| (0..STRIPS).any(|s| !side(s) && stayed(y, s));
         let above = (0..*part.start()).rev().take_while(|&y| !bar(y)).count();
@@ -299,9 +316,33 @@ impl<'a> Pair<'a> {
             return Ok(true);
         }
         let stay = (0..STRIPS).filter(|&s| side(s)).count();
-        let go = count.iter().filter(|(fixed, changed)| changed > fixed);
         // As many as a scroll needs go along here, so it can be one.
-        Ok(stay >= 2 * go.count())
+        Ok(stay >= 2 * go.iter().filter(|g| **g).count())
+    }
+
+    /// Of the parts without a row that `stayed`, the highest with one that
+    /// `changed`: from the first to the last of these, and how high it is.
+    fn widest(
+        &self,
+        stayed: impl Fn(usize) -> bool,
+        changed: impl Fn(usize) -> bool,
+    ) -> Option<(RangeInclusive<usize>, usize)> {
+        let height = self.old.len();
+        let (mut from, mut widest) = (0, None::<(RangeInclusive<usize>, usize)>);
+        for y in 0..=height {
+            if y < height && !stayed(y) {
+                continue;
+            }
+            let mut rows = (from..y).filter(|&y| changed(y));
+            if let Some(first) = rows.next() {
+                let last = rows.next_back().unwrap_or(first);
+                if widest.as_ref().is_none_or(|w| y - from > w.1) {
+                    widest = Some((first..=last, y - from));
+                }
+            }
+            from = y + 1;
+        }
+        widest
     }
 
     fn compare(&self) -> Result<Match, Error> {
@@ -333,22 +374,22 @@ impl<'a> Pair<'a> {
         })
     }
 
-    /// The one that most goes along with, of the distances with nearly as many
-    /// votes as the first. None if the same strips fit two of them.
+    /// The one that most goes along with, of the distances with the most votes.
+    /// None if the same strips fit two of them.
     fn best<'v>(
         &self,
         votes: impl Iterator<Item = &'v (isize, usize)>,
     ) -> Result<Option<(isize, Shift)>, Error> {
         let back = Pair::new(self.new, self.old);
-        let mut votes = votes.peekable();
-        let most = votes.peek().map_or(0, |v| v.1);
         let mut best: Option<(isize, Shift)> = None;
         let mut doubt = false;
-        let votes = votes.take_while(|v| v.1 >= PROOF && v.1 * 2 > most);
-        for (n, &(up, _)) in votes.enumerate() {
-            // This many are none, and would take long to look at.
-            if n == 8 {
-                return Ok(None);
+        let mut most = 0;
+        for (i, &(up, n)) in votes.take_while(|v| v.1 >= PROOF).enumerate() {
+            most = most.max(n);
+            // Each takes long to look at. This many alike are none.
+            if i == 8 {
+                doubt |= n * 2 > most;
+                break;
             }
             let pair = if up > 0 { self } else { &back };
             let Some(shift) = pair.verify(up.unsigned_abs())? else {

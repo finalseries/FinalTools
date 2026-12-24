@@ -452,6 +452,37 @@ fn a_wide_side_bar_that_is_faster_is_not_the_page() {
     assert!(part(&finish(stitcher).2) == part(&page));
 }
 
+/// The side bar has text on every row, the page only on every third.
+#[test]
+fn a_page_with_little_on_it_is_not_outvoted() {
+    let view = |top: usize| {
+        drawn(240, |strip, y| match (strip, y + top) {
+            (0..5, _) => Some(5_000 + y + 2 * top),
+            (_, p) => p.is_multiple_of(3).then_some(p),
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    for by in [3, 20, 7] {
+        let top = stitcher.height() - 240 + by;
+        assert_eq!(stitcher.feed(&view(top)), Ok(Step::Added(by)));
+    }
+}
+
+/// A clock above, a counter below, and the page in between is another one.
+#[test]
+fn bars_with_something_new_in_them_do_not_hide_a_lost_page() {
+    let view = |top: usize| {
+        drawn(240, |_, y| match y {
+            0 | 239 => Some(5_000 + y + top),
+            1..40 | 200..239 => Some(9_000 + y),
+            _ => (y + top).is_multiple_of(4).then_some(y + top),
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    assert_eq!(stitcher.feed(&view(20)), Ok(Step::Added(20)));
+    assert_eq!(stitcher.feed(&view(400)), Ok(Step::Lost));
+}
+
 /// It is only in one strip that the rows show how far the page went back.
 #[test]
 fn a_short_part_that_repeats_does_not_outvote_the_page() {
