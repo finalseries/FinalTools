@@ -1,5 +1,6 @@
 //! Windows adapters for the launcher.
 
+mod account;
 pub mod app;
 mod backup_dialogs;
 /// Compile-time base64, for the committed brand assets.
@@ -22,6 +23,7 @@ pub mod logo;
 pub mod paste_slot;
 pub mod picker;
 pub mod monitors;
+mod sealed;
 pub mod snip;
 pub mod sources;
 pub mod startup;

@@ -17,6 +17,7 @@ pub const ID_SUMMON_DEFAULT: Id = 163;
 pub const ID_TAKE_BACK: Id = 164;
 pub const ID_HISTORY: Id = 166;
 pub const ID_HISTORY_DEFAULT: Id = 167;
+pub const ID_COMMANDS: Id = 168;
 
 
 /// What the page shows: each slot's row from the table.
@@ -97,6 +98,8 @@ pub enum HotkeysSaid {
     Arm(Slot),
     Default(Slot),
     TakeBack,
+    /// To the 指令快捷键 page.
+    ToCommands,
     /// PR 8: the command block's list, buttons or 查找指令.
     Command(command_hotkeys::CommandSaid),
 }
@@ -106,6 +109,8 @@ pub mod text {
     pub const HINT: &str = "点击快捷键栏或按 Enter 开始录制，按下组合键后松开即录入；按 Esc 取消。";
     pub const SUMMON: &str = "呼出快捷键";
     pub const HISTORY: &str = "剪贴板历史快捷键";
+    pub const COMMANDS: &str = "给应用、文件和动作绑定的快捷键在管理中心。";
+    pub const TO_COMMANDS: &str = "指令快捷键";
     pub const DEFAULT: &str = "恢复默认";
     pub const TAKE_BACK: &str = "被其他程序占用时抢回呼出快捷键";
     pub const TAKE_BACK_NOTE: &str = "开启后，呼出快捷键被其他程序占用时，FinalTools 会先收到它。只在被占用期间使用系统的键盘钩子，只比对这一个组合，不记录任何按键。前台是以管理员身份运行的程序时可能无效。";
@@ -260,6 +265,7 @@ pub fn said(event: &Event) -> HotkeysSaid {
         Event::Click(command_hotkeys::ID_FIELD) => HotkeysSaid::Arm(command_hotkeys::field_slot()),
         Event::Click(ID_SUMMON_DEFAULT) => HotkeysSaid::Default(Slot::Summon),
         Event::Click(ID_TAKE_BACK) => HotkeysSaid::TakeBack,
+        Event::Click(ID_COMMANDS) => HotkeysSaid::ToCommands,
         Event::Click(ID_HISTORY_DEFAULT) => HotkeysSaid::Default(Slot::History),
         _ => HotkeysSaid::Nothing,
     }
@@ -287,6 +293,12 @@ pub fn items(now: &HotkeysNow, recording: Option<Slot>, said: Option<(Slot, &str
         }
     }
     out.push(Item::Gap);
+    out.push(kit::note(text::COMMANDS));
+    out.push(kit::buttons([kit::button(ID_COMMANDS, text::TO_COMMANDS)]));
+}
+
+/// The 指令快捷键 page: `recording` and `said` as in [`items`].
+pub fn command_items(recording: Option<Slot>, said: Option<(Slot, &str)>, out: &mut Vec<Item>) {
     let slot = command_hotkeys::field_slot();
     command_hotkeys::items(recording == Some(slot), said.filter(|(s, _)| *s == slot).map(|(_, t)| t), out);
 }

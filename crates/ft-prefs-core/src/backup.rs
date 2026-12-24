@@ -703,7 +703,7 @@ pub mod text {
     /// `index` counts from 0, `target` is its command's name.
     pub fn restore_clash(index: usize, hotkey: &str, target: &str, of_history: bool) -> String {
         let other = if of_history { "剪贴板历史快捷键" } else { "呼出快捷键" };
-        format!("第 {} 个指令快捷键 {hotkey}（{}）与恢复默认后的{other}相同，现在不可用；请在设置的「快捷键」页更换。", index + 1, short(target))
+        format!("第 {} 个指令快捷键 {hotkey}（{}）与恢复默认后的{other}相同，现在不可用；请在管理中心的「指令快捷键」页更换。", index + 1, short(target))
     }
 
     /// J5b: the startup entry an import or a restore asked for was not applied, and nothing tries it again; the rest
@@ -1144,11 +1144,11 @@ mod tests {
         assert_eq!(r.prefs.command_hotkeys.iter().count(), 4, "none is dropped");
         assert_eq!(
             text::restore_clash(1, "Alt+Space", "睡眠", false),
-            "第 2 个指令快捷键 Alt+Space（睡眠）与恢复默认后的呼出快捷键相同，现在不可用；请在设置的「快捷键」页更换。"
+            "第 2 个指令快捷键 Alt+Space（睡眠）与恢复默认后的呼出快捷键相同，现在不可用；请在管理中心的「指令快捷键」页更换。"
         );
         assert_eq!(
             text::restore_clash(2, "Alt+V", "a", true),
-            "第 3 个指令快捷键 Alt+V（a）与恢复默认后的剪贴板历史快捷键相同，现在不可用；请在设置的「快捷键」页更换。"
+            "第 3 个指令快捷键 Alt+V（a）与恢复默认后的剪贴板历史快捷键相同，现在不可用；请在管理中心的「指令快捷键」页更换。"
         );
     }
 

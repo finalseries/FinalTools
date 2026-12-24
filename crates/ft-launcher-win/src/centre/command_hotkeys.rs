@@ -400,7 +400,6 @@ pub fn field_part(recording: bool) -> String {
 /// The block: the rows with their buttons, the field for the selected row (or the 新增 that waits), the picker and
 /// the status line. `recording`: the field records now; `said`: a refusal said on its line.
 pub fn items(recording: bool, said: Option<&str>, out: &mut Vec<Item>) {
-    out.push(kit::heading(text::TITLE));
     out.push(kit::note(text::NOTE));
     let rows: Vec<kit::Row> = SHOWN.with(|s| {
         s.borrow()
