@@ -11,6 +11,8 @@ pub(super) struct Together {
     /// Still to be fetched, as the list had them when the button was pressed.
     left: VecDeque<Entry>,
     now: Option<Entry>,
+    /// 允许连接插件商店 was turned off: none after the one under way.
+    stopped: bool,
     /// How many there were.
     of: usize,
     done: Vec<(String, Version)>,
@@ -26,9 +28,9 @@ impl Together {
         self.now.as_ref().filter(|e| e.id == id).map(|_| (self.of - self.left.len(), self.of))
     }
 
-    /// 允许连接插件商店 was turned off: none after the one under way.
+    /// 允许连接插件商店 was turned off.
     pub(super) fn stop(&mut self) {
-        self.left.clear();
+        self.stopped = true;
     }
 }
 
@@ -59,6 +61,10 @@ pub(super) fn start() {
 
 /// Once no step is under way: the next of them, or what came of them all.
 pub(super) fn go_on() {
+    if with_live(|l| l.job.is_none() && l.together.of > 0).unwrap_or(false) {
+        // Also after a package that never came, which leaves the folders unread.
+        rescan();
+    }
     while let Some((id, version)) = with_live(next).flatten() {
         start_install(&id, version);
     }
@@ -77,12 +83,16 @@ fn next(l: &mut Live) -> Option<(String, Version)> {
         }
     }
     while let Some(e) = l.together.left.pop_front() {
-        // Not one whose folder went or changed meanwhile.
-        if updates(l).contains(&&e) {
+        let why = if l.together.stopped {
+            text::DOWNLOAD_STOPPED
+        } else if !updates(l).contains(&&e) {
+            text::CHANGED_MEANWHILE
+        } else {
             let step = (e.id.clone(), e.version);
             l.together.now = Some(e);
             return Some(step);
-        }
+        };
+        l.together.failed.push((e.name, why.into()));
     }
     let all = std::mem::take(&mut l.together);
     l.outcome = Some(LastStep { plugin: None, ok: all.failed.is_empty(), text: text::updated_all(&all.done, &all.failed, &all.apart) });
@@ -154,15 +164,31 @@ mod tests {
     #[test]
     fn the_store_turned_off_stops_the_rest() {
         let (data, asked) = two("together-off");
+        with_live(|l| l.index.as_mut().unwrap().0.plugins.iter_mut().find(|e| e.id == "before").unwrap().name = "Before".into());
         act(PluginsAct::UpdateAll);
         let set = |allowed| switches_apply(settings::general::StoreSwitches { allowed, auto_update: true }).unwrap();
         set(false);
         // On again before the step has ended: they stay stopped.
         set(true);
+        assert_eq!(current().unwrap().busy, Some(text::downloading_of("Before", 1, 2)), "still the first of two");
         wait_and_drain();
         assert_eq!((version_of("echo").as_str(), at_work()), ("0.1.0", false));
         assert!(asked().len() <= 1);
-        assert_eq!(line(), text::updated_all(&[], &[("Echo".into(), text::DOWNLOAD_STOPPED.into())], &[]));
+        assert_eq!(line(), text::updated_all(&[], &[("Before".into(), text::DOWNLOAD_STOPPED.into()), ("Echo".into(), text::DOWNLOAD_STOPPED.into())], &[]));
+        assert!(!current().unwrap().outcome.unwrap().ok);
+        over(&data);
+    }
+
+    #[test]
+    fn one_whose_folder_goes_meanwhile_is_not_brought_back_and_is_said() {
+        let (data, asked) = two("together-gone");
+        act(PluginsAct::UpdateAll);
+        std::fs::remove_dir_all(data.join("plugins").join("echo")).unwrap();
+        wait_and_drain();
+        assert_eq!((at_work(), asked().len()), (false, 1), "nothing fetched for it");
+        assert!(!data.join("plugins").join("echo").exists());
+        let said = current().unwrap().outcome.unwrap();
+        assert!(!said.ok && said.text.ends_with(&text::updated_all(&[], &[("Echo".into(), text::CHANGED_MEANWHILE.into())], &[])), "{}", said.text);
         over(&data);
     }
 

@@ -244,8 +244,9 @@ the page under 刷新失败 and the reason; it is never shown as freshly fetched
 (`auto::update_of`), now and whichever way that switch is, one after another through the same fetch, checks and
 `install_recorded` as 更新. As with 更新, a plug-in in use is ended for it. What the person confirms one by one stays under 有更新:
 a version that starts to run all the time, and a folder put there by hand. One that fails holds up no other. Leaving the pages does
-not stop them; turning 允许连接插件商店 off stops the one under way and all after it. What came of them is said once, at the end:
-what was updated, what was not and why, and what is left to be updated on its own.
+not stop them; turning 允许连接插件商店 off stops the one under way and all after it. The folders are read again before each: one that is gone or
+another by then is left alone. What came of them is said once, at the end:
+what was updated, what was not and why (every one that was stopped or left alone among them), and what is left to be updated on its own.
 
 **自动更新插件** (2026-12-24, the owner's; it replaces "never on a clock"). While it is on, with 允许连接插件商店 on and at least one
 plug-in here that the store installed, the index is fetched when none was in this run, or when the one in hand is six
