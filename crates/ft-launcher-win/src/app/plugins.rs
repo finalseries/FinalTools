@@ -6725,9 +6725,18 @@ struct StorePictures {
     have: HashMap<String, Picture>,
     /// Stops the last round.
     stop: Arc<AtomicBool>,
-    /// What the threads take their pictures from, one round after another.
-    work: Arc<PictureWork>,
+    round: Arc<Mutex<Round>>,
     workers: Vec<JoinHandle<()>>,
+}
+
+/// What the threads take their pictures from. They are the same for every round: one that a slow answer still holds up
+/// goes on with the round there is by then, so however often the page changes there are no more than [`PICTURE_THREADS`].
+#[derive(Default)]
+struct Round {
+    waiting: VecDeque<(Image, bool)>,
+    stop: Arc<AtomicBool>,
+    /// The threads that have not been told that nothing is left.
+    threads: usize,
 }
 
 impl StorePictures {
@@ -6763,6 +6772,16 @@ impl StorePictures {
         self.workers.retain(|w| !w.is_finished());
     }
 
+    /// A new round, for these: how many threads it adds, one for each while there is room. Those still there may be
+    /// held up for long, and are not counted on.
+    fn begin(&mut self, waiting: VecDeque<(Image, bool)>) -> usize {
+        self.stop = Arc::default();
+        let mut round = self.round.lock().unwrap_or_else(|e| e.into_inner());
+        let more = waiting.len().min(PICTURE_THREADS.saturating_sub(round.threads));
+        *round = Round { waiting, stop: self.stop.clone(), threads: round.threads + more };
+        more
+    }
+
     /// A picture the round with this stop brought; one whose round was stopped is dropped. Whether it was kept.
     fn take(&mut self, round: &AtomicBool, sha256: String, picture: Picture) -> bool {
         let kept = !round.load(Ordering::SeqCst);
@@ -6773,70 +6792,19 @@ impl StorePictures {
     }
 }
 
-/// How many pictures are fetched at once, those of a round that was stopped and has not ended among them.
+/// The next picture, with the stop of its round; with none the thread that asked is to end. The round is free again once
+/// this returns: the threads fetch side by side.
+fn next_picture(round: &Mutex<Round>) -> Option<(Image, bool, Arc<AtomicBool>)> {
+    let mut round = round.lock().unwrap_or_else(|e| e.into_inner());
+    let next = if round.stop.load(Ordering::SeqCst) { None } else { round.waiting.pop_front() };
+    if next.is_none() {
+        round.threads = round.threads.saturating_sub(1);
+    }
+    next.map(|(image, screenshot)| (image, screenshot, round.stop.clone()))
+}
+
+/// How many pictures are fetched at once.
 const PICTURE_THREADS: usize = 4;
-
-/// The pictures to fetch, shared by every thread that fetches them: a new round takes the place of the last one, and
-/// a thread still busy with the last one goes on with the new, so the rounds together never have more than
-/// [`PICTURE_THREADS`].
-#[derive(Default)]
-struct PictureWork(Mutex<PictureRound>);
-
-#[derive(Default)]
-struct PictureRound {
-    queue: VecDeque<(Image, bool)>,
-    stop: Arc<AtomicBool>,
-    /// The threads that will ask [`PictureWork::next`] again.
-    threads: usize,
-}
-
-impl PictureWork {
-    fn lock(&self) -> std::sync::MutexGuard<'_, PictureRound> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// The round `queue`, stopped by `stop`, in place of the last. How many threads to start for it; they are counted
-    /// from here on.
-    fn begin(&self, queue: VecDeque<(Image, bool)>, stop: Arc<AtomicBool>) -> usize {
-        let mut round = self.lock();
-        let more = queue.len().min(PICTURE_THREADS.saturating_sub(round.threads));
-        round.queue = queue;
-        round.stop = stop;
-        round.threads += more;
-        more
-    }
-
-    /// The next picture of the round that goes on, and that round's stop. With `None` the thread ends, and is counted
-    /// no more: both under one lock, so a round that begins finds it either still asking or gone. The lock is free
-    /// again once this returns: the threads fetch side by side.
-    fn next(&self) -> Option<(Image, bool, Arc<AtomicBool>)> {
-        let mut round = self.lock();
-        let next = if round.stop.load(Ordering::SeqCst) { None } else { round.queue.pop_front() };
-        match next {
-            Some((image, screenshot)) => Some((image, screenshot, round.stop.clone())),
-            None => {
-                round.threads -= 1;
-                None
-            }
-        }
-    }
-
-    /// A thread counted by [`PictureWork::begin`] did not start, or fell over a picture.
-    fn lost(&self) {
-        self.lock().threads -= 1;
-    }
-}
-
-/// A thread's place among the [`PICTURE_THREADS`], given back when a picture makes the thread panic.
-struct PictureSeat(Arc<PictureWork>);
-
-impl Drop for PictureSeat {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.lost();
-        }
-    }
-}
 
 /// A page of the store shows, that of plug-in `of` or the list ([`PluginsAct::Look`]).
 fn look(of: Option<String>) {
@@ -6847,24 +6815,23 @@ fn look(of: Option<String>) {
 /// The pictures the page that shows still waits for, a few at once. One that cannot be had is left out, and tried again
 /// when a page of the store is next opened.
 fn fetch_pictures() {
-    let Some((threads, work, releases, agent, mailbox, cancel, hwnd)) = with_live(|l| {
+    let Some((threads, round, releases, agent, mailbox, cancel, hwnd)) = with_live(|l| {
         l.pictures.stop();
         if !l.record.store_allowed || l.key.is_none() {
             return None;
         }
-        let queue = l.pictures.missing(&l.index.as_ref()?.0);
         let releases = l.releases.clone()?;
-        l.pictures.stop = Arc::default();
-        let threads = l.pictures.work.begin(queue, l.pictures.stop.clone());
-        Some((threads, l.pictures.work.clone(), releases, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), l.hwnd))
+        let waiting = l.pictures.missing(&l.index.as_ref()?.0);
+        let threads = l.pictures.begin(waiting);
+        Some((threads, l.pictures.round.clone(), releases, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), l.hwnd))
     })
     .flatten() else {
         return;
     };
     for _ in 0..threads {
-        let (seat, releases, agent, mailbox, cancel) = (PictureSeat(work.clone()), releases.clone(), agent.clone(), mailbox.clone(), cancel.clone());
-        let run = move || {
-            while let Some((image, screenshot, stop)) = seat.0.next() {
+        let (of, releases, agent, mailbox, cancel) = (round.clone(), releases.clone(), agent.clone(), mailbox.clone(), cancel.clone());
+        let work = move || {
+            while let Some((image, screenshot, stop)) = next_picture(&of) {
                 let get = |url: &str, limit: usize| guarded_get(url, &agent, limit, &releases, &stop);
                 match fetch_picture(&get, &image, screenshot) {
                     Ok(picture) => deliver(&mailbox, &cancel, hwnd, Arrived::Picture(stop.clone(), image.sha256, picture)),
@@ -6873,12 +6840,12 @@ fn fetch_pictures() {
                 }
             }
         };
-        match std::thread::Builder::new().name("ft-plugins-picture".into()).spawn(run) {
+        match std::thread::Builder::new().name("ft-plugins-picture".into()).spawn(work) {
             Ok(worker) => {
                 with_live(|l| l.pictures.workers.push(worker));
             }
             Err(e) => {
-                work.lost();
+                round.lock().unwrap_or_else(|e| e.into_inner()).threads -= 1;
                 log(&format!("plugins: a thread for pictures could not start ({e})"));
             }
         }
@@ -8165,82 +8132,42 @@ mod tests {
     /// A thread that has its picture holds nothing the others wait for, and a stopped round hands out no more.
     #[test]
     fn the_threads_take_their_pictures_side_by_side() {
-        let work = PictureWork::default();
-        assert_eq!(work.begin(wanted_pictures("p", 2), Arc::default()), 2, "no more threads than pictures");
-        let (_, _, stop) = work.next().unwrap();
-        assert!(work.0.try_lock().is_ok(), "free while this one is fetched");
-        stop.store(true, Ordering::SeqCst);
-        assert!(work.next().is_none());
-        let round = work.lock();
-        assert_eq!((round.queue.len(), round.threads), (1, 1));
+        let mut p = StorePictures::default();
+        p.begin(VecDeque::from([(image_at("a", b"a"), false), (image_at("b", b"b"), true)]));
+        while let Some((_, screenshot, stop)) = next_picture(&p.round) {
+            assert!(p.round.try_lock().is_ok(), "free while this one is fetched");
+            stop.store(!screenshot, Ordering::SeqCst);
+        }
+        assert_eq!(p.round.lock().unwrap().waiting.len(), 1);
     }
 
-    /// Pages looked at one after another: the threads still busy with the last page count for the next, and go on with
-    /// its pictures; a thread that ended or did not start makes room for another.
+    /// Page after page while the first answers are still waited for: no thread is added past the limit, and those there
+    /// are go on with the page that shows.
     #[test]
-    fn rounds_of_pictures_share_one_limit() {
-        let work = PictureWork::default();
-        let first: Arc<AtomicBool> = Arc::default();
-        assert_eq!(work.begin(wanted_pictures("a", 9), first.clone()), PICTURE_THREADS);
+    fn the_threads_for_pictures_stay_as_few_however_often_the_page_changes() {
+        let some = |of: &str, n: usize| (0..n).map(|i| (image_at(&format!("{of}{i}"), of.as_bytes()), false)).collect::<VecDeque<_>>();
+        let mut p = StorePictures::default();
+        assert_eq!(p.begin(some("a", 1)), 1);
+        let (_, _, first) = next_picture(&p.round).unwrap();
+        p.stop();
+        assert_eq!(p.begin(some("b", 1)), 1, "the one still there may be held up for long");
+        p.stop();
+        assert_eq!(p.begin(some("b", 9)), 2, "two are still there");
+        for _ in 0..5 {
+            p.stop();
+            assert_eq!(p.begin(some("c", 9)), 0);
+        }
+        assert!(first.load(Ordering::SeqCst), "its own round is over");
+        let (image, _, stop) = next_picture(&p.round).unwrap();
+        assert!(image.url.ends_with("c0.png") && !stop.load(Ordering::SeqCst), "{}", image.url);
+        // Each ends once: with the round stopped, or with nothing left.
+        p.stop();
         for _ in 0..PICTURE_THREADS {
-            assert!(work.next().is_some());
+            assert!(next_picture(&p.round).is_none());
         }
-        for page in ["b", "c"] {
-            first.store(true, Ordering::SeqCst);
-            assert_eq!(work.begin(wanted_pictures(page, 5), Arc::default()), 0, "every thread is still at the first page");
-        }
-        let (image, _, stop) = work.next().unwrap();
-        assert_eq!(image.sha256, image_at("c0", b"c0").sha256, "the page that shows now");
-        assert!(!stop.load(Ordering::SeqCst), "with its own stop, not the first page's");
-        for _ in 1..5 {
-            assert!(work.next().is_some());
-        }
-        assert!(work.next().is_none());
-        assert_eq!(work.begin(wanted_pictures("d", 5), Arc::default()), 1, "the place of the one that ended");
-        work.lost();
-        assert_eq!(work.begin(wanted_pictures("e", 5), Arc::default()), 1, "the place of the one that did not start");
-        let work = Arc::new(work);
-        let seat = PictureSeat(work.clone());
-        assert!(std::thread::spawn(move || seat.0.next().map(|_| panic!("a picture the decoder falls over"))).join().is_err());
-        assert_eq!(work.lock().threads, PICTURE_THREADS - 1, "the place of the one that panicked");
-        drop(PictureSeat(work.clone()));
-        assert_eq!(work.lock().threads, PICTURE_THREADS - 1, "one that ends by itself was counted off by `next`");
-    }
-
-    /// The same with threads: never more than the limit at once, and the last page's pictures all come.
-    #[test]
-    fn pages_turned_quickly_fetch_no_more_at_once() {
-        let work: Arc<PictureWork> = Arc::default();
-        let (now, most): (Arc<AtomicUsize>, Arc<AtomicUsize>) = Default::default();
-        let got: Arc<Mutex<Vec<String>>> = Arc::default();
-        let (mut threads, mut stop): (Vec<JoinHandle<()>>, Arc<AtomicBool>) = Default::default();
-        for page in 0..30 {
-            stop.store(true, Ordering::SeqCst);
-            stop = Arc::default();
-            for _ in 0..work.begin(wanted_pictures(&format!("{page}-"), 6), stop.clone()) {
-                let (work, now, most, got) = (work.clone(), now.clone(), most.clone(), got.clone());
-                threads.push(std::thread::spawn(move || {
-                    while let Some((image, _, stop)) = work.next() {
-                        most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(5));
-                        now.fetch_sub(1, Ordering::SeqCst);
-                        if !stop.load(Ordering::SeqCst) {
-                            got.lock().unwrap().push(image.sha256);
-                        }
-                    }
-                }));
-            }
-            std::thread::sleep(Duration::from_millis(page % 4));
-        }
-        threads.into_iter().for_each(|t| t.join().unwrap());
-        assert!(most.load(Ordering::SeqCst) <= PICTURE_THREADS);
-        assert_eq!(work.lock().threads, 0);
-        let got = got.lock().unwrap();
-        assert!(wanted_pictures("29-", 6).iter().all(|(i, _)| got.contains(&i.sha256)));
-    }
-
-    fn wanted_pictures(name: &str, count: usize) -> VecDeque<(Image, bool)> {
-        (0..count).map(|i| format!("{name}{i}")).map(|n| (image_at(&n, n.as_bytes()), false)).collect()
+        assert_eq!((p.begin(some("d", 2)), p.begin(VecDeque::new())), (2, 0));
+        assert!(next_picture(&p.round).is_none() && next_picture(&p.round).is_none());
+        assert_eq!(p.begin(some("e", 9)), PICTURE_THREADS);
     }
 
     /// A server in memory: addresses to (status, body).

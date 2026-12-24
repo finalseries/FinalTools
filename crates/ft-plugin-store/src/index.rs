@@ -295,7 +295,8 @@ fn check_entry(e: &EntryFile, releases: &str, seen: &[Entry]) -> Result<Entry, E
         panel: p.panel,
         background: p.background,
         icon: e.icon.clone(),
-        page: Page::deserialize(&e.page).ok().filter(|p| p.check(&|url| is_asset(releases, url)).is_ok()),
+        // A list would be read as the fields in their order.
+        page: Some(&e.page).filter(|page| page.is_object()).and_then(|page| Page::deserialize(page).ok()).filter(|p| p.check(&|url| is_asset(releases, url)).is_ok()),
         url: e.package.url.clone(),
         size: e.package.size,
         sha256,
@@ -534,7 +535,7 @@ mod tests {
         let listed = read(good.clone());
         assert_eq!(listed.page.as_ref().unwrap().summary, "一句话");
         assert_eq!(listed.to_file().page, good);
-        for off in [Value::Null, serde_json::json!("text"), serde_json::json!({}), serde_json::json!({"summary": 1}), icon("https://evil.example/icon.png")] {
+        for off in [Value::Null, serde_json::json!("text"), serde_json::json!(["一句话"]), serde_json::json!({}), serde_json::json!({"summary": 1}), icon("https://evil.example/icon.png")] {
             assert_eq!(read(off).page, None);
         }
     }
