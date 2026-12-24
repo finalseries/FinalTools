@@ -213,7 +213,8 @@ fn a_side_bar_that_moves_by_itself_is_no_scroll() {
         moved[side.clone()].copy_from_slice(&page.view(1, H)[side]);
     }
     let mut stitcher = Stitcher::new(W, H, &first).unwrap();
-    assert_eq!(stitcher.feed(&moved), Ok(Step::Still));
+    // There is too little beside it to say that nothing was scrolled.
+    assert_eq!(stitcher.feed(&moved), Ok(Step::Lost));
     assert_eq!(stitcher.feed(&page.view(51, H)), Ok(Step::Added(51)));
     assert_eq!(stitcher.feed(&page.view(100, H)), Ok(Step::Added(49)));
 }
@@ -502,17 +503,68 @@ fn a_part_that_is_there_twice_does_not_hide_the_long_way() {
 /// also if there is a real one.
 #[test]
 fn a_line_that_stays_does_not_hide_a_lost_page() {
-    for bar in [4, 5] {
+    for (bar, high) in [(4, 1), (5, 1), (4, 6)] {
         let view = |top: usize| {
             drawn(240, |strip, y| match strip {
                 0..4 => Some(y + top),
                 _ if strip < bar => Some(5_000 + y),
-                _ => (y == 120).then_some(5_000),
+                _ => (120..120 + high).contains(&y).then_some(5_000 + y),
             })
         };
         let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
-        assert_eq!(stitcher.feed(&view(20)), Ok(Step::Added(20)));
-        assert_eq!(stitcher.feed(&view(400)), Ok(Step::Lost), "{bar}");
+        // More than a rule in this many strips, and it is not taken at all.
+        let step = if high == 1 {
+            Step::Added(20)
+        } else {
+            Step::Lost
+        };
+        assert_eq!(stitcher.feed(&view(20)), Ok(step));
+        assert_eq!(stitcher.feed(&view(400)), Ok(Step::Lost), "{bar}, {high}");
+    }
+}
+
+/// Many short ways that look right first, and the long one has fewer votes.
+#[test]
+fn a_way_that_was_not_looked_at_is_not_ruled_out() {
+    let page = |p: usize| match p {
+        240..345 => 120 + (6 - (p - 240) / 15) * 15 + (p - 240) % 15,
+        348..468 => p - 348,
+        _ => p,
+    };
+    let view = |top: usize| drawn(240, |_, y| Some(page(y + top)));
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    assert_eq!(stitcher.feed(&view(228)), Ok(Step::Lost));
+}
+
+/// Something floats over the lower or the upper end of a third of the page.
+#[test]
+fn what_floats_over_a_part_of_the_page_is_there_once() {
+    // Whether it is there at a row of the frame, and at one of the picture.
+    type Over = fn(usize) -> bool;
+    let floats: [(Over, Over, usize); 2] = [
+        (|y| y >= 160, |y| y >= 260, 100),
+        (|y| y < 80, |y| y < 80, 0),
+    ];
+    for (frame, picture, gone) in floats {
+        let view = |top: usize| {
+            drawn(240, |strip, y| {
+                Some(if strip < 4 && frame(y) {
+                    5_000 + y
+                } else {
+                    y + top
+                })
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert_eq!(stitcher.feed(&view(100)), Ok(Step::Added(100)));
+        let whole = drawn(340, |strip, y| {
+            Some(if strip < 4 && picture(y) {
+                5_000 + y - gone
+            } else {
+                y
+            })
+        });
+        assert!(finish(stitcher).2 == whole, "{gone}");
     }
 }
 

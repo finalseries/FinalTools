@@ -332,12 +332,12 @@ impl<'a> Pair<'a> {
         ) {
             part = first..=last;
         }
-        // Each needs at least a line of text there. What is lower, such as a
-        // rule across the frame, is in many strips and still no side bar.
+        // As in `verify`. A hint too many does less harm than one that is
+        // missing: the user can still finish.
         let side: [bool; STRIPS] = std::array::from_fn(|s| {
             let stays = Spread::of(part.clone().filter(|&y| stayed(y, s)));
             let page = stays.high > 0 && stays.high * 4 >= part.clone().count();
-            !go[s] && (stays.rows * 2 >= PROOF || page)
+            !go[s] && (stays.rows >= PROOF || page)
         });
         // What is blank next to the part can be more of the page.
         let bar = |y: usize| (0..STRIPS).any(|s| !side[s] && stayed(y, s));
@@ -437,15 +437,10 @@ impl<'a> Pair<'a> {
         let back = Pair::new(self.new, self.old);
         const MOST: usize = 8;
         let mut found: [Option<(isize, Shift)>; MOST] = Default::default();
-        let mut most = 0;
-        for (i, &(up, n)) in votes.take_while(|v| v.1 >= PROOF).enumerate() {
-            most = most.max(n);
-            // Each takes long to look at. This many alike are none.
+        for (i, &(up, _)) in votes.take_while(|v| v.1 >= PROOF).enumerate() {
+            // Each takes long to look at, and any that is left out can be it.
             if i == MOST {
-                if n * 2 > most {
-                    return Ok(Best::Doubt);
-                }
-                break;
+                return Ok(Best::Doubt);
             }
             let pair = if up > 0 { self } else { &back };
             found[i] = pair.verify(up.unsigned_abs())?.map(|shift| (up, shift));
@@ -645,14 +640,44 @@ impl<'a> Pair<'a> {
         same * 2 > all
     }
 
-    /// Where the new frame takes over: a row that both show scrolled, as near
-    /// as possible to the middle of what they share. What floats at the lower
-    /// edge of the old frame is then covered by the new one.
+    /// Where the new frame takes over: a row that both show scrolled, near the
+    /// middle of what they share. Of those around it, up to where the frames
+    /// differ, it is the one that leaves the least of what floats over the page.
     fn seam(&self, shift: &Shift) -> Option<usize> {
-        let shared = self.old.len() - shift.rows;
-        (0..shared)
+        let (up, shared) = (shift.rows, self.old.len() - shift.rows);
+        let far = |y: usize| y.abs_diff(shared / 2);
+        let middle = (0..shared)
             .filter(|&y| self.scrolled(y, shift))
-            .min_by_key(|y| y.abs_diff(shared / 2))
+            .min_by_key(|&y| far(y))?;
+        // Bars that the page shines through begin where it does not fit.
+        let fits = |y: &usize| {
+            let differs = |&s: &usize| self.old[y + up][s] != self.new[*y][s];
+            let moving = (0..STRIPS).filter(|&s| shift.moving[s]);
+            moving.filter(differs).count() * 2 <= shift.wide()
+        };
+        let first = (0..middle).rev().take_while(fits).last();
+        let last = (middle..shared).take_while(fits).last();
+        let part = first.unwrap_or(middle)..=last.unwrap_or(middle);
+        // How much at `at`, in the row that is `y` in the new frame, stays
+        // there and hides what the other frame shows. A ground that is blank in
+        // both can also be the page's own.
+        let hides = |y: usize, at: usize| -> usize {
+            let differs = (0..STRIPS).filter(|&s| self.old[y + up][s] != self.new[y][s]);
+            let stays = differs.filter(|&s| self.old[at][s] == self.new[at][s]);
+            stays
+                .map(|s| if self.old[at][s].flat { 1 } else { 2 })
+                .sum()
+        };
+        // Above the seam is the old frame, and below it the new one.
+        let mut hidden: usize = part.clone().map(|y| hides(y, y)).sum();
+        let mut best = ((usize::MAX, 0), middle);
+        for y in part {
+            if self.scrolled(y, shift) {
+                best = best.min(((hidden, far(y)), y));
+            }
+            hidden = hidden - hides(y, y) + hides(y, y + up);
+        }
+        Some(best.1)
     }
 }
 

@@ -59,7 +59,7 @@ strips fit two of them, whichever way they go, the frame is dropped as well.
 
 - **Headers and footers that stay in place** are seen by strips that match at distance 0. They have no vote, and the seam is
   a row that did scroll, near the middle of the overlap. So a header is in the picture once, at the top, and a footer once, at
-  the end.
+  the end. What floats over a part of the width, such as a button, moves the seam to where the least of it stays.
 - **Each frame is compared with the last one that was used,** not with the last one read. So a lost place can be found again.
 - **A part that moves by itself,** such as a list that rolls on a page that stays, is no scroll. Over a third of the strips
   that tell anything have to move. Strips that show something else tell against it
