@@ -19,8 +19,9 @@ pub(super) struct Unasked {
     pub(super) step: bool,
     /// The person pressed 刷新 while such a check was being stopped: the list is fetched again once it has.
     pub(super) again: bool,
-    /// Fetched while the person was away, who then came back: with the entry it was fetched for.
-    ready: Option<(Entry, Box<Package>)>,
+    /// Fetched, and then the person came back or the plug-in was in use: each with the entry it was fetched for. One is
+    /// never dropped for another, so none is fetched twice from one list.
+    ready: Vec<(Entry, Box<Package>)>,
     /// Updated since the list in hand came, for the pages.
     pub(super) done: Vec<(String, Version)>,
 }
@@ -44,7 +45,7 @@ fn advance() {
     let next = || {
         with_live(|l| {
             let index = l.index.as_ref().map(|(i, at)| (i.plugins.as_slice(), *at));
-            l.auto.rules.next(now(), &l.record, &l.found, index, l.auto.ready.as_ref().map(|(of, _)| of), &in_use)
+            l.auto.rules.next(now(), &l.record, &l.found, index, &|e| l.auto.ready.iter().any(|(of, _)| of == e), &in_use)
         })
         .flatten()
     };
@@ -60,7 +61,7 @@ fn advance() {
     while let Some(next) = next() {
         match next {
             Next::Check => return step(start_index),
-            Next::Update(entry) if away() => match with_live(|l| l.auto.ready.take()).flatten().filter(|(of, _)| *of == *entry) {
+            Next::Update(entry) if away() => match with_live(|l| l.auto.ready.iter().position(|(of, _)| *of == *entry).map(|at| l.auto.ready.remove(at))).flatten() {
                 Some((_, package)) => bring_in(&package),
                 None => return step(|| start_install(&entry.id, entry.version)),
             },
@@ -69,14 +70,12 @@ fn advance() {
     }
 }
 
-/// Drops the waiting package if it is no update any more.
+/// Drops the waiting packages that are no update any more.
 fn let_go() {
     with_live(|l| {
         let entries = l.index.as_ref().map_or(&[][..], |(i, _)| &i.plugins);
         let wanted = |of: &Entry| l.found.iter().any(|f| auto::update_of(f, &l.record, entries) == Some(of));
-        if l.auto.ready.as_ref().is_some_and(|(of, _)| !wanted(of)) {
-            l.auto.ready = None;
-        }
+        l.auto.ready.retain(|(of, _)| wanted(of));
     });
 }
 
@@ -109,7 +108,7 @@ pub(super) fn fetched(id: &str, result: Result<Box<Package>, String>, stopped: b
         let Some(entry) = l.index.as_ref().and_then(|(i, _)| i.plugins.iter().find(|e| e.id == id)).cloned() else { return };
         match result {
             _ if stopped => log(&format!("plugins: the update of {id} was stopped; nothing installed")),
-            Ok(package) => l.auto.ready = Some((entry, package)),
+            Ok(package) => l.auto.ready.push((entry, package)),
             Err(line) => {
                 log(&format!("plugins: {id} not updated: {line}"));
                 l.auto.rules.update_failed(now(), id, entry.version);
@@ -147,7 +146,7 @@ pub(super) fn switch(on: bool) -> Result<(), String> {
     log(&format!("plugins: 自动更新插件 {}", if on { "on" } else { "off" }));
     with_live(|l| {
         if !on {
-            l.auto.ready = None;
+            l.auto.ready.clear();
             if l.auto.step {
                 l.job_stop.store(true, Ordering::SeqCst);
             }
@@ -188,7 +187,8 @@ fn in_use(id: &str) -> bool {
 #[cfg(test)]
 thread_local! {
     static AWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static IN_USE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The plug-in in use.
+    static IN_USE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
     /// How much later than it is.
     static LATER: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
 }
@@ -204,8 +204,8 @@ fn away() -> bool {
 }
 
 #[cfg(test)]
-fn in_use(_: &str) -> bool {
-    IN_USE.with(|u| u.get())
+fn in_use(id: &str) -> bool {
+    IN_USE.with(|u| u.get() == id)
 }
 
 #[cfg(test)]
@@ -252,7 +252,7 @@ mod tests {
             l.say("as it was");
         });
         AWAY.with(|a| a.set(false));
-        IN_USE.with(|u| u.set(false));
+        IN_USE.with(|u| u.set(""));
         (data, move || std::mem::take(&mut *asked.lock().unwrap()))
     }
 
@@ -263,6 +263,10 @@ mod tests {
 
     fn version() -> String {
         with_live(|l| l.found[0].plugin.as_ref().unwrap().version.to_string()).unwrap()
+    }
+
+    fn version_of(id: &str) -> String {
+        with_live(|l| l.found.iter().find(|f| f.id == id).unwrap().plugin.as_ref().unwrap().version.to_string()).unwrap()
     }
 
     fn line() -> String {
@@ -285,12 +289,12 @@ mod tests {
         assert_eq!(asked(), ["index.json", "index.json.sig"]);
         tick();
         AWAY.with(|a| a.set(true));
-        IN_USE.with(|u| u.set(true));
+        IN_USE.with(|u| u.set("echo"));
         tick();
         assert!(!at_work() && asked().is_empty(), "the person is there, then the plug-in is in use");
 
         // They come back while the package is on its way: it waits, and is not fetched again.
-        IN_USE.with(|u| u.set(false));
+        IN_USE.with(|u| u.set(""));
         tick();
         AWAY.with(|a| a.set(false));
         wait_and_drain();
@@ -320,10 +324,10 @@ mod tests {
     fn a_waiting_update_does_not_go_in_over_an_open_plug_in_or_the_persons_own_copy() {
         let (data, asked) = waiting("auto-let-go");
         AWAY.with(|a| a.set(true));
-        IN_USE.with(|u| u.set(true));
+        IN_USE.with(|u| u.set("echo"));
         tick();
         assert_eq!((version().as_str(), at_work()), ("0.1.0", false), "in use");
-        IN_USE.with(|u| u.set(false));
+        IN_USE.with(|u| u.set(""));
         // The person's own copy, in place of the store's.
         let folder = data.join("plugins").join("echo");
         let own = data.join("own");
@@ -335,7 +339,7 @@ mod tests {
         std::fs::rename(&own, &folder).unwrap();
         tick();
         assert_eq!((version().as_str(), at_work(), asked().len()), ("0.1.0", false, 0));
-        assert!(with_live(|l| l.auto.ready.is_none()).unwrap(), "let go");
+        assert!(with_live(|l| l.auto.ready.is_empty()).unwrap(), "let go");
         over(&data);
     }
 
@@ -364,7 +368,7 @@ mod tests {
         tick();
         AWAY.with(|a| a.set(false));
         wait_and_drain();
-        assert!(with_live(|l| l.auto.ready.is_some()).unwrap());
+        assert!(with_live(|l| !l.auto.ready.is_empty()).unwrap());
         asked();
         (data, asked)
     }
@@ -383,7 +387,7 @@ mod tests {
         AWAY.with(|a| a.set(true));
         tick();
         assert_eq!((version().as_str(), at_work()), ("0.1.0", false), "the check failed: it waits its hour");
-        assert!(with_live(|l| l.auto.ready.is_some()).unwrap());
+        assert!(with_live(|l| !l.auto.ready.is_empty()).unwrap());
         with_live(|l| (l.releases, l.auto.rules) = (releases, Auto::default()));
         tick();
         wait_and_drain();
@@ -454,10 +458,28 @@ mod tests {
         assert_eq!(with_live(|l| l.found[0].id.clone()).unwrap(), "before");
         AWAY.with(|a| a.set(true));
         tick();
-        let echo = with_live(|l| l.found.iter().find(|f| f.id == "echo").unwrap().plugin.as_ref().unwrap().version.to_string()).unwrap();
-        assert_eq!((echo.as_str(), at_work()), ("0.2.0", true));
+        assert_eq!((version_of("echo").as_str(), at_work()), ("0.2.0", true));
         wait_and_drain();
         assert_eq!(asked().len(), 1, "the other one's");
+        over(&data);
+    }
+
+    #[test]
+    fn plug_ins_in_use_by_turns_keep_the_packages_they_have() {
+        let (data, asked) = waiting("auto-by-turns");
+        another("before");
+        with_live(|l| {
+            let entry = l.index.as_ref().unwrap().0.plugins[1].clone();
+            let new = Manifest { id: "before".into(), version: "0.2.0".into(), ..manifest() };
+            l.auto.ready.push((entry, Box::new(package::read(&package(&new)).unwrap())));
+        });
+        AWAY.with(|a| a.set(true));
+        IN_USE.with(|u| u.set("echo"));
+        tick();
+        assert_eq!((version_of("before").as_str(), version_of("echo").as_str(), at_work()), ("0.2.0", "0.1.0", false));
+        IN_USE.with(|u| u.set("before"));
+        tick();
+        assert_eq!((version_of("echo").as_str(), at_work(), asked().len()), ("0.2.0", false, 0), "not fetched again");
         over(&data);
     }
 
