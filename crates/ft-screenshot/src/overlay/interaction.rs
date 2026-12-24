@@ -36,6 +36,12 @@ impl<F: Background> Overlay<F> {
         match button {
             Button::Undo => editing || session.can_undo(),
             Button::Redo => !editing && session.can_redo(),
+            // The page moves on below the marks, so there can be none.
+            Button::Scroll => {
+                let region = self.region.borrow();
+                let fits = |r| crate::scroll::possible(region.layout(), r);
+                !editing && session.active_count() == 0 && region.rect().is_some_and(fits)
+            }
             Button::LayerUp => session.can_reorder(true),
             Button::LayerDown => session.can_reorder(false),
             _ => true,
@@ -431,6 +437,12 @@ impl<F: Background> Overlay<F> {
                     self.redraw(rect);
                 }
                 Button::Undo | Button::Redo => self.history(button),
+                // Text that was still being typed is a mark by now.
+                Button::Scroll if self.enabled(button) => {
+                    self.scroll.set(true);
+                    self.close.set(true);
+                }
+                Button::Scroll => (),
                 Button::Recognize if self.annotate.borrow().marks().unexported => {
                     // The result takes the place of the capture.
                     self.confirm_recognition.set(true);

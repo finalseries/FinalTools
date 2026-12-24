@@ -1,0 +1,393 @@
+use super::*;
+
+const WHITE: u32 = 0xffff_ffff;
+
+/// Same numbers on every run.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) as usize % n
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Lines {
+    /// Every line different, of different lengths.
+    Text,
+    /// A table whose rows differ in one short column.
+    Table,
+    /// Every line the same.
+    Same,
+}
+
+/// What lies over the page and does not scroll with it.
+#[derive(Clone, Copy, Default)]
+struct Chrome {
+    head: usize,
+    foot: usize,
+    /// The page shines through head and foot.
+    glass: bool,
+    bar: bool,
+    side: bool,
+    /// It is one row lower while the page is at an odd one.
+    jitter: bool,
+}
+
+const BARS: Chrome = Chrome {
+    head: 40,
+    foot: 30,
+    glass: false,
+    bar: true,
+    side: false,
+    jitter: false,
+};
+
+struct Page {
+    width: usize,
+    pixels: Vec<u32>,
+    chrome: Chrome,
+}
+
+const LINE: usize = 16;
+const GLYPH: usize = 7;
+
+impl Page {
+    fn new(width: usize, height: usize, lines: Lines, seed: u64, chrome: Chrome) -> Self {
+        let mut rng = Rng(seed * 7919);
+        let glyphs: Vec<Vec<u32>> = (0..48)
+            .map(|_| {
+                let ink = |_| [WHITE, 0xff20_2020, 0xff90_5040, 0xff40_60a0][rng.below(4)];
+                (0..(GLYPH - 1) * 10).map(ink).collect()
+            })
+            .collect();
+        let columns = width / GLYPH;
+        let same: Vec<usize> = (0..columns).map(|_| rng.below(48)).collect();
+        let mut pixels = vec![WHITE; width * height];
+        for top in (4..height.saturating_sub(LINE)).step_by(LINE) {
+            // A blank line now and then.
+            if lines == Lines::Text && rng.below(9) == 0 {
+                continue;
+            }
+            let end = match lines {
+                Lines::Text => columns / 4 + rng.below(columns / 2),
+                _ => columns - 4,
+            };
+            for (column, &same) in same.iter().enumerate().take(end).skip(1) {
+                let glyph = match lines {
+                    Lines::Text => rng.below(60),
+                    Lines::Table if (20..24).contains(&column) => rng.below(48),
+                    _ => same,
+                };
+                // Some are spaces.
+                let Some(glyph) = glyphs.get(glyph) else {
+                    continue;
+                };
+                for (y, row) in glyph.chunks(GLYPH - 1).enumerate() {
+                    let at = (top + y) * width + column * GLYPH;
+                    pixels[at..at + row.len()].copy_from_slice(row);
+                }
+            }
+        }
+        Self {
+            width,
+            pixels,
+            chrome,
+        }
+    }
+
+    fn height(&self) -> usize {
+        self.pixels.len() / self.width
+    }
+
+    fn view(&self, top: usize, height: usize) -> Vec<u8> {
+        let (w, c) = (self.width, self.chrome);
+        let mut view = self.pixels[top * w..(top + height) * w].to_vec();
+        for (i, pixel) in view.iter_mut().enumerate() {
+            let (x, y) = (i % w, i / w);
+            if c.side && x < w / 5 {
+                let y = y + usize::from(c.jitter && top % 2 == 1);
+                *pixel = 0xff33_5577 + ((y * 31 + x / 5 * 7) % 997) as u32;
+            }
+            if y < c.head || y >= height - c.foot {
+                *pixel = if c.glass {
+                    (*pixel >> 2 & 0x003f_3f3f) + 0xff80_8080
+                } else {
+                    0xff12_3456 + ((x / 7 * 13 + y / 3 * 29) % 50) as u32
+                };
+            }
+            if c.bar && x >= w - 10 {
+                let thumb = top * height / self.height();
+                let on = (thumb..thumb + 30).contains(&y);
+                *pixel = if on { 0xff80_8080 } else { 0xfff4_f4f4 };
+            }
+        }
+        bytes(&view)
+    }
+
+    /// Whether the picture has the page's own rows between the bars.
+    fn check(&self, picture: &[u8], top: usize) {
+        let (w, c) = (self.width, self.chrome);
+        let from = if c.side { w / 5 } else { 0 };
+        let to = if c.bar { w - 10 } else { w };
+        let height = picture.len() / (w * 4);
+        let page = bytes(&self.pixels);
+        for y in c.head..height - c.foot {
+            let part = |of: &[u8], y: usize| of[(y * w + from) * 4..(y * w + to) * 4].to_vec();
+            assert!(part(picture, y) == part(&page, top + y), "row {y}");
+        }
+    }
+}
+
+fn bytes(pixels: &[u32]) -> Vec<u8> {
+    pixels.iter().flat_map(|p| p.to_le_bytes()).collect()
+}
+
+const W: usize = 300;
+const H: usize = 300;
+
+/// Scrolls to the end in steps of 2 to `most` rows.
+fn scroll(lines: Lines, chrome: Chrome, most: usize) {
+    for seed in 1..=3 {
+        let page = Page::new(W, 1500, lines, seed, chrome);
+        let mut rng = Rng(seed);
+        let mut stitcher = Stitcher::new(W, H, &page.view(0, H)).unwrap();
+        let mut top = 0;
+        while top < page.height() - H {
+            let left = page.height() - H - top;
+            let by = (2 + rng.below(most - 1)).min(left);
+            let by = if left - by == 1 { left } else { by };
+            top += by;
+            assert_eq!(stitcher.feed(&page.view(top, H)), Ok(Step::Added(by)));
+            assert_eq!(stitcher.height(), top + H);
+        }
+        let (width, height, picture) = stitcher.finish();
+        assert_eq!((width, height), (W, page.height()));
+        page.check(&picture, 0);
+        // The bars are there once: at the top of the first, the end of the last.
+        let end = page.view(top, H);
+        let foot = chrome.foot * W * 4;
+        assert!(picture[picture.len() - foot..] == end[end.len() - foot..]);
+        let head = chrome.head * W * 4;
+        assert!(picture[..head] == page.view(0, H)[..head]);
+    }
+}
+
+#[test]
+fn a_page_of_text_comes_back_pixel_for_pixel() {
+    scroll(Lines::Text, Chrome::default(), H * 7 / 10);
+}
+
+#[test]
+fn bars_that_do_not_scroll_are_there_once() {
+    scroll(Lines::Text, BARS, H / 2);
+    let side = Chrome { side: true, ..BARS };
+    scroll(Lines::Text, side, H / 2);
+    let jitter = Chrome {
+        jitter: true,
+        ..side
+    };
+    scroll(Lines::Text, jitter, H / 2);
+}
+
+#[test]
+fn a_side_bar_that_moves_by_itself_is_no_scroll() {
+    let chrome = Chrome {
+        side: true,
+        jitter: true,
+        ..BARS
+    };
+    let page = Page::new(W, 900, Lines::Text, 12, chrome);
+    let first = page.view(0, H);
+    let mut moved = first.clone();
+    for y in 0..H {
+        let side = y * W * 4..(y * W + W / 5) * 4;
+        moved[side.clone()].copy_from_slice(&page.view(1, H)[side]);
+    }
+    let mut stitcher = Stitcher::new(W, H, &first).unwrap();
+    assert_eq!(stitcher.feed(&moved), Ok(Step::Still));
+    assert_eq!(stitcher.feed(&page.view(51, H)), Ok(Step::Added(51)));
+    assert_eq!(stitcher.feed(&page.view(100, H)), Ok(Step::Added(49)));
+}
+
+#[test]
+fn a_page_that_shines_through_its_bars_is_not_taken_from_them() {
+    let glass = Chrome {
+        glass: true,
+        ..BARS
+    };
+    scroll(Lines::Text, glass, H * 2 / 5);
+}
+
+#[test]
+fn rows_that_differ_in_one_column_are_told_apart() {
+    scroll(Lines::Table, BARS, H / 2);
+}
+
+/// Next to bars that stay, one row can wait for the next one.
+#[test]
+fn single_rows_at_a_time_add_up() {
+    for chrome in [Chrome::default(), BARS] {
+        let page = Page::new(W, 700, Lines::Text, 3, chrome);
+        let mut stitcher = Stitcher::new(W, H, &page.view(0, H)).unwrap();
+        let mut waiting = 0;
+        for top in 1..=60 {
+            waiting += 1;
+            match stitcher.feed(&page.view(top, H)).unwrap() {
+                Step::Still => assert_eq!(waiting, 1),
+                step => {
+                    assert_eq!(step, Step::Added(waiting));
+                    waiting = 0;
+                }
+            }
+        }
+        assert_eq!(stitcher.height(), H + 60 - waiting);
+        page.check(&stitcher.finish().2, 0);
+    }
+}
+
+#[test]
+fn going_back_adds_nothing_and_going_on_continues() {
+    let page = Page::new(W, 1600, Lines::Text, 4, BARS);
+    let mut stitcher = Stitcher::new(W, H, &page.view(100, H)).unwrap();
+    for (top, step) in [
+        (100, Step::Still),
+        (200, Step::Added(100)),
+        (150, Step::Behind),
+        // Above the first frame as well: a picture only grows downwards.
+        (0, Step::Lost),
+        (170, Step::Behind),
+        (200, Step::Still),
+        (320, Step::Added(120)),
+    ] {
+        assert_eq!(stitcher.feed(&page.view(top, H)), Ok(step), "{top}");
+    }
+    let (_, height, picture) = stitcher.finish();
+    assert_eq!(height, H + 220);
+    page.check(&picture, 100);
+}
+
+#[test]
+fn a_jump_too_far_adds_nothing_and_can_be_made_good() {
+    let page = Page::new(W, 2400, Lines::Text, 5, BARS);
+    let mut stitcher = Stitcher::new(W, H, &page.view(0, H)).unwrap();
+    assert_eq!(stitcher.feed(&page.view(900, H)), Ok(Step::Lost));
+    assert_eq!(stitcher.height(), H);
+    for top in [120, 240] {
+        assert_eq!(stitcher.feed(&page.view(top, H)), Ok(Step::Added(120)));
+    }
+    page.check(&stitcher.finish().2, 0);
+}
+
+/// Any distance of whole lines would fit, so none is taken.
+#[test]
+fn rows_that_repeat_are_never_guessed() {
+    let page = Page::new(W, 2400, Lines::Same, 6, Chrome::default());
+    for by in 1..=3 * LINE {
+        let mut stitcher = Stitcher::new(W, H, &page.view(0, H)).unwrap();
+        let step = stitcher.feed(&page.view(by, H)).unwrap();
+        assert!(matches!(step, Step::Lost | Step::Still), "{by}: {step:?}");
+        assert_eq!(stitcher.height(), H);
+    }
+}
+
+#[test]
+fn a_change_without_a_scroll_adds_nothing() {
+    let page = Page::new(W, 2400, Lines::Text, 7, BARS);
+    let first = page.view(0, H);
+    let mut stitcher = Stitcher::new(W, H, &first).unwrap();
+    // A caret, a line under the cursor, and a ticker that itself scrolls.
+    let mut caret = first.clone();
+    for y in 100..112 {
+        caret[(y * W + 60) * 4..][..8].fill(0);
+    }
+    let mut line = first.clone();
+    for pixel in line[150 * W * 4..166 * W * 4].as_chunks_mut::<4>().0 {
+        pixel[2] ^= 0x20;
+    }
+    let mut ticker = first.clone();
+    let part = 200 * W * 4..230 * W * 4;
+    ticker[part.clone()].copy_from_slice(&first[part.start + 9 * W * 4..part.end + 9 * W * 4]);
+    for changed in [caret, line, ticker] {
+        assert!(changed != first);
+        assert_eq!(stitcher.feed(&changed), Ok(Step::Still));
+    }
+    assert!(stitcher.finish().2 == first);
+}
+
+/// Something that plays on the page scrolls with it and never fits.
+#[test]
+fn a_video_on_the_page_does_not_stop_it() {
+    let page = Page::new(W, 1600, Lines::Text, 8, BARS);
+    let mut rng = Rng(9);
+    let mut frame = |top: usize| {
+        let mut view = page.view(top, H);
+        for y in 500..600_usize {
+            let Some(y) = y.checked_sub(top).filter(|y| (40..H - 30).contains(y)) else {
+                continue;
+            };
+            for x in 200..280 {
+                view[(y * W + x) * 4] = rng.below(256) as u8;
+            }
+        }
+        view
+    };
+    let mut stitcher = Stitcher::new(W, H, &frame(0)).unwrap();
+    for top in (90..=1170).step_by(90) {
+        assert_eq!(stitcher.feed(&frame(top)), Ok(Step::Added(90)));
+    }
+    let (_, height, picture) = stitcher.finish();
+    assert_eq!(height, H + 1170);
+    let page = bytes(&page.pixels);
+    for y in 40..height - 30 {
+        // Beside it every row is the page's own.
+        let row = |of: &[u8]| of[y * W * 4..][..200 * 4].to_vec();
+        assert!(row(&picture) == row(&page), "row {y}");
+    }
+}
+
+#[test]
+fn it_stops_growing_at_the_limit_and_keeps_what_it_has() {
+    let page = Page::new(W, 1600, Lines::Text, 10, BARS);
+    let mut stitcher = Stitcher::new(W, H, &page.view(0, H))
+        .unwrap()
+        .limited((H + 250) * W * 4);
+    for (top, step) in [
+        (150, Step::Added(150)),
+        (300, Step::Full),
+        (250, Step::Added(100)),
+    ] {
+        assert_eq!(stitcher.feed(&page.view(top, H)), Ok(step));
+    }
+    assert_eq!(stitcher.feed(&page.view(252, H)), Ok(Step::Full));
+    let (_, height, picture) = stitcher.finish();
+    assert_eq!(height, H + 250);
+    page.check(&picture, 0);
+}
+
+#[test]
+fn every_frame_has_the_size_of_the_first() {
+    let page = Page::new(W, 900, Lines::Text, 11, BARS);
+    let first = page.view(0, H);
+    for (w, h) in [(0, H), (W, 0), (W + 1, H), (usize::MAX, 2)] {
+        assert_eq!(Stitcher::new(w, h, &first).err(), Some(Error::Size));
+    }
+    let mut stitcher = Stitcher::new(W, H, &first).unwrap();
+    assert_eq!(stitcher.feed(&first[4..]), Err(Error::Size));
+    assert_eq!(stitcher.feed(&page.view(0, H + 1)), Err(Error::Size));
+    assert!(stitcher.finish().2 == first);
+}
+
+/// Fewer columns than strips, and blank from edge to edge.
+#[test]
+fn narrow_and_blank_frames_are_no_trouble() {
+    for w in [1, 5, STRIPS + 1] {
+        let blank = vec![255; w * 50 * 4];
+        let mut stitcher = Stitcher::new(w, 50, &blank).unwrap();
+        assert_eq!(stitcher.feed(&blank), Ok(Step::Still));
+        assert_eq!(stitcher.finish(), (w, 50, blank));
+    }
+}

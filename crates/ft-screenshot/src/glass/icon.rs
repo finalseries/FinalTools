@@ -17,6 +17,8 @@ pub enum Icon {
     Blur,
     Undo,
     Redo,
+    /// A page with an arrow down it.
+    Scroll,
     Recognize,
     Pin,
     Save,
@@ -110,6 +112,11 @@ fn parts(icon: Icon) -> &'static [Part] {
             Path(&[(19.8, 8.8), (9.6, 8.8)]),
             Arc(9.6, 13.8, 5., 0.25, 0.5),
             Path(&[(9.6, 18.8), (15., 18.8)]),
+        ],
+        Icon::Scroll => &[
+            Frame(5., 2.8, 14., 18.4, 2.4),
+            Path(&[(12., 7.), (12., 16.6)]),
+            Path(&[(8.4, 13.2), (12., 16.8), (15.6, 13.2)]),
         ],
         Icon::Recognize => &[
             Path(&[(3.6, 8.), (3.6, 3.6), (8., 3.6)]),

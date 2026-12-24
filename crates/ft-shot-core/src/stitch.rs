@@ -1,0 +1,324 @@
+//! One long picture from frames of a region whose content the user scrolls
+//! up. Every frame is compared with the last one that was added. Where that
+//! leaves any doubt nothing is added, and the user can scroll back.
+use std::collections::HashMap;
+
+/// Columns are compared in groups, so that a scroll bar, a side bar or a
+/// moving picture cannot hide that the rest was scrolled.
+const STRIPS: usize = 12;
+/// Rows with something on them that have to agree on a distance.
+const PROOF: usize = 12;
+/// What a long picture may take. Pinning it needs as much again for a moment.
+const MAX_BYTES: usize = 512 << 20;
+const MAX_ROWS: usize = crate::source::MAX_SIDE as usize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Nothing was scrolled.
+    Still,
+    /// This many new rows were added.
+    Added(usize),
+    /// The content is above where it was before.
+    Behind,
+    /// The frame does not fit the picture. Nothing was added.
+    Lost,
+    /// There is no room for more. The picture stays as it is.
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Not width × height pixels of four bytes.
+    Size,
+    OutOfMemory,
+}
+
+/// A part of a row, and whether it is all of one colour.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Cell {
+    mark: u64,
+    flat: bool,
+}
+
+type Row = [Cell; STRIPS];
+
+/// How far the content went up, and which strips show it.
+struct Shift {
+    rows: usize,
+    moving: [bool; STRIPS],
+}
+
+enum Match {
+    Still,
+    Up(Shift),
+    Behind,
+    Lost,
+}
+
+pub struct Stitcher {
+    width: usize,
+    height: usize,
+    /// Tightly packed, top-down BGRA8.
+    out: Vec<u8>,
+    /// Of the frame at the end of the picture.
+    last: Vec<Row>,
+    max_bytes: usize,
+}
+
+fn mark(part: &[[u8; 4]]) -> Cell {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &pixel in part {
+        hash = (hash ^ u64::from(u32::from_le_bytes(pixel))).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hash ^= hash >> 29;
+    }
+    Cell {
+        mark: hash,
+        flat: part.windows(2).all(|p| p[0] == p[1]),
+    }
+}
+
+fn rows(width: usize, height: usize, bgra: &[u8]) -> Result<Vec<Row>, Error> {
+    let (pixels, rest) = bgra.as_chunks::<4>();
+    if width == 0
+        || height == 0
+        || !rest.is_empty()
+        || width.checked_mul(height) != Some(pixels.len())
+    {
+        return Err(Error::Size);
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(height)
+        .map_err(|_| Error::OutOfMemory)?;
+    rows.extend(pixels.chunks_exact(width).map(|row| {
+        std::array::from_fn(|s| mark(&row[width * s / STRIPS..width * (s + 1) / STRIPS]))
+    }));
+    Ok(rows)
+}
+
+/// Two frames of the same size, one after the other.
+struct Pair<'a> {
+    old: &'a [Row],
+    new: &'a [Row],
+}
+
+impl Pair<'_> {
+    /// Not blank, and at the same place in both: a bar that does not scroll.
+    fn fixed(&self, y: usize, s: usize) -> bool {
+        !self.old[y][s].flat && self.old[y][s] == self.new[y][s]
+    }
+
+    /// Whether what was at `y` is now `up` rows above. None where blank or
+    /// fixed content says nothing about it.
+    fn agrees(&self, y: usize, up: usize, s: usize) -> Option<bool> {
+        let (old, new) = (self.old[y][s], self.new[y - up][s]);
+        if old.flat && new.flat || self.fixed(y, s) || self.fixed(y - up, s) {
+            return None;
+        }
+        Some(old == new)
+    }
+
+    /// Distances by the number of cells that suggest them. Only what is there
+    /// once in each frame has a say: rows that repeat fit many distances.
+    fn votes(&self) -> Vec<(isize, usize)> {
+        #[derive(Default)]
+        struct Seen {
+            old: (usize, usize),
+            new: (usize, usize),
+        }
+        let mut votes: HashMap<isize, usize> = HashMap::new();
+        for s in 0..STRIPS {
+            let mut seen: HashMap<u64, Seen> = HashMap::new();
+            for (y, (old, new)) in self.old.iter().zip(self.new).enumerate() {
+                if !old[s].flat {
+                    let seen = seen.entry(old[s].mark).or_default();
+                    seen.old = (seen.old.0 + 1, y);
+                }
+                if !new[s].flat {
+                    let seen = seen.entry(new[s].mark).or_default();
+                    seen.new = (seen.new.0 + 1, y);
+                }
+            }
+            for Seen { old, new } in seen.into_values() {
+                if old.0 == 1 && new.0 == 1 && old.1 != new.1 {
+                    *votes.entry(old.1 as isize - new.1 as isize).or_default() += 1;
+                }
+            }
+        }
+        let mut votes: Vec<_> = votes.into_iter().collect();
+        votes.sort_unstable_by_key(|&(up, n)| (std::cmp::Reverse(n), up));
+        votes
+    }
+
+    /// Most of what is not blank stayed: a caret, a hover or a video, not a
+    /// scroll that went too far.
+    fn mostly_fixed(&self) -> bool {
+        let (mut fixed, mut changed) = (0, 0);
+        for y in 0..self.old.len() {
+            for s in 0..STRIPS {
+                if self.fixed(y, s) {
+                    fixed += 1;
+                } else if self.old[y][s] != self.new[y][s] {
+                    changed += 1;
+                }
+            }
+        }
+        fixed >= changed
+    }
+
+    fn compare(&self) -> Match {
+        if self.old == self.new {
+            return Match::Still;
+        }
+        let none = if self.mostly_fixed() {
+            Match::Still
+        } else {
+            Match::Lost
+        };
+        // A browser puts a bar that stays on whole pixels by itself, so it can
+        // go back and forth by one row while the page scrolls by many.
+        let (near, far): (Vec<_>, Vec<_>) = self.votes().into_iter().partition(|v| v.0.abs() == 1);
+        let back = Pair {
+            old: self.new,
+            new: self.old,
+        };
+        for votes in [far, near] {
+            let Some(&(up, n)) = votes.first() else {
+                continue;
+            };
+            // Two distances that are nearly as good: neither is certain.
+            if n < PROOF || votes.get(1).is_some_and(|v| v.1 * 2 > n) {
+                continue;
+            }
+            let pair = if up > 0 { self } else { &back };
+            match pair.verify(up.unsigned_abs()) {
+                None => (),
+                Some(_) if up < 0 => return Match::Behind,
+                Some(shift) => return Match::Up(shift),
+            }
+        }
+        none
+    }
+
+    /// Every row of the overlap, not only those that voted.
+    fn verify(&self, up: usize) -> Option<Shift> {
+        let height = self.old.len();
+        let mut moving = [false; STRIPS];
+        let (mut right, mut still) = (0, 0);
+        for (s, moving) in moving.iter_mut().enumerate() {
+            let (mut same, mut told) = (0, 0);
+            for agrees in (up..height).filter_map(|y| self.agrees(y, up, s)) {
+                told += 1;
+                same += usize::from(agrees);
+            }
+            let fixed = (0..height).filter(|&y| self.fixed(y, s)).count();
+            // A small thing that moves on a page that does not is no scroll.
+            if same * 2 > told && same * 3 >= fixed {
+                *moving = true;
+                right += same;
+            }
+            still += fixed;
+        }
+        // One row alone is only a scroll if most of the frame goes along.
+        let sure = right >= PROOF && (up > 1 || right > still);
+        sure.then_some(Shift { rows: up, moving })
+    }
+
+    /// Where the new frame takes over: a row that both show scrolled, as near
+    /// as possible to the middle of what they share. What floats at the lower
+    /// edge of the old frame is then covered by the new one.
+    fn seam(&self, shift: &Shift) -> Option<usize> {
+        let shared = self.old.len() - shift.rows;
+        (0..shared)
+            .filter(|&y| {
+                let told = (0..STRIPS)
+                    .filter(|&s| shift.moving[s])
+                    .filter_map(|s| self.agrees(y + shift.rows, shift.rows, s));
+                let (mut same, mut all) = (0, 0);
+                for agrees in told {
+                    all += 1;
+                    same += usize::from(agrees);
+                }
+                same * 2 > all
+            })
+            .min_by_key(|y| y.abs_diff(shared / 2))
+    }
+}
+
+impl Stitcher {
+    /// The first frame, whose size all others share.
+    pub fn new(width: usize, height: usize, bgra: &[u8]) -> Result<Self, Error> {
+        let last = rows(width, height, bgra)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(bgra.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        out.extend_from_slice(bgra);
+        Ok(Self {
+            width,
+            height,
+            out,
+            last,
+            max_bytes: MAX_BYTES,
+        })
+    }
+
+    #[cfg(test)]
+    fn limited(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Of the picture so far.
+    pub fn height(&self) -> usize {
+        self.out.len() / (self.width * 4)
+    }
+
+    /// An error leaves the picture as it was.
+    pub fn feed(&mut self, bgra: &[u8]) -> Result<Step, Error> {
+        let new = rows(self.width, self.height, bgra)?;
+        let pair = Pair {
+            old: &self.last,
+            new: &new,
+        };
+        let shift = match pair.compare() {
+            Match::Still => return Ok(Step::Still),
+            Match::Behind => return Ok(Step::Behind),
+            Match::Lost => return Ok(Step::Lost),
+            Match::Up(shift) => shift,
+        };
+        let Some(seam) = pair.seam(&shift) else {
+            return Ok(Step::Lost);
+        };
+        let row = self.width * 4;
+        let added = shift.rows * row;
+        let len = self.out.len() + added;
+        if len > self.max_bytes || len / row > MAX_ROWS {
+            return Ok(Step::Full);
+        }
+        if self.out.capacity() < len {
+            // In steps, or a slow scroll would copy the picture every time.
+            let more = added.max((self.out.len() / 2).min(self.max_bytes - self.out.len()));
+            if self.out.try_reserve_exact(more).is_err()
+                && self.out.try_reserve_exact(added).is_err()
+            {
+                return Ok(Step::Full);
+            }
+        }
+        // The old frame ends where the picture does.
+        self.out.truncate(len - (self.height - seam) * row);
+        self.out.extend_from_slice(&bgra[seam * row..]);
+        self.last = new;
+        Ok(Step::Added(shift.rows))
+    }
+
+    /// Width, height and pixels.
+    pub fn finish(self) -> (usize, usize, Vec<u8>) {
+        (self.width, self.height(), self.out)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,78 @@
+# 11-long-screenshot: a long picture of a page that scrolls (2026-12-24)
+
+The owner's request: a long screenshot (长截图). The owner chose that **the user scrolls**, and that `Esc` cancels while it
+lasts. This document says what it does, why it is made this way and what it can not do.
+
+`specs/03-actions.md` lists long screenshots among the things that are not done. This follows the owner's later request;
+the spec itself is for its owner to change.
+
+## 1. What the user does
+
+1. Select a region on the capture screen, as for any picture, and press **长截图** on the bar.
+2. The capture screen goes away. The region keeps a border, and a small bar beside it says how to go on.
+3. Scroll down in the program, by any means and at any speed that keeps part of the last view in the region. The bar
+   shows the size so far.
+4. **完成** pins the picture where the region was. Copying, saving and text recognition are in the menu of the pin.
+   **取消** or `Esc` gives it up.
+
+The button is off while there are marks, for they would stay in place over a page that moves, and for a region less than
+64 pixels high. Marks on the long picture are not offered.
+
+| The bar says | When |
+| --- | --- |
+| 向下滚动页面 | Nothing was added yet |
+| 1200 × 5400 | The size so far |
+| 请继续向下滚动 | The view is above the end of the picture. Nothing is added twice |
+| 接不上，请往回滚一点 | For 0.4 seconds no frame has fitted the picture. Scrolling back to the last part goes on from there |
+| 已到长度上限，请完成 | 512 MiB of pixels, the longest side a pin can have, or no more memory |
+
+## 2. What it does not do
+
+- **It sends no input.** Scrolling for the user would need simulated input, which the screenshot helper may not send.
+- **It hooks nothing.** `Esc` is a hot key of the bar's window (`RegisterHotKey`), only while the bar is there. If another
+  program holds that key, the button is the way out. Other programs do not get `Esc` for that time.
+- **It asks other programs nothing.** It sees pixels and no scroll bars or documents.
+- Pictures stay in the memory of the helper, as all captures do.
+
+## 3. The parts
+
+| Where | What |
+| --- | --- |
+| `ft_shot_core::stitch` | Puts frames together. Pure, and tested without a screen |
+| `ft-screenshot/src/scroll/progress.rs` | What the frames amount to, and what to say |
+| `ft-screenshot/src/scroll/bar.rs` | Where the bar and the border go, and how the bar looks |
+| `ft-screenshot/src/scroll/mod.rs` | The windows, the hot key and reading the region |
+
+The region is read about every 30 milliseconds. All pins are hidden for that time, whatever the setting says, since one over
+the region would be in every frame. The bar goes below the region, above it or at a side. If the region leaves no room, the
+bar goes inside and is left out of what is read (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 version 2004 and later). On an older
+Windows the button is off for such a region. A change of the monitors ends it with the notice that a capture gives then.
+
+## 4. How frames are put together
+
+Every row is cut into 12 strips and each strip gets a hash. A textured strip that occurs once in both frames votes for the
+distance between its two places. The distance has to hold for the strips over the whole overlap, or the frame is dropped.
+
+- **Headers and footers that stay in place** are seen by strips that match at distance 0. They have no vote, and the seam is
+  a row that did scroll, near the middle of the overlap. So a header is in the picture once, at the top, and a footer once, at
+  the end.
+- **Each frame is compared with the last one that was used,** not with the last one read. So a lost place can be found again.
+- **A distance of one row** counts only if no larger one holds and more strips moved than stayed. Browsers move columns that
+  stay in place by one pixel while the page scrolls.
+
+## 5. Limits
+
+- Only downwards.
+- **A side column that does not scroll is repeated in pieces.** Select just the part that scrolls.
+- Rows that are all alike, such as an empty table or a large blank area, have nothing to tell the distance by.
+- Videos and animations: a strip that keeps changing can not be matched. A page that is mostly that does not fit together.
+- Smooth scrolling that stops between two pixels renders text anew. Those frames are dropped until one fits.
+
+## 6. Measured on 2026-12-24
+
+- Reading 1200×900 from the screen: median 14.5 ms, 95th percentile 15.7 ms. 1700×950: median 16.8 ms. 30 readings each
+  with `BitBlt`, one Windows 11 machine.
+- Seven recordings of pages in headless Edge (a local page at 100, 125, 150 and 175 %, and three public documentation and
+  encyclopaedia pages at 125 and 150 %), nine wheel steps and 38 frames each: every step was added in all seven.
+- A window of our own on a real screen at 150 %, moved on by 50 rows eleven times with 0.1 seconds between: the picture was
+  right in every pixel, with the bar put over the region on purpose. The foreground window stayed the same.

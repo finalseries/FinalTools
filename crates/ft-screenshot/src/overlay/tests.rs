@@ -294,6 +294,7 @@ fn rows_share_hit_targets_and_stay_on_screen_at_each_dpi() {
                 Button::Tool(Tool::Blur),
                 Button::Undo,
                 Button::Redo,
+                Button::Scroll,
                 Button::Recognize,
                 Button::Output(Selection::Pin),
                 Button::Output(Selection::Save),
@@ -460,6 +461,35 @@ fn click(o: &Overlay<impl Background>, button: Button) {
     assert!(o.enabled(button));
     o.pending.set(Some(button));
     o.after_input(&mut [0; 16]).unwrap();
+}
+
+#[test]
+fn a_long_picture_takes_the_region_and_only_without_marks() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = ready();
+    assert_eq!(o.scroll(), None);
+    click(&o, Button::Tool(Tool::Rect));
+    o.input(Input::Down(Point { x: 120, y: 120 }));
+    o.input(Input::Up(Point { x: 200, y: 180 }));
+    assert!(!o.enabled(Button::Scroll));
+    // A press that was on its way when the mark appeared does nothing.
+    o.pending.set(Some(Button::Scroll));
+    o.after_input(&mut [0; 16]).unwrap();
+    assert_eq!((o.scroll(), o.close.get()), (None, false));
+
+    click(&o, Button::Undo);
+    click(&o, Button::Scroll);
+    let rect = o.region.borrow().rect().unwrap();
+    assert_eq!(o.scroll(), Some((rect, o.topmost)));
+    assert!(o.close.get());
+
+    // Too low to compare one frame with the next.
+    let o = fixture(Purpose::Capture(Selection::Toolbar));
+    o.input(Input::Down(Point { x: 100, y: 100 }));
+    o.input(Input::Up(Point { x: 300, y: 150 }));
+    assert!(!o.enabled(Button::Scroll));
 }
 
 #[test]

@@ -13,6 +13,7 @@ mod platform;
 mod protocol;
 mod result_window;
 pub mod save;
+mod scroll;
 mod session;
 mod source;
 
@@ -124,6 +125,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let mut recognition = acceptance::entries(control, &mut board);
     let mut recognition_prefs = recognition.prefs();
     let mut capture: Option<std::rc::Rc<overlay::Overlay>> = None;
+    let mut scrolling: Option<scroll::Scrolling> = None;
     let mut annotate_prefs = AnnotatePrefs::default();
     let mut custom_colors = [0u32; 16];
     let mut hidden = None;
@@ -192,7 +194,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 let testing = screen.state().overlay;
                 #[cfg(not(feature = "shot-test-actions"))]
                 let testing = false;
-                if capture.is_some() || testing {
+                if capture.is_some() || scrolling.is_some() || testing {
                     continue;
                 }
                 let purpose = match action {
@@ -278,6 +280,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             || (msg.hwnd == control && msg.message == WM_TIMER && msg.wParam.0 == TICK_TIMER)
             || time.saturating_sub(last_tick) >= 250;
         let mut notify = |notice| report(FromHelper::Notice(notice));
+        let mut ended = false;
         if let Some(active) = &capture {
             let mut result = active.finished(tick, &mut output, &mut board, &mut custom_colors);
             if result == Ok(false) && !active.paused() {
@@ -289,24 +292,47 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 report(FromHelper::AnnotatePrefs(prefs));
             }
             if result != Ok(false) {
+                let long = active.scroll().filter(|_| result == Ok(true));
                 capture = None;
                 recognition.end_capture();
-                if let Some(ids) = hidden.take() {
-                    board.restore_after_capture(&ids);
+                if let Some((region, topmost)) = long {
+                    // A pin over the region would be in every frame.
+                    hidden.get_or_insert_with(|| board.hide_visible_for_capture());
+                    recognition.follow(&board);
+                    match scroll::Scrolling::open(region, topmost) {
+                        Ok(opened) => scrolling = Some(opened),
+                        Err(notice) => result = Err(notice),
+                    }
                 }
-                #[cfg(feature = "shot-test-actions")]
-                screen.restore_after_capture();
+                ended = scrolling.is_none();
                 if let Err(notice) = result {
                     report(FromHelper::Notice(notice));
                 }
             }
+        } else if let Some(active) = &mut scrolling {
+            let result = active.poll(tick, &mut board);
+            if result != Ok(false) {
+                scrolling = None;
+                ended = true;
+                if let Err(notice) = result {
+                    report(FromHelper::Notice(notice));
+                }
+            }
+        }
+        if ended {
+            if let Some(ids) = hidden.take() {
+                board.restore_after_capture(&ids);
+            }
+            #[cfg(feature = "shot-test-actions")]
+            screen.restore_after_capture();
         }
         output.after_dispatch();
         // The answer to a press goes out before anything that comes of it.
         if unanswered {
             desk.poll_again();
         } else {
-            desk.poll(&mut board, capture.is_some(), time, &mut notify);
+            let busy = capture.is_some() || scrolling.is_some();
+            desk.poll(&mut board, busy, time, &mut notify);
         }
         let copying = board.poll_copies(time);
         let copying = recognition.poll(&board, time, &mut notify) || copying;
@@ -332,6 +358,9 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         let state = State::default();
         let state = desk.merge_state(recognition.merge_state(state));
         let state = capture
+            .as_ref()
+            .map_or(state, |active| active.merge_state(state));
+        let state = scrolling
             .as_ref()
             .map_or(state, |active| active.merge_state(state));
         let state = output.merge_state(board.merge_state(state));

@@ -17,6 +17,7 @@ pub(crate) static NATIVE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub use board::{MenuProvider, Original, PinBoard};
 pub use display::{enumerate_displays, monitor_work_at_cursor, pin_from_shot};
 pub use hud::Hud;
+pub(crate) use surface::upload;
 pub use window::PinWindow;
 
 use ft_shot_core::notice::Notice;
@@ -27,12 +28,12 @@ use windows::{
     },
 };
 
-struct Class(std::sync::Mutex<bool>);
+pub(crate) struct Class(std::sync::Mutex<bool>);
 impl Class {
-    const fn new() -> Self {
+    pub const fn new() -> Self {
         Self(std::sync::Mutex::new(false))
     }
-    fn register(&self, name: PCWSTR, proc: WNDPROC) -> Result<(), Notice> {
+    pub fn register(&self, name: PCWSTR, proc: WNDPROC) -> Result<(), Notice> {
         let mut registered = self.0.lock().map_err(|_| Notice::OutOfMemory)?;
         if !*registered {
             crate::register(name, proc).map_err(|_| Notice::OutOfMemory)?;
@@ -42,10 +43,10 @@ impl Class {
     }
 }
 
-struct Window(HWND);
+pub(crate) struct Window(HWND);
 
 impl Window {
-    fn new(class: PCWSTR, extra: WINDOW_EX_STYLE) -> Result<Self, Notice> {
+    pub fn new(class: PCWSTR, extra: WINDOW_EX_STYLE) -> Result<Self, Notice> {
         // Hidden until the first successful upload. No private class DC.
         // https://learn.microsoft.com/windows/win32/winmsg/extended-window-styles
         unsafe {
@@ -69,7 +70,11 @@ impl Window {
         }
     }
 
-    fn show(&self, topmost: bool) -> Result<(), Notice> {
+    pub fn hwnd(&self) -> HWND {
+        self.0
+    }
+
+    pub fn show(&self, topmost: bool) -> Result<(), Notice> {
         let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
         // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setwindowpos
         unsafe {

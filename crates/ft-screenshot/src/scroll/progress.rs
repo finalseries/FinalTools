@@ -1,0 +1,107 @@
+//! What the frames so far amount to, and what to say about it.
+use ft_shot_core::{
+    notice::Notice,
+    region::DesktopRect,
+    stitch::{Error, Step, Stitcher},
+};
+
+/// A frame in the middle of a redraw fits nothing, and the next one does.
+const PATIENCE: u64 = 400;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Start,
+    Size(usize, usize),
+    Behind,
+    Lost,
+    Full,
+}
+
+impl Status {
+    pub fn text(&self) -> String {
+        match self {
+            Self::Start => "向下滚动页面",
+            Self::Size(width, height) => return format!("{width} × {height}"),
+            Self::Behind => "请继续向下滚动",
+            Self::Lost => "接不上，请往回滚一点",
+            Self::Full => "已到长度上限，请完成",
+        }
+        .to_owned()
+    }
+}
+
+pub struct Progress {
+    size: (usize, usize),
+    picture: Option<Stitcher>,
+    status: Status,
+    /// Since when no frame fits.
+    lost: Option<u64>,
+}
+
+impl Progress {
+    pub fn new(region: DesktopRect) -> Self {
+        Self {
+            size: (region.width() as usize, region.height() as usize),
+            picture: None,
+            status: Status::Start,
+            lost: None,
+        }
+    }
+
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    pub fn started(&self) -> bool {
+        self.picture.is_some()
+    }
+
+    /// Only the first frame can fail. Later ones leave the picture as it is.
+    pub fn frame(&mut self, bgra: &[u8], now: u64) -> Result<(), Notice> {
+        let (width, height) = self.size;
+        let Some(picture) = &mut self.picture else {
+            let first = Stitcher::new(width, height, bgra).map_err(|e| match e {
+                Error::Size => Notice::CaptureFailed,
+                Error::OutOfMemory => Notice::OutOfMemory,
+            })?;
+            self.picture = Some(first);
+            return Ok(());
+        };
+        let step = picture.feed(bgra);
+        let now_high = picture.height();
+        self.status = match step {
+            Ok(Step::Still | Step::Added(_)) if now_high == height => Status::Start,
+            Ok(Step::Still | Step::Added(_)) => Status::Size(width, now_high),
+            Ok(Step::Behind) => Status::Behind,
+            Ok(Step::Full) | Err(Error::OutOfMemory) => Status::Full,
+            Ok(Step::Lost) | Err(Error::Size) => {
+                self.missed(now);
+                return Ok(());
+            }
+        };
+        self.lost = None;
+        Ok(())
+    }
+
+    /// There was no frame, or none that fits.
+    pub fn missed(&mut self, now: u64) {
+        let since = *self.lost.get_or_insert(now);
+        if now.saturating_sub(since) >= PATIENCE {
+            self.status = Status::Lost;
+        }
+    }
+
+    /// The picture, once. An error leaves it here for another try.
+    pub fn finish(&mut self) -> Result<Option<(usize, usize, Vec<u8>)>, Notice> {
+        let Some(picture) = &self.picture else {
+            return Ok(None);
+        };
+        // A pin copies it. Look for the room while nothing is given away yet.
+        let mut probe = Vec::<u8>::new();
+        probe
+            .try_reserve_exact(picture.width() * picture.height() * 4 + 64)
+            .map_err(|_| Notice::OutOfMemory)?;
+        drop(probe);
+        Ok(self.picture.take().map(Stitcher::finish))
+    }
+}

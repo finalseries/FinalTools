@@ -157,14 +157,25 @@ pub(super) fn present(
     origin: POINT,
     alpha: u8,
 ) -> Result<(), Notice> {
-    let dib = Dib::new(surface.width(), surface.height())?;
-    let src = surface.bgra();
-    // SAFETY: RenderedSurface and Dib both enforce width * height * 4.
-    assert_eq!(dib.len, src.len());
+    let size = (surface.width(), surface.height());
+    upload(hwnd, size, surface.bgra(), origin, alpha)
+}
+
+/// Premultiplied pixels for a layered window, with its place and size.
+pub(crate) fn upload(
+    hwnd: HWND,
+    (width, height): (i32, i32),
+    bgra: &[u8],
+    origin: POINT,
+    alpha: u8,
+) -> Result<(), Notice> {
+    let dib = Dib::new(width, height)?;
+    // SAFETY: Dib has width * height * 4 bytes, and so have the pixels.
+    assert_eq!(dib.len, bgra.len());
     unsafe {
         dib.bits
             .as_ptr()
-            .copy_from_nonoverlapping(src.as_ptr(), dib.len);
+            .copy_from_nonoverlapping(bgra.as_ptr(), dib.len);
     }
     dib.upload(hwnd, origin, alpha)
 }

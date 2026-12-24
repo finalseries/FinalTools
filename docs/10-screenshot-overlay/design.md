@@ -8,7 +8,7 @@ loupe, and the right button as a way out. This document says what the screen doe
 
 | Row | Contents, from left to right |
 | --- | --- |
-| Main, always there | **Capture**, a grip, the nine tools from the arrow on, undo and redo, text recognition, pin, save, the bin, and select and move at the far right |
+| Main, always there | **Capture**, a grip, the nine tools from the arrow on, undo and redo, long picture, text recognition, pin, save, the bin, and select and move at the far right |
 | Second, only for a tool or a layer at hand | Size; colour; which layer is selected, one up, one down, delete |
 
 - **Capture** is the one wide, filled button. It copies the picture and closes, as Enter does.

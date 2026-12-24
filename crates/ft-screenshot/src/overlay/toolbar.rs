@@ -20,6 +20,8 @@ pub(super) enum Button {
     Tool(Tool),
     Undo,
     Redo,
+    /// Goes on over the live screen, while the user scrolls.
+    Scroll,
     Recognize,
     Output(Selection),
     SaveAs,
@@ -75,6 +77,7 @@ impl Button {
             },
             Button::Undo => "撤销 Ctrl+Z",
             Button::Redo => "重做 Ctrl+Y",
+            Button::Scroll => "长截图",
             Button::Recognize => "识别文字",
             Button::Output(Selection::Copy) => "复制到剪贴板 Enter",
             Button::Output(Selection::Pin) => "贴图",
@@ -147,6 +150,7 @@ fn main_row(recovery: bool) -> impl Iterator<Item = (Piece, i32)> {
     .chain([rule, button(Button::Undo), button(Button::Redo), rule])
     .chain(
         [
+            Button::Scroll,
             Button::Recognize,
             Button::Output(Selection::Pin),
             Button::Output(Selection::Save),
