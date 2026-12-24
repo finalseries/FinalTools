@@ -674,8 +674,22 @@ fn page_event(page: PageId, event: &Event) {
             guide::GuideSaid::Done => dirty(),
         },
         PageId::PluginStore | PageId::PluginsInstalled => {
-            let _ = plugins::event(event);
+            if let Some(id) = plugins::to_manage(event) {
+                manage_plugin(&id);
+            } else if !plugins::event(event) && matches!(event, Event::Escape(_)) {
+                // An Esc the page has no use for is the window's, as anywhere else on it.
+                on_told(Told::Ui(Event::Leave));
+            }
         }
+    }
+}
+
+/// 前往管理 on 商店: 已安装 opens with plug-in `id` chosen.
+fn manage_plugin(id: &str) {
+    switch_to(PageId::PluginsInstalled);
+    if shows(PageId::PluginsInstalled) {
+        plugins::choose_installed(id);
+        dirty();
     }
 }
 
@@ -2503,7 +2517,27 @@ pub fn test_lines() -> String {
     let pages = pages_shown().iter().map(|p| p.title()).collect::<Vec<_>>().join(",");
     let mut out = format!("settings_open\t1\nsettings_pages\t{pages}\nsettings_page\t{}\nsettings_recording\t{}\nsettings_moving\t{}\n", page.title(), u8::from(recording()), u8::from(WAY.with(|w| w.get()).is_some()));
     let (mut texts, mut headings) = (0, 0);
-    for item in &build_scene().items {
+    // A catalogue says what is on its rows; the one that is open is headed by its name.
+    let mut items = Vec::new();
+    for item in build_scene().items {
+        let Item::Catalog { id, rows, open, empty } = item else {
+            items.push(item);
+            continue;
+        };
+        out.push_str(&format!("settings_list_{id}\t{}\t{}\n", open.map_or(-1, |r| r as i64), rows.len()));
+        if rows.is_empty() {
+            items.extend(empty);
+        }
+        for (r, row) in rows.into_iter().enumerate() {
+            if open == Some(r) {
+                items.extend([Item::Heading(row.name), kit::note(&row.detail)]);
+            } else if let kit::End::Mark(mark) = &row.end {
+                items.push(kit::note(mark));
+            }
+            items.extend(row.under);
+        }
+    }
+    for item in &items {
         match item {
             Item::Text { text, .. } if !text.is_empty() => {
                 out.push_str(&format!("settings_text_{texts}\t{}\n", esc(text)));
@@ -2779,7 +2813,8 @@ mod tests {
             assert_eq!(shown_page(), Some(PageId::PluginStore));
             assert_eq!(column(&scene), (vec![("插件".to_string(), vec!["商店".to_string(), "已安装".to_string()])], vec!["商店".to_string()]));
             assert_eq!((scene.chip.as_str(), scene.home.as_deref(), scene.in_settings), ("管理中心", None, false));
-            assert!(scene.items.contains(&kit::warn(ft_plugin_store::text::STORE_OFF)), "{:?}", scene.items);
+            let off = kit::warn(ft_plugin_store::text::STORE_OFF);
+            assert!(scene.items.iter().any(|i| matches!(i, Item::Catalog { rows, empty, .. } if rows.is_empty() && empty.contains(&off))), "{:?}", scene.items);
             assert_ne!(scene.page, before, "a new visit begins");
             // A page that is not listed here keeps the page shown.
             go(PageId::Commands);
@@ -2855,6 +2890,17 @@ mod tests {
             FROM_INPUT.with(|f| f.set(false));
             told(Event::Leave);
             assert_eq!((shown_page(), backs()), (None, 1));
+            // Esc on 商店 empties its search first; with nothing left to take back there it is the window's.
+            shown_on(PageId::PluginStore);
+            told(Event::Typed(plugins::ids::SEARCH, "x".to_string()));
+            told(Event::Escape(plugins::ids::SEARCH));
+            assert_eq!((shown_page(), backs()), (Some(PageId::PluginStore), 1));
+            told(Event::Escape(plugins::ids::SEARCH));
+            assert_eq!((shown_page(), backs()), (None, 2));
+            // 前往管理 leads to 已安装.
+            shown_on(PageId::PluginStore);
+            manage_plugin("echo");
+            assert_eq!(shown_page(), Some(PageId::PluginsInstalled));
         })
         .join()
         .unwrap();

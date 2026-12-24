@@ -2,8 +2,10 @@
 //! contents, no hotkey, no tray, no data folder, no clipboard. A picture taken of the rectangle printed shows nothing
 //! else of the desktop.
 //!
-//! `cargo run -p ft-launcher-win --example glass_gallery -- <input|panel|form|menu|page|history|centre|manage>
+//! `cargo run -p ft-launcher-win --example glass_gallery -- <input|panel|form|menu|page|history|centre|manage|store>
 //! <light|dark> [solid|contrast] [<seconds>]`. It takes no focus and ends by itself after the seconds given (20 at first).
+//! `store` is the program's own page over a made-up store, to be clicked; `small` gives it the smallest window, and
+//! `open=<row>`, `press=<row>`, `done=<row>`, `failed=<row>` or `busy=<row>` how it starts.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -781,6 +783,222 @@ fn show(hwnd: isize, wide: f32, high: f32, palette: &Palette) {
     }
 }
 
+/// 商店 as the program draws it, over a store made up here: an install takes a moment, and the last one fails.
+mod store {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    use centre::Event;
+    use ft_launcher_win::centre::plugins::{
+        self, ids, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsHooks, PluginsNow,
+    };
+    use ft_plugin_store::index::{self, EntryFile, File, PackageFile};
+    use ft_plugin_store::{text, RELEASES};
+
+    thread_local! {
+        static NOW: RefCell<Option<PluginsNow>> = const { RefCell::new(None) };
+        static FOCUS: Cell<Option<(centre::Id, u32)>> = const { Cell::new(None) };
+        pub static WINDOW: RefCell<Option<centre::CentreHandle>> = const { RefCell::new(None) };
+    }
+
+    type Made = (&'static str, &'static str, &'static str, u64, bool, &'static [&'static str], &'static str);
+    const MADE: [Made; 5] = [
+        ("display", "显示器", "0.1.1", 506, false, &["显示器", "亮度", "display", "brightness", "ld"], "调整显示器的亮度、刷新率和 HDR，查看型号和规格，一键关闭屏幕。多个显示器可以一起调。不联网，不需要驱动。"),
+        ("imagegen", "AI 生图", "0.3.0", 825, false, &["生图", "imagegen", "画图", "banana"], "用你的 ChatGPT 订阅、OpenAI 密钥或 Gemini 密钥（Nano Banana）生图：打一句话，按一次画一张，存进「下载」文件夹；可以拖入参考图，也可以拿生成的图继续改。提示词和参考图会发给你选的那一家；用订阅时算进订阅用量，用密钥时按那一家的价格计费。"),
+        ("roon", "Roon 控制", "0.4.0", 588, true, &["roon", "音乐"], "不打开 Roon 也能看正在播放的歌曲和封面，搜索并播放专辑和歌曲，暂停、切歌、随机、循环，看播放队列，切换和分组播放区域，调每个设备的音量。可以设全局快捷键，不打开面板就暂停和切歌，所以会在后台运行。需要局域网里有 Roon Server，第一次使用要在 Roon 的扩展设置里启用。不是 Roon Labs 的产品。"),
+        ("tinyimg", "TinyImg", "0.3.1", 1002, false, &["tinyimg", "压缩图片", "图片压缩"], "把 PNG、JPG、WebP 图片压小，自动存成原图旁边的 <名>.min.<扩展名>，也可以选择替换原图（原图移到回收站）；可以限制每张的大小和最长边，对比压缩前后。默认在本机压缩、不联网；填入自己的 API 密钥后可使用 Tinify 压缩服务。"),
+        ("volume", "音量", "0.1.0", 404, false, &["音量", "volume"], "分别调整播放设备和每个应用的音量，一键静音。不联网，不录音，不读取正在播放的内容。"),
+    ];
+
+    fn installed(id: &str, name: &str, version: &str, keywords: &[&str]) -> InstalledNow {
+        InstalledNow {
+            id: id.into(),
+            name: name.into(),
+            version: ft_plugin_core::version::Version::parse(version).expect("a version"),
+            author: "FinalTools".into(),
+            description: String::new(),
+            keywords: keywords.iter().map(|k| (*k).to_string()).collect(),
+            custom_keywords: false,
+            enabled: Some(true),
+            background: false,
+            stays: false,
+            running: false,
+            memory: None,
+            hand_made: false,
+            place: String::new(),
+            may_run: true,
+            update: None,
+        }
+    }
+
+    fn with<R>(f: impl FnOnce(&mut PluginsNow) -> R) -> R {
+        NOW.with(|n| f(n.borrow_mut().as_mut().expect("the store")))
+    }
+
+    fn begun(id: &str) {
+        let name = MADE.iter().find(|m| m.0 == id).expect("a plug-in").1;
+        with(|n| {
+            (n.busy, n.busy_plugin, n.outcome) =
+                (Some(text::downloading(name)), Some(id.into()), None);
+        });
+    }
+
+    fn came(id: &str, ok: bool) {
+        let m = MADE.iter().find(|m| m.0 == id).expect("a plug-in");
+        let new = installed(m.0, m.1, m.2, m.5);
+        with(|n| {
+            (n.busy, n.busy_plugin) = (None, None);
+            let said = if ok {
+                text::installed(m.1, &new.version)
+            } else {
+                text::DOWNLOAD_FAILED.into()
+            };
+            n.outcome = Some(LastStep {
+                plugin: Some(id.into()),
+                ok,
+                text: said,
+            });
+            if ok {
+                n.installed.retain(|p| p.id != id);
+                n.installed.push(new);
+            }
+        });
+    }
+
+    fn act(a: PluginsAct) -> PluginsNow {
+        if let PluginsAct::Install { id, .. } = a {
+            begun(&id);
+        }
+        with(|n| n.clone())
+    }
+
+    /// The page over the made-up store.
+    pub fn start() {
+        let plugins = MADE
+            .iter()
+            .map(|(id, name, version, kb, background, keywords, what)| EntryFile {
+                id: (*id).into(),
+                name: (*name).into(),
+                version: (*version).into(),
+                author: "FinalTools".into(),
+                description: (*what).into(),
+                api: ft_plugin_core::API,
+                keywords: keywords.iter().map(|k| (*k).to_string()).collect(),
+                permissions: Default::default(),
+                panel: true,
+                background: *background,
+                icon: None,
+                package: PackageFile {
+                    url: format!("{RELEASES}/download/t/{id}.zip"),
+                    size: kb << 10,
+                    sha256: "ab".repeat(32),
+                },
+            })
+            .collect();
+        let list = index::encode(&File {
+            v: 1,
+            generated: 0,
+            plugins,
+        });
+        let entries = index::decode(&list, RELEASES).expect("the list").plugins;
+        NOW.with(|n| {
+            *n.borrow_mut() = Some(PluginsNow {
+                shot: ft_shot_core::watch::Status::Enabled,
+                store_allowed: true,
+                offline: None,
+                index: IndexNow::Ready {
+                    entries,
+                    age_secs: 0,
+                    refresh_failed: None,
+                },
+                installed: vec![
+                    installed("roon", "Roon 控制", "0.3.0", &["roon"]),
+                    installed("tinyimg", "TinyImg", "0.3.1", &["tinyimg"]),
+                ],
+                broken: Vec::new(),
+                wanted: Vec::new(),
+                busy: None,
+                busy_plugin: None,
+                alerts: Vec::new(),
+                outcome: None,
+            });
+        });
+        plugins::install(PluginsHooks {
+            current: || Some(with(|n| n.clone())),
+            act,
+            leave: || {},
+        });
+        assert!(plugins::create(ft_launcher_win::centre::PageId::PluginStore));
+    }
+
+    /// The page as `args` have it, once it was drawn: a row is brought into sight as it opens.
+    pub fn show(args: &[String]) {
+        for arg in args {
+            let Some((what, row)) = arg.split_once('=') else {
+                continue;
+            };
+            let row: usize = row.parse().expect("a row");
+            match what {
+                "open" => said(&Event::Select(ids::STORE_LIST, row)),
+                "press" => said(&Event::Press(ids::STORE_LIST, row)),
+                "busy" => begun(MADE[row].0),
+                "done" => came(MADE[row].0, true),
+                "failed" => came(MADE[row].0, false),
+                _ => panic!("{arg}"),
+            }
+        }
+        drawn_again();
+    }
+
+    fn drawn_again() {
+        plugins::refresh();
+        if let Some(window) = WINDOW.with(|w| w.borrow().clone()) {
+            window.refresh();
+        }
+    }
+
+    fn said(event: &Event) {
+        plugins::event(event);
+        if matches!(event, Event::Press(..)) {
+            FOCUS.with(|f| f.set(Some((ids::CLOSE, f.get().map_or(1, |(_, n)| n + 1)))));
+        }
+    }
+
+    pub struct Host(pub super::Centre);
+
+    impl centre::CentreHost for Host {
+        fn scene(&self) -> Rc<centre::Scene> {
+            let mut scene = (*centre::CentreHost::scene(&self.0)).clone();
+            for page in scene.nav.iter_mut().flat_map(|g| &mut g.pages) {
+                page.selected = page.key == 4;
+            }
+            scene.title = text::STORE.into();
+            scene.items.clear();
+            plugins::items(&mut scene.items);
+            scene.focus = FOCUS.with(|f| f.get());
+            Rc::new(scene)
+        }
+
+        fn event(&self, event: Event) {
+            said(&event);
+            drawn_again();
+        }
+
+        fn logo(&self, side: u32) -> Option<Picture> {
+            centre::CentreHost::logo(&self.0, side)
+        }
+    }
+
+    /// The install under way, if any, comes to its end.
+    pub fn go_on() {
+        let Some(id) = with(|n| n.busy_plugin.clone()) else {
+            return;
+        };
+        came(&id, id != "volume");
+        drawn_again();
+    }
+}
+
 /// Opens the backdrop, then does `next`.
 fn backdrop(cx: &mut App, next: impl FnOnce(&mut App) + 'static) {
     let options = WindowOptions {
@@ -859,6 +1077,45 @@ fn main() {
                     show(h.hwnd(), 940.0, 660.0, &palette);
                 },
             ),
+            "store" => {
+                store::start();
+                let small = args.iter().any(|a| a == "small");
+                let busy = args.iter().any(|a| a.starts_with("busy="));
+                centre::open(
+                    cx,
+                    Rc::new(store::Host(Centre(
+                        if dark { Shade::Dark } else { Shade::Light },
+                        true,
+                    ))),
+                    "FinalTools",
+                    move |h| {
+                        let h = h.expect("the window");
+                        h.set_rounded(true);
+                        let size = if small {
+                            centre::MIN_SIZE
+                        } else {
+                            centre::DEFAULT_SIZE
+                        };
+                        show(h.hwnd(), size.0, size.1, &palette);
+                        store::WINDOW.with(|w| *w.borrow_mut() = Some(h));
+                    },
+                );
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(700))
+                        .await;
+                    cx.update(|_| store::show(&args[1..]));
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1_800))
+                            .await;
+                        if !busy {
+                            cx.update(|_| store::go_on());
+                        }
+                    }
+                })
+                .detach();
+            }
             "panel" => input::open(
                 cx,
                 Rc::new(Input {

@@ -117,12 +117,47 @@ pub struct Button {
     pub id: Id,
     pub label: String,
     pub enabled: bool,
+    /// What the page is there for: filled with the accent.
+    pub strong: bool,
 }
 
 impl Button {
     pub fn new(id: Id, label: impl Into<String>) -> Button {
-        Button { id, label: label.into(), enabled: true }
+        Button { id, label: label.into(), enabled: true, strong: false }
     }
+}
+
+/// What the closed row of an [`Offer`] ends with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    /// A button: a press is [`Event::Press`] with the row's place.
+    Act { label: String, enabled: bool },
+    /// A word on how it stands; an empty one takes no room.
+    Mark(String),
+}
+
+impl Default for End {
+    fn default() -> End {
+        End::Mark(String::new())
+    }
+}
+
+/// One row of a [`Item::Catalog`]: a line that opens in place onto what is `under` it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Offer {
+    /// What tells it from the others: the keyboard stays with it while rows come and go around it.
+    pub key: String,
+    pub name: String,
+    /// Smaller, after the name.
+    pub detail: String,
+    /// Each in a small frame, after that.
+    pub tags: Vec<String>,
+    /// One line under the name while the row is closed, cut where the row ends.
+    pub brief: String,
+    pub end: End,
+    /// Texts, buttons and, as a hairline, gaps: all there is to say while the row is open, what came of the last step
+    /// while it is closed.
+    pub under: Vec<Item>,
 }
 
 /// One thing on a page, top to bottom.
@@ -149,8 +184,28 @@ pub enum Item {
     /// [`Event::Dragged`]. Esc, letting go outside the list, the rows changing under the drag, the window going
     /// inactive, or the pointer seen moving with its button up (the release went elsewhere), each drops nothing.
     List { id: Id, rows: Vec<Row>, selected: Option<usize>, visible: u8, two_lines: bool, empty: String, sortable: bool },
+    /// Things to choose from, each a row that opens in place, one at a time. It scrolls with the page: a row opened is
+    /// brought into sight whole, its foot first. A press on a row (or Enter or Space on it) is [`Event::Select`], whether
+    /// it is open or not; Esc anywhere on it is [`Event::Escape`]; the arrows, Home and End walk the rows. The keyboard
+    /// goes from a button under a row to the row itself as the row closes. With no row it shows `empty`: texts and
+    /// buttons.
+    Catalog { id: Id, rows: Vec<Offer>, open: Option<usize>, empty: Vec<Item> },
     /// A text to read, in a box `rows` lines high that scrolls.
     Box { text: String, rows: u8 },
+}
+
+impl Item {
+    /// The buttons it shows, those under a catalogue's rows too.
+    fn all_buttons(&self) -> Vec<&Button> {
+        match self {
+            Item::Buttons(buttons) => buttons.iter().collect(),
+            Item::Catalog { rows, empty, .. } => {
+                let shown = if rows.is_empty() { empty.iter().collect::<Vec<_>>() } else { rows.iter().flat_map(|r| &r.under).collect() };
+                shown.into_iter().flat_map(Item::all_buttons).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// One page in the column.
@@ -244,8 +299,10 @@ pub enum Event {
     Click(Id),
     /// Option `usize` of a choice.
     Choose(Id, usize),
-    /// Row `usize` of a list.
+    /// Row `usize` of a list or a catalogue.
     Select(Id, usize),
+    /// The button at the end of row `usize` of a catalogue.
+    Press(Id, usize),
     /// Row `from` of a sortable list let go so that it stands at `to` (the list's indices after the move), with
     /// `was`, the first line of every row as the list stood when the drag began: the host checks that it still
     /// shows that list before it moves anything. Never told for a drag that ends where it began, nor for one whose
@@ -258,7 +315,7 @@ pub enum Event {
     Cut(Id),
     /// Enter in a field, outside a composition.
     Enter(Id),
-    /// Esc in a field, outside a composition.
+    /// Esc in a field, outside a composition, or on a catalogue.
     Escape(Id),
     /// A field got the keyboard.
     Focus(Id),
@@ -367,6 +424,18 @@ impl Render for Ghost {
     }
 }
 
+/// A catalogue as the window last drew it.
+#[derive(Default)]
+struct Shelf {
+    /// The key of the row that was open, and the buttons under it.
+    open: Option<String>,
+    under: Vec<Id>,
+    /// The keys of the closed rows with something under them.
+    said: Vec<String>,
+    /// The keyboard's place on each row, by the row's key.
+    heads: HashMap<String, FocusHandle>,
+}
+
 pub struct Centre {
     host: Rc<dyn CentreHost>,
     page: u32,
@@ -374,6 +443,9 @@ pub struct Centre {
     lists: HashMap<Id, (UniformListScrollHandle, Option<usize>)>,
     /// The buttons of the page, so that the host can name one to give the keyboard to.
     buttons: HashMap<Id, FocusHandle>,
+    shelves: HashMap<Id, Shelf>,
+    /// The catalogue's row to bring into sight in the frame being made, by its key.
+    follow: Option<(Id, String)>,
     /// The last [`Scene::focus`] carried out: its number and its button, which draws as the one the keyboard is on
     /// for as long as it is.
     focus_given: Option<(Id, u32)>,
@@ -564,15 +636,24 @@ struct Line {
     notes: Vec<usize>,
 }
 
-/// Laid over a child of what `scroll` scrolls: once it is placed, the least scrolling that brings it whole into sight.
-fn into_sight(scroll: &ScrollHandle) -> impl IntoElement {
+/// Which end of something higher than the view is seen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum First {
+    Top,
+    Foot,
+}
+
+/// Laid over a child of what `scroll` scrolls: once it is placed, the least scrolling that brings it whole into sight,
+/// or this end of it when it is too high for that.
+fn into_sight(scroll: &ScrollHandle, first: First) -> impl IntoElement {
     const ROOM: Pixels = px(8.0);
     let scroll = scroll.clone();
     canvas(
         move |at: Bounds<Pixels>, window, _| {
             let seen = scroll.bounds();
             let up = (seen.bottom() - ROOM - at.bottom()).min(px(0.0));
-            let down = (seen.top() + ROOM - at.top() - up).max(px(0.0));
+            let too_high = at.size.height + ROOM * 2.0 > seen.size.height;
+            let down = if first == First::Foot && too_high { (seen.bottom() - ROOM - at.bottom()).max(px(0.0)) } else { (seen.top() + ROOM - at.top() - up).max(px(0.0)) };
             let by = up + down;
             if by != px(0.0) {
                 scroll.set_offset(scroll.offset() + point(px(0.0), by));
@@ -595,7 +676,7 @@ enum Part {
     Card(Vec<Line>),
     /// Texts and buttons with no setting among them, on the ground.
     Loose(Vec<usize>),
-    /// A list or a box of text, which is a card of its own.
+    /// A list, a catalogue or a box of text, which is a card of its own.
     Own(usize),
 }
 
@@ -609,7 +690,11 @@ fn parts(items: &[Item]) -> Vec<(bool, Part)> {
         }
         let mut run = std::mem::take(run);
         let is_text = |at: &usize| matches!(items[*at], Item::Text { .. });
-        let setting = |at: &usize| matches!(items[*at], Item::Switch { .. } | Item::Choice { .. } | Item::Field { .. } | Item::Hotkey { .. });
+        // A field with no name sets nothing: it is what the page is searched with, and lies on the ground.
+        let setting = |at: &usize| match &items[*at] {
+            Item::Field { label, .. } => !label.is_empty(),
+            item => matches!(item, Item::Switch { .. } | Item::Choice { .. } | Item::Hotkey { .. }),
+        };
         let acted_on = |i: usize| is_text(&run[i]) && run.get(i + 1).is_some_and(|next| matches!(items[*next], Item::Buttons(_)));
         let Some(first) = (0..run.len()).find(|&i| setting(&run[i]) || acted_on(i)) else {
             out.push((std::mem::take(apart), Part::Loose(run)));
@@ -635,7 +720,7 @@ fn parts(items: &[Item]) -> Vec<(bool, Part)> {
                 flush(&mut run, &mut apart, items, &mut out);
                 apart = true;
             }
-            Item::List { .. } | Item::Box { .. } => {
+            Item::List { .. } | Item::Catalog { .. } | Item::Box { .. } => {
                 flush(&mut run, &mut apart, items, &mut out);
                 out.push((std::mem::take(&mut apart), Part::Own(at)));
             }
@@ -699,6 +784,8 @@ impl Centre {
             fields: HashMap::new(),
             lists: HashMap::new(),
             buttons: HashMap::new(),
+            shelves: HashMap::new(),
+            follow: None,
             focus_given: None,
             scroll: ScrollHandle::new(),
             nav_scroll: ScrollHandle::new(),
@@ -870,7 +957,7 @@ impl Centre {
                 option(("ft-nav", key as usize), look, p.selected, move |_| host.event(Event::Page(key)))
                     .debug_selector(move || format!("ft-nav-{key}"))
                     .relative()
-                    .children((p.selected && reveal).then(|| into_sight(&self.nav_scroll)))
+                    .children((p.selected && reveal).then(|| into_sight(&self.nav_scroll, First::Top)))
                     .h(px(if p.note.is_empty() { NAV_ROW } else { NAV_ROW_TWO }))
                     .flex_none()
                     .flex()
@@ -1037,6 +1124,12 @@ impl Centre {
         Some(made.child(shared(text)).into_any_element())
     }
 
+    /// The look of the button a page is there for.
+    fn strong(d: Stateful<Div>, look: &Look) -> Stateful<Div> {
+        let on_accent = look.on_accent;
+        d.accented(&look.t).text_color(on_accent).hover(move |s| s.border_color(on_accent.opacity(0.6)))
+    }
+
     /// The buttons of one item.
     fn buttons(&mut self, item: &Item, on_card: bool, look: &Look, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Item::Buttons(buttons) = item else { return Vec::new() };
@@ -1058,15 +1151,18 @@ impl Centre {
                 let focus = self.buttons.entry(id).or_insert_with(|| button_focus(cx)).clone();
                 // The button the host gave the keyboard to shows it, however the keyboard got there: Enter presses it.
                 let named = self.focus_given.is_some_and(|(given, _)| given == id) && focus.is_focused(window);
-                Self::shape(base(pressable(("ft-button", id as usize), look, move |_| host.event(Event::Click(id)))), on_card, &t)
-                    .track_focus(&focus)
-                    .relative()
-                    .children((self.reveal == Some(id)).then(|| into_sight(&self.scroll)))
+                let made = base(option(("ft-button", id as usize), look, b.strong, move |_| host.event(Event::Click(id)))).track_focus(&focus).relative();
+                if b.strong {
+                    Self::strong(made, look).child(shared(&b.label)).into_any_element()
+                } else {
+                    Self::shape(made, on_card, &t)
+                    .children((self.reveal == Some(id)).then(|| into_sight(&self.scroll, First::Top)))
                     .when(named, |d| d.border_color(look.accent))
                     .text_color(t.text)
                     .hover(|s| glass::lit(s, &t, if on_card { look.hover } else { look.raised_hover }))
                     .child(shared(&b.label))
                     .into_any_element()
+                }
             } else {
                 base(div().id(("ft-button", id as usize))).border_1().border_color(t.line).text_color(t.disabled).child(shared(&b.label)).into_any_element()
             });
@@ -1139,8 +1235,8 @@ impl Centre {
         }
     }
 
-    /// The box of a text field, on a card.
-    fn field_box(&self, id: Id, wide: bool, look: &Look, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+    /// The box of a text field.
+    fn field_box(&self, id: Id, wide: bool, on_card: bool, look: &Look, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let t = look.t;
         let field = self.fields.get(&id)?.field.clone();
         let focused = field.focus_handle(cx).is_focused(window);
@@ -1153,8 +1249,8 @@ impl Centre {
                 .items_center()
                 .px(px(8.0))
                 .rounded(px(FIELD_RADIUS))
-                .border_1()
-                .border_color(if focused { look.accent } else { t.edge })
+                .map(|d| Self::shape(d, on_card, &t))
+                .when(focused, |d| d.border_color(look.accent))
                 .text_size(px(FONT))
                 .line_height(px(20.0))
                 .when(wide, |d| d.w_full())
@@ -1220,7 +1316,7 @@ impl Centre {
                     div().flex().flex_col().gap(px(6.0)).children(head).child(made).into_any_element()
                 })
             }
-            Some(Item::Field { id, label, hint, wide, .. }) => self.field_box(*id, *wide, look, window, cx).map(|boxed| {
+            Some(Item::Field { id, label, hint, wide, .. }) => self.field_box(*id, *wide, true, look, window, cx).map(|boxed| {
                 let short = about_wide(hint) <= HINT_WIDE;
                 let hint = (!hint.is_empty()).then(|| div().flex_none().text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(t.secondary).child(shared(hint)));
                 if *wide {
@@ -1260,6 +1356,206 @@ impl Centre {
         };
         let notes = line.notes.iter().filter_map(|at| Self::text(&items[*at], look));
         div().w_full().flex().flex_col().gap(px(4.0)).px(px(CARD_PAD)).py(px(CARD_ROW_PAD)).children(first).children(notes).into_any_element()
+    }
+
+    /// What a catalogue does on its own as the scene changes: the row that opened is to be brought into sight, and the
+    /// keyboard goes from the buttons under the row that closed to that row.
+    fn follow_shelves(&mut self, scene: &Scene, window: &mut Window, cx: &mut Context<Self>) {
+        for item in &scene.items {
+            let Item::Catalog { id, rows, open, .. } = item else { continue };
+            let shelf = self.shelves.entry(*id).or_default();
+            for r in rows {
+                shelf.heads.entry(r.key.clone()).or_insert_with(|| button_focus(cx));
+            }
+            let opened = open.and_then(|r| rows.get(r));
+            let key = opened.map(|r| r.key.clone());
+            if shelf.open != key {
+                if let Some(closed) = shelf.open.as_ref().filter(|k| rows.iter().any(|r| r.key == **k)) {
+                    if shelf.under.iter().filter_map(|b| self.buttons.get(b)).any(|b| b.is_focused(window)) {
+                        window.focus(&shelf.heads[closed], cx);
+                    }
+                }
+                if let Some(key) = &key {
+                    self.follow = Some((*id, key.clone()));
+                }
+                shelf.open = key;
+            }
+            // What is newly said on the row the keyboard stayed on is seen; on another it does not move the page.
+            let said: Vec<String> = rows.iter().enumerate().filter(|(r, row)| *open != Some(*r) && !row.under.is_empty()).map(|(_, row)| row.key.clone()).collect();
+            if let Some(key) = said.iter().find(|k| !shelf.said.contains(k) && shelf.heads[*k].is_focused(window)) {
+                self.follow = Some((*id, key.clone()));
+            }
+            shelf.said = said;
+            shelf.under = opened.map(|r| r.under.iter().flat_map(Item::all_buttons).map(|b| b.id).collect()).unwrap_or_default();
+        }
+    }
+
+    /// What lies under a catalogue's row: open, all there is to say, one thing below the other; closed, each text with
+    /// its buttons beside it.
+    fn under(&mut self, items: &[Item], open: bool, look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = look.t;
+        let text = |item: &Item| Self::text(item, look).map(|made| div().w_full().text_size(px(NOTE)).line_height(px(NOTE_LINE)).child(made));
+        let mut made: Vec<AnyElement> = Vec::new();
+        let mut items = items.iter().peekable();
+        while let Some(item) = items.next() {
+            match item {
+                Item::Gap => made.push(div().relative().w_full().h(px(5.0)).child(glass::hairline(&t, 0.0).top(px(2.0))).into_any_element()),
+                Item::Buttons(_) => {
+                    let buttons = self.buttons(item, true, look, window, cx);
+                    made.push(div().w_full().pt(px(4.0)).flex().flex_row().flex_wrap().justify_end().gap(px(8.0)).children(buttons).into_any_element());
+                }
+                Item::Text { text: said, .. } if said.is_empty() => {}
+                item => {
+                    let Some(text) = text(item) else { continue };
+                    match items.next_if(|next| !open && matches!(next, Item::Buttons(_))) {
+                        Some(beside) => {
+                            let buttons = self.buttons(beside, true, look, window, cx);
+                            made.push(div().w_full().flex().flex_row().items_center().gap(px(8.0)).child(div().flex_1().min_w_0().child(text)).children(buttons).into_any_element());
+                        }
+                        None => made.push(text.into_any_element()),
+                    }
+                }
+            }
+        }
+        div().w_full().flex().flex_col().gap(px(6.0)).px(px(CARD_PAD)).pb(px(if open { 12.0 } else { 9.0 })).children(made).into_any_element()
+    }
+
+    /// A catalogue: a card of rows, each as high as what it says.
+    fn catalog(&mut self, at: usize, scene: &Rc<Scene>, look: &Look, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Item::Catalog { id, rows, open, empty } = &scene.items[at] else { return None };
+        let (id, t, host) = (*id, look.t, self.host.clone());
+        let for_escape = host.clone();
+        let card = div()
+            .debug_selector(move || format!("ft-item-{id}"))
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded(px(glass::CARD_RADIUS))
+            .raised(&t)
+            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    for_escape.event(Event::Escape(id));
+                    cx.stop_propagation();
+                }
+            });
+        if rows.is_empty() {
+            let made: Vec<AnyElement> = empty
+                .iter()
+                .map(|item| match item {
+                    Item::Buttons(_) => div().flex().flex_row().flex_wrap().justify_center().gap(px(8.0)).children(self.buttons(item, true, look, window, cx)).into_any_element(),
+                    item => div().w_full().text_center().children(Self::text(item, look)).into_any_element(),
+                })
+                .collect();
+            return Some(card.items_center().gap(px(10.0)).px(px(CARD_PAD)).py(px(18.0)).children(made).into_any_element());
+        }
+        let shelf = self.shelves.entry(id).or_default();
+        let heads: Rc<Vec<(String, FocusHandle)>> = Rc::new(rows.iter().map(|r| (r.key.clone(), shelf.heads.entry(r.key.clone()).or_insert_with(|| button_focus(cx)).clone())).collect());
+        let mut made = Vec::with_capacity(rows.len());
+        for (r, row) in rows.iter().enumerate() {
+            let is_open = *open == Some(r);
+            let line = |text: &str| div().whitespace_nowrap().overflow_hidden().text_ellipsis().child(shared(text));
+            let tag = |text: &String| div().flex_none().px(px(5.0)).rounded(px(5.0)).border_1().border_color(t.edge).text_size(px(11.0)).line_height(px(15.0)).text_color(t.secondary).whitespace_nowrap().child(shared(text));
+            let name = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .line_height(px(20.0))
+                .child(line(&row.name).min_w_0().font_weight(FontWeight::MEDIUM).text_color(t.text))
+                .children((!row.detail.is_empty()).then(|| div().flex_none().whitespace_nowrap().text_size(px(SMALL)).text_color(t.secondary).child(shared(&row.detail))))
+                .children(row.tags.iter().map(tag));
+            let end = match &row.end {
+                _ if is_open => None,
+                End::Mark(mark) if mark.is_empty() => None,
+                End::Mark(mark) => Some(div().flex_none().whitespace_nowrap().text_size(px(NOTE)).text_color(t.secondary).child(shared(mark)).into_any_element()),
+                End::Act { label, enabled } => {
+                    let base = |d: Stateful<Div>| {
+                        d.debug_selector(move || format!("ft-offer-act-{id}-{r}"))
+                            // A press on it is not one on the row under it.
+                            .occlude()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .whitespace_nowrap()
+                            .h(px(CARD_BUTTON))
+                            .px(px(13.0))
+                            .text_size(px(NOTE))
+                            .line_height(px(NOTE_LINE))
+                    };
+                    let name = ("ft-offer-act", r);
+                    Some(if *enabled {
+                        let host = host.clone();
+                        Self::strong(base(option(name, look, true, move |_| host.event(Event::Press(id, r)))), look).child(shared(label)).into_any_element()
+                    } else {
+                        base(div().id(name)).border_1().border_color(t.line).text_color(t.disabled).child(shared(label)).into_any_element()
+                    })
+                }
+            };
+            let (for_press, for_keys, view) = (host.clone(), heads.clone(), cx.entity());
+            let head = pressable(("ft-offer", r), look, move |_| for_press.event(Event::Select(id, r)))
+                .debug_selector(move || format!("ft-offer-{id}-{r}"))
+                .track_focus(&heads[r].1)
+                .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.modifiers.modified() {
+                        return;
+                    }
+                    let last = for_keys.len() - 1;
+                    let to = match event.keystroke.key.as_str() {
+                        "down" => (r + 1).min(last),
+                        "up" => r.saturating_sub(1),
+                        "home" => 0,
+                        "end" => last,
+                        _ => return,
+                    };
+                    cx.stop_propagation();
+                    let (key, focus) = for_keys[to].clone();
+                    window.focus(&focus, cx);
+                    view.update(cx, |this, cx| {
+                        this.follow = Some((id, key));
+                        cx.notify();
+                    });
+                })
+                .m(px(3.0))
+                .min_h(px(if is_open { 34.0 } else { 46.0 }))
+                .px(px(CARD_PAD - 4.0))
+                .py(px(3.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .rounded(px(glass::ROW_RADIUS))
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .hover(|s| glass::lit(s, &t, look.hover))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(name)
+                        .children((!is_open && !row.brief.is_empty()).then(|| line(&row.brief).text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(t.secondary))),
+                )
+                .children(end)
+                // ChevronUp, ChevronDown.
+                .child(Self::glyph(if is_open { "\u{E70E}" } else { "\u{E70D}" }, 10.0).text_color(t.secondary));
+            let under = (!row.under.is_empty()).then(|| self.under(&row.under, is_open, look, window, cx));
+            let followed = self.follow.as_ref().is_some_and(|(of, key)| *of == id && *key == row.key);
+            made.push(
+                div()
+                    .debug_selector(move || format!("ft-offer-row-{id}-{r}"))
+                    .relative()
+                    .w_full()
+                    .when(r > 0, |d| d.child(glass::hairline(&t, CARD_PAD).top_0()))
+                    .children(followed.then(|| into_sight(&self.scroll, First::Foot)))
+                    // Which of the rows is open, where its head is out of sight too.
+                    .when(is_open, |d| d.child(div().absolute().left(px(5.0)).top(px(12.0)).bottom(px(12.0)).w(px(3.0)).rounded_full().bg(look.accent)))
+                    .child(head)
+                    .children(under)
+                    .into_any_element(),
+            );
+        }
+        Some(card.children(made).into_any_element())
     }
 
     /// A list or a box of text: a card of its own.
@@ -1435,15 +1731,21 @@ impl Centre {
                 Some(div().w_full().flex().flex_col().py(px(4.0)).rounded(px(glass::CARD_RADIUS)).raised(&t).children(made).into_any_element())
             }
             Part::Loose(run) => {
-                let made: Vec<AnyElement> = run
-                    .iter()
-                    .filter_map(|at| match &scene.items[*at] {
+                let mut run = run.iter().peekable();
+                let made: Vec<AnyElement> = std::iter::from_fn(|| run.next().map(|at| (at, run.next_if(|next| matches!((&scene.items[*at], &scene.items[**next]), (Item::Field { .. }, Item::Buttons(_)))))))
+                    .filter_map(|(at, beside)| match &scene.items[*at] {
+                        Item::Field { id, .. } => {
+                            let buttons = beside.map(|at| self.buttons(&scene.items[*at], false, look, window, cx)).unwrap_or_default();
+                            let boxed = self.field_box(*id, true, false, look, window, cx)?;
+                            Some(div().w_full().flex().flex_row().items_center().gap(px(8.0)).child(div().flex_1().min_w_0().child(boxed)).children(buttons).into_any_element())
+                        }
                         item @ Item::Buttons(_) => Some(div().flex().flex_row().flex_wrap().gap(px(8.0)).children(self.buttons(item, false, look, window, cx)).into_any_element()),
                         text => Self::text(text, look),
                     })
                     .collect();
                 Some(div().w_full().flex().flex_col().gap(px(6.0)).px(px(2.0)).children(made).into_any_element())
             }
+            Part::Own(at) if matches!(scene.items[*at], Item::Catalog { .. }) => self.catalog(*at, scene, look, window, cx),
             Part::Own(at) => self.own(*at, scene, look, cx),
         }
     }
@@ -1469,8 +1771,11 @@ impl Render for Centre {
             self.fields.clear();
             self.lists.clear();
             self.buttons.clear();
+            self.shelves.clear();
+            self.follow = None;
             self.scroll = ScrollHandle::new();
         }
+        self.follow_shelves(&scene, window, cx);
         self.fields.retain(|id, _| scene.items.iter().any(|i| matches!(i, Item::Field { id: shown, .. } if shown == id)));
         self.sync_fields(&scene, window, cx);
         self.search.update(cx, |f, cx| f.set_placeholder(&scene.search, cx));
@@ -1488,13 +1793,14 @@ impl Render for Centre {
         let asked = scene.focus.is_some_and(|(_, number)| self.focus_given.is_none_or(|(_, given)| given != number));
         if let (true, Some((id, number))) = (asked, scene.focus) {
             self.focus_given = Some((id, number));
-            let shown = scene.items.iter().any(|i| matches!(i, Item::Buttons(buttons) if buttons.iter().any(|b| b.id == id && b.enabled)));
+            let shown = scene.items.iter().flat_map(Item::all_buttons).any(|b| b.id == id && b.enabled);
             if shown {
                 let focus = self.buttons.entry(id).or_insert_with(|| button_focus(cx)).clone();
                 window.focus(&focus, cx);
             }
         }
-        self.reveal = scene.focus.filter(|_| asked).map(|(id, _)| id);
+        // A row brought into sight brings what is under it.
+        self.reveal = scene.focus.filter(|_| asked && self.follow.is_none()).map(|(id, _)| id);
         // The page's children, top to bottom: the title, then each part that draws something.
         let title = (!scene.title.is_empty()).then(|| div().px(px(2.0)).pb(px(4.0)).text_size(px(20.0)).line_height(px(28.0)).font_weight(FontWeight::SEMIBOLD).child(shared(&scene.title)).into_any_element());
         let mut children: Vec<AnyElement> = title.into_iter().collect();
@@ -1504,6 +1810,7 @@ impl Render for Centre {
             let apart = apart && !children.is_empty();
             children.push(div().when(apart, |d| d.pt(px(10.0))).child(made).into_any_element());
         }
+        self.follow = None;
         let host = self.host.clone();
         let page = div()
             .id(("ft-page", scene.page as usize))
@@ -1822,6 +2129,10 @@ mod tests {
         );
         assert_eq!(parts(&[list(4), buttons(), switch(5)]), [(false, Part::Own(0)), (false, Part::Loose(vec![1])), (false, Part::Card(vec![line(Some(2), None, &[])]))]);
         assert_eq!(parts(&[Item::Gap, note("")]), []);
+        // A field with no name is what the page is searched with: on the ground, with its button and what is said of it.
+        let search = Item::Field { id: 6, label: String::new(), value: String::new(), epoch: 0, placeholder: String::new(), hint: String::new(), wide: true, limit: None };
+        let catalog = Item::Catalog { id: 7, rows: Vec::new(), open: None, empty: Vec::new() };
+        assert_eq!(parts(&[search, buttons(), note("状态"), catalog, note("来源")]), [(false, Part::Loose(vec![0, 1, 2])), (false, Part::Own(3)), (false, Part::Loose(vec![4]))]);
     }
 
     /// Every item that says something is in exactly one part, in the page's order: a page loses nothing to its layout.
@@ -1884,6 +2195,174 @@ mod tests {
         assert_eq!(host.told(), [Event::Cut(FIELD)]);
         cx.simulate_input("cd");
         assert_eq!(host.told(), [Event::Typed(FIELD, "abc".to_string()), Event::Cut(FIELD)]);
+    }
+
+    /// A host with a search field, its button and a catalogue: rows open and close as its events say.
+    #[derive(Default)]
+    struct Offers {
+        rows: Cell<usize>,
+        open: Cell<Option<usize>>,
+        /// The row that says something while closed.
+        said: Cell<Option<usize>>,
+        focus: Cell<Option<(Id, u32)>>,
+        told: RefCell<Vec<Event>>,
+    }
+
+    const SHOP: Id = 20;
+    const BUY: Id = 21;
+    const NO: Id = 22;
+    const AGAIN: Id = 23;
+
+    impl CentreHost for Offers {
+        fn scene(&self) -> Rc<Scene> {
+            let open = self.open.get();
+            let rows = (0..self.rows.get())
+                .map(|r| Offer {
+                    key: r.to_string(),
+                    name: "名".to_string(),
+                    brief: "说明".repeat(60),
+                    end: End::Act { label: "安装".to_string(), enabled: true },
+                    under: if open == Some(r) { vec![note(&"很长的说明".repeat(60)), Item::Gap, Item::Buttons(vec![Button { strong: true, ..Button::new(BUY, "确认") }, Button::new(NO, "取消")])] } else if self.said.get() == Some(r) { vec![note("结果")] } else { Vec::new() },
+                    ..Offer::default()
+                })
+                .collect();
+            let items = vec![
+                Item::Field { id: FIELD, label: String::new(), value: String::new(), epoch: 0, placeholder: String::new(), hint: String::new(), wide: true, limit: None },
+                Item::Buttons(vec![Button::new(AGAIN, "刷新")]),
+                Item::Catalog { id: SHOP, rows, open, empty: vec![note("没有"), Item::Buttons(vec![Button::new(NO, "清空")])] },
+            ];
+            Rc::new(Scene { chip: "管理".to_string(), title: "页".to_string(), items, focus: self.focus.get(), ..Scene::default() })
+        }
+
+        fn event(&self, event: Event) {
+            match event {
+                Event::Select(SHOP, r) => self.open.set(Some(r).filter(|r| self.open.get() != Some(*r))),
+                Event::Press(SHOP, r) => {
+                    self.open.set(Some(r));
+                    self.focus.set(Some((NO, self.focus.get().map_or(1, |(_, n)| n + 1))));
+                }
+                Event::Click(BUY | NO) | Event::Escape(SHOP) => self.open.set(None),
+                _ => {}
+            }
+            self.told.borrow_mut().push(event);
+        }
+
+        fn logo(&self, _: u32) -> Option<Picture> {
+            Picture::from_premultiplied_bgra(1, 1, &[0, 0, 0, 255])
+        }
+    }
+
+    impl Offers {
+        fn told(&self) -> Vec<Event> {
+            std::mem::take(&mut *self.told.borrow_mut())
+        }
+    }
+
+    fn offers(cx: &mut TestAppContext, rows: usize, high: f32) -> (Rc<Offers>, gpui::Entity<Centre>, VisualTestContext) {
+        cx.update(|cx| {
+            crate::theme::install(cx);
+            crate::text_field::bind_keys(cx);
+        });
+        let host = Rc::new(Offers::default());
+        host.rows.set(rows);
+        let for_view = host.clone() as Rc<dyn CentreHost>;
+        let window = cx.add_window(move |window, cx| Centre::new(for_view, window, cx));
+        let view = window.root(cx).expect("the window's view");
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(size(px(MIN_SIZE.0), px(high)));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        host.told();
+        (host, view, cx)
+    }
+
+    /// A press on a row and one on the button at its end are told apart; the field and its button share a line; with no
+    /// row the buttons in their place act.
+    #[gpui::test]
+    fn a_catalogue_tells_its_rows_from_their_buttons(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = offers(cx, 2, 660.0);
+        let (field, button) = (cx.debug_bounds("ft-item-8").unwrap(), cx.debug_bounds("ft-item-23").unwrap());
+        assert_eq!(field.center().y, button.center().y);
+        assert!(field.right() < button.left());
+        click(&mut cx, "ft-offer-20-1");
+        assert_eq!(host.told(), [Event::Select(SHOP, 1)]);
+        redraw(&view, &mut cx);
+        assert!(cx.debug_bounds("ft-item-21").is_some() && cx.debug_bounds("ft-offer-act-20-1").is_none(), "open, its button is under it");
+        click(&mut cx, "ft-offer-act-20-0");
+        assert_eq!(host.told(), [Event::Press(SHOP, 0)], "and no press on the row");
+        redraw(&view, &mut cx);
+        click(&mut cx, "ft-item-21");
+        assert_eq!(host.told(), [Event::Click(BUY)]);
+        host.rows.set(0);
+        redraw(&view, &mut cx);
+        click(&mut cx, "ft-item-22");
+        assert_eq!(host.told(), [Event::Click(NO)]);
+    }
+
+    /// The keyboard walks the rows and opens them; it goes to the button the host names in the row, and back to the row
+    /// as that closes, whichever way it does.
+    #[gpui::test]
+    fn the_keyboard_walks_a_catalogue_and_stays_with_its_row(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = offers(cx, 4, 660.0);
+        let row = |cx: &mut VisualTestContext| view.update_in(cx, |this, window, _| this.shelves[&SHOP].heads.iter().find(|(_, f)| f.is_focused(window)).map(|(k, _)| k.clone()));
+        view.update_in(&mut cx, |this, window, cx| window.focus(&this.shelves[&SHOP].heads["0"].clone(), cx));
+        for (key, at) in [("up", "0"), ("down", "1"), ("end", "3"), ("down", "3"), ("home", "0"), ("down", "1")] {
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            assert_eq!(row(&mut cx).as_deref(), Some(at), "{key}");
+        }
+        enter(&mut cx);
+        assert_eq!((host.told(), host.open.get()), (vec![Event::Select(SHOP, 1)], Some(1)));
+        redraw(&view, &mut cx);
+        for close in ["escape", "enter"] {
+            host.event(Event::Press(SHOP, 1));
+            host.told();
+            redraw(&view, &mut cx);
+            assert_eq!(row(&mut cx), None, "on 取消");
+            if close == "enter" {
+                enter(&mut cx);
+                assert_eq!(host.told(), [Event::Click(NO)]);
+            } else {
+                cx.simulate_keystrokes(close);
+                assert_eq!(host.told(), [Event::Escape(SHOP)]);
+            }
+            redraw(&view, &mut cx);
+            assert_eq!(row(&mut cx).as_deref(), Some("1"), "{close}");
+        }
+    }
+
+    /// A row opened is seen whole with what is under it, in the smallest window too; one that is too high shows its foot,
+    /// where its buttons are. A row the arrows reach is brought into sight.
+    #[gpui::test]
+    fn an_opened_row_is_brought_into_sight_foot_first(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = offers(cx, 9, MIN_SIZE.1);
+        assert!(!in_sight(&mut cx, "ft-offer-row-20-8"));
+        for (high, whole) in [(MIN_SIZE.1, true), (MIN_SIZE.1 - 160.0, false)] {
+            cx.simulate_resize(size(px(MIN_SIZE.0), px(high)));
+            for r in [8, 0, 4] {
+                host.event(Event::Press(SHOP, r));
+                redraw(&view, &mut cx);
+                redraw(&view, &mut cx);
+                assert!(in_sight(&mut cx, "ft-item-21") && in_sight(&mut cx, "ft-item-22"), "row {r} at {high}");
+                let selector = ["ft-offer-20-0", "ft-offer-20-4", "ft-offer-20-8"][r / 4];
+                let top = cx.debug_bounds(selector).unwrap().top();
+                assert_eq!(top >= px(bar::HEIGHT), whole, "row {r} at {high}: {top:?}");
+            }
+        }
+        host.open.set(None);
+        redraw(&view, &mut cx);
+        view.update_in(&mut cx, |this, window, cx| window.focus(&this.shelves[&SHOP].heads["0"].clone(), cx));
+        cx.simulate_keystrokes("end");
+        redraw(&view, &mut cx);
+        assert!(in_sight(&mut cx, "ft-offer-row-20-8"));
+        // What comes to be said on the row the keyboard is on is seen; on another row the page stays where it is.
+        view.update(&mut cx, |this, _| this.scroll.set_offset(Point::default()));
+        for (said, seen) in [(7, false), (8, true)] {
+            host.said.set(Some(said));
+            redraw(&view, &mut cx);
+            redraw(&view, &mut cx);
+            assert_eq!(in_sight(&mut cx, "ft-offer-row-20-8"), seen, "row {said}");
+        }
     }
 
     /// A host with one sortable list, the only item of its page; it reorders the rows as it is told.

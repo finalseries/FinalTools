@@ -19,6 +19,16 @@ pub const REMOVE: &str = "移除…";
 pub const CONFIRM_REMOVE: &str = "移除";
 pub const CANCEL: &str = "取消";
 pub const CONFIRM_UPDATE: &str = "确认更新";
+pub const CONFIRM_INSTALL: &str = "确认安装";
+pub const CONFIRM_REINSTALL: &str = "确认重新安装";
+/// Closes a row of 商店 that has nothing to confirm.
+pub const CLOSE: &str = "收起";
+/// To a plug-in's row on 已安装.
+pub const MANAGE: &str = "前往管理";
+pub const CLEAR_SEARCH: &str = "清空搜索";
+pub const RETRY: &str = "重试";
+/// In place of 安装 on the row of the plug-in being fetched.
+pub const FETCHING: &str = "下载中…";
 pub const ENABLE: &str = "启用";
 pub const DISABLE: &str = "停用";
 pub const KEYWORDS: &str = "触发关键字（用空格分隔）";
@@ -40,7 +50,6 @@ pub const NOT_FETCHED: &str = "尚未获取插件列表。";
 pub const EMPTY_STORE: &str = "商店里还没有插件。";
 pub const NO_MATCH: &str = "没有匹配的插件。";
 pub const EMPTY_INSTALLED: &str = "还没有安装插件。";
-pub const PICK_ONE: &str = "在列表里选一个插件查看详情。";
 pub const UNREACHABLE: &str = "无法连接到 GitHub，未能获取插件列表。";
 pub const UNVERIFIABLE: &str = "插件列表无法验证，已忽略。";
 pub const NO_KEY: &str = "此版本没有内置验证密钥，无法使用插件商店。";
@@ -66,6 +75,12 @@ pub const RECORD_NOT_SAVED: &str = "插件设置未能写入文件。";
 pub const KEYWORDS_LATER: &str = "暂时无法读取插件文件夹，关键字未保存，请稍后再试。";
 pub const KEYWORDS_REFUSED: &str = "关键字须为 1 到 8 个，每个不超过 32 个字符，不含空格，互不重复。";
 pub const INSTALLED_MARK: &str = "已安装";
+/// The marks at the end of a row of 商店 that has no button.
+pub const HERE_MARK: &str = "✓ 已安装";
+pub const NEEDS_NEWER_MARK: &str = "需要更新 FinalTools";
+pub const NOT_UPDATED_MARK: &str = "插件尚未更新";
+/// Beside the name of one that runs all the time.
+pub const BACKGROUND_TAG: &str = "后台常驻";
 pub const UPDATE_MARK: &str = "可更新";
 pub const DISABLED_MARK: &str = "已停用";
 pub const BROKEN_MARK: &str = "无法加载";
@@ -99,6 +114,32 @@ pub fn http(status: u32) -> String {
 
 pub fn fetched(age_secs: u64) -> String {
     format!("插件列表已更新（{}）。", ft_update_core::text::age(age_secs))
+}
+
+/// How many plug-ins the list has, after [`fetched`].
+pub fn count(plugins: usize) -> String {
+    format!("共 {plugins} 个插件。")
+}
+
+/// How a plug-in just installed is opened, after [`installed`] or [`updated`].
+pub fn try_it(keyword: &str) -> String {
+    format!("在输入窗输入「{keyword}」就能用。")
+}
+
+/// A package's size.
+pub fn size(bytes: u64) -> String {
+    let kb = bytes.div_ceil(1 << 10);
+    if kb < 1 << 10 { format!("{kb} KB") } else { format!("{:.1} MB", bytes as f64 / f64::from(1 << 20)) }
+}
+
+/// Who made a plug-in, how big its package is and what opens it, on one line.
+pub fn facts(author: &str, bytes: u64, keywords: &[String]) -> String {
+    format!("{} · {} · {}", author_line(author), size(bytes), keywords_line(keywords))
+}
+
+/// The version there is and the one an update brings.
+pub fn from_to(installed: &Version, available: &Version) -> String {
+    format!("{installed} → {available}")
 }
 
 pub fn downloading(name: &str) -> String {
@@ -199,13 +240,14 @@ mod tests {
     #[test]
     fn no_text_holds_a_line_break() {
         let v = Version { major: 0, minor: 1, patch: 0 };
-        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, STORE_OFF, SEARCH, REFRESH, INSTALL, UPDATE, REMOVE, CONFIRM_REMOVE, CANCEL, CONFIRM_UPDATE, ENABLE, DISABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, TRUST, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, PICK_ONE, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, STILL_RUNS, OFF_STILL_RUNS, DATA_HELD, FOLDER_CHANGED, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, UPDATE_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, BACKGROUND, NOT_UPDATED, OUTDATED_MARK, OUTDATED, HAND_MADE_MARK, HAND_MADE, ALLOW, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
+        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, STORE_OFF, SEARCH, REFRESH, INSTALL, UPDATE, REMOVE, CONFIRM_REMOVE, CANCEL, CONFIRM_UPDATE, ENABLE, DISABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, TRUST, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, CONFIRM_INSTALL, CONFIRM_REINSTALL, CLOSE, MANAGE, CLEAR_SEARCH, RETRY, FETCHING, HERE_MARK, NEEDS_NEWER_MARK, NOT_UPDATED_MARK, BACKGROUND_TAG, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, STILL_RUNS, OFF_STILL_RUNS, DATA_HELD, FOLDER_CHANGED, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, UPDATE_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, BACKGROUND, NOT_UPDATED, OUTDATED_MARK, OUTDATED, HAND_MADE_MARK, HAND_MADE, ALLOW, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
-        for t in [http(429), fetched(0), downloading("E"), installing("E"), removing("E"), installed("E", &v), updated("E", &v), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), confirm_update("E", &v), refresh_failed("x"), update_line(&v), version_line(&v), version_update_line(&v, &v), version_installed_newer(&v, &v), author_line("A"), keywords_line(&["a".into(), "b".into()]), broken_line("x"), reinstall_line(&v)] {
+        for t in [http(429), fetched(0), count(5), try_it("e"), facts("A", 1, &["a".into()]), from_to(&v, &v), downloading("E"), installing("E"), removing("E"), installed("E", &v), updated("E", &v), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), confirm_update("E", &v), refresh_failed("x"), update_line(&v), version_line(&v), version_update_line(&v, &v), version_installed_newer(&v, &v), author_line("A"), keywords_line(&["a".into(), "b".into()]), broken_line("x"), reinstall_line(&v)] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
         assert_eq!(keywords_line(&["a".into(), "b".into()]), "触发关键字：a、b");
+        assert_eq!([size(1), size(518_144), size(1 << 20), size(3 << 19)], ["1 KB", "506 KB", "1.0 MB", "1.5 MB"]);
         assert_eq!(version_update_line(&v, &Version { major: 0, minor: 2, patch: 0 }), "已安装 0.1.0，可更新到 0.2.0");
     }
 }

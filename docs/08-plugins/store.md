@@ -15,7 +15,7 @@ documents' matter.
 | Pure logic | `ft-plugin-store` | `index` (the signed list), `zip` (the archive, read with limits), `package` (the archive against `plugin.json` and the index entry), `install` (staged, whole or not at all, over an `Fs` trait), `record` (`plugins.json`), `catalog` (what the store page lists), `text` |
 | Network and crypto | `ft-update-win` | `http::get_guarded` (WinHTTP, added for the store: redirects checked hop by hop), `crypto::sha256` and `crypto::verify_p256` (CNG); `http::get` and `get_to_file`, the update's, are unchanged |
 | Service | `ft-launcher-win/src/app/plugins.rs` | The state, the two short-lived threads, `WM_PLUGINS`, the pages' hooks, the 常规 switch's hooks |
-| Screens | `ft-launcher-win/src/centre/plugins.rs` | 商店 and 已安装 as items of the centre window, with `ft-ui`'s existing components |
+| Screens | `ft-launcher-win/src/centre/plugins.rs` | 商店 and 已安装 as items of the centre window, with `ft-ui`'s components |
 
 `ft-plugin-store` depends on `ft-plugin-core`, `ft-update-core` (the hex, base64 and the key), `serde`,
 `serde_json` and `miniz_oxide 0.8` (the inflate of a package's entries, with a size limit; the same version GPUI's
@@ -214,8 +214,8 @@ nothing if it cannot (`Failure::List`); a start takes off the ids whose folder i
 
 ## 5. When it connects
 
-Only when 商店 is opened with no index fetched in this run, when 刷新 or 检查插件更新 is pressed, when 安装 or
-更新 is pressed (on 快速设置 too, which fetches the index first), or at a start while plug-ins the person chose in the
+Only when 商店 is opened with no index fetched in this run, when 刷新 or 检查插件更新 is pressed, when 确认安装 or
+确认更新 is pressed on 商店, or 更新 on 已安装 (and 安装 on 快速设置, which fetches the index first), or at a start while plug-ins the person chose in the
 installer are still to come (`setup-choices.txt`, `docs/05-installer`): the choice was the press. Such a plug-in goes
 the store's own checked path; one that could not be had is tried at the next starts, five in all, each counted in the file before anything is fetched (where it cannot be,
 nothing is), and said once, each with its own reason; a start with 允许连接插件商店 off is not one of them. Never on a clock. Never while 允许连接插件商店 is off (the page says so and points at 设置 › 常规),
@@ -232,20 +232,42 @@ the page under 刷新失败 and the reason; it is never shown as freshly fetched
 
 ## 6. The pages
 
-商店: the source line, a search field (live, on id, name, author, description and keywords), 刷新, the status line
-(fetching, fetched n ago, why not), the list (name; version · author · description; a mark 已安装 / 可更新 / 需要更新
-FinalTools / 插件尚未更新), and for the selected row its details, the keywords, 此插件会在后台持续运行 where it does, the source,
-插件以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的插件 (`text::TRUST`), and 安装 or 更新. 已安装: 检查插件更新, the list (a mark
+商店: a search field (live, on id, name, author, description and keywords) with 刷新 beside it, the status line (fetched n
+ago and how many there are, or that a refresh failed), and one card with a row for each plug-in (`Item::Catalog`). A
+closed row has the name, the version (an update: the one installed → the one listed), 后台常驻 for one that runs all the
+time, one line of the description, and at its end 安装, 更新 or 重新安装, or ✓ 已安装 / 需要更新 FinalTools / 插件尚未更新.
+With no row to show, the card says why (fetching, not reached, the store off, nothing found) and offers 重试 or 清空搜索
+where that helps.
+
+A press on a row opens it in place, one at a time, and the page scrolls so that its foot is seen, in the smallest window
+too. The button at its end opens the same row with the keyboard on 取消, so that a second Enter installs nothing. An open
+row has the whole description, who made it, the package's size and the keywords; then 此插件会在后台持续运行 where it does (or,
+for an update that starts to, that the installed version does not), the source, 插件以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的插件
+(`text::TRUST`), and 确认安装, 确认更新 or 确认重新安装 beside 取消. So every install and update is two presses, never three, and
+nothing is fetched before the second. The version confirmed is the one the row showed; a list that lists another closes
+the row. An installed one has 前往管理, which opens 已安装 on it, and 收起.
+
+What a step does stands on its plug-in's row: 下载中… in the button's place, then why it failed, or that it is installed,
+the keyword that opens it and 前往管理. It goes when a row is opened or another step begins; only a failure is still said when the page is
+next opened. While that row is not among those shown it stands over the card, and never in both places. What is wrong whatever the plug-in
+(`PluginsNow::alerts`: `plugins.json` not read or not written, `disabled.txt` not read) stands at the top of the page, apart
+from it. The source is said once: on the open row that installs, else under the card.
+
+The arrows, Home and End walk the rows, Enter and Space open and close them, and the keyboard goes back to a row as it
+closes. Esc takes one step back at a time: on the rows the open one closes, then the search empties; in the search field
+the other way round; then the window goes back.
+
+已安装: 检查插件更新, the list (a mark
 尚未允许 / 状态未知 / 已停用 / 可更新; the folders that do not load after the rest, marked 无法加载 with the reason, or 需要更新插件),
 and for the selected row its details (with an update: the same lines as before a first install), the switch 在后台运行 for one made
 to run all the time, its memory and 结束 while it runs (`native.md`, section 5), the keywords field
 with 保存关键字 (Enter saves too; a refusal shows under the
 field, Esc puts the saved text back) and 恢复默认关键字, then 停用/启用, 更新 and 移除…, which asks inline (确定移除…,
-移除 and 取消, the keyboard on 取消). An update (更新 on 已安装, or on an updatable row of 商店) whose new version runs
+移除 and 取消, the keyboard on 取消). An update (更新 on 已安装) whose new version runs
 all the time, as the installed one does not, asks first, inline: that it does, the source, what a plug-in can do,
 确认更新 and 取消 (the keyboard on 取消); the version confirmed is the one installed, and a list that changed under
-the confirm closes it. Any other update installs on the press. A folder that does not load stands
-apart: no version (商店 never offers it an update; its row there is marked 无法加载 and its button is 重新安装), nothing
+the confirm closes it. Any other update on 已安装 installs on the press. A folder that does not load stands
+apart: no version (商店 never offers it an update; its row there has 无法加载 beside the name and its button is 重新安装), nothing
 to enable, no keywords; its details say why, and offer 重新安装 (the index's version, with the lines of a
 first install) when the index lists a version this build runs, or say why not (no list yet, not listed, a
 later FinalTools needed), and 移除… always. One made for an earlier host API is not broken: marked 需要更新插件, it offers 更新,
@@ -292,7 +314,8 @@ before the switch moves.
   with 请稍后再试 while it cannot be read; the switch turned off while a package comes from a loopback server (no request
   after it, nothing installed, a whole package or index that came before it dropped too); an install of what the
   list does not have saying so; the two pages:
-  opening 商店 fetches once, search, the details and 安装, the marks, why the page does not connect and that it offers
+  opening 商店 fetches once, search, a row that opens and its 确认安装, the marks, one row open at a time and Esc's steps
+  back, a step told on its own row once, 前往管理, the source said once, why the page does not connect and that it offers
   nothing then, an update offered and a later host said, 已安装's enable, update, remove after its confirm, the
   keywords saved on Enter and checked first, a step under way disabling the buttons, an update that starts to run all
   the time asking first on either page, one made for an earlier FinalTools offering 更新, a folder made by hand allowed, 刷新失败 over the old list, leaving the pages telling the app once, the keywords field
@@ -306,5 +329,5 @@ before the switch moves.
 `cargo run -p ft-launcher-win --example local_store -- <folder>` writes a key pair, a signed index of one shell
 plug-in (a program that does not answer) and its package into `<folder>` and serves them on a loopback port; its output
 names the lines for `store-test.txt`. A release build with the test feature (the only build whose key can be the
-test's) started with `--data-dir` on a folder holding that file: 设置 › 插件 › 商店 lists the plug-in, 安装 puts it
+test's) started with `--data-dir` on a folder holding that file: 设置 › 插件 › 商店 lists the plug-in, 安装 and then 确认安装 put it
 under `plugins/<id>/`, 已安装 shows it, 停用 and 启用 move the mark, 移除… asks and removes the folder and the entry.

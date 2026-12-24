@@ -232,8 +232,8 @@ fn read_record(setup: &Setup) -> Option<record::Record> {
 }
 
 /// The store through the pages: nothing fetched at start; 商店 opened fetches the index and its signature once and
-/// lists the shell plug-in; its row shows where it comes from and what a plug-in can do; 安装 fetches the package and puts
-/// it under `plugins/shell/`; 已安装 lists it, 停用 and 启用 put it on and take it off `plugins/disabled.txt`; 检查插件更新 finds 0.2.0,
+/// lists the shell plug-in; its row opens onto where it comes from and what a plug-in can do; 确认安装 fetches the package
+/// and puts it under `plugins/shell/`; 已安装 lists it, 停用 and 启用 put it on and take it off `plugins/disabled.txt`; 检查插件更新 finds 0.2.0,
 /// which starts to run all the time: that, the source and what a plug-in can do are shown, 更新 asks again
 /// and fetches nothing until 确认更新; a 检查插件更新 that fails keeps the list under 刷新失败; 移除… asks, 移除 removes
 /// the folder and the entry; a folder that does not load (found by the rescan after the removal) stands apart with
@@ -266,10 +266,11 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     // The row chosen: the details, and what a plug-in can do.
     choose(&l, ids::STORE_LIST, 0);
     let m = query(&l, &setup, "the details", |m| says(m, text::TRUST));
-    assert!(headed(&m, "空壳插件") && says(&m, "版本 0.1.0") && says(&m, "作者：FinalTools"), "{m:?}");
+    assert!(headed(&m, "空壳插件") && says(&m, "0.1.0") && m.values().any(|v| v.starts_with("作者：FinalTools · ")), "{m:?}");
+    assert_eq!(server.paths().len(), 2, "the row opened: nothing more fetched");
     assert!(!says(&m, text::BACKGROUND), "{m:?}");
     capture(&l, "store-details");
-    // 安装: the package fetched, verified and installed.
+    // 确认安装: the package fetched, verified and installed.
     click(&l, ids::INSTALL);
     let s = wait_store(&l, &setup, "installed", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[1] == "0.1.0" && p[2] == "on"));
     assert_eq!(s.line, text::installed("空壳插件", &ft_launcher_win::app::plugin_core::version::Version { major: 0, minor: 1, patch: 0 }));
@@ -278,7 +279,9 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     assert!(folder.join(manifest::FILE).is_file() && folder.join("shell.exe").is_file() && folder.join("LICENSE").is_file(), "the files under plugins/shell");
     assert!(!install::folder(&setup.data).join(install::STAGING).join("shell-").exists());
     assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.plugins.contains_key("shell"))), "plugins.json has the plug-in");
-    query(&l, &setup, "the row marked installed", |m| m.values().any(|v| v == text::INSTALLED_MARK) || says(m, text::installed("空壳插件", &ft_launcher_win::app::plugin_core::version::Version { major: 0, minor: 1, patch: 0 })));
+    let came = format!("{}{}", s.line, text::try_it("shell"));
+    query(&l, &setup, "the row marked installed, and how to open it", |m| says(m, text::HERE_MARK) && says(m, &came));
+    capture(&l, "store-installed");
 
     // 已安装: the row; 停用 then 启用; the keywords.
     show_page(&l, &setup, text::INSTALLED);

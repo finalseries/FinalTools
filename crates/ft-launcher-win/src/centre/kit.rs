@@ -1,7 +1,7 @@
 //! What the pages share: how a page says what it shows (the window's [`Item`]s), and a text field's text as the
 //! page holds it.
 
-pub use ft_ui::centre::{Button, Event, Id, Item, Opt, Row, Tone};
+pub use ft_ui::centre::{Button, End, Event, Id, Item, Offer, Opt, Row, Tone};
 
 /// A text field of a page. The window puts `shown` in the field when the field is made and each time `epoch` moves;
 /// what the person types in between is theirs and comes here as `typed`.
@@ -102,7 +102,12 @@ pub fn button(id: Id, label: &str) -> Button {
 }
 
 pub fn button_if(id: Id, label: &str, enabled: bool) -> Button {
-    Button { id, label: label.to_string(), enabled }
+    Button { enabled, ..Button::new(id, label) }
+}
+
+/// The button a page, or an open row, is there for.
+pub fn strong_if(id: Id, label: &str, enabled: bool) -> Button {
+    Button { strong: true, ..button_if(id, label, enabled) }
 }
 
 pub fn buttons(all: impl IntoIterator<Item = Button>) -> Item {

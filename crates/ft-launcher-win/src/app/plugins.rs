@@ -85,7 +85,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::centre as settings;
-use crate::centre::plugins::{BrokenNow, IndexNow, InstalledNow, PluginsAct, PluginsNow};
+use crate::centre::plugins::{BrokenNow, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsNow};
 use crate::util::log;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -4199,10 +4199,10 @@ mod panel_tests {
         use std::os::windows::fs::OpenOptionsExt;
         let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(data.join(record::FILE)).unwrap();
         act(PluginsAct::Background("spin".into(), true));
-        assert!(!stays() && current().unwrap().line.contains(text::NOT_SAVED));
+        assert!(!stays() && current().unwrap().line().contains(text::NOT_SAVED));
         drop(held);
         act(PluginsAct::Background("spin".into(), true));
-        assert!(stays() && listed() && current().unwrap().line.is_empty());
+        assert!(stays() && listed() && current().unwrap().line().is_empty());
         LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -4216,7 +4216,7 @@ mod panel_tests {
         let mut p = Plugins::scanned_with(app_scan(&data), quiet(), loopback_system());
         p.closing.push(("spin".into(), Stop::stuck()));
         let p = Rc::new(RefCell::new(p));
-        let line = || current().unwrap().line;
+        let line = || current().unwrap().line();
         let version = || with_live(|l| l.found[0].plugin.as_ref().unwrap().version.to_string()).unwrap();
         let _seen = window_withdraws(&p, String::new);
         install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
@@ -4394,7 +4394,7 @@ mod panel_tests {
             }
             let place = if changed == "another folder" { place.clone() } else { current().unwrap().installed[0].place.clone() };
             act(PluginsAct::Allow { id: "hand".into(), place });
-            assert_eq!(current().unwrap().line, text::FOLDER_CHANGED, "{changed}");
+            assert_eq!(current().unwrap().line(), text::FOLDER_CHANGED, "{changed}");
             assert_eq!((shown(), listed()), (vec![(true, false)], 0), "{changed}");
             assert!(!folder.join(install::KEPT).exists(), "{changed}");
         }
@@ -5069,7 +5069,7 @@ mod panel_tests {
             index: None,
             index_failed: None,
             job: None,
-            line: String::new(),
+            outcome: None,
             hwnd: 0,
             mailbox: Arc::new(Mutex::new(Vec::new())),
             worker: None,
@@ -5504,7 +5504,7 @@ mod panel_tests {
         assert_eq!(full.len(), install::MAX_DISABLED);
         std::fs::write(&list, &full).unwrap();
         rescan();
-        assert_eq!(act(PluginsAct::Enable("p".into(), false)).line, text::NOT_SAVED);
+        assert_eq!(act(PluginsAct::Enable("p".into(), false)).line(), text::NOT_SAVED);
         assert_eq!(std::fs::read_to_string(&list).unwrap(), full, "the list as it was");
         assert_eq!(current().unwrap().installed.iter().find(|q| q.id == "p").and_then(|q| q.enabled), Some(true), "still on");
 
@@ -5518,7 +5518,7 @@ mod panel_tests {
         });
         assert!(record::encode(&with_live(|l| l.record.clone()).unwrap()).len() > record::MAX_FILE);
         assert!(!save_record());
-        assert!(current().unwrap().line.contains(text::RECORD_NOT_SAVED));
+        assert!(current().unwrap().line().contains(text::RECORD_NOT_SAVED));
         assert_eq!(std::fs::read(&file).unwrap(), kept, "plugins.json as it was");
         LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&data);
@@ -6691,7 +6691,8 @@ struct Live {
     /// The last fetch failed; with an index in hand, the page shows that index under a 刷新失败 line.
     index_failed: Option<FetchFailure>,
     job: Option<Job>,
-    line: String,
+    /// What the last step came to, until the next begins.
+    outcome: Option<LastStep>,
     hwnd: isize,
     mailbox: Arc<Mutex<Vec<Arrived>>>,
     worker: Option<JoinHandle<()>>,
@@ -6701,6 +6702,23 @@ struct Live {
     /// Set at exit: a thread's result is dropped.
     cancel: Arc<AtomicBool>,
     wanted: Wanted,
+}
+
+impl Live {
+    /// The last step, about no one plug-in's row of the store, did not come to what was asked.
+    fn say(&mut self, text: impl Into<String>) {
+        self.outcome = Some(LastStep { plugin: None, ok: false, text: text.into() });
+    }
+
+    /// What came of a step for plug-in `id`.
+    fn say_of(&mut self, id: &str, ok: bool, text: impl Into<String>) {
+        self.outcome = Some(LastStep { plugin: Some(id.to_string()), ok, text: text.into() });
+    }
+
+    /// The last step's own words.
+    fn said(&self) -> String {
+        self.outcome.as_ref().map(|o| o.text.clone()).unwrap_or_default()
+    }
 }
 
 /// Plug-ins installed one after another without a page for each: those chosen in the installer ([`super::setup`]) and
@@ -6876,7 +6894,7 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         index: None,
         index_failed: None,
         job: None,
-        line: String::new(),
+        outcome: None,
         hwnd: hwnd.0 as isize,
         mailbox: Arc::new(Mutex::new(Vec::new())),
         worker: None,
@@ -6944,12 +6962,15 @@ fn set_enabled(fs: &dyn Fs, id: &str, on: bool) {
             log(&format!("plugins: {id} {}", if on { "enabled" } else { "disabled" }));
             with_live(|l| {
                 l.disabled = Some(list);
-                l.line = if still_runs { text::OFF_STILL_RUNS.to_string() } else { String::new() };
+                l.outcome = None;
+                if still_runs {
+                    l.say(text::OFF_STILL_RUNS);
+                }
             });
         }
         Some(Err(e)) => {
             log(&format!("plugins: {} not written ({e}); {id} stays as it was", install::DISABLED));
-            with_live(|l| l.line = text::NOT_SAVED.to_string());
+            with_live(|l| l.say(text::NOT_SAVED));
         }
         None => {}
     }
@@ -6965,12 +6986,12 @@ fn set_background(id: &str, on: bool) {
     if set != Some(true) || !save_record() {
         with_live(|l| {
             l.record = was.unwrap_or_default();
-            l.line = text::NOT_SAVED.to_string();
+            l.say(text::NOT_SAVED);
         });
         return;
     }
     log(&format!("plugins: {id} {} the background", if on { "runs in" } else { "no longer runs in" }));
-    with_live(|l| l.line.clear());
+    with_live(|l| l.outcome = None);
     installed_changed();
 }
 
@@ -7005,12 +7026,12 @@ pub(super) fn drain() {
                     // The switch was turned off while the package came: nothing of it is installed, even whole.
                     _ if stopped => {
                         log(&format!("plugins: the download of {id} was stopped; nothing installed"));
-                        with_live(|l| l.line = text::DOWNLOAD_STOPPED.to_string());
+                        with_live(|l| l.say_of(&id, false, text::DOWNLOAD_STOPPED));
                     }
                     Ok(package) => install_package(&package, &name),
                     Err(line) => {
                         log(&format!("plugins: {id} not installed: {line}"));
-                        with_live(|l| l.line = line);
+                        with_live(|l| l.say_of(&id, false, line));
                     }
                 }
                 with_live(|l| l.job = None);
@@ -7063,7 +7084,7 @@ fn go_on() {
                 if here(&id) {
                     l.wanted.done.push(id);
                 } else {
-                    l.wanted.failed.push((id, l.line.clone()));
+                    l.wanted.failed.push((id, l.said()));
                 }
                 return Some(Next::Again);
             }
@@ -7088,10 +7109,10 @@ fn go_on() {
                     let why = match &l.index_failed {
                         Some(failed) => failed.line(),
                         None if l.index.is_some() => text::NOT_LISTED.to_string(),
-                        None => l.line.clone(),
+                        None => l.said(),
                     };
                     if l.index.is_some() {
-                        l.line.clone_from(&why);
+                        l.say_of(&id, false, &why);
                     }
                     l.wanted.failed.push((id, why));
                     Next::Again
@@ -7192,12 +7213,12 @@ fn install_package(package: &Package, name: &str) {
         Ok(_) => {
             let v = package.plugin.version;
             log(&format!("plugins: {} {} installed", package.plugin.id, v));
-            with_live(|l| l.line = if had { text::updated(name, &v) } else { text::installed(name, &v) });
+            with_live(|l| l.say_of(&package.plugin.id, true, if had { text::updated(name, &v) } else { text::installed(name, &v) }));
             save_record();
         }
         Err(e) => {
             log(&format!("plugins: {} not installed: {e}", package.plugin.id));
-            with_live(|l| l.line = text::install_failed(&e));
+            with_live(|l| l.say_of(&package.plugin.id, false, text::install_failed(&e)));
         }
     }
     rescan();
@@ -7278,25 +7299,21 @@ fn new_stop(l: &mut Live) -> Arc<AtomicBool> {
     l.job_stop.clone()
 }
 
-/// Whether a network step may start: the switch on, an address and a key, no step under way. The line says why not.
-fn may_connect(l: &mut Live) -> bool {
+/// Whether a network step may start: the switch on, an address and a key, no step under way. Else why not.
+fn may_connect(l: &Live) -> Result<(), &'static str> {
     if l.job.is_some() {
-        l.line = text::BUSY.to_string();
-        return false;
+        return Err(text::BUSY);
     }
     if !l.record.store_allowed {
-        l.line = text::STORE_OFF.to_string();
-        return false;
+        return Err(text::STORE_OFF);
     }
     if l.releases.is_none() {
-        l.line = text::DEV_BUILD.to_string();
-        return false;
+        return Err(text::DEV_BUILD);
     }
     if l.key.is_none() {
-        l.line = text::NO_KEY.to_string();
-        return false;
+        return Err(text::NO_KEY);
     }
-    true
+    Ok(())
 }
 
 fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
@@ -7314,8 +7331,10 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
         Err(e) => {
             log(&format!("plugins: the {name} thread could not start ({e})"));
             with_live(|l| {
-                l.job = None;
-                l.line = text::UNREACHABLE.to_string();
+                match l.job.take() {
+                    Some(Job::Install { id, .. }) => l.say_of(&id, false, text::DOWNLOAD_FAILED),
+                    _ => l.say(text::UNREACHABLE),
+                }
             });
         }
     }
@@ -7324,12 +7343,13 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
 /// The index on a thread of its own.
 fn start_index() {
     let Some((releases, agent, key, mailbox, cancel, stop, hwnd)) = with_live(|l| {
-        if !may_connect(l) {
+        if let Err(why) = may_connect(l) {
+            l.say(why);
             return None;
         }
         let (releases, key) = (l.releases.clone()?, l.key?);
         l.job = Some(Job::Index);
-        l.line.clear();
+        l.outcome = None;
         Some((releases, l.user_agent.clone(), key, l.mailbox.clone(), l.cancel.clone(), new_stop(l), l.hwnd))
     })
     .flatten() else {
@@ -7347,24 +7367,25 @@ fn start_index() {
 /// its own; installed when it comes back verified. An index that lists another version now is not installed from.
 fn start_install(id: &str, version: Version) {
     let Some((entry, releases, agent, mailbox, cancel, stop, hwnd)) = with_live(|l| {
-        if !may_connect(l) {
+        if let Err(why) = may_connect(l) {
+            l.say_of(id, false, why);
             return None;
         }
         let Some(entry) = l.index.as_ref().and_then(|(i, _)| i.plugins.iter().find(|e| e.id == id)).cloned() else {
-            l.line = text::NOT_LISTED.to_string();
+            l.say_of(id, false, text::NOT_LISTED);
             return None;
         };
         if entry.version != version {
-            l.line = text::LIST_CHANGED.to_string();
+            l.say_of(id, false, text::LIST_CHANGED);
             return None;
         }
         if !entry.runnable() {
-            l.line = text::NEEDS_NEWER.to_string();
+            l.say_of(id, false, text::NEEDS_NEWER);
             return None;
         }
         let releases = l.releases.clone()?;
         l.job = Some(Job::Install { id: entry.id.clone(), name: entry.name.clone() });
-        l.line.clear();
+        l.outcome = None;
         Some((entry, releases, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), new_stop(l), l.hwnd))
     })
     .flatten() else {
@@ -7384,13 +7405,13 @@ fn start_install(id: &str, version: Version) {
 fn remove(id: &str) {
     if with_live(|l| l.job.is_none()).unwrap_or(false) && !withdraw(id) {
         log(&format!("plugins: {id} not removed: its process is still there"));
-        with_live(|l| l.line = text::remove_failed(text::STILL_RUNS));
+        with_live(|l| l.say_of(id, false, text::remove_failed(text::STILL_RUNS)));
         rescan();
         return installed_changed();
     }
     let Some(result) = with_live(|l| {
         if l.job.is_some() {
-            l.line = text::BUSY.to_string();
+            l.say_of(id, false, text::BUSY);
             return None;
         }
         let name = l.found.iter().find(|f| f.id == id).and_then(|f| f.plugin.as_ref().ok()).map(|p| p.name.clone()).unwrap_or_else(|| id.to_string());
@@ -7431,13 +7452,13 @@ fn remove(id: &str) {
                         log(&format!("plugins: the record of {id} is left to the next start ({e})"));
                     }
                 }
-                l.line = text::removed(&name);
+                l.say_of(id, true, text::removed(&name));
             });
             save_record();
         }
         Err(e) => {
             log(&format!("plugins: {id} not removed: {e}"));
-            with_live(|l| l.line = text::remove_failed(&e));
+            with_live(|l| l.say_of(id, false, text::remove_failed(&e)));
         }
     }
     rescan();
@@ -7482,12 +7503,12 @@ fn allow(id: &str, place: &str) {
     };
     with_live(|l| {
         if kept {
-            l.line.clear();
+            l.outcome = None;
         } else {
             if let Some(s) = l.record.plugins.get_mut(id) {
                 s.allowed = None;
             }
-            l.line = if changed { text::FOLDER_CHANGED } else { text::NOT_SAVED }.to_string();
+            l.say(if changed { text::FOLDER_CHANGED } else { text::NOT_SAVED });
         }
     });
     if kept {
@@ -7582,21 +7603,33 @@ fn now_of(l: &Live) -> PluginsNow {
         Some(Job::Install { name, .. }) => Some(text::downloading(name)),
         None => None,
     };
-    let mut notes: Vec<&str> = Vec::new();
+    let busy_plugin = match &l.job {
+        Some(Job::Install { id, .. }) => Some(id.clone()),
+        _ => None,
+    };
+    let mut alerts = Vec::new();
     if !l.record_known {
-        notes.push(text::RECORD_UNKNOWN);
+        alerts.push(text::RECORD_UNKNOWN.to_string());
     } else if l.record_unsaved {
-        notes.push(text::RECORD_NOT_SAVED);
+        alerts.push(text::RECORD_NOT_SAVED.to_string());
     }
     if l.disabled.is_none() && l.found.iter().any(|f| f.plugin.is_ok()) {
-        notes.push(text::STATE_UNKNOWN);
+        alerts.push(text::STATE_UNKNOWN.to_string());
     }
-    if !l.line.is_empty() {
-        notes.push(&l.line);
-    }
-    let line = notes.join(" ");
     let (installed, broken) = installed_now(l);
-    PluginsNow { shot: super::shot::launcher::status(), store_allowed: l.record.store_allowed, offline, index, installed, broken, wanted: l.wanted.now.iter().chain(&l.wanted.ids).cloned().collect(), busy, line }
+    PluginsNow {
+        shot: super::shot::launcher::status(),
+        store_allowed: l.record.store_allowed,
+        offline,
+        index,
+        installed,
+        broken,
+        wanted: l.wanted.now.iter().chain(&l.wanted.ids).cloned().collect(),
+        busy,
+        busy_plugin,
+        alerts,
+        outcome: l.outcome.clone(),
+    }
 }
 
 /// The pages: the values as they stand; `None` before [`start`].
@@ -7620,7 +7653,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         PluginsAct::Want(id) => {
             with_live(|l| {
                 if !l.wanted.busy() {
-                    l.line.clear();
+                    l.outcome = None;
                     l.wanted.asked = false;
                 }
                 l.wanted.add(&id);
@@ -7660,19 +7693,19 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
             .unwrap_or_else(|| Err(text::NOT_SAVED.to_string()));
             match result {
                 Ok(()) => {
-                    with_live(|l| l.line.clear());
+                    with_live(|l| l.outcome = None);
                     log(&format!("plugins: keywords of {id} changed"));
                     save_record();
                     installed_changed();
                 }
                 Err(line) => {
-                    with_live(|l| l.line = line);
+                    with_live(|l| l.say(line));
                 }
             }
         }
     }
     super::write_test_state();
-    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), wanted: Vec::new(), busy: None, line: String::new() })
+    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), wanted: Vec::new(), busy: None, busy_plugin: None, alerts: Vec::new(), outcome: None })
 }
 
 /// The 常规 page: the switch as stored; `None` before [`start`].
@@ -7717,7 +7750,7 @@ pub(super) fn test_lines() -> String {
             IndexNow::Ready { entries, refresh_failed: Some(_), .. } => format!("stale:{}", entries.len()),
             IndexNow::Failed(_) => "failed".to_string(),
         };
-        let mut out = format!("plugins\t{}\t{index}\t{}\t{}\n", if now.store_allowed { "on" } else { "off" }, if now.busy.is_some() { "busy" } else { "idle" }, esc(&now.line));
+        let mut out = format!("plugins\t{}\t{index}\t{}\t{}\n", if now.store_allowed { "on" } else { "off" }, if now.busy.is_some() { "busy" } else { "idle" }, esc(&now.line()));
         for p in &now.installed {
             out.push_str(&format!("plugin\t{}\t{}\t{}\t{}\n", p.id, p.version, match p.enabled {
                 Some(true) => "on",
@@ -7934,7 +7967,7 @@ mod tests {
             index: Some((index, 0)),
             index_failed: None,
             job: None,
-            line: String::new(),
+            outcome: None,
             hwnd: 0,
             mailbox: Arc::new(Mutex::new(Vec::new())),
             worker: None,
@@ -8001,7 +8034,7 @@ mod tests {
         act(PluginsAct::Install { id: "echo".into(), version });
         assert!(asked_rx.recv_timeout(Duration::from_secs(20)).unwrap().ends_with("/echo.zip"));
         wait_and_drain();
-        assert!(target.join("plugin.json").exists(), "{:?}", with_live(|l| l.line.clone()));
+        assert!(target.join("plugin.json").exists(), "{:?}", with_live(|l| l.said()));
 
         // Turned off while the answer is held: the step stops, and nothing more is asked.
         LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, &releases, index.clone())));
@@ -8012,9 +8045,9 @@ mod tests {
         go_tx.send(()).unwrap();
         wait_and_drain();
         assert!(!target.exists(), "nothing installed");
-        assert_eq!(with_live(|l| (l.job.clone(), l.line.clone(), l.record.store_allowed)).unwrap(), (None, text::DOWNLOAD_STOPPED.to_string(), false));
+        assert_eq!(with_live(|l| (l.job.clone(), l.said(), l.record.store_allowed)).unwrap(), (None, text::DOWNLOAD_STOPPED.to_string(), false));
         assert_eq!(asked_rx.recv_timeout(Duration::from_millis(300)), Err(mpsc::RecvTimeoutError::Timeout), "no request after the stop");
-        assert_eq!(act(PluginsAct::Install { id: "echo".into(), version }).line, text::STORE_OFF, "and none started while off");
+        assert_eq!(act(PluginsAct::Install { id: "echo".into(), version }).line(), text::STORE_OFF, "and none started while off");
 
         // A package that came whole before the switch was turned off: dropped all the same.
         let whole = package::read(&bytes).unwrap();
@@ -8024,7 +8057,7 @@ mod tests {
         with_live(|l| l.mailbox.lock().unwrap().push(Arrived::Package("echo".into(), Ok(Box::new(whole)))));
         drain();
         assert!(!target.exists());
-        assert_eq!(with_live(|l| l.line.clone()).unwrap(), text::DOWNLOAD_STOPPED);
+        assert_eq!(with_live(|l| l.said()).unwrap(), text::DOWNLOAD_STOPPED);
         // The index likewise: the list in hand stays as it was.
         let mut empty = index.clone();
         empty.plugins.clear();
@@ -8166,7 +8199,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&list).unwrap(), "");
         // A write that fails (the temporary file's name taken by a folder): said, and nothing changes.
         std::fs::create_dir_all(plugins_dir.join("disabled.txt.tmp")).unwrap();
-        assert_eq!(act(PluginsAct::Enable("echo".into(), false)).line, text::NOT_SAVED);
+        assert_eq!(act(PluginsAct::Enable("echo".into(), false)).line(), text::NOT_SAVED);
         assert_eq!((std::fs::read_to_string(&list).unwrap(), shown()), (String::new(), vec![("echo".to_string(), true)]));
         std::fs::remove_dir(plugins_dir.join("disabled.txt.tmp")).unwrap();
         // 移除 takes it off the list.
@@ -8206,8 +8239,8 @@ mod tests {
         rescan();
         let now = act(PluginsAct::Refresh);
         assert_eq!(now.installed[0].enabled, None);
-        assert!(now.line.contains(text::STATE_UNKNOWN), "{:?}", now.line);
-        assert_eq!(act(PluginsAct::Enable("echo".into(), true)).line, format!("{} {}", text::STATE_UNKNOWN, text::NOT_SAVED));
+        assert!(now.line().contains(text::STATE_UNKNOWN), "{:?}", now.line());
+        assert_eq!(act(PluginsAct::Enable("echo".into(), true)).line(), format!("{} {}", text::STATE_UNKNOWN, text::NOT_SAVED));
         assert!(list.is_dir());
         std::fs::remove_dir(&list).unwrap();
         rescan();
@@ -8222,7 +8255,7 @@ mod tests {
         assert!(file.is_dir(), "nothing written over it");
         assert_eq!(store_switch_apply(true), Err(text::NOT_SAVED.to_string()));
         assert_eq!(store_switch_current(), Some(false));
-        assert!(act(PluginsAct::Refresh).line.starts_with(text::RECORD_UNKNOWN));
+        assert!(act(PluginsAct::Refresh).line().starts_with(text::RECORD_UNKNOWN));
         std::fs::remove_dir(&file).unwrap();
         // None is the defaults, known.
         assert_eq!(read_record(&file), (Record::default(), true));
@@ -8252,7 +8285,7 @@ mod tests {
             assert_eq!(std::fs::read(&file).unwrap(), bad, "{shown}: byte for byte after the start");
             assert_eq!(store_switch_current(), Some(false), "{shown}: the store stays off");
             let now = act(PluginsAct::Keywords("echo".into(), Some(vec!["mine".into()])));
-            assert!(now.line.starts_with(text::RECORD_UNKNOWN), "{shown}: {:?}", now.line);
+            assert!(now.line().starts_with(text::RECORD_UNKNOWN), "{shown}: {:?}", now.line());
             assert_eq!(now.installed[0].keywords, manifest().keywords, "{shown}: nothing set");
             assert_eq!(store_switch_apply(true), Err(text::NOT_SAVED.to_string()));
             act(PluginsAct::Enable("echo".into(), false));
@@ -8278,12 +8311,12 @@ mod tests {
         std::fs::remove_file(placed.target.join(install::MARK)).unwrap();
         std::fs::create_dir_all(placed.target.join(install::MARK)).unwrap();
         let now = act(PluginsAct::Keywords("echo".into(), Some(vec!["mine".into()])));
-        assert_eq!(now.line, text::KEYWORDS_LATER);
+        assert_eq!(now.line(), text::KEYWORDS_LATER);
         assert!(with_live(|l| l.record.plugins.is_empty()).unwrap());
         std::fs::remove_dir(placed.target.join(install::MARK)).unwrap();
         std::fs::write(placed.target.join(install::MARK), "1").unwrap();
         let now = act(PluginsAct::Keywords("echo".into(), Some(vec!["mine".into()])));
-        assert_eq!((now.line.as_str(), now.installed[0].keywords.clone()), ("", vec!["mine".to_string()]));
+        assert_eq!((now.line().as_str(), now.installed[0].keywords.clone()), ("", vec!["mine".to_string()]));
         let stored = record::decode(&std::fs::read_to_string(dir.join(record::FILE)).unwrap()).unwrap();
         assert_eq!(stored.plugins.get("echo").and_then(|s| s.install.as_deref()), Some("1"), "bound to the folder's mark");
         // 停用 written, then the list cannot be read again (a folder in its place): the page shows what was written.
@@ -8364,9 +8397,9 @@ mod tests {
         let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![] }), R).unwrap();
         LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, R, index)));
         with_live(|l| l.record.store_allowed = true);
-        assert_eq!(act(PluginsAct::Install { id: "echo".into(), version: Version::parse("0.1.0").unwrap() }).line, text::NOT_LISTED);
+        assert_eq!(act(PluginsAct::Install { id: "echo".into(), version: Version::parse("0.1.0").unwrap() }).line(), text::NOT_LISTED);
         with_live(|l| l.index = None);
-        assert_eq!(act(PluginsAct::Install { id: "echo".into(), version: Version::parse("0.1.0").unwrap() }).line, text::NOT_LISTED);
+        assert_eq!(act(PluginsAct::Install { id: "echo".into(), version: Version::parse("0.1.0").unwrap() }).line(), text::NOT_LISTED);
         LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
     }
