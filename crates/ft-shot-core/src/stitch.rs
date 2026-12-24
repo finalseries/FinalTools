@@ -202,55 +202,69 @@ impl Pair<'_> {
     /// Every row of the overlap, not only those that voted.
     fn verify(&self, up: usize) -> Option<Shift> {
         let height = self.old.len();
-        let mut shift = Shift {
-            rows: up,
-            moving: [false; STRIPS],
-        };
-        let (mut right, mut still) = (0, 0);
-        for (s, moving) in shift.moving.iter_mut().enumerate() {
-            let (mut same, mut told) = (0, 0);
-            for agrees in (up..height).filter_map(|y| self.agrees(y, up, s)) {
-                told += 1;
+        let same: [usize; STRIPS] = std::array::from_fn(|s| {
+            let told = (up..height).filter_map(|y| self.agrees(y, up, s));
+            let (mut same, mut all) = (0, 0);
+            for agrees in told {
+                all += 1;
                 same += usize::from(agrees);
             }
-            let fixed = (0..height).filter(|&y| self.fixed(y, s)).count();
-            // A small thing that moves on a page that does not is no scroll.
-            if same * 2 > told && same * 3 >= fixed {
-                *moving = true;
-                right += same;
+            if same * 2 > all {
+                same
+            } else {
+                0
             }
-            still += fixed;
-        }
+        });
+        let mut shift = Shift {
+            rows: up,
+            moving: same.map(|n| n > 0),
+        };
         // Many strips of a single row are still one row: a line that two
         // places far apart have in common.
-        let rows = (0..height - up).filter(|&y| self.scrolled(y, &shift));
-        let sure = rows.count() >= PROOF
-            && self.enough_go_along(&shift)
-            // One row alone is only a scroll if most of the frame goes along.
-            && (up > 1 || right > still);
+        let rows: Vec<_> = (0..height - up)
+            .filter(|&y| self.scrolled(y, &shift))
+            .collect();
+        if rows.len() < PROOF {
+            return None;
+        }
+        // A band that rolls has more above and below it that stays than bars
+        // take up.
+        let (first, last) = (rows[0], rows[rows.len() - 1]);
+        let bars = (0..height)
+            .filter(|y| !(first..=last + up).contains(y))
+            .filter(|&y| (0..STRIPS).any(|s| self.fixed(y, s)));
+        if bars.count() > last + up + 1 - first {
+            return None;
+        }
+        let stays = self.staying(up, first, last);
+        // A small thing that moves in a strip that does not is no scroll.
+        shift.moving = std::array::from_fn(|s| same[s] > 0 && same[s] * 3 >= stays[s]);
+        let moving = (0..STRIPS).filter(|&s| shift.moving[s]);
+        let right: usize = moving.clone().map(|s| same[s]).sum();
+        // Nor is a list or a picture that moves by itself on a page that does
+        // not. Over a third of the strips that tell anything have to go along.
+        let still = (0..STRIPS).filter(|&s| !shift.moving[s] && stays[s] >= PROOF);
+        let enough = still.count() < 2 * moving.count();
+        // One row alone is only a scroll if most of the frame goes along.
+        let fixed = |s| (0..height).filter(|&y| self.fixed(y, s)).count();
+        let sure = enough && (up > 1 || right > (0..STRIPS).map(fixed).sum());
         sure.then_some(shift)
     }
 
-    /// Whether at least a third of the strips that tell anything move. Else it
-    /// is a list or a picture that moves by itself on a page that does not.
-    fn enough_go_along(&self, shift: &Shift) -> bool {
-        let (height, up, moving) = (self.old.len(), shift.rows, &shift.moving);
-        // What stays above and below the moving strips is a bar, and says
-        // nothing about the strips there.
-        let beside: Vec<bool> = (0..height)
-            .map(|y| (0..STRIPS).all(|s| !moving[s] || !self.fixed(y, s)))
-            .collect();
-        // Rows that repeat can seem to stay although they moved.
-        let stays = |y: usize, s: usize| {
-            let cell = self.old[y][s];
-            let above = y >= up && beside[y - up] && self.new[y - up][s] != cell;
-            let below = y + up < height && beside[y + up] && self.old[y + up][s] != cell;
-            beside[y] && self.fixed(y, s) && (above || below)
-        };
-        let staying = (0..STRIPS)
-            .filter(|&s| !moving[s])
-            .filter(|&s| (0..height).filter(|&y| stays(y, s)).count() >= PROOF);
-        staying.count() <= 2 * moving.iter().filter(|m| **m).count()
+    /// How many rows of each strip can not have moved. `first` and `last` are
+    /// the outermost rows of the new frame that did. What stays above or below
+    /// those is a bar, and says nothing about its strips.
+    fn staying(&self, up: usize, first: usize, last: usize) -> [usize; STRIPS] {
+        std::array::from_fn(|s| {
+            let stays = |&y: &usize| {
+                let cell = self.old[y][s];
+                // Rows that repeat can seem to stay although they moved.
+                let above = y >= first + up && self.new[y - up][s] != cell;
+                let below = y <= last && self.old[y + up][s] != cell;
+                self.fixed(y, s) && (above || below)
+            };
+            (first..=last + up).filter(stays).count()
+        })
     }
 
     /// Whether most of row `y` of the new frame was lower in the old one.

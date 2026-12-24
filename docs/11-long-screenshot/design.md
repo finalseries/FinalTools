@@ -59,8 +59,9 @@ the frame is dropped.
   a row that did scroll, near the middle of the overlap. So a header is in the picture once, at the top, and a footer once, at
   the end.
 - **Each frame is compared with the last one that was used,** not with the last one read. So a lost place can be found again.
-- **A part that moves by itself,** such as a list that rolls on a page that stays, is no scroll. At least a third of the strips
-  that tell anything have to move.
+- **A part that moves by itself,** such as a list that rolls on a page that stays, is no scroll. Over a third of the strips
+  that tell anything have to move. Bars above and below the part that moves are left out of that,
+  but they can not take up more rows than it does.
 - **A distance of one row** counts only if no larger one holds and more strips moved than stayed. Browsers move columns that
   stay in place by one pixel while the page scrolls.
 

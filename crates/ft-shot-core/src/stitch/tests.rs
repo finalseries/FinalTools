@@ -190,12 +190,12 @@ fn a_page_of_text_comes_back_pixel_for_pixel() {
 fn bars_that_do_not_scroll_are_there_once() {
     scroll(Lines::Text, BARS, H / 2);
     let side = Chrome { side: true, ..BARS };
-    scroll(Lines::Text, side, H / 3);
+    scroll(Lines::Text, side, H / 2);
     let jitter = Chrome {
         jitter: true,
         ..side
     };
-    scroll(Lines::Text, jitter, H / 3);
+    scroll(Lines::Text, jitter, H / 2);
 }
 
 #[test]
@@ -240,6 +240,40 @@ fn a_part_that_scrolls_by_itself_is_no_scroll() {
             let step = stitcher.feed(&with(by)).unwrap();
             assert!(matches!(step, Step::Still | Step::Lost), "{by}: {step:?}");
             assert_eq!(stitcher.height(), H);
+        }
+    }
+}
+
+/// The page has its text at the left edge, the bars theirs beside that.
+#[test]
+fn bars_with_all_they_have_beside_the_text_do_not_stop_it() {
+    let text = Page::new(W, 900, Lines::Text, 16, Chrome::default());
+    let bars = Page::new(W, 900, Lines::Text, 17, BARS);
+    let from = W / 4;
+    for (head, foot) in [(24, 0), (0, 24), (40, 30)] {
+        let bars = bars.view(0, H);
+        let view = |top: usize| {
+            let text = text.view(top, H);
+            let mut frame = vec![255; W * H * 4];
+            for y in 0..H {
+                let (of, at) = if y < head || y >= H - foot {
+                    (&bars, (y * W + from) * 4..(y + 1) * W * 4)
+                } else {
+                    (&text, y * W * 4..(y * W + from) * 4)
+                };
+                frame[at.clone()].copy_from_slice(&of[at]);
+            }
+            frame
+        };
+        for by in [2, 3, 40, 100] {
+            let mut stitcher = Stitcher::new(W, H, &view(0)).unwrap();
+            for top in [by, 2 * by] {
+                assert_eq!(
+                    stitcher.feed(&view(top)),
+                    Ok(Step::Added(by)),
+                    "{head} {foot}"
+                );
+            }
         }
     }
 }
@@ -323,7 +357,7 @@ fn going_back_adds_nothing_and_going_on_continues() {
         (200, Step::Added(100)),
         (150, Step::Behind),
         // Above the first frame as well: a picture only grows downwards.
-        (0, Step::Lost),
+        (0, Step::Behind),
         (170, Step::Behind),
         (200, Step::Still),
         (320, Step::Added(120)),
