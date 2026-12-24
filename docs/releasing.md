@@ -1,8 +1,17 @@
 # Making a release
 
 Needs Rust (as for any build), Inno Setup 7 (`winget install --id JRSoftware.InnoSetup.7 --exact`) and, to publish,
-the GitHub CLI logged in as a maintainer. Set the version in `Cargo.toml`, commit, tag `v<version>` and push the tag,
-then run
+the GitHub CLI logged in as a maintainer. First read what merged without the owner since the last release:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Review
+```
+
+It lists the commits and files behind each `release` rule of
+[redline-rust-desktop.txt](../.github/cleanroom/redline-rust-desktop.txt): the installer, plug-in installation, files kept on
+the user's disk, startup and build scripts. It builds and publishes nothing.
+
+Then set the version in `Cargo.toml`, commit, tag `v<version>` and push the tag, then run
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1
