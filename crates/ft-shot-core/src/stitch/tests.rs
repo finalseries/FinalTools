@@ -306,6 +306,19 @@ fn a_long_side_bar_beside_a_short_text_does_not_stop_it() {
     }
 }
 
+/// Two lists that roll, with a title between them, in the middle of a page.
+#[test]
+fn lists_that_roll_around_a_title_are_no_scroll() {
+    let view = |by: usize| {
+        drawn(1_300, |_, y| match y {
+            500..620 | 680..800 => Some(5_000 + y + by),
+            _ => Some(y),
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 1_300, &view(0)).unwrap();
+    assert_eq!(stitcher.feed(&view(2)), Ok(Step::Still));
+}
+
 /// The strip with the evidence mostly stays, so its evidence does not count.
 #[test]
 fn a_strip_that_is_left_out_proves_nothing() {

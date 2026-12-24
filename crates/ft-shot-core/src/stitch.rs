@@ -221,23 +221,25 @@ impl Pair<'_> {
         };
         let (first, last) = self.extent(&shift)?;
         let stays = self.staying(up, first, last);
-        // A band that rolls has more above and below it that stays than bars
-        // take up. A side bar is no such bar, however long it is.
-        let bars = (0..height)
-            .filter(|y| !(first..=last + up).contains(y))
-            .filter(|&y| (0..STRIPS).any(|s| stays[s] < PROOF && self.fixed(y, s)));
-        if bars.count() > last + up + 1 - first {
-            return None;
-        }
         // A small thing that moves in a strip that does not is no scroll. The
         // strips that are left have to do without the others.
         shift.moving = std::array::from_fn(|s| same[s] > 0 && same[s] * 3 >= stays[s]);
-        self.extent(&shift)?;
+        let (first, last) = self.extent(&shift)?;
+        let stays = self.staying(up, first, last);
+        // A band that rolls has more above and below it that stays than bars
+        // take up. A side bar is no such bar, however long it is.
+        let side = |s: usize| !shift.moving[s] && stays[s] >= PROOF;
+        let bars = (0..height)
+            .filter(|y| !(first..=last + up).contains(y))
+            .filter(|&y| (0..STRIPS).any(|s| !side(s) && self.fixed(y, s)));
+        if bars.count() > last + up + 1 - first {
+            return None;
+        }
         let moving = (0..STRIPS).filter(|&s| shift.moving[s]);
         let right: usize = moving.clone().map(|s| same[s]).sum();
         // Nor is a list or a picture that moves by itself on a page that does
         // not. Over a third of the strips that tell anything have to go along.
-        let still = (0..STRIPS).filter(|&s| !shift.moving[s] && stays[s] >= PROOF);
+        let still = (0..STRIPS).filter(|&s| side(s));
         let enough = still.count() < 2 * moving.count();
         // One row alone is only a scroll if most of the frame goes along.
         let fixed = |s| (0..height).filter(|&y| self.fixed(y, s)).count();
