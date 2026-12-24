@@ -8,7 +8,7 @@ use ft_plugin_store::auto::{self, Auto, Next};
 use super::*;
 
 /// The person has touched neither the keyboard nor the mouse for this long.
-const AWAY_MS: u32 = 60_000;
+const AWAY_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(super) struct Unasked {
@@ -22,6 +22,8 @@ pub(super) struct Unasked {
     /// Fetched, and then the person came back or the plug-in was in use: each with the entry it was fetched for. One is
     /// never dropped for another, so none is fetched twice from one list.
     ready: Vec<(Entry, Box<Package>)>,
+    /// When the folders were last read for a step.
+    looked: Option<Instant>,
     /// Updated since the list in hand came, for the pages.
     pub(super) done: Vec<(String, Version)>,
 }
@@ -39,7 +41,7 @@ pub(in crate::app) fn tick() {
 }
 
 fn advance() {
-    if !with_live(|l| l.auto.on && l.releases.is_some() && l.key.is_some() && l.job.is_none() && !l.wanted.busy()).unwrap_or(false) {
+    if !with_live(|l| l.auto.on && l.record.store_allowed && l.record.auto_update && l.releases.is_some() && l.key.is_some() && l.job.is_none() && !l.wanted.busy()).unwrap_or(false) {
         return;
     }
     let next = || {
@@ -49,14 +51,16 @@ fn advance() {
         })
         .flatten()
     };
-    // The folders are not read every minute while no step can be taken.
+    // The folders are not read every minute while no step can be taken, but once an hour: one moved away may be back.
+    let looked = with_live(|l| l.auto.looked).flatten().is_some_and(|at| now().saturating_duration_since(at) < auto::RETRY_AFTER);
     match next() {
-        None => return let_go(),
+        None if looked => return let_go(),
         Some(Next::Update(_)) if !away() => return,
-        Some(_) => {}
+        _ => {}
     }
     // Nothing is asked of the network, and nothing goes in, but for the folders as they are now.
     rescan();
+    with_live(|l| l.auto.looked = Some(now()));
     let_go();
     while let Some(next) = next() {
         match next {
@@ -74,7 +78,7 @@ fn advance() {
 fn let_go() {
     with_live(|l| {
         let entries = l.index.as_ref().map_or(&[][..], |(i, _)| &i.plugins);
-        let wanted = |of: &Entry| l.found.iter().any(|f| auto::update_of(f, &l.record, entries) == Some(of));
+        let wanted = |of: &Entry| l.found.iter().any(|f| f.id == of.id && auto::update_of(f, &l.record, entries) == Some(of));
         l.auto.ready.retain(|(of, _)| wanted(of));
     });
 }
@@ -162,20 +166,32 @@ pub(super) fn now() -> Instant {
     Instant::now()
 }
 
-/// Whether the last input, at tick `last`, was long enough before `now`; the count starts again at zero every 49.7 days.
-/// An input may bring a tick of its own that is still to come: it was just now, not 49 days ago.
-fn is_quiet(now: u32, last: u32) -> bool {
-    (AWAY_MS..=i32::MAX as u32).contains(&now.wrapping_sub(last))
+/// Whether the last input is still the one it was, `AWAY_AFTER` ago. Its tick is only told from others: it may be ahead of the
+/// system's count, which also starts again at zero every 49.7 days.
+fn is_quiet(seen: &mut Option<(u32, Instant)>, input: u32, now: Instant) -> bool {
+    match seen {
+        Some((of, since)) if *of == input => now.saturating_duration_since(*since) >= AWAY_AFTER,
+        _ => {
+            *seen = Some((input, now));
+            false
+        }
+    }
 }
 
 /// Whether the person is away, with neither the input window nor the history up.
 #[cfg(not(test))]
 fn away() -> bool {
-    use windows::Win32::System::SystemInformation::GetTickCount;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    thread_local! {
+        /// The tick of the last input, and since when it has been the last.
+        static SEEN: std::cell::Cell<Option<(u32, Instant)>> = const { std::cell::Cell::new(None) };
+    }
     let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-    // SAFETY: synchronous queries, no retained pointers.
-    let quiet = unsafe { GetLastInputInfo(&mut last).as_bool() && is_quiet(GetTickCount(), last.dwTime) };
+    // SAFETY: a synchronous query, no retained pointers.
+    let known = unsafe { GetLastInputInfo(&mut last) }.as_bool();
+    let mut seen = SEEN.get();
+    let quiet = known && is_quiet(&mut seen, last.dwTime, now());
+    SEEN.set(seen);
     quiet && crate::app::with(|a| a.surface.shown().is_none()).unwrap_or(false)
 }
 
@@ -314,10 +330,12 @@ mod tests {
     }
 
     #[test]
-    fn an_input_that_says_it_is_still_to_come_was_just_now() {
-        assert!(!is_quiet(100_000, 100_000 - AWAY_MS + 1) && is_quiet(100_000, 100_000 - AWAY_MS));
-        assert!(!is_quiet(100_000, 100_010));
-        assert!(!is_quiet(10, u32::MAX - 10) && is_quiet(AWAY_MS, u32::MAX - 10), "over the count's start");
+    fn the_person_is_away_once_the_last_input_has_been_the_last_for_a_minute() {
+        let (mut seen, start) = (None, Instant::now());
+        let mut quiet = |input, secs| is_quiet(&mut seen, input, start + Duration::from_secs(secs));
+        assert!(!quiet(1_000, 0) && !quiet(1_000, 59) && quiet(1_000, 60));
+        assert!(!quiet(2_000, 61) && !quiet(2_000, 120) && quiet(2_000, 121), "another input");
+        assert!(quiet(2_000, 25 * 24 * 60 * 60), "for weeks");
     }
 
     #[test]
@@ -349,13 +367,21 @@ mod tests {
         tick();
         wait_and_drain();
         asked();
-        std::fs::remove_dir_all(data.join("plugins").join("echo")).unwrap();
+        let (folder, elsewhere) = (data.join("plugins").join("echo"), data.join("elsewhere"));
+        std::fs::rename(&folder, &elsewhere).unwrap();
         let listed = || with_live(|l| l.found.len()).unwrap();
         tick();
         assert_eq!(listed(), 1, "the person is there");
         AWAY.with(|a| a.set(true));
         tick();
         assert_eq!((listed(), at_work(), asked().len()), (0, false, 0), "gone, so nothing is fetched");
+        std::fs::rename(&elsewhere, &folder).unwrap();
+        tick();
+        assert_eq!(listed(), 0);
+        LATER.with(|l| l.set(auto::RETRY_AFTER));
+        tick();
+        assert_eq!((listed(), at_work()), (1, true), "back within the hour");
+        wait_and_drain();
         over(&data);
     }
 
