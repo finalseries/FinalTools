@@ -50,6 +50,8 @@ right before you merge, or tell the owner that the pull request is ready, fetch 
 
 - **Update the branch**, then test and review the new head, when there is a conflict, both sides changed the same file, or `main`
   changed `.github/`. Also before the owner adds `redline-approved`, because `redline-guard` rejects a head without the current `main`.
+  Also after you edit the title or description while behind: that runs `cleanroom-diff` again, which rejects such a head too and
+  is required. So finish both before your last push.
 - **Test the merge result**, without a push, when `main` changed something your change depends on, or something that depends on
   your change: code, a dependency version, a file format. Merge `origin/main` on a detached `HEAD` in your worktree and run the
   tests of the crates involved. Go on when they pass; otherwise update the branch and fix it there.
