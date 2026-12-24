@@ -12,3 +12,23 @@
 - Do not edit `.github/`, `.cargo/`, `deny.toml`, `rust-toolchain*`, `specs/` (except `GAPS.md`), or this block.
   Those need a human code owner.
 - End each task with: open GAP ids, dependency changes, or "none".
+
+## Conditional auto-merge
+The owner may let a pull request into `main` merge without their approval. It is on when
+`gh api repos/finalseries/FinalTools --jq .allow_auto_merge` prints `true`. While it prints `false`, the owner merges.
+
+1. **Isolate.** Fetch, then create a branch in its own `git worktree` from `origin/main` for each task.
+2. **Test.** Run the tests of every crate you changed until they pass. CI's `tests` job runs the whole headless suite.
+3. **Open the PR** and fill in `Merge and review`, with each routine change listed for later spot checks.
+4. **Review.** Run `AI PR Review` with a model that did not write the code. Fix each blocker and review again.
+   Done when its status is `success` on the current head. A push needs a new review.
+5. **Merge** with `gh pr merge <PR> --squash --auto`. GitHub waits for every required check.
+6. **Clean up** once `gh pr view <PR> --json state,headRefOid` says `MERGED` at your branch tip. From the main checkout run
+   `git worktree remove <path>` and `git branch -D <branch>`.
+
+**When `redline-guard` fails, stop.** Report each finding, why the change needs it and a short diff summary, then wait for the owner.
+Only the owner reviews a hard red line and adds `redline-approved`. Each later push needs that approval again.
+
+Leave these to the owner in every case: adding `redline-approved`, merging with `--admin`, creating release tags or releases,
+setting the `AI PR Review` status by any means other than the review tool, and any change that hides a red line from the guard
+or weakens a check. Splitting or rewording a change to pass counts as hiding it.

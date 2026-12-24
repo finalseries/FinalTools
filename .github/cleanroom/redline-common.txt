@@ -1,0 +1,33 @@
+# cleanroom-ai redline rules for every kind of project. Read by redline-guard.sh
+# from the base commit. Only a code owner changes this file.
+#
+#   approver <login>       GitHub login whose redline-approved label counts. List people
+#                          only, never the account the agent uses. With none, every hard
+#                          red line stays blocked.
+#   path <name> <regex>    a changed path: added, modified, deleted or either side of a rename
+#   except <regex>         a path that "path" rules skip
+#   deleted <name> <regex> a deleted path, or the old name of a rename
+#   added <name> <regex>   an added line
+#   keep <name> <regex>    the number of matching lines in a changed file must not drop
+#
+# <name> is lower-case letters and hyphens and appears in the job log. <regex> is a POSIX
+# extended regular expression. Paths match in any letter case, lines match exactly.
+# Paths that policy.txt marks "strict" are always a hard red line.
+
+approver yohaneowo
+
+path sealed-spec ^specs/|(^|/)SPEC\.md$
+except ^specs/GAPS\.md$
+path ci-and-gates ^\.github/|(cleanroom|redline)[^/]*\.(sh|txt|ya?ml)$
+path agent-rules (^|/)(AGENTS|CLAUDE)(\.[^/]*)?\.md$|(^|/)\.(claude|codex|cursor)/
+path git-config (^|/)\.git(attributes|modules)$
+path secret-file (^|/)\.env(\.[^/]*)?$|\.(pem|key|pfx|p12|jks)$
+
+deleted deleted-test (^|/)(tests?|__tests__|e2e)/|(^|[/._-])(tests?|spec)\.[^/]+$
+
+added secret -----BEGIN [A-Z ]*PRIVATE KEY-----
+added secret (^|[^A-Za-z0-9])(AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22}|sk-[A-Za-z0-9_-]{20})
+
+# A pattern cannot recognise a change to a persisted format. Name the files that define
+# yours in the project rule set, for example:
+#   path persisted-format ^src/storage/
