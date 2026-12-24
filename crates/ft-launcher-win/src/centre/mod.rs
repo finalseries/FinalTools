@@ -2499,7 +2499,7 @@ pub fn test_lines() -> String {
     let esc = |v: &str| v.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r");
     let Some(page) = shown_page() else { return "settings_open\t0\n".to_string() };
     let pages = pages_shown().iter().map(|p| p.title()).collect::<Vec<_>>().join(",");
-    let mut out = format!("settings_open\t1\nsettings_pages\t{pages}\nsettings_page\t{}\nsettings_recording\t{}\n", page.title(), u8::from(recording()));
+    let mut out = format!("settings_open\t1\nsettings_pages\t{pages}\nsettings_page\t{}\nsettings_recording\t{}\nsettings_moving\t{}\n", page.title(), u8::from(recording()), u8::from(WAY.with(|w| w.get()).is_some()));
     let (mut texts, mut headings) = (0, 0);
     for item in &build_scene().items {
         match item {

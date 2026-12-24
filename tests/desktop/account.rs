@@ -9,7 +9,7 @@ use ft_launcher_win::windows::Win32::Foundation::{HWND, RECT};
 use ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow;
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-use super::update::{click, close_settings, on_page, open_page, query, says, Answer, Server};
+use super::update::{arrived, click, close_settings, on_page, open_page, query, says, Answer, Server};
 use crate::kit::*;
 
 const TEST_FILE: &str = "account-test.txt";
@@ -20,8 +20,7 @@ const SIGN_OUT: u32 = 173;
 const TOKEN: &str = "yat_0123456789abcdef";
 
 fn to_account(l: &Launcher, setup: &Setup, centre: HWND) {
-    // Still growing as it comes up.
-    std::thread::sleep(Duration::from_millis(600));
+    arrived(l, setup);
     let mut r = RECT::default();
     // SAFETY: plain queries of the launcher's own window into a local.
     let scale = unsafe {
@@ -116,8 +115,7 @@ fn a02_the_site_itself_signs_the_person_in() {
     click(&l, SIGN_IN);
     std::fs::write(std::env::var("FT_ACCOUNT_PAGE").expect("FT_ACCOUNT_PAGE"), page_opened(&l)).unwrap();
     assert!(wait_until(Duration::from_secs(60), || setup.data.join("account.bin").exists()), "allowed\n{}", l.log_text());
-    let m = query(&l, &setup, "signed in", |m| says(m, "已用 yohaneowo.com 账号登录。这个版本只读取你的名称和头像；设置、剪贴板记录和插件都留在这台电脑。"));
-    println!("signed in: {m:?}");
+    query(&l, &setup, "signed in", |m| says(m, "已用 yohaneowo.com 账号登录。这个版本只读取你的名称和头像；设置、剪贴板记录和插件都留在这台电脑。"));
     std::thread::sleep(Duration::from_secs(2));
     click(&l, SIGN_OUT);
     query(&l, &setup, "signed out", |m| heading(m, "未登录"));

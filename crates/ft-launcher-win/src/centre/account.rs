@@ -88,6 +88,10 @@ impl Account {
         self.said = Some(if self.said == Some(text::NOT_FORGOTTEN) { text::NEITHER } else { text::NOT_TOLD });
     }
 
+    fn tries_the_browser(&mut self) {
+        self.said = self.said.filter(|s| *s != text::NO_BROWSER);
+    }
+
     fn can_sign_in(&self) -> bool {
         self.site.is_some() && !self.reading
     }
@@ -130,12 +134,8 @@ fn aside(turn: u32, work: impl FnOnce(&dyn Fn(News)) + Send + 'static) -> bool {
     let waker: Waker = super::waker();
     let tell = move |news: News| {
         NEWS.lock().unwrap_or_else(PoisonError::into_inner).push((turn, news));
-        for _ in 0..TELLS {
-            // Without a window there is nobody to tell.
-            if waker.0 == 0 || waker.account() {
-                break;
-            }
-            std::thread::sleep(TELL_AGAIN);
+        if !heard(&waker) {
+            log("account: the window was not told of news; it is taken when the window opens next");
         }
     };
     let started = std::thread::Builder::new().name("account".into()).spawn(move || work(&tell));
@@ -143,6 +143,17 @@ fn aside(turn: u32, work: impl FnOnce(&dyn Fn(News)) + Send + 'static) -> bool {
         log(&format!("account: its thread did not start ({e})"));
     }
     started.is_ok()
+}
+
+/// Tells the window that there is news, again while its queue is full. Without a window there is nobody to tell.
+fn heard(waker: &Waker) -> bool {
+    waker.0 == 0
+        || (0..TELLS).any(|n| {
+            if n > 0 {
+                std::thread::sleep(TELL_AGAIN);
+            }
+            waker.account()
+        })
 }
 
 fn picture_of(kept: &Kept) -> Option<Picture> {
@@ -170,6 +181,8 @@ pub fn start() {
 
 /// The window opened: a sign-in is looked at again, now and then.
 pub fn opened() {
+    // What the window could not be told of.
+    arrived();
     look_again(OPENED);
 }
 
@@ -188,12 +201,12 @@ fn look_again(age: Duration) {
         if a.asked.is_some_and(|t| t.elapsed() < age) {
             return None;
         }
-        let work = (a.turn, a.site.clone()?, kept.clone());
+        let work = (a.turn, a.site.clone()?, kept.clone(), a.asked);
         a.asked = Some(Instant::now());
         Some(work)
     });
-    if let Some((turn, site, kept)) = due.flatten() {
-        aside(turn, move |tell| match site.look_again(&kept) {
+    if let Some((turn, site, kept, before)) = due.flatten() {
+        let started = aside(turn, move |tell| match site.look_again(&kept) {
             Standing::Changed(k) => {
                 let p = picture_of(&k);
                 tell(News::Changed(k, p));
@@ -201,6 +214,9 @@ fn look_again(age: Duration) {
             Standing::Gone => tell(News::Gone),
             Standing::Same | Standing::Unknown => {}
         });
+        if !started {
+            with(|a| a.asked = before);
+        }
     }
 }
 
@@ -281,8 +297,9 @@ fn forget(store: &Store) -> Option<&'static str> {
     })
 }
 
-/// Opens `address`, made by [`Site`], in the person's browser.
+/// Opens `address`, made by [`Site`], in the person's browser. That an earlier try did not is no longer said.
 fn browse(turn: u32, address: String) {
+    with(Account::tries_the_browser);
     let started = aside(turn, move |tell| {
         let _com = Apartment::enter();
         if !matches!(open(&address), Outcome::Done) {
@@ -547,6 +564,17 @@ mod tests {
             let all = shown();
             assert!(all.contains(&kit::warn(text::OFFLINE)), "{all:?}");
             assert!(all.contains(&kit::buttons([kit::button_if(ID_SIGN_IN, text::SIGN_IN, false)])), "off without a site: {all:?}");
+        });
+    }
+
+    #[test]
+    fn another_try_at_the_browser_takes_back_that_it_did_not_open() {
+        alone(|| {
+            waiting();
+            hear(1, News::NoBrowser);
+            assert!(shown().contains(&kit::warn(text::NO_BROWSER)));
+            with(Account::tries_the_browser);
+            assert!(!shown().contains(&kit::warn(text::NO_BROWSER)));
         });
     }
 

@@ -184,22 +184,13 @@ fn the_settings_window_grows_from_the_input_window_and_escape_leads_back() {
         assert!(unsafe { GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m) }.as_bool());
         m.rcWork
     }
-    // It is still growing as its page comes up.
-    fn settled(h: HWND) -> RECT {
-        let mut last = picture(h);
-        assert!(wait_until(WAIT, || {
-            std::thread::sleep(Duration::from_millis(120));
-            let before = std::mem::replace(&mut last, picture(h));
-            before == last
-        }));
-        last
-    }
     let _one = serial();
     let _desk = Desk::new();
     let setup = Setup::new("grown");
     let l = setup.start();
     let centre = desktop::update::open_page(&l, &setup, "输入窗");
-    let grown = settled(centre);
+    desktop::update::arrived(&l, &setup);
+    let grown = picture(centre);
     assert_eq!(whole(centre).top, grown.top, "no title bar");
     // SAFETY: sizing the launcher's own window by a rectangle of this test.
     unsafe { SetWindowPos(centre, None, 0, 0, 1000, 640, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) }.expect("sized");
@@ -222,7 +213,8 @@ fn the_settings_window_grows_from_the_input_window_and_escape_leads_back() {
     tap(VK_ESCAPE);
     assert!(wait_until(WAIT, || !l.shown() && pid_of(foreground()) != l.pid()), "put away\n{}", desk_report());
     assert_eq!(desktop::update::open_page(&l, &setup, "输入窗"), centre);
-    let again = settled(centre);
+    desktop::update::arrived(&l, &setup);
+    let again = picture(centre);
     assert_eq!((again.right - again.left, again.bottom - again.top), (sized.right - sized.left, sized.bottom - sized.top), "the size it was left at");
     desktop::update::close_settings(&l);
     assert!(!l.shown(), "a close brings nothing up");
@@ -249,7 +241,7 @@ fn the_logo_opens_the_centre_and_the_gear_the_settings() {
     let centre = || windows_of_process(desktop::update::CLASS, l.pid()).into_iter().find(|h| is_shown(*h));
     assert!(wait_until(WAIT, || centre().is_some_and(|h| foreground() == h) && !l.shown()), "the centre in front\n{}", desk_report());
     desktop::update::on_page(&l, &setup, "指令");
-    std::thread::sleep(Duration::from_millis(600));
+    desktop::update::arrived(&l, &setup);
     let h = centre().expect("the centre");
     let mut r = RECT::default();
     // SAFETY: a plain query of the launcher's own window into a local.

@@ -254,6 +254,11 @@ pub fn query(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&BTreeMap<St
     last.unwrap()
 }
 
+/// Waits for the window to be at its own place: it grows as its page comes up.
+pub fn arrived(l: &Launcher, setup: &Setup) {
+    query(l, setup, "the window has grown", |m| line(m, "moving") == "0");
+}
+
 fn line<'a>(m: &'a BTreeMap<String, String>, key: &str) -> &'a str {
     m.get(key).map_or("", String::as_str)
 }
