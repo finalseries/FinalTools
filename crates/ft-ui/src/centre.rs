@@ -966,7 +966,8 @@ impl Centre {
             Item::Shelf { id, rows, .. } => Some((*id, rows.first()?.key.as_str())),
             _ => None,
         });
-        let first = first.map(|(id, key)| self.heads_of(id, std::iter::once(key), cx)[0].1.clone());
+        let first = first.map(|(id, key)| (id, self.heads_of(id, std::iter::once(key), cx)[0].clone()));
+        let view = cx.entity();
         bar::row()
             .child(glass::hairline(&t, bar::MARGIN).bottom_0())
             .children(logo.map(|p| bar::logo(&p, move || for_logo.event(Event::Home))))
@@ -980,9 +981,14 @@ impl Centre {
             } else {
                 bar::field(&t, &self.search, cx).on_key_down(move |event: &KeyDownEvent, window, cx| match &first {
                     // Down from the box is the first of what it searches.
-                    Some(first) if event.keystroke.key == "down" && !event.keystroke.modifiers.modified() && !keys.read(cx).composing() => {
+                    Some((id, (key, first))) if event.keystroke.key == "down" && !event.keystroke.modifiers.modified() && !keys.read(cx).composing() => {
                         window.focus(first, cx);
                         cx.stop_propagation();
+                        let follow = Some((*id, key.clone()));
+                        view.update(cx, |this, cx| {
+                            this.follow = follow;
+                            cx.notify();
+                        });
                     }
                     _ => search_key(event, &keys, &for_keys, cx),
                 })
@@ -1228,12 +1234,11 @@ impl Centre {
                 let focus = self.buttons.entry(id).or_insert_with(|| button_focus(cx)).clone();
                 // The button the host gave the keyboard to shows it, however the keyboard got there: Enter presses it.
                 let named = self.focus_given.is_some_and(|(given, _)| given == id) && focus.is_focused(window);
-                let made = base(option(("ft-button", id as usize), look, b.strong, move |_| host.event(Event::Click(id)))).track_focus(&focus).relative();
+                let made = base(option(("ft-button", id as usize), look, b.strong, move |_| host.event(Event::Click(id)))).track_focus(&focus).relative().children((self.reveal == Some(id)).then(|| into_sight(&self.scroll)));
                 if b.strong {
                     Self::strong(made, look).child(shared(&b.label)).into_any_element()
                 } else {
                     Self::shape(made, on_card, &t)
-                    .children((self.reveal == Some(id)).then(|| into_sight(&self.scroll)))
                     .when(named, |d| d.border_color(look.accent))
                     .text_color(t.text)
                     .hover(|s| glass::lit(s, &t, if on_card { look.hover } else { look.raised_hover }))
@@ -1898,6 +1903,8 @@ mod tests {
         focus: Cell<Option<(Id, u32)>>,
         /// More pages, and more settings on the card, than any window shows.
         long: Cell<bool>,
+        /// 移除 is the button the page is there for.
+        strong: Cell<bool>,
         told: RefCell<Vec<Event>>,
     }
 
@@ -1924,7 +1931,7 @@ mod tests {
             let mut items = vec![
                 Item::Field { id: FIELD, label: String::new(), value: String::new(), epoch: 0, placeholder: String::new(), hint: String::new(), wide: true, limit: Some(3) },
                 Item::Switch { id: SWITCH, label: "开关".to_string(), on: self.on.get(), enabled: !self.fixed.get() },
-                Item::Buttons(vec![Button::new(CANCEL, "取消"), Button::new(OK, "移除")]),
+                Item::Buttons(vec![Button::new(CANCEL, "取消"), Button { strong: self.strong.get(), ..Button::new(OK, "移除") }]),
             ];
             items.splice(1..1, more);
             Rc::new(Scene { chip: "设置".to_string(), search: "搜索".to_string(), home: Some("管理中心".to_string()), in_settings: true, nav, page: self.visit.get(), title: "页".to_string(), items, focus: self.focus.get(), ..Scene::default() })
@@ -2100,6 +2107,20 @@ mod tests {
         }
     }
 
+    /// The button a page is there for is brought into sight as any other the host names.
+    #[gpui::test]
+    fn a_strong_button_that_is_named_is_brought_into_sight(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = shown(cx);
+        host.long.set(true);
+        host.strong.set(true);
+        redraw(&view, &mut cx);
+        assert!(!in_sight(&mut cx, "ft-item-10"));
+        host.focus.set(Some((OK, 1)));
+        redraw(&view, &mut cx);
+        redraw(&view, &mut cx);
+        assert!(in_sight(&mut cx, "ft-item-10"));
+    }
+
     fn note(text: &str) -> Item {
         Item::Text { text: text.to_string(), tone: Tone::Secondary }
     }
@@ -2212,6 +2233,8 @@ mod tests {
         /// The page shown has the installed ones beside it.
         beside: Cell<bool>,
         ask: Cell<bool>,
+        /// What asks has much to say.
+        wordy: Cell<bool>,
         look: Cell<Option<usize>>,
         /// The screenshot made large, and its size.
         shot: Cell<Option<(u32, u32)>>,
@@ -2233,7 +2256,8 @@ mod tests {
     impl CentreHost for Shop {
         fn scene(&self) -> Rc<Scene> {
             let sheet = if self.ask.get() {
-                Some(Sheet::Ask { picture: None, title: "安装？".to_string(), note: String::new(), texts: vec![note("说明")], buttons: vec![Button::new(NO, "取消"), Button { strong: true, ..Button::new(YES, "安装") }] })
+                let long = |text: &str| text.repeat(if self.wordy.get() { 64 } else { 1 });
+                Some(Sheet::Ask { picture: None, title: long("装？"), note: long("作者"), texts: vec![note(&long("说明")); 3], buttons: vec![Button::new(NO, "取消"), Button { strong: true, ..Button::new(YES, "安装") }] })
             } else {
                 self.look.get().map(|at| Sheet::Look { shot: Shot { title: "图".to_string(), picture: self.shot.get().and_then(|(w, h)| Picture::from_premultiplied_bgra(w, h, &vec![255; (w * h * 4) as usize])) }, at, of: 2 })
             };
@@ -2352,6 +2376,16 @@ mod tests {
                 assert!(in_sight(&mut cx, "ft-ware-20-11"));
             }
         }
+        // From the box of a page that was scrolled down as well.
+        cx.simulate_keystrokes("up");
+        view.update(&mut cx, |this, _| this.scroll.set_offset(point(px(0.0), px(-300.0))));
+        redraw(&view, &mut cx);
+        redraw(&view, &mut cx);
+        assert!(!in_sight(&mut cx, "ft-ware-20-0"));
+        cx.simulate_keystrokes("down");
+        redraw(&view, &mut cx);
+        redraw(&view, &mut cx);
+        assert!(on_row(&view, &mut cx).as_deref() == Some("0") && in_sight(&mut cx, "ft-ware-20-0"));
     }
 
     /// The way back from a plug-in's page shows the store as it was left: scrolled as it was, the keyboard on the row.
@@ -2436,6 +2470,21 @@ mod tests {
             host.named.set(Some((18, n)));
             redraw(&view, &mut cx);
             assert!(view.update_in(&mut cx, |this, window, cx| this.sheet_focus.contains_focused(window, cx)), "{n}");
+        }
+    }
+
+    /// However much it says, what asks is inside the smallest window whole, its buttons too.
+    #[gpui::test]
+    fn a_long_question_fits_the_smallest_window(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = shop(cx, 3);
+        host.ask.set(true);
+        redraw(&view, &mut cx);
+        let short = cx.debug_bounds("ft-ask").unwrap().size.height;
+        host.wordy.set(true);
+        redraw(&view, &mut cx);
+        assert!(cx.debug_bounds("ft-ask").unwrap().size.height > short);
+        for part in ["ft-ask", "ft-item-21", "ft-item-22"] {
+            assert!(in_sight(&mut cx, part), "{part}: {:?}", cx.debug_bounds(part));
         }
     }
 

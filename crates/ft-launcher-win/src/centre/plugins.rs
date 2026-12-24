@@ -700,7 +700,10 @@ fn store_event(event: &Event) -> bool {
         Event::Choose(ids::FILTER, option) => {
             with_live(|l| l.only_new = *option == 1);
         }
-        Event::Click(ids::CLEAR_SEARCH) => search(""),
+        // The filter is not the search's: it stays.
+        Event::Click(ids::CLEAR_SEARCH) => {
+            with_live(|l| l.query.clear());
+        }
         Event::Press(ids::STORE_LIST, row) => {
             if let Some(id) = with_live(|l| store_rows(l).get(*row).map(|(e, _)| e.id.clone())).flatten() {
                 ask(&id);
@@ -1137,7 +1140,8 @@ fn installed_drawn(l: &Live) -> Drawn {
     if first.is_empty() && rest.is_empty() {
         let looked_for = l.find.text().trim();
         under = vec![kit::note(text::NO_MATCH), kit::buttons([kit::button(ids::FIND_IN_STORE, &text::find_in_store(looked_for))])];
-    } else if let Some(status) = store_status(now).filter(|(_, warns)| *warns || now.index == IndexNow::Fetching) {
+    }
+    if let Some(status) = store_status(now).filter(|(_, warns)| *warns || now.index == IndexNow::Fetching) {
         under.push(line(&status));
     }
     let group = |name: &str, ids: &[String]| (!ids.is_empty()).then(|| (name.to_string(), ids.iter().map(|id| mate(l, id)).collect()));
@@ -1593,6 +1597,12 @@ pub(crate) mod tests {
             assert!(names().is_empty() && says(text::NO_MATCH) == 1);
             click(ids::CLEAR_SEARCH);
             assert_eq!((names().len(), query().as_str()), (2, ""));
+            // It clears the search alone.
+            did(Event::Choose(ids::FILTER, 1));
+            did(Event::Search("zzz".into()));
+            click(ids::CLEAR_SEARCH);
+            assert!(query().is_empty() && with_live(|l| l.only_new).unwrap());
+            did(Event::Choose(ids::FILTER, 0));
             // 安装 asks first: what it is, what a plug-in can do, and the button that does it.
             did(Event::Press(ids::STORE_LIST, 0));
             assert_eq!((asked(), asking()), (vec![], Some("安装「echo tool」？".into())));
@@ -2076,6 +2086,8 @@ pub(crate) mod tests {
             assert!(says(&failed) == 1 && names() == ["echo"] && enabled(ids::REFRESH));
             enter(PageId::PluginsInstalled);
             assert_eq!(says(&failed), 1, "检查插件更新 failing says so too");
+            did(Event::Typed(ids::FIND, "zzz".into()));
+            assert_eq!((says(text::NO_MATCH), says(&failed)), (1, 1), "and with nothing found");
         });
     }
 

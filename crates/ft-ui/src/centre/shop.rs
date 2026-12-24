@@ -639,6 +639,7 @@ impl Centre {
                     .debug_selector(|| "ft-ask".into())
                     .w(px(ASK))
                     .max_w_full()
+                    .max_h_full()
                     .p(px(20.0))
                     .flex()
                     .flex_col()
@@ -650,6 +651,7 @@ impl Centre {
                     .when(!t.high_contrast, |d| d.shadow(vec![BoxShadow::new(px(0.0), px(16.0), gpui::black().opacity(0.3)).blur_radius(px(40.0))]))
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .flex_row()
                             .items_center()
@@ -663,8 +665,9 @@ impl Centre {
                                     .children((!note.is_empty()).then(|| div().text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(t.secondary).child(shared(note)))),
                             ),
                     )
-                    .children(texts.iter().filter_map(|item| Self::text(item, look)))
-                    .child(div().pt(px(2.0)).flex().flex_row().flex_wrap().justify_end().gap(px(8.0)).children(buttons))
+                    // In a small window it is these that scroll: the buttons stay.
+                    .child(div().id("ft-ask-texts").min_h_0().overflow_y_scroll().flex().flex_col().gap(px(12.0)).children(texts.iter().filter_map(|item| Self::text(item, look)).map(|text| div().flex_none().child(text))))
+                    .child(div().flex_none().pt(px(2.0)).flex().flex_row().flex_wrap().justify_end().gap(px(8.0)).children(buttons))
                     .into_any_element()
             }
             Sheet::Look { shot, at, of } => {

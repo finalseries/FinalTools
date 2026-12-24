@@ -6,7 +6,8 @@
 //! <light|dark> [solid|contrast] [<seconds>]`. It takes no focus and ends by itself after the seconds given (20 at first).
 //! `store` is the program's own pages of the plug-ins over a made-up store, to be clicked, 已安装 first; `small` gives them
 //! the smallest window, `pictures=<folder>` their pictures (`<id>.png`, `<id>-1.png`) and texts (`<id>.json`), and `shop`, `open=<plug-in>`,
-//! `choose=<plug-in>`, `press=<row>`, `shot=<n>`, `search=<text>`, `done=`, `failed=` or `busy=<plug-in>` how they start.
+//! `choose=<plug-in>`, `press=<row>`, `shot=<n>`, `search=<text>`, `done=<plug-in>`, `failed=<plug-in>` or
+//! `busy=<plug-in>` how they start; a plug-in is told by its id or its place in the list, from 0.
 //! `shown <light|dark> tree=<file>` is a plug-in's panel out of a file, over a quiet backdrop: for the pictures in the
 //! store. The file has `chip`, `typed`, `tree` as the plug-in sent it, and `pictures`: what the tree calls each, and its file.
 
@@ -1101,7 +1102,10 @@ mod store {
                 }
                 continue;
             };
-            let made = || &MADE[row.parse::<usize>().expect("a row")];
+            let made = || {
+                let at = |row: &str| MADE.get(row.parse::<usize>().ok()?);
+                MADE.iter().find(|m| m.id == row).or_else(|| at(row)).unwrap_or_else(|| panic!("{arg}: no such plug-in"))
+            };
             match what {
                 "open" => leads_to(Way::Page(made().id.into())),
                 "choose" => leads_to(Way::Manage(made().id.into())),
