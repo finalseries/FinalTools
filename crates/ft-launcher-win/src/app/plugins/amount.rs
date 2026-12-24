@@ -3,6 +3,7 @@
 
 use ft_common::han::simplify;
 use ft_common::text::is_mark;
+use windows::Win32::Globalization::{NormalizationKC, NormalizeString};
 
 /// Longer than any amount that is typed.
 const MAX_TEXT: usize = 200;
@@ -24,17 +25,28 @@ pub fn unit<'a>(units: &'a [String], text: &str) -> Option<&'a str> {
     units.iter().find(is).map(String::as_str)
 }
 
+/// `text` with its width, letter case and script aside. An upper-case letter can be that of two lower-case ones (`μ` and the
+/// micro sign), so it is made upper case first; that takes some letters and their accents apart, which are put together again.
 fn plain(text: &str) -> String {
-    let narrow = |c: char| match c {
-        '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
-        '￠' => '¢',
-        '￡' => '£',
-        '￥' => '¥',
-        '￦' => '₩',
-        c if c.is_whitespace() => ' ',
-        c => c,
-    };
-    simplify(&text.chars().map(narrow).collect::<String>()).to_lowercase()
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let lower: String = compose(text).to_uppercase().chars().flat_map(char::to_lowercase).collect();
+    simplify(&compose(&lower))
+}
+
+/// `text` in Unicode's form KC: full-width and half-width forms and every kind of space as the usual ones, and a letter and
+/// its accent as one.
+fn compose(text: &str) -> String {
+    let from: Vec<u16> = text.encode_utf16().collect();
+    // KC makes a character 18 long at most.
+    let mut to = vec![0; from.len() * 18];
+    // SAFETY: both slices live through the call, which is given their lengths.
+    let len = unsafe { NormalizeString(NormalizationKC, &from, Some(&mut to)) };
+    match usize::try_from(len) {
+        Ok(len @ 1..) => String::from_utf16_lossy(&to[..len]),
+        _ => text.to_string(),
+    }
 }
 
 /// Whether a number or a finished sum is first, or a number that is still being typed: `1,2` on the way to `1,299`.
@@ -130,7 +142,7 @@ fn ends_word(unit: &str, rest: &str) -> bool {
 /// Hangul, whose particles follow at once, and those of South-East Asia.
 fn in_word(c: char) -> bool {
     let unspaced = matches!(c, '\u{e00}'..='\u{109f}' | '\u{1100}'..='\u{11ff}' | '\u{1780}'..='\u{17ff}' | '\u{1950}'..='\u{1aaf}' | '\u{2e80}'..='\u{a4cf}')
-        || matches!(c, '\u{a960}'..='\u{a9df}' | '\u{ac00}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}' | '\u{ff66}'..='\u{ffdc}' | '\u{1b000}'..='\u{1b2ff}' | '\u{20000}'..);
+        || matches!(c, '\u{a960}'..='\u{a9df}' | '\u{ac00}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}' | '\u{1b000}'..='\u{1b2ff}' | '\u{20000}'..);
     (c.is_alphanumeric() || is_mark(c) || matches!(c, '\u{200c}' | '\u{200d}')) && !unspaced
 }
 
@@ -140,7 +152,7 @@ mod tests {
 
     #[test]
     fn an_amount_is_a_number_beside_a_unit() {
-        let units = ["usd", "krw", "$", "hk$", "¥", "日元", "港幣", "zł", "₩", "¢", "m", "萬事達", "मन"].map(String::from);
+        let units = ["usd", "krw", "$", "hk$", "¥", "日元", "港幣", "zł", "₩", "¢", "m", "萬事達", "मन", "ドル", "ト", "원", "µs", "straße", "λίρες", "ΐ"].map(String::from);
         for (text, found) in [
             ("100 usd", "usd"),
             (" 100USD ", "usd"),
@@ -167,12 +179,24 @@ mod tests {
             ("1\u{202f}000 usd", "usd"),
             ("１\u{3000}２９９．５０\u{3000}ｕｓｄ", "usd"),
             ("1\u{2009}000 usd", "usd"),
+            ("1\u{a0}000 usd", "usd"),
             ("20k+5 usd", "usd"),
             ("(20k) usd", "usd"),
             ("(20K + 5m)*2 usd", "usd"),
             ("20k$", "$"),
             ("100 मन", "मन"),
             ("100 मन।", "मन"),
+            ("100ﾄﾞﾙ", "ドル"),
+            ("ﾄﾞﾙ100", "ドル"),
+            ("100ﾄﾙ", "ト"),
+            ("100원을", "원"),
+            ("100 µs", "µs"),
+            ("100 ΜS", "µs"),
+            ("100 μs", "µs"),
+            ("100 STRASSE", "straße"),
+            ("100 ΛΊΡΕΣ", "λίρες"),
+            ("100 λι\u{301}ρες", "λίρες"),
+            ("100 Ϊ\u{301}", "ΐ"),
             ("usd (100)", "usd"),
             ("usd 100 +", "usd"),
             ("$1,2", "$"),
@@ -194,7 +218,7 @@ mod tests {
         ] {
             assert_eq!(unit(&units, text), Some(found), "{text:?}");
         }
-        for text in ["", "100", "usd", "usd jpy", "100 usdt", "100 u", "7zip", "360", "a 100 usd", "() usd", "- usd", "2026-12-24", "100 k", "$", "$HOME", "100 文件 usd", "100 + usd", "100 / usd", "(100 usd", "100) usd", "100 + k usd", "100 złoty", "100 usdé", "100 usdⱥ", "100 usdꙁ", "100 mł", "100 मन्त्र", "100 मन\u{93c}", "100 usd\u{301}", "20k5 usd", "20k 5 usd", "20k万 usd", "1万k usd", "20 k+5 usd", "(20k usd", "1.2.3 usd", "100 + 2..3 usd", "1,5 usd", "1,,000 usd", ",5 usd", "1.5,000 usd", ". usd", "1 2 usd", "(1)2 usd", "10 00 usd", "1000 000 usd", "1000,000 usd", "usd (100", "usd (100 +", "usd 1.2.3", "$1,5 jpy", "$,5"] {
+        for text in ["", "100", "usd", "usd jpy", "100 usdt", "100 u", "7zip", "360", "a 100 usd", "() usd", "- usd", "2026-12-24", "100 k", "$", "$HOME", "100 文件 usd", "100 + usd", "100 / usd", "(100 usd", "100) usd", "100 + k usd", "100 złoty", "100 usdé", "100 usdⱥ", "100 usdꙁ", "100 mł", "100 मन्त्र", "100 मन\u{93c}", "100 usd\u{301}", "100 ﾄﾞ", "100 ト\u{3099}", "100 m²", "20k5 usd", "20k 5 usd", "20k万 usd", "1万k usd", "20 k+5 usd", "(20k usd", "1.2.3 usd", "100 + 2..3 usd", "1,5 usd", "1,,000 usd", ",5 usd", "1.5,000 usd", ". usd", "1 2 usd", "(1)2 usd", "10 00 usd", "1000 000 usd", "1000,000 usd", "usd (100", "usd (100 +", "usd 1.2.3", "$1,5 jpy", "$,5"] {
             assert_eq!(unit(&units, text), None, "{text:?}");
         }
         assert_eq!(unit(&[], "100 usd"), None);
