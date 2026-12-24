@@ -7172,8 +7172,9 @@ pub(super) fn drain() {
                         Err(FetchFailure::Cancelled) => log("plugins: the index fetch was stopped"),
                         Err(why) => log(&format!("plugins: the index was not taken: {why:?}{}", if l.index.is_some() { "; the last list stays" } else { "" })),
                     }
-                    if let Err(why) = &result {
-                        auto::check_failed(l, why);
+                    match &result {
+                        Ok(_) => l.auto.done.clear(),
+                        Err(why) => auto::check_failed(l, why),
                     }
                     // The pages do not hear of a failure of one nobody asked for.
                     if !std::mem::take(&mut l.auto.step) || result.is_ok() {

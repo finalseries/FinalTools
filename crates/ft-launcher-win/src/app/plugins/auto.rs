@@ -8,7 +8,6 @@ use ft_plugin_store::auto::{self, Auto, Next};
 use super::*;
 
 /// The person has touched neither the keyboard nor the mouse for this long.
-#[cfg(not(test))]
 const AWAY_MS: u32 = 60_000;
 
 #[derive(Default)]
@@ -22,8 +21,8 @@ pub(super) struct Unasked {
     pub(super) again: bool,
     /// Fetched while the person was away, who then came back: with the entry it was fetched for.
     ready: Option<(Entry, Box<Package>)>,
-    /// Updated since the last check, for the pages.
-    done: Vec<(String, Version)>,
+    /// Updated since the list in hand came, for the pages.
+    pub(super) done: Vec<(String, Version)>,
 }
 
 impl Unasked {
@@ -54,10 +53,7 @@ fn advance() {
     let_go();
     while let Some(next) = next() {
         match next {
-            Next::Check => {
-                with_live(|l| l.auto.done.clear());
-                return step(start_index);
-            }
+            Next::Check => return step(start_index),
             Next::Update(entry) if away() => match with_live(|l| l.auto.ready.take()).flatten().filter(|(of, _)| *of == *entry) {
                 Some((_, package)) => bring_in(&package),
                 None => return step(|| start_install(&entry.id, entry.version)),
@@ -161,6 +157,12 @@ pub(super) fn now() -> Instant {
     Instant::now()
 }
 
+/// Whether the last input, at tick `last`, was long enough before `now`; the count starts again at zero every 49.7 days.
+/// An input may bring a tick of its own that is still to come: it was just now, not 49 days ago.
+fn is_quiet(now: u32, last: u32) -> bool {
+    (AWAY_MS..=i32::MAX as u32).contains(&now.wrapping_sub(last))
+}
+
 /// Whether the person is away, with neither the input window nor the history up.
 #[cfg(not(test))]
 fn away() -> bool {
@@ -168,7 +170,7 @@ fn away() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     // SAFETY: synchronous queries, no retained pointers.
-    let quiet = unsafe { GetLastInputInfo(&mut last).as_bool() && GetTickCount().wrapping_sub(last.dwTime) >= AWAY_MS };
+    let quiet = unsafe { GetLastInputInfo(&mut last).as_bool() && is_quiet(GetTickCount(), last.dwTime) };
     quiet && crate::app::with(|a| a.surface.shown().is_none()).unwrap_or(false)
 }
 
@@ -295,7 +297,17 @@ mod tests {
         assert_eq!((now.keywords, now.enabled), (vec!["mine".to_string()], Some(false)), "its settings stay");
         tick();
         assert!(!at_work() && asked().is_empty() && SAID.with(|s| s.borrow().is_empty()));
+        act(PluginsAct::Refresh);
+        wait_and_drain();
+        assert!(with_live(|l| l.auto.done.is_empty()).unwrap(), "what is said next is of the new list");
         over(&data);
+    }
+
+    #[test]
+    fn an_input_that_says_it_is_still_to_come_was_just_now() {
+        assert!(!is_quiet(100_000, 100_000 - AWAY_MS + 1) && is_quiet(100_000, 100_000 - AWAY_MS));
+        assert!(!is_quiet(100_000, 100_010));
+        assert!(!is_quiet(10, u32::MAX - 10) && is_quiet(AWAY_MS, u32::MAX - 10), "over the count's start");
     }
 
     #[test]
