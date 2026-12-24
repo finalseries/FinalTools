@@ -252,6 +252,7 @@ impl input::InputHost for Input {
             lines,
             extent,
             chip: Some("3 个文件".into()),
+            hint: Some(("Ctrl+Enter", "问 Gemini".into())),
             ..Default::default()
         }
     }

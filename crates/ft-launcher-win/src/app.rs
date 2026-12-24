@@ -5281,6 +5281,16 @@ fn plugin_selected(a: &App) -> Option<usize> {
     a.plugins.selected().filter(|s| *s < plugin_lines(a))
 }
 
+impl App {
+    /// The plug-in Ctrl+Enter gives the typed text now; none for a blank box, in a confirm step or while a panel is open.
+    fn ask_offered(&self) -> Option<&ft_plugin_core::manifest::Plugin> {
+        if self.session.confirm().is_some() || self.session.text().trim().is_empty() {
+            return None;
+        }
+        self.plugins.asked()
+    }
+}
+
 /// Result lines shown now: the plug-in rows, then the session's from its first visible one, as many as the
 /// session's own lines (the placement's, less the rows); none while a plug-in's panel takes the area.
 fn shown_lines(a: &App) -> usize {
@@ -5605,7 +5615,8 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
         });
     }
     let extent = Extent { top: v.top, shown: n, total: v.lines.len() };
-    Scene { lines, extent, chip, shown, ..Scene::default() }
+    let hint = a.ask_offered().map(|p| ("Ctrl+Enter", p.name.clone()));
+    Scene { lines, extent, chip, shown, hint, ..Scene::default() }
 }
 
 pub fn status_text(s: Status) -> String {
