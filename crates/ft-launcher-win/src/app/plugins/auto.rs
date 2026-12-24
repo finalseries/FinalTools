@@ -43,8 +43,11 @@ fn advance() {
         return;
     }
     let next = || with_live(|l| l.auto.rules.next(now_secs(), &l.record, &l.found, l.index.as_ref().map(|(i, at)| (i.plugins.as_slice(), *at)), &in_use)).flatten();
-    if next().is_none() && with_live(|l| l.auto.ready.is_none()).unwrap_or(true) {
-        return;
+    match next() {
+        None if with_live(|l| l.auto.ready.is_none()).unwrap_or(true) => return,
+        // Nothing can go in yet: the folders are not read every minute while the person is there.
+        Some(Next::Update(_)) if !away() => return,
+        _ => {}
     }
     // Nothing is asked of the network, and nothing goes in, but for the folders as they are now.
     rescan();
@@ -297,6 +300,22 @@ mod tests {
         tick();
         assert_eq!((version().as_str(), at_work(), asked().len()), ("0.1.0", false, 0));
         assert!(with_live(|l| l.auto.ready.is_none()).unwrap(), "let go");
+        over(&data);
+    }
+
+    #[test]
+    fn the_folders_are_read_again_only_when_a_step_can_be_taken() {
+        let (data, asked) = begin("auto-read");
+        tick();
+        wait_and_drain();
+        asked();
+        std::fs::remove_dir_all(data.join("plugins").join("echo")).unwrap();
+        let listed = || with_live(|l| l.found.len()).unwrap();
+        tick();
+        assert_eq!(listed(), 1, "the person is there");
+        AWAY.with(|a| a.set(true));
+        tick();
+        assert_eq!((listed(), at_work(), asked().len()), (0, false, 0), "gone, so nothing is fetched");
         over(&data);
     }
 

@@ -37,7 +37,9 @@ impl Auto {
     /// The next step at `now`, with `index` the list in hand and when it was fetched. Nothing is asked of the network
     /// while either switch is off or no installed plug-in came from the store. One that is `in_use` holds up no other.
     pub fn next(&self, now: u64, record: &Record, found: &[Found], index: Option<(&[Entry], u64)>, in_use: &dyn Fn(&str) -> bool) -> Option<Next> {
-        if !record.store_allowed || !record.auto_update || now < self.not_before || !found.iter().any(|f| f.from_store(record)) {
+        // Never longer than the wait itself: the clock was set back since.
+        let waits = now < self.not_before && self.not_before - now <= RETRY_AFTER_SECS;
+        if !record.store_allowed || !record.auto_update || waits || !found.iter().any(|f| f.from_store(record)) {
             return None;
         }
         let Some((entries, _)) = index.filter(|(_, at)| (*at..at.saturating_add(CHECK_EVERY_SECS)).contains(&now)) else { return Some(Next::Check) };
@@ -65,8 +67,8 @@ pub fn update_of<'a>(f: &Found, record: &Record, index: &'a [Entry]) -> Option<&
     }
     let (entry, background) = match &f.plugin {
         Ok(p) => (catalog::update_for(p, index)?, p.background),
-        // Made for an earlier host, so it never ran here.
-        Err(_) if f.outdated => (index.iter().find(|e| e.id == f.id && e.runnable())?, false),
+        // Made for an earlier host, so it never ran here. The same version may be listed again, built for this one.
+        Err(_) if f.outdated => (index.iter().find(|e| e.id == f.id && e.runnable() && f.outdated_version.is_some_and(|v| v <= e.version))?, false),
         Err(_) => return None,
     };
     (!catalog::moves_to_background(background, entry)).then_some(entry)
@@ -99,7 +101,7 @@ mod tests {
 
     fn found(id: &str, version: &str) -> Found {
         let plugin = Ok(manifest::check(&made(id, version, false)).unwrap());
-        Found { id: id.into(), plugin, outdated: false, mark: Some("1".into()), kept: None, place: Some(format!("at-{id}")) }
+        Found { id: id.into(), plugin, outdated: false, outdated_version: None, mark: Some("1".into()), kept: None, place: Some(format!("at-{id}")) }
     }
 
     /// The record of a store that made each of these folders.
@@ -165,14 +167,27 @@ mod tests {
     #[test]
     fn one_made_for_an_earlier_host_is_brought_over_and_a_damaged_one_is_not() {
         let damaged = Found { plugin: Err("no".into()), ..found("echo", "0.1.0") };
-        let outdated = Found { outdated: true, ..damaged.clone() };
+        let outdated = Found { outdated: true, outdated_version: Some(v("0.2.0")), ..damaged.clone() };
         let r = placed(std::slice::from_ref(&outdated));
         let list = [entry("echo", "0.2.0", false)];
         assert_eq!(update_of(&damaged, &r, &list), None);
         assert_eq!(update_of(&outdated, &r, &list), Some(&list[0]));
+        let newer = Found { outdated_version: Some(v("0.3.0")), ..outdated.clone() };
+        assert_eq!(update_of(&newer, &r, &list), None, "never an older version");
+        assert_eq!(update_of(&Found { outdated_version: None, ..newer }, &r, &list), None, "its version cannot be read");
         assert_eq!(update_of(&outdated, &r, &[entry("echo", "0.2.0", true)]), None);
         let earlier = Entry { api: ft_plugin_core::API - 1, ..list[0].clone() };
         assert_eq!(update_of(&outdated, &r, &[earlier]), None, "its author has not brought it over");
+    }
+
+    #[test]
+    fn a_clock_set_back_after_a_failure_makes_no_longer_wait() {
+        let here = [found("echo", "0.1.0")];
+        let (r, mut a, month) = (placed(&here), Auto::default(), 30 * 24 * HOUR);
+        a.check_failed(100 * HOUR + month);
+        assert_eq!(a.next(100 * HOUR, &r, &here, None, &free), Some(Next::Check));
+        a.check_failed(100 * HOUR);
+        assert_eq!(a.next(100 * HOUR, &r, &here, None, &free), None);
     }
 
     #[test]
