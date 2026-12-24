@@ -26,12 +26,13 @@ pub fn unit<'a>(units: &'a [String], text: &str) -> Option<&'a str> {
 }
 
 /// `text` with its width, letter case and script aside. An upper-case letter can be that of two lower-case ones (`μ` and the
-/// micro sign), so it is made upper case first; that takes some letters and their accents apart, which are put together again.
+/// micro sign), and a lower-case one that of two upper-case ones (`ẞ` and `SS`), so it goes to lower case, upper and lower
+/// again; that takes some letters and their accents apart, which are put together again.
 fn plain(text: &str) -> String {
     if text.is_ascii() {
         return text.to_ascii_lowercase();
     }
-    let lower: String = compose(text).to_uppercase().chars().flat_map(char::to_lowercase).collect();
+    let lower: String = compose(text).to_lowercase().to_uppercase().chars().flat_map(char::to_lowercase).collect();
     simplify(&compose(&lower))
 }
 
@@ -151,6 +152,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_letter_is_the_same_in_either_case() {
+        for c in '\0'..=char::MAX {
+            let (lower, upper): (String, String) = (c.to_lowercase().collect(), c.to_uppercase().collect());
+            for other in [lower, upper].iter().filter(|other| !other.chars().eq([c])) {
+                assert_eq!(plain(&c.to_string()), plain(other), "{c:?} {other:?}");
+            }
+        }
+    }
+
+    #[test]
     fn an_amount_is_a_number_beside_a_unit() {
         let units = ["usd", "krw", "$", "hk$", "¥", "日元", "港幣", "zł", "₩", "¢", "m", "萬事達", "मन", "ドル", "ト", "원", "µs", "straße", "λίρες", "ΐ"].map(String::from);
         for (text, found) in [
@@ -194,6 +205,7 @@ mod tests {
             ("100 ΜS", "µs"),
             ("100 μs", "µs"),
             ("100 STRASSE", "straße"),
+            ("100 STRAẞE", "straße"),
             ("100 ΛΊΡΕΣ", "λίρες"),
             ("100 λι\u{301}ρες", "λίρες"),
             ("100 Ϊ\u{301}", "ΐ"),
