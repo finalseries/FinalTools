@@ -114,16 +114,14 @@ pub fn arrived() -> bool {
 }
 
 /// The entries changed: the icon of an entry that is gone or has another source now is let go, and so is one the system
-/// did not have; each is asked for again when its row is next drawn. Whether any was let go.
-pub fn changed() -> bool {
-    let Some(source) = SOURCE.with(|s| s.get()) else { return false };
+/// did not have; each is asked for again when its row is next drawn.
+pub fn changed() {
+    let Some(source) = SOURCE.with(|s| s.get()) else { return };
     LOADER.with(|l| {
-        let mut l = l.borrow_mut();
-        let Some(l) = l.as_mut() else { return false };
-        let before = l.icons.len();
-        l.icons.retain(|(key, _), i| !matches!(i.state, State::Missing) && source(key).as_ref() == Some(&i.source));
-        l.icons.len() != before
-    })
+        if let Some(l) = l.borrow_mut().as_mut() {
+            l.icons.retain(|(key, _), i| !matches!(i.state, State::Missing) && source(key).as_ref() == Some(&i.source));
+        }
+    });
 }
 
 /// The window hides: the icons go, and with the channels the thread ends.
@@ -170,7 +168,7 @@ mod tests {
         assert!(picture("a", 3).is_some() && picture("b", 2).is_none());
         assert_eq!(requests(), []);
 
-        assert!(changed(), "the one the system did not have");
+        changed();
         assert!(picture("a", 2).is_some() && picture("b", 2).is_none());
         assert_eq!(requests(), [("source of b".to_string(), 2)]);
 
@@ -196,17 +194,24 @@ mod tests {
         assert!(picture("a", 1).is_none());
         // Its file is another one before the first answer came: that answer is not the new file's icon.
         NOW.with(|n| n.set(Some("new")));
-        assert!(changed() && picture("a", 1).is_none());
+        changed();
+        assert!(picture("a", 1).is_none());
         assert_eq!(requests(), ["old", "new"]);
         answer(1);
         assert!(!arrived() && picture("a", 1).is_none());
         answer(2);
         assert!(arrived() && picture("a", 1).is_some());
-        assert!(!changed(), "nothing is another");
+        changed();
+        assert!(picture("a", 1).is_some(), "nothing is another");
 
-        // The entry goes: no icon, and none is asked for.
+        // The entry goes: no icon, and none is asked for until it is back.
         NOW.with(|n| n.set(None));
-        assert!(changed() && picture("a", 1).is_none());
+        changed();
+        assert!(picture("a", 1).is_none());
         assert_eq!(requests(), Vec::<String>::new());
+        NOW.with(|n| n.set(Some("new")));
+        changed();
+        assert!(picture("a", 1).is_none());
+        assert_eq!(requests(), ["new"]);
     }
 }
