@@ -2233,8 +2233,8 @@ mod tests {
         /// The page shown has the installed ones beside it.
         beside: Cell<bool>,
         ask: Cell<bool>,
-        /// What asks has much to say.
-        wordy: Cell<bool>,
+        /// What asks has much to say: its name, and the rest, this many times over.
+        wordy: Cell<(usize, usize)>,
         look: Cell<Option<usize>>,
         /// The screenshot made large, and its size.
         shot: Cell<Option<(u32, u32)>>,
@@ -2256,8 +2256,9 @@ mod tests {
     impl CentreHost for Shop {
         fn scene(&self) -> Rc<Scene> {
             let sheet = if self.ask.get() {
-                let long = |text: &str| text.repeat(if self.wordy.get() { 64 } else { 1 });
-                Some(Sheet::Ask { picture: None, title: long("装？"), note: long("作者"), texts: vec![note(&long("说明")); 3], buttons: vec![Button::new(NO, "取消"), Button { strong: true, ..Button::new(YES, "安装") }] })
+                let (name, rest) = self.wordy.get();
+                let long = |text: &str| text.repeat(rest.max(1));
+                Some(Sheet::Ask { picture: None, title: "装？".repeat(name.max(1)), note: long("作者"), texts: vec![note(&long("说明")); 3], buttons: vec![Button::new(NO, "取消"), Button { strong: true, ..Button::new(YES, "安装") }] })
             } else {
                 self.look.get().map(|at| Sheet::Look { shot: Shot { title: "图".to_string(), picture: self.shot.get().and_then(|(w, h)| Picture::from_premultiplied_bgra(w, h, &vec![255; (w * h * 4) as usize])) }, at, of: 2 })
             };
@@ -2480,11 +2481,21 @@ mod tests {
         host.ask.set(true);
         redraw(&view, &mut cx);
         let short = cx.debug_bounds("ft-ask").unwrap().size.height;
-        host.wordy.set(true);
-        redraw(&view, &mut cx);
-        assert!(cx.debug_bounds("ft-ask").unwrap().size.height > short);
-        for part in ["ft-ask", "ft-item-21", "ft-item-22"] {
-            assert!(in_sight(&mut cx, part), "{part}: {:?}", cx.debug_bounds(part));
+        // The name alone may be more than there is room for.
+        for wordy in [(64, 64), (1000, 1)] {
+            host.wordy.set(wordy);
+            redraw(&view, &mut cx);
+            assert!(cx.debug_bounds("ft-ask").unwrap().size.height > short);
+            for part in ["ft-ask", "ft-item-21", "ft-item-22"] {
+                assert!(in_sight(&mut cx, part), "{wordy:?} {part}: {:?}", cx.debug_bounds(part));
+            }
+            // What does not fit is reached by scrolling, down to the last line.
+            let texts = cx.debug_bounds("ft-ask-texts").unwrap();
+            assert!(texts.size.height > px(100.0), "{wordy:?}: {texts:?}");
+            assert!(cx.debug_bounds("ft-ask-text").unwrap().bottom() > texts.bottom());
+            cx.simulate_event(gpui::ScrollEvent { position: texts.center(), delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-100_000.0))), ..Default::default() });
+            redraw(&view, &mut cx);
+            assert!(cx.debug_bounds("ft-ask-text").unwrap().bottom() <= texts.bottom() + px(1.0), "{wordy:?}");
         }
     }
 

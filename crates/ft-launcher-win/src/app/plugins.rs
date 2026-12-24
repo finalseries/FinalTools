@@ -6736,11 +6736,12 @@ impl StorePictures {
         self.workers.retain(|w| !w.is_finished());
     }
 
-    /// A new round, for these: how many threads it needs besides those still there.
+    /// A new round, for these: how many threads it adds, one for each while there is room. Those still there may be
+    /// held up for long, and are not counted on.
     fn begin(&mut self, waiting: VecDeque<(Image, bool)>) -> usize {
         self.stop = Arc::default();
         let mut round = self.round.lock().unwrap_or_else(|e| e.into_inner());
-        let more = waiting.len().min(PICTURE_THREADS).saturating_sub(round.threads);
+        let more = waiting.len().min(PICTURE_THREADS.saturating_sub(round.threads));
         *round = Round { waiting, stop: self.stop.clone(), threads: round.threads + more };
         more
     }
@@ -8112,7 +8113,9 @@ mod tests {
         assert_eq!(p.begin(some("a", 1)), 1);
         let (_, _, first) = next_picture(&p.round).unwrap();
         p.stop();
-        assert_eq!(p.begin(some("b", 9)), 3, "one is still there");
+        assert_eq!(p.begin(some("b", 1)), 1, "the one still there may be held up for long");
+        p.stop();
+        assert_eq!(p.begin(some("b", 9)), 2, "two are still there");
         for _ in 0..5 {
             p.stop();
             assert_eq!(p.begin(some("c", 9)), 0);
