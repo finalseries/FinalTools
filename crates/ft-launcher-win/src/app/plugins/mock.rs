@@ -50,6 +50,7 @@ impl MockRuntime {
             author: "FinalTools".into(),
             description: "测试用：回显输入、拖入的文件与提交的文字。".into(),
             keywords: KEYWORDS.iter().map(|k| k.to_string()).collect(),
+            amounts: Vec::new(),
             entry: "mock.exe".into(),
             panel: true,
             background: false,

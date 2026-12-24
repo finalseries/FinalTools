@@ -40,6 +40,8 @@ shot-test-actions = ["ft-shot-core/shot-test-actions"]
 version = "0.101"
 features = [
     "Win32_Foundation",
+    # Unicode normalisation of a typed amount and its unit.
+    "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
