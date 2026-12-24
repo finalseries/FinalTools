@@ -243,6 +243,7 @@ fn as_manifest(e: &EntryFile) -> Manifest {
         author: e.author.clone(),
         description: e.description.clone(),
         keywords: e.keywords.clone(),
+        amounts: Vec::new(),
         entry: ENTRY_STAND_IN.into(),
         permissions: e.permissions.clone(),
         panel: e.panel,

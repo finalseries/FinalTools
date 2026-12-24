@@ -196,6 +196,7 @@ pub(crate) mod tests {
             author: "FinalTools".into(),
             description: "A test plug-in.".into(),
             keywords: vec!["echo".into()],
+            amounts: Vec::new(),
             entry: "echo.exe".into(),
             permissions: Default::default(),
             panel: true,
