@@ -269,6 +269,24 @@ fn a_done_named_action_becomes_recent_and_learns() {
     assert_eq!(h.s.user().history.by_query["sm"][&key(Named::Sleep)].count, 1, "no query from the recent area");
 }
 
+/// The first pick is settled from the time its query has learned it (REQ-56), for that query and no other. The
+/// plug-in rows above give way to such a one.
+#[test]
+fn the_first_pick_is_settled_once_it_is_learned_for_the_query() {
+    let mut h = H::new(UserData::default(), &[]);
+    for opened in 0..3 {
+        h.type_text("sle");
+        assert_eq!(h.s.view().first_is_settled, opened >= 2, "opened {opened} times");
+        let (ticket, _) = ran(&h.enter_on(Named::Sleep)).expect("sleep runs");
+        h.ev(Event::ActionFinished { ticket, outcome: ActionOutcome::Done });
+        h.summon();
+    }
+    for other in ["slee", "", "no such thing"] {
+        h.type_text(other);
+        assert!(!h.s.view().first_is_settled, "{other}");
+    }
+}
+
 #[test]
 fn a_failed_power_action_notifies_and_records_nothing() {
     let mut h = H::new(UserData::default(), &[]);
