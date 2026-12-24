@@ -75,20 +75,15 @@ impl Range {
 
 /// Whether a colour of a pixel is added or taken away, by where it is in the
 /// row. Two patterns with as much of every colour come out differently, and one
-/// that is a bit off nearly the same. As many are added as taken away.
+/// that is a bit off nearly the same. No two pixels depend on each other, for
+/// in a page that is shown larger the ones side by side are alike.
 fn signs(width: usize) -> Result<Vec<[i32; 3]>, Error> {
     let mut all = reserved(width)?;
-    all.extend((0..width).map(|x| -> [i32; 3] {
-        let mixed = (x as u32 / 2 + 1).wrapping_mul(0x9e37_79b9);
-        let mixed = (mixed ^ mixed >> 15).wrapping_mul(0x85eb_ca6b);
-        std::array::from_fn(|i| {
-            let add = (mixed >> (20 + i)) as usize + x;
-            if add.is_multiple_of(2) {
-                1
-            } else {
-                -1
-            }
-        })
+    all.extend((0..width as u64).map(|x| {
+        let mixed = (x + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mixed = (mixed ^ mixed >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let mixed = mixed ^ mixed >> 27;
+        [40, 45, 50].map(|bit| if mixed >> bit & 1 == 1 { 1 } else { -1 })
     }));
     Ok(all)
 }
@@ -112,11 +107,13 @@ impl Profile {
                 line[b + BINS] = ((255 * count + red - blue) / (2 * count)) as u8;
                 let greener = 510 * count + 2 * green - red - blue;
                 line[b + 2 * BINS] = (greener / (4 * count)) as u8;
+                // From the middle between dark and light, so that none is too much.
                 let lies = part.iter().zip(signs).map(|(p, by)| {
-                    i32::from(p[0]) * by[0] + i32::from(p[1]) * by[1] + i32::from(p[2]) * by[2]
+                    let of = |i: usize| (2 * i32::from(p[i]) - 255) * by[i];
+                    of(0) + of(1) + of(2)
                 });
-                let lies = 128 + lies.sum::<i32>() / (3 * count as i32);
-                line[b + 3 * BINS] = lies.clamp(0, 255) as u8;
+                let lies = 128 + lies.sum::<i32>() / (6 * count as i32);
+                line[b + 3 * BINS] = lies.min(255) as u8;
             }
             line
         }));
@@ -244,32 +241,41 @@ impl Frames<'_> {
         };
         // One that is further away has less to show for it, and can be the one
         // all the same if that fits.
-        let rival = |&(score, all, by): &(isize, isize, isize)| {
-            by.abs_diff(up) > 2 && (2 * score > best || all >= BINS as isize && 3 * score > all)
+        let rival = |best: isize, &(score, all, _): &(isize, isize, isize)| {
+            2 * score > best || all >= BINS as isize && 3 * score > all
         };
         // The lines of a table fit in many places. If much is new, there has to be
         // a lot that goes along, and half of the frame to see it in.
-        let half = 2 * up.unsigned_abs() <= height;
-        let enough =
-            best >= PROOF as isize && (3 * best > told || half && best >= 2 * BINS as isize);
-        if !enough || scores.iter().any(rival) {
+        let good = |best: isize, told: isize, at: isize| {
+            let half = 2 * at.unsigned_abs() <= height;
+            let mut others = scores.iter().filter(|s| s.2.abs_diff(up) > 2);
+            best >= PROOF as isize
+                && (3 * best > told || half && best >= 2 * BINS as isize)
+                && !others.any(|other| rival(best, other))
+        };
+        if !good(best, told, up) {
             return Ok(None);
         }
         // Rows next to each other can be as good. The one with the least between
-        // them it is, by the rows that all of these have.
+        // them it is, by the rows that all of these have. Every one of them, for
+        // those that are left out can be what tells.
         let around = up - 2..=up + 2;
         let all = |y: usize| around.clone().all(|by| self.shared(by).contains(&y));
         let off = |by: isize| -> usize {
-            let each = rows.iter().step_by(step).filter(|r| all(r.0));
+            let each = rows.iter().filter(|r| all(r.0));
             each.map(|(y, changed)| {
                 let (new, old) = (&self.new.0[*y], &self.old.0[y.wrapping_add_signed(by)]);
-                let part =
-                    |b: usize| usize::from(changed[b]) * usize::from(new[b].abs_diff(old[b]));
-                (0..BINS).map(part).sum::<usize>()
+                let part = |i: usize| {
+                    usize::from(changed[i % BINS]) * usize::from(new[i].abs_diff(old[i]))
+                };
+                (0..KINDS * BINS).map(part).sum::<usize>()
             })
             .sum()
         };
-        Ok(around.clone().min_by_key(|&by| (off(by), by.abs_diff(up))))
+        let least = around.clone().min_by_key(|&by| (off(by), by.abs_diff(up)));
+        // It has to be good enough by itself.
+        let of = |by: isize| scores.iter().find(|s| s.2 == by);
+        Ok(least.filter(|&by| of(by).is_some_and(|&(score, all, by)| good(score, all, by))))
     }
 
     fn check(&self, up: isize) -> Result<Option<Near>, Error> {

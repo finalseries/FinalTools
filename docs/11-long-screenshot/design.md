@@ -56,7 +56,7 @@ its own, so it takes as long for a picture of 30 000 rows as for a short one.
 | `ft-screenshot/src/scroll/mod.rs` | The windows and the hot key |
 
 The region is read again as soon as the last reading is done, or 8 milliseconds later if nothing changed. At most three
-frames wait to be added, and one more to be handed over. The first frame is there before that begins. 完成 asks for one
+frames wait, beside the one that is being added and one that waits for room. The first frame is there before that begins. 完成 asks for one
 more reading and adds every frame up to that one. All pins are hidden for that time, whatever the setting says, since one over
 the region would be in every frame. The bar goes below the region, above it or at a side. If the region leaves no room, the
 bar goes inside and is left out of what is read (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 version 2004 and later). On an older
@@ -152,9 +152,9 @@ this one. The numbers are frames that did not fit, and the most of them in a row
 | --- | --- | --- |
 | As they were | 8, up to 6 | 1 |
 | Drawn 1/8 to 7/8 of a row further down | 236, up to 30 | 1 |
-| One pixel in 50 with one colour a bit off | 258, up to 40 | 4, up to 1 |
+| One pixel in 50 with one colour a bit off | 258, up to 40 | 5, up to 1 |
 | A row of 60 pixels under the pointer 10 % darker | 38, up to 16 | 6, up to 3 |
-| A video of a third of the width and height, every 900 rows | 114, up to 29 | 74, up to 20 |
+| A video of a third of the width and height, every 900 rows | 114, up to 29 | 71, up to 20 |
 
 What is left of the last line are two pages with side columns, where the video hides most of the text.
 

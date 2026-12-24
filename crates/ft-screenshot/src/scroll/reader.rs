@@ -69,10 +69,11 @@ impl Reader {
     }
 
     /// Those that are there now, in the order they were read. No more than have
-    /// room: new ones can come faster than they are added.
-    pub fn waiting(&self) -> Vec<Frame> {
+    /// room: new ones can come faster than they are added. Each one makes room
+    /// only when it is taken.
+    pub fn waiting(&self) -> impl Iterator<Item = Frame> + '_ {
         let frames = self.frames.iter().flat_map(Receiver::try_iter);
-        frames.take(WAITING).map(|(frame, _)| frame).collect()
+        frames.take(WAITING).map(|(frame, _)| frame)
     }
 
     /// Reads the screen as it is now, and hands over every frame up to that one,

@@ -52,12 +52,22 @@ pub fn place(layout: &Layout, region: DesktopRect, bar: DesktopRect) -> Option<P
     columns
         .flat_map(|(x, inside)| {
             let low = seen.bottom - if inside { gap } else { 0 };
-            [low, bar.top - gap].map(|bottom| (x, bottom.min(screen.bottom), inside))
+            let up = [low, bar.top - gap].map(|bottom| {
+                let bottom = bottom.min(screen.bottom);
+                // Lower than wanted is better than none.
+                let h = h.min(bottom - screen.top - if inside { gap } else { 0 });
+                (x, bottom - h, h, inside)
+            });
+            // Beside a low region at the top of the screen there is room only
+            // further down.
+            let down = [seen.top, bar.bottom + gap].map(|top| {
+                let h = h.min(screen.bottom - top);
+                (x, top, h, inside)
+            });
+            up.into_iter().chain(down)
         })
-        .find_map(|(x, bottom, inside)| {
-            // Lower than wanted is better than none.
-            let h = h.min(bottom - screen.top - if inside { gap } else { 0 });
-            let rect = sized(x, bottom - h, (w, h));
+        .find_map(|(x, top, h, inside)| {
+            let rect = sized(x, top, (w, h));
             let free = h >= least
                 && rect.intersection(screen) == Some(rect)
                 && rect.intersection(bar).is_none()

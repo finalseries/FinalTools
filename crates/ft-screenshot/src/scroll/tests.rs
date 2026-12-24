@@ -508,3 +508,53 @@ fn a_view_that_rests_at_the_limit_says_so() {
     p.rested(Some(Err(Error::OutOfMemory)), 30);
     assert_eq!(p.status(), &Status::Full);
 }
+
+/// The bar is below it, and nothing is above.
+#[test]
+fn the_preview_goes_further_down_beside_a_low_region() {
+    let screen = rect(0, 0, 1920, 1080);
+    for dpi in [96, 144] {
+        let layout = layout(&[(screen, dpi)]);
+        for region in [
+            rect(600, 0, 1200, LEAST),
+            rect(600, 0, 600 + LEAST, LEAST),
+            rect(0, 0, LEAST, LEAST),
+            rect(1920 - LEAST, 0, 1920, LEAST),
+        ] {
+            let bar = place(&layout, region).unwrap().rect;
+            let p = preview::place(&layout, region, bar).unwrap();
+            assert!(!p.inside);
+            assert_eq!(p.rect.intersection(screen), Some(p.rect));
+            assert_eq!(p.rect.intersection(bar), None);
+            assert_eq!(p.rect.intersection(region), None);
+        }
+    }
+}
+
+/// Each can take many megabytes, so no more are read while one is added.
+#[test]
+fn only_so_many_frames_are_held_at_a_time() {
+    use std::sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    };
+    let count = Arc::new(AtomicU32::new(0));
+    let reads = count.clone();
+    let read = move || {
+        let n = reads.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(n.to_le_bytes().to_vec()))
+    };
+    let reader = Reader::with(read).unwrap();
+    let mut taken = 0;
+    for _ in 0..5 {
+        for _ in reader.waiting() {
+            taken += 1;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            // Three that wait, and one that is to be handed over.
+            let read = count.load(Ordering::SeqCst);
+            assert!(read <= taken + 4, "{read} {taken}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(taken > 5);
+}

@@ -1924,3 +1924,56 @@ fn what_goes_its_own_way_is_known_if_the_page_is_only_near_too() {
         assert_eq!(stitcher.covered(), covered, "{beside}");
     }
 }
+
+/// A page shown twice as large, so every two pixels are alike. Each part is
+/// dark on the one side in the first view and on the other side in the next,
+/// with the same means 40 rows further up.
+#[test]
+fn what_lies_the_other_way_round_is_not_the_same() {
+    const WIDE: usize = 256;
+    let view = |top: usize, turned: bool| {
+        let pixel = |i: usize| {
+            let (x, y) = (i % WIDE, i / WIDE + top);
+            let mut rng =
+                Rng((y as u64 * 64 + x as u64 / 4 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let shade = 100 + rng.below(150) as u32;
+            let on = (x % 4 < 2) == turned;
+            0xff00_0000 | if on { shade * 0x01_01_01 } else { 0 }
+        };
+        bytes(&(0..WIDE * H).map(pixel).collect::<Vec<_>>())
+    };
+    let start = || Stitcher::new(WIDE, H, &view(0, false)).unwrap();
+    assert_eq!(start().feed(&view(40, false)), Ok(Step::Added(40)));
+    assert_eq!(start().feed_last(&view(40, true)), Ok(Step::Lost));
+    assert_eq!(start().feed_last(&view(0, true)), Ok(Step::Lost));
+}
+
+/// Three rows at a time have a colour as bright as all others. One row less
+/// fits two of three, and by brightness alone it fits better.
+#[test]
+fn brightness_alone_does_not_tell_the_row() {
+    const COLORS: [[u8; 3]; 5] = [
+        [200, 0, 200],
+        [0, 200, 0],
+        [100, 100, 100],
+        [0, 100, 200],
+        [200, 100, 0],
+    ];
+    let view = |top: usize, off: usize| {
+        let mut view = Vec::new();
+        for y in 0..H {
+            for x in 0..W {
+                let group = ((y + top) / 3 * 60 + x / 5 + 1) as u64;
+                let color = COLORS[Rng(group.wrapping_mul(0x9e37_79b9_7f4a_7c15)).below(5)];
+                let by = ((y + off) % 3) as u8;
+                // One pixel of a strip keeps it from being the same.
+                let odd = u8::from(off > 0 && x % 25 == 7);
+                view.extend(color.map(|c| c + by + odd));
+                view.push(255);
+            }
+        }
+        view
+    };
+    let mut stitcher = Stitcher::new(W, H, &view(0, 0)).unwrap();
+    assert_eq!(stitcher.feed_last(&view(33, 2)), Ok(Step::Added(33)));
+}
