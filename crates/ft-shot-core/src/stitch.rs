@@ -212,9 +212,10 @@ impl<'a> Pair<'a> {
         cell.flat && cell == self.new[y][s] && (above || below)
     }
 
-    /// The distances that the cells of a strip suggest. Only what is there
-    /// once in each frame has a say: rows that repeat fit many distances.
-    fn suggests(&self, s: usize, mut each: impl FnMut(isize)) -> Result<(), Error> {
+    /// The distances that the cells of a strip suggest, with the row of the old
+    /// frame. Only what is there once in each frame has a say: rows that repeat
+    /// fit many distances.
+    fn suggests(&self, s: usize, mut each: impl FnMut(isize, usize)) -> Result<(), Error> {
         #[derive(Default)]
         struct Seen {
             old: (usize, usize),
@@ -235,7 +236,7 @@ impl<'a> Pair<'a> {
         }
         for Seen { old, new } in seen.into_values() {
             if old.0 == 1 && new.0 == 1 && old.1 != new.1 {
-                each(old.1 as isize - new.1 as isize);
+                each(old.1 as isize - new.1 as isize, old.1);
             }
         }
         Ok(())
@@ -247,7 +248,7 @@ impl<'a> Pair<'a> {
         let mut votes: HashMap<isize, usize> = HashMap::new();
         votes.try_reserve(2 * self.old.len()).map_err(full)?;
         for s in 0..STRIPS {
-            self.suggests(s, |up| *votes.entry(up).or_default() += 1)?;
+            self.suggests(s, |up, _| *votes.entry(up).or_default() += 1)?;
         }
         let mut sorted = Vec::new();
         sorted.try_reserve_exact(votes.len()).map_err(full)?;
@@ -275,10 +276,12 @@ impl<'a> Pair<'a> {
         };
         let count: [_; STRIPS] = std::array::from_fn(count);
         let side = |s: usize| count[s].0 > 0 && count[s].0 >= count[s].1;
-        let bars = (0..height)
-            .filter(|y| !part.contains(y))
-            .filter(|&y| (0..STRIPS).any(|s| !side(s) && stayed(y, s)));
-        if bars.count() > part.clone().count() {
+        // What is blank next to the part can be more of the page.
+        let bar = |y: usize| (0..STRIPS).any(|s| !side(s) && stayed(y, s));
+        let above = (0..*part.start()).rev().take_while(|&y| !bar(y)).count();
+        let below = (*part.end() + 1..height).take_while(|&y| !bar(y)).count();
+        let bars = (0..height).filter(|y| !part.contains(y) && bar(*y)).count();
+        if bars > above + part.clone().count() + below {
             return Ok(true);
         }
         let stay = (0..STRIPS).filter(|&s| side(s)).count();
@@ -350,11 +353,17 @@ impl<'a> Pair<'a> {
             return Ok(None);
         };
         let stays = self.staying(up, first, last)?;
-        // The votes came from all strips, and can be from others only.
-        let mut votes = 0;
+        // The votes came from all strips, and can be from others only. Many
+        // cells of one row are one proof.
+        let mut proof = Vec::new();
+        proof
+            .try_reserve_exact(height)
+            .map_err(|_| Error::OutOfMemory)?;
+        proof.resize(height, false);
         for s in (0..STRIPS).filter(|&s| shift.moving[s]) {
-            self.suggests(s, |by| votes += usize::from(by == up as isize))?;
+            self.suggests(s, |by, y| proof[y] |= by == up as isize)?;
         }
+        let proof = proof.into_iter().filter(|p| *p).count();
         // Rows of another colour count here, and not in a single strip: there
         // can be more of them under a bar that the page shines through.
         let gone = (up..height).filter(|&y| {
@@ -364,7 +373,7 @@ impl<'a> Pair<'a> {
             };
             of(&|s| self.gone(y, up, s)) > of(&|s| self.agrees(y, up, s) == Some(true))
         });
-        if votes < PROOF || gone.count() > last + 1 - first {
+        if proof < PROOF || gone.count() > last + 1 - first {
             return Ok(None);
         }
         // A band that rolls has more above and below it that stays than bars

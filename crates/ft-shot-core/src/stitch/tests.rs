@@ -512,6 +512,35 @@ fn a_table_does_not_follow_what_moves_beside_it() {
     assert!(matches!(step, Step::Still | Step::Lost), "{step:?}");
 }
 
+/// Two rows are the only ones that are there once, and in all strips.
+#[test]
+fn two_rows_are_no_proof_however_wide_they_are() {
+    let view = |top: usize| {
+        drawn(240, |_, y| {
+            let p = y + top;
+            let k = if (224..264).contains(&p) { p - 224 } else { p };
+            Some(if k == 20 { 9_000 } else { k / 2 })
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(40)).unwrap();
+    let step = stitcher.feed(&view(0)).unwrap();
+    assert!(!matches!(step, Step::Added(_)), "{step:?}");
+}
+
+/// Little text between bars, and all of it is new.
+#[test]
+fn a_page_with_much_blank_between_its_bars_can_go_too_far() {
+    let view = |page: usize| {
+        drawn(240, |_, y| match y {
+            0..40 | 210.. => Some(9_000 + y),
+            60..124 => Some(page + y),
+            _ => None,
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(1_000)).unwrap();
+    assert_eq!(stitcher.feed(&view(2_000)), Ok(Step::Lost));
+}
+
 /// Only the side bar reaches the lower end.
 #[test]
 fn a_long_side_bar_does_not_hide_that_a_short_page_is_another() {
