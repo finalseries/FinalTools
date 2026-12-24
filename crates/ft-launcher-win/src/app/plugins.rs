@@ -795,6 +795,7 @@ pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
         pui::Event::Slid { id, value, .. } => tree.slides_to(id, *value),
         pui::Event::Chosen { id, option } => tree.offers(id, option),
         pui::Event::TileClicked { id, tile } => tree.has_tile(id, tile),
+        pui::Event::SpotClicked { id, spot } => tree.has_spot(id, spot),
         pui::Event::RowClicked { list, row } => list_row(tree, list, row).is_some(),
         pui::Event::RowButton { list, row, button } => list_row(tree, list, row).is_some_and(|r| r.buttons.iter().any(|b| &b.id == button)),
         // Drops are numbered by the host and checked when they come in ([`Plugins::panel_event`]).
@@ -3652,7 +3653,7 @@ mod panel_tests {
             } else {
                 Vec::new()
             };
-            let sent: Vec<Node> = (1..=40).map(|i| node(&format!("s{i}"), Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(i) }, caption: String::new(), large: false })).collect();
+            let sent: Vec<Node> = (1..=40).map(|i| node(&format!("s{i}"), Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(i) }, caption: String::new(), large: false, spots: vec![] })).collect();
             let mut children = vec![
                 node("drop", Kind::DropZone { label: "d".into(), accept: vec![], multiple: true, slim: false }),
                 node("clear", Kind::Button { label: "c".into(), enabled: true, strong: false }),
@@ -5932,7 +5933,7 @@ mod panel_tests {
                 Got::Open => vec![ui(node("t", Kind::Divider))],
                 Got::Input(t) if t == "go" => vec![
                     Action::Read { request: RequestId(1), file: FileId(2), path: ctx.files[&FileId(2)].path.clone() },
-                    ui(node("p", Kind::Picture { picture: pui::Picture::File { file: FileId(1) }, caption: String::new(), large: false })),
+                    ui(node("p", Kind::Picture { picture: pui::Picture::File { file: FileId(1) }, caption: String::new(), large: false, spots: vec![] })),
                 ],
                 _ => vec![],
             })
@@ -5970,7 +5971,7 @@ mod panel_tests {
         let encoded = png.len() as u64;
         pictures.lock().unwrap().insert(PictureId(1), png);
         let script: Script = Box::new(|got, _| {
-            let shown = ui(node("p", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(1) }, caption: String::new(), large: false }));
+            let shown = ui(node("p", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(1) }, caption: String::new(), large: false, spots: vec![] }));
             Ok(match got {
                 Got::Open => vec![ui(node("t", Kind::Divider))],
                 Got::Input(t) if t == "go" => {
@@ -6013,7 +6014,7 @@ mod panel_tests {
         image_png(&mut png);
         pictures.lock().unwrap().insert(PictureId(1), png);
         let script: Script = Box::new(|got, _| {
-            let shown = ui(node("p", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(1) }, caption: String::new(), large: false }));
+            let shown = ui(node("p", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(1) }, caption: String::new(), large: false, spots: vec![] }));
             Ok(match got {
                 Got::Open => vec![shown],
                 Got::Input(_) => vec![Action::Picture(PictureId(1)), Action::Picture(PictureId(1)), Action::Picture(PictureId(1)), shown],
@@ -6054,7 +6055,7 @@ mod panel_tests {
         pictures.lock().unwrap().insert(PictureId(1), bomb);
         let script: Script = Box::new(|got, _| {
             Ok(match got {
-                Got::Open => vec![Action::Picture(PictureId(1)), ui(node("p", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(1) }, caption: String::new(), large: false }))],
+                Got::Open => vec![Action::Picture(PictureId(1)), ui(node("p", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(1) }, caption: String::new(), large: false, spots: vec![] }))],
                 _ => vec![],
             })
         });
@@ -6188,7 +6189,7 @@ mod panel_tests {
                 children.push(node("drop", Kind::DropZone { label: "d".into(), accept: vec!["png".into(), "txt".into()], multiple: self.multiple, slim: false }));
             }
             for p in &self.pictures {
-                children.push(node(&format!("p{}", p.0), Kind::Picture { picture: pui::Picture::Sent { picture: *p }, caption: String::new(), large: false }));
+                children.push(node(&format!("p{}", p.0), Kind::Picture { picture: pui::Picture::Sent { picture: *p }, caption: String::new(), large: false, spots: vec![] }));
             }
             Tree { root: node("root", Kind::Column { children }) }
         }
@@ -6700,9 +6701,20 @@ struct StorePictures {
     looking: Option<Option<String>>,
     /// Those that are here, by SHA-256: icons, and until the store is left the screenshots of the plug-ins looked at.
     have: HashMap<String, Picture>,
-    /// Stops the threads of the last round.
+    /// Stops the last round.
     stop: Arc<AtomicBool>,
+    round: Arc<Mutex<Round>>,
     workers: Vec<JoinHandle<()>>,
+}
+
+/// What the threads take their pictures from. They are the same for every round: one that a slow answer still holds up
+/// goes on with the round there is by then, so however often the page changes there are no more than [`PICTURE_THREADS`].
+#[derive(Default)]
+struct Round {
+    waiting: VecDeque<(Image, bool)>,
+    stop: Arc<AtomicBool>,
+    /// The threads that have not been told that nothing is left.
+    threads: usize,
 }
 
 impl StorePictures {
@@ -6738,6 +6750,16 @@ impl StorePictures {
         self.workers.retain(|w| !w.is_finished());
     }
 
+    /// A new round, for these: how many threads it adds, one for each while there is room. Those still there may be
+    /// held up for long, and are not counted on.
+    fn begin(&mut self, waiting: VecDeque<(Image, bool)>) -> usize {
+        self.stop = Arc::default();
+        let mut round = self.round.lock().unwrap_or_else(|e| e.into_inner());
+        let more = waiting.len().min(PICTURE_THREADS.saturating_sub(round.threads));
+        *round = Round { waiting, stop: self.stop.clone(), threads: round.threads + more };
+        more
+    }
+
     /// A picture the round with this stop brought; one whose round was stopped is dropped. Whether it was kept.
     fn take(&mut self, round: &AtomicBool, sha256: String, picture: Picture) -> bool {
         let kept = !round.load(Ordering::SeqCst);
@@ -6748,12 +6770,15 @@ impl StorePictures {
     }
 }
 
-/// The next picture of a round that goes on. The queue is free again once this returns: the threads fetch side by side.
-fn next_picture(queue: &Mutex<VecDeque<(Image, bool)>>, stop: &AtomicBool) -> Option<(Image, bool)> {
-    if stop.load(Ordering::SeqCst) {
-        return None;
+/// The next picture, with the stop of its round; with none the thread that asked is to end. The round is free again once
+/// this returns: the threads fetch side by side.
+fn next_picture(round: &Mutex<Round>) -> Option<(Image, bool, Arc<AtomicBool>)> {
+    let mut round = round.lock().unwrap_or_else(|e| e.into_inner());
+    let next = if round.stop.load(Ordering::SeqCst) { None } else { round.waiting.pop_front() };
+    if next.is_none() {
+        round.threads = round.threads.saturating_sub(1);
     }
-    queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+    next.map(|(image, screenshot)| (image, screenshot, round.stop.clone()))
 }
 
 /// How many pictures are fetched at once.
@@ -6768,25 +6793,24 @@ fn look(of: Option<String>) {
 /// The pictures the page that shows still waits for, a few at once. One that cannot be had is left out, and tried again
 /// when a page of the store is next opened.
 fn fetch_pictures() {
-    let Some((queue, releases, agent, mailbox, cancel, stop, hwnd)) = with_live(|l| {
+    let Some((threads, round, releases, agent, mailbox, cancel, hwnd)) = with_live(|l| {
         l.pictures.stop();
         if !l.record.store_allowed || l.key.is_none() {
             return None;
         }
-        let queue = l.pictures.missing(&l.index.as_ref()?.0);
-        l.pictures.stop = Arc::default();
-        (!queue.is_empty()).then_some((queue, l.releases.clone()?, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), l.pictures.stop.clone(), l.hwnd))
+        let releases = l.releases.clone()?;
+        let waiting = l.pictures.missing(&l.index.as_ref()?.0);
+        let threads = l.pictures.begin(waiting);
+        Some((threads, l.pictures.round.clone(), releases, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), l.hwnd))
     })
     .flatten() else {
         return;
     };
-    let threads = queue.len().min(PICTURE_THREADS);
-    let queue = Arc::new(Mutex::new(queue));
     for _ in 0..threads {
-        let (queue, releases, agent, mailbox, cancel, stop) = (queue.clone(), releases.clone(), agent.clone(), mailbox.clone(), cancel.clone(), stop.clone());
+        let (of, releases, agent, mailbox, cancel) = (round.clone(), releases.clone(), agent.clone(), mailbox.clone(), cancel.clone());
         let work = move || {
-            let get = |url: &str, limit: usize| guarded_get(url, &agent, limit, &releases, &stop);
-            while let Some((image, screenshot)) = next_picture(&queue, &stop) {
+            while let Some((image, screenshot, stop)) = next_picture(&of) {
+                let get = |url: &str, limit: usize| guarded_get(url, &agent, limit, &releases, &stop);
                 match fetch_picture(&get, &image, screenshot) {
                     Ok(picture) => deliver(&mailbox, &cancel, hwnd, Arrived::Picture(stop.clone(), image.sha256, picture)),
                     Err(_) if stop.load(Ordering::SeqCst) => {}
@@ -6798,7 +6822,10 @@ fn fetch_pictures() {
             Ok(worker) => {
                 with_live(|l| l.pictures.workers.push(worker));
             }
-            Err(e) => log(&format!("plugins: a thread for pictures could not start ({e})")),
+            Err(e) => {
+                round.lock().unwrap_or_else(|e| e.into_inner()).threads -= 1;
+                log(&format!("plugins: a thread for pictures could not start ({e})"));
+            }
         }
     }
 }
@@ -8125,13 +8152,42 @@ mod tests {
     /// A thread that has its picture holds nothing the others wait for, and a stopped round hands out no more.
     #[test]
     fn the_threads_take_their_pictures_side_by_side() {
-        let queue = Mutex::new(VecDeque::from([(image_at("a", b"a"), false), (image_at("b", b"b"), true)]));
-        let stop = AtomicBool::new(false);
-        while let Some((_, screenshot)) = next_picture(&queue, &stop) {
-            assert!(queue.try_lock().is_ok(), "free while this one is fetched");
+        let mut p = StorePictures::default();
+        p.begin(VecDeque::from([(image_at("a", b"a"), false), (image_at("b", b"b"), true)]));
+        while let Some((_, screenshot, stop)) = next_picture(&p.round) {
+            assert!(p.round.try_lock().is_ok(), "free while this one is fetched");
             stop.store(!screenshot, Ordering::SeqCst);
         }
-        assert_eq!(queue.lock().unwrap().len(), 1);
+        assert_eq!(p.round.lock().unwrap().waiting.len(), 1);
+    }
+
+    /// Page after page while the first answers are still waited for: no thread is added past the limit, and those there
+    /// are go on with the page that shows.
+    #[test]
+    fn the_threads_for_pictures_stay_as_few_however_often_the_page_changes() {
+        let some = |of: &str, n: usize| (0..n).map(|i| (image_at(&format!("{of}{i}"), of.as_bytes()), false)).collect::<VecDeque<_>>();
+        let mut p = StorePictures::default();
+        assert_eq!(p.begin(some("a", 1)), 1);
+        let (_, _, first) = next_picture(&p.round).unwrap();
+        p.stop();
+        assert_eq!(p.begin(some("b", 1)), 1, "the one still there may be held up for long");
+        p.stop();
+        assert_eq!(p.begin(some("b", 9)), 2, "two are still there");
+        for _ in 0..5 {
+            p.stop();
+            assert_eq!(p.begin(some("c", 9)), 0);
+        }
+        assert!(first.load(Ordering::SeqCst), "its own round is over");
+        let (image, _, stop) = next_picture(&p.round).unwrap();
+        assert!(image.url.ends_with("c0.png") && !stop.load(Ordering::SeqCst), "{}", image.url);
+        // Each ends once: with the round stopped, or with nothing left.
+        p.stop();
+        for _ in 0..PICTURE_THREADS {
+            assert!(next_picture(&p.round).is_none());
+        }
+        assert_eq!((p.begin(some("d", 2)), p.begin(VecDeque::new())), (2, 0));
+        assert!(next_picture(&p.round).is_none() && next_picture(&p.round).is_none());
+        assert_eq!(p.begin(some("e", 9)), PICTURE_THREADS);
     }
 
     /// A server in memory: addresses to (status, body).

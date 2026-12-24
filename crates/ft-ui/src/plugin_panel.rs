@@ -7,7 +7,7 @@
 //! [`crate::input_window::InputEvent::Panel`], naming the component by the id the plug-in gave it.
 //!
 //! **Keyboard.** The focus is GPUI's own: the input box, or one of the panel's controls (an enabled button or slider, a
-//! text field, a list with rows, an enabled choice, a gallery with tiles), each with a focus handle kept by its id. Tab and Shift+Tab move through the box and
+//! text field, a list with rows, an enabled choice, a gallery with tiles, a spot of a picture), each with a focus handle kept by its id. Tab and Shift+Tab move through the box and
 //! the controls in the tree's order; Up and Down do the same from the box and from a button or a text field, and
 //! move the row inside a list; Left and Right choose between a list row and its buttons; Enter presses a button,
 //! submits a text field or takes the chosen row or row button; Left and Right move a slider one step, Page Down and Page Up
@@ -19,6 +19,8 @@
 //! **Sliders.** A press on the track brings the thumb there, a press on the thumb takes it where it is, and it follows the
 //! pointer, outside the slider too, until the button is let go. A tree that comes meanwhile does not move it. The wheel
 //! scrolls the panel and moves no slider.
+//!
+//! **Spots.** A picture has places that are pressed as buttons are, with the pointer or with Enter ([`spots`]).
 //!
 //! **Forms.** Space or Enter turns a focused toggle and opens a focused select, whose options are a menu ([`menu`]). A text
 //! area has every key but Tab for itself: Enter is a new line there. Ctrl+Enter submits it on a panel without actions.
@@ -59,6 +61,7 @@ use crate::theme::Theme;
 
 mod menu;
 mod parts;
+mod spots;
 
 /// The panel's inner margin and the gap between a column's children.
 pub const PAD: f32 = 12.0;
@@ -253,7 +256,7 @@ pub fn takes(accept: &[String], path: &Path) -> bool {
 }
 
 /// The ids the Tab key stops at, in the tree's order: enabled buttons, sliders, choices, toggles and selects, text fields and
-/// areas, lists with rows and galleries with tiles.
+/// areas, lists with rows, galleries with tiles, and the spots of pictures as `picture/spot`.
 pub fn focusable(tree: &Tree) -> Vec<String> {
     let mut out = Vec::new();
     collect_focusable(&tree.root, &mut out);
@@ -267,6 +270,7 @@ fn collect_focusable(node: &Node, out: &mut Vec<String>) {
         Kind::Choice { enabled: true, .. } | Kind::Toggle { enabled: true, .. } | Kind::Select { enabled: true, .. } => out.push(node.id.clone()),
         Kind::List { rows } if !rows.is_empty() => out.push(node.id.clone()),
         Kind::Gallery { tiles, .. } if !tiles.is_empty() => out.push(node.id.clone()),
+        Kind::Picture { spots, .. } => out.extend(spots.iter().map(|s| tile_of(&node.id, &s.id))),
         _ => {}
     }
 }
@@ -406,7 +410,10 @@ pub(crate) struct Panel {
     fields: HashMap<String, Field>,
     slides: HashMap<String, Slide>,
     drag: Option<Drag>,
-    /// Focus handles of the buttons, the sliders, the choices, the toggles, the selects, the lists and the galleries.
+    /// The spot of a picture that the left button went down on and still holds.
+    pressed: Option<String>,
+    /// Focus handles of the buttons, the sliders, the choices, the toggles, the selects, the lists, the galleries and the
+    /// spots.
     handles: HashMap<String, FocusHandle>,
     /// The input box's, which the menu gives the focus back to.
     box_focus: FocusHandle,
@@ -436,6 +443,7 @@ impl Panel {
             fields: HashMap::new(),
             slides: HashMap::new(),
             drag: None,
+            pressed: None,
             handles: HashMap::new(),
             lists: HashMap::new(),
             scroll: ScrollHandle::new(),
@@ -517,6 +525,7 @@ impl Panel {
         self.fields.clear();
         self.slides.clear();
         self.drag = None;
+        self.pressed = None;
         self.handles.clear();
         self.lists.clear();
         self.menu = None;
@@ -639,9 +648,10 @@ impl Panel {
                 state.target = None;
             }
         }
-        // Buttons, sliders, choices, galleries and lists share the handles.
+        // Buttons, sliders, choices, galleries, spots and lists share the handles.
         let handled: Vec<String> = buttons.into_iter().chain(self.lists.keys().cloned()).collect();
         self.handles.retain(|id, _| handled.contains(id));
+        self.pressed = self.pressed.take().filter(|key| handled.contains(key));
         for id in handled {
             self.handles.entry(id).or_insert_with(|| cx.focus_handle());
         }
@@ -958,6 +968,9 @@ impl Panel {
                     host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Submitted { id, value })));
                 } else if matches!(tree.find(&id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. })) {
                     host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Clicked { id })));
+                } else if let Some((of, spot)) = id.split_once('/').filter(|(of, spot)| tree.has_spot(of, spot) && self.drawn.borrow().contains_key(&id)) {
+                    // One that is drawn: without its picture a spot is nowhere.
+                    host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::SpotClicked { id: of.into(), spot: spot.into() })));
                 }
             }
             _ => return (Took::No, false),
@@ -1333,11 +1346,12 @@ impl Panel {
                 });
                 div().w_full().h(px(SLIDER_HEIGHT)).flex().flex_row().items_center().gap(px(GAP)).child(track).children(number).into_any_element()
             }
-            Kind::Picture { picture, caption, large } => {
+            Kind::Picture { picture, caption, large, spots } => {
                 let height = picture_height(*large);
                 let found = scene.pictures.iter().find(|(k, _)| k == picture).map(|(_, p)| p.clone());
+                let pixels = found.as_ref().map(|p| p.0.size(0));
                 let image = match found {
-                    Some(p) => img(ImageSource::Render(p.0.clone())).w_full().h(px(height)).object_fit(ObjectFit::ScaleDown).into_any_element(),
+                    Some(p) => img(ImageSource::Render(p.0.clone())).w_full().h(px(height)).object_fit(ObjectFit::ScaleDown).debug_selector(|| "ft-plugin-picture".into()).into_any_element(),
                     None => div()
                         .w_full()
                         .h(px(height))
@@ -1351,6 +1365,8 @@ impl Panel {
                         .child(SharedString::from("图片"))
                         .into_any_element(),
                 };
+                // In a column, as without spots: in a block a wide picture takes its height from its width.
+                let image = if spots.is_empty() { image } else { div().relative().flex().flex_col().items_center().w_full().h(px(height)).child(image).children(self.spots(&node.id, spots, pixels, host, look, window, cx)).into_any_element() };
                 div()
                     .w_full()
                     .flex()
@@ -1717,7 +1733,7 @@ fn one_line(label: &str) -> SharedString {
     label.replace('\n', " ").into()
 }
 
-/// What a gallery's tile, or a choice's option, is recorded under.
+/// What a gallery's tile, a choice's option or a picture's spot is recorded under.
 fn tile_of(id: &str, tile: &str) -> String {
     format!("{id}/{tile}")
 }
@@ -1778,6 +1794,7 @@ fn collect(node: &Node, fields: &mut FieldSpecs, lists: &mut HashMap<String, Vec
         }
         Kind::Button { enabled: true, .. } | Kind::Choice { enabled: true, .. } | Kind::Toggle { enabled: true, .. } | Kind::Select { enabled: true, .. } => buttons.push(node.id.clone()),
         Kind::Gallery { tiles, .. } if !tiles.is_empty() => buttons.push(node.id.clone()),
+        Kind::Picture { spots, .. } => buttons.extend(spots.iter().map(|s| tile_of(&node.id, &s.id))),
         _ => {}
     }
 }
