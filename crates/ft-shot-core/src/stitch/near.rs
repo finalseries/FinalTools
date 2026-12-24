@@ -248,7 +248,7 @@ impl Frames<'_> {
         // a lot that goes along, and half of the frame to see it in.
         let good = |best: isize, told: isize, at: isize| {
             let half = 2 * at.unsigned_abs() <= height;
-            let mut others = scores.iter().filter(|s| s.2.abs_diff(up) > 2);
+            let mut others = scores.iter().filter(|s| s.2.abs_diff(at) > 2);
             best >= PROOF as isize
                 && (3 * best > told || half && best >= 2 * BINS as isize)
                 && !others.any(|other| rival(best, other))

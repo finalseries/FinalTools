@@ -545,16 +545,19 @@ fn only_so_many_frames_are_held_at_a_time() {
         Ok(Some(n.to_le_bytes().to_vec()))
     };
     let reader = Reader::with(read).unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut taken = 0;
-    for _ in 0..5 {
+    while taken < 7 {
         for _ in reader.waiting() {
             taken += 1;
-            std::thread::sleep(std::time::Duration::from_millis(5));
             // Three that wait, and one that is to be handed over.
-            let read = count.load(Ordering::SeqCst);
-            assert!(read <= taken + 4, "{read} {taken}");
+            while count.load(Ordering::SeqCst) < taken + 4 {
+                assert!(std::time::Instant::now() < end, "{taken}");
+                std::thread::yield_now();
+            }
+            // Time for one too many.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert_eq!(count.load(Ordering::SeqCst), taken + 4);
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    assert!(taken > 5);
 }
