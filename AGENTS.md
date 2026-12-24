@@ -32,7 +32,11 @@ The owner may let a pull request into `main` merge without their approval. It is
    included, means run it. When you skip it, write `Not run on a desktop:` and what to try under `Routine changes to spot-check`.
    When the owner asks you to turn desktop runs off or on for every task, run
    `gh variable set SKIP_DESKTOP_RUN --repo finalseries/FinalTools --body true` (off) or `--body false` (on) and say which it is now.
-6. **Merge** with `gh pr merge <PR> --squash --auto`. GitHub waits for every required check, but not for step 5.
+6. **Merge** only when `gh pr checks <PR>` shows `pass` for all of `tests`, `AI PR Review`, `redline-guard`, `cleanroom-diff` and `cleanroom-deps`
+   on the head you reviewed, and step 5 is done. One that is missing, pending or red means do not merge. Then run
+   `gh pr merge <PR> --squash --match-head-commit <full head SHA>`. Never use `--auto`: GitHub does not require `tests`, `AI PR Review` or
+   `redline-guard`, so it would merge before they finish, or while they are red. When `tests` fails for a reason your change did not cause,
+   say so in the PR and rerun it with `gh run rerun <run id> --failed`; it still has to pass.
 7. **Clean up** once `gh pr view <PR> --json state,headRefOid` says `MERGED` at your branch tip. From the main checkout run
    `git worktree remove <path>` and `git branch -D <branch>`.
 
