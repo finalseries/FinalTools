@@ -568,6 +568,68 @@ fn what_floats_over_a_part_of_the_page_is_there_once() {
     }
 }
 
+/// One thing floats low on the left and another high on the right. No row is
+/// free of both, so each side has its own.
+#[test]
+fn what_floats_on_both_sides_is_there_once() {
+    for by in [100, 120, 140] {
+        let view = |top: usize| {
+            drawn(240, |strip, y| {
+                let over = strip == 0 && y >= 160 || strip == 11 && y < 80;
+                Some(if over { 5_000 + y } else { y + top })
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        for times in 1..=2 {
+            assert_eq!(stitcher.feed(&view(times * by)), Ok(Step::Added(by)));
+        }
+        let end = 2 * by;
+        let whole = drawn(240 + end, |strip, y| {
+            Some(match strip {
+                0 if y >= 160 + end => 5_000 + y - end,
+                11 if y < 80 => 5_000 + y,
+                _ => y,
+            })
+        });
+        assert!(finish(stitcher).2 == whole, "{by}");
+    }
+}
+
+/// All that both frames share is there twice, so it has no vote. What has one
+/// is a shorter way, which fits for the most part or from end to end.
+#[test]
+fn a_part_that_follows_itself_does_not_hide_the_long_way() {
+    let twice = |p: usize| if (240..360).contains(&p) { p - 120 } else { p };
+    let often = |p: usize| if p >= 60 { 60 + (p - 60) % 120 } else { p };
+    let pages: [&dyn Fn(usize) -> usize; 2] = [&twice, &often];
+    for page in pages {
+        let view = |top: usize| drawn(240, |_, y| Some(page(y + top)));
+        // Down and up again.
+        for (from, to) in [(0, 180), (180, 0)] {
+            let mut stitcher = Stitcher::new(W, 240, &view(from)).unwrap();
+            assert_eq!(stitcher.feed(&view(to)), Ok(Step::Lost), "{from}");
+        }
+    }
+}
+
+/// High bars, little on the page, and a line across the middle of it.
+#[test]
+fn a_line_across_the_page_does_not_hide_that_it_went_too_far() {
+    for line in [120..121, 118..126] {
+        let view = |top: usize| {
+            drawn(240, |_, y| match y {
+                0 | 239 => Some(5_000 + y + top),
+                1..=45 | 195..=238 => Some(9_000 + y),
+                _ if line.contains(&y) => Some(9_000 + y),
+                _ => (y + top).is_multiple_of(4).then_some(y + top),
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert_eq!(stitcher.feed(&view(20)), Ok(Step::Added(20)));
+        assert_eq!(stitcher.feed(&view(400)), Ok(Step::Lost));
+    }
+}
+
 /// Two halves side by side, and none is wider than the other.
 #[test]
 fn two_halves_with_their_own_pace_are_no_page() {

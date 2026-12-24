@@ -1,11 +1,17 @@
 //! One long picture from frames of a region whose content the user scrolls
 //! up. Every frame is compared with the last one that was added. Where that
 //! leaves any doubt nothing is added, and the user can scroll back.
-use std::{cell::OnceCell, collections::HashMap, ops::RangeInclusive};
+use std::{
+    cell::OnceCell,
+    collections::HashMap,
+    ops::{Range, RangeInclusive},
+};
 
 /// Columns are compared in groups, so that a scroll bar, a side bar or a
 /// moving picture cannot hide that the rest was scrolled.
 const STRIPS: usize = 12;
+/// A bit for each of them.
+const ALL: u16 = (1 << STRIPS) - 1;
 /// Rows with something on them that have to agree on a distance.
 const PROOF: usize = 12;
 /// What a long picture may take. Pinning it needs as much again for a moment.
@@ -34,7 +40,7 @@ pub enum Error {
 }
 
 /// A part of a row, and whether it is all of one colour.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Cell {
     mark: u64,
     flat: bool,
@@ -315,8 +321,8 @@ impl<'a> Pair<'a> {
         if self.adds_little(&part)? {
             return Ok(true);
         }
-        // Between two rows that stayed there can be a page, if that is more
-        // than all that stayed.
+        // Between rows that stayed there can be a page, if that is more than
+        // all that stayed.
         let page: [_; STRIPS] = std::array::from_fn(|s| {
             let (page, high) = self.widest(|y| stayed(y, s), |y| changed(y, s))?;
             (high > count(&all, s).0).then_some(page)
@@ -374,27 +380,33 @@ impl<'a> Pair<'a> {
         Ok(stay >= 2 * new)
     }
 
-    /// Of the parts without a row that `stayed`, the highest with one that
-    /// `changed`: from the first to the last of these, and how high it is.
+    /// Of the parts with too few rows that `stayed` to prove anything, such as a
+    /// line across the page, the one with the most others and one that
+    /// `changed`: from the first to the last of these, and how many others.
     fn widest(
         &self,
         stayed: impl Fn(usize) -> bool,
         changed: impl Fn(usize) -> bool,
     ) -> Option<(RangeInclusive<usize>, usize)> {
         let height = self.old.len();
-        let (mut from, mut widest) = (0, None::<(RangeInclusive<usize>, usize)>);
+        let mut widest = None::<(RangeInclusive<usize>, usize)>;
+        // What comes after each of the last rows that stayed.
+        let (mut after, mut count) = ([0; PROOF], 0);
         for y in 0..=height {
             if y < height && !stayed(y) {
                 continue;
             }
+            let from = after[count % PROOF];
+            let others = y - from - count.min(PROOF - 1);
             let mut rows = (from..y).filter(|&y| changed(y));
             if let Some(first) = rows.next() {
                 let last = rows.next_back().unwrap_or(first);
-                if widest.as_ref().is_none_or(|w| y - from > w.1) {
-                    widest = Some((first..=last, y - from));
+                if widest.as_ref().is_none_or(|w| others > w.1) {
+                    widest = Some((first..=last, others));
                 }
             }
-            from = y + 1;
+            after[count % PROOF] = y + 1;
+            count += 1;
         }
         widest
     }
@@ -425,6 +437,9 @@ impl<'a> Pair<'a> {
                 });
             }
         };
+        if self.fits_elsewhere(up, &votes)? {
+            return Ok(Match::Lost);
+        }
         Ok(if up > 0 {
             Match::Up(shift)
         } else {
@@ -464,6 +479,82 @@ impl<'a> Pair<'a> {
         } else {
             Best::One(best.0, best.1)
         })
+    }
+
+    /// Whether the frames can as well be another distance apart than `up`, or
+    /// are more likely to be. Rows that repeat have no vote, so nothing else
+    /// says so if all that both frames share is there twice. `best` has looked at
+    /// those that have enough votes.
+    fn fits_elsewhere(&self, up: isize, votes: &[(isize, usize)]) -> Result<bool, Error> {
+        let height = self.old.len();
+        // A bit for each strip, since this looks at every distance there is:
+        // what is blank in the old and in the new frame, and what changed.
+        let bits =
+            |of: &dyn Fn(usize) -> bool| (0..STRIPS).fold(0, |b, s| b | u16::from(of(s)) << s);
+        let mut masks: Vec<[u16; 3]> = Vec::new();
+        masks
+            .try_reserve_exact(height)
+            .map_err(|_| Error::OutOfMemory)?;
+        masks.extend(self.old.iter().zip(self.new).map(|(old, new)| {
+            [
+                bits(&|s| old[s].flat),
+                bits(&|s| new[s].flat),
+                bits(&|s| old[s] != new[s]),
+            ]
+        }));
+        // How many cells of a row went along, and how many did not: what
+        // `agrees` and `gone` say.
+        let row = |by: isize, y: usize| {
+            let to = y - by.unsigned_abs();
+            let (y, to) = if by > 0 { (y, to) } else { (to, y) };
+            let (from, into) = (&self.old[y], &self.new[to]);
+            let differs =
+                (0..STRIPS).fold(0, |b, s| b | u16::from(from[s].mark != into[s].mark) << s);
+            let ([blank, _, a], [bare, clear, b]) = (masks[y], masks[to]);
+            let flat = blank & clear;
+            // Fixed is what did not change and is not blank.
+            let told = !flat & (a | blank) & (b | bare);
+            (
+                (told & !differs & ALL).count_ones() as usize,
+                (differs & (told | flat & a & b)).count_ones() as usize,
+            )
+        };
+        let add = |a: (usize, usize), b: (usize, usize)| (a.0 + b.0, a.1 + b.1);
+        let (same, gone) = (up.unsigned_abs()..height)
+            .map(|y| row(up, y))
+            .fold((0, 0), add);
+        let mut proof: Vec<Row> = Vec::new();
+        proof
+            .try_reserve_exact(height)
+            .map_err(|_| Error::OutOfMemory)?;
+        // One row is left to what `compare` does about it.
+        let most = height.saturating_sub(PROOF) as isize;
+        let known = |by: isize| {
+            let mut votes = votes.iter().take_while(|v| v.1 >= PROOF);
+            by.abs() <= 1 || by == up || votes.any(|v| v.0 == by)
+        };
+        for by in (-most..=most).filter(|&by| !known(by)) {
+            let rows = by.unsigned_abs()..height;
+            // With a video on the page something else always fits a bit better.
+            let fits = |of: (usize, usize)| 2 * of.1 * same <= gone * of.0;
+            let mut sum = (0, 0);
+            let could = rows.clone().all(|y| {
+                sum = add(sum, row(by, y));
+                fits((sum.0 + (height - 1 - y) * STRIPS, sum.1))
+            });
+            if !could || sum.0 < PROOF {
+                continue;
+            }
+            proof.clear();
+            let along = rows.filter(|&y| row(by, y).0 > 0);
+            proof.extend(along.map(|y| if by > 0 { self.old[y] } else { self.new[y] }));
+            proof.sort_unstable();
+            proof.dedup();
+            if proof.len() >= PROOF {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Every row of the overlap, not only those that voted.
@@ -640,10 +731,13 @@ impl<'a> Pair<'a> {
         same * 2 > all
     }
 
-    /// Where the new frame takes over: a row that both show scrolled, near the
-    /// middle of what they share. Of those around it, up to where the frames
-    /// differ, it is the one that leaves the least of what floats over the page.
-    fn seam(&self, shift: &Shift) -> Option<usize> {
+    /// Where the new frame takes over in each strip: a row that both show
+    /// scrolled, near the middle of what they share. Of those around it, up to
+    /// where the frames differ, it is the one that leaves the least of what
+    /// floats over the page. That is one row for all, but for strips where
+    /// another one leaves less: things can float low on one side and high on
+    /// the other.
+    fn seams(&self, shift: &Shift) -> Option<[usize; STRIPS]> {
         let (up, shared) = (shift.rows, self.old.len() - shift.rows);
         let far = |y: usize| y.abs_diff(shared / 2);
         let middle = (0..shared)
@@ -658,26 +752,46 @@ impl<'a> Pair<'a> {
         let first = (0..middle).rev().take_while(fits).last();
         let last = (middle..shared).take_while(fits).last();
         let part = first.unwrap_or(middle)..=last.unwrap_or(middle);
-        // How much at `at`, in the row that is `y` in the new frame, stays
+        // Whether what is at `at`, in the row that is `y` in the new frame, stays
         // there and hides what the other frame shows. A ground that is blank in
         // both can also be the page's own.
-        let hides = |y: usize, at: usize| -> usize {
-            let differs = (0..STRIPS).filter(|&s| self.old[y + up][s] != self.new[y][s]);
-            let stays = differs.filter(|&s| self.old[at][s] == self.new[at][s]);
-            stays
-                .map(|s| if self.old[at][s].flat { 1 } else { 2 })
-                .sum()
-        };
-        // Above the seam is the old frame, and below it the new one.
-        let mut hidden: usize = part.clone().map(|y| hides(y, y)).sum();
-        let mut best = ((usize::MAX, 0), middle);
-        for y in part {
-            if self.scrolled(y, shift) {
-                best = best.min(((hidden, far(y)), y));
+        let hides = |y: usize, at: usize, s: usize| {
+            let differs = self.old[y + up][s] != self.new[y][s];
+            let stays = self.old[at][s] == self.new[at][s];
+            match differs && stays {
+                false => 0,
+                true if self.old[at][s].flat => 1,
+                true => 2,
             }
-            hidden = hidden - hides(y, y) + hides(y, y + up);
-        }
-        Some(best.1)
+        };
+        // How much is hidden in these strips with the seam at `seam`. Above it is
+        // the old frame, and below it the new one.
+        let hidden = |strips: &Range<usize>, seam: usize| -> usize {
+            let at = |y: usize| if y < seam { y + up } else { y };
+            let row = |y: usize| strips.clone().map(|s| hides(y, at(y), s)).sum::<usize>();
+            part.clone().map(row).sum()
+        };
+        let least = |strips: Range<usize>| {
+            let mut now = hidden(&strips, *part.start());
+            let mut best = ((usize::MAX, 0), middle);
+            for y in part.clone() {
+                if self.scrolled(y, shift) {
+                    best = best.min(((now, far(y)), y));
+                }
+                let of = |at: usize| strips.clone().map(|s| hides(y, at, s)).sum::<usize>();
+                now = now - of(y) + of(y + up);
+            }
+            (best.1, best.0 .0)
+        };
+        let (all, _) = least(0..STRIPS);
+        Some(std::array::from_fn(|s| {
+            let (own, left) = least(s..s + 1);
+            if left < hidden(&(s..s + 1), all) {
+                own
+            } else {
+                all
+            }
+        }))
     }
 }
 
@@ -726,7 +840,7 @@ impl Stitcher {
             Match::Lost => return Ok(Step::Lost),
             Match::Up(shift) => shift,
         };
-        let Some(seam) = pair.seam(&shift) else {
+        let Some(seams) = pair.seams(&shift) else {
             return Ok(Step::Lost);
         };
         let row = self.width * 4;
@@ -745,8 +859,17 @@ impl Stitcher {
             }
         }
         // The old frame ends where the picture does.
-        self.out.truncate(len - (self.height - seam) * row);
-        self.out.extend_from_slice(&bgra[seam * row..]);
+        let top = len - self.height * row;
+        let last = seams.into_iter().max().unwrap_or(0);
+        self.out.truncate(top + last * row);
+        for (s, seam) in seams.into_iter().enumerate() {
+            let strip = self.width * s / STRIPS * 4..self.width * (s + 1) / STRIPS * 4;
+            for y in seam..last {
+                let part = y * row + strip.start..y * row + strip.end;
+                self.out[top + part.start..top + part.end].copy_from_slice(&bgra[part]);
+            }
+        }
+        self.out.extend_from_slice(&bgra[last * row..]);
         self.last = new;
         Ok(Step::Added(shift.rows))
     }

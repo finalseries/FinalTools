@@ -55,11 +55,13 @@ Windows the button is off for such a region. A change of the monitors ends it wi
 Every row is cut into 12 strips and each strip gets a hash. A textured strip that occurs once in both frames votes for the
 distance between its two places, once for each row. The distance has to hold for the strips over the whole overlap and on at
 least 12 rows, or the frame is dropped. Of several that hold, the one that most strips go along with counts. If the same
-strips fit two of them, whichever way they go, the frame is dropped as well.
+strips fit two of them, whichever way they go, the frame is dropped as well. What is there twice has no vote, so at the end
+every other distance is tried too: if one fits twice as well, or both fit without a flaw, the frame is dropped.
 
 - **Headers and footers that stay in place** are seen by strips that match at distance 0. They have no vote, and the seam is
   a row that did scroll, near the middle of the overlap. So a header is in the picture once, at the top, and a footer once, at
-  the end. What floats over a part of the width, such as a button, moves the seam to where the least of it stays.
+  the end. What floats over a part of the width, such as a button, moves the seam to where the least of it stays. If things
+  float at different heights, each strip can have a seam of its own.
 - **Each frame is compared with the last one that was used,** not with the last one read. So a lost place can be found again.
 - **A part that moves by itself,** such as a list that rolls on a page that stays, is no scroll. Over a third of the strips
   that tell anything have to move. Strips that show something else tell against it
