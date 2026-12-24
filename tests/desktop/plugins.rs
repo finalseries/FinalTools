@@ -19,6 +19,7 @@ use ft_launcher_win::windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
 };
+use ft_launcher_core::{catalog::EntryKey, persist, user::{QueryUse, UserData}};
 use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN};
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW};
 
@@ -424,10 +425,12 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
 
 // ------------------------------------------------------------------------------------------------ #61 on the store
 
-/// The input window's plug-in lines from the state file: the plug-in rows shown, the open panel's plug-in.
+/// The input window's plug-in lines from the state file: the plug-in rows shown and the selected one, the open panel's
+/// plug-in.
 #[derive(Debug, Default, PartialEq)]
 struct PanelLines {
     rows: usize,
+    selected: Option<usize>,
     panel: Option<String>,
 }
 
@@ -437,7 +440,9 @@ fn panel_lines(setup: &Setup) -> Option<PanelLines> {
     let mut seen = false;
     for l in text.lines() {
         if let Some(rest) = l.strip_prefix("plugin_rows\t") {
-            out.rows = rest.split('\t').next()?.parse().ok()?;
+            let mut fields = rest.split('\t');
+            out.rows = fields.next()?.parse().ok()?;
+            out.selected = fields.next()?.parse().ok();
             seen = true;
         } else if let Some(rest) = l.strip_prefix("plugin_panel\t") {
             out.panel = Some(rest.to_string());
@@ -605,6 +610,46 @@ fn p02_the_input_window_follows_the_store_without_a_restart() {
     }
     hidden(&l);
     close_settings(&l);
+    l.quit_clean();
+}
+
+/// A keyword half typed selects the plug-in's row, and Enter opens it; one letter does not; and a result the person has
+/// learned for the same text stays the selected one. The data folder starts with 剪贴板历史 learned for `histor`.
+#[test]
+fn p04_a_beginning_selects_the_plug_in_unless_a_learned_result_is_there() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("plugins-p04");
+    let history = Manifest { id: "history".into(), name: "浏览历史".into(), keywords: vec!["历史".into(), "history".into()], ..shell_manifest() };
+    let p = ft_launcher_win::app::plugin_store::package::read(&package_of(&history)).unwrap();
+    install::install(&install::StdFs, &install::folder(&setup.data), &p, "1").unwrap();
+    let mut user = UserData::default();
+    let learned = EntryKey::new("action|clipboard-history");
+    user.history.by_query.entry("histor".into()).or_default().insert(learned, QueryUse { count: 2, last: 2 });
+    std::fs::write(setup.data.join(persist::USER_DATA_FILE), persist::encode_user_data(&user)).unwrap();
+    let l = setup.start_test_build();
+
+    typed(&l, "h");
+    wait_panel(&setup, "one letter leaves the session's", |p| p.rows == 1 && p.selected.is_none());
+    capture_input(&l, "one-letter");
+    typed(&l, "histo");
+    wait_panel(&setup, "the plug-in selected", |p| p.rows == 1 && p.selected == Some(0));
+    capture_input(&l, "beginning-selected");
+    typed(&l, "histor");
+    wait_panel(&setup, "the learned result selected", |p| p.rows == 1 && p.selected.is_none());
+    assert_eq!(l.state().selected, Some(0), "the first of the session's");
+    capture_input(&l, "learned-selected");
+    typed(&l, "history");
+    wait_panel(&setup, "the whole keyword selects", |p| p.rows == 1 && p.selected == Some(0));
+    capture_input(&l, "whole-keyword-selected");
+
+    // Enter on a beginning: the mock's panel opens.
+    typed(&l, "moc");
+    wait_panel(&setup, "the mock selected", |p| p.rows == 1 && p.selected == Some(0));
+    press(VK_RETURN);
+    wait_panel(&setup, "its panel open", |p| p.panel.as_deref() == Some("mock-echo"));
+    capture_input(&l, "opened-by-enter");
+    hidden(&l);
     l.quit_clean();
 }
 

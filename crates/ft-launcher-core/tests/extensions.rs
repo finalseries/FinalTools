@@ -109,8 +109,10 @@ fn the_leading_extension_is_first_whatever_was_learned() {
         s.handle(9, Event::TextChanged(query.into()));
         assert!(first(&s), "{query}");
         assert_eq!(s.view().selected, Some(0));
+        assert!(s.view().first_is_settled, "{query}");
     }
     // A few letters say too little.
     s.handle(9, Event::TextChanged("scr".into()));
     assert!(!first(&s));
+    assert!(!s.view().first_is_settled);
 }

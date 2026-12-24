@@ -662,9 +662,15 @@ pub struct Match {
     pub keyword: String,
     /// An exact literal match selects the row.
     pub exact: bool,
+    /// All that was typed, [`BEGINS_FROM`] characters or more, literally begins a keyword or the name (or the match is
+    /// exact). It selects the row too, unless the session's first pick is a settled one ([`Plugins::selected`]).
+    pub begins: bool,
     /// Character offsets in the matched name or second-line term.
     pub marks: Vec<u32>,
 }
+
+/// The characters it takes for a beginning to select a plug-in's row: one says too little about what is meant.
+const BEGINS_FROM: usize = 2;
 
 /// The question marks, half and full width. As a plug-in's keyword one needs no space after it, and Ctrl+Enter asks the
 /// plug-in that has one ([`asked`]).
@@ -691,8 +697,9 @@ fn split_word<'a>(plugins: &[Plugin], text: &'a str) -> (&'a str, &'a str) {
     (&text[..end], text[end..].trim_start())
 }
 
-/// Keep the best match per plug-in. Ties keep declaration order within a plug-in
-/// and installation order across plug-ins.
+/// Keep the best match per plug-in: an exact one, then one the text begins ([`Match::begins`]), then the others. In each
+/// group a keyword comes before a name, whichever plug-in was installed first ([`MatchOn`]'s order), then the closer
+/// match. Only ties keep declaration order within a plug-in and installation order across plug-ins.
 pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
     let (word, rest) = split_word(plugins, text);
     let Some(first) = Query::parse(&simplify(word)) else { return Vec::new() };
@@ -705,10 +712,14 @@ pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
         let mut consider = |on: MatchOn, candidate: &str, query: &Query, pass_rest: bool| {
             let Some(m) = matcher.match_name(query, &IndexedName::new(&simplify(candidate))) else { return };
             let exact = m.tier == Tier::Exact && m.form == Form::Literal;
-            let rank = (!exact, on, m.tier, m.jumps, m.start, m.alt);
+            // A keyword is only compared with the first word, so with more behind it that is not all that was typed.
+            let all_typed = rest.is_empty() || !pass_rest;
+            let begins = exact
+                || on != MatchOn::Alias && all_typed && query.chars.len() >= BEGINS_FROM && m.tier <= Tier::Prefix && m.form == Form::Literal;
+            let rank = (!exact, !begins, on, m.tier, m.jumps, m.start, m.alt);
             if best.as_ref().is_none_or(|(prev, _)| rank < *prev) {
                 let keyword = if on == MatchOn::Name { p.keywords.first().unwrap_or(&p.id).clone() } else { candidate.to_owned() };
-                best = Some((rank, Match { index, on, pass_rest, keyword, exact, marks: m.highlights }));
+                best = Some((rank, Match { index, on, pass_rest, keyword, exact, begins, marks: m.highlights }));
             }
         };
         for kw in &p.keywords {
@@ -731,9 +742,9 @@ pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
         }
         if let Some(unit) = amount::unit(&p.amounts, text) {
             let marks = (0..unit.chars().count() as u32).collect();
-            let rank = (false, MatchOn::Amount, Tier::Exact, 0, 0, 0);
+            let rank = (false, false, MatchOn::Amount, Tier::Exact, 0, 0, 0);
             if best.as_ref().is_none_or(|(prev, _)| rank < *prev) {
-                best = Some((rank, Match { index, on: MatchOn::Amount, pass_rest: true, keyword: unit.to_owned(), exact: true, marks }));
+                best = Some((rank, Match { index, on: MatchOn::Amount, pass_rest: true, keyword: unit.to_owned(), exact: true, begins: true, marks }));
             }
         }
         if let Some(hit) = best {
@@ -2043,6 +2054,8 @@ pub struct Plugins {
     /// Among the plug-in rows shown for the typed text, the selected one; `None` while the session's own selection
     /// shows.
     selected: Option<usize>,
+    /// Whether that one was selected for a beginning only, and so gives way ([`Plugins::selected`]).
+    yields: bool,
     icons: HashMap<String, Option<Picture>>,
     wake: Wake,
     system: System,
@@ -2099,6 +2112,7 @@ impl Plugins {
             dark: false,
             open: None,
             selected: None,
+            yields: false,
             icons,
             wake,
             system,
@@ -2206,23 +2220,29 @@ impl Plugins {
         (Outcome { closed: open, rows_changed: true }, gone)
     }
 
-    /// The selected plug-in row.
-    pub fn selected(&self) -> Option<usize> {
-        self.selected
+    /// The selected plug-in row. `settled` is the session's word on its first pick (`View::first_is_settled`) as it
+    /// is now: a row selected for a beginning only gives way to such a pick, also to one that is found later.
+    pub fn selected(&self, settled: bool) -> Option<usize> {
+        self.selected.filter(|_| !(self.yields && settled))
     }
 
+    /// What the person selected, which gives way to nothing.
     pub fn set_selected(&mut self, selected: Option<usize>) {
         self.selected = selected;
+        self.yields = false;
     }
 
-    /// The text of the box is now this, typed or put there by the program: an exact match selects its plug-in's
-    /// row (the first, as the exact ones come first); anything else leaves the session's selection.
+    /// The text of the box is now this, typed or put there by the program: an exact match, or a text that begins a
+    /// keyword or a name, selects its plug-in's row (the first, as those come first); anything else leaves the
+    /// session's selection.
     pub fn text_changed(&mut self, text: &str) {
-        self.selected = self.matches(text).first().filter(|m| m.exact).map(|_| 0);
+        let first = self.matches(text).into_iter().next().filter(|m| m.begins);
+        self.selected = first.as_ref().map(|_| 0);
+        self.yields = first.is_some_and(|m| !m.exact);
     }
 
-    /// The first `rows` plug-in rows as the window draws them.
-    pub fn lines(&self, text: &str, rows: usize) -> Vec<SceneLine> {
+    /// The first `rows` plug-in rows as the window draws them, `selected` being the one [`Plugins::selected`] gives.
+    pub fn lines(&self, text: &str, rows: usize, selected: Option<usize>) -> Vec<SceneLine> {
         let found = self.matches(text);
         let mut out = Vec::with_capacity(found.len().min(rows));
         for (j, m) in found.into_iter().take(rows).enumerate() {
@@ -2237,7 +2257,7 @@ impl Plugins {
                 let shift = ROW_PREFIX.chars().count() as u32;
                 second.marks = m.marks.iter().map(|k| k + shift).collect();
             }
-            out.push(SceneLine::Row { selected: self.selected == Some(j), name, second: Some(second), flag: None, icon });
+            out.push(SceneLine::Row { selected: selected == Some(j), name, second: Some(second), flag: None, icon });
         }
         out
     }
@@ -3209,20 +3229,20 @@ mod panel_tests {
         assert_eq!(matches(&plugins, ""), []);
         assert_eq!(matches(&plugins, "   "), []);
         let found = matches(&plugins, "Ti");
-        assert_eq!(found, [Match { index: 0, on: MatchOn::Keyword, pass_rest: true, keyword: "tinyimg".into(), exact: false, marks: vec![0, 1] }]);
+        assert_eq!(found, [Match { index: 0, on: MatchOn::Keyword, pass_rest: true, keyword: "tinyimg".into(), exact: false, begins: true, marks: vec![0, 1] }]);
         let found = matches(&plugins, "img a.png");
         assert_eq!(
             found,
-            [Match { index: 0, on: MatchOn::Keyword, pass_rest: true, keyword: "img".into(), exact: true, marks: vec![0, 1, 2] }],
+            [Match { index: 0, on: MatchOn::Keyword, pass_rest: true, keyword: "img".into(), exact: true, begins: true, marks: vec![0, 1, 2] }],
             "the exact keyword is preferred"
         );
         assert_eq!(rest_of(&plugins, "img  a.png b.png"), "a.png b.png");
         assert_eq!(rest_of(&plugins, "img"), "");
         let found = matches(&plugins, "换");
-        assert_eq!(found, [Match { index: 1, on: MatchOn::Keyword, pass_rest: true, keyword: "换算".into(), exact: false, marks: vec![0] }]);
+        assert_eq!(found, [Match { index: 1, on: MatchOn::Keyword, pass_rest: true, keyword: "换算".into(), exact: false, begins: false, marks: vec![0] }]);
         assert_eq!(
             matches(&plugins, "con"),
-            [Match { index: 1, on: MatchOn::Keyword, pass_rest: true, keyword: "convert".into(), exact: false, marks: vec![0, 1, 2] }]
+            [Match { index: 1, on: MatchOn::Keyword, pass_rest: true, keyword: "convert".into(), exact: false, begins: true, marks: vec![0, 1, 2] }]
         );
         assert_eq!(matches(&plugins, "tinyimgx"), [], "longer than the keyword");
         assert_eq!(matches(&plugins, "c").len(), 1);
@@ -3264,7 +3284,7 @@ mod panel_tests {
             let hit = &h.p.matches(text)[0];
             assert_eq!((hit.index, hit.on, hit.exact), (1, MatchOn::Amount, true), "{text}");
             h.p.text_changed(text);
-            assert_eq!(h.p.selected(), Some(0), "Enter takes it");
+            assert_eq!(h.p.selected(false), Some(0), "Enter takes it");
             assert_eq!(h.p.open_row(0, &format!(" {text} ")).as_deref(), Some(text));
             h.p.settle();
             assert_eq!(*h.seen.lock().unwrap(), [Got::Open, Got::Input(text.into()), Got::Event(pui::Event::Entered { text: text.into() })]);
@@ -3296,11 +3316,11 @@ mod panel_tests {
             ("nyim", false, MatchOn::Alias),
         ] {
             h.p.text_changed(q);
-            assert_eq!(h.p.selected(), exact.then_some(0), "{q}");
+            assert_eq!(h.p.selected(false), exact.then_some(0), "{q}");
             let hits = h.p.matches(q);
             assert_eq!(hits.len(), 1, "{q}");
             assert_eq!(hits[0].on, on, "{q}");
-            let lines = h.p.lines(q, MAX_ROWS);
+            let lines = h.p.lines(q, MAX_ROWS, None);
             let SceneLine::Row { name, second: Some(second), .. } = &lines[0] else { panic!("{q}") };
             assert_eq!(name.text, "图片压缩");
             assert_eq!(name.marks.is_empty(), on != MatchOn::Name);
@@ -3367,7 +3387,7 @@ mod panel_tests {
     }
 
     #[test]
-    fn only_the_complete_multiword_name_selects_the_plugin_and_consumes_the_line() {
+    fn a_multiword_name_or_its_beginning_selects_the_plugin_and_consumes_the_line() {
         let tool = Plugin { name: "Text Assistant".into(), ..plugin("tool", &["helper"]) };
         let mut h = scripted_among(vec![tool], Box::new(|_, _| Ok(vec![])));
         for (query, exact) in [("text assist", false), ("Text Assistant", true)] {
@@ -3375,8 +3395,10 @@ mod panel_tests {
             assert_eq!(hit.on, MatchOn::Name);
             assert_eq!(hit.exact, exact);
             assert!(!hit.pass_rest);
+            assert!(hit.begins);
             h.p.text_changed(query);
-            assert_eq!(h.p.selected(), exact.then_some(0));
+            assert_eq!(h.p.selected(false), Some(0));
+            assert_eq!(h.p.selected(true), exact.then_some(0));
         }
         assert_eq!(h.p.open_row(0, "Text Assistant").as_deref(), Some(""));
         h.p.settle();
@@ -3409,10 +3431,10 @@ mod panel_tests {
     #[test]
     fn the_mock_opens_takes_a_drop_reads_it_and_closes() {
         let mut p = Plugins::new(Box::new(mock::MockRuntime::new()), quiet());
-        assert_eq!(p.lines("mo", MAX_ROWS).len(), 1);
-        assert_eq!(p.selected(), None, "a prefix selects nothing");
+        assert_eq!(p.lines("mo", MAX_ROWS, None).len(), 1);
+        assert_eq!(p.selected(false), None, "nothing typed yet");
         p.text_changed("mock 你好");
-        assert_eq!(p.selected(), Some(0), "the whole keyword selects the row");
+        assert_eq!(p.selected(false), Some(0), "the whole keyword selects the row");
         assert!(p.open_row(0, "mock 你好").is_some());
         assert!(p.is_open());
         assert_eq!(p.open_plugin().map(|x| x.id.as_str()), Some(mock::ID));
@@ -3475,7 +3497,7 @@ mod panel_tests {
         h.p.input("x");
         assert_eq!(h.p.settle(), Outcome { closed: true, ..Outcome::default() });
         assert!(!h.p.is_open());
-        assert_eq!(h.p.lines("bad", MAX_ROWS).len(), 1, "the rows are back");
+        assert_eq!(h.p.lines("bad", MAX_ROWS, None).len(), 1, "the rows are back");
         threads_end(&h.p, Duration::from_secs(5));
     }
 
@@ -3511,10 +3533,72 @@ mod panel_tests {
         assert_eq!(found, [(3, true), (0, false), (1, false), (2, false)], "the others keep their order");
         let mut h = scripted_among(plugins.to_vec(), Box::new(|_, _| Ok(vec![ui(node("r", Kind::Divider))])));
         h.p.text_changed("tiny");
-        assert_eq!(h.p.selected(), Some(0));
+        assert_eq!(h.p.selected(false), Some(0));
         assert!(h.p.open_row(0, "tiny").is_some());
         assert_eq!(h.p.open_plugin().map(|x| x.id.as_str()), Some("tiny"));
         h.p.close();
+    }
+
+    /// A text that begins a keyword or the name selects the row, and gives way to a settled first pick of the
+    /// session's; an exact one does not.
+    #[test]
+    fn a_beginning_selects_the_row_unless_the_first_pick_is_settled() {
+        let browser = Plugin { name: "浏览历史".into(), ..plugin("history", &["历史", "浏览记录", "history", "ls"]) };
+        let mut h = scripted_among(vec![browser], Box::new(|_, _| Ok(vec![ui(node("r", Kind::Divider))])));
+        for (text, plain, settled) in [
+            ("histo", true, false),
+            ("HI", true, false),
+            ("histo ", true, false),
+            ("浏览", true, false),
+            ("歷史", true, true),
+            ("history", true, true),
+            ("history rust", true, true),
+            ("历史", true, true),
+            // One character, a word with more behind it, the inside of a keyword, initials.
+            ("h", false, false),
+            ("浏", false, false),
+            ("histo rust", false, false),
+            ("story", false, false),
+            ("lljl", false, false),
+        ] {
+            h.p.text_changed(text);
+            assert_eq!(h.p.matches(text).len(), 1, "{text}");
+            assert_eq!(h.p.selected(false), plain.then_some(0), "{text}");
+            assert_eq!(h.p.selected(true), settled.then_some(0), "{text}");
+        }
+        // What the person selects with the arrows stays.
+        h.p.text_changed("histo");
+        h.p.set_selected(Some(0));
+        assert_eq!(h.p.selected(true), Some(0));
+        assert_eq!(h.p.open_row(0, "histo").as_deref(), Some(""), "nothing of the beginning goes to the plug-in");
+        h.p.close();
+    }
+
+    /// The row a beginning selects is the first: it stands before a plug-in whose keyword only holds the text.
+    #[test]
+    fn a_beginning_comes_before_a_keyword_that_holds_the_text() {
+        let notes = Plugin { name: "Notes".into(), ..plugin("n", &["memo"]) };
+        let plugins = [plugin("a", &["my-notes"]), notes];
+        let found: Vec<(usize, bool)> = matches(&plugins, "not").iter().map(|m| (m.index, m.begins)).collect();
+        assert_eq!(found, [(1, true), (0, false)]);
+    }
+
+    /// Of two plug-ins the text begins, the one whose keyword it begins is first and selected, in either order of
+    /// installation; two keywords keep that order.
+    #[test]
+    fn a_keyword_the_text_begins_comes_before_such_a_name_whatever_the_order() {
+        let named = Plugin { name: "Notes".into(), ..plugin("n", &["memo"]) };
+        let keyed = plugin("k", &["notebook"]);
+        let first = |plugins: &[Plugin]| {
+            let found = matches(plugins, "not");
+            assert!(found.len() == 2 && found.iter().all(|m| m.begins), "{found:?}");
+            plugins[found[0].index].id.clone()
+        };
+        assert_eq!(first(&[named.clone(), keyed.clone()]), "k");
+        assert_eq!(first(&[keyed.clone(), named]), "k");
+        let other = plugin("o", &["notepads"]);
+        assert_eq!(first(&[other.clone(), keyed.clone()]), "o");
+        assert_eq!(first(&[keyed, other]), "k");
     }
 
     /// Fix round 1, item 2: at most three plug-in rows, and the session always keeps a line.
@@ -3527,7 +3611,7 @@ mod panel_tests {
         assert_eq!(rows_shown(0, 8), 0);
         let many: Vec<Plugin> = (0..6).map(|i| plugin(&format!("p{i}"), &[&format!("kw{i}")])).collect();
         let h = scripted_among(many, Box::new(|_, _| Ok(Vec::new())));
-        assert_eq!(h.p.lines("kw", rows_shown(6, 8)).len(), MAX_ROWS);
+        assert_eq!(h.p.lines("kw", rows_shown(6, 8), None).len(), MAX_ROWS);
     }
 
     /// Fix round 1, item 4: the program putting a text in the box (Esc clearing it) forgets a row selected for the
@@ -3536,9 +3620,9 @@ mod panel_tests {
     fn a_text_set_by_the_program_forgets_the_rows_selection() {
         let mut p = Plugins::new(Box::new(mock::MockRuntime::new()), quiet());
         p.text_changed("mock");
-        assert_eq!(p.selected(), Some(0));
+        assert_eq!(p.selected(false), Some(0));
         p.text_changed("");
-        assert_eq!(p.selected(), None);
+        assert_eq!(p.selected(false), None);
     }
 
     /// Fix round 1, item 7: two events queued behind each other, the first of which changed the tree: the second is
@@ -5146,14 +5230,14 @@ mod panel_tests {
         assert!(rescanned(&mut p).rows_changed);
         assert_eq!(p.matches("ech").len(), 1);
         let row_names = |p: &Plugins, text: &str| {
-            p.lines(text, MAX_ROWS)
+            p.lines(text, MAX_ROWS, None)
                 .into_iter()
                 .filter_map(|l| if let SceneLine::Row { name, .. } = l { Some(name.text) } else { None })
                 .collect::<Vec<_>>()
         };
         assert_eq!(row_names(&p, "echo"), ["echo 插件"], "its row in the input window");
         p.text_changed("echo");
-        assert_eq!(p.selected(), Some(0), "its exact keyword selects it");
+        assert_eq!(p.selected(false), Some(0), "its exact keyword selects it");
 
         std::fs::write(data.join("plugins").join(DISABLED_FILE), "echo
 ").unwrap();
@@ -5161,7 +5245,7 @@ mod panel_tests {
         let out = rescanned(&mut p);
         assert!(out.rows_changed && !out.closed);
         assert_eq!(row_names(&p, "echo"), Vec::<String>::new(), "switched off");
-        assert_eq!(p.selected(), None);
+        assert_eq!(p.selected(false), None);
         assert_eq!(row_names(&p, "first"), ["first 插件"]);
 
         std::fs::remove_file(data.join("plugins").join(DISABLED_FILE)).unwrap();
@@ -5264,7 +5348,7 @@ mod panel_tests {
 
     /// The names on the input window's plug-in rows for `text`.
     fn row_names(p: &Plugins, text: &str) -> Vec<String> {
-        p.lines(text, MAX_ROWS).into_iter().filter_map(|l| if let SceneLine::Row { name, .. } = l { Some(name.text) } else { None }).collect()
+        p.lines(text, MAX_ROWS, None).into_iter().filter_map(|l| if let SceneLine::Row { name, .. } = l { Some(name.text) } else { None }).collect()
     }
 
     /// The plug-ins as the app reads them (the list of the ones switched off kept between reads).
