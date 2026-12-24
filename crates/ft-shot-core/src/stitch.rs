@@ -52,6 +52,11 @@ struct Shift {
     sure: bool,
     /// How many strips show something else now that did not go along.
     another: usize,
+    /// Whether what stays above and below is higher than what went.
+    low: bool,
+    /// Whether that can be a page all the same: it goes to an edge of the frame,
+    /// or is a quarter of it. Else it is more likely something that plays.
+    page: bool,
 }
 
 impl Shift {
@@ -97,6 +102,8 @@ impl Spread {
 /// What the distances of one kind come to.
 enum Best {
     None,
+    /// One that is lower than its bars, and can be the page.
+    Low,
     /// More than one can be the page.
     Doubt,
     /// Up by this much, or down if it is less than zero.
@@ -478,6 +485,8 @@ impl<'a> Pair<'a> {
             }
             (Best::One(up, shift), _) => (up, shift),
             (Best::None, Best::One(up, shift)) if shift.sure => (up, shift),
+            // A hint too many does less harm than one that is missing.
+            (Best::Low, _) | (_, Best::Low) => return Ok(Match::Lost),
             _ => {
                 return Ok(if self.mostly_fixed()? {
                     Match::Still
@@ -518,9 +527,13 @@ impl<'a> Pair<'a> {
             let pair = if up > 0 { self } else { &back };
             found[i] = pair.verify(up.unsigned_abs())?.map(|shift| (up, shift));
         }
-        let mut found = found.into_iter().flatten();
+        let low = found
+            .iter()
+            .flatten()
+            .any(|(_, s)| s.low && s.page && s.sure);
+        let mut found = found.into_iter().flatten().filter(|(_, s)| !s.low);
         let Some(mut best) = found.next() else {
-            return Ok(Best::None);
+            return Ok(if low { Best::Low } else { Best::None });
         };
         let mut rest: [Option<Shift>; MOST] = Default::default();
         for (rest, next) in rest.iter_mut().zip(found) {
@@ -672,6 +685,8 @@ impl<'a> Pair<'a> {
             cells: 0,
             sure: false,
             another: 0,
+            low: false,
+            page: false,
         };
         let Some((first, last)) = self.extent(&shift) else {
             return Ok(None);
@@ -718,12 +733,12 @@ impl<'a> Pair<'a> {
         let side = |s: usize| !shift.moving[s] && (stays[s].rows >= PROOF || page(&stays[s]));
         let stay =
             |y: usize, s: usize| self.fixed(y, s) || self.shaded(y, up, s) || self.gone(y, up, s);
-        let bars = (0..height)
-            .filter(|y| !(first..=last + up).contains(y))
-            .filter(|&y| (0..STRIPS).any(|s| !side(s) && stay(y, s)));
-        if bars.count() > last + up + 1 - first {
-            return Ok(None);
-        }
+        let bar = |&y: &usize| (0..STRIPS).any(|s| !side(s) && stay(y, s));
+        let above = (0..first).filter(bar).count();
+        let below = (last + up + 1..height).filter(bar).count();
+        let high = last + up + 1 - first;
+        shift.low = above + below > high;
+        shift.page = above.min(below) < PROOF || high * 4 >= height;
         let part = first..=last + up;
         let right: usize = (0..STRIPS)
             .filter(|&s| shift.moving[s])
@@ -1042,6 +1057,20 @@ impl<'a> Pair<'a> {
             From::New => From::Page,
             known => known,
         };
+        // Of the rows that only the new frame has: what is over them was over a
+        // row that it shows further up. That is enough for a hint, but the next
+        // frame tells better which cells it is.
+        let foot: [usize; STRIPS] = std::array::from_fn(|s| {
+            let rows = (0..height).rev().take_while(|&y| stays(y, s));
+            rows.count()
+        });
+        let hidden = |y: usize, s: usize| {
+            let shown = (up..up + shared).contains(&y) && {
+                let blank = self.old[y][s].flat && self.new[y - up][s].flat;
+                either.contains(&(y - up)) && self.covers(y - up, y, up, s) && !blank
+            };
+            clear[s] && (plates[y][s] || shown)
+        };
         let mut now = Vec::new();
         now.try_reserve_exact(height)
             .map_err(|_| Error::OutOfMemory)?;
@@ -1091,9 +1120,10 @@ impl<'a> Pair<'a> {
         // A few rows are the edge of a scroll bar or the like. What is at the
         // bottom of the last frame belongs there, as at the top of the first.
         let open = (0..STRIPS).any(|s| {
-            let foot = (0..height).rev().take_while(|&y| stays(y, s)).count();
-            let rows = now[..height - foot].iter();
-            rows.filter(|from| from[s] == From::Bar).count() >= PROOF
+            let rows = 0..height - foot[s];
+            rows.filter(|&y| now[y][s] == From::Bar || y >= shared && hidden(y, s))
+                .count()
+                >= PROOF
         });
         Ok(Some(Join {
             seam,
@@ -1181,7 +1211,9 @@ impl Stitcher {
     }
 
     /// Whether something that does not scroll is over a part of the page that no
-    /// frame has shown so far. More of it may come up with the next ones.
+    /// frame has shown so far. More of it may come up with the next ones. Or
+    /// whether something beside the page went its own way, so that a part of it
+    /// can be missing.
     pub fn covered(&self) -> bool {
         self.gone || self.open
     }
@@ -1230,7 +1262,7 @@ impl Stitcher {
         }
         self.out.extend_from_slice(&bgra[shared * row..]);
         self.from = join.from;
-        self.gone |= join.gone;
+        self.gone |= join.gone || shift.another > 0;
         self.open = join.open;
         self.last = new;
         Ok(Step::Added(shift.rows))

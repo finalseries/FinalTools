@@ -684,7 +684,8 @@ fn a_part_that_never_came_up_is_known() {
             (30, true),
             (60, false),
             (90, false),
-            (210, false),
+            // From here on it is over rows that only the last frame has.
+            (210, true),
             (240, true),
             (400, true),
             (420, true),
@@ -726,12 +727,56 @@ fn what_is_the_same_in_all_its_rows_is_known_too() {
     }
 }
 
+/// It is over nothing that the old frame had, only over what came with the new
+/// one. Rows of the same colour are no different.
+#[test]
+fn what_floats_over_the_new_rows_only_is_known_too() {
+    for blank in [false, true] {
+        let view = |top: usize| {
+            drawn(240, |_, y| match y {
+                180..210 => (!blank).then_some(5_000 + y),
+                _ => Some(y + top),
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert!(!stitcher.covered());
+        assert_eq!(stitcher.feed(&view(80)), Ok(Step::Added(80)));
+        assert!(stitcher.covered(), "{blank}");
+        // What was under it comes up, and nothing new goes there.
+        assert_eq!(stitcher.feed(&view(110)), Ok(Step::Added(30)));
+        assert!(!stitcher.covered(), "{blank}");
+        let whole = drawn(290, |_, y| Some(y));
+        assert!(finish(stitcher).2[..290 * W * 4] == whole, "{blank}");
+    }
+}
+
+/// The page is taken, and what is beside it has a gap.
+#[test]
+fn what_goes_its_own_way_beside_the_page_is_known() {
+    for (strips, by) in [(5, 2), (2, 2), (5, 1)] {
+        let view = |top: usize| {
+            drawn(240, |strip, y| {
+                Some(if strip < strips {
+                    5_000 + y + by * top
+                } else {
+                    y + top
+                })
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert_eq!(stitcher.feed(&view(30)), Ok(Step::Added(30)));
+        assert_eq!(stitcher.covered(), by > 1, "{strips}, {by}");
+    }
+}
+
 /// Bars that are higher than the page between them.
 #[test]
 fn a_low_page_under_a_high_bar_is_not_taken_for_still() {
-    let view = |top: usize| drawn(240, |_, y| Some(if y < 130 { 5_000 + y } else { y + top }));
-    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
-    assert_eq!(stitcher.feed(&view(30)), Ok(Step::Lost));
+    for (bar, by) in [(130, 30), (180, 30), (180, 20), (190, 10)] {
+        let view = |top: usize| drawn(240, |_, y| Some(if y < bar { 5_000 + y } else { y + top }));
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert_eq!(stitcher.feed(&view(by)), Ok(Step::Lost), "{bar}, {by}");
+    }
 }
 
 /// Seven strips show another page, and five went a short way.

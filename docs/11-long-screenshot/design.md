@@ -26,7 +26,7 @@ The button is off while there are marks, for they would stay in place over a pag
 | 1200 × 5400 | The size so far |
 | 请继续向下滚动 | The view is above the end of the picture. Nothing is added twice |
 | 接不上，请往回滚一点 | For 0.4 seconds no frame has fitted the picture. Scrolling back to the last part goes on from there. Pressing 完成 within that time shows this first, and pressing it again finishes without the last view. The same goes for the next line |
-| 有内容被挡住，可再按完成 | After 完成: something that does not scroll was over a part of the page in every view. Going on in short steps can bring it up. Pressing 完成 again takes the picture as it is |
+| 内容可能不全，可再按完成 | After 完成: something that does not scroll was over a part of the page in every view, or a wide part beside the page showed something else and did not go along. Going on in short steps can bring up what was covered. At the end of a page with a floating button this is common. Pressing 完成 again takes the picture as it is |
 | 已到长度上限，请完成 | 512 MiB of pixels, the longest side a pin can have, or no more memory. The picture so far is kept, even if the bar can not be drawn again |
 
 ## 2. What it does not do
@@ -71,7 +71,8 @@ is dropped.
 - **A part that moves by itself,** such as a list that rolls on a page that stays, is no scroll. Over a third of the strips
   that tell anything have to move. Strips that show something else tell against it too, and as many of them as move are
   enough to drop the frame, unless that is lower than a quarter of the part, such as a small video. Bars above and below the
-  part that moves are left out of that, but they can not take up more rows than it does.
+  part that moves are left out of that, but they can not take up more rows than it does. If they do, and the part is a
+  quarter of the frame or goes to an edge of it, the frame is dropped with a hint.
 - **Rows that do not fit and are under nothing** may not be more than a sixth of the overlap, without those near its ends,
   where a page can shine through a bar.
 - **A distance of one row** counts only if no larger one holds and more strips moved than stayed. Browsers move columns that
@@ -85,8 +86,9 @@ is dropped.
 - What something floats over for as long as it is in the region stays covered. Shorter steps help. The hint for it needs
   strips that show nothing else beside the thing.
 - **A side column that does not scroll is repeated in pieces.** Select just the part that scrolls.
+- **A column that scrolls at its own pace** beside a wider page has gaps. The page is right, and 完成 gives a hint first.
 - If bars that stay in place take up more of the region than the page, a scroll is not taken. If the page is less than a
-  quarter of the region, it can pass for no scroll, without a hint. Select less of the bars.
+  quarter of the region and has bars above and below, it can pass for no scroll, without a hint. Select less of the bars.
 - **A large part of the page that is there twice** can fit a view that is further down, above all after a scroll by a whole
   view or more. If all that the two views share looks right, nothing tells the difference.
 - Rows that are all alike, such as an empty table or a large blank area, have nothing to tell the distance by.

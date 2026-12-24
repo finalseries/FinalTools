@@ -17,7 +17,8 @@ pub enum Status {
     Size(usize, usize),
     Behind,
     Lost,
-    /// Something was over a part of the page in every frame so far.
+    /// Something was over a part of the page in every frame so far, or went its
+    /// own way beside it.
     Covered,
     Full,
 }
@@ -30,7 +31,7 @@ impl Status {
             Self::Size(width, height) => return format!("{width} × {height}"),
             Self::Behind => "请继续向下滚动",
             Self::Lost => "接不上，请往回滚一点",
-            Self::Covered => "有内容被挡住，可再按完成",
+            Self::Covered => "内容可能不全，可再按完成",
             Self::Full => "已到长度上限，请完成",
         }
         .to_owned()
