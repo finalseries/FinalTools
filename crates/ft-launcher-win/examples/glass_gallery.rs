@@ -2,8 +2,13 @@
 //! contents, no hotkey, no tray, no data folder, no clipboard. A picture taken of the rectangle printed shows nothing
 //! else of the desktop.
 //!
-//! `cargo run -p ft-launcher-win --example glass_gallery -- <input|panel|form|menu|page|history|centre|manage>
+//! `cargo run -p ft-launcher-win --example glass_gallery -- <input|panel|form|menu|page|history|centre|manage|store|shown>
 //! <light|dark> [solid|contrast] [<seconds>]`. It takes no focus and ends by itself after the seconds given (20 at first).
+//! `store` is the program's own pages of the plug-ins over a made-up store, to be clicked, 已安装 first; `small` gives them
+//! the smallest window, `pictures=<folder>` their pictures (`<id>.png`, `<id>-1.png`) and texts (`<id>.json`), and `shop`, `open=<plug-in>`,
+//! `choose=<plug-in>`, `press=<row>`, `shot=<n>`, `search=<text>`, `done=`, `failed=` or `busy=<plug-in>` how they start.
+//! `shown <light|dark> tree=<file>` is a plug-in's panel out of a file, over a quiet backdrop: for the pictures in the
+//! store. The file has `chip`, `typed`, `tree` as the plug-in sent it, and `pictures`: what the tree calls each, and its file.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -18,9 +23,9 @@ use ft_ui::gpui::{
 use ft_ui::listing::Extent;
 use ft_ui::picture::Picture;
 use ft_ui::plugin_panel::{Notice, PanelScene};
-use ft_ui::{centre, history_window as history, input_window as input, theme};
+use ft_ui::{centre, history_window as history, input_window as input, plugin_panel, theme};
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -29,7 +34,7 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    FindWindowW, GetClientRect, GetWindowRect, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
 };
 
 /// The backdrop's title, by which its native window is found: this process's own, whatever else runs the example.
@@ -38,15 +43,34 @@ fn backdrop_title() -> String {
 }
 /// Its place and size in logical units.
 const PLACE: (f32, f32) = (60.0, 40.0);
-const SIZE: (f32, f32) = (1000.0, 720.0);
+const SIZE: (f32, f32) = (1040.0, 720.0);
+/// The part of it that a store's picture of a panel is: the first of these with room for the panel, or the last.
+const SHOWN: [(f32, f32); 2] = [(720.0, 450.0), (880.0, 550.0)];
+/// What is left free above and below the panel there.
+const FREE: f32 = 28.0;
 /// Its outermost strip, left out of the rectangle printed: the system keeps an unseen frame and round corners there.
 const EDGE: f32 = 16.0;
 
 /// Strong colours, edges and small text: what a see-through window is hardest to read over.
-struct Backdrop;
+struct Backdrop {
+    /// Nothing but soft colours, dark ones or light ones.
+    quiet: Option<bool>,
+}
 
 impl Render for Backdrop {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if let Some(dark) = self.quiet {
+            let (a, b) = if dark {
+                (0x1E2433, 0x3A3350)
+            } else {
+                (0xCFE0F5, 0xF3E3DA)
+            };
+            return div().size_full().bg(linear_gradient(
+                135.0,
+                linear_color_stop(rgb(a), 0.0),
+                linear_color_stop(rgb(b), 1.0),
+            ));
+        }
         let disc = |x: f32, y: f32, side: f32, a: u32, b: u32| {
             div()
                 .absolute()
@@ -132,13 +156,39 @@ fn marked(text: &str, marks: &[u32]) -> input::Marked {
 
 struct Input {
     panel: Option<PanelScene>,
+    chip: String,
+}
+
+/// A panel out of a file, with the name on its chip, and what is typed over it.
+fn told(file: &str) -> (Input, String) {
+    let read = |path: &std::path::Path| std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let file = std::path::Path::new(file);
+    let mut told: serde_json::Value = serde_json::from_slice(&read(file)).expect("a panel");
+    let text = |of: &serde_json::Value| of.as_str().expect("a text").to_string();
+    let picture = |told: &serde_json::Value| {
+        let bytes = read(&file.with_file_name(text(&told[1])));
+        let shown = Picture::from_sent(&bytes).expect("a picture");
+        (serde_json::from_value(told[0].clone()).expect("which it is"), shown)
+    };
+    let pictures = told["pictures"].as_array().expect("pictures").iter().map(picture).collect();
+    let tree = serde_json::from_value(told["tree"].take()).expect("a tree");
+    let panel = PanelScene {
+        tree: Rc::new(tree),
+        pictures,
+        notice: None,
+    };
+    let input = Input {
+        panel: Some(panel),
+        chip: text(&told["chip"]),
+    };
+    (input, text(&told["typed"]))
 }
 
 impl input::InputHost for Input {
     fn scene(&self, _: i32, _: i32, _: f32) -> input::Scene {
         if self.panel.is_some() {
             return input::Scene {
-                chip: Some("图片工具".into()),
+                chip: Some(self.chip.clone()),
                 chip_close: true,
                 panel: self.panel.clone(),
                 ..Default::default()
@@ -212,8 +262,9 @@ impl input::InputHost for Input {
         false
     }
 
-    fn logo(&self, _: u32) -> Option<Picture> {
-        icon(0x5B5BD6)
+    fn logo(&self, side_px: u32) -> Option<Picture> {
+        let (pixels, side) = ft_launcher_win::logo::for_side(side_px);
+        Picture::from_premultiplied_bgra(side, side, pixels)
     }
 }
 
@@ -571,11 +622,14 @@ struct Centre(Shade, bool);
 impl centre::CentreHost for Centre {
     fn scene(&self) -> Rc<centre::Scene> {
         use centre::{Button, Item, Opt, NavGroup, NavPage, Row, Tone};
+        use ft_launcher_win::centre::PageId;
         let page = |key: u32, glyph: char, label: &str| NavPage {
             key,
             glyph,
             label: label.into(),
             note: String::new(),
+            count: 0,
+            leads: false,
             selected: key == 1,
         };
         let group = |name: &str, pages: Vec<NavPage>| NavGroup {
@@ -619,11 +673,13 @@ impl centre::CentreHost for Centre {
                 id: 4,
                 label: "开机启动".into(),
                 on: true,
+                enabled: true,
             },
             Item::Switch {
                 id: 5,
                 label: "显示托盘图标".into(),
                 on: false,
+                enabled: true,
             },
             Item::Hotkey {
                 id: 6,
@@ -677,8 +733,8 @@ impl centre::CentreHost for Centre {
                     group(
                         "插件",
                         vec![
-                            page(4, '\u{E719}', "商店"),
-                            page(5, '\u{EA86}', "已安装"),
+                            page(PageId::PluginsInstalled.key(), '\u{EA86}', "已安装"),
+                            page(PageId::PluginStore.key(), '\u{E719}', "商店"),
                         ],
                     ),
                 ]
@@ -715,19 +771,39 @@ impl centre::CentreHost for Centre {
             page: 1,
             title: if self.1 { "指令" } else { "外观" }.into(),
             items,
-            focus: None,
+            ..Default::default()
         })
     }
 
     fn event(&self, _: centre::Event) {}
 
-    fn logo(&self, _: u32) -> Option<Picture> {
-        icon(0x5B5BD6)
+    fn logo(&self, side_px: u32) -> Option<Picture> {
+        let (pixels, side) = ft_launcher_win::logo::for_side(side_px);
+        Picture::from_premultiplied_bgra(side, side, pixels)
     }
 }
 
 /// Puts the backdrop on top and the window `hwnd`, this many logical units large, in its middle.
+/// How much larger a window is than what is drawn in it, in logical units.
+fn frame(hwnd: isize) -> (f32, f32) {
+    let hwnd = HWND(hwnd as *mut _);
+    let (mut all, mut drawn) = (RECT::default(), RECT::default());
+    // SAFETY: plain queries of this example's own window.
+    let scale = unsafe {
+        let _ = GetWindowRect(hwnd, &mut all);
+        let _ = GetClientRect(hwnd, &mut drawn);
+        GetDpiForWindow(hwnd).max(96) as f32 / 96.0
+    };
+    let more = |all: i32, drawn: i32| (all - drawn) as f32 / scale;
+    (more(all.right - all.left, drawn.right), more(all.bottom - all.top, drawn.bottom))
+}
+
 fn show(hwnd: isize, wide: f32, high: f32, palette: &Palette) {
+    show_in(hwnd, wide, high, (SIZE.0 - 2.0 * EDGE, SIZE.1 - 2.0 * EDGE), palette);
+}
+
+/// In the middle of the backdrop, of which the part of size `seen` around it is told.
+fn show_in(hwnd: isize, wide: f32, high: f32, seen: (f32, f32), palette: &Palette) {
     let hwnd = HWND(hwnd as *mut _);
     // SAFETY: placing and showing this example's own windows, from local values.
     unsafe {
@@ -738,10 +814,10 @@ fn show(hwnd: isize, wide: f32, high: f32, palette: &Palette) {
         let to = |v: f32| (v * scale).round() as i32;
         println!(
             "{} {} {} {}",
-            to(PLACE.0 + EDGE),
-            to(PLACE.1 + EDGE),
-            to(SIZE.0 - 2.0 * EDGE),
-            to(SIZE.1 - 2.0 * EDGE)
+            to(PLACE.0 + (SIZE.0 - seen.0) / 2.0),
+            to(PLACE.1 + (SIZE.1 - seen.1) / 2.0),
+            to(seen.0),
+            to(seen.1)
         );
         let _ = SetWindowPos(
             backdrop,
@@ -782,8 +858,346 @@ fn show(hwnd: isize, wide: f32, high: f32, palette: &Palette) {
     }
 }
 
+/// The pages of the plug-ins as the program draws them, over a store made up here: an install takes a moment, and the
+/// last one fails.
+mod store {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+
+    use centre::Event;
+    use ft_launcher_win::centre::plugins::{
+        self, ids, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsHooks, PluginsNow, Way,
+    };
+    use ft_launcher_win::centre::PageId;
+    use ft_plugin_store::index::{self, EntryFile, File, PackageFile};
+    use ft_plugin_store::{text, RELEASES};
+
+    thread_local! {
+        static NOW: RefCell<Option<PluginsNow>> = const { RefCell::new(None) };
+        /// The pages shown, the last on top, each with its visit.
+        static TRAIL: RefCell<Vec<(PageId, u32)>> = const { RefCell::new(Vec::new()) };
+        static VISITS: Cell<u32> = const { Cell::new(0) };
+        pub static WINDOW: RefCell<Option<centre::CentreHandle>> = const { RefCell::new(None) };
+    }
+
+    struct Made {
+        id: &'static str,
+        name: &'static str,
+        version: &'static str,
+        kb: u64,
+        keywords: &'static [&'static str],
+        page: &'static str,
+    }
+
+    const MADE: [Made; 5] = [
+        Made { id: "display", name: "显示器亮度", version: "0.1.3", kb: 542, keywords: &["显示器", "亮度", "display", "brightness", "ld"], page: r#"{"summary":"调亮度、刷新率和 HDR，一键关闭屏幕","features":["多个显示器一起调亮度，或只调一个","切换刷新率和 HDR","查看型号、尺寸和接口","一键关闭所有屏幕"],"changes":["新的图标","修正亮度滑块偶尔跳回原处"],"released":"2026-12-24","needs":"没有","network":"不联网","running":"不在后台运行","cost":"免费","note":""}"# },
+        Made { id: "imagegen", name: "AI 生图", version: "0.3.1", kb: 865, keywords: &["生图", "imagegen", "画图", "banana"], page: r#"{"summary":"打一句话画一张图，存进「下载」","features":["用 ChatGPT 订阅、OpenAI 密钥或 Gemini 密钥","拖入参考图","拿生成的图继续改"],"changes":["新的图标"],"released":"2026-12-24","needs":"ChatGPT 订阅，或 OpenAI、Gemini 密钥","network":"提示词和参考图发给你选的那一家","running":"不在后台运行","cost":"用订阅算进订阅用量；用密钥按那一家的价格计费","note":""}"# },
+        Made { id: "roon", name: "Roon 播放器", version: "0.4.2", kb: 635, keywords: &["roon", "音乐"], page: r#"{"summary":"看正在播放的歌，切歌、调音量","features":["看正在播放的歌曲和封面","搜索并播放专辑和歌曲","切换和分组播放区域","全局快捷键：不打开面板就暂停和切歌"],"changes":["新的图标","封面加载更快"],"released":"2026-12-24","needs":"局域网里的 Roon Server","network":"只连局域网里的 Roon Server","running":"在后台运行，快捷键才随时可用","cost":"免费","note":"不是 Roon Labs 的产品"}"# },
+        Made { id: "tinyimg", name: "TinyImg", version: "0.3.2", kb: 1060, keywords: &["tinyimg", "压缩图片", "图片压缩"], page: r#"{"summary":"把 PNG、JPG、WebP 图片压小","features":["拖入图片就压缩，存在原图旁边","可以替换原图，原图移到回收站","限制大小和最长边","对比压缩前后"],"changes":["新的图标"],"released":"2026-12-24","needs":"没有","network":"默认不联网；填了密钥才用 Tinify","running":"不在后台运行","cost":"免费","note":""}"# },
+        Made { id: "volume", name: "音量", version: "0.2.1", kb: 502, keywords: &["音量", "volume", "yl"], page: r#"{"summary":"分别调每个应用和设备的音量","features":["每个应用单独调","切换播放设备","一键静音"],"changes":["新的图标"],"released":"2026-12-24","needs":"没有","network":"不联网","running":"不在后台运行","cost":"免费","note":""}"# },
+    ];
+
+    fn installed(made: &Made, version: &str) -> InstalledNow {
+        InstalledNow {
+            id: made.id.into(),
+            name: made.name.into(),
+            version: ft_plugin_core::version::Version::parse(version).expect("a version"),
+            author: "FinalTools".into(),
+            description: String::new(),
+            keywords: made.keywords.iter().map(|k| (*k).to_string()).collect(),
+            custom_keywords: false,
+            enabled: Some(true),
+            panel: true,
+            background: made.id == "roon",
+            stays: made.id == "roon",
+            running: made.id == "roon",
+            memory: (made.id == "roon").then_some(9 << 20),
+            hand_made: false,
+            place: String::new(),
+            may_run: true,
+            update: None,
+        }
+    }
+
+    fn with<R>(f: impl FnOnce(&mut PluginsNow) -> R) -> R {
+        NOW.with(|n| f(n.borrow_mut().as_mut().expect("the store")))
+    }
+
+    fn begun(id: &str) {
+        let name = MADE.iter().find(|m| m.id == id).expect("a plug-in").name;
+        with(|n| {
+            (n.busy, n.busy_plugin, n.outcome) =
+                (Some(text::downloading(name)), Some(id.into()), None);
+        });
+    }
+
+    fn came(id: &str, ok: bool) {
+        let made = MADE.iter().find(|m| m.id == id).expect("a plug-in");
+        let new = installed(made, made.version);
+        with(|n| {
+            (n.busy, n.busy_plugin) = (None, None);
+            let said = if ok {
+                text::installed(made.name, &new.version)
+            } else {
+                text::DOWNLOAD_FAILED.into()
+            };
+            n.outcome = Some(LastStep {
+                plugin: Some(id.into()),
+                ok,
+                text: said,
+            });
+            if ok {
+                n.installed.retain(|p| p.id != id);
+                n.installed.push(new);
+            }
+        });
+    }
+
+    fn act(a: PluginsAct) -> PluginsNow {
+        if let PluginsAct::Install { id, .. } = a {
+            begun(&id);
+        }
+        with(|n| n.clone())
+    }
+
+    /// The pages over the made-up store. Its pictures are the files `<id>.png` and `<id>-<n>.png` of folder `pictures`.
+    pub fn start(pictures: Option<&str>) {
+        let read = |name: &str| std::fs::read(std::path::Path::new(pictures?).join(format!("{name}.png"))).ok();
+        let mut have = HashMap::new();
+        let mut icons = HashMap::new();
+        let mut image = |bytes: &[u8], picture: Picture| {
+            let sha256 = format!("{:064x}", have.len() + 1);
+            let json = serde_json::json!({ "url": format!("{RELEASES}/download/store-index/{sha256}.png"), "size": bytes.len(), "sha256": sha256 });
+            have.insert(sha256, picture);
+            json
+        };
+        let plugins = MADE
+            .iter()
+            .map(|made| {
+                let told = pictures.and_then(|from| std::fs::read_to_string(std::path::Path::new(from).join(format!("{}.json", made.id))).ok());
+                let told = told.unwrap_or_else(|| made.page.into());
+                let mut page: serde_json::Value = serde_json::from_str(&told).expect("the page");
+                let titles = page["shots"].take();
+                if let Some((bytes, icon)) = read(made.id).and_then(|b| Some((b.clone(), Picture::from_sent(&b)?))) {
+                    page["icon"] = image(&bytes, icon.clone());
+                    icons.insert(made.id.to_string(), icon);
+                }
+                let shots = (1..=8).map_while(|n| {
+                    let bytes = read(&format!("{}-{n}", made.id))?;
+                    let mut shot = image(&bytes, Picture::from_shot(&bytes)?);
+                    shot["title"] = titles[n - 1]["title"].as_str().map_or(format!("画面 {n}"), Into::into).into();
+                    Some(shot)
+                });
+                page["shots"] = shots.collect::<Vec<_>>().into();
+                EntryFile {
+                    id: made.id.into(),
+                    name: made.name.into(),
+                    version: made.version.into(),
+                    author: "FinalTools".into(),
+                    description: String::new(),
+                    api: ft_plugin_core::API,
+                    keywords: made.keywords.iter().map(|k| (*k).to_string()).collect(),
+                    permissions: Default::default(),
+                    panel: true,
+                    background: made.id == "roon",
+                    icon: None,
+                    page,
+                    package: PackageFile {
+                        url: format!("{RELEASES}/download/t/{}.zip", made.id),
+                        size: made.kb << 10,
+                        sha256: "ab".repeat(32),
+                    },
+                }
+            })
+            .collect();
+        let list = index::encode(&File {
+            v: 1,
+            generated: 0,
+            plugins,
+        });
+        let entries = index::decode(&list, RELEASES).expect("the list").plugins;
+        let update = |id: &str, version: &str| {
+            let made = MADE.iter().find(|m| m.id == id).expect("a plug-in");
+            let entry = entries.iter().find(|e| e.id == id && made.version != version);
+            InstalledNow { update: entry.cloned(), ..installed(made, version) }
+        };
+        let installed = vec![update("roon", "0.4.0"), update("tinyimg", "0.3.1"), update("volume", "0.2.0")];
+        NOW.with(|n| {
+            *n.borrow_mut() = Some(PluginsNow {
+                shot: ft_shot_core::watch::Status::Enabled,
+                store_allowed: true,
+                offline: None,
+                index: IndexNow::Ready {
+                    entries,
+                    age_secs: 0,
+                    refresh_failed: None,
+                },
+                installed,
+                broken: Vec::new(),
+                wanted: Vec::new(),
+                busy: None,
+                busy_plugin: None,
+                alerts: Vec::new(),
+                outcome: None,
+                icons,
+                pictures: have,
+            });
+        });
+        plugins::install(PluginsHooks {
+            current: || Some(with(|n| n.clone())),
+            act,
+            leave: || {},
+        });
+        enter(PageId::PluginsInstalled);
+    }
+
+    fn page() -> PageId {
+        TRAIL.with(|t| t.borrow().last().expect("a page").0)
+    }
+
+    fn enter(id: PageId) {
+        assert!(plugins::create(id, false));
+        VISITS.with(|v| v.set(v.get() + 1));
+        TRAIL.with(|t| t.borrow_mut().push((id, VISITS.with(|v| v.get()))));
+    }
+
+    fn back() {
+        let on = TRAIL.with(|t| {
+            let mut t = t.borrow_mut();
+            if t.len() > 1 {
+                t.pop();
+            }
+            t.last().expect("a page").0
+        });
+        assert!(plugins::create(on, true));
+    }
+
+    fn leads_to(way: Way) {
+        match way {
+            Way::Store(search) => {
+                enter(PageId::PluginStore);
+                plugins::search(&search);
+            }
+            Way::Page(id) => {
+                plugins::turn_to(&id);
+                enter(PageId::PluginPage);
+            }
+            Way::Manage(id) => {
+                enter(PageId::PluginsInstalled);
+                plugins::choose_installed(&id);
+            }
+            Way::Open(id) => println!("the input window would open {id}"),
+        }
+    }
+
+    /// The page as `args` have it, once it was drawn.
+    pub fn show(args: &[String]) {
+        for arg in args {
+            let Some((what, row)) = arg.split_once('=') else {
+                match arg.as_str() {
+                    "shop" => leads_to(Way::Store(String::new())),
+                    "back" => back(),
+                    _ => {}
+                }
+                continue;
+            };
+            let made = || &MADE[row.parse::<usize>().expect("a row")];
+            match what {
+                "open" => leads_to(Way::Page(made().id.into())),
+                "choose" => leads_to(Way::Manage(made().id.into())),
+                "press" => said(&Event::Press(ids::STORE_LIST, row.parse().expect("a row"))),
+                "click" => said(&Event::Click(row.parse().expect("a button"))),
+                "shot" => said(&Event::Choose(ids::SHOTS, row.parse().expect("a screenshot"))),
+                "search" => said(&Event::Search(row.into())),
+                "busy" => begun(made().id),
+                "done" => came(made().id, true),
+                "failed" => came(made().id, false),
+                "pictures" => {}
+                _ => panic!("{arg}"),
+            }
+        }
+        drawn_again();
+    }
+
+    fn drawn_again() {
+        plugins::refresh();
+        if let Some(window) = WINDOW.with(|w| w.borrow().clone()) {
+            window.refresh();
+        }
+    }
+
+    fn said(event: &Event) {
+        if let Some(way) = plugins::leads(event) {
+            return leads_to(way);
+        }
+        if plugins::event(event) {
+            return;
+        }
+        match event {
+            Event::Leave => back(),
+            Event::Page(key) if *key == PageId::PluginStore.key() => leads_to(Way::Store(String::new())),
+            _ => {}
+        }
+    }
+
+    pub struct Host(pub super::Centre);
+
+    impl centre::CentreHost for Host {
+        fn scene(&self) -> Rc<centre::Scene> {
+            let mut scene = (*centre::CentreHost::scene(&self.0)).clone();
+            let page = page();
+            for p in scene.nav.iter_mut().flat_map(|g| &mut g.pages) {
+                p.selected = p.key == PageId::PluginsInstalled.key();
+                p.count = if p.selected { with(|n| n.updates()) } else { 0 };
+                p.leads = p.key == PageId::PluginStore.key();
+            }
+            let from_store = TRAIL.with(|t| t.borrow().iter().rev().nth(1).is_some_and(|(p, _)| *p == PageId::PluginStore));
+            match page {
+                PageId::PluginStore => (scene.chip, scene.search) = (text::STORE_TITLE.into(), text::SEARCH.into()),
+                PageId::PluginPage => {
+                    scene.search.clear();
+                    if from_store {
+                        scene.chip = text::STORE_TITLE.into();
+                    }
+                }
+                _ => {}
+            }
+            let drawn = plugins::drawn();
+            scene.title.clear();
+            scene.back = page == PageId::PluginPage;
+            scene.wide = page.is_store();
+            if page == PageId::PluginStore {
+                scene.typed.0 = plugins::query();
+            }
+            (scene.items, scene.aside, scene.foot, scene.sheet) = (drawn.items, drawn.aside, drawn.foot, drawn.sheet);
+            scene.page = TRAIL.with(|t| t.borrow().last().expect("a page").1);
+            scene.typed.1 = scene.page;
+            Rc::new(scene)
+        }
+
+        fn event(&self, event: Event) {
+            said(&event);
+            drawn_again();
+        }
+
+        fn logo(&self, side: u32) -> Option<Picture> {
+            centre::CentreHost::logo(&self.0, side)
+        }
+    }
+
+    /// The install under way, if any, comes to its end.
+    pub fn go_on() {
+        let Some(id) = with(|n| n.busy_plugin.clone()) else {
+            return;
+        };
+        came(&id, id != "imagegen");
+        drawn_again();
+    }
+}
+
 /// Opens the backdrop, then does `next`.
-fn backdrop(cx: &mut App, next: impl FnOnce(&mut App) + 'static) {
+fn backdrop(cx: &mut App, quiet: Option<bool>, next: impl FnOnce(&mut App) + 'static) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(PLACE.0), px(PLACE.1)),
@@ -795,9 +1209,9 @@ fn backdrop(cx: &mut App, next: impl FnOnce(&mut App) + 'static) {
         kind: WindowKind::PopUp,
         ..Default::default()
     };
-    let opening = cx.open_window(options, |window, cx| {
+    let opening = cx.open_window(options, move |window, cx| {
         window.set_window_title(&backdrop_title());
-        cx.new(|_| Backdrop)
+        cx.new(|_| Backdrop { quiet })
     });
     cx.spawn(async move |cx| {
         opening.await.expect("the backdrop");
@@ -841,7 +1255,25 @@ fn main() {
     let with_menu = surface == "menu";
     let ran = ft_ui::run(move |cx| {
         theme::set(cx, palette);
-        backdrop(cx, move |cx| match surface.as_str() {
+        let quiet = (surface == "shown").then_some(dark);
+        backdrop(cx, quiet, move |cx| match surface.as_str() {
+            "shown" => {
+                let file = args.iter().find_map(|a| a.strip_prefix("tree="));
+                let (input, typed) = told(file.expect("tree=<file>"));
+                let wanted = input.panel.as_ref().map_or(0.0, plugin_panel::wanted_height);
+                let high = input::INPUT_HEIGHT + wanted.ceil();
+                let room = |seen: &(f32, f32)| seen.1 - 2.0 * FREE;
+                let seen = *SHOWN.iter().find(|s| high <= room(s)).unwrap_or(&SHOWN[1]);
+                let high = high.min(room(&seen));
+                input::open(cx, Rc::new(input), move |h| {
+                    let h = h.expect("the window");
+                    h.set_rounded(true);
+                    h.set_text(&typed);
+                    // The program takes the system's unseen frame off its window; here the window is larger by it.
+                    let frame = frame(h.hwnd());
+                    show_in(h.hwnd(), 640.0 + frame.0, high + frame.1, seen, &palette);
+                });
+            }
             "history" => history::open(cx, Rc::new(History), move |h| {
                 let h = h.expect("the window");
                 h.set_rounded(true);
@@ -857,13 +1289,53 @@ fn main() {
                 move |h| {
                     let h = h.expect("the window");
                     h.set_rounded(true);
-                    show(h.hwnd(), 940.0, 660.0, &palette);
+                    show(h.hwnd(), centre::DEFAULT_SIZE.0, centre::DEFAULT_SIZE.1, &palette);
                 },
             ),
+            "store" => {
+                store::start(args.iter().find_map(|a| a.strip_prefix("pictures=")));
+                let small = args.iter().any(|a| a == "small");
+                let busy = args.iter().any(|a| a.starts_with("busy="));
+                centre::open(
+                    cx,
+                    Rc::new(store::Host(Centre(
+                        if dark { Shade::Dark } else { Shade::Light },
+                        true,
+                    ))),
+                    "FinalTools",
+                    move |h| {
+                        let h = h.expect("the window");
+                        h.set_rounded(true);
+                        let size = if small {
+                            centre::MIN_SIZE
+                        } else {
+                            centre::DEFAULT_SIZE
+                        };
+                        show(h.hwnd(), size.0, size.1, &palette);
+                        store::WINDOW.with(|w| *w.borrow_mut() = Some(h));
+                    },
+                );
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(700))
+                        .await;
+                    cx.update(|_| store::show(&args[1..]));
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(1_800))
+                            .await;
+                        if !busy {
+                            cx.update(|_| store::go_on());
+                        }
+                    }
+                })
+                .detach();
+            }
             "panel" => input::open(
                 cx,
                 Rc::new(Input {
                     panel: Some(panel()),
+                    chip: "图片工具".into(),
                 }),
                 move |h| {
                     let h = h.expect("the window");
@@ -875,6 +1347,7 @@ fn main() {
                 cx,
                 Rc::new(Input {
                     panel: Some(parts(surface == "page")),
+                    chip: "图片工具".into(),
                 }),
                 move |h| {
                     let h = h.expect("the window");
@@ -882,7 +1355,7 @@ fn main() {
                     show(h.hwnd(), 640.0, 500.0, &palette);
                 },
             ),
-            _ => input::open(cx, Rc::new(Input { panel: None }), move |h| {
+            _ => input::open(cx, Rc::new(Input { panel: None, chip: String::new() }), move |h| {
                 let h = h.expect("the window");
                 h.set_rounded(true);
                 h.set_text("记");

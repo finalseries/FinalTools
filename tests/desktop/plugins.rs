@@ -83,6 +83,7 @@ fn signed_index_of(pair: &KeyPair, releases: &str, m: &Manifest, path: &str, pac
         panel: m.panel,
         background: m.background,
         icon: None,
+        page: Default::default(),
         package: PackageFile { url: format!("{releases}{}", &path["/releases".len()..]), size: package.len() as u64, sha256: hex::encode(&crypto::sha256(package).unwrap()) },
     };
     let text = index::encode(&File { v: index::FORMAT, generated: 1, plugins: vec![entry] });
@@ -232,10 +233,10 @@ fn read_record(setup: &Setup) -> Option<record::Record> {
 }
 
 /// The store through the pages: nothing fetched at start; 商店 opened fetches the index and its signature once and
-/// lists the shell plug-in; its row shows where it comes from and what a plug-in can do; 安装 fetches the package and puts
-/// it under `plugins/shell/`; 已安装 lists it, 停用 and 启用 put it on and take it off `plugins/disabled.txt`; 检查插件更新 finds 0.2.0,
+/// lists the shell plug-in; its row leads to its page, whose 安装 asks first and says what a plug-in can do; 安装 there fetches the package
+/// and puts it under `plugins/shell/`; 已安装 lists it, 停用 and 启用 put it on and take it off `plugins/disabled.txt`; 检查插件更新 finds 0.2.0,
 /// which starts to run all the time: that, the source and what a plug-in can do are shown, 更新 asks again
-/// and fetches nothing until 确认更新; a 检查插件更新 that fails keeps the list under 刷新失败; 移除… asks, 移除 removes
+/// and fetches nothing until 更新 there; a 检查插件更新 that fails keeps the list under 刷新失败; 移除… asks, 移除 removes
 /// the folder and the entry; a folder that does not load (found by the rescan after the removal) stands apart with
 /// the reason, no version and nothing to enable, says the list has nothing to reinstall it from, and 移除 removes it;
 /// 允许连接插件商店 off on 常规 makes 刷新 dead and no request goes out; after a restart with `plugins/disabled.txt`
@@ -261,15 +262,19 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     let s = wait_store(&l, &setup, "the index fetched", |s| s.index == "ready:1" && s.job == "idle");
     assert_eq!(s.plugins.len(), 0);
     assert_eq!(server.paths(), vec![INDEX_PATH.to_string(), SIG_PATH.to_string()]);
-    let m = query(&l, &setup, "the list and the status", |m| m.values().any(|v| v.starts_with("插件列表已更新")));
+    let m = query(&l, &setup, "the list and the status", |m| m.values().any(|v| v.starts_with("1 个 · ")));
     assert!(says(&m, text::SOURCE), "{m:?}");
-    // The row chosen: the details, and what a plug-in can do.
+    // The row chosen: the plug-in's page. 安装 on it asks first, and says what a plug-in can do.
     choose(&l, ids::STORE_LIST, 0);
-    let m = query(&l, &setup, "the details", |m| says(m, text::TRUST));
-    assert!(headed(&m, "空壳插件") && says(&m, "版本 0.1.0") && says(&m, "作者：FinalTools"), "{m:?}");
+    query(&l, &setup, "its page", |m| headed(m, "空壳插件") && says(m, "FinalTools · 0.1.0"));
+    capture(&l, "store-page");
+    click(&l, ids::GET);
+    let m = query(&l, &setup, "what asks first", |m| says(m, text::TRUST));
+    assert!(headed(&m, &text::ask(text::INSTALL, "空壳插件")), "{m:?}");
+    assert_eq!(server.paths().len(), 2, "nothing more fetched yet");
     assert!(!says(&m, text::BACKGROUND), "{m:?}");
-    capture(&l, "store-details");
-    // 安装: the package fetched, verified and installed.
+    capture(&l, "store-ask");
+    // 安装 there: the package fetched, verified and installed.
     click(&l, ids::INSTALL);
     let s = wait_store(&l, &setup, "installed", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[1] == "0.1.0" && p[2] == "on"));
     assert_eq!(s.line, text::installed("空壳插件", &ft_launcher_win::app::plugin_core::version::Version { major: 0, minor: 1, patch: 0 }));
@@ -278,12 +283,14 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     assert!(folder.join(manifest::FILE).is_file() && folder.join("shell.exe").is_file() && folder.join("LICENSE").is_file(), "the files under plugins/shell");
     assert!(!install::folder(&setup.data).join(install::STAGING).join("shell-").exists());
     assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.plugins.contains_key("shell"))), "plugins.json has the plug-in");
-    query(&l, &setup, "the row marked installed", |m| m.values().any(|v| v == text::INSTALLED_MARK) || says(m, text::installed("空壳插件", &ft_launcher_win::app::plugin_core::version::Version { major: 0, minor: 1, patch: 0 })));
+    let came = format!("{}{}", s.line, text::try_it("shell"));
+    query(&l, &setup, "the page says it is installed, and how to open it", |m| says(m, &came));
+    capture(&l, "store-installed");
 
     // 已安装: the row; 停用 then 启用; the keywords.
     show_page(&l, &setup, text::INSTALLED);
     choose(&l, ids::INSTALLED_LIST, 0);
-    let m = query(&l, &setup, "the installed details", |m| says(m, "版本 0.1.0"));
+    let m = query(&l, &setup, "the installed details", |m| says(m, "0.1.0 · FinalTools"));
     assert!(headed(&m, "空壳插件"), "{m:?}");
     click(&l, ids::ENABLE);
     wait_store(&l, &setup, "disabled", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "off"));
@@ -303,16 +310,16 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     wait_store(&l, &setup, "the newer index taken", |s| s.index == "ready:1" && s.job == "idle");
     choose(&l, ids::INSTALLED_LIST, 0);
     let m = query(&l, &setup, "what the update does", |m| says(m, text::BACKGROUND));
-    assert!(says(&m, "已安装 0.1.0，可更新到 0.2.0") && says(&m, text::SOURCE) && says(&m, text::TRUST), "{m:?}");
+    assert!(says(&m, "0.1.0 → 0.2.0 · FinalTools") && says(&m, text::SOURCE) && says(&m, text::TRUST), "{m:?}");
     capture(&l, "installed-update-details");
-    // 更新 asks first, and nothing is fetched until 确认更新.
+    // 更新 asks first, since the new version starts to run all the time, and nothing is fetched until 更新 there.
     let v020 = ft_launcher_win::app::plugin_core::version::Version { major: 0, minor: 2, patch: 0 };
     click(&l, ids::UPDATE);
-    query(&l, &setup, "the update's confirm", |m| says(m, text::confirm_update("空壳插件", &v020)));
+    query(&l, &setup, "the update's confirm", |m| says(m, text::starts_to_stay("空壳插件", &v020)));
     capture(&l, "update-confirm");
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert_eq!(server.paths().len(), 5, "nothing fetched before the confirm: {:?}", server.paths());
-    click(&l, ids::CONFIRM_UPDATE);
+    click(&l, ids::INSTALL);
     let s = wait_store(&l, &setup, "updated", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[1] == "0.2.0" && p[2] == "on"));
     assert_eq!(s.line, text::updated("空壳插件", &v020));
     query(&l, &setup, "the updated line shown", |m| says(m, text::updated("空壳插件", &v020)));
@@ -332,7 +339,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     query(&l, &setup, "刷新失败 shown on the page shown again", |m| says(m, text::refresh_failed(&text::http(404))));
     capture(&l, "refresh-failed");
     choose(&l, ids::INSTALLED_LIST, 0);
-    query(&l, &setup, "the row chosen again", |m| says(m, "版本 0.2.0"));
+    query(&l, &setup, "the row chosen again", |m| says(m, "0.2.0 · FinalTools"));
     assert_eq!(server.paths().len(), 7, "the index asked for once, the signature not: {:?}", server.paths());
 
     // 移除… asks; 移除 removes the folder and the entry.
@@ -355,7 +362,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     choose(&l, ids::INSTALLED_LIST, 0);
     let m = query(&l, &setup, "the broken details", |m| says(m, text::NOT_IN_STORE));
     assert!(headed(&m, "broken") && m.values().any(|v| v.starts_with("无法加载：")), "{m:?}");
-    assert!(!m.values().any(|v| v.starts_with("版本 ")), "no version: {m:?}");
+    assert!(!m.values().any(|v| v.ends_with(" · FinalTools")), "no version: {m:?}");
     capture(&l, "broken");
     click(&l, ids::REMOVE);
     query(&l, &setup, "the broken one's confirm", |m| says(m, text::confirm_remove("broken")));
@@ -511,7 +518,9 @@ fn p02_the_input_window_follows_the_store_without_a_restart() {
     open_page(&l, &setup, text::STORE);
     wait_store(&l, &setup, "the index fetched", |s| s.index == "ready:1" && s.job == "idle");
     choose(&l, ids::STORE_LIST, 0);
-    query(&l, &setup, "the details", |m| says(m, text::TRUST));
+    query(&l, &setup, "its page", |m| headed(m, "空壳插件"));
+    click(&l, ids::GET);
+    query(&l, &setup, "what asks first", |m| says(m, text::TRUST));
     click(&l, ids::INSTALL);
     wait_store(&l, &setup, "installed", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "on"));
     capture(&l, "shell-installed");

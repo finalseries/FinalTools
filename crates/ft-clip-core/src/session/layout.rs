@@ -1,7 +1,7 @@
 //! Where the history window appears and how it is laid out (REQ-257, REQ-259 to REQ-263, WIN-201 to WIN-203):
 //! pure geometry in physical pixels over the monitors the platform reports.
 //!
-//! The window is 760 × 480 logical units (plan 1.6): an input row with the four filter chips, 9 rows of 44, a
+//! The window is 760 × 472 logical units (plan 1.6): an input row with the four filter chips, 9 rows of 44, a
 //! status line, and the preview pane to the right of the list. Placement is 01's (`ft_common::placement`) with
 //! this size, so every rule of WIN-01 to WIN-09 applies unchanged (WIN-201). On a work area narrower than the
 //! window the preview pane is dropped and the list takes the width; on a shorter one the list shows fewer rows
@@ -12,7 +12,7 @@ use ft_common::summon::SummonPosition;
 
 /// W, the history window's logical width.
 pub const WIDTH_DIP: u32 = 760;
-pub const INPUT_ROW_DIP: u32 = 56;
+pub const INPUT_ROW_DIP: u32 = 48;
 pub const STATUS_DIP: u32 = 28;
 pub const ROW_DIP: u32 = 44;
 pub const MAX_ROWS: u32 = 9;
@@ -27,7 +27,7 @@ pub const THUMB_MAX_PX: u32 = 256;
 /// The margin inside the preview pane.
 pub const PREVIEW_PAD_DIP: u32 = 8;
 
-/// The history window's size: the input row and the status line are its fixed part, then up to 9 rows; 480
+/// The history window's size: the input row and the status line are its fixed part, then up to 9 rows; 472
 /// logical units in all.
 pub const SURFACE: SurfaceSpec =
     SurfaceSpec { width_dip: WIDTH_DIP, input_height_dip: INPUT_ROW_DIP + STATUS_DIP, line_height_dip: ROW_DIP, max_lines: MAX_ROWS };

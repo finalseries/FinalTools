@@ -188,7 +188,8 @@ pub fn items(now: Option<&HotkeysNow>, view: Option<&View>, plugins: Option<&Plu
             };
             out.push(kit::buttons([kit::button_if(ID_PLUGIN + i as Id, label, can)]));
         }
-        let why = if !now.store_allowed { ft_plugin_store::text::STORE_OFF } else { now.offline.as_deref().unwrap_or(&now.line) };
+        let line = now.line();
+        let why = if !now.store_allowed { ft_plugin_store::text::STORE_OFF } else { now.offline.as_deref().unwrap_or(&line) };
         out.push(kit::note(why));
         out.push(kit::buttons([kit::button(ID_STORE, text::STORE)]));
     }

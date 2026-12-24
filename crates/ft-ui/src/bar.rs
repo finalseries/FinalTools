@@ -18,7 +18,7 @@ pub const LOGO: f32 = 28.0;
 pub(crate) const GAP: f32 = 8.0;
 /// The box: its height and font.
 const FIELD_HEIGHT: f32 = 32.0;
-pub(crate) const FIELD_FONT: f32 = 20.0;
+pub(crate) const FIELD_FONT: f32 = 18.0;
 /// The chip: its widest box, the space inside it left and right of its label, and its label's font.
 pub(crate) const CHIP_MAX: f32 = 160.0;
 const CHIP_PAD: f32 = 8.0;
@@ -127,6 +127,38 @@ pub(crate) fn hint(t: &Theme, key: &'static str, does: &str) -> Div {
         .overflow_hidden()
         .child(div().flex_none().text_color(t.text).child(key))
         .child(div().min_w_0().overflow_hidden().text_ellipsis().child(SharedString::from(does.to_string())))
+}
+
+/// The capsule that leads back to where it says: all of it takes the click.
+pub(crate) fn back_chip(t: &Theme, label: &str, clicked: impl Fn() + 'static) -> Stateful<Div> {
+    let accent = t.selected_background;
+    let hover = t.raised_hover;
+    div()
+        .id("ft-chip-back")
+        .debug_selector(|| "ft-chip-back".into())
+        .tab_index(0)
+        .flex_none()
+        .mr(px(GAP))
+        .occlude()
+        .cursor_pointer()
+        .h(px(FIELD_HEIGHT - 8.0))
+        .max_w(px(CHIP_MAX))
+        .px(px(CHIP_PAD))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .rounded_full()
+        .raised(t)
+        .focus_visible(move |s| s.border_color(accent))
+        .hover(|s| crate::glass::lit(s, t, hover))
+        .text_size(px(CHIP_FONT))
+        .text_color(t.text)
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .on_click(move |_, _, _| clicked())
+        // ChevronLeft.
+        .child(div().flex_none().font_family(GLYPH_FONT).text_size(px(8.0)).child("\u{E76B}"))
+        .child(div().min_w_0().overflow_hidden().child(SharedString::from(label.to_string())))
 }
 
 /// The box, in the room the rest of the row leaves.

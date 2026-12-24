@@ -300,6 +300,9 @@ pub fn event(event: &Event) {
         choose_default();
         return;
     }
+    if super::plugins::shot_event(event) {
+        return pull();
+    }
     let Some(view) = current().filter(|v| v.enabled) else { return };
     let mut next = view.values;
     if matches!(event, Event::Click(_) | Event::Choose(..) | Event::Focus(_)) {
@@ -384,10 +387,11 @@ pub fn items(out: &mut Vec<Item>) {
     let Some(view) = current() else { return };
     let s = &view.values;
     let enabled = view.enabled;
+    super::plugins::shot_items(out);
     #[cfg(feature = "shot-test-actions")]
     out.push(kit::warn("验收版本：含测试动作"));
     if !enabled {
-        out.push(kit::note("插件已停用"));
+        out.push(kit::note("启用后才能更改下面的设置。"));
     }
     let Standing { registered, chosen } = view.standing;
     out.push(kit::note(if chosen { default_text::YES } else { default_text::NO }));
@@ -557,7 +561,7 @@ mod tests {
                     event(&Event::Escape(CONTROL + 11));
                     assert!(commit());
                 } else {
-                    assert!(out.contains(&kit::note("插件已停用")));
+                    assert!(out.contains(&kit::note("启用后才能更改下面的设置。")));
                     for id in reset {
                         event(&Event::Click(id));
                     }

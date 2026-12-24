@@ -49,6 +49,7 @@ pub fn found(entry: &Entry, query: &str) -> bool {
         || entry.keywords.iter().any(|k| hit(k))
         || simplify(&entry.author).to_lowercase().contains(&needle)
         || simplify(&entry.description).to_lowercase().contains(&needle)
+        || entry.page.as_ref().is_some_and(|p| std::iter::once(&p.summary).chain(&p.features).any(|l| simplify(l).to_lowercase().contains(&needle)))
     {
         return true;
     }

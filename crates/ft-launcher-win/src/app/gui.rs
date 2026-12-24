@@ -579,13 +579,26 @@ pub(super) fn withdraw_plugin(id: &str) -> bool {
 /// Opens the plug-in of row `row` for the typed text: the box then holds what followed the keyword, for the plug-in. One
 /// without a panel has the foreground for a window of its own instead, as an entry that is started has.
 fn open_plugin_row(row: usize) {
-    open_plugin(|p, text| p.open_row(row, text));
+    open_typed(|p, text| p.open_row(row, text));
 }
 
 /// Opens a plug-in with the typed text as `open` does, which returns what the plug-in was given.
-fn open_plugin(open: impl FnOnce(&mut plugins::Plugins, &str) -> Option<String>) {
+fn open_typed(open: impl FnOnce(&mut plugins::Plugins, &str) -> Option<String>) {
     let text = with(|a| a.session.text().to_string()).unwrap_or_default();
-    if let Some(rest) = with(|a| open(&mut a.plugins, &text)).flatten() {
+    let rest = with(|a| open(&mut a.plugins, &text)).flatten();
+    plugin_opened(rest);
+}
+
+/// 打开 in the management centre, which has given its place to the input window.
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn open_plugin(id: &str) {
+    let rest = with(|a| a.plugins.open_named(id)).unwrap_or(false).then(String::new);
+    plugin_opened(rest);
+}
+
+/// The box then holds `rest`, unless none was opened.
+fn plugin_opened(rest: Option<String>) {
+    if let Some(rest) = rest {
         if !with(|a| a.plugins.is_open()).unwrap_or(true) {
             return dispatch(Event::ToolOpened { hand_back: false });
         }
@@ -652,7 +665,7 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
     // Ctrl+Enter is Enter where it asks no plug-in: in a panel, on a blank box, or when none has a question mark as keyword.
     if key == ui::Key::Ask && with(|a| a.ask_offered().is_some()).unwrap_or(false) {
         if !held {
-            open_plugin(plugins::Plugins::ask);
+            open_typed(plugins::Plugins::ask);
         }
         return true;
     }
