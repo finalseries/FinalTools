@@ -16,6 +16,7 @@ use ft_prefs_core::bulk::{Answer, Flow, Found, Live, Lost, Row as Confirm, Said,
 use ft_prefs_core::commands::{self, filter_title, text, AliasRow, Category, CommandId, Op, Row, FILTERS};
 
 use super::kit::{self, Event, FieldText, Id, Item};
+use super::row_icons;
 use crate::util::log;
 
 pub const ID_QUERY: Id = 301;
@@ -573,7 +574,7 @@ pub fn items(out: &mut Vec<Item>) {
         out.push(st.query.wide(ID_QUERY, text::QUERY, ""));
         let filters: Vec<&str> = FILTERS.iter().map(|f| filter_title(*f)).collect();
         out.push(kit::choice(ID_FILTER, "", &filters, FILTERS.iter().position(|f| *f == st.filter)));
-        let rows: Vec<kit::Row> = st.shown.iter().map(|&i| kit::Row { first: st.rows[i].line1(), second: st.rows[i].line2(), mark: String::new() }).collect();
+        let rows: Vec<kit::Row> = st.shown.iter().map(|&i| kit::Row { first: st.rows[i].line1(), second: st.rows[i].line2(), icon: Some(row_icons::of_command(&st.rows[i].id)), ..kit::Row::default() }).collect();
         let selected = st.selected.as_ref().and_then(|id| st.shown.iter().position(|&i| st.rows[i].id == *id));
         out.push(Item::List { id: ID_LIST, rows, selected, visible: 7, two_lines: true, empty: String::new(), sortable: false });
         let row = selected.map(|n| &st.rows[st.shown[n]]);
@@ -599,7 +600,7 @@ pub fn items(out: &mut Vec<Item>) {
         }
         out.push(Item::Gap);
         out.push(kit::heading(text::ALIASES_TITLE));
-        let aliases: Vec<kit::Row> = st.aliases.iter().map(|a| kit::Row::plain(a.line())).collect();
+        let aliases: Vec<kit::Row> = st.aliases.iter().map(|a| kit::Row { icon: Some(row_icons::of(&a.key)), ..kit::Row::plain(a.line()) }).collect();
         let alias = st.alias_selected.as_ref().and_then(|(k, a)| st.aliases.iter().position(|r| r.key == *k && r.alias == *a));
         out.push(kit::list(ID_ALIAS_LIST, aliases, alias, 5, ""));
         out.push(st.alias.item(ID_ALIAS_FIELD, ""));

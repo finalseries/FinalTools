@@ -26,6 +26,7 @@ pub mod page;
 pub mod plugins;
 pub mod screenshot;
 pub mod quiet;
+pub mod row_icons;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -83,6 +84,8 @@ const RUNNING_EVERY_MS: u32 = 2000;
 
 /// The account's threads found something.
 const WM_CENTRE_ACCOUNT: u32 = WM_APP + 32;
+/// An icon of a list row was loaded.
+const WM_CENTRE_ICON: u32 = WM_APP + 33;
 
 /// How the window is reached.
 pub enum Entry {
@@ -273,6 +276,10 @@ impl CentreHost for Host {
         let (pixels, side) = crate::logo::for_side(side_px);
         Picture::from_premultiplied_bgra(side, side, pixels)
     }
+
+    fn icon(&self, name: &str, side_px: u32) -> Option<Picture> {
+        row_icons::picture(name, side_px)
+    }
 }
 
 /// Queues `told` for the window's own message.
@@ -341,6 +348,11 @@ fn shows(id: PageId) -> bool {
 fn dirty() {
     SCENE.with(|s| *s.borrow_mut() = None);
     sync_input_method();
+    redraw();
+}
+
+/// Draws the scene as it is again.
+fn redraw() {
     if is_open() {
         if let Some(h) = CENTRE.with(|c| c.borrow().clone()) {
             h.refresh();
@@ -410,6 +422,12 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_CENTRE_CHECKED => {
             commands::rechecked();
             dirty();
+            Some(LRESULT(0))
+        }
+        WM_CENTRE_ICON => {
+            if row_icons::arrived() {
+                redraw();
+            }
             Some(LRESULT(0))
         }
         WM_CENTRE_ACCOUNT => {
@@ -1485,6 +1503,10 @@ fn hide_now() {
     SHOWN.with(|s| *s.borrow_mut() = None);
     // The 指令 page lets go of its rows, names and pending work before any later refresh could reach it.
     commands::dispose();
+    row_icons::forget();
+    if let Some(h) = CENTRE.with(|c| c.borrow().clone()) {
+        h.drop_icons();
+    }
     more::forget();
     plugins::leave();
     guide_watch(false);
@@ -1603,8 +1625,14 @@ pub fn install_commands(hooks: CommandsHooks) {
     commands::install(hooks);
 }
 
+/// Installs what the shell is asked for to get an entry's icon. Called once, before the message loop.
+pub fn install_row_icons(source: row_icons::Source) {
+    row_icons::install(source);
+}
+
 /// The app's command data changed (04's REQ-424): the 指令 page shows it, if it is shown.
 pub fn commands_changed() {
+    row_icons::retry();
     commands::changed();
     if shows(PageId::Commands) {
         dirty();

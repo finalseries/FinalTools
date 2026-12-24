@@ -7,12 +7,13 @@
 //! ([`parts`]). Each frame asks the host for the [`Scene`]; what the person does goes back as an [`Event`]. The host
 //! places, shows and hides the native window; the window is made hidden once and kept for the life of the program.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, point, prelude::*, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, BoxShadow, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
-    FontWeight, Focusable, Hsla, KeyDownEvent, MouseButton, Pixels, Point, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions,
+    canvas, div, img, point, prelude::*, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, BoxShadow, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
+    FontWeight, Focusable, Hsla, ImageSource, KeyDownEvent, MouseButton, Pixels, Point, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 
@@ -53,6 +54,9 @@ const NOTE_LINE: f32 = 18.0;
 const CONTROL: f32 = 28.0;
 const ROW: f32 = 28.0;
 const ROW_TWO: f32 = 42.0;
+/// The icon before a row's text, in a list of one line a row and of two.
+const ICON: f32 = 18.0;
+const ICON_TWO: f32 = 26.0;
 const FIELD_WIDTH: f32 = 220.0;
 /// Inside a card: the space beside its rows, above and below each, and the height of a button on a row's line.
 const CARD_PAD: f32 = 14.0;
@@ -101,13 +105,23 @@ impl Opt {
     }
 }
 
-/// One row of a [`Item::List`]: its text, a second line under it (two-line lists), and a mark after the text that
-/// is never cut.
+/// What stands before a row's text in an [`Item::List`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowIcon {
+    /// The picture the host has under this name ([`CentreHost::icon`]); a plain tile while it has none.
+    Picture(String),
+    /// A glyph of the system's icon font.
+    Glyph(char),
+}
+
+/// One row of a [`Item::List`]: its text, a second line under it (two-line lists), a mark after the text that is
+/// never cut, and an icon before it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Row {
     pub first: String,
     pub second: String,
     pub mark: String,
+    pub icon: Option<RowIcon>,
 }
 
 impl Row {
@@ -350,6 +364,12 @@ pub trait CentreHost {
     fn event(&self, event: Event);
     /// The brand logo for a box `side_px` physical pixels wide.
     fn logo(&self, side_px: u32) -> Option<Picture>;
+    /// The picture of a list row's [`RowIcon::Picture`], for a box `side_px` physical pixels wide. Asked for the rows
+    /// being drawn only, on every draw, so a host may start to load it here and draw the window again once it is
+    /// there. The same limits as [`CentreHost::event`]'s.
+    fn icon(&self, _name: &str, _side_px: u32) -> Option<Picture> {
+        None
+    }
     /// Where the window is on its way to or from the input window's place; `None` when it is not on it.
     fn travel(&self) -> Option<Travel> {
         None
@@ -504,6 +524,8 @@ pub struct Centre {
     /// The button to bring into sight in the frame being made.
     reveal: Option<Id>,
     logo: Option<(u32, Picture)>,
+    /// The pictures drawn before list rows, which are in GPUI's atlas until they are dropped from it.
+    icons: Rc<RefCell<Vec<Picture>>>,
     /// The box in the top row.
     search: Entity<TextField>,
     _search_heard: [Subscription; 3],
@@ -551,6 +573,11 @@ impl CentreHandle {
             this.search.update(cx, |f, cx| f.set_text("", cx));
             window.focus(&this.search.focus_handle(cx), cx);
         });
+    }
+
+    /// The window is hidden: the pictures of its list rows leave GPUI's atlas.
+    pub fn drop_icons(&self) {
+        self.soon(|this, window, _| this.drop_icons(window));
     }
 
     /// Whether the system rounds the native window's corners: the edge drawn follows them.
@@ -840,6 +867,7 @@ impl Centre {
             nav_shown: (None, Vec::new()),
             reveal: None,
             logo: None,
+            icons: Rc::default(),
             search,
             _search_heard: [typed, got, lost],
             rounded: false,
@@ -945,6 +973,43 @@ impl Centre {
                 }
             }
         }
+    }
+
+    fn drop_icons(&mut self, window: &mut Window) {
+        for icon in self.icons.take() {
+            let _ = window.drop_image(icon.0);
+        }
+    }
+
+    /// What stands before a list row's text, in a box `side` units wide. A picture drawn is put on record in `drawn`.
+    fn row_icon(icon: &RowIcon, side: f32, colour: Hsla, t: &Theme, host: &Rc<dyn CentreHost>, drawn: &RefCell<Vec<Picture>>, scale: f32) -> AnyElement {
+        let side_px = (side * scale).round().max(1.0) as u32;
+        let glyph = match icon {
+            RowIcon::Picture(name) => {
+                let Some(picture) = host.icon(name, side_px) else {
+                    return div().flex_none().size(px(side)).rounded(px(side * 0.25)).bg(t.blank).into_any_element();
+                };
+                let picture = picture.drawn_at(side_px);
+                let mut drawn = drawn.borrow_mut();
+                if !drawn.contains(&picture) {
+                    drawn.push(picture.clone());
+                }
+                return img(ImageSource::Render(picture.0)).flex_none().size(px(side)).into_any_element();
+            }
+            RowIcon::Glyph(glyph) => *glyph,
+        };
+        div()
+            .flex_none()
+            .size(px(side))
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family(GLYPH_FONT)
+            .text_size(px((side * 0.65).round()))
+            .line_height(px(side))
+            .text_color(colour)
+            .child(SharedString::from(glyph.to_string()))
+            .into_any_element()
     }
 
     fn logo_for(&mut self, scale: f32) -> Option<Picture> {
@@ -1474,7 +1539,7 @@ impl Centre {
                     }
                 }
                 let handle = handle.clone();
-                let (for_rows, for_keys) = (scene.clone(), host.clone());
+                let (for_rows, for_keys, for_icons) = (scene.clone(), host.clone(), host.clone());
                 let look = *look;
                 // The drag of this list, if one is on: the row it took. The slot it would land in is read as the rows
                 // are laid out, when the list's place in this frame is known (the page may have scrolled with the
@@ -1483,6 +1548,8 @@ impl Centre {
                 let view = cx.entity();
                 let for_drop = view.clone();
                 let for_slot = handle.clone();
+                let drawn = self.icons.clone();
+                let icon_side = if two_lines { ICON_TWO } else { ICON };
                 let list = uniform_list(("ft-list-rows", id as usize), count, move |range, window, _| {
                     let Some(Item::List { rows, .. }) = for_rows.items.get(at) else { return Vec::new() };
                     let dragging = taken_row.map(|from| (from, slot_in(&for_slot, count, window.mouse_position())));
@@ -1535,6 +1602,10 @@ impl Centre {
                                     })
                                     .when(lands_above, |d| d.child(marker(true)))
                                     .when(lands_below, |d| d.child(marker(false)))
+                                    .children(row.icon.as_ref().map(|icon| {
+                                        let made = Self::row_icon(icon, icon_side, second, &look.t, &for_icons, &drawn, window.scale_factor());
+                                        div().flex_none().debug_selector(move || format!("ft-list-icon-{id}-{r}")).child(made)
+                                    }))
                                     .child(
                                         div()
                                             .flex_1()
@@ -2559,6 +2630,57 @@ mod tests {
         host.page.set(Some(1));
         redraw(&view, &mut cx);
         assert_eq!(view.read_with(&cx, |this, _| this.aside_shown), None);
+    }
+
+    /// A host with one long list whose rows have icons; it has the picture of the first row only.
+    struct Iconed {
+        first: Picture,
+        asked: RefCell<Vec<(String, u32)>>,
+    }
+
+    impl CentreHost for Iconed {
+        fn scene(&self) -> Rc<Scene> {
+            let icon = |i: usize| if i == 1 { RowIcon::Glyph('\u{E72E}') } else { RowIcon::Picture(format!("k{i}")) };
+            let rows = (0..100).map(|i| Row { icon: Some(icon(i)), ..Row::plain(format!("行{i}")) }).collect();
+            let items = vec![Item::List { id: LIST, rows, selected: None, visible: 5, two_lines: true, empty: String::new(), sortable: false }];
+            Rc::new(Scene { items, ..Scene::default() })
+        }
+
+        fn event(&self, _: Event) {}
+
+        fn logo(&self, _: u32) -> Option<Picture> {
+            None
+        }
+
+        fn icon(&self, name: &str, side_px: u32) -> Option<Picture> {
+            self.asked.borrow_mut().push((name.to_string(), side_px));
+            (name == "k0").then(|| self.first.clone())
+        }
+    }
+
+    /// A row's icon takes the same box as a picture, a glyph or a tile without one; pictures are asked for by the rows
+    /// drawn, at the size they are drawn at, and none of them is kept once the window is hidden.
+    #[gpui::test]
+    fn a_list_asks_for_the_icons_of_the_rows_it_draws(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::theme::install(cx);
+            crate::text_field::bind_keys(cx);
+        });
+        let host = Rc::new(Iconed { first: Picture::from_premultiplied_bgra(2, 2, &[255; 16]).unwrap(), asked: RefCell::default() });
+        let for_view = host.clone() as Rc<dyn CentreHost>;
+        let window = cx.add_window(move |window, cx| Centre::new(for_view, window, cx));
+        let view = window.root(cx).expect("the window's view");
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let boxes = ["ft-list-icon-11-0", "ft-list-icon-11-1", "ft-list-icon-11-2"].map(|s| cx.debug_bounds(s).unwrap_or_else(|| panic!("{s} is not drawn")));
+        assert!(boxes.iter().all(|b| b.size == size(px(ICON_TWO), px(ICON_TWO)) && b.left() == boxes[0].left()), "{boxes:?}");
+        let side = cx.update(|window, _| (ICON_TWO * window.scale_factor()).round() as u32);
+        let asked = host.asked.take();
+        assert!(asked.contains(&("k0".to_string(), side)) && asked.contains(&("k4".to_string(), side)), "{asked:?}");
+        assert!(asked.iter().all(|(name, px)| *px == side && name[1..].parse::<u32>().is_ok_and(|i| i < 10)), "rows out of sight ask for nothing: {asked:?}");
+        assert_eq!(view.read_with(&cx, |this, _| this.icons.borrow().clone()), [host.first.clone()], "drawn once, on record once");
+        view.update_in(&mut cx, |this, window, _| this.drop_icons(window));
+        assert!(view.read_with(&cx, |this, _| this.icons.borrow().is_empty()));
     }
 
     /// A host with one sortable list, the only item of its page; it reorders the rows as it is told.
