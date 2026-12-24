@@ -3,7 +3,7 @@
 //! while the person is away and the plug-in is not in use, since that ends the plug-in's process, on the window's
 //! thread. What fails is logged and never shown: nobody asked.
 
-use ft_plugin_store::auto::{Auto, Next};
+use ft_plugin_store::auto::{self, Auto, Next};
 
 use super::*;
 
@@ -42,9 +42,16 @@ fn advance() {
     if !with_live(|l| l.auto.on && l.releases.is_some() && l.key.is_some() && l.job.is_none() && !l.wanted.busy()).unwrap_or(false) {
         return;
     }
-    // What waits is held to the folder as it is now.
+    // What waits is held to the folder as it is now, and let go once it is no update to that any more.
     if with_live(|l| l.auto.ready.is_some()).unwrap_or(false) {
         rescan();
+        with_live(|l| {
+            let entries = l.index.as_ref().map_or(&[][..], |(i, _)| &i.plugins);
+            let wanted = |of: &Entry| l.found.iter().any(|f| auto::update_of(f, &l.record, entries) == Some(of));
+            if l.auto.ready.as_ref().is_some_and(|(of, _)| !wanted(of)) {
+                l.auto.ready = None;
+            }
+        });
     }
     let away = away();
     while let Some(next) = with_live(|l| l.auto.rules.next(now_secs(), &l.record, &l.found, l.index.as_ref().map(|(i, at)| (i.plugins.as_slice(), *at)), &in_use)).flatten() {
@@ -286,9 +293,9 @@ mod tests {
         }
         std::fs::remove_dir_all(&folder).unwrap();
         std::fs::rename(&own, &folder).unwrap();
-        asked();
         tick();
         assert_eq!((version().as_str(), at_work(), asked().len()), ("0.1.0", false, 0));
+        assert!(with_live(|l| l.auto.ready.is_none()).unwrap(), "let go");
         over(&data);
     }
 
@@ -320,6 +327,7 @@ mod tests {
         AWAY.with(|a| a.set(true));
         tick();
         assert_eq!((version().as_str(), at_work()), ("0.1.0", false), "the check failed: it waits its hour");
+        assert!(with_live(|l| l.auto.ready.is_some()).unwrap());
         with_live(|l| (l.releases, l.auto.rules) = (releases, Auto::default()));
         tick();
         wait_and_drain();
