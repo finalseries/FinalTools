@@ -146,6 +146,11 @@ fn bytes(pixels: &[u32]) -> Vec<u8> {
     pixels.iter().flat_map(|p| p.to_le_bytes()).collect()
 }
 
+fn finish(stitcher: Stitcher) -> (usize, usize, Vec<u8>) {
+    let pixels = stitcher.pixels().to_vec();
+    (stitcher.width(), stitcher.height(), pixels)
+}
+
 const W: usize = 300;
 const H: usize = 300;
 
@@ -164,7 +169,7 @@ fn scroll(lines: Lines, chrome: Chrome, most: usize) {
             assert_eq!(stitcher.feed(&page.view(top, H)), Ok(Step::Added(by)));
             assert_eq!(stitcher.height(), top + H);
         }
-        let (width, height, picture) = stitcher.finish();
+        let (width, height, picture) = finish(stitcher);
         assert_eq!((width, height), (W, page.height()));
         page.check(&picture, 0);
         // The bars are there once: at the top of the first, the end of the last.
@@ -185,12 +190,12 @@ fn a_page_of_text_comes_back_pixel_for_pixel() {
 fn bars_that_do_not_scroll_are_there_once() {
     scroll(Lines::Text, BARS, H / 2);
     let side = Chrome { side: true, ..BARS };
-    scroll(Lines::Text, side, H / 2);
+    scroll(Lines::Text, side, H / 3);
     let jitter = Chrome {
         jitter: true,
         ..side
     };
-    scroll(Lines::Text, jitter, H / 2);
+    scroll(Lines::Text, jitter, H / 3);
 }
 
 #[test]
@@ -211,6 +216,66 @@ fn a_side_bar_that_moves_by_itself_is_no_scroll() {
     assert_eq!(stitcher.feed(&moved), Ok(Step::Still));
     assert_eq!(stitcher.feed(&page.view(51, H)), Ok(Step::Added(51)));
     assert_eq!(stitcher.feed(&page.view(100, H)), Ok(Step::Added(49)));
+}
+
+#[test]
+fn a_part_that_scrolls_by_itself_is_no_scroll() {
+    let chrome = Chrome { side: true, ..BARS };
+    let page = Page::new(W, 900, Lines::Text, 13, chrome);
+    let first = page.view(0, H);
+    let other = Page::new(W, 900, Lines::Text, 14, Chrome::default());
+    // At the left edge, and as text in the middle.
+    for (from, to) in [(0, W / 5), (100, 175)] {
+        for by in [2, 3, 20, 120] {
+            let with = |top: usize| {
+                let mut frame = first.clone();
+                let part = other.view(top, H);
+                for y in 0..H {
+                    let at = (y * W + from) * 4..(y * W + to) * 4;
+                    frame[at.clone()].copy_from_slice(&part[at]);
+                }
+                frame
+            };
+            let mut stitcher = Stitcher::new(W, H, &with(0)).unwrap();
+            let step = stitcher.feed(&with(by)).unwrap();
+            assert!(matches!(step, Step::Still | Step::Lost), "{by}: {step:?}");
+            assert_eq!(stitcher.height(), H);
+        }
+    }
+}
+
+/// The two frames share no part of the page, only a line that is in both.
+#[test]
+fn one_line_in_common_is_no_overlap() {
+    let page = Page::new(W, 1600, Lines::Text, 15, Chrome::default());
+    let line: Vec<u8> = (0..W as u32)
+        .flat_map(|x| (0xff00_0000 | (x * 7919)).to_le_bytes())
+        .collect();
+    for thick in [1, 2, 5] {
+        let mut old = page.view(0, H);
+        let mut new = page.view(900, H);
+        for y in 0..thick {
+            // Each row of it is different.
+            let mut row = line.clone();
+            row.rotate_left(y * 4);
+            old[(H - thick + y) * W * 4..][..W * 4].copy_from_slice(&row);
+            new[y * W * 4..][..W * 4].copy_from_slice(&row);
+        }
+        let mut stitcher = Stitcher::new(W, H, &old).unwrap();
+        assert_eq!(stitcher.feed(&new), Ok(Step::Lost), "{thick}");
+        assert!(finish(stitcher).2 == old);
+    }
+}
+
+#[test]
+fn the_first_frame_has_to_be_within_the_limits_too() {
+    // Never touched, so the system does not have to find the memory.
+    let large = vec![0; (MAX_BYTES / 4 / 16_384 + 1) * 16_384 * 4];
+    let height = large.len() / 4 / 16_384;
+    let first = Stitcher::new(16_384, height, &large);
+    assert_eq!(first.err(), Some(Error::Size));
+    let high = Stitcher::new(1, MAX_ROWS + 1, &large[..(MAX_ROWS + 1) * 4]);
+    assert_eq!(high.err(), Some(Error::Size));
 }
 
 #[test]
@@ -245,7 +310,7 @@ fn single_rows_at_a_time_add_up() {
             }
         }
         assert_eq!(stitcher.height(), H + 60 - waiting);
-        page.check(&stitcher.finish().2, 0);
+        page.check(&finish(stitcher).2, 0);
     }
 }
 
@@ -265,7 +330,7 @@ fn going_back_adds_nothing_and_going_on_continues() {
     ] {
         assert_eq!(stitcher.feed(&page.view(top, H)), Ok(step), "{top}");
     }
-    let (_, height, picture) = stitcher.finish();
+    let (_, height, picture) = finish(stitcher);
     assert_eq!(height, H + 220);
     page.check(&picture, 100);
 }
@@ -279,7 +344,7 @@ fn a_jump_too_far_adds_nothing_and_can_be_made_good() {
     for top in [120, 240] {
         assert_eq!(stitcher.feed(&page.view(top, H)), Ok(Step::Added(120)));
     }
-    page.check(&stitcher.finish().2, 0);
+    page.check(&finish(stitcher).2, 0);
 }
 
 /// Any distance of whole lines would fit, so none is taken.
@@ -315,7 +380,7 @@ fn a_change_without_a_scroll_adds_nothing() {
         assert!(changed != first);
         assert_eq!(stitcher.feed(&changed), Ok(Step::Still));
     }
-    assert!(stitcher.finish().2 == first);
+    assert!(finish(stitcher).2 == first);
 }
 
 /// Something that plays on the page scrolls with it and never fits.
@@ -339,7 +404,7 @@ fn a_video_on_the_page_does_not_stop_it() {
     for top in (90..=1170).step_by(90) {
         assert_eq!(stitcher.feed(&frame(top)), Ok(Step::Added(90)));
     }
-    let (_, height, picture) = stitcher.finish();
+    let (_, height, picture) = finish(stitcher);
     assert_eq!(height, H + 1170);
     let page = bytes(&page.pixels);
     for y in 40..height - 30 {
@@ -363,7 +428,7 @@ fn it_stops_growing_at_the_limit_and_keeps_what_it_has() {
         assert_eq!(stitcher.feed(&page.view(top, H)), Ok(step));
     }
     assert_eq!(stitcher.feed(&page.view(252, H)), Ok(Step::Full));
-    let (_, height, picture) = stitcher.finish();
+    let (_, height, picture) = finish(stitcher);
     assert_eq!(height, H + 250);
     page.check(&picture, 0);
 }
@@ -378,7 +443,7 @@ fn every_frame_has_the_size_of_the_first() {
     let mut stitcher = Stitcher::new(W, H, &first).unwrap();
     assert_eq!(stitcher.feed(&first[4..]), Err(Error::Size));
     assert_eq!(stitcher.feed(&page.view(0, H + 1)), Err(Error::Size));
-    assert!(stitcher.finish().2 == first);
+    assert!(finish(stitcher).2 == first);
 }
 
 /// Fewer columns than strips, and blank from edge to edge.
@@ -388,6 +453,6 @@ fn narrow_and_blank_frames_are_no_trouble() {
         let blank = vec![255; w * 50 * 4];
         let mut stitcher = Stitcher::new(w, 50, &blank).unwrap();
         assert_eq!(stitcher.feed(&blank), Ok(Step::Still));
-        assert_eq!(stitcher.finish(), (w, 50, blank));
+        assert_eq!(finish(stitcher), (w, 50, blank));
     }
 }

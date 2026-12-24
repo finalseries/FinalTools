@@ -33,6 +33,11 @@ fn validate(width: u32, height: u32, len: usize) -> Result<(), Notice> {
 
 impl PinImage {
     pub fn from_vec(width: u32, height: u32, bgra: Vec<u8>) -> Result<Self, Notice> {
+        Self::from_slice(width, height, &bgra)
+    }
+
+    /// The caller keeps its pixels, also if this fails.
+    pub fn from_slice(width: u32, height: u32, bgra: &[u8]) -> Result<Self, Notice> {
         validate(width, height, bgra.len())?;
         // Stable Arc<[u8]> has no fallible slice constructor. Probe the peak
         // allocation (including counters) before promotion. This cannot guard

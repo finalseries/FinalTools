@@ -1,4 +1,5 @@
 //! What the frames so far amount to, and what to say about it.
+use ft_screenshot::pin::PinImage;
 use ft_shot_core::{
     notice::Notice,
     region::DesktopRect,
@@ -91,17 +92,14 @@ impl Progress {
         }
     }
 
-    /// The picture, once. An error leaves it here for another try.
-    pub fn finish(&mut self) -> Result<Option<(usize, usize, Vec<u8>)>, Notice> {
+    /// Hands the picture to `take`, which says whether it worked out. It is
+    /// still here afterwards, for another try or to go on.
+    pub fn finish(&self, take: impl FnOnce(PinImage) -> bool) -> Result<bool, Notice> {
         let Some(picture) = &self.picture else {
-            return Ok(None);
+            return Ok(false);
         };
-        // A pin copies it. Look for the room while nothing is given away yet.
-        let mut probe = Vec::<u8>::new();
-        probe
-            .try_reserve_exact(picture.width() * picture.height() * 4 + 64)
-            .map_err(|_| Notice::OutOfMemory)?;
-        drop(probe);
-        Ok(self.picture.take().map(Stitcher::finish))
+        let (width, height) = (picture.width() as u32, picture.height() as u32);
+        let image = PinImage::from_slice(width, height, picture.pixels())?;
+        Ok(take(image))
     }
 }

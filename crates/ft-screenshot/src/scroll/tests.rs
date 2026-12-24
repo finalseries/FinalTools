@@ -59,6 +59,8 @@ fn the_bar_follows_the_larger_part_and_needs_a_screen_wide_enough() {
     assert!(!possible(&narrow, rect(0, 0, 200, 200)));
     assert!(possible(&both, rect(100, 100, 300, 100 + LEAST)));
     assert!(!possible(&both, rect(100, 100, 300, 99 + LEAST)));
+    assert!(possible(&both, rect(100, 100, 100 + LEAST, 300)));
+    assert!(!possible(&both, rect(100, 100, 99 + LEAST, 300)));
 }
 
 #[test]
@@ -180,9 +182,9 @@ fn page(top: usize) -> Vec<u8> {
 }
 
 #[test]
-fn progress_says_what_to_do_and_gives_the_picture_once() {
+fn progress_says_what_to_do_and_keeps_the_picture_until_it_is_pinned() {
     let mut p = Progress::new(rect(0, 0, SIDE as i32, SIDE as i32));
-    assert_eq!(p.finish(), Ok(None));
+    assert_eq!(p.finish(|_| panic!("nothing to pin")), Ok(false));
     assert!(!p.started());
     p.frame(&page(500), 0).unwrap();
     assert!(p.started());
@@ -210,9 +212,21 @@ fn progress_says_what_to_do_and_gives_the_picture_once() {
     p.frame(&page(600), 1_800).unwrap();
     assert_eq!(p.status(), &Status::Size(SIDE, SIDE + 100));
 
-    let (width, height, bgra) = p.finish().unwrap().unwrap();
-    assert_eq!((width, height), (SIDE, SIDE + 100));
-    assert!(bgra[..SIDE * SIDE * 4] == page(500));
-    assert!(bgra[100 * SIDE * 4..] == page(600));
-    assert_eq!(p.finish(), Ok(None));
+    // No pin came of it. Nothing is lost, and it can go on.
+    assert_eq!(p.finish(|_| false), Ok(false));
+    p.frame(&page(650), 1_900).unwrap();
+    assert_eq!(p.status(), &Status::Size(SIDE, SIDE + 150));
+
+    let mut pinned = None;
+    let take = |image| {
+        pinned = Some(image);
+        true
+    };
+    assert_eq!(p.finish(take), Ok(true));
+    let image = pinned.unwrap();
+    let output = image.as_output_image();
+    let size = (output.width as usize, output.height as usize);
+    assert_eq!(size, (SIDE, SIDE + 150));
+    assert!(output.bgra[..SIDE * SIDE * 4] == page(500));
+    assert!(output.bgra[150 * SIDE * 4..] == page(650));
 }

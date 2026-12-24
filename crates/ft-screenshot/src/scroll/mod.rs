@@ -13,7 +13,6 @@ use crate::{
     pin_window::{upload, Class, PinBoard, Window},
 };
 use bar::{Button, Place};
-use ft_screenshot::pin::PinImage;
 use ft_shot_core::{
     notice::Notice,
     pin::PinPlacement,
@@ -40,7 +39,7 @@ const TIMER: usize = 1;
 const ESCAPE: i32 = 1;
 /// Between the end of one frame and the start of the next, in milliseconds.
 const REST: u64 = 10;
-/// Fewer rows than this leave too little to compare.
+/// Of a side of the region. Less leaves too little to compare.
 const LEAST: i32 = 64;
 
 thread_local! {
@@ -79,9 +78,9 @@ fn placed(layout: &Layout, region: DesktopRect) -> Option<Place> {
     bar::place(layout, region).filter(|p| !p.inside || can_leave_out())
 }
 
-/// Whether a region is high enough, with a place for the bar.
+/// Whether a region is large enough, with a place for the bar.
 pub fn possible(layout: &Layout, region: DesktopRect) -> bool {
-    region.height() >= LEAST && placed(layout, region).is_some()
+    region.width().min(region.height()) >= LEAST && placed(layout, region).is_some()
 }
 
 pub struct Scrolling {
@@ -193,7 +192,7 @@ impl Scrolling {
             self.read()?;
             self.next = crate::now() + REST;
         }
-        if finish && self.finish(board)? {
+        if finish && self.finish(board) {
             return Ok(true);
         }
         self.show_status()?;
@@ -213,26 +212,21 @@ impl Scrolling {
         }
     }
 
-    fn finish(&mut self, board: &mut PinBoard) -> Result<bool, Notice> {
-        let picture = match self.progress.finish() {
-            Ok(picture) => picture,
-            Err(n) => {
-                // Still there. Less may be open at the next try.
-                crate::report(crate::FromHelper::Notice(n));
-                None
-            }
-        };
-        let Some((width, height, bgra)) = picture else {
-            return Ok(false);
-        };
-        let image = PinImage::from_vec(width as u32, height as u32, bgra)?;
+    /// Whether there is a pin now. If not, the picture stays, and the user can
+    /// try again when less is open, or go on.
+    fn finish(&self, board: &mut PinBoard) -> bool {
         let at = PinPlacement::AtDesktop {
             left: self.region.left,
             top: self.region.top,
         };
         // The board reports its own errors.
-        let _ = board.create_pin(image, at, self.topmost);
-        Ok(true)
+        let pinned = self
+            .progress
+            .finish(|image| board.create_pin(image, at, self.topmost).is_ok());
+        pinned.unwrap_or_else(|n| {
+            crate::report(crate::FromHelper::Notice(n));
+            false
+        })
     }
 
     fn show_status(&mut self) -> Result<(), Notice> {

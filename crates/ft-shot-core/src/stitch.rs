@@ -28,7 +28,7 @@ pub enum Step {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// Not width × height pixels of four bytes.
+    /// Not width × height pixels of four bytes, or more than a picture may have.
     Size,
     OutOfMemory,
 }
@@ -202,9 +202,12 @@ impl Pair<'_> {
     /// Every row of the overlap, not only those that voted.
     fn verify(&self, up: usize) -> Option<Shift> {
         let height = self.old.len();
-        let mut moving = [false; STRIPS];
+        let mut shift = Shift {
+            rows: up,
+            moving: [false; STRIPS],
+        };
         let (mut right, mut still) = (0, 0);
-        for (s, moving) in moving.iter_mut().enumerate() {
+        for (s, moving) in shift.moving.iter_mut().enumerate() {
             let (mut same, mut told) = (0, 0);
             for agrees in (up..height).filter_map(|y| self.agrees(y, up, s)) {
                 told += 1;
@@ -218,9 +221,49 @@ impl Pair<'_> {
             }
             still += fixed;
         }
-        // One row alone is only a scroll if most of the frame goes along.
-        let sure = right >= PROOF && (up > 1 || right > still);
-        sure.then_some(Shift { rows: up, moving })
+        // Many strips of a single row are still one row: a line that two
+        // places far apart have in common.
+        let rows = (0..height - up).filter(|&y| self.scrolled(y, &shift));
+        let sure = rows.count() >= PROOF
+            && self.enough_go_along(&shift)
+            // One row alone is only a scroll if most of the frame goes along.
+            && (up > 1 || right > still);
+        sure.then_some(shift)
+    }
+
+    /// Whether at least a third of the strips that tell anything move. Else it
+    /// is a list or a picture that moves by itself on a page that does not.
+    fn enough_go_along(&self, shift: &Shift) -> bool {
+        let (height, up, moving) = (self.old.len(), shift.rows, &shift.moving);
+        // What stays above and below the moving strips is a bar, and says
+        // nothing about the strips there.
+        let beside: Vec<bool> = (0..height)
+            .map(|y| (0..STRIPS).all(|s| !moving[s] || !self.fixed(y, s)))
+            .collect();
+        // Rows that repeat can seem to stay although they moved.
+        let stays = |y: usize, s: usize| {
+            let cell = self.old[y][s];
+            let above = y >= up && beside[y - up] && self.new[y - up][s] != cell;
+            let below = y + up < height && beside[y + up] && self.old[y + up][s] != cell;
+            beside[y] && self.fixed(y, s) && (above || below)
+        };
+        let staying = (0..STRIPS)
+            .filter(|&s| !moving[s])
+            .filter(|&s| (0..height).filter(|&y| stays(y, s)).count() >= PROOF);
+        staying.count() <= 2 * moving.iter().filter(|m| **m).count()
+    }
+
+    /// Whether most of row `y` of the new frame was lower in the old one.
+    fn scrolled(&self, y: usize, shift: &Shift) -> bool {
+        let told = (0..STRIPS)
+            .filter(|&s| shift.moving[s])
+            .filter_map(|s| self.agrees(y + shift.rows, shift.rows, s));
+        let (mut same, mut all) = (0, 0);
+        for agrees in told {
+            all += 1;
+            same += usize::from(agrees);
+        }
+        same * 2 > all
     }
 
     /// Where the new frame takes over: a row that both show scrolled, as near
@@ -229,17 +272,7 @@ impl Pair<'_> {
     fn seam(&self, shift: &Shift) -> Option<usize> {
         let shared = self.old.len() - shift.rows;
         (0..shared)
-            .filter(|&y| {
-                let told = (0..STRIPS)
-                    .filter(|&s| shift.moving[s])
-                    .filter_map(|s| self.agrees(y + shift.rows, shift.rows, s));
-                let (mut same, mut all) = (0, 0);
-                for agrees in told {
-                    all += 1;
-                    same += usize::from(agrees);
-                }
-                same * 2 > all
-            })
+            .filter(|&y| self.scrolled(y, shift))
             .min_by_key(|y| y.abs_diff(shared / 2))
     }
 }
@@ -247,6 +280,9 @@ impl Pair<'_> {
 impl Stitcher {
     /// The first frame, whose size all others share.
     pub fn new(width: usize, height: usize, bgra: &[u8]) -> Result<Self, Error> {
+        if bgra.len() > MAX_BYTES || height > MAX_ROWS {
+            return Err(Error::Size);
+        }
         let last = rows(width, height, bgra)?;
         let mut out = Vec::new();
         out.try_reserve_exact(bgra.len())
@@ -314,9 +350,9 @@ impl Stitcher {
         Ok(Step::Added(shift.rows))
     }
 
-    /// Width, height and pixels.
-    pub fn finish(self) -> (usize, usize, Vec<u8>) {
-        (self.width, self.height(), self.out)
+    /// The picture so far, in the format of the frames.
+    pub fn pixels(&self) -> &[u8] {
+        &self.out
     }
 }
 

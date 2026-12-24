@@ -12,11 +12,12 @@ the spec itself is for its owner to change.
 2. The capture screen goes away. The region keeps a border, and a small bar beside it says how to go on.
 3. Scroll down in the program, by any means and at any speed that keeps part of the last view in the region. The bar
    shows the size so far.
-4. **完成** pins the picture where the region was. Copying, saving and text recognition are in the menu of the pin.
+4. **完成** pins the picture where the region was. If there is no memory for the pin, the picture stays and the user can
+   try again. Copying, saving and text recognition are in the menu of the pin.
    **取消** or `Esc` gives it up.
 
 The button is off while there are marks, for they would stay in place over a page that moves, and for a region less than
-64 pixels high. Marks on the long picture are not offered.
+64 pixels wide or high. Marks on the long picture are not offered.
 
 | The bar says | When |
 | --- | --- |
@@ -51,18 +52,22 @@ Windows the button is off for such a region. A change of the monitors ends it wi
 ## 4. How frames are put together
 
 Every row is cut into 12 strips and each strip gets a hash. A textured strip that occurs once in both frames votes for the
-distance between its two places. The distance has to hold for the strips over the whole overlap, or the frame is dropped.
+distance between its two places. The distance has to hold for the strips over the whole overlap and on at least 12 rows, or
+the frame is dropped.
 
 - **Headers and footers that stay in place** are seen by strips that match at distance 0. They have no vote, and the seam is
   a row that did scroll, near the middle of the overlap. So a header is in the picture once, at the top, and a footer once, at
   the end.
 - **Each frame is compared with the last one that was used,** not with the last one read. So a lost place can be found again.
+- **A part that moves by itself,** such as a list that rolls on a page that stays, is no scroll. At least a third of the strips
+  that tell anything have to move.
 - **A distance of one row** counts only if no larger one holds and more strips moved than stayed. Browsers move columns that
   stay in place by one pixel while the page scrolls.
 
 ## 5. Limits
 
 - Only downwards.
+- Next to wide columns that stay, a scroll that leaves only a few lines in common is not taken. A little back, and it goes on.
 - **A side column that does not scroll is repeated in pieces.** Select just the part that scrolls.
 - Rows that are all alike, such as an empty table or a large blank area, have nothing to tell the distance by.
 - Videos and animations: a strip that keeps changing can not be matched. A page that is mostly that does not fit together.
