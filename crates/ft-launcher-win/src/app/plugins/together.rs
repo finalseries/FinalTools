@@ -52,7 +52,11 @@ pub(super) fn start() {
         let left: VecDeque<Entry> = updates(l).into_iter().cloned().collect();
         let (loaded, broken) = installed_now(l);
         let waiting = loaded.into_iter().filter_map(|p| p.update).chain(broken.into_iter().filter(|b| b.outdated).filter_map(|b| b.entry).filter(Entry::runnable));
-        let apart = waiting.filter(|e| !left.contains(e)).map(|e| e.name).collect();
+        let apart: Vec<String> = waiting.filter(|e| !left.contains(e)).map(|e| e.name).collect();
+        if left.is_empty() {
+            // The page showed one, whose folder has gone or changed since.
+            return l.say(format!("{}{}", text::CHANGED_MEANWHILE, text::updated_all(&[], &[], &apart)));
+        }
         l.outcome = None;
         l.together = Together { of: left.len(), left, apart, ..Together::default() };
     });
@@ -75,7 +79,8 @@ fn next(l: &mut Live) -> Option<(String, Version)> {
         return None;
     }
     if let Some(e) = l.together.now.take() {
-        if l.found.iter().any(|f| f.id == e.id && f.plugin.as_ref().is_ok_and(|p| p.version == e.version)) {
+        // By what its own step came to: its folder may hold that version from elsewhere.
+        if l.outcome.as_ref().is_some_and(|o| o.ok && o.plugin.as_ref() == Some(&e.id)) {
             l.together.done.push((e.name, e.version));
         } else {
             let why = l.said();
@@ -85,7 +90,7 @@ fn next(l: &mut Live) -> Option<(String, Version)> {
     while let Some(e) = l.together.left.pop_front() {
         let why = if l.together.stopped {
             text::DOWNLOAD_STOPPED
-        } else if !updates(l).contains(&&e) {
+        } else if l.found.iter().find(|f| f.id == e.id).and_then(|f| update_of(f, &l.record, std::slice::from_ref(&e))).is_none() {
             text::CHANGED_MEANWHILE
         } else {
             let step = (e.id.clone(), e.version);
@@ -102,8 +107,9 @@ fn next(l: &mut Live) -> Option<(String, Version)> {
 #[cfg(test)]
 mod tests {
     use super::super::auto::tests::{another, at_work, begin, line, over, version_of};
-    use super::super::tests::wait_and_drain;
+    use super::super::tests::{manifest, package, wait_and_drain};
     use super::*;
+    use ft_plugin_core::manifest::Manifest;
 
     /// `echo` 0.1.0 with 0.2.0 in the list, and `before` ahead of it, whose package in the list is not its own.
     fn two(name: &str) -> (PathBuf, impl Fn() -> Vec<String>) {
@@ -171,8 +177,10 @@ mod tests {
         // On again before the step has ended: they stay stopped.
         set(true);
         assert_eq!(current().unwrap().busy, Some(text::downloading_of("Before", 1, 2)), "still the first of two");
+        // Put there from elsewhere, the version it was to come to is not what this brought in.
+        install_package(&package::read(&package(&Manifest { id: "before".into(), version: "0.2.0".into(), ..manifest() })).unwrap(), "Before");
         wait_and_drain();
-        assert_eq!((version_of("echo").as_str(), at_work()), ("0.1.0", false));
+        assert_eq!((version_of("before").as_str(), version_of("echo").as_str(), at_work()), ("0.2.0", "0.1.0", false));
         assert!(asked().len() <= 1);
         assert_eq!(line(), text::updated_all(&[], &[("Before".into(), text::DOWNLOAD_STOPPED.into()), ("Echo".into(), text::DOWNLOAD_STOPPED.into())], &[]));
         assert!(!current().unwrap().outcome.unwrap().ok);
@@ -189,6 +197,18 @@ mod tests {
         assert!(!data.join("plugins").join("echo").exists());
         let said = current().unwrap().outcome.unwrap();
         assert!(!said.ok && said.text.ends_with(&text::updated_all(&[], &[("Echo".into(), text::CHANGED_MEANWHILE.into())], &[])), "{}", said.text);
+        over(&data);
+    }
+
+    #[test]
+    fn with_nothing_left_to_bring_in_it_says_so() {
+        let (data, asked) = two("together-none");
+        with_live(|l| l.index.as_mut().unwrap().0.plugins.iter_mut().find(|e| e.id == "before").unwrap().background = true);
+        assert_eq!(current().unwrap().together, 1);
+        std::fs::remove_dir_all(data.join("plugins").join("echo")).unwrap();
+        act(PluginsAct::UpdateAll);
+        assert_eq!((at_work(), asked().len()), (false, 0));
+        assert_eq!(line(), format!("{}{}", text::CHANGED_MEANWHILE, text::updated_all(&[], &[], &["Echo".into()])));
         over(&data);
     }
 
