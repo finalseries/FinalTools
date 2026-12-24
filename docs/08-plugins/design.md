@@ -49,10 +49,17 @@ One per plug-in, beside its program, in the plug-in's folder under the data fold
 | `author` | string | As `name` |
 | `description` | string, optional | Up to 512 characters, same rules; empty when absent |
 | `keywords` | array of strings | 1 to 8 distinct entries of 1 to 32 characters without white space or control characters; any script. Typed in the input window to summon the plug-in; a person can change them on the installed page |
+| `amounts` | array of strings, optional | Up to 256 distinct units, each as a keyword is written but without digits. A number beside one of them summons the plug-in with no keyword, and it is given the whole line (below) |
 | `entry` | string | A plain file name ending in `.exe`: ASCII letters, digits, `.`, `_`, `-`, not starting with `.`, no separator, not a device name, at most 128 bytes. Started from the plug-in's folder and nowhere else |
 | `panel` | boolean, optional | `true` when absent: choosing the plug-in opens its panel. `false`: it has none (`native.md`, section 1) |
 | `background` | boolean, optional | `false` when absent. `true`: kept running with FinalTools (`native.md`, section 4) |
 | `icon` | string, optional | A plain file name ending in `.png`, same rules as `entry` |
+
+**Amounts.** With `"amounts": ["usd", "$", "日元"]` the lines `100 usd`, `$99`, `1.5万日元` and `(100+20)*3 usd to jpy` show the
+plug-in's row, selected, as an exact keyword does. An exact keyword of any plug-in comes before it, a plug-in's name after. The
+unit is right after the number or the finished sum (`100 + usd` is none), or right before one; `1,299.50` and `1 299.50` are numbers; width, letter case and
+script aside. In a script with spaces between words a unit is only a whole word (`100 usdt` is no amount of `usd`). A plug-in
+names only units that are not words a person would search for after a number. A host from before the field ignores it: there the keyword is needed.
 
 Unknown fields are ignored, so a manifest written for a later host still loads where its known fields pass. A
 required field that is not there is `Refusal::Missing` with the field's name; a field outside its rule is the
