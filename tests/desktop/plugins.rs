@@ -16,8 +16,8 @@ use ft_launcher_win::centre::plugins::ids;
 use ft_launcher_win::windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use ft_launcher_win::windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use ft_launcher_win::windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
 };
 use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN};
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW};
@@ -144,9 +144,8 @@ fn choose(l: &Launcher, id: u32, row: usize) {
     unsafe { PostMessageW(Some(l.hwnd), WM_TEST_FORM, WPARAM(wp), LPARAM(0)) }.expect("the post");
 }
 
-/// The walk's pictures: with `FT_WALK_CAPTURES` naming a folder (outside the repository), the centre window's area
-/// of the screen is saved there as `<n>-<name>.png` after a short settle; without it nothing is captured. The window
-/// is this test's own and in front (the desk was checked clear before the run).
+/// The walk's pictures: with `FT_WALK_CAPTURES` naming a folder (outside the repository), the centre window
+/// is saved there as `<n>-<name>.png` after a short settle; without it nothing is captured.
 fn capture(l: &Launcher, name: &str) {
     let Ok(folder) = std::env::var("FT_WALK_CAPTURES") else { return };
     let Some(h) = windows_of_process(ft_launcher_win::centre::CLASS, l.pid()).into_iter().find(|h| is_shown(*h)) else { return };
@@ -157,21 +156,28 @@ fn capture(l: &Launcher, name: &str) {
     let _ = std::fs::write(std::path::Path::new(&folder).join(format!("{n:02}-{name}.png")), png(w, h_px, &bgra));
 }
 
-/// The screen's pixels under window `h`'s visible frame (DWM's extended frame bounds, so the invisible resize border
-/// and what lies behind it are left out), top row first, BGRA.
+/// Window `h` as it draws itself, whatever lies over it: a person's own windows may, and are never captured. Cut to its
+/// visible frame (DWM's extended frame bounds, so without the invisible resize border), top row first, BGRA.
 fn grab(h: HWND) -> Option<(u32, u32, Vec<u8>)> {
-    let mut r = RECT::default();
+    #[link(name = "user32")]
+    extern "system" {
+        fn PrintWindow(hwnd: HWND, hdc: HDC, flags: u32) -> i32;
+    }
+    /// What the graphics card draws too.
+    const PW_RENDERFULLCONTENT: u32 = 2;
+    let (mut all, mut r) = (RECT::default(), RECT::default());
     // SAFETY: plain queries and GDI objects made and released here, on a window of this test's own process.
-    unsafe {
+    let px = unsafe {
+        GetWindowRect(h, &mut all).ok()?;
         if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut r as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32).is_err() {
-            GetWindowRect(h, &mut r).ok()?;
+            r = all;
         }
-        let (w, ht) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
+        let (w, ht) = ((all.right - all.left).max(1), (all.bottom - all.top).max(1));
         let screen = GetDC(None);
         let mem = CreateCompatibleDC(Some(screen));
         let bmp = CreateCompatibleBitmap(screen, w, ht);
         let old = SelectObject(mem, bmp.into());
-        let ok = BitBlt(mem, 0, 0, w, ht, Some(screen), r.left, r.top, SRCCOPY).is_ok();
+        let ok = PrintWindow(h, mem, PW_RENDERFULLCONTENT) != 0;
         let mut info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -ht, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
         let mut px = vec![0u8; (w * ht * 4) as usize];
         let rows = GetDIBits(mem, bmp, 0, ht as u32, Some(px.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
@@ -179,8 +185,13 @@ fn grab(h: HWND) -> Option<(u32, u32, Vec<u8>)> {
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
-        (ok && rows == ht).then_some((w as u32, ht as u32, px))
-    }
+        (ok && rows == ht).then_some(px)?
+    };
+    let (left, top) = (r.left.max(all.left), r.top.max(all.top));
+    let (w, ht) = ((r.right.min(all.right) - left).max(1) as usize, (r.bottom.min(all.bottom) - top).max(1) as usize);
+    let (x, y, row) = ((left - all.left) as usize, (top - all.top) as usize, (all.right - all.left).max(1) as usize);
+    let cut = (y..y + ht).flat_map(|n| px[(n * row + x) * 4..(n * row + x + w) * 4].iter().copied()).collect();
+    Some((w as u32, ht as u32, cut))
 }
 
 /// A PNG of BGRA pixels: RGB, 8 bits, the image data in stored (uncompressed) deflate blocks.
@@ -656,7 +667,7 @@ fn p03_a_plug_in_is_updated_while_the_person_is_away() {
     assert_eq!(s.line, text::auto_updated(&[("空壳插件".to_string(), v020)]));
     assert_eq!(server.paths()[before..], [INDEX_PATH, SIG_PATH, NEWER_PATH], "each once");
     choose(&l, ids::INSTALLED_LIST, 0);
-    query(&l, &setup, "the page says so", |m| says(m, "0.2.0 · FinalTools"));
+    query(&l, &setup, "the page says so", |m| says(m, "0.2.0 · FinalTools") && says(m, &s.line));
     capture(&l, "after");
     close_settings(&l);
     l.quit();
