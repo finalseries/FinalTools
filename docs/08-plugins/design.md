@@ -204,7 +204,7 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `document` | `text` (up to 32,768 characters), formatted as below | `link_clicked { id, link }`: the address |
 | `actions` | `actions: [{ id, label, shortcut, enabled, danger }]` (1 to 24; `shortcut` empty or as below, `enabled` default on, `danger` default off) | `acted { id, action }` |
 | `gallery` | `tiles: [{ id, picture?, label, state }]` (up to 200; `state` is `ready`, `busy` or `failed`), `columns` (1 to 8), `chosen` (a tile's id, or empty) | `tile_clicked { id, tile }` for a press, an arrow key that goes to the tile, and Enter |
-| `picture` | `picture` (`{ source: "file", file }` for a dropped file, which the host reads itself, or `{ source: "sent", picture }` for one the plug-in sent), `caption`, `large` (default off: for the picture the panel is about) | |
+| `picture` | `picture` (`{ source: "file", file }` for a dropped file, which the host reads itself, or `{ source: "sent", picture }` for one the plug-in sent), `caption`, `large` (default off: for the picture the panel is about), `spots: [{ id, x, y, width, height, round }]` (up to 32, default none: places on it that are buttons, in parts of its own width and height from its top left corner; `round`, default off, is the ellipse in that box) | `spot_clicked { id, spot }` |
 | `icon` | `picture`, as above: a logo or a sign in a row, in its own colours, so the plug-in sends the one for the theme | |
 | `divider` | | |
 
@@ -240,7 +240,11 @@ A choice is for a few options the person should see all at once, instead of a bu
 and a gallery mark what the tree says is chosen and nothing else, so a plug-in that takes the choice answers with a tree
 that has it, and one that does not leaves the old one marked. A select and a toggle do the same; a select is for more
 options than a choice has room for. An event for an option, a tile, a toggle, an action or a link the newest tree does not
-have, or has switched off, is not handed on.
+have, or has switched off, is not handed on; nor is one for a spot it does not have.
+
+A picture's spots are for a control that is a picture, such as a dial or a map. The plug-in draws what is there, and the host
+shows only where the pointer and the keyboard are. Where two lie over each other the later one is pressed. An older FinalTools
+shows the picture without them, so a plug-in that needs them asks for a FinalTools that has them.
 
 **Actions.** What can be done on the panel, said once: at most one `actions` in a tree, wherever in it, and it is drawn as a
 bar under the panel that does not scroll. The first action is the main one: a button, which Ctrl+Enter presses from
