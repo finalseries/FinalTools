@@ -11,7 +11,8 @@ path signing (^|[/._-])(codesign|sign|signing)([._-][^/]*)?\.(ps1|cmd|bat|sh)$
 added skipped-test #!?\[[[:space:]]*(ignore|cfg_attr[[:space:]]*\(.*[^A-Za-z0-9_]ignore)([^A-Za-z0-9_]|$)
 added system-hook SetWindowsHook|SetWinEventHook
 added elevation (^|[^A-Za-z0-9_])runas([^A-Za-z0-9_]|$)|AdjustTokenPrivileges
-added network TcpStream|TcpListener|UdpSocket|WinHttp|InternetOpen|URLDownloadToFile|WSAStartup
+# Not in test code, where a local server stands in for the real one.
+added-code network TcpStream|TcpListener|UdpSocket|WinHttp|InternetOpen|URLDownloadToFile|WSAStartup
 
 keep removed-test #\[[[:space:]]*([A-Za-z0-9_]+::)*(test|rstest|test_case)([^A-Za-z0-9_]|$)
 keep removed-assertion (^|[^A-Za-z0-9_])(debug_)?assert[a-z_]*!
