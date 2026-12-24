@@ -3229,7 +3229,7 @@ mod panel_tests {
         assert!(last.ends_with(&[Got::Input("ab".into()), entered("ab"), Got::Input("abc".into())]), "{last:?}");
         h.p.close();
         h.p.entered();
-        h.p.settle();
+        threads_end(&h.p, Duration::from_secs(10));
         assert_eq!(h.seen.lock().unwrap().last(), Some(&Got::Close));
     }
 
