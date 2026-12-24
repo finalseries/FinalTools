@@ -353,15 +353,15 @@ mod tests {
         assert_eq!((version().as_str(), at_work()), ("0.1.0", false), "in use");
         assert!(ASKED.with(|a| a.get()) > before, "the last input is timed all the same");
         IN_USE.with(|u| u.set(""));
-        // The person's own copy, in place of the store's.
+        // The person's own copy, in place of the store's. Written there: a folder of fresh files may not be renamed while
+        // a virus scanner reads them.
         let folder = data.join("plugins").join("echo");
-        let own = data.join("own");
-        std::fs::create_dir_all(&own).unwrap();
-        for f in std::fs::read_dir(&folder).unwrap().flatten() {
-            std::fs::copy(f.path(), own.join(f.file_name())).unwrap();
-        }
+        let files: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|f| (f.file_name(), std::fs::read(f.path()).unwrap())).collect();
         std::fs::remove_dir_all(&folder).unwrap();
-        std::fs::rename(&own, &folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        for (name, bytes) in files {
+            std::fs::write(folder.join(name), bytes).unwrap();
+        }
         tick();
         assert_eq!((version().as_str(), at_work(), asked().len()), ("0.1.0", false, 0));
         assert!(with_live(|l| l.auto.ready.is_empty()).unwrap(), "let go");

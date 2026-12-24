@@ -41,6 +41,7 @@ fn shell_manifest() -> Manifest {
         author: "FinalTools".into(),
         description: "走查用的空壳插件。".into(),
         keywords: vec!["shell".into(), "空壳".into()],
+        amounts: Vec::new(),
         entry: "shell.exe".into(),
         permissions: Default::default(),
         panel: true,
