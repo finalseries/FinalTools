@@ -327,11 +327,11 @@ fn full_strips_that_roll_do_not_outweigh_the_others() {
 /// A line at the lower edge that shows up at the upper one instead.
 #[test]
 fn a_line_that_changes_edges_is_no_scroll() {
-    // The picture between them can have rows that are alike.
-    for alike in [1, 2, 3] {
+    // The picture between them can have rows that are alike, or repeat.
+    for (alike, every) in [(1, 240), (2, 240), (3, 240), (1, 16), (2, 8)] {
         let view = |by: usize| {
             drawn(240, |_, y| match y {
-                20..220 => Some(y / alike),
+                20..220 => Some(y / alike % every),
                 _ => (220..240).contains(&(y + by)).then_some(5_000 + y + by),
             })
         };
@@ -339,7 +339,7 @@ fn a_line_that_changes_edges_is_no_scroll() {
         let step = stitcher.feed(&view(220)).unwrap();
         assert!(
             matches!(step, Step::Still | Step::Lost),
-            "{alike}: {step:?}"
+            "{alike}, {every}: {step:?}"
         );
     }
 }
@@ -445,6 +445,21 @@ fn a_wide_side_bar_that_is_faster_is_not_the_page() {
     }
     let page = drawn(280, |strip, y| (strip > 4).then_some(y));
     assert!(beside(&finish(stitcher).2) == beside(&page));
+}
+
+/// Two halves side by side, and none is wider than the other.
+#[test]
+fn two_halves_with_their_own_pace_are_no_page() {
+    let view = |top: usize| {
+        drawn(240, |strip, y| {
+            let p = if strip < 6 { y + top } else { y + 2 * top };
+            (20..220).contains(&p).then_some(p)
+        })
+    };
+    for by in [1, 2, 10] {
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert_eq!(stitcher.feed(&view(by)), Ok(Step::Lost), "{by}");
+    }
 }
 
 /// The side bar has text on every row, the page only on every third.

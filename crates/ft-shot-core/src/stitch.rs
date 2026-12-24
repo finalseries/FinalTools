@@ -55,7 +55,21 @@ struct Shift {
 impl Shift {
     /// By width first: a page is wider than what moves beside it.
     fn weight(&self) -> (usize, usize) {
-        (self.moving.iter().filter(|m| **m).count(), self.cells)
+        (self.wide(), self.cells)
+    }
+
+    fn wide(&self) -> usize {
+        self.moving.iter().filter(|m| **m).count()
+    }
+
+    /// Whether the lighter `other` can be the page as well: as wide beside this
+    /// one, or nearly as good for the same strips.
+    fn rivals(&self, other: &Shift) -> bool {
+        if (0..STRIPS).any(|s| self.moving[s] && other.moving[s]) {
+            other.cells.saturating_mul(2) > self.cells
+        } else {
+            other.wide() == self.wide()
+        }
     }
 }
 
@@ -384,7 +398,7 @@ impl<'a> Pair<'a> {
         let found = match (far, near) {
             // Such a bar, or a page beside something that is faster. The next
             // frame is as far from this one, and tells which.
-            (Some(far), Some(near)) if near.1.weight() > far.1.weight() => return Ok(Match::Lost),
+            (Some(far), Some(near)) if near.1.wide() >= far.1.wide() => return Ok(Match::Lost),
             (far, near) => far.or(near.filter(|n| n.1.sure)),
         };
         if let Some((up, shift)) = found {
@@ -402,38 +416,42 @@ impl<'a> Pair<'a> {
     }
 
     /// The one that most goes along with, of the distances with the most votes.
-    /// None if the same strips fit two of them.
+    /// None if another one is as good.
     fn best<'v>(
         &self,
         votes: impl Iterator<Item = &'v (isize, usize)>,
     ) -> Result<Option<(isize, Shift)>, Error> {
         let back = Pair::new(self.new, self.old);
-        let mut best: Option<(isize, Shift)> = None;
-        let mut doubt = false;
+        const MOST: usize = 8;
+        let mut found: [Option<(isize, Shift)>; MOST] = Default::default();
         let mut most = 0;
         for (i, &(up, n)) in votes.take_while(|v| v.1 >= PROOF).enumerate() {
             most = most.max(n);
             // Each takes long to look at. This many alike are none.
-            if i == 8 {
-                doubt |= n * 2 > most;
+            if i == MOST {
+                if n * 2 > most {
+                    return Ok(None);
+                }
                 break;
             }
             let pair = if up > 0 { self } else { &back };
-            let Some(shift) = pair.verify(up.unsigned_abs())? else {
-                continue;
-            };
-            let Some((_, other)) = &best else {
-                best = Some((up, shift));
-                continue;
-            };
-            let both = (0..STRIPS).any(|s| shift.moving[s] && other.moving[s]);
-            let (less, more) = (shift.cells.min(other.cells), shift.cells.max(other.cells));
-            doubt |= both && less * 2 > more;
-            if shift.weight() > other.weight() {
-                best = Some((up, shift));
-            }
+            found[i] = pair.verify(up.unsigned_abs())?.map(|shift| (up, shift));
         }
-        Ok(best.filter(|_| !doubt))
+        let mut found = found.into_iter().flatten();
+        let Some(mut best) = found.next() else {
+            return Ok(None);
+        };
+        let mut rest: [Option<Shift>; MOST] = Default::default();
+        for (rest, next) in rest.iter_mut().zip(found) {
+            let next = if next.1.weight() > best.1.weight() {
+                std::mem::replace(&mut best, next)
+            } else {
+                next
+            };
+            *rest = Some(next.1);
+        }
+        let doubt = rest.iter().flatten().any(|other| best.1.rivals(other));
+        Ok((!doubt).then_some(best))
     }
 
     /// Every row of the overlap, not only those that voted.
@@ -521,8 +539,19 @@ impl<'a> Pair<'a> {
             others += gone.rows;
         }
         shift.cells = right;
-        let moving = shift.weight().0;
+        let moving = shift.wide();
         if against >= 2 * moving {
+            return Ok(None);
+        }
+        // After a long way, most of the frame has no place in the other one. If
+        // it looks as before there, and is a lot more, then only the edges are
+        // new. Rows that repeat are not pinned, so `stays` does not have them.
+        let alike = |s: usize| {
+            let between = (last + 1)..(first + up).max(last + 1);
+            between.filter(|&y| self.fixed(y, s)).count()
+        };
+        let along = (0..STRIPS).filter(|&s| shift.moving[s]);
+        if along.map(alike).sum::<usize>() > 2 * right {
             return Ok(None);
         }
         // One row alone is only a scroll if most of the part goes along, by
