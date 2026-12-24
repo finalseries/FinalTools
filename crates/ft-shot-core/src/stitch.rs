@@ -130,14 +130,20 @@ enum From {
 
 type Origin = [From; STRIPS];
 
+/// Which cells of the picture show something that is over the page, for the rows
+/// of the last frame. `Origin` is about where cells can be taken from. This is
+/// also for strips where that is not clear, and only for the hint.
+type Covered = Vec<[bool; STRIPS]>;
+
 /// How a frame is added.
 struct Join {
     /// The row of the new frame that takes over.
     seam: usize,
     /// For its rows.
     from: Vec<Origin>,
-    /// Whether a part of the page went away that something was over.
-    gone: bool,
+    covered: Covered,
+    /// How many rows of each strip went away with something over the page.
+    gone: [usize; STRIPS],
     /// Whether there is one that can still come up.
     open: bool,
 }
@@ -151,8 +157,11 @@ pub struct Stitcher {
     last: Vec<Row>,
     /// Of the same rows of the picture.
     from: Vec<Origin>,
-    /// Whether a part of the page before them is covered, and stays so.
-    gone: bool,
+    covered: Covered,
+    /// How many rows before them are covered, and stay so.
+    gone: [usize; STRIPS],
+    /// Whether something beside the page went its own way.
+    beside: bool,
     /// The same for a part in these rows.
     open: bool,
     max_bytes: usize,
@@ -926,7 +935,9 @@ impl<'a> Pair<'a> {
         // By the old frame, and by the new one.
         let hides = |y: usize, s: usize| {
             let moved = |of: &[Row], at: usize| {
-                !of[at][s].flat && !stays(at, s) && of[at][s] != self.old[y][s]
+                // One blank row over another can be a ground that changes.
+                let tells = !of[at][s].flat || !self.old[y][s].flat;
+                tells && !stays(at, s) && of[at][s] != self.old[y][s]
             };
             let below = y + up < height && moved(self.old, y + up);
             (below, y >= up && moved(self.new, y - up))
@@ -974,7 +985,12 @@ impl<'a> Pair<'a> {
     /// What the picture has where the new frame is. Where only one of them shows
     /// the page, that counts more than the seam. None if a part of it would be
     /// missing. `first`: the picture is still the first frame.
-    fn join(&self, shift: &Shift, was: &[Origin], first: bool) -> Result<Option<Join>, Error> {
+    fn join(
+        &self,
+        shift: &Shift,
+        (was, covered): (&[Origin], &[[bool; STRIPS]]),
+        first: bool,
+    ) -> Result<Option<Join>, Error> {
         let height = self.old.len();
         let (up, shared) = (shift.rows, height - shift.rows);
         let Some((seam, [part, either])) = self.seam(shift) else {
@@ -983,18 +999,34 @@ impl<'a> Pair<'a> {
         if (0..STRIPS).any(|s| self.misses(up, s)) {
             return Ok(None);
         }
-        // Only for strips where that explains every row. A small thing beside the
-        // text of the same strip, or what moves in its own way, would come out
-        // in pieces, and so would a side bar.
-        let clear: [bool; STRIPS] = std::array::from_fn(|s| {
+        // Strips with more of the page than of a side bar.
+        let paged: [bool; STRIPS] = std::array::from_fn(|s| {
             let along = |&y: &usize| self.old[y + up][s] == self.new[y][s] && !self.new[y][s].flat;
             let along = (0..shared).filter(along).count();
             let changed = (0..height).filter(|&y| self.old[y][s] != self.new[y][s]);
             let changed = changed.count();
             let ink = |&y: &usize| self.old[y][s] == self.new[y][s] && !self.old[y][s].flat;
             let ink = (0..height).filter(ink).count();
-            let page = changed * 3 >= ink && (along >= PROOF || changed * 8 >= height);
-            page && either.clone().all(|y| self.told(y, up, s) != Some(false))
+            changed * 3 >= ink && (along >= PROOF || changed * 8 >= height)
+        });
+        // Only for strips where that explains every row. A small thing beside the
+        // text of the same strip, or what moves in its own way, would come out
+        // in pieces, and so would a side bar.
+        let clear: [bool; STRIPS] = std::array::from_fn(|s| {
+            paged[s] && either.clone().all(|y| self.told(y, up, s) != Some(false))
+        });
+        // For the hint a few rows may be unexplained, but not right beside what
+        // stays: there it is the thumb of a scroll bar, which went a bit.
+        let told_well: [bool; STRIPS] = std::array::from_fn(|s| {
+            let odd = |y: usize| self.told(y, up, s) == Some(false);
+            let over = |y: usize| {
+                let over = |at: usize| self.covers(y, at, up, s) && !self.old[at][s].flat;
+                over(y) || over(y + up)
+            };
+            let count = |f: &dyn Fn(usize) -> bool| either.clone().filter(|&y| f(y)).count();
+            let next =
+                |y: usize| y + 1 < shared && (odd(y) && over(y + 1) || over(y) && odd(y + 1));
+            paged[s] && count(&odd) * 10 <= count(&over) && count(&next) == 0
         });
         // Bars, by what is in a row of a frame: most strips have one in the row,
         // and the strip has a part of one. Then it is the bar also where a
@@ -1047,10 +1079,9 @@ impl<'a> Pair<'a> {
             moving.all(|s| over(y, s) || over(y + up, s) || self.old[y + up][s] == self.new[y][s])
         };
         // What is at the top of the first frame belongs there.
-        let head: [usize; STRIPS] = std::array::from_fn(|s| {
-            let rows = (0..height).take_while(|&y| first && stays(y, s));
-            rows.count()
-        });
+        let top: [usize; STRIPS] =
+            std::array::from_fn(|s| (0..height).take_while(|&y| stays(y, s)).count());
+        let head = if first { top } else { [0; STRIPS] };
         // Now that it is known whether something is over it in the old frame.
         let seen = |y: usize, s: usize, over: bool| match was[y][s] {
             From::New if over && y >= head[s] => From::Bar,
@@ -1069,7 +1100,7 @@ impl<'a> Pair<'a> {
                 let blank = self.old[y][s].flat && self.new[y - up][s].flat;
                 either.contains(&(y - up)) && self.covers(y - up, y, up, s) && !blank
             };
-            clear[s] && (plates[y][s] || shown)
+            told_well[s] && (plates[y][s] || shown)
         };
         let mut now = Vec::new();
         now.try_reserve_exact(height)
@@ -1113,21 +1144,53 @@ impl<'a> Pair<'a> {
         }));
         // What was over the page when it went up from the frame.
         let pinned = self.pinned()?;
-        let over =
-            |y: usize, s: usize| clear[s] && (pinned[y][s] && !self.old[y][s].flat || plates[y][s]);
-        let gone = |s: usize| (0..up).filter(move |&y| seen(y, s, over(y, s)) == From::Bar);
-        let gone = (0..STRIPS).any(|s| gone(s).count() >= PROOF);
+        let left = |y: usize, s: usize| pinned[y][s] && !self.old[y][s].flat || plates[y][s];
+        // The same for what stays there and hides what the other frame has. If
+        // that is a bar at the edge, it can be what hides a page with little on it.
+        let over = |y: usize, at: usize, s: usize| {
+            let over = self.covers(y, at, up, s) && !self.old[at][s].flat || plates[at][s];
+            let bar = match at == y {
+                true => y + up >= height - foot[s],
+                false => y < top[s],
+            };
+            told_well[s] && either.contains(&y) && over && (!bar || pinned[at][s])
+        };
+        // Of the old frame, by where the picture has it from.
+        let before = |y: usize, s: usize| {
+            let over = match y < up {
+                true => told_well[s] && left(y, s),
+                false => over(y - up, y, s),
+            };
+            covered[y][s] || was[y][s] == From::New && y >= head[s] && over
+        };
+        let gone = std::array::from_fn(|s| {
+            let bar = |y: usize| seen(y, s, clear[s] && left(y, s)) == From::Bar;
+            (0..up).filter(|&y| bar(y) || before(y, s)).count()
+        });
+        let mut covered = Vec::new();
+        covered
+            .try_reserve_exact(height)
+            .map_err(|_| Error::OutOfMemory)?;
+        covered.extend((0..height).map(|y| -> [bool; STRIPS] {
+            std::array::from_fn(|s| match now[y][s] {
+                _ if y >= shared => false,
+                From::Page => before(y + up, s),
+                From::Bar if y < seam => before(y + up, s),
+                _ => over(y, y, s),
+            })
+        }));
         // A few rows are the edge of a scroll bar or the like. What is at the
         // bottom of the last frame belongs there, as at the top of the first.
         let open = (0..STRIPS).any(|s| {
             let rows = 0..height - foot[s];
-            rows.filter(|&y| now[y][s] == From::Bar || y >= shared && hidden(y, s))
+            rows.filter(|&y| now[y][s] == From::Bar || covered[y][s] || y >= shared && hidden(y, s))
                 .count()
                 >= PROOF
         });
         Ok(Some(Join {
             seam,
             from: now,
+            covered,
             gone,
             open,
         }))
@@ -1183,13 +1246,20 @@ impl Stitcher {
         from.try_reserve_exact(height)
             .map_err(|_| Error::OutOfMemory)?;
         from.resize(height, [From::New; STRIPS]);
+        let mut covered = Vec::new();
+        covered
+            .try_reserve_exact(height)
+            .map_err(|_| Error::OutOfMemory)?;
+        covered.resize(height, [false; STRIPS]);
         Ok(Self {
             width,
             height,
             out,
             last,
             from,
-            gone: false,
+            covered,
+            gone: [0; STRIPS],
+            beside: false,
             open: false,
             max_bytes: MAX_BYTES,
         })
@@ -1215,7 +1285,7 @@ impl Stitcher {
     /// whether something beside the page went its own way, so that a part of it
     /// can be missing.
     pub fn covered(&self) -> bool {
-        self.gone || self.open
+        self.beside || self.open || self.gone.iter().any(|&rows| rows >= PROOF)
     }
 
     /// An error leaves the picture as it was.
@@ -1229,7 +1299,7 @@ impl Stitcher {
             Match::Up(shift) => shift,
         };
         let first = self.height() == self.height;
-        let Some(join) = pair.join(&shift, &self.from, first)? else {
+        let Some(join) = pair.join(&shift, (&self.from, &self.covered), first)? else {
             return Ok(Step::Lost);
         };
         let row = self.width * 4;
@@ -1262,7 +1332,11 @@ impl Stitcher {
         }
         self.out.extend_from_slice(&bgra[shared * row..]);
         self.from = join.from;
-        self.gone |= join.gone || shift.another > 0;
+        self.covered = join.covered;
+        for (all, gone) in self.gone.iter_mut().zip(join.gone) {
+            *all += gone;
+        }
+        self.beside |= shift.another > 0;
         self.open = join.open;
         self.last = new;
         Ok(Step::Added(shift.rows))

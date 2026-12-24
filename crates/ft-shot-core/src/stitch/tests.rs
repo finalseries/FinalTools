@@ -750,6 +750,58 @@ fn what_floats_over_the_new_rows_only_is_known_too() {
     }
 }
 
+/// A few rows each time, and none of them comes up again.
+#[test]
+fn what_goes_away_covered_adds_up() {
+    let view = |top: usize| {
+        drawn(240, |_, y| {
+            Some(if (4..34).contains(&y) {
+                5_000 + y
+            } else {
+                y + top
+            })
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(200)).unwrap();
+    for times in 1..=4 {
+        assert_eq!(stitcher.feed(&view(200 + 10 * times)), Ok(Step::Added(10)));
+    }
+    assert!(stitcher.covered());
+}
+
+/// One other pixel in the strip, far from what is over the page. The strip is
+/// no longer taken apart, but a part of the page is missing as before.
+#[test]
+fn a_change_elsewhere_does_not_hide_that_something_is_covered() {
+    for odd in [false, true] {
+        let view = |top: usize| {
+            drawn(240, |strip, y| match (strip, y) {
+                (0, 100..160) => Some(5_000 + y),
+                (0, 50) if odd && top == 30 => Some(9_000),
+                _ => Some(y + top),
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert_eq!(stitcher.feed(&view(30)), Ok(Step::Added(30)));
+        assert!(stitcher.covered(), "{odd}");
+    }
+}
+
+/// The page is blank right above and below it, so only that tells where it is.
+#[test]
+fn what_is_between_blank_rows_is_known_too() {
+    let view = |top: usize| {
+        drawn(240, |_, y| match (y, y + top) {
+            (100..160, _) => Some(5_000),
+            (_, 100..130 | 160..190) => None,
+            (_, p) => Some(p),
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    assert_eq!(stitcher.feed(&view(30)), Ok(Step::Added(30)));
+    assert!(stitcher.covered());
+}
+
 /// The page is taken, and what is beside it has a gap.
 #[test]
 fn what_goes_its_own_way_beside_the_page_is_known() {

@@ -84,7 +84,7 @@ is dropped.
 - Only downwards.
 - Next to wide columns that stay, a scroll that leaves only a few lines in common is not taken. A little back, and it goes on.
 - What something floats over for as long as it is in the region stays covered. Shorter steps help. The hint for it needs
-  strips that show nothing else beside the thing.
+  strips where little else is unexplained. Next to the thumb of a scroll bar or other text that stays there can be none.
 - **A side column that does not scroll is repeated in pieces.** Select just the part that scrolls.
 - **A column that scrolls at its own pace** beside a wider page has gaps. The page is right, and 完成 gives a hint first.
 - If bars that stay in place take up more of the region than the page, a scroll is not taken. If the page is less than a
