@@ -16,6 +16,11 @@ pub fn fold_into(c: char, out: &mut Vec<char>) {
     out.extend(full_width_to_ascii(c).to_lowercase());
 }
 
+/// A combining mark: an accent, a vowel sign, or a sign that joins two letters. It belongs to the character before it.
+pub fn is_mark(c: char) -> bool {
+    unicode_general_category::get_general_category(c).abbreviation().starts_with('M')
+}
+
 /// A query after REQ-41 folding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Query {

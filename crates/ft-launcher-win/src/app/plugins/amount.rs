@@ -2,6 +2,7 @@
 //! `$99`, `1.5万日元`. Only whether it is one is looked at here; what it comes to is the plug-in's to say.
 
 use ft_common::han::simplify;
+use ft_common::text::is_mark;
 
 /// Longer than any amount that is typed.
 const MAX_TEXT: usize = 200;
@@ -30,6 +31,7 @@ fn plain(text: &str) -> String {
         '￡' => '£',
         '￥' => '¥',
         '￦' => '₩',
+        c if c.is_whitespace() => ' ',
         c => c,
     };
     simplify(&text.chars().map(narrow).collect::<String>()).to_lowercase()
@@ -49,7 +51,8 @@ enum End {
     Digits,
     /// 百, 千, 万 or 亿, after which there may be more digits: `1万5千`.
     Numeral,
-    Bracket,
+    /// A closed bracket, or the `k` of `20k`.
+    Whole,
 }
 
 /// Where what follows the number or the sum may begin that the text begins with. There is more than one answer: `100m` is an
@@ -63,9 +66,6 @@ fn amounts(text: &str) -> Vec<usize> {
         let next = rest.chars().next();
         if end != End::Wanting && open == 0 && !next.is_some_and(char::is_whitespace) {
             found.push(at);
-            // `20k usd`, but not `20krw`.
-            let short = rest.strip_prefix(['k', 'w', 'm']).filter(|r| text[..at].ends_with(|c: char| c.is_ascii_digit()) && !r.starts_with(in_word));
-            found.extend(short.map(|r| text.len() - r.trim_start().len()));
         }
         let Some(c) = next else { break };
         let mut length = c.len_utf8();
@@ -75,17 +75,19 @@ fn amounts(text: &str) -> Vec<usize> {
                 length = number;
                 End::Digits
             }
+            // `20k usd`, but not `20krw`.
+            ('k' | 'w' | 'm', End::Digits) if text[..at].ends_with(|c: char| c.is_ascii_digit()) && !rest[1..].starts_with(in_word) => End::Whole,
             ('百' | '千' | '万' | '亿', End::Digits | End::Numeral) => End::Numeral,
             ('(', End::Wanting) => {
                 open += 1;
                 End::Wanting
             }
-            (')', End::Digits | End::Numeral | End::Bracket) if open > 0 => {
+            (')', End::Digits | End::Numeral | End::Whole) if open > 0 => {
                 open -= 1;
-                End::Bracket
+                End::Whole
             }
             ('+' | '-', _) => End::Wanting,
-            ('*' | '/' | '×' | '÷', End::Digits | End::Numeral | End::Bracket) => End::Wanting,
+            ('*' | '/' | '×' | '÷', End::Digits | End::Numeral | End::Whole) => End::Wanting,
             (c, end) if c.is_whitespace() => end,
             _ => break,
         };
@@ -97,7 +99,7 @@ fn amounts(text: &str) -> Vec<usize> {
 /// The length of the number first in the text: `1,299.50`, `1 299.50`. One point at most, and the thousands in threes.
 fn number(text: &str) -> Option<usize> {
     let mut at = run(text);
-    if let Some(comma) = text[at..].chars().next().filter(|c| matches!(c, ',' | ' ' | '\u{a0}' | '\u{202f}') && (1..=3).contains(&at)) {
+    if let Some(comma) = text[at..].chars().next().filter(|c| matches!(c, ',' | ' ') && (1..=3).contains(&at)) {
         while text[at..].strip_prefix(comma).is_some_and(|group| run(group) == 3) {
             at += comma.len_utf8() + 3;
         }
@@ -124,13 +126,12 @@ fn ends_word(unit: &str, rest: &str) -> bool {
     !(unit.ends_with(in_word) && rest.starts_with(in_word))
 }
 
-/// A digit, or a letter with its accents, but for the scripts in which a word goes on without a space: Han, kana, Hangul, whose
-/// particles follow at once, and those of South-East Asia.
+/// A digit, or a letter with its marks and joiners, but for the scripts in which a word goes on without a space: Han, kana,
+/// Hangul, whose particles follow at once, and those of South-East Asia.
 fn in_word(c: char) -> bool {
-    let accent = matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}');
     let unspaced = matches!(c, '\u{e00}'..='\u{109f}' | '\u{1100}'..='\u{11ff}' | '\u{1780}'..='\u{17ff}' | '\u{1950}'..='\u{1aaf}' | '\u{2e80}'..='\u{a4cf}')
         || matches!(c, '\u{a960}'..='\u{a9df}' | '\u{ac00}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}' | '\u{ff66}'..='\u{ffdc}' | '\u{1b000}'..='\u{1b2ff}' | '\u{20000}'..);
-    accent || (c.is_alphanumeric() && !unspaced)
+    (c.is_alphanumeric() || is_mark(c) || matches!(c, '\u{200c}' | '\u{200d}')) && !unspaced
 }
 
 #[cfg(test)]
@@ -139,7 +140,7 @@ mod tests {
 
     #[test]
     fn an_amount_is_a_number_beside_a_unit() {
-        let units = ["usd", "krw", "$", "hk$", "¥", "日元", "港幣", "zł", "₩", "¢", "m", "萬事達"].map(String::from);
+        let units = ["usd", "krw", "$", "hk$", "¥", "日元", "港幣", "zł", "₩", "¢", "m", "萬事達", "मन"].map(String::from);
         for (text, found) in [
             ("100 usd", "usd"),
             (" 100USD ", "usd"),
@@ -164,6 +165,14 @@ mod tests {
             ("1 000 usd", "usd"),
             ("1 000 000.5 usd", "usd"),
             ("1\u{202f}000 usd", "usd"),
+            ("１\u{3000}２９９．５０\u{3000}ｕｓｄ", "usd"),
+            ("1\u{2009}000 usd", "usd"),
+            ("20k+5 usd", "usd"),
+            ("(20k) usd", "usd"),
+            ("(20K + 5m)*2 usd", "usd"),
+            ("20k$", "$"),
+            ("100 मन", "मन"),
+            ("100 मन।", "मन"),
             ("usd (100)", "usd"),
             ("usd 100 +", "usd"),
             ("$1,2", "$"),
@@ -185,7 +194,7 @@ mod tests {
         ] {
             assert_eq!(unit(&units, text), Some(found), "{text:?}");
         }
-        for text in ["", "100", "usd", "usd jpy", "100 usdt", "100 u", "7zip", "360", "a 100 usd", "() usd", "- usd", "2026-12-24", "100 k", "$", "$HOME", "100 文件 usd", "100 + usd", "100 / usd", "(100 usd", "100) usd", "100 + k usd", "100 złoty", "100 usdé", "100 usdⱥ", "100 usdꙁ", "100 mł", "1.2.3 usd", "100 + 2..3 usd", "1,5 usd", "1,,000 usd", ",5 usd", "1.5,000 usd", ". usd", "1 2 usd", "(1)2 usd", "10 00 usd", "1000 000 usd", "1000,000 usd", "usd (100", "usd (100 +", "usd 1.2.3", "$1,5 jpy", "$,5"] {
+        for text in ["", "100", "usd", "usd jpy", "100 usdt", "100 u", "7zip", "360", "a 100 usd", "() usd", "- usd", "2026-12-24", "100 k", "$", "$HOME", "100 文件 usd", "100 + usd", "100 / usd", "(100 usd", "100) usd", "100 + k usd", "100 złoty", "100 usdé", "100 usdⱥ", "100 usdꙁ", "100 mł", "100 मन्त्र", "100 मन\u{93c}", "100 usd\u{301}", "20k5 usd", "20k 5 usd", "20k万 usd", "1万k usd", "20 k+5 usd", "(20k usd", "1.2.3 usd", "100 + 2..3 usd", "1,5 usd", "1,,000 usd", ",5 usd", "1.5,000 usd", ". usd", "1 2 usd", "(1)2 usd", "10 00 usd", "1000 000 usd", "1000,000 usd", "usd (100", "usd (100 +", "usd 1.2.3", "$1,5 jpy", "$,5"] {
             assert_eq!(unit(&units, text), None, "{text:?}");
         }
         assert_eq!(unit(&[], "100 usd"), None);
