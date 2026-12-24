@@ -33,3 +33,16 @@ add every other label first.
 Leave these to the owner in every case: adding `redline-approved`, merging with `--admin`, creating release tags or releases,
 setting the `AI PR Review` status by any means other than the review tool, and any change that hides a red line from the guard
 or weakens a check. Splitting or rewording a change to pass counts as hiding it.
+
+## When `main` moves
+Being behind `main` is normal and not a reason to update a branch: updating for every merge never ends. Keep working, and
+right before you merge, or tell the owner that the pull request is ready, fetch and read `git diff HEAD...origin/main`.
+
+- **Update the branch**, then test and review the new head, when there is a conflict, both sides changed the same file, or `main`
+  changed `.github/`. Also before the owner adds `redline-approved`, because `redline-guard` rejects a head without the current `main`.
+- **Test the merge result**, without a push, when `main` changed something your change depends on, or something that depends on
+  your change: code, a dependency version, a file format. Merge `origin/main` on a detached `HEAD` in your worktree and run the
+  tests of the crates involved. Go on when they pass; otherwise update the branch and fix it there.
+- **Otherwise merge** as it is.
+
+After your merge, watch the `tests` run of that commit on `main`. If your change broke it, fixing or reverting it comes before other work.
