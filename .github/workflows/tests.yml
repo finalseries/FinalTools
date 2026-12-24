@@ -28,8 +28,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
+      # Skipped by name: it reads the Calculator app of the machine, and the runner's Windows Server has none.
       - name: Crates
-        run: cargo test --locked --no-fail-fast --workspace --exclude finaltools
+        run: cargo test --locked --no-fail-fast --workspace --exclude finaltools -- --skip src13_packaged_calculator_has_name_and_icon
       - name: Launcher binary and version resource
         if: ${{ !cancelled() }}
         run: cargo test --locked --no-fail-fast -p finaltools --bin finaltools --test version_resource
