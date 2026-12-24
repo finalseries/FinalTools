@@ -675,11 +675,14 @@ fn asked(plugins: &[Plugin]) -> impl Iterator<Item = usize> + '_ {
 }
 
 /// The first word of the text and what follows it. A question mark the text begins with is a word of its own when a
-/// plug-in has it as a keyword.
+/// plug-in has it as a keyword, unless the whole word is one, as `?img` may be.
 fn split_word<'a>(plugins: &[Plugin], text: &'a str) -> (&'a str, &'a str) {
     let text = text.trim_start();
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    let plain = |s: &str| simplify(s).to_lowercase();
+    let is_keyword = |word: &str| plugins.iter().flat_map(|p| &p.keywords).any(|k| plain(k) == plain(word));
     let mark = text.chars().next().filter(|c| ASK_MARKS.contains(c) && plugins.iter().any(|p| has_mark(p, *c)));
-    let end = mark.map(char::len_utf8).or_else(|| text.find(char::is_whitespace)).unwrap_or(text.len());
+    let end = mark.filter(|_| !is_keyword(&text[..end])).map_or(end, char::len_utf8);
     (&text[..end], text[end..].trim_start())
 }
 
@@ -3214,6 +3217,16 @@ mod panel_tests {
         assert_eq!(rest_of(&plugins, "?"), "");
         assert_eq!(matches(&plugins, "img?a"), [], "only at the beginning");
         assert_eq!(asked(&plugins).next(), Some(1), "the first that has one");
+
+        // Another plug-in's keyword that begins with one stays whole.
+        let plugins = [plugin("ask", &["?", "\u{FF1F}"]), plugin("img", &["?img", "\u{FF1F}翻譯"])];
+        for (text, rest) in [("?img a.png", "a.png"), ("?IMG a.png", "a.png"), ("？翻译 a.png", "a.png"), ("?img", "")] {
+            let found = matches(&plugins, text);
+            assert_eq!((found[0].index, found[0].exact), (1, true), "{text}");
+            assert_eq!(rest_of(&plugins, text), rest, "{text}");
+        }
+        assert_eq!(matches(&plugins, "?imgs a")[0].index, 0);
+        assert_eq!(rest_of(&plugins, "?imgs a"), "imgs a");
     }
 
     #[test]
