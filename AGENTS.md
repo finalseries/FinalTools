@@ -22,8 +22,13 @@ The owner may let a pull request into `main` merge without their approval. It is
 3. **Open the PR** and fill in `Merge and review`, with each routine change listed for later spot checks.
 4. **Review.** Run `AI PR Review` with a model that did not write the code. Fix each blocker and review again.
    Done when its status is `success` on the current head. A push needs a new review.
-5. **Merge** with `gh pr merge <PR> --squash --auto`. GitHub waits for every required check.
-6. **Clean up** once `gh pr view <PR> --json state,headRefOid` says `MERGED` at your branch tip. From the main checkout run
+5. **Run it** when the change affects the interface or desktop behaviour, because CI never opens the program. Build the current head,
+   use the change as a person would, and post the screenshots, the commit and what you did with `gh pr comment <PR> --attach <file>`.
+   The PR is public, so run on a scratch `--data-dir` and capture only the program's own windows.
+   Done when a screenshot shows the result of each changed behaviour. A later push that changes the program needs a new run.
+   If you cannot run it, say why in the PR and leave the merge to the owner.
+6. **Merge** with `gh pr merge <PR> --squash --auto`. GitHub waits for every required check, but not for step 5.
+7. **Clean up** once `gh pr view <PR> --json state,headRefOid` says `MERGED` at your branch tip. From the main checkout run
    `git worktree remove <path>` and `git branch -D <branch>`.
 
 **When `redline-guard` fails, stop.** Report each finding, why the change needs it and a short diff summary, then wait for the owner.
