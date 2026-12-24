@@ -11,13 +11,13 @@ use ft_launcher_win::app::plugin_store::{install, record, text, zip};
 use ft_launcher_win::app::update_core::hex;
 use ft_launcher_win::app::update_win::crypto::{self, KeyPair};
 use ft_launcher_win::app::{STORE_TEST_FILE, WM_TEST_FORM, WM_TEST_SETTINGS};
-use ft_launcher_win::centre::general::ID_STORE;
+use ft_launcher_win::centre::general::{ID_PLUGIN_UPDATE, ID_STORE};
 use ft_launcher_win::centre::plugins::ids;
 use ft_launcher_win::windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use ft_launcher_win::windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use ft_launcher_win::windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
 };
 use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN};
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW};
@@ -41,6 +41,7 @@ fn shell_manifest() -> Manifest {
         author: "FinalTools".into(),
         description: "走查用的空壳插件。".into(),
         keywords: vec!["shell".into(), "空壳".into()],
+        amounts: Vec::new(),
         entry: "shell.exe".into(),
         permissions: Default::default(),
         panel: true,
@@ -143,9 +144,8 @@ fn choose(l: &Launcher, id: u32, row: usize) {
     unsafe { PostMessageW(Some(l.hwnd), WM_TEST_FORM, WPARAM(wp), LPARAM(0)) }.expect("the post");
 }
 
-/// The walk's pictures: with `FT_WALK_CAPTURES` naming a folder (outside the repository), the centre window's area
-/// of the screen is saved there as `<n>-<name>.png` after a short settle; without it nothing is captured. The window
-/// is this test's own and in front (the desk was checked clear before the run).
+/// The walk's pictures: with `FT_WALK_CAPTURES` naming a folder (outside the repository), the centre window
+/// is saved there as `<n>-<name>.png` after a short settle; without it nothing is captured.
 fn capture(l: &Launcher, name: &str) {
     let Ok(folder) = std::env::var("FT_WALK_CAPTURES") else { return };
     let Some(h) = windows_of_process(ft_launcher_win::centre::CLASS, l.pid()).into_iter().find(|h| is_shown(*h)) else { return };
@@ -156,21 +156,28 @@ fn capture(l: &Launcher, name: &str) {
     let _ = std::fs::write(std::path::Path::new(&folder).join(format!("{n:02}-{name}.png")), png(w, h_px, &bgra));
 }
 
-/// The screen's pixels under window `h`'s visible frame (DWM's extended frame bounds, so the invisible resize border
-/// and what lies behind it are left out), top row first, BGRA.
+/// Window `h` as it draws itself, whatever lies over it: a person's own windows may, and are never captured. Cut to its
+/// visible frame (DWM's extended frame bounds, so without the invisible resize border), top row first, BGRA.
 fn grab(h: HWND) -> Option<(u32, u32, Vec<u8>)> {
-    let mut r = RECT::default();
+    #[link(name = "user32")]
+    extern "system" {
+        fn PrintWindow(hwnd: HWND, hdc: HDC, flags: u32) -> i32;
+    }
+    /// What the graphics card draws too.
+    const PW_RENDERFULLCONTENT: u32 = 2;
+    let (mut all, mut r) = (RECT::default(), RECT::default());
     // SAFETY: plain queries and GDI objects made and released here, on a window of this test's own process.
-    unsafe {
+    let px = unsafe {
+        GetWindowRect(h, &mut all).ok()?;
         if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut r as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32).is_err() {
-            GetWindowRect(h, &mut r).ok()?;
+            r = all;
         }
-        let (w, ht) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
+        let (w, ht) = ((all.right - all.left).max(1), (all.bottom - all.top).max(1));
         let screen = GetDC(None);
         let mem = CreateCompatibleDC(Some(screen));
         let bmp = CreateCompatibleBitmap(screen, w, ht);
         let old = SelectObject(mem, bmp.into());
-        let ok = BitBlt(mem, 0, 0, w, ht, Some(screen), r.left, r.top, SRCCOPY).is_ok();
+        let ok = PrintWindow(h, mem, PW_RENDERFULLCONTENT) != 0;
         let mut info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -ht, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
         let mut px = vec![0u8; (w * ht * 4) as usize];
         let rows = GetDIBits(mem, bmp, 0, ht as u32, Some(px.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
@@ -178,8 +185,18 @@ fn grab(h: HWND) -> Option<(u32, u32, Vec<u8>)> {
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
-        (ok && rows == ht).then_some((w as u32, ht as u32, px))
+        (ok && rows == ht).then_some(px)?
+    };
+    // Both are in the screen's own pixels: `serial` makes this process per-monitor DPI aware. They were asked for one after
+    // the other, so a window that moved between may leave nothing to cut to.
+    let (left, top, right, bottom) = (r.left.max(all.left), r.top.max(all.top), r.right.min(all.right), r.bottom.min(all.bottom));
+    if left >= right || top >= bottom {
+        return None;
     }
+    let (w, ht) = ((right - left) as usize, (bottom - top) as usize);
+    let (x, y, row) = ((left - all.left) as usize, (top - all.top) as usize, (all.right - all.left) as usize);
+    let cut = (y..y + ht).flat_map(|n| px[(n * row + x) * 4..(n * row + x + w) * 4].iter().copied()).collect();
+    Some((w as u32, ht as u32, cut))
 }
 
 /// A PNG of BGRA pixels: RGB, 8 bits, the image data in stored (uncompressed) deflate blocks.
@@ -589,4 +606,74 @@ fn p02_the_input_window_follows_the_store_without_a_restart() {
     hidden(&l);
     close_settings(&l);
     l.quit_clean();
+}
+
+// ------------------------------------------------------------------------------------------ the updates nobody asks for
+
+/// 自动更新插件 in the real program: 0.1.0 put in from 商店; the switch on 常规 turned off and on, and kept in
+/// `plugins.json`; started again with the server listing 0.2.0, the program fetches the list by itself, and installs 0.2.0
+/// once nobody has touched the keyboard or mouse for a minute, which 已安装 says. The test touches nothing meanwhile; a person
+/// who does makes it wait, for [`AWAY_WAIT`] at most.
+#[test]
+fn p03_a_plug_in_is_updated_while_the_person_is_away() {
+    const AWAY_WAIT: std::time::Duration = std::time::Duration::from_secs(900);
+    let _one = serial();
+    let _desk = Desk::new();
+    let pair = KeyPair::generate().unwrap();
+    let old = package();
+    let server = Server::start(vec![]);
+    let (index_text, sig_text) = signed_index(&pair, &server.releases(), &old);
+    server.set(vec![(INDEX_PATH, Answer::ok(index_text)), (SIG_PATH, Answer::ok(sig_text)), (PACKAGE_PATH, Answer::ok(old))]);
+    let setup = Setup::new("plugins-p03");
+    let lines = format!("url\t{}\nkey\t{}\n", server.releases(), hex::encode(&pair.public().unwrap()));
+    std::fs::write(setup.data.join(STORE_TEST_FILE), &lines).unwrap();
+    let l = setup.start_test_build();
+    open_page(&l, &setup, text::STORE);
+    wait_store(&l, &setup, "the index fetched", |s| s.index == "ready:1" && s.job == "idle");
+    choose(&l, ids::STORE_LIST, 0);
+    query(&l, &setup, "its page", |m| headed(m, "空壳插件"));
+    click(&l, ids::GET);
+    query(&l, &setup, "what asks first", |m| says(m, text::TRUST));
+    click(&l, ids::INSTALL);
+    let has = |v: &'static str| move |s: &StoreLines| s.job == "idle" && s.plugins.iter().any(|p| p[0] == "shell" && p[1] == v && p[2] == "on");
+    wait_store(&l, &setup, "0.1.0 installed", has("0.1.0"));
+
+    // The switch: on at first, off and on again, each time in the file.
+    show_page(&l, &setup, "常规");
+    query(&l, &setup, "the switch and what it does", |m| says(m, text::AUTO_UPDATE_NOTE));
+    let kept = |on: bool| assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.auto_update == on)), "plugins.json says {on}");
+    kept(true);
+    capture(&l, "switch-on");
+    click(&l, ID_PLUGIN_UPDATE);
+    kept(false);
+    capture(&l, "switch-off");
+    click(&l, ID_PLUGIN_UPDATE);
+    kept(true);
+    close_settings(&l);
+    l.quit();
+
+    // Started again, and left alone.
+    let newer = Manifest { version: "0.2.0".into(), ..shell_manifest() };
+    let newer_package = package_of(&newer);
+    let (index2, sig2) = signed_index_of(&pair, &server.releases(), &newer, NEWER_PATH, &newer_package);
+    server.set(vec![(INDEX_PATH, Answer::ok(index2)), (SIG_PATH, Answer::ok(sig2)), (NEWER_PATH, Answer::ok(newer_package))]);
+    std::fs::write(setup.data.join(STORE_TEST_FILE), format!("{lines}auto\n")).unwrap();
+    let before = server.paths().len();
+    let l = setup.start_test_build();
+    open_page(&l, &setup, text::INSTALLED);
+    query(&l, &setup, "0.1.0 before", |m| m.values().any(|v| v.contains("空壳插件")));
+    assert_eq!(server.paths().len(), before, "nothing fetched for the page");
+    capture(&l, "before");
+    let folder = install::folder(&setup.data).join("shell").join(manifest::FILE);
+    let is_new = || std::fs::read_to_string(&folder).is_ok_and(|t| t.contains("0.2.0"));
+    assert!(wait_until(AWAY_WAIT, is_new), "0.2.0 came by itself; asked for: {:?}\n{}", server.paths(), person_report());
+    let v020 = ft_launcher_win::app::plugin_core::version::Version { major: 0, minor: 2, patch: 0 };
+    let s = wait_store(&l, &setup, "0.2.0 listed", has("0.2.0"));
+    assert_eq!(s.line, text::auto_updated(&[("空壳插件".to_string(), v020)]));
+    assert_eq!(server.paths()[before..], [INDEX_PATH, SIG_PATH, NEWER_PATH], "each once");
+    choose(&l, ids::INSTALLED_LIST, 0);
+    query(&l, &setup, "the page says so", |m| says(m, "0.2.0 · FinalTools") && says(m, &s.line));
+    capture(&l, "after");
+    close_settings(&l);
+    l.quit();
 }

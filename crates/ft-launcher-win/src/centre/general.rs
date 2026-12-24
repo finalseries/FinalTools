@@ -5,8 +5,8 @@
 //! The update's two switches (the owner's decisions 5, 6 and 10 of 2026-12-18) come after them through
 //! [`UpdateHooks`] of their own: 自动检查更新, 自动安装更新（闲置或退出时）, a note on what a check does, and a line that says
 //! why a click did nothing. They exist only when the app installed those hooks; the window's own tests see the page
-//! as it was. The plug-in store's switch (允许连接插件商店, plug-ins PR 3) follows them the same way, through
-//! [`StoreHooks`].
+//! as it was. The plug-in store's two (允许连接插件商店, plug-ins PR 3, and 自动更新插件) follow them the
+//! same way, through [`StoreHooks`].
 
 
 use std::cell::{Cell, RefCell};
@@ -23,8 +23,9 @@ pub const ID_TRAY: Id = 122;
 /// The update's two switches.
 pub const ID_AUTO_CHECK: Id = 123;
 pub const ID_AUTO_INSTALL: Id = 124;
-/// The plug-in store's switch.
+/// The plug-in store's two switches.
 pub const ID_STORE: Id = 125;
+pub const ID_PLUGIN_UPDATE: Id = 126;
 
 
 /// What the page shows: 托盘图标 as the preferences hold it, and the startup entry as the system holds it.
@@ -73,12 +74,19 @@ pub struct UpdateHooks {
     pub apply: fn(UpdateEdit) -> Result<Switches, String>,
 }
 
-/// What the store switch needs from the app: the switch as `plugins.json` holds it, and one click applied; `Err` is
-/// the line to show when nothing was written.
+/// The store's switches, as they stand or as a click asks for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreSwitches {
+    pub allowed: bool,
+    pub auto_update: bool,
+}
+
+/// What the store's switches need from the app: the switches as `plugins.json` holds them, and one click applied; `Err`
+/// is the line to show when nothing was written.
 #[derive(Clone, Copy)]
 pub struct StoreHooks {
-    pub current: fn() -> Option<bool>,
-    pub apply: fn(bool) -> Result<bool, String>,
+    pub current: fn() -> Option<StoreSwitches>,
+    pub apply: fn(StoreSwitches) -> Result<StoreSwitches, String>,
 }
 
 #[derive(Default)]
@@ -88,8 +96,8 @@ struct State {
     /// The update switches as last read; `None` when the app installed no [`UpdateHooks`].
     switches: Option<Switches>,
     update_line: String,
-    /// The store switch as last read; `None` when the app installed no [`StoreHooks`].
-    store: Option<bool>,
+    /// The store's switches as last read; `None` when the app installed no [`StoreHooks`].
+    store: Option<StoreSwitches>,
     store_line: String,
 }
 
@@ -108,7 +116,7 @@ fn update_hooks() -> Option<UpdateHooks> {
     UPDATE.with(|u| u.get())
 }
 
-/// Installs the store switch's hooks; from then on the page shows it. Called once, before the message loop.
+/// Installs the hooks of the store's switches; from then on the page shows them. Called once, before the message loop.
 pub fn install_store(hooks: StoreHooks) {
     STORE.with(|s| s.set(Some(hooks)));
 }
@@ -117,7 +125,7 @@ fn store_hooks() -> Option<StoreHooks> {
     STORE.with(|s| s.get())
 }
 
-fn store_now() -> Option<bool> {
+fn store_now() -> Option<StoreSwitches> {
     store_hooks().and_then(|h| (h.current)())
 }
 
@@ -215,9 +223,9 @@ pub fn clicked(event: &Event, now: &GeneralNow) -> Option<GeneralEdit> {
             }
             None
         }
-        Event::Click(ID_STORE) => {
-            if let Some(on) = STATE.with(|s| s.borrow().store) {
-                store_click(!on);
+        Event::Click(id @ (ID_STORE | ID_PLUGIN_UPDATE)) => {
+            if let Some(s) = STATE.with(|s| s.borrow().store) {
+                store_click(if *id == ID_STORE { StoreSwitches { allowed: !s.allowed, ..s } } else { StoreSwitches { auto_update: !s.auto_update, ..s } });
             }
             None
         }
@@ -225,14 +233,14 @@ pub fn clicked(event: &Event, now: &GeneralNow) -> Option<GeneralEdit> {
     }
 }
 
-/// The store switch clicked: applied through its hooks; the switch then shows what is stored, and the line says
-/// why when nothing was written.
-fn store_click(on: bool) {
+/// One of the store's switches clicked: applied through the hooks; both then show what is stored, and the line says why
+/// when nothing was written.
+fn store_click(asked: StoreSwitches) {
     let Some(hooks) = store_hooks() else { return };
-    let (store, line) = match (hooks.apply)(on) {
-        Ok(on) => (Some(on), String::new()),
+    let (store, line) = match (hooks.apply)(asked) {
+        Ok(switches) => (Some(switches), String::new()),
         Err(line) => {
-            crate::util::log(&format!("settings: the store switch click was refused: {line}"));
+            crate::util::log(&format!("settings: a store switch click was refused: {line}"));
             ((hooks.current)(), line)
         }
     };
@@ -278,10 +286,14 @@ pub fn items(now: &GeneralNow, out: &mut Vec<Item>) {
             out.push(kit::note(update_text::SWITCHES_NOTE));
             out.push(kit::warn(&s.update_line));
         }
-        if let Some(on) = s.store {
+        if let Some(switches) = s.store {
             out.push(Item::Gap);
-            out.push(kit::switch(ID_STORE, ft_plugin_store::text::SWITCH, on));
+            out.push(kit::switch(ID_STORE, ft_plugin_store::text::SWITCH, switches.allowed));
             out.push(kit::note(ft_plugin_store::text::SWITCH_NOTE));
+            if switches.allowed {
+                out.push(kit::switch(ID_PLUGIN_UPDATE, ft_plugin_store::text::AUTO_UPDATE, switches.auto_update));
+                out.push(kit::note(ft_plugin_store::text::AUTO_UPDATE_NOTE));
+            }
             out.push(kit::warn(&s.store_line));
         }
     });
@@ -299,6 +311,39 @@ mod tests {
 
     fn entry(matches_this: bool, approval: Approval) -> Option<Entry> {
         Some(Entry { exe: PathBuf::from(r"C:\FT\finaltools.exe"), matches_this, approval })
+    }
+
+    #[test]
+    fn the_stores_switches_show_what_is_stored_and_the_second_goes_with_the_first() {
+        thread_local! {
+            static STORED: Cell<StoreSwitches> = const { Cell::new(StoreSwitches { allowed: true, auto_update: true }) };
+        }
+        install_store(StoreHooks {
+            current: || Some(STORED.with(|s| s.get())),
+            apply: |asked| {
+                if !asked.allowed && !asked.auto_update {
+                    return Err("no".into());
+                }
+                STORED.with(|s| s.set(asked));
+                Ok(asked)
+            },
+        });
+        enter();
+        let now = with(None);
+        let click = |id| assert_eq!(clicked(&Event::Click(id), &now), None);
+        let shown = || {
+            let mut out = Vec::new();
+            items(&now, &mut out);
+            [ID_STORE, ID_PLUGIN_UPDATE].map(|want| out.iter().find_map(|i| matches!(i, Item::Switch { id, .. } if *id == want).then(|| matches!(i, Item::Switch { on: true, .. }))))
+        };
+        assert_eq!(shown(), [Some(true), Some(true)]);
+        click(ID_PLUGIN_UPDATE);
+        assert_eq!(shown(), [Some(true), Some(false)]);
+        click(ID_STORE);
+        assert_eq!((shown(), STATE.with(|s| s.borrow().store_line.clone())), ([Some(true), Some(false)], "no".into()), "refused: as stored");
+        click(ID_PLUGIN_UPDATE);
+        click(ID_STORE);
+        assert_eq!(shown(), [Some(false), None], "nothing to update from");
     }
 
     #[test]

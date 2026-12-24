@@ -48,6 +48,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::manifest::{self, is_device_name, is_id, Plugin};
+use ft_plugin_core::version::Version;
 
 use crate::package::Package;
 use crate::record::{self, Record};
@@ -808,6 +809,8 @@ pub struct Found {
     pub plugin: Result<Plugin, String>,
     /// It does not load because it was built for an earlier host API: it wants an update, and is not damaged.
     pub outdated: bool,
+    /// The version of an outdated one, if its manifest says one that can be read.
+    pub outdated_version: Option<Version>,
     /// The folder's [`MARK`], if it holds a readable one.
     pub mark: Option<String>,
     /// The folder's [`KEPT`], if it holds a readable one.
@@ -855,7 +858,7 @@ fn found_in(fs: &dyn Fs, plugins: &Path, names: Vec<String>) -> (Vec<Found>, Vec
         .filter(|n| is_id(n))
         .map(|id| {
             let dir = plugin_dir(plugins, &id);
-            let mut outdated = false;
+            let (mut outdated, mut outdated_version) = (false, None);
             let plugin = (|| {
                 let bytes = fs.read(&dir.join(manifest::FILE), manifest::MAX_MANIFEST).map_err(|e| format!("{} not read ({e})", manifest::FILE))?;
                 if bytes.len() > manifest::MAX_MANIFEST {
@@ -867,10 +870,11 @@ fn found_in(fs: &dyn Fs, plugins: &Path, names: Vec<String>) -> (Vec<Found>, Vec
                     if matches!(r, manifest::Refusal::Api(api) if api < ft_plugin_core::API) {
                         // An update would put another plug-in in its place, were it not the one the folder is named for.
                         let of: Option<manifest::Manifest> = serde_json::from_str(text).ok();
-                        if let Some(m) = of.filter(|m| m.id != id) {
+                        if let Some(m) = of.as_ref().filter(|m| m.id != id) {
                             return not_its(&m.id);
                         }
                         outdated = true;
+                        outdated_version = of.and_then(|m| Version::parse(&m.version));
                     }
                     r.to_string()
                 })?;
@@ -889,7 +893,7 @@ fn found_in(fs: &dyn Fs, plugins: &Path, names: Vec<String>) -> (Vec<Found>, Vec
             };
             let kept = read_if_there(fs, &dir.join(KEPT), MAX_MARK).ok().flatten().filter(|k| k.len() <= MAX_MARK).and_then(|k| String::from_utf8(k).ok());
             let place = fs.place(&dir).ok();
-            (Found { id, plugin, outdated, mark, kept, place }, known)
+            (Found { id, plugin, outdated, outdated_version, mark, kept, place }, known)
         })
         .unzip()
 }

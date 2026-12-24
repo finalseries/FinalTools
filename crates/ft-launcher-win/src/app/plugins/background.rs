@@ -53,11 +53,23 @@ enum State {
     Down,
 }
 
+impl Resident {
+    /// Whether it has nothing to do; `None` when it does not run.
+    fn rests(&self) -> Option<bool> {
+        let State::Runs { status, .. } = &self.state else { return None };
+        Some(status.stays() && status.is_idle() && !status.windows.load(Ordering::Acquire))
+    }
+}
+
 impl Background {
     /// How many of the running ones have nothing to do and are nothing the person would miss: they hold up no update.
     pub(super) fn resting(&self) -> usize {
-        let rests = |s: &Status| s.stays() && s.is_idle() && !s.windows.load(Ordering::Acquire);
-        self.list.iter().filter(|r| matches!(&r.state, State::Runs { status, .. } if rests(status))).count()
+        self.list.iter().filter(|r| r.rests() == Some(true)).count()
+    }
+
+    /// Whether plug-in `id` runs here and is not one of those.
+    pub(super) fn works(&self, id: &str) -> bool {
+        self.list.iter().any(|r| r.plugin.id == id && r.rests() == Some(false))
     }
 
     /// Whether process `run` goes on when its panel closes.
@@ -381,12 +393,12 @@ mod tests {
         let data = echo("background-panels", KEPT);
         let mut p = begun(&data, Limits::default());
         soon("it is ready", || the(&p).1);
-        assert!(!p.is_open() && !p.busy(), "it runs, and is idle");
+        assert!(!p.is_open() && !p.busy() && !p.in_use("echo"), "it runs, and is idle");
         let stop = the(&p).0.clone();
         assert!(p.running()[0].1.is_some_and(|m| m > 0));
         open(&mut p, "echo !save a key ;");
         assert!(echoed(&p).ends_with("Saved"), "{}", echoed(&p));
-        assert!(p.busy(), "a panel is open");
+        assert!(p.busy() && p.in_use("echo") && !p.in_use("other"), "a panel is open");
         p.set_dark(true);
         p.input("!where");
         p.settle();
@@ -626,7 +638,7 @@ mod tests {
         command("tick 0");
         assert!(p.open_row(0, "echo").is_some());
         soon("it is done with the open", || the(&p).1);
-        assert!(p.busy(), "the person may have work in its window");
+        assert!(p.busy() && p.in_use("echo"), "the person may have work in its window");
         command("close");
         assert!(p.open_row(0, "echo").is_some());
         soon("it said that it is done", || !p.busy());

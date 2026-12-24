@@ -1,5 +1,5 @@
-//! `plugins.json` in the data folder: the store switch (允许连接插件商店, on by default) and each installed plug-in's
-//! settings (the keywords the person chose over the manifest's; whether it is turned off is the plug-ins folder's
+//! `plugins.json` in the data folder: the store switch (允许连接插件商店) and 自动更新插件, both on by default, and each
+//! installed plug-in's settings (the keywords the person chose over the manifest's; whether it is turned off is the plug-ins folder's
 //! `disabled.txt`, [`crate::install::DISABLED`]). Its own file, outside `preferences.json`
 //! and outside the backup, in the same outer shape as the other settings files (`{ "v": 1, "data": { ... } }`), as
 //! `update.json` is. A file that cannot be read gives the defaults; the app logs it. Taking a plug-in out removes
@@ -46,13 +46,16 @@ fn yes() -> bool {
 pub struct Record {
     #[serde(default = "yes")]
     pub store_allowed: bool,
+    /// Whether plug-ins of the store are updated without being asked ([`crate::auto`]).
+    #[serde(default = "yes")]
+    pub auto_update: bool,
     #[serde(default)]
     pub plugins: BTreeMap<String, Settings>,
 }
 
 impl Default for Record {
     fn default() -> Record {
-        Record { store_allowed: true, plugins: BTreeMap::new() }
+        Record { store_allowed: true, auto_update: true, plugins: BTreeMap::new() }
     }
 }
 
@@ -161,9 +164,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_defaults_are_the_switch_on_and_no_plug_ins() {
+    fn the_defaults_are_the_switches_on_and_no_plug_ins() {
         let r = Record::default();
-        assert!(r.store_allowed && r.plugins.is_empty());
+        assert!(r.store_allowed && r.auto_update && r.plugins.is_empty());
         assert_eq!(r.settings("echo"), Settings::default());
         assert_eq!(decode(r#"{"v":1,"data":{}}"#), Ok(Record::default()));
         assert_eq!(decode(r#"{"v":1,"data":{"plugins":{"echo":{}}}}"#).unwrap().settings("echo"), Settings::default());
@@ -171,7 +174,7 @@ mod tests {
 
     #[test]
     fn the_file_round_trips_and_a_bad_one_says_why() {
-        let mut r = Record { store_allowed: false, ..Record::default() };
+        let mut r = Record { store_allowed: false, auto_update: false, ..Record::default() };
         r.set_keywords("echo", Some(vec!["e".into(), "回声".into()]), Some("1")).unwrap();
         r.plugins.insert("unit".into(), Settings { install: Some("7".into()), ..Settings::default() });
         let text = encode(&r);
