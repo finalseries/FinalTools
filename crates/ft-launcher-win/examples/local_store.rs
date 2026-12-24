@@ -43,6 +43,7 @@ fn main() {
         permissions: Default::default(),
         panel: true,
         background: false,
+        large: false,
         icon: None,
     };
     let text = manifest::encode(&m);

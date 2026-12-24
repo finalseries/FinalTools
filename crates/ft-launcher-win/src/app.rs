@@ -25,6 +25,7 @@ use ft_clip_win::paste::Delivered;
 use ft_clip_win::tap::{self, Brought, Tap};
 use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::chip;
+use ft_common::placement::{enlarged, LARGE_PANEL_SURFACE};
 use ft_launcher_core::placement::{slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::{
@@ -5371,14 +5372,32 @@ fn height_for(a: &App, p: &ft_launcher_core::placement::Placement) -> i32 {
     }
 }
 
+/// Where the window goes for the launcher's placement `p`: there, or larger around it while it shows a large panel.
+fn shown_at(a: &App, p: ft_launcher_core::placement::Placement) -> ft_launcher_core::placement::Placement {
+    let monitor = a.monitors.infos.get(p.monitor).filter(|_| panel_shows(a) && a.plugins.is_large());
+    monitor.map_or(p, |m| enlarged(&p, LARGE_PANEL_SURFACE, m))
+}
+
+/// How far left of the launcher's place the window is, for a large panel.
+fn left_of_launcher(a: &App) -> i32 {
+    a.session.placement().map_or(0, |p| p.x - shown_at(a, *p).x)
+}
+
 fn place(p: ft_launcher_core::placement::Placement) {
+    let p = with(|a| shown_at(a, p)).unwrap_or(p);
     let h = with(|a| height_for(a, &p)).unwrap_or_else(|| window_height(&p, 1));
     gui::place_at(p.x, p.y, p.width, h);
 }
 
 fn resize(p: ft_launcher_core::placement::Placement) {
-    let h = with(|a| height_for(a, &p)).unwrap_or_else(|| window_height(&p, 1));
-    gui::set_height(h);
+    let at = with(|a| shown_at(a, p)).unwrap_or(p);
+    let h = with(|a| height_for(a, &at)).unwrap_or_else(|| window_height(&at, 1));
+    if gui::width() == at.width {
+        gui::set_height(h);
+    } else {
+        // A large panel came or went.
+        gui::place_at(at.x, at.y, at.width, h);
+    }
 }
 
 /// The open panel changed: the window takes its height and draws it.

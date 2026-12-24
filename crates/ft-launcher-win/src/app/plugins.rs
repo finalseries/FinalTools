@@ -2608,10 +2608,11 @@ impl Plugins {
     /// The panel's picture for the window while one is open: the plug-in's tree, or 正在打开插件… until it comes.
     pub fn panel_scene(&self) -> Option<PanelScene> {
         let open = self.open.as_ref()?;
+        let large = self.is_large();
         let Some(tree) = open.tree.clone() else {
             let text = if open.calls.is_some() { STARTING } else { "" };
             let root = Node { id: "starting".into(), kind: Kind::Text { text: text.into(), style: TextStyle::Hint } };
-            return Some(PanelScene { tree: Rc::new(Tree { root }), pictures: Vec::new(), notice: open.notice.clone() });
+            return Some(PanelScene { tree: Rc::new(Tree { root }), pictures: Vec::new(), notice: open.notice.clone(), large });
         };
         let mut pictures = Vec::new();
         collect_pictures(&tree.root, &mut |k| {
@@ -2625,7 +2626,12 @@ impl Plugins {
                 }
             }
         });
-        Some(PanelScene { tree, pictures, notice: open.notice.clone() })
+        Some(PanelScene { tree, pictures, notice: open.notice.clone(), large })
+    }
+
+    /// Whether the open panel's plug-in asked for a large one, from the moment it opens.
+    pub fn is_large(&self) -> bool {
+        self.open_plugin().is_some_and(|p| p.large)
     }
 
     /// The height the open panel asks for under the input row, in logical units.
@@ -3048,6 +3054,7 @@ mod panel_tests {
             entry: "p.exe".into(),
             panel: true,
             background: false,
+            large: false,
             icon: None,
         }
     }
@@ -8272,6 +8279,7 @@ mod tests {
             permissions: Default::default(),
             panel: true,
             background: false,
+            large: false,
             icon: None,
         }
     }

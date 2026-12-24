@@ -255,6 +255,7 @@ fn as_manifest(e: &EntryFile) -> Manifest {
         permissions: e.permissions.clone(),
         panel: e.panel,
         background: e.background,
+        large: false,
         icon: None,
     }
 }

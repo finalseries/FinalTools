@@ -54,6 +54,7 @@ impl MockRuntime {
             entry: "mock.exe".into(),
             panel: true,
             background: false,
+            large: false,
             icon: None,
         };
         MockRuntime { plugins: vec![plugin] }

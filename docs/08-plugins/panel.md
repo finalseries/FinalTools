@@ -64,6 +64,11 @@ its rows up to six, a document and a toggle by about how wide their characters a
 so that the menu has room. The app sizes the window to the input row plus that, within the placement's maximum height,
 and the panel scrolls for whatever wraps longer than the estimate.
 
+**Large panels.** A plug-in whose manifest says `large` gets a window 800 units wide and up to 12 lines of 44 units high under the
+input row (`LARGE_PANEL_SURFACE`), from the moment it opens until its panel closes or a confirm step covers it. The window grows to both sides of the
+launcher's place and down, within the work area, so the input row stays at its height on the screen (`placement::enlarged`); the place that is
+remembered is always the launcher's. When the tree has one list, the list shows as many rows as everything else leaves room for, at least six.
+
 ## 3. Keyboard and focus
 
 The focus is GPUI's own. The input box, the enabled buttons, sliders, choices, selects and toggles, the text fields and areas, the lists with rows and the galleries with tiles are the stops,

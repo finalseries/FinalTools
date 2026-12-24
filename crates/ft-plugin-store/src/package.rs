@@ -201,6 +201,7 @@ pub(crate) mod tests {
             permissions: Default::default(),
             panel: true,
             background: false,
+            large: false,
             icon: None,
         }
     }
