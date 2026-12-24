@@ -16,6 +16,7 @@
 #   path rules     a changed path (added, modified or deleted)
 #   deleted rules  a deleted path
 #   added rules    an added line
+#   added-code     an added line outside Rust test code, or more such lines than before
 #   keep rules     a changed file with fewer matching lines than before
 # Output names the file, line number and rule. It never prints the line itself,
 # which may hold a credential.
@@ -71,7 +72,8 @@ esac
 # ---------------------------------------------------------------- rules
 
 approvers=() strict=() excepts=()
-path_n=() path_re=() deleted_n=() deleted_re=() added_n=() added_re=() keep_n=() keep_re=()
+path_n=() path_re=() deleted_n=() deleted_re=() added_n=() added_re=()
+code_n=() code_re=() keep_n=() keep_re=()
 
 # "<key> <rest>" lines; '#' starts a comment line; blanks at both ends go.
 # Calls <handler> <key> <rest> for each.
@@ -96,7 +98,7 @@ rule_line() {
   case "$key" in
     approver) approvers+=("$rest"); return ;;
     except) name=except re=$rest ;;
-    path | deleted | added | keep)
+    path | deleted | added | added-code | keep)
       name=${rest%%[[:space:]]*}
       re=${rest#"$name"}
       re="${re#"${re%%[![:space:]]*}"}"
@@ -111,6 +113,7 @@ rule_line() {
     path) path_n+=("$name"); path_re+=("$re") ;;
     deleted) deleted_n+=("$name"); deleted_re+=("$re") ;;
     added) added_n+=("$name"); added_re+=("$re") ;;
+    added-code) code_n+=("$name"); code_re+=("$re") ;;
     keep) keep_n+=("$name"); keep_re+=("$re") ;;
   esac
 }
@@ -165,6 +168,25 @@ blob_to() {
   esac
 }
 
+# without_tests <path> <file> <out>: the file with its Rust test code blanked, line numbers kept.
+# Test code is a .rs file in a tests/ directory that is not below a src/, and an inline module
+# whose #[cfg(test)] and "mod name {" start in the first column. The module ends at the first
+# line that starts there with a "}", an attribute or an item. So text in a string can end it
+# early, which reports too much. Every other layout, such as "mod tests;", counts as shipped code.
+without_tests() {
+  if [[ $1 =~ (^|/)tests/.*\.rs$ && ! $1 =~ (^|/)src/ ]]; then : >"$3"; return; fi
+  if [[ $1 != *.rs ]]; then cat "$2" >"$3"; return; fi
+  awk '
+    { line = $0; sub(/\r$/, "", line) }
+    inside && line ~ /^(}|#|(pub|fn|use|mod|impl|struct|enum|union|const|static|type|trait|unsafe|extern|async|macro_rules)([^A-Za-z0-9_]|$))/ { inside = 0 }
+    inside { print ""; next }
+    { print }
+    line == "#[cfg(test)]" { marked = 1; next }
+    marked && line ~ /^#\[.*\]$/ { next }
+    marked && line ~ /^(pub(\([a-z]+\))? )?mod [A-Za-z0-9_]+ \{$/ { inside = 1 }
+    { marked = 0 }' "$2" >"$3" || die "awk failed"
+}
+
 printf 'redline-guard: base %s, merge base %s, head %s, rule set %s\n' "$base_sha" "$mb" "$head_sha" "$project"
 
 git diff --raw -z --no-abbrev --no-renames "$mb" "$head_sha" >"$work/raw" || die "git diff failed"
@@ -207,6 +229,25 @@ while IFS= read -r -d '' meta; do
 
   blob_to "$work/old" "$omode" "$osha"
   blob_to "$work/new" "$nmode" "$nsha"
+  if [ "${#code_re[@]}" -gt 0 ]; then
+    without_tests "$path" "$work/old" "$work/old-code"
+    without_tests "$path" "$work/new" "$work/new-code"
+    # The added lines among them, each still at its line number.
+    awk 'FILENAME == ARGV[1] { added[$1]; next } { print (FNR in added) ? $0 : "" }' \
+      "$work/numbers" "$work/new-code" >"$work/added-code" || die "awk failed"
+  fi
+  for i in ${code_re[@]+"${!code_re[@]}"}; do
+    grep_to "$work/found" -anE -e "${code_re[i]}" "$work/added-code"
+    while IFS=: read -r at _; do
+      hit "${code_n[i]}" "$path" "$at" "added a line this rule covers"
+    done <"$work/found"
+    [ ! -s "$work/found" ] || continue
+    # Test code can become shipped code without an added line, when its #[cfg(test)] goes.
+    grep_to "$work/n-old" -acE -e "${code_re[i]}" "$work/old-code"
+    grep_to "$work/n-new" -acE -e "${code_re[i]}" "$work/new-code"
+    was=$(cat "$work/n-old") now=$(cat "$work/n-new")
+    [ "$now" -le "$was" ] || hit "${code_n[i]}" "$path" 0 "matching lines outside test code went from $was to $now"
+  done
   for i in ${keep_re[@]+"${!keep_re[@]}"}; do
     grep_to "$work/n-old" -acE -e "${keep_re[i]}" "$work/old"
     grep_to "$work/n-new" -acE -e "${keep_re[i]}" "$work/new"
