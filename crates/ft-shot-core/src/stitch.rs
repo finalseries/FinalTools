@@ -251,8 +251,7 @@ impl<'a> Pair<'a> {
             }
             let pair = if up > 0 { self } else { &back };
             match pair.verify(up.unsigned_abs()) {
-                // Whatever moved by one row, more than that moved further.
-                None => break,
+                None => (),
                 Some(_) if up < 0 => return Match::Behind,
                 Some(shift) => return Match::Up(shift),
             }
@@ -293,7 +292,8 @@ impl<'a> Pair<'a> {
         let stays = self.staying(up, first, last);
         // A band that rolls has more above and below it that stays than bars
         // take up. A side bar is no such bar, however long it is.
-        let side = |s: usize| !shift.moving[s] && stays[s] >= PROOF;
+        let few = PROOF.min((last - first) / 8).max(2);
+        let side = |s: usize| !shift.moving[s] && stays[s] >= few;
         let bars = (0..height)
             .filter(|y| !(first..=last + up).contains(y))
             .filter(|&y| {
@@ -317,7 +317,8 @@ impl<'a> Pair<'a> {
             let top = gone.next();
             let count = usize::from(top.is_some()) + gone.clone().count();
             let high = top.zip(gone.next_back()).map_or(0, |(top, end)| end - top);
-            let page = count >= PROOF && high * 4 >= last - first;
+            // However little there is, it is all over the strip.
+            let page = high > 0 && high * 4 >= last - first;
             against += usize::from(side(s) || page);
             others += count;
         }

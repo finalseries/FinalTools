@@ -358,6 +358,38 @@ fn one_row_needs_more_strips_that_move_than_stay() {
     assert!(matches!(step, Step::Still | Step::Lost), "{step:?}");
 }
 
+/// The least height there is, and little on the page beside the strip.
+#[test]
+fn a_low_frame_with_little_on_it_is_told_apart_too() {
+    for every in [4, 8, 16] {
+        for by in [2, 8, 16] {
+            let view = |top: usize| {
+                drawn(64, |strip, y| match strip {
+                    1 => Some(y + top),
+                    _ => (y % every == 0).then_some(3_000 + y + top * 1_000),
+                })
+            };
+            let mut stitcher = Stitcher::new(W, 64, &view(0)).unwrap();
+            assert_eq!(stitcher.feed(&view(by)), Ok(Step::Lost), "{every} {by}");
+        }
+    }
+}
+
+/// The side bar goes two rows while the page goes one.
+#[test]
+fn a_side_bar_that_is_faster_does_not_stop_the_page() {
+    let view = |top: usize| {
+        drawn(240, |strip, y| match strip {
+            0 => Some(5_000 + y + 2 * top),
+            _ => Some(y + top),
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    for top in 1..4 {
+        assert_eq!(stitcher.feed(&view(top)), Ok(Step::Added(1)));
+    }
+}
+
 /// Rows of one colour each, so none of them has anything on it.
 #[test]
 fn another_shade_beside_a_strip_that_rolls_is_no_scroll() {
