@@ -572,6 +572,7 @@ fn the_scan_tells_an_outdated_plug_in_from_a_broken_one() {
     let found = scan(&fs, &plugins()).unwrap();
     assert!(found.iter().all(|f| f.plugin.is_err()));
     assert_eq!(found.iter().map(|f| (f.id.as_str(), f.outdated)).collect::<Vec<_>>(), [("newer", false), ("older", true), ("torn", false)]);
+    assert_eq!(found.iter().map(|f| f.outdated_version.map(|v| v.to_string())).collect::<Vec<_>>(), [None, Some(package::tests::manifest().version), None]);
 }
 
 /// A folder the store did not make runs once the person allowed that folder: not one put in its place later.

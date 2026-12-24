@@ -86,6 +86,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::centre as settings;
+use crate::centre::general::StoreSwitches;
 use crate::centre::plugins::{BrokenNow, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsNow};
 use crate::util::log;
 
@@ -105,6 +106,7 @@ use ft_ui::picture::Picture;
 use ft_ui::plugin_panel::{self, Notice, PanelEvent, PanelScene};
 
 mod amount;
+pub(super) mod auto;
 mod background;
 mod kept;
 #[cfg(any(test, feature = "desktop-tests"))]
@@ -2134,6 +2136,15 @@ impl Plugins {
     pub(super) fn busy(&self) -> bool {
         self.is_open() || self.pending != 0 || self.alive.load(Ordering::Acquire) > self.background.resting()
             || LIVE.with(|live| live.try_borrow().map_or(true, |state| state.as_ref().is_some_and(|s| s.job.is_some())))
+    }
+
+    /// Whether plug-in `id` is open or at work, or may be: its files are then not changed unasked.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(super) fn in_use(&self, id: &str) -> bool {
+        self.open_plugin().is_some_and(|p| p.id == id)
+            || self.pending != 0
+            || self.closing.iter().any(|(w, stop)| w == id && !stop.is_gone(Duration::ZERO))
+            || self.background.works(id)
     }
 
     /// The open plug-in's manifest.
@@ -4608,9 +4619,9 @@ mod panel_tests {
     /// A server of the test's own on 127.0.0.1: each connection's request (head and body) is read and kept, then
     /// `reply` answers on the stream.
     /// The requests a test's server read: each one's head and body.
-    type Requests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+    pub(super) type Requests = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
-    fn local_server(reply: impl Fn(&str, &[u8], &mut std::net::TcpStream) + Send + Sync + 'static) -> (u16, Requests) {
+    pub(super) fn local_server(reply: impl Fn(&str, &[u8], &mut std::net::TcpStream) + Send + Sync + 'static) -> (u16, Requests) {
         use std::io::Read as _;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
         let port = listener.local_addr().unwrap().port();
@@ -5198,7 +5209,7 @@ mod panel_tests {
     // which reads them again; no restart.
 
     /// The store's state over the data folder `data`, as its start leaves it (no network, nothing fetched).
-    fn store_over(data: &Path) {
+    pub(super) fn store_over(data: &Path) {
         let live = Live {
             releases: None,
             user_agent: "FinalTools/0.0.0".into(),
@@ -5221,6 +5232,7 @@ mod panel_tests {
             cancel: Arc::new(AtomicBool::new(false)),
             wanted: Wanted::default(),
             pictures: StorePictures::default(),
+            auto: auto::Unasked::default(),
         };
         LIVE.with(|l| *l.borrow_mut() = Some(live));
         rescan();
@@ -6705,7 +6717,8 @@ mod panel_tests {
 pub(super) const WM_PLUGINS: u32 = WM_APP + 0x3E;
 
 /// Test builds only: a file in the data folder that points the store at a server of the test's own, one line per
-/// setting: `url\t<releases address>` (a loopback address; anything else is refused) and `key\t<64 bytes of hex>`.
+/// setting: `url\t<releases address>` (a loopback address; anything else is refused), `key\t<64 bytes of hex>` and
+/// `auto` (自动更新插件 runs, which it does not otherwise).
 /// Read once at start; a normal build never reads it. Without the file, or without a `url` line, a test build's
 /// store reaches no network at all.
 #[cfg(feature = "desktop-tests")]
@@ -6983,7 +6996,7 @@ struct Live {
     /// last read; a read that fails keeps what was read before, and `None` until one succeeds (each plug-in is shown
     /// 状态未知, never on).
     disabled: Option<Vec<String>>,
-    index: Option<(Index, u64)>,
+    index: Option<(Index, Instant)>,
     /// The last fetch failed; with an index in hand, the page shows that index under a 刷新失败 line.
     index_failed: Option<FetchFailure>,
     job: Option<Job>,
@@ -6999,6 +7012,8 @@ struct Live {
     cancel: Arc<AtomicBool>,
     wanted: Wanted,
     pictures: StorePictures,
+    /// 自动更新插件.
+    auto: auto::Unasked,
 }
 
 impl Live {
@@ -7055,10 +7070,6 @@ thread_local! {
     static LIVE: RefCell<Option<Live>> = const { RefCell::new(None) };
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
 /// `plugins/disabled.txt` as it is on disk; `None`, logged, when it cannot be read (never taken for an empty list).
 fn read_disabled(fs: &dyn Fs, plugins_dir: &Path) -> Option<Vec<String>> {
     install::read_disabled(fs, plugins_dir)
@@ -7089,18 +7100,19 @@ fn read_record(file: &Path) -> (Record, bool) {
 struct Setting {
     releases: Option<String>,
     key: Option<[u8; 64]>,
+    auto_update: bool,
 }
 
 /// A normal build: the one address, unless 03's gate places this copy as a development build, which reaches nothing.
 #[cfg(not(feature = "desktop-tests"))]
 fn setting(_data_dir: &Path, place: Place) -> Setting {
-    Setting { releases: (place != Place::Development).then(|| ft_plugin_store::RELEASES.to_string()), key: PUBLIC_KEY }
+    Setting { releases: (place != Place::Development).then(|| ft_plugin_store::RELEASES.to_string()), key: PUBLIC_KEY, auto_update: true }
 }
 
 /// A test build: no network unless the test file names a loopback server.
 #[cfg(feature = "desktop-tests")]
 fn setting(data_dir: &Path, _place: Place) -> Setting {
-    let mut s = Setting { releases: None, key: PUBLIC_KEY };
+    let mut s = Setting { releases: None, key: PUBLIC_KEY, auto_update: false };
     let Ok(text) = std::fs::read_to_string(data_dir.join(TEST_FILE)) else {
         log(&format!("plugins: no {TEST_FILE}: a test build's store reaches no network"));
         return s;
@@ -7113,6 +7125,7 @@ fn setting(data_dir: &Path, _place: Place) -> Setting {
                 Some(k) => s.key = Some(k),
                 None => log(&format!("plugins: {TEST_FILE}: the key is not 64 bytes of hex; the build's own stays")),
             },
+            ("auto", _) => s.auto_update = true,
             _ => log(&format!("plugins: {TEST_FILE}: a line not understood")),
         }
     }
@@ -7135,7 +7148,7 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
     let local_app_data = crate::storage::default_data_dir().parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
     let exe = std::env::current_exe().ok();
     let place = policy::place(exe.as_deref(), &local_app_data, dev_build, data_dir_given);
-    let Setting { releases, key } = setting(data_dir, place);
+    let Setting { releases, key, auto_update } = setting(data_dir, place);
     let plugins_dir = install::folder(data_dir);
     let record_file = data_dir.join(record::FILE);
     let (mut record, record_known) = read_record(&record_file);
@@ -7171,9 +7184,10 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         }
     }
     log(&format!(
-        "plugins: {} installed, 允许连接插件商店 {}, network {}, key {}",
+        "plugins: {} installed, 允许连接插件商店 {}, 自动更新插件 {}, network {}, key {}",
         found.len(),
         if record.store_allowed { "on" } else { "off" },
+        if record.auto_update { "on" } else { "off" },
         if releases.is_some() { "to the plug-in repository" } else { "none" },
         if key.is_some() { "present" } else { "none" }
     ));
@@ -7199,6 +7213,7 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         cancel: Arc::new(AtomicBool::new(false)),
         wanted: Wanted::default(),
         pictures: StorePictures::default(),
+        auto: auto::Unasked::new(auto_update),
     };
     LIVE.with(|l| *l.borrow_mut() = Some(live));
     if !forgotten.is_empty() || !recorded.is_empty() {
@@ -7314,8 +7329,18 @@ pub(super) fn drain() {
                         Err(FetchFailure::Cancelled) => log("plugins: the index fetch was stopped"),
                         Err(why) => log(&format!("plugins: the index was not taken: {why:?}{}", if l.index.is_some() { "; the last list stays" } else { "" })),
                     }
-                    take_index(&mut l.index, &mut l.index_failed, result, now_secs());
+                    match &result {
+                        Ok(_) => l.auto.done.clear(),
+                        Err(why) => auto::check_failed(l, why),
+                    }
+                    // The pages do not hear of a failure of one nobody asked for.
+                    if !std::mem::take(&mut l.auto.step) || result.is_ok() {
+                        take_index(&mut l.index, &mut l.index_failed, result, auto::now());
+                    }
                 });
+                if with_live(|l| std::mem::take(&mut l.auto.again)).unwrap_or(false) {
+                    start_index();
+                }
                 fetch_pictures();
             }
             Arrived::Package(id, result) => {
@@ -7327,6 +7352,12 @@ pub(super) fn drain() {
                     (name, l.job_stop.load(Ordering::SeqCst) || !l.record.store_allowed)
                 })
                 .unwrap_or_default();
+                if with_live(|l| std::mem::take(&mut l.auto.step)).unwrap_or(false) {
+                    auto::fetched(&id, result, stopped);
+                    go_on();
+                    changed();
+                    continue;
+                }
                 match result {
                     // The switch was turned off while the package came: nothing of it is installed, even whole.
                     _ if stopped => {
@@ -7485,7 +7516,7 @@ fn say(text: &str) {
 
 /// A fetch's result into the state: a verified index replaces the one in hand and clears the failure; a failure is
 /// kept beside the index in hand (which stays shown); a stopped fetch changes nothing.
-fn take_index(index: &mut Option<(Index, u64)>, failed: &mut Option<FetchFailure>, result: Result<Index, FetchFailure>, now: u64) {
+fn take_index(index: &mut Option<(Index, Instant)>, failed: &mut Option<FetchFailure>, result: Result<Index, FetchFailure>, now: Instant) {
     match result {
         Ok(i) => {
             *index = Some((i, now));
@@ -7497,10 +7528,10 @@ fn take_index(index: &mut Option<(Index, u64)>, failed: &mut Option<FetchFailure
 }
 
 /// The index as the pages show it.
-fn index_now(fetching: bool, index: &Option<(Index, u64)>, failed: &Option<FetchFailure>, now: u64) -> IndexNow {
+fn index_now(fetching: bool, index: &Option<(Index, Instant)>, failed: &Option<FetchFailure>, now: Instant) -> IndexNow {
     match (fetching, index, failed) {
         (true, _, _) => IndexNow::Fetching,
-        (_, Some((i, at)), failed) => IndexNow::Ready { entries: i.plugins.clone(), age_secs: now.saturating_sub(*at), refresh_failed: failed.as_ref().map(FetchFailure::line) },
+        (_, Some((i, at)), failed) => IndexNow::Ready { entries: i.plugins.clone(), age_secs: now.saturating_duration_since(*at).as_secs(), refresh_failed: failed.as_ref().map(FetchFailure::line) },
         (_, None, Some(f)) => IndexNow::Failed(f.line()),
         (_, None, None) => IndexNow::NotFetched,
     }
@@ -7648,6 +7679,12 @@ fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
 /// The index on a thread of its own.
 fn start_index() {
     let Some((releases, agent, key, mailbox, cancel, stop, hwnd)) = with_live(|l| {
+        // One nobody asked for is on its way: it is the person's from here on.
+        if l.job == Some(Job::Index) && std::mem::take(&mut l.auto.step) {
+            l.auto.again = l.job_stop.load(Ordering::SeqCst);
+            l.outcome = None;
+            return None;
+        }
         if let Err(why) = may_connect(l) {
             l.say(why);
             return None;
@@ -7828,9 +7865,10 @@ fn allow(id: &str, place: &str) {
 /// 允许连接插件商店 off stops it: [`store_switch_apply`]).
 pub(super) fn leave() {
     with_live(|l| {
-        // One that goes on to an install the person asked for is no page's.
-        if l.job == Some(Job::Index) && !l.wanted.busy() {
+        // One that goes on to an install the person asked for, or that nobody asked for, is no page's.
+        if l.job == Some(Job::Index) && !l.wanted.busy() && !l.auto.step {
             l.job_stop.store(true, Ordering::SeqCst);
+            l.auto.again = false;
             log("plugins: the pages were left; the index fetch stops");
         }
         l.pictures.leave(l.index.as_ref().map(|(i, _)| i));
@@ -7909,7 +7947,7 @@ fn now_of(l: &Live) -> PluginsNow {
     } else {
         None
     };
-    let index = index_now(l.job == Some(Job::Index), &l.index, &l.index_failed, now_secs());
+    let index = index_now(l.job == Some(Job::Index), &l.index, &l.index_failed, auto::now());
     let busy = match &l.job {
         Some(Job::Index) => Some(text::LOADING.to_string()),
         Some(Job::Install { name, .. }) => Some(text::downloading(name)),
@@ -8049,14 +8087,14 @@ fn show_source(id: &str) {
     }
 }
 
-/// The 常规 page: the switch as stored; `None` before [`start`].
-pub(super) fn store_switch_current() -> Option<bool> {
+/// 允许连接插件商店 as stored; `None` before [`start`].
+fn store_switch_current() -> Option<bool> {
     with_live(|l| l.record.store_allowed)
 }
 
-/// The 常规 page: the switch clicked. The record is written first; a write that fails leaves the switch as it was.
+/// 允许连接插件商店 clicked. The record is written first; a write that fails leaves the switch as it was.
 /// Turned off, it stops the step under way, the index or a package: no request after this, and its result dropped.
-pub(super) fn store_switch_apply(on: bool) -> Result<bool, String> {
+fn store_switch_apply(on: bool) -> Result<bool, String> {
     let Some(was) = store_switch_current() else { return Err(text::NOT_SAVED.to_string()) };
     with_live(|l| l.record.store_allowed = on);
     if !save_record() {
@@ -8071,10 +8109,29 @@ pub(super) fn store_switch_apply(on: bool) -> Result<bool, String> {
                 log("plugins: the step under way stops");
             }
             l.pictures.stop();
+            l.auto.ready.clear();
         });
     }
     changed();
     Ok(on)
+}
+
+/// The 常规 page: both switches as stored; `None` before [`start`].
+pub(super) fn switches_current() -> Option<StoreSwitches> {
+    with_live(|l| StoreSwitches { allowed: l.record.store_allowed, auto_update: l.record.auto_update })
+}
+
+/// The 常规 page: one of them clicked.
+pub(super) fn switches_apply(asked: StoreSwitches) -> Result<StoreSwitches, String> {
+    let not_saved = || text::NOT_SAVED.to_string();
+    let now = switches_current().ok_or_else(not_saved)?;
+    if asked.allowed != now.allowed {
+        store_switch_apply(asked.allowed)?;
+    }
+    if asked.auto_update != now.auto_update {
+        auto::switch(asked.auto_update)?;
+    }
+    switches_current().ok_or_else(not_saved)
 }
 
 /// Test builds only: `plugins\t<switch>\t<index>\t<job>\t<line>` and one `plugin\t<id>\t<version>\t<enabled>\t<keywords>`
@@ -8115,9 +8172,9 @@ mod tests {
     use ft_update_win::crypto::KeyPair;
     use std::collections::HashMap;
 
-    const R: &str = "http://127.0.0.1:1/r";
+    pub(super) const R: &str = "http://127.0.0.1:1/r";
 
-    fn manifest() -> Manifest {
+    pub(super) fn manifest() -> Manifest {
         Manifest {
             api: ft_plugin_core::API,
             id: "echo".into(),
@@ -8135,14 +8192,14 @@ mod tests {
         }
     }
 
-    fn package(m: &Manifest) -> Vec<u8> {
+    pub(super) fn package(m: &Manifest) -> Vec<u8> {
         let text = manifest::encode(m);
         // Any program there is: none of these is started.
         let program = std::fs::read(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\sort.exe")).unwrap();
         ft_plugin_store::zip::write(&[(manifest::FILE, text.as_bytes()), (&m.entry, &program)], true)
     }
 
-    fn entry_of(m: &Manifest, bytes: &[u8]) -> index::EntryFile {
+    pub(super) fn entry_of(m: &Manifest, bytes: &[u8]) -> index::EntryFile {
         index::EntryFile {
             id: m.id.clone(),
             name: m.name.clone(),
@@ -8274,7 +8331,7 @@ mod tests {
         }
     }
 
-    fn signed(pair: &KeyPair, index_text: &str) -> HashMap<String, (u32, Vec<u8>)> {
+    pub(super) fn signed(pair: &KeyPair, index_text: &str) -> HashMap<String, (u32, Vec<u8>)> {
         let hash = ft_update_win::crypto::sha256(index_text.as_bytes()).unwrap();
         let sig = pair.sign(&hash).unwrap();
         let mut files = HashMap::new();
@@ -8353,28 +8410,30 @@ mod tests {
 
     #[test]
     fn a_failed_refresh_keeps_the_list_in_hand_and_says_so() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
         let pair = KeyPair::generate().unwrap();
         let m = manifest();
         let text = index::encode(&index::File { v: 1, generated: 7, plugins: vec![entry_of(&m, &package(&m))] });
         let got = fetch_index(&server(signed(&pair, &text)), R, &pair.public().unwrap()).unwrap();
         let (mut index, mut failed) = (None, None);
-        assert_eq!(index_now(false, &index, &failed, 100), IndexNow::NotFetched);
+        assert_eq!(index_now(false, &index, &failed, at(100)), IndexNow::NotFetched);
         // The first fetch fails: nothing in hand, the failure shown alone.
-        take_index(&mut index, &mut failed, Err(FetchFailure::Unreachable("down".into())), 100);
-        assert_eq!(index_now(false, &index, &failed, 100), IndexNow::Failed(text::UNREACHABLE.into()));
+        take_index(&mut index, &mut failed, Err(FetchFailure::Unreachable("down".into())), at(100));
+        assert_eq!(index_now(false, &index, &failed, at(100)), IndexNow::Failed(text::UNREACHABLE.into()));
         // One succeeds.
-        take_index(&mut index, &mut failed, Ok(got.clone()), 100);
-        assert_eq!(index_now(false, &index, &failed, 130), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 30, refresh_failed: None });
+        take_index(&mut index, &mut failed, Ok(got.clone()), at(100));
+        assert_eq!(index_now(false, &index, &failed, at(130)), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 30, refresh_failed: None });
         // A refresh fails: the list stays, with the failure beside it; it is not a plain Ready.
-        take_index(&mut index, &mut failed, Err(FetchFailure::Http(503)), 200);
-        assert_eq!(index_now(false, &index, &failed, 200), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 100, refresh_failed: Some(text::http(503)) });
+        take_index(&mut index, &mut failed, Err(FetchFailure::Http(503)), at(200));
+        assert_eq!(index_now(false, &index, &failed, at(200)), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 100, refresh_failed: Some(text::http(503)) });
         // A stopped fetch changes nothing; a fetch under way shows as such.
-        take_index(&mut index, &mut failed, Err(FetchFailure::Cancelled), 300);
-        assert_eq!(index_now(false, &index, &failed, 200), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 100, refresh_failed: Some(text::http(503)) });
-        assert_eq!(index_now(true, &index, &failed, 200), IndexNow::Fetching);
+        take_index(&mut index, &mut failed, Err(FetchFailure::Cancelled), at(300));
+        assert_eq!(index_now(false, &index, &failed, at(200)), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 100, refresh_failed: Some(text::http(503)) });
+        assert_eq!(index_now(true, &index, &failed, at(200)), IndexNow::Fetching);
         // The next good fetch clears the failure.
-        take_index(&mut index, &mut failed, Ok(got.clone()), 400);
-        assert_eq!(index_now(false, &index, &failed, 400), IndexNow::Ready { entries: got.plugins, age_secs: 0, refresh_failed: None });
+        take_index(&mut index, &mut failed, Ok(got.clone()), at(400));
+        assert_eq!(index_now(false, &index, &failed, at(400)), IndexNow::Ready { entries: got.plugins, age_secs: 0, refresh_failed: None });
     }
 
     #[test]
@@ -8413,7 +8472,7 @@ mod tests {
             record_unsaved: false,
             found: Vec::new(),
             disabled: Some(Vec::new()),
-            index: Some((index, 0)),
+            index: Some((index, Instant::now())),
             index_failed: None,
             job: None,
             outcome: None,
@@ -8424,11 +8483,12 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             wanted: Wanted::default(),
             pictures: StorePictures::default(),
+            auto: auto::Unasked::default(),
         }
     }
 
     /// Until the step's thread delivered, then its result applied.
-    fn wait_and_drain() {
+    pub(super) fn wait_and_drain() {
         let until = Instant::now() + Duration::from_secs(20);
         while with_live(|l| l.mailbox.lock().unwrap().is_empty()).unwrap() {
             assert!(Instant::now() < until, "the step never came back");
@@ -8596,7 +8656,7 @@ mod tests {
         with_live(|l| {
             let mut e = entry_of(&manifest(), b"another package");
             e.package.url = e.package.url.replace(R, &releases);
-            l.index = Some((index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![e] }), &releases).unwrap(), now_secs()));
+            l.index = Some((index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![e] }), &releases).unwrap(), Instant::now()));
             l.wanted.asked = true;
         });
         take_setup(&dir);

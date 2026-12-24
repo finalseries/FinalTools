@@ -42,7 +42,7 @@ The owner may let a pull request into `main` merge without their approval. It is
 
 **When `redline-guard` fails, stop.** Report each finding, why the change needs it and a short diff summary, then wait for the owner.
 Only the owner reviews a hard red line and adds `redline-approved`. Each later push or label change needs that approval again, so
-add every other label first.
+add every other label first. Its `release:` lines do not stop a merge: the owner reads them before the next release.
 
 Leave these to the owner in every case: adding `redline-approved`, deciding to change `SKIP_DESKTOP_RUN`, merging with `--admin`, creating release tags or releases,
 setting the `AI PR Review` status by any means other than the review tool, and any change that hides a red line from the guard

@@ -8,14 +8,16 @@
 //! - [`page`]: what the store's page of a plug-in shows besides its manifest, its icon and screenshots among it.
 //! - [`package`]: a package's contents checked against `plugin.json` and against the index entry it was fetched for.
 //! - [`install`]: a package written into the plug-ins folder whole or not at all; a plug-in taken out again.
-//! - [`record`]: `plugins.json` in the data folder: the store switch and each installed plug-in's settings.
+//! - [`record`]: `plugins.json` in the data folder: the store's two switches and each installed plug-in's settings.
 //! - [`catalog`]: the index and the installed plug-ins put together as the store page lists them.
+//! - [`auto`]: when the installed plug-ins are updated without being asked, and which.
 //! - [`text`]: every text the store shows, in Simplified Chinese.
 //!
 //! `docs/08-plugins/store.md` says why each is shaped as it is.
 
 #![forbid(unsafe_code)]
 
+pub mod auto;
 pub mod catalog;
 pub mod index;
 pub mod install;

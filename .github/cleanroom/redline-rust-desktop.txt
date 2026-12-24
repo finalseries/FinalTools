@@ -1,32 +1,40 @@
 # cleanroom-ai redline rules for a Rust desktop program. Keys are described in
 # redline-common.txt. The rules of FinalTools itself are at the end.
 
-path dependencies (^|/)Cargo\.(toml|lock)$|(^|/)deny\.toml$
-path build-config (^|/)build\.rs$|(^|/)\.cargo/|(^|/)rust-toolchain(\.toml)?$|(^|/)\.config/nextest\.toml$
-path installer-and-manifest \.(iss|nsi|nsh|wxs|wxi|wxl|manifest|appxmanifest|rc)$
+# Cargo.toml itself is not a rule: a new third-party package or source always shows in the lockfile.
+path dependencies (^|/)deny\.toml$
+lock dependencies (^|/)Cargo\.lock$
+# .cargo/ can take packages from another source.
+path build-config (^|/)\.cargo/|(^|/)rust-toolchain(\.toml)?$
+release build-config (^|/)build\.rs$|(^|/)\.config/nextest\.toml$
+release installer-and-manifest \.(iss|nsi|nsh|wxs|wxi|wxl|manifest|appxmanifest|rc)$
 path signing (^|[/._-])(codesign|sign|signing)([._-][^/]*)?\.(ps1|cmd|bat|sh)$
 
-# Also matches #[ignore = "reason"] and #[cfg_attr(windows, ignore)]. A plain .skip( is an
-# ordinary iterator call in Rust, so it is not a rule here.
-added skipped-test #!?\[[[:space:]]*(ignore|cfg_attr[[:space:]]*\(.*[^A-Za-z0-9_]ignore)([^A-Za-z0-9_]|$)
+# Tests and assertions may move between files; a pull request must not leave fewer of them.
+# A skipped test counts as none. This also matches #[ignore = "reason"] and #[cfg_attr(windows, ignore)].
+keep-total-files \.rs$
+keep-total removed-test #\[[[:space:]]*([A-Za-z0-9_]+::)*(test|rstest|test_case)([^A-Za-z0-9_]|$)
+keep-total-minus removed-test #!?\[[[:space:]]*(ignore|cfg_attr[[:space:]]*\(.*[^A-Za-z0-9_]ignore)([^A-Za-z0-9_]|$)
 added system-hook SetWindowsHook|SetWinEventHook
 added elevation (^|[^A-Za-z0-9_])runas([^A-Za-z0-9_]|$)|AdjustTokenPrivileges
 # Not in test code, where a local server stands in for the real one.
 added-code network TcpStream|TcpListener|UdpSocket|WinHttp|InternetOpen|URLDownloadToFile|WSAStartup
 
-keep removed-test #\[[[:space:]]*([A-Za-z0-9_]+::)*(test|rstest|test_case)([^A-Za-z0-9_]|$)
-keep removed-assertion (^|[^A-Za-z0-9_])(debug_)?assert[a-z_]*!
+keep-total removed-assertion (^|[^A-Za-z0-9_])(debug_)?assert[a-z_]*!
 
 # FinalTools
+#
+# Nothing on main reaches a user before the owner makes a release. So a "release" rule lets the change merge, and
+# `scripts\release.ps1 -Review` lists it for the owner before the release (docs/releasing.md).
 
 # The update's download, signature check and installer start, and the release script.
 path update-and-signing ^crates/ft-update-(core|win)/src/|^crates/ft-launcher-win/src/app/update\.rs$|^scripts/release\.ps1$
 # The signed plug-in index, and what installs and removes a plug-in.
-path plugin-install ^crates/ft-plugin-store/src/(index|install|package|record|zip)\.rs$
+release plugin-install ^crates/ft-plugin-store/src/(index|install|package|record|zip)\.rs$
 # Files kept on the user's disk: clipboard history, settings, backups, plug-in data.
-path persisted-format ^crates/ft-clip-core/src/(store/|settings\.rs$)|^crates/ft-clip-win/src/store/|^crates/ft-launcher-core/src/(persist|settings|user)\.rs$|^crates/ft-launcher-win/src/(storage|backup_disk|app/plugins/kept)\.rs$|^crates/ft-prefs-core/src/(backup|groups|journal|prefs)\.rs$|^crates/ft-actions-core/src/settings\.rs$
+release persisted-format ^crates/ft-clip-core/src/(store/|settings\.rs$)|^crates/ft-clip-win/src/store/|^crates/ft-launcher-core/src/(persist|settings|user)\.rs$|^crates/ft-launcher-win/src/(storage|backup_disk|app/plugins/kept)\.rs$|^crates/ft-prefs-core/src/(backup|groups|journal|prefs)\.rs$|^crates/ft-actions-core/src/settings\.rs$
 # Signing in, the account's token, and the encryption of it and of what plug-ins keep.
 path account-and-encryption ^crates/ft-launcher-win/src/(account|sealed)\.rs$
 path system-hook ^crates/ft-launcher-win/src/(guard|takeback)\.rs$
 # Power calls, the Run key, and the tests that keep each in one file.
-path power-and-startup ^src/(power|autostart|gate)\.rs$
+release power-and-startup ^src/(power|autostart|gate)\.rs$

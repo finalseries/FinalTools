@@ -18,6 +18,10 @@
 #   added rules    an added line
 #   added-code     an added line outside Rust test code, or a line that stops being test code
 #   keep rules     a changed file with fewer matching lines than before
+#   keep-total     fewer matching lines than before in all changed files together
+#   lock rules     a Cargo lockfile with a new third-party package or a new source for one
+# A changed path that a "release" rule covers is listed for the review before the next
+# release. It is not a red line.
 # Output names the file, line number and rule. It never prints the line itself,
 # which may hold a credential.
 #
@@ -74,6 +78,7 @@ esac
 approvers=() strict=() excepts=()
 path_n=() path_re=() deleted_n=() deleted_re=() added_n=() added_re=()
 code_n=() code_re=() keep_n=() keep_re=()
+total_files=() total_n=() total_re=() minus_n=() minus_re=() lock_n=() lock_re=() release_n=() release_re=()
 
 # "<key> <rest>" lines; '#' starts a comment line; blanks at both ends go.
 # Calls <handler> <key> <rest> for each.
@@ -97,8 +102,8 @@ rule_line() {
   local key=$1 rest=$2 name re rc=0
   case "$key" in
     approver) approvers+=("$rest"); return ;;
-    except) name=except re=$rest ;;
-    path | deleted | added | added-code | keep)
+    except | keep-total-files) name=$key re=$rest ;;
+    path | deleted | added | added-code | keep | keep-total | keep-total-minus | lock | release)
       name=${rest%%[[:space:]]*}
       re=${rest#"$name"}
       re="${re#"${re%%[![:space:]]*}"}"
@@ -110,16 +115,24 @@ rule_line() {
   [ "$rc" -le 1 ] || die "invalid regular expression in '$key $rest'"
   case "$key" in
     except) excepts+=("$re") ;;
+    keep-total-files) total_files+=("$re") ;;
     path) path_n+=("$name"); path_re+=("$re") ;;
     deleted) deleted_n+=("$name"); deleted_re+=("$re") ;;
     added) added_n+=("$name"); added_re+=("$re") ;;
     added-code) code_n+=("$name"); code_re+=("$re") ;;
     keep) keep_n+=("$name"); keep_re+=("$re") ;;
+    keep-total) total_n+=("$name"); total_re+=("$re") ;;
+    keep-total-minus) minus_n+=("$name"); minus_re+=("$re") ;;
+    lock) lock_n+=("$name"); lock_re+=("$re") ;;
+    release) release_n+=("$name"); release_re+=("$re") ;;
   esac
 }
 read_lines "$here/policy.txt" policy_line
 read_lines "$here/redline-common.txt" rule_line
 read_lines "$here/redline-$project.txt" rule_line
+for n in ${minus_n[@]+"${minus_n[@]}"}; do
+  case " ${total_n[*]-} " in *" $n "*) ;; *) die "'keep-total-minus $n' has no 'keep-total $n'" ;; esac
+done
 
 # ---------------------------------------------------------------- scan
 
@@ -127,6 +140,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 hits="$work/hits"
 : >"$hits"
+: >"$work/release"
 hit() { printf '%s\t%s\t%s\t%s\n' "$1" "$(show "$2")" "$3" "$4" >>"$hits"; }
 
 # Paths match without regard to letter case.
@@ -151,6 +165,13 @@ is_strict() {
 is_excepted() {
   local e
   for e in ${excepts[@]+"${excepts[@]}"}; do ! path_matches "$1" "$e" || return 0; done
+  return 1
+}
+# Whether the keep-total rules count this file: all files, or those a keep-total-files line covers.
+in_total() {
+  local e
+  [ "${#total_files[@]}" -gt 0 ] || return 0
+  for e in "${total_files[@]}"; do ! path_matches "$1" "$e" || return 0; done
   return 1
 }
 # grep exits 1 for no match and 2 for an error.
@@ -204,6 +225,59 @@ added_hits() {
   done <"$work/found"
 }
 
+# count <file> <regex>: the number of matching lines
+count() { grep_to "$work/count" -acE -e "$2" "$1"; cat "$work/count"; }
+
+# lock_changes <old> <new>: "<line><TAB><message>" for each package of the new Cargo lockfile
+# whose name comes from a source the old one does not have for it. A new version from the same
+# source is not one, nor is a new package without a source, which is a crate in this repository.
+# Only the lines cargo writes for a plain package are known. Any other line, such as an unused
+# patch or a replaced package, is reported, because nothing here can tell what it does.
+lock_changes() {
+  awk -v old="$1" '
+    function flush() {
+      if (name == "") return
+      if (reading_old) { had[name, source] = 1; if (source != "") third[name] = 1 }
+      else if (!((name, source) in had)) {
+        if (source != "" && !(name in third)) printf "%d\tadds the package %s\n", at, name
+        else if (source != "" || (name in third)) printf "%d\ttakes the package %s from another source\n", at, name
+      }
+      name = source = ""
+    }
+    function read_file(file, isold,    line, n, rc) {
+      reading_old = isold; n = 0; name = source = ""; inpkg = indeps = 0
+      while ((rc = (getline line < file)) > 0) {
+        n++; sub(/\r$/, "", line)
+        if (indeps) {
+          if (line == "]") indeps = 0
+          else if (line !~ /^ "[^"\\]+",$/) { odd(n); return }
+          continue
+        }
+        if (line == "" || line ~ /^#/) continue
+        if (line == "[[package]]") { flush(); inpkg = 1; continue }
+        if (!inpkg && line ~ /^version = [0-9]+$/) continue
+        if (inpkg && name == "" && line ~ /^name = "[A-Za-z0-9_-]+"$/) { name = value(line); at = n; continue }
+        if (inpkg && name != "" && source == "" && line ~ /^source = "[^"\\]+"$/) { source = value(line); continue }
+        if (inpkg && name != "" && line ~ /^(version|checksum) = "[^"\\]+"$/) continue
+        if (inpkg && name != "" && line == "dependencies = [") { indeps = 1; continue }
+        odd(n); return
+      }
+      if (rc < 0) exit 3
+      flush()
+    }
+    function value(line) { sub(/^[a-z]+ = "/, "", line); sub(/"$/, "", line); return line }
+    function odd(n) {
+      # Without the old packages, every one of the new file would look new.
+      if (reading_old) { print "0\tthe lockfile before this change has a line cargo does not write for a plain package"; exit 0 }
+      printf "%d\ta line cargo does not write for a plain package\n", n
+      name = ""
+    }
+    BEGIN { read_file(old, 1); read_file(ARGV[1], 0) }' "$2" >"$work/lock" || die "awk failed"
+}
+
+total_was=() total_now=()
+for i in ${total_re[@]+"${!total_re[@]}"}; do total_was[i]=0 total_now[i]=0; done
+
 printf 'redline-guard: base %s, merge base %s, head %s, rule set %s\n' "$base_sha" "$mb" "$head_sha" "$project"
 
 git diff --raw -z --no-abbrev --no-renames "$mb" "$head_sha" >"$work/raw" || die "git diff failed"
@@ -219,6 +293,9 @@ while IFS= read -r -d '' meta; do
   if ! is_excepted "$path"; then
     for i in ${path_re[@]+"${!path_re[@]}"}; do
       ! path_matches "$path" "${path_re[i]}" || hit "${path_n[i]}" "$path" 0 "changed a protected path"
+    done
+    for i in ${release_re[@]+"${!release_re[@]}"}; do
+      ! path_matches "$path" "${release_re[i]}" || printf '%s\t%s\n' "${release_n[i]}" "$(show "$path")" >>"$work/release"
     done
   fi
   if [ "$status" = D ]; then
@@ -255,12 +332,44 @@ while IFS= read -r -d '' meta; do
     was=$(cat "$work/n-old") now=$(cat "$work/n-new")
     [ "$now" -ge "$was" ] || hit "${keep_n[i]}" "$path" 0 "matching lines went from $was to $now"
   done
+  for i in ${total_re[@]+"${!total_re[@]}"}; do
+    in_total "$path" || break
+    was=$(count "$work/old" "${total_re[i]}") now=$(count "$work/new" "${total_re[i]}")
+    total_was[i]=$((total_was[i] + was)) total_now[i]=$((total_now[i] + now))
+    for j in ${minus_re[@]+"${!minus_re[@]}"}; do
+      [ "${minus_n[j]}" = "${total_n[i]}" ] || continue
+      was=$(count "$work/old" "${minus_re[j]}") now=$(count "$work/new" "${minus_re[j]}")
+      total_was[i]=$((total_was[i] - was)) total_now[i]=$((total_now[i] - now))
+    done
+  done
+  for i in ${lock_re[@]+"${!lock_re[@]}"}; do
+    path_matches "$path" "${lock_re[i]}" || continue
+    case "$nmode" in
+      100644 | 100755) ;;
+      *) hit "${lock_n[i]}" "$path" 0 "the lockfile is gone or is no longer a regular file"; continue ;;
+    esac
+    lock_changes "$work/old" "$work/new"
+    while IFS=$'\t' read -r at msg; do hit "${lock_n[i]}" "$path" "$at" "$msg"; done <"$work/lock"
+  done
 done <"$work/raw"
 [ -z "$meta" ] || die "truncated output from git diff --raw"
+# "-" stands for no single file.
+for i in ${total_re[@]+"${!total_re[@]}"}; do
+  [ "${total_now[i]}" -ge "${total_was[i]}" ] ||
+    hit "${total_n[i]}" - 0 "in all changed files together, matching lines went from ${total_was[i]} to ${total_now[i]}"
+done
 
 # ---------------------------------------------------------------- verdict
 
 summary() { [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '%s\n' "$@" >>"$GITHUB_STEP_SUMMARY"; }
+if [ -s "$work/release" ]; then
+  summary '### To review before the next release' ''
+  while IFS=$'\t' read -r rule path; do
+    printf 'release: [%s] %s\n' "$rule" "$path"
+    summary "    [$rule] $path"
+  done <"$work/release"
+  summary ''
+fi
 summary '### Hard red lines' ''
 
 if [ ! -s "$hits" ]; then
@@ -290,9 +399,10 @@ while IFS=$'\t' read -r rule path n msg; do
   printf 'finding: [%s] %s:%s: %s\n' "$rule" "$path" "$n" "$msg"
   summary "    [$rule] $path:$n: $msg" # four spaces keep file names in a code block
   [ -z "$approved_by" ] || continue
-  at="file=$(esc_prop "$path")"
-  [ "$n" = 0 ] || at+=",line=$n"
-  printf '::error %s,title=cleanroom %s::%s\n' "$at" "$rule" "$msg"
+  at="file=$(esc_prop "$path"),"
+  [ "$n" = 0 ] || at+="line=$n,"
+  [ "$path" != - ] || at=''
+  printf '::error %stitle=cleanroom %s::%s\n' "$at" "$rule" "$msg"
 done <"$hits"
 
 if [ -n "$approved_by" ]; then
