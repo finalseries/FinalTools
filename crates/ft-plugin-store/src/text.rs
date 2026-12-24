@@ -136,8 +136,11 @@ pub fn find_in_store(what: &str) -> String {
     format!("到商店找「{what}」")
 }
 
-/// `YYYY-MM-DD` as a day is written; empty for anything else.
+/// `YYYY-MM-DD` as a day is written; empty for anything else, and for a day there is not in the calendar.
 pub fn day(released: &str) -> String {
+    if !crate::page::is_day(released) {
+        return String::new();
+    }
     let mut parts = released.split('-').map(|p| p.parse::<u32>().ok());
     match (parts.next().flatten(), parts.next().flatten(), parts.next().flatten()) {
         (Some(y), Some(m), Some(d)) => format!("{y} 年 {m} 月 {d} 日"),
@@ -252,5 +255,6 @@ mod tests {
         assert_eq!([size(1), size(518_144), size(1 << 20), size(3 << 19)], ["1 KB", "506 KB", "1.0 MB", "1.5 MB"]);
         assert_eq!((listed(5, 0), listed(2, 180)), ("5 个 · 刚刚更新".into(), "2 个 · 3 分钟前更新".into()));
         assert_eq!([day("2026-12-04"), day(""), day("soon")], ["2026 年 12 月 4 日", "", ""]);
+        assert_eq!(["2026-02-29", "2026-13-01", "2026-12-4", "2026-12-04-1"].map(day), [""; 4]);
     }
 }

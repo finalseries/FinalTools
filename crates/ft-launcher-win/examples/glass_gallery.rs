@@ -672,11 +672,13 @@ impl centre::CentreHost for Centre {
                 id: 4,
                 label: "开机启动".into(),
                 on: true,
+                enabled: true,
             },
             Item::Switch {
                 id: 5,
                 label: "显示托盘图标".into(),
                 on: false,
+                enabled: true,
             },
             Item::Hotkey {
                 id: 6,
@@ -875,7 +877,6 @@ mod store {
         /// The pages shown, the last on top, each with its visit.
         static TRAIL: RefCell<Vec<(PageId, u32)>> = const { RefCell::new(Vec::new()) };
         static VISITS: Cell<u32> = const { Cell::new(0) };
-        static FOCUS: Cell<Option<(centre::Id, u32)>> = const { Cell::new(None) };
         pub static WINDOW: RefCell<Option<centre::CentreHandle>> = const { RefCell::new(None) };
     }
 
@@ -973,8 +974,8 @@ mod store {
         let plugins = MADE
             .iter()
             .map(|made| {
-                let told = std::path::Path::new(pictures.unwrap_or_default()).join(format!("{}.json", made.id));
-                let told = std::fs::read_to_string(told).unwrap_or_else(|_| made.page.into());
+                let told = pictures.and_then(|from| std::fs::read_to_string(std::path::Path::new(from).join(format!("{}.json", made.id))).ok());
+                let told = told.unwrap_or_else(|| made.page.into());
                 let mut page: serde_json::Value = serde_json::from_str(&told).expect("the page");
                 let titles = page["shots"].take();
                 if let Some((bytes, icon)) = read(made.id).and_then(|b| Some((b.clone(), Picture::from_sent(&b)?))) {
@@ -1171,7 +1172,6 @@ mod store {
             (scene.items, scene.aside, scene.foot, scene.sheet) = (drawn.items, drawn.aside, drawn.foot, drawn.sheet);
             scene.page = TRAIL.with(|t| t.borrow().last().expect("a page").1);
             scene.typed.1 = scene.page;
-            scene.focus = FOCUS.with(|f| f.get());
             Rc::new(scene)
         }
 

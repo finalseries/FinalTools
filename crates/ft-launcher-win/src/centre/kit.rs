@@ -90,7 +90,11 @@ pub fn warn(text: &str) -> Item {
 }
 
 pub fn switch(id: Id, label: &str, on: bool) -> Item {
-    Item::Switch { id, label: label.to_string(), on }
+    switch_if(id, label, on, true)
+}
+
+pub fn switch_if(id: Id, label: &str, on: bool, enabled: bool) -> Item {
+    Item::Switch { id, label: label.to_string(), on, enabled }
 }
 
 pub fn choice(id: Id, label: &str, options: &[&str], selected: Option<usize>) -> Item {

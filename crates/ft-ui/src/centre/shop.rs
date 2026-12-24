@@ -551,8 +551,10 @@ impl Centre {
             .children((!under.is_empty()).then(|| div().flex_none().pt(px(8.0)).flex().flex_col().gap(px(8.0)).children(under)));
         let foot = aside.foot.as_ref().map(|(glyph, b)| {
             let (host, id) = (self.host.clone(), b.id);
+            let name = ("ft-button", id as usize);
+            let made = if b.enabled { Self::place(pressable(name, look, move |_| host.event(Event::Click(id))), false, look) } else { div().id(name).flex().items_center().text_color(t.disabled) };
             div().relative().flex_none().h(px(FOOT)).flex().items_center().child(glass::hairline(&t, 0.0).top_0()).child(
-                Self::place(pressable(("ft-button", id as usize), look, move |_| host.event(Event::Click(id))), false, look)
+                made
                     .debug_selector(move || format!("ft-item-{id}"))
                     .w_full()
                     .h(px(NAV_ROW))
@@ -560,7 +562,7 @@ impl Centre {
                     .px(px(9.0))
                     .child(div().flex_none().font_family(GLYPH_FONT).text_size(px(14.0)).line_height(px(20.0)).child(SharedString::from(glyph.to_string())))
                     .child(div().flex_1().child(shared(&b.label)))
-                    .child(Self::glyph("\u{E76C}", 10.0).text_color(t.secondary)),
+                    .child(Self::glyph("\u{E76C}", 10.0).text_color(if b.enabled { t.secondary } else { t.disabled })),
             )
         });
         div()
@@ -670,7 +672,7 @@ impl Centre {
                 // As large as the window leaves room for, in a screenshot's own shape, with the line under it.
                 let (w, h) = (f32::from(room.width) - 64.0, f32::from(room.height) - 112.0);
                 let shape = shot.picture.as_ref().map_or(SHOT.0 / SHOT.1, |p| p.size().0 as f32 / p.size().1.max(1) as f32);
-                let wide = w.min(h * shape).max(120.0);
+                let wide = w.min(h * shape);
                 let go = |to: Option<usize>, name: &'static str, glyph: &'static str| {
                     let host = self.host.clone();
                     let made = match to {
@@ -685,7 +687,7 @@ impl Centre {
                     .items_center()
                     .gap(px(12.0))
                     .child(
-                        div().occlude().w(px(wide)).h(px(wide / shape)).rounded(px(12.0)).bg(t.background).overflow_hidden().children(
+                        div().debug_selector(|| "ft-look-shot".into()).occlude().w(px(wide)).h(px(wide / shape)).rounded(px(12.0)).bg(t.background).overflow_hidden().children(
                             shot.picture.as_ref().map(|p| img(ImageSource::Render(p.drawn_at(((wide * scale) as u32).next_multiple_of(256)).0)).size_full().rounded(px(12.0)).object_fit(ObjectFit::Contain)),
                         ),
                     )

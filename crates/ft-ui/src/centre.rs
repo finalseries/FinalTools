@@ -140,7 +140,7 @@ pub enum Item {
     Text { text: String, tone: Tone },
     /// Space between blocks.
     Gap,
-    Switch { id: Id, label: String, on: bool },
+    Switch { id: Id, label: String, on: bool, enabled: bool },
     /// One of a few options, all shown.
     Choice { id: Id, label: String, options: Vec<Opt>, selected: Option<usize> },
     /// A one-line text field. The window puts `value` in it when it is made and whenever `epoch` changes; what the
@@ -258,14 +258,23 @@ impl Scene {
         self.items.iter().chain(self.aside.iter().filter_map(|a| a.field.as_ref())).filter(|i| matches!(i, Item::Field { .. }))
     }
 
+    /// Whether shelf `id` has a row with this key.
+    fn has_ware(&self, id: Id, key: &str) -> bool {
+        self.items.iter().any(|i| matches!(i, Item::Shelf { id: shelf, rows, .. } if *shelf == id && rows.iter().any(|r| r.key == key)))
+    }
+
     /// Whether button `id` is there and can be pressed.
     fn has_button(&self, id: Id) -> bool {
-        let sheet = match &self.sheet {
-            Some(Sheet::Ask { buttons, .. }) => buttons.as_slice(),
-            _ => &[],
-        };
-        let under = self.aside.iter().flat_map(|a| &a.under);
-        self.items.iter().chain(&self.foot).chain(under).flat_map(Item::all_buttons).chain(sheet).any(|b| b.id == id && b.enabled)
+        let there = |b: &Button| b.id == id && b.enabled;
+        match &self.sheet {
+            // What lies over the window keeps the keyboard.
+            Some(Sheet::Ask { buttons, .. }) => buttons.iter().any(there),
+            Some(Sheet::Look { .. }) => false,
+            None => {
+                let under = self.aside.iter().flat_map(|a| &a.under);
+                self.items.iter().chain(&self.foot).chain(under).flat_map(Item::all_buttons).any(there)
+            }
+        }
     }
 }
 
@@ -1350,13 +1359,15 @@ impl Centre {
         let main = line.main.map(|at| &items[at]);
         let first: Option<AnyElement> = match main {
             None => (!buttons.is_empty()).then(|| flat(div()).justify_start().children(buttons).into_any_element()),
-            Some(Item::Switch { id, label, on }) => {
-                let (host, id, on) = (self.host.clone(), *id, *on);
+            Some(Item::Switch { id, label, on, enabled }) => {
+                let (host, id, on, enabled) = (self.host.clone(), *id, *on, *enabled);
                 let switch = |d: Stateful<Div>| d.debug_selector(move || format!("ft-item-{id}")).border_1().border_color(gpui::transparent_black());
-                let act = move |_: &mut App| host.event(Event::Click(id));
+                let named = ("ft-switch", id as usize);
+                let base = if enabled { pressable(named, look, move |_| host.event(Event::Click(id))) } else { div().id(named) };
+                let track = Self::track(on, look).when(!enabled, |d| d.opacity(0.5));
                 Some(if buttons.is_empty() {
                     // The whole line switches. Room for the keyboard's border around it, outside the card's text edge.
-                    switch(pressable(("ft-switch", id as usize), look, act))
+                    switch(base)
                         .mx(px(-7.0))
                         .px(px(6.0))
                         .min_h(px(CONTROL))
@@ -1365,12 +1376,12 @@ impl Centre {
                         .items_center()
                         .gap(px(12.0))
                         .rounded(px(glass::ROW_RADIUS))
-                        .hover(|s| glass::lit(s, &t, look.hover))
-                        .child(name(label))
-                        .child(Self::track(on, look))
+                        .when(enabled, |d| d.hover(|s| glass::lit(s, &t, look.hover)))
+                        .child(name(label).when(!enabled, |d| d.text_color(t.disabled)))
+                        .child(track)
                         .into_any_element()
                 } else {
-                    let track = switch(pressable(("ft-switch", id as usize), look, act)).p(px(2.0)).mr(px(-3.0)).rounded_full().child(Self::track(on, look));
+                    let track = switch(base).p(px(2.0)).mr(px(-3.0)).rounded_full().child(track);
                     flat(div()).child(name(label)).children(buttons).child(track).into_any_element()
                 })
             }
@@ -1640,6 +1651,7 @@ impl Centre {
         self.page = scene.page;
         self.scroll = ScrollHandle::new();
         self.aside_scroll = ScrollHandle::new();
+        self.aside_shown = None;
         self.heads.clear();
         let was = self.left.iter().position(|l| l.page == scene.page).map(|at| self.left.remove(at));
         let on_ground = self.ground.is_focused(window);
@@ -1649,11 +1661,12 @@ impl Centre {
         });
         match keyboard {
             _ if scene.search.is_empty() => window.focus(&self.ground, cx),
-            Some(Place::Row(id, key)) => {
+            // The rows may be others by now: with that one gone the keyboard is the box's.
+            Some(Place::Row(id, key)) if scene.has_ware(id, &key) => {
                 let head = self.heads_of(id, std::iter::once(key.as_str()), cx)[0].1.clone();
                 window.focus(&head, cx);
             }
-            Some(Place::Box) => window.focus(&self.search.focus_handle(cx), cx),
+            Some(_) => window.focus(&self.search.focus_handle(cx), cx),
             None if on_ground => window.focus(&self.search.focus_handle(cx), cx),
             None => {}
         }
@@ -1880,6 +1893,8 @@ mod tests {
         visit: Cell<u32>,
         found: Cell<bool>,
         on: Cell<bool>,
+        /// The switch cannot be switched now.
+        fixed: Cell<bool>,
         focus: Cell<Option<(Id, u32)>>,
         /// More pages, and more settings on the card, than any window shows.
         long: Cell<bool>,
@@ -1905,10 +1920,10 @@ mod tests {
                 nav.iter_mut().for_each(|g| g.pages.retain(|p| p.key > 80));
                 nav.retain(|g| !g.pages.is_empty());
             }
-            let more = (0..if self.long.get() { 90 } else { 0 }).map(|i| Item::Switch { id: 100 + i, label: "更多".to_string(), on: false });
+            let more = (0..if self.long.get() { 90 } else { 0 }).map(|i| Item::Switch { id: 100 + i, label: "更多".to_string(), on: false, enabled: true });
             let mut items = vec![
                 Item::Field { id: FIELD, label: String::new(), value: String::new(), epoch: 0, placeholder: String::new(), hint: String::new(), wide: true, limit: Some(3) },
-                Item::Switch { id: SWITCH, label: "开关".to_string(), on: self.on.get() },
+                Item::Switch { id: SWITCH, label: "开关".to_string(), on: self.on.get(), enabled: !self.fixed.get() },
                 Item::Buttons(vec![Button::new(CANCEL, "取消"), Button::new(OK, "移除")]),
             ];
             items.splice(1..1, more);
@@ -2005,6 +2020,19 @@ mod tests {
         assert_eq!(host.told(), [Event::Leave]);
     }
 
+    /// A switch that cannot be switched now is drawn, and takes neither the mouse nor the keyboard.
+    #[gpui::test]
+    fn a_switch_that_is_not_enabled_does_nothing(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = shown(cx);
+        click(&mut cx, "ft-item-7");
+        assert_eq!(host.told(), [Event::Click(SWITCH)]);
+        host.fixed.set(true);
+        redraw(&view, &mut cx);
+        click(&mut cx, "ft-item-7");
+        enter(&mut cx);
+        assert_eq!(host.told(), []);
+    }
+
     /// Esc in a text field of the page is the field's own: it does not leave the window.
     #[gpui::test]
     fn escape_in_a_field_stays_in_the_window(cx: &mut TestAppContext) {
@@ -2077,7 +2105,7 @@ mod tests {
     }
 
     fn switch(id: Id) -> Item {
-        Item::Switch { id, label: String::new(), on: false }
+        Item::Switch { id, label: String::new(), on: false, enabled: true }
     }
 
     fn list(id: Id) -> Item {
@@ -2185,6 +2213,12 @@ mod tests {
         beside: Cell<bool>,
         ask: Cell<bool>,
         look: Cell<Option<usize>>,
+        /// The screenshot made large, and its size.
+        shot: Cell<Option<(u32, u32)>>,
+        /// A button of the page the host names.
+        named: Cell<Option<(Id, u32)>>,
+        /// The way to the store under the column cannot be pressed.
+        shut: Cell<bool>,
         told: RefCell<Vec<Event>>,
     }
 
@@ -2194,15 +2228,16 @@ mod tests {
     const SHOTS: Id = 23;
     const MATES: Id = 24;
     const LINK: Id = 25;
+    const STORE: Id = 26;
 
     impl CentreHost for Shop {
         fn scene(&self) -> Rc<Scene> {
             let sheet = if self.ask.get() {
                 Some(Sheet::Ask { picture: None, title: "安装？".to_string(), note: String::new(), texts: vec![note("说明")], buttons: vec![Button::new(NO, "取消"), Button { strong: true, ..Button::new(YES, "安装") }] })
             } else {
-                self.look.get().map(|at| Sheet::Look { shot: Shot { title: "图".to_string(), picture: None }, at, of: 2 })
+                self.look.get().map(|at| Sheet::Look { shot: Shot { title: "图".to_string(), picture: self.shot.get().and_then(|(w, h)| Picture::from_premultiplied_bgra(w, h, &vec![255; (w * h * 4) as usize])) }, at, of: 2 })
             };
-            let base = Scene { chip: "商店".to_string(), wide: true, sheet, focus: self.ask.get().then_some((NO, 1)), ..Scene::default() };
+            let base = Scene { chip: "商店".to_string(), wide: true, sheet, focus: self.named.get().or(self.ask.get().then_some((NO, 1))), ..Scene::default() };
             Rc::new(match self.page.get() {
                 None => Scene {
                     search: "搜索".to_string(),
@@ -2219,7 +2254,7 @@ mod tests {
                 Some(r) => Scene {
                     back: true,
                     page: 1 + r as u32,
-                    aside: self.beside.get().then(|| Aside { id: MATES, groups: vec![("甲".to_string(), vec![Mate::default(); 2]), ("乙".to_string(), vec![Mate::default()])], selected: Some(1), ..Aside::default() }),
+                    aside: self.beside.get().then(|| Aside { id: MATES, groups: vec![("甲".to_string(), vec![Mate::default(); 2]), ("乙".to_string(), vec![Mate::default()])], selected: Some(1), foot: Some(('S', Button { enabled: !self.shut.get(), ..Button::new(STORE, "商店") })), ..Aside::default() }),
                     items: vec![
                         Item::Hero(Hero { name: "名".to_string(), large: true, buttons: vec![Button::new(YES, "安装")], ..Hero::default() }),
                         Item::Shots { id: SHOTS, shots: vec![Shot::default(), Shot::default()] },
@@ -2344,6 +2379,16 @@ mod tests {
         redraw(&view, &mut cx);
         assert_eq!(view.update(&mut cx, |this, _| this.scroll.offset()), left);
         assert_eq!(on_row(&view, &mut cx).as_deref(), Some("11"));
+        // The row is gone when the page comes back: the keyboard is the box's, and the arrows go on from there.
+        enter(&mut cx);
+        redraw(&view, &mut cx);
+        host.rows.set(3);
+        cx.simulate_keystrokes("escape");
+        redraw(&view, &mut cx);
+        assert!(view.update_in(&mut cx, |this, window, cx| this.search.focus_handle(cx).is_focused(window)));
+        cx.simulate_keystrokes("down");
+        redraw(&view, &mut cx);
+        assert_eq!(on_row(&view, &mut cx).as_deref(), Some("0"));
     }
 
     /// While something lies over the window nothing under it is pressed, Tab stays on it, and Esc or a press beside it
@@ -2377,6 +2422,35 @@ mod tests {
             assert_eq!(host.told(), [if close == "enter" { Event::Click(NO) } else { Event::Escape(SHEET) }], "{close}");
             redraw(&view, &mut cx);
             assert_eq!(on_row(&view, &mut cx).as_deref(), Some("1"), "{close}");
+        }
+    }
+
+    /// A button of the page the host names while something lies over it does not take the keyboard from there.
+    #[gpui::test]
+    fn a_button_under_what_lies_over_the_window_is_not_given_the_keyboard(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = shop(cx, 3);
+        for n in [1, 2] {
+            host.look.set((n == 1).then_some(0));
+            host.ask.set(n == 2);
+            redraw(&view, &mut cx);
+            host.named.set(Some((18, n)));
+            redraw(&view, &mut cx);
+            assert!(view.update_in(&mut cx, |this, window, cx| this.sheet_focus.contains_focused(window, cx)), "{n}");
+        }
+    }
+
+    /// A screenshot of any shape is inside the smallest window whole, the line under it too.
+    #[gpui::test]
+    fn a_long_screenshot_fits_the_smallest_window(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = shop(cx, 3);
+        host.look.set(Some(0));
+        for shape in [(10, 400), (400, 10), (30, 20)] {
+            host.shot.set(Some(shape));
+            redraw(&view, &mut cx);
+            assert!(in_sight(&mut cx, "ft-look-shot") && in_sight(&mut cx, "ft-look-on"), "{shape:?}");
+            let drawn = cx.debug_bounds("ft-look-shot").unwrap().size;
+            let (is, should) = (f32::from(drawn.width) / f32::from(drawn.height), shape.0 as f32 / shape.1 as f32);
+            assert!((is / should - 1.0).abs() < 0.05, "{shape:?} is drawn {drawn:?}");
         }
     }
 
@@ -2414,6 +2488,17 @@ mod tests {
         click(&mut cx, "ft-mate-24-2");
         cx.simulate_keystrokes("up down home");
         assert_eq!(host.told(), [Event::Select(MATES, 2), Event::Select(MATES, 0), Event::Select(MATES, 2), Event::Select(MATES, 0)]);
+        click(&mut cx, "ft-item-26");
+        host.shut.set(true);
+        redraw(&view, &mut cx);
+        click(&mut cx, "ft-item-26");
+        assert_eq!(host.told(), [Event::Click(STORE)], "once: it cannot be pressed now");
+        // Another page with the same row chosen brings that row into sight again.
+        assert_eq!(view.read_with(&cx, |this, _| this.aside_shown), Some(1));
+        host.beside.set(false);
+        host.page.set(Some(1));
+        redraw(&view, &mut cx);
+        assert_eq!(view.read_with(&cx, |this, _| this.aside_shown), None);
     }
 
     /// A host with one sortable list, the only item of its page; it reorders the rows as it is told.

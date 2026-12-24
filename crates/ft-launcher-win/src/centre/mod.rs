@@ -784,7 +784,8 @@ fn build_scene() -> Scene {
     let page = PAGE.with(|p| p.get());
     let searched = found();
     let side = side_shown();
-    let updates = plugins::current().map_or(0, |n| n.updates());
+    let app = plugins::current();
+    let updates = app.as_ref().map_or(0, |n| n.updates());
     let group = |name: &str, holds: &dyn Fn(PageId) -> bool| {
         let pages: Vec<NavPage> = searched
             .iter()
@@ -844,7 +845,7 @@ fn build_scene() -> Scene {
         PageId::Screenshot => screenshot::items(&mut items),
         PageId::Guide => {
             let said = HOTKEY_SAID.with(|s| s.borrow().clone()).filter(|(slot, _)| *slot == Slot::Summon).map(|(_, text)| text);
-            guide::items(SHOWN_HOTKEYS.with(|s| s.get()).as_ref(), screenshot::current().as_ref(), plugins::current().as_ref(), said.as_deref(), &mut items);
+            guide::items(SHOWN_HOTKEYS.with(|s| s.get()).as_ref(), screenshot::current().as_ref(), app.as_ref(), said.as_deref(), &mut items);
         }
         PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => {
             drawn = plugins::drawn();

@@ -108,7 +108,7 @@ fn is_hash(s: &str) -> bool {
 }
 
 /// `YYYY-MM-DD`, a day there is in the calendar.
-fn is_day(s: &str) -> bool {
+pub(crate) fn is_day(s: &str) -> bool {
     let b = s.as_bytes();
     let number = |from: usize, to: usize| s.get(from..to).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
     b.len() == 10

@@ -404,8 +404,7 @@ pub(super) fn act(a: PluginsAct) {
     settle();
 }
 
-/// A confirm does not outlive what it was for: the version it showed listed, a row, no step under way. The installed
-/// plug-in chosen that is gone (removed) leaves the first in its place. The keywords field follows the plug-in's
+/// A confirm does not outlive what it was for: the version it showed listed, a row, no step under way. The keywords field follows the plug-in's
 /// keywords (an update changes the defaults) unless the person typed in it.
 fn settle() {
     with_live(|l| {
@@ -415,18 +414,22 @@ fn settle() {
         }
         let shots = shown_entry(l).and_then(|e| e.page.as_ref()).map_or(0, |p| p.shots.len());
         l.large = l.large.filter(|at| *at < shots);
-        let here = |id: &str| l.now.installed.iter().any(|p| p.id == id) || l.now.broken.iter().any(|b| b.id == id);
-        if l.chosen.as_deref().is_some_and(here) {
-            let shown = shown_keywords(l);
-            l.keywords.show_unless_typed(&shown);
-        } else {
-            let first = mates(l).into_iter().next();
-            choose(l, first);
-        }
+        choose_of_found(l);
+        let shown = shown_keywords(l);
+        l.keywords.show_unless_typed(&shown);
         if l.confirm_remove.is_some() && l.now.busy.is_some() {
             l.confirm_remove = None;
         }
     });
+}
+
+/// The installed plug-in shown is one the column lists: the first, when the one chosen is gone or no longer among those
+/// found. A search that finds none leaves it.
+fn choose_of_found(l: &mut Live) {
+    let found = mates(l);
+    if !l.chosen.as_ref().is_some_and(|id| found.contains(id) || found.is_empty() && is_here(&l.now, id)) {
+        choose(l, found.into_iter().next());
+    }
 }
 
 fn choose(l: &mut Live, id: Option<String>) {
@@ -461,7 +464,7 @@ pub fn turn_to(id: &str) {
 /// 已安装 shows plug-in `id`, if it is there.
 pub fn choose_installed(id: &str) {
     with_live(|l| {
-        if l.now.installed.iter().any(|p| p.id == id) || l.now.broken.iter().any(|b| b.id == id) {
+        if is_here(&l.now, id) {
             choose(l, Some(id.to_string()));
         }
     });
@@ -503,10 +506,14 @@ fn standing(now: &PluginsNow, e: &Entry) -> Standing {
     catalog::standing(e, installed_of(now, &e.id).map(|p| p.version), broken_of(now, &e.id).is_some())
 }
 
+/// Whether plug-in `id` has a folder here, one that loads or not.
+fn is_here(now: &PluginsNow, id: &str) -> bool {
+    installed_of(now, id).is_some() || broken_of(now, id).is_some()
+}
+
 /// The store's rows for the search as typed, in the index's order.
 fn store_rows(l: &Live) -> Vec<(Entry, Standing)> {
-    let here = |s: &Standing| matches!(s, Standing::Installed(_) | Standing::Updatable { .. } | Standing::Broken);
-    l.entries.iter().filter(|e| catalog::found(e, &l.query)).map(|e| (e.clone(), standing(&l.now, e))).filter(|(_, s)| !l.only_new || !here(s)).collect()
+    l.entries.iter().filter(|e| catalog::found(e, &l.query) && !(l.only_new && is_here(&l.now, &e.id))).map(|e| (e.clone(), standing(&l.now, e))).collect()
 }
 
 /// The entry of the plug-in whose page it is.
@@ -627,7 +634,7 @@ fn update(entry: Option<Entry>) {
 /// Where what the person did leads, when it is off the page.
 pub fn leads(event: &Event) -> Option<Way> {
     with_live(|l| {
-        let shown = || l.of.clone().filter(|id| installed_of(&l.now, id).is_some() || broken_of(&l.now, id).is_some());
+        let shown = || l.of.clone().filter(|id| is_here(&l.now, id));
         match (l.page, event) {
             (PageId::PluginStore, Event::Select(ids::STORE_LIST, row)) => store_rows(l).get(*row).map(|(e, _)| Way::Page(e.id.clone())),
             (PageId::PluginStore, Event::Enter(SEARCH)) if !l.query.trim().is_empty() => store_rows(l).first().map(|(e, _)| Way::Page(e.id.clone())),
@@ -736,17 +743,14 @@ fn installed_event(event: &Event) -> bool {
         Event::Typed(ids::FIND, text) => {
             with_live(|l| {
                 l.find.typed(text.clone());
-                // What is not among those found is not the one shown beside them.
-                let found = mates(l);
-                if !l.chosen.as_ref().is_some_and(|id| found.contains(id)) && !found.is_empty() {
-                    choose(l, found.into_iter().next());
-                }
+                choose_of_found(l);
             });
         }
         Event::Escape(ids::FIND) => {
             let had = with_live(|l| {
                 let had = !l.find.text().is_empty();
                 l.find.show("");
+                choose_of_found(l);
                 had
             });
             return had.unwrap_or(false);
@@ -1087,7 +1091,7 @@ fn asks(l: &Live) -> Option<Sheet> {
     } else if e.background {
         texts.push(kit::text(text::BACKGROUND));
     }
-    texts.push(kit::text(text::TRUST));
+    texts.extend([kit::text(text::TRUST), kit::note(text::SOURCE)]);
     Some(Sheet::Ask {
         picture: icon(l, id),
         title: text::ask(label, &e.name),
@@ -1188,7 +1192,8 @@ fn installed_items(l: &Live, p: &InstalledNow, items: &mut Vec<Item>, foot: &mut
     let free = now.busy.is_none();
     let version = p.update.as_ref().map_or_else(|| p.version.to_string(), |e| text::from_to(&p.version, &e.version));
     items.push(head(l, &p.id, &p.name, format!("{version} · {}", p.author), if p.background { vec![text::BACKGROUND_TAG.into()] } else { Vec::new() }));
-    let about = l.entries.iter().find(|e| e.id == p.id).map_or(p.description.as_str(), summary);
+    // The store's line is about the version it lists, and not about a plug-in made here under the same id.
+    let about = l.entries.iter().find(|e| e.id == p.id && e.version == p.version && !p.hand_made).map_or(p.description.as_str(), summary);
     if !about.is_empty() {
         items.push(kit::text(about));
     }
@@ -1201,7 +1206,7 @@ fn installed_items(l: &Live, p: &InstalledNow, items: &mut Vec<Item>, foot: &mut
     }
     items.push(Item::Gap);
     if let Some(on) = p.enabled {
-        items.push(kit::switch(ids::ENABLE, text::ENABLE, on));
+        items.push(kit::switch_if(ids::ENABLE, text::ENABLE, on, free));
     }
     if p.background {
         items.push(kit::switch(ids::STAYS, text::STAYS, p.stays));
@@ -1591,7 +1596,8 @@ pub(crate) mod tests {
             // 安装 asks first: what it is, what a plug-in can do, and the button that does it.
             did(Event::Press(ids::STORE_LIST, 0));
             assert_eq!((asked(), asking()), (vec![], Some("安装「echo tool」？".into())));
-            assert!(says(text::TRUST) == 1 && says(text::BACKGROUND) == 0 && says("0.2.0 · 1 KB · FinalTools") == 1);
+            let Some(Sheet::Ask { note, texts, .. }) = drawn().sheet else { panic!("nothing asks") };
+            assert_eq!((note.as_str(), texts), ("0.2.0 · 1 KB · FinalTools", vec![kit::text(text::TRUST), kit::note(text::SOURCE)]));
             for no in [Event::Click(ids::CLOSE), Event::Escape(SHEET)] {
                 did(no);
                 assert_eq!((asked(), asking()), (vec![], None));
@@ -1830,6 +1836,11 @@ pub(crate) mod tests {
                 assert!(create(PageId::PluginStore, true));
             }
             assert_eq!((asked(), asking()), (vec![], None));
+            // One whose folder is here is not among those not here, whatever this build makes of the entry.
+            set(PluginsNow { broken: vec![broken_now("future", None)], ..current().unwrap() });
+            refresh();
+            did(Event::Choose(ids::FILTER, 1));
+            assert_eq!(names(), ["past"]);
         });
     }
 
@@ -1920,7 +1931,33 @@ pub(crate) mod tests {
             did(Event::Escape(ids::FIND));
             assert_eq!(column().1, Some(1));
             assert!(!event(&Event::Escape(ids::FIND)), "none left: the window's");
+            // The one shown is no longer found (its keywords are others now): the first found is.
+            did(Event::Typed(ids::FIND, "tool".into()));
+            did(Event::Select(ids::INSTALLED_LIST, 1));
+            did(Event::Typed(ids::FIND, "unit".into()));
+            set(PluginsNow { installed: vec![installed_now("echo", "0.1.0"), InstalledNow { keywords: vec!["unit".into()], ..installed_now("other", "1.0.0") }], ..current().unwrap() });
+            refresh();
+            assert_eq!((column(), says("other tool")), ((vec![group(text::INSTALLED, &[("other tool", "1.0.0")])], Some(0)), 1));
+            // The one shown goes while nothing is found: with the search gone too, the first is shown.
+            did(Event::Typed(ids::FIND, "zzz".into()));
+            set(PluginsNow { installed: vec![installed_now("echo", "0.1.0")], ..current().unwrap() });
+            refresh();
+            assert_eq!((column().1, says("other tool")), (None, 0));
+            did(Event::Escape(ids::FIND));
+            assert_eq!((column().1, says("echo tool")), (Some(0), 1));
         });
+    }
+
+    /// The line about an installed one is the store's only while that is about what is installed.
+    #[test]
+    fn an_installed_one_is_described_as_the_version_that_is_here() {
+        for (version, hand_made, line) in [("0.2.0", false, "说一遍"), ("0.1.0", false, "its own"), ("0.2.0", true, "its own")] {
+            let p = InstalledNow { description: "its own".into(), hand_made, ..installed_now("echo", version) };
+            with_fake(PluginsNow { index: ready(vec![paged()]), installed: vec![p], ..now() }, move || {
+                enter(PageId::PluginsInstalled);
+                assert_eq!(says(line), 1, "{version} {hand_made}");
+            });
+        }
     }
 
     #[test]
@@ -1964,6 +2001,7 @@ pub(crate) mod tests {
                 assert!(!enabled(id), "{id}");
                 click(id);
             }
+            assert!(all().contains(&kit::switch_if(ids::ENABLE, text::ENABLE, true, false)));
             click(ids::ENABLE);
             assert_eq!((asked(), button(ids::CONFIRM_REMOVE)), (vec![], None));
             assert_eq!((says(&text::downloading("echo tool")), column().1), (1, Some(1)));
@@ -2007,6 +2045,21 @@ pub(crate) mod tests {
                 refresh();
                 click(ids::INSTALL);
                 assert_eq!((asked(), asking()), (vec![], None));
+            });
+        }
+    }
+
+    /// One that runs all the time already and still will says it does; one that no longer will says nothing of it.
+    #[test]
+    fn an_update_of_one_that_runs_all_the_time_says_whether_it_still_will() {
+        for (still, times) in [(true, 1), (false, 0)] {
+            let newer = entry_with("echo", "0.2.0", still);
+            let n = PluginsNow { index: ready(vec![newer.clone()]), installed: vec![InstalledNow { background: true, update: Some(newer), ..installed_now("echo", "0.1.0") }], ..now() };
+            with_fake(n, move || {
+                enter(PageId::PluginsInstalled);
+                assert_eq!(says(text::BACKGROUND), times);
+                click(ids::UPDATE);
+                assert_eq!((asked(), asking()), (vec![install_of("echo", "0.2.0")], None), "nothing new to agree to");
             });
         }
     }

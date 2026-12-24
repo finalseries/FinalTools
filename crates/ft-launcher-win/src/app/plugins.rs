@@ -6722,6 +6722,23 @@ impl StorePictures {
         self.stop.store(true, Ordering::SeqCst);
         self.workers.retain(|w| !w.is_finished());
     }
+
+    /// A picture the round with this stop brought; one whose round was stopped is dropped. Whether it was kept.
+    fn take(&mut self, round: &AtomicBool, sha256: String, picture: Picture) -> bool {
+        let kept = !round.load(Ordering::SeqCst);
+        if kept {
+            self.have.insert(sha256, picture);
+        }
+        kept
+    }
+}
+
+/// The next picture of a round that goes on. The queue is free again once this returns: the threads fetch side by side.
+fn next_picture(queue: &Mutex<VecDeque<(Image, bool)>>, stop: &AtomicBool) -> Option<(Image, bool)> {
+    if stop.load(Ordering::SeqCst) {
+        return None;
+    }
+    queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
 }
 
 /// How many pictures are fetched at once.
@@ -6754,9 +6771,9 @@ fn fetch_pictures() {
         let (queue, releases, agent, mailbox, cancel, stop) = (queue.clone(), releases.clone(), agent.clone(), mailbox.clone(), cancel.clone(), stop.clone());
         let work = move || {
             let get = |url: &str, limit: usize| guarded_get(url, &agent, limit, &releases, &stop);
-            while let Some((image, screenshot)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front().filter(|_| !stop.load(Ordering::SeqCst)) {
+            while let Some((image, screenshot)) = next_picture(&queue, &stop) {
                 match fetch_picture(&get, &image, screenshot) {
-                    Ok(picture) => deliver(&mailbox, &cancel, hwnd, Arrived::Picture(image.sha256, picture)),
+                    Ok(picture) => deliver(&mailbox, &cancel, hwnd, Arrived::Picture(stop.clone(), image.sha256, picture)),
                     Err(_) if stop.load(Ordering::SeqCst) => {}
                     Err(why) => log(&format!("plugins: the picture {} was not taken: {why}", image.url)),
                 }
@@ -6773,8 +6790,8 @@ fn fetch_pictures() {
 
 /// What a thread brought back.
 enum Arrived {
-    /// The picture with this SHA-256.
-    Picture(String, Picture),
+    /// The picture with this SHA-256, and the stop of the round that fetched it.
+    Picture(Arc<AtomicBool>, String, Picture),
     Index(Result<Index, FetchFailure>),
     /// The package of the plug-in with this id, verified, or the line that says why not.
     Package(String, Result<Box<Package>, String>),
@@ -7122,9 +7139,10 @@ pub(super) fn drain() {
     let arrived: Vec<Arrived> = with_live(|l| std::mem::take(&mut *l.mailbox.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default();
     for a in arrived {
         match a {
-            Arrived::Picture(sha256, picture) => {
-                with_live(|l| l.pictures.have.insert(sha256, picture));
-                changed();
+            Arrived::Picture(round, sha256, picture) => {
+                if with_live(|l| l.pictures.take(&round, sha256, picture)).unwrap_or(false) {
+                    changed();
+                }
                 continue;
             }
             Arrived::Index(result) => {
@@ -8041,6 +8059,21 @@ mod tests {
         p.leave(Some(&index));
         assert!(stop.load(Ordering::SeqCst) && p.looking.is_none());
         assert_eq!(p.have.keys().collect::<Vec<_>>(), [&image_at("ib", b"ib").sha256]);
+        // One that comes in after its round was stopped is dropped; the next round's is kept.
+        assert!(!p.take(&stop, "late".into(), picture.clone()) && !p.have.contains_key("late"));
+        assert!(p.take(&AtomicBool::new(false), "now".into(), picture) && p.have.contains_key("now"));
+    }
+
+    /// A thread that has its picture holds nothing the others wait for, and a stopped round hands out no more.
+    #[test]
+    fn the_threads_take_their_pictures_side_by_side() {
+        let queue = Mutex::new(VecDeque::from([(image_at("a", b"a"), false), (image_at("b", b"b"), true)]));
+        let stop = AtomicBool::new(false);
+        while let Some((_, screenshot)) = next_picture(&queue, &stop) {
+            assert!(queue.try_lock().is_ok(), "free while this one is fetched");
+            stop.store(!screenshot, Ordering::SeqCst);
+        }
+        assert_eq!(queue.lock().unwrap().len(), 1);
     }
 
     /// A server in memory: addresses to (status, body).
