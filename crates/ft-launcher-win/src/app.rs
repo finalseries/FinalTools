@@ -802,8 +802,8 @@ pub fn run(opts: Options) -> i32 {
     settings::general::install_update(settings::general::UpdateHooks { current: update::switches_current, apply: update::switches_apply });
     update::start(opts.update.clone(), &opts.data_dir, opts.data_dir_given, h.hwnd);
     settings::install_account(&opts.data_dir, ft_update_core::manifest::user_agent(opts.update.version));
-    // Plug-ins PR 3: the store's switch on 常规, its two pages under 插件, and its state (nothing is fetched here).
-    settings::general::install_store(settings::general::StoreHooks { current: plugins::store_switch_current, apply: plugins::store_switch_apply });
+    // Plug-ins PR 3: the store's switches on 常规, its two pages under 插件, and its state (nothing is fetched here).
+    settings::general::install_store(settings::general::StoreHooks { current: plugins::switches_current, apply: plugins::switches_apply });
     settings::install_guide(guide_watch);
     settings::install_plugins(settings::plugins::PluginsHooks { current: plugins::current, act: plugins::act, leave: plugins::leave });
     plugins::start(opts.update.version, opts.update.dev_build, &opts.data_dir, opts.data_dir_given, h.hwnd);
@@ -6078,6 +6078,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         // PR B: the update's clock, and a check or download that came back.
         WM_TIMER if wp.0 == update::UPDATE_TIMER => {
             update::tick();
+            plugins::auto::tick();
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == update::IDLE_TIMER => {

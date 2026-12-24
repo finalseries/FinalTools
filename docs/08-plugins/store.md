@@ -12,9 +12,9 @@ documents' matter.
 
 | Layer | Crate | What |
 | --- | --- | --- |
-| Pure logic | `ft-plugin-store` | `index` (the signed list), `zip` (the archive, read with limits), `package` (the archive against `plugin.json` and the index entry), `install` (staged, whole or not at all, over an `Fs` trait), `record` (`plugins.json`), `catalog` (what the store page lists), `page` (what a plug-in's own page shows), `text` |
+| Pure logic | `ft-plugin-store` | `index` (the signed list), `zip` (the archive, read with limits), `package` (the archive against `plugin.json` and the index entry), `install` (staged, whole or not at all, over an `Fs` trait), `record` (`plugins.json`), `catalog` (what the store page lists), `page` (what a plug-in's own page shows), `auto` (when plug-ins are updated unasked, and which), `text` |
 | Network and crypto | `ft-update-win` | `http::get_guarded` (WinHTTP, added for the store: redirects checked hop by hop), `crypto::sha256` and `crypto::verify_p256` (CNG); `http::get` and `get_to_file`, the update's, are unchanged |
-| Service | `ft-launcher-win/src/app/plugins.rs` | The state, the short-lived threads (the index, a package, the pictures), `WM_PLUGINS`, the pages' hooks, the 常规 switch's hooks |
+| Service | `ft-launcher-win/src/app/plugins.rs` | The state, the short-lived threads (the index, a package, the pictures), `WM_PLUGINS`, the pages' hooks, the 常规 switches' hooks; `plugins/auto.rs` runs `auto`'s steps |
 | Screens | `ft-launcher-win/src/centre/plugins.rs` | 商店, a plug-in's page and 已安装 as items of the centre window, drawn by `ft-ui` (`centre/shop.rs`) |
 
 `ft-plugin-store` depends on `ft-plugin-core`, `ft-update-core` (the hex, base64 and the key), `serde`,
@@ -59,7 +59,7 @@ other white space anywhere, a carriage return or a second line feed among it): t
 signature over the SHA-256 of `index.json`'s bytes as served, byte for byte, with the key of
 `ft_update_core::key::PUBLIC_KEY`. The app fetches both, hashes the index's bytes with `crypto::sha256`, checks the
 signature with `crypto::verify_p256`, and only then reads the shape. A test build takes its key and its loopback
-server from `store-test.txt` in the data folder (`url\t…`, `key\t…`), as the update takes `update-test.txt`; a normal
+server from `store-test.txt` in the data folder (`url\t…`, `key\t…`, and `auto` for the updates nobody asks for, section 5), as the update takes `update-test.txt`; a normal
 build never reads it.
 
 Every request of the store goes through `http::get_guarded`: WinHTTP's own following of redirects is turned off on
@@ -190,8 +190,8 @@ local disk that keeps failing beyond that (more faults in a row, or at every sta
 rules above give then is that every step that cannot ask the disk changes nothing, and that every start leaves what
 it could not settle for the next one.
 
-`plugins.json` in the data folder (`record`, `{ "v": 1, "data": { "store_allowed": true, "plugins": { "<id>": {
-"keywords": […]?, "install": "<mark>"?, "placed": "<mark> <place>"?, "allowed": "<mark> <place>"? } } } }`): the switch 允许连接插件商店 (on by default) and each plug-in's
+`plugins.json` in the data folder (`record`, `{ "v": 1, "data": { "store_allowed": true, "auto_update": true, "plugins": { "<id>": {
+"keywords": […]?, "install": "<mark>"?, "placed": "<mark> <place>"?, "allowed": "<mark> <place>"? } } } }`): the switch 允许连接插件商店 and the switch 自动更新插件 (both on by default) and each plug-in's
 keywords the person chose over the manifest's (checked as the manifest checks them: 1 to 8, each 1 to 32
 characters without white space, distinct; the field splits on white space only, so a comma is part of a keyword).
 Keywords saved that are the manifest's own are stored as no choice at all, so they follow the manifest when an update
@@ -225,7 +225,7 @@ Only when 商店 is opened with no index fetched in this run, when 刷新 or 检
 更新 is pressed in the question that asks first, or 更新 on 已安装 (and 安装 on 快速设置, which fetches the index first), or at a start while plug-ins the person chose in the
 installer are still to come (`setup-choices.txt`, `docs/05-installer`): the choice was the press. Such a plug-in goes
 the store's own checked path; one that could not be had is tried at the next starts, five in all, each counted in the file before anything is fetched (where it cannot be,
-nothing is), and said once, each with its own reason; a start with 允许连接插件商店 off is not one of them. Never on a clock. Never while 允许连接插件商店 is off (the page says so and points at 设置 › 常规),
+nothing is), and said once, each with its own reason; a start with 允许连接插件商店 off is not one of them; and for 自动更新插件, below. Never while 允许连接插件商店 is off (the page says so and points at 设置 › 常规),
 never in a development build as the update module places it (`policy::place`), never without the public key. The pictures the index names (section 2) are fetched while the store or a plug-in's page shows, that
 plug-in's own first, four at a time, each taken only at its announced size and SHA-256, with no cookie and no name of the person's;
 leaving the store, or turning 允许连接插件商店 off, stops them. They are kept in memory alone (the screenshots until the store is left, the icons
@@ -239,6 +239,23 @@ person confirmed goes on; turning 允许连接插件商店 off sets it for any s
 step brings is dropped, even whole: nothing is installed, and the page says 已停止下载插件包。 A failed index (unreachable, a status, unverifiable) is said
 on the page and not retried on its own. When a list is already in hand, a failed 刷新 or 检查插件更新 keeps it on
 the page under 刷新失败 and the reason; it is never shown as freshly fetched.
+
+**自动更新插件** (2026-12-24, the owner's; it replaces "never on a clock"). While it is on, with 允许连接插件商店 on and at least one
+plug-in here that the store installed, the index is fetched when none was in this run, or when the one in hand is six
+hours old. The update's timer asks once a minute, so the first is a minute after the start. A newer version is fetched
+and installed while the person is away (no key or mouse for a minute, neither the input window nor the history up) and the
+plug-in is not in use (no panel open, not at work, no window of its own): installing ends its process, on the window's
+thread. When the person comes back before the package is here, it waits in memory for the next such minute, and is then
+held to the list, the switches and the folder once more. It goes through the same fetch, checks and `install_recorded` as 更新, so the
+keywords, 停用 and 在后台运行 stay.
+
+- Only a folder the store made (`Found::from_store`) is updated. One put there by hand is the person's own work, even one they allowed.
+- A version that runs all the time where the installed one does not is left under 有更新 on 已安装, where the person confirms it.
+- One made for an earlier host API is brought over, since it does not run before that.
+- A failure is logged and not shown. The next step waits an hour, and a version is tried three times in a run. What was
+  updated is said on the 插件 pages, and by no notice.
+- Leaving the pages does not stop such an index fetch; 刷新 pressed meanwhile takes it over, with its failure shown.
+  Turning either switch off stops the step under way.
 
 ## 6. The pages
 
@@ -294,11 +311,14 @@ first install) when the index lists a version this build runs, or say why not (n
 later FinalTools needed), and 移除… always. One made for an earlier host API is not broken: marked 需要更新插件, it offers 更新,
 and what it saved stays. A folder put there by hand says 不是从商店安装, and is not started until 允许运行 was pressed under
 what a plug-in can do. Every enabled button acts, leads to another page, or opens a question whose buttons act; an
-install the app cannot start says why (the list changed, 商店列表里没有这个插件。). 常规 has 允许连接插件商店 under the update's switches, written to `plugins.json`
-before the switch moves. 截图与贴图, which is built in, is turned on and off on its own page in 设置.
+install the app cannot start says why (the list changed, 商店列表里没有这个插件。). 常规 has 允许连接插件商店 under the update's switches, and under it, while it is on,
+自动更新插件; each is written to `plugins.json` before the switch moves. 截图与贴图, which is built in, is turned on and off on its own page in 设置.
 
 ## 7. Tests
 
+- 自动更新插件: the rules in `ft-plugin-store` (`auto`: when the list is fetched, which folders and versions go in, the waits
+  and the tries), and the steps in `ft-launcher-win` (`plugins/auto.rs`) against a loopback server: found at once and installed only
+  once the person is away, a package that waits, one let go, a failure that is not shown, 刷新 taking a check over, the switch.
 - `ft-plugin-store`: the zip reader's every refusal (device names, local headers that differ from the
   directory, a data descriptor's zeros among them, a zip64 end record or locator behind a classic record that fits), each its own test (names, case-only repeats, counts and
   sizes, the ratio, the announced size and the CRC, encryption and methods, zip64 markers and disks, headers that

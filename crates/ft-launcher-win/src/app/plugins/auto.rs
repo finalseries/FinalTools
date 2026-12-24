@@ -1,0 +1,364 @@
+//! 自动更新插件 (`docs/08-plugins/store.md`, section 5): the steps of [`ft_plugin_store::auto`], run on the update's
+//! clock through the store's own checked path. A check may come at any time. A package is fetched and installed only
+//! while the person is away and the plug-in is not in use, since that ends the plug-in's process, on the window's
+//! thread. What fails is logged and never shown: nobody asked.
+
+use ft_plugin_store::auto::{self, Auto, Next};
+
+use super::*;
+
+/// The person has touched neither the keyboard nor the mouse for this long.
+#[cfg(not(test))]
+const AWAY_MS: u32 = 60_000;
+
+#[derive(Default)]
+pub(super) struct Unasked {
+    /// Off in a test build whose file does not ask for it: its server counts the requests.
+    on: bool,
+    rules: Auto,
+    /// The step under way is one of these, not the person's.
+    pub(super) step: bool,
+    /// Fetched while the person was away, who then came back.
+    ready: Option<Box<Package>>,
+    /// Updated since the last check, for the pages.
+    done: Vec<(String, Version)>,
+}
+
+impl Unasked {
+    pub(super) fn new(on: bool) -> Unasked {
+        Unasked { on, ..Unasked::default() }
+    }
+}
+
+/// Once a minute.
+pub(in crate::app) fn tick() {
+    drain();
+    advance();
+}
+
+fn advance() {
+    if !with_live(|l| l.auto.on && l.releases.is_some() && l.key.is_some() && l.job.is_none() && !l.wanted.busy()).unwrap_or(false) {
+        return;
+    }
+    let away = away();
+    if away {
+        install_ready();
+    }
+    let next = with_live(|l| l.auto.rules.next(now_secs(), &l.record, &l.found, l.index.as_ref().map(|(i, at)| (i.plugins.as_slice(), *at)), &in_use)).flatten();
+    match next {
+        Some(Next::Check) => {
+            with_live(|l| l.auto.done.clear());
+            step(start_index);
+        }
+        Some(Next::Update(id, version)) if away => step(|| start_install(&id, version)),
+        _ => {}
+    }
+}
+
+/// Starts a step of the store's as one nobody asked for; what the pages say of the last one stays.
+fn step(start: impl FnOnce()) {
+    let outcome = with_live(|l| {
+        l.auto.step = true;
+        l.outcome.clone()
+    });
+    start();
+    with_live(|l| {
+        l.auto.step = l.job.is_some();
+        l.outcome = outcome.flatten();
+    });
+    changed();
+}
+
+/// The index did not come: the pages do not hear of it.
+pub(super) fn check_failed(l: &mut Live, why: &FetchFailure) {
+    if *why != FetchFailure::Cancelled {
+        l.auto.rules.check_failed(now_secs());
+    }
+}
+
+/// The package of plug-in `id` came, or did not; `stopped` when a switch was turned off meanwhile.
+pub(super) fn fetched(id: &str, result: Result<Box<Package>, String>, stopped: bool) {
+    with_live(|l| {
+        l.job = None;
+        match result {
+            _ if stopped => log(&format!("plugins: the update of {id} was stopped; nothing installed")),
+            Ok(package) => l.auto.ready = Some(package),
+            Err(line) => {
+                log(&format!("plugins: {id} not updated: {line}"));
+                // The list is the one it was fetched from: one step at a time.
+                if let Some(version) = l.index.as_ref().and_then(|(i, _)| i.plugins.iter().find(|e| e.id == id)).map(|e| e.version) {
+                    l.auto.rules.update_failed(now_secs(), id, version);
+                }
+            }
+        }
+    });
+    advance();
+}
+
+/// Installs the package in hand, unless it is no longer what [`auto::update_of`] would bring in: a switch, the list or
+/// the folder may have changed while it waited. One whose plug-in is in use is let go, and fetched again later.
+fn install_ready() {
+    let Some(package) = with_live(|l| l.auto.ready.take()).flatten() else { return };
+    let (id, name, version) = (&package.plugin.id, &package.plugin.name, package.plugin.version);
+    rescan();
+    let wanted = with_live(|l| {
+        let entries = l.index.as_ref().map_or(&[][..], |(i, _)| &i.plugins);
+        let entry = l.found.iter().find(|f| f.id == *id).and_then(|f| auto::update_of(f, &l.record, entries));
+        l.record.store_allowed && l.record.auto_update && entry.is_some_and(|e| e.version == version)
+    });
+    if wanted != Some(true) || in_use(id) {
+        log(&format!("plugins: the update of {id} to {version} is let go: it is in use, or not wanted any more"));
+        return;
+    }
+    let outcome = with_live(|l| l.outcome.clone()).flatten();
+    install_package(&package, name);
+    with_live(|l| {
+        if l.found.iter().any(|f| f.id == *id && f.plugin.as_ref().is_ok_and(|p| p.version == version)) {
+            l.auto.done.push((name.clone(), version));
+            l.outcome = Some(LastStep { plugin: None, ok: true, text: text::auto_updated(&l.auto.done) });
+        } else {
+            l.auto.rules.update_failed(now_secs(), id, version);
+            l.outcome = outcome;
+        }
+    });
+    changed();
+}
+
+/// The switch clicked: written first, as [`store_switch_apply`] does. Turned off, it stops the step under way if that is
+/// one of these.
+pub(super) fn switch(on: bool) -> Result<(), String> {
+    let Some(was) = with_live(|l| std::mem::replace(&mut l.record.auto_update, on)) else { return Err(text::NOT_SAVED.to_string()) };
+    if !save_record() {
+        with_live(|l| l.record.auto_update = was);
+        return Err(text::NOT_SAVED.to_string());
+    }
+    log(&format!("plugins: 自动更新插件 {}", if on { "on" } else { "off" }));
+    with_live(|l| {
+        if !on && l.auto.step {
+            l.job_stop.store(true, Ordering::SeqCst);
+        }
+    });
+    changed();
+    Ok(())
+}
+
+/// Whether the person is away, with neither the input window nor the history up.
+#[cfg(not(test))]
+fn away() -> bool {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: synchronous queries, no retained pointers.
+    let quiet = unsafe { GetLastInputInfo(&mut last).as_bool() && GetTickCount().wrapping_sub(last.dwTime) >= AWAY_MS };
+    quiet && crate::app::with(|a| a.surface.shown().is_none()).unwrap_or(false)
+}
+
+#[cfg(not(test))]
+fn in_use(id: &str) -> bool {
+    crate::app::with(|a| a.plugins.in_use(id)).unwrap_or(true)
+}
+
+#[cfg(test)]
+thread_local! {
+    static AWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static IN_USE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn away() -> bool {
+    AWAY.with(|a| a.get())
+}
+
+#[cfg(test)]
+fn in_use(_: &str) -> bool {
+    IN_USE.with(|u| u.get())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::panel_tests::{local_server, store_over, temp_dir};
+    use super::super::tests::{entry_of, manifest, package, signed, wait_and_drain, R};
+    use super::*;
+    use ft_plugin_core::manifest::Manifest;
+    use ft_update_win::crypto::KeyPair;
+    use std::io::Write;
+
+    /// Each path's status and body.
+    type Files = HashMap<String, (u32, Vec<u8>)>;
+
+    /// `echo` 0.1.0 installed by the store, and a server whose list has 0.2.0; what the server was asked for.
+    fn begin(name: &str) -> (PathBuf, impl Fn() -> Vec<String>) {
+        let old = manifest();
+        let new = Manifest { version: "0.2.0".into(), ..manifest() };
+        let bytes = package(&new);
+        let files: Arc<Mutex<Files>> = Arc::default();
+        let (served, asked) = (files.clone(), Arc::new(Mutex::new(Vec::new())));
+        let seen = asked.clone();
+        let (port, _) = local_server(move |head, _, stream| {
+            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let (status, body) = served.lock().unwrap().get(&path).cloned().unwrap_or((404, Vec::new()));
+            seen.lock().unwrap().push(path.rsplit('/').next().unwrap_or_default().to_string());
+            let _ = stream.write_all(format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+            let _ = stream.write_all(&body);
+        });
+        let releases = format!("http://127.0.0.1:{port}/r");
+        let mut entry = entry_of(&new, &bytes);
+        entry.package.url = entry.package.url.replace(R, &releases);
+        let path = |url: &str| url[url.find("/r/").unwrap()..].to_string();
+        let pair = KeyPair::generate().unwrap();
+        let mut all = HashMap::from([(path(&entry.package.url), (200, bytes))]);
+        all.extend(signed(&pair, &index::encode(&index::File { v: 1, generated: 0, plugins: vec![entry] })).into_iter().map(|(url, answer)| (path(&url), answer)));
+        *files.lock().unwrap() = all;
+
+        let data = temp_dir(name);
+        store_over(&data);
+        install_package(&package::read(&package(&old)).unwrap(), "Echo");
+        with_live(|l| {
+            (l.releases, l.key, l.auto.on) = (Some(releases), pair.public(), true);
+            l.say("as it was");
+        });
+        AWAY.with(|a| a.set(false));
+        IN_USE.with(|u| u.set(false));
+        (data, move || std::mem::take(&mut *asked.lock().unwrap()))
+    }
+
+    fn over(data: &Path) {
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    fn version() -> String {
+        with_live(|l| l.found[0].plugin.as_ref().unwrap().version.to_string()).unwrap()
+    }
+
+    fn line() -> String {
+        with_live(|l| l.said()).unwrap()
+    }
+
+    fn at_work() -> bool {
+        with_live(|l| l.job.is_some()).unwrap()
+    }
+
+    #[test]
+    fn an_update_is_found_at_once_and_goes_in_while_the_person_is_away() {
+        let (data, asked) = begin("auto-update");
+        act(PluginsAct::Keywords("echo".into(), Some(vec!["mine".into()])));
+        act(PluginsAct::Enable("echo".into(), false));
+        with_live(|l| l.say("as it was"));
+        tick();
+        leave();
+        wait_and_drain();
+        assert_eq!(asked(), ["index.json", "index.json.sig"]);
+        tick();
+        AWAY.with(|a| a.set(true));
+        IN_USE.with(|u| u.set(true));
+        tick();
+        assert!(!at_work() && asked().is_empty(), "the person is there, then the plug-in is in use");
+
+        // They come back while the package is on its way: it waits, and is not fetched again.
+        IN_USE.with(|u| u.set(false));
+        tick();
+        AWAY.with(|a| a.set(false));
+        wait_and_drain();
+        tick();
+        assert_eq!((version().as_str(), line().as_str(), asked().len()), ("0.1.0", "as it was", 1));
+        AWAY.with(|a| a.set(true));
+        tick();
+        assert_eq!((version(), line()), ("0.2.0".into(), text::auto_updated(&[(manifest().name, Version::parse("0.2.0").unwrap())])));
+        let now = current().unwrap().installed.remove(0);
+        assert_eq!((now.keywords, now.enabled), (vec!["mine".to_string()], Some(false)), "its settings stay");
+        tick();
+        assert!(!at_work() && asked().is_empty() && SAID.with(|s| s.borrow().is_empty()));
+        over(&data);
+    }
+
+    #[test]
+    fn a_waiting_update_is_let_go_when_its_plug_in_is_opened_or_changed_by_hand() {
+        let (data, asked) = begin("auto-let-go");
+        let wait_for_it = || {
+            AWAY.with(|a| a.set(true));
+            tick();
+            AWAY.with(|a| a.set(false));
+            wait_and_drain();
+            assert!(with_live(|l| l.auto.ready.is_some()).unwrap());
+            AWAY.with(|a| a.set(true));
+        };
+        tick();
+        wait_and_drain();
+        wait_for_it();
+        IN_USE.with(|u| u.set(true));
+        tick();
+        assert!(!at_work() && with_live(|l| l.auto.ready.is_none()).unwrap());
+        IN_USE.with(|u| u.set(false));
+        wait_for_it();
+        // The person's own copy, in place of the store's.
+        let folder = data.join("plugins").join("echo");
+        let own = data.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        for f in std::fs::read_dir(&folder).unwrap().flatten() {
+            std::fs::copy(f.path(), own.join(f.file_name())).unwrap();
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::rename(&own, &folder).unwrap();
+        asked();
+        tick();
+        assert_eq!((version().as_str(), at_work(), asked().len()), ("0.1.0", false, 0));
+        over(&data);
+    }
+
+    #[test]
+    fn a_check_that_fails_is_not_shown_and_waits() {
+        let (data, asked) = begin("auto-fails");
+        with_live(|l| l.releases = l.releases.take().map(|r| r.replace("/r", "/gone")));
+        tick();
+        wait_and_drain();
+        assert_eq!((line().as_str(), asked().len()), ("as it was", 1));
+        assert_eq!(current().unwrap().index, IndexNow::NotFetched, "opening the store still fetches the list");
+        tick();
+        assert!(!at_work());
+        // The person's own is made, and says why it failed.
+        act(PluginsAct::Refresh);
+        wait_and_drain();
+        assert!(matches!(current().unwrap().index, IndexNow::Failed(_)));
+        over(&data);
+    }
+
+    #[test]
+    fn a_check_the_person_asks_for_meanwhile_is_theirs() {
+        let (data, _) = begin("auto-adopted");
+        with_live(|l| l.releases = l.releases.take().map(|r| r.replace("/r", "/gone")));
+        tick();
+        assert_eq!(act(PluginsAct::Refresh).outcome, None, "not told to wait");
+        wait_and_drain();
+        assert!(matches!(current().unwrap().index, IndexNow::Failed(_)), "and hear why it failed");
+        over(&data);
+    }
+
+    #[test]
+    fn the_switch_turned_off_stops_what_nobody_asked_for() {
+        let (data, asked) = begin("auto-off");
+        let set = |auto_update| switches_apply(settings::general::StoreSwitches { allowed: true, auto_update }).map(|s| s.auto_update);
+        tick();
+        wait_and_drain();
+        AWAY.with(|a| a.set(true));
+        tick();
+        assert!(at_work());
+        assert_eq!(set(false), Ok(false));
+        assert!(!read_record(&data.join(record::FILE)).0.auto_update);
+        wait_and_drain();
+        asked();
+        tick();
+        assert_eq!((version().as_str(), line().as_str(), at_work()), ("0.1.0", "as it was", false));
+        assert_eq!(set(true), Ok(true));
+        tick();
+        assert!(at_work(), "and on again");
+        wait_and_drain();
+        assert_eq!(version(), "0.2.0");
+        // The person's own steps are not stopped by it.
+        act(PluginsAct::Refresh);
+        assert_eq!(set(false), Ok(false));
+        assert!(!with_live(|l| l.job_stop.load(Ordering::SeqCst)).unwrap());
+        wait_and_drain();
+        over(&data);
+    }
+}
