@@ -444,12 +444,7 @@ fn a_wide_side_bar_that_is_faster_is_not_the_page() {
         assert_eq!(stitcher.feed(&view(top)), Ok(step), "{top}");
     }
     let page = drawn(280, |strip, y| (strip > 4).then_some(y));
-    let part = |of: &[u8]| -> Vec<u8> {
-        let rows = of.chunks(W * 4);
-        rows.flat_map(|row| row[W * 5 / STRIPS * 4..].to_vec())
-            .collect()
-    };
-    assert!(part(&finish(stitcher).2) == part(&page));
+    assert!(beside(&finish(stitcher).2) == beside(&page));
 }
 
 /// The side bar has text on every row, the page only on every third.
@@ -465,7 +460,38 @@ fn a_page_with_little_on_it_is_not_outvoted() {
     for by in [3, 20, 7] {
         let top = stitcher.height() - 240 + by;
         assert_eq!(stitcher.feed(&view(top)), Ok(Step::Added(by)));
+        // One row could be the side bar, which went two.
+        assert_eq!(stitcher.feed(&view(top + 1)), Ok(Step::Lost));
+        assert_eq!(stitcher.feed(&view(top + 2)), Ok(Step::Added(2)));
     }
+    let end = stitcher.height();
+    let page = drawn(end, |strip, y| {
+        (strip > 4 && y.is_multiple_of(3)).then_some(y)
+    });
+    assert!(beside(&finish(stitcher).2) == beside(&page));
+}
+
+/// What is right of the first five strips.
+fn beside(of: &[u8]) -> Vec<u8> {
+    let rows = of.chunks(W * 4);
+    rows.flat_map(|row| row[W * 5 / STRIPS * 4..].to_vec())
+        .collect()
+}
+
+/// A caret or a hint in the blank part, that comes and goes.
+#[test]
+fn something_small_in_the_blank_is_no_scroll() {
+    let view = |hint: bool| {
+        drawn(240, |strip, y| match (strip, y) {
+            (_, 0..100) => Some(y),
+            (0, 160..176) if hint => Some(5_000 + y),
+            _ => None,
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(false)).unwrap();
+    assert_eq!(stitcher.feed(&view(true)), Ok(Step::Still));
+    let mut stitcher = Stitcher::new(W, 240, &view(true)).unwrap();
+    assert_eq!(stitcher.feed(&view(false)), Ok(Step::Still));
 }
 
 /// A clock above, a counter below, and the page in between is another one.

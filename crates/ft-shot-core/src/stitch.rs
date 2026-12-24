@@ -48,6 +48,8 @@ struct Shift {
     moving: [bool; STRIPS],
     /// How many cells went along.
     cells: usize,
+    /// Whether that is enough to go by.
+    sure: bool,
 }
 
 impl Shift {
@@ -289,6 +291,9 @@ impl<'a> Pair<'a> {
             return Ok(true);
         };
         let mut part = first..=rows.next_back().unwrap_or(first);
+        if self.adds_little(&part)? {
+            return Ok(true);
+        }
         // Between two rows that stayed there can be a page, if that is more
         // than all that stayed.
         let page: [_; STRIPS] = std::array::from_fn(|s| {
@@ -306,18 +311,40 @@ impl<'a> Pair<'a> {
         ) {
             part = first..=last;
         }
-        let side = |s: usize| !go[s] && count(&part, s).0 > 0;
+        let side: [bool; STRIPS] = std::array::from_fn(|s| !go[s] && count(&part, s).0 > 0);
         // What is blank next to the part can be more of the page.
-        let bar = |y: usize| (0..STRIPS).any(|s| !side(s) && stayed(y, s));
+        let bar = |y: usize| (0..STRIPS).any(|s| !side[s] && stayed(y, s));
         let above = (0..*part.start()).rev().take_while(|&y| !bar(y)).count();
         let below = (*part.end() + 1..height).take_while(|&y| !bar(y)).count();
         let bars = (0..height).filter(|y| !part.contains(y) && bar(*y)).count();
         if bars > above + part.clone().count() + below {
             return Ok(true);
         }
-        let stay = (0..STRIPS).filter(|&s| side(s)).count();
+        let stay = side.iter().filter(|s| **s).count();
         // As many as a scroll needs go along here, so it can be one.
         Ok(stay >= 2 * go.iter().filter(|g| **g).count())
+    }
+
+    /// Something small came up where nothing was, or went from there, in a few
+    /// strips, and what the others have is as before: a caret or a hint.
+    fn adds_little(&self, part: &RangeInclusive<usize>) -> Result<bool, Error> {
+        let height = self.old.len();
+        let pinned = self.pinned()?;
+        let blank = |of: &[Row]| {
+            let mut rows = part.clone();
+            rows.all(|y| (0..STRIPS).all(|s| of[y][s].flat || self.old[y][s] == self.new[y][s]))
+        };
+        if part.clone().count() * 4 > height || !blank(self.old) && !blank(self.new) {
+            return Ok(false);
+        }
+        let new = |&s: &usize| part.clone().any(|y| self.old[y][s] != self.new[y][s]);
+        let stay =
+            |s: &usize| !new(s) && (0..height).any(|y| pinned[y][*s] && !self.old[y][*s].flat);
+        let (new, stay) = (
+            (0..STRIPS).filter(new).count(),
+            (0..STRIPS).filter(stay).count(),
+        );
+        Ok(stay >= 2 * new)
     }
 
     /// Of the parts without a row that `stayed`, the highest with one that
@@ -358,7 +385,7 @@ impl<'a> Pair<'a> {
             // Such a bar, or a page beside something that is faster. The next
             // frame is as far from this one, and tells which.
             (Some(far), Some(near)) if near.1.weight() > far.1.weight() => return Ok(Match::Lost),
-            (far, near) => far.or(near),
+            (far, near) => far.or(near.filter(|n| n.1.sure)),
         };
         if let Some((up, shift)) = found {
             return Ok(if up > 0 {
@@ -429,6 +456,7 @@ impl<'a> Pair<'a> {
             rows: up,
             moving: same.map(|n| n > 0),
             cells: 0,
+            sure: false,
         };
         let Some((first, last)) = self.extent(&shift) else {
             return Ok(None);
@@ -494,12 +522,14 @@ impl<'a> Pair<'a> {
         }
         shift.cells = right;
         let moving = shift.weight().0;
-        let sure = against < 2 * moving
-            // One row alone is only a scroll if most of the part goes along, by
-            // strips and by rows.
-            && (up > 1
-                || against < moving && right > others + stays.iter().map(|s| s.rows).sum::<usize>());
-        Ok(sure.then_some(shift))
+        if against >= 2 * moving {
+            return Ok(None);
+        }
+        // One row alone is only a scroll if most of the part goes along, by
+        // strips and by rows. If not, it can still speak against another one.
+        let stayed: usize = stays.iter().map(|s| s.rows).sum();
+        shift.sure = up > 1 || against < moving && right > others + stayed;
+        Ok(Some(shift))
     }
 
     /// The outermost rows of the new frame that moved. None if there are too
