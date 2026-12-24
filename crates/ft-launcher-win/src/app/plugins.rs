@@ -793,6 +793,7 @@ pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
         pui::Event::Slid { id, value, .. } => tree.slides_to(id, *value),
         pui::Event::Chosen { id, option } => tree.offers(id, option),
         pui::Event::TileClicked { id, tile } => tree.has_tile(id, tile),
+        pui::Event::SpotClicked { id, spot } => tree.has_spot(id, spot),
         pui::Event::RowClicked { list, row } => list_row(tree, list, row).is_some(),
         pui::Event::RowButton { list, row, button } => list_row(tree, list, row).is_some_and(|r| r.buttons.iter().any(|b| &b.id == button)),
         // Drops are numbered by the host and checked when they come in ([`Plugins::panel_event`]).
@@ -3641,7 +3642,7 @@ mod panel_tests {
             } else {
                 Vec::new()
             };
-            let sent: Vec<Node> = (1..=40).map(|i| node(&format!("s{i}"), Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(i) }, caption: String::new(), large: false })).collect();
+            let sent: Vec<Node> = (1..=40).map(|i| node(&format!("s{i}"), Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(i) }, caption: String::new(), large: false, spots: vec![] })).collect();
             let mut children = vec![
                 node("drop", Kind::DropZone { label: "d".into(), accept: vec![], multiple: true, slim: false }),
                 node("clear", Kind::Button { label: "c".into(), enabled: true, strong: false }),
@@ -5920,7 +5921,7 @@ mod panel_tests {
                 Got::Open => vec![ui(node("t", Kind::Divider))],
                 Got::Input(t) if t == "go" => vec![
                     Action::Read { request: RequestId(1), file: FileId(2), path: ctx.files[&FileId(2)].path.clone() },
-                    ui(node("p", Kind::Picture { picture: pui::Picture::File { file: FileId(1) }, caption: String::new(), large: false })),
+                    ui(node("p", Kind::Picture { picture: pui::Picture::File { file: FileId(1) }, caption: String::new(), large: false, spots: vec![] })),
                 ],
                 _ => vec![],
             })
@@ -5958,7 +5959,7 @@ mod panel_tests {
         let encoded = png.len() as u64;
         pictures.lock().unwrap().insert(PictureId(1), png);
         let script: Script = Box::new(|got, _| {
-            let shown = ui(node("p", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(1) }, caption: String::new(), large: false }));
+            let shown = ui(node("p", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(1) }, caption: String::new(), large: false, spots: vec![] }));
             Ok(match got {
                 Got::Open => vec![ui(node("t", Kind::Divider))],
                 Got::Input(t) if t == "go" => {
@@ -6001,7 +6002,7 @@ mod panel_tests {
         image_png(&mut png);
         pictures.lock().unwrap().insert(PictureId(1), png);
         let script: Script = Box::new(|got, _| {
-            let shown = ui(node("p", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(1) }, caption: String::new(), large: false }));
+            let shown = ui(node("p", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(1) }, caption: String::new(), large: false, spots: vec![] }));
             Ok(match got {
                 Got::Open => vec![shown],
                 Got::Input(_) => vec![Action::Picture(PictureId(1)), Action::Picture(PictureId(1)), Action::Picture(PictureId(1)), shown],
@@ -6042,7 +6043,7 @@ mod panel_tests {
         pictures.lock().unwrap().insert(PictureId(1), bomb);
         let script: Script = Box::new(|got, _| {
             Ok(match got {
-                Got::Open => vec![Action::Picture(PictureId(1)), ui(node("p", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(1) }, caption: String::new(), large: false }))],
+                Got::Open => vec![Action::Picture(PictureId(1)), ui(node("p", Kind::Picture { picture: pui::Picture::Sent { picture: PictureId(1) }, caption: String::new(), large: false, spots: vec![] }))],
                 _ => vec![],
             })
         });
@@ -6176,7 +6177,7 @@ mod panel_tests {
                 children.push(node("drop", Kind::DropZone { label: "d".into(), accept: vec!["png".into(), "txt".into()], multiple: self.multiple, slim: false }));
             }
             for p in &self.pictures {
-                children.push(node(&format!("p{}", p.0), Kind::Picture { picture: pui::Picture::Sent { picture: *p }, caption: String::new(), large: false }));
+                children.push(node(&format!("p{}", p.0), Kind::Picture { picture: pui::Picture::Sent { picture: *p }, caption: String::new(), large: false, spots: vec![] }));
             }
             Tree { root: node("root", Kind::Column { children }) }
         }
