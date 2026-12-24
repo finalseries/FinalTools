@@ -70,8 +70,15 @@ fn a01_the_person_signs_in_with_the_browser_stays_so_and_signs_out() {
     // As the browser comes back once the person allowed it.
     let mut browser = std::net::TcpStream::connect(format!("127.0.0.1:{}", value(&page, "port"))).expect("the launcher waits there");
     browser.write_all(format!("GET /?code=yac_0123456789abcdef&state={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", value(&page, "state")).as_bytes()).unwrap();
-    let mut answer = String::new();
-    browser.read_to_string(&mut answer).unwrap();
+    // Its head is all there is to it; a launcher that says nothing fails the test and does not hold the desktop.
+    browser.set_read_timeout(Some(WAIT)).unwrap();
+    let (mut said, mut some) = (Vec::new(), [0; 1024]);
+    while !said.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = browser.read(&mut some).expect("the launcher answers the browser");
+        assert_ne!(n, 0, "the whole head: {}", String::from_utf8_lossy(&said));
+        said.extend_from_slice(&some[..n]);
+    }
+    let answer = String::from_utf8_lossy(&said);
     assert!(answer.contains(&format!("Location: {site}/app-login?done=ok\r\n")), "{answer}");
     query(&l, &setup, "signed in", |m| heading(m, "夜羽"));
     close_settings(&l);
@@ -109,14 +116,14 @@ fn a02_the_site_itself_signs_the_person_in() {
     click(&l, SIGN_IN);
     std::fs::write(std::env::var("FT_ACCOUNT_PAGE").expect("FT_ACCOUNT_PAGE"), page_opened(&l)).unwrap();
     assert!(wait_until(Duration::from_secs(60), || setup.data.join("account.bin").exists()), "allowed\n{}", l.log_text());
-    let m = query(&l, &setup, "signed in", |m| says(m, "已用 yohaneowo.com 账号登录。FinalTools 只读取你的名称和头像；设置、剪贴板记录和插件都留在这台电脑，不会上传。"));
+    let m = query(&l, &setup, "signed in", |m| says(m, "已用 yohaneowo.com 账号登录。这个版本只读取你的名称和头像；设置、剪贴板记录和插件都留在这台电脑。"));
     println!("signed in: {m:?}");
     std::thread::sleep(Duration::from_secs(2));
     click(&l, SIGN_OUT);
     query(&l, &setup, "signed out", |m| heading(m, "未登录"));
-    std::thread::sleep(Duration::from_secs(2));
-    let m = query(&l, &setup, "the site was told", |m| heading(m, "未登录"));
-    assert!(!m.values().any(|v| v.contains("没有通知到网站")), "{m:?}");
+    // The launcher asks for 15 s at most, and says in its log how it ended.
+    assert!(wait_until(Duration::from_secs(20), || l.log_text().contains("told of the sign-out")), "{}", l.log_text());
+    assert!(l.log_text().contains("the site was told of the sign-out"), "{}", l.log_text());
     close_settings(&l);
     l.quit();
 }

@@ -213,7 +213,7 @@ impl Site {
 
     /// Asks the site whose token it is now, and for the picture when it is another one or never came.
     pub fn look_again(&self, kept: &Kept) -> Standing {
-        let profile = match self.ask(Method::Get, "me", Some(&kept.token), None, MAX_ANSWER, &|| false) {
+        let mut profile = match self.ask(Method::Get, "me", Some(&kept.token), None, MAX_ANSWER, &|| false) {
             Ok((200, answer)) => match serde_json::from_slice(&answer).ok().as_ref().and_then(profile) {
                 Some(p) => p,
                 None => return Standing::Unknown,
@@ -224,8 +224,11 @@ impl Site {
         let picture = match &profile.picture {
             None => Vec::new(),
             Some(_) if profile.picture == kept.profile.picture && !kept.picture.is_empty() => kept.picture.clone(),
-            // One that does not come now leaves the one there was.
-            Some(_) => self.picture(&kept.token).unwrap_or_else(|| kept.picture.clone()),
+            // One that does not come now leaves the one there was, by its own name: so the next look asks again.
+            Some(_) => self.picture(&kept.token).unwrap_or_else(|| {
+                profile.picture = kept.profile.picture.clone();
+                kept.picture.clone()
+            }),
         };
         let now = Kept { token: kept.token.clone(), profile, picture };
         if now == *kept {
@@ -456,6 +459,14 @@ fn decode(plain: &[u8]) -> Option<Kept> {
 }
 
 #[cfg(test)]
+impl Site {
+    /// One that answers nothing.
+    pub(crate) fn for_tests() -> Option<Site> {
+        Some(Site { origin: "http://127.0.0.1:1".into(), user_agent: "test".into() })
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn kept_for_tests(name: &str) -> Kept {
     Kept { token: "yat_0123456789abcdef".into(), profile: Profile { name: name.into(), picture: None }, picture: Vec::new() }
 }
@@ -617,6 +628,7 @@ mod tests {
         assert_eq!(k.picture, b"new");
         let Standing::Changed(k) = site_.look_again(&kept) else { panic!("another name") };
         assert_eq!((k.profile.name.as_str(), k.picture.as_slice()), ("新名", &b"old"[..]), "a picture that did not come leaves the old one");
+        assert_eq!(k.profile.picture.as_deref(), Some("a1"), "and is asked for again");
         let Standing::Changed(k) = site_.look_again(&kept) else { panic!("no picture any more") };
         assert!(k.picture.is_empty());
         assert!(matches!(site_.look_again(&kept), Standing::Unknown), "a busy site signs nobody out");

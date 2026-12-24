@@ -80,7 +80,7 @@ FinalTools works in full without an account. By itself it goes online in two pla
 | Updates, from this repository's releases | At start and every six hours | Check for updates automatically |
 | Plug-in store, from [FinalTools-plugins][plugins] | Only when you open the store, refresh it, or check for, install or update a plug-in; and at a start, for plug-ins you chose in the installer | Allow connecting to the plug-in store |
 
-If you choose to sign in, FinalTools also connects to yohaneowo.com. You sign in and allow it in your browser; the program never sees a password. It sends this computer's name, so you can tell which sign-in you are allowing, and reads your name and picture, again now and then when you open the window. Your settings, history and plug-ins stay on this computer. The sign-in is kept encrypted for your Windows account until you sign out, here or in the site's account settings.
+If you choose to sign in, FinalTools also connects to yohaneowo.com. You sign in and allow it in your browser; the program never sees a password. It sends this computer's name, so you can tell which sign-in you are allowing, and reads your name and picture, again now and then when you open the window. In this version your settings, history and plug-ins stay on this computer. The sign-in is kept encrypted for your Windows account until you sign out, here or in the site's account settings.
 
 A plug-in you install is a program of its own and can connect wherever it wants. One made to run in the background starts with FinalTools; you can turn that off, or end it, under Plug-ins → Installed.
 

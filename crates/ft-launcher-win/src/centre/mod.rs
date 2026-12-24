@@ -1024,7 +1024,10 @@ fn way_back() -> Option<grow::Way> {
     let (picture, _) = picture_of(hwnd)?;
     // SAFETY: plain queries of our own window and of a rectangle.
     let plain = unsafe { !IsIconic(hwnd).as_bool() && !IsZoomed(hwnd).as_bool() && MonitorFromRect(&row, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    (plain && grow::wanted()).then(|| grow::Way::back(picture, row))
+    (plain && grow::wanted()).then(|| match WAY.with(|w| w.get()) {
+        Some(way) => way.left(row, Instant::now()),
+        None => grow::Way::back(picture, row),
+    })
 }
 
 /// The window goes and the input window comes up in its place. The input window hands the foreground back later to the
@@ -1064,7 +1067,11 @@ fn gives_front(hwnd: HWND) -> bool {
     // SAFETY: our own window's order, and the foreground this thread holds.
     unsafe {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SetForegroundWindow(next).as_bool() && GetForegroundWindow() == next
+        let given = SetForegroundWindow(next).as_bool() && GetForegroundWindow() == next;
+        if !given {
+            let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        given
     }
 }
 
@@ -2454,7 +2461,8 @@ fn close_if_done() {
     }
     match way_back() {
         Some(way) => {
-            if let Some(hwnd) = hwnd() {
+            // Still growing, it has not the size the person left it at.
+            if let (true, Some(hwnd)) = (WAY.with(|w| w.get()).is_none(), hwnd()) {
                 keep_size(hwnd);
             }
             WAY.with(|w| w.set(Some(way)));

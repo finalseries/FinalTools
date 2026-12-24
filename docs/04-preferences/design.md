@@ -1313,7 +1313,7 @@ behaves*? Then it is a setting.
 - **A search goes through both sides**, the one open first; the hits of the other are one group that says where they are.
 - **A notice opens the page its hotkey is changed on**: 指令快捷键 for a command's, 快捷键 for the other two.
 - **The account** is the person's at yohaneowo.com (the owner's decision of 2026-12-23), and everything works without. It adds
-  their name and picture and nothing else (`account.rs`, `centre/account.rs`). 登录 waits at a port
+  their name and picture; what else it may be for later is not decided (`account.rs`, `centre/account.rs`). 登录 waits at a port
   of 127.0.0.1 and opens the site's page in the browser; the person signs in there, with Google or Discord, and allows it, and the
   browser brings a code back to that port, which the program trades for a token (RFC 8252, RFC 7636). No password and
   no browser session comes near the program. A code to compare by eye, the first design, was dropped: it is one step

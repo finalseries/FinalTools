@@ -19,6 +19,8 @@ pub const AHEAD: Duration = Duration::from_millis(34);
 pub struct Way {
     pub from: RECT,
     pub to: RECT,
+    /// The picture that is the centre's own, whichever way this goes.
+    own: RECT,
     /// How much of the pages is seen at the start; at the end it is all or nothing, by `back`.
     seen: f32,
     /// To the input window.
@@ -29,25 +31,25 @@ pub struct Way {
 
 impl Way {
     pub fn out(from: RECT, to: RECT) -> Way {
-        Way { from, to, seen: 0.0, back: false, began: None }
+        Way { from, to, own: to, seen: 0.0, back: false, began: None }
     }
 
     pub fn back(from: RECT, to: RECT) -> Way {
-        Way { from, to, seen: 1.0, back: true, began: None }
+        Way { from, to, own: from, seen: 1.0, back: true, began: None }
     }
 
-    /// The other way round from where this one is at `now`: the person changed their mind.
+    /// The way back to `row` from where this one, still growing, is at `now`.
+    pub fn left(&self, row: RECT, now: Instant) -> Way {
+        Way { from: self.at(now), to: row, own: self.own, seen: self.seen(now), back: true, began: None }
+    }
+
+    /// From where this way back is at `now` to the centre's own place again: the person changed their mind.
     pub fn turned(&self, now: Instant) -> Way {
-        Way { from: self.at(now), to: self.from, seen: self.seen(now), back: !self.back, began: None }
+        Way { from: self.at(now), to: self.own, own: self.own, seen: self.seen(now), back: false, began: None }
     }
 
-    /// The picture that is the centre's own, whichever way this goes.
     pub fn full(&self) -> RECT {
-        if self.back {
-            self.from
-        } else {
-            self.to
-        }
+        self.own
     }
 
     pub fn begin(&mut self, now: Instant) {
@@ -132,5 +134,17 @@ mod tests {
         assert_eq!((turned.at(half), turned.seen(half)), (way.at(half), way.seen(half)));
         assert_eq!((turned.to, turned.back), (LARGE, false));
         assert_eq!((way.full(), turned.full()), (LARGE, LARGE));
+    }
+
+    /// Left while it still grows, it shrinks from where it is, and knows its own size all the while.
+    #[test]
+    fn a_way_left_half_grown_keeps_the_centre_s_own_size() {
+        let t = Instant::now();
+        let mut way = Way::out(SMALL, LARGE);
+        way.begin(t);
+        let half = t + GROWS / 2;
+        let left = way.left(SMALL, half);
+        assert_eq!((left.at(half), left.seen(half), left.to, left.back), (way.at(half), way.seen(half), SMALL, true));
+        assert_eq!((left.full(), left.turned(half).to), (LARGE, LARGE));
     }
 }

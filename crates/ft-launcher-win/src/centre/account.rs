@@ -32,7 +32,7 @@ pub mod text {
     pub const PAGE_AGAIN: &str = "重新打开网页";
     pub const CANCEL: &str = "取消";
     pub const SIGNED_IN: &str = "已登录";
-    pub const SCOPE: &str = "已用 yohaneowo.com 账号登录。FinalTools 只读取你的名称和头像；设置、剪贴板记录和插件都留在这台电脑，不会上传。";
+    pub const SCOPE: &str = "已用 yohaneowo.com 账号登录。这个版本只读取你的名称和头像；设置、剪贴板记录和插件都留在这台电脑。";
     pub const SITE_SETTINGS: &str = "管理账号";
     pub const SIGN_OUT: &str = "退出登录";
     pub const OFFLINE: &str = "连接不到 yohaneowo.com，请检查网络后再试。";
@@ -71,6 +71,20 @@ struct Account {
     /// Said under the buttons until the next press.
     said: Option<&'static str>,
     asked: Option<Instant>,
+    /// What an earlier run kept is being read: until then it is not known whether the person is signed in.
+    reading: bool,
+    /// A look asked for meanwhile, by the age it allows.
+    look: Option<Duration>,
+}
+
+impl Account {
+    fn new(site: Option<Site>, store: Store) -> Account {
+        Account { site, store, state: State::Out, turn: 0, said: None, asked: None, reading: false, look: None }
+    }
+
+    fn can_sign_in(&self) -> bool {
+        self.site.is_some() && !self.reading
+    }
 }
 
 enum News {
@@ -93,23 +107,25 @@ static NEWS: Mutex<Vec<(u32, News)>> = Mutex::new(Vec::new());
 /// Installed once by the app, before the window is made.
 pub fn install(data_dir: &Path, user_agent: String) {
     let site = Site::new(data_dir, user_agent);
-    ACCOUNT.with(|a| *a.borrow_mut() = Some(Account { site, store: Store::new(data_dir), state: State::Out, turn: 0, said: None, asked: None }));
+    ACCOUNT.with(|a| *a.borrow_mut() = Some(Account::new(site, Store::new(data_dir))));
 }
 
 fn with<R>(f: impl FnOnce(&mut Account) -> R) -> Option<R> {
     ACCOUNT.with(|a| a.borrow_mut().as_mut().map(f))
 }
 
-/// Runs `work` on a thread of its own; what it tells comes to [`arrived`].
-fn aside(turn: u32, work: impl FnOnce(&dyn Fn(News)) + Send + 'static) {
+/// Runs `work` on a thread of its own; what it tells comes to [`arrived`]. False when there is no thread for it.
+fn aside(turn: u32, work: impl FnOnce(&dyn Fn(News)) + Send + 'static) -> bool {
     let waker: Waker = super::waker();
     let tell = move |news: News| {
         NEWS.lock().unwrap_or_else(PoisonError::into_inner).push((turn, news));
         waker.account();
     };
-    if let Err(e) = std::thread::Builder::new().name("account".into()).spawn(move || work(&tell)) {
+    let started = std::thread::Builder::new().name("account".into()).spawn(move || work(&tell));
+    if let Err(e) = &started {
         log(&format!("account: its thread did not start ({e})"));
     }
+    started.is_ok()
 }
 
 fn picture_of(kept: &Kept) -> Option<Picture> {
@@ -118,13 +134,20 @@ fn picture_of(kept: &Kept) -> Option<Picture> {
 
 /// The window is there: what an earlier run kept is read.
 pub fn start() {
-    if let Some((turn, store)) = with(|a| (a.turn, a.store.clone())) {
-        aside(turn, move |tell| {
+    let read = with(|a| {
+        a.reading = true;
+        (a.turn, a.store.clone())
+    });
+    if let Some((turn, store)) = read {
+        let started = aside(turn, move |tell| {
             tell(News::Read(store.load().map(|k| {
                 let p = picture_of(&k);
                 (k, p)
             })))
         });
+        if !started {
+            with(|a| a.reading = false);
+        }
     }
 }
 
@@ -140,6 +163,10 @@ pub fn enter() {
 
 fn look_again(age: Duration) {
     let due = with(|a| {
+        if a.reading {
+            a.look = Some(a.look.map_or(age, |l| l.min(age)));
+            return None;
+        }
         let State::In(kept, _) = &a.state else { return None };
         if a.asked.is_some_and(|t| t.elapsed() < age) {
             return None;
@@ -164,6 +191,7 @@ fn look_again(age: Duration) {
 pub fn arrived() -> bool {
     let news = std::mem::take(&mut *NEWS.lock().unwrap_or_else(PoisonError::into_inner));
     let mut unwanted = Vec::new();
+    let mut look = None;
     let any = !news.is_empty();
     with(|a| {
         for (turn, news) in news {
@@ -176,6 +204,8 @@ pub fn arrived() -> bool {
             }
             match news {
                 News::Read(kept) => {
+                    a.reading = false;
+                    look = a.look.take();
                     if let Some((k, p)) = kept {
                         a.state = State::In(k, p);
                     }
@@ -208,6 +238,9 @@ pub fn arrived() -> bool {
             }
         }
     });
+    if let Some(age) = look {
+        look_again(age);
+    }
     for (site, kept) in unwanted {
         aside(0, move |_| {
             kept.sign_out(&site);
@@ -268,7 +301,7 @@ pub fn items(out: &mut Vec<Item>) {
             State::Out => {
                 out.push(kit::heading(text::SIGNED_OUT));
                 out.push(kit::note(text::NOTE));
-                out.push(kit::buttons([kit::button_if(ID_SIGN_IN, text::SIGN_IN, a.site.is_some())]));
+                out.push(kit::buttons([kit::button_if(ID_SIGN_IN, text::SIGN_IN, a.can_sign_in())]));
             }
             State::Waiting(..) => {
                 out.push(kit::heading(text::IN_BROWSER));
@@ -291,9 +324,10 @@ pub fn event(event: &Event) {
         ID_SIGN_IN => sign_in(),
         ID_CANCEL => {
             with(|a| {
-                if let State::Waiting(cancel, _) = std::mem::take(&mut a.state) {
-                    cancel.cancel();
-                }
+                // The sign-in may have come in just before this press was heard.
+                let State::Waiting(cancel, _) = &a.state else { return };
+                cancel.cancel();
+                a.state = State::Out;
                 a.turn += 1;
                 a.said = None;
             });
@@ -319,6 +353,9 @@ pub fn event(event: &Event) {
 
 fn sign_in() {
     let begun = with(|a| {
+        if !a.can_sign_in() {
+            return None;
+        }
         let (State::Out, Some(site)) = (&a.state, a.site.clone()) else { return None };
         a.turn += 1;
         let door = match site.open_door(&account::device()) {
@@ -335,31 +372,47 @@ fn sign_in() {
         Some((a.turn, site, cancel, door))
     });
     if let Some((turn, site, cancel, door)) = begun.flatten() {
-        browse(turn, door.page.clone());
-        aside(turn, move |tell| match site.sign_in(&door, &cancel) {
+        let page = door.page.clone();
+        let waits = aside(turn, move |tell| match site.sign_in(&door, &cancel) {
             Ok(kept) => {
                 let picture = picture_of(&kept);
                 tell(News::SignedIn(kept, picture));
             }
             Err(why) => tell(News::Failed(why)),
         });
+        if waits {
+            browse(turn, page);
+        } else {
+            with(|a| {
+                a.state = State::Out;
+                a.said = Some(text::NO_PORT);
+            });
+        }
     }
 }
 
 /// Out here at once, whatever the site answers.
 fn sign_out() {
     let left = with(|a| {
+        if !matches!(a.state, State::In(..)) {
+            return None;
+        }
         let State::In(kept, _) = std::mem::take(&mut a.state) else { return None };
         a.turn += 1;
         a.said = forget(&a.store);
         Some((a.turn, a.site.clone()?, kept))
     });
     if let Some((turn, site, kept)) = left.flatten() {
-        aside(turn, move |tell| {
-            if !kept.sign_out(&site) {
+        let started = aside(turn, move |tell| {
+            let told = kept.sign_out(&site);
+            log(if told { "account: the site was told of the sign-out" } else { "account: the site was not told of the sign-out" });
+            if !told {
                 tell(News::Say(text::NOT_TOLD));
             }
         });
+        if !started {
+            with(|a| a.said = Some(text::NOT_TOLD));
+        }
     }
 }
 
@@ -374,7 +427,7 @@ mod tests {
         std::thread::spawn(|| {
             let dir = std::env::temp_dir().join(format!("ft-account-page-{}", std::process::id()));
             let store = Store::new(&dir);
-            ACCOUNT.with(|a| *a.borrow_mut() = Some(Account { site: None, store, state: State::Out, turn: 0, said: None, asked: None }));
+            ACCOUNT.with(|a| *a.borrow_mut() = Some(Account::new(None, store)));
             test();
         })
         .join()
@@ -428,6 +481,40 @@ mod tests {
             hear(1, News::Failed(Why::Denied));
             assert_eq!(person(false).name, text::SIGNED_OUT);
             assert!(!shown().contains(&kit::warn(text::DENIED)));
+        });
+    }
+
+    /// The press was on its way as the sign-in came in: the person is signed in, here and in the file.
+    #[test]
+    fn a_cancel_that_comes_too_late_changes_nothing() {
+        alone(|| {
+            waiting();
+            hear(1, News::SignedIn(account::kept_for_tests("夜羽"), None));
+            event(&Event::Click(ID_CANCEL));
+            assert_eq!(person(false).name, "夜羽");
+            assert_eq!(with(|a| a.turn), Some(1));
+        });
+    }
+
+    /// Until what was kept is read nobody can sign in over it, and a look asked for meanwhile is made after.
+    #[test]
+    fn nothing_is_begun_before_what_was_kept_is_read() {
+        alone(|| {
+            with(|a| {
+                a.site = Site::for_tests();
+                a.reading = true;
+            });
+            let button = |on| kit::buttons([kit::button_if(ID_SIGN_IN, text::SIGN_IN, on)]);
+            assert!(shown().contains(&button(false)));
+            event(&Event::Click(ID_SIGN_IN));
+            assert_eq!((person(false).note.as_str(), with(|a| a.turn)), (text::LOCAL, Some(0)));
+            opened();
+            enter();
+            assert_eq!(with(|a| (a.look, a.asked.is_some())), Some((Some(LOOKED), false)));
+            hear(0, News::Read(Some((account::kept_for_tests("夜羽"), None))));
+            assert_eq!(with(|a| (a.look, a.asked.is_some())), Some((None, true)), "looked at now");
+            with(|a| a.state = State::Out);
+            assert!(shown().contains(&button(true)));
         });
     }
 
