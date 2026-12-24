@@ -447,6 +447,36 @@ fn a_wide_side_bar_that_is_faster_is_not_the_page() {
     assert!(beside(&finish(stitcher).2) == beside(&page));
 }
 
+/// The strips of the picture between them change one after the other, so each
+/// of them looks nearly the same two rows further on.
+#[test]
+fn bands_around_a_picture_of_steps_are_no_scroll() {
+    let view = |by: usize| {
+        drawn(240, |strip, y| match y {
+            40..200 => Some((y + strip) / 12),
+            _ => Some(5_000 + y + by),
+        })
+    };
+    for by in [2, 3, 5] {
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        let step = stitcher.feed(&view(by)).unwrap();
+        assert!(matches!(step, Step::Still | Step::Lost), "{by}: {step:?}");
+    }
+}
+
+/// Up by 60 rows or down by 180: the page is there twice.
+#[test]
+fn a_page_that_starts_again_can_have_gone_either_way() {
+    let twice = |top: usize| {
+        drawn(240, |_, y| {
+            let p = y + top;
+            Some(if (240..360).contains(&p) { p - 240 } else { p })
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &twice(180)).unwrap();
+    assert_eq!(stitcher.feed(&twice(0)), Ok(Step::Lost));
+}
+
 /// Two halves side by side, and none is wider than the other.
 #[test]
 fn two_halves_with_their_own_pace_are_no_page() {

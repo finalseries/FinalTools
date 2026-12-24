@@ -66,7 +66,7 @@ impl Shift {
     /// one, or nearly as good for the same strips.
     fn rivals(&self, other: &Shift) -> bool {
         if (0..STRIPS).any(|s| self.moving[s] && other.moving[s]) {
-            other.cells.saturating_mul(2) > self.cells
+            other.cells.saturating_mul(2) >= self.cells
         } else {
             other.wide() == self.wide()
         }
@@ -552,6 +552,20 @@ impl<'a> Pair<'a> {
         };
         let along = (0..STRIPS).filter(|&s| shift.moving[s]);
         if along.map(alike).sum::<usize>() > 2 * right {
+            return Ok(None);
+        }
+        // Whole rows tell more than their cells do: each cell can be as the one
+        // `up` rows away, and the row be another one.
+        let whole = |a: &Row, b: &Row| (0..STRIPS).all(|s| !shift.moving[s] || a[s] == b[s]);
+        let still = |&y: &usize| {
+            let (old, new) = (&self.old[y], &self.new[y]);
+            let above = y >= first + up && !whole(old, &self.new[y - up]);
+            let below = y <= last && !whole(old, &self.old[y + up]);
+            let blank = (0..STRIPS).all(|s| !shift.moving[s] || old[s].flat);
+            !blank && whole(old, new) && (above || below)
+        };
+        let went = (first..=last).filter(|&y| self.scrolled(y, &shift)).count();
+        if part.clone().filter(still).count() > went {
             return Ok(None);
         }
         // One row alone is only a scroll if most of the part goes along, by
