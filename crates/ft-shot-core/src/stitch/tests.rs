@@ -306,6 +306,37 @@ fn a_long_side_bar_beside_a_short_text_does_not_stop_it() {
     }
 }
 
+/// One strip rolls, and all the others show something else.
+#[test]
+fn a_new_page_beside_a_strip_that_rolls_is_no_scroll() {
+    for by in [2, 40] {
+        let view = |top: usize| {
+            drawn(240, |strip, y| match strip {
+                1 => Some(y + top),
+                _ => Some(3_000 + y + top * 1_000),
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert_eq!(stitcher.feed(&view(by)), Ok(Step::Lost));
+    }
+}
+
+/// A side bar full of things beside a page with little on it.
+#[test]
+fn a_side_bar_does_not_hide_that_the_page_went_too_far() {
+    for bars in [0, 30] {
+        let view = |page: usize| {
+            drawn(240, |strip, y| match strip {
+                0..3 => Some(y),
+                _ if y < bars || y >= 240 - bars => Some(500 + y),
+                _ => (y % 4 == 0).then_some(1_000 * page + y),
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(1)).unwrap();
+        assert_eq!(stitcher.feed(&view(2)), Ok(Step::Lost), "{bars}");
+    }
+}
+
 /// Two lists that roll, with a title between them, in the middle of a page.
 #[test]
 fn lists_that_roll_around_a_title_are_no_scroll() {

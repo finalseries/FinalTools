@@ -95,20 +95,23 @@ fn the_bar_shows_every_text_beside_its_buttons() {
     for dpi in [96, 120, 144, 192] {
         let p = a_place(dpi);
         let width = p.rect.width() as usize;
-        let blank = p.paint(" ").unwrap();
+        let blank = p.paint(" ", true).unwrap();
         assert_eq!(blank.len(), width * p.rect.height() as usize * 4);
         // Outside the round corner, and in the middle.
         assert_eq!(blank[3], 0);
         let middle = p.rect.height() as usize / 2 * width + width / 2;
         assert_eq!(blank[middle * 4 + 3], 255);
+        // It names the key only while that works.
+        assert!(p.paint(" ", false).unwrap() != blank);
         for status in [
+            Status::Wait,
             Status::Start,
             Status::Size(12_345, 123_456),
             Status::Behind,
             Status::Lost,
             Status::Full,
         ] {
-            let painted = p.paint(&status.text()).unwrap();
+            let painted = p.paint(&status.text(), true).unwrap();
             let differs = |i: &usize| painted[i * 4..][..4] != blank[i * 4..][..4];
             let columns: Vec<_> = (0..blank.len() / 4)
                 .filter(differs)
@@ -186,6 +189,7 @@ fn progress_says_what_to_do_and_keeps_the_picture_until_it_is_pinned() {
     let mut p = Progress::new(rect(0, 0, SIDE as i32, SIDE as i32));
     assert_eq!(p.finish(|_| panic!("nothing to pin")), Ok(false));
     assert!(!p.started());
+    assert_eq!(p.status(), &Status::Wait);
     p.frame(&page(500), 0).unwrap();
     assert!(p.started());
     assert_eq!(p.status(), &Status::Start);

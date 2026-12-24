@@ -21,7 +21,8 @@ The button is off while there are marks, for they would stay in place over a pag
 
 | The bar says | When |
 | --- | --- |
-| 向下滚动页面 | Nothing was added yet |
+| 请稍候 | There is no first frame yet, for example behind the lock screen |
+| 向下滚动页面 | The first frame is there. Nothing was added yet |
 | 1200 × 5400 | The size so far |
 | 请继续向下滚动 | The view is above the end of the picture. Nothing is added twice |
 | 接不上，请往回滚一点 | For 0.4 seconds no frame has fitted the picture. Scrolling back to the last part goes on from there |
@@ -31,7 +32,7 @@ The button is off while there are marks, for they would stay in place over a pag
 
 - **It sends no input.** Scrolling for the user would need simulated input, which the screenshot helper may not send.
 - **It hooks nothing.** `Esc` is a hot key of the bar's window (`RegisterHotKey`), only while the bar is there. If another
-  program holds that key, the button is the way out. Other programs do not get `Esc` for that time.
+  program holds that key, the button is the way out and does not name it. Other programs do not get `Esc` for that time.
 - **It asks other programs nothing.** It sees pixels and no scroll bars or documents.
 - Pictures stay in the memory of the helper, as all captures do.
 
@@ -60,7 +61,7 @@ the frame is dropped.
   the end.
 - **Each frame is compared with the last one that was used,** not with the last one read. So a lost place can be found again.
 - **A part that moves by itself,** such as a list that rolls on a page that stays, is no scroll. Over a third of the strips
-  that tell anything have to move. Bars above and below the part that moves are left out of that,
+  that tell anything have to move. Rows that show something else tell against it too. Bars above and below the part that moves are left out of that,
   but they can not take up more rows than it does.
 - **A distance of one row** counts only if no larger one holds and more strips moved than stayed. Browsers move columns that
   stay in place by one pixel while the page scrolls.
@@ -79,6 +80,7 @@ the frame is dropped.
 - Reading 1200×900 from the screen: median 14.5 ms, 95th percentile 15.7 ms. 1700×950: median 16.8 ms. 30 readings each
   with `BitBlt`, one Windows 11 machine.
 - Seven recordings of pages in headless Edge (a local page at 100, 125, 150 and 175 %, and three public documentation and
-  encyclopaedia pages at 125 and 150 %), nine wheel steps and 38 frames each: every step was added in all seven.
+  encyclopaedia pages at 125 and 150 %), nine wheel steps and 38 frames each: every step is in
+  all seven pictures. On one page that still moved while it loaded, the first step was added with the second.
 - A window of our own on a real screen at 150 %, moved on by 50 rows eleven times with 0.1 seconds between: the picture was
   right in every pixel, with the bar put over the region on purpose. The foreground window stayed the same.

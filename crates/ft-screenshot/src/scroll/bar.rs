@@ -112,8 +112,8 @@ impl Place {
         buttons.find(|(_, r)| r.contains(at)).map(|(b, _)| b)
     }
 
-    /// The whole bar as premultiplied BGRA.
-    pub fn paint(self, text: &str) -> Result<Vec<u8>, Notice> {
+    /// The whole bar as premultiplied BGRA. `escape`: the key cancels too.
+    pub fn paint(self, text: &str, escape: bool) -> Result<Vec<u8>, Notice> {
         let (w, h) = (self.rect.width() as usize, self.rect.height() as usize);
         let scale = self.dpi as f32 / 96.;
         let whole = Rect::new(0., 0., w as f32, h as f32);
@@ -144,7 +144,11 @@ impl Place {
                 }
                 Button::Cancel => {
                     canvas.fill(r, corner, WHITE, 0.14);
-                    "取消 Esc"
+                    if escape {
+                        "取消 Esc"
+                    } else {
+                        "取消"
+                    }
                 }
             };
             write(&mut canvas, r, name, button == Button::Finish)?;

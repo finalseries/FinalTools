@@ -20,7 +20,8 @@ pub(super) enum Button {
     Tool(Tool),
     Undo,
     Redo,
-    /// Goes on over the live screen, while the user scrolls.
+    /// 长截图. Goes on over the live screen, while the user scrolls. The spec
+    /// 03-actions leaves it to this plug-in.
     Scroll,
     Recognize,
     Output(Selection),

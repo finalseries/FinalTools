@@ -11,6 +11,8 @@ const PATIENCE: u64 = 400;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
+    /// There is no first frame. What is scrolled away now would be missing.
+    Wait,
     Start,
     Size(usize, usize),
     Behind,
@@ -21,6 +23,7 @@ pub enum Status {
 impl Status {
     pub fn text(&self) -> String {
         match self {
+            Self::Wait => "请稍候",
             Self::Start => "向下滚动页面",
             Self::Size(width, height) => return format!("{width} × {height}"),
             Self::Behind => "请继续向下滚动",
@@ -44,7 +47,7 @@ impl Progress {
         Self {
             size: (region.width() as usize, region.height() as usize),
             picture: None,
-            status: Status::Start,
+            status: Status::Wait,
             lost: None,
         }
     }
@@ -66,6 +69,7 @@ impl Progress {
                 Error::OutOfMemory => Notice::OutOfMemory,
             })?;
             self.picture = Some(first);
+            self.status = Status::Start;
             return Ok(());
         };
         let step = picture.feed(bgra);

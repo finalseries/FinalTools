@@ -149,20 +149,31 @@ impl Pair<'_> {
         votes
     }
 
-    /// Most of what is not blank stayed: a caret, a hover or a video, not a
-    /// scroll that went too far.
+    /// What is not blank mostly stayed: a caret, a hover or a video, not a
+    /// scroll that went too far. A side bar can not speak for the page beside
+    /// it, nor can the bars above and below.
     fn mostly_fixed(&self) -> bool {
-        let (mut fixed, mut changed) = (0, 0);
-        for y in 0..self.old.len() {
-            for s in 0..STRIPS {
-                if self.fixed(y, s) {
-                    fixed += 1;
-                } else if self.old[y][s] != self.new[y][s] {
-                    changed += 1;
-                }
-            }
+        let height = self.old.len();
+        let changed = |y: usize, s: usize| self.old[y][s] != self.new[y][s];
+        let mut rows = (0..height).filter(|&y| (0..STRIPS).any(|s| changed(y, s)));
+        let Some(first) = rows.next() else {
+            return true;
+        };
+        let part = first..=rows.next_back().unwrap_or(first);
+        let bars = (0..height)
+            .filter(|y| !part.contains(y))
+            .filter(|&y| (0..STRIPS).any(|s| self.fixed(y, s)));
+        if bars.count() > part.clone().count() {
+            return true;
         }
-        fixed >= changed
+        let (mut stay, mut go) = (0, 0);
+        for s in 0..STRIPS {
+            let fixed = part.clone().filter(|&y| self.fixed(y, s)).count();
+            let changed = part.clone().filter(|&y| changed(y, s)).count();
+            stay += usize::from(fixed > 0 && fixed >= changed);
+            go += usize::from(changed > fixed);
+        }
+        stay > go
     }
 
     fn compare(&self) -> Match {
@@ -191,7 +202,8 @@ impl Pair<'_> {
             }
             let pair = if up > 0 { self } else { &back };
             match pair.verify(up.unsigned_abs()) {
-                None => (),
+                // Whatever moved by one row, more than that moved further.
+                None => break,
                 Some(_) if up < 0 => return Match::Behind,
                 Some(shift) => return Match::Up(shift),
             }
@@ -229,21 +241,30 @@ impl Pair<'_> {
         // A band that rolls has more above and below it that stays than bars
         // take up. A side bar is no such bar, however long it is.
         let side = |s: usize| !shift.moving[s] && stays[s] >= PROOF;
+        // It should be in the new frame, further up, and is not.
+        let gone = |y: usize, s: usize| y >= up && self.agrees(y, up, s) == Some(false);
         let bars = (0..height)
             .filter(|y| !(first..=last + up).contains(y))
-            .filter(|&y| (0..STRIPS).any(|s| !side(s) && self.fixed(y, s)));
+            .filter(|&y| (0..STRIPS).any(|s| !side(s) && (self.fixed(y, s) || gone(y, s))));
         if bars.count() > last + up + 1 - first {
             return None;
         }
         let moving = (0..STRIPS).filter(|&s| shift.moving[s]);
         let right: usize = moving.clone().map(|s| same[s]).sum();
         // Nor is a list or a picture that moves by itself on a page that does
-        // not. Over a third of the strips that tell anything have to go along.
-        let still = (0..STRIPS).filter(|&s| side(s));
-        let enough = still.count() < 2 * moving.count();
-        // One row alone is only a scroll if most of the frame goes along.
-        let fixed = |s| (0..height).filter(|&y| self.fixed(y, s)).count();
-        let sure = enough && (up > 1 || right > (0..STRIPS).map(fixed).sum());
+        // not: over a third of the strips that tell anything have to go along.
+        let left = (0..STRIPS).filter(|&s| !shift.moving[s]);
+        let other = |s: usize| (first..=last + up).filter(|&y| gone(y, s)).count();
+        let others: usize = left.clone().map(other).sum();
+        let still = left.clone().filter(|&s| side(s)).count();
+        let against = left.filter(|&s| side(s) || other(s) >= PROOF).count();
+        let most = 2 * moving.count();
+        // Strips that show something else can be a video or a bar that trembles.
+        // Those are few, or have few rows.
+        let sure = still < most
+            && (against < most || others < 2 * right)
+            // One row alone is only a scroll if most of the part goes along.
+            && (up > 1 || right > others + stays.iter().sum::<usize>());
         sure.then_some(shift)
     }
 

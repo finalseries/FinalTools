@@ -91,6 +91,8 @@ pub struct Scrolling {
     place: Place,
     bar: Window,
     _border: Vec<Window>,
+    /// Esc comes here and not to the program with the keyboard.
+    escape: bool,
     shown: Option<Status>,
     next: u64,
 }
@@ -98,9 +100,11 @@ pub struct Scrolling {
 impl Drop for Scrolling {
     fn drop(&mut self) {
         PLACE.set(None);
-        // It was registered for the window that goes next.
-        unsafe {
-            let _ = UnregisterHotKey(Some(self.bar.hwnd()), ESCAPE);
+        if self.escape {
+            // It was registered for the window that goes next.
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.bar.hwnd()), ESCAPE);
+            }
         }
     }
 }
@@ -140,27 +144,31 @@ impl Scrolling {
             place,
             bar,
             _border: border,
+            escape: false,
             shown: None,
             next: 0,
         };
-        this.show_status()?;
         unsafe {
             // The program below has the keyboard, so Esc comes this way while
             // it lasts. Another program can hold it already: then there is
-            // still the button.
+            // only the button, and it does not name the key.
             // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-registerhotkey
-            let _ = RegisterHotKey(
+            this.escape = RegisterHotKey(
                 Some(this.bar.hwnd()),
                 ESCAPE,
                 MOD_NOREPEAT,
                 VK_ESCAPE.0.into(),
-            );
+            )
+            .is_ok();
             if SetTimer(Some(this.bar.hwnd()), TIMER, USER_TIMER_MINIMUM, None) == 0 {
                 return Err(Notice::OutOfMemory);
             }
             // One frame without the capture screen, before the first is read.
             DwmFlush().map_err(|_| Notice::CaptureFailed)?;
         }
+        // Before the bar says to scroll, or the top could be gone already.
+        this.read()?;
+        this.show_status()?;
         Ok(this)
     }
 
@@ -232,7 +240,7 @@ impl Scrolling {
     fn show_status(&mut self) -> Result<(), Notice> {
         let status = self.progress.status();
         if self.shown.as_ref() != Some(status) {
-            let pixels = self.place.paint(&status.text())?;
+            let pixels = self.place.paint(&status.text(), self.escape)?;
             show(&self.bar, self.place.rect, &pixels)?;
             self.shown = Some(status.clone());
         }
