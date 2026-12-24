@@ -158,5 +158,5 @@ this one. The numbers are frames that did not fit, and the most of them in a row
 
 What is left of the last line are two pages with side columns, where the video hides most of the text.
 
-Every picture that came to its end had the height of the one from the frames as they were, give or take a row. About 1400
+Every picture that came to its end had the height of the one from the frames as they were, give or take a row. About 1000
 pairs of views that are three quarters of their height apart or more, with some pixels off, gave no wrong distance.

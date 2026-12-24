@@ -373,7 +373,8 @@ fn the_preview_shows_the_end_of_the_picture_and_where_to_go_back_to() {
 
 /// What a reader makes of `views`, which fail when there are no more. Up to and
 /// with the first failure at the end.
-fn read_all(mut views: std::vec::IntoIter<Result<Option<u8>, Notice>>) -> String {
+fn read_all(views: Vec<Result<Option<u8>, Notice>>) -> String {
+    let mut views = views.into_iter();
     let read = move || match views.next() {
         Some(view) => Ok(view?.map(|n| vec![n; 12])),
         None => Err(Notice::OutOfMemory),
@@ -399,8 +400,10 @@ fn read_all(mut views: std::vec::IntoIter<Result<Option<u8>, Notice>>) -> String
 
 #[test]
 fn the_reader_hands_over_every_frame_in_order_and_ends() {
-    let views = [Some(1), Some(1), None, Some(2), Some(2), Some(3)].map(Ok);
-    let seen = read_all(views.to_vec().into_iter());
+    let views = [Some(1), Some(1), None, Some(2), Some(2), Some(3)]
+        .map(Ok)
+        .into();
+    let seen = read_all(views);
     assert!(seen.starts_with("1=-2=3!"), "{seen}");
 }
 
@@ -409,7 +412,7 @@ fn the_reader_hands_over_every_frame_in_order_and_ends() {
 fn a_view_after_a_gap_is_new_also_if_it_is_as_before() {
     let failed = Err(Notice::CaptureFailed);
     let views = vec![Ok(Some(1)), failed, Ok(Some(1)), Ok(None), Ok(Some(1))];
-    let seen = read_all(views.into_iter());
+    let seen = read_all(views);
     assert!(seen.starts_with("1F1-1!"), "{seen}");
 
     let mut p = Progress::new(rect(0, 0, SIDE as i32, SIDE as i32));
