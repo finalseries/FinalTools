@@ -645,6 +645,88 @@ fn what_floats_in_the_middle_does_not_hide_the_page() {
     }
 }
 
+/// Blank or not, over all or a part of the page, and all of that comes up.
+#[test]
+fn what_is_blank_in_the_middle_does_not_hide_the_page() {
+    for (from, to, every) in [(0, 12, 1), (4, 8, 1), (4, 5, 1), (4, 8, 3)] {
+        let page = |p: usize| p.is_multiple_of(every).then_some(p);
+        let view = |top: usize| {
+            drawn(240, |strip, y| {
+                let over = (from..to).contains(&strip) && (100..120).contains(&y);
+                page(y + top).filter(|_| !over)
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        for times in 1..=4 {
+            assert_eq!(stitcher.feed(&view(times * 40)), Ok(Step::Added(40)));
+        }
+        assert!(!stitcher.covered());
+        assert!(
+            finish(stitcher).2 == drawn(400, |_, y| page(y)),
+            "{from}, {every}"
+        );
+    }
+}
+
+/// It is known as long as something is over a part of the page in all frames,
+/// and for good if that part went away with it.
+#[test]
+fn a_part_that_never_came_up_is_known() {
+    for (from, ink) in [(0, true), (8, true), (8, false)] {
+        let view = |top: usize| {
+            drawn(240, |strip, y| {
+                let over = strip >= from && (100..160).contains(&y);
+                (ink || !over).then_some(if over { 5_000 + y } else { y + top })
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        let steps = [
+            (30, true),
+            (60, false),
+            (90, false),
+            (210, false),
+            (240, true),
+            (400, true),
+            (420, true),
+        ];
+        for (top, covered) in steps {
+            let by = top + 240 - stitcher.height();
+            assert_eq!(stitcher.feed(&view(top)), Ok(Step::Added(by)));
+            assert_eq!(stitcher.covered(), covered, "{from}, {ink}, {top}");
+        }
+    }
+    // Bars at the edges are over the page in every frame, and that is fine.
+    let bars = Page::new(W, 1500, Lines::Text, 21, BARS);
+    let mut stitcher = Stitcher::new(W, H, &bars.view(0, H)).unwrap();
+    for top in [10, 20, 90, 100] {
+        assert!(matches!(
+            stitcher.feed(&bars.view(top, H)),
+            Ok(Step::Added(_))
+        ));
+        assert!(!stitcher.covered(), "{top}");
+    }
+}
+
+/// Bars that are higher than the page between them.
+#[test]
+fn a_low_page_under_a_high_bar_is_not_taken_for_still() {
+    let view = |top: usize| drawn(240, |_, y| Some(if y < 130 { 5_000 + y } else { y + top }));
+    let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+    assert_eq!(stitcher.feed(&view(30)), Ok(Step::Lost));
+}
+
+/// Seven strips show another page, and five went a short way.
+#[test]
+fn a_part_that_is_slower_is_not_the_page() {
+    let view = |far: usize, near: usize| {
+        drawn(240, |strip, y| {
+            Some(if strip < 7 { y + far } else { 5_000 + y + near })
+        })
+    };
+    let mut stitcher = Stitcher::new(W, 240, &view(0, 0)).unwrap();
+    assert_eq!(stitcher.feed(&view(240, 30)), Ok(Step::Lost));
+}
+
 /// The head and the foot of some strips leave a gap, but not the others. They
 /// can be blank.
 #[test]

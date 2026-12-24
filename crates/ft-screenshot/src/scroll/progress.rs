@@ -17,6 +17,8 @@ pub enum Status {
     Size(usize, usize),
     Behind,
     Lost,
+    /// Something was over a part of the page in every frame so far.
+    Covered,
     Full,
 }
 
@@ -28,6 +30,7 @@ impl Status {
             Self::Size(width, height) => return format!("{width} × {height}"),
             Self::Behind => "请继续向下滚动",
             Self::Lost => "接不上，请往回滚一点",
+            Self::Covered => "有内容被挡住，可再按完成",
             Self::Full => "已到长度上限，请完成",
         }
         .to_owned()
@@ -73,6 +76,11 @@ impl Progress {
             return Ok(());
         };
         let step = picture.feed(bgra);
+        // The user has been told, and nothing is new.
+        if step == Ok(Step::Still) && self.status == Status::Covered {
+            self.lost = None;
+            return Ok(());
+        }
         let now_high = picture.height();
         self.status = match step {
             Ok(Step::Still | Step::Added(_)) if now_high == height => Status::Start,
@@ -102,14 +110,20 @@ impl Progress {
         }
     }
 
-    /// Whether it can end here. Not if the last view is not in the picture and
-    /// that is news to the user, who has `known`. Then it is the status now,
-    /// and to finish once more is to go without that view.
+    /// Whether it can end here. Not if the last view is not in the picture, or a
+    /// part of the page is covered, and that is news to the user, who has
+    /// `known`. Then it is the status now, and to finish once more is to go
+    /// without that part.
     pub fn settled(&mut self, known: [Option<&Status>; 2]) -> bool {
         if self.lost.is_some() && self.started() {
             self.status = Status::Lost;
         }
-        let missing = matches!(self.status, Status::Lost | Status::Full);
+        let covered = self.picture.as_ref().is_some_and(Stitcher::covered);
+        let sized = matches!(self.status, Status::Size(..) | Status::Behind);
+        if covered && sized {
+            self.status = Status::Covered;
+        }
+        let missing = matches!(self.status, Status::Lost | Status::Covered | Status::Full);
         !missing || known.contains(&Some(&self.status))
     }
 

@@ -109,6 +109,7 @@ fn the_bar_shows_every_text_beside_its_buttons() {
             Status::Size(12_345, 123_456),
             Status::Behind,
             Status::Lost,
+            Status::Covered,
             Status::Full,
         ] {
             let painted = p.paint(&status.text(), true).unwrap();
@@ -197,6 +198,35 @@ fn finishing_without_the_last_view_says_so_first() {
     p.fill_up();
     assert!(!p.settled([Some(&grown), None]));
     assert!(p.settled([Some(&Status::Full), None]));
+}
+
+#[test]
+fn finishing_with_a_part_of_the_page_covered_says_so_first() {
+    // Something stays in the middle, and is higher than the way it goes.
+    let over = page(5_000);
+    let view = |top: usize| {
+        let mut view = page(top);
+        let part = 100 * SIDE * 4..160 * SIDE * 4;
+        view[part.clone()].copy_from_slice(&over[part]);
+        view
+    };
+    let mut p = Progress::new(rect(0, 0, SIDE as i32, SIDE as i32));
+    p.frame(&view(500), 0).unwrap();
+    // The first view is as the user saw it.
+    assert!(p.settled([Some(&Status::Start), None]));
+    p.frame(&view(530), 10).unwrap();
+    let grown = Status::Size(SIDE, SIDE + 30);
+    assert_eq!(p.status(), &grown);
+    assert!(!p.settled([Some(&grown), None]));
+    assert_eq!(p.status(), &Status::Covered);
+    // It stays so until there is something new, and the second press means it.
+    p.frame(&view(530), 20).unwrap();
+    assert!(p.settled([Some(&grown), Some(&Status::Covered)]));
+    // All of it came up above.
+    p.frame(&view(590), 30).unwrap();
+    let grown = Status::Size(SIDE, SIDE + 90);
+    assert_eq!(p.status(), &grown);
+    assert!(p.settled([Some(&grown), None]));
 }
 
 const SIDE: usize = 240;
