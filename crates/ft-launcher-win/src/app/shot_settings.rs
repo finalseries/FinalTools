@@ -21,7 +21,7 @@ use crate::{
 };
 use std::{io, path::Path};
 
-const OFF: &str = "FinalTools 的截图插件已停用。在管理中心的「已安装」页启用后即可截图。";
+const OFF: &str = "截图与贴图已停用。在「设置 › 截图与贴图」启用后即可截图。";
 const UNREADABLE: &str = "无法读取 screenshot.json，已使用默认值。请修复文件后再修改设置。";
 
 fn pictures() -> Option<String> {

@@ -8,29 +8,43 @@ pub const INSTALLED: &str = "已安装";
 
 /// The store switch on 常规 and the line under it.
 pub const SWITCH: &str = "允许连接插件商店";
-pub const SWITCH_NOTE: &str = "打开商店页、点击「刷新」、检查插件更新、安装插件，或启动时补装安装程序里选的插件，会连接 GitHub 获取插件列表与插件包，不上报任何使用情况。关闭后不会连接插件商店。";
+pub const SWITCH_NOTE: &str = "打开商店或插件的页面、点击「刷新」、检查插件更新、安装插件，或启动时补装安装程序里选的插件，会连接 GitHub 获取插件列表、图标、截图与插件包，不上报任何使用情况。关闭后不会连接插件商店。";
 pub const STORE_OFF: &str = "已关闭「允许连接插件商店」，不会连接商店。可在「设置 › 常规」开启。";
 
-pub const SEARCH: &str = "搜索插件";
+/// The store as the window's top row names it, and what its empty box says.
+pub const STORE_TITLE: &str = "插件商店";
+pub const SEARCH: &str = "搜索插件商店";
 pub const REFRESH: &str = "刷新";
+/// Which of its plug-ins the store lists.
+pub const ALL: &str = "全部";
+pub const NOT_HERE: &str = "还没装的";
+pub const ALL_HERE: &str = "商店里的插件都已安装。";
+/// The search over the installed plug-ins, and the names over their rows.
+pub const FIND: &str = "搜索已安装";
+pub const WITH_UPDATE: &str = "有更新";
+pub const GO_TO_STORE: &str = "逛商店";
+/// To a plug-in's own page.
+pub const VIEW: &str = "在商店查看";
+/// Brings the plug-in up in the input window.
+pub const OPEN: &str = "打开";
+/// On a plug-in's page.
+pub const DOES: &str = "能做什么";
+pub const NEWS: &str = "更新内容";
+pub const THIS_UPDATE: &str = "这次更新了什么";
+pub const TYPE_IT: &str = "在输入窗输入";
+pub const ON_GITHUB: &str = "在 GitHub 上查看 ↗";
 pub const INSTALL: &str = "安装";
 pub const UPDATE: &str = "更新";
 pub const REMOVE: &str = "移除…";
 pub const CONFIRM_REMOVE: &str = "移除";
 pub const CANCEL: &str = "取消";
-pub const CONFIRM_UPDATE: &str = "确认更新";
-pub const CONFIRM_INSTALL: &str = "确认安装";
-pub const CONFIRM_REINSTALL: &str = "确认重新安装";
-/// Closes a row of 商店 that has nothing to confirm.
-pub const CLOSE: &str = "收起";
 /// To a plug-in's row on 已安装.
-pub const MANAGE: &str = "前往管理";
+pub const MANAGE: &str = "管理";
 pub const CLEAR_SEARCH: &str = "清空搜索";
 pub const RETRY: &str = "重试";
 /// In place of 安装 on the row of the plug-in being fetched.
 pub const FETCHING: &str = "下载中…";
 pub const ENABLE: &str = "启用";
-pub const DISABLE: &str = "停用";
 pub const KEYWORDS: &str = "触发关键字（用空格分隔）";
 pub const SAVE_KEYWORDS: &str = "保存关键字";
 pub const DEFAULT_KEYWORDS: &str = "恢复默认关键字";
@@ -75,13 +89,8 @@ pub const RECORD_NOT_SAVED: &str = "插件设置未能写入文件。";
 pub const KEYWORDS_LATER: &str = "暂时无法读取插件文件夹，关键字未保存，请稍后再试。";
 pub const KEYWORDS_REFUSED: &str = "关键字须为 1 到 8 个，每个不超过 32 个字符，不含空格，互不重复。";
 pub const INSTALLED_MARK: &str = "已安装";
-/// The marks at the end of a row of 商店 that has no button.
-pub const HERE_MARK: &str = "✓ 已安装";
-pub const NEEDS_NEWER_MARK: &str = "需要更新 FinalTools";
-pub const NOT_UPDATED_MARK: &str = "插件尚未更新";
 /// Beside the name of one that runs all the time.
 pub const BACKGROUND_TAG: &str = "后台常驻";
-pub const UPDATE_MARK: &str = "可更新";
 pub const DISABLED_MARK: &str = "已停用";
 pub const BROKEN_MARK: &str = "无法加载";
 /// Installed, and built for an earlier host API.
@@ -112,13 +121,28 @@ pub fn http(status: u32) -> String {
     format!("未能获取插件列表：GitHub 返回了 {status}。")
 }
 
-pub fn fetched(age_secs: u64) -> String {
-    format!("插件列表已更新（{}）。", ft_update_core::text::age(age_secs))
+/// Over the store's rows: how many there are, and how fresh the list is.
+pub fn listed(plugins: usize, age_secs: u64) -> String {
+    format!("{plugins} 个 · {}更新", ft_update_core::text::age(age_secs))
 }
 
-/// How many plug-ins the list has, after [`fetched`].
-pub fn count(plugins: usize) -> String {
-    format!("共 {plugins} 个插件。")
+/// The heading of what asks before an install, an update or a reinstall.
+pub fn ask(verb: &str, name: &str) -> String {
+    format!("{verb}「{name}」？")
+}
+
+/// Looking in the store for what is not installed.
+pub fn find_in_store(what: &str) -> String {
+    format!("到商店找「{what}」")
+}
+
+/// `YYYY-MM-DD` as a day is written; empty for anything else.
+pub fn day(released: &str) -> String {
+    let mut parts = released.split('-').map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten(), parts.next().flatten()) {
+        (Some(y), Some(m), Some(d)) => format!("{y} 年 {m} 月 {d} 日"),
+        _ => String::new(),
+    }
 }
 
 /// How a plug-in just installed is opened, after [`installed`] or [`updated`].
@@ -130,11 +154,6 @@ pub fn try_it(keyword: &str) -> String {
 pub fn size(bytes: u64) -> String {
     let kb = bytes.div_ceil(1 << 10);
     if kb < 1 << 10 { format!("{kb} KB") } else { format!("{:.1} MB", bytes as f64 / f64::from(1 << 20)) }
-}
-
-/// Who made a plug-in, how big its package is and what opens it, on one line.
-pub fn facts(author: &str, bytes: u64, keywords: &[String]) -> String {
-    format!("{} · {} · {}", author_line(author), size(bytes), keywords_line(keywords))
 }
 
 /// The version there is and the one an update brings.
@@ -182,25 +201,9 @@ pub fn confirm_remove(name: &str) -> String {
     format!("确定移除「{name}」？它的文件和设置都会删除。")
 }
 
-pub fn version_line(v: &Version) -> String {
-    format!("版本 {v}")
-}
-
-pub fn version_update_line(installed: &Version, available: &Version) -> String {
-    format!("已安装 {installed}，可更新到 {available}")
-}
-
 /// The store lists an older version than the one installed.
 pub fn version_installed_newer(installed: &Version, listed: &Version) -> String {
     format!("已安装 {installed}，商店列出的是 {listed}")
-}
-
-pub fn author_line(author: &str) -> String {
-    format!("作者：{author}")
-}
-
-pub fn keywords_line(keywords: &[String]) -> String {
-    format!("触发关键字：{}", keywords.join("、"))
 }
 
 /// A refresh failed with a list in hand: the list stays on the page, under this line.
@@ -208,9 +211,9 @@ pub fn refresh_failed(why: &str) -> String {
     format!("刷新失败：{why}下面是上次获取的列表。")
 }
 
-/// A new version runs all the time and the installed one does not; shown, and confirmed, before the update.
-pub fn confirm_update(name: &str, v: &Version) -> String {
-    format!("「{name}」{v} 会在后台持续运行，当前版本不会。确定更新？")
+/// A new version runs all the time and the installed one does not: said before the update.
+pub fn starts_to_stay(name: &str, v: &Version) -> String {
+    format!("「{name}」{v} 会在后台持续运行，当前版本不会。")
 }
 
 /// A plug-in whose folder does not load, on the installed page.
@@ -240,14 +243,14 @@ mod tests {
     #[test]
     fn no_text_holds_a_line_break() {
         let v = Version { major: 0, minor: 1, patch: 0 };
-        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, STORE_OFF, SEARCH, REFRESH, INSTALL, UPDATE, REMOVE, CONFIRM_REMOVE, CANCEL, CONFIRM_UPDATE, ENABLE, DISABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, TRUST, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, CONFIRM_INSTALL, CONFIRM_REINSTALL, CLOSE, MANAGE, CLEAR_SEARCH, RETRY, FETCHING, HERE_MARK, NEEDS_NEWER_MARK, NOT_UPDATED_MARK, BACKGROUND_TAG, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, STILL_RUNS, OFF_STILL_RUNS, DATA_HELD, FOLDER_CHANGED, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, UPDATE_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, BACKGROUND, NOT_UPDATED, OUTDATED_MARK, OUTDATED, HAND_MADE_MARK, HAND_MADE, ALLOW, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
+        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, STORE_OFF, STORE_TITLE, SEARCH, REFRESH, ALL, NOT_HERE, ALL_HERE, FIND, WITH_UPDATE, GO_TO_STORE, VIEW, OPEN, DOES, NEWS, THIS_UPDATE, TYPE_IT, ON_GITHUB, INSTALL, UPDATE, REMOVE, CONFIRM_REMOVE, CANCEL, ENABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, TRUST, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, MANAGE, CLEAR_SEARCH, RETRY, FETCHING, BACKGROUND_TAG, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, STILL_RUNS, OFF_STILL_RUNS, DATA_HELD, FOLDER_CHANGED, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, BACKGROUND, NOT_UPDATED, OUTDATED_MARK, OUTDATED, HAND_MADE_MARK, HAND_MADE, ALLOW, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
-        for t in [http(429), fetched(0), count(5), try_it("e"), facts("A", 1, &["a".into()]), from_to(&v, &v), downloading("E"), installing("E"), removing("E"), installed("E", &v), updated("E", &v), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), confirm_update("E", &v), refresh_failed("x"), update_line(&v), version_line(&v), version_update_line(&v, &v), version_installed_newer(&v, &v), author_line("A"), keywords_line(&["a".into(), "b".into()]), broken_line("x"), reinstall_line(&v)] {
+        for t in [http(429), listed(5, 0), ask(INSTALL, "E"), find_in_store("x"), try_it("e"), from_to(&v, &v), downloading("E"), installing("E"), removing("E"), installed("E", &v), updated("E", &v), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), starts_to_stay("E", &v), refresh_failed("x"), update_line(&v), version_installed_newer(&v, &v), broken_line("x"), reinstall_line(&v)] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
-        assert_eq!(keywords_line(&["a".into(), "b".into()]), "触发关键字：a、b");
         assert_eq!([size(1), size(518_144), size(1 << 20), size(3 << 19)], ["1 KB", "506 KB", "1.0 MB", "1.5 MB"]);
-        assert_eq!(version_update_line(&v, &Version { major: 0, minor: 2, patch: 0 }), "已安装 0.1.0，可更新到 0.2.0");
+        assert_eq!((listed(5, 0), listed(2, 180)), ("5 个 · 刚刚更新".into(), "2 个 · 3 分钟前更新".into()));
+        assert_eq!([day("2026-12-04"), day(""), day("soon")], ["2026 年 12 月 4 日", "", ""]);
     }
 }

@@ -76,6 +76,7 @@ use ft_plugin_core::version::Version;
 use ft_plugin_store::index::{self, Entry, Index};
 use ft_plugin_store::install::{self, Found, Fs, Removed, StdFs};
 use ft_plugin_store::package::{self, Package};
+use ft_plugin_store::page::Image;
 use ft_plugin_store::record::{self, Record};
 use ft_plugin_store::text;
 use ft_update_core::key::PUBLIC_KEY;
@@ -2207,6 +2208,16 @@ impl Plugins {
         let m = self.matches(text).into_iter().nth(row)?;
         let input = if m.pass_rest { rest_of(text) } else { String::new() };
         self.open_index(m.index, &input).then_some(input)
+    }
+
+    /// Opens plug-in `id` with nothing typed for it, as its row does.
+    pub fn open_named(&mut self, id: &str) -> bool {
+        self.runtime.plugins().iter().position(|p| p.id == id).is_some_and(|index| self.open_index(index, ""))
+    }
+
+    /// The plug-ins' own icons, by id.
+    pub fn icons(&self) -> HashMap<String, Picture> {
+        self.icons.iter().filter_map(|(id, icon)| Some((id.clone(), icon.clone()?))).collect()
     }
 
     fn open_index(&mut self, index: usize, rest: &str) -> bool {
@@ -5076,6 +5087,7 @@ mod panel_tests {
             job_stop: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
             wanted: Wanted::default(),
+            pictures: StorePictures::default(),
         };
         LIVE.with(|l| *l.borrow_mut() = Some(live));
         rescan();
@@ -6653,8 +6665,116 @@ fn guarded_get(url: &str, agent: &str, limit: usize, releases: &str, stop: &Atom
     http::get_guarded(url, agent, limit, &http::Redirects { allow: &allow, max: index::MAX_REDIRECTS }, stop)
 }
 
+/// The picture `image` fetched, its size and SHA-256 the index's, and decoded: a screenshot, or an icon.
+fn fetch_picture(get: Getter<'_>, image: &Image, screenshot: bool) -> Result<Picture, String> {
+    let bytes = match get(&image.url, image.size as usize) {
+        Ok(Response { status: 200, body }) => body,
+        Ok(Response { status, .. }) => return Err(format!("GitHub answered {status}")),
+        Err(e) => return Err(format!("{e:?}")),
+    };
+    if bytes.len() as u64 != image.size || ft_update_win::crypto::sha256(&bytes).is_none_or(|h| ft_update_core::hex::encode(&h) != image.sha256) {
+        return Err("it is not the file the index names".into());
+    }
+    if screenshot { Picture::from_shot(&bytes) } else { Picture::from_sent(&bytes) }.ok_or_else(|| "it is no picture".into())
+}
+
+/// The pictures of the store's pages, fetched while one of them shows.
+#[derive(Default)]
+struct StorePictures {
+    /// A page of the store shows; with the plug-in whose own page it is.
+    looking: Option<Option<String>>,
+    /// Those that are here, by SHA-256: icons, and until the store is left the screenshots of the plug-ins looked at.
+    have: HashMap<String, Picture>,
+    /// Stops the threads of the last round.
+    stop: Arc<AtomicBool>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl StorePictures {
+    /// What `index` names for the page that shows and is not here, that plug-in's own first; each with whether it is a
+    /// screenshot. What the index no longer names is let go.
+    fn missing(&mut self, index: &Index) -> VecDeque<(Image, bool)> {
+        let Some(of) = &self.looking else { return VecDeque::new() };
+        let page = |e: &Entry| e.page.clone().unwrap_or_default();
+        let shown = index.plugins.iter().find(|e| Some(&e.id) == of.as_ref()).map(page).unwrap_or_default();
+        let own = shown.icon.into_iter().map(|i| (i, false)).chain(shown.shots.into_iter().map(|s| (s.image, true)));
+        let mut all: VecDeque<(Image, bool)> = VecDeque::new();
+        for (image, screenshot) in own.chain(index.plugins.iter().filter_map(|e| Some((page(e).icon?, false)))) {
+            if !all.iter().any(|(i, _)| i.sha256 == image.sha256) {
+                all.push_back((image, screenshot));
+            }
+        }
+        let pages = || index.plugins.iter().filter_map(|e| e.page.as_ref());
+        self.have.retain(|sha256, _| pages().any(|p| p.icon.iter().chain(p.shots.iter().map(|s| &s.image)).any(|i| i.sha256 == *sha256)));
+        all.retain(|(i, _)| !self.have.contains_key(&i.sha256));
+        all
+    }
+
+    /// The store was left: its icons stay, for the next time.
+    fn leave(&mut self, index: Option<&Index>) {
+        self.stop();
+        self.looking = None;
+        let icons = || index.into_iter().flat_map(|i| &i.plugins).filter_map(|e| e.page.as_ref()?.icon.as_ref());
+        self.have.retain(|sha256, _| icons().any(|i| i.sha256 == *sha256));
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.workers.retain(|w| !w.is_finished());
+    }
+}
+
+/// How many pictures are fetched at once.
+const PICTURE_THREADS: usize = 4;
+
+/// A page of the store shows, that of plug-in `of` or the list ([`PluginsAct::Look`]).
+fn look(of: Option<String>) {
+    with_live(|l| l.pictures.looking = Some(of));
+    fetch_pictures();
+}
+
+/// The pictures the page that shows still waits for, a few at once. One that cannot be had is left out, and tried again
+/// when a page of the store is next opened.
+fn fetch_pictures() {
+    let Some((queue, releases, agent, mailbox, cancel, stop, hwnd)) = with_live(|l| {
+        l.pictures.stop();
+        if !l.record.store_allowed || l.key.is_none() {
+            return None;
+        }
+        let queue = l.pictures.missing(&l.index.as_ref()?.0);
+        l.pictures.stop = Arc::default();
+        (!queue.is_empty()).then_some((queue, l.releases.clone()?, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), l.pictures.stop.clone(), l.hwnd))
+    })
+    .flatten() else {
+        return;
+    };
+    let threads = queue.len().min(PICTURE_THREADS);
+    let queue = Arc::new(Mutex::new(queue));
+    for _ in 0..threads {
+        let (queue, releases, agent, mailbox, cancel, stop) = (queue.clone(), releases.clone(), agent.clone(), mailbox.clone(), cancel.clone(), stop.clone());
+        let work = move || {
+            let get = |url: &str, limit: usize| guarded_get(url, &agent, limit, &releases, &stop);
+            while let Some((image, screenshot)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front().filter(|_| !stop.load(Ordering::SeqCst)) {
+                match fetch_picture(&get, &image, screenshot) {
+                    Ok(picture) => deliver(&mailbox, &cancel, hwnd, Arrived::Picture(image.sha256, picture)),
+                    Err(_) if stop.load(Ordering::SeqCst) => {}
+                    Err(why) => log(&format!("plugins: the picture {} was not taken: {why}", image.url)),
+                }
+            }
+        };
+        match std::thread::Builder::new().name("ft-plugins-picture".into()).spawn(work) {
+            Ok(worker) => {
+                with_live(|l| l.pictures.workers.push(worker));
+            }
+            Err(e) => log(&format!("plugins: a thread for pictures could not start ({e})")),
+        }
+    }
+}
+
 /// What a thread brought back.
 enum Arrived {
+    /// The picture with this SHA-256.
+    Picture(String, Picture),
     Index(Result<Index, FetchFailure>),
     /// The package of the plug-in with this id, verified, or the line that says why not.
     Package(String, Result<Box<Package>, String>),
@@ -6702,6 +6822,7 @@ struct Live {
     /// Set at exit: a thread's result is dropped.
     cancel: Arc<AtomicBool>,
     wanted: Wanted,
+    pictures: StorePictures,
 }
 
 impl Live {
@@ -6901,6 +7022,7 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         job_stop: Arc::new(AtomicBool::new(false)),
         cancel: Arc::new(AtomicBool::new(false)),
         wanted: Wanted::default(),
+        pictures: StorePictures::default(),
     };
     LIVE.with(|l| *l.borrow_mut() = Some(live));
     if !forgotten.is_empty() || !recorded.is_empty() {
@@ -7000,6 +7122,11 @@ pub(super) fn drain() {
     let arrived: Vec<Arrived> = with_live(|l| std::mem::take(&mut *l.mailbox.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default();
     for a in arrived {
         match a {
+            Arrived::Picture(sha256, picture) => {
+                with_live(|l| l.pictures.have.insert(sha256, picture));
+                changed();
+                continue;
+            }
             Arrived::Index(result) => {
                 with_live(|l| {
                     l.job = None;
@@ -7012,6 +7139,7 @@ pub(super) fn drain() {
                     }
                     take_index(&mut l.index, &mut l.index_failed, result, now_secs());
                 });
+                fetch_pictures();
             }
             Arrived::Package(id, result) => {
                 let (name, stopped) = with_live(|l| {
@@ -7528,16 +7656,22 @@ pub(super) fn leave() {
             l.job_stop.store(true, Ordering::SeqCst);
             log("plugins: the pages were left; the index fetch stops");
         }
+        l.pictures.leave(l.index.as_ref().map(|(i, _)| i));
     });
 }
 
 /// At exit: a transfer's result is dropped and its thread given [`STOP_WITHIN`] to end.
 pub(super) fn stop() {
-    let Some((cancel, job_stop, worker)) = with_live(|l| (l.cancel.clone(), l.job_stop.clone(), l.worker.take())) else { return };
+    let Some((cancel, job_stop, workers)) = with_live(|l| {
+        l.pictures.stop();
+        (l.cancel.clone(), l.job_stop.clone(), l.worker.take().into_iter().chain(l.pictures.workers.drain(..)).collect::<Vec<_>>())
+    }) else {
+        return;
+    };
     cancel.store(true, Ordering::SeqCst);
     job_stop.store(true, Ordering::SeqCst);
-    if let Some(handle) = worker {
-        let until = Instant::now() + STOP_WITHIN;
+    let until = Instant::now() + STOP_WITHIN;
+    for handle in workers {
         while !handle.is_finished() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -7571,6 +7705,7 @@ fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
                     keywords: s.keywords.clone().unwrap_or_else(|| p.keywords.clone()),
                     custom_keywords: s.keywords.is_some(),
                     enabled: l.disabled.as_ref().map(|d| !d.contains(&f.id)),
+                    panel: p.panel,
                     background: p.background,
                     stays: l.record.in_background(&f.id, f.mark.as_deref()),
                     // Asked of the window when a page is shown ([`current`]).
@@ -7629,13 +7764,17 @@ fn now_of(l: &Live) -> PluginsNow {
         busy_plugin,
         alerts,
         outcome: l.outcome.clone(),
+        // Asked of the window, as what runs ([`current`]).
+        icons: HashMap::new(),
+        pictures: l.pictures.have.clone(),
     }
 }
 
 /// The pages: the values as they stand; `None` before [`start`].
 pub(super) fn current() -> Option<PluginsNow> {
     let mut now = with_live(|l| now_of(l))?;
-    let running = super::with(|a| a.plugins.running()).unwrap_or_default();
+    let (running, icons) = super::with(|a| (a.plugins.running(), a.plugins.icons())).unwrap_or_default();
+    now.icons = icons;
     for p in &mut now.installed {
         if let Some((_, memory)) = running.iter().find(|(id, _)| *id == p.id) {
             (p.running, p.memory) = (true, *memory);
@@ -7649,6 +7788,14 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
     match a {
         PluginsAct::Shot(on) => super::shot::launcher::switch(on),
         PluginsAct::Refresh => start_index(),
+        PluginsAct::Look(of) => look(of),
+        PluginsAct::Open(id) => {
+            #[cfg(not(test))]
+            super::gui::open_plugin(&id);
+            #[cfg(test)]
+            log(&format!("plugins: {id} asked to open"));
+        }
+        PluginsAct::Source(id) => show_source(&id),
         PluginsAct::Install { id, version } => start_install(&id, version),
         PluginsAct::Want(id) => {
             with_live(|l| {
@@ -7705,7 +7852,24 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
     }
     super::write_test_state();
-    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), wanted: Vec::new(), busy: None, busy_plugin: None, alerts: Vec::new(), outcome: None })
+    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), wanted: Vec::new(), busy: None, busy_plugin: None, alerts: Vec::new(), outcome: None, icons: HashMap::new(), pictures: HashMap::new() })
+}
+
+/// The source of the plug-in the index lists under `id`, in the person's browser.
+fn show_source(id: &str) {
+    if !with_live(|l| l.index.as_ref().is_some_and(|(i, _)| i.plugins.iter().any(|e| e.id == id))).unwrap_or(false) {
+        return;
+    }
+    let address = format!("{}/{id}", ft_plugin_store::SOURCE);
+    let open = move || {
+        let done = crate::centre::open_address("plugins", &address);
+        if !matches!(done, ft_actions_core::action::Outcome::Done) {
+            log(&format!("plugins: {address} did not open ({done:?})"));
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("ft-plugins-source".into()).spawn(open) {
+        log(&format!("plugins: the source of {id} did not open ({e})"));
+    }
 }
 
 /// The 常规 page: the switch as stored; `None` before [`start`].
@@ -7729,6 +7893,7 @@ pub(super) fn store_switch_apply(on: bool) -> Result<bool, String> {
                 l.job_stop.store(true, Ordering::SeqCst);
                 log("plugins: the step under way stops");
             }
+            l.pictures.stop();
         });
     }
     changed();
@@ -7812,8 +7977,70 @@ mod tests {
             panel: m.panel,
             background: m.background,
             icon: None,
+            page: Default::default(),
             package: index::PackageFile { url: format!("{R}/download/echo-v{}/echo.zip", m.version), size: bytes.len() as u64, sha256: ft_update_core::hex::encode(&ft_update_win::crypto::sha256(bytes).unwrap()) },
         }
+    }
+
+    /// A picture at `url`, as the index names it, with its bytes.
+    fn image_at(name: &str, bytes: &[u8]) -> Image {
+        Image { url: format!("{R}/download/store-index/{name}.png"), size: bytes.len() as u64, sha256: ft_update_core::hex::encode(&ft_update_win::crypto::sha256(bytes).unwrap()) }
+    }
+
+    /// An index entry whose page has an icon and these screenshots.
+    fn shown_entry(id: &str, icon: &str, shots: &[&str]) -> Entry {
+        let shots = shots.iter().map(|s| ft_plugin_store::page::Shot { title: (*s).into(), image: image_at(s, s.as_bytes()) }).collect();
+        Entry {
+            id: id.into(),
+            page: Some(ft_plugin_store::page::Page { icon: Some(image_at(icon, icon.as_bytes())), shots, ..Default::default() }),
+            ..index::decode(&index::encode(&index::File { v: 1, generated: 7, plugins: vec![entry_of(&manifest(), b"zip")] }), R).unwrap().plugins.remove(0)
+        }
+    }
+
+    #[test]
+    fn a_picture_is_taken_only_when_it_is_the_one_the_index_names() {
+        let mut png = Vec::new();
+        super::panel_tests::image_png(&mut png);
+        let image = image_at("icon", &png);
+        let served = |status, body: &[u8]| server(HashMap::from([(image.url.clone(), (status, body.to_vec()))]));
+        for screenshot in [false, true] {
+            assert!(fetch_picture(&served(200, &png), &image, screenshot).is_ok());
+            // Another file of the same size; a shorter and a longer one; an answer that is no file; none at all.
+            let mut other = png.clone();
+            *other.last_mut().unwrap() ^= 1;
+            let longer = [png.as_slice(), &[0]].concat();
+            for (status, body) in [(200, other.as_slice()), (200, &png[1..]), (200, &longer), (404, &png)] {
+                assert!(fetch_picture(&served(status, body), &image, screenshot).is_err());
+            }
+            assert!(fetch_picture(&server(HashMap::new()), &image, screenshot).is_err());
+            // The file named, but no picture.
+            let text = image_at("text", b"not a picture");
+            assert!(fetch_picture(&server(HashMap::from([(text.url.clone(), (200, b"not a picture".to_vec()))])), &text, screenshot).is_err());
+        }
+    }
+
+    /// The plug-in looked at comes first, its screenshots only on its own page; leaving keeps the icons.
+    #[test]
+    fn the_pictures_wanted_are_those_of_the_page_that_shows() {
+        let index = Index { generated: 7, plugins: vec![shown_entry("a", "ia", &["a1", "a2"]), shown_entry("b", "ib", &["b1"]), shown_entry("c", "ia", &[])] };
+        let mut p = StorePictures::default();
+        let names = |p: &mut StorePictures| p.missing(&index).into_iter().map(|(i, shot)| (i.url.rsplit('/').next().unwrap().trim_end_matches(".png").to_string(), shot)).collect::<Vec<_>>();
+        let of = |list: &[(&str, bool)]| list.iter().map(|(n, s)| (n.to_string(), *s)).collect::<Vec<_>>();
+        assert_eq!(names(&mut p), [], "no page of the store shows");
+        p.looking = Some(None);
+        assert_eq!(names(&mut p), of(&[("ia", false), ("ib", false)]), "each file once");
+        p.looking = Some(Some("b".into()));
+        assert_eq!(names(&mut p), of(&[("ib", false), ("b1", true), ("ia", false)]));
+        let picture = Picture::from_premultiplied_bgra(1, 1, &[255; 4]).unwrap();
+        for name in ["ib", "b1", "gone"] {
+            p.have.insert(image_at(name, name.as_bytes()).sha256, picture.clone());
+        }
+        assert_eq!(names(&mut p), of(&[("ia", false)]));
+        assert_eq!(p.have.len(), 2, "what the index no longer names is let go");
+        let stop = p.stop.clone();
+        p.leave(Some(&index));
+        assert!(stop.load(Ordering::SeqCst) && p.looking.is_none());
+        assert_eq!(p.have.keys().collect::<Vec<_>>(), [&image_at("ib", b"ib").sha256]);
     }
 
     /// A server in memory: addresses to (status, body).
@@ -7974,6 +8201,7 @@ mod tests {
             job_stop: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
             wanted: Wanted::default(),
+            pictures: StorePictures::default(),
         }
     }
 

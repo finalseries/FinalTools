@@ -153,8 +153,11 @@ thread_local! {
     /// positions belong to one visit.
     static PAGE: Cell<PageId> = const { Cell::new(PageId::Launcher) };
     static VISIT: Cell<u32> = const { Cell::new(0) };
+    /// The visits there were.
+    static VISITS: Cell<u32> = const { Cell::new(0) };
     /// The pages gone from to a deeper one ([`PageId::depth`]), shallowest first: the way back goes up through them.
-    static TRAIL: RefCell<Vec<PageId>> = const { RefCell::new(Vec::new()) };
+    /// Each with its visit, which it comes back to from a plug-in's page.
+    static TRAIL: RefCell<Vec<(PageId, u32)>> = const { RefCell::new(Vec::new()) };
     /// The window was opened from the input window, which the way back then leads to.
     static FROM_INPUT: Cell<bool> = const { Cell::new(false) };
     static TOLD: RefCell<VecDeque<Told>> = const { RefCell::new(VecDeque::new()) };
@@ -204,6 +207,10 @@ thread_local! {
     static PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
     /// The committed text of the box in the top row.
     static SEARCHED: RefCell<String> = const { RefCell::new(String::new()) };
+    /// Counts the times this module put a text in the box: the store's box and the other pages' hold their own.
+    static BOXED: Cell<u32> = const { Cell::new(0) };
+    /// The plug-in to bring up in the input window once that is there ([`leads_to`]).
+    static OPENS: RefCell<Option<String>> = const { RefCell::new(None) };
     static MATCHER: RefCell<Option<Matcher>> = const { RefCell::new(None) };
     /// The close asked last is the way back to the input window, not the window's close button.
     static BACK: Cell<bool> = const { Cell::new(false) };
@@ -547,7 +554,7 @@ fn on_told(told: Told) {
             close_asked();
         }
         Told::Ui(Event::Leave) => {
-            if let Some(up) = TRAIL.with(|t| t.borrow().last().copied()) {
+            if let Some((up, _)) = TRAIL.with(|t| t.borrow().last().copied()) {
                 return switch_to(up);
             }
             BACK.with(|b| b.set(FROM_INPUT.with(|f| f.get())));
@@ -565,6 +572,8 @@ fn on_told(told: Told) {
                 switch_to(id);
             }
         }
+        // The store's own box.
+        Told::Ui(event @ (Event::Search(_) | Event::Enter(SEARCH) | Event::Step(_))) if page.is_store() => page_event(page, &event),
         Told::Ui(Event::Step(by)) => {
             // From a page the box's text does not find, the first (or last) that it does.
             let found: Vec<PageId> = found().into_iter().map(|(p, _)| p).collect();
@@ -673,9 +682,9 @@ fn page_event(page: PageId, event: &Event) {
             guide::GuideSaid::TakeBack => hotkeys_take_back(),
             guide::GuideSaid::Done => dirty(),
         },
-        PageId::PluginStore | PageId::PluginsInstalled => {
-            if let Some(id) = plugins::to_manage(event) {
-                manage_plugin(&id);
+        PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => {
+            if let Some(way) = plugins::leads(event) {
+                leads_to(way);
             } else if !plugins::event(event) && matches!(event, Event::Escape(_)) {
                 // An Esc the page has no use for is the window's, as anywhere else on it.
                 on_told(Told::Ui(Event::Leave));
@@ -684,13 +693,55 @@ fn page_event(page: PageId, event: &Event) {
     }
 }
 
-/// 前往管理 on 商店: 已安装 opens with plug-in `id` chosen.
-fn manage_plugin(id: &str) {
-    switch_to(PageId::PluginsInstalled);
-    if shows(PageId::PluginsInstalled) {
-        plugins::choose_installed(id);
-        dirty();
+/// Opens `address` in the person's browser, on a thread that may wait for it. `who` asks, for the log.
+#[cfg(not(feature = "desktop-tests"))]
+pub(crate) fn open_address(_who: &str, address: &str) -> ft_actions_win::Outcome {
+    use ft_actions_win::System as _;
+    let _com = crate::util::Apartment::enter();
+    ft_actions_win::Shell.open_address(address)
+}
+
+/// A test build opens no browser: the address is in its log for the test to read.
+#[cfg(feature = "desktop-tests")]
+pub(crate) fn open_address(who: &str, address: &str) -> ft_actions_win::Outcome {
+    use ft_actions_win::System as _;
+    log(&format!("{who}: would open {address}"));
+    ft_actions_win::Recorder::default().open_address(address)
+}
+
+/// To another of the plug-ins' pages, or to the input window with one of them up.
+fn leads_to(way: plugins::Way) {
+    match way {
+        plugins::Way::Store(text) => {
+            switch_to(PageId::PluginStore);
+            if shows(PageId::PluginStore) && !text.is_empty() {
+                plugins::search(&text);
+                boxed();
+            }
+        }
+        plugins::Way::Page(id) => {
+            plugins::turn_to(&id);
+            switch_to(PageId::PluginPage);
+        }
+        plugins::Way::Manage(id) => {
+            switch_to(PageId::PluginsInstalled);
+            if shows(PageId::PluginsInstalled) {
+                plugins::choose_installed(&id);
+            }
+        }
+        // Whatever this one was opened from.
+        plugins::Way::Open(id) => {
+            OPENS.with(|o| *o.borrow_mut() = Some(id));
+            BACK.with(|b| b.set(true));
+            close_asked();
+        }
     }
+    dirty();
+}
+
+/// The box holds another text from now on.
+fn boxed() {
+    BOXED.with(|b| b.set(b.get().wrapping_add(1)));
 }
 
 /// The 输入窗 page: a choice or a switch is one change, made at once; a number field's text waits until the field is
@@ -733,16 +784,26 @@ fn build_scene() -> Scene {
     let page = PAGE.with(|p| p.get());
     let searched = found();
     let side = side_shown();
+    let updates = plugins::current().map_or(0, |n| n.updates());
     let group = |name: &str, holds: &dyn Fn(PageId) -> bool| {
         let pages: Vec<NavPage> = searched
             .iter()
             .filter(|(p, _)| holds(*p))
-            .map(|(p, note)| NavPage { key: p.key(), glyph: p.glyph(), label: p.title().to_string(), note: (*note).to_string(), selected: *p == page })
+            .map(|(p, note)| NavPage {
+                key: p.key(),
+                glyph: p.glyph(),
+                label: p.title().to_string(),
+                note: (*note).to_string(),
+                count: if *p == PageId::PluginsInstalled { updates } else { 0 },
+                leads: p.is_store(),
+                selected: *p == page,
+            })
             .collect();
         (!pages.is_empty()).then(|| NavGroup { name: name.to_string(), pages })
     };
     let nav = side.sections().filter_map(|s| group(s.title(), &|p| s.pages().contains(&p))).chain(group(side.other().elsewhere(), &|p| p.side() == Some(side.other()))).collect();
     let mut items: Vec<Item> = Vec::new();
+    let mut drawn = plugins::Drawn::default();
     match page {
         PageId::General => {
             if let Some(now) = SHOWN_GENERAL.with(|g| g.borrow().clone()) {
@@ -785,17 +846,36 @@ fn build_scene() -> Scene {
             let said = HOTKEY_SAID.with(|s| s.borrow().clone()).filter(|(slot, _)| *slot == Slot::Summon).map(|(_, text)| text);
             guide::items(SHOWN_HOTKEYS.with(|s| s.get()).as_ref(), screenshot::current().as_ref(), plugins::current().as_ref(), said.as_deref(), &mut items);
         }
-        PageId::PluginStore | PageId::PluginsInstalled => plugins::items(&mut items),
+        PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => {
+            drawn = plugins::drawn();
+            items = std::mem::take(&mut drawn.items);
+        }
     }
+    let store = ft_plugin_store::text::STORE_TITLE;
+    let from_store = TRAIL.with(|t| t.borrow().last().is_some_and(|(p, _)| *p == PageId::PluginStore));
+    let (chip, search) = match page {
+        PageId::PluginStore => (store, ft_plugin_store::text::SEARCH),
+        PageId::PluginPage => (if from_store { store } else { side.title() }, ""),
+        _ => (side.title(), side.search()),
+    };
+    let text = if page == PageId::PluginStore { plugins::query() } else { SEARCHED.with(|s| s.borrow().clone()) };
+    // These say themselves what they are about.
+    let named = !plugins::is_plugins(page);
     Scene {
-        chip: side.title().to_string(),
-        search: side.search().to_string(),
+        chip: chip.to_string(),
+        back: page == PageId::PluginPage,
+        search: search.to_string(),
+        typed: (text, BOXED.with(|b| b.get())),
+        wide: page.is_store(),
+        aside: drawn.aside,
+        foot: drawn.foot,
+        sheet: drawn.sheet,
         nav,
         home: (side == Side::Settings).then(|| Side::Manage.title().to_string()),
         in_settings: page.side() == Some(Side::Settings),
         person: account::person(page == PageId::Account),
         page: VISIT.with(|v| v.get()),
-        title: page.title().to_string(),
+        title: if named { page.title().to_string() } else { String::new() },
         items,
         focus: FOCUS.with(|f| f.get()),
     }
@@ -804,7 +884,7 @@ fn build_scene() -> Scene {
 /// The side the column shows: the page's, or under the account the one it was opened from.
 fn side_shown() -> Side {
     let page = PAGE.with(|p| p.get());
-    page.side().or_else(|| TRAIL.with(|t| t.borrow().last().and_then(|p| p.side()))).unwrap_or(Side::Manage)
+    page.side().or_else(|| TRAIL.with(|t| t.borrow().last().and_then(|(p, _)| p.side()))).unwrap_or(Side::Manage)
 }
 
 /// The first page of `side` the window lists.
@@ -814,7 +894,7 @@ fn first_of(side: Side) -> PageId {
 
 /// The page of `side` the person came from, else its first.
 fn last_of(side: Side) -> PageId {
-    TRAIL.with(|t| t.borrow().iter().copied().find(|p| p.side() == Some(side))).unwrap_or_else(|| first_of(side))
+    TRAIL.with(|t| t.borrow().iter().map(|(p, _)| *p).find(|p| p.side() == Some(side) && !p.is_store())).unwrap_or_else(|| first_of(side))
 }
 
 /// The two pages with hotkeys to record, on one recorder.
@@ -836,7 +916,7 @@ fn listed(id: PageId) -> bool {
         PageId::Launcher | PageId::Account => true,
         PageId::Screenshot => screenshot::installed(),
         PageId::Guide => GUIDE.with(|g| g.get().is_some()),
-        PageId::PluginStore | PageId::PluginsInstalled => plugins::installed(),
+        PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => plugins::installed(),
         PageId::General => GENERAL.with(|g| g.get().is_some()),
         PageId::Appearance => APPEARANCE.with(|a| a.get().is_some()),
         PageId::Hotkeys => HOTKEYS.with(|h| h.get().is_some()),
@@ -1056,8 +1136,12 @@ fn gone_back() {
     if stays.is_none() {
         hide_now();
     }
+    let opens = OPENS.with(|o| o.borrow_mut().take());
     if let Some(hooks) = HOOKS.with(|h| h.get()) {
         (hooks.back)();
+    }
+    if let Some(id) = opens {
+        plugins::act(plugins::PluginsAct::Open(id));
     }
     if let Some(hwnd) = stays {
         hide_now();
@@ -1223,7 +1307,9 @@ pub fn open(entry: Entry, page: Option<PageId>, look: Look, hooks: Hooks, opened
 fn begin(now: Current, id: PageId) {
     CLOSE_WAITS.with(|c| c.set(false));
     BACK.with(|b| b.set(false));
+    OPENS.with(|o| *o.borrow_mut() = None);
     TRAIL.with(|t| t.borrow_mut().clear());
+    boxed();
     SEARCHED.with(|s| s.borrow_mut().clear());
     REFUSED.with(|r| r.borrow_mut().clear());
     pending(|p| *p = Pending::default());
@@ -1235,16 +1321,16 @@ fn begin(now: Current, id: PageId) {
             _ => None,
         })
     });
-    if !enter_page(id, now.clone()) {
-        let _ = enter_page(PageId::Launcher, now);
+    if !enter_page(id, now.clone(), None) {
+        let _ = enter_page(PageId::Launcher, now, None);
     }
     // The showing itself draws: this page, not what was last drawn.
     SCENE.with(|s| *s.borrow_mut() = None);
 }
 
 /// Page `id` becomes the page shown, with the values as they stand: each page is read again on entering it
-/// (REQ-410). False, with the page shown before left as it is, when the app has nothing to show for `id` now.
-fn enter_page(id: PageId, now: Current) -> bool {
+/// (REQ-410). `visit` is the one it comes back to, from the page of a plug-in on it. False, with the page shown before left as it is, when the app has nothing to show for `id` now.
+fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
     let general = general_now();
     let appearance = appearance_now();
     let hotkeys = hotkeys_now();
@@ -1258,7 +1344,7 @@ fn enter_page(id: PageId, now: Current) -> bool {
         PageId::Launcher | PageId::Account => true,
         PageId::Screenshot => screenshot::installed(),
         PageId::Guide => hotkeys.is_some(),
-        PageId::PluginStore | PageId::PluginsInstalled => plugins::create(id),
+        PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => plugins::create(id, visit.is_some()),
         PageId::Clipboard | PageId::Actions | PageId::ActionSettings | PageId::Data | PageId::About => more::create(id),
     };
     if !ready {
@@ -1273,8 +1359,17 @@ fn enter_page(id: PageId, now: Current) -> bool {
         plugins::leave();
     }
     commands::dispose();
-    PAGE.with(|p| p.set(id));
-    VISIT.with(|v| v.set(v.get().wrapping_add(1)));
+    // The store and the pages with the column each have a box of their own.
+    if PAGE.with(|p| p.replace(id)).is_store() != id.is_store() {
+        SEARCHED.with(|s| s.borrow_mut().clear());
+    }
+    boxed();
+    VISIT.with(|v| {
+        v.set(visit.unwrap_or_else(|| VISITS.with(|n| {
+            n.set(n.get().wrapping_add(1));
+            n.get()
+        })))
+    });
     FOCUS.with(|f| f.set(None));
     SHOWN.with(|s| *s.borrow_mut() = Some(now.clone()));
     SHOWN_GENERAL.with(|s| *s.borrow_mut() = general);
@@ -1302,6 +1397,7 @@ fn enter_page(id: PageId, now: Current) -> bool {
         | PageId::Data
         | PageId::About
         | PageId::PluginStore
+        | PageId::PluginPage
         | PageId::PluginsInstalled => {}
         PageId::Account => account::enter(),
     }
@@ -1360,12 +1456,13 @@ fn switch_to(id: PageId) {
     }
     let (Some(now), false, true) = (current(), refusal_shown(), pending(|p| p.is_empty())) else { return };
     cancel_recording("page switch");
-    let from = PAGE.with(|p| p.get());
-    if enter_page(id, now) {
+    let from = (PAGE.with(|p| p.get()), VISIT.with(|v| v.get()));
+    let came = TRAIL.with(|t| t.borrow().last().copied()).filter(|(up, _)| *up == id && from.0 == PageId::PluginPage);
+    if enter_page(id, now, came.map(|(_, visit)| visit)) {
         TRAIL.with(|t| {
             let mut trail = t.borrow_mut();
-            trail.retain(|p| p.depth() < id.depth());
-            if from.depth() < id.depth() {
+            trail.retain(|(p, _)| p.depth() < id.depth());
+            if from.0.depth() < id.depth() {
                 trail.push(from);
             }
         });
@@ -1524,6 +1621,9 @@ pub fn plugins_changed() {
     let Some(page) = shown_page() else { return };
     if plugins::is_plugins(page) {
         plugins::refresh();
+        dirty();
+    } else if page == PageId::Screenshot {
+        screenshot::pull();
         dirty();
     } else if page == PageId::General {
         general::refresh();
@@ -2517,25 +2617,32 @@ pub fn test_lines() -> String {
     let pages = pages_shown().iter().map(|p| p.title()).collect::<Vec<_>>().join(",");
     let mut out = format!("settings_open\t1\nsettings_pages\t{pages}\nsettings_page\t{}\nsettings_recording\t{}\nsettings_moving\t{}\n", page.title(), u8::from(recording()), u8::from(WAY.with(|w| w.get()).is_some()));
     let (mut texts, mut headings) = (0, 0);
-    // A catalogue says what is on its rows; the one that is open is headed by its name.
+    // What the store and the installed plug-ins are shown with, as the texts they hold.
     let mut items = Vec::new();
-    for item in build_scene().items {
-        let Item::Catalog { id, rows, open, empty } = item else {
-            items.push(item);
-            continue;
-        };
-        out.push_str(&format!("settings_list_{id}\t{}\t{}\n", open.map_or(-1, |r| r as i64), rows.len()));
-        if rows.is_empty() {
-            items.extend(empty);
-        }
-        for (r, row) in rows.into_iter().enumerate() {
-            if open == Some(r) {
-                items.extend([Item::Heading(row.name), kit::note(&row.detail)]);
-            } else if let kit::End::Mark(mark) = &row.end {
-                items.push(kit::note(mark));
+    let scene = build_scene();
+    if let Some(aside) = scene.aside {
+        let rows = aside.groups.iter().map(|(_, mates)| mates.len()).sum::<usize>();
+        out.push_str(&format!("settings_list_{}\t{}\t{rows}\n", aside.id, aside.selected.map_or(-1, |r| r as i64)));
+        items.extend(aside.field.into_iter().chain(aside.under));
+    }
+    for item in scene.items.into_iter().chain(scene.foot) {
+        match item {
+            Item::Shelf { id, rows, empty } => {
+                out.push_str(&format!("settings_list_{id}\t-1\t{}\n", rows.len()));
+                if rows.is_empty() {
+                    items.extend(empty);
+                }
+                items.extend(rows.iter().map(|row| kit::text(&row.line)));
             }
-            items.extend(row.under);
+            Item::Hero(hero) => items.extend([Item::Heading(hero.name), kit::text(&hero.line), kit::note(&hero.note)]),
+            Item::Strip(strip) => items.push(kit::note(&strip.text)),
+            Item::About { blocks, .. } => items.extend(blocks.iter().flat_map(|b| b.lines.iter().map(|l| kit::text(l)))),
+            item => items.push(item),
         }
+    }
+    if let Some(ft_ui::centre::Sheet::Ask { title, note, texts, .. }) = scene.sheet {
+        items.extend([Item::Heading(title), kit::note(&note)]);
+        items.extend(texts);
     }
     for item in &items {
         match item {
@@ -2806,19 +2913,87 @@ mod tests {
             assert_eq!(column(&scene), (vec![("功能".to_string(), vec!["输入窗".to_string()])], vec!["输入窗".to_string()]));
             assert_eq!((scene.title.as_str(), scene.chip.as_str(), scene.search.as_str()), ("输入窗", "设置", "搜索设置"));
             assert_eq!((scene.home.as_deref(), scene.in_settings), (Some("管理中心"), true));
-            assert_eq!(pages_shown(), [PageId::PluginStore, PageId::PluginsInstalled, PageId::Launcher]);
+            assert_eq!(pages_shown(), [PageId::PluginsInstalled, PageId::PluginStore, PageId::Launcher]);
             let before = scene.page;
-            go(PageId::PluginStore);
+            go(PageId::PluginsInstalled);
             let scene = build_scene();
-            assert_eq!(shown_page(), Some(PageId::PluginStore));
-            assert_eq!(column(&scene), (vec![("插件".to_string(), vec!["商店".to_string(), "已安装".to_string()])], vec!["商店".to_string()]));
+            assert_eq!(shown_page(), Some(PageId::PluginsInstalled));
+            assert_eq!(column(&scene), (vec![("插件".to_string(), vec!["已安装".to_string(), "商店".to_string()])], vec!["已安装".to_string()]));
             assert_eq!((scene.chip.as_str(), scene.home.as_deref(), scene.in_settings), ("管理中心", None, false));
-            let off = kit::warn(ft_plugin_store::text::STORE_OFF);
-            assert!(scene.items.iter().any(|i| matches!(i, Item::Catalog { rows, empty, .. } if rows.is_empty() && empty.contains(&off))), "{:?}", scene.items);
             assert_ne!(scene.page, before, "a new visit begins");
             // A page that is not listed here keeps the page shown.
             go(PageId::Commands);
+            assert_eq!(shown_page(), Some(PageId::PluginsInstalled));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The store has the window to itself, with a box of its own; a plug-in's page leads back to it as it was left.
+    #[test]
+    fn the_store_has_the_window_to_itself_and_is_come_back_to() {
+        std::thread::spawn(|| {
+            let entries = vec![plugins::tests::entry("echo", "0.2.0"), plugins::tests::entry("unit", "1.0.0")];
+            thread_local!(static ENTRIES: RefCell<Vec<ft_plugin_store::index::Entry>> = const { RefCell::new(Vec::new()) });
+            ENTRIES.with(|e| *e.borrow_mut() = entries);
+            shown_on(PageId::Launcher);
+            let current = || Some(plugins::PluginsNow { store_allowed: false, index: plugins::IndexNow::Ready { entries: ENTRIES.with(|e| e.borrow().clone()), age_secs: 1, refresh_failed: None }, ..plugins::tests::now() });
+            install_plugins(plugins::PluginsHooks { current, act: |_| unreachable!(), leave: || {} });
+            begin(test_current().expect("values"), PageId::PluginsInstalled);
+            told(Event::Search("商店".into()));
+            told(Event::Enter(SEARCH));
+            let store = build_scene();
+            assert_eq!((store.chip.as_str(), store.back, store.wide, store.search.as_str(), store.typed.0.as_str()), ("插件商店", false, true, "搜索插件商店", ""));
+            told(Event::Search("unit".into()));
+            told(Event::Step(1));
             assert_eq!(shown_page(), Some(PageId::PluginStore));
+            told(Event::Select(plugins::ids::STORE_LIST, 0));
+            let page = build_scene();
+            assert_eq!((shown_page(), page.chip.as_str(), page.back, page.wide, page.search.as_str()), (Some(PageId::PluginPage), "插件商店", true, true, ""));
+            assert_ne!(page.page, store.page);
+            told(Event::Leave);
+            let back = build_scene();
+            assert_eq!((back.page, back.typed.0.as_str()), (store.page, "unit"));
+            assert_ne!(back.typed.1, page.typed.1, "the box is filled again");
+            told(Event::Leave);
+            let scene = build_scene();
+            assert_eq!((shown_page(), scene.typed.0.as_str(), scene.wide), (Some(PageId::PluginsInstalled), "", false));
+            assert_ne!(scene.page, store.page, "from the store it is a new visit");
+            // From 已安装 the page of a plug-in leads back there.
+            leads_to(plugins::Way::Page("echo".into()));
+            assert_eq!(build_scene().chip, "管理中心");
+            told(Event::Leave);
+            assert_eq!((shown_page(), build_scene().page), (Some(PageId::PluginsInstalled), scene.page));
+            leads_to(plugins::Way::Store("echo".into()));
+            assert_eq!((shown_page(), build_scene().typed.0.as_str()), (Some(PageId::PluginStore), "echo"));
+            leads_to(plugins::Way::Manage("echo".into()));
+            assert_eq!((shown_page(), TRAIL.with(|t| t.borrow().len())), (Some(PageId::PluginsInstalled), 0));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// 打开 gives the window's place to the input window, whatever this one was opened from, and the plug-in comes up in it.
+    #[test]
+    fn a_plug_in_opens_in_the_input_window() {
+        std::thread::spawn(|| {
+            thread_local!(static ACTS: RefCell<Vec<(plugins::PluginsAct, u32)>> = const { RefCell::new(Vec::new()) });
+            shown_on(PageId::PluginsInstalled);
+            install_plugins(plugins::PluginsHooks {
+                current: || Some(plugins::tests::now()),
+                act: |a| {
+                    ACTS.with(|x| x.borrow_mut().push((a, BACKS.with(|b| b.get()))));
+                    plugins::tests::now()
+                },
+                leave: || {},
+            });
+            FROM_INPUT.with(|f| f.set(false));
+            leads_to(plugins::Way::Open("echo".into()));
+            assert_eq!(shown_page(), None);
+            assert_eq!(ACTS.with(|x| x.borrow().clone()), [(plugins::PluginsAct::Open("echo".into()), 1)], "once the input window is there");
+            shown_on(PageId::PluginsInstalled);
+            told(Event::Leave);
+            assert_eq!(ACTS.with(|x| x.borrow().len()), 1);
         })
         .join()
         .unwrap();
@@ -2830,14 +3005,14 @@ mod tests {
     #[test]
     fn the_search_narrows_the_column() {
         std::thread::spawn(|| {
-            shown_on(PageId::PluginStore);
+            shown_on(PageId::PluginsInstalled);
             told(Event::Enter(SEARCH));
-            assert_eq!(shown_page(), Some(PageId::PluginStore), "Enter in an empty box goes nowhere");
+            assert_eq!(shown_page(), Some(PageId::PluginsInstalled), "Enter in an empty box goes nowhere");
             told(Event::Search("最近区".into()));
             let scene = build_scene();
             assert_eq!(column(&scene), (vec![("在设置中".to_string(), vec!["输入窗".to_string()])], vec![]));
             assert!(scene.nav[0].pages[0].note.contains("最近区"), "{:?}", scene.nav);
-            assert_eq!(scene.title, "商店", "the page shown stays");
+            assert_eq!((shown_page(), scene.typed.0.as_str()), (Some(PageId::PluginsInstalled), "最近区"), "the page shown stays");
             told(Event::Enter(SEARCH));
             assert_eq!(shown_page(), Some(PageId::Launcher));
             told(Event::Search("没有这样的设置".into()));
@@ -2847,12 +3022,9 @@ mod tests {
             told(Event::Search(String::new()));
             told(Event::Step(1));
             assert_eq!(shown_page(), Some(PageId::Launcher), "the arrows stay on the side shown");
-            go(PageId::PluginStore);
-            told(Event::Step(1));
-            told(Event::Step(1));
-            assert_eq!(shown_page(), Some(PageId::PluginsInstalled), "the last page is the end");
+            go(PageId::PluginsInstalled);
             told(Event::Step(-1));
-            assert_eq!(shown_page(), Some(PageId::PluginStore));
+            assert_eq!(shown_page(), Some(PageId::PluginsInstalled), "the first page is the end");
         })
         .join()
         .unwrap();
@@ -2890,17 +3062,10 @@ mod tests {
             FROM_INPUT.with(|f| f.set(false));
             told(Event::Leave);
             assert_eq!((shown_page(), backs()), (None, 1));
-            // Esc on 商店 empties its search first; with nothing left to take back there it is the window's.
+            // The store opened on its own leads out of the window.
             shown_on(PageId::PluginStore);
-            told(Event::Typed(plugins::ids::SEARCH, "x".to_string()));
-            told(Event::Escape(plugins::ids::SEARCH));
-            assert_eq!((shown_page(), backs()), (Some(PageId::PluginStore), 1));
-            told(Event::Escape(plugins::ids::SEARCH));
+            told(Event::Leave);
             assert_eq!((shown_page(), backs()), (None, 2));
-            // 前往管理 leads to 已安装.
-            shown_on(PageId::PluginStore);
-            manage_plugin("echo");
-            assert_eq!(shown_page(), Some(PageId::PluginsInstalled));
         })
         .join()
         .unwrap();
@@ -2944,9 +3109,9 @@ mod tests {
             let r = placed(&l, size);
             (r.left, r.top, r.right - r.left, r.bottom - r.top)
         };
-        assert_eq!(at(look(96, Some((960, 208))), (920.0, 660.0)), (500, 208, 920, 660));
-        assert_eq!(at(look(96, None), (920.0, 660.0)), (500, 208, 920, 660), "where the input window would be");
-        assert_eq!(at(look(96, Some((100, 900))), (920.0, 660.0)), (0, 380, 920, 660), "moved in from the edges");
+        assert_eq!(at(look(96, Some((960, 208))), (980.0, 640.0)), (470, 208, 980, 640));
+        assert_eq!(at(look(96, None), (980.0, 640.0)), (470, 208, 980, 640), "where the input window would be");
+        assert_eq!(at(look(96, Some((100, 900))), (980.0, 640.0)), (0, 400, 980, 640), "moved in from the edges");
         assert_eq!(at(look(192, Some((960, 208))), (1000.0, 660.0)), (0, 0, 1920, 1040), "no larger than the work area");
     }
 

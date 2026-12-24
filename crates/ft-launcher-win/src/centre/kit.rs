@@ -1,7 +1,7 @@
 //! What the pages share: how a page says what it shows (the window's [`Item`]s), and a text field's text as the
 //! page holds it.
 
-pub use ft_ui::centre::{Button, End, Event, Id, Item, Offer, Opt, Row, Tone};
+pub use ft_ui::centre::{Button, Event, Id, Item, Opt, Row, Tone};
 
 /// A text field of a page. The window puts `shown` in the field when the field is made and each time `epoch` moves;
 /// what the person types in between is theirs and comes here as `typed`.

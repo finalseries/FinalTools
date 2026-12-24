@@ -1,53 +1,65 @@
-//! The 插件 function's two pages: 商店 (search, and a row for each plug-in that opens in place) and 已安装 (enable
-//! or disable, update, remove, the trigger keywords). As every page, these hold no value of their own: what they
-//! show comes from the app through [`PluginsHooks`] ([`PluginsNow`]), and what the person does goes back as a
-//! [`PluginsAct`], answered with the values as they stand after it. A network step the app starts (the index, a
-//! package) reports later through [`super::plugins_changed`], and the page reads the values again.
+//! The 插件 function's three pages. 插件商店 has the window to itself: the box at the top searches it, and each plug-in
+//! is one row with one button. A row opens the plug-in's own page: its screenshots, what it does, what is new, and the
+//! facts about it. 已安装 is in 管理中心: a column of the installed ones, and beside it the one chosen (enable or
+//! disable, update, remove, the trigger keywords). As every page, these hold no value of their own: what they show comes
+//! from the app through [`PluginsHooks`] ([`PluginsNow`]), and what the person does goes back as a [`PluginsAct`],
+//! answered with the values as they stand after it. A network step the app starts (the index, a package, a picture)
+//! reports later through [`super::plugins_changed`], and the page reads the values again.
 //!
-//! The page's own state is what the person has in hand here: the search text, the row of 商店 that is open, the
-//! selected row of 已安装, the keywords typed and not saved, a removal waiting for its confirm (an inline row whose 取消
-//! gets the keyboard, SAFE-404), and an update waiting for its confirm. Before every install and update stand the source
-//! and what a plug-in can do ([`text::TRUST`]), and whether it runs all the time. On 商店 they are on the open row, and
-//! 安装 at the end of a closed one opens it: nothing is fetched before the button under them is pressed. On 已安装 they
-//! stand over 更新, and an update that starts to run all the time asks again.
+//! The pages' own state is what the person has in hand here: the store's search and filter, which stay while its plug-ins'
+//! pages are looked at; the plug-in whose page it is; the installed one chosen, the keywords typed and not saved; a
+//! removal waiting for its confirm (an inline row whose 取消 gets the keyboard, SAFE-404); and an install or update
+//! waiting for its. That one lies over the window ([`Ask`]), the same from either page of the store: what a plug-in can
+//! do ([`text::TRUST`]) and whether it runs all the time stand on it, and nothing is fetched before its button is
+//! pressed. On 已安装 what a plug-in can do stands beside 更新, which asks again only when the update starts to run all
+//! the time.
 //!
-//! What a step is doing, and what it came to, 商店 says on the row of the plug-in it is for; while that row is not among
-//! those shown, over the rows. What is wrong whatever the plug-in ([`PluginsNow::alerts`]) stands at the top.
+//! What a step is doing, and what it came to, the store says on the row of the plug-in it is for; while that row is not
+//! among those shown, over the rows. What is wrong whatever the plug-in ([`PluginsNow::alerts`]) stands at the top.
 //!
 //! A plug-in whose folder is there and does not load stands apart ([`BrokenNow`]): it has no version (so the store
-//! never offers it an update), nothing to enable and no keywords; its row says why it does not load, and it offers
+//! never offers it an update), nothing to enable and no keywords; it says why it does not load, and it offers
 //! 重新安装 (the index's version, shown as for a first install) when the index lists one this build
 //! runs, and 移除 always. One made for an earlier FinalTools is not broken: it says 需要更新插件 and offers 更新. One
 //! whose folder was put there by hand is not started until 允许运行 was pressed. Every button that is enabled acts: one
 //! that cannot act is not enabled.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 
+use ft_common::matcher::Matcher;
+use ft_common::name::IndexedName;
+use ft_common::text::Query;
 use ft_plugin_core::version::Version;
 use ft_plugin_store::catalog::{self, Standing};
 use ft_plugin_store::index::Entry;
 use ft_plugin_store::record::{check_keywords, join_keywords, parse_keywords};
 use ft_plugin_store::text;
+use ft_ui::centre::{Act, Aside, Block, Fact, Hero, Mate, Sheet, Shot, Strip, Ware, SEARCH, SHEET};
+use ft_ui::picture::Picture;
 
-use super::kit::{self, End, Event, FieldText, Id, Item, Offer, Row};
+use super::kit::{self, Button, Event, FieldText, Id, Item, Tone};
 use super::page::PageId;
 
-/// The switch of the built-in screenshot helper.
-pub const SHOT_SWITCH: &str = "截图与贴图（内置）";
+/// The switch of the built-in screenshot helper, on 截图与贴图.
+pub const SHOT_SWITCH: &str = "启用截图与贴图";
 
 /// The controls' ids.
 pub mod ids {
     use super::Id;
-    pub const SEARCH: Id = 1601;
+    pub const FILTER: Id = 1601;
     pub const STORE_LIST: Id = 1602;
     pub const REFRESH: Id = 1603;
-    /// 确认安装, 确认更新 or 确认重新安装, on the open row.
+    /// 安装, 更新 or 重新安装, on what asks first.
     pub const INSTALL: Id = 1604;
-    /// 取消 or 收起, on the open row.
+    /// 取消 there.
     pub const CLOSE: Id = 1605;
     pub const MANAGE: Id = 1606;
     pub const CLEAR_SEARCH: Id = 1607;
     pub const RETRY: Id = 1608;
+    /// On a plug-in's page: 安装, 更新 or 重新安装, which asks first.
+    pub const GET: Id = 1609;
+    pub const SHOTS: Id = 1610;
     pub const INSTALLED_LIST: Id = 1611;
     pub const CHECK_UPDATES: Id = 1612;
     pub const ENABLE: Id = 1613;
@@ -58,14 +70,20 @@ pub mod ids {
     pub const KEYWORDS: Id = 1618;
     pub const SAVE_KEYWORDS: Id = 1619;
     pub const DEFAULT_KEYWORDS: Id = 1620;
-    pub const CONFIRM_UPDATE: Id = 1621;
-    pub const CANCEL_UPDATE: Id = 1622;
     pub const REINSTALL: Id = 1623;
     pub const SHOT: Id = 1624;
     pub const RESUME_SHOT: Id = 1625;
     pub const ALLOW: Id = 1626;
     pub const STAYS: Id = 1627;
     pub const END: Id = 1628;
+    /// 打开: the plug-in comes up in the input window.
+    pub const OPEN: Id = 1629;
+    pub const SOURCE: Id = 1630;
+    pub const FIND: Id = 1631;
+    /// To the store from 已安装: to all of it, to the plug-in chosen, and with what was looked for and is not here.
+    pub const TO_STORE: Id = 1632;
+    pub const VIEW: Id = 1633;
+    pub const FIND_IN_STORE: Id = 1634;
 }
 
 /// The index as the app holds it.
@@ -93,8 +111,10 @@ pub struct InstalledNow {
     /// The person chose keywords of their own.
     pub custom_keywords: bool,
     /// Whether it is on; `None` when the list of plug-ins turned off could not be read (状态未知: shown neither on nor
-    /// off, and 启用/停用 not offered).
+    /// off, and 启用 not offered).
     pub enabled: Option<bool>,
+    /// It has something to open.
+    pub panel: bool,
     /// It is made to run all the time.
     pub background: bool,
     /// And does, as far as the person is concerned.
@@ -110,6 +130,13 @@ pub struct InstalledNow {
     pub may_run: bool,
     /// The index's entry for a newer version: what an update would install.
     pub update: Option<Entry>,
+}
+
+impl InstalledNow {
+    /// Whether its keyword brings it up.
+    fn opens(&self) -> bool {
+        self.panel && self.may_run && self.enabled == Some(true)
+    }
 }
 
 /// A folder under `plugins/` named like an id that does not load, as the 已安装 page shows it, apart from the
@@ -135,7 +162,7 @@ pub struct LastStep {
     pub text: String,
 }
 
-/// What the two pages show.
+/// What the pages show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginsNow {
     pub shot: ft_shot_core::watch::Status,
@@ -156,12 +183,21 @@ pub struct PluginsNow {
     pub alerts: Vec<String>,
     /// What the last step came to.
     pub outcome: Option<LastStep>,
+    /// The installed plug-ins' own icons, by id.
+    pub icons: HashMap<String, Picture>,
+    /// The store's pictures that are there, by their SHA-256 as the index writes it.
+    pub pictures: HashMap<String, Picture>,
 }
 
 impl PluginsNow {
     /// The alerts and what the last step came to, on one line.
     pub fn line(&self) -> String {
         self.alerts.iter().chain(self.outcome.as_ref().map(|o| &o.text)).map(String::as_str).collect::<Vec<_>>().join(" ")
+    }
+
+    /// How many of the installed plug-ins an update waits for.
+    pub fn updates(&self) -> usize {
+        self.installed.iter().filter(|p| p.update.is_some()).count() + self.broken.iter().filter(|b| waits(b)).count()
     }
 }
 
@@ -171,11 +207,17 @@ pub enum PluginsAct {
     Shot(bool),
     /// Fetch the index (the store page opened, 刷新, 检查插件更新).
     Refresh,
+    /// A page of the store shows: the icons the index names are fetched, and the screenshots of this plug-in first.
+    Look(Option<String>),
     /// Install or update the plug-in the index lists under this id, at the version the page showed.
     Install { id: String, version: Version },
     /// Install the plug-in with this id as the store lists it, the index fetched first if there is none (快速设置).
     Want(String),
     Remove(String),
+    /// Bring the plug-in up in the input window, which is there.
+    Open(String),
+    /// Its source, in the browser.
+    Source(String),
     Enable(String, bool),
     /// Whether the plug-in, made to run all the time, does.
     Background(String, bool),
@@ -196,20 +238,41 @@ pub struct PluginsHooks {
     pub leave: fn(),
 }
 
+/// Another page, or another window, that something on these leads to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// The store, looking for this.
+    Store(String),
+    /// The page of this plug-in.
+    Page(String),
+    /// 已安装, with this plug-in chosen.
+    Manage(String),
+    /// The input window, with this plug-in up.
+    Open(String),
+}
+
 struct Live {
     page: PageId,
     now: PluginsNow,
-    query: FieldText,
-    /// The row of 商店 that is open, and the version it showed as it opened: the one its button installs.
-    open: Option<(String, Version)>,
-    /// What the last step came to was seen: 商店 says no more of it.
+    /// The last list there was: what the pages show while another is fetched.
+    entries: Vec<Entry>,
+    /// The store's box, and whether it lists only what is not installed.
+    query: String,
+    only_new: bool,
+    /// The plug-in whose page [`PageId::PluginPage`] is.
+    of: Option<String>,
+    /// The install or update that waits for its confirm: the id, and the version the confirm shows, which is the one it
+    /// installs.
+    ask: Option<(String, Version)>,
+    /// The screenshot made large.
+    large: Option<usize>,
+    /// What the last step came to was seen: the store says no more of it.
     seen: bool,
-    installed_selected: Option<String>,
+    find: FieldText,
+    chosen: Option<String>,
     keywords: FieldText,
     /// The id whose removal waits for its confirm.
     confirm_remove: Option<String>,
-    /// The id and version whose update starts to run all the time and waits for its confirm.
-    confirm_update: Option<(String, Version)>,
     /// Why the keywords were not saved.
     keywords_line: String,
 }
@@ -232,42 +295,57 @@ fn hooks() -> Option<PluginsHooks> {
 }
 
 pub fn is_plugins(id: PageId) -> bool {
-    matches!(id, PageId::PluginStore | PageId::PluginsInstalled)
+    matches!(id, PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled)
 }
 
 fn with_live<R>(f: impl FnOnce(&mut Live) -> R) -> Option<R> {
     LIVE.with(|l| l.borrow_mut().as_mut().map(f))
 }
 
-/// Page `id` is entered. The store page fetches the index when it was never fetched and the app may connect:
-/// opening the page is one of the three moments the store goes online.
-pub fn create(id: PageId) -> bool {
+/// Page `id` is entered; `back` from the page of one of its plug-ins, and then as it was left. The store page fetches
+/// the index when it was never fetched and the app may connect: opening the page is one of the three moments the store
+/// goes online.
+pub fn create(id: PageId, back: bool) -> bool {
     let Some(h) = hooks() else { return false };
     let Some(now) = (h.current)() else { return false };
-    let mut live = Live {
-        page: id,
-        // A step that came to nothing is said when the page is next opened; one that did what was asked shows on the row.
-        seen: now.outcome.as_ref().is_some_and(|o| o.ok),
-        now,
-        query: FieldText::new(),
-        open: None,
-        installed_selected: None,
-        keywords: FieldText::new(),
-        confirm_remove: None,
-        confirm_update: None,
-        keywords_line: String::new(),
+    let was = LIVE.with(|l| l.borrow_mut().take());
+    let of = was.as_ref().and_then(|l| l.of.clone());
+    if id == PageId::PluginPage && of.is_none() {
+        LIVE.with(|l| *l.borrow_mut() = was);
+        return false;
+    }
+    let kept = was.filter(|_| back || id == PageId::PluginPage);
+    let mut live = match kept {
+        Some(l) => Live { page: id, ask: None, large: None, confirm_remove: None, ..l },
+        None => Live {
+            page: id,
+            // A step that came to nothing is said when the page is next opened; one that did what was asked shows on the
+            // row.
+            seen: now.outcome.as_ref().is_some_and(|o| o.ok),
+            now: now.clone(),
+            entries: Vec::new(),
+            query: String::new(),
+            only_new: false,
+            of,
+            ask: None,
+            large: None,
+            find: FieldText::new(),
+            chosen: None,
+            keywords: FieldText::new(),
+            confirm_remove: None,
+            keywords_line: String::new(),
+        },
     };
-    live.query.show("");
-    live.keywords.show("");
+    take(&mut live, now);
     LIVE.with(|l| *l.borrow_mut() = Some(live));
-    if id == PageId::PluginStore && should_fetch_on_open() {
-        act(PluginsAct::Refresh);
+    settle();
+    if id != PageId::PluginsInstalled && with_live(|l| may_connect(&l.now)).unwrap_or(false) {
+        act(PluginsAct::Look(with_live(|l| l.of.clone().filter(|_| id == PageId::PluginPage)).flatten()));
+        if with_live(|l| l.now.index == IndexNow::NotFetched && l.now.busy.is_none()).unwrap_or(false) {
+            act(PluginsAct::Refresh);
+        }
     }
     true
-}
-
-fn should_fetch_on_open() -> bool {
-    with_live(|l| l.now.store_allowed && l.now.offline.is_none() && l.now.index == IndexNow::NotFetched && l.now.busy.is_none()).unwrap_or(false)
 }
 
 /// The app's values changed (a step came back): the page shows them again; what the person has in hand stays.
@@ -275,13 +353,18 @@ pub fn refresh() {
     let Some(h) = hooks() else { return };
     let Some(now) = (h.current)() else { return };
     with_live(|l| take(l, now));
-    settle_selection();
+    settle();
 }
 
 /// The app's values as they stand now. A step begun, or one that came to something else, is news.
 fn take(l: &mut Live, now: PluginsNow) {
     if now.busy_plugin.is_some() || now.outcome != l.now.outcome {
         l.seen = false;
+    }
+    match &now.index {
+        IndexNow::Ready { entries, .. } => l.entries.clone_from(entries),
+        IndexNow::Fetching => {}
+        IndexNow::NotFetched | IndexNow::Failed(_) => l.entries.clear(),
     }
     l.now = now;
 }
@@ -308,7 +391,7 @@ pub fn leave() {
     forget();
 }
 
-/// The values as they stand, for 快速设置.
+/// The values as they stand, for the pages of other functions.
 pub(super) fn current() -> Option<PluginsNow> {
     (hooks()?.current)()
 }
@@ -318,120 +401,118 @@ pub(super) fn act(a: PluginsAct) {
     let Some(h) = hooks() else { return };
     let now = (h.act)(a);
     with_live(|l| take(l, now));
-    settle_selection();
+    settle();
 }
 
-/// A row of 商店 closes when the list no longer has the plug-in at the version the row showed (a list being fetched is
-/// waited for). A row that is gone (removed) is no longer selected, and a confirm does not outlive its row, a step begun or the
-/// update it was for. The keywords field follows the plug-in's keywords (an update changes the defaults) unless the
-/// person typed in it.
-fn settle_selection() {
+/// A confirm does not outlive what it was for: the version it showed listed, a row, no step under way. The installed
+/// plug-in chosen that is gone (removed) leaves the first in its place. The keywords field follows the plug-in's
+/// keywords (an update changes the defaults) unless the person typed in it.
+fn settle() {
     with_live(|l| {
-        if let (Some((id, version)), IndexNow::Ready { entries, .. }) = (&l.open, &l.now.index) {
-            if !entries.iter().any(|e| &e.id == id && &e.version == version) {
-                l.open = None;
-            }
+        let stands = |(id, version): &(String, Version)| l.now.busy.is_none() && l.entries.iter().any(|e| &e.id == id && &e.version == version && verb_of(l, e).is_some());
+        if l.ask.as_ref().is_some_and(|a| !stands(a)) {
+            l.ask = None;
         }
-        if let Some(id) = &l.installed_selected {
-            if installed_ids(&l.now).contains(&id.as_str()) {
-                let shown = shown_keywords(l);
-                l.keywords.show_unless_typed(&shown);
-            } else {
-                l.installed_selected = None;
-                l.confirm_remove = None;
-                l.keywords.show("");
-            }
+        let shots = shown_entry(l).and_then(|e| e.page.as_ref()).map_or(0, |p| p.shots.len());
+        l.large = l.large.filter(|at| *at < shots);
+        let here = |id: &str| l.now.installed.iter().any(|p| p.id == id) || l.now.broken.iter().any(|b| b.id == id);
+        if l.chosen.as_deref().is_some_and(here) {
+            let shown = shown_keywords(l);
+            l.keywords.show_unless_typed(&shown);
+        } else {
+            let first = mates(l).into_iter().next();
+            choose(l, first);
         }
         if l.confirm_remove.is_some() && l.now.busy.is_some() {
             l.confirm_remove = None;
         }
-        if l.confirm_update.is_some() && (l.now.busy.is_some() || pending_update(l).is_none()) {
-            l.confirm_update = None;
+    });
+}
+
+fn choose(l: &mut Live, id: Option<String>) {
+    if l.chosen == id {
+        return;
+    }
+    l.chosen = id;
+    l.confirm_remove = None;
+    l.keywords_line.clear();
+    let shown = shown_keywords(l);
+    l.keywords.show(&shown);
+}
+
+/// What the store's box holds.
+pub fn query() -> String {
+    with_live(|l| l.query.clone()).unwrap_or_default()
+}
+
+/// The store looks for `text`.
+pub fn search(text: &str) {
+    with_live(|l| {
+        l.query = text.to_string();
+        l.only_new = false;
+    });
+}
+
+/// The page of plug-in `id` is the one to show next.
+pub fn turn_to(id: &str) {
+    with_live(|l| l.of = Some(id.to_string()));
+}
+
+/// 已安装 shows plug-in `id`, if it is there.
+pub fn choose_installed(id: &str) {
+    with_live(|l| {
+        if l.now.installed.iter().any(|p| p.id == id) || l.now.broken.iter().any(|b| b.id == id) {
+            choose(l, Some(id.to_string()));
         }
     });
 }
 
-/// The update the open confirm is for, if it still stands: the plug-in installed and the index offering it at the
-/// version the confirm showed.
-fn pending_update(l: &Live) -> Option<(String, Version)> {
-    let (id, version) = l.confirm_update.as_ref()?;
-    update_entry(&l.now, id).or_else(|| outdated(&l.now, id).and_then(|b| reinstall_entry(&l.now, &b.id))).filter(|e| &e.version == version).map(|e| (e.id.clone(), e.version))
+/// Whether the app connects at all.
+fn may_connect(now: &PluginsNow) -> bool {
+    now.store_allowed && now.offline.is_none()
 }
 
-/// The folder `id`, if it does not load only for being made for an earlier host.
-fn outdated<'a>(now: &'a PluginsNow, id: &str) -> Option<&'a BrokenNow> {
-    now.broken.iter().find(|b| b.id == id && b.outdated)
+/// Whether a network step may start now: the switch on, a build that connects, no step under way.
+fn can_connect(now: &PluginsNow) -> bool {
+    may_connect(now) && now.busy.is_none()
 }
 
-/// The index entry that would update the installed plug-in `id`.
-fn update_entry<'a>(now: &'a PluginsNow, id: &str) -> Option<&'a Entry> {
-    now.installed.iter().find(|p| p.id == id).and_then(|p| p.update.as_ref())
+fn installed_of<'a>(now: &'a PluginsNow, id: &str) -> Option<&'a InstalledNow> {
+    now.installed.iter().find(|p| p.id == id)
+}
+
+fn broken_of<'a>(now: &'a PluginsNow, id: &str) -> Option<&'a BrokenNow> {
+    now.broken.iter().find(|b| b.id == id)
+}
+
+/// Whether an update waits for one made for an earlier FinalTools.
+fn waits(b: &BrokenNow) -> bool {
+    b.outdated && b.entry.as_ref().is_some_and(Entry::runnable)
 }
 
 /// Whether the plug-in would run all the time after an update to `entry`, and does not now: one made for an earlier host
 /// never did.
 fn starts_to_stay(now: &PluginsNow, entry: &Entry) -> bool {
-    let mut runs_now = now.installed.iter().filter(|p| p.id == entry.id).map(|p| p.background).chain(outdated(now, &entry.id).map(|_| false));
+    let mut runs_now = now.installed.iter().filter(|p| p.id == entry.id).map(|p| p.background).chain(broken_of(now, &entry.id).filter(|b| b.outdated).map(|_| false));
     runs_now.any(|b| catalog::moves_to_background(b, entry))
 }
 
-/// 更新 or 重新安装 pressed on 已安装 for `entry`: installed at once, unless it starts to run all the time: the
-/// confirm opens with 取消 under the keyboard.
-fn ask_update(entry: &Entry) {
-    if with_live(|l| starts_to_stay(&l.now, entry)).unwrap_or(false) {
-        with_live(|l| l.confirm_update = Some((entry.id.clone(), entry.version)));
-        super::focus_on(ids::CANCEL_UPDATE);
-    } else {
-        act(PluginsAct::Install { id: entry.id.clone(), version: entry.version });
-    }
+/// How an entry stands against the installed list as the app shows it. A folder that does not load has no version: its
+/// entry is a reinstall, never an update.
+fn standing(now: &PluginsNow, e: &Entry) -> Standing {
+    catalog::standing(e, installed_of(now, &e.id).map(|p| p.version), broken_of(now, &e.id).is_some())
 }
 
-/// 确认更新: the version the confirm showed, asked of the app whenever a confirm is open (the button is enabled only
-/// then, and while the app may connect). The app installs it, or says why not (the list changed, the plug-in is no
-/// longer listed): the click always comes to something.
-fn confirm_update() {
-    let asked = with_live(|l| l.confirm_update.take().filter(|_| can_connect(&l.now))).flatten();
-    if let Some((id, version)) = asked {
-        act(PluginsAct::Install { id, version });
-    }
+/// The store's rows for the search as typed, in the index's order.
+fn store_rows(l: &Live) -> Vec<(Entry, Standing)> {
+    let here = |s: &Standing| matches!(s, Standing::Installed(_) | Standing::Updatable { .. } | Standing::Broken);
+    l.entries.iter().filter(|e| catalog::found(e, &l.query)).map(|e| (e.clone(), standing(&l.now, e))).filter(|(_, s)| !l.only_new || !here(s)).collect()
 }
 
-/// The confirm block of an update that starts to run all the time: 确认更新 and 取消.
-fn update_confirm_items(now: &PluginsNow, name: &str, entry: &Entry, out: &mut Vec<Item>) {
-    out.push(kit::warn(&text::confirm_update(name, &entry.version)));
-    out.push(kit::buttons([kit::button_if(ids::CONFIRM_UPDATE, text::CONFIRM_UPDATE, can_connect(now)), kit::button(ids::CANCEL_UPDATE, text::CANCEL)]));
-}
-
-/// What stands before 安装, 更新 and 重新安装: whether it runs all the time, where it comes from, what it can do.
-fn before_install(entry: &Entry, out: &mut Vec<Item>) {
-    if entry.background {
-        out.push(kit::text(text::BACKGROUND));
-    }
-    out.push(kit::note(text::SOURCE));
-    out.push(kit::note(text::TRUST));
-}
-
-/// The keywords of the selected installed plug-in as the field shows them.
-fn shown_keywords(l: &Live) -> String {
-    l.installed_selected.as_ref().and_then(|id| l.now.installed.iter().find(|p| &p.id == id)).map(|p| join_keywords(&p.keywords)).unwrap_or_default()
-}
-
-/// The store rows for the search as typed, in the index's order, each standing against the installed list as the
-/// app shows it. A folder that does not load has no version: its entry is a reinstall, never an update.
-fn store_rows(now: &PluginsNow, query: &str) -> Vec<(Entry, Standing)> {
-    let IndexNow::Ready { entries, .. } = &now.index else { return Vec::new() };
-    entries
-        .iter()
-        .filter(|e| catalog::found(e, query))
-        .map(|e| {
-            let version = now.installed.iter().find(|p| p.id == e.id).map(|p| p.version);
-            (e.clone(), catalog::standing(e, version, broken_of(now, &e.id).is_some()))
-        })
-        .collect()
-}
-
-fn broken_of<'a>(now: &'a PluginsNow, id: &str) -> Option<&'a BrokenNow> {
-    now.broken.iter().find(|b| b.id == id)
+/// The entry of the plug-in whose page it is.
+fn shown_entry(l: &Live) -> Option<&Entry> {
+    let id = l.of.as_ref()?;
+    l.entries.iter().find(|e| &e.id == id)
 }
 
 /// Why this build cannot install an entry that stands so.
@@ -443,19 +524,23 @@ fn cannot(standing: &Standing) -> &'static str {
     }
 }
 
-/// What can be done with an entry that stands so: the button at the end of its row, and the one that confirms it.
-fn verb(standing: &Standing, broken: Option<&BrokenNow>) -> Option<(&'static str, &'static str)> {
+/// What installing an entry that stands so is: the word for it.
+fn verb(standing: &Standing, broken: Option<&BrokenNow>) -> Option<&'static str> {
     match standing {
-        Standing::Available => Some((text::INSTALL, text::CONFIRM_INSTALL)),
-        Standing::Updatable { .. } => Some((text::UPDATE, text::CONFIRM_UPDATE)),
-        Standing::Broken if broken.is_some_and(|b| b.outdated) => Some((text::UPDATE, text::CONFIRM_UPDATE)),
-        Standing::Broken => Some((text::REINSTALL, text::CONFIRM_REINSTALL)),
+        Standing::Available => Some(text::INSTALL),
+        Standing::Updatable { .. } => Some(text::UPDATE),
+        Standing::Broken if broken.is_some_and(|b| b.outdated) => Some(text::UPDATE),
+        Standing::Broken => Some(text::REINSTALL),
         Standing::Installed(_) | Standing::NeedsNewerHost | Standing::NotUpdated => None,
     }
 }
 
-fn broken_mark(b: Option<&BrokenNow>) -> &'static str {
-    if b.is_some_and(|b| b.outdated) { text::OUTDATED_MARK } else { text::BROKEN_MARK }
+fn verb_of(l: &Live, e: &Entry) -> Option<&'static str> {
+    verb(&standing(&l.now, e), broken_of(&l.now, &e.id))
+}
+
+fn broken_mark(b: &BrokenNow) -> &'static str {
+    if b.outdated { text::OUTDATED_MARK } else { text::BROKEN_MARK }
 }
 
 /// Why a folder does not load.
@@ -463,275 +548,267 @@ fn why(b: &BrokenNow) -> String {
     if b.outdated { text::OUTDATED.to_string() } else { text::broken_line(&b.why) }
 }
 
-/// Which of the store rows is open, if it is among those shown.
-fn open_row(rows: &[(Entry, Standing)], open: &Option<(String, Version)>) -> Option<usize> {
-    open.as_ref().and_then(|(id, version)| rows.iter().position(|(e, _)| &e.id == id && &e.version == version))
-}
-
-/// The ids of the 已安装 list's rows: the plug-ins that load, then the folders that do not.
-fn installed_ids(now: &PluginsNow) -> Vec<&str> {
-    now.installed.iter().map(|p| p.id.as_str()).chain(now.broken.iter().map(|b| b.id.as_str())).collect()
-}
-
-fn installed_selection(now: &PluginsNow, selected: &Option<String>) -> Option<usize> {
-    selected.as_ref().and_then(|id| installed_ids(now).iter().position(|i| i == id))
-}
-
 /// What 重新安装 would install for the folder `id` that does not load: the index's entry, if this build runs it.
 fn reinstall_entry<'a>(now: &'a PluginsNow, id: &str) -> Option<&'a Entry> {
-    now.broken.iter().find(|b| b.id == id).and_then(|b| b.entry.as_ref()).filter(|e| e.runnable())
+    broken_of(now, id).and_then(|b| b.entry.as_ref()).filter(|e| e.runnable())
 }
 
-/// The selected row, if it is a plug-in that loads (the one the keywords and 启用 are for).
-fn loaded_selected(l: &Live) -> Option<String> {
-    l.installed_selected.clone().filter(|id| l.now.installed.iter().any(|p| &p.id == id))
+/// The one line about a plug-in.
+fn summary(e: &Entry) -> &str {
+    e.page.as_ref().map_or(&e.description, |p| &p.summary)
 }
 
-/// What the person did on either page; true when the page took it.
-pub fn event(event: &Event) -> bool {
-    let Some(page) = with_live(|l| l.page) else { return false };
-    match page {
-        PageId::PluginStore => store_event(event),
-        PageId::PluginsInstalled => installed_event(event),
-        _ => false,
+/// The picture of plug-in `id`: the store's, else its own.
+fn icon(l: &Live, id: &str) -> Option<Picture> {
+    let listed = l.entries.iter().find(|e| e.id == id).and_then(|e| e.page.as_ref()?.icon.as_ref());
+    listed.and_then(|i| l.now.pictures.get(&i.sha256)).or_else(|| l.now.icons.get(id)).cloned()
+}
+
+/// The installed plug-ins the column shows: those an update waits for, then the others, the folders that do not load
+/// last; only what is looked for.
+fn groups(l: &Live) -> (Vec<String>, Vec<String>) {
+    let looked_for = Query::parse(l.find.text().trim());
+    let mut matcher = Matcher::new();
+    let mut found = |id: &str, name: &str, keywords: &[String]| {
+        looked_for.as_ref().is_none_or(|q| [id, name].into_iter().chain(keywords.iter().map(String::as_str)).any(|s| matcher.match_name(q, &IndexedName::new(s)).is_some()))
+    };
+    let (mut first, mut rest) = (Vec::new(), Vec::new());
+    for p in l.now.installed.iter().filter(|p| found(&p.id, &p.name, &p.keywords)) {
+        if p.update.is_some() { &mut first } else { &mut rest }.push(p.id.clone());
+    }
+    for b in l.now.broken.iter().filter(|b| found(&b.id, broken_name(b), &[])) {
+        if waits(b) { &mut first } else { &mut rest }.push(b.id.clone());
+    }
+    (first, rest)
+}
+
+fn broken_name(b: &BrokenNow) -> &str {
+    b.entry.as_ref().map_or(&b.id, |e| &e.name)
+}
+
+fn mates(l: &Live) -> Vec<String> {
+    let (first, rest) = groups(l);
+    first.into_iter().chain(rest).collect()
+}
+
+/// The keywords of the installed plug-in chosen as the field shows them.
+fn shown_keywords(l: &Live) -> String {
+    l.chosen.as_deref().and_then(|id| installed_of(&l.now, id)).map(|p| join_keywords(&p.keywords)).unwrap_or_default()
+}
+
+/// The installed plug-in chosen, if it loads (the one the keywords and 启用 are for).
+fn loaded(l: &Live) -> Option<&InstalledNow> {
+    l.chosen.as_deref().and_then(|id| installed_of(&l.now, id))
+}
+
+/// 安装, 更新 or 重新安装 pressed for `id`: asked first, over the window, with 取消 under the keyboard.
+fn ask(id: &str) {
+    let asks = with_live(|l| {
+        let e = l.entries.iter().find(|e| e.id == id).filter(|e| can_connect(&l.now) && verb_of(l, e).is_some())?;
+        l.ask = Some((e.id.clone(), e.version));
+        l.seen = true;
+        Some(())
+    });
+    if asks.flatten().is_some() {
+        super::focus_on(ids::CLOSE);
     }
 }
 
-fn store_event(event: &Event) -> bool {
-    match event {
-        Event::Typed(ids::SEARCH, text) => {
-            with_live(|l| {
-                l.query.typed(text.clone());
-                // A row the search leaves out is not open behind it.
-                if open_row(&store_rows(&l.now, l.query.text()), &l.open).is_none() {
-                    l.open = None;
-                }
-            });
-            true
-        }
-        // One step back at a time, what is at hand first; false when there is none left to take on the page.
-        Event::Escape(ids::SEARCH) => clear_search() || close_row(),
-        Event::Escape(ids::STORE_LIST) => close_row() || clear_search(),
-        Event::Click(ids::CLEAR_SEARCH) => {
-            clear_search();
-            true
-        }
-        Event::Click(ids::CLOSE) => {
-            close_row();
-            true
-        }
-        // Another page's: [`to_manage`].
-        Event::Click(ids::MANAGE) => true,
-        Event::Select(ids::STORE_LIST, row) => {
-            with_live(|l| {
-                let rows = store_rows(&l.now, l.query.text());
-                let was = open_row(&rows, &l.open);
-                l.open = rows.get(*row).filter(|_| was != Some(*row)).map(|(e, _)| (e.id.clone(), e.version));
-                l.seen = true;
-            });
-            true
-        }
-        Event::Press(ids::STORE_LIST, row) => {
-            let opened = with_live(|l| {
-                let rows = store_rows(&l.now, l.query.text());
-                let Some((e, standing)) = rows.get(*row).filter(|_| can_connect(&l.now)) else { return false };
-                let can = verb(standing, broken_of(&l.now, &e.id)).is_some();
-                if can {
-                    l.open = Some((e.id.clone(), e.version));
-                    l.seen = true;
-                }
-                can
-            });
-            if opened == Some(true) {
-                super::focus_on(ids::CLOSE);
+/// 更新 or 重新安装 pressed on 已安装, where what it does stands beside it: at once, unless it starts to run all the time.
+fn update(entry: Option<Entry>) {
+    let Some(e) = entry else { return };
+    if with_live(|l| starts_to_stay(&l.now, &e)).unwrap_or(false) {
+        ask(&e.id);
+    } else {
+        act(PluginsAct::Install { id: e.id, version: e.version });
+    }
+}
+
+/// Where what the person did leads, when it is off the page.
+pub fn leads(event: &Event) -> Option<Way> {
+    with_live(|l| {
+        let shown = || l.of.clone().filter(|id| installed_of(&l.now, id).is_some() || broken_of(&l.now, id).is_some());
+        match (l.page, event) {
+            (PageId::PluginStore, Event::Select(ids::STORE_LIST, row)) => store_rows(l).get(*row).map(|(e, _)| Way::Page(e.id.clone())),
+            (PageId::PluginStore, Event::Enter(SEARCH)) if !l.query.trim().is_empty() => store_rows(l).first().map(|(e, _)| Way::Page(e.id.clone())),
+            (PageId::PluginStore, Event::Press(ids::STORE_LIST, row)) => {
+                let rows = store_rows(l);
+                let id = rows.get(*row).filter(|(e, s)| verb(s, broken_of(&l.now, &e.id)).is_none()).map(|(e, _)| e.id.clone())?;
+                let p = installed_of(&l.now, &id)?;
+                Some(if p.opens() { Way::Open(id) } else { Way::Manage(id) })
             }
-            true
+            (PageId::PluginPage, Event::Click(ids::MANAGE)) => shown().map(Way::Manage),
+            (PageId::PluginPage, Event::Click(ids::OPEN)) => shown().filter(|id| installed_of(&l.now, id).is_some_and(InstalledNow::opens)).map(Way::Open),
+            (PageId::PluginsInstalled, Event::Click(ids::OPEN)) => loaded(l).filter(|p| p.opens()).map(|p| Way::Open(p.id.clone())),
+            (PageId::PluginsInstalled, Event::Click(ids::VIEW)) => l.chosen.clone().filter(|id| l.entries.iter().any(|e| &e.id == id)).map(Way::Page),
+            (PageId::PluginsInstalled, Event::Click(ids::TO_STORE)) => Some(Way::Store(String::new())),
+            (PageId::PluginsInstalled, Event::Click(ids::FIND_IN_STORE) | Event::Enter(ids::FIND)) if mates(l).is_empty() => Some(Way::Store(l.find.text().trim().to_string())),
+            _ => None,
         }
-        Event::Click(ids::REFRESH | ids::RETRY) => {
-            if with_live(|l| can_connect(&l.now)).unwrap_or(false) {
-                act(PluginsAct::Refresh);
-            }
+    })
+    .flatten()
+}
+
+/// What the person did on one of the pages; true when the page took it.
+pub fn event(event: &Event) -> bool {
+    let Some(page) = with_live(|l| l.page) else { return false };
+    let over = match event {
+        Event::Escape(SHEET) | Event::Click(ids::CLOSE) => {
+            with_live(|l| (l.ask, l.large) = (None, None));
             true
         }
         Event::Click(ids::INSTALL) => {
-            let chosen = with_live(|l| {
-                let rows = store_rows(&l.now, l.query.text());
-                let (e, standing) = open_row(&rows, &l.open).filter(|_| can_connect(&l.now)).and_then(|i| rows.get(i))?;
-                verb(standing, broken_of(&l.now, &e.id))?;
-                l.open = None;
+            // The version the confirm showed. The app installs it, or says why not (the list changed, the plug-in is no
+            // longer listed): the click always comes to something.
+            let asked = with_live(|l| {
                 l.seen = false;
-                Some((e.id.clone(), e.version))
-            })
-            .flatten();
-            if let Some((id, version)) = chosen {
+                l.ask.take().filter(|_| can_connect(&l.now))
+            });
+            if let Some((id, version)) = asked.flatten() {
                 act(PluginsAct::Install { id, version });
             }
             true
         }
         _ => false,
+    };
+    over || match page {
+        PageId::PluginStore => store_event(event),
+        PageId::PluginPage => page_event(event),
+        PageId::PluginsInstalled => installed_event(event),
+        _ => false,
     }
 }
 
-/// The box is emptied; false when it was empty.
-fn clear_search() -> bool {
-    with_live(|l| {
-        let had = !l.query.text().is_empty();
-        if had {
-            l.query.show("");
+fn fetch_index() {
+    if with_live(|l| can_connect(&l.now)).unwrap_or(false) {
+        act(PluginsAct::Refresh);
+    }
+}
+
+fn store_event(event: &Event) -> bool {
+    match event {
+        Event::Search(text) => {
+            with_live(|l| l.query.clone_from(text));
         }
-        had
-    })
-    .unwrap_or(false)
-}
-
-/// The open row closes; false when none was.
-fn close_row() -> bool {
-    with_live(|l| l.open.take().is_some()).unwrap_or(false)
-}
-
-/// The plug-in whose 前往管理 was pressed: that of the open row, else the one the last step was for.
-pub(super) fn to_manage(event: &Event) -> Option<String> {
-    if *event != Event::Click(ids::MANAGE) {
-        return None;
+        Event::Choose(ids::FILTER, option) => {
+            with_live(|l| l.only_new = *option == 1);
+        }
+        Event::Click(ids::CLEAR_SEARCH) => search(""),
+        Event::Press(ids::STORE_LIST, row) => {
+            if let Some(id) = with_live(|l| store_rows(l).get(*row).map(|(e, _)| e.id.clone())).flatten() {
+                ask(&id);
+            }
+        }
+        Event::Click(ids::REFRESH | ids::RETRY) => fetch_index(),
+        _ => return false,
     }
-    with_live(|l| {
-        let id = l.open.as_ref().map(|(id, _)| id.clone()).or_else(|| l.now.outcome.as_ref().and_then(|o| o.plugin.clone()))?;
-        installed_ids(&l.now).contains(&id.as_str()).then_some(id)
-    })
-    .flatten()
+    true
 }
 
-/// 已安装 shows plug-in `id`, if it is there.
-pub(super) fn choose_installed(id: &str) {
-    let row = with_live(|l| installed_ids(&l.now).iter().position(|i| *i == id)).flatten();
-    if let Some(row) = row {
-        installed_event(&Event::Select(ids::INSTALLED_LIST, row));
+fn page_event(event: &Event) -> bool {
+    match event {
+        Event::Click(ids::GET) => {
+            if let Some(id) = with_live(|l| l.of.clone()).flatten() {
+                ask(&id);
+            }
+        }
+        Event::Click(ids::RETRY) => fetch_index(),
+        Event::Choose(ids::SHOTS | SHEET, at) => {
+            with_live(|l| {
+                let there = shown_entry(l).and_then(|e| e.page.as_ref()).is_some_and(|p| *at < p.shots.len());
+                l.large = there.then_some(*at);
+            });
+        }
+        Event::Click(ids::SOURCE) => {
+            if let Some(id) = with_live(|l| shown_entry(l).map(|e| e.id.clone())).flatten() {
+                act(PluginsAct::Source(id));
+            }
+        }
+        _ => return false,
     }
-}
-
-/// Whether a network step may start now: the switch on, a build that connects, no step under way.
-fn can_connect(now: &PluginsNow) -> bool {
-    now.store_allowed && now.offline.is_none() && now.busy.is_none()
+    true
 }
 
 fn installed_event(event: &Event) -> bool {
-    let selected = || with_live(|l| l.installed_selected.clone()).flatten();
-    let loaded = || with_live(|l| loaded_selected(l)).flatten();
+    let loaded_id = || with_live(|l| loaded(l).map(|p| p.id.clone())).flatten();
     let free = || with_live(|l| l.now.busy.is_none()).unwrap_or(false);
     match event {
-        Event::Select(ids::INSTALLED_LIST, row) => {
+        Event::Typed(ids::FIND, text) => {
             with_live(|l| {
-                let chosen = installed_ids(&l.now).get(*row).map(|id| id.to_string());
-                if chosen != l.installed_selected {
-                    l.installed_selected = chosen;
-                    l.confirm_remove = None;
-                    l.confirm_update = None;
-                    l.keywords_line.clear();
-                    let shown = shown_keywords(l);
-                    l.keywords.show(&shown);
+                l.find.typed(text.clone());
+                // What is not among those found is not the one shown beside them.
+                let found = mates(l);
+                if !l.chosen.as_ref().is_some_and(|id| found.contains(id)) && !found.is_empty() {
+                    choose(l, found.into_iter().next());
                 }
             });
-            true
         }
-        Event::Click(ids::SHOT) => {
-            if let Some(on) = with_live(|l| l.now.shot.actions_and_hotkeys()) {
-                act(PluginsAct::Shot(!on));
-            }
-            true
+        Event::Escape(ids::FIND) => {
+            let had = with_live(|l| {
+                let had = !l.find.text().is_empty();
+                l.find.show("");
+                had
+            });
+            return had.unwrap_or(false);
         }
-        Event::Click(ids::RESUME_SHOT) => {
-            if with_live(|l| l.now.shot) == Some(ft_shot_core::watch::Status::Paused) {
-                act(PluginsAct::Shot(true));
-            }
-            true
+        Event::Enter(ids::FIND) => {}
+        Event::Select(ids::INSTALLED_LIST, row) => {
+            with_live(|l| {
+                let id = mates(l).into_iter().nth(*row);
+                choose(l, id);
+            });
         }
-        Event::Click(ids::CHECK_UPDATES) => {
-            if with_live(|l| can_connect(&l.now)).unwrap_or(false) {
-                act(PluginsAct::Refresh);
-            }
-            true
-        }
+        Event::Click(ids::CHECK_UPDATES) => fetch_index(),
         Event::Click(ids::ENABLE) => {
-            if let Some(id) = loaded().filter(|_| free()) {
-                let on = with_live(|l| l.now.installed.iter().find(|p| p.id == id).and_then(|p| p.enabled)).flatten();
-                if let Some(on) = on {
-                    act(PluginsAct::Enable(id, !on));
-                }
+            let on = with_live(|l| loaded(l).and_then(|p| Some((p.id.clone(), p.enabled?)))).flatten();
+            if let Some((id, on)) = on.filter(|_| free()) {
+                act(PluginsAct::Enable(id, !on));
             }
-            true
         }
         Event::Click(ids::STAYS) => {
-            let stays = |id: &String| with_live(|l| l.now.installed.iter().find(|p| &p.id == id && p.background).map(|p| p.stays)).flatten();
-            if let Some((id, on)) = loaded().and_then(|id| stays(&id).map(|on| (id, on))) {
+            if let Some((id, on)) = with_live(|l| loaded(l).filter(|p| p.background).map(|p| (p.id.clone(), p.stays))).flatten() {
                 act(PluginsAct::Background(id, !on));
             }
-            true
         }
         Event::Click(ids::END) => {
-            if let Some(id) = loaded().filter(|id| with_live(|l| l.now.installed.iter().any(|p| &p.id == id && p.running)).unwrap_or(false)) {
+            if let Some(id) = with_live(|l| loaded(l).filter(|p| p.running).map(|p| p.id.clone())).flatten() {
                 act(PluginsAct::End(id));
             }
-            true
         }
         Event::Click(ids::ALLOW) => {
-            let waits = |id: String| with_live(|l| l.now.installed.iter().find(|p| p.id == id && !p.may_run).map(|p| p.place.clone())).flatten().map(|place| PluginsAct::Allow { id, place });
-            if let Some(allow) = loaded().filter(|_| free()).and_then(waits) {
+            let waits = with_live(|l| loaded(l).filter(|p| !p.may_run).map(|p| PluginsAct::Allow { id: p.id.clone(), place: p.place.clone() })).flatten();
+            if let Some(allow) = waits.filter(|_| free()) {
                 act(allow);
             }
-            true
         }
-        Event::Click(ids::UPDATE) => {
-            let entry = with_live(|l| l.installed_selected.as_deref().filter(|_| can_connect(&l.now) && l.confirm_update.is_none()).and_then(|id| update_entry(&l.now, id)).cloned()).flatten();
-            if let Some(e) = entry {
-                ask_update(&e);
-            }
-            true
-        }
-        Event::Click(ids::CONFIRM_UPDATE) => {
-            confirm_update();
-            true
-        }
-        Event::Click(ids::CANCEL_UPDATE) => {
-            with_live(|l| l.confirm_update = None);
-            true
-        }
+        Event::Click(ids::UPDATE) => update(with_live(|l| loaded(l).filter(|_| can_connect(&l.now)).and_then(|p| p.update.clone())).flatten()),
         Event::Click(ids::REINSTALL) => {
-            let entry = with_live(|l| l.installed_selected.as_deref().filter(|_| can_connect(&l.now) && l.confirm_update.is_none()).and_then(|id| reinstall_entry(&l.now, id)).cloned()).flatten();
-            if let Some(e) = entry {
-                ask_update(&e);
-            }
-            true
+            update(with_live(|l| l.chosen.as_deref().filter(|_| can_connect(&l.now) && l.confirm_remove.is_none()).and_then(|id| reinstall_entry(&l.now, id)).cloned()).flatten());
         }
         Event::Click(ids::REMOVE) => {
-            if let Some(id) = selected().filter(|_| free()) {
-                with_live(|l| l.confirm_remove = Some(id));
+            if free() && with_live(|l| l.confirm_remove.clone_from(&l.chosen)).is_some() {
                 super::focus_on(ids::CANCEL_REMOVE);
             }
-            true
         }
         Event::Click(ids::CANCEL_REMOVE) => {
             with_live(|l| l.confirm_remove = None);
-            true
         }
         Event::Click(ids::CONFIRM_REMOVE) => {
             let id = with_live(|l| l.confirm_remove.take()).flatten();
             if let Some(id) = id.filter(|_| free()) {
                 act(PluginsAct::Remove(id));
             }
-            true
         }
         Event::Typed(ids::KEYWORDS, text) => {
             with_live(|l| {
                 l.keywords.typed(text.clone());
                 l.keywords_line.clear();
             });
-            true
         }
         Event::Enter(ids::KEYWORDS) | Event::Click(ids::SAVE_KEYWORDS) => {
-            if free() && loaded().is_some() {
-                save_keywords();
+            if let Some(id) = loaded_id().filter(|_| free()) {
+                save_keywords(&id);
             }
-            true
         }
         Event::Escape(ids::KEYWORDS) => {
             with_live(|l| {
@@ -739,10 +816,9 @@ fn installed_event(event: &Event) -> bool {
                 l.keywords.show(&shown);
                 l.keywords_line.clear();
             });
-            true
         }
         Event::Click(ids::DEFAULT_KEYWORDS) => {
-            if let Some(id) = loaded().filter(|_| free()) {
+            if let Some(id) = loaded_id().filter(|_| free()) {
                 act(PluginsAct::Keywords(id, None));
                 with_live(|l| {
                     let shown = shown_keywords(l);
@@ -750,21 +826,20 @@ fn installed_event(event: &Event) -> bool {
                     l.keywords_line.clear();
                 });
             }
-            true
         }
-        _ => false,
+        _ => return false,
     }
+    true
 }
 
 /// The keywords typed, checked and saved through the hooks; a refusal shows under the field and the text stays.
-fn save_keywords() {
-    let Some((id, typed)) = with_live(|l| l.installed_selected.clone().map(|id| (id, l.keywords.text().to_string()))).flatten() else { return };
-    let words = parse_keywords(&typed);
+fn save_keywords(id: &str) {
+    let words = parse_keywords(&with_live(|l| l.keywords.text().to_string()).unwrap_or_default());
     if check_keywords(&words).is_err() {
         with_live(|l| l.keywords_line = text::KEYWORDS_REFUSED.to_string());
         return;
     }
-    act(PluginsAct::Keywords(id.clone(), Some(words.clone())));
+    act(PluginsAct::Keywords(id.to_string(), Some(words.clone())));
     with_live(|l| {
         let saved = l.now.installed.iter().any(|p| p.id == id && p.keywords == words);
         l.keywords_line = if saved { String::new() } else { l.now.line() };
@@ -773,59 +848,90 @@ fn save_keywords() {
     });
 }
 
-/// The status line: why nothing is listed, or how fresh the list is; true for a line to show as a warning.
-fn store_status(now: &PluginsNow) -> (String, bool) {
+/// Why the list is not a fresh one, or none; true for a line to show as a warning.
+fn store_status(now: &PluginsNow) -> Option<(String, bool)> {
     if let Some(why) = &now.offline {
-        return (why.clone(), true);
+        return Some((why.clone(), true));
     }
     if !now.store_allowed {
-        return (text::STORE_OFF.to_string(), true);
+        return Some((text::STORE_OFF.to_string(), true));
     }
     match &now.index {
-        IndexNow::NotFetched => (text::NOT_FETCHED.to_string(), false),
-        IndexNow::Fetching => (text::LOADING.to_string(), false),
-        IndexNow::Ready { refresh_failed: Some(why), .. } => (text::refresh_failed(why), true),
-        IndexNow::Ready { age_secs, .. } => (text::fetched(*age_secs), false),
-        IndexNow::Failed(why) => (why.clone(), true),
+        IndexNow::NotFetched => Some((text::NOT_FETCHED.to_string(), false)),
+        IndexNow::Fetching => Some((text::LOADING.to_string(), false)),
+        IndexNow::Ready { refresh_failed, .. } => refresh_failed.as_ref().map(|why| (text::refresh_failed(why), true)),
+        IndexNow::Failed(why) => Some((why.clone(), true)),
     }
 }
 
-pub fn items(out: &mut Vec<Item>) {
-    LIVE.with(|l| {
-        let l = l.borrow();
-        let Some(l) = l.as_ref() else { return };
-        match l.page {
-            PageId::PluginStore => store_items(l, out),
-            PageId::PluginsInstalled => installed_items(l, out),
-            _ => {}
-        }
-    });
+fn line((text, warns): &(String, bool)) -> Item {
+    if *warns { kit::warn(text) } else { kit::note(text) }
 }
 
-fn store_items(l: &Live, out: &mut Vec<Item>) {
+/// Why there is no list, and the button that may put that right.
+fn no_list(now: &PluginsNow) -> Vec<Item> {
+    let status = store_status(now).unwrap_or_default();
+    let mut out = vec![line(&status)];
+    if matches!(now.index, IndexNow::Failed(_) | IndexNow::NotFetched) && can_connect(now) {
+        out.push(kit::buttons([kit::strong_if(ids::RETRY, if status.1 { text::RETRY } else { text::REFRESH }, true)]));
+    }
+    out
+}
+
+/// What of the window is these pages': the page's items, and what stands around them.
+#[derive(Default)]
+pub struct Drawn {
+    pub items: Vec<Item>,
+    pub foot: Vec<Item>,
+    pub aside: Option<Aside>,
+    pub sheet: Option<Sheet>,
+}
+
+pub fn drawn() -> Drawn {
+    with_live(|l| {
+        let mut out = match l.page {
+            PageId::PluginStore => Drawn { items: store_items(l), ..Drawn::default() },
+            PageId::PluginPage => Drawn { items: page_items(l), sheet: large(l), ..Drawn::default() },
+            PageId::PluginsInstalled => installed_drawn(l),
+            _ => Drawn::default(),
+        };
+        if let Some(asks) = asks(l) {
+            out.sheet = Some(asks);
+        }
+        out
+    })
+    .unwrap_or_default()
+}
+
+fn store_items(l: &Live) -> Vec<Item> {
     let now = &l.now;
-    out.extend(now.alerts.iter().map(|a| kit::warn(a)));
-    out.push(l.query.wide(ids::SEARCH, "", text::SEARCH));
-    out.push(kit::buttons([kit::button_if(ids::REFRESH, text::REFRESH, can_connect(now))]));
-    let rows = store_rows(now, l.query.text());
-    let open = open_row(&rows, &l.open);
-    let (status, warn) = store_status(now);
+    let mut out: Vec<Item> = now.alerts.iter().map(|a| kit::warn(a)).collect();
+    let rows = store_rows(l);
     let mut empty = Vec::new();
-    match &now.index {
-        IndexNow::Ready { entries, .. } => {
-            out.push(if warn { kit::warn(&status) } else { kit::note(&format!("{status}{}", text::count(entries.len()))) });
-            if entries.is_empty() {
-                empty.push(kit::note(text::EMPTY_STORE));
-            } else {
-                empty.extend([kit::note(text::NO_MATCH), kit::buttons([kit::button(ids::CLEAR_SEARCH, text::CLEAR_SEARCH)])]);
-            }
-        }
-        // Why there is no list stands where the list would.
-        index => {
-            empty.push(if warn { kit::warn(&status) } else { kit::note(&status) });
-            if matches!(index, IndexNow::Failed(_) | IndexNow::NotFetched) && can_connect(now) {
-                empty.push(kit::buttons([kit::strong_if(ids::RETRY, if warn { text::RETRY } else { text::REFRESH }, true)]));
-            }
+    if l.entries.is_empty() && !matches!(now.index, IndexNow::Ready { .. }) {
+        empty = no_list(now);
+    } else {
+        let status = store_status(now);
+        let text = match (&now.index, &status) {
+            (IndexNow::Ready { age_secs, .. }, _) => text::listed(rows.len(), *age_secs),
+            (_, Some((text, _))) => text.clone(),
+            _ => String::new(),
+        };
+        out.push(Item::Strip(Strip {
+            id: ids::FILTER,
+            options: vec![text::ALL.into(), text::NOT_HERE.into()],
+            selected: usize::from(l.only_new),
+            text,
+            // Refresh.
+            button: Some(kit::button_if(ids::REFRESH, "\u{E72C}", can_connect(now))),
+        }));
+        out.extend(status.filter(|(_, warns)| *warns).as_ref().map(line));
+        if l.entries.is_empty() {
+            empty.push(kit::note(text::EMPTY_STORE));
+        } else if !l.query.trim().is_empty() {
+            empty.extend([kit::note(text::NO_MATCH), kit::buttons([kit::button(ids::CLEAR_SEARCH, text::CLEAR_SEARCH)])]);
+        } else {
+            empty.push(kit::note(text::ALL_HERE));
         }
     }
     let shown = |id: &Option<String>| id.as_ref().is_some_and(|id| rows.iter().any(|(e, _)| &e.id == id));
@@ -833,229 +939,342 @@ fn store_items(l: &Live, out: &mut Vec<Item>) {
         // That the list is being fetched is said in its place.
         (Some(_), _) if now.index == IndexNow::Fetching => {}
         (Some(busy), _) if !shown(&now.busy_plugin) => out.push(kit::note(busy)),
-        (None, Some(o)) if !l.seen && !shown(&o.plugin) => out.push(if o.ok { kit::note(&o.text) } else { kit::warn(&o.text) }),
+        (None, Some(o)) if !l.seen && !shown(&o.plugin) => out.push(line(&(o.text.clone(), !o.ok))),
         _ => {}
     }
-    // Where the plug-ins come from is said once: over the open row's button, else under the rows.
-    let said = open.is_some_and(|i| verb(&rows[i].1, broken_of(now, &rows[i].0.id)).is_some());
-    out.push(Item::Catalog { id: ids::STORE_LIST, rows: rows.iter().enumerate().map(|(i, (e, s))| offer(l, e, s, open == Some(i))).collect(), open, empty });
-    if !said {
+    let some = !rows.is_empty();
+    out.push(Item::Shelf { id: ids::STORE_LIST, rows: rows.iter().map(|(e, s)| ware(l, e, s)).collect(), empty });
+    if some {
         out.push(kit::note(text::SOURCE));
     }
+    out
 }
 
-/// A row of 商店.
-fn offer(l: &Live, e: &Entry, standing: &Standing, open: bool) -> Offer {
+/// A row of the store: one line, which says what a step does with the plug-in while there is something to say of it.
+fn ware(l: &Live, e: &Entry, standing: &Standing) -> Ware {
     let now = &l.now;
-    let broken = broken_of(now, &e.id);
-    let verb = verb(standing, broken);
-    let fetching = now.busy_plugin.as_ref() == Some(&e.id);
-    let mut tags = Vec::new();
-    if e.background {
-        tags.push(text::BACKGROUND_TAG.to_string());
-    }
-    if *standing == Standing::Broken {
-        tags.push(broken_mark(broken).to_string());
-    }
-    let mark = |m: &str| End::Mark(m.to_string());
-    Offer {
-        key: e.id.clone(),
-        name: e.name.clone(),
-        detail: match standing {
-            Standing::Updatable { installed } => text::from_to(installed, &e.version),
-            Standing::Installed(v) => v.to_string(),
-            _ => e.version.to_string(),
-        },
-        tags,
-        brief: e.description.clone(),
-        end: match (verb, standing) {
-            _ if fetching => End::Act { label: text::FETCHING.to_string(), enabled: false },
-            (Some((label, _)), _) => End::Act { label: label.to_string(), enabled: can_connect(now) },
-            (None, Standing::NeedsNewerHost) => mark(text::NEEDS_NEWER_MARK),
-            (None, Standing::NotUpdated) => mark(text::NOT_UPDATED_MARK),
-            _ => mark(text::HERE_MARK),
-        },
-        under: if open { details(now, e, standing, verb, fetching) } else { came_of(l, e) },
-    }
+    let (line, tone) = said_of(l, e).unwrap_or_else(|| match standing {
+        Standing::NeedsNewerHost | Standing::NotUpdated => (cannot(standing).to_string(), Tone::Warning),
+        Standing::Broken => (broken_of(now, &e.id).map(why).unwrap_or_default(), Tone::Warning),
+        _ => (summary(e).to_string(), Tone::Secondary),
+    });
+    let end = if now.busy_plugin.as_ref() == Some(&e.id) {
+        Some(Act { label: text::FETCHING.into(), ..Act::default() })
+    } else if let Some(label) = verb(standing, broken_of(now, &e.id)) {
+        Some(Act { label: label.into(), strong: true, enabled: can_connect(now) })
+    } else {
+        installed_of(now, &e.id).map(|p| Act { label: if p.opens() { text::OPEN } else { text::MANAGE }.into(), strong: false, enabled: true })
+    };
+    Ware { key: e.id.clone(), picture: icon(l, &e.id), name: e.name.clone(), line, tone, end }
 }
 
-/// Everything on an open row: what the plug-in is, and before the button that installs it whether it runs all the time,
-/// where it comes from and what it can do.
-fn details(now: &PluginsNow, e: &Entry, standing: &Standing, verb: Option<(&str, &str)>, fetching: bool) -> Vec<Item> {
-    let mut out = Vec::new();
-    if let Some(b) = broken_of(now, &e.id) {
-        out.push(kit::warn(&why(b)));
+/// What a step does with a plug-in, or what the last one came to: how to open one that was installed.
+fn said_of(l: &Live, e: &Entry) -> Option<(String, Tone)> {
+    let now = &l.now;
+    if now.busy_plugin.as_ref() == Some(&e.id) {
+        return now.busy.clone().map(|b| (b, Tone::Secondary));
     }
-    if !e.description.is_empty() {
-        out.push(kit::text(&e.description));
+    let o = now.outcome.as_ref().filter(|o| !l.seen && now.busy.is_none() && o.plugin.as_ref() == Some(&e.id))?;
+    let opens = installed_of(now, &e.id).filter(|p| o.ok && p.opens()).and_then(|p| p.keywords.first());
+    Some((format!("{}{}", o.text, opens.map(|k| text::try_it(k)).unwrap_or_default()), if o.ok { Tone::Text } else { Tone::Warning }))
+}
+
+fn fact(name: &str, text: impl Into<String>) -> Option<Fact> {
+    let text = text.into();
+    (!text.is_empty()).then(|| Fact { name: name.into(), text, ..Fact::default() })
+}
+
+fn page_items(l: &Live) -> Vec<Item> {
+    let now = &l.now;
+    let mut out: Vec<Item> = now.alerts.iter().map(|a| kit::warn(a)).collect();
+    let Some(e) = shown_entry(l) else {
+        out.extend(if l.entries.is_empty() && !matches!(now.index, IndexNow::Ready { .. }) { no_list(now) } else { vec![kit::note(text::NOT_LISTED)] });
+        return out;
+    };
+    let standing = standing(now, e);
+    let (broken, installed) = (broken_of(now, &e.id), installed_of(now, &e.id));
+    let fetching = now.busy_plugin.as_ref() == Some(&e.id);
+    let mut buttons: Vec<Button> = Vec::new();
+    if let Some(label) = verb(&standing, broken) {
+        buttons.push(kit::strong_if(ids::GET, if fetching { text::FETCHING } else { label }, can_connect(now)));
+    } else if installed.is_some_and(InstalledNow::opens) {
+        buttons.push(kit::strong_if(ids::OPEN, text::OPEN, true));
     }
-    out.push(kit::note(&text::facts(&e.author, e.size, &e.keywords)));
-    if let Standing::Installed(v) = standing {
+    if installed.is_some() || broken.is_some() {
+        buttons.push(kit::button(ids::MANAGE, text::MANAGE));
+    }
+    let version = match &standing {
+        Standing::Updatable { installed } => text::from_to(installed, &e.version),
+        Standing::Installed(v) => v.to_string(),
+        _ => e.version.to_string(),
+    };
+    let mut note = format!("{} · {version}", e.author);
+    if installed.is_some() {
+        note.push_str(&format!(" · {}", text::INSTALLED_MARK));
+    }
+    let page = e.page.clone().unwrap_or_default();
+    out.push(Item::Hero(Hero { picture: icon(l, &e.id), name: e.name.clone(), line: summary(e).to_string(), note, tags: broken.map(|b| broken_mark(b).to_string()).into_iter().collect(), buttons, large: true }));
+    out.extend(said_of(l, e).map(|(text, tone)| Item::Text { text, tone }));
+    out.extend(broken.map(|b| kit::warn(&why(b))));
+    if !cannot(&standing).is_empty() {
+        out.push(kit::warn(cannot(&standing)));
+    }
+    if let Standing::Installed(v) = &standing {
         if *v != e.version {
             out.push(kit::note(&text::version_installed_newer(v, &e.version)));
         }
     }
-    let Some((_, confirm)) = verb else {
-        out.push(kit::warn(cannot(standing)));
-        let close = kit::button(ids::CLOSE, text::CLOSE);
-        out.push(if matches!(standing, Standing::Installed(_)) { kit::buttons([kit::button(ids::MANAGE, text::MANAGE), close]) } else { kit::buttons([close]) });
-        return out;
-    };
-    out.push(Item::Gap);
-    if starts_to_stay(now, e) {
-        out.push(kit::warn(&text::confirm_update(&e.name, &e.version)));
-    } else if e.background {
-        out.push(kit::text(text::BACKGROUND));
+    if let Some((status, true)) = store_status(now) {
+        out.push(kit::warn(&status));
     }
-    out.push(kit::note(text::SOURCE));
-    out.push(kit::text(text::TRUST));
-    out.push(kit::buttons([kit::strong_if(ids::INSTALL, if fetching { text::FETCHING } else { confirm }, can_connect(now)), kit::button(ids::CLOSE, text::CANCEL)]));
+    if !page.shots.is_empty() {
+        out.push(Item::Shots { id: ids::SHOTS, shots: page.shots.iter().map(|s| shot(now, s)).collect() });
+    }
+    let mut blocks = Vec::new();
+    if page.features.is_empty() {
+        blocks.push(Block { title: text::DOES.into(), lines: vec![e.description.clone()], ..Block::default() });
+    } else {
+        blocks.push(Block { title: text::DOES.into(), lines: page.features, ..Block::default() });
+    }
+    if !page.changes.is_empty() {
+        let updates = matches!(standing, Standing::Updatable { .. });
+        let day = text::day(&page.released);
+        let note = if day.is_empty() { e.version.to_string() } else { format!("{} · {day}", e.version) };
+        blocks.push(Block { title: if updates { text::THIS_UPDATE } else { text::NEWS }.into(), note, lines: page.changes });
+    }
+    let running = if page.running.is_empty() && e.background { text::BACKGROUND.to_string() } else { page.running };
+    let keys = installed.map_or(&e.keywords, |p| &p.keywords).clone();
+    let facts = [
+        fact("开发者", e.author.clone()),
+        fact("版本", e.version.to_string()),
+        fact("大小", text::size(e.size)),
+        e.panel.then(|| Fact { name: "打开方式".into(), text: text::TYPE_IT.into(), keys, ..Fact::default() }),
+        fact("需要", page.needs),
+        fact("联网", page.network),
+        fact("后台", running),
+        fact("费用", page.cost),
+        fact("说明", page.note),
+        Some(Fact { name: "源代码".into(), text: text::ON_GITHUB.into(), link: Some(ids::SOURCE), ..Fact::default() }),
+    ];
+    out.push(Item::About { blocks, facts: facts.into_iter().flatten().collect() });
     out
 }
 
-/// What the last step came to, on the closed row of the plug-in it was for: how to open one that was installed.
-fn came_of(l: &Live, e: &Entry) -> Vec<Item> {
-    let Some(o) = l.now.outcome.as_ref().filter(|o| !l.seen && l.now.busy.is_none() && o.plugin.as_ref() == Some(&e.id)) else { return Vec::new() };
-    if !o.ok {
-        return vec![kit::warn(&o.text)];
-    }
-    let Some(p) = l.now.installed.iter().find(|p| p.id == e.id) else { return vec![kit::note(&o.text)] };
-    // One that is off, or has nothing to open, does not come up by its keyword.
-    let opens = (e.panel && p.may_run && p.enabled == Some(true)).then(|| p.keywords.first()).flatten();
-    vec![kit::text(&format!("{}{}", o.text, opens.map(|k| text::try_it(k)).unwrap_or_default())), kit::buttons([kit::button(ids::MANAGE, text::MANAGE)])]
+fn shot(now: &PluginsNow, s: &ft_plugin_store::page::Shot) -> Shot {
+    Shot { title: s.title.clone(), picture: now.pictures.get(&s.image.sha256).cloned() }
 }
 
-fn installed_items(l: &Live, out: &mut Vec<Item>) {
+/// The screenshot made large.
+fn large(l: &Live) -> Option<Sheet> {
+    let shots = &shown_entry(l)?.page.as_ref()?.shots;
+    let at = l.large?;
+    Some(Sheet::Look { shot: shot(&l.now, shots.get(at)?), at, of: shots.len() })
+}
+
+/// What stands before an install and an update: what it is, where it comes from, what a plug-in can do, and whether it
+/// runs all the time.
+fn asks(l: &Live) -> Option<Sheet> {
+    let (id, version) = l.ask.as_ref()?;
+    let e = l.entries.iter().find(|e| &e.id == id && &e.version == version)?;
+    let label = verb_of(l, e)?;
+    let version = match standing(&l.now, e) {
+        Standing::Updatable { installed } => text::from_to(&installed, &e.version),
+        _ => e.version.to_string(),
+    };
+    let mut texts = Vec::new();
+    if starts_to_stay(&l.now, e) {
+        texts.push(kit::warn(&text::starts_to_stay(&e.name, &e.version)));
+    } else if e.background {
+        texts.push(kit::text(text::BACKGROUND));
+    }
+    texts.push(kit::text(text::TRUST));
+    Some(Sheet::Ask {
+        picture: icon(l, id),
+        title: text::ask(label, &e.name),
+        note: format!("{version} · {} · {}", text::size(e.size), e.author),
+        texts,
+        buttons: vec![kit::button(ids::CLOSE, text::CANCEL), kit::strong_if(ids::INSTALL, label, can_connect(&l.now))],
+    })
+}
+
+/// How a plug-in of the column stands, under its name.
+fn mate(l: &Live, id: &str) -> Mate {
+    let picture = icon(l, id);
+    if let Some(p) = installed_of(&l.now, id) {
+        let mark = if !p.may_run {
+            text::HAND_MADE_MARK.to_string()
+        } else if p.enabled.is_none() {
+            text::STATE_UNKNOWN_MARK.to_string()
+        } else if p.enabled == Some(false) {
+            text::DISABLED_MARK.to_string()
+        } else if let Some(e) = &p.update {
+            text::from_to(&p.version, &e.version)
+        } else {
+            p.version.to_string()
+        };
+        return Mate { picture, name: p.name.clone(), note: mark };
+    }
+    let b = broken_of(&l.now, id);
+    Mate { picture, name: b.map_or(id, broken_name).to_string(), note: b.map(broken_mark).unwrap_or_default().to_string() }
+}
+
+fn installed_drawn(l: &Live) -> Drawn {
     let now = &l.now;
+    let mut items: Vec<Item> = now.alerts.iter().map(|a| kit::warn(a)).collect();
+    let said = now.busy.clone().map(|b| kit::note(&b)).or_else(|| now.outcome.as_ref().map(|o| line(&(o.text.clone(), !o.ok))));
+    if now.installed.is_empty() && now.broken.is_empty() {
+        items.extend(said);
+        items.push(Item::Shelf { id: ids::INSTALLED_LIST, rows: Vec::new(), empty: vec![kit::text(text::EMPTY_INSTALLED), kit::buttons([kit::strong_if(ids::TO_STORE, text::GO_TO_STORE, true)])] });
+        return Drawn { items, ..Drawn::default() };
+    }
+    let (first, rest) = groups(l);
+    let selected = l.chosen.as_ref().and_then(|id| first.iter().chain(&rest).position(|m| m == id));
+    let mut under = Vec::new();
+    if first.is_empty() && rest.is_empty() {
+        let looked_for = l.find.text().trim();
+        under = vec![kit::note(text::NO_MATCH), kit::buttons([kit::button(ids::FIND_IN_STORE, &text::find_in_store(looked_for))])];
+    } else if let Some(status) = store_status(now).filter(|(_, warns)| *warns || now.index == IndexNow::Fetching) {
+        under.push(line(&status));
+    }
+    let group = |name: &str, ids: &[String]| (!ids.is_empty()).then(|| (name.to_string(), ids.iter().map(|id| mate(l, id)).collect()));
+    let aside = Aside {
+        id: ids::INSTALLED_LIST,
+        field: Some(l.find.wide(ids::FIND, "", text::FIND)),
+        // Refresh.
+        button: Some(kit::button_if(ids::CHECK_UPDATES, "\u{E72C}", can_connect(now))),
+        groups: [group(text::WITH_UPDATE, &first), group(text::INSTALLED, &rest)].into_iter().flatten().collect(),
+        selected,
+        under,
+        // Shop.
+        foot: Some(('\u{E719}', kit::button(ids::TO_STORE, text::GO_TO_STORE))),
+    };
+    let mut foot = Vec::new();
+    if let Some(p) = loaded(l) {
+        installed_items(l, p, &mut items, &mut foot);
+    } else if let Some(b) = l.chosen.as_deref().and_then(|id| broken_of(now, id)) {
+        broken_items(l, b, &mut items, &mut foot);
+    }
+    items.extend(said);
+    Drawn { items, foot, aside: Some(aside), sheet: None }
+}
+
+/// 移除…, and what it asks first.
+fn remove_items(l: &Live, id: &str, name: &str, items: &mut Vec<Item>) {
+    let confirming = l.confirm_remove.as_deref() == Some(id);
+    items.push(Item::Gap);
+    items.push(kit::buttons([kit::button_if(ids::REMOVE, text::REMOVE, l.now.busy.is_none() && !confirming)]));
+    if confirming {
+        items.push(kit::warn(&text::confirm_remove(name)));
+        items.push(kit::buttons([kit::button(ids::CONFIRM_REMOVE, text::CONFIRM_REMOVE), kit::button(ids::CANCEL_REMOVE, text::CANCEL)]));
+    }
+}
+
+/// The head of the one chosen, with the way to its page in the store.
+fn head(l: &Live, id: &str, name: &str, note: String, tags: Vec<String>) -> Item {
+    let listed = l.entries.iter().any(|e| e.id == id);
+    Item::Hero(Hero { picture: icon(l, id), name: name.into(), note, tags, buttons: if listed { vec![kit::button(ids::VIEW, text::VIEW)] } else { Vec::new() }, ..Hero::default() })
+}
+
+/// What stands beside 更新 and 重新安装: whether it runs all the time, what a plug-in can do, where it comes from.
+fn before_install(entry: &Entry, foot: &mut Vec<Item>) {
+    if entry.background {
+        foot.push(kit::text(text::BACKGROUND));
+    }
+    foot.extend([kit::note(text::TRUST), kit::note(text::SOURCE)]);
+}
+
+fn installed_items(l: &Live, p: &InstalledNow, items: &mut Vec<Item>, foot: &mut Vec<Item>) {
+    let now = &l.now;
+    let free = now.busy.is_none();
+    let version = p.update.as_ref().map_or_else(|| p.version.to_string(), |e| text::from_to(&p.version, &e.version));
+    items.push(head(l, &p.id, &p.name, format!("{version} · {}", p.author), if p.background { vec![text::BACKGROUND_TAG.into()] } else { Vec::new() }));
+    let about = l.entries.iter().find(|e| e.id == p.id).map_or(p.description.as_str(), summary);
+    if !about.is_empty() {
+        items.push(kit::text(about));
+    }
+    if p.hand_made {
+        items.push(kit::note(text::HAND_MADE));
+    }
+    if !p.may_run {
+        items.push(kit::warn(text::TRUST));
+        items.push(kit::buttons([kit::button_if(ids::ALLOW, text::ALLOW, free)]));
+    }
+    items.push(Item::Gap);
+    if let Some(on) = p.enabled {
+        items.push(kit::switch(ids::ENABLE, text::ENABLE, on));
+    }
+    if p.background {
+        items.push(kit::switch(ids::STAYS, text::STAYS, p.stays));
+    }
+    if p.running {
+        items.push(kit::text(&text::running(p.memory)));
+        items.push(kit::buttons([kit::button(ids::END, text::END)]));
+    } else if p.background && p.stays && p.may_run && p.enabled == Some(true) {
+        items.push(kit::note(text::NOT_RUNNING));
+    }
+    items.push(l.keywords.wide(ids::KEYWORDS, text::KEYWORDS, ""));
+    items.push(kit::buttons([kit::button_if(ids::SAVE_KEYWORDS, text::SAVE_KEYWORDS, free), kit::button_if(ids::DEFAULT_KEYWORDS, text::DEFAULT_KEYWORDS, free && p.custom_keywords)]));
+    items.push(kit::warn(&l.keywords_line));
+    remove_items(l, &p.id, &p.name, items);
+    let mut buttons = Vec::new();
+    if p.opens() {
+        buttons.push(kit::strong_if(ids::OPEN, text::OPEN, true));
+    }
+    if let Some(e) = &p.update {
+        before_install(e, foot);
+        buttons.iter_mut().for_each(|b| b.strong = false);
+        buttons.push(kit::strong_if(ids::UPDATE, if now.busy_plugin.as_ref() == Some(&p.id) { text::FETCHING } else { text::UPDATE }, can_connect(now)));
+    }
+    if !buttons.is_empty() {
+        foot.push(kit::buttons(buttons));
+    }
+}
+
+/// A folder that does not load: why, then what can be done: 重新安装 (更新 when it is only outdated) the
+/// index's version when the index lists one this build runs, and 移除 always. No version, no 启用, no keywords.
+fn broken_items(l: &Live, b: &BrokenNow, items: &mut Vec<Item>, foot: &mut Vec<Item>) {
+    let now = &l.now;
+    items.push(head(l, &b.id, broken_name(b), b.id.clone(), vec![broken_mark(b).into()]));
+    items.push(kit::warn(&why(b)));
+    match (&b.entry, reinstall_entry(now, &b.id)) {
+        (_, Some(e)) => {
+            items.push(kit::text(&if b.outdated { text::update_line(&e.version) } else { text::reinstall_line(&e.version) }));
+            before_install(e, foot);
+            foot.push(kit::buttons([kit::strong_if(ids::REINSTALL, if b.outdated { text::UPDATE } else { text::REINSTALL }, can_connect(now) && l.confirm_remove.is_none())]));
+        }
+        (Some(e), None) => items.push(kit::warn(cannot(&catalog::standing(e, None, true)))),
+        (None, None) if matches!(now.index, IndexNow::Ready { .. }) => items.push(kit::note(text::NOT_IN_STORE)),
+        (None, None) => items.push(kit::note(text::REINSTALL_NEEDS_LIST)),
+    }
+    remove_items(l, &b.id, broken_name(b), items);
+}
+
+/// The switch of the built-in screenshot helper, for 截图与贴图.
+pub(super) fn shot_items(out: &mut Vec<Item>) {
+    let Some(now) = current() else { return };
     out.push(kit::switch(ids::SHOT, SHOT_SWITCH, now.shot.actions_and_hotkeys()));
     if now.shot == ft_shot_core::watch::Status::Paused {
         out.push(kit::buttons([kit::button_if(ids::RESUME_SHOT, now.shot.label(), true)]));
     }
-    out.push(kit::buttons([kit::button_if(ids::CHECK_UPDATES, text::CHECK_UPDATES, can_connect(now))]));
-    let (status, warn) = store_status(now);
-    if warn || matches!(now.index, IndexNow::Fetching) {
-        out.push(if warn { kit::warn(&status) } else { kit::note(&status) });
-    }
-    let selected = installed_selection(now, &l.installed_selected);
-    out.push(Item::List {
-        id: ids::INSTALLED_LIST,
-        rows: now
-            .installed
-            .iter()
-            .map(|p| {
-                let mark = if !p.may_run {
-                    text::HAND_MADE_MARK
-                } else if p.enabled.is_none() {
-                    text::STATE_UNKNOWN_MARK
-                } else if p.enabled == Some(false) {
-                    text::DISABLED_MARK
-                } else if p.update.is_some() {
-                    text::UPDATE_MARK
-                } else {
-                    ""
-                };
-                Row { first: p.name.clone(), second: format!("{} · {}", p.version, p.author), mark: mark.to_string() }
-            })
-            .chain(now.broken.iter().map(|b| Row { first: b.id.clone(), second: why(b), mark: broken_mark(Some(b)).to_string() }))
-            .collect(),
-        selected,
-        visible: 6,
-        two_lines: true,
-        empty: text::EMPTY_INSTALLED.to_string(),
-        sortable: false,
-    });
-    if let Some(p) = selected.and_then(|i| now.installed.get(i)) {
-        out.push(Item::Gap);
-        out.push(kit::heading(&p.name));
-        out.push(kit::text(&match &p.update {
-            Some(e) => text::version_update_line(&p.version, &e.version),
-            None => text::version_line(&p.version),
-        }));
-        out.push(kit::text(&text::author_line(&p.author)));
-        if !p.description.is_empty() {
-            out.push(kit::text(&p.description));
-        }
-        if p.background {
-            out.push(kit::switch(ids::STAYS, text::STAYS, p.stays));
-        }
-        if p.running {
-            out.push(kit::text(&text::running(p.memory)));
-            out.push(kit::buttons([kit::button(ids::END, text::END)]));
-        } else if p.background && p.stays && p.may_run && p.enabled == Some(true) {
-            out.push(kit::note(text::NOT_RUNNING));
-        }
-        if p.hand_made {
-            out.push(kit::note(text::HAND_MADE));
-        }
-        if !p.may_run {
-            out.push(kit::warn(text::TRUST));
-            out.push(kit::buttons([kit::button_if(ids::ALLOW, text::ALLOW, now.busy.is_none())]));
-        }
-        if let Some(e) = &p.update {
-            before_install(e, out);
-        }
-        let free = now.busy.is_none();
-        out.push(l.keywords.wide(ids::KEYWORDS, text::KEYWORDS, ""));
-        out.push(kit::buttons([kit::button_if(ids::SAVE_KEYWORDS, text::SAVE_KEYWORDS, free), kit::button_if(ids::DEFAULT_KEYWORDS, text::DEFAULT_KEYWORDS, free && p.custom_keywords)]));
-        out.push(kit::warn(&l.keywords_line));
-        let confirming = l.confirm_remove.as_deref() == Some(p.id.as_str());
-        let updating = p.update.as_ref().filter(|e| l.confirm_update.as_ref().is_some_and(|(id, v)| id == &p.id && v == &e.version));
-        out.push(kit::buttons([
-            kit::button_if(ids::ENABLE, if p.enabled == Some(false) { text::ENABLE } else { text::DISABLE }, free && p.enabled.is_some()),
-            kit::button_if(ids::UPDATE, text::UPDATE, p.update.is_some() && can_connect(now) && updating.is_none()),
-            kit::button_if(ids::REMOVE, text::REMOVE, free && !confirming),
-        ]));
-        if let Some(e) = updating {
-            update_confirm_items(now, &p.name, e, out);
-        }
-        if confirming {
-            out.push(kit::warn(&text::confirm_remove(&p.name)));
-            out.push(kit::buttons([kit::button(ids::CONFIRM_REMOVE, text::CONFIRM_REMOVE), kit::button(ids::CANCEL_REMOVE, text::CANCEL)]));
-        }
-    } else if let Some(b) = selected.and_then(|i| i.checked_sub(now.installed.len())).and_then(|i| now.broken.get(i)) {
-        broken_items(l, b, out);
-    }
-    out.push(kit::text(&now.busy.clone().unwrap_or_else(|| now.line())));
 }
 
-/// The details of a folder that does not load: why, then what can be done: 重新安装 (更新 when it is only outdated) the
-/// index's version when the index lists one this build runs, and 移除 always. No version, no 启用, no keywords.
-fn broken_items(l: &Live, b: &BrokenNow, out: &mut Vec<Item>) {
-    let now = &l.now;
-    let free = now.busy.is_none();
-    out.push(Item::Gap);
-    out.push(kit::heading(&b.id));
-    out.push(kit::warn(&why(b)));
-    let reinstall = reinstall_entry(now, &b.id);
-    match (&b.entry, reinstall) {
-        (_, Some(e)) => {
-            out.push(kit::text(&if b.outdated { text::update_line(&e.version) } else { text::reinstall_line(&e.version) }));
-            before_install(e, out);
+/// True when what was done was for that switch.
+pub(super) fn shot_event(event: &Event) -> bool {
+    let Event::Click(id @ (ids::SHOT | ids::RESUME_SHOT)) = event else { return false };
+    if let Some(now) = current() {
+        if *id == ids::SHOT {
+            act(PluginsAct::Shot(!now.shot.actions_and_hotkeys()));
+        } else if now.shot == ft_shot_core::watch::Status::Paused {
+            act(PluginsAct::Shot(true));
         }
-        (Some(e), None) => out.push(kit::warn(cannot(&catalog::standing(e, None, true)))),
-        (None, None) if matches!(now.index, IndexNow::Ready { .. }) => out.push(kit::note(text::NOT_IN_STORE)),
-        (None, None) => out.push(kit::note(text::REINSTALL_NEEDS_LIST)),
     }
-    let confirming = l.confirm_remove.as_deref() == Some(b.id.as_str());
-    let updating = reinstall.filter(|e| l.confirm_update.as_ref().is_some_and(|(id, v)| id == &b.id && v == &e.version));
-    let remove = kit::button_if(ids::REMOVE, text::REMOVE, free && !confirming);
-    out.push(match reinstall {
-        Some(_) => kit::buttons([kit::button_if(ids::REINSTALL, if b.outdated { text::UPDATE } else { text::REINSTALL }, can_connect(now) && !confirming && updating.is_none()), remove]),
-        None => kit::buttons([remove]),
-    });
-    if let Some(e) = updating {
-        update_confirm_items(now, &e.name, e, out);
-    }
-    if confirming {
-        out.push(kit::warn(&text::confirm_remove(&b.id)));
-        out.push(kit::buttons([kit::button(ids::CONFIRM_REMOVE, text::CONFIRM_REMOVE), kit::button(ids::CANCEL_REMOVE, text::CANCEL)]));
-    }
+    true
 }
 
-/// Test builds only: the page's own state, `plugins_page\t<page>\t<search>\t<store row>\t<installed row>`.
+/// Test builds only: the pages' own state, `plugins_page\t<page>\t<search>\t<plug-in of the page>\t<installed one chosen>`.
 #[cfg(feature = "desktop-tests")]
 pub fn test_lines() -> String {
-    with_live(|l| format!("plugins_page\t{:?}\t{}\t{}\t{}\n", l.page, l.query.text(), l.open.as_ref().map_or("-", |(id, _)| id), l.installed_selected.as_deref().unwrap_or("-"))).unwrap_or_default()
+    with_live(|l| format!("plugins_page\t{:?}\t{}\t{}\t{}\n", l.page, l.query, l.of.as_deref().unwrap_or("-"), l.chosen.as_deref().unwrap_or("-"))).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1065,6 +1284,8 @@ pub(crate) mod tests {
 
     /// The app as a test has it: what it shows, and what was asked of it.
     static ASKED: Mutex<Vec<PluginsAct>> = Mutex::new(Vec::new());
+    /// The pages of the store it was told of.
+    static LOOKED: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
     static NOW: Mutex<Option<PluginsNow>> = Mutex::new(None);
     /// How many times the pages told the app they were left.
     static LEFT: Mutex<usize> = Mutex::new(0);
@@ -1076,6 +1297,25 @@ pub(crate) mod tests {
     }
 
     fn entry_with(id: &str, version: &str, background: bool) -> Entry {
+        listed(id, version, background, serde_json::Value::Null)
+    }
+
+    /// `echo` 0.2.0 with a page of its own: an icon and two screenshots.
+    fn paged() -> Entry {
+        let image = |name: &str, digit: &str| serde_json::json!({ "url": format!("{}/download/store-index/{name}.png", ft_plugin_store::RELEASES), "size": 9, "sha256": digit.repeat(64) });
+        let shot = |title: &str, digit: &str| {
+            let mut s = image(title, digit);
+            s["title"] = title.into();
+            s
+        };
+        let page = serde_json::json!({
+            "summary": "说一遍", "features": ["听", "说"], "changes": ["更快"], "released": "2026-12-04", "needs": "没有", "network": "不联网",
+            "icon": image("icon", "a"), "shots": [shot("one", "b"), shot("two", "c")],
+        });
+        listed("echo", "0.2.0", false, page)
+    }
+
+    fn listed(id: &str, version: &str, background: bool, page: serde_json::Value) -> Entry {
         let f = ft_plugin_store::index::EntryFile {
             id: id.into(),
             name: format!("{id} tool"),
@@ -1088,6 +1328,7 @@ pub(crate) mod tests {
             panel: true,
             background,
             icon: None,
+            page,
             package: ft_plugin_store::index::PackageFile { url: format!("{}/download/t/{id}.zip", ft_plugin_store::RELEASES), size: 10, sha256: "ab".repeat(32) },
         };
         let text = ft_plugin_store::index::encode(&ft_plugin_store::index::File { v: 1, generated: 0, plugins: vec![f] });
@@ -1104,6 +1345,7 @@ pub(crate) mod tests {
             keywords: vec![id.into()],
             custom_keywords: false,
             enabled: Some(true),
+            panel: true,
             background: false,
             stays: true,
             running: false,
@@ -1120,7 +1362,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn now() -> PluginsNow {
-        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], wanted: vec![], busy: None, busy_plugin: None, alerts: vec![], outcome: None }
+        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], wanted: vec![], busy: None, busy_plugin: None, alerts: vec![], outcome: None, icons: HashMap::new(), pictures: HashMap::new() }
     }
 
     fn came(id: &str, ok: bool, text: &str) -> LastStep {
@@ -1138,8 +1380,12 @@ pub(crate) mod tests {
     /// The fake app: a refresh brings two entries; an install adds the plug-in to the installed list; a removal
     /// takes it out; enable and keywords are applied.
     fn fake_act(a: PluginsAct) -> PluginsNow {
-        ASKED.lock().unwrap().push(a.clone());
         let mut n = current().unwrap();
+        if let PluginsAct::Look(of) = a {
+            LOOKED.lock().unwrap().push(of);
+            return n;
+        }
+        ASKED.lock().unwrap().push(a.clone());
         match a {
             PluginsAct::Shot(on) => {
                 use ft_shot_core::watch::Status;
@@ -1153,6 +1399,7 @@ pub(crate) mod tests {
                 n.outcome = Some(came(&id, true, &format!("installed {id}")));
             }
             PluginsAct::Want(id) => n.wanted.push(id),
+            PluginsAct::Look(_) | PluginsAct::Open(_) | PluginsAct::Source(_) => {}
             PluginsAct::Remove(id) => {
                 n.installed.retain(|p| p.id != id);
                 n.broken.retain(|b| b.id != id);
@@ -1197,6 +1444,7 @@ pub(crate) mod tests {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         set(now);
         asked();
+        LOOKED.lock().unwrap().clear();
         *LEFT.lock().unwrap() = 0;
         std::thread::spawn(move || {
             install(PluginsHooks { current, act: fake_act, leave: || *LEFT.lock().unwrap() += 1 });
@@ -1207,151 +1455,284 @@ pub(crate) mod tests {
         .unwrap();
     }
 
-    fn items_now() -> Vec<Item> {
+    fn ready(entries: Vec<Entry>) -> IndexNow {
+        IndexNow::Ready { entries, age_secs: 1, refresh_failed: None }
+    }
+
+    /// Page `id` entered from the column.
+    fn enter(id: PageId) {
+        assert!(create(id, false));
+    }
+
+    /// The page of plug-in `id`, entered from the one that shows.
+    fn enter_of(id: &str) {
+        turn_to(id);
+        assert!(create(PageId::PluginPage, false));
+    }
+
+    fn did(e: Event) {
+        assert!(event(&e), "{e:?}");
+    }
+
+    fn click(id: Id) {
+        did(Event::Click(id));
+    }
+
+    /// Everything the pages show, one after another: what stands in the column, on the page, under it and over it.
+    fn all() -> Vec<Item> {
+        let d = drawn();
         let mut out = Vec::new();
-        items(&mut out);
-        out
-    }
-
-    fn list_rows(items: &[Item], id: Id) -> (Vec<(String, String)>, Option<usize>) {
-        items
-            .iter()
-            .find_map(|i| match i {
-                Item::List { id: l, rows, selected, .. } if *l == id => Some((rows.iter().map(|r| (r.first.clone(), r.mark.clone())).collect(), *selected)),
-                _ => None,
-            })
-            .expect("the list")
-    }
-
-    /// The rows of 商店 and which is open.
-    fn offers(items: &[Item]) -> (Vec<Offer>, Option<usize>) {
-        items.iter().find_map(|i| if let Item::Catalog { id: ids::STORE_LIST, rows, open, .. } = i { Some((rows.clone(), *open)) } else { None }).expect("the catalogue")
-    }
-
-    /// The items with those of the catalogue: what lies under its rows, or what it shows with none.
-    fn flat(items: &[Item]) -> Vec<Item> {
-        let mut out = Vec::new();
-        for i in items {
-            match i {
-                Item::Catalog { rows, empty, .. } if rows.is_empty() => out.extend(empty.clone()),
-                Item::Catalog { rows, .. } => out.extend(rows.iter().flat_map(|r| r.under.clone())),
-                i => out.push(i.clone()),
+        if let Some(a) = d.aside {
+            out.extend(a.field);
+            out.extend(a.under);
+            out.push(kit::buttons(a.button.into_iter().chain(a.foot.map(|(_, b)| b))));
+        }
+        for item in d.items.into_iter().chain(d.foot) {
+            match item {
+                Item::Shelf { rows, empty, .. } if rows.is_empty() => out.extend(empty),
+                Item::Strip(s) => out.extend([kit::note(&s.text), kit::buttons(s.button)]),
+                Item::Hero(h) => out.extend([Item::Heading(h.name), kit::text(&h.line), kit::note(&h.note), kit::buttons(h.buttons)]),
+                item => out.push(item),
             }
+        }
+        if let Some(Sheet::Ask { title, note, texts, buttons, .. }) = d.sheet {
+            out.extend([Item::Heading(title), kit::note(&note)]);
+            out.extend(texts);
+            out.push(kit::buttons(buttons));
         }
         out
     }
 
-    fn act_of(label: &str, enabled: bool) -> End {
-        End::Act { label: label.into(), enabled }
+    fn wares() -> Vec<Ware> {
+        drawn().items.into_iter().find_map(|i| if let Item::Shelf { id: ids::STORE_LIST, rows, .. } = i { Some(rows) } else { None }).expect("the store's rows")
     }
 
-    fn button(items: &[Item], id: Id) -> Option<kit::Button> {
-        flat(items).iter().find_map(|i| match i {
+    fn names() -> Vec<String> {
+        wares().into_iter().map(|w| w.key).collect()
+    }
+
+    fn act_of(label: &str, enabled: bool) -> Option<Act> {
+        Some(Act { label: label.into(), strong: true, enabled })
+    }
+
+    fn other(label: &str) -> Option<Act> {
+        Some(Act { label: label.into(), strong: false, enabled: true })
+    }
+
+    /// A group's name and its rows, each a name and a note.
+    type Named = (String, Vec<(String, String)>);
+
+    /// The column of the installed ones: its groups, and the row chosen.
+    fn column() -> (Vec<Named>, Option<usize>) {
+        let a = drawn().aside.expect("the column");
+        (a.groups.into_iter().map(|(name, mates)| (name, mates.into_iter().map(|m| (m.name, m.note)).collect())).collect(), a.selected)
+    }
+
+    fn group(name: &str, rows: &[(&str, &str)]) -> Named {
+        (name.into(), rows.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect())
+    }
+
+    fn button(id: Id) -> Option<Button> {
+        all().iter().find_map(|i| match i {
             Item::Buttons(b) => b.iter().find(|b| b.id == id).cloned(),
             _ => None,
         })
     }
 
-    fn field_value(items: &[Item], id: Id) -> Option<String> {
-        items.iter().find_map(|i| match i {
+    fn enabled(id: Id) -> bool {
+        button(id).is_some_and(|b| b.enabled)
+    }
+
+    fn switch(id: Id) -> Option<bool> {
+        all().iter().find_map(|i| if let Item::Switch { id: s, on, .. } = i { (*s == id).then_some(*on) } else { None })
+    }
+
+    fn field_value(id: Id) -> Option<String> {
+        all().iter().find_map(|i| match i {
             Item::Field { id: f, value, .. } if *f == id => Some(value.clone()),
             _ => None,
         })
     }
 
-    fn texts(items: &[Item]) -> Vec<String> {
-        flat(items)
-            .into_iter()
-            .filter_map(|i| match i {
-                Item::Text { text, .. } | Item::Heading(text) => Some(text),
-                _ => None,
-            })
-            .collect()
+    fn says(text: &str) -> usize {
+        all().iter().filter(|i| matches!(i, Item::Text { text: t, .. } | Item::Heading(t) if t == text)).count()
     }
 
+    /// What asks before an install, by its heading.
+    fn asking() -> Option<String> {
+        drawn().sheet.and_then(|s| if let Sheet::Ask { title, .. } = s { Some(title) } else { None })
+    }
+
+    fn install_of(id: &str, version: &str) -> PluginsAct {
+        PluginsAct::Install { id: id.into(), version: Version::parse(version).unwrap() }
+    }
+
+    /// The store lists one row a plug-in, all alike; a search and the filter narrow them, and nothing is fetched before
+    /// the button of what asks first.
     #[test]
     fn opening_the_store_fetches_once_and_lists_search_and_install() {
         with_fake(now(), || {
-            assert!(create(PageId::PluginStore));
+            enter(PageId::PluginStore);
             assert_eq!(asked(), [PluginsAct::Refresh], "the page opened: the index is fetched");
-            let items = items_now();
-            let (rows, open) = offers(&items);
-            assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.detail.as_str(), r.end.clone())).collect::<Vec<_>>(), [("echo tool", "0.2.0", act_of(text::INSTALL, true)), ("unit tool", "1.0.0", act_of(text::INSTALL, true))], "every row has its button");
-            assert!(open.is_none() && rows.iter().all(|r| r.under.is_empty() && r.brief == "A test plug-in."));
-            assert!(texts(&items).contains(&format!("{}{}", text::fetched(0), text::count(2))));
+            assert_eq!(*LOOKED.lock().unwrap(), [None], "and the icons are asked for");
+            let rows = wares();
+            assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.line.as_str(), r.end.clone())).collect::<Vec<_>>(), [("echo tool", "A test plug-in.", act_of(text::INSTALL, true)), ("unit tool", "A test plug-in.", act_of(text::INSTALL, true))]);
+            assert_eq!(says(&text::listed(2, 0)), 1);
             // Opened again with the index in hand: no second fetch.
             forget();
-            assert!(create(PageId::PluginStore));
+            enter(PageId::PluginStore);
             assert_eq!(asked(), []);
-            // A search narrows the rows live; Esc clears it, and so does the button where the rows would be.
-            assert!(event(&Event::Typed(ids::SEARCH, "UNIT".into())));
-            assert_eq!(offers(&items_now()).0.len(), 1);
-            for clear in [Event::Escape(ids::SEARCH), Event::Click(ids::CLEAR_SEARCH)] {
-                assert!(event(&Event::Typed(ids::SEARCH, "zzz".into())));
-                let items = items_now();
-                assert!(offers(&items).0.is_empty() && texts(&items).contains(&text::NO_MATCH.to_string()));
-                assert!(button(&items, ids::CLEAR_SEARCH).unwrap().enabled);
-                assert!(event(&clear));
-                assert_eq!(offers(&items_now()).0.len(), 2);
+            did(Event::Search("UNIT".into()));
+            assert_eq!((names(), says(&text::listed(1, 0))), (vec!["unit".to_string()], 1));
+            did(Event::Search("zzz".into()));
+            assert!(names().is_empty() && says(text::NO_MATCH) == 1);
+            click(ids::CLEAR_SEARCH);
+            assert_eq!((names().len(), query().as_str()), (2, ""));
+            // 安装 asks first: what it is, what a plug-in can do, and the button that does it.
+            did(Event::Press(ids::STORE_LIST, 0));
+            assert_eq!((asked(), asking()), (vec![], Some("安装「echo tool」？".into())));
+            assert!(says(text::TRUST) == 1 && says(text::BACKGROUND) == 0 && says("0.2.0 · 1 KB · FinalTools") == 1);
+            for no in [Event::Click(ids::CLOSE), Event::Escape(SHEET)] {
+                did(no);
+                assert_eq!((asked(), asking()), (vec![], None));
+                did(Event::Press(ids::STORE_LIST, 0));
             }
-            // 安装 opens the row: what it is, where it comes from, what a plug-in can do, and the button that does it.
-            assert!(event(&Event::Press(ids::STORE_LIST, 0)));
-            assert_eq!(asked(), [], "nothing is fetched before the confirm");
-            let items = items_now();
-            assert_eq!(offers(&items).1, Some(0));
-            let t = texts(&items);
-            assert!(t.contains(&"A test plug-in.".to_string()) && t.contains(&"作者：FinalTools · 1 KB · 触发关键字：echo".to_string()), "{t:?}");
-            assert!(t.contains(&text::TRUST.to_string()) && !t.contains(&text::BACKGROUND.to_string()), "{t:?}");
-            let b = button(&items, ids::INSTALL).unwrap();
-            assert_eq!((b.label.as_str(), b.enabled, b.strong), (text::CONFIRM_INSTALL, true, true));
-            assert_eq!(button(&items, ids::CLOSE).unwrap().label, text::CANCEL);
-            assert!(event(&Event::Click(ids::INSTALL)));
-            assert_eq!(asked(), [PluginsAct::Install { id: "echo".into(), version: Version::parse("0.2.0").unwrap() }]);
-            // The row closed, and says what came of it and how to open the plug-in.
-            let items = items_now();
-            let (rows, open) = offers(&items);
-            assert_eq!((open, &rows[0].end), (None, &End::Mark(text::HERE_MARK.into())));
-            assert_eq!(rows[0].under, [kit::text("installed echo在输入窗输入「echo」就能用。"), kit::buttons([kit::button(ids::MANAGE, text::MANAGE)])]);
-            assert!(rows[1].under.is_empty());
-            assert!(event(&Event::Click(ids::INSTALL)) && event(&Event::Press(ids::STORE_LIST, 0)));
-            assert_eq!((asked(), offers(&items_now()).1), (vec![], None), "there is nothing to install");
-            // Another row opened: what came of the last step was seen.
-            assert!(event(&Event::Select(ids::STORE_LIST, 1)) && event(&Event::Select(ids::STORE_LIST, 1)));
-            assert!(offers(&items_now()).0[0].under.is_empty());
-            // A refresh on the button.
-            assert!(event(&Event::Click(ids::REFRESH)));
+            click(ids::INSTALL);
+            assert_eq!((asked(), asking()), (vec![install_of("echo", "0.2.0")], None));
+            // Its row says what came of it and how to open it, until another is asked for.
+            let row = wares().remove(0);
+            assert_eq!((row.line.as_str(), row.end), ("installed echo在输入窗输入「echo」就能用。", other(text::OPEN)));
+            click(ids::INSTALL);
+            assert_eq!(asked(), [], "there is nothing to install");
+            did(Event::Press(ids::STORE_LIST, 1));
+            click(ids::CLOSE);
+            assert_eq!(wares()[0].line, "A test plug-in.");
+            // Only what is not here.
+            did(Event::Choose(ids::FILTER, 1));
+            assert_eq!(names(), ["unit"]);
+            did(Event::Choose(ids::FILTER, 0));
+            assert_eq!(names().len(), 2);
+            click(ids::REFRESH);
             assert_eq!(asked(), [PluginsAct::Refresh]);
         });
     }
 
-    /// One row is open at a time; a press on it closes it, and so do 取消 and Esc, which takes one step back at a time
-    /// and is the window's when there is none left.
+    /// Where each press leads: a row to the plug-in's page, its button to the plug-in itself or, when it does not come
+    /// up, to where it is managed; Enter in the box to the first found.
     #[test]
-    fn one_row_opens_at_a_time_and_escape_goes_back_step_by_step() {
+    fn a_row_leads_to_the_page_and_an_installed_one_opens() {
         let mut n = now();
-        n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0"), entry("unit", "1.0.0")], age_secs: 1, refresh_failed: None };
+        n.installed = vec![installed_now("echo", "0.2.0"), InstalledNow { enabled: Some(false), ..installed_now("off", "1.0.0") }];
+        n.broken = vec![broken_now("lost", None)];
+        n.index = ready(vec![entry("echo", "0.2.0"), entry("off", "1.0.0"), entry("new", "1.0.0")]);
         with_fake(n, || {
-            assert!(create(PageId::PluginStore));
-            let open = || offers(&items_now()).1;
-            let mut was = None;
-            for (pressed, now) in [(0, Some(0)), (1, Some(1)), (1, None), (0, Some(0))] {
-                assert!(event(&Event::Select(ids::STORE_LIST, pressed)));
-                assert_eq!(open(), now, "from {was:?}");
-                was = now;
-            }
-            assert!(event(&Event::Click(ids::CLOSE)) && open().is_none());
-            // On the rows what is open goes first, in the box what is typed.
-            for (at, first) in [(ids::STORE_LIST, (None, 1)), (ids::SEARCH, (Some(0), 2))] {
-                assert!(event(&Event::Typed(ids::SEARCH, "echo".into())) && event(&Event::Select(ids::STORE_LIST, 0)));
-                assert!(event(&Event::Escape(at)));
-                assert_eq!((open(), offers(&items_now()).0.len()), first);
-                assert!(event(&Event::Escape(at)));
-                assert_eq!((open(), offers(&items_now()).0.len()), (None, 2));
-                assert!(!event(&Event::Escape(at)), "none left: the window's");
-            }
-            // A row the search leaves out closes.
-            assert!(event(&Event::Select(ids::STORE_LIST, 0)) && event(&Event::Typed(ids::SEARCH, "unit".into())));
-            assert!(event(&Event::Escape(ids::SEARCH)) && open().is_none());
+            enter(PageId::PluginStore);
+            let press = |r| leads(&Event::Press(ids::STORE_LIST, r));
+            assert_eq!((press(0), press(1), press(2), press(9)), (Some(Way::Open("echo".into())), Some(Way::Manage("off".into())), None, None));
+            assert_eq!(leads(&Event::Select(ids::STORE_LIST, 2)), Some(Way::Page("new".into())));
+            assert_eq!(leads(&Event::Enter(SEARCH)), None, "nothing looked for");
+            did(Event::Search("off".into()));
+            assert_eq!(leads(&Event::Enter(SEARCH)), Some(Way::Page("off".into())));
+            enter_of("echo");
+            assert_eq!((leads(&Event::Click(ids::OPEN)), leads(&Event::Click(ids::MANAGE))), (Some(Way::Open("echo".into())), Some(Way::Manage("echo".into()))));
+            enter_of("off");
+            assert_eq!((leads(&Event::Click(ids::OPEN)), button(ids::OPEN)), (None, None));
+            enter_of("new");
+            assert_eq!((leads(&Event::Click(ids::MANAGE)), button(ids::MANAGE)), (None, None));
+            // Back on the store it is as it was left; from the column it begins anew.
+            assert!(create(PageId::PluginStore, true));
+            assert_eq!((query().as_str(), names()), ("off", vec!["off".to_string()]));
+            enter(PageId::PluginStore);
+            assert_eq!((query().as_str(), names().len()), ("", 3));
+            // 已安装.
+            enter(PageId::PluginsInstalled);
+            assert_eq!(leads(&Event::Click(ids::VIEW)), Some(Way::Page("echo".into())));
+            assert_eq!(leads(&Event::Click(ids::OPEN)), Some(Way::Open("echo".into())));
+            assert_eq!(leads(&Event::Click(ids::TO_STORE)), Some(Way::Store(String::new())));
+            assert_eq!(leads(&Event::Enter(ids::FIND)), None);
+            did(Event::Typed(ids::FIND, "zzz".into()));
+            assert_eq!(button(ids::FIND_IN_STORE).unwrap().label, "到商店找「zzz」");
+            assert_eq!(leads(&Event::Click(ids::FIND_IN_STORE)), Some(Way::Store("zzz".into())));
+            choose_installed("lost");
+            assert_eq!((leads(&Event::Click(ids::VIEW)), button(ids::VIEW)), (None, None), "the store does not list it");
+        });
+    }
+
+    /// The page of a plug-in: its pictures as they come, what the listed version changed, and the facts there are.
+    #[test]
+    fn the_page_of_a_plug_in_shows_what_its_entry_says() {
+        let n = PluginsNow { index: ready(vec![paged(), entry("unit", "1.0.0")]), ..now() };
+        with_fake(n.clone(), move || {
+            enter(PageId::PluginStore);
+            assert_eq!(wares()[0].line, "说一遍", "the page's own line");
+            enter_of("echo");
+            assert_eq!(*LOOKED.lock().unwrap(), [None, Some("echo".into())]);
+            let hero = || drawn().items.into_iter().find_map(|i| if let Item::Hero(h) = i { Some(h) } else { None }).unwrap();
+            let shots = || drawn().items.into_iter().find_map(|i| if let Item::Shots { shots, .. } = i { Some(shots) } else { None });
+            let about = || drawn().items.into_iter().find_map(|i| if let Item::About { blocks, facts } = i { Some((blocks, facts)) } else { None }).unwrap();
+            assert_eq!((hero().line.as_str(), hero().note.as_str(), hero().picture, hero().large), ("说一遍", "FinalTools · 0.2.0", None, true));
+            assert_eq!(shots().unwrap().iter().map(|s| (s.title.as_str(), s.picture.is_some())).collect::<Vec<_>>(), [("one", false), ("two", false)]);
+            let picture = Picture::from_premultiplied_bgra(1, 1, &[0, 0, 0, 255]).unwrap();
+            set(PluginsNow { pictures: ["a", "c"].map(|d| (d.repeat(64), picture.clone())).into(), ..n.clone() });
+            refresh();
+            assert_eq!((hero().picture, shots().unwrap()[1].picture.clone()), (Some(picture.clone()), Some(picture.clone())));
+            let (blocks, facts) = about();
+            assert_eq!(blocks.iter().map(|b| (b.title.as_str(), b.note.as_str(), b.lines.len())).collect::<Vec<_>>(), [(text::DOES, "", 2), (text::NEWS, "0.2.0 · 2026 年 12 月 4 日", 1)]);
+            assert_eq!(facts.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["开发者", "版本", "大小", "打开方式", "需要", "联网", "源代码"], "no fact without a word");
+            assert_eq!(facts[3].keys, ["echo"]);
+            click(ids::SOURCE);
+            assert_eq!(asked(), [PluginsAct::Source("echo".into())]);
+            // One made large, and the next.
+            let at = || if let Some(Sheet::Look { at, of, .. }) = drawn().sheet { Some((at, of)) } else { None };
+            did(Event::Choose(ids::SHOTS, 0));
+            did(Event::Choose(SHEET, 1));
+            assert_eq!(at(), Some((1, 2)));
+            did(Event::Choose(SHEET, 2));
+            assert_eq!(at(), None, "there is no third");
+            did(Event::Choose(ids::SHOTS, 0));
+            did(Event::Escape(SHEET));
+            assert_eq!(at(), None);
+            // An installed one an update waits for: what this update changes, from which version to which, and the
+            // person's own keywords.
+            set(PluginsNow { installed: vec![InstalledNow { keywords: vec!["回声".into()], update: Some(paged()), ..installed_now("echo", "0.1.0") }], ..n.clone() });
+            refresh();
+            let (blocks, facts) = about();
+            assert_eq!((blocks[1].title.as_str(), facts[3].keys.as_slice()), (text::THIS_UPDATE, ["回声".to_string()].as_slice()));
+            assert_eq!(hero().note, "FinalTools · 0.1.0 → 0.2.0 · 已安装");
+            assert_eq!(hero().buttons.iter().map(|b| (b.id, b.label.as_str())).collect::<Vec<_>>(), [(ids::GET, text::UPDATE), (ids::MANAGE, text::MANAGE)]);
+            click(ids::GET);
+            assert_eq!((asked(), asking()), (vec![], Some("更新「echo tool」？".into())));
+            click(ids::INSTALL);
+            assert_eq!(asked(), [install_of("echo", "0.2.0")]);
+            // One whose entry has no page shows its manifest's words, and no screenshots.
+            enter_of("unit");
+            assert_eq!((shots(), about().0[0].lines.as_slice()), (None, ["A test plug-in.".to_string()].as_slice()));
+        });
+    }
+
+    /// While the list is fetched again the pages keep the one they had; a plug-in no longer listed has no page.
+    #[test]
+    fn the_pages_keep_their_list_while_another_is_fetched() {
+        let n = PluginsNow { index: ready(vec![entry("echo", "0.2.0")]), ..now() };
+        with_fake(n.clone(), move || {
+            enter(PageId::PluginStore);
+            enter_of("echo");
+            set(PluginsNow { index: IndexNow::Fetching, busy: Some(text::LOADING.into()), ..n.clone() });
+            refresh();
+            assert!(says("echo tool") == 1 && !enabled(ids::GET));
+            assert!(create(PageId::PluginStore, true));
+            assert!(names() == ["echo"] && says(text::LOADING) == 1 && !enabled(ids::REFRESH));
+            enter_of("echo");
+            set(PluginsNow { index: ready(vec![entry("unit", "1.0.0")]), ..n.clone() });
+            refresh();
+            assert!(says(text::NOT_LISTED) == 1 && button(ids::GET).is_none());
+            click(ids::GET);
+            assert_eq!((asked(), asking()), (vec![], None));
+            set(PluginsNow { index: IndexNow::Failed(text::UNREACHABLE.into()), ..n });
+            refresh();
+            assert_eq!(says(text::UNREACHABLE), 1);
+            click(ids::RETRY);
+            assert_eq!(asked(), [PluginsAct::Refresh]);
         });
     }
 
@@ -1359,155 +1740,96 @@ pub(crate) mod tests {
     /// among them, or the step was for none. What is wrong whatever the plug-in stands at the top.
     #[test]
     fn a_step_is_told_on_its_own_row_once() {
-        let mut n = now();
-        n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0"), entry("unit", "1.0.0")], age_secs: 1, refresh_failed: None };
+        let n = PluginsNow { index: ready(vec![entry("echo", "0.2.0"), entry("unit", "1.0.0")]), ..now() };
         with_fake(n.clone(), move || {
-            assert!(create(PageId::PluginStore));
+            enter(PageId::PluginStore);
+            did(Event::Press(ids::STORE_LIST, 0));
             let busy = PluginsNow { busy: Some(text::downloading("echo tool")), busy_plugin: Some("echo".into()), alerts: vec![text::STATE_UNKNOWN.into()], ..n.clone() };
-            set(busy.clone());
+            set(busy);
             refresh();
-            let items = items_now();
-            let rows = offers(&items).0;
-            assert_eq!((&rows[0].end, &rows[1].end), (&act_of(text::FETCHING, false), &act_of(text::INSTALL, false)));
-            assert!(!texts(&items).contains(&text::downloading("echo tool")));
-            assert_eq!(items[0], kit::warn(text::STATE_UNKNOWN));
-            // The row opened meanwhile offers nothing.
-            assert!(event(&Event::Select(ids::STORE_LIST, 0)));
-            assert_eq!(button(&items_now(), ids::INSTALL).map(|b| (b.label, b.enabled)), Some((text::FETCHING.into(), false)));
-            assert!(event(&Event::Click(ids::INSTALL)) && asked().is_empty() && event(&Event::Click(ids::CLOSE)));
-            // Its row not shown: over the rows.
-            assert!(event(&Event::Typed(ids::SEARCH, "unit".into())));
-            assert!(items_now().contains(&kit::note(&text::downloading("echo tool"))));
+            assert_eq!(asking(), None, "no confirm while a step runs");
+            let rows = wares();
+            assert_eq!((&rows[0].end, &rows[1].end), (&Some(Act { label: text::FETCHING.into(), ..Act::default() }), &act_of(text::INSTALL, false)));
+            assert_eq!((rows[0].line.as_str(), says(&text::downloading("echo tool"))), (text::downloading("echo tool").as_str(), 0));
+            assert_eq!(drawn().items[0], kit::warn(text::STATE_UNKNOWN));
+            did(Event::Press(ids::STORE_LIST, 1));
+            assert_eq!((asked(), asking()), (vec![], None));
+            did(Event::Search("unit".into()));
+            assert_eq!(says(&text::downloading("echo tool")), 1, "its row not shown: over the rows");
             set(PluginsNow { outcome: Some(came("echo", false, text::DOWNLOAD_FAILED)), ..n.clone() });
             refresh();
-            assert!(items_now().contains(&kit::warn(text::DOWNLOAD_FAILED)));
-            assert!(event(&Event::Click(ids::CLEAR_SEARCH)));
-            let items = items_now();
-            assert!(!items.contains(&kit::warn(text::DOWNLOAD_FAILED)));
-            let rows = offers(&items).0;
-            assert_eq!((&rows[0].end, rows[0].under.as_slice()), (&act_of(text::INSTALL, true), [kit::warn(text::DOWNLOAD_FAILED)].as_slice()), "to be tried again");
+            assert_eq!(says(text::DOWNLOAD_FAILED), 1);
+            did(Event::Search(String::new()));
+            let row = wares().remove(0);
+            assert_eq!((says(text::DOWNLOAD_FAILED), row.line.as_str(), row.tone, row.end), (0, text::DOWNLOAD_FAILED, Tone::Warning, act_of(text::INSTALL, true)), "to be tried again");
+            enter_of("echo");
+            assert_eq!(says(text::DOWNLOAD_FAILED), 1, "and on its page");
             // Opened again it is still said if it failed, and no more if it was done.
-            for (ok, said) in [(false, 1), (true, 0)] {
+            for (ok, line) in [(false, "came"), (true, "A test plug-in.")] {
                 set(PluginsNow { outcome: Some(came("echo", ok, "came")), ..n.clone() });
                 forget();
-                assert!(create(PageId::PluginStore));
-                assert_eq!(offers(&items_now()).0[0].under.len(), said);
+                enter(PageId::PluginStore);
+                assert_eq!(wares()[0].line, line);
             }
             set(PluginsNow { outcome: Some(LastStep { plugin: None, ok: false, text: text::NOT_SAVED.into() }), ..n });
             refresh();
-            assert!(items_now().contains(&kit::warn(text::NOT_SAVED)));
-        });
-    }
-
-    /// 前往管理 names the plug-in of the open row, else the one just installed, and 已安装 chooses it.
-    #[test]
-    fn manage_goes_to_the_plug_in_on_the_installed_page() {
-        let mut n = now();
-        n.installed = vec![installed_now("echo", "0.2.0"), installed_now("unit", "1.0.0")];
-        n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0"), entry("unit", "1.0.0")], age_secs: 1, refresh_failed: None };
-        n.outcome = Some(came("echo", true, "x"));
-        with_fake(n, || {
-            assert!(create(PageId::PluginStore));
-            let manage = Event::Click(ids::MANAGE);
-            assert_eq!((to_manage(&manage).as_deref(), to_manage(&Event::Click(ids::CLOSE))), (Some("echo"), None));
-            assert!(event(&Event::Select(ids::STORE_LIST, 1)));
-            let items = items_now();
-            assert!(button(&items, ids::INSTALL).is_none() && button(&items, ids::MANAGE).is_some());
-            assert_eq!(button(&items, ids::CLOSE).unwrap().label, text::CLOSE);
-            assert_eq!(to_manage(&manage).as_deref(), Some("unit"));
-            assert!(create(PageId::PluginsInstalled));
-            choose_installed("unit");
-            assert_eq!(list_rows(&items_now(), ids::INSTALLED_LIST).1, Some(1));
-        });
-    }
-
-    #[test]
-    fn where_plug_ins_come_from_is_said_once() {
-        let mut n = now();
-        n.installed = vec![installed_now("unit", "1.0.0")];
-        n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0"), entry("unit", "1.0.0")], age_secs: 1, refresh_failed: None };
-        with_fake(n, || {
-            assert!(create(PageId::PluginStore));
-            let times = || texts(&items_now()).iter().filter(|t| *t == text::SOURCE).count();
-            assert_eq!(times(), 1);
-            for row in [0, 1] {
-                assert!(event(&Event::Select(ids::STORE_LIST, row)));
-                assert_eq!(times(), 1, "row {row}");
-            }
+            assert_eq!(says(text::NOT_SAVED), 1);
         });
     }
 
     #[test]
     fn the_store_page_says_why_it_does_not_connect_and_offers_nothing_then() {
-        let said = |line: Item| {
-            let items = items_now();
-            assert_eq!(flat(&items).iter().filter(|i| **i == line).count(), 1, "{line:?} in {items:?}");
-        };
-        with_fake(PluginsNow { store_allowed: false, ..now() }, move || {
-            assert!(create(PageId::PluginStore));
-            assert_eq!(asked(), [], "the switch is off: no fetch");
-            said(kit::warn(text::STORE_OFF));
-            let items = items_now();
-            assert!(!button(&items, ids::REFRESH).unwrap().enabled && button(&items, ids::RETRY).is_none());
-            assert!(event(&Event::Click(ids::REFRESH)));
-            assert_eq!(asked(), [], "nor on the button");
+        with_fake(PluginsNow { store_allowed: false, ..now() }, || {
+            enter(PageId::PluginStore);
+            assert!(asked().is_empty() && LOOKED.lock().unwrap().is_empty(), "the switch is off: no fetch");
+            assert!(says(text::STORE_OFF) == 1 && button(ids::RETRY).is_none());
+            click(ids::REFRESH);
+            assert_eq!(asked(), []);
         });
         // Turned off with a list in hand: the list stays, and offers nothing.
-        with_fake(PluginsNow { store_allowed: false, index: IndexNow::Ready { entries: vec![entry("echo", "0.2.0")], age_secs: 1, refresh_failed: None }, ..now() }, move || {
-            assert!(create(PageId::PluginStore));
-            said(kit::warn(text::STORE_OFF));
-            assert_eq!(offers(&items_now()).0[0].end, act_of(text::INSTALL, false));
-            assert!(event(&Event::Press(ids::STORE_LIST, 0)));
-            assert_eq!(offers(&items_now()).1, None);
-            assert!(event(&Event::Select(ids::STORE_LIST, 0)));
-            assert!(!button(&items_now(), ids::INSTALL).unwrap().enabled);
-            assert!(event(&Event::Click(ids::INSTALL)));
-            assert_eq!(asked(), []);
+        with_fake(PluginsNow { store_allowed: false, index: ready(vec![entry("echo", "0.2.0")]), ..now() }, || {
+            enter(PageId::PluginStore);
+            assert!(says(text::STORE_OFF) == 1 && !enabled(ids::REFRESH));
+            assert_eq!(wares()[0].end, act_of(text::INSTALL, false));
+            did(Event::Press(ids::STORE_LIST, 0));
+            assert_eq!((asked(), asking()), (vec![], None));
+            enter_of("echo");
+            assert!(says(text::STORE_OFF) == 1 && !enabled(ids::GET));
+            click(ids::GET);
+            assert!(asked().is_empty() && asking().is_none() && LOOKED.lock().unwrap().is_empty());
         });
-        with_fake(PluginsNow { offline: Some(text::DEV_BUILD.into()), ..now() }, move || {
-            assert!(create(PageId::PluginStore));
-            assert_eq!(asked(), []);
-            said(kit::warn(text::DEV_BUILD));
+        with_fake(PluginsNow { offline: Some(text::DEV_BUILD.into()), ..now() }, || {
+            enter(PageId::PluginStore);
+            assert_eq!((asked(), says(text::DEV_BUILD)), (vec![], 1));
         });
-        with_fake(PluginsNow { index: IndexNow::Fetching, busy: Some(text::LOADING.into()), ..now() }, move || {
-            assert!(create(PageId::PluginStore));
-            assert_eq!(asked(), [], "a fetch under way: not a second one");
-            said(kit::note(text::LOADING));
-            assert!(!button(&items_now(), ids::REFRESH).unwrap().enabled);
+        with_fake(PluginsNow { index: IndexNow::Fetching, busy: Some(text::LOADING.into()), ..now() }, || {
+            enter(PageId::PluginStore);
+            assert_eq!((asked(), says(text::LOADING)), (vec![], 1), "a fetch under way: not a second one");
         });
-        with_fake(PluginsNow { index: IndexNow::Failed(text::UNREACHABLE.into()), ..now() }, move || {
-            assert!(create(PageId::PluginStore));
-            assert_eq!(asked(), [], "a failed fetch is not retried on its own");
-            said(kit::warn(text::UNREACHABLE));
-            assert_eq!(button(&items_now(), ids::RETRY).unwrap().label, text::RETRY);
-            assert!(event(&Event::Click(ids::RETRY)));
+        with_fake(PluginsNow { index: IndexNow::Failed(text::UNREACHABLE.into()), ..now() }, || {
+            enter(PageId::PluginStore);
+            assert_eq!((asked(), says(text::UNREACHABLE)), (vec![], 1), "a failed fetch is not retried on its own");
+            assert_eq!(button(ids::RETRY).unwrap().label, text::RETRY);
+            click(ids::RETRY);
             assert_eq!(asked(), [PluginsAct::Refresh], "but on the button");
         });
     }
 
     #[test]
-    fn an_update_is_offered_where_the_index_is_newer_and_a_later_host_is_said() {
-        let mut n = now();
-        n.installed = vec![installed_now("echo", "0.1.0")];
+    fn a_later_or_an_earlier_host_is_said_on_the_row_and_there_is_nothing_to_install() {
+        let of = |id: &str, api| Entry { api, ..entry(id, "1.0.0") };
+        let n = PluginsNow { index: ready(vec![of("future", ft_plugin_core::API + 1), of("past", ft_plugin_core::API - 1)]), ..now() };
         with_fake(n, || {
-            assert!(create(PageId::PluginStore));
-            assert_eq!(asked(), [PluginsAct::Refresh]);
-            let row = offers(&items_now()).0.remove(0);
-            assert_eq!((row.detail.as_str(), row.end), ("0.1.0 → 0.2.0", act_of(text::UPDATE, true)));
-            assert!(event(&Event::Press(ids::STORE_LIST, 0)));
-            let b = button(&items_now(), ids::INSTALL).unwrap();
-            assert_eq!((b.label.as_str(), b.enabled), (text::CONFIRM_UPDATE, true));
-            // A plug-in for a later host API.
-            let mut later = entry("future", "1.0.0");
-            later.api = ft_plugin_core::API + 1;
-            with_live(|l| l.now.index = IndexNow::Ready { entries: vec![later], age_secs: 5, refresh_failed: None });
-            assert_eq!(offers(&items_now()).0[0].end, End::Mark(text::NEEDS_NEWER_MARK.into()));
-            assert!(event(&Event::Select(ids::STORE_LIST, 0)));
-            let items = items_now();
-            assert!(button(&items, ids::INSTALL).is_none() && button(&items, ids::CLOSE).is_some());
-            assert!(flat(&items).contains(&kit::warn(text::NEEDS_NEWER)));
-            assert!(event(&Event::Click(ids::INSTALL)));
-            assert_eq!(asked(), [], "there is nothing to install");
+            enter(PageId::PluginStore);
+            assert_eq!(wares().into_iter().map(|w| (w.line, w.end)).collect::<Vec<_>>(), [(text::NEEDS_NEWER.to_string(), None), (text::NOT_UPDATED.to_string(), None)]);
+            for (row, id, why) in [(0, "future", text::NEEDS_NEWER), (1, "past", text::NOT_UPDATED)] {
+                did(Event::Press(ids::STORE_LIST, row));
+                enter_of(id);
+                assert!(says(why) == 1 && button(ids::GET).is_none());
+                click(ids::GET);
+                assert!(create(PageId::PluginStore, true));
+            }
+            assert_eq!((asked(), asking()), (vec![], None));
         });
     }
 
@@ -1515,84 +1837,89 @@ pub(crate) mod tests {
     fn paused_builtin_stays_checked_and_can_resume_or_disable() {
         use ft_shot_core::watch::Status;
         with_fake(PluginsNow { shot: Status::Paused, ..now() }, || {
-            assert!(create(PageId::PluginsInstalled));
-            let checked = || items_now().iter().any(|i| matches!(i, Item::Switch { id: ids::SHOT, label, on: true } if label == "截图与贴图（内置）"));
-            assert!(checked());
-            let items = items_now();
-            assert_eq!(button(&items, ids::RESUME_SHOT).unwrap().label, "已暂停，点此重新启用");
-            for id in [ids::REMOVE, ids::UPDATE, ids::SAVE_KEYWORDS] {
-                assert!(button(&items, id).is_none());
-            }
-            assert!(event(&Event::Click(ids::RESUME_SHOT)));
-            assert!(checked());
-            assert!(button(&items_now(), ids::RESUME_SHOT).is_none());
-            assert!(event(&Event::Click(ids::SHOT)));
-            assert!(!checked());
+            let shown = || {
+                let mut out = Vec::new();
+                shot_items(&mut out);
+                out
+            };
+            let on = |on| kit::switch(ids::SHOT, SHOT_SWITCH, on);
+            assert_eq!(shown(), [on(true), kit::buttons([kit::button(ids::RESUME_SHOT, "已暂停，点此重新启用")])]);
+            assert!(shot_event(&Event::Click(ids::RESUME_SHOT)));
+            assert_eq!(shown(), [on(true)]);
+            assert!(shot_event(&Event::Click(ids::RESUME_SHOT)) && shot_event(&Event::Click(ids::SHOT)));
+            assert_eq!(shown(), [on(false)]);
             assert_eq!(asked(), [PluginsAct::Shot(true), PluginsAct::Shot(false)]);
+            assert!(!shot_event(&Event::Click(ids::ENABLE)));
         });
     }
 
+    /// 已安装: those an update waits for stand first, one is always chosen, and each thing done to it is asked of the app.
     #[test]
     fn the_installed_page_enables_disables_updates_and_removes_after_a_confirm() {
         let mut n = now();
         n.installed = vec![installed_now("echo", "0.1.0"), InstalledNow { update: Some(entry("unit", "1.1.0")), ..installed_now("unit", "1.0.0") }];
         with_fake(n, || {
-            assert!(create(PageId::PluginsInstalled));
+            enter(PageId::PluginsInstalled);
             assert_eq!(asked(), [], "the installed page opened: no fetch");
-            let items = items_now();
-            let (rows, selected) = list_rows(&items, ids::INSTALLED_LIST);
-            assert_eq!(rows, [("echo tool".to_string(), String::new()), ("unit tool".to_string(), text::UPDATE_MARK.to_string())]);
-            assert_eq!(selected, None);
-            assert_eq!(button(&items, ids::REMOVE), None);
-            // Row 0 chosen: 停用, no update, 移除….
-            assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
-            let items = items_now();
-            assert_eq!(button(&items, ids::ENABLE).unwrap().label, text::DISABLE);
-            assert!(!button(&items, ids::UPDATE).unwrap().enabled);
-            assert!(event(&Event::Click(ids::ENABLE)));
+            assert_eq!(column(), (vec![group(text::WITH_UPDATE, &[("unit tool", "1.0.0 → 1.1.0")]), group(text::INSTALLED, &[("echo tool", "0.1.0")])], Some(0)));
+            assert_eq!(current().unwrap().updates(), 1);
+            did(Event::Select(ids::INSTALLED_LIST, 1));
+            assert_eq!((column().1, switch(ids::ENABLE), button(ids::UPDATE)), (Some(1), Some(true), None));
+            assert_eq!(button(ids::OPEN).map(|b| b.strong), Some(true));
+            click(ids::UPDATE);
+            assert_eq!(asked(), [], "no update for this one");
+            click(ids::ENABLE);
             assert_eq!(asked(), [PluginsAct::Enable("echo".into(), false)]);
-            let items = items_now();
-            assert_eq!(button(&items, ids::ENABLE).unwrap().label, text::ENABLE);
-            assert_eq!(list_rows(&items, ids::INSTALLED_LIST).0[0].1, text::DISABLED_MARK);
+            assert_eq!((switch(ids::ENABLE), button(ids::OPEN)), (Some(false), None));
+            assert_eq!(column().0[1], group(text::INSTALLED, &[("echo tool", text::DISABLED_MARK)]));
             // A plug-in whose state is unknown (the list of plug-ins turned off not read): 状态未知, never shown on,
-            // and 停用/启用 not offered.
+            // and 启用 not offered.
             with_live(|l| l.now.installed[0].enabled = None);
-            let items = items_now();
-            assert_eq!(list_rows(&items, ids::INSTALLED_LIST).0[0].1, text::STATE_UNKNOWN_MARK);
-            assert!(!button(&items, ids::ENABLE).unwrap().enabled);
-            assert!(event(&Event::Click(ids::ENABLE)));
+            assert_eq!((column().0[1].clone(), switch(ids::ENABLE)), (group(text::INSTALLED, &[("echo tool", text::STATE_UNKNOWN_MARK)]), None));
+            click(ids::ENABLE);
             assert_eq!(asked(), [], "nothing to turn on or off");
-            with_live(|l| l.now.installed[0].enabled = Some(false));
-            assert!(event(&Event::Click(ids::UPDATE)));
-            assert_eq!(asked(), [], "no update for this row: the click does nothing");
-            // Row 1: the update button is live.
-            assert!(event(&Event::Select(ids::INSTALLED_LIST, 1)));
-            assert!(button(&items_now(), ids::UPDATE).unwrap().enabled);
-            let t = texts(&items_now());
-            assert!(t.contains(&text::SOURCE.to_string()) && t.contains(&text::TRUST.to_string()), "{t:?}");
-            assert!(event(&Event::Click(ids::UPDATE)));
-            assert_eq!(asked(), [PluginsAct::Install { id: "unit".into(), version: Version::parse("1.1.0").unwrap() }], "it goes on as it did: no second question");
-            // 移除… asks first; 取消 takes it back; 移除 does it, and the row is gone with its selection.
-            assert!(event(&Event::Click(ids::REMOVE)));
+            did(Event::Select(ids::INSTALLED_LIST, 0));
+            assert!(says(text::SOURCE) == 1 && says(text::TRUST) == 1 && enabled(ids::UPDATE));
+            click(ids::UPDATE);
+            assert_eq!(asked(), [install_of("unit", "1.1.0")], "what it does stood beside it: no second question");
+            // 移除… asks first; 取消 takes it back; 移除 does it, and the first of the others is chosen.
+            assert_eq!(column().1, Some(1));
+            click(ids::REMOVE);
             assert_eq!(asked(), []);
-            let items = items_now();
-            assert!(items.contains(&kit::warn(&text::confirm_remove("unit tool"))));
-            assert!(button(&items, ids::CONFIRM_REMOVE).is_some() && button(&items, ids::CANCEL_REMOVE).is_some());
-            assert!(!button(&items, ids::REMOVE).unwrap().enabled);
-            assert!(event(&Event::Click(ids::CANCEL_REMOVE)));
-            assert_eq!(button(&items_now(), ids::CONFIRM_REMOVE), None);
-            assert!(event(&Event::Click(ids::REMOVE)));
-            assert!(event(&Event::Click(ids::CONFIRM_REMOVE)));
+            assert!(says(&text::confirm_remove("unit tool")) == 1 && enabled(ids::CANCEL_REMOVE) && !enabled(ids::REMOVE));
+            click(ids::CANCEL_REMOVE);
+            assert_eq!(button(ids::CONFIRM_REMOVE), None);
+            click(ids::REMOVE);
+            did(Event::Select(ids::INSTALLED_LIST, 0));
+            assert_eq!(button(ids::CONFIRM_REMOVE), None, "a confirm is for the one it was asked of");
+            did(Event::Select(ids::INSTALLED_LIST, 1));
+            click(ids::REMOVE);
+            click(ids::CONFIRM_REMOVE);
             assert_eq!(asked(), [PluginsAct::Remove("unit".into())]);
-            let items = items_now();
-            let (rows, selected) = list_rows(&items, ids::INSTALLED_LIST);
-            assert_eq!(rows.len(), 1);
-            assert_eq!(selected, None);
-            assert_eq!(button(&items, ids::REMOVE), None, "nothing selected: no detail block");
-            assert!(texts(&items).contains(&"removed unit".to_string()));
-            // 检查插件更新 fetches the index.
-            assert!(event(&Event::Click(ids::CHECK_UPDATES)));
+            assert_eq!((column().0.len(), column().1, says("removed unit")), (1, Some(0), 1));
+            click(ids::CHECK_UPDATES);
             assert_eq!(asked(), [PluginsAct::Refresh]);
+            // The last one gone: the way to the store.
+            click(ids::REMOVE);
+            click(ids::CONFIRM_REMOVE);
+            assert!(drawn().aside.is_none() && says(text::EMPTY_INSTALLED) == 1 && enabled(ids::TO_STORE));
+        });
+    }
+
+    #[test]
+    fn a_search_over_the_installed_ones_chooses_the_first_found() {
+        let mut n = now();
+        n.installed = vec![installed_now("echo", "0.1.0"), InstalledNow { keywords: vec!["音量".into()], ..installed_now("unit", "1.0.0") }];
+        with_fake(n, || {
+            enter(PageId::PluginsInstalled);
+            did(Event::Typed(ids::FIND, "yl".into()));
+            assert_eq!(column(), (vec![group(text::INSTALLED, &[("unit tool", "1.0.0")])], Some(0)), "by a keyword's initials");
+            assert_eq!(says("unit tool"), 1);
+            did(Event::Typed(ids::FIND, "zzz".into()));
+            assert_eq!((column(), says(text::NO_MATCH), says("unit tool")), ((vec![], None), 1, 1));
+            did(Event::Escape(ids::FIND));
+            assert_eq!(column().1, Some(1));
+            assert!(!event(&Event::Escape(ids::FIND)), "none left: the window's");
         });
     }
 
@@ -1601,130 +1928,101 @@ pub(crate) mod tests {
         let mut n = now();
         n.installed = vec![installed_now("echo", "0.1.0")];
         with_fake(n, || {
-            assert!(create(PageId::PluginsInstalled));
-            assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
-            let items = items_now();
-            assert_eq!(field_value(&items, ids::KEYWORDS).as_deref(), Some("echo"));
-            assert!(!button(&items, ids::DEFAULT_KEYWORDS).unwrap().enabled, "the manifest's keywords: nothing to put back");
-            assert!(event(&Event::Typed(ids::KEYWORDS, "e 回声, e".into())));
-            assert!(event(&Event::Enter(ids::KEYWORDS)));
-            assert_eq!(asked(), [], "a repeat is refused before the app hears of it");
-            assert!(items_now().contains(&kit::warn(text::KEYWORDS_REFUSED)));
-            assert!(event(&Event::Typed(ids::KEYWORDS, "e 回声".into())));
-            assert!(event(&Event::Click(ids::SAVE_KEYWORDS)));
+            enter(PageId::PluginsInstalled);
+            assert_eq!(field_value(ids::KEYWORDS).as_deref(), Some("echo"));
+            assert!(!enabled(ids::DEFAULT_KEYWORDS), "the manifest's keywords: nothing to put back");
+            did(Event::Typed(ids::KEYWORDS, "e 回声, e".into()));
+            did(Event::Enter(ids::KEYWORDS));
+            assert_eq!((asked(), says(text::KEYWORDS_REFUSED)), (vec![], 1), "a repeat is refused before the app hears of it");
+            did(Event::Typed(ids::KEYWORDS, "e 回声".into()));
+            click(ids::SAVE_KEYWORDS);
             assert_eq!(asked(), [PluginsAct::Keywords("echo".into(), Some(vec!["e".into(), "回声".into()]))]);
-            let items = items_now();
-            assert!(items.contains(&kit::warn("")), "no refusal");
-            assert_eq!(field_value(&items, ids::KEYWORDS).as_deref(), Some("e 回声"));
-            assert!(button(&items, ids::DEFAULT_KEYWORDS).unwrap().enabled);
-            assert!(event(&Event::Click(ids::DEFAULT_KEYWORDS)));
+            assert_eq!((says(text::KEYWORDS_REFUSED), field_value(ids::KEYWORDS).as_deref()), (0, Some("e 回声")));
+            assert!(enabled(ids::DEFAULT_KEYWORDS));
+            click(ids::DEFAULT_KEYWORDS);
             assert_eq!(asked(), [PluginsAct::Keywords("echo".into(), None)]);
-            assert_eq!(field_value(&items_now(), ids::KEYWORDS).as_deref(), Some("echo"));
+            assert_eq!(field_value(ids::KEYWORDS).as_deref(), Some("echo"));
             // Esc puts the saved text back without saving.
-            assert!(event(&Event::Typed(ids::KEYWORDS, "typed".into())));
-            assert!(event(&Event::Escape(ids::KEYWORDS)));
-            assert_eq!(asked(), []);
-            assert_eq!(field_value(&items_now(), ids::KEYWORDS).as_deref(), Some("echo"));
+            did(Event::Typed(ids::KEYWORDS, "typed".into()));
+            did(Event::Escape(ids::KEYWORDS));
+            assert_eq!((asked(), field_value(ids::KEYWORDS).as_deref()), (vec![], Some("echo")));
         });
     }
 
     #[test]
     fn a_step_under_way_disables_the_buttons_and_a_refresh_keeps_the_selection() {
         let mut n = now();
-        n.installed = vec![installed_now("echo", "0.1.0")];
-        n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0")], age_secs: 1, refresh_failed: None };
+        n.installed = vec![installed_now("unit", "1.0.0"), installed_now("echo", "0.1.0")];
         with_fake(n, || {
-            assert!(create(PageId::PluginsInstalled));
-            assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
+            enter(PageId::PluginsInstalled);
+            choose_installed("echo");
+            click(ids::REMOVE);
             set(PluginsNow { busy: Some(text::downloading("echo tool")), ..current().unwrap() });
             refresh();
-            let items = items_now();
-            assert!(!button(&items, ids::ENABLE).unwrap().enabled && !button(&items, ids::REMOVE).unwrap().enabled && !button(&items, ids::SAVE_KEYWORDS).unwrap().enabled);
-            assert!(texts(&items).contains(&text::downloading("echo tool")));
-            assert_eq!(list_rows(&items, ids::INSTALLED_LIST).1, Some(0), "the selection survives a refresh");
-            assert!(event(&Event::Click(ids::REMOVE)));
-            assert_eq!(button(&items_now(), ids::CONFIRM_REMOVE), None, "no confirm while a step runs");
-            // The step ended with the plug-in gone: the selection goes with it.
-            set(PluginsNow { busy: None, installed: vec![], outcome: Some(came("echo", true, "x")), ..current().unwrap() });
+            assert_eq!(button(ids::CONFIRM_REMOVE), None, "no confirm while a step runs");
+            for id in [ids::REMOVE, ids::SAVE_KEYWORDS, ids::CHECK_UPDATES] {
+                assert!(!enabled(id), "{id}");
+                click(id);
+            }
+            click(ids::ENABLE);
+            assert_eq!((asked(), button(ids::CONFIRM_REMOVE)), (vec![], None));
+            assert_eq!((says(&text::downloading("echo tool")), column().1), (1, Some(1)));
+            set(PluginsNow { busy: None, installed: vec![installed_now("unit", "1.0.0")], outcome: Some(came("echo", true, "x")), ..current().unwrap() });
             refresh();
-            assert_eq!(list_rows(&items_now(), ids::INSTALLED_LIST).1, None);
+            assert_eq!((column().1, field_value(ids::KEYWORDS).as_deref()), (Some(0), Some("unit")), "it is gone: the first of the others");
         });
     }
+
     #[test]
     fn an_update_that_starts_to_run_all_the_time_says_so_and_asks_first_on_either_page() {
         let newer = entry_with("echo", "0.2.0", true);
+        let said = text::starts_to_stay("echo tool", &newer.version);
         let mut n = now();
-        n.installed = vec![InstalledNow { update: Some(newer.clone()), ..installed_now("echo", "0.1.0") }];
-        n.index = IndexNow::Ready { entries: vec![newer.clone()], age_secs: 1, refresh_failed: None };
-        let newer = newer.clone();
-        with_fake(n, move || {
-            // 已安装: that the new version runs all the time, the source and what a plug-in can do, before anything.
-            assert!(create(PageId::PluginsInstalled));
-            assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
-            let items = items_now();
-            let t = texts(&items);
-            assert!(t.contains(&text::BACKGROUND.to_string()) && t.contains(&text::SOURCE.to_string()) && t.contains(&text::TRUST.to_string()), "{t:?}");
-            // 更新 asks; nothing is fetched yet.
-            assert!(event(&Event::Click(ids::UPDATE)));
-            assert_eq!(asked(), []);
-            let items = items_now();
-            assert!(items.contains(&kit::warn(&text::confirm_update("echo tool", &newer.version))));
-            assert!(button(&items, ids::CONFIRM_UPDATE).unwrap().enabled && button(&items, ids::CANCEL_UPDATE).is_some());
-            assert!(!button(&items, ids::UPDATE).unwrap().enabled, "no second confirm over the first");
-            // 取消 takes it back; 更新 again and 确认更新 installs the version shown.
-            assert!(event(&Event::Click(ids::CANCEL_UPDATE)));
-            assert_eq!(button(&items_now(), ids::CONFIRM_UPDATE), None);
-            assert_eq!(asked(), []);
-            assert!(event(&Event::Click(ids::UPDATE)));
-            assert!(event(&Event::Click(ids::CONFIRM_UPDATE)));
-            assert_eq!(asked(), [PluginsAct::Install { id: "echo".into(), version: newer.version }]);
-            assert_eq!(button(&items_now(), ids::CONFIRM_UPDATE), None, "the confirm is gone with the update done");
-        });
-        let mut n = now();
-        n.installed = vec![InstalledNow { update: Some(newer.clone()), ..installed_now("echo", "0.1.0") }];
-        n.index = IndexNow::Ready { entries: vec![newer.clone()], age_secs: 1, refresh_failed: None };
-        let newer = newer.clone();
-        with_fake(n, move || {
-            // 商店: the one confirm there is says it too.
-            assert!(create(PageId::PluginStore));
-            assert_eq!(offers(&items_now()).0[0].tags, [text::BACKGROUND_TAG]);
-            assert!(event(&Event::Press(ids::STORE_LIST, 0)));
-            assert_eq!(asked(), []);
-            let items = items_now();
-            assert!(flat(&items).contains(&kit::warn(&text::confirm_update("echo tool", &newer.version))));
-            assert!(!texts(&items).contains(&text::BACKGROUND.to_string()), "once");
-            // The list is fetched again: the row waits for it. It changed (a newer version listed): the row closes, and
-            // installs nothing.
-            let was = current().unwrap();
-            set(PluginsNow { index: IndexNow::Fetching, ..was.clone() });
-            refresh();
-            assert!(offers(&items_now()).1.is_none() && event(&Event::Click(ids::INSTALL)) && asked().is_empty());
-            set(was.clone());
-            refresh();
-            assert_eq!(offers(&items_now()).1, Some(0));
-            let newest = entry_with("echo", "0.3.0", true);
-            set(PluginsNow { installed: vec![InstalledNow { update: Some(newest.clone()), ..installed_now("echo", "0.1.0") }], index: IndexNow::Ready { entries: vec![newest], age_secs: 0, refresh_failed: None }, ..was });
-            refresh();
-            assert_eq!(offers(&items_now()).1, None);
-            assert!(event(&Event::Click(ids::INSTALL)));
-            assert_eq!(asked(), []);
-        });
+        n.index = ready(vec![newer.clone()]);
+        let with_update = PluginsNow { installed: vec![InstalledNow { update: Some(newer.clone()), ..installed_now("echo", "0.1.0") }], ..n.clone() };
+        // One made for an earlier FinalTools never ran all the time.
+        let outdated = PluginsNow { broken: vec![BrokenNow { outdated: true, ..broken_now("echo", Some(newer.clone())) }], ..n };
+        for (n, get) in [(with_update, ids::UPDATE), (outdated, ids::REINSTALL)] {
+            let (said, first) = (said.clone(), n.clone());
+            with_fake(n, move || {
+                enter(PageId::PluginsInstalled);
+                assert!(says(text::BACKGROUND) == 1 && says(text::TRUST) == 1);
+                click(get);
+                assert_eq!((asked(), asking(), says(&said)), (vec![], Some("更新「echo tool」？".into()), 1));
+                click(ids::CLOSE);
+                click(ids::INSTALL);
+                assert_eq!((asked(), asking()), (vec![], None));
+                click(get);
+                refresh();
+                click(ids::INSTALL);
+                assert_eq!(asked(), [install_of("echo", "0.2.0")]);
+                // The store says it in the same place.
+                set(first.clone());
+                forget();
+                enter(PageId::PluginStore);
+                did(Event::Press(ids::STORE_LIST, 0));
+                assert_eq!((asked(), says(&said), says(text::BACKGROUND)), (vec![], 1, 0), "once");
+                // The list changed under it (a newer version listed): it goes, and installs nothing.
+                set(PluginsNow { index: ready(vec![entry_with("echo", "0.3.0", true)]), ..first });
+                refresh();
+                click(ids::INSTALL);
+                assert_eq!((asked(), asking()), (vec![], None));
+            });
+        }
     }
 
     #[test]
     fn a_failed_refresh_keeps_the_list_and_says_it_failed() {
         let mut n = now();
+        n.installed = vec![installed_now("echo", "0.2.0")];
         n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0")], age_secs: 60, refresh_failed: Some(text::UNREACHABLE.into()) };
         with_fake(n, || {
-            assert!(create(PageId::PluginStore));
+            enter(PageId::PluginStore);
             assert_eq!(asked(), [], "a list in hand: not fetched on opening");
-            let items = items_now();
-            assert!(items.contains(&kit::warn(&text::refresh_failed(text::UNREACHABLE))));
-            assert_eq!(offers(&items).0.len(), 1, "the old list stays");
-            assert!(button(&items, ids::REFRESH).unwrap().enabled);
-            forget();
-            assert!(create(PageId::PluginsInstalled));
-            assert!(items_now().contains(&kit::warn(&text::refresh_failed(text::UNREACHABLE))), "检查插件更新 failing says so too");
+            let failed = text::refresh_failed(text::UNREACHABLE);
+            assert!(says(&failed) == 1 && names() == ["echo"] && enabled(ids::REFRESH));
+            enter(PageId::PluginsInstalled);
+            assert_eq!(says(&failed), 1, "检查插件更新 failing says so too");
         });
     }
 
@@ -1733,172 +2031,95 @@ pub(crate) mod tests {
         with_fake(now(), || {
             leave();
             assert_eq!(*LEFT.lock().unwrap(), 0, "no 插件 page shown: nothing to stop");
-            assert!(create(PageId::PluginStore));
+            enter(PageId::PluginStore);
             assert_eq!(asked(), [PluginsAct::Refresh]);
             leave();
             assert_eq!(*LEFT.lock().unwrap(), 1);
-            assert!(items_now().is_empty(), "the pages' state is gone");
+            assert!(drawn().items.is_empty(), "the pages' state is gone");
             leave();
             assert_eq!(*LEFT.lock().unwrap(), 1);
+            assert!(!create(PageId::PluginPage, false), "no plug-in to show");
         });
     }
 
     #[test]
     fn a_plug_in_that_does_not_load_stands_apart_and_offers_reinstall_or_remove() {
-        // The index lists it at a version that runs all the time: no update from 0.0.0, no confirm that could come to
-        // nothing.
+        // The index lists it at a version that runs all the time: no update from 0.0.0.
         let listed = entry_with("echo", "0.2.0", true);
         let mut n = now();
         n.installed = vec![installed_now("unit", "1.0.0")];
         n.broken = vec![broken_now("echo", Some(listed.clone()))];
-        n.index = IndexNow::Ready { entries: vec![listed.clone(), entry("unit", "1.0.0")], age_secs: 1, refresh_failed: None };
-        with_fake(n.clone(), move || {
-            assert!(create(PageId::PluginsInstalled));
-            let items = items_now();
-            let (rows, _) = list_rows(&items, ids::INSTALLED_LIST);
-            assert_eq!(rows, [("unit tool".to_string(), String::new()), ("echo".to_string(), text::BROKEN_MARK.to_string())], "after the ones that load");
-            assert!(event(&Event::Select(ids::INSTALLED_LIST, 1)));
-            let items = items_now();
-            let t = texts(&items);
-            assert!(items.contains(&kit::warn(&text::broken_line("plugin.json: no"))), "{t:?}");
-            assert!(t.contains(&text::reinstall_line(&listed.version)) && t.contains(&text::BACKGROUND.to_string()), "{t:?}");
-            assert!(t.contains(&text::SOURCE.to_string()) && t.contains(&text::TRUST.to_string()));
-            assert!(!t.iter().any(|t| t.starts_with("版本")), "no version: {t:?}");
-            assert_eq!((button(&items, ids::ENABLE), button(&items, ids::UPDATE), field_value(&items, ids::KEYWORDS)), (None, None, None), "nothing to enable, update or name");
-            let b = button(&items, ids::REINSTALL).unwrap();
-            assert_eq!((b.label.as_str(), b.enabled), (text::REINSTALL, true));
-            assert!(button(&items, ids::REMOVE).unwrap().enabled);
-            // Clicks on what is not there do nothing.
-            for id in [ids::ENABLE, ids::UPDATE, ids::SAVE_KEYWORDS, ids::DEFAULT_KEYWORDS, ids::CONFIRM_UPDATE] {
-                assert!(event(&Event::Click(id)));
+        n.index = ready(vec![listed.clone(), entry("unit", "1.0.0")]);
+        let first = n.clone();
+        with_fake(n, move || {
+            enter(PageId::PluginsInstalled);
+            assert_eq!(column().0, [group(text::INSTALLED, &[("unit tool", "1.0.0"), ("echo tool", text::BROKEN_MARK)])], "after the ones that load");
+            choose_installed("echo");
+            for line in [text::broken_line("plugin.json: no").as_str(), &text::reinstall_line(&listed.version), text::BACKGROUND, text::SOURCE, text::TRUST] {
+                assert_eq!(says(line), 1, "{line}");
             }
-            assert_eq!(asked(), []);
-            // 重新安装 asks the app for the index's version, at once: the page showed what it does.
-            assert!(event(&Event::Click(ids::REINSTALL)));
-            assert_eq!(asked(), [PluginsAct::Install { id: "echo".into(), version: listed.version }]);
-            assert_eq!(list_rows(&items_now(), ids::INSTALLED_LIST).0[1], ("echo tool".to_string(), String::new()), "it loads now, and stays selected");
-            assert_eq!(list_rows(&items_now(), ids::INSTALLED_LIST).1, Some(1));
-        });
-        // 移除 asks first, then removes; the selection goes with the row.
-        with_fake(n.clone(), || {
-            assert!(create(PageId::PluginsInstalled));
-            assert!(event(&Event::Select(ids::INSTALLED_LIST, 1)));
-            assert!(event(&Event::Click(ids::REMOVE)));
-            let items = items_now();
-            assert!(items.contains(&kit::warn(&text::confirm_remove("echo"))));
-            assert!(!button(&items, ids::REINSTALL).unwrap().enabled, "not under the confirm");
-            assert!(event(&Event::Click(ids::CONFIRM_REMOVE)));
+            assert_eq!((switch(ids::ENABLE), button(ids::UPDATE), field_value(ids::KEYWORDS)), (None, None, None), "nothing to enable, update or name");
+            for id in [ids::ENABLE, ids::STAYS, ids::UPDATE, ids::SAVE_KEYWORDS, ids::DEFAULT_KEYWORDS] {
+                click(id);
+            }
+            assert_eq!(asked(), [], "what is not there does nothing");
+            assert_eq!(button(ids::REINSTALL).map(|b| (b.label, b.enabled)), Some((text::REINSTALL.into(), true)));
+            click(ids::REINSTALL);
+            assert_eq!(asked(), [install_of("echo", "0.2.0")]);
+            assert_eq!((column().1, says("echo tool")), (Some(1), 1), "it loads now, and stays chosen");
+            // 移除 asks first, then removes.
+            set(first.clone());
+            refresh();
+            click(ids::REMOVE);
+            assert!(says(&text::confirm_remove("echo tool")) == 1 && !enabled(ids::REINSTALL), "not under the confirm");
+            click(ids::CONFIRM_REMOVE);
             assert_eq!(asked(), [PluginsAct::Remove("echo".into())]);
-            assert_eq!(list_rows(&items_now(), ids::INSTALLED_LIST), (vec![("unit tool".to_string(), String::new())], None));
-        });
-        // The store page: a reinstall, never an update.
-        with_fake(n.clone(), || {
-            assert!(create(PageId::PluginStore));
-            let row = offers(&items_now()).0.remove(0);
-            assert_eq!((row.detail.as_str(), row.tags, row.end), ("0.2.0", vec![text::BACKGROUND_TAG.to_string(), text::BROKEN_MARK.to_string()], act_of(text::REINSTALL, true)));
-            assert!(event(&Event::Press(ids::STORE_LIST, 0)));
-            let items = flat(&items_now());
-            assert!(items.contains(&kit::warn(&text::broken_line("plugin.json: no"))) && items.contains(&kit::text(text::BACKGROUND)));
-            let b = button(&items, ids::INSTALL).unwrap();
-            assert_eq!((b.label.as_str(), b.enabled), (text::CONFIRM_REINSTALL, true));
-            assert!(event(&Event::Click(ids::INSTALL)));
-            assert_eq!(asked(), [PluginsAct::Install { id: "echo".into(), version: Version::parse("0.2.0").unwrap() }]);
+            assert_eq!(column(), (vec![group(text::INSTALLED, &[("unit tool", "1.0.0")])], Some(0)));
+            // The store: a reinstall, never an update.
+            set(first.clone());
+            forget();
+            enter(PageId::PluginStore);
+            let row = wares().remove(0);
+            assert_eq!((row.line, row.tone, row.end), (text::broken_line("plugin.json: no"), Tone::Warning, act_of(text::REINSTALL, true)));
+            did(Event::Press(ids::STORE_LIST, 0));
+            assert_eq!((asking(), says(text::BACKGROUND)), (Some("重新安装「echo tool」？".into()), 1));
+            click(ids::INSTALL);
+            assert_eq!(asked(), [install_of("echo", "0.2.0")]);
         });
         // Nothing to reinstall: the line says why, and 移除 is the one button. No list yet; a list without it; a
         // list whose version this build does not run.
-        let mut later = entry("echo", "1.0.0");
-        later.api = ft_plugin_core::API + 1;
+        let later = Entry { api: ft_plugin_core::API + 1, ..entry("echo", "1.0.0") };
         let cases = [
-            (IndexNow::NotFetched, None, kit::note(text::REINSTALL_NEEDS_LIST)),
-            (IndexNow::Ready { entries: vec![entry("unit", "1.0.0")], age_secs: 1, refresh_failed: None }, None, kit::note(text::NOT_IN_STORE)),
-            (IndexNow::Ready { entries: vec![later.clone()], age_secs: 1, refresh_failed: None }, Some(later), kit::warn(text::NEEDS_NEWER)),
+            (IndexNow::NotFetched, None, text::REINSTALL_NEEDS_LIST),
+            (ready(vec![entry("unit", "1.0.0")]), None, text::NOT_IN_STORE),
+            (ready(vec![later.clone()]), Some(later), text::NEEDS_NEWER),
         ];
         for (index, listed, line) in cases {
-            let n = PluginsNow { index, broken: vec![broken_now("echo", listed)], ..now() };
-            with_fake(n, move || {
-                assert!(create(PageId::PluginsInstalled));
-                assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
-                let items = items_now();
-                assert!(items.contains(&line), "{line:?} in {items:?}");
-                assert_eq!(button(&items, ids::REINSTALL), None);
-                assert!(button(&items, ids::REMOVE).unwrap().enabled);
-                assert!(event(&Event::Click(ids::REINSTALL)));
+            with_fake(PluginsNow { index, broken: vec![broken_now("echo", listed)], ..now() }, move || {
+                enter(PageId::PluginsInstalled);
+                assert_eq!((says(line), button(ids::REINSTALL), enabled(ids::REMOVE)), (1, None, true), "{line}");
+                click(ids::REINSTALL);
                 assert_eq!(asked(), []);
             });
         }
     }
 
     #[test]
-    fn a_plug_in_for_an_earlier_finaltools_offers_an_update_and_one_nobody_updated_is_not_installed() {
+    fn a_plug_in_for_an_earlier_finaltools_waits_for_its_update() {
         let mut n = now();
         n.broken = vec![BrokenNow { outdated: true, ..broken_now("echo", Some(entry("echo", "0.2.0"))) }];
-        let mut old = entry("unit", "1.0.0");
-        old.api = ft_plugin_core::API - 1;
-        n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0"), old], age_secs: 1, refresh_failed: None };
-        with_fake(n.clone(), || {
-            assert!(create(PageId::PluginsInstalled));
-            assert_eq!(list_rows(&items_now(), ids::INSTALLED_LIST).0, [("echo".to_string(), text::OUTDATED_MARK.to_string())]);
-            assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
-            let items = items_now();
-            assert!(items.contains(&kit::warn(text::OUTDATED)) && texts(&items).contains(&text::update_line(&Version::parse("0.2.0").unwrap())));
-            assert_eq!(button(&items, ids::REINSTALL).unwrap().label, text::UPDATE);
-            assert!(event(&Event::Click(ids::REINSTALL)));
-            assert_eq!(asked(), [PluginsAct::Install { id: "echo".into(), version: Version::parse("0.2.0").unwrap() }]);
-        });
+        n.index = ready(vec![entry("echo", "0.2.0")]);
         with_fake(n, || {
-            assert!(create(PageId::PluginStore));
-            let row = offers(&items_now()).0.remove(0);
-            assert_eq!((row.tags, row.end), (vec![text::OUTDATED_MARK.to_string()], act_of(text::UPDATE, true)));
-            assert_eq!(offers(&items_now()).0[1].end, End::Mark(text::NOT_UPDATED_MARK.into()));
-            assert!(event(&Event::Select(ids::STORE_LIST, 1)));
-            let items = items_now();
-            assert!(flat(&items).contains(&kit::warn(text::NOT_UPDATED)) && button(&items, ids::INSTALL).is_none());
-            assert!(event(&Event::Click(ids::INSTALL)));
-            assert_eq!(asked(), []);
+            assert_eq!(current().unwrap().updates(), 1);
+            enter(PageId::PluginStore);
+            assert_eq!((wares()[0].line.as_str(), wares()[0].end.clone()), (text::OUTDATED, act_of(text::UPDATE, true)));
+            enter(PageId::PluginsInstalled);
+            assert_eq!(column().0, [group(text::WITH_UPDATE, &[("echo tool", text::OUTDATED_MARK)])]);
+            assert!(says(text::OUTDATED) == 1 && says(&text::update_line(&Version::parse("0.2.0").unwrap())) == 1);
+            assert_eq!(button(ids::REINSTALL).unwrap().label, text::UPDATE);
+            click(ids::REINSTALL);
+            assert_eq!(asked(), [install_of("echo", "0.2.0")]);
         });
-    }
-
-    #[test]
-    fn an_update_of_one_for_an_earlier_finaltools_that_starts_to_run_all_the_time_asks_first() {
-        let newer = entry_with("echo", "0.2.0", true);
-        let mut n = now();
-        n.broken = vec![BrokenNow { outdated: true, ..broken_now("echo", Some(newer.clone())) }];
-        n.index = IndexNow::Ready { entries: vec![newer.clone()], age_secs: 1, refresh_failed: None };
-        let version = newer.version;
-        with_fake(n.clone(), move || {
-            assert!(create(PageId::PluginsInstalled));
-            assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
-            assert!(event(&Event::Click(ids::REINSTALL)));
-            assert_eq!(asked(), []);
-            refresh();
-            let items = items_now();
-            assert!(items.contains(&kit::warn(&text::confirm_update("echo tool", &version))));
-            assert!(!button(&items, ids::REINSTALL).unwrap().enabled);
-            assert!(event(&Event::Click(ids::CONFIRM_UPDATE)));
-            assert_eq!(asked(), [PluginsAct::Install { id: "echo".into(), version }]);
-        });
-        with_fake(n, move || {
-            assert!(create(PageId::PluginStore));
-            assert!(event(&Event::Press(ids::STORE_LIST, 0)));
-            assert!(flat(&items_now()).contains(&kit::warn(&text::confirm_update("echo tool", &version))));
-            assert!(event(&Event::Click(ids::INSTALL)));
-            assert_eq!(asked(), [PluginsAct::Install { id: "echo".into(), version }]);
-        });
-    }
-
-    #[test]
-    fn that_a_plug_in_runs_all_the_time_is_said_once() {
-        for (runs, will, times) in [(true, None, 0), (true, Some(true), 1), (true, Some(false), 0), (false, Some(true), 1), (false, Some(false), 0)] {
-            let mut n = now();
-            n.installed = vec![InstalledNow { background: runs, update: will.map(|b| entry_with("echo", "0.2.0", b)), ..installed_now("echo", "0.1.0") }];
-            with_fake(n, move || {
-                assert!(create(PageId::PluginsInstalled));
-                assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
-                assert_eq!(texts(&items_now()).iter().filter(|t| *t == text::BACKGROUND).count(), times, "{runs} {will:?}");
-                // Of the one installed the switch says it.
-                assert_eq!(items_now().contains(&kit::switch(ids::STAYS, text::STAYS, true)), runs, "{runs} {will:?}");
-            });
-        }
     }
 
     #[test]
@@ -1906,21 +2127,21 @@ pub(crate) mod tests {
         let mut n = now();
         n.installed = vec![InstalledNow { background: true, running: true, memory: Some(3 << 19), ..installed_now("echo", "0.1.0") }, installed_now("unit", "0.1.0")];
         with_fake(n, || {
-            assert!(create(PageId::PluginsInstalled));
-            assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
-            assert!(texts(&items_now()).contains(&"正在运行，占用内存 1.5 MB。".to_string()));
-            assert!(event(&Event::Click(ids::END)));
+            enter(PageId::PluginsInstalled);
+            assert_eq!((says("正在运行，占用内存 1.5 MB。"), switch(ids::STAYS)), (1, Some(true)));
+            assert_eq!(says(text::BACKGROUND), 0, "of the one installed the switch says it");
+            click(ids::END);
             assert_eq!(asked(), [PluginsAct::End("echo".into())]);
-            assert!(texts(&items_now()).contains(&text::NOT_RUNNING.to_string()) && button(&items_now(), ids::END).is_none());
-            assert!(event(&Event::Click(ids::END)));
+            assert!(says(text::NOT_RUNNING) == 1 && button(ids::END).is_none());
+            click(ids::END);
             assert_eq!(asked(), [], "there is nothing to end");
-            assert!(event(&Event::Click(ids::STAYS)));
-            assert_eq!(asked(), [PluginsAct::Background("echo".into(), false)]);
-            assert!(!texts(&items_now()).contains(&text::NOT_RUNNING.to_string()));
+            click(ids::STAYS);
+            assert_eq!((asked(), says(text::NOT_RUNNING)), (vec![PluginsAct::Background("echo".into(), false)], 0));
             // One that has a panel alone has neither.
-            assert!(event(&Event::Select(ids::INSTALLED_LIST, 1)));
-            assert!(event(&Event::Click(ids::STAYS)) && event(&Event::Click(ids::END)));
-            assert_eq!(asked(), []);
+            did(Event::Select(ids::INSTALLED_LIST, 1));
+            click(ids::STAYS);
+            click(ids::END);
+            assert_eq!((asked(), switch(ids::STAYS)), (vec![], None));
         });
     }
 
@@ -1929,7 +2150,7 @@ pub(crate) mod tests {
         let mut n = now();
         n.installed = vec![InstalledNow { running: true, memory: Some(1), ..installed_now("echo", "0.1.0") }];
         with_fake(n, || {
-            assert!(create(PageId::PluginsInstalled));
+            enter(PageId::PluginsInstalled);
             assert!(!look());
             let mut n = current().unwrap();
             n.installed[0].memory = Some(2);
@@ -1943,89 +2164,75 @@ pub(crate) mod tests {
         let mut n = now();
         n.installed = vec![InstalledNow { hand_made: true, may_run: false, ..installed_now("echo", "0.1.0") }];
         with_fake(n, || {
-            assert!(create(PageId::PluginsInstalled));
-            assert_eq!(list_rows(&items_now(), ids::INSTALLED_LIST).0[0].1, text::HAND_MADE_MARK);
-            assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
-            let items = items_now();
-            assert!(texts(&items).contains(&text::HAND_MADE.to_string()) && items.contains(&kit::warn(text::TRUST)));
-            assert!(event(&Event::Click(ids::ALLOW)));
+            enter(PageId::PluginsInstalled);
+            assert_eq!(column().0, [group(text::INSTALLED, &[("echo tool", text::HAND_MADE_MARK)])]);
+            assert!(says(text::HAND_MADE) == 1 && says(text::TRUST) == 1 && button(ids::OPEN).is_none());
+            click(ids::ALLOW);
             assert_eq!(asked(), [PluginsAct::Allow { id: "echo".into(), place: "1".into() }]);
-            let items = items_now();
-            assert_eq!((button(&items, ids::ALLOW), list_rows(&items, ids::INSTALLED_LIST).0[0].1.as_str()), (None, ""));
-            assert!(texts(&items).contains(&text::HAND_MADE.to_string()), "it still says where it came from");
-            assert!(event(&Event::Click(ids::ALLOW)));
+            assert_eq!((button(ids::ALLOW), says(text::HAND_MADE), enabled(ids::OPEN)), (None, 1, true), "it still says where it came from");
+            click(ids::ALLOW);
             assert_eq!(asked(), []);
         });
     }
 
-    /// Every enabled button of the two pages comes to something: an act asked of the app, or a confirm opened (whose
-    /// own buttons act). Every page state the tests above set up, every row selected, every button pressed.
+    /// Every enabled button of the pages comes to something: an act asked of the app, another page, or a confirm
+    /// opened, whose own button acts.
     #[test]
     fn every_enabled_button_comes_to_something() {
         let newer = entry_with("echo", "0.2.0", true);
         let mut n = now();
         n.installed = vec![InstalledNow { update: Some(newer.clone()), ..installed_now("echo", "0.1.0") }, InstalledNow { custom_keywords: true, enabled: None, hand_made: true, may_run: false, ..installed_now("unit", "1.0.0") }];
         n.broken = vec![BrokenNow { outdated: true, ..broken_now("gone", Some(entry("gone", "1.0.0"))) }, broken_now("lost", None)];
-        n.index = IndexNow::Ready { entries: vec![newer, entry("unit", "1.0.0"), entry("gone", "1.0.0"), entry("new", "1.0.0")], age_secs: 1, refresh_failed: None };
-        fn list_of(page: PageId) -> Id {
-            if page == PageId::PluginStore { ids::STORE_LIST } else { ids::INSTALLED_LIST }
-        }
-        fn enabled_buttons() -> Vec<Id> {
-            flat(&items_now()).into_iter().filter_map(|i| if let Item::Buttons(b) = i { Some(b) } else { None }).flatten().filter(|b| b.enabled).map(|b| b.id).collect()
-        }
-        let mut pressed = 0;
-        for page in [PageId::PluginStore, PageId::PluginsInstalled] {
-            for row in 0..4 {
-                with_fake(n.clone(), move || {
-                    assert!(create(page));
-                    assert!(event(&Event::Select(list_of(page), row)));
-                    *ENABLED.lock().unwrap() = enabled_buttons();
-                });
-                let all = std::mem::take(&mut *ENABLED.lock().unwrap());
-                for id in all {
-                    with_fake(n.clone(), move || {
-                        assert!(create(page));
-                        asked();
-                        assert!(event(&Event::Select(list_of(page), row)));
-                        assert!(event(&Event::Click(id)));
-                        let opened = with_live(|l| l.confirm_update.is_some() || l.confirm_remove.is_some()).unwrap_or(false);
-                        let closed = id == ids::CLOSE && offers(&items_now()).1.is_none();
-                        let goes = to_manage(&Event::Click(id)).is_some();
-                        assert!(!asked().is_empty() || opened || closed || goes, "{page:?} row {row}: button {id} came to nothing");
-                        // A confirm's own buttons act too.
-                        for confirm in enabled_buttons().into_iter().filter(|b| *b == ids::CONFIRM_UPDATE || *b == ids::CONFIRM_REMOVE) {
-                            assert!(event(&Event::Click(confirm)));
-                            assert!(!asked().is_empty(), "{page:?} row {row}: the confirm {confirm} came to nothing");
-                        }
-                    });
+        n.index = ready(vec![newer, entry("unit", "1.0.0"), entry("gone", "1.0.0"), entry("new", "1.0.0")]);
+        with_fake(n.clone(), move || {
+            let buttons = || all().into_iter().filter_map(|i| if let Item::Buttons(b) = i { Some(b) } else { None }).flatten().filter(|b| b.enabled).map(|b| b.id).collect::<Vec<_>>();
+            let mut pressed = 0;
+            for (page, id) in [(PageId::PluginStore, ""), (PageId::PluginPage, "echo"), (PageId::PluginPage, "unit"), (PageId::PluginPage, "gone"), (PageId::PluginPage, "new"), (PageId::PluginsInstalled, "echo"), (PageId::PluginsInstalled, "unit"), (PageId::PluginsInstalled, "gone"), (PageId::PluginsInstalled, "lost")] {
+                let begin = || {
+                    forget();
+                    set(n.clone());
+                    enter(if page == PageId::PluginPage { PageId::PluginStore } else { page });
+                    if page == PageId::PluginPage {
+                        enter_of(id);
+                    }
+                    choose_installed(id);
+                    asked();
+                };
+                begin();
+                for b in buttons() {
+                    begin();
+                    let goes = leads(&Event::Click(b)).is_some();
+                    if !goes {
+                        click(b);
+                    }
+                    if asking().is_some() || button(ids::CONFIRM_REMOVE).is_some() {
+                        click(if asking().is_some() { ids::INSTALL } else { ids::CONFIRM_REMOVE });
+                    }
+                    assert!(goes || !asked().is_empty(), "{page:?} of {id}: button {b} came to nothing");
                     pressed += 1;
                 }
             }
-        }
-        assert!(pressed >= 20, "{pressed} buttons pressed");
+            assert!(pressed >= 20, "{pressed} buttons pressed");
+        });
     }
-
-    /// The enabled buttons one pass of [`every_enabled_button_comes_to_something`] found.
-    static ENABLED: Mutex<Vec<Id>> = Mutex::new(Vec::new());
 
     #[test]
     fn the_keywords_field_follows_an_update_unless_typed_in() {
         let mut n = now();
         n.installed = vec![installed_now("echo", "0.1.0")];
         with_fake(n, || {
-            assert!(create(PageId::PluginsInstalled));
-            assert!(event(&Event::Select(ids::INSTALLED_LIST, 0)));
-            assert_eq!(field_value(&items_now(), ids::KEYWORDS).as_deref(), Some("echo"));
+            enter(PageId::PluginsInstalled);
+            assert_eq!(field_value(ids::KEYWORDS).as_deref(), Some("echo"));
             // An update brought new default keywords.
             set(PluginsNow { installed: vec![InstalledNow { keywords: vec!["echo".into(), "回声".into()], ..installed_now("echo", "0.2.0") }], ..current().unwrap() });
             refresh();
-            assert_eq!(field_value(&items_now(), ids::KEYWORDS).as_deref(), Some("echo 回声"));
+            assert_eq!(field_value(ids::KEYWORDS).as_deref(), Some("echo 回声"));
             // What the person is typing is not replaced.
-            assert!(event(&Event::Typed(ids::KEYWORDS, "mine".into())));
+            did(Event::Typed(ids::KEYWORDS, "mine".into()));
             set(PluginsNow { installed: vec![InstalledNow { keywords: vec!["e3".into()], ..installed_now("echo", "0.3.0") }], ..current().unwrap() });
             refresh();
             assert_eq!(with_live(|l| l.keywords.text().to_string()).as_deref(), Some("mine"));
-            assert_eq!(field_value(&items_now(), ids::KEYWORDS).as_deref(), Some("echo 回声"), "the field is not shown anew");
+            assert_eq!(field_value(ids::KEYWORDS).as_deref(), Some("echo 回声"), "the field is not shown anew");
         });
     }
 }

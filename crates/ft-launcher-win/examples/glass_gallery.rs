@@ -4,8 +4,9 @@
 //!
 //! `cargo run -p ft-launcher-win --example glass_gallery -- <input|panel|form|menu|page|history|centre|manage|store>
 //! <light|dark> [solid|contrast] [<seconds>]`. It takes no focus and ends by itself after the seconds given (20 at first).
-//! `store` is the program's own page over a made-up store, to be clicked; `small` gives it the smallest window, and
-//! `open=<row>`, `press=<row>`, `done=<row>`, `failed=<row>` or `busy=<row>` how it starts.
+//! `store` is the program's own pages of the plug-ins over a made-up store, to be clicked, 已安装 first; `small` gives them
+//! the smallest window, `pictures=<folder>` their pictures (`<id>.png`, `<id>-1.png`), and `shop`, `open=<plug-in>`,
+//! `choose=<plug-in>`, `press=<row>`, `shot=<n>`, `search=<text>`, `done=`, `failed=` or `busy=<plug-in>` how they start.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -40,7 +41,7 @@ fn backdrop_title() -> String {
 }
 /// Its place and size in logical units.
 const PLACE: (f32, f32) = (60.0, 40.0);
-const SIZE: (f32, f32) = (1000.0, 720.0);
+const SIZE: (f32, f32) = (1040.0, 720.0);
 /// Its outermost strip, left out of the rectangle printed: the system keeps an unseen frame and round corners there.
 const EDGE: f32 = 16.0;
 
@@ -572,11 +573,14 @@ struct Centre(Shade, bool);
 impl centre::CentreHost for Centre {
     fn scene(&self) -> Rc<centre::Scene> {
         use centre::{Button, Item, Opt, NavGroup, NavPage, Row, Tone};
+        use ft_launcher_win::centre::PageId;
         let page = |key: u32, glyph: char, label: &str| NavPage {
             key,
             glyph,
             label: label.into(),
             note: String::new(),
+            count: 0,
+            leads: false,
             selected: key == 1,
         };
         let group = |name: &str, pages: Vec<NavPage>| NavGroup {
@@ -678,8 +682,8 @@ impl centre::CentreHost for Centre {
                     group(
                         "插件",
                         vec![
-                            page(4, '\u{E719}', "商店"),
-                            page(5, '\u{EA86}', "已安装"),
+                            page(PageId::PluginsInstalled.key(), '\u{EA86}', "已安装"),
+                            page(PageId::PluginStore.key(), '\u{E719}', "商店"),
                         ],
                     ),
                 ]
@@ -716,7 +720,7 @@ impl centre::CentreHost for Centre {
             page: 1,
             title: if self.1 { "指令" } else { "外观" }.into(),
             items,
-            focus: None,
+            ..Default::default()
         })
     }
 
@@ -783,47 +787,62 @@ fn show(hwnd: isize, wide: f32, high: f32, palette: &Palette) {
     }
 }
 
-/// 商店 as the program draws it, over a store made up here: an install takes a moment, and the last one fails.
+/// The pages of the plug-ins as the program draws them, over a store made up here: an install takes a moment, and the
+/// last one fails.
 mod store {
     use super::*;
     use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
 
     use centre::Event;
     use ft_launcher_win::centre::plugins::{
-        self, ids, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsHooks, PluginsNow,
+        self, ids, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsHooks, PluginsNow, Way,
     };
+    use ft_launcher_win::centre::PageId;
     use ft_plugin_store::index::{self, EntryFile, File, PackageFile};
     use ft_plugin_store::{text, RELEASES};
 
     thread_local! {
         static NOW: RefCell<Option<PluginsNow>> = const { RefCell::new(None) };
+        /// The pages shown, the last on top, each with its visit.
+        static TRAIL: RefCell<Vec<(PageId, u32)>> = const { RefCell::new(Vec::new()) };
+        static VISITS: Cell<u32> = const { Cell::new(0) };
         static FOCUS: Cell<Option<(centre::Id, u32)>> = const { Cell::new(None) };
         pub static WINDOW: RefCell<Option<centre::CentreHandle>> = const { RefCell::new(None) };
     }
 
-    type Made = (&'static str, &'static str, &'static str, u64, bool, &'static [&'static str], &'static str);
+    struct Made {
+        id: &'static str,
+        name: &'static str,
+        version: &'static str,
+        kb: u64,
+        keywords: &'static [&'static str],
+        page: &'static str,
+    }
+
     const MADE: [Made; 5] = [
-        ("display", "显示器", "0.1.1", 506, false, &["显示器", "亮度", "display", "brightness", "ld"], "调整显示器的亮度、刷新率和 HDR，查看型号和规格，一键关闭屏幕。多个显示器可以一起调。不联网，不需要驱动。"),
-        ("imagegen", "AI 生图", "0.3.0", 825, false, &["生图", "imagegen", "画图", "banana"], "用你的 ChatGPT 订阅、OpenAI 密钥或 Gemini 密钥（Nano Banana）生图：打一句话，按一次画一张，存进「下载」文件夹；可以拖入参考图，也可以拿生成的图继续改。提示词和参考图会发给你选的那一家；用订阅时算进订阅用量，用密钥时按那一家的价格计费。"),
-        ("roon", "Roon 控制", "0.4.0", 588, true, &["roon", "音乐"], "不打开 Roon 也能看正在播放的歌曲和封面，搜索并播放专辑和歌曲，暂停、切歌、随机、循环，看播放队列，切换和分组播放区域，调每个设备的音量。可以设全局快捷键，不打开面板就暂停和切歌，所以会在后台运行。需要局域网里有 Roon Server，第一次使用要在 Roon 的扩展设置里启用。不是 Roon Labs 的产品。"),
-        ("tinyimg", "TinyImg", "0.3.1", 1002, false, &["tinyimg", "压缩图片", "图片压缩"], "把 PNG、JPG、WebP 图片压小，自动存成原图旁边的 <名>.min.<扩展名>，也可以选择替换原图（原图移到回收站）；可以限制每张的大小和最长边，对比压缩前后。默认在本机压缩、不联网；填入自己的 API 密钥后可使用 Tinify 压缩服务。"),
-        ("volume", "音量", "0.1.0", 404, false, &["音量", "volume"], "分别调整播放设备和每个应用的音量，一键静音。不联网，不录音，不读取正在播放的内容。"),
+        Made { id: "display", name: "显示器亮度", version: "0.1.2", kb: 506, keywords: &["显示器", "亮度", "display", "brightness", "ld"], page: r#"{"summary":"调亮度、刷新率和 HDR，一键关闭屏幕","features":["多个显示器一起调亮度，或只调一个","切换刷新率和 HDR","查看型号、尺寸和接口","一键关闭所有屏幕"],"changes":["新的图标","修正亮度滑块偶尔跳回原处"],"released":"2026-12-24","needs":"没有","network":"不联网","background":"不在后台运行","cost":"免费","note":""}"# },
+        Made { id: "imagegen", name: "AI 生图", version: "0.3.0", kb: 825, keywords: &["生图", "imagegen", "画图", "banana"], page: r#"{"summary":"打一句话画一张图，存进「下载」","features":["用 ChatGPT 订阅、OpenAI 密钥或 Gemini 密钥","拖入参考图","拿生成的图继续改"],"changes":["新的图标"],"released":"2026-12-24","needs":"ChatGPT 订阅，或 OpenAI、Gemini 密钥","network":"提示词和参考图发给你选的那一家","background":"不在后台运行","cost":"用订阅算进订阅用量；用密钥按那一家的价格计费","note":""}"# },
+        Made { id: "roon", name: "Roon 播放器", version: "0.4.1", kb: 588, keywords: &["roon", "音乐"], page: r#"{"summary":"看正在播放的歌，切歌、调音量","features":["看正在播放的歌曲和封面","搜索并播放专辑和歌曲","切换和分组播放区域","全局快捷键：不打开面板就暂停和切歌"],"changes":["新的图标","封面加载更快"],"released":"2026-12-24","needs":"局域网里的 Roon Server","network":"只连局域网里的 Roon Server","background":"在后台运行，快捷键才随时可用","cost":"免费","note":"不是 Roon Labs 的产品"}"# },
+        Made { id: "tinyimg", name: "TinyImg", version: "0.3.1", kb: 1002, keywords: &["tinyimg", "压缩图片", "图片压缩"], page: r#"{"summary":"把 PNG、JPG、WebP 图片压小","features":["拖入图片就压缩，存在原图旁边","可以替换原图，原图移到回收站","限制大小和最长边","对比压缩前后"],"changes":["新的图标"],"released":"2026-12-24","needs":"没有","network":"默认不联网；填了密钥才用 Tinify","background":"不在后台运行","cost":"免费","note":""}"# },
+        Made { id: "volume", name: "音量", version: "0.2.0", kb: 404, keywords: &["音量", "volume", "yl"], page: r#"{"summary":"分别调每个应用和设备的音量","features":["每个应用单独调","切换播放设备","一键静音"],"changes":["新的图标"],"released":"2026-12-24","needs":"没有","network":"不联网","background":"不在后台运行","cost":"免费","note":""}"# },
     ];
 
-    fn installed(id: &str, name: &str, version: &str, keywords: &[&str]) -> InstalledNow {
+    fn installed(made: &Made, version: &str) -> InstalledNow {
         InstalledNow {
-            id: id.into(),
-            name: name.into(),
+            id: made.id.into(),
+            name: made.name.into(),
             version: ft_plugin_core::version::Version::parse(version).expect("a version"),
             author: "FinalTools".into(),
             description: String::new(),
-            keywords: keywords.iter().map(|k| (*k).to_string()).collect(),
+            keywords: made.keywords.iter().map(|k| (*k).to_string()).collect(),
             custom_keywords: false,
             enabled: Some(true),
-            background: false,
-            stays: false,
-            running: false,
-            memory: None,
+            panel: true,
+            background: made.id == "roon",
+            stays: made.id == "roon",
+            running: made.id == "roon",
+            memory: (made.id == "roon").then_some(9 << 20),
             hand_made: false,
             place: String::new(),
             may_run: true,
@@ -836,7 +855,7 @@ mod store {
     }
 
     fn begun(id: &str) {
-        let name = MADE.iter().find(|m| m.0 == id).expect("a plug-in").1;
+        let name = MADE.iter().find(|m| m.id == id).expect("a plug-in").name;
         with(|n| {
             (n.busy, n.busy_plugin, n.outcome) =
                 (Some(text::downloading(name)), Some(id.into()), None);
@@ -844,12 +863,12 @@ mod store {
     }
 
     fn came(id: &str, ok: bool) {
-        let m = MADE.iter().find(|m| m.0 == id).expect("a plug-in");
-        let new = installed(m.0, m.1, m.2, m.5);
+        let made = MADE.iter().find(|m| m.id == id).expect("a plug-in");
+        let new = installed(made, made.version);
         with(|n| {
             (n.busy, n.busy_plugin) = (None, None);
             let said = if ok {
-                text::installed(m.1, &new.version)
+                text::installed(made.name, &new.version)
             } else {
                 text::DOWNLOAD_FAILED.into()
             };
@@ -872,27 +891,51 @@ mod store {
         with(|n| n.clone())
     }
 
-    /// The page over the made-up store.
-    pub fn start() {
+    /// The pages over the made-up store. Its pictures are the files `<id>.png` and `<id>-<n>.png` of folder `pictures`.
+    pub fn start(pictures: Option<&str>) {
+        let read = |name: &str| std::fs::read(std::path::Path::new(pictures?).join(format!("{name}.png"))).ok();
+        let mut have = HashMap::new();
+        let mut icons = HashMap::new();
+        let mut image = |bytes: &[u8], picture: Picture| {
+            let sha256 = format!("{:064x}", have.len() + 1);
+            let json = serde_json::json!({ "url": format!("{RELEASES}/download/store-index/{sha256}.png"), "size": bytes.len(), "sha256": sha256 });
+            have.insert(sha256, picture);
+            json
+        };
         let plugins = MADE
             .iter()
-            .map(|(id, name, version, kb, background, keywords, what)| EntryFile {
-                id: (*id).into(),
-                name: (*name).into(),
-                version: (*version).into(),
-                author: "FinalTools".into(),
-                description: (*what).into(),
-                api: ft_plugin_core::API,
-                keywords: keywords.iter().map(|k| (*k).to_string()).collect(),
-                permissions: Default::default(),
-                panel: true,
-                background: *background,
-                icon: None,
-                package: PackageFile {
-                    url: format!("{RELEASES}/download/t/{id}.zip"),
-                    size: kb << 10,
-                    sha256: "ab".repeat(32),
-                },
+            .map(|made| {
+                let mut page: serde_json::Value = serde_json::from_str(made.page).expect("the page");
+                if let Some((bytes, icon)) = read(made.id).and_then(|b| Some((b.clone(), Picture::from_sent(&b)?))) {
+                    page["icon"] = image(&bytes, icon.clone());
+                    icons.insert(made.id.to_string(), icon);
+                }
+                let shots = (1..=8).map_while(|n| {
+                    let bytes = read(&format!("{}-{n}", made.id))?;
+                    let mut shot = image(&bytes, Picture::from_shot(&bytes)?);
+                    shot["title"] = format!("画面 {n}").into();
+                    Some(shot)
+                });
+                page["shots"] = shots.collect::<Vec<_>>().into();
+                EntryFile {
+                    id: made.id.into(),
+                    name: made.name.into(),
+                    version: made.version.into(),
+                    author: "FinalTools".into(),
+                    description: String::new(),
+                    api: ft_plugin_core::API,
+                    keywords: made.keywords.iter().map(|k| (*k).to_string()).collect(),
+                    permissions: Default::default(),
+                    panel: true,
+                    background: made.id == "roon",
+                    icon: None,
+                    page,
+                    package: PackageFile {
+                        url: format!("{RELEASES}/download/t/{}.zip", made.id),
+                        size: made.kb << 10,
+                        sha256: "ab".repeat(32),
+                    },
+                }
             })
             .collect();
         let list = index::encode(&File {
@@ -901,6 +944,12 @@ mod store {
             plugins,
         });
         let entries = index::decode(&list, RELEASES).expect("the list").plugins;
+        let update = |id: &str, version: &str| {
+            let made = MADE.iter().find(|m| m.id == id).expect("a plug-in");
+            let entry = entries.iter().find(|e| e.id == id && made.version != version);
+            InstalledNow { update: entry.cloned(), ..installed(made, version) }
+        };
+        let installed = vec![update("roon", "0.4.0"), update("tinyimg", "0.3.1"), update("volume", "0.2.0")];
         NOW.with(|n| {
             *n.borrow_mut() = Some(PluginsNow {
                 shot: ft_shot_core::watch::Status::Enabled,
@@ -911,16 +960,15 @@ mod store {
                     age_secs: 0,
                     refresh_failed: None,
                 },
-                installed: vec![
-                    installed("roon", "Roon 控制", "0.3.0", &["roon"]),
-                    installed("tinyimg", "TinyImg", "0.3.1", &["tinyimg"]),
-                ],
+                installed,
                 broken: Vec::new(),
                 wanted: Vec::new(),
                 busy: None,
                 busy_plugin: None,
                 alerts: Vec::new(),
                 outcome: None,
+                icons,
+                pictures: have,
             });
         });
         plugins::install(PluginsHooks {
@@ -928,22 +976,71 @@ mod store {
             act,
             leave: || {},
         });
-        assert!(plugins::create(ft_launcher_win::centre::PageId::PluginStore));
+        enter(PageId::PluginsInstalled);
     }
 
-    /// The page as `args` have it, once it was drawn: a row is brought into sight as it opens.
+    fn page() -> PageId {
+        TRAIL.with(|t| t.borrow().last().expect("a page").0)
+    }
+
+    fn enter(id: PageId) {
+        assert!(plugins::create(id, false));
+        VISITS.with(|v| v.set(v.get() + 1));
+        TRAIL.with(|t| t.borrow_mut().push((id, VISITS.with(|v| v.get()))));
+    }
+
+    fn back() {
+        let on = TRAIL.with(|t| {
+            let mut t = t.borrow_mut();
+            if t.len() > 1 {
+                t.pop();
+            }
+            t.last().expect("a page").0
+        });
+        assert!(plugins::create(on, true));
+    }
+
+    fn leads_to(way: Way) {
+        match way {
+            Way::Store(search) => {
+                enter(PageId::PluginStore);
+                plugins::search(&search);
+            }
+            Way::Page(id) => {
+                plugins::turn_to(&id);
+                enter(PageId::PluginPage);
+            }
+            Way::Manage(id) => {
+                enter(PageId::PluginsInstalled);
+                plugins::choose_installed(&id);
+            }
+            Way::Open(id) => println!("the input window would open {id}"),
+        }
+    }
+
+    /// The page as `args` have it, once it was drawn.
     pub fn show(args: &[String]) {
         for arg in args {
             let Some((what, row)) = arg.split_once('=') else {
+                match arg.as_str() {
+                    "shop" => leads_to(Way::Store(String::new())),
+                    "back" => back(),
+                    _ => {}
+                }
                 continue;
             };
-            let row: usize = row.parse().expect("a row");
+            let made = || &MADE[row.parse::<usize>().expect("a row")];
             match what {
-                "open" => said(&Event::Select(ids::STORE_LIST, row)),
-                "press" => said(&Event::Press(ids::STORE_LIST, row)),
-                "busy" => begun(MADE[row].0),
-                "done" => came(MADE[row].0, true),
-                "failed" => came(MADE[row].0, false),
+                "open" => leads_to(Way::Page(made().id.into())),
+                "choose" => leads_to(Way::Manage(made().id.into())),
+                "press" => said(&Event::Press(ids::STORE_LIST, row.parse().expect("a row"))),
+                "click" => said(&Event::Click(row.parse().expect("a button"))),
+                "shot" => said(&Event::Choose(ids::SHOTS, row.parse().expect("a screenshot"))),
+                "search" => said(&Event::Search(row.into())),
+                "busy" => begun(made().id),
+                "done" => came(made().id, true),
+                "failed" => came(made().id, false),
+                "pictures" => {}
                 _ => panic!("{arg}"),
             }
         }
@@ -958,9 +1055,16 @@ mod store {
     }
 
     fn said(event: &Event) {
-        plugins::event(event);
-        if matches!(event, Event::Press(..)) {
-            FOCUS.with(|f| f.set(Some((ids::CLOSE, f.get().map_or(1, |(_, n)| n + 1)))));
+        if let Some(way) = plugins::leads(event) {
+            return leads_to(way);
+        }
+        if plugins::event(event) {
+            return;
+        }
+        match event {
+            Event::Leave => back(),
+            Event::Page(key) if *key == PageId::PluginStore.key() => leads_to(Way::Store(String::new())),
+            _ => {}
         }
     }
 
@@ -969,12 +1073,33 @@ mod store {
     impl centre::CentreHost for Host {
         fn scene(&self) -> Rc<centre::Scene> {
             let mut scene = (*centre::CentreHost::scene(&self.0)).clone();
-            for page in scene.nav.iter_mut().flat_map(|g| &mut g.pages) {
-                page.selected = page.key == 4;
+            let page = page();
+            for p in scene.nav.iter_mut().flat_map(|g| &mut g.pages) {
+                p.selected = p.key == PageId::PluginsInstalled.key();
+                p.count = if p.selected { with(|n| n.updates()) } else { 0 };
+                p.leads = p.key == PageId::PluginStore.key();
             }
-            scene.title = text::STORE.into();
-            scene.items.clear();
-            plugins::items(&mut scene.items);
+            let from_store = TRAIL.with(|t| t.borrow().iter().rev().nth(1).is_some_and(|(p, _)| *p == PageId::PluginStore));
+            match page {
+                PageId::PluginStore => (scene.chip, scene.search) = (text::STORE_TITLE.into(), text::SEARCH.into()),
+                PageId::PluginPage => {
+                    scene.search.clear();
+                    if from_store {
+                        scene.chip = text::STORE_TITLE.into();
+                    }
+                }
+                _ => {}
+            }
+            let drawn = plugins::drawn();
+            scene.title.clear();
+            scene.back = page == PageId::PluginPage;
+            scene.wide = page.is_store();
+            if page == PageId::PluginStore {
+                scene.typed.0 = plugins::query();
+            }
+            (scene.items, scene.aside, scene.foot, scene.sheet) = (drawn.items, drawn.aside, drawn.foot, drawn.sheet);
+            scene.page = TRAIL.with(|t| t.borrow().last().expect("a page").1);
+            scene.typed.1 = scene.page;
             scene.focus = FOCUS.with(|f| f.get());
             Rc::new(scene)
         }
@@ -994,7 +1119,7 @@ mod store {
         let Some(id) = with(|n| n.busy_plugin.clone()) else {
             return;
         };
-        came(&id, id != "volume");
+        came(&id, id != "imagegen");
         drawn_again();
     }
 }
@@ -1074,11 +1199,11 @@ fn main() {
                 move |h| {
                     let h = h.expect("the window");
                     h.set_rounded(true);
-                    show(h.hwnd(), 940.0, 660.0, &palette);
+                    show(h.hwnd(), centre::DEFAULT_SIZE.0, centre::DEFAULT_SIZE.1, &palette);
                 },
             ),
             "store" => {
-                store::start();
+                store::start(args.iter().find_map(|a| a.strip_prefix("pictures=")));
                 let small = args.iter().any(|a| a == "small");
                 let busy = args.iter().any(|a| a.starts_with("busy="));
                 centre::open(

@@ -208,7 +208,7 @@ fn layout_slots_agree_with_hit_testing() {
         };
         let p = place(SummonPosition::PointerMonitor, PlaceInput { pointer_monitor: 0, foreground_monitor: 0 }, None, &[m]);
         assert_eq!(slot_at(&p, 0), None);
-        assert_eq!(slot_at(&p, Dpi(dpi).px(56) - 1), None);
+        assert_eq!(slot_at(&p, Dpi(dpi).px(48) - 1), None);
         for k in 0..p.max_lines as usize {
             let (top, bottom) = slot_rect(&p, k);
             assert!(bottom > top);
@@ -217,8 +217,8 @@ fn layout_slots_agree_with_hit_testing() {
             }
         }
         assert_eq!(slot_at(&p, slot_rect(&p, p.max_lines as usize - 1).1), None);
-        assert_eq!(window_height(&p, 0), Dpi(dpi).px(56 + 44));
-        assert_eq!(window_height(&p, 3), Dpi(dpi).px(56 + 3 * 44));
+        assert_eq!(window_height(&p, 0), Dpi(dpi).px(48 + 44));
+        assert_eq!(window_height(&p, 3), Dpi(dpi).px(48 + 3 * 44));
         assert_eq!(window_height(&p, 100), p.max_height);
     }
 }
