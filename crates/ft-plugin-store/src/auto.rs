@@ -3,6 +3,7 @@
 //! (`docs/08-plugins/store.md`, section 5).
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use ft_plugin_core::version::Version;
 
@@ -14,7 +15,7 @@ use crate::record::Record;
 /// The list in hand is fetched again when it is this old.
 pub const CHECK_EVERY_SECS: u64 = 6 * 60 * 60;
 /// After a step that failed, the next one waits this long.
-pub const RETRY_AFTER_SECS: u64 = 60 * 60;
+pub const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 /// One version is tried this often in one run; then it is left to the person, or to the next start.
 pub const MAX_TRIES: u32 = 3;
 
@@ -29,18 +30,17 @@ pub enum Next {
 /// What failed in this run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Auto {
-    /// When a step last failed.
-    failed: Option<u64>,
+    /// When a step last failed, on a clock nobody can set.
+    failed: Option<Instant>,
     tries: BTreeMap<(String, Version), u32>,
 }
 
 impl Auto {
-    /// The next step at `now`, with `index` the list in hand and when it was fetched. Nothing is asked of the network
-    /// while either switch is off or no installed plug-in came from the store. One that is `in_use` holds up no other.
-    pub fn next(&mut self, now: u64, record: &Record, found: &[Found], index: Option<(&[Entry], u64)>, in_use: &dyn Fn(&str) -> bool) -> Option<Next> {
-        // A time still to come: the clock was set back since, and the wait is over for good.
-        self.failed = self.failed.filter(|at| *at <= now);
-        let waits = self.failed.is_some_and(|at| now - at < RETRY_AFTER_SECS);
+    /// The next step at `now` (`tick` on the clock nobody can set), with `index` the list in hand and when it was
+    /// fetched. Nothing is asked of the network while either switch is off or no installed plug-in came from the store.
+    /// One that is `in_use` holds up no other.
+    pub fn next(&self, now: u64, tick: Instant, record: &Record, found: &[Found], index: Option<(&[Entry], u64)>, in_use: &dyn Fn(&str) -> bool) -> Option<Next> {
+        let waits = self.failed.is_some_and(|at| tick.saturating_duration_since(at) < RETRY_AFTER);
         if !record.store_allowed || !record.auto_update || waits || !found.iter().any(|f| f.from_store(record)) {
             return None;
         }
@@ -50,13 +50,13 @@ impl Auto {
     }
 
     /// The index could not be had.
-    pub fn check_failed(&mut self, now: u64) {
-        self.failed = Some(now);
+    pub fn check_failed(&mut self, tick: Instant) {
+        self.failed = Some(tick);
     }
 
     /// Plug-in `id` could not be brought to `version`.
-    pub fn update_failed(&mut self, now: u64, id: &str, version: Version) {
-        self.failed = Some(now);
+    pub fn update_failed(&mut self, tick: Instant, id: &str, version: Version) {
+        self.failed = Some(tick);
         *self.tries.entry((id.to_string(), version)).or_default() += 1;
     }
 }
@@ -84,6 +84,12 @@ mod tests {
     use ft_plugin_core::manifest::{self, Manifest};
 
     const HOUR: u64 = 60 * 60;
+
+    /// `secs` on the clock nobody can set.
+    fn at(secs: u64) -> Instant {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *START.get_or_init(Instant::now) + Duration::from_secs(secs)
+    }
 
     fn free(_: &str) -> bool {
         false
@@ -118,24 +124,24 @@ mod tests {
     #[test]
     fn the_list_is_fetched_at_first_and_when_it_is_six_hours_old() {
         let here = [found("echo", "0.1.0")];
-        let (r, mut a, list) = (placed(&here), Auto::default(), [entry("echo", "0.1.0", false)]);
-        assert_eq!(a.next(100, &r, &here, None, &free), Some(Next::Check));
-        assert_eq!(a.next(100, &r, &here, Some((&list, 100)), &free), None);
-        assert_eq!(a.next(99 + 6 * HOUR, &r, &here, Some((&list, 100)), &free), None);
-        assert_eq!(a.next(100 + 6 * HOUR, &r, &here, Some((&list, 100)), &free), Some(Next::Check));
-        assert_eq!(a.next(99, &r, &here, Some((&list, 100)), &free), Some(Next::Check), "the clock was set back");
+        let (r, a, list) = (placed(&here), Auto::default(), [entry("echo", "0.1.0", false)]);
+        assert_eq!(a.next(100, at(100), &r, &here, None, &free), Some(Next::Check));
+        assert_eq!(a.next(100, at(100), &r, &here, Some((&list, 100)), &free), None);
+        assert_eq!(a.next(99 + 6 * HOUR, at(99 + 6 * HOUR), &r, &here, Some((&list, 100)), &free), None);
+        assert_eq!(a.next(100 + 6 * HOUR, at(100 + 6 * HOUR), &r, &here, Some((&list, 100)), &free), Some(Next::Check));
+        assert_eq!(a.next(99, at(99), &r, &here, Some((&list, 100)), &free), Some(Next::Check), "the clock was set back");
     }
 
     #[test]
     fn nothing_is_asked_with_a_switch_off_or_nothing_from_the_store() {
         let here = [found("echo", "0.1.0")];
-        let (r, mut a) = (placed(&here), Auto::default());
+        let (r, a) = (placed(&here), Auto::default());
         let list = [entry("echo", "0.2.0", false)];
         for r in [Record { store_allowed: false, ..r.clone() }, Record { auto_update: false, ..r.clone() }, Record::default()] {
-            assert_eq!(a.next(100, &r, &here, None, &free), None);
-            assert_eq!(a.next(100, &r, &here, Some((&list, 100)), &free), None);
+            assert_eq!(a.next(100, at(100), &r, &here, None, &free), None);
+            assert_eq!(a.next(100, at(100), &r, &here, Some((&list, 100)), &free), None);
         }
-        assert_eq!(a.next(100, &r, &[], None, &free), None);
+        assert_eq!(a.next(100, at(100), &r, &[], None, &free), None);
     }
 
     #[test]
@@ -183,14 +189,14 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_set_back_after_a_failure_makes_no_longer_wait() {
+    fn a_clock_that_is_set_does_not_change_the_wait_after_a_failure() {
         let here = [found("echo", "0.1.0")];
-        let (r, mut a, month) = (placed(&here), Auto::default(), 30 * 24 * HOUR);
-        a.check_failed(100 * HOUR + month);
-        assert_eq!(a.next(100 * HOUR, &r, &here, None, &free), Some(Next::Check));
-        assert_eq!(a.next(100 * HOUR + month, &r, &here, None, &free), Some(Next::Check), "nor when that time comes again");
-        a.check_failed(100 * HOUR);
-        assert_eq!(a.next(100 * HOUR, &r, &here, None, &free), None);
+        let (r, mut a) = (placed(&here), Auto::default());
+        a.check_failed(at(HOUR));
+        for now in [0, 100 * HOUR, 10_000 * HOUR] {
+            assert_eq!(a.next(now, at(2 * HOUR - 1), &r, &here, None, &free), None);
+            assert_eq!(a.next(now, at(2 * HOUR), &r, &here, None, &free), Some(Next::Check));
+        }
     }
 
     #[test]
@@ -200,22 +206,22 @@ mod tests {
         let list = [entry("echo", "0.2.0", false), entry("unit", "0.2.0", false)];
         let mut a = Auto::default();
         let update = |id: &str, version: &str| Some(Next::Update(Box::new(entry(id, version, false))));
-        a.check_failed(100);
-        assert_eq!(a.next(99 + HOUR, &r, &here, None, &free), None);
-        assert_eq!(a.next(100 + HOUR, &r, &here, None, &free), Some(Next::Check));
+        a.check_failed(at(100));
+        assert_eq!(a.next(99 + HOUR, at(99 + HOUR), &r, &here, None, &free), None);
+        assert_eq!(a.next(100 + HOUR, at(100 + HOUR), &r, &here, None, &free), Some(Next::Check));
         let mut now = 10 * HOUR;
-        assert_eq!(a.next(now, &r, &here, Some((&list, now)), &|id| id == "echo"), update("unit", "0.2.0"), "one in use holds up no other");
+        assert_eq!(a.next(now, at(now), &r, &here, Some((&list, now)), &|id| id == "echo"), update("unit", "0.2.0"), "one in use holds up no other");
         for _ in 0..MAX_TRIES {
-            assert_eq!(a.next(now, &r, &here, Some((&list, now)), &free), update("echo", "0.2.0"));
-            a.update_failed(now, "echo", v("0.2.0"));
-            assert_eq!(a.next(now, &r, &here, Some((&list, now)), &free), None);
+            assert_eq!(a.next(now, at(now), &r, &here, Some((&list, now)), &free), update("echo", "0.2.0"));
+            a.update_failed(at(now), "echo", v("0.2.0"));
+            assert_eq!(a.next(now, at(now), &r, &here, Some((&list, now)), &free), None);
             now += HOUR;
         }
-        assert_eq!(a.next(now, &r, &here, Some((&list, now)), &free), update("unit", "0.2.0"), "the others go on");
+        assert_eq!(a.next(now, at(now), &r, &here, Some((&list, now)), &free), update("unit", "0.2.0"), "the others go on");
         let newer = [entry("echo", "0.3.0", false)];
-        assert_eq!(a.next(now, &r, &here, Some((&newer, now)), &free), update("echo", "0.3.0"), "another version has tries of its own");
-        a.update_failed(now, "echo", v("0.3.0"));
+        assert_eq!(a.next(now, at(now), &r, &here, Some((&newer, now)), &free), update("echo", "0.3.0"), "another version has tries of its own");
+        a.update_failed(at(now), "echo", v("0.3.0"));
         now += HOUR;
-        assert_eq!(a.next(now, &r, &here[..1], Some((&list, now)), &free), None, "listed again, it has had its three");
+        assert_eq!(a.next(now, at(now), &r, &here[..1], Some((&list, now)), &free), None, "listed again, it has had its three");
     }
 }

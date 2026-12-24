@@ -42,7 +42,7 @@ fn advance() {
     if !with_live(|l| l.auto.on && l.releases.is_some() && l.key.is_some() && l.job.is_none() && !l.wanted.busy()).unwrap_or(false) {
         return;
     }
-    let next = || with_live(|l| l.auto.rules.next(now_secs(), &l.record, &l.found, l.index.as_ref().map(|(i, at)| (i.plugins.as_slice(), *at)), &in_use)).flatten();
+    let next = || with_live(|l| l.auto.rules.next(now_secs(), Instant::now(), &l.record, &l.found, l.index.as_ref().map(|(i, at)| (i.plugins.as_slice(), *at)), &in_use)).flatten();
     // The folders are not read every minute while no step can be taken.
     match next() {
         None => return let_go(),
@@ -95,7 +95,7 @@ fn step(start: impl FnOnce()) {
 /// The index did not come: the pages do not hear of it.
 pub(super) fn check_failed(l: &mut Live, why: &FetchFailure) {
     if *why != FetchFailure::Cancelled {
-        l.auto.rules.check_failed(now_secs());
+        l.auto.rules.check_failed(Instant::now());
     }
 }
 
@@ -110,7 +110,7 @@ pub(super) fn fetched(id: &str, result: Result<Box<Package>, String>, stopped: b
             Ok(package) => l.auto.ready = Some((entry, package)),
             Err(line) => {
                 log(&format!("plugins: {id} not updated: {line}"));
-                l.auto.rules.update_failed(now_secs(), id, entry.version);
+                l.auto.rules.update_failed(Instant::now(), id, entry.version);
             }
         }
     });
@@ -127,7 +127,7 @@ fn bring_in(package: &Package) {
             l.auto.done.push((name.clone(), version));
             l.outcome = Some(LastStep { plugin: None, ok: true, text: text::auto_updated(&l.auto.done) });
         } else {
-            l.auto.rules.update_failed(now_secs(), id, version);
+            l.auto.rules.update_failed(Instant::now(), id, version);
             l.outcome = outcome;
         }
     });

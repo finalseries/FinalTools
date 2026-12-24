@@ -253,7 +253,7 @@ keywords, 停用 and 在后台运行 stay.
 - A version that runs all the time where the installed one does not is left under 有更新 on 已安装, where the person confirms it.
 - One made for an earlier host API is brought over, since it does not run before that: to the same version or a newer one,
   never an older one, and not when its version cannot be read.
-- A failure is logged and not shown. The next step waits an hour, no longer when the clock is set back, and a version is tried three times in a run. What was
+- A failure is logged and not shown. The next step waits an hour, whatever the system clock is set to, and a version is tried three times in a run. What was
   updated is said on the 插件 pages, and by no notice.
 - Leaving the pages does not stop such an index fetch; 刷新 pressed meanwhile takes it over, with its failure shown.
   Turning either switch off stops the step under way.
