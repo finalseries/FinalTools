@@ -284,7 +284,10 @@ fn drawn(height: usize, ink: impl Fn(usize, usize) -> Option<usize>) -> Vec<u8> 
     let pixel = |i: usize| {
         let (strip, y) = (i % W * STRIPS / W, i / W);
         let number = ink(strip, y).filter(|_| i % 5 < 3)?;
-        Some(0xff00_0000 | (number as u32 * 0x9e37 + strip as u32 * 0x1357) & 0x00ff_ffff)
+        Some(
+            0xff00_0000
+                | ((number as u32).wrapping_mul(0x9e37) + strip as u32 * 0x1357) & 0x00ff_ffff,
+        )
     };
     let pixels: Vec<_> = (0..W * height).map(|i| pixel(i).unwrap_or(WHITE)).collect();
     bytes(&pixels)
@@ -324,14 +327,34 @@ fn full_strips_that_roll_do_not_outweigh_the_others() {
 /// A line at the lower edge that shows up at the upper one instead.
 #[test]
 fn a_line_that_changes_edges_is_no_scroll() {
+    // The picture between them can have rows that are alike.
+    for alike in [1, 2, 3] {
+        let view = |by: usize| {
+            drawn(240, |_, y| match y {
+                20..220 => Some(y / alike),
+                _ => (220..240).contains(&(y + by)).then_some(5_000 + y + by),
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        let step = stitcher.feed(&view(220)).unwrap();
+        assert!(
+            matches!(step, Step::Still | Step::Lost),
+            "{alike}: {step:?}"
+        );
+    }
+}
+
+/// Five strips move by one row. There is less on the other seven, but it stays.
+#[test]
+fn one_row_needs_more_strips_that_move_than_stay() {
     let view = |by: usize| {
-        drawn(240, |_, y| match y {
-            20..220 => Some(y),
-            _ => (220..240).contains(&(y + by)).then_some(5_000 + y + by),
+        drawn(240, |strip, y| match strip {
+            0..5 => Some(1_000 + y + by),
+            _ => (y % 2 == 0).then_some(y),
         })
     };
     let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
-    let step = stitcher.feed(&view(220)).unwrap();
+    let step = stitcher.feed(&view(1)).unwrap();
     assert!(matches!(step, Step::Still | Step::Lost), "{step:?}");
 }
 
@@ -400,7 +423,7 @@ fn bands_that_roll_at_both_edges_are_no_scroll() {
 /// One strip rolls, and all the others show something else.
 #[test]
 fn a_new_page_beside_a_strip_that_rolls_is_no_scroll() {
-    for by in [2, 40] {
+    for by in [2, 40, 120, 200] {
         let view = |top: usize| {
             drawn(240, |strip, y| match strip {
                 1 => Some(y + top),

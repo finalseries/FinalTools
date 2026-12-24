@@ -1,7 +1,7 @@
 //! One long picture from frames of a region whose content the user scrolls
 //! up. Every frame is compared with the last one that was added. Where that
 //! leaves any doubt nothing is added, and the user can scroll back.
-use std::collections::HashMap;
+use std::{cell::OnceCell, collections::HashMap};
 
 /// Columns are compared in groups, so that a scroll bar, a side bar or a
 /// moving picture cannot hide that the rest was scrolled.
@@ -99,26 +99,53 @@ fn rows(width: usize, height: usize, bgra: &[u8]) -> Result<Vec<Row>, Error> {
 struct Pair<'a> {
     old: &'a [Row],
     new: &'a [Row],
+    pinned: OnceCell<Vec<[bool; STRIPS]>>,
 }
 
-impl Pair<'_> {
+impl<'a> Pair<'a> {
+    fn new(old: &'a [Row], new: &'a [Row]) -> Self {
+        Self {
+            old,
+            new,
+            pinned: OnceCell::new(),
+        }
+    }
+
     /// Not blank, and at the same place in both: a bar that does not scroll.
     fn fixed(&self, y: usize, s: usize) -> bool {
         !self.old[y][s].flat && self.old[y][s] == self.new[y][s]
     }
 
-    /// Fixed for certain, by cells. What is there more than once, such as the
-    /// lines of a table, looks as if it stayed wherever the page is.
-    fn pinned(&self) -> Vec<[bool; STRIPS]> {
-        let mut seen: HashMap<(usize, u64), usize> = HashMap::new();
-        for row in self.old {
-            for (s, cell) in row.iter().enumerate() {
-                *seen.entry((s, cell.mark)).or_default() += 1;
+    /// Fixed for certain, by cells: there once, alone or with the row above or
+    /// below it. Else, such as the lines of a table, it looks as if it stayed
+    /// wherever the page is.
+    fn pinned(&self) -> &[[bool; STRIPS]] {
+        self.pinned.get_or_init(|| {
+            let height = self.old.len();
+            // The row above and the row itself, or only the row itself.
+            let key = |y: usize, s: usize, above: bool| {
+                let above = above.then(|| self.old[y - 1][s].mark);
+                (s, above, self.old[y][s].mark)
+            };
+            let mut seen: HashMap<_, usize> = HashMap::new();
+            for y in 0..height {
+                for s in 0..STRIPS {
+                    *seen.entry(key(y, s, false)).or_default() += 1;
+                    if y > 0 {
+                        *seen.entry(key(y, s, true)).or_default() += 1;
+                    }
+                }
             }
-        }
-        let once = |y: usize, s: usize| seen[&(s, self.old[y][s].mark)] == 1;
-        let row = |y| std::array::from_fn(|s| self.fixed(y, s) && once(y, s));
-        (0..self.old.len()).map(row).collect()
+            let same = |y: usize, s: usize| self.old[y][s] == self.new[y][s];
+            // Rows `y - 1` and `y`.
+            let both = |y: usize, s: usize| {
+                y > 0 && y < height && same(y - 1, s) && same(y, s) && seen[&key(y, s, true)] == 1
+            };
+            let once = |y: usize, s: usize| seen[&key(y, s, false)] == 1;
+            let cell = |y, s| self.fixed(y, s) && (once(y, s) || both(y, s) || both(y + 1, s));
+            let row = |y| std::array::from_fn(|s| cell(y, s));
+            (0..height).map(row).collect()
+        })
     }
 
     /// Whether what was at `y` is now `up` rows above. None where blank or
@@ -213,10 +240,7 @@ impl Pair<'_> {
         // A browser puts a bar that stays on whole pixels by itself, so it can
         // go back and forth by one row while the page scrolls by many.
         let (near, far): (Vec<_>, Vec<_>) = self.votes().into_iter().partition(|v| v.0.abs() == 1);
-        let back = Pair {
-            old: self.new,
-            new: self.old,
-        };
+        let back = Pair::new(self.new, self.old);
         for votes in [far, near] {
             let Some(&(up, n)) = votes.first() else {
                 continue;
@@ -285,22 +309,24 @@ impl Pair<'_> {
             .sum();
         // Nor is a list or a picture that moves by itself on a page that does
         // not, or on one that shows something else now. Over a third of the
-        // strips that tell anything have to go along. A video that is low tells
-        // nothing about its strips.
+        // strips that tell anything have to go along. A video that is low, next
+        // to what both frames share, tells nothing about its strips.
         let (mut against, mut others) = (0, 0);
         for s in (0..STRIPS).filter(|&s| !shift.moving[s]) {
             let mut gone = part.clone().filter(|&y| self.gone(y, up, s));
             let top = gone.next();
             let count = usize::from(top.is_some()) + gone.clone().count();
             let high = top.zip(gone.next_back()).map_or(0, |(top, end)| end - top);
-            let page = count >= PROOF && high * 4 >= part.clone().count();
+            let page = count >= PROOF && high * 4 >= last - first;
             against += usize::from(side(s) || page);
             others += count;
         }
         let moving = shift.moving.iter().filter(|m| **m).count();
         let sure = against < 2 * moving
-            // One row alone is only a scroll if most of the part goes along.
-            && (up > 1 || right > others + stays.iter().sum::<usize>());
+            // One row alone is only a scroll if most of the part goes along, by
+            // strips and by rows.
+            && (up > 1
+                || against < moving && right > others + stays.iter().sum::<usize>());
         sure.then_some(shift)
     }
 
@@ -395,10 +421,7 @@ impl Stitcher {
     /// An error leaves the picture as it was.
     pub fn feed(&mut self, bgra: &[u8]) -> Result<Step, Error> {
         let new = rows(self.width, self.height, bgra)?;
-        let pair = Pair {
-            old: &self.last,
-            new: &new,
-        };
+        let pair = Pair::new(&self.last, &new);
         let shift = match pair.compare() {
             Match::Still => return Ok(Step::Still),
             Match::Behind => return Ok(Step::Behind),
