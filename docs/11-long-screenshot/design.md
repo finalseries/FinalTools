@@ -3,8 +3,8 @@
 The owner's request: a long screenshot (长截图). The owner chose that **the user scrolls**, and that `Esc` cancels while it
 lasts. This document says what it does, why it is made this way and what it can not do.
 
-`specs/03-actions.md` lists long screenshots among the things that are not done. This follows the owner's later request;
-the spec itself is for its owner to change.
+`specs/03-actions.md` leaves this to the screenshot plug-in since its second edition. Its own `截图` action still opens the
+screenshot tool of Windows (REQ-336).
 
 ## 1. What the user does
 
