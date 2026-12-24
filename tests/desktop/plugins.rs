@@ -709,7 +709,7 @@ fn p04_all_the_updates_go_in_on_one_press() {
     let (index_text, sig_text) = signed_index_all(&pair, &server.releases(), &listed);
     let mut routes = vec![(INDEX_PATH, Answer::ok(index_text)), (SIG_PATH, Answer::ok(sig_text))];
     // Slow enough for the pictures of the steps.
-    routes.extend(listed.iter().map(|(_, path, package)| (*path, Answer::ok(*package).late(std::time::Duration::from_secs(3)))));
+    routes.extend(listed.iter().map(|(_, path, package)| (*path, Answer::ok(*package).late(std::time::Duration::from_millis(1500)))));
     server.set(routes);
 
     let l = setup.start_test_build();
