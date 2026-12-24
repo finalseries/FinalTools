@@ -158,8 +158,9 @@ after keystrokes.
 - **Rows.** While no panel is open, the first typed word is compared with every plug-in's keywords (without case).
   A keyword the word begins puts the plug-in's row at the top of the result area, its name as the name and
   `插件 · <keyword>` under it with the typed part marked; the plug-in's icon where an entry's is. The plug-ins whose
-  keyword the word equals come first, then those the text begins (below), then the others, each group in the plug-ins'
-  order (a stable sort: with `tinyimg` and `tiny` installed, `tiny` puts tiny's row first). A word that equals a
+  keyword the word equals come first, then those the text begins (below), then the others (with `tinyimg` and `tiny`
+  installed, `tiny` puts tiny's row first). In each group a match on a keyword comes before one on a name, then the
+  closer match; the plug-ins' own order only settles ties. A word that equals a
   keyword selects the first row, so Enter opens the panel. So does a text of two characters or more that begins a
   keyword or the name as it is written (`histo`; not initials or pinyin, and not `histo rust`), unless the session's
   first pick is one the person has learned for that text, or one that leads the results for it

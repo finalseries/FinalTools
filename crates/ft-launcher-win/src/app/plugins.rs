@@ -697,8 +697,9 @@ fn split_word<'a>(plugins: &[Plugin], text: &'a str) -> (&'a str, &'a str) {
     (&text[..end], text[end..].trim_start())
 }
 
-/// Keep the best match per plug-in: an exact one, then one the text begins ([`Match::begins`]), then the others. Ties
-/// keep declaration order within a plug-in and installation order across plug-ins.
+/// Keep the best match per plug-in: an exact one, then one the text begins ([`Match::begins`]), then the others. In each
+/// group a keyword comes before a name, whichever plug-in was installed first ([`MatchOn`]'s order), then the closer
+/// match. Only ties keep declaration order within a plug-in and installation order across plug-ins.
 pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
     let (word, rest) = split_word(plugins, text);
     let Some(first) = Query::parse(&simplify(word)) else { return Vec::new() };
@@ -3580,6 +3581,24 @@ mod panel_tests {
         let plugins = [plugin("a", &["my-notes"]), notes];
         let found: Vec<(usize, bool)> = matches(&plugins, "not").iter().map(|m| (m.index, m.begins)).collect();
         assert_eq!(found, [(1, true), (0, false)]);
+    }
+
+    /// Of two plug-ins the text begins, the one whose keyword it begins is first and selected, in either order of
+    /// installation; two keywords keep that order.
+    #[test]
+    fn a_keyword_the_text_begins_comes_before_such_a_name_whatever_the_order() {
+        let named = Plugin { name: "Notes".into(), ..plugin("n", &["memo"]) };
+        let keyed = plugin("k", &["notebook"]);
+        let first = |plugins: &[Plugin]| {
+            let found = matches(plugins, "not");
+            assert!(found.len() == 2 && found.iter().all(|m| m.begins), "{found:?}");
+            plugins[found[0].index].id.clone()
+        };
+        assert_eq!(first(&[named.clone(), keyed.clone()]), "k");
+        assert_eq!(first(&[keyed.clone(), named]), "k");
+        let other = plugin("o", &["notepads"]);
+        assert_eq!(first(&[other.clone(), keyed.clone()]), "o");
+        assert_eq!(first(&[keyed, other]), "k");
     }
 
     /// Fix round 1, item 2: at most three plug-in rows, and the session always keeps a line.
