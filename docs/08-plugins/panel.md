@@ -158,9 +158,13 @@ after keystrokes.
 - **Rows.** While no panel is open, the first typed word is compared with every plug-in's keywords (without case).
   A keyword the word begins puts the plug-in's row at the top of the result area, its name as the name and
   `插件 · <keyword>` under it with the typed part marked; the plug-in's icon where an entry's is. The plug-ins whose
-  keyword the word equals come first, then the others, each group in the plug-ins' order (a stable sort: with
-  `tinyimg` and `tiny` installed, `tiny` puts tiny's row first). A word that equals a keyword selects the first row,
-  so Enter opens the panel; a word that only begins one leaves the session's first pick selected. At most three
+  keyword the word equals come first, then those the text begins (below), then the others, each group in the plug-ins'
+  order (a stable sort: with `tinyimg` and `tiny` installed, `tiny` puts tiny's row first). A word that equals a
+  keyword selects the first row, so Enter opens the panel. So does a text of two characters or more that begins a
+  keyword or the name as it is written (`histo`; not initials or pinyin, and not `histo rust`), unless the session's
+  first pick is one the person has learned for that text, or one that leads the results for it
+  (`View::first_is_settled`, asked again at every drawing and key, so an entry found late counts too): then that one
+  stays selected, as it does for every other match. At most three
   rows show (`plugins::MAX_ROWS`), and always one line fewer than the placement has, so the session keeps a line.
 - **One visible range.** The rows take their lines from the session's: the app tells the session after every event
   how many lines the rows reserve (`Session::set_reserved_lines`, in `ft-launcher-core`), the session's own lines

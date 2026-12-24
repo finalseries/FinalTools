@@ -177,6 +177,9 @@ pub struct View {
     pub selected: Option<usize>,
     /// The first visible line (REQ-69).
     pub top: usize,
+    /// The first pick stands there for more than matching the typed text: it was learned for it (REQ-56), or it leads
+    /// the results for it ([`Extension::leads`]).
+    pub first_is_settled: bool,
 }
 
 impl View {
@@ -1918,7 +1921,9 @@ impl Session {
                     Offer::Idle(_) | Offer::Attached(_) => (Vec::new(), Vec::new()),
                 };
                 let content = search_content(&q, searched.into_iter().map(ContentItem::new).collect(), &mut self.matcher);
-                for r in ranked(hits, named, content) {
+                let ranked = ranked(hits, named, content);
+                view.first_is_settled = ranked.first().is_some_and(Ranked::is_learned);
+                for r in ranked {
                     match r {
                         Ranked::Entry(h) => {
                             view.lines.push(Line::Row(view.rows.len()));
@@ -1959,6 +1964,7 @@ impl Session {
                 let leader = view.lines.iter().position(|l| matches!(l, Line::Extension(e) if view.extensions[*e].extension.leads(&q)));
                 if let Some(at) = leader {
                     view.lines[..=at].rotate_right(1);
+                    view.first_is_settled = true;
                 }
                 if view.pick_count() == 0 {
                     view.lines.push(Line::Status(Status::NoMatch { loading }));
