@@ -569,14 +569,16 @@ fn what_floats_over_a_part_of_the_page_is_there_once() {
 }
 
 /// One thing floats low on the left and another high on the right. No row is
-/// free of both, so each side has its own.
+/// free of both, so each side has its own. After the longest way that is the
+/// first or the last one there is, and there may be nothing on it.
 #[test]
 fn what_floats_on_both_sides_is_there_once() {
-    for by in [100, 120, 140] {
+    for (by, every) in [(100, 1), (120, 1), (140, 1), (160, 1), (100, 4), (160, 4)] {
+        let page = |p: usize| (p % every == 1 % every).then_some(p);
         let view = |top: usize| {
             drawn(240, |strip, y| {
                 let over = strip == 0 && y >= 160 || strip == 11 && y < 80;
-                Some(if over { 5_000 + y } else { y + top })
+                over.then_some(5_000 + y).or_else(|| page(y + top))
             })
         };
         let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
@@ -584,14 +586,12 @@ fn what_floats_on_both_sides_is_there_once() {
             assert_eq!(stitcher.feed(&view(times * by)), Ok(Step::Added(by)));
         }
         let end = 2 * by;
-        let whole = drawn(240 + end, |strip, y| {
-            Some(match strip {
-                0 if y >= 160 + end => 5_000 + y - end,
-                11 if y < 80 => 5_000 + y,
-                _ => y,
-            })
+        let whole = drawn(240 + end, |strip, y| match strip {
+            0 if y >= 160 + end => Some(5_000 + y - end),
+            11 if y < 80 => Some(5_000 + y),
+            _ => page(y),
         });
-        assert!(finish(stitcher).2 == whole, "{by}");
+        assert!(finish(stitcher).2 == whole, "{by}, {every}");
     }
 }
 
@@ -609,6 +609,27 @@ fn a_part_that_follows_itself_does_not_hide_the_long_way() {
             let mut stitcher = Stitcher::new(W, 240, &view(from)).unwrap();
             assert_eq!(stitcher.feed(&view(to)), Ok(Step::Lost), "{from}");
         }
+    }
+}
+
+/// The same beside something that moves by itself: that fits neither way.
+#[test]
+fn what_moves_beside_it_does_not_hide_that_a_part_is_there_twice() {
+    // Parts of 40 rows each.
+    let parts = [0, 1, 2, 3, 1, 0, 0, 1, 2, 3];
+    for beside in [11, 9] {
+        let view = |top: usize| {
+            drawn(240, |strip, y| {
+                let p = y + top;
+                Some(if strip < beside {
+                    parts[p / 40] * 40 + p % 40
+                } else {
+                    5_000 + 2 * top + y
+                })
+            })
+        };
+        let mut stitcher = Stitcher::new(W, 240, &view(0)).unwrap();
+        assert_eq!(stitcher.feed(&view(160)), Ok(Step::Lost), "{beside}");
     }
 }
 

@@ -10,8 +10,6 @@ use std::{
 /// Columns are compared in groups, so that a scroll bar, a side bar or a
 /// moving picture cannot hide that the rest was scrolled.
 const STRIPS: usize = 12;
-/// A bit for each of them.
-const ALL: u16 = (1 << STRIPS) - 1;
 /// Rows with something on them that have to agree on a distance.
 const PROOF: usize = 12;
 /// What a long picture may take. Pinning it needs as much again for a moment.
@@ -437,7 +435,7 @@ impl<'a> Pair<'a> {
                 });
             }
         };
-        if self.fits_elsewhere(up, &votes)? {
+        if self.fits_elsewhere(up, &shift.moving, &votes)? {
             return Ok(Match::Lost);
         }
         Ok(if up > 0 {
@@ -484,13 +482,20 @@ impl<'a> Pair<'a> {
     /// Whether the frames can as well be another distance apart than `up`, or
     /// are more likely to be. Rows that repeat have no vote, so nothing else
     /// says so if all that both frames share is there twice. `best` has looked at
-    /// those that have enough votes.
-    fn fits_elsewhere(&self, up: isize, votes: &[(isize, usize)]) -> Result<bool, Error> {
+    /// those that have enough votes. Only the strips that go along count: what
+    /// moves beside them fits nowhere.
+    fn fits_elsewhere(
+        &self,
+        up: isize,
+        moving: &[bool; STRIPS],
+        votes: &[(isize, usize)],
+    ) -> Result<bool, Error> {
         let height = self.old.len();
         // A bit for each strip, since this looks at every distance there is:
         // what is blank in the old and in the new frame, and what changed.
         let bits =
             |of: &dyn Fn(usize) -> bool| (0..STRIPS).fold(0, |b, s| b | u16::from(of(s)) << s);
+        let moving = bits(&|s| moving[s]);
         let mut masks: Vec<[u16; 3]> = Vec::new();
         masks
             .try_reserve_exact(height)
@@ -515,8 +520,8 @@ impl<'a> Pair<'a> {
             // Fixed is what did not change and is not blank.
             let told = !flat & (a | blank) & (b | bare);
             (
-                (told & !differs & ALL).count_ones() as usize,
-                (differs & (told | flat & a & b)).count_ones() as usize,
+                (moving & told & !differs).count_ones() as usize,
+                (moving & differs & (told | flat & a & b)).count_ones() as usize,
             )
         };
         let add = |a: (usize, usize), b: (usize, usize)| (a.0 + b.0, a.1 + b.1);
@@ -736,7 +741,7 @@ impl<'a> Pair<'a> {
     /// where the frames differ, it is the one that leaves the least of what
     /// floats over the page. That is one row for all, but for strips where
     /// another one leaves less: things can float low on one side and high on
-    /// the other.
+    /// the other. Such a strip can also keep all that the old frame has.
     fn seams(&self, shift: &Shift) -> Option<[usize; STRIPS]> {
         let (up, shared) = (shift.rows, self.old.len() - shift.rows);
         let far = |y: usize| y.abs_diff(shared / 2);
@@ -771,21 +776,26 @@ impl<'a> Pair<'a> {
             let row = |y: usize| strips.clone().map(|s| hides(y, at(y), s)).sum::<usize>();
             part.clone().map(row).sum()
         };
-        let least = |strips: Range<usize>| {
+        // The seam that hides the least, of the rows that `can` be one.
+        let least = |strips: Range<usize>, can: &dyn Fn(usize) -> bool| {
             let mut now = hidden(&strips, *part.start());
             let mut best = ((usize::MAX, 0), middle);
             for y in part.clone() {
-                if self.scrolled(y, shift) {
+                if can(y) {
                     best = best.min(((now, far(y)), y));
                 }
                 let of = |at: usize| strips.clone().map(|s| hides(y, at, s)).sum::<usize>();
                 now = now - of(y) + of(y + up);
             }
+            let end = part.end() + 1;
+            if can(end) {
+                best = best.min(((now, far(end)), end));
+            }
             (best.1, best.0 .0)
         };
-        let (all, _) = least(0..STRIPS);
+        let (all, _) = least(0..STRIPS, &|y| y < shared && self.scrolled(y, shift));
         Some(std::array::from_fn(|s| {
-            let (own, left) = least(s..s + 1);
+            let (own, left) = least(s..s + 1, &|y| part.contains(&y) || y == shared);
             if left < hidden(&(s..s + 1), all) {
                 own
             } else {
