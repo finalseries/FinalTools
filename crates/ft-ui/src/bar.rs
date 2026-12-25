@@ -3,7 +3,7 @@
 //! larger.
 
 use ft_common::placement::LAUNCHER_SURFACE;
-use gpui::{div, img, prelude::*, px, App, Div, Entity, ImageSource, SharedString, Stateful, WindowControlArea};
+use gpui::{div, img, prelude::*, px, relative, App, Div, Entity, ImageSource, SharedString, Stateful, WindowControlArea};
 
 use crate::glass::Glassy;
 use crate::picture::Picture;
@@ -112,8 +112,8 @@ pub(crate) fn chip(t: &Theme, label: &str, closed: Option<impl Fn() + 'static>) 
 }
 
 /// A key and what it does with the typed text or what it opens, at the end of the row; no key for what only the pointer
-/// is on.
-pub(crate) fn hint(t: &Theme, key: &'static str, does: &str) -> Div {
+/// is on. `detail` tells it from another of the same name, so it keeps its room and the name is cut before it is.
+pub(crate) fn hint(t: &Theme, key: &'static str, does: &str, detail: Option<&str>) -> Div {
     div()
         .debug_selector(|| "ft-hint".into())
         .flex_none()
@@ -128,6 +128,10 @@ pub(crate) fn hint(t: &Theme, key: &'static str, does: &str) -> Div {
         .overflow_hidden()
         .when(!key.is_empty(), |d| d.child(div().flex_none().text_color(t.text).child(key)))
         .child(div().min_w_0().overflow_hidden().text_ellipsis().child(SharedString::from(does.to_string())))
+        .children(detail.map(|d| {
+            let text = SharedString::from(d.to_string());
+            div().debug_selector(|| "ft-hint-detail".into()).flex_none().max_w(relative(0.6)).overflow_hidden().text_ellipsis().child(text)
+        }))
 }
 
 /// The capsule that leads back to where it says: all of it takes the click.

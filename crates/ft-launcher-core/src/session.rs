@@ -17,7 +17,7 @@ use ft_actions_core::offer::{offer, ContentAction, Offer};
 use ft_actions_core::registry::{Builtin, ContentKind, Named, CONTENT, NAMED};
 use ft_actions_core::settings::BringIn;
 
-use crate::catalog::{CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
+use crate::catalog::{detail_of, CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
 use crate::matcher::Matcher;
 use crate::name::IndexedName;
 use crate::placement::{dragged, pins_across, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES, WIDTH_DIP};
@@ -208,6 +208,24 @@ pub struct View {
     pub first_is_settled: bool,
 }
 
+/// The fewest folders of `path` side by side, those nearest to the file first, that none of `others` has like this;
+/// `…` stands for what is left out. The whole of a path that has no such part.
+fn telling_part(path: &str, others: &[String]) -> String {
+    let split = |p: &str| p.split('\\').map(str::to_lowercase).collect::<Vec<_>>();
+    let (names, own) = (path.split('\\').collect::<Vec<_>>(), split(path));
+    let others: Vec<Vec<String>> = others.iter().map(|o| split(o)).collect();
+    for n in 1..own.len() {
+        for from in (0..=own.len() - n).rev() {
+            let part = &own[from..from + n];
+            if others.iter().all(|o| !o.windows(n).any(|w| w == part)) {
+                let (before, after) = (if from > 0 { "…\\" } else { "" }, if from + n < own.len() { "\\…" } else { "" });
+                return format!("{before}{}{after}", names[from..from + n].join("\\"));
+            }
+        }
+    }
+    path.to_string()
+}
+
 impl View {
     fn push_extension(&mut self, extension: Extension, section: Section, highlights: Vec<u32>, matched: Option<Box<str>>) {
         self.lines.push(Line::Extension(self.extensions.len()));
@@ -266,11 +284,12 @@ impl View {
         h.finish()
     }
 
-    /// What tells this pinned entry from the others where its name does not: what its result row would say, else where it
-    /// is when two pinned entries have its name.
+    /// What tells this pinned entry from the other pinned ones of its name: the part of where it is that none of them has.
+    /// `None` when no other has the name.
     pub fn pinned_detail(&self, e: &Entry) -> Option<String> {
-        let same = |l: &&Line| matches!(l, Line::Row(r) if self.rows[*r].entry.name.display == e.name.display);
-        e.detail.clone().or_else(|| e.location.clone().filter(|_| self.pins.iter().filter(same).count() > 1))
+        let pinned = self.pins.iter().filter_map(|l| if let Line::Row(r) = l { Some(&self.rows[*r].entry) } else { None });
+        let others: Vec<String> = pinned.filter(|o| o.key != e.key && o.name.display == e.name.display).map(|o| detail_of(o)).collect();
+        (!others.is_empty()).then(|| telling_part(&detail_of(e), &others))
     }
 
     /// Puts the pinned picks on lines of `across` icons, above everything else.

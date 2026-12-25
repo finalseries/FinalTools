@@ -311,7 +311,7 @@ fn entry_from(it: &RawItem, display: &str, identity: &str) -> Entry {
     }
 }
 
-fn detail_of(e: &Entry) -> String {
+pub(crate) fn detail_of(e: &Entry) -> String {
     match (&e.location, &e.launch) {
         (Some(p), _) => p.clone(),
         (None, LaunchTarget::Packaged { app_id }) => app_id.clone(),

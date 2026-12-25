@@ -307,3 +307,31 @@ fn a_pin_past_the_limit_is_told() {
 fn strs(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
+
+/// Pins of one name are told apart by the folders that only one of them is in, the nearest to the file first.
+#[test]
+fn pins_of_one_name_are_told_apart() {
+    let mut h = Harness::cat_a();
+    for path in [
+        r"D:\a\x\n.txt",
+        r"D:\a\y\n.txt",
+        r"D:\B\x\n.txt",
+        r"D:\a\m.txt",
+    ] {
+        h.ev(Event::Command(Command::AddUserItem {
+            path: path.into(),
+            is_dir: false,
+        }));
+        let key = ft_launcher_core::catalog::EntryKey::for_user_item(path);
+        h.ev(Event::Command(Command::Pin(key)));
+    }
+    h.ev(Event::Deactivated);
+    h.summon();
+    let v = h.s.view();
+    let told: Vec<_> = v.rows.iter().map(|r| v.pinned_detail(&r.entry)).collect();
+    let told: Vec<_> = told.iter().map(Option::as_deref).collect();
+    assert_eq!(
+        told[..4],
+        [Some(r"…\a\x\…"), Some(r"…\y\…"), Some(r"…\B\…"), None]
+    );
+}

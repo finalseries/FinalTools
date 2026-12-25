@@ -244,6 +244,13 @@ struct Drag {
     phase: Phase,
 }
 
+impl Drag {
+    /// Too far from where the button went down for a click.
+    fn far(&self, p: gpui::Point<Pixels>) -> bool {
+        f32::from(p.x - self.start.x).hypot(f32::from(p.y - self.start.y)) >= DRAG_FROM
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     /// A click so far.
@@ -948,16 +955,13 @@ impl Render for InputWindow {
         self.shared.over.set(over);
         let over = drag.map(|d| d.to).or(over).and_then(|o| drawn.key(o));
         let named = over.and_then(|o| pins_of(lines).find(|p| p.key == *o)).or_else(|| pins_of(lines).find(|p| p.selected));
-        let pin_named = named.map(|p| {
-            let name = p.detail.as_ref().map_or_else(|| p.name.clone(), |d| format!("{}  ·  {d}", p.name));
-            (if p.selected { "Enter" } else { "" }, name, p.detail.is_some())
-        });
+        let pin_named = named.map(|p| (if p.selected { "Enter" } else { "" }, p.name.clone(), p.detail.clone()));
         // The icons have no other name on the screen, so theirs shows in a narrow window too, cut to half the row at most.
         let hint = match (&scene.hint, pin_named) {
-            (Some((key, does)), _) => with_logo.then(|| bar::hint(&t, key, does)),
-            (None, named) => named.map(|(key, name, long)| {
+            (Some((key, does)), _) => with_logo.then(|| bar::hint(&t, key, does, None)),
+            (None, named) => named.map(|(key, name, detail)| {
                 let half = (width - 2.0 * MARGIN) / 2.0;
-                bar::hint(&t, key, &name).max_w(px(if long { half } else { half.min(bar::HINT_MAX) }))
+                bar::hint(&t, key, &name, detail.as_deref()).max_w(px(if detail.is_some() { half } else { half.min(bar::HINT_MAX) }))
             }),
         };
         let mouse = canvas(
@@ -993,7 +997,7 @@ impl Render for InputWindow {
                     let (_, over) = at(e.position);
                     again |= moved.over.replace(over) != over;
                     if let Some(d) = moved.drag.get() {
-                        let far = f32::from(e.position.x - d.start.x).hypot(f32::from(e.position.y - d.start.y)) >= DRAG_FROM;
+                        let far = d.far(e.position);
                         let now = match d.phase {
                             // Let go of where the window was not told.
                             _ if e.pressed_button != Some(MouseButton::Left) => None,
@@ -1018,12 +1022,12 @@ impl Render for InputWindow {
                     let (line, pick) = at(e.position);
                     let pin = pick.and_then(|n| rows.key(n)).cloned();
                     match e.button {
-                        MouseButton::Left => match shared.drag.take().filter(|d| d.phase != Phase::Pressed) {
+                        MouseButton::Left => match shared.drag.take().filter(|d| d.phase != Phase::Pressed || d.far(e.position)) {
                             // A drag is no click, wherever it ends.
                             Some(d) => {
                                 host.event(InputEvent::LeftUp { line: None, pin: None });
-                                // Where it was let go counts, which no move need have told.
-                                let to = rows.place(&frames.borrow(), e.position).filter(|to| d.phase == Phase::Moving && *to != d.from);
+                                // Where it was let go counts, which no move need have told, nor that it was dragged at all.
+                                let to = rows.place(&frames.borrow(), e.position).filter(|to| d.phase != Phase::GivenUp && *to != d.from);
                                 let key = |n: usize| rows.rows.first().and_then(|r| keys.get(n.checked_sub(r.1)?)).cloned();
                                 if let Some((key, to)) = key(d.from).zip(to.and_then(key)) {
                                     host.event(InputEvent::PinDragged { key, to, stamp });
@@ -1443,6 +1447,14 @@ mod tests {
         cx.simulate_mouse_up(third + point(px(0.0), px(3.0 * LINE_HEIGHT)), MouseButton::Left, none);
         assert_eq!(host.rows(), ["[4.txt]", "2.txt", "3.txt", "1.txt"]);
 
+        // No move is told at all: let go on the same icon it is no click, and on another one the icon goes there.
+        cx.simulate_mouse_down(first, MouseButton::Left, none);
+        cx.simulate_mouse_up(first + point(px(10.0), px(0.0)), MouseButton::Left, none);
+        assert_eq!((opened(&host), host.rows()), (0, ["[4.txt]", "2.txt", "3.txt", "1.txt"].map(String::from).to_vec()));
+        cx.simulate_mouse_down(first, MouseButton::Left, none);
+        cx.simulate_mouse_up(second, MouseButton::Left, none);
+        assert_eq!((opened(&host), host.rows()), (0, ["2.txt", "[4.txt]", "3.txt", "1.txt"].map(String::from).to_vec()));
+
         cx.simulate_click(second + point(px(PIN_CELL / 2.0), px(0.0)), none);
         assert_eq!(opened(&host), 0, "between two icons");
         cx.simulate_click(second, none);
@@ -1557,14 +1569,14 @@ mod tests {
     #[gpui::test]
     fn the_input_row_names_the_pinned_icon(cx: &mut TestAppContext) {
         // Two of one name are told apart as in the results.
-        let mut widths = Vec::new();
-        for paths in [[r"D:\a\1.txt", r"D:\b\1.txt"], [r"D:\a\1.txt", r"D:\b\2.txt"]] {
-            let (_, _, window) = pinned_paths(cx, &paths);
-            let hint = gpui::VisualTestContext::from_window(window, cx).debug_bounds("ft-hint");
-            widths.push(hint.expect("the selected icon is named").size.width);
+        for (name, other, told) in [("1", "1", true), ("1", "2", false), (&*"long ".repeat(40), &*"long ".repeat(40), true)] {
+            let (_, _, window) = pinned_paths(cx, &[&format!(r"D:\a\{name}.txt"), &format!(r"D:\b\{other}.txt")]);
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let hint = cx.debug_bounds("ft-hint").expect("the selected icon is named");
+            let detail = cx.debug_bounds("ft-hint-detail");
+            assert_eq!(detail.is_some(), told);
+            assert!(detail.is_none_or(|d| d.size.width > px(20.0) && d.right() <= hint.right()), "{detail:?} in {hint:?}");
         }
-        let (same, other) = (widths[0], widths[1]);
-        assert!(same > other, "{same:?} {other:?}");
 
         let (host, shared, window) = pinned(cx, 3);
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
