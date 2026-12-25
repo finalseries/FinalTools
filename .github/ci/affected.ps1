@@ -29,7 +29,8 @@ if ($LASTEXITCODE -ne 0) {
     Out-Result $true 'HEAD is not the merge of the request into its base'
     exit 0
 }
-$files = @(git diff --name-only HEAD^1 HEAD 2>$null)
+# --no-renames: a renamed file is listed under both names, so a file tests read cannot hide behind a new name.
+$files = @(git diff --no-renames --name-only HEAD^1 HEAD 2>$null)
 if ($LASTEXITCODE -ne 0) {
     Out-Result $true 'the changed files cannot be listed'
     exit 0
@@ -48,8 +49,9 @@ function Find-Mention([string] $needle) {
     if ($hits.Count -gt 0) { return $hits[0] } else { return $null }
 }
 
-# Inert by place: documentation and licence files, never under specs/ or .github/.
-$inertPath = '^(docs/.*|[^/]+\.md|LICENSE[^/]*|NOTICE|\.gitignore|\.gitattributes)$'
+# Inert by place: documentation and licence files, never under specs/ or .github/. Not .gitattributes, which
+# changes how every file is checked out, and not .gitignore.
+$inertPath = '^(docs/.*|[^/]+\.md|LICENSE[^/]*|NOTICE)$'
 $live = @()
 foreach ($f in $files) {
     if ($f -notmatch $inertPath -or $f -match '^(specs|\.github)/') {
@@ -72,3 +74,5 @@ if ($live.Count -gt 0) {
 } else {
     Out-Result $false "only documentation files that nothing built or tested names: $($files -join ', ')"
 }
+# The last git grep may have exited 1 (no match); the step's exit code is this script's decision, not git's.
+exit 0
