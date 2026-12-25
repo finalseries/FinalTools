@@ -308,8 +308,9 @@ impl PinRows {
         let off = |b: &Bounds<Pixels>| f32::from((b.top() - p.y).max(p.y - b.bottom())).max(0.0);
         let (row, at) = self.rows.iter().filter_map(|r| Some((r, frames.get(r.0)?))).min_by(|a, b| off(a.1).total_cmp(&off(b.1)))?;
         let &(_, from, len, across) = row;
-        let k = (f32::from(p.x - at.origin.x) - pins_left(self.width, across)) / PIN_CELL;
-        (off(at) <= DRAG_OFF && len > 0).then(|| from + (k.max(0.0) as usize).min(len - 1))
+        let x = f32::from(p.x - at.origin.x);
+        let k = (x - pins_left(self.width, across)) / PIN_CELL;
+        (off(at) <= DRAG_OFF && (-DRAG_OFF..=self.width + DRAG_OFF).contains(&x) && len > 0).then(|| from + (k.max(0.0) as usize).min(len - 1))
     }
 }
 
@@ -1434,7 +1435,11 @@ mod tests {
         drag(cx, last, point(px(20.0), px(INPUT_HEIGHT + 4.0)), "");
         assert_eq!(host.rows(), ["[4.txt]", "2.txt", "3.txt", "1.txt"], "beside the icons is the nearest end");
         drag(cx, first, third, "escape");
-        drag(cx, first, third + point(px(0.0), px(3.0 * LINE_HEIGHT)), "");
+        let width = cx.update(|window, _| f32::from(window.viewport_size().width));
+        for far in [point(third.x, third.y + px(3.0 * LINE_HEIGHT)), point(px(width + 2.0 * DRAG_OFF), third.y)] {
+            drag(cx, first, far, "");
+        }
+        drag(cx, last, point(px(-2.0 * DRAG_OFF), last.y), "");
         assert_eq!(host.rows(), ["[4.txt]", "2.txt", "3.txt", "1.txt"]);
         assert_eq!(opened(&host), 0, "no drag opens anything");
         assert!(host.session.borrow().visible(), "Esc gave the drag up, not the window");

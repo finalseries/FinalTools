@@ -373,6 +373,14 @@ fn pins_of_one_name_are_told_apart() {
         [Some(true), Some(true), None, None]
     );
 
+    // No short part is in one alone: the two places that are.
+    let same = "字".repeat(40);
+    let four = [("甲", "一"), ("甲", "二"), ("乙", "一"), ("乙", "二")];
+    let four = four.map(|(a, b)| (format!(r"D:\{a}{same}{b}\n.txt"), format!("…{a}…{b}…")));
+    let paths: Vec<&str> = four.iter().map(|(path, _)| path.as_str()).collect();
+    let parts: Vec<&str> = four.iter().map(|(_, part)| part.as_str()).collect();
+    assert_eq!(told(&paths), some(&parts));
+
     let long = "the pictures of the journey ".repeat(6);
     let of = |end: &str| format!(r"D:\{long}{end}\n.txt");
     let ends = [of("1"), of("2"), of("23"), of("相簿")];

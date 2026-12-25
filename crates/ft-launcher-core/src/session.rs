@@ -228,23 +228,22 @@ fn alike(a: &str, b: &str) -> bool {
 /// The most characters of [`telling_part`], what stands for the rest aside: they fit beside the name in any script.
 const TELLING: usize = 12;
 
-/// The fewest folders of `path` side by side, those nearest to the file first, that none of `others` has like this, and of
-/// long ones the characters around what no other has; `…` stands for what is left out.
+/// The fewest folders of `path` side by side, those nearest to the file first, that none of `others` has like this. Of
+/// long ones the characters around what no other has, or, where only several places together tell it from all of them,
+/// those places. `…` stands for what is left out.
 fn telling_part(path: &str, others: &[String]) -> String {
     // One character for one, and a separator at both ends, so that a whole name is not found in a longer one.
     let fold = |p: &str| format!("\\{p}\\").chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect::<Vec<char>>();
     let others: Vec<String> = others.iter().map(|o| fold(o).into_iter().collect()).collect();
     let (shown, own) = (format!("\\{path}\\").chars().collect::<Vec<char>>(), fold(path));
-    let alone = |a: usize, b: usize| {
+    let alone = |a: usize, b: usize, others: &[String]| {
         let part: String = own[a..b].iter().collect();
         others.iter().all(|o| !o.contains(&part))
     };
-    let ends: Vec<usize> = (0..own.len()).filter(|&k| own[k] == '\\').collect();
-    let runs = (1..ends.len()).flat_map(|n| (0..ends.len() - n).rev().map(move |k| (k, k + n)));
-    let (mut a, mut b) = runs.map(|(k, l)| (ends[k], ends[l] + 1)).find(|&(a, b)| alone(a, b)).unwrap_or((0, own.len()));
-    if b - a > TELLING + 2 {
-        // What holds a part that no other has is one itself, so the shortest length is found by halving.
-        let at = |len: usize| (a..=b - len).rev().find(|&k| alone(k, k + len));
+    // The shortest part of `a..b` that none of these has, the last such one. What holds a part that no other has is one
+    // itself, so its length is found by halving.
+    let shortest = |a: usize, b: usize, others: &[String]| {
+        let at = |len: usize| (a..=b - len).rev().find(|&k| alone(k, k + len, others));
         let (mut low, mut high) = (1, b - a);
         while low < high {
             let mid = (low + high) / 2;
@@ -254,14 +253,40 @@ fn telling_part(path: &str, others: &[String]) -> String {
                 low = mid + 1;
             }
         }
-        if let Some(k) = at(high) {
-            let from = k.saturating_sub(TELLING.saturating_sub(high)).max(a);
-            (a, b) = (from, b.min(from + TELLING.max(high)));
+        at(high).map_or((a, b), |k| (k, k + high))
+    };
+    let ends: Vec<usize> = (0..own.len()).filter(|&k| own[k] == '\\').collect();
+    let runs = (1..ends.len()).flat_map(|n| (0..ends.len() - n).rev().map(move |k| (k, k + n)));
+    let (a, b) = runs.map(|(k, l)| (ends[k], ends[l] + 1)).find(|&(a, b)| alone(a, b, &others)).unwrap_or((0, own.len()));
+    let mut parts = vec![(a, b)];
+    if b - a > TELLING + 2 {
+        let (from, to) = shortest(a, b, &others);
+        if to - from <= TELLING {
+            let from = to.saturating_sub(TELLING).max(a);
+            parts = vec![(from, b.min(from + TELLING))];
+        } else {
+            parts.clear();
+            for o in others.chunks(1) {
+                if !parts.iter().any(|&(x, y)| alone(x, y, o)) {
+                    parts.push(shortest(a, b, o));
+                }
+            }
+            parts.sort_unstable();
         }
     }
-    let (first, last) = (a == 0, b == own.len());
-    let part: String = shown[a + usize::from(first)..b - usize::from(last)].iter().collect();
-    format!("{}{part}{}", if first { "" } else { "…" }, if last { "" } else { "…" })
+    let mut out = String::new();
+    let mut after = 0;
+    for (from, to) in parts {
+        if from > after {
+            out.push('…');
+        }
+        out.extend(&shown[from.max(after).max(1)..to.max(after).min(own.len() - 1)]);
+        after = after.max(to);
+    }
+    if after < own.len() {
+        out.push('…');
+    }
+    out
 }
 
 impl View {
