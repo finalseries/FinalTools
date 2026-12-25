@@ -2,6 +2,7 @@
 
 use crate::note::{Mark, Picture, Style};
 
+#[derive(Clone)]
 pub(crate) enum Piece {
     Words {
         /// `None` takes the style of where it lands: text from elsewhere, or a part of one line.
@@ -12,7 +13,7 @@ pub(crate) enum Piece {
 }
 
 /// Lines to put into a note. Inside the program it keeps styles and pictures; other programs get [`Fragment::text`].
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Fragment {
     pub(crate) pieces: Vec<Piece>,
 }

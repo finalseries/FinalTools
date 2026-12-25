@@ -766,7 +766,7 @@ fn word_after(text: &str, at: usize) -> usize {
 }
 
 /// The byte offset in `text` of the UTF-16 offset `offset16`.
-fn utf8_in(text: &str, offset16: usize) -> usize {
+pub(crate) fn utf8_in(text: &str, offset16: usize) -> usize {
     let mut seen = 0;
     for (i, c) in text.char_indices() {
         if seen >= offset16 {
@@ -779,7 +779,7 @@ fn utf8_in(text: &str, offset16: usize) -> usize {
 
 /// The line cut where the composition or the selection begins or ends, each piece with whether it lies in the one and in
 /// the other. An empty line is one empty piece.
-fn pieces(len: usize, marked: Option<&Range<usize>>, selected: Option<&Range<usize>>) -> Vec<(Range<usize>, bool, bool)> {
+pub(crate) fn pieces(len: usize, marked: Option<&Range<usize>>, selected: Option<&Range<usize>>) -> Vec<(Range<usize>, bool, bool)> {
     let mut cuts: Vec<usize> = [Some(0..len), marked.cloned(), selected.cloned()].into_iter().flatten().flat_map(|r| [r.start.min(len), r.end.min(len)]).collect();
     cuts.sort_unstable();
     cuts.dedup();

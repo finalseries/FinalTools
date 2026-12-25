@@ -11,6 +11,7 @@ pub mod history_window;
 pub mod input_window;
 pub mod listing;
 mod native;
+pub mod note_editor;
 pub mod picture;
 pub mod plugin_panel;
 pub mod setup_window;
