@@ -136,6 +136,15 @@ pub(crate) fn row_box() -> Div {
         .rounded(px(ROW_RADIUS))
 }
 
+/// The accent with the light on it.
+pub(crate) fn accent_fill(t: &Theme) -> gpui::Background {
+    linear_gradient(
+        180.0,
+        linear_color_stop(t.accent.0, 0.0),
+        linear_color_stop(t.accent.1, 1.0),
+    )
+}
+
 /// The materials of the shapes on a window's ground.
 pub(crate) trait Glassy: Styled + FluentBuilder + Sized {
     /// A thicker piece of glass: a control, a field, a card.
@@ -151,19 +160,15 @@ pub(crate) trait Glassy: Styled + FluentBuilder + Sized {
     /// Glass filled with the accent: what is selected or on. Opaque, so its text's contrast is the palette's.
     fn accented(self, t: &Theme) -> Self {
         let accent = Hsla::from(t.selected_background);
-        self.bg(linear_gradient(
-            180.0,
-            linear_color_stop(t.accent.0, 0.0),
-            linear_color_stop(t.accent.1, 1.0),
-        ))
-        .border_1()
-        .border_color(accent)
-        .when(!t.high_contrast, |d| {
-            d.shadow(vec![
-                BoxShadow::new(px(0.0), px(1.0), t.shadow).blur_radius(px(3.0)),
-                inner_line(1.0, gpui::white().opacity(0.28)),
-            ])
-        })
+        self.bg(accent_fill(t))
+            .border_1()
+            .border_color(accent)
+            .when(!t.high_contrast, |d| {
+                d.shadow(vec![
+                    BoxShadow::new(px(0.0), px(1.0), t.shadow).blur_radius(px(3.0)),
+                    inner_line(1.0, gpui::white().opacity(0.28)),
+                ])
+            })
     }
 }
 

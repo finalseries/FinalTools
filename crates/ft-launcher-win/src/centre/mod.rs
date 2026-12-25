@@ -1329,6 +1329,7 @@ pub fn open(entry: Entry, page: Option<PageId>, look: Look, hooks: Hooks, opened
             put(hwnd, way.map_or(to, |w| w.from));
         }
         if let Some(h) = CENTRE.with(|c| c.borrow().clone()) {
+            h.set_still(!grow::wanted());
             h.comes_up();
         }
     }
