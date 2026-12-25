@@ -1095,8 +1095,17 @@ fn a_composition_ends_where_nothing_can_be_typed(cx: &mut TestAppContext) {
     t.host.editor.replace(Some(selected));
     t.input(|e, _, cx| e.show_another(cx));
     assert_eq!(t.rows(), ["oneni two"]);
+    t.compose("");
+    assert_eq!(t.selected(), [(0, 0), (0, 3)], "given up, it still is");
+    t.host.editor.replace(Some(note("one two")));
+    t.compose("ni");
+    let mut selected = note("one two");
+    selected.select(Selection::new(Pos::new(0, 0), Pos::new(0, 3)));
+    t.host.editor.replace(Some(selected));
+    t.input(|e, _, cx| e.show_another(cx));
+    t.compose("nih");
     t.input(|e, window, cx| e.unmark_text(window, cx));
-    assert_eq!(t.text(), "oneni two");
+    assert_eq!(t.text(), "onenih two");
     t.host.editor.replace(Some(note("other")));
     t.compose("ni");
     t.host.editable.set(false);

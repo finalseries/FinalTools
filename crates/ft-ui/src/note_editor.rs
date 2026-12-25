@@ -180,12 +180,11 @@ impl NoteEditor {
     /// method is composing goes on at that caret, if the note can be edited. What is selected there was not to be replaced.
     pub fn show_another(&mut self, cx: &mut Context<Self>) {
         self.end_composition();
+        let caret = self.selection().caret;
         if let Some(composition) = &mut self.composition {
-            // They are of the other note.
-            (composition.over, composition.around) = Default::default();
-            edit(&*self.host, |editor| {
-                editor.select(Selection::at(editor.selection().caret))
-            });
+            composition.over = Some(Selection::at(caret));
+            // It is of the other note.
+            composition.around = Default::default();
         }
         self.layout.clear();
         self.down = 0.0;
@@ -918,23 +917,13 @@ impl NoteEditor {
             // The input method gave its text up. The note never had it.
             return;
         }
-        let composed = composition.map(|c| (c.over, c.around));
-        self.change(
-            |editor| {
-                let Some((over, [first, last])) = composed else {
-                    return editor.type_text(text);
-                };
-                let before = editor.selection();
-                editor.select(over.unwrap_or(before));
-                let done = editor.type_text(&[&first, text, &last].concat());
-                editor.select(match done {
-                    Ok(()) => Selection::at(before_last(editor, &last)),
-                    Err(_) => before,
-                });
-                done
-            },
-            cx,
-        );
+        match composition {
+            None => self.change(|editor| editor.type_text(text), cx),
+            Some(Composition { over, around, .. }) => {
+                let over = over.unwrap_or(self.selection());
+                self.replace(over, text, &around, cx);
+            }
+        }
     }
 
     /// Puts `text`, or nothing, in the place of a part of the note, with what stays before and after it there, in one edit.
@@ -943,11 +932,11 @@ impl NoteEditor {
         &mut self,
         part: Selection,
         text: &str,
-        [first, last]: [&str; 2],
+        [first, last]: &[String; 2],
         cx: &mut Context<Self>,
     ) {
-        let text = &[first, text, last].concat();
         self.follow |= self.composition.take().is_some();
+        let text = &[first, text, last].concat();
         self.change(
             |editor| {
                 let before = editor.selection();
@@ -1094,10 +1083,9 @@ impl EntityInputHandler for NoteEditor {
                 self.type_in("", cx);
             }
             Some(Named::WithComposed { all, around, .. }) => {
-                let [first, last] = &around;
-                self.replace(all, text, [first, last], cx);
+                self.replace(all, text, &around, cx);
             }
-            Some(Named::Selection(part)) => self.replace(part, text, ["", ""], cx),
+            Some(Named::Selection(part)) => self.replace(part, text, &Default::default(), cx),
         }
     }
 
