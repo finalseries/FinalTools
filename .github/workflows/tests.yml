@@ -40,6 +40,7 @@ jobs:
             builds: -p ft-shot-core -p ft-screenshot
           - group: rest
             builds: --workspace --exclude finaltools --exclude ft-clip-win --exclude ft-launcher-core --exclude ft-launcher-win --exclude ft-shot-core --exclude ft-screenshot
+    name: group (${{ matrix.group }})
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
