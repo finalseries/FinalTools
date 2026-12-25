@@ -1080,6 +1080,15 @@ fn a_composition_ends_where_nothing_can_be_typed(cx: &mut TestAppContext) {
         ["niother"],
         "it goes on in a note that can be edited"
     );
+    // Nor has the part that was named become what is selected in the note it is taken from.
+    let mut t = Test::new(cx, "abc", 40, 10.0);
+    t.put((0, 3));
+    t.input(|e, window, cx| e.replace_and_mark_text_in_range(Some(0..2), "ni", None, window, cx));
+    assert_eq!(t.rows(), ["nic"]);
+    let first = t.host.editor.replace(Some(note("other")));
+    assert_eq!(first.unwrap().selection(), Selection::at(Pos::new(0, 3)));
+    t.input(|e, _, cx| e.show_another(cx));
+    assert_eq!(t.rows(), ["niother"]);
     // What is selected there is not what it was to replace.
     let mut selected = note("one two");
     selected.select(Selection::new(Pos::new(0, 0), Pos::new(0, 3)));

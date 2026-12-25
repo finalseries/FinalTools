@@ -82,14 +82,14 @@ fn clipboard_key(key: u64) -> String {
 /// What an input method has not committed yet.
 struct Composition {
     text: String,
-    /// What goes into the note with it, before and after it: what is left of a longer part of the line, all of which is
-    /// selected in the note, when the input method composes a part of that again.
+    /// What goes into the note with it, before and after it: what is left of a longer part of the line, when the input method
+    /// composes a part of that again.
     around: [String; 2],
     /// What it has selected in its own text. The caret is drawn at the end of it.
     selected: Range<usize>,
-    /// What was selected before the input method named the part of the line that its text is to replace. It is again when
-    /// the text does not come.
-    before: Option<Selection>,
+    /// What of the note all this is to replace, when the input method has named a part of the line. Otherwise it is what is
+    /// selected. The note's own selection stays as it is until the text is committed.
+    over: Option<Selection>,
 }
 
 impl Composition {
@@ -181,9 +181,8 @@ impl NoteEditor {
     pub fn show_another(&mut self, cx: &mut Context<Self>) {
         self.end_composition();
         if let Some(composition) = &mut self.composition {
-            composition.before = None;
-            // It is of the other note.
-            composition.around = Default::default();
+            // They are of the other note.
+            (composition.over, composition.around) = Default::default();
             edit(&*self.host, |editor| {
                 editor.select(Selection::at(editor.selection().caret))
             });
@@ -241,9 +240,7 @@ impl NoteEditor {
             let before = (editor.revision(), editor.selection());
             let done = change(editor);
             let changed = editor.revision() != before.0;
-            // What is refused may have put back what was selected before an input method named a part.
-            let moved = changed || done.is_ok() && editor.selection() != before.1;
-            (done, changed, moved)
+            (done, changed, changed || editor.selection() != before.1)
         });
         let Some((done, changed, moved)) = done else {
             return false;
@@ -291,9 +288,10 @@ impl NoteEditor {
     fn lay_out_for(&mut self, spec: &Spec, window: &Window) {
         let (layout, composition) = (&mut self.layout, &self.composition);
         let composed = read(&*self.host, |editor| {
-            let composed = composition
-                .as_ref()
-                .map(|c| Composed::new(editor.lines(), editor.selection(), c.pieces()));
+            let composed = composition.as_ref().map(|c| {
+                let over = c.over.unwrap_or(editor.selection());
+                Composed::new(editor.lines(), over, c.pieces())
+            });
             layout.sync(
                 spec,
                 editor.lines(),
@@ -844,7 +842,8 @@ impl NoteEditor {
         let own = read(&*self.host, |editor| {
             let (lines, selection) = (editor.lines(), editor.selection());
             if let Some(composition) = &self.composition {
-                let composed = Composed::new(lines, selection, composition.pieces());
+                let over = composition.over.unwrap_or(selection);
+                let composed = Composed::new(lines, over, composition.pieces());
                 let Range { start, end } = composition.selected;
                 let selected = composed.at + start..composed.at + end;
                 let marked = composed.at..composed.at + composition.text.len();
@@ -888,7 +887,8 @@ impl NoteEditor {
         let whole = marked.start - pieces[0].len()..marked.end + pieces[2].len();
         let all = part.start.min(whole.start)..part.end.max(whole.end);
         // On both sides of it the line is the note's own, up to the selection and from it on.
-        let (from, to) = self.selection().ends();
+        let over = self.composition.as_ref().and_then(|c| c.over);
+        let (from, to) = over.unwrap_or(self.selection()).ends();
         let from = Pos::new(from.line, from.at - (whole.start - all.start));
         let to = Pos::new(to.line, to.at + (all.end - whole.end));
         // As it is to be in the note: where a line of it ends, only a blank is drawn.
@@ -909,36 +909,28 @@ impl NoteEditor {
     /// Puts in what was typed or committed, as [`words::clean`] gives it. A composition is an undo step of its own.
     fn type_in(&mut self, text: &str, cx: &mut Context<Self>) {
         let composition = self.composition.take();
-        if text.is_empty() && composition.is_none() {
-            return;
-        }
-        let before = composition.as_ref().and_then(|c| c.before);
-        if text.is_empty() {
-            // The input method gave its text up. The note never had it, and the caret is where it was, also at the end of a
-            // wrapped row.
-            if let Some(before) = before {
-                edit(&*self.host, |editor| editor.select(before));
-            }
+        if composition.is_some() {
+            // The view followed it, so it goes back when there is nothing to put in.
             self.follow = true;
             cx.notify();
+        }
+        if text.is_empty() {
+            // The input method gave its text up. The note never had it.
             return;
         }
-        let composed = composition.is_some();
-        // The view followed the composition, so it goes back when the text is refused.
-        self.follow |= composed;
-        let [first, last] = composition.map(|c| c.around).unwrap_or_default();
-        let text = [&first, text, &last].concat();
+        let composed = composition.map(|c| (c.over, c.around));
         self.change(
             |editor| {
-                if composed {
-                    editor.select(editor.selection());
-                }
-                let done = editor.type_text(&text);
-                if done.is_err() {
-                    editor.select(before.unwrap_or(editor.selection()));
-                } else if composed {
-                    editor.select(Selection::at(before_last(editor, &last)));
-                }
+                let Some((over, [first, last])) = composed else {
+                    return editor.type_text(text);
+                };
+                let before = editor.selection();
+                editor.select(over.unwrap_or(before));
+                let done = editor.type_text(&[&first, text, &last].concat());
+                editor.select(match done {
+                    Ok(()) => Selection::at(before_last(editor, &last)),
+                    Err(_) => before,
+                });
                 done
             },
             cx,
@@ -955,12 +947,10 @@ impl NoteEditor {
         cx: &mut Context<Self>,
     ) {
         let text = &[first, text, last].concat();
-        let composition = self.composition.take();
-        self.follow |= composition.is_some();
-        let named = composition.and_then(|c| c.before);
+        self.follow |= self.composition.take().is_some();
         self.change(
             |editor| {
-                let before = named.unwrap_or(editor.selection());
+                let before = editor.selection();
                 editor.select(part);
                 if text.is_empty() {
                     editor.delete_selection();
@@ -1127,8 +1117,8 @@ impl EntityInputHandler for NoteEditor {
             words::clean(&text[..selected.start]).len()..words::clean(&text[..selected.end]).len();
         let text = &words::clean(text);
         let own = self.composition.as_ref();
-        let (mut before, mut around) =
-            own.map_or_else(Default::default, |c| (c.before, c.around.clone()));
+        let (mut over, mut around) =
+            own.map_or_else(Default::default, |c| (c.over, c.around.clone()));
         let (text, at) = match range.map(|range| self.named(&range)) {
             None => (text.to_owned(), 0),
             // Nothing is composed there, so nothing is to be selected for it.
@@ -1139,8 +1129,7 @@ impl EntityInputHandler for NoteEditor {
                 None => (String::new(), 0),
             },
             Some(Named::Selection(part)) => {
-                before = Some(self.selection());
-                edit(&*self.host, |editor| editor.select(part));
+                over = Some(part);
                 (text.to_owned(), 0)
             }
             Some(Named::WithComposed {
@@ -1149,9 +1138,7 @@ impl EntityInputHandler for NoteEditor {
                 ..
             }) => {
                 // The note has none of it before it is committed: it goes in at once, or all is as it was.
-                before = before.or(Some(self.selection()));
-                around = beside;
-                edit(&*self.host, |editor| editor.select(all));
+                (over, around) = (Some(all), beside);
                 (text.to_owned(), 0)
             }
         };
@@ -1163,7 +1150,7 @@ impl EntityInputHandler for NoteEditor {
             text,
             around,
             selected: at + selected.start..at + selected.end,
-            before,
+            over,
         });
         self.drag = None;
         self.follow = true;
