@@ -9,7 +9,7 @@ specification leaves the choice to the implementation or says nothing.
 | --- | --- | --- |
 | 1 | `ft-notes-core`: lines, editing and undo, folders, search, the file format, Markdown | done |
 | 2 | `ft-notes-win` and `notes`, `saves` in the core: saving, the pictures' copies, 最近删除, failures | done |
-| 3 | The editor: layout by line, headings, lists, input methods | |
+| 3 | `ft_ui::note_editor`: layout by line, headings, lists, selecting, input methods | done |
 | 4 | Pictures: pasting, dropping, showing | |
 | 5 | The window, the actions and results in the input window, the settings | |
 
@@ -131,7 +131,54 @@ keeper's. The size it reports is the one the picture is shown with: a photo take
 - **The window** (5) calls `Notes::jobs` when `Notes::next_job` says so, and `Notes::expire` when the day changes. It
   installs no update while it is open or `Notes::all_saved` is false (SAFE-1107).
 
-## 5. Search
+## 5. The editor
+
+`ft_ui::note_editor` draws one note and turns keys, the pointer, the clipboard and input methods into calls of the core's
+`Editor`. It keeps no copy of the note: `NoteHost` lends it the `Editor`. What the user does goes to the holder as
+`Changed` or `TooLong`.
+
+| Keys | What |
+| --- | --- |
+| `Ctrl+1`, `Ctrl+2`, `Ctrl+3`, `Ctrl+0` | 标题, 项目, 待办, 正文; the first three once more: 正文 (REQ-1109) |
+| `Ctrl+Enter` | ticks the selected to-dos, or unticks them when all are ticked (REQ-1111) |
+| `Alt+↑`, `Alt+↓` | move the selected lines (REQ-1112) |
+| `Ctrl+Z`; `Ctrl+Y`, `Ctrl+Shift+Z` | undo; redo |
+| `Ctrl+←`, `Ctrl+→`, `Ctrl+Backspace`, `Ctrl+Delete` | by words |
+
+The rest is as in the text fields of the other windows. `Tab` and `Esc` are left to the window.
+
+| Case | What happens |
+| --- | --- |
+| A word in Chinese or Japanese | the run up to the next mark, blank or Latin letter, for a double click too: there are no blanks to go by |
+| A character | what is seen as one: a family emoji goes with one Backspace |
+| A press below the note | the end of the note |
+| A press in the space before a to-do's words | ticks it, on the first row; the caret stays |
+| A drag past the upper or lower edge | scrolls, faster the further away the pointer is |
+| Text from another program | control characters are dropped, and every kind of line end ends a line |
+| Pasting what this program copied | styles and pictures stay. The clipboard carries a mark beside the plain text, so the same text copied by another program is plain |
+| A note in 最近删除 | can be selected and copied. It takes no text, so no input method opens |
+| A tab | is kept, and drawn as a blank of one width |
+
+**Layout.** Each line keeps where its rows begin and end, and only a line that changed is wrapped again. Rows are cut by the
+widths of single characters, which GPUI remembers; a row is shaped only when it is in sight or asked for. With the
+system's fonts and a window 700 units wide, a key press cost at most 3.2 ms up to what is handed to the graphics card, in notes of 100 KB of
+many lines, of 11,000 short ones and of a single line. In one line of 1 MB it was 18 ms (PERF-1102 allows 50 ms; release build,
+development machine). `typing_in_a_long_note` measures it.
+
+**Input methods.** What is being composed is drawn at the caret, underlined, in the place of the selection. The selection
+stays in the note until the text is committed, so giving up brings it back, and the two are one undo step. The input
+method is told the text of the caret's line only, and its window goes where the caret will be after scrolling.
+While it composes, the note takes no keys, and a press only ticks boxes.
+
+### For the next stages
+
+- **Pictures** (4): the space is there, in the right size, one pixel of the picture for one of the screen. To do: drawing them, a click that
+  selects one, dropping, and putting a picture that is copied alone on the clipboard as a picture. Now its text there is empty.
+- **The window** (5) implements `NoteHost`. For a note in 最近删除 it lends an `Editor` of its own and says it is not
+  `editable`, because `Notes::open` gives none. It calls `NoteEditor::show_another` for another note, and
+  `NoteEditor::change` for the tool bar. A real input method and two screens of different scaling (K-1112) are to be tried there.
+
+## 6. Search
 
 A name matches as names do in the input window, with readings and initials. The content matches text that stands
 together in one line. For it, the full-width forms of all ASCII characters count as the ASCII ones, not only letters and
@@ -139,7 +186,7 @@ digits, and all the cases of a letter are one, `ß`, `ẞ` and `SS` too. `search
 search took less than 10 ms and making all the indexes about 0.2 s, in a release build on the development machine while
 other programs were being built on it.
 
-## 6. Markdown
+## 7. Markdown
 
 Each line of the note is one line of the file; an empty line is added only where Markdown would otherwise join a picture
 or a list with the text after it. A line of body text that another one follows ends with two spaces, which keeps the

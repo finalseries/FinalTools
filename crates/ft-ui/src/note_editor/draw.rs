@@ -1,0 +1,556 @@
+//! How the note looks: its rows, what is selected, the bullets and boxes, the caret. Only what is in sight is shaped and
+//! painted.
+
+use ft_notes_core::edit::{Pos, Selection};
+use ft_notes_core::note::{Mark, Style};
+use gpui::{
+    div, fill, point, prelude::*, px, relative, size, App, BorderStyle, Bounds, ContentMask,
+    CursorStyle, Element, ElementId, ElementInputHandler, Entity, Focusable, GlobalElementId,
+    Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton, PaintQuad, Pixels,
+    Point, ShapedLine, SharedString, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle,
+    Window, WrappedLine,
+};
+
+use super::layout::{Row, Spec};
+use super::{read, NoteEditor};
+use crate::text_field::pieces;
+use crate::theme::{Theme, GLYPH_FONT};
+
+/// Room at the right for the bar and for the caret at the end of a full row.
+const RIGHT: f32 = 12.0;
+/// How far a selected line break reaches past its row.
+const BREAK: f32 = 5.0;
+const CARET: f32 = 1.5;
+/// CheckMark.
+const TICK: &str = "\u{E73E}";
+
+impl NoteEditor {
+    /// The note as an element that fills what is around it. The font comes from there too.
+    pub fn element(editor: &Entity<NoteEditor>, cx: &mut App) -> impl IntoElement {
+        let focus = editor.focus_handle(cx);
+        let on = || editor.clone();
+        let (key, down, up, out, moved, wheel) = (on(), on(), on(), on(), on(), on());
+        div()
+            .id("ft-note")
+            .key_context("FtNote")
+            .track_focus(&focus)
+            .cursor(CursorStyle::IBeam)
+            .size_full()
+            .on_key_down(move |event, window, cx| {
+                key.update(cx, |e, cx| e.on_key_down(event, window, cx))
+            })
+            .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                down.update(cx, |e, cx| e.on_mouse_down(event, window, cx));
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                up.update(cx, |e, _| e.on_mouse_up())
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                out.update(cx, |e, _| e.on_mouse_up())
+            })
+            .on_scroll(move |event, _, cx| wheel.update(cx, |e, cx| e.on_wheel(event, cx)))
+            .child(Rows { editor: moved })
+    }
+}
+
+/// The element that lays out and paints the note.
+struct Rows {
+    editor: Entity<NoteEditor>,
+}
+
+/// What a frame paints, in this order.
+#[derive(Default)]
+struct Frame {
+    quads: Vec<PaintQuad>,
+    lines: Vec<(Point<Pixels>, Pixels, ShapedLine)>,
+    placeholder: Vec<(Point<Pixels>, Pixels, WrappedLine)>,
+    caret: Option<PaintQuad>,
+    /// The boxes of the to-dos, for the pointer's shape.
+    boxes: Vec<Hitbox>,
+}
+
+/// The part of the row's words or picture that is selected.
+fn selected(
+    selection: Selection,
+    line: usize,
+    range: &std::ops::Range<usize>,
+) -> std::ops::Range<usize> {
+    let (from, to) = selection.ends();
+    let within = |p: Pos| match p.line.cmp(&line) {
+        std::cmp::Ordering::Less => range.start,
+        std::cmp::Ordering::Equal => p.at.clamp(range.start, range.end),
+        std::cmp::Ordering::Greater => range.end,
+    };
+    within(from)..within(to)
+}
+
+impl NoteEditor {
+    fn frame(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) -> Frame {
+        let spec = Spec {
+            font: window.text_style().font(),
+            size: self.text_size,
+            width: (bounds.size.width - px(RIGHT)).max(px(1.0)),
+            scale: window.scale_factor(),
+        };
+        let focused = self.focus.is_focused(window);
+        let high = f64::from(f32::from(bounds.size.height));
+        self.follow |= focused && !self.focused;
+        self.focused = focused;
+        if let Some(old) = self.bounds.filter(|old| old.size != bounds.size) {
+            // Another size wraps it in other rows and shows fewer of them: a caret that was seen stays so.
+            let old = f64::from(f32::from(old.size.height));
+            let (top, row) = self.layout.extent(self.caret().0);
+            self.follow |= focused && top - self.down >= -0.5 && top + row - self.down <= old + 0.5;
+        }
+        // What was at the top stays there when the rows are other ones.
+        let top = self
+            .layout
+            .spec()
+            .filter(|laid| **laid != spec && !self.layout.is_empty())
+            .and_then(|_| {
+                let at = self.layout.at(self.down);
+                let place = match self.layout.line(at.line)?.what(at.row) {
+                    Row::Words { range, .. } => range.start,
+                    Row::Picture(_) => 0,
+                };
+                Some((
+                    Pos::new(at.line, place),
+                    self.down - self.layout.extent(at).0,
+                ))
+            });
+        self.lay_out_for(&spec, window);
+        if let Some((place, past)) = top.filter(|(place, _)| self.layout.line(place.line).is_some())
+        {
+            self.down = self.layout.extent(self.row_of(place, false)).0 + past;
+        }
+        self.down = self.moved_up(high);
+        self.follow = false;
+        self.bounds = Some(bounds);
+        self.place
+            .set((bounds, px(self.down as f32), px(self.most(high) as f32)));
+        self.paint_list(&spec, bounds, window, &Theme::of(cx))
+    }
+
+    fn paint_list(
+        &self,
+        spec: &Spec,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        t: &Theme,
+    ) -> Frame {
+        let mut frame = Frame::default();
+        if self.layout.is_empty() {
+            return frame;
+        }
+        let high = f64::from(f32::from(bounds.size.height));
+        let selection = self.selection();
+        let editable = self.host.editable();
+        // What an input method composes stands in the place of what is selected.
+        let selection = match self.composed {
+            Some(_) => Selection::at(selection.caret),
+            None => selection,
+        };
+        let y = |top: f64| bounds.top() + px((top - self.down) as f32);
+        let mut next = Some(self.layout.at(self.down));
+        while let Some(at) = next {
+            next = self.layout.down(at);
+            let (Some(line), (top, height)) = (self.layout.line(at.line), self.layout.extent(at))
+            else {
+                break;
+            };
+            if top > self.down + high {
+                break;
+            }
+            if at.row >= line.row_count() {
+                continue;
+            }
+            let (top, height) = (y(top), px(height as f32));
+            let (range, text, wrapped) = match line.what(at.row) {
+                Row::Picture(shown) => {
+                    let picked =
+                        !selection.is_empty() && selected(selection, at.line, &(0..1)) == (0..1);
+                    let space = Bounds::new(point(bounds.left(), top), shown);
+                    picture(&mut frame, space, picked, t);
+                    continue;
+                }
+                Row::Words {
+                    range,
+                    text,
+                    wrapped,
+                } => (range, text, wrapped),
+            };
+            let mark = line.mark().unwrap_or(Mark::BODY);
+            let marked = self
+                .composed
+                .as_ref()
+                .filter(|c| c.line == at.line)
+                .and_then(|c| {
+                    let end = c.at + self.composition.as_ref()?.text.len();
+                    let within = |p: usize| p.clamp(range.start, range.end) - range.start;
+                    Some(within(c.at)..within(end)).filter(|m| !m.is_empty())
+                });
+            let picked = selected(selection, at.line, &range);
+            let picked = picked.start - range.start..picked.end - range.start;
+            let runs = runs(spec, mark, text, marked, &picked, t);
+            let Some(shaped) = self.layout.shape(at, Some(runs), window) else {
+                continue;
+            };
+            let left = bounds.left() + line.indent();
+            let (from, to) = selection.ends();
+            let breaks = !wrapped && from.line <= at.line && at.line < to.line;
+            if !picked.is_empty() || breaks {
+                let end = shaped.x_for_index(picked.end) + px(if breaks { BREAK } else { 0.0 });
+                let corners = (
+                    point(left + shaped.x_for_index(picked.start), top),
+                    point(left + end, top + height),
+                );
+                frame.quads.push(fill(
+                    Bounds::from_corners(corners.0, corners.1),
+                    t.field().selection,
+                ));
+            }
+            if at.row == 0 {
+                let space = Bounds::new(point(bounds.left(), top), size(line.indent(), height));
+                sign(&mut frame, spec, mark, space, editable, window, t);
+            }
+            frame.lines.push((point(left, top), height, shaped));
+        }
+        if editable && self.composition.is_none() && self.blank() {
+            frame.placeholder = self.placeholder_lines(spec, bounds, window, t);
+        }
+        if editable && self.focused && selection.is_empty() {
+            let (at, place) = self.caret();
+            let (top, height) = self.layout.extent(at);
+            let left = bounds.left() + self.layout.x_of(at, place, window);
+            let caret = Bounds::new(point(left, y(top)), size(px(CARET), px(height as f32)));
+            frame.caret = Some(fill(caret, t.field().caret));
+        }
+        frame
+    }
+
+    /// Nothing is in the note, not even a bullet.
+    fn blank(&self) -> bool {
+        let blank = read(&*self.host, |editor| match editor.lines() {
+            [only] => only
+                .words()
+                .is_some_and(|w| w.text.is_empty() && w.mark == Mark::BODY),
+            _ => false,
+        });
+        blank.unwrap_or(false)
+    }
+
+    fn placeholder_lines(
+        &self,
+        spec: &Spec,
+        bounds: Bounds<Pixels>,
+        window: &Window,
+        t: &Theme,
+    ) -> Vec<(Point<Pixels>, Pixels, WrappedLine)> {
+        if self.placeholder.is_empty() {
+            return Vec::new();
+        }
+        let look = spec.look(Style::Body);
+        let run = plain(look.font, self.placeholder.len(), t.field().placeholder);
+        let shaped = window.text_system().shape_text(
+            self.placeholder.clone(),
+            look.size,
+            &[run],
+            Some(spec.width),
+            None,
+        );
+        let mut top = bounds.top();
+        let place = |line: WrappedLine| {
+            let at = point(bounds.left(), top);
+            top += line.size(look.row).height;
+            (at, look.row, line)
+        };
+        shaped.into_iter().flatten().map(place).collect()
+    }
+}
+
+fn plain(font: gpui::Font, len: usize, color: Hsla) -> TextRun {
+    TextRun {
+        len,
+        font,
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
+}
+
+/// The colours of a row, of which some is composed and some selected.
+fn runs(
+    spec: &Spec,
+    mark: Mark,
+    text: &str,
+    composed: Option<std::ops::Range<usize>>,
+    picked: &std::ops::Range<usize>,
+    t: &Theme,
+) -> Vec<TextRun> {
+    let look = spec.look(mark.style);
+    let done = mark.style == Style::Todo && mark.done;
+    // The line through a ticked to-do ends with its last word, not with the blank a row was cut after.
+    let words = text.trim_end().len();
+    let cut = |(piece, composed, picked): (std::ops::Range<usize>, bool, bool)| {
+        let middle = if done {
+            words.clamp(piece.start, piece.end)
+        } else {
+            piece.end
+        };
+        [piece.start..middle, middle..piece.end]
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .map(move |p| (p, composed, picked))
+    };
+    pieces(
+        text.len(),
+        composed.as_ref(),
+        Some(picked).filter(|p| !p.is_empty()),
+    )
+    .into_iter()
+    .flat_map(cut)
+    .map(|(piece, composed, picked)| {
+        let color = match (picked, done) {
+            (true, _) => t.field().selected_text,
+            (false, true) => t.secondary.into(),
+            (false, false) => t.text.into(),
+        };
+        TextRun {
+            underline: composed.then_some(UnderlineStyle {
+                color: Some(color),
+                thickness: px(1.0),
+                wavy: false,
+            }),
+            // REQ-1111.
+            strikethrough: (done && piece.start < words).then_some(StrikethroughStyle {
+                color: Some(color),
+                thickness: px(1.0),
+            }),
+            ..plain(look.font.clone(), piece.len(), color)
+        }
+    })
+    .collect()
+}
+
+/// What stands before the words of an item or a to-do, in the middle of `space`, which is as high as the first row.
+fn sign(
+    frame: &mut Frame,
+    spec: &Spec,
+    mark: Mark,
+    space: Bounds<Pixels>,
+    editable: bool,
+    window: &mut Window,
+    t: &Theme,
+) {
+    let middle = |side: Pixels, across: f32| {
+        let corner = point(
+            space.left() + (space.size.width - side) * across,
+            space.top() + (space.size.height - side) / 2.0,
+        );
+        window.pixel_snap_bounds(Bounds::new(corner, size(side, side)))
+    };
+    match mark.style {
+        Style::Body | Style::Heading => {}
+        Style::Item => {
+            let side = (spec.size * 0.36).max(px(4.0));
+            let dot = fill(middle(side, 0.45), Hsla::from(t.text));
+            frame.quads.push(dot.corner_radii(side / 2.0));
+        }
+        Style::Todo => {
+            let side = (spec.size * 1.1).round().min(space.size.width);
+            let place = middle(side, 0.3);
+            let (ground, edge) = if mark.done {
+                (t.selected_background.into(), t.selected_background.into())
+            } else {
+                (gpui::transparent_black(), Hsla::from(t.secondary))
+            };
+            let radius = side * 0.28;
+            frame.quads.push(gpui::quad(
+                place,
+                radius,
+                ground,
+                px(1.5),
+                edge,
+                BorderStyle::Solid,
+            ));
+            if mark.done {
+                let run = plain(gpui::font(GLYPH_FONT), TICK.len(), t.selected_text.into());
+                let tick = window.text_system().shape_line(
+                    SharedString::from(TICK),
+                    side * 0.72,
+                    &[run],
+                    None,
+                );
+                let left = place.left() + (side - tick.width()) / 2.0;
+                frame.lines.push((point(left, place.top()), side, tick));
+            }
+            if editable {
+                frame
+                    .boxes
+                    .push(window.insert_hitbox(space, HitboxBehavior::Normal));
+            }
+        }
+    }
+}
+
+/// The space of a picture. The picture itself comes with the next stage.
+fn picture(frame: &mut Frame, space: Bounds<Pixels>, picked: bool, t: &Theme) {
+    let edge = if picked {
+        t.selected_background.into()
+    } else {
+        t.edge
+    };
+    let width = px(if picked { 2.0 } else { 1.0 });
+    frame.quads.push(gpui::quad(
+        space,
+        px(4.0),
+        t.blank,
+        width,
+        edge,
+        BorderStyle::Solid,
+    ));
+}
+
+impl Element for Rows {
+    type RequestLayoutState = ();
+    type PrepaintState = Frame;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = gpui::Style::default();
+        style.size.width = relative(1.0).into();
+        style.size.height = relative(1.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Frame {
+        self.editor
+            .update(cx, |editor, cx| editor.frame(bounds, window, cx))
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        frame: &mut Frame,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (focus, editable) = {
+            let editor = self.editor.read(cx);
+            (editor.focus.clone(), editor.host.editable())
+        };
+        // Without it the window takes no text, and no input method opens.
+        if editable {
+            window.handle_input(
+                &focus,
+                ElementInputHandler::new(bounds, self.editor.clone()),
+                cx,
+            );
+        }
+        // The pointer is followed outside the note too, while its button is down.
+        let editor = self.editor.clone();
+        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+            if phase.bubble() {
+                editor.update(cx, |e, cx| e.on_mouse_move(event, window, cx));
+            }
+        });
+        for hitbox in &frame.boxes {
+            window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+        }
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for quad in frame.quads.drain(..) {
+                window.paint_quad(quad);
+            }
+            for (at, height, line) in frame.lines.drain(..) {
+                let _ = line.paint(at, height, TextAlign::Left, None, window, cx);
+            }
+            for (at, height, line) in frame.placeholder.drain(..) {
+                let _ = line.paint(at, height, TextAlign::Left, None, window, cx);
+            }
+            if let Some(caret) = frame.caret.take() {
+                window.paint_quad(caret);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// REQ-1111. Every byte is drawn once, whatever is ticked, composed and selected.
+    #[test]
+    fn a_ticked_line_is_struck_through_to_its_last_word() {
+        let palette = ft_prefs_core::palette::Palette::resolve(
+            ft_prefs_core::prefs::ThemeMode::Light,
+            ft_prefs_core::prefs::Prefs::default().accent,
+            ft_prefs_core::palette::System {
+                dark: false,
+                high_contrast: None,
+                transparency: false,
+            },
+        );
+        let t = Theme::from(palette);
+        let spec = Spec {
+            font: gpui::font("any"),
+            size: px(14.0),
+            width: px(100.0),
+            scale: 1.0,
+        };
+        let drawn = |done, text: &str, composed, picked: std::ops::Range<usize>| {
+            let mark = Mark {
+                style: Style::Todo,
+                done,
+            };
+            let runs = runs(&spec, mark, text, composed, &picked, &t);
+            assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
+            runs.iter()
+                .map(|r| (r.len, r.strikethrough.is_some(), r.underline.is_some()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            drawn(true, "one two  ", None, 0..0),
+            [(7, true, false), (2, false, false)]
+        );
+        assert_eq!(drawn(false, "one ", None, 0..0), [(4, false, false)]);
+        assert_eq!(
+            drawn(true, "one two ", Some(4..7), 2..8),
+            [
+                (2, true, false),
+                (2, true, false),
+                (3, true, true),
+                (1, false, false)
+            ]
+        );
+        assert_eq!(
+            drawn(true, "  ", None, 0..1),
+            [(1, false, false), (1, false, false)]
+        );
+        assert_eq!(drawn(true, "", None, 0..0), []);
+    }
+}
