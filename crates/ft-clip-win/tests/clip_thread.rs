@@ -605,6 +605,51 @@ isolated! {
         assert_eq!(clip::reading(clip::text).as_deref(), Some("a"));
     }
 
+    fn a_failed_request_wake_cannot_leave_a_take_for_the_next_wake() {
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut k = Kit::with_hooks(ClipSettings::default(), IoHooks { fail_next_post: Some(fail.clone()), ..IoHooks::default() });
+        k.copy_text("a");
+        k.copy_text("b");
+        let before = clip::seq();
+        fail.store(true, Ordering::SeqCst);
+        let r = k.engine().take(k.id("a"), TakeMode::Paste);
+        assert_eq!(r.result, Err(Refusal::ClipboardBusy));
+        assert!(!r.paste);
+        k.engine().catch_up();
+        assert!(k.engine().test_post(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK));
+        assert_eq!(next_not_changed(&mut k), Event::Reregistered { changed: false });
+        assert_eq!(clip::seq(), before);
+        assert_eq!(clip::reading(clip::text).as_deref(), Some("b"));
+        assert!(k.take("a").result.is_ok());
+        fail.store(true, Ordering::SeqCst);
+        k.stop();
+        assert!(!fail.load(Ordering::SeqCst));
+    }
+
+    fn failed_retry_timers_settle_both_reads_and_writes() {
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut k = Kit::with_hooks(ClipSettings::default(), IoHooks { fail_next_timer: Some(fail.clone()), ..IoHooks::default() });
+        k.copy_text("a");
+        k.engine().test_unlisten();
+        // This synchronous write makes sure the listener has stopped before the external copy.
+        assert!(matches!(k.engine().copy_for_user(text("b")), WriteOutcome::Written { .. }));
+        let n = k.writer.text("held");
+        let held = clip::hold_open();
+        fail.store(true, Ordering::SeqCst);
+        k.engine().catch_up();
+        assert_eq!(k.update(n), UpdateOutcome::GaveUp);
+        assert!(!fail.load(Ordering::SeqCst));
+        fail.store(true, Ordering::SeqCst);
+        let r = k.engine().take(k.id("a"), TakeMode::Paste);
+        assert_eq!(r.result, Err(Refusal::ClipboardBusy));
+        assert!(!r.paste);
+        assert!(!fail.load(Ordering::SeqCst));
+        held.release();
+        assert_eq!(clip::seq(), n);
+        assert_eq!(clip::reading(clip::text).as_deref(), Some("held"));
+        assert!(k.engine().take(k.id("a"), TakeMode::CopyOnly).result.is_ok());
+    }
+
     // ---- images: delayed rendering (S1) ---------------------------------------------------------------------
 
     /// A taken image is a delayed `CF_BITMAP`; what a program reads back is the stored picture, pixel-exact with
@@ -661,6 +706,49 @@ isolated! {
         let (_, _, rows) = clip::reading(clip::bitmap).expect("the image is still on the clipboard");
         assert_eq!(rows, pic.pixels());
         assert!(decided(&k.seen).len() == 2, "the rendering is not a copy: {:?}", k.seen);
+    }
+
+    fn deleting_or_clearing_a_delayed_image_while_busy_preserves_the_pixels() {
+        let mut k = Kit::new();
+        for (label, clear) in [("delete", false), ("clear", true)] {
+            let pic = picture(if clear { 6 } else { 5 }, 24, 24);
+            k.copy_image(label, &pic);
+            let path = ft_clip_win::store::clipboard_dir(k.data.path()).join("blobs").join(format!("{}.px", k.id(label).0));
+            assert!(k.take(label).result.is_ok());
+            let before = clip::seq();
+            let held = clip::hold_open();
+            if clear {
+                assert_eq!(k.clear(None, true), Ok(1));
+            } else {
+                k.delete(label).unwrap();
+            }
+            assert!(!path.exists());
+            held.release();
+            assert_eq!(clip::seq(), before);
+            if clear {
+                k.stop();
+            }
+            let (_, _, rows) = clip::reading(clip::bitmap).expect("the delayed image is still available");
+            assert_eq!(rows, pic.pixels());
+        }
+    }
+
+    fn a_temporary_pixel_read_failure_keeps_the_delayed_source_for_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut k = Kit::new();
+        let pic = picture(5, 24, 24);
+        k.copy_image("I", &pic);
+        assert!(k.take("I").result.is_ok());
+        let path = ft_clip_win::store::clipboard_dir(k.data.path()).join("blobs").join(format!("{}.px", k.id("I").0));
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert_eq!(k.delete("I"), Err(Refusal::StoreFailed));
+        drop(lock);
+        assert!(path.exists());
+        assert_eq!(k.readouts().total, 1);
+        k.delete("I").unwrap();
+        assert!(!path.exists());
+        let (_, _, rows) = clip::reading(clip::bitmap).expect("the original image can still be rendered");
+        assert_eq!(rows, pic.pixels());
     }
 
     /// When the program ends with its delayed image on the clipboard, the image is rendered and stays.

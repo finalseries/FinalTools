@@ -56,7 +56,7 @@ use windows::Win32::System::Power::{RegisterSuspendResumeNotification, Unregiste
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageTime, GetMessageW, GetWindowLongPtrW, KillTimer, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SetTimer, SetWindowLongPtrW, TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, GWLP_USERDATA,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, GWLP_USERDATA,
     HWND_MESSAGE, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE,
     WM_DESTROY, WM_DESTROYCLIPBOARD, WM_POWERBROADCAST, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_TIMER, WM_WTSSESSION_CHANGE,
     WNDCLASSEXW, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK,
@@ -100,7 +100,7 @@ pub enum UpdateOutcome {
     Own,
     /// Not collected before the engine was asked (REQ-214 ① to ④), or the content could not be read.
     Skipped(Skip),
-    /// The clipboard stayed busy past the read deadline; the copy is given up (REQ-204).
+    /// The clipboard stayed busy until the deadline or a retry could not be scheduled (REQ-204).
     GaveUp,
     /// The engine decided it (REQ-214 ⑤, ⑥).
     Decided(Decision),
@@ -111,7 +111,7 @@ pub enum UpdateOutcome {
 pub enum WriteOutcome {
     /// Every format was set; `seq` is the sequence number registered for it.
     Written { seq: u32 },
-    /// The clipboard stayed busy past the write deadline; nothing was changed (REQ-286).
+    /// The write could not proceed and nothing was changed (REQ-286).
     Busy,
     /// The clipboard was emptied and a format could not be set; it is left empty, and `seq` is registered as this
     /// program's own, so the emptying is not a copy (REQ-286).
@@ -144,6 +144,9 @@ pub struct IoHooks {
     pub thread_start: Option<Box<dyn FnOnce() -> bool + Send>>,
     /// Fails a `SetClipboardData` of a write after `EmptyClipboard` (CP-17).
     pub write_fault: Option<WriteFault>,
+    /// Fail one request wake or one clipboard retry timer.
+    pub fail_next_post: Option<Arc<AtomicBool>>,
+    pub fail_next_timer: Option<Arc<AtomicBool>>,
     /// When set, the next write does not register its number, so only the owner check tells it is this
     /// program's own. Cleared when used.
     pub forget_next_number: Option<Arc<AtomicBool>>,
@@ -156,7 +159,7 @@ enum Request {
     Write { content: WriteContent, purpose: Purpose, reply: SyncSender<WriteOutcome> },
     /// Renders the delayed image of `id` now, if it is on the clipboard, before its pixel file is removed
     /// (REQ-291: deleting an item does not change the clipboard).
-    Materialise { id: ItemId, reply: SyncSender<WriteOutcome> },
+    Materialise { id: ItemId, reply: SyncSender<bool> },
     CatchUp,
     Resync,
     Unlisten,
@@ -166,8 +169,10 @@ enum Request {
 /// What the clipboard thread and its callers share.
 pub(crate) struct Shared {
     pub(crate) settings: Mutex<ClipSettings>,
-    /// The item whose image is on the clipboard as a delayed format.
+    /// The item whose delayed image still needs its pixel file.
     pub(crate) delayed: Mutex<Option<ItemId>>,
+    /// A wake and its request must become visible together.
+    dispatch: Mutex<()>,
     /// What 03 may bring in; `None` leaves this thread exactly as it was before the tap.
     pub(crate) tap: Option<Arc<Tap>>,
 }
@@ -176,6 +181,7 @@ pub(crate) struct Shared {
 pub(crate) struct Io {
     hwnd: isize,
     requests: Sender<Request>,
+    fail_next_post: Option<Arc<AtomicBool>>,
     thread: Option<JoinHandle<()>>,
     pub(crate) shared: Arc<Shared>,
 }
@@ -188,7 +194,8 @@ const TIMER_TAP: usize = 3;
 impl Io {
     /// Starts the thread; returns once it listens. `sink` receives everything the thread tells the engine.
     pub(crate) fn start(settings: ClipSettings, sink: Box<dyn Fn(FromIo) + Send>, hooks: IoHooks, tap: Option<Arc<Tap>>) -> Result<Io, String> {
-        let shared = Arc::new(Shared { settings: Mutex::new(settings), delayed: Mutex::new(None), tap });
+        let shared = Arc::new(Shared { settings: Mutex::new(settings), delayed: Mutex::new(None), dispatch: Mutex::new(()), tap });
+        let fail_next_post = hooks.fail_next_post.clone();
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let thread_shared = shared.clone();
@@ -197,7 +204,7 @@ impl Io {
             .spawn(move || run(ready_tx, rx, sink, thread_shared, hooks))
             .map_err(|e| format!("clip-io thread: {e}"))?;
         match ready_rx.recv() {
-            Ok(Ok(hwnd)) => Ok(Io { hwnd, requests: tx, thread: Some(thread), shared }),
+            Ok(Ok(hwnd)) => Ok(Io { hwnd, requests: tx, fail_next_post, thread: Some(thread), shared }),
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
@@ -210,11 +217,10 @@ impl Io {
     }
 
     fn request(&self, r: Request) -> bool {
-        if self.requests.send(r).is_err() {
-            return false;
-        }
-        // SAFETY: posting to the window of the clipboard thread; a window that is gone only makes this fail.
-        unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), WM_REQUEST, WPARAM(0), LPARAM(0)) }.is_ok()
+        // The window cannot consume the wake until the send finishes. A failed post leaves no work
+        // for an earlier or later wake to run after the caller has been told the clipboard is busy.
+        let _dispatch = self.shared.dispatch.lock().unwrap();
+        self.post(WM_REQUEST, 0) && self.requests.send(r).is_ok()
     }
 
     /// Writes `content` and waits for the outcome.
@@ -226,12 +232,10 @@ impl Io {
         rx.recv().unwrap_or(WriteOutcome::Busy)
     }
 
-    /// Renders the delayed image of `id` onto the clipboard now, if it is there.
-    pub(crate) fn materialise(&self, id: ItemId) {
+    /// True once the clipboard no longer needs the pixel file of `id`.
+    pub(crate) fn materialise(&self, id: ItemId) -> bool {
         let (tx, rx) = mpsc::sync_channel(1);
-        if self.request(Request::Materialise { id, reply: tx }) {
-            let _ = rx.recv();
-        }
+        self.request(Request::Materialise { id, reply: tx }) && rx.recv().unwrap_or(false)
     }
 
     /// Compares the sequence number with the last handled one and handles a change no update reported.
@@ -249,8 +253,11 @@ impl Io {
         self.request(Request::Unlisten);
     }
 
-    /// Posts a message to the clipboard thread's window, as the system would. Tests only.
+    /// Posts a message to the clipboard thread's window.
     pub(crate) fn post(&self, msg: u32, wparam: usize) -> bool {
+        if msg == WM_REQUEST && self.fail_next_post.as_ref().is_some_and(|f| f.swap(false, Ordering::SeqCst)) {
+            return false;
+        }
         // SAFETY: posting to the window of the clipboard thread.
         unsafe { PostMessageW(Some(HWND(self.hwnd as *mut _)), msg, WPARAM(wparam), LPARAM(0)) }.is_ok()
     }
@@ -261,7 +268,12 @@ impl Io {
 
     pub(crate) fn stop(&mut self) {
         if let Some(t) = self.thread.take() {
-            self.request(Request::Stop);
+            if !self.request(Request::Stop) && self.requests.send(Request::Stop).is_ok() {
+                // A full posted-message queue must not strand the join. The stop has no refusal
+                // path and can be delivered synchronously after releasing the dispatch lock.
+                // SAFETY: this clipboard thread owns the window and the message carries no pointers.
+                unsafe { SendMessageW(HWND(self.hwnd as *mut _), WM_REQUEST, None, None) };
+            }
             let _ = t.join();
         }
     }
@@ -288,13 +300,14 @@ struct PendingRead {
     attempt: usize,
 }
 
-enum Job {
-    Put { prepared: Prepared, purpose: Purpose },
-    Materialise(ItemId),
+enum Delayed {
+    File(RenderSource),
+    Bitmap(write::Bitmap),
 }
 
 struct PendingWrite {
-    job: Job,
+    prepared: Prepared,
+    purpose: Purpose,
     start: Instant,
     attempt: usize,
     reply: SyncSender<WriteOutcome>,
@@ -308,6 +321,7 @@ struct IoWindow {
     sink: Box<dyn Fn(FromIo) + Send>,
     shared: Arc<Shared>,
     fault: Option<WriteFault>,
+    fail_next_timer: Option<Arc<AtomicBool>>,
     forget_next: Option<Arc<AtomicBool>>,
     foreground: Option<Arc<AtomicU32>>,
     last_handled: Cell<u32>,
@@ -316,7 +330,7 @@ struct IoWindow {
     /// The read waiting or under way is for the tap alone (recording off): it never reaches the engine.
     peek: Cell<bool>,
     write: RefCell<Option<PendingWrite>>,
-    render: RefCell<Option<RenderSource>>,
+    render: RefCell<Option<Delayed>>,
     power: Cell<Option<HPOWERNOTIFY>>,
 }
 
@@ -395,6 +409,7 @@ fn run(
             sink,
             shared,
             fault: hooks.write_fault.take(),
+            fail_next_timer: hooks.fail_next_timer.take(),
             forget_next: hooks.forget_next_number.take(),
             foreground: hooks.foreground.take(),
             last_handled: Cell::new(seq()),
@@ -498,7 +513,11 @@ impl IoWindow {
                 return Some(LRESULT(1));
             }
             WM_REQUEST => {
-                while let Ok(r) = self.requests.try_recv() {
+                let request = {
+                    let _dispatch = self.shared.dispatch.lock().unwrap();
+                    self.requests.try_recv()
+                };
+                if let Ok(r) = request {
                     self.request(r);
                 }
             }
@@ -523,7 +542,7 @@ impl IoWindow {
                     return;
                 }
                 match write::prepare(content) {
-                    Some(prepared) => self.begin_write(Job::Put { prepared, purpose }, reply),
+                    Some(prepared) => self.begin_write(prepared, purpose, reply),
                     None => {
                         log("clip-io: a write could not be prepared (memory)");
                         let _ = reply.send(WriteOutcome::Busy);
@@ -531,11 +550,7 @@ impl IoWindow {
                 }
             }
             Request::Materialise { id, reply } => {
-                if self.render.borrow().as_ref().is_some_and(|r| r.id == id) && self.write.borrow().is_none() {
-                    self.begin_write(Job::Materialise(id), reply);
-                } else {
-                    let _ = reply.send(WriteOutcome::Written { seq: seq() });
-                }
+                let _ = reply.send(self.materialise(id));
             }
             Request::CatchUp => {
                 let n = seq();
@@ -646,11 +661,14 @@ impl IoWindow {
         let _ = unsafe { KillTimer(Some(self.hwnd), id) };
     }
 
-    fn set_timer(&self, id: usize, start: Instant, at_ms: u64) {
+    fn set_timer(&self, id: usize, start: Instant, at_ms: u64) -> bool {
+        if self.fail_next_timer.as_ref().is_some_and(|f| f.swap(false, Ordering::SeqCst)) {
+            return false;
+        }
         let elapsed = start.elapsed().as_millis() as u64;
         let delay = at_ms.saturating_sub(elapsed).max(1);
         // SAFETY: a timer of this thread's window, delivered as WM_TIMER.
-        unsafe { SetTimer(Some(self.hwnd), id, delay as u32, None) };
+        unsafe { SetTimer(Some(self.hwnd), id, delay as u32, None) != 0 }
     }
 
     /// An update, or a number found by a catch-up: tells own writes from copies (plan 1.4).
@@ -765,17 +783,16 @@ impl IoWindow {
             crate::diag::refused("a read");
             p.attempt += 1;
             match attempt_at(p.attempt, READ_DEADLINE_MS) {
-                Some(at) => {
+                Some(at) if self.set_timer(TIMER_READ, p.start, at) => {
                     self.read.set(Some(p));
-                    self.set_timer(TIMER_READ, p.start, at);
                 }
-                None => {
+                _ => {
                     self.read.set(None);
                     if self.peek.take() {
                         // A read for the tap alone: the update was settled as `Skipped(Off)` already.
                         return;
                     }
-                    log(&format!("clip-io: read of update {} given up: the clipboard stayed busy {READ_DEADLINE_MS} ms", p.seq));
+                    log(&format!("clip-io: read of update {} given up: the clipboard stayed busy for {} ms", p.seq, p.start.elapsed().as_millis()));
                     self.emit(p.seq, UpdateOutcome::GaveUp);
                 }
             }
@@ -804,8 +821,8 @@ impl IoWindow {
         self.put_tap(p.seq, brought);
     }
 
-    fn begin_write(&self, job: Job, reply: SyncSender<WriteOutcome>) {
-        *self.write.borrow_mut() = Some(PendingWrite { job, start: Instant::now(), attempt: 0, reply });
+    fn begin_write(&self, prepared: Prepared, purpose: Purpose, reply: SyncSender<WriteOutcome>) {
+        *self.write.borrow_mut() = Some(PendingWrite { prepared, purpose, start: Instant::now(), attempt: 0, reply });
         self.kill_timer(TIMER_WRITE);
         self.try_write();
     }
@@ -825,88 +842,58 @@ impl IoWindow {
             crate::diag::refused("a write");
             w.attempt += 1;
             match attempt_at(w.attempt, WRITE_DEADLINE_MS) {
-                Some(at) => {
-                    let start = w.start;
+                Some(at) if self.set_timer(TIMER_WRITE, w.start, at) => {
                     *self.write.borrow_mut() = Some(w);
-                    self.set_timer(TIMER_WRITE, start, at);
                 }
-                None => {
-                    log(&format!("clip-io: write given up: the clipboard stayed busy {WRITE_DEADLINE_MS} ms"));
+                _ => {
+                    log(&format!("clip-io: write given up: the clipboard stayed busy for {} ms", w.start.elapsed().as_millis()));
                     let _ = w.reply.send(WriteOutcome::Busy);
                 }
             }
             return;
         }
         let from = crate::diag::now();
-        let why = match &w.job {
-            Job::Put { purpose: Purpose::Take, .. } => "a take's write",
-            Job::Put { .. } => "a write",
-            Job::Materialise(_) => "a delayed image's rendering",
+        let PendingWrite { prepared, purpose, .. } = w;
+        let why = match purpose {
+            Purpose::Take => "a take's write",
+            Purpose::ForUser(_) => "a write",
         };
-        let outcome = match w.job {
-            Job::Put { prepared, purpose } => {
-                let read = self.before_write();
-                let render = prepared.render.clone();
-                match write::put(prepared, self.fault.as_ref()) {
-                    Put::NotEmptied => {
-                        // SAFETY: opened above.
-                        let _ = unsafe { CloseClipboard() };
-                        // Nothing changed: the copy read first is still the clipboard's.
-                        if let Some((n, b)) = read {
-                            self.put_tap(n, Some(b));
-                        }
-                        WriteOutcome::Busy
-                    }
-                    Put::Emptied => {
-                        // SAFETY: opened above. The number is read right after the close (plan 1.4).
-                        let n = unsafe {
-                            let _ = CloseClipboard();
-                            GetClipboardSequenceNumber()
-                        };
-                        self.register(n, Own::Ignore);
-                        self.set_render(None);
-                        log("clip-io: a write failed after the clipboard was emptied; it is left empty");
-                        WriteOutcome::Emptied { seq: n }
-                    }
-                    Put::Set => {
-                        // SAFETY: opened above. The number is read right after the close, before this thread
-                        // handles any message, so no other program's write can come between (design.md 5).
-                        let n = unsafe {
-                            let _ = CloseClipboard();
-                            GetClipboardSequenceNumber()
-                        };
-                        let entry = match purpose {
-                            Purpose::Take => Own::Ignore,
-                            Purpose::ForUser(c) => Own::ForUser(c),
-                        };
-                        self.register(n, entry);
-                        if render.is_some() {
-                            self.set_render(render);
-                        }
-                        WriteOutcome::Written { seq: n }
-                    }
+        let read = self.before_write();
+        let render = prepared.render.clone();
+        let outcome = match write::put(prepared, self.fault.as_ref()) {
+            Put::NotEmptied => {
+                // SAFETY: opened above.
+                let _ = unsafe { CloseClipboard() };
+                // Nothing changed: the copy read first is still the clipboard's.
+                if let Some((n, b)) = read {
+                    self.put_tap(n, Some(b));
                 }
+                WriteOutcome::Busy
             }
-            Job::Materialise(id) => {
-                let src = self.render.borrow().clone().filter(|r| r.id == id);
-                let ours = src.is_some() && self.owner_is_us();
-                if let (true, Some(src)) = (ours, src) {
-                    match write::render(&src) {
-                        Some(b) => {
-                            write::set_bitmap(b);
-                        }
-                        None => log("clip-io: a delayed image could not be rendered before its removal"),
-                    }
-                }
-                // SAFETY: opened above; the number right after the close.
+            Put::Emptied => {
+                // SAFETY: opened above. The number is read right after the close (plan 1.4).
                 let n = unsafe {
                     let _ = CloseClipboard();
                     GetClipboardSequenceNumber()
                 };
-                if ours {
-                    self.register(n, Own::Ignore);
-                    self.set_render(None);
-                }
+                self.register(n, Own::Ignore);
+                self.set_render(None);
+                log("clip-io: a write failed after the clipboard was emptied; it is left empty");
+                WriteOutcome::Emptied { seq: n }
+            }
+            Put::Set => {
+                // SAFETY: opened above. The number is read right after the close, before this thread
+                // handles any message, so no other program's write can come between (design.md 5).
+                let n = unsafe {
+                    let _ = CloseClipboard();
+                    GetClipboardSequenceNumber()
+                };
+                let entry = match purpose {
+                    Purpose::Take => Own::Ignore,
+                    Purpose::ForUser(c) => Own::ForUser(c),
+                };
+                self.register(n, entry);
+                self.set_render(render.map(Delayed::File));
                 WriteOutcome::Written { seq: n }
             }
         };
@@ -918,24 +905,56 @@ impl IoWindow {
         let _ = w.reply.send(outcome);
     }
 
-    fn set_render(&self, r: Option<RenderSource>) {
-        let id = r.as_ref().map(|r| r.id);
+    fn set_render(&self, r: Option<Delayed>) {
+        let id = match &r {
+            Some(Delayed::File(src)) => Some(src.id),
+            _ => None,
+        };
         *self.render.borrow_mut() = r;
         if let Ok(mut d) = self.shared.delayed.lock() {
             *d = id;
         }
     }
 
+    /// Deleting history must work even while a reader holds the clipboard open. Keep the GDI bitmap
+    /// for that reader's render request without opening or writing the clipboard here (REQ-291, REQ-295).
+    fn materialise(&self, id: ItemId) -> bool {
+        let src = match self.render.borrow().as_ref() {
+            Some(Delayed::File(src)) if src.id == id => src.clone(),
+            _ => return true,
+        };
+        match write::render(&src) {
+            Ok(bitmap) => self.set_render(Some(Delayed::Bitmap(bitmap))),
+            // REQ-243 still allows deleting an image whose pixels were already lost.
+            Err(write::RenderError::Damaged) => self.set_render(None),
+            Err(write::RenderError::Unavailable) => {
+                log("clip-io: could not preserve a delayed image before removal");
+                return false;
+            }
+        }
+        true
+    }
+
     /// `WM_RENDERFORMAT`: a program asked for the delayed image; the clipboard is already open for it.
     fn render_now(&self) {
-        let Some(src) = self.render.borrow().clone() else { return };
-        match write::render(&src) {
-            Some(b) => {
-                if !write::set_bitmap(b) {
-                    log("clip-io: a rendered image was refused");
+        let Some(source) = self.render.take() else { return };
+        let bitmap = match source {
+            Delayed::Bitmap(bitmap) => bitmap,
+            Delayed::File(src) => match write::render(&src) {
+                Ok(bitmap) => bitmap,
+                Err(_) => {
+                    log(&format!("clip-io: the pixels of item {} could not be rendered", src.id.0));
+                    self.set_render(Some(Delayed::File(src)));
+                    return;
                 }
+            },
+        };
+        match write::set_bitmap(bitmap) {
+            Ok(()) => self.set_render(None),
+            Err(bitmap) => {
+                log("clip-io: a rendered image was refused");
+                self.set_render(Some(Delayed::Bitmap(bitmap)));
             }
-            None => log(&format!("clip-io: the pixels of item {} could not be rendered", src.id.0)),
         }
     }
 

@@ -404,6 +404,11 @@ fn run_for(steps: Vec<Step>, asked: bool) {
             Step::Check => start_check(),
             Step::Download(release) => start_download(release),
             Step::Install(release, file) => install(&release.version, &file, asked),
+            Step::InstallTimedOut => {
+                if !SESSION_ENDING.load(Ordering::SeqCst) {
+                    super::with(|a| a.plugins.resume());
+                }
+            }
             Step::InstallAtExit(release, file) => install_at_exit(&release.version, &file),
             Step::Save => {
                 let _ = save();

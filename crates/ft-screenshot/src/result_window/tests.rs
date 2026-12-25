@@ -952,6 +952,25 @@ fn another_layout_is_a_step_of_its_own() {
 }
 
 #[test]
+fn tidy_retries_an_edit_that_did_not_fit_the_document() {
+    let _guard = native();
+    let mut desk = Desk::new("ab");
+    let edit = desk.edit();
+    let state = desk.results.windows[0].state();
+    state.refuse_edit.set(true);
+    type_(edit, "x");
+    select(edit, 0, -1);
+    act(&desk, Act::Tidy(Tidy::Upper));
+    assert_eq!(text(edit), "xab");
+    assert_eq!(desk.dirty(), (1, 1));
+    state.refuse_edit.set(false);
+    act(&desk, Act::Tidy(Tidy::Upper));
+    assert_eq!(text(edit), "XAB");
+    desk.poll();
+    assert_eq!(desk.notices(), [Notice::OutOfMemory]);
+}
+
+#[test]
 fn tidying_takes_the_selection_or_everything_in_one_step() {
     let _guard = native();
     let desk = Desk::new("ab cd\r\nef");
