@@ -46,6 +46,11 @@ $files | ForEach-Object { Write-Host "  $_" }
 $scanned = @('crates', 'src', 'tests', 'examples', 'scripts', 'build.rs', 'Cargo.toml')
 function Find-Mention([string] $needle) {
     $hits = @(git grep -i -l -F -e $needle -- @scanned 2>$null)
+    # 0: a hit; 1: none. Anything else is a failed search, and a failed search cannot prove a file inert.
+    if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1) {
+        Out-Result $true "git grep failed (exit $LASTEXITCODE) while looking for $needle"
+        exit 0
+    }
     if ($hits.Count -gt 0) { return $hits[0] } else { return $null }
 }
 
@@ -61,7 +66,8 @@ foreach ($f in $files) {
     # Inert by name: nothing scanned names the file. A literal path names it as a whole (with either separator);
     # a path built from pieces names its file or one of its folders as a quoted word.
     $parts = $f -split '/'
-    $needles = @($f, ($parts -join '\'), ($parts -join '\\'))
+    $needles = @($f)
+    if ($parts.Count -gt 1) { $needles += ($parts -join '\'); $needles += ($parts -join '\\') }
     foreach ($part in $parts) { $needles += "`"$part`""; $needles += "'$part'" }
     $named = $null
     foreach ($needle in $needles) {
