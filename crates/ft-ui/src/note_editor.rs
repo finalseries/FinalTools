@@ -917,6 +917,9 @@ impl NoteEditor {
     /// False when it is refused.
     fn type_in(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         let composition = self.composition.take();
+        if text.is_empty() && composition.is_none() {
+            return true;
+        }
         let before = composition.as_ref().and_then(|c| c.before);
         if text.is_empty() {
             // The input method gave its text up. The note never had it.

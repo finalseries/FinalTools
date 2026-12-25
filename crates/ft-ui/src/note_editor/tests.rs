@@ -822,6 +822,16 @@ fn no_text_and_no_part_deletes_nothing(cx: &mut TestAppContext) {
     t.select((0, 0), (0, 2));
     t.commit("");
     assert_eq!((t.text(), t.selected()), ("abc".into(), [(0, 0), (0, 2)]));
+    // Nothing else changes either: where the caret is seen, and what is in sight.
+    let mut wrapped = Test::new(cx, "aaaa bbbb cccc", 5, 2.0);
+    wrapped.put((0, 0));
+    wrapped.keys("end");
+    let place = wrapped.caret_place();
+    wrapped.commit("");
+    assert_eq!(wrapped.caret_place(), place);
+    wrapped.input(|e, _, _| (e.down, e.follow) = (f64::from(ROW), false));
+    wrapped.commit("");
+    assert_eq!(wrapped.down(), f64::from(ROW));
     // An input method that gives up says it twice: its text is empty, and there is none.
     t.compose("xy");
     t.compose("");
