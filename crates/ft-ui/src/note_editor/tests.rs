@@ -557,10 +557,10 @@ fn a_part_named_while_composing(cx: &mut TestAppContext) {
     // Drawn as "axybc", also over a selection in two lines. What is still composed after a part got a composition is last.
     for (text, from, to) in [("abc", (0, 1), (0, 1)), ("a12\n34bc", (0, 1), (1, 2))] {
         for (range, new, after, composed) in [
-            (2..3, "z", "axzbc", "xz"),
+            (2..3, "z", "axzbc", "z"),
             (1..3, "z", "azbc", "z"),
-            (1..1, "z", "azxybc", "zxy"),
-            (3..3, "z", "axyzbc", "xyz"),
+            (1..1, "z", "azxybc", "z"),
+            (3..3, "z", "axyzbc", "z"),
             (2..3, "", "axbc", "x"),
             (0..2, "z", "zybc", "z"),
             (4..5, "z", "axybz", "z"),
@@ -728,6 +728,28 @@ fn a_part_named_while_composing(cx: &mut TestAppContext) {
             });
             assert_eq!(t.caret(), caret, "{part:?}, composes: {composes}");
         }
+    }
+    // So it is within the text, what of it was not named stays.
+    for composes in [false, true] {
+        let mut t = Test::new(cx, "", 40, 10.0);
+        t.compose("abc");
+        t.input(|e, window, cx| {
+            if composes {
+                e.replace_and_mark_text_in_range(Some(1..2), "好x", Some(0..1), window, cx);
+                assert_eq!(e.marked_text_range(window, cx), Some(1..3));
+                assert_eq!(
+                    e.selected_text_range(false, window, cx).unwrap().range,
+                    1..2
+                );
+                e.replace_and_mark_text_in_range(None, "yy", None, window, cx);
+                assert_eq!(e.marked_text_range(window, cx), Some(1..3));
+                e.replace_text_in_range(None, "X", window, cx);
+            } else {
+                e.replace_text_in_range(Some(1..2), "X", window, cx);
+            }
+        });
+        t.typed("Y");
+        assert_eq!(t.text(), "aXYc", "composes: {composes}");
     }
     // It ends the same way whoever commits it.
     let mut t = Test::new(cx, "", 40, 10.0);

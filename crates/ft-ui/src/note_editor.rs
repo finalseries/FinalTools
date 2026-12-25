@@ -883,9 +883,8 @@ impl NoteEditor {
                 Selection::new(Pos::new(line, part.start), Pos::new(line, part.end))
             });
         };
-        if marked.start <= part.start && part.end <= marked.end {
-            return Named::Composed(part.start - marked.start..part.end - marked.start);
-        }
+        let own = (marked.start <= part.start && part.end <= marked.end)
+            .then(|| part.start - marked.start..part.end - marked.start);
         // What is put in together.
         let pieces = self.composition.as_ref().map_or([""; 3], |c| c.pieces());
         let whole = marked.start - pieces[0].len()..marked.end + pieces[2].len();
@@ -896,7 +895,8 @@ impl NoteEditor {
         let to = Pos::new(to.line, to.at + (all.end - whole.end));
         // As it is to be in the note: where a line of it ends, only a blank is drawn.
         let text = [&drawn[..whole.start], &pieces.concat(), &drawn[whole.end..]].concat();
-        Named::Beside {
+        Named::WithComposed {
+            own,
             all: Selection::new(from, to),
             around: [&text[all.start..part.start], &text[part.end..all.end]].map(str::to_owned),
         }
@@ -964,9 +964,7 @@ impl NoteEditor {
         self.change(
             |editor| {
                 let before = named.unwrap_or(editor.selection());
-                if part != editor.selection() {
-                    editor.select(part);
-                }
+                editor.select(part);
                 if text.is_empty() {
                     editor.delete_selection();
                     return Ok(());
@@ -985,11 +983,11 @@ impl NoteEditor {
 
 /// See [`NoteEditor::named`].
 enum Named {
-    /// A part of what is composed, counted from its beginning.
-    Composed(Range<usize>),
-    /// A part that is not all within the composition.
-    Beside {
-        /// What of the note the part and the composition take together,
+    /// While something is composed.
+    WithComposed {
+        /// Where in what is composed the part is, if it is all in it,
+        own: Option<Range<usize>>,
+        /// what of the note the part and the composition take together,
         all: Selection,
         /// and the text there before and after the part.
         around: [String; 2],
@@ -1100,11 +1098,13 @@ impl EntityInputHandler for NoteEditor {
             None => {
                 self.type_in(text, cx);
             }
-            Some(Named::Composed(part)) => {
-                let text = self.composed_with(&part, text);
-                self.type_in(&text, cx);
+            // Nothing is left of what is composed: the input method gave it up.
+            Some(Named::WithComposed { own: Some(own), .. })
+                if self.composed_with(&own, text).is_empty() =>
+            {
+                self.type_in("", cx);
             }
-            Some(Named::Beside { all, around }) => {
+            Some(Named::WithComposed { all, around, .. }) => {
                 let [first, last] = &around;
                 self.replace(all, text, [first, last], cx);
             }
@@ -1132,19 +1132,22 @@ impl EntityInputHandler for NoteEditor {
             own.map_or_else(Default::default, |c| (c.before, c.around.clone()));
         let (text, at) = match range.map(|range| self.named(&range)) {
             None => (text.to_owned(), 0),
-            Some(Named::Composed(part)) => (self.composed_with(&part, text), part.start),
             // Nothing is composed there, so nothing is to be selected for it.
             Some(Named::Selection(_)) if text.is_empty() => return,
-            // The input method gives up what it had, and puts nothing elsewhere.
-            Some(Named::Beside { .. }) if text.is_empty() => (String::new(), 0),
+            Some(Named::WithComposed { own, .. }) if text.is_empty() => match own {
+                Some(own) => (self.composed_with(&own, ""), own.start),
+                // The input method gives up what it had, and puts nothing elsewhere.
+                None => (String::new(), 0),
+            },
             Some(Named::Selection(part)) => {
                 before = Some(self.selection());
                 self.select(part, cx);
                 (text.to_owned(), 0)
             }
-            Some(Named::Beside {
+            Some(Named::WithComposed {
                 all,
                 around: beside,
+                ..
             }) => {
                 // The note has none of it before it is committed: it goes in at once, or all is as it was.
                 before = before.or(Some(self.selection()));
