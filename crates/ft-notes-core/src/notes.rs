@@ -117,6 +117,8 @@ pub struct Notes {
     sweep: Sweep,
     /// Pictures on their way to the disk that no note names yet.
     arriving: usize,
+    /// The pictures of what was copied last inside the program. No note may have them any more when it is pasted.
+    copied: HashSet<Digest>,
     new_id: Rc<dyn Fn() -> [u8; 16]>,
 }
 
@@ -132,6 +134,7 @@ impl Notes {
             loaded: false,
             sweep: Sweep::default(),
             arriving: 0,
+            copied: HashSet::new(),
             new_id: Rc::new(new_id),
         }
     }
@@ -387,13 +390,21 @@ impl Notes {
 
     /// REQ-1134: notes in 最近删除 go for good, with the pictures no other note uses, after the user confirmed.
     pub fn delete(&mut self, ids: &[NoteId], now: Now) {
+        let mut gone = HashSet::new();
         for id in self.library.forget(ids) {
             if let Some(content) = self.contents.remove(&id) {
-                self.sweep.chosen.extend(content.pictures());
+                gone.extend(content.pictures());
             }
             self.saves.changed_at_once(File::Note(id), now.tick);
             self.sweep.wanted = true;
         }
+        if !self.copied.is_disjoint(&gone) {
+            // They go although they were copied, if no other note has them.
+            let used = self.used();
+            self.copied
+                .retain(|p| !gone.contains(p) || used.contains(p));
+        }
+        self.sweep.chosen.extend(gone);
     }
 
     /// REQ-1133: the notes whose 30 days are over go for good. To be called when the day may have changed.
@@ -415,6 +426,22 @@ impl Notes {
         self.sweep.wanted = true;
     }
 
+    /// These pictures were copied, and nothing else is to be pasted any more. Their copies stay until something else is
+    /// copied, or the last note that has them is deleted for good (REQ-1134).
+    pub fn copied(&mut self, pictures: impl IntoIterator<Item = Digest>) {
+        let old = std::mem::replace(&mut self.copied, pictures.into_iter().collect());
+        self.sweep.wanted |= !old.is_subset(&self.copied);
+    }
+
+    /// Whether a picture that was copied can still be pasted.
+    pub fn can_paste(&self, picture: Digest) -> bool {
+        self.copied.contains(&picture)
+    }
+
+    fn used(&self) -> HashSet<Digest> {
+        self.contents.values().flat_map(Content::pictures).collect()
+    }
+
     fn sweep_ready(&self) -> bool {
         // While a file on the disk may still name a picture its note does not have any more, the picture stays: the
         // program could end before the file is written.
@@ -426,9 +453,10 @@ impl Notes {
         self.sweep.wanted = false;
         self.sweep.running = true;
         self.sweep.handed = std::mem::take(&mut self.sweep.chosen);
-        let used = self.contents.values().flat_map(Content::pictures);
+        let mut used = self.used();
+        used.extend(&self.copied);
         Job::Sweep {
-            used: used.collect(),
+            used,
             chosen: self.sweep.handed.clone(),
         }
     }

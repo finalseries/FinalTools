@@ -21,6 +21,9 @@ use ft_notes_core::note::{Digest, Format, Head, Line, NoteId, Picture};
 use ft_notes_core::notes::Job;
 use ft_win_common::files::set_aside;
 
+use image::RgbaImage;
+
+use crate::picture;
 use crate::sys;
 
 const FOLDERS: &str = "folders.json";
@@ -173,14 +176,7 @@ impl Files {
         }
         let mut temp = path.as_os_str().to_owned();
         temp.push(TEMP);
-        let temp = PathBuf::from(temp);
-        let written = fs::File::create(&temp).and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        });
-        written
-            .and_then(|()| sys::replace(&temp, path))
-            .inspect_err(|_| drop(fs::remove_file(&temp)))
+        write_through(&PathBuf::from(temp), path, bytes)
     }
 
     // ---- Pictures ----
@@ -253,6 +249,33 @@ fn picture_path(dir: &Path, picture: &Picture) -> PathBuf {
 pub fn read_picture(dir: &Path, picture: &Picture) -> Option<Vec<u8>> {
     let bytes = fs::read(picture_path(dir, picture)).ok()?;
     (sys::sha256(&bytes).ok()? == picture.sha256.0).then_some(bytes)
+}
+
+/// The pixels of a picture's copy as it is to be shown (REQ-1119). `None` as for [`read_picture`], and when it is not as large
+/// as `picture` says. It takes as long as decoding does, and can be called on any thread.
+pub fn picture_pixels(dir: &Path, picture: &Picture) -> Option<RgbaImage> {
+    picture::pixels(&read_picture(dir, picture)?, picture)
+}
+
+/// REQ-1120, 另存为: writes the picture's file to `to`, which the user chose, also over a file that is there. That one stays as it
+/// was when this fails. It can be called on any thread.
+pub fn save_picture_as(dir: &Path, picture: &Picture, to: &Path) -> io::Result<()> {
+    let bytes = read_picture(dir, picture)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the picture's copy is gone"))?;
+    // The folder is the user's: a name that no file there has.
+    let unique = NoteId(sys::random_id());
+    write_through(&to.with_file_name(format!("{unique}{TEMP}")), to, &bytes)
+}
+
+/// Writes `temp`, brings it to the disk and renames it to `path`.
+fn write_through(temp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let written = fs::File::create(temp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    written
+        .and_then(|()| sys::replace(temp, path))
+        .inspect_err(|_| drop(fs::remove_file(temp)))
 }
 
 /// The names in a folder; none when there is no such folder.

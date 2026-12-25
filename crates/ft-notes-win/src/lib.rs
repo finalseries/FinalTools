@@ -2,11 +2,13 @@
 //!
 //! - [`files`]: the folder of the notes, and every change to it.
 //! - [`picture`]: whether a file is a picture that a note can hold.
-//! - [`keeper`]: the thread that does the work, so that the window never waits for the disk.
+//! - [`intake`]: the thread that reads and checks the pictures that are to go into a note.
+//! - [`keeper`]: the thread that does the rest of the work, so that the window never waits for the disk.
 //!
 //! The log gets counts, ids and error codes, never a text, a name or a path the user chose (SAFE-1105).
 
 pub mod files;
+pub mod intake;
 pub mod keeper;
 pub mod picture;
 mod sys;

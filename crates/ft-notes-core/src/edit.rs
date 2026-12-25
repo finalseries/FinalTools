@@ -7,6 +7,8 @@
 //! An undo step keeps only what it changed, not the note, so every step can be kept while the window is open
 //! (REQ-1113).
 
+use std::ops::Range;
+
 use crate::fragment::{Fragment, Piece};
 use crate::note::{Body, Line, LineId, Mark, Picture, Style, Words, TEXT_LIMIT};
 
@@ -46,9 +48,31 @@ impl Selection {
         self.anchor == self.caret
     }
 
+    /// The same places after `count` lines were put in at `at`.
+    pub fn with_lines_added(self, at: usize, count: usize) -> Selection {
+        let moved = |p: Pos| Pos::new(p.line + if p.line >= at { count } else { 0 }, p.at);
+        Selection::new(moved(self.anchor), moved(self.caret))
+    }
+
     /// The two ends, the earlier one first.
     pub fn ends(self) -> (Pos, Pos) {
         (self.anchor.min(self.caret), self.anchor.max(self.caret))
+    }
+}
+
+/// Where pictures are to go: after a line. Reading them takes a moment, and the note may change meanwhile, so the line is
+/// named by its id, and what the note was like is kept with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spot {
+    line: LineId,
+    /// The caret goes to after the pictures if the note and what is selected are still these.
+    seen: Option<(u64, Selection)>,
+}
+
+impl Spot {
+    /// The same line, and the caret stays where it is.
+    pub fn without_caret(self) -> Spot {
+        Spot { seen: None, ..self }
     }
 }
 
@@ -402,26 +426,57 @@ impl Editor {
         Ok(())
     }
 
-    /// REQ-1116: each picture on a line of its own, after the caret's line. What is selected stays.
-    pub fn insert_pictures(&mut self, pictures: Vec<Picture>) -> Result<(), TooLong> {
-        if pictures.is_empty() {
-            return Ok(());
+    /// After the caret's line (REQ-1116).
+    pub fn spot(&self) -> Spot {
+        self.spot_after(self.selection.caret.line)
+    }
+
+    /// After a line, or after the last one when there are not so many.
+    pub fn spot_after(&self, line: usize) -> Spot {
+        Spot {
+            line: self.lines[line.min(self.lines.len() - 1)].id,
+            seen: Some((self.revision, self.selection)),
+        }
+    }
+
+    /// REQ-1116: each picture on a line of its own, together after the line of `spot`, or after the caret's when that
+    /// line is gone. What is selected stays. The answer is where the new lines are.
+    ///
+    /// When the user has done something since the spot was taken, the caret and what is selected stay with their
+    /// lines, and the pictures do not get between the selected ones.
+    pub fn insert_pictures(
+        &mut self,
+        spot: Spot,
+        pictures: Vec<Picture>,
+    ) -> Result<Range<usize>, TooLong> {
+        let line = self.lines.iter().position(|l| l.id == spot.line);
+        let mut at = line.unwrap_or(self.selection.caret.line) + 1;
+        let count = pictures.len();
+        if count == 0 {
+            return Ok(at..at);
+        }
+        let follows = spot.seen == Some((self.revision, self.selection));
+        let (from, to) = self.selection.ends();
+        if !follows && from.line < at && at <= to.line {
+            at = to.line + 1;
         }
         self.step(None, |e, out| {
-            let at = e.selection.caret.line + 1;
-            let last = at + pictures.len() - 1;
             let new = pictures.into_iter().map(|p| e.new_picture(p)).collect();
             e.change_lines(out, at, at, new);
-            e.selection = Selection::at(Pos::new(last, 1));
+            e.selection = if follows {
+                Selection::at(Pos::new(at + count - 1, 1))
+            } else {
+                e.selection.with_lines_added(at, count)
+            };
         })?;
         self.written = true;
-        Ok(())
+        Ok(at..at + count)
     }
 
     // ---- Lines ----
 
     /// The selected lines, or the caret's. A selection that ends at the very beginning of a line leaves that line out.
-    pub fn selected_lines(&self) -> std::ops::Range<usize> {
+    pub fn selected_lines(&self) -> Range<usize> {
         let (from, to) = self.selection.ends();
         let end = if to.at == 0 && from.line < to.line {
             to.line

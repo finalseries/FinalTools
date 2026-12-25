@@ -405,11 +405,117 @@ fn a_note_that_is_too_long_already_can_be_made_shorter() {
 
 #[test]
 fn req_1116_pictures_stand_on_lines_after_the_caret() {
-    let two = |e: &mut Editor| e.insert_pictures(vec![picture(7), picture(8)]).unwrap();
+    let two = |e: &mut Editor| {
+        e.insert_pictures(e.spot(), vec![picture(7), picture(8)])
+            .map(drop)
+            .unwrap()
+    };
     check(&["a|b", "c"], two, &["ab", "<7>", "<8>|", "c"]);
     check(&["|"], two, &["", "<7>", "<8>|"]);
     check(&["<6>|"], two, &["<6>", "<7>", "<8>|"]);
     check(&["^a|"], two, &["a", "<7>", "<8>|"]);
+}
+
+/// Reading a picture takes a moment. What the user does meanwhile is not disturbed.
+#[test]
+fn req_1116_pictures_come_after_the_line_they_were_meant_for() {
+    let two = || vec![picture(7), picture(8)];
+    // What is shown before, what the user does then, what is shown after, and which lines are new.
+    type Case<'a> = (
+        &'a [&'a str],
+        fn(&mut Editor),
+        &'a [&'a str],
+        std::ops::Range<usize>,
+    );
+    let cases: [Case<'_>; 7] = [
+        (&["a|", "b"], |_| (), &["a", "<7>", "<8>|", "b"], 1..3),
+        (
+            &["a|", "b"],
+            |e| e.type_text("x").unwrap(),
+            &["ax|", "<7>", "<8>", "b"],
+            1..3,
+        ),
+        // Another caret, below: it goes down with its line.
+        (
+            &["a|", "b"],
+            |e| e.select(Selection::at(Pos::new(1, 0))),
+            &["a", "<7>", "<8>", "|b"],
+            1..3,
+        ),
+        // Selected lines are not parted, or typing would take the pictures away.
+        (
+            &["a|", "b", "c"],
+            |e| e.select(Selection::new(Pos::new(0, 0), Pos::new(1, 1))),
+            &["^a", "b|", "<7>", "<8>", "c"],
+            2..4,
+        ),
+        // The line moved.
+        (
+            &["a|", "b"],
+            |e| {
+                e.move_down();
+                e.select(Selection::at(Pos::new(0, 0)));
+            },
+            &["|b", "a", "<7>", "<8>"],
+            2..4,
+        ),
+        // The line is gone: after the caret's.
+        (
+            &["b", "c", "a|"],
+            |e| {
+                e.select(Selection::new(Pos::new(1, 1), Pos::new(2, 1)));
+                e.delete_selection();
+                e.select(Selection::at(Pos::new(0, 0)));
+            },
+            &["|b", "<7>", "<8>", "c"],
+            1..3,
+        ),
+        // Changed and turned back is another version, and the caret stays.
+        (
+            &["a|"],
+            |e| {
+                e.type_text("x").unwrap();
+                e.undo();
+            },
+            &["a|", "<7>", "<8>"],
+            1..3,
+        ),
+    ];
+    for (before, act, after, range) in cases {
+        let mut e = editor(before);
+        let spot = e.spot();
+        act(&mut e);
+        let left = show(&e);
+        assert_eq!(e.insert_pictures(spot, two()), Ok(range));
+        assert_eq!(show(&e), after);
+        e.undo();
+        assert_eq!(show(&e), left, "one step");
+        e.redo();
+        assert_eq!(show(&e), after);
+    }
+    let mut e = editor(&["a|", "b"]);
+    let spot = e.spot_after(9).without_caret();
+    assert_eq!(e.insert_pictures(spot, vec![picture(7)]), Ok(2..3));
+    assert_eq!(show(&e), ["a|", "b", "<7>"]);
+    assert_eq!(e.insert_pictures(spot, vec![]), Ok(2..2));
+    assert_eq!(show(&e), ["a|", "b", "<7>"]);
+}
+
+#[test]
+fn a_copied_part_without_the_pictures_that_are_gone() {
+    let part = editor(&["^a", "<7>", "<8>", "b|"]).copy();
+    assert_eq!(part.only_picture(), None);
+    assert_eq!(editor(&["^<7>|"]).copy().only_picture(), Some(picture(7)));
+    let mut all = part.clone();
+    assert!(all.keep_pictures(|_| true));
+    let mut some = part;
+    assert!(!some.keep_pictures(|p| *p == picture(8)));
+    check(
+        &["|"],
+        |e| e.paste(all).unwrap(),
+        &["a", "<7>", "<8>", "b|"],
+    );
+    check(&["|"], |e| e.paste(some).unwrap(), &["a", "<8>", "b|"]);
 }
 
 #[test]
@@ -417,7 +523,7 @@ fn req_1123_a_picture_is_in_use_while_an_undo_step_has_it() {
     let used = |e: &Editor| e.pictures().any(|p| *p == picture(7));
     let mut e = editor(&["a|"]);
     assert!(!used(&e));
-    e.insert_pictures(vec![picture(7)]).unwrap();
+    e.insert_pictures(e.spot(), vec![picture(7)]).unwrap();
     assert!(used(&e));
     back(&mut e);
     assert_eq!(show(&e), ["a|"]);
@@ -442,7 +548,7 @@ fn req_1106_a_note_that_never_held_anything() {
     e.undo();
     assert!(e.written(), "it held something once");
     let mut e = blank();
-    e.insert_pictures(vec![picture(7)]).unwrap();
+    e.insert_pictures(e.spot(), vec![picture(7)]).unwrap();
     assert!(e.written());
     let mut e = blank();
     e.paste(Fragment::from_text("a")).unwrap();
