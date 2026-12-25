@@ -6,8 +6,9 @@
 # `cargo test --no-run`, then each runs through its own `cargo test ... --test <name>`, which gives it cargo's working
 # directory and environment and rebuilds nothing. The programs run one at a time, as `cargo test` runs them.
 #
-# Exits non-zero when the build or any program fails. Every program's output is printed, each in a collapsible
-# group, and a table of durations and the total of the test results end the log.
+# Exits non-zero when a build or any program fails. A build that fails does not stop the others: their programs
+# still run, so one run shows every failure, as `--no-fail-fast` does within a build. Every program's output is
+# printed, each in a collapsible group, and a table of durations and the total of the test results end the log.
 [CmdletBinding()]
 param(
     # Each entry is the argument string of one `cargo test` build, for example
@@ -54,6 +55,7 @@ foreach ($p in $metadata.packages) { $nameOfManifest[$p.manifest_path] = $p.name
 # Key "kind name <package args>" -> program. Two packages of one build can share a `--test <name>`: cargo then runs
 # both programs in that one step, as `cargo test` does.
 $byKey = [ordered]@{}
+$failedBuilds = @()
 function Add-Program([string] $kind, [string] $name, [string[]] $pkgArgs, [string] $pkg) {
     $targetArgs = switch ($kind) { 'lib' { @('--lib') } 'doc' { @('--doc') } default { @("--$kind", $name) } }
     $key = "$kind $name $($pkgArgs -join ' ')"
@@ -69,7 +71,7 @@ foreach ($build in $Builds) {
     $pkgArgs = Select-PackageArgs $words
     Write-Host "build: cargo test --locked --no-run $($words -join ' ')"
     $lines = cargo test --locked --no-run --message-format=json-render-diagnostics @words
-    if ($LASTEXITCODE -ne 0) { Write-Host "::error::the build of '$build' failed"; exit 1 }
+    if ($LASTEXITCODE -ne 0) { Write-Host "::error::the build of '$build' failed"; $failedBuilds += $build; continue }
     foreach ($line in $lines) {
         if (-not "$line".StartsWith('{')) { continue }
         $m = $line | ConvertFrom-Json
@@ -101,13 +103,16 @@ foreach ($t in $programs) {
 Write-Host "built: $(($programs | ForEach-Object Label) -join ', ')"
 Write-Host "build took $([int]((Get-Date) - $started).TotalSeconds)s"
 
-# --- 2. Choose. ---
+# --- 2. Choose. A name that matches nothing is an error, unless a build failed and so may have lost it. ---
 foreach ($o in $Only + $Except) {
-    if (@($programs | Where-Object Label -eq $o).Count -eq 0) { Write-Host "::error::no test program is called $o"; exit 1 }
+    if (@($programs | Where-Object Label -eq $o).Count -eq 0) {
+        if ($failedBuilds.Count -eq 0) { Write-Host "::error::no test program is called $o"; exit 1 }
+        Write-Host "::warning::no test program is called $o (a build failed)"
+    }
 }
 if ($Only.Count -gt 0) { $programs = @($programs | Where-Object { $Only -contains $_.Label }) }
 if ($Except.Count -gt 0) { $programs = @($programs | Where-Object { $Except -notcontains $_.Label }) }
-if ($programs.Count -eq 0) { Write-Host "::error::no test program is left to run"; exit 1 }
+if ($programs.Count -eq 0 -and $failedBuilds.Count -eq 0) { Write-Host "::error::no test program is left to run"; exit 1 }
 
 # --- 3. Run, one after another. ---
 $results = @()
@@ -137,7 +142,7 @@ Write-Host ""
 Write-Host "program durations:"
 $results | Sort-Object -Property Seconds -Descending | ForEach-Object { Write-Host ("  {0,7}s  {1}{2}" -f $_.Seconds, $_.Label, $(if ($_.ExitCode -ne 0) { "  FAILED (exit $($_.ExitCode))" } else { '' })) }
 $failed = @($results | Where-Object ExitCode -ne 0).Count
-Write-Host ("tests: {0} passed; {1} failed; {2} ignored; {3} filtered out; {4} programs; {5} failed programs" -f $passed, $failedTests, $ignored, $filtered, $results.Count, $failed)
+Write-Host ("tests: {0} passed; {1} failed; {2} ignored; {3} filtered out; {4} programs; {5} failed programs; {6} failed builds" -f $passed, $failedTests, $ignored, $filtered, $results.Count, $failed, $failedBuilds.Count)
 Write-Host "total $([int]((Get-Date) - $started).TotalSeconds)s"
-if ($failed -gt 0) { exit 1 }
+if ($failed -gt 0 -or $failedBuilds.Count -gt 0) { exit 1 }
 exit 0
