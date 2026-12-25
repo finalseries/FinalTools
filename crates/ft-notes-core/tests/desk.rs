@@ -1,0 +1,424 @@
+//! What the window works on (specs/11-notes.md, 2.1, 2.4 and 2.5).
+
+mod common;
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use common::{ids, lines, picture};
+use ft_notes_core::desk::{Choice, Desk};
+use ft_notes_core::library::{Folder, FolderError, Place, TRASH_DAYS};
+use ft_notes_core::note::{title, FolderId, Head, NoteId, Title};
+use ft_notes_core::notes::Now;
+use ft_notes_core::search::Index;
+
+const DAY: u64 = 86_400_000;
+
+fn at(tick: u64) -> Now {
+    Now {
+        date: 1_000_000 + tick,
+        tick,
+    }
+}
+
+fn new_id() -> impl Fn() -> [u8; 16] + Clone {
+    let next = Rc::new(Cell::new(1 << 40));
+    move || {
+        next.set(next.get() + 1);
+        ids(next.get())()
+    }
+}
+
+const WORK: FolderId = FolderId([1; 16]);
+const HOME: FolderId = FolderId([2; 16]);
+
+fn note(n: u8) -> NoteId {
+    NoteId([n; 16])
+}
+
+/// Notes 1 to 5, the newest first in the list: 1 and 2 in 工作, 3 in 家, 4 and 5 in none, 6 in 最近删除.
+fn desk() -> Desk {
+    desk_with(None)
+}
+
+fn desk_with(last: Option<NoteId>) -> Desk {
+    let mut desk = Desk::new(new_id(), last);
+    load(&mut desk);
+    desk
+}
+
+fn load(desk: &mut Desk) {
+    let folder = |id, name: &str| Folder {
+        id,
+        name: name.to_owned(),
+    };
+    let made = |n: u8, folder, trashed, entries: &[&str]| {
+        let head = Head {
+            id: note(n),
+            folder,
+            pinned: false,
+            created: u64::from(n),
+            modified: 100 - u64::from(n),
+            trashed,
+        };
+        let lines = lines(entries);
+        let index = Index::new(&lines);
+        (head, lines, index)
+    };
+    desk.load(
+        Some(vec![folder(WORK, "工作"), folder(HOME, "家")]),
+        vec![
+            made(1, Some(WORK), None, &["会议", "下周一"]),
+            made(2, Some(WORK), None, &["预算", "牛奶不算"]),
+            made(3, Some(HOME), None, &["购物", "- 牛奶", "- 面包"]),
+            made(4, None, None, &["牛奶", "很好"]),
+            made(5, None, None, &["<7>"]),
+            made(6, Some(HOME), Some(1_000_000), &["旧的牛奶"]),
+        ],
+        at(0),
+    );
+}
+
+fn numbers(ids: &[NoteId]) -> Vec<u8> {
+    ids.iter().map(|id| id.0[0]).collect()
+}
+
+fn list(desk: &Desk) -> Vec<u8> {
+    numbers(&desk.list())
+}
+
+fn shown(desk: &Desk) -> Option<u8> {
+    desk.shown().map(|id| id.0[0])
+}
+
+fn write(desk: &mut Desk, now: Now, text: &str) {
+    let done = desk.edit(now, |e| e.type_text(text));
+    done.expect("a note is shown").expect("there is room");
+}
+
+/// REQ-1101.
+#[test]
+fn it_opens_with_the_note_shown_last() {
+    let mut desk = desk_with(Some(note(3)));
+    assert_eq!(shown(&desk), None);
+    desk.open();
+    assert_eq!((shown(&desk), desk.place()), (Some(3), Place::All));
+    desk.go_to(Place::Folder(WORK));
+    assert_eq!(shown(&desk), Some(1));
+    desk.choose(note(2), Choice::Only);
+    desk.close();
+    assert_eq!((shown(&desk), desk.last()), (None, Some(note(2))));
+    desk.open();
+    assert_eq!(shown(&desk), Some(2));
+    assert_eq!(desk.place(), Place::Folder(WORK), "and where it was");
+
+    // One that is gone or deleted is not shown.
+    for last in [note(6), note(99)] {
+        let mut desk = desk_with(Some(last));
+        desk.open();
+        assert_eq!((shown(&desk), desk.place()), (Some(1), Place::All));
+    }
+}
+
+/// REQ-1101: without any note it is empty.
+#[test]
+fn it_opens_without_notes() {
+    let mut desk = Desk::new(new_id(), None);
+    desk.load(Some(vec![]), vec![], at(0));
+    desk.open();
+    assert_eq!((desk.list().len(), desk.shown()), (0, None));
+    assert!(!desk.editable());
+    assert!(desk.read(|_| ()).is_none());
+    desk.step(1, false);
+    desk.close();
+}
+
+/// PERF-1101: a new note does not wait for the others.
+#[test]
+fn a_note_is_written_before_the_others_are_read() {
+    let mut desk = Desk::new(new_id(), Some(note(3)));
+    desk.open();
+    let new = desk.create(false, at(1));
+    write(&mut desk, at(2), "快");
+    load(&mut desk);
+    assert_eq!(desk.shown(), Some(new));
+    assert_eq!(desk.list().len(), 6);
+
+    let mut desk = Desk::new(new_id(), Some(note(3)));
+    desk.open();
+    assert!(!desk.is_loaded() && desk.shown().is_none());
+    load(&mut desk);
+    assert_eq!(shown(&desk), Some(3), "it was waited for");
+}
+
+/// REQ-1102.
+#[test]
+fn a_new_note_is_in_the_folder_looked_at() {
+    let folder = |desk: &Desk, id| desk.library().head(id).unwrap().folder;
+    let mut desk = desk();
+    desk.open();
+    desk.go_to(Place::Folder(HOME));
+    let here = desk.create(true, at(1));
+    assert_eq!(folder(&desk, here), Some(HOME));
+    assert_eq!(desk.place(), Place::Folder(HOME));
+    write(&mut desk, at(2), "新");
+    // By the action it is in 未分类, and in sight.
+    let new = desk.create(false, at(3));
+    assert_eq!(folder(&desk, new), None);
+    assert_eq!((desk.place(), desk.shown()), (Place::All, Some(new)));
+    desk.go_to(Place::Trash);
+    let new = desk.create(true, at(4));
+    assert_eq!((desk.place(), folder(&desk, new)), (Place::All, None));
+    // A search would hide it.
+    write(&mut desk, at(5), "x");
+    desk.search("牛奶");
+    let new = desk.create(true, at(6));
+    assert_eq!((desk.searched(), desk.shown()), ("", Some(new)));
+    assert!(desk.list().contains(&new));
+}
+
+/// REQ-1106.
+#[test]
+fn a_blank_note_goes_when_it_is_left() {
+    let mut desk = desk();
+    desk.open();
+    let blank = desk.create(true, at(1));
+    assert!(desk.list().contains(&blank));
+    desk.choose(note(2), Choice::Only);
+    assert!(desk.library().head(blank).is_none());
+
+    let blank = desk.create(true, at(2));
+    desk.choose(note(1), Choice::Toggle);
+    assert!(desk.library().head(blank).is_none());
+    assert_eq!(numbers(&desk.chosen()), [1]);
+
+    let blank = desk.create(true, at(2));
+    assert_eq!(desk.trash(&[blank], at(3)), 0);
+    assert!(!desk.can_take_back() && desk.shown().is_some());
+
+    desk.choose(note(4), Choice::Only);
+    let blank = desk.create(true, at(3));
+    desk.close();
+    assert!(desk.library().head(blank).is_none());
+    assert_eq!(desk.last(), Some(note(4)), "the one before it");
+}
+
+#[test]
+fn several_are_chosen() {
+    let mut desk = desk();
+    desk.open();
+    assert_eq!((list(&desk), shown(&desk)), (vec![1, 2, 3, 4, 5], Some(1)));
+    desk.choose(note(3), Choice::Through);
+    assert_eq!(
+        (numbers(&desk.chosen()), shown(&desk)),
+        (vec![1, 2, 3], Some(3))
+    );
+    desk.choose(note(2), Choice::Toggle);
+    desk.choose(note(5), Choice::Toggle);
+    assert_eq!(
+        (numbers(&desk.chosen()), shown(&desk)),
+        (vec![1, 3, 5], Some(5))
+    );
+    desk.choose(note(5), Choice::Toggle);
+    assert_eq!(
+        (numbers(&desk.chosen()), shown(&desk)),
+        (vec![1, 3], Some(1))
+    );
+    desk.choose(note(3), Choice::Toggle);
+    desk.choose(note(1), Choice::Toggle);
+    assert_eq!(numbers(&desk.chosen()), [1], "one stays");
+
+    desk.choose(note(2), Choice::Only);
+    desk.step(1, true);
+    desk.step(1, true);
+    desk.step(-1, true);
+    assert_eq!(
+        (numbers(&desk.chosen()), shown(&desk)),
+        (vec![2, 3], Some(3))
+    );
+    desk.step(100, false);
+    assert_eq!((numbers(&desk.chosen()), shown(&desk)), (vec![5], Some(5)));
+    desk.choose_all();
+    assert_eq!(desk.chosen().len(), 5);
+    desk.go_to(Place::Folder(WORK));
+    assert_eq!(numbers(&desk.chosen()), [1], "not what is out of sight");
+}
+
+/// REQ-1130.
+#[test]
+fn a_search_is_in_the_folder_or_in_all() {
+    let mut desk = desk();
+    desk.open();
+    desk.search("牛奶");
+    assert_eq!((list(&desk), shown(&desk)), (vec![2, 3, 4], Some(2)));
+    let marks = desk.marks();
+    assert_eq!((marks[0].line, marks[0].range.clone()), (1, 0..6));
+    desk.search("ＮＡＩ");
+    assert_eq!(list(&desk), [] as [u8; 0], "a reading is of a name's start");
+    desk.search("niunai");
+    assert_eq!(list(&desk), [4]);
+
+    desk.search("牛奶");
+    desk.go_to(Place::Folder(HOME));
+    assert_eq!((list(&desk), shown(&desk)), (vec![3], Some(3)));
+    desk.search_everywhere(true);
+    assert_eq!(
+        (list(&desk), shown(&desk)),
+        (vec![2, 3, 4], Some(3)),
+        "it stays"
+    );
+    desk.go_to(Place::Trash);
+    assert_eq!((list(&desk), desk.editable()), (vec![6], false));
+    assert_eq!(desk.marks().len(), 1);
+
+    desk.search("");
+    desk.go_to(Place::Folder(WORK));
+    assert_eq!(list(&desk), [1, 2], "all is for searching only");
+    assert!(desk.marks().is_empty());
+}
+
+#[test]
+fn a_note_edited_while_searched_for_stays_and_is_searched_as_it_is() {
+    let mut desk = desk();
+    desk.open();
+    desk.search("很好");
+    assert_eq!(list(&desk), [4]);
+    desk.edit(at(1), |e| {
+        e.select_all();
+        e.type_text("不好")
+    });
+    assert_eq!(list(&desk), [4], "it does not go under the hands");
+    desk.search("不好");
+    assert_eq!(list(&desk), [4]);
+    desk.search("很好");
+    assert_eq!(list(&desk), [] as [u8; 0]);
+    assert_eq!(desk.shown(), None);
+}
+
+/// REQ-1132.
+#[test]
+fn what_was_deleted_can_be_taken_back_once() {
+    let mut desk = desk();
+    desk.open();
+    desk.choose(note(2), Choice::Only);
+    write(&mut desk, at(1), "写");
+    desk.choose(note(3), Choice::Only);
+    assert_eq!(list(&desk), [2, 1, 3, 4, 5]);
+    assert_eq!(desk.trash(&[note(1), note(3)], at(2)), 2);
+    assert_eq!((list(&desk), shown(&desk)), (vec![2, 4, 5], Some(4)));
+    desk.take_back(at(3));
+    assert_eq!((list(&desk), shown(&desk)), (vec![2, 1, 3, 4, 5], Some(1)));
+    assert!(desk.editable() && !desk.can_take_back());
+    desk.take_back(at(4));
+    assert_eq!(desk.list().len(), 5);
+
+    // The last one: the one above it is shown.
+    desk.choose(note(5), Choice::Only);
+    desk.trash(&[note(5)], at(5));
+    assert_eq!(shown(&desk), Some(4));
+    desk.search("购");
+    desk.trash(&[note(3)], at(6));
+    assert_eq!((desk.list().len(), desk.shown()), (0, None));
+    desk.take_back(at(7));
+    assert_eq!((list(&desk), shown(&desk)), (vec![3], Some(3)));
+}
+
+/// REQ-1133 and REQ-1134.
+#[test]
+fn a_deleted_note_is_read_and_restored() {
+    let mut desk = desk();
+    desk.open();
+    desk.trash(&[note(2)], at(1));
+    desk.go_to(Place::Trash);
+    assert_eq!((desk.list().len(), desk.editable()), (2, false));
+    desk.choose(note(6), Choice::Only);
+    let before = desk.lines(note(6)).unwrap().to_vec();
+    desk.edit(at(2), |e| e.select_all());
+    let picked = desk.read(|e| e.selection().is_empty());
+    assert_eq!(picked, Some(false), "it can be copied");
+    assert!(desk.lines(note(6)).unwrap() == before);
+
+    desk.restore(&[note(6)], at(3));
+    assert_eq!((list(&desk), shown(&desk)), (vec![2], Some(2)));
+    desk.go_to(Place::Folder(HOME));
+    assert_eq!(list(&desk), [3, 6]);
+    desk.choose(note(6), Choice::Only);
+    assert!(desk.editable());
+
+    desk.go_to(Place::Trash);
+    desk.delete(&[note(2)], at(4));
+    assert_eq!((desk.list().len(), desk.shown()), (0, None));
+    assert!(!desk.can_take_back(), "it is gone for good");
+    desk.go_to(Place::All);
+    assert_eq!(list(&desk), [1, 3, 4, 5, 6]);
+
+    desk.trash(&[note(1)], at(5));
+    desk.expire(at(5 + TRASH_DAYS * DAY));
+    assert!(desk.library().head(note(1)).is_none());
+    assert!(!desk.can_take_back());
+}
+
+/// REQ-1126.
+#[test]
+fn a_note_moved_out_of_the_folder_is_not_shown_there() {
+    let mut desk = desk();
+    desk.open();
+    desk.move_to(&[note(1)], Some(HOME), at(1));
+    assert_eq!(shown(&desk), Some(1), "it is still in all of them");
+    desk.go_to(Place::Folder(HOME));
+    assert_eq!((list(&desk), shown(&desk)), (vec![1, 3], Some(1)));
+    desk.move_to(&[note(1)], None, at(2));
+    assert_eq!((list(&desk), shown(&desk)), (vec![3], Some(3)));
+}
+
+/// REQ-1125 and REQ-1127.
+#[test]
+fn folders_come_and_go() {
+    let mut desk = desk();
+    desk.open();
+    desk.search("牛奶");
+    let new = desk.create_folder(" 旅行 ", at(1)).unwrap();
+    assert_eq!((desk.place(), desk.searched()), (Place::Folder(new), ""));
+    assert_eq!(desk.shown(), None);
+    assert_eq!(desk.create_folder("家", at(1)), Err(FolderError::NameTaken));
+    assert_eq!(desk.place(), Place::Folder(new));
+    desk.delete_folder(new, at(2)).unwrap();
+    assert_eq!((desk.place(), shown(&desk)), (Place::All, Some(1)));
+
+    desk.delete_folder(WORK, at(3)).unwrap();
+    assert_eq!((list(&desk), shown(&desk)), (vec![3, 4, 5], Some(3)));
+    desk.go_to(Place::Trash);
+    assert_eq!(desk.list().len(), 3);
+    desk.restore(&[note(2)], at(4));
+    desk.go_to(Place::Unfiled);
+    assert_eq!(list(&desk), [2, 4, 5]);
+    desk.go_to(Place::Folder(WORK));
+    assert_eq!(desk.place(), Place::Unfiled, "there is no such folder");
+}
+
+/// REQ-1116: the note they were for may be another one by now, or deleted.
+#[test]
+fn pictures_come_into_a_note_that_is_not_shown() {
+    let mut desk = desk();
+    desk.open();
+    let blank = desk.create(true, at(1));
+    let spot = desk.edit(at(1), |e| e.spot()).unwrap();
+    desk.choose(note(1), Choice::Only);
+    assert!(desk.library().head(blank).is_some(), "it waits for them");
+    let (done, again) = desk.insert_pictures(blank, at(2), spot, vec![picture(1)]);
+    assert!(done.unwrap().is_ok() && !again);
+    assert!(title(desk.lines(blank).unwrap()) == Title::Picture);
+
+    desk.choose(blank, Choice::Only);
+    let spot = desk.edit(at(3), |e| e.spot()).unwrap();
+    desk.trash(&[blank], at(3));
+    desk.go_to(Place::Trash);
+    desk.choose(blank, Choice::Only);
+    let (done, again) = desk.insert_pictures(blank, at(4), spot, vec![picture(2)]);
+    assert!(done.unwrap().is_ok() && again);
+    let seen = desk.read(|e| e.lines().iter().filter(|l| l.picture().is_some()).count());
+    assert_eq!(seen, Some(2));
+
+    let (done, again) = desk.insert_pictures(note(99), at(5), spot, vec![]);
+    assert!(done.is_none() && !again);
+}

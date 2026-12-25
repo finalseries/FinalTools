@@ -13,6 +13,7 @@ use std::rc::Rc;
 use ft_notes_core::edit::{Editor, Pos, Selection, Spot, TooLong};
 use ft_notes_core::fragment::Fragment;
 use ft_notes_core::note::{Picture, Source, Style};
+use ft_notes_core::search::Found;
 use gpui::{
     point, prelude::*, px, App, Bounds, ClipboardEntry, ClipboardItem, Context, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, Global, KeyDownEvent, MouseButton,
@@ -187,6 +188,8 @@ pub struct NoteEditor {
     drag: Option<Drag>,
     /// Files are held over the note, and would go after this line.
     dropping: Option<usize>,
+    /// What was searched for, where it stands in the note as it is now (REQ-1130).
+    found: Vec<Found>,
     album: Album,
     /// For the bar: where the note was drawn, how far it is scrolled, and how far it can be.
     place: Rc<Cell<Place>>,
@@ -225,6 +228,7 @@ impl NoteEditor {
             goal: None,
             drag: None,
             dropping: None,
+            found: Vec::new(),
             album: Album::default(),
             place: Rc::default(),
         }
@@ -246,7 +250,18 @@ impl NoteEditor {
         self.scrolled += 1;
         self.drag = None;
         self.dropping = None;
+        self.found.clear();
         self.follow();
+        cx.notify();
+    }
+
+    /// REQ-1130: marks what was searched for, until the note is changed or another one is shown. The caret goes after the
+    /// first place, which comes into sight, unless an input method is composing.
+    pub fn mark(&mut self, found: Vec<Found>, cx: &mut Context<Self>) {
+        if let Some(first) = found.first().filter(|_| !self.composing()) {
+            self.go(Pos::new(first.line, first.range.end), false, cx);
+        }
+        self.found = found;
         cx.notify();
     }
 
@@ -302,6 +317,7 @@ impl NoteEditor {
             return false;
         };
         if changed {
+            self.found.clear();
             cx.emit(NoteEditorEvent::Changed);
         }
         if done.is_err() {

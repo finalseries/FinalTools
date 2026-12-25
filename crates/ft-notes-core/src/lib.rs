@@ -4,6 +4,7 @@
 //! No type that holds what the user wrote prints it with `Debug` (SAFE-1105).
 #![forbid(unsafe_code)]
 
+pub mod desk;
 pub mod edit;
 pub mod export;
 pub mod file;
