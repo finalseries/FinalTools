@@ -4,6 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
 pub use ft_actions_core::action::{Action, Failure, Outcome as ActionOutcome, Power};
@@ -16,10 +17,10 @@ use ft_actions_core::offer::{offer, ContentAction, Offer};
 use ft_actions_core::registry::{Builtin, ContentKind, Named, CONTENT, NAMED};
 use ft_actions_core::settings::BringIn;
 
-use crate::catalog::{CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
+use crate::catalog::{detail_of, CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
 use crate::matcher::Matcher;
 use crate::name::IndexedName;
-use crate::placement::{dragged, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES};
+use crate::placement::{dragged, pins_across, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES, WIDTH_DIP};
 use crate::search::{ranked, search, search_content, search_named, ContentItem, NamedItem, Ranked, SearchSet};
 use crate::settings::{Hotkey, InputRetention, Settings};
 use ft_common::summon::SummonPosition;
@@ -38,6 +39,10 @@ impl SummonGate for AllowAll {
 pub enum Key {
     Up,
     Down,
+    /// Along a line of pinned icons (REQ-68). Sent only on an empty box with such a line on the screen; the box takes
+    /// every other.
+    Left,
+    Right,
     Enter,
     Escape,
     /// Sent only on an empty box with something attached (03's REQ-330); the box takes every other.
@@ -145,6 +150,20 @@ pub enum Pick<'a> {
     Extension(&'a ExtensionRow),
 }
 
+impl Pick<'_> {
+    /// The key it is pinned by; `None` for a content action, which cannot be pinned (03's REQ-305).
+    pub fn pin_key(&self) -> Option<EntryKey> {
+        match self {
+            Pick::Entry(r) => Some(r.entry.key.clone()),
+            Pick::Extension(r) => Some(r.extension.key.clone()),
+            Pick::Action(a) => match &a.action {
+                Action::Named(n) => Some(EntryKey::for_named(*n)),
+                Action::Content(_) => None,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     /// REQ-52. `loading` when some source has not been scanned yet (REQ-28).
@@ -162,17 +181,26 @@ pub enum Line {
     /// An index into [`View::actions`].
     Action(usize),
     Extension(usize),
+    /// Pinned picks side by side as icons: `len` of [`View::pins`] from `from` on. Such lines come first (REQ-61,
+    /// REQ-66).
+    Pins { from: usize, len: usize },
     Status(Status),
 }
 
-/// What the result area shows: one column of lines, with exactly one selected pick whenever there is one (REQ-67).
-/// A pick is a selectable line, a row or an action; picks are counted in display order.
+/// What the result area shows: lines from top to bottom, with exactly one selected pick whenever there is one (REQ-67).
+/// A pick is a selectable line, a row or an action, or one icon of a line of pinned ones; picks are counted in display
+/// order.
 #[derive(Clone, Debug, Default)]
 pub struct View {
     pub rows: Vec<Row>,
     pub actions: Vec<ActionRow>,
     pub extensions: Vec<ExtensionRow>,
     pub lines: Vec<Line>,
+    /// The pinned area in its order, each a [`Line::Row`], [`Line::Action`] or [`Line::Extension`] that the
+    /// [`Line::Pins`] draw as an icon.
+    pub pins: Vec<Line>,
+    /// What each of `pins` has beside its name ([`View::pinned_detail`]).
+    details: Vec<Option<String>>,
     /// The selected pick. With no action line, picks are the rows, so this is an index into `rows`.
     pub selected: Option<usize>,
     /// The first visible line (REQ-69).
@@ -180,6 +208,127 @@ pub struct View {
     /// The first pick stands there for more than matching the typed text: it was learned for it (REQ-56), or it leads
     /// the results for it ([`Extension::leads`]).
     pub first_is_settled: bool,
+}
+
+/// How much of a pinned icon's name surely shows, a wide letter or a character of an East Asian script counted as two:
+/// 132 DIP of the 12 DIP text.
+const NAME_SHOWS: usize = 22;
+
+/// The narrowest window, in logical units, that has room for [`NAME_SHOWS`] and for the longest [`telling_part`]. In a
+/// narrower one the pinned icons have numbers.
+const TELLS_FROM: u32 = 400;
+
+/// Whether two names look the same where only the start of a long one shows.
+fn alike(a: &str, b: &str) -> bool {
+    let cut = |name: &str| {
+        let mut room = NAME_SHOWS;
+        name.char_indices().find_map(|(at, c)| {
+            let wide = if c < '\u{1100}' && !c.is_uppercase() && !matches!(c, 'm' | 'w' | '@' | '%') { 1 } else { 2 };
+            let over = wide > room;
+            room = room.saturating_sub(wide);
+            over.then_some(at)
+        })
+    };
+    a == b || matches!((cut(a), cut(b)), (Some(x), Some(y)) if a[..x] == b[..y])
+}
+
+/// The most characters of a part in [`telling_part`], which is at most six longer: it fits beside the name in any script.
+const TELLING: usize = 12;
+/// The most folders side by side that [`telling_part`] looks at before the whole path, and the longest path it looks into.
+const TELLING_FOLDERS: usize = 3;
+const TELLING_PATH: usize = 512;
+
+/// A path as [`telling_part`] compares it: in small letters, one character for one, and with a separator at both ends, so
+/// that a whole name is not found in a longer one.
+fn folded(path: &str) -> String {
+    let small = |c: char| {
+        let mut to = c.to_lowercase();
+        if to.len() == 1 { to.next().unwrap_or(c) } else { c }
+    };
+    format!("\\{path}\\").chars().map(small).collect()
+}
+
+/// The fewest folders of `path` side by side, those nearest to the file first, that none of `others` has like this. Of
+/// long ones the characters around what no other has, or, where only several places together tell it from all of them,
+/// those places; of the whole path where these folders have nothing short. `…` stands for what is left out, or `*`, which
+/// no file's name can have, where a `…` is in a name. Where the path has nothing short either, or is too long to look
+/// into, the pin's number `n` stands first. `small` is `path` [`folded`], as the others are.
+fn telling_part(n: usize, path: &str, small: &str, others: &[&str]) -> String {
+    let (shown, own) = (format!("\\{path}\\").chars().collect::<Vec<char>>(), small.chars().collect::<Vec<char>>());
+    let alone = |a: usize, b: usize, others: &[&str]| {
+        let part: String = own[a..b].iter().collect();
+        others.iter().all(|o| !o.contains(&part))
+    };
+    // The shortest part of `a..b` that none of these has, the last such one. What holds a part that no other has is one
+    // itself, so its length is found by halving.
+    let shortest = |a: usize, b: usize, others: &[&str]| {
+        let at = |len: usize| (a..=b - len).rev().find(|&k| alone(k, k + len, others));
+        let (mut low, mut high) = (1, b - a);
+        while low < high {
+            let mid = (low + high) / 2;
+            if at(mid).is_some() {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        at(high).map_or((a, b), |k| (k, k + high))
+    };
+    let places = |a: usize, b: usize| {
+        if b - a <= TELLING + 2 {
+            return vec![(a, b)];
+        }
+        let (from, to) = shortest(a, b, others);
+        if to - from <= TELLING {
+            let from = to.saturating_sub(TELLING).max(a);
+            return vec![(from, b.min(from + TELLING))];
+        }
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        for o in others.chunks(1) {
+            // Too much already to be shown.
+            if parts.len() > TELLING {
+                return vec![(a, b)];
+            }
+            if !parts.iter().any(|&(x, y)| alone(x, y, o)) {
+                parts.push(shortest(a, b, o));
+            }
+        }
+        // One place for those that touch.
+        parts.sort_unstable();
+        parts.dedup_by(|next, kept| {
+            let touches = next.0 <= kept.1;
+            if touches {
+                kept.1 = kept.1.max(next.1);
+            }
+            touches
+        });
+        parts
+    };
+    let ends: Vec<usize> = (0..own.len()).filter(|&k| own[k] == '\\').collect();
+    let runs = (1..ends.len().min(TELLING_FOLDERS + 1)).flat_map(|n| (0..ends.len() - n).rev().map(move |k| (k, k + n)));
+    let mut runs = runs.map(|(k, l)| (ends[k], ends[l] + 1));
+    let whole = (own.len() <= TELLING_PATH).then_some((0, own.len()));
+    let near = whole.and_then(|_| runs.find(|&(a, b)| alone(a, b, others)));
+    let short = |parts: &Vec<(usize, usize)>| parts.iter().map(|p| p.1 - p.0 + 1).sum::<usize>() <= TELLING + 3;
+    let told = near.into_iter().chain(whole).map(|(a, b)| places(a, b)).find(short);
+    let mut out = String::new();
+    let parts = told.unwrap_or_else(|| {
+        out = format!("({n}) ");
+        vec![(0, TELLING.min(shown.len()))]
+    });
+    let cut = if own.contains(&'…') || others.iter().any(|o| o.contains('…')) { '*' } else { '…' };
+    // The separators put at the ends are not of the path.
+    let last = own.len() - 1;
+    for &(from, to) in &parts {
+        if from > 0 {
+            out.push(cut);
+        }
+        out.extend(&shown[from.max(1)..to.min(last)]);
+    }
+    if parts.last().is_some_and(|p| p.1 <= last) {
+        out.push(cut);
+    }
+    out
 }
 
 impl View {
@@ -190,12 +339,24 @@ impl View {
 
     /// Every pick in display order, with its line.
     pub fn picks(&self) -> impl Iterator<Item = (usize, Pick<'_>)> + '_ {
-        self.lines.iter().enumerate().filter_map(|(i, l)| match *l {
-            Line::Row(r) => Some((i, Pick::Entry(&self.rows[r]))),
-            Line::Extension(e) => Some((i, Pick::Extension(&self.extensions[e]))),
-            Line::Action(a) => Some((i, Pick::Action(&self.actions[a]))),
-            Line::Header(_) | Line::Status(_) => None,
-        })
+        self.lines.iter().enumerate().flat_map(move |(i, l)| self.parts(l).iter().filter_map(move |p| self.pick_of(p).map(|p| (i, p))))
+    }
+
+    /// What stands on `line`: the pinned picks side by side, or the line itself.
+    pub fn parts<'a>(&'a self, line: &'a Line) -> &'a [Line] {
+        match *line {
+            Line::Pins { from, len } => &self.pins[from..from + len],
+            _ => std::slice::from_ref(line),
+        }
+    }
+
+    fn pick_of(&self, part: &Line) -> Option<Pick<'_>> {
+        match *part {
+            Line::Row(r) => Some(Pick::Entry(&self.rows[r])),
+            Line::Extension(e) => Some(Pick::Extension(&self.extensions[e])),
+            Line::Action(a) => Some(Pick::Action(&self.actions[a])),
+            Line::Header(_) | Line::Status(_) | Line::Pins { .. } => None,
+        }
     }
 
     pub fn pick(&self, n: usize) -> Option<Pick<'_>> {
@@ -211,9 +372,82 @@ impl View {
         self.picks().nth(n).map(|(l, _)| l)
     }
 
-    /// The pick that line `line` shows; `None` for a header or a status line.
+    /// The pick that line `line` shows, the first of a line of pinned icons; `None` for a header or a status line.
     pub fn pick_at_line(&self, line: usize) -> Option<usize> {
         self.picks().position(|(l, _)| l == line)
+    }
+
+    /// The pick of the pinned icon with this key; `None` where none shows it.
+    pub fn pinned_pick(&self, key: &EntryKey) -> Option<usize> {
+        self.picks().take(self.pins.len()).position(|(_, p)| p.pin_key().as_ref() == Some(key))
+    }
+
+    /// What tells pinned pick `n` from the other pinned ones whose name is the same as far as it surely shows: a part
+    /// of its name, or of where it is, that none of them has, or its number. `None` when the name is enough.
+    pub fn pinned_detail(&self, n: usize) -> Option<&str> {
+        self.details.get(n)?.as_deref()
+    }
+
+    /// The details of the pinned picks in a window `width_dip` wide, found once for all the frames that show them.
+    fn tell_pins_apart(&self, width_dip: u32, named: impl Fn(Named) -> String) -> Vec<Option<String>> {
+        if width_dip < TELLS_FROM {
+            return (1..=self.pins.len()).map(|n| Some(format!("({n})"))).collect();
+        }
+        // What each is called where it shows, and where it is: an action, which is nowhere, has its name alone.
+        let whole = |l: &Line| match *l {
+            Line::Row(r) => {
+                let e = &self.rows[r].entry;
+                (e.shown_name(), format!("{}\\{}", detail_of(e), e.name.display))
+            }
+            Line::Action(a) => {
+                let name = if let Action::Named(n) = self.actions[a].action { named(n) } else { self.actions[a].action.display().into_owned() };
+                (name.clone(), name)
+            }
+            Line::Extension(e) => (self.extensions[e].extension.display.to_string(), self.extensions[e].extension.display.to_string()),
+            Line::Header(_) | Line::Status(_) | Line::Pins { .. } => Default::default(),
+        };
+        let all: &[(String, String)] = &self.pins.iter().map(whole).collect::<Vec<_>>();
+        let clash: Vec<bool> = (0..all.len()).map(|k| (0..all.len()).any(|o| o != k && alike(&all[o].0, &all[k].0))).collect();
+        let small: Vec<String> = all.iter().zip(&clash).map(|(a, clash)| if *clash { folded(&a.1) } else { String::new() }).collect();
+        let detail = |(k, l): (usize, &Line)| {
+            if !clash[k] {
+                return None;
+            }
+            if !matches!(l, Line::Row(_)) {
+                // Beside a file its name alone is enough, for the file has a folder; beside another of its kind it is not.
+                let same = |(o, other): (usize, &Line)| o != k && !matches!(other, Line::Row(_)) && alike(&all[o].0, &all[k].0);
+                return self.pins.iter().enumerate().any(same).then(|| format!("({})", k + 1));
+            }
+            // From all that have a detail, whatever they are called: beside it, nothing of the name need show.
+            let others: Vec<&str> = (0..all.len()).filter(|&o| o != k && clash[o]).map(|o| small[o].as_str()).collect();
+            Some(telling_part(k + 1, &all[k].1, &small[k], &others))
+        };
+        self.pins.iter().enumerate().map(detail).collect()
+    }
+
+    /// Puts the pinned picks on lines of `across` icons, above everything else.
+    fn lay_pins(&mut self, across: usize) {
+        self.lines.retain(|l| !matches!(l, Line::Pins { .. }));
+        let across = across.max(1);
+        let rows = (0..self.pins.len()).step_by(across).map(|from| Line::Pins { from, len: across.min(self.pins.len() - from) });
+        self.lines.splice(0..0, rows);
+    }
+
+    /// Where an arrow takes the selection from pick `s` (REQ-68): up and down go to the line above or below, round the
+    /// ends, to the pick in the same place or the line's last; left and right go along the line, round its ends.
+    fn beside(&self, s: usize, key: Key) -> usize {
+        let at: Vec<usize> = self.picks().map(|(l, _)| l).collect();
+        // The picks on the line of pick `n`: the first, and one past the last.
+        let line = |n: usize| (at.partition_point(|l| *l < at[n]), at.partition_point(|l| *l <= at[n]));
+        let (first, end) = line(s);
+        let across = |(from, to): (usize, usize)| (from + s - first).min(to - 1);
+        match key {
+            Key::Left => if s > first { s - 1 } else { end - 1 },
+            Key::Right => if s + 1 < end { s + 1 } else { first },
+            Key::Up => across(line(if first > 0 { first - 1 } else { at.len() - 1 })),
+            Key::Down => across(line(if end < at.len() { end } else { 0 })),
+            Key::Enter | Key::Escape | Key::Backspace => s,
+        }
     }
 
     /// Scrolls so the selected pick, and the header right above it, are inside `visible` lines.
@@ -379,6 +613,8 @@ pub enum Notice {
     /// 04-preferences' REQ-419: a command hotkey whose target is gone or disabled was pressed; nothing ran. `name` is
     /// the target's name as last known, or what its key says.
     CommandTarget { hotkey: Hotkey, name: String, why: TargetState },
+    /// The person pinned `name` and the pinned area does not show it: it shows `limit` at most (REQ-66).
+    PinnedPastLimit { name: String, limit: u16 },
 }
 
 /// What a command hotkey's target is now (04-preferences' REQ-419).
@@ -480,6 +716,13 @@ pub enum Event {
     Scrolled(i32),
     /// A choice from the item menu shown for this entry; it does nothing once the entry is gone.
     MenuChosen { key: EntryKey, item: MenuItem },
+    /// Pins the selected pick, or unpins it when it is pinned (REQ-62).
+    PinToggled,
+    /// Moves the selected pinned icon one place, to the front when `back` (REQ-63).
+    PinShifted { back: bool },
+    /// The person dragged the pinned pick of this key to the place of the one of the key `to` (REQ-63), on pins of this
+    /// stamp ([`Session::pins_stamp`]): once others are pinned it moves nothing.
+    PinDragged { key: EntryKey, to: EntryKey, stamp: u64 },
     WindowMenu,
     WindowMenuChosen(WindowItem),
     /// The window lost activation (REQ-03).
@@ -618,6 +861,9 @@ pub struct Session {
     swallow_release: bool,
     /// The last confirm step's number.
     steps: u64,
+    /// What is pinned and shows of it, hashed, after the last event, and how often that has changed.
+    pins_seen: u64,
+    pins_stamp: u64,
     /// Whether a summon may bring in the last copy: `false` for 01's session from [`Session::new`].
     attaches: bool,
     /// 附带内容, until the next hide (03's REQ-330).
@@ -716,6 +962,8 @@ impl Session {
             asking: None,
             swallow_release: false,
             steps: 0,
+            pins_seen: 0,
+            pins_stamp: 0,
             attaches: true,
             attached: None,
             offered: None,
@@ -744,6 +992,7 @@ impl Session {
         if self.visible {
             self.rebuild_view();
         }
+        self.stamp_pins();
     }
 
     pub fn named_display(&self, n: Named) -> &str {
@@ -763,6 +1012,20 @@ impl Session {
     }
     pub fn user(&self) -> &UserData {
         &self.user
+    }
+    /// A number that grows whenever other entries are pinned or in another order, those that do not show included, and
+    /// when others of them show, back to what was before too: what a drag was seen on.
+    pub fn pins_stamp(&self) -> u64 {
+        self.pins_stamp
+    }
+    fn stamp_pins(&mut self) {
+        let mut h = DefaultHasher::new();
+        self.user.pinned.hash(&mut h);
+        self.view.picks().take(self.view.pins.len()).for_each(|(_, p)| p.pin_key().hash(&mut h));
+        let seen = h.finish();
+        if std::mem::replace(&mut self.pins_seen, seen) != seen {
+            self.pins_stamp += 1;
+        }
     }
     pub fn view(&self) -> &View {
         &self.view
@@ -969,6 +1232,12 @@ impl Session {
 
     /// `now_ms` is a monotonic clock in milliseconds.
     pub fn handle(&mut self, now_ms: u64, event: Event) -> Vec<Effect> {
+        let out = self.act(now_ms, event);
+        self.stamp_pins();
+        out
+    }
+
+    fn act(&mut self, now_ms: u64, event: Event) -> Vec<Effect> {
         let mut out = Vec::new();
         // The copy given lives for the one event after it.
         let offered = match event {
@@ -1140,6 +1409,26 @@ impl Session {
                     self.menu_chosen(now_ms, key, item, &mut out);
                 }
             }
+            Event::PinToggled => {
+                if let Some(key) = self.view.selected.filter(|_| self.visible).and_then(|n| self.pin_key(n)) {
+                    let on = !self.user.pinned.contains(&key);
+                    self.pin_by_hand(key, on, &mut out);
+                }
+            }
+            Event::PinShifted { back } => {
+                if let Some(s) = self.view.selected.filter(|s| self.visible && *s < self.view.pins.len()) {
+                    let to = if back { s.checked_sub(1) } else { Some(s + 1) };
+                    if let Some(to) = to {
+                        self.move_pin(s, to, &mut out);
+                    }
+                }
+            }
+            Event::PinDragged { key, to, stamp } => {
+                let places = self.view.pinned_pick(&key).zip(self.view.pinned_pick(&to));
+                if let Some((from, to)) = places.filter(|_| self.visible && stamp == self.pins_stamp) {
+                    self.move_pin(from, to, &mut out);
+                }
+            }
             Event::WindowMenu => {
                 if self.visible {
                     out.push(Effect::ShowWindowMenu(WINDOW_ITEMS.to_vec()));
@@ -1180,7 +1469,7 @@ impl Session {
                 let p = dragged(top_left, monitor, &self.monitors);
                 self.user.remembered_position = Some(PointPx { x: p.x, y: p.y });
                 self.placement = Some(p);
-                self.view.reveal(self.visible_lines());
+                self.lay_pins_again();
                 out.push(Effect::Move(p));
                 out.push(Effect::SaveUserData);
             }
@@ -1289,7 +1578,7 @@ impl Session {
                             out.push(Effect::SaveUserData);
                         }
                         self.placement = Some(p);
-                        self.view.reveal(self.visible_lines());
+                        self.lay_pins_again();
                         out.push(Effect::Move(p));
                         if let Some(n) = self.asking.as_ref().map(|a| a.shown.action).filter(|_| !confirm::fits(&p)) {
                             self.close_step(&mut out);
@@ -1477,11 +1766,9 @@ impl Session {
     /// A key made at `made` on the message clock, `None` when its time is unknown.
     fn key_made(&mut self, now: u64, key: Key, made: Option<u32>, out: &mut Vec<Effect>) {
         match key {
-            Key::Down | Key::Up => {
-                let n = self.view.pick_count();
+            Key::Down | Key::Up | Key::Left | Key::Right => {
                 if let Some(s) = self.view.selected {
-                    // Single column: wrap at both ends (REQ-68).
-                    self.view.selected = Some(if key == Key::Down { (s + 1) % n } else { (s + n - 1) % n });
+                    self.view.selected = Some(self.view.beside(s, key));
                     self.view.reveal(self.visible_lines());
                     out.push(Effect::Redraw);
                 }
@@ -1652,7 +1939,7 @@ impl Session {
                     (Key::Enter, Choice::Cancel) => self.close_step(out),
                     (Key::Enter, Choice::Proceed) => self.proceed(now, out),
                     // Escape is handled above; Backspace closes the step before it gets here.
-                    (Key::Escape | Key::Backspace, _) => {}
+                    (Key::Escape | Key::Backspace | Key::Left | Key::Right, _) => {}
                 }
             }
             Event::Pressed { spot, double, double_click_ms, made } => {
@@ -1777,8 +2064,8 @@ impl Session {
             Some(Target::Entry(entry)) => entry,
             Some(Target::Named) => {
                 match item {
-                    MenuItem::Pin => self.command(Command::Pin(key), out),
-                    MenuItem::Unpin => self.command(Command::Unpin(key), out),
+                    MenuItem::Pin => self.pin_by_hand(key, true, out),
+                    MenuItem::Unpin => self.pin_by_hand(key, false, out),
                     MenuItem::RemoveFromRecents => self.command(Command::RemoveRecent(key), out),
                     _ => {}
                 }
@@ -1798,14 +2085,78 @@ impl Session {
         match item {
             MenuItem::OpenLocation => self.launch(now, entry, None, OpenHow::OpenLocation, out),
             MenuItem::RunAsAdmin => self.launch(now, entry, menu.query, OpenHow::RunAsAdmin, out),
-            MenuItem::Pin => self.command(Command::Pin(key), out),
-            MenuItem::Unpin => self.command(Command::Unpin(key), out),
+            MenuItem::Pin => self.pin_by_hand(key, true, out),
+            MenuItem::Unpin => self.pin_by_hand(key, false, out),
             MenuItem::RemoveFromRecents => self.command(Command::RemoveRecent(key), out),
             MenuItem::RemoveUserItem => self.command(Command::RemoveUserItem(key), out),
             MenuItem::AddAlias => out.push(Effect::AskAlias { key, name: entry.name.display.to_string() }),
             MenuItem::RemoveAlias(alias) => self.command(Command::RemoveAlias { key, alias }, out),
         }
         self.menu = None;
+    }
+
+    fn pin_key(&self, n: usize) -> Option<EntryKey> {
+        self.view.pick(n)?.pin_key()
+    }
+
+    /// The person pins or unpins `key` in the window: the selection stays on it where it still shows, and a pin that
+    /// the pinned area has no room for is told, since nothing else would say what became of it.
+    fn pin_by_hand(&mut self, key: EntryKey, on: bool, out: &mut Vec<Effect>) {
+        let was = self.view.selected;
+        self.command(if on { Command::Pin(key.clone()) } else { Command::Unpin(key.clone()) }, out);
+        self.select_key(&key, was);
+        if !on || !self.user.pinned.contains(&key) {
+            return;
+        }
+        let limit = self.settings.pinned_limit;
+        let (shown, _) = areas(&self.set, &self.user, &self.settings, &self.actions, &self.disabled, |k| self.extension(k).cloned());
+        if shown.len() >= limit as usize && !shown.iter().any(|z| z.key() == key) {
+            let name = self.extension(&key).map(|e| e.display.to_string()).or_else(|| self.target_label(&key).map(|(name, _)| name));
+            out.push(Effect::Notify(Notice::PinnedPastLimit { name: name.unwrap_or_else(|| key_name(&key)), limit }));
+        }
+    }
+
+    /// Moves pinned pick `from` to the place of pinned pick `to`; both count what shows, and what is pinned and does
+    /// not show keeps its place among the rest.
+    fn move_pin(&mut self, from: usize, to: usize, out: &mut Vec<Effect>) {
+        let shown = self.view.pins.len();
+        if from == to || from >= shown || to >= shown {
+            return;
+        }
+        let (Some(key), Some(there)) = (self.pin_key(from), self.pin_key(to)) else { return };
+        if let Some(to) = self.user.pinned.iter().position(|k| *k == there) {
+            self.command(Command::MovePinned { key: key.clone(), to }, out);
+            self.select_key(&key, Some(from));
+        }
+    }
+
+    /// Selects the pick of `key`; when none shows it, what stands now where pick `was` stood.
+    fn select_key(&mut self, key: &EntryKey, was: Option<usize>) {
+        let n = self.view.pick_count();
+        let found = self.view.picks().position(|(_, p)| p.pin_key().as_ref() == Some(key));
+        if let Some(s) = found.or(was.filter(|_| n > 0).map(|w| w.min(n - 1))) {
+            self.view.selected = Some(s);
+            self.view.reveal(self.visible_lines());
+        }
+    }
+
+    /// How many pinned icons stand on a line of the window.
+    fn pins_across(&self) -> usize {
+        pins_across(self.width_dip())
+    }
+
+    fn width_dip(&self) -> u32 {
+        self.placement.map_or(WIDTH_DIP, |p| (p.width.max(0) as u32).saturating_mul(96) / p.dpi.0.max(1))
+    }
+
+    /// The window moved to where it may be narrower or lower: the pinned icons take the lines it has now, and the
+    /// selected pick is in sight.
+    fn lay_pins_again(&mut self) {
+        self.view.details = self.view.tell_pins_apart(self.width_dip(), |n| self.named_display(n).to_string());
+        self.view.lay_pins(self.pins_across());
+        let visible = self.visible_lines();
+        self.view.top = self.view.top.min(self.view.lines.len().saturating_sub(visible));
+        self.view.reveal(visible);
     }
 
     /// The in-process commands; a settings module calls the same ones. A command about an entry that is not
@@ -1991,10 +2342,9 @@ impl Session {
             None => {
                 let (pinned, recent) = areas(&self.set, &self.user, &self.settings, &self.actions, &self.disabled, |k| self.extension(k).cloned());
                 for (section, list) in [(Section::Pinned, pinned), (Section::Recent, recent)] {
-                    if list.is_empty() {
-                        continue;
+                    if section == Section::Recent && !list.is_empty() {
+                        view.lines.push(Line::Header(section));
                     }
-                    view.lines.push(Line::Header(section));
                     for z in list {
                         match z {
                             Zoned::Extension(e) => view.push_extension(e, section, Vec::new(), None),
@@ -2008,7 +2358,12 @@ impl Session {
                             }
                         }
                     }
+                    if section == Section::Pinned {
+                        view.pins = std::mem::take(&mut view.lines);
+                        view.details = view.tell_pins_apart(self.width_dip(), |n| self.named_display(n).to_string());
+                    }
                 }
+                view.lay_pins(self.pins_across());
                 // 03's REQ-303: the rows on the window in front, with no header.
                 if let Offer::Idle(list) = offer(&cx, &self.actions) {
                     for c in list {
@@ -2040,6 +2395,16 @@ pub enum Zoned {
     Extension(Extension),
     Entry(Arc<Entry>),
     Named(Named),
+}
+
+impl Zoned {
+    fn key(&self) -> EntryKey {
+        match self {
+            Zoned::Extension(e) => e.key.clone(),
+            Zoned::Entry(e) => e.key.clone(),
+            Zoned::Named(n) => EntryKey::for_named(*n),
+        }
+    }
 }
 
 /// The pinned area in its order and the recent area most recent first, each cut to its limit; recent leaves
@@ -2201,6 +2566,7 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::DragEnded { .. } => {
             ToConfirm::Cancels { swallowed: false }
         }
+        Event::PinToggled | Event::PinShifted { .. } | Event::PinDragged { .. } => ToConfirm::Acts,
         Event::RowClicked(_) | Event::RowMenu(_) | Event::MenuChosen { .. } | Event::WindowMenu | Event::WindowMenuChosen(_) => {
             ToConfirm::Cancels { swallowed: true }
         }
@@ -2220,4 +2586,77 @@ fn actions_off() -> ActionSettings {
     let named = NAMED.iter().map(|r| Builtin::from(r.action));
     let content = CONTENT.iter().map(|r| Builtin::from(r.kind));
     ActionSettings { bring_in: BringIn::Off, engines: Vec::new(), disabled: named.chain(content).collect(), ..ActionSettings::default() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The part for each of `set` among them all.
+    fn parts(set: &[String]) -> Vec<String> {
+        let small: Vec<String> = set.iter().map(|p| folded(p)).collect();
+        let others = |k: usize| small.iter().enumerate().filter(|(l, _)| *l != k).map(|(_, p)| p.as_str()).collect::<Vec<_>>();
+        set.iter().enumerate().map(|(k, p)| telling_part(k + 1, p, &small[k], &others(k))).collect()
+    }
+
+    /// Fifty pins of one name in long and deep folders are told apart, and two in a thousand folders without a search
+    /// that takes most of a minute.
+    #[test]
+    fn a_telling_part_takes_no_time() {
+        let deep = |n: usize| format!("D:{}\\n.txt", "\\a".repeat(n));
+        let long = |n: usize| format!("D:\\{}\\{}\\{}\\n.txt", "x".repeat(200 - n), "y".repeat(n), "x".repeat(200));
+        let huge = [1000, 1001].map(deep).to_vec();
+        for set in [huge, (100..150).map(deep).collect(), (100..150).map(long).collect()] {
+            let start = std::time::Instant::now();
+            let told: HashSet<String> = parts(&set).into_iter().collect();
+            assert_eq!(told.len(), set.len());
+            // The time of the others is the machine's more than the search's.
+            assert!(set.len() > 2 || start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        }
+    }
+
+    /// Paths made of a few characters in long repeats, so that they are in one another in every way: no two of them are
+    /// shown the same, whatever sets them apart.
+    #[test]
+    fn a_telling_part_is_never_the_same_for_two() {
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut roll = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let same = "字".repeat(30);
+        let s = "字".repeat(16);
+        let mut sets = vec![
+            vec![format!("D:\\{same}甲"), format!("D:\\{same}乙"), format!("D:\\{same}甲丙\\字{same}甲")],
+            // A small letter of two characters.
+            ["İ", "i", "I\u{307}x"].map(|f| format!("D:\\abcdefghijkl\\{f}\\n.txt")).to_vec(),
+            // The same in small letters: the Kelvin sign.
+            ["k", "\u{212A}"].map(|f| format!("D:\\abcdefghijklmnop{f}\\n.txt")).to_vec(),
+            // The names have a `…` of their own.
+            [format!("a…x…b{s}c\\a{s}b…x…c"), format!("a…b{s}x"), format!("x{s}b…c"), format!("a…b{s}c"), format!("a{s}b…c")].map(|p| format!("D:\\{p}\\n.txt")).to_vec(),
+        ];
+        for _ in 0..3000 {
+            let mut set: Vec<String> = Vec::new();
+            while set.len() < 4 {
+                let mut path = String::from("D:");
+                for _ in 0..1 + roll(3) {
+                    path.push('\\');
+                    for _ in 0..1 + roll(3) {
+                        path.extend(std::iter::repeat_n(['a', 'b', '字', '…'][roll(4) as usize], [1, 2, 13, 14][roll(4) as usize]));
+                    }
+                }
+                if !set.contains(&path) {
+                    set.push(path);
+                }
+            }
+            sets.push(set);
+        }
+        for set in sets {
+            let told = parts(&set);
+            assert_eq!(told.iter().collect::<HashSet<_>>().len(), set.len(), "{told:?} for {set:?}");
+            assert!(told.iter().all(|t| t.chars().count() <= TELLING + 6), "{told:?} for {set:?}");
+        }
+    }
 }

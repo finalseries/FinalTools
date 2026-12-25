@@ -55,6 +55,8 @@ use crate::theme::{Palette, Rgb};
 use crate::tool::{after_hide, check, Lost, Started};
 use crate::util::{guarded, log};
 
+pub(crate) use grow::wanted as animates;
+
 pub use appearance::{AppearanceDone, AppearanceEdit, AppearanceHooks, AppearanceNow};
 pub use commands::{CommandsDone, CommandsEdit, CommandsHooks, CommandsNow, UserItemsNow};
 pub use fields::{Change, Done};
@@ -1327,6 +1329,7 @@ pub fn open(entry: Entry, page: Option<PageId>, look: Look, hooks: Hooks, opened
             put(hwnd, way.map_or(to, |w| w.from));
         }
         if let Some(h) = CENTRE.with(|c| c.borrow().clone()) {
+            h.set_still(!grow::wanted());
             h.comes_up();
         }
     }

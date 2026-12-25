@@ -523,6 +523,17 @@ fn the_four_tools_show_pin_and_recent() {
     }
 }
 
+/// A pinned folder with the name of a pinned action says where it is.
+#[test]
+fn a_pin_with_the_name_of_an_action_is_told_apart() {
+    let path = format!(r"D:\tools\{}", Named::ShutDown.row().display);
+    let mut h = H::new(pinned(&[Named::ShutDown, Named::Lock]), &[]);
+    h.ev(Event::Command(Command::AddUserItem { path: path.clone(), is_dir: true }));
+    h.ev(Event::Command(Command::Pin(EntryKey::for_user_item(&path))));
+    let v = h.s.view();
+    assert_eq!([0, 1, 2].map(|n| v.pinned_detail(n)), [None, None, Some(r"…\tools\…")]);
+}
+
 /// 01's tests keep their premise: a session from `new` shows no named action, typed or pinned.
 #[test]
 fn a_session_from_new_still_shows_no_named_action() {
@@ -832,7 +843,7 @@ fn a_third_fast_click_finds_no_step() {
 /// Opens the step on the pinned 关机 with Enter, made at `h.msg`, and leaves it unreported on the screen.
 fn open_unshown(h: &mut H) -> u64 {
     h.paint = false;
-    h.key(Key::Down);
+    h.key(Key::Right);
     h.key(Key::Enter);
     assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Cancel));
     h.s.confirm_unshown().expect("not shown yet")
@@ -1039,7 +1050,7 @@ fn escape_always_cancels() {
 fn a_keyboard_choice_takes_a_held_buttons_release() {
     let user = pinned(&[Named::Restart, Named::ShutDown, Named::Lock]);
     let mut h = H::from(Session::with_actions(Settings::default(), user, monitors(), ActionSettings::default()), &[]);
-    h.key(Key::Down);
+    h.key(Key::Right);
     assert!(h.key(Key::Enter).contains(&Effect::Redraw));
     assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Cancel));
     h.at(100, Event::KeyMade { key: Key::Down, composing: false, held: false, made: 0 });
@@ -1098,7 +1109,7 @@ fn a_released_button_leaves_nothing_behind() {
 
 /// A monitor whose work area holds the input row and `lines` result lines, at 96 DPI.
 fn short_monitor(lines: u32) -> Vec<MonitorInfo> {
-    let height = 56 + 44 * lines as i32 + 10;
+    let height = 56 + 40 * lines as i32 + 10;
     let b = RectPx { left: 0, top: 0, right: 1920, bottom: height };
     vec![MonitorInfo { primary: true, bounds: b, work: b, dpi: Dpi(96) }]
 }
@@ -1110,7 +1121,7 @@ fn a_window_without_room_for_the_step_neither_asks_nor_runs() {
     for (lines, fits) in [(1, false), (2, false), (3, true), (8, true)] {
         let s = Session::with_actions(Settings::default(), pinned(&[Named::ShutDown]), short_monitor(lines), ActionSettings::default());
         let mut h = H::from(s, &[]);
-        assert_eq!(h.s.placement().map(|p| p.max_lines), Some(lines.min(8)), "{lines}");
+        assert_eq!(h.s.placement().map(|p| p.max_lines), Some(lines.min(9)), "{lines}");
         let fx = h.key(Key::Enter);
         if fits {
             assert_eq!(fx, [Effect::Redraw], "{lines}");

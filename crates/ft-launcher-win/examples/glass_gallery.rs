@@ -2,8 +2,11 @@
 //! contents, no hotkey, no tray, no data folder, no clipboard. A picture taken of the rectangle printed shows nothing
 //! else of the desktop.
 //!
-//! `cargo run -p ft-launcher-win --example glass_gallery -- <input|panel|form|menu|page|history|centre|manage|store|shown>
+//! `cargo run -p ft-launcher-win --example glass_gallery -- <input|gauges|panel|form|menu|page|history|centre|manage|store|shown>
 //! <light|dark> [solid|contrast] [<seconds>]`. It takes no focus and ends by itself after the seconds given (20 at first).
+//! `gauges` is the empty input row with what plug-ins show at its end; `pictures=<folder>` gives their icons (`<n>.png`, from 0),
+//! `glow` lets the last three say, each louder than the one before, that something is over soon; `glow=<look>` in another look
+//! than stripes: `crumble`, `dust`, `count` or `fuse`.
 //! `store` is the program's own pages of the plug-ins over a made-up store, to be clicked, 已安装 first; `small` gives them
 //! the smallest window, `pictures=<folder>` their pictures (`<id>.png`, `<id>-1.png`) and texts (`<id>.json`), and `shop`, `open=<plug-in>`,
 //! `choose=<plug-in>`, `press=<row>`, `shot=<n>`, `search=<text>`, `done=<plug-in>`, `failed=<plug-in>` or
@@ -14,6 +17,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use ft_plugin_core::protocol::{Glow, GlowLook, Level, Ring};
 use ft_plugin_core::ui::{Action, Kind, ListRow, Node, RowButton, TextStyle, Tile, TileState, Tree};
 use ft_prefs_core::palette::{Look, Palette, Shade, System, SystemColours};
 use ft_prefs_core::prefs::{Accent, Preset, ThemeMode};
@@ -21,6 +25,7 @@ use ft_ui::gpui::{
     self, div, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, size, App, Bounds,
     Context, Render, Window, WindowBounds, WindowKind, WindowOptions,
 };
+use ft_ui::gauge::Gauge;
 use ft_ui::listing::Extent;
 use ft_ui::picture::Picture;
 use ft_ui::plugin_panel::{Notice, PanelScene};
@@ -208,6 +213,7 @@ impl input::InputHost for Input {
                     second: second.map(input::Marked::plain),
                     flag: flag.map(Into::into),
                     icon: colour.and_then(icon),
+                    pinned: false,
                 }
             };
         let lines = vec![
@@ -239,12 +245,14 @@ impl input::InputHost for Input {
                 name: marked("打开记录文件夹", &[2]),
                 second: Some(input::Marked::plain("最近使用")),
                 glyph: '\u{E8B7}',
+                pinned: true,
             },
             input::Line::Action {
                 selected: false,
                 name: input::Marked::plain("锁屏"),
                 second: None,
                 glyph: '\u{E72E}',
+                pinned: false,
             },
         ];
         // The lines the bar is for: the seven shown of a longer list.
@@ -260,6 +268,41 @@ impl input::InputHost for Input {
             hint: Some(("Ctrl+Enter", "问 Gemini".into())),
             ..Default::default()
         }
+    }
+
+    fn event(&self, _: input::InputEvent) {}
+
+    fn clipboard_offers_files(&self) -> bool {
+        false
+    }
+
+    fn logo(&self, side_px: u32) -> Option<Picture> {
+        let (pixels, side) = ft_launcher_win::logo::for_side(side_px);
+        Picture::from_premultiplied_bgra(side, side, pixels)
+    }
+}
+
+/// The empty input row with gauges at its end: these icons, or plain ones.
+struct Gauges(Vec<Option<Picture>>, Option<GlowLook>);
+
+impl input::InputHost for Gauges {
+    fn scene(&self, _: i32, _: i32, _: f32) -> input::Scene {
+        let rings: [&[(u8, Level)]; 5] = [
+            &[(76, Level::Info)],
+            &[(26, Level::Info)],
+            &[(75, Level::Info), (12, Level::Error)],
+            &[(38, Level::Warning)],
+            &[(14, Level::Error)],
+        ];
+        let gauges = rings.iter().zip(&self.0).enumerate().map(|(k, (rings, icon))| Gauge {
+            plugin: "made-up".into(),
+            icon: icon.clone(),
+            rings: rings.iter().map(|&(value, level)| Ring { value, level }).collect(),
+            text: "本周剩 76%".into(),
+            badge: ["Y", "N"].get(k).filter(|_| self.1.is_some()).map_or(String::new(), |b| (*b).into()),
+            glow: self.1.filter(|_| k >= 2).map(|look| Glow { step: k as u8 - 1, left: [65, 41, 19][k - 2], of: 72, look }),
+        });
+        input::Scene { gauges: gauges.collect(), ..Default::default() }
     }
 
     fn event(&self, _: input::InputEvent) {}
@@ -920,6 +963,7 @@ mod store {
             panel: true,
             background: made.id == "roon",
             stays: made.id == "roon",
+            in_row: None,
             running: made.id == "roon",
             memory: (made.id == "roon").then_some(9 << 20),
             hand_made: false,
@@ -1349,6 +1393,21 @@ fn main() {
                     }
                 })
                 .detach();
+            }
+            "gauges" => {
+                let folder = args.iter().find_map(|a| a.strip_prefix("pictures="));
+                let sent = |n: usize| Picture::from_sent(&std::fs::read(std::path::Path::new(folder?).join(format!("{n}.png"))).ok()?);
+                let plain = [0xD97757, 0x8E8EF0, 0x9AA0AA, 0x4285F4, 0x35B37E];
+                let icons = plain.iter().enumerate().map(|(n, colour)| sent(n).or_else(|| icon(*colour))).collect();
+                let glow = args.iter().find_map(|a| match a.as_str() {
+                    "glow" => Some(GlowLook::Stripes),
+                    a => serde_json::from_value(a.strip_prefix("glow=")?.into()).ok(),
+                });
+                input::open(cx, Rc::new(Gauges(icons, glow)), move |h| {
+                    let h = h.expect("the window");
+                    h.set_rounded(true);
+                    show(h.hwnd(), 640.0, input::INPUT_HEIGHT + input::LINE_HEIGHT, &palette);
+                })
             }
             "panel" => input::open(
                 cx,

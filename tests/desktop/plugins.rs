@@ -49,6 +49,7 @@ fn shell_manifest() -> Manifest {
         panel: true,
         background: false,
         large: false,
+        gauges: false,
         icon: None,
         app: None,
     }

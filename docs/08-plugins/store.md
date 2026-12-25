@@ -276,7 +276,9 @@ pages (`PageId::PluginStore`, `PageId::PluginPage`); 已安装 is a page of 管�
 rows: 全部 or 还没装的, how many there are and how long ago the list was fetched (or that a refresh failed), and a button that
 fetches it again. A row (`Item::Shelf`) has the icon, the name, one line (`Page::summary`, else the description), one button and a
 mark that it leads on. No version, no keywords: those are on the page. The button is 安装, 更新, 重新安装, or 打开, which brings the
-plug-in up in the input window; a plug-in that is turned off, or has no panel, has 管理 there. The line under the name says 需要更新
+plug-in up in the input window; a plug-in that is turned off, or has no panel, has 管理 there. 安装 and 重新安装 are an arrow
+down to a line in a circle and 更新 is two arrows round one (`Sign`), here and on the plug-in's page; the word comes up over it once a
+pointer rests on it. 打开 and 管理 are words. The line under the name says 需要更新
 FinalTools or 插件尚未更新 where that is why there is none. With no row to show, the page says why (fetching, not reached, the
 store off, nothing found) and offers 重试 or 清空搜索 where that helps. The source is said once, under the rows.
 
@@ -294,7 +296,8 @@ and the row; or to 已安装, whichever it was opened from.
 installs nothing. So every install and update there is two presses, never three, and nothing is fetched before the second. The
 version confirmed is the one shown; a list that lists another closes the question.
 
-What a step does stands on its plug-in's row and on its page: 下载中… in the button's place, then why it failed, or that it is
+What a step does stands on its plug-in's row and on its page: a ring that goes round in the button's place (下载中…, which stands
+still where the person turned 动画效果 off in Windows), then why it failed, or that it is
 installed and the keyword that opens it. It goes when another plug-in is asked about or another step begins; only a failure is
 still said when the page is next opened. While that row is not among those shown it stands over the rows, and never in both places.
 What is wrong whatever the plug-in (`PluginsNow::alerts`: `plugins.json` not read or not written, `disabled.txt` not read) stands at
@@ -308,7 +311,7 @@ those an update waits for under 有更新, the others under 已安装, each with
 已停用 / 无法加载 / 需要更新插件), and the way to the store. Beside 有更新 stands 全部更新 (section 5) while there is one it would bring in and nothing is searched for; no question comes first, since these are the updates that come unasked while 自动更新插件 is on. How many updates wait stands beside 已安装 among the pages. One is always
 chosen: the one the person came for, else the first. A search that finds none offers to look in the store, and with no plug-in at all
 the page leads there. For the one chosen: its name, version and 在商店查看, 启用, the switch 在后台运行 for one made
-to run all the time, its memory and 结束 while it runs (`native.md`, section 5), the keywords field
+to run all the time and 在输入栏显示 for one that shows something there, its memory and 结束 while it runs (`native.md`, section 5), the keywords field
 with 保存关键字 (Enter saves too; a refusal shows under the
 field, Esc puts the saved text back) and 恢复默认关键字, then 移除…, which asks inline (确定移除…,
 移除 and 取消, the keyboard on 取消). Under it, where it does not scroll away: 打开, and 更新 beside whether the new version runs all the

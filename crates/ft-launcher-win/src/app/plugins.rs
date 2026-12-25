@@ -62,7 +62,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -97,11 +97,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::mpsc;
 
 use ft_plugin_core::manifest::{App, Plugin};
-use ft_plugin_core::protocol::{AppState, FileId, FileOutcome, Header, HttpOutcome, Level, Method, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
+use ft_plugin_core::protocol::{AppState, FileId, FileOutcome, Header, HttpOutcome, Level, Method, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome, MAX_GAUGES};
 use ft_plugin_core::ui::{self as pui, Kind, Node, TextStyle, Tree};
 use ft_plugin_core::url::Url;
 use ft_plugin_core::wire::{HEADER, MAX_JSON, MAX_PAYLOAD};
 use ft_plugin_host::{Action, Dropped, Limits};
+use ft_ui::gauge::Gauge;
 use ft_ui::input_window::{Line as SceneLine, Marked};
 use ft_ui::picture::Picture;
 use ft_ui::plugin_panel::{self, Notice, PanelEvent, PanelScene};
@@ -138,6 +139,10 @@ pub trait Running: Send {
     fn written(&mut self, request: RequestId, outcome: Result<PathBuf, WriteOutcome>) -> Result<Vec<Action>, Fault>;
     fn http(&mut self, request: RequestId, outcome: HttpOutcome, body: Vec<u8>) -> Result<Vec<Action>, Fault>;
     fn saved(&mut self, request: RequestId, outcome: SaveOutcome) -> Result<Vec<Action>, Fault>;
+    /// The input window came up with its gauges.
+    fn shown(&mut self) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
     fn theme(&mut self, _dark: bool) -> Result<Vec<Action>, Fault> {
         Ok(Vec::new())
     }
@@ -205,6 +210,8 @@ pub trait Runtime: Send {
 
 /// The longest the list of the plug-ins switched off may be: as long as a `plugin.json` may be (design.md, section 2).
 const MAX_MANIFEST: u64 = 64 << 10;
+/// The widest or tallest icon a gauge may have, in pixels.
+const MAX_GAUGE_SIDE: u32 = 256;
 /// The longest icon read for a row.
 const MAX_ICON: u64 = 1 << 20;
 /// The list of the plug-ins the person switched off, in the data folder's `plugins/` folder: one id a line.
@@ -282,6 +289,7 @@ impl Installed {
                     }
                     // What the person said of it, from here on: it is kept running, or it is one like any other.
                     p.background &= record.as_ref().is_some_and(|r| r.in_background(&f.id, f.mark.as_deref()));
+                    p.gauges &= record.as_ref().is_some_and(|r| r.in_input_row(&f.id, f.mark.as_deref()));
                     found.push((p, f));
                 }
             }
@@ -863,6 +871,7 @@ fn gives_way(call: &Call, waiting: &VecDeque<Call>) -> bool {
     }
     match (call, slider(call)) {
         (Call::Input(_), _) => matches!(waiting.front(), Some(Call::Input(_))),
+        (Call::Shown, _) => waiting.iter().any(|c| matches!(c, Call::Shown)),
         (_, Some(id)) => waiting.iter().map_while(slider).any(|newer| newer == id),
         _ => false,
     }
@@ -883,7 +892,7 @@ pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
         pui::Event::TileClicked { id, tile } => tree.has_tile(id, tile),
         pui::Event::SpotClicked { id, spot } => tree.has_spot(id, spot),
         pui::Event::RowClicked { list, row } => list_row(tree, list, row).is_some(),
-        pui::Event::RowButton { list, row, button } => list_row(tree, list, row).is_some_and(|r| r.buttons.iter().any(|b| &b.id == button)),
+        pui::Event::RowButton { list, row, button } => tree.dial_has(list, row, button) || list_row(tree, list, row).is_some_and(|r| r.buttons.iter().any(|b| &b.id == button)),
         // Drops are numbered by the host and checked when they come in ([`Plugins::panel_event`]).
         pui::Event::Dropped { id, .. } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::DropZone { .. })),
         pui::Event::Entered { .. } => true,
@@ -1089,6 +1098,8 @@ enum Call {
     Saved { request: RequestId, outcome: SaveOutcome },
     Tool { request: RequestId, outcome: ToolOutcome, result: Vec<u8>, held: Option<Held> },
     Theme(bool),
+    /// The input window came up with its gauges.
+    Shown,
     /// How one of the person's services stands may have changed.
     Services,
     /// Panel `gen` opens in the process that runs, or the plug-in, which has windows of its own, was chosen again.
@@ -1219,9 +1230,16 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
             }
             Action::Connect => Some(Step::Connect),
             Action::Notify { text, level } => Some(Step::Notify { text, level }),
+            // Taken out before.
+            Action::Gauges(_) => None,
             Action::Close => Some(Step::Close),
         })
         .collect()
+}
+
+/// The icon of a gauge, when it is a picture a plug-in may send and no larger than one has use for.
+fn gauge_icon(bytes: &[u8]) -> Option<Picture> {
+    Picture::sent_size(bytes).filter(|(w, h)| (*w).max(*h) <= MAX_GAUGE_SIDE).and_then(|_| Picture::from_sent(bytes))
 }
 
 /// What comes back to the window's thread.
@@ -1258,6 +1276,8 @@ struct Status {
     stays: AtomicBool,
     /// It has windows of its own open, as far as the program can tell: it was opened, and has not said since that it is done.
     windows: AtomicBool,
+    /// What it shows in the input row from now on, until the window took it: however often it sends, only the newest waits.
+    gauges: Mutex<Option<Vec<Gauge>>>,
     /// How many calls it was sent.
     sent: AtomicU64,
     /// How many of them it was done with when it last had nothing to do, and one; 0 while it is at work.
@@ -1536,6 +1556,7 @@ impl PluginLoop {
                 running.tool_done(request, outcome, result)
             }
             Call::Theme(dark) => running.theme(dark),
+            Call::Shown => running.shown(),
             Call::Services => app.map_or(Ok(Vec::new()), |app| running.app(app)),
             Call::Open { gen, books } => {
                 (self.gen, self.books, self.latest) = (gen, books, Latest::default());
@@ -1613,7 +1634,7 @@ impl PluginLoop {
     /// once the plug-in is done with them.
     fn came(&mut self, calls: usize, result: Result<Vec<Action>, Fault>) -> Turn {
         self.owed += calls;
-        let actions = match result {
+        let mut actions = match result {
             Ok(actions) => actions,
             Err(fault) => {
                 if self.closing {
@@ -1626,6 +1647,14 @@ impl PluginLoop {
             }
         };
         let Some(running) = self.running.as_deref() else { return self.finish() };
+        // They are the plug-in's, whatever panel is open. Of several the last, before any icon is decoded.
+        let newest = actions.extract_if(.., |a| matches!(a, Action::Gauges(_))).last();
+        if let Some(Action::Gauges(gauges)) = newest.filter(|_| self.status.run != 0 && !self.closing) {
+            let gauges = gauges.into_iter().map(|(g, icon)| Gauge { plugin: self.id.to_string(), icon: gauge_icon(&icon), rings: g.rings, text: g.text, badge: g.badge, glow: g.glow }).collect();
+            if self.status.gauges.lock().unwrap_or_else(PoisonError::into_inner).replace(gauges).is_none() {
+                (self.wake)();
+            }
+        }
         let s = steps(running, actions, &mut self.latest, &self.books, &self.id, self.app.as_ref().map(|(app, _)| app), &keeping(&self.keeper, &self.stop, &self.newest, self.gen));
         if self.closing {
             // The panel is gone: the window has no use for what still comes, and nothing would hold it back.
@@ -1741,7 +1770,7 @@ fn keeping<'a>(keeper: &'a Option<Keeper>, stop: &'a Stop, newest: &'a AtomicU64
 
 /// Whether a plug-in without a panel is to hear this too.
 fn no_panels(call: &Call) -> bool {
-    matches!(call, Call::Theme(_) | Call::Services | Call::Tool { .. } | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
+    matches!(call, Call::Theme(_) | Call::Shown | Call::Services | Call::Tool { .. } | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
 }
 
 /// Whether an event still fits the latest tree the session gave (none before its first). Enter in the box is of no tree.
@@ -2376,7 +2405,7 @@ impl Plugins {
                 let shift = ROW_PREFIX.chars().count() as u32;
                 second.marks = m.marks.iter().map(|k| k + shift).collect();
             }
-            out.push(SceneLine::Row { selected: selected == Some(j), name, second: Some(second), flag: None, icon });
+            out.push(SceneLine::Row { selected: selected == Some(j), name, second: Some(second), flag: None, icon, pinned: false });
         }
         out
     }
@@ -2772,6 +2801,7 @@ impl Plugins {
             let o = self.take(back);
             outcome = outcome.and(o);
         }
+        any |= self.background.take_gauges();
         if outcome.closed {
             self.tend();
         }
@@ -3131,9 +3161,10 @@ fn still_there((_, stop): &(String, Stop)) -> bool {
 }
 
 /// Whether `now` is the plug-in `was` read again, not another version of it: the same manifest, whatever its keywords
-/// and whether it is kept running (the person's choice on the 已安装 page changes them, not the plug-in).
+/// and whether it is kept running or shows in the input row (the person's choice on the 已安装 page changes them, not the
+/// plug-in).
 fn same_installation(was: &Plugin, now: &Plugin) -> bool {
-    Plugin { keywords: now.keywords.clone(), background: now.background, ..was.clone() } == *now
+    Plugin { keywords: now.keywords.clone(), background: now.background, gauges: now.gauges, ..was.clone() } == *now
 }
 
 /// Whether the tree shows `picture` anywhere.
@@ -3143,13 +3174,14 @@ fn names(tree: &Tree, picture: pui::Picture) -> bool {
     found
 }
 
-/// Every picture the tree names: `picture` and `icon` components, galleries' tiles and list rows' icons.
+/// Every picture the tree names: `picture` and `icon` components, galleries' tiles, and dials' and list rows' icons.
 fn collect_pictures(node: &Node, f: &mut dyn FnMut(pui::Picture)) {
     match &node.kind {
         Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| collect_pictures(c, f)),
         Kind::Picture { picture, .. } | Kind::Icon { picture } => f(*picture),
         Kind::List { rows } => rows.iter().filter_map(|r| r.icon).for_each(&mut *f),
         Kind::Gallery { tiles, .. } => tiles.iter().filter_map(|t| t.picture).for_each(&mut *f),
+        Kind::Dials { dials } => dials.iter().filter_map(|d| d.icon).for_each(&mut *f),
         _ => {}
     }
 }
@@ -3195,6 +3227,7 @@ mod panel_tests {
             panel: true,
             background: false,
             large: false,
+            gauges: false,
             icon: None,
             app: None,
         }
@@ -4623,6 +4656,25 @@ mod panel_tests {
         drop(held);
         act(PluginsAct::Background("spin".into(), true));
         assert!(stays() && listed() && current().unwrap().line().is_empty());
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// 在输入栏显示 is offered for a plug-in made to show there, on until it is switched off; it goes on running.
+    #[test]
+    fn whether_a_plugin_shows_in_the_input_row_is_written_down() {
+        let data = temp_dir("store-input-row");
+        install_kind(&data, "spin", &silent_program(), r#","background":true,"gauges":true"#);
+        install_kind(&data, "unit", &silent_program(), "");
+        store_over(&data);
+        rescan();
+        let in_row = || current().unwrap().installed.iter().map(|p| p.in_row).collect::<Vec<_>>();
+        let listed = || app_scan(&data)().plugins().iter().map(|p| (p.background, p.gauges)).collect::<Vec<_>>();
+        assert_eq!((in_row(), listed()), (vec![Some(true), None], vec![(true, true), (false, false)]));
+        act(PluginsAct::InRow("spin".into(), false));
+        assert_eq!((in_row(), listed()), (vec![Some(false), None], vec![(true, false), (false, false)]));
+        act(PluginsAct::InRow("spin".into(), true));
+        assert_eq!((in_row(), listed()[0]), (vec![Some(true), None], (true, true)));
         LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -7584,6 +7636,22 @@ fn set_background(id: &str, on: bool) {
     installed_changed();
 }
 
+/// 在输入栏显示 of an installed plug-in switched: its gauges go, or come back, with the list read after this.
+fn set_gauges(id: &str, on: bool) {
+    let was = with_live(|l| l.record.clone());
+    let set = with_live(|l| l.record_known && install::set_gauges(&StdFs, &l.plugins_dir, &mut l.record, id, on).map_err(|e| log(&format!("plugins: 在输入栏显示 of {id} not set: {e:?}"))).is_ok());
+    if set != Some(true) || !save_record() {
+        with_live(|l| {
+            l.record = was.unwrap_or_default();
+            l.say(text::NOT_SAVED);
+        });
+        return;
+    }
+    log(&format!("plugins: {id} {} the input row", if on { "shows in" } else { "no longer shows in" }));
+    with_live(|l| l.outcome = None);
+    installed_changed();
+}
+
 /// What the threads brought back, applied; [`WM_PLUGINS`]'s body, and part of every mailbox drain.
 pub(super) fn drain() {
     let arrived: Vec<Arrived> = with_live(|l| std::mem::take(&mut *l.mailbox.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default();
@@ -8200,6 +8268,7 @@ fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
                     panel: p.panel,
                     background: p.background,
                     stays: l.record.in_background(&f.id, f.mark.as_deref()),
+                    in_row: p.gauges.then(|| l.record.in_input_row(&f.id, f.mark.as_deref())),
                     // Asked of the window when a page is shown ([`current`]).
                     running: false,
                     memory: None,
@@ -8305,6 +8374,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         PluginsAct::Remove(id) => remove(&id),
         PluginsAct::Enable(id, on) => set_enabled(&StdFs, &id, on),
         PluginsAct::Background(id, on) => set_background(&id, on),
+        PluginsAct::InRow(id, on) => set_gauges(&id, on),
         PluginsAct::End(id) => {
             #[cfg(not(test))]
             super::gui::end_plugin(&id);
@@ -8470,6 +8540,7 @@ mod tests {
             panel: true,
             background: false,
             large: false,
+            gauges: false,
             icon: None,
             app: None,
         }
