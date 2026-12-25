@@ -414,6 +414,8 @@ struct ListState {
 pub(crate) enum Took {
     /// The panel handled the key.
     Handled,
+    /// The same, and held on it is still that press, whatever the panel shows by then.
+    Once,
     /// Not the panel's: the window goes on with it.
     No,
 }
@@ -909,11 +911,11 @@ impl Panel {
         // At the end of the text the caret has the least use for them: a choice that asks for them has them first.
         if box_end && !shift && matches!(key, "left" | "right") {
             if let Some(id) = arrow_choice(&tree.root) {
-                // Held on it is one press: what is typed is not gone through after it either.
+                // One held since before the caret came here chooses nothing.
                 if !held {
                     self.pick(id, key, tree, host);
                 }
-                return (Took::Handled, false);
+                return (Took::Once, false);
             }
         }
         // With nothing in the box for the caret to go through, Left and Right are the first slider's.

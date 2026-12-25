@@ -406,8 +406,8 @@ impl InputWindow {
                         Stroke { key, shift: m.shift, held, box_idle: in_box && (empty || self.entered && field.offered()), box_end: in_box && field.at_end() }
                     };
                     let (took, to_box) = self.panel.key(stroke, &tree, in_box, &self.host, window, cx);
-                    if took == Took::Handled {
-                        if key == "enter" && !held {
+                    if took != Took::No {
+                        if took == Took::Once || key == "enter" && !held {
                             self.spent = Some(key.into());
                         }
                         if to_box {
@@ -1389,10 +1389,22 @@ mod tests {
         cx.simulate_keystrokes(window, "left right");
         assert_eq!(host.told(), [chosen("a"), chosen("c")], "after what was typed");
         assert!(box_focused(cx, &view, window) && view.read_with(cx, |v, cx| v.field.read(cx).at_end()));
-        // Held on it is one press, and does not go into the text either.
-        let held = KeyDownEvent { keystroke: gpui::Keystroke::parse("left").unwrap(), is_held: true, prefer_character_input: false };
-        cx.update_window(window, |_, window, cx| window.dispatch_event(gpui::PlatformInput::KeyDown(held), cx)).unwrap();
+        // Held on it is one press, and does not go into the text either, though the choice is off by then.
+        let hold = |cx: &mut TestAppContext| {
+            let held = KeyDownEvent { keystroke: gpui::Keystroke::parse("left").unwrap(), is_held: true, prefer_character_input: false };
+            cx.update_window(window, |_, window, cx| window.dispatch_event(gpui::PlatformInput::KeyDown(held), cx)).unwrap();
+        };
+        cx.simulate_keystrokes(window, "left");
+        assert_eq!(host.told(), [chosen("a")]);
+        hold(cx);
         assert!(host.told().is_empty() && view.read_with(cx, |v, cx| v.field.read(cx).at_end()));
+        show(cx, tree("a", false, true));
+        hold(cx);
+        assert!(host.told().is_empty() && view.read_with(cx, |v, cx| v.field.read(cx).at_end()));
+        // Another press is the caret's then.
+        cx.simulate_keystrokes(window, "left");
+        assert!(view.read_with(cx, |v, cx| !v.field.read(cx).at_end()));
+        cx.simulate_keystrokes(window, "end");
         // At the last option there is none beside it, and the caret stays.
         show(cx, tree("a", true, true));
         cx.simulate_keystrokes(window, "left");
