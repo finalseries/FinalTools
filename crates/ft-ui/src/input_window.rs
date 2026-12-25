@@ -255,9 +255,18 @@ impl Drag {
 enum Phase {
     /// A click so far.
     Pressed,
+    /// A click so far, and no drag from here on: the wheel was turned where nothing scrolls.
+    Click,
     Moving,
     /// A key or the wheel gave it up, or the icons became others under it; the button is still down.
     GivenUp,
+}
+
+impl Phase {
+    /// Let go where the button went down, it opens the icon.
+    fn clicks(self) -> bool {
+        matches!(self, Phase::Pressed | Phase::Click)
+    }
 }
 
 /// The room for a pinned icon's name and what tells it apart, and what it leaves of a narrow row.
@@ -934,7 +943,7 @@ impl Render for InputWindow {
         }
         let mut pin_rows = PinRows::of(if scene.panel.is_some() { &[] } else { &scene.lines }, width, self.pin_icons.clone());
         let drag = self.shared.drag.get().filter(|d| d.phase == Phase::Moving);
-        if let Some(d) = drag {
+        if let Some(d) = drag.filter(|d| d.to != d.from) {
             put(&mut scene.lines, d.from, d.to);
             pin_rows.icons = icons_of(&scene.lines);
         }
@@ -1002,10 +1011,11 @@ impl Render for InputWindow {
                     }
                     let lines = if extent.scrolls() { for_wheel.wheel.rows(e.delta, LINE_HEIGHT, extent.shown) } else { 0 };
                     // Other icons come under the pointer where lines go by. A drag ends where nothing scrolls too, and where
-                    // no move was told; a press that has not moved is a click still.
-                    let drags = for_wheel.drag.get().is_some_and(|d| d.phase == Phase::Moving || d.far(e.position));
-                    if (lines != 0 || drags) && for_wheel.give_up_drag() {
-                        window.refresh();
+                    // no move was told; a press that has not moved is a click still, and no drag.
+                    match for_wheel.drag.get() {
+                        Some(d) if lines == 0 && d.phase == Phase::Pressed && !d.far(e.position) => for_wheel.drag.set(Some(Drag { phase: Phase::Click, ..d })),
+                        Some(d) if lines == 0 && d.phase == Phase::Click => {}
+                        _ => if for_wheel.give_up_drag() { window.refresh() },
                     }
                     if lines != 0 {
                         host.event(InputEvent::Scrolled(lines));
@@ -1024,11 +1034,11 @@ impl Render for InputWindow {
                         let now = match d.phase {
                             // Let go of where the window was not told.
                             _ if e.pressed_button != Some(MouseButton::Left) => None,
-                            Phase::Pressed if !far => Some(d),
+                            Phase::Pressed | Phase::Click if !far => Some(d),
                             Phase::Pressed | Phase::Moving => {
                                 Some(Drag { to: rows.place(e.position).unwrap_or(d.from), phase: Phase::Moving, ..d })
                             }
-                            Phase::GivenUp => Some(d),
+                            Phase::Click | Phase::GivenUp => Some(Drag { phase: Phase::GivenUp, ..d }),
                         };
                         moved.drag.set(now);
                         again |= now != Some(d);
@@ -1045,12 +1055,12 @@ impl Render for InputWindow {
                     let (line, pick) = at(e.position);
                     let pin = pick.and_then(|n| rows.icon(n)).map(|p| p.key.clone());
                     match e.button {
-                        MouseButton::Left => match shared.drag.take().filter(|d| d.phase != Phase::Pressed || d.far(e.position)) {
+                        MouseButton::Left => match shared.drag.take().filter(|d| !d.phase.clicks() || d.far(e.position)) {
                             // A drag is no click, wherever it ends.
                             Some(d) => {
                                 host.event(InputEvent::LeftUp { line: None, pin: None });
                                 // Where it was let go counts, which no move need have told, nor that it was dragged at all.
-                                let to = rows.place(e.position).filter(|to| d.phase != Phase::GivenUp && *to != d.from);
+                                let to = rows.place(e.position).filter(|to| matches!(d.phase, Phase::Pressed | Phase::Moving) && *to != d.from);
                                 let key = |n: usize| rows.rows.first().and_then(|r| icons.get(n.checked_sub(r.1)?)).map(|p| p.key.clone());
                                 if let Some((key, to)) = key(d.from).zip(to.and_then(key)) {
                                     host.event(InputEvent::PinDragged { key, to, stamp });
@@ -1060,7 +1070,7 @@ impl Render for InputWindow {
                             None => host.event(InputEvent::LeftUp { line, pin }),
                         },
                         // While an icon is dragged the others are drawn where they do not stand yet.
-                        MouseButton::Right if shared.drag.get().is_some_and(|d| d.phase != Phase::Pressed) => {}
+                        MouseButton::Right if shared.drag.get().is_some_and(|d| !d.phase.clicks()) => {}
                         MouseButton::Right => host.event(InputEvent::RightUp { line, pin }),
                         _ => {}
                     }
@@ -1802,6 +1812,32 @@ mod tests {
             assert_eq!(shared.drag.get().map(|d| d.phase), Some(Phase::GivenUp), "{moved} {wheel} {redrawn}");
             cx.simulate_mouse_up(second, MouseButton::Left, none);
             assert_eq!(host.0.borrow().last(), Some(&InputEvent::LeftUp { line: None, pin: None }));
+            assert_eq!(shared.drag.get(), None);
+        }
+    }
+
+    /// The wheel turned where the button went down and nothing scrolls: let go there, it is a click still; moved to
+    /// another icon after it, told or not, it is neither a click nor a drag.
+    #[gpui::test]
+    fn the_wheel_before_a_drag_leaves_a_click(cx: &mut TestAppContext) {
+        let pin = |key: &str| Pin { key: key.into(), selected: false, name: key.into(), detail: None, face: Face::Icon(None), gone: false };
+        let none = Modifiers::none();
+        for (moved, away) in [(false, false), (true, true), (false, true)] {
+            let row = Line::Pins { from: 0, across: 2, icons: ["a", "b"].map(pin).to_vec(), first: true, last: true };
+            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true)));
+            let (shared, _view, window) = window(cx, host.clone());
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let (first, second) = (icon(cx, 0, 0, 2), icon(cx, 0, 1, 2));
+            cx.simulate_mouse_down(first, MouseButton::Left, none);
+            for _ in 0..2 {
+                cx.simulate_event(ScrollEvent { position: first, delta: gpui::ScrollDelta::Lines(point(0.0, -1.0)), ..Default::default() });
+            }
+            if moved {
+                cx.simulate_mouse_move(second, Some(MouseButton::Left), none);
+            }
+            cx.simulate_mouse_up(if away { second } else { first }, MouseButton::Left, none);
+            let up = if away { InputEvent::LeftUp { line: None, pin: None } } else { InputEvent::LeftUp { line: Some(0), pin: Some("a".into()) } };
+            assert_eq!(host.0.borrow().last(), Some(&up), "{moved} {away}");
             assert_eq!(shared.drag.get(), None);
         }
     }

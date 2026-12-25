@@ -252,8 +252,8 @@ fn folded(path: &str) -> String {
 /// long ones the characters around what no other has, or, where only several places together tell it from all of them,
 /// those places; of the whole path where these folders have nothing short. `…` stands for what is left out, or `*`, which
 /// no file's name can have, where a `…` is in a name. Where the path has nothing short either, or is too long to look
-/// into, its number among them all stands first. `small` is `path` [`folded`], as the others are.
-fn telling_part(path: &str, small: &str, others: &[&str]) -> String {
+/// into, the pin's number `n` stands first. `small` is `path` [`folded`], as the others are.
+fn telling_part(n: usize, path: &str, small: &str, others: &[&str]) -> String {
     let (shown, own) = (format!("\\{path}\\").chars().collect::<Vec<char>>(), small.chars().collect::<Vec<char>>());
     let alone = |a: usize, b: usize, others: &[&str]| {
         let part: String = own[a..b].iter().collect();
@@ -313,7 +313,7 @@ fn telling_part(path: &str, small: &str, others: &[&str]) -> String {
     let told = near.into_iter().chain(whole).map(|(a, b)| places(a, b)).find(short);
     let mut out = String::new();
     let parts = told.unwrap_or_else(|| {
-        out = format!("({}) ", 1 + others.iter().filter(|o| **o < small).count());
+        out = format!("({n}) ");
         vec![(0, TELLING.min(shown.len()))]
     });
     let cut = if own.contains(&'…') || others.iter().any(|o| o.contains('…')) { '*' } else { '…' };
@@ -415,7 +415,7 @@ impl View {
             }
             // From all that have a detail, whatever they are called: beside it, nothing of the name need show.
             let others: Vec<&str> = (0..all.len()).filter(|&o| o != k && clash[o]).map(|o| small[o].as_str()).collect();
-            Some(telling_part(&all[k].1, &small[k], &others))
+            Some(telling_part(k + 1, &all[k].1, &small[k], &others))
         };
         self.pins.iter().enumerate().map(detail).collect()
     }
@@ -2567,7 +2567,7 @@ mod tests {
     fn parts(set: &[String]) -> Vec<String> {
         let small: Vec<String> = set.iter().map(|p| folded(p)).collect();
         let others = |k: usize| small.iter().enumerate().filter(|(l, _)| *l != k).map(|(_, p)| p.as_str()).collect::<Vec<_>>();
-        set.iter().enumerate().map(|(k, p)| telling_part(p, &small[k], &others(k))).collect()
+        set.iter().enumerate().map(|(k, p)| telling_part(k + 1, p, &small[k], &others(k))).collect()
     }
 
     /// Fifty pins of one name in long and deep folders are told apart, and two in a thousand folders without a search
@@ -2603,6 +2603,8 @@ mod tests {
             vec![format!("D:\\{same}甲"), format!("D:\\{same}乙"), format!("D:\\{same}甲丙\\字{same}甲")],
             // A small letter of two characters.
             ["İ", "i", "I\u{307}x"].map(|f| format!("D:\\abcdefghijkl\\{f}\\n.txt")).to_vec(),
+            // The same in small letters: the Kelvin sign.
+            ["k", "\u{212A}"].map(|f| format!("D:\\abcdefghijklmnop{f}\\n.txt")).to_vec(),
             // The names have a `…` of their own.
             [format!("a…x…b{s}c\\a{s}b…x…c"), format!("a…b{s}x"), format!("x{s}b…c"), format!("a…b{s}c"), format!("a{s}b…c")].map(|p| format!("D:\\{p}\\n.txt")).to_vec(),
         ];
