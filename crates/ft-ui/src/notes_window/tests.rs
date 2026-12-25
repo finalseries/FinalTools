@@ -523,7 +523,18 @@ fn a_picture_is_looked_at_and_escape_goes_back(cx: &mut TestAppContext) {
         height: 30,
     };
     let view = t.view.clone();
+    // What is said at the foot is not covered (REQ-1136).
+    t.held.said.replace(vec![Said {
+        id: 1,
+        text: "没有保存成功".into(),
+        warning: true,
+        button: None,
+        closes: true,
+    }]);
     t.cx.update(|window, cx| view.update(cx, |v, cx| v.look_at(picture, window, cx)));
+    t.redraw();
+    t.click("ft-said-dismiss-1");
+    assert!(is(&t.told(), &[Event::Dismiss(1)]));
     t.redraw();
     assert!(!t.has_focus(Part::Note));
     // What is behind it takes no press.
@@ -532,4 +543,52 @@ fn a_picture_is_looked_at_and_escape_goes_back(cx: &mut TestAppContext) {
     t.cx.simulate_keystrokes("escape");
     assert!(t.has_focus(Part::Note));
     assert!(t.view.read_with(&t.cx, |v, _| v.picture.is_none()));
+}
+
+/// REQ-1125: the box, and the reason under it, are in sight however many folders there are.
+#[gpui::test]
+fn the_box_for_a_name_comes_into_sight(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, 1);
+    for n in 0..40 {
+        let made = t
+            .held
+            .desk
+            .borrow_mut()
+            .create_folder(&format!("夹 {n}"), NOW);
+        made.unwrap();
+    }
+    let mut naming = Naming {
+        folder: None,
+        name: String::new(),
+        number: 1,
+        refused: String::new(),
+    };
+    t.held.naming.replace(Some(naming.clone()));
+    let bottom = |t: &mut Test| {
+        t.redraw();
+        let button = t.cx.debug_bounds("ft-notes-new-folder").unwrap();
+        let bounds = t.cx.debug_bounds("ft-notes-name").unwrap();
+        assert!(bounds.top() > px(crate::bar::HEIGHT) && bounds.bottom() <= button.top());
+        bounds.size.height
+    };
+    let without = bottom(&mut t);
+    naming.refused = "已经有这个名称".into();
+    t.held.naming.replace(Some(naming));
+    assert!(bottom(&mut t) > without);
+}
+
+/// Without a note there is no editor, so the list keeps the keyboard.
+#[gpui::test]
+fn enter_in_an_empty_list_leaves_the_keyboard_there(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, 1);
+    t.focus(Part::Search);
+    t.cx.simulate_input("没有");
+    t.cx.simulate_keystrokes("down enter");
+    assert!(t.has_focus(Part::List));
+    t.focus(Part::Search);
+    t.cx.simulate_keystrokes("escape");
+    t.click("ft-folder-trash");
+    t.focus(Part::Search);
+    t.cx.simulate_keystrokes("escape");
+    assert!(t.has_focus(Part::List));
 }

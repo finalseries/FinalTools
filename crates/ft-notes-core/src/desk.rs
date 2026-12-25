@@ -221,8 +221,9 @@ impl Desk {
 
     /// The chosen notes, in the order of the list. The one shown is among them.
     pub fn chosen(&self) -> Vec<NoteId> {
+        let chosen: HashSet<NoteId> = self.chosen.iter().copied().collect();
         let list = self.list().into_iter();
-        list.filter(|id| self.chosen.contains(id)).collect()
+        list.filter(|id| chosen.contains(id)).collect()
     }
 
     pub fn is_chosen(&self, id: NoteId) -> bool {
@@ -523,9 +524,9 @@ impl Desk {
         self.removed.len()
     }
 
-    /// The notes of the last deletion can be taken back.
-    pub fn can_take_back(&self) -> bool {
-        !self.removed.is_empty()
+    /// The number of notes that [`Desk::take_back`] brings back now.
+    pub fn to_take_back(&self) -> usize {
+        self.removed.len()
     }
 
     /// Undoes the last deletion, once.

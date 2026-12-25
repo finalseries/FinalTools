@@ -194,7 +194,7 @@ fn a_blank_note_goes_when_it_is_left() {
 
     let blank = desk.create(true, at(2));
     assert_eq!(desk.trash(&[blank], at(3)), 0);
-    assert!(!desk.can_take_back() && desk.shown().is_some());
+    assert!(desk.to_take_back() == 0 && desk.shown().is_some());
 
     desk.choose(note(4), Choice::Only);
     let blank = desk.create(true, at(3));
@@ -308,7 +308,7 @@ fn what_was_deleted_can_be_taken_back_once() {
     assert_eq!((list(&desk), shown(&desk)), (vec![2, 4, 5], Some(4)));
     desk.take_back(at(3));
     assert_eq!((list(&desk), shown(&desk)), (vec![2, 1, 3, 4, 5], Some(1)));
-    assert!(desk.editable() && !desk.can_take_back());
+    assert!(desk.editable() && desk.to_take_back() == 0);
     desk.take_back(at(4));
     assert_eq!(desk.list().len(), 5);
 
@@ -348,14 +348,14 @@ fn a_deleted_note_is_read_and_restored() {
     desk.go_to(Place::Trash);
     desk.delete(&[note(2)], at(4));
     assert_eq!((desk.list().len(), desk.shown()), (0, None));
-    assert!(!desk.can_take_back(), "it is gone for good");
+    assert!(desk.to_take_back() == 0, "it is gone for good");
     desk.go_to(Place::All);
     assert_eq!(list(&desk), [1, 3, 4, 5, 6]);
 
     desk.trash(&[note(1)], at(5));
     desk.expire(at(5 + TRASH_DAYS * DAY));
     assert!(desk.library().head(note(1)).is_none());
-    assert!(!desk.can_take_back());
+    assert!(desk.to_take_back() == 0);
 }
 
 /// REQ-1126.

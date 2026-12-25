@@ -255,6 +255,7 @@ still not on the disk, the person is asked, with 取消 as the default (REQ-1136
 action of the input window is not done then; when Windows itself ends the session nobody is asked, as Windows would not wait.
 An update that nobody asked for does not start while the window is open or something is not saved (SAFE-1107), and neither does
 the one that is installed as the program ends. For the button 重新启动以更新 the person is asked.
+A picture that 另存为 is still writing to a file is waited for in the same 2 seconds, and asked about in words of its own.
 A system dialog that is open as the program ends takes the quit message for itself, so it is posted once more after the dialog.
 
 **The window counts as another program's** for the input window and the history once it is up. So a history item can be pasted

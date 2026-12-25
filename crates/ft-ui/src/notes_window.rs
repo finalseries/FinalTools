@@ -215,6 +215,8 @@ pub struct NotesView {
     /// The box for a folder's name, and the number of the [`Naming`] it is for.
     name: Entity<TextField>,
     naming: Option<u32>,
+    /// The box as it was brought into sight last: its number, and whether a reason stands under it.
+    name_in_sight: Option<(u32, bool)>,
     list_focus: FocusHandle,
     list_scroll: UniformListScrollHandle,
     /// The note that was brought into sight last.
@@ -274,6 +276,7 @@ impl NotesView {
             searched: 0,
             name,
             naming: None,
+            name_in_sight: None,
             list_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             list_scroll: UniformListScrollHandle::new(),
             listed: None,
@@ -287,6 +290,8 @@ impl NotesView {
     fn focus(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) {
         self.picture = None;
         let focus = match part {
+            // Without a note there is no editor to have the keyboard.
+            Part::Note if self.host.scene().shown.is_none() => self.list_focus.clone(),
             Part::Note => self.editor.focus_handle(cx),
             Part::List => self.list_focus.clone(),
             Part::Search => self.search.focus_handle(cx),

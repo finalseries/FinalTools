@@ -1,6 +1,6 @@
 //! The host of the notes' window (`specs/11-notes.md`): it joins what the window works on ([`Desk`]), the thread that has
 //! the files ([`Keeper`]) and the window itself (`ft_ui::notes_window`) to the program. How it works is in
-//! `docs/11-notes/design.md`, section 7.
+//! `docs/11-notes/design.md`, section 8.
 //!
 //! The window is made once, hidden, and kept; opening shows it, closing hides it. As with the management centre, it is never
 //! touched from inside one of GPUI's callbacks: what it tells is queued, and handled in a message to the launcher's own
@@ -10,18 +10,21 @@
 
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::PoisonError;
+use std::thread::JoinHandle;
 
 use ft_clip_win::tap::clipboard_number;
 use ft_notes_core::desk::{Choice, Desk};
 use ft_notes_core::edit::Editor;
 use ft_notes_core::library::{self, Folder, Place};
 use ft_notes_core::note::{self, FolderId, Head, Line, NoteId, Picture, Source, Title};
-use ft_notes_core::notes::Now;
+use ft_notes_core::notes::{Now, Task};
 use ft_notes_core::search::Index;
 use ft_notes_win::files::{self, Unusable};
 use ft_notes_win::intake::Taken;
 use ft_notes_win::keeper::{Keeper, Told};
+use ft_notes_win::picture::Refused;
 use ft_ui::album::PictureLoader;
 use ft_ui::note_editor::{NoteHost, PicturePlace};
 use ft_ui::notes_window::{self as ui, Event as Asked, FolderRow, Naming, NoteRow, NotesHandle, NotesHost, Part, Said};
@@ -78,14 +81,23 @@ enum CopiedPicture {
     There(u32),
 }
 
+/// What the threads that put a picture on the clipboard know of each other.
+#[derive(Default)]
+struct Copies {
+    /// The number of the last thing that was copied in the window: only that one still goes there.
+    latest: AtomicU64,
+    /// The clipboard's number after the last of them wrote. Held while one writes.
+    wrote: Mutex<Option<u32>>,
+}
+
 /// The lines at the foot of the window.
 #[derive(Default)]
 struct Foot {
     unreadable: Option<String>,
     /// What is said about the last thing that did not work.
     said: Option<String>,
-    /// The notes of the last deletion, while that can be undone.
-    trashed: usize,
+    /// The last deletion is said, while it can be undone.
+    trashed: bool,
 }
 
 const FAILING: u32 = 1;
@@ -114,6 +126,11 @@ struct State {
     /// The pictures that are being read, with the note each request is for.
     asked: HashMap<u64, (NoteId, PicturePlace)>,
     copied: (u64, CopiedPicture),
+    copies: Arc<Copies>,
+    /// The files that 另存为 is writing.
+    saving_as: Vec<JoinHandle<bool>>,
+    /// What the last choice of files left out without a name, until the others are in the note.
+    left_out: Option<String>,
     /// When the notes whose days are over were looked for last.
     expired: u64,
     kept: Kept,
@@ -182,10 +199,22 @@ impl State {
         for job in jobs {
             match &self.keeper {
                 Some(keeper) => keeper.run(job),
-                None => self.desk.saving().done(job.task(), false, now),
+                None => drop(self.done(job.task(), false)),
             }
         }
         some
+    }
+
+    /// The keeper did a task, or could not. True when that changes what the window says about saving.
+    fn done(&mut self, task: Task, done: bool) -> bool {
+        let now = self.now();
+        self.desk.saving().done(task, done, now);
+        let failing = self.desk.notes().failing();
+        let turned = std::mem::replace(&mut self.failing, failing) != failing;
+        if turned {
+            log("notes: saving began to fail, or works again");
+        }
+        turned
     }
 
     fn expire(&mut self) {
@@ -259,8 +288,10 @@ impl State {
         }
         said.extend(self.foot.unreadable.as_ref().map(|text| line(UNREADABLE, text)));
         said.extend(self.foot.said.as_ref().map(|text| line(SAID, text)));
-        if self.foot.trashed > 0 && self.desk.can_take_back() {
-            let text = words::trashed(self.foot.trashed);
+        // Some of them may have been restored one by one.
+        let back = self.desk.to_take_back();
+        if self.foot.trashed && back > 0 {
+            let text = words::trashed(back);
             said.push(Said { warning: false, button: Some(words::TAKE_BACK), ..line(TRASHED, &text) });
         }
         said
@@ -348,7 +379,7 @@ impl NoteHost for NoteShown {
             n.asked.insert(number, (note, place));
             match &n.keeper {
                 Some(keeper) => keeper.take_in(number, sources),
-                None => deliver(&n.mailbox, handles().hwnd.0 as isize, News::Keeper(Told::Taken(number, Taken::default()))),
+                None => deliver(&n.mailbox, handles().hwnd.0 as isize, News::Keeper(Told::Taken(number, not_kept(sources)))),
             }
         });
     }
@@ -356,6 +387,8 @@ impl NoteHost for NoteShown {
     fn copied(&self, pictures: &[Picture]) {
         on(|n| {
             n.copied.1 = CopiedPicture::No;
+            let number = n.next_number();
+            n.copies.latest.store(number, Ordering::SeqCst);
             n.desk.saving().copied(pictures.iter().map(|p| p.sha256));
         });
     }
@@ -377,21 +410,37 @@ impl NoteHost for NoteShown {
     }
 }
 
+/// The answer when there is no thread that could keep the pictures.
+fn not_kept(sources: Vec<Source>) -> Taken {
+    let file = |source| match source {
+        Source::File(path) => Some(path),
+        _ => None,
+    };
+    Taken { refused: sources.into_iter().map(|source| (file(source), Refused::NotKept)).collect(), ..Taken::default() }
+}
+
 impl State {
     /// Decoding a large picture takes a second: another thread does it, and leaves the clipboard alone when something else
     /// was copied meanwhile.
     fn copy_picture(&mut self, picture: Picture) {
         let (number, before) = (self.next_number(), clipboard_number());
         self.copied = (number, CopiedPicture::OnItsWay(before));
+        self.copies.latest.store(number, Ordering::SeqCst);
+        let copies = self.copies.clone();
         let (dir, mailbox, hwnd) = (self.dir.clone(), self.mailbox.clone(), handles().hwnd.0 as isize);
         let copy = move || {
             let result = match files::picture_dib(&dir, &picture) {
                 None => Err(words::PICTURE_MISSING),
                 Some(bitmap) => {
+                    let mut wrote = copies.wrote.lock().unwrap_or_else(PoisonError::into_inner);
                     let until = Instant::now() + COPY_WITHIN;
-                    let go = || clipboard_number() == before && Instant::now() < until;
+                    let go = || copies.latest.load(Ordering::SeqCst) == number && is_free(clipboard_number(), before, *wrote) && Instant::now() < until;
                     match ft_actions_win::write_bitmap(&bitmap, &go) {
-                        ActionOutcome::Done => Ok(clipboard_number()),
+                        ActionOutcome::Done => {
+                            let now = clipboard_number();
+                            *wrote = Some(now);
+                            Ok(now)
+                        }
                         _ => Err(words::NOT_COPIED),
                     }
                 }
@@ -403,6 +452,12 @@ impl State {
             self.copied.1 = CopiedPicture::No;
         }
     }
+}
+
+/// Whether a picture may still go on the clipboard, whose number was `before` when it was asked for: nothing came there since,
+/// or only a picture of ours that was asked for earlier, which left it at `wrote`.
+fn is_free(now: u32, before: u32, wrote: Option<u32>) -> bool {
+    now == before || Some(now) == wrote
 }
 
 /// Queues an event for the launcher's own message.
@@ -471,6 +526,9 @@ pub(super) fn start(data_dir: &std::path::Path) {
         failing: false,
         asked: HashMap::new(),
         copied: (0, CopiedPicture::No),
+        copies: Arc::default(),
+        saving_as: Vec::new(),
+        left_out: None,
         expired: 0,
         kept,
         written: kept,
@@ -501,11 +559,15 @@ pub(super) fn tick() {
 /// Hands out what is due and has the timer go off when the next thing is.
 fn pump() {
     let next = on(|n| {
+        let failing = n.failing;
         n.hand_out();
         let now = n.now().tick;
-        n.desk.notes().next_job().map(|at| at.saturating_sub(now))
+        (n.desk.notes().next_job().map(|at| at.saturating_sub(now)), n.failing != failing)
     });
-    let Some(next) = next else { return };
+    let Some((next, turned)) = next else { return };
+    if turned {
+        dirty();
+    }
     let rest = if is_open() { LOOK_AGAIN } else { EXPIRE_EVERY };
     let wait = next.unwrap_or(rest).clamp(10, rest) as u32;
     // SAFETY: a timer of our own window.
@@ -538,14 +600,7 @@ fn on_news(news: News) {
             });
         }
         News::Keeper(Told::Done(task, done)) => {
-            let turned = on(|n| {
-                let now = n.now();
-                n.desk.saving().done(task, done, now);
-                let failing = n.desk.notes().failing();
-                std::mem::replace(&mut n.failing, failing) != failing
-            });
-            if turned == Some(true) {
-                log("notes: saving began to fail, or works again");
+            if on(|n| n.done(task, done)) == Some(true) {
                 dirty();
             }
             pump();
@@ -573,8 +628,9 @@ fn on_news(news: News) {
 /// be the one shown any more.
 fn arrived(number: u64, taken: Taken) {
     let Some((note, place)) = on(|n| n.asked.remove(&number)).flatten() else { return };
+    let left_out = on(|n| n.left_out.take()).flatten().unwrap_or_default();
     if let Some(text) = words::refused(&taken.refused) {
-        say(&text);
+        say(&format!("{left_out}{text}"));
     }
     let here = on(|n| n.desk.shown() == Some(note) && n.desk.editable()).unwrap_or(false);
     let mut again = false;
@@ -645,6 +701,26 @@ fn mark() {
 /// tried again and again as before.
 pub(super) fn flush(within: Duration) -> bool {
     let until = Instant::now() + within;
+    let notes = flush_notes(until);
+    // Both have their chance, whatever became of the other.
+    flush_files(until) && notes
+}
+
+/// The files that 另存为 is writing. False when one of them failed now, or is not done.
+fn flush_files(until: Instant) -> bool {
+    // Of one that failed before, the window has told.
+    let mut files = on(|n| std::mem::take(&mut n.saving_as)).unwrap_or_default();
+    files.retain(|file| !file.is_finished());
+    while files.iter().any(|file| !file.is_finished()) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (done, left): (Vec<_>, Vec<_>) = files.into_iter().partition(JoinHandle::is_finished);
+    let all = left.is_empty();
+    on(|n| n.saving_as.extend(left));
+    done.into_iter().fold(all, |all, file| file.join().unwrap_or(false) && all)
+}
+
+fn flush_notes(until: Instant) -> bool {
     if on(|n| n.desk.saving().save_all()).is_none() {
         return true;
     }
@@ -658,35 +734,39 @@ pub(super) fn flush(within: Duration) -> bool {
             break;
         }
     }
+    dirty();
     !unsaved()
 }
 
-/// Something is not on the disk yet (SAFE-1107).
+/// A note is not on the disk yet (SAFE-1107).
 pub(super) fn unsaved() -> bool {
     on(|n| !n.desk.notes().all_saved()).unwrap_or(false)
 }
 
 /// The window is open, or something is not saved: no update is installed by itself then (SAFE-1107).
 pub(super) fn holds_update() -> bool {
-    is_open() || unsaved()
+    is_open() || unsaved() || on(|n| n.saving_as.iter().any(|file| !file.is_finished())).unwrap_or(false)
 }
 
 /// REQ-1136: whether the program may end now. It asks the person when something cannot be saved.
 pub(super) fn may_close() -> bool {
-    may_leave(words::QUIT_TITLE, words::QUIT_UNSAVED, words::QUIT)
+    may_leave(words::QUIT_TITLE, [words::QUIT_UNSAVED, words::QUIT_FILE], words::QUIT)
 }
 
 /// [`may_close`], for the installer that the person has asked for.
 pub(super) fn may_update() -> bool {
-    may_leave(words::UPDATE_TITLE, words::UPDATE_UNSAVED, words::UPDATE)
+    may_leave(words::UPDATE_TITLE, [words::UPDATE_UNSAVED, words::UPDATE_FILE], words::UPDATE)
 }
 
-fn may_leave(title: &str, text: &str, ok: &str) -> bool {
+/// The first text is for a note, the second for a picture's file that the person asked for.
+fn may_leave(title: &str, texts: [&str; 2], ok: &str) -> bool {
     // The question's own loop may bring the next ask to close.
     if ASKING.with(|a| a.replace(true)) {
         return false;
     }
-    let may = flush(FLUSH_WITHIN) || confirm(title, text, ok);
+    let done = flush(FLUSH_WITHIN);
+    let text = texts[usize::from(!unsaved())];
+    let may = done || confirm(title, text, ok);
     ASKING.with(|a| a.set(false));
     if !may {
         log("notes: the program goes on, a note is not saved");
@@ -913,6 +993,8 @@ pub(super) fn open(new: bool, launcher: Option<HWND>, opened: impl FnOnce()) -> 
         put_back(hwnd);
     }
     OPEN.with(|o| o.set(true));
+    // The times in the list go on from now on.
+    pump();
     if new || !was_open {
         // Before the window has the keyboard, so that not one key is lost (K-1101).
         let some = on(|n| n.desk.shown().is_some()).unwrap_or(false);
@@ -970,7 +1052,7 @@ fn hide_now() {
     change(|n| {
         n.naming = None;
         n.foot.said = None;
-        n.foot.trashed = 0;
+        n.foot.trashed = false;
         n.desk.close();
     });
     if let Some(window) = window() {
@@ -1066,7 +1148,7 @@ fn on_event(event: Asked) {
             on(|n| match id {
                 UNREADABLE => n.foot.unreadable = None,
                 SAID => n.foot.said = None,
-                TRASHED => n.foot.trashed = 0,
+                TRASHED => n.foot.trashed = false,
                 _ => {}
             });
             dirty();
@@ -1123,7 +1205,7 @@ fn delete() {
 fn trash(ids: &[NoteId]) {
     change(|n| {
         let now = n.now();
-        n.foot.trashed = n.desk.trash(ids, now);
+        n.foot.trashed = n.desk.trash(ids, now) > 0;
     });
 }
 
@@ -1210,7 +1292,7 @@ fn delete_folder(id: FolderId) {
         return;
     }
     let result = change(|n| {
-        n.foot.trashed = 0;
+        n.foot.trashed = false;
         let now = n.now();
         n.desk.delete_folder(id, now)
     });
@@ -1354,13 +1436,17 @@ fn save_as(owner: HWND, picture: Picture) {
         let (dir, mailbox, hwnd) = (n.dir.clone(), n.mailbox.clone(), handles().hwnd.0 as isize);
         // The place chosen may be slow.
         let save = move || {
-            if let Err(e) = files::save_picture_as(&dir, &picture, std::path::Path::new(&to)) {
+            let saved = files::save_picture_as(&dir, &picture, std::path::Path::new(&to));
+            if let Err(e) = &saved {
                 log(&format!("notes: a picture was not saved as a file ({:?})", e.kind()));
                 deliver(&mailbox, hwnd, News::NotSavedAs);
             }
+            saved.is_ok()
         };
-        if std::thread::Builder::new().name("notes: save as".into()).spawn(save).is_err() {
-            n.foot.said = Some(words::NOT_SAVED_AS.into());
+        n.saving_as.retain(|file| !file.is_finished());
+        match std::thread::Builder::new().name("notes: save as".into()).spawn(save) {
+            Ok(file) => n.saving_as.push(file),
+            Err(_) => n.foot.said = Some(words::NOT_SAVED_AS.into()),
         }
     });
     dirty();
@@ -1370,6 +1456,11 @@ fn save_as(owner: HWND, picture: Picture) {
 fn add_pictures(owner: HWND) {
     let shows = ("图片", "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp");
     let picked = crate::dialogs::pick_files(owner, "放入图片", Some(shows));
+    if picked.unreadable > 0 {
+        let text = words::left_out(picked.unreadable);
+        say(&text);
+        on(|n| n.left_out = (!picked.paths.is_empty()).then_some(text));
+    }
     let files: Vec<Source> = picked.paths.into_iter().map(|path| Source::File(path.into())).collect();
     if let Some(window) = window().filter(|_| !files.is_empty()) {
         window.add_pictures(files);

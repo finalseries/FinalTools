@@ -219,3 +219,61 @@ fn a_very_long_line_gives_a_short_row() {
     let note = write(&"长".repeat(5000));
     assert_eq!(Host.row(note).unwrap().name.chars().count(), ROW_TEXT + 1);
 }
+
+/// REQ-1132: 撤销 says how many it brings back, also when some are back already.
+#[test]
+fn what_the_undoing_of_a_deletion_says_is_what_it_does() {
+    let _run = Run::new("some").begin();
+    let (first, second) = (write("一"), write("二"));
+    trash(&[first, second]);
+    assert_eq!(says(), [words::trashed(2)]);
+    desk(|d, now| d.restore(&[first], now));
+    assert_eq!(says(), [words::trashed(1)]);
+    desk(|d, now| d.restore(&[second], now));
+    assert!(says().is_empty());
+}
+
+/// REQ-1136 and REQ-1121 without the thread that writes: nothing is lost in silence.
+#[test]
+fn without_a_keeper_the_window_says_what_does_not_work() {
+    let _run = Run::new("keeperless").begin();
+    on(|n| n.keeper = None);
+    write("只在这里");
+    assert!(!flush(Duration::from_millis(1)) && unsaved());
+    assert_eq!(says(), [words::FAILING]);
+    let taken = not_kept(vec![Source::File(r"C:\a\b.png".into()), Source::Pasted(Vec::new())]);
+    let said = words::refused(&taken.refused).unwrap();
+    assert!(said.contains("「b.png」") && said.contains("剪贴板里的图片"), "{said}");
+}
+
+/// A file that 另存为 is still writing is waited for, and one that failed meanwhile is not passed over.
+#[test]
+fn a_picture_on_its_way_to_a_file_holds_the_end() {
+    let _run = Run::new("export").begin();
+    let export = |done: bool| {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let file = std::thread::spawn(move || wait.recv().is_ok() && done);
+        on(|n| n.saving_as.push(file));
+        go
+    };
+    let slow = export(true);
+    assert!(!flush(Duration::from_millis(20)) && !unsaved() && holds_update());
+    slow.send(()).unwrap();
+    assert!(flush(WITHIN) && !holds_update());
+    let bad = export(false);
+    let later = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        bad.send(()).unwrap();
+    });
+    assert!(!flush(WITHIN), "it failed");
+    assert!(flush(WITHIN), "that was said");
+    later.join().unwrap();
+}
+
+/// REQ-1120: of two pictures copied one after the other the second stays, and nothing of another program is replaced.
+#[test]
+fn a_picture_waits_for_an_earlier_one_but_not_for_another_program() {
+    assert!(is_free(5, 5, None) && !is_free(6, 5, None));
+    assert!(is_free(6, 5, Some(6)), "the one before wrote it");
+    assert!(!is_free(7, 5, Some(6)), "another program did");
+}

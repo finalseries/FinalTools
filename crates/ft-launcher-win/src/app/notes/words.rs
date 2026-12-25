@@ -16,9 +16,11 @@ pub(super) const TAKE_BACK: &str = "撤销";
 
 pub(super) const QUIT_TITLE: &str = "退出 FinalTools";
 pub(super) const QUIT_UNSAVED: &str = "有笔记没有保存成功。现在退出，没有保存的改动会丢失。确定退出吗？";
+pub(super) const QUIT_FILE: &str = "另存的图片还没有写完，或者没有写成。现在退出，那个文件可能不会出现。确定退出吗？";
 pub(super) const QUIT: &str = "退出";
 pub(super) const UPDATE_TITLE: &str = "更新 FinalTools";
 pub(super) const UPDATE_UNSAVED: &str = "有笔记没有保存成功。更新会关闭 FinalTools，没有保存的改动会丢失。确定更新吗？";
+pub(super) const UPDATE_FILE: &str = "另存的图片还没有写完，或者没有写成。更新会关闭 FinalTools，那个文件可能不会出现。确定更新吗？";
 pub(super) const UPDATE: &str = "更新";
 
 pub(super) const DELETE_TITLE: &str = "永久删除";
@@ -87,6 +89,11 @@ pub(super) fn refused(pictures: &[(Option<PathBuf>, Refused)]) -> Option<String>
         says.push(format!("另外 {} 个也没有放入", pictures.len() - NAMED));
     }
     (!says.is_empty()).then(|| format!("没有放入：{}。", says.join("；")))
+}
+
+/// Chosen things that are no files with a path, a phone's for one: Windows gives them no name to say.
+pub(super) fn left_out(count: usize) -> String {
+    format!("选中的有 {count} 个不是这台电脑上的文件，没有放入；请先复制到这台电脑。")
 }
 
 fn reason(why: Refused) -> &'static str {

@@ -252,12 +252,13 @@ impl NotesView {
     ) -> impl IntoElement {
         let naming = scene.naming.as_ref();
         let mut rows: Vec<AnyElement> = Vec::with_capacity(scene.folders.len() + 1);
-        let mut at = 0;
+        let (mut at, mut box_at) = (0, None);
         for row in &scene.folders {
             let Place::Folder(id) = row.place else {
                 if row.place == Place::Trash {
                     // A new folder comes after the others.
                     if let Some(naming) = naming.filter(|n| n.folder.is_none()) {
+                        box_at = Some(rows.len());
                         rows.push(self.name_box(naming, t, cx));
                     }
                 }
@@ -265,12 +266,22 @@ impl NotesView {
                 continue;
             };
             rows.push(match naming.filter(|n| n.folder == Some(id)) {
-                Some(naming) => self.name_box(naming, t, cx),
+                Some(naming) => {
+                    box_at = Some(rows.len());
+                    self.name_box(naming, t, cx)
+                }
                 None => self
                     .folder(row, Some((id, at)), scene, t, window)
                     .into_any_element(),
             });
             at += 1;
+        }
+        // The box and the reason under it come into sight. The person may scroll away from them then.
+        let sight = naming.map(|n| (n.number, !n.refused.is_empty()));
+        if std::mem::replace(&mut self.name_in_sight, sight) != sight {
+            if let Some(at) = box_at {
+                self.folders_scroll.scroll_to_item(at);
+            }
         }
         let column = div()
             .id("ft-notes-folders")
@@ -859,10 +870,7 @@ impl Render for NotesView {
             // Opaque: a picture is seen as it is.
             div()
                 .absolute()
-                .top(px(bar::HEIGHT))
-                .left_0()
-                .right_0()
-                .bottom_0()
+                .inset_0()
                 .occlude()
                 .bg(t.background)
                 .child(PictureView::element(view, cx))
@@ -896,10 +904,11 @@ impl Render for NotesView {
                     .child(upright(&t))
                     .child(list)
                     .child(upright(&t))
-                    .child(note),
+                    .child(note)
+                    // What is said at the foot stays in sight.
+                    .children(picture),
             )
             .children(said)
-            .children(picture)
             // A maximised window has no edge.
             .child(glass::rim(
                 &t,
