@@ -18,6 +18,12 @@ fn follow(path: &Path, network: &dyn Fn(u8) -> bool) -> bool {
     const LINKS: usize = 63;
     let mut path = path.to_path_buf();
     for _ in 0..=LINKS {
+        // As Windows does it before it looks at the disk: `..` takes away the part before it, also when that is a link. A path
+        // that begins with `\\?\` stays as it is.
+        let Ok(whole) = std::path::absolute(&path) else {
+            return false;
+        };
+        path = whole;
         if !root_is_local(&path, network) {
             return false;
         }
@@ -35,7 +41,7 @@ fn root_is_local(path: &Path, network: &dyn Fn(u8) -> bool) -> bool {
         return false;
     };
     match prefix.kind() {
-        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => path.has_root() && !network(letter),
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => !network(letter),
         // A drive without a letter, as a folder that is one leads to it.
         Prefix::Verbatim(name) => is_volume(name),
         _ => false,
@@ -53,14 +59,7 @@ fn without_first_link(path: &Path) -> std::io::Result<Option<PathBuf>> {
     let mut at = PathBuf::new();
     let mut parts = path.components();
     while let Some(part) = parts.next() {
-        match part {
-            Component::ParentDir => {
-                at.pop();
-                continue;
-            }
-            Component::CurDir => continue,
-            _ => at.push(part),
-        }
+        at.push(part);
         let named = matches!(part, Component::Normal(_));
         // What is not there is no link. Opening the file tells.
         if named && fs::symlink_metadata(&at).is_ok_and(|about| about.is_symlink()) {
@@ -92,9 +91,8 @@ mod tests {
             (r"\\?\UNC\server\share\a.png", false),
             (r"\\.\UNC\server\share\a.png", false),
             (r"\\?\GLOBALROOT\Device\Mup\server\share\a.png", false),
-            ("C:a.png", false),
-            (r"\a.png", false),
-            ("a.png", false),
+            (r"C:\none\..\a.png", true),
+            (r"Z:\none\..\a.png", false),
         ] {
             assert_eq!(follow(Path::new(path), &network), local, "{path}");
         }
@@ -109,14 +107,19 @@ mod tests {
         let none = |_: u8| false;
         assert!(follow(&dir.join("real/a.png"), &none));
 
-        // Every user may make a junction.
-        let made = std::process::Command::new("cmd")
-            .args(["/d", "/c", "mklink", "/J", "junction", "real"])
-            .current_dir(&dir)
-            .output()
-            .unwrap();
-        assert!(made.status.success());
+        // Every user may make a junction, also one that leads to itself.
+        for (name, target) in [("junction", "real"), ("circle", "circle")] {
+            let made = std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J", name, target])
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(made.status.success());
+        }
         assert!(follow(&dir.join("junction/a.png"), &none));
+        assert!(!follow(&dir.join("circle/a.png"), &none));
+        // Windows opens `real/a.png` here, and does not look at `circle`.
+        assert!(follow(&dir.join("circle/../real/a.png"), &none));
 
         // Links of the other kind need a right that not every account has.
         use std::os::windows::fs::{symlink_dir, symlink_file};
@@ -128,6 +131,7 @@ mod tests {
         ];
         if links.iter().all(Result::is_ok) {
             assert!(!follow(&dir.join("away/a.png"), &none));
+            assert!(follow(&dir.join("away/../real/a.png"), &none));
             assert!(follow(&dir.join("real/near.png"), &none));
             assert!(!follow(&dir.join("real/far.png"), &none));
             assert!(!follow(&dir.join("round.png"), &none));

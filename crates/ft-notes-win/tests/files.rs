@@ -353,6 +353,22 @@ fn req_1117_the_five_formats_and_nothing_else() {
         let half = check(&bytes[..12]);
         assert!(half.is_err(), "{format:?}");
     }
+    // A `.bmp` file may have a gap before its pixels, and its header says how long that is.
+    let red = RgbaImage::from_pixel(4, 2, image::Rgba([255, 0, 0, 255]));
+    let mut bmp = Cursor::new(Vec::new());
+    let red = DynamicImage::ImageRgba8(red).into_rgb8();
+    red.write_to(&mut bmp, ImageFormat::Bmp).unwrap();
+    let mut bmp = bmp.into_inner();
+    let begin = u32::from_le_bytes(bmp[10..14].try_into().unwrap());
+    bmp[10..14].copy_from_slice(&(begin + 64).to_le_bytes());
+    bmp.splice(begin as usize..begin as usize, [0; 64]);
+    let dir = Scratch::new("gap");
+    let run = Running::start(&dir);
+    fs::write(dir.join("gap.bmp"), &bmp).unwrap();
+    let taken = run.take_in(vec![Source::File(dir.join("gap.bmp"))]);
+    let shown = picture_pixels(&dir, &taken.pictures[0]).unwrap();
+    assert!(shown.pixels().all(|p| p.0 == [255, 0, 0, 255]));
+
     assert_eq!(check(b"just some text"), Err(Refused::Unsupported));
     assert_eq!(check(b""), Err(Refused::Unsupported));
     let svg = b"<svg xmlns='http://www.w3.org/2000/svg'/>";

@@ -791,10 +791,11 @@ impl NoteEditor {
             place.spot
         };
         self.lay_out(window);
-        // The row at the top, and how much of it is above the window.
+        // The row at the top, how much of it is above the window, and how high it is.
         let top = (!self.layout.is_empty()).then(|| {
             let at = self.layout.at(self.down);
-            (at, self.down - self.layout.extent(at).0)
+            let (top, height) = self.layout.extent(at);
+            (at, self.down - top, height)
         });
         self.album.look_again(|picture| pictures.contains(picture));
         let caret = self.selection();
@@ -823,10 +824,22 @@ impl NoteEditor {
             *from = (moved_place(from.0), moved_place(from.1));
         }
         self.lay_out(window);
-        if let Some((mut at, past)) = top {
+        if let Some((mut at, past, height)) = top {
             at.line = moved_place(Pos::new(at.line, 0)).line;
-            self.down = self.layout.extent(at).0 + past;
+            self.put_at_top(at, past, height);
         }
+    }
+
+    /// Scrolls so that this row is at the top again, of which `past` was above the window when it was `old` high.
+    fn put_at_top(&mut self, at: At, past: f64, old: f64) {
+        let (top, height) = self.layout.extent(at);
+        // A picture may be higher or lower now, and the same part of it is to be seen. Above it is a gap.
+        self.down = top
+            + if past > 0.0 {
+                past * height / old
+            } else {
+                past
+            };
     }
 
     /// The picture that is selected and nothing else, for what can be done with it: saving it as a file, for one (REQ-1120).

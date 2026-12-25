@@ -101,7 +101,9 @@ fn read_file(path: &Path) -> Result<Vec<u8>, Refused> {
     Ok(bytes)
 }
 
-/// The size of a `.bmp` file's header, which a bitmap on the clipboard comes without.
+/// The size of a `.bmp` file's header. A bitmap on the clipboard (`CF_DIB`) has none. GPUI puts one before it, and what that
+/// says of where the pixels begin is worked out by GPUI and wrong for some bitmaps: they follow the colours at once. A real
+/// `.bmp` file is never pasted as bytes: it is a [`Source::File`], and is read by what its header says.
 const FILE_HEADER: usize = 14;
 
 /// A picture from the clipboard is no file, so only its pixels are limited. One in a format of its own stays as it is. A

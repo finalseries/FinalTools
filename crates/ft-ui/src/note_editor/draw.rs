@@ -143,14 +143,7 @@ impl NoteEditor {
             });
         self.lay_out_for(&spec, window);
         if let Some((place, past, old)) = top.filter(|top| self.layout.line(top.0.line).is_some()) {
-            let (top, height) = self.layout.extent(self.row_of(place, false));
-            // A picture may be higher or lower now, and the same part of it is to be seen. Above it is a gap.
-            self.down = top
-                + if past > 0.0 {
-                    past * height / old
-                } else {
-                    past
-                };
+            self.put_at_top(self.row_of(place, false), past, old);
         }
         self.down = self.moved_up(high);
         self.follow = false;

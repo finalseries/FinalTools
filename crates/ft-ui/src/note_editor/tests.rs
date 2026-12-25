@@ -2166,6 +2166,39 @@ fn a_missing_picture_above_while_others_arrive(cx: &mut TestAppContext) {
     t.host.missing.lock().unwrap().clear();
     t.answer(&[picture(4, 3)]);
     assert_eq!(t.caret_place(), place);
+
+    // The window begins within the frame of the missing picture, which becomes lower. What is left of it stays in sight.
+    let mut t = Test::new(cx, "", 40, 3.0);
+    t.host.missing.lock().unwrap().insert(4);
+    t.host.editor.replace(Some(note(text)));
+    t.input(|e, _, cx| e.show_another(cx));
+    t.put((7, 0));
+    t.input(|e, _, cx| e.add_pictures(vec![Source::Pasted(vec![])], cx));
+    t.cx.simulate_event(ScrollEvent {
+        position: point(px(5.0), px(5.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(1000.0))),
+        ..Default::default()
+    });
+    t.cx.simulate_event(ScrollEvent {
+        position: point(px(5.0), px(5.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-20.0))),
+        ..Default::default()
+    });
+    let part = |t: &mut Test| {
+        t.input(|e, _, _| {
+            let (top, height) = e.layout.extent(At { line: 0, row: 0 });
+            ((e.down - top) / height, height)
+        })
+    };
+    let (before, high) = part(&mut t);
+    assert!(before > 0.0 && before < 1.0);
+    t.host.missing.lock().unwrap().clear();
+    t.answer(&[picture(4, 3)]);
+    let (after, low) = part(&mut t);
+    assert!(
+        low < high && (after - before).abs() < 1e-6,
+        "{before} {after}"
+    );
 }
 
 /// REQ-1116: the caret goes to where files are dropped, and they go after its line.

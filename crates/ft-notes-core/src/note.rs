@@ -166,7 +166,7 @@ pub enum Source {
     /// A file that was pasted, dropped or chosen.
     File(PathBuf),
     /// The bytes of a picture on the clipboard: a file of one of the formats. A bitmap is one with a `.bmp` file's header of
-    /// 14 bytes before it.
+    /// 14 bytes before it, which says nothing that is relied on.
     Pasted(Vec<u8>),
     /// One whose copy is there already. It only waits for its turn.
     Kept(Picture),
