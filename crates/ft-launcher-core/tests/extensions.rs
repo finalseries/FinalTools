@@ -3,7 +3,7 @@ use ft_actions_core::registry::Named;
 use ft_launcher_core::{
     catalog::EntryKey,
     placement::{Dpi, MonitorInfo, PlaceInput, RectPx},
-    session::{Action, ActionOutcome, Effect, Event, Extension, Key, MenuItem, Section, Session},
+    session::{Action, ActionOutcome, Command, Effect, Event, Extension, Key, MenuItem, Section, Session},
 };
 
 fn summon(s: &mut Session) {
@@ -87,6 +87,20 @@ fn extension_hides_first_learns_on_dispatch_and_keeps_pins_while_disabled() {
     s.handle(8, Event::RowMenu(0));
     s.handle(9, Event::MenuChosen { key: key.clone(), item: MenuItem::Unpin });
     assert_eq!(s.view().extensions[0].section, Section::Recent);
+}
+
+/// Two of one name, which are nowhere, are told apart by their numbers; one of another name needs none.
+#[test]
+fn pinned_extensions_of_one_name_have_numbers() {
+    let mut s = session();
+    let of = |key: &str, display| Extension { key: EntryKey::new(key), display, aliases: &[], glyph: 'x', leads: &[] };
+    let all = [of("a", "翻译"), of("b", "截图"), of("c", "翻译")];
+    s.replace_extensions(all.clone(), None);
+    for e in &all {
+        s.handle(3, Event::Command(Command::Pin(e.key.clone())));
+    }
+    assert_eq!(s.view().pins.len(), 3);
+    assert_eq!([0, 1, 2].map(|n| s.view().pinned_detail(n)), [Some("(1)"), None, Some("(3)")]);
 }
 
 #[test]

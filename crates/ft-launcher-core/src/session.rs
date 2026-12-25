@@ -383,7 +383,7 @@ impl View {
     }
 
     /// What tells pinned pick `n` from the other pinned ones whose name is the same as far as it surely shows: a part
-    /// of its name, or of where it is, that none of them has. `None` when the name is enough.
+    /// of its name, or of where it is, that none of them has, or its number. `None` when the name is enough.
     pub fn pinned_detail(&self, n: usize) -> Option<&str> {
         self.details.get(n)?.as_deref()
     }
@@ -410,8 +410,13 @@ impl View {
         let clash: Vec<bool> = (0..all.len()).map(|k| (0..all.len()).any(|o| o != k && alike(&all[o].0, &all[k].0))).collect();
         let small: Vec<String> = all.iter().zip(&clash).map(|(a, clash)| if *clash { folded(&a.1) } else { String::new() }).collect();
         let detail = |(k, l): (usize, &Line)| {
-            if !matches!(l, Line::Row(_)) || !clash[k] {
+            if !clash[k] {
                 return None;
+            }
+            if !matches!(l, Line::Row(_)) {
+                // Beside a file its name alone is enough, for the file has a folder; beside another of its kind it is not.
+                let same = |(o, other): (usize, &Line)| o != k && !matches!(other, Line::Row(_)) && alike(&all[o].0, &all[k].0);
+                return self.pins.iter().enumerate().any(same).then(|| format!("({})", k + 1));
             }
             // From all that have a detail, whatever they are called: beside it, nothing of the name need show.
             let others: Vec<&str> = (0..all.len()).filter(|&o| o != k && clash[o]).map(|o| small[o].as_str()).collect();
