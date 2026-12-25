@@ -870,8 +870,8 @@ impl Render for NotesView {
             .line_height(px(LINE))
             .text_color(t.text)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_drag_move::<DragNote>(|e, window, cx| still_held(e, window, cx))
-            .on_drag_move::<DragFolder>(|e, window, cx| still_held(e, window, cx))
+            .on_drag_move::<DragNote>(still_held)
+            .on_drag_move::<DragFolder>(still_held)
             .child(glass::ground(&t))
             .child(self.top(&t, window, cx))
             .child(

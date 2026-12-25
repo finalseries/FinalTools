@@ -265,12 +265,12 @@ pub fn picture_dib(dir: &Path, picture: &Picture) -> Option<Vec<u8>> {
     let image = picture_pixels(dir, picture)?;
     let (width, height) = image.dimensions();
     let mut pixels = image.into_raw();
-    for pixel in pixels.chunks_exact_mut(4) {
-        let alpha = u32::from(pixel[3]);
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let [red, green, blue, alpha] = *pixel;
+        let alpha = u32::from(alpha);
         let on_white = |c: u8| ((u32::from(c) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
-        // Red, green, blue; a bitmap has blue first.
-        let [red, green, blue] = [pixel[0], pixel[1], pixel[2]].map(on_white);
-        pixel.copy_from_slice(&[blue, green, red, 255]);
+        // A bitmap has blue first.
+        *pixel = [on_white(blue), on_white(green), on_white(red), 255];
     }
     dib::write(
         &ImageBody::new(width, height, pixels, Alpha::Padding)?,

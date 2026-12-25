@@ -803,9 +803,12 @@ fn cancel_drag() {
 
 /// Remembers where the person has the window (REQ-1105).
 fn remember_place(hwnd: HWND) {
-    if !is_open() || OPENING.with(|o| o.get()) {
-        return;
+    if is_open() && !OPENING.with(|o| o.get()) {
+        place_is(hwnd);
     }
+}
+
+fn place_is(hwnd: HWND) {
     // SAFETY: plain queries of our own window.
     let (minimised, maximised, dpi) = unsafe { (IsIconic(hwnd).as_bool(), IsZoomed(hwnd).as_bool(), GetDpiForWindow(hwnd).max(96)) };
     if minimised {
@@ -819,6 +822,13 @@ fn remember_place(hwnd: HWND) {
             state.kept.spot = spot.or(state.kept.spot);
         }
     });
+}
+
+/// The place the window got when it had none, which it comes back to though the person never moved it.
+fn first_place(hwnd: HWND) {
+    if on(|n| n.kept.spot.is_none()).unwrap_or(false) {
+        place_is(hwnd);
+    }
 }
 
 /// Writes down where the window is, and on which note.
@@ -923,6 +933,7 @@ pub(super) fn open(new: bool, launcher: Option<HWND>, opened: impl FnOnce()) -> 
     }
     dirty();
     if launcher.is_none() {
+        first_place(hwnd);
         return Started::Up;
     }
     let lost = || LOST.with(|l| l.get());
@@ -931,7 +942,10 @@ pub(super) fn open(new: bool, launcher: Option<HWND>, opened: impl FnOnce()) -> 
         check(hwnd, hwnd, lost()).map_err(|found| after_hide(found, lost()))
     });
     match up {
-        Ok(()) => Started::Up,
+        Ok(()) => {
+            first_place(hwnd);
+            Started::Up
+        }
         Err(why) => {
             if !was_open {
                 hide_now();
