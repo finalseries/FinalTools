@@ -53,6 +53,7 @@ One per plug-in, beside its program, in the plug-in's folder under the data fold
 | `entry` | string | A plain file name ending in `.exe`: ASCII letters, digits, `.`, `_`, `-`, not starting with `.`, no separator, not a device name, at most 128 bytes. Started from the plug-in's folder and nowhere else |
 | `panel` | boolean, optional | `true` when absent: choosing the plug-in opens its panel. `false`: it has none (`native.md`, section 1) |
 | `background` | boolean, optional | `false` when absent. `true`: kept running with FinalTools (`native.md`, section 4) |
+| `gauges` | boolean, optional | `false` when absent. `true`: shows something at the end of the input row (`gauges`, section 3), and 已安装 has the switch 在输入栏显示 for it. Only one with `background` does, since nothing else runs with no panel open. A host from before the field ignores it |
 | `large` | boolean, optional | `false` when absent. `true`: its panel gets a window as large as the management centre, 980 by 640 units instead of 640 by up to 408 (`panel.md`, section 2). A host from before the field ignores it |
 | `icon` | string, optional | A plain file name ending in `.png`, same rules as `entry` |
 
@@ -108,6 +109,7 @@ itself too. The messages about the process, `done` after each of the host's, and
 | `connect` | Show the person where that service is connected. As `reveal`: once for each `event`, while handling it. No answer | |
 | `picture { picture }` | An encoded image (PNG, JPEG, GIF, BMP, WebP; the host decodes) to show as a `picture` component | The image |
 | `notify { text, level }` | One line, up to 256 characters, shown outside the panel | |
+| `gauges { gauges }` | What the plug-in shows at the end of the input row, replacing what it showed before; none takes it away. Up to 5, each `{ icon, rings, text, badge, glow }` (below). With a panel open or not. Only to a host whose `hello` said `gauges` | The icons, one after another |
 | `close` | The plug-in is done; the host closes the panel and ends it | |
 
 **Requests** carry a number the plug-in chooses (`request`, distinct among its open requests); the answer carries
@@ -154,6 +156,13 @@ An `open` without `record` is a host from before records: a plug-in sends it no 
 would stop the plug-in for. A host from before `wait` and `after` ignores both: it sends at once and gives up after 15
 seconds. A plug-in saves when something changes and not at its `close`, where nothing but its own `close` is heard any
 more. How the record is kept on disk: `panel.md`, section 6.
+
+**A gauge** is an icon with up to two rings around it. `icon` is how many bytes of the payload are its picture (1 byte to 64
+KiB, at most 256 pixels a side); `rings`, the outer one first, each `{ value, level }`: 0 to 100, how far it is filled from the top clockwise, and
+`info`, `warning` or `error` for its colour; `text`, up to 64 characters on one line, what it says while the pointer is on it. No ring at all
+draws the icon faint: nothing is known. `badge`, up to 2 characters or none, tells it from another with the same icon, and `glow`, left out for none,
+says that something of it is over soon: `{ step, left, of, look }`, `step` 1 to 3, louder each; `left` of the `of` hours there were when it
+first asked to be seen; and `look`, `stripes` (the default, and what an unknown one is taken for), `crumble`, `dust`, `count` or `fuse`. What a ring counts is the plug-in's to say in the text. Where they stand: `panel.md`, section 5.
 
 **An address** is read by `ft_plugin_core::url::parse`, the one parser in the program (the update module sends its own
 requests through it), and must be `https://`, a host name in lower case, no port written, no
@@ -208,6 +217,7 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `text_area` | `value`, `placeholder`, `lines` (1 to 16 in sight, default 4) | `changed { id, value }` on each edit; `submitted { id, value }` on Ctrl+Enter, on a panel without `actions` |
 | `document` | `text` (up to 32,768 characters), formatted as below | `link_clicked { id, link }`: the address |
 | `actions` | `actions: [{ id, label, shortcut, enabled, danger }]` (1 to 24; `shortcut` empty or as below, `enabled` default on, `danger` default off) | `acted { id, action }` |
+| `dials` | `dials: [{ id, icon?, rings, title, subtitle, value, unit, level, label, note, lines, buttons, foot, pale }]` (1 to 5): cards about things of which a part is left (below) | `row_button { list, row, button }` for a button, the dial as the row |
 | `gallery` | `tiles: [{ id, picture?, label, state }]` (up to 200; `state` is `ready`, `busy` or `failed`), `columns` (1 to 8), `chosen` (a tile's id, or empty) | `tile_clicked { id, tile }` for a press, an arrow key that goes to the tile, and Enter |
 | `picture` | `picture` (`{ source: "file", file }` for a dropped file, which the host reads itself, or `{ source: "sent", picture }` for one the plug-in sent), `caption`, `large` (default off: for the picture the panel is about), `spots: [{ id, x, y, width, height, round }]` (up to 32, default none: places on it that are buttons, in parts of its own width and height from its top left corner; `round`, default off, is the ellipse in that box) | `spot_clicked { id, spot }` |
 | `icon` | `picture`, as above: a logo or a sign in a row, in its own colours, so the plug-in sends the one for the theme | |
@@ -250,6 +260,15 @@ and a gallery mark what the tree says is chosen and nothing else, so a plug-in t
 that has it, and one that does not leaves the old one marked. A select and a toggle do the same; a select is for more
 options than a choice has room for. An event for an option, a tile, a toggle, an action or a link the newest tree does not
 have, or has switched off, is not handed on; nor is one for a spot it does not have.
+
+**Dials** are cards about things of which a part is left, such as an allowance. In a card, from the top: up to two `rings`
+(each `{ value, level }`, as a gauge's, the outer one first) around `icon`, a picture source; `title`; `subtitle`; `value` with `unit`,
+the one number that counts, in the ring's red at `error`; `label`, what the number is of; `note`; up to 3 `lines`, each
+`{ left, right, level }`; up to 2 `buttons`, each `{ id, label, enabled, strong, glow }`; `foot`, in small letters. Every text may be empty and
+then takes no room. A line that is too long is cut off, so a plug-in breaks a long one itself. `strong` is for the one
+button the card is about, and `glow` says that what it offers is over soon, as on a gauge.
+`pale` (default off) draws the rings faint: what is known is old. No ring at all leaves the empty ways. A dial that has the
+same `id` in the same component of the next tree turns its rings from the old number to the new one.
 
 `arrows` is for the one choice a person makes again and again as they type, such as whom a question goes to. The first enabled
 choice that has it gets the keys, before a slider does. An older FinalTools leaves them to the caret, so such a plug-in has an

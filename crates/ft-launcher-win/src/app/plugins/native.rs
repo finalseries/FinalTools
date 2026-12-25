@@ -242,6 +242,10 @@ impl Running for Native {
         self.host.theme(dark);
         self.more()
     }
+    fn shown(&mut self) -> Result<Vec<Action>, Fault> {
+        self.host.shown();
+        self.more()
+    }
     fn app(&mut self, app: AppState) -> Result<Vec<Action>, Fault> {
         self.host.app(app);
         self.more()

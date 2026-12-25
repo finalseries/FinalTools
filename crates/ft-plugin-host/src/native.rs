@@ -197,7 +197,7 @@ impl Host {
             writer.stop();
         })?;
         let host = Host { process, job, out: started.outgoing, inbox, session: Session::new(limits), limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0 };
-        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark }, &[]));
+        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, gauges: true }, &[]));
         Ok(host)
     }
 
@@ -264,6 +264,11 @@ impl Host {
 
     pub fn theme(&mut self, dark: bool) {
         self.tell(|s| s.theme(dark));
+    }
+
+    /// The input window came up.
+    pub fn shown(&mut self) {
+        self.tell(Session::shown);
     }
 
     /// What was typed after the keyword, whole.
@@ -450,6 +455,7 @@ impl Host {
                 Some(Outgoing::Message(message, payload)) => (message, payload),
                 Some(Outgoing::Own(message)) => (message, Vec::new()),
                 Some(Outgoing::Theme(dark)) => break wire::encode(&ToProcess::Theme { dark }, &[]),
+                Some(Outgoing::Shown) => break wire::encode(&ToProcess::Shown, &[]),
                 None => return,
             };
             let frame = wire::to_plugin(&message, &payload);

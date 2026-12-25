@@ -66,6 +66,10 @@ pub struct Manifest {
     /// Whether its panel is better with more room than the launcher has, as one with a long list is.
     #[serde(default, skip_serializing_if = "is_no")]
     pub large: bool,
+    /// Whether it shows something at the end of the input row ([`crate::protocol::FromPlugin::Gauges`]), unless the
+    /// person turns that off. Only one kept in the background does: with no panel open nothing else runs.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub gauges: bool,
     /// A `.png` in the plug-in's folder, for the store and the result rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
@@ -118,6 +122,7 @@ pub struct Plugin {
     pub panel: bool,
     pub background: bool,
     pub large: bool,
+    pub gauges: bool,
     pub icon: Option<String>,
     pub app: Option<App>,
 }
@@ -139,6 +144,7 @@ impl Plugin {
             panel: self.panel,
             background: self.background,
             large: self.large,
+            gauges: self.gauges,
             icon: self.icon.clone(),
             app: self.app.clone(),
         }
@@ -369,6 +375,7 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
         panel: m.panel,
         background: m.background,
         large: m.large,
+        gauges: m.gauges,
         icon: m.icon.clone(),
         app: m.app.clone(),
     })
@@ -408,6 +415,7 @@ mod tests {
             panel: true,
             background: true,
             large: true,
+            gauges: true,
             icon: Some("icon.png".into()),
             app: Some(app("gmail", &["GMAIL_FETCH_EMAILS"])),
         }
@@ -454,7 +462,7 @@ mod tests {
         let p = decode(&encode(&good())).unwrap();
         assert_eq!(p.id, "echo");
         assert_eq!(p.version, Version { major: 0, minor: 1, patch: 0 });
-        assert_eq!((p.panel, p.background, p.large), (true, true, true));
+        assert_eq!((p.panel, p.background, p.large, p.gauges), (true, true, true, true));
         assert_eq!(p.to_manifest(), good());
     }
 
@@ -462,9 +470,10 @@ mod tests {
     fn the_smallest_manifest_has_a_panel_no_background_and_no_icon() {
         let text = r#"{"api":2,"id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.exe"}"#;
         let p = decode(text).unwrap();
-        assert_eq!((p.panel, p.background, p.large), (true, false, false));
+        assert_eq!((p.panel, p.background, p.large, p.gauges), (true, false, false, false));
         assert_eq!(encode(&p.to_manifest()).matches("background").count(), 0, "what is as usual is not written");
         assert_eq!(encode(&p.to_manifest()).matches("large").count(), 0);
+        assert_eq!(encode(&p.to_manifest()).matches("gauges").count(), 0);
         assert_eq!(p.icon, None);
         assert_eq!(p.description, "");
     }

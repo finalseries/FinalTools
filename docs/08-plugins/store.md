@@ -308,7 +308,7 @@ those an update waits for under 有更新, the others under 已安装, each with
 已停用 / 无法加载 / 需要更新插件), and the way to the store. Beside 有更新 stands 全部更新 (section 5) while there is one it would bring in and nothing is searched for; no question comes first, since these are the updates that come unasked while 自动更新插件 is on. How many updates wait stands beside 已安装 among the pages. One is always
 chosen: the one the person came for, else the first. A search that finds none offers to look in the store, and with no plug-in at all
 the page leads there. For the one chosen: its name, version and 在商店查看, 启用, the switch 在后台运行 for one made
-to run all the time, its memory and 结束 while it runs (`native.md`, section 5), the keywords field
+to run all the time and 在输入栏显示 for one that shows something there, its memory and 结束 while it runs (`native.md`, section 5), the keywords field
 with 保存关键字 (Enter saves too; a refusal shows under the
 field, Esc puts the saved text back) and 恢复默认关键字, then 移除…, which asks inline (确定移除…,
 移除 and 取消, the keyboard on 取消). Under it, where it does not scroll away: 打开, and 更新 beside whether the new version runs all the
