@@ -5,6 +5,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use common::{ids, picture};
+use ft_notes_core::edit::Editor;
 use ft_notes_core::file::{read_folders, read_note, write_note};
 use ft_notes_core::fragment::Fragment;
 use ft_notes_core::library::{FolderError, Place, TRASH_DAYS};
@@ -562,7 +563,7 @@ fn req_1116_pictures_come_into_a_note_that_was_left() {
         let done = notes.insert_pictures(id, at(1), spot, new);
         assert_eq!(done, Some(Ok(line..line + 1)));
     }
-    // REQ-1113: they were asked for before the window was closed.
+    // REQ-1113: the window was closed when they came.
     let open = notes.open(id).unwrap();
     assert!(!open.can_undo() && !open.waits());
     disk.settle(&mut notes, at(1));
@@ -627,6 +628,52 @@ fn req_1123_a_copied_picture_stays_until_something_else_is_copied() {
     notes.copied([]);
     disk.settle(&mut notes, at(0));
     assert!(disk.pictures.is_empty() && !notes.can_paste(digest(1)));
+}
+
+/// Another note is shown when the picture comes: what was selected is still selected when the user is back.
+#[test]
+fn req_1116_a_picture_for_a_note_that_is_not_shown_leaves_what_is_selected() {
+    let (mut notes, _) = started();
+    let id = notes.create(None, at(0));
+    let edit = |e: &mut Editor| {
+        e.type_text("abc").unwrap();
+        e.select_all();
+        (e.spot(), e.selection())
+    };
+    let (spot, selected) = notes.edit(id, at(0), edit).unwrap();
+    notes.leave(id);
+    let new = vec![picture(1)];
+    assert_eq!(notes.insert_pictures(id, at(1), spot, new), Some(Ok(1..2)));
+    assert_eq!(notes.open(id).unwrap().selection(), selected);
+}
+
+/// REQ-1113: the window is closed and opened again before the picture comes. It comes in while the user works in the note, so
+/// it is a step like the others, and all of them can be undone in turn.
+#[test]
+fn a_picture_that_comes_after_the_window_was_opened_again_can_be_undone() {
+    let (mut notes, _) = started();
+    let id = notes.create(None, at(0));
+    let edit = |e: &mut Editor| {
+        e.type_text("a").unwrap();
+        e.spot()
+    };
+    let spot = notes.edit(id, at(0), edit).unwrap();
+    notes.close();
+    assert!(!notes.open(id).unwrap().can_undo());
+    notes.edit(id, at(1), |e| e.type_text("b").unwrap());
+    let new = vec![picture(1)];
+    assert_eq!(notes.insert_pictures(id, at(1), spot, new), Some(Ok(1..2)));
+    notes.edit(id, at(1), |e| e.type_text("c").unwrap());
+    let words = |e: &Editor| e.lines()[0].words().unwrap().text.clone();
+    notes.edit(id, at(1), |e| {
+        assert_eq!((words(e).as_str(), e.lines().len()), ("bca", 2));
+        assert!(e.undo());
+        assert_eq!((words(e).as_str(), e.lines().len()), ("ba", 2));
+        assert!(e.undo());
+        assert_eq!((words(e).as_str(), e.lines().len()), ("ba", 1));
+        assert!(e.undo() && !e.can_undo());
+        assert_eq!(words(e), "a");
+    });
 }
 
 /// Another note had it too, and can only have it back by undoing.

@@ -299,7 +299,8 @@ impl Notes {
         let closed = !matches!(self.contents.get(&id)?, Content::Open(_));
         let editor = self.any_editor(id)?;
         let before = editor.revision();
-        let result = editor.insert_pictures(spot, pictures);
+        // The user has gone on to something else, so the caret and what is selected stay.
+        let result = editor.insert_pictures(spot.without_caret(), pictures);
         if editor.revision() != before {
             if !trashed {
                 self.library.touch(id, now.date);
@@ -309,7 +310,7 @@ impl Notes {
         if self.is_unused(id) {
             self.drop_blank(id);
         } else if closed {
-            // REQ-1113: what was asked for before the window was closed cannot be undone after that.
+            // REQ-1113: a note has undo steps only while the window is open, or since it was opened again.
             self.put_away(id);
         }
         Some(result)
