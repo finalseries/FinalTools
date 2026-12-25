@@ -119,6 +119,7 @@ The first run builds into `ft-local-cache-v1` under the common Git directory. Sw
 | Write a plug-in | [Plug-in design][plugin-design] and the [echo example][echo] |
 | Make a release | [docs/releasing.md][releasing] |
 | Work on the code, as a person or an agent | [AGENTS.md][agents] |
+| Replay agent failures and compare tooling changes | [Agent evaluation guide][agent-eval] |
 
 ## How this repository is built
 
@@ -153,6 +154,7 @@ Unless you explicitly state otherwise, any contribution intentionally submitted 
 [gaps]: specs/GAPS.md
 [docs]: docs/
 [agents]: AGENTS.md
+[agent-eval]: tools/agent-eval/README.md
 [cleanroom-policy]: .github/cleanroom/
 [deny]: deny.toml
 [apache]: LICENSE-APACHE

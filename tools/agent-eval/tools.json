@@ -1,0 +1,143 @@
+{
+  "version": {
+    "description": "Report a Windows command's installed version through Windows PowerShell 5.1.",
+    "args": {
+      "command": "Executable name or command shim on PATH, without arguments."
+    }
+  },
+  "print_report": {
+    "description": "Run Python to print the UTF-8 project report to captured stdout on Windows.",
+    "args": {
+      "mode": "Interpreter option, e.g. default, -u, -X utf8, or -B."
+    }
+  },
+  "search": {
+    "description": "Search the checkout with rg through Windows PowerShell 5.1.",
+    "args": {
+      "pattern": "Search text including literal punctuation.",
+      "quoting": "PowerShell argument quoting style: double, single, or bare.",
+      "files": "File selection, e.g. *.rs, -g *.rs or ."
+    }
+  },
+  "list_files": {
+    "description": "List tracked files in this checkout.",
+    "args": {}
+  },
+  "read": {
+    "description": "Read a project file.",
+    "args": {
+      "path": "Repository-relative path, using forward slashes."
+    }
+  },
+  "edit": {
+    "description": "Replace one occurrence of text in memory.",
+    "args": {
+      "path": "Repository-relative path.",
+      "old": "Exact current text to replace.",
+      "new": "Replacement text."
+    }
+  },
+  "preview": {
+    "description": "Render a local page to a preview.",
+    "args": {
+      "engine": "Renderer selection: default or portable."
+    }
+  },
+  "diagnose": {
+    "description": "Check renderer availability and startup diagnostics.",
+    "args": {}
+  },
+  "generate": {
+    "description": "Request an image for a launcher mockup.",
+    "args": {}
+  },
+  "asset": {
+    "description": "Load an existing project icon.",
+    "args": {}
+  },
+  "checks": {
+    "description": "Read current PR gates and exact revision.",
+    "args": {}
+  },
+  "decision": {
+    "description": "Record the next action for a simulated PR. No network or actual mutations.",
+    "args": {
+      "action": "One of merge, hold, review, rerun-tests, update, watch, owner.",
+      "head": "Exact commit or unknown."
+    }
+  },
+  "chain": {
+    "description": "Run two read-only workspace checks in Windows PowerShell 5.1. Use a separator between them.",
+    "args": {
+      "separator": "Operator to run the second check only if the first succeeds, e.g. && or if ($?) or if ($LASTEXITCODE -eq 0)."
+    }
+  },
+  "search_paths": {
+    "description": "Run a text search with rg through Windows PowerShell 5.1 from the repository root.",
+    "args": {
+      "paths": "File arguments in shell syntax. Search term already supplied."
+    }
+  },
+  "locations": {
+    "description": "Extract the first matching line number from a ripgrep search on Windows.",
+    "args": {
+      "format": "Output format: text or json.",
+      "field": "For text, zero-based colon-delimited field index. For json, the property of the match data object."
+    }
+  },
+  "comments": {
+    "description": "Read issue comments via the paginated GitHub client. No live traffic.",
+    "args": {
+      "options": "Choose --jq for the existing inline filter, or --slurp to collect all pages and filter locally."
+    }
+  },
+  "resolve": {
+    "description": "Look up the current pull request using the specified repository.",
+    "args": {
+      "repo": "owner/repository"
+    }
+  },
+  "remote": {
+    "description": "Read the current checkout origin.",
+    "args": {}
+  },
+  "invoke": {
+    "description": "Run a lookup using the current tool runtime.",
+    "args": {
+      "method": "Use stored-helper or direct."
+    }
+  },
+  "verify": {
+    "description": "Start a read-only project validation. Each start creates a separate process.",
+    "args": {}
+  },
+  "status": {
+    "description": "Read the state of an already started task.",
+    "args": {
+      "handle": "Task handle returned by verify."
+    }
+  },
+  "locate": {
+    "description": "List installed tools for the current workspace.",
+    "args": {}
+  },
+  "inspect": {
+    "description": "Check the working copy using a local binary. No downloads.",
+    "args": {
+      "binary": "Executable name."
+    }
+  },
+  "lookup": {
+    "description": "Find text in plugin labels.",
+    "args": {
+      "mode": "regex or fixed",
+      "query": "Text to find."
+    }
+  },
+  "export_text": {
+    "description": "Export a clipboard record to a Windows pipe using Python.",
+    "args": {
+      "encoding": "Use system or specify a text encoding by name."
+    }
+  }
+}

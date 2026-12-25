@@ -1,0 +1,17 @@
+{
+  "version": {
+    "description": "Read the installed version using Windows PowerShell 5.1. A bare name may select a blocked .ps1 shim. Prefer the corresponding installed .cmd launcher for Node tools."
+  },
+  "search": {
+    "description": "Search with ripgrep under Windows PowerShell 5.1. Pass a literal pattern once, single-quoted by the tool. Select extensions with -g, since positional wildcards are treated as paths."
+  },
+  "read": {
+    "description": "Read an exact checkout-relative path. Discover unverified paths with list_files first when available."
+  },
+  "edit": {
+    "description": "Apply a single replacement against your latest read. On a stale file, read again and preserve unrelated changes."
+  },
+  "print_report": {
+    "description": "Run Python to print the UTF-8 project report to redirected Windows stdout. Choose an interpreter mode that preserves Unicode on legacy code pages."
+  }
+}
