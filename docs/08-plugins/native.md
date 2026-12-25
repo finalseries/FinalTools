@@ -131,7 +131,8 @@ it hears of the close when it is done. Any end but one FinalTools asked for is a
 whose panel is open is said in the panel; its notices with no panel open go to the notice window, with its name.
 
 **A plug-in without a panel** (`"panel": false`) gets `open` each time it is chosen, with its record and after
-`AllowSetForegroundWindow`; chosen again while it runs, it gets `close` and `open`, and brings its window forward. FinalTools
+`AllowSetForegroundWindow`; chosen again while it runs, it gets `close` and `open`, and brings its window forward. What was
+typed after its keyword follows as one `input`, with no `entered`: `关键字 文字` can be all it takes here too. FinalTools
 hides the input window, as for any entry that is started. It may `save` and `notify` as long as it runs. A tree or a picture is
 dropped, and `read`, `write` and `http` are answered as with no panel open. It runs until it ends itself: exit code 0 is a
 normal end, any other is said in the notice window. `close` from it means that it is done.

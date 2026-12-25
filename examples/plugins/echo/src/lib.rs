@@ -21,7 +21,7 @@
 //! own and the theme; `!tick <n>` sends `n` notices and a tree from a thread, a few milliseconds apart; `!chatter` sends
 //! trees from a thread without end; `!print` prints; `!exit [code]` ends the process; `!child` starts a program that waits and
 //! shows its number, `!outlive` one that stays when the plug-in ends; `!later <file>` reveals from a thread, a moment
-//! after. A plug-in with no panel is typed nothing: the command in `on-open.txt` in its folder is carried out at each `Open`.
+//! after. The command in `on-open.txt` in its folder is carried out at each `Open`, also where nothing is typed.
 
 use ft_plugin_guest::core::manifest::plugin_url;
 use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
