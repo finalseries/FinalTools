@@ -7,6 +7,7 @@
 //! summon   <combination>     the summon hotkey
 //! capture  <combination>     the capture's hotkey
 //! take_back                  抢回呼出快捷键 on
+//! pins                       a first install: the first plug-ins of 快速设置 are pinned
 //! plugin   <id>              a plug-in to install from the store
 //! starts   <n>               written by this module: the starts at which the plug-ins could not be had
 //! ```
@@ -20,11 +21,16 @@ use std::path::Path;
 use std::time::Duration;
 
 use ft_common::summon::Hotkey;
+use ft_launcher_core::catalog::EntryKey;
+use ft_launcher_core::persist::USER_DATA_FILE;
+use ft_launcher_core::session::PIN_PLACE;
 use ft_launcher_core::settings::Settings;
+use ft_launcher_core::user::UserData;
 use ft_prefs_core::groups::{self, Group, Value};
 use ft_prefs_core::prefs::Prefs;
 
 use super::shot_settings;
+use crate::centre::guide;
 use crate::storage::Store;
 use crate::takeback::{pack, unpack};
 use crate::util::log;
@@ -43,6 +49,7 @@ pub(super) struct Choices {
     pub(super) summon: Option<Hotkey>,
     pub(super) capture: Option<Hotkey>,
     pub(super) take_back: bool,
+    pub(super) pins: bool,
     pub(super) plugins: Vec<String>,
     pub(super) starts: u32,
 }
@@ -57,6 +64,7 @@ impl Choices {
                 ("summon", v) => c.summon = hotkey(v),
                 ("capture", v) => c.capture = hotkey(v),
                 ("take_back", _) => c.take_back = true,
+                ("pins", _) => c.pins = true,
                 ("plugin", id) if ft_plugin_core::manifest::is_id(id) && c.plugins.len() < MAX_PLUGINS && !c.plugins.iter().any(|p| p == id) => {
                     c.plugins.push(id.to_string());
                 }
@@ -72,6 +80,9 @@ impl Choices {
         let mut text = hotkey("summon", self.summon) + &hotkey("capture", self.capture);
         if self.take_back {
             text.push_str("take_back\n");
+        }
+        if self.pins {
+            text.push_str("pins\n");
         }
         for id in &self.plugins {
             text.push_str(&format!("plugin\t{id}\n"));
@@ -169,6 +180,23 @@ pub(super) fn take_hotkeys(store: &Store, settings: &mut Settings, prefs: &mut P
     let waits = left.summon.is_some() || left.capture.is_some() || left.take_back;
     log(if waits { "setup: hotkeys chosen in the installer could not all be saved; they wait for the next start" } else { "setup: the hotkeys chosen in the installer are taken over" });
     write(store.dir(), &left);
+}
+
+/// The pins of a first install, in `user` and saved. Where the person's own data is there already, from an install before
+/// it or a copy that was not installed, what they pinned stands and nothing is added.
+pub(super) fn take_pins(store: &Store, user: &mut UserData) {
+    let dir = store.dir();
+    let Some(chosen) = read(dir).filter(|c| c.pins) else { return };
+    if !dir.join(USER_DATA_FILE).exists() && *user == UserData::default() {
+        guide::PLUGINS[..guide::PINNED].iter().for_each(|(id, ..)| user.pin(&super::plugins::pin_key(id)));
+        user.pin(&EntryKey::new(PIN_PLACE));
+        store.save_user_data(user);
+        // Not on disk yet: the next start does it again.
+        if !store.flush(WRITTEN_WITHIN) || !dir.join(USER_DATA_FILE).exists() {
+            return;
+        }
+    }
+    write(dir, &Choices { pins: false, ..chosen });
 }
 
 /// The plug-ins the person chose and does not have yet; none that was tried as often as it is.
@@ -300,8 +328,34 @@ mod tests {
     fn the_installers_lines_are_read_and_others_left_out() {
         let text = format!("\u{feff}summon\t{}\r\ncapture\t7\r\ntake_back\r\nplugin\ttinyimg\r\nplugin\t../x\r\nplugin\ttinyimg\r\nwhat\t1\r\n", pack(K));
         let c = Choices::parse(&text);
-        assert_eq!(c, Choices { summon: Some(K), capture: None, take_back: true, plugins: vec!["tinyimg".into()], starts: 0 });
+        assert_eq!(c, Choices { summon: Some(K), capture: None, take_back: true, plugins: vec!["tinyimg".into()], ..Choices::default() });
         assert_eq!(Choices::parse("summon\tx\nsummon\n"), Choices::default());
+    }
+
+    #[test]
+    fn a_first_install_pins_once_and_never_over_what_the_person_has() {
+        let dir = folder("pins");
+        let file = dir.join(FILE);
+        std::fs::write(&file, "pins\nplugin\tvolume\n").unwrap();
+        let store = Store::open(&dir).unwrap();
+        let mut user = store.load_user_data();
+        take_pins(&store, &mut user);
+        let keys = ["plugin|volume", "plugin|display", "plugin|localsend", PIN_PLACE];
+        assert_eq!(user.pinned.iter().map(|k| k.as_str()).collect::<Vec<_>>(), keys);
+        assert_eq!(store.load_user_data(), user, "on disk");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "plugin\tvolume\n", "the plug-in still waits");
+
+        // Unpinned since, and installed anew over the same data.
+        user.unpin(&user.pinned[0].clone());
+        store.save_user_data(&user);
+        assert!(store.flush(WRITTEN_WITHIN));
+        std::fs::write(&file, "pins\n").unwrap();
+        let mut again = store.load_user_data();
+        take_pins(&store, &mut again);
+        assert_eq!(again, user);
+        assert!(!file.exists());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -97,7 +97,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::mpsc;
 
 use ft_launcher_core::catalog::EntryKey;
-use ft_launcher_core::session::Extension;
+use ft_launcher_core::session::{Extension, PIN_PLACE};
 use ft_plugin_core::manifest::{App, Plugin};
 use ft_plugin_core::protocol::{AppState, FileId, FileOutcome, Header, HttpOutcome, Level, Method, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome, MAX_GAUGES};
 use ft_plugin_core::ui::{self as pui, Kind, Node, TextStyle, Tree};
@@ -105,7 +105,7 @@ use ft_plugin_core::url::Url;
 use ft_plugin_core::wire::{HEADER, MAX_JSON, MAX_PAYLOAD};
 use ft_plugin_host::{Action, Dropped, Limits};
 use ft_ui::gauge::Gauge;
-use ft_ui::input_window::{Line as SceneLine, Marked};
+use ft_ui::input_window::{Face, Line as SceneLine, Marked};
 use ft_ui::picture::Picture;
 use ft_ui::plugin_panel::{self, Notice, PanelEvent, PanelScene};
 
@@ -813,13 +813,33 @@ pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
 }
 
 /// What the pin of plug-in `id` is kept as.
-fn pin_key(id: &str) -> EntryKey {
+pub(super) fn pin_key(id: &str) -> EntryKey {
     EntryKey::new(format!("{PIN_PREFIX}{id}"))
 }
 
 const PIN_PREFIX: &str = "plugin|";
 /// A piece of a puzzle, for one without an icon.
 const PLUGIN_GLYPH: char = '\u{EA86}';
+/// What a press on the empty place among the pins says.
+pub(super) const HOW_TO_PIN: &str = "在应用、动作或插件上按右键，选「固定」，它就会出现在这里。";
+
+/// The icon of a plug-in a first install pins, until its own is here.
+fn first_icon(id: &str) -> Option<Picture> {
+    macro_rules! icon {
+        ($file:literal) => {{
+            const TEXT: &[u8] = include_bytes!(concat!("../../../../assets/plugins/", $file));
+            static PNG: [u8; crate::base64::decoded_len(TEXT)] = crate::base64::decode(TEXT);
+            thread_local!(static ICON: Option<Picture> = Picture::from_encoded(&PNG));
+            ICON.with(Clone::clone)
+        }};
+    }
+    match id {
+        "volume" => icon!("volume-72.png.b64"),
+        "display" => icon!("display-72.png.b64"),
+        "localsend" => icon!("localsend-72.png.b64"),
+        _ => None,
+    }
+}
 
 /// The plug-in a pin stands for, if it is one's.
 pub fn id_of(key: &EntryKey) -> Option<&str> {
@@ -2411,10 +2431,39 @@ impl Plugins {
         there.map(|p| Extension { key: pin_key(&p.id), display: p.name.clone().into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] }).collect()
     }
 
+    /// The same, and what a first install pins besides: the plug-ins that are not here, each of which keeps its place, a
+    /// press on it installing it ([`fetch`]), and the empty place ([`PIN_PLACE`]).
+    pub fn pins(&self) -> Vec<Extension> {
+        let mut all = self.pinnable();
+        for (id, name, _) in settings::guide::PLUGINS[..settings::guide::PINNED].iter().filter(|(id, ..)| self.is_missing(id)) {
+            all.push(Extension { key: pin_key(id), display: format!("{name} · 按一下安装").into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] });
+        }
+        all.push(Extension { key: EntryKey::new(PIN_PLACE), display: "固定应用或插件".into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] });
+        all
+    }
+
+    /// Whether plug-in `id` is one a first install pins, and is not here. One that is switched off is here.
+    pub fn is_missing(&self, id: &str) -> bool {
+        settings::guide::PLUGINS[..settings::guide::PINNED].iter().any(|(p, ..)| *p == id)
+            && !self.runtime.plugins().iter().any(|p| p.id == id)
+            && !with_live(|l| l.found.iter().any(|f| f.id == id && f.plugin.is_ok())).unwrap_or(false)
+    }
+
     /// What the plug-in of row `row` for `text` is pinned by.
     pub fn key_of_row(&self, row: usize, text: &str) -> Option<EntryKey> {
         let m = self.matches(text).into_iter().nth(row)?;
         self.runtime.plugins().get(m.index).map(|p| pin_key(&p.id))
+    }
+
+    /// What the pin of plug-in `id` shows; `None` for one without an icon.
+    pub fn pin_face(&self, id: &str) -> Option<Face> {
+        if pin_key(id).as_str() == PIN_PLACE {
+            Some(Face::Place)
+        } else if self.is_missing(id) {
+            first_icon(id).map(Face::Waits)
+        } else {
+            self.icon(id).map(Face::Tile)
+        }
     }
 
     /// The icon of plug-in `id`.
@@ -3527,6 +3576,25 @@ mod panel_tests {
             lines.map(|l| matches!(l, SceneLine::Row { pinned: true, .. })).collect()
         };
         assert_eq!((pins(&[]), pins(&[key])), (vec![false, false], vec![true, false]));
+    }
+
+    #[test]
+    fn a_first_installs_pin_keeps_its_place_until_the_plugin_is_there() {
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let h = scripted_among(vec![Plugin { name: "音量".into(), ..plugin("volume", &["yl"]) }], Box::new(|_, _| Ok(vec![])));
+        let of = |id: &str| h.p.pins().into_iter().find(|e| id_of(&e.key) == Some(id));
+        // Not in the store's list yet, and there all the same: its own name and icon.
+        assert_eq!(of("volume").unwrap().display, "音量");
+        let gone = of("display").unwrap();
+        assert!(gone.display.starts_with("显示器亮度 · "));
+        assert_eq!(h.p.pins().last().map(|e| e.key.as_str().to_string()).as_deref(), Some(PIN_PLACE));
+        for (id, ..) in &settings::guide::PLUGINS[..settings::guide::PINNED] {
+            assert!(first_icon(id).is_some_and(|p| p.size() == (72, 72)), "{id}");
+        }
+        assert!(matches!(h.p.pin_face("display"), Some(Face::Waits(_))) && matches!(h.p.pin_face("+"), Some(Face::Place)));
+        assert!(h.p.pin_face("volume").is_none(), "here, without an icon");
+        assert!(of("localsend").is_some() && of("tinyimg").is_none() && !h.p.pinnable().iter().any(|e| e.key == gone.key));
+        assert!(h.p.is_missing("display") && !h.p.is_missing("volume") && !h.p.is_missing("tinyimg"));
     }
 
     #[test]
@@ -7778,6 +7846,19 @@ pub(super) fn drain() {
 pub(super) fn whole(data_dir: &Path) -> Vec<String> {
     let listed = install::scan(&StdFs, &install::folder(data_dir)).unwrap_or_default();
     listed.into_iter().filter(|f| f.plugin.is_ok()).map(|f| f.id).collect()
+}
+
+/// Installs the plug-in of a pin that is not here, through the store, as the installer's are: what came of it is said
+/// in a notice.
+pub(super) fn fetch(id: &str) {
+    let name = settings::guide::plugin_name(id);
+    say(&format!("正在安装插件「{name}」，装好后就能使用。"));
+    with_live(|l| {
+        if !l.wanted.setup.iter().any(|w| w == id) {
+            l.wanted.setup.push(id.to_string());
+        }
+    });
+    act(PluginsAct::Want(id.to_string()));
 }
 
 /// The plug-ins chosen in the installer that are not here yet. Where no store is reached, in a development build or

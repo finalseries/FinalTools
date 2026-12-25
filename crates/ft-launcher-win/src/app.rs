@@ -28,6 +28,7 @@ use ft_launcher_core::chip;
 use ft_common::placement::{enlarged, launcher_left, LARGE_PANEL_SURFACE, PIN_CELL_DIP};
 use ft_launcher_core::placement::{pins_left, slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
+use ft_launcher_core::session::PIN_PLACE;
 use ft_launcher_core::session::{
     Action, ActionOutcome, ActionRow, ActionSettings, AllowAll, Attachment, Choice, Command, Confirm, Copied, Effect, Event, Failure, Key,
     LaunchOutcome, Line, MenuItem, Notice, PastedPaths, Pick, Power, Rgb, Section, Session, Spot, Status, SummonGate, TargetState, Tool, WindowItem,
@@ -619,7 +620,7 @@ pub fn run(opts: Options) -> i32 {
     // once more: one cutoff then gives what the program starts on and what the startup notice says, together. A
     // change accepted after the cutoff reaches the program through its link, as any change to a file does.
     let _ = store.load_settings();
-    let user = store.load_user_data();
+    let mut user = store.load_user_data();
     let _ = store.load_clip_settings();
     let _ = store.load_action_settings();
     let _ = store.load_prefs();
@@ -635,6 +636,7 @@ pub fn run(opts: Options) -> i32 {
     });
     let Start { mut settings, clip: clip_settings, actions: action_settings, mut prefs, report } = store.cutoff();
     setup::take_hotkeys(&store, &mut settings, &mut prefs);
+    setup::take_pins(&store, &mut user);
     pr9::start_log(&opts.data_dir, prefs.verbose_log);
     // 04's PR 9: a reset clipboard group removes nothing already recorded until the person confirms it.
     pr9::hold_from(&opts.data_dir, &report);
@@ -671,7 +673,7 @@ pub fn run(opts: Options) -> i32 {
     let apps = crate::composio::Apps::new(&opts.data_dir, ft_update_core::manifest::user_agent(opts.update.version));
     let mut plugins = plugins::Plugins::scanned(plugin_scan(&opts.data_dir), plugin_wake(h.hwnd.0 as isize), apps.clone());
     plugins.set_dark(dark(&prefs, look));
-    session.replace_plugins(plugins.pinnable());
+    session.replace_plugins(plugins.pins());
     let palette: theme::Palette = resolved.into();
     let high_contrast = resolved.look == ft_prefs_core::palette::Look::HighContrast;
     crate::dialogs::palette_changed(palette, resolved.disabled.into(), high_contrast);
@@ -817,7 +819,8 @@ pub fn run(opts: Options) -> i32 {
     shot::start(h.hwnd);
     shot_settings::install();
     // The input window's plug-ins were read before the store's start put back or cleared what an unfinished step left:
-    // read again once it has.
+    // read again once it has. Which are switched off is known only now.
+    with(|a| a.session.replace_plugins(a.plugins.pins()));
     plugins_changed();
     tray::install(h.hwnd, WM_TRAY);
     tray_sync();
@@ -3080,7 +3083,13 @@ fn apply(effect: Effect) {
         // 08-plugins: the pin of a plug-in, opened as its row is.
         Effect::OpenPlugin(key) => {
             if let Some(id) = plugins::id_of(&key) {
-                gui::open_plugin(id);
+                if key.as_str() == PIN_PLACE {
+                    hold_or_show(plugins::HOW_TO_PIN);
+                } else if with(|a| a.plugins.is_missing(id)).unwrap_or(false) {
+                    plugins::fetch(id);
+                } else {
+                    gui::open_plugin(id);
+                }
             }
         }
         Effect::Run { ticket, action } => {
@@ -5668,8 +5677,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                             }
                             Pick::Extension(row) => {
                                 let e = &row.extension;
-                                let icon = plugins::id_of(&e.key).and_then(|id| a.plugins.icon(id));
-                                let face = icon.map_or(Face::Glyph(e.glyph), |icon| Face::Icon(Some(icon)));
+                                let face = plugins::id_of(&e.key).and_then(|id| a.plugins.pin_face(id)).unwrap_or(Face::Glyph(e.glyph));
                                 (e.display.to_string(), face, false)
                             }
                             Pick::Action(row) => {

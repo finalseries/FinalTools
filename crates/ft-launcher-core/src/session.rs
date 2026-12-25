@@ -76,6 +76,10 @@ pub struct Row {
     pub highlights: Vec<u32>,
 }
 
+/// What an empty place among the pins is kept as: a first install puts one after its pins, and the first thing the
+/// person pins takes it away. No plug-in has this id.
+pub const PIN_PLACE: &str = "plugin|+";
+
 /// Host-provided names are indexed just like built-ins. Keys stay stable across replacements. The host's plug-ins
 /// ([`Session::replace_plugins`]) are only to be pinned.
 #[derive(Clone, Debug)]
@@ -2255,6 +2259,10 @@ impl Session {
                     return;
                 }
                 self.user.pin(&key);
+                // Whoever pins something knows that it can be done.
+                if key.as_str() != PIN_PLACE {
+                    self.user.unpin(&EntryKey::new(PIN_PLACE));
+                }
             }
             Command::Unpin(key) => self.user.unpin(&key),
             Command::MovePinned { key, to } => self.user.move_pinned(&key, to),
