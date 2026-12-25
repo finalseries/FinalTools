@@ -132,6 +132,19 @@ fn runs(pid: u32) -> bool {
     String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
 }
 
+/// Whether process `pid` still runs once given a moment to end: Windows ends the processes of a job after
+/// `TerminateJobObject` returned, not before.
+fn still_runs(pid: u32) -> bool {
+    let give_up = Instant::now() + Duration::from_secs(5);
+    while runs(pid) {
+        if Instant::now() > give_up {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
 fn child_of(run: &mut Run, command: &str) -> u32 {
     run.type_in(command);
     let shown = run.shown();
@@ -409,8 +422,9 @@ fn what_it_started_ends_with_it_unless_started_to_stay() {
     run.host.input("!exit");
     let end = run.ended();
     let stayed = runs(free);
+    let held_still = still_runs(held);
     let _ = Command::new("taskkill").args(["/f", "/pid", &free.to_string()]).output();
-    assert_eq!((end, runs(held), stayed), (End::Exited, false, true));
+    assert_eq!((end, held_still, stayed), (End::Exited, false, true));
 }
 
 #[test]
