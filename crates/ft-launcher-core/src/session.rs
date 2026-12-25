@@ -271,19 +271,27 @@ fn telling_part(path: &str, others: &[String]) -> String {
                     parts.push(shortest(a, b, o));
                 }
             }
+            // One place for those that touch.
             parts.sort_unstable();
+            parts.dedup_by(|next, kept| {
+                let touches = next.0 <= kept.1;
+                if touches {
+                    kept.1 = kept.1.max(next.1);
+                }
+                touches
+            });
         }
     }
+    // The separators put at the ends are not of the path.
+    let last = own.len() - 1;
     let mut out = String::new();
-    let mut after = 0;
-    for (from, to) in parts {
-        if from > after {
+    for &(from, to) in &parts {
+        if from > 0 {
             out.push('…');
         }
-        out.extend(&shown[from.max(after).max(1)..to.max(after).min(own.len() - 1)]);
-        after = after.max(to);
+        out.extend(&shown[from.max(1)..to.min(last)]);
     }
-    if after < own.len() {
+    if parts.last().is_some_and(|p| p.1 <= last) {
         out.push('…');
     }
     out
@@ -2482,4 +2490,49 @@ fn actions_off() -> ActionSettings {
     let named = NAMED.iter().map(|r| Builtin::from(r.action));
     let content = CONTENT.iter().map(|r| Builtin::from(r.kind));
     ActionSettings { bring_in: BringIn::Off, engines: Vec::new(), disabled: named.chain(content).collect(), ..ActionSettings::default() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Paths made of a few characters in long repeats, so that they are in one another in every way: no two of them are
+    /// shown the same, whatever sets them apart.
+    #[test]
+    fn a_telling_part_is_never_the_same_for_two() {
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut roll = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let same = "字".repeat(30);
+        let mut sets = vec![vec![format!("D:\\{same}甲"), format!("D:\\{same}乙"), format!("D:\\{same}甲丙\\字{same}甲")]];
+        for _ in 0..3000 {
+            let mut set: Vec<String> = Vec::new();
+            while set.len() < 4 {
+                let mut path = String::from("D:");
+                for _ in 0..1 + roll(3) {
+                    path.push('\\');
+                    for _ in 0..1 + roll(3) {
+                        path.extend(std::iter::repeat_n(['a', 'b', '字'][roll(3) as usize], [1, 2, 13, 14][roll(4) as usize]));
+                    }
+                }
+                if !set.contains(&path) {
+                    set.push(path);
+                }
+            }
+            sets.push(set);
+        }
+        for set in sets {
+            let told: Vec<String> = (0..set.len())
+                .map(|k| {
+                    let others: Vec<String> = set.iter().enumerate().filter(|(l, _)| *l != k).map(|(_, p)| p.clone()).collect();
+                    telling_part(&set[k], &others)
+                })
+                .collect();
+            assert_eq!(told.iter().collect::<HashSet<_>>().len(), set.len(), "{told:?} for {set:?}");
+        }
+    }
 }
