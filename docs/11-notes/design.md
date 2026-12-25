@@ -161,9 +161,9 @@ The rest is as in the text fields of the other windows. `Tab` and `Esc` are left
 
 **Layout.** Each line keeps where its rows begin and end, and only a line that changed is wrapped again. Rows are cut by the
 widths of single characters, which GPUI remembers; a row is shaped only when it is in sight or asked for. With the
-system's fonts and a window 700 units wide, a key press cost at most 3.2 ms up to what is handed to the graphics card, in notes of 100 KB of
-many lines, of 11,000 short ones and of a single line. In one line of 1 MB it was 18 ms (PERF-1102 allows 50 ms; release build,
-development machine). `typing_in_a_long_note` measures it.
+system's fonts and a window 700 units wide, a key press cost at most 5.3 ms up to what is handed to the graphics card, in
+notes of 100 KB of many lines, of 11,000 short ones and of a single line. In one line of 1 MB it was 29 ms (PERF-1102 allows
+50 ms; release build, development machine, while other programs were at work). `typing_in_a_long_note` measures it.
 
 **Input methods.** What is being composed is drawn at the caret, underlined, in the place of the selection. The selection
 stays in the note until the text is committed, so giving up brings it back, and the two are one undo step. The input

@@ -347,6 +347,8 @@ pub(super) struct Layout {
     sets: Vec<Set>,
     /// Where each line begins, and after them where the note ends. A note may be too high for `f32` to tell its rows apart.
     tops: Vec<f64>,
+    /// The first line that is drawn: an input method may compose over the ones before it.
+    first: usize,
 }
 
 impl Layout {
@@ -390,12 +392,11 @@ impl Layout {
             .map(|i| Set::new(drawn(i), spec, text_system))
             .collect();
         self.sets.splice(head..had - tail, new);
-        self.tops.truncate(head);
-        let mut top = match head.checked_sub(1) {
-            Some(last) => self.tops[last] + self.space(last),
-            None => 0.0,
-        };
-        for i in head..has {
+        let drawn = |set: &Set| set.row_count() > 0;
+        self.first = self.sets.iter().position(drawn).unwrap_or(0);
+        self.tops.clear();
+        let mut top = 0.0;
+        for i in 0..has {
             self.tops.push(top);
             top += self.space(i);
         }
@@ -403,7 +404,7 @@ impl Layout {
     }
 
     fn above(&self, line: usize) -> f64 {
-        if line == 0 || self.sets[line].row_count() == 0 {
+        if line <= self.first || self.sets[line].row_count() == 0 {
             return 0.0;
         }
         f64::from(f32::from(self.sets[line].above))

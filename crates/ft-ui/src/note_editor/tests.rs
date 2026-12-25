@@ -115,6 +115,13 @@ fn written(lines: &[Line]) -> String {
     lines.iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
+/// Every place for the caret.
+fn places(note: &Editor) -> Vec<(usize, usize)> {
+    let all = note.lines().iter().enumerate();
+    all.flat_map(|(line, l)| (0..=l.end()).map(move |at| (line, at)))
+        .collect()
+}
+
 struct Test {
     host: Rc<Held>,
     editor: Entity<NoteEditor>,
@@ -455,40 +462,27 @@ fn a_composition_is_drawn_in_the_place_of_the_selection(cx: &mut TestAppContext)
     );
 
     // Whatever is selected, the row it is drawn on is the one it will be on.
-    let text = "# ab\n!40x20\n- cd\n[] \n!30x20\ne";
-    let places = [
-        (0, 0),
-        (0, 1),
-        (0, 2),
-        (1, 0),
-        (1, 1),
-        (2, 0),
-        (2, 1),
-        (2, 2),
-        (3, 0),
-        (4, 0),
-        (4, 1),
-        (5, 0),
-        (5, 1),
-    ];
-    let mut t = Test::new(cx, text, 40, 20.0);
-    for (i, &from) in places.iter().enumerate() {
-        for &to in &places[i..] {
-            t.host.editor.replace(Some(note(text)));
-            // Backwards for some of them, which must not matter.
-            if to.1 == 1 {
-                t.select(to, from)
-            } else {
-                t.select(from, to)
+    let mut t = Test::new(cx, "", 40, 20.0);
+    for text in ["# ab\n!40x20\n- cd\n[] \n!30x20\ne", "!40x20\n# cd\n# ef"] {
+        let places = places(&note(text));
+        for (i, &from) in places.iter().enumerate() {
+            for &to in &places[i..] {
+                t.host.editor.replace(Some(note(text)));
+                // Backwards for some of them, which must not matter.
+                if to.1 == 1 {
+                    t.select(to, from)
+                } else {
+                    t.select(from, to)
+                }
+                t.compose("x");
+                let (rows, place) = (t.rows(), t.caret_place());
+                t.commit("x");
+                assert_eq!(
+                    (t.rows(), t.caret_place()),
+                    (rows, place),
+                    "{from:?} to {to:?}"
+                );
             }
-            t.compose("x");
-            let (rows, place) = (t.rows(), t.caret_place());
-            t.commit("x");
-            assert_eq!(
-                (t.rows(), t.caret_place()),
-                (rows, place),
-                "{from:?} to {to:?}"
-            );
         }
     }
 }
@@ -596,6 +590,8 @@ fn a_part_named_while_composing(cx: &mut TestAppContext) {
     assert_eq!(t.rows(), ["xybc"]);
     t.compose("");
     assert_eq!((t.text(), t.caret()), ("abc".into(), (0, 3)));
+    t.input(|e, window, cx| e.replace_and_mark_text_in_range(Some(0..1), "", None, window, cx));
+    assert_eq!((t.text(), t.caret()), ("abc".into(), (0, 3)));
 }
 
 /// The two sides of a picture have the same place in the text an input method is told of, which is empty.
@@ -633,6 +629,53 @@ fn a_refused_part_is_not_left_selected(cx: &mut TestAppContext) {
     assert_eq!(t.caret(), end);
     t.input(|e, window, cx| e.replace_text_in_range(Some(0..1), "b", window, cx));
     assert_eq!((t.caret(), t.text().starts_with("ba")), ((0, 1), true));
+}
+
+/// REQ-1115: only what the note would be in the end counts, and nothing in between is left in it.
+#[gpui::test]
+fn a_part_beside_the_composition_is_replaced_in_one_edit(cx: &mut TestAppContext) {
+    for (length, new, fits) in [(TEXT_LIMIT, "Z", true), (TEXT_LIMIT - 2, "ZZZZZ", false)] {
+        let text = "a".repeat(length);
+        let mut t = Test::new(cx, &text, 4000, 10.0);
+        t.put((0, 1));
+        t.compose("xy");
+        // Drawn as "axyaaa…": the first letter and the composition.
+        t.input(|e, window, cx| e.replace_text_in_range(Some(0..3), new, window, cx));
+        if fits {
+            assert_eq!((t.text().len(), &t.text()[..2]), (length, "Za"));
+            t.keys("ctrl-z");
+            assert_eq!(t.selected(), [(0, 0), (0, 1)], "what was replaced");
+        } else {
+            assert_eq!(t.caret(), (0, 1));
+        }
+        assert!(t.text() == text);
+    }
+}
+
+/// Composing over most of a long note makes it short at once, before the next frame scrolls back.
+#[gpui::test]
+fn a_window_that_changes_while_the_note_is_short(cx: &mut TestAppContext) {
+    let text = (0..60)
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut t = Test::new(cx, &text, 20, 5.0);
+    t.keys("ctrl-end shift-ctrl-home ctrl-end ctrl-a");
+    assert!(t.down() > 0.0);
+    let (editor, size) = (t.editor.clone(), gpui::size(px(150.0), px(ROW * 5.0)));
+    t.window
+        .update(&mut t.cx, |page, window, cx| {
+            editor.update(cx, |e, cx| {
+                e.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+                let bounds = e.bounds.unwrap();
+                assert!(e.bounds_for_range(2..2, bounds, window, cx).is_some());
+            });
+            page.size = size;
+            cx.notify();
+        })
+        .unwrap();
+    t.cx.run_until_parked();
+    assert_eq!((t.rows(), t.down()), (vec!["ni".into()], 0.0));
 }
 
 /// A selected line break shows, also beside a picture.

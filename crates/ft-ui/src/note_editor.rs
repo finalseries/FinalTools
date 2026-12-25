@@ -816,34 +816,32 @@ impl NoteEditor {
     }
 
     /// What the part of the caret's line that an input method or another service names is, as it is drawn. The Windows platform
-    /// names none. A part that is not all within the composition ends that, as it stands, and is one of the note then.
-    fn named(&mut self, range: &Range<usize>, cx: &mut Context<Self>) -> Option<Named> {
+    /// names none.
+    fn named(&self, range: &Range<usize>) -> Named {
         let (line, drawn, selected, marked) = self.document();
         let end = words::from_utf16(&drawn, range.end);
         let part = words::from_utf16(&drawn, range.start).min(end)..end;
-        if let Some(marked) = marked {
-            if marked.start <= part.start && part.end <= marked.end {
-                return Some(Named::Composed(
-                    part.start - marked.start..part.end - marked.start,
-                ));
-            }
-            let text = drawn[marked].to_owned();
-            self.type_in(&text, cx);
-            // It was refused, or became something else, such as a list: nobody knows what the part is now.
-            let (line, now, ..) = self.document();
-            return (now == drawn).then(|| {
-                Named::Selection(Selection::new(
-                    Pos::new(line, part.start),
-                    Pos::new(line, part.end),
-                ))
+        let Some(marked) = marked else {
+            // Beside a picture there is no text to tell its two sides apart.
+            return Named::Selection(if part == selected {
+                self.selection()
+            } else {
+                Selection::new(Pos::new(line, part.start), Pos::new(line, part.end))
             });
+        };
+        if marked.start <= part.start && part.end <= marked.end {
+            return Named::Composed(part.start - marked.start..part.end - marked.start);
         }
-        // Beside a picture there is no text to tell its two sides apart.
-        Some(Named::Selection(if part == selected {
-            self.selection()
-        } else {
-            Selection::new(Pos::new(line, part.start), Pos::new(line, part.end))
-        }))
+        let all = part.start.min(marked.start)..part.end.max(marked.end);
+        // On both sides of the composition the line is the note's own, up to the selection and from it on.
+        let (from, to) = self.selection().ends();
+        let from = Pos::new(from.line, from.at - (marked.start - all.start));
+        let to = Pos::new(to.line, to.at + (all.end - marked.end));
+        Named::Beside {
+            all: Selection::new(from, to),
+            around: [&drawn[all.start..part.start], &drawn[part.end..all.end]].map(str::to_owned),
+            part: Selection::new(Pos::new(line, part.start), Pos::new(line, part.end)),
+        }
     }
 
     /// The composition with `text` in the place of a part of it.
@@ -884,13 +882,14 @@ impl NoteEditor {
         );
     }
 
-    /// Puts `text`, or nothing, in the place of a part of the note. When it is refused, nothing has changed.
+    /// Puts `text`, or nothing, in the place of a part of the note, in one edit. When it is refused, nothing has changed.
     fn replace(&mut self, part: Selection, text: &str, cx: &mut Context<Self>) {
+        let named = self.composition.take().and_then(|c| c.before);
         let text = words::clean(text);
         self.change(
             |editor| {
-                let before = editor.selection();
-                if part != before {
+                let before = named.unwrap_or(editor.selection());
+                if part != editor.selection() {
                     editor.select(part);
                 }
                 if text.is_empty() {
@@ -912,6 +911,15 @@ impl NoteEditor {
 enum Named {
     /// A part of what is composed, counted from its beginning.
     Composed(Range<usize>),
+    /// A part that is not all within the composition.
+    Beside {
+        /// What of the note the part and the composition take together,
+        all: Selection,
+        /// what is drawn there before and after the part,
+        around: [String; 2],
+        /// and what the part will be when the composition is committed as it stands.
+        part: Selection,
+    },
     Selection(Selection),
 }
 
@@ -1000,14 +1008,16 @@ impl EntityInputHandler for NoteEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match range.map(|range| self.named(&range, cx)) {
+        match range.map(|range| self.named(&range)) {
             None => self.type_in(text, cx),
-            Some(Some(Named::Composed(part))) => {
+            Some(Named::Composed(part)) => {
                 let text = self.composed_with(&part, text);
                 self.type_in(&text, cx);
             }
-            Some(Some(Named::Selection(part))) => self.replace(part, text, cx),
-            Some(None) => {}
+            Some(Named::Beside { all, around, .. }) => {
+                self.replace(all, &around.join(text), cx);
+            }
+            Some(Named::Selection(part)) => self.replace(part, text, cx),
         }
     }
 
@@ -1016,7 +1026,7 @@ impl EntityInputHandler for NoteEditor {
         range: Option<Range<usize>>,
         text: &str,
         selected: Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let selected = selected.map_or(text.len()..text.len(), |s| {
@@ -1024,15 +1034,29 @@ impl EntityInputHandler for NoteEditor {
             words::from_utf16(text, s.start).min(end)..end
         });
         let mut before = self.composition.as_ref().and_then(|c| c.before);
-        let (text, at) = match range.map(|range| self.named(&range, cx)) {
+        let (text, at) = match range.map(|range| self.named(&range)) {
             None => (text.to_owned(), 0),
-            Some(Some(Named::Composed(part))) => (self.composed_with(&part, text), part.start),
-            Some(Some(Named::Selection(part))) => {
+            Some(Named::Composed(part)) => (self.composed_with(&part, text), part.start),
+            // Nothing is composed there, so nothing is to be selected for it.
+            Some(Named::Selection(_)) if text.is_empty() => return,
+            Some(Named::Selection(part)) => {
                 before = Some(self.selection());
                 self.select(part, cx);
                 (text.to_owned(), 0)
             }
-            Some(None) => return,
+            Some(Named::Beside { part, .. }) => {
+                // What was composed is one of the note then, as it stands.
+                let (_, drawn, ..) = self.document();
+                self.unmark_text(window, cx);
+                let (_, now, ..) = self.document();
+                if text.is_empty() || now != drawn {
+                    // It may have been refused, or have become a list: nobody knows what the part is now.
+                    return;
+                }
+                before = Some(self.selection());
+                self.select(part, cx);
+                (text.to_owned(), 0)
+            }
         };
         if text.is_empty() {
             self.type_in("", cx);

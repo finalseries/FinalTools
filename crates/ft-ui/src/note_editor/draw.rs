@@ -110,7 +110,12 @@ impl NoteEditor {
             .filter(|laid| **laid != spec && !self.layout.is_empty())
             .and_then(|_| {
                 let at = self.layout.at(self.down);
-                let place = match self.layout.line(at.line)?.what(at.row) {
+                // It is none that an input method composes over.
+                let line = self
+                    .layout
+                    .line(at.line)
+                    .filter(|l| at.row < l.row_count())?;
+                let place = match line.what(at.row) {
                     Row::Words { range, .. } => range.start,
                     Row::Picture(_) => 0,
                 };
