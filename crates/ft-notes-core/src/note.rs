@@ -168,6 +168,8 @@ pub enum Source {
     /// The bytes of a picture on the clipboard: a file of one of the formats. A bitmap is one with a `.bmp` file's header of
     /// 14 bytes before it.
     Pasted(Vec<u8>),
+    /// One whose copy is there already. It only waits for its turn.
+    Kept(Picture),
 }
 
 /// The words of a line, with no line break in them.

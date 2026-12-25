@@ -727,6 +727,10 @@ impl NoteEditor {
             }
             if let Some(picture) = fragment.only_picture() {
                 // REQ-1116: as one that comes from elsewhere. It does not take the place of what is selected.
+                // Others that are on their way were asked for before.
+                if read(&*self.host, Editor::waits) == Some(true) {
+                    return self.add_pictures(vec![Source::Kept(picture)], cx);
+                }
                 let put = |editor: &mut Editor| {
                     let spot = editor.spot();
                     editor.insert_pictures(spot, vec![picture]).map(drop)

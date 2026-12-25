@@ -269,9 +269,13 @@ impl Notes {
         spot: Spot,
         pictures: Vec<Picture>,
     ) -> Option<Result<Range<usize>, TooLong>> {
-        let head = self.library.head(id)?;
-        if head.trashed.is_none() {
-            return self.edit(id, now, |editor| editor.insert_pictures(spot, pictures));
+        if self.library.head(id)?.trashed.is_none() {
+            let result = self.edit(id, now, |editor| editor.insert_pictures(spot, pictures));
+            if self.is_blank(id) && !self.waits(id) {
+                // It was left before (REQ-1106).
+                self.drop_blank(id);
+            }
+            return result;
         }
         let editor = self.any_editor(id)?;
         let before = editor.revision();

@@ -713,6 +713,10 @@ fn k_1104_the_good_ones_go_in_and_the_others_are_named() {
     assert!(taken.refused == bad.map(|(path, why)| (Some(path), why)));
     assert!(read_picture(&dir, &taken.pictures[0]).unwrap() == jpeg);
     assert!(run.take_in(vec![]).pictures.is_empty());
+    // A copy that is there needs no work, only its turn.
+    let kept = taken.pictures[0];
+    let both = vec![Source::File(good[1].clone()), Source::Kept(kept)];
+    assert!(run.take_in(both).pictures == [taken.pictures[1], kept]);
     // REQ-1118: no room for the copy.
     fs::remove_dir_all(dir.join("pictures")).unwrap();
     fs::write(dir.join("pictures"), "").unwrap();

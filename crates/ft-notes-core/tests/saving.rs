@@ -588,14 +588,17 @@ fn req_1116_pictures_come_into_a_note_that_was_left() {
     disk.settle(&mut notes, at(2));
     assert_eq!(shown(&disk.start(at(2))), three);
 
-    // Another one, whose picture is refused, goes as soon as it is left.
+    // Another one, whose picture is refused, goes then.
     let id = notes.create(None, at(2));
     let spot = notes.edit(id, at(2), |e| e.spot()).unwrap();
     notes.leave(id);
     assert!(notes.lines(id).is_some());
-    notes.edit(id, at(2), |e| e.insert_pictures(spot, vec![]).unwrap());
-    notes.leave(id);
-    assert!(notes.lines(id).is_none());
+    notes.close();
+    assert_eq!(
+        notes.insert_pictures(id, at(2), spot, vec![]),
+        Some(Ok(1..1))
+    );
+    assert!(notes.lines(id).is_none() && notes.library().head(id).is_none());
 }
 
 #[test]

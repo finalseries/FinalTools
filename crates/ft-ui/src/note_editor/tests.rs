@@ -1841,6 +1841,17 @@ fn a_picture_copied_alone(cx: &mut TestAppContext) {
         ("a\n!40x20\n!40x20\nb\n!40x20".into(), (1, 1))
     );
     t.keys("ctrl-z ctrl-end");
+    // It waits for one that was asked for before.
+    t.input(|e, _, cx| e.add_pictures(vec![Source::Pasted(vec![])], cx));
+    t.keys("ctrl-v");
+    let mut asked = t.host.asked.take();
+    assert!(asked[1].1 == [Source::Kept(picture(40, 20))]);
+    for ((place, _), new) in asked.drain(..).zip([picture(30, 20), picture(40, 20)]) {
+        edit(&*t.host, Editor::select_all).unwrap();
+        t.input(|e, window, cx| e.insert_pictures(place, vec![new], window, cx));
+    }
+    assert_eq!(t.text(), "a\n!40x20\nb\n!40x20\n!30x20\n!40x20");
+    t.keys("ctrl-z ctrl-z ctrl-end");
     // Something else was copied since, by whomever.
     t.host.alone.set(None);
     t.keys("ctrl-v");
@@ -1936,14 +1947,13 @@ fn pictures_arrive_while_the_note_is_used(cx: &mut TestAppContext) {
         assert_eq!(t.text(), text);
     }
     // It composes over a part that it has named, which moves too.
-    t.put((6, 2));
+    t.put((0, 0));
     ask(&mut t);
+    t.put((6, 2));
     t.input(|e, window, cx| {
         e.replace_and_mark_text_in_range(Some(0..1), "x", None, window, cx);
     });
-    let (mut above, _) = t.host.asked.borrow_mut().pop().unwrap();
-    above.spot = edit(&*t.host, |e| e.spot_after(0)).unwrap();
-    t.input(|e, window, cx| e.insert_pictures(above, two.to_vec(), window, cx));
+    t.answer(&two);
     t.commit("y");
     assert_eq!(t.text(), with_two.replace("a7", "y7"));
 

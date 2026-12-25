@@ -137,6 +137,8 @@ photo taken on its side has its sides exchanged.
 | A file | its bytes are kept as they are. What it is called says nothing |
 | A PNG, JPEG or GIF on the clipboard | the same. It is no file, so only its pixels are limited (REQ-1121) |
 | A bitmap on the clipboard, also our own screenshots | is read as the clipboard history reads it, and kept as a PNG |
+| A picture copied in the notes, while others are on their way | waits for its turn, so that they stand in the order they were asked for |
+| A new, blank note is left while pictures are on their way | it stays until they are there, and goes when none was good |
 | A folder, or a drawing in SVG | refused as not supported |
 | The program ends while pictures are read | they are left out: no note has them. Neither saving nor the end waits for them, as a file on a network can take long |
 
@@ -212,7 +214,7 @@ of the screen, with the pressed point staying under the pointer. Then the wheel 
 
 - **Pictures** (5). For `NoteHost::take_in` the window calls `Notes::picture_arriving` and `Keeper::take_in`, and remembers the note
   and the place. For `Told::Taken` it calls `NoteEditor::insert_pictures`, or `Notes::insert_pictures` when another note is shown or it is in 最近删除 by now, also when all were refused, then
-  `Notes::picture_arrived`, and `Notes::leave` again for a note that is not shown: a blank one is kept while pictures are on their way, and tells the user which were refused. `NoteHost::pictures` is `files::picture_pixels`. The
+  `Notes::picture_arrived`, and tells the user which were refused. `NoteHost::pictures` is `files::picture_pixels`. The
   button and its dialog call `NoteEditor::add_pictures`; 另存为 is `files::save_picture_as` for
   `NoteEditor::selected_picture`. `NoteHost::copied` and `can_paste` are `Notes::copied` and `Notes::can_paste`.
   `NoteHost::copy_picture` has to put a standard bitmap on the clipboard, which GPUI does not do, and to remember

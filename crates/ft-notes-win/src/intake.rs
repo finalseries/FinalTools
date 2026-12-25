@@ -38,11 +38,18 @@ pub(crate) fn run(asked: &Receiver<Request>, keeper: &Sender<Ask>, stop: &Atomic
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let file = match &source {
-                Source::File(path) => Some(path.clone()),
-                Source::Pasted(_) => None,
+            const WHAT: &str = "a note's picture";
+            let (file, read) = match source {
+                Source::File(path) => {
+                    let read = guarded(WHAT, || from_file(&path));
+                    (Some(path), read)
+                }
+                Source::Pasted(bytes) => (None, guarded(WHAT, || pasted(bytes))),
+                Source::Kept(picture) => {
+                    taken.pictures.push(picture);
+                    continue;
+                }
             };
-            let read = guarded("a note's picture", || read(source));
             let kept = read
                 .unwrap_or(Err(Refused::Damaged))
                 .and_then(|(picture, bytes)| keep(keeper, picture, bytes));
@@ -66,14 +73,9 @@ fn keep(keeper: &Sender<Ask>, picture: Picture, bytes: Vec<u8>) -> Result<Pictur
     }
 }
 
-fn read(source: Source) -> Result<(Picture, Vec<u8>), Refused> {
-    match source {
-        Source::File(path) => {
-            let bytes = read_file(&path)?;
-            Ok((picture::check(&bytes)?, bytes))
-        }
-        Source::Pasted(bytes) => pasted(bytes),
-    }
+fn from_file(path: &Path) -> Result<(Picture, Vec<u8>), Refused> {
+    let bytes = read_file(path)?;
+    Ok((picture::check(&bytes)?, bytes))
 }
 
 /// Never more than the limit, whatever the file is.
