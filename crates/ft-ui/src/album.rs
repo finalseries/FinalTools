@@ -156,9 +156,10 @@ impl Album {
         kept.is_some_and(|kept| kept.sheet.is_none())
     }
 
-    /// Looks again for what was missing: it may have been put in once more.
-    pub(crate) fn look_again(&mut self) {
-        self.kept.retain(|_, kept| kept.sheet.is_some());
+    /// Looks again for what was missing, if it is one of `which`: it may have been put in once more.
+    pub(crate) fn look_again(&mut self, which: impl Fn(&Picture) -> bool) {
+        self.kept
+            .retain(|picture, kept| kept.sheet.is_some() || !which(picture));
         self.doubtful = self.making;
     }
 
@@ -373,7 +374,9 @@ mod tests {
         album.take(&one, None);
         assert!(album.is_missing(&one));
         album.making = true;
-        album.look_again();
+        album.look_again(|p| *p == two);
+        assert!(album.is_missing(&one));
+        album.look_again(|p| *p == one);
         assert!(!album.is_missing(&one));
         // It was read before that.
         album.take(&two, None);

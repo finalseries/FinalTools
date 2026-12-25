@@ -240,7 +240,7 @@ impl NoteEditor {
             composition.around = Default::default();
         }
         self.layout.clear();
-        self.album.look_again();
+        self.album.look_again(|_| true);
         self.down = 0.0;
         self.scrolled += 1;
         self.drag = None;
@@ -727,18 +727,18 @@ impl NoteEditor {
             }
             return self.change(|editor| editor.paste(fragment), cx);
         }
-        let (mut files, mut text, mut picture) = (Vec::new(), String::new(), None);
+        let (mut files, mut text, mut pictures) = (Vec::new(), String::new(), Vec::new());
         for entry in item.into_iter().flat_map(ClipboardItem::into_entries) {
             match entry {
                 ClipboardEntry::ExternalPaths(paths) => files.extend_from_slice(paths.paths()),
                 ClipboardEntry::String(string) => text.push_str(string.text()),
-                ClipboardEntry::Image(image) => picture = Some(Source::Pasted(image.bytes)),
+                ClipboardEntry::Image(image) => pictures.push(Source::Pasted(image.bytes)),
             }
         }
         if !files.is_empty() {
             self.add_pictures(files.into_iter().map(Source::File).collect(), cx);
-        } else if let Some(picture) = picture.filter(|_| text.trim().is_empty()) {
-            self.add_pictures(vec![picture], cx);
+        } else if !pictures.is_empty() && text.trim().is_empty() {
+            self.add_pictures(pictures, cx);
         } else {
             let fragment = Fragment::from_text(&words::clean(&text));
             self.change(|editor| editor.paste(fragment), cx);
@@ -784,7 +784,6 @@ impl NoteEditor {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.album.look_again();
         // Going to the caret would take away what the person has scrolled to.
         let stays = self.composing() || place.scrolled != self.scrolled;
         let spot = if stays {
@@ -798,6 +797,7 @@ impl NoteEditor {
             let at = self.layout.at(self.down);
             (at, self.down - self.layout.extent(at).0)
         });
+        self.album.look_again(|picture| pictures.contains(picture));
         let caret = self.selection();
         let mut added = 0..0;
         self.change_there(

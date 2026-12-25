@@ -104,8 +104,10 @@ impl PictureView {
     /// From all of it to its own size, or back. What is under `at` stays there, as far as there is something to scroll.
     fn switch(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         let old = self.space;
-        let across = (at.x - old.left()) / old.size.width.max(px(1.0));
-        let down = (at.y - old.top()) / old.size.height.max(px(1.0));
+        // Before the first frame it has no size. A side can be less than one unit, where a unit is several pixels.
+        let part = |from: Pixels, side: Pixels| if side > px(0.0) { from / side } else { 0.5 };
+        let across = part(at.x - old.left(), old.size.width);
+        let down = part(at.y - old.top(), old.size.height);
         self.own_size = !self.own_size;
         let own = in_units(self.dots(), self.scale);
         let from = at - self.view.origin;
@@ -335,6 +337,19 @@ mod tests {
         assert_eq!(space(&view, &mut cx)[2], high);
         // It was made for both.
         view.read_with(&cx, |v, _| assert!(!v.album.is_missing(&v.picture)));
+    }
+
+    /// All of it is then half a unit wide, where a unit is two pixels of the screen.
+    #[gpui::test]
+    fn a_very_long_picture_opens_in_its_middle(cx: &mut TestAppContext) {
+        let (view, mut cx) = open(cx, picture(1000, 200_000), false);
+        view.update(&mut cx, |v, cx| {
+            (v.scale, v.view.size) = (2.0, size(px(200.0), px(100.0)));
+            v.lay_out();
+            assert_eq!(v.space.size.width, px(0.5));
+            v.switch(v.view.center(), cx);
+            assert_eq!(v.space.center(), v.view.center());
+        });
     }
 
     #[gpui::test]

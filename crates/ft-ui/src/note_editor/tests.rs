@@ -1805,6 +1805,8 @@ fn what_of_the_clipboard_is_pasted(cx: &mut TestAppContext) {
         assert!(asked == [(own(&t), vec![Source::Pasted(vec![7])])]);
     }
     assert_eq!(t.text(), "one\ntwo", "nothing before the copies are there");
+    let two = paste(&mut t, vec![image(), image()]);
+    assert_eq!(two[0].1.len(), 2);
     assert!(paste(&mut t, vec![image(), text("x")]).is_empty());
     assert_eq!(t.text(), "oxne\ntwo");
     assert!(paste(&mut t, vec![text(" ")]).is_empty());
@@ -2058,6 +2060,30 @@ fn a_picture_whose_copy_is_missing(cx: &mut TestAppContext) {
     assert_eq!(t.reads(), [4]);
     let (_, height) = t.input(|e, _, _| e.layout.extent(At { line: 1, row: 0 }));
     assert!(height < f64::from(ROW));
+}
+
+/// The frame of a missing picture further up stays as high as it is.
+#[gpui::test]
+fn a_missing_picture_above_while_others_arrive(cx: &mut TestAppContext) {
+    let text = "!4x3\none\ntwo\nthree\nfour\nfive\nsix\nseven";
+    let mut t = Test::new(cx, "", 40, 3.0);
+    t.host.missing.lock().unwrap().insert(4);
+    t.host.editor.replace(Some(note(text)));
+    t.input(|e, _, cx| e.show_another(cx));
+    t.put((7, 0));
+    t.input(|e, _, cx| e.add_pictures(vec![Source::Pasted(vec![])], cx));
+    t.put((6, 1));
+    let place = t.caret_place();
+    t.answer(&[picture(30, 34)]);
+    assert_eq!(t.caret_place(), place);
+    t.keys("ctrl-z");
+    // It comes itself: now it is as high as it is.
+    t.input(|e, _, cx| e.add_pictures(vec![Source::Pasted(vec![])], cx));
+    t.put((5, 1));
+    let place = t.caret_place();
+    t.host.missing.lock().unwrap().clear();
+    t.answer(&[picture(4, 3)]);
+    assert_eq!(t.caret_place(), place);
 }
 
 /// REQ-1116: files that are dropped go after the line under the pointer.
