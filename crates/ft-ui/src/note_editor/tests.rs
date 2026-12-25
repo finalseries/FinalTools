@@ -970,6 +970,26 @@ fn what_is_refused_moves_nothing(cx: &mut TestAppContext) {
     assert_eq!(t.down(), f64::from(ROW));
 }
 
+/// It is where it was before the input method named another part.
+#[gpui::test]
+fn a_refused_composition_leaves_the_caret_at_the_end_of_its_row(cx: &mut TestAppContext) {
+    for (part, within) in [(None, None), (Some(1..2), None), (Some(1..2), Some(0..3))] {
+        let mut t = Test::new(cx, "aaaa bbbb cccc", 5, 10.0);
+        t.put((0, 0));
+        t.keys("end");
+        let place = t.caret_place();
+        let long = "y".repeat(TEXT_LIMIT);
+        t.input(|e, window, cx| {
+            e.replace_and_mark_text_in_range(part, "xy", None, window, cx);
+            e.replace_text_in_range(within, &long, window, cx);
+        });
+        assert_eq!(
+            (t.text(), t.caret_place()),
+            ("aaaa bbbb cccc".into(), place)
+        );
+    }
+}
+
 /// What was composed was in sight, below the caret. When it is refused, the caret is.
 #[gpui::test]
 fn a_refused_composition_scrolls_back(cx: &mut TestAppContext) {
@@ -1229,6 +1249,22 @@ fn the_keys_go_by_rows(cx: &mut TestAppContext) {
     assert!(t.caret().0 >= 3);
     t.keys("pagedown pagedown pageup shift-pageup pageup");
     assert_eq!(t.caret(), (0, 0));
+}
+
+/// A page is one of the window, also from a picture that is higher.
+#[gpui::test]
+fn a_page_beside_a_high_picture(cx: &mut TestAppContext) {
+    let rows = "a\n".repeat(60);
+    let mut t = Test::new(cx, &format!("{rows}!40x2000\nb"), 40, 10.0);
+    t.put((60, 0));
+    t.keys("pageup");
+    assert_eq!(t.caret().0, 51);
+    t.keys("pageup");
+    assert_eq!(t.caret().0, 42);
+    t.keys("pagedown pagedown");
+    assert_eq!(t.caret().0, 60);
+    t.keys("pagedown");
+    assert_eq!(t.caret().0, 61);
 }
 
 /// REQ-1113: over lines of every kind.

@@ -241,7 +241,9 @@ impl NoteEditor {
             let before = (editor.revision(), editor.selection());
             let done = change(editor);
             let changed = editor.revision() != before.0;
-            (done, changed, changed || editor.selection() != before.1)
+            // What is refused may have put back what was selected before an input method named a part.
+            let moved = changed || done.is_ok() && editor.selection() != before.1;
+            (done, changed, moved)
         });
         let Some((done, changed, moved)) = done else {
             return false;
@@ -509,11 +511,11 @@ impl NoteEditor {
             _ => self.layout.x_of(at, place, window),
         };
         let page = |down: bool| {
-            let (top, row) = self.layout.extent(at);
-            let high = self
-                .bounds
-                .map_or(0.0, |b| f64::from(f32::from(b.size.height)));
-            let by = (high - row).max(row);
+            let (top, _) = self.layout.extent(at);
+            let high = self.bounds.map_or(px(0.0), |b| b.size.height);
+            // One row of text stays in sight, whatever is in the caret's own: it may be a picture.
+            let row = self.layout.spec()?.look(Style::Body).row;
+            let by = f64::from(f32::from((high - row).max(px(0.0))));
             let to = self.layout.at(if down { top + by } else { top - by });
             // A page is at least a row, also beside a picture higher than the window.
             Some(match down {
