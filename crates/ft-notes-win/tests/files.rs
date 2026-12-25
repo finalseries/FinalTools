@@ -8,11 +8,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use ft_clip_core::content::{Alpha, ImageBody};
+use ft_clip_core::dib::{self, Form};
 use ft_notes_core::file::{write_folders, write_note};
 use ft_notes_core::library::{Folder, Place};
-use ft_notes_core::note::{Digest, FolderId, Format, Head, Line, LineId, Mark, NoteId, Picture};
+use ft_notes_core::note::{
+    Digest, FolderId, Format, Head, Line, LineId, Mark, NoteId, Picture, Source,
+};
 use ft_notes_core::notes::{Job, Notes, Now};
-use ft_notes_win::files::{read_picture, Files, Unusable};
+use ft_notes_win::files::{picture_pixels, read_picture, save_picture_as, Files, Unusable};
+use ft_notes_win::intake::Taken;
 use ft_notes_win::keeper::{Keeper, Told};
 use ft_notes_win::picture::{check, Refused, FILE_LIMIT};
 use ft_notes_win::random_id;
@@ -348,23 +353,101 @@ fn req_1117_the_five_formats_and_nothing_else() {
         let half = check(&bytes[..12]);
         assert!(half.is_err(), "{format:?}");
     }
+    // A `.bmp` file may have a gap before its pixels, and its header says how long that is.
+    let red = RgbaImage::from_pixel(4, 2, image::Rgba([255, 0, 0, 255]));
+    let mut bmp = Cursor::new(Vec::new());
+    let red = DynamicImage::ImageRgba8(red).into_rgb8();
+    red.write_to(&mut bmp, ImageFormat::Bmp).unwrap();
+    let mut bmp = bmp.into_inner();
+    let begin = u32::from_le_bytes(bmp[10..14].try_into().unwrap());
+    bmp[10..14].copy_from_slice(&(begin + 64).to_le_bytes());
+    bmp.splice(begin as usize..begin as usize, [0; 64]);
+    let dir = Scratch::new("gap");
+    let run = Running::start(&dir);
+    fs::write(dir.join("gap.bmp"), &bmp).unwrap();
+    let taken = run.take_in(vec![Source::File(dir.join("gap.bmp"))]);
+    let shown = picture_pixels(&dir, &taken.pictures[0]).unwrap();
+    assert!(shown.pixels().all(|p| p.0 == [255, 0, 0, 255]));
+
     assert_eq!(check(b"just some text"), Err(Refused::Unsupported));
     assert_eq!(check(b""), Err(Refused::Unsupported));
     let svg = b"<svg xmlns='http://www.w3.org/2000/svg'/>";
     assert_eq!(check(svg), Err(Refused::Unsupported));
 }
 
-#[test]
-fn a_photo_taken_on_its_side_has_the_size_it_is_shown_with() {
-    let jpeg = encoded(ImageFormat::Jpeg, 40, 30, 9);
+/// The left half is black and the right half is white, or was before the camera was turned.
+fn photo_on_its_side() -> Vec<u8> {
+    let halves = image::GrayImage::from_fn(40, 30, |x, _| image::Luma([255 * u8::from(x >= 20)]));
+    let mut jpeg = Cursor::new(Vec::new());
+    halves.write_to(&mut jpeg, ImageFormat::Jpeg).unwrap();
+    let jpeg = jpeg.into_inner();
     // An Exif block with orientation 6, right after the start of the file.
     let mut turned = jpeg[..2].to_vec();
     turned.extend(
         b"\xff\xe1\x00\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0",
     );
     turned.extend(&jpeg[2..]);
-    let picture = check(&turned).unwrap();
+    turned
+}
+
+#[test]
+fn a_photo_taken_on_its_side_is_shown_upright() {
+    let dir = Scratch::new("photo");
+    let bytes = photo_on_its_side();
+    let picture = check(&bytes).unwrap();
     assert_eq!((picture.width, picture.height), (30, 40));
+    Files::open(&dir).0.add_picture(&picture, &bytes).unwrap();
+    let shown = picture_pixels(&dir, &picture).unwrap();
+    assert_eq!(shown.dimensions(), (30, 40));
+    // A quarter turn to the right: what was on the left is at the top.
+    let shade = |x, y| shown.get_pixel(x, y).0;
+    assert!(shade(3, 3)[0] < 50 && shade(26, 3)[0] < 50);
+    assert!(shade(3, 36)[0] > 200 && shade(26, 36)[0] > 200);
+    // REQ-1122: a note that says something else of it.
+    let other = Picture {
+        width: 40,
+        height: 30,
+        ..picture
+    };
+    assert!(picture_pixels(&dir, &other).is_none());
+}
+
+#[test]
+fn req_1117_only_the_first_image_of_an_animation_is_shown() {
+    let dir = Scratch::new("gif");
+    let mut bytes = Vec::new();
+    let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+    for shade in [0, 255] {
+        let image = RgbaImage::from_pixel(4, 3, image::Rgba([shade, shade, shade, 255]));
+        encoder.encode_frame(image::Frame::new(image)).unwrap();
+    }
+    drop(encoder);
+    let picture = check(&bytes).unwrap();
+    Files::open(&dir).0.add_picture(&picture, &bytes).unwrap();
+    let shown = picture_pixels(&dir, &picture).unwrap();
+    assert!(shown.pixels().all(|p| p.0 == [0, 0, 0, 255]));
+}
+
+#[test]
+fn req_1120_the_file_is_saved_elsewhere() {
+    let dir = Scratch::new("save-as");
+    let picture = add(&Files::open(&dir).0, 1);
+    let other = dir.join("other");
+    fs::create_dir(&other).unwrap();
+    let to = other.join("图片.png");
+    fs::write(&to, "old").unwrap();
+    save_picture_as(&dir, &picture, &to).unwrap();
+    assert!(fs::read(&to).unwrap() == read_picture(&dir, &picture).unwrap());
+    // One that is in use stays as it was, and nothing is left beside it.
+    fs::write(&to, "old").unwrap();
+    let held = hold(&to);
+    assert!(save_picture_as(&dir, &picture, &to).is_err());
+    drop(held);
+    assert_eq!(fs::read(&to).unwrap(), b"old");
+    assert_eq!(fs::read_dir(&other).unwrap().count(), 1);
+    fs::remove_dir_all(dir.join("pictures")).unwrap();
+    assert!(save_picture_as(&dir, &picture, &to).is_err());
+    assert_eq!(fs::read(&to).unwrap(), b"old");
 }
 
 #[test]
@@ -549,6 +632,14 @@ impl Running {
         }
     }
 
+    fn take_in(&self, sources: Vec<Source>) -> Taken {
+        self.keeper.take_in(5, sources);
+        match self.told.recv_timeout(Duration::from_secs(20)).unwrap() {
+            Told::Taken(5, taken) => taken,
+            _ => panic!("the pictures' answer"),
+        }
+    }
+
     /// Does everything there is to do now.
     fn settle(&mut self) {
         loop {
@@ -575,16 +666,18 @@ fn k_1105_a_note_with_a_picture_after_a_restart() {
     let id = run.notes.create(None, run.now());
     let bytes = encoded(ImageFormat::Png, 8, 6, 3);
     let picture = check(&bytes).unwrap();
+    let original = Scratch::new("thread-original");
+    let file = original.join("a.png");
+    fs::write(&file, &bytes).unwrap();
     run.notes.picture_arriving();
-    run.keeper.add_picture(5, picture, bytes.clone());
-    match run.told.recv_timeout(Duration::from_secs(20)).unwrap() {
-        Told::Picture(5, true) => {}
-        _ => panic!("the picture's answer"),
-    }
+    let taken = run.take_in(vec![Source::File(file.clone())]);
+    assert!(taken.pictures == [picture] && taken.refused.is_empty());
+    fs::remove_file(file).unwrap();
     let now = run.now();
     run.notes.edit(id, now, |e| {
         e.type_text("牛奶").unwrap();
-        e.insert_pictures(vec![picture]).unwrap();
+        let spot = e.spot();
+        e.insert_pictures(spot, vec![picture]).unwrap();
     });
     run.notes.picture_arrived();
     run.notes.close();
@@ -603,6 +696,115 @@ fn k_1105_a_note_with_a_picture_after_a_restart() {
     run.settle();
     assert_eq!(dir.names(), ["pictures"]);
     assert!(read_picture(&dir, &picture).is_none());
+}
+
+#[test]
+fn k_1104_the_good_ones_go_in_and_the_others_are_named() {
+    let dir = Scratch::new("intake");
+    let from = Scratch::new("intake-from");
+    let file = |name: &str, bytes: &[u8]| {
+        fs::write(from.join(name), bytes).unwrap();
+        from.join(name)
+    };
+    let jpeg = encoded(ImageFormat::Jpeg, 9, 5, 2);
+    let png = encoded(ImageFormat::Png, 7, 5, 2);
+    // What a file is called says nothing.
+    let good = [file("a.jpg", &jpeg), file("b.txt", &png)];
+    let long = file("long.png", &png);
+    let grown = fs::File::options().write(true).open(&long).unwrap();
+    grown.set_len(FILE_LIMIT as u64 + 1).unwrap();
+    let bad = [
+        (file("c.txt", b"text"), Refused::Unsupported),
+        (file("d.jpg", &png[..40]), Refused::Damaged),
+        (from.join("gone.png"), Refused::NoAccess),
+        (from.to_path_buf(), Refused::Unsupported),
+        (long, Refused::TooLarge),
+        // SAFE-1104. Nothing is looked for there.
+        (r"\\localhost\none\a.png".into(), Refused::Network),
+    ];
+    let run = Running::start(&dir);
+    let paths = [
+        &good[0], &bad[0].0, &bad[1].0, &bad[2].0, &bad[3].0, &bad[4].0, &bad[5].0, &good[1],
+    ];
+    let taken = run.take_in(paths.map(|p| Source::File(p.clone())).into());
+    assert!(taken.pictures == [check(&jpeg).unwrap(), check(&png).unwrap()]);
+    assert!(taken.refused == bad.map(|(path, why)| (Some(path), why)));
+    assert!(read_picture(&dir, &taken.pictures[0]).unwrap() == jpeg);
+    assert!(run.take_in(vec![]).pictures.is_empty());
+    // A copy that is there needs no work, only its turn.
+    let kept = taken.pictures[0];
+    let both = vec![Source::File(good[1].clone()), Source::Kept(kept)];
+    assert!(run.take_in(both).pictures == [taken.pictures[1], kept]);
+    // REQ-1118: no room for the copy.
+    fs::remove_dir_all(dir.join("pictures")).unwrap();
+    fs::write(dir.join("pictures"), "").unwrap();
+    let taken = run.take_in(vec![Source::File(good[0].clone())]);
+    assert!(taken.pictures.is_empty());
+    assert!(taken.refused == [(Some(good[0].clone()), Refused::NotKept)]);
+}
+
+/// A bitmap is on the clipboard without the header of a file. It is read as the clipboard history reads it.
+#[test]
+fn req_1116_a_picture_from_the_clipboard() {
+    let dir = Scratch::new("pasted");
+    let run = Running::start(&dir);
+    let take = |bytes: Vec<u8>| {
+        let taken = run.take_in(vec![Source::Pasted(bytes)]);
+        match (&taken.pictures[..], &taken.refused[..]) {
+            ([picture], []) => Ok(*picture),
+            ([], [(None, why)]) => Err(*why),
+            _ => panic!("one answer"),
+        }
+    };
+    let bmp = |bitmap: &[u8]| [&b"BM------------"[..], bitmap].concat();
+    let pixels: Vec<u8> = (0..5 * 3 * 4).collect();
+    for (form, alpha) in [(Form::Info, Alpha::Padding), (Form::V5, Alpha::Declared)] {
+        let body = ImageBody::new(5, 3, pixels.clone(), alpha).unwrap();
+        let picture = take(bmp(&dib::write(&body, form).unwrap())).unwrap();
+        let size = (picture.format, picture.width, picture.height);
+        assert_eq!(size, (Format::Png, 5, 3));
+        let mut shown = picture_pixels(&dir, &picture).unwrap().into_raw();
+        shown
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|p| p.swap(0, 2));
+        assert!(shown == body.pixels());
+    }
+    // One in a format of its own stays as it is. It is no file, so it may be longer than one.
+    let mut png = encoded(ImageFormat::Png, 6, 4, 3);
+    png.resize(FILE_LIMIT + 1, 0);
+    let picture = take(png.clone()).unwrap();
+    assert!(read_picture(&dir, &picture).unwrap() == png);
+
+    let body = ImageBody::new(5, 3, pixels, Alpha::Padding).unwrap();
+    let mut bitmap = dib::write(&body, Form::Info).unwrap();
+    assert_eq!(take(bmp(&bitmap[..50])), Err(Refused::Damaged));
+    assert_eq!(take(b"BM".to_vec()), Err(Refused::Damaged));
+    assert_eq!(take(b"<svg/>".to_vec()), Err(Refused::Unsupported));
+    // 4,096 x 4,097 pixels.
+    bitmap[4..12].copy_from_slice(&[0, 16, 0, 0, 1, 16, 0, 0]);
+    bitmap.resize(40 + 4096 * 4097 * 4, 0);
+    assert_eq!(take(bmp(&bitmap)), Err(Refused::TooLarge));
+}
+
+/// The notes are saved, and pictures no note has yet do not hold the program up.
+#[test]
+fn dropping_the_thread_does_not_wait_for_every_picture() {
+    let dir = Scratch::new("drop-pictures");
+    let run = Running::start(&dir);
+    let png = encoded(ImageFormat::Png, 1200, 1200, 1);
+    let many = (0..500).map(|_| Source::Pasted(png.clone())).collect();
+    run.keeper.take_in(1, many);
+    run.keeper.take_in(2, vec![Source::Pasted(png)]);
+    run.keeper.run(note(1, "text"));
+    let told = {
+        let Running { keeper, told, .. } = run;
+        drop(keeper);
+        told
+    };
+    assert_eq!(texts(&dir), ["text"]);
+    assert!(!told.iter().any(|t| matches!(t, Told::Taken(..))));
 }
 
 #[test]

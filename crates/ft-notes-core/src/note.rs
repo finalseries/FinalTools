@@ -1,6 +1,7 @@
 //! What a note is made of: lines of words and pictures, and the facts kept beside them.
 
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
@@ -150,13 +151,25 @@ impl Format {
 
 /// A picture, by the content of its file. The size lets the window lay the note out before it reads the file, and
 /// when the file is gone (REQ-1122).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Picture {
     pub sha256: Digest,
     pub format: Format,
     pub width: u32,
     pub height: u32,
+}
+
+/// What the user wants to put in a note as a picture (REQ-1116). It is the user's, so it has no `Debug` (SAFE-1105).
+#[derive(Clone, PartialEq, Eq)]
+pub enum Source {
+    /// A file that was pasted, dropped or chosen.
+    File(PathBuf),
+    /// The bytes of a picture on the clipboard: a file of one of the formats. A bitmap is one with a `.bmp` file's header of
+    /// 14 bytes before it, which says nothing that is relied on.
+    Pasted(Vec<u8>),
+    /// One whose copy is there already. It only waits for its turn.
+    Kept(Picture),
 }
 
 /// The words of a line, with no line break in them.
