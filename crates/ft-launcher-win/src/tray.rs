@@ -645,11 +645,11 @@ pub fn on_select(mark: Option<ClickMark>, keyboard: bool, shown_now: Option<Mode
 /// The menu: 显示输入窗 (default), 剪贴板历史, a separator, 设置, 退出.
 pub fn menu_items() -> Vec<MenuEntry> {
     vec![
-        MenuEntry::Item { label: "显示输入窗".to_string(), default: true },
-        MenuEntry::Item { label: "剪贴板历史".to_string(), default: false },
+        MenuEntry::Item { label: "显示输入窗".to_string(), glyph: None, default: true },
+        MenuEntry::plain("剪贴板历史"),
         MenuEntry::Separator,
-        MenuEntry::Item { label: "设置".to_string(), default: false },
-        MenuEntry::Item { label: "退出".to_string(), default: false },
+        MenuEntry::plain("设置"),
+        MenuEntry::plain("退出"),
     ]
 }
 
@@ -675,7 +675,7 @@ mod tests {
         let labels: Vec<Option<(&str, bool)>> = items
             .iter()
             .map(|e| match e {
-                MenuEntry::Item { label, default } => Some((label.as_str(), *default)),
+                MenuEntry::Item { label, default, .. } => Some((label.as_str(), *default)),
                 MenuEntry::Separator => None,
             })
             .collect();

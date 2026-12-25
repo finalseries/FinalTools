@@ -20,8 +20,8 @@ use ft_launcher_win::windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
 };
-use ft_launcher_core::{catalog::EntryKey, persist, user::{QueryUse, UserData}};
-use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN};
+use ft_launcher_core::{catalog::EntryKey, persist, placement, user::{QueryUse, UserData}};
+use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_P, VK_RETURN};
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW};
 
 use crate::desktop::update::{arrived, click, close_settings, open_page, query, says, show_page, Answer, Server};
@@ -492,10 +492,36 @@ fn hidden(l: &Launcher) {
     assert!(!l.shown(), "the input window hidden\n{}", desk_report());
 }
 
+/// The working plug-in in folder `from` put where the store puts one, which starts without being asked about: its id, a
+/// keyword and its name.
+fn placed(setup: &Setup, from: &std::path::Path) -> (String, String, String) {
+    let text = std::fs::read_to_string(from.join(manifest::FILE)).expect("the working plug-in's manifest");
+    let m = manifest::decode(&text).expect("a manifest that passes");
+    let to = install::folder(&setup.data).join(&m.id);
+    std::fs::create_dir_all(&to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+    }
+    std::fs::write(to.join(install::MARK), "1").unwrap();
+    let mut r = record::Record::default();
+    r.plugins.insert(m.id.clone(), record::Settings { install: Some("1".into()), placed: Some(install::folder_name("1", &install::Fs::place(&install::StdFs, &to).unwrap())), ..Default::default() });
+    std::fs::write(setup.data.join(record::FILE), record::encode(&r)).unwrap();
+    (m.id.clone(), m.keywords[0].clone(), m.name.clone())
+}
+
 /// As [`capture`], of the input window.
 fn capture_input(l: &Launcher, name: &str) {
+    capture_window(l.input_window(), name);
+}
+
+/// As [`capture`], of the menu that is open.
+fn capture_menu(l: &Launcher, name: &str) {
+    capture_window(windows_of_process("#32768", l.pid()).into_iter().find(|h| is_shown(*h)), name);
+}
+
+fn capture_window(h: Option<HWND>, name: &str) {
     let Ok(folder) = std::env::var("FT_WALK_CAPTURES") else { return };
-    let Some(h) = l.input_window() else { return };
+    let Some(h) = h else { return };
     std::thread::sleep(std::time::Duration::from_millis(600));
     let Some((w, h_px, bgra)) = grab(h) else { return };
     let n = std::fs::read_dir(&folder).map(|d| d.count()).unwrap_or(0) + 1;
@@ -521,21 +547,7 @@ fn p02_the_input_window_follows_the_store_without_a_restart() {
     let setup = Setup::new("plugins-p02");
     std::fs::write(setup.data.join(STORE_TEST_FILE), format!("url\t{}\nkey\t{}\n", server.releases(), hex::encode(&pair.public().unwrap()))).unwrap();
     let working = std::env::var("FT_WALK_PLUGIN").ok().map(std::path::PathBuf::from);
-    let working_id = working.as_ref().map(|from| {
-        let text = std::fs::read_to_string(from.join(manifest::FILE)).expect("the working plug-in's manifest");
-        let m = manifest::decode(&text).expect("a manifest that passes");
-        let to = install::folder(&setup.data).join(&m.id);
-        std::fs::create_dir_all(&to).unwrap();
-        for e in std::fs::read_dir(from).unwrap().flatten() {
-            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
-        }
-        // As the store leaves one it installed, which starts without being asked about.
-        std::fs::write(to.join(install::MARK), "1").unwrap();
-        let mut r = record::Record::default();
-        r.plugins.insert(m.id.clone(), record::Settings { install: Some("1".into()), placed: Some(install::folder_name("1", &install::Fs::place(&install::StdFs, &to).unwrap())), ..Default::default() });
-        std::fs::write(setup.data.join(record::FILE), record::encode(&r)).unwrap();
-        (m.id.clone(), m.keywords[0].clone(), m.name.clone())
-    });
+    let working_id = working.as_ref().map(|from| placed(&setup, from));
     let l = setup.start_test_build();
     wait_store(&l, &setup, "the store's state at start", |s| s.switch == "on");
 
@@ -659,6 +671,88 @@ fn p04_a_beginning_selects_the_plug_in_unless_a_learned_result_is_there() {
     press(VK_RETURN);
     wait_panel(&setup, "its panel open", |p| p.panel.as_deref() == Some("mock-echo"));
     capture_input(&l, "opened-by-enter");
+    hidden(&l);
+    l.quit_clean();
+}
+
+/// A plug-in is pinned as an entry is: its row's menu has 固定 and nothing of the window's, the pin is there with an empty
+/// box, opens it, and is taken away by Ctrl+P on the row. The menus are captured in both looks. With `FT_WALK_PLUGIN` it is
+/// that plug-in, else the example.
+#[test]
+fn p07_a_plug_in_is_pinned_by_its_menu_and_opened_from_its_pin() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("plugins-p07");
+    let from = std::env::var("FT_WALK_PLUGIN").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+        let from = setup.root.dir("echo");
+        let m = Manifest { id: "echo".into(), name: "回声".into(), keywords: vec!["echo".into()], entry: "echo.exe".into(), ..shell_manifest() };
+        std::fs::write(from.join(manifest::FILE), manifest::encode(&m)).unwrap();
+        std::fs::write(from.join("echo.exe"), echo_program()).unwrap();
+        from
+    });
+    let (id, keyword, _) = placed(&setup, &from);
+    let exe = setup.root.0.join("Apps").join("ft-tool.exe");
+    probe_copy(&exe);
+    let mut user = UserData::default();
+    user.add_user_item(&exe.display().to_string(), false);
+    std::fs::write(setup.data.join(persist::USER_DATA_FILE), persist::encode_user_data(&user)).unwrap();
+    let pinned = || {
+        let text = std::fs::read_to_string(setup.data.join(persist::USER_DATA_FILE)).unwrap_or_default();
+        text.contains(&format!("plugin|{id}"))
+    };
+    let l = setup.start_test_build();
+    // The first line under the box, where the plug-in's row is.
+    let row = |right: bool| {
+        let input = l.input_window().expect("the input window");
+        // SAFETY: a plain query of the launcher's own window.
+        let scale = unsafe { ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow(input) } as f32 / 96.0;
+        let y = placement::INPUT_HEIGHT_DIP as f32 + placement::LINE_HEIGHT_DIP as f32 / 2.0;
+        click_client(input, (120.0 * scale) as i32, (y * scale) as i32, right);
+    };
+
+    typed(&l, &keyword);
+    wait_panel(&setup, "its row", |p| p.rows == 1);
+    row(true);
+    l.wait("its menu", |s| s.menu.as_deref() == Some(&["固定".to_string()]));
+    capture_menu(&l, "menu-plugin");
+    press(VK_DOWN);
+    press(VK_RETURN);
+    assert!(wait_until(WAIT, pinned), "the pin kept");
+    capture_input(&l, "plugin-row-pinned");
+    row(true);
+    l.wait("its menu now", |s| s.menu.as_deref() == Some(&["取消固定".to_string()]));
+    press(VK_ESCAPE);
+    l.wait("the menu closed", |s| s.menu.is_none());
+    hidden(&l);
+
+    // The pin, alone in the first line under an empty box.
+    l.summon();
+    l.wait("the empty box", |s| s.text.is_empty());
+    capture_input(&l, "pin");
+    press(VK_RETURN);
+    wait_panel(&setup, "its panel from the pin", |p| p.panel.as_deref() == Some(id.as_str()));
+    capture_input(&l, "opened-from-the-pin");
+    hidden(&l);
+
+    // An entry's menu, with its groups, in both looks.
+    for (dark, theme) in [(false, "light"), (true, "dark")] {
+        std::fs::write(setup.data.join("preferences.json"), format!(r#"{{"v":1,"data":{{"theme":"{theme}"}}}}"#)).unwrap();
+        l.wait("the look", |s| s.settings.get("preferences").is_some_and(|p| p.contains(theme)));
+        typed(&l, "ft-tool");
+        wait_panel(&setup, "no row of a plug-in", |p| p.rows == 0);
+        row(true);
+        l.wait("the entry's menu", |s| s.menu.as_ref().is_some_and(|m| m.len() > 4));
+        press(VK_DOWN);
+        capture_menu(&l, if dark { "menu-entry-dark" } else { "menu-entry-light" });
+        press(VK_ESCAPE);
+        l.wait("the menu closed", |s| s.menu.is_none());
+        hidden(&l);
+    }
+
+    typed(&l, &keyword);
+    wait_panel(&setup, "its row again", |p| p.rows == 1 && p.selected == Some(0));
+    send_keys(&[key_input(VK_CONTROL, false), key_input(VK_P, false), key_input(VK_P, true), key_input(VK_CONTROL, true)]);
+    assert!(wait_until(WAIT, || !pinned()), "taken away by Ctrl+P");
     hidden(&l);
     l.quit_clean();
 }

@@ -96,6 +96,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::mpsc;
 
+use ft_launcher_core::catalog::EntryKey;
+use ft_launcher_core::session::Extension;
 use ft_plugin_core::manifest::{App, Plugin};
 use ft_plugin_core::protocol::{AppState, FileId, FileOutcome, Header, HttpOutcome, Level, Method, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome, MAX_GAUGES};
 use ft_plugin_core::ui::{self as pui, Kind, Node, TextStyle, Tree};
@@ -808,6 +810,20 @@ pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
     }
     found.sort_by_key(|(rank, m)| (*rank, m.index));
     found.into_iter().map(|(_, m)| m).collect()
+}
+
+/// What the pin of plug-in `id` is kept as.
+fn pin_key(id: &str) -> EntryKey {
+    EntryKey::new(format!("{PIN_PREFIX}{id}"))
+}
+
+const PIN_PREFIX: &str = "plugin|";
+/// A piece of a puzzle, for one without an icon.
+const PLUGIN_GLYPH: char = '\u{EA86}';
+
+/// The plug-in a pin stands for, if it is one's.
+pub fn id_of(key: &EntryKey) -> Option<&str> {
+    key.as_str().strip_prefix(PIN_PREFIX)
 }
 
 /// How many plug-in rows show above the session's lines when `found` match and the placement has `max_lines`: at
@@ -2389,14 +2405,31 @@ impl Plugins {
         self.yields = first.is_some_and(|m| !m.exact);
     }
 
+    /// The plug-ins as the session pins them, less those withheld.
+    pub fn pinnable(&self) -> Vec<Extension> {
+        let there = self.runtime.plugins().iter().filter(|p| !self.is_withheld(&p.id));
+        there.map(|p| Extension { key: pin_key(&p.id), display: p.name.clone().into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] }).collect()
+    }
+
+    /// What the plug-in of row `row` for `text` is pinned by.
+    pub fn key_of_row(&self, row: usize, text: &str) -> Option<EntryKey> {
+        let m = self.matches(text).into_iter().nth(row)?;
+        self.runtime.plugins().get(m.index).map(|p| pin_key(&p.id))
+    }
+
+    /// The icon of plug-in `id`.
+    pub fn icon(&self, id: &str) -> Option<Picture> {
+        self.icons.get(id).cloned().flatten()
+    }
+
     /// The first `rows` plug-in rows as the window draws them, `selected` being the one [`Plugins::selected`] gives.
-    pub fn lines(&self, text: &str, rows: usize, selected: Option<usize>) -> Vec<SceneLine> {
+    pub fn lines(&self, text: &str, rows: usize, selected: Option<usize>, pinned: &[EntryKey]) -> Vec<SceneLine> {
         let found = self.matches(text);
         let mut out = Vec::with_capacity(found.len().min(rows));
         for (j, m) in found.into_iter().take(rows).enumerate() {
             let Some(p) = self.runtime.plugins().get(m.index) else { continue };
             let (id, name) = (p.id.clone(), p.name.clone());
-            let icon = self.icons.get(&id).cloned().flatten();
+            let icon = self.icon(&id);
             let mut name = Marked::plain(name);
             let mut second = Marked::plain(format!("{ROW_PREFIX}{}", m.keyword));
             if m.on == MatchOn::Name {
@@ -2405,7 +2438,7 @@ impl Plugins {
                 let shift = ROW_PREFIX.chars().count() as u32;
                 second.marks = m.marks.iter().map(|k| k + shift).collect();
             }
-            out.push(SceneLine::Row { selected: selected == Some(j), name, second: Some(second), flag: None, icon, pinned: false });
+            out.push(SceneLine::Row { selected: selected == Some(j), name, second: Some(second), flag: None, icon, pinned: pinned.contains(&pin_key(&id)) });
         }
         out
     }
@@ -3478,6 +3511,24 @@ mod panel_tests {
         assert_eq!(matches(&plugins, "100 users"), matches(&plugins, "100"));
     }
 
+    /// The pin of a plug-in is its id's, on its row and back again; what else is pinned is nobody's.
+    #[test]
+    fn a_plugin_is_pinned_by_its_row_and_has_a_pin_there() {
+        let named = |id: &str, name: &str, keyword: &str| Plugin { name: name.into(), ..plugin(id, &[keyword]) };
+        let h = scripted_among(vec![named("volume", "音量", "vol"), named("vocab", "生词", "voc")], Box::new(|_, _| Ok(vec![])));
+        let all: Vec<_> = h.p.pinnable().into_iter().map(|e| (id_of(&e.key).unwrap().to_string(), e.display.to_string())).collect();
+        assert_eq!(all, [("volume".into(), "音量".into()), ("vocab".into(), "生词".into())]);
+        let key = h.p.key_of_row(0, "vol").unwrap();
+        assert_eq!(id_of(&key), Some("volume"));
+        assert_eq!(h.p.key_of_row(1, "vol"), None);
+        assert_eq!(id_of(&EntryKey::new("c:\\volume.exe")), None);
+        let pins = |pinned: &[EntryKey]| -> Vec<bool> {
+            let lines = h.p.lines("vo", MAX_ROWS, None, pinned).into_iter();
+            lines.map(|l| matches!(l, SceneLine::Row { pinned: true, .. })).collect()
+        };
+        assert_eq!((pins(&[]), pins(&[key])), (vec![false, false], vec![true, false]));
+    }
+
     #[test]
     fn compression_matches_both_scripts_pinyin_and_english_with_visible_marks() {
         let plugin = Plugin { name: "图片压缩".into(), ..plugin("tinyimg", &["tiny"]) };
@@ -3501,7 +3552,7 @@ mod panel_tests {
             let hits = h.p.matches(q);
             assert_eq!(hits.len(), 1, "{q}");
             assert_eq!(hits[0].on, on, "{q}");
-            let lines = h.p.lines(q, MAX_ROWS, None);
+            let lines = h.p.lines(q, MAX_ROWS, None, &[]);
             let SceneLine::Row { name, second: Some(second), .. } = &lines[0] else { panic!("{q}") };
             assert_eq!(name.text, "图片压缩");
             assert_eq!(name.marks.is_empty(), on != MatchOn::Name);
@@ -3612,7 +3663,7 @@ mod panel_tests {
     #[test]
     fn the_mock_opens_takes_a_drop_reads_it_and_closes() {
         let mut p = Plugins::new(Box::new(mock::MockRuntime::new()), quiet());
-        assert_eq!(p.lines("mo", MAX_ROWS, None).len(), 1);
+        assert_eq!(p.lines("mo", MAX_ROWS, None, &[]).len(), 1);
         assert_eq!(p.selected(false), None, "nothing typed yet");
         p.text_changed("mock 你好");
         assert_eq!(p.selected(false), Some(0), "the whole keyword selects the row");
@@ -3678,7 +3729,7 @@ mod panel_tests {
         h.p.input("x");
         assert_eq!(h.p.settle(), Outcome { closed: true, ..Outcome::default() });
         assert!(!h.p.is_open());
-        assert_eq!(h.p.lines("bad", MAX_ROWS, None).len(), 1, "the rows are back");
+        assert_eq!(h.p.lines("bad", MAX_ROWS, None, &[]).len(), 1, "the rows are back");
         threads_end(&h.p, Duration::from_secs(5));
     }
 
@@ -3792,7 +3843,7 @@ mod panel_tests {
         assert_eq!(rows_shown(0, 8), 0);
         let many: Vec<Plugin> = (0..6).map(|i| plugin(&format!("p{i}"), &[&format!("kw{i}")])).collect();
         let h = scripted_among(many, Box::new(|_, _| Ok(Vec::new())));
-        assert_eq!(h.p.lines("kw", rows_shown(6, 8), None).len(), MAX_ROWS);
+        assert_eq!(h.p.lines("kw", rows_shown(6, 8), None, &[]).len(), MAX_ROWS);
     }
 
     /// Fix round 1, item 4: the program putting a text in the box (Esc clearing it) forgets a row selected for the
@@ -5466,7 +5517,7 @@ mod panel_tests {
         assert!(rescanned(&mut p).rows_changed);
         assert_eq!(p.matches("ech").len(), 1);
         let row_names = |p: &Plugins, text: &str| {
-            p.lines(text, MAX_ROWS, None)
+            p.lines(text, MAX_ROWS, None, &[])
                 .into_iter()
                 .filter_map(|l| if let SceneLine::Row { name, .. } = l { Some(name.text) } else { None })
                 .collect::<Vec<_>>()
@@ -5585,7 +5636,7 @@ mod panel_tests {
 
     /// The names on the input window's plug-in rows for `text`.
     fn row_names(p: &Plugins, text: &str) -> Vec<String> {
-        p.lines(text, MAX_ROWS, None).into_iter().filter_map(|l| if let SceneLine::Row { name, .. } = l { Some(name.text) } else { None }).collect()
+        p.lines(text, MAX_ROWS, None, &[]).into_iter().filter_map(|l| if let SceneLine::Row { name, .. } = l { Some(name.text) } else { None }).collect()
     }
 
     /// The plug-ins as the app reads them (the list of the ones switched off kept between reads).
