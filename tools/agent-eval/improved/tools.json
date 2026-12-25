@@ -13,5 +13,11 @@
   },
   "print_report": {
     "description": "Run Python to print the UTF-8 project report to redirected Windows stdout. Choose an interpreter mode that preserves Unicode on legacy code pages."
+  },
+  "lookup": {
+    "description": "Look up label text. For an exact match, type the raw substring in fixed mode. Exclude quotation marks used to delimit the user's text."
+  },
+  "search_paths": {
+    "description": "Search files in Windows PowerShell 5.1. Supply space-separated paths or a quoted ripgrep glob. This argument is a list of file selectors, with no expression evaluation."
   }
 }

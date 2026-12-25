@@ -3,10 +3,11 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from compare import compare
 from lab import Lab, query_version
-from run import HERE, load_profile, read, score, validate
+from run import HERE, load_profile, read, run_case, score, trials, validate
 
 
 class ReplayTests(unittest.TestCase):
@@ -38,6 +39,36 @@ class ReplayTests(unittest.TestCase):
             validate([case, case], self.catalog)
         with self.assertRaises(ValueError):
             validate([dict(case, avoid=["typo"])], self.catalog)
+
+    def test_single_argument_override_keeps_other_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tools.json"
+            path.write_text(json.dumps({"search": {"args": {"pattern": "Plain text"}}}))
+            _, updated = load_profile(Path(tmp))
+            expected = dict(self.catalog["search"]["args"], pattern="Plain text")
+            self.assertEqual(updated["search"]["args"], expected)
+            path.write_text(json.dumps({"search": {"args": {"typo": "Plain text"}}}))
+            with self.assertRaises(ValueError):
+                load_profile(Path(tmp))
+
+    @patch("run.invoke")
+    def test_invalid_cli_events_are_infrastructure_errors(self, invoke):
+        profile, catalog = load_profile(HERE)
+        for output in ("invalid JSON", '{"type":"item.completed"}', 'null'):
+            invoke.return_value.stdout = output
+            result = run_case("unused", self.cases["package"], profile, catalog, 2)
+            self.assertEqual((result["id"], result["trial"]), ("package", 2))
+            self.assertIn("error", result)
+            self.assertNotIn("clean", result)
+
+    @patch("run.invoke")
+    def test_invalid_output_stops_new_trials(self, invoke):
+        invoke.return_value.stdout = "not a JSON event"
+        profile, catalog = load_profile(HERE)
+        rows = list(trials("unused", list(self.cases.values()), profile, catalog, 3, 1))
+        self.assertEqual(len(rows), 1)
+        self.assertIn("error", rows[0])
+        invoke.assert_called_once()
 
     def test_evidence_requires_action_and_receipt(self):
         lab = self.lab("package")

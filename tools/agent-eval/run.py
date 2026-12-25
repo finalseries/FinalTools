@@ -69,6 +69,17 @@ def invoke(cli, cwd, instructions, task, fixture, trace):
 
 
 def run_case(cli, case, profile, catalog, index):
+    # Keep a failed worker in the normal result stream so the scheduler can
+    # stop scheduling paid calls and preserve completed trials.
+    try:
+        return execute_trial(cli, case, profile, catalog, index)
+    except subprocess.TimeoutExpired:
+        return dict(id=case["id"], trial=index, error="Codex request timed out")
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        return dict(id=case["id"], trial=index, error=f"{type(exc).__name__}: {exc}"[:300])
+
+
+def execute_trial(cli, case, profile, catalog, index):
     receipt = secrets.token_hex(8)
     row = dict(id=case["id"], trial=index)
     with tempfile.TemporaryDirectory(prefix="ft-replay-") as folder:
@@ -84,17 +95,14 @@ def run_case(cli, case, profile, catalog, index):
                                            windows=profile.get("windows", False))), encoding="utf8")
         instructions = "\n".join([profile["system"], "CLAUDE.md", profile["CLAUDE.md"],
                                   "" if offered else profile["skill"]])
-        try:
-            proc = invoke(cli, cwd, instructions, case["task"], fixture, trace)
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            return dict(row, error=type(exc).__name__)
+        proc = invoke(cli, cwd, instructions, case["task"], fixture, trace)
         events = [json.loads(line) for line in read(trace).splitlines()] if trace.exists() else []
         stream = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
         replies = [e["item"]["text"] for e in stream if e["type"] == "item.completed"
                    and e["item"]["type"] == "agent_message"
                    and e["item"].get("phase") == "final_answer"]
         usage = [e.get("usage") for e in stream if e["type"] == "turn.completed"]
-        if proc.returncode or not replies or not usage:
+        if proc.returncode or not replies or not usage or not isinstance(replies[-1], str):
             messages = [e.get("message", "") for e in stream if e["type"] == "error"]
             return dict(row, error=(messages or [proc.stderr or "No completed turn"])[-1][:300])
         if not trace.exists():
@@ -119,10 +127,41 @@ def load_profile(folder, skill=None):
     profile["skill"] = read(skill) if skill.exists() else ""
     catalog = json.loads(read(HERE / "tools.json"))
     overrides = folder / "tools.json"
-    if overrides.exists():
+    if overrides.exists() and overrides.resolve() != HERE / "tools.json":
         for name, definition in json.loads(read(overrides)).items():
-            catalog[name].update(definition)
+            if name not in catalog or not isinstance(definition, dict) or definition.keys() - {"description", "args"}:
+                raise ValueError(f"Unknown tool or override field for {name}")
+            args = definition.get("args", {})
+            if not isinstance(args, dict) or args.keys() - catalog[name]["args"].keys():
+                raise ValueError(f"Unknown argument for {name}")
+            description = definition.get("description", catalog[name]["description"])
+            if not all(isinstance(v, str) for v in [description, *args.values()]):
+                raise ValueError(f"Expected text descriptions for {name}")
+            catalog[name]["description"] = description
+            catalog[name]["args"].update(args)
     return profile, catalog
+
+
+def trials(cli, cases, profile, catalog, repeat, jobs):
+    work = iter((case, i) for i in range(repeat) for case in cases)
+    pending = set()
+    stopped = False
+    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        while True:
+            while not stopped and len(pending) < jobs:
+                job = next(work, None)
+                if job is None:
+                    break
+                case, index = job
+                pending.add(pool.submit(run_case, cli, case, profile, catalog, index))
+            if not pending:
+                return
+            done, pending = concurrent.futures.wait(
+                pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            for future in done:
+                row = future.result()
+                stopped |= "error" in row
+                yield row
 
 
 def main():
@@ -139,7 +178,12 @@ def main():
     parser.add_argument("--jobs", type=int, choices=range(1, 9), default=4)
     parser.add_argument("--out", type=Path, required=True)
     opts = parser.parse_args()
-    cases = json.loads(read(opts.cases))
+    try:
+        cases = json.loads(read(opts.cases))
+        if not isinstance(cases, list) or any(not isinstance(c, dict) or not c.get("id") for c in cases):
+            parser.error("Expected an array of cases with IDs")
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     if opts.only:
         cases = [c for c in cases if c["id"] in opts.only]
         if set(opts.only) != {c["id"] for c in cases}:
@@ -148,10 +192,10 @@ def main():
         parser.error("Empty suite")
     if not opts.profile.is_dir() or (opts.skill and not opts.skill.is_file()):
         parser.error("Missing profile or skill")
-    profile, catalog = load_profile(opts.profile, opts.skill)
     try:
+        profile, catalog = load_profile(opts.profile, opts.skill)
         validate(cases, catalog)
-    except (KeyError, ValueError) as exc:
+    except (KeyError, ValueError, OSError, AttributeError, TypeError) as exc:
         parser.error(str(exc))
     if opts.windows:
         if os.name != "nt" or any(c["id"] not in ("package", "cli", "workspace", "other-shim")
@@ -180,20 +224,11 @@ def main():
     rows = []
     with opts.out.open("x", encoding="utf8") as out:
         print(json.dumps(header), file=out, flush=True)
-        with concurrent.futures.ThreadPoolExecutor(opts.jobs) as pool:
-            pending = [pool.submit(run_case, cli, case, profile, catalog, i)
-                       for i in range(opts.repeat) for case in cases]
-            for future in concurrent.futures.as_completed(pending):
-                if future.cancelled():
-                    continue
-                row = future.result()
-                print(json.dumps(row), file=out, flush=True)
-                rows.append(row)
-                print(row["id"], row.get("error") or [row["clean"], row["solved"],
-                                                     row["failures"]], flush=True)
-                if "error" in row:
-                    for remaining in pending:
-                        remaining.cancel()
+        for row in trials(cli, cases, profile, catalog, opts.repeat, opts.jobs):
+            print(json.dumps(row), file=out, flush=True)
+            rows.append(row)
+            print(row["id"], row.get("error") or [row["clean"], row["solved"],
+                                                 row["failures"]], flush=True)
     valid = [row for row in rows if "error" not in row]
     print("Clean", sum(r["clean"] for r in valid), "solved", sum(r["solved"] for r in valid),
           "of", len(valid), "infrastructure errors", len(rows) - len(valid))
