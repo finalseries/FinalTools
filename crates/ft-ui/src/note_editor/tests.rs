@@ -963,6 +963,26 @@ fn a_part_composed_again_in_a_full_note(cx: &mut TestAppContext) {
     assert!(t.text().ends_with("aaxc"));
 }
 
+/// Neither the caret at the end of a wrapped row nor what is in sight moves for it.
+#[gpui::test]
+fn what_is_refused_moves_nothing(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, "aaaa bbbb cccc", 5, 2.0);
+    t.put((0, 0));
+    t.keys("end");
+    let place = t.caret_place();
+    let long = ClipboardItem::new_string("a".repeat(TEXT_LIMIT));
+    t.input(|e, window, cx| EntityInputHandler::paste(e, long.clone(), window, cx));
+    assert_eq!(
+        (t.text(), t.caret_place()),
+        ("aaaa bbbb cccc".into(), place)
+    );
+    t.input(|e, window, cx| {
+        (e.down, e.follow) = (f64::from(ROW), false);
+        EntityInputHandler::paste(e, long, window, cx);
+    });
+    assert_eq!(t.down(), f64::from(ROW));
+}
+
 /// Both questions about places are of the note as it is about to be scrolled.
 #[gpui::test]
 fn a_place_before_the_frame_that_follows_the_caret(cx: &mut TestAppContext) {

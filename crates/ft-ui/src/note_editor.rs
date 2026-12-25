@@ -225,24 +225,26 @@ impl NoteEditor {
         if !self.host.editable() || !self.finish(cx) {
             return;
         }
-        self.follow();
-        self.change_there(change, cx);
+        if self.change_there(change, cx) {
+            self.follow();
+        }
     }
 
-    /// The same without scrolling to the caret.
+    /// The same without scrolling to the caret. False when it is refused.
     fn change_there(
         &mut self,
         change: impl FnOnce(&mut Editor) -> Result<(), TooLong>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if !self.host.editable() {
-            return;
+            return false;
         }
         let done = edit(&*self.host, |editor| {
             let before = editor.revision();
             let done = change(editor);
             (done, editor.revision() != before)
         });
+        let fits = matches!(done, Some((Ok(()), _)));
         if let Some((done, changed)) = done {
             if changed {
                 cx.emit(NoteEditorEvent::Changed);
@@ -252,6 +254,7 @@ impl NoteEditor {
             }
         }
         cx.notify();
+        fits
     }
 
     fn follow(&mut self) {
