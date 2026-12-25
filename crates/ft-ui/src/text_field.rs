@@ -397,6 +397,11 @@ impl TextField {
         cx.notify();
     }
 
+    /// Whether the caret is after all of the text, as when it was just typed, and nothing is selected.
+    pub(crate) fn at_end(&self) -> bool {
+        self.selection == (self.text.len()..self.text.len())
+    }
+
     fn caret(&self) -> usize {
         if self.reversed {
             self.selection.start

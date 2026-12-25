@@ -304,6 +304,15 @@ pub(crate) fn first_slider(node: &Node) -> Option<&str> {
     }
 }
 
+/// The first choice that asks for the arrows of the input box and is enabled, in the tree's order.
+fn arrow_choice(node: &Node) -> Option<&str> {
+    match &node.kind {
+        Kind::Column { children } | Kind::Row { children } => children.iter().find_map(arrow_choice),
+        Kind::Choice { enabled: true, arrows: true, .. } => Some(&node.id),
+        _ => None,
+    }
+}
+
 /// A text field of the panel: the field, and the value the tree last gave it (a tree whose value is the same leaves
 /// what the person typed alone).
 struct Field {
@@ -405,6 +414,8 @@ struct ListState {
 pub(crate) enum Took {
     /// The panel handled the key.
     Handled,
+    /// The same, and held on it is still that press, whatever the panel shows by then.
+    Once,
     /// Not the panel's: the window goes on with it.
     No,
 }
@@ -416,13 +427,16 @@ enum Step {
     Prev,
 }
 
-/// A key as the window got it: its name, whether Shift was down, and whether the input box has the focus and no use for
-/// Left and Right: no text, or one that Enter was pressed on and that is still selected.
+/// A key as the window got it: its name, whether Shift was down, whether it is held on, whether the input box has the focus
+/// and no use for Left and Right (no text, or one that Enter was pressed on and that is still selected), and whether it has
+/// the focus and the caret is at the end of its text.
 #[derive(Clone, Copy)]
 pub(crate) struct Stroke<'a> {
     pub key: &'a str,
     pub shift: bool,
+    pub held: bool,
     pub box_idle: bool,
+    pub box_end: bool,
 }
 
 /// The panel's state across frames, owned by the input window.
@@ -872,7 +886,7 @@ impl Panel {
     /// the window has already taken Esc, so what comes here is the rest. `None` from [`Took::Handled`] with a
     /// focus move to the box is told by the return of `moved_to_box`.
     pub(crate) fn key(&mut self, stroke: Stroke<'_>, tree: &Tree, in_box: bool, host: &Rc<dyn InputHost>, window: &mut Window, cx: &mut App) -> (Took, bool) {
-        let Stroke { key, shift, box_idle } = stroke;
+        let Stroke { key, shift, held, box_idle, box_end } = stroke;
         let focused = if in_box { None } else { self.focused(window, cx) };
         if !in_box && focused.is_none() {
             // The focus is somewhere that is neither the box nor a control of ours: not this panel's key.
@@ -892,6 +906,16 @@ impl Panel {
             if let Some(by) = by {
                 self.scroll_by(by);
                 return (Took::Handled, false);
+            }
+        }
+        // At the end of the text the caret has the least use for them: a choice that asks for them has them first.
+        if box_end && !shift && matches!(key, "left" | "right") {
+            if let Some(id) = arrow_choice(&tree.root) {
+                // One held since before the caret came here chooses nothing.
+                if !held {
+                    self.pick(id, key, tree, host);
+                }
+                return (Took::Once, false);
             }
         }
         // With nothing in the box for the caret to go through, Left and Right are the first slider's.
@@ -998,7 +1022,7 @@ impl Panel {
         (Took::Handled, to_box)
     }
 
-    /// A key on a choice or a gallery that has the focus. False when it is neither, or for Up and Down where they leave it.
+    /// A key on a choice or a gallery that has the focus, or on a choice that has the box's arrows. False when it is neither, or for Up and Down where they leave it.
     fn pick(&self, id: &str, key: &str, tree: &Tree, host: &Rc<dyn InputHost>) -> bool {
         let tell = |event| host.event(InputEvent::Panel(PanelEvent::Component(event)));
         match tree.find(id).map(|n| &n.kind) {
@@ -1293,7 +1317,7 @@ impl Panel {
                     })
                     .into_any_element()
             }
-            Kind::Choice { label, options, chosen, enabled } => self.choice(&node.id, label, options, chosen, *enabled, host, look, window, cx),
+            Kind::Choice { label, options, chosen, enabled, .. } => self.choice(&node.id, label, options, chosen, *enabled, host, look, window, cx),
             Kind::Gallery { tiles, columns, chosen } => {
                 *animate |= tiles.iter().any(|t| t.state == TileState::Busy);
                 self.gallery(&node.id, tiles, *columns, chosen, scene, host, look, window, cx)

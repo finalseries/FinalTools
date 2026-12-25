@@ -342,6 +342,7 @@ fn panel() -> PanelScene {
                     .to_vec(),
                 chosen: "JPG".into(),
                 enabled: true,
+                arrows: false,
             },
         ),
         node(

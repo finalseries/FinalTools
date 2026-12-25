@@ -8,6 +8,7 @@
 {"id":"a","kind":"text_area","value":"x\ny","placeholder":"z","lines":6}
 {"id":"a","kind":"drop_zone","label":"x","accept":["png"],"multiple":true,"slim":true}
 {"id":"a","kind":"choice","label":"x","options":[{"id":"o","label":"y"}],"chosen":"o","enabled":false}
+{"id":"a","kind":"choice","label":"x","options":[{"id":"o","label":"y"}],"chosen":"o","enabled":false,"arrows":true}
 {"id":"a","kind":"select","label":"x","options":[{"id":"o","label":"y"}],"chosen":"o","placeholder":"z","enabled":false}
 {"id":"a","kind":"toggle","label":"x","on":true,"check":true,"enabled":false}
 {"id":"a","kind":"gallery","tiles":[{"id":"t","picture":{"source":"sent","picture":1},"label":"x","state":"ready"},{"id":"u","label":"","state":"busy"},{"id":"v","label":"","state":"failed"}],"columns":4,"chosen":"t"}
