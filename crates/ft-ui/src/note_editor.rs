@@ -314,9 +314,15 @@ impl NoteEditor {
         down.min(self.most(high)).max(0.0)
     }
 
-    /// The place under `position` as the note is drawn, and whether it is the end of a wrapped row. While an input method
-    /// composes, the place may be in its text.
-    fn place_at(&mut self, position: Point<Pixels>, window: &Window) -> Option<(Pos, bool)> {
+    /// The place under `position`, and whether it is the end of a wrapped row. For a word it is the one before the character
+    /// under the pointer, not the nearest one. It is a place in the note as it is drawn: while an input method composes, it may
+    /// be in its text, and it is never one of the note's own that is not drawn.
+    fn place_at(
+        &mut self,
+        position: Point<Pixels>,
+        grain: Grain,
+        window: &Window,
+    ) -> Option<(Pos, bool)> {
         self.lay_out(window);
         let bounds = self.bounds.filter(|_| !self.layout.is_empty())?;
         let y = f64::from(f32::from(position.y - bounds.top())) + self.down;
@@ -324,25 +330,11 @@ impl NoteEditor {
             // Below the note is its end.
             return Some((self.layout.end(), false));
         }
-        let x = position.x - bounds.left();
-        Some(self.layout.nearest(self.layout.at(y), x, window))
-    }
-
-    /// The same for what a press or a drag takes: a word is the one under the pointer, not the one after the nearest place.
-    fn place_for(
-        &mut self,
-        grain: Grain,
-        position: Point<Pixels>,
-        window: &Window,
-    ) -> Option<(Pos, bool)> {
-        let nearest = self.place_at(position, window)?;
-        let bounds = self.bounds?;
-        let y = f64::from(f32::from(position.y - bounds.top())) + self.down;
-        if grain != Grain::Word || y >= self.layout.height() {
-            return Some(nearest);
-        }
-        let x = position.x - bounds.left();
-        Some((self.layout.under(self.layout.at(y), x, window), false))
+        let (at, x) = (self.layout.at(y), position.x - bounds.left());
+        Some(match grain {
+            Grain::Word => (self.layout.under(at, x, window), false),
+            Grain::Character | Grain::Line => self.layout.nearest(at, x, window),
+        })
     }
 
     /// The to-do whose box is under `position` (REQ-1111). The whole space before the words takes the press.
@@ -651,7 +643,7 @@ impl NoteEditor {
             2 => Grain::Word,
             _ => Grain::Line,
         };
-        let Some((at, row_end)) = self.place_for(grain, event.position, window) else {
+        let Some((at, row_end)) = self.place_at(event.position, grain, window) else {
             return;
         };
         let from = match grain {
@@ -716,7 +708,7 @@ impl NoteEditor {
         let grain = drag.grain;
         if event.position.y < bounds.top() || event.position.y > bounds.bottom() {
             self.pull(window, cx);
-        } else if let Some((at, row_end)) = self.place_for(grain, event.position, window) {
+        } else if let Some((at, row_end)) = self.place_at(event.position, grain, window) {
             self.drag_to(at, row_end, cx);
         }
     }
@@ -758,7 +750,7 @@ impl NoteEditor {
         let edge = pointer
             .y
             .clamp(bounds.top(), (bounds.bottom() - px(1.0)).max(bounds.top()));
-        if let Some((at, row_end)) = self.place_for(grain, point(pointer.x, edge), window) {
+        if let Some((at, row_end)) = self.place_at(point(pointer.x, edge), grain, window) {
             self.drag_to(at, row_end, cx);
             self.follow = false;
         }
@@ -1017,9 +1009,10 @@ impl EntityInputHandler for NoteEditor {
         window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
+        // Both are of the line as it is drawn, so the place is one in this text.
+        let (place, _) = self.place_at(at, Grain::Character, window)?;
         let (line, text, ..) = self.document();
-        let (place, _) = self.place_at(at, window)?;
-        (place.line == line)
-            .then(|| words::to_utf16(&text, words::whole(&text, place.at.min(text.len()))))
+        let before = text.get(..place.at).filter(|_| place.line == line)?;
+        Some(before.encode_utf16().count())
     }
 }
