@@ -50,7 +50,8 @@ How it works:
 
 The colours are the system's mode, or the person's own at an update. Inno Setup's own pages have the same steps and are
 shown instead, always dark, when the window cannot be drawn, while a screen reader runs (GPUI's controls are not named
-to one here) and with `/CLASSIC=1`. A silent first install chooses the four that are on, a silent update leaves the choices alone, and
+to one here) and with `/CLASSIC=1`. A silent first install chooses the four that are on, one after an earlier install only what of its choice still waits, a
+silent update leaves the choices alone, and
 `/PLUGINS=<id>,<id>` or `/PLUGINS=` says otherwise in either: it replaces the plug-ins of the file and leaves its hotkeys.
 A silent run whose choices cannot be written ends with exit code 10 and says `failed` before `app` in `/TOLD=`: the files
 are in place, the choices are not. The glass window goes on from there, since it writes them itself.

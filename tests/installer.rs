@@ -243,6 +243,9 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     std::fs::write(&choices, "pins\r\nplugin\timagegen\r\n").unwrap();
     install_with(&setup_next, &app, &tmp.join("setup-pins.log"), &["/PLUGINS=tinyimg"]);
     assert_eq!(chosen().unwrap(), ["pins", "plugin\ttinyimg"], "a first install's pins wait for the first start");
+    std::fs::write(&choices, "pins_disabled\r\nplugin\timagegen\r\n").unwrap();
+    install_with(&setup_next, &app, &tmp.join("setup-unknown.log"), &["/PLUGINS=tinyimg"]);
+    assert_eq!(chosen().unwrap(), ["plugin\ttinyimg"], "a line that only begins like one is none");
 
     // Choices that cannot be written: the files are in place, and both the exit code and `/TOLD=` say what is not.
     let before = "plugin\timagegen\r\nsummon\t196640\r\n";

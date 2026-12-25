@@ -570,37 +570,46 @@ begin
   Result := Pos(',' + PluginId(I) + ',', ',' + Lowercase(ExpandConstant('{param:PLUGINS|-}')) + ',') > 0;
 end;
 
-{ The plug-ins to install, in the order shown: those checked; of a silent run, those /PLUGINS names, here or not, since
-  only FinalTools knows whether one that is here can be loaded, else the default of a first install. }
-function PluginWanted(I: Integer): Boolean;
-begin
-  if WizardSilent and PluginsGiven then
-    Result := PluginGiven(I)
-  else if WizardSilent then
-    Result := (I < PLUGINS_CHOSEN) and not Updating and not PluginHere(I)
-  else
-    Result := PluginBoxes[I].Checked and not PluginHere(I);
-end;
-
 function ChoicesFile: String;
 begin
   Result := DataFolder + '\setup-choices.txt';
 end;
 
+{ Whether an earlier install left this choice, a whole line, and FinalTools has not taken it over yet. }
+function ChoiceLeft(const Choice: String): Boolean;
+var
+  Lines: TArrayOfString;
+  I: Integer;
+begin
+  Result := False;
+  if LoadStringsFromFile(ChoicesFile, Lines) then
+    for I := 0 to GetArrayLength(Lines) - 1 do
+      Result := Result or (Lines[I] = Choice);
+end;
+
 { Chosen at an earlier install and still to be fetched. }
 function PluginWaits(I: Integer): Boolean;
-var
-  Text: AnsiString;
 begin
-  Result := LoadStringFromFile(ChoicesFile, Text) and (Pos('plugin' + #9 + PluginId(I), Text) > 0);
+  Result := ChoiceLeft('plugin' + #9 + PluginId(I));
+end;
+
+{ The plug-ins to install, in the order shown: those checked; of a silent run, those /PLUGINS names, here or not, since
+  only FinalTools knows whether one that is here can be loaded, else the default of a first install, and after an earlier
+  one what of its choice is still to be fetched. }
+function PluginWanted(I: Integer): Boolean;
+begin
+  if WizardSilent and PluginsGiven then
+    Result := PluginGiven(I)
+  else if WizardSilent then
+    Result := (PluginWaits(I) or ((I < PLUGINS_CHOSEN) and not AskedBefore)) and not Updating and not PluginHere(I)
+  else
+    Result := PluginBoxes[I].Checked and not PluginHere(I);
 end;
 
 { A first install, or one after which FinalTools was not started yet: it pins the first plug-ins at its next start. }
 function PinsWanted: Boolean;
-var
-  Text: AnsiString;
 begin
-  Result := (not Updating and not AskedBefore) or (LoadStringFromFile(ChoicesFile, Text) and (Pos(#10 + 'pins', #10 + Text) > 0));
+  Result := (not Updating and not AskedBefore) or ChoiceLeft('pins');
 end;
 
 procedure AddLine(var Lines: TArrayOfString; const Line: String);

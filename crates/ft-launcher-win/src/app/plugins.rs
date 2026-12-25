@@ -2447,10 +2447,9 @@ impl Plugins {
         all
     }
 
-    /// Whether plug-in `id` is one a first install pins, and is not here. One that is switched off is here.
+    /// Whether plug-in `id` is not here. One that is switched off is.
     fn is_missing(&self, id: &str) -> bool {
-        settings::guide::PLUGINS[..settings::guide::PINNED].iter().any(|(p, ..)| *p == id)
-            && !self.runtime.plugins().iter().any(|p| p.id == id)
+        !self.runtime.plugins().iter().any(|p| p.id == id)
             && !with_live(|l| l.found.iter().any(|f| f.id == id && f.plugin.is_ok())).unwrap_or(false)
     }
 
@@ -3599,7 +3598,7 @@ mod panel_tests {
         assert!(matches!(h.p.pin_face(&gone.key), Some(Face::Waits(_))) && matches!(h.p.pin_face(&EntryKey::new(PIN_PLACE)), Some(Face::Place)));
         assert!(h.p.pin_face(&pin_key("volume")).is_none(), "here, without an icon");
         assert!(place("localsend").is_some() && place("tinyimg").is_none() && !h.p.pinnable().iter().any(|e| e.key == gone.key));
-        assert!(h.p.is_missing("display") && !h.p.is_missing("volume") && !h.p.is_missing("tinyimg"));
+        assert!(h.p.is_missing("display") && !h.p.is_missing("volume"));
     }
 
     #[test]
