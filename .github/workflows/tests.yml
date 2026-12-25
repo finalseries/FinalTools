@@ -5,7 +5,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]              # also fills the build cache that pull requests read
+    branches: [main]              # also fills the build cache that pull requests read, and alone writes it
 permissions:
   contents: read
 concurrency:
@@ -14,6 +14,11 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: 1.100.0       # rust-version in Cargo.toml
   CARGO_TERM_COLOR: never
+  # No debug info in the test builds. Nothing here reads it (a panic names its file and line without it), and on
+  # MSVC it is a large part of compiling and linking and most of the cache. The profiles in Cargo.toml and the
+  # release build are not touched: these variables exist only in this workflow.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
   # The crates of the first two groups. The group "rest" tests every other crate of the workspace, so a new crate is
   # tested without a change here.
   CLIPBOARD: ft-clip-win
@@ -31,16 +36,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2            # the merge commit and its parents: the request's own changes are HEAD^1..HEAD
+      # A pull request that changes only documentation no source or test names skips the build and the tests; the job
+      # still runs and passes, so the required check keeps its meaning. A push to main always runs everything, and so
+      # does a run whose decision is missing: only an explicit "false" skips.
+      - name: Affected
+        id: affected
+        run: .github/ci/affected.ps1
       - name: Install Rust
+        if: ${{ steps.affected.outputs.run != 'false' }}
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ steps.affected.outputs.run != 'false' }}
         with:
           key: ${{ matrix.group }}  # the groups build different crates
           cache-on-failure: true
+          # Only main writes the cache: a pull request reads main's and saves nothing, so it never uploads at the end
+          # of a job, its caches cannot push main's out of the 10 GB store, and nothing a pull request built is read
+          # by another run. A request that changes Cargo.lock rebuilds the changed dependencies on each push.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Skipped by name: it reads the Calculator app of the machine, and the runner's Windows Server has none.
       # Not in bash: Git Bash turns on the administrator's backup privilege, the tests inherit it, and a folder that a
       # test makes unreadable can then still be read.
       - name: Crates
+        if: ${{ steps.affected.outputs.run != 'false' }}
         env:
           GROUP: ${{ matrix.group }}
         run: |
@@ -53,20 +72,48 @@ jobs:
           Write-Host "crates: $crates"
           cargo test --locked --no-fail-fast @crates -- --skip src13_packaged_calculator_has_name_and_icon
       - name: Launcher binary and version resource
-        if: ${{ !cancelled() && matrix.group == 'launcher' }}
+        if: ${{ !cancelled() && matrix.group == 'launcher' && steps.affected.outputs.run != 'false' }}
         run: cargo test --locked --no-fail-fast -p finaltools --bin finaltools --test version_resource
 
+  # Clippy over every target and feature, with warnings as errors. It also compiles what no test job builds: the
+  # desktop tests, the installer tests, ft-probe and every feature, so a change that breaks them is seen here.
+  lint:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      # The same decision as in the groups: a documentation-only request skips clippy too, and the job passes.
+      - name: Affected
+        id: affected
+        run: .github/ci/affected.ps1
+      - name: Install Rust
+        if: ${{ steps.affected.outputs.run != 'false' }}
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ steps.affected.outputs.run != 'false' }}
+        with:
+          key: lint                 # check artifacts, not the groups' builds
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}  # as in the groups: only main writes the cache
+      - name: Clippy
+        if: ${{ steps.affected.outputs.run != 'false' }}
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
   # The required check. GitHub counts a skipped required job as passed, and a job is skipped when one it needs fails.
-  # So this one always runs, and passes only when every group passed. Never remove or narrow its "if:".
+  # So this one always runs, and passes only when every group and lint passed. Never remove or narrow its "if:".
   tests:
-    needs: group
+    needs: [group, lint]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Every group passed
+      - name: Every group and lint passed
         env:
-          RESULT: ${{ needs.group.result }}
+          GROUPS_RESULT: ${{ needs.group.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
         run: |
-          echo "groups: $RESULT"
-          [ "$RESULT" = success ]
+          echo "groups: $GROUPS_RESULT, lint: $LINT_RESULT"
+          [ "$GROUPS_RESULT" = success ] && [ "$LINT_RESULT" = success ]

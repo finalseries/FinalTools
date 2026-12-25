@@ -114,6 +114,8 @@ pub enum RowIcon {
     Picture(String),
     /// A glyph of the system's icon font.
     Glyph(char),
+    /// Such a glyph on a tile, among rows that have pictures.
+    Tile(char),
 }
 
 /// One row of a [`Item::List`]: its text, a second line under it (two-line lists), a mark after the text that is
@@ -1032,6 +1034,7 @@ impl Centre {
                 return img(ImageSource::Render(picture.0)).flex_none().size(px(side)).into_any_element();
             }
             RowIcon::Glyph(glyph) => *glyph,
+            RowIcon::Tile(glyph) => return shop::glyph_tile(*glyph, side, t),
         };
         div()
             .flex_none()
@@ -2264,6 +2267,13 @@ mod tests {
 
     fn list(id: Id) -> Item {
         Item::List { id, rows: Vec::new(), selected: None, visible: 1, two_lines: false, empty: String::new(), sortable: false }
+    }
+
+    /// The two windows a person goes between do not jump in size.
+    #[test]
+    fn a_large_plugin_panel_is_as_large() {
+        let s = ft_common::placement::LARGE_PANEL_SURFACE;
+        assert_eq!((s.width_dip as f32, (s.input_height_dip + s.max_lines * s.line_height_dip) as f32), DEFAULT_SIZE);
     }
 
     /// How items come to lie on cards: a title and a gap begin a block, a setting takes the buttons right after it on

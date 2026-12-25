@@ -82,11 +82,11 @@ impl Background {
         self.list.retain(|r| r.run != run);
     }
 
-    /// The look changed: told to all but the open panel's process, which its panel tells.
-    pub(super) fn dark(&self, dark: bool, open: u64) {
+    /// Tells all but the open panel's process, which its panel tells.
+    pub(super) fn tell(&self, call: impl Fn() -> Call, open: u64) {
         for r in self.list.iter().filter(|r| r.run != open) {
             if let State::Runs { calls, .. } = &r.state {
-                let _ = calls.send(Call::Theme(dark));
+                let _ = calls.send(call());
             }
         }
     }
@@ -296,7 +296,7 @@ impl Plugins {
             }
             None => {}
         }
-        Outcome { closed: open, rows_changed: false }
+        Outcome { closed: open, rows_changed: false, connect: false }
     }
 
     /// The plug-ins that run, each with the memory that is its own.
@@ -625,6 +625,25 @@ mod tests {
         gone(&data);
     }
 
+    /// What follows the keyword reaches one with windows of its own too, after it is opened: in the process that starts for
+    /// it, and in the one that runs.
+    #[test]
+    fn what_is_typed_after_the_keyword_reaches_a_plugin_without_a_panel() {
+        for kind in [OWN, r#","panel":false,"background":true"#] {
+            let data = echo("own-window-words", kind);
+            let mut p = begun(&data, Limits::default());
+            for _ in 0..2 {
+                assert_eq!(p.open_row(0, "echo !tick 1").as_deref(), Some("!tick 1"));
+                assert!(!p.is_open());
+                until(&mut p, |p| !p.background.said.is_empty());
+                assert_eq!(p.take_said(), ["echo 插件：tick 0"], "{kind}");
+                assert_eq!(p.running().len(), 1, "the same process");
+            }
+            drop(p);
+            gone(&data);
+        }
+    }
+
     /// One kept in the background that has windows of its own holds up an update from when it is opened until it says that it is
     /// done, and goes on after.
     #[test]
@@ -731,7 +750,8 @@ mod tests {
             self.does()
         }
         fn input(&mut self, _: &str) -> Result<Vec<Action>, Fault> {
-            assert!(self.open, "typed into no panel");
+            // One with windows of its own may have said just now that it is done: its session passes that text over.
+            assert!(self.open || self.alone, "typed into no panel");
             self.does()
         }
         fn event(&mut self, _: pui::Event) -> Result<Vec<Action>, Fault> {

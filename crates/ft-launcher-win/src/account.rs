@@ -115,7 +115,7 @@ impl Cancel {
     }
 
     /// Waits `time`; true as soon as it is cancelled.
-    fn wait(&self, time: Duration) -> bool {
+    pub(crate) fn wait(&self, time: Duration) -> bool {
         let on = self.on.lock().unwrap_or_else(PoisonError::into_inner);
         *self.changed.wait_timeout_while(on, time, |on| !*on).unwrap_or_else(PoisonError::into_inner).0
     }
@@ -348,7 +348,7 @@ fn answer(browser: &mut TcpStream, status: &str) {
     let _ = browser.shutdown(std::net::Shutdown::Write);
 }
 
-fn secret_of_32_bytes() -> Option<String> {
+pub(crate) fn secret_of_32_bytes() -> Option<String> {
     let mut bytes = Vec::with_capacity(32);
     for _ in 0..8 {
         bytes.extend_from_slice(&random_u32()?.to_ne_bytes());
@@ -357,7 +357,7 @@ fn secret_of_32_bytes() -> Option<String> {
 }
 
 /// Base64 for an address (RFC 4648, section 5), with no `=` after it.
-fn url_safe(bytes: &[u8]) -> String {
+pub(crate) fn url_safe(bytes: &[u8]) -> String {
     base64::encode(bytes).trim_end_matches('=').replace('+', "-").replace('/', "_")
 }
 

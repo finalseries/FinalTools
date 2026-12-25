@@ -11,6 +11,7 @@ use ft_launcher_win::app::plugin_store::{install, record, text, zip};
 use ft_launcher_win::app::update_core::hex;
 use ft_launcher_win::app::update_win::crypto::{self, KeyPair};
 use ft_launcher_win::app::{STORE_TEST_FILE, WM_TEST_FORM, WM_TEST_SETTINGS};
+use ft_launcher_win::centre::apps;
 use ft_launcher_win::centre::general::{ID_PLUGIN_UPDATE, ID_STORE};
 use ft_launcher_win::centre::plugins::ids;
 use ft_launcher_win::windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -23,7 +24,7 @@ use ft_launcher_core::{catalog::EntryKey, persist, user::{QueryUse, UserData}};
 use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN};
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW};
 
-use crate::desktop::update::{click, close_settings, open_page, query, says, show_page, Answer, Server};
+use crate::desktop::update::{arrived, click, close_settings, open_page, query, says, show_page, Answer, Server};
 use crate::kit::*;
 
 const QUERY: usize = 5;
@@ -47,7 +48,9 @@ fn shell_manifest() -> Manifest {
         permissions: Default::default(),
         panel: true,
         background: false,
+        large: false,
         icon: None,
+        app: None,
     }
 }
 
@@ -90,6 +93,7 @@ fn signed_index_all(pair: &KeyPair, releases: &str, listed: &[(&Manifest, &str, 
         panel: m.panel,
         background: m.background,
         icon: None,
+        app: m.app.clone(),
         page: Default::default(),
         package: PackageFile { url: format!("{releases}{}", &path["/releases".len()..]), size: package.len() as u64, sha256: hex::encode(&crypto::sha256(package).unwrap()) },
     };
@@ -775,6 +779,149 @@ fn p05_all_the_updates_go_in_on_one_press() {
     // In the order of their folders.
     assert_eq!(s.line, text::updated_all(&[("插件甲".into(), v020), ("插件乙".into(), v020)], &[], &["插件丙".into()]));
     assert_eq!(server.paths(), [INDEX_PATH, SIG_PATH, &paths[0], &paths[1]], "each once, and not the third");
+    close_settings(&l);
+    l.quit_clean();
+}
+
+/// The example plug-in as a program, in the folder the other tests build it in.
+fn echo_program() -> Vec<u8> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let built = std::process::Command::new(cargo)
+        .args(["build", "--locked", "-p", "ft-plugin-echo", "--bin", "echo-plugin", "--target-dir", "target/plugins", "--message-format", "json"])
+        .current_dir(root)
+        .output()
+        .expect("cargo runs");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let said = String::from_utf8(built.stdout).unwrap();
+    // One JSON message a line; a path in it has its separators escaped.
+    let mut named = said.lines().filter_map(|l| l.split_once(r#""executable":""#)?.1.split_once('"')).map(|(exe, _)| exe.replace(r"\\", r"\"));
+    std::fs::read(named.next_back().expect("cargo names the program")).unwrap()
+}
+
+/// 应用 in the real program, against a store and a Composio of the test's own (`composio-test.txt`): one press installs the
+/// example plug-in, signs in and connects the service, each page of the browser's said on the way (no browser opens: the
+/// address is in the log); its panel says the service is there and a tool answers; disconnected, the panel's button leads
+/// back to the page, on it; signing out asks first. No key is in the log.
+#[test]
+fn p06_an_app_is_connected_used_and_disconnected() {
+    const KEY: &str = "ak_0123456789abcdef";
+    const LIST: u32 = apps::ids::LIST;
+    let _one = serial();
+    let program = echo_program();
+    let _desk = Desk::new();
+    let pair = KeyPair::generate().unwrap();
+    let mail = Manifest {
+        id: "mail".into(),
+        name: "邮件示例".into(),
+        description: "走查用的应用。".into(),
+        keywords: vec!["mail".into()],
+        entry: "echo-plugin.exe".into(),
+        app: Some(manifest::App { service: "gmail".into(), tools: vec!["GMAIL_FETCH_EMAILS".into()] }),
+        ..shell_manifest()
+    };
+    let package = zip::write(&[(manifest::FILE, manifest::encode(&mail).as_bytes()), ("echo-plugin.exe", &program), ("LICENSE", b"MIT OR Apache-2.0")], true);
+    let server = Server::start(vec![]);
+    let (index_text, sig_text) = signed_index_of(&pair, &server.releases(), &mail, PACKAGE_PATH, &package);
+    server.set(vec![(INDEX_PATH, Answer::ok(index_text)), (SIG_PATH, Answer::ok(sig_text)), (PACKAGE_PATH, Answer::ok(package))]);
+    let setup = Setup::new("plugins-p06");
+    std::fs::write(setup.data.join(STORE_TEST_FILE), format!("url\t{}\nkey\t{}\n", server.releases(), hex::encode(&pair.public().unwrap()))).unwrap();
+    // Composio, each answer as the walk comes to it.
+    let site = Server::start(vec![]);
+    let at = |path: &str| format!("/releases{path}");
+    let (begin, look, project) = (at("/cli/create-session"), at("/cli/get-session?id=cli_1"), at("/auth/session/info"));
+    let (accounts, session) = (at("/connected_accounts?toolkit_slugs=gmail&statuses=ACTIVE&user_ids=finaltools-gmail"), at("/tool_router/session"));
+    let (link, account, execute, revoke) = (at("/tool_router/session/s_1/link"), at("/connected_accounts/ca_1"), at("/tool_router/session/s_1/execute"), at("/connected_accounts/ca_1/revoke"));
+    let answers = |signed_in: bool, allowed: bool| {
+        let looked = if signed_in { format!(r#"{{"status":"linked","api_key":"{KEY}"}}"#) } else { r#"{"status":"pending"}"#.into() };
+        site.set(vec![
+            (&begin, Answer::ok(r#"{"id":"cli_1","code":"AB12","code_challenge_method":"S256"}"#)),
+            (&look, Answer::ok(looked)),
+            (&project, Answer::ok(r#"{"project":{"name":"my_project"}}"#)),
+            (&accounts, Answer::ok(r#"{"items":[]}"#)),
+            (&session, Answer::ok(r#"{"session_id":"s_1"}"#)),
+            (&link, Answer::ok(r#"{"redirect_url":"https://connect.composio.dev/link/lk_1","connected_account_id":"ca_1"}"#)),
+            (&account, Answer::ok(if allowed { r#"{"status":"ACTIVE"}"# } else { r#"{"status":"INITIATED"}"# })),
+            (&execute, Answer::ok(r#"{"result_type":"completed","data":{"n":1}}"#)),
+            (&revoke, Answer::ok("{}")),
+        ]);
+    };
+    answers(false, false);
+    std::fs::write(setup.data.join("composio-test.txt"), format!("url\t{}", site.releases())).unwrap();
+    let l = setup.start_test_build();
+    let opened = |address: &str| assert!(wait_until(WAIT, || l.log_text().contains(&format!("would open {address}"))), "{address}\n{}", l.log_text());
+
+    open_page(&l, &setup, apps::text::TITLE);
+    arrived(&l, &setup);
+    query(&l, &setup, "the app listed", |m| m.get("list_1701").is_some_and(|v| v.ends_with("\t2")));
+    capture(&l, "apps");
+    choose(&l, LIST, 1);
+    query(&l, &setup, "what comes, before anything is done", |m| headed(m, &apps::text::ask("邮件示例")) && says(m, text::TRUST));
+    capture(&l, "apps-ask");
+    assert_eq!(site.paths(), Vec::<String>::new(), "nothing is asked of Composio before the press");
+    click(&l, apps::ids::JOIN);
+    query(&l, &setup, "the sign-in", |m| says(m, apps::text::sign_in_there(None)));
+    opened("https://dashboard.composio.dev/?cliKey=cli_1");
+    capture(&l, "apps-sign-in");
+    answers(true, false);
+    query(&l, &setup, "agreeing to the service", |m| says(m, apps::text::allow_there("邮件示例")));
+    opened("https://connect.composio.dev/link/lk_1");
+    capture(&l, "apps-agree");
+    answers(true, true);
+    query(&l, &setup, "connected", |m| says(m, format!("{}。", apps::text::joined(Some("mail")))));
+    capture(&l, "apps-connected");
+    choose(&l, LIST, 1);
+    query(&l, &setup, "what is connected", |m| headed(m, "邮件示例"));
+    capture(&l, "apps-connected-ask");
+
+    typed(&l, "mail");
+    wait_panel(&setup, "its row", |p| p.rows >= 1);
+    press(VK_RETURN);
+    wait_panel(&setup, "its panel", |p| p.panel.as_deref() == Some("mail"));
+    // The box is the plug-in's now, not the search's.
+    type_text("!tool GMAIL_FETCH_EMAILS {} ;");
+    assert!(wait_until(WAIT, || site.paths().contains(&execute)), "the tool called: {:?}", site.paths());
+    capture_input(&l, "panel-tool");
+
+    // Disconnected behind the panel, which hears of it.
+    click(&l, apps::ids::PART);
+    assert!(wait_until(WAIT, || site.paths().contains(&revoke)), "{:?}", site.paths());
+    query(&l, &setup, "disconnected", |m| says(m, apps::text::PARTED));
+    capture_input(&l, "panel-apart");
+    // Its last line is the button, a little over the window's foot.
+    let input = l.input_window().expect("the input window");
+    let mut r = RECT::default();
+    // SAFETY: plain queries of the launcher's own window into a local.
+    let scale = unsafe {
+        ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::GetClientRect(input, &mut r).expect("the client area");
+        ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow(input) as f32 / 96.0
+    };
+    let gone = [30.0, 38.0, 22.0, 46.0].into_iter().any(|over| {
+        click_client(input, (52.0 * scale) as i32, r.bottom - (over * scale) as i32, false);
+        wait_until(std::time::Duration::from_millis(800), || !l.shown())
+    });
+    assert!(gone, "the input window gave its place\n{}", desk_report());
+    query(&l, &setup, "the page, on the app", |m| headed(m, &apps::text::ask("邮件示例")));
+    capture(&l, "apps-from-the-panel");
+    click(&l, apps::ids::CLOSE);
+
+    choose(&l, LIST, 0);
+    query(&l, &setup, "Composio", |m| says(m, apps::text::signed_in(Some("my_project"))));
+    capture(&l, "apps-composio");
+    click(&l, apps::ids::SIGN_OUT);
+    query(&l, &setup, "asked first", |m| headed(m, "登出 Composio？"));
+    capture(&l, "apps-sign-out");
+    click(&l, apps::ids::CONFIRM_SIGN_OUT);
+    query(&l, &setup, "signed out", |m| says(m, apps::text::SIGNED_OUT));
+    // The next sign-in says which project it was.
+    choose(&l, LIST, 0);
+    click(&l, apps::ids::SIGN_IN);
+    answers(false, false);
+    query(&l, &setup, "the project named", |m| says(m, apps::text::sign_in_there(Some("my_project"))));
+    capture(&l, "apps-sign-in-again");
+    click(&l, apps::ids::CANCEL);
+    let log = l.log_text();
+    assert!(!log.contains(KEY), "no key in the log");
     close_settings(&l);
     l.quit_clean();
 }

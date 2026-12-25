@@ -88,6 +88,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use crate::centre as settings;
 use crate::centre::general::StoreSwitches;
 use crate::centre::plugins::{BrokenNow, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsNow};
+use crate::composio::Apps;
 use crate::util::log;
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -95,8 +96,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::mpsc;
 
-use ft_plugin_core::manifest::Plugin;
-use ft_plugin_core::protocol::{FileId, FileOutcome, Header, HttpOutcome, Level, Method, PictureId, RequestId, SaveOutcome, WriteOutcome};
+use ft_plugin_core::manifest::{App, Plugin};
+use ft_plugin_core::protocol::{AppState, FileId, FileOutcome, Header, HttpOutcome, Level, Method, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
 use ft_plugin_core::ui::{self as pui, Kind, Node, TextStyle, Tree};
 use ft_plugin_core::url::Url;
 use ft_plugin_core::wire::{HEADER, MAX_JSON, MAX_PAYLOAD};
@@ -140,6 +141,13 @@ pub trait Running: Send {
     fn theme(&mut self, _dark: bool) -> Result<Vec<Action>, Fault> {
         Ok(Vec::new())
     }
+    /// How the service stands that the plug-in is an app of.
+    fn app(&mut self, _app: AppState) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
+    fn tool_done(&mut self, _request: RequestId, _outcome: ToolOutcome, _result: Vec<u8>) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
     /// The panel closed: the last call. The plug-in is over once it is not at work with it any more.
     fn close(&mut self) -> Result<Vec<Action>, Fault>;
     /// Whether it is not done with what it was told last.
@@ -171,6 +179,8 @@ pub struct Start<'a> {
     /// Told when there is [`Running::more`].
     pub wake: Wake,
     pub dark: bool,
+    /// How the service stands that it is an app of; none for one that is no app.
+    pub app: Option<AppState>,
     /// The plug-in's earlier openings that may still run: it shares its folder with them, so it waits for them.
     pub before: Vec<Stop>,
 }
@@ -406,6 +416,9 @@ impl Runtime for Installed {
                 return failed("its folder was replaced while it was opened");
             }
             drop(held);
+            if let Some(app) = start.app {
+                plugin.app(app)?;
+            }
             let actions = if start.open { plugin.open(record)? } else { Vec::new() };
             Ok((Box::new(plugin) as Box<dyn Running>, actions))
         }))
@@ -463,16 +476,49 @@ pub struct System {
     pub downloads: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
     pub reveal: Arc<dyn Fn(&Path) + Send + Sync>,
     pub http: Http,
+    /// The person's services; without them a plug-in that is an app is told as little as by a host from before them.
+    pub services: Option<Services>,
+}
+
+/// The person's services, as plug-ins reach them.
+#[derive(Clone)]
+pub struct Services {
+    apps: Apps,
+    arriving: Arriving,
+}
+
+impl Services {
+    /// A tool called for a plug-in; `None` when `cancelled` said so. What it gives is bounded as an HTTP answer is.
+    fn call(&self, job: &ToolJob, cancelled: &dyn Fn() -> bool) -> Option<(ToolOutcome, Vec<u8>)> {
+        let arrival = Arrival { all: &self.arriving.0, taken: Default::default() };
+        let keep = |total: usize| total <= response_limit() && arrival.grow(total as u64, MAX_RECEIVING);
+        self.apps.call(&job.app, &job.tool, &job.arguments, &keep, cancelled)
+    }
+}
+
+/// A tool a plug-in calls, with the text of its arguments.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolJob {
+    app: App,
+    tool: String,
+    arguments: String,
 }
 
 /// The system's HTTP: the request and whether it was cancelled, to the answer and its body (`None`: cancelled).
 pub type Http = Arc<dyn Fn(&HttpJob, &dyn Fn() -> bool) -> Option<(HttpOutcome, Vec<u8>)> + Send + Sync>;
 
 impl System {
+    #[cfg(test)]
     pub fn real() -> System {
+        System::with(None)
+    }
+
+    pub fn with(apps: Option<Apps>) -> System {
         let agent = ft_update_core::manifest::user_agent(super::update::version());
         let arriving = Arriving::default();
+        let services = apps.map(|apps| Services { apps, arriving: arriving.clone() });
         System {
+            services,
             downloads: Arc::new(downloads_folder),
             reveal: Arc::new(reveal_in_folder),
             http: Arc::new(move |job: &HttpJob, cancelled: &dyn Fn() -> bool| {
@@ -936,6 +982,7 @@ impl Counts {
         match kind {
             Hold::Read => self.n(Hold::Read) < MAX_READS && b <= MAX_READING,
             // A request's place is held until the session took its answer.
+            // One for a tool is one like the others.
             Hold::Send => self.n(Hold::Send) + self.n(Hold::Receive) < MAX_REQUESTS && b <= MAX_SENDING,
             Hold::Receive => b <= MAX_RECEIVING,
             Hold::Write => self.n(Hold::Write) < MAX_WRITES && b <= MAX_WRITING,
@@ -1040,7 +1087,10 @@ enum Call {
     Written { request: RequestId, outcome: Result<PathBuf, WriteOutcome> },
     Http { request: RequestId, outcome: HttpOutcome, body: Vec<u8>, held: Option<Held> },
     Saved { request: RequestId, outcome: SaveOutcome },
+    Tool { request: RequestId, outcome: ToolOutcome, result: Vec<u8>, held: Option<Held> },
     Theme(bool),
+    /// How one of the person's services stands may have changed.
+    Services,
     /// Panel `gen` opens in the process that runs, or the plug-in, which has windows of its own, was chosen again.
     Open { gen: u64, books: Arc<Books> },
     /// The panel closed, and the process goes on.
@@ -1067,6 +1117,10 @@ enum Step {
     Write { request: RequestId, name: String, write: Option<(Vec<u8>, Held)>, beside: Option<PathBuf> },
     /// A request with its body's count, or `None`: answered `unreachable` at once.
     Http { request: RequestId, job: Option<(HttpJob, Held)> },
+    /// A tool to call with its arguments' count, or `None`: answered `unreachable` at once.
+    Tool { request: RequestId, job: Option<(ToolJob, Held)> },
+    /// 应用, at the plug-in's service.
+    Connect,
     /// The record was saved, or not: carried out on the plug-in's thread already, to be answered.
     Saved { request: RequestId, outcome: SaveOutcome },
     /// A picture sent, counted by its bytes and what its header says decoding takes (width × height × 4).
@@ -1087,7 +1141,7 @@ struct Latest {
 /// the plug-in's thread. A tree is numbered and kept as the latest; a picture sent more than once in one batch goes
 /// once, with its last bytes (the session keeps only those), so one decode is started for it, not one per copy. A
 /// record is saved here (`save`), before anything else the plug-in is told.
-fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books: &Arc<Books>, id: &str, save: &dyn Fn(&[u8]) -> SaveOutcome) -> Vec<Step> {
+fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books: &Arc<Books>, id: &str, app: Option<&App>, save: &dyn Fn(&[u8]) -> SaveOutcome) -> Vec<Step> {
     let mut pictures: Vec<PictureId> = Vec::new();
     actions
         .into_iter()
@@ -1154,6 +1208,16 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
                 }
             }
             Action::Reveal { path } => Some(Step::Reveal { path }),
+            Action::Tool { request, tool, arguments } => {
+                // The session let it through for an app alone.
+                let app = app?.clone();
+                let job = books.take(Hold::Send, arguments.len() as u64).map(|h| (ToolJob { app, tool, arguments }, h));
+                if job.is_none() {
+                    log(&format!("plugin {id}: a tool past the host's limit of requests on their way; answered unreachable"));
+                }
+                Some(Step::Tool { request, job })
+            }
+            Action::Connect => Some(Step::Connect),
             Action::Notify { text, level } => Some(Step::Notify { text, level }),
             Action::Close => Some(Step::Close),
         })
@@ -1166,6 +1230,8 @@ enum Back {
     /// From a plug-in's thread: `calls` of the window's calls answered (its start counts as one), and what came of
     /// it.
     Plugin { gen: u64, calls: usize, result: Result<Vec<Step>, Fault> },
+    /// How one of the person's services stands may have changed.
+    Services,
     /// Process `run` gave a notice while it had no panel to show it in.
     Said { run: u64, text: String },
     /// Process `run` is over ([`background`]): it was told to end, or for this.
@@ -1313,6 +1379,8 @@ struct PluginLoop {
     books: Arc<Books>,
     opener: Option<Opener>,
     keeper: Option<Keeper>,
+    /// The service it is an app of, and who knows how that stands.
+    app: Option<(App, Apps)>,
     stop: Stop,
     dark: bool,
     before: Vec<Stop>,
@@ -1363,7 +1431,8 @@ impl PluginLoop {
             let wake: Wake = Arc::new(move || {
                 let _ = looks.as_ref().map(|l| l.send(Call::Look));
             });
-            let start = Start { stop: self.stop.clone(), open: self.gen != 0, keeper: self.keeper.as_mut(), wake, dark: self.dark, before: std::mem::take(&mut self.before) };
+            let app = self.service();
+            let start = Start { stop: self.stop.clone(), open: self.gen != 0, keeper: self.keeper.as_mut(), wake, dark: self.dark, app, before: std::mem::take(&mut self.before) };
             return match opener(start) {
                 Ok((running, actions)) => {
                     self.running = Some(running);
@@ -1422,11 +1491,14 @@ impl PluginLoop {
         }
         // The window let go of this generation (closed the panel, the plug-in was removed or stopped): nothing but
         // the end of the panel or the next one's start is handed on any more, and nothing is told back; what the call
-        // held goes. A plug-in that goes on still hears what is not the panel's.
-        let of_the_panel = !matches!(call, Call::Close | Call::Leave | Call::Open { .. }) && !(self.status.goes_on() && no_panels(&call));
+        // held goes. A plug-in that goes on still hears what is not the panel's, and one with windows of its own what was
+        // typed as it was chosen.
+        let hears = self.status.goes_on() && no_panels(&call) || self.status.alone && matches!(call, Call::Input(_));
+        let of_the_panel = !matches!(call, Call::Close | Call::Leave | Call::Open { .. }) && !hears;
         if of_the_panel && !self.is_live() {
             return Turn::Did;
         }
+        let app = matches!(call, Call::Services | Call::Open { .. }).then(|| self.service()).flatten();
         let Some(running) = self.running.as_mut() else { return self.finish() };
         // An answer's count is let go as soon as the plug-in's host took it, before what it asks for in return is
         // counted.
@@ -1459,12 +1531,20 @@ impl PluginLoop {
                 running.http(request, outcome, body)
             }
             Call::Saved { request, outcome } => running.saved(request, outcome),
+            Call::Tool { request, outcome, result, held } => {
+                taken = held;
+                running.tool_done(request, outcome, result)
+            }
             Call::Theme(dark) => running.theme(dark),
+            Call::Services => app.map_or(Ok(Vec::new()), |app| running.app(app)),
             Call::Open { gen, books } => {
                 (self.gen, self.books, self.latest) = (gen, books, Latest::default());
                 (self.owed, self.untaken) = (0, false);
                 self.status.windows.store(self.status.alone, Ordering::Release);
-                running.open(self.keeper.as_mut().map(|k| k.load()))
+                app.map_or(Ok(Vec::new()), |app| running.app(app)).and_then(|mut actions| {
+                    actions.extend(running.open(self.keeper.as_mut().map(|k| k.load()))?);
+                    Ok(actions)
+                })
             }
             Call::Leave => {
                 (self.gen, self.latest) = (0, Latest::default());
@@ -1497,6 +1577,11 @@ impl PluginLoop {
             }
             call => self.waiting.push_back(call),
         }
+    }
+
+    /// How the service stands that the plug-in is an app of.
+    fn service(&self) -> Option<AppState> {
+        self.app.as_ref().map(|(app, apps)| apps.state(&app.service))
     }
 
     fn is_live(&self) -> bool {
@@ -1541,7 +1626,7 @@ impl PluginLoop {
             }
         };
         let Some(running) = self.running.as_deref() else { return self.finish() };
-        let s = steps(running, actions, &mut self.latest, &self.books, &self.id, &keeping(&self.keeper, &self.stop, &self.newest, self.gen));
+        let s = steps(running, actions, &mut self.latest, &self.books, &self.id, self.app.as_ref().map(|(app, _)| app), &keeping(&self.keeper, &self.stop, &self.newest, self.gen));
         if self.closing {
             // The panel is gone: the window has no use for what still comes, and nothing would hold it back.
         } else if !self.is_live() && self.status.goes_on() {
@@ -1593,7 +1678,8 @@ impl PluginLoop {
                 Step::Read { request, .. } => answers.push(Call::FileRead { request, outcome: FileOutcome::Missing, bytes: Vec::new(), held: None }),
                 Step::Write { request, .. } => answers.push(Call::Written { request, outcome: Err(WriteOutcome::Failed) }),
                 Step::Http { request, .. } => answers.push(Call::Http { request, outcome: HttpOutcome::Unreachable, body: Vec::new(), held: None }),
-                Step::Ui { .. } | Step::Picture { .. } | Step::Reveal { .. } | Step::Close => {}
+                Step::Tool { request, .. } => answers.push(Call::Tool { request, outcome: ToolOutcome::Unreachable, result: Vec::new(), held: None }),
+                Step::Ui { .. } | Step::Picture { .. } | Step::Reveal { .. } | Step::Connect | Step::Close => {}
             }
         }
         answers.into_iter().rev().for_each(|a| self.waiting.push_front(a));
@@ -1655,7 +1741,7 @@ fn keeping<'a>(keeper: &'a Option<Keeper>, stop: &'a Stop, newest: &'a AtomicU64
 
 /// Whether a plug-in without a panel is to hear this too.
 fn no_panels(call: &Call) -> bool {
-    matches!(call, Call::Theme(_) | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
+    matches!(call, Call::Theme(_) | Call::Services | Call::Tool { .. } | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
 }
 
 /// Whether an event still fits the latest tree the session gave (none before its first). Enter in the box is of no tree.
@@ -1684,6 +1770,8 @@ enum Work {
     Reveal { path: PathBuf },
     /// A plug-in's HTTP request, on an HTTP thread, holding its body's count until the answer's takes its place.
     Http { request: RequestId, job: HttpJob, held: Held },
+    /// A tool of a service, on an HTTP thread too, with its count as a request's.
+    Tool { request: RequestId, job: ToolJob, held: Held },
     /// The paths of a drop on zone `zone`, to be looked at and filtered ([`dropped_files`]).
     Drop { zone: String, paths: Vec<PathBuf>, accept: Vec<String>, multiple: bool },
 }
@@ -1702,6 +1790,7 @@ enum Out {
     Sent { job: u64, picture: PictureId, decoded: Option<(Picture, Held)> },
     Written { request: RequestId, outcome: Result<PathBuf, WriteOutcome> },
     Http { request: RequestId, outcome: HttpOutcome, body: Vec<u8>, held: Held },
+    Tool { request: RequestId, outcome: ToolOutcome, result: Vec<u8>, held: Held },
     Dropped { zone: String, files: Vec<Dropped> },
     Skipped,
 }
@@ -1776,6 +1865,14 @@ fn work(work: Work, system: &System, cancelled: &dyn Fn() -> bool) -> Out {
                 log("plugins: an answer past the host's limit of answers waiting for a plug-in; answered too_large");
                 Out::Http { request, outcome: HttpOutcome::TooLarge, body: Vec::new(), held }
             }
+        }
+        Work::Tool { request, job, held } => {
+            let answer = system.services.as_ref().and_then(|s| s.call(&job, cancelled));
+            let (outcome, result) = answer.unwrap_or((ToolOutcome::Unreachable, Vec::new()));
+            drop(job);
+            let (held, fits) = held.into_answer(result.len() as u64);
+            let (outcome, result) = if fits { (outcome, result) } else { (ToolOutcome::TooLarge, Vec::new()) };
+            Out::Tool { request, outcome, result, held }
         }
         Work::Drop { zone, paths, accept, multiple } => Out::Dropped { zone, files: dropped_files(&paths, &accept, multiple) },
     }
@@ -2022,6 +2119,15 @@ pub struct Outcome {
     pub closed: bool,
     /// The installed plug-ins were read again: the rows for the typed text may be others.
     pub rows_changed: bool,
+    /// The person is to be shown where the open plug-in's service is connected ([`Plugins::open_app`]).
+    pub connect: bool,
+}
+
+impl Outcome {
+    /// What both did.
+    fn and(self, o: Outcome) -> Outcome {
+        Outcome { closed: self.closed || o.closed, rows_changed: self.rows_changed || o.rows_changed, connect: self.connect || o.connect }
+    }
 }
 
 /// How the plug-ins are read: the data folder's `plugins/` and `disabled.txt` (in the test builds with the mock after
@@ -2090,8 +2196,8 @@ impl Plugins {
     }
 
     /// The plug-ins `scan` reads, now (at the start, on the window's thread) and again for each [`Plugins::rescan`].
-    pub fn scanned(scan: Scan, wake: Wake) -> Plugins {
-        Plugins::scanned_with(scan, wake, System::real())
+    pub fn scanned(scan: Scan, wake: Wake, apps: Apps) -> Plugins {
+        Plugins::scanned_with(scan, wake, System::with(Some(apps)))
     }
 
     pub fn scanned_with(scan: Scan, wake: Wake, system: System) -> Plugins {
@@ -2103,6 +2209,13 @@ impl Plugins {
     pub fn with_system(runtime: Box<dyn Runtime>, wake: Wake, system: System) -> Plugins {
         let icons = icons_of(&*runtime);
         let (results_to, results) = mpsc::channel();
+        if let Some(services) = &system.services {
+            let (back, wake) = (Mutex::new(results_to.clone()), wake.clone());
+            services.apps.on_change(move || {
+                let _ = back.lock().unwrap_or_else(|e| e.into_inner()).send(Back::Services);
+                wake();
+            });
+        }
         Plugins {
             runtime,
             scan: None,
@@ -2167,6 +2280,11 @@ impl Plugins {
         self.open.as_ref().and_then(|o| self.runtime.plugins().get(o.index))
     }
 
+    /// The open plug-in, if it is an app.
+    pub fn open_app(&self) -> Option<String> {
+        self.open_plugin().filter(|p| p.app.is_some()).map(|p| p.id.clone())
+    }
+
     fn open_id_or_empty(&self) -> String {
         self.open_plugin().map(|p| p.id.clone()).unwrap_or_default()
     }
@@ -2218,7 +2336,7 @@ impl Plugins {
             log(&format!("plugin {id}: its process has not ended after {STOP_WITHIN:?}; the store is told, and changes none of its files"));
         }
         self.closing.retain(still_there);
-        (Outcome { closed: open, rows_changed: true }, gone)
+        (Outcome { closed: open, rows_changed: true, ..Outcome::default() }, gone)
     }
 
     /// The selected plug-in row. `settled` is the session's word on its first pick (`View::first_is_settled`) as it
@@ -2335,6 +2453,9 @@ impl Plugins {
         log(&format!("plugin {id}: opened"));
         self.selected = None;
         if !panel {
+            if !rest.is_empty() {
+                let _ = calls.send(Call::Input(rest.to_string()));
+            }
             return true;
         }
         self.open = Some(Open {
@@ -2368,6 +2489,7 @@ impl Plugins {
         let id = self.runtime.plugins().get(index)?.id.clone();
         let opener = self.runtime.opener(&id)?;
         let keeper = self.runtime.keeper(&id);
+        let app = self.runtime.plugins().get(index)?.app.clone().zip(self.system.services.as_ref().map(|s| s.apps.clone()));
         let newest = self.newest.entry(id.clone()).or_default().clone();
         let stop = Stop::default();
         self.closing.retain(still_there);
@@ -2382,6 +2504,7 @@ impl Plugins {
             books: books.clone(),
             opener: Some(opener),
             keeper,
+            app,
             stop: stop.clone(),
             dark: self.dark,
             before,
@@ -2421,7 +2544,7 @@ impl Plugins {
     pub fn set_dark(&mut self, dark: bool) {
         if std::mem::replace(&mut self.dark, dark) != dark {
             self.call(Call::Theme(dark));
-            self.background.dark(dark, self.open.as_ref().map_or(0, |o| o.run));
+            self.background.tell(|| Call::Theme(dark), self.open.as_ref().map_or(0, |o| o.run));
         }
     }
 
@@ -2585,23 +2708,23 @@ impl Plugins {
         self.icons = icons;
         self.selected = None;
         log(&format!("plugins: read again; {} installed", self.runtime.plugins().len()));
-        let Some(id) = open_id else { return Outcome { closed: false, rows_changed: true } };
+        let Some(id) = open_id else { return Outcome { rows_changed: true, ..Outcome::default() } };
         match self.runtime.plugins().iter().position(|p| p.id == id) {
             Some(index) if was.as_ref().is_some_and(|w| !same_installation(w, &self.runtime.plugins()[index])) => {
                 log(&format!("plugin {id}: updated while its panel was open; the panel closes and the old one is stopped"));
                 self.end();
-                Outcome { closed: true, rows_changed: true }
+                Outcome { closed: true, rows_changed: true, ..Outcome::default() }
             }
             Some(index) => {
                 if let Some(o) = self.open.as_mut() {
                     o.index = index;
                 }
-                Outcome { closed: false, rows_changed: true }
+                Outcome { rows_changed: true, ..Outcome::default() }
             }
             None => {
                 log(&format!("plugin {id}: removed or switched off while its panel was open; the panel closes and it is stopped"));
                 self.end();
-                Outcome { closed: true, rows_changed: true }
+                Outcome { closed: true, rows_changed: true, ..Outcome::default() }
             }
         }
     }
@@ -2647,8 +2770,7 @@ impl Plugins {
         while let Ok(back) = self.results.try_recv() {
             any = true;
             let o = self.take(back);
-            outcome.closed |= o.closed;
-            outcome.rows_changed |= o.rows_changed;
+            outcome = outcome.and(o);
         }
         if outcome.closed {
             self.tend();
@@ -2672,6 +2794,11 @@ impl Plugins {
                 Outcome::default()
             }
             Back::Over { run, fault } => self.over(run, fault),
+            Back::Services => {
+                self.call(Call::Services);
+                self.background.tell(|| Call::Services, self.open.as_ref().map_or(0, |o| o.run));
+                Outcome::default()
+            }
             Back::Due { run } => {
                 self.start_again(run);
                 Outcome::default()
@@ -2683,15 +2810,17 @@ impl Plugins {
                 let _ = o.calls.as_ref().map(|c| c.send(Call::Taken));
                 match result {
                     Ok(steps) => {
+                        let mut outcome = Outcome::default();
                         for step in steps {
-                            if self.act(step).closed {
-                                return Outcome { closed: true, ..Outcome::default() };
+                            outcome = outcome.and(self.act(step));
+                            if outcome.closed {
+                                return outcome;
                             }
                         }
                         // The answers the session took let their counts go: dropped files waiting to be decoded may
                         // start now.
                         self.want_pictures();
-                        Outcome::default()
+                        outcome
                     }
                     Err(fault) => self.fault(fault),
                 }
@@ -2746,6 +2875,7 @@ impl Plugins {
             Out::Read { request, outcome, bytes, held } => self.call(Call::FileRead { request, outcome, bytes, held: Some(held) }),
             Out::Written { request, outcome } => self.call(Call::Written { request, outcome }),
             Out::Http { request, outcome, body, held } => self.call(Call::Http { request, outcome, body, held: Some(held) }),
+            Out::Tool { request, outcome, result, held } => self.call(Call::Tool { request, outcome, result, held: Some(held) }),
             Out::File { file, picture } => {
                 if o.decoding.contains(&file) {
                     o.decoding.retain(|f| *f != file);
@@ -2916,6 +3046,15 @@ impl Plugins {
                     self.call(Call::Http { request, outcome: HttpOutcome::Unreachable, body: Vec::new(), held: None });
                 }
             }
+            Step::Tool { request, job } => {
+                let handed = match job {
+                    Some((job, held)) => self.submit_http(IoJob { stamp, work: Work::Tool { request, job, held } }),
+                    None => false,
+                };
+                if !handed {
+                    self.call(Call::Tool { request, outcome: ToolOutcome::Unreachable, result: Vec::new(), held: None });
+                }
+            }
             // Each decode holds its own count: an older decode of the same picture still on its way counts until it
             // comes back (its result is then dropped for the newer).
             Step::Picture { picture, bytes, held } => {
@@ -2935,6 +3074,8 @@ impl Plugins {
                 log(&format!("plugin {id}: shows the folder of a file it wrote"));
                 self.submit(IoJob { stamp, work: Work::Reveal { path } });
             }
+            // As a `Reveal`: once for what the person did.
+            Step::Connect => return Outcome { connect: true, ..Outcome::default() },
             Step::Notify { text, level } => open.notice = Some(Notice { text, level }),
             Step::Close => {
                 log(&format!("plugin {id}: closed itself"));
@@ -2964,8 +3105,7 @@ impl Plugins {
         while self.pending > 0 || self.open.as_ref().is_some_and(|o| o.busy > 0) {
             let back = self.results.recv_timeout(Duration::from_secs(20)).expect("a result from the plug-ins' threads");
             let o = self.take(back);
-            outcome.closed |= o.closed;
-            outcome.rows_changed |= o.rows_changed;
+            outcome = outcome.and(o);
         }
         outcome
     }
@@ -3056,6 +3196,7 @@ mod panel_tests {
             background: false,
             large: false,
             icon: None,
+            app: None,
         }
     }
 
@@ -4037,6 +4178,7 @@ mod panel_tests {
             downloads: Arc::new(move || Some(dl.clone())),
             reveal: Arc::new(move |p: &Path| record.lock().unwrap().push(p.to_path_buf())),
             http: Arc::new(|_: &HttpJob, _: &dyn Fn() -> bool| None),
+            services: None,
         };
         let mut p = Plugins::with_system(Box::new(mock::MockRuntime::new()), quiet(), system);
         assert!(p.open_row(0, "mock").is_some());
@@ -4247,6 +4389,38 @@ mod panel_tests {
         gone(&data);
     }
 
+    /// A plug-in that is an app is told how its service stands, has its tool called for it and no other, hears that the
+    /// sign-in is gone, and has the person shown where to connect it.
+    #[test]
+    fn an_app_has_its_tools_called_and_is_told_how_its_service_stands() {
+        let (apps, _dir, asked) = crate::composio::tests::with_site(&[(200, r#"{"result_type":"completed","data":{"n":1}}"#), (401, "{}")], true);
+        let data = temp_dir("native-app");
+        install_kind(&data, "echo", &std::fs::read(echo_program()).unwrap(), r#","app":{"service":"gmail","tools":["GMAIL_FETCH_EMAILS"]}"#);
+        let mut p = Plugins::with_system(Box::new(Installed::scan(&data, Limits::default())), quiet(), System::with(Some(apps)));
+        let stands = |p: &Plugins| match p.panel_scene().unwrap().tree.find("app").map(|n| n.kind.clone()) {
+            Some(Kind::Text { text, .. }) => text,
+            other => panic!("{other:?}"),
+        };
+        assert!(p.open_row(0, "echo").is_some());
+        p.settle();
+        assert_eq!((stands(&p).as_str(), p.open_app().as_deref()), ("app: Ready", Some("echo")));
+        p.input(r#"!tool GMAIL_FETCH_EMAILS {"q":"x"} ;"#);
+        until(&mut p, |p| echoed(p).starts_with("tool #0: Done"));
+        assert!(echoed(&p).ends_with(r#"{"n":1}"#), "{}", echoed(&p));
+        p.input("!tool GMAIL_SEND_EMAIL {} ;");
+        until(&mut p, |p| echoed(p).starts_with("tool #1: Refused"));
+        p.input("!tool GMAIL_FETCH_EMAILS {} ;");
+        until(&mut p, |p| echoed(p).starts_with("tool #2: Out") && stands(p) == "app: Out");
+        p.input("!tool GMAIL_FETCH_EMAILS [] ;");
+        until(&mut p, |p| echoed(p).starts_with("not a tool"));
+        let clicked = p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "connect".into() }));
+        assert!(clicked.and(p.settle()).connect);
+        drop(p);
+        gone(&data);
+        let asked = asked.join().unwrap();
+        assert!(asked.len() == 2 && asked[0].contains(r#""arguments":{"q":"x"}"#), "the tool it does not name is asked of nobody: {asked:?}");
+    }
+
     /// The data folder of a test goes, once the processes that worked in it have.
     pub(super) fn gone(data: &Path) {
         let t = Instant::now();
@@ -4391,7 +4565,7 @@ mod panel_tests {
     fn a_plugin_is_not_started_beside_one_that_does_not_end() {
         let data = echo_installed("native-beside");
         let installed = Installed::scan(&data, Limits::default());
-        let start = |stop: &Stop, before: Vec<Stop>| installed.opener("echo").unwrap()(Start { stop: stop.clone(), open: true, keeper: None, wake: Arc::new(|| {}), dark: false, before });
+        let start = |stop: &Stop, before: Vec<Stop>| installed.opener("echo").unwrap()(Start { stop: stop.clone(), open: true, keeper: None, wake: Arc::new(|| {}), dark: false, app: None, before });
         let (first, second, third) = (Stop::default(), Stop::default(), Stop::default());
         let _running = start(&first, Vec::new()).unwrap();
         assert!(!first.is_gone(Duration::ZERO));
@@ -4704,6 +4878,7 @@ mod panel_tests {
             downloads: Arc::new(|| None),
             reveal: Arc::new(|_: &Path| {}),
             http: Arc::new(|job: &HttpJob, cancelled: &dyn Fn() -> bool| send_http(job, "FinalTools/0.0.0-test", &Arriving::default(), cancelled)),
+            services: None,
         }
     }
 
@@ -4884,6 +5059,7 @@ mod panel_tests {
                 }
                 Some((HttpOutcome::Response { status: 204, headers: vec![] }, Vec::new()))
             }),
+            services: None,
         };
         let script: Script = Box::new(move |got, _| {
             Ok(match got {
@@ -4922,6 +5098,7 @@ mod panel_tests {
                 w.fetch_sub(1, Ordering::SeqCst);
                 Some((HttpOutcome::Response { status: 204, headers: vec![] }, Vec::new()))
             }),
+            services: None,
         };
         let script: Script = Box::new(move |got, _| {
             Ok(match got {
@@ -5855,6 +6032,7 @@ mod panel_tests {
                     r3.lock().unwrap().push("http");
                     Some((HttpOutcome::Unreachable, Vec::new()))
                 }),
+                services: None,
             };
             let shown = dir.join("a.txt");
             let script: Script = Box::new(move |got, _| match got {
@@ -5966,6 +6144,7 @@ mod panel_tests {
             downloads: Arc::new(|| None),
             reveal: Arc::new(|_: &Path| {}),
             http: Arc::new(move |_: &HttpJob, _: &dyn Fn() -> bool| Some((HttpOutcome::Response { status: 200, headers: vec![] }, vec![0; body]))),
+            services: None,
         };
         let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
         let (mut p, tasks) = Plugins::stepped(runtime, system, None);
@@ -6123,6 +6302,7 @@ mod panel_tests {
             downloads: Arc::new(|| None),
             reveal: Arc::new(|_: &Path| {}),
             http: Arc::new(|_: &HttpJob, _: &dyn Fn() -> bool| Some((HttpOutcome::Response { status: 200, headers: vec![] }, vec![0; 10]))),
+            services: None,
         };
         let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
         let (mut p, tasks) = Plugins::stepped(runtime, system, None);
@@ -6206,7 +6386,7 @@ mod panel_tests {
             })
         });
         // No folder to write into: every write is answered `failed`, its bytes let go all the same.
-        let system = System { downloads: Arc::new(|| None), reveal: Arc::new(|_: &Path| {}), http: Arc::new(|_: &HttpJob, _: &dyn Fn() -> bool| None) };
+        let system = System { downloads: Arc::new(|| None), reveal: Arc::new(|_: &Path| {}), http: Arc::new(|_: &HttpJob, _: &dyn Fn() -> bool| None), services: None };
         let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
         let (mut p, tasks) = Plugins::stepped(runtime, system, None);
         assert!(p.open_row(0, "p").is_some());
@@ -6659,6 +6839,7 @@ mod panel_tests {
                     World::record(&w2.answers, session, 32);
                     Some((HttpOutcome::Response { status: 200, headers: vec![] }, vec![3; 32]))
                 }),
+                services: None,
             };
             let (mut p, tasks) = Plugins::stepped(runtime_of(), system, Some(scan));
             let mut rng = Rng(seed);
@@ -8026,6 +8207,7 @@ fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
                     hand_made: l.record_known && !f.from_store(&l.record),
                     may_run: !l.record_known || f.may_run(&l.record),
                     place: f.place.clone().unwrap_or_default(),
+                    app: p.app.clone(),
                     update: ft_plugin_store::catalog::update_for(p, index).cloned(),
                 });
             }
@@ -8289,6 +8471,7 @@ mod tests {
             background: false,
             large: false,
             icon: None,
+            app: None,
         }
     }
 
@@ -8312,6 +8495,7 @@ mod tests {
             panel: m.panel,
             background: m.background,
             icon: None,
+            app: m.app.clone(),
             page: Default::default(),
             package: index::PackageFile { url: format!("{R}/download/echo-v{}/echo.zip", m.version), size: bytes.len() as u64, sha256: ft_update_core::hex::encode(&ft_update_win::crypto::sha256(bytes).unwrap()) },
         }

@@ -672,7 +672,8 @@ pub fn run(opts: Options) -> i32 {
     let (icon_tx, icon_rx) = icons::spawn(h.hwnd.0 as isize, WM_ICON);
     let look = theme::system();
     let resolved = theme::current(prefs.theme, prefs.accent, look);
-    let mut plugins = plugins::Plugins::scanned(plugin_scan(&opts.data_dir), plugin_wake(h.hwnd.0 as isize));
+    let apps = crate::composio::Apps::new(&opts.data_dir, ft_update_core::manifest::user_agent(opts.update.version));
+    let mut plugins = plugins::Plugins::scanned(plugin_scan(&opts.data_dir), plugin_wake(h.hwnd.0 as isize), apps.clone());
     plugins.set_dark(dark(&prefs, look));
     let palette: theme::Palette = resolved.into();
     crate::dialogs::palette_changed(palette, resolved.disabled.into());
@@ -809,6 +810,7 @@ pub fn run(opts: Options) -> i32 {
     settings::general::install_update(settings::general::UpdateHooks { current: update::switches_current, apply: update::switches_apply });
     update::start(opts.update.clone(), &opts.data_dir, opts.data_dir_given, h.hwnd);
     settings::install_account(&opts.data_dir, ft_update_core::manifest::user_agent(opts.update.version));
+    settings::install_apps(apps);
     // Plug-ins PR 3: the store's switches on 常规, its two pages under 插件, and its state (nothing is fetched here).
     settings::general::install_store(settings::general::StoreHooks { current: plugins::switches_current, apply: plugins::switches_apply });
     settings::install_guide(guide_watch);
@@ -5411,9 +5413,12 @@ fn session_lines_shown(a: &App) -> usize {
 }
 
 /// The window's height for this placement: the lines', or the open panel's wanted height under the input row,
-/// within the placement's limit and never under one line.
+/// within the placement's limit and never under one line. A large panel has all of its placement's height whatever is on it.
 fn height_for(a: &App, p: &ft_launcher_core::placement::Placement) -> i32 {
     let least = window_height(p, 1);
+    if panel_shows(a) && a.plugins.is_large() {
+        return p.max_height.max(least);
+    }
     match a.plugins.panel_height(large_room(a, p)).filter(|_| panel_shows(a)) {
         Some(h) => {
             let dip = INPUT_HEIGHT_DIP + h.ceil().max(0.0) as u32;
