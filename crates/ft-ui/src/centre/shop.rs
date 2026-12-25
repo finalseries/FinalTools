@@ -137,8 +137,8 @@ pub struct Mate {
 pub enum Sheet {
     Ask { picture: Option<Picture>, icon: Option<RowIcon>, title: String, note: String, texts: Vec<Item>, buttons: Vec<Button> },
     /// A list to choose from or to look through. A press on a row is [`Event::Select`]; the arrows in `field` move the row
-    /// marked ([`Event::Choose`]), and Enter in it is the field's own [`Event::Enter`].
-    Pick { id: Id, title: String, field: Option<Item>, rows: Rc<Vec<PickRow>>, selected: Option<usize>, empty: String, buttons: Vec<Button> },
+    /// marked ([`Event::Choose`]), and Enter in it is the field's own [`Event::Enter`]. `said` is why something was not done.
+    Pick { id: Id, title: String, field: Option<Item>, rows: Rc<Vec<PickRow>>, selected: Option<usize>, empty: String, said: String, buttons: Vec<Button> },
     /// One of a row of screenshots, made large: `of` there are, and going to another is [`Event::Choose`] of [`SHEET`].
     Look { shot: Shot, at: usize, of: usize },
 }
@@ -664,7 +664,7 @@ impl Centre {
             Sheet::Ask { .. } | Sheet::Pick { .. } => (0, 0),
         };
         let made = match sheet {
-            Sheet::Pick { id, title, field, rows, selected, empty, buttons } => self.pick(*id, title, field.as_ref(), rows, *selected, empty, buttons, look, window, cx),
+            Sheet::Pick { id, title, field, rows, selected, empty, said, buttons } => self.pick(*id, title, field.as_ref(), rows, *selected, empty, said, buttons, look, window, cx),
             Sheet::Ask { picture, icon, title, note, texts, buttons } => {
                 let buttons = self.buttons_as(buttons, Kind::Sheet, look, window, cx);
                 div()

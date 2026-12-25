@@ -90,6 +90,8 @@ pub struct Row {
     pub name: String,
     /// An entry's target: the file its open location selects, else what its launch hands to the system.
     pub location: Option<String>,
+    /// `location` is a packaged app's id, which is no place.
+    pub packaged: bool,
     pub aliases: Vec<String>,
     /// The command hotkeys bound to it, named as every text names a hotkey.
     pub hotkeys: Vec<String>,
@@ -130,7 +132,7 @@ impl Row {
         if !self.aliases.is_empty() {
             parts.push(format!("{}{}", text::ALIASES, self.aliases.join("、")));
         }
-        parts.extend(self.location.as_deref().map(short_location));
+        parts.extend(self.location.as_deref().map(|l| if self.packaged { text::PACKAGED.to_string() } else { short_location(l) }));
         parts.join(text::JOIN)
     }
 
@@ -151,12 +153,10 @@ impl Row {
     }
 }
 
-/// A location as a row has room for: its first part and its last (`C:\…\7zFM.exe`), and for a packaged app, whose id is
-/// no place, that it is one.
+/// A location as a row has room for: its first part and its last (`C:\…\7zFM.exe`).
 fn short_location(location: &str) -> String {
     let parts: Vec<&str> = location.split('\\').collect();
     match parts.as_slice() {
-        [id] if id.contains('!') => text::PACKAGED.to_string(),
         [first, _, .., last] if !first.is_empty() => format!("{first}\\…\\{last}"),
         // A share: its server is what tells one from another.
         ["", "", server, _, .., last] => format!("\\\\{server}\\…\\{last}"),
@@ -201,6 +201,7 @@ pub fn rows(i: &Inputs<'_>) -> Vec<Row> {
                 category: if e.is_system() { Category::System } else { Category::UserItem },
                 name: e.name.display.to_string(),
                 location,
+                packaged: e.location.is_none() && matches!(e.launch_target(), LaunchTarget::Packaged { .. }),
                 aliases: item.aliases.iter().map(|a| a.text.to_string()).collect(),
                 hotkeys: hotkeys_of(&e.key),
                 pinned: i.user.pinned.contains(&e.key),
@@ -218,6 +219,7 @@ pub fn rows(i: &Inputs<'_>) -> Vec<Row> {
             category: Category::Named,
             name: r.display.to_string(),
             location: None,
+            packaged: false,
             aliases: Vec::new(),
             hotkeys: hotkeys_of(&key),
             pinned: i.user.pinned.contains(&key),
@@ -231,6 +233,7 @@ pub fn rows(i: &Inputs<'_>) -> Vec<Row> {
         category: Category::Content,
         name: r.display.to_string(),
         location: None,
+        packaged: false,
         aliases: Vec::new(),
         hotkeys: Vec::new(),
         pinned: false,
@@ -575,12 +578,18 @@ mod tests {
             (r"C:\a.exe", r"C:\a.exe"),
             (r"\\nas\share\docs\a.txt", r"\\nas\…\a.txt"),
             (r"\\nas\a.txt", r"\\nas\a.txt"),
-            ("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "Windows 应用"),
             (r"C:\wow!\a.txt", r"C:\…\a.txt"),
-            ("https://example.com/a", "https://example.com/a"),
+            ("https://example.com/a!b", "https://example.com/a!b"),
         ] {
             assert_eq!(short_location(whole), short, "{whole}");
         }
+        // Only what the catalog holds as a packaged app is called one.
+        let w = World::new(&["Alpha"], &[], &[]);
+        let mut row = by_name(&w.rows(), "Alpha").clone();
+        assert!(!row.packaged);
+        row.location = Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_string());
+        row.packaged = true;
+        assert_eq!(row.note(), text::PACKAGED);
     }
 
     #[test]

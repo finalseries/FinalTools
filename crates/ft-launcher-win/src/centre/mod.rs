@@ -2013,6 +2013,15 @@ pub(super) fn command_record(pick: command_hotkeys::Pick) {
     hotkeys_arm(Slot::Command(Binding::NEW));
 }
 
+/// The 指令 page shows `chosen` now: a hotkey being recorded for another command, one that is gone, is so no longer.
+pub(super) fn command_recording_stays_with(chosen: Option<&ft_launcher_core::catalog::EntryKey>) {
+    let Some(Slot::Command(b)) = RECORDING.with(|r| r.get()).slot else { return };
+    let of = if b == Binding::NEW { command_hotkeys::pending().map(|p| p.key) } else { command_hotkeys::shown_command(b).map(|c| c.target_key) };
+    if of.as_ref() != chosen {
+        cancel_recording("another command shows");
+    }
+}
+
 /// Another hotkey is recorded in the place of `b`'s.
 pub(super) fn command_record_over(b: Binding) {
     hotkeys_arm(Slot::Command(b));
@@ -2725,9 +2734,9 @@ pub fn test_lines() -> String {
             items.extend([Item::Heading(title), kit::note(&note)]);
             items.extend(texts);
         }
-        Some(ft_ui::centre::Sheet::Pick { id, title, field, rows, selected, .. }) => {
+        Some(ft_ui::centre::Sheet::Pick { id, title, field, rows, selected, said, .. }) => {
             out.push_str(&format!("settings_list_{id}\t{}\t{}\n", selected.map_or(-1, |r| r as i64), rows.len()));
-            items.push(Item::Heading(title));
+            items.extend([Item::Heading(title), kit::warn(&said)]);
             items.extend(field);
         }
         _ => {}

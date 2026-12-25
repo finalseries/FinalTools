@@ -182,10 +182,27 @@ impl Roster {
 }
 
 impl Centre {
-    /// What the keyboard does on the rows of a column.
-    fn walk(host: &Rc<dyn CentreHost>, id: Id, key: &str, selected: Option<usize>, count: usize) -> bool {
+    /// A button of the column's own shape, with its place for the keyboard; one that is not enabled does nothing.
+    fn way(&mut self, b: &Button, look: &Look, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = b.id;
+        let name = ("ft-button", id as usize);
+        let d = if b.enabled {
+            let host = self.host.clone();
+            let focus = self.buttons.entry(id).or_insert_with(|| button_focus(cx)).clone();
+            pressable(name, look, move |_| host.event(Event::Click(id))).track_focus(&focus)
+        } else {
+            div().id(name)
+        };
+        d.debug_selector(move || format!("ft-item-{id}"))
+    }
+
+    /// What the keyboard does on the rows of a column. `back` brings the row chosen in sight again: the wheel may have taken
+    /// it out, and nothing changes for the column to follow when the keyboard stays on it.
+    fn walk(host: &Rc<dyn CentreHost>, id: Id, key: &str, selected: Option<usize>, count: usize, back: &dyn Fn()) -> bool {
         let Some(to) = walked(key, selected, count) else { return false };
-        if selected != Some(to) {
+        if selected == Some(to) {
+            back();
+        } else {
             host.event(Event::Select(id, to));
         }
         true
@@ -240,18 +257,14 @@ impl Centre {
             let made = match line {
                 RosterLine::Group(name, button) => {
                     let button = button.as_ref().map(|b| {
-                        let (host, id) = (self.host.clone(), b.id);
-                        let focus = self.buttons.entry(id).or_insert_with(|| button_focus(cx)).clone();
-                        pressable(("ft-button", id as usize), look, move |_| host.event(Event::Click(id)))
-                            .debug_selector(move || format!("ft-item-{id}"))
-                            .track_focus(&focus)
+                        self.way(b, look, cx)
                             .flex_none()
                             .px(px(4.0))
                             .rounded(px(5.0))
                             .border_1()
                             .border_color(gpui::transparent_black())
-                            .text_color(t.text)
-                            .underline()
+                            .text_color(if b.enabled { t.text } else { t.disabled })
+                            .when(b.enabled, |d| d.underline())
                             .child(shared(&b.label))
                     });
                     div()
@@ -274,7 +287,13 @@ impl Centre {
             rows.push(div().absolute().left_0().right_0().top(px(top)).child(made).into_any_element());
         }
 
-        let (for_keys, for_view) = (self.host.clone(), self.roster_scroll.clone());
+        let (for_keys, for_view, for_back) = (self.host.clone(), self.roster_scroll.clone(), self.roster_scroll.clone());
+        let back: Rc<dyn Fn()> = Rc::new(move || {
+            let seen = f32::from(for_back.bounds().size.height);
+            let down = followed(-f32::from(for_back.offset().y), seen, place);
+            for_back.set_offset(point(px(0.0), px(-down.min(total - seen).max(0.0))));
+        });
+        let for_box = back.clone();
         let list = div()
             .id("ft-roster-list")
             .debug_selector(move || format!("ft-item-{id}"))
@@ -287,10 +306,11 @@ impl Centre {
             .border_1()
             .border_color(gpui::transparent_black())
             .focus_visible(|s| s.border_color(look.accent))
-            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 let m = event.keystroke.modifiers;
                 let key = event.keystroke.key.as_str();
                 let menu = |r: usize| {
+                    back();
                     let view = for_view.bounds();
                     let at = point(view.left() + px(40.0), view.top() + px(place + MEMBER) + for_view.offset().y);
                     for_keys.event(Event::Menu { id, row: r, at: menu_at(at, scale) });
@@ -300,10 +320,14 @@ impl Centre {
                     _ if m.modified() => return,
                     ("menu", Some(r)) => menu(r),
                     ("enter", Some(_)) => for_keys.event(Event::Enter(id)),
-                    ("delete", Some(r)) => for_keys.event(Event::Press(id, r)),
-                    _ if Self::walk(&for_keys, id, key, selected, count) => {}
+                    ("delete", Some(r)) => {
+                        back();
+                        for_keys.event(Event::Press(id, r));
+                    }
+                    _ if Self::walk(&for_keys, id, key, selected, count, &*back) => {}
                     _ => return,
                 }
+                window.refresh();
                 cx.stop_propagation();
             })
             .child(div().relative().w_full().h(px(total)).children(rows))
@@ -315,16 +339,17 @@ impl Centre {
         };
         let for_field = self.host.clone();
         let field = field.map(|f| {
-            div().flex_1().min_w_0().child(f).on_key_down(move |event: &KeyDownEvent, _, cx| {
+            div().flex_1().min_w_0().child(f).on_key_down(move |event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
-                if matches!(key, "up" | "down") && !event.keystroke.modifiers.modified() && Self::walk(&for_field, id, key, selected, count) {
+                if matches!(key, "up" | "down") && !event.keystroke.modifiers.modified() && Self::walk(&for_field, id, key, selected, count, &*for_box) {
+                    window.refresh();
                     cx.stop_propagation();
                 }
             })
         });
         let add = roster.add.as_ref().map(|b| {
             let (host, id) = (self.host.clone(), b.id);
-            self.menu_button(("ft-button", id as usize), &b.label, look, move |at| host.event(Event::Menu { id, row: 0, at }))
+            self.menu_button(("ft-button", id as usize), &b.label, b.enabled, look, move |at| host.event(Event::Menu { id, row: 0, at }))
                 .debug_selector(move || format!("ft-item-{id}"))
                 .size(px(CONTROL))
                 .rounded(px(FIELD_RADIUS))
@@ -352,13 +377,10 @@ impl Centre {
         });
         let said: Vec<AnyElement> = roster.said.iter().filter_map(|i| Self::text(i, look)).collect();
         let foot = roster.foot.as_ref().map(|(glyph, b)| {
-            let (host, id) = (self.host.clone(), b.id);
-            let focus = self.buttons.entry(id).or_insert_with(|| button_focus(cx)).clone();
+            let way = self.way(b, look, cx);
+            let way = if b.enabled { Self::place(way, false, look) } else { way.flex().items_center().text_color(t.disabled) };
             div().relative().flex_none().h(px(FOOT)).flex().items_center().child(glass::hairline(&t, 0.0).top_0()).child(
-                Self::place(pressable(("ft-button", id as usize), look, move |_| host.event(Event::Click(id))), false, look)
-                    .debug_selector(move || format!("ft-item-{id}"))
-                    .track_focus(&focus)
-                    .w_full()
+                way.w_full()
                     .h(px(NAV_ROW))
                     .gap(px(9.0))
                     .px(px(9.0))
@@ -442,34 +464,32 @@ impl Centre {
     }
 
     /// A button whose label is a glyph and which brings up a menu, under itself or at the pointer.
-    fn menu_button(&self, name: (&'static str, usize), glyph: &str, look: &Look, ask: impl Fn((i32, i32)) + 'static) -> Stateful<Div> {
+    fn menu_button(&self, name: (&'static str, usize), glyph: &str, enabled: bool, look: &Look, ask: impl Fn((i32, i32)) + 'static) -> Stateful<Div> {
         let (t, accent) = (look.t, look.accent);
         div()
             .id(name)
-            .tab_index(0)
-            .cursor_pointer()
-            .focus_visible(move |s| s.border_color(accent))
-            .on_click(move |event, window, _| ask(menu_at(event.position(), window.scale_factor())))
+            .when(enabled, |d| {
+                d.tab_index(0)
+                    .cursor_pointer()
+                    .focus_visible(move |s| s.border_color(accent))
+                    .on_click(move |event, window, _| ask(menu_at(event.position(), window.scale_factor())))
+                    .hover(|s| glass::lit(s, &t, look.hover))
+            })
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .text_color(t.text)
-            .hover(|s| glass::lit(s, &t, look.hover))
+            .text_color(if enabled { t.text } else { t.disabled })
             .child(div().font_family(GLYPH_FONT).text_size(px(12.0)).line_height(px(16.0)).child(shared(glyph)))
     }
 
     /// Back from the page to the column, where the two take turns.
     pub(super) fn way_back(&mut self, back: &Button, look: &Look, cx: &mut Context<Self>) -> AnyElement {
         let t = look.t;
-        let (host, id) = (self.host.clone(), back.id);
-        let focus = self.buttons.entry(id).or_insert_with(|| button_focus(cx)).clone();
         div()
             .flex()
             .child(
-                pressable(("ft-button", id as usize), look, move |_| host.event(Event::Click(id)))
-                    .debug_selector(move || format!("ft-item-{id}"))
-                    .track_focus(&focus)
+                self.way(back, look, cx)
                     .ml(px(-8.0))
                     .h(px(CONTROL))
                     .px(px(8.0))
@@ -586,7 +606,7 @@ impl Centre {
                     .into_any_element(),
             };
             let more = self
-                .menu_button(("ft-key-more", r), "\u{E712}", look, move |at| for_menu.event(Event::Menu { id, row: r, at }))
+                .menu_button(("ft-key-more", r), "\u{E712}", true, look, move |at| for_menu.event(Event::Menu { id, row: r, at }))
                 .debug_selector(move || format!("ft-key-more-{id}-{r}"))
                 .size(px(TOKEN))
                 .rounded(px(8.0))
@@ -619,7 +639,7 @@ impl Centre {
 
     /// The list laid over the window: what is typed, the rows it finds, the buttons.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn pick(&mut self, id: Id, title: &str, field: Option<&Item>, rows: &Rc<Vec<PickRow>>, selected: Option<usize>, empty: &str, buttons: &[Button], look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn pick(&mut self, id: Id, title: &str, field: Option<&Item>, rows: &Rc<Vec<PickRow>>, selected: Option<usize>, empty: &str, said: &str, buttons: &[Button], look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = look.t;
         let scale = window.scale_factor();
         let count = rows.len();
@@ -636,6 +656,7 @@ impl Centre {
             }
         }
         let handle = handle.clone();
+        let for_mark = handle.clone();
         let scrolled = handle.0.borrow().base_handle.clone();
         let (host, icons, for_rows, look) = (self.host.clone(), self.icons.clone(), rows.clone(), *look);
         let list = uniform_list(("ft-pick-rows", id as usize), count, move |range, _, _| {
@@ -706,6 +727,8 @@ impl Centre {
                         return;
                     }
                     if let Some(to) = walked(key, selected, count) {
+                        // In sight also when it was marked already and the wheel took it out.
+                        for_mark.scroll_to_item(to, ScrollStrategy::Nearest);
                         for_keys.event(Event::Choose(id, to));
                         cx.stop_propagation();
                     }
@@ -726,6 +749,7 @@ impl Centre {
                         }
                     }),
             )
+            .children((!said.is_empty()).then(|| div().flex_none().w_full().text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(t.warning).child(shared(said))))
             .child(div().flex_none().flex().flex_row().flex_wrap().justify_end().gap(px(8.0)).children(buttons))
             .into_any_element()
     }

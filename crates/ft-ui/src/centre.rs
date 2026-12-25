@@ -2477,6 +2477,7 @@ mod tests {
         open: Cell<bool>,
         typing: Cell<bool>,
         picking: Cell<bool>,
+        off: Cell<bool>,
         focus: Cell<Option<(Id, u32)>>,
         told: RefCell<Vec<Event>>,
     }
@@ -2502,7 +2503,8 @@ mod tests {
 
     impl CentreHost for Column {
         fn scene(&self) -> Rc<Scene> {
-            let mut lines = vec![RosterLine::Group("需要处理".to_string(), Some(Button::new(CLEAN, "全部移除…")))];
+            let way = |id, label: &str| Button { enabled: !self.off.get(), ..Button::new(id, label) };
+            let mut lines = vec![RosterLine::Group("需要处理".to_string(), Some(way(CLEAN, "全部移除…")))];
             lines.extend((0..self.rows.get()).map(|r| RosterLine::Row(Member { name: format!("{r}"), note: "说明".repeat(60), pinned: true, keys: vec!["Ctrl".to_string(), "K".to_string()], more: 1, ..Member::default() })));
             let entering = self.typing.get().then(|| (1, Entering::Word(Box::new(plain_field(WORD)))));
             let row = |name: &str| KeyRow { name: name.to_string(), keys: vec!["F5".to_string()], ..KeyRow::default() };
@@ -2511,11 +2513,11 @@ mod tests {
                 roster: Some(Roster {
                     id: ROWS,
                     field: Some(plain_field(FIND)),
-                    add: Some(Button::new(PLUS, "+")),
+                    add: Some(way(PLUS, "+")),
                     kinds: Some((KINDS, vec!["全部".to_string(), "我的".to_string()], 0)),
                     lines,
                     selected: Some(self.chosen.get()),
-                    foot: Some(('A', Button::new(ALL, "全部别名"))),
+                    foot: Some(('A', way(ALL, "全部别名"))),
                     open: self.open.get(),
                     back: Button::new(BACK, "指令"),
                     ..Roster::default()
@@ -2532,6 +2534,7 @@ mod tests {
                     rows: Rc::new((0..30).map(|r| PickRow { name: format!("{r}"), removes: true, ..PickRow::default() }).collect()),
                     selected: Some(0),
                     empty: String::new(),
+                    said: "没有删除".to_string(),
                     buttons: vec![Button::new(DONE, "完成")],
                 }),
                 focus: self.focus.get(),
@@ -2622,6 +2625,43 @@ mod tests {
         cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
         cx.run_until_parked();
         assert!(matches!(host.told()[..], [Event::Menu { id: ROWS, row: 1, .. }]));
+    }
+
+    /// The row the keyboard is on comes back in sight when the wheel took it out: the arrows and Home on it, and what is
+    /// asked of it, show it again.
+    #[gpui::test]
+    fn the_row_the_keyboard_stays_on_comes_back_in_sight(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = column(cx, 300, 980.0);
+        view.update_in(&mut cx, |this, window, cx| window.focus(&this.roster_focus, cx));
+        for key in ["home", "up", "delete", "shift-f10"] {
+            view.update_in(&mut cx, |this, _, _| this.roster_scroll.set_offset(point(px(0.0), px(-4000.0))));
+            redraw(&view, &mut cx);
+            assert!(cx.debug_bounds("ft-member-30-0").is_none(), "the wheel goes where it likes");
+            cx.simulate_keystrokes(key);
+            redraw(&view, &mut cx);
+            let (row, rows) = (cx.debug_bounds("ft-member-30-0").expect(key), cx.debug_bounds("ft-item-30").unwrap());
+            assert!(row.top() >= rows.top() && row.bottom() <= rows.bottom(), "{key}: {row:?} in {rows:?}");
+        }
+        assert!(matches!(host.told()[..], [Event::Press(ROWS, 0), Event::Menu { id: ROWS, row: 0, .. }]));
+    }
+
+    /// The buttons of a column that are not enabled do nothing.
+    #[gpui::test]
+    fn the_buttons_of_a_column_can_be_off(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = column(cx, 3, 980.0);
+        host.off.set(true);
+        redraw(&view, &mut cx);
+        for name in ["ft-item-34", "ft-item-32", "ft-item-35"] {
+            click(&mut cx, name);
+            assert_eq!(host.told(), [], "{name}");
+            // The keyboard was not taken: it is on the rows still.
+            enter(&mut cx);
+            assert_eq!(host.told(), [Event::Enter(ROWS)], "{name}");
+        }
+        host.off.set(false);
+        redraw(&view, &mut cx);
+        click(&mut cx, "ft-item-34");
+        assert_eq!(host.told(), [Event::Click(CLEAN)]);
     }
 
     /// In a narrow window the column and the page take turns, and the keyboard with them; Esc goes back to the column, and

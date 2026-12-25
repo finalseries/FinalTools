@@ -13,7 +13,7 @@ use ft_common::matcher::Matcher;
 use ft_launcher_core::catalog::EntryKey;
 use ft_prefs_core::bulk::{Answer, Flow, Found, Live, Lost, Row as Confirm, Said, World};
 use ft_prefs_core::commands::{self, filter_title, text, AliasRow, Category, CommandId, Group, Op, Row, FILTERS};
-use ft_prefs_core::table::{Binding, Slot, Status};
+use ft_prefs_core::table::{Binding, Slot};
 
 use ft_ui::centre::{Entering, Hero, Member, PickRow, Roster, RosterLine, Sheet, Token, SHEET};
 
@@ -145,6 +145,8 @@ struct State {
     alias: FieldText,
     alias_refused: String,
     over: Over,
+    /// In the list of the aliases: why one was not deleted.
+    over_said: String,
     find: FieldText,
     /// The entries found, by index into `rows`, and the one marked.
     found: Vec<usize>,
@@ -310,7 +312,14 @@ pub fn changed() {
     }
     let Some(now) = hooks().and_then(|h| (h.current)()) else { return };
     take(now);
+    recording_stays();
     flow_step(|f, w| f.refresh(w));
+}
+
+/// A hotkey is recorded for the command shown and for no other: what was chosen may have gone, and its neighbour have its
+/// place.
+fn recording_stays() {
+    super::command_recording_stays_with(chosen().and_then(|r| r.id.key()).as_ref());
 }
 
 /// One edit through the app, and the page as it is after it: the line to show, empty when there is nothing to say.
@@ -360,6 +369,7 @@ pub fn event(event: &Event) -> bool {
             if !act(event) {
                 return false;
             }
+            recording_stays();
             flow_step(|f, w| f.refresh(w));
         }
     }
@@ -440,7 +450,10 @@ fn act(event: &Event) -> bool {
             with_state(State::stop_typing);
             super::focus_on(ID_ALIAS_ADD);
         }
-        Event::Click(ID_ALL_ALIASES) => with_state(|st| st.over = Over::Aliases),
+        Event::Click(ID_ALL_ALIASES) => with_state(|st| {
+            st.over = Over::Aliases;
+            st.over_said.clear();
+        }),
         Event::Click(ID_DONE) => with_state(|st| st.over = Over::Nothing),
         Event::Escape(SHEET) => with_state(|st| st.over = if st.over == Over::Entries { Over::Aliases } else { Over::Nothing }),
         Event::Select(ID_ALIAS_LIST, r) => {
@@ -453,12 +466,13 @@ fn act(event: &Event) -> bool {
         Event::Press(ID_ALIAS_LIST, r) => {
             if let Some(row) = with_state(|st| st.aliases.get(*r).cloned()) {
                 let line = apply(CommandsEdit::RemoveAlias(row.key, row.alias));
-                say(&line);
+                with_state(|st| st.over_said = line);
             }
         }
         Event::Click(ID_ALIAS_NEW) => {
             with_state(|st| {
                 st.over = Over::Entries;
+                st.over_said.clear();
                 st.find.show("");
                 st.look_up();
             });
@@ -570,16 +584,25 @@ fn menu(at: (i32, i32)) {
     let Some(row) = chosen() else { return };
     let entries = menu_of(&row);
     let labels: Vec<MenuEntry> = entries.iter().map(|e| e.as_ref().map_or(MenuEntry::Separator, |(label, _)| MenuEntry::Item { label: (*label).to_string(), default: false })).collect();
-    let chosen = super::popup(&labels, at);
+    let picked = super::popup(&labels, at);
     if !shows() {
         return;
     }
-    let Some(Some((_, id))) = chosen.and_then(|i| entries.get(i)) else { return };
+    let Some(Some((_, id))) = picked.and_then(|i| entries.get(i)) else { return };
+    menu_does(&row.id, *id);
+}
+
+/// The entry of button `id` was chosen in the menu of `of`. While a menu is up the program goes on: when the command is no
+/// longer the one shown, nothing is done, least of all to the one in its place.
+fn menu_does(of: &CommandId, id: Id) {
+    if !chosen().is_some_and(|r| r.id == *of) {
+        return log("settings: the command went while its menu was up; nothing done");
+    }
     // What is recorded or typed is so on the command's own side.
-    if matches!(*id, ID_RECORD | ID_ALIAS_ADD) {
+    if matches!(id, ID_RECORD | ID_ALIAS_ADD) {
         with_state(|st| st.open = true);
     }
-    act(&Event::Click(*id));
+    act(&Event::Click(id));
 }
 
 /// The menu of `row`: what it allows, each with the button that does the same; `None` parts them.
@@ -867,7 +890,7 @@ fn detail(st: &State, row: &Row, recording: Option<Slot>, said: Option<&str>, ou
     if row.allows(Op::Bind) {
         let lines = row.id.key().map(|k| command_hotkeys::lines_of(&k)).unwrap_or_default();
         let at = match recording {
-            Some(Slot::Command(Binding::NEW)) => Some(lines.len()),
+            Some(Slot::Command(Binding::NEW)) => command_hotkeys::pending().filter(|p| Some(&p.key) == row.id.key().as_ref()).map(|_| lines.len()),
             Some(Slot::Command(b)) => lines.iter().position(|l| l.binding == b),
             _ => None,
         };
@@ -880,9 +903,7 @@ fn detail(st: &State, row: &Row, recording: Option<Slot>, said: Option<&str>, ou
         });
         out.push(kit::warn(said.unwrap_or_default()));
         out.push(kit::warn(&command_hotkeys::status_text()));
-        for line in lines.iter().filter(|l| matches!(l.row.status, Status::Unavailable(_))) {
-            out.push(kit::warn(&command_hotkeys::state_line(line)));
-        }
+        out.extend(lines.iter().map(|l| kit::warn(&command_hotkeys::hotkey_line(l))));
         out.push(kit::note(text::HOTKEY_NOTE));
     }
     if row.allows(Op::Alias) {
@@ -929,7 +950,7 @@ fn sheet(st: &State) -> Option<Sheet> {
         });
     }
     let pick = |id, title: &str, field, rows: Vec<PickRow>, selected, empty: &str, buttons| {
-        Some(Sheet::Pick { id, title: title.to_string(), field, rows: std::rc::Rc::new(rows), selected, empty: empty.to_string(), buttons })
+        Some(Sheet::Pick { id, title: title.to_string(), field, rows: std::rc::Rc::new(rows), selected, empty: empty.to_string(), said: st.over_said.clone(), buttons })
     };
     match st.over {
         Over::Nothing => None,
@@ -1118,7 +1139,7 @@ mod tests {
         assert!(drawn(None, None).roster.open && !show(&EntryKey::new("lnk|gone")));
     }
 
-    /// REQ-427: an alias that could not be deleted from the list of all of them stays in it, and why is said.
+    /// REQ-427: an alias that could not be deleted from the list of all of them stays in it, and why is said there.
     #[test]
     fn an_alias_not_deleted_says_why() {
         page(&[r"C:\a.txt"]);
@@ -1126,12 +1147,40 @@ mod tests {
         for alias in ["gone", "kept"] {
             assert_eq!(apply(CommandsEdit::AddAlias(key.clone(), alias.into())), "");
         }
-        let left = || with_state(|st| st.aliases.iter().map(|a| a.alias.clone()).collect::<Vec<_>>());
+        let over = || if let Some(Sheet::Pick { rows, said, .. }) = drawn(None, None).sheet { (rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>(), said) } else { panic!("no list") };
         did(Event::Click(ID_ALL_ALIASES));
         did(Event::Press(ID_ALIAS_LIST, 0));
-        assert_eq!((left(), drawn(None, None).roster.said), (vec!["kept".to_string()], vec![]));
+        assert_eq!(over(), (vec!["kept".to_string()], String::new()));
         did(Event::Press(ID_ALIAS_LIST, 0));
-        assert_eq!((left(), drawn(None, None).roster.said), (vec!["kept".to_string()], vec![kit::note("not saved")]));
+        assert_eq!(over(), (vec!["kept".to_string()], "not saved".to_string()));
+        did(Event::Click(ID_DONE));
+        did(Event::Click(ID_ALL_ALIASES));
+        assert_eq!(over().1, "");
+    }
+
+    /// The command shown goes while its menu is up, or while a hotkey is recorded for it: its neighbour, which has its place
+    /// then, is left alone, and nothing is recorded any more.
+    #[test]
+    fn what_was_asked_of_a_command_that_went_is_not_done_to_another() {
+        page(&[r"C:\a.txt", r"C:\b.txt"]);
+        let (a, b) = (EntryKey::for_user_item(r"C:\a.txt"), EntryKey::for_user_item(r"C:\b.txt"));
+        let waits = || drawn(Some(Slot::Command(Binding::NEW)), None).items.iter().any(|i| matches!(i, Item::Tokens { id: ID_KEYS, entering: Some(_), .. }));
+        assert!(show(&a));
+        did(Event::Click(ID_RECORD));
+        assert!(waits());
+        changed();
+        assert!(waits(), "a refresh with the command still there");
+        let of = chosen().unwrap().id;
+        USER.with(|u| u.borrow_mut().remove_user_item(&a));
+        take(current().unwrap());
+        assert_eq!(chosen().unwrap().id.key(), Some(b.clone()));
+        assert!(!waits(), "not drawn for another");
+        changed();
+        assert!(command_hotkeys::pending().is_none());
+        menu_does(&of, ID_PIN);
+        assert!(!chosen().unwrap().pinned);
+        menu_does(&CommandId::Entry(b), ID_PIN);
+        assert!(chosen().unwrap().pinned);
     }
 
     /// REQ-426, SAFE-404: a removal asks, 取消 first, and says what goes; no removes nothing; yes chooses the neighbour. All

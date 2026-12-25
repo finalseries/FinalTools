@@ -242,14 +242,20 @@ pub fn forget() {
     set_pending(None);
 }
 
-/// What a row says of itself: the hotkey unavailable (REQ-416 ③), else the target gone or disabled (REQ-419), else
-/// nothing.
-pub fn state_line(c: &CommandLine) -> String {
-    match (c.row.status, c.state) {
-        (Status::Unavailable(why), _) => super::hotkeys::text::unavailable(&crate::hotkeys::text(c.row.stored), why),
-        (_, TargetState::Gone) => text::GONE.to_string(),
-        (_, TargetState::Disabled) => text::DISABLED.to_string(),
-        (Status::Registered(_) | Status::Yielded, TargetState::Ready) => String::new(),
+/// Why the hotkey is unavailable (REQ-416 ③), or nothing.
+pub fn hotkey_line(c: &CommandLine) -> String {
+    match c.row.status {
+        Status::Unavailable(why) => super::hotkeys::text::unavailable(&crate::hotkeys::text(c.row.stored), why),
+        Status::Registered(_) | Status::Yielded => String::new(),
+    }
+}
+
+/// That the target is gone or disabled (REQ-419), or nothing.
+fn target_line(c: &CommandLine) -> &'static str {
+    match c.state {
+        TargetState::Gone => text::GONE,
+        TargetState::Disabled => text::DISABLED,
+        TargetState::Ready => "",
     }
 }
 
@@ -363,7 +369,8 @@ pub fn items(recording: Option<Slot>, said: Option<(Slot, &str)>, out: &mut Vec<
         KeyRow { icon: Some(row_icons::of(&p.key)), name: p.name, warns: why.is_some(), note: why.unwrap_or_default(), keys: Vec::new(), recording: Some(text::PRESS.to_string()) }
     });
     let row = |c: &CommandLine| {
-        let note = refused(c.binding).unwrap_or_else(|| state_line(c));
+        // Both, when both are so: another hotkey alone would not make the row work.
+        let note = refused(c.binding).unwrap_or_else(|| hotkey_line(c)) + target_line(c);
         KeyRow { icon: Some(row_icons::of(&c.target_key)), name: c.target.clone(), warns: !note.is_empty(), note, keys: keycaps(&crate::hotkeys::text(c.row.stored)), recording: waits(c.binding) }
     };
     let rows = new.into_iter().chain(SHOWN.with(|s| s.borrow().iter().map(row).collect::<Vec<_>>())).collect();
@@ -383,6 +390,7 @@ pub fn sheet() -> Option<Sheet> {
         selected: (!rows.is_empty()).then(|| MARKED.with(|m| m.get())),
         rows: std::rc::Rc::new(rows),
         empty: text::NO_MATCH.to_string(),
+        said: String::new(),
         buttons: vec![kit::button(ID_CANCEL, text::CANCEL)],
     })
 }
@@ -414,15 +422,25 @@ mod tests {
         assert_eq!(keycaps("Win++"), ["Win", "+"]);
     }
 
-    /// What a row says: the hotkey's state first (D11's clash names the summon), then the target's (REQ-419); a hotkey
-    /// handed to the program in front is held.
+    /// What a row says: the hotkey's state (D11's clash names the summon), then the target's (REQ-419), both when both are
+    /// so; a hotkey handed to the program in front is held.
     #[test]
     fn a_row_says_the_hotkey_then_the_target() {
-        assert_eq!(state_line(&line(held(), TargetState::Ready)), "");
-        assert_eq!(state_line(&line(Status::Yielded, TargetState::Ready)), "");
-        assert_eq!(state_line(&line(Status::Unavailable(Why::SameAs(Slot::Summon)), TargetState::Gone)), "与呼出快捷键相同，现在不可用。请录制另一个快捷键。");
-        assert_eq!(state_line(&line(held(), TargetState::Gone)), text::GONE);
-        assert_eq!(state_line(&line(Status::Yielded, TargetState::Disabled)), text::DISABLED);
+        let says = |status, state| {
+            set_shown(vec![line(status, state)]);
+            let mut out = Vec::new();
+            items(None, None, &mut out);
+            out.into_iter().find_map(|i| if let Item::Keys { rows, .. } = i { Some((rows[0].note.clone(), rows[0].warns)) } else { None }).expect("the row")
+        };
+        let clash = Status::Unavailable(Why::SameAs(Slot::Summon));
+        let why = "与呼出快捷键相同，现在不可用。请录制另一个快捷键。";
+        assert_eq!(says(held(), TargetState::Ready), (String::new(), false));
+        assert_eq!(says(Status::Yielded, TargetState::Ready), (String::new(), false));
+        assert_eq!(says(clash, TargetState::Ready), (why.to_string(), true));
+        assert_eq!(says(clash, TargetState::Gone), (format!("{why}{}", text::GONE), true));
+        assert_eq!(says(clash, TargetState::Disabled), (format!("{why}{}", text::DISABLED), true));
+        assert_eq!(says(held(), TargetState::Gone), (text::GONE.to_string(), true));
+        assert_eq!(says(Status::Yielded, TargetState::Disabled), (text::DISABLED.to_string(), true));
     }
 
     /// The rows published name a command slot for the other texts, and the recorder's `ours` sees their hotkeys.
