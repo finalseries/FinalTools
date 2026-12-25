@@ -246,6 +246,8 @@ struct Shared {
     /// The gauge under the pointer.
     gauge: Cell<Option<usize>>,
     drag: Cell<Option<Drag>>,
+    /// An icon was dragged since the right button went down: letting that go opens no menu, whichever is let go first.
+    no_menu: Cell<bool>,
 }
 
 /// The button went down on pinned icon `from`; `to` is where it would be put now.
@@ -394,12 +396,16 @@ impl Shared {
         self.over.set(None);
         self.gauge.set(None);
         self.drag.set(None);
+        self.no_menu.set(false);
     }
 
     /// The pointer is at `p`: every mouse event tells it, for no move need have been told before one. True when the icons
     /// are drawn another way for it.
     fn see(&self, p: gpui::Point<Pixels>, rows: &PinRows) -> bool {
         let now = self.drag.get().map(|d| d.seen(p, rows.place(p)));
+        if now.is_some_and(|d| !d.phase.clicks()) {
+            self.no_menu.set(true);
+        }
         self.drag.replace(now) != now
     }
 
@@ -1084,6 +1090,9 @@ impl Render for InputWindow {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
+                    if e.button == MouseButton::Right {
+                        pressed.no_menu.set(false);
+                    }
                     if e.button != MouseButton::Left {
                         if pressed.see(e.position, &rows) {
                             window.refresh();
@@ -1159,7 +1168,7 @@ impl Render for InputWindow {
                             None => host.event(InputEvent::LeftUp { line, pin }),
                         },
                         // While an icon is dragged the others are drawn where they do not stand yet.
-                        MouseButton::Right if shared.drag.get().is_some_and(|d| !d.phase.clicks()) => {}
+                        MouseButton::Right if shared.no_menu.take() => {}
                         MouseButton::Right => host.event(InputEvent::RightUp { line, pin }),
                         _ => {}
                     }
@@ -2013,6 +2022,35 @@ mod tests {
             cx.simulate_mouse_up(up, MouseButton::Left, none);
             assert_eq!(host.0.borrow().iter().any(|e| matches!(e, InputEvent::PinDragged { .. })), away && !wheel && !back);
             assert_eq!(host.0.borrow().iter().any(|e| matches!(e, InputEvent::LeftUp { pin: Some(_), .. })), !away, "{wheel} {back}");
+        }
+    }
+
+    /// Nor does it where the left button is let go first, whichever of the two went down first. The next right click opens
+    /// one again.
+    #[gpui::test]
+    fn the_right_button_let_go_after_a_drag_is_nothing(cx: &mut TestAppContext) {
+        let none = Modifiers::none();
+        for right_first in [false, true] {
+            let row = Line::Pins { from: 0, across: 2, icons: ["a", "b"].map(pin).to_vec(), first: true, last: true };
+            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true)));
+            let (_shared, _view, window) = window(cx, host.clone());
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let (first, second) = (icon(cx, 0, 0, 2), icon(cx, 0, 1, 2));
+            let menus = || host.0.borrow().iter().filter(|e| matches!(e, InputEvent::RightUp { .. })).count();
+            if right_first {
+                cx.simulate_mouse_down(first, MouseButton::Right, none);
+            }
+            cx.simulate_mouse_down(first, MouseButton::Left, none);
+            cx.simulate_mouse_move(second, Some(MouseButton::Left), none);
+            if !right_first {
+                cx.simulate_mouse_down(second, MouseButton::Right, none);
+            }
+            cx.simulate_mouse_up(second, MouseButton::Left, none);
+            cx.simulate_mouse_up(second, MouseButton::Right, none);
+            assert_eq!(menus(), 0, "{right_first}");
+            cx.simulate_mouse_down(second, MouseButton::Right, none);
+            cx.simulate_mouse_up(second, MouseButton::Right, none);
+            assert_eq!(menus(), 1, "{right_first}");
         }
     }
 
