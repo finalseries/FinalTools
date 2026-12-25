@@ -2168,7 +2168,7 @@ fn a_missing_picture_above_while_others_arrive(cx: &mut TestAppContext) {
     assert_eq!(t.caret_place(), place);
 }
 
-/// REQ-1116: files that are dropped go after the line under the pointer.
+/// REQ-1116: the caret goes to where files are dropped, and they go after its line.
 #[gpui::test]
 fn files_are_dropped(cx: &mut TestAppContext) {
     use gpui::FileDropEvent;
@@ -2206,13 +2206,27 @@ fn files_are_dropped(cx: &mut TestAppContext) {
     drop_there(&mut t);
     assert_eq!(dropping(&mut t), None);
     let sources = t.host.asked.borrow()[0].1.len();
-    assert_eq!((sources, t.caret()), (2, (0, 0)));
+    assert_eq!((sources, t.caret()), (2, (1, 1)));
     t.answer(&[picture(30, 20), picture(40, 20)]);
     assert_eq!(t.text(), "one\ntwo\n!30x20\n!40x20\nthree");
     assert_eq!(t.caret(), (3, 1));
     t.host.editable.set(false);
     drop_there(&mut t);
     assert!(t.host.asked.borrow().is_empty());
+
+    // While an input method composes, the caret stays, and so does what is composed.
+    let mut t = Test::new(cx, "one\ntwo\nthree", 40, 10.0);
+    t.put((0, 3));
+    t.compose("ni");
+    t.cx.simulate_event(enter());
+    over(&mut t, second);
+    assert_eq!(dropping(&mut t), Some(0));
+    drop_there(&mut t);
+    t.answer(&[picture(30, 20)]);
+    assert!(t.input(|e, _, _| e.composing()));
+    t.commit("你");
+    assert_eq!(t.text(), "one你\n!30x20\ntwo\nthree");
+    assert_eq!(t.caret(), (0, 6));
 
     // A window that is hardly there.
     let mut t = Test::new(cx, "one\ntwo", 40, 10.0);

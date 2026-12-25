@@ -27,6 +27,8 @@ pub enum Refused {
     TooLarge,
     /// The file is not there, or Windows does not let it be read.
     NoAccess,
+    /// The file is on another computer (SAFE-1104).
+    Network,
     /// The program could not write its own copy.
     NotKept,
 }

@@ -759,26 +759,13 @@ impl NoteEditor {
 
     // ---- Pictures ----
 
-    /// REQ-1116: these are to go after the caret's line, as soon as their copies are there. For the button; pasting does the
-    /// same.
+    /// REQ-1116: these are to go after the caret's line, as soon as their copies are there. For the button; pasting and
+    /// dropping do the same.
     pub fn add_pictures(&mut self, sources: Vec<Source>, cx: &mut Context<Self>) {
-        self.add_pictures_after(None, sources, cx);
-    }
-
-    fn add_pictures_after(
-        &mut self,
-        line: Option<usize>,
-        sources: Vec<Source>,
-        cx: &mut Context<Self>,
-    ) {
         if sources.is_empty() || !self.host.editable() {
             return;
         }
-        let spot = edit(&*self.host, |editor| match line {
-            Some(line) => editor.spot_after(line),
-            None => editor.spot(),
-        });
-        if let Some(spot) = spot {
+        if let Some(spot) = edit(&*self.host, Editor::spot) {
             let scrolled = self.scrolled;
             self.host.take_in(PicturePlace { spot, scrolled }, sources);
             cx.notify();
@@ -856,23 +843,36 @@ impl NoteEditor {
         }
     }
 
-    /// Files that are let go there go after this line.
+    /// Files that are let go there go after this line, as it is drawn.
     fn line_for_files(&mut self, at: Point<Pixels>, window: &Window) -> Option<usize> {
-        let place = self
-            .takes_text()
-            .then(|| self.place_at(at, Grain::Character, window));
-        place.flatten().map(|(place, _)| place.line)
+        if !self.takes_text() {
+            return None;
+        }
+        let (place, _) = self.place_at(at, Grain::Character, window)?;
+        Some(if self.composing() {
+            self.caret().0.line
+        } else {
+            place.line
+        })
     }
 
-    /// REQ-1116: files were let go over the note. They go after the line under the pointer.
+    /// REQ-1116: files were let go over the note. The caret goes there, as with text that is dropped, and they go after its
+    /// line. While an input method composes, the caret stays where it is.
     fn files_dropped(&mut self, files: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         self.files_over(Some(window.mouse_position()), window, cx);
-        if let Some(line) = self.dropping.take() {
-            window.focus(&self.focus, cx);
-            self.focused = true;
-            let sources = files.iter().cloned().map(Source::File).collect();
-            self.add_pictures_after(Some(line), sources, cx);
+        if self.dropping.take().is_none() {
+            return;
         }
+        window.focus(&self.focus, cx);
+        self.focused = true;
+        if !self.composing() {
+            let at = window.mouse_position();
+            if let Some((place, row_end)) = self.place_at(at, Grain::Character, window) {
+                self.go(place, false, cx);
+                self.row_end = row_end.then_some(place);
+            }
+        }
+        self.add_pictures(files.iter().cloned().map(Source::File).collect(), cx);
     }
 
     // ---- The pointer ----

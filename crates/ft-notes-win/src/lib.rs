@@ -10,6 +10,7 @@
 pub mod files;
 pub mod intake;
 pub mod keeper;
+mod local;
 pub mod picture;
 mod sys;
 

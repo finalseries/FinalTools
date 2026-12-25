@@ -16,6 +16,7 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder as _};
 
 use crate::keeper::Ask;
+use crate::local::is_local;
 use crate::picture::{self, Refused, FILE_LIMIT, PIXEL_LIMIT};
 
 /// What became of the pictures of one request.
@@ -74,6 +75,9 @@ fn keep(keeper: &Sender<Ask>, picture: Picture, bytes: Vec<u8>) -> Result<Pictur
 }
 
 fn from_file(path: &Path) -> Result<(Picture, Vec<u8>), Refused> {
+    if !is_local(path) {
+        return Err(Refused::Network);
+    }
     let bytes = read_file(path)?;
     Ok((picture::check(&bytes)?, bytes))
 }

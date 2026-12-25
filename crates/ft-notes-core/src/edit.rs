@@ -585,12 +585,9 @@ impl Editor {
             };
         })?;
         self.written = true;
-        let made = self.lines[at..at + count].iter().map(|line| line.id);
-        let made: Vec<_> = made.collect();
-        self.requests[request]
-            .made
-            .get_or_insert_default()
-            .extend(made);
+        let new = self.lines[at..at + count].iter().map(|line| line.id);
+        let made = &mut self.requests[request].made;
+        made.get_or_insert_default().extend(new);
         self.acts = acts;
         Ok(at..at + count)
     }

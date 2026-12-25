@@ -703,10 +703,12 @@ fn k_1104_the_good_ones_go_in_and_the_others_are_named() {
         (from.join("gone.png"), Refused::NoAccess),
         (from.to_path_buf(), Refused::Unsupported),
         (long, Refused::TooLarge),
+        // SAFE-1104. Nothing is looked for there.
+        (r"\\localhost\none\a.png".into(), Refused::Network),
     ];
     let run = Running::start(&dir);
     let paths = [
-        &good[0], &bad[0].0, &bad[1].0, &bad[2].0, &bad[3].0, &bad[4].0, &good[1],
+        &good[0], &bad[0].0, &bad[1].0, &bad[2].0, &bad[3].0, &bad[4].0, &bad[5].0, &good[1],
     ];
     let taken = run.take_in(paths.map(|p| Source::File(p.clone())).into());
     assert!(taken.pictures == [check(&jpeg).unwrap(), check(&png).unwrap()]);

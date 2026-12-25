@@ -140,7 +140,8 @@ photo taken on its side has its sides exchanged.
 | A picture copied in the notes, while others are on their way | waits for its turn, so that they stand in the order they were asked for |
 | A new, blank note is left while pictures are on their way | it stays until they are there, and goes when none was good |
 | A folder, or a drawing in SVG | refused as not supported |
-| The program ends while pictures are read | they are left out: no note has them. Neither saving nor the end waits for them, as a file on a network can take long |
+| A file on another computer: a network path, a drive letter that stands for one, or a link that leads there | refused with a reason of its own before anything touches it, as reading it would use the network (SAFE-1104). The others of the same request go in |
+| The program ends while pictures are read | they are left out: no note has them. Neither saving nor the end waits for them, as a slow disk can take long |
 
 ### For the next stages
 
@@ -176,7 +177,7 @@ The rest is as in the text fields of the other windows. `Tab` and `Esc` are left
 | A tab | is kept, and drawn as a blank of one width |
 | Two pictures one after the other | have a small space between them |
 | Files, text and a picture on the clipboard at once | files first, then text that is not blank, then the picture, as in the clipboard history (REQ-216 to REQ-218) |
-| Files that are dropped | go after the line under the pointer, which a line shows meanwhile. They go in while an input method composes, too |
+| Files that are dropped | the caret goes to where they are let go, and they go after its line, which a line shows meanwhile. While an input method composes, the caret stays where it is, and they go after its line there |
 | Pictures that come in after the user went on | go after the line they were meant for, wherever it is now, or where it was when it is gone. The caret, what is selected and what is in sight stay. Without anything done since, not even scrolling, the caret goes to after them |
 | Two are asked for at one place before the first has come | they stand in the order they were asked for, with the caret after the last one |
 | Pictures that come in while lines are selected | after the last one, so that typing does not take them away |
