@@ -8,6 +8,7 @@ use ft_launcher_core::placement::{Dpi, MonitorInfo, PointPx, RectPx};
 use ft_launcher_core::session::{Command, Effect, Event, Key, Line, MenuItem, Notice, Section};
 use ft_launcher_core::settings::Settings;
 use ft_launcher_core::user::UserData;
+use std::collections::HashSet;
 
 /// CAT-A with these pinned in order and these in the recent area, first one on top; summoned with an empty box.
 fn with(pinned: &[&str], recent: &[&str]) -> Harness {
@@ -380,6 +381,27 @@ fn pins_of_one_name_are_told_apart() {
     let paths: Vec<&str> = four.iter().map(|(path, _)| path.as_str()).collect();
     let parts: Vec<&str> = four.iter().map(|(_, part)| part.as_str()).collect();
     assert_eq!(told(&paths), some(&parts));
+
+    // The nearest folders are too long to be told by; the drives are not.
+    let far = |drive: &str, n: usize| {
+        let (outer, inner) = ("字".repeat(42), "字".repeat(n));
+        format!(r"{drive}:\{outer}\{inner}\n.txt")
+    };
+    let drives = told(&[&far("D", 40), &far("E", 41)])
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    assert!(
+        drives[0].starts_with(r"D:\") && drives[1].starts_with(r"E:\"),
+        "{drives:?}"
+    );
+
+    // Beside what tells them apart less of a name shows, so names that differ only further on are told apart too.
+    let files = ["甲", "乙"]
+        .map(|f| ["甲", "乙"].map(|n| format!(r"D:\{}\一二三四五六七八九十{n}.txt", f.repeat(12))));
+    let files: Vec<&str> = files.iter().flatten().map(String::as_str).collect();
+    let four: HashSet<String> = told(&files).into_iter().flatten().collect();
+    assert_eq!(four.len(), 4, "{four:?}");
 
     let long = "the pictures of the journey ".repeat(6);
     let of = |end: &str| format!(r"D:\{long}{end}\n.txt");

@@ -233,6 +233,8 @@ struct Shared {
     /// The pinned icon under the pointer, and the one the button went down on.
     over: Cell<Option<usize>>,
     drag: Cell<Option<Drag>>,
+    /// The key of the icon the button went down on, which may be scrolled away before it is let go.
+    dragged: RefCell<Option<String>>,
 }
 
 /// The button went down on pinned icon `from`; `to` is where it would be put now.
@@ -978,6 +980,7 @@ impl Render for InputWindow {
                         // Its place as the host had it, which is another one while a drag's picture still stands.
                         let from = pin.as_ref().and_then(|key| Some(rows.rows.first()?.1 + keys.iter().position(|k| k == key)?));
                         pressed.drag.set(from.map(|from| Drag { from, to: from, start: e.position, phase: Phase::Pressed }));
+                        pressed.dragged.replace(pin.clone());
                         host.event(InputEvent::LeftDown { line, pin, double: e.click_count >= 2 && e.click_count.is_multiple_of(2) });
                     }
                 });
@@ -1031,7 +1034,7 @@ impl Render for InputWindow {
                                 // Where it was let go counts, which no move need have told, nor that it was dragged at all.
                                 let to = rows.place(&frames.borrow(), e.position).filter(|to| d.phase != Phase::GivenUp && *to != d.from);
                                 let key = |n: usize| rows.rows.first().and_then(|r| keys.get(n.checked_sub(r.1)?)).cloned();
-                                if let Some((key, to)) = key(d.from).zip(to.and_then(key)) {
+                                if let Some((key, to)) = shared.dragged.take().zip(to.and_then(key)) {
                                     host.event(InputEvent::PinDragged { key, to, stamp });
                                 }
                                 window.refresh();
@@ -1661,13 +1664,14 @@ mod tests {
     }
 
     /// A host that draws a confirm step's three lines, or the lines it is given, and keeps what the window tells it.
-    struct StepHost(RefCell<Vec<InputEvent>>, Vec<Line>);
+    struct StepHost(RefCell<Vec<InputEvent>>, RefCell<Vec<Line>>);
 
     impl InputHost for StepHost {
         fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
             let choice = |text: &str, selected: bool| Line::Action { selected, name: Marked::plain(text), second: None, glyph: '\u{E711}', pinned: false };
             let step = vec![Line::Status("确定要关机吗？".into()), choice("取消", true), choice("关机", false)];
-            Scene { lines: if self.1.is_empty() { step } else { self.1.clone() }, ..Scene::default() }
+            let lines = self.1.borrow().clone();
+            Scene { lines: if lines.is_empty() { step } else { lines }, ..Scene::default() }
         }
 
         fn event(&self, event: InputEvent) {
@@ -1688,7 +1692,7 @@ mod tests {
     /// the room below the last line are no line.
     #[gpui::test]
     fn a_press_is_on_the_line_drawn_under_it(cx: &mut TestAppContext) {
-        let host = Rc::new(StepHost(RefCell::new(Vec::new()), Vec::new()));
+        let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::default()));
         let (_shared, _view, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         let mut line_at = |y: f32| {
@@ -1718,7 +1722,7 @@ mod tests {
     fn a_press_beside_the_pinned_icons_is_on_no_line(cx: &mut TestAppContext) {
         let pin = |key: &str| Pin { key: key.into(), selected: false, name: key.into(), detail: None, face: Face::Icon(None), gone: false };
         let pins = Line::Pins { from: 0, across: 2, icons: vec![pin("a"), pin("b")], first: true, last: true };
-        let host = Rc::new(StepHost(RefCell::new(Vec::new()), vec![pins]));
+        let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![pins])));
         let (_shared, _view, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         let first = icon(cx, 0, 0, 2);
@@ -1730,11 +1734,30 @@ mod tests {
         }
     }
 
+    /// The wheel may take the line of a dragged icon out of the window: let go on an icon of another line, it still goes
+    /// there.
+    #[gpui::test]
+    fn a_dragged_icon_may_be_scrolled_away(cx: &mut TestAppContext) {
+        let pin = |key: &str| Pin { key: key.into(), selected: false, name: key.into(), detail: None, face: Face::Icon(None), gone: false };
+        let row = |from: usize, keys: [&str; 2]| Line::Pins { from, across: 2, icons: keys.map(pin).to_vec(), first: from == 0, last: from == 2 };
+        let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row(0, ["a", "b"]), row(2, ["c", "d"])])));
+        let (_shared, _view, window) = window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let (first, second) = (icon(cx, 0, 0, 2), icon(cx, 0, 1, 2));
+        cx.simulate_mouse_down(first, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(second, Some(MouseButton::Left), Modifiers::none());
+        host.1.borrow_mut().remove(0);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(second, MouseButton::Left, Modifiers::none());
+        assert_eq!(host.0.borrow().last(), Some(&InputEvent::PinDragged { key: "a".into(), to: "d".into(), stamp: 0 }));
+    }
+
     /// A press in the input box that ends over a line is told as a press on no line and a release on that line: the
     /// host opens nothing for it.
     #[gpui::test]
     fn a_drag_from_the_box_onto_a_line_is_told_as_it_went(cx: &mut TestAppContext) {
-        let host = Rc::new(StepHost(RefCell::new(Vec::new()), Vec::new()));
+        let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::default()));
         let (_shared, _view, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         cx.simulate_mouse_down(point(px(300.0), px(INPUT_HEIGHT / 2.0)), MouseButton::Left, gpui::Modifiers::none());

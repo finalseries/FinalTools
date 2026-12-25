@@ -208,13 +208,15 @@ pub struct View {
     pub first_is_settled: bool,
 }
 
-/// How much of a pinned icon's name surely shows, a character of an East Asian script counted as two.
+/// How much of a pinned icon's name surely shows, a character of an East Asian script counted as two: alone, and beside
+/// what tells it from others.
 const NAME_SHOWS: usize = 22;
+const NAME_SHOWS_BESIDE: usize = 6;
 
-/// Whether two names look the same where only the start of a long one shows.
-fn alike(a: &str, b: &str) -> bool {
+/// Whether two names look the same where only the first `room` of a long one shows.
+fn alike(a: &str, b: &str, room: usize) -> bool {
     let cut = |name: &str| {
-        let mut room = NAME_SHOWS;
+        let mut room = room;
         name.char_indices().find_map(|(at, c)| {
             let wide = if c < '\u{1100}' { 1 } else { 2 };
             let over = wide > room;
@@ -225,12 +227,14 @@ fn alike(a: &str, b: &str) -> bool {
     a == b || matches!((cut(a), cut(b)), (Some(x), Some(y)) if a[..x] == b[..y])
 }
 
-/// The most characters of [`telling_part`], what stands for the rest aside: they fit beside the name in any script.
+/// The most characters of a part in [`telling_part`], which is at most six longer: it fits beside the name in any script.
 const TELLING: usize = 12;
 
 /// The fewest folders of `path` side by side, those nearest to the file first, that none of `others` has like this. Of
 /// long ones the characters around what no other has, or, where only several places together tell it from all of them,
-/// those places. `…` stands for what is left out, or `*`, which no file's name can have, where a `…` is in a name.
+/// those places; of the whole path where these folders have nothing short. `…` stands for what is left out, or `*`, which
+/// no file's name can have, where a `…` is in a name. Where the path has nothing short either, its number among them all
+/// stands first.
 fn telling_part(path: &str, others: &[String]) -> String {
     // One character for one, and a separator at both ends, so that a whole name is not found in a longer one.
     let fold = |p: &str| format!("\\{p}\\").chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect::<Vec<char>>();
@@ -255,37 +259,46 @@ fn telling_part(path: &str, others: &[String]) -> String {
         }
         at(high).map_or((a, b), |k| (k, k + high))
     };
-    let ends: Vec<usize> = (0..own.len()).filter(|&k| own[k] == '\\').collect();
-    let runs = (1..ends.len()).flat_map(|n| (0..ends.len() - n).rev().map(move |k| (k, k + n)));
-    let (a, b) = runs.map(|(k, l)| (ends[k], ends[l] + 1)).find(|&(a, b)| alone(a, b, &others)).unwrap_or((0, own.len()));
-    let mut parts = vec![(a, b)];
-    if b - a > TELLING + 2 {
+    let places = |a: usize, b: usize| {
+        if b - a <= TELLING + 2 {
+            return vec![(a, b)];
+        }
         let (from, to) = shortest(a, b, &others);
         if to - from <= TELLING {
             let from = to.saturating_sub(TELLING).max(a);
-            parts = vec![(from, b.min(from + TELLING))];
-        } else {
-            parts.clear();
-            for o in others.chunks(1) {
-                if !parts.iter().any(|&(x, y)| alone(x, y, o)) {
-                    parts.push(shortest(a, b, o));
-                }
-            }
-            // One place for those that touch.
-            parts.sort_unstable();
-            parts.dedup_by(|next, kept| {
-                let touches = next.0 <= kept.1;
-                if touches {
-                    kept.1 = kept.1.max(next.1);
-                }
-                touches
-            });
+            return vec![(from, b.min(from + TELLING))];
         }
-    }
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        for o in others.chunks(1) {
+            if !parts.iter().any(|&(x, y)| alone(x, y, o)) {
+                parts.push(shortest(a, b, o));
+            }
+        }
+        // One place for those that touch.
+        parts.sort_unstable();
+        parts.dedup_by(|next, kept| {
+            let touches = next.0 <= kept.1;
+            if touches {
+                kept.1 = kept.1.max(next.1);
+            }
+            touches
+        });
+        parts
+    };
+    let ends: Vec<usize> = (0..own.len()).filter(|&k| own[k] == '\\').collect();
+    let runs = (1..ends.len()).flat_map(|n| (0..ends.len() - n).rev().map(move |k| (k, k + n)));
+    let near = runs.map(|(k, l)| (ends[k], ends[l] + 1)).find(|&(a, b)| alone(a, b, &others));
+    let short = |parts: &Vec<(usize, usize)>| parts.iter().map(|p| p.1 - p.0 + 1).sum::<usize>() <= TELLING + 3;
+    let told = near.into_iter().chain([(0, own.len())]).map(|(a, b)| places(a, b)).find(short);
+    let mut out = String::new();
+    let parts = told.unwrap_or_else(|| {
+        let own: String = own.iter().collect();
+        out = format!("({}) ", 1 + others.iter().filter(|o| **o < own).count());
+        vec![(0, TELLING.min(shown.len()))]
+    });
     let cut = if own.contains(&'…') || others.iter().any(|o| o.contains('…')) { '*' } else { '…' };
     // The separators put at the ends are not of the path.
     let last = own.len() - 1;
-    let mut out = String::new();
     for &(from, to) in &parts {
         if from > 0 {
             out.push(cut);
@@ -354,9 +367,10 @@ impl View {
     pub fn pinned_detail(&self, e: &Entry) -> Option<String> {
         let whole = |e: &Entry| format!("{}\\{}", detail_of(e), e.name.display);
         let pinned = self.pins.iter().filter_map(|l| if let Line::Row(r) = l { Some(&self.rows[*r].entry) } else { None });
-        let others = pinned.filter(|o| o.key != e.key && alike(&o.name.display, &e.name.display));
-        let others: Vec<String> = others.map(|o| whole(o)).collect();
-        (!others.is_empty()).then(|| telling_part(&whole(e), &others))
+        let same = |room: usize| pinned.clone().filter(move |o| o.key != e.key && alike(&o.name.display, &e.name.display, room));
+        same(NAME_SHOWS).next()?;
+        let others: Vec<String> = same(NAME_SHOWS_BESIDE).map(|o| whole(o)).collect();
+        Some(telling_part(&whole(e), &others))
     }
 
     /// Puts the pinned picks on lines of `across` icons, above everything else.
@@ -2539,6 +2553,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(told.iter().collect::<HashSet<_>>().len(), set.len(), "{told:?} for {set:?}");
+            assert!(told.iter().all(|t| t.chars().count() <= TELLING + 6), "{told:?} for {set:?}");
         }
     }
 }
