@@ -1,4 +1,4 @@
-# CI EXPERIMENT (not for merging): the headless tests under several build and run variants, side by side, to
+# CI EXPERIMENT (not for merging): the headless tests split into shards, each its own job, plus clippy, to
 # measure them on the real runners. The real workflow is on main.
 name: tests
 on:
@@ -14,16 +14,32 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: 1.100.0       # rust-version in Cargo.toml
   CARGO_TERM_COLOR: never
-  CLIPBOARD: ft-clip-win
-  LAUNCHER: ft-launcher-core ft-launcher-win
+  # No debug info in the test builds: nothing reads it, and it is most of the compile and link time on MSVC.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   group:
     strategy:
       fail-fast: false
       matrix:
-        group: [clipboard, launcher, rest]
-        variant: [base, nodebug, lines, rustlld, lldlink, par]
+        include:
+          # One shard per job. "only" runs the named programs, "except" everything else of the build, so a new test
+          # file lands in the "except" shard of its crate's group.
+          - group: clip-h
+            builds: -p ft-clip-win
+            only: ft-clip-win/h_vectors
+          - group: clip
+            builds: -p ft-clip-win
+            except: ft-clip-win/h_vectors
+          - group: launcher-core
+            builds: -p ft-launcher-core
+          - group: launcher-win
+            builds: -p ft-launcher-win;-p finaltools --bin finaltools --test version_resource
+          - group: shot
+            builds: -p ft-shot-core -p ft-screenshot
+          - group: rest
+            builds: --workspace --exclude finaltools --exclude ft-clip-win --exclude ft-launcher-core --exclude ft-launcher-win --exclude ft-shot-core --exclude ft-screenshot
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -32,82 +48,48 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
-      - name: Variant
-        env:
-          VARIANT: ${{ matrix.variant }}
-          GROUP: ${{ matrix.group }}
-        run: |
-          $lines = switch ($env:VARIANT) {
-            'base'    { @() }
-            'nodebug' { @('CARGO_PROFILE_DEV_DEBUG=0', 'CARGO_PROFILE_TEST_DEBUG=0') }
-            'lines'   { @('CARGO_PROFILE_DEV_DEBUG=line-tables-only', 'CARGO_PROFILE_TEST_DEBUG=line-tables-only') }
-            'rustlld' {
-              $bin = Join-Path (rustc --print sysroot) 'lib\rustlib\x86_64-pc-windows-msvc\bin'
-              Get-ChildItem $bin | ForEach-Object { Write-Host $_.FullName }
-              "$bin" >> $env:GITHUB_PATH
-              @('CARGO_PROFILE_DEV_DEBUG=0', 'CARGO_PROFILE_TEST_DEBUG=0', 'RUSTFLAGS=-Clinker=rust-lld')
-            }
-            'lldlink' {
-              Get-Command lld-link -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.Source }
-              @('CARGO_PROFILE_DEV_DEBUG=0', 'CARGO_PROFILE_TEST_DEBUG=0', 'RUSTFLAGS=-Clinker=lld-link')
-            }
-            'par'     { @('CARGO_PROFILE_DEV_DEBUG=0', 'CARGO_PROFILE_TEST_DEBUG=0') }
-            default   { throw "unknown variant: $env:VARIANT" }
-          }
-          $lines | ForEach-Object { Write-Host $_; $_ >> $env:GITHUB_ENV }
-          # The base variant reads main's cache; every other one has its own (its environment differs anyway).
-          $key = if ($env:VARIANT -eq 'base') { $env:GROUP } else { "$env:GROUP-$env:VARIANT" }
-          "CACHE_KEY=$key" >> $env:GITHUB_ENV
-          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors | Format-List
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ env.CACHE_KEY }}
+          key: ${{ matrix.group }}
           cache-on-failure: true
-      - name: Crates
-        if: ${{ matrix.variant != 'par' }}
+      - name: Tests
         env:
-          GROUP: ${{ matrix.group }}
+          BUILDS: ${{ matrix.builds }}
+          ONLY: ${{ matrix.only }}
+          EXCEPT: ${{ matrix.except }}
         run: |
-          $crates = switch ($env:GROUP) {
-            'clipboard' { -split $env:CLIPBOARD | ForEach-Object { '-p', $_ } }
-            'launcher'  { -split $env:LAUNCHER | ForEach-Object { '-p', $_ } }
-            'rest'      { '--workspace'; -split "finaltools $env:CLIPBOARD $env:LAUNCHER" | ForEach-Object { '--exclude', $_ } }
-            default     { throw "unknown group: $env:GROUP" }
-          }
-          Write-Host "crates: $crates"
-          cargo test --locked --no-fail-fast @crates -- --skip src13_packaged_calculator_has_name_and_icon
-      - name: Launcher binary and version resource
-        if: ${{ !cancelled() && matrix.group == 'launcher' && matrix.variant != 'par' }}
-        run: cargo test --locked --no-fail-fast -p finaltools --bin finaltools --test version_resource
-      - name: Crates, side by side
-        if: ${{ matrix.variant == 'par' }}
-        env:
-          GROUP: ${{ matrix.group }}
-        run: |
-          $clipboard = (-split $env:CLIPBOARD | ForEach-Object { "-p $_" }) -join ' '
-          $launcher = (-split $env:LAUNCHER | ForEach-Object { "-p $_" }) -join ' '
-          $rest = '--workspace ' + ((-split "finaltools $env:CLIPBOARD $env:LAUNCHER" | ForEach-Object { "--exclude $_" }) -join ' ')
-          $builds = switch ($env:GROUP) {
-            'clipboard' { @($clipboard) }
-            'launcher'  { @($launcher, '-p finaltools --bin finaltools --test version_resource') }
-            'rest'      { @($rest) }
-            default     { throw "unknown group: $env:GROUP" }
-          }
-          .github/ci/test-group.ps1 -Builds $builds -Parallel 4 `
-            -TestArgs '--skip', 'src13_packaged_calculator_has_name_and_icon' `
-            -SerialPackages ft-clip-win, ft-screenshot `
-            -Independent 'ft-clip-win/kill', 'ft-clip-win/store_files', 'ft-clip-win/picture_check_cost' `
-            -First 'ft-clip-win/kill', 'ft-launcher-core/named', 'ft-launcher-win/failures', 'ft-launcher-win/headless', 'ft-launcher-core/answers', 'ft-clip-core/differential', 'ft-prefs-core/guard_props'
+          $builds = $env:BUILDS -split ';'
+          $only = @($env:ONLY -split ',' | Where-Object { $_ })
+          $except = @($env:EXCEPT -split ',' | Where-Object { $_ })
+          .github/ci/test-group.ps1 -Builds $builds -Only $only -Except $except -TestArgs '--skip', 'src13_packaged_calculator_has_name_and_icon'
+
+  # Also compiles what no test job builds: the desktop tests, the installer tests and every feature.
+  lint:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component clippy --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: lint
+          cache-on-failure: true
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
   tests:
-    needs: group
+    needs: [group, lint]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Every group passed
+      - name: Every group and lint passed
         env:
-          RESULT: ${{ needs.group.result }}
+          GROUPS_RESULT: ${{ needs.group.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
         run: |
-          echo "groups: $RESULT"
-          [ "$RESULT" = success ]
+          echo "groups: $GROUPS_RESULT, lint: $LINT_RESULT"
+          [ "$GROUPS_RESULT" = success ] && [ "$LINT_RESULT" = success ]
