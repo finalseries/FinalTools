@@ -510,6 +510,23 @@ fn req_261_thumbnails_keep_the_aspect_and_are_rebuilt_when_missing() {
 // ---- compaction, cause ------------------------------------------------------------------------------------------
 
 #[test]
+fn a_refused_compaction_rename_leaves_only_the_recoverable_log() {
+    let dir = TempDir::new("compact-refused");
+    let watch = Watch::default();
+    let Opened { mut store, mut history, .. } = FileStore::open_with(dir.path(), ClipSettings::default(), watch.options(true));
+    id_of(copy(&mut history, &mut store, &text("kept"), T0));
+    let id = id_of(copy(&mut history, &mut store, &text(&"x".repeat(2048)), T0.plus(1)));
+    watch.clear();
+    watch.fail(step::LOG_RENAME, 0, Fault::Fail);
+    history.delete(id, T0.plus(2), &mut store).unwrap();
+    assert!(watch.trace().contains(&step::LOG_WRITE));
+    assert!(!dir.path().join("history.log.tmp").exists());
+    drop(store);
+    let Opened { store, mut history, .. } = open(dir.path());
+    assert_eq!(zones(&mut history, &store).1, vec!["kept"]);
+}
+
+#[test]
 fn compaction_goes_through_a_temporary_file_and_keeps_the_history() {
     let dir = TempDir::new("compact");
     let watch = Watch::default();

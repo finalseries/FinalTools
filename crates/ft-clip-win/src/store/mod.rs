@@ -324,7 +324,10 @@ impl FileStore {
             // The old log stays in use unless the rename went through.
             match self.disk.open_log() {
                 Ok(now) if LogHead::decode(&now) == Ok(loaded.head) => {}
-                Ok(now) if LogHead::decode(&now) == Ok(old) => return Err(e),
+                Ok(now) if LogHead::decode(&now) == Ok(old) => {
+                    self.disk.remove_temp_log();
+                    return Err(e);
+                }
                 _ => {
                     self.disk.close_log();
                     self.head = None;
