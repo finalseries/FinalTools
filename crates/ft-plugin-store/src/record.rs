@@ -36,6 +36,9 @@ pub struct Settings {
     /// Whether a plug-in that runs all the time does (在后台运行); `None` means that it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
+    /// Whether a plug-in that shows something in the input row does (在输入栏显示); `None` means that it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gauges: Option<bool>,
 }
 
 fn yes() -> bool {
@@ -93,6 +96,16 @@ impl Record {
     /// Whether `id`, installed with the mark `install`, runs all the time if it is made to: unless the person said not.
     pub fn in_background(&self, id: &str, install: Option<&str>) -> bool {
         self.plugins.get(id).is_none_or(|s| s.background != Some(false) || s.install.as_deref() != install)
+    }
+
+    /// The person switched 在输入栏显示 of `id`, as installed with the mark `install`.
+    pub fn set_gauges(&mut self, id: &str, on: bool, install: Option<&str>) {
+        self.of_installation(id, install).gauges = (!on).then_some(false);
+    }
+
+    /// Whether `id`, installed with the mark `install`, shows in the input row if it is made to: unless the person said not.
+    pub fn in_input_row(&self, id: &str, install: Option<&str>) -> bool {
+        self.plugins.get(id).is_none_or(|s| s.gauges != Some(false) || s.install.as_deref() != install)
     }
 
     /// The person allowed the folder of `id` that `allowance` names to run.
@@ -199,6 +212,12 @@ mod tests {
         assert!(r.in_background("e", Some("1")) && !encode(&r).contains("background"));
         r.set_background("hand-made", false, None);
         assert!(!r.in_background("hand-made", None));
+        // 在输入栏显示 is a switch of its own.
+        r.set_gauges("e", false, Some("1"));
+        assert!(!r.in_input_row("e", Some("1")) && r.in_input_row("e", Some("2")) && r.in_background("e", Some("1")));
+        assert_eq!(decode(&encode(&r)), Ok(r.clone()));
+        r.set_gauges("e", true, Some("1"));
+        assert!(r.in_input_row("e", Some("1")) && !encode(&r).contains("gauges"));
     }
 
     #[test]

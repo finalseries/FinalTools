@@ -79,6 +79,8 @@ impl InputHost for Host {
         match with(|a| input_scene(a, height_px, dpi)) {
             Some(mut scene) => {
                 scene.shown.showing = timed;
+                // Here for every scene, a plug-in's panel too: the person's own switch, 动画效果 in Windows' settings.
+                scene.still = !crate::centre::animates();
                 LAST_SCENE.with(|l| *l.borrow_mut() = scene.clone());
                 scene
             }
@@ -319,6 +321,8 @@ pub(super) fn show() {
             )
         });
     }
+    // After the first frame: what the plug-ins show there comes a moment later if it was old.
+    with(|a| a.plugins.shown());
 }
 
 /// Whether a GPUI window has the keyboard focus on this thread: then GPUI's loop must take the messages.
@@ -863,6 +867,12 @@ fn on_event(event: InputEvent, at: u32) {
         }
         InputEvent::Scrolled(lines) => scrolled(lines),
         InputEvent::LogoClicked => logo_clicked(),
+        // 08-plugins: what a plug-in shows in the row leads to its panel.
+        InputEvent::GaugeClicked(id) => {
+            if !open {
+                open_plugin(&id);
+            }
+        }
         // 08-plugins: the × beside the plug-in's name. A click told after the panel went closes nothing else.
         InputEvent::ChipClosed => {
             if panel_open {

@@ -695,6 +695,12 @@ pub fn set_background(fs: &dyn Fs, plugins: &Path, record: &mut Record, id: &str
     Ok(())
 }
 
+/// Whether plug-in `id` shows in the input row, set in `record` for the installation on disk, as [`set_keywords`] does.
+pub fn set_gauges(fs: &dyn Fs, plugins: &Path, record: &mut Record, id: &str, on: bool) -> Result<(), KeywordsFailure> {
+    record.set_gauges(id, on, installed_mark(fs, plugins, id)?.as_deref());
+    Ok(())
+}
+
 /// The mark of plug-in `id` as it stands; none for a folder that has none.
 fn installed_mark(fs: &dyn Fs, plugins: &Path, id: &str) -> Result<Option<String>, KeywordsFailure> {
     if !is_id(id) {

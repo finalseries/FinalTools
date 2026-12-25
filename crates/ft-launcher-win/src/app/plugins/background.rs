@@ -42,6 +42,8 @@ struct Resident {
     chosen: bool,
     /// In a row, the ones it was started again after.
     crashes: usize,
+    /// What it shows in the input row while it runs.
+    gauges: Vec<Gauge>,
     state: State,
 }
 
@@ -72,6 +74,18 @@ impl Background {
         self.list.iter().any(|r| r.plugin.id == id && r.rests() == Some(false))
     }
 
+    /// Takes what the plug-ins sent for the input row since the last time; whether there was any.
+    pub(super) fn take_gauges(&mut self) -> bool {
+        let mut any = false;
+        for r in &mut self.list {
+            let State::Runs { status, .. } = &r.state else { continue };
+            if let Some(gauges) = status.gauges.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                (r.gauges, any) = (gauges, true);
+            }
+        }
+        any
+    }
+
     /// Whether process `run` goes on when its panel closes.
     pub(super) fn stays(&self, run: u64) -> bool {
         self.list.iter().any(|r| r.run == run && matches!(&r.state, State::Runs { status, .. } if status.stays()))
@@ -92,7 +106,40 @@ impl Background {
     }
 }
 
+/// The first [`MAX_GAUGES`] of what `each` shows, with whose they are; those that have no room for any are left out.
+fn fitting<'a, T, G: 'a>(each: impl Iterator<Item = (T, &'a [G])>) -> impl Iterator<Item = (T, &'a [G])> {
+    let mut room = MAX_GAUGES;
+    each.filter_map(move |(whose, gauges)| {
+        let shown = &gauges[..gauges.len().min(room)];
+        room -= shown.len();
+        (!shown.is_empty()).then_some((whose, shown))
+    })
+}
+
 impl Plugins {
+    /// The running plug-ins that show something in the input row and what each does there, in the order of the list: made to,
+    /// not switched off, and only as much as there is room for.
+    fn in_input_row(&self) -> impl Iterator<Item = (&Calls, &[Gauge])> {
+        let listed = self.runtime.plugins().iter().filter(|p| p.gauges && !self.is_withheld(&p.id));
+        fitting(listed.filter_map(|p| {
+            let r = self.background.list.iter().find(|r| r.plugin.id == p.id)?;
+            let State::Runs { calls, .. } = &r.state else { return None };
+            Some((calls, r.gauges.as_slice()))
+        }))
+    }
+
+    /// What stands at the end of the input row while its box is empty.
+    pub fn gauges(&self) -> Vec<Gauge> {
+        self.in_input_row().flat_map(|(_, gauges)| gauges).cloned().collect()
+    }
+
+    /// The input window came up: the plug-ins whose gauges are in it may see whether they are still right.
+    pub fn shown(&self) {
+        for (calls, _) in self.in_input_row() {
+            let _ = calls.send(Call::Shown);
+        }
+    }
+
     /// Opens plug-in `index` for generation `gen` in the process it has, or in one started now.
     pub(super) fn open_background(&mut self, index: usize, gen: u64, books: &Arc<Books>) -> Option<(u64, Calls, Stop)> {
         let id = self.runtime.plugins().get(index)?.id.clone();
@@ -115,7 +162,7 @@ impl Plugins {
         let (calls, stop) = self.start_loop(index, gen, books, status.clone())?;
         log(&format!("plugin {}: started{}", plugin.id, if plugin.background { " in the background" } else { "" }));
         let state = State::Runs { calls: calls.clone(), stop: stop.clone(), status, since: Instant::now() };
-        self.background.list.push(Resident { kept: plugin.background, plugin, run, chosen: gen != 0, crashes, state });
+        self.background.list.push(Resident { kept: plugin.background, plugin, run, chosen: gen != 0, crashes, gauges: Vec::new(), state });
         Some((run, calls, stop))
     }
 
@@ -290,7 +337,7 @@ impl Plugins {
                 if let Some(plugin) = self.open_plugin().filter(|p| p.background).cloned() {
                     self.background.runs += 1;
                     self.background.list.retain(|r| r.plugin.id != id);
-                    self.background.list.push(Resident { plugin, run: self.background.runs, kept: true, chosen: false, crashes: 0, state: State::Down });
+                    self.background.list.push(Resident { plugin, run: self.background.runs, kept: true, chosen: false, crashes: 0, gauges: Vec::new(), state: State::Down });
                 }
                 self.close();
             }
@@ -506,6 +553,67 @@ mod tests {
         assert_eq!(p.running().len(), 1, "one that ran is back");
         drop(p);
         gone(&data);
+    }
+
+    #[test]
+    fn a_plugin_whose_gauges_have_no_room_is_not_told_of_a_showing() {
+        let of = |each: &[(char, &[u8])]| fitting(each.iter().copied()).map(|(whose, g)| (whose, g.len())).collect::<Vec<_>>();
+        assert_eq!(of(&[('a', &[1, 2]), ('b', &[]), ('c', &[3])]), [('a', 2), ('c', 1)]);
+        assert_eq!(of(&[('a', &[0; 3]), ('b', &[0; 4]), ('c', &[0])]), [('a', 3), ('b', 2)]);
+        assert_eq!(of(&[('a', &[0; MAX_GAUGES]), ('b', &[0])]), [('a', MAX_GAUGES)]);
+    }
+
+    /// What a plug-in shows in the input row stays when its panel closes, is made anew when the window comes up, and goes with
+    /// its process, or when the person switches it off. One not made to shows nothing.
+    #[test]
+    fn a_gauge_stands_while_its_plugin_runs_and_is_told_of_each_showing() {
+        // Gauges come with a wake and no result.
+        let wait = |p: &mut Plugins, text: &str| {
+            let t = Instant::now();
+            while p.gauges().first().is_none_or(|g| g.text != text) {
+                assert!(t.elapsed() < Duration::from_secs(20), "no {text}");
+                std::thread::sleep(Duration::from_millis(5));
+                p.poll();
+            }
+        };
+        for kind in [r#","background":true,"gauges":true"#, KEPT] {
+            let made_to = kind != KEPT;
+            let data = echo("background-gauges", kind);
+            let mut p = begun(&data, Limits::default());
+            open(&mut p, "echo");
+            p.input("!gauges 40");
+            p.settle();
+            let says = |p: &Plugins| p.gauges().iter().map(|g| (g.plugin.clone(), g.icon.is_some(), g.rings.len(), g.text.clone())).collect::<Vec<_>>();
+            if !made_to {
+                assert_eq!(says(&p), []);
+                p.end_all();
+                gone(&data);
+                continue;
+            }
+            wait(&mut p, "40%");
+            assert_eq!(says(&p), [("echo".to_string(), true, 1, "40%".to_string())]);
+            p.close();
+            p.shown();
+            wait(&mut p, "39%");
+            // Switched off, it is gone while the plug-in goes on, and back when switched on.
+            let mut off = Installed::scan(&data, Limits::default());
+            off.plugins[0].gauges = false;
+            let run = p.background.list[0].run;
+            p.replace(Box::new(off), HashMap::new());
+            assert_eq!(says(&p), []);
+            p.replace(Box::new(Installed::scan(&data, Limits::default())), HashMap::new());
+            assert_eq!((says(&p).len(), p.background.list[0].run), (1, run), "the same process");
+            p.end_plugin("echo");
+            assert_eq!(says(&p), []);
+            p.end_all();
+            // One that was started with the program shows it before it was ever opened.
+            std::fs::write(folder_in(&data).join("on-start.txt"), "gauges 7").unwrap();
+            let mut p = begun(&data, Limits::default());
+            wait(&mut p, "7%");
+            assert!(!p.is_open());
+            p.end_all();
+            gone(&data);
+        }
     }
 
     /// 在后台运行 switched off with its panel open: it ends as that closes, and runs as any plug-in from then on. Switched on

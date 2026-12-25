@@ -86,6 +86,7 @@ pub mod ids {
     pub const VIEW: Id = 1633;
     pub const FIND_IN_STORE: Id = 1634;
     pub const UPDATE_ALL: Id = 1635;
+    pub const IN_ROW: Id = 1636;
 }
 
 /// The index as the app holds it.
@@ -121,6 +122,8 @@ pub struct InstalledNow {
     pub background: bool,
     /// And does, as far as the person is concerned.
     pub stays: bool,
+    /// Whether it shows in the input row; `None` for one that is not made to.
+    pub in_row: Option<bool>,
     pub running: bool,
     /// The bytes of memory of its own while it runs, when Windows says.
     pub memory: Option<u64>,
@@ -229,6 +232,7 @@ pub enum PluginsAct {
     Enable(String, bool),
     /// Whether the plug-in, made to run all the time, does.
     Background(String, bool),
+    InRow(String, bool),
     /// End the plug-in's process.
     End(String),
     /// Start the plug-in from now on, though the store did not install it: the folder the page showed, by its `place`.
@@ -806,6 +810,11 @@ fn installed_event(event: &Event) -> bool {
                 act(PluginsAct::Background(id, !on));
             }
         }
+        Event::Click(ids::IN_ROW) => {
+            if let Some((id, on)) = with_live(|l| loaded(l).and_then(|p| Some((p.id.clone(), p.in_row?)))).flatten() {
+                act(PluginsAct::InRow(id, !on));
+            }
+        }
         Event::Click(ids::END) => {
             if let Some(id) = with_live(|l| loaded(l).filter(|p| p.running).map(|p| p.id.clone())).flatten() {
                 act(PluginsAct::End(id));
@@ -1255,6 +1264,10 @@ fn installed_items(l: &Live, p: &InstalledNow, items: &mut Vec<Item>, foot: &mut
     if p.background {
         items.push(kit::switch(ids::STAYS, text::STAYS, p.stays));
     }
+    if let Some(on) = p.in_row {
+        // With 在后台运行 off there is nothing to show.
+        items.push(kit::switch_if(ids::IN_ROW, text::IN_INPUT_ROW, on, p.background && p.stays));
+    }
     if p.running {
         items.push(kit::text(&text::running(p.memory)));
         items.push(kit::buttons([kit::button(ids::END, text::END)]));
@@ -1404,6 +1417,7 @@ pub(crate) mod tests {
             panel: true,
             background: false,
             stays: true,
+            in_row: None,
             running: false,
             memory: None,
             hand_made: false,
@@ -1471,6 +1485,11 @@ pub(crate) mod tests {
             PluginsAct::Background(id, on) => {
                 if let Some(p) = n.installed.iter_mut().find(|p| p.id == id) {
                     p.stays = on;
+                }
+            }
+            PluginsAct::InRow(id, on) => {
+                if let Some(p) = n.installed.iter_mut().find(|p| p.id == id) {
+                    p.in_row = Some(on);
                 }
             }
             PluginsAct::End(id) => {
@@ -2300,6 +2319,21 @@ pub(crate) mod tests {
             click(ids::STAYS);
             click(ids::END);
             assert_eq!((asked(), switch(ids::STAYS)), (vec![], None));
+        });
+    }
+
+    #[test]
+    fn one_made_to_show_in_the_input_row_has_a_switch_for_it() {
+        let mut n = now();
+        n.installed = vec![InstalledNow { background: true, in_row: Some(true), ..installed_now("echo", "0.1.0") }, installed_now("unit", "0.1.0")];
+        with_fake(n, || {
+            enter(PageId::PluginsInstalled);
+            assert_eq!(switch(ids::IN_ROW), Some(true));
+            click(ids::IN_ROW);
+            assert_eq!((asked(), switch(ids::IN_ROW)), (vec![PluginsAct::InRow("echo".into(), false)], Some(false)));
+            did(Event::Select(ids::INSTALLED_LIST, 1));
+            click(ids::IN_ROW);
+            assert_eq!((asked(), switch(ids::IN_ROW)), (vec![], None));
         });
     }
 

@@ -7,6 +7,8 @@
 pub mod album;
 mod bar;
 pub mod centre;
+pub mod gauge;
+mod glow;
 mod glass;
 pub mod history_window;
 pub mod input_window;

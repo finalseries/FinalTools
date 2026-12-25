@@ -12,6 +12,7 @@
 {"id":"a","kind":"select","label":"x","options":[{"id":"o","label":"y"}],"chosen":"o","placeholder":"z","enabled":false}
 {"id":"a","kind":"toggle","label":"x","on":true,"check":true,"enabled":false}
 {"id":"a","kind":"gallery","tiles":[{"id":"t","picture":{"source":"sent","picture":1},"label":"x","state":"ready"},{"id":"u","label":"","state":"busy"},{"id":"v","label":"","state":"failed"}],"columns":4,"chosen":"t"}
+{"id":"a","kind":"dials","dials":[{"id":"d","icon":{"source":"sent","picture":1},"rings":[{"value":7,"level":"warning"}],"title":"x","subtitle":"y","value":"7","unit":"%","level":"error","label":"z","note":"w","lines":[{"left":"l","right":"r","level":"error"}],"buttons":[{"id":"b","label":"v","enabled":false,"strong":true,"glow":{"step":3,"left":9,"of":72,"look":"count"}}],"foot":"u","pale":true}]}
 {"id":"a","kind":"list","rows":[{"id":"r","icon":{"source":"file","file":1},"title":"x","subtitle":"y","right":"z","buttons":[{"id":"b","label":"w"}]}]}
 {"id":"a","kind":"progress","value":0.5}
 {"id":"a","kind":"slider","value":1,"min":0,"max":2,"step":1,"shown":true,"unit":"%","enabled":false}
