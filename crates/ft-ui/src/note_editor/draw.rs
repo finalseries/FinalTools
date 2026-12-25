@@ -60,8 +60,8 @@ struct Rows {
 
 /// What a frame paints, in this order.
 #[derive(Default)]
-struct Frame {
-    quads: Vec<PaintQuad>,
+pub(super) struct Frame {
+    pub(super) quads: Vec<PaintQuad>,
     lines: Vec<(Point<Pixels>, Pixels, ShapedLine)>,
     placeholder: Vec<(Point<Pixels>, Pixels, WrappedLine)>,
     caret: Option<PaintQuad>,
@@ -132,7 +132,7 @@ impl NoteEditor {
         self.paint_list(&spec, bounds, window, &Theme::of(cx))
     }
 
-    fn paint_list(
+    pub(super) fn paint_list(
         &self,
         spec: &Spec,
         bounds: Bounds<Pixels>,
@@ -166,12 +166,19 @@ impl NoteEditor {
                 continue;
             }
             let (top, height) = (y(top), px(height as f32));
+            let (from, to) = selection.ends();
+            let ends_selected = from.line <= at.line && at.line < to.line;
             let (range, text, wrapped) = match line.what(at.row) {
                 Row::Picture(shown) => {
                     let picked =
                         !selection.is_empty() && selected(selection, at.line, &(0..1)) == (0..1);
                     let space = Bounds::new(point(bounds.left(), top), shown);
                     picture(&mut frame, space, picked, t);
+                    if ends_selected {
+                        let corner = point(space.right(), top);
+                        let line_break = Bounds::new(corner, size(px(BREAK), height));
+                        frame.quads.push(fill(line_break, t.field().selection));
+                    }
                     continue;
                 }
                 Row::Words {
@@ -197,8 +204,7 @@ impl NoteEditor {
                 continue;
             };
             let left = bounds.left() + line.indent();
-            let (from, to) = selection.ends();
-            let breaks = !wrapped && from.line <= at.line && at.line < to.line;
+            let breaks = !wrapped && ends_selected;
             if !picked.is_empty() || breaks {
                 let end = shaped.x_for_index(picked.end) + px(if breaks { BREAK } else { 0.0 });
                 let corners = (

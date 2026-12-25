@@ -809,14 +809,33 @@ impl NoteEditor {
         own.unwrap_or_default()
     }
 
-    /// Selects a part of the caret's line that an input method or another service names.
-    fn select_named(&mut self, range: Option<Range<usize>>, cx: &mut Context<Self>) {
-        let Some(range) = range.filter(|_| !self.composing()) else {
-            return;
+    /// A part of the caret's line, as it is drawn, that is to become `text`: selects what of the note it takes, and gives what
+    /// comes in the place of that and of the composition, with where `text` is in it. What is composed beside the part stays.
+    fn name(
+        &mut self,
+        range: &Range<usize>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> (String, usize) {
+        let (line, drawn, _, marked) = self.document();
+        let end = words::from_utf16(&drawn, range.end);
+        let start = words::from_utf16(&drawn, range.start).min(end);
+        let Some(marked) = marked else {
+            let selection = Selection::new(Pos::new(line, start), Pos::new(line, end));
+            self.select(selection, cx);
+            return (text.to_owned(), 0);
         };
-        let (line, text, ..) = self.document();
-        let place = |at| Pos::new(line, words::from_utf16(&text, at));
-        self.select(Selection::new(place(range.start), place(range.end)), cx);
+        let whole = start.min(marked.start)..end.max(marked.end);
+        let (from, to) = self.selection().ends();
+        // On both sides of the composition the line is the note's own, up to the selection and from it on.
+        let from = Pos::new(from.line, from.at - (marked.start - whole.start));
+        let to = Pos::new(to.line, to.at + (whole.end - marked.end));
+        self.select(Selection::new(from, to), cx);
+        let before = &drawn[whole.start..start];
+        (
+            [before, text, &drawn[end..whole.end]].concat(),
+            before.len(),
+        )
     }
 
     /// Puts in what was typed or committed. A composition is an undo step of its own.
@@ -927,13 +946,18 @@ impl EntityInputHandler for NoteEditor {
         &mut self,
         range: Option<Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Nothing in the place of a named part deletes it. Without one it is an input method that gives up.
-        let deletes = range.is_some() && text.is_empty() && !self.composing();
-        self.select_named(range, cx);
-        if deletes {
+        let Some(range) = range else {
+            self.type_in(text, cx);
+            return;
+        };
+        let own = self.marked_text_range(window, cx);
+        let (text, _) = self.name(&range, text, cx);
+        if text.is_empty() && own != Some(range) {
+            // Without a part, or for all it composes, it is an input method that gives up. Here it is a deletion.
+            self.composition = None;
             self.change(
                 |editor| {
                     editor.delete_selection();
@@ -943,7 +967,7 @@ impl EntityInputHandler for NoteEditor {
             );
             return;
         }
-        self.type_in(text, cx);
+        self.type_in(&text, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -954,14 +978,17 @@ impl EntityInputHandler for NoteEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_named(range, cx);
         let selected = selected.map_or(text.len()..text.len(), |s| {
             let end = words::from_utf16(text, s.end);
             words::from_utf16(text, s.start).min(end)..end
         });
+        let (text, before) = match range {
+            Some(range) => self.name(&range, text, cx),
+            None => (text.to_owned(), 0),
+        };
         self.composition = (!text.is_empty()).then(|| Composition {
-            text: text.to_owned(),
-            selected,
+            text,
+            selected: before + selected.start..before + selected.end,
         });
         self.drag = None;
         self.follow();

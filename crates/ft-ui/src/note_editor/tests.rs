@@ -541,6 +541,83 @@ fn an_input_method_is_told_of_its_own_text(cx: &mut TestAppContext) {
     assert_eq!(t.text(), "a好bc");
 }
 
+/// A part that is named while something is composed is one of the line as it is drawn. The rest of it stays.
+#[gpui::test]
+fn a_part_named_while_composing(cx: &mut TestAppContext) {
+    // Drawn as "axyb", or over a selection of the two lines in the same way.
+    for (text, from, to) in [("ab", (0, 1), (0, 1)), ("a12\n34b", (0, 1), (1, 2))] {
+        for (range, new, after) in [
+            (2..3, "z", "axzb"),
+            (1..3, "z", "azb"),
+            (1..1, "z", "azxyb"),
+            (0..2, "z", "zyb"),
+            (2..4, "z", "axz"),
+            (0..4, "", ""),
+            (2..3, "", "axb"),
+            (0..1, "", "xyb"),
+            (0..4, "好", "好"),
+        ] {
+            let mut t = Test::new(cx, text, 40, 10.0);
+            let name = format!("{range:?} of {text} to {new}");
+            t.select(from, to);
+            t.compose("xy");
+            t.input(|e, window, cx| e.replace_text_in_range(Some(range.clone()), new, window, cx));
+            assert_eq!(
+                (t.text(), t.input(|e, _, _| e.composing())),
+                (after.into(), false),
+                "{name}"
+            );
+            t.keys("ctrl-z");
+            assert_eq!(t.text(), text, "{name}: one step");
+
+            t.select(from, to);
+            t.compose("xy");
+            t.input(|e, window, cx| {
+                e.replace_and_mark_text_in_range(Some(range), new, None, window, cx);
+            });
+            assert_eq!(t.text(), text, "{name}: not in the note yet");
+            if !after.is_empty() {
+                assert_eq!(t.rows(), [after], "{name}");
+            }
+        }
+    }
+    // All that is composed becomes nothing: it was given up, and what is selected stays.
+    let mut t = Test::new(cx, "abc", 40, 10.0);
+    t.select((0, 1), (0, 2));
+    t.compose("xy");
+    t.input(|e, window, cx| e.replace_text_in_range(Some(1..3), "", window, cx));
+    assert_eq!((t.text(), t.selected()), ("abc".into(), [(0, 1), (0, 2)]));
+}
+
+/// A selected line break shows, also beside a picture.
+#[gpui::test]
+fn what_is_selected_is_seen(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, "one\n!40x20\n\ntwo", 40, 20.0);
+    for (from, to, quads) in [
+        ((0, 0), (0, 0), 0),
+        ((0, 0), (0, 2), 1),
+        ((0, 3), (1, 0), 1),
+        ((1, 1), (2, 0), 1),
+        ((2, 0), (3, 0), 1),
+        ((1, 1), (3, 1), 3),
+    ] {
+        t.select(from, to);
+        let color = t.cx.update(|_, cx| Theme::of(cx).field().selection);
+        let drawn = t.input(|e, window, cx| {
+            let bounds = e.bounds.unwrap();
+            let spec = e.layout.spec().unwrap().clone();
+            let frame = e.paint_list(&spec, bounds, window, &Theme::of(cx));
+            let ground = gpui::Background::from(color);
+            frame
+                .quads
+                .iter()
+                .filter(|q| q.background == ground)
+                .count()
+        });
+        assert_eq!(drawn, quads, "{from:?} to {to:?}");
+    }
+}
+
 /// The note that takes its place in the window may be one in 最近删除, or none.
 #[gpui::test]
 fn a_composition_ends_where_nothing_can_be_typed(cx: &mut TestAppContext) {

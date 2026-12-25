@@ -43,6 +43,9 @@ fn kind(character: &str) -> Kind {
     match character.chars().next() {
         None => Kind::Blank,
         Some(c) if c.is_whitespace() => Kind::Blank,
+        // Among the kana, but they stand between words.
+        Some('\u{30A0}' | '\u{30FB}') => Kind::Marks,
+        Some('\u{FF66}'..='\u{FF9F}') => Kind::Han,
         Some('\u{2E80}'..='\u{2FDF}' | '\u{3005}'..='\u{3007}' | '\u{3040}'..='\u{30FF}') => {
             Kind::Han
         }
@@ -190,6 +193,18 @@ mod tests {
         assert_eq!(&text[word_at(text, 3)], "明天用");
         assert_eq!(&text[word_at(text, text.len())], "x_1");
         assert_eq!(word_at("", 0), 0..0);
+        for text in [
+            "東京・大阪",
+            "トーキョー・オーサカ",
+            "ﾄｰｷｮｰ･ｵｰｻｶ",
+            "東京゠大阪",
+        ] {
+            let mark = text.find(['・', '･', '゠']).unwrap();
+            let last = after(text, mark);
+            assert_eq!(word_before(text, text.len()), last, "{text}");
+            assert_eq!(word_at(text, last), last..text.len());
+            assert_eq!(word_at(text, 0), 0..mark);
+        }
     }
 
     #[test]
