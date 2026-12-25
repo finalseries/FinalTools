@@ -186,8 +186,13 @@ after keystrokes.
   (the press and the release on the same row, as for every line).
 - **The rows' selection follows the box.** A text the program puts in the box (Esc clearing it, a showing with a
   kept text) tells no change from the box, so the app updates the rows' selection itself (`set_text`, the show); a
-  selection is also only counted while its row shows. Shift+F10 or the menu key on a selected plug-in row opens no
-  item menu (the session's pick under it is not the one shown).
+  selection is also only counted while its row shows. Shift+F10 or the menu key on a selected plug-in row opens
+  that row's menu, not that of the session's pick under it, which is not the one shown.
+- **A plug-in can be pinned.** Its row's menu (right-click, Shift+F10, the menu key) has 固定 or 取消固定, and Ctrl+P does
+  the same. The pin is kept with the others (`Session::replace_plugins` tells the session which plug-ins there are) under
+  the key `plugin|<id>`, is drawn with the plug-in's icon among them, and opens the plug-in as its row does with nothing
+  typed. While the plug-in is switched off, withheld by the store or not installed the pin does not show, and keeps its
+  place. A pinned plug-in's row has the mark of a pin at its end.
 - **Opening.** What followed the keyword on the line goes into the box and to the plug-in as its first `input`
   (`关键字 文字`), and then as `entered`: the Enter or the click that opened the panel was made with that text there. The chip shows the plug-in's name; every change of the box is sent as `input`, whole. The session
   is left as it was (it still holds the typed line, hidden under the panel).
@@ -494,7 +499,7 @@ all of them at once); a piece past it is refused as one past its own limit is.
   rows' cap, a text put in by the program forgetting the selection, a stale event or drop dropped against the new
   tree, a drop's folders out before the one file, reads bounded while on their way, two hundred dropped pictures
   decoded off the thread a few at a time within the limit and let go with the tree, a confirm step over an open
-  panel keeping it (`app.rs`, with the real session), a deactivation hiding the window only while no panel is open, Alt+F4 closing a panel and Shift+F10 on a plug-in row (`gui.rs`); and in
+  panel keeping it (`app.rs`, with the real session), a deactivation hiding the window only while no panel is open, Alt+F4 closing a panel (`gui.rs`), a plug-in pinned by its row; and in
   `ft-launcher-core`, reserved lines keeping the session's selection inside the lines left. Fix round 2: two clicks
   queued with no settle between them, only the first reaching the plug-in, and every stale event and drop behind it
   dropped by the plug-in's thread; a drop filtered on the I/O thread before the one file is taken (a gone or

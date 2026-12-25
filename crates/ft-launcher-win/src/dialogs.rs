@@ -1,7 +1,7 @@
 //! What the launcher window opens over itself: popup menus, the alias prompt and the system file dialogs. Each
 //! runs a modal loop; the caller holds no borrow of the app state across these calls.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -27,12 +27,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
+use crate::menu_frame::{fill_round, mix, Frame};
 use crate::theme::{Palette, Rgb};
 use crate::util::{log, take_co_string};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetDC, MonitorFromPoint, RedrawWindow, ReleaseDC, SelectObject,
+    CreateFontIndirectW, CreateSolidBrush, DeleteObject, CLEARTYPE_QUALITY, DrawTextW, FillRect, GetDC, MonitorFromPoint, RedrawWindow, ReleaseDC, SelectObject,
     SetBkColor, SetBkMode, SetTextColor, BACKGROUND_MODE, CLR_INVALID, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, LOGFONTW,
     MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, TRANSPARENT, DT_WORDBREAK,
 };
@@ -104,14 +105,14 @@ pub fn counts_as_ours(hwnd: HWND) -> bool {
     ours(hwnd) && !crate::centre::is_other(hwnd)
 }
 
-/// Shows a popup menu at a screen point and returns the index of the chosen label.
-pub fn track_menu(owner: HWND, labels: &[String], at: POINT) -> Option<usize> {
+/// Shows a popup menu at a screen point and returns the index of the chosen entry, separators counted.
+pub fn track_menu(owner: HWND, entries: &[MenuEntry], at: POINT) -> Option<usize> {
     let _modal = Modal::enter();
     // SAFETY: a menu created, shown and destroyed here; the owner is our window.
     unsafe {
         // The item data is declared before the guard, so it is dropped after it: it outlives the menu that points
         // into it on every way out.
-        let mut items: Vec<MenuItemData> = labels.iter().map(|l| MenuItemData::item(l, false)).collect();
+        let mut items: Vec<MenuItemData> = entries.iter().map(MenuItemData::of).collect();
         // R14: the guard owns the menu from its creation, so every early return destroys it.
         let mut guard = MenuGuard::new(CreatePopupMenu().ok()?);
         guard.fill(&mut items, menu_look(at)?);
@@ -120,15 +121,33 @@ pub fn track_menu(owner: HWND, labels: &[String], at: POINT) -> Option<usize> {
         let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN;
         let cmd = TrackPopupMenuEx(menu, flags.0, at.x, at.y, owner, None).0;
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
-        usize::try_from(cmd).ok().filter(|&c| c >= 1 && c <= labels.len()).map(|c| c - 1)
+        usize::try_from(cmd).ok().filter(|&c| c >= 1 && c <= entries.len()).map(|c| c - 1)
     }
 }
 
-/// An entry of the tray menu (04-preferences' REQ-411).
+/// An entry of a menu of ours. `glyph` is of Segoe MDL2 Assets, before the label; the labels of a menu line up when any entry
+/// has one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuEntry {
-    Item { label: String, default: bool },
+    Item { label: String, glyph: Option<char>, default: bool },
     Separator,
+}
+
+impl MenuEntry {
+    pub fn plain(label: impl Into<String>) -> MenuEntry {
+        MenuEntry::Item { label: label.into(), glyph: None, default: false }
+    }
+
+    pub fn with_glyph(label: impl Into<String>, glyph: char) -> MenuEntry {
+        MenuEntry::Item { label: label.into(), glyph: Some(glyph), default: false }
+    }
+
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            MenuEntry::Item { label, .. } => Some(label),
+            MenuEntry::Separator => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,13 +172,7 @@ pub fn track_menu_entries(owner: HWND, entries: &[MenuEntry], at: POINT) -> Menu
         }
         // The item data is declared before the guard, so it is dropped after it: it outlives the menu that points
         // into it on every way out.
-        let mut items: Vec<MenuItemData> = entries
-            .iter()
-            .map(|e| match e {
-                MenuEntry::Item { label, default } => MenuItemData::item(label, *default),
-                MenuEntry::Separator => MenuItemData::separator(),
-            })
-            .collect();
+        let mut items: Vec<MenuItemData> = entries.iter().map(MenuItemData::of).collect();
         let Ok(menu) = CreatePopupMenu() else { return MenuResult::Dismissed };
         let mut guard = MenuGuard::new(menu);
         let Some(look) = menu_look(at) else { return MenuResult::Dismissed };
@@ -555,6 +568,9 @@ thread_local! {
     /// The palette menus and prompts open in, and the colour of disabled menu items (R3: `secondary` in the two
     /// shades, `COLOR_GRAYTEXT` under high contrast): set by the app before the message loop and on every change.
     static LOOK: Cell<Option<(Palette, Rgb)>> = const { Cell::new(None) };
+    /// Whether that palette is the system's high contrast one: its two selection colours mark the item chosen in a menu then,
+    /// and nothing is mixed.
+    static HIGH_CONTRAST: Cell<bool> = const { Cell::new(false) };
     /// The prompts' background brush, made from [`LOOK`]; replaced with it.
     static PROMPT_BRUSH: Cell<HBRUSH> = const { Cell::new(HBRUSH(std::ptr::null_mut())) };
     /// R15: the prompt open now (the alias prompt or the clear dialog), so a palette change can redraw it.
@@ -567,8 +583,9 @@ thread_local! {
 
 /// The palette changed: a tracked menu of ours is ended (R6, `EndMenu`), later menus open in the new palette and an
 /// open prompt redraws in it (R15).
-pub fn palette_changed(p: Palette, disabled: Rgb) {
+pub fn palette_changed(p: Palette, disabled: Rgb, high_contrast: bool) {
     LOOK.with(|l| l.set(Some((p, disabled))));
+    HIGH_CONTRAST.with(|h| h.set(high_contrast));
     // SAFETY: a brush the prompts use; the old one is deleted once the new one is in place.
     unsafe {
         let brush = CreateSolidBrush(p.background.colorref());
@@ -625,13 +642,14 @@ struct MenuItemData {
     /// item menu writes `"{name}\t{key}"` [app.rs:2694].
     name: Vec<u16>,
     shortcut: Vec<u16>,
+    glyph: Option<char>,
     /// Measured and drawn with the look's bold font (`MEASUREITEMSTRUCT` has no item state, so the measure reads it
     /// here).
     default: bool,
     separator: bool,
 }
 
-/// The palette, the two fonts, the background brush and the DPI a menu was opened with: one snapshot for its life.
+/// The palette, the three fonts, the background brush and the DPI a menu was opened with: one snapshot for its life.
 /// The fonts come from `SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, …, dpi)` at `dpi` (R14, S8).
 #[derive(Clone, Copy)]
 struct MenuLook {
@@ -639,16 +657,29 @@ struct MenuLook {
     disabled: Rgb,
     font: HFONT,
     bold: HFONT,
+    glyphs: HFONT,
     brush: HBRUSH,
     dpi: u32,
+    high_contrast: bool,
+    /// Room is left for a glyph before every label.
+    has_glyphs: bool,
 }
 
 thread_local! {
     /// The look of the menu tracked now; `None` outside a menu.
     static MENU_LOOK: Cell<Option<MenuLook>> = const { Cell::new(None) };
+    /// The window of that menu, from its first drawing on.
+    static MENU_FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
 }
 
 impl MenuItemData {
+    fn of(entry: &MenuEntry) -> MenuItemData {
+        match entry {
+            MenuEntry::Item { label, glyph, default } => MenuItemData { glyph: *glyph, ..MenuItemData::item(label, *default) },
+            MenuEntry::Separator => MenuItemData::separator(),
+        }
+    }
+
     fn item(label: &str, default: bool) -> MenuItemData {
         let (name, shortcut) = split_label(label);
         let mut whole: Vec<u16> = label.encode_utf16().collect();
@@ -659,6 +690,7 @@ impl MenuItemData {
             label: whole,
             name: name.encode_utf16().collect(),
             shortcut: shortcut.encode_utf16().collect(),
+            glyph: None,
             default,
             separator: false,
         };
@@ -668,7 +700,7 @@ impl MenuItemData {
     }
 
     fn separator() -> MenuItemData {
-        MenuItemData { msaa: MSAAMENUINFO::default(), label: Vec::new(), name: Vec::new(), shortcut: Vec::new(), default: false, separator: true }
+        MenuItemData { msaa: MSAAMENUINFO::default(), label: Vec::new(), name: Vec::new(), shortcut: Vec::new(), glyph: None, default: false, separator: true }
     }
 }
 
@@ -697,8 +729,14 @@ fn menu_look(at: POINT) -> Option<MenuLook> {
         let font = CreateFontIndirectW(&lf);
         lf.lfWeight = 700;
         let bold = CreateFontIndirectW(&lf);
+        let mut lf = LOGFONTW { lfHeight: -px_at(GLYPH_DIP, dpi), lfQuality: CLEARTYPE_QUALITY, ..Default::default() };
+        for (to, from) in lf.lfFaceName.iter_mut().zip(ft_ui::theme::GLYPH_FONT.encode_utf16()) {
+            *to = from;
+        }
+        let glyphs = CreateFontIndirectW(&lf);
         let brush = CreateSolidBrush(palette.background.colorref());
-        Some(MenuLook { palette, disabled, font, bold, brush, dpi })
+        let high_contrast = HIGH_CONTRAST.with(|h| h.get());
+        Some(MenuLook { palette, disabled, font, bold, glyphs, brush, dpi, high_contrast, has_glyphs: false })
     }
 }
 
@@ -708,8 +746,8 @@ fn px_at(v: i32, dpi: u32) -> i32 {
     i32::try_from(if v >= 0 { (v + 48) / 96 } else { (v - 48) / 96 }).unwrap_or(0)
 }
 
-/// R14: owns a popup menu from `CreatePopupMenu` on. Its drop destroys the menu, then deletes the look's three GDI
-/// objects (font, bold font, brush) and clears [`MENU_LOOK`]; the item data it holds outlives the menu.
+/// R14: owns a popup menu from `CreatePopupMenu` on. Its drop destroys the menu, then deletes the look's GDI
+/// objects (three fonts and the brush) and clears [`MENU_LOOK`]; the item data it holds outlives the menu.
 struct MenuGuard {
     menu: HMENU,
     look: Option<MenuLook>,
@@ -723,6 +761,7 @@ impl MenuGuard {
     /// Appends `items` as owner-drawn items pointing into `items` (ids from 1; separators with no id), sets the
     /// menu's background brush (`MIM_BACKGROUND`) and holds `look` for the measure and draw calls.
     fn fill(&mut self, items: &mut [MenuItemData], look: MenuLook) {
+        let look = MenuLook { has_glyphs: items.iter().any(|i| i.glyph.is_some()), ..look };
         self.look = Some(look);
         MENU_LOOK.with(|l| l.set(Some(look)));
         for (i, item) in items.iter_mut().enumerate() {
@@ -754,12 +793,14 @@ impl MenuGuard {
 impl Drop for MenuGuard {
     fn drop(&mut self) {
         MENU_LOOK.with(|l| l.set(None));
+        drop(MENU_FRAME.with(|f| f.borrow_mut().take()));
         // SAFETY: our own menu, destroyed once; then the objects only it used.
         unsafe {
             let _ = DestroyMenu(self.menu);
             if let Some(l) = self.look {
                 let _ = DeleteObject(l.font.into());
                 let _ = DeleteObject(l.bold.into());
+                let _ = DeleteObject(l.glyphs.into());
                 let _ = DeleteObject(l.brush.into());
             }
         }
@@ -785,17 +826,28 @@ pub fn measure_menu_item(m: &mut MEASUREITEMSTRUCT) -> bool {
     let (nw, nh) = text_size(&data.name, font);
     let (sw, _) = if data.shortcut.is_empty() { (0, 0) } else { text_size(&data.shortcut, font) };
     let gap = if data.shortcut.is_empty() { 0 } else { s(SHORTCUT_GAP_DIP) };
-    m.itemWidth = u32::try_from(2 * s(ITEM_PAD_DIP) + nw + gap + sw).unwrap_or(0);
+    let glyph = if look.has_glyphs { s(GLYPH_COLUMN_DIP) } else { 0 };
+    m.itemWidth = u32::try_from((2 * s(ITEM_PAD_DIP) + glyph + nw + gap + sw).max(s(MENU_MIN_DIP))).unwrap_or(0);
     m.itemHeight = u32::try_from((nh + 2 * s(ITEM_VPAD_DIP)).max(s(ITEM_MIN_DIP))).unwrap_or(0);
     true
 }
 
 /// Logical pixels of the owner-drawn menu items.
-const ITEM_PAD_DIP: i32 = 12;
-const ITEM_VPAD_DIP: i32 = 4;
-const ITEM_MIN_DIP: i32 = 24;
+const ITEM_PAD_DIP: i32 = 13;
+const ITEM_VPAD_DIP: i32 = 7;
+const ITEM_MIN_DIP: i32 = 34;
 const SHORTCUT_GAP_DIP: i32 = 24;
 const SEPARATOR_DIP: i32 = 9;
+const MENU_MIN_DIP: i32 = 168;
+/// A glyph, and it with what is free after it.
+const GLYPH_DIP: i32 = 15;
+const GLYPH_COLUMN_DIP: i32 = 27;
+/// What is free around the shape of the item chosen, at its sides and above and below, and its corners.
+const CHOSEN_SIDE_DIP: i32 = 3;
+const CHOSEN_GAP_DIP: i32 = 1;
+const CHOSEN_ROUND_DIP: i32 = 5;
+/// How much of the text's colour it has, of 255.
+const CHOSEN_TINT: u8 = 24;
 
 /// The width and height of `text` in `font`, on the screen.
 fn text_size(text: &[u16], font: HFONT) -> (i32, i32) {
@@ -815,8 +867,8 @@ fn text_size(text: &[u16], font: HFONT) -> (i32, i32) {
     (r.right - r.left, r.bottom - r.top)
 }
 
-/// `WM_DRAWITEM` with `ODT_MENU`: draws one item in the menu's palette. Selected items take the selection colours,
-/// the default item is bold, `ODS_DISABLED` takes the disabled colour, the shortcut is right-aligned, separators are
+/// `WM_DRAWITEM` with `ODT_MENU`: draws one item in the menu's palette. The selected item has a rounded shape in a tint of the
+/// text's colour behind it, or the selection colours under high contrast; the default item is bold, `ODS_DISABLED` takes the disabled colour, the shortcut is right-aligned, separators are
 /// a line in the border colour. False when the item is not one of ours.
 pub fn draw_menu_item(d: &DRAWITEMSTRUCT) -> bool {
     if d.CtlType != ODT_MENU {
@@ -824,6 +876,12 @@ pub fn draw_menu_item(d: &DRAWITEMSTRUCT) -> bool {
     }
     let Some(look) = MENU_LOOK.with(|l| l.get()) else { return false };
     let p = look.palette;
+    MENU_FRAME.with(|f| {
+        let mut frame = f.borrow_mut();
+        if frame.is_none() {
+            *frame = Frame::of_open_menu(p.background, p.border);
+        }
+    });
     let s = |v: i32| px_at(v, look.dpi);
     let r = d.rcItem;
     // SAFETY: brushes made, used and deleted here, on the device context the menu handed us.
@@ -843,17 +901,31 @@ pub fn draw_menu_item(d: &DRAWITEMSTRUCT) -> bool {
     let data = unsafe { &*(d.itemData as *const MenuItemData) };
     let selected = d.itemState.0 & ODS_SELECTED.0 != 0;
     let disabled = d.itemState.0 & (ODS_DISABLED.0 | ODS_GRAYED.0) != 0;
-    let (back, fore) = match (selected, disabled) {
-        (_, true) => (p.background, look.disabled),
-        (true, false) => (p.selected_background, p.selected_text),
-        (false, false) => (p.background, p.text),
+    // The name, and what is less than it: the glyph and the shortcut.
+    let (fore, less) = match (selected, disabled) {
+        (_, true) => (look.disabled, look.disabled),
+        (true, false) if look.high_contrast => (p.selected_text, p.selected_text),
+        (_, false) => (p.text, p.secondary),
     };
-    fill(back, &r);
+    fill(p.background, &r);
+    if selected && !disabled {
+        if look.high_contrast {
+            fill(p.selected_background, &r);
+        } else {
+            let shape = RECT { left: r.left + s(CHOSEN_SIDE_DIP), top: r.top + s(CHOSEN_GAP_DIP), right: r.right - s(CHOSEN_SIDE_DIP), bottom: r.bottom - s(CHOSEN_GAP_DIP) };
+            fill_round(d.hDC, &shape, s(CHOSEN_ROUND_DIP), mix(p.text, p.background, CHOSEN_TINT), p.background);
+        }
+    }
     let bold = data.default || d.itemState.0 & ODS_DEFAULT.0 != 0;
     let font = if bold { look.bold } else { look.font };
     let mut name_rect = RECT { left: r.left + s(ITEM_PAD_DIP), top: r.top, right: r.right - s(ITEM_PAD_DIP), bottom: r.bottom };
     let mut key_rect = name_rect;
+    let mut glyph_rect = name_rect;
+    if look.has_glyphs {
+        name_rect.left += s(GLYPH_COLUMN_DIP);
+    }
     let mut name = data.name.clone();
+    let mut glyph: Vec<u16> = data.glyph.iter().collect::<String>().encode_utf16().collect();
     let mut key = data.shortcut.clone();
     // SAFETY: drawing into the device context the menu handed us, with the look's font, background mode and text
     // colour, each put back as it was.
@@ -864,8 +936,13 @@ pub fn draw_menu_item(d: &DRAWITEMSTRUCT) -> bool {
         if !name.is_empty() {
             DrawTextW(d.hDC, &mut name, &mut name_rect, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         }
+        SetTextColor(d.hDC, less.colorref());
         if !key.is_empty() {
             DrawTextW(d.hDC, &mut key, &mut key_rect, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        }
+        if !glyph.is_empty() {
+            SelectObject(d.hDC, look.glyphs.into());
+            DrawTextW(d.hDC, &mut glyph, &mut glyph_rect, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         }
         SelectObject(d.hDC, old);
         if old_colour != COLORREF(CLR_INVALID) {

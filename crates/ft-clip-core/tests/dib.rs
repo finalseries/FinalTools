@@ -293,11 +293,14 @@ fn req_217_layouts_decode_to_the_right_pixels() {
 #[test]
 fn cg_06_over_the_limit_is_refused_before_decoding() {
     let limit = ClipSettings::default().image_limit;
-    let at = with(header(40, 4096, 4096, 32, BI_RGB, 0), &vec![0; 4096 * 4096 * 4]);
-    assert_eq!(peek(&at).unwrap().metered(), limit);
-    let over = with(header(40, 4096, 4097, 32, BI_RGB, 0), &vec![0; 4096 * 4097 * 4]);
-    assert_eq!(peek(&over).unwrap().metered(), metered(4096, 4097));
-    assert_eq!(read(&over, limit).err(), Some(DibError::TooLarge));
+    // Reuse the zeroed pixels. The first bitmap ends one row earlier.
+    let mut bitmap = vec![0; 40 + 4096 * 4097 * 4];
+    bitmap[..40].copy_from_slice(&header(40, 4096, 4096, 32, BI_RGB, 0));
+    let at = &bitmap[..40 + 4096 * 4096 * 4];
+    assert_eq!(peek(at).unwrap().metered(), limit);
+    bitmap[..40].copy_from_slice(&header(40, 4096, 4097, 32, BI_RGB, 0));
+    assert_eq!(peek(&bitmap).unwrap().metered(), metered(4096, 4097));
+    assert_eq!(read(&bitmap, limit).err(), Some(DibError::TooLarge));
     let small = with(header(40, 3, 2, 32, BI_RGB, 0), &rows(12, 2));
     assert!(read(&small, 24).is_ok());
     assert_eq!(read(&small, 23).err(), Some(DibError::TooLarge));

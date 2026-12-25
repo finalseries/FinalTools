@@ -51,7 +51,7 @@ pub(crate) fn switch(on: bool) {
 fn install(session: &mut Session, on: bool) {
     let rows = ROWS.iter().filter(|_| on).map(|r| Extension {
         key: EntryKey::new(r.id),
-        display: r.display,
+        display: r.display.into(),
         aliases: r.aliases,
         glyph: r.glyph,
         leads: if r.id == "shot|capture" { &["截图", "screenshot"] } else { &[] },

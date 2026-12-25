@@ -537,15 +537,6 @@ fn close_asked(held: bool, how: &str) {
     }
 }
 
-/// The item menu Shift+F10 (or the menu key) opens: the selected pick's, unless a plug-in row is selected, which has
-/// no item menu (the session's selection under it is not the one shown).
-pub(super) fn row_menu_target(plugin_selected: Option<usize>, session_selected: Option<usize>) -> Option<usize> {
-    match plugin_selected {
-        Some(_) => None,
-        None => session_selected,
-    }
-}
-
 /// [`WM_UI`] also announces the plug-ins' thread's results: each read is answered to the plug-in and each decoded
 /// picture drawn; and [`super::plugins_changed`], which starts reading the plug-ins again. When the new list comes,
 /// the rows for the text in the box are made again (their selection too) and take their lines from the session's.
@@ -572,6 +563,10 @@ pub(super) fn end_plugin(id: &str) {
 /// What a change of the plug-ins did to the panel, drawn: the panel left when it closed, otherwise the rows for the
 /// text in the box made again (their selection too) when they changed.
 fn plugin_outcome(out: plugins::Outcome) {
+    // Those that can be pinned first: a plug-in that is gone takes its open panel with it, and its pin too.
+    if out.rows_changed {
+        with(|a| a.session.replace_plugins(a.plugins.pinnable()));
+    }
     if out.closed {
         leave_panel();
     } else {
@@ -844,15 +839,32 @@ fn on_event(event: InputEvent, at: u32) {
         // A right-click on a row opens its item menu; anywhere else in the window, the window menu.
         InputEvent::RightUp { line, pin } => {
             with(|a| a.menu_at_pointer = true);
-            match line.map(|l| (l, pin)).and_then(pick_on) {
-                Some(r) => dispatch(Event::RowMenu(r)),
-                None => dispatch(Event::WindowMenu),
+            // 08-plugins: a plug-in's row has a menu of its own, and is the selected one then.
+            let plugin = line.and_then(plugin_row_on).and_then(|row| {
+                with(|a| {
+                    let key = a.plugins.key_of_row(row, a.session.text())?;
+                    a.plugins.set_selected(Some(row));
+                    Some(key)
+                })?
+            });
+            match (plugin, line.map(|l| (l, pin)).and_then(pick_on)) {
+                (Some(key), _) => dispatch(Event::PluginMenu(key)),
+                (None, Some(r)) => {
+                    with(|a| a.plugins.set_selected(None));
+                    dispatch(Event::RowMenu(r));
+                }
+                (None, None) => dispatch(Event::WindowMenu),
             }
         }
-        // 08-plugins: a plug-in row cannot be pinned, and the session's pick under a selected one is not the one that shows.
+        // 08-plugins: the session's pick under a selected plug-in row is not the one that shows.
         InputEvent::PinToggled => {
-            if !open && with(|a| plugin_selected(a).is_none()).unwrap_or(false) {
-                dispatch(Event::PinToggled);
+            let event = with(|a| match plugin_selected(a) {
+                _ if open => None,
+                Some(row) => a.plugins.key_of_row(row, a.session.text()).map(Event::PluginPinToggled),
+                None => Some(Event::PinToggled),
+            });
+            if let Some(event) = event.flatten() {
+                dispatch(event);
             }
         }
         InputEvent::PinShifted { back } => {
@@ -1090,13 +1102,6 @@ mod tests {
         assert!([changed, slid].iter().all(|e| panel_takes(e, true) && panel_takes(e, false)));
     }
 
-    /// Fix round 1, item 4: Shift+F10 on a selected plug-in row opens no item menu of the session's pick under it.
-    #[test]
-    fn the_menu_key_on_a_plugin_row_opens_nothing() {
-        assert_eq!(row_menu_target(Some(0), Some(0)), None);
-        assert_eq!(row_menu_target(None, Some(2)), Some(2));
-        assert_eq!(row_menu_target(None, None), None);
-    }
 
     /// A click is a press and a release on the same line: a drag out of the input box, or from one line to another,
     /// clicks nothing.
