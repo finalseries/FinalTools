@@ -8,7 +8,7 @@ specification leaves the choice to the implementation or says nothing.
 | Stage | What | State |
 | --- | --- | --- |
 | 1 | `ft-notes-core`: lines, editing and undo, folders, search, the file format, Markdown | done |
-| 2 | Keeping the files: saving, pictures, 最近删除, failures | |
+| 2 | `ft-notes-win` and `notes`, `saves` in the core: saving, the pictures' copies, 最近删除, failures | done |
 | 3 | The editor: layout by line, headings, lists, input methods | |
 | 4 | Pictures: pasting, dropping, showing | |
 | 5 | The window, the actions and results in the input window, the settings | |
@@ -69,8 +69,67 @@ A picture is kept as the SHA-256 of its file with its format and its size in pix
 right space for it before it is read, and when it is missing. `Editor::pictures` names every picture that the note, its
 undo steps and its redo steps use: the others may be deleted (REQ-1123).
 
+```text
+<data folder>\notes\folders.json
+<data folder>\notes\<id of the note>.json
+<data folder>\notes\pictures\<SHA-256 of the file>.<png, jpg, webp, gif or bmp>
+```
+
 There is no mark for a note that was deleted for good. No other computer knows of the note, so nobody has to be told.
 Synchronising will need such marks, for notes that were sent.
+
+### Who does what
+
+`notes::Notes` lives on the window's thread. It holds all the notes, makes every change, and knows what has to be
+written. It gives that out as jobs. `keeper::Keeper` is one thread that does the jobs one after the other and answers.
+So the window never waits for the disk, and what could not be written is still in the window (REQ-1136).
+Notes can be made before the files are read. Folders cannot, because their file would be written over.
+
+| What changed | When it is written |
+| --- | --- |
+| Typing and every other edit | 0.7 seconds after the last one, 4 seconds after the first one at the latest |
+| Leaving the note, closing the window, ending the program, pinning, moving, deleting, folders | at once |
+| Something that failed | 5 seconds later, again and again; at once when the note is left or the program ends |
+
+- **Writing** makes `<name>.tmp`, brings it to the disk and renames it over the old file. A program ended at any moment
+  leaves the old file or the new one. Half a `.tmp` is removed at the next start.
+- **Another program that reads the file** at that moment, such as a virus scanner, makes the usual rename fail. In a
+  test with a reader that never stopped, half of them did. A second kind of rename and a few tries follow, and none did.
+- **Deleting a folder** writes its notes first, and the folders once all of them are on the disk. Ended between the two, the program has the notes in
+  最近删除 and the folder still there.
+
+### Files that cannot be read
+
+| File | What happens |
+| --- | --- |
+| A note that is damaged, of a newer version, or that Windows does not let us read | stays, is never written or deleted, and is reported with its path |
+| The folders, damaged | reported; the file is renamed to `folders.json.unreadable-<seconds>` when folders are next written |
+| The folders, of a newer version or not readable | stay; no folder can be made or changed until the next start |
+| A file with any other name | not touched, not reported |
+
+### When a picture's copy is deleted
+
+A copy goes when no note, no note in 最近删除 and no undo step uses it. That is looked at after the start, after a note
+was deleted for good, after the window closed and after a picture came in. It waits until every file is written: until
+then a file on the disk may still name the picture. It also waits while a picture is on its way into a note.
+
+A note that cannot be read may use any picture. While there is one, only the pictures of notes that the user deleted for
+good go (REQ-1134), and not those whose SHA-256 stands in that note's file (SAFE-1102). So **every later format has to
+write the SHA-256 of its pictures in full**, as 64 hexadecimal digits in a JSON string. When the file cannot be looked at
+for a moment, the deletion is tried again.
+
+### What a picture must be
+
+`picture::check` decodes the whole file before it is accepted, on a thread that is neither the window's nor the
+keeper's. The size it reports is the one the picture is shown with: a photo taken on its side has its sides exchanged.
+
+### For the next stages
+
+- **Showing** (4) must turn a picture as its Exif block says, or it will not fit the size that was kept.
+- **Pasting a copied part of a note** (4) must ask whether the picture's copy is still there. The note it came from may
+  have been deleted for good since.
+- **The window** (5) calls `Notes::jobs` when `Notes::next_job` says so, and `Notes::expire` when the day changes. It
+  installs no update while it is open or `Notes::all_saved` is false (SAFE-1107).
 
 ## 5. Search
 

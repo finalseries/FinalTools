@@ -44,6 +44,8 @@ pub enum FolderError {
     NameTaken,
     /// There is a folder with this id: make another id.
     IdTaken,
+    /// The folders' file could not be read, or was not read yet, and must stay as it is (SAFE-1102, SAFE-1103).
+    Unreadable,
 }
 
 #[derive(Default)]
@@ -70,6 +72,15 @@ impl Library {
     pub fn add(&mut self, head: Head) {
         self.heads.retain(|h| h.id != head.id);
         self.heads.push(head);
+    }
+
+    /// Takes out a note that was never written (REQ-1106).
+    pub fn remove(&mut self, id: NoteId) {
+        self.heads.retain(|h| h.id != id);
+    }
+
+    pub fn into_heads(self) -> Vec<Head> {
+        self.heads
     }
 
     /// The folder a note is shown in: none when its folder does not exist.

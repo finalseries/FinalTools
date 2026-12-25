@@ -958,6 +958,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ft-notes-win"
+version = "0.0.0"
+dependencies = [
+ "ft-notes-core",
+ "ft-win-common",
+ "image",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "ft-plugin-core"
 version = "0.0.0"
 dependencies = [

@@ -110,6 +110,7 @@ pub struct Editor {
     /// The last step may still grow: the caret has not been moved since.
     open: bool,
     written: bool,
+    revision: u64,
     new_id: NewId,
 }
 
@@ -136,12 +137,22 @@ impl Editor {
             redo: Vec::new(),
             open: false,
             written: true,
+            revision: 0,
             new_id,
         }
     }
 
     pub fn lines(&self) -> &[Line] {
         &self.lines
+    }
+
+    pub fn into_lines(self) -> Vec<Line> {
+        self.lines
+    }
+
+    /// Another number after every change of the lines, undo and redo included.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn size(&self) -> usize {
@@ -528,6 +539,7 @@ impl Editor {
         self.revert(&step.changes);
         self.selection = step.before;
         self.redo.push(step);
+        self.revision += 1;
         self.open = false;
         true
     }
@@ -542,6 +554,7 @@ impl Editor {
         }
         self.selection = step.after;
         self.undo.push(step);
+        self.revision += 1;
         self.open = false;
         true
     }
@@ -568,6 +581,7 @@ impl Editor {
             return Ok(());
         }
         self.redo.clear();
+        self.revision += 1;
         let after = self.selection;
         let grown = match self.undo.last_mut() {
             Some(last) if self.open && run.is_some() && last.run == run => {
