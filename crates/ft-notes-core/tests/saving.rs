@@ -571,6 +571,23 @@ fn req_1116_pictures_come_into_a_note_that_was_left() {
     };
     assert_eq!(shown(&notes), [picture(1), picture(2)]);
 
+    // It is put in 最近删除 before the third is there. That one is in it when it is restored, also from the disk.
+    disk.pictures.insert([3; 32]);
+    let spot = notes.edit(id, at(2), |e| e.spot_after(9)).unwrap();
+    assert_eq!(notes.trash(&[id], at(2)), [id]);
+    let third = vec![picture(3)];
+    assert_eq!(
+        notes.insert_pictures(id, at(2), spot, third),
+        Some(Ok(3..4))
+    );
+    notes.close();
+    notes.restore(&[id], at(2));
+    let three = [picture(1), picture(2), picture(3)];
+    assert_eq!(shown(&notes), three);
+    assert!(!notes.open(id).unwrap().waits());
+    disk.settle(&mut notes, at(2));
+    assert_eq!(shown(&disk.start(at(2))), three);
+
     // Another one, whose picture is refused, goes as soon as it is left.
     let id = notes.create(None, at(2));
     let spot = notes.edit(id, at(2), |e| e.spot()).unwrap();

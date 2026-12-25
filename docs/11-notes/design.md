@@ -211,7 +211,7 @@ of the screen, with the pressed point staying under the pointer. Then the wheel 
 ### For the next stages
 
 - **Pictures** (5). For `NoteHost::take_in` the window calls `Notes::picture_arriving` and `Keeper::take_in`, and remembers the note
-  and the place. For `Told::Taken` it calls `NoteEditor::insert_pictures`, or `Notes::edit` when another note is shown, also when all were refused, then
+  and the place. For `Told::Taken` it calls `NoteEditor::insert_pictures`, or `Notes::insert_pictures` when another note is shown or it is in 最近删除 by now, also when all were refused, then
   `Notes::picture_arrived`, and `Notes::leave` again for a note that is not shown: a blank one is kept while pictures are on their way, and tells the user which were refused. `NoteHost::pictures` is `files::picture_pixels`. The
   button and its dialog call `NoteEditor::add_pictures`; 另存为 is `files::save_picture_as` for
   `NoteEditor::selected_picture`. `NoteHost::copied` and `can_paste` are `Notes::copied` and `Notes::can_paste`.

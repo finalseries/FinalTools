@@ -5,13 +5,14 @@
 //! still here, whole (REQ-1136).
 
 use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 
-use crate::edit::{Editor, NewId};
+use crate::edit::{Editor, NewId, Spot, TooLong};
 use crate::file::{write_folders, write_note};
 use crate::fragment::Fragment;
 use crate::library::{Folder, FolderError, Library};
-use crate::note::{Digest, FolderId, Head, Line, NoteId};
+use crate::note::{Digest, FolderId, Head, Line, NoteId, Picture};
 use crate::saves::{File, Saves, RETRY};
 
 /// The two clocks, in milliseconds.
@@ -227,6 +228,10 @@ impl Notes {
 
     fn editor(&mut self, id: NoteId) -> Option<&mut Editor> {
         self.library.head(id).filter(|h| h.trashed.is_none())?;
+        self.any_editor(id)
+    }
+
+    fn any_editor(&mut self, id: NoteId) -> Option<&mut Editor> {
         let new_id = self.line_ids();
         let content = self.contents.get_mut(&id)?;
         if let Content::Kept(lines) = content {
@@ -250,6 +255,28 @@ impl Notes {
         let result = edit(editor);
         if editor.revision() != before && editor.written() {
             self.library.touch(id, now.date);
+            self.saves.changed(File::Note(id), now.tick);
+        }
+        Some(result)
+    }
+
+    /// REQ-1116: [`Editor::insert_pictures`] for a note that is not shown. It is also for one that was put in 最近删除 since
+    /// they were asked for: the user has them when it is restored. `None` when the note is gone.
+    pub fn insert_pictures(
+        &mut self,
+        id: NoteId,
+        now: Now,
+        spot: Spot,
+        pictures: Vec<Picture>,
+    ) -> Option<Result<Range<usize>, TooLong>> {
+        let head = self.library.head(id)?;
+        if head.trashed.is_none() {
+            return self.edit(id, now, |editor| editor.insert_pictures(spot, pictures));
+        }
+        let editor = self.any_editor(id)?;
+        let before = editor.revision();
+        let result = editor.insert_pictures(spot, pictures);
+        if editor.revision() != before {
             self.saves.changed(File::Note(id), now.tick);
         }
         Some(result)

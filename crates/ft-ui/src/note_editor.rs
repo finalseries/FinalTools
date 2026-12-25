@@ -725,6 +725,14 @@ impl NoteEditor {
             if !fragment.keep_pictures(|picture| self.host.can_paste(picture)) {
                 cx.emit(NoteEditorEvent::PicturesGone);
             }
+            if let Some(picture) = fragment.only_picture() {
+                // REQ-1116: as one that comes from elsewhere. It does not take the place of what is selected.
+                let put = |editor: &mut Editor| {
+                    let spot = editor.spot();
+                    editor.insert_pictures(spot, vec![picture]).map(drop)
+                };
+                return self.change(put, cx);
+            }
             return self.change(|editor| editor.paste(fragment), cx);
         }
         let (mut files, mut text, mut pictures) = (Vec::new(), String::new(), Vec::new());

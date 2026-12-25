@@ -1833,6 +1833,14 @@ fn a_picture_copied_alone(cx: &mut TestAppContext) {
     assert_eq!(there.text().as_deref(), Some("old"), "the host's to do");
     t.keys("ctrl-end ctrl-v");
     assert_eq!(t.text(), "a\n!40x20\nb\n!40x20");
+    // It goes after the caret's line, and what is selected stays.
+    t.select((0, 0), (0, 1));
+    t.keys("ctrl-v");
+    assert_eq!(
+        (t.text(), t.caret()),
+        ("a\n!40x20\n!40x20\nb\n!40x20".into(), (1, 1))
+    );
+    t.keys("ctrl-z ctrl-end");
     // Something else was copied since, by whomever.
     t.host.alone.set(None);
     t.keys("ctrl-v");

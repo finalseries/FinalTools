@@ -151,7 +151,7 @@ pub struct Editor {
     /// How often the user has changed the note or what is selected. Pictures that come in are not counted.
     acts: u64,
     requests: Vec<Request>,
-    /// What was above a line when it was taken out, if anything was.
+    /// What was above a line when it was taken out, if anything was. Only kept while pictures are to come.
     gone: HashMap<LineId, Option<LineId>>,
     new_id: NewId,
 }
@@ -463,6 +463,11 @@ impl Editor {
 
     /// After a line, or after the last one when there are not so many.
     pub fn spot_after(&mut self, line: usize) -> Spot {
+        if !self.waits() {
+            // What was asked for before is settled.
+            self.requests.clear();
+            self.gone.clear();
+        }
         let line = line.min(self.lines.len() - 1);
         let places = self.places();
         // Those that are there are lines like all lines: the user sees whether this goes above or below them. Those that were
@@ -836,10 +841,12 @@ impl Editor {
         let removed = at..at + removed;
         let above = inserted.last().or(self.lines[..at].last());
         let above = above.map(|line| line.id);
-        let stays: HashSet<LineId> = inserted.iter().map(|line| line.id).collect();
-        for line in &self.lines[removed.clone()] {
-            if !stays.contains(&line.id) {
-                self.gone.insert(line.id, above);
+        if self.waits() {
+            let stays: HashSet<LineId> = inserted.iter().map(|line| line.id).collect();
+            for line in &self.lines[removed.clone()] {
+                if !stays.contains(&line.id) {
+                    self.gone.insert(line.id, above);
+                }
             }
         }
         self.lines.splice(removed, inserted.iter().cloned());
