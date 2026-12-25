@@ -62,16 +62,18 @@ impl Job {
 
 enum Content {
     Kept(Vec<Line>),
-    /// Shown since the window was opened: its undo steps are kept until the window closes (REQ-1113). Or pictures are
-    /// still to come into it.
+    /// Shown since the window was opened: its undo steps are kept until the window closes (REQ-1113).
     Open(Box<Editor>),
+    /// The window was closed while pictures were on their way into it: the editor knows in which order they were asked for.
+    /// It has no undo steps.
+    Left(Box<Editor>),
 }
 
 impl Content {
     fn lines(&self) -> &[Line] {
         match self {
             Content::Kept(lines) => lines,
-            Content::Open(editor) => editor.lines(),
+            Content::Open(editor) | Content::Left(editor) => editor.lines(),
         }
     }
 
@@ -79,19 +81,42 @@ impl Content {
     fn written(&self) -> bool {
         match self {
             Content::Kept(_) => true,
-            Content::Open(editor) => editor.written(),
+            Content::Open(editor) | Content::Left(editor) => editor.written(),
         }
+    }
+
+    /// Pictures that were asked for are still to come into it.
+    fn waits(&self) -> bool {
+        match self {
+            Content::Kept(_) => false,
+            Content::Open(editor) | Content::Left(editor) => editor.waits(),
+        }
+    }
+
+    fn close(self) -> Content {
+        match self {
+            Content::Open(mut editor) if editor.waits() => {
+                editor.forget_steps();
+                Content::Left(editor)
+            }
+            Content::Open(editor) => Content::Kept(editor.into_lines()),
+            closed => closed,
+        }
+    }
+
+    /// The pictures of the lines.
+    fn shown(&self) -> impl Iterator<Item = Digest> + '_ {
+        let pictures = self.lines().iter().filter_map(Line::picture);
+        pictures.map(|p| p.sha256)
     }
 
     /// The pictures of the lines and of the undo steps.
     fn pictures(&self) -> HashSet<Digest> {
         match self {
-            Content::Kept(lines) => lines
-                .iter()
-                .filter_map(Line::picture)
-                .map(|p| p.sha256)
-                .collect(),
-            Content::Open(editor) => editor.pictures().map(|p| p.sha256).collect(),
+            Content::Kept(_) => self.shown().collect(),
+            Content::Open(editor) | Content::Left(editor) => {
+                editor.pictures().map(|p| p.sha256).collect()
+            }
         }
     }
 }
@@ -234,12 +259,13 @@ impl Notes {
     fn any_editor(&mut self, id: NoteId) -> Option<&mut Editor> {
         let new_id = self.line_ids();
         let content = self.contents.get_mut(&id)?;
-        if let Content::Kept(lines) = content {
-            *content = Content::Open(Box::new(Editor::open(std::mem::take(lines), new_id)));
-        }
+        *content = match std::mem::replace(content, Content::Kept(Vec::new())) {
+            Content::Kept(lines) => Content::Open(Box::new(Editor::open(lines, new_id))),
+            Content::Open(editor) | Content::Left(editor) => Content::Open(editor),
+        };
         match content {
             Content::Open(editor) => Some(editor),
-            Content::Kept(_) => None,
+            _ => None,
         }
     }
 
@@ -269,27 +295,37 @@ impl Notes {
         spot: Spot,
         pictures: Vec<Picture>,
     ) -> Option<Result<Range<usize>, TooLong>> {
-        if self.library.head(id)?.trashed.is_none() {
-            let result = self.edit(id, now, |editor| editor.insert_pictures(spot, pictures));
-            if self.is_blank(id) && !self.waits(id) {
-                // It was left before (REQ-1106).
-                self.drop_blank(id);
-            }
-            return result;
-        }
+        let trashed = self.library.head(id)?.trashed.is_some();
+        let closed = !matches!(self.contents.get(&id)?, Content::Open(_));
         let editor = self.any_editor(id)?;
         let before = editor.revision();
         let result = editor.insert_pictures(spot, pictures);
         if editor.revision() != before {
+            if !trashed {
+                self.library.touch(id, now.date);
+            }
             self.saves.changed(File::Note(id), now.tick);
         }
+        if self.is_unused(id) {
+            self.drop_blank(id);
+        } else if closed {
+            // REQ-1113: what was asked for before the window was closed cannot be undone after that.
+            self.put_away(id);
+        }
         Some(result)
+    }
+
+    fn put_away(&mut self, id: NoteId) {
+        if let Some(content) = self.contents.remove(&id) {
+            self.contents.insert(id, content.close());
+            self.sweep.wanted = true;
+        }
     }
 
     /// Another note is shown, or none: this one is saved at once (REQ-1135), or gone if nothing was ever written in it
     /// (REQ-1106) and no picture is still to come.
     pub fn leave(&mut self, id: NoteId) {
-        if self.is_blank(id) && !self.waits(id) {
+        if self.is_unused(id) {
             self.drop_blank(id);
         }
         self.saves.hurry(File::Note(id));
@@ -299,28 +335,19 @@ impl Notes {
     /// used (REQ-1123).
     pub fn close(&mut self) {
         for id in self.contents.keys().copied().collect::<Vec<_>>() {
-            if self.is_blank(id) && !self.waits(id) {
+            if self.is_unused(id) {
                 self.drop_blank(id);
-            }
-        }
-        for content in self.contents.values_mut() {
-            if let Content::Open(editor) = content {
-                if editor.waits() {
-                    // It knows in which order the pictures were asked for that are still to come.
-                    editor.forget_steps();
-                } else {
-                    let blank = Editor::blank(Box::new(|| [0; 16]));
-                    *content = Content::Kept(std::mem::replace(&mut **editor, blank).into_lines());
-                }
-                self.sweep.wanted = true;
+            } else if matches!(self.contents[&id], Content::Open(_)) {
+                self.put_away(id);
             }
         }
         self.saves.hurry_all();
     }
 
-    /// Pictures that were asked for are still to come into it.
-    fn waits(&self, id: NoteId) -> bool {
-        matches!(self.contents.get(&id), Some(Content::Open(editor)) if editor.waits())
+    /// Nothing was ever written in it, and no picture is on its way.
+    fn is_unused(&self, id: NoteId) -> bool {
+        let content = self.contents.get(&id);
+        content.is_some_and(|c| !c.written() && !c.waits())
     }
 
     fn is_blank(&self, id: NoteId) -> bool {
@@ -442,10 +469,12 @@ impl Notes {
             self.sweep.wanted = true;
         }
         if !self.copied.is_disjoint(&gone) {
-            // They go although they were copied, if no other note has them.
-            let used = self.used();
+            // They go although they were copied, if no other note has them. One that only could have them back does not count:
+            // its undo steps are gone sooner than what was copied.
+            let shown = self.contents.values().flat_map(Content::shown);
+            let shown: HashSet<Digest> = shown.collect();
             self.copied
-                .retain(|p| !gone.contains(p) || used.contains(p));
+                .retain(|p| !gone.contains(p) || shown.contains(p));
         }
         self.sweep.chosen.extend(gone);
     }

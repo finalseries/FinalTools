@@ -557,11 +557,14 @@ fn req_1116_pictures_come_into_a_note_that_was_left() {
     notes.leave(id);
     notes.close();
     for (spot, n) in spots.into_iter().zip([1, 2]) {
-        notes.edit(id, at(1), |e| {
-            e.insert_pictures(spot, vec![picture(n)]).unwrap();
-        });
-        notes.close();
+        let new = vec![picture(n)];
+        let line = usize::from(n);
+        let done = notes.insert_pictures(id, at(1), spot, new);
+        assert_eq!(done, Some(Ok(line..line + 1)));
     }
+    // REQ-1113: they were asked for before the window was closed.
+    let open = notes.open(id).unwrap();
+    assert!(!open.can_undo() && !open.waits());
     disk.settle(&mut notes, at(1));
     let shown = |notes: &Notes| {
         let lines = notes.lines(id).unwrap().iter();
@@ -624,6 +627,35 @@ fn req_1123_a_copied_picture_stays_until_something_else_is_copied() {
     notes.copied([]);
     disk.settle(&mut notes, at(0));
     assert!(disk.pictures.is_empty() && !notes.can_paste(digest(1)));
+}
+
+/// Another note had it too, and can only have it back by undoing.
+#[test]
+fn req_1134_an_undo_step_does_not_keep_what_was_copied() {
+    let digest = picture(1).sha256;
+    let (mut notes, mut disk) = started();
+    disk.pictures.insert([1; 32]);
+    let ids = [0, 1].map(|_| notes.create(None, at(0)));
+    for id in ids {
+        notes.edit(id, at(0), |e| {
+            e.type_text("a").unwrap();
+            let spot = e.spot();
+            e.insert_pictures(spot, vec![picture(1)]).unwrap();
+        });
+    }
+    notes.copied([digest]);
+    notes.edit(ids[1], at(0), |e| {
+        e.select_all();
+        e.delete_selection();
+    });
+    notes.trash(&[ids[0]], at(0));
+    notes.delete(&[ids[0]], at(0));
+    assert!(!notes.can_paste(digest));
+    disk.settle(&mut notes, at(0));
+    assert!(disk.pictures.contains(&[1; 32]), "it can be undone");
+    notes.close();
+    disk.settle(&mut notes, at(0));
+    assert!(disk.pictures.is_empty());
 }
 
 /// What the user deletes for good does not stay for the clipboard.
