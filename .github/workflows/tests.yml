@@ -1,3 +1,4 @@
+# CI EXPERIMENT (not for merging): main's workflow unchanged, to measure it beside the variants.
 # The headless tests. A required check, so that a pull request can merge without a person running them.
 # The desktop tests (feature `desktop-tests`) and the installer tests (Inno Setup) stay local: docs/releasing.md.
 name: tests
