@@ -255,6 +255,14 @@ impl NoteEditor {
         cx.notify();
     }
 
+    /// Nobody looks at the note any more. The next frame lays it out and reads its pictures again.
+    pub fn put_away(&mut self) {
+        self.layout.clear();
+        self.composed = None;
+        self.album = Album::default();
+        self.found.clear();
+    }
+
     /// REQ-1130: marks what was searched for, until the note is changed or another one is shown. The caret goes after the
     /// first place, which comes into sight, unless an input method is composing.
     pub fn mark(&mut self, found: Vec<Found>, cx: &mut Context<Self>) {
