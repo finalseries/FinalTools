@@ -1,4 +1,4 @@
-# The headless tests. A required check, so that a pull request can merge without a person running them.
+# The headless tests, in five jobs. A required check, so that a pull request can merge without a person running them.
 # The desktop tests (feature `desktop-tests`) and the installer tests (Inno Setup) stay local: docs/releasing.md.
 name: tests
 on:
@@ -19,17 +19,37 @@ env:
   # release build are not touched: these variables exist only in this workflow.
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
-  # The crates of the first two groups. The group "rest" tests every other crate of the workspace, so a new crate is
-  # tested without a change here.
-  CLIPBOARD: ft-clip-win
-  LAUNCHER: ft-launcher-core ft-launcher-win
 
 jobs:
+  # The tests in five jobs, so that the slow test programs run on different machines. A job is one cargo build
+  # (`builds`, several separated by ";") and either the named test programs ("only") or every other program of the
+  # build ("except"): .github/ci/test-group.ps1 builds once, then runs the chosen programs one after another, as
+  # `cargo test` does. The clipboard crate's `h_vectors` (90 s on its own) gets a machine of its own; every other
+  # program of that crate, including a new test file, lands in "clip". "rest" builds every crate not named by
+  # another job, so a new crate is tested without a change here. Jobs of one build share a cache ("cache").
   group:
     strategy:
       fail-fast: false            # like --no-fail-fast: one run shows every failure
       matrix:
-        group: [clipboard, launcher, rest]
+        include:
+          - group: clip-h
+            cache: clip
+            builds: -p ft-clip-win
+            only: ft-clip-win/h_vectors
+          - group: clip
+            cache: clip
+            builds: -p ft-clip-win
+            except: ft-clip-win/h_vectors
+          - group: launcher
+            cache: launcher
+            builds: -p ft-launcher-core -p ft-launcher-win;-p finaltools --bin finaltools --test version_resource
+          - group: ui
+            cache: ui
+            builds: -p ft-shot-core -p ft-screenshot -p ft-ui
+          - group: rest
+            cache: rest
+            builds: --workspace --exclude finaltools --exclude ft-clip-win --exclude ft-launcher-core --exclude ft-launcher-win --exclude ft-shot-core --exclude ft-screenshot --exclude ft-ui
+    name: group (${{ matrix.group }})
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -49,7 +69,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ steps.affected.outputs.run != 'false' }}
         with:
-          key: ${{ matrix.group }}  # the groups build different crates
+          key: ${{ matrix.cache }}  # the builds differ; jobs of one build share
           cache-on-failure: true
           # Only main writes the cache: a pull request reads main's and saves nothing, so it never uploads at the end
           # of a job, its caches cannot push main's out of the 10 GB store, and nothing a pull request built is read
@@ -66,22 +86,17 @@ jobs:
       # Skipped by name: it reads the Calculator app of the machine, and the runner's Windows Server has none.
       # Not in bash: Git Bash turns on the administrator's backup privilege, the tests inherit it, and a folder that a
       # test makes unreadable can then still be read.
-      - name: Crates
+      - name: Tests
         if: ${{ steps.affected.outputs.run != 'false' }}
         env:
-          GROUP: ${{ matrix.group }}
+          BUILDS: ${{ matrix.builds }}
+          ONLY: ${{ matrix.only }}
+          EXCEPT: ${{ matrix.except }}
         run: |
-          $crates = switch ($env:GROUP) {
-            'clipboard' { -split $env:CLIPBOARD | ForEach-Object { '-p', $_ } }
-            'launcher'  { -split $env:LAUNCHER | ForEach-Object { '-p', $_ } }
-            'rest'      { '--workspace'; -split "finaltools $env:CLIPBOARD $env:LAUNCHER" | ForEach-Object { '--exclude', $_ } }
-            default     { throw "unknown group: $env:GROUP" }
-          }
-          Write-Host "crates: $crates"
-          cargo test --locked --no-fail-fast @crates -- --skip src13_packaged_calculator_has_name_and_icon
-      - name: Launcher binary and version resource
-        if: ${{ !cancelled() && matrix.group == 'launcher' && steps.affected.outputs.run != 'false' }}
-        run: cargo test --locked --no-fail-fast -p finaltools --bin finaltools --test version_resource
+          $builds = @($env:BUILDS -split ';')
+          $only = @($env:ONLY -split ',' | Where-Object { $_ })
+          $except = @($env:EXCEPT -split ',' | Where-Object { $_ })
+          .github/ci/test-group.ps1 -Builds $builds -Only $only -Except $except -TestArgs '--skip', 'src13_packaged_calculator_has_name_and_icon'
       - name: Record the build for the next run
         if: ${{ success() && steps.affected.outputs.run != 'false' }}
         run: .github/ci/reuse-build.ps1 -Record
