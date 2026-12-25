@@ -9,6 +9,8 @@ use super::*;
 /// A row of the store, and the least a list's row shows of its place.
 const WARE: f32 = 56.0;
 const WARE_ICON: f32 = 36.0;
+/// How round a tile's corners are, in parts of its side.
+const TILE_ROUND: f32 = 0.236;
 /// Where a row's texts begin, and the hairline over the row.
 const WARE_TEXT: f32 = 12.0 + WARE_ICON + 12.0;
 const HEAD_ICON: f32 = 48.0;
@@ -48,6 +50,8 @@ pub struct Ware {
     /// What tells it from the others: the keyboard stays with it while rows come and go around it.
     pub key: String,
     pub picture: Option<Picture>,
+    /// In the picture's place, an icon.
+    pub icon: Option<RowIcon>,
     pub name: String,
     pub line: String,
     pub tone: Tone,
@@ -145,25 +149,29 @@ pub enum Sheet {
 
 /// A picture `side` units wide, or a figure in its place while there is none.
 fn tile(picture: Option<&Picture>, side: f32, look: &Look, scale: f32) -> AnyElement {
-    let radius = side * 0.236;
     match picture {
-        Some(p) => img(ImageSource::Render(p.drawn_at((side * scale).round() as u32).0)).size(px(side)).flex_none().rounded(px(radius)).into_any_element(),
-        None => div()
-            .size(px(side))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(radius))
-            .bg(look.t.blank)
-            .font_family(GLYPH_FONT)
-            .text_size(px(side * 0.46))
-            .line_height(px(side * 0.6))
-            .text_color(look.t.secondary)
-            // Puzzle.
-            .child("\u{EA86}")
-            .into_any_element(),
+        Some(p) => img(ImageSource::Render(p.drawn_at((side * scale).round() as u32).0)).size(px(side)).flex_none().rounded(px(side * TILE_ROUND)).into_any_element(),
+        // Puzzle.
+        None => glyph_tile('\u{EA86}', side, &look.t),
     }
+}
+
+/// A glyph of the system's icon font where a picture would be.
+pub(super) fn glyph_tile(glyph: char, side: f32, t: &Theme) -> AnyElement {
+    div()
+        .size(px(side))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(side * TILE_ROUND))
+        .bg(t.blank)
+        .font_family(GLYPH_FONT)
+        .text_size(px(side * 0.46))
+        .line_height(px(side * 0.6))
+        .text_color(t.secondary)
+        .child(SharedString::from(glyph.to_string()))
+        .into_any_element()
 }
 
 /// A line that ends where its box does.
@@ -277,7 +285,7 @@ impl Centre {
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .hover(|s| glass::lit(s, &t, look.hover))
-                .child(tile(row.picture.as_ref(), WARE_ICON, look, scale))
+                .child(self.face(row.picture.as_ref(), row.icon.as_ref(), WARE_ICON, look, scale))
                 .child(div().flex_1().min_w_0().child(cut(&row.name).text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text)).child(line))
                 .children(row.end.as_ref().map(|act| self.act(id, r, act, look)))
                 // ChevronRight.

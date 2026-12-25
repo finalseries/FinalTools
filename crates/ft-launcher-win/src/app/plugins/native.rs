@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use ft_plugin_core::protocol::{FileId, FileOutcome, HttpOutcome, PictureId, RequestId, SaveOutcome, WriteOutcome};
+use ft_plugin_core::protocol::{AppState, FileId, FileOutcome, HttpOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
 use ft_plugin_core::ui::Event;
 use ft_plugin_host::{Action, Dropped, End, Ender, Host, Launch, Limits, Record, Step};
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
@@ -240,6 +240,14 @@ impl Running for Native {
     }
     fn theme(&mut self, dark: bool) -> Result<Vec<Action>, Fault> {
         self.host.theme(dark);
+        self.more()
+    }
+    fn app(&mut self, app: AppState) -> Result<Vec<Action>, Fault> {
+        self.host.app(app);
+        self.more()
+    }
+    fn tool_done(&mut self, request: RequestId, outcome: ToolOutcome, result: Vec<u8>) -> Result<Vec<Action>, Fault> {
+        self.host.tool_done(request, outcome, result);
         self.more()
     }
     /// It is told `Close` and then to end, which the host sees to. It is at work until it is gone.

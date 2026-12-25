@@ -12,7 +12,7 @@
 
 use std::fmt;
 
-use ft_plugin_core::manifest::{self, Manifest, Plugin};
+use ft_plugin_core::manifest::{self, App, Manifest, Plugin};
 use ft_plugin_core::url;
 use ft_plugin_core::version::Version;
 use ft_update_core::{base64, hex};
@@ -114,6 +114,9 @@ pub struct EntryFile {
     pub background: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// As in `plugin.json`: 应用 lists the entries that have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<App>,
     /// What the store's page of it shows ([`Page`]), as written: one that is off its shape leaves the entry without a page.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub page: Value,
@@ -142,6 +145,7 @@ pub struct Entry {
     pub panel: bool,
     pub background: bool,
     pub icon: Option<String>,
+    pub app: Option<App>,
     pub page: Option<Page>,
     pub url: String,
     pub size: u64,
@@ -168,6 +172,7 @@ impl Entry {
             panel: self.panel,
             background: self.background,
             icon: self.icon.clone(),
+            app: self.app.clone(),
             page: self.page.as_ref().and_then(|p| serde_json::to_value(p).ok()).unwrap_or_default(),
             package: PackageFile { url: self.url.clone(), size: self.size, sha256: hex::encode(&self.sha256) },
         }
@@ -257,6 +262,7 @@ fn as_manifest(e: &EntryFile) -> Manifest {
         background: e.background,
         large: false,
         icon: None,
+        app: e.app.clone(),
     }
 }
 
@@ -296,6 +302,7 @@ fn check_entry(e: &EntryFile, releases: &str, seen: &[Entry]) -> Result<Entry, E
         panel: p.panel,
         background: p.background,
         icon: e.icon.clone(),
+        app: p.app,
         // A list would be read as the fields in their order.
         page: Some(&e.page).filter(|page| page.is_object()).and_then(|page| Page::deserialize(page).ok()).filter(|p| p.check(&|url| is_asset(releases, url)).is_ok()),
         url: e.package.url.clone(),
@@ -369,6 +376,7 @@ mod tests {
             panel: true,
             background: false,
             icon: None,
+            app: None,
             page: Value::Null,
             package: PackageFile { url: format!("{R}/download/{id}-v{version}/{id}-{version}.zip"), size: 1234, sha256: "ab".repeat(32) },
         }
@@ -383,6 +391,17 @@ mod tests {
         assert_eq!(index_url(R), "https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/index.json");
         assert_eq!(signature_url(R), "https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/index.json.sig");
         assert_eq!(index_url("http://127.0.0.1:9/r"), "http://127.0.0.1:9/r/download/store-index/index.json");
+    }
+
+    #[test]
+    fn an_entry_of_an_app_says_so_and_is_held_to_the_manifests_rules() {
+        let app = |tools: &[&str]| Some(App { service: "gmail".into(), tools: tools.iter().map(|t| t.to_string()).collect() });
+        let with = |tools: &[&str]| decode(&encode(&file(vec![EntryFile { app: app(tools), ..entry("gmail", "0.1.0") }])), R);
+        let listed = with(&["GMAIL_FETCH_EMAILS"]).unwrap().plugins.remove(0);
+        assert_eq!(listed.app, app(&["GMAIL_FETCH_EMAILS"]));
+        assert_eq!(listed.to_file().app, listed.app);
+        assert_eq!(with(&[]), Err(Refusal::Entry { at: 0, id: "gmail".into(), why: EntryRefusal::Manifest(manifest::Refusal::App) }));
+        assert!(!encode(&file(vec![entry("echo", "0.1.0")])).contains("\"app\""));
     }
 
     #[test]

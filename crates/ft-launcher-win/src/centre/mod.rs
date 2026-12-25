@@ -13,6 +13,7 @@
 
 mod account;
 pub mod appearance;
+pub mod apps;
 pub mod command_hotkeys;
 pub mod commands;
 pub mod general;
@@ -84,6 +85,8 @@ const RUNNING_EVERY_MS: u32 = 2000;
 
 /// The account's threads found something.
 const WM_CENTRE_ACCOUNT: u32 = WM_APP + 32;
+/// The threads of 应用 found something.
+const WM_CENTRE_APPS: u32 = WM_APP + 37;
 /// An icon of a list row was loaded.
 const WM_CENTRE_ICON: u32 = WM_APP + 33;
 
@@ -317,6 +320,7 @@ fn ready(handle: CentreHandle) {
     CENTRE.with(|c| *c.borrow_mut() = Some(handle));
     sync_input_method();
     account::start();
+    apps::start();
     log("centre: made");
 }
 
@@ -384,6 +388,11 @@ impl Waker {
         self.post(WM_CENTRE_ACCOUNT)
     }
 
+    /// The threads of 应用 have news.
+    fn apps(&self) -> bool {
+        self.post(WM_CENTRE_APPS)
+    }
+
     fn post(&self, msg: u32) -> bool {
         // SAFETY: a post by value; it carries no pointer, so a window that is gone loses nothing.
         self.0 != 0 && unsafe { PostMessageW(Some(HWND(self.0 as *mut _)), msg, WPARAM(0), LPARAM(0)) }.is_ok()
@@ -432,6 +441,12 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_CENTRE_ACCOUNT => {
             if account::arrived() {
+                dirty();
+            }
+            Some(LRESULT(0))
+        }
+        WM_CENTRE_APPS => {
+            if apps::arrived() {
                 dirty();
             }
             Some(LRESULT(0))
@@ -710,6 +725,12 @@ fn page_event(page: PageId, event: &Event) {
             guide::GuideSaid::TakeBack => hotkeys_take_back(),
             guide::GuideSaid::Done => dirty(),
         },
+        PageId::Apps => match apps::event(event) {
+            (_, Some(way)) => leads_to(way),
+            // An Esc the page has no use for is the window's, as anywhere else on it.
+            (false, None) if matches!(event, Event::Escape(_)) => on_told(Told::Ui(Event::Leave)),
+            _ => {}
+        },
         PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => {
             if let Some(way) = plugins::leads(event) {
                 leads_to(way);
@@ -722,7 +743,7 @@ fn page_event(page: PageId, event: &Event) {
 }
 
 /// Opens `address` in the person's browser, on a thread that may wait for it. `who` asks, for the log.
-#[cfg(not(feature = "desktop-tests"))]
+#[cfg(not(any(test, feature = "desktop-tests")))]
 pub(crate) fn open_address(_who: &str, address: &str) -> ft_actions_win::Outcome {
     use ft_actions_win::System as _;
     let _com = crate::util::Apartment::enter();
@@ -735,6 +756,12 @@ pub(crate) fn open_address(who: &str, address: &str) -> ft_actions_win::Outcome 
     use ft_actions_win::System as _;
     log(&format!("{who}: would open {address}"));
     ft_actions_win::Recorder::default().open_address(address)
+}
+
+/// Nor does a unit test.
+#[cfg(all(test, not(feature = "desktop-tests")))]
+pub(crate) fn open_address(_who: &str, _address: &str) -> ft_actions_win::Outcome {
+    ft_actions_win::Outcome::Done
 }
 
 /// To another of the plug-ins' pages, or to the input window with one of them up.
@@ -881,6 +908,10 @@ fn build_scene() -> Scene {
             let said = said.filter(|(slot, _)| *slot == Slot::Summon).map(|(_, text)| text);
             guide::items(SHOWN_HOTKEYS.with(|s| s.get()).as_ref(), screenshot::current().as_ref(), app.as_ref(), said, &mut items);
         }
+        PageId::Apps => {
+            drawn = apps::drawn(app.as_ref());
+            items = std::mem::take(&mut drawn.items);
+        }
         PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => {
             drawn = plugins::drawn();
             items = std::mem::take(&mut drawn.items);
@@ -958,6 +989,7 @@ fn listed(id: PageId) -> bool {
         PageId::Launcher | PageId::Account => true,
         PageId::Screenshot => screenshot::installed(),
         PageId::Guide => GUIDE.with(|g| g.get().is_some()),
+        PageId::Apps => apps::installed() && plugins::installed(),
         PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => plugins::installed(),
         PageId::General => GENERAL.with(|g| g.get().is_some()),
         PageId::Appearance => APPEARANCE.with(|a| a.get().is_some()),
@@ -1386,6 +1418,7 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         PageId::Launcher | PageId::Account => true,
         PageId::Screenshot => screenshot::installed(),
         PageId::Guide => hotkeys.is_some(),
+        PageId::Apps => apps::installed() && plugins::installed(),
         PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => plugins::create(id, visit.is_some()),
         PageId::Clipboard | PageId::Actions | PageId::ActionSettings | PageId::Data | PageId::About => more::create(id),
     };
@@ -1445,6 +1478,7 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         | PageId::PluginPage
         | PageId::PluginsInstalled => {}
         PageId::Account => account::enter(),
+        PageId::Apps => apps::enter(),
     }
     if on_hotkeys(id) {
         hotkeys_retry();
@@ -1535,6 +1569,7 @@ fn hide_now() {
     }
     more::forget();
     plugins::leave();
+    apps::leave();
     guide_watch(false);
     watch(RUNNING_TIMER, RUNNING_EVERY_MS, false);
     // Sketch 3.2: the window's going ends a recording, on every path.
@@ -1637,6 +1672,19 @@ pub fn install_account(data_dir: &std::path::Path, user_agent: String) {
     account::install(data_dir, user_agent);
 }
 
+/// Installs what 应用 signs in and connects with; from then on the window lists it. Called once, before the window is made.
+pub fn install_apps(apps: crate::composio::Apps) {
+    apps::install(apps);
+}
+
+/// 应用, if it is shown, says how the service of plug-in `id` is connected.
+pub fn show_app(id: &str) {
+    if shows(PageId::Apps) {
+        apps::show(id);
+        dirty();
+    }
+}
+
 /// Installs the 常规 page's hooks; from then on the window lists 常规. Called once, before the message loop.
 pub fn install_general(hooks: GeneralHooks) {
     GENERAL.with(|g| g.set(Some(hooks)));
@@ -1676,6 +1724,7 @@ pub fn install_plugins(hooks: plugins::PluginsHooks) {
 /// The store's state changed (an index or a package came back, the switch moved): a 插件 page shows it, if one is
 /// shown, and 常规's switch follows.
 pub fn plugins_changed() {
+    apps::plugins_changed();
     let Some(page) = shown_page() else { return };
     if plugins::is_plugins(page) {
         plugins::refresh();
@@ -1686,7 +1735,7 @@ pub fn plugins_changed() {
     } else if page == PageId::General {
         general::refresh();
         dirty();
-    } else if page == PageId::Guide {
+    } else if matches!(page, PageId::Guide | PageId::Apps) {
         dirty();
     }
 }

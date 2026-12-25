@@ -64,18 +64,19 @@ impl Auto {
 }
 
 /// The entry `f` is brought up to without asking. Not a folder the store did not make, which is the person's own work;
-/// and not a version that starts to run all the time where the installed one does not, which the person confirms.
+/// and not a version that starts to run all the time where the installed one does not, or that does more with a service of
+/// the person's, which the person confirms.
 pub fn update_of<'a>(f: &Found, record: &Record, index: &'a [Entry]) -> Option<&'a Entry> {
     if !f.from_store(record) {
         return None;
     }
-    let (entry, background) = match &f.plugin {
-        Ok(p) => (catalog::update_for(p, index)?, p.background),
+    let (entry, background, app) = match &f.plugin {
+        Ok(p) => (catalog::update_for(p, index)?, p.background, p.app.as_ref()),
         // Made for an earlier host, so it never ran here. The same version may be listed again, built for this one.
-        Err(_) if f.outdated => (index.iter().find(|e| e.id == f.id && e.runnable() && f.outdated_version.is_some_and(|v| v <= e.version))?, false),
+        Err(_) if f.outdated => (index.iter().find(|e| e.id == f.id && e.runnable() && f.outdated_version.is_some_and(|v| v <= e.version))?, false, None),
         Err(_) => return None,
     };
-    (!catalog::moves_to_background(background, entry)).then_some(entry)
+    (!catalog::moves_to_background(background, entry) && !catalog::asks_for_more(app, entry)).then_some(entry)
 }
 
 #[cfg(test)]
@@ -83,7 +84,7 @@ mod tests {
     use super::*;
     use crate::install::folder_name;
     use crate::package::tests::{entry_of, manifest};
-    use ft_plugin_core::manifest::{self, Manifest};
+    use ft_plugin_core::manifest::{self, App, Manifest};
 
     const HOUR: u64 = 60 * 60;
 
@@ -174,6 +175,21 @@ mod tests {
         assert_eq!(update_of(&old, &r, &stays), None);
         let already = Found { plugin: Ok(manifest::check(&made("echo", "0.1.0", true)).unwrap()), ..old };
         assert!(update_of(&already, &r, &stays).is_some());
+    }
+
+    #[test]
+    fn a_version_that_does_more_with_a_service_waits_for_the_person() {
+        let with = |version: &str, tools: &[&str]| {
+            let app = App { service: "gmail".into(), tools: tools.iter().map(|t| t.to_string()).collect() };
+            Manifest { app: Some(app), ..made("echo", version, false) }
+        };
+        let old = found("echo", "0.1.0");
+        let r = placed(std::slice::from_ref(&old));
+        assert_eq!(update_of(&old, &r, &[entry_of(&with("0.2.0", &["A"]))]), None, "it becomes an app");
+        let app = Found { plugin: Ok(manifest::check(&with("0.1.0", &["A", "B"])).unwrap()), ..old };
+        assert_eq!(update_of(&app, &r, &[entry_of(&with("0.2.0", &["A", "C"]))]), None, "a tool it did not have");
+        assert!(update_of(&app, &r, &[entry_of(&with("0.2.0", &["B"]))]).is_some(), "fewer");
+        assert!(update_of(&app, &r, &[entry("echo", "0.2.0", false)]).is_some(), "none any more");
     }
 
     #[test]
