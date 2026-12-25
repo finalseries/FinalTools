@@ -26,7 +26,9 @@ jobs:
   # build ("except"): .github/ci/test-group.ps1 builds once, then runs the chosen programs one after another, as
   # `cargo test` does. The clipboard crate's `h_vectors` (90 s on its own) gets a machine of its own; every other
   # program of that crate, including a new test file, lands in "clip". "rest" builds every crate not named by
-  # another job, so a new crate is tested without a change here. Jobs of one build share a cache ("cache").
+  # another job, so a new crate is tested without a change here; its `--exclude` list must name exactly the crates
+  # of the other jobs, so a crate taken out of one of them leaves that list too, or no job tests it. Jobs of one
+  # build share a cache ("cache").
   group:
     strategy:
       fail-fast: false            # like --no-fail-fast: one run shows every failure

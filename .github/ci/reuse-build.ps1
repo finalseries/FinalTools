@@ -117,7 +117,7 @@ $rebuilt = @{}
 $everything = $false
 if ($was.Count -gt 0) {
     foreach ($path in $now.Keys) {
-        if ($was.ContainsKey($path) -or -not $path.EndsWith('.rs')) { continue }
+        if ($was.ContainsKey($path) -or -not $path.EndsWith('.rs', [System.StringComparison]::OrdinalIgnoreCase)) { continue }   # the file system does not mind the case either
         $dir = Get-CrateDir $path
         if ($null -eq $dir) { $everything = $true; Write-Host "new source file $path belongs to no crate; everything is rebuilt" }
         else { $rebuilt[$dir] = $true; Write-Host "new source file ${path}: the crate in '$dir' is rebuilt" }
