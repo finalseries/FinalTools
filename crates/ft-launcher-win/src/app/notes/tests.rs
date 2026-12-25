@@ -253,7 +253,10 @@ fn a_picture_on_its_way_to_a_file_holds_the_end() {
     let export = |done: bool| {
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let file = std::thread::spawn(move || wait.recv().is_ok() && done);
-        on(|n| n.saving_as.push(file));
+        on(|n| {
+            let number = n.next_number();
+            n.saving_as.push((number, file));
+        });
         go
     };
     let slow = export(true);
@@ -266,8 +269,19 @@ fn a_picture_on_its_way_to_a_file_holds_the_end() {
         bad.send(()).unwrap();
     });
     assert!(!flush(WITHIN), "it failed");
-    assert!(flush(WITHIN), "that was said");
+    assert!(flush(WITHIN), "once");
     later.join().unwrap();
+    // It failed before the notes were written: the window has not told yet.
+    export(false).send(()).unwrap();
+    while !on(|n| n.saving_as[0].1.is_finished()).unwrap() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!flush(WITHIN));
+    // The window told: the person knows.
+    export(false).send(()).unwrap();
+    let number = on(|n| n.number).unwrap();
+    on_news(News::NotSavedAs(number));
+    assert!(flush(WITHIN));
 }
 
 /// REQ-1120: of two pictures copied one after the other the second stays, and nothing of another program is replaced.

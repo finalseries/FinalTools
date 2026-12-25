@@ -5,7 +5,7 @@
 
 use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
-use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardOwner, OpenClipboard, SetClipboardData};
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE};
@@ -30,20 +30,21 @@ pub enum Seen {
 /// after the clipboard was emptied, which leaves it empty (SAFE-305's exception).
 pub fn write_text(text: &str, go: &dyn Fn() -> bool, seen: &dyn Fn(Seen)) -> Outcome {
     let bytes: Vec<u8> = text.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect();
-    write(CF_UNICODETEXT.0 as u32, &bytes, go, seen)
+    write(CF_UNICODETEXT.0 as u32, &bytes, go, seen).0
 }
 
-/// [`write_text`] for a picture: a packed bitmap, its header first (`CF_DIB`).
-pub fn write_bitmap(dib: &[u8], go: &dyn Fn() -> bool) -> Outcome {
+/// [`write_text`] for a picture: a packed bitmap, its header first (`CF_DIB`). With `Done` comes the clipboard's number for
+/// this write, or `None` when something else is there already.
+pub fn write_bitmap(dib: &[u8], go: &dyn Fn() -> bool) -> (Outcome, Option<u32>) {
     write(CF_DIB.0 as u32, dib, go, &|_| ())
 }
 
-fn write(format: u32, bytes: &[u8], go: &dyn Fn() -> bool, seen: &dyn Fn(Seen)) -> Outcome {
+fn write(format: u32, bytes: &[u8], go: &dyn Fn() -> bool, seen: &dyn Fn(Seen)) -> (Outcome, Option<u32>) {
     // SAFETY: a message-only window of a system class, destroyed below on every path.
     let window = unsafe {
         CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None)
     };
-    let Ok(window) = window else { return Outcome::Failed(Failure::ClipboardBusy) };
+    let Ok(window) = window else { return (Outcome::Failed(Failure::ClipboardBusy), None) };
     let outcome = match block(bytes) {
         Some(block) => {
             let outcome = hand_over(window, format, block, go, seen);
@@ -57,11 +58,22 @@ fn write(format: u32, bytes: &[u8], go: &dyn Fn() -> bool, seen: &dyn Fn(Seen)) 
         }
         None => Outcome::Failed(Failure::ClipboardBusy),
     };
+    let number = (outcome == Outcome::Done).then(|| number_of(window)).flatten();
     // SAFETY: our own window, created above on this thread.
     unsafe {
         let _ = DestroyWindow(window);
     }
-    outcome
+    (outcome, number)
+}
+
+/// The clipboard's number while it holds what `window` put there. Closing the clipboard still changes the number, so it is read
+/// after that; and `window` owns the clipboard until it is emptied for another, so the number was its own if it does after it.
+fn number_of(window: HWND) -> Option<u32> {
+    // SAFETY: plain queries.
+    unsafe {
+        let number = GetClipboardSequenceNumber();
+        GetClipboardOwner().is_ok_and(|owner| owner == window).then_some(number)
+    }
 }
 
 /// The bytes in a movable global block, or `None` when it cannot be made.

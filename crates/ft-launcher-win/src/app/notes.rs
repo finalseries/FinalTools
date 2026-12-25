@@ -64,10 +64,10 @@ const ROW_TEXT: usize = 120;
 enum News {
     Loaded { folders: Option<Vec<Folder>>, notes: Vec<(Head, Vec<Line>, Index)>, unusable: Vec<(PathBuf, Unusable)> },
     Keeper(Told),
-    /// A picture is on the clipboard, whose number is this now, or why not.
-    Copied(u64, Result<u32, &'static str>),
-    /// The file for 另存为 was not written.
-    NotSavedAs,
+    /// A picture is on the clipboard with this number, or was when there is none, or why not.
+    Copied(u64, Result<Option<u32>, &'static str>),
+    /// This file of [`State::saving_as`] was not written.
+    NotSavedAs(u64),
 }
 
 type Mailbox = Arc<Mutex<VecDeque<News>>>;
@@ -105,6 +105,14 @@ const UNREADABLE: u32 = 2;
 const SAID: u32 = 3;
 const TRASHED: u32 = 4;
 
+/// Pictures that were asked for.
+struct Wanted {
+    note: NoteId,
+    place: PicturePlace,
+    /// What is said already of the others that were chosen with them.
+    left_out: String,
+}
+
 struct State {
     desk: Desk,
     /// `None` when its thread could not be started: then nothing can be saved, and the window says so.
@@ -124,13 +132,13 @@ struct State {
     foot: Foot,
     failing: bool,
     /// The pictures that are being read, with the note each request is for.
-    asked: HashMap<u64, (NoteId, PicturePlace)>,
+    asked: HashMap<u64, Wanted>,
     copied: (u64, CopiedPicture),
     copies: Arc<Copies>,
     /// The files that 另存为 is writing.
-    saving_as: Vec<JoinHandle<bool>>,
-    /// What the last choice of files left out without a name, until the others are in the note.
-    left_out: Option<String>,
+    saving_as: Vec<(u64, JoinHandle<bool>)>,
+    /// What is to be said of the choice of files that begins with this one, until they are asked for.
+    left_out: Option<(PathBuf, String)>,
     /// When the notes whose days are over were looked for last.
     expired: u64,
     kept: Kept,
@@ -199,7 +207,9 @@ impl State {
         for job in jobs {
             match &self.keeper {
                 Some(keeper) => keeper.run(job),
-                None => drop(self.done(job.task(), false)),
+                None => {
+                    self.done(job.task(), false);
+                }
             }
         }
         some
@@ -376,7 +386,10 @@ impl NoteHost for NoteShown {
             let Some(note) = n.desk.shown() else { return };
             let number = n.next_number();
             n.desk.saving().picture_arriving();
-            n.asked.insert(number, (note, place));
+            let first = sources.first();
+            let left_out = n.left_out.take_if(|(file, _)| matches!(first, Some(Source::File(path)) if path == file));
+            let left_out = left_out.map_or(String::new(), |(_, text)| text);
+            n.asked.insert(number, Wanted { note, place, left_out });
             match &n.keeper {
                 Some(keeper) => keeper.take_in(number, sources),
                 None => deliver(&n.mailbox, handles().hwnd.0 as isize, News::Keeper(Told::Taken(number, not_kept(sources)))),
@@ -436,9 +449,8 @@ impl State {
                     let until = Instant::now() + COPY_WITHIN;
                     let go = || copies.latest.load(Ordering::SeqCst) == number && is_free(clipboard_number(), before, *wrote) && Instant::now() < until;
                     match ft_actions_win::write_bitmap(&bitmap, &go) {
-                        ActionOutcome::Done => {
-                            let now = clipboard_number();
-                            *wrote = Some(now);
+                        (ActionOutcome::Done, now) => {
+                            *wrote = now;
                             Ok(now)
                         }
                         _ => Err(words::NOT_COPIED),
@@ -613,22 +625,24 @@ fn on_news(news: News) {
                 if n.copied.0 != number || n.copied.1 == CopiedPicture::No {
                     return None;
                 }
-                n.copied.1 = result.map_or(CopiedPicture::No, CopiedPicture::There);
+                n.copied.1 = result.ok().flatten().map_or(CopiedPicture::No, CopiedPicture::There);
                 result.err()
             });
             if let Some(why) = failed.flatten() {
                 say(why);
             }
         }
-        News::NotSavedAs => say(words::NOT_SAVED_AS),
+        News::NotSavedAs(number) => {
+            on(|n| n.saving_as.retain(|(file, _)| *file != number));
+            say(words::NOT_SAVED_AS);
+        }
     }
 }
 
 /// REQ-1116: the copies of the pictures that are good are on the disk. They go into the note they were asked for, which may not
 /// be the one shown any more.
 fn arrived(number: u64, taken: Taken) {
-    let Some((note, place)) = on(|n| n.asked.remove(&number)).flatten() else { return };
-    let left_out = on(|n| n.left_out.take()).flatten().unwrap_or_default();
+    let Some(Wanted { note, place, left_out }) = on(|n| n.asked.remove(&number)).flatten() else { return };
     if let Some(text) = words::refused(&taken.refused) {
         say(&format!("{left_out}{text}"));
     }
@@ -700,24 +714,29 @@ fn mark() {
 /// Puts everything on the disk, and waits for that no longer than `within`. False when something is not there then: it is
 /// tried again and again as before.
 pub(super) fn flush(within: Duration) -> bool {
-    let until = Instant::now() + within;
-    let notes = flush_notes(until);
-    // Both have their chance, whatever became of the other.
-    flush_files(until) && notes
+    flush_each(within) == Flushed { notes: true, files: true }
 }
 
-/// The files that 另存为 is writing. False when one of them failed now, or is not done.
-fn flush_files(until: Instant) -> bool {
-    // Of one that failed before, the window has told.
-    let mut files = on(|n| std::mem::take(&mut n.saving_as)).unwrap_or_default();
-    files.retain(|file| !file.is_finished());
-    while files.iter().any(|file| !file.is_finished()) && Instant::now() < until {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Flushed {
+    notes: bool,
+    /// What 另存为 writes. False when a file is not done, or failed and the window has not told so before.
+    files: bool,
+}
+
+fn flush_each(within: Duration) -> Flushed {
+    let until = Instant::now() + within;
+    // Taken first: one that fails while the notes are written counts.
+    let files = on(|n| std::mem::take(&mut n.saving_as)).unwrap_or_default();
+    let notes = flush_notes(until);
+    while files.iter().any(|(_, file)| !file.is_finished()) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let (done, left): (Vec<_>, Vec<_>) = files.into_iter().partition(JoinHandle::is_finished);
+    let (done, left): (Vec<_>, Vec<_>) = files.into_iter().partition(|(_, file)| file.is_finished());
     let all = left.is_empty();
     on(|n| n.saving_as.extend(left));
-    done.into_iter().fold(all, |all, file| file.join().unwrap_or(false) && all)
+    let files = done.into_iter().fold(all, |all, (_, file)| file.join().unwrap_or(false) && all);
+    Flushed { notes, files }
 }
 
 fn flush_notes(until: Instant) -> bool {
@@ -745,28 +764,26 @@ pub(super) fn unsaved() -> bool {
 
 /// The window is open, or something is not saved: no update is installed by itself then (SAFE-1107).
 pub(super) fn holds_update() -> bool {
-    is_open() || unsaved() || on(|n| n.saving_as.iter().any(|file| !file.is_finished())).unwrap_or(false)
+    is_open() || unsaved() || on(|n| n.saving_as.iter().any(|(_, file)| !file.is_finished())).unwrap_or(false)
 }
 
 /// REQ-1136: whether the program may end now. It asks the person when something cannot be saved.
 pub(super) fn may_close() -> bool {
-    may_leave(words::QUIT_TITLE, [words::QUIT_UNSAVED, words::QUIT_FILE], words::QUIT)
+    may_leave(words::QUIT_TITLE, "现在退出", words::QUIT)
 }
 
 /// [`may_close`], for the installer that the person has asked for.
 pub(super) fn may_update() -> bool {
-    may_leave(words::UPDATE_TITLE, [words::UPDATE_UNSAVED, words::UPDATE_FILE], words::UPDATE)
+    may_leave(words::UPDATE_TITLE, "更新会关闭 FinalTools", words::UPDATE)
 }
 
-/// The first text is for a note, the second for a picture's file that the person asked for.
-fn may_leave(title: &str, texts: [&str; 2], ok: &str) -> bool {
+fn may_leave(title: &str, when: &str, ok: &str) -> bool {
     // The question's own loop may bring the next ask to close.
     if ASKING.with(|a| a.replace(true)) {
         return false;
     }
-    let done = flush(FLUSH_WITHIN);
-    let text = texts[usize::from(!unsaved())];
-    let may = done || confirm(title, text, ok);
+    let done = flush_each(FLUSH_WITHIN);
+    let may = words::leaving(done.notes, done.files, when, ok).is_none_or(|text| confirm(title, &text, ok));
     ASKING.with(|a| a.set(false));
     if !may {
         log("notes: the program goes on, a note is not saved");
@@ -1434,18 +1451,18 @@ fn save_as(owner: HWND, picture: Picture) {
     let Some(to) = crate::dialogs::save_file(owner, "图片另存为", &format!("图片.{extension}"), "图片", extension) else { return };
     on(|n| {
         let (dir, mailbox, hwnd) = (n.dir.clone(), n.mailbox.clone(), handles().hwnd.0 as isize);
+        let number = n.next_number();
         // The place chosen may be slow.
         let save = move || {
             let saved = files::save_picture_as(&dir, &picture, std::path::Path::new(&to));
             if let Err(e) = &saved {
                 log(&format!("notes: a picture was not saved as a file ({:?})", e.kind()));
-                deliver(&mailbox, hwnd, News::NotSavedAs);
+                deliver(&mailbox, hwnd, News::NotSavedAs(number));
             }
             saved.is_ok()
         };
-        n.saving_as.retain(|file| !file.is_finished());
         match std::thread::Builder::new().name("notes: save as".into()).spawn(save) {
-            Ok(file) => n.saving_as.push(file),
+            Ok(file) => n.saving_as.push((number, file)),
             Err(_) => n.foot.said = Some(words::NOT_SAVED_AS.into()),
         }
     });
@@ -1459,7 +1476,7 @@ fn add_pictures(owner: HWND) {
     if picked.unreadable > 0 {
         let text = words::left_out(picked.unreadable);
         say(&text);
-        on(|n| n.left_out = (!picked.paths.is_empty()).then_some(text));
+        on(|n| n.left_out = picked.paths.first().map(|first| (first.into(), text)));
     }
     let files: Vec<Source> = picked.paths.into_iter().map(|path| Source::File(path.into())).collect();
     if let Some(window) = window().filter(|_| !files.is_empty()) {

@@ -15,12 +15,8 @@ pub(super) const NOT_SAVED_AS: &str = "图片没有存成文件。请换一个�
 pub(super) const TAKE_BACK: &str = "撤销";
 
 pub(super) const QUIT_TITLE: &str = "退出 FinalTools";
-pub(super) const QUIT_UNSAVED: &str = "有笔记没有保存成功。现在退出，没有保存的改动会丢失。确定退出吗？";
-pub(super) const QUIT_FILE: &str = "另存的图片还没有写完，或者没有写成。现在退出，那个文件可能不会出现。确定退出吗？";
 pub(super) const QUIT: &str = "退出";
 pub(super) const UPDATE_TITLE: &str = "更新 FinalTools";
-pub(super) const UPDATE_UNSAVED: &str = "有笔记没有保存成功。更新会关闭 FinalTools，没有保存的改动会丢失。确定更新吗？";
-pub(super) const UPDATE_FILE: &str = "另存的图片还没有写完，或者没有写成。更新会关闭 FinalTools，那个文件可能不会出现。确定更新吗？";
 pub(super) const UPDATE: &str = "更新";
 
 pub(super) const DELETE_TITLE: &str = "永久删除";
@@ -28,6 +24,17 @@ pub(super) const EMPTY_TITLE: &str = "清空最近删除";
 pub(super) const EMPTY: &str = "清空";
 pub(super) const FOLDER_TITLE: &str = "删除文件夹";
 pub(super) const DELETE: &str = "删除";
+
+/// REQ-1136: what is lost when the program ends now. `None` when that is nothing.
+pub(super) fn leaving(notes: bool, files: bool, when: &str, ok: &str) -> Option<String> {
+    let (is, lost) = match (notes, files) {
+        (true, true) => return None,
+        (false, true) => ("有笔记没有保存成功", "没有保存的改动会丢失"),
+        (true, false) => ("另存的图片还没有写完，或者没有写成", "那个文件可能不会出现"),
+        (false, false) => ("有笔记没有保存成功，另存的图片也没有写完或没有写成", "没有保存的改动会丢失，那个文件也可能不会出现"),
+    };
+    Some(format!("{is}。{when}，{lost}。确定{ok}吗？"))
+}
 
 pub(super) fn trashed(count: usize) -> String {
     format!("已删除 {count} 条笔记，可以在「最近删除」里找到。")
@@ -118,6 +125,16 @@ pub(super) fn clipped(text: &str, most: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn everything_that_would_be_lost_is_named() {
+        let says = |notes, files| leaving(notes, files, "现在退出", QUIT);
+        assert_eq!(says(true, true), None);
+        assert_eq!(says(false, true).unwrap(), "有笔记没有保存成功。现在退出，没有保存的改动会丢失。确定退出吗？");
+        assert!(!says(true, false).unwrap().contains("笔记"));
+        let both = says(false, false).unwrap();
+        assert!(both.contains("笔记") && both.contains("图片"));
+    }
 
     #[test]
     fn every_picture_that_was_refused_has_its_reason() {
