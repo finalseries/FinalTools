@@ -237,7 +237,11 @@ const TELLING: usize = 12;
 /// stands first.
 fn telling_part(path: &str, others: &[String]) -> String {
     // One character for one, and a separator at both ends, so that a whole name is not found in a longer one.
-    let fold = |p: &str| format!("\\{p}\\").chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect::<Vec<char>>();
+    let small = |c: char| {
+        let mut to = c.to_lowercase();
+        if to.len() == 1 { to.next().unwrap_or(c) } else { c }
+    };
+    let fold = |p: &str| format!("\\{p}\\").chars().map(small).collect::<Vec<char>>();
     let others: Vec<String> = others.iter().map(|o| fold(o).into_iter().collect()).collect();
     let (shown, own) = (format!("\\{path}\\").chars().collect::<Vec<char>>(), fold(path));
     let alone = |a: usize, b: usize, others: &[String]| {
@@ -2526,6 +2530,8 @@ mod tests {
         let s = "字".repeat(16);
         let mut sets = vec![
             vec![format!("D:\\{same}甲"), format!("D:\\{same}乙"), format!("D:\\{same}甲丙\\字{same}甲")],
+            // A small letter of two characters.
+            ["İ", "i", "I\u{307}x"].map(|f| format!("D:\\abcdefghijkl\\{f}\\n.txt")).to_vec(),
             // The names have a `…` of their own.
             [format!("a…x…b{s}c\\a{s}b…x…c"), format!("a…b{s}x"), format!("x{s}b…c"), format!("a…b{s}c"), format!("a{s}b…c")].map(|p| format!("D:\\{p}\\n.txt")).to_vec(),
         ];
