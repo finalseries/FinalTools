@@ -25,53 +25,31 @@ env:
   LAUNCHER: ft-launcher-core ft-launcher-win
 
 jobs:
-  # EXPERIMENT (not for merging): the ten shards of #174 with the cached-build reuse of #173, on top of main's
-  # workflow (Affected, lint, no debug info). save-if is true only for the measurement.
+  # EXPERIMENT (not for merging): five test jobs (h_vectors alone, the rest of the clipboard crate, launcher, the
+  # screenshot and UI crates, the rest) with the cached-build reuse of #173, on top of main's workflow. save-if is
+  # true only for the measurement.
   group:
     strategy:
       fail-fast: false            # like --no-fail-fast: one run shows every failure
       matrix:
         include:
-          - group: clip-h-a
+          - group: clip-h
             cache: clip
             builds: -p ft-clip-win
             only: ft-clip-win/h_vectors
-            filter: cr_05_rounds_0
-          - group: clip-h-b
-            cache: clip
-            builds: -p ft-clip-win
-            only: ft-clip-win/h_vectors
-            filter: --skip cr_05_rounds_0
-          - group: clip-kill
-            cache: clip
-            builds: -p ft-clip-win
-            only: ft-clip-win/kill
           - group: clip
             cache: clip
             builds: -p ft-clip-win
-            except: ft-clip-win/h_vectors,ft-clip-win/kill
-          - group: launcher-core
-            cache: launcher-core
-            builds: -p ft-launcher-core
-          - group: launcher-win
-            cache: launcher-win
-            builds: -p ft-launcher-win;-p finaltools --bin finaltools --test version_resource
-          - group: shot-a
-            cache: shot
-            builds: -p ft-shot-core -p ft-screenshot
-            except: ft-screenshot/ft-screenshot,ft-screenshot/clipboard
-          - group: shot-b
-            cache: shot
-            builds: -p ft-shot-core -p ft-screenshot
-            only: ft-screenshot/ft-screenshot,ft-screenshot/clipboard
-          - group: rest-a
+            except: ft-clip-win/h_vectors
+          - group: launcher
+            cache: launcher
+            builds: -p ft-launcher-core -p ft-launcher-win;-p finaltools --bin finaltools --test version_resource
+          - group: ui
+            cache: ui
+            builds: -p ft-shot-core -p ft-screenshot -p ft-ui
+          - group: rest
             cache: rest
-            builds: --workspace --exclude finaltools --exclude ft-clip-win --exclude ft-launcher-core --exclude ft-launcher-win --exclude ft-shot-core --exclude ft-screenshot
-            only: lib,ft-clip-core/differential
-          - group: rest-b
-            cache: rest
-            builds: --workspace --exclude finaltools --exclude ft-clip-win --exclude ft-launcher-core --exclude ft-launcher-win --exclude ft-shot-core --exclude ft-screenshot
-            except: lib,ft-clip-core/differential
+            builds: --workspace --exclude finaltools --exclude ft-clip-win --exclude ft-launcher-core --exclude ft-launcher-win --exclude ft-shot-core --exclude ft-screenshot --exclude ft-ui
     name: group (${{ matrix.group }})
     runs-on: windows-latest
     timeout-minutes: 60
