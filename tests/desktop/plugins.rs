@@ -473,11 +473,16 @@ fn wait_panel(setup: &Setup, what: &str, pred: impl Fn(&PanelLines) -> bool) -> 
 
 /// The input window summoned with `text` typed into an empty box.
 fn typed(l: &Launcher, text: &str) {
+    emptied(l);
+    l.search(text);
+}
+
+/// The input window with nothing typed in it.
+fn emptied(l: &Launcher) {
     l.summon();
     send_keys(&[key_input(VK_CONTROL, false), key_input(VK_A, false), key_input(VK_A, true), key_input(VK_CONTROL, true)]);
     press(VK_BACK);
     l.wait("the box empty", |s| s.text.is_empty());
-    l.search(text);
 }
 
 /// The input window hidden (Esc until it is).
@@ -690,7 +695,7 @@ fn p07_a_plug_in_is_pinned_by_its_menu_and_opened_from_its_pin() {
         std::fs::write(from.join("echo.exe"), echo_program()).unwrap();
         from
     });
-    let (id, keyword, _) = placed(&setup, &from);
+    let (id, keyword, name) = placed(&setup, &from);
     let exe = setup.root.0.join("Apps").join("ft-tool.exe");
     probe_copy(&exe);
     let mut user = UserData::default();
@@ -748,6 +753,31 @@ fn p07_a_plug_in_is_pinned_by_its_menu_and_opened_from_its_pin() {
         l.wait("the menu closed", |s| s.menu.is_none());
         hidden(&l);
     }
+
+    // 停用 while its panel is open: the panel closes and its pin goes with it, but is kept; 启用 brings it back.
+    let has_pin = |s: &State| s.actions.iter().any(|a| a.kind == format!("plugin|{id}"));
+    open_page(&l, &setup, text::INSTALLED);
+    wait_store(&l, &setup, "it is listed", |s| s.plugins.iter().any(|p| p[0] == id && p[2] == "on"));
+    choose(&l, ids::INSTALLED_LIST, 0);
+    query(&l, &setup, "its details", |m| headed(m, &name));
+    emptied(&l);
+    l.wait("its pin in the empty box", |s| s.text.is_empty() && has_pin(s));
+    press(VK_RETURN);
+    wait_panel(&setup, "its panel from the pin again", |p| p.panel.as_deref() == Some(id.as_str()));
+    click(&l, ids::ENABLE);
+    wait_store(&l, &setup, "disabled", |s| s.plugins.iter().any(|p| p[0] == id && p[2] == "off"));
+    wait_panel(&setup, "its panel closed", |p| p.panel.is_none());
+    if !l.shown() {
+        l.summon();
+    }
+    l.wait("no pin while it is disabled", |s| s.text.is_empty() && !has_pin(s));
+    capture_input(&l, "no-pin-while-disabled");
+    assert!(pinned(), "the pin is kept");
+    click(&l, ids::ENABLE);
+    wait_store(&l, &setup, "enabled again", |s| s.plugins.iter().any(|p| p[0] == id && p[2] == "on"));
+    l.wait("its pin again", |s| has_pin(s));
+    hidden(&l);
+    close_settings(&l);
 
     typed(&l, &keyword);
     wait_panel(&setup, "its row again", |p| p.rows == 1 && p.selected == Some(0));

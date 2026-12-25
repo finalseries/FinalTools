@@ -563,12 +563,15 @@ pub(super) fn end_plugin(id: &str) {
 /// What a change of the plug-ins did to the panel, drawn: the panel left when it closed, otherwise the rows for the
 /// text in the box made again (their selection too) when they changed.
 fn plugin_outcome(out: plugins::Outcome) {
+    // Those that can be pinned first: a plug-in that is gone takes its open panel with it, and its pin too.
+    if out.rows_changed {
+        with(|a| a.session.replace_plugins(a.plugins.pinnable()));
+    }
     if out.closed {
         leave_panel();
     } else {
         if out.rows_changed {
             with(|a| {
-                a.session.replace_plugins(a.plugins.pinnable());
                 if !a.plugins.is_open() {
                     let text = a.session.text().to_string();
                     a.plugins.text_changed(&text);

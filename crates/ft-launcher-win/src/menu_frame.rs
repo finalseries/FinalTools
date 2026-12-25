@@ -5,7 +5,7 @@ use windows::core::BOOL;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateSolidBrush, DeleteObject, ExcludeClipRect, FillRect, GetWindowDC, ReleaseDC, RestoreDC, SaveDC, SetPixelV, HDC,
+    ClientToScreen, CreateSolidBrush, DeleteObject, ExcludeClipRect, FillRect, FrameRect, GetWindowDC, ReleaseDC, RestoreDC, SaveDC, SetPixelV, HDC,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -33,22 +33,46 @@ impl Frame {
         if found.is_invalid() {
             return None;
         }
-        let back = background.colorref().0;
-        // SAFETY: a window of this thread; the subclass keeps no pointer, only a colour.
-        if !unsafe { SetWindowSubclass(found, Some(frame_proc), SUBCLASS, back as usize) }.as_bool() {
+        let frame = Frame(found);
+        // Before Windows 11 both calls fail: the menu has square corners, and its border is drawn here.
+        set(found, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND);
+        let system_border = set(found, DWMWA_BORDER_COLOR, &border.colorref().0);
+        let look = Look { back: background.colorref(), border: (!system_border).then(|| border.colorref()) };
+        // SAFETY: a window of this thread; the subclass keeps no pointer, only the colours.
+        if !unsafe { SetWindowSubclass(found, Some(frame_proc), SUBCLASS, look.packed()) }.as_bool() {
             return None;
         }
-        // Before Windows 11 both calls fail, and the menu has square corners.
-        set(found, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND);
-        set(found, DWMWA_BORDER_COLOR, &border.colorref().0);
         // The system drew its frame before the first item.
         // SAFETY: the window's own device context, released here.
         unsafe {
             let hdc = GetWindowDC(Some(found));
-            paint(found, hdc, COLORREF(back));
+            paint(found, hdc, look);
             ReleaseDC(Some(found), hdc);
         }
-        Some(Frame(found))
+        Some(frame)
+    }
+}
+
+/// The colours around the items, as the subclass keeps them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Look {
+    back: COLORREF,
+    /// `None` where the system draws it.
+    border: Option<COLORREF>,
+}
+
+impl Look {
+    const BORDER: u64 = 1 << 63;
+
+    fn packed(self) -> usize {
+        let border = self.border.map_or(0, |b| Look::BORDER | u64::from(b.0) << 32);
+        (border | u64::from(self.back.0)) as usize
+    }
+
+    fn unpacked(kept: usize) -> Look {
+        let kept = kept as u64;
+        let border = (kept & Look::BORDER != 0).then_some(COLORREF((kept >> 32) as u32 & 0x00FF_FFFF));
+        Look { back: COLORREF(kept as u32), border }
     }
 }
 
@@ -67,9 +91,10 @@ impl Drop for Frame {
     }
 }
 
-fn set<T>(hwnd: HWND, what: DWMWINDOWATTRIBUTE, value: &T) {
+/// Whether this Windows took it.
+fn set<T>(hwnd: HWND, what: DWMWINDOWATTRIBUTE, value: &T) -> bool {
     // SAFETY: the value outlives the call, which is told its size.
-    let _ = unsafe { DwmSetWindowAttribute(hwnd, what, std::ptr::from_ref(value).cast(), std::mem::size_of::<T>() as u32) };
+    unsafe { DwmSetWindowAttribute(hwnd, what, std::ptr::from_ref(value).cast(), std::mem::size_of::<T>() as u32) }.is_ok()
 }
 
 unsafe extern "system" fn menu_window(hwnd: HWND, found: LPARAM) -> BOOL {
@@ -85,18 +110,18 @@ unsafe extern "system" fn menu_window(hwnd: HWND, found: LPARAM) -> BOOL {
     false.into()
 }
 
-unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, back: usize) -> LRESULT {
+unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, look: usize) -> LRESULT {
     // SAFETY: the chain this procedure is in, on the window's thread.
     let r = unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
     match msg {
         // SAFETY: the window's own device context, released here.
         WM_NCPAINT => unsafe {
             let hdc = GetWindowDC(Some(hwnd));
-            paint(hwnd, hdc, COLORREF(back as u32));
+            paint(hwnd, hdc, Look::unpacked(look));
             ReleaseDC(Some(hwnd), hdc);
         },
         // While it fades in.
-        WM_PRINT => paint(hwnd, HDC(wp.0 as *mut _), COLORREF(back as u32)),
+        WM_PRINT => paint(hwnd, HDC(wp.0 as *mut _), Look::unpacked(look)),
         // SAFETY: taken off the window as it goes, as a subclass is to be.
         WM_NCDESTROY => unsafe {
             let _ = RemoveWindowSubclass(hwnd, Some(frame_proc), SUBCLASS);
@@ -107,7 +132,7 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 }
 
 /// All around the items, on a device context of the whole window.
-fn paint(hwnd: HWND, hdc: HDC, back: COLORREF) {
+fn paint(hwnd: HWND, hdc: HDC, look: Look) {
     if hdc.is_invalid() {
         return;
     }
@@ -121,9 +146,15 @@ fn paint(hwnd: HWND, hdc: HDC, back: COLORREF) {
         let (x, y) = (corner.x - all.left, corner.y - all.top);
         let saved = SaveDC(hdc);
         ExcludeClipRect(hdc, x, y, x + items.right, y + items.bottom);
-        let brush = CreateSolidBrush(back);
-        FillRect(hdc, &RECT { left: 0, top: 0, right: all.right - all.left, bottom: all.bottom - all.top }, brush);
+        let window = RECT { left: 0, top: 0, right: all.right - all.left, bottom: all.bottom - all.top };
+        let brush = CreateSolidBrush(look.back);
+        FillRect(hdc, &window, brush);
         let _ = DeleteObject(brush.into());
+        if let Some(border) = look.border {
+            let brush = CreateSolidBrush(border);
+            FrameRect(hdc, &window, brush);
+            let _ = DeleteObject(brush.into());
+        }
         let _ = RestoreDC(hdc, saved);
     }
 }
@@ -178,6 +209,40 @@ mod tests {
         assert_eq!(covered(0, 7, 8), 255, "the edge goes on straight from here");
         assert!((1..255).contains(&covered(2, 2, 8)), "{}", covered(2, 2, 8));
         assert!((0..8).all(|x| (0..8).all(|y| covered(x, y, 8) == covered(y, x, 8))));
+    }
+
+    #[test]
+    fn where_the_system_draws_no_border_the_menu_has_one_of_its_own() {
+        use windows::core::w;
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, GetPixel, SelectObject};
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_DLGFRAME, WS_POPUP};
+
+        let (back, border, items) = (COLORREF(0x0010_2030), COLORREF(0x00F0_E0D0), COLORREF(0x0000_FF00));
+        for look in [Look { back, border: None }, Look { back, border: Some(border) }, Look { back, border: Some(COLORREF(0)) }] {
+            assert_eq!(Look::unpacked(look.packed()), look);
+        }
+        // SAFETY: a window that is never shown and a picture, both of this test and gone at its end.
+        unsafe {
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_POPUP | WS_DLGFRAME, 0, 0, 40, 30, None, None, None, None).unwrap();
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let picture = CreateCompatibleBitmap(screen, 40, 30);
+            let before = SelectObject(dc, picture.into());
+            let drawn = |border| {
+                let brush = CreateSolidBrush(items);
+                FillRect(dc, &RECT { left: 0, top: 0, right: 40, bottom: 30 }, brush);
+                let _ = DeleteObject(brush.into());
+                paint(hwnd, dc, Look { back, border });
+                [(0, 0), (39, 29), (20, 0), (1, 1), (38, 28), (20, 15)].map(|(x, y)| GetPixel(dc, x, y))
+            };
+            assert_eq!(drawn(None), [back, back, back, back, back, items]);
+            assert_eq!(drawn(Some(border)), [border, border, border, back, back, items]);
+            SelectObject(dc, before);
+            let _ = DeleteObject(picture.into());
+            let _ = DeleteDC(dc);
+            ReleaseDC(None, screen);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 
     #[test]
