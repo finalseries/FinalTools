@@ -276,7 +276,9 @@ pages (`PageId::PluginStore`, `PageId::PluginPage`); 已安装 is a page of 管�
 rows: 全部 or 还没装的, how many there are and how long ago the list was fetched (or that a refresh failed), and a button that
 fetches it again. A row (`Item::Shelf`) has the icon, the name, one line (`Page::summary`, else the description), one button and a
 mark that it leads on. No version, no keywords: those are on the page. The button is 安装, 更新, 重新安装, or 打开, which brings the
-plug-in up in the input window; a plug-in that is turned off, or has no panel, has 管理 there. The line under the name says 需要更新
+plug-in up in the input window; a plug-in that is turned off, or has no panel, has 管理 there. 安装 and 重新安装 are an arrow
+down to a line in a circle and 更新 is two arrows round one (`Sign`), here and on the plug-in's page; the word comes up over it once a
+pointer rests on it. 打开 and 管理 are words. The line under the name says 需要更新
 FinalTools or 插件尚未更新 where that is why there is none. With no row to show, the page says why (fetching, not reached, the
 store off, nothing found) and offers 重试 or 清空搜索 where that helps. The source is said once, under the rows.
 
@@ -294,7 +296,8 @@ and the row; or to 已安装, whichever it was opened from.
 installs nothing. So every install and update there is two presses, never three, and nothing is fetched before the second. The
 version confirmed is the one shown; a list that lists another closes the question.
 
-What a step does stands on its plug-in's row and on its page: 下载中… in the button's place, then why it failed, or that it is
+What a step does stands on its plug-in's row and on its page: a ring that goes round in the button's place (下载中…, which stands
+still where the person turned 动画效果 off in Windows), then why it failed, or that it is
 installed and the keyword that opens it. It goes when another plug-in is asked about or another step begins; only a failure is
 still said when the page is next opened. While that row is not among those shown it stands over the rows, and never in both places.
 What is wrong whatever the plug-in (`PluginsNow::alerts`: `plugins.json` not read or not written, `disabled.txt` not read) stands at

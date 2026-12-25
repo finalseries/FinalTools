@@ -11,6 +11,8 @@ const WARE: f32 = 56.0;
 const WARE_ICON: f32 = 36.0;
 /// How round a tile's corners are, in parts of its side.
 const TILE_ROUND: f32 = 0.236;
+/// The least width of the button at a row's end; a sign stands in the middle of it, under and over the others.
+const ACT: f32 = 56.0;
 /// Where a row's texts begin, and the hairline over the row.
 const WARE_TEXT: f32 = 12.0 + WARE_ICON + 12.0;
 const HEAD_ICON: f32 = 48.0;
@@ -64,6 +66,8 @@ pub struct Act {
     pub label: String,
     pub strong: bool,
     pub enabled: bool,
+    /// Drawn in the label's place, which then comes up under the pointer.
+    pub sign: Option<Sign>,
 }
 
 /// The head of what a page is about.
@@ -201,12 +205,18 @@ impl Centre {
     /// The row's button, or how it stands.
     fn act(&self, id: Id, r: usize, act: &Act, look: &Look) -> AnyElement {
         let t = look.t;
+        let name = ("ft-ware-act", r);
+        if let Some(sign) = act.sign {
+            let host = self.host.clone();
+            let made = sign::button(name, (sign, &act.label), CONTROL, (act.strong, act.enabled), look, move |_| host.event(Event::Press(id, r)));
+            return div().flex_none().w(px(ACT)).flex().justify_center().child(made.debug_selector(move || format!("ft-ware-act-{id}-{r}")).occlude()).into_any_element();
+        }
         let base = |d: Stateful<Div>| {
             d.debug_selector(move || format!("ft-ware-act-{id}-{r}"))
                 // A press on it is not one on the row under it.
                 .occlude()
                 .flex_none()
-                .min_w(px(56.0))
+                .min_w(px(ACT))
                 .h(px(CARD_BUTTON))
                 .px(px(13.0))
                 .flex()
@@ -217,7 +227,6 @@ impl Centre {
                 .text_size(px(NOTE))
                 .line_height(px(NOTE_LINE))
         };
-        let name = ("ft-ware-act", r);
         if !act.enabled {
             return base(div().id(name)).border_1().border_color(t.line).text_color(t.disabled).child(shared(&act.label)).into_any_element();
         }

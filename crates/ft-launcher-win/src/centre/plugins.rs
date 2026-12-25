@@ -36,7 +36,7 @@ use ft_plugin_store::catalog::{self, Standing};
 use ft_plugin_store::index::Entry;
 use ft_plugin_store::record::{check_keywords, join_keywords, parse_keywords};
 use ft_plugin_store::text;
-use ft_ui::centre::{Act, Aside, Block, Fact, Hero, Mate, Sheet, Shot, Strip, Ware, SEARCH, SHEET};
+use ft_ui::centre::{Act, Aside, Block, Fact, Hero, Mate, Sheet, Shot, Sign, Strip, Ware, SEARCH, SHEET};
 use ft_ui::picture::Picture;
 
 use super::kit::{self, Button, Event, FieldText, Id, Item, Tone};
@@ -555,6 +555,11 @@ fn verb(standing: &Standing, broken: Option<&BrokenNow>) -> Option<&'static str>
     }
 }
 
+/// The sign the store has in the place of what [`verb`] gave: a plug-in brought here, or its newer version.
+fn sign(verb: &str) -> Sign {
+    if verb == text::UPDATE { Sign::Renew } else { Sign::Get }
+}
+
 fn verb_of(l: &Live, e: &Entry) -> Option<&'static str> {
     verb(&standing(&l.now, e), broken_of(&l.now, &e.id))
 }
@@ -990,11 +995,11 @@ fn ware(l: &Live, e: &Entry, standing: &Standing) -> Ware {
         _ => (summary(e).to_string(), Tone::Secondary),
     });
     let end = if now.busy_plugin.as_ref() == Some(&e.id) {
-        Some(Act { label: text::FETCHING.into(), ..Act::default() })
+        Some(Act { label: text::FETCHING.into(), sign: Some(Sign::Busy), ..Act::default() })
     } else if let Some(label) = verb(standing, broken_of(now, &e.id)) {
-        Some(Act { label: label.into(), strong: true, enabled: can_connect(now) })
+        Some(Act { label: label.into(), strong: false, enabled: can_connect(now), sign: Some(sign(label)) })
     } else {
-        installed_of(now, &e.id).map(|p| Act { label: if p.opens() { text::OPEN } else { text::MANAGE }.into(), strong: false, enabled: true })
+        installed_of(now, &e.id).map(|p| Act { label: if p.opens() { text::OPEN } else { text::MANAGE }.into(), strong: false, enabled: true, sign: None })
     };
     Ware { key: e.id.clone(), picture: icon(l, &e.id), icon: None, name: e.name.clone(), line, tone, end }
 }
@@ -1027,7 +1032,8 @@ fn page_items(l: &Live) -> Vec<Item> {
     let fetching = now.busy_plugin.as_ref() == Some(&e.id);
     let mut buttons: Vec<Button> = Vec::new();
     if let Some(label) = verb(&standing, broken) {
-        buttons.push(kit::strong_if(ids::GET, if fetching { text::FETCHING } else { label }, can_connect(now)));
+        let (label, sign) = if fetching { (text::FETCHING, Sign::Busy) } else { (label, sign(label)) };
+        buttons.push(Button { sign: Some(sign), ..kit::strong_if(ids::GET, label, can_connect(now)) });
     } else if installed.is_some_and(InstalledNow::opens) {
         buttons.push(kit::strong_if(ids::OPEN, text::OPEN, true));
     }
@@ -1564,11 +1570,11 @@ pub(crate) mod tests {
     }
 
     fn act_of(label: &str, enabled: bool) -> Option<Act> {
-        Some(Act { label: label.into(), strong: true, enabled })
+        Some(Act { label: label.into(), strong: false, enabled, sign: Some(if label == text::UPDATE { Sign::Renew } else { Sign::Get }) })
     }
 
     fn other(label: &str) -> Option<Act> {
-        Some(Act { label: label.into(), strong: false, enabled: true })
+        Some(Act { label: label.into(), strong: false, enabled: true, sign: None })
     }
 
     /// A group's name and its rows, each a name and a note.
@@ -1808,7 +1814,7 @@ pub(crate) mod tests {
             refresh();
             assert_eq!(asking(), None, "no confirm while a step runs");
             let rows = wares();
-            assert_eq!((&rows[0].end, &rows[1].end), (&Some(Act { label: text::FETCHING.into(), ..Act::default() }), &act_of(text::INSTALL, false)));
+            assert_eq!((&rows[0].end, &rows[1].end), (&Some(Act { label: text::FETCHING.into(), sign: Some(Sign::Busy), ..Act::default() }), &act_of(text::INSTALL, false)));
             assert_eq!((rows[0].line.as_str(), says(&text::downloading("echo tool"))), (text::downloading("echo tool").as_str(), 0));
             assert_eq!(drawn().items[0], kit::warn(text::STATE_UNKNOWN));
             did(Event::Press(ids::STORE_LIST, 1));

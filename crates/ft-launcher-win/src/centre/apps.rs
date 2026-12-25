@@ -510,9 +510,9 @@ fn composio_row(l: &Live) -> Ware {
     let end = if l.doing.as_ref().is_some_and(|d| d.of == COMPOSIO) {
         Act { label: text::DOING.into(), ..Act::default() }
     } else if signed_in {
-        Act { label: text::SIGNED_IN.into(), strong: false, enabled: true }
+        Act { label: text::SIGNED_IN.into(), strong: false, enabled: true, sign: None }
     } else {
-        Act { label: text::SIGN_IN.into(), strong: false, enabled: l.doing.is_none() && l.apps.there() }
+        Act { label: text::SIGN_IN.into(), strong: false, enabled: l.doing.is_none() && l.apps.there(), sign: None }
     };
     Ware { key: COMPOSIO.into(), picture: None, icon: Some(COMPOSIO_ICON), name: text::COMPOSIO.into(), line, tone, end: Some(end) }
 }
@@ -528,9 +528,9 @@ fn row(l: &Live, now: &PluginsNow, t: &Thing) -> Ware {
     let end = if l.doing.as_ref().is_some_and(|d| d.of == t.id) {
         Act { label: text::DOING.into(), ..Act::default() }
     } else if joined {
-        Act { label: text::JOINED.into(), strong: false, enabled: true }
+        Act { label: text::JOINED.into(), strong: false, enabled: true, sign: None }
     } else {
-        Act { label: text::JOIN.into(), strong: true, enabled: hindered.is_none() }
+        Act { label: text::JOIN.into(), strong: true, enabled: hindered.is_none(), sign: None }
     };
     Ware { key: t.id.clone(), picture: t.picture.clone(), icon: None, name: t.name.clone(), line, tone, end: Some(end) }
 }

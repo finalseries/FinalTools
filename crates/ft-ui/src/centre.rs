@@ -26,9 +26,11 @@ use crate::theme::{Theme, GLYPH_FONT, UI_FONT};
 
 mod roster;
 mod shop;
+mod sign;
 
 pub use roster::{Entering, KeyRow, Member, PickRow, Roster, RosterLine, Token};
 pub use shop::{Act, Aside, Block, Fact, Hero, Mate, Sheet, Shot, Strip, Ware, SHEET};
+pub use sign::Sign;
 
 /// The column of pages: its width, a row's height (a row with a second line is higher) and a group's name's.
 pub const NAV: f32 = 196.0;
@@ -141,11 +143,13 @@ pub struct Button {
     pub enabled: bool,
     /// What the page is there for: filled with the accent.
     pub strong: bool,
+    /// Drawn in the label's place, which then comes up under the pointer.
+    pub sign: Option<Sign>,
 }
 
 impl Button {
     pub fn new(id: Id, label: impl Into<String>) -> Button {
-        Button { id, label: label.into(), enabled: true, strong: false }
+        Button { id, label: label.into(), enabled: true, strong: false, sign: None }
     }
 }
 
@@ -614,6 +618,11 @@ impl CentreHandle {
     /// The window is hidden: the pictures of its list rows leave GPUI's atlas.
     pub fn drop_icons(&self) {
         self.soon(|this, window, _| this.drop_icons(window));
+    }
+
+    /// Whether what moves inside the window stands still: the person's own switch in the system.
+    pub fn set_still(&self, still: bool) {
+        self.soon(move |_, _, cx| cx.set_reduce_motion(still));
     }
 
     /// Whether the system rounds the native window's corners: the edge drawn follows them.
@@ -1323,6 +1332,17 @@ impl Centre {
         for b in buttons {
             let host = self.host.clone();
             let id = b.id;
+            if let Some(sign) = b.sign {
+                let side = if kind == Kind::Large { 32.0 } else { CONTROL };
+                let d = sign::button(("ft-button", id as usize), (sign, &b.label), side, (b.strong, b.enabled), look, move |_| host.event(Event::Click(id))).debug_selector(move || format!("ft-item-{id}"));
+                made.push(if b.enabled {
+                    let focus = self.buttons.entry(id).or_insert_with(|| button_focus(cx)).clone();
+                    d.track_focus(&focus).relative().children((self.reveal == Some(id)).then(|| into_sight(&self.scroll))).into_any_element()
+                } else {
+                    d.into_any_element()
+                });
+                continue;
+            }
             let base = |d: Stateful<Div>| {
                 let d = d.debug_selector(move || format!("ft-item-{id}")).flex_none().flex().items_center().justify_center().rounded_full().whitespace_nowrap();
                 match kind {
@@ -2385,6 +2405,8 @@ mod tests {
         named: Cell<Option<(Id, u32)>>,
         /// The way to the store under the column cannot be pressed.
         shut: Cell<bool>,
+        /// The rows' buttons, and the page's, are signs.
+        sign: Cell<Option<Sign>>,
         told: RefCell<Vec<Event>>,
     }
 
@@ -2414,7 +2436,7 @@ mod tests {
                         Item::Strip(Strip { id: 19, options: vec!["全部".to_string(), "还没装的".to_string()], button: Some(Button::new(18, "R")), ..Strip::default() }),
                         Item::Shelf {
                             id: SHELF,
-                            rows: (0..self.rows.get()).map(|r| Ware { key: r.to_string(), name: "名".repeat(90), line: "说明".repeat(90), end: Some(Act { label: "安装".to_string(), strong: true, enabled: true }), ..Ware::default() }).collect(),
+                            rows: (0..self.rows.get()).map(|r| Ware { key: r.to_string(), name: "名".repeat(90), line: "说明".repeat(90), end: Some(Act { label: "安装".to_string(), strong: true, enabled: self.sign.get() != Some(Sign::Busy), sign: self.sign.get() }), ..Ware::default() }).collect(),
                             empty: vec![note("没有"), Item::Buttons(vec![Button::new(NO, "清空")])],
                         },
                     ],
@@ -2425,7 +2447,7 @@ mod tests {
                     page: 1 + r as u32,
                     aside: self.beside.get().then(|| Aside { id: MATES, lead: Some(Button::new(LEAD, "全部")), groups: vec![("甲".to_string(), vec![Mate::default(); 2]), ("乙".to_string(), vec![Mate::default()])], selected: Some(1), foot: Some(('S', Button { enabled: !self.shut.get(), ..Button::new(STORE, "商店") })), ..Aside::default() }),
                     items: vec![
-                        Item::Hero(Hero { name: "名".to_string(), large: true, buttons: vec![Button::new(YES, "安装")], ..Hero::default() }),
+                        Item::Hero(Hero { name: "名".to_string(), large: true, buttons: vec![Button { sign: self.sign.get(), ..Button::new(YES, "安装") }], ..Hero::default() }),
                         Item::Shots { id: SHOTS, shots: vec![Shot::default(), Shot::default()] },
                         Item::About { blocks: vec![Block { lines: vec!["能".to_string(); 30], ..Block::default() }], facts: vec![Fact { text: "源代码".to_string(), link: Some(LINK), ..Fact::default() }] },
                     ],
@@ -2772,6 +2794,40 @@ mod tests {
         redraw(&view, &mut cx);
         click(&mut cx, "ft-item-22");
         assert_eq!(host.told(), [Event::Click(NO)]);
+    }
+
+    /// A button that is a sign acts as one with a label does, in a row and in a page's head; the label comes up only where
+    /// the pointer rests, goes with it, and comes over a sign that is busy too, which does nothing.
+    #[gpui::test]
+    fn a_sign_is_a_button_whose_label_comes_up(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = shop(cx, 3);
+        for sign in [Sign::Get, Sign::Renew, Sign::Busy] {
+            host.sign.set(Some(sign));
+            redraw(&view, &mut cx);
+            let bounds = cx.debug_bounds("ft-ware-act-20-1").unwrap();
+            assert_eq!(bounds.size, size(px(CONTROL), px(CONTROL)));
+            cx.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+            cx.executor().advance_clock(std::time::Duration::from_millis(200));
+            redraw(&view, &mut cx);
+            assert!(cx.debug_bounds("ft-tip").is_none(), "{sign:?}: the pointer only passes");
+            cx.executor().advance_clock(std::time::Duration::from_millis(200));
+            redraw(&view, &mut cx);
+            let tip = cx.debug_bounds("ft-tip").unwrap();
+            assert!((tip.center().x - bounds.center().x).abs() <= px(1.0) && tip.bottom() < bounds.top(), "{sign:?}: over the middle of its button");
+            assert!(tip.top() > bounds.bottom() - px(56.0), "{sign:?}: and clear of the button of the row before");
+            cx.simulate_mouse_move(point(px(300.0), px(5.0)), None, Modifiers::default());
+            redraw(&view, &mut cx);
+            assert!(cx.debug_bounds("ft-tip").is_none(), "{sign:?}: gone with the pointer");
+            click(&mut cx, "ft-ware-act-20-1");
+            let pressed: &[Event] = if sign == Sign::Busy { &[] } else { &[Event::Press(SHELF, 1)] };
+            assert_eq!(host.told(), pressed, "{sign:?}: and no press on the row");
+            host.ask.set(false);
+        }
+        host.sign.set(Some(Sign::Get));
+        host.page.set(Some(0));
+        redraw(&view, &mut cx);
+        click(&mut cx, "ft-item-21");
+        assert_eq!(host.told(), [Event::Click(YES)]);
     }
 
     /// Down from the box is the first row, the arrows walk the rows and bring them into sight, and up from the first is
