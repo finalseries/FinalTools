@@ -5,7 +5,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use common::{ids, picture};
-use ft_notes_core::edit::Editor;
+use ft_notes_core::edit::{Editor, Pos, Selection};
 use ft_notes_core::file::{read_folders, read_note, write_note};
 use ft_notes_core::fragment::Fragment;
 use ft_notes_core::library::{FolderError, Place, TRASH_DAYS};
@@ -703,6 +703,44 @@ fn req_1134_an_undo_step_does_not_keep_what_was_copied() {
     notes.close();
     disk.settle(&mut notes, at(0));
     assert!(disk.pictures.is_empty());
+}
+
+/// The note that is deleted for good only could have had it back. What was cut from the other one can still be pasted.
+#[test]
+fn req_1134_what_was_cut_outlives_a_note_that_had_it_once() {
+    let digest = picture(1).sha256;
+    let (mut notes, mut disk) = started();
+    disk.pictures.insert([1; 32]);
+    let ids = [0, 1].map(|_| notes.create(None, at(0)));
+    for id in ids {
+        notes.edit(id, at(0), |e| {
+            e.type_text("a").unwrap();
+            let spot = e.spot();
+            e.insert_pictures(spot, vec![picture(1)]).unwrap();
+        });
+    }
+    let cut = |notes: &mut Notes, id| {
+        notes.edit(id, at(0), |e| {
+            e.select(Selection::new(Pos::new(1, 0), Pos::new(1, 1)));
+            e.delete_selection();
+        })
+    };
+    cut(&mut notes, ids[1]);
+    notes.trash(&[ids[1]], at(0));
+    notes.copied([digest]);
+    cut(&mut notes, ids[0]);
+    notes.delete(&[ids[1]], at(0));
+    disk.settle(&mut notes, at(0));
+    assert!(notes.can_paste(digest));
+    notes.close();
+    disk.settle(&mut notes, at(0));
+    assert!(notes.can_paste(digest) && disk.pictures.contains(&[1; 32]));
+
+    // Something else is copied. That it was of a note deleted for good is still known, for the disk to go by.
+    notes.copied([]);
+    let jobs = notes.jobs(at(0));
+    assert!(matches!(&jobs[..], [Job::Sweep { used, chosen }]
+        if used.is_empty() && *chosen == HashSet::from([digest])));
 }
 
 /// What the user deletes for good does not stay for the clipboard.

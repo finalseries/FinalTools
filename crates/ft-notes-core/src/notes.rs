@@ -464,20 +464,20 @@ impl Notes {
         let mut gone = HashSet::new();
         for id in self.library.forget(ids) {
             if let Some(content) = self.contents.remove(&id) {
-                gone.extend(content.pictures());
+                gone.extend(content.shown());
+                self.sweep.chosen.extend(content.pictures());
             }
             self.saves.changed_at_once(File::Note(id), now.tick);
             self.sweep.wanted = true;
         }
         if !self.copied.is_disjoint(&gone) {
-            // They go although they were copied, if no other note has them. One that only could have them back does not count:
-            // its undo steps are gone sooner than what was copied.
+            // They go although they were copied, if no other note has them. A note that only could have them back does not
+            // count, neither here nor above: its undo steps are gone sooner than what was copied.
             let shown = self.contents.values().flat_map(Content::shown);
             let shown: HashSet<Digest> = shown.collect();
             self.copied
                 .retain(|p| !gone.contains(p) || shown.contains(p));
         }
-        self.sweep.chosen.extend(gone);
     }
 
     /// REQ-1133: the notes whose 30 days are over go for good. To be called when the day may have changed.
@@ -526,6 +526,9 @@ impl Notes {
         self.sweep.wanted = false;
         self.sweep.running = true;
         self.sweep.handed = std::mem::take(&mut self.sweep.chosen);
+        // What was copied stays for now, and goes once something else is copied.
+        let later = self.sweep.handed.intersection(&self.copied);
+        self.sweep.chosen.extend(later);
         let mut used = self.used();
         used.extend(&self.copied);
         Job::Sweep {

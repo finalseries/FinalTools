@@ -122,8 +122,8 @@ struct Kept {
 pub(crate) struct Album {
     /// By all that is said of a picture: a note that was tampered with may say two things of one copy.
     kept: HashMap<Picture, Kept>,
-    /// What this frame shows and has not in the right size.
-    wanted: Vec<(Picture, Dots)>,
+    /// The first one that this frame shows and has not in the right size. The others come with the frames after it.
+    wanted: Option<(Picture, Dots)>,
     making: bool,
     /// What is being made may have been put back since it was looked for.
     doubtful: bool,
@@ -134,13 +134,13 @@ impl Album {
     /// A frame begins.
     pub(crate) fn begin(&mut self) {
         self.frame += 1;
-        self.wanted.clear();
+        self.wanted = None;
     }
 
     /// `size`: what it is drawn in.
     pub(crate) fn show(&mut self, picture: &Picture, size: Dots) -> Shown {
         let Some(kept) = self.kept.get_mut(picture) else {
-            self.wanted.push((*picture, size));
+            self.wanted.get_or_insert((*picture, size));
             return Shown::Waiting;
         };
         kept.seen = self.frame;
@@ -148,7 +148,7 @@ impl Album {
             return Shown::Missing;
         };
         if sheet.size != size || kept.doubted {
-            self.wanted.push((*picture, size));
+            self.wanted.get_or_insert((*picture, size));
         }
         Shown::Ready(sheet.clone())
     }
@@ -215,10 +215,12 @@ pub(crate) fn make_next<V: 'static>(
 ) {
     let own = album(view);
     own.forget_old();
-    if own.making || own.wanted.is_empty() {
+    if own.making {
         return;
     }
-    let (picture, size) = own.wanted.swap_remove(0);
+    let Some((picture, size)) = own.wanted.take() else {
+        return;
+    };
     own.making = true;
     let loader = loader();
     let made = cx.background_executor().spawn(async move {
@@ -415,19 +417,19 @@ mod tests {
         let wanted = |album: &mut Album| {
             album.begin();
             assert!(matches!(album.show(&one, small), Shown::Ready(_)));
-            album.wanted.len()
+            album.wanted.is_some()
         };
         album.take(&one, sheet());
-        assert_eq!(wanted(&mut album), 0);
+        assert!(!wanted(&mut album));
         album.look_at_all_again();
-        assert_eq!(wanted(&mut album), 1, "and it stays in sight");
+        assert!(wanted(&mut album), "and it stays in sight");
         // The note changes once more while it is read.
         album.making = true;
         album.look_at_all_again();
         album.take(&one, sheet());
-        assert_eq!(wanted(&mut album), 1);
+        assert!(wanted(&mut album));
         album.take(&one, sheet());
-        assert_eq!(wanted(&mut album), 0);
+        assert!(!wanted(&mut album));
         album.look_at_all_again();
         album.take(&one, None);
         assert!(album.is_missing(&one));
