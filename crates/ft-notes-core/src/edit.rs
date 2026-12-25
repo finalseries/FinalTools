@@ -150,6 +150,7 @@ pub struct Editor {
     revision: u64,
     /// How often the user has changed the note or what is selected. Pictures that come in are not counted.
     acts: u64,
+    /// Those that are still waited for, and the ones before them that say where they go.
     requests: Vec<Request>,
     /// What was above a line when it was taken out, if anything was. Only kept while pictures are to come.
     gone: HashMap<LineId, Option<LineId>>,
@@ -463,11 +464,6 @@ impl Editor {
 
     /// After a line, or after the last one when there are not so many.
     pub fn spot_after(&mut self, line: usize) -> Spot {
-        if !self.waits() {
-            // What was asked for before is settled.
-            self.requests.clear();
-            self.gone.clear();
-        }
         let line = line.min(self.lines.len() - 1);
         let places = self.places();
         // Those that are there are lines like all lines: the user sees whether this goes above or below them. Those that were
@@ -544,6 +540,16 @@ impl Editor {
         spot: Spot,
         pictures: Vec<Picture>,
     ) -> Result<Range<usize>, TooLong> {
+        let done = self.put_in(spot, pictures);
+        if !self.waits() {
+            // Everything has its place.
+            self.requests.clear();
+            self.gone.clear();
+        }
+        done
+    }
+
+    fn put_in(&mut self, spot: Spot, pictures: Vec<Picture>) -> Result<Range<usize>, TooLong> {
         let known = self.requests.iter().position(|r| r.id == spot.id);
         let follows = known.is_some() && spot.acts == Some(self.acts);
         let request = known.unwrap_or(self.requests.len());

@@ -498,7 +498,7 @@ fn req_1116_pictures_come_after_the_line_they_were_meant_for() {
     let spot = e.spot_after(9).without_caret();
     assert_eq!(e.insert_pictures(spot, vec![picture(7)]), Ok(2..3));
     assert_eq!(show(&e), ["a|", "b", "<7>"]);
-    assert_eq!(e.insert_pictures(spot, vec![]), Ok(3..3));
+    assert_eq!(e.insert_pictures(spot, vec![]), Ok(2..2));
     assert_eq!(show(&e), ["a|", "b", "<7>"]);
 }
 

@@ -318,7 +318,7 @@ impl NoteEditor {
         if let Some(line) = self.dropping {
             // The files go after this line.
             let (top, height) = self.layout.extent(self.layout.end_of(line));
-            let thick = px(2.0);
+            let thick = px(2.0).min(bounds.size.height);
             let end = y(top + height).clamp(bounds.top() + thick, bounds.bottom());
             let across = Bounds::new(point(bounds.left(), end - thick), size(spec.width, thick));
             frame.over.push(fill(across, t.selected_background));

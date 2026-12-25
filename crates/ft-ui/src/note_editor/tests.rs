@@ -2214,6 +2214,23 @@ fn files_are_dropped(cx: &mut TestAppContext) {
     drop_there(&mut t);
     assert!(t.host.asked.borrow().is_empty());
 
+    // A window that is hardly there.
+    let mut t = Test::new(cx, "one\ntwo", 40, 10.0);
+    t.cx.simulate_event(enter());
+    over(&mut t, second);
+    assert!(dropping(&mut t).is_some());
+    for rows in [0.05, 0.0] {
+        t.resize(40, rows);
+        // What is drawn while files are held over it, also when the pointer is outside by now.
+        t.input(|e, window, cx| {
+            e.dropping = Some(0);
+            let spec = e.layout.spec().unwrap().clone();
+            let theme = Theme::of(cx);
+            let frame = e.paint_list(&spec, e.bounds.unwrap(), window, &theme);
+            assert!(frame.over.iter().all(|q| q.bounds.size.height < px(2.0)));
+        });
+    }
+
     // Others arrive further up while they are held over the note. The line shown is the one they will go after.
     let mut t = Test::new(cx, "one\ntwo\nthree\nfour\nfive\nsix\nseven", 40, 3.0);
     t.put((0, 0));
