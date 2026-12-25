@@ -50,7 +50,7 @@ struct Diff {
 }
 
 impl Diff {
-    fn check(&mut self, what: &str, same: bool) {
+    fn check(&mut self, what: std::fmt::Arguments<'_>, same: bool) {
         self.compared += 1;
         if !same && self.differences.len() < 20 {
             self.differences.push(what.to_string());
@@ -87,11 +87,12 @@ fn compare(items: &[Item], queries: &[(Query, Vec<usize>)], want: &[Want], caps:
         for (i, w) in want {
             let got = index.hit(q, *i, &mut src, &mut m, &mut cost);
             let names = &items[*i].names;
-            diff.check(&format!("hit {:?} on {names:?}: fast {got:?}, reference {:?}", q.key, w.as_ref().map(|w| w.0)), got == w.as_ref().map(|w| w.0));
+            let expected = w.as_ref().map(|w| w.0);
+            diff.check(format_args!("hit {:?} on {names:?}: fast {got:?}, reference {expected:?}", q.key), got == expected);
             if let Some((k, marks)) = w {
                 diff.hits += 1;
                 let fm = index.marks(q, *i, *k, &mut src, &mut m);
-                diff.check(&format!("marks {:?} on {:?}: fast {fm:?}, reference {marks:?}", q.key, names[*k]), fm.as_ref() == Some(marks));
+                diff.check(format_args!("marks {:?} on {:?}: fast {fm:?}, reference {marks:?}", q.key, names[*k]), fm.as_ref() == Some(marks));
             }
         }
     }
