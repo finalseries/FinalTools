@@ -238,27 +238,30 @@ const TELLING: usize = 12;
 const TELLING_FOLDERS: usize = 3;
 const TELLING_PATH: usize = 512;
 
-/// The fewest folders of `path` side by side, those nearest to the file first, that none of `others` has like this. Of
-/// long ones the characters around what no other has, or, where only several places together tell it from all of them,
-/// those places; of the whole path where these folders have nothing short. `…` stands for what is left out, or `*`, which
-/// no file's name can have, where a `…` is in a name. Where the path has nothing short either, or is too long to look
-/// into, its number among them all stands first.
-fn telling_part(path: &str, others: &[String]) -> String {
-    // One character for one, and a separator at both ends, so that a whole name is not found in a longer one.
+/// A path as [`telling_part`] compares it: in small letters, one character for one, and with a separator at both ends, so
+/// that a whole name is not found in a longer one.
+fn folded(path: &str) -> String {
     let small = |c: char| {
         let mut to = c.to_lowercase();
         if to.len() == 1 { to.next().unwrap_or(c) } else { c }
     };
-    let fold = |p: &str| format!("\\{p}\\").chars().map(small).collect::<Vec<char>>();
-    let others: Vec<String> = others.iter().map(|o| fold(o).into_iter().collect()).collect();
-    let (shown, own) = (format!("\\{path}\\").chars().collect::<Vec<char>>(), fold(path));
-    let alone = |a: usize, b: usize, others: &[String]| {
+    format!("\\{path}\\").chars().map(small).collect()
+}
+
+/// The fewest folders of `path` side by side, those nearest to the file first, that none of `others` has like this. Of
+/// long ones the characters around what no other has, or, where only several places together tell it from all of them,
+/// those places; of the whole path where these folders have nothing short. `…` stands for what is left out, or `*`, which
+/// no file's name can have, where a `…` is in a name. Where the path has nothing short either, or is too long to look
+/// into, its number among them all stands first. `small` is `path` [`folded`], as the others are.
+fn telling_part(path: &str, small: &str, others: &[&str]) -> String {
+    let (shown, own) = (format!("\\{path}\\").chars().collect::<Vec<char>>(), small.chars().collect::<Vec<char>>());
+    let alone = |a: usize, b: usize, others: &[&str]| {
         let part: String = own[a..b].iter().collect();
         others.iter().all(|o| !o.contains(&part))
     };
     // The shortest part of `a..b` that none of these has, the last such one. What holds a part that no other has is one
     // itself, so its length is found by halving.
-    let shortest = |a: usize, b: usize, others: &[String]| {
+    let shortest = |a: usize, b: usize, others: &[&str]| {
         let at = |len: usize| (a..=b - len).rev().find(|&k| alone(k, k + len, others));
         let (mut low, mut high) = (1, b - a);
         while low < high {
@@ -275,7 +278,7 @@ fn telling_part(path: &str, others: &[String]) -> String {
         if b - a <= TELLING + 2 {
             return vec![(a, b)];
         }
-        let (from, to) = shortest(a, b, &others);
+        let (from, to) = shortest(a, b, others);
         if to - from <= TELLING {
             let from = to.saturating_sub(TELLING).max(a);
             return vec![(from, b.min(from + TELLING))];
@@ -305,13 +308,12 @@ fn telling_part(path: &str, others: &[String]) -> String {
     let runs = (1..ends.len().min(TELLING_FOLDERS + 1)).flat_map(|n| (0..ends.len() - n).rev().map(move |k| (k, k + n)));
     let mut runs = runs.map(|(k, l)| (ends[k], ends[l] + 1));
     let whole = (own.len() <= TELLING_PATH).then_some((0, own.len()));
-    let near = whole.and_then(|_| runs.find(|&(a, b)| alone(a, b, &others)));
+    let near = whole.and_then(|_| runs.find(|&(a, b)| alone(a, b, others)));
     let short = |parts: &Vec<(usize, usize)>| parts.iter().map(|p| p.1 - p.0 + 1).sum::<usize>() <= TELLING + 3;
     let told = near.into_iter().chain(whole).map(|(a, b)| places(a, b)).find(short);
     let mut out = String::new();
     let parts = told.unwrap_or_else(|| {
-        let own: String = own.iter().collect();
-        out = format!("({}) ", 1 + others.iter().filter(|o| **o < own).count());
+        out = format!("({}) ", 1 + others.iter().filter(|o| **o < small).count());
         vec![(0, TELLING.min(shown.len()))]
     });
     let cut = if own.contains(&'…') || others.iter().any(|o| o.contains('…')) { '*' } else { '…' };
@@ -391,11 +393,11 @@ impl View {
         if width_dip < TELLS_FROM {
             return (1..=self.pins.len()).map(|n| Some(format!("({n})"))).collect();
         }
-        // What each is called, and where it is: an action, which is nowhere, has its name alone.
+        // What each is called where it shows, and where it is: an action, which is nowhere, has its name alone.
         let whole = |l: &Line| match *l {
             Line::Row(r) => {
                 let e = &self.rows[r].entry;
-                (e.name.display.to_string(), format!("{}\\{}", detail_of(e), e.name.display))
+                (e.shown_name(), format!("{}\\{}", detail_of(e), e.name.display))
             }
             Line::Action(a) => {
                 let name = if let Action::Named(n) = self.actions[a].action { named(n) } else { self.actions[a].action.display().into_owned() };
@@ -406,13 +408,14 @@ impl View {
         };
         let all: &[(String, String)] = &self.pins.iter().map(whole).collect::<Vec<_>>();
         let clash: Vec<bool> = (0..all.len()).map(|k| (0..all.len()).any(|o| o != k && alike(&all[o].0, &all[k].0))).collect();
+        let small: Vec<String> = all.iter().zip(&clash).map(|(a, clash)| if *clash { folded(&a.1) } else { String::new() }).collect();
         let detail = |(k, l): (usize, &Line)| {
             if !matches!(l, Line::Row(_)) || !clash[k] {
                 return None;
             }
             // From all that have a detail, whatever they are called: beside it, nothing of the name need show.
-            let others: Vec<String> = (0..all.len()).filter(|&o| o != k && clash[o]).map(|o| all[o].1.clone()).collect();
-            Some(telling_part(&all[k].1, &others))
+            let others: Vec<&str> = (0..all.len()).filter(|&o| o != k && clash[o]).map(|o| small[o].as_str()).collect();
+            Some(telling_part(&all[k].1, &small[k], &others))
         };
         self.pins.iter().enumerate().map(detail).collect()
     }
@@ -2560,6 +2563,13 @@ fn actions_off() -> ActionSettings {
 mod tests {
     use super::*;
 
+    /// The part for each of `set` among them all.
+    fn parts(set: &[String]) -> Vec<String> {
+        let small: Vec<String> = set.iter().map(|p| folded(p)).collect();
+        let others = |k: usize| small.iter().enumerate().filter(|(l, _)| *l != k).map(|(_, p)| p.as_str()).collect::<Vec<_>>();
+        set.iter().enumerate().map(|(k, p)| telling_part(p, &small[k], &others(k))).collect()
+    }
+
     /// Fifty pins of one name in long and deep folders are told apart, and two in a thousand folders without a search
     /// that takes most of a minute.
     #[test]
@@ -2569,8 +2579,7 @@ mod tests {
         let huge = [1000, 1001].map(deep).to_vec();
         for set in [huge, (100..150).map(deep).collect(), (100..150).map(long).collect()] {
             let start = std::time::Instant::now();
-            let others = |k: usize| set.iter().enumerate().filter(|(l, _)| *l != k).map(|(_, p)| p.clone()).collect::<Vec<_>>();
-            let told: HashSet<String> = set.iter().enumerate().map(|(k, p)| telling_part(p, &others(k))).collect();
+            let told: HashSet<String> = parts(&set).into_iter().collect();
             assert_eq!(told.len(), set.len());
             // The time of the others is the machine's more than the search's.
             assert!(set.len() > 2 || start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
@@ -2614,12 +2623,7 @@ mod tests {
             sets.push(set);
         }
         for set in sets {
-            let told: Vec<String> = (0..set.len())
-                .map(|k| {
-                    let others: Vec<String> = set.iter().enumerate().filter(|(l, _)| *l != k).map(|(_, p)| p.clone()).collect();
-                    telling_part(&set[k], &others)
-                })
-                .collect();
+            let told = parts(&set);
             assert_eq!(told.iter().collect::<HashSet<_>>().len(), set.len(), "{told:?} for {set:?}");
             assert!(told.iter().all(|t| t.chars().count() <= TELLING + 6), "{told:?} for {set:?}");
         }

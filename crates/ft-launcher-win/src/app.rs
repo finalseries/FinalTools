@@ -5582,9 +5582,6 @@ fn labelled_action_text(row: &ActionRow, name: String) -> (Marked, Marked, char)
     (Marked::plain(name), marked(m.to_owned(), 0), glyph)
 }
 
-/// What stands after the name of an entry whose target is gone.
-const BROKEN: &str = "（已失效）";
-
 /// How many pinned icons the longest line of them holds, which is the first.
 fn pins_on_first_line(v: &ft_launcher_core::session::View) -> usize {
     if let Some(Line::Pins { len, .. }) = v.lines.first() { *len } else { 1 }
@@ -5647,8 +5644,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                         let (name, face, gone) = match pick {
                             Pick::Entry(row) => {
                                 let e = &row.entry;
-                                let name = if e.broken { format!("{}{BROKEN}", e.name.display) } else { e.name.display.to_string() };
-                                (name, Face::Icon(entry_icon(e)), e.broken)
+                                (e.shown_name(), Face::Icon(entry_icon(e)), e.broken)
                             }
                             Pick::Extension(row) => (row.extension.display.to_string(), Face::Glyph(row.extension.glyph), false),
                             Pick::Action(row) => {
@@ -5713,7 +5709,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                     selected,
                     name,
                     second,
-                    flag: e.broken.then(|| BROKEN.to_string()),
+                    flag: e.broken.then(|| ft_launcher_core::catalog::BROKEN.to_string()),
                     icon: entry_icon(e),
                     pinned: pinned(row.section, &e.key),
                 }
