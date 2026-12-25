@@ -2117,7 +2117,7 @@ pub struct Outcome {
     pub closed: bool,
     /// The installed plug-ins were read again: the rows for the typed text may be others.
     pub rows_changed: bool,
-    /// The person is to be shown where the open plug-in's service is connected ([`Plugins::open_service`]).
+    /// The person is to be shown where the open plug-in's service is connected ([`Plugins::open_app`]).
     pub connect: bool,
 }
 
@@ -2278,9 +2278,9 @@ impl Plugins {
         self.open.as_ref().and_then(|o| self.runtime.plugins().get(o.index))
     }
 
-    /// The service the open plug-in is an app of.
-    pub fn open_service(&self) -> Option<String> {
-        Some(self.open_plugin()?.app.as_ref()?.service.clone())
+    /// The open plug-in, if it is an app.
+    pub fn open_app(&self) -> Option<String> {
+        self.open_plugin().filter(|p| p.app.is_some()).map(|p| p.id.clone())
     }
 
     fn open_id_or_empty(&self) -> String {
@@ -4398,7 +4398,7 @@ mod panel_tests {
         };
         assert!(p.open_row(0, "echo").is_some());
         p.settle();
-        assert_eq!((stands(&p).as_str(), p.open_service().as_deref()), ("app: Ready", Some("gmail")));
+        assert_eq!((stands(&p).as_str(), p.open_app().as_deref()), ("app: Ready", Some("echo")));
         p.input(r#"!tool GMAIL_FETCH_EMAILS {"q":"x"} ;"#);
         until(&mut p, |p| echoed(p).starts_with("tool #0: Done"));
         assert!(echoed(&p).ends_with(r#"{"n":1}"#), "{}", echoed(&p));
@@ -4406,6 +4406,8 @@ mod panel_tests {
         until(&mut p, |p| echoed(p).starts_with("tool #1: Refused"));
         p.input("!tool GMAIL_FETCH_EMAILS {} ;");
         until(&mut p, |p| echoed(p).starts_with("tool #2: Out") && stands(p) == "app: Out");
+        p.input("!tool GMAIL_FETCH_EMAILS [] ;");
+        until(&mut p, |p| echoed(p).starts_with("not a tool"));
         let clicked = p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: "connect".into() }));
         assert!(clicked.and(p.settle()).connect);
         drop(p);

@@ -1677,10 +1677,10 @@ pub fn install_apps(apps: crate::composio::Apps) {
     apps::install(apps);
 }
 
-/// 应用, if it is shown, says how the app of `service` is connected.
-pub fn show_app(service: &str) {
+/// 应用, if it is shown, says how the service of plug-in `id` is connected.
+pub fn show_app(id: &str) {
     if shows(PageId::Apps) {
-        apps::show(service);
+        apps::show(id);
         dirty();
     }
 }

@@ -47,7 +47,7 @@ The index entry carries the field as it is. The host API stays 2.
 | `Open { …, app }` | to the plug-in | `ready`, `apart` (not connected) or `out` (not signed in). Absent from a host from before this: the plug-in says 需要更新 FinalTools and sends none of the following |
 | `App { app }` | to the plug-in | The same, when it changes while the plug-in runs |
 | `Connect` | from the plug-in | Opens 应用 at this app. Only while handling an `Event`, as `Reveal` |
-| `Tool { request, tool }` | from the plug-in | Payload: the arguments, a JSON object of at most 1 MiB; anything else ends the plug-in, as any other fault. A tool the manifest does not name is answered `refused` |
+| `Tool { request, tool }` | from the plug-in | Payload: the arguments, one JSON object. None, another shape, or a name that is no tool's ends the plug-in, as any other fault. Arguments over 1 MiB are answered `too_large`, and a tool the manifest does not name `refused` |
 | `Tool { request, outcome }` | to the plug-in | `done` with the tool's JSON as payload; `failed { text }`; `refused`; `apart`; `out`; `unreachable`; `busy` (Composio's limit, or the month's calls are used up); `too_large` |
 
 A tool call counts as one of a plug-in's 8 requests on their way and has the limits of `Http`. A session Composio no longer
@@ -58,7 +58,9 @@ knows is opened again once, by the program, and the call repeated only if it nev
 应用 stands in 管理中心, in the group 插件, before 已安装.
 
 - **The list.** Composio (with a glyph of the system's font, not its own logo), then the index's entries with `app`, then the installed plug-ins with one that the index does not
-  list. A service no plug-in uses is not shown: there would be nothing to open after connecting it. A search and kinds of
+  list. A service no plug-in uses is not shown: there would be nothing to open after connecting it. One that is connected
+  still, its plug-in gone from here and from the store, has a row under its own name, to be disconnected. Where the store's
+  version is of another service than the installed one, the row is the installed one's. A search and kinds of
   apps come when there are enough of them to look through; until then the box over the pages finds 应用 itself.
 - **接入** is one press for all that is missing, in this order: install the plug-in, sign in to Composio, agree to the
   service. What is already done is passed over. A step that fails leaves the earlier ones done and says which it was.
@@ -68,7 +70,8 @@ knows is opened again once, by the program, and the call repeated only if it nev
 - **断开** has Composio give up its access to the service, for the person's other computers too. The plug-in stays installed.
   A service whose plug-in was removed can still be disconnected.
 - **登出** of Composio disconnects every app first, after a confirm that names them. If Composio cannot be reached, it says
-  so and offers to forget the key on this computer only.
+  so and offers to forget the key on this computer only. If Composio knows the key no more, the program is signed out and
+  names the services that may still be connected there.
 
 **Choosing a project.** Composio's sign-in page may ask for a project without saying what it is for, and the first person
 to try it did not know which to take. While waiting, the page says what to do and not what to consider: 选第一个就好 the first

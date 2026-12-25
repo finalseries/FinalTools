@@ -26,8 +26,8 @@
 //! shows its number, `!outlive` one that stays when the plug-in ends; `!later <file>` reveals from a thread, a moment
 //! after. A plug-in with no panel is typed nothing: the command in `on-open.txt` in its folder is carried out at each `Open`.
 
-use ft_plugin_guest::core::manifest::plugin_url;
-use ft_plugin_guest::core::protocol::{AppState, FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
+use ft_plugin_guest::core::manifest::{is_tool, plugin_url};
+use ft_plugin_guest::core::protocol::{object, AppState, FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin};
 
@@ -274,8 +274,13 @@ impl Echo {
             }
             "tool" if self.app.is_none() => self.typed = "no app here; nothing sent".into(),
             "tool" => {
-                let request = self.request();
                 let (tool, arguments) = arg.split_once(' ').unwrap_or((arg, "{}"));
+                // The host ends a plug-in that sends another shape.
+                if !is_tool(tool) || object(arguments.as_bytes()).is_none() {
+                    self.typed = "not a tool's name and a JSON object; nothing sent (!tool <NAME> <JSON object> ;)".into();
+                    return true;
+                }
+                let request = self.request();
                 host.tool(request, tool, arguments.as_bytes());
             }
             "write" => {

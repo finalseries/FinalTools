@@ -7,15 +7,25 @@ use super::*;
 const KEY: &str = "ak_0123456789abcdef";
 
 /// A Composio that gives `answers` in turn, then goes; what it was asked, each as its first line, what proves who asks and
-/// the body.
+/// the body. One that is not asked in time ends the test that waits for it.
 fn site(answers: &[(u16, &str)]) -> (Site, std::thread::JoinHandle<Vec<String>>) {
     let answers: Vec<(u16, String)> = answers.iter().map(|(s, b)| (*s, b.to_string())).collect();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
     let asked = std::thread::spawn(move || {
         let mut asked = Vec::new();
         for (status, body) in answers {
-            let (stream, _) = listener.accept().unwrap();
+            let began = Instant::now();
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock && began.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(2)),
+                    Err(e) => panic!("not asked for {status} {body}: {e}; asked before: {asked:?}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
             let mut reader = BufReader::new(stream);
             let (mut first, mut proof, mut length) = (String::new(), String::new(), 0);
             reader.read_line(&mut first).unwrap();
@@ -151,7 +161,7 @@ fn a_service_is_connected_in_the_browser_once() {
         counted.fetch_add(1, Ordering::SeqCst);
     });
     let pages = Mutex::new(Vec::new());
-    assert_eq!(apps.connect(&gmail(), &|p| pages.lock().unwrap().push(p.url), &Cancel::default()), Ok(()));
+    assert_eq!(apps.connect(&gmail(), &|p| pages.lock().unwrap().push(p.url), &Cancel::default()), Ok(true));
     assert_eq!(*pages.lock().unwrap(), ["https://connect.composio.dev/link/lk_1"]);
     assert_eq!((apps.state("gmail"), apps.state("slack"), told.load(Ordering::SeqCst)), (AppState::Ready, AppState::Apart, 1));
     let asked = asked.join().unwrap();
@@ -165,7 +175,7 @@ fn a_service_is_connected_in_the_browser_once() {
     let dir = Folder::new();
     let apps = ready(site, &dir, None);
     apps.change(|k| k.connections.clear());
-    assert_eq!(apps.connect(&gmail(), &|p| panic!("{p:?}"), &Cancel::default()), Ok(()));
+    assert_eq!(apps.connect(&gmail(), &|p| panic!("{p:?}"), &Cancel::default()), Ok(true));
     asked.join().unwrap();
 }
 
@@ -260,7 +270,8 @@ fn a_sign_out_disconnects_every_service_first() {
     let (site_, asked) = site(&[(200, "{}")]);
     let dir = Folder::new();
     let apps = ready(site_, &dir, TOOLS);
-    assert_eq!(apps.sign_out(), Ok(()));
+    let left = |forgotten, unsure: &[&str]| Ok(SignedOut { forgotten, unsure: unsure.iter().map(|s| s.to_string()).collect() });
+    assert_eq!(apps.sign_out(), left(true, &[]));
     assert_eq!((apps.state("gmail"), apps.project().as_deref()), (AppState::Out, Some("mine")), "the name helps the next sign-in");
     assert_eq!(asked.join().unwrap(), [format!("POST /connected_accounts/ca_1/revoke [x-api-key {KEY}] {{}}")]);
 
@@ -271,6 +282,34 @@ fn a_sign_out_disconnects_every_service_first() {
     assert_eq!((apps.disconnect("gmail"), apps.state("gmail")), (Ok(()), AppState::Apart), "gone there already");
     asked.join().unwrap();
     assert_eq!(apps.disconnect("gmail"), Ok(()), "nothing to ask");
+
+    // The key is none any more: what was not disconnected is told, the one that was is not.
+    let (site_, asked) = site(&[(200, "{}"), (401, "{}")]);
+    let dir = Folder::new();
+    let apps = ready(site_, &dir, TOOLS);
+    for service in ["notion", "slack"] {
+        apps.change(|k| drop(k.connections.insert(service.into(), Connection { account: "ca_2".into(), session: None })));
+    }
+    assert_eq!((apps.sign_out(), apps.signed_in()), (left(true, &["notion", "slack"]), false));
+    asked.join().unwrap();
+}
+
+/// What is not in the file is said not to be, and written once it can be, though nothing changes any more.
+#[test]
+fn what_could_not_be_written_is_said_and_written_later() {
+    let (site, asked) = site(&[(200, r#"{"items":[{"id":"ca_1","status":"ACTIVE"}]}"#), (200, "{}")]);
+    let dir = Folder::new();
+    let apps = ready(site, &dir, None);
+    apps.change(|k| k.connections.clear());
+    // In the way of the file written beside.
+    let in_the_way = dir.0.join("apps.tmp");
+    std::fs::create_dir(&in_the_way).unwrap();
+    assert_eq!((apps.connect(&gmail(), &|_| {}, &Cancel::default()), apps.state("gmail")), (Ok(false), AppState::Ready));
+    assert_eq!(apps.sign_out(), Ok(SignedOut { forgotten: false, unsure: Vec::new() }));
+    asked.join().unwrap();
+    assert!(Store::new(&dir.0).load().unwrap().key.is_some());
+    std::fs::remove_dir(&in_the_way).unwrap();
+    assert!(apps.forget() && Store::new(&dir.0).load().unwrap().key.is_none());
 }
 
 #[test]

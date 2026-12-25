@@ -580,13 +580,13 @@ fn plugin_outcome(out: plugins::Outcome) {
 
 /// The open plug-in asked for the person to be shown where its service is connected: 应用 opens on it, in the panel's place.
 fn connect_app() {
-    let Some(service) = with(|a| a.plugins.open_service()).flatten() else { return };
+    let Some(id) = with(|a| a.plugins.open_app()).flatten() else { return };
     if nested_loop_running(handles().hwnd) || crate::dialogs::system_dialog_open() {
         log("input window: a plug-in asked for 应用 while a dialog is open; nothing opened");
         return;
     }
     open_settings_at(|h| settings::Entry::Notice { launcher: h }, Some(settings::PageId::Apps));
-    settings::show_app(&service);
+    settings::show_app(&id);
 }
 
 /// #60's store is about to change plug-in `id` on disk: before it does, its open panel closes with the plug-in

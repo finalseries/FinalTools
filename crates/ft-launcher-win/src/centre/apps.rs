@@ -21,7 +21,7 @@ use super::kit::{self, Event, Item, Tone};
 use super::plugins::{self, IndexNow, InstalledNow, PluginsAct, PluginsNow, Way};
 use super::{open_address, Waker};
 use crate::account::Cancel;
-use crate::composio::{Apps, Page, Why};
+use crate::composio::{Apps, Page, SignedOut, Why};
 use crate::util::log;
 
 pub mod ids {
@@ -77,10 +77,12 @@ pub mod text {
     pub const SCOPE: &str = "授权由 Composio 申请，权限可能比这个插件用到的更大。例如 Gmail 会是整个邮箱。";
     pub const KEPT_THERE: &str = "经过 Composio 的内容，Composio 可能会保留最多一年。";
     pub const PART_ABOUT: &str = "断开后，Composio 不能再访问这个服务。你其他电脑上的 FinalTools 也会一起断开。";
-    pub const NOT_KEPT: &str = "但登录信息没有保存成功，下次启动 FinalTools 需要重新登录。";
+    pub const NOT_KEPT: &str = "没有保存成功，下次启动 FinalTools 后可能要重新登录、重新接入。";
     pub const NOT_FORGOTTEN: &str = "已登出，但这台电脑上的登录信息没有删除成功。";
     pub const SIGNED_OUT: &str = "已登出。";
     pub const PARTED: &str = "已断开。";
+    /// A service whose plug-in is gone, here and from the store.
+    pub const NO_PLUGIN: &str = "目前没有插件在用这个服务。";
     pub const NOT_INSTALLED: &str = "插件没有安装成功。";
 
     /// Composio's page may ask for a project and does not say what for; the person is told which to take, not what to
@@ -119,6 +121,10 @@ pub mod text {
             return "登出后，应用要重新登录才能使用。".into();
         }
         format!("会先断开已接入的应用：{}。之后要重新登录、重新授权才能使用。", names.join("、"))
+    }
+
+    pub fn unsure(names: &[String]) -> String {
+        format!("Composio 的登录已经失效，没能确认断开 {}。请到 Composio 的网站上检查并断开。", names.join("、"))
     }
 
     pub fn forget_about(names: &[String]) -> String {
@@ -197,14 +203,43 @@ enum Over {
     Forget(String),
 }
 
+/// How it must stand for what was said of it to be true still.
+enum Holds {
+    SignedIn(bool),
+    Connected(String, bool),
+}
+
+/// What the last step came to.
+struct Said {
+    /// The row it was for.
+    of: String,
+    text: String,
+    /// It did what was asked.
+    ok: bool,
+    /// What the person has to know besides, whole under the rows: a row's line is cut where the row ends.
+    more: Option<String>,
+    /// None for what does not go out of date.
+    holds: Option<Holds>,
+}
+
 struct Live {
     apps: Apps,
     doing: Option<Doing>,
     /// Counts what was begun: news of an earlier one is dropped.
     turn: u32,
-    /// What the last one came to, the row it was for, and whether it did what was asked.
-    said: Option<(String, String, bool)>,
+    said: Option<Said>,
     over: Option<Over>,
+}
+
+impl Live {
+    /// What is still true of what was said last.
+    fn said(&self) -> Option<&Said> {
+        self.said.as_ref().filter(|s| match &s.holds {
+            Some(Holds::SignedIn(is)) => self.apps.signed_in() == *is,
+            Some(Holds::Connected(service, is)) => (self.apps.state(service) == AppState::Ready) == *is,
+            None => true,
+        })
+    }
 }
 
 enum News {
@@ -213,8 +248,9 @@ enum News {
     NoBrowser,
     /// False: it is not kept for the next start.
     Joined(bool),
-    Parted,
-    SignedOut,
+    /// The service.
+    Parted(String),
+    SignedOut(SignedOut),
     Failed(Step, Why),
     /// A service was lost or found by a plug-in's call.
     Changed,
@@ -296,15 +332,21 @@ impl Thing {
     }
 }
 
-fn things(now: &PluginsNow) -> Vec<Thing> {
+fn things(l: &Live, now: &PluginsNow) -> Vec<Thing> {
     let entries = match &now.index {
         IndexNow::Ready { entries, .. } => entries.as_slice(),
         _ => &[],
     };
-    let installed = |id: &str| now.installed.iter().find(|p| p.id == id);
+    let here = |p: &InstalledNow| {
+        Some(Thing { id: p.id.clone(), name: p.name.clone(), line: p.description.clone(), picture: plugins::picture(now, None, &p.id), app: p.app.clone()?, installed: Some(p.clone()), missing: None })
+    };
     let listed = entries.iter().filter_map(|e| {
-        let p = installed(&e.id);
+        let p = now.installed.iter().find(|p| p.id == e.id);
         let own = p.and_then(|p| p.app.clone());
+        // The store has a version that is of another service or of none: what is shown is what is here, and used.
+        if own.as_ref().is_some_and(|own| e.app.as_ref().is_none_or(|listed| listed.service != own.service)) {
+            return here(p?);
+        }
         Some(Thing {
             id: e.id.clone(),
             name: e.name.clone(),
@@ -315,14 +357,28 @@ fn things(now: &PluginsNow) -> Vec<Thing> {
             installed: p.cloned(),
         })
     });
-    let others = now.installed.iter().filter(|p| !entries.iter().any(|e| e.id == p.id)).filter_map(|p| {
-        Some(Thing { id: p.id.clone(), name: p.name.clone(), line: p.description.clone(), picture: plugins::picture(now, None, &p.id), app: p.app.clone()?, installed: Some(p.clone()), missing: None })
-    });
-    listed.chain(others).collect()
+    let others = now.installed.iter().filter(|p| !entries.iter().any(|e| e.id == p.id)).filter_map(here);
+    let mut things: Vec<Thing> = listed.chain(others).collect();
+    // What is connected can be disconnected, whatever became of its plug-in.
+    for service in l.apps.connected() {
+        if !things.iter().any(|t| t.app.service == service) {
+            let app = App { service: service.clone(), tools: Vec::new() };
+            // No plug-in's id has a space.
+            things.push(Thing { id: format!("service {service}"), name: service, line: text::NO_PLUGIN.into(), picture: None, app, installed: None, missing: None });
+        }
+    }
+    things
 }
 
-fn thing(now: &PluginsNow, id: &str) -> Option<Thing> {
-    things(now).into_iter().find(|t| t.id == id)
+fn thing(l: &Live, now: &PluginsNow, id: &str) -> Option<Thing> {
+    things(l, now).into_iter().find(|t| t.id == id)
+}
+
+/// [`thing`] as the store stands now.
+fn thing_now(id: &str) -> Option<(PluginsNow, Thing)> {
+    let now = plugins::current()?;
+    let t = with(|l| thing(l, &now, id)).flatten()?;
+    Some((now, t))
 }
 
 /// Everything is there: the plug-in, and the service.
@@ -348,7 +404,7 @@ pub fn enter() {
     arrived();
     with(|l| {
         l.over = None;
-        l.said = l.said.take().filter(|(_, _, ok)| !ok);
+        l.said = l.said.take().filter(|s| !s.ok || s.more.is_some());
     });
     let Some(now) = plugins::current().filter(plugins::may_connect) else { return };
     plugins::act(PluginsAct::Look(None));
@@ -362,11 +418,10 @@ pub fn leave() {
     with(|l| l.over = None);
 }
 
-/// The plug-in of `service` asked for the person to be shown where it is connected.
-pub fn show(service: &str) {
-    let id = plugins::current().and_then(|now| things(&now).into_iter().find(|t| t.app.service == service)).map(|t| t.id);
-    if let Some(id) = id {
-        over(Over::Row(id));
+/// Plug-in `id` asked for the person to be shown where its service is connected.
+pub fn show(id: &str) {
+    if thing_now(id).is_some() {
+        over(Over::Row(id.to_string()));
     }
 }
 
@@ -389,17 +444,18 @@ pub fn drawn(now: Option<&PluginsNow>) -> plugins::Drawn {
         let mut items = Vec::new();
         waiting(l, now, &mut items);
         items.push(kit::note(text::ABOUT));
-        let things = now.map(things).unwrap_or_default();
+        let things = now.map(|now| things(l, now)).unwrap_or_default();
         let mut rows = vec![composio_row(l)];
         if let Some(now) = now {
             rows.extend(things.iter().map(|t| row(l, now, t)));
         }
         items.push(Item::Shelf { id: ids::LIST, rows, empty: Vec::new() });
-        if let Some((of, said, ok)) = &l.said {
-            // A plug-in that is not listed any more.
-            if of != COMPOSIO && !things.iter().any(|t| &t.id == of) {
-                items.push(if *ok { kit::note(said) } else { kit::warn(said) });
+        if let Some(said) = l.said() {
+            // What it is of is not listed any more.
+            if said.of != COMPOSIO && !things.iter().any(|t| t.id == said.of) {
+                items.push(if said.ok { kit::note(&said.text) } else { kit::warn(&said.text) });
             }
+            items.extend(said.more.as_deref().map(kit::warn));
         }
         if let Some(now) = now {
             under(now, things.is_empty(), &mut items);
@@ -428,7 +484,7 @@ fn waiting(l: &Live, now: Option<&PluginsNow>, items: &mut Vec<Item>) {
     let what = if d.step == Step::SignIn {
         text::sign_in_there(project.as_deref())
     } else {
-        text::allow_there(&now.and_then(|n| thing(n, &d.of)).map_or_else(|| d.of.clone(), |t| t.name))
+        text::allow_there(&now.and_then(|n| thing(l, n, &d.of)).map_or_else(|| d.of.clone(), |t| t.name))
     };
     items.extend([kit::heading(text::IN_BROWSER), kit::text(&what)]);
     let code = page.code.as_deref().map(text::code).unwrap_or_default();
@@ -445,7 +501,7 @@ fn said_of(l: &Live, of: &str) -> Option<(String, Tone)> {
     if let Some(d) = l.doing.as_ref().filter(|d| d.of == of) {
         return Some((d.step.line().to_string(), Tone::Secondary));
     }
-    l.said.as_ref().filter(|(o, _, _)| o == of).map(|(_, text, ok)| (text.clone(), if *ok { Tone::Text } else { Tone::Warning }))
+    l.said().filter(|s| s.of == of).map(|s| (s.text.clone(), if s.ok { Tone::Text } else { Tone::Warning }))
 }
 
 fn composio_row(l: &Live) -> Ware {
@@ -465,7 +521,7 @@ fn row(l: &Live, now: &PluginsNow, t: &Thing) -> Ware {
     let joined = joined(l, t);
     let hindered = hindered(l, now, t);
     let (line, tone) = said_of(l, &t.id).unwrap_or_else(|| match &hindered {
-        _ if joined => (text::joined(t.keyword()), Tone::Secondary),
+        _ if joined && t.installed.is_some() => (text::joined(t.keyword()), Tone::Secondary),
         Some(why) if !why.is_empty() => (why.clone(), Tone::Warning),
         _ => (t.line.clone(), Tone::Secondary),
     });
@@ -479,10 +535,10 @@ fn row(l: &Live, now: &PluginsNow, t: &Thing) -> Ware {
     Ware { key: t.id.clone(), picture: t.picture.clone(), icon: None, name: t.name.clone(), line, tone, end: Some(end) }
 }
 
-/// The names of the apps connected now, as the person knows them.
-fn names(l: &Live, now: &PluginsNow) -> Vec<String> {
-    let things = things(now);
-    l.apps.connected().into_iter().map(|service| things.iter().find(|t| t.app.service == service).map_or(service, |t| t.name.clone())).collect()
+/// What the person knows `services` as.
+fn names(l: &Live, now: &PluginsNow, services: Vec<String>) -> Vec<String> {
+    let things = things(l, now);
+    services.into_iter().map(|service| things.iter().find(|t| t.app.service == service).map_or(service, |t| t.name.clone())).collect()
 }
 
 fn sheet(l: &Live, now: &PluginsNow) -> Option<Sheet> {
@@ -492,8 +548,8 @@ fn sheet(l: &Live, now: &PluginsNow) -> Option<Sheet> {
     let cancel = kit::button(ids::CLOSE, text::CANCEL);
     let close = kit::button(ids::CLOSE, text::CLOSE);
     match l.over.as_ref()? {
-        Over::SignOut => of_composio("登出 Composio？".into(), String::new(), vec![kit::text(&text::sign_out_about(&names(l, now)))], vec![cancel, kit::strong_if(ids::CONFIRM_SIGN_OUT, text::CONFIRM_SIGN_OUT, free)]),
-        Over::Forget(why) => of_composio("没有完全登出".into(), String::new(), vec![kit::warn(why), kit::text(&text::forget_about(&names(l, now)))], vec![cancel, kit::strong_if(ids::FORGET, text::FORGET, free)]),
+        Over::SignOut => of_composio("登出 Composio？".into(), String::new(), vec![kit::text(&text::sign_out_about(&names(l, now, l.apps.connected())))], vec![cancel, kit::strong_if(ids::CONFIRM_SIGN_OUT, text::CONFIRM_SIGN_OUT, free)]),
+        Over::Forget(why) => of_composio("没有完全登出".into(), String::new(), vec![kit::warn(why), kit::text(&text::forget_about(&names(l, now, l.apps.connected())))], vec![cancel, kit::strong_if(ids::FORGET, text::FORGET, free)]),
         Over::Row(id) if id == COMPOSIO => {
             if l.apps.signed_in() {
                 let note = text::signed_in(l.apps.project().as_deref());
@@ -502,7 +558,7 @@ fn sheet(l: &Live, now: &PluginsNow) -> Option<Sheet> {
             of_composio("登录 Composio？".into(), String::new(), vec![kit::text(text::SIGN_IN_ABOUT)], vec![cancel, kit::strong_if(ids::SIGN_IN, text::SIGN_IN, free && l.apps.there())])
         }
         Over::Row(id) => {
-            let t = thing(now, id)?;
+            let t = thing(l, now, id)?;
             let connected = l.apps.state(&t.app.service) == AppState::Ready;
             if joined(l, &t) {
                 let mut buttons = vec![kit::button_if(ids::PART, text::PART, free), close];
@@ -538,7 +594,7 @@ pub fn event(event: &Event) -> (bool, Option<Way>) {
         Event::Select(ids::LIST, row) | Event::Press(ids::LIST, row) => {
             let id = match row.checked_sub(1) {
                 None => Some(COMPOSIO.to_string()),
-                Some(at) => plugins::current().and_then(|now| things(&now).into_iter().nth(at)).map(|t| t.id),
+                Some(at) => plugins::current().and_then(|now| with(|l| things(l, &now)).into_iter().flatten().nth(at)).map(|t| t.id),
             };
             // The page says already how that one goes.
             if let Some(id) = id.filter(|id| with(|l| l.doing.as_ref().is_some_and(|d| &d.of == id)) == Some(false)) {
@@ -575,7 +631,7 @@ pub fn event(event: &Event) -> (bool, Option<Way>) {
             with(|l| {
                 l.over = None;
                 let gone = l.apps.forget();
-                l.said = Some((COMPOSIO.into(), if gone { text::SIGNED_OUT } else { text::NOT_FORGOTTEN }.into(), gone));
+                l.said = Some(signed_out(gone, &[]));
             });
         }
         Event::Click(ids::SIGN_IN | ids::JOIN) => join(),
@@ -601,10 +657,23 @@ fn begin(l: &mut Live, of: &str, step: Step) -> Option<(u32, Arc<Cancel>)> {
     Some((l.turn, cancel))
 }
 
-fn end(l: &mut Live, said: Option<(String, bool)>) {
+/// Ends what is under way; `why` it came to nothing, unless the person ended it.
+fn fail(l: &mut Live, why: Option<String>) {
     if let Some(d) = l.doing.take() {
-        l.said = said.map(|(text, ok)| (d.of, text, ok));
+        l.said = why.map(|text| Said { of: d.of, text, ok: false, more: None, holds: None });
     }
+}
+
+fn done(l: &mut Live, text: String, more: Option<&str>, holds: Holds) {
+    if let Some(d) = l.doing.take() {
+        l.said = Some(Said { of: d.of, text, ok: true, more: more.map(str::to_string), holds: Some(holds) });
+    }
+}
+
+fn signed_out(forgotten: bool, unsure: &[String]) -> Said {
+    let text = if forgotten { text::SIGNED_OUT } else { text::NOT_FORGOTTEN }.to_string();
+    let more = (!unsure.is_empty()).then(|| text::unsure(unsure));
+    Said { of: COMPOSIO.into(), text, ok: forgotten, more, holds: Some(Holds::SignedIn(false)) }
 }
 
 /// 接入 or 登录 on what lies over the page: what is missing, in turn.
@@ -616,8 +685,7 @@ fn join() {
         }
         return;
     }
-    let Some(now) = plugins::current() else { return };
-    let Some(t) = thing(&now, &id) else { return };
+    let Some((now, t)) = thing_now(&id) else { return };
     if with(|l| hindered(l, &now, &t).is_none() && begin(l, &id, Step::Install).is_some()) != Some(true) {
         return;
     }
@@ -635,7 +703,7 @@ fn installed_or_not() {
     if now.busy_plugin.as_ref() == Some(&id) {
         return;
     }
-    match thing(&now, &id) {
+    match with(|l| thing(l, &now, &id)).flatten() {
         Some(t) if t.missing.is_none() => {
             // Turned off, it would be connected and not come up.
             if t.installed.as_ref().is_some_and(|p| p.enabled == Some(false)) {
@@ -647,7 +715,7 @@ fn installed_or_not() {
         }
         _ => {
             let why = now.outcome.filter(|o| !o.ok).map_or_else(|| text::NOT_INSTALLED.to_string(), |o| o.text);
-            with(|l| end(l, Some((why, false))));
+            with(|l| fail(l, Some(why)));
         }
     }
 }
@@ -675,7 +743,11 @@ fn go_on(app: Option<App>) {
             let Some(app) = &app else { break };
             tell(News::Step(Step::Join));
             match apps.connect(app, &show, &cancel) {
-                Ok(()) => break,
+                // One file has both.
+                Ok(saved) => {
+                    kept = saved;
+                    break;
+                }
                 Err(Why::Out) if !last => {}
                 Err(why) => return tell(News::Failed(Step::Join, why)),
             }
@@ -683,31 +755,31 @@ fn go_on(app: Option<App>) {
         tell(News::Joined(kept));
     });
     if !started {
-        with(|l| end(l, Step::Join.failed(Why::Site).map(|t| (t, false))));
+        with(|l| fail(l, Step::Join.failed(Why::Site)));
     }
 }
 
 fn part() {
     let Some(Over::Row(id)) = with(|l| l.over.clone()).flatten() else { return };
-    let Some(t) = plugins::current().and_then(|now| thing(&now, &id)) else { return };
+    let Some((_, t)) = thing_now(&id) else { return };
     let Some((turn, apps)) = with(|l| begin(l, &id, Step::Part).map(|(turn, _)| (turn, l.apps.clone()))).flatten() else { return };
     let started = aside(turn, move |tell| match apps.disconnect(&t.app.service) {
-        Ok(()) => tell(News::Parted),
+        Ok(()) => tell(News::Parted(t.app.service)),
         Err(why) => tell(News::Failed(Step::Part, why)),
     });
     if !started {
-        with(|l| end(l, Step::Part.failed(Why::Site).map(|t| (t, false))));
+        with(|l| fail(l, Step::Part.failed(Why::Site)));
     }
 }
 
 fn sign_out() {
     let Some((turn, apps)) = with(|l| begin(l, COMPOSIO, Step::SignOut).map(|(turn, _)| (turn, l.apps.clone()))).flatten() else { return };
     let started = aside(turn, move |tell| match apps.sign_out() {
-        Ok(()) => tell(News::SignedOut),
+        Ok(left) => tell(News::SignedOut(left)),
         Err(why) => tell(News::Failed(Step::SignOut, why)),
     });
     if !started {
-        with(|l| end(l, Step::SignOut.failed(Why::Site).map(|t| (t, false))));
+        with(|l| fail(l, Step::SignOut.failed(Why::Site)));
     }
 }
 
@@ -754,22 +826,24 @@ pub fn arrived() -> bool {
                     }
                 }
                 News::Joined(kept) => {
-                    let t = l.doing.as_ref().and_then(|d| thing(now.as_ref()?, &d.of));
-                    let mut line = t.map_or_else(|| format!("{}。", text::SIGNED_IN), |t| format!("{}。", text::joined(t.keyword())));
-                    if !kept {
-                        line.push_str(text::NOT_KEPT);
-                    }
-                    end(l, Some((line, kept)));
+                    let t = l.doing.as_ref().and_then(|d| thing(l, now.as_ref()?, &d.of));
+                    let holds = t.as_ref().map_or(Holds::SignedIn(true), |t| Holds::Connected(t.app.service.clone(), true));
+                    let line = t.map_or_else(|| format!("{}。", text::SIGNED_IN), |t| format!("{}。", text::joined(t.keyword())));
+                    done(l, line, (!kept).then_some(text::NOT_KEPT), holds);
                 }
-                News::Parted => end(l, Some((text::PARTED.into(), true))),
-                News::SignedOut => end(l, Some((text::SIGNED_OUT.into(), true))),
+                News::Parted(service) => done(l, text::PARTED.into(), None, Holds::Connected(service, false)),
+                News::SignedOut(left) => {
+                    let unsure = now.as_ref().map_or_else(|| left.unsure.clone(), |now| names(l, now, left.unsure.clone()));
+                    l.doing = None;
+                    l.said = Some(signed_out(left.forgotten, &unsure));
+                }
                 News::Failed(step, why) => {
                     let said = step.failed(why);
                     if step == Step::SignOut {
                         l.over = said.clone().map(Over::Forget);
                         asks = true;
                     }
-                    end(l, said.map(|text| (text, false)));
+                    fail(l, said);
                 }
             }
         }

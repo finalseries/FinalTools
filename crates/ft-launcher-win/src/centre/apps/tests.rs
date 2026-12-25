@@ -192,7 +192,7 @@ fn an_app_is_disconnected_and_its_plugin_stays() {
     let (apps, _dir, asked) = with_site(&[(200, "{}")], true);
     alone(apps, || {
         mail_installed();
-        show("gmail");
+        show("mail");
         click(ids::PART);
         until(|| !doing());
         assert_eq!(rows()[1], ("mail tool".into(), text::PARTED.into(), text::JOIN.into()));
@@ -214,6 +214,75 @@ fn a_service_without_its_plugin_can_be_disconnected() {
         assert_eq!(buttons, [ids::PART, ids::CLOSE, ids::JOIN]);
         assert!(said.contains(&text::steps(&["安装插件"])) && !said.contains(text::SCOPE));
     });
+}
+
+/// Nor does the store know the plug-in any more: the service has a row of its own until it is disconnected.
+#[test]
+fn a_service_no_plugin_uses_can_be_disconnected() {
+    let (apps, _dir, asked) = with_site(&[(200, "{}")], true);
+    alone(apps, || {
+        set(|n| n.index = IndexNow::NotFetched);
+        assert_eq!(rows()[1..], [("gmail".into(), text::NO_PLUGIN.into(), text::JOINED.into())]);
+        event(&Event::Press(ids::LIST, 1));
+        assert_eq!(over_it().unwrap().2, [ids::PART, ids::CLOSE]);
+        click(ids::PART);
+        until(|| !doing());
+        assert!(rows().len() == 1 && texts().contains(text::PARTED));
+    });
+    asked.join().unwrap();
+}
+
+/// Two plug-ins of one service: each asks for itself. And one whose listed version is of another service is shown as it is
+/// here.
+#[test]
+fn a_plugin_is_shown_as_itself() {
+    let (apps, _dir, _asked) = with_site(&[], false);
+    alone(apps, || {
+        let other = |app: App| InstalledNow { app: Some(app), ..installed_now("other", "1.0.0") };
+        set(|n| n.installed = vec![other(gmail())]);
+        let name = installed_now("other", "1.0.0").name;
+        show("other");
+        assert_eq!(over_it().unwrap().0, text::ask(&name));
+        show("none");
+        assert_eq!(over_it().unwrap().0, text::ask(&name), "no such plug-in");
+
+        set(|n| n.installed = vec![InstalledNow { id: "mail".into(), ..other(App { service: "slack".into(), tools: vec!["SLACK_SEND".into()] }) }]);
+        assert_eq!(rows()[1].0, name, "not the listed one's");
+    });
+}
+
+/// A plug-in's call found that the sign-in is gone: what was said before is not said any more.
+#[test]
+fn what_is_not_true_any_more_is_not_said() {
+    let (apps, _dir, asked) = with_site(&[CONNECTED, (401, "{}")], true);
+    let calls = apps.clone();
+    alone(apps, move || {
+        mail_installed();
+        with(|l| begin(l, "mail", Step::Join));
+        go_on(Some(gmail()));
+        until(|| !doing());
+        assert_eq!(rows()[1].1, format!("{}。", text::joined(Some("mail"))));
+        calls.call(&gmail(), "GMAIL_FETCH_EMAILS", "{}", &|_| true, &|| false);
+        assert!(!rows()[1].1.contains(text::JOINED) && rows()[1].2 == text::JOIN, "{:?}", rows());
+    });
+    asked.join().unwrap();
+}
+
+/// Composio knows the key no more: the person is told what may still be connected there.
+#[test]
+fn a_sign_out_says_what_may_still_be_connected() {
+    let (apps, _dir, asked) = with_site(&[(401, "{}")], true);
+    alone(apps, || {
+        mail_installed();
+        event(&Event::Press(ids::LIST, 0));
+        click(ids::SIGN_OUT);
+        click(ids::CONFIRM_SIGN_OUT);
+        until(|| !doing());
+        assert!(page().sheet.is_none());
+        assert_eq!((rows()[0].1.as_str(), rows()[0].2.as_str()), (text::SIGNED_OUT, text::SIGN_IN));
+        assert!(texts().contains(&text::unsure(&["mail tool".into()])), "{}", texts());
+    });
+    asked.join().unwrap();
 }
 
 /// The plug-in is turned on once, and the service asked for once, though the store tells of the change meanwhile.

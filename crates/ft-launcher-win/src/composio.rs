@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -64,6 +65,15 @@ pub enum Why {
     /// Not done in time.
     Expired,
     Cancelled,
+}
+
+/// What a sign-out left behind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedOut {
+    /// False: the sign-in is still in the file.
+    pub forgotten: bool,
+    /// The services Composio may still have access to: it knew the key no more when they were to be disconnected.
+    pub unsure: Vec<String>,
 }
 
 /// The page the person goes on with in the browser.
@@ -320,6 +330,8 @@ struct Shared {
     store: Store,
     /// Read from the file when it is first looked at.
     kept: Mutex<Option<Kept>>,
+    /// The file does not have it: it is written with the next change, though that be none.
+    unsaved: AtomicBool,
     changed: Mutex<Vec<Box<dyn Fn() + Send + Sync>>>,
 }
 
@@ -329,7 +341,7 @@ impl Apps {
     }
 
     fn with(site: Option<Site>, store: Store) -> Apps {
-        Apps(Arc::new(Shared { site, store, kept: Mutex::new(None), changed: Mutex::default() }))
+        Apps(Arc::new(Shared { site, store, kept: Mutex::new(None), unsaved: AtomicBool::new(false), changed: Mutex::default() }))
     }
 
     /// `f` is called on whichever thread changed how a service stands, after it did.
@@ -353,10 +365,11 @@ impl Apps {
         let kept = guard.get_or_insert_default();
         let before = kept.clone();
         f(kept);
-        if *kept == before {
+        if *kept == before && !self.0.unsaved.load(Ordering::SeqCst) {
             return true;
         }
         let saved = self.0.store.save(kept).inspect_err(|e| log(&format!("apps: what is kept could not be saved ({e})"))).is_ok();
+        self.0.unsaved.store(!saved, Ordering::SeqCst);
         let stand = |k: &Kept| (k.key.is_some(), k.connections.keys().cloned().collect::<Vec<_>>());
         let told = stand(kept) != stand(&before);
         drop(guard);
@@ -367,12 +380,12 @@ impl Apps {
     }
 
     /// As [`Apps::change`], unless the person signed out or in again since `key` was good.
-    fn change_of(&self, key: &str, f: impl FnOnce(&mut Kept)) {
+    fn change_of(&self, key: &str, f: impl FnOnce(&mut Kept)) -> bool {
         self.change(|kept| {
             if kept.key.as_deref() == Some(key) {
                 f(kept);
             }
-        });
+        })
     }
 
     /// Composio does not know the key any more.
@@ -442,8 +455,8 @@ impl Apps {
     }
 
     /// Connects the app's service, on the page `show` is given unless it is connected already, here or on another computer of
-    /// the person's.
-    pub fn connect(&self, app: &App, show: &dyn Fn(Page), cancel: &Cancel) -> Result<(), Why> {
+    /// the person's. `Ok(false)`: connected, and it could not be kept for the next start.
+    pub fn connect(&self, app: &App, show: &dyn Fn(Page), cancel: &Cancel) -> Result<bool, Why> {
         let (site, key) = self.site_and_key()?;
         let cancelled = || cancel.cancelled();
         let made = || {
@@ -455,10 +468,13 @@ impl Apps {
             Ok(Connection { account, session: Some((session, app.tools.clone())) })
         };
         let connection = made().map_err(|refused| self.why(&key, refused))?;
-        self.change_of(&key, |kept| {
+        let mut there = false;
+        let saved = self.change_of(&key, |kept| {
             kept.connections.insert(app.service.clone(), connection);
+            there = true;
         });
-        Ok(())
+        // The sign-in was lost meanwhile, by a plug-in's call.
+        there.then_some(saved).ok_or(Why::Out)
     }
 
     /// Has Composio give up its access to `service`. One that is gone there already is gone.
@@ -478,17 +494,17 @@ impl Apps {
 
     /// Disconnects every service, then forgets the key. When one cannot be, the person is still signed in and the ones
     /// before it are disconnected; [`Apps::forget`] is left.
-    pub fn sign_out(&self) -> Result<(), Why> {
-        for service in self.connected() {
-            match self.disconnect(&service) {
-                Ok(()) => {}
-                // Nothing is left to disconnect with.
+    pub fn sign_out(&self) -> Result<SignedOut, Why> {
+        let mut services = self.connected();
+        while let Some(service) = services.first() {
+            match self.disconnect(service) {
+                Ok(()) => drop(services.remove(0)),
+                // Nothing is left to disconnect the others with.
                 Err(Why::Out) => break,
                 Err(why) => return Err(why),
             }
         }
-        self.forget();
-        Ok(())
+        Ok(SignedOut { forgotten: self.forget(), unsure: services })
     }
 
     /// Forgets the key on this computer only: what was connected still is, at Composio. The project's name stays. False when
