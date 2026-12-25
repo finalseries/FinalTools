@@ -32,20 +32,26 @@ impl Category {
 
     pub fn title(self) -> &'static str {
         match self {
-            Category::System => "系统条目",
-            Category::UserItem => "自添条目",
-            Category::Named => "命名动作",
-            Category::Content => "内容动作",
+            Category::System => "应用",
+            Category::UserItem => "我添加的",
+            Category::Named => "动作",
+            Category::Content => "识别内容的动作",
         }
     }
 }
 
-/// The rows of the category list: 全部, then each category.
+/// What the list can be narrowed to: 全部, then each category.
 pub const FILTERS: [Option<Category>; 5] =
     [None, Some(Category::System), Some(Category::UserItem), Some(Category::Named), Some(Category::Content)];
 
 pub fn filter_title(f: Option<Category>) -> &'static str {
-    f.map_or("全部", Category::title)
+    match f {
+        None => "全部",
+        Some(Category::System) => "应用",
+        Some(Category::UserItem) => "我的",
+        Some(Category::Named) => "动作",
+        Some(Category::Content) => "内容",
+    }
 }
 
 /// What a row is.
@@ -102,76 +108,59 @@ pub enum Op {
     Disable,
     Alias,
     Remove,
-    /// 绑定快捷键 (REQ-425): a new command hotkey for the row, on 快捷键.
+    /// 绑定快捷键 (REQ-425): a new command hotkey for the row.
     Bind,
 }
 
 impl Row {
-    /// Line 1: the name, the category and the marks that hold.
-    pub fn line1(&self) -> String {
-        let mut s = format!("{}　{}", self.name, self.category.title());
-        for (on, mark) in [(self.pinned, text::PINNED), (self.disabled, text::DISABLED), (self.broken, text::BROKEN)] {
-            if on {
-                s.push('　');
-                s.push_str(mark);
-            }
-        }
-        s
+    /// A user item whose file is gone: it stands before all others, to be seen to.
+    pub fn needs_care(&self) -> bool {
+        self.category == Category::UserItem && self.broken
     }
 
-    /// Line 2: the target, the aliases and the hotkeys, those it has.
-    pub fn line2(&self) -> String {
-        let mut parts = Vec::new();
-        if let Some(l) = &self.location {
-            parts.push(format!("{}{l}", text::LOCATION));
+    /// What the row says under its name (REQ-424): that its file is gone or that it is disabled, its aliases, and where
+    /// it is, the last cut to its file's name.
+    pub fn note(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (on, mark) in [(self.broken, text::MISSING), (self.disabled, text::DISABLED)] {
+            if on {
+                parts.push(mark.to_string());
+            }
         }
         if !self.aliases.is_empty() {
             parts.push(format!("{}{}", text::ALIASES, self.aliases.join("、")));
         }
-        if !self.hotkeys.is_empty() {
-            parts.push(format!("{}{}", text::HOTKEYS, self.hotkeys.join("、")));
-        }
+        parts.extend(self.location.as_deref().map(short_location));
         parts.join(text::JOIN)
     }
 
-    /// Everything the two lines may cut, whole, one field a line, for the details under the overview (REQ-424): the
-    /// name, the category with the marks that hold, the target, the aliases and the hotkeys, those it has.
-    pub fn details(&self) -> String {
-        let mut lines = vec![format!("{}{}", text::NAME, self.name)];
-        let marks: Vec<&str> =
-            [(self.pinned, text::PINNED), (self.disabled, text::DISABLED), (self.broken, text::BROKEN)].iter().filter(|(on, _)| *on).map(|(_, m)| *m).collect();
-        let mut category = format!("{}{}", text::CATEGORY, self.category.title());
-        if !marks.is_empty() {
-            category.push_str(text::JOIN);
-            category.push_str(&marks.join("、"));
-        }
-        lines.push(category);
-        lines.extend(self.location.iter().map(|l| format!("{}{l}", text::LOCATION)));
-        if !self.aliases.is_empty() {
-            lines.push(format!("{}{}", text::ALIASES, self.aliases.join("、")));
-        }
-        if !self.hotkeys.is_empty() {
-            lines.push(format!("{}{}", text::HOTKEYS, self.hotkeys.join("、")));
-        }
-        lines.join("\n")
-    }
-
-    /// Whether the row allows `op`, and if not, the line that says why.
-    pub fn allows(&self, op: Op) -> Result<(), &'static str> {
+    /// Whether the row can be asked for `op`: only what it allows is offered.
+    pub fn allows(&self, op: Op) -> bool {
         match (op, &self.id) {
-            (Op::Pin, CommandId::Content(_)) => Err(text::NO_PIN),
-            (Op::Disable, CommandId::Named(Named::Settings)) => Err(text::NO_DISABLE_SETTINGS),
-            (Op::Alias, CommandId::Named(_) | CommandId::Content(_)) => Err(text::NO_ALIAS),
-            (Op::Remove, _) if self.category != Category::UserItem => Err(text::NO_REMOVE),
-            // REQ-425: anything but a content action can be a command hotkey's target; a disabled one too (REQ-419:
-            // its row is marked and a press says it is disabled).
-            (Op::Bind, CommandId::Content(_)) => Err(text::NO_BIND),
-            _ => Ok(()),
+            // REQ-425: anything but a content action can be pinned and be a command hotkey's target; a disabled one too
+            // (REQ-419: its row is marked and a press says it is disabled).
+            (Op::Pin | Op::Bind, id) => !matches!(id, CommandId::Content(_)),
+            (Op::Disable, id) => *id != CommandId::Named(Named::Settings),
+            (Op::Alias, id) => matches!(id, CommandId::Entry(_)),
+            (Op::Remove, _) => self.category == Category::UserItem,
         }
     }
 
     pub fn matches(&self, q: &Query, m: &mut Matcher) -> bool {
         self.names.iter().any(|n| m.match_name(q, n).is_some())
+    }
+}
+
+/// A location as a row has room for: its first part and its last (`C:\…\7zFM.exe`), and for a packaged app, whose id is
+/// no place, that it is one.
+fn short_location(location: &str) -> String {
+    let parts: Vec<&str> = location.split('\\').collect();
+    match parts.as_slice() {
+        [id] if id.contains('!') => text::PACKAGED.to_string(),
+        [first, _, .., last] if !first.is_empty() => format!("{first}\\…\\{last}"),
+        // A share: its server is what tells one from another.
+        ["", "", server, _, .., last] => format!("\\\\{server}\\…\\{last}"),
+        _ => location.to_string(),
     }
 }
 
@@ -267,10 +256,38 @@ pub fn filter(rows: &[Row], category: Option<Category>, query: &str, m: &mut Mat
         .collect()
 }
 
-/// The user items whose path is gone, which 移除全部失效项 removes.
+/// The rows of the list under one name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    /// User items whose file is gone ([`Row::needs_care`]).
+    Broken,
+    Of(Category),
+}
+
+impl Group {
+    pub fn title(self) -> &'static str {
+        match self {
+            Group::Broken => text::BROKEN_TITLE,
+            Group::Of(c) => c.title(),
+        }
+    }
+}
+
+/// `shown` (the rows listed, in the order of [`rows`]) in the groups of the page: what needs care first, then each category;
+/// a group with no row is left out.
+pub fn grouped(rows: &[Row], shown: &[usize]) -> Vec<(Group, Vec<usize>)> {
+    let of = |r: &Row| if r.needs_care() { Group::Broken } else { Group::Of(r.category) };
+    std::iter::once(Group::Broken)
+        .chain(Category::ALL.map(Group::Of))
+        .map(|g| (g, shown.iter().copied().filter(|&i| of(&rows[i]) == g).collect::<Vec<_>>()))
+        .filter(|(_, rows)| !rows.is_empty())
+        .collect()
+}
+
+/// The user items whose path is gone, which 全部移除 removes.
 pub fn broken_items(rows: &[Row]) -> Vec<EntryKey> {
     rows.iter()
-        .filter(|r| r.category == Category::UserItem && r.broken)
+        .filter(|r| r.needs_care())
         .filter_map(|r| r.id.key())
         .collect()
 }
@@ -287,17 +304,16 @@ pub struct AliasRow {
 }
 
 impl AliasRow {
-    /// `alias　→　owner`; an entry that is gone is named by the identity its key keeps (a path, or a source's own
-    /// id) and marked （已失效）; （条目读取中） only while the catalog is not read whole.
-    pub fn line(&self) -> String {
+    /// What the alias belongs to: the entry's name; the identity its key keeps (a path, or a source's own id) when the
+    /// entry is gone, which is said; that it is being read while the catalog is not read whole.
+    pub fn owner_line(&self) -> String {
         match (&self.owner, self.lost) {
-            (Some(owner), _) => format!("{}　→　{owner}", self.alias),
+            (Some(owner), _) => owner.clone(),
             (None, true) => {
                 let k = self.key.as_str();
-                let identity = k.split_once('|').map_or(k, |(_, rest)| rest);
-                format!("{}　→　{identity}{}", self.alias, text::LOST)
+                format!("{}{}{}", text::LOST, text::JOIN, k.split_once('|').map_or(k, |(_, rest)| rest))
             }
-            (None, false) => format!("{}　→　{}", self.alias, text::UNKNOWN_OWNER),
+            (None, false) => text::UNKNOWN_OWNER.to_string(),
         }
     }
 }
@@ -320,68 +336,80 @@ pub fn alias_refusal(e: &AliasError) -> String {
     match e {
         AliasError::Empty => text::ALIAS_EMPTY.to_string(),
         AliasError::Same(old) => text::alias_same(old),
-        AliasError::NoSuchAlias => text::PICK_ALIAS.to_string(),
+        AliasError::NoSuchAlias => text::NO_SUCH_ALIAS.to_string(),
     }
 }
 
 /// The page's texts (REQ-424 to REQ-427).
 pub mod text {
     pub const TITLE: &str = "指令";
-    pub const QUERY: &str = "查找";
-    pub const ALIASES_TITLE: &str = "别名";
-    pub const PINNED: &str = "已固定";
-    pub const DISABLED: &str = "已停用";
-    pub const BROKEN: &str = "已失效";
-    pub const NAME: &str = "名称：";
-    pub const CATEGORY: &str = "类别：";
-    pub const LOCATION: &str = "位置：";
-    pub const ALIASES: &str = "别名：";
-    pub const HOTKEYS: &str = "快捷键：";
-    pub const JOIN: &str = "　·　";
-    pub const PIN: &str = "固定";
-    pub const UNPIN: &str = "取消固定";
-    pub const DISABLE: &str = "停用";
-    pub const ENABLE: &str = "启用";
-    pub const REMOVE: &str = "移除";
+    pub const QUERY: &str = "查找指令";
+    pub const NO_MATCH: &str = "没有匹配的指令";
+    pub const NO_ITEMS: &str = "还没有添加。点「+」添加文件或文件夹，也可以把它们拖到这里。";
+    pub const BROKEN_TITLE: &str = "需要处理";
+    pub const REMOVE_BROKEN: &str = "全部移除…";
     pub const ADD_FILE: &str = "添加文件…";
     pub const ADD_FOLDER: &str = "添加文件夹…";
-    pub const REMOVE_BROKEN: &str = "移除全部失效项";
-    pub const CANCEL: &str = "取消";
-    pub const REMOVE_ALL: &str = "全部移除";
-    pub const ADD_ALIAS: &str = "新增别名";
-    pub const RENAME_ALIAS: &str = "修改";
-    pub const DELETE_ALIAS: &str = "删除";
-    pub const BIND: &str = "绑定快捷键";
-    pub const NO_BIND: &str = "内容动作不能绑定快捷键。";
-    pub const LOST: &str = "（已失效）";
+    pub const DISABLED: &str = "已停用";
+    pub const MISSING: &str = "找不到文件";
+    pub const PACKAGED: &str = "Windows 应用";
+    pub const ALIASES: &str = "别名 ";
+    pub const JOIN: &str = " · ";
+
+    pub const MISSING_FILE: &str = "找不到这个文件";
+    pub const MISSING_NOTE: &str = "它可能被移动、改名或删除了。文件回到原来的位置后就能再用。";
+    pub const HOTKEY: &str = "快捷键";
+    pub const HOTKEY_NOTE: &str = "在任何窗口按下，直接打开或执行。";
+    pub const RECORD: &str = "录制…";
+    pub const RECORD_MORE: &str = "再加一个…";
+    pub const ALIAS: &str = "别名";
+    pub const ALIAS_NOTE: &str = "在输入窗里输入别名也能找到它。";
+    pub const ADD_ALIAS: &str = "添加…";
+    pub const PIN: &str = "固定";
+    pub const PIN_NOTE: &str = "一打开输入窗就能看到。";
+    pub const ENABLE: &str = "启用";
+    pub const ENABLE_NOTE: &str = "关闭后搜索不到，快捷键也不会执行它；其他设置都会保留。";
+    pub const LOCATION: &str = "位置";
+    pub const REMOVE: &str = "移除…";
+
+    pub const MENU_UNPIN: &str = "取消固定";
+    pub const MENU_DISABLE: &str = "停用";
+    pub const MENU_RECORD: &str = "录制快捷键…";
+    pub const MENU_ALIAS: &str = "添加别名…";
+
+    pub const ALIASES_TITLE: &str = "全部别名";
+    pub const NO_ALIASES: &str = "还没有别名";
+    pub const NEW_ALIAS: &str = "添加别名…";
+    pub const PICK_ENTRY: &str = "给哪个指令添加别名？";
+    pub const DONE: &str = "完成";
+    pub const LOST: &str = "条目已经不在了";
     /// The entry of an alias while the catalog is still being read.
-    pub const UNKNOWN_OWNER: &str = "（条目读取中）";
-    pub const NO_PIN: &str = "内容动作不能固定。";
+    pub const UNKNOWN_OWNER: &str = "正在读取条目…";
+    pub const NO_SUCH_ALIAS: &str = "这个别名已经不在了。";
+
+    pub const CANCEL: &str = "取消";
+    pub const CONFIRM_REMOVE: &str = "移除";
+    pub const REMOVE_ALL: &str = "全部移除";
     pub const NO_DISABLE_SETTINGS: &str = "「FinalTools 设置」不能停用。";
-    pub const NO_ALIAS: &str = "只有条目可以设置别名。";
-    pub const NO_REMOVE: &str = "只能移除自添条目。";
-    pub const PICK_COMMAND: &str = "请先选择一个指令。";
-    pub const PICK_ENTRY: &str = "请先在上方清单里选择一个条目。";
-    pub const PICK_ALIAS: &str = "请先在别名清单里选择一个别名。";
-    pub const NO_BROKEN: &str = "没有已失效的自添条目。";
+    pub const NO_BROKEN: &str = "没有找不到文件的条目。";
     /// While 全部移除 checks the items again before it removes them.
     pub const CHECKING: &str = "正在确认这些条目是否仍然失效…";
     /// The failed items are no longer the ones the confirm row named: it asks again with the new count.
-    pub const BROKEN_CHANGED: &str = "已失效的条目有变化，请重新确认。";
-    /// 移除全部失效项 while its last check is still pending. It does not promise that waiting helps: a check that
+    pub const BROKEN_CHANGED: &str = "找不到文件的条目有变化，请重新确认。";
+    /// 全部移除 while its last check is still pending. It does not promise that waiting helps: a check that
     /// never returns stays pending until the page goes, so it says what lets the user try again.
     pub const CHECK_PENDING: &str = "上一次的确认还没有结束，不能再次确认。切换到其他页面再回来，或重新打开设置，即可重新开始。";
     /// The check could not start, or ended without an answer.
     pub const CHECK_LOST: &str = "确认没有完成，未移除任何条目。";
-    /// A 移除 row whose item changed since it was shown: the click removed nothing and the row is shown again.
+    /// A 移除 question whose item changed since it was shown: the click removed nothing and the row is shown again.
     pub const ITEM_CHANGED: &str = "这个条目有变化，请重新确认。";
     /// A check's answer came while another confirm row is open: nothing was removed, and that row stays.
-    pub const CHANGED_DURING_CHECK: &str = "确认期间自添条目有变化，未移除任何条目。";
+    pub const CHANGED_DURING_CHECK: &str = "确认期间条目有变化，未移除任何条目。";
     pub const ALIAS_EMPTY: &str = "别名不能为空。";
     pub const GONE: &str = "这个指令已经不在了。";
 
     pub fn exists(name: &str) -> String {
-        format!("「{name}」已经在自添条目里。")
+        format!("「{name}」已经添加过了。")
     }
 
     /// After adding: `added` new items, `existing` already there.
@@ -394,20 +422,23 @@ pub mod text {
     }
 
     pub fn confirm_remove(name: &str) -> String {
-        format!("移除自添条目「{name}」？它的别名、固定与使用历史会一并删除。")
+        format!("移除「{name}」？")
     }
 
     pub fn confirm_remove_broken(n: usize) -> String {
-        format!("移除全部 {n} 个已失效的自添条目？它们的别名、固定与使用历史会一并删除。")
+        format!("移除 {n} 个找不到文件的条目？")
     }
 
+    /// What goes with a removal, and what does not.
+    pub const REMOVE_NOTE: &str = "别名、固定和使用记录会一并删除。磁盘上的文件不会被删除。";
+
     pub fn removed(n: usize) -> String {
-        format!("已移除 {n} 个自添条目。")
+        format!("已移除 {n} 个条目。")
     }
 
     /// Items the check could not say were gone: nothing is removed.
     pub fn unknown_paths(n: usize) -> String {
-        format!("有 {n} 个条目无法确认是否仍然失效，未移除任何条目。")
+        format!("有 {n} 个条目无法确认文件是否还在，未移除任何条目。")
     }
 
     /// Picked items the system gave no file system path for, left out.
@@ -514,14 +545,42 @@ mod tests {
         w.actions.disabled.insert(Builtin::Named(Named::ShutDown));
         let rows = w.rows();
         let a = by_name(&rows, "Alpha");
-        assert_eq!(a.line1(), "Alpha　系统条目　已固定　已停用");
-        assert_eq!(a.line2(), r"位置：C:\Apps\Alpha.exe　·　别名：aa、bb　·　快捷键：vk75");
-        assert_eq!(a.details(), "名称：Alpha\n类别：系统条目　·　已固定、已停用\n位置：C:\\Apps\\Alpha.exe\n别名：aa、bb\n快捷键：vk75");
-        assert_eq!(by_name(&rows, "关机").details(), "名称：关机\n类别：命名动作　·　已停用");
-        assert_eq!(by_name(&rows, "gone.txt").line1(), "gone.txt　自添条目　已失效");
-        assert!(by_name(&rows, "关机").disabled);
-        assert_eq!(by_name(&rows, "关机").line2(), "");
+        assert_eq!(a.note(), r"已停用 · 别名 aa、bb · C:\…\Alpha.exe");
+        assert!(a.pinned && a.disabled);
+        assert_eq!(a.hotkeys, ["vk75"]);
+        assert_eq!(by_name(&rows, "gone.txt").note(), r"找不到文件 · C:\gone.txt");
+        assert_eq!(by_name(&rows, "关机").note(), "已停用");
         assert_eq!(broken_items(&rows), vec![EntryKey::for_user_item(r"C:\gone.txt")]);
+    }
+
+    /// What needs care stands first and only there; the others by category; a group with nothing in it is not named.
+    #[test]
+    fn the_rows_in_their_groups() {
+        let w = World::new(&["Alpha"], &[r"C:\a.txt", r"C:\gone.txt"], &[r"C:\gone.txt"]);
+        let rows = w.rows();
+        let named = |shown: &[usize]| grouped(&rows, shown).into_iter().map(|(g, r)| (g.title(), r.iter().map(|&i| rows[i].name.as_str()).collect::<Vec<_>>())).collect::<Vec<_>>();
+        let of = |c| filter(&rows, c, "", &mut Matcher::new());
+        let all = named(&of(None));
+        assert_eq!(all[..3], [("需要处理", vec!["gone.txt"]), ("应用", vec!["Alpha"]), ("我添加的", vec!["a.txt"])]);
+        assert_eq!(all[3..].iter().map(|(t, _)| *t).collect::<Vec<_>>(), ["动作", "识别内容的动作"]);
+        assert_eq!(named(&of(Some(Category::UserItem))), [("需要处理", vec!["gone.txt"]), ("我添加的", vec!["a.txt"])]);
+        assert!(named(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_location_is_cut_to_its_ends() {
+        for (whole, short) in [
+            (r"C:\Program Files\7-Zip\7zFM.exe", r"C:\…\7zFM.exe"),
+            (r"C:\Tools\a.exe", r"C:\…\a.exe"),
+            (r"C:\a.exe", r"C:\a.exe"),
+            (r"\\nas\share\docs\a.txt", r"\\nas\…\a.txt"),
+            (r"\\nas\a.txt", r"\\nas\a.txt"),
+            ("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "Windows 应用"),
+            (r"C:\wow!\a.txt", r"C:\…\a.txt"),
+            ("https://example.com/a", "https://example.com/a"),
+        ] {
+            assert_eq!(short_location(whole), short, "{whole}");
+        }
     }
 
     #[test]
@@ -564,17 +623,15 @@ mod tests {
         let w = World::new(&["Alpha"], &[r"C:\x.txt"], &[]);
         let rows = w.rows();
         let settings = by_name(&rows, "FinalTools 设置");
-        assert_eq!(settings.allows(Op::Disable), Err(text::NO_DISABLE_SETTINGS), "K-420, SAFE-401");
-        assert_eq!(settings.allows(Op::Pin), Ok(()));
+        assert!(!settings.allows(Op::Disable), "K-420, SAFE-401");
         let url = by_name(&rows, "打开网址");
-        assert_eq!(url.allows(Op::Pin), Err(text::NO_PIN));
-        assert_eq!(url.allows(Op::Alias), Err(text::NO_ALIAS));
-        assert_eq!(url.allows(Op::Disable), Ok(()));
-        assert_eq!(by_name(&rows, "关机").allows(Op::Alias), Err(text::NO_ALIAS));
-        assert_eq!(by_name(&rows, "关机").allows(Op::Disable), Ok(()));
-        assert_eq!(by_name(&rows, "Alpha").allows(Op::Remove), Err(text::NO_REMOVE));
-        assert_eq!(by_name(&rows, "Alpha").allows(Op::Alias), Ok(()));
-        assert_eq!(by_name(&rows, "x.txt").allows(Op::Remove), Ok(()));
+        let all = [Op::Pin, Op::Disable, Op::Alias, Op::Remove, Op::Bind];
+        let allowed = |r: &Row| all.map(|op| r.allows(op));
+        assert_eq!(allowed(settings), [true, false, false, false, true]);
+        assert_eq!(allowed(url), [false, true, false, false, false]);
+        assert_eq!(allowed(by_name(&rows, "关机")), [true, true, false, false, true]);
+        assert_eq!(allowed(by_name(&rows, "Alpha")), [true, true, true, false, true]);
+        assert_eq!(allowed(by_name(&rows, "x.txt")), [true, true, true, true, true]);
         assert_eq!(by_name(&rows, "关机").id.key(), Some(EntryKey::for_named(Named::ShutDown)));
         assert_eq!(url.id.key(), None);
         assert_eq!(url.id.builtin(), Some(Builtin::Content(ContentKind::OpenUrl)));
@@ -587,10 +644,10 @@ mod tests {
         w.user.add_alias(&alpha, "zz");
         w.user.add_alias(&EntryKey::new("lnk|gone"), "old");
         let rows = alias_rows(&w.set, &w.user, true);
-        assert_eq!(rows.iter().map(AliasRow::line).collect::<Vec<_>>(), ["zz　→　Alpha", "old　→　gone（已失效）"]);
+        assert_eq!(rows.iter().map(|r| (r.alias.as_str(), r.owner_line())).collect::<Vec<_>>(), [("zz", "Alpha".to_string()), ("old", "条目已经不在了 · gone".to_string())]);
         let loading = alias_rows(&w.set, &w.user, false);
         assert!(!loading[1].lost, "not lost before the catalog is read whole");
-        assert_eq!(loading[1].line(), "old　→　（条目读取中）");
+        assert_eq!(loading[1].owner_line(), "正在读取条目…");
         assert_eq!(alias_refusal(&AliasError::Same("Web".into())), "与这个条目已有的别名「Web」相同。");
         assert_eq!(alias_refusal(&AliasError::Empty), "别名不能为空。");
     }
@@ -599,11 +656,11 @@ mod tests {
     fn texts() {
         assert_eq!(text::added(2, 0), "已添加 2 个条目。");
         assert_eq!(text::added(1, 1), "已添加 1 个条目，1 个已经存在。");
-        assert_eq!(text::exists("a.txt"), "「a.txt」已经在自添条目里。");
-        assert_eq!(text::confirm_remove_broken(3), "移除全部 3 个已失效的自添条目？它们的别名、固定与使用历史会一并删除。");
-        assert_eq!(FILTERS.map(filter_title), ["全部", "系统条目", "自添条目", "命名动作", "内容动作"]);
+        assert_eq!(text::exists("a.txt"), "「a.txt」已经添加过了。");
+        assert_eq!(text::confirm_remove_broken(3), "移除 3 个找不到文件的条目？");
+        assert_eq!(FILTERS.map(filter_title), ["全部", "应用", "我的", "动作", "内容"]);
         assert_eq!(text::unreadable(2), "2 个所选项目没有文件路径，未添加。");
-        assert_eq!(text::unknown_paths(1), "有 1 个条目无法确认是否仍然失效，未移除任何条目。");
+        assert_eq!(text::unknown_paths(1), "有 1 个条目无法确认文件是否还在，未移除任何条目。");
     }
 
     /// REQ-425's 绑定快捷键: offered for entries, user items and named actions, a disabled one included; never for a
@@ -615,12 +672,9 @@ mod tests {
         let rows = w.rows();
         assert!(by_name(&rows, "Alpha").disabled);
         for r in &rows {
-            let expected = if r.category == Category::Content { Err(text::NO_BIND) } else { Ok(()) };
-            assert_eq!(r.allows(Op::Bind), expected, "{}", r.name);
+            assert_eq!(r.allows(Op::Bind), r.category != Category::Content, "{}", r.name);
         }
         assert!(rows.iter().any(|r| r.category == Category::Content), "a content action is listed");
         assert!(rows.iter().any(|r| r.category == Category::Named), "a named action is listed");
-        assert_eq!((text::BIND, text::NO_BIND), ("绑定快捷键", "内容动作不能绑定快捷键。"));
     }
-
 }

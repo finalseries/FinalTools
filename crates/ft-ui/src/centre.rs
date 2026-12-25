@@ -24,8 +24,10 @@ use crate::picture::Picture;
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{Theme, GLYPH_FONT, UI_FONT};
 
+mod roster;
 mod shop;
 
+pub use roster::{Entering, KeyRow, Member, PickRow, Roster, RosterLine, Token};
 pub use shop::{Act, Aside, Block, Fact, Hero, Mate, Sheet, Shot, Strip, Ware, SHEET};
 
 /// The column of pages: its width, a row's height (a row with a second line is higher) and a group's name's.
@@ -130,7 +132,7 @@ impl Row {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Button {
     pub id: Id,
     pub label: String,
@@ -180,6 +182,14 @@ pub enum Item {
     Shots { id: Id, shots: Vec<Shot> },
     /// What a thing does, with the facts about it beside that where there is room.
     About { blocks: Vec<Block>, facts: Vec<Fact> },
+    /// What a setting was given, each a token on its line: a press on one is [`Event::Select`], on its cross
+    /// [`Event::Press`]. `entering` is the token being made or changed, with its place among them; `button` makes one.
+    Tokens { id: Id, label: String, tokens: Vec<Token>, entering: Option<(usize, Entering)>, button: Option<Button> },
+    /// Something about the page's thing that is not set here, whole.
+    Fact { label: String, text: String },
+    /// Hotkeys with what each is bound to: a press on that is [`Event::Select`], on the keys [`Event::Press`], and a
+    /// right click or the button at the end [`Event::Menu`]. With no row it shows `empty`.
+    Keys { id: Id, rows: Vec<KeyRow>, empty: String },
     /// A text to read, in a box `rows` lines high that scrolls.
     Box { text: String, rows: u8 },
 }
@@ -190,6 +200,7 @@ impl Item {
         match self {
             Item::Buttons(buttons) => buttons.iter().collect(),
             Item::Hero(hero) => hero.buttons.iter().collect(),
+            Item::Tokens { button, .. } => button.iter().collect(),
             Item::Shelf { rows, empty, .. } if rows.is_empty() => empty.iter().flat_map(Item::all_buttons).collect(),
             _ => Vec::new(),
         }
@@ -246,6 +257,8 @@ pub struct Scene {
     pub wide: bool,
     /// Between the column of pages and the page.
     pub aside: Option<Aside>,
+    /// The same, for things of many kinds.
+    pub roster: Option<Roster>,
     /// The name of the side that is home, on a row above the pages of the other.
     pub home: Option<String>,
     /// The pages are the settings: the gear at the foot of the column is lit.
@@ -257,19 +270,30 @@ pub struct Scene {
     /// comes back scrolled as it was left, with the keyboard on the same row.
     pub page: u32,
     pub title: String,
+    /// At the end of the title's line.
+    pub lead: Option<Button>,
     pub items: Vec<Item>,
     /// Under the page, not scrolled with it: texts, and buttons beside them.
     pub foot: Vec<Item>,
     /// What lies over it all.
     pub sheet: Option<Sheet>,
-    /// The button to give the keyboard to and bring into view, once for each new number: a confirm row's 取消, as
-    /// the row appears.
+    /// The button, the text field or the column's rows to give the keyboard to and bring into view, once for each new number: a
+    /// question's 取消, as it is asked.
     pub focus: Option<(Id, u32)>,
 }
 
 impl Scene {
     fn fields(&self) -> impl Iterator<Item = &Item> {
-        self.items.iter().chain(self.aside.iter().filter_map(|a| a.field.as_ref())).filter(|i| matches!(i, Item::Field { .. }))
+        let entered = self.items.iter().filter_map(|i| match i {
+            Item::Tokens { entering: Some((_, Entering::Word(field))), .. } => Some(&**field),
+            _ => None,
+        });
+        let over = match &self.sheet {
+            Some(Sheet::Pick { field, .. }) => field.as_ref(),
+            _ => None,
+        };
+        let columns = self.aside.iter().filter_map(|a| a.field.as_ref()).chain(self.roster.iter().filter_map(|r| r.field.as_ref()));
+        self.items.iter().chain(columns).chain(entered).chain(over).filter(|i| matches!(i, Item::Field { .. }))
     }
 
     /// Whether shelf `id` has a row with this key.
@@ -282,11 +306,12 @@ impl Scene {
         let there = |b: &Button| b.id == id && b.enabled;
         match &self.sheet {
             // What lies over the window keeps the keyboard.
-            Some(Sheet::Ask { buttons, .. }) => buttons.iter().any(there),
+            Some(Sheet::Ask { buttons, .. } | Sheet::Pick { buttons, .. }) => buttons.iter().any(there),
             Some(Sheet::Look { .. }) => false,
             None => {
                 let under = self.aside.iter().flat_map(|a| &a.under);
-                self.items.iter().chain(&self.foot).chain(under).flat_map(Item::all_buttons).any(there)
+                let own = self.lead.iter().chain(self.roster.iter().flat_map(Roster::all_buttons));
+                self.items.iter().chain(&self.foot).chain(under).flat_map(Item::all_buttons).chain(own).any(there)
             }
         }
     }
@@ -331,8 +356,12 @@ pub enum Event {
     Choose(Id, usize),
     /// Row `usize` of a list, a shelf or the column beside the page.
     Select(Id, usize),
-    /// The button at the end of row `usize` of a shelf.
+    /// The button at the end of row `usize` of a shelf, the cross of a token, the keys of a [`Item::Keys`] row; Delete on
+    /// a row of a [`Roster`].
     Press(Id, usize),
+    /// A menu is asked for: about row `row`, or by a button that brings one up. `at` is where it comes up, in physical
+    /// pixels of the window.
+    Menu { id: Id, row: usize, at: (i32, i32) },
     /// Row `from` of a sortable list let go so that it stands at `to` (the list's indices after the move), with
     /// `was`, the first line of every row as the list stood when the drag began: the host checks that it still
     /// shows that list before it moves anything. Never told for a drag that ends where it began, nor for one whose
@@ -513,6 +542,11 @@ pub struct Centre {
     ground: FocusHandle,
     aside_scroll: ScrollHandle,
     aside_shown: Option<usize>,
+    /// The same of a [`Roster`], the keyboard's place on its rows, and whether the page shows in its place.
+    roster_scroll: ScrollHandle,
+    roster_shown: Option<usize>,
+    roster_focus: FocusHandle,
+    roster_open: bool,
     /// The keyboard's place on what lies over the window, and where it was before that came.
     sheet_focus: FocusHandle,
     under_sheet: Option<Option<FocusHandle>>,
@@ -760,7 +794,7 @@ fn parts(items: &[Item]) -> Vec<(bool, Part)> {
         // A field with no name sets nothing: it is what the page is searched with, and lies on the ground.
         let setting = |at: &usize| match &items[*at] {
             Item::Field { label, .. } => !label.is_empty(),
-            item => matches!(item, Item::Switch { .. } | Item::Choice { .. } | Item::Hotkey { .. }),
+            item => matches!(item, Item::Switch { .. } | Item::Choice { .. } | Item::Hotkey { .. } | Item::Tokens { .. } | Item::Fact { .. }),
         };
         let acted_on = |i: usize| is_text(&run[i]) && run.get(i + 1).is_some_and(|next| matches!(items[*next], Item::Buttons(_)));
         let Some(first) = (0..run.len()).find(|&i| setting(&run[i]) || acted_on(i)) else {
@@ -787,7 +821,7 @@ fn parts(items: &[Item]) -> Vec<(bool, Part)> {
                 flush(&mut run, &mut apart, items, &mut out);
                 apart = true;
             }
-            Item::List { .. } | Item::Box { .. } | Item::Shelf { .. } | Item::Strip(_) | Item::Hero(_) | Item::Shots { .. } | Item::About { .. } => {
+            Item::List { .. } | Item::Box { .. } | Item::Shelf { .. } | Item::Strip(_) | Item::Hero(_) | Item::Shots { .. } | Item::About { .. } | Item::Keys { .. } => {
                 flush(&mut run, &mut apart, items, &mut out);
                 out.push((std::mem::take(&mut apart), Part::Own(at)));
             }
@@ -860,6 +894,10 @@ impl Centre {
             ground: cx.focus_handle(),
             aside_scroll: ScrollHandle::new(),
             aside_shown: None,
+            roster_scroll: ScrollHandle::new(),
+            roster_shown: None,
+            roster_focus: button_focus(cx),
+            roster_open: false,
             sheet_focus: cx.focus_handle(),
             under_sheet: None,
             look_end: None,
@@ -1497,6 +1535,14 @@ impl Centre {
                     .child(shared(text));
                 Some(flat(div()).child(name(label)).children(buttons).child(keys).into_any_element())
             }
+            Some(Item::Tokens { id, label, tokens, entering, button }) => {
+                let mut made = self.tokens(*id, tokens, entering.as_ref(), look, window, cx);
+                made.extend(self.buttons_as(button.as_slice(), Kind::Card, look, window, cx));
+                Some(flat(div()).child(name(label)).child(div().max_w_full().flex().flex_row().flex_wrap().items_center().justify_end().gap(px(6.0)).children(made)).into_any_element())
+            }
+            Some(Item::Fact { label, text }) => {
+                Some(div().flex().flex_col().gap(px(2.0)).child(shared(label)).child(div().w_full().text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(t.secondary).child(shared(text))).into_any_element())
+            }
             // A text its buttons act on.
             Some(text) => Some(flat(div()).child(div().flex_1().min_w(px(180.0)).children(Self::text(text, look))).children(buttons).into_any_element()),
         };
@@ -1701,6 +1747,7 @@ impl Centre {
                 Item::Shelf { id, rows, empty } => Some(self.shelf(*id, rows, empty, look, window, cx)),
                 Item::Strip(strip) => Some(self.strip(strip, look)),
                 Item::Hero(hero) => Some(self.hero(hero, look, window, cx)),
+                Item::Keys { id, rows, empty } => Some(self.key_rows(*id, rows, empty, look, window.scale_factor())),
                 Item::Shots { id, shots } => Some(self.shots(*id, shots, look, window.scale_factor())),
                 Item::About { blocks, facts } => Some(self.about(blocks, facts, look, f32::from(window.viewport_size().width))),
                 _ => self.own(*at, scene, look, cx),
@@ -1725,6 +1772,9 @@ impl Centre {
         self.scroll = ScrollHandle::new();
         self.aside_scroll = ScrollHandle::new();
         self.aside_shown = None;
+        self.roster_scroll = ScrollHandle::new();
+        self.roster_shown = None;
+        self.roster_open = false;
         self.heads.clear();
         let was = self.left.iter().position(|l| l.page == scene.page).map(|at| self.left.remove(at));
         let on_ground = self.ground.is_focused(window);
@@ -1812,21 +1862,32 @@ impl Render for Centre {
         }
         let top = self.top(&scene, &look, travel.map_or(1.0, |t| t.seen), scale, cx);
         let nav = (!scene.wide).then(|| self.nav(&scene, &look).into_any_element());
+        let turned = self.turn(scene.roster.as_ref(), window, cx);
         self.follow_sheet(scene.sheet.as_ref(), window, cx);
         // A button the host names for the first time gets the keyboard before the items are made, so that it draws
         // with it in this frame.
         let asked = scene.focus.is_some_and(|(_, number)| self.focus_given.is_none_or(|(_, given)| given != number));
         if let (true, Some((id, number))) = (asked, scene.focus) {
             self.focus_given = Some((id, number));
-            if scene.has_button(id) {
+            if let Some(slot) = self.fields.get(&id) {
+                let focus = slot.field.focus_handle(cx);
+                window.focus(&focus, cx);
+            } else if scene.roster.as_ref().is_some_and(|r| r.id == id) {
+                window.focus(&self.roster_focus, cx);
+            } else if scene.has_button(id) {
                 let focus = self.buttons.entry(id).or_insert_with(|| button_focus(cx)).clone();
                 window.focus(&focus, cx);
             }
         }
         self.reveal = scene.focus.filter(|_| asked).map(|(id, _)| id);
         // The page's children, top to bottom: the title, then each part that draws something.
-        let title = (!scene.title.is_empty()).then(|| div().px(px(2.0)).pb(px(4.0)).text_size(px(17.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(shared(&scene.title)).into_any_element());
-        let mut children: Vec<AnyElement> = title.into_iter().collect();
+        let lead = self.buttons_as(scene.lead.as_slice(), Kind::Ground, &look, window, cx);
+        let title = (!scene.title.is_empty()).then(|| {
+            let name = div().flex_1().min_w_0().text_size(px(17.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(shared(&scene.title));
+            div().px(px(2.0)).pb(px(4.0)).flex().flex_row().items_center().gap(px(8.0)).child(name).children(lead).into_any_element()
+        });
+        let back = scene.roster.as_ref().filter(|_| turned).map(|r| self.way_back(&r.back, &look, cx));
+        let mut children: Vec<AnyElement> = back.into_iter().chain(title).collect();
         for (apart, part) in parts(&scene.items) {
             let Some(made) = self.part(&part, &scene, &look, window, cx) else { continue };
             // More room above a block than between the parts of one.
@@ -1841,6 +1902,9 @@ impl Render for Centre {
         let foot = self.page_foot(&scene.foot, scene.aside.is_some(), &look, window, cx);
         let wide = f32::from(window.viewport_size().width);
         let aside = scene.aside.as_ref().map(|a| self.aside(a, &look, wide, window, cx));
+        let roster = scene.roster.as_ref().filter(|_| !turned).map(|r| self.roster(r, &look, window, cx));
+        // The column has the page's place where there is no room for both.
+        let covered = roster.is_some() && Roster::alone(wide);
         let sheet = scene.sheet.as_ref().map(|s| self.sheet(s, &look, window, cx));
         let (host, scroll) = (self.host.clone(), self.scroll.clone());
         let page = div()
@@ -1850,9 +1914,7 @@ impl Render for Centre {
             .h_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .on_drop(move |paths: &ExternalPaths, _, _| {
-                host.event(Event::Dropped(paths.paths().iter().map(|p| p.to_string_lossy().into_owned()).collect()));
-            })
+            .on_drop(move |paths: &ExternalPaths, _, _| host.event(roster::dropped_paths(paths)))
             // With no box to have the keyboard the page has it, and the keys that move a page move it.
             .when(scene.search.is_empty(), |d| {
                 d.track_focus(&self.ground).on_key_down(move |event: &KeyDownEvent, window, cx| {
@@ -1908,7 +1970,9 @@ impl Render for Centre {
                 if event.keystroke.key == "escape" && !m.modified() {
                     // During a composition Esc is the input method's.
                     if !this.composing(window, cx) {
-                        this.host.event(Event::Leave);
+                        // From the page back to the column it took turns with, before out of the window.
+                        let back = this.host.scene().roster.as_ref().filter(|_| this.roster_open).map(|r| r.back.id);
+                        this.host.event(back.map_or(Event::Leave, Event::Click));
                     }
                     cx.stop_propagation();
                     return;
@@ -1934,7 +1998,8 @@ impl Render for Centre {
                     .flex_row()
                     .children(nav)
                     .children(aside)
-                    .child(
+                    .children(roster)
+                    .children((!covered).then(|| {
                         div()
                             .flex_1()
                             .min_w_0()
@@ -1942,8 +2007,8 @@ impl Render for Centre {
                             .flex()
                             .flex_col()
                             .child(div().relative().flex_1().min_h_0().w_full().flex().child(page).child(listing::bar_of_scroll(self.scroll.clone(), &t)))
-                            .children(foot),
-                    ),
+                            .children(foot)
+                    })),
             ))
             .children(sheet)
             // The window's edge, as the input window's; a maximised window has none.
@@ -2327,7 +2392,7 @@ mod tests {
             let sheet = if self.ask.get() {
                 let (name, rest) = self.wordy.get();
                 let long = |text: &str| text.repeat(rest.max(1));
-                Some(Sheet::Ask { picture: None, title: "装？".repeat(name.max(1)), note: long("作者"), texts: vec![note(&long("说明")); 3], buttons: vec![Button::new(NO, "取消"), Button { strong: true, ..Button::new(YES, "安装") }] })
+                Some(Sheet::Ask { picture: None, icon: None, title: "装？".repeat(name.max(1)), note: long("作者"), texts: vec![note(&long("说明")); 3], buttons: vec![Button::new(NO, "取消"), Button { strong: true, ..Button::new(YES, "安装") }] })
             } else {
                 self.look.get().map(|at| Sheet::Look { shot: Shot { title: "图".to_string(), picture: self.shot.get().and_then(|(w, h)| Picture::from_premultiplied_bgra(w, h, &vec![255; (w * h * 4) as usize])) }, at, of: 2 })
             };
@@ -2402,6 +2467,233 @@ mod tests {
         cx.run_until_parked();
         host.told();
         (host, view, cx)
+    }
+
+    /// A page with a column of many things, tokens, hotkeys, and a list that comes over it.
+    #[derive(Default)]
+    struct Column {
+        rows: Cell<usize>,
+        chosen: Cell<usize>,
+        open: Cell<bool>,
+        typing: Cell<bool>,
+        picking: Cell<bool>,
+        focus: Cell<Option<(Id, u32)>>,
+        told: RefCell<Vec<Event>>,
+    }
+
+    const ROWS: Id = 30;
+    const FIND: Id = 31;
+    const PLUS: Id = 32;
+    const KINDS: Id = 33;
+    const CLEAN: Id = 34;
+    const ALL: Id = 35;
+    const BACK: Id = 36;
+    const TOKENS: Id = 37;
+    const WORD: Id = 38;
+    const MORE: Id = 39;
+    const KEYS: Id = 40;
+    const PICK: Id = 41;
+    const PICK_FIND: Id = 42;
+    const DONE: Id = 43;
+
+    fn plain_field(id: Id) -> Item {
+        Item::Field { id, label: String::new(), value: String::new(), epoch: 0, placeholder: String::new(), hint: String::new(), wide: true, limit: None }
+    }
+
+    impl CentreHost for Column {
+        fn scene(&self) -> Rc<Scene> {
+            let mut lines = vec![RosterLine::Group("需要处理".to_string(), Some(Button::new(CLEAN, "全部移除…")))];
+            lines.extend((0..self.rows.get()).map(|r| RosterLine::Row(Member { name: format!("{r}"), note: "说明".repeat(60), pinned: true, keys: vec!["Ctrl".to_string(), "K".to_string()], more: 1, ..Member::default() })));
+            let entering = self.typing.get().then(|| (1, Entering::Word(Box::new(plain_field(WORD)))));
+            let row = |name: &str| KeyRow { name: name.to_string(), keys: vec!["F5".to_string()], ..KeyRow::default() };
+            Rc::new(Scene {
+                search: "搜索".to_string(),
+                roster: Some(Roster {
+                    id: ROWS,
+                    field: Some(plain_field(FIND)),
+                    add: Some(Button::new(PLUS, "+")),
+                    kinds: Some((KINDS, vec!["全部".to_string(), "我的".to_string()], 0)),
+                    lines,
+                    selected: Some(self.chosen.get()),
+                    foot: Some(('A', Button::new(ALL, "全部别名"))),
+                    open: self.open.get(),
+                    back: Button::new(BACK, "指令"),
+                    ..Roster::default()
+                }),
+                items: vec![
+                    Item::Tokens { id: TOKENS, label: "别名".to_string(), tokens: vec![Token::Keys(vec!["F5".to_string()]), Token::Word("乙".to_string())], entering, button: Some(Button::new(MORE, "添加…")) },
+                    Item::Fact { label: "位置".to_string(), text: "C:".to_string() },
+                    Item::Keys { id: KEYS, rows: vec![row("甲"), row("乙")], empty: String::new() },
+                ],
+                sheet: self.picking.get().then(|| Sheet::Pick {
+                    id: PICK,
+                    title: "选".to_string(),
+                    field: Some(plain_field(PICK_FIND)),
+                    rows: Rc::new((0..30).map(|r| PickRow { name: format!("{r}"), removes: true, ..PickRow::default() }).collect()),
+                    selected: Some(0),
+                    empty: String::new(),
+                    buttons: vec![Button::new(DONE, "完成")],
+                }),
+                focus: self.focus.get(),
+                ..Scene::default()
+            })
+        }
+
+        fn event(&self, event: Event) {
+            match event {
+                Event::Select(ROWS, r) => self.chosen.set(r),
+                Event::Enter(ROWS) => self.open.set(true),
+                Event::Click(BACK) => self.open.set(false),
+                Event::Escape(SHEET) => self.picking.set(false),
+                _ => {}
+            }
+            self.told.borrow_mut().push(event);
+        }
+
+        fn logo(&self, _: u32) -> Option<Picture> {
+            Picture::from_premultiplied_bgra(1, 1, &[0, 0, 0, 255])
+        }
+    }
+
+    impl Column {
+        fn told(&self) -> Vec<Event> {
+            let told = std::mem::take(&mut *self.told.borrow_mut());
+            told.into_iter().filter(|e| !matches!(e, Event::Focus(_) | Event::Blur(_))).collect()
+        }
+    }
+
+    fn column(cx: &mut TestAppContext, rows: usize, wide: f32) -> (Rc<Column>, gpui::Entity<Centre>, VisualTestContext) {
+        cx.update(|cx| {
+            crate::theme::install(cx);
+            crate::text_field::bind_keys(cx);
+        });
+        let host = Rc::new(Column::default());
+        host.rows.set(rows);
+        let for_view = host.clone() as Rc<dyn CentreHost>;
+        let window = cx.add_window(move |window, cx| Centre::new(for_view, window, cx));
+        let view = window.root(cx).expect("the window's view");
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(size(px(wide), px(MIN_SIZE.1)));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        redraw(&view, &mut cx);
+        host.told();
+        (host, view, cx)
+    }
+
+    /// A press on a row goes to it and into it, the arrows go through the rows from the box as from the rows, and the row
+    /// gone to is in sight; of a long column only what is in sight is made. Each other part tells what it is.
+    #[gpui::test]
+    fn the_roster_is_walked_and_pressed(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = column(cx, 300, 980.0);
+        assert!(cx.debug_bounds("ft-item-37").is_none() && cx.debug_bounds("ft-item-39").is_some(), "the page lies beside the column");
+        assert!(cx.debug_bounds("ft-member-30-200").is_none(), "a row out of sight is not made");
+        click(&mut cx, "ft-member-30-2");
+        assert_eq!(host.told(), [Event::Select(ROWS, 2), Event::Enter(ROWS)]);
+        redraw(&view, &mut cx);
+        cx.simulate_keystrokes("tab");
+        view.update_in(&mut cx, |this, window, cx| window.focus(&this.roster_focus, cx));
+        cx.simulate_keystrokes("end");
+        assert_eq!(host.told(), [Event::Select(ROWS, 299)]);
+        redraw(&view, &mut cx);
+        redraw(&view, &mut cx);
+        let (row, rows) = (cx.debug_bounds("ft-member-30-299").expect("in sight"), cx.debug_bounds("ft-item-30").unwrap());
+        assert!(row.top() >= rows.top() && row.bottom() <= rows.bottom(), "{row:?} in {rows:?}");
+        cx.simulate_keystrokes("up enter delete");
+        assert_eq!(host.told()[..2], [Event::Select(ROWS, 298), Event::Enter(ROWS)]);
+        redraw(&view, &mut cx);
+        cx.simulate_keystrokes("shift-f10");
+        assert!(matches!(host.told()[..], [Event::Menu { id: ROWS, row: 298, .. }]));
+        click(&mut cx, "ft-item-31");
+        cx.simulate_keystrokes("down");
+        assert_eq!(host.told(), [Event::Select(ROWS, 299)], "from the box");
+        click(&mut cx, "ft-strip-33-1");
+        click(&mut cx, "ft-item-35");
+        assert_eq!(host.told(), [Event::Choose(KINDS, 1), Event::Click(ALL)]);
+        click(&mut cx, "ft-item-32");
+        assert!(matches!(host.told()[..], [Event::Menu { id: PLUS, .. }]));
+        host.chosen.set(0);
+        redraw(&view, &mut cx);
+        redraw(&view, &mut cx);
+        click(&mut cx, "ft-item-34");
+        assert_eq!(host.told(), [Event::Click(CLEAN)], "the first row brings its group's name with it");
+        let at = middle(&mut cx, "ft-member-30-1");
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        assert!(matches!(host.told()[..], [Event::Menu { id: ROWS, row: 1, .. }]));
+    }
+
+    /// In a narrow window the column and the page take turns, and the keyboard with them; Esc goes back to the column, and
+    /// from there out of the window.
+    #[gpui::test]
+    fn in_a_narrow_window_the_roster_and_the_page_take_turns(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = column(cx, 3, MIN_SIZE.0);
+        assert!(cx.debug_bounds("ft-member-30-0").is_some() && cx.debug_bounds("ft-item-39").is_none());
+        click(&mut cx, "ft-member-30-1");
+        redraw(&view, &mut cx);
+        host.told();
+        assert!(cx.debug_bounds("ft-member-30-0").is_none() && cx.debug_bounds("ft-item-39").is_some());
+        enter(&mut cx);
+        assert_eq!(host.told(), [Event::Click(BACK)], "the way back has the keyboard");
+        redraw(&view, &mut cx);
+        cx.simulate_keystrokes("down");
+        assert_eq!(host.told(), [Event::Select(ROWS, 2)], "the rows have it again");
+        cx.simulate_keystrokes("enter");
+        redraw(&view, &mut cx);
+        host.told();
+        cx.simulate_keystrokes("escape");
+        redraw(&view, &mut cx);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(host.told(), [Event::Click(BACK), Event::Leave]);
+    }
+
+    /// A token and its cross are told apart, the one being typed has a field in its place that can be given the keyboard,
+    /// and a hotkey's name, keys and menu are three.
+    #[gpui::test]
+    fn tokens_and_hotkeys_tell_their_parts(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = column(cx, 3, 980.0);
+        click(&mut cx, "ft-token-37-0");
+        click(&mut cx, "ft-token-cross-37-1");
+        click(&mut cx, "ft-item-39");
+        assert_eq!(host.told(), [Event::Select(TOKENS, 0), Event::Press(TOKENS, 1), Event::Click(MORE)]);
+        click(&mut cx, "ft-key-name-40-1");
+        click(&mut cx, "ft-key-keys-40-0");
+        click(&mut cx, "ft-key-more-40-1");
+        assert!(matches!(host.told()[..], [Event::Select(KEYS, 1), Event::Press(KEYS, 0), Event::Menu { id: KEYS, row: 1, .. }]));
+        host.typing.set(true);
+        host.focus.set(Some((WORD, 1)));
+        redraw(&view, &mut cx);
+        assert!(cx.debug_bounds("ft-token-37-1").is_none(), "it stands in the token's place");
+        cx.simulate_input("字");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(host.told(), [Event::Typed(WORD, "字".to_string()), Event::Enter(WORD)]);
+    }
+
+    /// The list over the window: the arrows mark a row while the box keeps the keyboard, a row and its button are told
+    /// apart, and Esc closes it and gives the keyboard back.
+    #[gpui::test]
+    fn a_list_over_the_window_is_chosen_from(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = column(cx, 3, MIN_SIZE.0);
+        view.update_in(&mut cx, |this, window, cx| window.focus(&this.roster_focus, cx));
+        host.picking.set(true);
+        host.focus.set(Some((PICK_FIND, 1)));
+        redraw(&view, &mut cx);
+        redraw(&view, &mut cx);
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(host.told(), [Event::Choose(PICK, 1), Event::Enter(PICK_FIND)]);
+        click(&mut cx, "ft-pick-remove-41-1");
+        assert_eq!(host.told(), [Event::Press(PICK, 1)], "and no press on the row");
+        click(&mut cx, "ft-pick-41-2");
+        click(&mut cx, "ft-item-43");
+        assert_eq!(host.told(), [Event::Select(PICK, 2), Event::Click(DONE)]);
+        let whole = cx.update(|window, _| window.viewport_size());
+        assert!(cx.debug_bounds("ft-pick").is_some_and(|b| b.top() >= px(0.0) && b.bottom() <= whole.height && b.right() <= whole.width));
+        cx.simulate_keystrokes("escape");
+        host.told();
+        redraw(&view, &mut cx);
+        cx.simulate_keystrokes("down");
+        assert_eq!(host.told(), [Event::Select(ROWS, 1)]);
     }
 
     /// The row of the shelf that has the keyboard, by its key.

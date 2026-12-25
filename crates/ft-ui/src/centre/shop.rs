@@ -66,6 +66,8 @@ pub struct Act {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Hero {
     pub picture: Option<Picture>,
+    /// In the picture's place, the icon a list's row has.
+    pub icon: Option<RowIcon>,
     pub name: String,
     pub line: String,
     /// Smaller, under that.
@@ -133,7 +135,10 @@ pub struct Mate {
 /// it, are [`Event::Escape`] of [`SHEET`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sheet {
-    Ask { picture: Option<Picture>, title: String, note: String, texts: Vec<Item>, buttons: Vec<Button> },
+    Ask { picture: Option<Picture>, icon: Option<RowIcon>, title: String, note: String, texts: Vec<Item>, buttons: Vec<Button> },
+    /// A list to choose from or to look through. A press on a row is [`Event::Select`]; the arrows in `field` move the row
+    /// marked ([`Event::Choose`]), and Enter in it is the field's own [`Event::Enter`].
+    Pick { id: Id, title: String, field: Option<Item>, rows: Rc<Vec<PickRow>>, selected: Option<usize>, empty: String, buttons: Vec<Button> },
     /// One of a row of screenshots, made large: `of` there are, and going to another is [`Event::Choose`] of [`SHEET`].
     Look { shot: Shot, at: usize, of: usize },
 }
@@ -177,6 +182,14 @@ fn round(name: (&'static str, usize), glyph: &'static str, look: &Look, act: imp
 }
 
 impl Centre {
+    /// What stands for a thing: the icon a list's row has, else its picture ([`tile`]).
+    fn face(&self, picture: Option<&Picture>, icon: Option<&RowIcon>, side: f32, look: &Look, scale: f32) -> AnyElement {
+        match icon {
+            Some(icon) => Self::row_icon(icon, side, look.t.text.into(), &look.t, &self.host, &self.icons, scale),
+            None => tile(picture, side, look, scale),
+        }
+    }
+
     /// The row's button, or how it stands.
     fn act(&self, id: Id, r: usize, act: &Act, look: &Look) -> AnyElement {
         let t = look.t;
@@ -345,7 +358,7 @@ impl Centre {
             .flex_row()
             .items_center()
             .gap(px(if hero.large { 16.0 } else { 12.0 }))
-            .child(tile(hero.picture.as_ref(), icon, look, window.scale_factor()))
+            .child(self.face(hero.picture.as_ref(), hero.icon.as_ref(), icon, look, window.scale_factor()))
             .child(
                 div()
                     .flex_1()
@@ -648,10 +661,11 @@ impl Centre {
         let (for_veil, for_keys, for_step) = (self.host.clone(), self.host.clone(), self.host.clone());
         let step = match sheet {
             Sheet::Look { at, of, .. } => (*at, *of),
-            Sheet::Ask { .. } => (0, 0),
+            Sheet::Ask { .. } | Sheet::Pick { .. } => (0, 0),
         };
         let made = match sheet {
-            Sheet::Ask { picture, title, note, texts, buttons } => {
+            Sheet::Pick { id, title, field, rows, selected, empty, buttons } => self.pick(*id, title, field.as_ref(), rows, *selected, empty, buttons, look, window, cx),
+            Sheet::Ask { picture, icon, title, note, texts, buttons } => {
                 let buttons = self.buttons_as(buttons, Kind::Sheet, look, window, cx);
                 div()
                     .occlude()
@@ -685,7 +699,7 @@ impl Centre {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(12.0))
-                                    .child(tile(picture.as_ref(), WARE_ICON, look, scale))
+                                    .child(self.face(picture.as_ref(), icon.as_ref(), WARE_ICON, look, scale))
                                     .child(
                                         div()
                                             .flex_1()

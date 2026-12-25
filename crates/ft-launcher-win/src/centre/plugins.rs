@@ -1030,7 +1030,7 @@ fn page_items(l: &Live) -> Vec<Item> {
         note.push_str(&format!(" · {}", text::INSTALLED_MARK));
     }
     let page = e.page.clone().unwrap_or_default();
-    out.push(Item::Hero(Hero { picture: icon(l, &e.id), name: e.name.clone(), line: summary(e).to_string(), note, tags: broken.map(|b| broken_mark(b).to_string()).into_iter().collect(), buttons, large: true }));
+    out.push(Item::Hero(Hero { picture: icon(l, &e.id), icon: None, name: e.name.clone(), line: summary(e).to_string(), note, tags: broken.map(|b| broken_mark(b).to_string()).into_iter().collect(), buttons, large: true }));
     out.extend(said_of(l, e).map(|(text, tone)| Item::Text { text, tone }));
     out.extend(broken.map(|b| kit::warn(&why(b))));
     if !cannot(&standing).is_empty() {
@@ -1106,6 +1106,7 @@ fn asks(l: &Live) -> Option<Sheet> {
     }
     texts.extend([kit::text(text::TRUST), kit::note(text::SOURCE)]);
     Some(Sheet::Ask {
+        icon: None,
         picture: icon(l, id),
         title: text::ask(label, &e.name),
         note: format!("{version} · {} · {}", text::size(e.size), e.author),
