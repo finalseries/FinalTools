@@ -1,10 +1,12 @@
 # Reuse Cargo dependencies across trusted worktrees of one clone.
 # Usage: .\scripts\cargo-local.ps1 test ft-screenshot ft-shot-core
 #        .\scripts\cargo-local.ps1 check ft-ui
+#        .\scripts\cargo-local.ps1 -Quiet test ft-actions-core
 # Use ordinary Cargo for custom flags, profiles or untrusted branches.
 param(
     [Parameter(Mandatory, Position=0)][ValidateSet('test', 'check', 'clippy')][string] $Command,
-    [Parameter(Mandatory, Position=1, ValueFromRemainingArguments)][string[]] $Package
+    [Parameter(Mandatory, Position=1, ValueFromRemainingArguments)][string[]] $Package,
+    [switch] $Quiet
 )
 $ErrorActionPreference = 'Stop'
 $Command = $Command.ToLowerInvariant()
@@ -13,6 +15,9 @@ $packages = foreach ($name in $Package) {
     '-p'
     $name
 }
+
+$options = @('--locked')
+if ($Quiet) { $options += '--quiet' }
 
 Push-Location (Split-Path $PSScriptRoot)
 $previousBuild = $env:CARGO_BUILD_BUILD_DIR
@@ -30,14 +35,14 @@ try {
         $lease = [IO.File]::Open((Join-Path $cache 'lease'), 'OpenOrCreate', 'ReadWrite', 'None')
     } catch [IO.IOException] {
         Write-Host 'Shared cache unavailable. Using ordinary Cargo.'
-        cargo $Command --locked @packages
+        cargo $Command @options @packages
         exit $LASTEXITCODE
     }
 
     # Keep intermediate artifacts here too, including when Cargo has a separate build-dir.
     $target = Join-Path $cache 'target'
     $env:CARGO_BUILD_BUILD_DIR = $target
-    $options = @('--locked', '--target-dir', $target)
+    $options += @('--target-dir', $target)
     $stamp = Join-Path $private 'ft-local-cache-id'
     $owner = Join-Path $cache 'owner'
     if (!(Test-Path -LiteralPath $stamp)) {

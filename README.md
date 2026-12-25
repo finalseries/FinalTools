@@ -108,6 +108,12 @@ For trusted branches in the same clone, [cargo-local.ps1](scripts/cargo-local.ps
 .\scripts\cargo-local.ps1 clippy ft-clip-core
 ```
 
+For shorter logs in an agent session, add `-Quiet`. It passes `--quiet` to Cargo even when the shared cache is busy. The test harness prints dots for passing tests and keeps failure details and the result summary. Omit the switch to see individual test names and build progress.
+
+```powershell
+.\scripts\cargo-local.ps1 -Quiet test ft-actions-core
+```
+
 The first run builds into `ft-local-cache-v1` under the common Git directory. Switching worktrees rebuilds workspace crates so the tests use the current checkout. If another run holds the cache, the script uses ordinary Cargo. All three commands use `--locked`. Use Cargo directly for custom flags or profiles.
 
 ## Where things live
