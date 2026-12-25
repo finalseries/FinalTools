@@ -137,6 +137,8 @@ struct State {
     copies: Arc<Copies>,
     /// The files that 另存为 is writing.
     saving_as: Vec<(u64, JoinHandle<bool>)>,
+    /// One of them failed while the window did not show, so the person cannot know.
+    untold: bool,
     /// What is to be said of the choice of files that begins with this one, until they are asked for.
     left_out: Option<(PathBuf, String)>,
     /// When the notes whose days are over were looked for last.
@@ -186,6 +188,12 @@ fn hwnd() -> Option<HWND> {
 
 fn is_open() -> bool {
     OPEN.with(|o| o.get())
+}
+
+/// The person can read what the window says.
+fn is_seen() -> bool {
+    // SAFETY: a plain query.
+    is_open() && hwnd().is_some_and(|h| !unsafe { IsIconic(h) }.as_bool())
 }
 
 impl State {
@@ -540,6 +548,7 @@ pub(super) fn start(data_dir: &std::path::Path) {
         copied: (0, CopiedPicture::No),
         copies: Arc::default(),
         saving_as: Vec::new(),
+        untold: false,
         left_out: None,
         expired: 0,
         kept,
@@ -633,7 +642,12 @@ fn on_news(news: News) {
             }
         }
         News::SavedAs(number, saved) => {
-            on(|n| n.saving_as.retain(|(file, _)| *file != number));
+            on(|n| {
+                let files = n.saving_as.len();
+                n.saving_as.retain(|(file, _)| *file != number);
+                // One that is not there any more was waited for, and told about then.
+                n.untold |= !saved && n.saving_as.len() < files && !is_seen();
+            });
             if !saved {
                 say(words::NOT_SAVED_AS);
             }
@@ -687,18 +701,20 @@ fn dirty() {
 
 /// Does what may change the list, the note shown or the folders. The window follows, and what is to be saved is.
 fn change<R>(act: impl FnOnce(&mut State) -> R) -> Option<R> {
-    let (result, another, searches) = on(|n| {
+    let (result, another, marks) = on(|n| {
         let seen = |n: &State| (n.desk.shown(), n.desk.editable());
-        let before = seen(n);
+        let (before, sought) = (seen(n), n.desk.searched().to_owned());
         let result = act(n);
         n.follow_box();
-        (result, seen(n) != before, !n.desk.searched().trim().is_empty())
+        let another = seen(n) != before;
+        let now = n.desk.searched();
+        (result, another, now != sought || (another && !now.trim().is_empty()))
     })?;
     if let Some(window) = window().filter(|_| another) {
         window.show_another();
-        if searches {
-            mark();
-        }
+    }
+    if marks {
+        mark();
     }
     dirty();
     pump();
@@ -737,7 +753,8 @@ fn flush_each(within: Duration) -> Flushed {
     let (done, left): (Vec<_>, Vec<_>) = files.into_iter().partition(|(_, file)| file.is_finished());
     let all = left.is_empty();
     on(|n| n.saving_as.extend(left));
-    let files = done.into_iter().fold(all, |all, (_, file)| file.join().unwrap_or(false) && all);
+    let told = is_seen() | !on(|n| std::mem::take(&mut n.untold)).unwrap_or(false);
+    let files = done.into_iter().fold(all && told, |all, (_, file)| file.join().unwrap_or(false) && all);
     Flushed { notes, files }
 }
 
@@ -766,7 +783,7 @@ pub(super) fn unsaved() -> bool {
 
 /// The window is open, or something is not saved: no update is installed by itself then (SAFE-1107).
 pub(super) fn holds_update() -> bool {
-    is_open() || unsaved() || on(|n| n.saving_as.iter().any(|(_, file)| !file.is_finished())).unwrap_or(false)
+    is_open() || unsaved() || on(|n| n.untold || n.saving_as.iter().any(|(_, file)| !file.is_finished())).unwrap_or(false)
 }
 
 /// REQ-1136: whether the program may end now. It asks the person when something cannot be saved.
@@ -794,8 +811,15 @@ fn may_leave(title: &str, when: &str, ok: &str) -> bool {
 }
 
 /// The Windows session ends: what is not saved is saved now, without a question.
+/// Nothing waits for the window's place, which is worth less than any of the data.
 pub(super) fn session_ends(within: Duration) -> bool {
-    keep_place();
+    let place = on(|n| {
+        n.kept.note = n.desk.last();
+        (n.kept != n.written).then(|| (n.data_dir.clone(), n.kept))
+    });
+    if let Some((dir, kept)) = place.flatten() {
+        let _ = std::thread::Builder::new().name("notes place".into()).spawn(move || place::write(&dir, &kept));
+    }
     let saved = flush(within);
     log(&format!("notes: the Windows session ends; written: {saved}"));
     saved
@@ -988,6 +1012,7 @@ impl Drop for Opening {
 
 /// Opens the window or brings it forward: on the note shown last (REQ-1101), or on a `new` one (REQ-1102). `launcher` is the
 /// input window when the action was run there; it must have the foreground then, and `opened` runs once this window has it.
+/// However it was asked for, a window that did not get the keyboard is not up: what is typed would go to another program.
 pub(super) fn open(new: bool, launcher: Option<HWND>, opened: impl FnOnce()) -> Started {
     let (Some(hwnd), Some(window)) = (hwnd(), window()) else {
         log("notes: asked for before the window was made");
@@ -1033,18 +1058,18 @@ pub(super) fn open(new: bool, launcher: Option<HWND>, opened: impl FnOnce()) -> 
         }
     }
     dirty();
-    if launcher.is_none() {
-        first_place(hwnd);
-        return Started::Up;
-    }
     let lost = || LOST.with(|l| l.get());
     let up = check(hwnd, hwnd, lost()).and_then(|()| {
+        if launcher.is_none() {
+            return Ok(());
+        }
         opened();
         check(hwnd, hwnd, lost()).map_err(|found| after_hide(found, lost()))
     });
     match up {
         Ok(()) => {
             first_place(hwnd);
+            on(|n| n.untold = false);
             Started::Up
         }
         Err(why) => {
@@ -1058,6 +1083,8 @@ pub(super) fn open(new: bool, launcher: Option<HWND>, opened: impl FnOnce()) -> 
 
 /// The window goes, and with it the undo steps (REQ-1113); what was written is saved at once (REQ-1135).
 fn hide_now() {
+    // One that is on its way up and does not get the keyboard goes again at once.
+    let seen = is_seen() && !OPENING.with(|o| o.get());
     if !OPEN.with(|o| o.replace(false)) {
         return;
     }
@@ -1070,7 +1097,10 @@ fn hide_now() {
     EVENTS.with(|q| q.borrow_mut().clear());
     change(|n| {
         n.naming = None;
-        n.foot.said = None;
+        n.untold &= !seen;
+        if !n.untold {
+            n.foot.said = None;
+        }
         n.foot.trashed = false;
         n.desk.close();
     });
@@ -1133,12 +1163,8 @@ fn on_event(event: Asked) {
                 n.boxed.0.clone_from(&text);
                 n.desk.search(&text);
             });
-            mark();
         }
-        Asked::Everywhere(everywhere) => {
-            desk(|d, _| d.search_everywhere(everywhere));
-            mark();
-        }
+        Asked::Everywhere(everywhere) => drop(desk(|d, _| d.search_everywhere(everywhere))),
         Asked::Create => {
             desk(|d, now| d.create(true, now));
             if let Some(window) = window() {

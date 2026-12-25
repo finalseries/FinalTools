@@ -99,7 +99,10 @@ impl Desk {
         self.loaded = true;
         self.search_again();
         if self.open && self.shown.is_none() {
-            self.show_last();
+            // The person may have searched already, or looked at another folder: it is a note of that list.
+            let list = self.list();
+            let last = self.last.filter(|id| list.contains(id));
+            self.show(last.or(list.first().copied()));
         }
     }
 
@@ -189,13 +192,7 @@ impl Desk {
             return;
         }
         self.place = place;
-        self.search_again();
-        let list = self.list();
-        if self.shown.is_none_or(|id| !list.contains(&id)) {
-            self.show(list.first().copied());
-        } else {
-            self.choose_only(self.shown);
-        }
+        self.found();
     }
 
     /// The notes in the list, in its order (REQ-1128).
@@ -599,8 +596,11 @@ impl Desk {
         let mut result = Ok(());
         self.with_list(|desk| {
             result = desk.notes.delete_folder(id, now);
-            if result.is_ok() && desk.place == Place::Folder(id) {
-                desk.place = Place::All;
+            if result.is_ok() {
+                if desk.place == Place::Folder(id) {
+                    desk.place = Place::All;
+                }
+                // Its notes are in 最近删除 now, which may be what is searched.
                 desk.search_again();
             }
         });
@@ -613,19 +613,24 @@ impl Desk {
     /// Does what changes the list, and shows another note when the one shown is not in it any more.
     fn with_list(&mut self, change: impl FnOnce(&mut Desk)) {
         let before = self.list();
-        // A note in 最近删除 is shown by a reader, any other by its own editor.
+        // A note in 最近删除 is shown by a reader, any other by its own editor. One that is gone is left to `settle`, which
+        // knows by it where the list was.
         let trashed = self.shown_is_trashed();
         change(self);
         if self.open {
-            if self.shown_is_trashed() != trashed && self.shown.is_some() {
+            if self
+                .shown_is_trashed()
+                .is_some_and(|now| Some(now) != trashed)
+            {
                 self.show_as_it_is(self.shown);
             }
             self.settle(&before);
         }
     }
 
-    fn shown_is_trashed(&self) -> bool {
+    /// `None` when no note is shown, or the one shown is gone.
+    fn shown_is_trashed(&self) -> Option<bool> {
         let head = self.shown.and_then(|id| self.library().head(id));
-        head.is_some_and(|h| h.trashed.is_some())
+        head.map(|h| h.trashed.is_some())
     }
 }

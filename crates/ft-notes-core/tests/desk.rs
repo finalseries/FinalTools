@@ -121,6 +121,21 @@ fn it_opens_with_the_note_shown_last() {
 }
 
 /// REQ-1101: without any note it is empty.
+/// What was searched for before the notes were read is searched for in them.
+#[test]
+fn a_search_does_not_wait_for_the_notes() {
+    let searched = |last, text: &str| {
+        let mut desk = Desk::new(new_id(), Some(last));
+        desk.open();
+        desk.search(text);
+        load(&mut desk);
+        (list(&desk), shown(&desk), numbers(&desk.chosen()))
+    };
+    assert_eq!(searched(note(4), "牛奶"), (vec![2, 3, 4], Some(4), vec![4]));
+    assert_eq!(searched(note(1), "牛奶"), (vec![2, 3, 4], Some(2), vec![2]));
+    assert_eq!(searched(note(1), "没有这个"), (vec![], None, vec![]));
+}
+
 #[test]
 fn it_opens_without_notes() {
     let mut desk = Desk::new(new_id(), None);
@@ -356,6 +371,36 @@ fn a_deleted_note_is_read_and_restored() {
     desk.expire(at(5 + TRASH_DAYS * DAY));
     assert!(desk.library().head(note(1)).is_none());
     assert!(desk.to_take_back() == 0);
+}
+
+/// REQ-1134: the one that took its place is shown, also when its days were over.
+#[test]
+fn the_next_one_is_shown_when_a_note_is_gone_for_good() {
+    let mut desk = desk();
+    desk.open();
+    desk.trash(&[note(1), note(3), note(4)], at(1));
+    desk.go_to(Place::Trash);
+    let all = list(&desk);
+    assert_eq!(all.len(), 4);
+    desk.choose(note(all[2]), Choice::Only);
+    desk.delete(&[note(all[2])], at(2));
+    assert_eq!(shown(&desk), Some(all[3]));
+    desk.delete(&[note(all[3])], at(3));
+    assert_eq!(shown(&desk), Some(all[1]), "the last one: the one above it");
+}
+
+/// REQ-1127 and REQ-1130.
+#[test]
+fn a_search_in_the_trash_finds_what_a_deleted_folder_had() {
+    let mut desk = desk();
+    desk.open();
+    desk.go_to(Place::Trash);
+    desk.search("牛奶");
+    assert_eq!(list(&desk), [6]);
+    desk.delete_folder(HOME, at(1)).unwrap();
+    let mut found = list(&desk);
+    found.sort_unstable();
+    assert_eq!((found, shown(&desk)), (vec![3, 6], Some(6)));
 }
 
 /// REQ-1126.

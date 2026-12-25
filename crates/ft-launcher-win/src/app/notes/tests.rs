@@ -277,9 +277,14 @@ fn a_picture_on_its_way_to_a_file_holds_the_end() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(!flush(WITHIN));
-    // The window told: the person knows.
-    export(false).send(()).unwrap();
+    // The window does not show, so what it says is not read: the person is asked, once.
+    let late = export(false);
     let number = on(|n| n.number).unwrap();
+    late.send(()).unwrap();
+    on_news(News::SavedAs(number, false));
+    assert!(holds_update() && !flush(WITHIN), "nobody knows yet");
+    assert!(flush(WITHIN) && !holds_update());
+    // One that the question was about is not asked about again.
     on_news(News::SavedAs(number, false));
     assert!(flush(WITHIN));
     // One that is done is not kept.
@@ -287,6 +292,19 @@ fn a_picture_on_its_way_to_a_file_holds_the_end() {
     let number = on(|n| n.number).unwrap();
     on_news(News::SavedAs(number, true));
     assert!(on(|n| n.saving_as.is_empty()).unwrap());
+}
+
+/// The Windows session ends: the place is written beside the notes, which do not wait for it.
+#[test]
+fn the_place_is_kept_when_the_session_ends() {
+    let run = Run::new("session").begin();
+    let note = write("最后一条");
+    assert!(session_ends(WITHIN) && !unsaved());
+    let until = Instant::now() + WITHIN;
+    while place::read(&run.0).note != Some(note) {
+        assert!(Instant::now() < until, "the place was not written");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// REQ-1120: of two pictures copied one after the other the second stays, and nothing of another program is replaced.

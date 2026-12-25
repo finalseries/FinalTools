@@ -243,6 +243,8 @@ key goes into the note, also when the notes are still being read.
 | The window is closed | it is hidden. The undo steps, the search and the drawn pictures go; the notes stay in memory |
 | Where the window was, and the note shown last | in `notes-window.json` in the data folder: numbers and an id |
 | The screen it was on is gone, or has another scale | the nearest screen, as large as it was for the eye, wholly inside the work area |
+| It does not get the keyboard from Windows | it is not up: it goes again, unless it was open before, and the action did not work |
+| Something was searched for before the notes were read | the notes found are listed, and one of them is shown |
 | Several notes are chosen | the one pressed last is shown; the menu, the buttons and dragging are for all of them |
 | A note in 最近删除 is moved to a folder | it is restored first |
 | A folder is made while a name is refused | the box stays, with the reason under it |
@@ -256,6 +258,7 @@ action of the input window is not done then; when Windows itself ends the sessio
 An update that nobody asked for does not start while the window is open or something is not saved (SAFE-1107), and neither does
 the one that is installed as the program ends. For the button 重新启动以更新 the person is asked.
 A picture that 另存为 is still writing to a file is waited for in the same 2 seconds, and asked about in words of its own.
+So is one that failed after the window was closed, where nobody could read it.
 A system dialog that is open as the program ends takes the quit message for itself, so it is posted once more after the dialog.
 
 **The window counts as another program's** for the input window and the history once it is up. So a history item can be pasted
