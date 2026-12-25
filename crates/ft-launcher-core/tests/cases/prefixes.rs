@@ -5,11 +5,9 @@
 //! Session level: the query typed one character at a time through the session; after every character the
 //! view is results for that text, and at the full query the vector holds.
 
-mod common;
-
 use std::collections::HashSet;
 
-use common::*;
+use crate::common::*;
 use ft_launcher_core::catalog::EntryKey;
 use ft_launcher_core::matcher::Matcher;
 use ft_launcher_core::search::{search, SearchSet};

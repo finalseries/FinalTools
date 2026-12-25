@@ -1,9 +1,7 @@
 //! The pinned area as icons side by side on result lines (01's REQ-61 to REQ-63, REQ-66, REQ-68; K-07 to K-10), and
 //! pinning, unpinning and moving in the input window.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ft_launcher_core::placement::{Dpi, MonitorInfo, PointPx, RectPx};
 use ft_launcher_core::session::{Command, Effect, Event, Key, Line, MenuItem, Notice, Section};
 use ft_launcher_core::settings::Settings;
