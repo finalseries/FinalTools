@@ -523,6 +523,17 @@ fn the_four_tools_show_pin_and_recent() {
     }
 }
 
+/// A pinned folder with the name of a pinned action says where it is.
+#[test]
+fn a_pin_with_the_name_of_an_action_is_told_apart() {
+    let path = format!(r"D:\tools\{}", Named::ShutDown.row().display);
+    let mut h = H::new(pinned(&[Named::ShutDown, Named::Lock]), &[]);
+    h.ev(Event::Command(Command::AddUserItem { path: path.clone(), is_dir: true }));
+    h.ev(Event::Command(Command::Pin(EntryKey::for_user_item(&path))));
+    let v = h.s.view();
+    assert_eq!([0, 1, 2].map(|n| v.pinned_detail(n)), [None, None, Some(r"…\tools\…")]);
+}
+
 /// 01's tests keep their premise: a session from `new` shows no named action, typed or pinned.
 #[test]
 fn a_session_from_new_still_shows_no_named_action() {

@@ -326,9 +326,10 @@ Presses, drags and right clicks name the icon by its key, so they are on the ico
   the entry where it still shows. A found row that is pinned has a pin at its end. A pin past the display limit
   (REQ-66) is kept and a notice says why it does not show.
 - Order (REQ-63): an icon is dragged to its place, or moved one place by Ctrl+Shift+Left or Right. A drag opens nothing
-  wherever it ends. Let go beside the icons, it takes the end of their line. Any key, letting go more than a line above
-  or below the icons or as far beyond the window's sides, or a change of what is pinned meanwhile leaves the order as it
-  was. Pins that do not show (a disabled entry, a system one while "search local apps" is off) keep their places among the rest.
+  wherever it ends. Let go beside the icons, it takes the end of their line. Any key, the wheel, letting go more than a
+  line above or below the icons or as far beyond the window's sides, or a change of what is pinned meanwhile leaves the
+  order as it was. Pins that do not show (a disabled entry, a system one while "search local apps" is off) keep their
+  places among the rest.
 
 Input retention (REQ-08) compares the time since the last hide with the setting: up to the limit keeps the
 text, beyond it clears it. A drag stores where the window was dropped, clamped into the work area of the
