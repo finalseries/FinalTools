@@ -12,7 +12,7 @@
 # later is newer; every file whose bytes differ or that the listing does not have gets the current time, newer than
 # the cached output and older than this run's build, so that cargo rebuilds its crate and everything that depends
 # on it (cargo chains fingerprints) and keeps that build afterwards. A deleted file is missing, which cargo treats
-# as a change. Nothing is decided here: cargo's own freshness rule does the deciding, on times that now mean "when
+# as a change; a new source file dates its whole crate, since cargo's lists do not know it. Nothing is decided here: cargo's own freshness rule does the deciding, on times that now mean "when
 # this file last changed". Without a listing every file gets the current time, so that whatever the cache holds is
 # older than the sources and cargo rebuilds everything, as before.
 #
@@ -101,17 +101,41 @@ if ($Record) {
     exit 0
 }
 
+# A new source file is not in the dependency lists cargo wrote for the cached output, so cargo cannot see that it
+# matters (`foo/mod.rs` added next to `foo.rs` fails a clean build, which an output compiled before it would not
+# show). Every file of the crate that gains a `.rs` file is therefore dated as changed; the crate is the nearest
+# directory up from the file with a Cargo.toml, and a file under none dates everything.
+$crateDirs = @($now.Keys | Where-Object { $_ -eq 'Cargo.toml' -or $_.EndsWith('/Cargo.toml') } | ForEach-Object { $_.Substring(0, $_.Length - 'Cargo.toml'.Length) })
+function Get-CrateDir([string] $path) {
+    $best = $null
+    foreach ($dir in $crateDirs) {
+        if ($path.StartsWith($dir) -and ($null -eq $best -or $dir.Length -gt $best.Length)) { $best = $dir }
+    }
+    return $best
+}
+$rebuilt = @{}
+$everything = $false
+if ($was.Count -gt 0) {
+    foreach ($path in $now.Keys) {
+        if ($was.ContainsKey($path) -or -not $path.EndsWith('.rs')) { continue }
+        $dir = Get-CrateDir $path
+        if ($null -eq $dir) { $everything = $true; Write-Host "new source file $path belongs to no crate; everything is rebuilt" }
+        else { $rebuilt[$dir] = $true; Write-Host "new source file ${path}: the crate in '$dir' is rebuilt" }
+    }
+}
+
 # The time of the last change of every file: kept from the listing when the bytes are the same, this run's time
 # otherwise. Written as the snapshot first, so that an error below leaves no listing for the next run.
 $fresh = (Get-Date).ToUniversalTime()
 $next = @{}
 $changed = @()
+$withCrate = 0
 foreach ($path in $now.Keys) {
-    if ($was.ContainsKey($path) -and $was[$path].Hash -eq $now[$path]) {
+    if ($was.ContainsKey($path) -and $was[$path].Hash -eq $now[$path] -and -not $everything -and -not $rebuilt.ContainsKey("$(Get-CrateDir $path)")) {
         $next[$path] = @{ Hash = $now[$path]; Time = $was[$path].Time }
     } else {
         $next[$path] = @{ Hash = $now[$path]; Time = $fresh.ToFileTimeUtc() }
-        $changed += $path
+        if ($was.ContainsKey($path) -and $was[$path].Hash -eq $now[$path]) { $withCrate++ } else { $changed += $path }
     }
 }
 Write-Listing $snapshot $next
@@ -126,6 +150,6 @@ if ($was.Count -eq 0) {
     Write-Host "no listing of a cached build; every file is dated now, so everything is rebuilt"
     exit 0
 }
-Write-Host "against the cached build: $($changed.Count) files changed (their crates are rebuilt), $($now.Count - $changed.Count) unchanged"
+Write-Host "against the cached build: $($changed.Count) files changed or new (their crates are rebuilt), $withCrate unchanged but dated with their crate, $($now.Count - $changed.Count - $withCrate) unchanged"
 $changed | Sort-Object | Select-Object -First 60 | ForEach-Object { Write-Host "  changed: $_" }
 exit 0
