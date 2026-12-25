@@ -66,8 +66,8 @@ enum News {
     Keeper(Told),
     /// A picture is on the clipboard with this number, or was when there is none, or why not.
     Copied(u64, Result<Option<u32>, &'static str>),
-    /// This file of [`State::saving_as`] was not written.
-    NotSavedAs(u64),
+    /// This file of [`State::saving_as`] is written, or could not be.
+    SavedAs(u64, bool),
 }
 
 type Mailbox = Arc<Mutex<VecDeque<News>>>;
@@ -632,9 +632,11 @@ fn on_news(news: News) {
                 say(why);
             }
         }
-        News::NotSavedAs(number) => {
+        News::SavedAs(number, saved) => {
             on(|n| n.saving_as.retain(|(file, _)| *file != number));
-            say(words::NOT_SAVED_AS);
+            if !saved {
+                say(words::NOT_SAVED_AS);
+            }
         }
     }
 }
@@ -1457,8 +1459,8 @@ fn save_as(owner: HWND, picture: Picture) {
             let saved = files::save_picture_as(&dir, &picture, std::path::Path::new(&to));
             if let Err(e) = &saved {
                 log(&format!("notes: a picture was not saved as a file ({:?})", e.kind()));
-                deliver(&mailbox, hwnd, News::NotSavedAs(number));
             }
+            deliver(&mailbox, hwnd, News::SavedAs(number, saved.is_ok()));
             saved.is_ok()
         };
         match std::thread::Builder::new().name("notes: save as".into()).spawn(save) {

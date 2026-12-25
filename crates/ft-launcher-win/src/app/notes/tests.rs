@@ -280,8 +280,13 @@ fn a_picture_on_its_way_to_a_file_holds_the_end() {
     // The window told: the person knows.
     export(false).send(()).unwrap();
     let number = on(|n| n.number).unwrap();
-    on_news(News::NotSavedAs(number));
+    on_news(News::SavedAs(number, false));
     assert!(flush(WITHIN));
+    // One that is done is not kept.
+    export(true).send(()).unwrap();
+    let number = on(|n| n.number).unwrap();
+    on_news(News::SavedAs(number, true));
+    assert!(on(|n| n.saving_as.is_empty()).unwrap());
 }
 
 /// REQ-1120: of two pictures copied one after the other the second stays, and nothing of another program is replaced.
