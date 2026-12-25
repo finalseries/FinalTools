@@ -5,7 +5,7 @@
 use std::f32::consts::TAU;
 
 use ft_plugin_core::protocol::{Glow, Level, Ring};
-use gpui::{canvas, div, img, point, prelude::*, px, Bounds, BoxShadow, Div, FontWeight, Hsla, ImageSource, LineCap, PathBuilder, PathStyle, Pixels, SharedString, StrokeOptions, TextRun, Window};
+use gpui::{canvas, div, img, point, prelude::*, px, size, Bounds, BoxShadow, Div, FontWeight, Hsla, ImageSource, LineCap, PathBuilder, PathStyle, Pixels, Point, SharedString, StrokeOptions, TextRun, Window};
 
 use crate::glass::ROW_RADIUS;
 use crate::glow;
@@ -44,6 +44,16 @@ pub(crate) fn width(n: usize) -> f32 {
     n as f32 * SIDE + n.saturating_sub(1) as f32 * GAP
 }
 
+/// How far from the window's left edge the `k`th of `n` begins, at the end of a row whose margins are `margin`.
+fn left(k: usize, n: usize, width: f32, margin: f32) -> f32 {
+    width - margin - self::width(n) + k as f32 * (SIDE + GAP)
+}
+
+/// Which of the `n` gauges at the end of a row `high` high is at `p`.
+pub(crate) fn under(p: Point<Pixels>, n: usize, (width, margin, high): (f32, f32, f32)) -> Option<usize> {
+    (0..n).find(|&k| Bounds::new(point(px(left(k, n, width, margin)), px((high - SIDE) / 2.0)), size(px(SIDE), px(SIDE))).contains(&p))
+}
+
 pub(crate) fn colour(level: Level, t: &Theme) -> Hsla {
     let of = |dark: u32, light: u32| gpui::rgb(if t.dark { dark } else { light }).into();
     match level {
@@ -68,7 +78,7 @@ pub(crate) fn card(says: &str, (k, n): (usize, usize), (width, margin, top): (f3
     let words = f32::from(window.text_system().shape_line(says.clone(), px(CARD_FONT), &[run], None).width()).ceil();
     // A unit more than it needs, or a rounded width would cut the last letter.
     let wide = (words + 2.0 * CARD_PAD + 3.0).min(width - 2.0 * margin).max(0.0);
-    let middle = width - margin - self::width(n) + k as f32 * (SIDE + GAP) + SIDE / 2.0;
+    let middle = left(k, n, width, margin) + SIDE / 2.0;
     div()
         .debug_selector(|| "ft-gauge-says".into())
         .absolute()

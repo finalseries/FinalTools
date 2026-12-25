@@ -432,8 +432,6 @@ pub struct InputWindow {
     pins_stamp: u64,
     /// The box each result line of the last frame was drawn in.
     frames: Rc<RefCell<Vec<Bounds<Pixels>>>>,
-    /// And each gauge.
-    gauge_frames: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     /// The next picture of what glows is on its way.
     glowing: bool,
     /// The plug-in panel's state, kept by component id across trees; empty while no panel is open.
@@ -582,7 +580,7 @@ impl InputWindow {
             }
         });
         let panel = Panel::new(field.focus_handle(cx), cx);
-        InputWindow { host, shared, field, logo: None, chip: false, pins: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), gauge_frames: Rc::default(), glowing: false, panel, panel_tree: None, panel_kept: false, entered: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, pins: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), glowing: false, panel, panel_tree: None, panel_kept: false, entered: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -1042,7 +1040,11 @@ impl Render for InputWindow {
         let row = width - 2.0 * MARGIN;
         let widest = (row / 2.0).max((row - HINT_LEAVES).min(HINT_ROOM)).max(row.min(HINT_LEAST));
         let gauges: &[Gauge] = if with_logo && scene.panel.is_none() { &scene.gauges } else { &[] };
-        let gauge_says = self.shared.gauge.get().filter(|_| lights).and_then(|k| Some((k, gauges.get(k)?.text.clone()))).filter(|(_, says)| !says.is_empty());
+        // As with the icons, others may stand under a pointer that did not move.
+        let (gauge_count, row_place) = (gauges.len(), (width, MARGIN, INPUT_HEIGHT));
+        let gauge = gauge::under(window.mouse_position(), gauge_count, row_place).filter(|_| lights);
+        self.shared.gauge.set(gauge);
+        let gauge_says = gauge.and_then(|k| Some((k, gauges.get(k)?.text.clone()))).filter(|(_, says)| !says.is_empty());
         // Under the row, or in it where the window is the row alone.
         let below = f32::from(client.height) >= INPUT_HEIGHT + LINE_HEIGHT;
         let gauge_card = gauge_says.as_ref().filter(|_| below).map(|(k, says)| gauge::card(says, (*k, gauges.len()), (width, MARGIN, INPUT_HEIGHT + GAUGE_CARD_OFF), &t, window));
@@ -1058,29 +1060,18 @@ impl Render for InputWindow {
         if let Some(after) = moving {
             self.glow_on(after, cx);
         }
-        self.gauge_frames.borrow_mut().resize(gauges.len(), Bounds::default());
         let gauge_row = (!gauges.is_empty()).then(|| {
             let drawn = gauges.iter().enumerate().map(|(k, g)| {
-                let (frames, host, plugin) = (self.gauge_frames.clone(), self.host.clone(), g.plugin.clone());
-                let frame = canvas(
-                    move |bounds, _, _| {
-                        if let Some(f) = frames.borrow_mut().get_mut(k) {
-                            *f = bounds;
-                        }
-                    },
-                    |_, _, _, _| (),
-                );
+                let (host, plugin) = (self.host.clone(), g.plugin.clone());
                 gauge::draw(g, &t, scale, scene.still)
                     .id(("ft-gauge", k))
                     .debug_selector(move || format!("ft-gauge-{k}"))
                     .occlude()
                     .cursor_pointer()
                     .on_click(move |_, _, _| host.event(InputEvent::GaugeClicked(plugin.clone())))
-                    .child(frame.absolute().top_0().left_0().size_full())
             });
             div().flex_none().ml(px(GAP)).flex().items_center().gap(px(gauge::GAP)).children(drawn)
         });
-        let gauge_frames = self.gauge_frames.clone();
         let mouse = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
@@ -1131,7 +1122,7 @@ impl Render for InputWindow {
                     let mut again = moved.pointer.at(e.position);
                     let (_, over) = at(e.position);
                     again |= moved.over.replace(over) != over;
-                    let gauge = gauge_frames.borrow().iter().position(|b| b.contains(&e.position));
+                    let gauge = gauge::under(e.position, gauge_count, row_place);
                     again |= moved.gauge.replace(gauge) != gauge;
                     if e.pressed_button == Some(MouseButton::Left) {
                         again |= moved.see(e.position, &rows);
@@ -1791,7 +1782,7 @@ mod tests {
             Gauge { plugin: format!("p{k}"), icon: None, rings, text: "每周剩 25%，周三重置".repeat(k), badge: "甲".repeat(k % 3), glow: (k > 0).then(|| Glow { step: k.min(3) as u8, left: 24, of: 72, look: LOOKS[k] }) }
         };
         *host.gauges.borrow_mut() = (0..5).map(gauge).collect();
-        let (_, _, window) = window(cx, host.clone());
+        let (shared, _, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         cx.simulate_resize(size(px(640.0), px(400.0)));
         cx.run_until_parked();
@@ -1816,6 +1807,17 @@ mod tests {
             assert!(says.left() >= px(MARGIN) && says.right() <= px(640.0 - MARGIN) && says.left() < at[k].center().x && says.right() > at[k].center().x, "{says:?}");
             assert!(cx.debug_bounds("ft-hint").is_none());
             assert_eq!(cx.debug_bounds("ft-gauge-4"), Some(at[4]), "they stay where they are");
+        }
+
+        // Fewer or more of them stand elsewhere: a pointer that did not move is on another one.
+        cx.simulate_mouse_move(at[4].center(), None, Modifiers::none());
+        assert_eq!(shared.gauge.get(), Some(4));
+        for n in [2, 0, 5] {
+            *host.gauges.borrow_mut() = (0..n).map(gauge).collect();
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            assert_eq!(shared.gauge.get(), n.checked_sub(1));
+            assert_eq!(cx.debug_bounds("ft-gauge-says").is_some(), n > 0);
         }
         cx.simulate_click(at[4].center(), Modifiers::none());
         assert!(host.events.borrow().contains(&InputEvent::GaugeClicked("p4".into())));

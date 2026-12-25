@@ -79,6 +79,8 @@ impl InputHost for Host {
         match with(|a| input_scene(a, height_px, dpi)) {
             Some(mut scene) => {
                 scene.shown.showing = timed;
+                // Here for every scene, a plug-in's panel too: the person's own switch, 动画效果 in Windows' settings.
+                scene.still = !crate::centre::animates();
                 LAST_SCENE.with(|l| *l.borrow_mut() = scene.clone());
                 scene
             }
