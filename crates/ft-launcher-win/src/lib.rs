@@ -21,6 +21,7 @@ pub mod instance;
 pub mod launch;
 pub mod live;
 pub mod logo;
+mod menu_frame;
 pub mod paste_slot;
 pub mod picker;
 pub mod monitors;
