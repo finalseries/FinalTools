@@ -308,8 +308,22 @@ dragged, catalog ready, launch finished, settings changed, monitors changed, com
 milliseconds inside events; nothing in core reads a clock or a file.
 
 The highlighted row is an index into the visible rows, kept valid by the session on every change: on any
-result change it becomes the first row (REQ-67, K-05), and arrow keys wrap in the single column (REQ-68). The
+result change it becomes the first row (REQ-67, K-05), and arrow keys wrap round the ends (REQ-68). The
 view scrolls so the highlighted row, and the section header right above it, stay visible (REQ-69).
+
+**The pinned area is icons side by side (2026-12-25).** REQ-61 shows the pinned area in the result area and REQ-66
+leaves its layout to the implementation: with an empty box the first result line is a tray of icons (`Line::Pins`), as
+many as the window's width holds (15 at the default width), and more of them take the next line. The recent area stays
+one column under it. The arrows move as REQ-68 has it for a grid: left and right along a line of icons, up and down
+between lines, to the same place or the line's last. The left and right keys are the box's as soon as it holds a text.
+The end of the input row names the highlighted icon with the key that opens it, and the icon the pointer is on.
+
+- Pinning: 固定 in the item menu, or Ctrl+P on the highlighted row, which is also what unpins it. The highlight stays on
+  the entry where it still shows. A found row that is pinned has a pin at its end. A pin past the display limit
+  (REQ-66) is kept and a notice says why it does not show.
+- Order (REQ-63): an icon is dragged to its place, or moved one place by Ctrl+Shift+Left or Right. A drag opens nothing
+  wherever it ends; Esc, or letting go more than a line away from the icons, leaves the order as it was. Pins that do
+  not show (a disabled entry, a system one while "search local apps" is off) keep their places among the rest.
 
 Input retention (REQ-08) compares the time since the last hide with the setting: up to the limit keeps the
 text, beyond it clears it. A drag stores where the window was dropped, clamped into the work area of the
@@ -593,7 +607,10 @@ Declared before any measurement. A change needs a measurement that forces it.
 | Window width W | 640 DIP |
 | Input retention default | 30 seconds |
 | Pinned and recent display limits | 10 and 10 |
-| Layout | single column, so K-07 to K-10 do not apply |
+| Layout | pinned area: a grid of icons 40 DIP apart, 15 across at the default width; everything else one column. K-07, K-08 and K-10 apply; K-09 with the recent area one item wide |
+| Result lines | 40 DIP high, at most 9, headers and lines of pinned icons included |
+| Pin and unpin | the item menu, or Ctrl+P on the highlighted row |
+| Pinned order | drag an icon, or Ctrl+Shift+Left and Right |
 | P-10 | A08 reappears in the recent area after it is unpinned |
 | Window menu | right-click outside the input box and the rows, or Ctrl+M |
 | Item menu | right-click on a row, or the Apps key or Shift+F10 on the highlighted row |

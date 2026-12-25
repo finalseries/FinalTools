@@ -204,6 +204,7 @@ impl input::InputHost for Input {
                     second: second.map(input::Marked::plain),
                     flag: flag.map(Into::into),
                     icon: colour.and_then(icon),
+                    pinned: false,
                 }
             };
         let lines = vec![
@@ -235,12 +236,14 @@ impl input::InputHost for Input {
                 name: marked("打开记录文件夹", &[2]),
                 second: Some(input::Marked::plain("最近使用")),
                 glyph: '\u{E8B7}',
+                pinned: true,
             },
             input::Line::Action {
                 selected: false,
                 name: input::Marked::plain("锁屏"),
                 second: None,
                 glyph: '\u{E72E}',
+                pinned: false,
             },
         ];
         // The lines the bar is for: the seven shown of a longer list.

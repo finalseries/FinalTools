@@ -111,7 +111,8 @@ pub(crate) fn chip(t: &Theme, label: &str, closed: Option<impl Fn() + 'static>) 
         .children(close)
 }
 
-/// A key and what it does with the typed text, at the end of the row.
+/// A key and what it does with the typed text or what it opens, at the end of the row; no key for what only the pointer
+/// is on.
 pub(crate) fn hint(t: &Theme, key: &'static str, does: &str) -> Div {
     div()
         .debug_selector(|| "ft-hint".into())
@@ -125,7 +126,7 @@ pub(crate) fn hint(t: &Theme, key: &'static str, does: &str) -> Div {
         .text_color(t.secondary)
         .whitespace_nowrap()
         .overflow_hidden()
-        .child(div().flex_none().text_color(t.text).child(key))
+        .when(!key.is_empty(), |d| d.child(div().flex_none().text_color(t.text).child(key)))
         .child(div().min_w_0().overflow_hidden().text_ellipsis().child(SharedString::from(does.to_string())))
 }
 

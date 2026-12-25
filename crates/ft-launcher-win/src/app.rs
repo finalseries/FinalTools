@@ -25,8 +25,8 @@ use ft_clip_win::paste::Delivered;
 use ft_clip_win::tap::{self, Brought, Tap};
 use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::chip;
-use ft_common::placement::{enlarged, launcher_left, LARGE_PANEL_SURFACE};
-use ft_launcher_core::placement::{slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
+use ft_common::placement::{enlarged, launcher_left, LARGE_PANEL_SURFACE, PIN_CELL_DIP};
+use ft_launcher_core::placement::{pins_left, slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::{
     Action, ActionOutcome, ActionRow, ActionSettings, AllowAll, Attachment, Choice, Command, Confirm, Copied, Effect, Event, Failure, Key,
@@ -75,7 +75,7 @@ use crate::live::{
 use crate::launch::launch;
 use crate::monitors::{self, Monitors};
 use crate::paste_slot::PasteSlot;
-use ft_ui::input_window::{Line as SceneLine, Marked, Scene, Shown};
+use ft_ui::input_window::{Face, Line as SceneLine, Marked, Pin, Scene, Shown};
 use ft_ui::listing::Extent;
 use crate::sources::SourceDirs;
 
@@ -4964,6 +4964,9 @@ fn notice_text(n: &Notice) -> String {
         Notice::AttachedFailed { kind, engine, failure } => attached_failed_text(*kind, engine.as_deref(), *failure),
         Notice::ColorCopied(c) => format!("已复制颜色值 {}", c.hex()),
         Notice::CommandTarget { hotkey, name, why } => command_target_text(*hotkey, name, *why),
+        Notice::PinnedPastLimit { name, limit } => {
+            format!("已固定「{name}」，但固定区最多显示 {limit} 个，所以暂时看不到它。可以在设置中心「输入窗」页调大「固定区显示数量」，或取消固定其他项目。")
+        }
     }
 }
 
@@ -5206,16 +5209,24 @@ fn pointer() -> POINT {
 /// At the pointer after a right-click; under the selected row after the keyboard.
 fn menu_point() -> POINT {
     let h = handles();
-    let (at_pointer, slot, placement) = with(|a| {
+    let (at_pointer, slot, left, placement) = with(|a| {
         let v = a.session.view();
-        let slot = v.selected.and_then(|n| v.line_of_pick(n)).map(|l| l.saturating_sub(v.top));
-        (a.menu_at_pointer, slot, a.session.placement().copied())
+        let line = v.selected.and_then(|n| v.line_of_pick(n));
+        // Under the icon itself on a line of pinned ones.
+        let left = match line.map(|l| v.lines[l]) {
+            Some(Line::Pins { from, .. }) => {
+                let (width, across) = (a.session.placement().map_or(0.0, |p| p.width as f32 * 96.0 / p.dpi.0 as f32), pins_on_first_line(v));
+                pins_left(width, across) as u32 + (v.selected.unwrap_or(from) - from) as u32 * PIN_CELL_DIP
+            }
+            _ => 60,
+        };
+        (a.menu_at_pointer, line.map(|l| l.saturating_sub(v.top)), left, a.session.placement().copied())
     })
-    .unwrap_or((true, None, None));
+    .unwrap_or((true, None, 60, None));
     match (at_pointer, slot, placement) {
         (false, Some(s), Some(p)) => {
             let (_, bottom) = slot_rect(&p, s);
-            let mut pt = POINT { x: px(p.dpi.0, 60), y: bottom };
+            let mut pt = POINT { x: px(p.dpi.0, left), y: bottom };
             // SAFETY: converting a point of our own window, the input window: the rows are drawn in it.
             unsafe {
                 let _ = ClientToScreen(h.input, &mut pt);
@@ -5480,7 +5491,7 @@ fn ask_icons() {
     with(|a| {
         let v = a.session.view();
         let n = session_lines_shown(a);
-        for line in v.lines.iter().skip(v.top).take(n) {
+        for line in v.lines.iter().skip(v.top).take(n).flat_map(|l| v.parts(l)) {
             if let Line::Row(r) = line {
                 let e = &v.rows[*r].entry;
                 let k = (e.key.clone(), size);
@@ -5515,7 +5526,7 @@ fn confirm_prompt(n: Named) -> &'static str {
 }
 
 fn confirm_scene(c: Confirm) -> Vec<SceneLine> {
-    let line = |text: &str, glyph: char, selected: bool| SceneLine::Action { selected, name: Marked::plain(text), second: None, glyph };
+    let line = |text: &str, glyph: char, selected: bool| SceneLine::Action { selected, name: Marked::plain(text), second: None, glyph, pinned: false };
     vec![
         SceneLine::Status(confirm_prompt(c.action).to_string()),
         line("取消", '\u{E711}', c.choice == Choice::Cancel),
@@ -5560,6 +5571,14 @@ fn labelled_action_text(row: &ActionRow, name: String) -> (Marked, Marked, char)
     (Marked::plain(name), marked(m.to_owned(), 0), glyph)
 }
 
+/// What stands after the name of an entry whose target is gone.
+const BROKEN: &str = "（已失效）";
+
+/// How many pinned icons the longest line of them holds, which is the first.
+fn pins_on_first_line(v: &ft_launcher_core::session::View) -> usize {
+    if let Some(Line::Pins { len, .. }) = v.lines.first() { *len } else { 1 }
+}
+
 /// What the input window draws now, for a client area `height_px` high at `dpi`: the chip, the lines, and what the
 /// frame is to report once it is on the screen (a confirm step not yet shown, front rows not yet marked on the lines
 /// wholly inside the window).
@@ -5596,17 +5615,44 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let plugin_selected = plugin_selected(a);
     lines.extend(a.plugins.lines(a.session.text(), plugin_rows, plugin_selected));
     let plugin_selected = plugin_selected.is_some();
+    let pinned = |section: Section, key: &EntryKey| section == Section::Results && a.session.user().pinned.contains(key);
+    let entry_icon = |e: &ft_launcher_core::catalog::Entry| a.icons.get(&(e.key.clone(), icon_px)).cloned().flatten();
     // The pick each visible row or action line is: picks above the first visible line come first.
     let mut pick = v.picks().take_while(|(l, _)| *l < v.top).count();
-    for line in v.lines.iter().skip(v.top).take(n) {
+    for (at, line) in v.lines.iter().enumerate().skip(v.top).take(n) {
         let selected = matches!(line, Line::Row(_) | Line::Action(_) | Line::Extension(_)) && v.selected == Some(pick) && !plugin_selected;
         if matches!(line, Line::Row(_) | Line::Action(_) | Line::Extension(_)) {
             pick += 1;
         }
         lines.push(match line {
-            Line::Header(Section::Pinned) => SceneLine::Header("固定".into()),
+            Line::Pins { from, .. } => {
+                let icons: Vec<Pin> = v
+                    .parts(line)
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, part)| {
+                        let (name, face, gone) = match part {
+                            Line::Row(r) => {
+                                let e = &v.rows[*r].entry;
+                                let name = if e.broken { format!("{}{BROKEN}", e.name.display) } else { e.name.display.to_string() };
+                                (name, Face::Icon(entry_icon(e)), e.broken)
+                            }
+                            Line::Extension(j) => (v.extensions[*j].extension.display.to_string(), Face::Glyph(v.extensions[*j].extension.glyph), false),
+                            Line::Action(j) => {
+                                let (name, _, glyph) = displayed_action(&a.session, &v.actions[*j]);
+                                (name.text, Face::Glyph(glyph), false)
+                            }
+                            Line::Header(_) | Line::Status(_) | Line::Pins { .. } => return None,
+                        };
+                        Some(Pin { selected: v.selected == Some(from + k) && !plugin_selected, name, face, gone })
+                    })
+                    .collect();
+                pick += icons.len();
+                let last = !matches!(v.lines.get(at + 1), Some(Line::Pins { .. }));
+                SceneLine::Pins { from: *from, across: pins_on_first_line(v), icons, first: *from == 0, last }
+            }
             Line::Header(Section::Recent) => SceneLine::Header("最近".into()),
-            Line::Header(Section::Results | Section::Recognized | Section::WebSearch | Section::Front) => SceneLine::Header(String::new()),
+            Line::Header(Section::Pinned | Section::Results | Section::Recognized | Section::WebSearch | Section::Front) => SceneLine::Header(String::new()),
             Line::Status(s) => SceneLine::Status(status_text(*s)),
             Line::Extension(j) => {
                 let row = &v.extensions[*j];
@@ -5617,7 +5663,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                     name.marks.clone_from(&row.highlights);
                     Marked::plain("截图与贴图")
                 };
-                SceneLine::Action { selected, name, second: Some(second), glyph: row.extension.glyph }
+                SceneLine::Action { selected, name, second: Some(second), glyph: row.extension.glyph, pinned: pinned(row.section, &row.extension.key) }
             }
             Line::Action(j) => {
                 let row = &v.actions[*j];
@@ -5627,7 +5673,8 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                     let file = matches!(row.action, Action::Content(ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_)));
                     second.text = shown_target(second.text, one_line || file);
                 }
-                SceneLine::Action { selected, name, second: Some(second), glyph }
+                let pinned = matches!(row.action, Action::Named(n) if pinned(row.section, &EntryKey::for_named(n)));
+                SceneLine::Action { selected, name, second: Some(second), glyph, pinned }
             }
             Line::Row(r) => {
                 let row = &v.rows[*r];
@@ -5654,8 +5701,9 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                     selected,
                     name,
                     second,
-                    flag: e.broken.then(|| "（已失效）".to_string()),
-                    icon: a.icons.get(&(e.key.clone(), icon_px)).cloned().flatten(),
+                    flag: e.broken.then(|| BROKEN.to_string()),
+                    icon: entry_icon(e),
+                    pinned: pinned(row.section, &e.key),
                 }
             }
         });
@@ -6796,8 +6844,9 @@ fn write_test_state() {
         }
         out.push_str(&format!("selected\t{}\n", v.selected.map_or("-".to_string(), |s| s.to_string())));
         out.push_str(&format!("top\t{}\n", v.top));
-        for line in &v.lines {
+        for line in v.lines.iter().flat_map(|l| v.parts(l)) {
             match line {
+                Line::Pins { .. } => {}
                 Line::Header(s) => out.push_str(&format!("header\t{s:?}\n")),
                 Line::Status(s) => out.push_str(&format!("status\t{s:?}\t{}\n", status_text(*s))),
                 Line::Row(r) => {
@@ -6829,10 +6878,10 @@ fn write_test_state() {
             }
         }
         // The selected pick: which list, and its index there.
-        out.push_str(&match v.selected.and_then(|n| v.line_of_pick(n)).map(|l| v.lines[l]) {
+        out.push_str(&match v.selected.and_then(|n| v.lines.iter().flat_map(|l| v.parts(l)).filter(|l| !matches!(l, Line::Header(_) | Line::Status(_))).nth(n)) {
             Some(Line::Row(r)) => format!("pick\trow\t{r}\n"),
             Some(Line::Extension(_) | Line::Action(_)) => {
-                let j = v.picks().take(v.selected.unwrap_or(0)).filter(|(i, _)| !matches!(v.lines[*i], Line::Row(_))).count();
+                let j = v.picks().take(v.selected.unwrap_or(0)).filter(|(_, p)| !matches!(p, ft_launcher_core::session::Pick::Entry(_))).count();
                 format!("pick\taction\t{j}\n")
             }
             _ => "pick\t-\n".to_string(),

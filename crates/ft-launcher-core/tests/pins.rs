@@ -1,0 +1,196 @@
+//! The pinned area as icons side by side on result lines (01's REQ-61 to REQ-63, REQ-66, REQ-68; K-07 to K-10), and
+//! pinning, unpinning and moving in the input window.
+
+mod common;
+
+use common::*;
+use ft_launcher_core::placement::{Dpi, MonitorInfo, PointPx, RectPx};
+use ft_launcher_core::session::{Command, Effect, Event, Key, Line, MenuItem, Notice, Section};
+use ft_launcher_core::settings::Settings;
+use ft_launcher_core::user::UserData;
+
+/// CAT-A with these pinned in order and these in the recent area, first one on top; summoned with an empty box.
+fn with(pinned: &[&str], recent: &[&str]) -> Harness {
+    let mut h = Harness::cat_a();
+    for id in recent.iter().rev() {
+        let name = cat_a().into_iter().find(|r| r.id == *id).expect("a CAT-A row").name;
+        h.open(&name, id);
+    }
+    for id in pinned {
+        let key = h.key_of(id);
+        h.ev(Event::Command(Command::Pin(key)));
+    }
+    h.empty_view();
+    h
+}
+
+/// The catalog id of the selected pick.
+fn on(h: &Harness) -> String {
+    let v = h.s.view();
+    h.label(&v.rows[v.selected.expect("a pick is selected")])
+}
+
+fn press(h: &mut Harness, keys: &[Key]) -> String {
+    for &key in keys {
+        h.key(key);
+    }
+    on(h)
+}
+
+fn work(width: i32) -> MonitorInfo {
+    let b = RectPx { left: 0, top: 0, right: width, bottom: 1000 };
+    MonitorInfo { primary: true, bounds: b, work: b, dpi: Dpi(96) }
+}
+
+/// Eighteen files `报表10` to `报表27`, all pinned, in windows on `monitors`; every one shows.
+fn eighteen(monitors: Vec<MonitorInfo>) -> Harness {
+    let rows = cat_a();
+    let mut user = UserData::default();
+    for n in 10..28 {
+        let path = format!("D:\\资料\\报表{n}.txt");
+        user.add_user_item(&path, false);
+        user.pin(&ft_launcher_core::catalog::EntryKey::for_user_item(&path));
+    }
+    let settings = Settings { pinned_limit: 50, ..Settings::default() };
+    let mut h = Harness::new(rows.clone(), snapshot(raw_items(&rows)), settings, user, monitors);
+    h.empty_view();
+    h
+}
+
+/// K-07 to K-10: three pinned on one line, two recent rows under it.
+#[test]
+fn the_arrows_move_as_in_a_grid() {
+    let start = || with(&["A08", "A03", "A02"], &["A01", "A05"]);
+    assert_eq!(
+        start().s.view().lines,
+        [Line::Pins { from: 0, len: 3 }, Line::Header(Section::Recent), Line::Row(3), Line::Row(4)]
+    );
+    assert_eq!(press(&mut start(), &[Key::Right, Key::Right]), "A02", "K-07");
+    assert_eq!(press(&mut start(), &[Key::Down]), "A01", "K-08");
+    // The recent area is one column here, so its first row's last pick is N1 (REQ-68).
+    assert_eq!(press(&mut start(), &[Key::Right, Key::Right, Key::Down]), "A01", "K-09");
+    assert_eq!(press(&mut start(), &[Key::Down, Key::Up]), "A08", "K-10");
+    // Round the ends, along the line and from top to bottom.
+    assert_eq!(press(&mut start(), &[Key::Left]), "A02");
+    assert_eq!(press(&mut start(), &[Key::Right, Key::Right, Key::Right]), "A08");
+    assert_eq!(press(&mut start(), &[Key::Up]), "A05");
+    assert_eq!(press(&mut start(), &[Key::Up, Key::Down]), "A08");
+    // Along a line of one there is nowhere to go.
+    assert_eq!(press(&mut start(), &[Key::Down, Key::Right, Key::Left]), "A01");
+}
+
+/// More than a line holds goes on the next one; up and down keep the place, or take the line's last.
+#[test]
+fn more_pins_than_a_line_holds_take_another_line() {
+    let mut h = eighteen(vec![work(1920)]);
+    assert_eq!(h.s.view().lines, [Line::Pins { from: 0, len: 15 }, Line::Pins { from: 15, len: 3 }]);
+    assert_eq!(h.s.view().pick_at_cell(1, 2), Some(17));
+    assert_eq!((h.s.view().pick_at_cell(1, 3), h.s.view().pick_at_cell(2, 0)), (None, None));
+    let at = |h: &Harness| h.s.view().selected.unwrap();
+    h.key(Key::Right);
+    h.key(Key::Down);
+    assert_eq!(at(&h), 16);
+    h.key(Key::Up);
+    assert_eq!(at(&h), 1);
+    h.key(Key::Left);
+    h.key(Key::Left);
+    assert_eq!(at(&h), 14, "round the end of its own line");
+    h.key(Key::Down);
+    assert_eq!(at(&h), 17, "the shorter line's last");
+}
+
+/// WIN-06: a window moved to where it is narrower lays the icons out for its width, the same one selected.
+#[test]
+fn a_narrower_window_lays_the_pins_out_again() {
+    let narrow = MonitorInfo { primary: false, bounds: RectPx { left: 1920, top: 0, right: 2320, bottom: 1000 }, work: RectPx { left: 1920, top: 0, right: 2320, bottom: 1000 }, dpi: Dpi(96) };
+    let mut h = eighteen(vec![work(1920), narrow]);
+    h.key(Key::Left);
+    h.ev(Event::DragEnded { top_left: PointPx { x: 1920, y: 100 }, monitor: 1 });
+    assert_eq!(h.s.placement().unwrap().width, 400);
+    assert_eq!(h.s.view().lines, [Line::Pins { from: 0, len: 9 }, Line::Pins { from: 9, len: 9 }]);
+    assert_eq!(h.s.view().selected, Some(14));
+}
+
+/// REQ-62: the key pins the selected row where it is, and the same key takes it back; the selection stays on it.
+#[test]
+fn the_pin_key_pins_and_unpins_the_selected_pick() {
+    let mut h = with(&["A08"], &["A01", "A05"]);
+    h.key(Key::Down);
+    h.key(Key::Down);
+    let fx = h.ev(Event::PinToggled);
+    assert!(fx.contains(&Effect::SaveUserData));
+    assert_eq!(h.empty_view().0, ["A08", "A05"]);
+    h.key(Key::Right);
+    assert_eq!(on(&h), "A05");
+    h.ev(Event::PinToggled);
+    assert_eq!(on(&h), "A05", "back in the recent area, still selected");
+    assert_eq!((h.labels(Section::Pinned), h.labels(Section::Recent)), (vec!["A08".into()], vec!["A01".into(), "A05".into()]));
+    // Found by name: the results stay as they are and so does the selection.
+    let found = h.search("e");
+    h.key(Key::Down);
+    let second = on(&h);
+    h.ev(Event::PinToggled);
+    assert_eq!((h.labels(Section::Results), on(&h)), (found, second.clone()));
+    assert!(h.s.user().pinned.contains(&h.key_of(&second)));
+}
+
+/// What cannot be pinned (03's REQ-305) is left alone, and so is everything while the window is hidden.
+#[test]
+fn the_pin_key_leaves_other_picks_alone() {
+    let mut h = with(&[], &[]);
+    assert_eq!(h.s.view().selected, None);
+    assert!(h.ev(Event::PinToggled).is_empty());
+    let mut h = with(&["A08"], &[]);
+    h.ev(Event::Deactivated);
+    assert!(h.ev(Event::PinToggled).is_empty());
+    assert!(h.ev(Event::PinDragged { from: 0, to: 0 }).is_empty());
+    assert_eq!(h.s.user().pinned.len(), 1);
+}
+
+/// REQ-63: by the keys one place at a time, stopping at the ends, and by a drag to any place.
+#[test]
+fn pins_move_by_key_and_by_drag() {
+    let mut h = with(&["A08", "A03", "A02"], &["A01"]);
+    h.ev(Event::PinShifted { back: false });
+    assert_eq!((h.labels(Section::Pinned), on(&h)), (strs(&["A03", "A08", "A02"]), "A08".into()));
+    h.ev(Event::PinShifted { back: false });
+    assert!(h.ev(Event::PinShifted { back: false }).is_empty(), "already last");
+    assert_eq!(h.labels(Section::Pinned), ["A03", "A02", "A08"]);
+    h.ev(Event::PinDragged { from: 2, to: 0 });
+    assert_eq!((h.labels(Section::Pinned), on(&h)), (strs(&["A08", "A03", "A02"]), "A08".into()));
+    assert!(h.ev(Event::PinShifted { back: true }).is_empty(), "already first");
+    // Neither a place that is not there nor a recent row moves anything.
+    assert!(h.ev(Event::PinDragged { from: 0, to: 3 }).is_empty());
+    h.key(Key::Down);
+    assert!(h.ev(Event::PinShifted { back: true }).is_empty());
+    assert_eq!(h.labels(Section::Pinned), ["A08", "A03", "A02"]);
+}
+
+/// What is pinned and does not show keeps its place among the rest when another is moved past it.
+#[test]
+fn a_move_counts_what_shows() {
+    let mut h = with(&["A08", "A03", "A02"], &[]);
+    let hidden = h.key_of("A03");
+    h.ev(Event::DisabledEntries([hidden.clone()].into()));
+    assert_eq!(h.labels(Section::Pinned), ["A08", "A02"]);
+    h.ev(Event::PinDragged { from: 0, to: 1 });
+    assert_eq!(h.labels(Section::Pinned), ["A02", "A08"]);
+    assert_eq!(h.s.user().pinned, [hidden, h.key_of("A02"), h.key_of("A08")]);
+}
+
+/// REQ-66: a pin past the limit is kept and told, by the key and from the menu; within it nothing is said.
+#[test]
+fn a_pin_past_the_limit_is_told() {
+    let mut h = with(&["A08"], &["A01", "A05"]);
+    h.set(|s| s.pinned_limit = 2);
+    let told = |fx: &[Effect]| fx.iter().find_map(|e| if let Effect::Notify(n) = e { Some(n.clone()) } else { None });
+    assert_eq!(told(&h.choose("A01", MenuItem::Pin)), None);
+    let name = h.entry("A05").name.display.to_string();
+    assert_eq!(told(&h.choose("A05", MenuItem::Pin)), Some(Notice::PinnedPastLimit { name, limit: 2 }));
+    assert_eq!(h.s.user().pinned.len(), 3);
+    assert_eq!(told(&h.ev(Event::PinToggled)), None, "unpinning says nothing");
+}
+
+fn strs(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}

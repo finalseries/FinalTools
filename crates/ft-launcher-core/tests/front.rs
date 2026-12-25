@@ -112,9 +112,18 @@ impl H {
 
     fn select(&mut self, label: &str) {
         let n = self.pick_of(label);
-        while self.s.view().selected != Some(n) {
-            self.ev(Event::KeyMade { key: Key::Down, composing: false, held: false, made: 1 });
+        let line = |h: &H, n: usize| h.s.view().line_of_pick(n);
+        // Down to its line, then along the line of icons.
+        for key in [Key::Down, Key::Right] {
+            for _ in 0..self.picks().len() {
+                let at = self.s.view().selected.expect("a pick is selected");
+                if at == n || key == Key::Down && line(self, at) == line(self, n) {
+                    break;
+                }
+                self.ev(Event::KeyMade { key, composing: false, held: false, made: 1 });
+            }
         }
+        assert_eq!(self.s.view().selected, Some(n), "{label}");
     }
 }
 
@@ -142,7 +151,7 @@ fn front_rows_after_pinned_and_recent() {
     h.front(FOLDER);
     assert_eq!(h.picks(), ["readme.txt", COPY, TERMINAL]);
     assert_eq!(h.sections(), [Section::Pinned, Section::Front, Section::Front]);
-    assert_eq!(h.s.view().lines, [Line::Header(Section::Pinned), Line::Row(0), Line::Action(0), Line::Action(1)]);
+    assert_eq!(h.s.view().lines, [Line::Pins { from: 0, len: 1 }, Line::Action(0), Line::Action(1)]);
 }
 
 /// REQ-303: typing their names finds them; K-20: a window that is no file manager gives no rows.
@@ -238,7 +247,7 @@ fn enter_on_an_unshown_front_row_opens_nothing() {
 fn a_row_below_the_shown_lines_opens_nothing_after_down_then_enter() {
     let mut h = H::new(&[r"D:\a.txt"]);
     h.front(FOLDER);
-    h.shown(3, 100);
+    h.shown(2, 100);
     h.select(TERMINAL);
     assert!(ran(&h.enter(200)).is_none());
 }
@@ -263,8 +272,8 @@ fn front_unshown_lists_only_rows_in_the_lines() {
     let mut h = H::new(&[r"D:\a.txt"]);
     assert_eq!(h.s.front_unshown(8), None);
     h.front(FOLDER);
-    assert_eq!(h.s.front_unshown(2), None);
-    let (g, rows) = h.s.front_unshown(3).expect("the copy row");
+    assert_eq!(h.s.front_unshown(1), None);
+    let (g, rows) = h.s.front_unshown(2).expect("the copy row");
     assert_eq!(rows, 0b01);
     assert_eq!(h.s.front_unshown(8), Some((g, 0b11)));
     h.ev(Event::FrontShown { front: g, rows: 0b01, at: 100 });

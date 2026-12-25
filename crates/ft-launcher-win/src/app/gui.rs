@@ -61,7 +61,7 @@ thread_local! {
     static TAKEN: Cell<Option<Instant>> = const { Cell::new(None) };
     static SUMMONS: Cell<u64> = const { Cell::new(0) };
     /// The result line the left button went down on, while it is down and no confirm step shows.
-    static PRESSED: Cell<Option<usize>> = const { Cell::new(None) };
+    static PRESSED: Cell<Option<At>> = const { Cell::new(None) };
     /// Summons that came before the window existed: the message, and when and where it was made.
     static HELD: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
     /// While a held summon is handled: its own time and pointer, in place of those of the message being handled.
@@ -433,18 +433,25 @@ fn spot_of(line: Option<usize>) -> Spot {
     }
 }
 
-/// The line a press and its release clicked: both on the same line. A press in the input box or on another line
-/// that is let go over a line clicks nothing.
-fn clicked(pressed: Option<usize>, released: Option<usize>) -> Option<usize> {
+/// A result line of the window and, on a line of pinned icons, the icon.
+type At = (usize, Option<usize>);
+
+/// Where a press and its release clicked: both on the same line, and the same icon of it. A press in the input box or
+/// elsewhere on the lines that is let go over a line clicks nothing.
+fn clicked(pressed: Option<At>, released: Option<At>) -> Option<At> {
     pressed.filter(|p| released == Some(*p))
 }
 
-/// The pick drawn on the `line`-th result line of the window: the session's lines come after the plug-in rows.
-fn pick_on(line: usize) -> Option<usize> {
+/// The pick drawn there: the session's lines come after the plug-in rows. Beside the icons of a pinned line is none.
+fn pick_on((line, cell): At) -> Option<usize> {
     with(|a| {
         let v = a.session.view();
         let k = plugin_lines(a);
-        (line >= k && line < shown_lines(a)).then(|| v.pick_at_line(v.top + line - k)).flatten()
+        let line = (line >= k && line < shown_lines(a)).then(|| v.top + line - k)?;
+        match v.lines.get(line)? {
+            Line::Pins { .. } => v.pick_at_cell(line, cell?),
+            _ => v.pick_at_line(line),
+        }
     })
     .flatten()
 }
@@ -690,7 +697,7 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
                     with(|a| a.plugins.entered());
                 }
             }
-            ui::Key::Up | ui::Key::Down => {}
+            ui::Key::Up | ui::Key::Down | ui::Key::Left | ui::Key::Right => {}
         }
         return true;
     }
@@ -724,7 +731,7 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
             }
             None => false,
         },
-        ui::Key::Escape | ui::Key::Backspace => false,
+        ui::Key::Escape | ui::Key::Backspace | ui::Key::Left | ui::Key::Right => false,
     }
 }
 
@@ -764,6 +771,8 @@ fn on_event(event: InputEvent, at: u32) {
             let event = match key {
                 ui::Key::Up => Event::KeyMade { key: Key::Up, composing, held, made: at },
                 ui::Key::Down => Event::KeyMade { key: Key::Down, composing, held, made: at },
+                ui::Key::Left => Event::KeyMade { key: Key::Left, composing, held, made: at },
+                ui::Key::Right => Event::KeyMade { key: Key::Right, composing, held, made: at },
                 // A repeat of a key held down is never a fresh press; `at` is when the key was made (03's REQ-311).
                 ui::Key::Enter | ui::Key::Ask => Event::KeyMade { key: Key::Enter, composing, held, made: at },
                 ui::Key::Escape => Event::KeyMade { key: Key::Escape, composing, held, made: at },
@@ -783,24 +792,24 @@ fn on_event(event: InputEvent, at: u32) {
             with(|a| a.paste.end());
         }
         // Every left press reaches the session, which voids a confirm step on any press but a fresh one on a choice.
-        InputEvent::LeftDown { line, double } => {
+        InputEvent::LeftDown { line, cell, double } => {
             let confirm = with(|a| a.session.confirm().is_some()).unwrap_or(false);
-            PRESSED.with(|p| p.set(if confirm { None } else { line }));
+            PRESSED.with(|p| p.set(if confirm { None } else { line.map(|l| (l, cell)) }));
             let spot = if confirm { spot_of(line) } else { Spot::Elsewhere };
             // SAFETY: plain query.
             let double_click_ms = unsafe { GetDoubleClickTime() };
             dispatch(Event::Pressed { spot, double, double_click_ms, made: at });
         }
-        InputEvent::LeftUp { line } => {
-            let pressed = PRESSED.with(|p| p.take());
+        InputEvent::LeftUp { line, cell } => {
+            let clicked = clicked(PRESSED.with(|p| p.take()), line.map(|l| (l, cell)));
             if with(|a| a.session.confirm().is_some()).unwrap_or(false) {
                 dispatch(Event::Released { spot: spot_of(line) });
-            } else if let Some(row) = clicked(pressed, line).and_then(plugin_row_on) {
+            } else if let Some(row) = clicked.and_then(|(line, _)| plugin_row_on(line)) {
                 // 08-plugins: a click on a plug-in row opens its panel.
                 dispatch(Event::Released { spot: Spot::Elsewhere });
                 open_plugin_row(row);
             } else {
-                match clicked(pressed, line).and_then(pick_on) {
+                match clicked.and_then(pick_on) {
                     Some(r) => dispatch(Event::RowClicked(r)),
                     // The press this release ends opens nothing later.
                     None => dispatch(Event::Released { spot: Spot::Elsewhere }),
@@ -808,11 +817,27 @@ fn on_event(event: InputEvent, at: u32) {
             }
         }
         // A right-click on a row opens its item menu; anywhere else in the window, the window menu.
-        InputEvent::RightUp { line } => {
+        InputEvent::RightUp { line, cell } => {
             with(|a| a.menu_at_pointer = true);
-            match line.and_then(pick_on) {
+            match line.map(|l| (l, cell)).and_then(pick_on) {
                 Some(r) => dispatch(Event::RowMenu(r)),
                 None => dispatch(Event::WindowMenu),
+            }
+        }
+        // 08-plugins: a plug-in row cannot be pinned, and the session's pick under a selected one is not the one that shows.
+        InputEvent::PinToggled => {
+            if !open && with(|a| plugin_selected(a).is_none()).unwrap_or(false) {
+                dispatch(Event::PinToggled);
+            }
+        }
+        InputEvent::PinShifted { back } => {
+            if !open {
+                dispatch(Event::PinShifted { back });
+            }
+        }
+        InputEvent::PinDragged { from, to } => {
+            if !open {
+                dispatch(Event::PinDragged { from, to });
             }
         }
         InputEvent::Scrolled(lines) => scrolled(lines),
@@ -1046,10 +1071,13 @@ mod tests {
     /// clicks nothing.
     #[test]
     fn a_click_needs_its_press_on_the_same_line() {
-        assert_eq!(clicked(Some(2), Some(2)), Some(2));
-        assert_eq!(clicked(None, Some(2)), None, "pressed in the input box");
-        assert_eq!(clicked(Some(1), Some(2)), None, "pressed on another line");
-        assert_eq!(clicked(Some(1), None), None, "let go outside the lines");
+        assert_eq!(clicked(Some((2, None)), Some((2, None))), Some((2, None)));
+        assert_eq!(clicked(None, Some((2, None))), None, "pressed in the input box");
+        assert_eq!(clicked(Some((1, None)), Some((2, None))), None, "pressed on another line");
+        assert_eq!(clicked(Some((1, None)), None), None, "let go outside the lines");
+        assert_eq!(clicked(Some((0, Some(1))), Some((0, Some(1)))), Some((0, Some(1))), "one pinned icon");
+        assert_eq!(clicked(Some((0, Some(1))), Some((0, Some(2)))), None, "pressed on another icon of the line");
+        assert_eq!(clicked(Some((0, None)), Some((0, Some(2)))), None, "pressed beside the icons");
         assert_eq!(clicked(None, None), None);
     }
 }

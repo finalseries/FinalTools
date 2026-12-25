@@ -69,11 +69,27 @@ pub struct SurfaceSpec {
     pub max_lines: u32,
 }
 
-/// The launcher window's size (01's input window): 640 logical units wide, an input row of 48 and up to 8
-/// result lines of 44.
-pub const LAUNCHER_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 640, input_height_dip: 48, line_height_dip: 44, max_lines: 8 };
+/// The launcher window's size (01's input window): 640 logical units wide, an input row of 48 and up to 9
+/// result lines of 40.
+pub const LAUNCHER_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 640, input_height_dip: 48, line_height_dip: 40, max_lines: 9 };
 
-/// The input window while it shows a large plug-in panel (08-plugins): wider than the launcher, and four lines higher.
+/// The pinned area stands on result lines as icons side by side: a cell's width, and the space kept free left and
+/// right of the cells, in logical units.
+pub const PIN_CELL_DIP: u32 = 40;
+pub const PIN_MARGIN_DIP: u32 = 16;
+
+/// How many pinned icons stand side by side in a window `width_dip` logical units wide; never none.
+pub fn pins_across(width_dip: u32) -> usize {
+    (width_dip.saturating_sub(2 * PIN_MARGIN_DIP) / PIN_CELL_DIP).max(1) as usize
+}
+
+/// Where the first pinned icon's cell starts, in logical units from the window's left edge: the longest line of them,
+/// `across` cells, is in the middle, and the lines under it start where it does.
+pub fn pins_left(width_dip: f32, across: usize) -> f32 {
+    (width_dip - across as f32 * PIN_CELL_DIP as f32) / 2.0
+}
+
+/// The input window while it shows a large plug-in panel (08-plugins): wider than the launcher, and higher.
 pub const LARGE_PANEL_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 800, input_height_dip: 48, line_height_dip: 44, max_lines: 12 };
 
 /// What the platform knows when the hotkey arrives. Both indices point into the monitor list; the platform
