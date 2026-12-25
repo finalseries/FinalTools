@@ -53,6 +53,10 @@ jobs:
         with:
           key: ${{ matrix.group }}
           cache-on-failure: true
+          cache-workspace-crates: true   # the workspace crates too; reuse-build.ps1 decides what cargo may keep
+          cache-directories: .ci-cache
+      - name: Reuse the cached build
+        run: .github/ci/reuse-build.ps1
       - name: Tests
         env:
           BUILDS: ${{ matrix.builds }}
@@ -78,6 +82,10 @@ jobs:
         with:
           key: lint
           cache-on-failure: true
+          cache-workspace-crates: true
+          cache-directories: .ci-cache
+      - name: Reuse the cached build
+        run: .github/ci/reuse-build.ps1
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
