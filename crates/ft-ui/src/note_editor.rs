@@ -213,24 +213,22 @@ impl NoteEditor {
         self.composition.is_some()
     }
 
-    /// Changes the note for the person, as a button or a menu does. The caret comes into sight. What an input method is
-    /// composing is put in first, as it stands: the change is one of the note as it is seen. When that is refused, the change
-    /// is not made either.
+    /// Changes the note for the person, as a button or a menu does. The caret comes into sight, if anything has changed.
+    ///
+    /// While an input method is composing ([`NoteEditor::composing`]) it does nothing, as the keys do then: only the input
+    /// method can end that, and what was put in for it would come a second time.
     pub fn change(
         &mut self,
         change: impl FnOnce(&mut Editor) -> Result<(), TooLong>,
         cx: &mut Context<Self>,
     ) {
-        // What is refused leaves the caret and what is in sight as they are.
-        if !self.host.editable() || !self.finish(cx) {
-            return;
-        }
-        if self.change_there(change, cx) {
+        if !self.composing() && self.change_there(change, cx) {
             self.follow();
         }
     }
 
-    /// The same without scrolling to the caret. False when it is refused.
+    /// The same without scrolling to the caret, and also while an input method is composing. False when neither the note nor
+    /// what is selected has changed.
     fn change_there(
         &mut self,
         change: impl FnOnce(&mut Editor) -> Result<(), TooLong>,
@@ -240,21 +238,22 @@ impl NoteEditor {
             return false;
         }
         let done = edit(&*self.host, |editor| {
-            let before = editor.revision();
+            let before = (editor.revision(), editor.selection());
             let done = change(editor);
-            (done, editor.revision() != before)
+            let changed = editor.revision() != before.0;
+            (done, changed, changed || editor.selection() != before.1)
         });
-        let fits = matches!(done, Some((Ok(()), _)));
-        if let Some((done, changed)) = done {
-            if changed {
-                cx.emit(NoteEditorEvent::Changed);
-            }
-            if done.is_err() {
-                cx.emit(NoteEditorEvent::TooLong);
-            }
+        let Some((done, changed, moved)) = done else {
+            return false;
+        };
+        if changed {
+            cx.emit(NoteEditorEvent::Changed);
+        }
+        if done.is_err() {
+            cx.emit(NoteEditorEvent::TooLong);
         }
         cx.notify();
-        fits
+        moved
     }
 
     fn follow(&mut self) {
@@ -635,22 +634,10 @@ impl NoteEditor {
     }
 
     pub fn cut(&mut self, cx: &mut Context<Self>) {
-        if !self.host.editable() {
+        if !self.host.editable() || self.composing() {
             return;
         }
         self.copy(cx);
-        if let Some(Composition { selected, .. }) = &self.composition {
-            let Range { start, end } = *selected;
-            let left = self.composed_with(&(start..end), "");
-            if left.is_empty() {
-                self.type_in("", cx);
-            } else if let Some(composition) = &mut self.composition {
-                (composition.text, composition.selected) = (left, start..start);
-                self.follow();
-                cx.notify();
-            }
-            return;
-        }
         self.change(
             |editor| {
                 editor.delete_selection();
@@ -918,11 +905,10 @@ impl NoteEditor {
     }
 
     /// Puts in what was typed or committed, as [`words::clean`] gives it. A composition is an undo step of its own.
-    /// False when it is refused.
-    fn type_in(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+    fn type_in(&mut self, text: &str, cx: &mut Context<Self>) {
         let composition = self.composition.take();
         if text.is_empty() && composition.is_none() {
-            return true;
+            return;
         }
         let before = composition.as_ref().and_then(|c| c.before);
         if text.is_empty() {
@@ -932,19 +918,17 @@ impl NoteEditor {
             }
             self.follow();
             cx.notify();
-            return true;
+            return;
         }
         let composed = composition.is_some();
         let [first, last] = composition.map(|c| c.around).unwrap_or_default();
         let text = [&first, text, &last].concat();
-        let mut fits = true;
         self.change(
             |editor| {
                 if composed {
                     editor.select(editor.selection());
                 }
                 let done = editor.type_text(&text);
-                fits = done.is_ok();
                 if done.is_err() {
                     editor.select(before.unwrap_or(editor.selection()));
                 } else if composed {
@@ -954,16 +938,10 @@ impl NoteEditor {
             },
             cx,
         );
-        fits
     }
 
-    /// Puts in what is composed, as it stands. False when it is refused.
-    fn finish(&mut self, cx: &mut Context<Self>) -> bool {
-        let text = self.composition.as_ref().map(|c| c.text.clone());
-        text.is_none_or(|text| self.type_in(&text, cx))
-    }
-
-    /// Puts `text`, or nothing, in the place of a part of the note, with what stays before and after it there, in one edit. When it is refused, nothing has changed.
+    /// Puts `text`, or nothing, in the place of a part of the note, with what stays before and after it there, in one edit.
+    /// When it is refused, nothing has changed.
     fn replace(
         &mut self,
         part: Selection,
@@ -1089,7 +1067,9 @@ impl EntityInputHandler for NoteEditor {
 
     /// The input method leaves its text as it stands.
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.finish(cx);
+        if let Some(text) = self.composition.as_ref().map(|c| c.text.clone()) {
+            self.type_in(&text, cx);
+        }
     }
 
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
@@ -1109,9 +1089,7 @@ impl EntityInputHandler for NoteEditor {
         match range.map(|range| self.named(&range)) {
             // No text is no deletion, also when nothing is composed: with it the Windows platform says that there is no
             // composition (WM_IME_COMPOSITION without flags), and what is selected is the person's. To delete is to name a part.
-            None => {
-                self.type_in(text, cx);
-            }
+            None => self.type_in(text, cx),
             // Nothing is left of what is composed: the input method gave it up.
             Some(Named::WithComposed { own: Some(own), .. })
                 if text.is_empty() && self.composed_with(&own, "").is_empty() =>

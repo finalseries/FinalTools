@@ -764,55 +764,26 @@ fn a_part_named_while_composing(cx: &mut TestAppContext) {
     assert_eq!(t.text(), "z\u{1}bxyc");
 }
 
-/// What comes from elsewhere while something is composed is put in where the caret is seen, after it.
+/// Only the input method can end what it composes. Put in for it, it would come a second time.
 #[gpui::test]
-fn a_change_while_composing(cx: &mut TestAppContext) {
+fn nothing_else_changes_the_note_while_composing(cx: &mut TestAppContext) {
     let mut t = Test::new(cx, "abc", 40, 10.0);
     t.select((0, 1), (0, 2));
-    t.compose("甲");
     t.input(|e, window, cx| {
+        e.replace_and_mark_text_in_range(None, "ni", Some(0..1), window, cx);
         EntityInputHandler::paste(e, ClipboardItem::new_string("乙".into()), window, cx);
-    });
-    assert_eq!(
-        (t.text(), t.caret(), t.input(|e, _, _| e.composing())),
-        ("a甲乙c".into(), (0, 7), false)
-    );
-    t.compose("丙");
-    t.input(|e, _, cx| {
         let heading = |editor: &mut Editor| {
             editor.switch_style(Style::Heading);
             Ok(())
         };
         e.change(heading, cx);
+        e.cut(cx);
+        assert!(e.composing());
     });
-    assert_eq!(t.text(), "# a甲乙丙c");
-    // What a composition stands in the place of is not seen, so it is not cut either: only what is selected in the text.
-    t.select((0, 0), (0, 1));
-    for (selected, rows, composing) in [
-        (2..2, "丁戊甲乙丙c", true),
-        (0..1, "戊甲乙丙c", true),
-        (0..2, "a甲乙丙c", false),
-    ] {
-        t.input(|e, window, cx| {
-            e.replace_and_mark_text_in_range(None, "丁戊", Some(selected), window, cx);
-            e.cut(cx);
-            assert_eq!(e.composing(), composing);
-        });
-        assert_eq!(
-            (t.text(), t.rows()),
-            ("# a甲乙丙c".into(), vec![rows.into()])
-        );
-    }
-    let cut = t.cx.read_from_clipboard().unwrap().text();
-    assert_eq!(cut.as_deref(), Some("丁戊"));
-    // A composition that is too long takes the change with it: the note is not what the person saw.
-    let mut t = Test::new(cx, "ab", 4000, 10.0);
-    t.input(|e, window, cx| {
-        let long = "a".repeat(TEXT_LIMIT);
-        e.replace_and_mark_text_in_range(Some(0..1), &long, None, window, cx);
-        EntityInputHandler::paste(e, ClipboardItem::new_string("Z".into()), window, cx);
-    });
-    assert_eq!(t.text(), "ab");
+    assert!(t.cx.read_from_clipboard().is_none());
+    assert_eq!((t.text(), t.rows()), ("abc".into(), vec!["anic".into()]));
+    t.commit("你");
+    assert_eq!(t.text(), "a你c");
 }
 
 /// That there is no composition is all the Windows platform says with an empty text and no part, also when there was none.
@@ -963,7 +934,7 @@ fn a_part_composed_again_in_a_full_note(cx: &mut TestAppContext) {
     assert!(t.text().ends_with("aaxc"));
 }
 
-/// Neither the caret at the end of a wrapped row nor what is in sight moves for it.
+/// Neither the caret at the end of a wrapped row nor what is in sight moves for it, nor for what has nothing to do.
 #[gpui::test]
 fn what_is_refused_moves_nothing(cx: &mut TestAppContext) {
     let mut t = Test::new(cx, "aaaa bbbb cccc", 5, 2.0);
@@ -976,6 +947,8 @@ fn what_is_refused_moves_nothing(cx: &mut TestAppContext) {
         (t.text(), t.caret_place()),
         ("aaaa bbbb cccc".into(), place)
     );
+    t.keys("ctrl-x ctrl-z ctrl-y");
+    assert_eq!(t.caret_place(), place);
     t.input(|e, window, cx| {
         (e.down, e.follow) = (f64::from(ROW), false);
         EntityInputHandler::paste(e, long, window, cx);

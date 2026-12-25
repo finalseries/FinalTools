@@ -168,11 +168,12 @@ notes of 100 KB of many lines, of 11,000 short ones and of a single line. In one
 **Input methods.** What is being composed is drawn at the caret, underlined, in the place of the selection. The selection
 stays in the note until the text is committed, so giving up brings it back, and the two are one undo step. The input
 method is told the text of the caret's line only, and its window goes where the caret will be after scrolling.
-While it composes, the note takes no keys, and a press only ticks boxes; `change` puts it in first, as it stands, and
-`copy` and `cut` take what is selected in it. An input method may also name a part of the line that is partly or not at all in
-its text (Windows never does): the note is not changed for it before all of it is committed, in one edit.
-What it composes goes on in another note that is shown, at its caret and in the place of nothing that is selected there,
-but not in one that cannot be edited.
+While it composes, the note takes no keys, and a press only ticks boxes. `change`, `cut` and pasting do nothing either:
+GPUI cannot make the input method end, and text put in for it would come a second time. So the tool bar is off while
+`composing`. An input method may also name a part of the line that is partly or not at all in its text (Windows never
+does): the note is not changed for it before all of it is committed, in one edit. What it composes goes on in another
+note that is shown, at its caret and in the place of nothing that is selected there, but not in one that cannot be
+edited.
 
 ### For the next stages
 
