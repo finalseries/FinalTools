@@ -10,7 +10,7 @@ use ft_common::name::IndexedName;
 use ft_common::text::Query;
 use ft_launcher_core::settings::Settings;
 
-use super::{appearance, command_hotkeys, guide, hotkeys, more, plugins, quiet};
+use super::{appearance, apps, command_hotkeys, guide, hotkeys, more, plugins, quiet};
 
 /// A side of the centre. The column shows one at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,7 +95,7 @@ impl Section {
     pub fn pages(self) -> &'static [PageId] {
         match self {
             Section::Commands => &[PageId::Commands, PageId::CommandHotkeys, PageId::Actions],
-            Section::Plugins => &[PageId::PluginsInstalled, PageId::PluginStore],
+            Section::Plugins => &[PageId::Apps, PageId::PluginsInstalled, PageId::PluginStore],
             Section::System => &[PageId::General, PageId::Guide, PageId::Appearance, PageId::Hotkeys, PageId::Quiet],
             Section::Functions => &[PageId::Launcher, PageId::ActionSettings, PageId::Clipboard, PageId::Screenshot],
             Section::Upkeep => &[PageId::Data, PageId::About],
@@ -129,6 +129,8 @@ pub enum PageId {
     Data,
     /// 关于 (REQ-436), on [`super::more`].
     About,
+    /// 插件 › 应用: the plug-ins that work with a service of the person's, and what they reach it through.
+    Apps,
     /// 插件商店, which has the window to itself: from the column it is a step deeper, as 设置 is.
     PluginStore,
     /// The store's page of one plug-in, reached from the store or from 已安装; no column lists it.
@@ -160,6 +162,7 @@ impl PageId {
             PageId::About => "关于",
             PageId::Screenshot => "截图与贴图",
             PageId::Guide => guide::text::TITLE,
+            PageId::Apps => apps::text::TITLE,
             PageId::PluginStore => ft_plugin_store::text::STORE,
             PageId::PluginPage => ft_plugin_store::text::STORE_TITLE,
             PageId::PluginsInstalled => ft_plugin_store::text::INSTALLED,
@@ -189,7 +192,8 @@ impl PageId {
             PageId::Account => '\u{E77B}',
             PageId::Clipboard => '\u{E77F}',
             PageId::Screenshot => '\u{E7A8}',
-            // Shop, Puzzle.
+            // Link, Shop, Puzzle.
+            PageId::Apps => '\u{E71B}',
             PageId::PluginStore | PageId::PluginPage => '\u{E719}',
             PageId::PluginsInstalled => '\u{EA86}',
         }
@@ -217,6 +221,7 @@ impl PageId {
             PageId::Account | PageId::PluginPage => vec![],
             PageId::Clipboard => vec![more::text::RECORD, "最大条数", "保留时间", more::text::TAKE],
             PageId::Screenshot => ["默认截图程序", plugins::SHOT_SWITCH].into_iter().chain(ft_shot_core::settings::Key::ALL.iter().map(|k| k.label())).collect(),
+            PageId::Apps => vec![apps::text::JOIN, apps::text::COMPOSIO, apps::text::PART],
             PageId::PluginStore => vec!["安装插件", ft_plugin_store::text::STORE_TITLE],
             PageId::Guide => vec![hotkeys::text::SUMMON, guide::text::DEFAULT, guide::text::PLUGINS, "引导"],
             PageId::PluginsInstalled => vec![ft_plugin_store::text::CHECK_UPDATES, ft_plugin_store::text::KEYWORDS],
@@ -277,7 +282,7 @@ mod tests {
     #[test]
     fn every_page_is_on_one_side_under_one_group() {
         let titles = |side: Side| side.sections().map(|s| (s.title(), s.pages().iter().map(|p| p.title()).collect())).collect::<Vec<(_, Vec<_>)>>();
-        assert_eq!(titles(Side::Manage), [("指令", vec!["指令", "指令快捷键", "动作与搜索引擎"]), ("插件", vec!["已安装", "商店"])]);
+        assert_eq!(titles(Side::Manage), [("指令", vec!["指令", "指令快捷键", "动作与搜索引擎"]), ("插件", vec!["应用", "已安装", "商店"])]);
         assert_eq!(
             titles(Side::Settings),
             [("系统", vec!["常规", "快速设置", "外观", "快捷键", "免打扰"]), ("功能", vec!["输入窗", "动作", "剪贴板历史", "截图与贴图"]), ("维护", vec!["数据", "关于"])]

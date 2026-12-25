@@ -1,7 +1,7 @@
 //! The index and the installed plug-ins put together: what the store page lists for a search, what each row's
 //! mark says, and which installed plug-in the index has a newer version of.
 
-use ft_plugin_core::manifest::Plugin;
+use ft_plugin_core::manifest::{App, Plugin};
 use ft_plugin_core::version::Version;
 
 use crate::index::Entry;
@@ -79,6 +79,12 @@ pub fn listings<'a>(index: &'a [Entry], installed: &[Plugin], broken: &[&str], q
 /// shown, and confirmed, before it is installed.
 pub fn moves_to_background(runs_in_background: bool, entry: &Entry) -> bool {
     entry.background && !runs_in_background
+}
+
+/// Whether updating to `entry` lets the plug-in do more with a service of the person's than the version they agreed to, which
+/// was an app of `had`: shown, and confirmed, before it is installed.
+pub fn asks_for_more(had: Option<&App>, entry: &Entry) -> bool {
+    entry.app.as_ref().is_some_and(|app| app.asks_more_than(had))
 }
 
 /// The index entry that is a newer, runnable version of the installed plug-in `p`.

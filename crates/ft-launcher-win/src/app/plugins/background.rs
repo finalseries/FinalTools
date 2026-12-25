@@ -82,11 +82,11 @@ impl Background {
         self.list.retain(|r| r.run != run);
     }
 
-    /// The look changed: told to all but the open panel's process, which its panel tells.
-    pub(super) fn dark(&self, dark: bool, open: u64) {
+    /// Tells all but the open panel's process, which its panel tells.
+    pub(super) fn tell(&self, call: impl Fn() -> Call, open: u64) {
         for r in self.list.iter().filter(|r| r.run != open) {
             if let State::Runs { calls, .. } = &r.state {
-                let _ = calls.send(Call::Theme(dark));
+                let _ = calls.send(call());
             }
         }
     }
@@ -296,7 +296,7 @@ impl Plugins {
             }
             None => {}
         }
-        Outcome { closed: open, rows_changed: false }
+        Outcome { closed: open, rows_changed: false, connect: false }
     }
 
     /// The plug-ins that run, each with the memory that is its own.

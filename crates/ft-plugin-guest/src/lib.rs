@@ -23,7 +23,7 @@ pub use process::{outlive, run};
 /// its panel.
 pub trait Plugin: Default {
     /// `payload` is the frame's payload: the record with an `Open` that has one, a file's bytes after a `Read`, an HTTP
-    /// body after an `Http`, empty otherwise.
+    /// body after an `Http`, what a tool gave after a `Tool`, empty otherwise.
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host);
 
     /// The person changed the theme. For a plug-in with a window of its own; a panel's colours are the host's.
@@ -107,6 +107,18 @@ impl Remote {
     /// `Failed` when `Open` carried no `record`.
     pub fn save(&self, request: RequestId, record: &[u8]) {
         self.send(&FromPlugin::Save { request }, record);
+    }
+
+    /// Calls `tool` of the service in the manifest's `app` with `arguments`, a JSON object. Only when `Open` carried `app`: a
+    /// host from before it ends a plug-in that asks.
+    pub fn tool(&self, request: RequestId, tool: &str, arguments: &[u8]) {
+        self.send(&FromPlugin::Tool { request, tool: tool.to_string() }, arguments);
+    }
+
+    /// Shows the person where the service in the manifest's `app` is connected. Only when `Open` carried `app`, and while
+    /// handling an event, once for each: the host passes over any other.
+    pub fn connect(&self) {
+        self.send(&FromPlugin::Connect, &[]);
     }
 
     pub fn close(&self) {
