@@ -203,8 +203,74 @@ pub enum FromPlugin {
         #[serde(default)]
         level: Level,
     },
+    /// What the plug-in shows at the end of the input row while the box is empty, replacing what it showed before; none
+    /// takes it away. With a panel open or not. The payload is the icons (PNG) one after the other, each as long as its
+    /// gauge says. Only to a host whose `Hello` said that it takes them, from a plug-in whose manifest says `gauges`.
+    Gauges { gauges: Vec<Gauge> },
     /// The plug-in is done; the host closes the panel and ends it.
     Close,
+}
+
+/// An icon with up to two rings around it, each filled as far as something is left.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gauge {
+    /// How many bytes of the payload are its icon.
+    pub icon: u32,
+    /// The outer one first. Without any the icon is drawn faint: nothing is known.
+    pub rings: Vec<Ring>,
+    /// What it says in words while the pointer is on it.
+    pub text: String,
+    /// One or two characters in its corner that tell it from another with the same icon, or none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub badge: String,
+    /// Something of it is over soon. Drawn around the rings, over none of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glow: Option<Glow>,
+}
+
+/// That something is over soon, and how it asks to be seen for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Glow {
+    /// 1 to [`MAX_GLOW`], louder each step.
+    pub step: u8,
+    /// Hours left, begun ones too, of the `of` there were when it first asked to be seen.
+    pub left: u16,
+    pub of: u16,
+    #[serde(default)]
+    pub look: GlowLook,
+}
+
+impl Glow {
+    pub fn fits(&self) -> bool {
+        (1..=MAX_GLOW).contains(&self.step) && self.of > 0 && self.left <= self.of
+    }
+}
+
+/// What a [`Glow`] looks like. One of a later host is drawn as stripes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlowLook {
+    /// It crumbles away, as far as time is gone.
+    Crumble,
+    /// Dust goes round it and falls in at last.
+    Dust,
+    /// A mark for each day left, and for each hour on the last.
+    Count,
+    /// A fuse burns, as far as time is gone.
+    Fuse,
+    /// Warning stripes, and a sign at the corner.
+    #[default]
+    #[serde(other)]
+    Stripes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ring {
+    /// How much of the ring is filled, in percent.
+    pub value: u8,
+    /// The colour: `info` is all well.
+    #[serde(default)]
+    pub level: Level,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +284,18 @@ pub enum Level {
 
 /// Characters in a notice.
 pub const MAX_NOTICE: usize = 256;
+/// Gauges the input row has room for.
+pub const MAX_GAUGES: usize = 5;
+/// Rings around one icon.
+pub const MAX_RINGS: usize = 2;
+/// Characters of a gauge's badge.
+pub const MAX_BADGE: usize = 2;
+/// The loudest step of a [`Glow`].
+pub const MAX_GLOW: u8 = 3;
+/// Bytes of a gauge's icon.
+pub const MAX_GAUGE_ICON: usize = 64 << 10;
+/// Characters of what a gauge says.
+pub const MAX_GAUGE_TEXT: usize = 64;
 /// Characters in a URL.
 pub const MAX_URL: usize = 2_048;
 /// Headers on one request.
@@ -251,6 +329,9 @@ pub enum Fault {
     Wait,
     /// Over [`MAX_NOTICE`] or with a control character.
     Notice,
+    /// Over [`MAX_GAUGES`], [`MAX_RINGS`], [`MAX_GAUGE_ICON`], [`MAX_GAUGE_TEXT`], [`MAX_BADGE`] or [`MAX_GLOW`], a ring over 100, a control character,
+    /// or a payload that is not as long as the icons together.
+    Gauges,
     /// A payload where none belongs, or none where one belongs (a `Write`, a `Picture`).
     Payload,
 }
@@ -293,7 +374,7 @@ impl FromPlugin {
     /// The shape check the host runs before it acts on a message: the tree's limits, the names, the addresses, and
     /// whether the frame carried a payload where one belongs.
     pub fn check(&self, payload_len: usize) -> Result<(), Fault> {
-        let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. } | FromPlugin::Save { .. });
+        let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. } | FromPlugin::Save { .. } | FromPlugin::Gauges { .. });
         if !payload_expected && payload_len > 0 {
             return Err(Fault::Payload);
         }
@@ -326,6 +407,19 @@ impl FromPlugin {
                 let ok = text.chars().count() <= MAX_NOTICE && !text.chars().any(char::is_control);
                 ok.then_some(()).ok_or(Fault::Notice)
             }
+            FromPlugin::Gauges { gauges } => {
+                let ok = |g: &Gauge| {
+                    (1..=MAX_GAUGE_ICON).contains(&(g.icon as usize))
+                        && g.rings.len() <= MAX_RINGS
+                        && g.rings.iter().all(|r| r.value <= 100)
+                        && g.text.chars().count() <= MAX_GAUGE_TEXT
+                        && g.badge.chars().count() <= MAX_BADGE
+                        && g.glow.is_none_or(|g| g.fits())
+                        && !g.text.chars().chain(g.badge.chars()).any(char::is_control)
+                };
+                let icons = || gauges.iter().map(|g| g.icon as usize).sum::<usize>();
+                (gauges.len() <= MAX_GAUGES && gauges.iter().all(ok) && icons() == payload_len).then_some(()).ok_or(Fault::Gauges)
+            }
         }
     }
 }
@@ -337,6 +431,48 @@ mod tests {
 
     fn tree() -> Tree {
         Tree { root: Node { id: "root".into(), kind: Kind::Divider } }
+    }
+
+    #[test]
+    fn gauges_are_few_and_their_icons_are_the_payload() {
+        let ring = |value| Ring { value, level: Level::Info };
+        let glow = Glow { step: MAX_GLOW, left: 24, of: 24, look: GlowLook::Fuse };
+        let gauge = Gauge { icon: 3, rings: vec![ring(100), ring(0)], text: "每周剩 25%".into(), badge: "Y".into(), glow: Some(glow) };
+        let check = |gauges: Vec<Gauge>, payload| FromPlugin::Gauges { gauges }.check(payload);
+        assert_eq!(check(vec![], 0), Ok(()));
+        assert_eq!(check(vec![gauge.clone(); MAX_GAUGES], 3 * MAX_GAUGES), Ok(()));
+        assert_eq!(check(vec![Gauge { rings: vec![], text: String::new(), ..gauge.clone() }], 3), Ok(()));
+        assert_eq!(check(vec![gauge.clone(); MAX_GAUGES + 1], 3 * (MAX_GAUGES + 1)), Err(Fault::Gauges));
+        let bad = [
+            Gauge { icon: 0, ..gauge.clone() },
+            Gauge { icon: MAX_GAUGE_ICON as u32 + 1, ..gauge.clone() },
+            Gauge { icon: u32::MAX, ..gauge.clone() },
+            Gauge { rings: vec![ring(1); MAX_RINGS + 1], ..gauge.clone() },
+            Gauge { rings: vec![ring(101)], ..gauge.clone() },
+            Gauge { text: "x".repeat(MAX_GAUGE_TEXT + 1), ..gauge.clone() },
+            Gauge { text: "a\nb".into(), ..gauge.clone() },
+            Gauge { badge: "abc".into(), ..gauge.clone() },
+            Gauge { badge: "\n".into(), ..gauge.clone() },
+            Gauge { glow: Some(Glow { step: MAX_GLOW + 1, ..glow }), ..gauge.clone() },
+            Gauge { glow: Some(Glow { step: 0, ..glow }), ..gauge.clone() },
+            Gauge { glow: Some(Glow { left: 25, ..glow }), ..gauge.clone() },
+            Gauge { glow: Some(Glow { left: 0, of: 0, ..glow }), ..gauge.clone() },
+        ];
+        for g in bad {
+            assert_eq!(check(vec![g.clone()], g.icon as usize), Err(Fault::Gauges), "{g:?}");
+        }
+        for payload in [0, 2, 4] {
+            assert_eq!(check(vec![gauge.clone()], payload), Err(Fault::Gauges), "{payload}");
+        }
+        let json = r#"{"type":"gauges","gauges":[{"icon":3,"rings":[{"value":7}],"text":"a"}]}"#;
+        let read: FromPlugin = serde_json::from_str(json).unwrap();
+        assert_eq!(read, FromPlugin::Gauges { gauges: vec![Gauge { icon: 3, rings: vec![ring(7)], text: "a".into(), badge: String::new(), glow: None }] });
+        let look = |json: &str| serde_json::from_str::<Glow>(json).unwrap().look;
+        assert_eq!(look(r#"{"step":1,"left":2,"of":3}"#), GlowLook::Stripes);
+        assert_eq!(look(r#"{"step":1,"left":2,"of":3,"look":"of a later host"}"#), GlowLook::Stripes);
+        for look in [GlowLook::Stripes, GlowLook::Crumble, GlowLook::Dust, GlowLook::Count, GlowLook::Fuse] {
+            assert_eq!(serde_json::from_str::<GlowLook>(&serde_json::to_string(&look).unwrap()).unwrap(), look);
+        }
     }
 
     #[test]

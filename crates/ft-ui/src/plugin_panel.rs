@@ -59,6 +59,7 @@ use crate::text_field::{Snapshot, TextField, TextFieldEvent};
 use crate::glass::{self, Glassy};
 use crate::theme::Theme;
 
+mod dials;
 mod menu;
 mod parts;
 mod spots;
@@ -216,6 +217,7 @@ fn node_height(node: &Node, list_rows: usize) -> f32 {
             let rows = tiles.len().div_ceil(usize::from(*columns).max(1)) as f32;
             (rows * (TILE_HEIGHT + GAP) - GAP).max(0.0)
         }
+        Kind::Dials { dials } => dials::height(dials),
         Kind::List { rows } => rows.len().clamp(1, list_rows) as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER,
         Kind::Progress { .. } => PROGRESS_HEIGHT,
         Kind::Slider { .. } => SLIDER_HEIGHT,
@@ -290,6 +292,7 @@ fn collect_focusable(node: &Node, out: &mut Vec<String>) {
         Kind::Choice { enabled: true, .. } | Kind::Toggle { enabled: true, .. } | Kind::Select { enabled: true, .. } => out.push(node.id.clone()),
         Kind::List { rows } if !rows.is_empty() => out.push(node.id.clone()),
         Kind::Gallery { tiles, .. } if !tiles.is_empty() => out.push(node.id.clone()),
+        Kind::Dials { dials } => out.extend(dials::buttons(&node.id, dials)),
         Kind::Picture { spots, .. } => out.extend(spots.iter().map(|s| tile_of(&node.id, &s.id))),
         _ => {}
     }
@@ -300,6 +303,15 @@ pub(crate) fn first_slider(node: &Node) -> Option<&str> {
     match &node.kind {
         Kind::Column { children } | Kind::Row { children } => children.iter().find_map(first_slider),
         Kind::Slider { enabled: true, .. } => Some(&node.id),
+        _ => None,
+    }
+}
+
+/// Between two pictures of the dials' buttons that move for as long as they are there, or none.
+pub(crate) fn glows(node: &Node, still: bool) -> Option<std::time::Duration> {
+    match &node.kind {
+        Kind::Column { children } | Kind::Row { children } => children.iter().filter_map(|c| glows(c, still)).min(),
+        Kind::Dials { dials } => dials.iter().flat_map(|d| &d.buttons).filter(|b| b.enabled).filter_map(|b| crate::glow::pace(b.glow, still)).min(),
         _ => None,
     }
 }
@@ -446,8 +458,8 @@ pub(crate) struct Panel {
     drag: Option<Drag>,
     /// The spot of a picture that the left button went down on and still holds.
     pressed: Option<String>,
-    /// Focus handles of the buttons, the sliders, the choices, the toggles, the selects, the lists, the galleries and the
-    /// spots.
+    /// Focus handles of the buttons, the sliders, the choices, the toggles, the selects, the lists, the galleries, the
+    /// spots and the dials' buttons.
     handles: HashMap<String, FocusHandle>,
     /// The input box's, which the menu gives the focus back to.
     box_focus: FocusHandle,
@@ -465,6 +477,8 @@ pub(crate) struct Panel {
     /// The pictures the last frame drew: one the scene no longer has is dropped from GPUI's atlas at once.
     images: Vec<Arc<RenderImage>>,
     started: Instant,
+    /// The rings of the dials, on their way to what the tree says.
+    turns: HashMap<String, dials::Turn>,
 }
 
 impl Panel {
@@ -485,6 +499,7 @@ impl Panel {
             tree: None,
             images: Vec::new(),
             started: Instant::now(),
+            turns: HashMap::new(),
         }
     }
 
@@ -564,6 +579,7 @@ impl Panel {
         self.lists.clear();
         self.menu = None;
         self.documents.clear();
+        self.turns.clear();
         self.scroll = ScrollHandle::new();
         self.drawn.borrow_mut().clear();
         self.tree = None;
@@ -1012,6 +1028,8 @@ impl Panel {
                     host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Submitted { id, value })));
                 } else if matches!(tree.find(&id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. })) {
                     host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Clicked { id })));
+                } else if let Some(event) = dials::pressed(&id).filter(|e| matches!(e, ui::Event::RowButton { list, row, button } if tree.dial_has(list, row, button))) {
+                    host.event(InputEvent::Panel(PanelEvent::Component(event)));
                 } else if let Some((of, spot)) = id.split_once('/').filter(|(of, spot)| tree.has_spot(of, spot) && self.drawn.borrow().contains_key(&id)) {
                     // One that is drawn: without its picture a spot is nowhere.
                     host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::SpotClicked { id: of.into(), spot: spot.into() })));
@@ -1072,7 +1090,7 @@ impl Panel {
     }
 
     /// The panel as an element: the tree inside a scrolling box, then the notice strip.
-    pub(crate) fn render(&mut self, scene: &PanelScene, host: &Rc<dyn InputHost>, t: &Theme, window: &mut Window, cx: &mut Context<InputWindow>) -> AnyElement {
+    pub(crate) fn render(&mut self, scene: &PanelScene, still: bool, host: &Rc<dyn InputHost>, t: &Theme, window: &mut Window, cx: &mut Context<InputWindow>) -> AnyElement {
         // A picture the host let go (its file removed, its tree gone) leaves GPUI's atlas too.
         let now: Vec<Arc<RenderImage>> = scene.pictures.iter().map(|(_, p)| p.0.clone()).collect();
         for image in std::mem::take(&mut self.images) {
@@ -1083,7 +1101,7 @@ impl Panel {
         self.images = now;
         self.drop_menu(window);
         let zone = only_zone(&scene.tree.root).map(str::to_string);
-        let look = Look { one_zone: zone.is_some(), ..Look::of(t) };
+        let look = Look { one_zone: zone.is_some(), still, ..Look::of(t) };
         let mut animate = false;
         let body = self.node(&scene.tree.root, scene, host, &look, window, cx, &mut animate);
         if animate {
@@ -1322,6 +1340,7 @@ impl Panel {
                 *animate |= tiles.iter().any(|t| t.state == TileState::Busy);
                 self.gallery(&node.id, tiles, *columns, chosen, scene, host, look, window, cx)
             }
+            Kind::Dials { dials } => self.dials(&node.id, dials, scene, host, look, window, cx, animate),
             Kind::List { rows } => self.list(&node.id, rows, scene, host, look, window, cx),
             Kind::Progress { value } => {
                 let track = div().w_full().h(px(PROGRESS_HEIGHT)).relative().rounded_full().overflow_hidden().bg(t.blank);
@@ -1838,6 +1857,7 @@ fn collect(node: &Node, fields: &mut FieldSpecs, lists: &mut HashMap<String, Vec
         }
         Kind::Button { enabled: true, .. } | Kind::Choice { enabled: true, .. } | Kind::Toggle { enabled: true, .. } | Kind::Select { enabled: true, .. } => buttons.push(node.id.clone()),
         Kind::Gallery { tiles, .. } if !tiles.is_empty() => buttons.push(node.id.clone()),
+        Kind::Dials { dials } => buttons.extend(dials::buttons(&node.id, dials)),
         Kind::Picture { spots, .. } => buttons.extend(spots.iter().map(|s| tile_of(&node.id, &s.id))),
         _ => {}
     }
@@ -1852,11 +1872,13 @@ struct Look {
     raised_hover: Hsla,
     /// The tree has one drop zone, which takes what is dropped anywhere on the panel.
     one_zone: bool,
+    /// Nothing moves that need not.
+    still: bool,
 }
 
 impl Look {
     fn of(t: &Theme) -> Look {
-        Look { t: *t, accent: t.selected_background.into(), hover: t.hover, raised_hover: t.raised_hover, one_zone: false }
+        Look { t: *t, accent: t.selected_background.into(), hover: t.hover, raised_hover: t.raised_hover, one_zone: false, still: false }
     }
 }
 

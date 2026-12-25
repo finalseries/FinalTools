@@ -54,6 +54,8 @@ use crate::theme::{Palette, Rgb};
 use crate::tool::{after_hide, check, Lost, Started};
 use crate::util::{guarded, log};
 
+pub(crate) use grow::wanted as animates;
+
 pub use appearance::{AppearanceDone, AppearanceEdit, AppearanceHooks, AppearanceNow};
 pub use commands::{CommandsDone, CommandsEdit, CommandsHooks, CommandsNow, UserItemsNow};
 pub use fields::{Change, Done};

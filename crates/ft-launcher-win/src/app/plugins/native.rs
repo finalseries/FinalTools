@@ -242,6 +242,10 @@ impl Running for Native {
         self.host.theme(dark);
         self.more()
     }
+    fn shown(&mut self) -> Result<Vec<Action>, Fault> {
+        self.host.shown();
+        self.more()
+    }
     /// It is told `Close` and then to end, which the host sees to. It is at work until it is gone.
     fn close(&mut self) -> Result<Vec<Action>, Fault> {
         self.quitting = true;

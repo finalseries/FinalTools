@@ -45,6 +45,7 @@ The plug-in says what is there and what it says; the panel decides the rest.
 | `document` | Its blocks under each other: headings of 20, 17 and 15 px semibold, text of 15 px, a dot or a number before an item, a line at the left of a quote, code in Consolas 13 px in a raised box, where a long line wraps; links underlined in the mark colour |
 | `actions` | A bar 44 units high under the panel, off the scrolling part, with a hairline over it: at the right the first action as a pill of the accent (a `danger` one is not filled, its words are in the warning colour), with `Ctrl+Enter` in it, and before it, when there is more than one action, 操作 `Ctrl+K`, which opens the menu of them all, each with its keys |
 | a kind this program does not know | One line in the hint style: 这一部分要用更新版本的 FinalTools 才能显示 |
+| `dials` | Three or more: cards of one width and height side by side, everything in the middle under the rings. One or two: cards that lie, the rings at the left, the words beside them and the buttons in one row. A ring turns to a new number in 0.7 seconds, or at once where the system does not animate. A button is a pill over the card's width; a `strong` one is filled in the accent. A `glow` is drawn around it and under its words (section 5) |
 | `gallery` | Tiles of one size in the plug-in's columns, sharing the width: the picture whole in a place 104 units high, a line in the hint style under it. A `busy` tile has the sweep of a progress bar along its bottom, a `failed` one a mark, over its picture if it has one, and its line in the warning colour. The chosen tile has a frame in the accent, paler while the gallery has not the focus; with none chosen the focus is a frame around them all. It does not scroll by itself |
 | `picture` | 160 units high (`large`: 300), scaled down to fit, the caption under it in the hint style; a placeholder box until the picture is there. Its `spots` lie on the picture as it is drawn, not on the room beside it, and there are none until it is there: the pointer over one is a hand and a tint, and the focus is a frame in the accent while the keyboard is what is used. A press counts when it is let go on the spot it began on |
 | `icon` | Scaled down to fit a box of 40 by 24 units, the same for all, so that rows of them line up; the box is empty until the picture is there |
@@ -229,6 +230,21 @@ after keystrokes.
   program is in front brings the window forward with the panel and the box as they are: the session's showing
   carries its text (the query the panel opened with), which would put back the line the plug-in no longer has, so
   while a panel is open a showing leaves the box, the plug-in's input, alone.
+- **Gauges** (the owner's wish of 2026-12-25: seen without a click). What background plug-ins send as `gauges` (`design.md`,
+  section 3) stands at the end of the input row, right of a pinned icon's name, in the order of the list of plug-ins and
+  at most five in all. They show while the box is empty with no chip, no panel and no step, and give way first where
+  the window is too narrow. While the pointer is on one, its text stands in a card under it, over
+  what the line there shows (the owner's wish of 2026-12-25), or left of them in the row where the window is the row alone and a card would be cut off. A click opens the plug-in's panel. In high contrast every
+  ring has the text's colour and the way left empty is a hairline. They go with the plug-in's process. Nothing is asked of
+  a plug-in for them while the window comes up: the last ones sent are drawn, and `shown` follows the first frame.
+  A `badge` stands at the upper left, outside the rings.
+- **A glow** says that something is over soon, on a gauge and on a dial's button, in the look the plug-in asks for. It covers
+  nothing of a gauge's rings: all of it stands outside them. Yellow at step 1, orange at 2, red at 3. `stripes`: a band of warning
+  stripes and a sign, at a gauge's lower right and a button's upper right. `crumble`: it falls to crumbs, as far as time is gone.
+  `dust`: grains go round it, and fall in at step 3. `count`: a mark for each day left, or each hour at step 3, and at a gauge the
+  number, `2D` or `19H`. `fuse`: a fuse burns around it, as far as time is gone. It is drawn again fifteen times a second at step 1, else thirty,
+  and not at the screen's pace; not at all while hidden. With the system's animation off each look stands still. In high contrast every look is the
+  sign alone, in the system's colours.
 - **The notice** a plug-in sends is shown in the strip under the tree, not in the hotkey notice window.
 - While a panel is open the item and window menus and the paste of files are not offered; the paste of text is
   the focused field's.

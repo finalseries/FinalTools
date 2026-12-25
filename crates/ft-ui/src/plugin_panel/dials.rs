@@ -1,0 +1,343 @@
+//! Cards about things of which a part is left ([`ui::Dial`]): rings around a sign, a number, what it is of, and what can be
+//! done about it. Three or more stand side by side; one or two lie, the rings beside the words.
+
+use std::time::Instant;
+
+use ft_plugin_core::protocol::Level;
+use ft_plugin_core::ui::{self, Dial, DialButton};
+use gpui::{div, img, prelude::*, px, AnyElement, BoxShadow, Context, Div, ElementId, FontWeight, Hsla, ImageSource, SharedString, Window};
+
+use super::{one_line, recorder, tile_of, Look, Panel, PanelEvent, PanelScene, BODY_FONT, GAP, SMALL_FONT, SMALL_LINE, TITLE_FONT, TITLE_LINE};
+use crate::glass::{self, Glassy};
+use crate::glow;
+use crate::input_window::{InputEvent, InputHost, InputWindow};
+use crate::{gauge, theme::Theme};
+
+/// The most that lie.
+const LYING: usize = 2;
+/// Around what is on a card: beside it, above and below. One that lies has the same on every side.
+const SIDES: f32 = 10.0;
+const ABOVE: f32 = 16.0;
+const BELOW: f32 = 14.0;
+const AROUND: f32 = 18.0;
+const NAME_LINE: f32 = 18.0;
+const TINY_FONT: f32 = 11.0;
+const TINY_LINE: f32 = 15.0;
+const NUMBER_FONT: f32 = 30.0;
+const NUMBER_LINE: f32 = 36.0;
+const UNIT_FONT: f32 = 17.0;
+const BUTTON: f32 = 26.0;
+/// Between the parts of a card, and on both sides of the line over its foot.
+const APART: f32 = 10.0;
+/// A ring that goes out from a button ends before what stands under it.
+const FOOT_APART: f32 = 7.0;
+/// How long a ring turns to a new number.
+const TURN: f32 = 0.7;
+/// Rings remembered, whatever ids a plug-in thinks of.
+const MOST: usize = 64;
+const PALE: f32 = 0.55;
+
+/// A ring on its way from one number to another.
+pub(super) struct Turn {
+    from: f32,
+    to: f32,
+    since: Instant,
+}
+
+impl Turn {
+    /// Where it is so many seconds after it began: fast at first.
+    fn at(&self, seconds: f32) -> f32 {
+        let left = 1.0 - (seconds / TURN).min(1.0);
+        self.from + (self.to - self.from) * (1.0 - left.powi(3))
+    }
+}
+
+/// How wide and high the rings are.
+fn side(count: usize) -> f32 {
+    match count {
+        1 => 128.0,
+        2 => 104.0,
+        3 | 4 => 92.0,
+        _ => 80.0,
+    }
+}
+
+fn lines(text: &str) -> f32 {
+    if text.is_empty() {
+        0.0
+    } else {
+        text.split('\n').count() as f32
+    }
+}
+
+fn title_line(dial: &Dial, lies: bool) -> f32 {
+    if lies && dial.value.is_empty() {
+        TITLE_LINE
+    } else {
+        NAME_LINE
+    }
+}
+
+fn words_height(dial: &Dial, lies: bool) -> f32 {
+    let number = if dial.value.is_empty() { 0.0 } else { NUMBER_LINE };
+    let below = if dial.lines.is_empty() { 0.0 } else { 2.0 * APART + 1.0 + dial.lines.len() as f32 * SMALL_LINE };
+    let rows = if lies { dial.buttons.len().min(1) } else { dial.buttons.len() } as f32;
+    let foot = if dial.foot.is_empty() { 0.0 } else { FOOT_APART + TINY_LINE };
+    let gap = if lies && dial.value.is_empty() { APART } else { 0.0 };
+    title_line(dial, lies) + lines(&dial.subtitle) * TINY_LINE + gap + number + lines(&dial.label) * NAME_LINE + lines(&dial.note) * SMALL_LINE + below + rows * (APART + BUTTON) + foot
+}
+
+/// The height of the cards: the highest one's, for all.
+pub(super) fn height(dials: &[Dial]) -> f32 {
+    let lies = dials.len() <= LYING;
+    let of = |d: &Dial| {
+        let words = words_height(d, lies);
+        if lies {
+            words.max(side(dials.len())) + 2.0 * AROUND
+        } else {
+            ABOVE + side(dials.len()) + APART + words + BELOW
+        }
+    };
+    dials.iter().map(of).fold(0.0, f32::max)
+}
+
+/// What a button is recorded and focused under.
+pub(super) fn button_of(id: &str, dial: &str, button: &str) -> String {
+    tile_of(&tile_of(id, dial), button)
+}
+
+/// The keys of the buttons that can be pressed, in order.
+pub(super) fn buttons<'a>(id: &'a str, dials: &'a [Dial]) -> impl Iterator<Item = String> + 'a {
+    dials.iter().flat_map(move |d| d.buttons.iter().filter(|b| b.enabled).map(move |b| button_of(id, &d.id, &b.id)))
+}
+
+/// The button with this key as an event says it.
+pub(super) fn pressed(key: &str) -> Option<ui::Event> {
+    let (list, rest) = key.split_once('/')?;
+    let (row, button) = rest.split_once('/')?;
+    Some(ui::Event::RowButton { list: list.into(), row: row.into(), button: button.into() })
+}
+
+/// Lines of text in one style, each cut off where the card ends.
+fn text(of: &str, font: f32, line: f32, colour: Hsla) -> Vec<Div> {
+    let one = |text: &str| div().w_full().text_size(px(font)).line_height(px(line)).h(px(line)).text_color(colour).whitespace_nowrap().overflow_hidden().text_ellipsis().child(SharedString::from(text.to_string()));
+    if of.is_empty() {
+        Vec::new()
+    } else {
+        of.split('\n').map(one).collect()
+    }
+}
+
+fn number_colour(level: Level, t: &Theme) -> Hsla {
+    match level {
+        Level::Error => gauge::colour(level, t),
+        Level::Info | Level::Warning => t.text.into(),
+    }
+}
+
+impl Panel {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dials(&mut self, id: &str, dials: &[Dial], scene: &PanelScene, host: &std::rc::Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>, animate: &mut bool) -> AnyElement {
+        let lies = dials.len() <= LYING;
+        let high = height(dials);
+        let cards: Vec<AnyElement> = dials.iter().map(|d| self.dial(id, d, dials.len(), lies, scene, host, look, window, cx, animate).h(px(high)).into_any_element()).collect();
+        div().w_full().grid().grid_cols(dials.len().max(1) as u16).gap(px(GAP)).children(cards).into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dial(&mut self, id: &str, dial: &Dial, count: usize, lies: bool, scene: &PanelScene, host: &std::rc::Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>, animate: &mut bool) -> Div {
+        let t = &look.t;
+        let secondary = Hsla::from(t.secondary);
+        let side = side(count);
+        let line = side * 0.07;
+        let parts: Vec<(f32, Hsla)> = dial.rings.iter().enumerate().map(|(k, r)| (self.turned(&dial.id, k, r.value, look.still, animate), gauge::colour(r.level, t))).collect();
+        let sign = side * if parts.len() > 1 { 0.3 } else { 0.36 };
+        let found = dial.icon.and_then(|k| scene.pictures.iter().find(|(x, _)| *x == k)).map(|(_, p)| p.drawn_at((sign * window.scale_factor()).round() as u32));
+        let nothing = parts.is_empty();
+        let drawn = if nothing { vec![(0.0, secondary)] } else { parts };
+        let rings = div()
+            .relative()
+            .flex_none()
+            .size(px(side))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(gauge::rings(drawn, side, line, line * 1.5, t).when(dial.pale, |d| d.opacity(PALE)))
+            .children(found.map(|p| img(ImageSource::Render(p.0)).size(px(sign)).when(nothing, |i| i.opacity(gauge::FAINT))));
+
+        let title = if title_line(dial, lies) > NAME_LINE { (TITLE_FONT, TITLE_LINE) } else { (BODY_FONT, NAME_LINE) };
+        let number = (!dial.value.is_empty()).then(|| {
+            div()
+                .w_full()
+                .h(px(NUMBER_LINE))
+                .flex()
+                .items_baseline()
+                .when(!lies, |d| d.justify_center())
+                .line_height(px(NUMBER_LINE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_color(number_colour(dial.level, t))
+                .when(dial.pale, |d| d.opacity(PALE))
+                .child(div().text_size(px(NUMBER_FONT)).child(one_line(&dial.value)))
+                .child(div().ml(px(1.0)).text_size(px(UNIT_FONT)).when(dial.level != Level::Error, |d| d.text_color(secondary)).child(one_line(&dial.unit)))
+        });
+        let more = (!dial.lines.is_empty()).then(|| {
+            let each = dial.lines.iter().map(|l| {
+                let right = div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(number_colour(l.level, t)).child(one_line(&l.right));
+                div().w_full().h(px(SMALL_LINE)).line_height(px(SMALL_LINE)).text_size(px(SMALL_FONT)).flex().justify_between().whitespace_nowrap().text_color(secondary).child(div().min_w_0().overflow_hidden().text_ellipsis().child(one_line(&l.left))).child(right)
+            });
+            div().w_full().mt(px(APART)).pt(px(APART)).border_t_1().border_color(t.line).children(each)
+        });
+        let buttons: Vec<AnyElement> = dial.buttons.iter().map(|b| self.dial_button(id, &dial.id, b, lies, host, look, window, cx)).collect();
+        let most = dial.buttons.iter().filter_map(|b| b.glow).map(|g| g.step).max().unwrap_or(0);
+        // A colour of its own for what it says of the glow, and heavier with it.
+        let (says, weight) = match most {
+            0 => (secondary, FontWeight::NORMAL),
+            _ if t.high_contrast => (t.text.into(), FontWeight::BOLD),
+            1 => (glow::colour(1, t), FontWeight::NORMAL),
+            2 => (glow::colour(2, t), FontWeight::SEMIBOLD),
+            _ => (glow::colour(3, t), FontWeight::BOLD),
+        };
+        let words = div()
+            .min_w_0()
+            .w_full()
+            .when(lies, |d| d.flex_1())
+            .when(!lies, |d| d.mt(px(APART)).text_center())
+            .flex()
+            .flex_col()
+            .children(text(&dial.title, title.0, title.1, t.text.into()).into_iter().map(|d| d.font_weight(FontWeight::SEMIBOLD)))
+            .children(text(&dial.subtitle, TINY_FONT, TINY_LINE, secondary))
+            .when(lies && dial.value.is_empty(), |d| d.child(div().h(px(APART))))
+            .children(number)
+            .children(text(&dial.label, BODY_FONT, NAME_LINE, t.text.into()).into_iter().map(|d| d.font_weight(FontWeight::MEDIUM)))
+            .children(text(&dial.note, SMALL_FONT, SMALL_LINE, secondary))
+            .children(more)
+            .when(!buttons.is_empty(), |d| d.child(div().w_full().flex().when(!lies, |d| d.flex_col()).when(lies, |d| d.mt(px(APART)).gap(px(GAP))).children(buttons)))
+            .children(text(&dial.foot, TINY_FONT, TINY_LINE, says).into_iter().take(1).map(|d| d.mt(px(FOOT_APART)).font_weight(weight)));
+
+        let card = div().relative().min_w_0().flex().items_center().rounded(px(glass::CARD_RADIUS)).raised(t).child(recorder(self.drawn.clone(), tile_of(id, &dial.id)));
+        if lies {
+            // One alone has room to spare: what it says stands in the middle.
+            let words = if count == 1 { div().flex_none().w(px(ALONE)).max_w_full().child(words) } else { words };
+            card.flex_row().when(count == 1, |d| d.justify_center()).gap(px(if count == 1 { 28.0 } else { AROUND })).p(px(AROUND)).child(rings).child(words)
+        } else {
+            card.flex_col().px(px(SIDES)).pt(px(ABOVE)).pb(px(BELOW)).child(rings).child(words)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dial_button(&self, id: &str, dial: &str, b: &DialButton, lies: bool, host: &std::rc::Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>) -> AnyElement {
+        let t = &look.t;
+        let key = button_of(id, dial, &b.id);
+        let handle = self.handles.get(&key).cloned();
+        let focused = handle.as_ref().is_some_and(|h| h.is_focused(window));
+        let glow = b.glow.filter(|_| b.enabled);
+        // It has a ground of its own then, but for high contrast.
+        let warned = glow.filter(|_| !t.high_contrast);
+        let ink = warned.and_then(glow::ink);
+        let on_fill = ink.unwrap_or(t.selected_text.into());
+        let solid = ink.is_some() || b.strong && warned.is_none();
+        let loud = glow.is_some_and(|g| g.step >= 3);
+        let words = div().min_w_0().overflow_hidden().text_ellipsis().child(one_line(&b.label));
+        let radius = BUTTON / 2.0;
+        let mut face = div()
+            .id(ElementId::Name(SharedString::from(format!("ft-plugin-dial-{key}"))))
+            .debug_selector({
+                let key = key.clone();
+                move || format!("ft-plugin-dial-{key}")
+            })
+            .relative()
+            .w_full()
+            .h(px(BUTTON))
+            .px(px(if lies && warned.is_some() { 30.0 } else if lies { 16.0 } else { 6.0 }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(radius))
+            .border_1()
+            .text_size(px(SMALL_FONT))
+            .font_weight(if solid || loud { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+            .whitespace_nowrap()
+            .text_color(match (b.enabled, solid) {
+                (_, true) => on_fill,
+                (true, false) => t.text.into(),
+                (false, false) => t.disabled.into(),
+            })
+            .when(b.enabled && !solid && warned.is_none(), |d| d.raised(t))
+            .when(warned.is_some(), |d| d.border_color(gpui::transparent_black()))
+            .when(!b.enabled && !solid, |d| d.border_color(t.line))
+            .when(b.strong && warned.is_none(), |d| d.accented(t))
+            .when(glow.is_some() && warned.is_none() && !b.strong, |d| d.border_color(glow::colour(0, t)))
+            .when(focused, |d| d.border_color(if solid { on_fill } else { look.accent }).when(solid, |d| d.shadow(vec![BoxShadow::new(px(0.0), px(0.0), look.accent).spread_radius(px(2.0))])))
+            .child(match warned {
+                Some(g) => glow::plate(words, g),
+                None => words,
+            });
+        if let Some(h) = &handle {
+            face = face.track_focus(h);
+        }
+        if b.enabled {
+            let (host, event, focus) = (host.clone(), pressed(&key), key.clone());
+            let (hover, warned) = (look.raised_hover, warned.is_some());
+            let on_hover = if solid { on_fill.opacity(0.6) } else { Hsla::from(t.text).opacity(0.5) };
+            face = face.cursor_pointer().hover(move |s| if solid || warned { s.border_color(on_hover) } else { glass::lit(s, t, hover) }).on_click(cx.listener(move |this, _, window, cx| {
+                this.panel.focus(&focus, window, cx);
+                if let Some(event) = event.clone() {
+                    host.event(InputEvent::Panel(PanelEvent::Component(event)));
+                }
+                cx.notify();
+            }));
+        }
+        div().relative().when(!lies, |d| d.w_full().mt(px(APART))).when(lies, |d| d.flex_none()).children(warned.map(|g| glow::ground(g, t, look.still))).child(face).children(glow.map(|g| glow::over(g, t, look.still))).child(recorder(self.drawn.clone(), key)).into_any_element()
+    }
+
+    /// How far ring `k` of a dial is filled now, on its way to `value`.
+    fn turned(&mut self, dial: &str, k: usize, value: u8, still: bool, animate: &mut bool) -> f32 {
+        let (key, to, now) = (tile_of(dial, &k.to_string()), f32::from(value) / 100.0, Instant::now());
+        if self.turns.len() >= MOST && !self.turns.contains_key(&key) {
+            self.turns.clear();
+        }
+        let turn = self.turns.entry(key).or_insert(Turn { from: 0.0, to: 0.0, since: now });
+        if turn.to != to {
+            *turn = Turn { from: turn.at(turn.since.elapsed().as_secs_f32()), to, since: now };
+        }
+        if still {
+            return to;
+        }
+        let gone = turn.since.elapsed().as_secs_f32();
+        *animate |= gone < TURN;
+        turn.at(gone)
+    }
+}
+
+/// The width of what a card alone says.
+const ALONE: f32 = 340.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ring_turns_from_where_it_is() {
+        let turn = Turn { from: 0.2, to: 1.0, since: Instant::now() };
+        assert_eq!((turn.at(0.0), turn.at(TURN), turn.at(9.0)), (0.2, 1.0, 1.0));
+        assert!(turn.at(TURN / 2.0) > 0.6, "fast at first");
+    }
+
+    #[test]
+    fn a_button_s_key_leads_back_to_it() {
+        let key = button_of("d", "a.b", "use");
+        assert_eq!(pressed(&key), Some(ui::Event::RowButton { list: "d".into(), row: "a.b".into(), button: "use".into() }));
+        assert_eq!(pressed("d/a"), None);
+    }
+
+    #[test]
+    fn the_highest_card_is_every_card_s_height() {
+        let short = Dial { title: "x".into(), ..Dial::default() };
+        let long = Dial { note: "a\nb".into(), foot: "c".into(), ..short.clone() };
+        let three = |last: &Dial| height(&[short.clone(), short.clone(), last.clone()]);
+        assert_eq!(three(&long) - three(&short), 2.0 * SMALL_LINE + FOOT_APART + TINY_LINE);
+        assert_eq!(height(&[short]), side(1) + 2.0 * AROUND, "the rings are the higher part");
+    }
+}

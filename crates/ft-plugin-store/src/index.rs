@@ -256,6 +256,7 @@ fn as_manifest(e: &EntryFile) -> Manifest {
         panel: e.panel,
         background: e.background,
         large: false,
+        gauges: false,
         icon: None,
     }
 }

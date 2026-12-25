@@ -58,6 +58,8 @@ pub const TRUST: &str = "插件以你的身份运行，可以访问你的文件�
 pub const BACKGROUND: &str = "此插件会在后台持续运行。";
 /// The switch of an installed plug-in that is made to.
 pub const STAYS: &str = "在后台运行";
+/// The switch of one that shows something at the end of the input row.
+pub const IN_INPUT_ROW: &str = "在输入栏显示";
 /// One that is to run all the time and does not: it crashed too often, or the person ended it.
 pub const NOT_RUNNING: &str = "目前没有运行。从输入窗打开它，或重新启动 FinalTools，就会再次运行。";
 pub const END: &str = "结束";

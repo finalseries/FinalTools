@@ -5722,7 +5722,11 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     }
     let extent = Extent { top: v.top, shown: n, total: v.lines.len() };
     let hint = a.ask_offered().map(|p| ("Ctrl+Enter", p.name.clone()));
-    Scene { lines, extent, chip, shown, hint, pins_stamp: a.session.pins_stamp(), ..Scene::default() }
+    // Typing or something attached needs the room.
+    let gauges = if a.session.text().is_empty() && chip.is_none() { a.plugins.gauges() } else { Vec::new() };
+    // The person's own switch, 动画效果 in Windows' settings.
+    let still = !crate::centre::animates();
+    Scene { lines, extent, chip, shown, hint, gauges, still, pins_stamp: a.session.pins_stamp(), ..Scene::default() }
 }
 
 pub fn status_text(s: Status) -> String {

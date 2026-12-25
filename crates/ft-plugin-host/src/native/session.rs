@@ -30,6 +30,7 @@ pub(crate) enum Outgoing {
     /// An answer of this module's own; so many may wait.
     Own(ToPlugin),
     Theme(bool),
+    Shown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,6 +313,12 @@ impl Session {
         self.queue.push_back(Outgoing::Theme(dark));
     }
 
+    pub(crate) fn shown(&mut self) {
+        if !self.queue.contains(&Outgoing::Shown) {
+            self.queue.push_back(Outgoing::Shown);
+        }
+    }
+
     pub(crate) fn input(&mut self, text: &str) {
         if self.open {
             self.text(Typed::Input, ToPlugin::Input { text: text.to_string() });
@@ -515,6 +522,16 @@ impl Session {
         if let Some(request) = asks(&message).filter(|r| self.is_asked(*r)) {
             return Err(Fault::Request(request));
         }
+        if let FromPlugin::Gauges { gauges } = message {
+            // `check` saw that the icons are the payload.
+            let mut rest = payload;
+            let taken = gauges.into_iter().filter_map(|g| {
+                let (icon, after) = rest.split_at_checked(g.icon as usize)?;
+                rest = after;
+                Some((g, icon.to_vec()))
+            });
+            return Ok(Some(Action::Gauges(taken.collect())));
+        }
         if !self.told {
             return match message {
                 FromPlugin::Notify { text, level } => Ok(Some(Action::Notify { text, level })),
@@ -522,7 +539,7 @@ impl Session {
                 FromPlugin::Write { request, .. } => self.answer(Pending::Write.failed(request)),
                 FromPlugin::Http { request, .. } => self.answer(Pending::Http.failed(request)),
                 FromPlugin::Save { request } => self.answer(Pending::Save.failed(request)),
-                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Close => Ok(None),
+                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Gauges { .. } | FromPlugin::Close => Ok(None),
             };
         }
         let action = match message {
@@ -576,6 +593,7 @@ impl Session {
                 }
             }
             FromPlugin::Notify { text, level } => Action::Notify { text, level },
+            FromPlugin::Gauges { .. } => return Ok(None),
             FromPlugin::Close => {
                 self.shut(false);
                 Action::Close
@@ -594,7 +612,7 @@ fn has_extension(name: &str, extension: &str) -> bool {
 fn asks(message: &FromPlugin) -> Option<RequestId> {
     match message {
         FromPlugin::Read { request, .. } | FromPlugin::Write { request, .. } | FromPlugin::Http { request, .. } | FromPlugin::Save { request } => Some(*request),
-        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Notify { .. } | FromPlugin::Close => None,
+        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Notify { .. } | FromPlugin::Gauges { .. } | FromPlugin::Close => None,
     }
 }
 
@@ -785,6 +803,24 @@ mod tests {
         assert_eq!(ask(&mut s, FromPlugin::Close), None);
         assert!(matches!(handed(&mut s), ToPlugin::Open { .. }));
         assert_eq!(ask(&mut s, FromPlugin::Close), Some(Action::Close));
+    }
+
+    /// Its gauges are the plug-in's, not the panel's: they pass with none open, each with its own icon.
+    #[test]
+    fn gauges_pass_with_a_panel_and_without() {
+        let mut s = Session::new(Limits::default());
+        let gauge = |icon: u32, text: &str| ft_plugin_core::protocol::Gauge { icon, text: text.into(), ..Default::default() };
+        let sent = || FromPlugin::Gauges { gauges: vec![gauge(1, "a"), gauge(2, "b")] };
+        let shown = Some(Action::Gauges(vec![(gauge(1, "a"), vec![7]), (gauge(2, "b"), vec![8, 9])]));
+        assert_eq!(s.receive(sent(), &[7, 8, 9]), Ok(shown.clone()));
+        s.open(None);
+        assert!(matches!(handed(&mut s), ToPlugin::Open { .. }));
+        assert_eq!(s.receive(sent(), &[7, 8, 9]), Ok(shown));
+        assert_eq!(s.receive(sent(), &[7, 8]), Err(Fault::Message(protocol::Fault::Gauges)));
+        s.done();
+        s.shown();
+        s.shown();
+        assert_eq!((s.hand_over(), s.hand_over()), (Some(Outgoing::Shown), None), "once is enough");
     }
 
     #[test]

@@ -21,10 +21,12 @@
 //! own and the theme; `!tick <n>` sends `n` notices and a tree from a thread, a few milliseconds apart; `!chatter` sends
 //! trees from a thread without end; `!print` prints; `!exit [code]` ends the process; `!child` starts a program that waits and
 //! shows its number, `!outlive` one that stays when the plug-in ends; `!later <file>` reveals from a thread, a moment
-//! after. The command in `on-open.txt` in its folder is carried out at each `Open`, also where nothing is typed.
+//! after; `!gauges <percent>` shows a ring of that much in the input row, and from then on each showing of the window
+//! takes one off it (`!gauges` takes it away). The command in `on-open.txt` in its folder is carried out at each `Open`,
+//! also where nothing is typed, and the one in `on-start.txt` when the process starts.
 
 use ft_plugin_guest::core::manifest::plugin_url;
-use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
+use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, Gauge, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, Ring, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin};
 
@@ -58,6 +60,8 @@ pub struct Echo {
     path: Option<String>,
     /// `!greedy`: a read of file 1 (`Some("")`) or a request for this address with every message.
     greedy: Option<String>,
+    /// `!gauges`: how much of its ring is left.
+    gauge: Option<u8>,
 }
 
 struct Entry {
@@ -71,6 +75,17 @@ struct Entry {
 }
 
 impl Plugin for Echo {
+    fn started(&mut self, host: &mut Host) {
+        if let Ok(command) = std::fs::read_to_string(host.data_dir().join("on-start.txt")) {
+            self.command(&command, host);
+        }
+    }
+
+    fn shown(&mut self, host: &mut Host) {
+        self.gauge = self.gauge.map(|g| g.saturating_sub(1));
+        self.show_gauge(host);
+    }
+
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
         if let Some(url) = self.greedy.clone().filter(|_| !matches!(message, ToPlugin::Close)) {
             let request = self.request();
@@ -170,6 +185,11 @@ fn file_and_count(arg: &str) -> (FileId, u32) {
 }
 
 impl Echo {
+    fn show_gauge(&self, host: &Host) {
+        let gauges: Vec<_> = self.gauge.iter().map(|&value| (DOT, Gauge { rings: vec![Ring { value, level: Level::Info }], text: format!("{value}%"), ..Gauge::default() })).collect();
+        host.gauges(&gauges);
+    }
+
     /// A test command; false when nothing more is to be sent.
     fn command(&mut self, command: &str, host: &mut Host) -> bool {
         let (verb, arg) = command.split_once(' ').unwrap_or((command, ""));
@@ -270,6 +290,10 @@ impl Echo {
             "picture" => {
                 host.send(&FromPlugin::Picture { picture: PictureId(1) }, &[1, 2, 3]);
                 self.picture = true;
+            }
+            "gauges" => {
+                self.gauge = arg.parse().ok();
+                self.show_gauge(host);
             }
             "pictures" => {
                 let (n, kib) = arg.split_once(' ').unwrap_or((arg, "1"));
@@ -395,6 +419,13 @@ impl Echo {
         Tree { root: Node { id: "root".into(), kind: Kind::Column { children } } }
     }
 }
+
+/// A picture of one pixel (PNG).
+const DOT: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+    0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0x0f, 0x04, 0x00, 0x09, 0xfb, 0x03, 0xfd, 0xfb, 0x5e, 0x6b, 0x2b,
+    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
 
 /// FNV-1a over the bytes, 64-bit.
 fn fnv1a(bytes: &[u8]) -> u64 {

@@ -19,10 +19,12 @@ use gpui::{
 };
 
 use crate::bar::{self, FIELD_FONT, GAP};
+use crate::gauge::{self, Gauge};
+use crate::glow;
 use crate::glass::{self, Backdrop};
 use crate::listing::{self, Extent, Pointer, Wheel};
 use crate::picture::Picture;
-use crate::plugin_panel::{first_slider, Panel, PanelEvent, PanelScene, Stroke, Took};
+use crate::plugin_panel::{first_slider, glows, Panel, PanelEvent, PanelScene, Stroke, Took};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, Theme, GLYPH_FONT, UI_FONT};
 
@@ -43,6 +45,8 @@ const PIN_BOX: f32 = 36.0;
 const PIN_TOP: f32 = 1.0;
 /// The tray the pinned icons lie on: what it leaves free under its last line.
 const PIN_TRAY_GAP: f32 = 2.0;
+/// From the row to the card that says what a gauge is.
+const GAUGE_CARD_OFF: f32 = 4.0;
 /// The dot under the selected one.
 const PIN_DOT: f32 = 4.0;
 /// How far the pointer goes with the button down before it moves a pinned icon, and how far off the icons it may be let
@@ -139,6 +143,11 @@ pub struct Scene {
     pub hint: Option<(&'static str, String)>,
     /// Another number whenever other icons are pinned or in another order, also on lines that are scrolled away.
     pub pins_stamp: u64,
+    /// What plug-ins show at the end of the input row, the host's word that the box is empty and its own; not in a window too
+    /// narrow for the logo.
+    pub gauges: Vec<Gauge>,
+    /// The system does not animate what is inside windows: what a plug-in's dials and gauges do then is not moved.
+    pub still: bool,
     pub shown: Shown,
     /// A plug-in's panel, drawn in the lines' place; the lines are not drawn then.
     pub panel: Option<PanelScene>,
@@ -196,6 +205,8 @@ pub enum InputEvent {
     Scrolled(i32),
     /// A click on the brand logo.
     LogoClicked,
+    /// A gauge of this plug-in was clicked.
+    GaugeClicked(String),
     /// A click on the chip's ×.
     ChipClosed,
     /// A frame that drew these was put on the screen.
@@ -232,6 +243,8 @@ struct Shared {
     pending_palette: Cell<Option<Palette>>,
     /// The pinned icon under the pointer, and the one the button went down on.
     over: Cell<Option<usize>>,
+    /// The gauge under the pointer.
+    gauge: Cell<Option<usize>>,
     drag: Cell<Option<Drag>>,
 }
 
@@ -360,6 +373,7 @@ impl Shared {
         self.pointer.comes_up();
         self.wheel.comes_up();
         self.over.set(None);
+        self.gauge.set(None);
         self.drag.set(None);
     }
 
@@ -386,6 +400,10 @@ pub struct InputWindow {
     pins_stamp: u64,
     /// The box each result line of the last frame was drawn in.
     frames: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    /// And each gauge.
+    gauge_frames: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    /// The next picture of what glows is on its way.
+    glowing: bool,
     /// The plug-in panel's state, kept by component id across trees; empty while no panel is open.
     pub(crate) panel: Panel,
     /// The tree drawn last, for the keys; `None` while no panel is open.
@@ -497,6 +515,21 @@ pub fn open(cx: &mut App, host: Rc<dyn InputHost>, ready: impl FnOnce(gpui::Resu
 }
 
 impl InputWindow {
+    /// Draws what glows once more in a moment. A hidden window is not drawn, so nothing goes on there.
+    fn glow_on(&mut self, after: std::time::Duration, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.glowing, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            let _ = this.update(cx, |this, cx| {
+                this.glowing = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn new(host: Rc<dyn InputHost>, shared: Rc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> InputWindow {
         let field = cx.new(|cx| TextField::new(PLACEHOLDER, px(FIELD_FONT), cx));
         window.focus(&field.focus_handle(cx), cx);
@@ -517,7 +550,7 @@ impl InputWindow {
             }
         });
         let panel = Panel::new(field.focus_handle(cx), cx);
-        InputWindow { host, shared, field, logo: None, chip: false, pins: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), panel, panel_tree: None, panel_kept: false, entered: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, pins: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), gauge_frames: Rc::default(), glowing: false, panel, panel_tree: None, panel_kept: false, entered: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -919,7 +952,7 @@ impl Render for InputWindow {
                 }
             }
         }
-        let panel = scene.panel.as_ref().map(|p| self.panel.render(p, &self.host, &t, window, cx));
+        let panel = scene.panel.as_ref().map(|p| self.panel.render(p, scene.still, &self.host, &t, window, cx));
         let width = f32::from(client.width);
         if std::mem::replace(&mut self.pins_stamp, scene.pins_stamp) != scene.pins_stamp {
             self.shared.give_up_drag();
@@ -976,10 +1009,46 @@ impl Render for InputWindow {
         // a narrower one than the launcher's, so that what tells two apart is whole.
         let row = width - 2.0 * MARGIN;
         let widest = (row / 2.0).max((row - HINT_LEAVES).min(HINT_ROOM)).max(row.min(HINT_LEAST));
-        let hint = match (&scene.hint, pin_named) {
-            (Some((key, does)), _) => with_logo.then(|| bar::hint(&t, key, does, None, bar::HINT_MAX)),
-            (None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref(), widest)),
+        let gauges: &[Gauge] = if with_logo && scene.panel.is_none() { &scene.gauges } else { &[] };
+        let gauge_says = self.shared.gauge.get().filter(|_| lights).and_then(|k| Some((k, gauges.get(k)?.text.clone()))).filter(|(_, says)| !says.is_empty());
+        // Under the row, or in it where the window is the row alone.
+        let below = f32::from(client.height) >= INPUT_HEIGHT + LINE_HEIGHT;
+        let gauge_card = gauge_says.as_ref().filter(|_| below).map(|(k, says)| gauge::card(says, (*k, gauges.len()), (width, MARGIN, INPUT_HEIGHT + GAUGE_CARD_OFF), &t, window));
+        let gauge_says = gauge_says.filter(|_| !below).map(|(_, says)| says);
+        // Beside the gauges a hint has what the box can spare.
+        let spare = if gauges.is_empty() { f32::MAX } else { width - 2.0 * MARGIN - (LOGO + GAP) - 2.0 * GAP - gauge::width(gauges.len()) - LOGO_MIN_FIELD };
+        let hint = match (&scene.hint, gauge_says, pin_named) {
+            (Some((key, does)), ..) => with_logo.then(|| bar::hint(&t, key, does, None, bar::HINT_MAX)),
+            (None, Some(says), _) => Some(bar::hint(&t, "", &says, None, spare.max(0.0))),
+            (None, None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref(), widest.min(spare).max(0.0))),
         };
+        let moving = gauges.iter().filter_map(|g| glow::pace(g.glow, scene.still)).chain(scene.panel.as_ref().and_then(|p| glows(&p.tree.root, scene.still))).min();
+        if let Some(after) = moving {
+            self.glow_on(after, cx);
+        }
+        self.gauge_frames.borrow_mut().resize(gauges.len(), Bounds::default());
+        let gauge_row = (!gauges.is_empty()).then(|| {
+            let drawn = gauges.iter().enumerate().map(|(k, g)| {
+                let (frames, host, plugin) = (self.gauge_frames.clone(), self.host.clone(), g.plugin.clone());
+                let frame = canvas(
+                    move |bounds, _, _| {
+                        if let Some(f) = frames.borrow_mut().get_mut(k) {
+                            *f = bounds;
+                        }
+                    },
+                    |_, _, _, _| (),
+                );
+                gauge::draw(g, &t, scale, scene.still)
+                    .id(("ft-gauge", k))
+                    .debug_selector(move || format!("ft-gauge-{k}"))
+                    .occlude()
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| host.event(InputEvent::GaugeClicked(plugin.clone())))
+                    .child(frame.absolute().top_0().left_0().size_full())
+            });
+            div().flex_none().ml(px(GAP)).flex().items_center().gap(px(gauge::GAP)).children(drawn)
+        });
+        let gauge_frames = self.gauge_frames.clone();
         let mouse = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
@@ -1021,6 +1090,8 @@ impl Render for InputWindow {
                     let mut again = moved.pointer.at(e.position);
                     let (_, over) = at(e.position);
                     again |= moved.over.replace(over) != over;
+                    let gauge = gauge_frames.borrow().iter().position(|b| b.contains(&e.position));
+                    again |= moved.gauge.replace(gauge) != gauge;
                     if let Some(d) = moved.drag.get() {
                         let far = d.far(e.position);
                         let now = match d.phase {
@@ -1094,7 +1165,8 @@ impl Render for InputWindow {
             .children(logo.map(|p| bar::logo(&p, move || logo_host.event(InputEvent::LogoClicked))))
             .children(scene.chip.as_ref().map(|label| bar::chip(&t, label, scene.chip_close.then_some(move || chip_host.event(InputEvent::ChipClosed)))))
             .child(bar::field(&t, &self.field, cx))
-            .children(hint);
+            .children(hint)
+            .children(gauge_row);
 
         div()
             .id("ft-input-window")
@@ -1129,6 +1201,7 @@ impl Render for InputWindow {
                 extent.shown as f32 * LINE_HEIGHT,
                 &t,
             ))
+            .children(gauge_card)
             // The window's edge is drawn over the picture and takes no room: the input row and the lines are where
             // 01's placement puts them, whole.
             .child(glass::rim(&t, glass::window_radius(self.shared.rounded.get())))
@@ -1667,6 +1740,62 @@ mod tests {
         assert!(room >= px(HINT_LEAST), "{room:?}");
     }
 
+    /// The gauges stand at the end of the row, over what the one under the pointer says; a click names its plug-in. A
+    /// panel has the row to itself, and a window too narrow for the logo shows none.
+    #[gpui::test]
+    fn gauges_stand_at_the_end_of_the_row_and_say_what_they_are(cx: &mut TestAppContext) {
+        use ft_plugin_core::protocol::{Glow, GlowLook, Level, Ring};
+        const LOOKS: [GlowLook; 5] = [GlowLook::Stripes, GlowLook::Crumble, GlowLook::Dust, GlowLook::Count, GlowLook::Fuse];
+        let host = PanelHost::open(Tree { root: Node { id: "t".into(), kind: Kind::Divider } });
+        let gauge = |k: usize| {
+            let rings = [100, 38, 0].map(|value| Ring { value, level: Level::Warning })[..k.min(2)].to_vec();
+            Gauge { plugin: format!("p{k}"), icon: None, rings, text: "每周剩 25%，周三重置".repeat(k), badge: "甲".repeat(k % 3), glow: (k > 0).then(|| Glow { step: k.min(3) as u8, left: 24, of: 72, look: LOOKS[k] }) }
+        };
+        *host.gauges.borrow_mut() = (0..5).map(gauge).collect();
+        let (_, _, window) = window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        cx.simulate_resize(size(px(640.0), px(400.0)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ft-gauge-0").is_none(), "a panel is open");
+
+        *host.tree.borrow_mut() = None;
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let at = ["ft-gauge-0", "ft-gauge-1", "ft-gauge-2", "ft-gauge-3", "ft-gauge-4"].map(|n| cx.debug_bounds(n).expect("a gauge"));
+        assert!(at.windows(2).all(|w| w[0].right() < w[1].left()) && at[4].right() == px(640.0 - MARGIN), "{at:?}");
+        assert!(at.iter().all(|b| b.size == size(px(32.0), px(32.0)) && b.center().y == px(INPUT_HEIGHT / 2.0)), "{at:?}");
+        assert!(cx.debug_bounds("ft-hint").is_none());
+
+        // The first says nothing; the longest is cut.
+        cx.simulate_mouse_move(point(px(100.0), px(200.0)), None, Modifiers::none());
+        cx.simulate_mouse_move(at[0].center(), None, Modifiers::none());
+        assert!(cx.debug_bounds("ft-hint").is_none());
+        for k in [1, 4] {
+            cx.simulate_mouse_move(at[k].center(), None, Modifiers::none());
+            let says = cx.debug_bounds("ft-gauge-says").expect("what it says");
+            assert!(says.top() > at[k].bottom() && says.bottom() < px(INPUT_HEIGHT + LINE_HEIGHT), "{says:?}");
+            assert!(says.left() >= px(MARGIN) && says.right() <= px(640.0 - MARGIN) && says.left() < at[k].center().x && says.right() > at[k].center().x, "{says:?}");
+            assert!(cx.debug_bounds("ft-hint").is_none());
+            assert_eq!(cx.debug_bounds("ft-gauge-4"), Some(at[4]), "they stay where they are");
+        }
+        cx.simulate_click(at[4].center(), Modifiers::none());
+        assert!(host.events.borrow().contains(&InputEvent::GaugeClicked("p4".into())));
+        cx.simulate_mouse_move(point(px(100.0), px(200.0)), None, Modifiers::none());
+        assert!(cx.debug_bounds("ft-gauge-says").is_none());
+
+        // A window that is the row alone has no room under it: it is said in the row, and leaves the box its room.
+        cx.simulate_resize(size(px(640.0), px(INPUT_HEIGHT)));
+        cx.run_until_parked();
+        cx.simulate_mouse_move(at[4].center(), None, Modifiers::none());
+        assert!(cx.debug_bounds("ft-gauge-says").is_none());
+        let says = cx.debug_bounds("ft-hint").expect("what it says");
+        assert!(says.right() < at[0].left() && says.left() >= px(MARGIN + LOGO_MIN_FIELD), "{says:?}");
+
+        cx.simulate_resize(size(px(200.0), px(400.0)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ft-gauge-0").is_none(), "too narrow");
+    }
+
     /// The empty box says what it searches while it is the launcher's own, and nothing while it is a plug-in's.
     #[gpui::test]
     fn the_box_says_what_it_searches_unless_it_is_a_plug_ins(cx: &mut TestAppContext) {
@@ -1831,6 +1960,7 @@ mod tests {
     struct PanelHost {
         tree: RefCell<Option<Rc<Tree>>>,
         pictures: RefCell<Vec<(pui::Picture, Picture)>>,
+        gauges: RefCell<Vec<Gauge>>,
         /// A confirm step shows over the panel.
         covered: Cell<bool>,
         events: RefCell<Vec<InputEvent>>,
@@ -1838,7 +1968,7 @@ mod tests {
 
     impl PanelHost {
         fn open(tree: Tree) -> Rc<PanelHost> {
-            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), pictures: RefCell::default(), covered: Cell::new(false), events: RefCell::new(Vec::new()) })
+            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), pictures: RefCell::default(), gauges: RefCell::default(), covered: Cell::new(false), events: RefCell::new(Vec::new()) })
         }
 
         /// The panel's events told since the last call.
@@ -1861,7 +1991,10 @@ mod tests {
                 chip: tree.as_ref().map(|_| "插件".to_string()),
                 chip_close: tree.is_some(),
                 hint: None,
-                pins_stamp: 0, shown: Shown::default(),
+                pins_stamp: 0,
+                gauges: self.gauges.borrow().clone(),
+                still: false,
+                shown: Shown::default(),
                 covered,
                 panel: tree.map(|tree| PanelScene { tree, pictures: self.pictures.borrow().clone(), notice: None, room: None }),
             }
@@ -2208,6 +2341,44 @@ mod tests {
             gpui::VisualTestContext::from_window(window, cx).simulate_click(at, Modifiers::none());
             assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Chosen { id: id.into(), option: "b".into() })]);
         }
+    }
+
+    /// The cards are of one height, side by side. A button on one is pressed with the pointer, and with Tab and Enter; one that
+    /// is not enabled is passed over.
+    #[gpui::test]
+    fn the_buttons_of_dials_are_pressed(cx: &mut TestAppContext) {
+        use ft_plugin_core::protocol::{Glow, GlowLook, Level, Ring};
+        let glow = |step, look| Some(Glow { step, left: 24, of: 72, look });
+        let button = |id: &str, enabled, glow| pui::DialButton { id: id.into(), label: "用".into(), enabled, strong: false, glow };
+        let dial = |id: &str, buttons| pui::Dial { id: id.into(), rings: vec![Ring { value: 40, level: Level::Warning }], title: "x".into(), value: "40".into(), buttons, ..pui::Dial::default() };
+        let tree = |n: usize| {
+            let dials = [dial("a", vec![button("use", true, glow(3, GlowLook::Stripes))]), dial("b", vec![button("use", false, glow(2, GlowLook::Dust))]), dial("c", vec![button("no", true, glow(1, GlowLook::Fuse)), button("use", true, None)])];
+            Tree { root: node("d", Kind::Dials { dials: dials[..n].to_vec() }) }
+        };
+        let press = |dial: &str, button: &str| PanelEvent::Component(pui::Event::RowButton { list: "d".into(), row: dial.into(), button: button.into() });
+        let host = PanelHost::open(tree(3));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let drawn = |id: &str, cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap();
+        let [a, b, c] = ["d/a", "d/b", "d/c"].map(|id| drawn(id, cx));
+        assert!(a.right() < b.left() && b.right() < c.left() && a.size == b.size && b.size == c.size, "{a:?} {b:?} {c:?}");
+        assert!(drawn("d/c/use", cx).bottom() < c.bottom(), "all of it is on its card");
+        for (key, wanted) in [("d/a/use", vec![press("a", "use")]), ("d/b/use", vec![]), ("d/c/no", vec![press("c", "no")])] {
+            let at = drawn(key, cx).center();
+            gpui::VisualTestContext::from_window(window, cx).simulate_click(at, Modifiers::none());
+            assert_eq!(host.told(), wanted, "{key}");
+        }
+        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("d/c/no"));
+        cx.simulate_keystrokes(window, "tab enter");
+        assert_eq!(host.told(), [press("c", "use")]);
+        cx.simulate_keystrokes(window, "tab tab enter");
+        assert_eq!(host.told(), [press("a", "use")], "round again, past the box");
+
+        // Two lie: their buttons are beside each other.
+        *host.tree.borrow_mut() = Some(Rc::new(tree(2)));
+        cx.update_window(window, |_, window, _| window.refresh()).unwrap();
+        cx.run_until_parked();
+        let (a, b) = (drawn("d/a", cx), drawn("d/b", cx));
+        assert!(a.size == b.size && a.size.width > a.size.height, "{a:?}");
     }
 
     /// A tile that failed is marked whether it has a picture or not.

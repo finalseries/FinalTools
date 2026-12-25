@@ -319,6 +319,8 @@ pub(super) fn show() {
             )
         });
     }
+    // After the first frame: what the plug-ins show there comes a moment later if it was old.
+    with(|a| a.plugins.shown());
 }
 
 /// Whether a GPUI window has the keyboard focus on this thread: then GPUI's loop must take the messages.
@@ -846,6 +848,12 @@ fn on_event(event: InputEvent, at: u32) {
         }
         InputEvent::Scrolled(lines) => scrolled(lines),
         InputEvent::LogoClicked => logo_clicked(),
+        // 08-plugins: what a plug-in shows in the row leads to its panel.
+        InputEvent::GaugeClicked(id) => {
+            if !open {
+                open_plugin(&id);
+            }
+        }
         // 08-plugins: the × beside the plug-in's name. A click told after the panel went closes nothing else.
         InputEvent::ChipClosed => {
             if panel_open {

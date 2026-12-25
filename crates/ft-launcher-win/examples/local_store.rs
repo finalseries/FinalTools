@@ -44,6 +44,7 @@ fn main() {
         panel: true,
         background: false,
         large: false,
+        gauges: false,
         icon: None,
     };
     let text = manifest::encode(&m);

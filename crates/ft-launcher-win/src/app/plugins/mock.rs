@@ -55,6 +55,7 @@ impl MockRuntime {
             panel: true,
             background: false,
             large: false,
+            gauges: false,
             icon: None,
         };
         MockRuntime { plugins: vec![plugin] }
