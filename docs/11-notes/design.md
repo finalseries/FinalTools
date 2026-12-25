@@ -247,6 +247,7 @@ key goes into the note, also when the notes are still being read.
 | A note in 最近删除 is moved to a folder | it is restored first |
 | A folder is made while a name is refused | the box stays, with the reason under it |
 | What was searched for, and a new note | the search ends, as the new note would not be found |
+| A note or a folder is dragged and let go on its own row | it was a press: GPUI takes one for a drag after 2 pixels |
 | Deletion | 撤销 stands at the foot of the window until it is taken away, the next deletion or the window's end |
 
 **Before the program ends** everything is written, and the window's thread waits for that up to 2 seconds. When something is
@@ -254,6 +255,7 @@ still not on the disk, the person is asked, with 取消 as the default (REQ-1136
 action of the input window is not done then; when Windows itself ends the session nobody is asked, as Windows would not wait.
 An update that nobody asked for does not start while the window is open or something is not saved (SAFE-1107), and neither does
 the one that is installed as the program ends. For the button 重新启动以更新 the person is asked.
+A system dialog that is open as the program ends takes the quit message for itself, so it is posted once more after the dialog.
 
 **The window counts as another program's** for the input window and the history once it is up. So a history item can be pasted
 into a note (REQ-287 of 02), and the input window goes away when the notes are clicked.
