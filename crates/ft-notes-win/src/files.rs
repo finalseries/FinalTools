@@ -15,6 +15,8 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
+use ft_clip_core::content::{Alpha, ImageBody};
+use ft_clip_core::dib;
 use ft_notes_core::file::{read_folders, read_note, ReadError};
 use ft_notes_core::library::Folder;
 use ft_notes_core::note::{Digest, Format, Head, Line, NoteId, Picture};
@@ -255,6 +257,25 @@ pub fn read_picture(dir: &Path, picture: &Picture) -> Option<Vec<u8>> {
 /// as `picture` says. It takes as long as decoding does, and can be called on any thread.
 pub fn picture_pixels(dir: &Path, picture: &Picture) -> Option<RgbaImage> {
     picture::pixels(&read_picture(dir, picture)?, picture)
+}
+
+/// REQ-1120: a picture's copy as a bitmap for the clipboard (`CF_DIB`). That has no transparency that other programs go by, so
+/// what is transparent is white. `None` and how long it takes are as for [`picture_pixels`].
+pub fn picture_dib(dir: &Path, picture: &Picture) -> Option<Vec<u8>> {
+    let image = picture_pixels(dir, picture)?;
+    let (width, height) = image.dimensions();
+    let mut pixels = image.into_raw();
+    for pixel in pixels.chunks_exact_mut(4) {
+        let alpha = u32::from(pixel[3]);
+        let on_white = |c: u8| ((u32::from(c) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+        // Red, green, blue; a bitmap has blue first.
+        let [red, green, blue] = [pixel[0], pixel[1], pixel[2]].map(on_white);
+        pixel.copy_from_slice(&[blue, green, red, 255]);
+    }
+    dib::write(
+        &ImageBody::new(width, height, pixels, Alpha::Padding)?,
+        dib::Form::Info,
+    )
 }
 
 /// REQ-1120, 另存为: writes the picture's file to `to`, which the user chose, also over a file that is there. That one stays as it

@@ -349,13 +349,13 @@ fn a_system_without_power_is_inert() {
     assert_eq!(run(&Action::Named(Named::ShutDown), &ft_actions_win::Shell), Outcome::Failed(Failure::Refused));
 }
 
-/// Clear usage history is the session's own, and window info, clipboard history and the colour picker are the
+/// Clear usage history is the session's own, and window info, clipboard history, the colour picker and the notes are the
 /// launcher's windows: none reaches the system.
 #[test]
 fn the_other_named_actions_never_reach_the_system() {
     use ft_actions_core::registry::Named;
     let fake = PowerFake::default();
-    for n in [Named::ClearUsageHistory, Named::WindowInfo, Named::ClipboardHistory, Named::ColorPicker] {
+    for n in [Named::ClearUsageHistory, Named::WindowInfo, Named::ClipboardHistory, Named::ColorPicker, Named::Notes, Named::NewNote] {
         assert_eq!(run(&Action::Named(n), &fake), Outcome::Failed(Failure::Refused), "{n:?}");
     }
     assert!(fake.asked.lock().unwrap().is_empty());

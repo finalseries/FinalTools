@@ -1,12 +1,13 @@
 //! Copy path's own clipboard write, used only after the clipboard history's engine is known to have failed to
-//! start, so no listener of this program sees it (REQ-331, SAFE-305). Runs on a thread of its own: the clipboard is
+//! start, so no listener of this program sees it (REQ-331, SAFE-305); and the write of a note's picture (11-notes'
+//! REQ-1120). Runs on a thread of its own: the clipboard is
 //! opened by a message-only window that thread creates, since `SetClipboardData` fails with no owner window.
 
 use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardOwner, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
 use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE};
 
 use crate::{Failure, Outcome};
@@ -28,14 +29,24 @@ pub enum Seen {
 /// block, an open or the emptying failed, the clipboard unchanged; `ClipboardEmptied` when setting the text failed
 /// after the clipboard was emptied, which leaves it empty (SAFE-305's exception).
 pub fn write_text(text: &str, go: &dyn Fn() -> bool, seen: &dyn Fn(Seen)) -> Outcome {
+    let bytes: Vec<u8> = text.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect();
+    write(CF_UNICODETEXT.0 as u32, &bytes, go, seen)
+}
+
+/// [`write_text`] for a picture: a packed bitmap, its header first (`CF_DIB`).
+pub fn write_bitmap(dib: &[u8], go: &dyn Fn() -> bool) -> Outcome {
+    write(CF_DIB.0 as u32, dib, go, &|_| ())
+}
+
+fn write(format: u32, bytes: &[u8], go: &dyn Fn() -> bool, seen: &dyn Fn(Seen)) -> Outcome {
     // SAFETY: a message-only window of a system class, destroyed below on every path.
     let window = unsafe {
         CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None)
     };
     let Ok(window) = window else { return Outcome::Failed(Failure::ClipboardBusy) };
-    let outcome = match block(text) {
+    let outcome = match block(bytes) {
         Some(block) => {
-            let outcome = hand_over(window, block, go, seen);
+            let outcome = hand_over(window, format, block, go, seen);
             if outcome != Outcome::Done {
                 // SAFETY: the block was not handed to the clipboard, so it is still ours to free, once.
                 unsafe {
@@ -53,25 +64,24 @@ pub fn write_text(text: &str, go: &dyn Fn() -> bool, seen: &dyn Fn(Seen)) -> Out
     outcome
 }
 
-/// The text with its terminating NUL in a movable global block, or `None` when it cannot be made.
-fn block(text: &str) -> Option<HGLOBAL> {
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+/// The bytes in a movable global block, or `None` when it cannot be made.
+fn block(bytes: &[u8]) -> Option<HGLOBAL> {
     // SAFETY: the block is locked only while it is filled, with exactly its size, and freed if it cannot be locked.
     unsafe {
-        let block = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2).ok()?;
-        let at = GlobalLock(block) as *mut u16;
+        let block = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).ok()?;
+        let at = GlobalLock(block) as *mut u8;
         if at.is_null() {
             let _ = GlobalFree(Some(block));
             return None;
         }
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), at, wide.len());
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
         let _ = GlobalUnlock(block);
         Some(block)
     }
 }
 
 /// Opens the clipboard for `window`, empties it and gives it `block`; `Done` once the clipboard owns the block.
-fn hand_over(window: HWND, block: HGLOBAL, go: &dyn Fn() -> bool, seen: &dyn Fn(Seen)) -> Outcome {
+fn hand_over(window: HWND, format: u32, block: HGLOBAL, go: &dyn Fn() -> bool, seen: &dyn Fn(Seen)) -> Outcome {
     let mut refused = false;
     loop {
         if !go() {
@@ -91,7 +101,7 @@ fn hand_over(window: HWND, block: HGLOBAL, go: &dyn Fn() -> bool, seen: &dyn Fn(
     } else if unsafe { EmptyClipboard() }.is_err() {
         Outcome::Failed(Failure::ClipboardBusy)
     // SAFETY: the clipboard is open and empty; on success it owns the block.
-    } else if unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(block.0))) }.is_ok() {
+    } else if unsafe { SetClipboardData(format, Some(HANDLE(block.0))) }.is_ok() {
         // SAFETY: plain query while the clipboard is still open.
         seen(Seen::Owner(unsafe { GetClipboardOwner() }.is_ok_and(|o| o == window)));
         Outcome::Done

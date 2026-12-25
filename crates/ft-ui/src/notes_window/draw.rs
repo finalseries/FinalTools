@@ -643,7 +643,9 @@ impl NotesView {
     /// REQ-1133: what can be done with a note in 最近删除.
     fn trash_tools(&self, scene: &Scene, t: &Theme) -> impl IntoElement {
         let left = scene.shown.and_then(|id| self.host.row(id));
-        let left = left.map_or(String::new(), |row| format!("{}清除，不能编辑", row.time));
+        let left = left.map_or(String::new(), |row| {
+            format!("{}，到期永久删除；不能编辑", row.time)
+        });
         div()
             .flex_none()
             .h(px(HEAD))

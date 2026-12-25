@@ -1,0 +1,221 @@
+//! The host without its window: the notes on real files, and what the window would be given to draw.
+
+use super::*;
+
+const WITHIN: Duration = Duration::from_secs(20);
+
+/// A data folder of its own, with the notes of it on this test's thread.
+struct Run(PathBuf);
+
+impl Run {
+    fn new(name: &str) -> Run {
+        let dir = std::env::temp_dir().join(format!("ft-notes-host-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Run(dir)
+    }
+
+    /// The program starts and has read the notes.
+    fn begin(self) -> Run {
+        start(&self.0);
+        let until = Instant::now() + WITHIN;
+        while !on(|n| n.desk.is_loaded()).unwrap() {
+            assert!(Instant::now() < until, "the notes were not read");
+            let _ = take_news();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        change(|n| n.desk.open());
+        self
+    }
+
+    /// The program ends and starts again.
+    fn again(self) -> Run {
+        change(|n| n.desk.close());
+        keep_place();
+        assert!(stop());
+        self.begin()
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        drop(STATE.with(|s| s.borrow_mut().take()));
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn write(text: &str) -> NoteId {
+    let note = desk(|d, now| d.create(true, now)).unwrap();
+    add(text);
+    note
+}
+
+fn add(text: &str) {
+    NoteShown.edit(&mut |note| note.type_text(text).unwrap());
+}
+
+fn names() -> Vec<String> {
+    let scene = Host.scene();
+    scene.notes.iter().map(|id| Host.row(*id).unwrap().name).collect()
+}
+
+fn says() -> Vec<String> {
+    dirty();
+    Host.scene().said.iter().map(|s| s.text.clone()).collect()
+}
+
+/// REQ-1101, REQ-1135.
+#[test]
+fn what_was_written_is_there_at_the_next_start_and_the_same_note_is_shown() {
+    let run = Run::new("again").begin();
+    assert!(Host.scene().notes.is_empty() && Host.scene().shown.is_none());
+    let first = write("第一条");
+    write("第二条");
+    desk(|d, _| d.choose(first, Choice::Only));
+    let run = run.again();
+    assert_eq!(Host.scene().shown, Some(first));
+    let mut there = names();
+    there.sort();
+    assert_eq!(there, ["第一条", "第二条"]);
+    assert!(says().is_empty());
+    drop(run);
+}
+
+/// REQ-1135: also what was typed while an older state was on its way to the disk.
+#[test]
+fn everything_is_on_the_disk_after_a_flush() {
+    let run = Run::new("flush").begin();
+    let note = write("一");
+    on(|n| {
+        n.desk.saving().save_all();
+        assert!(n.hand_out());
+    });
+    add("二");
+    assert!(unsaved());
+    assert!(flush(WITHIN) && !unsaved());
+    let text = std::fs::read_to_string(files::notes_dir(&run.0).join(format!("{note}.json"))).unwrap();
+    assert!(text.contains("一二"));
+}
+
+/// REQ-1136, SAFE-1107.
+#[test]
+fn a_note_that_cannot_be_saved_is_said_and_holds_the_update() {
+    let run = Run::new("blocked").begin();
+    // A file stands where the folder of the notes is to be.
+    let dir = files::notes_dir(&run.0);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::write(&dir, "").unwrap();
+    write("不能丢");
+    assert!(!flush(WITHIN));
+    assert!(unsaved() && holds_update());
+    assert_eq!(says(), [words::FAILING]);
+    assert_eq!(names(), ["不能丢"]);
+    std::fs::remove_file(&dir).unwrap();
+    assert!(flush(WITHIN));
+    assert!(says().is_empty() && !holds_update());
+}
+
+/// SAFE-1102.
+#[test]
+fn a_file_that_cannot_be_read_is_said_and_stays() {
+    let run = Run::new("damaged");
+    let dir = files::notes_dir(&run.0);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("{}.json", NoteId([5; 16])));
+    std::fs::write(&file, "{ not a note").unwrap();
+    let run = run.begin();
+    assert!(names().is_empty());
+    let said = says();
+    assert!(said.len() == 1 && said[0].contains("1 个已损坏"), "{said:?}");
+    let run = run.again();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not a note");
+    drop(run);
+}
+
+/// REQ-1125.
+#[test]
+fn a_name_that_is_refused_can_be_typed_again() {
+    let _run = Run::new("folders").begin();
+    name_folder(None);
+    let first = Host.scene().naming.clone().unwrap().number;
+    named("最近删除");
+    let naming = Host.scene().naming.clone().unwrap();
+    assert!(naming.number == first && !naming.refused.is_empty());
+    named("工作");
+    assert!(Host.scene().naming.is_none());
+    let rows: Vec<String> = Host.scene().folders.iter().map(|f| f.name.clone()).collect();
+    assert_eq!(rows, ["全部笔记", "未分类", "工作", "最近删除"]);
+    let Place::Folder(id) = Host.scene().place else { panic!("the new folder is looked at") };
+    name_folder(Some(id));
+    let naming = Host.scene().naming.clone().unwrap();
+    assert!(naming.name == "工作" && naming.number != first);
+}
+
+/// REQ-1126, REQ-1132, REQ-1133.
+#[test]
+fn notes_go_to_the_bin_and_out_of_it_into_a_folder() {
+    let _run = Run::new("bin").begin();
+    named_folder("工作");
+    let Place::Folder(work) = Host.scene().place else { panic!() };
+    let note = write("报告");
+    let count = |place| Host.scene().folders.iter().find(|f| f.place == place).unwrap().count;
+    assert_eq!((count(Place::All), count(Place::Folder(work)), count(Place::Trash)), (1, 1, 0));
+    delete();
+    assert_eq!((count(Place::All), count(Place::Folder(work)), count(Place::Trash)), (0, 0, 1));
+    assert_eq!(says(), [words::trashed(1)]);
+    desk(|d, now| d.take_back(now));
+    assert!(says().is_empty() && count(Place::Folder(work)) == 1);
+    put_in(&[note], Place::Trash);
+    desk(|d, _| d.go_to(Place::Trash));
+    let row = Host.row(note).unwrap();
+    assert_eq!((row.name.as_str(), row.time.as_str()), ("报告", "还剩 30 天"));
+    assert!(!Host.scene().editable);
+    put_in(&[note], Place::Unfiled);
+    assert_eq!((count(Place::Unfiled), count(Place::Folder(work)), count(Place::Trash)), (1, 0, 0));
+}
+
+fn named_folder(name: &str) {
+    name_folder(None);
+    named(name);
+}
+
+/// REQ-1129.
+#[test]
+fn the_pin_goes_when_all_chosen_notes_have_one() {
+    let _run = Run::new("pin").begin();
+    write("一");
+    write("二");
+    pin();
+    assert_eq!(names()[0], "二");
+    desk(|d, _| d.choose_all());
+    let pins = || Host.scene().notes.iter().filter(|id| Host.row(**id).unwrap().pinned).count();
+    pin();
+    assert_eq!(pins(), 2);
+    pin();
+    assert_eq!(pins(), 0);
+}
+
+/// The box follows when a new note ends the search, and keeps what the person types.
+#[test]
+fn the_search_box_is_emptied_by_a_new_note() {
+    let _run = Run::new("search").begin();
+    write("苹果");
+    write("香蕉");
+    change(|n| {
+        n.boxed.0 = "苹果".into();
+        n.desk.search("苹果");
+    });
+    let (text, times) = Host.scene().searched.clone();
+    assert_eq!((names(), text.as_str()), (vec!["苹果".to_string()], "苹果"));
+    desk(|d, now| d.create(true, now));
+    let scene = Host.scene();
+    assert_eq!((scene.searched.0.as_str(), scene.notes.len()), ("", 3));
+    assert_ne!(scene.searched.1, times);
+}
+
+#[test]
+fn a_very_long_line_gives_a_short_row() {
+    let _run = Run::new("long").begin();
+    let note = write(&"长".repeat(5000));
+    assert_eq!(Host.row(note).unwrap().name.chars().count(), ROW_TEXT + 1);
+}

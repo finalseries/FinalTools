@@ -78,7 +78,7 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
   is not registered, and the page says so. The test variant of the script writes none of it.
 - User data on uninstall: the wizard asks (default 否, keep); a silent uninstall keeps unless `/DELETEDATA=1`. Deleting
   removes exactly the folders the program creates under `%LOCALAPPDATA%inaltools` (today one, `launcher`, which
-  holds every module's settings, the clipboard history and the log); anything the user put beside it stays, and the
+  holds every module's settings, the notes, the clipboard history and the log); anything the user put beside it stays, and the
   root is removed only when it is empty afterwards.
 - Silent runs: `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=<file>` on both Setup and the uninstaller.
 

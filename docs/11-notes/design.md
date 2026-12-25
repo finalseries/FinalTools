@@ -11,9 +11,10 @@ specification leaves the choice to the implementation or says nothing.
 | 2 | `ft-notes-win` and `notes`, `saves` in the core: saving, the pictures' copies, 最近删除, failures | done |
 | 3 | `ft_ui::note_editor`: layout by line, headings, lists, selecting, input methods | done |
 | 4 | Pictures: pasting, dropping, showing, the large view | done |
-| 5 | The window, the actions and results in the input window, the settings | |
+| 5a | The window, 笔记 and 新建笔记, and what the program does before it ends | done |
+| 5b | Notes among the results of the input window, 存为笔记, the setting, the data page, exporting | |
 
-Nothing of it can be seen in the program before stage 5. Synchronising with an account is not in the specification.
+Synchronising with an account is not in the specification.
 The ids of the lines are kept from the first version on because it would need them: without ids, two computers would
 give one line two different ones later.
 
@@ -143,11 +144,6 @@ photo taken on its side has its sides exchanged.
 | A file on another computer: a network path, a drive letter that stands for one, or a link that leads there | refused with a reason of its own before anything touches it, as reading it would use the network (SAFE-1104). The others of the same request go in |
 | The program ends while pictures are read | they are left out: no note has them. Neither saving nor the end waits for them, as a slow disk can take long |
 
-### For the next stages
-
-- **The window** (5) calls `Notes::jobs` when `Notes::next_job` says so, and `Notes::expire` when the day changes. It
-  installs no update while it is open or `Notes::all_saved` is false (SAFE-1107).
-
 ## 5. The editor
 
 `ft_ui::note_editor` draws one note and turns keys, the pointer, the clipboard and input methods into calls of the core's
@@ -211,19 +207,6 @@ Whenever a note is shown, the copies of its pictures in sight are read once more
 **The large view** (`picture_view::PictureView`) shows all of a picture, and after a press, `Space` or `Enter` one pixel for one
 of the screen, with the pressed point staying under the pointer. Then the wheel and the arrow keys move it. `Esc` closes it.
 
-### For the next stages
-
-- **Pictures** (5). For `NoteHost::take_in` the window calls `Notes::picture_arriving` and `Keeper::take_in`, and remembers the note
-  and the place. For `Told::Taken` it calls `NoteEditor::insert_pictures`, or `Notes::insert_pictures` when another note is shown or it is in 最近删除 by now, also when all were refused and always in the order the answers come, then
-  `Notes::picture_arrived`, and tells the user which were refused. `NoteHost::pictures` is `files::picture_pixels`. The
-  button and its dialog call `NoteEditor::add_pictures`; 另存为 is `files::save_picture_as` for
-  `NoteEditor::selected_picture`. `NoteHost::copied` and `can_paste` are `Notes::copied` and `Notes::can_paste`.
-  `NoteHost::copy_picture` has to put a standard bitmap on the clipboard, which GPUI does not do, and to remember
-  the clipboard's sequence number for `picture_is_copied`. To be tried there: K-1104, K-1105, and PERF-1104 after pictures were shown.
-- **The window** (5) implements `NoteHost`. For a note in 最近删除 it lends an `Editor` of its own and says it is not
-  `editable`, because `Notes::open` gives none. It calls `NoteEditor::show_another` for another note, and
-  `NoteEditor::change` for the tool bar. A real input method and two screens of different scaling (K-1112) are to be tried there.
-
 ## 6. Search
 
 A name matches as names do in the input window, with readings and initials. The content matches text that stands
@@ -238,3 +221,48 @@ Each line of the note is one line of the file; an empty line is added only where
 or a list with the text after it. A line of body text that another one follows ends with two spaces, which keeps the
 break. What Markdown would read as formatting, HTML included, gets a `\` before it, and `a_b`, `3 * 4` and `C:\folder`
 stay as they are. White space at the beginning and the end of a line is not exported.
+
+## 8. The window
+
+| Part | What it does |
+| --- | --- |
+| `ft_notes_core::desk::Desk` | which folder is looked at, which note is shown, which are chosen, what is searched for, what 撤销 brings back |
+| `ft_ui::notes_window` | draws that, and tells what the person does as an `Event`. It decides nothing |
+| `ft-launcher-win`, `app/notes.rs` | the host: joins both to the keeper, the program and Windows. It has the menus, the dialogs and the words |
+
+The window is made hidden at the start and kept, as the management centre is, so that it is there at once (PERF-1101). It is never
+touched from inside one of GPUI's callbacks: its events, and what the keeper reports, wait in queues for a message to the
+launcher's window. The host holds its state only for a moment and never while it calls the window, a menu or a dialog, because
+the window asks back at once.
+
+A press of 新建笔记 makes the note and gives the editor the keyboard before the window gets it from Windows. So the first
+key goes into the note, also when the notes are still being read.
+
+| Case | What happens |
+| --- | --- |
+| The window is closed | it is hidden. The undo steps, the search and the drawn pictures go; the notes stay in memory |
+| Where the window was, and the note shown last | in `notes-window.json` in the data folder: numbers and an id |
+| The screen it was on is gone, or has another scale | the nearest screen, as large as it was for the eye, wholly inside the work area |
+| Several notes are chosen | the one pressed last is shown; the menu, the buttons and dragging are for all of them |
+| A note in 最近删除 is moved to a folder | it is restored first |
+| A folder is made while a name is refused | the box stays, with the reason under it |
+| What was searched for, and a new note | the search ends, as the new note would not be found |
+| Deletion | 撤销 stands at the foot of the window until it is taken away, the next deletion or the window's end |
+
+**Before the program ends** everything is written, and the window's thread waits for that up to 2 seconds. When something is
+still not on the disk, the person is asked, with 取消 as the default (REQ-1136). Signing out, restarting or shutting down by an
+action of the input window is not done then; when Windows itself ends the session nobody is asked, as Windows would not wait.
+An update that nobody asked for does not start while the window is open or something is not saved (SAFE-1107), and neither does
+the one that is installed as the program ends. For the button 重新启动以更新 the person is asked.
+
+**The window counts as another program's** for the input window and the history once it is up. So a history item can be pasted
+into a note (REQ-287 of 02), and the input window goes away when the notes are clicked.
+
+**A picture that is copied alone** goes on the clipboard as a bitmap for other programs, made by a thread of its own. What was
+transparent is white in it. The clipboard's number is remembered: as long as it is the same, pasting into a note uses the
+picture itself, not the bitmap. When something else was copied before the bitmap was ready, that stays.
+
+### For the next stage
+
+- `Told::Size` answers `Keeper::size`, for the data page (REQ-1138). The host drops it so far.
+- `Notes::add_text` is for 存为笔记 (REQ-1104), and `export` for REQ-1137.

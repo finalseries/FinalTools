@@ -102,6 +102,8 @@ fn only_the_five_have_power() {
         (Named::ClipboardHistory, None),
         (Named::Screenshot, None),
         (Named::ColorPicker, None),
+        (Named::Notes, None),
+        (Named::NewNote, None),
     ];
     for (n, p) in expected {
         assert_eq!(n.power(), p, "{n:?}");

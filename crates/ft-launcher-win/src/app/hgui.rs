@@ -261,9 +261,9 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             // REQ-252. A test build can ask that the next loss of activation leaves the history shown (CW-12).
             if inactive && !modal_open() && !counts_as_ours(other) && history_shown() && !with(|a| std::mem::take(&mut a.history.hold)).unwrap_or(false) {
-                // Toward this program's settings window, once it is up, the hide waits until that activation has
+                // Toward this program's settings window or its notes, once up, the hide waits until that activation has
                 // finished (04's D9); every other deactivation is handled here.
-                if crate::centre::is_other(other) {
+                if crate::dialogs::works_like_another(other) {
                     defer_deactivation(Mode::History);
                 } else {
                     history_dispatch(clip::Event::Deactivated);

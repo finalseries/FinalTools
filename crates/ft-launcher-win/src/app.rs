@@ -82,6 +82,8 @@ use crate::sources::SourceDirs;
 /// The input window drawn by GPUI, and the two message loops of the thread.
 mod gui;
 mod hgui;
+mod notes;
+pub(crate) use notes::is_other as notes_is_other;
 mod plugins;
 mod pr9;
 mod setup;
@@ -773,6 +775,7 @@ pub fn run(opts: Options) -> i32 {
         dialog_open: None,
     };
     APP.with(|c| *c.borrow_mut() = Some(app));
+    notes::start(&opts.data_dir);
     // SAFETY: plain query on our window.
     set_edit_font(unsafe { GetDpiForWindow(h.hwnd) });
     let user_items = user_item_paths();
@@ -1603,7 +1606,10 @@ fn finish_close() {
     with(|a| a.plugins.end_all());
     // PR B: the person's 退出 installs a downloaded update as FinalTools exits (decision 20); then a download under
     // way is stopped and its partial file removed before the windows go.
-    update::at_exit();
+    // Not when a note is not saved, though the person has said that the program may end (11-notes' SAFE-1107).
+    if notes::stop() {
+        update::at_exit();
+    }
     update::stop();
     plugins::stop();
     if let Some((_, unresolved)) = crate::guard::hooks() {
@@ -2487,7 +2493,7 @@ fn keeps_front(settings_in_front: bool, front_is_origin: bool) -> bool {
 }
 
 fn user_moved_to_settings(fg: HWND, origin: HWND) -> bool {
-    keeps_front(settings::is_other(fg), fg == origin)
+    keeps_front(crate::dialogs::works_like_another(fg), fg == origin)
 }
 
 /// Whether a surface event is a showing; each one cancels the focus restore of the actions started before it.
@@ -3094,6 +3100,12 @@ fn apply(effect: Effect) {
                 return;
             };
             let seen = seen_reporter(hwnd);
+            // The notes are this thread's. What was typed is on the disk within a second anyhow, so there is hardly ever
+            // anything to wait for here.
+            if ends_session(&action) && !notes::flush(FLUSH_WITHIN) {
+                action_finished(ticket, ActionOutcome::Failed(Failure::Unsaved));
+                return;
+            }
             let spawned = std::thread::Builder::new().name("action".into()).spawn(move || {
                 let _apartment = Apartment::enter();
                 let run = ThisRun { base: &*system, engine: &engine, deadline, started, seen: &*seen };
@@ -3258,6 +3270,16 @@ fn run_tool(ticket: u64, tool: Tool) {
                 ),
             };
             log(&format!("settings: {started:?}"));
+            match started {
+                Started::Up => action_finished(ticket, ActionOutcome::Done),
+                other => tool_not_started(ticket, other),
+            }
+        }
+        // 11-notes' REQ-1101 and REQ-1102, in the way of the settings window.
+        Tool::Notes | Tool::NewNote => {
+            let from = (front == h.input).then_some(h.input);
+            let started = notes::open(tool == Tool::NewNote, from, || tool_opened(showing, false));
+            log(&format!("notes: {started:?}"));
             match started {
                 Started::Up => action_finished(ticket, ActionOutcome::Done),
                 other => tool_not_started(ticket, other),
@@ -5099,7 +5121,7 @@ fn tool_failed_text(n: Named, failure: Failure) -> Option<String> {
         (Named::NoSummonAdd, Failure::Refused | Failure::Missing) => "无法加入不呼出名单：读不到这个窗口属于哪个程序。".to_string(),
         (Named::NoSummonAdd, Failure::Unsupported) => "无法加入不呼出名单：认不出这个应用的程序。".to_string(),
         (Named::NoSummonAdd, Failure::Unsaved) => "无法加入不呼出名单：设置没能保存。请稍后再试，或在设置的「免打扰」页加入。".to_string(),
-        (Named::WindowInfo | Named::ColorPicker | Named::Settings, Failure::NoFocus) => {
+        (Named::WindowInfo | Named::ColorPicker | Named::Settings | Named::Notes | Named::NewNote, Failure::NoFocus) => {
             format!("无法打开「{name}」：它的窗口没能取得键盘焦点。请再试一次。")
         }
         _ => return None,
@@ -5176,6 +5198,8 @@ pub(crate) fn named_glyph(n: Named) -> char {
         Named::Screenshot => '\u{E722}',
         Named::ColorPicker => '\u{E790}',
         Named::NoSummonAdd => '\u{E8F8}',
+        Named::Notes => '\u{E70B}',
+        Named::NewNote => '\u{E710}',
         Named::Quit => '\u{E8BB}',
         Named::Settings => '\u{E713}',
     }
@@ -5517,6 +5541,8 @@ fn confirm_prompt(n: Named) -> &'static str {
         | Named::Screenshot
         | Named::ColorPicker
         | Named::NoSummonAdd
+        | Named::Notes
+        | Named::NewNote
         | Named::Quit
         | Named::Settings => "确定吗？",
     }
@@ -6014,6 +6040,7 @@ fn refresh_palette() {
         // GPUI's windows, the history's among them, are all drawn again with it.
         gui::set_palette(resolved);
         settings::palette_changed(palette, high_contrast);
+        notes::palette_changed();
         // Ends a tracked menu of ours (R6) and redraws an open prompt (R15).
         crate::dialogs::palette_changed(palette, resolved.disabled.into());
         invalidate_notice();
@@ -6144,6 +6171,14 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_TIMER if wp.0 == update::UPDATE_TIMER => {
             update::tick();
             plugins::auto::tick();
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == notes::NOTES_TIMER => {
+            notes::tick();
+            Some(LRESULT(0))
+        }
+        notes::WM_NOTES => {
+            notes::on_message();
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == update::IDLE_TIMER => {
@@ -6356,6 +6391,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 // One wait in all: the data, then the log, within the one limit; nothing before them waits.
                 let until = Instant::now() + FLUSH_WITHIN;
                 guarded("mailboxes", || drain_for_save(until));
+                // The notes' own thread and the store's work at the same time: waiting for one takes nothing from the other.
+                guarded("notes", || notes::session_ends(until.saturating_duration_since(Instant::now())));
                 let flusher = with(|a| a.store.flusher());
                 let written = flusher.is_some_and(|f: Flusher| f.flush(until.saturating_duration_since(Instant::now())));
                 log(&format!("the Windows session ends; data written: {written}"));
@@ -6364,7 +6401,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_CLOSE => {
-            if !shot::request_close() {
+            // 11-notes' REQ-1136: the person is asked first when a note could not be saved.
+            if notes::may_close() && !shot::request_close() {
                 close_all();
             }
             Some(LRESULT(0))
@@ -7751,6 +7789,8 @@ mod tests {
             (Named::Screenshot, Failure::Disabled),
             (Named::WindowInfo, Failure::NoWindow),
             (Named::WindowInfo, Failure::NoFocus),
+            (Named::Notes, Failure::NoFocus),
+            (Named::NewNote, Failure::NoFocus),
             (Named::ColorPicker, Failure::Unsupported),
             (Named::ColorPicker, Failure::NoFocus),
             (Named::ColorPicker, Failure::ClipboardBusy),

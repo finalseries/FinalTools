@@ -144,7 +144,7 @@ zh_cn.FinishedHeadingLabel=FinalTools 已安装好
 [CustomMessages]
 zh_cn.WelcomeText=按一个快捷键，就能打开应用、查找剪贴板历史、截图并识别文字。%n%n只为当前用户安装，不需要管理员权限。
 zh_cn.UpdateHeading=更新 FinalTools
-zh_cn.UpdateText=将更新到 {#AppVersion}。你的设置、剪贴板历史和插件都会保留。%n%nFinalTools 如果正在运行，会先正常退出，更新后再打开。
+zh_cn.UpdateText=将更新到 {#AppVersion}。你的设置、笔记、剪贴板历史和插件都会保留。%n%nFinalTools 如果正在运行，会先正常退出，更新后再打开。
 zh_cn.Preparing=正在准备安装 FinalTools…
 zh_cn.InstallButton=安装(&I)
 zh_cn.UpdateButton=更新(&U)
@@ -180,7 +180,7 @@ zh_cn.NotChosen=文件已装好，但选择没有保存，可能是数据文件�
 zh_cn.FinishedKey=按 %1 打开 FinalTools。
 zh_cn.FinishedPlugins=选择的插件会在启动后自动下载并装好。
 zh_cn.FinishedLater=快捷键、默认截图程序和插件，以后都可以在「设置 › 快速设置」里查看和更改。
-zh_cn.DeleteData=是否同时删除 FinalTools 的用户数据（设置、剪贴板历史、日志）？%n%n选择「否」将保留这些数据。
+zh_cn.DeleteData=是否同时删除 FinalTools 的用户数据（包括笔记、设置、剪贴板历史、日志）？%n%n选择「否」将保留这些数据。
 zh_cn.StillRunning=FinalTools 仍在运行，无法继续。请先退出 FinalTools，再重试。
 
 [Code]
@@ -1249,7 +1249,7 @@ begin
 end;
 
 { Exactly the folders the program creates under the root (today one: launcher, holding every module's settings, the
-  clipboard history and the log); anything the user put beside them stays, and the root goes only when it is empty. }
+  notes, the clipboard history and the log); anything the user put beside them stays, and the root goes only when it is empty. }
 procedure DeleteOwnedData;
 begin
   DeleteOwnedFolder('launcher');

@@ -1042,7 +1042,7 @@ fn is_dark(c: Rgb) -> bool {
 /// The frame the system draws around the window follows the palette: dark when the background is dark and high contrast
 /// is off. R1: the bit is the one the app resolved in `theme.rs` and handed over ([`palette_changed`]). This file reads
 /// no system state.
-fn set_frame(hwnd: HWND) {
+pub(crate) fn set_frame(hwnd: HWND) {
     let Some(p) = PALETTE.with(|p| p.get()) else { return };
     let dark = BOOL::from(is_dark(p.background) && !HIGH_CONTRAST.with(|h| h.get()));
     // SAFETY: a documented attribute of our own window, from a local value.
@@ -1067,7 +1067,7 @@ fn placed(look: &Look, size: (f32, f32)) -> RECT {
 
 /// The part of the window that is drawn, on the screen, and the unseen frame around it by which it is sized: how far
 /// the window's own rectangle reaches past the picture on each side.
-fn picture_of(hwnd: HWND) -> Option<(RECT, RECT)> {
+pub(crate) fn picture_of(hwnd: HWND) -> Option<(RECT, RECT)> {
     let (mut whole, mut client, mut at) = (RECT::default(), RECT::default(), POINT::default());
     // SAFETY: plain queries of our own window into locals.
     unsafe {
@@ -1086,7 +1086,7 @@ fn place_of(look: &Look) -> RECT {
 }
 
 /// Puts the window's picture on `to`.
-fn put(hwnd: HWND, to: RECT) {
+pub(crate) fn put(hwnd: HWND, to: RECT) {
     // Twice at most: a move onto a monitor with another scale makes the system size the window itself, with another
     // frame, and the second call, now on that monitor, gives it the size asked for.
     for _ in 0..2 {

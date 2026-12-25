@@ -127,6 +127,8 @@ pub(super) fn run() -> bool {
         });
         // The management centre, hidden until it is asked for.
         settings::make(cx, ask_own_loop);
+        // The notes' window, too.
+        notes::make(cx);
         hgui::open(cx);
         // Until the window exists, the messages already waiting are handled by the own loop, as before.
         ask_own_loop();
@@ -903,9 +905,9 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 trace(|| format!("deactivated: to {}", describe(other)));
             }
             if inactive && !modal_open() && !counts_as_ours(other) && !history_shown() {
-                // Toward this program's settings window, once it is up, the hide waits until that activation has
+                // Toward this program's settings window or its notes, once up, the hide waits until that activation has
                 // finished (04's D9); every other deactivation is handled here.
-                if crate::centre::is_other(other) {
+                if crate::dialogs::works_like_another(other) {
                     defer_deactivation(Mode::Launcher);
                 } else {
                     // 08-plugins: not while a plug-in's panel is open.
