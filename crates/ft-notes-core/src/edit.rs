@@ -408,6 +408,13 @@ impl Editor {
         }
     }
 
+    /// The picture that is selected, when nothing else is.
+    pub fn selected_picture(&self) -> Option<Picture> {
+        let (from, to) = self.selection.ends();
+        let picture = self.lines[from.line].picture().copied();
+        picture.filter(|_| from.line == to.line && from.at < to.at)
+    }
+
     /// Puts a fragment in place of the selection. Every line it adds is a new one, with a new id.
     pub fn paste(&mut self, fragment: Fragment) -> Result<(), TooLong> {
         if fragment.is_empty() {

@@ -151,7 +151,7 @@ impl Format {
 
 /// A picture, by the content of its file. The size lets the window lay the note out before it reads the file, and
 /// when the file is gone (REQ-1122).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Picture {
     pub sha256: Digest,

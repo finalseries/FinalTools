@@ -2,19 +2,21 @@
 //! painted.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use ft_notes_core::edit::{Pos, Selection};
-use ft_notes_core::note::{Mark, Style};
+use ft_notes_core::note::{Mark, Picture, Style};
 use gpui::{
     div, fill, point, prelude::*, px, relative, size, App, BorderStyle, Bounds, ContentMask,
-    CursorStyle, Element, ElementId, ElementInputHandler, Entity, Focusable, GlobalElementId,
-    Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton, PaintQuad, Pixels,
-    Point, ShapedLine, SharedString, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle,
-    Window, WrappedLine,
+    Context, CursorStyle, DragMoveEvent, Element, ElementId, ElementInputHandler, Entity,
+    ExternalPaths, Focusable, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
+    LayoutId, MouseButton, PaintQuad, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle,
+    TextAlign, TextRun, UnderlineStyle, Window, WrappedLine,
 };
 
 use super::layout::{Row, Spec};
 use super::{read, NoteEditor};
+use crate::album::{fitted, make_next, Sheet, Shown};
 use crate::text_field::pieces;
 use crate::theme::{Theme, GLYPH_FONT};
 
@@ -32,6 +34,7 @@ impl NoteEditor {
         let focus = editor.focus_handle(cx);
         let on = || editor.clone();
         let (key, down, up, out, moved, wheel) = (on(), on(), on(), on(), on(), on());
+        let (over, dropped) = (on(), on());
         div()
             .id("ft-note")
             .key_context("FtNote")
@@ -51,6 +54,14 @@ impl NoteEditor {
                 out.update(cx, |e, _| e.on_mouse_up())
             })
             .on_scroll(move |event, _, cx| wheel.update(cx, |e, cx| e.on_wheel(event, cx)))
+            .on_drag_move(move |event: &DragMoveEvent<ExternalPaths>, window, cx| {
+                let at = event.event.position;
+                let at = Some(at).filter(|at| event.bounds.contains(at));
+                over.update(cx, |e, cx| e.files_over(at, window, cx));
+            })
+            .on_drop(move |files: &ExternalPaths, window, cx| {
+                dropped.update(cx, |e, cx| e.files_dropped(files.paths(), window, cx));
+            })
             .child(Rows { editor: moved })
     }
 }
@@ -64,11 +75,16 @@ pub(super) struct Rows {
 #[derive(Default)]
 pub(super) struct Frame {
     pub(super) quads: Vec<PaintQuad>,
+    sheets: Vec<(Bounds<Pixels>, Arc<Sheet>)>,
     lines: Vec<(Point<Pixels>, Pixels, ShapedLine)>,
     placeholder: Vec<(Point<Pixels>, Pixels, WrappedLine)>,
+    /// What lies on the pictures: which are selected, and where dropped files are to go.
+    pub(super) over: Vec<PaintQuad>,
     caret: Option<PaintQuad>,
     /// The boxes of the to-dos, for the pointer's shape.
     pub(super) boxes: Vec<Hitbox>,
+    /// The pictures in sight, and where they are.
+    pub(super) pictures: Vec<(Picture, Bounds<Pixels>)>,
 }
 
 /// The part of the row's words or picture that is selected.
@@ -83,7 +99,12 @@ fn selected(selection: Selection, line: usize, range: &Range<usize>) -> Range<us
 }
 
 impl NoteEditor {
-    fn frame(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) -> Frame {
+    fn frame(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Frame {
         let spec = Spec {
             font: window.text_style().font(),
             size: self.text_size,
@@ -115,7 +136,7 @@ impl NoteEditor {
                     .filter(|l| at.row < l.row_count())?;
                 let place = match line.what(at.row) {
                     Row::Words { range, .. } => range.start,
-                    Row::Picture(_) => 0,
+                    Row::Picture(..) => 0,
                 };
                 Some((
                     Pos::new(at.line, place),
@@ -132,7 +153,50 @@ impl NoteEditor {
         self.bounds = Some(bounds);
         self.place
             .set((bounds, px(self.down as f32), px(self.most(high) as f32)));
-        self.paint_list(&spec, bounds, window, &Theme::of(cx))
+        if !cx.has_active_drag() {
+            self.dropping = None;
+        }
+        let t = Theme::of(cx);
+        let mut frame = self.paint_list(&spec, bounds, window, &t);
+        self.put_pictures(&mut frame, &spec, window, &t);
+        let host = self.host.clone();
+        make_next(self, |e| &mut e.album, || host.pictures(), cx);
+        frame
+    }
+
+    /// Puts in the pictures that are there, and has the others made.
+    fn put_pictures(&mut self, frame: &mut Frame, spec: &Spec, window: &mut Window, t: &Theme) {
+        self.album.begin();
+        for (picture, space) in &frame.pictures {
+            let shown = self
+                .album
+                .show(picture, fitted(picture, spec.width, spec.scale));
+            if let Shown::Ready(sheet) = shown {
+                frame.sheets.push((*space, sheet));
+                continue;
+            }
+            frame.quads.push(gpui::quad(
+                *space,
+                px(4.0),
+                t.blank,
+                px(1.0),
+                t.edge,
+                BorderStyle::Solid,
+            ));
+            if let Shown::Missing = shown {
+                // REQ-1122. In a narrow note as much of it as there is room for.
+                let look = spec.look(Style::Body);
+                let run = plain(look.font, self.texts.missing.len(), t.secondary.into());
+                let text = self.texts.missing.clone();
+                let line = window
+                    .text_system()
+                    .shape_line(text, look.size, &[run], None);
+                let left = (space.size.width - line.width()) / 2.0;
+                let top = (space.size.height - look.row) / 2.0;
+                let at = space.origin + point(left.max(px(4.0)), top);
+                frame.lines.push((at, look.row, line));
+            }
+        }
     }
 
     pub(super) fn paint_list(
@@ -176,13 +240,19 @@ impl NoteEditor {
             let (from, to) = selection.ends();
             let ends_selected = from.line <= at.line && at.line < to.line;
             let (range, text, wrapped) = match line.what(at.row) {
-                Row::Picture(shown) => {
+                Row::Picture(shown, own) => {
                     // What is composed has its row beside a picture, so none is selected then.
                     let picked = self.composed.is_none()
                         && !selection.is_empty()
                         && selected(selection, at.line, &(0..1)) == (0..1);
-                    let space = Bounds::new(point(bounds.left(), top), shown);
-                    picture(&mut frame, space, picked, t);
+                    let space = Bounds::new(point(bounds.left(), top), own);
+                    frame.pictures.push((shown, space));
+                    if picked {
+                        // REQ-1120.
+                        let edge = Hsla::from(t.selected_background);
+                        let line = gpui::outline(space, edge, BorderStyle::Solid);
+                        frame.over.push(line.border_widths(px(2.0)));
+                    }
                     if ends_selected {
                         let corner = point(space.right(), top);
                         let line_break = Bounds::new(corner, size(px(BREAK), height));
@@ -231,6 +301,14 @@ impl NoteEditor {
             }
             frame.lines.push((point(left, top), height, shaped));
         }
+        if let Some(line) = self.dropping {
+            // The files go after this line.
+            let (top, height) = self.layout.extent(self.layout.end_of(line));
+            let thick = px(2.0);
+            let end = y(top + height).clamp(bounds.top() + thick, bounds.bottom());
+            let across = Bounds::new(point(bounds.left(), end - thick), size(spec.width, thick));
+            frame.over.push(fill(across, t.selected_background));
+        }
         if editable && self.composition.is_none() && self.blank() {
             frame.placeholder = self.placeholder_lines(spec, bounds, window, t);
         }
@@ -262,13 +340,17 @@ impl NoteEditor {
         window: &Window,
         t: &Theme,
     ) -> Vec<(Point<Pixels>, Pixels, WrappedLine)> {
-        if self.placeholder.is_empty() {
+        if self.texts.placeholder.is_empty() {
             return Vec::new();
         }
         let look = spec.look(Style::Body);
-        let run = plain(look.font, self.placeholder.len(), t.field().placeholder);
+        let run = plain(
+            look.font,
+            self.texts.placeholder.len(),
+            t.field().placeholder,
+        );
         let shaped = window.text_system().shape_text(
-            self.placeholder.clone(),
+            self.texts.placeholder.clone(),
             look.size,
             &[run],
             Some(spec.width),
@@ -410,24 +492,6 @@ fn sign(
     }
 }
 
-/// The space of a picture. The picture itself comes with the next stage.
-fn picture(frame: &mut Frame, space: Bounds<Pixels>, picked: bool, t: &Theme) {
-    let edge = if picked {
-        t.selected_background.into()
-    } else {
-        t.edge
-    };
-    let width = px(if picked { 2.0 } else { 1.0 });
-    frame.quads.push(gpui::quad(
-        space,
-        px(4.0),
-        t.blank,
-        width,
-        edge,
-        BorderStyle::Solid,
-    ));
-}
-
 impl Element for Rows {
     type RequestLayoutState = ();
     type PrepaintState = Frame;
@@ -503,6 +567,12 @@ impl Element for Rows {
         }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for quad in frame.quads.drain(..) {
+                window.paint_quad(quad);
+            }
+            for (space, sheet) in frame.sheets.drain(..) {
+                sheet.paint(space, window);
+            }
+            for quad in frame.over.drain(..) {
                 window.paint_quad(quad);
             }
             for (at, height, line) in frame.lines.drain(..) {

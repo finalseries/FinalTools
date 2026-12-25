@@ -1,4 +1,6 @@
 use std::cell::RefCell;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use ft_notes_core::note::{Body, Digest, Format, Line, LineId, Mark, Picture, TEXT_LIMIT};
 use gpui::{
@@ -12,6 +14,14 @@ use super::*;
 struct Held {
     editor: RefCell<Option<Editor>>,
     editable: Cell<bool>,
+    /// The pictures without a copy, by the first byte of their digest.
+    missing: Arc<Mutex<HashSet<u8>>>,
+    /// How often each was read.
+    reads: Arc<Mutex<Vec<u8>>>,
+    asked: RefCell<Vec<(Spot, Vec<Source>)>>,
+    copied: RefCell<Vec<Picture>>,
+    /// The picture that was put on the clipboard alone, while it is there.
+    alone: Cell<Option<Picture>>,
 }
 
 impl NoteHost for Held {
@@ -25,6 +35,36 @@ impl NoteHost for Held {
 
     fn editable(&self) -> bool {
         self.editable.get()
+    }
+
+    fn pictures(&self) -> PictureLoader {
+        let (missing, reads) = (self.missing.clone(), self.reads.clone());
+        Arc::new(move |picture| {
+            let n = picture.sha256.0[0];
+            reads.lock().unwrap().push(n);
+            let there = !missing.lock().unwrap().contains(&n);
+            there.then(|| image::RgbaImage::new(picture.width, picture.height))
+        })
+    }
+
+    fn take_in(&self, spot: Spot, sources: Vec<Source>) {
+        self.asked.borrow_mut().push((spot, sources));
+    }
+
+    fn copied(&self, pictures: &[Picture]) {
+        self.copied.replace(pictures.to_vec());
+    }
+
+    fn can_paste(&self, picture: &Picture) -> bool {
+        self.copied.borrow().contains(picture)
+    }
+
+    fn copy_picture(&self, picture: &Picture) {
+        self.alone.set(Some(*picture));
+    }
+
+    fn picture_is_copied(&self) -> bool {
+        self.alone.get().is_some()
     }
 }
 
@@ -51,18 +91,23 @@ fn ids() -> Box<dyn FnMut() -> [u8; 16]> {
     })
 }
 
+/// Its digest is made of its width.
+fn picture(width: u32, height: u32) -> Picture {
+    Picture {
+        sha256: Digest([width as u8; 32]),
+        format: Format::Png,
+        width,
+        height,
+    }
+}
+
 /// A note written as its lines: `# `, `- `, `[] ` and `[x] ` are the styles, `!4x3` a picture.
 fn note(text: &str) -> Editor {
     let mut new_id = ids();
     let line = |text: &str| {
         let id = LineId(new_id());
         if let Some((width, height)) = text.strip_prefix('!').and_then(|t| t.split_once('x')) {
-            let picture = Picture {
-                sha256: Digest([1; 32]),
-                format: Format::Png,
-                width: width.parse().unwrap(),
-                height: height.parse().unwrap(),
-            };
+            let picture = picture(width.parse().unwrap(), height.parse().unwrap());
             return Line {
                 id,
                 body: Body::Picture(picture),
@@ -141,8 +186,17 @@ impl Test {
         let host = Rc::new(Held {
             editor: RefCell::new(Some(note(text))),
             editable: Cell::new(true),
+            missing: Arc::default(),
+            reads: Arc::default(),
+            asked: RefCell::default(),
+            copied: RefCell::default(),
+            alone: Cell::default(),
         });
         let mut em = 0.0;
+        let texts = NoteTexts {
+            placeholder: "写点什么".into(),
+            missing: "图片不见了".into(),
+        };
         let window = cx.add_window(|window, cx| {
             let run = gpui::TextRun {
                 len: 1,
@@ -158,7 +212,7 @@ impl Test {
                     .shape_line("m".into(), px(SIZE), &[run], None)
                     .width(),
             );
-            let editor = cx.new(|cx| NoteEditor::new(host.clone(), "写点什么", px(SIZE), cx));
+            let editor = cx.new(|cx| NoteEditor::new(host.clone(), texts.clone(), px(SIZE), cx));
             window.focus(&editor.focus_handle(cx), cx);
             let size = gpui::size(px(em * (columns as f32 + 0.5) + 12.0), px(ROW * rows));
             Page { editor, size }
@@ -242,6 +296,29 @@ impl Test {
         self.input(|e, window, cx| e.replace_text_in_range(None, text, window, cx));
     }
 
+    /// What the editor tells from now on.
+    fn told(&mut self) -> Rc<RefCell<Vec<NoteEditorEvent>>> {
+        let told = Rc::new(RefCell::new(vec![]));
+        let (editor, heard) = (self.editor.clone(), told.clone());
+        self.cx.update(|_, cx| {
+            cx.subscribe(&editor, move |_, event, _| heard.borrow_mut().push(*event))
+                .detach()
+        });
+        told
+    }
+
+    /// The answer to what the host was asked for last.
+    fn answer(&mut self, pictures: &[Picture]) {
+        let (spot, _) = self.host.asked.borrow_mut().pop().unwrap();
+        let pictures = pictures.to_vec();
+        self.input(|e, window, cx| e.insert_pictures(spot, pictures, window, cx));
+    }
+
+    /// The digests of the pictures that were read since this was asked last.
+    fn reads(&self) -> Vec<u8> {
+        std::mem::take(&mut self.host.reads.lock().unwrap())
+    }
+
     /// How many pieces and pictures look selected.
     fn quads(&mut self) -> usize {
         self.input(|e, window, cx| {
@@ -254,7 +331,7 @@ impl Test {
             let picked = |q: &&gpui::PaintQuad| {
                 q.background == ground || q.border_color == theme.selected_background.into()
             };
-            frame.quads.iter().filter(picked).count()
+            frame.quads.iter().chain(&frame.over).filter(picked).count()
         })
     }
 
@@ -268,7 +345,7 @@ impl Test {
                 if at.row < line.row_count() {
                     rows.push(match line.what(at.row) {
                         Row::Words { text, .. } => text.to_owned(),
-                        Row::Picture(_) => "|".into(),
+                        Row::Picture(..) => "|".into(),
                     });
                 }
                 next = e.layout.down(at);
@@ -1546,12 +1623,7 @@ fn copying_keeps_the_styles_inside_the_program(cx: &mut TestAppContext) {
 #[gpui::test]
 fn an_edit_past_the_limit_is_refused_and_told(cx: &mut TestAppContext) {
     let mut t = Test::new(cx, &"a".repeat(TEXT_LIMIT - 2), 4000, 10.0);
-    let told = Rc::new(RefCell::new(vec![]));
-    let (editor, heard) = (t.editor.clone(), told.clone());
-    t.cx.update(|_, cx| {
-        cx.subscribe(&editor, move |_, event, _| heard.borrow_mut().push(*event))
-            .detach()
-    });
+    let told = t.told();
     t.typed("bc");
     assert_eq!(told.take(), [NoteEditorEvent::Changed; 2]);
     t.typed("d");
@@ -1690,6 +1762,319 @@ fn a_heading_is_larger_and_a_picture_fits(cx: &mut TestAppContext) {
     );
     let width = f64::from(t.em) * 40.5;
     assert!((extents[3].1 - width / 2.0).abs() < 0.01, "{extents:?}");
+}
+
+// ---- Pictures ----
+
+fn image() -> ClipboardEntry {
+    ClipboardEntry::Image(gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![7]))
+}
+
+fn files(names: &[&str]) -> gpui::ExternalPaths {
+    gpui::ExternalPaths(names.iter().map(PathBuf::from).collect())
+}
+
+/// REQ-1116: files, then text, then a picture, as the clipboard history has it.
+#[gpui::test]
+fn what_of_the_clipboard_is_pasted(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, "one\ntwo", 40, 10.0);
+    t.put((0, 1));
+    let text = |text: &str| ClipboardEntry::String(gpui::ClipboardString::new(text.into()));
+    let all = files(&["a.png", "b.txt"]);
+    let sources = || vec!["a.png", "b.txt"];
+    let paste = |t: &mut Test, entries: Vec<ClipboardEntry>| {
+        t.cx.write_to_clipboard(ClipboardItem { entries });
+        t.keys("ctrl-v");
+        t.host.asked.take()
+    };
+    let own = |t: &Test| read(&*t.host, Editor::spot).unwrap();
+    let asked = paste(
+        &mut t,
+        vec![text("x"), image(), ClipboardEntry::ExternalPaths(all)],
+    );
+    let wanted: Vec<_> = sources()
+        .into_iter()
+        .map(|name| Source::File(name.into()))
+        .collect();
+    assert!(asked == [(own(&t), wanted)]);
+    for entries in [vec![image()], vec![image(), text(" \n")]] {
+        let asked = paste(&mut t, entries);
+        assert!(asked == [(own(&t), vec![Source::Pasted(vec![7])])]);
+    }
+    assert_eq!(t.text(), "one\ntwo", "nothing before the copies are there");
+    assert!(paste(&mut t, vec![image(), text("x")]).is_empty());
+    assert_eq!(t.text(), "oxne\ntwo");
+    assert!(paste(&mut t, vec![text(" ")]).is_empty());
+    assert_eq!(t.text(), "ox ne\ntwo");
+    t.host.editable.set(false);
+    assert!(paste(&mut t, vec![image()]).is_empty());
+    t.input(|e, _, cx| e.add_pictures(vec![Source::Pasted(vec![7])], cx));
+    assert!(t.host.asked.take().is_empty());
+}
+
+/// REQ-1120: a picture that is copied alone is one for other programs, and the same one for the notes.
+#[gpui::test]
+fn a_picture_copied_alone(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, "a\n!40x20\nb", 40, 10.0);
+    let told = t.told();
+    t.cx.write_to_clipboard(ClipboardItem::new_string("old".into()));
+    t.select((1, 0), (1, 1));
+    assert_eq!(
+        t.input(|e, _, _| e.selected_picture()),
+        Some(picture(40, 20))
+    );
+    t.keys("ctrl-c");
+    assert_eq!(t.host.alone.get(), Some(picture(40, 20)));
+    let there = t.cx.read_from_clipboard().unwrap();
+    assert_eq!(there.text().as_deref(), Some("old"), "the host's to do");
+    t.keys("ctrl-end ctrl-v");
+    assert_eq!(t.text(), "a\n!40x20\nb\n!40x20");
+    // Something else was copied since, by whomever.
+    t.host.alone.set(None);
+    t.keys("ctrl-v");
+    assert_eq!(t.text(), "a\n!40x20\nb\n!40x20\nold");
+    // Text and pictures together are text for others.
+    t.select((0, 0), (2, 1));
+    assert_eq!(t.input(|e, _, _| e.selected_picture()), None);
+    t.keys("ctrl-c");
+    assert_eq!(
+        (t.host.alone.get(), &*t.host.copied.borrow()),
+        (None, &vec![picture(40, 20)])
+    );
+    // The last note that had it was deleted for good.
+    t.host.copied.take();
+    told.take();
+    t.keys("ctrl-a ctrl-v");
+    assert_eq!(t.text(), "a\nb");
+    let expected = [NoteEditorEvent::PicturesGone, NoteEditorEvent::Changed];
+    assert_eq!(told.take(), expected);
+}
+
+/// REQ-1116. A picture takes a moment to be read.
+#[gpui::test]
+fn pictures_arrive_while_the_note_is_used(cx: &mut TestAppContext) {
+    let ask = |t: &mut Test| t.input(|e, _, cx| e.add_pictures(vec![Source::Pasted(vec![])], cx));
+    let two = [picture(30, 34), picture(40, 34)];
+    let text = "a1\na2\na3\na4\na5\na6\na7\na8";
+    let with_two = "a1\n!30x34\n!40x34\na2\na3\na4\na5\na6\na7\na8";
+    let mut t = Test::new(cx, text, 20, 2.0);
+    let top = |t: &mut Test, line| t.input(|e, _, _| e.layout.extent(At { line, row: 0 }).0);
+    t.put((0, 0));
+    ask(&mut t);
+    t.answer(&two);
+    assert_eq!((t.text(), t.caret()), (with_two.into(), (2, 1)));
+    assert!(t.down() > 0.0, "the caret is followed");
+    t.keys("ctrl-z");
+    assert_eq!((t.text(), t.caret()), (text.into(), (0, 0)), "one step");
+
+    // The user went on further down: what is seen there stays where it is.
+    ask(&mut t);
+    t.put((6, 1));
+    let (down, place) = (t.down(), t.caret_place());
+    assert!(down > 0.0);
+    t.answer(&two);
+    assert_eq!((t.text(), t.caret()), (with_two.into(), (8, 1)));
+    assert_eq!(t.caret_place(), place);
+    let added = top(&mut t, 3) - f64::from(ROW);
+    assert_eq!(t.down(), down + added);
+    t.keys("ctrl-z");
+
+    // An input method composes, further down or at the very place.
+    for line in [6, 0] {
+        t.put((0, 0));
+        ask(&mut t);
+        t.put((line, 1));
+        t.compose("ni");
+        let rows = t.rows();
+        t.answer(&two);
+        assert_eq!(t.rows().len(), rows.len() + 2);
+        assert!(t.input(|e, _, _| e.composing()));
+        t.commit("你");
+        let at = if line == 0 { 0 } else { line + 2 };
+        assert_eq!(t.caret(), (at, 4));
+        let changed = t.text().split('\n').nth(at).unwrap().to_owned();
+        assert_eq!(changed, format!("a你{}", line + 1));
+        t.keys("ctrl-z ctrl-z");
+        assert_eq!(t.text(), text);
+    }
+    // It composes over a part that it has named, which moves too.
+    t.put((6, 2));
+    ask(&mut t);
+    t.input(|e, window, cx| {
+        e.replace_and_mark_text_in_range(Some(0..1), "x", None, window, cx);
+    });
+    let (spot, _) = t.host.asked.borrow_mut().pop().unwrap();
+    let above = read(&*t.host, |e| e.spot_after(0)).unwrap();
+    assert_ne!(spot, above);
+    t.input(|e, window, cx| e.insert_pictures(above, two.to_vec(), window, cx));
+    t.commit("y");
+    assert_eq!(t.text(), with_two.replace("a7", "y7"));
+
+    // None was good, and a note that cannot be edited any more.
+    let left = t.text();
+    ask(&mut t);
+    t.answer(&[]);
+    ask(&mut t);
+    t.host.editable.set(false);
+    t.answer(&two);
+    assert_eq!(t.text(), left);
+}
+
+/// REQ-1120.
+#[gpui::test]
+fn a_press_on_a_picture(cx: &mut TestAppContext) {
+    // Each row of text is 17 high.
+    let mut t = Test::new(cx, "one\n!100x68\ntwo", 40, 20.0);
+    let scale = t.cx.update(|window, _| window.scale_factor());
+    let (wide, high) = (100.0 / scale, 68.0 / scale);
+    let told = t.told();
+    for x in [2.0, wide - 2.0] {
+        t.put((0, 0));
+        t.click(point(px(x), px(ROW + high / 2.0)), 1);
+        assert_eq!((t.selected(), t.quads()), ([(1, 0), (1, 1)], 1));
+    }
+    assert_eq!(told.take(), []);
+    t.click(point(px(wide / 2.0), px(ROW + high / 2.0)), 2);
+    assert_eq!(
+        told.take(),
+        [NoteEditorEvent::OpenPicture(picture(100, 68))]
+    );
+    assert_eq!(t.selected(), [(1, 0), (1, 1)]);
+    // Beside it is the caret's place after it.
+    let beside = point(px(wide + 20.0), px(ROW + high / 2.0));
+    t.click(beside, 1);
+    assert_eq!(t.caret(), (1, 1));
+    t.click(beside, 2);
+    assert_eq!(told.take(), []);
+    // A drag from it takes the text with it.
+    t.press(point(px(5.0), px(ROW + 5.0)), 1, Modifiers::none());
+    let to = point(px(2.2 * t.em), px(5.0));
+    t.drag(to);
+    assert_eq!(t.selected(), [(1, 1), (0, 2)]);
+    t.release(to);
+    t.click(point(px(5.0), px(ROW + 5.0)), 1);
+    t.keys("alt-up");
+    assert_eq!(t.text(), "!100x68\none\ntwo");
+    t.keys("delete");
+    assert_eq!(t.text(), "one\ntwo");
+    t.keys("ctrl-z");
+    assert_eq!(t.text(), "!100x68\none\ntwo");
+
+    // One that is only partly in sight does not move away from under the pointer.
+    let mut t = Test::new(cx, "one\n!100x68\ntwo", 40, 2.0);
+    let told = t.told();
+    t.click(point(px(5.0), px(ROW + 5.0)), 2);
+    assert_eq!((t.down(), t.selected()), (0.0, [(1, 0), (1, 1)]));
+    assert_eq!(told.take().len(), 1);
+}
+
+#[gpui::test]
+fn two_pictures_do_not_touch(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, "!40x20\n!40x20\na", 40, 20.0);
+    let extents = t.input(|e, _, _| [0, 1, 2].map(|line| e.layout.extent(At { line, row: 0 })));
+    assert_eq!(extents[0].0, 0.0);
+    assert_eq!(extents[1].0, extents[0].1 + f64::from(SIZE) / 2.0);
+    // A press between them is one on neither.
+    let told = t.told();
+    t.click(point(px(5.0), px(extents[0].1 as f32 + 2.0)), 2);
+    assert_eq!(told.take(), []);
+}
+
+/// REQ-1119: read once, and made again only for another size.
+#[gpui::test]
+fn a_picture_is_read_when_it_is_in_sight(cx: &mut TestAppContext) {
+    let text = "!50x17\none\ntwo\nthree\nfour\nfive\nsix\nseven\n!200x100";
+    let mut t = Test::new(cx, text, 10, 4.0);
+    assert_eq!(t.reads(), [50]);
+    t.put((1, 0));
+    t.typed("x");
+    t.keys("down up");
+    assert_eq!(t.reads(), [0u8; 0]);
+    t.keys("ctrl-end");
+    assert_eq!(t.reads(), [200]);
+    t.keys("ctrl-home ctrl-end");
+    assert_eq!(t.reads(), [0u8; 0]);
+    t.resize(9, 4.0);
+    assert_eq!(t.reads(), [200], "it is as wide as the note");
+    t.keys("ctrl-home");
+    assert_eq!(t.reads(), [0u8; 0], "this one is as large as before");
+    // A file that was changed may say two sizes of one copy: 306 has the digest of 50. Each is made once.
+    t.host.editor.replace(Some(note("!50x17\n!306x17")));
+    t.input(|e, _, cx| e.show_another(cx));
+    assert_eq!(t.reads(), [50]);
+}
+
+/// REQ-1122.
+#[gpui::test]
+fn a_picture_whose_copy_is_missing(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, "one", 40, 20.0);
+    t.host.missing.lock().unwrap().insert(4);
+    t.host.editor.replace(Some(note("one\n!4x3\ntwo")));
+    t.input(|e, _, cx| e.show_another(cx));
+    assert_eq!(t.reads(), [4]);
+    // There is room to say so, and the note is as usable as before.
+    let (_, height) = t.input(|e, _, _| e.layout.extent(At { line: 1, row: 0 }));
+    assert_eq!(height, f64::from(ROW) * 2.0);
+    let told = t.told();
+    t.click(point(px(SIZE * 7.0), px(ROW * 2.0)), 2);
+    assert_eq!((t.selected(), told.take()), ([(1, 0), (1, 1)], vec![]));
+    t.put((2, 3));
+    t.typed("x");
+    assert_eq!(t.reads(), [0u8; 0], "it is not looked for all the time");
+    // The same picture is put in once more, and its copy is there again.
+    t.host.missing.lock().unwrap().clear();
+    t.input(|e, _, cx| e.add_pictures(vec![Source::Pasted(vec![])], cx));
+    t.answer(&[picture(4, 3)]);
+    assert_eq!(t.reads(), [4]);
+    let (_, height) = t.input(|e, _, _| e.layout.extent(At { line: 1, row: 0 }));
+    assert!(height < f64::from(ROW));
+}
+
+/// REQ-1116: files that are dropped go after the line under the pointer.
+#[gpui::test]
+fn files_are_dropped(cx: &mut TestAppContext) {
+    use gpui::FileDropEvent;
+    let mut t = Test::new(cx, "one\ntwo\nthree", 40, 10.0);
+    let dropping = |t: &mut Test| t.input(|e, _, _| e.dropping);
+    let over = |t: &mut Test, at| {
+        t.cx.simulate_event(FileDropEvent::Pending { position: at });
+        t.cx.run_until_parked();
+    };
+    let second = t.point(1.0, 1.0);
+    let enter = || FileDropEvent::Entered {
+        position: second,
+        paths: files(&["a.png", "b.png"]),
+    };
+    t.cx.simulate_event(enter());
+    over(&mut t, second);
+    assert_eq!(dropping(&mut t), Some(1));
+    let below = t.point(1.0, 8.0);
+    over(&mut t, below);
+    assert_eq!(dropping(&mut t), Some(2));
+    let outside = t.point(1.0, 12.0);
+    over(&mut t, outside);
+    assert_eq!(dropping(&mut t), None);
+    over(&mut t, second);
+    t.cx.simulate_event(FileDropEvent::Exited);
+    t.cx.run_until_parked();
+    assert_eq!(dropping(&mut t), None);
+
+    t.put((0, 0));
+    let drop_there = |t: &mut Test| {
+        t.cx.simulate_event(enter());
+        t.cx.simulate_event(FileDropEvent::Submit { position: second });
+        t.cx.run_until_parked();
+    };
+    drop_there(&mut t);
+    assert_eq!(dropping(&mut t), None);
+    let sources = t.host.asked.borrow()[0].1.len();
+    assert_eq!((sources, t.caret()), (2, (0, 0)));
+    t.answer(&[picture(30, 20), picture(40, 20)]);
+    assert_eq!(t.text(), "one\ntwo\n!30x20\n!40x20\nthree");
+    assert_eq!(t.caret(), (3, 1));
+    t.host.editable.set(false);
+    drop_there(&mut t);
+    assert!(t.host.asked.borrow().is_empty());
 }
 
 /// Only what changed is laid out again, and that must come to the same as all of it.
@@ -1848,7 +2233,7 @@ fn typing_in_a_long_note() {
                 let end = match e.layout.line(at.line).unwrap().what(at.row) {
                     // A blank at the end of a row may stand past it.
                     Row::Words { range, text, .. } => range.start + text.trim_end().len(),
-                    Row::Picture(_) => 0,
+                    Row::Picture(..) => 0,
                 };
                 widest = widest.max(f32::from(e.layout.x_of(at, end, window)));
                 next = e.layout.down(at);
