@@ -648,25 +648,40 @@ fn a_part_named_while_composing(cx: &mut TestAppContext) {
             assert_eq!(t.text(), text, "one step");
         }
     }
-    // A part of it is composed again with what is beside it: that part was never committed.
-    for (range, left) in [(0..2, "aybc"), (2..4, "axbc")] {
+    // So it is when a part of it is composed again, or only what is beside it, once and then again.
+    for (first, second, rows, after) in [
+        (0..2, 0..1, "zybc", "Zybc"),
+        (2..4, 2..3, "axzc", "axZc"),
+        (4..5, 0..1, "zxyb1", "Zxyb1"),
+        (0..1, 2..4, "1xzc", "1xZc"),
+    ] {
         let mut t = Test::new(cx, "abc", 40, 10.0);
         t.put((0, 1));
-        t.compose("xy");
-        t.input(|e, window, cx| {
-            e.replace_and_mark_text_in_range(Some(range), "z", None, window, cx);
-        });
-        t.compose("");
-        assert_eq!(t.text(), left);
-        assert_eq!(t.caret(), (0, 2));
+        for commit in [false, true] {
+            t.compose("xy");
+            for (range, new) in [(first.clone(), "1"), (second.clone(), "z")] {
+                t.input(|e, window, cx| {
+                    e.replace_and_mark_text_in_range(Some(range), new, None, window, cx);
+                });
+                assert_eq!(t.text(), "abc");
+            }
+            assert_eq!(t.rows(), [rows]);
+            t.commit(if commit { "Z" } else { "" });
+            if !commit {
+                assert_eq!((t.text(), t.caret()), ("abc".into(), (0, 1)));
+            }
+        }
+        assert_eq!(t.text(), after);
+        t.keys("ctrl-z");
+        assert_eq!(t.text(), "abc", "one step");
     }
     // Line ends of an input method are blanks until it commits them, and the part beside them is found.
-    for (part, rest, text) in [
-        (4..5, "Ax\nyB", "Ax\nyZ"),
-        (0..1, "Ax\nyB", "Zx\nyB"),
-        (0..3, "AyB", "ZyB"),
-        (0..2, "A\nyB", "Z\nyB"),
-        (2..5, "AxB", "AxZ"),
+    for (part, text) in [
+        (4..5, "Ax\nyZ"),
+        (0..1, "Zx\nyB"),
+        (0..3, "ZyB"),
+        (0..2, "Z\nyB"),
+        (2..5, "AxZ"),
     ] {
         let mut t = Test::new(cx, "AB", 40, 10.0);
         t.put((0, 1));
@@ -681,7 +696,7 @@ fn a_part_named_while_composing(cx: &mut TestAppContext) {
         t.input(|e, window, cx| {
             e.replace_and_mark_text_in_range(Some(part.clone()), "Z", None, window, cx);
         });
-        assert_eq!(t.text(), rest, "{part:?}");
+        assert_eq!(t.text(), "AB", "{part:?}");
         t.input(|e, window, cx| e.unmark_text(window, cx));
         assert_eq!(t.text(), text, "{part:?}");
         // The same when it is put in at once.
@@ -690,6 +705,29 @@ fn a_part_named_while_composing(cx: &mut TestAppContext) {
         t.compose("x\r\ny");
         t.input(|e, window, cx| e.replace_text_in_range(Some(part.clone()), "Z", window, cx));
         assert_eq!(t.text(), text, "{part:?}");
+    }
+    // The caret is after what came last, also when some of the text is after that.
+    for (part, caret) in [
+        (0..1, (0, 1)),
+        (4..5, (1, 2)),
+        (0..2, (0, 1)),
+        (2..5, (0, 3)),
+    ] {
+        for composes in [false, true] {
+            let mut t = Test::new(cx, "AB", 40, 10.0);
+            t.put((0, 1));
+            t.compose("x\r\ny");
+            t.input(|e, window, cx| {
+                let part = Some(part.clone());
+                if composes {
+                    e.replace_and_mark_text_in_range(part, "Z", None, window, cx);
+                    e.replace_text_in_range(None, "Z", window, cx);
+                } else {
+                    e.replace_text_in_range(part, "Z", window, cx);
+                }
+            });
+            assert_eq!(t.caret(), caret, "{part:?}, composes: {composes}");
+        }
     }
     // It ends the same way whoever commits it.
     let mut t = Test::new(cx, "", 40, 10.0);
@@ -726,11 +764,33 @@ fn a_change_while_composing(cx: &mut TestAppContext) {
         e.change(heading, cx);
     });
     assert_eq!(t.text(), "# a甲乙丙c");
-    // What a composition stands in the place of is not seen, so it is not cut either.
+    // What a composition stands in the place of is not seen, so it is not cut either: only what is selected in the text.
     t.select((0, 0), (0, 1));
-    t.compose("丁");
-    t.input(|e, _, cx| e.cut(cx));
-    assert_eq!(t.text(), "# 丁甲乙丙c");
+    for (selected, rows, composing) in [
+        (2..2, "丁戊甲乙丙c", true),
+        (0..1, "戊甲乙丙c", true),
+        (0..2, "a甲乙丙c", false),
+    ] {
+        t.input(|e, window, cx| {
+            e.replace_and_mark_text_in_range(None, "丁戊", Some(selected), window, cx);
+            e.cut(cx);
+            assert_eq!(e.composing(), composing);
+        });
+        assert_eq!(
+            (t.text(), t.rows()),
+            ("# a甲乙丙c".into(), vec![rows.into()])
+        );
+    }
+    let cut = t.cx.read_from_clipboard().unwrap().text();
+    assert_eq!(cut.as_deref(), Some("丁戊"));
+    // A composition that is too long takes the change with it: the note is not what the person saw.
+    let mut t = Test::new(cx, "ab", 4000, 10.0);
+    t.input(|e, window, cx| {
+        let long = "a".repeat(TEXT_LIMIT);
+        e.replace_and_mark_text_in_range(Some(0..1), &long, None, window, cx);
+        EntityInputHandler::paste(e, ClipboardItem::new_string("Z".into()), window, cx);
+    });
+    assert_eq!(t.text(), "ab");
 }
 
 /// What is selected in what is composed looks so, and is what is copied. What it stands in the place of is neither.
@@ -837,6 +897,41 @@ fn a_part_beside_the_composition_is_replaced_in_one_edit(cx: &mut TestAppContext
         }
         assert!(t.text() == text);
     }
+}
+
+/// The same while it is composed: nothing in between counts.
+#[gpui::test]
+fn a_part_composed_again_in_a_full_note(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, &"a".repeat(TEXT_LIMIT), 4000, 10.0);
+    t.keys("ctrl-end");
+    t.compose("bc");
+    t.input(|e, window, cx| {
+        let range = TEXT_LIMIT - 2..TEXT_LIMIT + 1;
+        e.replace_and_mark_text_in_range(Some(range), "x", None, window, cx);
+        e.unmark_text(window, cx);
+    });
+    assert_eq!(t.text().len(), TEXT_LIMIT);
+    assert!(t.text().ends_with("aaxc"));
+}
+
+/// Both questions about places are of the note as it is about to be scrolled.
+#[gpui::test]
+fn a_place_before_the_frame_that_follows_the_caret(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, "one\ntwo", 40, 1.0);
+    t.input(|e, window, cx| {
+        let event = KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("ctrl-end").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        e.on_key_down(&event, window, cx);
+        let bounds = e.bounds.unwrap();
+        let caret = e.bounds_for_range(3..3, bounds, window, cx).unwrap();
+        assert_eq!(
+            e.character_index_for_point(caret.center(), window, cx),
+            Some(3)
+        );
+    });
 }
 
 /// Composing over most of a long note makes it short at once, before the next frame scrolls back.
@@ -1569,7 +1664,11 @@ fn typing_in_a_long_note() {
         println!("{name}: laid out in {first:?}");
         measure(&mut t, "typed at the beginning", &mut |t| t.typed("x"));
         measure(&mut t, "composed", &mut |t| t.compose("ni'hao"));
-        measure(&mut t, "committed", &mut |t| t.commit("你"));
+        t.commit("");
+        measure(&mut t, "composed and committed", &mut |t| {
+            t.compose("ni'hao");
+            t.commit("你");
+        });
         measure(&mut t, "Enter", &mut |t| t.keys("enter"));
         measure(&mut t, "Down", &mut |t| t.keys("down"));
         t.keys("ctrl-end");

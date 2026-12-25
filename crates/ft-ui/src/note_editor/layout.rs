@@ -95,9 +95,14 @@ pub(super) struct Composed {
 }
 
 impl Composed {
-    /// A line end in `typed` ends no line before it is committed. A blank stands for it, which is as long.
-    pub fn new(lines: &[Line], selection: Selection, typed: &str) -> Composed {
-        let typed = &*typed.replace('\n', " ");
+    /// `typed` goes in the place of the selection, with what is before and after it there. A line end in them ends no line
+    /// before it is committed. A blank stands for it, which is as long.
+    pub fn new(
+        lines: &[Line],
+        selection: Selection,
+        [before, typed, after]: [&str; 3],
+    ) -> Composed {
+        let typed = [before, typed, after].concat().replace('\n', " ");
         let (from, to) = selection.ends();
         let (first, last) = (&lines[from.line], &lines[to.line]);
         let head = first.words().map_or("", |w| &w.text[..from.at]);
@@ -131,8 +136,8 @@ impl Composed {
         Composed {
             over: from.line..to.line + 1,
             line,
-            text: [head, typed, tail].concat(),
-            at: head.len(),
+            text: [head, &typed, tail].concat(),
+            at: head.len() + before.len(),
             mark,
             owner,
             kept: [
