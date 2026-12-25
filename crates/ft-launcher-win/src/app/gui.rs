@@ -839,9 +839,9 @@ fn on_event(event: InputEvent, at: u32) {
                 dispatch(Event::PinShifted { back });
             }
         }
-        InputEvent::PinDragged { key, to } => {
+        InputEvent::PinDragged { key, to, stamp } => {
             if !open {
-                dispatch(Event::PinDragged { key: EntryKey::new(key), to: EntryKey::new(to) });
+                dispatch(Event::PinDragged { key: EntryKey::new(key), to: EntryKey::new(to), stamp });
             }
         }
         InputEvent::Scrolled(lines) => scrolled(lines),

@@ -5722,7 +5722,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     }
     let extent = Extent { top: v.top, shown: n, total: v.lines.len() };
     let hint = a.ask_offered().map(|p| ("Ctrl+Enter", p.name.clone()));
-    Scene { lines, extent, chip, shown, hint, ..Scene::default() }
+    Scene { lines, extent, chip, shown, hint, pins_stamp: v.pins_stamp(), ..Scene::default() }
 }
 
 pub fn status_text(s: Status) -> String {

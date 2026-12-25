@@ -4,6 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
 pub use ft_actions_core::action::{Action, Failure, Outcome as ActionOutcome, Power};
@@ -256,6 +257,13 @@ impl View {
     /// The pick of the pinned icon with this key; `None` where none shows it.
     pub fn pinned_pick(&self, key: &EntryKey) -> Option<usize> {
         self.picks().take(self.pins.len()).position(|(_, p)| p.pin_key().as_ref() == Some(key))
+    }
+
+    /// A number that is another one whenever other picks are pinned or in another order: what a drag was seen on.
+    pub fn pins_stamp(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.picks().take(self.pins.len()).for_each(|(_, p)| p.pin_key().hash(&mut h));
+        h.finish()
     }
 
     /// What tells this pinned entry from the others where its name does not: what its result row would say, else where it
@@ -556,8 +564,9 @@ pub enum Event {
     PinToggled,
     /// Moves the selected pinned icon one place, to the front when `back` (REQ-63).
     PinShifted { back: bool },
-    /// The person dragged the pinned pick of this key to the place of the one of the key `to` (REQ-63).
-    PinDragged { key: EntryKey, to: EntryKey },
+    /// The person dragged the pinned pick of this key to the place of the one of the key `to` (REQ-63), on pins of this
+    /// stamp ([`View::pins_stamp`]): once others are pinned it moves nothing.
+    PinDragged { key: EntryKey, to: EntryKey, stamp: u64 },
     WindowMenu,
     WindowMenuChosen(WindowItem),
     /// The window lost activation (REQ-03).
@@ -1232,9 +1241,9 @@ impl Session {
                     }
                 }
             }
-            Event::PinDragged { key, to } => {
+            Event::PinDragged { key, to, stamp } => {
                 let places = self.view.pinned_pick(&key).zip(self.view.pinned_pick(&to));
-                if let Some((from, to)) = places.filter(|_| self.visible) {
+                if let Some((from, to)) = places.filter(|_| self.visible && stamp == self.view.pins_stamp()) {
                     self.move_pin(from, to, &mut out);
                 }
             }

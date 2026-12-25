@@ -221,8 +221,13 @@ fn the_pin_key_leaves_other_picks_alone() {
     let mut h = with(&["A08"], &[]);
     h.ev(Event::Deactivated);
     assert!(h.ev(Event::PinToggled).is_empty());
-    assert!(h.ev(Event::PinDragged { key: h.key_of("A08"), to: h.key_of("A08") }).is_empty());
+    assert!(drag(&mut h, "A08", "A08").is_empty());
     assert_eq!(h.s.user().pinned.len(), 1);
+}
+
+fn drag(h: &mut Harness, name: &str, to: &str) -> Vec<Effect> {
+    let (key, to, stamp) = (h.key_of(name), h.key_of(to), h.s.view().pins_stamp());
+    h.ev(Event::PinDragged { key, to, stamp })
 }
 
 /// REQ-63: by the keys one place at a time, stopping at the ends, and by a drag to any place.
@@ -240,7 +245,7 @@ fn pins_move_by_key_and_by_drag() {
         "already last"
     );
     assert_eq!(h.labels(Section::Pinned), ["A03", "A02", "A08"]);
-    h.ev(Event::PinDragged { key: h.key_of("A08"), to: h.key_of("A03") });
+    drag(&mut h, "A08", "A03");
     assert_eq!(
         (h.labels(Section::Pinned), on(&h)),
         (strs(&["A08", "A03", "A02"]), "A08".into())
@@ -250,7 +255,7 @@ fn pins_move_by_key_and_by_drag() {
         "already first"
     );
     // Neither a place that is not there nor a recent row moves anything.
-    assert!(h.ev(Event::PinDragged { key: h.key_of("A08"), to: h.key_of("A01") }).is_empty());
+    assert!(drag(&mut h, "A08", "A01").is_empty());
     h.key(Key::Down);
     assert!(h.ev(Event::PinShifted { back: true }).is_empty());
     assert_eq!(h.labels(Section::Pinned), ["A08", "A03", "A02"]);
@@ -263,7 +268,7 @@ fn a_move_counts_what_shows() {
     let hidden = h.key_of("A03");
     h.ev(Event::DisabledEntries([hidden.clone()].into()));
     assert_eq!(h.labels(Section::Pinned), ["A08", "A02"]);
-    h.ev(Event::PinDragged { key: h.key_of("A08"), to: h.key_of("A02") });
+    drag(&mut h, "A08", "A02");
     assert_eq!(h.labels(Section::Pinned), ["A02", "A08"]);
     assert_eq!(
         h.s.user().pinned,
