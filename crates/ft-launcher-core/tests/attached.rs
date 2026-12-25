@@ -209,7 +209,7 @@ fn k12_backspace_removes_the_attachment() {
     let fx = h.key(Key::Backspace);
     assert!(fx.contains(&Effect::Redraw));
     assert!(h.s.attachment().is_none());
-    assert_eq!(h.s.view().lines[0], Line::Header(Section::Pinned));
+    assert_eq!(h.s.view().lines[0], Line::Pins { from: 0, len: 1 });
     assert_eq!(h.picks(), ["readme.txt"]);
 }
 

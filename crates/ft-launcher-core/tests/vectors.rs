@@ -37,7 +37,8 @@ fn check_m(id: &str) {
         // With something pinned, exactly that is shown, not the catalog.
         let key = h.key_of("A08");
         h.ev(Event::Command(Command::Pin(key)));
-        assert_eq!(h.s.view().lines, vec![Line::Header(Section::Pinned), Line::Row(0)], "{id}");
+        assert_eq!(h.s.view().lines, vec![Line::Pins { from: 0, len: 1 }], "{id}");
+        assert_eq!(h.s.view().pins, vec![Line::Row(0)], "{id}");
         assert_eq!(h.labels(Section::Pinned), vec!["A08".to_string()], "{id}");
     } else if row.must.is_empty() && row.must_not.len() == h.rows.len() {
         // M-26: an explicit empty state.
@@ -155,16 +156,14 @@ fn pinned_and_recent(upto: usize) {
         assert_eq!(p, strs(pinned), "P-{n:02} pinned");
         assert_eq!(r, strs(recent), "P-{n:02} recent");
         let mut lines = Vec::new();
-        let mut row = 0;
-        for (section, list) in [(Section::Pinned, pinned), (Section::Recent, recent)] {
-            if !list.is_empty() {
-                lines.push(Line::Header(section));
-                for _ in list.iter() {
-                    lines.push(Line::Row(row));
-                    row += 1;
-                }
-            }
+        if !pinned.is_empty() {
+            lines.push(Line::Pins { from: 0, len: pinned.len() });
         }
+        if !recent.is_empty() {
+            lines.push(Line::Header(Section::Recent));
+            lines.extend((0..recent.len()).map(|k| Line::Row(pinned.len() + k)));
+        }
+        assert_eq!(h.s.view().pins, (0..pinned.len()).map(Line::Row).collect::<Vec<_>>(), "P-{n:02} pinned icons");
         if lines.is_empty() {
             lines.push(Line::Status(Status::Guide { loading: false }));
         }

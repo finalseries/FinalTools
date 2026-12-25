@@ -95,7 +95,15 @@ pub struct Entry {
     pub broken: bool,
 }
 
+/// What stands after the name of an entry whose target is gone.
+pub const BROKEN: &str = "（已失效）";
+
 impl Entry {
+    /// The name as it shows where there is one text for all of it, with the mark of a target that is gone.
+    pub fn shown_name(&self) -> String {
+        format!("{}{}", self.name.display, if self.broken { BROKEN } else { "" })
+    }
+
     pub fn is_system(&self) -> bool {
         self.source.is_some()
     }
@@ -311,7 +319,7 @@ fn entry_from(it: &RawItem, display: &str, identity: &str) -> Entry {
     }
 }
 
-fn detail_of(e: &Entry) -> String {
+pub(crate) fn detail_of(e: &Entry) -> String {
     match (&e.location, &e.launch) {
         (Some(p), _) => p.clone(),
         (None, LaunchTarget::Packaged { app_id }) => app_id.clone(),

@@ -2,7 +2,7 @@
 
 use ft_common::placement as shared;
 pub use ft_common::placement::{
-    primary_index, slot_at, slot_rect, window_height, Dpi, MonitorInfo, PlaceInput, Placement, PointPx, RectPx, SurfaceSpec,
+    pins_across, pins_left, primary_index, slot_at, slot_rect, window_height, Dpi, MonitorInfo, PlaceInput, Placement, PointPx, RectPx, SurfaceSpec,
 };
 
 use crate::settings::SummonPosition;

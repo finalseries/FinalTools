@@ -3,7 +3,8 @@ use ft_actions_core::registry::Named;
 use ft_launcher_core::{
     catalog::EntryKey,
     placement::{Dpi, MonitorInfo, PlaceInput, RectPx},
-    session::{Action, ActionOutcome, Effect, Event, Extension, Key, MenuItem, Section, Session},
+    session::{Action, ActionOutcome, Command, Effect, Event, Extension, Key, MenuItem, Notice, Pick, Section, Session},
+    settings::Settings,
 };
 
 fn summon(s: &mut Session) {
@@ -74,9 +75,14 @@ fn extension_hides_first_learns_on_dispatch_and_keeps_pins_while_disabled() {
     assert!(matches!(menu.last(), Some(Effect::ShowMenu { items, .. }) if items == &[MenuItem::Pin, MenuItem::RemoveFromRecents]));
     s.handle(7, Event::MenuChosen { key: key.clone(), item: MenuItem::Pin });
     assert_eq!(s.view().extensions[0].section, Section::Pinned);
+    let stamp = s.pins_stamp();
     s.replace_extensions([], None);
     assert!(s.view().extensions.is_empty());
     assert!(s.user().pinned.contains(key));
+    // What the next frame shows has its own stamp, which an event that changes no pin leaves.
+    let next = s.pins_stamp();
+    s.handle(7, Event::Scrolled(1));
+    assert!(next > stamp && s.pins_stamp() == next);
     s.replace_extensions([capture()], None);
     assert_eq!(s.view().extensions[0].section, Section::Pinned);
     s.handle(8, Event::RowMenu(0));
@@ -84,9 +90,39 @@ fn extension_hides_first_learns_on_dispatch_and_keeps_pins_while_disabled() {
     assert_eq!(s.view().extensions[0].section, Section::Recent);
 }
 
+/// Two of one name, which are nowhere, are told apart by their numbers; one of another name needs none.
+#[test]
+fn pinned_extensions_of_one_name_have_numbers() {
+    let mut s = session();
+    let of = |key: &str, display| Extension { key: EntryKey::new(key), display, aliases: &[], glyph: 'x', leads: &[] };
+    let all = [of("a", "翻译"), of("b", "截图"), of("c", "翻译")];
+    s.replace_extensions(all.clone(), None);
+    for e in &all {
+        s.handle(3, Event::Command(Command::Pin(e.key.clone())));
+    }
+    assert_eq!(s.view().pins.len(), 3);
+    assert_eq!([0, 1, 2].map(|n| s.view().pinned_detail(n)), [Some("(1)"), None, Some("(3)")]);
+}
+
+/// REQ-66: one pinned from its menu where the pinned area is full is kept, and the notice says why it does not show.
+#[test]
+fn an_extension_pinned_past_the_limit_is_told() {
+    let mut s = session();
+    let of = |key: &str, display| Extension { key: EntryKey::new(key), display, aliases: &[], glyph: 'x', leads: &[] };
+    s.replace_extensions([of("a", "翻译"), of("b", "取色")], None);
+    s.handle(3, Event::SettingsChanged(Settings { pinned_limit: 1, ..Settings::default() }));
+    s.handle(3, Event::Command(Command::Pin(EntryKey::new("a"))));
+    s.handle(4, Event::TextChanged("取色".into()));
+    let at = s.view().picks().position(|(_, p)| matches!(p, Pick::Extension(_))).unwrap();
+    s.handle(5, Event::RowMenu(at));
+    let told = |effects: &[Effect]| effects.iter().any(|e| *e == Effect::Notify(Notice::PinnedPastLimit { name: "取色".into(), limit: 1 }));
+    let effects = s.handle(6, Event::MenuChosen { key: EntryKey::new("b"), item: MenuItem::Pin });
+    assert!(told(&effects), "{effects:?}");
+    assert!(s.user().pinned.contains(&EntryKey::new("b")));
+}
+
 #[test]
 fn the_leading_extension_is_first_whatever_was_learned() {
-    use ft_launcher_core::session::Pick;
     let mut s = session();
     s.replace_extensions([capture()], None);
     let first = |s: &Session| matches!(s.view().pick(0), Some(Pick::Extension(e)) if e.extension.key == capture().key);

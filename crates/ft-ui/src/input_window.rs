@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
-use ft_common::placement::LAUNCHER_SURFACE;
+use ft_common::placement::{pins_left, LAUNCHER_SURFACE, PIN_CELL_DIP, PIN_MARGIN_DIP};
 use ft_prefs_core::palette::Palette;
 use gpui::{
     canvas, div, img, point, prelude::*, px, size, AnyElement, App, AsyncApp, Bounds, Context, DispatchPhase, Entity, FontWeight,
@@ -34,15 +34,27 @@ pub use crate::bar::MARGIN;
 /// The brand logo's side.
 pub use crate::bar::LOGO;
 /// An entry's icon and an action's glyph box.
-pub const ICON: f32 = 28.0;
+pub const ICON: f32 = 24.0;
 /// Where a line's texts start.
-const TEXT_LEFT: f32 = 56.0;
+const TEXT_LEFT: f32 = 52.0;
+/// The box of a pinned icon, in the middle of its cell, and how far it stands off the top of its line.
+const PIN_CELL: f32 = PIN_CELL_DIP as f32;
+const PIN_BOX: f32 = 36.0;
+const PIN_TOP: f32 = 1.0;
+/// The tray the pinned icons lie on: what it leaves free under its last line.
+const PIN_TRAY_GAP: f32 = 2.0;
+/// The dot under the selected one.
+const PIN_DOT: f32 = 4.0;
+/// How far the pointer goes with the button down before it moves a pinned icon, and how far off the icons it may be let
+/// go for the icon to stay moved.
+const DRAG_FROM: f32 = 5.0;
+const DRAG_OFF: f32 = LINE_HEIGHT;
 /// The input box's narrowest width with the logo beside it: ten characters of its font. A narrower window (a work
 /// area narrower than the launcher, WIN-06) shows no logo.
 const LOGO_MIN_FIELD: f32 = 10.0 * FIELD_FONT;
 const NAME_FONT: f32 = 14.0;
 const SMALL_FONT: f32 = 12.0;
-const GLYPH_SIZE: f32 = 18.0;
+const GLYPH_SIZE: f32 = 17.0;
 /// What the empty box says while it is the launcher's own; an open plug-in's box says nothing.
 const PLACEHOLDER: &str = "搜索应用和动作";
 
@@ -67,10 +79,34 @@ pub enum Line {
     /// A text for the whole line: the empty state, the guide, a confirm step's question.
     Status(String),
     /// An entry: its icon (`None` draws the placeholder, REQ-25), its name, and under it the alias the match went
-    /// through or the detail that tells same-named entries apart.
-    Row { selected: bool, name: Marked, second: Option<Marked>, flag: Option<String>, icon: Option<Picture> },
+    /// through or the detail that tells same-named entries apart. `pinned` marks a found one that is pinned.
+    Row { selected: bool, name: Marked, second: Option<Marked>, flag: Option<String>, icon: Option<Picture>, pinned: bool },
     /// An action (03's REQ-304): a glyph of the system's icon font where an entry has its icon.
-    Action { selected: bool, name: Marked, second: Option<Marked>, glyph: char },
+    Action { selected: bool, name: Marked, second: Option<Marked>, glyph: char, pinned: bool },
+    /// Pinned icons side by side (01's REQ-61, REQ-66), the first of them pinned pick `from`. The longest of these lines
+    /// holds `across`; `first` and `last` say where the tray under all of them starts and ends.
+    Pins { from: usize, across: usize, icons: Vec<Pin>, first: bool, last: bool },
+}
+
+/// A pinned icon; its name shows at the end of the input row while it is selected or under the pointer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pin {
+    /// What tells it from every other one; two may have the same name.
+    pub key: String,
+    pub selected: bool,
+    pub name: String,
+    /// What tells it from another of the same name, for the person.
+    pub detail: Option<String>,
+    pub face: Face,
+    /// What it opens is not there any more: drawn faint.
+    pub gone: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Face {
+    /// `None` draws the placeholder (REQ-25).
+    Icon(Option<Picture>),
+    Glyph(char),
 }
 
 /// What a frame showed that the host waits to hear about (03's REQ-311: a confirm step can be chosen only once it
@@ -101,6 +137,8 @@ pub struct Scene {
     pub chip_close: bool,
     /// A key and what it does with the typed text, at the end of the input row; not in a window too narrow for the logo.
     pub hint: Option<(&'static str, String)>,
+    /// Another number whenever other icons are pinned or in another order, also on lines that are scrolled away.
+    pub pins_stamp: u64,
     pub shown: Shown,
     /// A plug-in's panel, drawn in the lines' place; the lines are not drawn then.
     pub panel: Option<PanelScene>,
@@ -114,6 +152,9 @@ pub struct Scene {
 pub enum Key {
     Up,
     Down,
+    /// Told only while pinned icons are drawn and the box is empty: in a text they are the caret's.
+    Left,
+    Right,
     Enter,
     /// Ctrl+Enter with no panel drawn: the typed text is for the plug-in that is asked.
     Ask,
@@ -124,7 +165,8 @@ pub enum Key {
 
 /// What the person did. A `line` is a result line of the frame on the screen, counted from the first one drawn: the
 /// line whose drawn box holds the pointer, `None` anywhere else (the input row, a strip no line covers, outside the
-/// window). What is clickable is what was drawn (03's SAFE-301).
+/// window). On a line of pinned icons, `pin` is the key of the icon whose drawn box holds it; between the icons is no line. What is
+/// clickable is what was drawn (03's SAFE-301).
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
     /// The committed text of the input box changed by the person's hand.
@@ -139,9 +181,16 @@ pub enum InputEvent {
     /// A paste key outside a composition; `files` is the host's own answer to [`InputHost::clipboard_offers_files`].
     /// With files the box pastes nothing; without, it pastes the clipboard's text itself.
     PasteKey { files: bool },
-    LeftDown { line: Option<usize>, double: bool },
-    LeftUp { line: Option<usize> },
-    RightUp { line: Option<usize> },
+    LeftDown { line: Option<usize>, pin: Option<String>, double: bool },
+    LeftUp { line: Option<usize>, pin: Option<String> },
+    RightUp { line: Option<usize>, pin: Option<String> },
+    /// Ctrl+P: pin the selected line, or unpin it.
+    PinToggled,
+    /// Ctrl+Shift+Left or Right on an empty box while pinned icons are drawn.
+    PinShifted { back: bool },
+    /// The pinned icon with this key was dragged to the place of the one with the key `to`, in a frame of this stamp
+    /// ([`Scene::pins_stamp`]).
+    PinDragged { key: String, to: String, stamp: u64 },
     /// The wheel turned: the lines are to move by this many, down when above 0. Told only while there are lines that do
     /// not show.
     Scrolled(i32),
@@ -181,6 +230,149 @@ struct Shared {
     pointer: Pointer,
     wheel: Wheel,
     pending_palette: Cell<Option<Palette>>,
+    /// The pinned icon under the pointer, and the one the button went down on.
+    over: Cell<Option<usize>>,
+    drag: Cell<Option<Drag>>,
+    /// An icon was dragged since the right button went down: letting that go opens no menu, whichever is let go first.
+    no_menu: Cell<bool>,
+}
+
+/// The button went down on pinned icon `from`; `to` is where it would be put now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Drag {
+    from: usize,
+    to: usize,
+    start: gpui::Point<Pixels>,
+    phase: Phase,
+}
+
+impl Drag {
+    /// Too far from where the button went down for a click.
+    fn far(&self, p: gpui::Point<Pixels>) -> bool {
+        f32::from(p.x - self.start.x).hypot(f32::from(p.y - self.start.y)) >= DRAG_FROM
+    }
+
+    /// As it is with the pointer at `p`, which is for the icons at `place`.
+    fn seen(self, p: gpui::Point<Pixels>, place: Option<usize>) -> Drag {
+        let phase = match self.phase {
+            Phase::Pressed if self.far(p) => Phase::Moving,
+            Phase::Click if self.far(p) => Phase::GivenUp,
+            phase => phase,
+        };
+        Drag { to: place.filter(|_| phase == Phase::Moving).unwrap_or(self.from), phase, ..self }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// A click so far.
+    Pressed,
+    /// A click so far, and no drag from here on: the wheel was turned where nothing scrolls.
+    Click,
+    Moving,
+    /// A key or the wheel gave it up, or the icons became others under it; the button is still down.
+    GivenUp,
+}
+
+impl Phase {
+    /// Let go where the button went down, it opens the icon.
+    fn clicks(self) -> bool {
+        matches!(self, Phase::Pressed | Phase::Click)
+    }
+}
+
+/// The room for a pinned icon's name and what tells it apart, and what it leaves of a narrow row.
+const HINT_ROOM: f32 = 304.0;
+const HINT_LEAVES: f32 = 84.0;
+/// Room for the key and a number, which it has in any row.
+const HINT_LEAST: f32 = 72.0;
+
+/// Where the lines of pinned icons were drawn in a frame.
+struct PinRows {
+    width: f32,
+    /// Per line of icons: the line, the pinned pick its first icon is, how many it holds, and how many the longest does.
+    rows: Vec<(usize, usize, usize, usize)>,
+    /// The icons, one line after the other, as they were drawn.
+    icons: Rc<Vec<Pin>>,
+}
+
+impl PinRows {
+    fn of(lines: &[Line], width: f32, icons: Rc<Vec<Pin>>) -> PinRows {
+        let rows = lines.iter().enumerate().filter_map(|(k, l)| if let Line::Pins { from, across, icons, .. } = l { Some((k, *from, icons.len(), *across)) } else { None });
+        PinRows { width, rows: rows.collect(), icons }
+    }
+
+    /// The icon of line `line` whose box holds `p`; the line is drawn in `at`.
+    fn cell(&self, line: usize, at: &Bounds<Pixels>, p: gpui::Point<Pixels>) -> Option<usize> {
+        let &(_, _, len, across) = self.rows.iter().find(|r| r.0 == line)?;
+        let (x, y) = (f32::from(p.x - at.origin.x) - pins_left(self.width, across), f32::from(p.y - at.origin.y) - PIN_TOP);
+        let k = (x / PIN_CELL).floor();
+        let beside = (PIN_CELL - PIN_BOX) / 2.0;
+        let inside = (0.0..PIN_BOX).contains(&y) && (beside..beside + PIN_BOX).contains(&(x - k * PIN_CELL));
+        (inside && k >= 0.0 && (k as usize) < len).then_some(k as usize)
+    }
+
+    /// The pinned pick icon `cell` of line `line` is.
+    fn pick(&self, line: usize, cell: usize) -> Option<usize> {
+        self.rows.iter().find(|r| r.0 == line).map(|r| r.1 + cell)
+    }
+
+    /// The icon of pinned pick `n`.
+    fn icon(&self, n: usize) -> Option<&Pin> {
+        self.icons.get(n.checked_sub(self.rows.first()?.1)?)
+    }
+
+    /// The pinned pick whose icon is at `p` once these lines are drawn, which each has its place for.
+    fn under(&self, p: gpui::Point<Pixels>) -> Option<usize> {
+        self.rows.iter().find_map(|&(line, from, ..)| self.cell(line, &self.frame(line), p).map(|k| from + k))
+    }
+
+    /// The box line `line` is drawn in.
+    fn frame(&self, line: usize) -> Bounds<Pixels> {
+        Bounds { origin: point(px(0.0), px(INPUT_HEIGHT + line as f32 * LINE_HEIGHT)), size: size(px(self.width), px(LINE_HEIGHT)) }
+    }
+
+    /// The place nearest to `p` for a dragged icon, beside the icons the end of their line; `None` more than [`DRAG_OFF`]
+    /// above or below them or beyond the window's sides.
+    fn place(&self, p: gpui::Point<Pixels>) -> Option<usize> {
+        let off = |b: &Bounds<Pixels>| f32::from((b.top() - p.y).max(p.y - b.bottom())).max(0.0);
+        let (row, at) = self.rows.iter().map(|r| (r, self.frame(r.0))).min_by(|a, b| off(&a.1).total_cmp(&off(&b.1)))?;
+        let &(_, from, len, across) = row;
+        let x = f32::from(p.x - at.origin.x);
+        let k = (x - pins_left(self.width, across)) / PIN_CELL;
+        (off(&at) <= DRAG_OFF && (-DRAG_OFF..=self.width + DRAG_OFF).contains(&x) && len > 0).then(|| from + (k.max(0.0) as usize).min(len - 1))
+    }
+}
+
+/// The pinned icons on these lines.
+fn pins_of(lines: &[Line]) -> impl Iterator<Item = &Pin> {
+    lines.iter().flat_map(|l| if let Line::Pins { icons, .. } = l { icons.as_slice() } else { &[] })
+}
+
+/// Draws the pinned icons as they would stand with `from` put at `to`.
+fn put(lines: &mut [Line], from: usize, to: usize) {
+    let mut all = Vec::new();
+    let mut start = None;
+    for l in lines.iter_mut() {
+        if let Line::Pins { from, icons, .. } = l {
+            start.get_or_insert(*from);
+            all.push(std::mem::take(icons));
+        }
+    }
+    let sizes: Vec<usize> = all.iter().map(Vec::len).collect();
+    let mut icons: Vec<Pin> = all.into_iter().flatten().collect();
+    let start = start.unwrap_or(0);
+    if let (Some(a), Some(b)) = (from.checked_sub(start), to.checked_sub(start)) {
+        if a < icons.len() && b < icons.len() {
+            let icon = icons.remove(a);
+            icons.insert(b, icon);
+        }
+    }
+    let mut icons = icons.into_iter();
+    let rows = lines.iter_mut().filter_map(|l| if let Line::Pins { icons, .. } = l { Some(icons) } else { None });
+    for (row, size) in rows.zip(sizes) {
+        *row = icons.by_ref().take(size).collect();
+    }
 }
 
 impl Shared {
@@ -188,6 +380,27 @@ impl Shared {
     fn comes_up(&self) {
         self.pointer.comes_up();
         self.wheel.comes_up();
+        self.over.set(None);
+        self.drag.set(None);
+        self.no_menu.set(false);
+    }
+
+    /// The pointer is at `p`: every mouse event tells it, for no move need have been told before one. True when the icons
+    /// are drawn another way for it.
+    fn see(&self, p: gpui::Point<Pixels>, rows: &PinRows) -> bool {
+        let now = self.drag.get().map(|d| d.seen(p, rows.place(p)));
+        if now.is_some_and(|d| !d.phase.clicks()) {
+            self.no_menu.set(true);
+        }
+        self.drag.replace(now) != now
+    }
+
+    /// The press on an icon comes to nothing, and the icons stand as they did; true when one was on its way. A drag
+    /// counts places, so it ends with whatever may put other icons on them.
+    fn give_up_drag(&self) -> bool {
+        let Some(d) = self.drag.get() else { return false };
+        self.drag.set(Some(Drag { to: d.from, phase: Phase::GivenUp, ..d }));
+        d.phase == Phase::Moving
     }
 }
 
@@ -198,6 +411,11 @@ pub struct InputWindow {
     logo: Option<(u32, Picture)>,
     /// Something attached is shown: what Backspace on an empty box removes.
     chip: bool,
+    /// Pinned icons are drawn: what takes the left and right keys on an empty box.
+    pins: bool,
+    /// The pinned icons as the host had them for the last frame.
+    pin_icons: Rc<Vec<Pin>>,
+    pins_stamp: u64,
     /// The box each result line of the last frame was drawn in.
     frames: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     /// The plug-in panel's state, kept by component id across trees; empty while no panel is open.
@@ -331,7 +549,7 @@ impl InputWindow {
             }
         });
         let panel = Panel::new(field.focus_handle(cx), cx);
-        InputWindow { host, shared, field, logo: None, chip: false, frames: Rc::default(), panel, panel_tree: None, panel_kept: false, entered: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, pins: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), panel, panel_tree: None, panel_kept: false, entered: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -360,6 +578,13 @@ impl InputWindow {
         }
         let m = event.keystroke.modifiers;
         let held = event.is_held;
+        if self.shared.give_up_drag() {
+            cx.notify();
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+                return;
+            }
+        }
         if !held {
             self.spent = None;
         } else if self.spent.as_ref() == Some(&event.keystroke.key) {
@@ -429,6 +654,22 @@ impl InputWindow {
             }
             if !in_box {
                 // A panel text field's own key.
+                return;
+            }
+        }
+        if self.panel_tree.is_none() && !composing {
+            let along = self.pins && empty && !m.alt && !m.platform;
+            let told = match event.keystroke.key.as_str() {
+                side @ ("left" | "right") if along && !m.control && !m.shift => {
+                    Some(InputEvent::Key { key: if side == "left" { Key::Left } else { Key::Right }, composing: false, held })
+                }
+                side @ ("left" | "right") if along && m.control && m.shift => Some(InputEvent::PinShifted { back: side == "left" }),
+                "p" if m.control && !m.shift && !m.alt && !m.platform && !held => Some(InputEvent::PinToggled),
+                _ => None,
+            };
+            if let Some(told) = told {
+                self.host.event(told);
+                cx.stop_propagation();
                 return;
             }
         }
@@ -536,8 +777,87 @@ fn texts(name: &Marked, flag: Option<&str>, second: Option<&Marked>, fg: Hsla, s
         .children(second.map(|s| div().text_size(px(SMALL_FONT)).line_height(px(17.0)).text_color(sec).whitespace_nowrap().overflow_hidden().child(marked_text(s, mark))))
 }
 
-/// One result line. `lights`: a line that can be picked lights up under the pointer. `scale`: physical pixels to a unit.
-fn line(line: &Line, t: &Theme, lights: bool, scale: f32) -> AnyElement {
+/// An entry's icon at the size every line draws it.
+fn entry_icon(icon: Option<&Picture>, t: &Theme, scale: f32) -> AnyElement {
+    match icon {
+        Some(p) => img(ImageSource::Render(p.drawn_at((ICON * scale).round() as u32).0)).size(px(ICON)).flex_none().into_any_element(),
+        None => div().size(px(ICON)).flex_none().rounded(px(7.0)).bg(t.blank).into_any_element(),
+    }
+}
+
+/// An action's glyph in the room of an icon.
+fn action_glyph(glyph: char, colour: Hsla) -> AnyElement {
+    div()
+        .size(px(ICON))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(GLYPH_FONT)
+        .text_size(px(GLYPH_SIZE))
+        .text_color(colour)
+        .child(SharedString::from(glyph.to_string()))
+        .into_any_element()
+}
+
+/// A line of pinned icons on its part of the tray. The selected one has a light of its own and a dot of the accent; under
+/// high contrast, a line of the system's highlight.
+fn pin_line(across: usize, icons: &[Pin], (first, last): (bool, bool), t: &Theme, lights: bool, scale: f32, width: f32) -> AnyElement {
+    let theme = *t;
+    let tray = div()
+        .debug_selector(|| "ft-pins".into())
+        .absolute()
+        .left(px(PIN_MARGIN_DIP as f32))
+        .right(px(PIN_MARGIN_DIP as f32))
+        .top_0()
+        .bottom(px(if last { PIN_TRAY_GAP } else { 0.0 }))
+        .bg(t.raised)
+        .when(first, |d| d.rounded_t(px(glass::CARD_RADIUS)))
+        .when(last, |d| d.rounded_b(px(glass::CARD_RADIUS)));
+    let left = pins_left(width, across) + (PIN_CELL - PIN_BOX) / 2.0;
+    div()
+        .relative()
+        .w_full()
+        .h(px(LINE_HEIGHT))
+        .flex_none()
+        .overflow_hidden()
+        .child(tray)
+        .children(icons.iter().enumerate().map(|(k, pin)| {
+            let face = match &pin.face {
+                Face::Icon(icon) => entry_icon(icon.as_ref(), t, scale),
+                Face::Glyph(c) => action_glyph(*c, t.text.into()),
+            };
+            div()
+                .absolute()
+                .left(px(left + k as f32 * PIN_CELL))
+                .top(px(PIN_TOP))
+                .size(px(PIN_BOX))
+                .rounded(px(glass::ROW_RADIUS))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(pin.selected, |d| glass::lit(d, t, t.hover))
+                .when(lights && !pin.selected, |d| d.hover(move |s| glass::lit(s, &theme, theme.hover)))
+                .child(div().when(pin.gone, |d| d.opacity(0.4)).child(face))
+                .when(pin.selected, |d| {
+                    d.child(
+                        div()
+                            .debug_selector(|| "ft-pin-selected".into())
+                            .absolute()
+                            .bottom(px(1.0))
+                            .left(px((PIN_BOX - PIN_DOT) / 2.0))
+                            .size(px(PIN_DOT))
+                            .rounded_full()
+                            .bg(t.selected_background),
+                    )
+                })
+        }))
+        .into_any_element()
+}
+
+/// One result line in a window `width` wide. `lights`: a line that can be picked lights up under the pointer. `scale`:
+/// physical pixels to a unit.
+fn line(line: &Line, t: &Theme, lights: bool, scale: f32, width: f32) -> AnyElement {
     let base = || div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().overflow_hidden();
     let colours = |selected: bool| -> (Hsla, Hsla, Hsla) {
         if selected {
@@ -549,7 +869,12 @@ fn line(line: &Line, t: &Theme, lights: bool, scale: f32) -> AnyElement {
     let picked = |selected: bool| base().flex().flex_row().items_center().pl(px(MARGIN)).pr(px(MARGIN))
         .when(selected, |d| d.child(glass::row_mark(t)))
         .when(lights && !selected, |d| listing::lights_up(d, t));
+    let mark_pinned = |pinned: bool, colour: Hsla| {
+        // Pin, in the same font as the actions' glyphs.
+        pinned.then(|| div().debug_selector(|| "ft-pinned".into()).flex_none().ml(px(GAP)).font_family(GLYPH_FONT).text_size(px(SMALL_FONT)).text_color(colour).child("\u{E718}"))
+    };
     match line {
+        Line::Pins { across, icons, first, last, .. } => pin_line(*across, icons, (*first, *last), t, lights, scale, width),
         Line::Header(text) => base()
             .flex()
             .items_end()
@@ -571,35 +896,22 @@ fn line(line: &Line, t: &Theme, lights: bool, scale: f32) -> AnyElement {
             .whitespace_nowrap()
             .child(SharedString::from(text.clone()))
             .into_any_element(),
-        Line::Row { selected, name, second, flag, icon } => {
+        Line::Row { selected, name, second, flag, icon, pinned } => {
             let (fg, mark, sec) = colours(*selected);
-            let picture = match icon {
-                Some(p) => img(ImageSource::Render(p.drawn_at((ICON * scale).round() as u32).0)).size(px(ICON)).flex_none().into_any_element(),
-                None => div().size(px(ICON)).flex_none().rounded(px(8.0)).bg(t.blank).into_any_element(),
-            };
             picked(*selected)
-                .child(picture)
+                .child(entry_icon(icon.as_ref(), t, scale))
                 .child(div().w(px(TEXT_LEFT - MARGIN - ICON)).flex_none())
                 .child(texts(name, flag.as_deref(), second.as_ref(), fg, sec, mark))
+                .children(mark_pinned(*pinned, sec))
                 .into_any_element()
         }
-        Line::Action { selected, name, second, glyph } => {
+        Line::Action { selected, name, second, glyph, pinned } => {
             let (fg, mark, sec) = colours(*selected);
             picked(*selected)
-                .child(
-                    div()
-                        .size(px(ICON))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(GLYPH_FONT)
-                        .text_size(px(GLYPH_SIZE))
-                        .text_color(sec)
-                        .child(SharedString::from(glyph.to_string())),
-                )
+                .child(action_glyph(*glyph, sec))
                 .child(div().w(px(TEXT_LEFT - MARGIN - ICON)).flex_none())
                 .child(texts(name, None, second.as_ref(), fg, sec, mark))
+                .children(mark_pinned(*pinned, sec))
                 .into_any_element()
         }
     }
@@ -612,7 +924,7 @@ impl Render for InputWindow {
         let scale = window.scale_factor();
         let client = window.viewport_size();
         let to_px = move |v: Pixels| (f32::from(v) * scale).round() as i32;
-        let scene = self.host.scene(to_px(client.width), to_px(client.height), scale);
+        let mut scene = self.host.scene(to_px(client.width), to_px(client.height), scale);
         self.chip = scene.chip.is_some();
         let says = if scene.chip_close || scene.covered { "" } else { PLACEHOLDER };
         self.field.update(cx, |f, cx| f.set_placeholder(says, cx));
@@ -640,13 +952,32 @@ impl Render for InputWindow {
             }
         }
         let panel = scene.panel.as_ref().map(|p| self.panel.render(p, &self.host, &t, window, cx));
+        let width = f32::from(client.width);
+        if std::mem::replace(&mut self.pins_stamp, scene.pins_stamp) != scene.pins_stamp {
+            self.shared.give_up_drag();
+        }
+        let icons_of = |lines: &[Line]| Rc::new(pins_of(lines).cloned().collect::<Vec<_>>());
+        if !pins_of(&scene.lines).eq(self.pin_icons.iter()) {
+            let before = std::mem::replace(&mut self.pin_icons, icons_of(&scene.lines));
+            // Other icons are on the screen: what is dragged may not be, nor what it was over.
+            if !before.iter().map(|p| &p.key).eq(self.pin_icons.iter().map(|p| &p.key)) {
+                self.shared.give_up_drag();
+            }
+        }
+        let mut pin_rows = PinRows::of(if scene.panel.is_some() { &[] } else { &scene.lines }, width, self.pin_icons.clone());
+        let drag = self.shared.drag.get().filter(|d| d.phase == Phase::Moving);
+        if let Some(d) = drag.filter(|d| d.to != d.from) {
+            put(&mut scene.lines, d.from, d.to);
+            pin_rows.icons = icons_of(&scene.lines);
+        }
         let lines: &[Line] = if scene.panel.is_some() { &[] } else { &scene.lines };
+        let pin_rows = Rc::new(pin_rows);
+        self.pins = !pin_rows.rows.is_empty();
         if scene.shown.any() {
             // The next frame starts after this one was put on the screen.
             let (host, shown) = (self.host.clone(), scene.shown);
             window.on_next_frame(move |_, _| host.event(InputEvent::Presented(shown)));
         }
-        let width = f32::from(client.width);
         let with_logo = width - 2.0 * MARGIN - (LOGO + GAP) >= LOGO_MIN_FIELD;
         let logo = if with_logo { self.logo_for(scale) } else { None };
 
@@ -654,42 +985,120 @@ impl Render for InputWindow {
         // box holds it, so what is clickable is what was drawn.
         self.frames.borrow_mut().resize(lines.len(), Bounds::default());
         let frames = self.frames.clone();
-        let line_at = move |p: gpui::Point<Pixels>| frames.borrow().iter().position(|b| b.contains(&p));
+        let rows_for_place = pin_rows.clone();
+        // The line, and on a line of pinned icons the pinned pick, whose box holds the pointer; beside the icons is no line.
+        let drawn = pin_rows.clone();
+        let line_at = move |p: gpui::Point<Pixels>| {
+            let frames = frames.borrow();
+            let line = frames.iter().position(|b| b.contains(&p));
+            let pick = line.and_then(|l| pin_rows.pick(l, pin_rows.cell(l, &frames[l], p)?));
+            (line.filter(|l| pick.is_some() || !pin_rows.rows.iter().any(|r| r.0 == *l)), pick)
+        };
         let mouse_host = self.host.clone();
         let extent = if scene.panel.is_some() { Extent::default() } else { scene.extent };
-        let (for_wheel, shared) = (self.shared.clone(), self.shared.clone());
+        let (for_wheel, shared, pin_icons, stamp) = (self.shared.clone(), self.shared.clone(), self.pin_icons.clone(), scene.pins_stamp);
         let lights = self.shared.pointer.moved();
+        // The name of the pinned icon the pointer is on, else of the selected one, which Enter opens.
+        // The icons may have moved under a pointer that did not.
+        let over = drawn.under(window.mouse_position()).filter(|_| lights);
+        self.shared.over.set(over);
+        let named = drag.map(|d| d.to).or(over).and_then(|o| drawn.icon(o)).or_else(|| pins_of(lines).find(|p| p.selected));
+        let pin_named = named.map(|p| (if p.selected { "Enter" } else { "" }, p.name.clone(), p.detail.clone()));
+        // The icons have no other name on the screen, so theirs shows in a narrow window too: in half the row, and in more of
+        // a narrower one than the launcher's, so that what tells two apart is whole.
+        let row = width - 2.0 * MARGIN;
+        let widest = (row / 2.0).max((row - HINT_LEAVES).min(HINT_ROOM)).max(row.min(HINT_LEAST));
+        let hint = match (&scene.hint, pin_named) {
+            (Some((key, does)), _) => with_logo.then(|| bar::hint(&t, key, does, None, bar::HINT_MAX)),
+            (None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref(), widest)),
+        };
         let mouse = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
                 let (host, at) = (mouse_host.clone(), line_at.clone());
-                window.on_mouse_event(move |e: &MouseDownEvent, phase, _, _| {
-                    if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
-                        host.event(InputEvent::LeftDown { line: at(e.position), double: e.click_count >= 2 && e.click_count.is_multiple_of(2) });
-                    }
-                });
-                let host = mouse_host.clone();
-                window.on_mouse_event(move |e: &ScrollEvent, phase, _, _| {
-                    if phase == DispatchPhase::Capture && extent.scrolls() {
-                        let lines = for_wheel.wheel.rows(e.delta, LINE_HEIGHT, extent.shown);
-                        if lines != 0 {
-                            host.event(InputEvent::Scrolled(lines));
-                        }
-                    }
-                });
-                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, _| {
-                    if phase == DispatchPhase::Capture && shared.pointer.at(e.position) {
-                        window.refresh();
-                    }
-                });
-                let (host, at) = (mouse_host.clone(), line_at);
-                window.on_mouse_event(move |e: &MouseUpEvent, phase, _, _| {
+                let (pressed, rows, icons) = (shared.clone(), rows_for_place.clone(), pin_icons.clone());
+                window.on_mouse_event(move |e: &MouseDownEvent, phase, window, _| {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
+                    if e.button == MouseButton::Right {
+                        pressed.no_menu.set(false);
+                    }
+                    if e.button != MouseButton::Left {
+                        if pressed.see(e.position, &rows) {
+                            window.refresh();
+                        }
+                    } else {
+                        let (line, pick) = at(e.position);
+                        let pin = pick.and_then(|n| rows.icon(n)).map(|p| p.key.clone());
+                        // Its place as the host had it, which is another one while a drag's picture still stands.
+                        let from = pin.as_ref().and_then(|key| Some(rows.rows.first()?.1 + icons.iter().position(|p| p.key == *key)?));
+                        pressed.drag.set(from.map(|from| Drag { from, to: from, start: e.position, phase: Phase::Pressed }));
+                        host.event(InputEvent::LeftDown { line, pin, double: e.click_count >= 2 && e.click_count.is_multiple_of(2) });
+                    }
+                });
+                let (host, rows) = (mouse_host.clone(), rows_for_place.clone());
+                window.on_mouse_event(move |e: &ScrollEvent, phase, window, _| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let lines = if extent.scrolls() { for_wheel.wheel.rows(e.delta, LINE_HEIGHT, extent.shown) } else { 0 };
+                    // Other icons come under the pointer where lines go by. A drag ends where nothing scrolls too; a press
+                    // that has not moved is a click still, and no drag.
+                    for_wheel.see(e.position, &rows);
+                    match for_wheel.drag.get() {
+                        Some(d) if lines == 0 && d.phase.clicks() => for_wheel.drag.set(Some(Drag { phase: Phase::Click, ..d })),
+                        _ => if for_wheel.give_up_drag() { window.refresh() },
+                    }
+                    if lines != 0 {
+                        host.event(InputEvent::Scrolled(lines));
+                    }
+                });
+                let (moved, at, rows) = (shared.clone(), line_at.clone(), rows_for_place.clone());
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, _| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let mut again = moved.pointer.at(e.position);
+                    let (_, over) = at(e.position);
+                    again |= moved.over.replace(over) != over;
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        again |= moved.see(e.position, &rows);
+                    } else {
+                        // Let go of where the window was not told.
+                        again |= moved.drag.take().is_some();
+                    }
+                    if again {
+                        window.refresh();
+                    }
+                });
+                let (host, at, rows, icons) = (mouse_host.clone(), line_at, rows_for_place, pin_icons.clone());
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, window, _| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let (line, pick) = at(e.position);
+                    let pin = pick.and_then(|n| rows.icon(n)).map(|p| p.key.clone());
+                    if shared.see(e.position, &rows) {
+                        window.refresh();
+                    }
                     match e.button {
-                        MouseButton::Left => host.event(InputEvent::LeftUp { line: at(e.position) }),
-                        MouseButton::Right => host.event(InputEvent::RightUp { line: at(e.position) }),
+                        MouseButton::Left => match shared.drag.take().filter(|d| !d.phase.clicks()) {
+                            // A drag is no click, wherever it ends.
+                            Some(d) => {
+                                host.event(InputEvent::LeftUp { line: None, pin: None });
+                                let to = (d.to != d.from).then_some(d.to);
+                                let key = |n: usize| rows.rows.first().and_then(|r| icons.get(n.checked_sub(r.1)?)).map(|p| p.key.clone());
+                                if let Some((key, to)) = key(d.from).zip(to.and_then(key)) {
+                                    host.event(InputEvent::PinDragged { key, to, stamp });
+                                }
+                                window.refresh();
+                            }
+                            None => host.event(InputEvent::LeftUp { line, pin }),
+                        },
+                        // While an icon is dragged the others are drawn where they do not stand yet.
+                        MouseButton::Right if shared.no_menu.take() => {}
+                        MouseButton::Right => host.event(InputEvent::RightUp { line, pin }),
                         _ => {}
                     }
                 });
@@ -715,12 +1124,12 @@ impl Render for InputWindow {
         let logo_host = self.host.clone();
         let chip_host = self.host.clone();
         let input_row = bar::row()
-            // Nothing under the row in a window that is the row alone.
-            .when(!lines.is_empty() || panel.is_some(), |d| d.child(glass::hairline(&t, MARGIN).bottom_0()))
+            // Nothing under the row in a window that is the row alone, or over the tray, which has an edge of its own.
+            .when(!lines.is_empty() && !self.pins || panel.is_some(), |d| d.child(glass::hairline(&t, MARGIN).bottom_0()))
             .children(logo.map(|p| bar::logo(&p, move || logo_host.event(InputEvent::LogoClicked))))
             .children(scene.chip.as_ref().map(|label| bar::chip(&t, label, scene.chip_close.then_some(move || chip_host.event(InputEvent::ChipClosed)))))
             .child(bar::field(&t, &self.field, cx))
-            .children(scene.hint.as_ref().filter(|_| with_logo).map(|(key, does)| bar::hint(&t, key, does)));
+            .children(hint);
 
         div()
             .id("ft-input-window")
@@ -747,7 +1156,7 @@ impl Render for InputWindow {
                     },
                     |_, _, _, _| (),
                 );
-                div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().child(line(l, &t, lights, scale)).child(frame.absolute().top_0().left_0().size_full())
+                div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().child(line(l, &t, lights, scale, width)).child(frame.absolute().top_0().left_0().size_full())
             }))
             .children(listing::bar(
                 extent,
@@ -765,12 +1174,16 @@ impl Render for InputWindow {
 mod tests {
     use super::*;
 
-    use ft_launcher_core::catalog::{CatalogBuilder, LaunchTarget, ScanOutcome, SOURCES};
+    use ft_launcher_core::catalog::{CatalogBuilder, EntryKey, LaunchTarget, ScanOutcome, SOURCES};
     use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, RectPx};
     use ft_launcher_core::session::{self, Command, Effect, Event, LaunchRequest, Session};
     use ft_launcher_core::settings::Settings;
     use ft_launcher_core::user::UserData;
     use gpui::TestAppContext;
+
+    fn pin(key: &str) -> Pin {
+        Pin { key: key.into(), selected: false, name: key.into(), detail: None, face: Face::Icon(None), gone: false }
+    }
 
     /// The host of the tests: 01's session itself, with what it asked for kept as it came. It draws rows and
     /// status lines only, which is all these tests look at.
@@ -814,14 +1227,14 @@ mod tests {
             std::mem::take(&mut *self.effects.borrow_mut())
         }
 
-        /// The names of the rows drawn, the selected one in brackets.
+        /// The names of the rows and pinned icons drawn, the selected one in brackets.
         fn rows(&self) -> Vec<String> {
-            let rows = self.scene(640, 400, 1.0).lines.into_iter().filter_map(|l| match l {
-                Line::Row { selected: true, name, .. } => Some(format!("[{}]", name.text)),
-                Line::Row { name, .. } => Some(name.text),
-                _ => None,
+            let rows = self.scene(640, 400, 1.0).lines.into_iter().flat_map(|l| match l {
+                Line::Row { selected, name, .. } => vec![(selected, name.text)],
+                Line::Pins { icons, .. } => icons.into_iter().map(|p| (p.selected, p.name)).collect(),
+                _ => Vec::new(),
             });
-            rows.collect()
+            rows.map(|(selected, name)| if selected { format!("[{name}]") } else { name }).collect()
         }
     }
 
@@ -836,13 +1249,26 @@ mod tests {
                     second: None,
                     flag: None,
                     icon: None,
+                    pinned: false,
+                },
+                session::Line::Pins { from, len } => Line::Pins {
+                    from: *from,
+                    across: if let session::Line::Pins { len, .. } = view.lines[0] { len } else { 1 },
+                    icons: (*from..from + len)
+                        .map(|k| {
+                            let Some(session::Pick::Entry(row)) = view.pick(k) else { panic!("an entry is pinned") };
+                            Pin { key: row.entry.key.as_str().into(), selected: view.selected == Some(k), name: row.entry.name.display.to_string(), detail: view.pinned_detail(k).map(str::to_string), face: Face::Icon(None), gone: false }
+                        })
+                        .collect(),
+                    first: *from == 0,
+                    last: from + len == view.pins.len(),
                 },
                 other => Line::Status(format!("{other:?}")),
             });
             let lines: Vec<Line> = lines.collect();
             let (top, shown) = (view.top, s.session_lines());
             let extent = Extent { top, shown: shown.min(lines.len() - top), total: lines.len() };
-            Scene { lines: lines.into_iter().skip(top).take(shown).collect(), extent, ..Scene::default() }
+            Scene { lines: lines.into_iter().skip(top).take(shown).collect(), extent, pins_stamp: s.pins_stamp(), ..Scene::default() }
         }
 
         fn event(&self, event: InputEvent) {
@@ -852,6 +1278,8 @@ mod tests {
                     let key = match key {
                         Key::Up => session::Key::Up,
                         Key::Down => session::Key::Down,
+                        Key::Left => session::Key::Left,
+                        Key::Right => session::Key::Right,
                         Key::Enter | Key::Ask => session::Key::Enter,
                         Key::Escape => session::Key::Escape,
                         Key::Backspace => session::Key::Backspace,
@@ -859,6 +1287,21 @@ mod tests {
                     self.tell(Event::KeyMade { key, composing, held, made: self.now.get() as u32 });
                 }
                 InputEvent::Scrolled(lines) => self.tell(Event::Scrolled(lines)),
+                InputEvent::PinToggled => self.tell(Event::PinToggled),
+                InputEvent::PinShifted { back } => self.tell(Event::PinShifted { back }),
+                InputEvent::PinDragged { key, to, stamp } => self.tell(Event::PinDragged { key: EntryKey::new(key), to: EntryKey::new(to), stamp }),
+                InputEvent::LeftUp { pin, .. } => {
+                    let pick = pin.and_then(|key| self.session.borrow().view().pinned_pick(&EntryKey::new(key)));
+                    if let Some(n) = pick {
+                        self.tell(Event::RowClicked(n));
+                    }
+                }
+                InputEvent::RightUp { pin, .. } => {
+                    let pick = pin.and_then(|key| self.session.borrow().view().pinned_pick(&EntryKey::new(key)));
+                    if let Some(n) = pick {
+                        self.tell(Event::RowMenu(n));
+                    }
+                }
                 _ => {}
             }
         }
@@ -988,6 +1431,281 @@ mod tests {
         }
     }
 
+    /// Pinned files `D:\1.txt` and so on, the box empty and the window drawn.
+    fn pinned(cx: &mut TestAppContext, n: usize) -> (Rc<SessionHost>, Rc<Shared>, gpui::AnyWindowHandle) {
+        let paths: Vec<String> = (1..=n).map(|k| format!(r"D:\{k}.txt")).collect();
+        pinned_paths(cx, &paths.iter().map(String::as_str).collect::<Vec<_>>())
+    }
+
+    fn pinned_paths(cx: &mut TestAppContext, paths: &[&str]) -> (Rc<SessionHost>, Rc<Shared>, gpui::AnyWindowHandle) {
+        let host = SessionHost::summoned(paths);
+        for p in paths {
+            host.tell(Event::Command(Command::Pin(ft_launcher_core::catalog::EntryKey::for_user_item(p))));
+        }
+        host.asked();
+        let (shared, _view, window) = window(cx, host.clone());
+        (host, shared, window)
+    }
+
+    /// The middle of pinned icon `k` of `across` on result line `line`.
+    fn icon(cx: &mut gpui::VisualTestContext, line: usize, k: usize, across: usize) -> gpui::Point<Pixels> {
+        let width = cx.update(|window, _| f32::from(window.viewport_size().width));
+        point(px(pins_left(width, across) + (k as f32 + 0.5) * PIN_CELL), px(INPUT_HEIGHT + (line as f32 + 0.5) * LINE_HEIGHT))
+    }
+
+    /// The left and right keys go along the pinned icons on an empty box, and are the caret's as soon as there is a text;
+    /// Ctrl+Shift with them moves the icon, and Ctrl+P unpins it.
+    #[gpui::test]
+    fn the_keys_of_the_pinned_icons(cx: &mut TestAppContext) {
+        let (host, _, window) = pinned(cx, 3);
+        let redraw = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, _| window.refresh()).expect("the window is there");
+            cx.run_until_parked();
+        };
+        assert_eq!(host.rows(), ["[1.txt]", "2.txt", "3.txt"]);
+        cx.simulate_keystrokes(window, "right right");
+        assert_eq!(host.rows(), ["1.txt", "2.txt", "[3.txt]"]);
+        cx.simulate_keystrokes(window, "ctrl-shift-left");
+        assert_eq!(host.rows(), ["1.txt", "[3.txt]", "2.txt"]);
+        cx.simulate_keystrokes(window, "ctrl-p");
+        assert_eq!(host.rows(), ["1.txt", "[2.txt]"]);
+        cx.simulate_keystrokes(window, "t x");
+        redraw(cx);
+        let found = host.rows();
+        cx.simulate_keystrokes(window, "left left right ctrl-shift-left");
+        assert_eq!(host.rows(), found, "in a text the keys are the box's");
+    }
+
+    /// A press and a release on one icon click it, and nothing between the icons does; a drag moves the icon and clicks
+    /// nothing, and one given up or let go far from the icons leaves them.
+    #[gpui::test]
+    fn the_pointer_clicks_and_drags_the_pinned_icons(cx: &mut TestAppContext) {
+        let (host, shared, window) = pinned(cx, 4);
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let none = Modifiers::none();
+        let opened = |host: &SessionHost| host.asked().iter().filter(|e| matches!(e, Effect::Launch { .. })).count();
+        let drag = |cx: &mut gpui::VisualTestContext, from: gpui::Point<Pixels>, to: gpui::Point<Pixels>, keys: &str| {
+            cx.simulate_mouse_down(from, MouseButton::Left, none);
+            cx.simulate_mouse_move(from + point(px(2.0), px(0.0)), Some(MouseButton::Left), none);
+            assert_eq!(shared.drag.get().map(|d| d.phase), Some(Phase::Pressed), "too little to move it");
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), none);
+            if !keys.is_empty() {
+                cx.simulate_keystrokes(keys);
+            }
+            cx.simulate_mouse_up(to, MouseButton::Left, none);
+            assert_eq!(shared.drag.get(), None);
+        };
+        let [first, second, third, last] = [0, 1, 2, 3].map(|k| icon(cx, 0, k, 4));
+        drag(cx, first, third, "");
+        assert_eq!(host.rows(), ["2.txt", "3.txt", "[1.txt]", "4.txt"]);
+        drag(cx, last, point(px(20.0), px(INPUT_HEIGHT + 4.0)), "");
+        assert_eq!(host.rows(), ["[4.txt]", "2.txt", "3.txt", "1.txt"], "beside the icons is the nearest end");
+        drag(cx, first, third, "escape");
+        let width = cx.update(|window, _| f32::from(window.viewport_size().width));
+        for far in [point(third.x, third.y + px(3.0 * LINE_HEIGHT)), point(px(width + 2.0 * DRAG_OFF), third.y)] {
+            drag(cx, first, far, "");
+        }
+        drag(cx, last, point(px(-2.0 * DRAG_OFF), last.y), "");
+        assert_eq!(host.rows(), ["[4.txt]", "2.txt", "3.txt", "1.txt"]);
+        assert_eq!(opened(&host), 0, "no drag opens anything");
+        assert!(host.session.borrow().visible(), "Esc gave the drag up, not the window");
+        // Let go far away without a move that told it.
+        cx.simulate_mouse_down(first, MouseButton::Left, none);
+        cx.simulate_mouse_move(third, Some(MouseButton::Left), none);
+        cx.simulate_mouse_up(third + point(px(0.0), px(3.0 * LINE_HEIGHT)), MouseButton::Left, none);
+        assert_eq!(host.rows(), ["[4.txt]", "2.txt", "3.txt", "1.txt"]);
+
+        // No move is told at all: let go on the same icon it is no click, and on another one the icon goes there.
+        cx.simulate_mouse_down(first, MouseButton::Left, none);
+        cx.simulate_mouse_up(first + point(px(10.0), px(0.0)), MouseButton::Left, none);
+        assert_eq!((opened(&host), host.rows()), (0, ["[4.txt]", "2.txt", "3.txt", "1.txt"].map(String::from).to_vec()));
+        cx.simulate_mouse_down(first, MouseButton::Left, none);
+        cx.simulate_mouse_up(second, MouseButton::Left, none);
+        assert_eq!((opened(&host), host.rows()), (0, ["2.txt", "[4.txt]", "3.txt", "1.txt"].map(String::from).to_vec()));
+
+        cx.simulate_click(second + point(px(PIN_CELL / 2.0), px(0.0)), none);
+        assert_eq!(opened(&host), 0, "between two icons");
+        cx.simulate_click(second, none);
+        assert_eq!(opened(&host), 1);
+    }
+
+    /// A drag counts places: what changes which icons stand on them ends it, and nothing else is moved instead. While it
+    /// goes on, a right click has no icon to be on.
+    #[gpui::test]
+    fn a_drag_ends_when_the_icons_change_under_it(cx: &mut TestAppContext) {
+        let (host, shared, window) = pinned(cx, 4);
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let none = Modifiers::none();
+        let key = |n: usize| ft_launcher_core::catalog::EntryKey::for_user_item(&format!(r"D:\{n}.txt"));
+        let [first, third] = [0, 2].map(|k| icon(cx, 0, k, 4));
+        let start = |cx: &mut gpui::VisualTestContext| {
+            cx.simulate_mouse_down(first, MouseButton::Left, none);
+            cx.simulate_mouse_move(third, Some(MouseButton::Left), none);
+            assert_eq!(shared.drag.get().map(|d| (d.to, d.phase)), Some((2, Phase::Moving)));
+        };
+        start(cx);
+        cx.simulate_mouse_down(third, MouseButton::Right, none);
+        cx.simulate_mouse_up(third, MouseButton::Right, none);
+        assert!(!host.asked().iter().any(|e| matches!(e, Effect::ShowMenu { .. })), "the menu of the icon that stood there");
+        cx.simulate_mouse_up(first, MouseButton::Left, none);
+        assert_eq!(host.rows(), ["[1.txt]", "2.txt", "3.txt", "4.txt"]);
+
+        start(cx);
+        cx.simulate_keystrokes("ctrl-shift-right");
+        cx.simulate_mouse_up(third, MouseButton::Left, none);
+        assert_eq!(host.rows(), ["2.txt", "[1.txt]", "3.txt", "4.txt"], "the key's move alone");
+
+        start(cx);
+        cx.simulate_keystrokes("ctrl-p");
+        cx.simulate_mouse_up(third, MouseButton::Left, none);
+        let shown = |host: &SessionHost| host.rows().iter().map(|r| r.trim_matches(['[', ']']).to_string()).collect::<Vec<_>>();
+        assert_eq!(shown(&host), ["2.txt", "3.txt", "4.txt"], "the key's unpinning alone");
+
+        // Something else than a key of this window unpins one.
+        let [first, second] = [0, 1].map(|k| icon(cx, 0, k, 3));
+        cx.simulate_mouse_down(first, MouseButton::Left, none);
+        cx.simulate_mouse_move(second, Some(MouseButton::Left), none);
+        host.tell(Event::Command(Command::Unpin(key(2))));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(second, MouseButton::Left, none);
+        assert_eq!(shown(&host), ["3.txt", "4.txt"]);
+        let first = icon(cx, 0, 0, 2);
+        cx.simulate_mouse_down(first, MouseButton::Right, none);
+        cx.simulate_mouse_up(first, MouseButton::Right, none);
+        assert!(host.asked().iter().any(|e| matches!(e, Effect::ShowMenu { .. })), "with no drag the icon has its menu");
+    }
+
+    /// Two pins of one name change places while the first is dragged: neither is moved, whether or not the window was drawn
+    /// again before the button came up.
+    #[gpui::test]
+    fn a_drag_tells_pins_of_one_name_apart(cx: &mut TestAppContext) {
+        let paths = [r"D:\a\1.txt", r"D:\b\1.txt", r"D:\3.txt"];
+        let [a, b, third] = paths.map(ft_launcher_core::catalog::EntryKey::for_user_item);
+        for drawn in [true, false] {
+            let (host, _, window) = pinned_paths(cx, &paths);
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let [first, last] = [0, 2].map(|k| icon(cx, 0, k, 3));
+            cx.simulate_mouse_down(first, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(last, Some(MouseButton::Left), Modifiers::none());
+            host.tell(Event::Command(Command::MovePinned { key: b.clone(), to: 0 }));
+            if drawn {
+                cx.update(|window, _| window.refresh());
+                cx.run_until_parked();
+            }
+            cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::none());
+            assert_eq!(host.session.borrow().user().pinned, [b.clone(), a.clone(), third.clone()], "drawn: {drawn}");
+        }
+    }
+
+    /// The pins change and the window is not drawn again yet: a click opens the icon that is on the screen, and a drag
+    /// moves nothing, also when the one that went is neither the dragged one nor where it was let go.
+    #[gpui::test]
+    fn a_click_and_a_drop_are_on_the_icons_that_were_drawn(cx: &mut TestAppContext) {
+        let (host, _, window) = pinned(cx, 4);
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let none = Modifiers::none();
+        let key = |n: usize| EntryKey::for_user_item(&format!(r"D:\{n}.txt"));
+        let [first, second] = [0, 1].map(|k| icon(cx, 0, k, 4));
+        cx.simulate_mouse_down(first, MouseButton::Left, none);
+        cx.simulate_mouse_move(second, Some(MouseButton::Left), none);
+        host.tell(Event::Command(Command::Unpin(key(2))));
+        cx.simulate_mouse_up(second, MouseButton::Left, none);
+        assert_eq!(host.session.borrow().user().pinned, [key(1), key(3), key(4)]);
+
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let [first, second] = [0, 1].map(|k| icon(cx, 0, k, 3));
+        cx.simulate_mouse_down(first, MouseButton::Left, none);
+        cx.simulate_mouse_move(second, Some(MouseButton::Left), none);
+        host.tell(Event::Command(Command::Unpin(key(4))));
+        cx.simulate_mouse_up(second, MouseButton::Left, none);
+        assert_eq!(host.session.borrow().user().pinned, [key(1), key(3)]);
+
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        host.asked();
+        let first = icon(cx, 0, 0, 2);
+        cx.simulate_mouse_down(first, MouseButton::Left, none);
+        host.tell(Event::Command(Command::MovePinned { key: key(3), to: 0 }));
+        cx.simulate_mouse_up(first, MouseButton::Left, none);
+        let opened: Vec<String> = host.asked().into_iter().filter_map(|e| if let Effect::Launch { request, .. } = e { Some(format!("{request:?}")) } else { None }).collect();
+        assert!(opened.len() == 1 && opened[0].contains("1.txt"), "{opened:?}");
+    }
+
+    /// The end of the input row names the selected icon with the key that opens it, and the one under the pointer.
+    #[gpui::test]
+    fn the_input_row_names_the_pinned_icon(cx: &mut TestAppContext) {
+        // Two of one name are told apart as in the results.
+        let (long, wide) = ("long ".repeat(40), "資料夾".repeat(20));
+        for (names, folders, told) in [
+            (["1", "1"], ["a", "b"], true),
+            (["1", "2"], ["a", "b"], false),
+            ([&*long, &*long], ["a", "b"], true),
+            ([&*format!("{wide}甲"), &*format!("{wide}乙")], ["a", "a"], true),
+            ([&*long, &*long], [&*format!("{wide}甲"), &*format!("{wide}乙")], true),
+            (["n", "n"], ["漢漢漢漢漢漢漢漢漢漢漢甲", "漢漢漢漢漢漢漢漢漢漢漢乙"], true),
+            (["WWWWWWWWWWWWWWWWWWWWWA", "WWWWWWWWWWWWWWWWWWWWWB"], ["a", "a"], true),
+        ] {
+            let paths = [0, 1].map(|k| format!(r"D:\{}\{}.txt", folders[k], names[k]));
+            let (_, _, window) = pinned_paths(cx, &paths.each_ref().map(String::as_str));
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let hint = cx.debug_bounds("ft-hint").expect("the selected icon is named");
+            let detail = cx.debug_bounds("ft-hint-detail");
+            assert_eq!(detail.is_some(), told);
+            assert!(detail.is_none_or(|d| d.size.width > px(20.0) && d.right() <= hint.right()), "{detail:?} in {hint:?}");
+            // Whole: at its widest it would be cut.
+            let half = (cx.update(|window, _| f32::from(window.viewport_size().width)) - 2.0 * MARGIN) / 2.0;
+            assert!(detail.is_none_or(|d| d.size.width < px(bar::HINT_DETAIL * half - 1.0)), "{detail:?} of {half}");
+            assert!(half > 300.0 && hint.size.width <= px(half), "{hint:?} of {half}");
+            assert!(names[0].len() < 100 || hint.size.width > px(bar::HINT_MAX), "a long name has more room than a key's hint: {hint:?}");
+        }
+
+        let (host, shared, window) = pinned(cx, 3);
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        assert!(cx.debug_bounds("ft-pins").is_some() && cx.debug_bounds("ft-pin-selected").is_some());
+        let selected = cx.debug_bounds("ft-hint").expect("the selected icon is named");
+        for k in [1, 2] {
+            let at = icon(cx, 0, k, 3);
+            cx.simulate_mouse_move(at, None, Modifiers::none());
+        }
+        assert_eq!(shared.over.get(), Some(2));
+        let over = cx.debug_bounds("ft-hint").expect("the icon under the pointer is named");
+        assert!(over.size.width < selected.size.width, "Enter does not open it: {over:?} {selected:?}");
+        cx.simulate_mouse_move(point(px(20.0), px(INPUT_HEIGHT + 4.0)), None, Modifiers::none());
+        assert_eq!(shared.over.get(), None);
+
+        // Fewer icons stand elsewhere: a pointer that did not move is on another one.
+        let beside = icon(cx, 0, 1, 3) - point(px(10.0), px(0.0));
+        cx.simulate_mouse_move(beside, None, Modifiers::none());
+        assert_eq!(shared.over.get(), Some(1));
+        host.tell(Event::Command(Command::Unpin(EntryKey::for_user_item(r"D:\3.txt"))));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(shared.over.get(), Some(0));
+
+        // Too narrow for the logo: the icons' names are nowhere else.
+        cx.simulate_resize(size(px(200.0), px(400.0)));
+        cx.run_until_parked();
+        let narrow = cx.debug_bounds("ft-hint").expect("the selected icon is named in a narrow window");
+        assert!(narrow.size.width > px(0.0) && narrow.right() <= px(200.0 - MARGIN) && narrow.left() >= px(100.0), "{narrow:?}");
+
+        // Narrower than it ever opens but on the smallest screens: what tells two apart, 18 characters of 12 units at the
+        // most, still has room.
+        let (_, _, window) = pinned_paths(cx, &[&format!(r"D:\{long}.txt")]);
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        cx.simulate_resize(size(px(400.0), px(400.0)));
+        cx.run_until_parked();
+        let room = cx.debug_bounds("ft-hint").expect("the selected icon is named").size.width;
+        assert!(bar::HINT_DETAIL * f32::from(room) >= 18.0 * 12.0, "{room:?}");
+
+        // A number has room in any window.
+        cx.simulate_resize(size(px(120.0), px(400.0)));
+        cx.run_until_parked();
+        let room = cx.debug_bounds("ft-hint").expect("the selected icon is named").size.width;
+        assert!(room >= px(HINT_LEAST), "{room:?}");
+    }
+
     /// The empty box says what it searches while it is the launcher's own, and nothing while it is a plug-in's.
     #[gpui::test]
     fn the_box_says_what_it_searches_unless_it_is_a_plug_ins(cx: &mut TestAppContext) {
@@ -1023,13 +1741,17 @@ mod tests {
         assert!(!host.session.borrow().visible());
     }
 
-    /// A host that draws a confirm step's three lines and keeps what the window tells it.
-    struct StepHost(RefCell<Vec<InputEvent>>);
+    /// A host that draws a confirm step's three lines, or the lines it is given, and keeps what the window tells it.
+    /// With the last one set, all its lines show.
+    struct StepHost(RefCell<Vec<InputEvent>>, RefCell<Vec<Line>>, Cell<bool>);
 
     impl InputHost for StepHost {
         fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
-            let choice = |text: &str, selected: bool| Line::Action { selected, name: Marked::plain(text), second: None, glyph: '\u{E711}' };
-            Scene { lines: vec![Line::Status("确定要关机吗？".into()), choice("取消", true), choice("关机", false)], ..Scene::default() }
+            let choice = |text: &str, selected: bool| Line::Action { selected, name: Marked::plain(text), second: None, glyph: '\u{E711}', pinned: false };
+            let step = vec![Line::Status("确定要关机吗？".into()), choice("取消", true), choice("关机", false)];
+            let lines = self.1.borrow().clone();
+            let extent = Extent { top: 0, shown: 3, total: if lines.is_empty() || self.2.get() { 3 } else { 9 } };
+            Scene { lines: if lines.is_empty() { step } else { lines }, extent, ..Scene::default() }
         }
 
         fn event(&self, event: InputEvent) {
@@ -1050,7 +1772,7 @@ mod tests {
     /// the room below the last line are no line.
     #[gpui::test]
     fn a_press_is_on_the_line_drawn_under_it(cx: &mut TestAppContext) {
-        let host = Rc::new(StepHost(RefCell::new(Vec::new())));
+        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default()));
         let (_shared, _view, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         let mut line_at = |y: f32| {
@@ -1059,7 +1781,7 @@ mod tests {
             cx.simulate_mouse_down(at, MouseButton::Left, gpui::Modifiers::none());
             cx.simulate_mouse_up(at, MouseButton::Left, gpui::Modifiers::none());
             let told = host.0.borrow().clone();
-            let [InputEvent::LeftDown { line: down, double: false }, InputEvent::LeftUp { line: up }] = told[..] else { panic!("at {y}: {told:?}") };
+            let [InputEvent::LeftDown { line: down, pin: None, double: false }, InputEvent::LeftUp { line: up, pin: None }] = told[..] else { panic!("at {y}: {told:?}") };
             assert_eq!(down, up, "at {y}");
             down
         };
@@ -1074,16 +1796,145 @@ mod tests {
         assert_eq!(line_at(top(3)), None, "below the last line is no line");
     }
 
+    /// Between two pinned icons and beside them is no line: a press there is on nothing that a line drawn there later
+    /// could be taken for.
+    #[gpui::test]
+    fn a_press_beside_the_pinned_icons_is_on_no_line(cx: &mut TestAppContext) {
+        let pins = Line::Pins { from: 0, across: 2, icons: vec![pin("a"), pin("b")], first: true, last: true };
+        let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![pins]), Cell::default()));
+        let (_shared, _view, window) = window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let first = icon(cx, 0, 0, 2);
+        for (at, on) in [(first, true), (first + point(px(PIN_CELL / 2.0), px(0.0)), false), (first - point(px(PIN_CELL), px(0.0)), false)] {
+            host.0.borrow_mut().clear();
+            cx.simulate_click(at, Modifiers::none());
+            let (line, pin) = if on { (Some(0), Some("a".to_string())) } else { (None, None) };
+            assert_eq!(*host.0.borrow(), [InputEvent::LeftDown { line, pin: pin.clone(), double: false }, InputEvent::LeftUp { line, pin }]);
+        }
+    }
+
+    /// The wheel ends a drag, from the press on: let go on an icon of another line, nothing is moved or opened.
+    #[gpui::test]
+    fn the_wheel_ends_a_drag(cx: &mut TestAppContext) {
+        let row = |from: usize, keys: [&str; 2]| Line::Pins { from, across: 2, icons: keys.map(pin).to_vec(), first: from == 0, last: from == 2 };
+        let none = Modifiers::none();
+        // The last is moved with no move told: the wheel is turned over the other icon.
+        for (moved, wheel, redrawn, scrolls) in [(true, true, true, true), (true, true, false, true), (true, false, true, true), (false, true, true, true), (false, false, true, true), (true, true, false, false), (false, true, false, false)] {
+            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row(0, ["a", "b"]), row(2, ["c", "d"])]), Cell::default()));
+            host.2.set(!scrolls);
+            let (shared, _view, window) = window(cx, host.clone());
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let (first, second) = (icon(cx, 0, 0, 2), icon(cx, 0, 1, 2));
+            cx.simulate_mouse_down(first, MouseButton::Left, none);
+            if moved {
+                cx.simulate_mouse_move(second, Some(MouseButton::Left), none);
+            }
+            if wheel {
+                cx.simulate_event(ScrollEvent { position: second, delta: gpui::ScrollDelta::Lines(point(0.0, -1.0)), ..Default::default() });
+                assert_eq!(host.0.borrow().iter().any(|e| matches!(e, InputEvent::Scrolled(_))), scrolls);
+            }
+            if redrawn {
+                host.1.borrow_mut().remove(0);
+                cx.update(|window, _| window.refresh());
+                cx.run_until_parked();
+            }
+            assert_eq!(shared.drag.get().map(|d| d.phase), Some(Phase::GivenUp), "{moved} {wheel} {redrawn}");
+            cx.simulate_mouse_up(second, MouseButton::Left, none);
+            assert_eq!(host.0.borrow().last(), Some(&InputEvent::LeftUp { line: None, pin: None }));
+            assert_eq!(shared.drag.get(), None);
+        }
+    }
+
+    /// The wheel turned where the button went down and nothing scrolls: let go there, it is a click still; moved to
+    /// another icon after it, told or not, or turned there too, it is neither a click nor a drag.
+    #[gpui::test]
+    fn the_wheel_before_a_drag_leaves_a_click(cx: &mut TestAppContext) {
+        let none = Modifiers::none();
+        for (moved, turned, away) in [(false, false, false), (true, false, true), (false, false, true), (false, true, false)] {
+            let row = Line::Pins { from: 0, across: 2, icons: ["a", "b"].map(pin).to_vec(), first: true, last: true };
+            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true)));
+            let (shared, _view, window) = window(cx, host.clone());
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let (first, second) = (icon(cx, 0, 0, 2), icon(cx, 0, 1, 2));
+            cx.simulate_mouse_down(first, MouseButton::Left, none);
+            for position in [first, if turned { second } else { first }] {
+                cx.simulate_event(ScrollEvent { position, delta: gpui::ScrollDelta::Lines(point(0.0, -1.0)), ..Default::default() });
+            }
+            if moved {
+                cx.simulate_mouse_move(second, Some(MouseButton::Left), none);
+            }
+            cx.simulate_mouse_up(if away { second } else { first }, MouseButton::Left, none);
+            let up = if away || turned { InputEvent::LeftUp { line: None, pin: None } } else { InputEvent::LeftUp { line: Some(0), pin: Some("a".into()) } };
+            assert_eq!(host.0.borrow().last(), Some(&up), "{moved} {turned} {away}");
+            assert_eq!(shared.drag.get(), None);
+        }
+    }
+
+    /// The right button over another icon while the left one drags opens no menu, where no move was told too, and the
+    /// drag goes on; pressed there and let go where the left one went down it opens none either. All of it there, it does.
+    #[gpui::test]
+    fn the_right_button_is_nothing_in_a_drag(cx: &mut TestAppContext) {
+        let none = Modifiers::none();
+        for (wheel, away, back) in [(false, true, false), (true, true, false), (false, true, true), (false, false, false)] {
+            let row = Line::Pins { from: 0, across: 2, icons: ["a", "b"].map(pin).to_vec(), first: true, last: true };
+            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true)));
+            let (_shared, _view, window) = window(cx, host.clone());
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let (first, second) = (icon(cx, 0, 0, 2), icon(cx, 0, 1, 2));
+            let at = if away { second } else { first };
+            let up = if back { first } else { at };
+            cx.simulate_mouse_down(first, MouseButton::Left, none);
+            if wheel {
+                cx.simulate_event(ScrollEvent { position: first, delta: gpui::ScrollDelta::Lines(point(0.0, -1.0)), ..Default::default() });
+            }
+            cx.simulate_mouse_down(at, MouseButton::Right, none);
+            cx.simulate_mouse_up(up, MouseButton::Right, none);
+            assert_eq!(host.0.borrow().iter().any(|e| matches!(e, InputEvent::RightUp { .. })), !away, "{wheel} {back}");
+            cx.simulate_mouse_up(up, MouseButton::Left, none);
+            assert_eq!(host.0.borrow().iter().any(|e| matches!(e, InputEvent::PinDragged { .. })), away && !wheel && !back);
+            assert_eq!(host.0.borrow().iter().any(|e| matches!(e, InputEvent::LeftUp { pin: Some(_), .. })), !away, "{wheel} {back}");
+        }
+    }
+
+    /// Nor does it where the left button is let go first, whichever of the two went down first. The next right click opens
+    /// one again.
+    #[gpui::test]
+    fn the_right_button_let_go_after_a_drag_is_nothing(cx: &mut TestAppContext) {
+        let none = Modifiers::none();
+        for right_first in [false, true] {
+            let row = Line::Pins { from: 0, across: 2, icons: ["a", "b"].map(pin).to_vec(), first: true, last: true };
+            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true)));
+            let (_shared, _view, window) = window(cx, host.clone());
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let (first, second) = (icon(cx, 0, 0, 2), icon(cx, 0, 1, 2));
+            let menus = || host.0.borrow().iter().filter(|e| matches!(e, InputEvent::RightUp { .. })).count();
+            if right_first {
+                cx.simulate_mouse_down(first, MouseButton::Right, none);
+            }
+            cx.simulate_mouse_down(first, MouseButton::Left, none);
+            cx.simulate_mouse_move(second, Some(MouseButton::Left), none);
+            if !right_first {
+                cx.simulate_mouse_down(second, MouseButton::Right, none);
+            }
+            cx.simulate_mouse_up(second, MouseButton::Left, none);
+            cx.simulate_mouse_up(second, MouseButton::Right, none);
+            assert_eq!(menus(), 0, "{right_first}");
+            cx.simulate_mouse_down(second, MouseButton::Right, none);
+            cx.simulate_mouse_up(second, MouseButton::Right, none);
+            assert_eq!(menus(), 1, "{right_first}");
+        }
+    }
+
     /// A press in the input box that ends over a line is told as a press on no line and a release on that line: the
     /// host opens nothing for it.
     #[gpui::test]
     fn a_drag_from_the_box_onto_a_line_is_told_as_it_went(cx: &mut TestAppContext) {
-        let host = Rc::new(StepHost(RefCell::new(Vec::new())));
+        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default()));
         let (_shared, _view, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         cx.simulate_mouse_down(point(px(300.0), px(INPUT_HEIGHT / 2.0)), MouseButton::Left, gpui::Modifiers::none());
         cx.simulate_mouse_up(point(px(300.0), px(INPUT_HEIGHT + 1.5 * LINE_HEIGHT)), MouseButton::Left, gpui::Modifiers::none());
-        assert_eq!(*host.0.borrow(), [InputEvent::LeftDown { line: None, double: false }, InputEvent::LeftUp { line: Some(1) }]);
+        assert_eq!(*host.0.borrow(), [InputEvent::LeftDown { line: None, pin: None, double: false }, InputEvent::LeftUp { line: Some(1), pin: None }]);
     }
 
     use crate::plugin_panel::{PanelEvent, PanelScene, BUTTON_HEIGHT};
@@ -1127,7 +1978,7 @@ mod tests {
                 chip: tree.as_ref().map(|_| "插件".to_string()),
                 chip_close: tree.is_some(),
                 hint: None,
-                shown: Shown::default(),
+                pins_stamp: 0, shown: Shown::default(),
                 covered,
                 panel: tree.map(|tree| PanelScene { tree, pictures: self.pictures.borrow().clone(), notice: None, room: None }),
             }
@@ -2001,7 +2852,7 @@ mod tests {
         host.events.borrow_mut().clear();
         vcx.simulate_click(close.center(), Modifiers::none());
         let told = std::mem::take(&mut *host.events.borrow_mut());
-        assert_eq!(told, [InputEvent::LeftDown { line: None, double: false }, InputEvent::LeftUp { line: None }, InputEvent::ChipClosed]);
+        assert_eq!(told, [InputEvent::LeftDown { line: None, pin: None, double: false }, InputEvent::LeftUp { line: None, pin: None }, InputEvent::ChipClosed]);
         *host.tree.borrow_mut() = None;
         redraw(vcx, &view, window);
         assert!(vcx.debug_bounds("ft-chip-close").is_none());

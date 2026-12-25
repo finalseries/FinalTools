@@ -217,8 +217,8 @@ fn layout_slots_agree_with_hit_testing() {
             }
         }
         assert_eq!(slot_at(&p, slot_rect(&p, p.max_lines as usize - 1).1), None);
-        assert_eq!(window_height(&p, 0), Dpi(dpi).px(48 + 44));
-        assert_eq!(window_height(&p, 3), Dpi(dpi).px(48 + 3 * 44));
+        assert_eq!(window_height(&p, 0), Dpi(dpi).px(48 + 40));
+        assert_eq!(window_height(&p, 3), Dpi(dpi).px(48 + 3 * 40));
         assert_eq!(window_height(&p, 100), p.max_height);
     }
 }
