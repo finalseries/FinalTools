@@ -73,8 +73,9 @@ pub struct SurfaceSpec {
 /// result lines of 44.
 pub const LAUNCHER_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 640, input_height_dip: 48, line_height_dip: 44, max_lines: 8 };
 
-/// The input window while it shows a large plug-in panel (08-plugins): wider than the launcher, and four lines higher.
-pub const LARGE_PANEL_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 800, input_height_dip: 48, line_height_dip: 44, max_lines: 12 };
+/// The input window while it shows a large plug-in panel (08-plugins): as large as the management centre opens, 980 by 640. Its
+/// lines are only the steps in which it gets lower where the work area has no room for all of it.
+pub const LARGE_PANEL_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 980, input_height_dip: 48, line_height_dip: 37, max_lines: 16 };
 
 /// What the platform knows when the hotkey arrives. Both indices point into the monitor list; the platform
 /// resolves them with its nearest-monitor answer (WIN-09).

@@ -53,7 +53,7 @@ One per plug-in, beside its program, in the plug-in's folder under the data fold
 | `entry` | string | A plain file name ending in `.exe`: ASCII letters, digits, `.`, `_`, `-`, not starting with `.`, no separator, not a device name, at most 128 bytes. Started from the plug-in's folder and nowhere else |
 | `panel` | boolean, optional | `true` when absent: choosing the plug-in opens its panel. `false`: it has none (`native.md`, section 1) |
 | `background` | boolean, optional | `false` when absent. `true`: kept running with FinalTools (`native.md`, section 4) |
-| `large` | boolean, optional | `false` when absent. `true`: its panel gets a larger window, 800 by up to 576 units instead of 640 by up to 400 (`panel.md`, section 2). A host from before the field ignores it |
+| `large` | boolean, optional | `false` when absent. `true`: its panel gets a window as large as the management centre, 980 by 640 units instead of 640 by up to 400 (`panel.md`, section 2). A host from before the field ignores it |
 | `icon` | string, optional | A plain file name ending in `.png`, same rules as `entry` |
 
 **Amounts.** With `"amounts": ["usd", "$", "日元"]` the lines `100 usd`, `$99`, `1.5万日元` and `(100+20)*3 usd to jpy` show the
