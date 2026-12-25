@@ -132,9 +132,10 @@ impl PictureView {
         if event.keystroke.modifiers.modified() {
             return;
         }
-        // Nothing is passed over in a low window either.
-        let high = self.view.size.height;
-        let page = (high - STEP).max(STEP).min(high);
+        // Nothing is passed over in a small window either.
+        let gpui::Size { width, height } = self.view.size;
+        let (across, down) = (STEP.min(width), STEP.min(height));
+        let page = (height - STEP).max(down);
         let end = in_units(self.dots(), self.scale).height;
         let by = match event.keystroke.key.as_str() {
             "escape" => {
@@ -147,10 +148,10 @@ impl PictureView {
                 cx.stop_propagation();
                 return;
             }
-            "left" => point(-STEP, px(0.0)),
-            "right" => point(STEP, px(0.0)),
-            "up" => point(px(0.0), -STEP),
-            "down" => point(px(0.0), STEP),
+            "left" => point(-across, px(0.0)),
+            "right" => point(across, px(0.0)),
+            "up" => point(px(0.0), -down),
+            "down" => point(px(0.0), down),
             "pageup" => point(px(0.0), -page),
             "pagedown" => point(px(0.0), page),
             "home" => point(px(0.0), -end),
@@ -358,22 +359,34 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_page_is_never_more_than_what_is_in_sight(cx: &mut TestAppContext) {
-        let (view, mut cx) = open(cx, picture(100, 4000), false);
+    fn a_key_never_moves_past_what_is_in_sight(cx: &mut TestAppContext) {
+        let (view, mut cx) = open(cx, picture(4000, 4000), false);
         view.update(&mut cx, |v, cx| {
             v.own_size = true;
-            for (high, page) in [(40.0, 40.0), (100.0, 60.0), (300.0, 240.0)] {
-                (v.scale, v.view.size) = (1.0, size(px(200.0), px(high)));
-                v.moved = Point::default();
-                v.lay_out();
-                let keystroke = gpui::Keystroke::parse("pagedown").unwrap();
-                let event = KeyDownEvent {
-                    keystroke,
-                    is_held: false,
-                    prefer_character_input: false,
-                };
-                v.on_key_down(&event, cx);
-                assert_eq!(v.moved.y, px(page));
+            for (side, step, page) in [
+                (40.0, 40.0, 40.0),
+                (100.0, 60.0, 60.0),
+                (300.0, 60.0, 240.0),
+            ] {
+                (v.scale, v.view.size) = (1.0, size(px(side), px(side)));
+                for (key, x, y) in [
+                    ("right", step, 0.0),
+                    ("left", -step, 0.0),
+                    ("down", 0.0, step),
+                    ("up", 0.0, -step),
+                    ("pagedown", 0.0, page),
+                    ("pageup", 0.0, -page),
+                ] {
+                    v.moved = point(px(1000.0), px(1000.0));
+                    v.lay_out();
+                    let event = KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse(key).unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    };
+                    v.on_key_down(&event, cx);
+                    assert_eq!(v.moved, point(px(1000.0 + x), px(1000.0 + y)), "{key}");
+                }
             }
         });
     }

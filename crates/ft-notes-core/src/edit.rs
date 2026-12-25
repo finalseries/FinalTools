@@ -7,7 +7,7 @@
 //! An undo step keeps only what it changed, not the note, so every step can be kept while the window is open
 //! (REQ-1113).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::fragment::{Fragment, Piece};
@@ -76,16 +76,26 @@ pub struct Spot {
 
 /// What is known of a line that [`Editor::insert_pictures`] made. Pictures that go behind one another are a row, and
 /// they stay together in the order they were asked for.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Arrived {
     /// The line of their spot.
     asked: LineId,
     /// The same, or what they were put after when that was gone.
     line: LineId,
-    /// The revision they came with, or came back with.
-    with: u64,
+    /// What was above it then: it is what is left when this one is gone.
+    above: LineId,
+    /// The revisions with which it came, went, came back and so on.
+    turns: Vec<u64>,
     /// The revision that began their row.
     row: u64,
+}
+
+impl Arrived {
+    /// It was not in the note in that revision, and has come since.
+    fn since(&self, revision: u64) -> bool {
+        let turns = self.turns.partition_point(|turn| *turn <= revision);
+        turns % 2 == 0 && turns < self.turns.len()
+    }
 }
 
 impl Spot {
@@ -496,7 +506,7 @@ impl Editor {
     ) -> Result<Range<usize>, TooLong> {
         let line_of = |id| self.lines.iter().position(|l| l.id == id);
         let arrived = |line: &Line| self.arrived.get(&line.id);
-        let since = |a: &Arrived| a.with > spot.revision;
+        let since = |a: &Arrived| a.since(spot.revision);
         let home = line_of(spot.line);
         // Or asked for after a picture that was there, and is gone.
         let asked_there = |a: &Arrived| {
@@ -516,16 +526,19 @@ impl Editor {
         let row = spot.row.or_else(|| {
             let new = self.arrived.iter().filter(|(_, a)| since(a));
             let there = new.filter(|(id, a)| at_line(**id, a));
-            there.min_by_key(|(_, a)| a.with).map(|(_, a)| a.row)
+            there.min_by_key(|(_, a)| a.turns[0]).map(|(_, a)| a.row)
         });
         let last = |which: &dyn Fn(&Arrived) -> bool| {
             let is = |l: &Line| arrived(l).is_some_and(|a| Some(a.row) == row && which(a));
             self.lines.iter().rposition(is)
         };
-        let above = |id: &LineId| self.arrived.get(id).map(|a| a.line);
-        let above = std::iter::successors(Some(spot.line), above).find_map(line_of);
+        let left = |next: fn(&Arrived) -> LineId| {
+            let next = |id: &LineId| self.arrived.get(id).map(next);
+            std::iter::successors(Some(spot.line), next).find_map(line_of)
+        };
         // What these are put after, apart from others that came before them.
-        let place = home.or_else(|| last(&|_| true)).or(above);
+        let place = left(|a| a.above).or_else(|| last(&|_| true));
+        let place = place.or_else(|| left(|a| a.line));
         let place = place.unwrap_or(self.selection.caret.line);
         let line = self.lines[place].id;
         // Some of the row may have come back above that.
@@ -556,15 +569,15 @@ impl Editor {
             };
         })?;
         self.written = true;
-        let with = self.revision;
-        let arrived = Arrived {
-            asked: spot.line,
-            line,
-            with,
-            row: row.unwrap_or(with),
-        };
-        for line in &self.lines[at..at + count] {
-            self.arrived.insert(line.id, arrived);
+        for new in at..at + count {
+            let arrived = Arrived {
+                asked: spot.line,
+                line,
+                above: self.lines[new - 1].id,
+                turns: vec![self.revision],
+                row: row.unwrap_or(self.revision),
+            };
+            self.arrived.insert(self.lines[new].id, arrived);
         }
         self.acts = acts;
         Ok(at..at + count)
@@ -688,11 +701,12 @@ impl Editor {
         let Some(step) = self.undo.pop() else {
             return false;
         };
-        let there = self.arrived_there();
         self.revert(&step.changes);
         self.selection = step.before;
         self.redo.push(step);
-        self.turned(&there);
+        self.revision += 1;
+        self.acts += 1;
+        self.open = false;
         true
     }
 
@@ -701,33 +715,15 @@ impl Editor {
         let Some(step) = self.redo.pop() else {
             return false;
         };
-        let there = self.arrived_there();
         for change in &step.changes {
             self.apply(change);
         }
         self.selection = step.after;
         self.undo.push(step);
-        self.turned(&there);
-        true
-    }
-
-    /// The lines in the note that [`Editor::insert_pictures`] made.
-    fn arrived_there(&self) -> HashSet<LineId> {
-        let ids = self.lines.iter().map(|l| l.id);
-        ids.filter(|id| self.arrived.contains_key(id)).collect()
-    }
-
-    /// A step was undone or done again. `there`: [`Editor::arrived_there`] before. The others come now, for the spots that
-    /// were taken without them.
-    fn turned(&mut self, there: &HashSet<LineId>) {
         self.revision += 1;
         self.acts += 1;
         self.open = false;
-        for id in self.arrived_there().difference(there) {
-            if let Some(arrived) = self.arrived.get_mut(id) {
-                arrived.with = self.revision;
-            }
-        }
+        true
     }
 
     // ---- Steps ----
@@ -833,8 +829,14 @@ impl Editor {
     fn replace_lines(&mut self, at: usize, removed: usize, inserted: &[Line]) {
         let bytes = |lines: &[Line]| lines.iter().map(|l| l.text_len() + 1).sum::<usize>();
         self.size = self.size + bytes(inserted) - bytes(&self.lines[at..at + removed]);
-        self.lines
-            .splice(at..at + removed, inserted.iter().cloned());
+        let removed = at..at + removed;
+        for line in self.lines[removed.clone()].iter().chain(inserted) {
+            if let Some(arrived) = self.arrived.get_mut(&line.id) {
+                // The edit that this is a part of makes the next revision. It can also put the line back.
+                arrived.turns.push(self.revision + 1);
+            }
+        }
+        self.lines.splice(removed, inserted.iter().cloned());
     }
 
     fn words_mut(&mut self, line: usize) -> &mut Words {

@@ -599,6 +599,31 @@ fn req_1116_pictures_for_one_place_keep_their_order() {
     e.insert_pictures(two[1], vec![picture(2)]).unwrap();
     e.insert_pictures(third, vec![picture(3)]).unwrap();
     assert_eq!(show(&e), ["a", "<1>|", "<2>", "<3>", "b"]);
+    // One is asked for above a picture, and that is taken back and done again.
+    let mut e = editor(&["a|", "b"]);
+    e.insert_pictures(e.spot(), vec![picture(1)]).unwrap();
+    let above = e.spot_after(0);
+    e.undo();
+    e.redo();
+    e.insert_pictures(above, vec![picture(2)]).unwrap();
+    assert_eq!(show(&e), ["a", "<2>", "<1>|", "b"]);
+    // The picture it is to go after is deleted, with the ones below or without them.
+    for (last, after) in [
+        (2, ["a", "<1>", "<4>", "<3>", "b"].as_slice()),
+        (3, &["a", "<1>", "<4>", "b"]),
+    ] {
+        let mut e = editor(&["a|", "b"]);
+        let three = (1..4).map(picture).collect();
+        e.insert_pictures(e.spot(), three).unwrap();
+        let spot = e.spot_after(2);
+        e.select(Selection::new(Pos::new(2, 0), Pos::new(last, 1)));
+        back(&mut e);
+        e.select(Selection::at(Pos::new(0, 0)));
+        e.insert_pictures(spot, vec![picture(4)]).unwrap();
+        let shown = show(&e).into_iter().map(|l| l.replace('|', ""));
+        let shown: Vec<_> = shown.filter(|l| !l.is_empty()).collect();
+        assert_eq!(shown, after);
+    }
     // Two after a picture that has another one below it.
     let mut e = editor(&["a|", "b"]);
     e.insert_pictures(e.spot(), vec![picture(1), picture(2)])
@@ -635,62 +660,102 @@ fn req_1116_pictures_for_one_place_keep_their_order() {
     assert_eq!(show(&e), ["a", "<2>|", "<1>", "b"]);
 }
 
-/// Whatever the user does meanwhile, short of moving them.
+/// Numbers below `n`, by chance, but the same ones for the same seed.
+fn dice(seed: u64) -> impl FnMut(usize) -> usize {
+    let mut state = seed;
+    move |n| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % n
+    }
+}
+
+/// Something the user does, short of moving lines.
+fn any_act(e: &mut Editor, roll: &mut impl FnMut(usize) -> usize) -> usize {
+    let mut place = || Pos::new(roll(e.lines().len()), roll(2));
+    let (one, other) = (place(), place());
+    let act = roll(7);
+    match act {
+        0 | 1 => e.select(Selection::new(one, other)),
+        2 => e.select(Selection::at(one)),
+        3 => e.type_text("x").unwrap(),
+        4 => enter(e),
+        5 => assert!(e.undo() || !e.can_undo()),
+        _ => assert!(e.redo() || !e.can_redo()),
+    }
+    act
+}
+
+fn lines_selected(e: &Editor) -> usize {
+    let (from, to) = e.selection().ends();
+    to.line - from.line
+}
+
 #[test]
 fn req_1116_waiting_pictures_keep_their_order_and_leave_the_selection_whole() {
     for seed in 0..5000_u64 {
-        let mut state = seed;
-        let mut roll = |n: usize| {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (state >> 33) as usize % n
-        };
+        let mut roll = dice(seed);
         let mut e = editor(&["a|", "b", "c"]);
+        let first = e.lines()[0].id;
         let mut asked: std::collections::VecDeque<_> = [e.spot(), e.spot(), e.spot()].into();
         let mut done = vec![];
-        let first = e.lines()[0].id;
         for number in 1..=7 {
             for _ in 0..roll(4) {
-                let mut place = || Pos::new(roll(e.lines().len()), roll(2));
-                let (one, other) = (place(), place());
-                let act = roll(7);
-                match act {
-                    0 | 1 => e.select(Selection::new(one, other)),
-                    2 => e.select(Selection::at(one)),
-                    3 => e.type_text("x").unwrap(),
-                    4 => enter(&mut e),
-                    5 => assert!(e.undo() || !e.can_undo()),
-                    _ => assert!(e.redo() || !e.can_redo()),
-                }
-                done.push(act);
+                done.push(any_act(&mut e, &mut roll));
                 // One more is asked for there, unless there are pictures that it would go in front of.
+                let none = e.lines().iter().all(|l| l.picture().is_none());
                 let first = e.lines().iter().position(|l| l.id == first);
-                if let Some(first) =
-                    first.filter(|_| e.lines().iter().all(|l| l.picture().is_none()))
-                {
-                    if roll(3) == 0 {
-                        asked.push_back(e.spot_after(first));
-                        done.push(9);
-                    }
+                if let Some(first) = first.filter(|_| none && roll(3) == 0) {
+                    asked.push_back(e.spot_after(first));
+                    done.push(9);
                 }
             }
-            let lines = |e: &Editor| {
-                let (from, to) = e.selection().ends();
-                to.line - from.line
-            };
-            let selected = lines(&e);
+            let selected = lines_selected(&e);
             let spot = asked.pop_front().unwrap();
-            let new = e.insert_pictures(spot, vec![picture(number)]).unwrap();
-            assert!([0, selected].contains(&lines(&e)), "{seed} {done:?}");
-            // The next one is asked for with the caret after this one, while others are on their way.
-            asked.push_back(e.spot_after(new.start));
+            let some = (0..=roll(2) as u8).map(|n| picture(number * 10 + n));
+            let new = e.insert_pictures(spot, some.collect()).unwrap();
+            assert!(
+                [0, selected].contains(&lines_selected(&e)),
+                "{seed} {done:?}"
+            );
+            // The next one is asked for with the caret after these, while others are on their way.
+            asked.push_back(e.spot_after(new.end - 1));
             let shown = show(&e);
             let numbers = shown.iter().filter_map(|l| {
                 let inner = l.split_once('<')?.1.split_once('>')?.0;
                 inner.parse::<u8>().ok()
             });
             assert!(numbers.is_sorted(), "{seed} {done:?} {shown:?}");
+        }
+    }
+}
+
+/// One is asked for between a line and a picture that is there.
+#[test]
+fn req_1116_a_picture_asked_for_above_another_goes_there() {
+    for seed in 0..5000_u64 {
+        let mut roll = dice(seed);
+        let mut e = editor(&["a|", "b", "c"]);
+        let behind = e.spot();
+        e.insert_pictures(e.spot(), vec![picture(1)]).unwrap();
+        let first = e.lines()[0].id;
+        let spot = e.spot_after(0);
+        let done: Vec<_> = (0..roll(7)).map(|_| any_act(&mut e, &mut roll)).collect();
+        if roll(2) == 0 {
+            e.insert_pictures(behind, vec![picture(2)]).unwrap();
+        }
+        let more: Vec<_> = (0..roll(3)).map(|_| any_act(&mut e, &mut roll)).collect();
+        let apart = lines_selected(&e) == 0;
+        let new = e.insert_pictures(spot, vec![picture(3)]).unwrap().start;
+        let place = |is: &dyn Fn(&ft_notes_core::note::Line) -> bool| e.lines().iter().position(is);
+        let there = place(&|l| l.picture() == Some(&picture(1)));
+        if let (true, Some(line), Some(there)) = (apart, place(&|l| l.id == first), there) {
+            let shown = show(&e);
+            assert!(
+                line < new && new < there,
+                "{seed} {done:?} {more:?} {shown:?}"
+            );
         }
     }
 }
