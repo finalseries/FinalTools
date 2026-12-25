@@ -17,6 +17,7 @@ use ft_launcher_core::session::{TargetKind, TargetState};
 use ft_prefs_core::table::{Binding, Row, Slot, Status};
 
 use super::kit::{self, Event, FieldText, Id, Item};
+use super::row_icons;
 
 pub const ID_LIST: Id = 202;
 pub const ID_ADD: Id = 203;
@@ -32,6 +33,7 @@ pub const ID_PICKS: Id = 212;
 pub struct CommandLine {
     pub binding: Binding,
     pub row: Row,
+    pub target_key: EntryKey,
     pub target: String,
     pub kind: Option<TargetKind>,
     pub state: TargetState,
@@ -406,7 +408,7 @@ pub fn items(recording: bool, said: Option<&str>, out: &mut Vec<Item>) {
             .iter()
             .map(|c| {
                 let (first, mark) = row_parts(c);
-                kit::Row { first, second: String::new(), mark }
+                kit::Row { first, mark, icon: Some(row_icons::of(&c.target_key)), ..kit::Row::default() }
             })
             .collect()
     });
@@ -415,7 +417,7 @@ pub fn items(recording: bool, said: Option<&str>, out: &mut Vec<Item>) {
     out.push(Item::Hotkey { id: ID_FIELD, label: (if pending().is_some() { text::FIELD_NEW } else { text::FIELD }).to_string(), text: field_part(recording), recording });
     out.push(kit::warn(&reason_text(said)));
     FIND.with(|f| out.push(f.borrow().wide(ID_FIND, text::FIND, "")));
-    let picks: Vec<kit::Row> = PICKS.with(|p| p.borrow().iter().map(|p| kit::Row { first: p.name.clone(), second: String::new(), mark: text::kind(p.kind).to_string() }).collect());
+    let picks: Vec<kit::Row> = PICKS.with(|p| p.borrow().iter().map(|p| kit::Row { first: p.name.clone(), mark: text::kind(p.kind).to_string(), icon: Some(row_icons::of(&p.key)), ..kit::Row::default() }).collect());
     out.push(kit::list(ID_PICKS, picks, PICKED.with(|p| p.get()), 5, text::NO_MATCH));
     out.push(kit::buttons([kit::button(ID_ADD, text::ADD), kit::button_if(ID_RETARGET, text::RETARGET, row.is_some()), kit::button_if(ID_REMOVE, text::REMOVE, row.is_some())]));
     out.push(kit::warn(&status_text()));
@@ -424,12 +426,13 @@ pub fn items(recording: bool, said: Option<&str>, out: &mut Vec<Item>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ft_actions_core::registry::Named;
     use ft_prefs_core::table::{HotkeyId, Why};
 
     const K: Hotkey = Hotkey { ctrl: true, alt: true, shift: false, win: false, virtual_key: 0x4C };
 
     fn line(status: Status, state: TargetState) -> CommandLine {
-        CommandLine { binding: Binding::NEW, row: Row { stored: K, status }, target: "锁屏".to_string(), kind: Some(TargetKind::Named), state }
+        CommandLine { binding: Binding::NEW, row: Row { stored: K, status }, target_key: EntryKey::for_named(Named::Lock), target: "锁屏".to_string(), kind: Some(TargetKind::Named), state }
     }
 
     fn held() -> Status {
@@ -530,7 +533,6 @@ mod tests {
     /// chosen where the search lists it, else put first (a disabled entry, which the search leaves out).
     #[test]
     fn bind_hands_over_the_rows_target_and_the_picker_chooses_it() {
-        use ft_actions_core::registry::Named;
         use ft_prefs_core::commands::{rows, Inputs};
         let name = |hk: Hotkey| format!("vk{}", hk.virtual_key);
         let set = ft_launcher_core::search::SearchSet::default();

@@ -790,6 +790,7 @@ pub fn run(opts: Options) -> i32 {
     settings::install_appearance(settings::AppearanceHooks { current: appearance_current, apply: appearance_apply });
     settings::install_hotkeys(settings::HotkeysHooks { current: hotkeys_current, apply: hotkeys_apply, retry: hotkeys_retry, take_back: take_back_apply });
     settings::install_commands(settings::CommandsHooks { current: commands_current, apply: commands_apply, live: commands_live });
+    settings::install_row_icons(icon_source);
     // PR 6: the 免打扰 page (REQ-420 to REQ-422); its menu's candidates come from the windows open now.
     settings::install_quiet(settings::QuietHooks { current: quiet_current, apply: quiet_apply, candidates: crate::guard::candidates });
     settings::install_command_hotkeys(settings::command_hotkeys::CommandHooks {
@@ -1191,6 +1192,11 @@ fn commands_current() -> Option<settings::CommandsNow> {
             aliases: ft_prefs_core::commands::alias_rows(a.session.entries(), a.session.user(), a.session.catalog().all_scanned()),
         }
     })
+}
+
+/// What the shell is asked for to get the icon of the entry `key`; `None` when there is no such entry.
+fn icon_source(key: &EntryKey) -> Option<String> {
+    with(|a| a.session.entries().get(key).map(|i| icons::source_of(&i.entry))).flatten()
 }
 
 thread_local! {
@@ -3629,7 +3635,7 @@ fn cmd_hotkeys_current() -> Option<Vec<settings::command_hotkeys::CommandLine>> 
                     Some((name, kind)) => (name, Some(kind)),
                     None => (ft_launcher_core::session::key_name(key), None),
                 };
-                settings::command_hotkeys::CommandLine { binding: c.binding, row: c.row, target, kind, state: a.session.target_state(key) }
+                settings::command_hotkeys::CommandLine { binding: c.binding, row: c.row, target_key: key.clone(), target, kind, state: a.session.target_state(key) }
             })
             .collect()
     })
@@ -5109,15 +5115,15 @@ fn action_face(action: &Action) -> (String, char) {
         Action::Named(n) => return (n.row().english().to_owned(), named_glyph(*n)),
     };
     match c {
-        ContentAction::OpenUrl(u) => (u.address().to_owned(), '\u{E774}'),
-        ContentAction::GoToPath(p) => (p.text().to_owned(), '\u{E838}'),
-        ContentAction::WebSearch(s) => (s.query().to_owned(), '\u{E721}'),
-        ContentAction::CopyPath(p) => (file_target(p.text()), '\u{E8C8}'),
+        ContentAction::OpenUrl(u) => (u.address().to_owned(), content_glyph(ContentKind::OpenUrl)),
+        ContentAction::GoToPath(p) => (p.text().to_owned(), content_glyph(ContentKind::GoToPath)),
+        ContentAction::WebSearch(s) => (s.query().to_owned(), content_glyph(ContentKind::WebSearch)),
+        ContentAction::CopyPath(p) => (file_target(p.text()), content_glyph(ContentKind::CopyPath)),
         ContentAction::OpenInTerminal(t) => {
             let at = t.at().map(|a| match a {
                 StartAt::Folder(p) | StartAt::Item(p) => p.as_str(),
             });
-            (file_target(at), '\u{E756}')
+            (file_target(at), content_glyph(ContentKind::OpenInTerminal))
         }
     }
 }
@@ -5137,8 +5143,19 @@ fn shown_target(target: String, one_line: bool) -> String {
     }
 }
 
+/// A content action's glyph from Segoe MDL2 Assets.
+pub(crate) fn content_glyph(kind: ContentKind) -> char {
+    match kind {
+        ContentKind::OpenUrl => '\u{E774}',
+        ContentKind::GoToPath => '\u{E838}',
+        ContentKind::WebSearch => '\u{E721}',
+        ContentKind::CopyPath => '\u{E8C8}',
+        ContentKind::OpenInTerminal => '\u{E756}',
+    }
+}
+
 /// A named action's glyph from Segoe MDL2 Assets.
-fn named_glyph(n: Named) -> char {
+pub(crate) fn named_glyph(n: Named) -> char {
     match n {
         Named::Lock => '\u{E72E}',
         Named::Sleep => '\u{E708}',
