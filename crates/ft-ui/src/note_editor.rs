@@ -50,10 +50,10 @@ pub trait NoteHost {
     /// Where the pixels of the pictures come from.
     fn pictures(&self) -> PictureLoader;
 
-    /// REQ-1116: these are to go into the note at `spot`. The copies are made first, elsewhere, and
+    /// REQ-1116: these are to go into the note at `place`. The copies are made first, elsewhere, and
     /// [`NoteEditor::insert_pictures`] puts in the good ones. When another note is shown by then, it is the host that puts them
-    /// into this one. It tells the person which were refused, and why.
-    fn take_in(&self, spot: Spot, sources: Vec<Source>);
+    /// into this one, at [`PicturePlace::spot`]. It tells the person which were refused, and why.
+    fn take_in(&self, place: PicturePlace, sources: Vec<Source>);
 
     /// These pictures, or none, are in what was copied last, and their copies are to stay for it.
     fn copied(&self, pictures: &[Picture]);
@@ -66,6 +66,14 @@ pub trait NoteHost {
 
     /// Whether the clipboard still holds what [`NoteHost::copy_picture`] put there last, or that is on its way there.
     fn picture_is_copied(&self) -> bool;
+}
+
+/// Where pictures are to go that were asked for, and what was seen of the note then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PicturePlace {
+    pub spot: Spot,
+    /// [`NoteEditor`]'s count of the same name.
+    scrolled: u64,
 }
 
 fn read<R>(host: &dyn NoteHost, look: impl FnOnce(&Editor) -> R) -> Option<R> {
@@ -168,6 +176,8 @@ pub struct NoteEditor {
     down: f64,
     /// The next frame brings the caret into sight. Not after the wheel.
     follow: bool,
+    /// How often the person has scrolled, or gone to another note.
+    scrolled: u64,
     focused: bool,
     /// The caret is there, at the end of a wrapped row and not at the beginning of the next one.
     row_end: Option<Pos>,
@@ -208,6 +218,7 @@ impl NoteEditor {
             bounds: None,
             down: 0.0,
             follow: true,
+            scrolled: 0,
             focused: false,
             row_end: None,
             goal: None,
@@ -231,6 +242,7 @@ impl NoteEditor {
         self.layout.clear();
         self.album.look_again();
         self.down = 0.0;
+        self.scrolled += 1;
         self.drag = None;
         self.dropping = None;
         self.follow();
@@ -715,20 +727,19 @@ impl NoteEditor {
             }
             return self.change(|editor| editor.paste(fragment), cx);
         }
-        let (mut files, mut text, mut picture) = (Vec::new(), None, None);
+        let (mut files, mut text, mut picture) = (Vec::new(), String::new(), None);
         for entry in item.into_iter().flat_map(ClipboardItem::into_entries) {
             match entry {
                 ClipboardEntry::ExternalPaths(paths) => files.extend_from_slice(paths.paths()),
-                ClipboardEntry::String(string) => text = Some(string.into_text()),
+                ClipboardEntry::String(string) => text.push_str(string.text()),
                 ClipboardEntry::Image(image) => picture = Some(Source::Pasted(image.bytes)),
             }
         }
-        let blank = text.as_ref().is_none_or(|text| text.trim().is_empty());
         if !files.is_empty() {
             self.add_pictures(files.into_iter().map(Source::File).collect(), cx);
-        } else if let Some(picture) = picture.filter(|_| blank) {
+        } else if let Some(picture) = picture.filter(|_| text.trim().is_empty()) {
             self.add_pictures(vec![picture], cx);
-        } else if let Some(text) = text {
+        } else {
             let fragment = Fragment::from_text(&words::clean(&text));
             self.change(|editor| editor.paste(fragment), cx);
         }
@@ -756,7 +767,8 @@ impl NoteEditor {
             None => editor.spot(),
         });
         if let Some(spot) = spot {
-            self.host.take_in(spot, sources);
+            let scrolled = self.scrolled;
+            self.host.take_in(PicturePlace { spot, scrolled }, sources);
             cx.notify();
         }
     }
@@ -767,16 +779,18 @@ impl NoteEditor {
     /// the pictures come in sight, and what an input method composes goes on as it is.
     pub fn insert_pictures(
         &mut self,
-        spot: Spot,
+        place: PicturePlace,
         pictures: Vec<Picture>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         self.album.look_again();
-        let spot = if self.composing() {
-            spot.without_caret()
+        // Going to the caret would take away what the person has scrolled to.
+        let stays = self.composing() || place.scrolled != self.scrolled;
+        let spot = if stays {
+            place.spot.without_caret()
         } else {
-            spot
+            place.spot
         };
         self.lay_out(window);
         // The row at the top, and how much of it is above the window.
@@ -1031,6 +1045,7 @@ impl NoteEditor {
             .max(0.0);
         if to != self.down {
             (self.down, self.follow) = (to, false);
+            self.scrolled += 1;
             cx.notify();
             cx.stop_propagation();
         }

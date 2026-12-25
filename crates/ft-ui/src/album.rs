@@ -174,10 +174,9 @@ impl Album {
             seen: self.frame,
         };
         self.kept.insert(*picture, kept);
-        self.forget_old();
     }
 
-    /// GPUI takes a picture off the graphics card when nobody has it any more.
+    /// Also when nothing new comes: what was in sight is not any more. GPUI takes a picture off the graphics card when nobody has it any more.
     fn forget_old(&mut self) {
         let bytes = |kept: &Kept| kept.sheet.as_ref().map_or(0, |sheet| sheet.bytes());
         let mut all: usize = self.kept.values().map(bytes).sum();
@@ -200,6 +199,7 @@ pub(crate) fn make_next<V: 'static>(
     cx: &mut Context<V>,
 ) {
     let own = album(view);
+    own.forget_old();
     if own.making || own.wanted.is_empty() {
         return;
     }
@@ -347,9 +347,22 @@ mod tests {
             // The first one is in sight all the time.
             album.show(&picture(0, side, side), size(side, side));
             album.take(&picture(n, side, side), Some(empty()));
+            album.forget_old();
         }
         assert!(album.kept.contains_key(&picture(0, side, side)));
         assert!(!album.kept.contains_key(&picture(1, side, side)));
+        assert_eq!(album.kept.len(), fits);
+
+        // More than there is room for, while all of it is in sight.
+        let all = 0..fits as u8 + 3;
+        album.begin();
+        for n in all {
+            album.take(&picture(n, side, side), Some(empty()));
+        }
+        album.forget_old();
+        assert_eq!(album.kept.len(), fits + 3);
+        album.begin();
+        album.forget_old();
         assert_eq!(album.kept.len(), fits);
     }
 

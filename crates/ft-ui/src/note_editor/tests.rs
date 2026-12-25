@@ -18,7 +18,7 @@ struct Held {
     missing: Arc<Mutex<HashSet<u8>>>,
     /// How often each was read.
     reads: Arc<Mutex<Vec<u8>>>,
-    asked: RefCell<Vec<(Spot, Vec<Source>)>>,
+    asked: RefCell<Vec<(PicturePlace, Vec<Source>)>>,
     copied: RefCell<Vec<Picture>>,
     /// The picture that was put on the clipboard alone, while it is there.
     alone: Cell<Option<Picture>>,
@@ -47,8 +47,8 @@ impl NoteHost for Held {
         })
     }
 
-    fn take_in(&self, spot: Spot, sources: Vec<Source>) {
-        self.asked.borrow_mut().push((spot, sources));
+    fn take_in(&self, place: PicturePlace, sources: Vec<Source>) {
+        self.asked.borrow_mut().push((place, sources));
     }
 
     fn copied(&self, pictures: &[Picture]) {
@@ -309,9 +309,9 @@ impl Test {
 
     /// The answer to what the host was asked for last.
     fn answer(&mut self, pictures: &[Picture]) {
-        let (spot, _) = self.host.asked.borrow_mut().pop().unwrap();
+        let (place, _) = self.host.asked.borrow_mut().pop().unwrap();
         let pictures = pictures.to_vec();
-        self.input(|e, window, cx| e.insert_pictures(spot, pictures, window, cx));
+        self.input(|e, window, cx| e.insert_pictures(place, pictures, window, cx));
     }
 
     /// The digests of the pictures that were read since this was asked last.
@@ -1787,7 +1787,10 @@ fn what_of_the_clipboard_is_pasted(cx: &mut TestAppContext) {
         t.keys("ctrl-v");
         t.host.asked.take()
     };
-    let own = |t: &Test| read(&*t.host, Editor::spot).unwrap();
+    let own = |t: &Test| PicturePlace {
+        spot: read(&*t.host, Editor::spot).unwrap(),
+        scrolled: 0,
+    };
     let asked = paste(
         &mut t,
         vec![text("x"), image(), ClipboardEntry::ExternalPaths(all)],
@@ -1806,6 +1809,8 @@ fn what_of_the_clipboard_is_pasted(cx: &mut TestAppContext) {
     assert_eq!(t.text(), "oxne\ntwo");
     assert!(paste(&mut t, vec![text(" ")]).is_empty());
     assert_eq!(t.text(), "ox ne\ntwo");
+    assert!(paste(&mut t, vec![text("甲"), image(), text("乙"), text(" ")]).is_empty());
+    assert_eq!(t.text(), "ox 甲乙 ne\ntwo");
     t.host.editable.set(false);
     assert!(paste(&mut t, vec![image()]).is_empty());
     t.input(|e, _, cx| e.add_pictures(vec![Source::Pasted(vec![7])], cx));
@@ -1879,6 +1884,32 @@ fn pictures_arrive_while_the_note_is_used(cx: &mut TestAppContext) {
     assert_eq!(t.down(), down + added);
     t.keys("ctrl-z");
 
+    // The user has only scrolled: what is seen stays there too.
+    let wheel = |t: &mut Test| {
+        t.cx.simulate_event(ScrollEvent {
+            position: point(px(5.0), px(5.0)),
+            delta: ScrollDelta::Lines(point(0.0, -4.0)),
+            ..Default::default()
+        })
+    };
+    t.put((0, 0));
+    ask(&mut t);
+    wheel(&mut t);
+    let down = t.down();
+    assert!(down > f64::from(ROW));
+    t.answer(&two);
+    assert_eq!((t.text(), t.caret()), (with_two.into(), (0, 0)));
+    let added = top(&mut t, 3) - f64::from(ROW);
+    assert_eq!(t.down(), down + added);
+    t.keys("ctrl-z");
+    // It was scrolled before that, so nothing is taken away.
+    t.put((0, 0));
+    wheel(&mut t);
+    ask(&mut t);
+    t.answer(&two);
+    assert_eq!(t.caret(), (2, 1));
+    t.keys("ctrl-z");
+
     // An input method composes, further down or at the very place.
     for line in [6, 0] {
         t.put((0, 0));
@@ -1903,9 +1934,8 @@ fn pictures_arrive_while_the_note_is_used(cx: &mut TestAppContext) {
     t.input(|e, window, cx| {
         e.replace_and_mark_text_in_range(Some(0..1), "x", None, window, cx);
     });
-    let (spot, _) = t.host.asked.borrow_mut().pop().unwrap();
-    let above = read(&*t.host, |e| e.spot_after(0)).unwrap();
-    assert_ne!(spot, above);
+    let (mut above, _) = t.host.asked.borrow_mut().pop().unwrap();
+    above.spot = read(&*t.host, |e| e.spot_after(0)).unwrap();
     t.input(|e, window, cx| e.insert_pictures(above, two.to_vec(), window, cx));
     t.commit("y");
     assert_eq!(t.text(), with_two.replace("a7", "y7"));

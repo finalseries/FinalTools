@@ -175,7 +175,7 @@ The rest is as in the text fields of the other windows. `Tab` and `Esc` are left
 | Two pictures one after the other | have a small space between them |
 | Files, text and a picture on the clipboard at once | files first, then text that is not blank, then the picture, as in the clipboard history (REQ-216 to REQ-218) |
 | Files that are dropped | go after the line under the pointer, which a line shows meanwhile. They go in while an input method composes, too |
-| Pictures that come in after the user went on | go after the line they were meant for, wherever it is now, or after the caret's when it is gone. The caret, what is selected and what is in sight stay. Without anything done since, the caret goes to after them |
+| Pictures that come in after the user went on | go after the line they were meant for, wherever it is now, or after the caret's when it is gone. The caret, what is selected and what is in sight stay. Without anything done since, not even scrolling, the caret goes to after them |
 | Pictures that come in while lines are selected | after the last one, so that typing does not take them away |
 | A press beside a picture | the caret goes there. A press on it selects it, and does not scroll |
 | A picture copied alone | goes on the clipboard as a picture. Pasted in the program it is the same file again |
@@ -209,7 +209,7 @@ of the screen, with the pressed point staying under the pointer. Then the wheel 
 ### For the next stages
 
 - **Pictures** (5). For `NoteHost::take_in` the window calls `Notes::picture_arriving` and `Keeper::take_in`, and remembers the note
-  and the spot. For `Told::Taken` it calls `NoteEditor::insert_pictures`, or `Notes::edit` when another note is shown, then
+  and the place. For `Told::Taken` it calls `NoteEditor::insert_pictures`, or `Notes::edit` when another note is shown, then
   `Notes::picture_arrived`, and tells the user which were refused. `NoteHost::pictures` is `files::picture_pixels`. The
   button and its dialog call `NoteEditor::add_pictures`; 另存为 is `files::save_picture_as` for
   `NoteEditor::selected_picture`. `NoteHost::copied` and `can_paste` are `Notes::copied` and `Notes::can_paste`.
