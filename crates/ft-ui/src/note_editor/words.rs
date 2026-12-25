@@ -43,7 +43,8 @@ fn kind(character: &str) -> Kind {
     match character.chars().next() {
         None => Kind::Blank,
         Some(c) if c.is_whitespace() => Kind::Blank,
-        // Among the kana, but they stand between words.
+        // From here to the letters: every letter and number that Unicode (Script_Extensions) has in Han, Hiragana, Katakana or
+        // Bopomofo. These two are among the kana, but they stand between words.
         Some('\u{30A0}' | '\u{30FB}') => Kind::Marks,
         // Kana in half width, for other languages, and of old; the phonetic signs of Chinese with their tones.
         Some('\u{FF66}'..='\u{FF9F}' | '\u{31F0}'..='\u{31FF}' | '\u{1AFF0}'..='\u{1B16F}') => {
@@ -63,6 +64,7 @@ fn kind(character: &str) -> Kind {
         Some('\u{3190}'..='\u{319F}' | '\u{3220}'..='\u{3229}' | '\u{3280}'..='\u{3289}') => {
             Kind::Han
         }
+        Some('\u{16FE3}' | '\u{16FF0}' | '\u{16FF1}' | '\u{1D360}'..='\u{1D371}') => Kind::Han,
         Some('\u{3100}'..='\u{312F}' | '\u{31A0}'..='\u{31BF}') => Kind::Han,
         Some('\u{2C7}' | '\u{2C9}'..='\u{2CB}' | '\u{2D9}' | '\u{2EA}' | '\u{2EB}') => Kind::Han,
         Some(c) if c.is_alphanumeric() || c == '_' => Kind::Letters,
@@ -207,6 +209,7 @@ mod tests {
             ("ア\u{1AFF0}", "ア\u{1AFF0}abc"),
             ("〡〢〸", "〡〢〸abc"),
             ("各〻㈠㊁", "各〻㈠㊁abc"),
+            ("各\u{16FE3}", "各\u{16FE3}abc"),
             ("ㄅㄆ", "ㄅㄆabc"),
             ("ㄅㄚˉ", "ㄅㄚˉabc"),
             ("ㄇㄚˊㄋㄧˇㄕˋㄇㄚ˙", "ㄇㄚˊㄋㄧˇㄕˋㄇㄚ˙abc"),

@@ -242,6 +242,22 @@ impl Test {
         self.input(|e, window, cx| e.replace_text_in_range(None, text, window, cx));
     }
 
+    /// How many pieces and pictures look selected.
+    fn quads(&mut self) -> usize {
+        self.input(|e, window, cx| {
+            let bounds = e.bounds.unwrap();
+            e.lay_out(window);
+            let spec = e.layout.spec().unwrap().clone();
+            let theme = Theme::of(cx);
+            let frame = e.paint_list(&spec, bounds, window, &theme);
+            let ground = gpui::Background::from(theme.field().selection);
+            let picked = |q: &&gpui::PaintQuad| {
+                q.background == ground || q.border_color == theme.selected_background.into()
+            };
+            frame.quads.iter().filter(picked).count()
+        })
+    }
+
     /// The text of every row as it is drawn, `|` for a picture.
     fn rows(&mut self) -> Vec<String> {
         self.input(|e, _, _| {
@@ -632,12 +648,25 @@ fn a_part_named_while_composing(cx: &mut TestAppContext) {
             assert_eq!(t.text(), text, "one step");
         }
     }
+    // A part of it is composed again with what is beside it: that part was never committed.
+    for (range, left) in [(0..2, "aybc"), (2..4, "axbc")] {
+        let mut t = Test::new(cx, "abc", 40, 10.0);
+        t.put((0, 1));
+        t.compose("xy");
+        t.input(|e, window, cx| {
+            e.replace_and_mark_text_in_range(Some(range), "z", None, window, cx);
+        });
+        t.compose("");
+        assert_eq!(t.text(), left);
+        assert_eq!(t.caret(), (0, 2));
+    }
     // Line ends of an input method are blanks until it commits them, and the part beside them is found.
-    for (part, text) in [
-        (4..5, "Ax\nyZ"),
-        (0..1, "Zx\nyB"),
-        (0..3, "ZyB"),
-        (2..5, "AxZ"),
+    for (part, rest, text) in [
+        (4..5, "Ax\nyB", "Ax\nyZ"),
+        (0..1, "Ax\nyB", "Zx\nyB"),
+        (0..3, "AyB", "ZyB"),
+        (0..2, "A\nyB", "Z\nyB"),
+        (2..5, "AxB", "AxZ"),
     ] {
         let mut t = Test::new(cx, "AB", 40, 10.0);
         t.put((0, 1));
@@ -652,7 +681,7 @@ fn a_part_named_while_composing(cx: &mut TestAppContext) {
         t.input(|e, window, cx| {
             e.replace_and_mark_text_in_range(Some(part.clone()), "Z", None, window, cx);
         });
-        assert_eq!(t.text(), "Ax\nyB");
+        assert_eq!(t.text(), rest, "{part:?}");
         t.input(|e, window, cx| e.unmark_text(window, cx));
         assert_eq!(t.text(), text, "{part:?}");
         // The same when it is put in at once.
@@ -702,6 +731,25 @@ fn a_change_while_composing(cx: &mut TestAppContext) {
     t.compose("丁");
     t.input(|e, _, cx| e.cut(cx));
     assert_eq!(t.text(), "# 丁甲乙丙c");
+}
+
+/// What is selected in what is composed looks so, and is what is copied. What it stands in the place of is neither.
+#[gpui::test]
+fn what_is_selected_in_the_composition(cx: &mut TestAppContext) {
+    for (text, from, to) in [("abc", 1, 2), ("!40x20", 0, 0), ("!40x20", 0, 1)] {
+        let mut t = Test::new(cx, text, 40, 10.0);
+        t.cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+        t.select((0, from), (0, to));
+        for (selected, quads, copied) in [(2..2, 0, "before"), (0..1, 1, "甲")] {
+            t.input(|e, window, cx| {
+                e.replace_and_mark_text_in_range(None, "甲乙", Some(selected), window, cx);
+                e.copy(cx);
+            });
+            assert_eq!(t.quads(), quads, "{text}");
+            let clipboard = t.cx.read_from_clipboard().unwrap().text();
+            assert_eq!(clipboard.as_deref(), Some(copied), "{text}");
+        }
+    }
 }
 
 /// The two sides of a picture have the same place in the text an input method is told of, which is empty.
@@ -830,19 +878,7 @@ fn what_is_selected_is_seen(cx: &mut TestAppContext) {
         ((1, 1), (3, 1), 3),
     ] {
         t.select(from, to);
-        let color = t.cx.update(|_, cx| Theme::of(cx).field().selection);
-        let drawn = t.input(|e, window, cx| {
-            let bounds = e.bounds.unwrap();
-            let spec = e.layout.spec().unwrap().clone();
-            let frame = e.paint_list(&spec, bounds, window, &Theme::of(cx));
-            let ground = gpui::Background::from(color);
-            frame
-                .quads
-                .iter()
-                .filter(|q| q.background == ground)
-                .count()
-        });
-        assert_eq!(drawn, quads, "{from:?} to {to:?}");
+        assert_eq!(t.quads(), quads, "{from:?} to {to:?}");
     }
 }
 

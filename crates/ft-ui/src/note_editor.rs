@@ -593,8 +593,15 @@ impl NoteEditor {
 
     // ---- The clipboard ----
 
-    /// REQ-1113: plain text for other programs; the lines themselves for this one.
+    /// REQ-1113: plain text for other programs; the lines themselves for this one. Of what an input method is composing, what
+    /// is selected in it.
     pub fn copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(Composition { text, selected, .. }) = &self.composition {
+            if !selected.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text[selected.clone()].into()));
+            }
+            return;
+        }
         let Some(fragment) = read(&*self.host, Editor::copy).filter(|f| !f.is_empty()) else {
             return;
         };
@@ -1083,11 +1090,20 @@ impl EntityInputHandler for NoteEditor {
                 self.select(all, cx);
                 (text.to_owned(), 0)
             }
-            Some(Named::Beside { part, .. }) => {
-                // What was composed, or what is left of it beside the part, is not any more. It is the note's then, as it stands.
-                let (_, drawn, ..) = self.document();
-                let own = self.composition.as_ref().map_or("", |c| &c.text);
-                let ends = own.matches('\n').count();
+            Some(Named::Beside { mut part, .. }) => {
+                // What was composed is not any more. It is the note's then, as it stands, but for what is composed again.
+                let (_, mut drawn, _, marked) = self.document();
+                let mut ends = 0;
+                if let (Some(composition), Some(marked)) = (&mut self.composition, marked) {
+                    let again = part.start.max(marked.start)..part.end.min(marked.end);
+                    if !again.is_empty() {
+                        drawn.replace_range(again.clone(), "");
+                        part.end -= again.len();
+                        let within = again.start - marked.start..again.end - marked.start;
+                        composition.text.replace_range(within, "");
+                    }
+                    ends = composition.text.matches('\n').count();
+                }
                 self.finish(cx);
                 // It ends at the caret, and may be several lines now. Together they are the line that was drawn.
                 let last = self.selection().caret.line;

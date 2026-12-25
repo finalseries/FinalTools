@@ -1,6 +1,8 @@
 //! How the note looks: its rows, what is selected, the bullets and boxes, the caret. Only what is in sight is shaped and
 //! painted.
 
+use std::ops::Range;
+
 use ft_notes_core::edit::{Pos, Selection};
 use ft_notes_core::note::{Mark, Style};
 use gpui::{
@@ -70,11 +72,7 @@ pub(super) struct Frame {
 }
 
 /// The part of the row's words or picture that is selected.
-fn selected(
-    selection: Selection,
-    line: usize,
-    range: &std::ops::Range<usize>,
-) -> std::ops::Range<usize> {
+fn selected(selection: Selection, line: usize, range: &Range<usize>) -> Range<usize> {
     let (from, to) = selection.ends();
     let within = |p: Pos| match p.line.cmp(&line) {
         std::cmp::Ordering::Less => range.start,
@@ -152,9 +150,13 @@ impl NoteEditor {
         let selection = self.selection();
         let editable = self.host.editable();
         // What an input method composes stands in the place of what is selected.
-        let selection = match self.composed {
-            Some(_) => Selection::at(selection.caret),
-            None => selection,
+        let selection = match (&self.composed, &self.composition) {
+            (Some(composed), Some(composition)) => {
+                let place = |at| Pos::new(composed.line, composed.at + at);
+                let Range { start, end } = composition.selected;
+                Selection::new(place(start), place(end))
+            }
+            _ => selection,
         };
         let y = |top: f64| bounds.top() + px((top - self.down) as f32);
         let mut next = Some(self.layout.at(self.down));
@@ -175,8 +177,10 @@ impl NoteEditor {
             let ends_selected = from.line <= at.line && at.line < to.line;
             let (range, text, wrapped) = match line.what(at.row) {
                 Row::Picture(shown) => {
-                    let picked =
-                        !selection.is_empty() && selected(selection, at.line, &(0..1)) == (0..1);
+                    // What is composed has its row beside a picture, so none is selected then.
+                    let picked = self.composed.is_none()
+                        && !selection.is_empty()
+                        && selected(selection, at.line, &(0..1)) == (0..1);
                     let space = Bounds::new(point(bounds.left(), top), shown);
                     picture(&mut frame, space, picked, t);
                     if ends_selected {
@@ -296,15 +300,15 @@ fn runs(
     spec: &Spec,
     mark: Mark,
     text: &str,
-    composed: Option<std::ops::Range<usize>>,
-    picked: &std::ops::Range<usize>,
+    composed: Option<Range<usize>>,
+    picked: &Range<usize>,
     t: &Theme,
 ) -> Vec<TextRun> {
     let look = spec.look(mark.style);
     let done = mark.style == Style::Todo && mark.done;
     // The line through a ticked to-do ends with its last word, not with the blank a row was cut after.
     let words = text.trim_end().len();
-    let cut = |(piece, composed, picked): (std::ops::Range<usize>, bool, bool)| {
+    let cut = |(piece, composed, picked): (Range<usize>, bool, bool)| {
         let middle = if done {
             words.clamp(piece.start, piece.end)
         } else {
@@ -534,7 +538,7 @@ mod tests {
             width: px(100.0),
             scale: 1.0,
         };
-        let drawn = |done, text: &str, composed, picked: std::ops::Range<usize>| {
+        let drawn = |done, text: &str, composed, picked: Range<usize>| {
             let mark = Mark {
                 style: Style::Todo,
                 done,
