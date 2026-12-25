@@ -93,13 +93,13 @@ foreach ($p in $metadata.packages) {
 # both programs in that one step, as `cargo test` does. Cargo's names are case-sensitive, so the keys are too.
 $byKey = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
 $failedBuilds = @()
-function Add-Program([string] $kind, [string] $name, [string[]] $pkgArgs, [string[]] $selected, [string] $pkg) {
+function Add-Program([string] $kind, [string] $name, [string] $build, [string[]] $pkgArgs, [string[]] $selected, [string] $pkg) {
     $targetArgs = switch ($kind) { 'lib' { @('--lib') } 'doc' { @('--doc') } default { @("--$kind", $name) } }
     $key = "$kind $name $($pkgArgs -join ' ')"
     if (-not $byKey.Contains($key)) {
         $byKey[$key] = [pscustomobject]@{
-            Kind = $kind; Name = $name; PkgArgs = $pkgArgs; TargetArgs = $targetArgs; Selected = $selected
-            Packages = @(); Args = @(); Label = ''
+            Kind = $kind; Name = $name; Build = $build; Args = $pkgArgs + $targetArgs; Selected = $selected
+            Packages = @(); Label = ''
         }
     }
     $t = $byKey[$key]
@@ -122,11 +122,11 @@ foreach ($build in $Builds) {
         $kind = Get-Kind $m.target.kind[0]
         if (-not $kind) { Write-Host "::error::test program $($m.target.name) of $pkg has the unknown target kind '$($m.target.kind[0])'"; exit 1 }
         # A library's unit tests run as `--lib`, which names the libraries of every selected package: one step per build.
-        Add-Program $kind $(if ($kind -eq 'lib') { '' } else { $m.target.name }) $pkgArgs $selected $pkg
+        Add-Program $kind $(if ($kind -eq 'lib') { '' } else { $m.target.name }) $build $pkgArgs $selected $pkg
     }
     # Doc-tests, as `cargo test` runs them after the programs, unless the build names its targets.
     if (@($words | Where-Object { $_ -match '^--(bin|test|lib|example|bench)s?$' }).Count -eq 0) {
-        Add-Program 'doc' '' $pkgArgs $selected ''
+        Add-Program 'doc' '' $build $pkgArgs $selected ''
     }
 }
 $programs = @($byKey.Values)
@@ -136,17 +136,32 @@ foreach ($t in $programs) {
         'doc' { 'doc' }
         default { "$($t.Packages -join '+')/$($t.Name)" }
     }
-    # The build's selection, unless another selected package has a target of this kind and name that the build
-    # did not turn into a program (`test = false`, `required-features` not enabled): `cargo test` leaves such a
-    # target out, but the explicit `--lib` or `--test <name>` would build and run it or fail on it, so only the
-    # packages whose program was built are named then.
+}
+
+# A program cannot run on its own when another selected package has a target of its kind and name that the build
+# did not turn into a program (`test = false`, `required-features` not enabled): `cargo test` leaves such a target
+# out, but the explicit `--lib` or `--test <name>` would build and run it or fail on it. Naming only the packages
+# that have the program would change cargo's feature resolution (a feature that another selected package turns on
+# would be off, and a test behind it would be skipped), so such a build runs whole instead, as `cargo test` runs
+# it, with every one of its programs in that one step. A build that is split with -Only/-Except cannot do that,
+# and the job fails with the reason. Neither occurs in this workspace today.
+$whole = [hashtable]::new([System.StringComparer]::Ordinal)
+foreach ($t in $programs) {
     $others = @($t.Selected | Where-Object { $t.Packages -notcontains $_ -and $targets.ContainsKey("$_|$($t.Kind)|$($t.Name)") })
     if ($others.Count -gt 0) {
-        Write-Host "$($t.Label): the build made no such program for $($others -join ', '), so it runs with -p $($t.Packages -join ' -p ') instead of the build's selection"
-        $t.Args = @($t.Packages | ForEach-Object { '-p'; $_ }) + $t.TargetArgs
-    } else {
-        $t.Args = $t.PkgArgs + $t.TargetArgs
+        Write-Host "$($t.Label): the build '$($t.Build)' made no such program for $($others -join ', '), so it cannot run on its own"
+        $whole[$t.Build] = $true
     }
+}
+if ($whole.Count -gt 0) {
+    if ($Only.Count + $Except.Count -gt 0) {
+        Write-Host "::error::a build with such a program cannot be split with -Only or -Except; give it a job of its own or name the programs by build"
+        exit 1
+    }
+    $programs = @($programs | Where-Object { -not $whole.ContainsKey($_.Build) }) + @(foreach ($b in $whole.Keys) {
+        Write-Host "the build '$b' runs whole, as cargo test runs it"
+        [pscustomobject]@{ Kind = 'all'; Name = ''; Build = $b; Args = @(Split-Args $b); Selected = @(); Packages = @(); Label = "all of '$b'" }
+    })
 }
 Write-Host "built: $(($programs | ForEach-Object Label) -join ', ')"
 Write-Host "build took $([int]((Get-Date) - $started).TotalSeconds)s"

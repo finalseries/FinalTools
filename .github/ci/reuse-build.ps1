@@ -13,7 +13,8 @@
 # the cached output and older than this run's build, so that cargo rebuilds its crate and everything that depends
 # on it (cargo chains fingerprints) and keeps that build afterwards. A deleted file is missing, which cargo treats
 # as a change. Nothing is decided here: cargo's own freshness rule does the deciding, on times that now mean "when
-# this file last changed". Without a listing nothing is touched and cargo rebuilds everything, as before.
+# this file last changed". Without a listing every file gets the current time, so that whatever the cache holds is
+# older than the sources and cargo rebuilds everything, as before.
 #
 # The time of the last change, rather than a fixed old date, is what makes an output that the cache still holds
 # from an earlier build, of a file that changed while nothing was compiled from it (a test target that was disabled
@@ -114,13 +115,16 @@ foreach ($path in $now.Keys) {
     }
 }
 Write-Listing $snapshot $next
-if ($was.Count -eq 0) {
-    Write-Host "no listing of a cached build; everything is rebuilt"
-    exit 0
-}
 
+# Dated even without a listing: a restored cache may hold output compiled after this checkout (a run of `main`
+# that saved without a listing, from a failed build or an older workflow, while this run was already checked out),
+# which cargo would otherwise take for newer than the sources and keep.
 foreach ($path in $now.Keys) {
     (Get-Item -LiteralPath $path -Force).LastWriteTimeUtc = [datetime]::FromFileTimeUtc($next[$path].Time)
+}
+if ($was.Count -eq 0) {
+    Write-Host "no listing of a cached build; every file is dated now, so everything is rebuilt"
+    exit 0
 }
 Write-Host "against the cached build: $($changed.Count) files changed (their crates are rebuilt), $($now.Count - $changed.Count) unchanged"
 $changed | Sort-Object | Select-Object -First 60 | ForEach-Object { Write-Host "  changed: $_" }
