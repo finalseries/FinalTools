@@ -811,18 +811,32 @@ fn may_leave(title: &str, when: &str, ok: &str) -> bool {
 }
 
 /// The Windows session ends: what is not saved is saved now, without a question.
-/// Nothing waits for the window's place, which is worth less than any of the data.
-pub(super) fn session_ends(within: Duration) -> bool {
+/// The window's place is worth less than any of the data: it is written beside them, and [`place_kept`] waits for it when
+/// they are done.
+pub(super) fn session_ends(within: Duration) -> Option<JoinHandle<()>> {
     let place = on(|n| {
         n.kept.note = n.desk.last();
         (n.kept != n.written).then(|| (n.data_dir.clone(), n.kept))
     });
-    if let Some((dir, kept)) = place.flatten() {
-        let _ = std::thread::Builder::new().name("notes place".into()).spawn(move || place::write(&dir, &kept));
-    }
+    let writing = place.flatten().and_then(|(dir, kept)| {
+        let write = move || {
+            if let Err(e) = place::write(&dir, &kept) {
+                log(&format!("notes: the window's place was not written ({:?})", e.kind()));
+            }
+        };
+        std::thread::Builder::new().name("notes place".into()).spawn(write).ok()
+    });
     let saved = flush(within);
     log(&format!("notes: the Windows session ends; written: {saved}"));
-    saved
+    writing
+}
+
+/// Waits for the place that [`session_ends`] writes, no longer than `until`. False when it is not done then.
+pub(super) fn place_kept(writing: &JoinHandle<()>, until: Instant) -> bool {
+    while !writing.is_finished() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    writing.is_finished()
 }
 
 /// The program ends. False when something is not saved.

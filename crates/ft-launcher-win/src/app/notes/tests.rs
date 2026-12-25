@@ -294,17 +294,23 @@ fn a_picture_on_its_way_to_a_file_holds_the_end() {
     assert!(on(|n| n.saving_as.is_empty()).unwrap());
 }
 
-/// The Windows session ends: the place is written beside the notes, which do not wait for it.
+/// The Windows session ends: the place is written beside the notes, and waited for after them within the same time.
 #[test]
 fn the_place_is_kept_when_the_session_ends() {
     let run = Run::new("session").begin();
     let note = write("最后一条");
-    assert!(session_ends(WITHIN) && !unsaved());
     let until = Instant::now() + WITHIN;
-    while place::read(&run.0).note != Some(note) {
-        assert!(Instant::now() < until, "the place was not written");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let writing = session_ends(WITHIN).expect("the place changed");
+    assert!(!unsaved() && place_kept(&writing, until));
+    assert_eq!(place::read(&run.0).note, Some(note));
+    // One that hangs does not hold the end of the session.
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let hangs = std::thread::spawn(move || {
+        let _ = wait.recv();
+    });
+    assert!(!place_kept(&hangs, Instant::now() + Duration::from_millis(20)));
+    drop(go);
+    hangs.join().unwrap();
 }
 
 /// REQ-1120: of two pictures copied one after the other the second stays, and nothing of another program is replaced.

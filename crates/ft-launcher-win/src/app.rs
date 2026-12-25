@@ -6459,11 +6459,15 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 let until = Instant::now() + FLUSH_WITHIN;
                 guarded("mailboxes", || drain_for_save(until));
                 // The notes' own thread and the store's work at the same time: waiting for one takes nothing from the other.
-                guarded("notes", || notes::session_ends(until.saturating_duration_since(Instant::now())));
+                let place = guarded("notes", || notes::session_ends(until.saturating_duration_since(Instant::now()))).flatten();
                 let flusher = with(|a| a.store.flusher());
                 let written = flusher.is_some_and(|f: Flusher| f.flush(until.saturating_duration_since(Instant::now())));
                 log(&format!("the Windows session ends; data written: {written}"));
                 flush_log(until.saturating_duration_since(Instant::now()));
+                // With what is left of the time: the process may be ended as soon as this returns.
+                if let Some(place) = place {
+                    notes::place_kept(&place, until);
+                }
             }
             Some(LRESULT(0))
         }
