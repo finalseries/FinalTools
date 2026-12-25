@@ -1,6 +1,6 @@
 //! The 快捷键 page (REQ-414, REQ-415, REQ-416): the summon and history hotkeys, each a recording field, 恢复默认 and a
-//! reason line; under them PR 8's command hotkeys ([`super::command_hotkeys`]). The page records; the app's table
-//! registers, saves and releases.
+//! reason line. The page records; the app's table registers, saves and releases. The command hotkeys have a page of
+//! their own ([`super::command_hotkeys`]).
 
 
 use ft_common::summon::Hotkey;
@@ -100,8 +100,6 @@ pub enum HotkeysSaid {
     TakeBack,
     /// To the 指令快捷键 page.
     ToCommands,
-    /// PR 8: the command block's list, buttons or 查找指令.
-    Command(command_hotkeys::CommandSaid),
 }
 
 /// The page's texts (section 15).
@@ -256,13 +254,9 @@ pub struct Recording {
 
 /// What `event` means on the page.
 pub fn said(event: &Event) -> HotkeysSaid {
-    if let Some(said) = command_hotkeys::said(event) {
-        return HotkeysSaid::Command(said);
-    }
     match event {
         Event::Click(ID_SUMMON) => HotkeysSaid::Arm(Slot::Summon),
         Event::Click(ID_HISTORY) => HotkeysSaid::Arm(Slot::History),
-        Event::Click(command_hotkeys::ID_FIELD) => HotkeysSaid::Arm(command_hotkeys::field_slot()),
         Event::Click(ID_SUMMON_DEFAULT) => HotkeysSaid::Default(Slot::Summon),
         Event::Click(ID_TAKE_BACK) => HotkeysSaid::TakeBack,
         Event::Click(ID_COMMANDS) => HotkeysSaid::ToCommands,
@@ -295,12 +289,6 @@ pub fn items(now: &HotkeysNow, recording: Option<Slot>, said: Option<(Slot, &str
     out.push(Item::Gap);
     out.push(kit::note(text::COMMANDS));
     out.push(kit::buttons([kit::button(ID_COMMANDS, text::TO_COMMANDS)]));
-}
-
-/// The 指令快捷键 page: `recording` and `said` as in [`items`].
-pub fn command_items(recording: Option<Slot>, said: Option<(Slot, &str)>, out: &mut Vec<Item>) {
-    let slot = command_hotkeys::field_slot();
-    command_hotkeys::items(recording == Some(slot), said.filter(|(s, _)| *s == slot).map(|(_, t)| t), out);
 }
 
 #[cfg(test)]
