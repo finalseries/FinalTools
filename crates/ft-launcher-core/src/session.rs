@@ -252,8 +252,8 @@ fn folded(path: &str) -> String {
 /// long ones the characters around what no other has, or, where only several places together tell it from all of them,
 /// those places; of the whole path where these folders have nothing short. `…` stands for what is left out, or `*`, which
 /// no file's name can have, where a `…` is in a name. Where the path has nothing short either, or is too long to look
-/// into, its number among them all stands first. `small` is `path` [`folded`], as the others are.
-fn telling_part(path: &str, small: &str, others: &[&str]) -> String {
+/// into, the pin's number `n` stands first. `small` is `path` [`folded`], as the others are.
+fn telling_part(n: usize, path: &str, small: &str, others: &[&str]) -> String {
     let (shown, own) = (format!("\\{path}\\").chars().collect::<Vec<char>>(), small.chars().collect::<Vec<char>>());
     let alone = |a: usize, b: usize, others: &[&str]| {
         let part: String = own[a..b].iter().collect();
@@ -313,7 +313,7 @@ fn telling_part(path: &str, small: &str, others: &[&str]) -> String {
     let told = near.into_iter().chain(whole).map(|(a, b)| places(a, b)).find(short);
     let mut out = String::new();
     let parts = told.unwrap_or_else(|| {
-        out = format!("({}) ", 1 + others.iter().filter(|o| **o < small).count());
+        out = format!("({n}) ");
         vec![(0, TELLING.min(shown.len()))]
     });
     let cut = if own.contains(&'…') || others.iter().any(|o| o.contains('…')) { '*' } else { '…' };
@@ -383,7 +383,7 @@ impl View {
     }
 
     /// What tells pinned pick `n` from the other pinned ones whose name is the same as far as it surely shows: a part
-    /// of its name, or of where it is, that none of them has. `None` when the name is enough.
+    /// of its name, or of where it is, that none of them has, or its number. `None` when the name is enough.
     pub fn pinned_detail(&self, n: usize) -> Option<&str> {
         self.details.get(n)?.as_deref()
     }
@@ -410,12 +410,17 @@ impl View {
         let clash: Vec<bool> = (0..all.len()).map(|k| (0..all.len()).any(|o| o != k && alike(&all[o].0, &all[k].0))).collect();
         let small: Vec<String> = all.iter().zip(&clash).map(|(a, clash)| if *clash { folded(&a.1) } else { String::new() }).collect();
         let detail = |(k, l): (usize, &Line)| {
-            if !matches!(l, Line::Row(_)) || !clash[k] {
+            if !clash[k] {
                 return None;
+            }
+            if !matches!(l, Line::Row(_)) {
+                // Beside a file its name alone is enough, for the file has a folder; beside another of its kind it is not.
+                let same = |(o, other): (usize, &Line)| o != k && !matches!(other, Line::Row(_)) && alike(&all[o].0, &all[k].0);
+                return self.pins.iter().enumerate().any(same).then(|| format!("({})", k + 1));
             }
             // From all that have a detail, whatever they are called: beside it, nothing of the name need show.
             let others: Vec<&str> = (0..all.len()).filter(|&o| o != k && clash[o]).map(|o| small[o].as_str()).collect();
-            Some(telling_part(&all[k].1, &small[k], &others))
+            Some(telling_part(k + 1, &all[k].1, &small[k], &others))
         };
         self.pins.iter().enumerate().map(detail).collect()
     }
@@ -852,6 +857,9 @@ pub struct Session {
     swallow_release: bool,
     /// The last confirm step's number.
     steps: u64,
+    /// What is pinned and shows of it, hashed, after the last event, and how often that has changed.
+    pins_seen: u64,
+    pins_stamp: u64,
     /// Whether a summon may bring in the last copy: `false` for 01's session from [`Session::new`].
     attaches: bool,
     /// 附带内容, until the next hide (03's REQ-330).
@@ -950,6 +958,8 @@ impl Session {
             asking: None,
             swallow_release: false,
             steps: 0,
+            pins_seen: 0,
+            pins_stamp: 0,
             attaches: true,
             attached: None,
             offered: None,
@@ -978,6 +988,7 @@ impl Session {
         if self.visible {
             self.rebuild_view();
         }
+        self.stamp_pins();
     }
 
     pub fn named_display(&self, n: Named) -> &str {
@@ -998,13 +1009,19 @@ impl Session {
     pub fn user(&self) -> &UserData {
         &self.user
     }
-    /// A number that is another one whenever other entries are pinned or in another order, those that do not show
-    /// included, and when others of them show: what a drag was seen on.
+    /// A number that grows whenever other entries are pinned or in another order, those that do not show included, and
+    /// when others of them show, back to what was before too: what a drag was seen on.
     pub fn pins_stamp(&self) -> u64 {
+        self.pins_stamp
+    }
+    fn stamp_pins(&mut self) {
         let mut h = DefaultHasher::new();
         self.user.pinned.hash(&mut h);
         self.view.picks().take(self.view.pins.len()).for_each(|(_, p)| p.pin_key().hash(&mut h));
-        h.finish()
+        let seen = h.finish();
+        if std::mem::replace(&mut self.pins_seen, seen) != seen {
+            self.pins_stamp += 1;
+        }
     }
     pub fn view(&self) -> &View {
         &self.view
@@ -1211,6 +1228,12 @@ impl Session {
 
     /// `now_ms` is a monotonic clock in milliseconds.
     pub fn handle(&mut self, now_ms: u64, event: Event) -> Vec<Effect> {
+        let out = self.act(now_ms, event);
+        self.stamp_pins();
+        out
+    }
+
+    fn act(&mut self, now_ms: u64, event: Event) -> Vec<Effect> {
         let mut out = Vec::new();
         // The copy given lives for the one event after it.
         let offered = match event {
@@ -1398,7 +1421,7 @@ impl Session {
             }
             Event::PinDragged { key, to, stamp } => {
                 let places = self.view.pinned_pick(&key).zip(self.view.pinned_pick(&to));
-                if let Some((from, to)) = places.filter(|_| self.visible && stamp == self.pins_stamp()) {
+                if let Some((from, to)) = places.filter(|_| self.visible && stamp == self.pins_stamp) {
                     self.move_pin(from, to, &mut out);
                 }
             }
@@ -2567,7 +2590,7 @@ mod tests {
     fn parts(set: &[String]) -> Vec<String> {
         let small: Vec<String> = set.iter().map(|p| folded(p)).collect();
         let others = |k: usize| small.iter().enumerate().filter(|(l, _)| *l != k).map(|(_, p)| p.as_str()).collect::<Vec<_>>();
-        set.iter().enumerate().map(|(k, p)| telling_part(p, &small[k], &others(k))).collect()
+        set.iter().enumerate().map(|(k, p)| telling_part(k + 1, p, &small[k], &others(k))).collect()
     }
 
     /// Fifty pins of one name in long and deep folders are told apart, and two in a thousand folders without a search
@@ -2603,6 +2626,8 @@ mod tests {
             vec![format!("D:\\{same}甲"), format!("D:\\{same}乙"), format!("D:\\{same}甲丙\\字{same}甲")],
             // A small letter of two characters.
             ["İ", "i", "I\u{307}x"].map(|f| format!("D:\\abcdefghijkl\\{f}\\n.txt")).to_vec(),
+            // The same in small letters: the Kelvin sign.
+            ["k", "\u{212A}"].map(|f| format!("D:\\abcdefghijklmnop{f}\\n.txt")).to_vec(),
             // The names have a `…` of their own.
             [format!("a…x…b{s}c\\a{s}b…x…c"), format!("a…b{s}x"), format!("x{s}b…c"), format!("a…b{s}c"), format!("a{s}b…c")].map(|p| format!("D:\\{p}\\n.txt")).to_vec(),
         ];

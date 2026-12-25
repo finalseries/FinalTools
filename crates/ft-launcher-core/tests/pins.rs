@@ -324,6 +324,24 @@ fn a_drag_ends_with_a_pin_that_does_not_show() {
     assert_eq!(h.labels(Section::Pinned), ["A03", "A08"]);
 }
 
+/// Pinned and unpinned again while an icon is dragged, all is as it was, and the drag has ended.
+#[test]
+fn a_drag_ends_with_a_pin_that_is_gone_again() {
+    let mut h = with(&["A08", "A03"], &[]);
+    h.set(|s| s.pinned_limit = 2);
+    let (key, to, stamp) = (h.key_of("A08"), h.key_of("A03"), h.s.pins_stamp());
+    let past = h.key_of("A02");
+    h.ev(Event::Command(Command::Pin(past.clone())));
+    h.ev(Event::Command(Command::Unpin(past)));
+    h.ev(Event::PinDragged { key, to, stamp });
+    assert_eq!(h.labels(Section::Pinned), ["A08", "A03"]);
+    let stamp = h.s.pins_stamp();
+    h.key(Key::Right);
+    assert_eq!(h.s.pins_stamp(), stamp, "nothing else is pinned");
+    drag(&mut h, "A08", "A03");
+    assert_eq!(h.labels(Section::Pinned), ["A03", "A08"]);
+}
+
 /// What the pinned icons of these files say beside their names.
 fn told(paths: &[&str]) -> Vec<Option<String>> {
     let mut h = Harness::cat_a();
