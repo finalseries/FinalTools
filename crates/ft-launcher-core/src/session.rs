@@ -208,22 +208,43 @@ pub struct View {
     pub first_is_settled: bool,
 }
 
-/// The fewest folders of `path` side by side, those nearest to the file first, that none of `others` has like this;
-/// `…` stands for what is left out. The whole of a path that has no such part.
+/// The most characters of [`telling_part`], what stands for the rest aside: they fit beside the name in any script.
+const TELLING: usize = 12;
+
+/// The fewest folders of `path` side by side, those nearest to the file first, that none of `others` has like this, and of
+/// long ones the characters around what no other has; `…` stands for what is left out.
 fn telling_part(path: &str, others: &[String]) -> String {
-    let split = |p: &str| p.split('\\').map(str::to_lowercase).collect::<Vec<_>>();
-    let (names, own) = (path.split('\\').collect::<Vec<_>>(), split(path));
-    let others: Vec<Vec<String>> = others.iter().map(|o| split(o)).collect();
-    for n in 1..own.len() {
-        for from in (0..=own.len() - n).rev() {
-            let part = &own[from..from + n];
-            if others.iter().all(|o| !o.windows(n).any(|w| w == part)) {
-                let (before, after) = (if from > 0 { "…\\" } else { "" }, if from + n < own.len() { "\\…" } else { "" });
-                return format!("{before}{}{after}", names[from..from + n].join("\\"));
+    // One character for one, and a separator at both ends, so that a whole name is not found in a longer one.
+    let fold = |p: &str| format!("\\{p}\\").chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect::<Vec<char>>();
+    let others: Vec<String> = others.iter().map(|o| fold(o).into_iter().collect()).collect();
+    let (shown, own) = (format!("\\{path}\\").chars().collect::<Vec<char>>(), fold(path));
+    let alone = |a: usize, b: usize| {
+        let part: String = own[a..b].iter().collect();
+        others.iter().all(|o| !o.contains(&part))
+    };
+    let ends: Vec<usize> = (0..own.len()).filter(|&k| own[k] == '\\').collect();
+    let runs = (1..ends.len()).flat_map(|n| (0..ends.len() - n).rev().map(move |k| (k, k + n)));
+    let (mut a, mut b) = runs.map(|(k, l)| (ends[k], ends[l] + 1)).find(|&(a, b)| alone(a, b)).unwrap_or((0, own.len()));
+    if b - a > TELLING + 2 {
+        // What holds a part that no other has is one itself, so the shortest length is found by halving.
+        let at = |len: usize| (a..=b - len).rev().find(|&k| alone(k, k + len));
+        let (mut low, mut high) = (1, b - a);
+        while low < high {
+            let mid = (low + high) / 2;
+            if at(mid).is_some() {
+                high = mid;
+            } else {
+                low = mid + 1;
             }
         }
+        if let Some(k) = at(high) {
+            let from = k.saturating_sub(TELLING.saturating_sub(high)).max(a);
+            (a, b) = (from, b.min(from + TELLING.max(high)));
+        }
     }
-    path.to_string()
+    let (first, last) = (a == 0, b == own.len());
+    let part: String = shown[a + usize::from(first)..b - usize::from(last)].iter().collect();
+    format!("{}{part}{}", if first { "" } else { "…" }, if last { "" } else { "…" })
 }
 
 impl View {

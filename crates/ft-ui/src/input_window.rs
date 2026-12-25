@@ -1569,13 +1569,23 @@ mod tests {
     #[gpui::test]
     fn the_input_row_names_the_pinned_icon(cx: &mut TestAppContext) {
         // Two of one name are told apart as in the results.
-        for (name, other, told) in [("1", "1", true), ("1", "2", false), (&*"long ".repeat(40), &*"long ".repeat(40), true)] {
-            let (_, _, window) = pinned_paths(cx, &[&format!(r"D:\a\{name}.txt"), &format!(r"D:\b\{other}.txt")]);
+        let (long, wide) = ("long ".repeat(40), "資料夾".repeat(20));
+        for (names, folders, told) in [
+            (["1", "1"], ["a", "b"], true),
+            (["1", "2"], ["a", "b"], false),
+            ([&*long, &*long], ["a", "b"], true),
+            ([&*long, &*long], [&*format!("{wide}甲"), &*format!("{wide}乙")], true),
+        ] {
+            let paths = [0, 1].map(|k| format!(r"D:\{}\{}.txt", folders[k], names[k]));
+            let (_, _, window) = pinned_paths(cx, &paths.each_ref().map(String::as_str));
             let cx = &mut gpui::VisualTestContext::from_window(window, cx);
             let hint = cx.debug_bounds("ft-hint").expect("the selected icon is named");
             let detail = cx.debug_bounds("ft-hint-detail");
             assert_eq!(detail.is_some(), told);
             assert!(detail.is_none_or(|d| d.size.width > px(20.0) && d.right() <= hint.right()), "{detail:?} in {hint:?}");
+            // Whole: at its widest it would be cut.
+            let half = (cx.update(|window, _| f32::from(window.viewport_size().width)) - 2.0 * MARGIN) / 2.0;
+            assert!(detail.is_none_or(|d| d.size.width < px(0.6 * half - 1.0)), "{detail:?} of {half}");
         }
 
         let (host, shared, window) = pinned(cx, 3);

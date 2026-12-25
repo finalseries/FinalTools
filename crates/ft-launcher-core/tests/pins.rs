@@ -308,18 +308,12 @@ fn strs(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
 
-/// Pins of one name are told apart by the folders that only one of them is in, the nearest to the file first.
-#[test]
-fn pins_of_one_name_are_told_apart() {
+/// What the pinned icons of these files say beside their names.
+fn told(paths: &[&str]) -> Vec<Option<String>> {
     let mut h = Harness::cat_a();
-    for path in [
-        r"D:\a\x\n.txt",
-        r"D:\a\y\n.txt",
-        r"D:\B\x\n.txt",
-        r"D:\a\m.txt",
-    ] {
+    for path in paths {
         h.ev(Event::Command(Command::AddUserItem {
-            path: path.into(),
+            path: path.to_string(),
             is_dir: false,
         }));
         let key = ft_launcher_core::catalog::EntryKey::for_user_item(path);
@@ -328,10 +322,39 @@ fn pins_of_one_name_are_told_apart() {
     h.ev(Event::Deactivated);
     h.summon();
     let v = h.s.view();
-    let told: Vec<_> = v.rows.iter().map(|r| v.pinned_detail(&r.entry)).collect();
-    let told: Vec<_> = told.iter().map(Option::as_deref).collect();
+    let rows = v.rows.iter().take(paths.len());
+    rows.map(|r| v.pinned_detail(&r.entry)).collect()
+}
+
+/// Pins of one name are told apart by the folders that only one of them is in, the nearest to the file first, and by the
+/// characters that differ where a folder's name is too long to show.
+#[test]
+fn pins_of_one_name_are_told_apart() {
+    let some = |all: &[&str]| all.iter().map(|s| Some(s.to_string())).collect::<Vec<_>>();
+    let mut few = some(&[r"…\a\x\…", r"…\y\…", r"…\B\…"]);
+    few.push(None);
     assert_eq!(
-        told[..4],
-        [Some(r"…\a\x\…"), Some(r"…\y\…"), Some(r"…\B\…"), None]
+        told(&[
+            r"D:\a\x\n.txt",
+            r"D:\a\y\n.txt",
+            r"D:\B\x\n.txt",
+            r"D:\a\m.txt"
+        ]),
+        few
     );
+    assert_eq!(told(&[r"D:\n.txt", r"E:\n.txt"]), some(&[r"D:\…", r"E:\…"]));
+
+    let long = "the pictures of the journey ".repeat(6);
+    let of = |end: &str| format!(r"D:\{long}{end}\n.txt");
+    let ends = [of("1"), of("2"), of("23"), of("相簿")];
+    let told = told(&ends.each_ref().map(String::as_str));
+    let told: Vec<String> = told.into_iter().flatten().collect();
+    for (k, t) in told.iter().enumerate() {
+        assert!(t.chars().count() <= 14, "{t}");
+        let shown = t.trim_matches('…');
+        for (l, path) in ends.iter().enumerate() {
+            assert_eq!(path.contains(shown), k == l, "{t} is in {path}");
+        }
+    }
+    assert_eq!(told.len(), 4);
 }
