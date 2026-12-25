@@ -1,0 +1,240 @@
+//! Folders, the order of the notes, and 最近删除 (specs 2.4 and 2.5). It knows the notes' heads, never their lines.
+//!
+//! Every method that changes notes gives back the ids of the notes it changed: those are the files to save.
+
+use std::cmp::Reverse;
+
+use crate::note::{FolderId, Head, NoteId};
+
+/// REQ-1133.
+pub const TRASH_DAYS: u64 = 30;
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+/// REQ-1124: the entries that are always there, whose names no folder can have.
+pub const ALL: &str = "全部笔记";
+pub const UNFILED: &str = "未分类";
+pub const TRASH: &str = "最近删除";
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Folder {
+    pub id: FolderId,
+    pub name: String,
+}
+
+/// Never the name (SAFE-1105).
+impl std::fmt::Debug for Folder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Folder({}, {} bytes)", self.id, self.name.len())
+    }
+}
+
+/// What the list shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    All,
+    Unfiled,
+    Folder(FolderId),
+    Trash,
+}
+
+/// REQ-1125: why a folder cannot be made or renamed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderError {
+    EmptyName,
+    NameTaken,
+    /// There is a folder with this id: make another id.
+    IdTaken,
+}
+
+#[derive(Default)]
+pub struct Library {
+    folders: Vec<Folder>,
+    heads: Vec<Head>,
+}
+
+impl Library {
+    pub fn new(folders: Vec<Folder>, heads: Vec<Head>) -> Library {
+        Library { folders, heads }
+    }
+
+    /// In the order the user gave them.
+    pub fn folders(&self) -> &[Folder] {
+        &self.folders
+    }
+
+    pub fn head(&self, id: NoteId) -> Option<&Head> {
+        self.heads.iter().find(|h| h.id == id)
+    }
+
+    /// Adds a note, in place of the one with its id if there is one: that is one file.
+    pub fn add(&mut self, head: Head) {
+        self.heads.retain(|h| h.id != head.id);
+        self.heads.push(head);
+    }
+
+    /// The folder a note is shown in: none when its folder does not exist.
+    pub fn folder_of(&self, head: &Head) -> Option<FolderId> {
+        head.folder
+            .filter(|id| self.folders.iter().any(|f| f.id == *id))
+    }
+
+    /// REQ-1128: pinned notes first, then the one changed last.
+    pub fn list(&self, place: Place) -> Vec<&Head> {
+        let mut heads: Vec<&Head> = self.heads.iter().filter(|h| self.holds(place, h)).collect();
+        heads.sort_by_key(|h| (!h.pinned, Reverse(h.modified), Reverse(h.created), h.id));
+        heads
+    }
+
+    fn holds(&self, place: Place, head: &Head) -> bool {
+        match place {
+            Place::Trash => head.trashed.is_some(),
+            _ if head.trashed.is_some() => false,
+            Place::All => true,
+            Place::Unfiled => self.folder_of(head).is_none(),
+            Place::Folder(id) => self.folder_of(head) == Some(id),
+        }
+    }
+
+    // ---- Notes ----
+
+    /// The lines of a note changed.
+    pub fn touch(&mut self, id: NoteId, now: u64) {
+        self.change(&[id], |h| {
+            h.trashed.is_none() && std::mem::replace(&mut h.modified, now) != now
+        });
+    }
+
+    /// REQ-1129.
+    pub fn pin(&mut self, ids: &[NoteId], pinned: bool) -> Vec<NoteId> {
+        self.change(ids, |h| {
+            h.trashed.is_none() && std::mem::replace(&mut h.pinned, pinned) != pinned
+        })
+    }
+
+    /// REQ-1126. A folder that does not exist takes nothing.
+    pub fn move_to(&mut self, ids: &[NoteId], folder: Option<FolderId>) -> Vec<NoteId> {
+        if folder.is_some_and(|id| self.index(id).is_none()) {
+            return Vec::new();
+        }
+        self.change(ids, |h| {
+            h.trashed.is_none() && std::mem::replace(&mut h.folder, folder) != folder
+        })
+    }
+
+    /// REQ-1132. [`Library::restore`] with the ids this gives back undoes it.
+    pub fn trash(&mut self, ids: &[NoteId], now: u64) -> Vec<NoteId> {
+        self.change(ids, |h| {
+            let changed = h.trashed.is_none();
+            h.trashed.get_or_insert(now);
+            changed
+        })
+    }
+
+    /// REQ-1133: back to the folder each note was in, or to 未分类 when that folder is gone.
+    pub fn restore(&mut self, ids: &[NoteId]) -> Vec<NoteId> {
+        let folders: Vec<FolderId> = self.folders.iter().map(|f| f.id).collect();
+        self.change(ids, |h| {
+            let changed = h.trashed.take().is_some();
+            if changed {
+                h.folder = h.folder.filter(|id| folders.contains(id));
+            }
+            changed
+        })
+    }
+
+    /// REQ-1134: takes notes in 最近删除 out for good, and gives back the ones whose files are to be deleted.
+    pub fn forget(&mut self, ids: &[NoteId]) -> Vec<NoteId> {
+        let gone = |h: &Head| h.trashed.is_some() && ids.contains(&h.id);
+        let ids = self
+            .heads
+            .iter()
+            .filter(|h| gone(h))
+            .map(|h| h.id)
+            .collect();
+        self.heads.retain(|h| !gone(h));
+        ids
+    }
+
+    /// REQ-1133: the notes whose 30 days are over.
+    pub fn expired(&self, now: u64) -> Vec<NoteId> {
+        self.heads
+            .iter()
+            .filter(|h| days_left(h, now) == Some(0))
+            .map(|h| h.id)
+            .collect()
+    }
+
+    fn change(&mut self, ids: &[NoteId], mut edit: impl FnMut(&mut Head) -> bool) -> Vec<NoteId> {
+        let heads = self.heads.iter_mut().filter(|h| ids.contains(&h.id));
+        heads.filter_map(|h| edit(h).then_some(h.id)).collect()
+    }
+
+    // ---- Folders ----
+
+    /// REQ-1125: a new folder, after the others.
+    pub fn create_folder(&mut self, id: FolderId, name: &str) -> Result<(), FolderError> {
+        let name = self.check_name(name, None)?;
+        if self.index(id).is_some() {
+            return Err(FolderError::IdTaken);
+        }
+        self.folders.push(Folder { id, name });
+        Ok(())
+    }
+
+    /// REQ-1125.
+    pub fn rename_folder(&mut self, id: FolderId, name: &str) -> Result<(), FolderError> {
+        let name = self.check_name(name, Some(id))?;
+        if let Some(at) = self.index(id) {
+            self.folders[at].name = name;
+        }
+        Ok(())
+    }
+
+    /// REQ-1125: puts a folder at a place among the folders.
+    pub fn move_folder(&mut self, id: FolderId, to: usize) {
+        if let Some(at) = self.index(id) {
+            let folder = self.folders.remove(at);
+            self.folders.insert(to.min(self.folders.len()), folder);
+        }
+    }
+
+    /// REQ-1127: the folder goes, and its notes go to 最近删除. They keep its id, which leads nowhere from now on, so
+    /// they come back to 未分类.
+    pub fn delete_folder(&mut self, id: FolderId, now: u64) -> Vec<NoteId> {
+        let notes: Vec<NoteId> = self.list(Place::Folder(id)).iter().map(|h| h.id).collect();
+        self.folders.retain(|f| f.id != id);
+        self.trash(&notes, now)
+    }
+
+    fn index(&self, id: FolderId) -> Option<usize> {
+        self.folders.iter().position(|f| f.id == id)
+    }
+
+    /// The name without the white space around it, when a folder other than `own` can have it.
+    fn check_name(&self, name: &str, own: Option<FolderId>) -> Result<String, FolderError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(FolderError::EmptyName);
+        }
+        let others = self
+            .folders
+            .iter()
+            .filter(|f| Some(f.id) != own)
+            .map(|f| f.name.as_str());
+        let wanted = name.to_lowercase();
+        if [ALL, UNFILED, TRASH]
+            .into_iter()
+            .chain(others)
+            .any(|n| n.to_lowercase() == wanted)
+        {
+            return Err(FolderError::NameTaken);
+        }
+        Ok(name.to_owned())
+    }
+}
+
+/// REQ-1133: the days a note stays in 最近删除, a part of a day counted as one. `None` for a note that is not there.
+pub fn days_left(head: &Head, now: u64) -> Option<u64> {
+    let gone = now.saturating_sub(head.trashed?);
+    Some((TRASH_DAYS * DAY).saturating_sub(gone).div_ceil(DAY))
+}
