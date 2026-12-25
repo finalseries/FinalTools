@@ -609,6 +609,29 @@ fn a_part_named_while_composing(cx: &mut TestAppContext) {
     assert_eq!(t.rows(), ["Xzc", "def"]);
     t.commit("Z");
     assert_eq!(t.text(), "XZc\ndef");
+    // All of it is composed again with what is beside it: the note has none of it until it is committed.
+    for (text, from, to) in [("abc", (0, 1), (0, 1)), ("a12\n34bc", (0, 1), (1, 2))] {
+        for (range, commits) in [(0..3, "Zbc"), (1..4, "aZc"), (0..5, "Z")] {
+            let mut t = Test::new(cx, text, 40, 10.0);
+            t.select(from, to);
+            for commit in [false, true] {
+                t.compose("xy");
+                t.input(|e, window, cx| {
+                    let range = Some(range.clone());
+                    e.replace_and_mark_text_in_range(range, "z", None, window, cx);
+                });
+                assert_eq!(t.text(), text, "{range:?}");
+                assert_eq!(t.rows(), [commits.to_lowercase()], "{range:?}");
+                t.commit(if commit { "Z" } else { "" });
+                if !commit {
+                    assert_eq!((t.text(), t.selected()), (text.into(), [from, to]));
+                }
+            }
+            assert_eq!(t.text(), commits);
+            t.keys("ctrl-z");
+            assert_eq!(t.text(), text, "one step");
+        }
+    }
     // Line ends of an input method are blanks until it commits them, and the part beside them is found.
     for (part, text) in [
         (4..5, "Ax\nyZ"),
@@ -650,6 +673,35 @@ fn a_part_named_while_composing(cx: &mut TestAppContext) {
     t.compose("xy");
     t.input(|e, window, cx| e.replace_text_in_range(Some(0..1), "z", window, cx));
     assert_eq!(t.text(), "z\u{1}bxyc");
+}
+
+/// What comes from elsewhere while something is composed is put in where the caret is seen, after it.
+#[gpui::test]
+fn a_change_while_composing(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, "abc", 40, 10.0);
+    t.select((0, 1), (0, 2));
+    t.compose("甲");
+    t.input(|e, window, cx| {
+        EntityInputHandler::paste(e, ClipboardItem::new_string("乙".into()), window, cx);
+    });
+    assert_eq!(
+        (t.text(), t.caret(), t.input(|e, _, _| e.composing())),
+        ("a甲乙c".into(), (0, 7), false)
+    );
+    t.compose("丙");
+    t.input(|e, _, cx| {
+        let heading = |editor: &mut Editor| {
+            editor.switch_style(Style::Heading);
+            Ok(())
+        };
+        e.change(heading, cx);
+    });
+    assert_eq!(t.text(), "# a甲乙丙c");
+    // What a composition stands in the place of is not seen, so it is not cut either.
+    t.select((0, 0), (0, 1));
+    t.compose("丁");
+    t.input(|e, _, cx| e.cut(cx));
+    assert_eq!(t.text(), "# 丁甲乙丙c");
 }
 
 /// The two sides of a picture have the same place in the text an input method is told of, which is empty.

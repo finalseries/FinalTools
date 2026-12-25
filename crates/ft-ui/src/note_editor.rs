@@ -198,12 +198,14 @@ impl NoteEditor {
         self.composition.is_some()
     }
 
-    /// Changes the note for the person, as a button or a menu does. The caret comes into sight.
+    /// Changes the note for the person, as a button or a menu does. The caret comes into sight. What an input method is
+    /// composing is put in first, as it stands: the change is one of the note as it is seen.
     pub fn change(
         &mut self,
         change: impl FnOnce(&mut Editor) -> Result<(), TooLong>,
         cx: &mut Context<Self>,
     ) {
+        self.finish(cx);
         self.follow();
         self.change_there(change, cx);
     }
@@ -606,6 +608,7 @@ impl NoteEditor {
         if !self.host.editable() {
             return;
         }
+        self.finish(cx);
         self.copy(cx);
         self.change(
             |editor| {
@@ -665,7 +668,8 @@ impl NoteEditor {
             2 => Grain::Word,
             _ => Grain::Line,
         };
-        let Some((at, row_end)) = self.place_at(event.position, grain, window) else {
+        // The note has just been laid out, for the boxes.
+        let Some((_, at, row_end)) = self.place_in(event.position, grain, window) else {
             return;
         };
         let from = match grain {
@@ -900,6 +904,13 @@ impl NoteEditor {
         );
     }
 
+    /// Puts in what is composed, as it stands.
+    fn finish(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.composition.as_ref().map(|c| c.text.clone()) {
+            self.type_in(&text, cx);
+        }
+    }
+
     /// Puts `text`, or nothing, in the place of a part of the note, in one edit. When it is refused, nothing has changed.
     fn replace(&mut self, part: Selection, text: &str, cx: &mut Context<Self>) {
         let named = self.composition.take().and_then(|c| c.before);
@@ -1008,9 +1019,7 @@ impl EntityInputHandler for NoteEditor {
 
     /// The input method leaves its text as it stands.
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.composition.as_ref().map(|c| c.text.clone()) {
-            self.type_in(&text, cx);
-        }
+        self.finish(cx);
     }
 
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
@@ -1045,7 +1054,7 @@ impl EntityInputHandler for NoteEditor {
         range: Option<Range<usize>>,
         text: &str,
         selected: Option<Range<usize>>,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let selected = selected.map_or(text.len()..text.len(), |s| {
@@ -1068,12 +1077,18 @@ impl EntityInputHandler for NoteEditor {
                 self.select(part, cx);
                 (text.to_owned(), 0)
             }
+            Some(Named::Beside { all, around, .. }) if around == ["", ""] => {
+                // All of it is composed again, with what is beside it. The note has none of it yet.
+                before = before.or(Some(self.selection()));
+                self.select(all, cx);
+                (text.to_owned(), 0)
+            }
             Some(Named::Beside { part, .. }) => {
-                // What was composed is one of the note then, as it stands.
+                // What was composed, or what is left of it beside the part, is not any more. It is the note's then, as it stands.
                 let (_, drawn, ..) = self.document();
                 let own = self.composition.as_ref().map_or("", |c| &c.text);
                 let ends = own.matches('\n').count();
-                self.unmark_text(window, cx);
+                self.finish(cx);
                 // It ends at the caret, and may be several lines now. Together they are the line that was drawn.
                 let last = self.selection().caret.line;
                 let place = |at: usize| {
