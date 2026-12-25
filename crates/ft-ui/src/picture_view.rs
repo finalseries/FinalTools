@@ -121,15 +121,20 @@ impl PictureView {
         let before = self.moved;
         self.moved += by;
         self.lay_out();
-        cx.notify();
-        self.moved != before
+        let went = self.moved != before;
+        if went {
+            cx.notify();
+        }
+        went
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         if event.keystroke.modifiers.modified() {
             return;
         }
-        let page = (self.view.size.height - STEP).max(STEP);
+        // Nothing is passed over in a low window either.
+        let high = self.view.size.height;
+        let page = (high - STEP).max(STEP).min(high);
         let end = in_units(self.dots(), self.scale).height;
         let by = match event.keystroke.key.as_str() {
             "escape" => {
@@ -349,6 +354,27 @@ mod tests {
             assert_eq!(v.space.size.width, px(0.5));
             v.switch(v.view.center(), cx);
             assert_eq!(v.space.center(), v.view.center());
+        });
+    }
+
+    #[gpui::test]
+    fn a_page_is_never_more_than_what_is_in_sight(cx: &mut TestAppContext) {
+        let (view, mut cx) = open(cx, picture(100, 4000), false);
+        view.update(&mut cx, |v, cx| {
+            v.own_size = true;
+            for (high, page) in [(40.0, 40.0), (100.0, 60.0), (300.0, 240.0)] {
+                (v.scale, v.view.size) = (1.0, size(px(200.0), px(high)));
+                v.moved = Point::default();
+                v.lay_out();
+                let keystroke = gpui::Keystroke::parse("pagedown").unwrap();
+                let event = KeyDownEvent {
+                    keystroke,
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                v.on_key_down(&event, cx);
+                assert_eq!(v.moved.y, px(page));
+            }
         });
     }
 

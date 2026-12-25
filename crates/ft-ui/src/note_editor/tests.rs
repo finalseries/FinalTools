@@ -2073,6 +2073,40 @@ fn a_picture_whose_copy_is_missing(cx: &mut TestAppContext) {
     assert_eq!(t.reads(), [0u8; 0]);
 }
 
+/// Its frame is much higher than the window. What is said stands in the middle of the part that is in sight.
+#[gpui::test]
+fn a_long_picture_whose_copy_is_missing(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, "one", 40, 8.0);
+    t.host.missing.lock().unwrap().insert(20);
+    t.host.editor.replace(Some(note("one\n!20x9000\ntwo")));
+    t.input(|e, _, cx| e.show_another(cx));
+    t.put((0, 0));
+    let mut said = |down: f32| {
+        t.cx.simulate_event(ScrollEvent {
+            position: point(px(5.0), px(5.0)),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-down))),
+            ..Default::default()
+        });
+        t.input(|e, window, cx| {
+            let bounds = e.bounds.unwrap();
+            let spec = e.layout.spec().unwrap().clone();
+            let theme = Theme::of(cx);
+            let mut frame = e.paint_list(&spec, bounds, window, &theme);
+            let words = frame.lines.len();
+            e.put_pictures(&mut frame, &spec, bounds, window, &theme);
+            let [(at, high, _)] = &frame.lines[words..] else {
+                panic!("{}", frame.lines.len() - words);
+            };
+            let (_, space) = frame.pictures[0];
+            let sight = space.intersect(&bounds);
+            assert!(at.y >= space.top() && at.y + *high <= space.bottom());
+            f32::from(at.y + *high / 2.0 - sight.center().y).abs() < 1.0
+        })
+    };
+    assert!(said(0.0), "its top");
+    assert!(said(4000.0), "its middle");
+}
+
 /// The frame of a missing picture further up stays as high as it is.
 #[gpui::test]
 fn a_missing_picture_above_while_others_arrive(cx: &mut TestAppContext) {

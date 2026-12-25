@@ -589,6 +589,16 @@ fn req_1116_pictures_for_one_place_keep_their_order() {
     e.select(Selection::at(Pos::new(0, 0)));
     e.insert_pictures(third, vec![picture(3)]).unwrap();
     assert_eq!(show(&e), ["|a", "b", "<2>", "<3>"]);
+    // It is taken back and done again, with the third asked for in between.
+    let mut e = editor(&["a|", "b"]);
+    let two = [e.spot(), e.spot()];
+    e.insert_pictures(two[0], vec![picture(1)]).unwrap();
+    e.undo();
+    let third = e.spot();
+    e.redo();
+    e.insert_pictures(two[1], vec![picture(2)]).unwrap();
+    e.insert_pictures(third, vec![picture(3)]).unwrap();
+    assert_eq!(show(&e), ["a", "<1>|", "<2>", "<3>", "b"]);
     // Two after a picture that has another one below it.
     let mut e = editor(&["a|", "b"]);
     e.insert_pictures(e.spot(), vec![picture(1), picture(2)])
@@ -639,21 +649,31 @@ fn req_1116_waiting_pictures_keep_their_order_and_leave_the_selection_whole() {
         let mut e = editor(&["a|", "b", "c"]);
         let mut asked: std::collections::VecDeque<_> = [e.spot(), e.spot(), e.spot()].into();
         let mut done = vec![];
+        let first = e.lines()[0].id;
         for number in 1..=7 {
             for _ in 0..roll(4) {
                 let mut place = || Pos::new(roll(e.lines().len()), roll(2));
                 let (one, other) = (place(), place());
-                let act = roll(6);
+                let act = roll(7);
                 match act {
                     0 | 1 => e.select(Selection::new(one, other)),
                     2 => e.select(Selection::at(one)),
                     3 => e.type_text("x").unwrap(),
                     4 => enter(&mut e),
-                    _ => {
-                        e.undo();
-                    }
+                    5 => assert!(e.undo() || !e.can_undo()),
+                    _ => assert!(e.redo() || !e.can_redo()),
                 }
                 done.push(act);
+                // One more is asked for there, unless there are pictures that it would go in front of.
+                let first = e.lines().iter().position(|l| l.id == first);
+                if let Some(first) =
+                    first.filter(|_| e.lines().iter().all(|l| l.picture().is_none()))
+                {
+                    if roll(3) == 0 {
+                        asked.push_back(e.spot_after(first));
+                        done.push(9);
+                    }
+                }
             }
             let lines = |e: &Editor| {
                 let (from, to) = e.selection().ends();

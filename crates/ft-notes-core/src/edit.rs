@@ -7,7 +7,7 @@
 //! An undo step keeps only what it changed, not the note, so every step can be kept while the window is open
 //! (REQ-1113).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crate::fragment::{Fragment, Piece};
@@ -79,11 +79,11 @@ pub struct Spot {
 #[derive(Clone, Copy)]
 struct Arrived {
     /// The line of their spot.
+    asked: LineId,
+    /// The same, or what they were put after when that was gone.
     line: LineId,
-    /// The revision they came with.
+    /// The revision they came with, or came back with.
     with: u64,
-    /// The revision that the first came with of those they were put behind, or their own.
-    first: u64,
     /// The revision that began their row.
     row: u64,
 }
@@ -494,30 +494,42 @@ impl Editor {
         spot: Spot,
         pictures: Vec<Picture>,
     ) -> Result<Range<usize>, TooLong> {
-        let since = |a: &Arrived| a.with > spot.revision;
-        // One that went behind something the user saw below the line is not at the line.
-        let same = |a: &Arrived| {
-            let at_line = a.line == spot.line && a.first > spot.revision;
-            since(a) && (at_line || Some(a.row) == spot.row)
-        };
-        // A row goes on when what it began with is gone, but these are not put behind that.
-        let row = self.arrived.values().filter(|a| same(a));
-        let row = row.min_by_key(|a| a.with).map(|a| a.row);
-        let there = self.lines.iter().filter_map(|l| self.arrived.get(&l.id));
-        let first = there.filter(|a| same(a)).map(|a| a.with).min();
-        let last = |which: &dyn Fn(&Arrived) -> bool| {
-            let arrived = |l: &Line| self.arrived.get(&l.id).is_some_and(which);
-            self.lines.iter().rposition(arrived)
-        };
         let line_of = |id| self.lines.iter().position(|l| l.id == id);
-        let line = last(&same)
-            .or_else(|| line_of(spot.line))
-            .or_else(|| last(&|a| Some(a.row) == spot.row))
-            .or_else(|| {
-                let above = |id: &LineId| self.arrived.get(id).map(|a| a.line);
-                std::iter::successors(Some(spot.line), above).find_map(line_of)
-            });
-        let mut at = line.unwrap_or(self.selection.caret.line) + 1;
+        let arrived = |line: &Line| self.arrived.get(&line.id);
+        let since = |a: &Arrived| a.with > spot.revision;
+        let home = line_of(spot.line);
+        // Or asked for after a picture that was there, and is gone.
+        let asked_there = |a: &Arrived| {
+            let gone = |id: &LineId| line_of(*id).is_none().then(|| self.arrived.get(id));
+            let next = |id: &LineId| gone(id).flatten().map(|a| a.asked);
+            let mut asked = std::iter::successors(Some(a.asked), next);
+            a.line == spot.line || asked.any(|id| id == spot.line)
+        };
+        // One that went behind something the user saw below the line is not at the line.
+        let at_line = |id: LineId, a: &Arrived| {
+            let above = home.map_or(0, |line| line + 1)..line_of(id).unwrap_or(self.lines.len());
+            let mut above = self.lines.get(above).unwrap_or_default().iter();
+            let seen = |b: &Arrived| b.row == a.row && !since(b);
+            asked_there(a) && !above.any(|l| arrived(l).is_some_and(seen))
+        };
+        // Also when they are gone: the row that they began goes on.
+        let row = spot.row.or_else(|| {
+            let new = self.arrived.iter().filter(|(_, a)| since(a));
+            let there = new.filter(|(id, a)| at_line(**id, a));
+            there.min_by_key(|(_, a)| a.with).map(|(_, a)| a.row)
+        });
+        let last = |which: &dyn Fn(&Arrived) -> bool| {
+            let is = |l: &Line| arrived(l).is_some_and(|a| Some(a.row) == row && which(a));
+            self.lines.iter().rposition(is)
+        };
+        let above = |id: &LineId| self.arrived.get(id).map(|a| a.line);
+        let above = std::iter::successors(Some(spot.line), above).find_map(line_of);
+        // What these are put after, apart from others that came before them.
+        let place = home.or_else(|| last(&|_| true)).or(above);
+        let place = place.unwrap_or(self.selection.caret.line);
+        let line = self.lines[place].id;
+        // Some of the row may have come back above that.
+        let mut at = last(&since).map_or(place, |line| line.max(place)) + 1;
         let count = pictures.len();
         if count == 0 {
             return Ok(at..at);
@@ -526,7 +538,7 @@ impl Editor {
         let follows = spot.acts == Some(acts);
         let after_those = |at: usize| {
             let there = self.lines[at..].iter();
-            let new = |l: &&Line| self.arrived.get(&l.id).is_some_and(since);
+            let new = |l: &&Line| arrived(l).is_some_and(since);
             at + there.take_while(new).count()
         };
         at = after_those(at);
@@ -546,10 +558,10 @@ impl Editor {
         self.written = true;
         let with = self.revision;
         let arrived = Arrived {
-            line: spot.line,
+            asked: spot.line,
+            line,
             with,
-            first: first.unwrap_or(with),
-            row: spot.row.or(row).unwrap_or(with),
+            row: row.unwrap_or(with),
         };
         for line in &self.lines[at..at + count] {
             self.arrived.insert(line.id, arrived);
@@ -676,12 +688,11 @@ impl Editor {
         let Some(step) = self.undo.pop() else {
             return false;
         };
+        let there = self.arrived_there();
         self.revert(&step.changes);
         self.selection = step.before;
         self.redo.push(step);
-        self.revision += 1;
-        self.acts += 1;
-        self.open = false;
+        self.turned(&there);
         true
     }
 
@@ -690,15 +701,33 @@ impl Editor {
         let Some(step) = self.redo.pop() else {
             return false;
         };
+        let there = self.arrived_there();
         for change in &step.changes {
             self.apply(change);
         }
         self.selection = step.after;
         self.undo.push(step);
+        self.turned(&there);
+        true
+    }
+
+    /// The lines in the note that [`Editor::insert_pictures`] made.
+    fn arrived_there(&self) -> HashSet<LineId> {
+        let ids = self.lines.iter().map(|l| l.id);
+        ids.filter(|id| self.arrived.contains_key(id)).collect()
+    }
+
+    /// A step was undone or done again. `there`: [`Editor::arrived_there`] before. The others come now, for the spots that
+    /// were taken without them.
+    fn turned(&mut self, there: &HashSet<LineId>) {
         self.revision += 1;
         self.acts += 1;
         self.open = false;
-        true
+        for id in self.arrived_there().difference(there) {
+            if let Some(arrived) = self.arrived.get_mut(id) {
+                arrived.with = self.revision;
+            }
+        }
     }
 
     // ---- Steps ----

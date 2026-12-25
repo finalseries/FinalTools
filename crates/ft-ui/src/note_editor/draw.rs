@@ -76,7 +76,7 @@ pub(super) struct Rows {
 pub(super) struct Frame {
     pub(super) quads: Vec<PaintQuad>,
     sheets: Vec<(Bounds<Pixels>, Arc<Sheet>)>,
-    lines: Vec<(Point<Pixels>, Pixels, ShapedLine)>,
+    pub(super) lines: Vec<(Point<Pixels>, Pixels, ShapedLine)>,
     placeholder: Vec<(Point<Pixels>, Pixels, WrappedLine)>,
     /// What lies on the pictures: which are selected, and where dropped files are to go.
     pub(super) over: Vec<PaintQuad>,
@@ -158,14 +158,21 @@ impl NoteEditor {
         }
         let t = Theme::of(cx);
         let mut frame = self.paint_list(&spec, bounds, window, &t);
-        self.put_pictures(&mut frame, &spec, window, &t);
+        self.put_pictures(&mut frame, &spec, bounds, window, &t);
         let host = self.host.clone();
         make_next(self, |e| &mut e.album, || host.pictures(), cx);
         frame
     }
 
     /// Puts in the pictures that are there, and has the others made.
-    fn put_pictures(&mut self, frame: &mut Frame, spec: &Spec, window: &mut Window, t: &Theme) {
+    pub(super) fn put_pictures(
+        &mut self,
+        frame: &mut Frame,
+        spec: &Spec,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        t: &Theme,
+    ) {
         self.album.begin();
         for (picture, space) in &frame.pictures {
             let shown = self
@@ -184,7 +191,8 @@ impl NoteEditor {
                 BorderStyle::Solid,
             ));
             if let Shown::Missing = shown {
-                // REQ-1122. In a narrow note as much of it as there is room for.
+                // REQ-1122. In a narrow note as much of it as there is room for. The frame can be much higher than the
+                // note's window, so it stands in the middle of what is in sight.
                 let look = spec.look(Style::Body);
                 let run = plain(look.font, self.texts.missing.len(), t.secondary.into());
                 let text = self.texts.missing.clone();
@@ -192,7 +200,9 @@ impl NoteEditor {
                     .text_system()
                     .shape_line(text, look.size, &[run], None);
                 let left = (space.size.width - line.width()) / 2.0;
-                let top = (space.size.height - look.row) / 2.0;
+                let middle = space.intersect(&bounds).center().y - space.top();
+                let most = (space.size.height - look.row).max(px(0.0));
+                let top = (middle - look.row / 2.0).clamp(px(0.0), most);
                 let at = space.origin + point(left.max(px(4.0)), top);
                 frame.lines.push((at, look.row, line));
             }
