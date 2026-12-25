@@ -2436,7 +2436,7 @@ mod tests {
                         Item::Strip(Strip { id: 19, options: vec!["全部".to_string(), "还没装的".to_string()], button: Some(Button::new(18, "R")), ..Strip::default() }),
                         Item::Shelf {
                             id: SHELF,
-                            rows: (0..self.rows.get()).map(|r| Ware { key: r.to_string(), name: "名".repeat(90), line: "说明".repeat(90), end: Some(Act { label: "安装".to_string(), strong: true, enabled: self.sign.get() != Some(Sign::Busy), sign: self.sign.get() }), ..Ware::default() }).collect(),
+                            rows: (0..self.rows.get()).map(|r| Ware { key: r.to_string(), name: "名".repeat(90), line: "说明".repeat(90), end: Some(Act { label: if self.sign.get() == Some(Sign::Busy) { "下载中…" } else { "安装" }.to_string(), strong: true, enabled: self.sign.get() != Some(Sign::Busy), sign: self.sign.get() }), ..Ware::default() }).collect(),
                             empty: vec![note("没有"), Item::Buttons(vec![Button::new(NO, "清空")])],
                         },
                     ],
@@ -2823,7 +2823,20 @@ mod tests {
             assert_eq!(host.told(), pressed, "{sign:?}: and no press on the row");
             host.ask.set(false);
         }
+        // What it does changes under a pointer that rests: the old label goes, and the new one comes with the next move.
+        let at = cx.debug_bounds("ft-ware-act-20-1").unwrap().center();
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        cx.executor().advance_clock(std::time::Duration::from_millis(400));
+        redraw(&view, &mut cx);
+        assert!(cx.debug_bounds("ft-tip").is_some());
         host.sign.set(Some(Sign::Get));
+        redraw(&view, &mut cx);
+        assert!(cx.debug_bounds("ft-tip").is_none(), "what it did before is not said of it now");
+        cx.simulate_mouse_move(at + point(px(2.0), px(0.0)), None, Modifiers::default());
+        cx.executor().advance_clock(std::time::Duration::from_millis(400));
+        redraw(&view, &mut cx);
+        assert!(cx.debug_bounds("ft-tip").is_some());
+        cx.simulate_mouse_move(point(px(300.0), px(5.0)), None, Modifiers::default());
         host.page.set(Some(0));
         redraw(&view, &mut cx);
         click(&mut cx, "ft-item-21");
