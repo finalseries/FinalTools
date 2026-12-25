@@ -1,0 +1,17 @@
+[package]
+name = "ft-notes-win"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "The notes on real files: reading, saving without ever leaving half a file, the pictures' copies, and the thread that does it."
+
+[dependencies]
+ft-notes-core = { path = "../ft-notes-core", version = "0.0.0" }
+ft-win-common = { path = "../ft-win-common", version = "0.0.0" }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+
+[dependencies.windows]
+version = "0.101"
+features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem"]

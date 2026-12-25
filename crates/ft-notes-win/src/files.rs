@@ -1,0 +1,348 @@
+//! The folder of the notes:
+//!
+//! ```text
+//! notes\folders.json
+//! notes\<id of the note>.json
+//! notes\pictures\<SHA-256 of the file>.<png, jpg, webp, gif or bmp>
+//! ```
+//!
+//! A file is written beside its place under the same name with `.tmp`, brought to the disk, and renamed over the old one.
+//! So a file is always whole: the one from before, or the new one (SAFE-1101). A file that cannot be read stays as it
+//! is (SAFE-1102, SAFE-1103), and so does every file whose name is not one of these.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use ft_notes_core::file::{read_folders, read_note, ReadError};
+use ft_notes_core::library::Folder;
+use ft_notes_core::note::{Digest, Format, Head, Line, NoteId, Picture};
+use ft_notes_core::notes::Job;
+use ft_win_common::files::set_aside;
+
+use crate::sys;
+
+const FOLDERS: &str = "folders.json";
+const PICTURES: &str = "pictures";
+const TEMP: &str = ".tmp";
+
+/// `<data folder>\notes`.
+pub fn notes_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("notes")
+}
+
+/// Why a file is not used. It is on the disk as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Unusable {
+    Damaged,
+    /// Written by a newer version of the program (SAFE-1103).
+    Newer,
+    /// Windows did not let it be read. It may be readable at the next start.
+    NoAccess,
+}
+
+/// What the folder holds.
+#[derive(Default)]
+pub struct Loaded {
+    /// `None` when the folders' file must stay as it is.
+    pub folders: Option<Vec<Folder>>,
+    pub notes: Vec<(Head, Vec<Line>)>,
+    /// For the user to be told (SAFE-1102): the path and the reason.
+    pub unusable: Vec<(PathBuf, Unusable)>,
+}
+
+/// The one place where files of the notes are changed.
+pub struct Files {
+    dir: PathBuf,
+    /// The notes that could not be read: never written over, and their pictures are kept.
+    unusable: Vec<PathBuf>,
+    folders: FoldersFile,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FoldersFile {
+    /// Read, or not there.
+    Usable,
+    /// It gets another name before a new one is written.
+    Damaged,
+    /// It stays as it is, under its name.
+    Fixed,
+}
+
+impl Files {
+    /// Reads everything. It never fails: what cannot be read is in the answer.
+    pub fn open(dir: &Path) -> (Files, Loaded) {
+        let mut files = Files {
+            dir: dir.to_path_buf(),
+            unusable: Vec::new(),
+            folders: FoldersFile::Fixed,
+        };
+        let mut loaded = Loaded::default();
+        let names = match names(dir) {
+            Ok(names) => names,
+            Err(why) => {
+                loaded.unusable.push((dir.to_path_buf(), why));
+                files.unusable.push(dir.to_path_buf());
+                return (files, loaded);
+            }
+        };
+        let mut notes = Vec::new();
+        for name in names {
+            let path = dir.join(&name);
+            if let Some(id) = note_id(&name) {
+                notes.push((id, path));
+            } else if name.strip_suffix(TEMP).is_some_and(is_own) {
+                // Half a file, from a time the program was ended while it wrote. The whole one is beside it.
+                let _ = fs::remove_file(path);
+            }
+        }
+        for (path, note) in read_all(notes) {
+            match note {
+                Ok(note) => loaded.notes.push(note),
+                Err(why) => {
+                    files.unusable.push(path.clone());
+                    loaded.unusable.push((path, why));
+                }
+            }
+        }
+        let path = dir.join(FOLDERS);
+        let folders = read(&path, read_folders).unwrap_or(Ok(Vec::new()));
+        files.folders = match folders {
+            Ok(_) => FoldersFile::Usable,
+            Err(Unusable::Damaged) => FoldersFile::Damaged,
+            Err(_) => FoldersFile::Fixed,
+        };
+        loaded.folders = match folders {
+            Ok(folders) => Some(folders),
+            Err(why) => {
+                loaded.unusable.push((path, why));
+                (why == Unusable::Damaged).then(Vec::new)
+            }
+        };
+        (files, loaded)
+    }
+
+    /// Does one job. It can be done again after a failure.
+    pub fn run(&mut self, job: &Job) -> io::Result<()> {
+        match job {
+            Job::WriteNote { id, text } => self.write(&self.note_path(*id), text.as_bytes()),
+            Job::WriteFolders { text } => self.write_folders(text),
+            Job::DeleteNote(id) => {
+                let path = self.note_path(*id);
+                self.check_usable(&path)?;
+                remove(&path)
+            }
+            Job::Sweep { used, chosen } => self.sweep(used, chosen),
+        }
+    }
+
+    fn note_path(&self, id: NoteId) -> PathBuf {
+        self.dir.join(format!("{id}.json"))
+    }
+
+    /// Never the file of a note that could not be read.
+    fn check_usable(&self, path: &Path) -> io::Result<()> {
+        match self.unusable.iter().any(|p| p == path) {
+            false => Ok(()),
+            true => Err(io::Error::other("the file could not be read and stays")),
+        }
+    }
+
+    fn write_folders(&mut self, text: &str) -> io::Result<()> {
+        let path = self.dir.join(FOLDERS);
+        let stays = || io::Error::other("the folders' file could not be read and stays");
+        match self.folders {
+            FoldersFile::Usable => {}
+            FoldersFile::Fixed => return Err(stays()),
+            FoldersFile::Damaged => {
+                if path.exists() && set_aside(&path) == path {
+                    return Err(stays());
+                }
+                self.folders = FoldersFile::Usable;
+            }
+        }
+        self.write(&path, text.as_bytes())
+    }
+
+    /// Puts a whole file in the place of the old one, or leaves the old one.
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.check_usable(path)?;
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut temp = path.as_os_str().to_owned();
+        temp.push(TEMP);
+        let temp = PathBuf::from(temp);
+        let written = fs::File::create(&temp).and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        });
+        written
+            .and_then(|()| sys::replace(&temp, path))
+            .inspect_err(|_| drop(fs::remove_file(&temp)))
+    }
+
+    // ---- Pictures ----
+
+    /// Keeps a copy of a picture's file (REQ-1118). A copy that is there already is used, if it is whole.
+    pub fn add_picture(&self, picture: &Picture, bytes: &[u8]) -> io::Result<()> {
+        if sys::sha256(bytes)? != picture.sha256.0 {
+            return Err(io::Error::other("not the bytes of this picture"));
+        }
+        if read_picture(&self.dir, picture).is_some() {
+            return Ok(());
+        }
+        self.write(&picture_path(&self.dir, picture), bytes)
+    }
+
+    /// REQ-1123: deletes the copies that nothing uses.
+    ///
+    /// A note that could not be read may use any picture. While there is one, only the pictures the user deleted for
+    /// good with their note go (REQ-1134), and not those whose name stands in that note's file.
+    fn sweep(&self, used: &HashSet<Digest>, chosen: &HashSet<Digest>) -> io::Result<()> {
+        let dir = self.dir.join(PICTURES);
+        let unreadable: Vec<Option<Vec<u8>>> = self.unusable.iter().map(|p| raw(p)).collect();
+        let may_need = |digest: Digest| {
+            let name = digest.to_string();
+            let names = |raw: &Vec<u8>| raw.windows(name.len()).any(|w| w == name.as_bytes());
+            !unreadable.is_empty()
+                && (!chosen.contains(&digest)
+                    || unreadable.iter().any(|r| r.as_ref().is_none_or(names)))
+        };
+        let mut result = Ok(());
+        for name in names(&dir).map_err(|_| io::Error::other("the pictures cannot be listed"))? {
+            let whole = name.strip_suffix(TEMP).unwrap_or(&name);
+            let unused = picture_digest(whole)
+                .is_some_and(|d| whole != name || (!used.contains(&d) && !may_need(d)));
+            if unused {
+                result = remove(&dir.join(name)).and(result);
+            }
+        }
+        result
+    }
+
+    /// The space the notes and pictures take on the disk (REQ-1138), in bytes.
+    pub fn size(&self) -> u64 {
+        [self.dir.clone(), self.dir.join(PICTURES)]
+            .iter()
+            .filter_map(|dir| fs::read_dir(dir).ok())
+            .flat_map(|entries| entries.flatten())
+            .filter_map(|e| e.metadata().ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .sum()
+    }
+}
+
+fn picture_path(dir: &Path, picture: &Picture) -> PathBuf {
+    let Picture { sha256, format, .. } = picture;
+    dir.join(PICTURES)
+        .join(format!("{sha256}.{}", format.extension()))
+}
+
+/// The bytes of a picture's copy. `None` when it is missing or is not what it was (REQ-1122). It can be called on any
+/// thread.
+pub fn read_picture(dir: &Path, picture: &Picture) -> Option<Vec<u8>> {
+    let bytes = fs::read(picture_path(dir, picture)).ok()?;
+    (sys::sha256(&bytes).ok()? == picture.sha256.0).then_some(bytes)
+}
+
+/// The names in a folder; none when there is no such folder.
+fn names(dir: &Path) -> Result<Vec<String>, Unusable> {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.map_err(|_| Unusable::NoAccess)?,
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let name = entry.map_err(|_| Unusable::NoAccess)?.file_name();
+        names.extend(name.into_string().ok());
+    }
+    Ok(names)
+}
+
+fn note_id(name: &str) -> Option<NoteId> {
+    NoteId::parse(name.strip_suffix(".json")?)
+}
+
+fn picture_digest(name: &str) -> Option<Digest> {
+    const FORMATS: [Format; 5] = [
+        Format::Png,
+        Format::Jpeg,
+        Format::Webp,
+        Format::Gif,
+        Format::Bmp,
+    ];
+    let (digest, extension) = name.split_once('.')?;
+    let known = FORMATS.iter().any(|f| f.extension() == extension);
+    Digest::parse(digest).filter(|_| known)
+}
+
+/// Whether the program writes a file of this name in the notes' folder.
+fn is_own(name: &str) -> bool {
+    name == FOLDERS || note_id(name).is_some()
+}
+
+fn read<T>(
+    path: &Path,
+    parse: impl FnOnce(&str) -> Result<T, ReadError>,
+) -> Option<Result<T, Unusable>> {
+    let bytes = match fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(Err(Unusable::NoAccess)),
+        Ok(bytes) => bytes,
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| Unusable::Damaged);
+    Some(text.and_then(|text| {
+        parse(text).map_err(|e| match e {
+            ReadError::Damaged => Unusable::Damaged,
+            ReadError::Newer(_) => Unusable::Newer,
+        })
+    }))
+}
+
+type Note = (Head, Vec<Line>);
+
+/// Reads the notes on a few threads: a virus scanner looks at each file as it is opened, and the waiting adds up.
+fn read_all(notes: Vec<(NoteId, PathBuf)>) -> Vec<(PathBuf, Result<Note, Unusable>)> {
+    const THREADS: usize = 4;
+    let read_one = |(id, path): &(NoteId, PathBuf)| {
+        let note = read(path, read_note)?;
+        // A file under the name of another note: writing the note would leave this file behind, or lose the other one.
+        let note = note.and_then(|n| {
+            if n.0.id == *id {
+                Ok(n)
+            } else {
+                Err(Unusable::Damaged)
+            }
+        });
+        Some((path.clone(), note))
+    };
+    let part = notes.len().div_ceil(THREADS).max(1);
+    std::thread::scope(|s| {
+        let parts: Vec<_> = notes
+            .chunks(part)
+            .map(|part| s.spawn(move || part.iter().filter_map(read_one).collect::<Vec<_>>()))
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    })
+}
+
+/// The bytes of a file without the zeros, which stand between the letters when it was saved as UTF-16. `None` when it
+/// cannot be read.
+fn raw(path: &Path) -> Option<Vec<u8>> {
+    let mut bytes = fs::read(path).ok()?;
+    bytes.retain(|b| *b != 0);
+    Some(bytes)
+}
+
+fn remove(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    }
+}

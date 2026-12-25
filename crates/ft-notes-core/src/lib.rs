@@ -10,4 +10,6 @@ pub mod file;
 pub mod fragment;
 pub mod library;
 pub mod note;
+pub mod notes;
+pub mod saves;
 pub mod search;
