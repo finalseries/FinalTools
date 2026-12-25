@@ -98,6 +98,18 @@ cargo build --release --locked -p ft-screenshot --bin ft-screenshot
 
 Both programs are written to `target\release`. A copy you build yourself never updates itself.
 
+### Testing in local worktrees
+
+For trusted branches in the same clone, [cargo-local.ps1](scripts/cargo-local.ps1) reuses compiled dependencies between worktrees. Run it from PowerShell with one or more package names.
+
+```powershell
+.\scripts\cargo-local.ps1 check ft-ui
+.\scripts\cargo-local.ps1 test ft-screenshot ft-shot-core
+.\scripts\cargo-local.ps1 clippy ft-clip-core
+```
+
+The first run builds into `ft-local-cache-v1` under the common Git directory. Switching worktrees rebuilds workspace crates so the tests use the current checkout. If another run holds the cache, the script uses ordinary Cargo. All three commands use `--locked`. Use Cargo directly for custom flags or profiles.
+
 ## Where things live
 
 | You want to | Go to |
