@@ -168,7 +168,8 @@ development machine). `typing_in_a_long_note` measures it.
 **Input methods.** What is being composed is drawn at the caret, underlined, in the place of the selection. The selection
 stays in the note until the text is committed, so giving up brings it back, and the two are one undo step. The input
 method is told the text of the caret's line only, and its window goes where the caret will be after scrolling.
-While it composes, the note takes no keys, and a press only ticks boxes.
+While it composes, the note takes no keys, and a press only ticks boxes. What it composes goes on in another note that is
+shown, but not in one that cannot be edited.
 
 ### For the next stages
 

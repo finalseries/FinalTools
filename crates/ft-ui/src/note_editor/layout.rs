@@ -14,7 +14,7 @@ use gpui::{
     TextSystem, Window,
 };
 
-use super::words::{drawable, whole};
+use super::words::{after, before, drawable, whole};
 
 /// What the lines are laid out for. Another one lays all of them out again.
 #[derive(Clone, PartialEq)]
@@ -84,6 +84,8 @@ pub(super) struct Composed {
     pub text: String,
     pub at: usize,
     mark: Mark,
+    /// The line in the note that `mark` is of. Another one's words may be drawn under its number.
+    pub owner: usize,
     /// The pictures at the two ends of the selection that are not selected themselves.
     kept: [Option<usize>; 2],
     /// It stands on a row of its own before the picture of its line, not after it.
@@ -100,27 +102,26 @@ impl Composed {
         let mut tail = last.words().map_or("", |w| &w.text[to.at..]);
         let mut rest = None;
         // Which line is left when the selection goes, as `Editor` has it.
-        let (line, mark) = match (first.words(), last.words()) {
+        let (line, mark, owner) = match (first.words(), last.words()) {
             (Some(first), Some(last)) => {
                 let last_stays = from.at == 0 && (to.at == 0 || !tail.is_empty());
-                let stays = if from.line < to.line && last_stays {
-                    last
+                if from.line < to.line && last_stays {
+                    (from.line, last.mark, to.line)
                 } else {
-                    first
-                };
-                (from.line, stays.mark)
+                    (from.line, first.mark, from.line)
+                }
             }
-            (Some(words), None) if from.at > 0 => (from.line, words.mark),
+            (Some(words), None) if from.at > 0 => (from.line, words.mark, from.line),
             (None, Some(words)) if !tail.is_empty() => {
                 if from.at == 0 {
-                    (to.line, words.mark)
+                    (to.line, words.mark, to.line)
                 } else {
                     // Beside a picture is a line of its own.
                     rest = Some((to.line, words.mark, std::mem::take(&mut tail).to_owned()));
-                    (from.line, Mark::BODY)
+                    (from.line, Mark::BODY, from.line)
                 }
             }
-            _ => (from.line, Mark::BODY),
+            _ => (from.line, Mark::BODY, from.line),
         };
         let picture =
             |line: usize, stays: bool| (stays && lines[line].picture().is_some()).then_some(line);
@@ -131,6 +132,7 @@ impl Composed {
             text: [head, typed, tail].concat(),
             at: head.len(),
             mark,
+            owner,
             kept: [
                 picture(from.line, alone || from.at == 1),
                 picture(to.line, alone || to.at == 0),
@@ -514,6 +516,37 @@ impl Layout {
         }
     }
 
+    /// The last place there is, as the note is drawn.
+    pub fn end(&self) -> Pos {
+        let drawn = |line: &usize| self.sets[*line].row_count() > 0;
+        let Some(line) = (0..self.sets.len()).rev().find(drawn) else {
+            return Pos::default();
+        };
+        let at = match self.sets[line].what(self.end_of(line).row) {
+            Row::Words { range, .. } => range.end,
+            Row::Picture(_) => 1,
+        };
+        Pos::new(line, at)
+    }
+
+    /// The place before the character that is drawn at `x`. Beside the words it is the last one that is no blank.
+    pub fn under(&self, at: At, x: Pixels, window: &Window) -> Pos {
+        let words = self
+            .sets
+            .get(at.line)
+            .filter(|s| at.row < s.row_count())
+            .map(|s| (s.indent, s.what(at.row)));
+        let Some((indent, Row::Words { range, text, .. })) = words else {
+            return self.nearest(at, x, window).0;
+        };
+        let within = self
+            .shape(at, None, window)
+            .and_then(|s| s.index_for_x(x - indent))
+            .filter(|within| *within < text.len())
+            .unwrap_or_else(|| before(text, text.trim_end().len()));
+        Pos::new(at.line, range.start + whole(text, within))
+    }
+
     /// The place in a row nearest to `x`, and whether it is the end of a wrapped one.
     pub fn nearest(&self, at: At, x: Pixels, window: &Window) -> (Pos, bool) {
         let Some(set) = self.sets.get(at.line).filter(|s| at.row < s.row_count()) else {
@@ -526,10 +559,22 @@ impl Layout {
                 text,
                 wrapped,
             } => {
-                let within = self
-                    .shape(at, None, window)
-                    .map_or(0, |s| s.closest_index_for_x(x - set.indent));
-                let place = range.start + whole(text, within.min(text.len()));
+                // Not `closest_index_for_x`: it takes the whole last character for the place after it.
+                let x = x - set.indent;
+                let within = self.shape(at, None, window).map_or(0, |shaped| {
+                    let Some(start) = shaped.index_for_x(x) else {
+                        return text.len();
+                    };
+                    let start = whole(text, start.min(text.len()));
+                    let end = after(text, start);
+                    let middle = (shaped.x_for_index(start) + shaped.x_for_index(end)) / 2.0;
+                    if x < middle {
+                        start
+                    } else {
+                        end
+                    }
+                });
+                let place = range.start + within;
                 (Pos::new(at.line, place), wrapped && place == range.end)
             }
         }

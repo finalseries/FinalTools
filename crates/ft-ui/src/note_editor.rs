@@ -82,8 +82,8 @@ fn clipboard_key(key: u64) -> String {
 /// What an input method has not committed yet.
 struct Composition {
     text: String,
-    /// The end of what it has selected in its own text, where the caret is drawn.
-    caret: usize,
+    /// What it has selected in its own text. The caret is drawn at the end of it.
+    selected: Range<usize>,
 }
 
 /// What the pointer selects while its button is down.
@@ -165,13 +165,23 @@ impl NoteEditor {
     }
 
     /// The host shows another note now, or the same one as it was read again. It is seen where its caret is. What an input
-    /// method is composing goes on in it.
+    /// method is composing goes on in it, if it can be edited.
     pub fn show_another(&mut self, cx: &mut Context<Self>) {
+        self.end_composition();
         self.layout.clear();
         self.down = 0.0;
         self.drag = None;
         self.follow();
         cx.notify();
+    }
+
+    /// A note that takes no text takes no composition. The window takes the input method away by itself then, with what
+    /// it still holds, as [`draw`] gives it nothing to type into.
+    fn end_composition(&mut self) {
+        let takes = self.host.editable() && read(&*self.host, |_| ()).is_some();
+        if !takes && self.composition.take().is_some() {
+            self.composed = None;
+        }
     }
 
     /// An input method holds text that is not committed.
@@ -269,7 +279,7 @@ impl NoteEditor {
         let caret = self.selection().caret;
         let (at, row_end) = match (&self.composed, &self.composition) {
             (Some(composed), Some(composition)) => (
-                Pos::new(composed.line, composed.at + composition.caret),
+                Pos::new(composed.line, composed.at + composition.selected.end),
                 false,
             ),
             _ => (caret, self.row_end == Some(caret)),
@@ -304,17 +314,35 @@ impl NoteEditor {
         down.min(self.most(high)).max(0.0)
     }
 
-    /// The place in the note under `position`, and whether it is the end of a wrapped row.
+    /// The place under `position` as the note is drawn, and whether it is the end of a wrapped row. While an input method
+    /// composes, the place may be in its text.
     fn place_at(&mut self, position: Point<Pixels>, window: &Window) -> Option<(Pos, bool)> {
         self.lay_out(window);
         let bounds = self.bounds.filter(|_| !self.layout.is_empty())?;
         let y = f64::from(f32::from(position.y - bounds.top())) + self.down;
         if y >= self.layout.height() {
             // Below the note is its end.
-            return read(&*self.host, |editor| (end(editor), false));
+            return Some((self.layout.end(), false));
         }
         let x = position.x - bounds.left();
         Some(self.layout.nearest(self.layout.at(y), x, window))
+    }
+
+    /// The same for what a press or a drag takes: a word is the one under the pointer, not the one after the nearest place.
+    fn place_for(
+        &mut self,
+        grain: Grain,
+        position: Point<Pixels>,
+        window: &Window,
+    ) -> Option<(Pos, bool)> {
+        let nearest = self.place_at(position, window)?;
+        let bounds = self.bounds?;
+        let y = f64::from(f32::from(position.y - bounds.top())) + self.down;
+        if grain != Grain::Word || y >= self.layout.height() {
+            return Some(nearest);
+        }
+        let x = position.x - bounds.left();
+        Some((self.layout.under(self.layout.at(y), x, window), false))
     }
 
     /// The to-do whose box is under `position` (REQ-1111). The whole space before the words takes the press.
@@ -328,7 +356,12 @@ impl NoteEditor {
         let within = at.row == 0
             && (top..top + height).contains(&y)
             && position.x - bounds.left() < line.indent();
-        (within && line.mark()?.style == Style::Todo).then_some(at.line)
+        // The box may be that of the last selected line, which an input method's text is drawn in.
+        let owner = match &self.composed {
+            Some(composed) if composed.line == at.line => composed.owner,
+            _ => at.line,
+        };
+        (within && line.mark()?.style == Style::Todo).then_some(owner)
     }
 
     /// The bar beside the note, to be added after it.
@@ -597,6 +630,8 @@ impl NoteEditor {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus, cx);
+        // Coming here by a press does not bring the caret into sight, as coming by the keyboard does.
+        self.focused = true;
         if let Some(line) = self.box_at(event.position, window) {
             // REQ-1111: at once, and neither the caret nor what is in sight moves.
             self.change_there(
@@ -611,13 +646,13 @@ impl NoteEditor {
         if self.composing() {
             return;
         }
-        let Some((at, row_end)) = self.place_at(event.position, window) else {
-            return;
-        };
         let grain = match event.click_count {
             0 | 1 => Grain::Character,
             2 => Grain::Word,
             _ => Grain::Line,
+        };
+        let Some((at, row_end)) = self.place_for(grain, event.position, window) else {
+            return;
         };
         let from = match grain {
             Grain::Character if event.modifiers.shift => {
@@ -678,9 +713,10 @@ impl NoteEditor {
             return;
         }
         drag.pointer = event.position;
+        let grain = drag.grain;
         if event.position.y < bounds.top() || event.position.y > bounds.bottom() {
             self.pull(window, cx);
-        } else if let Some((at, row_end)) = self.place_at(event.position, window) {
+        } else if let Some((at, row_end)) = self.place_for(grain, event.position, window) {
             self.drag_to(at, row_end, cx);
         }
     }
@@ -704,7 +740,7 @@ impl NoteEditor {
     /// Scrolls towards the pointer, faster the further away it is, and selects as far as is in sight then. False when the
     /// pointer is not above or below the note any more.
     fn pull_once(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        let (Some(Drag { pointer, .. }), Some(bounds)) = (self.drag, self.bounds) else {
+        let (Some(Drag { pointer, grain, .. }), Some(bounds)) = (self.drag, self.bounds) else {
             return false;
         };
         let past =
@@ -722,7 +758,7 @@ impl NoteEditor {
         let edge = pointer
             .y
             .clamp(bounds.top(), (bounds.bottom() - px(1.0)).max(bounds.top()));
-        if let Some((at, row_end)) = self.place_at(point(pointer.x, edge), window) {
+        if let Some((at, row_end)) = self.place_for(grain, point(pointer.x, edge), window) {
             self.drag_to(at, row_end, cx);
             self.follow = false;
         }
@@ -759,9 +795,10 @@ impl NoteEditor {
             let (lines, selection) = (editor.lines(), editor.selection());
             if let Some(composition) = &self.composition {
                 let composed = Composed::new(lines, selection, &composition.text);
-                let caret = composed.at + composition.caret;
+                let Range { start, end } = composition.selected;
+                let selected = composed.at + start..composed.at + end;
                 let marked = composed.at..composed.at + composition.text.len();
-                return (composed.line, composed.text, caret..caret, Some(marked));
+                return (composed.line, composed.text, selected, Some(marked));
             }
             let Pos { line, at } = selection.caret;
             let Some(words) = lines[line].words() else {
@@ -901,7 +938,19 @@ impl EntityInputHandler for NoteEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Nothing in the place of a named part deletes it. Without one it is an input method that gives up.
+        let deletes = range.is_some() && text.is_empty() && !self.composing();
         self.select_named(range, cx);
+        if deletes {
+            self.change(
+                |editor| {
+                    editor.delete_selection();
+                    Ok(())
+                },
+                cx,
+            );
+            return;
+        }
         self.type_in(text, cx);
     }
 
@@ -914,10 +963,13 @@ impl EntityInputHandler for NoteEditor {
         cx: &mut Context<Self>,
     ) {
         self.select_named(range, cx);
-        let caret = selected.map_or(text.len(), |s| words::from_utf16(text, s.end));
+        let selected = selected.map_or(text.len()..text.len(), |s| {
+            let end = words::from_utf16(text, s.end);
+            words::from_utf16(text, s.start).min(end)..end
+        });
         self.composition = (!text.is_empty()).then(|| Composition {
             text: text.to_owned(),
-            caret,
+            selected,
         });
         self.drag = None;
         self.follow();

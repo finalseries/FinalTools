@@ -493,6 +493,83 @@ fn a_composition_is_drawn_in_the_place_of_the_selection(cx: &mut TestAppContext)
     }
 }
 
+/// What an input method or another service asks is about the text as it is drawn.
+#[gpui::test]
+fn an_input_method_is_told_of_its_own_text(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, "ab", 40, 10.0);
+    t.keys("ctrl-a");
+    t.compose("你");
+    let index =
+        |t: &mut Test, at| t.input(|e, window, cx| e.character_index_for_point(at, window, cx));
+    let (below, first) = (t.point(0.0, 5.0), t.point(0.1, 0.0));
+    assert_eq!(
+        (index(&mut t, below), index(&mut t, first)),
+        (Some(1), Some(0))
+    );
+    t.input(|e, window, cx| {
+        e.replace_and_mark_text_in_range(None, "好abc", Some(1..3), window, cx);
+        let selected = e.selected_text_range(false, window, cx).unwrap();
+        assert_eq!(
+            (selected.range, e.marked_text_range(window, cx)),
+            (1..3, Some(0..4))
+        );
+    });
+    t.commit("");
+    // A part of the line that is named is replaced, or deleted by an empty text.
+    let mut t = Test::new(cx, "a好bc", 40, 10.0);
+    t.input(|e, window, cx| e.replace_text_in_range(Some(1..2), "", window, cx));
+    assert_eq!(t.text(), "abc");
+    t.input(|e, window, cx| e.replace_text_in_range(Some(1..3), "x", window, cx));
+    assert_eq!(t.text(), "ax");
+    t.keys("ctrl-z ctrl-z");
+    assert_eq!(t.text(), "a好bc");
+}
+
+/// The note that takes its place in the window may be one in 最近删除, or none.
+#[gpui::test]
+fn a_composition_ends_where_nothing_can_be_typed(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, "ab", 40, 10.0);
+    t.compose("ni");
+    t.host.editor.replace(Some(note("other")));
+    t.input(|e, _, cx| e.show_another(cx));
+    assert_eq!(
+        t.rows(),
+        ["niother"],
+        "it goes on in a note that can be edited"
+    );
+    t.host.editable.set(false);
+    t.input(|e, _, cx| e.show_another(cx));
+    assert!(!t.input(|e, _, _| e.composing()));
+    t.keys("ctrl-a ctrl-c");
+    assert_eq!(
+        (t.rows(), t.selected()),
+        (vec!["other".into()], [(0, 0), (0, 5)])
+    );
+    assert_eq!(
+        t.cx.read_from_clipboard().unwrap().text().as_deref(),
+        Some("other")
+    );
+}
+
+/// The box that is drawn is the one that is ticked, also where a composition is drawn over several lines.
+#[gpui::test]
+fn a_press_on_a_box_while_composing(cx: &mut TestAppContext) {
+    let text = "[] one\n[] two\n[] three";
+    let press = point(px(5.0), px(5.0));
+    for (to, after) in [
+        ((1, 0), "[] one\n[x] two\n[] three"),
+        ((1, 3), "[x] one\n[] two\n[] three"),
+    ] {
+        let mut t = Test::new(cx, text, 40, 10.0);
+        t.select((0, 0), to);
+        t.compose("ni");
+        t.click(press, 1);
+        assert_eq!(t.text(), after);
+        t.commit("你");
+        assert!(t.text().starts_with("[x] 你"), "{}", t.text());
+    }
+}
+
 /// K-1112: where the input method opens its window, also before the frame that shows the caret there.
 #[gpui::test]
 fn an_input_method_hears_where_the_caret_will_be(cx: &mut TestAppContext) {
@@ -658,6 +735,54 @@ fn the_pointer_selects(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_press_puts_the_caret_on_the_nearer_side(cx: &mut TestAppContext) {
+    for text in ["好", "a好", "a👨‍👩‍👧", "ab"] {
+        let mut t = Test::new(cx, text, 40, 10.0);
+        let last = words::before(text, text.len());
+        let (left, right) = t.input(|e, window, _| {
+            let x = |at| e.layout.x_of(At { line: 0, row: 0 }, at, window);
+            (x(last), x(text.len()))
+        });
+        for (part, at) in [(0.3, last), (0.7, text.len())] {
+            t.click(point(left + (right - left) * part, px(5.0)), 1);
+            assert_eq!(t.caret(), (0, at), "{text}");
+        }
+    }
+}
+
+/// The word under the pointer, on whichever half of its last letter.
+#[gpui::test]
+fn a_double_click_takes_the_word_it_is_on(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, "a b，one two three ", 16, 10.0);
+    assert_eq!(t.rows(), ["a b，one two ", "three "]);
+    for (column, row, word) in [
+        (0.1, 0.0, (0, 1)),
+        (0.9, 0.0, (0, 1)),
+        (1.4, 0.0, (1, 2)),
+        (2.9, 0.0, (2, 3)),
+        (3.9, 0.0, (3, 6)),
+        (4.1, 0.0, (6, 9)),
+        (6.9, 0.0, (6, 9)),
+        (10.9, 0.0, (10, 13)),
+        (15.0, 0.0, (10, 13)),
+        (4.9, 1.0, (14, 19)),
+        (12.0, 1.0, (14, 19)),
+    ] {
+        let place = t.point(column, row);
+        t.click(place, 2);
+        assert_eq!(
+            t.selected(),
+            [(0, word.0), (0, word.1)],
+            "column {column} of row {row}"
+        );
+    }
+    let (from, to) = (t.point(0.9, 0.0), t.point(6.9, 0.0));
+    t.press(from, 2, Modifiers::none());
+    t.drag(to);
+    assert_eq!(t.selected(), [(0, 0), (0, 9)]);
+}
+
+#[gpui::test]
 fn a_drag_past_the_edge_scrolls(cx: &mut TestAppContext) {
     let text = (0..40)
         .map(|i| i.to_string())
@@ -737,6 +862,30 @@ fn a_press_on_a_box_ticks_it(cx: &mut TestAppContext) {
     t.put((0, 0));
     t.click(place, 1);
     assert!(t.text().contains("[x] two"));
+}
+
+/// REQ-1111: also when the keyboard was elsewhere.
+#[gpui::test]
+fn a_press_on_a_box_does_not_scroll_to_the_caret(cx: &mut TestAppContext) {
+    let text = (0..20)
+        .map(|i| format!("[] {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut t = Test::new(cx, &text, 14, 3.0);
+    t.input(|_, window, cx| window.blur(cx));
+    let place = point(px(5.0), px(5.0));
+    let delta = ScrollDelta::Pixels(point(px(0.0), px(-10.0 * ROW)));
+    t.cx.simulate_event(ScrollEvent {
+        position: place,
+        delta,
+        ..Default::default()
+    });
+    let down = t.down();
+    assert_eq!(down, f64::from(ROW) * 10.0);
+    t.click(place, 1);
+    t.input(|_, window, _| window.refresh());
+    assert!(t.text().contains("[x] 10"));
+    assert_eq!(t.down(), down);
 }
 
 /// REQ-1113: styles and pictures inside the program, plain text outside it.

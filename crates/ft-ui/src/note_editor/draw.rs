@@ -92,6 +92,7 @@ impl NoteEditor {
             width: (bounds.size.width - px(RIGHT)).max(px(1.0)),
             scale: window.scale_factor(),
         };
+        self.end_composition();
         let focused = self.focus.is_focused(window);
         let high = f64::from(f32::from(bounds.size.height));
         self.follow |= focused && !self.focused;
