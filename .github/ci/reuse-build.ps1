@@ -15,11 +15,11 @@
 # does the deciding, on times that now mean "changed since the cached build or not". Without a listing nothing is
 # touched and cargo rebuilds everything, as before.
 #
-# The listing is removed as soon as it is read and written again (`-Record`) only after the build and the tests
-# succeeded, so that a cache saved after a failure, which may hold a half-finished build, carries no listing and
-# the next run rebuilds everything. Any error stops the script: a file that could not be read or dated leaves
-# nothing wrongly dated, and an error while recording leaves no listing, so cargo rebuilds (the step fails and says
-# why).
+# The listing is removed before anything else and written again (`-Record`) only after the build and the tests
+# succeeded, so that a cache saved after a failure anywhere in the job, which may hold a half-finished or
+# differently built output, carries no listing and the next run rebuilds everything. Any error stops the script: a
+# file that could not be read or dated leaves nothing wrongly dated, and an error while recording leaves no
+# listing, so cargo rebuilds (the step fails and says why).
 [CmdletBinding()]
 param(
     # Write the listing of the tree that was just built, instead of dating files.
@@ -28,6 +28,21 @@ param(
 $ErrorActionPreference = 'Stop'
 $meta = '.ci-cache'
 $listing = Join-Path $meta 'tree'
+
+# Read the listing and remove it before anything else, so that whatever happens later in this job, a cache saved
+# from it holds no listing unless -Record wrote a new one at the end.
+$was = @{}
+if (-not $Record) {
+    if (-not (Test-Path -LiteralPath $listing)) {
+        Write-Host "no listing of a cached build; everything is rebuilt"
+        exit 0
+    }
+    foreach ($line in Get-Content -Encoding utf8 $listing) {
+        $tab = $line.IndexOf("`t")
+        if ($tab -gt 0) { $was[$line.Substring($tab + 1)] = $line.Substring(0, $tab) }
+    }
+    Remove-Item -LiteralPath $listing -Force
+}
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $paths = @(((git ls-files -z) -join '') -split "`0" | Where-Object { $_ -ne '' })
@@ -53,17 +68,6 @@ if ($Record) {
     Write-Host "recorded $($now.Count) files for the next run"
     exit 0
 }
-
-if (-not (Test-Path -LiteralPath $listing)) {
-    Write-Host "no listing of a cached build; everything is rebuilt"
-    exit 0
-}
-$was = @{}
-foreach ($line in Get-Content -Encoding utf8 $listing) {
-    $tab = $line.IndexOf("`t")
-    if ($tab -gt 0) { $was[$line.Substring($tab + 1)] = $line.Substring(0, $tab) }
-}
-Remove-Item -LiteralPath $listing -Force
 
 $old = [datetime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
 $fresh = (Get-Date).ToUniversalTime()
