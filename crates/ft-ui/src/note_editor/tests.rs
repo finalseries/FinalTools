@@ -815,6 +815,23 @@ fn a_change_while_composing(cx: &mut TestAppContext) {
     assert_eq!(t.text(), "ab");
 }
 
+/// That there is no composition is all the Windows platform says with an empty text and no part, also when there was none.
+#[gpui::test]
+fn no_text_and_no_part_deletes_nothing(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, "abc", 40, 10.0);
+    t.select((0, 0), (0, 2));
+    t.commit("");
+    assert_eq!((t.text(), t.selected()), ("abc".into(), [(0, 0), (0, 2)]));
+    // An input method that gives up says it twice: its text is empty, and there is none.
+    t.compose("xy");
+    t.compose("");
+    t.commit("");
+    assert_eq!((t.text(), t.selected()), ("abc".into(), [(0, 0), (0, 2)]));
+    // What is named is deleted.
+    t.input(|e, window, cx| e.replace_text_in_range(Some(0..2), "", window, cx));
+    assert_eq!(t.text(), "c");
+}
+
 /// What is selected in what is composed looks so, and is what is copied. What it stands in the place of is neither.
 #[gpui::test]
 fn what_is_selected_in_the_composition(cx: &mut TestAppContext) {
@@ -1286,18 +1303,19 @@ fn a_drag_past_the_edge_scrolls(cx: &mut TestAppContext) {
         once > 0.0 && once < f64::from(ROW) * 5.0 && caret.line < 10,
         "not at once: {once} {caret:?}"
     );
-    for _ in 0..100 {
-        assert!(pull(&mut t));
-    }
+    let frames = (0..100).take_while(|_| pull(&mut t)).count();
+    assert!((2..100).contains(&frames), "it stops at the end: {frames}");
     assert_eq!(
         (t.down(), t.selected()),
         (f64::from(ROW) * 35.0, [(1, 0), (39, 0)])
     );
     let above = point(px(0.0), px(-5.0));
     t.drag(above);
-    for _ in 0..1000 {
-        assert!(pull(&mut t));
-    }
+    let frames = (0..1000).take_while(|_| pull(&mut t)).count();
+    assert!(
+        (2..1000).contains(&frames),
+        "and at the beginning: {frames}"
+    );
     assert_eq!((t.down(), t.selected()), (0.0, [(1, 0), (0, 0)]));
     t.drag(from);
     assert!(!pull(&mut t), "back in the note");

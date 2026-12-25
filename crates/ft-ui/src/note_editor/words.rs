@@ -64,7 +64,7 @@ fn kind(character: &str) -> Kind {
         Some('\u{3190}'..='\u{319F}' | '\u{3220}'..='\u{3229}' | '\u{3280}'..='\u{3289}') => {
             Kind::Han
         }
-        Some('\u{16FE3}' | '\u{16FF0}' | '\u{16FF1}' | '\u{1D360}'..='\u{1D371}') => Kind::Han,
+        Some('\u{16FE3}' | '\u{16FF0}'..='\u{16FFF}' | '\u{1D360}'..='\u{1D371}') => Kind::Han,
         Some('\u{3100}'..='\u{312F}' | '\u{31A0}'..='\u{31BF}') => Kind::Han,
         Some('\u{2C7}' | '\u{2C9}'..='\u{2CB}' | '\u{2D9}' | '\u{2EA}' | '\u{2EB}') => Kind::Han,
         Some(c) if c.is_alphanumeric() || c == '_' => Kind::Letters,
@@ -210,6 +210,7 @@ mod tests {
             ("〡〢〸", "〡〢〸abc"),
             ("各〻㈠㊁", "各〻㈠㊁abc"),
             ("各\u{16FE3}", "各\u{16FE3}abc"),
+            ("花\u{16FF2}鳥\u{16FF3}", "花\u{16FF2}鳥\u{16FF3}abc"),
             ("ㄅㄆ", "ㄅㄆabc"),
             ("ㄅㄚˉ", "ㄅㄚˉabc"),
             ("ㄇㄚˊㄋㄧˇㄕˋㄇㄚ˙", "ㄇㄚˊㄋㄧˇㄕˋㄇㄚ˙abc"),

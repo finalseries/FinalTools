@@ -793,7 +793,7 @@ impl NoteEditor {
     }
 
     /// Scrolls towards the pointer, faster the further away it is, and selects as far as is in sight then. False when the
-    /// pointer is not above or below the note any more.
+    /// pointer is not above or below the note any more, or there is nothing more to scroll to.
     fn pull_once(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         let (Some(Drag { pointer, grain, .. }), Some(bounds)) = (self.drag, self.bounds) else {
             return false;
@@ -806,6 +806,7 @@ impl NoteEditor {
         let past = f64::from(f32::from(past));
         let high = f64::from(f32::from(bounds.size.height));
         self.lay_out(window);
+        let was = self.down;
         self.down = (self.down + past.signum() * (past.abs() / 4.0).clamp(1.0, 40.0))
             .min(self.most(high))
             .max(0.0);
@@ -818,7 +819,7 @@ impl NoteEditor {
             self.drag_to(at, row_end, cx);
             self.follow = false;
         }
-        true
+        self.down != was
     }
 
     fn on_mouse_up(&mut self) {
@@ -1099,6 +1100,8 @@ impl EntityInputHandler for NoteEditor {
         // Only this: what is around it is the user's, as it is.
         let text = &words::clean(text);
         match range.map(|range| self.named(&range)) {
+            // No text is no deletion, also when nothing is composed: with it the Windows platform says that there is no
+            // composition (WM_IME_COMPOSITION without flags), and what is selected is the person's. To delete is to name a part.
             None => {
                 self.type_in(text, cx);
             }
