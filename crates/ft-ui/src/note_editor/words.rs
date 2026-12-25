@@ -1,5 +1,6 @@
 //! Steps in a line of text: characters as the person sees them, and words.
 
+pub(super) use crate::text_field::utf8_in as from_utf16;
 use std::borrow::Cow;
 
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
@@ -137,18 +138,6 @@ pub(super) fn clean(text: &str) -> String {
             c => (!c.is_control()).then_some(c),
         })
         .collect()
-}
-
-/// The byte offset in `text` of the UTF-16 offset `at`.
-pub(super) fn from_utf16(text: &str, at: usize) -> usize {
-    let mut seen = 0;
-    for (i, c) in text.char_indices() {
-        if seen >= at {
-            return i;
-        }
-        seen += c.len_utf16();
-    }
-    text.len()
 }
 
 pub(super) fn to_utf16(text: &str, at: usize) -> usize {

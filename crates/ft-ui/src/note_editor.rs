@@ -221,7 +221,8 @@ impl NoteEditor {
         change: impl FnOnce(&mut Editor) -> Result<(), TooLong>,
         cx: &mut Context<Self>,
     ) {
-        if !self.finish(cx) {
+        // What is refused leaves the caret and what is in sight as they are.
+        if !self.host.editable() || !self.finish(cx) {
             return;
         }
         self.follow();

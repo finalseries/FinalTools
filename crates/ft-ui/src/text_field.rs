@@ -766,7 +766,7 @@ fn word_after(text: &str, at: usize) -> usize {
 }
 
 /// The byte offset in `text` of the UTF-16 offset `offset16`.
-fn utf8_in(text: &str, offset16: usize) -> usize {
+pub(crate) fn utf8_in(text: &str, offset16: usize) -> usize {
     let mut seen = 0;
     for (i, c) in text.char_indices() {
         if seen >= offset16 {

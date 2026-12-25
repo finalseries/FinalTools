@@ -1511,6 +1511,16 @@ fn a_note_that_cannot_be_edited(cx: &mut TestAppContext) {
         t.cx.read_from_clipboard().unwrap().text().as_deref(),
         Some("- [ ] one\ntwo")
     );
+    // A key that would change it does not move the caret either, at the end of a wrapped row.
+    let mut t = Test::new(cx, "aaaa bbbb cccc", 5, 10.0);
+    t.host.editable.set(false);
+    t.put((0, 0));
+    t.keys("end");
+    let place = t.caret_place();
+    t.keys("backspace enter ctrl-1 ctrl-z");
+    assert_eq!(t.caret_place(), place);
+    t.keys("shift-home");
+    assert_eq!(t.selection().ends().0, Pos::new(0, 0));
 }
 
 #[gpui::test]
