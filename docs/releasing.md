@@ -21,7 +21,9 @@ which builds offline from the lockfile, runs the non-desktop tests, builds `targ
 and `SHA256SUMS.txt`, writes and signs `FinalTools-update.json` (the release signing key is read from the maintainer's
 1Password with one `op read`; `-SkipSign` for a dry run without it), and prints the publish command.
 
-Publishing is a separate, explicit step, which uploads all three files and then has the website
+Publishing is a separate, explicit step. Before it builds anything, it checks that the `tests` workflow run of the
+tagged commit on `main` has concluded `success`, and stops otherwise (no run, a run still going, a red run, or a `gh`
+that cannot read it). Then it uploads all three files and has the website
 ([finalseries.app](https://github.com/finalseries/finalseries.app)) built again, so that it shows the new version:
 
 ```powershell
