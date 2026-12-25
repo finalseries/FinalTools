@@ -159,9 +159,9 @@ impl RenderOnce for Told {
 /// A button that is `sign` in a circle `side` units wide, and `label` over it once a pointer rests on it. Glass with the sign
 /// in the accent, and filled with it under the pointer; `strong` is filled from the start. One that is busy has no circle:
 /// its ring is one.
-pub(super) fn button(name: (&'static str, usize), (sign, label): (Sign, &str), side: f32, (strong, enabled): (bool, bool), look: &Look, act: impl Fn(&mut App) + 'static) -> Stateful<Div> {
+pub(super) fn button(name: (&'static str, usize), (sign, label): (Sign, Option<&str>), side: f32, (strong, enabled): (bool, bool), look: &Look, act: impl Fn(&mut App) + 'static) -> Stateful<Div> {
     let t = look.t;
-    let base = |d: Stateful<Div>| d.relative().child(Told(shared(label))).flex_none().size(px(side)).flex().items_center().justify_center().rounded_full();
+    let base = |d: Stateful<Div>| d.relative().children(label.map(|label| Told(shared(label)))).flex_none().size(px(side)).flex().items_center().justify_center().rounded_full();
     if sign == Sign::Busy {
         return base(div().id(name)).text_color(t.mark).child(sign.drawn((side * 0.72).round(), &t));
     }

@@ -1334,7 +1334,7 @@ impl Centre {
             let id = b.id;
             if let Some(sign) = b.sign {
                 let side = if kind == Kind::Large { 32.0 } else { CONTROL };
-                let d = sign::button(("ft-button", id as usize), (sign, &b.label), side, (b.strong, b.enabled), look, move |_| host.event(Event::Click(id))).debug_selector(move || format!("ft-item-{id}"));
+                let d = sign::button(("ft-button", id as usize), (sign, self.tells(&b.label)), side, (b.strong, b.enabled), look, move |_| host.event(Event::Click(id))).debug_selector(move || format!("ft-item-{id}"));
                 made.push(if b.enabled {
                     let focus = self.buttons.entry(id).or_insert_with(|| button_focus(cx)).clone();
                     d.track_focus(&focus).relative().children((self.reveal == Some(id)).then(|| into_sight(&self.scroll))).into_any_element()
@@ -2858,6 +2858,29 @@ mod tests {
         redraw(&view, &mut cx);
         assert_eq!(cx.debug_bounds("ft-ware-act-20-2").unwrap().top(), was.top() - px(8.0));
         assert_eq!(cx.debug_bounds("ft-tip").unwrap().origin, tip.origin - point(px(0.0), px(8.0)));
+    }
+
+    /// A press before the label is up opens the confirm: the label does not come up over it, nor when it is gone again.
+    #[gpui::test]
+    fn no_label_comes_up_over_a_sheet(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = shop(cx, 3);
+        host.sign.set(Some(Sign::Get));
+        redraw(&view, &mut cx);
+        let at = cx.debug_bounds("ft-ware-act-20-1").unwrap().center();
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        cx.executor().advance_clock(std::time::Duration::from_millis(100));
+        click(&mut cx, "ft-ware-act-20-1");
+        for open in [true, false] {
+            host.ask.set(open);
+            redraw(&view, &mut cx);
+            cx.executor().advance_clock(std::time::Duration::from_millis(400));
+            redraw(&view, &mut cx);
+            assert_eq!((cx.debug_bounds("ft-ask").is_some(), cx.debug_bounds("ft-tip").is_some()), (open, false));
+        }
+        cx.simulate_mouse_move(at + point(px(2.0), px(0.0)), None, Modifiers::default());
+        cx.executor().advance_clock(std::time::Duration::from_millis(400));
+        redraw(&view, &mut cx);
+        assert!(cx.debug_bounds("ft-tip").is_some(), "with the next move it does");
     }
 
     /// Down from the box is the first row, the arrows walk the rows and bring them into sight, and up from the first is

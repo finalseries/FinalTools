@@ -202,13 +202,18 @@ impl Centre {
         }
     }
 
+    /// The label a sign has come up over it: none while a sheet lies over the window, as it would come up over that too.
+    pub(super) fn tells<'a>(&self, label: &'a str) -> Option<&'a str> {
+        self.under_sheet.is_none().then_some(label)
+    }
+
     /// The row's button, or how it stands.
     fn act(&self, id: Id, r: usize, act: &Act, look: &Look) -> AnyElement {
         let t = look.t;
         let name = ("ft-ware-act", r);
         if let Some(sign) = act.sign {
             let host = self.host.clone();
-            let made = sign::button(name, (sign, &act.label), CONTROL, (act.strong, act.enabled), look, move |_| host.event(Event::Press(id, r)));
+            let made = sign::button(name, (sign, self.tells(&act.label)), CONTROL, (act.strong, act.enabled), look, move |_| host.event(Event::Press(id, r)));
             return div().flex_none().w(px(ACT)).flex().justify_center().child(made.debug_selector(move || format!("ft-ware-act-{id}-{r}")).occlude()).into_any_element();
         }
         let base = |d: Stateful<Div>| {
