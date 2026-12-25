@@ -1,5 +1,5 @@
-//! The editor of one note (`specs/11-notes.md`, 2.2): the caret, selecting, the keys, the pointer, the clipboard and an input
-//! method's composition. What an edit does to the note is [`Editor`]'s to say; where the lines are is [`layout`]'s and how they
+//! The editor of one note (`specs/11-notes.md`, 2.2 and 2.3): the caret, selecting, the keys, the pointer, the clipboard,
+//! pictures and an input method's composition. What an edit does to the note is [`Editor`]'s to say; where the lines are is [`layout`]'s and how they
 //! look [`draw`]'s. `docs/11-notes/design.md` has the keys and the choices.
 //!
 //! The text an input method has not committed yet is not in the note. It is drawn over it at the caret, and Enter and the
@@ -7,11 +7,12 @@
 
 use std::cell::Cell;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 
-use ft_notes_core::edit::{Editor, Pos, Selection, TooLong};
+use ft_notes_core::edit::{Editor, Pos, Selection, Spot, TooLong};
 use ft_notes_core::fragment::Fragment;
-use ft_notes_core::note::Style;
+use ft_notes_core::note::{Picture, Source, Style};
 use gpui::{
     point, prelude::*, px, App, Bounds, ClipboardEntry, ClipboardItem, Context, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, Global, KeyDownEvent, MouseButton,
@@ -19,6 +20,7 @@ use gpui::{
     Window,
 };
 
+use crate::album::{Album, PictureLoader};
 use crate::listing::{self, Place};
 use crate::theme::Theme;
 
@@ -35,13 +37,44 @@ use layout::{At, Composed, Layout, Row, Spec};
 pub trait NoteHost {
     fn read(&self, look: &mut dyn FnMut(&Editor));
 
-    /// Changes the note or only what is selected in it. [`Editor::revision`] tells which.
+    /// Changes the note, or only what is selected in it or asked for. [`Editor::revision`] tells which.
     fn edit(&self, change: &mut dyn FnMut(&mut Editor));
 
     /// Whether the note can be changed. One in 最近删除 cannot (REQ-1133): it can be selected and copied.
     fn editable(&self) -> bool {
         true
     }
+
+    // Pictures. None of these may call the editor: it is at work when it asks.
+
+    /// Where the pixels of the pictures come from.
+    fn pictures(&self) -> PictureLoader;
+
+    /// REQ-1116: these are to go into the note at `place`. The copies are made first, elsewhere, and
+    /// [`NoteEditor::insert_pictures`] puts in the good ones. When another note is shown by then, it is the host that puts them
+    /// into this one, at [`PicturePlace::spot`]. Every request is answered, also when none was good, and those of one note in
+    /// the order they were made. It tells the person which were refused, and why.
+    fn take_in(&self, place: PicturePlace, sources: Vec<Source>);
+
+    /// These pictures, or none, are in what was copied last, and their copies are to stay for it.
+    fn copied(&self, pictures: &[Picture]);
+
+    /// Whether the copy of a picture that was copied last is still to be had.
+    fn can_paste(&self, picture: &Picture) -> bool;
+
+    /// REQ-1120: a picture was copied alone and is to go on the clipboard as a picture, for other programs too.
+    fn copy_picture(&self, picture: &Picture);
+
+    /// Whether the clipboard still holds what [`NoteHost::copy_picture`] put there last, or that is on its way there.
+    fn picture_is_copied(&self) -> bool;
+}
+
+/// Where pictures are to go that were asked for, and what was seen of the note then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PicturePlace {
+    pub spot: Spot,
+    /// [`NoteEditor`]'s count of the same name.
+    scrolled: u64,
 }
 
 fn read<R>(host: &dyn NoteHost, look: impl FnOnce(&Editor) -> R) -> Option<R> {
@@ -63,6 +96,19 @@ pub enum NoteEditorEvent {
     Changed,
     /// REQ-1115: an edit was refused whole because the note would get too long.
     TooLong,
+    /// Something was pasted without its pictures, or without some of them: the notes they were in were deleted for good.
+    PicturesGone,
+    /// REQ-1120: the large view is wanted, [`crate::picture_view::PictureView`].
+    OpenPicture(Picture),
+}
+
+/// What the editor says itself, in the user's language.
+#[derive(Clone, Default)]
+pub struct NoteTexts {
+    /// In a note without content.
+    pub placeholder: SharedString,
+    /// REQ-1122: in the place of a picture whose copy is missing or damaged. One short line.
+    pub missing: SharedString,
 }
 
 /// What the program copied last, with its styles (REQ-1113). The clipboard holds the plain text and `key`, so that text
@@ -120,7 +166,7 @@ enum Grain {
 pub struct NoteEditor {
     host: Rc<dyn NoteHost>,
     focus: FocusHandle,
-    placeholder: SharedString,
+    texts: NoteTexts,
     text_size: Pixels,
     composition: Option<Composition>,
     layout: Layout,
@@ -131,12 +177,17 @@ pub struct NoteEditor {
     down: f64,
     /// The next frame brings the caret into sight. Not after the wheel.
     follow: bool,
+    /// How often the person has scrolled, or gone to another note.
+    scrolled: u64,
     focused: bool,
     /// The caret is there, at the end of a wrapped row and not at the beginning of the next one.
     row_end: Option<Pos>,
     /// Where across the rows Up and Down go on from, while the caret is where they left it.
     goal: Option<(Pos, Pixels)>,
     drag: Option<Drag>,
+    /// Files are held over the note, and would go after this line.
+    dropping: Option<usize>,
+    album: Album,
     /// For the bar: where the note was drawn, how far it is scrolled, and how far it can be.
     place: Rc<Cell<Place>>,
 }
@@ -150,17 +201,17 @@ impl Focusable for NoteEditor {
 }
 
 impl NoteEditor {
-    /// `text_size` is that of body text. `placeholder` is shown in a note without content.
+    /// `text_size` is that of body text.
     pub fn new(
         host: Rc<dyn NoteHost>,
-        placeholder: impl Into<SharedString>,
+        texts: NoteTexts,
         text_size: Pixels,
         cx: &mut Context<Self>,
     ) -> NoteEditor {
         NoteEditor {
             host,
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
-            placeholder: placeholder.into(),
+            texts,
             text_size,
             composition: None,
             layout: Layout::default(),
@@ -168,10 +219,13 @@ impl NoteEditor {
             bounds: None,
             down: 0.0,
             follow: true,
+            scrolled: 0,
             focused: false,
             row_end: None,
             goal: None,
             drag: None,
+            dropping: None,
+            album: Album::default(),
             place: Rc::default(),
         }
     }
@@ -187,8 +241,11 @@ impl NoteEditor {
             composition.around = Default::default();
         }
         self.layout.clear();
+        self.album.look_at_all_again();
         self.down = 0.0;
+        self.scrolled += 1;
         self.drag = None;
+        self.dropping = None;
         self.follow();
         cx.notify();
     }
@@ -285,7 +342,7 @@ impl NoteEditor {
     }
 
     fn lay_out_for(&mut self, spec: &Spec, window: &Window) {
-        let (layout, composition) = (&mut self.layout, &self.composition);
+        let (layout, composition, album) = (&mut self.layout, &self.composition, &self.album);
         let composed = read(&*self.host, |editor| {
             let composed = composition.as_ref().map(|c| {
                 let over = c.over.unwrap_or(editor.selection());
@@ -295,6 +352,7 @@ impl NoteEditor {
                 spec,
                 editor.lines(),
                 composed.as_ref(),
+                &|picture| album.is_missing(picture),
                 window.text_system(),
             );
             composed
@@ -565,9 +623,8 @@ impl NoteEditor {
             }
             ("c" | "insert", true, false) => self.copy(cx),
             ("v", true, false) | ("insert", false, true) => {
-                if let Some(item) = cx.read_from_clipboard() {
-                    self.paste_item(&item, cx);
-                }
+                let item = cx.read_from_clipboard();
+                self.paste_item(item, cx);
             }
             ("z", true, false) => self.change(
                 |editor| {
@@ -627,6 +684,13 @@ impl NoteEditor {
             return;
         };
         let key = cx.try_global::<Copied>().map_or(0, |c| c.key) + 1;
+        self.host
+            .copied(&fragment.pictures().copied().collect::<Vec<_>>());
+        if let Some(picture) = fragment.only_picture() {
+            cx.set_global(Copied { key, fragment });
+            self.host.copy_picture(&picture);
+            return;
+        }
         let item = ClipboardItem::new_string_with_metadata(fragment.text(), clipboard_key(key));
         cx.set_global(Copied { key, fragment });
         cx.write_to_clipboard(item);
@@ -646,23 +710,181 @@ impl NoteEditor {
         );
     }
 
-    fn paste_item(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) {
+    /// What this program copied comes back as it was. Of other things files go first, then text, then a picture, as in the
+    /// clipboard history: a program that copies text often adds a picture of it.
+    fn paste_item(&mut self, item: Option<ClipboardItem>, cx: &mut Context<Self>) {
+        if !self.takes_text() || self.composing() {
+            return;
+        }
+        let alone = self.host.picture_is_copied();
+        let key = item.as_ref().and_then(|item| item.metadata());
         let own = cx
             .try_global::<Copied>()
-            .filter(|copied| item.metadata() == Some(&clipboard_key(copied.key)))
+            .filter(|copied| alone || key == Some(&clipboard_key(copied.key)))
             .map(|copied| copied.fragment.clone());
-        let fragment = own.or_else(|| {
-            // Only words, for now: a picture or a file has no text.
-            let words = item
-                .entries()
-                .iter()
-                .any(|e| matches!(e, ClipboardEntry::String(_)));
-            let text = item.text().filter(|_| words)?;
-            Some(Fragment::from_text(&words::clean(&text)))
-        });
-        if let Some(fragment) = fragment {
+        if let Some(mut fragment) = own {
+            if !fragment.keep_pictures(|picture| self.host.can_paste(picture)) {
+                cx.emit(NoteEditorEvent::PicturesGone);
+            }
+            if let Some(picture) = fragment.only_picture() {
+                // REQ-1116: as one that comes from elsewhere. It does not take the place of what is selected.
+                // Others that are on their way were asked for before.
+                if read(&*self.host, Editor::waits) == Some(true) {
+                    return self.add_pictures(vec![Source::Kept(picture)], cx);
+                }
+                let put = |editor: &mut Editor| {
+                    let spot = editor.spot();
+                    editor.insert_pictures(spot, vec![picture]).map(drop)
+                };
+                return self.change(put, cx);
+            }
+            return self.change(|editor| editor.paste(fragment), cx);
+        }
+        let (mut files, mut text, mut pictures) = (Vec::new(), String::new(), Vec::new());
+        for entry in item.into_iter().flat_map(ClipboardItem::into_entries) {
+            match entry {
+                ClipboardEntry::ExternalPaths(paths) => files.extend_from_slice(paths.paths()),
+                ClipboardEntry::String(string) => text.push_str(string.text()),
+                ClipboardEntry::Image(image) => pictures.push(Source::Pasted(image.bytes)),
+            }
+        }
+        if !files.is_empty() {
+            self.add_pictures(files.into_iter().map(Source::File).collect(), cx);
+        } else if !pictures.is_empty() && text.trim().is_empty() {
+            self.add_pictures(pictures, cx);
+        } else {
+            let fragment = Fragment::from_text(&words::clean(&text));
             self.change(|editor| editor.paste(fragment), cx);
         }
+    }
+
+    // ---- Pictures ----
+
+    /// REQ-1116: these are to go after the caret's line, as soon as their copies are there. For the button; pasting and
+    /// dropping do the same.
+    pub fn add_pictures(&mut self, sources: Vec<Source>, cx: &mut Context<Self>) {
+        if sources.is_empty() || !self.host.editable() {
+            return;
+        }
+        if let Some(spot) = edit(&*self.host, Editor::spot) {
+            let scrolled = self.scrolled;
+            self.host.take_in(PicturePlace { spot, scrolled }, sources);
+            cx.notify();
+        }
+    }
+
+    /// Puts pictures into the note whose copies are there: the answer to [`NoteHost::take_in`], for the note it was asked for.
+    ///
+    /// The caret goes to after them if the person has done nothing since. Otherwise nothing that the person sees moves, unless
+    /// the pictures come in sight, and what an input method composes goes on as it is.
+    pub fn insert_pictures(
+        &mut self,
+        place: PicturePlace,
+        pictures: Vec<Picture>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Going to the caret would take away what the person has scrolled to.
+        let stays = self.composing() || place.scrolled != self.scrolled;
+        let spot = if stays {
+            place.spot.without_caret()
+        } else {
+            place.spot
+        };
+        self.lay_out(window);
+        // The row at the top, how much of it is above the window, and how high it is.
+        let top = (!self.layout.is_empty()).then(|| {
+            let at = self.layout.at(self.down);
+            let (top, height) = self.layout.extent(at);
+            (at, self.down - top, height)
+        });
+        self.album.look_again(|picture| pictures.contains(picture));
+        let caret = self.selection();
+        let mut added = 0..0;
+        self.change_there(
+            |editor| {
+                added = editor.insert_pictures(spot, pictures)?;
+                Ok(())
+            },
+            cx,
+        );
+        if added.is_empty() {
+            return;
+        }
+        let moved = |s: Selection| s.with_lines_added(added.start, added.len());
+        let moved_place = |p: Pos| moved(Selection::at(p)).caret;
+        if let Some(over) = self.composition.as_mut().and_then(|c| c.over.as_mut()) {
+            *over = moved(*over);
+        }
+        if self.selection() != moved(caret) {
+            return self.follow();
+        }
+        self.row_end = self.row_end.map(moved_place);
+        self.goal = self.goal.map(|(place, x)| (moved_place(place), x));
+        if let Some(Drag { from, .. }) = &mut self.drag {
+            *from = (moved_place(from.0), moved_place(from.1));
+        }
+        self.lay_out(window);
+        if let Some((mut at, past, height)) = top {
+            at.line = moved_place(Pos::new(at.line, 0)).line;
+            self.put_at_top(at, past, height);
+        }
+    }
+
+    /// Scrolls so that this row is at the top again, of which `past` was above the window when it was `old` high.
+    fn put_at_top(&mut self, at: At, past: f64, old: f64) {
+        let (top, height) = self.layout.extent(at);
+        // A picture may be higher or lower now, and the same part of it is to be seen. Above it is a gap.
+        self.down = top
+            + if past > 0.0 {
+                past * height / old
+            } else {
+                past
+            };
+    }
+
+    /// The picture that is selected and nothing else, for what can be done with it: saving it as a file, for one (REQ-1120).
+    pub fn selected_picture(&self) -> Option<Picture> {
+        read(&*self.host, Editor::selected_picture).flatten()
+    }
+
+    /// Files are held over the note at `at`, or are not any more.
+    fn files_over(&mut self, at: Option<Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
+        let line = at.and_then(|at| self.line_for_files(at, window));
+        if line != self.dropping {
+            self.dropping = line;
+            cx.notify();
+        }
+    }
+
+    /// Files that are let go there go after this line, as it is drawn.
+    fn line_for_files(&mut self, at: Point<Pixels>, window: &Window) -> Option<usize> {
+        let (place, _) = self.place_for_files(at, window)?;
+        Some(match self.composing() {
+            true => self.caret().0.line,
+            false => place.line,
+        })
+    }
+
+    fn place_for_files(&mut self, at: Point<Pixels>, window: &Window) -> Option<(Pos, bool)> {
+        let takes = self.takes_text();
+        takes.then(|| self.place_at(at, Grain::Character, window))?
+    }
+
+    /// REQ-1116: files were let go over the note. The caret goes there, as with text that is dropped, and they go after its
+    /// line. While an input method composes, the caret stays where it is.
+    fn files_dropped(&mut self, files: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        self.files_over(None, window, cx);
+        let Some((place, row_end)) = self.place_for_files(window.mouse_position(), window) else {
+            return;
+        };
+        window.focus(&self.focus, cx);
+        self.focused = true;
+        if !self.composing() {
+            self.go(place, false, cx);
+            self.row_end = row_end.then_some(place);
+        }
+        self.add_pictures(files.iter().cloned().map(Source::File).collect(), cx);
     }
 
     // ---- The pointer ----
@@ -699,11 +921,14 @@ impl NoteEditor {
         let Some((_, at, row_end)) = self.place_in(event.position, grain, self.down, window) else {
             return;
         };
+        let picture = self.picture_at(event.position);
         let from = match grain {
             Grain::Character if event.modifiers.shift => {
                 let anchor = self.selection().anchor;
                 (anchor, anchor)
             }
+            // REQ-1120: a press on a picture selects it.
+            Grain::Character if picture.is_some() => self.around(at, Grain::Line),
             _ => self.around(at, grain),
         };
         self.drag = Some(Drag {
@@ -713,6 +938,27 @@ impl NoteEditor {
             pulls: false,
         });
         self.drag_to(at, row_end, cx);
+        if let Some(picture) = picture {
+            // It is under the pointer, and stays there for the second press.
+            self.follow = false;
+            if event.click_count == 2 && !self.album.is_missing(&picture) {
+                cx.emit(NoteEditorEvent::OpenPicture(picture));
+            }
+        }
+    }
+
+    /// The picture under `position`, as the note was laid out last.
+    fn picture_at(&self, position: Point<Pixels>) -> Option<Picture> {
+        let bounds = self.bounds.filter(|b| b.contains(&position))?;
+        let y = f64::from(f32::from(position.y - bounds.top())) + self.down;
+        let at = self.layout.at(y);
+        let (top, height) = self.layout.extent(at);
+        match self.layout.what(at)? {
+            Row::Picture(picture, size) => ((top..top + height).contains(&y)
+                && position.x - bounds.left() < size.width)
+                .then_some(picture),
+            Row::Words { .. } => None,
+        }
     }
 
     /// What of the note one press at `at` takes.
@@ -828,6 +1074,7 @@ impl NoteEditor {
             .max(0.0);
         if to != self.down {
             (self.down, self.follow) = (to, false);
+            self.scrolled += 1;
             cx.notify();
             cx.stop_propagation();
         }
@@ -1059,7 +1306,7 @@ impl EntityInputHandler for NoteEditor {
     }
 
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
-        self.paste_item(&item, cx);
+        self.paste_item(Some(item), cx);
     }
 
     /// Typed text, one character at a time, or what an input method commits.

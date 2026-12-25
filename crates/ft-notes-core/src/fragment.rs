@@ -45,6 +45,24 @@ impl Fragment {
         })
     }
 
+    /// The picture, when it is one and nothing else.
+    pub fn only_picture(&self) -> Option<Picture> {
+        match self.pieces[..] {
+            [Piece::Picture(picture)] => Some(picture),
+            _ => None,
+        }
+    }
+
+    /// Leaves out the pictures that are not `there`. False when there were any.
+    pub fn keep_pictures(&mut self, there: impl Fn(&Picture) -> bool) -> bool {
+        let before = self.pieces.len();
+        self.pieces.retain(|p| match p {
+            Piece::Picture(picture) => there(picture),
+            Piece::Words { .. } => true,
+        });
+        self.pieces.len() == before
+    }
+
     /// Plain text for other programs, lines ended by `\n`. Items and to-dos carry their marks; pictures are left out.
     pub fn text(&self) -> String {
         let lines = self.pieces.iter().filter_map(|p| match p {

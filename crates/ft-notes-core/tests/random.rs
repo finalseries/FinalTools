@@ -182,7 +182,8 @@ fn edit(e: &mut Editor, rng: &mut Rng, kept: &mut Fragment) {
             }
         }
         7 => {
-            e.insert_pictures(vec![picture(9)]).unwrap();
+            let spot = e.spot();
+            e.insert_pictures(spot, vec![picture(9)]).unwrap();
             let at = Pos::new(e.selection().ends().0.line, 0);
             assert_eq!(e.lines()[at.line].picture(), Some(&picture(9)));
             let mut rest = e.lines().to_vec();
