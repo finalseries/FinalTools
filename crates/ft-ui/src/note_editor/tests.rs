@@ -970,6 +970,21 @@ fn what_is_refused_moves_nothing(cx: &mut TestAppContext) {
     assert_eq!(t.down(), f64::from(ROW));
 }
 
+/// What was composed was in sight, below the caret. When it is refused, the caret is.
+#[gpui::test]
+fn a_refused_composition_scrolls_back(cx: &mut TestAppContext) {
+    let text = format!("a\n{}", "b\n".repeat(TEXT_LIMIT / 2 - 1));
+    for part in [None, Some(0..61)] {
+        let mut t = Test::new(cx, &text, 10, 3.0);
+        t.put((0, 1));
+        t.compose(&"x".repeat(60));
+        assert!(t.down() > 0.0);
+        let long = "y".repeat(TEXT_LIMIT);
+        t.input(|e, window, cx| e.replace_text_in_range(part, &long, window, cx));
+        assert_eq!((t.text() == text, t.caret(), t.down()), (true, (0, 1), 0.0));
+    }
+}
+
 /// Both questions about places are of the note as it is about to be scrolled.
 #[gpui::test]
 fn a_place_before_the_frame_that_follows_the_caret(cx: &mut TestAppContext) {

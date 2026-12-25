@@ -922,6 +922,8 @@ impl NoteEditor {
             return;
         }
         let composed = composition.is_some();
+        // The view followed the composition, so it goes back when the text is refused.
+        self.follow |= composed;
         let [first, last] = composition.map(|c| c.around).unwrap_or_default();
         let text = [&first, text, &last].concat();
         self.change(
@@ -951,7 +953,9 @@ impl NoteEditor {
         cx: &mut Context<Self>,
     ) {
         let text = &[first, text, last].concat();
-        let named = self.composition.take().and_then(|c| c.before);
+        let composition = self.composition.take();
+        self.follow |= composition.is_some();
+        let named = composition.and_then(|c| c.before);
         self.change(
             |editor| {
                 let before = named.unwrap_or(editor.selection());
