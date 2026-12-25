@@ -837,14 +837,19 @@ impl NoteEditor {
 
     /// Files are held over the note at `at`, or are not any more.
     fn files_over(&mut self, at: Option<Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
-        let line = at
-            .filter(|_| self.takes_text())
-            .and_then(|at| self.place_at(at, Grain::Character, window))
-            .map(|(place, _)| place.line);
+        let line = at.and_then(|at| self.line_for_files(at, window));
         if line != self.dropping {
             self.dropping = line;
             cx.notify();
         }
+    }
+
+    /// Files that are let go there go after this line.
+    fn line_for_files(&mut self, at: Point<Pixels>, window: &Window) -> Option<usize> {
+        let place = self
+            .takes_text()
+            .then(|| self.place_at(at, Grain::Character, window));
+        place.flatten().map(|(place, _)| place.line)
     }
 
     /// REQ-1116: files were let go over the note. They go after the line under the pointer.

@@ -153,9 +153,9 @@ impl NoteEditor {
         self.bounds = Some(bounds);
         self.place
             .set((bounds, px(self.down as f32), px(self.most(high) as f32)));
-        if !cx.has_active_drag() {
-            self.dropping = None;
-        }
+        // Under a pointer that is still there can be another line now.
+        let dropping = self.dropping.filter(|_| cx.has_active_drag());
+        self.dropping = dropping.and_then(|_| self.line_for_files(window.mouse_position(), window));
         let t = Theme::of(cx);
         let mut frame = self.paint_list(&spec, bounds, window, &t);
         self.put_pictures(&mut frame, &spec, bounds, window, &t);

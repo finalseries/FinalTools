@@ -647,6 +647,19 @@ fn req_1116_pictures_for_one_place_keep_their_order() {
     e.move_up();
     e.insert_pictures(above, vec![picture(4)]).unwrap();
     assert_eq!(show(&e), ["a", "|<2>", "<4>", "<1>", "<3>", "b"]);
+    // Two are asked for above a picture that is gone when they are there, and one was asked for before it came.
+    let mut e = editor(&["a|", "b"]);
+    let two = [e.spot(), e.spot()];
+    e.insert_pictures(two[0], vec![picture(1)]).unwrap();
+    let above = [e.spot_after(0), e.spot_after(0)];
+    e.insert_pictures(two[1], vec![picture(2)]).unwrap();
+    e.select(Selection::new(Pos::new(0, 0), Pos::new(3, 1)));
+    e.insert_pictures(above[0], vec![picture(3)]).unwrap();
+    e.select(Selection::new(Pos::new(1, 0), Pos::new(1, 1)));
+    back(&mut e);
+    e.insert_pictures(above[1], vec![picture(4)]).unwrap();
+    let shown = show(&e).concat().replace('|', "");
+    assert_eq!(shown, "a<2>b<3><4>");
     // Two after a picture that has another one below it.
     let mut e = editor(&["a|", "b"]);
     e.insert_pictures(e.spot(), vec![picture(1), picture(2)])
@@ -765,16 +778,18 @@ fn req_1116_a_picture_asked_for_above_another_goes_there() {
         let behind = e.spot();
         e.insert_pictures(e.spot(), vec![picture(1)]).unwrap();
         let first = e.lines()[0].id;
-        let spot = e.spot_after(0);
+        let (spot, next) = (e.spot_after(0), e.spot_after(0));
+        // Only half of the time are lines moved.
+        let of = [7, 9][roll(2)];
         let done: Vec<_> = (0..roll(7))
-            .map(|_| any_act(&mut e, 9, &mut roll))
+            .map(|_| any_act(&mut e, of, &mut roll))
             .collect();
         if roll(2) == 0 {
             e.insert_pictures(behind, vec![picture(2), picture(4)])
                 .unwrap();
         }
         let more: Vec<_> = (0..roll(3))
-            .map(|_| any_act(&mut e, 9, &mut roll))
+            .map(|_| any_act(&mut e, of, &mut roll))
             .collect();
         let apart = lines_selected(&e) == 0;
         let new = e.insert_pictures(spot, vec![picture(3)]).unwrap().start;
@@ -787,6 +802,19 @@ fn req_1116_a_picture_asked_for_above_another_goes_there() {
                 there < line || line < new && new < there,
                 "{seed} {done:?} {more:?} {shown:?}"
             );
+        }
+        // The next one for the same place goes behind it.
+        let last: Vec<_> = (0..roll(4))
+            .map(|_| any_act(&mut e, of, &mut roll))
+            .collect();
+        e.insert_pictures(next, vec![picture(5)]).unwrap();
+        let place = |n| {
+            let mut lines = e.lines().iter();
+            lines.position(|l| l.picture() == Some(&picture(n)))
+        };
+        if let (7, Some(one), Some(two)) = (of, place(3), place(5)) {
+            let shown = show(&e);
+            assert!(one < two, "{seed} {done:?} {more:?} {last:?} {shown:?}");
         }
     }
 }

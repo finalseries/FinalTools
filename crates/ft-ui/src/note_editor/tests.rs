@@ -2176,6 +2176,25 @@ fn files_are_dropped(cx: &mut TestAppContext) {
     t.host.editable.set(false);
     drop_there(&mut t);
     assert!(t.host.asked.borrow().is_empty());
+
+    // Others arrive further up while they are held over the note. The line shown is the one they will go after.
+    let mut t = Test::new(cx, "one\ntwo\nthree\nfour\nfive\nsix\nseven", 40, 3.0);
+    t.put((0, 0));
+    t.input(|e, _, cx| e.add_pictures(vec![Source::Pasted(vec![])], cx));
+    t.cx.simulate_event(ScrollEvent {
+        position: second,
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-2.0 * ROW))),
+        ..Default::default()
+    });
+    t.cx.simulate_event(enter());
+    over(&mut t, second);
+    assert_eq!(dropping(&mut t), Some(3));
+    t.answer(&[picture(30, 20)]);
+    assert_eq!(dropping(&mut t), Some(4));
+    t.cx.simulate_event(FileDropEvent::Submit { position: second });
+    t.cx.run_until_parked();
+    t.answer(&[picture(40, 20)]);
+    assert!(t.text().contains("four\n!40x20\nfive"), "{}", t.text());
 }
 
 /// Only what changed is laid out again, and that must come to the same as all of it.

@@ -7,6 +7,7 @@
 //! An undo step keeps only what it changed, not the note, so every step can be kept while the window is open
 //! (REQ-1113).
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -78,8 +79,9 @@ pub struct Spot {
 /// they stay together in the order they were asked for.
 #[derive(Clone)]
 struct Arrived {
-    /// The line of their spot.
+    /// The line of their spot, and the revision it was taken in.
     asked: LineId,
+    then: u64,
     /// The same, or what they were put after when that was gone.
     line: LineId,
     /// What was above it then: it is what is left when this one is gone.
@@ -530,7 +532,9 @@ impl Editor {
         let row = spot.row.or_else(|| {
             let new = self.arrived.iter().filter(|(_, a)| since(a));
             let there = new.filter(|(id, a)| at_line(**id, a));
-            there.min_by_key(|(_, a)| a.turns[0]).map(|(_, a)| a.row)
+            // The last ones asked for before these are the ones to go behind, if there are several rows.
+            let nearest = there.max_by_key(|(_, a)| (a.then, Reverse(a.turns[0])));
+            nearest.map(|(_, a)| a.row)
         });
         let last = |which: &dyn Fn(&Arrived) -> bool| {
             let is = |l: &Line| arrived(l).is_some_and(|a| Some(a.row) == row && which(a));
@@ -582,6 +586,7 @@ impl Editor {
         for new in at..at + count {
             let arrived = Arrived {
                 asked: spot.line,
+                then: spot.revision,
                 line,
                 above: self.lines[new - 1].id,
                 turns: vec![self.revision],
