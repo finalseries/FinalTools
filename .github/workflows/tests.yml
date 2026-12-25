@@ -31,9 +31,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2            # the merge commit and its parents: the request's own changes are HEAD^1..HEAD
+      # A pull request that changes only documentation no source or test names skips the build and the tests; the job
+      # still runs and passes, so the required check keeps its meaning. A push to main always runs everything.
+      - name: Affected
+        id: affected
+        run: .github/ci/affected.ps1
       - name: Install Rust
+        if: ${{ steps.affected.outputs.run == 'true' }}
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ steps.affected.outputs.run == 'true' }}
         with:
           key: ${{ matrix.group }}  # the groups build different crates
           cache-on-failure: true
@@ -41,6 +49,7 @@ jobs:
       # Not in bash: Git Bash turns on the administrator's backup privilege, the tests inherit it, and a folder that a
       # test makes unreadable can then still be read.
       - name: Crates
+        if: ${{ steps.affected.outputs.run == 'true' }}
         env:
           GROUP: ${{ matrix.group }}
         run: |
@@ -53,7 +62,7 @@ jobs:
           Write-Host "crates: $crates"
           cargo test --locked --no-fail-fast @crates -- --skip src13_packaged_calculator_has_name_and_icon
       - name: Launcher binary and version resource
-        if: ${{ !cancelled() && matrix.group == 'launcher' }}
+        if: ${{ !cancelled() && matrix.group == 'launcher' && steps.affected.outputs.run == 'true' }}
         run: cargo test --locked --no-fail-fast -p finaltools --bin finaltools --test version_resource
 
   # The required check. GitHub counts a skipped required job as passed, and a job is skipped when one it needs fails.
