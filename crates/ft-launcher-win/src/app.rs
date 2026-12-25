@@ -1308,7 +1308,7 @@ fn commands_apply(edit: settings::CommandsEdit) -> settings::CommandsDone {
         CommandsEdit::RenameAlias { key, old, new } => {
             let list = with(|a| a.session.user().aliases.get(&key).cloned()).flatten().unwrap_or_default();
             match list.iter().position(|x| *x == old).map(|at| ft_launcher_core::user::check_alias(&list, &new, Some(at))) {
-                None => Some(text::PICK_ALIAS.to_string()),
+                None => Some(text::NO_SUCH_ALIAS.to_string()),
                 Some(Err(e)) => Some(alias_refusal(&e)),
                 Some(Ok(_)) => {
                     dispatch(Event::Command(Command::RenameAlias { key, old, new }));
@@ -3620,6 +3620,8 @@ fn announce_all_retried() {
 fn command_list_saved() {
     with(|a| a.prefs.command_hotkeys = a.table.command_list());
     cmd_hotkeys_publish();
+    // Each hotkey shows beside its command on the 指令 page too.
+    settings::commands_changed();
 }
 
 /// The command rows the 快捷键 page shows: each row's hotkey and state, its target's name and kind, and whether the
@@ -4031,10 +4033,16 @@ fn target_name(key: &EntryKey) -> String {
     with(|a| a.session.target_label(key).map(|(n, _)| n)).flatten().unwrap_or_else(|| ft_launcher_core::session::key_name(key))
 }
 
-/// The picker's matches for `text` (REQ-417: 01's own search, entries and named actions; no content action).
+/// The picker's matches for `text` (REQ-417: 01's own search, entries and named actions; no content action). With no text,
+/// every one: the entries by name, then the actions.
 fn cmd_hotkeys_find(text: &str) -> Vec<settings::command_hotkeys::Pick> {
     with(|a| {
-        let keys = a.session.targets(text);
+        let mut keys = a.session.targets(text);
+        if text.trim().is_empty() {
+            let mut entries: Vec<_> = a.session.entries().items.iter().map(|i| (i.entry.name.display.to_string(), i.entry.key.clone())).collect();
+            entries.sort();
+            keys.splice(0..0, entries.into_iter().map(|(_, key)| key));
+        }
         keys.into_iter()
             .filter_map(|key| {
                 let (name, kind) = a.session.target_label(&key)?;
