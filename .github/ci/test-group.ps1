@@ -13,8 +13,8 @@
 param(
     # Each entry is the argument string of one `cargo test` build, for example
     # '-p ft-launcher-core -p ft-launcher-win' or '-p finaltools --bin finaltools --test version_resource'.
-    # The package part (-p, --workspace, --exclude) is reused to run each program; the target part
-    # (--lib, --bin, --test) only limits what is built.
+    # The package part (-p, --workspace, --exclude) is reused to run each program, so that cargo resolves the same
+    # features and rebuilds nothing; the target part (--lib, --bin, --test) only limits what is built.
     [Parameter(Mandatory)] [string[]] $Builds,
     # Arguments after `--`, handed to every test program (for example --skip <test>).
     [string[]] $TestArgs = @(),
@@ -46,29 +46,71 @@ function Select-PackageArgs([string[]] $words) {
     return $out
 }
 
+# The names of the workspace members a build selects: those named with -p, otherwise every member not excluded.
+function Select-Packages([string[]] $words, [string[]] $members) {
+    $named = @()
+    $excluded = @()
+    for ($i = 0; $i -lt $words.Count; $i++) {
+        switch -Regex ($words[$i]) {
+            '^(-p|--package)$' { $named += $words[$i + 1]; $i++ }
+            '^--exclude$'      { $excluded += $words[$i + 1]; $i++ }
+            '^(--bin|--test|--example|--bench)$' { $i++ }
+        }
+    }
+    if ($named.Count -gt 0) { return $named }
+    return @($members | Where-Object { $excluded -notcontains $_ })
+}
+
+# How a test program of this target kind is run: by name (--bin, --test, --example, --bench), or as the unit
+# tests of a library (--lib, for every library kind and proc-macro). '' for a kind that has no test program.
+function Get-Kind([string] $kind) {
+    switch -Regex ($kind) {
+        '^(bin|test|example|bench)$' { return $kind }
+        '^(lib|rlib|dylib|cdylib|staticlib|proc-macro)$' { return 'lib' }
+        default { return '' }
+    }
+}
+
 # --- 1. Build. One `cargo test --no-run` per build string; its JSON names every test program. ---
 $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0) { Write-Host "::error::cargo metadata failed"; exit 1 }
 $nameOfManifest = @{}
-foreach ($p in $metadata.packages) { $nameOfManifest[$p.manifest_path] = $p.name }
+$members = @()
+# "package|kind|name" of every target with `test = false`: `cargo test` skips it by default, but an explicit
+# `--lib` or `--test <name>` would build and run it.
+$disabled = @{}
+foreach ($p in $metadata.packages) {
+    $nameOfManifest[$p.manifest_path] = $p.name
+    $members += $p.name
+    foreach ($target in $p.targets) {
+        if ($target.test) { continue }
+        $kind = Get-Kind $target.kind[0]
+        if ($kind -eq 'lib') { $disabled["$($p.name)|lib|"] = $true }
+        elseif ($kind) { $disabled["$($p.name)|$kind|$($target.name)"] = $true }
+    }
+}
 
 # Key "kind name <package args>" -> program. Two packages of one build can share a `--test <name>`: cargo then runs
-# both programs in that one step, as `cargo test` does.
-$byKey = [ordered]@{}
+# both programs in that one step, as `cargo test` does. Cargo's names are case-sensitive, so the keys are too.
+$byKey = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
 $failedBuilds = @()
-function Add-Program([string] $kind, [string] $name, [string[]] $pkgArgs, [string] $pkg) {
+function Add-Program([string] $kind, [string] $name, [string[]] $pkgArgs, [string[]] $selected, [string] $pkg) {
     $targetArgs = switch ($kind) { 'lib' { @('--lib') } 'doc' { @('--doc') } default { @("--$kind", $name) } }
     $key = "$kind $name $($pkgArgs -join ' ')"
     if (-not $byKey.Contains($key)) {
-        $byKey[$key] = [pscustomobject]@{ Kind = $kind; Name = $name; Args = $pkgArgs + $targetArgs; Packages = @() }
+        $byKey[$key] = [pscustomobject]@{
+            Kind = $kind; Name = $name; PkgArgs = $pkgArgs; TargetArgs = $targetArgs; Selected = $selected
+            Packages = @(); Args = @(); Label = ''
+        }
     }
     $t = $byKey[$key]
     if ($pkg -and $t.Packages -notcontains $pkg) { $t.Packages += $pkg }
 }
 
 foreach ($build in $Builds) {
-    $words = Split-Args $build
+    $words = @(Split-Args $build)   # @(): one word would otherwise come back as a string, which a splat spells out
     $pkgArgs = Select-PackageArgs $words
+    $selected = Select-Packages $words $members
     Write-Host "build: cargo test --locked --no-run $($words -join ' ')"
     $lines = cargo test --locked --no-run --message-format=json-render-diagnostics @words
     if ($LASTEXITCODE -ne 0) { Write-Host "::error::the build of '$build' failed"; $failedBuilds += $build; continue }
@@ -78,28 +120,32 @@ foreach ($build in $Builds) {
         if ($m.reason -ne 'compiler-artifact' -or -not $m.profile.test -or -not $m.executable) { continue }
         $pkg = $nameOfManifest[$m.manifest_path]
         if (-not $pkg) { continue }      # not a workspace member
-        $kind = $m.target.kind[0]
-        switch -Regex ($kind) {
-            # Run by name: --bin, --test, --example (one with `test = true`), --bench.
-            '^(bin|test|example|bench)$' { Add-Program $kind $m.target.name $pkgArgs $pkg }
-            # A library's unit tests. `--lib` names the libraries of every selected package: one step per build.
-            '^(lib|rlib|dylib|cdylib|staticlib|proc-macro)$' { Add-Program 'lib' '' $pkgArgs $pkg }
-            default { Write-Host "::error::test program $($m.target.name) of $pkg has the unknown target kind '$kind'"; exit 1 }
-        }
+        $kind = Get-Kind $m.target.kind[0]
+        if (-not $kind) { Write-Host "::error::test program $($m.target.name) of $pkg has the unknown target kind '$($m.target.kind[0])'"; exit 1 }
+        # A library's unit tests run as `--lib`, which names the libraries of every selected package: one step per build.
+        Add-Program $kind $(if ($kind -eq 'lib') { '' } else { $m.target.name }) $pkgArgs $selected $pkg
     }
     # Doc-tests, as `cargo test` runs them after the programs, unless the build names its targets.
     if (@($words | Where-Object { $_ -match '^--(bin|test|lib|example|bench)s?$' }).Count -eq 0) {
-        Add-Program 'doc' '' $pkgArgs ''
+        Add-Program 'doc' '' $pkgArgs $selected ''
     }
 }
 $programs = @($byKey.Values)
 foreach ($t in $programs) {
-    $label = switch ($t.Kind) {
+    $t.Label = switch ($t.Kind) {
         'lib' { 'lib' }
         'doc' { 'doc' }
         default { "$($t.Packages -join '+')/$($t.Name)" }
     }
-    $t | Add-Member -NotePropertyName Label -NotePropertyValue $label
+    # The build's selection, unless another selected package has this target with `test = false`: the explicit
+    # target flag would run it, so only the packages whose program was built are named then.
+    $others = @($t.Selected | Where-Object { $t.Packages -notcontains $_ -and $disabled.ContainsKey("$_|$($t.Kind)|$($t.Name)") })
+    if ($others.Count -gt 0) {
+        Write-Host "$($t.Label): $($others -join ', ') set test = false for this target, so it runs with -p $($t.Packages -join ' -p ') instead of the build's selection"
+        $t.Args = @($t.Packages | ForEach-Object { '-p'; $_ }) + $t.TargetArgs
+    } else {
+        $t.Args = $t.PkgArgs + $t.TargetArgs
+    }
 }
 Write-Host "built: $(($programs | ForEach-Object Label) -join ', ')"
 Write-Host "build took $([int]((Get-Date) - $started).TotalSeconds)s"

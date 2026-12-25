@@ -17,9 +17,12 @@
 #
 # The listing is removed before anything else and written again (`-Record`) only after the build and the tests
 # succeeded, so that a cache saved after a failure anywhere in the job, which may hold a half-finished or
-# differently built output, carries no listing and the next run rebuilds everything. Any error stops the script: a
-# file that could not be read or dated leaves nothing wrongly dated, and an error while recording leaves no
-# listing, so cargo rebuilds (the step fails and says why).
+# differently built output, carries no listing and the next run rebuilds everything. What is recorded is the tree
+# the build compiled: the first call keeps a snapshot of the hashes it took before the build (`.ci-cache/tree.before`),
+# and `-Record` hashes the tree again and records nothing when any tracked file changed in between (a test that
+# rewrites a fixture that `include_str!` compiles in, for example), since the compiled output would then not match
+# the listed sources. Any error stops the script: a file that could not be read or dated leaves nothing wrongly
+# dated, and an error while recording leaves no listing, so cargo rebuilds (the step fails and says why).
 [CmdletBinding()]
 param(
     # Write the listing of the tree that was just built, instead of dating files.
@@ -28,20 +31,37 @@ param(
 $ErrorActionPreference = 'Stop'
 $meta = '.ci-cache'
 $listing = Join-Path $meta 'tree'
+$snapshot = Join-Path $meta 'tree.before'
+
+# "<sha256>\t<path>" per line.
+function Read-Listing([string] $file) {
+    $map = @{}
+    foreach ($line in Get-Content -Encoding utf8 $file) {
+        $tab = $line.IndexOf("`t")
+        if ($tab -gt 0) { $map[$line.Substring($tab + 1)] = $line.Substring(0, $tab) }
+    }
+    return $map
+}
+function Write-Listing([string] $file, [hashtable] $map) {
+    New-Item -ItemType Directory -Force $meta | Out-Null
+    try {
+        $map.GetEnumerator() | Sort-Object -Property Key | ForEach-Object { "$($_.Value)`t$($_.Key)" } | Set-Content -Encoding utf8 $file
+    } catch {
+        if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+        throw
+    }
+}
 
 # Read the listing and remove it before anything else, so that whatever happens later in this job, a cache saved
-# from it holds no listing unless -Record wrote a new one at the end.
+# from it holds no listing unless -Record wrote a new one at the end. A snapshot that a failed job left behind goes
+# with it.
 $was = @{}
 if (-not $Record) {
-    if (-not (Test-Path -LiteralPath $listing)) {
-        Write-Host "no listing of a cached build; everything is rebuilt"
-        exit 0
+    if (Test-Path -LiteralPath $listing) {
+        $was = Read-Listing $listing
+        Remove-Item -LiteralPath $listing -Force
     }
-    foreach ($line in Get-Content -Encoding utf8 $listing) {
-        $tab = $line.IndexOf("`t")
-        if ($tab -gt 0) { $was[$line.Substring($tab + 1)] = $line.Substring(0, $tab) }
-    }
-    Remove-Item -LiteralPath $listing -Force
+    if (Test-Path -LiteralPath $snapshot) { Remove-Item -LiteralPath $snapshot -Force }
 }
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -58,14 +78,26 @@ foreach ($path in $paths) {
 }
 
 if ($Record) {
-    New-Item -ItemType Directory -Force $meta | Out-Null
-    try {
-        $now.GetEnumerator() | Sort-Object -Property Key | ForEach-Object { "$($_.Value)`t$($_.Key)" } | Set-Content -Encoding utf8 $listing
-    } catch {
-        if (Test-Path -LiteralPath $listing) { Remove-Item -LiteralPath $listing -Force }
-        throw
+    if (-not (Test-Path -LiteralPath $snapshot)) {
+        Write-Host "::error::no snapshot of the tree before the build; this script must run without -Record before the build"
+        exit 1
     }
+    $before = Read-Listing $snapshot
+    Remove-Item -LiteralPath $snapshot -Force
+    $differ = @(@($before.Keys) + @($now.Keys) | Sort-Object -Unique | Where-Object { $before[$_] -ne $now[$_] })
+    if ($differ.Count -gt 0) {
+        Write-Host "::warning::$($differ.Count) tracked files changed during the build or the tests, so the build is not recorded and the next run rebuilds everything"
+        $differ | Select-Object -First 60 | ForEach-Object { Write-Host "  changed during the job: $_" }
+        exit 0
+    }
+    Write-Listing $listing $now
     Write-Host "recorded $($now.Count) files for the next run"
+    exit 0
+}
+
+Write-Listing $snapshot $now
+if ($was.Count -eq 0) {
+    Write-Host "no listing of a cached build; everything is rebuilt"
     exit 0
 }
 
