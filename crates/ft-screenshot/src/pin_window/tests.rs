@@ -42,6 +42,10 @@ fn shot_preserves_origin_and_all_channels() {
 
 // Keep process-wide resource measurements together. No input injection,
 // clipboard or real screenshots. Only the tiny pin and the HUD ever show.
+//
+// Focus: the pin and the hint must never be the foreground window. The foreground is not compared with what it
+// was before, because any other window of the session may take or lose it meanwhile (the CI runner begins with
+// none), and that says nothing about our windows.
 #[test]
 fn native_lifetime_and_resources() {
     let _guard = NATIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
@@ -53,12 +57,11 @@ fn native_lifetime_and_resources() {
     };
     let mut v = PinView::new(PinId(1), 10, 8, placement, true).unwrap();
     let image = PinImage::from_vec(10, 8, vec![0; 320]).unwrap();
-    let foreground = unsafe { GetForegroundWindow() };
     let pin = PinWindow::new(image, v, &layout, |_, _| {}).unwrap();
     let h = pin.hwnd();
     let common = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     assert!(style(h).contains(common | WS_EX_TOPMOST));
-    assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+    assert_ne!(unsafe { GetForegroundWindow() }, h, "the pin took the focus");
     assert_eq!(unsafe { GetClassLongW(h, GCL_STYLE) } & CS_DBLCLKS.0, 0);
     let before = rect(h);
     assert_eq!(
@@ -95,7 +98,7 @@ fn native_lifetime_and_resources() {
         v.opacity_percent = percent * 10;
         pin.update(v, &layout).unwrap();
     }
-    assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+    assert_ne!(unsafe { GetForegroundWindow() }, h, "the pin took the focus");
     assert!(pin.image().as_output_image().bgra.iter().all(|b| *b == 0));
     drop(pin);
     assert!(!unsafe { IsWindow(Some(h)) }.as_bool());
@@ -111,7 +114,7 @@ fn native_lifetime_and_resources() {
     hud.show(v.content_rect(), &layout, 70, 101).unwrap();
     assert_eq!(gdi(), baseline);
     assert_eq!(hud.hwnd(), hint);
-    assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+    assert_ne!(unsafe { GetForegroundWindow() }, hint, "the hint took the focus");
     hud.hide_if_expired(1000);
     assert!(unsafe { IsWindowVisible(hint) }.as_bool());
     hud.hide_if_expired(1001);

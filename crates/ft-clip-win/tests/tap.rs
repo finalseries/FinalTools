@@ -111,7 +111,8 @@ static DELAYED_TEXT: Mutex<String> = Mutex::new(String::new());
 /// in [`RENDERS`]. Nothing but a read of the text asks for it, so a count of 0 proves the text was not read.
 struct DelayedWriter {
     thread_id: u32,
-    tx: SyncSender<(String, u64, SyncSender<u32>)>,
+    /// The text, how long to hold, and the reply: the write's number and whether the hold began.
+    tx: SyncSender<(String, u64, SyncSender<(u32, bool)>)>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -126,19 +127,21 @@ impl DelayedWriter {
 
     /// Puts `s` as delayed text; the number after the close.
     fn put(&self, s: &str) -> u32 {
-        self.put_then_hold(s, 0)
+        self.put_then_hold(s, 0).expect("nothing to hold")
     }
 
     /// Puts `s` as delayed text, closes, then opens the clipboard again at once with no window and holds it
-    /// `hold_ms`. Returns the write's number once the hold began.
-    fn put_then_hold(&self, s: &str, hold_ms: u64) -> u32 {
+    /// `hold_ms`. `Some` with the write's number once the hold began. `None` when another program (the io
+    /// thread, reading the copy) opened the clipboard first: then nothing is held, and the scene a test wanted,
+    /// a read waiting on the hold, did not come about.
+    fn put_then_hold(&self, s: &str, hold_ms: u64) -> Option<u32> {
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx.send((s.to_string(), hold_ms, reply)).expect("the delayed writer runs");
         // SAFETY: wakes the writer's message loop.
         unsafe { PostThreadMessageW(self.thread_id, WM_APP, WPARAM(0), LPARAM(0)) }.expect("wake the delayed writer");
-        let n = rx.recv_timeout(Duration::from_secs(10)).expect("the delayed writer answers");
+        let (n, held) = rx.recv_timeout(Duration::from_secs(10)).expect("the delayed writer answers");
         assert_ne!(n, 0, "the delayed writer could not write");
-        n
+        held.then_some(n)
     }
 }
 
@@ -169,7 +172,7 @@ unsafe extern "system" fn delayed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     }
 }
 
-fn delayed_loop(rx: Receiver<(String, u64, SyncSender<u32>)>, ready: SyncSender<u32>) {
+fn delayed_loop(rx: Receiver<(String, u64, SyncSender<(u32, bool)>)>, ready: SyncSender<u32>) {
     assert!(kit::station::join_thread(), "the delayed writer is on the private desktop");
     // SAFETY: a class and a message-only window of this thread, destroyed before it ends.
     unsafe {
@@ -216,12 +219,17 @@ fn delayed_loop(rx: Receiver<(String, u64, SyncSender<u32>)>, ready: SyncSender<
                     } else {
                         0
                     };
-                    if hold > 0 && n != 0 && OpenClipboard(None).is_ok() {
-                        let _ = reply.send(n);
-                        std::thread::sleep(Duration::from_millis(hold));
-                        let _ = CloseClipboard();
+                    if hold > 0 && n != 0 {
+                        // One attempt, as a program that keeps the clipboard busy right after its own write:
+                        // the reader may have taken it the moment it was closed, and the test is told so.
+                        let held = OpenClipboard(None).is_ok();
+                        let _ = reply.send((n, held));
+                        if held {
+                            std::thread::sleep(Duration::from_millis(hold));
+                            let _ = CloseClipboard();
+                        }
                     } else {
-                        let _ = reply.send(n);
+                        let _ = reply.send((n, true));
                     }
                 }
                 continue;
@@ -309,24 +317,47 @@ isolated! {
     /// With recording off, a read for the tap alone that waits on a busy clipboard is dropped when a take of
     /// this program comes first: it is never run inside the write (the pending text is never rendered). The
     /// stream is `main`'s. Timing as `clip_thread`'s `a_take_does_not_hide_a_copy_whose_read_is_waiting`.
+    ///
+    /// The scene is a read that waits: the writer's hold must come before the io thread's read of the copy
+    /// opens the clipboard, a race the writer can lose on a slow machine. When it did (no hold, or the text
+    /// rendered before the take), nothing is proved either way, and the scene is set again, up to five times.
+    /// Once the read waits as meant, every assertion counts.
     fn a_read_for_the_tap_alone_is_never_run_inside_a_write() {
         let delayed = DelayedWriter::new();
-        let tap = tap_with(Some(LIMIT));
-        let mut k = Kit::with_tap(ClipSettings::default(), tap.clone());
-        k.copy_text("item");
-        k.copy_text("other");
-        k.settings(|s| s.record = false).unwrap();
-        assert_eq!(text_of(offered(&tap)).as_deref(), Some("other"));
-        let pending = delayed.put_then_hold("pending", 345);
-        std::thread::sleep(Duration::from_millis(60));
-        let r = k.engine().take(k.id("item"), TakeMode::CopyOnly);
-        let Some(WriteOutcome::Written { seq }) = r.write else { panic!("{r:?}") };
-        assert_eq!(k.update(pending), UpdateOutcome::Skipped(Skip::Off));
-        assert_eq!(k.update(seq), UpdateOutcome::Own);
-        assert_eq!(clip::reading(clip::text).as_deref(), Some("item"));
-        assert_eq!(RENDERS.load(Ordering::SeqCst), 0, "the pending copy was never read");
-        assert!(taken(&tap).is_none(), "the take is ours");
-        assert_eq!(k.readouts().total, 2);
+        for attempt in 1..=5 {
+            let tap = tap_with(Some(LIMIT));
+            let mut k = Kit::with_tap(ClipSettings::default(), tap.clone());
+            k.copy_text("item");
+            k.copy_text("other");
+            k.settings(|s| s.record = false).unwrap();
+            assert_eq!(text_of(offered(&tap)).as_deref(), Some("other"));
+            let renders = RENDERS.load(Ordering::SeqCst);
+            let held = delayed.put_then_hold("pending", 345);
+            std::thread::sleep(Duration::from_millis(60));
+            let Some(pending) = held.filter(|_| RENDERS.load(Ordering::SeqCst) == renders) else {
+                println!("attempt {attempt}: the read came before the hold; the scene is set again");
+                // The read, its offer and a hold that came too late end before the kit stops.
+                k.settle(400);
+                continue;
+            };
+            let r = k.engine().take(k.id("item"), TakeMode::CopyOnly);
+            let Some(WriteOutcome::Written { seq }) = r.write else { panic!("{r:?}") };
+            assert_eq!(k.update(pending), UpdateOutcome::Skipped(Skip::Off));
+            assert_eq!(k.update(seq), UpdateOutcome::Own);
+            assert_eq!(clip::reading(clip::text).as_deref(), Some("item"));
+            // A render with the copy offered to the tap means the read ran on its own, before the write got
+            // the clipboard; one with nothing offered means it ran inside the write.
+            assert_eq!(
+                RENDERS.load(Ordering::SeqCst),
+                renders,
+                "the pending copy was never read; the tap holds {:?}",
+                taken(&tap).map(|o| o.content)
+            );
+            assert!(taken(&tap).is_none(), "the take is ours");
+            assert_eq!(k.readouts().total, 2);
+            return;
+        }
+        panic!("the writer's hold never came before the read in five attempts");
     }
 
     /// With recording off, the update stream of two copies, the first read waiting while the second lands, is the

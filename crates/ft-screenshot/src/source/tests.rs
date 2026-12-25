@@ -100,7 +100,6 @@ fn topmost(h: HWND) -> bool {
 fn two_presses_make_two_pins_in_one_place_and_take_no_focus() {
     let mut b = Bench::new();
     assert!(!b.loading());
-    let foreground = unsafe { GetForegroundWindow() };
     b.desk.pin_clipboard(true, 0).unwrap();
     b.desk.pin_clipboard(true, 1).unwrap();
     assert!(b.loading());
@@ -115,7 +114,8 @@ fn two_presses_make_two_pins_in_one_place_and_take_no_focus() {
     assert_eq!(rects.len(), 2);
     assert_eq!(rects[0].1, rects[1].1);
     assert_eq!((rects[0].1.width(), rects[0].1.height()), (60, 20));
-    assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+    // Not compared with the foreground before the presses: any other window may take or lose it meanwhile.
+    assert!(!b.pins().contains(&unsafe { GetForegroundWindow() }), "a pin took the focus");
     assert!(b.notices.is_empty());
 }
 
