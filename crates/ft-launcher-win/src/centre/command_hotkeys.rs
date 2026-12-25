@@ -1,13 +1,13 @@
-//! PR 8: the 快捷键 page's command hotkeys (04-preferences' REQ-417 to REQ-419), under the summon and the history. A
-//! list of the rows (`{快捷键}　{目标}` and a mark when the target is gone or disabled or the hotkey unavailable), 新增…,
-//! 更改目标 and 删除; one recording field for the selected row, which is PR 5's field and recorder; and the target
-//! picker: 查找指令 and its matches, by 01's own search (entries and named actions; content actions never appear).
+//! The 指令快捷键 page (04-preferences' REQ-417 to REQ-419): every command hotkey with what it is bound to, and whether that
+//! is gone or disabled or the hotkey unavailable. A press on the keys records others in their place, one on the name leads
+//! to the command on 指令, and the menu at a row's end changes the command or deletes the hotkey. 添加… picks the
+//! command first, by 01's own search (entries and named actions; content actions never appear), then records.
 //!
 //! The page holds no value of its own. The rows come from the app's table through [`CommandHooks::current`], each
 //! edit goes back through [`CommandHooks::apply`], and a change of a row's hotkey goes through the 快捷键 page's own
-//! `HotkeysHooks::apply` with `Slot::Command`. 新增… picks the target first, then records the hotkey under
-//! `Slot::Command(Binding::NEW)`; the row exists once its hotkey is registered and saved.
-
+//! `HotkeysHooks::apply` with `Slot::Command`. A new one is recorded under `Slot::Command(Binding::NEW)`; the row exists
+//! once its hotkey is registered and saved. The 指令 page shows and records the hotkeys of one command through this module
+//! too.
 
 use std::cell::{Cell, RefCell};
 
@@ -16,14 +16,14 @@ use ft_launcher_core::catalog::EntryKey;
 use ft_launcher_core::session::{TargetKind, TargetState};
 use ft_prefs_core::table::{Binding, Row, Slot, Status};
 
+use ft_ui::centre::{KeyRow, PickRow, Sheet, SHEET};
+
 use super::kit::{self, Event, FieldText, Id, Item};
 use super::row_icons;
 
 pub const ID_LIST: Id = 202;
 pub const ID_ADD: Id = 203;
-pub const ID_RETARGET: Id = 204;
-pub const ID_REMOVE: Id = 205;
-pub const ID_FIELD: Id = 207;
+pub const ID_CANCEL: Id = 204;
 pub const ID_FIND: Id = 211;
 pub const ID_PICKS: Id = 212;
 
@@ -52,9 +52,8 @@ pub struct Pick {
 pub enum CommandEdit {
     /// 新增: the target picked and the hotkey recorded for it.
     Add(EntryKey, Hotkey),
-    /// 更改目标: the selected row's target becomes the picked one.
+    /// 更换指令: the row's target becomes the picked one.
     Retarget(Binding, EntryKey),
-    /// 删除: the selected row.
     Remove(Binding),
 }
 
@@ -82,46 +81,47 @@ pub struct CommandHooks {
     pub detach_input_method: bool,
 }
 
-/// What a notification in the block means.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the person did on the page, where that is not the page's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandSaid {
+    /// 添加…
     Add,
-    Retarget,
-    Remove,
-    /// The list's selection changed.
-    Selected,
-    /// The text in 查找指令 changed.
-    Find,
-    /// A match was selected in the picker.
-    Picked,
+    /// The keys of a row: others are recorded.
+    Record(Binding),
+    /// To the row's command on 指令, by its target.
+    Open(EntryKey),
+    /// The row's menu, at a point of the window.
+    Menu(Binding, (i32, i32)),
+    /// What a new hotkey is for.
+    Picked(Pick),
+    Retarget(Binding, EntryKey),
 }
 
-/// The block's texts.
+/// The page's texts.
 pub mod text {
     use ft_launcher_core::session::TargetKind;
 
     pub const TITLE: &str = "指令快捷键";
-    pub const NOTE: &str = "给任何条目或命名动作绑定全局快捷键；一个快捷键只对应一个指令。";
-    pub const ADD: &str = "新增…";
-    pub const RETARGET: &str = "更改目标";
-    pub const REMOVE: &str = "删除";
-    pub const FIELD: &str = "所选指令的快捷键";
-    pub const FIELD_NEW: &str = "新指令的快捷键";
+    pub const NOTE: &str = "在任何窗口按下，直接打开或执行。";
+    pub const ADD: &str = "添加…";
+    pub const PRESS: &str = "按下快捷键，Esc 取消";
+    pub const PICK_NEW: &str = "给哪个指令添加快捷键？";
+    pub const PICK_OTHER: &str = "换成哪个指令？";
+    pub const CANCEL: &str = "取消";
     pub const FIND: &str = "查找指令";
-    pub const EMPTY: &str = "还没有指令快捷键。";
-    pub const NO_MATCH: &str = "没有匹配的指令。";
-    pub const GONE_MARK: &str = "（目标已失效）";
-    pub const DISABLED_MARK: &str = "（已停用）";
-    pub const UNAVAILABLE_MARK: &str = "（不可用）";
-    pub const SELECT_ROW: &str = "请先在清单里选择一个指令快捷键。";
-    pub const SELECT_PICK: &str = "请先在查找结果里选择一个指令。";
+    pub const EMPTY: &str = "还没有快捷键";
+    pub const NO_MATCH: &str = "没有匹配的指令";
+    pub const MENU_RETARGET: &str = "更换指令…";
+    pub const MENU_REMOVE: &str = "删除快捷键";
+    pub const GONE: &str = "已经不存在，按下时只会提示失败。可以更换指令，或删除这个快捷键。";
+    pub const DISABLED: &str = "已停用，按下时只会提示失败。";
 
     /// The kind a match is, after its name in the picker.
     pub fn kind(k: TargetKind) -> &'static str {
         match k {
-            TargetKind::System => "条目",
-            TargetKind::UserItem => "自添条目",
-            TargetKind::Named => "命名动作",
+            TargetKind::System => "应用",
+            TargetKind::UserItem => "我添加的",
+            TargetKind::Named => "动作",
         }
     }
     /// A command row as the other texts name it (REQ-416 ①'s refusal, REQ-416 ③'s line).
@@ -133,46 +133,40 @@ pub mod text {
         format!("指令快捷键最多 {} 个。", ft_prefs_core::prefs::COMMAND_HOTKEY_CAP)
     }
     pub fn added(target: &str, hotkey: &str) -> String {
-        format!("已为「{target}」新增 {hotkey}。")
+        format!("已为「{target}」添加 {hotkey}。")
     }
     pub fn removed(hotkey: &str) -> String {
         format!("已删除 {hotkey}。")
     }
     pub fn retargeted(hotkey: &str, target: &str) -> String {
-        format!("已把 {hotkey} 的目标改为「{target}」。")
-    }
-    /// The status line while 新增 records.
-    pub fn press_for(target: &str) -> String {
-        format!("请按下「{target}」的快捷键…")
-    }
-    /// REQ-419: the selected row's line when its target is gone.
-    pub fn gone(target: &str) -> String {
-        format!("「{target}」已不存在：按下这个快捷键只会提示失败。可以更改目标或删除它。")
-    }
-    /// REQ-419 with REQ-425: the selected row's line when its target is disabled.
-    pub fn disabled(target: &str) -> String {
-        format!("「{target}」已停用：按下这个快捷键只会提示失败。")
+        format!("{hotkey} 现在对应「{target}」。")
     }
 }
 
+/// The choice of a command, over the window: for a new hotkey, or for the one of this row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choosing {
+    New,
+    For(Binding),
+}
+
 thread_local! {
-    /// The block's hooks, installed once by the app; without them the block shows no row and finds nothing.
+    /// The page's hooks, installed once by the app; without them the page shows no row and finds nothing.
     static HOOKS: Cell<Option<CommandHooks>> = const { Cell::new(None) };
     /// The rows the page last took from the app, in the table's order.
     static SHOWN: RefCell<Vec<CommandLine>> = const { RefCell::new(Vec::new()) };
     /// The picker's matches now, in the list's order.
     static PICKS: RefCell<Vec<Pick>> = const { RefCell::new(Vec::new()) };
-    /// The selected row, by binding, so a refresh keeps it.
-    static SELECTED: Cell<Option<Binding>> = const { Cell::new(None) };
-    /// The target a 新增 records for, from 新增… until its answer, a cancel or a page switch.
+    /// The target a new hotkey is recorded for, from the choice until the answer, a cancel or a page switch.
     static PENDING: RefCell<Option<Pick>> = const { RefCell::new(None) };
-    /// 查找指令, the match selected among [`PICKS`], and the status line.
+    static CHOOSING: Cell<Option<Choosing>> = const { Cell::new(None) };
+    /// 查找指令, the match marked among [`PICKS`], and why something was not done.
     static FIND: RefCell<FieldText> = const { RefCell::new(FieldText::new()) };
-    static PICKED: Cell<Option<usize>> = const { Cell::new(None) };
+    static MARKED: Cell<usize> = const { Cell::new(0) };
     static STATUS: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
-/// Installs the block's hooks. Called once, before the message loop.
+/// Installs the page's hooks. Called once, before the message loop.
 pub fn install(hooks: CommandHooks) {
     HOOKS.with(|h| h.set(Some(hooks)));
 }
@@ -192,7 +186,7 @@ pub fn shown_rows_are(lines: &[CommandLine]) -> bool {
     SHOWN.with(|s| s.borrow().as_slice() == lines)
 }
 
-/// How many rows the list has (the cap is checked before a 新增 records).
+/// How many rows the list has (the cap is checked before a new one is recorded).
 pub fn shown_count() -> usize {
     SHOWN.with(|s| s.borrow().len())
 }
@@ -202,7 +196,7 @@ pub fn shown_command(b: Binding) -> Option<CommandLine> {
     SHOWN.with(|s| s.borrow().iter().find(|c| c.binding == b).cloned())
 }
 
-/// The row of `b`, as `HotkeysNow::row` gives it for a command slot. The 新增 row has none.
+/// The row of `b`, as `HotkeysNow::row` gives it for a command slot. A new one has none.
 pub fn row_of(b: Binding) -> Option<Row> {
     shown_command(b).map(|c| c.row)
 }
@@ -217,8 +211,20 @@ pub fn label_of(b: Binding) -> String {
     text::label(&shown_command(b).map(|c| c.target).unwrap_or_default())
 }
 
-pub fn selected() -> Option<Binding> {
-    SELECTED.with(|s| s.get())
+/// The hotkeys of the command `key` names, in the table's order.
+pub fn lines_of(key: &EntryKey) -> Vec<CommandLine> {
+    SHOWN.with(|s| s.borrow().iter().filter(|c| c.target_key == *key).cloned().collect())
+}
+
+/// The keys of a hotkey by the name every text gives it (`Ctrl+Alt+K`), one by one.
+pub fn keycaps(name: &str) -> Vec<String> {
+    let (mut out, mut rest) = (Vec::new(), name);
+    while let Some((key, after)) = ["Ctrl", "Alt", "Shift", "Win"].iter().find_map(|k| rest.strip_prefix(k)?.strip_prefix('+').map(|after| (*k, after))) {
+        out.push(key.to_string());
+        rest = after;
+    }
+    out.push(rest.to_string());
+    out
 }
 
 pub fn pending() -> Option<Pick> {
@@ -229,116 +235,61 @@ pub fn set_pending(p: Option<Pick>) {
     PENDING.with(|c| *c.borrow_mut() = p);
 }
 
-/// The slot the field records: the 新增 row while a target waits, else the selected row, else the 新增 row (which
-/// records nothing without a target).
-pub fn field_slot() -> Slot {
-    match (pending(), selected()) {
-        (None, Some(b)) => Slot::Command(b),
-        _ => Slot::Command(Binding::NEW),
-    }
-}
-
 /// The page is gone: nothing of it is kept but the rows, which the app publishes again.
 pub fn forget() {
-    PICKS.with(|p| p.borrow_mut().clear());
-    PICKED.with(|p| p.set(None));
-    FIND.with(|f| f.borrow_mut().show(""));
-    STATUS.with(|s| s.borrow_mut().clear());
-    SELECTED.with(|s| s.set(None));
+    close();
+    say("");
     set_pending(None);
 }
 
-/// A row of the list: `{快捷键}　{目标}` and every mark that applies.
-pub fn row_text(c: &CommandLine) -> String {
-    let (main, marks) = row_parts(c);
-    format!("{main}{marks}")
+/// Why the hotkey is unavailable (REQ-416 ③), or nothing.
+pub fn hotkey_line(c: &CommandLine) -> String {
+    match c.row.status {
+        Status::Unavailable(why) => super::hotkeys::text::unavailable(&crate::hotkeys::text(c.row.stored), why),
+        Status::Registered(_) | Status::Yielded => String::new(),
+    }
 }
 
-/// A row's two parts: `{快捷键}　{目标}`, and its marks: the target's (gone or disabled), then the hotkey's (不可用).
-/// A clash is marked whatever the target's state.
-pub fn row_parts(c: &CommandLine) -> (String, String) {
-    let target = match c.state {
-        TargetState::Gone => text::GONE_MARK,
-        TargetState::Disabled => text::DISABLED_MARK,
+/// That the target is gone or disabled (REQ-419), or nothing.
+fn target_line(c: &CommandLine) -> &'static str {
+    match c.state {
+        TargetState::Gone => text::GONE,
+        TargetState::Disabled => text::DISABLED,
         TargetState::Ready => "",
-    };
-    let hotkey = if matches!(c.row.status, Status::Unavailable(_)) { text::UNAVAILABLE_MARK } else { "" };
-    (format!("{}\u{3000}{}", crate::hotkeys::text(c.row.stored), c.target), format!("{target}{hotkey}"))
-}
-
-/// Where `pick` is among the matches once chosen: its own place when the search lists it, else first.
-pub fn chosen_at(picks: &mut Vec<Pick>, pick: Pick) -> usize {
-    match picks.iter().position(|q| q.key == pick.key) {
-        Some(i) => i,
-        None => {
-            picks.insert(0, pick);
-            0
-        }
     }
 }
 
-/// A match of the picker: `{name}　{kind}`.
-pub fn pick_text(p: &Pick) -> String {
-    format!("{}\u{3000}{}", p.name, text::kind(p.kind))
-}
-
-/// The line under the field when nothing was said: the hotkey unavailable (REQ-416 ③), else the target gone or
-/// disabled (REQ-419), else nothing.
-pub fn state_line(c: &CommandLine) -> String {
-    match (c.row.status, c.state) {
-        (Status::Unavailable(why), _) => super::hotkeys::text::unavailable(&crate::hotkeys::text(c.row.stored), why),
-        (_, TargetState::Gone) => text::gone(&c.target),
-        (_, TargetState::Disabled) => text::disabled(&c.target),
-        (Status::Registered(_) | Status::Yielded, TargetState::Ready) => String::new(),
-    }
-}
-
-
-/// The page is entered: nothing selected or waiting from before, the rows as they stand, every named action in the
-/// picker (empty 查找指令).
+/// The page is entered: nothing waiting from before, the rows as they stand.
 pub fn enter() {
     forget();
     if let Some(lines) = hooks().and_then(|h| (h.current)()) {
         set_shown(lines);
     }
-    refresh_picks();
 }
 
-/// The rows published last are shown: the selected one stays selected if it is still there.
-pub fn refresh_list() {
-    if selected().is_some_and(|b| shown_command(b).is_none()) {
-        SELECTED.with(|s| s.set(None));
-    }
-}
-
-/// Selects the row of `b`.
-pub fn select(b: Binding) {
-    SELECTED.with(|s| s.set(Some(b)));
-    refresh_list();
-}
-
-/// The picker's matches for its text now; none is selected.
-pub fn refresh_picks() {
+/// The matches for the text now, the first marked.
+fn refresh_picks() {
     let text = FIND.with(|f| f.borrow().text().to_string());
     let picks = hooks().map(|h| (h.find)(&text)).unwrap_or_default();
     PICKS.with(|p| *p.borrow_mut() = picks);
-    PICKED.with(|p| p.set(None));
+    MARKED.with(|m| m.set(0));
 }
 
-/// The picker with `pick` chosen (REQ-425's 绑定快捷键): 查找指令 holds its name and the match is selected; a target the
-/// search does not list (a disabled entry) is put first.
-pub fn choose(pick: Pick) {
-    set_find(&pick.name);
+/// The list to choose a command from comes up: for the row of `b`, or for a new hotkey.
+pub fn choose(b: Option<Binding>) {
+    CHOOSING.with(|c| c.set(Some(b.map_or(Choosing::New, Choosing::For))));
+    FIND.with(|f| f.borrow_mut().show(""));
     refresh_picks();
-    let at = PICKS.with(|p| chosen_at(&mut p.borrow_mut(), pick));
-    PICKED.with(|p| p.set(Some(at)));
+    super::focus_on(ID_FIND);
 }
 
-/// The match selected in the picker.
-pub fn picked() -> Option<Pick> {
-    PICKED.with(|p| p.get()).and_then(|i| PICKS.with(|p| p.borrow().get(i).cloned()))
+fn close() {
+    CHOOSING.with(|c| c.set(None));
+    PICKS.with(|p| p.borrow_mut().clear());
+    FIND.with(|f| f.borrow_mut().show(""));
 }
 
+/// Why something was not done, on the page or beside the command's hotkeys on 指令.
 pub fn say(t: &str) {
     STATUS.with(|s| *s.borrow_mut() = t.to_string());
 }
@@ -347,80 +298,101 @@ pub fn status_text() -> String {
     STATUS.with(|s| s.borrow().clone())
 }
 
-pub fn set_find(t: &str) {
-    FIND.with(|f| f.borrow_mut().show(t));
+/// Match `i` is chosen: the list closes.
+fn picked(i: usize) -> Option<CommandSaid> {
+    let pick = PICKS.with(|p| p.borrow().get(i).cloned())?;
+    let choosing = CHOOSING.with(|c| c.get())?;
+    close();
+    Some(match choosing {
+        Choosing::New => CommandSaid::Picked(pick),
+        Choosing::For(b) => CommandSaid::Retarget(b, pick.key),
+    })
 }
 
-/// What `event` means in the block; `None` when it is not the block's. A match selected in the picker is the block's
-/// own; Esc in 查找指令 clears it.
+/// What `event` means on the page; `None` when it was the page's own, or nothing.
 pub fn said(event: &Event) -> Option<CommandSaid> {
+    // The hotkey being recorded for a command just chosen stands first and is no row of the table yet.
+    let row = |r: usize| SHOWN.with(|s| s.borrow().get(r.checked_sub(usize::from(pending().is_some()))?).cloned());
     match event {
         Event::Click(ID_ADD) => Some(CommandSaid::Add),
-        Event::Click(ID_RETARGET) => Some(CommandSaid::Retarget),
-        Event::Click(ID_REMOVE) => Some(CommandSaid::Remove),
-        Event::Select(ID_LIST, row) => {
-            let b = SHOWN.with(|s| s.borrow().get(*row).map(|c| c.binding));
-            SELECTED.with(|s| s.set(b));
-            Some(CommandSaid::Selected)
+        Event::Select(ID_LIST, r) => {
+            let c = row(*r)?;
+            if c.state == TargetState::Gone {
+                // There is no command to lead to: what is left is to choose another.
+                choose(Some(c.binding));
+                return None;
+            }
+            Some(CommandSaid::Open(c.target_key))
         }
+        Event::Press(ID_LIST, r) => row(*r).map(|c| CommandSaid::Record(c.binding)),
+        Event::Menu { id: ID_LIST, row: r, at } => row(*r).map(|c| CommandSaid::Menu(c.binding, *at)),
         Event::Typed(ID_FIND, text) => {
             FIND.with(|f| f.borrow_mut().typed(text.clone()));
-            Some(CommandSaid::Find)
+            refresh_picks();
+            None
         }
         Event::Escape(ID_FIND) => {
-            set_find("");
-            Some(CommandSaid::Find)
+            if FIND.with(|f| f.borrow().text().is_empty()) {
+                close();
+            } else {
+                FIND.with(|f| f.borrow_mut().show(""));
+                refresh_picks();
+            }
+            None
         }
-        Event::Select(ID_PICKS, row) => {
-            PICKED.with(|p| p.set(Some(*row)));
-            Some(CommandSaid::Picked)
+        Event::Choose(ID_PICKS, r) => {
+            MARKED.with(|m| m.set(*r));
+            None
+        }
+        Event::Select(ID_PICKS, r) => picked(*r),
+        Event::Enter(ID_FIND) => picked(MARKED.with(|m| m.get())),
+        Event::Click(ID_CANCEL) | Event::Escape(SHEET) => {
+            close();
+            None
         }
         _ => None,
     }
 }
 
-/// The line under the field: a refusal said now, else the selected row's state.
-pub fn reason_text(said: Option<&str>) -> String {
-    match (field_slot(), said) {
-        (_, Some(t)) => t.to_string(),
-        (Slot::Command(b), None) if b != Binding::NEW => shown_command(b).as_ref().map(state_line).unwrap_or_default(),
-        _ => String::new(),
-    }
+/// 添加…, at the end of the page's title.
+pub fn lead() -> kit::Button {
+    kit::strong_if(ID_ADD, text::ADD, true)
 }
 
-/// What the field shows: the prompt while recording, else the selected row's hotkey, else nothing.
-pub fn field_part(recording: bool) -> String {
-    if recording {
-        return super::hotkeys::text::RECORDING.to_string();
-    }
-    match field_slot() {
-        Slot::Command(b) if b != Binding::NEW => shown_command(b).map(|c| crate::hotkeys::text(c.row.stored)).unwrap_or_default(),
-        _ => String::new(),
-    }
-}
-
-/// The block: the rows with their buttons, the field for the selected row (or the 新增 that waits), the picker and
-/// the status line. `recording`: the field records now; `said`: a refusal said on its line.
-pub fn items(recording: bool, said: Option<&str>, out: &mut Vec<Item>) {
-    out.push(kit::note(text::NOTE));
-    let rows: Vec<kit::Row> = SHOWN.with(|s| {
-        s.borrow()
-            .iter()
-            .map(|c| {
-                let (first, mark) = row_parts(c);
-                kit::Row { first, mark, icon: Some(row_icons::of(&c.target_key)), ..kit::Row::default() }
-            })
-            .collect()
+/// The page: the hotkeys, the one being recorded in its place. `recording`: the slot whose keys are waited for; `said`: why
+/// the last ones were refused, and for which slot.
+pub fn items(recording: Option<Slot>, said: Option<(Slot, &str)>, out: &mut Vec<Item>) {
+    let refused = |b: Binding| said.filter(|(s, _)| *s == Slot::Command(b)).map(|(_, t)| t.to_string());
+    let waits = |b: Binding| (recording == Some(Slot::Command(b))).then(|| text::PRESS.to_string());
+    let new = pending().map(|p| {
+        let why = refused(Binding::NEW);
+        KeyRow { icon: Some(row_icons::of(&p.key)), name: p.name, warns: why.is_some(), note: why.unwrap_or_default(), keys: Vec::new(), recording: Some(text::PRESS.to_string()) }
     });
-    let row = selected().and_then(|b| SHOWN.with(|s| s.borrow().iter().position(|c| c.binding == b)));
-    out.push(kit::list(ID_LIST, rows, row, 5, text::EMPTY));
-    out.push(Item::Hotkey { id: ID_FIELD, label: (if pending().is_some() { text::FIELD_NEW } else { text::FIELD }).to_string(), text: field_part(recording), recording });
-    out.push(kit::warn(&reason_text(said)));
-    FIND.with(|f| out.push(f.borrow().wide(ID_FIND, text::FIND, "")));
-    let picks: Vec<kit::Row> = PICKS.with(|p| p.borrow().iter().map(|p| kit::Row { first: p.name.clone(), mark: text::kind(p.kind).to_string(), icon: Some(row_icons::of(&p.key)), ..kit::Row::default() }).collect());
-    out.push(kit::list(ID_PICKS, picks, PICKED.with(|p| p.get()), 5, text::NO_MATCH));
-    out.push(kit::buttons([kit::button(ID_ADD, text::ADD), kit::button_if(ID_RETARGET, text::RETARGET, row.is_some()), kit::button_if(ID_REMOVE, text::REMOVE, row.is_some())]));
+    let row = |c: &CommandLine| {
+        // Both, when both are so: another hotkey alone would not make the row work.
+        let note = refused(c.binding).unwrap_or_else(|| hotkey_line(c)) + target_line(c);
+        KeyRow { icon: Some(row_icons::of(&c.target_key)), name: c.target.clone(), warns: !note.is_empty(), note, keys: keycaps(&crate::hotkeys::text(c.row.stored)), recording: waits(c.binding) }
+    };
+    let rows = new.into_iter().chain(SHOWN.with(|s| s.borrow().iter().map(row).collect::<Vec<_>>())).collect();
+    out.push(kit::note(text::NOTE));
     out.push(kit::warn(&status_text()));
+    out.push(Item::Keys { id: ID_LIST, rows, empty: text::EMPTY.to_string() });
+}
+
+/// The list a command is chosen from, while it is up.
+pub fn sheet() -> Option<Sheet> {
+    let choosing = CHOOSING.with(|c| c.get())?;
+    let rows: Vec<PickRow> = PICKS.with(|p| p.borrow().iter().map(|p| PickRow { icon: Some(row_icons::of(&p.key)), name: p.name.clone(), note: text::kind(p.kind).to_string(), ..PickRow::default() }).collect());
+    Some(Sheet::Pick {
+        id: ID_PICKS,
+        title: (if choosing == Choosing::New { text::PICK_NEW } else { text::PICK_OTHER }).to_string(),
+        field: Some(FIND.with(|f| f.borrow().wide(ID_FIND, "", text::FIND))),
+        selected: (!rows.is_empty()).then(|| MARKED.with(|m| m.get())),
+        rows: std::rc::Rc::new(rows),
+        empty: text::NO_MATCH.to_string(),
+        said: String::new(),
+        buttons: vec![kit::button(ID_CANCEL, text::CANCEL)],
+    })
 }
 
 #[cfg(test)]
@@ -440,39 +412,35 @@ mod tests {
     }
 
     #[test]
-    fn the_block_texts_are_the_designs() {
-        assert_eq!((text::TITLE, text::ADD, text::RETARGET, text::REMOVE, text::FIND), ("指令快捷键", "新增…", "更改目标", "删除", "查找指令"));
-        assert_eq!(text::NOTE, "给任何条目或命名动作绑定全局快捷键；一个快捷键只对应一个指令。");
+    fn the_texts() {
         assert_eq!(text::full(), "指令快捷键最多 100 个。");
-        assert_eq!(text::added("锁屏", "Ctrl+Alt+L"), "已为「锁屏」新增 Ctrl+Alt+L。");
-        assert_eq!(text::removed("Ctrl+Alt+L"), "已删除 Ctrl+Alt+L。");
-        assert_eq!(text::retargeted("Ctrl+Alt+L", "睡眠"), "已把 Ctrl+Alt+L 的目标改为「睡眠」。");
-        assert_eq!(text::press_for("锁屏"), "请按下「锁屏」的快捷键…");
-        assert_eq!(text::gone("X.EXE"), "「X.EXE」已不存在：按下这个快捷键只会提示失败。可以更改目标或删除它。");
-        assert_eq!(text::disabled("X"), "「X」已停用：按下这个快捷键只会提示失败。");
-        assert_eq!((text::kind(TargetKind::System), text::kind(TargetKind::UserItem), text::kind(TargetKind::Named)), ("条目", "自添条目", "命名动作"));
+        assert_eq!(text::added("锁屏", "Ctrl+Alt+L"), "已为「锁屏」添加 Ctrl+Alt+L。");
+        assert_eq!(text::retargeted("Ctrl+Alt+L", "睡眠"), "Ctrl+Alt+L 现在对应「睡眠」。");
+        assert_eq!(keycaps("Ctrl+Alt+L"), ["Ctrl", "Alt", "L"]);
+        assert_eq!(keycaps("F5"), ["F5"]);
+        assert_eq!(keycaps("Shift+小键盘 +"), ["Shift", "小键盘 +"], "a key whose own name has a plus stays whole");
+        assert_eq!(keycaps("Win++"), ["Win", "+"]);
     }
 
-    /// REQ-419: a row whose target is gone or disabled is marked and stays; an unavailable hotkey is marked too.
+    /// What a row says: the hotkey's state (D11's clash names the summon), then the target's (REQ-419), both when both are
+    /// so; a hotkey handed to the program in front is held.
     #[test]
-    fn each_row_says_its_target_and_its_mark() {
-        assert_eq!(row_text(&line(held(), TargetState::Ready)), "Ctrl+Alt+L\u{3000}锁屏");
-        assert_eq!(row_text(&line(held(), TargetState::Gone)), "Ctrl+Alt+L\u{3000}锁屏（目标已失效）");
-        assert_eq!(row_text(&line(held(), TargetState::Disabled)), "Ctrl+Alt+L\u{3000}锁屏（已停用）");
-        assert_eq!(row_text(&line(Status::Unavailable(Why::SameAs(Slot::Summon)), TargetState::Ready)), "Ctrl+Alt+L\u{3000}锁屏（不可用）");
-        assert_eq!(row_text(&line(Status::Unavailable(Why::SameAs(Slot::Summon)), TargetState::Gone)), "Ctrl+Alt+L\u{3000}锁屏（目标已失效）（不可用）");
-        assert_eq!(row_text(&line(Status::Yielded, TargetState::Ready)), "Ctrl+Alt+L\u{3000}锁屏", "handed to the program in front: held");
-        let p = Pick { key: EntryKey::new("action|lock"), name: "锁屏".to_string(), kind: TargetKind::Named };
-        assert_eq!(pick_text(&p), "锁屏\u{3000}命名动作");
-    }
-
-    /// The line under the field: the hotkey's state first (D11's clash names the summon), then the target's.
-    #[test]
-    fn the_line_says_the_hotkey_then_the_target() {
-        assert_eq!(state_line(&line(held(), TargetState::Ready)), "");
-        assert_eq!(state_line(&line(Status::Unavailable(Why::SameAs(Slot::Summon)), TargetState::Gone)), "与呼出快捷键相同，现在不可用。请录制另一个快捷键。");
-        assert_eq!(state_line(&line(held(), TargetState::Gone)), text::gone("锁屏"));
-        assert_eq!(state_line(&line(Status::Yielded, TargetState::Disabled)), text::disabled("锁屏"));
+    fn a_row_says_the_hotkey_then_the_target() {
+        let says = |status, state| {
+            set_shown(vec![line(status, state)]);
+            let mut out = Vec::new();
+            items(None, None, &mut out);
+            out.into_iter().find_map(|i| if let Item::Keys { rows, .. } = i { Some((rows[0].note.clone(), rows[0].warns)) } else { None }).expect("the row")
+        };
+        let clash = Status::Unavailable(Why::SameAs(Slot::Summon));
+        let why = "与呼出快捷键相同，现在不可用。请录制另一个快捷键。";
+        assert_eq!(says(held(), TargetState::Ready), (String::new(), false));
+        assert_eq!(says(Status::Yielded, TargetState::Ready), (String::new(), false));
+        assert_eq!(says(clash, TargetState::Ready), (why.to_string(), true));
+        assert_eq!(says(clash, TargetState::Gone), (format!("{why}{}", text::GONE), true));
+        assert_eq!(says(clash, TargetState::Disabled), (format!("{why}{}", text::DISABLED), true));
+        assert_eq!(says(held(), TargetState::Gone), (text::GONE.to_string(), true));
+        assert_eq!(says(Status::Yielded, TargetState::Disabled), (text::DISABLED.to_string(), true));
     }
 
     /// The rows published name a command slot for the other texts, and the recorder's `ours` sees their hotkeys.
@@ -486,14 +454,58 @@ mod tests {
         assert!(!holds(Hotkey { shift: true, ..K }));
         assert_eq!(row_of(c.binding), Some(c.row));
         assert_eq!(row_of(Binding::NEW), None);
-        assert_eq!(field_slot(), Slot::Command(Binding::NEW), "nothing selected");
-        SELECTED.with(|s| s.set(Some(c.binding)));
-        assert_eq!(field_slot(), Slot::Command(c.binding));
+        assert_eq!(lines_of(&c.target_key), [c.clone()]);
+        assert!(lines_of(&EntryKey::new("action|sleep")).is_empty());
+
+        // A press on a row's parts, with one being recorded for a new command before it.
+        let rows = |out: &[Item]| out.iter().find_map(|i| if let Item::Keys { rows, .. } = i { Some(rows.clone()) } else { None }).expect("the hotkeys");
+        let drawn = |recording, said| {
+            let mut out = Vec::new();
+            items(recording, said, &mut out);
+            rows(&out)
+        };
+        assert_eq!(said(&Event::Press(ID_LIST, 0)), Some(CommandSaid::Record(c.binding)));
+        assert_eq!(drawn(None, None).iter().map(|r| (r.name.as_str(), r.keys.len(), r.recording.is_some())).collect::<Vec<_>>(), [("锁屏", 3, false)]);
+        assert!(drawn(Some(Slot::Command(c.binding)), None)[0].recording.is_some());
         set_pending(Some(Pick { key: EntryKey::new("action|sleep"), name: "睡眠".to_string(), kind: TargetKind::Named }));
-        assert_eq!(field_slot(), Slot::Command(Binding::NEW), "a 新增 records for its target");
+        let two = drawn(Some(Slot::Command(Binding::NEW)), Some((Slot::Command(Binding::NEW), "x")));
+        assert_eq!(two.iter().map(|r| (r.name.as_str(), r.note.as_str(), r.recording.is_some())).collect::<Vec<_>>(), [("睡眠", "x", true), ("锁屏", "", false)]);
+        assert_eq!((said(&Event::Press(ID_LIST, 0)), said(&Event::Select(ID_LIST, 1))), (None, Some(CommandSaid::Open(c.target_key.clone()))));
         forget();
         set_shown(Vec::new());
-        assert_eq!(field_slot(), Slot::Command(Binding::NEW));
+        assert!(pending().is_none() && sheet().is_none());
+    }
+
+    /// REQ-417: the command is looked for and chosen in a list over the page: for a new hotkey, or in the place of a
+    /// row's. Esc empties the box, then closes the list.
+    #[test]
+    fn a_command_is_chosen_for_a_new_hotkey_or_for_a_row_s() {
+        fn find(text: &str) -> Vec<Pick> {
+            let all = [(Named::Lock, "锁屏"), (Named::ShutDown, "关机")];
+            all.iter().filter(|(_, n)| n.contains(text)).map(|(k, n)| Pick { key: EntryKey::for_named(*k), name: (*n).to_string(), kind: TargetKind::Named }).collect()
+        }
+        install(CommandHooks { current: || None, find, apply: |_| unreachable!(), detach_input_method: false });
+        let shown = || sheet().map(|s| if let Sheet::Pick { rows, selected, .. } = s { (rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>(), selected) } else { panic!() });
+        let lock = Pick { key: EntryKey::for_named(Named::Lock), name: "锁屏".to_string(), kind: TargetKind::Named };
+        assert_eq!(shown(), None);
+        choose(None);
+        assert_eq!(shown(), Some((vec!["锁屏".to_string(), "关机".to_string()], Some(0))));
+        said(&Event::Choose(ID_PICKS, 1));
+        said(&Event::Typed(ID_FIND, "锁".into()));
+        assert_eq!(shown(), Some((vec!["锁屏".to_string()], Some(0))), "the first found is marked");
+        assert_eq!(said(&Event::Enter(ID_FIND)), Some(CommandSaid::Picked(lock.clone())));
+        assert_eq!(shown(), None);
+        let b = row_binding();
+        choose(Some(b));
+        assert_eq!(said(&Event::Select(ID_PICKS, 0)), Some(CommandSaid::Retarget(b, lock.key)));
+        choose(None);
+        said(&Event::Typed(ID_FIND, "没有".into()));
+        assert_eq!(shown(), Some((vec![], None)));
+        assert_eq!(said(&Event::Enter(ID_FIND)), None, "nothing to choose");
+        said(&Event::Escape(ID_FIND));
+        assert_eq!(shown().map(|s| s.0.len()), Some(2));
+        said(&Event::Escape(ID_FIND));
+        assert_eq!(shown(), None);
     }
 
     /// A binding the table gave: the first row of a table with one command row.
@@ -519,36 +531,17 @@ mod tests {
         t.commands()[0].binding
     }
 
-    /// A row's marks: the target's and the hotkey's both, each whole; the main part is cut first.
+    /// REQ-425's 绑定快捷键: what is recorded for a row is its key, name and kind; for a content action nothing is.
     #[test]
-    fn every_mark_that_applies_is_drawn_whole() {
-        let clash = Status::Unavailable(Why::SameAs(Slot::Summon));
-        assert_eq!(row_parts(&line(clash, TargetState::Gone)).1, "（目标已失效）（不可用）", "a clash is not hidden by a gone target");
-        assert_eq!(row_parts(&line(clash, TargetState::Disabled)).1, "（已停用）（不可用）");
-        assert_eq!(row_parts(&line(held(), TargetState::Ready)).1, "");
-        assert_eq!(row_parts(&line(held(), TargetState::Gone)).0, "Ctrl+Alt+L\u{3000}锁屏");
-    }
-
-    /// REQ-425's 绑定快捷键 hands 快捷键 the row's key, name and kind; a content action hands nothing. The target is
-    /// chosen where the search lists it, else put first (a disabled entry, which the search leaves out).
-    #[test]
-    fn bind_hands_over_the_rows_target_and_the_picker_chooses_it() {
+    fn a_hotkey_is_recorded_for_the_row_s_command() {
         use ft_prefs_core::commands::{rows, Inputs};
         let name = |hk: Hotkey| format!("vk{}", hk.virtual_key);
         let set = ft_launcher_core::search::SearchSet::default();
         let (user, actions, prefs) = (ft_launcher_core::user::UserData::default(), Default::default(), Default::default());
         let rows = rows(&Inputs { entries: &set, user: &user, actions: &actions, prefs: &prefs, runs: |_| true, hotkey_name: &name });
         let row = |n: &str| rows.iter().find(|r| r.name == n).unwrap_or_else(|| panic!("{n}"));
-        let shut = super::super::commands::bind_pick(row("关机")).expect("a named action can be bound");
+        let shut = super::super::commands::pick_of(row("关机")).expect("a named action can be bound");
         assert_eq!(shut, Pick { key: EntryKey::for_named(Named::ShutDown), name: "关机".to_string(), kind: TargetKind::Named });
-        assert_eq!(super::super::commands::bind_pick(row("打开网址")), None, "a content action cannot");
-        let lock = Pick { key: EntryKey::for_named(Named::Lock), name: "锁屏".to_string(), kind: TargetKind::Named };
-        let mut picks = vec![lock.clone(), shut.clone()];
-        assert_eq!(chosen_at(&mut picks, shut.clone()), 1, "listed: its own place");
-        assert_eq!(picks.len(), 2);
-        let mut picks = vec![lock.clone()];
-        assert_eq!(chosen_at(&mut picks, shut.clone()), 0, "not listed: first");
-        assert_eq!(picks, vec![shut, lock]);
+        assert_eq!(super::super::commands::pick_of(row("打开网址")), None, "a content action cannot");
     }
-
 }
