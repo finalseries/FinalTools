@@ -62,25 +62,20 @@ impl Selection {
 }
 
 /// Where pictures are to go: after a line. Reading them takes a moment, and the note may change meanwhile, so the line is
-/// named by its id, and what the note was like is kept with it.
+/// named by its id, and when it was named is kept with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spot {
     line: LineId,
-    seen: Seen,
-    /// The caret goes to after the pictures if the note and what is selected are still as they were seen.
-    caret: bool,
+    /// [`Editor::revision`] then.
+    revision: u64,
+    /// `Editor::acts` then. The caret goes to after the pictures if the user has done nothing since.
+    acts: Option<u64>,
 }
-
-/// A version of the note, and what was selected in it.
-type Seen = (u64, Selection);
 
 impl Spot {
     /// The same line, and the caret stays where it is.
     pub fn without_caret(self) -> Spot {
-        Spot {
-            caret: false,
-            ..self
-        }
+        Spot { acts: None, ..self }
     }
 }
 
@@ -143,10 +138,10 @@ pub struct Editor {
     open: bool,
     written: bool,
     revision: u64,
-    /// The lines that [`Editor::insert_pictures`] made: the line of their spot, and the version of the note they came with.
-    arrived: HashMap<LineId, (LineId, u64)>,
-    /// The caret was last brought along by pictures: from what was seen when they were asked for to what is now.
-    followed: Option<(Seen, Seen)>,
+    /// How often the user has changed the note or what is selected. Pictures that come in are not counted.
+    acts: u64,
+    /// The lines that [`Editor::insert_pictures`] made, and the revision they came with.
+    arrived: HashMap<LineId, u64>,
     new_id: NewId,
 }
 
@@ -174,8 +169,8 @@ impl Editor {
             open: false,
             written: true,
             revision: 0,
+            acts: 0,
             arrived: HashMap::new(),
-            followed: None,
             new_id,
         }
     }
@@ -208,7 +203,9 @@ impl Editor {
 
     /// Moves the caret, or selects. A place that does not exist becomes the nearest one before it.
     pub fn select(&mut self, selection: Selection) {
-        self.selection = Selection::new(self.clamp(selection.anchor), self.clamp(selection.caret));
+        let selection = Selection::new(self.clamp(selection.anchor), self.clamp(selection.caret));
+        self.acts += u64::from(selection != self.selection);
+        self.selection = selection;
         self.open = false;
     }
 
@@ -456,8 +453,8 @@ impl Editor {
     pub fn spot_after(&self, line: usize) -> Spot {
         Spot {
             line: self.lines[line.min(self.lines.len() - 1)].id,
-            seen: (self.revision, self.selection),
-            caret: true,
+            revision: self.revision,
+            acts: Some(self.acts),
         }
     }
 
@@ -465,8 +462,8 @@ impl Editor {
     /// line is gone. What is selected stays. The answer is where the new lines are.
     ///
     /// When the user has done something since the spot was taken, the caret and what is selected stay with their
-    /// lines, and the pictures do not get between the selected ones. Other pictures that came in for the same spot are
-    /// nothing the user has done. These go after them, as they were asked for later.
+    /// lines, and the pictures do not get between the selected ones. Pictures that were asked for earlier come in earlier:
+    /// those that have come to this place since stay in front of these.
     pub fn insert_pictures(
         &mut self,
         spot: Spot,
@@ -478,15 +475,15 @@ impl Editor {
         if count == 0 {
             return Ok(at..at);
         }
-        let now = (self.revision, self.selection);
-        let follows = spot.caret && (spot.seen == now || self.followed == Some((spot.seen, now)));
+        let acts = self.acts;
+        let follows = spot.acts == Some(acts);
         let (from, to) = self.selection.ends();
         if !follows && from.line < at && at <= to.line {
             at = to.line + 1;
         }
         let since = |line: &Line| {
             let arrived = self.arrived.get(&line.id);
-            arrived.is_some_and(|(line, with)| *line == spot.line && *with > spot.seen.0)
+            arrived.is_some_and(|with| *with > spot.revision)
         };
         at += self.lines[at..].iter().take_while(|l| since(l)).count();
         self.step(None, |e, out| {
@@ -500,9 +497,9 @@ impl Editor {
         })?;
         self.written = true;
         for line in &self.lines[at..at + count] {
-            self.arrived.insert(line.id, (spot.line, self.revision));
+            self.arrived.insert(line.id, self.revision);
         }
-        self.followed = follows.then_some((spot.seen, (self.revision, self.selection)));
+        self.acts = acts;
         Ok(at..at + count)
     }
 
@@ -628,6 +625,7 @@ impl Editor {
         self.selection = step.before;
         self.redo.push(step);
         self.revision += 1;
+        self.acts += 1;
         self.open = false;
         true
     }
@@ -643,6 +641,7 @@ impl Editor {
         self.selection = step.after;
         self.undo.push(step);
         self.revision += 1;
+        self.acts += 1;
         self.open = false;
         true
     }
@@ -664,6 +663,7 @@ impl Editor {
             self.selection = before;
             return Err(TooLong);
         }
+        self.acts += u64::from(!changes.is_empty() || self.selection != before);
         if changes.is_empty() {
             self.open &= self.selection == before;
             return Ok(());

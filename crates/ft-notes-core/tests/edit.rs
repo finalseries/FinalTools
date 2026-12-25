@@ -536,6 +536,23 @@ fn req_1116_pictures_for_one_place_keep_their_order() {
         e.insert_pictures(spots[2], vec![picture(4)]).unwrap();
         assert_eq!(show(&e), after);
     }
+    // The third is asked for when only the first has come, and the caret is beside that.
+    let mut e = editor(&["a|", "b"]);
+    let two = [e.spot(), e.spot()];
+    e.insert_pictures(two[0], vec![picture(1)]).unwrap();
+    let third = e.spot();
+    e.insert_pictures(two[1], vec![picture(2)]).unwrap();
+    e.insert_pictures(third, vec![picture(3)]).unwrap();
+    assert_eq!(show(&e), ["a", "<1>", "<2>", "<3>|", "b"]);
+    // The user types after asking for the first, and does nothing after asking for the second.
+    let mut e = editor(&["a|", "b"]);
+    let first = e.spot();
+    e.type_text("x").unwrap();
+    let second = e.spot();
+    e.insert_pictures(first, vec![picture(1)]).unwrap();
+    assert_eq!(show(&e), ["ax|", "<1>", "b"]);
+    e.insert_pictures(second, vec![picture(2)]).unwrap();
+    assert_eq!(show(&e), ["ax", "<1>", "<2>|", "b"]);
     // One that is asked for afterwards goes where it says.
     let mut e = editor(&["a|", "b"]);
     e.insert_pictures(e.spot(), vec![picture(1)]).unwrap();
