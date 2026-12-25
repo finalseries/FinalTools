@@ -24,9 +24,14 @@ if ($env:GITHUB_EVENT_NAME -ne 'pull_request') {
     exit 0
 }
 
+$null = git rev-parse --verify --quiet 'HEAD^2' 2>$null
+if ($LASTEXITCODE -ne 0) {
+    Out-Result $true 'HEAD is not the merge of the request into its base'
+    exit 0
+}
 $files = @(git diff --name-only HEAD^1 HEAD 2>$null)
 if ($LASTEXITCODE -ne 0) {
-    Out-Result $true "the changed files cannot be listed: $files"
+    Out-Result $true 'the changed files cannot be listed'
     exit 0
 }
 if ($files.Count -eq 0) {
@@ -36,6 +41,13 @@ if ($files.Count -eq 0) {
 Write-Host "changed files:"
 $files | ForEach-Object { Write-Host "  $_" }
 
+# Where a file can be named: sources, tests, manifests, build scripts, scripts.
+$scanned = @('crates', 'src', 'tests', 'examples', 'scripts', 'build.rs', 'Cargo.toml')
+function Find-Mention([string] $needle) {
+    $hits = @(git grep -i -l -F -e $needle -- @scanned 2>$null)
+    if ($hits.Count -gt 0) { return $hits[0] } else { return $null }
+}
+
 # Inert by place: documentation and licence files, never under specs/ or .github/.
 $inertPath = '^(docs/.*|[^/]+\.md|LICENSE[^/]*|NOTICE|\.gitignore|\.gitattributes)$'
 $live = @()
@@ -44,11 +56,15 @@ foreach ($f in $files) {
         $live += "$f (not a documentation file)"
         continue
     }
-    # Inert by name: nothing that is built or tested mentions the file's name.
-    $name = [System.IO.Path]::GetFileName($f)
-    $mentions = @(git grep -i -l -F -e $name -- crates src tests examples scripts build.rs Cargo.toml 2>$null)
-    if ($mentions.Count -gt 0) {
-        $live += "$f (named in $($mentions[0]))"
+    # Inert by name: nothing scanned names the file. A literal path names it as a whole (with either separator);
+    # a path built from pieces names its file or one of its folders as a quoted word.
+    $parts = $f -split '/'
+    $needles = @($f, ($parts -join '\'), ($parts -join '\\'))
+    foreach ($part in $parts) { $needles += "`"$part`""; $needles += "'$part'" }
+    $named = $null
+    foreach ($needle in $needles) {
+        $named = Find-Mention $needle
+        if ($named) { $live += "$f (`"$needle`" is in $named)"; break }
     }
 }
 if ($live.Count -gt 0) {
