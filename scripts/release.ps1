@@ -13,16 +13,20 @@
 #   1. the working tree is clean; the version is read from Cargo.toml ([package] version);
 #   2. the tag v<version> points at HEAD, exists on finalseries/FinalTools, and the commit it names there (the peeled
 #      tag) is HEAD. -SkipTagCheck skips this for a local dry run; it is refused together with -Publish;
-#   3. build both binaries in release mode offline with the committed lockfile, the C runtime linked in, using Cargo's
+#   3. with -Publish: the latest push run of the `tests` workflow for HEAD on main (`gh run list --event push`) has
+#      concluded `success`. The script stops, saying which it is, when that run cannot be read, when there is none,
+#      when it has not finished, or when it ended with anything but success. No switch skips this; a run without
+#      -Publish does not do it;
+#   4. build both binaries in release mode offline with the committed lockfile, the C runtime linked in, using Cargo's
 #      reported artifacts;
-#   4. unless -SkipTests: the launcher binary's own tests (src\gate.rs tripwires) and the pure crates' tests, offline;
-#   5. both version resources, acceptance markers, no C runtime DLL needed, and the helper import table (also available
+#   5. unless -SkipTests: the launcher binary's own tests (src\gate.rs tripwires) and the pure crates' tests, offline;
+#   6. both version resources, acceptance markers, no C runtime DLL needed, and the helper import table (also available
 #      via -CheckBinaries);
-#   6. Inno Setup (ISCC.exe: $env:FINALTOOLS_ISCC, then its uninstall entry's InstallLocation under HKCU and HKLM,
+#   7. Inno Setup (ISCC.exe: $env:FINALTOOLS_ISCC, then its uninstall entry's InstallLocation under HKCU and HKLM,
 #      then the default user and machine folders) compiles installer\FinalTools.iss into
 #      <OutDir>\FinalTools-<version>-Setup.exe, with the brand icon decoded from assets\brand\app-icon.ico.b64;
-#   7. <OutDir>\SHA256SUMS.txt (sha256sum format), and the installer's version resource reads back as <version>;
-#   8. the update manifest <OutDir>\FinalTools-update.json (the owner's decisions 8, 9 and 18 of 2026-12-18): the
+#   8. <OutDir>\SHA256SUMS.txt (sha256sum format), and the installer's version resource reads back as <version>;
+#   9. the update manifest <OutDir>\FinalTools-update.json (the owner's decisions 8, 9 and 18 of 2026-12-18): the
 #      signing line `v1\n<version>\n<file>\n<size>\n<sha256>\n` signed with ECDSA P-256 over SHA-256, the signature
 #      in the 64-byte r||s form `BCryptVerifySignature` takes. The private key is read from the owner's 1Password with
 #      exactly one `op read` (each call asks the owner), imported into memory as a PKCS#8 blob, used, and cleared;
@@ -30,7 +34,7 @@
 #      `PUBLIC_KEY_HEX` in crates\ft-update-core\src\key.rs; the script stops on any difference. -SkipSign skips the
 #      manifest for a local dry run; it is refused together with -Publish. Optional -MinimumVersion X.Y.Z signs
 #      the v1 line plus "minimum_version=X.Y.Z\n" separately, keeping the v1 signature for older clients;
-#   9. with -Publish: `gh release create v<version> <installer> <checksums> <manifest> -R finalseries/FinalTools
+#  10. with -Publish: `gh release create v<version> <installer> <checksums> <manifest> -R finalseries/FinalTools
 #      --verify-tag --title --notes-file`, then the website is built again so that it shows the new version.
 # Without -Publish the script prints that command and ends. Nothing here writes the clipboard.
 [CmdletBinding()]
@@ -89,6 +93,23 @@ function Get-RemoteTagCommit([string]$tag) {
   }
   if (-not $plain) { return $null }
   if ($peeled) { return $peeled } else { return $plain }
+}
+
+# The `tests` workflow run of `$commit` on main, the whole headless suite (tests.yml runs on every push to main; a tag
+# starts none). Only runs of the `push` event count: a pull request from a fork's `main` would give its run the same head
+# branch and commit. The script goes on only when the latest such run has concluded `success`; each other case is named,
+# since each asks for something else: a `gh` that cannot read the runs, a commit that never ran on main, a run that
+# is not finished yet, and a run that ended red.
+function Assert-TestsPassedOnMain([string]$commit) {
+  Write-Host "== tests on main for $commit"
+  $lines = @(gh run list -R $Repo --workflow tests.yml --event push --branch main --commit $commit --limit 1 --json status,conclusion,url)
+  if ($LASTEXITCODE -ne 0) { throw "the tests run of $commit on main could not be read: gh run list failed (exit code $LASTEXITCODE); nothing was published" }
+  $runs = @(($lines -join "`n") | ConvertFrom-Json | ForEach-Object { $_ })
+  if ($runs.Count -eq 0) { throw "no tests run of $commit on main was found; nothing was published. Is the commit on main, and has tests.yml run for it?" }
+  $run = $runs[0]
+  if ($run.status -ne 'completed') { throw "the tests run of $commit on main has not finished (status '$($run.status)'): $($run.url); nothing was published. Wait for it, then run again" }
+  if ($run.conclusion -ne 'success') { throw "the tests run of $commit on main ended '$($run.conclusion)', not 'success': $($run.url); nothing was published" }
+  Write-Host "tests on main for ${commit}: success ($($run.url))"
 }
 
 function Find-Iscc {
@@ -307,7 +328,11 @@ if ($SkipTagCheck) {
   Write-Host "tag $tag on $Repo names HEAD"
 }
 
-# 3. Keep the launcher's Windows features out of the helper build. Use only the
+# 3. With -Publish: the commit's tests on main are green. Checked before anything is built, so that a red or unfinished
+# run costs no build; a run without -Publish publishes nothing and is not held up by it.
+if ($Publish) { Assert-TestsPassedOnMain $head }
+
+# 4. Keep the launcher's Windows features out of the helper build. Use only the
 # executable reported by Cargo for each invocation, even with a custom target directory.
 function Build-ReleaseBinary([string]$name) {
   Write-Host "== cargo build --release --offline --locked -p $name --bin $name"
@@ -336,17 +361,17 @@ $shot = Build-ReleaseBinary 'ft-screenshot'
 Write-Host "launcher: $exe"
 Write-Host "helper: $shot"
 
-# 4. Tests that need no desktop.
+# 5. Tests that need no desktop.
 if (-not $SkipTests) {
   Invoke-Checked "launcher binary tests" { cargo test --offline --locked -p finaltools --bin finaltools }
   Invoke-Checked "screenshot tests" { cargo test --offline --locked -p ft-shot-core -p ft-screenshot }
-  Invoke-Checked "pure crate tests" { cargo test --offline --locked -p ft-common -p ft-launcher-core -p ft-clip-core -p ft-actions-core -p ft-prefs-core -p ft-update-core }
+  Invoke-Checked "pure crate tests" { cargo test --offline --locked -p ft-common -p ft-launcher-core -p ft-clip-core -p ft-actions-core -p ft-prefs-core -p ft-update-core -p ft-plugin-core -p ft-plugin-store }
 }
 
-# 5. Check the exact files handed to the installer.
+# 6. Check the exact files handed to the installer.
 Assert-ReleaseBinaries $exe $shot $version
 
-# 6. The installer.
+# 7. The installer.
 $iscc = Find-Iscc
 Write-Host "ISCC: $iscc"
 $out = Join-Path $root $OutDir
@@ -369,7 +394,7 @@ Invoke-Checked "ISCC installer\FinalTools.iss" {
 }
 if (-not (Test-Path $setup)) { throw "ISCC produced no $setup" }
 
-# 7. Checksums; the installer's own version.
+# 8. Checksums; the installer's own version.
 Assert-VersionResource $setup $version
 $hash = (Get-FileHash -Algorithm SHA256 $setup).Hash.ToLowerInvariant()
 $sums = Join-Path $out "SHA256SUMS.txt"
@@ -380,7 +405,7 @@ Write-Host "installer : $setup ($([math]::Round($size / 1MB, 2)) MB)"
 Write-Host "sha256    : $hash"
 Write-Host "checksums : $sums"
 
-# 8. The signed update manifest. The signing line is exactly what crates\ft-update-core\src\manifest.rs hashes.
+# 9. The signed update manifest. The signing line is exactly what crates\ft-update-core\src\manifest.rs hashes.
 $manifest = Join-Path $out $ManifestName
 if (Test-Path $manifest) { Remove-Item $manifest -Force }
 $assets = @($setup, $sums)
@@ -400,7 +425,7 @@ if ($SkipSign) {
   $assets += $manifest
 }
 
-# 9. Publishing, only when asked.
+# 10. Publishing, only when asked.
 Show-ReleaseReview
 $quoted = ($assets | ForEach-Object { "`"$_`"" }) -join ' '
 $command = "gh release create $tag $quoted -R $Repo --verify-tag --title `"FinalTools $version`" --notes-file `"<notes>`""
