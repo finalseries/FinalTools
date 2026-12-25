@@ -339,7 +339,8 @@ fn told(paths: &[&str]) -> Vec<Option<String>> {
     h.summon();
     let v = h.s.view();
     let rows = v.rows.iter().take(paths.len());
-    rows.map(|r| v.pinned_detail(&r.entry)).collect()
+    rows.map(|r| v.pinned_detail(&r.entry).map(str::to_string))
+        .collect()
 }
 
 /// Pins of one name are told apart by the folders that only one of them is in, the nearest to the file first, and by the
@@ -395,6 +396,11 @@ fn pins_of_one_name_are_told_apart() {
         drives[0].starts_with(r"D:\") && drives[1].starts_with(r"E:\"),
         "{drives:?}"
     );
+
+    // Wide letters fill the room sooner.
+    let wide = ["A", "B"].map(|n| format!(r"D:\{}{n}.txt", "W".repeat(21)));
+    let wide = told(&[&wide[0], &wide[1]]);
+    assert!(wide[0].is_some() && wide[0] != wide[1], "{wide:?}");
 
     // Beside what tells them apart less of a name shows, so names that differ only further on are told apart too.
     let files = ["甲", "乙"]

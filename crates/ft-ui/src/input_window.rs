@@ -233,8 +233,8 @@ struct Shared {
     /// The pinned icon under the pointer, and the one the button went down on.
     over: Cell<Option<usize>>,
     drag: Cell<Option<Drag>>,
-    /// The key of the icon the button went down on, which may be scrolled away before it is let go.
-    dragged: RefCell<Option<String>>,
+    /// The icon the button went down on as it was last among the lines, which may be scrolled away before it is let go.
+    dragged: RefCell<Option<Pin>>,
 }
 
 /// The button went down on pinned icon `from`; `to` is where it would be put now.
@@ -267,14 +267,14 @@ struct PinRows {
     width: f32,
     /// Per line of icons: the line, the pinned pick its first icon is, how many it holds, and how many the longest does.
     rows: Vec<(usize, usize, usize, usize)>,
-    /// The icons' keys, one line after the other, as they were drawn.
-    keys: Rc<Vec<String>>,
+    /// The icons, one line after the other, as they were drawn.
+    icons: Rc<Vec<Pin>>,
 }
 
 impl PinRows {
-    fn of(lines: &[Line], width: f32, keys: Rc<Vec<String>>) -> PinRows {
+    fn of(lines: &[Line], width: f32, icons: Rc<Vec<Pin>>) -> PinRows {
         let rows = lines.iter().enumerate().filter_map(|(k, l)| if let Line::Pins { from, across, icons, .. } = l { Some((k, *from, icons.len(), *across)) } else { None });
-        PinRows { width, rows: rows.collect(), keys }
+        PinRows { width, rows: rows.collect(), icons }
     }
 
     /// The icon of line `line` whose box holds `p`; the line is drawn in `at`.
@@ -294,7 +294,7 @@ impl PinRows {
 
     /// The key of pinned pick `n`.
     fn key(&self, n: usize) -> Option<&String> {
-        self.keys.get(n.checked_sub(self.rows.first()?.1)?)
+        self.icons.get(n.checked_sub(self.rows.first()?.1)?).map(|p| &p.key)
     }
 
     /// The pinned pick whose icon is at `p` once these lines are drawn, which each has its place for.
@@ -390,9 +390,10 @@ pub struct InputWindow {
     /// Pinned icons are drawn: what takes the left and right keys on an empty box.
     pins: bool,
     /// The keys of the pinned icons as the host had them for the last frame.
-    pin_keys: Rc<Vec<String>>,
-    /// The icon that is dragged, as it was last among the lines.
-    dragged: Option<Pin>,
+    pin_icons: Rc<Vec<Pin>>,
+    /// The keys of the icons in the last frame.
+    #[cfg(test)]
+    drawn: Vec<String>,
     pins_stamp: u64,
     /// The box each result line of the last frame was drawn in.
     frames: Rc<RefCell<Vec<Bounds<Pixels>>>>,
@@ -527,7 +528,7 @@ impl InputWindow {
             }
         });
         let panel = Panel::new(field.focus_handle(cx), cx);
-        InputWindow { host, shared, field, logo: None, chip: false, pins: false, pin_keys: Rc::default(), dragged: None, pins_stamp: 0, frames: Rc::default(), panel, panel_tree: None, panel_kept: false, entered: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, pins: false, pin_icons: Rc::default(), #[cfg(test)] drawn: Vec::new(), pins_stamp: 0, frames: Rc::default(), panel, panel_tree: None, panel_kept: false, entered: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -934,21 +935,27 @@ impl Render for InputWindow {
         if std::mem::replace(&mut self.pins_stamp, scene.pins_stamp) != scene.pins_stamp {
             self.shared.give_up_drag();
         }
-        let keys_of = |lines: &[Line]| Rc::new(pins_of(lines).map(|p| p.key.clone()).collect::<Vec<_>>());
-        if !pins_of(&scene.lines).map(|p| &p.key).eq(self.pin_keys.iter()) {
-            self.pin_keys = keys_of(&scene.lines);
+        let icons_of = |lines: &[Line]| Rc::new(pins_of(lines).cloned().collect::<Vec<_>>());
+        if !pins_of(&scene.lines).eq(self.pin_icons.iter()) {
+            self.pin_icons = icons_of(&scene.lines);
         }
-        let mut pin_rows = PinRows::of(if scene.panel.is_some() { &[] } else { &scene.lines }, width, self.pin_keys.clone());
+        if let Some(d) = self.shared.dragged.borrow_mut().as_mut() {
+            if let Some(p) = self.pin_icons.iter().find(|p| p.key == d.key) {
+                d.clone_from(p);
+            }
+        }
+        let mut pin_rows = PinRows::of(if scene.panel.is_some() { &[] } else { &scene.lines }, width, self.pin_icons.clone());
         let mut drag = self.shared.drag.get().filter(|d| d.phase == Phase::Moving);
         if let Some(d) = &mut drag {
             // The lines may have been scrolled under a pointer that did not move.
             d.to = pin_rows.place(window.mouse_position()).unwrap_or(d.from);
             self.shared.drag.set(Some(*d));
-            let key = self.shared.dragged.borrow().clone();
-            let shown = pins_of(&scene.lines).find(|p| Some(&p.key) == key.as_ref()).cloned();
-            self.dragged = shown.or(self.dragged.take()).filter(|p| Some(&p.key) == key.as_ref());
-            put(&mut scene.lines, d.from, d.to, self.dragged.as_ref());
-            pin_rows.keys = keys_of(&scene.lines);
+            put(&mut scene.lines, d.from, d.to, self.shared.dragged.borrow().as_ref());
+            pin_rows.icons = icons_of(&scene.lines);
+        }
+        #[cfg(test)]
+        {
+            self.drawn = pin_rows.icons.iter().map(|p| p.key.clone()).collect();
         }
         let lines: &[Line] = if scene.panel.is_some() { &[] } else { &scene.lines };
         let pin_rows = Rc::new(pin_rows);
@@ -976,7 +983,7 @@ impl Render for InputWindow {
         };
         let mouse_host = self.host.clone();
         let extent = if scene.panel.is_some() { Extent::default() } else { scene.extent };
-        let (for_wheel, shared, pin_keys, stamp) = (self.shared.clone(), self.shared.clone(), self.pin_keys.clone(), scene.pins_stamp);
+        let (for_wheel, shared, pin_icons, stamp) = (self.shared.clone(), self.shared.clone(), self.pin_icons.clone(), scene.pins_stamp);
         let lights = self.shared.pointer.moved();
         // The name of the pinned icon the pointer is on, else of the selected one, which Enter opens.
         // The icons may have moved under a pointer that did not.
@@ -994,15 +1001,15 @@ impl Render for InputWindow {
             |_, _, _| (),
             move |_, _, window, _| {
                 let (host, at) = (mouse_host.clone(), line_at.clone());
-                let (pressed, rows, keys) = (shared.clone(), rows_for_place.clone(), pin_keys.clone());
+                let (pressed, rows, icons) = (shared.clone(), rows_for_place.clone(), pin_icons.clone());
                 window.on_mouse_event(move |e: &MouseDownEvent, phase, _, _| {
                     if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
                         let (line, pick) = at(e.position);
                         let pin = pick.and_then(|n| rows.key(n)).cloned();
                         // Its place as the host had it, which is another one while a drag's picture still stands.
-                        let from = pin.as_ref().and_then(|key| Some(rows.rows.first()?.1 + keys.iter().position(|k| k == key)?));
+                        let from = pin.as_ref().and_then(|key| Some(rows.rows.first()?.1 + icons.iter().position(|p| p.key == *key)?));
                         pressed.drag.set(from.map(|from| Drag { from, to: from, start: e.position, phase: Phase::Pressed }));
-                        pressed.dragged.replace(pin.clone());
+                        pressed.dragged.replace(icons.iter().find(|p| Some(&p.key) == pin.as_ref()).cloned());
                         host.event(InputEvent::LeftDown { line, pin, double: e.click_count >= 2 && e.click_count.is_multiple_of(2) });
                     }
                 });
@@ -1041,7 +1048,7 @@ impl Render for InputWindow {
                         window.refresh();
                     }
                 });
-                let (host, at, rows, keys) = (mouse_host.clone(), line_at, rows_for_place, pin_keys.clone());
+                let (host, at, rows, icons) = (mouse_host.clone(), line_at, rows_for_place, pin_icons.clone());
                 window.on_mouse_event(move |e: &MouseUpEvent, phase, window, _| {
                     if phase != DispatchPhase::Capture {
                         return;
@@ -1055,8 +1062,8 @@ impl Render for InputWindow {
                                 host.event(InputEvent::LeftUp { line: None, pin: None });
                                 // Where it was let go counts, which no move need have told, nor that it was dragged at all.
                                 let to = rows.place(e.position).filter(|to| d.phase != Phase::GivenUp && *to != d.from);
-                                let key = |n: usize| rows.rows.first().and_then(|r| keys.get(n.checked_sub(r.1)?)).cloned();
-                                if let Some((key, to)) = shared.dragged.take().zip(to.and_then(key)) {
+                                let key = |n: usize| rows.rows.first().and_then(|r| icons.get(n.checked_sub(r.1)?)).map(|p| p.key.clone());
+                                if let Some((key, to)) = shared.dragged.take().map(|p| p.key).zip(to.and_then(key)) {
                                     host.event(InputEvent::PinDragged { key, to, stamp });
                                 }
                                 window.refresh();
@@ -1220,7 +1227,7 @@ mod tests {
                     icons: (*from..from + len)
                         .map(|k| {
                             let Some(session::Pick::Entry(row)) = view.pick(k) else { panic!("an entry is pinned") };
-                            Pin { key: row.entry.key.as_str().into(), selected: view.selected == Some(k), name: row.entry.name.display.to_string(), detail: view.pinned_detail(&row.entry), face: Face::Icon(None), gone: false }
+                            Pin { key: row.entry.key.as_str().into(), selected: view.selected == Some(k), name: row.entry.name.display.to_string(), detail: view.pinned_detail(&row.entry).map(str::to_string), face: Face::Icon(None), gone: false }
                         })
                         .collect(),
                     first: *from == 0,
@@ -1792,6 +1799,24 @@ mod tests {
         assert_eq!(shared.drag.get().map(|d| (d.from, d.to)), Some((0, 3)), "drawn where it would go now");
         cx.simulate_mouse_up(second, MouseButton::Left, Modifiers::none());
         assert_eq!(host.0.borrow().last(), Some(&InputEvent::PinDragged { key: "a".into(), to: "d".into(), stamp: 0 }));
+    }
+
+    /// Scrolled away between the press and the first move, the icon is still drawn where it would go.
+    #[gpui::test]
+    fn an_icon_scrolled_away_before_it_moves_is_drawn(cx: &mut TestAppContext) {
+        let pin = |key: &str| Pin { key: key.into(), selected: false, name: key.into(), detail: None, face: Face::Icon(None), gone: false };
+        let row = |from: usize, keys: [&str; 2]| Line::Pins { from, across: 2, icons: keys.map(pin).to_vec(), first: from == 0, last: from == 2 };
+        let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row(0, ["a", "b"]), row(2, ["c", "d"])])));
+        let (_shared, view, window) = window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let (first, second) = (icon(cx, 0, 0, 2), icon(cx, 0, 1, 2));
+        cx.simulate_mouse_down(first, MouseButton::Left, Modifiers::none());
+        host.1.borrow_mut().remove(0);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.simulate_mouse_move(second, Some(MouseButton::Left), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.drawn.clone()), ["d", "a"]);
     }
 
     /// A press in the input box that ends over a line is told as a press on no line and a release on that line: the

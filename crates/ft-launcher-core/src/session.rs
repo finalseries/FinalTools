@@ -199,6 +199,8 @@ pub struct View {
     /// The pinned area in its order, each a [`Line::Row`], [`Line::Action`] or [`Line::Extension`] that the
     /// [`Line::Pins`] draw as an icon.
     pub pins: Vec<Line>,
+    /// What each of `pins` has beside its name ([`View::pinned_detail`]).
+    details: Vec<Option<String>>,
     /// The selected pick. With no action line, picks are the rows, so this is an index into `rows`.
     pub selected: Option<usize>,
     /// The first visible line (REQ-69).
@@ -208,7 +210,7 @@ pub struct View {
     pub first_is_settled: bool,
 }
 
-/// How much of a pinned icon's name surely shows, a character of an East Asian script counted as two: alone, and beside
+/// How much of a pinned icon's name surely shows, a wide letter or a character of an East Asian script counted as two: alone, and beside
 /// what tells it from others.
 const NAME_SHOWS: usize = 22;
 const NAME_SHOWS_BESIDE: usize = 6;
@@ -218,7 +220,7 @@ fn alike(a: &str, b: &str, room: usize) -> bool {
     let cut = |name: &str| {
         let mut room = room;
         name.char_indices().find_map(|(at, c)| {
-            let wide = if c < '\u{1100}' { 1 } else { 2 };
+            let wide = if c < '\u{1100}' && !c.is_uppercase() && !matches!(c, 'm' | 'w' | '@' | '%') { 1 } else { 2 };
             let over = wide > room;
             room = room.saturating_sub(wide);
             over.then_some(at)
@@ -229,12 +231,15 @@ fn alike(a: &str, b: &str, room: usize) -> bool {
 
 /// The most characters of a part in [`telling_part`], which is at most six longer: it fits beside the name in any script.
 const TELLING: usize = 12;
+/// The most folders side by side that [`telling_part`] looks at before the whole path, and the longest path it looks into.
+const TELLING_FOLDERS: usize = 3;
+const TELLING_PATH: usize = 512;
 
 /// The fewest folders of `path` side by side, those nearest to the file first, that none of `others` has like this. Of
 /// long ones the characters around what no other has, or, where only several places together tell it from all of them,
 /// those places; of the whole path where these folders have nothing short. `…` stands for what is left out, or `*`, which
-/// no file's name can have, where a `…` is in a name. Where the path has nothing short either, its number among them all
-/// stands first.
+/// no file's name can have, where a `…` is in a name. Where the path has nothing short either, or is too long to look
+/// into, its number among them all stands first.
 fn telling_part(path: &str, others: &[String]) -> String {
     // One character for one, and a separator at both ends, so that a whole name is not found in a longer one.
     let small = |c: char| {
@@ -274,6 +279,10 @@ fn telling_part(path: &str, others: &[String]) -> String {
         }
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for o in others.chunks(1) {
+            // Too much already to be shown.
+            if parts.len() > TELLING {
+                return vec![(a, b)];
+            }
             if !parts.iter().any(|&(x, y)| alone(x, y, o)) {
                 parts.push(shortest(a, b, o));
             }
@@ -290,10 +299,12 @@ fn telling_part(path: &str, others: &[String]) -> String {
         parts
     };
     let ends: Vec<usize> = (0..own.len()).filter(|&k| own[k] == '\\').collect();
-    let runs = (1..ends.len()).flat_map(|n| (0..ends.len() - n).rev().map(move |k| (k, k + n)));
-    let near = runs.map(|(k, l)| (ends[k], ends[l] + 1)).find(|&(a, b)| alone(a, b, &others));
+    let runs = (1..ends.len().min(TELLING_FOLDERS + 1)).flat_map(|n| (0..ends.len() - n).rev().map(move |k| (k, k + n)));
+    let mut runs = runs.map(|(k, l)| (ends[k], ends[l] + 1));
+    let whole = (own.len() <= TELLING_PATH).then_some((0, own.len()));
+    let near = whole.and_then(|_| runs.find(|&(a, b)| alone(a, b, &others)));
     let short = |parts: &Vec<(usize, usize)>| parts.iter().map(|p| p.1 - p.0 + 1).sum::<usize>() <= TELLING + 3;
-    let told = near.into_iter().chain([(0, own.len())]).map(|(a, b)| places(a, b)).find(short);
+    let told = near.into_iter().chain(whole).map(|(a, b)| places(a, b)).find(short);
     let mut out = String::new();
     let parts = told.unwrap_or_else(|| {
         let own: String = own.iter().collect();
@@ -368,7 +379,17 @@ impl View {
 
     /// What tells this pinned entry from the other pinned ones whose name is the same as far as it surely shows: a part
     /// of its name, or of where it is, that none of them has. `None` when the name is enough.
-    pub fn pinned_detail(&self, e: &Entry) -> Option<String> {
+    pub fn pinned_detail(&self, e: &Entry) -> Option<&str> {
+        let at = self.pins.iter().position(|l| matches!(l, Line::Row(r) if self.rows[*r].entry.key == e.key))?;
+        self.details.get(at)?.as_deref()
+    }
+
+    /// Finds the details of the pinned picks, once for all the frames that show them.
+    fn tell_pins_apart(&mut self) {
+        self.details = self.pins.iter().map(|l| if let Line::Row(r) = l { self.detail_beside(&self.rows[*r].entry) } else { None }).collect();
+    }
+
+    fn detail_beside(&self, e: &Entry) -> Option<String> {
         let whole = |e: &Entry| format!("{}\\{}", detail_of(e), e.name.display);
         let pinned = self.pins.iter().filter_map(|l| if let Line::Row(r) = l { Some(&self.rows[*r].entry) } else { None });
         let same = |room: usize| pinned.clone().filter(move |o| o.key != e.key && alike(&o.name.display, &e.name.display, room));
@@ -2286,6 +2307,7 @@ impl Session {
                     }
                     if section == Section::Pinned {
                         view.pins = std::mem::take(&mut view.lines);
+                        view.tell_pins_apart();
                     }
                 }
                 view.lay_pins(self.pins_across());
@@ -2514,6 +2536,21 @@ fn actions_off() -> ActionSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fifty pins of one name in the longest and deepest folders are told apart in no time that shows.
+    #[test]
+    fn a_telling_part_takes_no_time() {
+        let deep = |n: usize| format!("D:{}\\n.txt", "\\a".repeat(n));
+        let long = |n: usize| format!("D:\\{}\\{}\\{}\\n.txt", "x".repeat(200 - n), "y".repeat(n), "x".repeat(200));
+        let huge = [1000, 1001].map(deep).to_vec();
+        for set in [huge, (100..150).map(deep).collect(), (100..150).map(long).collect()] {
+            let start = std::time::Instant::now();
+            let others = |k: usize| set.iter().enumerate().filter(|(l, _)| *l != k).map(|(_, p)| p.clone()).collect::<Vec<_>>();
+            let told: HashSet<String> = set.iter().enumerate().map(|(k, p)| telling_part(p, &others(k))).collect();
+            assert_eq!(told.len(), set.len());
+            assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        }
+    }
 
     /// Paths made of a few characters in long repeats, so that they are in one another in every way: no two of them are
     /// shown the same, whatever sets them apart.
