@@ -547,6 +547,40 @@ fn no_picture_is_deleted_while_one_is_on_its_way() {
     assert!(disk.pictures.is_empty());
 }
 
+/// The user pastes two into a new note and closes the window before they are there.
+#[test]
+fn req_1116_pictures_come_into_a_note_that_was_left() {
+    let (mut notes, mut disk) = started();
+    disk.pictures.extend([[1; 32], [2; 32]]);
+    let id = notes.create(None, at(0));
+    let spots = notes.edit(id, at(0), |e| [e.spot(), e.spot()]).unwrap();
+    notes.leave(id);
+    notes.close();
+    for (spot, n) in spots.into_iter().zip([1, 2]) {
+        notes.edit(id, at(1), |e| {
+            e.insert_pictures(spot, vec![picture(n)]).unwrap();
+        });
+        notes.close();
+    }
+    disk.settle(&mut notes, at(1));
+    let shown = |notes: &Notes| {
+        let lines = notes.lines(id).unwrap().iter();
+        lines
+            .filter_map(|l| l.picture().copied())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&notes), [picture(1), picture(2)]);
+
+    // Another one, whose picture is refused, goes as soon as it is left.
+    let id = notes.create(None, at(2));
+    let spot = notes.edit(id, at(2), |e| e.spot()).unwrap();
+    notes.leave(id);
+    assert!(notes.lines(id).is_some());
+    notes.edit(id, at(2), |e| e.insert_pictures(spot, vec![]).unwrap());
+    notes.leave(id);
+    assert!(notes.lines(id).is_none());
+}
+
 #[test]
 fn req_1123_a_copied_picture_stays_until_something_else_is_copied() {
     let digest = |n: u8| picture(n).sha256;

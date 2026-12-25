@@ -678,18 +678,34 @@ fn req_1116_pictures_for_one_place_keep_their_order() {
     e.select(Selection::at(Pos::new(0, 0)));
     e.insert_pictures(above[1], vec![picture(4)]).unwrap();
     assert_eq!(show(&e), ["|a", "<2>", "<1>", "b", "<3>", "<4>"]);
-    // The note was read again meanwhile: after the line, and the caret stays.
-    let mut old = editor(&["a|", "b"]);
-    let two = [old.spot(), old.spot()];
-    let mut e = Editor::open(old.into_lines(), Box::new(ids(5000)));
-    e.select(Selection::at(Pos::new(0, 1)));
-    let third = e.spot();
-    for (spot, number) in [(two[0], 1), (two[1], 2), (third, 3)] {
-        e.insert_pictures(spot, vec![picture(number)]).unwrap();
-        assert_eq!(show(&e).len(), 2 + usize::from(number));
-        assert_eq!(e.selection().caret.line == 0, number < 3);
-    }
-    assert_eq!(show(&e), ["a", "<1>", "<2>", "<3>|", "b"]);
+    // A spot of another editor: after the line, and the caret stays.
+    let mut other = editor(&["a|", "b"]);
+    let spot = other.spot();
+    let mut e = Editor::open(other.into_lines(), Box::new(ids(5000)));
+    e.insert_pictures(spot, vec![picture(1)]).unwrap();
+    assert_eq!(show(&e), ["|a", "<1>", "b"]);
+    // The window is closed between the two.
+    let mut e = editor(&["a|", "b"]);
+    let two = [e.spot(), e.spot()];
+    e.insert_pictures(two[0], vec![picture(1)]).unwrap();
+    assert!(e.waits());
+    e.forget_steps();
+    assert!(!e.can_undo());
+    e.insert_pictures(two[1], vec![picture(2)]).unwrap();
+    assert!(!e.waits());
+    assert_eq!(show(&e), ["|a", "<1>", "<2>", "b"]);
+    // The second had none to put in, and the first is moved about: the third was asked for above it.
+    let mut e = editor(&["a|", "b"]);
+    let two = [e.spot(), e.spot()];
+    e.insert_pictures(two[0], vec![picture(1)]).unwrap();
+    e.insert_pictures(two[1], vec![]).unwrap();
+    assert!(!e.waits());
+    e.move_up();
+    let third = e.spot_after(1);
+    e.move_down();
+    e.move_down();
+    e.insert_pictures(third, vec![picture(3)]).unwrap();
+    assert_eq!(show(&e), ["a", "<3>", "b", "<1>|"]);
     // Two after a picture that has another one below it.
     let mut e = editor(&["a|", "b"]);
     let spot = e.spot();

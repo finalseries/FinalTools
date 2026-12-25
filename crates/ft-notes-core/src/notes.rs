@@ -61,7 +61,8 @@ impl Job {
 
 enum Content {
     Kept(Vec<Line>),
-    /// Shown since the window was opened: its undo steps are kept until the window closes (REQ-1113).
+    /// Shown since the window was opened: its undo steps are kept until the window closes (REQ-1113). Or pictures are
+    /// still to come into it.
     Open(Box<Editor>),
 }
 
@@ -255,9 +256,9 @@ impl Notes {
     }
 
     /// Another note is shown, or none: this one is saved at once (REQ-1135), or gone if nothing was ever written in it
-    /// (REQ-1106).
+    /// (REQ-1106) and no picture is still to come.
     pub fn leave(&mut self, id: NoteId) {
-        if self.is_blank(id) {
+        if self.is_blank(id) && !self.waits(id) {
             self.drop_blank(id);
         }
         self.saves.hurry(File::Note(id));
@@ -266,18 +267,29 @@ impl Notes {
     /// The window is closed: everything is saved at once, and the undo steps go (REQ-1113), with the pictures only they
     /// used (REQ-1123).
     pub fn close(&mut self) {
-        let blank = self.contents.iter().filter(|(_, c)| !c.written());
-        for id in blank.map(|(id, _)| *id).collect::<Vec<_>>() {
-            self.drop_blank(id);
+        for id in self.contents.keys().copied().collect::<Vec<_>>() {
+            if self.is_blank(id) && !self.waits(id) {
+                self.drop_blank(id);
+            }
         }
         for content in self.contents.values_mut() {
             if let Content::Open(editor) = content {
-                let blank = Editor::blank(Box::new(|| [0; 16]));
-                *content = Content::Kept(std::mem::replace(&mut **editor, blank).into_lines());
+                if editor.waits() {
+                    // It knows in which order the pictures were asked for that are still to come.
+                    editor.forget_steps();
+                } else {
+                    let blank = Editor::blank(Box::new(|| [0; 16]));
+                    *content = Content::Kept(std::mem::replace(&mut **editor, blank).into_lines());
+                }
                 self.sweep.wanted = true;
             }
         }
         self.saves.hurry_all();
+    }
+
+    /// Pictures that were asked for are still to come into it.
+    fn waits(&self, id: NoteId) -> bool {
+        matches!(self.contents.get(&id), Some(Content::Open(editor)) if editor.waits())
     }
 
     fn is_blank(&self, id: NoteId) -> bool {

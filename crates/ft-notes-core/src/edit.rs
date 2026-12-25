@@ -7,7 +7,7 @@
 //! An undo step keeps only what it changed, not the note, so every step can be kept while the window is open
 //! (REQ-1113).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::fragment::{Fragment, Piece};
@@ -64,7 +64,7 @@ impl Selection {
 /// Where pictures are to go: after a line. Reading them takes a moment, and the note may change meanwhile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spot {
-    /// Of the request that [`Editor::spot_after`] keeps. A note that was read again meanwhile has none.
+    /// Of the request that [`Editor::spot_after`] keeps.
     id: [u8; 16],
     line: LineId,
     /// `Editor::acts` then. The caret goes to after the pictures if the user has done nothing since.
@@ -84,11 +84,9 @@ struct Request {
     /// They go after this line, and after those of the requests `behind`, which were to go to the same place when this one
     /// was made. So the order is settled then, and holds whatever happens to the lines until they are there.
     line: LineId,
-    behind: BTreeSet<usize>,
-    /// They were asked for before the note was read again, so before all that are asked for in this one.
-    old: bool,
-    /// The lines they were given, as soon as they are there.
-    made: Vec<LineId>,
+    behind: Vec<usize>,
+    /// The lines they were given. `None`: they are still to come.
+    made: Option<Vec<LineId>>,
 }
 
 /// REQ-1115: the edit would take the note past [`TEXT_LIMIT`]. Nothing was changed.
@@ -467,58 +465,27 @@ impl Editor {
     pub fn spot_after(&mut self, line: usize) -> Spot {
         let line = line.min(self.lines.len() - 1);
         let places = self.places();
-        let mut behind = BTreeSet::new();
-        for i in self.waiting(Some(line), &places) {
-            behind.insert(i);
-            behind.extend(&self.requests[i].behind);
-        }
+        // Those that are there are lines like all lines: the user sees whether this goes above or below them. Those that were
+        // undone may come back.
+        let there =
+            |ids: &Vec<LineId>| ids.is_empty() || ids.iter().any(|id| places.contains_key(id));
+        let others = self.requests.iter().enumerate();
+        let others = others.filter(|(_, r)| !r.made.as_ref().is_some_and(there));
+        let behind = others.filter(|(_, r)| self.place(r, &places) == Some(line));
+        let behind = behind.map(|(i, _)| i).collect();
         let id = (self.new_id)();
         let line = self.lines[line].id;
         self.requests.push(Request {
             id,
             line,
             behind,
-            old: false,
-            made: Vec::new(),
+            made: None,
         });
         Spot {
             id,
             line,
             acts: Some(self.acts),
         }
-    }
-
-    /// The requests whose pictures are not there, and would go after this line. The others are lines like all lines: the
-    /// user sees whether something is asked for above or below them.
-    fn waiting(&self, line: Option<usize>, places: &HashMap<LineId, usize>) -> Vec<usize> {
-        let waits = |r: &Request| {
-            let there = r.made.iter().any(|id| places.contains_key(id));
-            !there && self.place(r, places) == line
-        };
-        let all = self.requests.iter().enumerate();
-        all.filter(|(_, r)| waits(r)).map(|(i, _)| i).collect()
-    }
-
-    /// A request that was made before the note was read again. They come in the order they were made.
-    fn old_request(&mut self, spot: Spot) -> usize {
-        let new = self.requests.len();
-        let all = self.requests.iter().enumerate();
-        let behind = all.filter(|(_, r)| r.old && r.line == spot.line);
-        let request = Request {
-            id: spot.id,
-            line: spot.line,
-            behind: behind.map(|(i, _)| i).collect(),
-            old: true,
-            made: Vec::new(),
-        };
-        let places = self.places();
-        for i in self.waiting(self.place(&request, &places), &places) {
-            if !self.requests[i].old {
-                self.requests[i].behind.insert(new);
-            }
-        }
-        self.requests.push(request);
-        new
     }
 
     fn places(&self) -> HashMap<LineId, usize> {
@@ -529,7 +496,9 @@ impl Editor {
     /// The line that the pictures of a request go after now. `None`: they go to the top.
     fn place(&self, request: &Request, places: &HashMap<LineId, usize>) -> Option<usize> {
         let behind = request.behind.iter().map(|i| &self.requests[*i]);
-        let made = behind.chain([request]).flat_map(|r| &r.made);
+        let made = behind
+            .chain([request])
+            .flat_map(|r| r.made.iter().flatten());
         let last = made.filter_map(|id| places.get(id)).max().copied();
         last.max(self.place_of(request.line, places))
     }
@@ -540,10 +509,15 @@ impl Editor {
             match (places.get(&line), self.gone.get(&line)) {
                 (Some(place), _) => return Some(*place),
                 (None, Some(above)) => line = (*above)?,
-                // The note was read again without it.
+                // It never was in this note.
                 (None, None) => return Some(self.selection.caret.line),
             }
         }
+    }
+
+    /// Some pictures that were asked for are still to come.
+    pub fn waits(&self) -> bool {
+        self.requests.iter().any(|r| r.made.is_none())
     }
 
     /// REQ-1116: each picture on a line of its own, together after the line of `spot`, or where that line was when it is
@@ -552,6 +526,8 @@ impl Editor {
     /// When the user has done something since the spot was taken, the caret and what is selected stay with their
     /// lines, and the pictures do not get between the selected ones. Pictures that were asked for earlier come in earlier:
     /// these go behind the ones that were asked for at the same place, wherever those are now.
+    ///
+    /// It is also to be called when there are none after all: nothing waits for them then.
     pub fn insert_pictures(
         &mut self,
         spot: Spot,
@@ -559,7 +535,18 @@ impl Editor {
     ) -> Result<Range<usize>, TooLong> {
         let known = self.requests.iter().position(|r| r.id == spot.id);
         let follows = known.is_some() && spot.acts == Some(self.acts);
-        let request = known.unwrap_or_else(|| self.old_request(spot));
+        let request = known.unwrap_or(self.requests.len());
+        if known.is_none() {
+            // It is of another `Editor`.
+            self.requests.push(Request {
+                id: spot.id,
+                line: spot.line,
+                behind: Vec::new(),
+                made: None,
+            });
+        }
+        // Also when they turn out to be too long.
+        self.requests[request].made.get_or_insert_default();
         let place = self.place(&self.requests[request], &self.places());
         let mut at = place.map_or(0, |line| line + 1);
         let count = pictures.len();
@@ -582,7 +569,11 @@ impl Editor {
         })?;
         self.written = true;
         let made = self.lines[at..at + count].iter().map(|line| line.id);
-        self.requests[request].made.extend(made);
+        let made: Vec<_> = made.collect();
+        self.requests[request]
+            .made
+            .get_or_insert_default()
+            .extend(made);
         self.acts = acts;
         Ok(at..at + count)
     }
@@ -728,6 +719,15 @@ impl Editor {
         self.acts += 1;
         self.open = false;
         true
+    }
+
+    /// REQ-1113: the window was closed. Nothing can be undone any more, and nothing is selected.
+    pub fn forget_steps(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.open = false;
+        self.selection = Selection::default();
+        self.acts += 1;
     }
 
     // ---- Steps ----
