@@ -803,6 +803,20 @@ fn no_text_and_no_part_deletes_nothing(cx: &mut TestAppContext) {
     wrapped.input(|e, _, _| (e.down, e.follow) = (f64::from(ROW), false));
     wrapped.commit("");
     assert_eq!(wrapped.down(), f64::from(ROW));
+    // So it is when a composition is given up, wherever it was.
+    wrapped.input(|e, _, _| e.follow = true);
+    for part in [None, Some(1..2)] {
+        for again in [None, Some(0..3)] {
+            for (part, text) in [(part.clone(), "xy"), (again, "z"), (None, "")] {
+                wrapped.input(|e, window, cx| {
+                    e.replace_and_mark_text_in_range(part, text, None, window, cx);
+                });
+            }
+            assert_eq!(wrapped.caret_place(), place);
+        }
+    }
+    wrapped.keys("shift-home");
+    assert_eq!(wrapped.selected(), [(0, 5), (0, 0)]);
     // An input method that gives up says it twice: its text is empty, and there is none.
     t.compose("xy");
     t.compose("");

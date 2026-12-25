@@ -912,11 +912,12 @@ impl NoteEditor {
         }
         let before = composition.as_ref().and_then(|c| c.before);
         if text.is_empty() {
-            // The input method gave its text up. The note never had it.
+            // The input method gave its text up. The note never had it, and the caret is where it was, also at the end of a
+            // wrapped row.
             if let Some(before) = before {
-                self.select(before, cx);
+                edit(&*self.host, |editor| editor.select(before));
             }
-            self.follow();
+            self.follow = true;
             cx.notify();
             return;
         }
@@ -1133,7 +1134,7 @@ impl EntityInputHandler for NoteEditor {
             },
             Some(Named::Selection(part)) => {
                 before = Some(self.selection());
-                self.select(part, cx);
+                edit(&*self.host, |editor| editor.select(part));
                 (text.to_owned(), 0)
             }
             Some(Named::WithComposed {
@@ -1144,7 +1145,7 @@ impl EntityInputHandler for NoteEditor {
                 // The note has none of it before it is committed: it goes in at once, or all is as it was.
                 before = before.or(Some(self.selection()));
                 around = beside;
-                self.select(all, cx);
+                edit(&*self.host, |editor| editor.select(all));
                 (text.to_owned(), 0)
             }
         };
@@ -1159,7 +1160,7 @@ impl EntityInputHandler for NoteEditor {
             before,
         });
         self.drag = None;
-        self.follow();
+        self.follow = true;
         cx.notify();
     }
 
