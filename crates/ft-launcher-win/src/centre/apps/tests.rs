@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use super::*;
@@ -39,6 +40,8 @@ fn last_asked() -> PluginsAct {
 /// On a thread of its own, one at a time ([`NEWS`] is the process's): the store lists `echo` and `mail`, an app.
 fn alone(apps: Apps, test: impl FnOnce() + Send + 'static) {
     static ONE: Mutex<()> = Mutex::new(());
+    // Turns no other test has: what a thread that one left behind tells late is not taken for this one's.
+    static TURNS: AtomicU32 = AtomicU32::new(0);
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     NEWS.lock().unwrap_or_else(PoisonError::into_inner).clear();
     std::thread::spawn(move || {
@@ -46,6 +49,7 @@ fn alone(apps: Apps, test: impl FnOnce() + Send + 'static) {
         NOW.with(|n| *n.borrow_mut() = Some(PluginsNow { index, ..now() }));
         plugins::install(PluginsHooks { current: || NOW.with(|n| n.borrow().clone()), act, leave: || {} });
         install(apps);
+        with(|l| l.turn = TURNS.fetch_add(1000, Ordering::Relaxed));
         test();
     })
     .join()
