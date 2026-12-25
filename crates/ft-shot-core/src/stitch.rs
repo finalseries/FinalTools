@@ -1,6 +1,9 @@
 //! One long picture from frames of a region whose content the user scrolls
 //! up. Every frame is compared with the last one that was added. Where that
 //! leaves any doubt nothing is added, and the user can scroll back.
+mod near;
+
+use near::{Near, Profile};
 use std::{cell::OnceCell, collections::HashMap, ops::RangeInclusive};
 
 /// Columns are compared in groups, so that a scroll bar, a side bar or a
@@ -20,6 +23,9 @@ pub enum Step {
     Added(usize),
     /// The content is above where it was before.
     Behind,
+    /// It fits, though not pixel for pixel. Nothing was added yet: the next one
+    /// can fit better, and is added even if it does not once the view rests.
+    Near,
     /// The frame does not fit the picture. Nothing was added.
     Lost,
     /// There is no room for more. The picture stays as it is.
@@ -116,6 +122,8 @@ enum Match {
     Up(Shift),
     Behind,
     Lost,
+    /// More than one distance fits. To look less closely can not settle that.
+    Doubt,
 }
 
 /// Where a cell of the picture is from, for the rows of the last frame.
@@ -178,6 +186,16 @@ pub struct Stitcher {
     /// The same for these rows, for which more can come up.
     open: [usize; STRIPS],
     max_bytes: usize,
+    /// Of the last frame.
+    profile: Profile,
+    /// The frame before and how far it went, if it was only near.
+    near: Option<(isize, Vec<u8>)>,
+    /// Earlier frames, by the row of the picture where they begin.
+    past: Vec<(usize, Profile)>,
+    /// Which of them is looked at next, from the last one on.
+    look: usize,
+    /// A frame that fits none so far, and how many are left to look at.
+    lost: Option<(Profile, usize)>,
 }
 
 fn mark(part: &[[u8; 4]]) -> Cell {
@@ -508,11 +526,11 @@ impl<'a> Pair<'a> {
         let far = self.best(votes.iter().filter(|v| v.0.abs() != 1))?;
         let near = self.best(votes.iter().filter(|v| v.0.abs() == 1))?;
         let (up, shift) = match (far, near) {
-            (Best::Doubt, _) | (_, Best::Doubt) => return Ok(Match::Lost),
+            (Best::Doubt, _) | (_, Best::Doubt) => return Ok(Match::Doubt),
             // Such a bar, or a page beside something that is faster. The next
             // frame is as far from this one, and tells which.
             (Best::One(_, far), Best::One(_, near)) if near.wide() >= far.wide() => {
-                return Ok(Match::Lost);
+                return Ok(Match::Doubt);
             }
             (Best::One(up, shift), _) => (up, shift),
             (Best::None, Best::One(up, shift)) if shift.sure => (up, shift),
@@ -532,10 +550,10 @@ impl<'a> Pair<'a> {
         } else {
             &Pair::new(self.new, self.old)
         };
-        if pair.differs(&shift)
-            || shift.another >= shift.wide()
-            || self.fits_elsewhere(up, &shift.moving)?
-        {
+        if self.fits_elsewhere(up, &shift.moving)? {
+            return Ok(Match::Doubt);
+        }
+        if pair.differs(&shift) || shift.another >= shift.wide() {
             return Ok(Match::Lost);
         }
         Ok(if up > 0 {
@@ -1335,6 +1353,11 @@ impl Stitcher {
             beside: false,
             open: [0; STRIPS],
             max_bytes: MAX_BYTES,
+            profile: Profile::new(width, height, bgra)?,
+            near: None,
+            past: Vec::new(),
+            look: 0,
+            lost: None,
         })
     }
 
@@ -1362,22 +1385,149 @@ impl Stitcher {
         self.beside || rows.any(|(gone, open)| gone + open >= PROOF)
     }
 
-    /// An error leaves the picture as it was.
+    /// An error leaves the picture as it was, or as the frame before made it.
     pub fn feed(&mut self, bgra: &[u8]) -> Result<Step, Error> {
+        self.step(bgra, false)
+    }
+
+    /// As `feed`, for a frame that no better one comes after.
+    pub fn feed_last(&mut self, bgra: &[u8]) -> Result<Step, Error> {
+        self.step(bgra, true)
+    }
+
+    /// The screen still shows the frame that was fed last, so no better one
+    /// comes: it is added now if it was only near. If it was lost, the next one
+    /// of the earlier frames is looked at. None if nothing was left to do.
+    pub fn rest(&mut self) -> Option<Result<Step, Error>> {
+        if let Some((_, frame)) = self.near.take() {
+            return Some(self.step(&frame, true));
+        }
+        let (profile, left) = self.lost.take()?;
+        Some(self.look_back(profile, left))
+    }
+
+    fn step(&mut self, bgra: &[u8], end: bool) -> Result<Step, Error> {
+        let before = self.near.take();
+        self.lost = None;
         let new = rows(self.width, self.height, bgra)?;
         let pair = Pair::new(&self.last, &new);
-        let shift = match pair.compare()? {
+        let exact = match pair.compare()? {
             Match::Still => return Ok(Step::Still),
             Match::Behind => return Ok(Step::Behind),
-            Match::Lost => return Ok(Step::Lost),
-            Match::Up(shift) => shift,
+            Match::Doubt => return Ok(Step::Lost),
+            Match::Lost => None,
+            Match::Up(shift) => {
+                let first = self.height() == self.height;
+                let Some(join) = pair.join(&shift, (&self.from, &self.covered), first)? else {
+                    return Ok(Step::Lost);
+                };
+                Some((shift.rows, join, shift.another > 0))
+            }
         };
-        let first = self.height() == self.height;
-        let Some(join) = pair.join(&shift, (&self.from, &self.covered), first)? else {
+        let profile = Profile::new(self.width, self.height, bgra)?;
+        let (up, join, beside) = match exact {
+            Some(exact) => exact,
+            None => {
+                let Some(near) = near::find(&self.profile, &profile)? else {
+                    // The one before is the way to this one.
+                    return match before {
+                        Some((_, before)) => match self.step(&before, true)? {
+                            Step::Added(some) => Ok(match self.step(bgra, end)? {
+                                Step::Added(more) => Step::Added(some + more),
+                                other => other,
+                            }),
+                            other => Ok(other),
+                        },
+                        None => self.look_back(profile, self.past.len()),
+                    };
+                };
+                if near.up.abs() <= 2 {
+                    return Ok(Step::Still);
+                }
+                if near.up < 0 {
+                    return Ok(Step::Behind);
+                }
+                let up = near.up.unsigned_abs();
+                // What is drawn between two pixels while it scrolls is sharp again
+                // when it rests. Not if there is soon too little in common.
+                let rests = before.is_some_and(|before| before.0 == near.up);
+                if !end && !rests && up * 3 < self.height {
+                    let mut frame = Vec::new();
+                    frame
+                        .try_reserve_exact(bgra.len())
+                        .map_err(|_| Error::OutOfMemory)?;
+                    frame.extend_from_slice(bgra);
+                    self.near = Some((near.up, frame));
+                    return Ok(Step::Near);
+                }
+                (up, self.join_near(&near)?, near.over)
+            }
+        };
+        self.add(bgra, new, profile, (up, join, beside))
+    }
+
+    /// The frame does not go on from the last one. Whether it is further up in
+    /// the picture, where the user has to scroll down to go on, and not back.
+    /// One of the earlier frames at a time, for a long picture has many: the next
+    /// frame goes on with the next one, and so does `rest` until none is `left`.
+    fn look_back(&mut self, profile: Profile, left: usize) -> Result<Step, Error> {
+        if left == 0 {
             return Ok(Step::Lost);
+        }
+        self.look %= self.past.len();
+        let (top, past) = &self.past[self.past.len() - 1 - self.look];
+        let end = (self.height() - self.height) as isize;
+        if near::find(past, &profile)?.is_some_and(|n| *top as isize + n.up < end) {
+            return Ok(Step::Behind);
+        }
+        self.look += 1;
+        self.lost = (left > 1).then_some((profile, left - 1));
+        Ok(Step::Lost)
+    }
+
+    /// Old above the seam and new below it, for all strips alike.
+    fn join_near(&self, near: &Near) -> Result<Join, Error> {
+        let (up, height) = (near.up.unsigned_abs(), self.height);
+        let mut from = Vec::new();
+        from.try_reserve_exact(height)
+            .map_err(|_| Error::OutOfMemory)?;
+        from.extend((0..height).map(|y| match y < near.seam {
+            true => self.from[y + up].map(|f| if f == From::New { From::Page } else { f }),
+            false => [From::New; STRIPS],
+        }));
+        let mut covered = Vec::new();
+        covered
+            .try_reserve_exact(height)
+            .map_err(|_| Error::OutOfMemory)?;
+        covered.extend((0..height).map(|y| match y < near.seam {
+            true => self.covered[y + up],
+            false => [false; STRIPS],
+        }));
+        let hidden = |from: &[Origin], covered: &Covered, y: usize, s: usize| {
+            usize::from(from[y][s] == From::Bar || covered[y][s])
         };
+        let count = |from: &[Origin], covered: &Covered, end: usize| {
+            std::array::from_fn(|s| (0..end).map(|y| hidden(from, covered, y, s)).sum())
+        };
+        Ok(Join {
+            seam: near.seam,
+            gone: count(&self.from, &self.covered, up),
+            open: count(&from, &covered, near.seam),
+            from,
+            covered,
+            slit: false,
+        })
+    }
+
+    fn add(
+        &mut self,
+        bgra: &[u8],
+        new: Vec<Row>,
+        profile: Profile,
+        (up, join, beside): (usize, Join, bool),
+    ) -> Result<Step, Error> {
         let row = self.width * 4;
-        let added = shift.rows * row;
+        let added = up * row;
         let len = self.out.len() + added;
         if len > self.max_bytes || len / row > MAX_ROWS {
             return Ok(Step::Full);
@@ -1391,9 +1541,23 @@ impl Stitcher {
                 return Ok(Step::Full);
             }
         }
+        // So that some of them show every row, and not every small step.
+        let top = (self.out.len() / row) - self.height;
+        if self
+            .past
+            .last()
+            .is_none_or(|p| p.0 + self.height / 3 <= top)
+        {
+            self.past.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+            self.past
+                .push((top, std::mem::replace(&mut self.profile, profile)));
+        } else {
+            self.profile = profile;
+        }
+        self.look = 0;
         // The old frame ends where the picture does.
         let top = len - self.height * row;
-        let shared = self.height - shift.rows;
+        let shared = self.height - up;
         for (y, from) in join.from.iter().enumerate().take(shared) {
             // The new frame has the page, or both have something over it.
             let taken =
@@ -1410,10 +1574,10 @@ impl Stitcher {
         for (all, gone) in self.gone.iter_mut().zip(join.gone) {
             *all += gone;
         }
-        self.beside |= join.slit || shift.another > 0;
+        self.beside |= join.slit || beside;
         self.open = join.open;
         self.last = new;
-        Ok(Step::Added(shift.rows))
+        Ok(Step::Added(up))
     }
 
     /// The picture so far, in the format of the frames.

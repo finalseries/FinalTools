@@ -1,4 +1,5 @@
 //! What the frames so far amount to, and what to say about it.
+use super::preview::Picture;
 use ft_screenshot::pin::PinImage;
 use ft_shot_core::{
     notice::Notice,
@@ -64,8 +65,29 @@ impl Progress {
         self.picture.is_some()
     }
 
+    /// How it goes on, and whether the user has to come back.
+    pub fn lost(&self) -> bool {
+        self.status == Status::Lost
+    }
+
+    pub fn picture(&self) -> Option<Picture<'_>> {
+        self.picture.as_ref().map(|picture| Picture {
+            width: picture.width(),
+            bgra: picture.pixels(),
+        })
+    }
+
     /// Only the first frame can fail. Later ones leave the picture as it is.
     pub fn frame(&mut self, bgra: &[u8], now: u64) -> Result<(), Notice> {
+        self.take(bgra, now, false)
+    }
+
+    /// As `frame`, for the view that is to be the end of the picture.
+    pub fn last_frame(&mut self, bgra: &[u8], now: u64) -> Result<(), Notice> {
+        self.take(bgra, now, true)
+    }
+
+    fn take(&mut self, bgra: &[u8], now: u64, last: bool) -> Result<(), Notice> {
         let (width, height) = self.size;
         let Some(picture) = &mut self.picture else {
             let first = Stitcher::new(width, height, bgra).map_err(|e| match e {
@@ -74,27 +96,57 @@ impl Progress {
             })?;
             self.picture = Some(first);
             self.status = Status::Start;
-            return Ok(());
-        };
-        let step = picture.feed(bgra);
-        // The user has been told, and nothing is new.
-        if matches!(step, Ok(Step::Still | Step::Behind)) && self.status == Status::Covered {
             self.lost = None;
             return Ok(());
+        };
+        let step = if last {
+            picture.feed_last(bgra)
+        } else {
+            picture.feed(bgra)
+        };
+        self.follow(step, now);
+        Ok(())
+    }
+
+    /// The screen shows the same as with the last frame.
+    pub fn same(&mut self, now: u64) {
+        // That frame can still wait for a better one, or be further up.
+        let step = self.picture.as_mut().and_then(Stitcher::rest);
+        self.rested(step, now);
+    }
+
+    pub(super) fn rested(&mut self, step: Option<Result<Step, Error>>, now: u64) {
+        match step {
+            Some(step) => self.follow(step, now),
+            None if self.lost.is_some() => self.missed(now),
+            None => (),
+        }
+    }
+
+    fn follow(&mut self, step: Result<Step, Error>, now: u64) {
+        let (width, height) = self.size;
+        let Some(picture) = &self.picture else { return };
+        // The user has been told, and nothing is new.
+        let told = match step {
+            Ok(Step::Still | Step::Behind) => self.status == Status::Covered,
+            Ok(Step::Near) => matches!(self.status, Status::Covered | Status::Full),
+            _ => false,
+        };
+        if told {
+            self.lost = None;
+            return;
         }
         let now_high = picture.height();
         self.status = match step {
-            Ok(Step::Still | Step::Added(_)) if now_high == height => Status::Start,
-            Ok(Step::Still | Step::Added(_)) => Status::Size(width, now_high),
+            Ok(Step::Still | Step::Near | Step::Added(_)) if now_high == height => Status::Start,
+            Ok(Step::Still | Step::Near | Step::Added(_)) => Status::Size(width, now_high),
             Ok(Step::Behind) => Status::Behind,
             Ok(Step::Full) | Err(Error::OutOfMemory) => Status::Full,
             Ok(Step::Lost) | Err(Error::Size) => {
-                self.missed(now);
-                return Ok(());
+                return self.missed(now);
             }
         };
         self.lost = None;
-        Ok(())
     }
 
     /// As if the next rows had no room.

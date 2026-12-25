@@ -3,7 +3,10 @@ use super::{
     progress::{Progress, Status},
     *,
 };
-use ft_shot_core::region::Monitor;
+use ft_shot_core::{
+    region::Monitor,
+    stitch::{Error, Step},
+};
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> DesktopRect {
     DesktopRect {
@@ -296,4 +299,275 @@ fn progress_says_what_to_do_and_keeps_the_picture_until_it_is_pinned() {
     assert_eq!(size, (SIDE, SIDE + 150));
     assert!(output.bgra[..SIDE * SIDE * 4] == page(500));
     assert!(output.bgra[150 * SIDE * 4..] == page(650));
+}
+
+#[test]
+fn the_preview_is_beside_the_region_or_over_a_wide_one() {
+    let screen = rect(0, 0, 2560, 1440);
+    for dpi in [96, 120, 144] {
+        let layout = layout(&[(screen, dpi)]);
+        for (region, inside) in [
+            (rect(400, 200, 1600, 1100), false),
+            // Up to the right edge, then low, then all of it.
+            (rect(700, 200, 2560, 1100), false),
+            (rect(700, 900, 1500, 980), false),
+            (screen, true),
+        ] {
+            let bar = place(&layout, region).unwrap().rect;
+            let p = preview::place(&layout, region, bar).unwrap();
+            assert_eq!(p.inside, inside, "{region:?} at {dpi}");
+            assert_eq!(p.rect.intersection(screen), Some(p.rect));
+            assert_eq!(p.rect.intersection(bar), None);
+            assert_eq!(p.rect.intersection(region).is_some(), inside);
+        }
+    }
+    // No room beside it, and it would hide most of it.
+    let narrow = layout(&[(rect(0, 0, 480, 900), 96)]);
+    let region = rect(20, 0, 460, 800);
+    let bar = place(&narrow, region).unwrap().rect;
+    assert_eq!(preview::place(&narrow, region, bar), None);
+}
+
+#[test]
+fn the_preview_shows_the_end_of_the_picture_and_where_to_go_back_to() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let place = preview::Place {
+        rect: rect(0, 0, 200, 400),
+        dpi: 96,
+        inside: false,
+    };
+    // Red, and green from row 9_000 on.
+    let picture = |rows: usize| -> Vec<u8> {
+        let row = |y| {
+            if y < 9_000 {
+                [0, 0, 255, 255]
+            } else {
+                [0, 255, 0, 255]
+            }
+        };
+        (0..rows).flat_map(|y| row(y).repeat(1_000)).collect()
+    };
+    let paint = |bgra: &[u8], lost| {
+        let picture = preview::Picture { width: 1_000, bgra };
+        place.paint(picture, lost).unwrap()
+    };
+    let at = |of: &[u8], x: usize, y: usize| -> [u8; 4] {
+        of[(y * 200 + x) * 4..][..4].try_into().unwrap()
+    };
+    let long = paint(&picture(10_000), false);
+    // 188 pixels for 1000, so the last 1000 rows are the last 188 of 388.
+    assert_eq!(at(&long, 100, 390), [0, 255, 0, 255]);
+    assert_eq!(at(&long, 100, 210), [0, 255, 0, 255]);
+    assert_eq!(at(&long, 100, 202), [0, 0, 255, 255]);
+    assert_eq!(at(&long, 0, 0)[3], 0);
+    // A short one begins at the top, and nothing is below it.
+    let short = paint(&picture(500), false);
+    assert_eq!(at(&short, 100, 50), [0, 0, 255, 255]);
+    assert_eq!(at(&short, 100, 200), at(&short, 100, 300));
+    for rows in [1, 500, 10_000] {
+        assert!(paint(&picture(rows), true) != paint(&picture(rows), false));
+    }
+}
+
+/// Lets other threads go on, and fails if what a test waits for does not come.
+fn in_time() -> impl Fn() {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    move || {
+        assert!(std::time::Instant::now() < end, "waited too long");
+        std::thread::yield_now();
+    }
+}
+
+/// What a reader makes of `views`, which fail when there are no more. Up to and
+/// with the first failure at the end.
+fn read_all(views: Vec<Result<Option<u8>, Notice>>) -> String {
+    let mut views = views.into_iter();
+    let read = move || match views.next() {
+        Some(view) => Ok(view?.map(|n| vec![n; 12])),
+        None => Err(Notice::OutOfMemory),
+    };
+    let reader = Reader::with(read).unwrap();
+    let mut seen = String::new();
+    let in_time = in_time();
+    while !seen.contains('!') {
+        in_time();
+        for frame in reader.waiting() {
+            match frame {
+                Frame::New(pixels) => seen += &pixels[0].to_string(),
+                Frame::Same => seen.push('='),
+                Frame::Away => seen.push('-'),
+                Frame::Failed(Notice::OutOfMemory) => seen.push('!'),
+                Frame::Failed(_) => seen.push('F'),
+            }
+        }
+    }
+    // It waits for room by now, and must not wait for ever.
+    drop(reader);
+    seen
+}
+
+#[test]
+fn the_reader_hands_over_every_frame_in_order_and_ends() {
+    let views = [Some(1), Some(1), None, Some(2), Some(2), Some(3)]
+        .map(Ok)
+        .into();
+    let seen = read_all(views);
+    assert!(seen.starts_with("1=-2=3!"), "{seen}");
+}
+
+/// Else nothing would say that all is well again.
+#[test]
+fn a_view_after_a_gap_is_new_also_if_it_is_as_before() {
+    let failed = Err(Notice::CaptureFailed);
+    let views = vec![Ok(Some(1)), failed, Ok(Some(1)), Ok(None), Ok(Some(1))];
+    let seen = read_all(views);
+    assert!(seen.starts_with("1F1-1!"), "{seen}");
+
+    let mut p = Progress::new(rect(0, 0, SIDE as i32, SIDE as i32));
+    follow(&mut p, Frame::New(page(500)), false).unwrap();
+    follow(&mut p, Frame::Failed(Notice::CaptureFailed), false).unwrap();
+    assert!(!p.settled([None, None]));
+    follow(&mut p, Frame::New(page(500)), false).unwrap();
+    follow(&mut p, Frame::Same, false).unwrap();
+    assert_eq!(p.status(), &Status::Start);
+    assert!(p.settled([None, None]));
+}
+
+#[test]
+fn only_the_first_frame_ends_it_if_it_fails() {
+    let mut p = Progress::new(rect(0, 0, SIDE as i32, SIDE as i32));
+    follow(&mut p, Frame::Away, false).unwrap();
+    assert_eq!(p.status(), &Status::Wait);
+    let failed = || Frame::Failed(Notice::CaptureFailed);
+    assert_eq!(follow(&mut p, failed(), false), Err(Notice::CaptureFailed));
+    follow(&mut p, Frame::New(page(500)), false).unwrap();
+    assert_eq!(follow(&mut p, failed(), false), Ok(()));
+}
+
+/// Every frame up to the last one, however slowly they are taken.
+#[test]
+fn the_last_view_comes_after_all_that_were_read_before_it() {
+    use std::sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    };
+    let count = Arc::new(AtomicU32::new(0));
+    let reads = count.clone();
+    let read = move || {
+        let n = reads.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(n.to_le_bytes().to_vec()))
+    };
+    let reader = Reader::with(read).unwrap();
+    let mut next = 0;
+    let mut take = |frame: Frame| {
+        let Frame::New(pixels) = frame else {
+            panic!("all are new");
+        };
+        assert_eq!(pixels, u32::to_le_bytes(next));
+        next += 1;
+        next
+    };
+    for _ in 0..50 {
+        for frame in reader.waiting() {
+            take(frame);
+        }
+        // Begun after this, and so with a higher number.
+        let before = count.load(Ordering::SeqCst);
+        let mut end = 0;
+        let each = |frame, last| {
+            assert_eq!(end, 0);
+            let next = take(frame);
+            if last {
+                end = next;
+            }
+            Ok::<(), ()>(())
+        };
+        assert_eq!(reader.last(each), Ok(true));
+        assert!(end > before, "{end} {before}");
+    }
+}
+
+/// Up over several views at once, and then the screen rests: the reader says
+/// only once what is there.
+#[test]
+fn a_view_far_above_is_found_from_one_frame() {
+    let mut p = Progress::new(rect(0, 0, SIDE as i32, SIDE as i32));
+    for top in (0..=1200).step_by(100) {
+        follow(&mut p, Frame::New(page(top)), false).unwrap();
+    }
+    follow(&mut p, Frame::New(page(130)), false).unwrap();
+    for _ in 0..20 {
+        follow(&mut p, Frame::Same, false).unwrap();
+    }
+    assert_eq!(p.status(), &Status::Behind);
+    assert!(!p.lost());
+}
+
+/// A frame that waits for a better one can be the one that has no room, and
+/// nothing comes after it.
+#[test]
+fn a_view_that_rests_at_the_limit_says_so() {
+    let mut p = Progress::new(rect(0, 0, SIDE as i32, SIDE as i32));
+    p.frame(&page(500), 0).unwrap();
+    p.rested(Some(Ok(Step::Full)), 10);
+    assert_eq!(p.status(), &Status::Full);
+    p.same(20);
+    assert_eq!(p.status(), &Status::Full);
+    p.rested(Some(Err(Error::OutOfMemory)), 30);
+    assert_eq!(p.status(), &Status::Full);
+}
+
+/// The bar is below it, and nothing is above.
+#[test]
+fn the_preview_goes_further_down_beside_a_low_region() {
+    let screen = rect(0, 0, 1920, 1080);
+    for dpi in [96, 144] {
+        let layout = layout(&[(screen, dpi)]);
+        for region in [
+            rect(600, 0, 1200, LEAST),
+            rect(600, 0, 600 + LEAST, LEAST),
+            rect(0, 0, LEAST, LEAST),
+            rect(1920 - LEAST, 0, 1920, LEAST),
+        ] {
+            let bar = place(&layout, region).unwrap().rect;
+            let p = preview::place(&layout, region, bar).unwrap();
+            assert!(!p.inside);
+            assert_eq!(p.rect.intersection(screen), Some(p.rect));
+            assert_eq!(p.rect.intersection(bar), None);
+            assert_eq!(p.rect.intersection(region), None);
+        }
+    }
+}
+
+/// Each can take many megabytes, so no more are read while one is added.
+#[test]
+fn only_so_many_frames_are_held_at_a_time() {
+    use std::sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    };
+    let count = Arc::new(AtomicU32::new(0));
+    let reads = count.clone();
+    let read = move || {
+        let n = reads.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(n.to_le_bytes().to_vec()))
+    };
+    let reader = Reader::with(read).unwrap();
+    let in_time = in_time();
+    let mut taken = 0;
+    while taken < 7 {
+        in_time();
+        for _ in reader.waiting() {
+            taken += 1;
+            // Three that wait, and one that is to be handed over.
+            while count.load(Ordering::SeqCst) < taken + 4 {
+                in_time();
+            }
+            // Time for one too many.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert_eq!(count.load(Ordering::SeqCst), taken + 4);
+        }
+    }
 }
