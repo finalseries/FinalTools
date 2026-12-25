@@ -455,3 +455,5 @@ unsafe fn session_message(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
 fn no_acceptance_actions_in_release_protocol() {
     assert!(ft_shot_core::wire::TEST_ACTIONS.is_empty());
 }
+
+// CI experiment: a one-line change to measure a partial rebuild (not for merging).
