@@ -1138,8 +1138,6 @@ enum Step {
     Picture { picture: PictureId, bytes: Vec<u8>, held: Held },
     Reveal { path: PathBuf },
     Notify { text: String, level: Level },
-    /// Taken out before the window's steps are told ([`Status::gauges`]).
-    Gauges(Vec<Gauge>),
     Close,
 }
 
@@ -1232,7 +1230,8 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
             }
             Action::Connect => Some(Step::Connect),
             Action::Notify { text, level } => Some(Step::Notify { text, level }),
-            Action::Gauges(gauges) => Some(Step::Gauges(gauges.into_iter().map(|(g, icon)| Gauge { plugin: id.to_string(), icon: gauge_icon(&icon), rings: g.rings, text: g.text, badge: g.badge, glow: g.glow }).collect())),
+            // Taken out before.
+            Action::Gauges(_) => None,
             Action::Close => Some(Step::Close),
         })
         .collect()
@@ -1635,7 +1634,7 @@ impl PluginLoop {
     /// once the plug-in is done with them.
     fn came(&mut self, calls: usize, result: Result<Vec<Action>, Fault>) -> Turn {
         self.owed += calls;
-        let actions = match result {
+        let mut actions = match result {
             Ok(actions) => actions,
             Err(fault) => {
                 if self.closing {
@@ -1648,14 +1647,15 @@ impl PluginLoop {
             }
         };
         let Some(running) = self.running.as_deref() else { return self.finish() };
-        let mut s = steps(running, actions, &mut self.latest, &self.books, &self.id, self.app.as_ref().map(|(app, _)| app), &keeping(&self.keeper, &self.stop, &self.newest, self.gen));
-        // They are the plug-in's, whatever panel is open.
-        let newest = s.extract_if(.., |s| matches!(s, Step::Gauges(_))).last();
-        if let Some(Step::Gauges(gauges)) = newest.filter(|_| self.status.run != 0 && !self.closing) {
+        // They are the plug-in's, whatever panel is open. Of several the last, before any icon is decoded.
+        let newest = actions.extract_if(.., |a| matches!(a, Action::Gauges(_))).last();
+        if let Some(Action::Gauges(gauges)) = newest.filter(|_| self.status.run != 0 && !self.closing) {
+            let gauges = gauges.into_iter().map(|(g, icon)| Gauge { plugin: self.id.to_string(), icon: gauge_icon(&icon), rings: g.rings, text: g.text, badge: g.badge, glow: g.glow }).collect();
             if self.status.gauges.lock().unwrap_or_else(PoisonError::into_inner).replace(gauges).is_none() {
                 (self.wake)();
             }
         }
+        let s = steps(running, actions, &mut self.latest, &self.books, &self.id, self.app.as_ref().map(|(app, _)| app), &keeping(&self.keeper, &self.stop, &self.newest, self.gen));
         if self.closing {
             // The panel is gone: the window has no use for what still comes, and nothing would hold it back.
         } else if !self.is_live() && self.status.goes_on() {
@@ -1708,7 +1708,7 @@ impl PluginLoop {
                 Step::Write { request, .. } => answers.push(Call::Written { request, outcome: Err(WriteOutcome::Failed) }),
                 Step::Http { request, .. } => answers.push(Call::Http { request, outcome: HttpOutcome::Unreachable, body: Vec::new(), held: None }),
                 Step::Tool { request, .. } => answers.push(Call::Tool { request, outcome: ToolOutcome::Unreachable, result: Vec::new(), held: None }),
-                Step::Ui { .. } | Step::Picture { .. } | Step::Reveal { .. } | Step::Connect | Step::Gauges(_) | Step::Close => {}
+                Step::Ui { .. } | Step::Picture { .. } | Step::Reveal { .. } | Step::Connect | Step::Close => {}
             }
         }
         answers.into_iter().rev().for_each(|a| self.waiting.push_front(a));
@@ -3107,7 +3107,6 @@ impl Plugins {
             // As a `Reveal`: once for what the person did.
             Step::Connect => return Outcome { connect: true, ..Outcome::default() },
             Step::Notify { text, level } => open.notice = Some(Notice { text, level }),
-            Step::Gauges(_) => {}
             Step::Close => {
                 log(&format!("plugin {id}: closed itself"));
                 self.end_within(CLOSE_GRACE);

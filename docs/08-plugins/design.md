@@ -162,7 +162,7 @@ KiB, at most 256 pixels a side); `rings`, the outer one first, each `{ value, le
 `info`, `warning` or `error` for its colour; `text`, up to 64 characters on one line, what it says while the pointer is on it. No ring at all
 draws the icon faint: nothing is known. `badge`, up to 2 characters or none, tells it from another with the same icon, and `glow`, left out for none,
 says that something of it is over soon: `{ step, left, of, look }`, `step` 1 to 3, louder each; `left` of the `of` hours there were when it
-first asked to be seen, begun ones too; and `look`, `stripes` (the default, and what an unknown one is taken for), `crumble`, `dust`, `count` or `fuse`. What a ring counts is the plug-in's to say in the text. Where they stand: `panel.md`, section 5.
+first asked to be seen; and `look`, `stripes` (the default, and what an unknown one is taken for), `crumble`, `dust`, `count` or `fuse`. What a ring counts is the plug-in's to say in the text. Where they stand: `panel.md`, section 5.
 
 **An address** is read by `ft_plugin_core::url::parse`, the one parser in the program (the update module sends its own
 requests through it), and must be `https://`, a host name in lower case, no port written, no
@@ -268,7 +268,7 @@ the one number that counts, in the ring's red at `error`; `label`, what the numb
 then takes no room. A line that is too long is cut off, so a plug-in breaks a long one itself. `strong` is for the one
 button the card is about, and `glow` says that what it offers is over soon, as on a gauge.
 `pale` (default off) draws the rings faint: what is known is old. No ring at all leaves the empty ways. A dial that has the
-same `id` in the next tree turns its rings from the old number to the new one.
+same `id` in the same component of the next tree turns its rings from the old number to the new one.
 
 `arrows` is for the one choice a person makes again and again as they type, such as whom a question goes to. The first enabled
 choice that has it gets the keys, before a slider does. An older FinalTools leaves them to the caret, so such a plug-in has an

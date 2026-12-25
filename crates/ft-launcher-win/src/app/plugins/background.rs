@@ -106,20 +106,31 @@ impl Background {
     }
 }
 
+/// The first [`MAX_GAUGES`] of what `each` shows, with whose they are; those that have no room for any are left out.
+fn fitting<'a, T, G: 'a>(each: impl Iterator<Item = (T, &'a [G])>) -> impl Iterator<Item = (T, &'a [G])> {
+    let mut room = MAX_GAUGES;
+    each.filter_map(move |(whose, gauges)| {
+        let shown = &gauges[..gauges.len().min(room)];
+        room -= shown.len();
+        (!shown.is_empty()).then_some((whose, shown))
+    })
+}
+
 impl Plugins {
-    /// The running plug-ins that show something in the input row, in the order of the list: made to, and not switched off.
+    /// The running plug-ins that show something in the input row and what each does there, in the order of the list: made to,
+    /// not switched off, and only as much as there is room for.
     fn in_input_row(&self) -> impl Iterator<Item = (&Calls, &[Gauge])> {
         let listed = self.runtime.plugins().iter().filter(|p| p.gauges && !self.is_withheld(&p.id));
-        listed.filter_map(|p| {
+        fitting(listed.filter_map(|p| {
             let r = self.background.list.iter().find(|r| r.plugin.id == p.id)?;
             let State::Runs { calls, .. } = &r.state else { return None };
-            (!r.gauges.is_empty()).then_some((calls, r.gauges.as_slice()))
-        })
+            Some((calls, r.gauges.as_slice()))
+        }))
     }
 
-    /// What stands at the end of the input row while its box is empty: as many as there is room for.
+    /// What stands at the end of the input row while its box is empty.
     pub fn gauges(&self) -> Vec<Gauge> {
-        self.in_input_row().flat_map(|(_, gauges)| gauges).take(MAX_GAUGES).cloned().collect()
+        self.in_input_row().flat_map(|(_, gauges)| gauges).cloned().collect()
     }
 
     /// The input window came up: the plug-ins whose gauges are in it may see whether they are still right.
@@ -542,6 +553,14 @@ mod tests {
         assert_eq!(p.running().len(), 1, "one that ran is back");
         drop(p);
         gone(&data);
+    }
+
+    #[test]
+    fn a_plugin_whose_gauges_have_no_room_is_not_told_of_a_showing() {
+        let of = |each: &[(char, &[u8])]| fitting(each.iter().copied()).map(|(whose, g)| (whose, g.len())).collect::<Vec<_>>();
+        assert_eq!(of(&[('a', &[1, 2]), ('b', &[]), ('c', &[3])]), [('a', 2), ('c', 1)]);
+        assert_eq!(of(&[('a', &[0; 3]), ('b', &[0; 4]), ('c', &[0])]), [('a', 3), ('b', 2)]);
+        assert_eq!(of(&[('a', &[0; MAX_GAUGES]), ('b', &[0])]), [('a', MAX_GAUGES)]);
     }
 
     /// What a plug-in shows in the input row stays when its panel closes, is made anew when the window comes up, and goes with

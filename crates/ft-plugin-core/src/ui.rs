@@ -293,8 +293,7 @@ pub struct RowButton {
 /// breaks a long line itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dial {
-    /// Unique within its component. Rings of a dial that was there before, in this component or another, turn from where
-    /// they were.
+    /// Unique within its component. Rings of a dial that was there in the tree before turn from where they were.
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<Picture>,

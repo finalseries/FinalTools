@@ -1,6 +1,7 @@
 //! Cards about things of which a part is left ([`ui::Dial`]): rings around a sign, a number, what it is of, and what can be
 //! done about it. Three or more stand side by side; one or two lie, the rings beside the words.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use ft_plugin_core::protocol::Level;
@@ -33,8 +34,6 @@ const APART: f32 = 10.0;
 const FOOT_APART: f32 = 7.0;
 /// How long a ring turns to a new number.
 const TURN: f32 = 0.7;
-/// Rings remembered, whatever ids a plug-in thinks of.
-const MOST: usize = 64;
 const PALE: f32 = 0.55;
 
 /// A ring on its way from one number to another.
@@ -84,7 +83,7 @@ fn words_height(dial: &Dial, lies: bool) -> f32 {
     let rows = if lies { dial.buttons.len().min(1) } else { dial.buttons.len() } as f32;
     let foot = if dial.foot.is_empty() { 0.0 } else { FOOT_APART + TINY_LINE };
     let gap = if lies && dial.value.is_empty() { APART } else { 0.0 };
-    title_line(dial, lies) + lines(&dial.subtitle) * TINY_LINE + gap + number + lines(&dial.label) * NAME_LINE + lines(&dial.note) * SMALL_LINE + below + rows * (APART + BUTTON) + foot
+    lines(&dial.title) * title_line(dial, lies) + lines(&dial.subtitle) * TINY_LINE + gap + number + lines(&dial.label) * NAME_LINE + lines(&dial.note) * SMALL_LINE + below + rows * (APART + BUTTON) + foot
 }
 
 /// The height of the cards: the highest one's, for all.
@@ -99,6 +98,20 @@ pub(super) fn height(dials: &[Dial]) -> f32 {
         }
     };
     dials.iter().map(of).fold(0.0, f32::max)
+}
+
+/// What ring `k` of a dial is remembered under.
+fn ring_of(id: &str, dial: &str, k: usize) -> String {
+    tile_of(&tile_of(id, dial), &k.to_string())
+}
+
+/// The rings under `node`, as they are remembered.
+pub(super) fn rings_under(node: &ui::Node, out: &mut HashSet<String>) {
+    match &node.kind {
+        ui::Kind::Column { children } | ui::Kind::Row { children } => children.iter().for_each(|c| rings_under(c, out)),
+        ui::Kind::Dials { dials } => out.extend(dials.iter().flat_map(|d| (0..d.rings.len()).map(|k| ring_of(&node.id, &d.id, k)))),
+        _ => {}
+    }
 }
 
 /// What a button is recorded and focused under.
@@ -150,7 +163,7 @@ impl Panel {
         let secondary = Hsla::from(t.secondary);
         let side = side(count);
         let line = side * 0.07;
-        let parts: Vec<(f32, Hsla)> = dial.rings.iter().enumerate().map(|(k, r)| (self.turned(&dial.id, k, r.value, look.still, animate), gauge::colour(r.level, t))).collect();
+        let parts: Vec<(f32, Hsla)> = dial.rings.iter().enumerate().map(|(k, r)| (self.turned(ring_of(id, &dial.id, k), r.value, look.still, animate), gauge::colour(r.level, t))).collect();
         let sign = side * if parts.len() > 1 { 0.3 } else { 0.36 };
         let found = dial.icon.and_then(|k| scene.pictures.iter().find(|(x, _)| *x == k)).map(|(_, p)| p.drawn_at((sign * window.scale_factor()).round() as u32));
         let nothing = parts.is_empty();
@@ -184,12 +197,14 @@ impl Panel {
         });
         let more = (!dial.lines.is_empty()).then(|| {
             let each = dial.lines.iter().map(|l| {
-                let right = div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(number_colour(l.level, t)).child(one_line(&l.right));
+                let right = div().flex_none().max_w_full().overflow_hidden().text_ellipsis().font_weight(FontWeight::SEMIBOLD).text_color(number_colour(l.level, t)).debug_selector(|| "ft-plugin-dial-right".into()).child(one_line(&l.right));
                 div().w_full().h(px(SMALL_LINE)).line_height(px(SMALL_LINE)).text_size(px(SMALL_FONT)).flex().justify_between().whitespace_nowrap().text_color(secondary).child(div().min_w_0().overflow_hidden().text_ellipsis().child(one_line(&l.left))).child(right)
             });
             div().w_full().mt(px(APART)).pt(px(APART)).border_t_1().border_color(t.line).children(each)
         });
-        let buttons: Vec<AnyElement> = dial.buttons.iter().map(|b| self.dial_button(id, &dial.id, b, lies, host, look, window, cx)).collect();
+        // Two on each of two cards have little room: it goes to their words.
+        let tight = count > 1 && dial.buttons.len() > 1;
+        let buttons: Vec<AnyElement> = dial.buttons.iter().map(|b| self.dial_button(id, &dial.id, b, (lies, tight), host, look, window, cx)).collect();
         let most = dial.buttons.iter().filter_map(|b| b.glow).map(|g| g.step).max().unwrap_or(0);
         // A colour of its own for what it says of the glow, and heavier with it.
         let (says, weight) = match most {
@@ -227,7 +242,7 @@ impl Panel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dial_button(&self, id: &str, dial: &str, b: &DialButton, lies: bool, host: &std::rc::Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>) -> AnyElement {
+    fn dial_button(&self, id: &str, dial: &str, b: &DialButton, (lies, tight): (bool, bool), host: &std::rc::Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>) -> AnyElement {
         let t = &look.t;
         let key = button_of(id, dial, &b.id);
         let handle = self.handles.get(&key).cloned();
@@ -250,7 +265,7 @@ impl Panel {
             .relative()
             .w_full()
             .h(px(BUTTON))
-            .px(px(if lies && warned.is_some() { 30.0 } else if lies { 16.0 } else { 6.0 }))
+            .px(px(if !lies || tight { 6.0 } else if warned.is_some() { 30.0 } else { 16.0 }))
             .flex()
             .items_center()
             .justify_center()
@@ -289,15 +304,18 @@ impl Panel {
                 cx.notify();
             }));
         }
-        div().relative().when(!lies, |d| d.w_full().mt(px(APART))).when(lies, |d| d.flex_none()).children(warned.map(|g| glow::ground(g, t, look.still))).child(face).children(glow.map(|g| glow::over(g, t, look.still))).child(recorder(self.drawn.clone(), key)).into_any_element()
+        div().relative().when(!lies, |d| d.w_full().mt(px(APART))).when(lies, |d| d.min_w_0()).children(warned.map(|g| glow::ground(g, t, look.still))).child(face).children(glow.map(|g| glow::over(g, t, look.still))).child(recorder(self.drawn.clone(), key)).into_any_element()
     }
 
-    /// How far ring `k` of a dial is filled now, on its way to `value`.
-    fn turned(&mut self, dial: &str, k: usize, value: u8, still: bool, animate: &mut bool) -> f32 {
-        let (key, to, now) = (tile_of(dial, &k.to_string()), f32::from(value) / 100.0, Instant::now());
-        if self.turns.len() >= MOST && !self.turns.contains_key(&key) {
-            self.turns.clear();
-        }
+    /// The rings that are remembered, and where each goes.
+    #[cfg(test)]
+    pub(crate) fn rings(&self) -> std::collections::HashMap<String, f32> {
+        self.turns.iter().map(|(ring, turn)| (ring.clone(), turn.to)).collect()
+    }
+
+    /// How far the ring remembered under `key` is filled now, on its way to `value`.
+    fn turned(&mut self, key: String, value: u8, still: bool, animate: &mut bool) -> f32 {
+        let (to, now) = (f32::from(value) / 100.0, Instant::now());
         let turn = self.turns.entry(key).or_insert(Turn { from: 0.0, to: 0.0, since: now });
         if turn.to != to {
             *turn = Turn { from: turn.at(turn.since.elapsed().as_secs_f32()), to, since: now };
@@ -338,6 +356,8 @@ mod tests {
         let long = Dial { note: "a\nb".into(), foot: "c".into(), ..short.clone() };
         let three = |last: &Dial| height(&[short.clone(), short.clone(), last.clone()]);
         assert_eq!(three(&long) - three(&short), 2.0 * SMALL_LINE + FOOT_APART + TINY_LINE);
+        let untitled = Dial { title: String::new(), ..short.clone() };
+        assert_eq!(height(&[short.clone(), short.clone(), short.clone()]) - height(&[untitled.clone(), untitled.clone(), untitled]), NAME_LINE, "what is empty takes no room");
         assert_eq!(height(&[short]), side(1) + 2.0 * AROUND, "the rings are the higher part");
     }
 }

@@ -37,7 +37,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -619,6 +619,10 @@ impl Panel {
         let mut scales = HashMap::new();
         let mut buttons = Vec::new();
         collect(&scene.tree.root, &mut fields, &mut lists, &mut scales, &mut buttons);
+        // A ring that went is forgotten, or whatever ids a plug-in thinks of would add up.
+        let mut rings = HashSet::new();
+        dials::rings_under(&scene.tree.root, &mut rings);
+        self.turns.retain(|ring, _| rings.contains(ring));
         // Fields: kept by id with what the person typed, unless the tree's value moved. One of a line that has many now, or the
         // other way round, is another field that goes on with the same text, as far as it can have it.
         let mut turned = HashMap::new();

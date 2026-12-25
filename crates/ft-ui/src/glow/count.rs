@@ -22,6 +22,15 @@ fn marks(glow: Glow) -> (usize, usize) {
     }
 }
 
+/// What is left in words: `19H` on the last day, `2D` before it.
+fn words(glow: Glow) -> (String, &'static str) {
+    match glow.left {
+        left if glow.step >= 3 && left <= 24 => (left.to_string(), "H"),
+        left if left > 99 * 24 => ("99+".into(), "D"),
+        left => (left.div_ceil(24).to_string(), "D"),
+    }
+}
+
 fn draw(all: &Outline, off: f32, gap: f32, s: &Scene, window: &mut Window) {
     let ((count, lit), hue) = (marks(s.glow), rgb(HUES[s.k]));
     let gap = if count == 1 { 0.0 } else { gap / all.length() };
@@ -61,9 +70,8 @@ pub(super) fn gauge(all: &Outline, s: &Scene, window: &mut Window) {
 
 /// The days left (`2D`), or the hours on the last one (`19H`), at a gauge's lower right.
 pub(super) fn number(s: &Scene) -> Div {
-    let (_, lit) = marks(s.glow);
+    let (left, unit) = words(s.glow);
     let middle = crate::gauge::SIDE / 2.0;
-    let unit = if s.glow.step >= 3 && s.glow.left <= 24 { "H" } else { "D" };
     let back: Hsla = s.t.background.into();
     div()
         .absolute()
@@ -82,7 +90,7 @@ pub(super) fn number(s: &Scene) -> Div {
         .text_size(px(8.0))
         .line_height(px(HIGH))
         .font_weight(FontWeight::BOLD)
-        .child(SharedString::from(lit.to_string()))
+        .child(SharedString::from(left))
         .child(div().text_size(px(6.5)).child(unit))
 }
 
@@ -110,6 +118,15 @@ mod tests {
         assert_eq!([of(3, 24, 72), of(3, 19, 72), of(3, 1, 24), of(3, 0, 24)], [(24, 24), (24, 19), (24, 1), (24, 1)]);
         assert_eq!(of(1, 168, 168), (7, 7));
         assert_eq!(of(1, 65_535, 65_535), (24, 24));
+    }
+
+    #[test]
+    fn the_number_is_what_is_left_and_not_the_marks() {
+        let of = |step, left| words(Glow { step, left, of: 65_535, look: GlowLook::Count });
+        let is = |left: &str, unit| (left.to_string(), unit);
+        assert_eq!([of(1, 720), of(1, 49), of(2, 48), of(3, 25)], [is("30", "D"), is("3", "D"), is("2", "D"), is("2", "D")]);
+        assert_eq!([of(3, 24), of(3, 19), of(3, 0)], [is("24", "H"), is("19", "H"), is("0", "H")]);
+        assert_eq!([of(1, 2_376), of(1, 65_535)], [is("99", "D"), is("99+", "D")]);
     }
 
     #[test]

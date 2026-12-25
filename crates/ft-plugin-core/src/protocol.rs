@@ -284,7 +284,7 @@ pub struct Gauge {
 pub struct Glow {
     /// 1 to [`MAX_GLOW`], louder each step.
     pub step: u8,
-    /// Hours left, begun ones too, of the `of` there were when it first asked to be seen.
+    /// Hours left, of the `of` there were when it first asked to be seen.
     pub left: u16,
     pub of: u16,
     #[serde(default)]

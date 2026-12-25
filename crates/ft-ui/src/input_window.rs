@@ -2379,6 +2379,50 @@ mod tests {
         assert!(a.size == b.size && a.size.width > a.size.height, "{a:?}");
     }
 
+    /// What is too long is cut off: a line's right part, and two buttons side by side on each of two cards.
+    #[gpui::test]
+    fn what_is_on_a_dial_stays_on_it(cx: &mut TestAppContext) {
+        use ft_plugin_core::protocol::{Glow, GlowLook};
+        let long = "很长的字".repeat(8);
+        let button = |id: &str| pui::DialButton { id: id.into(), label: long.clone(), enabled: true, strong: false, glow: Some(Glow { step: 3, left: 9, of: 72, look: GlowLook::Stripes }) };
+        let dial = |id: &str| pui::Dial { id: id.into(), title: "x".into(), lines: vec![pui::DialLine { left: "左".into(), right: long.clone(), level: Default::default() }], buttons: vec![button("a"), button("b")], ..pui::Dial::default() };
+        for n in 1..=3 {
+            let host = PanelHost::open(Tree { root: node("d", Kind::Dials { dials: ["p", "q", "r"][..n].iter().map(|id| dial(id)).collect() }) });
+            let (_shared, view, window) = panel_window(cx, host);
+            let drawn = |id: &str, cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap();
+            let card = drawn("d/p", cx);
+            let [a, b] = ["d/p/a", "d/p/b"].map(|id| drawn(id, cx));
+            for part in [a, b] {
+                assert!(part.left() > card.left() && part.right() < card.right() && part.size.width > px(30.0), "{n}: {part:?} in {card:?}");
+            }
+            assert!(a.right() < b.left() || a.bottom() < b.top(), "{n}: {a:?} {b:?}");
+            let right = gpui::VisualTestContext::from_window(window, cx).debug_bounds("ft-plugin-dial-right").expect("a line");
+            let last = drawn(&format!("d/{}", ["p", "q", "r"][n - 1]), cx);
+            assert!(right.left() > last.left() && right.right() < last.right(), "{n}: {right:?} in {last:?}");
+        }
+    }
+
+    /// Cards of one name in two components turn each to its own number, and a ring that went is forgotten.
+    #[gpui::test]
+    fn a_ring_is_its_component_s(cx: &mut TestAppContext) {
+        use ft_plugin_core::protocol::{Level, Ring};
+        let dials = |id: &str, names: std::ops::Range<usize>, value| node(id, Kind::Dials { dials: names.map(|k| pui::Dial { id: k.to_string(), title: "x".into(), rings: vec![Ring { value, level: Level::Info }; 2], ..pui::Dial::default() }).collect() });
+        let tree = |children| Some(Rc::new(Tree { root: node("root", Kind::Column { children }) }));
+        let host = PanelHost::open(Tree { root: node("none", Kind::Divider) });
+        *host.tree.borrow_mut() = tree((0..7).map(|k| dials(&format!("d{k}"), 0..5, 10 * k as u8)).collect());
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let known = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panel.rings());
+        let now = known(cx);
+        assert_eq!(now.len(), 70);
+        assert_eq!((now["d1/0/0"], now["d6/0/0"]), (0.1, 0.6));
+        *host.tree.borrow_mut() = tree(vec![dials("d1", 4..6, 50)]);
+        cx.update_window(window, |_, window, _| window.refresh()).unwrap();
+        cx.run_until_parked();
+        let mut now: Vec<_> = known(cx).into_iter().collect();
+        now.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(now, ["d1/4/0", "d1/4/1", "d1/5/0", "d1/5/1"].map(|k| (k.to_string(), 0.5)));
+    }
+
     /// A tile that failed is marked whether it has a picture or not.
     #[gpui::test]
     fn a_failed_tile_with_a_picture_says_that_it_failed(cx: &mut TestAppContext) {
