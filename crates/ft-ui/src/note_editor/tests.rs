@@ -506,6 +506,22 @@ fn an_input_method_is_told_of_its_own_text(cx: &mut TestAppContext) {
         (index(&mut t, below), index(&mut t, first)),
         (Some(1), Some(0))
     );
+    t.commit("");
+    // Drawn, it is shorter than the note, or longer, or not in the line that is asked about.
+    for (text, composed, end) in [
+        ("abcd", "你", 1),
+        ("a", "你好abc", 5),
+        ("one\ntwo", "好", 1),
+        ("one\n!40x20", "好", 1),
+    ] {
+        t.host.editor.replace(Some(note(text)));
+        t.keys("ctrl-a");
+        t.compose(composed);
+        assert_eq!(index(&mut t, below), Some(end), "{text}");
+        t.commit("");
+    }
+    t.host.editor.replace(Some(note("ab")));
+    t.keys("ctrl-a");
     t.input(|e, window, cx| {
         e.replace_and_mark_text_in_range(None, "好abc", Some(1..3), window, cx);
         let selected = e.selected_text_range(false, window, cx).unwrap();
