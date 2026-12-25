@@ -101,18 +101,27 @@ impl PictureView {
         self.space = Bounds::new(self.view.origin + point(left, top), own);
     }
 
-    /// From all of it to its own size, or back. What is under `at` stays there, as far as there is something to scroll.
-    fn switch(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let old = self.space;
+    /// The part of the picture that is at `at`: 0 to 1 across and down.
+    fn part_at(&self, at: Point<Pixels>) -> (f32, f32) {
         // Before the first frame it has no size. A side can be less than one unit, where a unit is several pixels.
         let part = |from: Pixels, side: Pixels| if side > px(0.0) { from / side } else { 0.5 };
-        let across = part(at.x - old.left(), old.size.width);
-        let down = part(at.y - old.top(), old.size.height);
-        self.own_size = !self.own_size;
+        let Bounds { origin, size } = self.space;
+        let from = at - origin;
+        (part(from.x, size.width), part(from.y, size.height))
+    }
+
+    /// Lays it out with this part at `at`, as far as there is something to scroll.
+    fn lay_out_with(&mut self, (across, down): (f32, f32), at: Point<Pixels>) {
         let own = in_units(self.dots(), self.scale);
-        let from = at - self.view.origin;
-        self.moved = point(own.width * across, own.height * down) - from;
+        self.moved = point(own.width * across, own.height * down) - (at - self.view.origin);
         self.lay_out();
+    }
+
+    /// From all of it to its own size, or back. What is under `at` stays there.
+    fn switch(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let part = self.part_at(at);
+        self.own_size = !self.own_size;
+        self.lay_out_with(part, at);
         cx.notify();
     }
 
@@ -222,8 +231,15 @@ impl PictureView {
     }
 
     fn frame(&mut self, bounds: Bounds<Pixels>, scale: f32, cx: &mut Context<Self>) -> Shown {
+        let middle = self.part_at(self.view.center());
+        let other = scale != self.scale;
         (self.view, self.scale) = (bounds, scale);
-        self.lay_out();
+        if other {
+            // On another screen a pixel is another part of a unit. What was in the middle stays there.
+            self.lay_out_with(middle, bounds.center());
+        } else {
+            self.lay_out();
+        }
         self.album.begin();
         let shown = self.album.show(&self.picture, self.dots());
         let loader = self.loader.clone();
@@ -358,6 +374,26 @@ mod tests {
             assert_eq!(v.space.size.width, px(0.5));
             v.switch(v.view.center(), cx);
             assert_eq!(v.space.center(), v.view.center());
+        });
+    }
+
+    #[gpui::test]
+    fn the_same_part_is_seen_on_a_screen_with_another_scaling(cx: &mut TestAppContext) {
+        let (view, mut cx) = open(cx, picture(1600, 1600), false);
+        view.update(&mut cx, |v, cx| {
+            let bounds = Bounds::new(Point::default(), size(px(200.0), px(100.0)));
+            v.frame(bounds, 1.0, cx);
+            v.switch(bounds.center(), cx);
+            assert_eq!(v.moved, point(px(700.0), px(750.0)));
+            v.go(point(px(100.0), px(-250.0)), cx);
+            for (scale, x, y) in [
+                (2.0, 350.0, 225.0),
+                (1.0, 800.0, 500.0),
+                (1.0, 800.0, 500.0),
+            ] {
+                v.frame(bounds, scale, cx);
+                assert_eq!(v.moved, point(px(x), px(y)));
+            }
         });
     }
 

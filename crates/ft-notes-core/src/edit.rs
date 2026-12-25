@@ -476,7 +476,13 @@ impl Editor {
             |ids: &Vec<LineId>| ids.is_empty() || ids.iter().any(|id| places.contains_key(id));
         let others = self.requests.iter().enumerate();
         let others = others.filter(|(_, r)| !r.made.as_ref().is_some_and(there));
-        let behind = others.filter(|(_, r)| self.place(r, &places) == Some(line));
+        let none = self.requests.iter().all(|r| r.made.is_none());
+        let place = |r: &Request| match none {
+            // Then what they are behind says nothing, and there may be many.
+            true => self.place_of(r.line, &places),
+            false => self.place(r, &places),
+        };
+        let behind = others.filter(|(_, r)| place(r) == Some(line));
         let behind = behind.map(|(i, _)| i).collect();
         let id = (self.new_id)();
         let line = self.lines[line].id;

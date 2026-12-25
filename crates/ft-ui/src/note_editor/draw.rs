@@ -138,15 +138,19 @@ impl NoteEditor {
                     Row::Words { range, .. } => range.start,
                     Row::Picture(..) => 0,
                 };
-                Some((
-                    Pos::new(at.line, place),
-                    self.down - self.layout.extent(at).0,
-                ))
+                let (top, height) = self.layout.extent(at);
+                Some((Pos::new(at.line, place), self.down - top, height))
             });
         self.lay_out_for(&spec, window);
-        if let Some((place, past)) = top.filter(|(place, _)| self.layout.line(place.line).is_some())
-        {
-            self.down = self.layout.extent(self.row_of(place, false)).0 + past;
+        if let Some((place, past, old)) = top.filter(|top| self.layout.line(top.0.line).is_some()) {
+            let (top, height) = self.layout.extent(self.row_of(place, false));
+            // A picture may be higher or lower now, and the same part of it is to be seen. Above it is a gap.
+            self.down = top
+                + if past > 0.0 {
+                    past * height / old
+                } else {
+                    past
+                };
         }
         self.down = self.moved_up(high);
         self.follow = false;

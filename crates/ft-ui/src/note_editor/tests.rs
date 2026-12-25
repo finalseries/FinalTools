@@ -2027,6 +2027,28 @@ fn two_pictures_do_not_touch(cx: &mut TestAppContext) {
     assert_eq!(told.take(), []);
 }
 
+/// The view begins in the middle of a picture, which gets lower as the note gets narrower.
+#[gpui::test]
+fn the_same_part_of_a_picture_is_seen_in_another_width(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, "one\n!2000x20000\ntwo", 40, 5.0);
+    t.cx.simulate_event(ScrollEvent {
+        position: point(px(5.0), px(5.0)),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-1000.0))),
+        ..Default::default()
+    });
+    let part = |t: &mut Test| {
+        let down = t.down();
+        let (top, height) = t.input(|e, _, _| e.layout.extent(At { line: 1, row: 0 }));
+        ((down - top) / height, height)
+    };
+    let (before, high) = part(&mut t);
+    assert!((0.2..0.8).contains(&before), "{before}");
+    t.resize(20, 5.0);
+    let (after, low) = part(&mut t);
+    assert!(low < high * 0.6);
+    assert!((after - before).abs() < 0.001, "{before} {after}");
+}
+
 /// REQ-1119: read once, and made again only for another size or when a note is shown.
 #[gpui::test]
 fn a_picture_is_read_when_it_is_in_sight(cx: &mut TestAppContext) {
