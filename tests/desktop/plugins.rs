@@ -808,13 +808,14 @@ fn p08_a_first_installs_pins_wait_for_their_plug_ins() {
     let user_file = setup.data.join(persist::USER_DATA_FILE);
     let pinned = || persist::decode_user_data(&std::fs::read_to_string(&user_file).unwrap_or_default()).map(|u| u.pinned.iter().map(|k| k.as_str().to_string()).collect::<Vec<_>>()).unwrap_or_default();
     let shown = |s: &State| s.actions.iter().map(|a| a.kind.clone()).filter(|k| k.starts_with("plugin|")).collect::<Vec<_>>();
-    let three = ["plugin|volume", "plugin|display", "plugin|localsend", PIN_PLACE];
+    let first = ["plugin|+volume", "plugin|+display", "plugin|+localsend", PIN_PLACE];
+    let three = ["plugin|volume", first[1], first[2], first[3]];
 
     let l = setup.start_test_build();
-    assert!(wait_until(WAIT, || pinned() == three), "{:?}", pinned());
+    assert!(wait_until(WAIT, || pinned() == first), "{:?}", pinned());
     assert!(!setup.data.join("setup-choices.txt").exists(), "taken over");
     l.summon();
-    l.wait("the three places", |s| s.text.is_empty() && shown(s) == three);
+    l.wait("the three places", |s| s.text.is_empty() && shown(s) == first);
     capture_input(&l, "pins-waiting");
     press(VK_RETURN);
     let there = install::folder(&setup.data).join("volume").join("echo.exe");
@@ -823,6 +824,7 @@ fn p08_a_first_installs_pins_wait_for_their_plug_ins() {
         l.summon();
     }
     l.wait("the three places again", |s| s.text.is_empty() && shown(s) == three);
+    assert!(wait_until(WAIT, || pinned() == three), "its own pin is kept: {:?}", pinned());
     capture_input(&l, "pins-one-there");
     assert!(
         wait_until(WAIT, || {

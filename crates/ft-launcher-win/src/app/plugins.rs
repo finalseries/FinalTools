@@ -817,6 +817,11 @@ pub(super) fn pin_key(id: &str) -> EntryKey {
     EntryKey::new(format!("{PIN_PREFIX}{id}"))
 }
 
+/// What the place of plug-in `id` is kept as until it is here.
+pub(super) fn place_key(id: &str) -> EntryKey {
+    EntryKey::new(format!("{PIN_PLACE}{id}"))
+}
+
 const PIN_PREFIX: &str = "plugin|";
 /// A piece of a puzzle, for one without an icon.
 const PLUGIN_GLYPH: char = '\u{EA86}';
@@ -2431,19 +2436,19 @@ impl Plugins {
         there.map(|p| Extension { key: pin_key(&p.id), display: p.name.clone().into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] }).collect()
     }
 
-    /// The same, and what a first install pins besides: the plug-ins that are not here, each of which keeps its place, a
-    /// press on it installing it ([`fetch`]), and the empty place ([`PIN_PLACE`]).
+    /// The same, and the places a first install keeps: that of each plug-in which is not here yet, a press on it installing
+    /// it ([`fetch`]), and the empty one ([`PIN_PLACE`]). A pin the person made of such a plug-in is none of them.
     pub fn pins(&self) -> Vec<Extension> {
         let mut all = self.pinnable();
         for (id, name, _) in settings::guide::PLUGINS[..settings::guide::PINNED].iter().filter(|(id, ..)| self.is_missing(id)) {
-            all.push(Extension { key: pin_key(id), display: format!("{name} · 按一下安装").into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] });
+            all.push(Extension { key: place_key(id), display: format!("{name} · 按一下安装").into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] });
         }
         all.push(Extension { key: EntryKey::new(PIN_PLACE), display: "固定应用或插件".into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] });
         all
     }
 
     /// Whether plug-in `id` is one a first install pins, and is not here. One that is switched off is here.
-    pub fn is_missing(&self, id: &str) -> bool {
+    fn is_missing(&self, id: &str) -> bool {
         settings::guide::PLUGINS[..settings::guide::PINNED].iter().any(|(p, ..)| *p == id)
             && !self.runtime.plugins().iter().any(|p| p.id == id)
             && !with_live(|l| l.found.iter().any(|f| f.id == id && f.plugin.is_ok())).unwrap_or(false)
@@ -2455,14 +2460,12 @@ impl Plugins {
         self.runtime.plugins().get(m.index).map(|p| pin_key(&p.id))
     }
 
-    /// What the pin of plug-in `id` shows; `None` for one without an icon.
-    pub fn pin_face(&self, id: &str) -> Option<Face> {
-        if pin_key(id).as_str() == PIN_PLACE {
-            Some(Face::Place)
-        } else if self.is_missing(id) {
-            first_icon(id).map(Face::Waits)
-        } else {
-            self.icon(id).map(Face::Tile)
+    /// What the pin `key` of a plug-in, or a place among the pins, shows; `None` for one without an icon.
+    pub fn pin_face(&self, key: &EntryKey) -> Option<Face> {
+        match key.as_str().strip_prefix(PIN_PLACE) {
+            Some("") => Some(Face::Place),
+            Some(waits) => first_icon(waits).map(Face::Waits),
+            None => self.icon(id_of(key)?).map(Face::Tile),
         }
     }
 
@@ -3582,18 +3585,20 @@ mod panel_tests {
     fn a_first_installs_pin_keeps_its_place_until_the_plugin_is_there() {
         LIVE.with(|l| *l.borrow_mut() = None);
         let h = scripted_among(vec![Plugin { name: "音量".into(), ..plugin("volume", &["yl"]) }], Box::new(|_, _| Ok(vec![])));
-        let of = |id: &str| h.p.pins().into_iter().find(|e| id_of(&e.key) == Some(id));
+        let of = |id: &str| h.p.pins().into_iter().find(|e| e.key == pin_key(id));
+        let place = |id: &str| h.p.pins().into_iter().find(|e| e.key == place_key(id));
         // Not in the store's list yet, and there all the same: its own name and icon.
         assert_eq!(of("volume").unwrap().display, "音量");
-        let gone = of("display").unwrap();
+        assert!(place("volume").is_none() && of("display").is_none(), "a pin the person made does not show without its plug-in");
+        let gone = place("display").unwrap();
         assert!(gone.display.starts_with("显示器亮度 · "));
         assert_eq!(h.p.pins().last().map(|e| e.key.as_str().to_string()).as_deref(), Some(PIN_PLACE));
         for (id, ..) in &settings::guide::PLUGINS[..settings::guide::PINNED] {
             assert!(first_icon(id).is_some_and(|p| p.size() == (72, 72)), "{id}");
         }
-        assert!(matches!(h.p.pin_face("display"), Some(Face::Waits(_))) && matches!(h.p.pin_face("+"), Some(Face::Place)));
-        assert!(h.p.pin_face("volume").is_none(), "here, without an icon");
-        assert!(of("localsend").is_some() && of("tinyimg").is_none() && !h.p.pinnable().iter().any(|e| e.key == gone.key));
+        assert!(matches!(h.p.pin_face(&gone.key), Some(Face::Waits(_))) && matches!(h.p.pin_face(&EntryKey::new(PIN_PLACE)), Some(Face::Place)));
+        assert!(h.p.pin_face(&pin_key("volume")).is_none(), "here, without an icon");
+        assert!(place("localsend").is_some() && place("tinyimg").is_none() && !h.p.pinnable().iter().any(|e| e.key == gone.key));
         assert!(h.p.is_missing("display") && !h.p.is_missing("volume") && !h.p.is_missing("tinyimg"));
     }
 

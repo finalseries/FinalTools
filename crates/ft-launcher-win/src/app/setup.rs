@@ -188,7 +188,7 @@ pub(super) fn take_pins(store: &Store, user: &mut UserData) {
     let dir = store.dir();
     let Some(chosen) = read(dir).filter(|c| c.pins) else { return };
     if !dir.join(USER_DATA_FILE).exists() && *user == UserData::default() {
-        guide::PLUGINS[..guide::PINNED].iter().for_each(|(id, ..)| user.pin(&super::plugins::pin_key(id)));
+        guide::PLUGINS[..guide::PINNED].iter().for_each(|(id, ..)| user.pin(&super::plugins::place_key(id)));
         user.pin(&EntryKey::new(PIN_PLACE));
         store.save_user_data(user);
         // Not on disk yet: the next start does it again.
@@ -340,7 +340,7 @@ mod tests {
         let store = Store::open(&dir).unwrap();
         let mut user = store.load_user_data();
         take_pins(&store, &mut user);
-        let keys = ["plugin|volume", "plugin|display", "plugin|localsend", PIN_PLACE];
+        let keys = ["plugin|+volume", "plugin|+display", "plugin|+localsend", PIN_PLACE];
         assert_eq!(user.pinned.iter().map(|k| k.as_str()).collect::<Vec<_>>(), keys);
         assert_eq!(store.load_user_data(), user, "on disk");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "plugin\tvolume\n", "the plug-in still waits");

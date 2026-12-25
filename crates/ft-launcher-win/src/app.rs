@@ -673,7 +673,9 @@ pub fn run(opts: Options) -> i32 {
     let apps = crate::composio::Apps::new(&opts.data_dir, ft_update_core::manifest::user_agent(opts.update.version));
     let mut plugins = plugins::Plugins::scanned(plugin_scan(&opts.data_dir), plugin_wake(h.hwnd.0 as isize), apps.clone());
     plugins.set_dark(dark(&prefs, look));
-    session.replace_plugins(plugins.pins());
+    if session.replace_plugins(plugins.pins()) {
+        store.save_user_data(session.user());
+    }
     let palette: theme::Palette = resolved.into();
     let high_contrast = resolved.look == ft_prefs_core::palette::Look::HighContrast;
     crate::dialogs::palette_changed(palette, resolved.disabled.into(), high_contrast);
@@ -820,7 +822,7 @@ pub fn run(opts: Options) -> i32 {
     shot_settings::install();
     // The input window's plug-ins were read before the store's start put back or cleared what an unfinished step left:
     // read again once it has. Which are switched off is known only now.
-    with(|a| a.session.replace_plugins(a.plugins.pins()));
+    with(put_pins);
     plugins_changed();
     tray::install(h.hwnd, WM_TRAY);
     tray_sync();
@@ -3083,12 +3085,10 @@ fn apply(effect: Effect) {
         // 08-plugins: the pin of a plug-in, opened as its row is.
         Effect::OpenPlugin(key) => {
             if let Some(id) = plugins::id_of(&key) {
-                if key.as_str() == PIN_PLACE {
-                    hold_or_show(plugins::HOW_TO_PIN);
-                } else if with(|a| a.plugins.is_missing(id)).unwrap_or(false) {
-                    plugins::fetch(id);
-                } else {
-                    gui::open_plugin(id);
+                match key.as_str().strip_prefix(PIN_PLACE) {
+                    Some("") => hold_or_show(plugins::HOW_TO_PIN),
+                    Some(waits) => plugins::fetch(waits),
+                    None => gui::open_plugin(id),
                 }
             }
         }
@@ -5281,6 +5281,13 @@ fn set_text(text: &str) {
     gui::set_text(text);
 }
 
+/// The plug-ins that can be pinned, as they are now.
+fn put_pins(a: &mut App) {
+    if a.session.replace_plugins(a.plugins.pins()) {
+        a.store.save_user_data(a.session.user());
+    }
+}
+
 /// How this build reads its plug-ins: the ones installed in the data folder (`plugins/`, less `disabled.txt`'s), at
 /// the start and again after [`plugins_changed`], and in the test builds the mock after them.
 fn plugin_scan(data_dir: &std::path::Path) -> plugins::Scan {
@@ -5677,7 +5684,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                             }
                             Pick::Extension(row) => {
                                 let e = &row.extension;
-                                let face = plugins::id_of(&e.key).and_then(|id| a.plugins.pin_face(id)).unwrap_or(Face::Glyph(e.glyph));
+                                let face = a.plugins.pin_face(&e.key).unwrap_or(Face::Glyph(e.glyph));
                                 (e.display.to_string(), face, false)
                             }
                             Pick::Action(row) => {
