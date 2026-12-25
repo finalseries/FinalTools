@@ -578,6 +578,17 @@ fn req_1116_pictures_for_one_place_keep_their_order() {
     e.select(Selection::at(Pos::new(0, 0)));
     e.insert_pictures(third, vec![picture(3)]).unwrap();
     assert_eq!(show(&e), ["|a", "<1>", "b", "<2>", "<3>"]);
+    // The first is taken back before the third is asked for.
+    let mut e = editor(&["a|", "b"]);
+    let two = [e.spot(), e.spot()];
+    e.insert_pictures(two[0], vec![picture(1)]).unwrap();
+    e.undo();
+    let third = e.spot();
+    e.select(Selection::new(Pos::new(0, 0), Pos::new(1, 1)));
+    e.insert_pictures(two[1], vec![picture(2)]).unwrap();
+    e.select(Selection::at(Pos::new(0, 0)));
+    e.insert_pictures(third, vec![picture(3)]).unwrap();
+    assert_eq!(show(&e), ["|a", "b", "<2>", "<3>"]);
     // Two after a picture that has another one below it.
     let mut e = editor(&["a|", "b"]);
     e.insert_pictures(e.spot(), vec![picture(1), picture(2)])

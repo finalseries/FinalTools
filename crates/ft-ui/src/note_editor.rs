@@ -240,7 +240,7 @@ impl NoteEditor {
             composition.around = Default::default();
         }
         self.layout.clear();
-        self.album.look_again(|_| true);
+        self.album.look_at_all_again();
         self.down = 0.0;
         self.scrolled += 1;
         self.drag = None;

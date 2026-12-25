@@ -500,9 +500,11 @@ impl Editor {
             let at_line = a.line == spot.line && a.first > spot.revision;
             since(a) && (at_line || Some(a.row) == spot.row)
         };
-        // They may be gone, and are then still what the row began with.
-        let first = self.arrived.values().filter(|a| same(a));
-        let first = first.min_by_key(|a| a.with).copied();
+        // A row goes on when what it began with is gone, but these are not put behind that.
+        let row = self.arrived.values().filter(|a| same(a));
+        let row = row.min_by_key(|a| a.with).map(|a| a.row);
+        let there = self.lines.iter().filter_map(|l| self.arrived.get(&l.id));
+        let first = there.filter(|a| same(a)).map(|a| a.with).min();
         let last = |which: &dyn Fn(&Arrived) -> bool| {
             let arrived = |l: &Line| self.arrived.get(&l.id).is_some_and(which);
             self.lines.iter().rposition(arrived)
@@ -546,8 +548,8 @@ impl Editor {
         let arrived = Arrived {
             line: spot.line,
             with,
-            first: first.map_or(with, |a| a.with),
-            row: spot.row.or(first.map(|a| a.row)).unwrap_or(with),
+            first: first.unwrap_or(with),
+            row: spot.row.or(row).unwrap_or(with),
         };
         for line in &self.lines[at..at + count] {
             self.arrived.insert(line.id, arrived);

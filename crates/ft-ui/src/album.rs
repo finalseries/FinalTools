@@ -112,6 +112,8 @@ pub(crate) enum Shown {
 struct Kept {
     /// `None`: there is no copy, or a damaged one.
     sheet: Option<Arc<Sheet>>,
+    /// The copy may have changed since: it is read once more when this is shown.
+    doubted: bool,
     /// The last frame that showed it.
     seen: u64,
 }
@@ -145,7 +147,7 @@ impl Album {
         let Some(sheet) = &kept.sheet else {
             return Shown::Missing;
         };
-        if sheet.size != size {
+        if sheet.size != size || kept.doubted {
             self.wanted.push((*picture, size));
         }
         Shown::Ready(sheet.clone())
@@ -163,6 +165,15 @@ impl Album {
         self.doubtful = self.making;
     }
 
+    /// Another note is shown: every copy is read once more, as it may be gone or damaged by now. Until then the pictures
+    /// that there are stay in sight.
+    pub(crate) fn look_at_all_again(&mut self) {
+        self.look_again(|_| true);
+        for kept in self.kept.values_mut() {
+            kept.doubted = true;
+        }
+    }
+
     /// Takes in what was made.
     fn take(&mut self, picture: &Picture, sheet: Option<Sheet>) {
         self.making = false;
@@ -172,6 +183,7 @@ impl Album {
         }
         let kept = Kept {
             sheet: sheet.map(Arc::new),
+            doubted: doubtful,
             seen: self.frame,
         };
         self.kept.insert(*picture, kept);
@@ -388,5 +400,31 @@ mod tests {
         assert!(!album.is_missing(&two));
         album.take(&two, None);
         assert!(album.is_missing(&two));
+    }
+
+    #[test]
+    fn every_copy_is_read_once_more_for_another_note() {
+        let (one, small) = (picture(1, 4, 4), size(4, 4));
+        let sheet = || Sheet::new(RgbaImage::new(4, 4), small);
+        let mut album = Album::default();
+        let wanted = |album: &mut Album| {
+            album.begin();
+            assert!(matches!(album.show(&one, small), Shown::Ready(_)));
+            album.wanted.len()
+        };
+        album.take(&one, sheet());
+        assert_eq!(wanted(&mut album), 0);
+        album.look_at_all_again();
+        assert_eq!(wanted(&mut album), 1, "and it stays in sight");
+        // The note changes once more while it is read.
+        album.making = true;
+        album.look_at_all_again();
+        album.take(&one, sheet());
+        assert_eq!(wanted(&mut album), 1);
+        album.take(&one, sheet());
+        assert_eq!(wanted(&mut album), 0);
+        album.look_at_all_again();
+        album.take(&one, None);
+        assert!(album.is_missing(&one));
     }
 }

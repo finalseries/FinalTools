@@ -2012,7 +2012,7 @@ fn two_pictures_do_not_touch(cx: &mut TestAppContext) {
     assert_eq!(told.take(), []);
 }
 
-/// REQ-1119: read once, and made again only for another size.
+/// REQ-1119: read once, and made again only for another size or when a note is shown.
 #[gpui::test]
 fn a_picture_is_read_when_it_is_in_sight(cx: &mut TestAppContext) {
     let text = "!50x17\none\ntwo\nthree\nfour\nfive\nsix\nseven\n!200x100";
@@ -2030,10 +2030,13 @@ fn a_picture_is_read_when_it_is_in_sight(cx: &mut TestAppContext) {
     assert_eq!(t.reads(), [200], "it is as wide as the note");
     t.keys("ctrl-home");
     assert_eq!(t.reads(), [0u8; 0], "this one is as large as before");
-    // A file that was changed may say two sizes of one copy: 306 has the digest of 50. Each is made once.
+    // A file that was changed may say two sizes of one copy: 306 has the digest of 50. Each is made once, and
+    // the first was there already, but its copy may have gone since.
     t.host.editor.replace(Some(note("!50x17\n!306x17")));
     t.input(|e, _, cx| e.show_another(cx));
-    assert_eq!(t.reads(), [50]);
+    assert_eq!(t.reads(), [50, 50]);
+    t.typed("x");
+    assert_eq!(t.reads(), [0u8; 0]);
 }
 
 /// REQ-1122.
@@ -2060,6 +2063,14 @@ fn a_picture_whose_copy_is_missing(cx: &mut TestAppContext) {
     assert_eq!(t.reads(), [4]);
     let (_, height) = t.input(|e, _, _| e.layout.extent(At { line: 1, row: 0 }));
     assert!(height < f64::from(ROW));
+    // Its copy goes while another note is shown.
+    t.host.missing.lock().unwrap().insert(4);
+    t.input(|e, _, cx| e.show_another(cx));
+    assert_eq!(t.reads(), [4]);
+    let (_, height) = t.input(|e, _, _| e.layout.extent(At { line: 1, row: 0 }));
+    assert_eq!(height, f64::from(ROW) * 2.0);
+    t.typed("x");
+    assert_eq!(t.reads(), [0u8; 0]);
 }
 
 /// The frame of a missing picture further up stays as high as it is.

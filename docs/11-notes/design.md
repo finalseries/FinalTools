@@ -203,6 +203,7 @@ sharp at every scaling (REQ-1119). When the width changes, the old one is drawn 
 pixels, because a long screenshot is higher than a texture can be. Up to 96 MB are kept, and what was seen longest ago goes
 first. All of it goes with the window. A picture whose copy is missing or damaged, or is not as large as the note
 says, has a frame with a short text; it is looked for again when the note is shown again or a picture comes in (REQ-1122).
+Whenever a note is shown, the copies of its pictures in sight are read once more; until then the ones already made are drawn.
 
 **The large view** (`picture_view::PictureView`) shows all of a picture, and after a press, `Space` or `Enter` one pixel for one
 of the screen, with the pressed point staying under the pointer. Then the wheel and the arrow keys move it. `Esc` closes it.
