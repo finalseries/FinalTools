@@ -1348,6 +1348,35 @@ fn a_press_on_a_box_ticks_it(cx: &mut TestAppContext) {
     assert!(t.text().contains("[x] two"));
 }
 
+/// The pointer is a hand over what is seen of a box, and not over what is beside the note.
+#[gpui::test]
+fn a_box_that_is_partly_in_sight(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, "[] one\n[] two\n[] six", 40, 10.0);
+    t.input(|e, _, _| (e.down, e.follow) = (f64::from(ROW) * 0.5, false));
+    let space = gpui::size(px(100.0), px(ROW * 2.0));
+    let editor = t.editor.clone();
+    let origin = point(px(0.0), px(50.0));
+    let (_, frame) =
+        t.cx.draw(origin, space.map(gpui::AvailableSpace::Definite), |_, _| {
+            super::draw::Rows { editor }
+        });
+    let seen: Vec<_> = frame
+        .boxes
+        .iter()
+        .map(|b| b.bounds.intersect(&b.content_mask.bounds))
+        .map(|b| (f32::from(b.top()), f32::from(b.bottom())))
+        .collect();
+    let place = |row: f32| 50.0 + ROW * row;
+    assert_eq!(
+        seen,
+        [
+            (place(0.0), place(0.5)),
+            (place(0.5), place(1.5)),
+            (place(1.5), place(2.0))
+        ]
+    );
+}
+
 /// REQ-1111: also when the keyboard was elsewhere.
 #[gpui::test]
 fn a_press_on_a_box_does_not_scroll_to_the_caret(cx: &mut TestAppContext) {
@@ -1497,8 +1526,10 @@ fn what_is_in_sight(cx: &mut TestAppContext) {
     t.host.editor.replace(Some(note("new")));
     t.input(|e, _, cx| e.show_another(cx));
     assert_eq!((t.rows(), t.down()), (vec!["new".into()], 0.0));
+    assert!(t.input(|e, _, _| e.takes_text()));
     t.host.editor.replace(None);
     t.input(|e, _, cx| e.show_another(cx));
+    assert!(!t.input(|e, _, _| e.takes_text()), "no input method opens");
     t.keys("ctrl-a down enter ctrl-c ctrl-v left");
     t.typed("x");
     t.click(point(px(5.0), px(5.0)), 2);

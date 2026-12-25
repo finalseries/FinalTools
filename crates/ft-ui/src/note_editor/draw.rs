@@ -56,8 +56,8 @@ impl NoteEditor {
 }
 
 /// The element that lays out and paints the note.
-struct Rows {
-    editor: Entity<NoteEditor>,
+pub(super) struct Rows {
+    pub(super) editor: Entity<NoteEditor>,
 }
 
 /// What a frame paints, in this order.
@@ -68,7 +68,7 @@ pub(super) struct Frame {
     placeholder: Vec<(Point<Pixels>, Pixels, WrappedLine)>,
     caret: Option<PaintQuad>,
     /// The boxes of the to-dos, for the pointer's shape.
-    boxes: Vec<Hitbox>,
+    pub(super) boxes: Vec<Hitbox>,
 }
 
 /// The part of the row's words or picture that is selected.
@@ -462,8 +462,11 @@ impl Element for Rows {
         window: &mut Window,
         cx: &mut App,
     ) -> Frame {
-        self.editor
-            .update(cx, |editor, cx| editor.frame(bounds, window, cx))
+        // A box that is only partly in sight takes the pointer only there.
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            self.editor
+                .update(cx, |editor, cx| editor.frame(bounds, window, cx))
+        })
     }
 
     fn paint(
@@ -476,12 +479,12 @@ impl Element for Rows {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (focus, editable) = {
+        let (focus, takes_text) = {
             let editor = self.editor.read(cx);
-            (editor.focus.clone(), editor.host.editable())
+            (editor.focus.clone(), editor.takes_text())
         };
         // Without it the window takes no text, and no input method opens.
-        if editable {
+        if takes_text {
             window.handle_input(
                 &focus,
                 ElementInputHandler::new(bounds, self.editor.clone()),

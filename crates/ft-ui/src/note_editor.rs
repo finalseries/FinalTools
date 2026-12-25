@@ -198,10 +198,14 @@ impl NoteEditor {
     /// A note that takes no text takes no composition. The window takes the input method away by itself then, with what
     /// it still holds, as [`draw`] gives it nothing to type into.
     fn end_composition(&mut self) {
-        let takes = self.host.editable() && read(&*self.host, |_| ()).is_some();
-        if !takes && self.composition.take().is_some() {
+        if !self.takes_text() && self.composition.take().is_some() {
             self.composed = None;
         }
+    }
+
+    /// There is a note, and it can be edited.
+    fn takes_text(&self) -> bool {
+        self.host.editable() && read(&*self.host, |_| ()).is_some()
     }
 
     /// An input method holds text that is not committed.
@@ -1100,7 +1104,7 @@ impl EntityInputHandler for NoteEditor {
             }
             // Nothing is left of what is composed: the input method gave it up.
             Some(Named::WithComposed { own: Some(own), .. })
-                if self.composed_with(&own, text).is_empty() =>
+                if text.is_empty() && self.composed_with(&own, "").is_empty() =>
             {
                 self.type_in("", cx);
             }
