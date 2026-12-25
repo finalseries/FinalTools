@@ -465,6 +465,8 @@ mod tests {
         assert_eq!((p.background.runs, p.running().len()), (4, 0));
         p.tend();
         assert_eq!(p.background.runs, 4, "nothing but the person starts it again");
+        // Its thread ends a moment after it says that it is over, and counts as alive until then.
+        threads_end(&p, Duration::from_secs(5));
         assert!(!p.busy());
         assert!(p.open_row(0, "echo").is_some());
         assert_eq!((p.background.runs, p.background.list[0].crashes), (5, 0));
