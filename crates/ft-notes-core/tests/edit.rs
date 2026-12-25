@@ -624,6 +624,29 @@ fn req_1116_pictures_for_one_place_keep_their_order() {
         let shown: Vec<_> = shown.filter(|l| !l.is_empty()).collect();
         assert_eq!(shown, after);
     }
+    // It changes places with the one below, and is deleted then.
+    let mut e = editor(&["a|", "b"]);
+    e.insert_pictures(e.spot(), vec![picture(1), picture(2)])
+        .unwrap();
+    e.select(Selection::at(Pos::new(1, 0)));
+    e.move_down();
+    let spot = e.spot();
+    e.select(Selection::new(Pos::new(2, 0), Pos::new(2, 1)));
+    back(&mut e);
+    e.insert_pictures(spot, vec![picture(3)]).unwrap();
+    let shown = show(&e).concat().replace('|', "");
+    assert_eq!(shown, "a<2><3>b");
+    // One is asked for above a picture, and one of two that came below that is moved up over it.
+    let mut e = editor(&["a|", "b"]);
+    let two = [e.spot(), e.spot()];
+    e.insert_pictures(two[0], vec![picture(1)]).unwrap();
+    let above = e.spot_after(0);
+    e.insert_pictures(two[1], vec![picture(2), picture(3)])
+        .unwrap();
+    e.select(Selection::at(Pos::new(2, 0)));
+    e.move_up();
+    e.insert_pictures(above, vec![picture(4)]).unwrap();
+    assert_eq!(show(&e), ["a", "|<2>", "<4>", "<1>", "<3>", "b"]);
     // Two after a picture that has another one below it.
     let mut e = editor(&["a|", "b"]);
     e.insert_pictures(e.spot(), vec![picture(1), picture(2)])
@@ -671,18 +694,20 @@ fn dice(seed: u64) -> impl FnMut(usize) -> usize {
     }
 }
 
-/// Something the user does, short of moving lines.
-fn any_act(e: &mut Editor, roll: &mut impl FnMut(usize) -> usize) -> usize {
+/// Something the user does. Of all there is, the first seven do not move lines.
+fn any_act(e: &mut Editor, of: usize, roll: &mut impl FnMut(usize) -> usize) -> usize {
     let mut place = || Pos::new(roll(e.lines().len()), roll(2));
     let (one, other) = (place(), place());
-    let act = roll(7);
+    let act = roll(of);
     match act {
         0 | 1 => e.select(Selection::new(one, other)),
         2 => e.select(Selection::at(one)),
         3 => e.type_text("x").unwrap(),
         4 => enter(e),
         5 => assert!(e.undo() || !e.can_undo()),
-        _ => assert!(e.redo() || !e.can_redo()),
+        6 => assert!(e.redo() || !e.can_redo()),
+        7 => e.move_up(),
+        _ => e.move_down(),
     }
     act
 }
@@ -702,7 +727,7 @@ fn req_1116_waiting_pictures_keep_their_order_and_leave_the_selection_whole() {
         let mut done = vec![];
         for number in 1..=7 {
             for _ in 0..roll(4) {
-                done.push(any_act(&mut e, &mut roll));
+                done.push(any_act(&mut e, 7, &mut roll));
                 // One more is asked for there, unless there are pictures that it would go in front of.
                 let none = e.lines().iter().all(|l| l.picture().is_none());
                 let first = e.lines().iter().position(|l| l.id == first);
@@ -741,11 +766,16 @@ fn req_1116_a_picture_asked_for_above_another_goes_there() {
         e.insert_pictures(e.spot(), vec![picture(1)]).unwrap();
         let first = e.lines()[0].id;
         let spot = e.spot_after(0);
-        let done: Vec<_> = (0..roll(7)).map(|_| any_act(&mut e, &mut roll)).collect();
+        let done: Vec<_> = (0..roll(7))
+            .map(|_| any_act(&mut e, 9, &mut roll))
+            .collect();
         if roll(2) == 0 {
-            e.insert_pictures(behind, vec![picture(2)]).unwrap();
+            e.insert_pictures(behind, vec![picture(2), picture(4)])
+                .unwrap();
         }
-        let more: Vec<_> = (0..roll(3)).map(|_| any_act(&mut e, &mut roll)).collect();
+        let more: Vec<_> = (0..roll(3))
+            .map(|_| any_act(&mut e, 9, &mut roll))
+            .collect();
         let apart = lines_selected(&e) == 0;
         let new = e.insert_pictures(spot, vec![picture(3)]).unwrap().start;
         let place = |is: &dyn Fn(&ft_notes_core::note::Line) -> bool| e.lines().iter().position(is);
@@ -753,7 +783,8 @@ fn req_1116_a_picture_asked_for_above_another_goes_there() {
         if let (true, Some(line), Some(there)) = (apart, place(&|l| l.id == first), there) {
             let shown = show(&e);
             assert!(
-                line < new && new < there,
+                // Unless the line itself is below it by now.
+                there < line || line < new && new < there,
                 "{seed} {done:?} {more:?} {shown:?}"
             );
         }

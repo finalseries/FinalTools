@@ -515,12 +515,16 @@ impl Editor {
             let mut asked = std::iter::successors(Some(a.asked), next);
             a.line == spot.line || asked.any(|id| id == spot.line)
         };
-        // One that went behind something the user saw below the line is not at the line.
+        // Up to the first of the row that the user saw below the line: what went behind that is not at the line.
+        let edge = |row: u64| {
+            let from = home.map_or(0, |line| line + 1);
+            let seen = |l| arrived(l).is_some_and(|a| a.row == row && !since(a));
+            let there = self.lines[from..].iter().position(seen);
+            there.map_or(self.lines.len(), |there| from + there)
+        };
         let at_line = |id: LineId, a: &Arrived| {
-            let above = home.map_or(0, |line| line + 1)..line_of(id).unwrap_or(self.lines.len());
-            let mut above = self.lines.get(above).unwrap_or_default().iter();
-            let seen = |b: &Arrived| b.row == a.row && !since(b);
-            asked_there(a) && !above.any(|l| arrived(l).is_some_and(seen))
+            let line = line_of(id).unwrap_or(self.lines.len());
+            asked_there(a) && line <= edge(a.row)
         };
         // Also when they are gone: the row that they began goes on.
         let row = spot.row.or_else(|| {
@@ -530,14 +534,20 @@ impl Editor {
         });
         let last = |which: &dyn Fn(&Arrived) -> bool| {
             let is = |l: &Line| arrived(l).is_some_and(|a| Some(a.row) == row && which(a));
-            self.lines.iter().rposition(is)
+            let edge = match (spot.row, row) {
+                (None, Some(row)) => edge(row),
+                _ => self.lines.len(),
+            };
+            self.lines[..edge].iter().rposition(is)
         };
         let left = |next: fn(&Arrived) -> LineId| {
             let next = |id: &LineId| self.arrived.get(id).map(next);
             std::iter::successors(Some(spot.line), next).find_map(line_of)
         };
         // What these are put after, apart from others that came before them.
-        let place = left(|a| a.above).or_else(|| last(&|_| true));
+        let place = home.or_else(|| spot.row.and(last(&|_| true)));
+        let place = place.or_else(|| left(|a| a.above));
+        let place = place.or_else(|| last(&|_| true));
         let place = place.or_else(|| left(|a| a.line));
         let place = place.unwrap_or(self.selection.caret.line);
         let line = self.lines[place].id;
