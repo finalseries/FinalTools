@@ -13,6 +13,14 @@
   Those need a human code owner.
 - End each task with: open GAP ids, dependency changes, or "none".
 
+## Local development
+- In trusted worktrees, use `.\scripts\cargo-local.ps1` by default for local `check`, `test` and `clippy` runs
+  on named packages. Run it from the repository root in PowerShell, e.g. `.\scripts\cargo-local.ps1 test ft-common`.
+  It passes `--locked`. Use Cargo directly for untrusted branches, workspace-wide runs, custom flags or profiles.
+- Prefer the runner's completion event for background jobs. If you must watch a fresh, append-only
+  local UTF-8 log, use `.\scripts\wait-log.ps1 -Path $log -Marker 'job complete' -TimeoutSeconds 120` instead of
+  a sleep loop. Use the job's exact, case-sensitive marker. Always check the job's exit status separately.
+
 ## Conditional auto-merge
 The owner may let a pull request into `main` merge without their approval. It is on when
 `gh api repos/finalseries/FinalTools --jq .allow_auto_merge` prints `true`. While it prints `false`, the owner merges.
