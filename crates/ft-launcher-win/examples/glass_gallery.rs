@@ -44,9 +44,13 @@ fn backdrop_title() -> String {
 }
 /// Its place and size in logical units.
 const PLACE: (f32, f32) = (60.0, 40.0);
-const SIZE: (f32, f32) = (1040.0, 720.0);
+const SIZE: (f32, f32) = (1152.0, 732.0);
 /// The part of it that a store's picture of a panel is: the first of these with room for the panel, or the last.
 const SHOWN: [(f32, f32); 2] = [(720.0, 450.0), (880.0, 550.0)];
+/// The part for a large panel, which has its size whatever is on it.
+const SHOWN_LARGE: (f32, f32) = (1120.0, 700.0);
+/// That size, as the program's (`LARGE_PANEL_SURFACE`).
+const LARGE: (f32, f32) = centre::DEFAULT_SIZE;
 /// What is left free above and below the panel there.
 const FREE: f32 = 28.0;
 /// Its outermost strip, left out of the rectangle printed: the system keeps an unseen frame and round corners there.
@@ -177,7 +181,7 @@ fn told(file: &str) -> (Input, String) {
         tree: Rc::new(tree),
         pictures,
         notice: None,
-        room: None,
+        room: (told["large"] == true).then_some(LARGE.1 - input::INPUT_HEIGHT),
     };
     let input = Input {
         panel: Some(panel),
@@ -1271,18 +1275,22 @@ fn main() {
             "shown" => {
                 let file = args.iter().find_map(|a| a.strip_prefix("tree="));
                 let (input, typed) = told(file.expect("tree=<file>"));
+                let large = input.panel.as_ref().is_some_and(|p| p.room.is_some());
                 let wanted = input.panel.as_ref().map_or(0.0, plugin_panel::wanted_height);
                 let high = input::INPUT_HEIGHT + wanted.ceil();
                 let room = |seen: &(f32, f32)| seen.1 - 2.0 * FREE;
                 let seen = *SHOWN.iter().find(|s| high <= room(s)).unwrap_or(&SHOWN[1]);
-                let high = high.min(room(&seen));
+                let (seen, (wide, high)) = match large {
+                    true => (SHOWN_LARGE, LARGE),
+                    false => (seen, (640.0, high.min(room(&seen)))),
+                };
                 input::open(cx, Rc::new(input), move |h| {
                     let h = h.expect("the window");
                     h.set_rounded(true);
                     h.set_text(&typed);
                     // The program takes the system's unseen frame off its window; here the window is larger by it.
                     let frame = frame(h.hwnd());
-                    show_in(h.hwnd(), 640.0 + frame.0, high + frame.1, seen, &palette);
+                    show_in(h.hwnd(), wide + frame.0, high + frame.1, seen, &palette);
                 });
             }
             "history" => history::open(cx, Rc::new(History), move |h| {
