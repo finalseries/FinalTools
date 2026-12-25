@@ -86,13 +86,15 @@ itself too. The messages about the process, `done` after each of the host's, and
 
 | Host to plug-in (`ToPlugin`) | When | Payload |
 | --- | --- | --- |
-| `open { api, record? }` | The person summoned the plug-in. The plug-in answers with its first tree. `record` says what is kept for it (below): `data { size }`, `empty`, `unreadable`, `failed` | The record (`data`) |
+| `open { api, record?, app? }` | The person summoned the plug-in. The plug-in answers with its first tree. `record` says what is kept for it (below): `data { size }`, `empty`, `unreadable`, `failed`. `app` says how the service in its manifest stands (`apps.md`, section 3) | The record (`data`) |
 | `input { text }` | What is typed after the keyword, whole, after each change | |
 | `event { event }` | A component was used (section 4) | |
 | `file { request, outcome }` | Answer to `read`: `data { size }` with the bytes, or `missing`, `too_large { size }`, `failed` | The file |
 | `written { request, outcome }` | Answer to `write`: `written { file, name }` (the file's number, like a dropped file's, and its name as written), or `declined`, `too_large`, `failed` | |
 | `http { request, outcome }` | Answer to `http`: `response { status, headers }` with the body, or `unreachable`, `too_large` | The body |
 | `saved { request, outcome }` | Answer to `save`: `saved`, `too_large`, `failed` | |
+| `app { app }` | The service in the manifest's `app` stands differently now (`apps.md`) | |
+| `tool { request, outcome }` | Answer to `tool` (`apps.md`) | What the tool gave, as JSON (`done`) |
 | `close` | The panel is closing; the program is told to end after it | |
 
 | Plug-in to host (`FromPlugin`) | What | Payload |
@@ -103,6 +105,8 @@ itself too. The messages about the process, `done` after each of the host's, and
 | `reveal { file }` | 打开所在文件夹: open the folder of a file this plug-in wrote, by the number `written` gave, with the file selected. Once for each `event` (something the person did), while handling it; at any other time it is passed over. A dropped file's number, or any that is no written file's, stops the plug-in. No answer | |
 | `http { request, method, url, headers, wait?, after? }` | `GET`, `POST` or `PUT` to an `https` address (rules below); `wait`, how many seconds the server has for its whole headers and again for each part of the body; `after`, how many the host holds the request first | The body (`GET`: none) |
 | `save { request }` | Keep the payload as this plug-in's record, replacing the one before; none forgets it. Only to a host whose `open` carried `record` | The record |
+| `tool { request, tool }` | Call a tool of the service in the manifest's `app` (`apps.md`). Only to a host whose `open` carried `app` | The arguments, a JSON object |
+| `connect` | Show the person where that service is connected. As `reveal`: once for each `event`, while handling it. No answer | |
 | `picture { picture }` | An encoded image (PNG, JPEG, GIF, BMP, WebP; the host decodes) to show as a `picture` component | The image |
 | `notify { text, level }` | One line, up to 256 characters, shown outside the panel | |
 | `gauges { gauges }` | What the plug-in shows at the end of the input row, replacing what it showed before; none takes it away. Up to 5, each `{ icon, rings, text, badge, glow }` (below). With a panel open or not. Only to a host whose `hello` said `gauges` | The icons, one after another |

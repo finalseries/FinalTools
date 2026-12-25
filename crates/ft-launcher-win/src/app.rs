@@ -668,7 +668,8 @@ pub fn run(opts: Options) -> i32 {
     let (icon_tx, icon_rx) = icons::spawn(h.hwnd.0 as isize, WM_ICON);
     let look = theme::system();
     let resolved = theme::current(prefs.theme, prefs.accent, look);
-    let mut plugins = plugins::Plugins::scanned(plugin_scan(&opts.data_dir), plugin_wake(h.hwnd.0 as isize));
+    let apps = crate::composio::Apps::new(&opts.data_dir, ft_update_core::manifest::user_agent(opts.update.version));
+    let mut plugins = plugins::Plugins::scanned(plugin_scan(&opts.data_dir), plugin_wake(h.hwnd.0 as isize), apps.clone());
     plugins.set_dark(dark(&prefs, look));
     let palette: theme::Palette = resolved.into();
     crate::dialogs::palette_changed(palette, resolved.disabled.into());
@@ -804,6 +805,7 @@ pub fn run(opts: Options) -> i32 {
     settings::general::install_update(settings::general::UpdateHooks { current: update::switches_current, apply: update::switches_apply });
     update::start(opts.update.clone(), &opts.data_dir, opts.data_dir_given, h.hwnd);
     settings::install_account(&opts.data_dir, ft_update_core::manifest::user_agent(opts.update.version));
+    settings::install_apps(apps);
     // Plug-ins PR 3: the store's switches on 常规, its two pages under 插件, and its state (nothing is fetched here).
     settings::general::install_store(settings::general::StoreHooks { current: plugins::switches_current, apply: plugins::switches_apply });
     settings::install_guide(guide_watch);
@@ -5582,9 +5584,6 @@ fn labelled_action_text(row: &ActionRow, name: String) -> (Marked, Marked, char)
     (Marked::plain(name), marked(m.to_owned(), 0), glyph)
 }
 
-/// What stands after the name of an entry whose target is gone.
-const BROKEN: &str = "（已失效）";
-
 /// How many pinned icons the longest line of them holds, which is the first.
 fn pins_on_first_line(v: &ft_launcher_core::session::View) -> usize {
     if let Some(Line::Pins { len, .. }) = v.lines.first() { *len } else { 1 }
@@ -5647,8 +5646,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                         let (name, face, gone) = match pick {
                             Pick::Entry(row) => {
                                 let e = &row.entry;
-                                let name = if e.broken { format!("{}{BROKEN}", e.name.display) } else { e.name.display.to_string() };
-                                (name, Face::Icon(entry_icon(e)), e.broken)
+                                (e.shown_name(), Face::Icon(entry_icon(e)), e.broken)
                             }
                             Pick::Extension(row) => (row.extension.display.to_string(), Face::Glyph(row.extension.glyph), false),
                             Pick::Action(row) => {
@@ -5713,7 +5711,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                     selected,
                     name,
                     second,
-                    flag: e.broken.then(|| BROKEN.to_string()),
+                    flag: e.broken.then(|| ft_launcher_core::catalog::BROKEN.to_string()),
                     icon: entry_icon(e),
                     pinned: pinned(row.section, &e.key),
                 }

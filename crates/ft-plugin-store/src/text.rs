@@ -8,10 +8,10 @@ pub const INSTALLED: &str = "已安装";
 
 /// The store switch on 常规 and the line under it.
 pub const SWITCH: &str = "允许连接插件商店";
-pub const SWITCH_NOTE: &str = "打开商店或插件的页面、点击「刷新」、检查插件更新、安装插件、自动更新插件，或启动时补装安装程序里选的插件，会连接 GitHub 获取插件列表、图标、截图与插件包，不上报任何使用情况。关闭后不会连接插件商店。";
+pub const SWITCH_NOTE: &str = "打开商店、应用或插件的页面、点击「刷新」、检查插件更新、安装插件、自动更新插件，或启动时补装安装程序里选的插件，会连接 GitHub 获取插件列表、图标、截图与插件包，不上报任何使用情况。关闭后不会连接插件商店。";
 /// The switch under it, and its line.
 pub const AUTO_UPDATE: &str = "自动更新插件";
-pub const AUTO_UPDATE_NOTE: &str = "启动后和之后每 6 小时检查一次，在你离开键盘鼠标、插件没在使用时更新从商店安装的插件。新版本要改为在后台持续运行时，仍由你在「已安装」确认。";
+pub const AUTO_UPDATE_NOTE: &str = "启动后和之后每 6 小时检查一次，在你离开键盘鼠标、插件没在使用时更新从商店安装的插件。新版本要改为在后台持续运行，或要在你接入的服务里做更多事时，仍由你在「已安装」确认。";
 pub const STORE_OFF: &str = "已关闭「允许连接插件商店」，不会连接商店。可在「设置 › 常规」开启。";
 
 /// The store as the window's top row names it, and what its empty box says.
@@ -137,6 +137,11 @@ pub fn listed(plugins: usize, age_secs: u64) -> String {
 /// The heading of what asks before an install, an update or a reinstall.
 pub fn ask(verb: &str, name: &str) -> String {
     format!("{verb}「{name}」？")
+}
+
+/// Before an update of an app to a version with more of the service's tools.
+pub fn asks_for_more(name: &str, version: &Version) -> String {
+    format!("「{name}」{version} 会在你接入的服务里做更多事，更新后才能用到。")
 }
 
 /// Looking in the store for what is not installed.

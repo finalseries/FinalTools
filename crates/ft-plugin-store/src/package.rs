@@ -127,7 +127,7 @@ pub fn is_program(bytes: &[u8]) -> bool {
 }
 
 /// Whether the package says what the index entry said: the id, the version, the API, the name, the author, the
-/// description and the keywords, each word for word, and how the plug-in lives.
+/// description and the keywords, each word for word, how the plug-in lives, and the service it is an app of.
 pub fn matches(p: &Plugin, e: &Entry) -> Result<(), Refusal> {
     if p.id != e.id {
         return Err(Refusal::Mismatch("id"));
@@ -156,6 +156,9 @@ pub fn matches(p: &Plugin, e: &Entry) -> Result<(), Refusal> {
     if p.background != e.background {
         return Err(Refusal::Mismatch("background"));
     }
+    if p.app != e.app {
+        return Err(Refusal::Mismatch("app"));
+    }
     Ok(())
 }
 
@@ -169,7 +172,7 @@ pub fn read_for(bytes: &[u8], entry: &Entry) -> Result<Package, Refusal> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use ft_plugin_core::manifest::Manifest;
+    use ft_plugin_core::manifest::{App, Manifest};
     use ft_plugin_core::API;
 
     /// As much of a program as is looked at.
@@ -204,6 +207,7 @@ pub(crate) mod tests {
             large: false,
             gauges: false,
             icon: None,
+            app: None,
         }
     }
 
@@ -231,6 +235,7 @@ pub(crate) mod tests {
             panel: m.panel,
             background: m.background,
             icon: None,
+            app: m.app.clone(),
             page: Default::default(),
             package: crate::index::PackageFile { url: format!("{}/download/t/f.zip", crate::RELEASES), size: 1, sha256: "ab".repeat(32) },
         };
@@ -281,6 +286,7 @@ pub(crate) mod tests {
         differing(&|m| m.keywords = vec!["echo".into(), "e".into()], "keywords");
         differing(&|m| m.panel = false, "panel");
         differing(&|m| m.background = true, "background");
+        differing(&|m| m.app = Some(App { service: "gmail".into(), tools: vec!["A".into()] }), "app");
     }
 
     #[test]

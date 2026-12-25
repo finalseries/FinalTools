@@ -88,6 +88,7 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 | `read`, `write`, `http` | Kept as services. No permission is asked, so `refused` is no longer sent. A write still never replaces a file and still carries the mark of the web |
 | `save`, `picture`, `notify` | Unchanged. The record stays encrypted for the Windows account |
 | `reveal` | Unchanged: once per event, so no plug-in throws windows at the person |
+| `connect` | Once per event, as `reveal` (`apps.md`) |
 
 A plug-in may do its own file and network work instead of using the services. They remain because they are shorter to use and
 because both published plug-ins then need no change to their logic (section 9).

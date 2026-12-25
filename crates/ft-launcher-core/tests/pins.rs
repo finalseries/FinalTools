@@ -343,6 +343,33 @@ fn told(paths: &[&str]) -> Vec<Option<String>> {
         .collect()
 }
 
+/// The mark of a file that is gone is a part of the name that shows: a file whose own name ends like it is told apart from
+/// it, from when the first is found to be gone until it is back.
+#[test]
+fn a_pin_that_is_gone_is_told_from_one_named_like_it() {
+    let paths = [r"D:\a\報表", r"D:\b\報表（已失效）"];
+    let keys = paths.map(ft_launcher_core::catalog::EntryKey::for_user_item);
+    let mut h = Harness::cat_a();
+    for (path, key) in paths.iter().zip(&keys) {
+        h.ev(Event::Command(Command::AddUserItem {
+            path: path.to_string(),
+            is_dir: true,
+        }));
+        h.ev(Event::Command(Command::Pin(key.clone())));
+    }
+    h.empty_view();
+    let told = |h: &Harness| [0, 1].map(|n| h.s.view().pinned_detail(n).map(str::to_string));
+    assert_eq!(told(&h), [None, None]);
+    h.ev(Event::UserItemsChecked(vec![(keys[0].clone(), false)]));
+    let gone = told(&h);
+    assert!(
+        gone[0].is_some() && gone[1].is_some() && gone[0] != gone[1],
+        "{gone:?}"
+    );
+    h.ev(Event::UserItemsChecked(vec![(keys[0].clone(), true)]));
+    assert_eq!(told(&h), [None, None]);
+}
+
 /// In a window too narrow for what tells two names apart, each pin has its number instead, and no longer where the window
 /// is moved to a wider place.
 #[test]

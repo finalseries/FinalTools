@@ -46,6 +46,7 @@ fn main() {
         large: false,
         gauges: false,
         icon: None,
+        app: None,
     };
     let text = manifest::encode(&m);
     let program = std::env::current_exe().and_then(std::fs::read).expect("this program's own file");
@@ -62,6 +63,7 @@ fn main() {
         panel: m.panel,
         background: m.background,
         icon: None,
+        app: None,
         page: Default::default(),
         package: PackageFile { url: format!("{releases}/download/shell-v0.1.0/shell-0.1.0.zip"), size: package.len() as u64, sha256: hex::encode(&sha256(&package).expect("a hash")) },
     };

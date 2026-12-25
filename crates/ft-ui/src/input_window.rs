@@ -1069,17 +1069,15 @@ impl Render for InputWindow {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
-                    // Where nothing scrolls too, and where no move was told. A press that has not moved is a click still.
-                    if for_wheel.drag.get().is_some_and(|d| d.phase == Phase::Moving || d.far(e.position)) && for_wheel.give_up_drag() {
+                    let lines = if extent.scrolls() { for_wheel.wheel.rows(e.delta, LINE_HEIGHT, extent.shown) } else { 0 };
+                    // Other icons come under the pointer where lines go by. A drag ends where nothing scrolls too, and where
+                    // no move was told; a press that has not moved is a click still.
+                    let drags = for_wheel.drag.get().is_some_and(|d| d.phase == Phase::Moving || d.far(e.position));
+                    if (lines != 0 || drags) && for_wheel.give_up_drag() {
                         window.refresh();
                     }
-                    if extent.scrolls() {
-                        let lines = for_wheel.wheel.rows(e.delta, LINE_HEIGHT, extent.shown);
-                        if lines != 0 {
-                            // Other icons come under the pointer.
-                            for_wheel.give_up_drag();
-                            host.event(InputEvent::Scrolled(lines));
-                        }
+                    if lines != 0 {
+                        host.event(InputEvent::Scrolled(lines));
                     }
                 });
                 let (moved, at, rows) = (shared.clone(), line_at.clone(), rows_for_place.clone());
