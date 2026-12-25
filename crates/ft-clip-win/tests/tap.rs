@@ -107,12 +107,15 @@ fn until(what: &str, mut f: impl FnMut() -> bool) {
 static RENDERS: AtomicU32 = AtomicU32::new(0);
 static DELAYED_TEXT: Mutex<String> = Mutex::new(String::new());
 
+/// A write asked of the delayed writer: the text, how long to hold, and the reply channel, which gets the write's
+/// number and whether the hold began.
+type DelayedWrite = (String, u64, SyncSender<(u32, bool)>);
+
 /// Another program that puts `CF_UNICODETEXT` as a delayed format and renders it on `WM_RENDERFORMAT`, counted
 /// in [`RENDERS`]. Nothing but a read of the text asks for it, so a count of 0 proves the text was not read.
 struct DelayedWriter {
     thread_id: u32,
-    /// The text, how long to hold, and the reply: the write's number and whether the hold began.
-    tx: SyncSender<(String, u64, SyncSender<(u32, bool)>)>,
+    tx: SyncSender<DelayedWrite>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -172,7 +175,7 @@ unsafe extern "system" fn delayed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     }
 }
 
-fn delayed_loop(rx: Receiver<(String, u64, SyncSender<(u32, bool)>)>, ready: SyncSender<u32>) {
+fn delayed_loop(rx: Receiver<DelayedWrite>, ready: SyncSender<u32>) {
     assert!(kit::station::join_thread(), "the delayed writer is on the private desktop");
     // SAFETY: a class and a message-only window of this thread, destroyed before it ends.
     unsafe {
