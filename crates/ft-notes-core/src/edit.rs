@@ -7,7 +7,7 @@
 //! An undo step keeps only what it changed, not the note, so every step can be kept while the window is open
 //! (REQ-1113).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crate::fragment::{Fragment, Piece};
@@ -836,8 +836,9 @@ impl Editor {
         let removed = at..at + removed;
         let above = inserted.last().or(self.lines[..at].last());
         let above = above.map(|line| line.id);
+        let stays: HashSet<LineId> = inserted.iter().map(|line| line.id).collect();
         for line in &self.lines[removed.clone()] {
-            if !inserted.iter().any(|new| new.id == line.id) {
+            if !stays.contains(&line.id) {
                 self.gone.insert(line.id, above);
             }
         }
