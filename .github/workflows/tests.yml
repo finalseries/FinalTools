@@ -55,6 +55,14 @@ jobs:
           # of a job, its caches cannot push main's out of the 10 GB store, and nothing a pull request built is read
           # by another run. A request that changes Cargo.lock rebuilds the changed dependencies on each push.
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The workspace crates too, not only the dependencies. Their compiled output stays in the cache and the
+          # next step lets cargo keep the crates whose sources did not change. A cache saved after a failure has no
+          # listing of its build (the last step did not run), so the next run rebuilds everything.
+          cache-workspace-crates: true
+          cache-directories: .ci-cache
+      - name: Reuse the cached build
+        if: ${{ steps.affected.outputs.run != 'false' }}
+        run: .github/ci/reuse-build.ps1
       # Skipped by name: it reads the Calculator app of the machine, and the runner's Windows Server has none.
       # Not in bash: Git Bash turns on the administrator's backup privilege, the tests inherit it, and a folder that a
       # test makes unreadable can then still be read.
@@ -74,6 +82,9 @@ jobs:
       - name: Launcher binary and version resource
         if: ${{ !cancelled() && matrix.group == 'launcher' && steps.affected.outputs.run != 'false' }}
         run: cargo test --locked --no-fail-fast -p finaltools --bin finaltools --test version_resource
+      - name: Record the build for the next run
+        if: ${{ success() && steps.affected.outputs.run != 'false' }}
+        run: .github/ci/reuse-build.ps1 -Record
 
   # Clippy over every target and feature, with warnings as errors. It also compiles what no test job builds: the
   # desktop tests, the installer tests, ft-probe and every feature, so a change that breaks them is seen here.
