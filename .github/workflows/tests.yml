@@ -14,6 +14,11 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: 1.100.0       # rust-version in Cargo.toml
   CARGO_TERM_COLOR: never
+  # No debug info in the test builds. Nothing here reads it (a panic names its file and line without it), and on
+  # MSVC it is a large part of compiling and linking and most of the cache. The profiles in Cargo.toml and the
+  # release build are not touched: these variables exist only in this workflow.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
   # The crates of the first two groups. The group "rest" tests every other crate of the workspace, so a new crate is
   # tested without a change here.
   CLIPBOARD: ft-clip-win
