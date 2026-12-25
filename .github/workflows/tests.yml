@@ -38,7 +38,8 @@ jobs:
           key: ${{ matrix.group }}  # the groups build different crates
           cache-on-failure: true
           # The workspace crates too, not only the dependencies. Their compiled output stays in the cache and the
-          # next step lets cargo keep the crates whose sources did not change.
+          # next step lets cargo keep the crates whose sources did not change. A cache saved after a failure has no
+          # listing of its build (the last step did not run), so the next run rebuilds everything.
           cache-workspace-crates: true
           cache-directories: .ci-cache
       - name: Reuse the cached build
@@ -61,6 +62,9 @@ jobs:
       - name: Launcher binary and version resource
         if: ${{ !cancelled() && matrix.group == 'launcher' }}
         run: cargo test --locked --no-fail-fast -p finaltools --bin finaltools --test version_resource
+      - name: Record the build for the next run
+        if: ${{ success() }}
+        run: .github/ci/reuse-build.ps1 -Record
 
   # The required check. GitHub counts a skipped required job as passed, and a job is skipped when one it needs fails.
   # So this one always runs, and passes only when every group passed. Never remove or narrow its "if:".
