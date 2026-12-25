@@ -1422,8 +1422,10 @@ impl PluginLoop {
         }
         // The window let go of this generation (closed the panel, the plug-in was removed or stopped): nothing but
         // the end of the panel or the next one's start is handed on any more, and nothing is told back; what the call
-        // held goes. A plug-in that goes on still hears what is not the panel's.
-        let of_the_panel = !matches!(call, Call::Close | Call::Leave | Call::Open { .. }) && !(self.status.goes_on() && no_panels(&call));
+        // held goes. A plug-in that goes on still hears what is not the panel's, and one with windows of its own what was
+        // typed as it was chosen.
+        let hears = self.status.goes_on() && no_panels(&call) || self.status.alone && matches!(call, Call::Input(_));
+        let of_the_panel = !matches!(call, Call::Close | Call::Leave | Call::Open { .. }) && !hears;
         if of_the_panel && !self.is_live() {
             return Turn::Did;
         }
@@ -2335,6 +2337,9 @@ impl Plugins {
         log(&format!("plugin {id}: opened"));
         self.selected = None;
         if !panel {
+            if !rest.is_empty() {
+                let _ = calls.send(Call::Input(rest.to_string()));
+            }
             return true;
         }
         self.open = Some(Open {
