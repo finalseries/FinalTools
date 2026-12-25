@@ -230,7 +230,7 @@ const TELLING: usize = 12;
 
 /// The fewest folders of `path` side by side, those nearest to the file first, that none of `others` has like this. Of
 /// long ones the characters around what no other has, or, where only several places together tell it from all of them,
-/// those places. `…` stands for what is left out.
+/// those places. `…` stands for what is left out, or `*`, which no file's name can have, where a `…` is in a name.
 fn telling_part(path: &str, others: &[String]) -> String {
     // One character for one, and a separator at both ends, so that a whole name is not found in a longer one.
     let fold = |p: &str| format!("\\{p}\\").chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect::<Vec<char>>();
@@ -282,17 +282,18 @@ fn telling_part(path: &str, others: &[String]) -> String {
             });
         }
     }
+    let cut = if own.contains(&'…') || others.iter().any(|o| o.contains('…')) { '*' } else { '…' };
     // The separators put at the ends are not of the path.
     let last = own.len() - 1;
     let mut out = String::new();
     for &(from, to) in &parts {
         if from > 0 {
-            out.push('…');
+            out.push(cut);
         }
         out.extend(&shown[from.max(1)..to.min(last)]);
     }
     if parts.last().is_some_and(|p| p.1 <= last) {
-        out.push('…');
+        out.push(cut);
     }
     out
 }
@@ -2508,7 +2509,12 @@ mod tests {
             seed % n
         };
         let same = "字".repeat(30);
-        let mut sets = vec![vec![format!("D:\\{same}甲"), format!("D:\\{same}乙"), format!("D:\\{same}甲丙\\字{same}甲")]];
+        let s = "字".repeat(16);
+        let mut sets = vec![
+            vec![format!("D:\\{same}甲"), format!("D:\\{same}乙"), format!("D:\\{same}甲丙\\字{same}甲")],
+            // The names have a `…` of their own.
+            [format!("a…x…b{s}c\\a{s}b…x…c"), format!("a…b{s}x"), format!("x{s}b…c"), format!("a…b{s}c"), format!("a{s}b…c")].map(|p| format!("D:\\{p}\\n.txt")).to_vec(),
+        ];
         for _ in 0..3000 {
             let mut set: Vec<String> = Vec::new();
             while set.len() < 4 {
@@ -2516,7 +2522,7 @@ mod tests {
                 for _ in 0..1 + roll(3) {
                     path.push('\\');
                     for _ in 0..1 + roll(3) {
-                        path.extend(std::iter::repeat_n(['a', 'b', '字'][roll(3) as usize], [1, 2, 13, 14][roll(4) as usize]));
+                        path.extend(std::iter::repeat_n(['a', 'b', '字', '…'][roll(4) as usize], [1, 2, 13, 14][roll(4) as usize]));
                     }
                 }
                 if !set.contains(&path) {

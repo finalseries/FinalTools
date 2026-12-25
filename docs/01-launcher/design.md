@@ -318,15 +318,17 @@ one column under it. The arrows move as REQ-68 has it for a grid: left and right
 between lines, to the same place or the line's last. The left and right keys are the box's as soon as it holds a text.
 The end of the input row names the highlighted icon with the key that opens it, and the icon the pointer is on; pins
 whose names are the same, or the same as far as a long one shows, are told apart there by the part of the name or the
-folder that only one of them has (`…\a\…`), and the name is cut for it.
+folder that only one of them has (`…\a\…`; `*` stands for the rest where a name has a `…` itself), and the name is
+cut for it.
 Presses, drags and right clicks name the icon by its key, so they are on the icon that was drawn.
 
 - Pinning: 固定 in the item menu, or Ctrl+P on the highlighted row, which is also what unpins it. The highlight stays on
   the entry where it still shows. A found row that is pinned has a pin at its end. A pin past the display limit
   (REQ-66) is kept and a notice says why it does not show.
 - Order (REQ-63): an icon is dragged to its place, or moved one place by Ctrl+Shift+Left or Right. A drag opens nothing
-  wherever it ends; any key, letting go more than a line away from the icons, or a change of what is pinned meanwhile
-  leaves the order as it was. Pins that do not show (a disabled entry, a system one while "search local apps" is off) keep their places among the rest.
+  wherever it ends. Let go beside the icons, it takes the end of their line. Any key, letting go more than a line above
+  or below the icons or as far beyond the window's sides, or a change of what is pinned meanwhile leaves the order as it
+  was. Pins that do not show (a disabled entry, a system one while "search local apps" is off) keep their places among the rest.
 
 Input retention (REQ-08) compares the time since the last hide with the setting: up to the limit keeps the
 text, beyond it clears it. A drag stores where the window was dropped, clamped into the work area of the

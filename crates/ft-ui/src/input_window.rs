@@ -266,13 +266,13 @@ struct PinRows {
     /// Per line of icons: the line, the pinned pick its first icon is, how many it holds, and how many the longest does.
     rows: Vec<(usize, usize, usize, usize)>,
     /// The icons' keys, one line after the other, as they were drawn.
-    keys: Vec<String>,
+    keys: Rc<Vec<String>>,
 }
 
 impl PinRows {
-    fn of(lines: &[Line], width: f32) -> PinRows {
+    fn of(lines: &[Line], width: f32, keys: Rc<Vec<String>>) -> PinRows {
         let rows = lines.iter().enumerate().filter_map(|(k, l)| if let Line::Pins { from, across, icons, .. } = l { Some((k, *from, icons.len(), *across)) } else { None });
-        PinRows { width, rows: rows.collect(), keys: pins_of(lines).map(|p| p.key.clone()).collect() }
+        PinRows { width, rows: rows.collect(), keys }
     }
 
     /// The icon of line `line` whose box holds `p`; the line is drawn in `at`.
@@ -303,7 +303,8 @@ impl PinRows {
         })
     }
 
-    /// The place nearest to `p` for a dragged icon; `None` off the icons.
+    /// The place nearest to `p` for a dragged icon, beside the icons the end of their line; `None` more than [`DRAG_OFF`]
+    /// above or below them or beyond the window's sides.
     fn place(&self, frames: &[Bounds<Pixels>], p: gpui::Point<Pixels>) -> Option<usize> {
         let off = |b: &Bounds<Pixels>| f32::from((b.top() - p.y).max(p.y - b.bottom())).max(0.0);
         let (row, at) = self.rows.iter().filter_map(|r| Some((r, frames.get(r.0)?))).min_by(|a, b| off(a.1).total_cmp(&off(b.1)))?;
@@ -915,15 +916,18 @@ impl Render for InputWindow {
         if std::mem::replace(&mut self.pins_stamp, scene.pins_stamp) != scene.pins_stamp {
             self.shared.give_up_drag();
         }
+        let keys_of = |lines: &[Line]| Rc::new(pins_of(lines).map(|p| p.key.clone()).collect::<Vec<_>>());
         if !pins_of(&scene.lines).map(|p| &p.key).eq(self.pin_keys.iter()) {
-            self.pin_keys = Rc::new(pins_of(&scene.lines).map(|p| p.key.clone()).collect());
+            self.pin_keys = keys_of(&scene.lines);
         }
+        let mut drawn_keys = self.pin_keys.clone();
         let drag = self.shared.drag.get().filter(|d| d.phase == Phase::Moving);
         if let Some(d) = drag {
             put(&mut scene.lines, d.from, d.to);
+            drawn_keys = keys_of(&scene.lines);
         }
         let lines: &[Line] = if scene.panel.is_some() { &[] } else { &scene.lines };
-        let pin_rows = Rc::new(PinRows::of(lines, width));
+        let pin_rows = Rc::new(PinRows::of(lines, width, drawn_keys));
         self.pins = !pin_rows.rows.is_empty();
         if scene.shown.any() {
             // The next frame starts after this one was put on the screen.
