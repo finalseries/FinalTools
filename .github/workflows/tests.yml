@@ -37,6 +37,12 @@ jobs:
         with:
           key: ${{ matrix.group }}  # the groups build different crates
           cache-on-failure: true
+          # The workspace crates too, not only the dependencies. Their compiled output stays in the cache and the
+          # next step lets cargo keep the crates whose sources did not change.
+          cache-workspace-crates: true
+          cache-directories: .ci-cache
+      - name: Reuse the cached build
+        run: .github/ci/reuse-build.ps1
       # Skipped by name: it reads the Calculator app of the machine, and the runner's Windows Server has none.
       # Not in bash: Git Bash turns on the administrator's backup privilege, the tests inherit it, and a folder that a
       # test makes unreadable can then still be read.
