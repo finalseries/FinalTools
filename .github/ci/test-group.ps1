@@ -46,15 +46,15 @@ function Select-PackageArgs([string[]] $words) {
     return $out
 }
 
-# The names of the workspace members a build selects: those named with -p, otherwise every member not excluded.
-function Select-Packages([string[]] $words, [string[]] $members) {
+# The names of the workspace members a package selection (from Select-PackageArgs) covers: those named with -p,
+# otherwise every member not excluded.
+function Select-Packages([string[]] $pkgArgs, [string[]] $members) {
     $named = @()
     $excluded = @()
-    for ($i = 0; $i -lt $words.Count; $i++) {
-        switch -Regex ($words[$i]) {
-            '^(-p|--package)$' { $named += $words[$i + 1]; $i++ }
-            '^--exclude$'      { $excluded += $words[$i + 1]; $i++ }
-            '^(--bin|--test|--example|--bench)$' { $i++ }
+    for ($i = 0; $i -lt $pkgArgs.Count; $i++) {
+        switch -Regex ($pkgArgs[$i]) {
+            '^(-p|--package)$' { $named += $pkgArgs[$i + 1]; $i++ }
+            '^--exclude$'      { $excluded += $pkgArgs[$i + 1]; $i++ }
         }
     }
     if ($named.Count -gt 0) { return $named }
@@ -76,17 +76,16 @@ $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-J
 if ($LASTEXITCODE -ne 0) { Write-Host "::error::cargo metadata failed"; exit 1 }
 $nameOfManifest = @{}
 $members = @()
-# "package|kind|name" of every target with `test = false`: `cargo test` skips it by default, but an explicit
-# `--lib` or `--test <name>` would build and run it.
-$disabled = @{}
+# "package|kind|name" of every target that can have a test program (name '' for a library), built or not;
+# case-sensitive, as cargo's names are.
+$targets = [hashtable]::new([System.StringComparer]::Ordinal)
 foreach ($p in $metadata.packages) {
     $nameOfManifest[$p.manifest_path] = $p.name
     $members += $p.name
     foreach ($target in $p.targets) {
-        if ($target.test) { continue }
         $kind = Get-Kind $target.kind[0]
-        if ($kind -eq 'lib') { $disabled["$($p.name)|lib|"] = $true }
-        elseif ($kind) { $disabled["$($p.name)|$kind|$($target.name)"] = $true }
+        if ($kind -eq 'lib') { $targets["$($p.name)|lib|"] = $true }
+        elseif ($kind) { $targets["$($p.name)|$kind|$($target.name)"] = $true }
     }
 }
 
@@ -109,8 +108,8 @@ function Add-Program([string] $kind, [string] $name, [string[]] $pkgArgs, [strin
 
 foreach ($build in $Builds) {
     $words = @(Split-Args $build)   # @(): one word would otherwise come back as a string, which a splat spells out
-    $pkgArgs = Select-PackageArgs $words
-    $selected = Select-Packages $words $members
+    $pkgArgs = @(Select-PackageArgs $words)
+    $selected = @(Select-Packages $pkgArgs $members)
     Write-Host "build: cargo test --locked --no-run $($words -join ' ')"
     $lines = cargo test --locked --no-run --message-format=json-render-diagnostics @words
     if ($LASTEXITCODE -ne 0) { Write-Host "::error::the build of '$build' failed"; $failedBuilds += $build; continue }
@@ -137,11 +136,13 @@ foreach ($t in $programs) {
         'doc' { 'doc' }
         default { "$($t.Packages -join '+')/$($t.Name)" }
     }
-    # The build's selection, unless another selected package has this target with `test = false`: the explicit
-    # target flag would run it, so only the packages whose program was built are named then.
-    $others = @($t.Selected | Where-Object { $t.Packages -notcontains $_ -and $disabled.ContainsKey("$_|$($t.Kind)|$($t.Name)") })
+    # The build's selection, unless another selected package has a target of this kind and name that the build
+    # did not turn into a program (`test = false`, `required-features` not enabled): `cargo test` leaves such a
+    # target out, but the explicit `--lib` or `--test <name>` would build and run it or fail on it, so only the
+    # packages whose program was built are named then.
+    $others = @($t.Selected | Where-Object { $t.Packages -notcontains $_ -and $targets.ContainsKey("$_|$($t.Kind)|$($t.Name)") })
     if ($others.Count -gt 0) {
-        Write-Host "$($t.Label): $($others -join ', ') set test = false for this target, so it runs with -p $($t.Packages -join ' -p ') instead of the build's selection"
+        Write-Host "$($t.Label): the build made no such program for $($others -join ', '), so it runs with -p $($t.Packages -join ' -p ') instead of the build's selection"
         $t.Args = @($t.Packages | ForEach-Object { '-p'; $_ }) + $t.TargetArgs
     } else {
         $t.Args = $t.PkgArgs + $t.TargetArgs

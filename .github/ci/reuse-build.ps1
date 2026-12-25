@@ -6,23 +6,28 @@
 # not affected (cargo checks them by version), which is why the cache helped with them only.
 #
 # Two calls per job. The first runs after the cache is restored and before the build: the cache carries the listing
-# of the checkout the cached build compiled (`.ci-cache/tree`: the SHA-256 of every tracked file's bytes on disk,
-# so line-ending filters and the like are seen). Every tracked file whose bytes are the same gets an old modification
-# time, so that the compiled output is newer; every file whose bytes differ or that the listing does not have gets
-# the current time, newer than the cached output and older than this run's build, so that cargo rebuilds its crate
-# and everything that depends on it (cargo chains fingerprints) and keeps that build afterwards.
-# A deleted file is missing, which cargo treats as a change. Nothing is decided here: cargo's own freshness rule
-# does the deciding, on times that now mean "changed since the cached build or not". Without a listing nothing is
-# touched and cargo rebuilds everything, as before.
+# of the checkout the cached build compiled (`.ci-cache/tree`: for every tracked file the SHA-256 of its bytes on
+# disk, so line-ending filters and the like are seen, and the time its bytes last changed, as far as the listings
+# go back). Every tracked file whose bytes are the same gets that time back, so that any output compiled from it
+# later is newer; every file whose bytes differ or that the listing does not have gets the current time, newer than
+# the cached output and older than this run's build, so that cargo rebuilds its crate and everything that depends
+# on it (cargo chains fingerprints) and keeps that build afterwards. A deleted file is missing, which cargo treats
+# as a change. Nothing is decided here: cargo's own freshness rule does the deciding, on times that now mean "when
+# this file last changed". Without a listing nothing is touched and cargo rebuilds everything, as before.
+#
+# The time of the last change, rather than a fixed old date, is what makes an output that the cache still holds
+# from an earlier build, of a file that changed while nothing was compiled from it (a test target that was disabled
+# and enabled again, a target behind a feature), older than its source, so that cargo rebuilds it instead of
+# running it.
 #
 # The listing is removed before anything else and written again (`-Record`) only after the build and the tests
 # succeeded, so that a cache saved after a failure anywhere in the job, which may hold a half-finished or
 # differently built output, carries no listing and the next run rebuilds everything. What is recorded is the tree
-# the build compiled: the first call keeps a snapshot of the hashes it took before the build (`.ci-cache/tree.before`),
-# and `-Record` hashes the tree again and records nothing when any tracked file changed in between (a test that
-# rewrites a fixture that `include_str!` compiles in, for example), since the compiled output would then not match
-# the listed sources. Any error stops the script: a file that could not be read or dated leaves nothing wrongly
-# dated, and an error while recording leaves no listing, so cargo rebuilds (the step fails and says why).
+# the build compiled: the first call keeps the listing it would record (`.ci-cache/tree.before`), and `-Record`
+# hashes the tree again and records nothing when any tracked file changed in between (a test that rewrites a
+# fixture that `include_str!` compiles in, for example), since the compiled output would then not match the listed
+# sources. Any error stops the script: a file that could not be read or dated leaves nothing wrongly dated, and an
+# error while recording leaves no listing, so cargo rebuilds (the step fails and says why).
 [CmdletBinding()]
 param(
     # Write the listing of the tree that was just built, instead of dating files.
@@ -33,19 +38,19 @@ $meta = '.ci-cache'
 $listing = Join-Path $meta 'tree'
 $snapshot = Join-Path $meta 'tree.before'
 
-# "<sha256>\t<path>" per line.
+# One line per file: "<sha256>\t<time the bytes last changed, UTC file time>\t<path>".
 function Read-Listing([string] $file) {
     $map = @{}
     foreach ($line in Get-Content -Encoding utf8 $file) {
-        $tab = $line.IndexOf("`t")
-        if ($tab -gt 0) { $map[$line.Substring($tab + 1)] = $line.Substring(0, $tab) }
+        $parts = $line.Split("`t", 3)
+        if ($parts.Count -eq 3) { $map[$parts[2]] = @{ Hash = $parts[0]; Time = [long]$parts[1] } }
     }
     return $map
 }
 function Write-Listing([string] $file, [hashtable] $map) {
     New-Item -ItemType Directory -Force $meta | Out-Null
     try {
-        $map.GetEnumerator() | Sort-Object -Property Key | ForEach-Object { "$($_.Value)`t$($_.Key)" } | Set-Content -Encoding utf8 $file
+        $map.GetEnumerator() | Sort-Object -Property Key | ForEach-Object { "$($_.Value.Hash)`t$($_.Value.Time)`t$($_.Key)" } | Set-Content -Encoding utf8 $file
     } catch {
         if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
         throw
@@ -68,7 +73,7 @@ if (-not $Record) {
 $paths = @(((git ls-files -z) -join '') -split "`0" | Where-Object { $_ -ne '' })
 if ($LASTEXITCODE -ne 0 -or $paths.Count -eq 0) { Write-Host "::error::git ls-files failed"; exit 1 }
 
-# "<sha256 of the bytes on disk>\t<path>" for every tracked file that exists.
+# The SHA-256 of the bytes on disk of every tracked file that exists.
 $sha = [System.Security.Cryptography.SHA256]::Create()
 $now = @{}
 foreach ($path in $paths) {
@@ -83,38 +88,40 @@ if ($Record) {
         exit 1
     }
     $before = Read-Listing $snapshot
-    Remove-Item -LiteralPath $snapshot -Force
-    $differ = @(@($before.Keys) + @($now.Keys) | Sort-Object -Unique | Where-Object { $before[$_] -ne $now[$_] })
+    $differ = @(@($before.Keys) + @($now.Keys) | Sort-Object -Unique | Where-Object { -not $before.ContainsKey($_) -or $before[$_].Hash -ne $now[$_] })
     if ($differ.Count -gt 0) {
+        Remove-Item -LiteralPath $snapshot -Force
         Write-Host "::warning::$($differ.Count) tracked files changed during the build or the tests, so the build is not recorded and the next run rebuilds everything"
         $differ | Select-Object -First 60 | ForEach-Object { Write-Host "  changed during the job: $_" }
         exit 0
     }
-    Write-Listing $listing $now
-    Write-Host "recorded $($now.Count) files for the next run"
+    Move-Item -LiteralPath $snapshot -Destination $listing -Force
+    Write-Host "recorded $($before.Count) files for the next run"
     exit 0
 }
 
-Write-Listing $snapshot $now
+# The time of the last change of every file: kept from the listing when the bytes are the same, this run's time
+# otherwise. Written as the snapshot first, so that an error below leaves no listing for the next run.
+$fresh = (Get-Date).ToUniversalTime()
+$next = @{}
+$changed = @()
+foreach ($path in $now.Keys) {
+    if ($was.ContainsKey($path) -and $was[$path].Hash -eq $now[$path]) {
+        $next[$path] = @{ Hash = $now[$path]; Time = $was[$path].Time }
+    } else {
+        $next[$path] = @{ Hash = $now[$path]; Time = $fresh.ToFileTimeUtc() }
+        $changed += $path
+    }
+}
+Write-Listing $snapshot $next
 if ($was.Count -eq 0) {
     Write-Host "no listing of a cached build; everything is rebuilt"
     exit 0
 }
 
-$old = [datetime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
-$fresh = (Get-Date).ToUniversalTime()
-$kept = 0
-$changed = @()
 foreach ($path in $now.Keys) {
-    $item = Get-Item -LiteralPath $path -Force
-    if ($was.ContainsKey($path) -and $was[$path] -eq $now[$path]) {
-        $item.LastWriteTimeUtc = $old
-        $kept++
-    } else {
-        $item.LastWriteTimeUtc = $fresh
-        $changed += $path
-    }
+    (Get-Item -LiteralPath $path -Force).LastWriteTimeUtc = [datetime]::FromFileTimeUtc($next[$path].Time)
 }
-Write-Host "against the cached build: $($changed.Count) files changed (their crates are rebuilt), $kept unchanged"
+Write-Host "against the cached build: $($changed.Count) files changed (their crates are rebuilt), $($now.Count - $changed.Count) unchanged"
 $changed | Sort-Object | Select-Object -First 60 | ForEach-Object { Write-Host "  changed: $_" }
 exit 0
