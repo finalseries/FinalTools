@@ -2612,7 +2612,7 @@ impl Plugins {
         let Some(tree) = open.tree.clone() else {
             let text = if open.calls.is_some() { STARTING } else { "" };
             let root = Node { id: "starting".into(), kind: Kind::Text { text: text.into(), style: TextStyle::Hint } };
-            return Some(PanelScene { tree: Rc::new(Tree { root }), pictures: Vec::new(), notice: open.notice.clone() });
+            return Some(PanelScene { tree: Rc::new(Tree { root }), pictures: Vec::new(), notice: open.notice.clone(), room: None });
         };
         let mut pictures = Vec::new();
         collect_pictures(&tree.root, &mut |k| {
@@ -2626,12 +2626,17 @@ impl Plugins {
                 }
             }
         });
-        Some(PanelScene { tree, pictures, notice: open.notice.clone() })
+        Some(PanelScene { tree, pictures, notice: open.notice.clone(), room: None })
     }
 
-    /// The height the open panel asks for under the input row, in logical units.
-    pub fn panel_height(&self) -> Option<f32> {
-        self.panel_scene().map(|s| plugin_panel::wanted_height(&s))
+    /// Whether the open panel's plug-in asked for a large one, from the moment it opens.
+    pub fn is_large(&self) -> bool {
+        self.open_plugin().is_some_and(|p| p.large)
+    }
+
+    /// The height the open panel asks for under the input row, in logical units; a large one has `room` for it.
+    pub fn panel_height(&self, room: Option<f32>) -> Option<f32> {
+        self.panel_scene().map(|s| plugin_panel::wanted_height(&PanelScene { room, ..s }))
     }
 
     /// What the plug-ins' threads sent back: the plug-in's steps carried out, each read and write answered, each
@@ -3049,6 +3054,7 @@ mod panel_tests {
             entry: "p.exe".into(),
             panel: true,
             background: false,
+            large: false,
             icon: None,
         }
     }
@@ -3442,7 +3448,7 @@ mod panel_tests {
         p.settle();
         let scene = p.panel_scene().expect("a tree");
         assert!(scene.tree.find("input").is_some_and(|n| matches!(&n.kind, Kind::Text { text, .. } if text.contains("你好"))), "{:?}", scene.tree);
-        assert!(p.panel_height().unwrap() > 0.0);
+        assert!(p.panel_height(None).unwrap() > 0.0);
 
         let dir = temp_dir("mock");
         let png = dir.join("one.png");
@@ -8281,6 +8287,7 @@ mod tests {
             permissions: Default::default(),
             panel: true,
             background: false,
+            large: false,
             icon: None,
         }
     }

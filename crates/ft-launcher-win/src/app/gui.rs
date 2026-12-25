@@ -265,6 +265,15 @@ pub(super) fn place_at(x: i32, y: i32, width: i32, height: i32) {
     PLACING.with(|p| p.set(None));
 }
 
+pub(super) fn width() -> i32 {
+    let mut rc = RECT::default();
+    // SAFETY: plain query of our own window.
+    unsafe {
+        let _ = GetWindowRect(handles().input, &mut rc);
+    }
+    rc.right - rc.left
+}
+
 /// The window's height, in place.
 pub(super) fn set_height(height: i32) {
     let input = handles().input;
@@ -934,8 +943,13 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 let _ = GetWindowRect(hwnd, &mut rc);
             }
             refresh_monitors();
-            if let Some(monitor) = with(|a| a.monitors.of_window(hwnd)) {
-                dispatch(Event::DragEnded { top_left: PointPx { x: rc.left, y: rc.top }, monitor });
+            let at = with(|a| {
+                let monitor = a.monitors.of_window(hwnd);
+                (monitor, dragged_left(a, monitor, rc.left))
+            });
+            if let Some((monitor, x)) = at {
+                // The place that is remembered is the launcher's, also when a large panel was dragged.
+                dispatch(Event::DragEnded { top_left: PointPx { x, y: rc.top }, monitor });
             }
             Some(r)
         }

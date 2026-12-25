@@ -73,6 +73,9 @@ pub struct SurfaceSpec {
 /// result lines of 44.
 pub const LAUNCHER_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 640, input_height_dip: 48, line_height_dip: 44, max_lines: 8 };
 
+/// The input window while it shows a large plug-in panel (08-plugins): wider than the launcher, and four lines higher.
+pub const LARGE_PANEL_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 800, input_height_dip: 48, line_height_dip: 44, max_lines: 12 };
+
 /// What the platform knows when the hotkey arrives. Both indices point into the monitor list; the platform
 /// resolves them with its nearest-monitor answer (WIN-09).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +132,31 @@ fn centred(s: SurfaceSpec, index: usize, m: &MonitorInfo) -> Placement {
         y = m.work.bottom - max_height;
     }
     Placement { surface: s, monitor: index, dpi: m.dpi, x, y, width, max_height, max_lines, new_remembered: None }
+}
+
+/// The window placed as `p`, on `m`, as large as `to` while it shows something that needs the room. The input row the person
+/// types in stays at its height on the screen: the window grows to both sides, as far as the work area goes, and down to its
+/// end. Never smaller than it was.
+pub fn enlarged(p: &Placement, to: SurfaceSpec, m: &MonitorInfo) -> Placement {
+    let (width, max_height, max_lines) = size_on(to, m);
+    let width = width.max(p.width);
+    let x = (p.x + (p.width - width) / 2).min(m.work.right - width).max(m.work.left);
+    let max_height = max_height.min(m.work.bottom - p.y).max(p.max_height);
+    Placement { surface: to, x, width, max_height, max_lines, ..*p }
+}
+
+/// The left edge of the launcher's place on `m` when the window, enlarged from `from` to `to`, was let go with its own at `left`:
+/// the place [`enlarged`] comes to `left` from. At an edge of the work area several do; then it is the one next to `was`, where
+/// the launcher was before, so a window that was not moved leaves it there.
+pub fn launcher_left(left: i32, was: i32, from: SurfaceSpec, to: SurfaceSpec, m: &MonitorInfo) -> i32 {
+    let width = size_on(from, m).0;
+    let large = size_on(to, m).0.max(width);
+    let aside = (large - width) / 2;
+    let (first, last) = (m.work.left, m.work.right - large);
+    let only = first >= last;
+    let least = if only || left <= first { first } else { left.min(last) + aside };
+    let most = if only || left >= last { m.work.right - width } else { left.max(first) + aside };
+    was.clamp(least, most)
 }
 
 pub fn primary_index(monitors: &[MonitorInfo]) -> usize {

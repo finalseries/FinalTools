@@ -177,6 +177,7 @@ fn told(file: &str) -> (Input, String) {
         tree: Rc::new(tree),
         pictures,
         notice: None,
+        room: None,
     };
     let input = Input {
         panel: Some(panel),
@@ -387,6 +388,7 @@ fn panel() -> PanelScene {
             root: node("root", Kind::Column { children }),
         }),
         pictures: Vec::new(),
+        room: None,
         notice: Some(Notice {
             text: "一张图片读不出来，已跳过".into(),
             level: ft_plugin_core::protocol::Level::Warning,
@@ -481,6 +483,7 @@ fn parts(page: bool) -> PanelScene {
         }),
         pictures: Vec::new(),
         notice: None,
+        room: None,
     }
 }
 

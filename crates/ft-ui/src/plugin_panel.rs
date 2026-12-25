@@ -72,7 +72,7 @@ pub const FIELD_HEIGHT: f32 = 28.0;
 pub const ZONE_HEIGHT: f32 = 88.0;
 pub const SLIM_ZONE_HEIGHT: f32 = 34.0;
 pub const ROW_HEIGHT: f32 = 44.0;
-/// A list shows at most this many rows at once and scrolls for the rest.
+/// A list shows at most this many rows at once and scrolls for the rest; in a large panel it may be more ([`list_rows`]).
 pub const LIST_ROWS: usize = 6;
 /// The list's frame line, outside its rows, so the rows it shows are shown whole.
 pub const LIST_BORDER: f32 = 1.0;
@@ -120,6 +120,8 @@ pub struct PanelScene {
     pub pictures: Vec<(ui::Picture, Picture)>,
     /// The plug-in's last notice, shown under the tree.
     pub notice: Option<Notice>,
+    /// A large panel: how high it may be under the input row, in logical units, where the window is.
+    pub room: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,11 +144,29 @@ pub enum PanelEvent {
 /// The height the tree asks for under the input row, in logical units, without knowing how any text wraps: the
 /// host sizes the window by it (up to the placement's limit) and the panel scrolls for the rest.
 pub fn wanted_height(scene: &PanelScene) -> f32 {
-    let notice = if scene.notice.is_some() { NOTICE_HEIGHT } else { 0.0 };
     let actions = scene.tree.actions().map_or(0, |(_, all)| all.len());
-    let bar = if actions > 0 { ACTIONS_HEIGHT } else { 0.0 };
     let least = if actions > 1 || has_select(&scene.tree.root) { MENU_ROOM } else { 0.0 };
-    (2.0 * PAD + node_height(&scene.tree.root) + notice + bar).max(least)
+    height_with(scene, list_rows(scene)).max(least)
+}
+
+/// The same for what is there alone, with lists of at most `rows` rows.
+fn height_with(scene: &PanelScene, rows: usize) -> f32 {
+    let notice = if scene.notice.is_some() { NOTICE_HEIGHT } else { 0.0 };
+    let bar = if scene.tree.actions().is_some_and(|(_, all)| !all.is_empty()) { ACTIONS_HEIGHT } else { 0.0 };
+    2.0 * PAD + node_height(&scene.tree.root, rows) + notice + bar
+}
+
+/// How many rows a list shows at once. In a large panel the only list has the room that everything else leaves.
+fn list_rows(scene: &PanelScene) -> usize {
+    fn lists(node: &Node) -> usize {
+        match &node.kind {
+            Kind::Column { children } | Kind::Row { children } => children.iter().map(lists).sum(),
+            kind => usize::from(matches!(kind, Kind::List { .. })),
+        }
+    }
+    let Some(room) = scene.room.filter(|_| lists(&scene.tree.root) == 1) else { return LIST_ROWS };
+    let most = (room / ROW_HEIGHT) as usize;
+    (LIST_ROWS..=most).rev().find(|rows| height_with(scene, *rows) <= room).unwrap_or(LIST_ROWS)
 }
 
 fn has_select(node: &Node) -> bool {
@@ -161,13 +181,13 @@ fn in_place(children: &[Node]) -> impl Iterator<Item = &Node> {
     children.iter().filter(|c| !matches!(c.kind, Kind::Actions { .. }))
 }
 
-fn node_height(node: &Node) -> f32 {
+fn node_height(node: &Node, list_rows: usize) -> f32 {
     match &node.kind {
         Kind::Column { children } => {
             let gaps = in_place(children).count().saturating_sub(1) as f32 * GAP;
-            in_place(children).map(node_height).sum::<f32>() + gaps
+            in_place(children).map(|c| node_height(c, list_rows)).sum::<f32>() + gaps
         }
-        Kind::Row { children } => children.iter().map(node_height).fold(0.0, f32::max),
+        Kind::Row { children } => children.iter().map(|c| node_height(c, list_rows)).fold(0.0, f32::max),
         Kind::Text { text, style } => {
             let lines = text.split('\n').count() as f32;
             lines
@@ -196,7 +216,7 @@ fn node_height(node: &Node) -> f32 {
             let rows = tiles.len().div_ceil(usize::from(*columns).max(1)) as f32;
             (rows * (TILE_HEIGHT + GAP) - GAP).max(0.0)
         }
-        Kind::List { rows } => rows.len().clamp(1, LIST_ROWS) as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER,
+        Kind::List { rows } => rows.len().clamp(1, list_rows) as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER,
         Kind::Progress { .. } => PROGRESS_HEIGHT,
         Kind::Slider { .. } => SLIDER_HEIGHT,
         Kind::Picture { caption, large, .. } => picture_height(*large) + if caption.is_empty() { 0.0 } else { SMALL_LINE },
@@ -1551,7 +1571,7 @@ impl Panel {
         grid.relative().children(ring).children(all).into_any_element()
     }
 
-    /// A list: up to [`LIST_ROWS`] rows tall, the rest by scrolling; the selected row marked while the list has the
+    /// A list: up to [`list_rows`] rows tall, the rest by scrolling; the selected row marked while the list has the
     /// focus, and the chosen row button outlined.
     #[allow(clippy::too_many_arguments)]
     fn list(&mut self, id: &str, rows: &[ListRow], scene: &PanelScene, host: &Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>) -> AnyElement {
@@ -1577,7 +1597,7 @@ impl Panel {
         let drawn = self.drawn.clone();
         let name = SharedString::from(format!("ft-plugin-list-{id}"));
         let count = rows.len();
-        let shown = count.clamp(1, LIST_ROWS);
+        let shown = count.clamp(1, list_rows(scene));
         let body = uniform_list(ElementId::Name(name.clone()), count, move |range, _, _| {
             range
                 .filter_map(|r| {
@@ -1893,13 +1913,13 @@ mod tests {
 
     #[test]
     fn a_gallery_is_as_high_as_its_rows() {
-        let gallery = |n: usize| node_height(&node("g", Kind::Gallery { tiles: (0..n).map(|i| Tile { id: i.to_string(), picture: None, label: String::new(), state: TileState::Ready }).collect(), columns: 4, chosen: String::new() }));
+        let gallery = |n: usize| node_height(&node("g", Kind::Gallery { tiles: (0..n).map(|i| Tile { id: i.to_string(), picture: None, label: String::new(), state: TileState::Ready }).collect(), columns: 4, chosen: String::new() }), LIST_ROWS);
         assert_eq!([gallery(0), gallery(4), gallery(5)], [0.0, TILE_HEIGHT, 2.0 * TILE_HEIGHT + GAP]);
     }
 
     #[test]
     fn the_wanted_height_adds_the_column_and_takes_the_tallest_of_a_row() {
-        let scene = |root: Node| PanelScene { tree: Rc::new(Tree { root }), pictures: vec![], notice: None };
+        let scene = |root: Node| PanelScene { tree: Rc::new(Tree { root }), pictures: vec![], notice: None, room: None };
         let one = scene(node("b", Kind::Button { label: "x".into(), enabled: true, strong: false }));
         assert_eq!(wanted_height(&one), 2.0 * PAD + BUTTON_HEIGHT);
         let column = scene(node("c", Kind::Column { children: vec![node("b", Kind::Button { label: "x".into(), enabled: true, strong: false }), node("d", Kind::Divider)] }));
@@ -1909,6 +1929,25 @@ mod tests {
         let rows: Vec<ListRow> = (0..40).map(|i| ListRow { id: format!("r{i}"), icon: None, title: String::new(), subtitle: String::new(), right: String::new(), buttons: vec![] }).collect();
         let list = scene(node("l", Kind::List { rows }));
         assert_eq!(wanted_height(&list), 2.0 * PAD + LIST_ROWS as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER, "a long list scrolls");
+        // In a large panel it has the room there is, and no more than its rows.
+        let room = 528.0;
+        let large = PanelScene { room: Some(room), ..list.clone() };
+        assert_eq!(wanted_height(&large), 2.0 * PAD + 11.0 * ROW_HEIGHT + 2.0 * LIST_BORDER);
+        let beside = |root: &Node, more: Vec<Node>| PanelScene { room: Some(room), ..scene(node("all", Kind::Column { children: [vec![root.clone()], more].concat() })) };
+        let button = node("b", Kind::Button { label: "x".into(), enabled: true, strong: false });
+        let less = beside(&list.tree.root, vec![button]);
+        assert!(wanted_height(&less) <= room && list_rows(&less) == 10, "{}", wanted_height(&less));
+        let mut other = list.tree.root.clone();
+        other.id = "other".into();
+        assert_eq!(list_rows(&beside(&list.tree.root, vec![other])), LIST_ROWS, "two share the panel as they did");
+        // Near the end of the work area there is less, and never less than any panel has.
+        for (room, rows) in [(352.0, 7), (300.0, 6), (100.0, 6)] {
+            assert_eq!(list_rows(&PanelScene { room: Some(room), ..list.clone() }), rows, "{room}");
+        }
+        // What stands beside the list takes nothing from its height.
+        let area = node("a", Kind::TextArea { value: String::new(), placeholder: String::new(), lines: 10 });
+        let row = scene(node("r", Kind::Row { children: vec![list.tree.root.clone(), area] }));
+        assert_eq!(list_rows(&PanelScene { room: Some(room), ..row }), 11);
         let mut with_notice = scene(node("t", Kind::Text { text: "a\nb".into(), style: TextStyle::Hint }));
         with_notice.notice = Some(Notice { text: "x".into(), level: Level::Info });
         assert_eq!(wanted_height(&with_notice), 2.0 * PAD + 2.0 * SMALL_LINE + NOTICE_HEIGHT);
@@ -1916,7 +1955,7 @@ mod tests {
 
     #[test]
     fn a_panel_with_a_menu_has_room_for_it() {
-        let scene = |children| PanelScene { tree: Rc::new(Tree { root: node("root", Kind::Column { children }) }), pictures: vec![], notice: None };
+        let scene = |children| PanelScene { tree: Rc::new(Tree { root: node("root", Kind::Column { children }) }), pictures: vec![], notice: None, room: None };
         let action = |id: &str| ui::Action { id: id.into(), label: String::new(), shortcut: String::new(), enabled: true, danger: false };
         let bar = |n: usize| node("do", Kind::Actions { actions: (0..n).map(|i| action(&i.to_string())).collect() });
         let button = || node("b", Kind::Button { label: "x".into(), enabled: true, strong: false });
@@ -1925,12 +1964,12 @@ mod tests {
         let select = node("s", Kind::Select { label: String::new(), options: vec![], chosen: String::new(), placeholder: String::new(), enabled: true });
         assert_eq!(wanted_height(&scene(vec![node("r", Kind::Row { children: vec![select] })])), MENU_ROOM);
         let area = node("a", Kind::TextArea { value: String::new(), placeholder: String::new(), lines: 10 });
-        assert_eq!(node_height(&area), 10.0 * BODY_LINE + 12.0);
+        assert_eq!(node_height(&area, LIST_ROWS), 10.0 * BODY_LINE + 12.0);
     }
 
     #[test]
     fn a_document_s_height_grows_with_its_text() {
-        let high = |text: &str| node_height(&node("d", Kind::Document { text: text.into() }));
+        let high = |text: &str| node_height(&node("d", Kind::Document { text: text.into() }), LIST_ROWS);
         assert_eq!([high(""), high("一行"), high("一\n二")], [0.0, BODY_LINE, 2.0 * BODY_LINE]);
         assert!(high(&"字".repeat(100)) >= 2.0 * BODY_LINE && high("# 一") > BODY_LINE);
     }
