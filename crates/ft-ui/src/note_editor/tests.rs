@@ -609,6 +609,24 @@ fn a_part_named_while_composing(cx: &mut TestAppContext) {
     assert_eq!(t.rows(), ["Xzc", "def"]);
     t.commit("Z");
     assert_eq!(t.text(), "XZc\ndef");
+    // Line ends of an input method are blanks until it commits them, and the part after them is found.
+    let mut t = Test::new(cx, "AB", 40, 10.0);
+    t.put((0, 1));
+    t.input(|e, window, cx| {
+        e.replace_and_mark_text_in_range(None, "x\r\ny", Some(4..4), window, cx);
+        assert_eq!(
+            e.selected_text_range(false, window, cx).unwrap().range,
+            4..4
+        );
+        e.replace_and_mark_text_in_range(Some(4..5), "Z", None, window, cx);
+    });
+    assert_eq!((t.text(), t.rows()), ("Ax yB".into(), vec!["Ax yZ".into()]));
+    // What is not named is kept as it is, also what could not be typed.
+    let mut t = Test::new(cx, "a\u{1}bc", 40, 10.0);
+    t.put((0, 3));
+    t.compose("xy");
+    t.input(|e, window, cx| e.replace_text_in_range(Some(0..1), "z", window, cx));
+    assert_eq!(t.text(), "z\u{1}bxyc");
 }
 
 /// The two sides of a picture have the same place in the text an input method is told of, which is empty.
@@ -630,6 +648,35 @@ fn a_part_named_beside_a_picture(cx: &mut TestAppContext) {
                 assert_eq!(t.text(), after, "{named:?}, composes: {composes}");
             }
         }
+    }
+}
+
+/// Only the words are the text an input method asks about, not the picture they are composed beside.
+#[gpui::test]
+fn a_point_on_a_picture_is_none_in_the_text(cx: &mut TestAppContext) {
+    for side in [0, 1] {
+        let mut t = Test::new(cx, "!40x20", 40, 10.0);
+        t.put((0, side));
+        t.compose("abc");
+        let high = t.input(|_, window, _| 20.0 / window.scale_factor());
+        // The words are above the picture, or below it.
+        let (words, picture) = match side {
+            0 => (ROW * 0.5, ROW + high * 0.5),
+            _ => (high + ROW * 0.5, high * 0.5),
+        };
+        let index = |t: &mut Test, x: f32, y: f32| {
+            t.input(|e, window, cx| e.character_index_for_point(point(px(x), px(y)), window, cx))
+        };
+        assert_eq!(index(&mut t, 0.0, words), Some(0));
+        assert_eq!(index(&mut t, 200.0, words), Some(3));
+        for x in [0.0, 200.0] {
+            assert_eq!(index(&mut t, x, picture), None);
+        }
+        assert_eq!(
+            index(&mut t, 0.0, ROW * 9.0),
+            (side == 1).then_some(3),
+            "below the note"
+        );
     }
 }
 
@@ -1217,6 +1264,25 @@ fn what_is_in_sight(cx: &mut TestAppContext) {
     t.keys("ctrl-a down enter ctrl-c ctrl-v left");
     t.typed("x");
     t.click(point(px(5.0), px(5.0)), 2);
+}
+
+/// The keys work in the note that was just put in the window, before it is drawn.
+#[gpui::test]
+fn a_key_before_the_first_frame_of_another_note(cx: &mut TestAppContext) {
+    for (key, to) in [("down", (1, 0)), ("end", (0, 3)), ("pagedown", (2, 0))] {
+        let mut t = Test::new(cx, "a", 40, 3.0);
+        t.host.editor.replace(Some(note("one\ntwo\nsix")));
+        let event = KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        t.input(|e, window, cx| {
+            e.show_another(cx);
+            e.on_key_down(&event, window, cx);
+        });
+        assert_eq!(t.caret(), to, "{key}");
+    }
 }
 
 /// REQ-1108, REQ-1119.

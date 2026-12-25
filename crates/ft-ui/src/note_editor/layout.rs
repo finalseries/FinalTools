@@ -352,8 +352,11 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    /// Forgets the lines, but not what they are laid out for: a key may come before the next frame.
     pub fn clear(&mut self) {
-        *self = Layout::default();
+        self.sets.clear();
+        self.tops.clear();
+        self.first = 0;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -517,17 +520,23 @@ impl Layout {
         }
     }
 
-    /// The last place there is, as the note is drawn.
-    pub fn end(&self) -> Pos {
+    /// The last place there is, as the note is drawn, and its row.
+    pub fn end(&self) -> (At, Pos) {
         let drawn = |line: &usize| self.sets[*line].row_count() > 0;
-        let Some(line) = (0..self.sets.len()).rev().find(drawn) else {
-            return Pos::default();
+        let line = (0..self.sets.len()).rev().find(drawn).unwrap_or(0);
+        let at = self.end_of(line);
+        let place = match self.what(at) {
+            Some(Row::Words { range, .. }) => range.end,
+            Some(Row::Picture(_)) => 1,
+            None => 0,
         };
-        let at = match self.sets[line].what(self.end_of(line).row) {
-            Row::Words { range, .. } => range.end,
-            Row::Picture(_) => 1,
-        };
-        Pos::new(line, at)
+        (at, Pos::new(line, place))
+    }
+
+    /// What a row holds, if it is drawn.
+    pub fn what(&self, at: At) -> Option<Row<'_>> {
+        let set = self.sets.get(at.line).filter(|s| at.row < s.row_count())?;
+        Some(set.what(at.row))
     }
 
     /// The place before the character that is drawn at `x`. Beside the words it is the last one that is no blank.

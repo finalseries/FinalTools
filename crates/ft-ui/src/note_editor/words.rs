@@ -45,7 +45,7 @@ fn kind(character: &str) -> Kind {
         Some(c) if c.is_whitespace() => Kind::Blank,
         // Among the kana, but they stand between words.
         Some('\u{30A0}' | '\u{30FB}') => Kind::Marks,
-        // Kana in half width, for other languages, and of old.
+        // Kana in half width, for other languages, and of old; the phonetic signs of Chinese with their tones.
         Some('\u{FF66}'..='\u{FF9F}' | '\u{31F0}'..='\u{31FF}' | '\u{1B000}'..='\u{1B16F}') => {
             Kind::Han
         }
@@ -56,6 +56,8 @@ fn kind(character: &str) -> Kind {
             Kind::Han
         }
         Some('\u{20000}'..='\u{3FFFF}') => Kind::Han,
+        Some('\u{3100}'..='\u{312F}' | '\u{31A0}'..='\u{31BF}') => Kind::Han,
+        Some('\u{2C7}' | '\u{2CA}' | '\u{2CB}' | '\u{2D9}') => Kind::Han,
         Some(c) if c.is_alphanumeric() || c == '_' => Kind::Letters,
         Some(_) => Kind::Marks,
     }
@@ -196,16 +198,22 @@ mod tests {
         assert_eq!(&text[word_at(text, 3)], "明天用");
         assert_eq!(&text[word_at(text, text.len())], "x_1");
         assert_eq!(word_at("", 0), 0..0);
-        let text = "カㇰabc";
-        let kana = "カㇰ".len();
-        assert_eq!(
-            (word_before(text, text.len()), word_after(text, 0)),
-            (kana, kana)
-        );
-        assert_eq!(
-            (word_at(text, 0), word_at(text, kana)),
-            (0..kana, kana..text.len())
-        );
+        for (own, text) in [
+            ("カㇰ", "カㇰabc"),
+            ("ㄅㄆ", "ㄅㄆabc"),
+            ("ㄋㄧˇ", "ㄋㄧˇabc"),
+        ] {
+            let end = own.len();
+            assert_eq!(
+                (word_before(text, text.len()), word_after(text, 0)),
+                (end, end),
+                "{text}"
+            );
+            assert_eq!(
+                (word_at(text, 0), word_at(text, end)),
+                (0..end, end..text.len())
+            );
+        }
         for text in [
             "東京・大阪",
             "トーキョー・オーサカ",

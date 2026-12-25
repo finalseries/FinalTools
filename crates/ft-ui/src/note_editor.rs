@@ -321,8 +321,7 @@ impl NoteEditor {
     }
 
     /// The place under `position`, and whether it is the end of a wrapped row. For a word it is the one before the character
-    /// under the pointer, not the nearest one. It is a place in the note as it is drawn: while an input method composes, it may
-    /// be in its text, and it is never one of the note's own that is not drawn.
+    /// under the pointer, not the nearest one.
     fn place_at(
         &mut self,
         position: Point<Pixels>,
@@ -330,17 +329,31 @@ impl NoteEditor {
         window: &Window,
     ) -> Option<(Pos, bool)> {
         self.lay_out(window);
+        let (_, place, row_end) = self.place_in(position, grain, window)?;
+        Some((place, row_end))
+    }
+
+    /// The same as the note was laid out last, with the row. While an input method composes, the place may be in its text, and
+    /// it is never one of the note's own that is not drawn.
+    fn place_in(
+        &self,
+        position: Point<Pixels>,
+        grain: Grain,
+        window: &Window,
+    ) -> Option<(At, Pos, bool)> {
         let bounds = self.bounds.filter(|_| !self.layout.is_empty())?;
         let y = f64::from(f32::from(position.y - bounds.top())) + self.down;
         if y >= self.layout.height() {
             // Below the note is its end.
-            return Some((self.layout.end(), false));
+            let (at, place) = self.layout.end();
+            return Some((at, place, false));
         }
         let (at, x) = (self.layout.at(y), position.x - bounds.left());
-        Some(match grain {
+        let (place, row_end) = match grain {
             Grain::Word => (self.layout.under(at, x, window), false),
             Grain::Character | Grain::Line => self.layout.nearest(at, x, window),
-        })
+        };
+        Some((at, place, row_end))
     }
 
     /// The to-do whose box is under `position` (REQ-1111). The whole space before the words takes the press.
@@ -756,7 +769,7 @@ impl NoteEditor {
         let edge = pointer
             .y
             .clamp(bounds.top(), (bounds.bottom() - px(1.0)).max(bounds.top()));
-        if let Some((at, row_end)) = self.place_at(point(pointer.x, edge), grain, window) {
+        if let Some((_, at, row_end)) = self.place_in(point(pointer.x, edge), grain, window) {
             self.drag_to(at, row_end, cx);
             self.follow = false;
         }
@@ -885,7 +898,6 @@ impl NoteEditor {
     /// Puts `text`, or nothing, in the place of a part of the note, in one edit. When it is refused, nothing has changed.
     fn replace(&mut self, part: Selection, text: &str, cx: &mut Context<Self>) {
         let named = self.composition.take().and_then(|c| c.before);
-        let text = words::clean(text);
         self.change(
             |editor| {
                 let before = named.unwrap_or(editor.selection());
@@ -896,7 +908,7 @@ impl NoteEditor {
                     editor.delete_selection();
                     return Ok(());
                 }
-                let done = editor.type_text(&text);
+                let done = editor.type_text(text);
                 if done.is_err() {
                     editor.select(before);
                 }
@@ -1008,6 +1020,8 @@ impl EntityInputHandler for NoteEditor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Only this: what is around it is the user's, as it is.
+        let text = &words::clean(text);
         match range.map(|range| self.named(&range)) {
             None => self.type_in(text, cx),
             Some(Named::Composed(part)) => {
@@ -1033,6 +1047,11 @@ impl EntityInputHandler for NoteEditor {
             let end = words::from_utf16(text, s.end);
             words::from_utf16(text, s.start).min(end)..end
         });
+        // As it will be in the note, but it is all in one line until then.
+        let one_line = |text: &str| words::clean(text).replace('\n', " ");
+        let selected =
+            one_line(&text[..selected.start]).len()..one_line(&text[..selected.end]).len();
+        let text = &one_line(text);
         let mut before = self.composition.as_ref().and_then(|c| c.before);
         let (text, at) = match range.map(|range| self.named(&range)) {
             None => (text.to_owned(), 0),
@@ -1117,10 +1136,14 @@ impl EntityInputHandler for NoteEditor {
         window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        // Both are of the line as it is drawn, so the place is one in this text.
-        let (place, _) = self.place_at(at, Grain::Character, window)?;
+        // Both are of the line as it is drawn, so the place is one in this text. A picture beside it has places of its own.
+        self.lay_out(window);
+        let (row, place, _) = self.place_in(at, Grain::Character, window)?;
         let (line, text, ..) = self.document();
-        let before = text.get(..place.at).filter(|_| place.line == line)?;
+        let words = matches!(self.layout.what(row), Some(Row::Words { .. }));
+        let before = text
+            .get(..place.at)
+            .filter(|_| words && place.line == line)?;
         Some(before.encode_utf16().count())
     }
 }
