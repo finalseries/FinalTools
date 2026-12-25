@@ -6888,13 +6888,13 @@ fn write_test_state() {
             }
         }
         // The selected pick: which list, and its index there.
-        out.push_str(&match v.selected.and_then(|n| v.lines.iter().flat_map(|l| v.parts(l)).filter(|l| !matches!(l, Line::Header(_) | Line::Status(_))).nth(n)) {
-            Some(Line::Row(r)) => format!("pick\trow\t{r}\n"),
-            Some(Line::Extension(_) | Line::Action(_)) => {
-                let j = v.picks().take(v.selected.unwrap_or(0)).filter(|(_, p)| !matches!(p, Pick::Entry(_))).count();
-                format!("pick\taction\t{j}\n")
+        let is_row = |p: &Pick| matches!(p, Pick::Entry(_));
+        out.push_str(&match v.selected.and_then(|n| Some((n, is_row(&v.pick(n)?)))) {
+            Some((n, row)) => {
+                let j = v.picks().take(n).filter(|(_, p)| is_row(p) == row).count();
+                format!("pick\t{}\t{j}\n", if row { "row" } else { "action" })
             }
-            _ => "pick\t-\n".to_string(),
+            None => "pick\t-\n".to_string(),
         });
         for handed in a.recorder.handed() {
             out.push_str(&match handed {
