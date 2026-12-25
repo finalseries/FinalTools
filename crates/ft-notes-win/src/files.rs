@@ -156,7 +156,7 @@ impl Files {
             FoldersFile::Usable => {}
             FoldersFile::Fixed => return Err(stays()),
             FoldersFile::Damaged => {
-                if path.exists() && set_aside(&path) == path {
+                if path.try_exists()? && set_aside(&path) == path {
                     return Err(stays());
                 }
                 self.folders = FoldersFile::Usable;
@@ -199,25 +199,32 @@ impl Files {
     /// REQ-1123: deletes the copies that nothing uses.
     ///
     /// A note that could not be read may use any picture. While there is one, only the pictures the user deleted for
-    /// good with their note go (REQ-1134), and not those whose name stands in that note's file.
+    /// good with their note go (REQ-1134), and not those whose name stands in that note's file. When that file cannot be
+    /// looked at now, this fails, to be tried again.
     fn sweep(&self, used: &HashSet<Digest>, chosen: &HashSet<Digest>) -> io::Result<()> {
         let dir = self.dir.join(PICTURES);
-        let unreadable: Vec<Option<Vec<u8>>> = self.unusable.iter().map(|p| raw(p)).collect();
-        let may_need = |digest: Digest| {
-            let name = digest.to_string();
-            let names = |raw: &Vec<u8>| raw.windows(name.len()).any(|w| w == name.as_bytes());
-            !unreadable.is_empty()
-                && (!chosen.contains(&digest)
-                    || unreadable.iter().any(|r| r.as_ref().is_none_or(names)))
-        };
+        let unreadable: Vec<_> = self.unusable.iter().map(|path| plain(path)).collect();
         let mut result = Ok(());
         for name in names(&dir).map_err(|_| io::Error::other("the pictures cannot be listed"))? {
             let whole = name.strip_suffix(TEMP).unwrap_or(&name);
-            let unused = picture_digest(whole)
-                .is_some_and(|d| whole != name || (!used.contains(&d) && !may_need(d)));
-            if unused {
-                result = remove(&dir.join(name)).and(result);
+            let Some(digest) = picture_digest(whole) else {
+                continue;
+            };
+            if whole == name {
+                if used.contains(&digest) || (!unreadable.is_empty() && !chosen.contains(&digest)) {
+                    continue;
+                }
+                let own = digest.to_string();
+                let named = |text: &Vec<u8>| text.windows(own.len()).any(|w| w == own.as_bytes());
+                if unreadable.iter().flatten().any(named) {
+                    continue;
+                }
+                if unreadable.iter().any(Result::is_err) {
+                    result = Err(io::Error::other("whether a picture is used is not known"));
+                    continue;
+                }
             }
+            result = remove(&dir.join(name)).and(result);
         }
         result
     }
@@ -332,12 +339,24 @@ fn read_all(notes: Vec<(NoteId, PathBuf)>) -> Vec<(PathBuf, Result<Note, Unusabl
     })
 }
 
-/// The bytes of a file without the zeros, which stand between the letters when it was saved as UTF-16. `None` when it
-/// cannot be read.
-fn raw(path: &Path) -> Option<Vec<u8>> {
-    let mut bytes = fs::read(path).ok()?;
+/// What a file says, in a form where the name of a picture can be found: without the zeros that stand between the letters
+/// when it was saved as UTF-16, and with the letters that JSON may write as `\u0061`.
+fn plain(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = fs::read(path)?;
     bytes.retain(|b| *b != 0);
-    Some(bytes)
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut rest = &bytes[..];
+    while let Some(byte) = rest.first() {
+        let escaped = rest.strip_prefix(b"\\u00").and_then(|r| r.get(..2));
+        let escaped = escaped.and_then(|hex| std::str::from_utf8(hex).ok());
+        let (byte, len) = match escaped.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+            Some(byte) => (byte, 6),
+            None => (*byte, 1),
+        };
+        out.push(byte);
+        rest = &rest[len..];
+    }
+    Ok(out)
 }
 
 fn remove(path: &Path) -> io::Result<()> {

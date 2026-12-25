@@ -97,6 +97,13 @@ fn encoded(format: ImageFormat, width: u32, height: u32, shade: u8) -> Vec<u8> {
     out.into_inner()
 }
 
+/// Opens a file as a program does that lets no other one near it.
+fn hold(path: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).share_mode(0).open(path).unwrap()
+}
+
 // ---- Files ----
 
 #[test]
@@ -182,6 +189,16 @@ fn folders_that_cannot_be_read_are_kept() {
     assert_eq!((names.len(), names[0].as_str()), (2, "folders.json"));
     assert_eq!(fs::read_to_string(dir.join(&names[1])).unwrap(), "{");
     assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    // Damaged, and another program holds it when folders are written: nothing is lost by the next try.
+    fs::write(&file, "[").unwrap();
+    let (mut files, _) = Files::open(&dir);
+    let held = hold(&file);
+    let write = Job::WriteFolders { text: text.clone() };
+    assert!(files.run(&write).is_err());
+    drop(held);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "[");
+    files.run(&write).unwrap();
+    assert_eq!(dir.names().len(), 3);
     // Of a newer version: it stays under its name.
     let newer = text.replacen("\"v\":1", "\"v\":9", 1);
     fs::write(&file, &newer).unwrap();
@@ -215,17 +232,11 @@ fn a_file_that_cannot_be_written_leaves_the_old_one() {
     let (mut files, _) = Files::open(&dir);
     files.run(&note(1, "old")).unwrap();
     // Another program has it open and lets nobody replace it.
-    let held = {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        let share_read = 1;
-        let mut options = fs::OpenOptions::new();
-        options.read(true).share_mode(share_read);
-        options.open(path(&dir, 1)).unwrap()
-    };
+    let held = hold(&path(&dir, 1));
     assert!(files.run(&note(1, "new")).is_err());
+    drop(held);
     assert_eq!(texts(&dir), ["old"]);
     assert_eq!(dir.names().len(), 1, "no half file is left");
-    drop(held);
     files.run(&note(1, "new")).unwrap();
     assert_eq!(texts(&dir), ["new"]);
 }
@@ -471,6 +482,20 @@ fn req_1123_copies_that_nothing_uses_go() {
     // REQ-1134: what the user deleted for good goes all the same, unless one of those files names it.
     files.run(&sweep(&p[..1], &p[1..4])).unwrap();
     assert_eq!(there(&dir), [true, true, true, false, true, false]);
+    // JSON may write any letter as its number, and it is the same name.
+    let first = p[4].sha256.to_string();
+    let escaped = format!("\\u{:04x}{}", first.as_bytes()[0], &first[1..]);
+    fs::write(path(&dir, 1), format!("{{\"v\":2,\"x\":\"{escaped}\"}}")).unwrap();
+    files.run(&sweep(&p[..1], &p[4..5])).unwrap();
+    assert!(read_picture(&dir, &p[4]).is_some());
+    // While the file cannot be looked at, it is not known, and it is tried again.
+    fs::write(path(&dir, 1), "{").unwrap();
+    let held = hold(&path(&dir, 1));
+    assert!(files.run(&sweep(&p[..1], &p[4..5])).is_err());
+    assert!(read_picture(&dir, &p[4]).is_some());
+    drop(held);
+    files.run(&sweep(&p[..1], &p[4..5])).unwrap();
+    assert!(read_picture(&dir, &p[4]).is_none());
     // Readable again, or gone: the rest goes.
     fs::remove_file(path(&dir, 1)).unwrap();
     fs::remove_file(path(&dir, 2)).unwrap();

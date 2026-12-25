@@ -3,7 +3,7 @@
 //! Times are milliseconds of a clock that never goes back. The clock of the date can be set back by an hour, and
 //! nothing would be saved for that hour.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::note::NoteId;
 
@@ -14,8 +14,7 @@ pub const LONGEST: u64 = 4_000;
 /// How long after a failure the next try is made.
 pub const RETRY: u64 = 5_000;
 
-/// One file. The notes come before the folders: when the program is ended between the two while a folder is being
-/// deleted, its notes are in 最近删除 and the folder is still there, and not the other way round (REQ-1127).
+/// One file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum File {
     Note(NoteId),
@@ -52,12 +51,16 @@ impl State {
 
 /// The files that are not on the disk as they are in the program.
 #[derive(Default)]
-pub struct Saves(BTreeMap<File, State>);
+pub struct Saves {
+    files: BTreeMap<File, State>,
+    /// The folders are not written before these are.
+    before_folders: BTreeSet<File>,
+}
 
 impl Saves {
     /// The file changed by typing: it is written soon.
     pub fn changed(&mut self, file: File, now: u64) {
-        let state = self.0.entry(file).or_default();
+        let state = self.files.entry(file).or_default();
         let change = state.change.get_or_insert(Change {
             first: now,
             last: now,
@@ -74,46 +77,62 @@ impl Saves {
 
     /// Writes the file at once if it has changed, also after a failure: once, not again and again.
     pub fn hurry(&mut self, file: File) {
-        if let Some(change) = self.0.get_mut(&file).and_then(|s| s.change.as_mut()) {
+        if let Some(change) = self.files.get_mut(&file).and_then(|s| s.change.as_mut()) {
             change.at_once = true;
         }
     }
 
+    /// A folder was deleted, and these are its notes, changed too. The folders wait until all of them are on the disk, also
+    /// when one is being written or fails. So when the program is ended between them, the notes are in 最近删除 and the
+    /// folder is still there, and never the other way round (REQ-1127).
+    pub fn folders_after(&mut self, notes: &[NoteId]) {
+        let unsaved = notes.iter().map(|id| File::Note(*id));
+        let unsaved = unsaved.filter(|file| self.files.contains_key(file));
+        self.before_folders.extend(unsaved);
+    }
+
+    fn due(&self, file: File, state: &State) -> Option<u64> {
+        match file {
+            File::Folders if !self.before_folders.is_empty() => None,
+            _ => state.due(),
+        }
+    }
+
     pub fn hurry_all(&mut self) {
-        for change in self.0.values_mut().filter_map(|s| s.change.as_mut()) {
+        for change in self.files.values_mut().filter_map(|s| s.change.as_mut()) {
             change.at_once = true;
         }
     }
 
     /// The files to write now. Each stays out of here until [`Saves::done`].
     pub fn take(&mut self, now: u64) -> Vec<File> {
-        let due = self
-            .0
-            .iter_mut()
-            .filter(|(_, s)| s.due().is_some_and(|t| t <= now));
-        due.map(|(file, state)| {
-            state.change = None;
-            state.writing = true;
-            *file
-        })
-        .collect()
+        let is_due = |file, state| self.due(file, state).is_some_and(|t| t <= now);
+        let files = self.files.iter().filter(|(file, s)| is_due(**file, s));
+        let files: Vec<File> = files.map(|(file, _)| *file).collect();
+        for file in &files {
+            if let Some(state) = self.files.get_mut(file) {
+                state.change = None;
+                state.writing = true;
+            }
+        }
+        files
     }
 
     /// When [`Saves::take`] has something next.
     pub fn next(&self) -> Option<u64> {
-        self.0.values().filter_map(State::due).min()
+        self.files.iter().filter_map(|(f, s)| self.due(*f, s)).min()
     }
 
     /// The writing of a file ended. One that failed is tried again.
     pub fn done(&mut self, file: File, written: bool, now: u64) {
-        let Some(state) = self.0.get_mut(&file) else {
+        let Some(state) = self.files.get_mut(&file) else {
             return;
         };
         state.writing = false;
         if written {
             state.failed = None;
             if state.change.is_none() {
-                self.0.remove(&file);
+                self.forget(file);
             }
         } else {
             state.failed = Some(now);
@@ -121,23 +140,24 @@ impl Saves {
         }
     }
 
-    /// A file that is not to exist and never did.
+    /// Nothing is to be written of the file: it is right, or is not to exist and never did.
     pub fn forget(&mut self, file: File) {
-        self.0.remove(&file);
+        self.files.remove(&file);
+        self.before_folders.remove(&file);
     }
 
     /// The file is on the disk as it is in the program.
     pub fn saved(&self, file: File) -> bool {
-        !self.0.contains_key(&file)
+        !self.files.contains_key(&file)
     }
 
     /// Everything is on the disk.
     pub fn all_saved(&self) -> bool {
-        self.0.is_empty()
+        self.files.is_empty()
     }
 
     /// REQ-1136: something could not be written, and no try has succeeded since.
     pub fn failing(&self) -> bool {
-        self.0.values().any(|s| s.failed.is_some())
+        self.files.values().any(|s| s.failed.is_some())
     }
 }

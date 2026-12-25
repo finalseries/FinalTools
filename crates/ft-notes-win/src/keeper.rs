@@ -1,7 +1,7 @@
 //! The thread that reads and writes the notes' files, one thing after the other, in the order it was asked. The order is
 //! what keeps a picture: one that is added after an older sweep was asked for is written after that sweep.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -44,7 +44,7 @@ impl Keeper {
         let (ask, asked) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("notes".into())
-            .spawn(move || run(dir, &asked, tell))?;
+            .spawn(move || run(&dir, || Files::open(&dir), &asked, tell))?;
         Ok(Keeper {
             ask: Some(ask),
             thread: Some(thread),
@@ -90,9 +90,18 @@ impl Drop for Keeper {
     }
 }
 
-fn run(dir: PathBuf, asked: &Receiver<Ask>, tell: impl Fn(Told)) {
-    let Some((mut files, loaded)) = guarded("notes: reading", || Files::open(&dir)) else {
+fn run(
+    dir: &Path,
+    open: impl FnOnce() -> (Files, Loaded),
+    asked: &Receiver<Ask>,
+    tell: impl Fn(Told),
+) {
+    let Some((mut files, loaded)) = guarded("notes: reading", open) else {
         // Without knowing which files must stay, none may be written: every job fails, and the user is told.
+        tell(Told::Loaded(Loaded {
+            unusable: vec![(dir.to_path_buf(), Unusable::NoAccess)],
+            ..Loaded::default()
+        }));
         return refuse(asked, tell);
     };
     log(&loaded_line(&loaded));
@@ -147,4 +156,28 @@ fn loaded_line(loaded: &Loaded) -> String {
         count(Unusable::Newer),
         count(Unusable::NoAccess),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ft_notes_core::note::NoteId;
+
+    /// The window waits for the first report before it shows anything.
+    #[test]
+    fn a_failure_while_reading_is_told_and_nothing_is_written() {
+        let (ask, asked) = mpsc::channel();
+        let (tell, told) = mpsc::channel();
+        ask.send(Ask::Job(Job::DeleteNote(NoteId([1; 16]))))
+            .unwrap();
+        drop(ask);
+        let dir = Path::new("notes");
+        run(dir, || panic!("reading"), &asked, |t| tell.send(t).unwrap());
+        let Told::Loaded(loaded) = told.try_recv().unwrap() else {
+            panic!("the first report");
+        };
+        assert!(loaded.folders.is_none() && loaded.notes.is_empty());
+        assert_eq!(loaded.unusable, [(dir.to_path_buf(), Unusable::NoAccess)]);
+        assert!(matches!(told.try_recv(), Ok(Told::Done(_, false))));
+    }
 }

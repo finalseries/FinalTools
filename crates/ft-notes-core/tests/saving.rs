@@ -364,13 +364,21 @@ fn k_1107_a_deleted_folder_then_one_note_restored() {
     notes.delete_folder(folder, at(1)).unwrap();
     // The program ends between any two of the files: no note is outside 最近删除 without its folder.
     let mut partly = disk.clone();
-    for job in notes.jobs(at(1)) {
-        partly.run(&job);
-        let seen = partly.start(at(1));
-        let gone = partly.folders.is_some();
-        assert!(!gone || list(&seen, Place::All).is_empty());
-        notes.done(job.task(), disk.run(&job), at(1));
+    let mut folders_written = false;
+    loop {
+        let jobs = notes.jobs(at(1));
+        if jobs.is_empty() {
+            break;
+        }
+        for job in jobs {
+            partly.run(&job);
+            folders_written |= matches!(job, Job::WriteFolders { .. });
+            let seen = partly.start(at(1));
+            assert!(!folders_written || list(&seen, Place::All).is_empty());
+            notes.done(job.task(), disk.run(&job), at(1));
+        }
     }
+    assert!(folders_written);
     disk.settle(&mut notes, at(1));
     assert!(notes.lines(blank).is_none());
 
@@ -387,6 +395,37 @@ fn k_1107_a_deleted_folder_then_one_note_restored() {
         Some(&picture(1))
     );
     assert!(disk.pictures.contains(&[1; 32]));
+}
+
+/// The folders are written last, whatever happens to the notes: one is being written as the folder is deleted, and then
+/// fails.
+#[test]
+fn req_1127_a_folder_goes_only_after_its_notes() {
+    let (mut notes, mut disk) = started();
+    let folder = notes.create_folder("工作", at(0)).unwrap();
+    let id = notes.create(Some(folder), at(0));
+    type_text(&mut notes, id, "a", at(0));
+    disk.settle(&mut notes, at(PAUSE));
+    type_text(&mut notes, id, "b", at(PAUSE));
+    notes.leave(id);
+    let older = notes.jobs(at(PAUSE)).remove(0);
+    notes.delete_folder(folder, at(PAUSE)).unwrap();
+    assert!(
+        notes.jobs(at(PAUSE)).is_empty(),
+        "the note is being written"
+    );
+    assert_eq!(notes.next_job(), None);
+    answer(&mut notes, &mut disk, older, PAUSE);
+    let newer = notes.jobs(at(PAUSE));
+    assert!(matches!(newer[..], [Job::WriteNote { .. }]));
+    notes.done(newer[0].task(), false, at(PAUSE));
+    notes.save_all();
+    let again = notes.jobs(at(PAUSE)).remove(0);
+    assert!(matches!(again, Job::WriteNote { .. }));
+    assert!(notes.jobs(at(PAUSE)).is_empty());
+    answer(&mut notes, &mut disk, again, PAUSE);
+    let last = notes.jobs(at(PAUSE));
+    assert!(matches!(last[..], [Job::WriteFolders { .. }]));
 }
 
 #[test]

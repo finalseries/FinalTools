@@ -95,7 +95,7 @@ Notes can be made before the files are read. Folders cannot, because their file 
   leaves the old file or the new one. Half a `.tmp` is removed at the next start.
 - **Another program that reads the file** at that moment, such as a virus scanner, makes the usual rename fail. In a
   test with a reader that never stopped, half of them did. A second kind of rename and a few tries follow, and none did.
-- **Deleting a folder** writes its notes first and the folders last. Ended between the two, the program has the notes in
+- **Deleting a folder** writes its notes first, and the folders once all of them are on the disk. Ended between the two, the program has the notes in
   最近删除 and the folder still there.
 
 ### Files that cannot be read
@@ -114,7 +114,9 @@ was deleted for good, after the window closed and after a picture came in. It wa
 then a file on the disk may still name the picture. It also waits while a picture is on its way into a note.
 
 A note that cannot be read may use any picture. While there is one, only the pictures of notes that the user deleted for
-good go (REQ-1134), and not those whose SHA-256 stands in that note's file (SAFE-1102).
+good go (REQ-1134), and not those whose SHA-256 stands in that note's file (SAFE-1102). So **every later format has to
+write the SHA-256 of its pictures in full**, as 64 hexadecimal digits in a JSON string. When the file cannot be looked at
+for a moment, the deletion is tried again.
 
 ### What a picture must be
 

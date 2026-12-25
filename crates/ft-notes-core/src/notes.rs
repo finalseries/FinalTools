@@ -337,7 +337,8 @@ impl Notes {
     pub fn delete_folder(&mut self, id: FolderId, now: Now) -> Result<(), FolderError> {
         self.folders_writable()?;
         let changed = self.library.delete_folder(id, now.date);
-        self.save_trashed(changed, now);
+        let trashed = self.save_trashed(changed, now);
+        self.saves.folders_after(&trashed);
         self.save_folders(now);
         Ok(())
     }
@@ -481,8 +482,9 @@ impl Notes {
         }
     }
 
-    /// The program ends: everything is due at once (REQ-1135), also what failed before. When [`Notes::all_saved`] is
-    /// still false after the answers, the user is asked first (REQ-1136).
+    /// The program ends: everything is due at once (REQ-1135), also what failed before. [`Notes::jobs`] is to be called
+    /// again after the answers until it has none, since some work waits for other work. When [`Notes::all_saved`] is
+    /// still false then, the user is asked first (REQ-1136).
     pub fn save_all(&mut self) {
         self.saves.hurry_all();
     }
