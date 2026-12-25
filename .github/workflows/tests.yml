@@ -5,7 +5,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]              # also fills the build cache that pull requests read
+    branches: [main]              # also fills the build cache that pull requests read, and alone writes it
 permissions:
   contents: read
 concurrency:
@@ -37,6 +37,10 @@ jobs:
         with:
           key: ${{ matrix.group }}  # the groups build different crates
           cache-on-failure: true
+          # Only main writes the cache: a pull request reads main's and saves nothing, so it never uploads at the end
+          # of a job, its caches cannot push main's out of the 10 GB store, and nothing a pull request built is read
+          # by another run. A request that changes Cargo.lock rebuilds the changed dependencies on each push.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Skipped by name: it reads the Calculator app of the machine, and the runner's Windows Server has none.
       # Not in bash: Git Bash turns on the administrator's backup privilege, the tests inherit it, and a folder that a
       # test makes unreadable can then still be read.
