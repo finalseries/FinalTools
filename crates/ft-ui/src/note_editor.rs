@@ -168,11 +168,14 @@ impl NoteEditor {
     }
 
     /// The host shows another note now, or the same one as it was read again. It is seen where its caret is. What an input
-    /// method is composing goes on in it, if it can be edited.
+    /// method is composing goes on at that caret, if the note can be edited. What is selected there was not to be replaced.
     pub fn show_another(&mut self, cx: &mut Context<Self>) {
         self.end_composition();
         if let Some(composition) = &mut self.composition {
             composition.before = None;
+            edit(&*self.host, |editor| {
+                editor.select(Selection::at(editor.selection().caret))
+            });
         }
         self.layout.clear();
         self.down = 0.0;
@@ -850,9 +853,12 @@ impl NoteEditor {
         let (from, to) = self.selection().ends();
         let from = Pos::new(from.line, from.at - (marked.start - all.start));
         let to = Pos::new(to.line, to.at + (all.end - marked.end));
+        // As it is to be in the note: where a line of the composition ends, only a blank is drawn.
+        let text = self.composed_with(&(0..0), "");
+        let text = [&drawn[..marked.start], &text, &drawn[marked.end..]].concat();
         Named::Beside {
             all: Selection::new(from, to),
-            around: [&drawn[all.start..part.start], &drawn[part.end..all.end]].map(str::to_owned),
+            around: [&text[all.start..part.start], &text[part.end..all.end]].map(str::to_owned),
             part,
         }
     }
@@ -863,10 +869,9 @@ impl NoteEditor {
         [&own[..part.start], text, &own[part.end..]].concat()
     }
 
-    /// Puts in what was typed or committed. A composition is an undo step of its own.
+    /// Puts in what was typed or committed, as [`words::clean`] gives it. A composition is an undo step of its own.
     fn type_in(&mut self, text: &str, cx: &mut Context<Self>) {
         let composition = self.composition.take();
-        let text = words::clean(text);
         let before = composition.as_ref().and_then(|c| c.before);
         if text.is_empty() {
             // The input method gave its text up. The note never had it.
@@ -883,7 +888,7 @@ impl NoteEditor {
                 if composed {
                     editor.select(editor.selection());
                 }
-                let done = editor.type_text(&text);
+                let done = editor.type_text(text);
                 if done.is_err() {
                     editor.select(before.unwrap_or(editor.selection()));
                 } else if composed {
@@ -927,7 +932,7 @@ enum Named {
     Beside {
         /// What of the note the part and the composition take together,
         all: Selection,
-        /// what is drawn there before and after the part,
+        /// the text there before and after the part,
         around: [String; 2],
         /// and where the part is in the line.
         part: Range<usize>,
@@ -1047,11 +1052,9 @@ impl EntityInputHandler for NoteEditor {
             let end = words::from_utf16(text, s.end);
             words::from_utf16(text, s.start).min(end)..end
         });
-        // As it will be in the note, but it is all in one line until then.
-        let one_line = |text: &str| words::clean(text).replace('\n', " ");
         let selected =
-            one_line(&text[..selected.start]).len()..one_line(&text[..selected.end]).len();
-        let text = &one_line(text);
+            words::clean(&text[..selected.start]).len()..words::clean(&text[..selected.end]).len();
+        let text = &words::clean(text);
         let mut before = self.composition.as_ref().and_then(|c| c.before);
         let (text, at) = match range.map(|range| self.named(&range)) {
             None => (text.to_owned(), 0),
@@ -1068,16 +1071,35 @@ impl EntityInputHandler for NoteEditor {
             Some(Named::Beside { part, .. }) => {
                 // What was composed is one of the note then, as it stands.
                 let (_, drawn, ..) = self.document();
+                let own = self.composition.as_ref().map_or("", |c| &c.text);
+                let ends = own.matches('\n').count();
                 self.unmark_text(window, cx);
-                // The line may have moved up, if others were selected with it.
-                let (line, now, ..) = self.document();
-                if now != drawn {
+                // It ends at the caret, and may be several lines now. Together they are the line that was drawn.
+                let last = self.selection().caret.line;
+                let place = |at: usize| {
+                    read(&*self.host, |editor| {
+                        let lines = editor.lines().get(last.checked_sub(ends)?..=last)?;
+                        let words: Vec<&str> = lines
+                            .iter()
+                            .map(|line| line.words().map_or("", |w| &w.text))
+                            .collect();
+                        let above = drawn.get(..at).filter(|_| words.join(" ") == drawn)?;
+                        let mut left = above.len();
+                        for (i, words) in words.iter().enumerate() {
+                            if left <= words.len() {
+                                return Some(Pos::new(last - ends + i, left));
+                            }
+                            left -= words.len() + 1;
+                        }
+                        None
+                    })?
+                };
+                let (Some(start), Some(end)) = (place(part.start), place(part.end)) else {
                     // It may have been refused, or have become a list: nobody knows what the part is now.
                     return;
-                }
+                };
                 before = Some(self.selection());
-                let place = |at| Pos::new(line, at);
-                self.select(Selection::new(place(part.start), place(part.end)), cx);
+                self.select(Selection::new(start, end), cx);
                 (text.to_owned(), 0)
             }
         };

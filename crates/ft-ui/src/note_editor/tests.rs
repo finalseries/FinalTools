@@ -609,18 +609,41 @@ fn a_part_named_while_composing(cx: &mut TestAppContext) {
     assert_eq!(t.rows(), ["Xzc", "def"]);
     t.commit("Z");
     assert_eq!(t.text(), "XZc\ndef");
-    // Line ends of an input method are blanks until it commits them, and the part after them is found.
-    let mut t = Test::new(cx, "AB", 40, 10.0);
-    t.put((0, 1));
-    t.input(|e, window, cx| {
-        e.replace_and_mark_text_in_range(None, "x\r\ny", Some(4..4), window, cx);
-        assert_eq!(
-            e.selected_text_range(false, window, cx).unwrap().range,
-            4..4
-        );
-        e.replace_and_mark_text_in_range(Some(4..5), "Z", None, window, cx);
-    });
-    assert_eq!((t.text(), t.rows()), ("Ax yB".into(), vec!["Ax yZ".into()]));
+    // Line ends of an input method are blanks until it commits them, and the part beside them is found.
+    for (part, text) in [
+        (4..5, "Ax\nyZ"),
+        (0..1, "Zx\nyB"),
+        (0..3, "ZyB"),
+        (2..5, "AxZ"),
+    ] {
+        let mut t = Test::new(cx, "AB", 40, 10.0);
+        t.put((0, 1));
+        t.input(|e, window, cx| {
+            e.replace_and_mark_text_in_range(None, "x\r\ny", Some(4..4), window, cx);
+            assert_eq!(
+                e.selected_text_range(false, window, cx).unwrap().range,
+                4..4
+            );
+        });
+        assert_eq!((t.text(), t.rows()), ("AB".into(), vec!["Ax yB".into()]));
+        t.input(|e, window, cx| {
+            e.replace_and_mark_text_in_range(Some(part.clone()), "Z", None, window, cx);
+        });
+        assert_eq!(t.text(), "Ax\nyB");
+        t.input(|e, window, cx| e.unmark_text(window, cx));
+        assert_eq!(t.text(), text, "{part:?}");
+        // The same when it is put in at once.
+        let mut t = Test::new(cx, "AB", 40, 10.0);
+        t.put((0, 1));
+        t.compose("x\r\ny");
+        t.input(|e, window, cx| e.replace_text_in_range(Some(part.clone()), "Z", window, cx));
+        assert_eq!(t.text(), text, "{part:?}");
+    }
+    // It ends the same way whoever commits it.
+    let mut t = Test::new(cx, "", 40, 10.0);
+    t.compose("x\r\ny");
+    t.input(|e, window, cx| e.unmark_text(window, cx));
+    assert_eq!(t.text(), "x\ny");
     // What is not named is kept as it is, also what could not be typed.
     let mut t = Test::new(cx, "a\u{1}bc", 40, 10.0);
     t.put((0, 3));
@@ -783,6 +806,16 @@ fn a_composition_ends_where_nothing_can_be_typed(cx: &mut TestAppContext) {
         ["niother"],
         "it goes on in a note that can be edited"
     );
+    // What is selected there is not what it was to replace.
+    let mut selected = note("one two");
+    selected.select(Selection::new(Pos::new(0, 0), Pos::new(0, 3)));
+    t.host.editor.replace(Some(selected));
+    t.input(|e, _, cx| e.show_another(cx));
+    assert_eq!(t.rows(), ["oneni two"]);
+    t.input(|e, window, cx| e.unmark_text(window, cx));
+    assert_eq!(t.text(), "oneni two");
+    t.host.editor.replace(Some(note("other")));
+    t.compose("ni");
     t.host.editable.set(false);
     t.input(|e, _, cx| e.show_another(cx));
     assert!(!t.input(|e, _, _| e.composing()));

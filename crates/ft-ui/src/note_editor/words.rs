@@ -57,7 +57,7 @@ fn kind(character: &str) -> Kind {
         }
         Some('\u{20000}'..='\u{3FFFF}') => Kind::Han,
         Some('\u{3100}'..='\u{312F}' | '\u{31A0}'..='\u{31BF}') => Kind::Han,
-        Some('\u{2C7}' | '\u{2CA}' | '\u{2CB}' | '\u{2D9}') => Kind::Han,
+        Some('\u{2C7}' | '\u{2C9}'..='\u{2CB}' | '\u{2D9}' | '\u{2EA}' | '\u{2EB}') => Kind::Han,
         Some(c) if c.is_alphanumeric() || c == '_' => Kind::Letters,
         Some(_) => Kind::Marks,
     }
@@ -86,9 +86,6 @@ pub(super) fn word_after(text: &str, at: usize) -> usize {
         return text.len();
     };
     let end = at + run(text[at..].graphemes(true), kind(first));
-    if kind(first) == Kind::Blank {
-        return end;
-    }
     end + run(text[end..].graphemes(true), Kind::Blank)
 }
 
@@ -201,7 +198,8 @@ mod tests {
         for (own, text) in [
             ("カㇰ", "カㇰabc"),
             ("ㄅㄆ", "ㄅㄆabc"),
-            ("ㄋㄧˇ", "ㄋㄧˇabc"),
+            ("ㄅㄚˉ", "ㄅㄚˉabc"),
+            ("ㄇㄚˊㄋㄧˇㄕˋㄇㄚ˙", "ㄇㄚˊㄋㄧˇㄕˋㄇㄚ˙abc"),
         ] {
             let end = own.len();
             assert_eq!(

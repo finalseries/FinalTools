@@ -95,7 +95,9 @@ pub(super) struct Composed {
 }
 
 impl Composed {
+    /// A line end in `typed` ends no line before it is committed. A blank stands for it, which is as long.
     pub fn new(lines: &[Line], selection: Selection, typed: &str) -> Composed {
+        let typed = &*typed.replace('\n', " ");
         let (from, to) = selection.ends();
         let (first, last) = (&lines[from.line], &lines[to.line]);
         let head = first.words().map_or("", |w| &w.text[..from.at]);
