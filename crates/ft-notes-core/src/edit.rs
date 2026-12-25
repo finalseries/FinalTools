@@ -66,17 +66,27 @@ impl Selection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spot {
     line: LineId,
-    place: Place,
+    /// The line is the last of a row of pictures: this goes on with the row.
+    row: Option<u64>,
     /// [`Editor::revision`] then.
     revision: u64,
     /// `Editor::acts` then. The caret goes to after the pictures if the user has done nothing since.
     acts: Option<u64>,
 }
 
-/// Pictures that were asked for at one place stay together, in the order they were asked for. It is a line, and the
-/// revision that pictures last came to it with: a spot after the same line is another place once the user has seen them
-/// below it.
-type Place = (LineId, u64);
+/// What is known of a line that [`Editor::insert_pictures`] made. Pictures that go behind one another are a row, and
+/// they stay together in the order they were asked for.
+#[derive(Clone, Copy)]
+struct Arrived {
+    /// The line of their spot.
+    line: LineId,
+    /// The revision they came with.
+    with: u64,
+    /// The revision that the first came with of those they were put behind, or their own.
+    first: u64,
+    /// The revision that began their row.
+    row: u64,
+}
 
 impl Spot {
     /// The same line, and the caret stays where it is.
@@ -146,10 +156,7 @@ pub struct Editor {
     revision: u64,
     /// How often the user has changed the note or what is selected. Pictures that come in are not counted.
     acts: u64,
-    /// The lines that [`Editor::insert_pictures`] made: where they were asked for, and the revision they came with.
-    arrived: HashMap<LineId, (Place, u64)>,
-    /// Pictures last took the caret along: `acts` then, and the place. The next ones asked for there belong to it too.
-    led: Option<(u64, Place)>,
+    arrived: HashMap<LineId, Arrived>,
     new_id: NewId,
 }
 
@@ -179,7 +186,6 @@ impl Editor {
             revision: 0,
             acts: 0,
             arrived: HashMap::new(),
-            led: None,
             new_id,
         }
     }
@@ -462,43 +468,53 @@ impl Editor {
     pub fn spot_after(&self, line: usize) -> Spot {
         let line = line.min(self.lines.len() - 1);
         let id = self.lines[line].id;
-        let led = self.led.filter(|(acts, _)| *acts == self.acts);
-        let place = match led {
-            Some((_, place)) if line == self.selection.caret.line => place,
-            _ => {
-                let here = self.arrived.values().filter(|((at, _), _)| *at == id);
-                (id, here.map(|(_, with)| *with).max().unwrap_or(0))
-            }
-        };
+        let below = &self.lines[line + 1..];
+        let row = self.arrived.get(&id).map(|a| a.row);
+        let row = row.filter(|row| {
+            let arrived = |line: &Line| self.arrived.get(&line.id).map(|a| a.row);
+            !below.iter().any(|line| arrived(line) == Some(*row))
+        });
         Spot {
             line: id,
-            place,
+            row,
             revision: self.revision,
             acts: Some(self.acts),
         }
     }
 
     /// REQ-1116: each picture on a line of its own, together after the line of `spot`. When that line is gone, after
-    /// what is left of its place, or after the caret's line. What is selected stays. The answer is where the new lines are.
+    /// what is left of its row, the line that the row was put after, or the caret's. What is selected stays. The answer is
+    /// where the new lines are.
     ///
     /// When the user has done something since the spot was taken, the caret and what is selected stay with their
     /// lines, and the pictures do not get between the selected ones. Pictures that were asked for earlier come in earlier:
-    /// these go after the ones that have come for the same place since, wherever those are now.
+    /// these go behind the ones that have come to the same place since, wherever those are now.
     pub fn insert_pictures(
         &mut self,
         spot: Spot,
         pictures: Vec<Picture>,
     ) -> Result<Range<usize>, TooLong> {
-        let arrived = |line: &Line| self.arrived.get(&line.id);
-        let since = |line: &Line| arrived(line).is_some_and(|(_, with)| *with > spot.revision);
-        let same = |line: &Line| arrived(line).is_some_and(|(place, _)| *place == spot.place);
+        let since = |a: &Arrived| a.with > spot.revision;
+        // One that went behind something the user saw below the line is not at the line.
+        let same = |a: &Arrived| {
+            let at_line = a.line == spot.line && a.first > spot.revision;
+            since(a) && (at_line || Some(a.row) == spot.row)
+        };
+        // They may be gone, and are then still what the row began with.
+        let first = self.arrived.values().filter(|a| same(a));
+        let first = first.min_by_key(|a| a.with).copied();
+        let last = |which: &dyn Fn(&Arrived) -> bool| {
+            let arrived = |l: &Line| self.arrived.get(&l.id).is_some_and(which);
+            self.lines.iter().rposition(arrived)
+        };
         let line_of = |id| self.lines.iter().position(|l| l.id == id);
-        let mut lines = self.lines.iter();
-        let line = lines
-            .rposition(|l| same(l) && since(l))
+        let line = last(&same)
             .or_else(|| line_of(spot.line))
-            .or_else(|| self.lines.iter().rposition(same))
-            .or_else(|| line_of(spot.place.0));
+            .or_else(|| last(&|a| Some(a.row) == spot.row))
+            .or_else(|| {
+                let above = |id: &LineId| self.arrived.get(id).map(|a| a.line);
+                std::iter::successors(Some(spot.line), above).find_map(line_of)
+            });
         let mut at = line.unwrap_or(self.selection.caret.line) + 1;
         let count = pictures.len();
         if count == 0 {
@@ -508,7 +524,8 @@ impl Editor {
         let follows = spot.acts == Some(acts);
         let after_those = |at: usize| {
             let there = self.lines[at..].iter();
-            at + there.take_while(|l| since(l)).count()
+            let new = |l: &&Line| self.arrived.get(&l.id).is_some_and(since);
+            at + there.take_while(new).count()
         };
         at = after_those(at);
         let (from, to) = self.selection.ends();
@@ -525,13 +542,17 @@ impl Editor {
             };
         })?;
         self.written = true;
+        let with = self.revision;
+        let arrived = Arrived {
+            line: spot.line,
+            with,
+            first: first.map_or(with, |a| a.with),
+            row: spot.row.or(first.map(|a| a.row)).unwrap_or(with),
+        };
         for line in &self.lines[at..at + count] {
-            self.arrived.insert(line.id, (spot.place, self.revision));
+            self.arrived.insert(line.id, arrived);
         }
         self.acts = acts;
-        if follows {
-            self.led = Some((acts, spot.place));
-        }
         Ok(at..at + count)
     }
 

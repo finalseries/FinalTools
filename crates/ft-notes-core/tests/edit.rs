@@ -566,6 +566,29 @@ fn req_1116_pictures_for_one_place_keep_their_order() {
     e.insert_pictures(two[1], vec![picture(2)]).unwrap();
     e.insert_pictures(third, vec![picture(3)]).unwrap();
     assert_eq!(show(&e), ["a", "<3>|", "<1>", "<2>", "b"]);
+    // The caret goes away from a picture and back between the two, and the first had to go below what was selected.
+    let mut e = editor(&["a|", "b"]);
+    e.insert_pictures(e.spot(), vec![picture(1)]).unwrap();
+    let second = e.spot();
+    e.select(Selection::at(Pos::new(0, 0)));
+    e.select(Selection::at(Pos::new(1, 1)));
+    let third = e.spot();
+    e.select(Selection::new(Pos::new(1, 0), Pos::new(2, 1)));
+    e.insert_pictures(second, vec![picture(2)]).unwrap();
+    e.select(Selection::at(Pos::new(0, 0)));
+    e.insert_pictures(third, vec![picture(3)]).unwrap();
+    assert_eq!(show(&e), ["|a", "<1>", "b", "<2>", "<3>"]);
+    // Two after a picture that has another one below it.
+    let mut e = editor(&["a|", "b"]);
+    e.insert_pictures(e.spot(), vec![picture(1), picture(2)])
+        .unwrap();
+    e.select(Selection::at(Pos::new(1, 1)));
+    let two = [e.spot(), e.spot()];
+    e.insert_pictures(two[0], vec![picture(3)]).unwrap();
+    e.select(Selection::at(Pos::new(1, 1)));
+    enter(&mut e);
+    e.insert_pictures(two[1], vec![picture(4)]).unwrap();
+    assert_eq!(show(&e), ["a", "<1>", "|", "<3>", "<4>", "<2>", "b"]);
     // The third is asked for when only the first has come, and the caret is beside that.
     let mut e = editor(&["a|", "b"]);
     let two = [e.spot(), e.spot()];
@@ -603,9 +626,9 @@ fn req_1116_waiting_pictures_keep_their_order_and_leave_the_selection_whole() {
             (state >> 33) as usize % n
         };
         let mut e = editor(&["a|", "b", "c"]);
-        let mut asked: std::collections::VecDeque<_> = [e.spot(), e.spot()].into();
+        let mut asked: std::collections::VecDeque<_> = [e.spot(), e.spot(), e.spot()].into();
         let mut done = vec![];
-        for number in 1..=5 {
+        for number in 1..=7 {
             for _ in 0..roll(4) {
                 let mut place = || Pos::new(roll(e.lines().len()), roll(2));
                 let (one, other) = (place(), place());
@@ -626,17 +649,11 @@ fn req_1116_waiting_pictures_keep_their_order_and_leave_the_selection_whole() {
                 to.line - from.line
             };
             let selected = lines(&e);
-            let before = asked.pop_front().unwrap();
-            e.insert_pictures(before, vec![picture(number)]).unwrap();
+            let spot = asked.pop_front().unwrap();
+            let new = e.insert_pictures(spot, vec![picture(number)]).unwrap();
             assert!([0, selected].contains(&lines(&e)), "{seed} {done:?}");
-            // Nothing done since the last one came, so the next one is meant to go after it.
-            if e.selection().caret == Pos::new(e.selection().caret.line, 1)
-                && show(&e).contains(&format!("<{number}>|"))
-            {
-                asked.push_back(e.spot());
-            } else {
-                asked.push_back(before);
-            }
+            // The next one is asked for with the caret after this one, while others are on their way.
+            asked.push_back(e.spot_after(new.start));
             let shown = show(&e);
             let numbers = shown.iter().filter_map(|l| {
                 let inner = l.split_once('<')?.1.split_once('>')?.0;
