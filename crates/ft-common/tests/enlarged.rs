@@ -14,7 +14,7 @@ fn it_grows_around_the_launcher_and_down() {
         let m = [monitor(0, width, height, dpi)];
         let p = place(LAUNCHER_SURFACE, SummonPosition::PrimaryMonitor, PlaceInput { pointer_monitor: 0, foreground_monitor: 0 }, None, &m);
         let large = enlarged(&p, LARGE_PANEL_SURFACE, &m[0]);
-        assert_eq!((large.width, large.max_height), (Dpi(dpi).px(800), Dpi(dpi).px(576)), "{width}");
+        assert_eq!((large.width, large.max_height), (Dpi(dpi).px(980), Dpi(dpi).px(640)), "{width}");
         assert_eq!(large.y, p.y, "the input row stays where the person types");
         assert_eq!(large.x + large.width / 2, p.x + p.width / 2);
     }

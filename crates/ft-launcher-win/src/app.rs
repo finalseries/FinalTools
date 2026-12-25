@@ -5385,9 +5385,12 @@ fn session_lines_shown(a: &App) -> usize {
 }
 
 /// The window's height for this placement: the lines', or the open panel's wanted height under the input row,
-/// within the placement's limit and never under one line.
+/// within the placement's limit and never under one line. A large panel has all of its placement's height whatever is on it.
 fn height_for(a: &App, p: &ft_launcher_core::placement::Placement) -> i32 {
     let least = window_height(p, 1);
+    if panel_shows(a) && a.plugins.is_large() {
+        return p.max_height.max(least);
+    }
     match a.plugins.panel_height(large_room(a, p)).filter(|_| panel_shows(a)) {
         Some(h) => {
             let dip = INPUT_HEIGHT_DIP + h.ceil().max(0.0) as u32;

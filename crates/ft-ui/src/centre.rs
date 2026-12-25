@@ -2266,6 +2266,13 @@ mod tests {
         Item::List { id, rows: Vec::new(), selected: None, visible: 1, two_lines: false, empty: String::new(), sortable: false }
     }
 
+    /// The two windows a person goes between do not jump in size.
+    #[test]
+    fn a_large_plugin_panel_is_as_large() {
+        let s = ft_common::placement::LARGE_PANEL_SURFACE;
+        assert_eq!((s.width_dip as f32, (s.input_height_dip + s.max_lines * s.line_height_dip) as f32), DEFAULT_SIZE);
+    }
+
     /// How items come to lie on cards: a title and a gap begin a block, a setting takes the buttons right after it on
     /// its line and the texts after those as its notes, a text before buttons is what they act on, a list is a card of
     /// its own, and texts or buttons with no setting among them lie on the ground.
