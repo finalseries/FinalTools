@@ -847,10 +847,12 @@ fn req_1116_a_picture_asked_for_above_another_goes_there() {
         let done: Vec<_> = (0..roll(7))
             .map(|_| any_act(&mut e, of, &mut roll))
             .collect();
-        if roll(2) == 0 {
-            e.insert_pictures(behind, vec![picture(2), picture(4)])
-                .unwrap();
-        }
+        let others = match roll(2) {
+            0 => vec![picture(2), picture(4)],
+            // None of them was good.
+            _ => vec![],
+        };
+        e.insert_pictures(behind, others).unwrap();
         let more: Vec<_> = (0..roll(3))
             .map(|_| any_act(&mut e, of, &mut roll))
             .collect();

@@ -52,7 +52,8 @@ pub trait NoteHost {
 
     /// REQ-1116: these are to go into the note at `place`. The copies are made first, elsewhere, and
     /// [`NoteEditor::insert_pictures`] puts in the good ones. When another note is shown by then, it is the host that puts them
-    /// into this one, at [`PicturePlace::spot`]. It tells the person which were refused, and why.
+    /// into this one, at [`PicturePlace::spot`]. Every request is answered, also when none was good, and those of one note in
+    /// the order they were made. It tells the person which were refused, and why.
     fn take_in(&self, place: PicturePlace, sources: Vec<Source>);
 
     /// These pictures, or none, are in what was copied last, and their copies are to stay for it.

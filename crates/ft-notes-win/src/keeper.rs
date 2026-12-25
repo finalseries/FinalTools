@@ -75,7 +75,8 @@ impl Keeper {
     }
 
     /// Reads pictures, checks them and keeps a copy of each good one (REQ-1116). [`Told::Taken`] answers all of them at
-    /// once. The notes are to be told before and after: `Notes::picture_arriving` and `Notes::picture_arrived`.
+    /// once, and the requests are answered in the order they were made. The notes are to be told before and
+    /// after: `Notes::picture_arriving` and `Notes::picture_arrived`.
     pub fn take_in(&self, number: u64, sources: Vec<Source>) {
         if self.take_in.send((number, sources)).is_err() {
             log("notes: the thread for pictures has ended");

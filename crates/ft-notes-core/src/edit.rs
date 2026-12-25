@@ -538,7 +538,8 @@ impl Editor {
     /// lines, and the pictures do not get between the selected ones. Pictures that were asked for earlier come in earlier:
     /// these go behind the ones that were asked for at the same place, wherever those are now.
     ///
-    /// It is also to be called when there are none after all: nothing waits for them then.
+    /// Requests are to be answered in the order they were made, each once: only then is it known what is to go before these.
+    /// So it is also to be called when there are none after all.
     pub fn insert_pictures(
         &mut self,
         spot: Spot,
@@ -557,6 +558,10 @@ impl Editor {
         let known = self.requests.iter().position(|r| r.id == spot.id);
         let follows = known.is_some() && spot.acts == Some(self.acts);
         let request = known.unwrap_or(self.requests.len());
+        debug_assert!(
+            known.is_none() || self.requests[..request].iter().all(|r| r.made.is_some()),
+            "requests are answered in the order they were made"
+        );
         if known.is_none() {
             // It is of another `Editor`.
             self.requests.push(Request {
