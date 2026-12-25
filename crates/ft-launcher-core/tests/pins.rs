@@ -402,7 +402,14 @@ fn pins_of_one_name_are_told_apart() {
     let wide = told(&[&wide[0], &wide[1]]);
     assert!(wide[0].is_some() && wide[0] != wide[1], "{wide:?}");
 
-    // Beside what tells them apart less of a name shows, so names that differ only further on are told apart too.
+    // What tells them apart is of its own for each: in a narrow window nothing of the name may show beside it.
+    let files = ["甲", "乙"]
+        .map(|f| ["報告一", "報告二"].map(|n| format!(r"D:\資料資料資料資料{f}\{n}.txt")));
+    let files: Vec<&str> = files.iter().flatten().map(String::as_str).collect();
+    let four: HashSet<String> = told(&files).into_iter().flatten().collect();
+    assert_eq!(four.len(), 4, "{four:?}");
+
+    // So are names that differ only further on than shows.
     let files = ["甲", "乙"]
         .map(|f| ["甲", "乙"].map(|n| format!(r"D:\{}\一二三四五六七八九十{n}.txt", f.repeat(12))));
     let files: Vec<&str> = files.iter().flatten().map(String::as_str).collect();

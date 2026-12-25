@@ -260,6 +260,10 @@ enum Phase {
     GivenUp,
 }
 
+/// The room for a pinned icon's name and what tells it apart, and what it leaves of a narrow row.
+const HINT_ROOM: f32 = 304.0;
+const HINT_LEAVES: f32 = 84.0;
+
 /// Where the lines of pinned icons were drawn in a frame.
 struct PinRows {
     width: f32,
@@ -966,10 +970,13 @@ impl Render for InputWindow {
         self.shared.over.set(over);
         let named = drag.map(|d| d.to).or(over).and_then(|o| drawn.icon(o)).or_else(|| pins_of(lines).find(|p| p.selected));
         let pin_named = named.map(|p| (if p.selected { "Enter" } else { "" }, p.name.clone(), p.detail.clone()));
-        // The icons have no other name on the screen, so theirs shows in a narrow window too, cut to half the row at most.
+        // The icons have no other name on the screen, so theirs shows in a narrow window too: in half the row, and in more of
+        // a narrower one than the launcher's, so that what tells two apart is whole.
+        let row = width - 2.0 * MARGIN;
+        let widest = (row / 2.0).max((row - HINT_LEAVES).min(HINT_ROOM));
         let hint = match (&scene.hint, pin_named) {
             (Some((key, does)), _) => with_logo.then(|| bar::hint(&t, key, does, None, bar::HINT_MAX)),
-            (None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref(), (width - 2.0 * MARGIN) / 2.0)),
+            (None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref(), widest)),
         };
         let mouse = canvas(
             |_, _, _| (),
@@ -988,13 +995,18 @@ impl Render for InputWindow {
                 });
                 let host = mouse_host.clone();
                 window.on_mouse_event(move |e: &ScrollEvent, phase, window, _| {
-                    if phase == DispatchPhase::Capture && extent.scrolls() {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    // Where nothing scrolls too. A press that has not moved is a click still.
+                    if for_wheel.drag.get().is_some_and(|d| d.phase == Phase::Moving) && for_wheel.give_up_drag() {
+                        window.refresh();
+                    }
+                    if extent.scrolls() {
                         let lines = for_wheel.wheel.rows(e.delta, LINE_HEIGHT, extent.shown);
                         if lines != 0 {
                             // Other icons come under the pointer.
-                            if for_wheel.give_up_drag() {
-                                window.refresh();
-                            }
+                            for_wheel.give_up_drag();
                             host.event(InputEvent::Scrolled(lines));
                         }
                     }
@@ -1636,6 +1648,15 @@ mod tests {
         cx.run_until_parked();
         let narrow = cx.debug_bounds("ft-hint").expect("the selected icon is named in a narrow window");
         assert!(narrow.size.width > px(0.0) && narrow.right() <= px(200.0 - MARGIN) && narrow.left() >= px(100.0), "{narrow:?}");
+
+        // Narrower than it ever opens but on the smallest screens: what tells two apart, 18 characters of 12 units at the
+        // most, still has room.
+        let (_, _, window) = pinned_paths(cx, &[&format!(r"D:\{long}.txt")]);
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        cx.simulate_resize(size(px(400.0), px(400.0)));
+        cx.run_until_parked();
+        let room = cx.debug_bounds("ft-hint").expect("the selected icon is named").size.width;
+        assert!(bar::HINT_DETAIL * f32::from(room) >= 18.0 * 12.0, "{room:?}");
     }
 
     /// The empty box says what it searches while it is the launcher's own, and nothing while it is a plug-in's.
@@ -1674,14 +1695,15 @@ mod tests {
     }
 
     /// A host that draws a confirm step's three lines, or the lines it is given, and keeps what the window tells it.
-    struct StepHost(RefCell<Vec<InputEvent>>, RefCell<Vec<Line>>);
+    /// With the last one set, all its lines show.
+    struct StepHost(RefCell<Vec<InputEvent>>, RefCell<Vec<Line>>, Cell<bool>);
 
     impl InputHost for StepHost {
         fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
             let choice = |text: &str, selected: bool| Line::Action { selected, name: Marked::plain(text), second: None, glyph: '\u{E711}', pinned: false };
             let step = vec![Line::Status("确定要关机吗？".into()), choice("取消", true), choice("关机", false)];
             let lines = self.1.borrow().clone();
-            let extent = Extent { top: 0, shown: 3, total: if lines.is_empty() { 3 } else { 9 } };
+            let extent = Extent { top: 0, shown: 3, total: if lines.is_empty() || self.2.get() { 3 } else { 9 } };
             Scene { lines: if lines.is_empty() { step } else { lines }, extent, ..Scene::default() }
         }
 
@@ -1703,7 +1725,7 @@ mod tests {
     /// the room below the last line are no line.
     #[gpui::test]
     fn a_press_is_on_the_line_drawn_under_it(cx: &mut TestAppContext) {
-        let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::default()));
+        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default()));
         let (_shared, _view, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         let mut line_at = |y: f32| {
@@ -1733,7 +1755,7 @@ mod tests {
     fn a_press_beside_the_pinned_icons_is_on_no_line(cx: &mut TestAppContext) {
         let pin = |key: &str| Pin { key: key.into(), selected: false, name: key.into(), detail: None, face: Face::Icon(None), gone: false };
         let pins = Line::Pins { from: 0, across: 2, icons: vec![pin("a"), pin("b")], first: true, last: true };
-        let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![pins])));
+        let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![pins]), Cell::default()));
         let (_shared, _view, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         let first = icon(cx, 0, 0, 2);
@@ -1751,8 +1773,9 @@ mod tests {
         let pin = |key: &str| Pin { key: key.into(), selected: false, name: key.into(), detail: None, face: Face::Icon(None), gone: false };
         let row = |from: usize, keys: [&str; 2]| Line::Pins { from, across: 2, icons: keys.map(pin).to_vec(), first: from == 0, last: from == 2 };
         let none = Modifiers::none();
-        for (moved, wheel, redrawn) in [(true, true, true), (true, true, false), (true, false, true), (false, true, true), (false, false, true)] {
-            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row(0, ["a", "b"]), row(2, ["c", "d"])])));
+        for (moved, wheel, redrawn, scrolls) in [(true, true, true, true), (true, true, false, true), (true, false, true, true), (false, true, true, true), (false, false, true, true), (true, true, false, false)] {
+            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row(0, ["a", "b"]), row(2, ["c", "d"])]), Cell::default()));
+            host.2.set(!scrolls);
             let (shared, _view, window) = window(cx, host.clone());
             let cx = &mut gpui::VisualTestContext::from_window(window, cx);
             let (first, second) = (icon(cx, 0, 0, 2), icon(cx, 0, 1, 2));
@@ -1762,7 +1785,7 @@ mod tests {
             }
             if wheel {
                 cx.simulate_event(ScrollEvent { position: second, delta: gpui::ScrollDelta::Lines(point(0.0, -1.0)), ..Default::default() });
-                assert!(host.0.borrow().iter().any(|e| matches!(e, InputEvent::Scrolled(_))));
+                assert_eq!(host.0.borrow().iter().any(|e| matches!(e, InputEvent::Scrolled(_))), scrolls);
             }
             if redrawn {
                 host.1.borrow_mut().remove(0);
@@ -1780,7 +1803,7 @@ mod tests {
     /// host opens nothing for it.
     #[gpui::test]
     fn a_drag_from_the_box_onto_a_line_is_told_as_it_went(cx: &mut TestAppContext) {
-        let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::default()));
+        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default()));
         let (_shared, _view, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         cx.simulate_mouse_down(point(px(300.0), px(INPUT_HEIGHT / 2.0)), MouseButton::Left, gpui::Modifiers::none());

@@ -210,16 +210,14 @@ pub struct View {
     pub first_is_settled: bool,
 }
 
-/// How much of a pinned icon's name surely shows, a wide letter or a character of an East Asian script counted as two: alone, and beside
-/// what tells it from others. The window gives the name, the key and that 304 DIP of 12 DIP text, of which these take 132
-/// and 36.
+/// How much of a pinned icon's name surely shows, a wide letter or a character of an East Asian script counted as two:
+/// 132 DIP of the 12 DIP text.
 const NAME_SHOWS: usize = 22;
-const NAME_SHOWS_BESIDE: usize = 6;
 
-/// Whether two names look the same where only the first `room` of a long one shows.
-fn alike(a: &str, b: &str, room: usize) -> bool {
+/// Whether two names look the same where only the start of a long one shows.
+fn alike(a: &str, b: &str) -> bool {
     let cut = |name: &str| {
-        let mut room = room;
+        let mut room = NAME_SHOWS;
         name.char_indices().find_map(|(at, c)| {
             let wide = if c < '\u{1100}' && !c.is_uppercase() && !matches!(c, 'm' | 'w' | '@' | '%') { 1 } else { 2 };
             let over = wide > room;
@@ -400,12 +398,13 @@ impl View {
             Line::Header(_) | Line::Status(_) | Line::Pins { .. } => Default::default(),
         };
         let all: &[(String, String)] = &self.pins.iter().map(whole).collect::<Vec<_>>();
+        let clash: Vec<bool> = (0..all.len()).map(|k| (0..all.len()).any(|o| o != k && alike(&all[o].0, &all[k].0))).collect();
         let detail = |(k, l): (usize, &Line)| {
-            let same = |room: usize| all.iter().enumerate().filter(move |(o, _)| *o != k).map(|(_, o)| o).filter(move |o| alike(&o.0, &all[k].0, room));
-            if !matches!(l, Line::Row(_)) || same(NAME_SHOWS).next().is_none() {
+            if !matches!(l, Line::Row(_)) || !clash[k] {
                 return None;
             }
-            let others: Vec<String> = same(NAME_SHOWS_BESIDE).map(|o| o.1.clone()).collect();
+            // From all that have a detail, whatever they are called: beside it, nothing of the name need show.
+            let others: Vec<String> = (0..all.len()).filter(|&o| o != k && clash[o]).map(|o| all[o].1.clone()).collect();
             Some(telling_part(&all[k].1, &others))
         };
         self.details = self.pins.iter().enumerate().map(detail).collect();
