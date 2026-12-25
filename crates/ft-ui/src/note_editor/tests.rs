@@ -544,18 +544,17 @@ fn an_input_method_is_told_of_its_own_text(cx: &mut TestAppContext) {
 /// A part that is named while something is composed is one of the line as it is drawn. The rest of it stays.
 #[gpui::test]
 fn a_part_named_while_composing(cx: &mut TestAppContext) {
-    // Drawn as "axyb", or over a selection of the two lines in the same way.
-    for (text, from, to) in [("ab", (0, 1), (0, 1)), ("a12\n34b", (0, 1), (1, 2))] {
-        for (range, new, after) in [
-            (2..3, "z", "axzb"),
-            (1..3, "z", "azb"),
-            (1..1, "z", "azxyb"),
-            (0..2, "z", "zyb"),
-            (2..4, "z", "axz"),
-            (0..4, "", ""),
-            (2..3, "", "axb"),
-            (0..1, "", "xyb"),
-            (0..4, "好", "好"),
+    // Drawn as "axybc", also over a selection in two lines. What is still composed after a part got a composition is last.
+    for (text, from, to) in [("abc", (0, 1), (0, 1)), ("a12\n34bc", (0, 1), (1, 2))] {
+        for (range, new, after, composed) in [
+            (2..3, "z", "axzbc", "xz"),
+            (1..3, "z", "azbc", "z"),
+            (1..1, "z", "azxybc", "zxy"),
+            (3..3, "z", "axyzbc", "xyz"),
+            (2..3, "", "axbc", "x"),
+            (0..2, "z", "zybc", "z"),
+            (4..5, "z", "axybz", "z"),
+            (0..5, "好", "好", "好"),
         ] {
             let mut t = Test::new(cx, text, 40, 10.0);
             let name = format!("{range:?} of {text} to {new}");
@@ -567,18 +566,21 @@ fn a_part_named_while_composing(cx: &mut TestAppContext) {
                 (after.into(), false),
                 "{name}"
             );
-            t.keys("ctrl-z");
-            assert_eq!(t.text(), text, "{name}: one step");
+            t.keys("ctrl-z ctrl-z");
+            assert_eq!(t.text(), text, "{name}: at most two steps");
 
             t.select(from, to);
             t.compose("xy");
             t.input(|e, window, cx| {
                 e.replace_and_mark_text_in_range(Some(range), new, None, window, cx);
             });
-            assert_eq!(t.text(), text, "{name}: not in the note yet");
-            if !after.is_empty() {
-                assert_eq!(t.rows(), [after], "{name}");
-            }
+            assert_eq!(t.rows(), [after], "{name}");
+            t.commit(&composed.to_uppercase());
+            assert_eq!(
+                t.text(),
+                after.replace(composed, &composed.to_uppercase()),
+                "{name}"
+            );
         }
     }
     // All that is composed becomes nothing: it was given up, and what is selected stays.
@@ -587,6 +589,50 @@ fn a_part_named_while_composing(cx: &mut TestAppContext) {
     t.compose("xy");
     t.input(|e, window, cx| e.replace_text_in_range(Some(1..3), "", window, cx));
     assert_eq!((t.text(), t.selected()), ("abc".into(), [(0, 1), (0, 2)]));
+    // A part of the note that was named is not selected any more when no text comes.
+    t.put((0, 3));
+    t.input(|e, window, cx| e.replace_and_mark_text_in_range(Some(0..1), "x", None, window, cx));
+    t.compose("xy");
+    assert_eq!(t.rows(), ["xybc"]);
+    t.compose("");
+    assert_eq!((t.text(), t.caret()), ("abc".into(), (0, 3)));
+}
+
+/// The two sides of a picture have the same place in the text an input method is told of, which is empty.
+#[gpui::test]
+fn a_part_named_beside_a_picture(cx: &mut TestAppContext) {
+    for (side, after) in [(0, "字\n!40x20"), (1, "!40x20\n字")] {
+        for named in [None, Some(0..0)] {
+            for composes in [false, true] {
+                let mut t = Test::new(cx, "!40x20", 40, 10.0);
+                t.put((0, side));
+                t.input(|e, window, cx| {
+                    if composes {
+                        e.replace_and_mark_text_in_range(named.clone(), "zi", None, window, cx);
+                        e.replace_text_in_range(None, "字", window, cx);
+                    } else {
+                        e.replace_text_in_range(named.clone(), "字", window, cx);
+                    }
+                });
+                assert_eq!(t.text(), after, "{named:?}, composes: {composes}");
+            }
+        }
+    }
+}
+
+/// REQ-1115: what is refused leaves the selection as it was too.
+#[gpui::test]
+fn a_refused_part_is_not_left_selected(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, &"a".repeat(TEXT_LIMIT), 4000, 10.0);
+    t.keys("ctrl-end");
+    let end = (0, TEXT_LIMIT);
+    t.input(|e, window, cx| e.replace_text_in_range(Some(0..1), "bb", window, cx));
+    assert_eq!(t.caret(), end);
+    t.input(|e, window, cx| e.replace_and_mark_text_in_range(Some(0..1), "bb", None, window, cx));
+    t.commit("bb");
+    assert_eq!(t.caret(), end);
+    t.input(|e, window, cx| e.replace_text_in_range(Some(0..1), "b", window, cx));
+    assert_eq!((t.caret(), t.text().starts_with("ba")), ((0, 1), true));
 }
 
 /// A selected line break shows, also beside a picture.
