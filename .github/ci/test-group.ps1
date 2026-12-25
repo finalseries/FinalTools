@@ -38,8 +38,8 @@ function Select-PackageArgs([string[]] $words) {
         switch -Regex ($words[$i]) {
             '^(-p|--package|--exclude)$' { $out += $words[$i]; $out += $words[$i + 1]; $i++ }
             '^(--workspace|--all)$'      { $out += $words[$i] }
-            '^(--lib|--bins|--tests|--doc|--all-targets)$' { }
-            '^(--bin|--test)$'           { $i++ }
+            '^(--lib|--bins|--tests|--examples|--benches|--doc|--all-targets)$' { }
+            '^(--bin|--test|--example|--bench)$' { $i++ }
             default                      { $out += $words[$i] }   # --locked and the like
         }
     }
@@ -79,15 +79,16 @@ foreach ($build in $Builds) {
         $pkg = $nameOfManifest[$m.manifest_path]
         if (-not $pkg) { continue }      # not a workspace member
         $kind = $m.target.kind[0]
-        if ($kind -eq 'bin' -or $kind -eq 'test') {
-            Add-Program $kind $m.target.name $pkgArgs $pkg
-        } else {
+        switch -Regex ($kind) {
+            # Run by name: --bin, --test, --example (one with `test = true`), --bench.
+            '^(bin|test|example|bench)$' { Add-Program $kind $m.target.name $pkgArgs $pkg }
             # A library's unit tests. `--lib` names the libraries of every selected package: one step per build.
-            Add-Program 'lib' '' $pkgArgs $pkg
+            '^(lib|rlib|dylib|cdylib|staticlib|proc-macro)$' { Add-Program 'lib' '' $pkgArgs $pkg }
+            default { Write-Host "::error::test program $($m.target.name) of $pkg has the unknown target kind '$kind'"; exit 1 }
         }
     }
     # Doc-tests, as `cargo test` runs them after the programs, unless the build names its targets.
-    if (($words -notcontains '--bin') -and ($words -notcontains '--test') -and ($words -notcontains '--lib')) {
+    if (@($words | Where-Object { $_ -match '^--(bin|test|lib|example|bench)s?$' }).Count -eq 0) {
         Add-Program 'doc' '' $pkgArgs ''
     }
 }
