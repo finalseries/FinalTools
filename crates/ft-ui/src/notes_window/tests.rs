@@ -406,9 +406,20 @@ fn notes_and_folders_are_dragged(cx: &mut TestAppContext) {
     let id = folders[1];
     assert!(is(&t.told(), &[Event::MoveFolder { id, to: 0 }]));
     t.drag(folder[0], "ft-folder-unfiled");
-    t.drag(folder[0], folder[0]);
     let told = t.told();
     assert!(!told.iter().any(|e| matches!(e, Event::MoveFolder { .. })));
+}
+
+/// The pointer of a press seldom stands quite still, and GPUI has a drag after 2 pixels.
+#[gpui::test]
+fn a_press_that_slips_on_its_row_is_a_press(cx: &mut TestAppContext) {
+    let mut t = Test::new(cx, 3);
+    let (note, folder) = (t.list()[1], t.folders[0]);
+    t.drag("ft-notes-row-1", "ft-notes-row-1");
+    assert!(is(&t.told(), &[Event::Choose(note, Choice::Only)]));
+    let row: &'static str = format!("ft-folder-{folder}").leak();
+    t.drag(row, row);
+    assert!(is(&t.told(), &[Event::Go(Place::Folder(folder))]));
 }
 
 /// REQ-1125: a name is typed in the folder's place.

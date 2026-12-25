@@ -8,7 +8,8 @@ use ft_notes_core::library::Place;
 use ft_notes_core::note::{FolderId, NoteId, Style};
 use gpui::{
     div, prelude::*, px, uniform_list, AnyElement, App, ClickEvent, Context, Div, DragMoveEvent,
-    Entity, FontWeight, Hsla, MouseButton, Render, ScrollStrategy, SharedString, Stateful, Window,
+    Entity, FontWeight, Hsla, Modifiers, MouseButton, Render, ScrollStrategy, SharedString,
+    Stateful, Window,
 };
 
 use super::{menu_at, Event, FolderRow, Naming, NoteRow, NotesView, Part, Said, Scene};
@@ -392,9 +393,11 @@ impl NotesView {
                 std::cmp::Ordering::Greater => s.border_t_2().border_color(accent),
             })
             .on_drop::<DragFolder>(move |d, _, _| {
-                if d.at != at {
-                    put.event(Event::MoveFolder { id: d.id, to: at });
-                }
+                put.event(match d.at == at {
+                    // See `note_row`: that was a press, and the pointer slipped.
+                    true => Event::Go(place),
+                    false => Event::MoveFolder { id: d.id, to: at },
+                });
             })
     }
 
@@ -776,16 +779,23 @@ fn note_row(
         ),
     };
     let small = |text: SharedString| one_line(text).text_size(px(SMALL)).text_color(second);
+    let slipped = view.clone();
+    let how = |m: Modifiers| match (m.control, m.shift) {
+        (_, true) => Choice::Through,
+        (true, false) => Choice::Toggle,
+        _ => Choice::Only,
+    };
     shape
+        // GPUI takes a press for a drag after 2 pixels. Let go on its own row, it was a press.
+        .on_drop::<DragNote>(move |d, window, cx| {
+            if d.note == id {
+                let how = how(window.modifiers());
+                slipped.read(cx).host.event(Event::Choose(id, how));
+            }
+        })
         .on_click(move |event, window, cx| {
-            let m = event.modifiers();
-            let how = match (m.control, m.shift) {
-                (_, true) => Choice::Through,
-                (true, false) => Choice::Toggle,
-                _ => Choice::Only,
-            };
             press.update(cx, |v, cx| {
-                v.host.event(Event::Choose(id, how));
+                v.host.event(Event::Choose(id, how(event.modifiers())));
                 if event.click_count() > 1 {
                     v.focus(Part::Note, window, cx);
                 }
