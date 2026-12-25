@@ -1279,12 +1279,6 @@ impl Desk {
         }
     }
 
-    fn note(&mut self, line: String) {
-        if let Some(t) = &mut self.trace {
-            t.push(line);
-        }
-    }
-
     /// The input's runs, each with whether it was permitted; `Err` names a run or a step that nothing permitted.
     fn input(&mut self, gap: u64, i: In) -> Result<u32, String> {
         self.made = self.made.wrapping_add(gap as u32);
@@ -1293,8 +1287,9 @@ impl Desk {
         let handled = 1_000 + self.elapsed + self.lag;
         if i == In::Stall {
             self.lag += 700;
-            let line = format!("made {made:>10} Stall: lag now {}", self.lag);
-            self.note(line);
+            if let Some(trace) = &mut self.trace {
+                trace.push(format!("made {made:>10} Stall: lag now {}", self.lag));
+            }
             return Ok(0);
         }
         let before = self.s.confirm();
@@ -1366,7 +1361,9 @@ impl Desk {
             In::Stall => None,
         };
         let Some(event) = event else {
-            self.note(format!("made {made:>10} {i:?}: no event"));
+            if let Some(trace) = &mut self.trace {
+                trace.push(format!("made {made:>10} {i:?}: no event"));
+            }
             return Ok(0);
         };
         let text = self.trace.is_some().then(|| format!("{event:?}"));
@@ -1394,11 +1391,11 @@ impl Desk {
             runs.push(Named::ClearUsageHistory);
         }
         let launched = fx.iter().any(|e| matches!(e, Effect::Launch { .. }));
-        if let Some(text) = text {
+        if let (Some(trace), Some(text)) = (&mut self.trace, text) {
             let opened_text = opened.map_or(String::new(), |n| format!(" OPENED step {n}"));
             let runs_text = if runs.is_empty() { String::new() } else { format!(" RUN {runs:?}") };
             let line = format!("made {made:>10} handled {handled:>6} {i:?} -> {text} => {:?}{opened_text}{runs_text}", self.s.confirm());
-            self.note(line);
+            trace.push(line);
         }
         // A release whose press went down during a step that has ended since ends with that step: it opens and runs
         // nothing.
