@@ -13,10 +13,10 @@
 #   1. the working tree is clean; the version is read from Cargo.toml ([package] version);
 #   2. the tag v<version> points at HEAD, exists on finalseries/FinalTools, and the commit it names there (the peeled
 #      tag) is HEAD. -SkipTagCheck skips this for a local dry run; it is refused together with -Publish;
-#   3. with -Publish: the latest run of the `tests` workflow for HEAD on main (`gh run list`) has concluded `success`.
-#      The script stops, saying which it is, when that run cannot be read, when there is none, when it has not
-#      finished, or when it ended with anything but success. No switch skips this; a run without -Publish does not
-#      do it;
+#   3. with -Publish: the latest push run of the `tests` workflow for HEAD on main (`gh run list --event push`) has
+#      concluded `success`. The script stops, saying which it is, when that run cannot be read, when there is none,
+#      when it has not finished, or when it ended with anything but success. No switch skips this; a run without
+#      -Publish does not do it;
 #   4. build both binaries in release mode offline with the committed lockfile, the C runtime linked in, using Cargo's
 #      reported artifacts;
 #   5. unless -SkipTests: the launcher binary's own tests (src\gate.rs tripwires) and the pure crates' tests, offline;
@@ -96,12 +96,13 @@ function Get-RemoteTagCommit([string]$tag) {
 }
 
 # The `tests` workflow run of `$commit` on main, the whole headless suite (tests.yml runs on every push to main; a tag
-# starts none). The script goes on only when its latest run has concluded `success`; each other case is named,
+# starts none). Only runs of the `push` event count: a pull request from a fork's `main` would give its run the same head
+# branch and commit. The script goes on only when the latest such run has concluded `success`; each other case is named,
 # since each asks for something else: a `gh` that cannot read the runs, a commit that never ran on main, a run that
 # is not finished yet, and a run that ended red.
 function Assert-TestsPassedOnMain([string]$commit) {
   Write-Host "== tests on main for $commit"
-  $lines = @(gh run list -R $Repo --workflow tests.yml --branch main --commit $commit --limit 1 --json status,conclusion,url)
+  $lines = @(gh run list -R $Repo --workflow tests.yml --event push --branch main --commit $commit --limit 1 --json status,conclusion,url)
   if ($LASTEXITCODE -ne 0) { throw "the tests run of $commit on main could not be read: gh run list failed (exit code $LASTEXITCODE); nothing was published" }
   $runs = @(($lines -join "`n") | ConvertFrom-Json | ForEach-Object { $_ })
   if ($runs.Count -eq 0) { throw "no tests run of $commit on main was found; nothing was published. Is the commit on main, and has tests.yml run for it?" }
