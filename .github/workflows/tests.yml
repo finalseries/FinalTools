@@ -1,4 +1,4 @@
-# The headless tests. A required check, so that a pull request can merge without a person running them.
+# The headless tests, in shards. A required check, so that a pull request can merge without a person running them.
 # The desktop tests (feature `desktop-tests`) and the installer tests (Inno Setup) stay local: docs/releasing.md.
 name: tests
 on:
@@ -14,17 +14,61 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: 1.100.0       # rust-version in Cargo.toml
   CARGO_TERM_COLOR: never
-  # The crates of the first two groups. The group "rest" tests every other crate of the workspace, so a new crate is
-  # tested without a change here.
-  CLIPBOARD: ft-clip-win
-  LAUNCHER: ft-launcher-core ft-launcher-win
 
 jobs:
+  # The tests in shards, one job each, so that the slow test programs run on different machines. A shard is one
+  # cargo build (`builds`, several separated by ";") and either the named test programs ("only") or every other
+  # program of the build ("except"): .github/ci/test-group.ps1. Each build has exactly one "except" shard, whose
+  # list is the union of the "only" lists of its other shards, so every program of every build runs in exactly one
+  # shard and a new test file lands in the "except" shard of its crate. "rest" builds every crate not named by
+  # another shard, so a new crate is tested without a change here. "filter" splits one program by test name: the
+  # names that contain it in one shard, the others (--skip) in another. Shards of one build share a cache ("cache").
   group:
     strategy:
       fail-fast: false            # like --no-fail-fast: one run shows every failure
       matrix:
-        group: [clipboard, launcher, rest]
+        include:
+          - group: clip-h-a
+            cache: clip
+            builds: -p ft-clip-win
+            only: ft-clip-win/h_vectors
+            filter: cr_05_rounds_0
+          - group: clip-h-b
+            cache: clip
+            builds: -p ft-clip-win
+            only: ft-clip-win/h_vectors
+            filter: --skip cr_05_rounds_0
+          - group: clip-kill
+            cache: clip
+            builds: -p ft-clip-win
+            only: ft-clip-win/kill
+          - group: clip
+            cache: clip
+            builds: -p ft-clip-win
+            except: ft-clip-win/h_vectors,ft-clip-win/kill
+          - group: launcher-core
+            cache: launcher-core
+            builds: -p ft-launcher-core
+          - group: launcher-win
+            cache: launcher-win
+            builds: -p ft-launcher-win;-p finaltools --bin finaltools --test version_resource
+          - group: shot-a
+            cache: shot
+            builds: -p ft-shot-core -p ft-screenshot
+            except: ft-screenshot/ft-screenshot,ft-screenshot/clipboard
+          - group: shot-b
+            cache: shot
+            builds: -p ft-shot-core -p ft-screenshot
+            only: ft-screenshot/ft-screenshot,ft-screenshot/clipboard
+          - group: rest-a
+            cache: rest
+            builds: --workspace --exclude finaltools --exclude ft-clip-win --exclude ft-launcher-core --exclude ft-launcher-win --exclude ft-shot-core --exclude ft-screenshot
+            only: lib,ft-clip-core/differential
+          - group: rest-b
+            cache: rest
+            builds: --workspace --exclude finaltools --exclude ft-clip-win --exclude ft-launcher-core --exclude ft-launcher-win --exclude ft-shot-core --exclude ft-screenshot
+            except: lib,ft-clip-core/differential
+    name: group (${{ matrix.group }})
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -35,7 +79,7 @@ jobs:
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.group }}  # the groups build different crates
+          key: ${{ matrix.cache }}  # the builds differ; shards of one build share
           cache-on-failure: true
           # The workspace crates too, not only the dependencies. Their compiled output stays in the cache and the
           # next step lets cargo keep the crates whose sources did not change. A cache saved after a failure has no
@@ -47,21 +91,18 @@ jobs:
       # Skipped by name: it reads the Calculator app of the machine, and the runner's Windows Server has none.
       # Not in bash: Git Bash turns on the administrator's backup privilege, the tests inherit it, and a folder that a
       # test makes unreadable can then still be read.
-      - name: Crates
+      - name: Tests
         env:
-          GROUP: ${{ matrix.group }}
+          BUILDS: ${{ matrix.builds }}
+          ONLY: ${{ matrix.only }}
+          EXCEPT: ${{ matrix.except }}
+          FILTER: ${{ matrix.filter }}
         run: |
-          $crates = switch ($env:GROUP) {
-            'clipboard' { -split $env:CLIPBOARD | ForEach-Object { '-p', $_ } }
-            'launcher'  { -split $env:LAUNCHER | ForEach-Object { '-p', $_ } }
-            'rest'      { '--workspace'; -split "finaltools $env:CLIPBOARD $env:LAUNCHER" | ForEach-Object { '--exclude', $_ } }
-            default     { throw "unknown group: $env:GROUP" }
-          }
-          Write-Host "crates: $crates"
-          cargo test --locked --no-fail-fast @crates -- --skip src13_packaged_calculator_has_name_and_icon
-      - name: Launcher binary and version resource
-        if: ${{ !cancelled() && matrix.group == 'launcher' }}
-        run: cargo test --locked --no-fail-fast -p finaltools --bin finaltools --test version_resource
+          $builds = @($env:BUILDS -split ';')
+          $only = @($env:ONLY -split ',' | Where-Object { $_ })
+          $except = @($env:EXCEPT -split ',' | Where-Object { $_ })
+          $testArgs = @($env:FILTER -split ' ' | Where-Object { $_ }) + @('--skip', 'src13_packaged_calculator_has_name_and_icon')
+          .github/ci/test-group.ps1 -Builds $builds -Only $only -Except $except -TestArgs $testArgs
       - name: Record the build for the next run
         if: ${{ success() }}
         run: .github/ci/reuse-build.ps1 -Record
