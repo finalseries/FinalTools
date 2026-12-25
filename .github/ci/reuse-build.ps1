@@ -9,20 +9,23 @@
 # of the checkout the cached build compiled (`.ci-cache/tree`: the SHA-256 of every tracked file's bytes on disk,
 # so line-ending filters and the like are seen). Every tracked file whose bytes are the same gets an old modification
 # time, so that the compiled output is newer; every file whose bytes differ or that the listing does not have gets
-# a future time, so that cargo rebuilds its crate and everything that depends on it (cargo chains fingerprints).
+# the current time, newer than the cached output and older than this run's build, so that cargo rebuilds its crate
+# and everything that depends on it (cargo chains fingerprints) and keeps that build afterwards.
 # A deleted file is missing, which cargo treats as a change. Nothing is decided here: cargo's own freshness rule
 # does the deciding, on times that now mean "changed since the cached build or not". Without a listing nothing is
 # touched and cargo rebuilds everything, as before.
 #
 # The listing is removed as soon as it is read and written again (`-Record`) only after the build and the tests
 # succeeded, so that a cache saved after a failure, which may hold a half-finished build, carries no listing and
-# the next run rebuilds everything.
+# the next run rebuilds everything. Any error stops the script: a file that could not be read or dated leaves
+# nothing wrongly dated, and an error while recording leaves no listing, so cargo rebuilds (the step fails and says
+# why).
 [CmdletBinding()]
 param(
     # Write the listing of the tree that was just built, instead of dating files.
     [switch] $Record
 )
-$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Stop'
 $meta = '.ci-cache'
 $listing = Join-Path $meta 'tree'
 
@@ -41,7 +44,12 @@ foreach ($path in $paths) {
 
 if ($Record) {
     New-Item -ItemType Directory -Force $meta | Out-Null
-    $now.GetEnumerator() | Sort-Object -Property Key | ForEach-Object { "$($_.Value)`t$($_.Key)" } | Set-Content -Encoding utf8 $listing
+    try {
+        $now.GetEnumerator() | Sort-Object -Property Key | ForEach-Object { "$($_.Value)`t$($_.Key)" } | Set-Content -Encoding utf8 $listing
+    } catch {
+        if (Test-Path -LiteralPath $listing) { Remove-Item -LiteralPath $listing -Force }
+        throw
+    }
     Write-Host "recorded $($now.Count) files for the next run"
     exit 0
 }
@@ -58,7 +66,7 @@ foreach ($line in Get-Content -Encoding utf8 $listing) {
 Remove-Item -LiteralPath $listing -Force
 
 $old = [datetime]::new(2000, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
-$fresh = (Get-Date).ToUniversalTime().AddMinutes(1)
+$fresh = (Get-Date).ToUniversalTime()
 $kept = 0
 $changed = @()
 foreach ($path in $now.Keys) {
