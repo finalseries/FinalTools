@@ -45,7 +45,10 @@ fn kind(character: &str) -> Kind {
         Some(c) if c.is_whitespace() => Kind::Blank,
         // Among the kana, but they stand between words.
         Some('\u{30A0}' | '\u{30FB}') => Kind::Marks,
-        Some('\u{FF66}'..='\u{FF9F}') => Kind::Han,
+        // Kana in half width, for other languages, and of old.
+        Some('\u{FF66}'..='\u{FF9F}' | '\u{31F0}'..='\u{31FF}' | '\u{1B000}'..='\u{1B16F}') => {
+            Kind::Han
+        }
         Some('\u{2E80}'..='\u{2FDF}' | '\u{3005}'..='\u{3007}' | '\u{3040}'..='\u{30FF}') => {
             Kind::Han
         }
@@ -193,6 +196,16 @@ mod tests {
         assert_eq!(&text[word_at(text, 3)], "明天用");
         assert_eq!(&text[word_at(text, text.len())], "x_1");
         assert_eq!(word_at("", 0), 0..0);
+        let text = "カㇰabc";
+        let kana = "カㇰ".len();
+        assert_eq!(
+            (word_before(text, text.len()), word_after(text, 0)),
+            (kana, kana)
+        );
+        assert_eq!(
+            (word_at(text, 0), word_at(text, kana)),
+            (0..kana, kana..text.len())
+        );
         for text in [
             "東京・大阪",
             "トーキョー・オーサカ",

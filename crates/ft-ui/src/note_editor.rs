@@ -840,7 +840,7 @@ impl NoteEditor {
         Named::Beside {
             all: Selection::new(from, to),
             around: [&drawn[all.start..part.start], &drawn[part.end..all.end]].map(str::to_owned),
-            part: Selection::new(Pos::new(line, part.start), Pos::new(line, part.end)),
+            part,
         }
     }
 
@@ -917,8 +917,8 @@ enum Named {
         all: Selection,
         /// what is drawn there before and after the part,
         around: [String; 2],
-        /// and what the part will be when the composition is committed as it stands.
-        part: Selection,
+        /// and where the part is in the line.
+        part: Range<usize>,
     },
     Selection(Selection),
 }
@@ -1039,6 +1039,8 @@ impl EntityInputHandler for NoteEditor {
             Some(Named::Composed(part)) => (self.composed_with(&part, text), part.start),
             // Nothing is composed there, so nothing is to be selected for it.
             Some(Named::Selection(_)) if text.is_empty() => return,
+            // The input method gives up what it had, and puts nothing elsewhere.
+            Some(Named::Beside { .. }) if text.is_empty() => (String::new(), 0),
             Some(Named::Selection(part)) => {
                 before = Some(self.selection());
                 self.select(part, cx);
@@ -1048,13 +1050,15 @@ impl EntityInputHandler for NoteEditor {
                 // What was composed is one of the note then, as it stands.
                 let (_, drawn, ..) = self.document();
                 self.unmark_text(window, cx);
-                let (_, now, ..) = self.document();
-                if text.is_empty() || now != drawn {
+                // The line may have moved up, if others were selected with it.
+                let (line, now, ..) = self.document();
+                if now != drawn {
                     // It may have been refused, or have become a list: nobody knows what the part is now.
                     return;
                 }
                 before = Some(self.selection());
-                self.select(part, cx);
+                let place = |at| Pos::new(line, at);
+                self.select(Selection::new(place(part.start), place(part.end)), cx);
                 (text.to_owned(), 0)
             }
         };

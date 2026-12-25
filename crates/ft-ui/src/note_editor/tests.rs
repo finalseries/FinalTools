@@ -592,6 +592,23 @@ fn a_part_named_while_composing(cx: &mut TestAppContext) {
     assert_eq!((t.text(), t.caret()), ("abc".into(), (0, 3)));
     t.input(|e, window, cx| e.replace_and_mark_text_in_range(Some(0..1), "", None, window, cx));
     assert_eq!((t.text(), t.caret()), ("abc".into(), (0, 3)));
+    // The input method gives up what it had for nothing elsewhere: none of it is left.
+    let mut t = Test::new(cx, "AB", 40, 10.0);
+    t.put((0, 1));
+    t.compose("xy");
+    t.input(|e, window, cx| e.replace_and_mark_text_in_range(Some(0..3), "", None, window, cx));
+    assert_eq!(
+        (t.text(), t.caret(), t.rows()),
+        ("AB".into(), (0, 1), vec!["AB".into()])
+    );
+    // The line is another one once what was selected with it is gone.
+    let mut t = Test::new(cx, "!40x20\nabc\ndef", 40, 10.0);
+    t.select((0, 0), (1, 1));
+    t.compose("X");
+    t.input(|e, window, cx| e.replace_and_mark_text_in_range(Some(1..2), "z", None, window, cx));
+    assert_eq!(t.rows(), ["Xzc", "def"]);
+    t.commit("Z");
+    assert_eq!(t.text(), "XZc\ndef");
 }
 
 /// The two sides of a picture have the same place in the text an input method is told of, which is empty.
