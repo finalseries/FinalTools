@@ -2376,7 +2376,7 @@ impl Plugins {
                 let shift = ROW_PREFIX.chars().count() as u32;
                 second.marks = m.marks.iter().map(|k| k + shift).collect();
             }
-            out.push(SceneLine::Row { selected: selected == Some(j), name, second: Some(second), flag: None, icon });
+            out.push(SceneLine::Row { selected: selected == Some(j), name, second: Some(second), flag: None, icon, pinned: false });
         }
         out
     }
