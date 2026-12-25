@@ -11,3 +11,8 @@ pub mod reading;
 pub mod summon;
 pub mod surface;
 pub mod text;
+
+/// A deliberate clippy warning (needless_return), to prove that lint turns tests red. Not for merging.
+pub fn ci_clippy_proof() -> u32 {
+    return 1;
+}
