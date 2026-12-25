@@ -222,7 +222,7 @@ nothing if it cannot (`Failure::List`); a start takes off the ids whose folder i
 ## 5. When it connects
 
 Only when 商店 is opened with no index fetched in this run, when 刷新 or 检查插件更新 is pressed, when 安装 or
-更新 is pressed in the question that asks first, or 更新 on 已安装 (and 安装 on 快速设置, which fetches the index first), or at a start while plug-ins the person chose in the
+更新 is pressed in the question that asks first, or 更新 or 全部更新 on 已安装 (and 安装 on 快速设置, which fetches the index first), or at a start while plug-ins the person chose in the
 installer are still to come (`setup-choices.txt`, `docs/05-installer`): the choice was the press. Such a plug-in goes
 the store's own checked path; one that could not be had is tried at the next starts, five in all, each counted in the file before anything is fetched (where it cannot be,
 nothing is), and said once, each with its own reason; a start with 允许连接插件商店 off is not one of them; and for 自动更新插件, below. Never while 允许连接插件商店 is off (the page says so and points at 设置 › 常规),
@@ -239,6 +239,14 @@ person confirmed goes on; turning 允许连接插件商店 off sets it for any s
 step brings is dropped, even whole: nothing is installed, and the page says 已停止下载插件包。 A failed index (unreachable, a status, unverifiable) is said
 on the page and not retried on its own. When a list is already in hand, a failed 刷新 or 检查插件更新 keeps it on
 the page under 刷新失败 and the reason; it is never shown as freshly fetched.
+
+**全部更新** (2026-12-25, the owner's; `plugins/together.rs`). One press on 已安装 brings in what 自动更新插件 would
+(`auto::update_of`), now and whichever way that switch is, one after another through the same fetch, checks and
+`install_recorded` as 更新. As with 更新, a plug-in in use is ended for it. What the person confirms one by one stays under 有更新:
+a version that starts to run all the time, and a folder put there by hand. One that fails holds up no other. Leaving the pages does
+not stop them; turning 允许连接插件商店 off stops the one under way and all after it. The folders are read again before each: one that is gone or
+another by then is left alone. What came of them is said once, at the end:
+what was updated, what was not and why (every one that was stopped or left alone among them), and what is left to be updated on its own.
 
 **自动更新插件** (2026-12-24, the owner's; it replaces "never on a clock"). While it is on, with 允许连接插件商店 on and at least one
 plug-in here that the store installed, the index is fetched when none was in this run, or when the one in hand is six
@@ -296,7 +304,7 @@ closes, then the search empties, then the window goes back.
 
 **已安装.** Beside the pages of 管理中心 a column of the installed ones: a search of its own (it also finds keywords), 检查插件更新,
 those an update waits for under 有更新, the others under 已安装, each with its icon and its version or a mark (尚未允许 / 状态未知 /
-已停用 / 无法加载 / 需要更新插件), and the way to the store. How many updates wait stands beside 已安装 among the pages. One is always
+已停用 / 无法加载 / 需要更新插件), and the way to the store. Beside 有更新 stands 全部更新 (section 5) while there is one it would bring in and nothing is searched for; no question comes first, since these are the updates that come unasked while 自动更新插件 is on. How many updates wait stands beside 已安装 among the pages. One is always
 chosen: the one the person came for, else the first. A search that finds none offers to look in the store, and with no plug-in at all
 the page leads there. For the one chosen: its name, version and 在商店查看, 启用, the switch 在后台运行 for one made
 to run all the time, its memory and 结束 while it runs (`native.md`, section 5), the keywords field
@@ -320,6 +328,8 @@ install the app cannot start says why (the list changed, 商店列表里没有�
 - 自动更新插件: the rules in `ft-plugin-store` (`auto`: when the list is fetched, which folders and versions go in, the waits
   and the tries), and the steps in `ft-launcher-win` (`plugins/auto.rs`) against a loopback server: found at once and installed only
   once the person is away, a package that waits, one let go, a failure that is not shown, 刷新 taking a check over, the switch.
+- 全部更新: the steps in `ft-launcher-win` (`plugins/together.rs`) against the same server: one after another, one that fails,
+  those left to the person, the store turned off meanwhile, a press during another step.
 - `ft-plugin-store`: the zip reader's every refusal (device names, local headers that differ from the
   directory, a data descriptor's zeros among them, a zip64 end record or locator behind a classic record that fits), each its own test (names, case-only repeats, counts and
   sizes, the ratio, the announced size and the CRC, encryption and methods, zip64 markers and disks, headers that

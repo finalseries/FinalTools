@@ -73,7 +73,12 @@ fn signed_index(pair: &KeyPair, releases: &str, package: &[u8]) -> (String, Stri
 
 /// The index listing `m` with its package at `path`, and its signature.
 fn signed_index_of(pair: &KeyPair, releases: &str, m: &Manifest, path: &str, package: &[u8]) -> (String, String) {
-    let entry = EntryFile {
+    signed_index_all(pair, releases, &[(m, path, package)])
+}
+
+/// The index listing each of these with its package at that path, and its signature.
+fn signed_index_all(pair: &KeyPair, releases: &str, listed: &[(&Manifest, &str, &[u8])]) -> (String, String) {
+    let entry = |&(m, path, package): &(&Manifest, &str, &[u8])| EntryFile {
         id: m.id.clone(),
         name: m.name.clone(),
         version: m.version.clone(),
@@ -88,7 +93,7 @@ fn signed_index_of(pair: &KeyPair, releases: &str, m: &Manifest, path: &str, pac
         page: Default::default(),
         package: PackageFile { url: format!("{releases}{}", &path["/releases".len()..]), size: package.len() as u64, sha256: hex::encode(&crypto::sha256(package).unwrap()) },
     };
-    let text = index::encode(&File { v: index::FORMAT, generated: 1, plugins: vec![entry] });
+    let text = index::encode(&File { v: index::FORMAT, generated: 1, plugins: listed.iter().map(entry).collect() });
     let sig = pair.sign(&crypto::sha256(text.as_bytes()).unwrap()).unwrap();
     (text, index::encode_signature(&sig))
 }
@@ -721,4 +726,55 @@ fn p03_a_plug_in_is_updated_while_the_person_is_away() {
     capture(&l, "after");
     close_settings(&l);
     l.quit();
+}
+
+/// 全部更新 on 已安装 in the real program: of three plug-ins an update waits for, the two that need no answer go in one after
+/// the other on one press, each fetched once; the one that starts to run all the time stays under 有更新 and is named.
+#[test]
+fn p05_all_the_updates_go_in_on_one_press() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let pair = KeyPair::generate().unwrap();
+    let server = Server::start(vec![]);
+    let setup = Setup::new("plugins-p05");
+    std::fs::write(setup.data.join(STORE_TEST_FILE), format!("url\t{}\nkey\t{}\n", server.releases(), hex::encode(&pair.public().unwrap()))).unwrap();
+    let of = |id: &str, name: &str, version: &str| Manifest { id: id.into(), name: name.into(), version: version.into(), keywords: vec![id.into()], ..shell_manifest() };
+    // 0.1.0 of each, as the store leaves them.
+    let mut r = record::Record::default();
+    for (n, (id, name)) in [("one", "插件甲"), ("two", "插件乙"), ("stays", "插件丙")].into_iter().enumerate() {
+        let package = ft_launcher_win::app::plugin_store::package::read(&package_of(&of(id, name, "0.1.0"))).unwrap();
+        install::install_recorded(&install::StdFs, &install::folder(&setup.data), &mut r, &package, &(n + 1).to_string()).unwrap();
+    }
+    std::fs::write(setup.data.join(record::FILE), record::encode(&r)).unwrap();
+    let (one, two) = (of("one", "插件甲", "0.2.0"), of("two", "插件乙", "0.2.0"));
+    let stays = Manifest { background: true, ..of("stays", "插件丙", "0.2.0") };
+    let paths = ["one", "two", "stays"].map(|id| format!("/releases/download/{id}-v0.2.0/{id}-0.2.0.zip"));
+    let packages = [&one, &two, &stays].map(package_of);
+    let listed = [(&one, paths[0].as_str(), packages[0].as_slice()), (&two, &paths[1], &packages[1]), (&stays, &paths[2], &packages[2])];
+    let (index_text, sig_text) = signed_index_all(&pair, &server.releases(), &listed);
+    let mut routes = vec![(INDEX_PATH, Answer::ok(index_text)), (SIG_PATH, Answer::ok(sig_text))];
+    // Slow enough for the pictures of the steps.
+    routes.extend(listed.iter().map(|(_, path, package)| (*path, Answer::ok(*package).late(std::time::Duration::from_millis(1500)))));
+    server.set(routes);
+
+    let l = setup.start_test_build();
+    open_page(&l, &setup, text::INSTALLED);
+    click(&l, ids::CHECK_UPDATES);
+    wait_store(&l, &setup, "the index fetched", |s| s.index == "ready:3" && s.job == "idle" && s.plugins.len() == 3);
+    query(&l, &setup, "an update waits", |m| m.values().any(|v| v.contains("0.1.0 → 0.2.0")));
+    capture(&l, "update-all-before");
+    click(&l, ids::UPDATE_ALL);
+    wait_store(&l, &setup, "the first on its way", |s| s.job == "busy");
+    capture(&l, "update-all-under-way");
+    let at = |s: &StoreLines, id: &str, v: &str| s.plugins.iter().any(|p| p[0] == id && p[1] == v && p[2] == "on");
+    let s = wait_store(&l, &setup, "both updated", |s| s.job == "idle" && at(s, "one", "0.2.0") && at(s, "two", "0.2.0"));
+    assert!(at(&s, "stays", "0.1.0"), "{s:?}");
+    query(&l, &setup, "the page says what came of them", |m| says(m, &s.line));
+    capture(&l, "update-all-after");
+    let v020 = ft_launcher_win::app::plugin_core::version::Version { major: 0, minor: 2, patch: 0 };
+    // In the order of their folders.
+    assert_eq!(s.line, text::updated_all(&[("插件甲".into(), v020), ("插件乙".into(), v020)], &[], &["插件丙".into()]));
+    assert_eq!(server.paths(), [INDEX_PATH, SIG_PATH, &paths[0], &paths[1]], "each once, and not the third");
+    close_settings(&l);
+    l.quit_clean();
 }

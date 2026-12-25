@@ -43,14 +43,19 @@ const INSTALLER_PATH: &str = "/releases/download/v9.9.9/FinalTools-9.9.9-Setup.e
 pub struct Answer {
     status: u32,
     body: Vec<u8>,
+    after: Duration,
 }
 
 impl Answer {
     pub fn ok(body: impl Into<Vec<u8>>) -> Answer {
-        Answer { status: 200, body: body.into() }
+        Answer { status: 200, body: body.into(), after: Duration::ZERO }
+    }
+    /// Sent only after a while, so that what the program shows meanwhile can be seen.
+    pub fn late(self, after: Duration) -> Answer {
+        Answer { after, ..self }
     }
     fn missing() -> Answer {
-        Answer { status: 404, body: b"not found".to_vec() }
+        Answer { status: 404, body: b"not found".to_vec(), after: Duration::ZERO }
     }
 }
 
@@ -112,6 +117,7 @@ fn serve(stream: &mut TcpStream, routes: &Mutex<Vec<(String, Answer)>>, seen: &M
     seen.lock().unwrap().push(head.clone());
     let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
     let answer = routes.lock().unwrap().iter().find(|(p, _)| *p == path).map(|(_, a)| a.clone()).unwrap_or_else(Answer::missing);
+    thread::sleep(answer.after);
     let out = format!("HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.status, answer.body.len());
     let _ = stream.write_all(out.as_bytes());
     let _ = stream.write_all(&answer.body);

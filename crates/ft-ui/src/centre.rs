@@ -2250,6 +2250,7 @@ mod tests {
     const NO: Id = 22;
     const SHOTS: Id = 23;
     const MATES: Id = 24;
+    const LEAD: Id = 27;
     const LINK: Id = 25;
     const STORE: Id = 26;
 
@@ -2279,7 +2280,7 @@ mod tests {
                 Some(r) => Scene {
                     back: true,
                     page: 1 + r as u32,
-                    aside: self.beside.get().then(|| Aside { id: MATES, groups: vec![("甲".to_string(), vec![Mate::default(); 2]), ("乙".to_string(), vec![Mate::default()])], selected: Some(1), foot: Some(('S', Button { enabled: !self.shut.get(), ..Button::new(STORE, "商店") })), ..Aside::default() }),
+                    aside: self.beside.get().then(|| Aside { id: MATES, lead: Some(Button::new(LEAD, "全部")), groups: vec![("甲".to_string(), vec![Mate::default(); 2]), ("乙".to_string(), vec![Mate::default()])], selected: Some(1), foot: Some(('S', Button { enabled: !self.shut.get(), ..Button::new(STORE, "商店") })), ..Aside::default() }),
                     items: vec![
                         Item::Hero(Hero { name: "名".to_string(), large: true, buttons: vec![Button::new(YES, "安装")], ..Hero::default() }),
                         Item::Shots { id: SHOTS, shots: vec![Shot::default(), Shot::default()] },
@@ -2548,6 +2549,8 @@ mod tests {
         click(&mut cx, "ft-mate-24-2");
         cx.simulate_keystrokes("up down home");
         assert_eq!(host.told(), [Event::Select(MATES, 2), Event::Select(MATES, 0), Event::Select(MATES, 2), Event::Select(MATES, 0)]);
+        click(&mut cx, "ft-item-27");
+        assert_eq!(host.told(), [Event::Click(LEAD)]);
         click(&mut cx, "ft-item-26");
         host.shut.set(true);
         redraw(&view, &mut cx);
