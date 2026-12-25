@@ -268,19 +268,20 @@ fn what_is_not_true_any_more_is_not_said() {
     asked.join().unwrap();
 }
 
-/// Composio knows the key no more: the person is told what may still be connected there.
+/// Composio knows the key no more: the person is told what may still be connected there, by the plug-in they have and not by
+/// another of the same service that is only listed.
 #[test]
 fn a_sign_out_says_what_may_still_be_connected() {
     let (apps, _dir, asked) = with_site(&[(401, "{}")], true);
     alone(apps, || {
-        mail_installed();
+        set(|n| n.installed = vec![InstalledNow { app: Some(gmail()), ..installed_now("other", "1.0.0") }]);
         event(&Event::Press(ids::LIST, 0));
         click(ids::SIGN_OUT);
         click(ids::CONFIRM_SIGN_OUT);
         until(|| !doing());
         assert!(page().sheet.is_none());
         assert_eq!((rows()[0].1.as_str(), rows()[0].2.as_str()), (text::SIGNED_OUT, text::SIGN_IN));
-        assert!(texts().contains(&text::unsure(&["mail tool".into()])), "{}", texts());
+        assert!(texts().contains(&text::unsure(&["other tool（gmail）".into()])), "{}", texts());
     });
     asked.join().unwrap();
 }

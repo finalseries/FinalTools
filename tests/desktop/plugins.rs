@@ -783,7 +783,21 @@ fn p05_all_the_updates_go_in_on_one_press() {
     l.quit_clean();
 }
 
-include!("../../examples/plugins/echo/built.rs");
+/// The example plug-in as a program, in the folder the other tests build it in.
+fn echo_program() -> Vec<u8> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let built = std::process::Command::new(cargo)
+        .args(["build", "--locked", "-p", "ft-plugin-echo", "--bin", "echo-plugin", "--target-dir", "target/plugins", "--message-format", "json"])
+        .current_dir(root)
+        .output()
+        .expect("cargo runs");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let said = String::from_utf8(built.stdout).unwrap();
+    // One JSON message a line; a path in it has its separators escaped.
+    let mut named = said.lines().filter_map(|l| l.split_once(r#""executable":""#)?.1.split_once('"')).map(|(exe, _)| exe.replace(r"\\", r"\"));
+    std::fs::read(named.next_back().expect("cargo names the program")).unwrap()
+}
 
 /// 应用 in the real program, against a store and a Composio of the test's own (`composio-test.txt`): one press installs the
 /// example plug-in, signs in and connects the service, each page of the browser's said on the way (no browser opens: the
@@ -794,7 +808,7 @@ fn p06_an_app_is_connected_used_and_disconnected() {
     const KEY: &str = "ak_0123456789abcdef";
     const LIST: u32 = apps::ids::LIST;
     let _one = serial();
-    let program = std::fs::read(built_echo()).unwrap();
+    let program = echo_program();
     let _desk = Desk::new();
     let pair = KeyPair::generate().unwrap();
     let mail = Manifest {

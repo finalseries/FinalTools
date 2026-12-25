@@ -535,10 +535,19 @@ fn row(l: &Live, now: &PluginsNow, t: &Thing) -> Ware {
     Ware { key: t.id.clone(), picture: t.picture.clone(), icon: None, name: t.name.clone(), line, tone, end: Some(end) }
 }
 
-/// What the person knows `services` as.
+/// What the person knows `services` as: the plug-in, the one that is here before one only listed, and the service, which is
+/// what Composio's own page calls it.
 fn names(l: &Live, now: &PluginsNow, services: Vec<String>) -> Vec<String> {
     let things = things(l, now);
-    services.into_iter().map(|service| things.iter().find(|t| t.app.service == service).map_or(service, |t| t.name.clone())).collect()
+    let name = |service: String| {
+        let mut of_it = things.iter().filter(|t| t.app.service == service);
+        let first = of_it.clone().next();
+        match of_it.find(|t| t.installed.is_some()).or(first) {
+            Some(t) if !t.name.eq_ignore_ascii_case(&service) => format!("{}（{service}）", t.name),
+            _ => service,
+        }
+    };
+    services.into_iter().map(name).collect()
 }
 
 fn sheet(l: &Live, now: &PluginsNow) -> Option<Sheet> {
