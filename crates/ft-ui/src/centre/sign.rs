@@ -143,11 +143,17 @@ impl Render for Tip {
 
 /// Says what the button it lies in does once the pointer rests on it. It goes by its label, so one that does another thing
 /// from now on does not keep the label it had.
-fn told(label: &str) -> Stateful<Div> {
-    let label = shared(label);
-    let button = Rc::new(Cell::new(Bounds::default()));
-    let place = canvas({ let button = button.clone(); move |bounds, _, _| button.set(bounds) }, |_, _, _, _| ()).size_full();
-    div().id(label.clone()).absolute().inset_0().child(place).tooltip_show_delay(RESTS).tooltip(move |_, cx| -> AnyView { cx.new(|_| Tip { label: label.clone(), button: button.clone() }).into() })
+#[derive(IntoElement)]
+struct Told(SharedString);
+
+impl RenderOnce for Told {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let label = self.0;
+        // One place for as long as the button is drawn: a label that is up follows it when the list is scrolled.
+        let button = window.use_keyed_state(label.clone(), cx, |_, _| Rc::new(Cell::new(Bounds::default()))).read(cx).clone();
+        let place = canvas({ let button = button.clone(); move |bounds, _, _| button.set(bounds) }, |_, _, _, _| ()).size_full();
+        div().id(label.clone()).absolute().inset_0().child(place).tooltip_show_delay(RESTS).tooltip(move |_, cx| -> AnyView { cx.new(|_| Tip { label: label.clone(), button: button.clone() }).into() })
+    }
 }
 
 /// A button that is `sign` in a circle `side` units wide, and `label` over it once a pointer rests on it. Glass with the sign
@@ -155,7 +161,7 @@ fn told(label: &str) -> Stateful<Div> {
 /// its ring is one.
 pub(super) fn button(name: (&'static str, usize), (sign, label): (Sign, &str), side: f32, (strong, enabled): (bool, bool), look: &Look, act: impl Fn(&mut App) + 'static) -> Stateful<Div> {
     let t = look.t;
-    let base = |d: Stateful<Div>| d.relative().child(told(label)).flex_none().size(px(side)).flex().items_center().justify_center().rounded_full();
+    let base = |d: Stateful<Div>| d.relative().child(Told(shared(label))).flex_none().size(px(side)).flex().items_center().justify_center().rounded_full();
     if sign == Sign::Busy {
         return base(div().id(name)).text_color(t.mark).child(sign.drawn((side * 0.72).round(), &t));
     }

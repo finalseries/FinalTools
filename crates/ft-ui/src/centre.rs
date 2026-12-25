@@ -2843,6 +2843,23 @@ mod tests {
         assert_eq!(host.told(), [Event::Click(YES)]);
     }
 
+    /// A list scrolled a little under a resting pointer takes the label that is up along with its button.
+    #[gpui::test]
+    fn a_label_goes_along_with_its_button(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = shop(cx, 12);
+        host.sign.set(Some(Sign::Get));
+        redraw(&view, &mut cx);
+        let was = cx.debug_bounds("ft-ware-act-20-2").unwrap();
+        cx.simulate_mouse_move(was.center(), None, Modifiers::default());
+        cx.executor().advance_clock(std::time::Duration::from_millis(400));
+        redraw(&view, &mut cx);
+        let tip = cx.debug_bounds("ft-tip").unwrap();
+        view.update(&mut cx, |this, _| this.scroll.set_offset(point(px(0.0), px(-8.0))));
+        redraw(&view, &mut cx);
+        assert_eq!(cx.debug_bounds("ft-ware-act-20-2").unwrap().top(), was.top() - px(8.0));
+        assert_eq!(cx.debug_bounds("ft-tip").unwrap().origin, tip.origin - point(px(0.0), px(8.0)));
+    }
+
     /// Down from the box is the first row, the arrows walk the rows and bring them into sight, and up from the first is
     /// the box again.
     #[gpui::test]
