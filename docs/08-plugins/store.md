@@ -257,6 +257,7 @@ thread. When the person comes back before the package is here, it waits in memor
 if that is still the next step and the list names the very same package; else it is fetched anew. It goes through the same fetch, checks and `install_recorded` as 更新, so the
 keywords, 停用 and 在后台运行 stay.
 
+- A version that starts to run all the time, or that does more with a service of the person's (`apps.md`, section 2), waits for them.
 - Only a folder the store made (`Found::from_store`) is updated. One put there by hand is the person's own work, even one they allowed.
 - A version that runs all the time where the installed one does not is left under 有更新 on 已安装, where the person confirms it.
 - One made for an earlier host API is brought over, since it does not run before that: to the same version or a newer one,

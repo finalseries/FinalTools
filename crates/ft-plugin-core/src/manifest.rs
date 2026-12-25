@@ -29,6 +29,9 @@ pub const MAX_KEYWORD: usize = 32;
 /// Units in `amounts`: each has a few names.
 pub const MAX_AMOUNTS: usize = 256;
 pub const MAX_FILE_NAME: usize = 128;
+pub const MAX_SERVICE: usize = 64;
+pub const MAX_TOOLS: usize = 32;
+pub const MAX_TOOL: usize = 128;
 pub const MAX_DOMAIN: usize = 253;
 
 /// The file as written.
@@ -66,6 +69,26 @@ pub struct Manifest {
     /// A `.png` in the plug-in's folder, for the store and the result rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// The service the plug-in reaches through FinalTools, which makes it an app of 应用 (`docs/08-plugins/apps.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<App>,
+}
+
+/// A service the person connects on 应用, and what the plug-in does with it. What a plug-in asks for that is not in `tools`
+/// is not done. That holds it to its word where FinalTools acts for it; it is no fence around the program itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct App {
+    /// The service by the name Composio has for it, such as `gmail`.
+    pub service: String,
+    /// The tools the plug-in calls, by Composio's names for them.
+    pub tools: Vec<String>,
+}
+
+impl App {
+    /// Whether this asks for something `had` did not: another service, or a tool that is not among its tools.
+    pub fn asks_more_than(&self, had: Option<&App>) -> bool {
+        had.is_none_or(|had| self.service != had.service || self.tools.iter().any(|t| !had.tools.contains(t)))
+    }
 }
 
 fn yes() -> bool {
@@ -96,6 +119,7 @@ pub struct Plugin {
     pub background: bool,
     pub large: bool,
     pub icon: Option<String>,
+    pub app: Option<App>,
 }
 
 impl Plugin {
@@ -116,6 +140,7 @@ impl Plugin {
             background: self.background,
             large: self.large,
             icon: self.icon.clone(),
+            app: self.app.clone(),
         }
     }
 }
@@ -198,6 +223,16 @@ pub fn is_keyword(s: &str) -> bool {
     (1..=MAX_KEYWORD).contains(&n) && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// Composio's name for a service: 1 to 64 of `a-z`, `0-9`, `_` and `-`.
+pub fn is_service(s: &str) -> bool {
+    (1..=MAX_SERVICE).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Composio's name for a tool: 1 to 128 of `A-Z`, `0-9` and `_`.
+pub fn is_tool(s: &str) -> bool {
+    (1..=MAX_TOOL).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// A name, an author or a description: no control character, no white space at either end, at most `max` characters.
 fn is_text(s: &str, max: usize, required: bool) -> bool {
     let n = s.chars().count();
@@ -228,6 +263,8 @@ pub enum Refusal {
     /// It lists permissions, which this host API has none of.
     Permissions,
     Icon,
+    /// The service or a tool is not a name of one, or there are no tools, too many, or a repeat.
+    App,
 }
 
 impl fmt::Display for Refusal {
@@ -248,6 +285,7 @@ impl fmt::Display for Refusal {
             Refusal::Entry => write!(f, "entry is not a plain .exe file name"),
             Refusal::Permissions => write!(f, "permissions are not part of host API {API}: a plug-in runs with everything the person can do"),
             Refusal::Icon => write!(f, "icon is not a plain .png file name"),
+            Refusal::App => write!(f, "app is not a service of 1 to {MAX_SERVICE} of a-z, 0-9, _ and - with 1 to {MAX_TOOLS} distinct tools of 1 to {MAX_TOOL} of A-Z, 0-9 and _"),
         }
     }
 }
@@ -312,6 +350,12 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
             return Err(Refusal::Icon);
         }
     }
+    if let Some(app) = &m.app {
+        let tools = &app.tools;
+        if !is_service(&app.service) || !(1..=MAX_TOOLS).contains(&tools.len()) || repeats(tools) || !tools.iter().all(|t| is_tool(t)) {
+            return Err(Refusal::App);
+        }
+    }
     Ok(Plugin {
         api: m.api,
         id: m.id.clone(),
@@ -326,6 +370,7 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
         background: m.background,
         large: m.large,
         icon: m.icon.clone(),
+        app: m.app.clone(),
     })
 }
 
@@ -364,7 +409,44 @@ mod tests {
             background: true,
             large: true,
             icon: Some("icon.png".into()),
+            app: Some(app("gmail", &["GMAIL_FETCH_EMAILS"])),
         }
+    }
+
+    fn app(service: &str, tools: &[&str]) -> App {
+        App { service: service.into(), tools: tools.iter().map(|t| t.to_string()).collect() }
+    }
+
+    #[test]
+    fn an_app_names_one_service_and_its_distinct_tools() {
+        let of = |a: App| check(&Manifest { app: Some(a), ..good() }).map(|p| p.app);
+        let many: Vec<String> = (0..=MAX_TOOLS).map(|n| format!("T_{n}")).collect();
+        let most = App { service: "s".repeat(MAX_SERVICE), tools: many[1..].to_vec() };
+        for ok in [app("google_drive-2", &["A"]), app("gmail", &[&"T".repeat(MAX_TOOL), "B_2"]), most] {
+            assert_eq!(of(ok.clone()), Ok(Some(ok)));
+        }
+        for bad in [app("", &["A"]), app("Gmail", &["A"]), app("g mail", &["A"]), app("../x", &["A"]), app(&"s".repeat(MAX_SERVICE + 1), &["A"])] {
+            assert_eq!(of(bad.clone()), Err(Refusal::App), "{bad:?}");
+        }
+        for bad in [&[][..], &["A", "A"], &["a"], &[""], &["A B"], &["A/B"], &[&"T".repeat(MAX_TOOL + 1)]] {
+            assert_eq!(of(app("gmail", bad)), Err(Refusal::App), "{bad:?}");
+        }
+        assert_eq!(of(App { service: "gmail".into(), tools: many }), Err(Refusal::App));
+        assert_eq!(check(&Manifest { app: None, ..good() }).map(|p| p.app), Ok(None));
+        assert!(!encode(&Manifest { app: None, ..good() }).contains("app\""), "what is not there is not written");
+        let text = encode(&good()).replace("\"tools\"", "\"later\": 1, \"tools\"");
+        assert_eq!(decode(&text).map(|p| p.app), Ok(good().app), "a field of a later host's is passed over");
+    }
+
+    #[test]
+    fn an_app_asks_for_more_with_a_new_tool_or_another_service() {
+        let had = app("gmail", &["A", "B"]);
+        for no_more in [app("gmail", &["B", "A"]), app("gmail", &["A"])] {
+            assert!(!no_more.asks_more_than(Some(&had)), "{no_more:?}");
+        }
+        assert!(app("gmail", &["A", "C"]).asks_more_than(Some(&had)));
+        assert!(app("slack", &["A"]).asks_more_than(Some(&had)));
+        assert!(had.asks_more_than(None), "it was no app");
     }
 
     #[test]

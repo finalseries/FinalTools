@@ -668,7 +668,8 @@ pub fn run(opts: Options) -> i32 {
     let (icon_tx, icon_rx) = icons::spawn(h.hwnd.0 as isize, WM_ICON);
     let look = theme::system();
     let resolved = theme::current(prefs.theme, prefs.accent, look);
-    let mut plugins = plugins::Plugins::scanned(plugin_scan(&opts.data_dir), plugin_wake(h.hwnd.0 as isize));
+    let apps = crate::composio::Apps::new(&opts.data_dir, ft_update_core::manifest::user_agent(opts.update.version));
+    let mut plugins = plugins::Plugins::scanned(plugin_scan(&opts.data_dir), plugin_wake(h.hwnd.0 as isize), apps.clone());
     plugins.set_dark(dark(&prefs, look));
     let palette: theme::Palette = resolved.into();
     crate::dialogs::palette_changed(palette, resolved.disabled.into());
@@ -804,6 +805,7 @@ pub fn run(opts: Options) -> i32 {
     settings::general::install_update(settings::general::UpdateHooks { current: update::switches_current, apply: update::switches_apply });
     update::start(opts.update.clone(), &opts.data_dir, opts.data_dir_given, h.hwnd);
     settings::install_account(&opts.data_dir, ft_update_core::manifest::user_agent(opts.update.version));
+    settings::install_apps(apps);
     // Plug-ins PR 3: the store's switches on 常规, its two pages under 插件, and its state (nothing is fetched here).
     settings::general::install_store(settings::general::StoreHooks { current: plugins::switches_current, apply: plugins::switches_apply });
     settings::install_guide(guide_watch);

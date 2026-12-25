@@ -24,7 +24,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::process::{self, FromProcess, ToProcess, MAX_FRAME};
-use ft_plugin_core::protocol::{self, FileId, FileOutcome, HttpOutcome, PictureId, RequestId, SaveOutcome, WriteOutcome};
+use ft_plugin_core::protocol::{self, AppState, FileId, FileOutcome, HttpOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
 use ft_plugin_core::ui::{Event, Tree};
 use ft_plugin_core::{wire, API};
 use ft_win_common::child::{self, Job, Process, Writer};
@@ -65,7 +65,8 @@ pub struct Launch {
 /// What [`Host::next`] gives.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
-    /// For the program to do, in order. It answers `Read`, `Write`, `Http` and `Save` with the number in the action.
+    /// For the program to do, in order. It answers `Read`, `Write`, `Http`, `Save` and `Tool` with the number in
+    /// the action.
     Action(Action),
     /// The plug-in is done with the last thing it was handed; everything it sent while at it came before this.
     Done,
@@ -250,6 +251,12 @@ impl Host {
         self.tell(|s| s.open(record));
     }
 
+    /// How the service stands that the plug-in is an app of: before the first [`Host::open`], and whenever it changes. Never
+    /// for a plug-in that is no app: it is told of none, and its tools are refused.
+    pub fn app(&mut self, app: AppState) {
+        self.tell(|s| s.app(app));
+    }
+
     /// The panel closes, and the process goes on; [`Host::quit`] ends it.
     pub fn close(&mut self) {
         self.tell(Session::close);
@@ -275,7 +282,7 @@ impl Host {
     }
 
     /// The answer to an [`Action::Read`]: `bytes` with `Data`. One to a request that is not open any more is passed over,
-    /// here and in the three below.
+    /// here and in the four below.
     pub fn file_read(&mut self, request: RequestId, outcome: FileOutcome, bytes: Vec<u8>) {
         self.tell(|s| s.file_read(request, outcome, bytes));
     }
@@ -293,6 +300,11 @@ impl Host {
     /// The answer to an [`Action::Save`].
     pub fn saved(&mut self, request: RequestId, outcome: SaveOutcome) {
         self.tell(|s| s.saved(request, outcome));
+    }
+
+    /// The answer to an [`Action::Tool`]: `result` with `Done`.
+    pub fn tool_done(&mut self, request: RequestId, outcome: ToolOutcome, result: Vec<u8>) {
+        self.tell(|s| s.tool_done(request, outcome, result));
     }
 
     /// Tells the plug-in to end, and ends it when it has not after [`QUIT_GRACE`]. Nothing it sends from now on counts;

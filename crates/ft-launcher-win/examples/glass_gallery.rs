@@ -921,6 +921,7 @@ mod store {
             hand_made: false,
             place: String::new(),
             may_run: true,
+            app: None,
             update: None,
         }
     }
@@ -1007,6 +1008,7 @@ mod store {
                     panel: true,
                     background: made.id == "roon",
                     icon: None,
+                    app: None,
                     page,
                     package: PackageFile {
                         url: format!("{RELEASES}/download/t/{}.zip", made.id),

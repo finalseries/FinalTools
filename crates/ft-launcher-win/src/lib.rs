@@ -6,6 +6,7 @@ mod backup_dialogs;
 /// Compile-time base64, for the committed brand assets.
 pub mod base64;
 pub mod centre;
+pub mod composio;
 mod backup_disk;
 pub mod copy;
 pub mod dialogs;

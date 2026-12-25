@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use ft_common::matcher::Matcher;
 use ft_common::name::IndexedName;
 use ft_common::text::Query;
+use ft_plugin_core::manifest::App;
 use ft_plugin_core::version::Version;
 use ft_plugin_store::catalog::{self, Standing};
 use ft_plugin_store::index::Entry;
@@ -129,13 +130,15 @@ pub struct InstalledNow {
     pub place: String,
     /// False for one made by hand that the person has not allowed yet: it is not started.
     pub may_run: bool,
+    /// The service of the person's it works with, and what it does there.
+    pub app: Option<App>,
     /// The index's entry for a newer version: what an update would install.
     pub update: Option<Entry>,
 }
 
 impl InstalledNow {
     /// Whether its keyword brings it up.
-    fn opens(&self) -> bool {
+    pub(super) fn opens(&self) -> bool {
         self.panel && self.may_run && self.enabled == Some(true)
     }
 }
@@ -476,12 +479,12 @@ pub fn choose_installed(id: &str) {
 }
 
 /// Whether the app connects at all.
-fn may_connect(now: &PluginsNow) -> bool {
+pub(super) fn may_connect(now: &PluginsNow) -> bool {
     now.store_allowed && now.offline.is_none()
 }
 
 /// Whether a network step may start now: the switch on, a build that connects, no step under way.
-fn can_connect(now: &PluginsNow) -> bool {
+pub(super) fn can_connect(now: &PluginsNow) -> bool {
     may_connect(now) && now.busy.is_none()
 }
 
@@ -505,9 +508,14 @@ fn starts_to_stay(now: &PluginsNow, entry: &Entry) -> bool {
     runs_now.any(|b| catalog::moves_to_background(b, entry))
 }
 
+/// Whether an update to `entry` does more with a service of the person's than they agreed to when the one here was installed.
+fn asks_for_more(now: &PluginsNow, entry: &Entry) -> bool {
+    installed_of(now, &entry.id).is_some_and(|p| catalog::asks_for_more(p.app.as_ref(), entry))
+}
+
 /// How an entry stands against the installed list as the app shows it. A folder that does not load has no version: its
 /// entry is a reinstall, never an update.
-fn standing(now: &PluginsNow, e: &Entry) -> Standing {
+pub(super) fn standing(now: &PluginsNow, e: &Entry) -> Standing {
     catalog::standing(e, installed_of(now, &e.id).map(|p| p.version), broken_of(now, &e.id).is_some())
 }
 
@@ -528,7 +536,7 @@ fn shown_entry(l: &Live) -> Option<&Entry> {
 }
 
 /// Why this build cannot install an entry that stands so.
-fn cannot(standing: &Standing) -> &'static str {
+pub(super) fn cannot(standing: &Standing) -> &'static str {
     match standing {
         Standing::NeedsNewerHost => text::NEEDS_NEWER,
         Standing::NotUpdated => text::NOT_UPDATED,
@@ -566,14 +574,19 @@ fn reinstall_entry<'a>(now: &'a PluginsNow, id: &str) -> Option<&'a Entry> {
 }
 
 /// The one line about a plug-in.
-fn summary(e: &Entry) -> &str {
+pub(super) fn summary(e: &Entry) -> &str {
     e.page.as_ref().map_or(&e.description, |p| &p.summary)
 }
 
 /// The picture of plug-in `id`: the store's, else its own.
 fn icon(l: &Live, id: &str) -> Option<Picture> {
-    let listed = l.entries.iter().find(|e| e.id == id).and_then(|e| e.page.as_ref()?.icon.as_ref());
-    listed.and_then(|i| l.now.pictures.get(&i.sha256)).or_else(|| l.now.icons.get(id)).cloned()
+    picture(&l.now, l.entries.iter().find(|e| e.id == id), id)
+}
+
+/// The same, for one the store lists as `entry`.
+pub(super) fn picture(now: &PluginsNow, entry: Option<&Entry>, id: &str) -> Option<Picture> {
+    let listed = entry.and_then(|e| e.page.as_ref()?.icon.as_ref());
+    listed.and_then(|i| now.pictures.get(&i.sha256)).or_else(|| now.icons.get(id)).cloned()
 }
 
 /// The installed plug-ins the column shows: those an update waits for, then the others, the folders that do not load
@@ -626,10 +639,11 @@ fn ask(id: &str) {
     }
 }
 
-/// 更新 or 重新安装 pressed on 已安装, where what it does stands beside it: at once, unless it starts to run all the time.
+/// 更新 or 重新安装 pressed on 已安装, where what it does stands beside it: at once, unless it starts to run all the time or
+/// does more with a service of the person's.
 fn update(entry: Option<Entry>) {
     let Some(e) = entry else { return };
-    if with_live(|l| starts_to_stay(&l.now, &e)).unwrap_or(false) {
+    if with_live(|l| starts_to_stay(&l.now, &e) || asks_for_more(&l.now, &e)).unwrap_or(false) {
         ask(&e.id);
     } else {
         act(PluginsAct::Install { id: e.id, version: e.version });
@@ -866,7 +880,7 @@ fn save_keywords(id: &str) {
 }
 
 /// Why the list is not a fresh one, or none; true for a line to show as a warning.
-fn store_status(now: &PluginsNow) -> Option<(String, bool)> {
+pub(super) fn store_status(now: &PluginsNow) -> Option<(String, bool)> {
     if let Some(why) = &now.offline {
         return Some((why.clone(), true));
     }
@@ -982,7 +996,7 @@ fn ware(l: &Live, e: &Entry, standing: &Standing) -> Ware {
     } else {
         installed_of(now, &e.id).map(|p| Act { label: if p.opens() { text::OPEN } else { text::MANAGE }.into(), strong: false, enabled: true })
     };
-    Ware { key: e.id.clone(), picture: icon(l, &e.id), name: e.name.clone(), line, tone, end }
+    Ware { key: e.id.clone(), picture: icon(l, &e.id), icon: None, name: e.name.clone(), line, tone, end }
 }
 
 /// What a step does with a plug-in, or what the last one came to: how to open one that was installed.
@@ -1103,6 +1117,9 @@ fn asks(l: &Live) -> Option<Sheet> {
         texts.push(kit::warn(&text::starts_to_stay(&e.name, &e.version)));
     } else if e.background {
         texts.push(kit::text(text::BACKGROUND));
+    }
+    if asks_for_more(&l.now, e) {
+        texts.push(kit::warn(&text::asks_for_more(&e.name, &e.version)));
     }
     texts.extend([kit::text(text::TRUST), kit::note(text::SOURCE)]);
     Some(Sheet::Ask {
@@ -1326,6 +1343,12 @@ pub(crate) mod tests {
         listed(id, version, background, serde_json::Value::Null)
     }
 
+    /// One that is an app of Gmail with `tools`.
+    pub(crate) fn app_entry(id: &str, version: &str, tools: &[&str]) -> Entry {
+        let app = App { service: "gmail".into(), tools: tools.iter().map(|t| t.to_string()).collect() };
+        Entry { app: Some(app), ..entry(id, version) }
+    }
+
     /// `echo` 0.2.0 with a page of its own: an icon and two screenshots.
     fn paged() -> Entry {
         let image = |name: &str, digit: &str| serde_json::json!({ "url": format!("{}/download/store-index/{name}.png", ft_plugin_store::RELEASES), "size": 9, "sha256": digit.repeat(64) });
@@ -1354,6 +1377,7 @@ pub(crate) mod tests {
             panel: true,
             background,
             icon: None,
+            app: None,
             page,
             package: ft_plugin_store::index::PackageFile { url: format!("{}/download/t/{id}.zip", ft_plugin_store::RELEASES), size: 10, sha256: "ab".repeat(32) },
         };
@@ -1361,7 +1385,7 @@ pub(crate) mod tests {
         ft_plugin_store::index::decode(&text, ft_plugin_store::RELEASES).unwrap().plugins.remove(0)
     }
 
-    fn installed_now(id: &str, version: &str) -> InstalledNow {
+    pub(crate) fn installed_now(id: &str, version: &str) -> InstalledNow {
         InstalledNow {
             id: id.into(),
             name: format!("{id} tool"),
@@ -1379,6 +1403,7 @@ pub(crate) mod tests {
             hand_made: false,
             place: "1".into(),
             may_run: true,
+            app: None,
             update: None,
         }
     }
@@ -2073,6 +2098,26 @@ pub(crate) mod tests {
                 refresh();
                 click(ids::INSTALL);
                 assert_eq!((asked(), asking()), (vec![], None));
+            });
+        }
+    }
+
+    /// An app's update asks first only when it does more with the service than the version here.
+    #[test]
+    fn an_update_that_does_more_with_a_service_says_so_and_asks_first() {
+        let had = App { service: "gmail".into(), tools: vec!["A".into()] };
+        for (tools, asks) in [(&["A", "B"][..], true), (&["A"], false)] {
+            let newer = app_entry("mail", "0.2.0", tools);
+            let said = text::asks_for_more("mail tool", &newer.version);
+            let n = PluginsNow { index: ready(vec![newer.clone()]), installed: vec![InstalledNow { app: Some(had.clone()), update: Some(newer), ..installed_now("mail", "0.1.0") }], ..now() };
+            with_fake(n, move || {
+                enter(PageId::PluginsInstalled);
+                click(ids::UPDATE);
+                assert_eq!((says(&said), asked().len()), (usize::from(asks), usize::from(!asks)));
+                if asks {
+                    click(ids::INSTALL);
+                    assert_eq!(asked(), [install_of("mail", "0.2.0")]);
+                }
             });
         }
     }
