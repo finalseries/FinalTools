@@ -138,7 +138,7 @@ photo taken on its side has its sides exchanged.
 | A PNG, JPEG or GIF on the clipboard | the same. It is no file, so only its pixels are limited (REQ-1121) |
 | A bitmap on the clipboard, also our own screenshots | is read as the clipboard history reads it, and kept as a PNG |
 | A folder, or a drawing in SVG | refused as not supported |
-| The program ends while pictures are read | they are left out: no note has them. Saving does not wait for them |
+| The program ends while pictures are read | they are left out: no note has them. Neither saving nor the end waits for them, as a file on a network can take long |
 
 ### For the next stages
 
@@ -176,6 +176,7 @@ The rest is as in the text fields of the other windows. `Tab` and `Esc` are left
 | Files, text and a picture on the clipboard at once | files first, then text that is not blank, then the picture, as in the clipboard history (REQ-216 to REQ-218) |
 | Files that are dropped | go after the line under the pointer, which a line shows meanwhile. They go in while an input method composes, too |
 | Pictures that come in after the user went on | go after the line they were meant for, wherever it is now, or after the caret's when it is gone. The caret, what is selected and what is in sight stay. Without anything done since, not even scrolling, the caret goes to after them |
+| Two are asked for at one place before the first has come | they stand in the order they were asked for, with the caret after the last one |
 | Pictures that come in while lines are selected | after the last one, so that typing does not take them away |
 | A press beside a picture | the caret goes there. A press on it selects it, and does not scroll |
 | A picture copied alone | goes on the clipboard as a picture. Pasted in the program it is the same file again |

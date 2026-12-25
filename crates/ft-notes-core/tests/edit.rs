@@ -501,6 +501,49 @@ fn req_1116_pictures_come_after_the_line_they_were_meant_for() {
     assert_eq!(show(&e), ["a|", "b", "<7>"]);
 }
 
+/// Two are asked for before the first has come. They stand in the order they were asked for, however long each took.
+#[test]
+fn req_1116_pictures_for_one_place_keep_their_order() {
+    type Act = fn(&mut Editor);
+    let cases: [(Act, &[&str]); 5] = [
+        (|_| (), &["a", "<1>", "<2>", "<3>", "<4>|", "b"]),
+        (
+            |e| e.select(Selection::at(Pos::new(0, 0))),
+            &["|a", "<1>", "<2>", "<3>", "<4>", "b"],
+        ),
+        (
+            |e| e.select(Selection::new(Pos::new(0, 0), Pos::new(3, 1))),
+            &["^a", "<1>", "<2>", "b|", "<3>", "<4>"],
+        ),
+        // The first ones are elsewhere now, or gone.
+        (
+            |e| {
+                e.select(Selection::new(Pos::new(1, 0), Pos::new(2, 1)));
+                e.move_down();
+                e.select(Selection::at(Pos::new(0, 0)));
+            },
+            &["|a", "<3>", "<4>", "b", "<1>", "<2>"],
+        ),
+        (|e| assert!(e.undo()), &["a|", "<3>", "<4>", "b"]),
+    ];
+    for (act, after) in cases {
+        let mut e = editor(&["a|", "b"]);
+        let spots = [e.spot(), e.spot(), e.spot()];
+        e.insert_pictures(spots[0], vec![picture(1), picture(2)])
+            .unwrap();
+        act(&mut e);
+        e.insert_pictures(spots[1], vec![picture(3)]).unwrap();
+        e.insert_pictures(spots[2], vec![picture(4)]).unwrap();
+        assert_eq!(show(&e), after);
+    }
+    // One that is asked for afterwards goes where it says.
+    let mut e = editor(&["a|", "b"]);
+    e.insert_pictures(e.spot(), vec![picture(1)]).unwrap();
+    e.insert_pictures(e.spot_after(0), vec![picture(2)])
+        .unwrap();
+    assert_eq!(show(&e), ["a", "<2>|", "<1>", "b"]);
+}
+
 #[test]
 fn a_copied_part_without_the_pictures_that_are_gone() {
     let part = editor(&["^a", "<7>", "<8>", "b|"]).copy();

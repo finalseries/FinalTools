@@ -182,7 +182,9 @@ impl Album {
         let bytes = |kept: &Kept| kept.sheet.as_ref().map_or(0, |sheet| sheet.bytes());
         let mut all: usize = self.kept.values().map(bytes).sum();
         while all > BUDGET {
-            let old = self.kept.iter().filter(|(_, k)| k.seen < self.frame);
+            // That one is missing takes no room, and has to be known for the space it is given.
+            let old = |kept: &Kept| kept.sheet.is_some() && kept.seen < self.frame;
+            let old = self.kept.iter().filter(|(_, k)| old(k));
             let Some(oldest) = old.min_by_key(|(_, k)| k.seen).map(|(d, _)| *d) else {
                 return;
             };
@@ -356,15 +358,18 @@ mod tests {
 
         // More than there is room for, while all of it is in sight.
         let all = 0..fits as u8 + 3;
+        let missing = picture(200, 4, 3);
+        album.take(&missing, None);
         album.begin();
         for n in all {
             album.take(&picture(n, side, side), Some(empty()));
         }
         album.forget_old();
-        assert_eq!(album.kept.len(), fits + 3);
+        assert_eq!(album.kept.len(), fits + 3 + 1);
         album.begin();
         album.forget_old();
-        assert_eq!(album.kept.len(), fits);
+        assert_eq!(album.kept.len(), fits + 1);
+        assert!(album.is_missing(&missing));
     }
 
     #[test]

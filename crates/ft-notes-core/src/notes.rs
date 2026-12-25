@@ -62,7 +62,7 @@ impl Job {
 enum Content {
     Kept(Vec<Line>),
     /// Shown since the window was opened: its undo steps are kept until the window closes (REQ-1113).
-    Open(Editor),
+    Open(Box<Editor>),
 }
 
 impl Content {
@@ -175,7 +175,7 @@ impl Notes {
     pub fn create(&mut self, folder: Option<FolderId>, now: Now) -> NoteId {
         let id = self.unused_id();
         let editor = Editor::blank(self.line_ids());
-        self.insert(id, folder, Content::Open(editor), now);
+        self.insert(id, folder, Content::Open(Box::new(editor)), now);
         id
     }
 
@@ -229,7 +229,7 @@ impl Notes {
         let new_id = self.line_ids();
         let content = self.contents.get_mut(&id)?;
         if let Content::Kept(lines) = content {
-            *content = Content::Open(Editor::open(std::mem::take(lines), new_id));
+            *content = Content::Open(Box::new(Editor::open(std::mem::take(lines), new_id)));
         }
         match content {
             Content::Open(editor) => Some(editor),
@@ -273,7 +273,7 @@ impl Notes {
         for content in self.contents.values_mut() {
             if let Content::Open(editor) = content {
                 let blank = Editor::blank(Box::new(|| [0; 16]));
-                *content = Content::Kept(std::mem::replace(editor, blank).into_lines());
+                *content = Content::Kept(std::mem::replace(&mut **editor, blank).into_lines());
                 self.sweep.wanted = true;
             }
         }

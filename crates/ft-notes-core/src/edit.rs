@@ -7,6 +7,7 @@
 //! An undo step keeps only what it changed, not the note, so every step can be kept while the window is open
 //! (REQ-1113).
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::fragment::{Fragment, Piece};
@@ -65,14 +66,21 @@ impl Selection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spot {
     line: LineId,
-    /// The caret goes to after the pictures if the note and what is selected are still these.
-    seen: Option<(u64, Selection)>,
+    seen: Seen,
+    /// The caret goes to after the pictures if the note and what is selected are still as they were seen.
+    caret: bool,
 }
+
+/// A version of the note, and what was selected in it.
+type Seen = (u64, Selection);
 
 impl Spot {
     /// The same line, and the caret stays where it is.
     pub fn without_caret(self) -> Spot {
-        Spot { seen: None, ..self }
+        Spot {
+            caret: false,
+            ..self
+        }
     }
 }
 
@@ -135,6 +143,10 @@ pub struct Editor {
     open: bool,
     written: bool,
     revision: u64,
+    /// The lines that [`Editor::insert_pictures`] made: the line of their spot, and the version of the note they came with.
+    arrived: HashMap<LineId, (LineId, u64)>,
+    /// The caret was last brought along by pictures: from what was seen when they were asked for to what is now.
+    followed: Option<(Seen, Seen)>,
     new_id: NewId,
 }
 
@@ -162,6 +174,8 @@ impl Editor {
             open: false,
             written: true,
             revision: 0,
+            arrived: HashMap::new(),
+            followed: None,
             new_id,
         }
     }
@@ -442,7 +456,8 @@ impl Editor {
     pub fn spot_after(&self, line: usize) -> Spot {
         Spot {
             line: self.lines[line.min(self.lines.len() - 1)].id,
-            seen: Some((self.revision, self.selection)),
+            seen: (self.revision, self.selection),
+            caret: true,
         }
     }
 
@@ -450,7 +465,8 @@ impl Editor {
     /// line is gone. What is selected stays. The answer is where the new lines are.
     ///
     /// When the user has done something since the spot was taken, the caret and what is selected stay with their
-    /// lines, and the pictures do not get between the selected ones.
+    /// lines, and the pictures do not get between the selected ones. Other pictures that came in for the same spot are
+    /// nothing the user has done. These go after them, as they were asked for later.
     pub fn insert_pictures(
         &mut self,
         spot: Spot,
@@ -462,11 +478,17 @@ impl Editor {
         if count == 0 {
             return Ok(at..at);
         }
-        let follows = spot.seen == Some((self.revision, self.selection));
+        let now = (self.revision, self.selection);
+        let follows = spot.caret && (spot.seen == now || self.followed == Some((spot.seen, now)));
         let (from, to) = self.selection.ends();
         if !follows && from.line < at && at <= to.line {
             at = to.line + 1;
         }
+        let since = |line: &Line| {
+            let arrived = self.arrived.get(&line.id);
+            arrived.is_some_and(|(line, with)| *line == spot.line && *with > spot.seen.0)
+        };
+        at += self.lines[at..].iter().take_while(|l| since(l)).count();
         self.step(None, |e, out| {
             let new = pictures.into_iter().map(|p| e.new_picture(p)).collect();
             e.change_lines(out, at, at, new);
@@ -477,6 +499,10 @@ impl Editor {
             };
         })?;
         self.written = true;
+        for line in &self.lines[at..at + count] {
+            self.arrived.insert(line.id, (spot.line, self.revision));
+        }
+        self.followed = follows.then_some((spot.seen, (self.revision, self.selection)));
         Ok(at..at + count)
     }
 
