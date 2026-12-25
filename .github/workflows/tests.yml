@@ -1,11 +1,11 @@
-# The headless tests. A required check, so that a pull request can merge without a person running them.
-# The desktop tests (feature `desktop-tests`) and the installer tests (Inno Setup) stay local: docs/releasing.md.
+# CI EXPERIMENT (not for merging): the headless tests under several build and run variants, side by side, to
+# measure them on the real runners. The real workflow is on main.
 name: tests
 on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]              # also fills the build cache that pull requests read
+    branches: [main]
 permissions:
   contents: read
 concurrency:
@@ -14,17 +14,16 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: 1.100.0       # rust-version in Cargo.toml
   CARGO_TERM_COLOR: never
-  # The crates of the first two groups. The group "rest" tests every other crate of the workspace, so a new crate is
-  # tested without a change here.
   CLIPBOARD: ft-clip-win
   LAUNCHER: ft-launcher-core ft-launcher-win
 
 jobs:
   group:
     strategy:
-      fail-fast: false            # like --no-fail-fast: one run shows every failure
+      fail-fast: false
       matrix:
         group: [clipboard, launcher, rest]
+        variant: [base, nodebug, lines, rustlld, lldlink, par]
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -33,14 +32,39 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+      - name: Variant
+        env:
+          VARIANT: ${{ matrix.variant }}
+          GROUP: ${{ matrix.group }}
+        run: |
+          $lines = switch ($env:VARIANT) {
+            'base'    { @() }
+            'nodebug' { @('CARGO_PROFILE_DEV_DEBUG=0', 'CARGO_PROFILE_TEST_DEBUG=0') }
+            'lines'   { @('CARGO_PROFILE_DEV_DEBUG=line-tables-only', 'CARGO_PROFILE_TEST_DEBUG=line-tables-only') }
+            'rustlld' {
+              $bin = Join-Path (rustc --print sysroot) 'lib\rustlib\x86_64-pc-windows-msvc\bin'
+              Get-ChildItem $bin | ForEach-Object { Write-Host $_.FullName }
+              "$bin" >> $env:GITHUB_PATH
+              @('CARGO_PROFILE_DEV_DEBUG=0', 'CARGO_PROFILE_TEST_DEBUG=0', 'RUSTFLAGS=-Clinker=rust-lld')
+            }
+            'lldlink' {
+              Get-Command lld-link -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.Source }
+              @('CARGO_PROFILE_DEV_DEBUG=0', 'CARGO_PROFILE_TEST_DEBUG=0', 'RUSTFLAGS=-Clinker=lld-link')
+            }
+            'par'     { @('CARGO_PROFILE_DEV_DEBUG=0', 'CARGO_PROFILE_TEST_DEBUG=0') }
+            default   { throw "unknown variant: $env:VARIANT" }
+          }
+          $lines | ForEach-Object { Write-Host $_; $_ >> $env:GITHUB_ENV }
+          # The base variant reads main's cache; every other one has its own (its environment differs anyway).
+          $key = if ($env:VARIANT -eq 'base') { $env:GROUP } else { "$env:GROUP-$env:VARIANT" }
+          "CACHE_KEY=$key" >> $env:GITHUB_ENV
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors | Format-List
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.group }}  # the groups build different crates
+          key: ${{ env.CACHE_KEY }}
           cache-on-failure: true
-      # Skipped by name: it reads the Calculator app of the machine, and the runner's Windows Server has none.
-      # Not in bash: Git Bash turns on the administrator's backup privilege, the tests inherit it, and a folder that a
-      # test makes unreadable can then still be read.
       - name: Crates
+        if: ${{ matrix.variant != 'par' }}
         env:
           GROUP: ${{ matrix.group }}
         run: |
@@ -53,11 +77,28 @@ jobs:
           Write-Host "crates: $crates"
           cargo test --locked --no-fail-fast @crates -- --skip src13_packaged_calculator_has_name_and_icon
       - name: Launcher binary and version resource
-        if: ${{ !cancelled() && matrix.group == 'launcher' }}
+        if: ${{ !cancelled() && matrix.group == 'launcher' && matrix.variant != 'par' }}
         run: cargo test --locked --no-fail-fast -p finaltools --bin finaltools --test version_resource
+      - name: Crates, side by side
+        if: ${{ matrix.variant == 'par' }}
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          $clipboard = (-split $env:CLIPBOARD | ForEach-Object { "-p $_" }) -join ' '
+          $launcher = (-split $env:LAUNCHER | ForEach-Object { "-p $_" }) -join ' '
+          $rest = '--workspace ' + ((-split "finaltools $env:CLIPBOARD $env:LAUNCHER" | ForEach-Object { "--exclude $_" }) -join ' ')
+          $builds = switch ($env:GROUP) {
+            'clipboard' { @($clipboard) }
+            'launcher'  { @($launcher, '-p finaltools --bin finaltools --test version_resource') }
+            'rest'      { @($rest) }
+            default     { throw "unknown group: $env:GROUP" }
+          }
+          .github/ci/test-group.ps1 -Builds $builds -Parallel 4 `
+            -TestArgs '--skip', 'src13_packaged_calculator_has_name_and_icon' `
+            -SerialPackages ft-clip-win, ft-screenshot `
+            -Independent 'ft-clip-win/kill', 'ft-clip-win/store_files', 'ft-clip-win/picture_check_cost' `
+            -First 'ft-clip-win/kill', 'ft-launcher-core/named', 'ft-launcher-win/failures', 'ft-launcher-win/headless', 'ft-launcher-core/answers', 'ft-clip-core/differential', 'ft-prefs-core/guard_props'
 
-  # The required check. GitHub counts a skipped required job as passed, and a job is skipped when one it needs fails.
-  # So this one always runs, and passes only when every group passed. Never remove or narrow its "if:".
   tests:
     needs: group
     if: ${{ always() }}
