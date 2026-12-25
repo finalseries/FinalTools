@@ -24,7 +24,7 @@ pub(crate) const CHIP_MAX: f32 = 160.0;
 const CHIP_PAD: f32 = 8.0;
 const CHIP_FONT: f32 = 12.0;
 /// The hint at the end of the row: its widest.
-const HINT_MAX: f32 = 200.0;
+pub(crate) const HINT_MAX: f32 = 200.0;
 /// The × of a chip: the width of the box that takes the click, and its glyph in [`GLYPH_FONT`].
 const CHIP_CLOSE: f32 = 24.0;
 const CLOSE_GLYPH: &str = "\u{E711}";

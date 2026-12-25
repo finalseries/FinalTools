@@ -242,7 +242,7 @@ enum Phase {
     /// A click so far.
     Pressed,
     Moving,
-    /// Esc gave it up; the button is still down.
+    /// A key gave it up, or the icons became others under it; the button is still down.
     GivenUp,
 }
 
@@ -318,6 +318,14 @@ impl Shared {
         self.over.set(None);
         self.drag.set(None);
     }
+
+    /// The press on an icon comes to nothing, and the icons stand as they did; true when one was on its way. A drag
+    /// counts places, so it ends with whatever may put other icons on them.
+    fn give_up_drag(&self) -> bool {
+        let Some(d) = self.drag.get() else { return false };
+        self.drag.set(Some(Drag { to: d.from, phase: Phase::GivenUp, ..d }));
+        d.phase == Phase::Moving
+    }
 }
 
 pub struct InputWindow {
@@ -329,6 +337,8 @@ pub struct InputWindow {
     chip: bool,
     /// Pinned icons are drawn: what takes the left and right keys on an empty box.
     pins: bool,
+    /// The names of the pinned icons as the host had them for the last frame.
+    pin_names: Vec<String>,
     /// The box each result line of the last frame was drawn in.
     frames: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     /// The plug-in panel's state, kept by component id across trees; empty while no panel is open.
@@ -462,7 +472,7 @@ impl InputWindow {
             }
         });
         let panel = Panel::new(field.focus_handle(cx), cx);
-        InputWindow { host, shared, field, logo: None, chip: false, pins: false, frames: Rc::default(), panel, panel_tree: None, panel_kept: false, entered: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, pins: false, pin_names: Vec::new(), frames: Rc::default(), panel, panel_tree: None, panel_kept: false, entered: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -491,14 +501,15 @@ impl InputWindow {
         }
         let m = event.keystroke.modifiers;
         let held = event.is_held;
-        if !held {
-            self.spent = None;
-            if let Some(d) = self.shared.drag.get().filter(|d| d.phase == Phase::Moving && event.keystroke.key == "escape") {
-                self.shared.drag.set(Some(Drag { to: d.from, phase: Phase::GivenUp, ..d }));
+        if self.shared.give_up_drag() {
+            cx.notify();
+            if event.keystroke.key == "escape" {
                 cx.stop_propagation();
-                cx.notify();
                 return;
             }
+        }
+        if !held {
+            self.spent = None;
         } else if self.spent.as_ref() == Some(&event.keystroke.key) {
             cx.stop_propagation();
             return;
@@ -865,6 +876,11 @@ impl Render for InputWindow {
         }
         let panel = scene.panel.as_ref().map(|p| self.panel.render(p, &self.host, &t, window, cx));
         let width = f32::from(client.width);
+        let names = || scene.lines.iter().flat_map(|l| if let Line::Pins { icons, .. } = l { icons.as_slice() } else { &[] }).map(|p| &p.name);
+        if !names().eq(&self.pin_names) {
+            self.pin_names = names().cloned().collect();
+            self.shared.give_up_drag();
+        }
         let drag = self.shared.drag.get().filter(|d| d.phase == Phase::Moving);
         if let Some(d) = drag {
             put(&mut scene.lines, d.from, d.to);
@@ -902,7 +918,11 @@ impl Render for InputWindow {
             Some((_, p)) => Some((if p.selected { "Enter" } else { "" }, p.name.clone())),
             None => pins.find(|(_, p)| p.selected).map(|(_, p)| ("Enter", p.name.clone())),
         };
-        let hint = scene.hint.clone().or(pin_named);
+        // The icons have no other name on the screen, so theirs shows in a narrow window too, cut to half the row at most.
+        let hint = match (&scene.hint, pin_named) {
+            (Some((key, does)), _) => with_logo.then(|| bar::hint(&t, key, does)),
+            (None, named) => named.map(|(key, name)| bar::hint(&t, key, &name).max_w(px(bar::HINT_MAX.min((width - 2.0 * MARGIN) / 2.0)))),
+        };
         let mouse = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
@@ -925,7 +945,7 @@ impl Render for InputWindow {
                         }
                     }
                 });
-                let (moved, at, rows, frames) = (shared.clone(), line_at.clone(), rows_for_place, for_place);
+                let (moved, at, rows, frames) = (shared.clone(), line_at.clone(), rows_for_place.clone(), for_place.clone());
                 window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, _| {
                     if phase != DispatchPhase::Capture {
                         return;
@@ -952,7 +972,7 @@ impl Render for InputWindow {
                         window.refresh();
                     }
                 });
-                let (host, at) = (mouse_host.clone(), line_at);
+                let (host, at, rows, frames) = (mouse_host.clone(), line_at, rows_for_place, for_place);
                 window.on_mouse_event(move |e: &MouseUpEvent, phase, window, _| {
                     if phase != DispatchPhase::Capture {
                         return;
@@ -963,13 +983,17 @@ impl Render for InputWindow {
                             // A drag is no click, wherever it ends.
                             Some(d) => {
                                 host.event(InputEvent::LeftUp { line: None, cell: None });
-                                if d.to != d.from {
-                                    host.event(InputEvent::PinDragged { from: d.from, to: d.to });
+                                // Where it was let go counts, which no move need have told.
+                                let to = rows.place(&frames.borrow(), e.position).filter(|to| d.phase == Phase::Moving && *to != d.from);
+                                if let Some(to) = to {
+                                    host.event(InputEvent::PinDragged { from: d.from, to });
                                 }
                                 window.refresh();
                             }
                             None => host.event(InputEvent::LeftUp { line, cell }),
                         },
+                        // While an icon is dragged the others are drawn where they do not stand yet.
+                        MouseButton::Right if shared.drag.get().is_some_and(|d| d.phase != Phase::Pressed) => {}
                         MouseButton::Right => host.event(InputEvent::RightUp { line, cell }),
                         _ => {}
                     }
@@ -1001,7 +1025,7 @@ impl Render for InputWindow {
             .children(logo.map(|p| bar::logo(&p, move || logo_host.event(InputEvent::LogoClicked))))
             .children(scene.chip.as_ref().map(|label| bar::chip(&t, label, scene.chip_close.then_some(move || chip_host.event(InputEvent::ChipClosed)))))
             .child(bar::field(&t, &self.field, cx))
-            .children(hint.as_ref().filter(|_| with_logo).map(|(key, does)| bar::hint(&t, key, does)));
+            .children(hint);
 
         div()
             .id("ft-input-window")
@@ -1162,6 +1186,12 @@ mod tests {
                     let pick = line.zip(cell).and_then(|(l, c)| self.session.borrow().view().pick_at_cell(l, c));
                     if let Some(n) = pick {
                         self.tell(Event::RowClicked(n));
+                    }
+                }
+                InputEvent::RightUp { line, cell } => {
+                    let pick = line.zip(cell).and_then(|(l, c)| self.session.borrow().view().pick_at_cell(l, c));
+                    if let Some(n) = pick {
+                        self.tell(Event::RowMenu(n));
                     }
                 }
                 _ => {}
@@ -1363,11 +1393,63 @@ mod tests {
         assert_eq!(host.rows(), ["[4.txt]", "2.txt", "3.txt", "1.txt"]);
         assert_eq!(opened(&host), 0, "no drag opens anything");
         assert!(host.session.borrow().visible(), "Esc gave the drag up, not the window");
+        // Let go far away without a move that told it.
+        cx.simulate_mouse_down(first, MouseButton::Left, none);
+        cx.simulate_mouse_move(third, Some(MouseButton::Left), none);
+        cx.simulate_mouse_up(third + point(px(0.0), px(3.0 * LINE_HEIGHT)), MouseButton::Left, none);
+        assert_eq!(host.rows(), ["[4.txt]", "2.txt", "3.txt", "1.txt"]);
 
         cx.simulate_click(second + point(px(PIN_CELL / 2.0), px(0.0)), none);
         assert_eq!(opened(&host), 0, "between two icons");
         cx.simulate_click(second, none);
         assert_eq!(opened(&host), 1);
+    }
+
+    /// A drag counts places: what changes which icons stand on them ends it, and nothing else is moved instead. While it
+    /// goes on, a right click has no icon to be on.
+    #[gpui::test]
+    fn a_drag_ends_when_the_icons_change_under_it(cx: &mut TestAppContext) {
+        let (host, shared, window) = pinned(cx, 4);
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let none = Modifiers::none();
+        let key = |n: usize| ft_launcher_core::catalog::EntryKey::for_user_item(&format!(r"D:\{n}.txt"));
+        let [first, third] = [0, 2].map(|k| icon(cx, 0, k, 4));
+        let start = |cx: &mut gpui::VisualTestContext| {
+            cx.simulate_mouse_down(first, MouseButton::Left, none);
+            cx.simulate_mouse_move(third, Some(MouseButton::Left), none);
+            assert_eq!(shared.drag.get().map(|d| (d.to, d.phase)), Some((2, Phase::Moving)));
+        };
+        start(cx);
+        cx.simulate_mouse_down(third, MouseButton::Right, none);
+        cx.simulate_mouse_up(third, MouseButton::Right, none);
+        assert!(!host.asked().iter().any(|e| matches!(e, Effect::ShowMenu { .. })), "the menu of the icon that stood there");
+        cx.simulate_mouse_up(first, MouseButton::Left, none);
+        assert_eq!(host.rows(), ["[1.txt]", "2.txt", "3.txt", "4.txt"]);
+
+        start(cx);
+        cx.simulate_keystrokes("ctrl-shift-right");
+        cx.simulate_mouse_up(third, MouseButton::Left, none);
+        assert_eq!(host.rows(), ["2.txt", "[1.txt]", "3.txt", "4.txt"], "the key's move alone");
+
+        start(cx);
+        cx.simulate_keystrokes("ctrl-p");
+        cx.simulate_mouse_up(third, MouseButton::Left, none);
+        let shown = |host: &SessionHost| host.rows().iter().map(|r| r.trim_matches(['[', ']']).to_string()).collect::<Vec<_>>();
+        assert_eq!(shown(&host), ["2.txt", "3.txt", "4.txt"], "the key's unpinning alone");
+
+        // Something else than a key of this window unpins one.
+        let [first, second] = [0, 1].map(|k| icon(cx, 0, k, 3));
+        cx.simulate_mouse_down(first, MouseButton::Left, none);
+        cx.simulate_mouse_move(second, Some(MouseButton::Left), none);
+        host.tell(Event::Command(Command::Unpin(key(2))));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(second, MouseButton::Left, none);
+        assert_eq!(shown(&host), ["3.txt", "4.txt"]);
+        let first = icon(cx, 0, 0, 2);
+        cx.simulate_mouse_down(first, MouseButton::Right, none);
+        cx.simulate_mouse_up(first, MouseButton::Right, none);
+        assert!(host.asked().iter().any(|e| matches!(e, Effect::ShowMenu { .. })), "with no drag the icon has its menu");
     }
 
     /// The end of the input row names the selected icon with the key that opens it, and the one under the pointer.
@@ -1386,6 +1468,12 @@ mod tests {
         assert!(over.size.width < selected.size.width, "Enter does not open it: {over:?} {selected:?}");
         cx.simulate_mouse_move(point(px(20.0), px(INPUT_HEIGHT + 4.0)), None, Modifiers::none());
         assert_eq!(shared.over.get(), None);
+
+        // Too narrow for the logo: the icons' names are nowhere else.
+        cx.simulate_resize(size(px(200.0), px(400.0)));
+        cx.run_until_parked();
+        let narrow = cx.debug_bounds("ft-hint").expect("the selected icon is named in a narrow window");
+        assert!(narrow.size.width > px(0.0) && narrow.right() <= px(200.0 - MARGIN) && narrow.left() >= px(100.0), "{narrow:?}");
     }
 
     /// The empty box says what it searches while it is the launcher's own, and nothing while it is a plug-in's.

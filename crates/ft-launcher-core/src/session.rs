@@ -149,6 +149,20 @@ pub enum Pick<'a> {
     Extension(&'a ExtensionRow),
 }
 
+impl Pick<'_> {
+    /// The key it is pinned by; `None` for a content action, which cannot be pinned (03's REQ-305).
+    fn pin_key(&self) -> Option<EntryKey> {
+        match self {
+            Pick::Entry(r) => Some(r.entry.key.clone()),
+            Pick::Extension(r) => Some(r.extension.key.clone()),
+            Pick::Action(a) => match &a.action {
+                Action::Named(n) => Some(EntryKey::for_named(*n)),
+                Action::Content(_) => None,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     /// REQ-52. `loading` when some source has not been scanned yet (REQ-28).
@@ -1885,16 +1899,8 @@ impl Session {
         self.menu = None;
     }
 
-    /// The key pick `n` is pinned by; `None` for a content action, which cannot be pinned (03's REQ-305).
     fn pin_key(&self, n: usize) -> Option<EntryKey> {
-        match self.view.pick(n)? {
-            Pick::Entry(r) => Some(r.entry.key.clone()),
-            Pick::Extension(r) => Some(r.extension.key.clone()),
-            Pick::Action(a) => match &a.action {
-                Action::Named(n) => Some(EntryKey::for_named(*n)),
-                Action::Content(_) => None,
-            },
-        }
+        self.view.pick(n)?.pin_key()
     }
 
     /// The person pins or unpins `key` in the window: the selection stays on it where it still shows, and a pin that
@@ -1931,7 +1937,7 @@ impl Session {
     /// Selects the pick of `key`; when none shows it, what stands now where pick `was` stood.
     fn select_key(&mut self, key: &EntryKey, was: Option<usize>) {
         let n = self.view.pick_count();
-        let found = (0..n).find(|&i| self.pin_key(i).as_ref() == Some(key));
+        let found = self.view.picks().position(|(_, p)| p.pin_key().as_ref() == Some(key));
         if let Some(s) = found.or(was.filter(|_| n > 0).map(|w| w.min(n - 1))) {
             self.view.selected = Some(s);
             self.view.reveal(self.visible_lines());
