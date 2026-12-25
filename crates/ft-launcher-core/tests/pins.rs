@@ -226,7 +226,7 @@ fn the_pin_key_leaves_other_picks_alone() {
 }
 
 fn drag(h: &mut Harness, name: &str, to: &str) -> Vec<Effect> {
-    let (key, to, stamp) = (h.key_of(name), h.key_of(to), h.s.view().pins_stamp());
+    let (key, to, stamp) = (h.key_of(name), h.key_of(to), h.s.pins_stamp());
     h.ev(Event::PinDragged { key, to, stamp })
 }
 
@@ -308,6 +308,21 @@ fn strs(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
 
+/// REQ-66: a pin past the display limit shows nothing new, and ends a drag that began before it all the same.
+#[test]
+fn a_drag_ends_with_a_pin_that_does_not_show() {
+    let mut h = with(&["A08", "A03"], &[]);
+    h.set(|s| s.pinned_limit = 2);
+    let (key, to, stamp) = (h.key_of("A08"), h.key_of("A03"), h.s.pins_stamp());
+    let past = h.key_of("A02");
+    h.ev(Event::Command(Command::Pin(past)));
+    assert_eq!(h.labels(Section::Pinned), ["A08", "A03"]);
+    h.ev(Event::PinDragged { key, to, stamp });
+    assert_eq!(h.labels(Section::Pinned), ["A08", "A03"]);
+    drag(&mut h, "A08", "A03");
+    assert_eq!(h.labels(Section::Pinned), ["A03", "A08"]);
+}
+
 /// What the pinned icons of these files say beside their names.
 fn told(paths: &[&str]) -> Vec<Option<String>> {
     let mut h = Harness::cat_a();
@@ -343,6 +358,20 @@ fn pins_of_one_name_are_told_apart() {
         few
     );
     assert_eq!(told(&[r"D:\n.txt", r"E:\n.txt"]), some(&[r"D:\…", r"E:\…"]));
+
+    // As much as surely shows of a name is the same, and what follows is not; or the name is short enough to be told by.
+    assert_eq!(
+        told(&[
+            r"D:\報告報告報告報告報告報告甲.txt",
+            r"D:\報告報告報告報告報告報告乙.txt",
+            r"D:\the same letters 1.txt",
+            r"D:\the same letters 2.txt"
+        ])
+        .iter()
+        .map(|t| t.as_ref().map(|t| t.contains(['甲', '乙'])))
+        .collect::<Vec<_>>(),
+        [Some(true), Some(true), None, None]
+    );
 
     let long = "the pictures of the journey ".repeat(6);
     let of = |end: &str| format!(r"D:\{long}{end}\n.txt");

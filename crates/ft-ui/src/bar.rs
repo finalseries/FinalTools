@@ -24,7 +24,9 @@ pub(crate) const CHIP_MAX: f32 = 160.0;
 const CHIP_PAD: f32 = 8.0;
 const CHIP_FONT: f32 = 12.0;
 /// The hint at the end of the row: its widest.
-pub(crate) const HINT_MAX: f32 = 200.0;
+const HINT_MAX: f32 = 200.0;
+/// The part of the hint that what tells a name from another may take.
+pub(crate) const HINT_DETAIL: f32 = 0.8;
 /// The × of a chip: the width of the box that takes the click, and its glyph in [`GLYPH_FONT`].
 const CHIP_CLOSE: f32 = 24.0;
 const CLOSE_GLYPH: &str = "\u{E711}";
@@ -112,7 +114,7 @@ pub(crate) fn chip(t: &Theme, label: &str, closed: Option<impl Fn() + 'static>) 
 }
 
 /// A key and what it does with the typed text or what it opens, at the end of the row; no key for what only the pointer
-/// is on. `detail` tells it from another of the same name, so it keeps its room and the name is cut before it is.
+/// is on. `detail` tells it from another that looks the same: it keeps its room, and the name is cut for it.
 pub(crate) fn hint(t: &Theme, key: &'static str, does: &str, detail: Option<&str>) -> Div {
     div()
         .debug_selector(|| "ft-hint".into())
@@ -130,7 +132,7 @@ pub(crate) fn hint(t: &Theme, key: &'static str, does: &str, detail: Option<&str
         .child(div().min_w_0().overflow_hidden().text_ellipsis().child(SharedString::from(does.to_string())))
         .children(detail.map(|d| {
             let text = SharedString::from(d.to_string());
-            div().debug_selector(|| "ft-hint-detail".into()).flex_none().max_w(relative(0.6)).overflow_hidden().text_ellipsis().child(text)
+            div().debug_selector(|| "ft-hint-detail".into()).flex_none().max_w(relative(HINT_DETAIL)).overflow_hidden().text_ellipsis().child(text)
         }))
 }
 

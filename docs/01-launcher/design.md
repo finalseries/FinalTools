@@ -316,8 +316,9 @@ leaves its layout to the implementation: with an empty box the first result line
 many as the window's width holds (15 at the default width), and more of them take the next line. The recent area stays
 one column under it. The arrows move as REQ-68 has it for a grid: left and right along a line of icons, up and down
 between lines, to the same place or the line's last. The left and right keys are the box's as soon as it holds a text.
-The end of the input row names the highlighted icon with the key that opens it, and the icon the pointer is on; pins of
-one name are told apart there by the folders only one of them is in (`…\a\…`), which are not cut before the name is.
+The end of the input row names the highlighted icon with the key that opens it, and the icon the pointer is on; pins
+whose names are the same, or the same as far as a long one shows, are told apart there by the part of the name or the
+folder that only one of them has (`…\a\…`), and the name is cut for it.
 Presses, drags and right clicks name the icon by its key, so they are on the icon that was drawn.
 
 - Pinning: 固定 in the item menu, or Ctrl+P on the highlighted row, which is also what unpins it. The highlight stays on

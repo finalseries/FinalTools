@@ -30,7 +30,7 @@ use ft_launcher_core::placement::{pins_left, slot_rect, window_height, PlaceInpu
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::{
     Action, ActionOutcome, ActionRow, ActionSettings, AllowAll, Attachment, Choice, Command, Confirm, Copied, Effect, Event, Failure, Key,
-    LaunchOutcome, Line, MenuItem, Notice, PastedPaths, Power, Rgb, Section, Session, Spot, Status, SummonGate, TargetState, Tool, WindowItem,
+    LaunchOutcome, Line, MenuItem, Notice, PastedPaths, Pick, Power, Rgb, Section, Session, Spot, Status, SummonGate, TargetState, Tool, WindowItem,
 };
 use ft_actions_core::registry::ContentKind;
 use ft_launcher_core::settings::Hotkey;
@@ -5633,28 +5633,27 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
             pick += 1;
         }
         lines.push(match line {
-            Line::Pins { from, .. } => {
+            Line::Pins { from, len } => {
                 let icons: Vec<Pin> = v
-                    .parts(line)
-                    .iter()
-                    .zip(v.picks().skip(*from))
+                    .picks()
+                    .skip(*from)
+                    .take(*len)
                     .enumerate()
-                    .filter_map(|(k, (part, (_, pick)))| {
+                    .filter_map(|(k, (_, pick))| {
                         let key = pick.pin_key()?;
                         let mut detail = None;
-                        let (name, face, gone) = match part {
-                            Line::Row(r) => {
-                                let e = &v.rows[*r].entry;
+                        let (name, face, gone) = match pick {
+                            Pick::Entry(row) => {
+                                let e = &row.entry;
                                 detail = v.pinned_detail(e);
                                 let name = if e.broken { format!("{}{BROKEN}", e.name.display) } else { e.name.display.to_string() };
                                 (name, Face::Icon(entry_icon(e)), e.broken)
                             }
-                            Line::Extension(j) => (v.extensions[*j].extension.display.to_string(), Face::Glyph(v.extensions[*j].extension.glyph), false),
-                            Line::Action(j) => {
-                                let (name, _, glyph) = displayed_action(&a.session, &v.actions[*j]);
+                            Pick::Extension(row) => (row.extension.display.to_string(), Face::Glyph(row.extension.glyph), false),
+                            Pick::Action(row) => {
+                                let (name, _, glyph) = displayed_action(&a.session, row);
                                 (name.text, Face::Glyph(glyph), false)
                             }
-                            Line::Header(_) | Line::Status(_) | Line::Pins { .. } => return None,
                         };
                         Some(Pin { key: key.as_str().into(), selected: v.selected == Some(from + k) && !plugin_selected, name, detail, face, gone })
                     })
@@ -5722,7 +5721,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     }
     let extent = Extent { top: v.top, shown: n, total: v.lines.len() };
     let hint = a.ask_offered().map(|p| ("Ctrl+Enter", p.name.clone()));
-    Scene { lines, extent, chip, shown, hint, pins_stamp: v.pins_stamp(), ..Scene::default() }
+    Scene { lines, extent, chip, shown, hint, pins_stamp: a.session.pins_stamp(), ..Scene::default() }
 }
 
 pub fn status_text(s: Status) -> String {
@@ -6893,7 +6892,7 @@ fn write_test_state() {
         out.push_str(&match v.selected.and_then(|n| v.lines.iter().flat_map(|l| v.parts(l)).filter(|l| !matches!(l, Line::Header(_) | Line::Status(_))).nth(n)) {
             Some(Line::Row(r)) => format!("pick\trow\t{r}\n"),
             Some(Line::Extension(_) | Line::Action(_)) => {
-                let j = v.picks().take(v.selected.unwrap_or(0)).filter(|(_, p)| !matches!(p, ft_launcher_core::session::Pick::Entry(_))).count();
+                let j = v.picks().take(v.selected.unwrap_or(0)).filter(|(_, p)| !matches!(p, Pick::Entry(_))).count();
                 format!("pick\taction\t{j}\n")
             }
             _ => "pick\t-\n".to_string(),

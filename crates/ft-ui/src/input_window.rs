@@ -959,10 +959,7 @@ impl Render for InputWindow {
         // The icons have no other name on the screen, so theirs shows in a narrow window too, cut to half the row at most.
         let hint = match (&scene.hint, pin_named) {
             (Some((key, does)), _) => with_logo.then(|| bar::hint(&t, key, does, None)),
-            (None, named) => named.map(|(key, name, detail)| {
-                let half = (width - 2.0 * MARGIN) / 2.0;
-                bar::hint(&t, key, &name, detail.as_deref()).max_w(px(if detail.is_some() { half } else { half.min(bar::HINT_MAX) }))
-            }),
+            (None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref()).max_w(px((width - 2.0 * MARGIN) / 2.0))),
         };
         let mouse = canvas(
             |_, _, _| (),
@@ -1204,7 +1201,7 @@ mod tests {
             let lines: Vec<Line> = lines.collect();
             let (top, shown) = (view.top, s.session_lines());
             let extent = Extent { top, shown: shown.min(lines.len() - top), total: lines.len() };
-            Scene { lines: lines.into_iter().skip(top).take(shown).collect(), extent, pins_stamp: view.pins_stamp(), ..Scene::default() }
+            Scene { lines: lines.into_iter().skip(top).take(shown).collect(), extent, pins_stamp: s.pins_stamp(), ..Scene::default() }
         }
 
         fn event(&self, event: InputEvent) {
@@ -1574,6 +1571,7 @@ mod tests {
             (["1", "1"], ["a", "b"], true),
             (["1", "2"], ["a", "b"], false),
             ([&*long, &*long], ["a", "b"], true),
+            ([&*format!("{wide}甲"), &*format!("{wide}乙")], ["a", "a"], true),
             ([&*long, &*long], [&*format!("{wide}甲"), &*format!("{wide}乙")], true),
         ] {
             let paths = [0, 1].map(|k| format!(r"D:\{}\{}.txt", folders[k], names[k]));
@@ -1585,7 +1583,7 @@ mod tests {
             assert!(detail.is_none_or(|d| d.size.width > px(20.0) && d.right() <= hint.right()), "{detail:?} in {hint:?}");
             // Whole: at its widest it would be cut.
             let half = (cx.update(|window, _| f32::from(window.viewport_size().width)) - 2.0 * MARGIN) / 2.0;
-            assert!(detail.is_none_or(|d| d.size.width < px(0.6 * half - 1.0)), "{detail:?} of {half}");
+            assert!(detail.is_none_or(|d| d.size.width < px(bar::HINT_DETAIL * half - 1.0)), "{detail:?} of {half}");
         }
 
         let (host, shared, window) = pinned(cx, 3);

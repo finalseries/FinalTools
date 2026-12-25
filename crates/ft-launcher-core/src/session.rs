@@ -208,6 +208,23 @@ pub struct View {
     pub first_is_settled: bool,
 }
 
+/// How much of a pinned icon's name surely shows, a character of an East Asian script counted as two.
+const NAME_SHOWS: usize = 22;
+
+/// Whether two names look the same where only the start of a long one shows.
+fn alike(a: &str, b: &str) -> bool {
+    let cut = |name: &str| {
+        let mut room = NAME_SHOWS;
+        name.char_indices().find_map(|(at, c)| {
+            let wide = if c < '\u{1100}' { 1 } else { 2 };
+            let over = wide > room;
+            room = room.saturating_sub(wide);
+            over.then_some(at)
+        })
+    };
+    a == b || matches!((cut(a), cut(b)), (Some(x), Some(y)) if a[..x] == b[..y])
+}
+
 /// The most characters of [`telling_part`], what stands for the rest aside: they fit beside the name in any script.
 const TELLING: usize = 12;
 
@@ -298,19 +315,14 @@ impl View {
         self.picks().take(self.pins.len()).position(|(_, p)| p.pin_key().as_ref() == Some(key))
     }
 
-    /// A number that is another one whenever other picks are pinned or in another order: what a drag was seen on.
-    pub fn pins_stamp(&self) -> u64 {
-        let mut h = DefaultHasher::new();
-        self.picks().take(self.pins.len()).for_each(|(_, p)| p.pin_key().hash(&mut h));
-        h.finish()
-    }
-
-    /// What tells this pinned entry from the other pinned ones of its name: the part of where it is that none of them has.
-    /// `None` when no other has the name.
+    /// What tells this pinned entry from the other pinned ones whose name is the same as far as it surely shows: a part
+    /// of its name, or of where it is, that none of them has. `None` when the name is enough.
     pub fn pinned_detail(&self, e: &Entry) -> Option<String> {
+        let whole = |e: &Entry| format!("{}\\{}", detail_of(e), e.name.display);
         let pinned = self.pins.iter().filter_map(|l| if let Line::Row(r) = l { Some(&self.rows[*r].entry) } else { None });
-        let others: Vec<String> = pinned.filter(|o| o.key != e.key && o.name.display == e.name.display).map(|o| detail_of(o)).collect();
-        (!others.is_empty()).then(|| telling_part(&detail_of(e), &others))
+        let others = pinned.filter(|o| o.key != e.key && alike(&o.name.display, &e.name.display));
+        let others: Vec<String> = others.map(|o| whole(o)).collect();
+        (!others.is_empty()).then(|| telling_part(&whole(e), &others))
     }
 
     /// Puts the pinned picks on lines of `across` icons, above everything else.
@@ -605,7 +617,7 @@ pub enum Event {
     /// Moves the selected pinned icon one place, to the front when `back` (REQ-63).
     PinShifted { back: bool },
     /// The person dragged the pinned pick of this key to the place of the one of the key `to` (REQ-63), on pins of this
-    /// stamp ([`View::pins_stamp`]): once others are pinned it moves nothing.
+    /// stamp ([`Session::pins_stamp`]): once others are pinned it moves nothing.
     PinDragged { key: EntryKey, to: EntryKey, stamp: u64 },
     WindowMenu,
     WindowMenuChosen(WindowItem),
@@ -890,6 +902,14 @@ impl Session {
     }
     pub fn user(&self) -> &UserData {
         &self.user
+    }
+    /// A number that is another one whenever other entries are pinned or in another order, those that do not show
+    /// included, and when others of them show: what a drag was seen on.
+    pub fn pins_stamp(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.user.pinned.hash(&mut h);
+        self.view.picks().take(self.view.pins.len()).for_each(|(_, p)| p.pin_key().hash(&mut h));
+        h.finish()
     }
     pub fn view(&self) -> &View {
         &self.view
@@ -1283,7 +1303,7 @@ impl Session {
             }
             Event::PinDragged { key, to, stamp } => {
                 let places = self.view.pinned_pick(&key).zip(self.view.pinned_pick(&to));
-                if let Some((from, to)) = places.filter(|_| self.visible && stamp == self.view.pins_stamp()) {
+                if let Some((from, to)) = places.filter(|_| self.visible && stamp == self.pins_stamp()) {
                     self.move_pin(from, to, &mut out);
                 }
             }
