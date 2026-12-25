@@ -31,3 +31,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Publish
 ```
 
 Details are in [05-installer/design.md](05-installer/design.md) and [06-update/design.md](06-update/design.md).
+
+<!-- CI proof for #180: a documentation-only change; removed with the draft request. -->
