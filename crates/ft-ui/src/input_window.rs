@@ -401,7 +401,11 @@ impl InputWindow {
                     return;
                 }
                 "tab" | "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "enter" if !m.control && !m.alt => {
-                    let (took, to_box) = self.panel.key(Stroke { key, shift: m.shift, box_idle: in_box && (empty || self.entered && self.field.read(cx).offered()) }, &tree, in_box, &self.host, window, cx);
+                    let stroke = {
+                        let field = self.field.read(cx);
+                        Stroke { key, shift: m.shift, held, box_idle: in_box && (empty || self.entered && field.offered()), box_end: in_box && field.at_end() }
+                    };
+                    let (took, to_box) = self.panel.key(stroke, &tree, in_box, &self.host, window, cx);
                     if took == Took::Handled {
                         if key == "enter" && !held {
                             self.spent = Some(key.into());
@@ -1231,7 +1235,7 @@ mod tests {
         let names: Vec<String> = (0..16).map(|i| i.to_string()).collect();
         let tree = |chosen: &str| {
             let options = names.iter().map(|id| RowButton { id: id.clone(), label: "很长的名字".repeat(12) }).collect();
-            Rc::new(Tree { root: node("shape", Kind::Choice { label: "形状".into(), options, chosen: chosen.into(), enabled: true }) })
+            Rc::new(Tree { root: node("shape", Kind::Choice { label: "形状".into(), options, chosen: chosen.into(), enabled: true, arrows: false }) })
         };
         let host = PanelHost::open(Tree { root: tree("").root.clone() });
         let (_, view, window) = panel_window(cx, host.clone());
@@ -1310,7 +1314,7 @@ mod tests {
     }
 
     fn choice(id: &str, options: &[&str], chosen: &str, enabled: bool) -> Node {
-        node(id, Kind::Choice { label: "形状".into(), options: options.iter().map(|o| RowButton { id: (*o).into(), label: (*o).into() }).collect(), chosen: chosen.into(), enabled })
+        node(id, Kind::Choice { label: "形状".into(), options: options.iter().map(|o| RowButton { id: (*o).into(), label: (*o).into() }).collect(), chosen: chosen.into(), enabled, arrows: false })
     }
 
     fn gallery(id: &str, tiles: &[&str], columns: u8, chosen: &str) -> Node {
@@ -1358,6 +1362,63 @@ mod tests {
         assert!(box_focused(cx, &view, window), "past the last row is the box again");
     }
 
+    /// A choice that asks for the arrows has them from the box while the caret is at the end of the text: one option for each
+    /// press. Anywhere else in the text they are the caret's.
+    #[gpui::test]
+    fn a_choice_takes_the_arrows_of_the_box_where_the_caret_has_no_use_for_them(cx: &mut TestAppContext) {
+        let tree = |chosen: &str, enabled: bool, arrows: bool| {
+            let mut who = choice("who", &["a", "b", "c"], chosen, enabled);
+            if let Kind::Choice { arrows: its, .. } = &mut who.kind {
+                *its = arrows;
+            }
+            Tree { root: node("root", Kind::Column { children: vec![choice("other", &["x", "y"], "x", true), who, slider("s", 5, true)] }) }
+        };
+        let host = PanelHost::open(tree("b", true, true));
+        let (shared, view, window) = panel_window(cx, host.clone());
+        let chosen = |option: &str| PanelEvent::Component(pui::Event::Chosen { id: "who".into(), option: option.into() });
+        let slid = |value| PanelEvent::Component(pui::Event::Slid { id: "s".into(), value, done: true });
+        let show = |cx: &mut TestAppContext, tree| {
+            *host.tree.borrow_mut() = Some(Rc::new(tree));
+            redraw(cx, &view, window);
+            host.told();
+        };
+        cx.simulate_keystrokes(window, "right left");
+        assert_eq!(host.told(), [chosen("c"), chosen("a")], "with nothing typed, before the slider");
+        set_text(cx, &shared, &view, window, "xy");
+        host.told();
+        cx.simulate_keystrokes(window, "left right");
+        assert_eq!(host.told(), [chosen("a"), chosen("c")], "after what was typed");
+        assert!(box_focused(cx, &view, window) && view.read_with(cx, |v, cx| v.field.read(cx).at_end()));
+        // Held on it is one press, and does not go into the text either.
+        let held = KeyDownEvent { keystroke: gpui::Keystroke::parse("left").unwrap(), is_held: true, prefer_character_input: false };
+        cx.update_window(window, |_, window, cx| window.dispatch_event(gpui::PlatformInput::KeyDown(held), cx)).unwrap();
+        assert!(host.told().is_empty() && view.read_with(cx, |v, cx| v.field.read(cx).at_end()));
+        // At the last option there is none beside it, and the caret stays.
+        show(cx, tree("a", true, true));
+        cx.simulate_keystrokes(window, "left");
+        assert!(host.told().is_empty() && view.read_with(cx, |v, cx| v.field.read(cx).at_end()));
+
+        cx.simulate_keystrokes(window, "home right");
+        assert!(host.told().is_empty(), "in the text they are the caret's");
+        assert!(view.read_with(cx, |v, cx| !v.field.read(cx).at_end()));
+        cx.simulate_keystrokes(window, "right");
+        assert!(host.told().is_empty() && view.read_with(cx, |v, cx| v.field.read(cx).at_end()));
+        cx.simulate_keystrokes(window, "right shift-left");
+        assert_eq!(host.told(), [chosen("b")], "Shift selects");
+        cx.simulate_keystrokes(window, "right");
+        assert!(host.told().is_empty(), "which leaves the selection");
+
+        for (enabled, arrows) in [(false, true), (true, false)] {
+            show(cx, tree("b", enabled, arrows));
+            cx.simulate_keystrokes(window, "end left end");
+            assert!(host.told().is_empty(), "off, or not asked for");
+        }
+        set_text(cx, &shared, &view, window, "");
+        host.told();
+        cx.simulate_keystrokes(window, "right");
+        assert_eq!(host.told(), [slid(6)], "the slider's then, as before");
+    }
+
     /// Enter takes only what is chosen and seen: with none chosen it tells nothing, and a chosen tile the wheel scrolled
     /// away is brought back first.
     #[gpui::test]
@@ -1387,7 +1448,7 @@ mod tests {
     fn a_choice_with_long_names_stays_in_the_panel(cx: &mut TestAppContext) {
         let long = "很长的名字".repeat(200);
         let option = |id: &str, label: &str| RowButton { id: id.into(), label: label.into() };
-        let shape = |label: &str| Kind::Choice { label: label.into(), options: vec![option("a", "短"), option("b", &long)], chosen: "a".into(), enabled: true };
+        let shape = |label: &str| Kind::Choice { label: label.into(), options: vec![option("a", "短"), option("b", &long)], chosen: "a".into(), enabled: true, arrows: false };
         let host = PanelHost::open(Tree { root: node("root", Kind::Column { children: vec![node("one", shape(&long)), node("row", Kind::Row { children: vec![node("two", shape(&long))] })] }) });
         let (_shared, view, window) = panel_window(cx, host.clone());
         let whole = view.read_with(cx, |v, _| v.panel.drawn("root")).unwrap();

@@ -86,6 +86,9 @@ first (as it did before) and, while a panel is open:
   With text in the box they move its caret, until Enter: in a panel with such a slider Enter leaves the text selected, and
   the arrows are the slider's while it is, so a number that was typed can be set right with them; what is typed next
   takes its place. Text the panel was opened with is selected in the same way when the first slider comes.
+- **Left** and **Right** in the input box choose the option beside in the first enabled choice that has `arrows`, while the caret
+  is at the end of the text, as it is after typing, and nothing is selected; the focus and the caret stay. It goes before a
+  slider. Held on they are one press. Anywhere else in the text they move the caret; Home, Ctrl+Left or the pointer takes it there.
 - **Left** and **Right** move a focused slider one step, **Page Down** and **Page Up** ten, **Home** and **End** to its ends.
   One that is out of sight is brought back by the first key, which does not move it.
 - **Left** and **Right** in a choice choose the option beside. In a gallery the four arrows choose the tile beside, above or

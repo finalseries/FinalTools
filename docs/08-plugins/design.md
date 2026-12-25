@@ -198,7 +198,7 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `list` | `rows: [{ id, icon?, title, subtitle, right, buttons: [{ id, label }] }]` (up to 1,000 rows, 4 buttons a row) | `row_clicked { list, row }`, `row_button { list, row, button }` |
 | `progress` | `value` 0 to 1, or none for a bar that only moves | |
 | `slider` | `value`, `min` (default 0), `max` (default 100), `step` (default 1), all whole numbers of 32 bits; `shown` (default off: the number is written at the right, with `unit` after it), `unit` (8 characters, one line), `enabled` (default on) | `slid { id, value, done }`: `done` is false while the person drags, true once they let go and for each key |
-| `choice` | `label`, `options: [{ id, label }]` (1 to 16), `chosen` (an option's id, or empty), `enabled` (default on) | `chosen { id, option }` when another is chosen |
+| `choice` | `label`, `options: [{ id, label }]` (1 to 16), `chosen` (an option's id, or empty), `enabled` (default on), `arrows` (default off: Left and Right in the input box are its while the caret is at the end of the text) | `chosen { id, option }` when another is chosen |
 | `select` | `label`, `options: [{ id, label }]` (1 to 200), `chosen` (an option's id, or empty), `placeholder` (what stands there while none is chosen), `enabled` (default on) | `chosen { id, option }` when another is chosen |
 | `toggle` | `label`, `on` (default off), `check` (default off: a box with a tick instead of a switch), `enabled` (default on) | `switched { id, on }`: what it is to be |
 | `text_area` | `value`, `placeholder`, `lines` (1 to 16 in sight, default 4) | `changed { id, value }` on each edit; `submitted { id, value }` on Ctrl+Enter, on a panel without `actions` |
@@ -246,6 +246,10 @@ and a gallery mark what the tree says is chosen and nothing else, so a plug-in t
 that has it, and one that does not leaves the old one marked. A select and a toggle do the same; a select is for more
 options than a choice has room for. An event for an option, a tile, a toggle, an action or a link the newest tree does not
 have, or has switched off, is not handed on; nor is one for a spot it does not have.
+
+`arrows` is for the one choice a person makes again and again as they type, such as whom a question goes to. The first enabled
+choice that has it gets the keys, before a slider does. An older FinalTools leaves them to the caret, so such a plug-in has an
+action for it too.
 
 A picture's spots are for a control that is a picture, such as a dial or a map. The plug-in draws what is there, and the host
 shows only where the pointer and the keyboard are. Where two lie over each other the later one is pressed. An older FinalTools
