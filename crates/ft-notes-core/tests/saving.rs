@@ -5,6 +5,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use common::{ids, picture};
+use ft_notes_core::edit::{Editor, Pos, Selection};
 use ft_notes_core::file::{read_folders, read_note, write_note};
 use ft_notes_core::fragment::Fragment;
 use ft_notes_core::library::{FolderError, Place, TRASH_DAYS};
@@ -359,7 +360,8 @@ fn k_1107_a_deleted_folder_then_one_note_restored() {
     let blank = notes.create(Some(folder), at(0));
     disk.pictures.insert([1; 32]);
     notes.edit(made[0], at(0), |e| {
-        e.insert_pictures(vec![picture(1)]).unwrap()
+        let spot = e.spot();
+        e.insert_pictures(spot, vec![picture(1)]).unwrap()
     });
     notes.delete_folder(folder, at(1)).unwrap();
     // The program ends between any two of the files: no note is outside 最近删除 without its folder.
@@ -447,7 +449,10 @@ fn req_1133_a_note_goes_after_30_days_also_while_the_program_runs() {
     let (mut notes, mut disk) = started();
     disk.pictures.insert([1; 32]);
     let id = notes.create(None, at(0));
-    notes.edit(id, at(0), |e| e.insert_pictures(vec![picture(1)]).unwrap());
+    notes.edit(id, at(0), |e| {
+        let spot = e.spot();
+        e.insert_pictures(spot, vec![picture(1)]).unwrap()
+    });
     notes.trash(&[id], at(0));
     disk.settle(&mut notes, at(0));
     let over = TRASH_DAYS * DAY;
@@ -471,7 +476,10 @@ fn req_1134_a_note_deleted_for_good_takes_only_its_own_pictures() {
     let make = |notes: &mut Notes, pictures: &[u8]| {
         let id = notes.create(None, at(0));
         let pictures: Vec<Picture> = pictures.iter().map(|n| picture(*n)).collect();
-        notes.edit(id, at(0), |e| e.insert_pictures(pictures).unwrap());
+        notes.edit(id, at(0), |e| {
+            let spot = e.spot();
+            e.insert_pictures(spot, pictures).unwrap()
+        });
         id
     };
     disk.pictures.extend([[1; 32], [2; 32], [3; 32]]);
@@ -530,11 +538,232 @@ fn no_picture_is_deleted_while_one_is_on_its_way() {
     assert!(disk.pictures.contains(&[1; 32]));
     // The note is gone meanwhile, so nothing uses the picture.
     assert!(notes
-        .edit(id, at(1), |e| e.insert_pictures(vec![picture(1)]))
+        .edit(id, at(1), |e| {
+            let spot = e.spot();
+            e.insert_pictures(spot, vec![picture(1)])
+        })
         .is_none());
     notes.picture_arrived();
     disk.settle(&mut notes, at(1));
     assert!(disk.pictures.is_empty());
+}
+
+/// The user pastes two into a new note and closes the window before they are there.
+#[test]
+fn req_1116_pictures_come_into_a_note_that_was_left() {
+    let (mut notes, mut disk) = started();
+    disk.pictures.extend([[1; 32], [2; 32]]);
+    let id = notes.create(None, at(0));
+    let spots = notes.edit(id, at(0), |e| [e.spot(), e.spot()]).unwrap();
+    notes.leave(id);
+    notes.close();
+    for (spot, n) in spots.into_iter().zip([1, 2]) {
+        let new = vec![picture(n)];
+        let line = usize::from(n);
+        let done = notes.insert_pictures(id, at(1), spot, new);
+        assert_eq!(done, Some(Ok(line..line + 1)));
+    }
+    // REQ-1113: the window was closed when they came.
+    let open = notes.open(id).unwrap();
+    assert!(!open.can_undo() && !open.waits());
+    disk.settle(&mut notes, at(1));
+    let shown = |notes: &Notes| {
+        let lines = notes.lines(id).unwrap().iter();
+        lines
+            .filter_map(|l| l.picture().copied())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&notes), [picture(1), picture(2)]);
+
+    // It is put in 最近删除 before the third is there. That one is in it when it is restored, also from the disk.
+    disk.pictures.insert([3; 32]);
+    let spot = notes.edit(id, at(2), |e| e.spot_after(9)).unwrap();
+    assert_eq!(notes.trash(&[id], at(2)), [id]);
+    let third = vec![picture(3)];
+    assert_eq!(
+        notes.insert_pictures(id, at(2), spot, third),
+        Some(Ok(3..4))
+    );
+    notes.close();
+    notes.restore(&[id], at(2));
+    let three = [picture(1), picture(2), picture(3)];
+    assert_eq!(shown(&notes), three);
+    assert!(!notes.open(id).unwrap().waits());
+    disk.settle(&mut notes, at(2));
+    assert_eq!(shown(&disk.start(at(2))), three);
+
+    // Another one, whose picture is refused, goes then.
+    let id = notes.create(None, at(2));
+    let spot = notes.edit(id, at(2), |e| e.spot()).unwrap();
+    notes.leave(id);
+    assert!(notes.lines(id).is_some());
+    notes.close();
+    assert_eq!(
+        notes.insert_pictures(id, at(2), spot, vec![]),
+        Some(Ok(1..1))
+    );
+    assert!(notes.lines(id).is_none() && notes.library().head(id).is_none());
+}
+
+#[test]
+fn req_1123_a_copied_picture_stays_until_something_else_is_copied() {
+    let digest = |n: u8| picture(n).sha256;
+    let (mut notes, mut disk) = started();
+    let id = notes.create(None, at(0));
+    disk.pictures.extend([[1; 32], [2; 32]]);
+    let both = vec![picture(1), picture(2)];
+    notes.edit(id, at(0), |e| {
+        let spot = e.spot();
+        e.insert_pictures(spot, both).unwrap()
+    });
+    notes.copied([digest(1)]);
+    notes.edit(id, at(0), |e| {
+        e.select_all();
+        e.delete_selection();
+    });
+    notes.close();
+    disk.settle(&mut notes, at(0));
+    assert_eq!(disk.pictures, BTreeSet::from([[1; 32]]));
+    assert!(notes.can_paste(digest(1)) && !notes.can_paste(digest(2)));
+    notes.copied([]);
+    disk.settle(&mut notes, at(0));
+    assert!(disk.pictures.is_empty() && !notes.can_paste(digest(1)));
+}
+
+/// Another note is shown when the picture comes: what was selected is still selected when the user is back.
+#[test]
+fn req_1116_a_picture_for_a_note_that_is_not_shown_leaves_what_is_selected() {
+    let (mut notes, _) = started();
+    let id = notes.create(None, at(0));
+    let edit = |e: &mut Editor| {
+        e.type_text("abc").unwrap();
+        e.select_all();
+        (e.spot(), e.selection())
+    };
+    let (spot, selected) = notes.edit(id, at(0), edit).unwrap();
+    notes.leave(id);
+    let new = vec![picture(1)];
+    assert_eq!(notes.insert_pictures(id, at(1), spot, new), Some(Ok(1..2)));
+    assert_eq!(notes.open(id).unwrap().selection(), selected);
+}
+
+/// REQ-1113: the window is closed and opened again before the picture comes. It comes in while the user works in the note, so
+/// it is a step like the others, and all of them can be undone in turn.
+#[test]
+fn a_picture_that_comes_after_the_window_was_opened_again_can_be_undone() {
+    let (mut notes, _) = started();
+    let id = notes.create(None, at(0));
+    let edit = |e: &mut Editor| {
+        e.type_text("a").unwrap();
+        e.spot()
+    };
+    let spot = notes.edit(id, at(0), edit).unwrap();
+    notes.close();
+    assert!(!notes.open(id).unwrap().can_undo());
+    notes.edit(id, at(1), |e| e.type_text("b").unwrap());
+    let new = vec![picture(1)];
+    assert_eq!(notes.insert_pictures(id, at(1), spot, new), Some(Ok(1..2)));
+    notes.edit(id, at(1), |e| e.type_text("c").unwrap());
+    let words = |e: &Editor| e.lines()[0].words().unwrap().text.clone();
+    notes.edit(id, at(1), |e| {
+        assert_eq!((words(e).as_str(), e.lines().len()), ("bca", 2));
+        assert!(e.undo());
+        assert_eq!((words(e).as_str(), e.lines().len()), ("ba", 2));
+        assert!(e.undo());
+        assert_eq!((words(e).as_str(), e.lines().len()), ("ba", 1));
+        assert!(e.undo() && !e.can_undo());
+        assert_eq!(words(e), "a");
+    });
+}
+
+/// Another note had it too, and can only have it back by undoing.
+#[test]
+fn req_1134_an_undo_step_does_not_keep_what_was_copied() {
+    let digest = picture(1).sha256;
+    let (mut notes, mut disk) = started();
+    disk.pictures.insert([1; 32]);
+    let ids = [0, 1].map(|_| notes.create(None, at(0)));
+    for id in ids {
+        notes.edit(id, at(0), |e| {
+            e.type_text("a").unwrap();
+            let spot = e.spot();
+            e.insert_pictures(spot, vec![picture(1)]).unwrap();
+        });
+    }
+    notes.copied([digest]);
+    notes.edit(ids[1], at(0), |e| {
+        e.select_all();
+        e.delete_selection();
+    });
+    notes.trash(&[ids[0]], at(0));
+    notes.delete(&[ids[0]], at(0));
+    assert!(!notes.can_paste(digest));
+    disk.settle(&mut notes, at(0));
+    assert!(disk.pictures.contains(&[1; 32]), "it can be undone");
+    notes.close();
+    disk.settle(&mut notes, at(0));
+    assert!(disk.pictures.is_empty());
+}
+
+/// The note that is deleted for good only could have had it back. What was cut from the other one can still be pasted.
+#[test]
+fn req_1134_what_was_cut_outlives_a_note_that_had_it_once() {
+    let digest = picture(1).sha256;
+    let (mut notes, mut disk) = started();
+    disk.pictures.insert([1; 32]);
+    let ids = [0, 1].map(|_| notes.create(None, at(0)));
+    for id in ids {
+        notes.edit(id, at(0), |e| {
+            e.type_text("a").unwrap();
+            let spot = e.spot();
+            e.insert_pictures(spot, vec![picture(1)]).unwrap();
+        });
+    }
+    let cut = |notes: &mut Notes, id| {
+        notes.edit(id, at(0), |e| {
+            e.select(Selection::new(Pos::new(1, 0), Pos::new(1, 1)));
+            e.delete_selection();
+        })
+    };
+    cut(&mut notes, ids[1]);
+    notes.trash(&[ids[1]], at(0));
+    notes.copied([digest]);
+    cut(&mut notes, ids[0]);
+    notes.delete(&[ids[1]], at(0));
+    disk.settle(&mut notes, at(0));
+    assert!(notes.can_paste(digest));
+    notes.close();
+    disk.settle(&mut notes, at(0));
+    assert!(notes.can_paste(digest) && disk.pictures.contains(&[1; 32]));
+
+    // Something else is copied. That it was of a note deleted for good is still known, for the disk to go by.
+    notes.copied([]);
+    let jobs = notes.jobs(at(0));
+    assert!(matches!(&jobs[..], [Job::Sweep { used, chosen }]
+        if used.is_empty() && *chosen == HashSet::from([digest])));
+}
+
+/// What the user deletes for good does not stay for the clipboard.
+#[test]
+fn req_1134_a_copied_picture_goes_with_its_last_note() {
+    let digest = picture(1).sha256;
+    let (mut notes, mut disk) = started();
+    disk.pictures.insert([1; 32]);
+    let ids = [0, 1].map(|_| notes.create(None, at(0)));
+    for id in ids {
+        notes.edit(id, at(0), |e| {
+            let spot = e.spot();
+            e.insert_pictures(spot, vec![picture(1)]).unwrap()
+        });
+    }
+    notes.copied([digest]);
+    notes.trash(&ids, at(0));
+    notes.delete(&ids[..1], at(0));
+    disk.settle(&mut notes, at(0));
+    assert!(notes.can_paste(digest) && disk.pictures.contains(&[1; 32]));
+    notes.delete(&ids[1..], at(0));
+    disk.settle(&mut notes, at(0));
+    assert!(!notes.can_paste(digest) && disk.pictures.is_empty());
 }
 
 // ---- Everything at once ----
@@ -586,7 +815,8 @@ fn safe_1101_the_disk_is_right_at_every_moment() {
                         .for_each(|job| answer(&mut notes, &mut disk, job, now));
                     disk.pictures.insert([n; 32]);
                     notes.edit(any, at(now), |e| {
-                        e.insert_pictures(vec![picture(n)]).unwrap()
+                        let spot = e.spot();
+                        e.insert_pictures(spot, vec![picture(n)]).unwrap()
                     });
                     notes.picture_arrived();
                 }

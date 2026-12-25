@@ -14,6 +14,8 @@ use gpui::{
     TextSystem, Window,
 };
 
+use crate::album::{fitted, in_units};
+
 use super::words::{after, before, drawable, whole};
 
 /// What the lines are laid out for. Another one lays all of them out again.
@@ -64,12 +66,17 @@ impl Spec {
         }
     }
 
-    /// REQ-1119: no wider than the note, never larger than it is.
-    fn fit(&self, picture: &Picture) -> Size<Pixels> {
-        let own = |side: u32| px(side.max(1) as f32 / self.scale.max(0.1));
-        let (width, height) = (own(picture.width), own(picture.height));
-        let shown = width.min(self.width);
-        gpui::size(shown, (height * (shown / width)).max(px(1.0)))
+    /// The space of a picture. In that of a missing one there is room for saying so (REQ-1122).
+    fn fit(&self, picture: &Picture, missing: bool) -> Size<Pixels> {
+        let scale = self.scale.max(0.1);
+        let shown = in_units(fitted(picture, self.width, scale), scale);
+        match missing {
+            true => shown.max(&gpui::size(
+                (self.size * 14.0).min(self.width),
+                self.look(Style::Body).row * 2.0,
+            )),
+            false => shown,
+        }
     }
 }
 
@@ -165,16 +172,24 @@ struct Drawn<'a> {
     id: LineId,
     words: Option<(Mark, &'a str)>,
     picture: Option<Picture>,
+    /// The copy of the picture is.
+    missing: bool,
     before: bool,
 }
 
 impl<'a> Drawn<'a> {
-    fn of(lines: &'a [Line], composed: Option<&'a Composed>, i: usize) -> Drawn<'a> {
+    fn of(
+        lines: &'a [Line],
+        composed: Option<&'a Composed>,
+        missing: &dyn Fn(&Picture) -> bool,
+        i: usize,
+    ) -> Drawn<'a> {
         let line = &lines[i];
         let own = Drawn {
             id: line.id,
             words: line.words().map(|w| (w.mark, &*w.text)),
             picture: line.picture().copied(),
+            missing: line.picture().is_some_and(missing),
             before: false,
         };
         match composed.filter(|c| c.over.contains(&i)) {
@@ -195,10 +210,13 @@ pub(super) struct Set {
     id: LineId,
     words: Option<(Mark, String)>,
     picture: Option<(Picture, Size<Pixels>)>,
+    missing: bool,
     before: bool,
     rows: Vec<Range<usize>>,
     row: Pixels,
     above: Pixels,
+    /// Free space between the words and the picture below them.
+    between: Pixels,
     indent: Pixels,
 }
 
@@ -208,14 +226,23 @@ impl Set {
         let rows = drawn.words.map_or_else(Vec::new, |(_, text)| {
             rows(text, &look, spec.width - look.indent, text_system)
         });
+        // Two pictures do not touch. The space goes with the picture, also when words are composed above it.
+        let gap = (spec.size * 0.5).round();
+        let below_words = drawn.picture.is_some() && drawn.before && drawn.words.is_some();
         Set {
             id: drawn.id,
             words: drawn.words.map(|(mark, text)| (mark, text.to_owned())),
-            picture: drawn.picture.map(|p| (p, spec.fit(&p))),
+            picture: drawn.picture.map(|p| (p, spec.fit(&p, drawn.missing))),
+            missing: drawn.missing,
             before: drawn.before,
             rows,
             row: look.row,
-            above: look.above,
+            above: if drawn.picture.is_some() && !below_words {
+                gap
+            } else {
+                look.above
+            },
+            between: if below_words { gap } else { px(0.0) },
             indent: look.indent,
         }
     }
@@ -225,6 +252,7 @@ impl Set {
             id: self.id,
             words: self.words.as_ref().map(|(mark, text)| (*mark, &**text)),
             picture: self.picture.map(|(p, _)| p),
+            missing: self.missing,
             before: self.before,
         }
     }
@@ -249,7 +277,7 @@ impl Set {
 
     pub fn what(&self, row: usize) -> Row<'_> {
         match (self.picture_row(), &self.picture) {
-            (Some(at), Some((_, size))) if at == row => Row::Picture(*size),
+            (Some(at), Some((picture, size))) if at == row => Row::Picture(*picture, *size),
             (at, _) => {
                 let index = row - usize::from(at.is_some_and(|at| at < row));
                 let range = self.rows[index].clone();
@@ -265,7 +293,9 @@ impl Set {
     /// How far down in the line a row begins, the free space above the line not counted, and how high it is.
     fn extent(&self, row: usize) -> (Pixels, Pixels) {
         match (self.picture_row(), &self.picture) {
-            (Some(at), Some((_, size))) if at == row => (self.row * at as f32, size.height),
+            (Some(at), Some((_, size))) if at == row => {
+                (self.row * at as f32 + self.between, size.height)
+            }
             (Some(at), Some((_, size))) if at < row => {
                 (size.height + self.row * (row - 1) as f32, self.row)
             }
@@ -275,7 +305,7 @@ impl Set {
 
     fn height(&self) -> Pixels {
         let picture = self.picture.map_or(px(0.0), |(_, size)| size.height);
-        self.row * self.rows.len() as f32 + picture
+        self.row * self.rows.len() as f32 + self.between + picture
     }
 
     /// The row at `y`, which counts from where the first row begins.
@@ -318,7 +348,7 @@ pub(super) enum Row<'a> {
         /// The line goes on in the next row.
         wrapped: bool,
     },
-    Picture(Size<Pixels>),
+    Picture(Picture, Size<Pixels>),
 }
 
 /// Where the rows of a text begin and end; an empty text has an empty row.
@@ -380,13 +410,14 @@ impl Layout {
         spec: &Spec,
         lines: &[Line],
         composed: Option<&Composed>,
+        missing: &dyn Fn(&Picture) -> bool,
         text_system: &Arc<TextSystem>,
     ) {
         if self.spec.as_ref() != Some(spec) {
             self.clear();
             self.spec = Some(spec.clone());
         }
-        let drawn = |i: usize| Drawn::of(lines, composed, i);
+        let drawn = |i: usize| Drawn::of(lines, composed, missing, i);
         let (had, has) = (self.sets.len(), lines.len());
         let most = had.min(has);
         let head = (0..most)
@@ -433,7 +464,7 @@ impl Layout {
         self.sets.get(line)
     }
 
-    fn end_of(&self, line: usize) -> At {
+    pub fn end_of(&self, line: usize) -> At {
         let rows = self.sets.get(line).map_or(0, Set::row_count);
         At {
             line,
@@ -516,7 +547,7 @@ impl Layout {
             return px(0.0);
         };
         match set.what(at.row) {
-            Row::Picture(size) => size.width * place.min(1) as f32,
+            Row::Picture(_, size) => size.width * place.min(1) as f32,
             Row::Words { range, .. } => {
                 let within = place.clamp(range.start, range.end) - range.start;
                 let x = self
@@ -534,7 +565,7 @@ impl Layout {
         let at = self.end_of(line);
         let place = match self.what(at) {
             Some(Row::Words { range, .. }) => range.end,
-            Some(Row::Picture(_)) => 1,
+            Some(Row::Picture(..)) => 1,
             None => 0,
         };
         (at, Pos::new(line, place))
@@ -570,7 +601,7 @@ impl Layout {
             return (Pos::new(at.line, 0), false);
         };
         match set.what(at.row) {
-            Row::Picture(size) => (Pos::new(at.line, usize::from(x > size.width / 2.0)), false),
+            Row::Picture(_, size) => (Pos::new(at.line, usize::from(x > size.width / 2.0)), false),
             Row::Words {
                 range,
                 text,

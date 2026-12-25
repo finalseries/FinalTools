@@ -1,11 +1,12 @@
-//! Whether a file is a picture that a note can hold (REQ-1117, REQ-1121). The content decides, never the name.
+//! Whether a file is a picture that a note can hold (REQ-1117, REQ-1121), and what is seen of it. The content decides, never the
+//! name.
 
-use std::io::Cursor;
+use std::io::{self, Cursor};
 
 use ft_notes_core::note::{Digest, Format, Picture};
 use ft_win_common::util::guarded;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, Limits, RgbaImage};
 
 use crate::sys;
 
@@ -17,13 +18,19 @@ pub const PIXEL_LIMIT: u64 = 64 * 1024 * 1024;
 /// What a decoder may use: a pixel can have 16 bytes, and there is the decoder's own work.
 const MEMORY: u64 = PIXEL_LIMIT * 5;
 
-/// Why a file is not put in a note.
+/// Why a picture is not put in a note.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
     /// None of the five formats, or a kind of them that cannot be read.
     Unsupported,
     Damaged,
     TooLarge,
+    /// The file is not there, or Windows does not let it be read.
+    NoAccess,
+    /// The file is on another computer (SAFE-1104).
+    Network,
+    /// The program could not write its own copy.
+    NotKept,
 }
 
 /// Decodes the whole picture, so that a note never gets one that cannot be shown. That can take a second: not for the
@@ -34,10 +41,67 @@ pub fn check(bytes: &[u8]) -> Result<Picture, Refused> {
     if bytes.len() > FILE_LIMIT {
         return Err(Refused::TooLarge);
     }
-    guarded("a note's picture", || decode(bytes)).unwrap_or(Err(Refused::Damaged))
+    check_pixels(bytes)
 }
 
-fn decode(bytes: &[u8]) -> Result<Picture, Refused> {
+/// The same for what is no file: only the pixels are limited.
+pub(crate) fn check_pixels(bytes: &[u8]) -> Result<Picture, Refused> {
+    let decoded = decode(bytes)?;
+    let (width, height) = decoded.size();
+    Ok(Picture {
+        sha256: Digest(sys::sha256(bytes).map_err(|_| Refused::Damaged)?),
+        format: decoded.format,
+        width,
+        height,
+    })
+}
+
+/// A PNG that has just been made.
+pub(crate) fn of_png(bytes: &[u8], width: u32, height: u32) -> io::Result<Picture> {
+    Ok(Picture {
+        sha256: Digest(sys::sha256(bytes)?),
+        format: Format::Png,
+        width,
+        height,
+    })
+}
+
+/// What is shown of a picture: the first image of an animation, turned as its camera says. `None` when it is not as large as
+/// the note says.
+pub(crate) fn pixels(bytes: &[u8], picture: &Picture) -> Option<RgbaImage> {
+    let decoded = decode(bytes).ok()?;
+    if decoded.size() != (picture.width, picture.height) {
+        return None;
+    }
+    guarded("a note's picture", move || {
+        let mut image = decoded.image;
+        image.apply_orientation(decoded.orientation);
+        image.into_rgba8()
+    })
+}
+
+struct Decoded {
+    format: Format,
+    image: DynamicImage,
+    orientation: Orientation,
+}
+
+impl Decoded {
+    /// As it is shown: a photo taken on its side has its sides exchanged.
+    fn size(&self) -> (u32, u32) {
+        let (width, height) = (self.image.width(), self.image.height());
+        match turned(self.orientation) {
+            true => (height, width),
+            false => (width, height),
+        }
+    }
+}
+
+fn decode(bytes: &[u8]) -> Result<Decoded, Refused> {
+    guarded("a note's picture", || decode_any(bytes)).unwrap_or(Err(Refused::Damaged))
+}
+
+fn decode_any(bytes: &[u8]) -> Result<Decoded, Refused> {
     let guessed = image::guess_format(bytes).map_err(|_| Refused::Unsupported)?;
     let format = match guessed {
         ImageFormat::Png => Format::Png,
@@ -60,16 +124,10 @@ fn decode(bytes: &[u8]) -> Result<Picture, Refused> {
         return Err(Refused::TooLarge);
     }
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    DynamicImage::from_decoder(decoder).map_err(refused)?;
-    let (width, height) = match turned(orientation) {
-        true => (height, width),
-        false => (width, height),
-    };
-    Ok(Picture {
-        sha256: Digest(sys::sha256(bytes).map_err(|_| Refused::Damaged)?),
+    Ok(Decoded {
         format,
-        width,
-        height,
+        image: DynamicImage::from_decoder(decoder).map_err(refused)?,
+        orientation,
     })
 }
 

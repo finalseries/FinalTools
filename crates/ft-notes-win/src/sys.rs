@@ -9,7 +9,7 @@ use windows::Win32::Security::Cryptography::{
     BCryptGenRandom, BCryptHash, BCRYPT_SHA256_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
 };
 use windows::Win32::Storage::FileSystem::{
-    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    GetDriveTypeW, MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
 
 /// 16 random bytes, for the id of a note, a folder or a line.
@@ -32,6 +32,14 @@ pub(crate) fn sha256(data: &[u8]) -> io::Result<[u8; 32]> {
         true => Ok(hash),
         false => Err(io::Error::other("BCryptHash failed")),
     }
+}
+
+/// A drive's letter stands for a folder on another computer. Windows knows that without asking there.
+pub(crate) fn is_network_drive(letter: u8) -> bool {
+    const DRIVE_REMOTE: u32 = 4;
+    let root = HSTRING::from(format!("{}:\\", char::from(letter)));
+    // SAFETY: the string ends with a NUL and lives for the whole call.
+    unsafe { GetDriveTypeW(&root) == DRIVE_REMOTE }
 }
 
 /// Renames a file over another one.

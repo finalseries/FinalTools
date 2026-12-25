@@ -2,15 +2,18 @@
 //! what keeps a picture: one that is added after an older sweep was asked for is written after that sweep.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use ft_notes_core::note::Picture;
+use ft_notes_core::note::{Picture, Source};
 use ft_notes_core::notes::{Job, Task};
 use ft_win_common::util::{guarded, log};
 
 use crate::files::{Files, Loaded, Unusable};
+use crate::intake::{self, Request, Taken};
 
 /// What the thread reports, in order.
 pub enum Told {
@@ -18,23 +21,30 @@ pub enum Told {
     Loaded(Loaded),
     /// The answer to a job, for `Notes::done`.
     Done(Task, bool),
-    /// The answer to [`Keeper::add_picture`], with the number it was given: whether there is a copy now.
-    Picture(u64, bool),
+    /// The answer to [`Keeper::take_in`], with the number it was given.
+    Taken(u64, Taken),
     /// The answer to [`Keeper::size`].
     Size(u64),
 }
 
-enum Ask {
+pub(crate) enum Ask {
     Job(Job),
-    Picture(u64, Picture, Vec<u8>),
+    /// Keep a copy of a checked picture (REQ-1118), and say whether there is one now.
+    Picture(Picture, Vec<u8>, Sender<bool>),
+    Taken(u64, Taken),
     Size,
     Wait(Sender<()>),
+    /// Everything asked before this is done, and nothing after it.
+    End,
 }
 
-/// The handle of the thread. Dropping it waits until everything asked is done.
+/// The handle of the thread, and of the one that reads pictures. Dropping it waits until everything asked is done, but not
+/// for the pictures that are not read yet: no note has them, and a file on a network can keep its reader waiting for long.
 pub struct Keeper {
-    ask: Option<Sender<Ask>>,
+    ask: Sender<Ask>,
     thread: Option<JoinHandle<()>>,
+    take_in: Sender<Request>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Keeper {
@@ -45,9 +55,17 @@ impl Keeper {
         let thread = std::thread::Builder::new()
             .name("notes".into())
             .spawn(move || run(&dir, || Files::open(&dir), &asked, tell))?;
+        let (take_in, requests) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (keeper, stopped) = (ask.clone(), stop.clone());
+        std::thread::Builder::new()
+            .name("notes: pictures".into())
+            .spawn(move || intake::run(&requests, &keeper, &stopped))?;
         Ok(Keeper {
-            ask: Some(ask),
+            ask,
             thread: Some(thread),
+            take_in,
+            stop,
         })
     }
 
@@ -56,9 +74,13 @@ impl Keeper {
         self.send(Ask::Job(job), task);
     }
 
-    /// Keeps a copy of a picture that [`crate::picture::check`] accepted (REQ-1118).
-    pub fn add_picture(&self, number: u64, picture: Picture, bytes: Vec<u8>) {
-        self.send(Ask::Picture(number, picture, bytes), "picture");
+    /// Reads pictures, checks them and keeps a copy of each good one (REQ-1116). [`Told::Taken`] answers all of them at
+    /// once, and the requests are answered in the order they were made. The notes are to be told before and
+    /// after: `Notes::picture_arriving` and `Notes::picture_arrived`.
+    pub fn take_in(&self, number: u64, sources: Vec<Source>) {
+        if self.take_in.send((number, sources)).is_err() {
+            log("notes: the thread for pictures has ended");
+        }
     }
 
     /// Asks for the space the files take (REQ-1138).
@@ -66,7 +88,8 @@ impl Keeper {
         self.send(Ask::Size, "size");
     }
 
-    /// Waits until everything asked so far is done and told, but no longer than `within`. False when it is not done.
+    /// Waits until everything asked so far is done and told, but no longer than `within`. False when it is not done. It does
+    /// not wait for pictures that are being read.
     pub fn wait(&self, within: Duration) -> bool {
         let (done, wait) = mpsc::channel();
         self.send(Ask::Wait(done), "wait");
@@ -74,8 +97,7 @@ impl Keeper {
     }
 
     fn send(&self, ask: Ask, what: impl std::fmt::Debug) {
-        let sent = self.ask.as_ref().is_some_and(|to| to.send(ask).is_ok());
-        if !sent {
+        if self.ask.send(ask).is_err() {
             log(&format!("notes: the thread has ended, not done: {what:?}"));
         }
     }
@@ -83,7 +105,9 @@ impl Keeper {
 
 impl Drop for Keeper {
     fn drop(&mut self) {
-        drop(self.ask.take());
+        // The other thread ends by itself, at once or when it is done with the file it reads.
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.ask.send(Ask::End);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -113,12 +137,14 @@ fn run(
                 let done = tried(&format!("{task:?}"), || files.run(&job));
                 tell(Told::Done(task, done));
             }
-            Ask::Picture(number, picture, bytes) => {
+            Ask::Picture(picture, bytes, answer) => {
                 let done = tried("picture", || files.add_picture(&picture, &bytes));
-                tell(Told::Picture(number, done));
+                let _ = answer.send(done);
             }
+            Ask::Taken(number, taken) => tell(Told::Taken(number, taken)),
             Ask::Size => tell(Told::Size(files.size())),
             Ask::Wait(done) => drop(done.send(())),
+            Ask::End => return,
         }
     }
 }
@@ -127,9 +153,11 @@ fn refuse(asked: &Receiver<Ask>, tell: impl Fn(Told)) {
     for ask in asked {
         match ask {
             Ask::Job(job) => tell(Told::Done(job.task(), false)),
-            Ask::Picture(number, ..) => tell(Told::Picture(number, false)),
+            Ask::Picture(_, _, answer) => drop(answer.send(false)),
+            Ask::Taken(number, taken) => tell(Told::Taken(number, taken)),
             Ask::Size => tell(Told::Size(0)),
             Ask::Wait(done) => drop(done.send(())),
+            Ask::End => return,
         }
     }
 }
@@ -179,5 +207,27 @@ mod tests {
         assert!(loaded.folders.is_none() && loaded.notes.is_empty());
         assert_eq!(loaded.unusable, [(dir.to_path_buf(), Unusable::NoAccess)]);
         assert!(matches!(told.try_recv(), Ok(Told::Done(_, false))));
+    }
+
+    /// The thread that reads pictures may be waiting for a file on a network, and it holds a way to ask, too.
+    #[test]
+    fn the_end_does_not_wait_for_a_picture_that_is_being_read() {
+        let dir = std::env::temp_dir().join(format!("ft-notes-end-{}", std::process::id()));
+        let keeper = Keeper::start(dir.clone(), drop).unwrap();
+        let reading = keeper.ask.clone();
+        let text = "text".to_owned();
+        let id = NoteId([1; 16]);
+        keeper.run(Job::WriteNote { id, text });
+        let (ended, end) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(keeper);
+            ended.send(()).unwrap();
+        });
+        assert!(end.recv_timeout(Duration::from_secs(20)).is_ok());
+        let written = std::fs::read(dir.join(format!("{id}.json"))).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(written, b"text");
+        // What it asks for then is not done, and it is not kept waiting for an answer.
+        assert!(reading.send(Ask::Size).is_err());
     }
 }
