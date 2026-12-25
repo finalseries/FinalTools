@@ -23,8 +23,8 @@ pub(crate) const FIELD_FONT: f32 = 18.0;
 pub(crate) const CHIP_MAX: f32 = 160.0;
 const CHIP_PAD: f32 = 8.0;
 const CHIP_FONT: f32 = 12.0;
-/// The hint at the end of the row: its widest.
-const HINT_MAX: f32 = 200.0;
+/// The widest hint that says what a key does. One that names an icon has half the row.
+pub(crate) const HINT_MAX: f32 = 200.0;
 /// The part of the hint that what tells a name from another may take.
 pub(crate) const HINT_DETAIL: f32 = 0.8;
 /// The × of a chip: the width of the box that takes the click, and its glyph in [`GLYPH_FONT`].
@@ -115,12 +115,12 @@ pub(crate) fn chip(t: &Theme, label: &str, closed: Option<impl Fn() + 'static>) 
 
 /// A key and what it does with the typed text or what it opens, at the end of the row; no key for what only the pointer
 /// is on. `detail` tells it from another that looks the same: it keeps its room, and the name is cut for it.
-pub(crate) fn hint(t: &Theme, key: &'static str, does: &str, detail: Option<&str>) -> Div {
+pub(crate) fn hint(t: &Theme, key: &'static str, does: &str, detail: Option<&str>, widest: f32) -> Div {
     div()
         .debug_selector(|| "ft-hint".into())
         .flex_none()
         .ml(px(GAP))
-        .max_w(px(HINT_MAX))
+        .max_w(px(widest))
         .flex()
         .items_center()
         .gap(px(4.0))

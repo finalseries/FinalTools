@@ -369,6 +369,7 @@ impl Shared {
         self.wheel.comes_up();
         self.over.set(None);
         self.drag.set(None);
+        self.dragged.take();
     }
 
     /// The press on an icon comes to nothing, and the icons stand as they did; true when one was on its way. A drag
@@ -994,8 +995,8 @@ impl Render for InputWindow {
         let pin_named = named.map(|p| (if p.selected { "Enter" } else { "" }, p.name.clone(), p.detail.clone()));
         // The icons have no other name on the screen, so theirs shows in a narrow window too, cut to half the row at most.
         let hint = match (&scene.hint, pin_named) {
-            (Some((key, does)), _) => with_logo.then(|| bar::hint(&t, key, does, None)),
-            (None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref()).max_w(px((width - 2.0 * MARGIN) / 2.0))),
+            (Some((key, does)), _) => with_logo.then(|| bar::hint(&t, key, does, None, bar::HINT_MAX)),
+            (None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref(), (width - 2.0 * MARGIN) / 2.0)),
         };
         let mouse = canvas(
             |_, _, _| (),
@@ -1042,6 +1043,9 @@ impl Render for InputWindow {
                             Phase::GivenUp => Some(d),
                         };
                         moved.drag.set(now);
+                        if now.is_none() {
+                            moved.dragged.take();
+                        }
                         again |= now != Some(d);
                     }
                     if again {
@@ -1056,19 +1060,19 @@ impl Render for InputWindow {
                     let (line, pick) = at(e.position);
                     let pin = pick.and_then(|n| rows.key(n)).cloned();
                     match e.button {
-                        MouseButton::Left => match shared.drag.take().filter(|d| d.phase != Phase::Pressed || d.far(e.position)) {
+                        MouseButton::Left => match (shared.dragged.take(), shared.drag.take().filter(|d| d.phase != Phase::Pressed || d.far(e.position))) {
                             // A drag is no click, wherever it ends.
-                            Some(d) => {
+                            (dragged, Some(d)) => {
                                 host.event(InputEvent::LeftUp { line: None, pin: None });
                                 // Where it was let go counts, which no move need have told, nor that it was dragged at all.
                                 let to = rows.place(e.position).filter(|to| d.phase != Phase::GivenUp && *to != d.from);
                                 let key = |n: usize| rows.rows.first().and_then(|r| icons.get(n.checked_sub(r.1)?)).map(|p| p.key.clone());
-                                if let Some((key, to)) = shared.dragged.take().map(|p| p.key).zip(to.and_then(key)) {
+                                if let Some((key, to)) = dragged.map(|p| p.key).zip(to.and_then(key)) {
                                     host.event(InputEvent::PinDragged { key, to, stamp });
                                 }
                                 window.refresh();
                             }
-                            None => host.event(InputEvent::LeftUp { line, pin }),
+                            (_, None) => host.event(InputEvent::LeftUp { line, pin }),
                         },
                         // While an icon is dragged the others are drawn where they do not stand yet.
                         MouseButton::Right if shared.drag.get().is_some_and(|d| d.phase != Phase::Pressed) => {}
@@ -1227,7 +1231,7 @@ mod tests {
                     icons: (*from..from + len)
                         .map(|k| {
                             let Some(session::Pick::Entry(row)) = view.pick(k) else { panic!("an entry is pinned") };
-                            Pin { key: row.entry.key.as_str().into(), selected: view.selected == Some(k), name: row.entry.name.display.to_string(), detail: view.pinned_detail(&row.entry).map(str::to_string), face: Face::Icon(None), gone: false }
+                            Pin { key: row.entry.key.as_str().into(), selected: view.selected == Some(k), name: row.entry.name.display.to_string(), detail: view.pinned_detail(k).map(str::to_string), face: Face::Icon(None), gone: false }
                         })
                         .collect(),
                     first: *from == 0,
@@ -1614,6 +1618,8 @@ mod tests {
             ([&*long, &*long], ["a", "b"], true),
             ([&*format!("{wide}甲"), &*format!("{wide}乙")], ["a", "a"], true),
             ([&*long, &*long], [&*format!("{wide}甲"), &*format!("{wide}乙")], true),
+            (["n", "n"], ["漢漢漢漢漢漢漢漢漢漢漢甲", "漢漢漢漢漢漢漢漢漢漢漢乙"], true),
+            (["WWWWWWWWWWWWWWWWWWWWWA", "WWWWWWWWWWWWWWWWWWWWWB"], ["a", "a"], true),
         ] {
             let paths = [0, 1].map(|k| format!(r"D:\{}\{}.txt", folders[k], names[k]));
             let (_, _, window) = pinned_paths(cx, &paths.each_ref().map(String::as_str));
@@ -1625,6 +1631,8 @@ mod tests {
             // Whole: at its widest it would be cut.
             let half = (cx.update(|window, _| f32::from(window.viewport_size().width)) - 2.0 * MARGIN) / 2.0;
             assert!(detail.is_none_or(|d| d.size.width < px(bar::HINT_DETAIL * half - 1.0)), "{detail:?} of {half}");
+            assert!(half > 300.0 && hint.size.width <= px(half), "{hint:?} of {half}");
+            assert!(names[0].len() < 100 || hint.size.width > px(bar::HINT_MAX), "a long name has more room than a key's hint: {hint:?}");
         }
 
         let (host, shared, window) = pinned(cx, 3);

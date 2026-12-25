@@ -211,7 +211,8 @@ pub struct View {
 }
 
 /// How much of a pinned icon's name surely shows, a wide letter or a character of an East Asian script counted as two: alone, and beside
-/// what tells it from others.
+/// what tells it from others. The window gives the name, the key and that 304 DIP of 12 DIP text, of which these take 132
+/// and 36.
 const NAME_SHOWS: usize = 22;
 const NAME_SHOWS_BESIDE: usize = 6;
 
@@ -377,11 +378,10 @@ impl View {
         self.picks().take(self.pins.len()).position(|(_, p)| p.pin_key().as_ref() == Some(key))
     }
 
-    /// What tells this pinned entry from the other pinned ones whose name is the same as far as it surely shows: a part
+    /// What tells pinned pick `n` from the other pinned ones whose name is the same as far as it surely shows: a part
     /// of its name, or of where it is, that none of them has. `None` when the name is enough.
-    pub fn pinned_detail(&self, e: &Entry) -> Option<&str> {
-        let at = self.pins.iter().position(|l| matches!(l, Line::Row(r) if self.rows[*r].entry.key == e.key))?;
-        self.details.get(at)?.as_deref()
+    pub fn pinned_detail(&self, n: usize) -> Option<&str> {
+        self.details.get(n)?.as_deref()
     }
 
     /// Finds the details of the pinned picks, once for all the frames that show them.

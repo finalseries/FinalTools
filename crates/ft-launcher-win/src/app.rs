@@ -5645,7 +5645,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                         let (name, face, gone) = match pick {
                             Pick::Entry(row) => {
                                 let e = &row.entry;
-                                detail = v.pinned_detail(e).map(str::to_string);
+                                detail = v.pinned_detail(from + k).map(str::to_string);
                                 let name = if e.broken { format!("{}{BROKEN}", e.name.display) } else { e.name.display.to_string() };
                                 (name, Face::Icon(entry_icon(e)), e.broken)
                             }

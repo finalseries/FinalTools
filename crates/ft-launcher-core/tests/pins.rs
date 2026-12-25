@@ -338,8 +338,8 @@ fn told(paths: &[&str]) -> Vec<Option<String>> {
     h.ev(Event::Deactivated);
     h.summon();
     let v = h.s.view();
-    let rows = v.rows.iter().take(paths.len());
-    rows.map(|r| v.pinned_detail(&r.entry).map(str::to_string))
+    (0..paths.len())
+        .map(|n| v.pinned_detail(n).map(str::to_string))
         .collect()
 }
 
