@@ -342,7 +342,11 @@ fn read_all(notes: Vec<(NoteId, PathBuf)>) -> Vec<(PathBuf, Result<Note, Unusabl
 /// What a file says, in a form where the name of a picture can be found: without the zeros that stand between the letters
 /// when it was saved as UTF-16, and with the letters that JSON may write as `\u0061`.
 fn plain(path: &Path) -> io::Result<Vec<u8>> {
-    let mut bytes = fs::read(path)?;
+    let mut bytes = match fs::read(path) {
+        // The user took it away: it names nothing now.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        read => read?,
+    };
     bytes.retain(|b| *b != 0);
     let mut out = Vec::with_capacity(bytes.len());
     let mut rest = &bytes[..];

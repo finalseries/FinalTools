@@ -496,12 +496,19 @@ fn req_1123_copies_that_nothing_uses_go() {
     drop(held);
     files.run(&sweep(&p[..1], &p[4..5])).unwrap();
     assert!(read_picture(&dir, &p[4]).is_none());
-    // Readable again, or gone: the rest goes.
+    // Taken away while the program runs: what the user deletes for good goes. The file may come back, so the rest stays
+    // until the next start.
     fs::remove_file(path(&dir, 1)).unwrap();
     fs::remove_file(path(&dir, 2)).unwrap();
+    let (gone, stays) = (add(&files, 7), add(&files, 8));
+    files.run(&sweep(&p[..1], &[gone])).unwrap();
+    assert!(read_picture(&dir, &gone).is_none());
+    assert!(read_picture(&dir, &stays).is_some());
+    // At the next start the rest goes.
     let (mut files, _) = Files::open(&dir);
     files.run(&sweep(&p[..1], &[])).unwrap();
     assert_eq!(there(&dir), [true, false, false, false, false, false]);
+    assert!(read_picture(&dir, &stays).is_none());
     assert!(mine.exists(), "not a file of the program");
 }
 
