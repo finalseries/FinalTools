@@ -831,17 +831,17 @@ pub(super) const HOW_TO_PIN: &str = "在应用、动作或插件上按右键，�
 /// The icon of a plug-in a first install pins, until its own is here.
 fn first_icon(id: &str) -> Option<Picture> {
     macro_rules! icon {
-        ($file:literal) => {{
-            const TEXT: &[u8] = include_bytes!(concat!("../../../../assets/plugins/", $file));
+        ($text:expr) => {{
+            const TEXT: &[u8] = $text;
             static PNG: [u8; crate::base64::decoded_len(TEXT)] = crate::base64::decode(TEXT);
             thread_local!(static ICON: Option<Picture> = Picture::from_encoded(&PNG));
             ICON.with(Clone::clone)
         }};
     }
     match id {
-        "volume" => icon!("volume-72.png.b64"),
-        "display" => icon!("display-72.png.b64"),
-        "localsend" => icon!("localsend-72.png.b64"),
+        "volume" => icon!(include_bytes!("../../../../assets/plugins/volume-72.png.b64")),
+        "display" => icon!(include_bytes!("../../../../assets/plugins/display-72.png.b64")),
+        "localsend" => icon!(include_bytes!("../../../../assets/plugins/localsend-72.png.b64")),
         _ => None,
     }
 }
