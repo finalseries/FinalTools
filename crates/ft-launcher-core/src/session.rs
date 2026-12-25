@@ -253,12 +253,16 @@ impl View {
         self.picks().position(|(l, _)| l == line)
     }
 
-    /// The pick of the `cell`-th icon on line `line`; `None` where the line has no such icon.
-    pub fn pick_at_cell(&self, line: usize, cell: usize) -> Option<usize> {
-        match self.lines.get(line)? {
-            Line::Pins { len, .. } if cell < *len => Some(self.pick_at_line(line)? + cell),
-            _ => None,
-        }
+    /// The pick of the pinned icon with this key; `None` where none shows it.
+    pub fn pinned_pick(&self, key: &EntryKey) -> Option<usize> {
+        self.picks().take(self.pins.len()).position(|(_, p)| p.pin_key().as_ref() == Some(key))
+    }
+
+    /// What tells this pinned entry from the others where its name does not: what its result row would say, else where it
+    /// is when two pinned entries have its name.
+    pub fn pinned_detail(&self, e: &Entry) -> Option<String> {
+        let same = |l: &&Line| matches!(l, Line::Row(r) if self.rows[*r].entry.name.display == e.name.display);
+        e.detail.clone().or_else(|| e.location.clone().filter(|_| self.pins.iter().filter(same).count() > 1))
     }
 
     /// Puts the pinned picks on lines of `across` icons, above everything else.
@@ -552,8 +556,8 @@ pub enum Event {
     PinToggled,
     /// Moves the selected pinned icon one place, to the front when `back` (REQ-63).
     PinShifted { back: bool },
-    /// The person dragged the pinned pick of this key to the place of pinned pick `to` (REQ-63).
-    PinDragged { key: EntryKey, to: usize },
+    /// The person dragged the pinned pick of this key to the place of the one of the key `to` (REQ-63).
+    PinDragged { key: EntryKey, to: EntryKey },
     WindowMenu,
     WindowMenuChosen(WindowItem),
     /// The window lost activation (REQ-03).
@@ -1229,8 +1233,8 @@ impl Session {
                 }
             }
             Event::PinDragged { key, to } => {
-                let from = self.view.picks().take(self.view.pins.len()).position(|(_, p)| p.pin_key().as_ref() == Some(&key));
-                if let Some(from) = from.filter(|_| self.visible) {
+                let places = self.view.pinned_pick(&key).zip(self.view.pinned_pick(&to));
+                if let Some((from, to)) = places.filter(|_| self.visible) {
                     self.move_pin(from, to, &mut out);
                 }
             }

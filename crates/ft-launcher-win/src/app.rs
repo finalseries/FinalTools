@@ -5641,9 +5641,11 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                     .enumerate()
                     .filter_map(|(k, (part, (_, pick)))| {
                         let key = pick.pin_key()?;
+                        let mut detail = None;
                         let (name, face, gone) = match part {
                             Line::Row(r) => {
                                 let e = &v.rows[*r].entry;
+                                detail = v.pinned_detail(e);
                                 let name = if e.broken { format!("{}{BROKEN}", e.name.display) } else { e.name.display.to_string() };
                                 (name, Face::Icon(entry_icon(e)), e.broken)
                             }
@@ -5654,7 +5656,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                             }
                             Line::Header(_) | Line::Status(_) | Line::Pins { .. } => return None,
                         };
-                        Some(Pin { key: key.as_str().into(), selected: v.selected == Some(from + k) && !plugin_selected, name, face, gone })
+                        Some(Pin { key: key.as_str().into(), selected: v.selected == Some(from + k) && !plugin_selected, name, detail, face, gone })
                     })
                     .collect();
                 pick += icons.len();

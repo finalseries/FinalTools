@@ -132,11 +132,8 @@ fn more_pins_than_a_line_holds_take_another_line() {
             Line::Pins { from: 15, len: 3 }
         ]
     );
-    assert_eq!(h.s.view().pick_at_cell(1, 2), Some(17));
-    assert_eq!(
-        (h.s.view().pick_at_cell(1, 3), h.s.view().pick_at_cell(2, 0)),
-        (None, None)
-    );
+    let last = h.s.user().pinned[17].clone();
+    assert_eq!(h.s.view().pinned_pick(&last), Some(17));
     let at = |h: &Harness| h.s.view().selected.unwrap();
     h.key(Key::Right);
     h.key(Key::Down);
@@ -224,7 +221,7 @@ fn the_pin_key_leaves_other_picks_alone() {
     let mut h = with(&["A08"], &[]);
     h.ev(Event::Deactivated);
     assert!(h.ev(Event::PinToggled).is_empty());
-    assert!(h.ev(Event::PinDragged { key: h.key_of("A08"), to: 0 }).is_empty());
+    assert!(h.ev(Event::PinDragged { key: h.key_of("A08"), to: h.key_of("A08") }).is_empty());
     assert_eq!(h.s.user().pinned.len(), 1);
 }
 
@@ -243,7 +240,7 @@ fn pins_move_by_key_and_by_drag() {
         "already last"
     );
     assert_eq!(h.labels(Section::Pinned), ["A03", "A02", "A08"]);
-    h.ev(Event::PinDragged { key: h.key_of("A08"), to: 0 });
+    h.ev(Event::PinDragged { key: h.key_of("A08"), to: h.key_of("A03") });
     assert_eq!(
         (h.labels(Section::Pinned), on(&h)),
         (strs(&["A08", "A03", "A02"]), "A08".into())
@@ -253,7 +250,7 @@ fn pins_move_by_key_and_by_drag() {
         "already first"
     );
     // Neither a place that is not there nor a recent row moves anything.
-    assert!(h.ev(Event::PinDragged { key: h.key_of("A08"), to: 3 }).is_empty());
+    assert!(h.ev(Event::PinDragged { key: h.key_of("A08"), to: h.key_of("A01") }).is_empty());
     h.key(Key::Down);
     assert!(h.ev(Event::PinShifted { back: true }).is_empty());
     assert_eq!(h.labels(Section::Pinned), ["A08", "A03", "A02"]);
@@ -266,7 +263,7 @@ fn a_move_counts_what_shows() {
     let hidden = h.key_of("A03");
     h.ev(Event::DisabledEntries([hidden.clone()].into()));
     assert_eq!(h.labels(Section::Pinned), ["A08", "A02"]);
-    h.ev(Event::PinDragged { key: h.key_of("A08"), to: 1 });
+    h.ev(Event::PinDragged { key: h.key_of("A08"), to: h.key_of("A02") });
     assert_eq!(h.labels(Section::Pinned), ["A02", "A08"]);
     assert_eq!(
         h.s.user().pinned,
