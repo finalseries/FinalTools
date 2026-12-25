@@ -1013,8 +1013,7 @@ impl Render for InputWindow {
                     // Other icons come under the pointer where lines go by. A drag ends where nothing scrolls too, and where
                     // no move was told; a press that has not moved is a click still, and no drag.
                     match for_wheel.drag.get() {
-                        Some(d) if lines == 0 && d.phase == Phase::Pressed && !d.far(e.position) => for_wheel.drag.set(Some(Drag { phase: Phase::Click, ..d })),
-                        Some(d) if lines == 0 && d.phase == Phase::Click => {}
+                        Some(d) if lines == 0 && d.phase.clicks() && !d.far(e.position) => for_wheel.drag.set(Some(Drag { phase: Phase::Click, ..d })),
                         _ => if for_wheel.give_up_drag() { window.refresh() },
                     }
                     if lines != 0 {
@@ -1817,27 +1816,27 @@ mod tests {
     }
 
     /// The wheel turned where the button went down and nothing scrolls: let go there, it is a click still; moved to
-    /// another icon after it, told or not, it is neither a click nor a drag.
+    /// another icon after it, told or not, or turned there too, it is neither a click nor a drag.
     #[gpui::test]
     fn the_wheel_before_a_drag_leaves_a_click(cx: &mut TestAppContext) {
         let pin = |key: &str| Pin { key: key.into(), selected: false, name: key.into(), detail: None, face: Face::Icon(None), gone: false };
         let none = Modifiers::none();
-        for (moved, away) in [(false, false), (true, true), (false, true)] {
+        for (moved, turned, away) in [(false, false, false), (true, false, true), (false, false, true), (false, true, false)] {
             let row = Line::Pins { from: 0, across: 2, icons: ["a", "b"].map(pin).to_vec(), first: true, last: true };
             let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true)));
             let (shared, _view, window) = window(cx, host.clone());
             let cx = &mut gpui::VisualTestContext::from_window(window, cx);
             let (first, second) = (icon(cx, 0, 0, 2), icon(cx, 0, 1, 2));
             cx.simulate_mouse_down(first, MouseButton::Left, none);
-            for _ in 0..2 {
-                cx.simulate_event(ScrollEvent { position: first, delta: gpui::ScrollDelta::Lines(point(0.0, -1.0)), ..Default::default() });
+            for position in [first, if turned { second } else { first }] {
+                cx.simulate_event(ScrollEvent { position, delta: gpui::ScrollDelta::Lines(point(0.0, -1.0)), ..Default::default() });
             }
             if moved {
                 cx.simulate_mouse_move(second, Some(MouseButton::Left), none);
             }
             cx.simulate_mouse_up(if away { second } else { first }, MouseButton::Left, none);
-            let up = if away { InputEvent::LeftUp { line: None, pin: None } } else { InputEvent::LeftUp { line: Some(0), pin: Some("a".into()) } };
-            assert_eq!(host.0.borrow().last(), Some(&up), "{moved} {away}");
+            let up = if away || turned { InputEvent::LeftUp { line: None, pin: None } } else { InputEvent::LeftUp { line: Some(0), pin: Some("a".into()) } };
+            assert_eq!(host.0.borrow().last(), Some(&up), "{moved} {turned} {away}");
             assert_eq!(shared.drag.get(), None);
         }
     }

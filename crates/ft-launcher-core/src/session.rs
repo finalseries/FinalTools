@@ -852,6 +852,9 @@ pub struct Session {
     swallow_release: bool,
     /// The last confirm step's number.
     steps: u64,
+    /// What is pinned and shows of it, hashed, after the last event, and how often that has changed.
+    pins_seen: u64,
+    pins_stamp: u64,
     /// Whether a summon may bring in the last copy: `false` for 01's session from [`Session::new`].
     attaches: bool,
     /// 附带内容, until the next hide (03's REQ-330).
@@ -950,6 +953,8 @@ impl Session {
             asking: None,
             swallow_release: false,
             steps: 0,
+            pins_seen: 0,
+            pins_stamp: 0,
             attaches: true,
             attached: None,
             offered: None,
@@ -978,6 +983,7 @@ impl Session {
         if self.visible {
             self.rebuild_view();
         }
+        self.stamp_pins();
     }
 
     pub fn named_display(&self, n: Named) -> &str {
@@ -998,13 +1004,19 @@ impl Session {
     pub fn user(&self) -> &UserData {
         &self.user
     }
-    /// A number that is another one whenever other entries are pinned or in another order, those that do not show
-    /// included, and when others of them show: what a drag was seen on.
+    /// A number that grows whenever other entries are pinned or in another order, those that do not show included, and
+    /// when others of them show, back to what was before too: what a drag was seen on.
     pub fn pins_stamp(&self) -> u64 {
+        self.pins_stamp
+    }
+    fn stamp_pins(&mut self) {
         let mut h = DefaultHasher::new();
         self.user.pinned.hash(&mut h);
         self.view.picks().take(self.view.pins.len()).for_each(|(_, p)| p.pin_key().hash(&mut h));
-        h.finish()
+        let seen = h.finish();
+        if std::mem::replace(&mut self.pins_seen, seen) != seen {
+            self.pins_stamp += 1;
+        }
     }
     pub fn view(&self) -> &View {
         &self.view
@@ -1211,6 +1223,12 @@ impl Session {
 
     /// `now_ms` is a monotonic clock in milliseconds.
     pub fn handle(&mut self, now_ms: u64, event: Event) -> Vec<Effect> {
+        let out = self.act(now_ms, event);
+        self.stamp_pins();
+        out
+    }
+
+    fn act(&mut self, now_ms: u64, event: Event) -> Vec<Effect> {
         let mut out = Vec::new();
         // The copy given lives for the one event after it.
         let offered = match event {
@@ -1398,7 +1416,7 @@ impl Session {
             }
             Event::PinDragged { key, to, stamp } => {
                 let places = self.view.pinned_pick(&key).zip(self.view.pinned_pick(&to));
-                if let Some((from, to)) = places.filter(|_| self.visible && stamp == self.pins_stamp()) {
+                if let Some((from, to)) = places.filter(|_| self.visible && stamp == self.pins_stamp) {
                     self.move_pin(from, to, &mut out);
                 }
             }

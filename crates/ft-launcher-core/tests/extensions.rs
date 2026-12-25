@@ -74,9 +74,14 @@ fn extension_hides_first_learns_on_dispatch_and_keeps_pins_while_disabled() {
     assert!(matches!(menu.last(), Some(Effect::ShowMenu { items, .. }) if items == &[MenuItem::Pin, MenuItem::RemoveFromRecents]));
     s.handle(7, Event::MenuChosen { key: key.clone(), item: MenuItem::Pin });
     assert_eq!(s.view().extensions[0].section, Section::Pinned);
+    let stamp = s.pins_stamp();
     s.replace_extensions([], None);
     assert!(s.view().extensions.is_empty());
     assert!(s.user().pinned.contains(key));
+    // What the next frame shows has its own stamp, which an event that changes no pin leaves.
+    let next = s.pins_stamp();
+    s.handle(7, Event::Scrolled(1));
+    assert!(next > stamp && s.pins_stamp() == next);
     s.replace_extensions([capture()], None);
     assert_eq!(s.view().extensions[0].section, Section::Pinned);
     s.handle(8, Event::RowMenu(0));
