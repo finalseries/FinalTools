@@ -845,32 +845,30 @@ impl NoteEditor {
 
     /// Files that are let go there go after this line, as it is drawn.
     fn line_for_files(&mut self, at: Point<Pixels>, window: &Window) -> Option<usize> {
-        if !self.takes_text() {
-            return None;
-        }
-        let (place, _) = self.place_at(at, Grain::Character, window)?;
-        Some(if self.composing() {
-            self.caret().0.line
-        } else {
-            place.line
+        let (place, _) = self.place_for_files(at, window)?;
+        Some(match self.composing() {
+            true => self.caret().0.line,
+            false => place.line,
         })
+    }
+
+    fn place_for_files(&mut self, at: Point<Pixels>, window: &Window) -> Option<(Pos, bool)> {
+        let takes = self.takes_text();
+        takes.then(|| self.place_at(at, Grain::Character, window))?
     }
 
     /// REQ-1116: files were let go over the note. The caret goes there, as with text that is dropped, and they go after its
     /// line. While an input method composes, the caret stays where it is.
     fn files_dropped(&mut self, files: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
-        self.files_over(Some(window.mouse_position()), window, cx);
-        if self.dropping.take().is_none() {
+        self.files_over(None, window, cx);
+        let Some((place, row_end)) = self.place_for_files(window.mouse_position(), window) else {
             return;
-        }
+        };
         window.focus(&self.focus, cx);
         self.focused = true;
         if !self.composing() {
-            let at = window.mouse_position();
-            if let Some((place, row_end)) = self.place_at(at, Grain::Character, window) {
-                self.go(place, false, cx);
-                self.row_end = row_end.then_some(place);
-            }
+            self.go(place, false, cx);
+            self.row_end = row_end.then_some(place);
         }
         self.add_pictures(files.iter().cloned().map(Source::File).collect(), cx);
     }

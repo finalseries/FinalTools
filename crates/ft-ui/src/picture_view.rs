@@ -8,7 +8,7 @@ use gpui::{
     SharedString, Size, Window,
 };
 
-use crate::album::{in_units, make_next, Album, Dots, PictureLoader, Shown};
+use crate::album::{dots_in, in_units, make_next, Album, Dots, PictureLoader, Shown};
 use crate::theme::Theme;
 
 /// How far an arrow key or a line of the wheel goes.
@@ -49,10 +49,19 @@ impl Focusable for PictureView {
 /// All of a picture in a view of this size, never larger than it is.
 fn whole(picture: &Picture, view: Size<Pixels>, scale: f32) -> Dots {
     let (width, height) = (picture.width.max(1), picture.height.max(1));
-    let room = |view: Pixels, own: u32| f64::from(f32::from(view) * scale) / f64::from(own);
-    let by = room(view.width, width).min(room(view.height, height));
-    let made = |own: u32| ((f64::from(own) * by.min(1.0)).floor() as u32).max(1);
-    gpui::size(made(width), made(height))
+    let (across, down) = (dots_in(view.width, scale), dots_in(view.height, scale));
+    if width <= across && height <= down {
+        return gpui::size(width, height);
+    }
+    // In whole numbers: one pixel less is half of a very narrow picture.
+    let part = |own: u32, of: u32, side: u32| {
+        let (own, of, side) = (u64::from(own), u64::from(of), u64::from(side));
+        ((own * of + side / 2) / side).max(1) as u32
+    };
+    match u64::from(width) * u64::from(down) > u64::from(height) * u64::from(across) {
+        true => gpui::size(across, part(height, across, width)),
+        false => gpui::size(part(width, down, height), down),
+    }
 }
 
 /// Where one side of the picture begins: in the middle when there is room, and otherwise moved, but not past its end.
@@ -326,10 +335,24 @@ mod tests {
             let dots = whole(&picture(width, height), size(px(200.0), px(100.0)), scale);
             (dots.width, dots.height)
         };
+        let long = whole(&picture(98, 6272), size(px(200.0), px(128.0)), 1.0);
+        assert_eq!((long.width, long.height), (2, 128));
+        // A view that is a whole number of pixels high at every scaling, and pictures that fill it exactly.
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 3.0] {
+            for high in 1..2000 {
+                let view = size(px(5000.0), px(high as f32 / scale));
+                let square = whole(&picture(high * 2, high * 2), view, scale);
+                assert_eq!((square.width, square.height), (high, high), "{scale}");
+                let narrow = whole(&picture(high * 3, high * 49), view, scale);
+                let across = f64::from(high) * 3.0 / 49.0;
+                assert_eq!(narrow.height, high, "{scale}");
+                assert!((f64::from(narrow.width) - across).abs() <= 0.5 || narrow.width == 1);
+            }
+        }
         assert_eq!(fit(50, 40, 1.0), (50, 40));
         assert_eq!(fit(400, 100, 1.0), (200, 50));
         assert_eq!(fit(400, 100, 2.0), (400, 100));
-        assert_eq!(fit(100, 4000, 1.0), (2, 100));
+        assert_eq!(fit(100, 4000, 1.0), (3, 100));
         assert_eq!(fit(10, 40000, 1.0), (1, 100));
     }
 

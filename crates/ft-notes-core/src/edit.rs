@@ -465,7 +465,11 @@ impl Editor {
     /// After a line, or after the last one when there are not so many.
     pub fn spot_after(&mut self, line: usize) -> Spot {
         let line = line.min(self.lines.len() - 1);
-        let places = self.places();
+        // Without others nothing is looked up.
+        let places = match self.requests.is_empty() {
+            true => HashMap::new(),
+            false => self.places(),
+        };
         // Those that are there are lines like all lines: the user sees whether this goes above or below them. Those that were
         // undone may come back.
         let there =

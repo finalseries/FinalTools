@@ -237,11 +237,16 @@ pub(crate) fn make_next<V: 'static>(
     .detach();
 }
 
+/// The whole pixels of the screen in a length of the window. A length that is a number of them, but for the last digit of
+/// the division that made it, is that number.
+pub(crate) fn dots_in(length: Pixels, scale: f32) -> u32 {
+    (f32::from(length) * scale + 0.01).floor().max(1.0) as u32
+}
+
 /// How large a picture is drawn: one pixel of it for one of the screen, but no wider than `width` (REQ-1119).
 pub(crate) fn fitted(picture: &Picture, width: Pixels, scale: f32) -> Dots {
-    let most = (f32::from(width) * scale).floor().max(1.0) as u32;
     let (own_width, own_height) = (picture.width.max(1), picture.height.max(1));
-    let width = own_width.min(most);
+    let width = own_width.min(dots_in(width, scale));
     let height = f64::from(own_height) * f64::from(width) / f64::from(own_width);
     size(width, height.round().max(1.0) as u32)
 }
