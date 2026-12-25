@@ -214,6 +214,10 @@ pub struct View {
 /// 132 DIP of the 12 DIP text.
 const NAME_SHOWS: usize = 22;
 
+/// The narrowest window, in logical units, that has room for [`NAME_SHOWS`] and for the longest [`telling_part`]. In a
+/// narrower one the pinned icons have numbers.
+const TELLS_FROM: u32 = 400;
+
 /// Whether two names look the same where only the start of a long one shows.
 fn alike(a: &str, b: &str) -> bool {
     let cut = |name: &str| {
@@ -382,8 +386,11 @@ impl View {
         self.details.get(n)?.as_deref()
     }
 
-    /// Finds the details of the pinned picks, once for all the frames that show them.
-    fn tell_pins_apart(&mut self, named: impl Fn(Named) -> String) {
+    /// The details of the pinned picks in a window `width_dip` wide, found once for all the frames that show them.
+    fn tell_pins_apart(&self, width_dip: u32, named: impl Fn(Named) -> String) -> Vec<Option<String>> {
+        if width_dip < TELLS_FROM {
+            return (1..=self.pins.len()).map(|n| Some(format!("({n})"))).collect();
+        }
         // What each is called, and where it is: an action, which is nowhere, has its name alone.
         let whole = |l: &Line| match *l {
             Line::Row(r) => {
@@ -407,7 +414,7 @@ impl View {
             let others: Vec<String> = (0..all.len()).filter(|&o| o != k && clash[o]).map(|o| all[o].1.clone()).collect();
             Some(telling_part(&all[k].1, &others))
         };
-        self.details = self.pins.iter().enumerate().map(detail).collect();
+        self.pins.iter().enumerate().map(detail).collect()
     }
 
     /// Puts the pinned picks on lines of `across` icons, above everything else.
@@ -2105,13 +2112,17 @@ impl Session {
 
     /// How many pinned icons stand on a line of the window.
     fn pins_across(&self) -> usize {
-        let width = self.placement.map_or(WIDTH_DIP, |p| (p.width.max(0) as u32).saturating_mul(96) / p.dpi.0.max(1));
-        pins_across(width)
+        pins_across(self.width_dip())
+    }
+
+    fn width_dip(&self) -> u32 {
+        self.placement.map_or(WIDTH_DIP, |p| (p.width.max(0) as u32).saturating_mul(96) / p.dpi.0.max(1))
     }
 
     /// The window moved to where it may be narrower or lower: the pinned icons take the lines it has now, and the
     /// selected pick is in sight.
     fn lay_pins_again(&mut self) {
+        self.view.details = self.view.tell_pins_apart(self.width_dip(), |n| self.named_display(n).to_string());
         self.view.lay_pins(self.pins_across());
         let visible = self.visible_lines();
         self.view.top = self.view.top.min(self.view.lines.len().saturating_sub(visible));
@@ -2319,7 +2330,7 @@ impl Session {
                     }
                     if section == Section::Pinned {
                         view.pins = std::mem::take(&mut view.lines);
-                        view.tell_pins_apart(|n| self.named_display(n).to_string());
+                        view.details = view.tell_pins_apart(self.width_dip(), |n| self.named_display(n).to_string());
                     }
                 }
                 view.lay_pins(self.pins_across());

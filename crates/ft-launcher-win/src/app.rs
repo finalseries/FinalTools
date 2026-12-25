@@ -5644,11 +5644,9 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                     .enumerate()
                     .filter_map(|(k, (_, pick))| {
                         let key = pick.pin_key()?;
-                        let mut detail = None;
                         let (name, face, gone) = match pick {
                             Pick::Entry(row) => {
                                 let e = &row.entry;
-                                detail = v.pinned_detail(from + k).map(str::to_string);
                                 let name = if e.broken { format!("{}{BROKEN}", e.name.display) } else { e.name.display.to_string() };
                                 (name, Face::Icon(entry_icon(e)), e.broken)
                             }
@@ -5658,7 +5656,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                                 (name.text, Face::Glyph(glyph), false)
                             }
                         };
-                        Some(Pin { key: key.as_str().into(), selected: v.selected == Some(from + k) && !plugin_selected, name, detail, face, gone })
+                        Some(Pin { key: key.as_str().into(), selected: v.selected == Some(from + k) && !plugin_selected, name, detail: v.pinned_detail(from + k).map(str::to_string), face, gone })
                     })
                     .collect();
                 pick += icons.len();

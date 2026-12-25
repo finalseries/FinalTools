@@ -263,6 +263,8 @@ enum Phase {
 /// The room for a pinned icon's name and what tells it apart, and what it leaves of a narrow row.
 const HINT_ROOM: f32 = 304.0;
 const HINT_LEAVES: f32 = 84.0;
+/// Room for the key and a number, which it has in any row.
+const HINT_LEAST: f32 = 72.0;
 
 /// Where the lines of pinned icons were drawn in a frame.
 struct PinRows {
@@ -973,7 +975,7 @@ impl Render for InputWindow {
         // The icons have no other name on the screen, so theirs shows in a narrow window too: in half the row, and in more of
         // a narrower one than the launcher's, so that what tells two apart is whole.
         let row = width - 2.0 * MARGIN;
-        let widest = (row / 2.0).max((row - HINT_LEAVES).min(HINT_ROOM));
+        let widest = (row / 2.0).max((row - HINT_LEAVES).min(HINT_ROOM)).max(row.min(HINT_LEAST));
         let hint = match (&scene.hint, pin_named) {
             (Some((key, does)), _) => with_logo.then(|| bar::hint(&t, key, does, None, bar::HINT_MAX)),
             (None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref(), widest)),
@@ -998,8 +1000,8 @@ impl Render for InputWindow {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
-                    // Where nothing scrolls too. A press that has not moved is a click still.
-                    if for_wheel.drag.get().is_some_and(|d| d.phase == Phase::Moving) && for_wheel.give_up_drag() {
+                    // Where nothing scrolls too, and where no move was told. A press that has not moved is a click still.
+                    if for_wheel.drag.get().is_some_and(|d| d.phase == Phase::Moving || d.far(e.position)) && for_wheel.give_up_drag() {
                         window.refresh();
                     }
                     if extent.scrolls() {
@@ -1657,6 +1659,12 @@ mod tests {
         cx.run_until_parked();
         let room = cx.debug_bounds("ft-hint").expect("the selected icon is named").size.width;
         assert!(bar::HINT_DETAIL * f32::from(room) >= 18.0 * 12.0, "{room:?}");
+
+        // A number has room in any window.
+        cx.simulate_resize(size(px(120.0), px(400.0)));
+        cx.run_until_parked();
+        let room = cx.debug_bounds("ft-hint").expect("the selected icon is named").size.width;
+        assert!(room >= px(HINT_LEAST), "{room:?}");
     }
 
     /// The empty box says what it searches while it is the launcher's own, and nothing while it is a plug-in's.
@@ -1773,7 +1781,8 @@ mod tests {
         let pin = |key: &str| Pin { key: key.into(), selected: false, name: key.into(), detail: None, face: Face::Icon(None), gone: false };
         let row = |from: usize, keys: [&str; 2]| Line::Pins { from, across: 2, icons: keys.map(pin).to_vec(), first: from == 0, last: from == 2 };
         let none = Modifiers::none();
-        for (moved, wheel, redrawn, scrolls) in [(true, true, true, true), (true, true, false, true), (true, false, true, true), (false, true, true, true), (false, false, true, true), (true, true, false, false)] {
+        // The last is moved with no move told: the wheel is turned over the other icon.
+        for (moved, wheel, redrawn, scrolls) in [(true, true, true, true), (true, true, false, true), (true, false, true, true), (false, true, true, true), (false, false, true, true), (true, true, false, false), (false, true, false, false)] {
             let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row(0, ["a", "b"]), row(2, ["c", "d"])]), Cell::default()));
             host.2.set(!scrolls);
             let (shared, _view, window) = window(cx, host.clone());

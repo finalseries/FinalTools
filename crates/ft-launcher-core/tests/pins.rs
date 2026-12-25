@@ -343,6 +343,41 @@ fn told(paths: &[&str]) -> Vec<Option<String>> {
         .collect()
 }
 
+/// In a window too narrow for what tells two names apart, each pin has its number instead, and no longer where the window
+/// is moved to a wider place.
+#[test]
+fn pins_have_numbers_in_a_narrow_window() {
+    let wide = MonitorInfo {
+        primary: false,
+        bounds: RectPx {
+            left: 120,
+            top: 0,
+            right: 2040,
+            bottom: 1000,
+        },
+        work: RectPx {
+            left: 120,
+            top: 0,
+            right: 2040,
+            bottom: 1000,
+        },
+        dpi: Dpi(96),
+    };
+    let mut h = eighteen(vec![work(120), wide]);
+    let numbers: Vec<Option<String>> = (1..=18).map(|n| Some(format!("({n})"))).collect();
+    let told = |h: &Harness| {
+        (0..18)
+            .map(|n| h.s.view().pinned_detail(n).map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(told(&h), numbers);
+    h.ev(Event::DragEnded {
+        top_left: PointPx { x: 500, y: 100 },
+        monitor: 1,
+    });
+    assert_eq!(told(&h), vec![None; 18]);
+}
+
 /// Pins of one name are told apart by the folders that only one of them is in, the nearest to the file first, and by the
 /// characters that differ where a folder's name is too long to show.
 #[test]
