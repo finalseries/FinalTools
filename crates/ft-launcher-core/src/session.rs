@@ -151,7 +151,7 @@ pub enum Pick<'a> {
 
 impl Pick<'_> {
     /// The key it is pinned by; `None` for a content action, which cannot be pinned (03's REQ-305).
-    fn pin_key(&self) -> Option<EntryKey> {
+    pub fn pin_key(&self) -> Option<EntryKey> {
         match self {
             Pick::Entry(r) => Some(r.entry.key.clone()),
             Pick::Extension(r) => Some(r.extension.key.clone()),
@@ -552,8 +552,8 @@ pub enum Event {
     PinToggled,
     /// Moves the selected pinned icon one place, to the front when `back` (REQ-63).
     PinShifted { back: bool },
-    /// The person dragged pinned pick `from` to the place of pinned pick `to` (REQ-63).
-    PinDragged { from: usize, to: usize },
+    /// The person dragged the pinned pick of this key to the place of pinned pick `to` (REQ-63).
+    PinDragged { key: EntryKey, to: usize },
     WindowMenu,
     WindowMenuChosen(WindowItem),
     /// The window lost activation (REQ-03).
@@ -1228,8 +1228,9 @@ impl Session {
                     }
                 }
             }
-            Event::PinDragged { from, to } => {
-                if self.visible {
+            Event::PinDragged { key, to } => {
+                let from = self.view.picks().take(self.view.pins.len()).position(|(_, p)| p.pin_key().as_ref() == Some(&key));
+                if let Some(from) = from.filter(|_| self.visible) {
                     self.move_pin(from, to, &mut out);
                 }
             }

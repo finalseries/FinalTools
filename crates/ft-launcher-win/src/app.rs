@@ -5629,8 +5629,10 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                 let icons: Vec<Pin> = v
                     .parts(line)
                     .iter()
+                    .zip(v.picks().skip(*from))
                     .enumerate()
-                    .filter_map(|(k, part)| {
+                    .filter_map(|(k, (part, (_, pick)))| {
+                        let key = pick.pin_key()?;
                         let (name, face, gone) = match part {
                             Line::Row(r) => {
                                 let e = &v.rows[*r].entry;
@@ -5644,7 +5646,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                             }
                             Line::Header(_) | Line::Status(_) | Line::Pins { .. } => return None,
                         };
-                        Some(Pin { selected: v.selected == Some(from + k) && !plugin_selected, name, face, gone })
+                        Some(Pin { key: key.as_str().into(), selected: v.selected == Some(from + k) && !plugin_selected, name, face, gone })
                     })
                     .collect();
                 pick += icons.len();
