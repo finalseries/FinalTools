@@ -1785,11 +1785,8 @@ fn what_of_the_clipboard_is_pasted(cx: &mut TestAppContext) {
     let paste = |t: &mut Test, entries: Vec<ClipboardEntry>| {
         t.cx.write_to_clipboard(ClipboardItem { entries });
         t.keys("ctrl-v");
-        t.host.asked.take()
-    };
-    let own = |t: &Test| PicturePlace {
-        spot: read(&*t.host, Editor::spot).unwrap(),
-        scrolled: 0,
+        let asked = t.host.asked.take().into_iter();
+        asked.map(|(_, sources)| sources).collect::<Vec<_>>()
     };
     let asked = paste(
         &mut t,
@@ -1799,14 +1796,14 @@ fn what_of_the_clipboard_is_pasted(cx: &mut TestAppContext) {
         .into_iter()
         .map(|name| Source::File(name.into()))
         .collect();
-    assert!(asked == [(own(&t), wanted)]);
+    assert!(asked == [wanted]);
     for entries in [vec![image()], vec![image(), text(" \n")]] {
         let asked = paste(&mut t, entries);
-        assert!(asked == [(own(&t), vec![Source::Pasted(vec![7])])]);
+        assert!(asked == [vec![Source::Pasted(vec![7])]]);
     }
     assert_eq!(t.text(), "one\ntwo", "nothing before the copies are there");
     let two = paste(&mut t, vec![image(), image()]);
-    assert_eq!(two[0].1.len(), 2);
+    assert_eq!(two[0].len(), 2);
     assert!(paste(&mut t, vec![image(), text("x")]).is_empty());
     assert_eq!(t.text(), "oxne\ntwo");
     assert!(paste(&mut t, vec![text(" ")]).is_empty());
@@ -1937,7 +1934,7 @@ fn pictures_arrive_while_the_note_is_used(cx: &mut TestAppContext) {
         e.replace_and_mark_text_in_range(Some(0..1), "x", None, window, cx);
     });
     let (mut above, _) = t.host.asked.borrow_mut().pop().unwrap();
-    above.spot = read(&*t.host, |e| e.spot_after(0)).unwrap();
+    above.spot = edit(&*t.host, |e| e.spot_after(0)).unwrap();
     t.input(|e, window, cx| e.insert_pictures(above, two.to_vec(), window, cx));
     t.commit("y");
     assert_eq!(t.text(), with_two.replace("a7", "y7"));

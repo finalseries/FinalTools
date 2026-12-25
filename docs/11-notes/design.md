@@ -175,7 +175,7 @@ The rest is as in the text fields of the other windows. `Tab` and `Esc` are left
 | Two pictures one after the other | have a small space between them |
 | Files, text and a picture on the clipboard at once | files first, then text that is not blank, then the picture, as in the clipboard history (REQ-216 to REQ-218) |
 | Files that are dropped | go after the line under the pointer, which a line shows meanwhile. They go in while an input method composes, too |
-| Pictures that come in after the user went on | go after the line they were meant for, wherever it is now, or after the caret's when it is gone. The caret, what is selected and what is in sight stay. Without anything done since, not even scrolling, the caret goes to after them |
+| Pictures that come in after the user went on | go after the line they were meant for, wherever it is now, or where it was when it is gone. The caret, what is selected and what is in sight stay. Without anything done since, not even scrolling, the caret goes to after them |
 | Two are asked for at one place before the first has come | they stand in the order they were asked for, with the caret after the last one |
 | Pictures that come in while lines are selected | after the last one, so that typing does not take them away |
 | A press beside a picture | the caret goes there. A press on it selects it, and does not scroll |

@@ -144,7 +144,10 @@ impl PictureView {
                 return;
             }
             "enter" | "space" => {
-                self.switch(self.view.center(), cx);
+                // Held down it would go back and forth.
+                if !event.is_held {
+                    self.switch(self.view.center(), cx);
+                }
                 cx.stop_propagation();
                 return;
             }
@@ -386,6 +389,25 @@ mod tests {
                     };
                     v.on_key_down(&event, cx);
                     assert_eq!(v.moved, point(px(1000.0 + x), px(1000.0 + y)), "{key}");
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn a_key_that_is_held_switches_once(cx: &mut TestAppContext) {
+        let (view, mut cx) = open(cx, picture(4000, 4000), false);
+        view.update(&mut cx, |v, cx| {
+            for key in ["enter", "space"] {
+                let before = v.own_size;
+                for is_held in [false, true, true] {
+                    let event = KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse(key).unwrap(),
+                        is_held,
+                        prefer_character_input: false,
+                    };
+                    v.on_key_down(&event, cx);
+                    assert_ne!(v.own_size, before);
                 }
             }
         });

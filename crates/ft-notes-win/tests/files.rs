@@ -660,7 +660,8 @@ fn k_1105_a_note_with_a_picture_after_a_restart() {
     let now = run.now();
     run.notes.edit(id, now, |e| {
         e.type_text("牛奶").unwrap();
-        e.insert_pictures(e.spot(), vec![picture]).unwrap();
+        let spot = e.spot();
+        e.insert_pictures(spot, vec![picture]).unwrap();
     });
     run.notes.picture_arrived();
     run.notes.close();

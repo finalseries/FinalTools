@@ -406,7 +406,8 @@ fn a_note_that_is_too_long_already_can_be_made_shorter() {
 #[test]
 fn req_1116_pictures_stand_on_lines_after_the_caret() {
     let two = |e: &mut Editor| {
-        e.insert_pictures(e.spot(), vec![picture(7), picture(8)])
+        let spot = e.spot();
+        e.insert_pictures(spot, vec![picture(7), picture(8)])
             .map(drop)
             .unwrap()
     };
@@ -459,7 +460,7 @@ fn req_1116_pictures_come_after_the_line_they_were_meant_for() {
             &["|b", "a", "<7>", "<8>"],
             2..4,
         ),
-        // The line is gone: after the caret's.
+        // The line is gone: where it was.
         (
             &["b", "c", "a|"],
             |e| {
@@ -467,8 +468,8 @@ fn req_1116_pictures_come_after_the_line_they_were_meant_for() {
                 e.delete_selection();
                 e.select(Selection::at(Pos::new(0, 0)));
             },
-            &["|b", "<7>", "<8>", "c"],
-            1..3,
+            &["|b", "c", "<7>", "<8>"],
+            2..4,
         ),
         // Changed and turned back is another version, and the caret stays.
         (
@@ -568,7 +569,8 @@ fn req_1116_pictures_for_one_place_keep_their_order() {
     assert_eq!(show(&e), ["a", "<3>|", "<1>", "<2>", "b"]);
     // The caret goes away from a picture and back between the two, and the first had to go below what was selected.
     let mut e = editor(&["a|", "b"]);
-    e.insert_pictures(e.spot(), vec![picture(1)]).unwrap();
+    let spot = e.spot();
+    e.insert_pictures(spot, vec![picture(1)]).unwrap();
     let second = e.spot();
     e.select(Selection::at(Pos::new(0, 0)));
     e.select(Selection::at(Pos::new(1, 1)));
@@ -601,7 +603,8 @@ fn req_1116_pictures_for_one_place_keep_their_order() {
     assert_eq!(show(&e), ["a", "<1>|", "<2>", "<3>", "b"]);
     // One is asked for above a picture, and that is taken back and done again.
     let mut e = editor(&["a|", "b"]);
-    e.insert_pictures(e.spot(), vec![picture(1)]).unwrap();
+    let spot = e.spot();
+    e.insert_pictures(spot, vec![picture(1)]).unwrap();
     let above = e.spot_after(0);
     e.undo();
     e.redo();
@@ -614,7 +617,8 @@ fn req_1116_pictures_for_one_place_keep_their_order() {
     ] {
         let mut e = editor(&["a|", "b"]);
         let three = (1..4).map(picture).collect();
-        e.insert_pictures(e.spot(), three).unwrap();
+        let spot = e.spot();
+        e.insert_pictures(spot, three).unwrap();
         let spot = e.spot_after(2);
         e.select(Selection::new(Pos::new(2, 0), Pos::new(last, 1)));
         back(&mut e);
@@ -626,7 +630,8 @@ fn req_1116_pictures_for_one_place_keep_their_order() {
     }
     // It changes places with the one below, and is deleted then.
     let mut e = editor(&["a|", "b"]);
-    e.insert_pictures(e.spot(), vec![picture(1), picture(2)])
+    let spot = e.spot();
+    e.insert_pictures(spot, vec![picture(1), picture(2)])
         .unwrap();
     e.select(Selection::at(Pos::new(1, 0)));
     e.move_down();
@@ -646,7 +651,7 @@ fn req_1116_pictures_for_one_place_keep_their_order() {
     e.select(Selection::at(Pos::new(2, 0)));
     e.move_up();
     e.insert_pictures(above, vec![picture(4)]).unwrap();
-    assert_eq!(show(&e), ["a", "|<2>", "<4>", "<1>", "<3>", "b"]);
+    assert_eq!(show(&e), ["a", "<4>", "|<2>", "<1>", "<3>", "b"]);
     // Two are asked for above a picture that is gone when they are there, and one was asked for before it came.
     let mut e = editor(&["a|", "b"]);
     let two = [e.spot(), e.spot()];
@@ -660,9 +665,35 @@ fn req_1116_pictures_for_one_place_keep_their_order() {
     e.insert_pictures(above[1], vec![picture(4)]).unwrap();
     let shown = show(&e).concat().replace('|', "");
     assert_eq!(shown, "a<2>b<3><4>");
+    // One asked for earlier is moved up over the picture that these two are to go above.
+    let mut e = editor(&["a|", "b"]);
+    let two = [e.spot(), e.spot()];
+    e.insert_pictures(two[0], vec![picture(1)]).unwrap();
+    let above = [e.spot_after(0), e.spot_after(0)];
+    e.insert_pictures(two[1], vec![picture(2)]).unwrap();
+    e.select(Selection::at(Pos::new(2, 0)));
+    e.move_up();
+    e.select(Selection::new(Pos::new(0, 0), Pos::new(3, 1)));
+    e.insert_pictures(above[0], vec![picture(3)]).unwrap();
+    e.select(Selection::at(Pos::new(0, 0)));
+    e.insert_pictures(above[1], vec![picture(4)]).unwrap();
+    assert_eq!(show(&e), ["|a", "<2>", "<1>", "b", "<3>", "<4>"]);
+    // The note was read again meanwhile: after the line, and the caret stays.
+    let mut old = editor(&["a|", "b"]);
+    let two = [old.spot(), old.spot()];
+    let mut e = Editor::open(old.into_lines(), Box::new(ids(5000)));
+    e.select(Selection::at(Pos::new(0, 1)));
+    let third = e.spot();
+    for (spot, number) in [(two[0], 1), (two[1], 2), (third, 3)] {
+        e.insert_pictures(spot, vec![picture(number)]).unwrap();
+        assert_eq!(show(&e).len(), 2 + usize::from(number));
+        assert_eq!(e.selection().caret.line == 0, number < 3);
+    }
+    assert_eq!(show(&e), ["a", "<1>", "<2>", "<3>|", "b"]);
     // Two after a picture that has another one below it.
     let mut e = editor(&["a|", "b"]);
-    e.insert_pictures(e.spot(), vec![picture(1), picture(2)])
+    let spot = e.spot();
+    e.insert_pictures(spot, vec![picture(1), picture(2)])
         .unwrap();
     e.select(Selection::at(Pos::new(1, 1)));
     let two = [e.spot(), e.spot()];
@@ -690,9 +721,10 @@ fn req_1116_pictures_for_one_place_keep_their_order() {
     assert_eq!(show(&e), ["ax", "<1>", "<2>|", "b"]);
     // One that is asked for afterwards goes where it says.
     let mut e = editor(&["a|", "b"]);
-    e.insert_pictures(e.spot(), vec![picture(1)]).unwrap();
-    e.insert_pictures(e.spot_after(0), vec![picture(2)])
-        .unwrap();
+    let spot = e.spot();
+    e.insert_pictures(spot, vec![picture(1)]).unwrap();
+    let spot = e.spot_after(0);
+    e.insert_pictures(spot, vec![picture(2)]).unwrap();
     assert_eq!(show(&e), ["a", "<2>|", "<1>", "b"]);
 }
 
@@ -730,41 +762,56 @@ fn lines_selected(e: &Editor) -> usize {
     to.line - from.line
 }
 
+fn line_of(e: &Editor, number: u8) -> Option<usize> {
+    let mut lines = e.lines().iter();
+    lines.position(|l| l.picture() == Some(&picture(number)))
+}
+
+/// Pairs are asked for at any line, and come one after the other while more are asked for.
 #[test]
 fn req_1116_waiting_pictures_keep_their_order_and_leave_the_selection_whole() {
     for seed in 0..5000_u64 {
         let mut roll = dice(seed);
         let mut e = editor(&["a|", "b", "c"]);
-        let first = e.lines()[0].id;
-        let mut asked: std::collections::VecDeque<_> = [e.spot(), e.spot(), e.spot()].into();
+        let mut asked = std::collections::VecDeque::new();
         let mut done = vec![];
-        for number in 1..=7 {
+        for number in 1..=12 {
             for _ in 0..roll(4) {
                 done.push(any_act(&mut e, 7, &mut roll));
-                // One more is asked for there, unless there are pictures that it would go in front of.
-                let none = e.lines().iter().all(|l| l.picture().is_none());
-                let first = e.lines().iter().position(|l| l.id == first);
-                if let Some(first) = first.filter(|_| none && roll(3) == 0) {
-                    asked.push_back(e.spot_after(first));
-                    done.push(9);
+            }
+            if number % 2 == 1 {
+                let line = match roll(2) {
+                    0 => e.selection().caret.line,
+                    _ => roll(e.lines().len()),
+                };
+                asked.push_back((number, e.spot_after(line)));
+                e.select(Selection::at(Pos::new(roll(3), 0)));
+                asked.push_back((number + 1, e.spot_after(line)));
+                done.extend([10, line]);
+            }
+            while asked.len() > roll(6) || number == 12 {
+                let Some((number, spot)) = asked.pop_front() else {
+                    break;
+                };
+                let selected = lines_selected(&e);
+                e.insert_pictures(spot, vec![picture(number), picture(number + 100)])
+                    .unwrap();
+                assert!(
+                    [0, selected].contains(&lines_selected(&e)),
+                    "{seed} {done:?}"
+                );
+                done.push(20);
+                for _ in 0..roll(3) {
+                    done.push(any_act(&mut e, 7, &mut roll));
+                }
+                let shown = show(&e);
+                for one in (1..12).step_by(2) {
+                    let of = |n| [line_of(&e, n), line_of(&e, n + 100)].into_iter().flatten();
+                    let (above, below) = (of(one).max(), of(one + 1).min());
+                    let kept = above.zip(below).is_none_or(|(above, below)| above < below);
+                    assert!(kept, "{seed} {one} {done:?} {shown:?}");
                 }
             }
-            let selected = lines_selected(&e);
-            let spot = asked.pop_front().unwrap();
-            let some = (0..=roll(2) as u8).map(|n| picture(number * 10 + n));
-            let new = e.insert_pictures(spot, some.collect()).unwrap();
-            assert!(
-                [0, selected].contains(&lines_selected(&e)),
-                "{seed} {done:?}"
-            );
-            // The next one is asked for with the caret after these, while others are on their way.
-            asked.push_back(e.spot_after(new.end - 1));
-            let shown = show(&e);
-            let numbers = shown.iter().filter_map(|l| {
-                let inner = l.split_once('<')?.1.split_once('>')?.0;
-                inner.parse::<u8>().ok()
-            });
-            assert!(numbers.is_sorted(), "{seed} {done:?} {shown:?}");
         }
     }
 }
@@ -775,8 +822,8 @@ fn req_1116_a_picture_asked_for_above_another_goes_there() {
     for seed in 0..5000_u64 {
         let mut roll = dice(seed);
         let mut e = editor(&["a|", "b", "c"]);
-        let behind = e.spot();
-        e.insert_pictures(e.spot(), vec![picture(1)]).unwrap();
+        let (spot, behind) = (e.spot(), e.spot());
+        e.insert_pictures(spot, vec![picture(1)]).unwrap();
         let first = e.lines()[0].id;
         let (spot, next) = (e.spot_after(0), e.spot_after(0));
         // Only half of the time are lines moved.
@@ -808,11 +855,7 @@ fn req_1116_a_picture_asked_for_above_another_goes_there() {
             .map(|_| any_act(&mut e, of, &mut roll))
             .collect();
         e.insert_pictures(next, vec![picture(5)]).unwrap();
-        let place = |n| {
-            let mut lines = e.lines().iter();
-            lines.position(|l| l.picture() == Some(&picture(n)))
-        };
-        if let (7, Some(one), Some(two)) = (of, place(3), place(5)) {
+        if let (7, Some(one), Some(two)) = (of, line_of(&e, 3), line_of(&e, 5)) {
             let shown = show(&e);
             assert!(one < two, "{seed} {done:?} {more:?} {last:?} {shown:?}");
         }
@@ -841,7 +884,8 @@ fn req_1123_a_picture_is_in_use_while_an_undo_step_has_it() {
     let used = |e: &Editor| e.pictures().any(|p| *p == picture(7));
     let mut e = editor(&["a|"]);
     assert!(!used(&e));
-    e.insert_pictures(e.spot(), vec![picture(7)]).unwrap();
+    let spot = e.spot();
+    e.insert_pictures(spot, vec![picture(7)]).unwrap();
     assert!(used(&e));
     back(&mut e);
     assert_eq!(show(&e), ["a|"]);
@@ -866,7 +910,8 @@ fn req_1106_a_note_that_never_held_anything() {
     e.undo();
     assert!(e.written(), "it held something once");
     let mut e = blank();
-    e.insert_pictures(e.spot(), vec![picture(7)]).unwrap();
+    let spot = e.spot();
+    e.insert_pictures(spot, vec![picture(7)]).unwrap();
     assert!(e.written());
     let mut e = blank();
     e.paste(Fragment::from_text("a")).unwrap();

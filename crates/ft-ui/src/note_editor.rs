@@ -37,7 +37,7 @@ use layout::{At, Composed, Layout, Row, Spec};
 pub trait NoteHost {
     fn read(&self, look: &mut dyn FnMut(&Editor));
 
-    /// Changes the note or only what is selected in it. [`Editor::revision`] tells which.
+    /// Changes the note, or only what is selected in it or asked for. [`Editor::revision`] tells which.
     fn edit(&self, change: &mut dyn FnMut(&mut Editor));
 
     /// Whether the note can be changed. One in 最近删除 cannot (REQ-1133): it can be selected and copied.
@@ -762,7 +762,7 @@ impl NoteEditor {
         if sources.is_empty() || !self.host.editable() {
             return;
         }
-        let spot = read(&*self.host, |editor| match line {
+        let spot = edit(&*self.host, |editor| match line {
             Some(line) => editor.spot_after(line),
             None => editor.spot(),
         });

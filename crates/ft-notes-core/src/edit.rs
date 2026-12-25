@@ -7,8 +7,7 @@
 //! An undo step keeps only what it changed, not the note, so every step can be kept while the window is open
 //! (REQ-1113).
 
-use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 
 use crate::fragment::{Fragment, Piece};
@@ -62,42 +61,14 @@ impl Selection {
     }
 }
 
-/// Where pictures are to go: after a line. Reading them takes a moment, and the note may change meanwhile, so the line is
-/// named by its id, and when it was named is kept with it.
+/// Where pictures are to go: after a line. Reading them takes a moment, and the note may change meanwhile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spot {
+    /// Of the request that [`Editor::spot_after`] keeps. A note that was read again meanwhile has none.
+    id: [u8; 16],
     line: LineId,
-    /// The line is the last of a row of pictures: this goes on with the row.
-    row: Option<u64>,
-    /// [`Editor::revision`] then.
-    revision: u64,
     /// `Editor::acts` then. The caret goes to after the pictures if the user has done nothing since.
     acts: Option<u64>,
-}
-
-/// What is known of a line that [`Editor::insert_pictures`] made. Pictures that go behind one another are a row, and
-/// they stay together in the order they were asked for.
-#[derive(Clone)]
-struct Arrived {
-    /// The line of their spot, and the revision it was taken in.
-    asked: LineId,
-    then: u64,
-    /// The same, or what they were put after when that was gone.
-    line: LineId,
-    /// What was above it then: it is what is left when this one is gone.
-    above: LineId,
-    /// The revisions with which it came, went, came back and so on.
-    turns: Vec<u64>,
-    /// The revision that began their row.
-    row: u64,
-}
-
-impl Arrived {
-    /// It was not in the note in that revision, and has come since.
-    fn since(&self, revision: u64) -> bool {
-        let turns = self.turns.partition_point(|turn| *turn <= revision);
-        turns % 2 == 0 && turns < self.turns.len()
-    }
 }
 
 impl Spot {
@@ -105,6 +76,19 @@ impl Spot {
     pub fn without_caret(self) -> Spot {
         Spot { acts: None, ..self }
     }
+}
+
+/// Pictures that were asked for.
+struct Request {
+    id: [u8; 16],
+    /// They go after this line, and after those of the requests `behind`, which were to go to the same place when this one
+    /// was made. So the order is settled then, and holds whatever happens to the lines until they are there.
+    line: LineId,
+    behind: BTreeSet<usize>,
+    /// They were asked for before the note was read again, so before all that are asked for in this one.
+    old: bool,
+    /// The lines they were given, as soon as they are there.
+    made: Vec<LineId>,
 }
 
 /// REQ-1115: the edit would take the note past [`TEXT_LIMIT`]. Nothing was changed.
@@ -168,7 +152,9 @@ pub struct Editor {
     revision: u64,
     /// How often the user has changed the note or what is selected. Pictures that come in are not counted.
     acts: u64,
-    arrived: HashMap<LineId, Arrived>,
+    requests: Vec<Request>,
+    /// What was above a line when it was taken out, if anything was.
+    gone: HashMap<LineId, Option<LineId>>,
     new_id: NewId,
 }
 
@@ -197,7 +183,8 @@ impl Editor {
             written: true,
             revision: 0,
             acts: 0,
-            arrived: HashMap::new(),
+            requests: Vec::new(),
+            gone: HashMap::new(),
             new_id,
         }
     }
@@ -472,106 +459,117 @@ impl Editor {
     }
 
     /// After the caret's line (REQ-1116).
-    pub fn spot(&self) -> Spot {
+    pub fn spot(&mut self) -> Spot {
         self.spot_after(self.selection.caret.line)
     }
 
     /// After a line, or after the last one when there are not so many.
-    pub fn spot_after(&self, line: usize) -> Spot {
+    pub fn spot_after(&mut self, line: usize) -> Spot {
         let line = line.min(self.lines.len() - 1);
-        let id = self.lines[line].id;
-        let below = &self.lines[line + 1..];
-        let row = self.arrived.get(&id).map(|a| a.row);
-        let row = row.filter(|row| {
-            let arrived = |line: &Line| self.arrived.get(&line.id).map(|a| a.row);
-            !below.iter().any(|line| arrived(line) == Some(*row))
+        let places = self.places();
+        let mut behind = BTreeSet::new();
+        for i in self.waiting(Some(line), &places) {
+            behind.insert(i);
+            behind.extend(&self.requests[i].behind);
+        }
+        let id = (self.new_id)();
+        let line = self.lines[line].id;
+        self.requests.push(Request {
+            id,
+            line,
+            behind,
+            old: false,
+            made: Vec::new(),
         });
         Spot {
-            line: id,
-            row,
-            revision: self.revision,
+            id,
+            line,
             acts: Some(self.acts),
         }
     }
 
-    /// REQ-1116: each picture on a line of its own, together after the line of `spot`. When that line is gone, after
-    /// what is left of its row, the line that the row was put after, or the caret's. What is selected stays. The answer is
-    /// where the new lines are.
+    /// The requests whose pictures are not there, and would go after this line. The others are lines like all lines: the
+    /// user sees whether something is asked for above or below them.
+    fn waiting(&self, line: Option<usize>, places: &HashMap<LineId, usize>) -> Vec<usize> {
+        let waits = |r: &Request| {
+            let there = r.made.iter().any(|id| places.contains_key(id));
+            !there && self.place(r, places) == line
+        };
+        let all = self.requests.iter().enumerate();
+        all.filter(|(_, r)| waits(r)).map(|(i, _)| i).collect()
+    }
+
+    /// A request that was made before the note was read again. They come in the order they were made.
+    fn old_request(&mut self, spot: Spot) -> usize {
+        let new = self.requests.len();
+        let all = self.requests.iter().enumerate();
+        let behind = all.filter(|(_, r)| r.old && r.line == spot.line);
+        let request = Request {
+            id: spot.id,
+            line: spot.line,
+            behind: behind.map(|(i, _)| i).collect(),
+            old: true,
+            made: Vec::new(),
+        };
+        let places = self.places();
+        for i in self.waiting(self.place(&request, &places), &places) {
+            if !self.requests[i].old {
+                self.requests[i].behind.insert(new);
+            }
+        }
+        self.requests.push(request);
+        new
+    }
+
+    fn places(&self) -> HashMap<LineId, usize> {
+        let lines = self.lines.iter().enumerate();
+        lines.map(|(i, line)| (line.id, i)).collect()
+    }
+
+    /// The line that the pictures of a request go after now. `None`: they go to the top.
+    fn place(&self, request: &Request, places: &HashMap<LineId, usize>) -> Option<usize> {
+        let behind = request.behind.iter().map(|i| &self.requests[*i]);
+        let made = behind.chain([request]).flat_map(|r| &r.made);
+        let last = made.filter_map(|id| places.get(id)).max().copied();
+        last.max(self.place_of(request.line, places))
+    }
+
+    /// Where a line is, or the one that was above it when it was taken out.
+    fn place_of(&self, mut line: LineId, places: &HashMap<LineId, usize>) -> Option<usize> {
+        loop {
+            match (places.get(&line), self.gone.get(&line)) {
+                (Some(place), _) => return Some(*place),
+                (None, Some(above)) => line = (*above)?,
+                // The note was read again without it.
+                (None, None) => return Some(self.selection.caret.line),
+            }
+        }
+    }
+
+    /// REQ-1116: each picture on a line of its own, together after the line of `spot`, or where that line was when it is
+    /// gone. What is selected stays. The answer is where the new lines are.
     ///
     /// When the user has done something since the spot was taken, the caret and what is selected stay with their
     /// lines, and the pictures do not get between the selected ones. Pictures that were asked for earlier come in earlier:
-    /// these go behind the ones that have come to the same place since, wherever those are now.
+    /// these go behind the ones that were asked for at the same place, wherever those are now.
     pub fn insert_pictures(
         &mut self,
         spot: Spot,
         pictures: Vec<Picture>,
     ) -> Result<Range<usize>, TooLong> {
-        let line_of = |id| self.lines.iter().position(|l| l.id == id);
-        let arrived = |line: &Line| self.arrived.get(&line.id);
-        let since = |a: &Arrived| a.since(spot.revision);
-        let home = line_of(spot.line);
-        // Or asked for after a picture that was there, and is gone.
-        let asked_there = |a: &Arrived| {
-            let gone = |id: &LineId| line_of(*id).is_none().then(|| self.arrived.get(id));
-            let next = |id: &LineId| gone(id).flatten().map(|a| a.asked);
-            let mut asked = std::iter::successors(Some(a.asked), next);
-            a.line == spot.line || asked.any(|id| id == spot.line)
-        };
-        // Up to the first of the row that the user saw below the line: what went behind that is not at the line.
-        let edge = |row: u64| {
-            let from = home.map_or(0, |line| line + 1);
-            let seen = |l| arrived(l).is_some_and(|a| a.row == row && !since(a));
-            let there = self.lines[from..].iter().position(seen);
-            there.map_or(self.lines.len(), |there| from + there)
-        };
-        let at_line = |id: LineId, a: &Arrived| {
-            let line = line_of(id).unwrap_or(self.lines.len());
-            asked_there(a) && line <= edge(a.row)
-        };
-        // Also when they are gone: the row that they began goes on.
-        let row = spot.row.or_else(|| {
-            let new = self.arrived.iter().filter(|(_, a)| since(a));
-            let there = new.filter(|(id, a)| at_line(**id, a));
-            // The last ones asked for before these are the ones to go behind, if there are several rows.
-            let nearest = there.max_by_key(|(_, a)| (a.then, Reverse(a.turns[0])));
-            nearest.map(|(_, a)| a.row)
-        });
-        let last = |which: &dyn Fn(&Arrived) -> bool| {
-            let is = |l: &Line| arrived(l).is_some_and(|a| Some(a.row) == row && which(a));
-            let edge = match (spot.row, row) {
-                (None, Some(row)) => edge(row),
-                _ => self.lines.len(),
-            };
-            self.lines[..edge].iter().rposition(is)
-        };
-        let left = |next: fn(&Arrived) -> LineId| {
-            let next = |id: &LineId| self.arrived.get(id).map(next);
-            std::iter::successors(Some(spot.line), next).find_map(line_of)
-        };
-        // What these are put after, apart from others that came before them.
-        let place = home.or_else(|| spot.row.and(last(&|_| true)));
-        let place = place.or_else(|| left(|a| a.above));
-        let place = place.or_else(|| last(&|_| true));
-        let place = place.or_else(|| left(|a| a.line));
-        let place = place.unwrap_or(self.selection.caret.line);
-        let line = self.lines[place].id;
-        // Some of the row may have come back above that.
-        let mut at = last(&since).map_or(place, |line| line.max(place)) + 1;
+        let known = self.requests.iter().position(|r| r.id == spot.id);
+        let follows = known.is_some() && spot.acts == Some(self.acts);
+        let request = known.unwrap_or_else(|| self.old_request(spot));
+        let place = self.place(&self.requests[request], &self.places());
+        let mut at = place.map_or(0, |line| line + 1);
         let count = pictures.len();
         if count == 0 {
             return Ok(at..at);
         }
         let acts = self.acts;
-        let follows = spot.acts == Some(acts);
-        let after_those = |at: usize| {
-            let there = self.lines[at..].iter();
-            let new = |l: &&Line| arrived(l).is_some_and(since);
-            at + there.take_while(new).count()
-        };
-        at = after_those(at);
         let (from, to) = self.selection.ends();
         if !follows && from.line < at && at <= to.line {
-            at = after_those(to.line + 1);
+            at = to.line + 1;
         }
         self.step(None, |e, out| {
             let new = pictures.into_iter().map(|p| e.new_picture(p)).collect();
@@ -583,17 +581,8 @@ impl Editor {
             };
         })?;
         self.written = true;
-        for new in at..at + count {
-            let arrived = Arrived {
-                asked: spot.line,
-                then: spot.revision,
-                line,
-                above: self.lines[new - 1].id,
-                turns: vec![self.revision],
-                row: row.unwrap_or(self.revision),
-            };
-            self.arrived.insert(self.lines[new].id, arrived);
-        }
+        let made = self.lines[at..at + count].iter().map(|line| line.id);
+        self.requests[request].made.extend(made);
         self.acts = acts;
         Ok(at..at + count)
     }
@@ -845,10 +834,11 @@ impl Editor {
         let bytes = |lines: &[Line]| lines.iter().map(|l| l.text_len() + 1).sum::<usize>();
         self.size = self.size + bytes(inserted) - bytes(&self.lines[at..at + removed]);
         let removed = at..at + removed;
-        for line in self.lines[removed.clone()].iter().chain(inserted) {
-            if let Some(arrived) = self.arrived.get_mut(&line.id) {
-                // The edit that this is a part of makes the next revision. It can also put the line back.
-                arrived.turns.push(self.revision + 1);
+        let above = inserted.last().or(self.lines[..at].last());
+        let above = above.map(|line| line.id);
+        for line in &self.lines[removed.clone()] {
+            if !inserted.iter().any(|new| new.id == line.id) {
+                self.gone.insert(line.id, above);
             }
         }
         self.lines.splice(removed, inserted.iter().cloned());

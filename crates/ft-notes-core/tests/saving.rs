@@ -359,7 +359,8 @@ fn k_1107_a_deleted_folder_then_one_note_restored() {
     let blank = notes.create(Some(folder), at(0));
     disk.pictures.insert([1; 32]);
     notes.edit(made[0], at(0), |e| {
-        e.insert_pictures(e.spot(), vec![picture(1)]).unwrap()
+        let spot = e.spot();
+        e.insert_pictures(spot, vec![picture(1)]).unwrap()
     });
     notes.delete_folder(folder, at(1)).unwrap();
     // The program ends between any two of the files: no note is outside 最近删除 without its folder.
@@ -448,7 +449,8 @@ fn req_1133_a_note_goes_after_30_days_also_while_the_program_runs() {
     disk.pictures.insert([1; 32]);
     let id = notes.create(None, at(0));
     notes.edit(id, at(0), |e| {
-        e.insert_pictures(e.spot(), vec![picture(1)]).unwrap()
+        let spot = e.spot();
+        e.insert_pictures(spot, vec![picture(1)]).unwrap()
     });
     notes.trash(&[id], at(0));
     disk.settle(&mut notes, at(0));
@@ -474,7 +476,8 @@ fn req_1134_a_note_deleted_for_good_takes_only_its_own_pictures() {
         let id = notes.create(None, at(0));
         let pictures: Vec<Picture> = pictures.iter().map(|n| picture(*n)).collect();
         notes.edit(id, at(0), |e| {
-            e.insert_pictures(e.spot(), pictures).unwrap()
+            let spot = e.spot();
+            e.insert_pictures(spot, pictures).unwrap()
         });
         id
     };
@@ -534,7 +537,10 @@ fn no_picture_is_deleted_while_one_is_on_its_way() {
     assert!(disk.pictures.contains(&[1; 32]));
     // The note is gone meanwhile, so nothing uses the picture.
     assert!(notes
-        .edit(id, at(1), |e| e.insert_pictures(e.spot(), vec![picture(1)]))
+        .edit(id, at(1), |e| {
+            let spot = e.spot();
+            e.insert_pictures(spot, vec![picture(1)])
+        })
         .is_none());
     notes.picture_arrived();
     disk.settle(&mut notes, at(1));
@@ -548,7 +554,10 @@ fn req_1123_a_copied_picture_stays_until_something_else_is_copied() {
     let id = notes.create(None, at(0));
     disk.pictures.extend([[1; 32], [2; 32]]);
     let both = vec![picture(1), picture(2)];
-    notes.edit(id, at(0), |e| e.insert_pictures(e.spot(), both).unwrap());
+    notes.edit(id, at(0), |e| {
+        let spot = e.spot();
+        e.insert_pictures(spot, both).unwrap()
+    });
     notes.copied([digest(1)]);
     notes.edit(id, at(0), |e| {
         e.select_all();
@@ -572,7 +581,8 @@ fn req_1134_a_copied_picture_goes_with_its_last_note() {
     let ids = [0, 1].map(|_| notes.create(None, at(0)));
     for id in ids {
         notes.edit(id, at(0), |e| {
-            e.insert_pictures(e.spot(), vec![picture(1)]).unwrap()
+            let spot = e.spot();
+            e.insert_pictures(spot, vec![picture(1)]).unwrap()
         });
     }
     notes.copied([digest]);
@@ -634,7 +644,8 @@ fn safe_1101_the_disk_is_right_at_every_moment() {
                         .for_each(|job| answer(&mut notes, &mut disk, job, now));
                     disk.pictures.insert([n; 32]);
                     notes.edit(any, at(now), |e| {
-                        e.insert_pictures(e.spot(), vec![picture(n)]).unwrap()
+                        let spot = e.spot();
+                        e.insert_pictures(spot, vec![picture(n)]).unwrap()
                     });
                     notes.picture_arrived();
                 }
