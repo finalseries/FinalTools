@@ -379,6 +379,8 @@ thread_local! {
     static LAST_HOTKEYS: Cell<Option<settings::HotkeysNow>> = const { Cell::new(None) };
     /// The take-back hook was wanted and could not be put in.
     static TAKE_BACK_FAILED: Cell<bool> = const { Cell::new(false) };
+    /// The launcher's window is gone: this thread's message loop is to end.
+    static ENDS: Cell<bool> = const { Cell::new(false) };
     /// Approval bytes off the observed rule that were logged already, so one value is logged once, not at every read.
     static UNKNOWN_APPROVAL_LOGGED: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
     /// Test builds only: the tray menu's labels after a context-menu seam call.
@@ -6078,7 +6080,20 @@ fn invalidate_notice() {
 /// A menu, prompt or dialog of the launcher's has ended: its loop no longer takes the messages, so the own loop is
 /// due again unless a GPUI window has the keyboard.
 pub(crate) fn modal_ended() {
-    gui::settle_loop();
+    if !quit_again() {
+        gui::settle_loop();
+    }
+}
+
+/// A system dialog that was open as the program ended may have taken the quit message for itself, and the program would stay
+/// with nothing to show. True when the program ends.
+pub(crate) fn quit_again() -> bool {
+    let ends = ENDS.with(|e| e.get());
+    if ends {
+        // SAFETY: ends this thread's message loop.
+        unsafe { PostQuitMessage(0) };
+    }
+    ends
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -6414,8 +6429,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             drop(with(|a| a.take_back.take()));
             update::stop();
             plugins::stop();
-            // SAFETY: ends this thread's message loop.
-            unsafe { PostQuitMessage(0) };
+            ENDS.with(|e| e.set(true));
+            quit_again();
             Some(LRESULT(0))
         }
         _ => None,
@@ -7041,6 +7056,21 @@ mod tests {
     /// L2: the backup and the app both at 100 when the question is asked, so it says nothing of the limits; 200 is
     /// accepted from outside while it is open. At the limits step 100 differs from 200: the count step runs (here 50
     /// go, asked, agreed) and 100 is applied through PR 9's step; declined, the result says the limits were kept.
+    /// A system dialog's own loop takes the quit message without handing it on.
+    #[test]
+    fn the_program_ends_though_a_dialog_took_the_quit_message() {
+        use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_QUIT};
+        let quits = || {
+            let mut msg = MSG::default();
+            // SAFETY: this thread's own queue.
+            unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() && msg.message == WM_QUIT }
+        };
+        assert!(!quit_again() && !quits());
+        ENDS.with(|e| e.set(true));
+        modal_ended();
+        assert!(quits());
+    }
+
     #[test]
     fn l2_the_limits_are_decided_at_the_step_on_the_settings_then() {
         for yes in [true, false] {

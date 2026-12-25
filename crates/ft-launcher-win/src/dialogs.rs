@@ -971,6 +971,7 @@ impl SystemDialog {
 impl Drop for SystemDialog {
     fn drop(&mut self) {
         SYSTEM_DIALOG.with(|d| d.set(false));
+        crate::app::quit_again();
     }
 }
 
