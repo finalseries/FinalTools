@@ -52,13 +52,15 @@ pub struct Stickers {
 /// The circle under that pin, and the pin's size.
 const STICKER: f32 = 26.0;
 const STICKER_GLYPH: f32 = 14.0;
+/// As [`BADGE_OFF`]: the circle is smaller than a gauge, and the badge lies on its rim.
+const STICKER_BADGE_OFF: f32 = 5.0;
 const PIN: &str = "\u{E718}";
 
 pub(crate) fn stickers(s: &Stickers, over: bool, t: &Theme) -> Div {
     let count = if s.count > 99 { "99+".to_string() } else { s.count.to_string() };
     let glyph = div().font_family(GLYPH_FONT).text_size(px(STICKER_GLYPH)).text_color(t.text).child(PIN);
     let circle = div().size(px(STICKER)).flex().items_center().justify_center().rounded_full().raised(t).when(over, |d| d.bg(t.raised_hover)).child(glyph);
-    div().relative().flex_none().size(px(SIDE)).flex().items_center().justify_center().child(circle).child(badge(&count, t))
+    div().relative().flex_none().size(px(SIDE)).flex().items_center().justify_center().child(circle).child(badge(&count, STICKER_BADGE_OFF, t))
 }
 
 /// How wide `n` of them are together.
@@ -128,12 +130,12 @@ pub(crate) fn card(says: &str, (k, n): (usize, usize), (width, margin, top): (f3
         .child(div().min_w_0().overflow_hidden().text_ellipsis().child(says))
 }
 
-/// The badge at the top left of a gauge.
-fn badge(says: &str, t: &Theme) -> Div {
+/// The badge at the top left of a gauge, `off` from its middle.
+fn badge(says: &str, off: f32, t: &Theme) -> Div {
     div()
         .absolute()
-        .right(px(SIDE / 2.0 + BADGE_OFF))
-        .bottom(px(SIDE / 2.0 + BADGE_OFF))
+        .right(px(SIDE / 2.0 + off))
+        .bottom(px(SIDE / 2.0 + off))
         .min_w(px(BADGE))
         .h(px(BADGE))
         .px(px(2.0))
@@ -155,7 +157,7 @@ pub(crate) fn draw(gauge: &Gauge, t: &Theme, scale: f32, still: bool) -> Div {
     let icon = gauge.icon.as_ref().map(|p| p.drawn_at((side * scale).round() as u32));
     let parts: Vec<(f32, Hsla)> = gauge.rings.iter().map(|r| (f32::from(r.value.min(100)) / 100.0, colour(r.level, t))).collect();
     let around = gauge.glow.map_or(Vec::new(), |g| glow::around(g, t, still));
-    let badge = (!gauge.badge.is_empty()).then(|| badge(&gauge.badge, t));
+    let badge = (!gauge.badge.is_empty()).then(|| badge(&gauge.badge, BADGE_OFF, t));
     div()
         .relative()
         .flex_none()
