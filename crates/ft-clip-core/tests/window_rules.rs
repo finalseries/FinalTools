@@ -78,6 +78,58 @@ fn a_mark_beyond_the_summary_shows_a_fragment_from_eight_characters_before_it() 
 }
 
 #[test]
+fn trailing_white_space_is_shown_but_neither_marked_nor_counted_as_a_cut() {
+    let spaces = "\u{3000}".repeat(1 << 16);
+    let r = text_row(&u(&spaces), &[0]);
+    assert!(r.text.is_empty() && r.marks.is_empty() && !r.cut_before && !r.cut_after);
+
+    let text = format!("{spaces}{}\r\n\t{spaces}", "a".repeat(SUMMARY_UNITS - 2));
+    let r = text_row(&u(&text), &[94, 95, u32::MAX]);
+    assert_eq!(r.text, format!("{}  ", "a".repeat(SUMMARY_UNITS - 2)));
+    assert!(r.marks.is_empty() && !r.cut_before && !r.cut_after);
+    let r = text_row(&u(&format!("{text}b")), &[94, 95, u32::MAX]);
+    assert_eq!(spans(&r.marks), [(94, 95)]);
+    assert!(r.cut_after && !r.cut_before);
+}
+
+#[test]
+fn a_large_row_marks_only_visible_characters_even_with_unpaired_surrogates() {
+    let mut units = u("\t\u{3000}a\r\n\t\n");
+    units.extend([0xd800, 0xd840, 0xdc00, 0xdc00]);
+    units.resize(1 << 20, b'x' as u16);
+    let plain = text_row(&units, &[]);
+    assert_eq!(plain.text, format!("a   \u{fffd}\u{20000}\u{fffd}{}", "x".repeat(SUMMARY_UNITS - 8)));
+    assert!(!plain.cut_before && plain.cut_after);
+    let marked = text_row(&units, &[200, 4, 1, 3, 2, 3, u32::MAX]);
+    assert_eq!(spans(&marked.marks), [(1, 2), (4, 7)]);
+    assert_eq!(marked.text, plain.text);
+    assert!(!marked.cut_before && marked.cut_after);
+    assert_eq!(text_row(&units, &[u32::MAX]), plain);
+}
+
+#[test]
+fn fragments_respect_crlf_and_astral_characters_at_both_edges() {
+    // A pair at the last display position consumes one unit. The following astral character
+    // is the first mark outside the summary.
+    let text = format!("{}\r\n\u{20000}z", "x".repeat(SUMMARY_UNITS - 1));
+    let r = text_row(&u(&text), &[95, 96]);
+    assert_eq!(r.text, format!("{} ", "x".repeat(SUMMARY_UNITS - 1)));
+    assert_eq!(spans(&r.marks), [(95, 96)]);
+    assert!(!r.cut_before && r.cut_after);
+    let r = text_row(&u(&text), &[96, 97]);
+    assert_eq!(r.text, "xxxxxx \u{20000}z");
+    assert_eq!(spans(&r.marks), [(7, 9)]);
+    assert!(r.cut_before && !r.cut_after);
+
+    // Eight decoded characters before the hit lands on LF. Include its CR too.
+    let text = format!("a{}\u{20000}123456Z", "\r\n".repeat(1 << 16));
+    let r = text_row(&u(&text), &[9]);
+    assert_eq!(r.text, " \u{20000}123456Z");
+    assert_eq!(spans(&r.marks), [(8, 9)]);
+    assert!(r.cut_before && !r.cut_after);
+}
+
+#[test]
 fn a_file_row_names_the_path_that_hit() {
     let p = |s: &str| FilePath { path: s.to_string(), kind: PathKind::File };
     let paths = [p(r"C:\a\first.txt"), p(r"C:\b\second.txt")];
