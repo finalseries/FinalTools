@@ -1,9 +1,7 @@
 //! Session rules that the vectors do not reach directly: menus bound to entries, removed entries, monitor
 //! changes, display limits, stored numbers, name identity, start directories, the alias and window menus.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ft_launcher_core::catalog::{EntryKey, LaunchTarget, RawItem, RawTarget, SourceId};
 use ft_launcher_core::persist::{decode_user_data, encode_user_data};
 use ft_launcher_core::placement::{place, MonitorInfo, PlaceInput, PointPx};
