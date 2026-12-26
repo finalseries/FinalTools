@@ -1,6 +1,6 @@
 //! The ground of a talk: the colours of the one that is asked, over the whole window, with lights that drift in it. When
-//! another is asked its colours come over the window from the side it is on, with a bright edge before them, sparks along the
-//! way, and a push to the lights. A question that is sent opens a ring of light from the middle, and while the answer comes
+//! another is asked its colours come over the window, from left to right for one farther right and the other way for one farther
+//! left, with a bright edge before them, sparks along the way, and a push to the lights. A question that is sent opens a ring of light from the middle, and while the answer comes
 //! light runs around the window's edge. All of it is flat shapes, gradients of two colours and soft discs, under the texts.
 //!
 //! Where the system does not animate, the colours only change.

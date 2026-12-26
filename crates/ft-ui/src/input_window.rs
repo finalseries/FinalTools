@@ -297,7 +297,9 @@ struct Shared {
     pending_text: RefCell<Option<String>>,
     /// What was pasted in the box with line breaks since the host last put a text in.
     pasted: RefCell<cards::Pasted>,
-    /// An action or a button of the panel was pressed since the text is what it is: it may have been for the text.
+    /// The panel's actions and the first of them, which is what Enter in the box does.
+    first: RefCell<Option<(String, String)>>,
+    /// The first action was pressed since the text is what it is: it was for the text.
     acted: Cell<bool>,
     /// The system rounds the native window's corners.
     rounded: Cell<bool>,
@@ -315,7 +317,7 @@ struct Shared {
     no_menu: Cell<bool>,
 }
 
-/// The host as the window tells it: what may have sent the text in the box is noted on the way.
+/// The host as the window tells it: what sends the text in the box is noted on the way.
 struct Heard {
     host: Rc<dyn InputHost>,
     shared: Rc<Shared>,
@@ -327,8 +329,9 @@ impl InputHost for Heard {
     }
 
     fn event(&self, event: InputEvent) {
-        if let InputEvent::Panel(PanelEvent::Component(ft_plugin_core::ui::Event::Acted { .. } | ft_plugin_core::ui::Event::Clicked { .. })) = &event {
-            self.shared.acted.set(true);
+        if let InputEvent::Panel(PanelEvent::Component(ft_plugin_core::ui::Event::Acted { id, action })) = &event {
+            let first = self.shared.first.borrow().as_ref().is_some_and(|(of, first)| of == id && first == action);
+            self.shared.acted.set(self.shared.acted.get() || first);
         }
         self.host.event(event);
     }
@@ -708,8 +711,7 @@ impl InputWindow {
             let mut rest = None;
             if self.field.read(cx).has_lines() {
                 let (long, short) = cards::Pasted::default().split(&text);
-                long.into_iter().for_each(|text| self.cards.add(text, &short));
-                rest = self.cards.shows().then_some(short);
+                rest = self.cards.hold(long, &short).then_some(short);
             }
             self.field.update(cx, |f, cx| f.set_text(rest.as_ref().unwrap_or(&text), cx));
             // What a panel is opened with is told to its plug-in as entered.
@@ -1246,6 +1248,7 @@ impl Render for InputWindow {
                 if self.panel.sync(p, &self.host, window, cx) {
                     window.focus(&self.field.focus_handle(cx), cx);
                 }
+                *self.shared.first.borrow_mut() = p.tree.actions().and_then(|(id, all)| Some((id.to_string(), all.first()?.id.clone())));
                 let before = self.panel_tree.replace(p.tree.clone());
                 if before.is_none_or(|t| first_slider(&t.root).is_none()) {
                     self.select_entered(&p.tree, cx);
@@ -3938,7 +3941,7 @@ mod tests {
             turns.push(pui::ChatTurn { question: format!("q{i}"), answer: vec![format!("a{i}")] });
         }
         children.push(text("does".into(), "按 Enter 提问"));
-        children.push(node("do", Kind::Actions { actions: vec![action("ask", "", true)] }));
+        children.push(node("do", Kind::Actions { actions: vec![action("ask", "", true), action("copy", "ctrl+b", true)] }));
         let group = pui::ChatGroup { from: "r1".into(), label: "今天".into() };
         let chat = pui::Chat { who: "who".into(), faces, model: "model".into(), groups: vec![group], open: "r1".into(), waiting: vec!["r2".into()], turns, begins: asked == 0, busy: false, taken };
         children.push(node("chat", Kind::Chat(Box::new(chat))));
@@ -3999,6 +4002,39 @@ mod tests {
         assert!(drawn(cx, "q2").size.height > last.size.height + px(100.0));
     }
 
+    /// In a window that is narrow and low the signs are beside the name of the model, and go with what is scrolled under them.
+    #[gpui::test]
+    fn a_talk_in_a_small_window_has_nothing_on_the_signs(cx: &mut TestAppContext) {
+        let (host, _shared, view, window) = talk_window(cx);
+        let drawn = |cx: &mut TestAppContext, id: &str| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap_or_else(|| panic!("{id} was drawn"));
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(gpui::size(px(716.0), px(330.0)));
+        redraw(cx, &view, window);
+        let (sign, model) = (drawn(cx, "who/b/sign"), drawn(cx, "model/box"));
+        gpui::VisualTestContext::from_window(window, cx).simulate_mouse_move(point(px(300.0), px(150.0)), None, Modifiers::none());
+        redraw(cx, &view, window);
+        gpui::VisualTestContext::from_window(window, cx).simulate_event(gpui::ScrollEvent {
+            position: point(px(300.0), px(150.0)),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-40.0))),
+            ..Default::default()
+        });
+        redraw(cx, &view, window);
+        let (now, under) = (drawn(cx, "who/b/sign").top() - sign.top(), drawn(cx, "model/box").top() - model.top());
+        assert!(now < px(-10.0) && (now - under).abs() < px(0.5), "{now:?} {under:?} {sign:?} {model:?} {:?}", view.read_with(cx, |v, _| (v.panel.view_bounds(), v.panel.scroll_offset())));
+
+        let mut tree = talk("b", 1, 0);
+        let Kind::Row { children } = &mut tree.root.kind else { unreachable!() };
+        let Kind::Column { children } = &mut children[1].kind else { unreachable!() };
+        let Kind::Select { options, .. } = &mut children[1].kind else { unreachable!() };
+        options[0].label = "很长的模型名".repeat(10);
+        host.tree.replace(Some(Rc::new(tree)));
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            redraw(cx, &view, window);
+        }
+        let (sign, model) = (drawn(cx, "who/a/sign"), drawn(cx, "model/box"));
+        assert!(sign.left() >= model.right() && model.size.width > px(80.0), "{sign:?} {model:?}");
+    }
+
     /// The box of a plug-in that takes line breaks: it grows, a long text that is pasted is a card, and all of it is gone
     /// when the question is.
     #[gpui::test]
@@ -4046,6 +4082,9 @@ mod tests {
         // So does it where the person only puts the caret elsewhere in it.
         let mut visual = gpui::VisualTestContext::from_window(window, cx);
         visual.simulate_click(point(px(400.0), px(INPUT_HEIGHT / 2.0)), Modifiers::none());
+        // Or has another action done.
+        cx.simulate_keystrokes(window, "ctrl-b");
+        assert!(host.told().contains(&PanelEvent::Component(pui::Event::Acted { id: "do".into(), action: "copy".into() })));
         host.tree.replace(Some(Rc::new(talk("b", 2, 2))));
         redraw(cx, &view, window);
         assert_eq!(shared.text.borrow().as_str(), "三四");

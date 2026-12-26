@@ -2,7 +2,7 @@
 //! that is pasted stands under them as a card, by itself and out of the way of what the person writes about it. A press puts
 //! it in the box, to be read and changed; its × takes it away. The plug-in is told all of it as one text.
 
-use gpui::{Div, Stateful};
+use gpui::{Div, ScrollHandle, Stateful};
 
 use super::*;
 use crate::glass::Glassy;
@@ -23,6 +23,7 @@ pub(super) struct Cards {
     all: Vec<String>,
     /// One more did not fit.
     refused: bool,
+    scroll: ScrollHandle,
 }
 
 /// `12,345`.
@@ -57,11 +58,18 @@ impl Cards {
 
     /// Keeps `text`, unless that is too much with what is `typed`.
     pub(super) fn add(&mut self, text: String, typed: &str) {
-        let long = self.all.iter().map(String::len).sum::<usize>() + typed.len() + text.len();
-        self.refused = long > MOST || self.all.len() == CARDS;
-        if !self.refused {
-            self.all.push(text);
+        self.refused = !self.hold(vec![text], typed);
+    }
+
+    /// Keeps all of `texts`, or none where that is too much with what is `typed`. Whether there are more cards now.
+    pub(super) fn hold(&mut self, texts: Vec<String>, typed: &str) -> bool {
+        let long = self.all.iter().chain(&texts).map(String::len).sum::<usize>() + typed.len();
+        if texts.is_empty() || long > MOST || self.all.len() + texts.len() > CARDS {
+            return false;
         }
+        self.all.extend(texts);
+        self.scroll.scroll_to_item(self.all.len() - 1);
+        true
     }
 
     pub(super) fn pop(&mut self) -> bool {
@@ -89,35 +97,47 @@ pub(super) struct Pasted {
 impl Pasted {
     /// `text` with the line breaks back in what was pasted, where it is what the box has.
     pub(super) fn restore(&self, text: &str) -> String {
-        if text != self.text {
-            return text.to_string();
-        }
+        if text == self.text { self.whole().0 } else { text.to_string() }
+    }
+
+    /// The text with all of its line breaks, and where in it is what was pasted, from its start on.
+    fn whole(&self) -> (String, Vec<Range<usize>>) {
         let mut parts: Vec<_> = self.parts.iter().collect();
         parts.sort_by_key(|(at, _)| at.start);
         let (mut out, mut done) = (String::new(), 0);
+        let mut places = Vec::new();
         for (at, was) in parts {
-            out.push_str(&text[done..at.start]);
+            out.push_str(&self.text[done..at.start]);
+            places.push(out.len()..out.len() + was.len());
             out.push_str(was);
             done = at.end;
         }
-        out + &text[done..]
+        out.push_str(&self.text[done..]);
+        (out, places)
     }
 
     /// The long ones of these that are in `text`, and what else is, unless that is long itself.
     pub(super) fn split(&self, text: &str) -> (Vec<String>, String) {
-        let (mut long, mut rest) = (Vec::new(), text.to_string());
-        for (_, was) in &self.parts {
-            let was = was.trim_matches('\n').trim_end();
-            if !crate::text_field::is_long(was) {
+        let (whole, places) = self.whole();
+        // A plug-in is given its text without the keyword and without the blanks at the ends.
+        let end = whole.trim_end().len();
+        let from = end.checked_sub(text.len()).filter(|from| whole.get(*from..end) == Some(text));
+        let (mut long, mut rest, mut done) = (Vec::new(), String::new(), 0);
+        for at in places {
+            let Some(from) = from else { break };
+            let was = whole[at.clone()].trim_matches('\n').trim_end();
+            // One that begins the text may have lost its own blanks, and nothing else.
+            let lost = at.start < from && !whole[at.start..from.min(at.end)].trim().is_empty();
+            if lost || at.end <= from || !crate::text_field::is_long(was) {
                 continue;
             }
-            // A plug-in is given its text without the blanks at the ends: one that begins it may have lost its own.
-            let at = rest.find(was).map(|at| at..at + was.len()).or_else(|| rest.starts_with(was.trim_start()).then(|| 0..was.trim_start().len()));
-            if let Some(at) = at {
-                rest.replace_range(at, "");
-                rest = rest.trim().to_string();
-                long.push(was.to_string());
-            }
+            rest.push_str(&text[done..at.start.saturating_sub(from)]);
+            done = (at.end - from).min(text.len());
+            long.push(was.to_string());
+        }
+        rest.push_str(&text[done..]);
+        if !long.is_empty() {
+            rest = rest.trim().to_string();
         }
         if crate::text_field::is_long(&rest) {
             long.push(std::mem::take(&mut rest));
@@ -152,8 +172,7 @@ impl InputWindow {
             // What was pasted before the plug-in was opened.
             let pasted = std::mem::take(&mut *self.shared.pasted.borrow_mut());
             let (long, rest) = pasted.split(self.field.read(cx).text());
-            if !long.is_empty() {
-                long.into_iter().for_each(|text| self.cards.add(text, &rest));
+            if self.cards.hold(long, &rest) {
                 self.field.update(cx, |f, cx| f.set_text(&rest, cx));
                 let entered = self.entered;
                 self.text_is(self.whole_text(cx));
@@ -244,7 +263,8 @@ impl InputWindow {
         };
         let cards: Vec<_> = self.cards.all.iter().enumerate().map(card).collect();
         let refused = self.cards.refused.then(|| div().flex_none().text_size(px(SMALL_FONT)).text_color(t.warning).child("太长了，没有放进来。"));
-        div().w_full().h(px(ROW)).flex_none().flex().items_center().gap(px(GAP)).occlude().children(cards).children(refused)
+        let cards = div().id("ft-cards").min_w_0().h_full().flex().items_center().gap(px(GAP)).overflow_x_scroll().track_scroll(&self.cards.scroll).children(cards);
+        div().w_full().h(px(ROW)).flex_none().flex().items_center().gap(px(GAP)).occlude().child(cards).children(refused)
     }
 }
 
@@ -261,6 +281,9 @@ mod tests {
         assert_eq!((cards.with("问题"), cards.with(" ")), ("一\n\n二\n\n问题".into(), "一\n\n二".into()));
         cards.add("x".repeat(MOST), "");
         assert!(cards.refused && cards.all.len() == 2);
+        // Several that were in the box already: all of them, or they stay there.
+        assert!(!cards.hold(vec!["x".into(); CARDS - 1], "") && cards.all.len() == 2);
+        assert!(cards.hold(vec!["x".into(); CARDS - 2], "") && cards.all.len() == CARDS);
         assert_eq!([0, 999, 1_240, 1_234_567].map(counted), ["0", "999", "1,240", "1,234,567"]);
     }
 
@@ -276,9 +299,18 @@ mod tests {
         let pasted = at(&is, &[("看看 ".len()..is.len(), &long)]);
         assert_eq!(pasted.split(pasted.restore(&is).trim()), (vec![long.trim_end().to_string()], "看看".into()));
         // Its own blanks go with it, and those around it stay.
-        assert_eq!(pasted.split(&format!("前 {}后", long.trim_end())), (vec![long.trim_end().to_string()], "前 后".into()));
+        let is = format!("ai 前 {}后", long.replace('\n', " "));
+        let pasted = at(&is, &[("ai 前 ".len()..is.len() - "后".len(), &long)]);
+        assert_eq!(pasted.split(&pasted.restore(&is)[3..]), (vec![long.trim_end().to_string()], "前 后".into()));
         // Alone it lost the blanks before its first line, and has them again.
+        let is = format!("ai {}", long.replace('\n', " "));
+        let pasted = at(&is, &[(3..is.len(), &long)]);
         assert_eq!(pasted.split(long.trim()), (vec![long.trim_end().to_string()], String::new()));
+        // The later one stands first and begins as the other does: each is whole, in the order they are read.
+        let more = format!("{long}还有\n");
+        let is = format!("ai {}{}", more.replace('\n', " "), long.replace('\n', " "));
+        let pasted = at(&is, &[(3 + more.len()..is.len(), &long), (3..3 + more.len(), &more)]);
+        assert_eq!(pasted.split(pasted.restore(&is)[3..].trim()), (vec![more.trim_end().to_string(), long.trim_end().to_string()], String::new()));
         // It came from somewhere else, or was written before.
         assert_eq!(Pasted::default().split(&long), (vec![long.clone()], String::new()));
         assert_eq!(Pasted::default().split("短"), (Vec::new(), "短".into()));

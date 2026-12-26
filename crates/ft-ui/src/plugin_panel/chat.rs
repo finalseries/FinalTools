@@ -124,7 +124,6 @@ pub(super) struct Talk {
     named: Option<(Instant, f32)>,
     /// The column that is seen, its last question, and since when it is.
     view: Option<(String, Option<String>, Instant)>,
-    begins: bool,
     taken: u32,
     /// The long questions that are shown whole.
     whole: HashSet<String>,
@@ -321,7 +320,6 @@ impl Panel {
             talk.by_row = false;
         }
         talk.taken = chat.taken;
-        talk.begins = chat.begins;
         // Another talk, or another question in this one: the last one is what the person wants to see.
         let last = chat.turns.last().map(|t| t.question.clone());
         let was = talk.view.take();
@@ -363,7 +361,7 @@ impl Panel {
         let (left, wide) = around.beside(aside);
         let place = Place { wide: around.wide, high: around.high, middle: (left + wide / 2.0, around.top + SIGN_AT) };
         let now = Instant::now();
-        let glow = self.talk.signs.get(&self.talk.who).filter(|_| chat.begins).map(|s| (left + s.x.is, around.top + s.y.is));
+        let glow = self.talk.signs.get(&self.talk.who).filter(|_| chat.begins).map(|s| (left + s.x.is, around.top + s.y.is + f32::from(self.scroll.offset().y)));
         let calm = self.talk.calm;
         let sky = self.talk.sky.as_mut()?;
         if t.high_contrast {
@@ -433,10 +431,11 @@ impl Panel {
         self.talk.moving |= comes < 1.0;
         let shown = if hidden { 0.0 } else { comes };
         let page = div().id("ft-plugin-tree").w_full().flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).flex().flex_col();
+        let mut faces = self.faces(chat, scene, host, &look, wide, dt, window, cx);
         let body = if chat.begins {
             let name = self.begins(chat, scene, host, &look, now, window, cx);
             let notes = div().w_full().max_w(px(NOTES)).px(px(MARGIN)).pt(px(16.0)).pb(px(PAD)).flex().flex_col().gap(px(GAP)).text_center().children(notes);
-            div().size_full().flex().flex_col().child(page.items_center().child(div().flex_none().h(px(NAME_AT))).child(name).child(notes))
+            div().size_full().flex().flex_col().child(page.relative().items_center().children(faces.drain(..)).child(div().flex_none().h(px(NAME_AT))).child(name).child(notes))
         } else {
             let room = (high - HEAD).max(1.0);
             let last = chat.turns.len().wrapping_sub(1);
@@ -466,7 +465,7 @@ impl Panel {
             let page = page.px(px(BESIDE)).pt(px(4.0)).children(turns).children((!inside.is_empty()).then(|| div().w_full().pb(px(PAD)).flex().flex_col().gap(px(GAP)).children(inside)));
             div().size_full().flex().flex_col().child(head).child(page.opacity(shown)).children(strip)
         };
-        let faces = self.faces(chat, scene, host, &look, wide, dt, window, cx);
+        // Over the talk they stay where they are; before it they go with the name under them.
         let main = div().relative().flex_1().min_w_0().h_full().child(body).child(listing::bar_of_scroll(self.scroll.clone(), &t)).children(faces);
         Some(div().flex_1().min_h_0().w_full().flex().flex_row().children(beside).child(main).into_any_element())
     }
@@ -586,8 +585,8 @@ impl Panel {
 
     /// The row over a talk; the signs at its right end are drawn by themselves.
     fn head(&self, chat: &Chat, scene: &PanelScene, host: &Rc<dyn InputHost>, look: &Look, window: &Window, cx: &mut Context<InputWindow>) -> Div {
-        let name = div().flex_none().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).text_color(look.t.text).child(self.name_of(chat, scene));
-        div().flex_none().w_full().h(px(HEAD)).px(px(BESIDE)).flex().items_center().gap(px(10.0)).child(name).children(self.pill(chat, scene, host, look, window, cx))
+        let name = div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).text_color(look.t.text).child(self.name_of(chat, scene));
+        div().flex_none().w_full().h(px(HEAD)).pl(px(BESIDE)).pr(px(BESIDE + chat.faces.len() as f32 * HEAD_STEP)).flex().items_center().gap(px(10.0)).child(name).children(self.pill(chat, scene, host, look, window, cx))
     }
 
     /// The model: a select as a small capsule.
@@ -603,7 +602,7 @@ impl Panel {
             .id(ElementId::Name(SharedString::from(format!("ft-plugin-select-{id}"))))
             .relative()
             .child(recorder(self.drawn.clone(), format!("{id}/box")))
-            .flex_none()
+            .min_w_0()
             .max_w(px(320.0))
             .h(px(PILL))
             .px(px(13.0))

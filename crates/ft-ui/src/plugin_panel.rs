@@ -1459,7 +1459,7 @@ impl Panel {
             }
             Kind::List { rows } => self.list(&node.id, rows, scene, host, look, window, cx),
             Kind::Progress { value: None } if look.talk => {
-                *animate = true;
+                *animate |= !look.still;
                 self.dots(look)
             }
             Kind::Progress { value } => {

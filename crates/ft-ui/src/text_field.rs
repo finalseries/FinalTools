@@ -42,9 +42,6 @@ pub(crate) fn is_long(text: &str) -> bool {
     text.split('\n').count() >= LONG_LINES || text.chars().nth(LONG_CHARS - 1).is_some()
 }
 
-/// How many pasted texts are remembered as they were.
-const PASTES: usize = 8;
-
 /// Steps of the undo history: at most this many are kept.
 const UNDO_STEPS: usize = 200;
 
@@ -524,9 +521,6 @@ impl TextField {
             self.broken.clone_from(&before.broken);
         }
         if let Some(was) = was {
-            if self.broken.len() == PASTES {
-                self.broken.remove(0);
-            }
             self.broken.push((range.start..at, was));
         }
         self.selection = at..at;
@@ -553,7 +547,7 @@ impl TextField {
             cx.emit(TextFieldEvent::Pasted(own));
             return;
         }
-        let breaks = !self.has_lines() && !self.masked && text.trim().contains(['\n', '\r']);
+        let breaks = !self.has_lines() && !self.masked && text.contains(['\n', '\r']);
         self.replace_with(self.selection.clone(), &own, breaks.then(|| area::many_lines(text)), Step::Other, cx);
     }
 

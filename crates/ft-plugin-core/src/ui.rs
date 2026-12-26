@@ -388,8 +388,10 @@ pub struct DialButton {
     pub glow: Option<Glow>,
 }
 
-/// What of a panel is what of a talk. The whole window is in the colours of the one that is asked, and they come over it from
-/// the side the next one is on.
+/// What of a panel is what of a talk. The whole window is in the colours of the one that is asked. For one farther right they
+/// come over it from left to right, and for one farther left the other way.
+///
+/// The parts stand in the tree's column itself, not deeper in it; the rows are those of the list at its side, where it has one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chat {
     /// The [`Kind::Choice`] of whom to ask. Its options are drawn as their faces.
@@ -418,7 +420,7 @@ pub struct Chat {
     #[serde(default, skip_serializing_if = "is_false")]
     pub busy: bool,
     /// How many questions were taken from the input box: with one more the host empties it, unless something else has been
-    /// typed there since.
+    /// typed there since Enter or the first action.
     #[serde(default)]
     pub taken: u32,
 }
@@ -772,14 +774,28 @@ impl Tree {
         chats.first().map(|(_, chat)| *chat)
     }
 
-    /// Whether all that a talk names is there, and once.
+    /// Whether all that a talk names is there, and once: the parts in the column that is the talk, and the rows in the list at
+    /// its side.
     fn has_parts(&self, chat: &Chat) -> bool {
-        let kind = |id: &str| self.find(id).map(|n| &n.kind);
+        let mut lists = Vec::new();
+        let column = match &self.root.kind {
+            Kind::Row { children } => match &children[..] {
+                [Node { kind: Kind::List { rows }, .. }, Node { kind: Kind::Column { children }, .. }] => {
+                    lists.push(&rows[..]);
+                    children
+                }
+                _ => children,
+            },
+            Kind::Column { children } => children,
+            _ => return false,
+        };
+        if lists.is_empty() {
+            self.root.lists(&mut lists);
+        }
+        let kind = |id: &str| column.iter().find(|n| n.id == id).map(|n| &n.kind);
         let Some(Kind::Choice { options, .. }) = kind(&chat.who) else { return false };
         let faces = chat.faces.len() == options.len() && options.iter().zip(&chat.faces).all(|(o, f)| o.id == f.option);
         let model = chat.model.is_empty() || matches!(kind(&chat.model), Some(Kind::Select { .. }));
-        let mut lists = Vec::new();
-        self.root.lists(&mut lists);
         let rows: Vec<&str> = lists.iter().flat_map(|rows| rows.iter().map(|r| r.id.as_str())).collect();
         let row = |id: &str| rows.contains(&id);
         let named = chat.groups.len() <= MAX_GROUPS && chat.groups.iter().all(|g| row(&g.from) && text_ok(&g.label, MAX_TEXT));
@@ -1064,6 +1080,7 @@ mod tests {
                 node("model", Kind::Select { label: String::new(), options: vec![option("m")], chosen: "m".into(), placeholder: String::new(), enabled: true }),
                 node("q", Kind::Text { text: "?".into(), style: TextStyle::Body }),
                 node("d", Kind::Document { text: "!".into() }),
+                node("other", Kind::List { rows: vec![row("inside")] }),
                 node("chat", Kind::Chat(Box::new(chat))),
             ],
         );
@@ -1081,7 +1098,7 @@ mod tests {
     fn a_talk_names_parts_that_are_there() {
         assert_eq!(talk().check(), Ok(()));
         assert_eq!(talk().chat().map(|c| c.who.as_str()), Some("who"));
-        let bad: [fn(&mut Chat); 13] = [
+        let bad: [fn(&mut Chat); 16] = [
             |c| c.who = "q".into(),
             |c| c.model = "who".into(),
             |c| c.model = "gone".into(),
@@ -1094,6 +1111,9 @@ mod tests {
             |c| c.turns[0].question = "d".into(),
             |c| c.turns[0].answer = vec!["gone".into()],
             |c| c.turns[0].answer.push(String::new()),
+            |c| c.turns[0].answer = vec!["talks".into()],
+            |c| c.turns[0].answer = vec!["main".into()],
+            |c| c.open = "inside".into(),
             |c| c.turns[0].answer = vec!["d".into(), "d".into()],
         ];
         for (i, change) in bad.iter().enumerate() {

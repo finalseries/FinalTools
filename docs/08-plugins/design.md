@@ -312,7 +312,7 @@ shows the picture without them, so a plug-in that needs them asks for a FinalToo
 **A talk.** `chat` has nothing of its own to show. It names other components of the tree by their ids, and a panel that is
 `large` is then drawn as a talk with one of several (`panel.md`, section 2). Those components are drawn as they are anywhere else and
 their events are the same ones; so a plug-in puts it last, and a program before this one shows the panel without it, with one line that says something is for a later one.
-At most one in a tree. A name of nothing, or of a component of another kind, and one component named twice are a fault.
+At most one in a tree. The parts it names stand in the column itself, not deeper in it, and the rows in the list at the side where there is one. A name of nothing, or of a component of another kind, and one component named twice are a fault.
 
 | Field | |
 | --- | --- |
@@ -324,7 +324,7 @@ At most one in a tree. A name of nothing, or of a component of another kind, and
 | `turns` | `[{ question, answer }]`, the oldest first: a `text`, and the ids of what is the answer. `question` is empty for what stands between two turns and nobody asked |
 | `begins` | Nothing was asked yet |
 | `busy` | The last turn is being answered |
-| `taken` | How many questions the plug-in took from the input box since the panel opened. With one more the program empties the box, unless something else was typed there since; the plug-in is told of the empty box as of any other text |
+| `taken` | How many questions the plug-in took from the input box since the panel opened. With one more the program empties the box, unless something else was typed there since Enter or the first action was pressed; the plug-in is told of the empty box as of any other text |
 
 **Actions.** What can be done on the panel, said once: at most one `actions` in a tree, wherever in it, and it is drawn in
 the bar at the bottom of the window, which does not scroll. The first action is the main one: a button, which Ctrl+Enter presses from
