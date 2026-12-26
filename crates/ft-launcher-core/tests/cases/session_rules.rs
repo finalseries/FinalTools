@@ -7,7 +7,7 @@ use ft_launcher_core::persist::{decode_user_data, encode_user_data};
 use ft_launcher_core::placement::{place, MonitorInfo, PlaceInput, PointPx};
 use ft_launcher_core::session::{Command, Effect, Event, Key, LaunchOutcome, LaunchRequest, MenuItem, Section, WindowItem};
 use ft_launcher_core::settings::{Settings, SummonPosition};
-use ft_launcher_core::user::{QueryUse, UserData};
+use ft_launcher_core::user::{QueryUse, UserData, UserItem};
 
 const A: &str = "D:\\资料\\报表甲.txt";
 const B: &str = "D:\\资料\\报表乙.txt";
@@ -18,6 +18,113 @@ fn with_items(paths: &[&str]) -> Harness {
         h.ev(Event::Command(Command::AddUserItem { path: p.to_string(), is_dir: false }));
     }
     h
+}
+
+#[test]
+fn one_pick_keeps_first_path_and_kind_and_refreshes_the_visible_search_once() {
+    let mut h = with_items(&[A]);
+    let key = EntryKey::for_user_item(A);
+    h.ev(Event::UserItemsChecked(vec![(key.clone(), false)]));
+    h.ev(Event::DisabledEntries([key.clone()].into()));
+    h.type_text("报表");
+    let items = vec![
+        UserItem { path: "d:/资料/报表甲.TXT".into(), is_dir: true },
+        UserItem { path: B.into(), is_dir: false },
+        UserItem { path: "d:/资料/./报表乙.txt".into(), is_dir: true },
+        UserItem { path: "D:/资料/报表".into(), is_dir: true },
+    ];
+    let add = Event::Command(Command::AddUserItems(items.clone()));
+    assert_eq!(h.ev(add.clone()), [Effect::SaveUserData, Effect::Redraw]);
+    assert_eq!(h.s.user().user_items, [UserItem { path: A.into(), is_dir: false }, items[1].clone(), items[3].clone()]);
+    assert!(h.s.entries().get(&key).unwrap().entry.broken);
+    assert_eq!(h.s.view().rows.len(), 2);
+    assert_eq!(h.s.view().selected, Some(0));
+    h.key(Key::Down);
+    assert!(h.ev(add).is_empty());
+    assert_eq!(h.s.view().selected, Some(1), "all duplicates leave selection alone");
+    assert!(h.ev(Event::Command(Command::AddUserItems(vec![]))).is_empty());
+    assert_eq!(&decode_user_data(&encode_user_data(h.s.user())).unwrap(), h.s.user());
+}
+
+#[test]
+fn a_large_batch_preserves_survivor_order_and_unrelated_imported_records() {
+    use ft_launcher_core::session::Session;
+    let item = |i| UserItem { path: format!("C:/Reports/{i}.txt"), is_dir: false };
+    let key = |i| EntryKey::for_user_item(&item(i).path);
+    let mut user = UserData::default();
+    user.user_items = (0..8192).map(item).collect();
+    // A command import can leave history and aliases for a path that is no longer in the list.
+    let absent = key(20000);
+    user.add_alias(&absent, "old");
+    user.record_open(Some("old"), &absent);
+    for i in 0..8192 {
+        user.history.by_query.entry("reports".into()).or_default().insert(key(i), QueryUse { count: 2, last: 1 });
+    }
+    let mut s = Session::new(Default::default(), user, vec![]);
+    let add = Command::AddUserItems((4096..12288).map(item).collect());
+    assert_eq!(s.handle(1, Event::Command(add)), [Effect::SaveUserData]);
+    let keys = (0..12288).step_by(2).map(key).chain([absent.clone()]).collect();
+    assert_eq!(s.handle(2, Event::Command(Command::RemoveUserItems(keys))), [Effect::SaveUserData]);
+    let u = s.user();
+    assert!(u.user_items.iter().cloned().eq((1..12288).step_by(2).map(item)));
+    assert_eq!(u.aliases[&absent], ["old"]);
+    assert_eq!(u.history.total(&absent), 1);
+    assert_eq!(u.history.by_query["reports"].len(), 4096);
+    assert!((0..8192).all(|i| u.history.by_query["reports"].contains_key(&key(i)) == (i % 2 == 1)));
+}
+
+#[test]
+fn removing_broken_items_matches_single_removals_and_late_launches_do_not_teach_replacements() {
+    use ft_launcher_core::session::{Notice, TargetState};
+    use ft_launcher_core::settings::Hotkey;
+
+    let c = "D:/资料/报表丙.txt";
+    let [a, b, keep] = [A, B, c].map(EntryKey::for_user_item);
+    let mut h = with_items(&[A, B, c]);
+    for (key, name) in [(&a, "报表甲.txt"), (&b, "报表乙.txt"), (&keep, "报表丙.txt")] {
+        h.ev(Event::Command(Command::AddAlias { key: key.clone(), alias: "周报".into() }));
+        h.ev(Event::Command(Command::Pin(key.clone())));
+        h.open("周报", name);
+        h.open("周报", name);
+    }
+    h.open("甲", "报表甲.txt");
+    let [started, failed, other] = ["报表甲.txt", "报表乙.txt", "报表丙.txt"].map(|name| {
+        h.type_text("报表");
+        launch_of(&h.enter_on(name)).0
+    });
+    h.type_text("周报");
+    h.ev(Event::UserItemsChecked(vec![(a.clone(), false), (b.clone(), false), (keep.clone(), false)]));
+    let mut singles = h.s.user().clone();
+    for key in [&a, &b] {
+        singles.remove_user_item(key);
+    }
+    let remove = Event::Command(Command::RemoveUserItems([a.clone(), b.clone(), h.key_of("A01")].into()));
+    assert_eq!(h.ev(remove.clone()), [Effect::SaveUserData, Effect::Redraw]);
+    assert!(h.ev(remove).is_empty());
+    assert_eq!(h.s.user(), &singles);
+    assert_eq!(h.s.view().selected, Some(0));
+    assert_eq!(h.s.view().rows.len(), 1);
+    assert_eq!(h.s.view().rows[0].entry.key, keep);
+    assert!(h.s.view().rows[0].entry.broken);
+    let press = Event::CommandHotkey { key: a.clone(), hotkey: Hotkey::DEFAULT, at: h.at };
+    assert!(matches!(h.ev(press.clone()).as_slice(), [Effect::Notify(Notice::CommandTarget { .. })]));
+    h.ev(Event::Command(Command::AddUserItems([A, B].map(|path| UserItem { path: path.into(), is_dir: false }).into())));
+    assert_eq!(h.s.target_state(&a), TargetState::Ready);
+    assert!(h.finish(started, LaunchOutcome::Started).is_empty());
+    assert!(matches!(h.finish(failed, LaunchOutcome::Failed).as_slice(), [Effect::Notify(Notice::LaunchFailed { .. })]));
+    h.finish(other, LaunchOutcome::Started);
+    let u = decode_user_data(&encode_user_data(h.s.user())).unwrap();
+    assert_eq!(&u, h.s.user());
+    assert_eq!(u.pinned, [keep.clone()]);
+    assert_eq!(u.recents, [keep.clone()]);
+    assert_eq!(u.history.total(&keep), 3);
+    for key in [a, b] {
+        assert!(!u.aliases.contains_key(&key));
+        assert!(!u.history.totals.contains_key(&key));
+        assert!(u.history.by_query.values().all(|m| !m.contains_key(&key) && !m.is_empty()));
+        assert!(!h.s.entries().get(&key).unwrap().entry.broken);
+    }
+    launch_of(&h.ev(press));
 }
 
 fn menu_items(fx: &[Effect]) -> (EntryKey, Vec<MenuItem>) {

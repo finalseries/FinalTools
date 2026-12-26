@@ -44,8 +44,9 @@ impl SearchSet {
     pub fn new(catalog: &CatalogSnapshot, user: &UserData, missing: &HashSet<EntryKey>) -> SearchSet {
         let mut entries: Vec<Arc<Entry>> = catalog.entries.clone();
         for u in &user.user_items {
-            let key = EntryKey::for_user_item(&u.path);
-            entries.push(Arc::new(user_entry(&u.path, u.is_dir, !missing.contains(&key))));
+            let mut entry = user_entry(&u.path, u.is_dir, true);
+            entry.broken = missing.contains(&entry.key);
+            entries.push(Arc::new(entry));
         }
         let mut items = Vec::with_capacity(entries.len());
         let mut by_key = HashMap::with_capacity(entries.len());
