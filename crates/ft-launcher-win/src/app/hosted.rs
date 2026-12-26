@@ -27,7 +27,7 @@ impl Window {
     }
 
     /// Whether it still is a window of that process that is in no other: not one that got the same handle after it.
-    fn is_there(self) -> bool {
+    pub(crate) fn is_there(self) -> bool {
         let hwnd = self.hwnd();
         // SAFETY: a plain query.
         self.process != 0 && process_of(hwnd) == self.process && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd
@@ -43,7 +43,7 @@ pub(super) struct Wanted {
 
 thread_local! {
     static WANTED: Cell<Option<Wanted>> = const { Cell::new(None) };
-    /// The window that was told to stand, and where.
+    /// The window that was told to stand, and where. What Windows did not take is not here, and is asked again the next time.
     static STANDS: Cell<Option<(Window, RECT)>> = const { Cell::new(None) };
 }
 
@@ -90,20 +90,24 @@ pub(super) fn follow() {
         STANDS.with(|s| s.set(at));
         return;
     }
+    let mut stands = stood;
     if let Some((old, _)) = stood.filter(|(old, _)| at.is_none_or(|(new, _)| new != *old)) {
         // SAFETY: asked of another process's window, which is still the one it was, without waiting.
-        unsafe {
-            let _ = ShowWindowAsync(old.hwnd(), SW_HIDE);
+        if !unsafe { ShowWindowAsync(old.hwnd(), SW_HIDE) }.as_bool() {
+            log("a plug-in's window could not be hidden; asked again");
+            return;
         }
+        stands = None;
     }
-    STANDS.with(|s| s.set(at));
     if let Some((window, r)) = at {
-        let shown = if stood.is_some_and(|(old, _)| old == window) { SET_WINDOW_POS_FLAGS(0) } else { SWP_SHOWWINDOW };
+        let shown = if stands.is_some() { SET_WINDOW_POS_FLAGS(0) } else { SWP_SHOWWINDOW };
         // SAFETY: as above.
-        unsafe {
-            let _ = SetWindowPos(window.hwnd(), Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | shown);
+        match unsafe { SetWindowPos(window.hwnd(), Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | shown) } {
+            Ok(()) => stands = at,
+            Err(e) => log(&format!("a plug-in's window could not be placed; asked again: {e}")),
         }
     }
+    STANDS.with(|s| s.set(stands));
     write_test_state();
 }
 

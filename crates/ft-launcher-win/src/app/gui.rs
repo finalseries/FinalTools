@@ -600,9 +600,13 @@ fn plugin_outcome(out: plugins::Outcome) {
 
 /// The plug-in's window in the panel was pressed while another program was in front, and the keyboard with it.
 fn come_forward() {
-    // SAFETY: activating our own window; no borrow is held. The plug-in let it; refused, it stays where it is.
+    let input = handles().input;
+    // SAFETY: activating our own window, unless it was hidden meanwhile; no borrow is held. The plug-in let it; refused, it
+    // stays where it is.
     unsafe {
-        let _ = SetForegroundWindow(handles().input);
+        if IsWindowVisible(input).as_bool() {
+            let _ = SetForegroundWindow(input);
+        }
     }
 }
 

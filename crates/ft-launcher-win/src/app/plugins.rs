@@ -2895,9 +2895,9 @@ impl Plugins {
     /// The panel's picture for the window while one is open: the plug-in's tree, or 正在打开插件… until it comes.
     pub fn panel_scene(&self) -> Option<PanelScene> {
         let open = self.open.as_ref()?;
-        // The window of one that stopped went with it, and the keys are nobody's.
-        let Some(tree) = open.tree.clone().filter(|t| open.calls.is_some() || !t.is_window()) else {
-            let text = if open.calls.is_some() { STARTING } else { "" };
+        // Where the plug-in's window is gone, as with one that stopped, the keys are nobody's.
+        let Some(tree) = open.tree.clone().filter(|t| !t.is_window() || self.window().is_some()) else {
+            let text = if open.calls.is_some() && open.tree.is_none() { STARTING } else { "" };
             let root = Node { id: "starting".into(), kind: Kind::Text { text: text.into(), style: TextStyle::Hint } };
             return Some(PanelScene { tree: Rc::new(Tree { root }), pictures: Vec::new(), notice: open.notice.clone(), room: None });
         };
@@ -2916,9 +2916,9 @@ impl Plugins {
         Some(PanelScene { tree, pictures, notice: open.notice.clone(), room: None })
     }
 
-    /// The plug-in's own window that is the open panel, if it is one.
+    /// The plug-in's own window that is the open panel, if it is one, and still there.
     pub fn window(&self) -> Option<Hosted> {
-        self.open.as_ref().filter(|o| o.calls.is_some())?.own
+        self.open.as_ref().filter(|o| o.calls.is_some())?.own.filter(|w| w.is_there())
     }
 
     /// Whether the open panel's plug-in asked for a large one, from the moment it opens.
@@ -3247,8 +3247,8 @@ impl Plugins {
             }
             // As a `Reveal`: once for what the person did.
             Step::Connect => return Outcome { connect: true, ..Outcome::default() },
-            // The session knows of a `window` in the tree, and not that it was none of the plug-in's.
-            Step::Front if open.own.is_none() => {}
+            // The session knows of a `window` in the tree, and not whether that is one of the plug-in's.
+            Step::Front if !open.own.is_some_and(|w| w.is_there()) => {}
             Step::Front => return Outcome { front: true, ..Outcome::default() },
             Step::Notify { text, level } => open.notice = Some(Notice { text, level }),
             Step::Close => {
@@ -4621,6 +4621,7 @@ mod panel_tests {
             Ok(match got {
                 Got::Open => vec![tree(own)],
                 Got::Input(text) if text == "other" => vec![tree(u64::from(u32::MAX) - 1), Action::Front],
+                Got::Input(text) if text == "front" => vec![Action::Front],
                 Got::Input(_) => vec![tree(own), Action::Front],
                 _ => vec![],
             })
@@ -4636,8 +4637,13 @@ mod panel_tests {
         assert_eq!(asks("own"), (true, true));
         assert_eq!(asks("other"), (false, false));
         assert_eq!(asks("own again"), (true, true));
+        assert!(h.p.panel_scene().unwrap().tree.is_window());
+        // Gone while its tree is still the last: the keys are the box's again.
         // SAFETY: made above.
         unsafe { DestroyWindow(made) }.unwrap();
+        assert!(h.p.window().is_none() && !h.p.panel_scene().unwrap().tree.is_window());
+        let told = h.p.input("front");
+        assert!(!told.and(h.p.settle()).front);
     }
 
     /// A plug-in that is an app is told how its service stands, has its tool called for it and no other, hears that the

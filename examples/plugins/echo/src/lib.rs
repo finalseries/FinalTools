@@ -443,6 +443,7 @@ impl Echo {
                     remote.notify("revealed", Level::Info);
                 });
             }
+            "window" if !host.is_hosted() => self.typed = "no place for a window".into(),
             "window" => self.window = self.window.or_else(|| window::make(host.remote())),
             "print" => {
                 println!("this is not a frame");

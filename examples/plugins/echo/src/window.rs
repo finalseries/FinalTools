@@ -77,6 +77,9 @@ pub fn make(host: Remote) -> Option<u64> {
             RegisterClassW(&class);
             let window = CreateWindowExW(TOPMOST_TOOL_NOACTIVATE, name.as_ptr(), name.as_ptr(), WS_POPUP, 0, 0, 100, 100, null, null, null, std::ptr::null());
             let _ = to.send(window as usize as u64);
+            if window.is_null() {
+                return;
+            }
             // As long as a `MSG`, and as aligned.
             let mut message = [0usize; 8];
             while GetMessageW(&mut message, null, 0, 0) > 0 {
