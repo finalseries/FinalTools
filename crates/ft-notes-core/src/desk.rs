@@ -610,6 +610,29 @@ impl Desk {
     /// All notes by their folders, 未分类 first. 最近删除 is not among them, nor is a folder without notes.
     pub fn all_sheets(&self) -> Vec<(String, Vec<Vec<Line>>)> {
         let library = self.library();
+        // A few folders need no extra table. For many, partition the ordered list once:
+        // every folder uses the same ordering as All, including ties.
+        if library.folders().len() > 32 {
+            let mut groups: HashMap<_, Vec<_>> = HashMap::new();
+            for head in library.list(Place::All) {
+                groups
+                    .entry(library.folder_of(head))
+                    .or_default()
+                    .push(head.id);
+            }
+            let own = library
+                .folders()
+                .iter()
+                .map(|f| (Some(f.id), f.name.as_str()));
+            return std::iter::once((None, UNFILED))
+                .chain(own)
+                .filter_map(|(folder, name)| {
+                    let notes = self.sheets(groups.get(&folder)?);
+                    (!notes.is_empty()).then(|| (name.to_owned(), notes))
+                })
+                .collect();
+        }
+
         let own = library.folders().iter();
         let own = own.map(|f| (Place::Folder(f.id), f.name.as_str()));
         std::iter::once((Place::Unfiled, UNFILED))

@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use common::{ids, lines, picture};
 use ft_notes_core::desk::{Choice, Desk};
-use ft_notes_core::library::{Folder, FolderError, Place, TRASH_DAYS};
+use ft_notes_core::library::{Folder, FolderError, Place, TRASH_DAYS, UNFILED};
 use ft_notes_core::note::{title, FolderId, Head, NoteId, Title};
 use ft_notes_core::notes::Now;
 use ft_notes_core::search::{Excerpt, Index};
@@ -613,4 +613,59 @@ fn everything_is_exported_by_folder_but_what_was_deleted() {
     let mut empty = Desk::new(new_id(), None);
     empty.create(false, at(1));
     assert!(empty.all_sheets().is_empty() && !empty.has_sheets(Place::All));
+}
+
+/// REQ-1128, REQ-1137: exporting all gives the same sheets, in the same order, as exporting each place.
+#[test]
+fn all_sheets_matches_individual_exports() {
+    for count in [0, 1, 4, 32, 33, 80] {
+        let folders = (1..=count)
+            .rev()
+            .map(|i| Folder {
+                id: FolderId([i; 16]),
+                name: format!("Folder {i}"),
+            })
+            .collect();
+        let entries = (1..=240)
+            .rev()
+            .map(|i| {
+                let head = Head {
+                    id: note(i),
+                    folder: match i % 7 {
+                        0 => None,
+                        1 => Some(FolderId([255; 16])), // No longer present.
+                        2 => Some(WORK),
+                        _ => Some(FolderId([i % 40 + 1; 16])),
+                    },
+                    pinned: i % 3 == 0,
+                    created: u64::from(i % 4),
+                    modified: u64::from(i % 5),
+                    trashed: (i % 11 == 0).then_some(at(0).date),
+                };
+                let lines = match i % 13 {
+                    0 => lines(&["  "]),
+                    1 => lines(&["<7>"]),
+                    _ => lines(&[&format!("Note {i}"), "[x] done"]),
+                };
+                let index = Index::new(&lines);
+                (head, lines, index)
+            })
+            .collect();
+        let mut desk = Desk::new(new_id(), None);
+        desk.load(Some(folders), entries, at(0));
+        let library = desk.library();
+        let mut expected = Vec::new();
+        let folders = library
+            .folders()
+            .iter()
+            .map(|f| (Place::Folder(f.id), f.name.as_str()));
+        for (place, name) in std::iter::once((Place::Unfiled, UNFILED)).chain(folders) {
+            let ids: Vec<_> = library.list(place).iter().map(|h| h.id).collect();
+            let sheets = desk.sheets(&ids);
+            if !sheets.is_empty() {
+                expected.push((name.to_owned(), sheets));
+            }
+        }
+        assert!(desk.all_sheets() == expected, "{count} folders");
+    }
 }
