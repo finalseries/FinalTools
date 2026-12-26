@@ -155,10 +155,10 @@ fn a_taken_hotkey_is_taken_back_when_the_switch_is_on() {
 }
 
 /// 抢回呼出快捷键 against a program that registers nothing and keeps the combination by a keyboard hook of its own, put in after
-/// the launcher's: the press summons, once, and that program never sees it.
+/// the launcher's: the press summons, once, and that program never sees it, also when all of its keys come at once.
 #[test]
 fn a_hotkey_another_programs_hook_keeps_is_taken_back() {
-    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_F9, VK_MENU, VK_SHIFT};
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_ESCAPE, VK_F9, VK_MENU, VK_SHIFT};
     let _one = serial();
     let _desk = Desk::new();
     let setup = Setup::new("take-back-hook");
@@ -166,6 +166,15 @@ fn a_hotkey_another_programs_hook_keeps_is_taken_back() {
     std::fs::write(setup.data.join("preferences.json"), r#"{"v":1,"data":{"take_back_summon":true}}"#).unwrap();
     let l = setup.start_as_written();
     front_editor_if_needed();
+    // Before anything was pressed since that hook went in, so the launcher's is behind it until the modifiers come.
+    let rival = Rival::start(VK_F9);
+    hotkey();
+    l.wait_shown("the keys at once show the input window", |s| s.notice.is_none());
+    assert_eq!(rival.kept(), 0, "the other program's hook did not get the keys that came at once");
+    drop(rival);
+    assert!(wait_until(WAIT, || Some(foreground()) == l.input_window()), "the input window has the foreground: {}", desk_report());
+    press(VK_ESCAPE);
+    assert!(wait_until(WAIT, || !l.input_window().is_some_and(is_shown)), "Esc hides it");
     let rival = Rival::start(VK_F9);
     let step = |vk, up| {
         send_keys(&[key_input(vk, up)]);

@@ -575,15 +575,17 @@ impl Rival {
     pub fn start(vk: VIRTUAL_KEY) -> Rival {
         RIVAL_KEPT.store(0, Ordering::SeqCst);
         RIVAL_KEY.store(u64::from(vk.0), Ordering::SeqCst);
-        let (tx, rx) = std::sync::mpsc::channel();
+        // Handed over from hand to hand: with nobody there to take it, and to end it later, the hook does not stay.
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
         std::thread::spawn(move || {
             // SAFETY: a hook owned by this thread, which pumps messages for it until it is told to end.
             unsafe {
                 let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_rival_key), None, 0).expect("the other hook");
                 let mut msg = MSG::default();
                 let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-                let _ = tx.send(GetCurrentThreadId());
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                if tx.send(GetCurrentThreadId()).is_ok() {
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                }
                 let _ = UnhookWindowsHookEx(hook);
             }
         });

@@ -476,7 +476,8 @@ default) uses a low-level keyboard hook (`takeback.rs`).
 Until then the hook was in only while the registration was refused. A program that takes the combination by a hook of its own
 registers nothing: the registration here succeeds, the page says nothing, and the press never comes. So the hook is in for as
 long as the switch is on, and it goes in again each time a modifier of the combination goes down. The system asks the
-hook put in last first, so this one is the first when the main key comes, however late the other program put its own in.
+hook put in last first, so this one is the first when the main key comes, however late the other program put its own in. It
+goes in before the hook answers for the modifier, so that a main key right after it is not missed; the older one goes after.
 
 - **What it sees and keeps.** The hook exists only while the switch is on and the summon's row is held here or refused as taken
   (at start or on its return, with ERROR_HOTKEY_ALREADY_REGISTERED; any other error keeps its notice); it goes while the row is

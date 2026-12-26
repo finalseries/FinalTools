@@ -32,7 +32,7 @@
 //! first for a combination without a modifier, when it keeps the modifier's press too, or when it goes in again at the same
 //! press as this one does.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -70,7 +70,8 @@ const MARK: usize = 0x4654_524C;
 const AGAIN_MS: u32 = 60_000;
 /// To the hook's thread: take nothing more, and go once the keys kept so far are up.
 const WM_END: u32 = WM_APP + 1;
-/// To the hook's thread: a modifier of the combination went down, so the hook goes in again, before all others.
+/// To the hook's thread: a modifier of the combination went down, so the hook went in again, before all others, and the older
+/// one is to go.
 const WM_FIRST: u32 = WM_APP + 2;
 const ENDING_MS: u32 = 50;
 /// A kept key that is held repeats sooner than this: the longest delay the keyboard's settings offer is a second
@@ -92,7 +93,14 @@ static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 thread_local! {
     /// The hook's thread was told to end.
     static ENDING: Cell<bool> = const { Cell::new(false) };
+    /// What this thread has in, the last one last.
+    static HOOKS: RefCell<Vec<HHOOK>> = const { RefCell::new(Vec::new()) };
+    /// The event being handed on: while two of this thread's hooks are in, it comes to the older one as well.
+    static PASSING: Cell<Option<Event>> = const { Cell::new(None) };
 }
+
+/// One key event, told from others by all that is said of it: which message, key, scan code, flags, time and mark.
+type Event = (usize, u32, u32, u32, u32, usize);
 
 /// Never 0 for a combination with a main key.
 pub fn pack(hk: Hotkey) -> u32 {
@@ -206,20 +214,26 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION the system passes a KBDLLHOOKSTRUCT that lives through the call.
         let event = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
+        let whole: Event = (wp.0, event.vkCode, event.scanCode, event.flags.0, event.time, event.dwExtraInfo);
+        if PASSING.get() == Some(whole) {
+            // SAFETY: handing the event on as it came.
+            return unsafe { CallNextHookEx(None, code, wp, lp) };
+        }
         let vk = event.vkCode as u16;
         let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
         if event.dwExtraInfo == MARK {
             if stops_relay(RELAY.load(Ordering::Relaxed), down, || with_modifiers_down(vk)) {
                 return LRESULT(1);
             }
-            // SAFETY: handing the event on as it came.
-            return unsafe { CallNextHookEx(None, code, wp, lp) };
+            return hand_on(whole, code, wp, lp);
         }
         let wanted = if ENDING.get() { 0 } else { WANTED.load(Ordering::Relaxed) };
         // The state inside the procedure is from before this event (LowLevelKeyboardProc's page).
         let before = || is_down(VIRTUAL_KEY(vk));
         if down && leads(wanted, vk) && !before() {
-            // Not from in here, where the system waits for the answer.
+            // From in here, while the system waits for the answer: the next key, however soon, comes to the new one. Where that
+            // fails, the loop tries again.
+            let _ = go_first();
             // SAFETY: a message with no pointers to this thread, whose loop it is.
             let _ = unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_FIRST, WPARAM(0), LPARAM(0)) };
         }
@@ -232,9 +246,19 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if key != Key::Pass {
             return LRESULT(1);
         }
+        return hand_on(whole, code, wp, lp);
     }
     // SAFETY: handing the event on as it came.
     unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+/// On to the next hook, which may be an older one of this thread: that hands it on and judges it no more.
+fn hand_on(event: Event, code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let outer = PASSING.replace(Some(event));
+    // SAFETY: handing the event on as it came, from the procedure that was called with it.
+    let answer = unsafe { CallNextHookEx(None, code, wp, lp) };
+    PASSING.set(outer);
+    answer
 }
 
 /// `vk` down and up, with whatever modifiers are down. False: it was not put in.
@@ -257,26 +281,32 @@ fn take_out(hook: HHOOK) {
     let _ = unsafe { UnhookWindowsHookEx(hook) };
 }
 
-/// A key on its way to the hook that goes would reach neither, for its way through the hooks began before the new one was in:
-/// it is judged before that hook is out. Looking for a message calls the hook for every key that waits ("Dispatches incoming
-/// nonqueued messages", https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-peekmessagew). The other modifiers of
-/// the same press need no hook newer than this one.
-fn answer_what_waits() {
+/// The hook goes in once more, before all others. Those of this thread that are in stay until [`take_out_older`].
+fn go_first() -> windows::core::Result<()> {
+    let hook = put_in()?;
+    HOOKS.with_borrow_mut(|h| h.push(hook));
+    Ok(())
+}
+
+/// Only the hook that was put in last stays. A key whose way through the hooks began before that one was in, and that has yet to
+/// come to an older one, would come to neither: it is judged first. Looking for a message calls the hook for every key that
+/// waits ("Dispatches incoming nonqueued messages",
+/// https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-peekmessagew).
+fn take_out_older() {
     let mut msg = MSG::default();
     // SAFETY: this thread's own queue.
     while unsafe { PeekMessageW(&mut msg, None, WM_FIRST, WM_FIRST, PM_REMOVE) }.as_bool() {}
+    let older = HOOKS.with_borrow_mut(|h| h.drain(..h.len().saturating_sub(1)).collect::<Vec<_>>());
+    older.into_iter().for_each(take_out);
 }
 
 /// The hook's thread: says its id once the hook is in, then waits for the timer and the end. Told to end, it stays
 /// until every key it kept is up (or silent for [`SILENT`]), so that no program gets the rest of a press it never saw begin.
 fn hook_thread(ready: mpsc::Sender<Result<u32, String>>) {
-    let mut hook = match put_in() {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = ready.send(Err(e.to_string()));
-            return;
-        }
-    };
+    if let Err(e) = go_first() {
+        let _ = ready.send(Err(e.to_string()));
+        return;
+    }
     let mut msg = MSG::default();
     // SAFETY: a thread timer and this thread's own message loop; no window is involved.
     unsafe {
@@ -293,18 +323,17 @@ fn hook_thread(ready: mpsc::Sender<Result<u32, String>>) {
                     break;
                 }
             } else if matches!(msg.message, WM_TIMER | WM_FIRST) {
-                // The new one first: there is no moment without a hook.
-                match put_in() {
-                    Ok(next) => {
-                        answer_what_waits();
-                        take_out(std::mem::replace(&mut hook, next));
+                // The new one first: there is no moment without a hook. The press of a modifier has put it in already.
+                if HOOKS.with_borrow(|h| h.len()) < 2 {
+                    if let Err(e) = go_first() {
+                        log(&format!("hotkeys: the take-back hook could not be put in again ({e})"));
                     }
-                    Err(e) => log(&format!("hotkeys: the take-back hook could not be put in again ({e})")),
                 }
+                take_out_older();
             }
         }
     }
-    take_out(hook);
+    HOOKS.take().into_iter().for_each(take_out);
 }
 
 /// The hook while the switch is on; dropping it ends the taking at once, and takes the hook out as soon as no key it
