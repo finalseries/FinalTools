@@ -1768,7 +1768,7 @@ impl Centre {
             }
             Part::Own(at) => match &scene.items[*at] {
                 Item::Shelf { id, rows, empty } => Some(self.shelf(*id, rows, empty, look, window, cx)),
-                Item::Strip(strip) => Some(self.strip(strip, look)),
+                Item::Strip(strip) => Some(self.strip(strip, look, window, cx)),
                 Item::Hero(hero) => Some(self.hero(hero, look, window, cx)),
                 Item::Keys { id, rows, empty } => Some(self.key_rows(*id, rows, empty, look, window.scale_factor())),
                 Item::Shots { id, shots } => Some(self.shots(*id, shots, look, window.scale_factor())),

@@ -2,6 +2,7 @@
 //! keyboard, with what one background plug-in has going on, and the list that its capsule opens ([`list`]). What it shows is
 //! asked of the host, and what the person does is told to it.
 
+mod card;
 mod list;
 mod slide;
 
@@ -21,6 +22,7 @@ use crate::glass::{self, Backdrop, Glassy};
 use crate::picture::Picture;
 use crate::theme::{Theme, GLYPH_FONT, UI_FONT};
 
+pub use card::{card_height, Says, CARD_WIDTH};
 pub use list::{list_height, LIST_WIDTH};
 use slide::Slides;
 
@@ -84,6 +86,10 @@ pub enum StripEvent {
     Opened(String),
     /// The capsule was pressed: its list is to come, or to go.
     ListToggled,
+    /// A frame drawn while the strip comes or goes ([`StripHost::folds`]) is on the screen: time for the next.
+    Frame,
+    /// What a gauge says is there a while longer: is the pointer still on it?
+    Looked,
     Did { plugin: String, act: Act },
 }
 
@@ -91,12 +97,20 @@ pub trait StripHost {
     fn shown(&self) -> Option<Shown>;
     /// The list stands under the strip.
     fn list_open(&self) -> bool;
+    /// How much of the strip is there while it comes out of the input window or goes into it.
+    fn folds(&self) -> Option<f32> {
+        None
+    }
+    /// The gauge of the input row that the pointer is on, with what it says.
+    fn says(&self) -> Option<Says> {
+        None
+    }
     /// The system does not animate what is inside windows.
     fn still(&self) -> bool;
     fn event(&self, event: StripEvent);
 }
 
-/// The host's hold on one of the two windows. Main thread only.
+/// The host's hold on one of the windows. Main thread only.
 pub struct Handle<V: 'static> {
     window: WindowHandle<V>,
     cx: AsyncApp,
@@ -138,6 +152,7 @@ impl<V: Render> Handle<V> {
 
 pub type StripHandle = Handle<StripWindow>;
 pub type ListHandle = Handle<list::ListWindow>;
+pub type CardHandle = Handle<card::CardWindow>;
 
 /// Makes the strip's window, hidden. `ready` gets it from outside GPUI's state, a moment later.
 pub fn open(cx: &mut App, host: Rc<dyn StripHost>, ready: impl FnOnce(gpui::Result<StripHandle>) + 'static) {
@@ -147,6 +162,11 @@ pub fn open(cx: &mut App, host: Rc<dyn StripHost>, ready: impl FnOnce(gpui::Resu
 /// Makes the list's window, hidden.
 pub fn open_list(cx: &mut App, host: Rc<dyn StripHost>, ready: impl FnOnce(gpui::Result<ListHandle>) + 'static) {
     make(cx, size(px(LIST_WIDTH), px(HEIGHT)), ready, move |rounded, _| list::ListWindow::new(host, rounded));
+}
+
+/// Makes the window of what a gauge says, hidden.
+pub fn open_card(cx: &mut App, host: Rc<dyn StripHost>, ready: impl FnOnce(gpui::Result<CardHandle>) + 'static) {
+    make(cx, size(px(CARD_WIDTH), px(HEIGHT)), ready, move |rounded, _| card::CardWindow::new(host, rounded));
 }
 
 /// A way into GPUI for a host that is outside it.
@@ -510,8 +530,15 @@ impl Render for StripWindow {
             .gap(px(3.0))
             .child(div().flex().items_center().gap(px(10.0)).h(px(38.0)).child(meta).child(controls))
             .children(progress);
-        root.children(wash)
-            .child(div().absolute().top_0().left_0().size_full().pl(px(PAD)).pr(px(PAD + 2.0)).flex().items_center().gap(px(12.0)).child(picture).child(body))
+        // What is on it stays where it is while the strip's top comes and goes over it.
+        let folds = self.host.folds();
+        if folds.is_some() {
+            let host = self.host.clone();
+            window.on_next_frame(move |_, _| host.event(StripEvent::Frame));
+        }
+        root.overflow_hidden()
+            .children(wash)
+            .child(div().absolute().bottom_0().left_0().w_full().h(px(HEIGHT)).opacity(folds.unwrap_or(1.0)).pl(px(PAD)).pr(px(PAD + 2.0)).flex().items_center().gap(px(12.0)).child(picture).child(body))
             .child(self.slides.follows())
             .child(glass::rim(&t, glass::window_radius(self.rounded.get())))
     }
