@@ -330,7 +330,7 @@ impl Desk {
                     self.last = Some(old);
                 }
             }
-            self.forget_if_gone(old);
+            self.forget_if_gone(&[old]);
         }
         self.show_as_it_is(id);
     }
@@ -363,12 +363,21 @@ impl Desk {
     /// took its place is shown. `before` is the list as it was.
     fn settle(&mut self, before: &[NoteId]) {
         let list = self.list();
-        self.chosen.retain(|id| list.contains(id));
-        if let Some(shown) = self.shown.filter(|id| !list.contains(id)) {
+        // A large selection or a run of removed neighbours can ask about many ids.
+        // Use the set only for membership, never for the order of either list.
+        let probes = self.chosen.len() + before.len().saturating_sub(list.len());
+        let set =
+            (list.len().min(probes) >= 64).then(|| list.iter().copied().collect::<HashSet<_>>());
+        let listed = |id: &NoteId| match &set {
+            Some(set) => set.contains(id),
+            None => list.contains(id),
+        };
+        self.chosen.retain(listed);
+        if let Some(shown) = self.shown.filter(|id| !listed(id)) {
             let at = before.iter().position(|id| *id == shown).unwrap_or(0);
             let below = before[at.min(before.len())..].iter();
             let above = before[..at.min(before.len())].iter().rev();
-            let next = below.chain(above).find(|id| list.contains(id));
+            let next = below.chain(above).find(|id| listed(id));
             self.show(next.or(list.first()).copied());
         } else if self.shown.is_none() {
             self.show(list.first().copied());
@@ -378,15 +387,18 @@ impl Desk {
 
     /// A blank note that was left is gone: nothing may point to it.
     fn keep_listed(&mut self) {
-        let library = self.notes.library();
-        self.chosen.retain(|id| library.head(*id).is_some());
-        self.from = self.from.filter(|id| library.head(*id).is_some());
+        let head = self.notes.library().lookup(self.chosen.len());
+        self.chosen.retain(|id| head(*id).is_some());
+        self.from = self.from.filter(|id| head(*id).is_some());
     }
 
-    fn forget_if_gone(&mut self, id: NoteId) {
-        if self.library().head(id).is_none() {
-            self.indexes.remove(&id);
-            self.search.hits.remove(&id);
+    fn forget_if_gone(&mut self, ids: &[NoteId]) {
+        let head = self.notes.library().lookup(ids.len());
+        for id in ids {
+            if head(*id).is_none() {
+                self.indexes.remove(id);
+                self.search.hits.remove(id);
+            }
         }
     }
 
@@ -434,7 +446,7 @@ impl Desk {
     ) -> (Option<Result<Range<usize>, TooLong>>, bool) {
         let result = self.notes.insert_pictures(id, now, spot, pictures);
         self.indexes.remove(&id);
-        self.forget_if_gone(id);
+        self.forget_if_gone(&[id]);
         let again = self.shown == Some(id);
         if again {
             self.show_as_it_is(Some(id));
@@ -616,7 +628,7 @@ impl Desk {
     pub fn trash(&mut self, ids: &[NoteId], now: Now) -> usize {
         self.with_list(|desk| {
             desk.removed = desk.notes.trash(ids, now);
-            ids.iter().for_each(|id| desk.forget_if_gone(*id));
+            desk.forget_if_gone(ids);
         });
         self.removed.len()
     }
@@ -750,16 +762,80 @@ mod tests {
     use crate::library::TRASH_DAYS;
     use std::cell::Cell;
 
-    #[test]
-    fn cleanup_keeps_only_existing_indexes_of_surviving_notes() {
+    fn empty_desk() -> Desk {
         let next = Cell::new(0_u128);
-        let mut desk = Desk::new(
+        Desk::new(
             move || {
                 next.set(next.get() + 1);
                 next.get().to_le_bytes()
             },
             None,
-        );
+        )
+    }
+
+    #[test]
+    fn a_large_selection_keeps_its_order_and_anchor_until_expiry() {
+        let now = Now { date: 1, tick: 0 };
+        let mut desk = empty_desk();
+        for _ in 0..160 {
+            desk.add_text("note", now).unwrap();
+        }
+        desk.open();
+        desk.search("note");
+        let list = desk.list();
+        desk.choose(list[20], Choice::Only);
+        desk.choose_all();
+        desk.expire(now);
+        desk.move_to(&list, Some(FolderId([0; 16])), now);
+        assert_eq!(desk.chosen(), list);
+        assert_eq!(desk.shown(), Some(list[20]));
+
+        let mut batch = list[30..110].to_vec();
+        batch.extend([list[30], NoteId([0; 16])]);
+        assert_eq!(desk.trash(&batch, now), 80);
+        let kept: Vec<_> = list
+            .iter()
+            .copied()
+            .filter(|id| !batch.contains(id))
+            .collect();
+        assert_eq!(desk.chosen(), kept);
+        assert_eq!(desk.chosen, kept);
+        assert_eq!(desk.from, Some(list[20]));
+        assert!(desk.indexes.contains_key(&list[30]));
+        assert!(desk.search.hits.contains(&list[30]));
+
+        desk.go_to(Place::Trash);
+        desk.choose_all();
+        desk.expire(Now {
+            date: now.date + TRASH_DAYS * 86_400_000,
+            tick: 1,
+        });
+        assert!(desk.chosen().is_empty());
+        assert_eq!(desk.shown(), None);
+        assert_eq!(desk.to_take_back(), 0);
+        assert_eq!(desk.trash(&batch, now), 0);
+        assert!(!desk.search.hits.contains(&list[30]));
+    }
+
+    #[test]
+    fn removing_a_long_range_looks_below_then_above_the_shown_note() {
+        let now = Now { date: 1, tick: 0 };
+        let mut desk = empty_desk();
+        for _ in 0..240 {
+            desk.add_text("note", now).unwrap();
+        }
+        desk.open();
+        let list = desk.list();
+        desk.choose(list[80], Choice::Only);
+        desk.trash(&list[80..160], now);
+        assert_eq!(desk.chosen(), [list[160]]);
+        desk.trash(&list[160..], now);
+        assert_eq!(desk.chosen(), [list[79]]);
+    }
+
+    #[test]
+    fn cleanup_keeps_only_existing_indexes_of_surviving_notes() {
+        let mut desk = empty_desk();
         let now = Now { date: 1, tick: 0 };
         let later = Now {
             date: now.date + TRASH_DAYS * 86_400_000,
