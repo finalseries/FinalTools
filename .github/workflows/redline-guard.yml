@@ -5,9 +5,10 @@ name: redline-guard
 on:
   pull_request_target:            # with pull_request, a PR could rewrite this file and approve itself
     branches: [main]              # must be the default branch
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened]  # not pull_request_review: an approval does not start a run, the failed run is rerun
 permissions:
   contents: read                  # no secrets, no caches, no write scopes anywhere in this workflow
+  pull-requests: read             # the guard reads the reviews of the pull request to find an approval of its head
 concurrency:
   group: redline-guard-${{ github.event.pull_request.number }}
   cancel-in-progress: true
@@ -30,4 +31,6 @@ jobs:
       - name: Fetch the PR head, check it against the event and check that it contains the base
         run: .github/cleanroom/fetch-pr.sh "$PR" "$BASE_SHA" "$HEAD_SHA"
       - name: redline-guard
+        env:
+          GITHUB_TOKEN: ${{ github.token }}   # read scopes only, see permissions; nothing from the PR runs here
         run: .github/cleanroom/redline-guard.sh "$BASE_SHA" "$HEAD_SHA"

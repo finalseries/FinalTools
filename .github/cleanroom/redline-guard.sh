@@ -25,18 +25,24 @@
 # Output names the file, line number and rule. It never prints the line itself,
 # which may hold a credential.
 #
-# Approval. A hit fails the job unless this run was triggered by an approver
-# (an "approver" line of redline-common.txt) adding the label redline-approved.
-# The approval therefore covers exactly the head commit of that event: a push
-# starts a run that fails again, although the label is still on the pull
-# request. Remove the label and add it again after reviewing the new commit.
+# Approval. A hit fails the job unless an approver (an "approver" line of
+# redline-common.txt) has approved the pull request at exactly the head commit
+# under check. The reviews of the pull request are read from the GitHub API with
+# the job's token (GITHUB_TOKEN, scope pull-requests: read), every page of them.
+# For each approver, only the latest review that sets a state counts: APPROVED,
+# CHANGES_REQUESTED or DISMISSED. A COMMENTED review changes nothing. That review
+# must be APPROVED and its commit_id must be this head. The reviews are read only
+# when there is a hit, so a pull request without one never depends on the API.
+# An approval does not start a run. Rerun the failed run of this head: a rerun
+# keeps the event's head and workflow commit, so it checks the same commit with
+# the same rules, and fetch-pr.sh rejects it when the pull request has moved on.
+# A push makes a new head, which needs its own approval.
 #
 # Exit status: 0 no hard red line, or approved; 1 hard red line without
-# approval, or no merge base; 2 a rule file, the event or git could not be read.
+# approval, or no merge base; 2 a rule file, the event, git or the reviews
+# could not be read.
 set -euo pipefail
 export LC_ALL=C
-
-LABEL=redline-approved
 
 die() { printf 'redline-guard: %s\n' "$*" >&2; exit 2; }
 
@@ -384,15 +390,71 @@ ev() {
   printf '%s' "${v%$'\r'}"
 }
 [ "$(ev .pull_request.head.sha)" = "$head_sha" ] || die "the event is not for head $head_sha"
-approved_by=''
-if [ "$(ev .action)" = labeled ] && [ "$(ev .label.name)" = "$LABEL" ]; then
-  sender=$(ev .sender.login)
-  for a in ${approvers[@]+"${approvers[@]}"}; do
-    [ "${a,,}" != "${sender,,}" ] || approved_by=$sender
+pr=$(jq -er '.pull_request.number | numbers' "$GITHUB_EVENT_PATH" 2>/dev/null) || die "the event has no pull request number"
+pr=${pr%$'\r'}
+[[ $pr =~ ^[1-9][0-9]*$ ]] || die "the event's pull request number is not a positive integer"
+
+is_approver() {
+  local a
+  for a in ${approvers[@]+"${approvers[@]}"}; do [ "${a,,}" != "${1,,}" ] || return 0; done
+  return 1
+}
+
+# Every review of the pull request, oldest first, as "<id> <state> <login> <commit_id>" lines
+# in $work/reviews. Reads page after page until a page is short. Anything unexpected is fatal:
+# an approval must never come from a guess.
+read_reviews() {
+  local api repo url page=1 per_page=100 code n rc
+  [ -n "${GITHUB_TOKEN:-}" ] || die "GITHUB_TOKEN is required to read the reviews"
+  repo=${GITHUB_REPOSITORY:-}
+  [[ $repo =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "GITHUB_REPOSITORY must be <owner>/<repo>"
+  api=${GITHUB_API_URL:-https://api.github.com}
+  : >"$work/reviews"
+  while :; do
+    url="$api/repos/$repo/pulls/$pr/reviews?per_page=$per_page&page=$page"
+    rc=0
+    code=$(curl -sS --max-time 60 -o "$work/page" -w '%{http_code}' \
+      -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github+json' \
+      -H 'X-GitHub-Api-Version: 2022-11-28' "$url") || rc=$?
+    [ "$rc" -eq 0 ] || die "cannot read page $page of the reviews: curl exited with status $rc"
+    [ "$code" = 200 ] || die "cannot read page $page of the reviews: HTTP status $code"
+    jq -e 'type == "array" and all(.[];
+        type == "object" and (.id | type) == "number" and (.state | type) == "string"
+        and (.user == null or (.user.login | type) == "string")
+        and ((.commit_id | type) == "string" or .commit_id == null))' "$work/page" >/dev/null ||
+      die "page $page of the reviews is not a list of reviews"
+    jq -r '.[] | [(.id | tostring), .state, (.user.login // "-"), (.commit_id // "-")]
+        | map(if . == "" then "-" else gsub("[[:space:]]"; "_") end) | join(" ")' "$work/page" >>"$work/reviews" || die "jq failed"
+    n=$(jq length "$work/page") || die "jq failed"
+    n=${n%$'\r'}
+    [ "$n" -ge "$per_page" ] || break
+    page=$((page + 1))
+    [ "$page" -le 100 ] || die "more than $((per_page * 100)) reviews"
   done
-  [ -n "$approved_by" ] ||
-    printf 'redline-guard: %s was added by %s, who is not an approver in redline-common.txt\n' "$LABEL" "$(show "$sender")"
-fi
+  sort -n -o "$work/reviews" "$work/reviews" || die "sort failed"
+}
+
+# The latest state-setting review of each approver.
+declare -A last_state=() last_commit=()
+read_reviews
+while read -r _ state login commit; do
+  commit=${commit%$'\r'} # jq on Windows ends lines with CR LF
+  is_approver "$login" || continue
+  case "$state" in
+    APPROVED | CHANGES_REQUESTED | DISMISSED) last_state[${login,,}]=$state last_commit[${login,,}]=$commit ;;
+    COMMENTED | PENDING) ;;
+    *) die "unknown review state $(show "$state")" ;;
+  esac
+done <"$work/reviews"
+approved_by=''
+for login in "${!last_state[@]}"; do
+  if [ "${last_state[$login]}" = APPROVED ] && [ "${last_commit[$login]}" = "$head_sha" ]; then
+    approved_by=$login
+  else
+    printf 'redline-guard: the latest review by %s is %s for commit %s, not an approval of head %s\n' \
+      "$(show "$login")" "${last_state[$login]}" "$(show "${last_commit[$login]}")" "$head_sha"
+  fi
+done
 
 printf 'redline-guard: %s hard red line(s):\n' "$(wc -l <"$hits" | tr -d ' ')"
 while IFS=$'\t' read -r rule path n msg; do
@@ -408,12 +470,10 @@ done <"$hits"
 if [ -n "$approved_by" ]; then
   summary '' "Approved by $approved_by for $head_sha."
   printf 'redline-guard: approved by %s for head %s\n' "$approved_by" "$head_sha"
-  if [ "$approved_by" = "$(ev .pull_request.user.login)" ]; then
-    printf 'redline-guard: the approver also opened this pull request; this check cannot tell a person from an agent using the same account\n'
-  fi
   exit 0
 fi
-[ "${#approvers[@]}" -gt 0 ] || printf 'redline-guard: redline-common.txt names no approver, so no label can approve\n'
-summary '' "Blocked. An approver reviews $head_sha, then adds the label $LABEL. If the label is already there, remove it and add it again."
-printf 'redline-guard: BLOCKED until an approver reviews this head and adds the label %s\n' "$LABEL"
+[ "${#approvers[@]}" -gt 0 ] || printf 'redline-guard: redline-common.txt names no approver, so no review can approve\n'
+rerun="gh run rerun ${GITHUB_RUN_ID:-<run id>} --failed"
+summary '' "Blocked. An approver reads the red lines above and approves $head_sha once (Review changes, Approve). An approval does not start a run: rerun this one with \`$rerun\`. A push makes a new head, which needs its own approval."
+printf 'redline-guard: BLOCKED until an approver approves head %s; after the approval, rerun this run: %s\n' "$head_sha" "$rerun"
 exit 1
