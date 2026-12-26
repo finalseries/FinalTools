@@ -12,7 +12,8 @@
 # later is newer; every file whose bytes differ or that the listing does not have gets the current time, newer than
 # the cached output and older than this run's build, so that cargo rebuilds its crate and everything that depends
 # on it (cargo chains fingerprints) and keeps that build afterwards. A deleted file is missing, which cargo treats
-# as a change; a new source file dates its whole crate, since cargo's lists do not know it. Nothing is decided here: cargo's own freshness rule does the deciding, on times that now mean "when
+# as a change; a new source file, or a deleted file, dates its whole crate, since cargo's lists do not know it. Nothing is
+# decided here: cargo's own freshness rule does the deciding, on times that now mean "when
 # this file last changed". Without a listing every file gets the current time, so that whatever the cache holds is
 # older than the sources and cargo rebuilds everything, as before.
 #
@@ -25,9 +26,9 @@
 # succeeded, so that a cache saved after a failure anywhere in the job, which may hold a half-finished or
 # differently built output, carries no listing and the next run rebuilds everything. What is recorded is the tree
 # the build compiled: the first call keeps the listing it would record (`.ci-cache/tree.before`), and `-Record`
-# hashes the tree again and records nothing when any tracked file changed in between (a test that rewrites a
-# fixture that `include_str!` compiles in, for example), since the compiled output would then not match the listed
-# sources. Any error stops the script: a file that could not be read or dated leaves nothing wrongly dated, and an
+# hashes the tree again and records nothing when any tracked file changed in between, by its bytes or by its
+# modification time (a test that rewrites a fixture that `include_str!` compiles in, even if it restores it after a
+# later program was compiled, for example), since the compiled output would then not match the listed sources. Any error stops the script: a file that could not be read or dated leaves nothing wrongly dated, and an
 # error while recording leaves no listing, so cargo rebuilds (the step fails and says why).
 [CmdletBinding()]
 param(
@@ -89,7 +90,12 @@ if ($Record) {
         exit 1
     }
     $before = Read-Listing $snapshot
-    $differ = @(@($before.Keys) + @($now.Keys) | Sort-Object -Unique | Where-Object { -not $before.ContainsKey($_) -or $before[$_].Hash -ne $now[$_] })
+    # Changed bytes, or a changed modification time (set by the first call): a file rewritten and restored between
+    # the two hashings has the same bytes, but output compiled in between may hold the other content.
+    $differ = @(@($before.Keys) + @($now.Keys) | Sort-Object -Unique | Where-Object {
+        -not $before.ContainsKey($_) -or -not $now.ContainsKey($_) -or $before[$_].Hash -ne $now[$_] -or
+        (Get-Item -LiteralPath $_ -Force).LastWriteTimeUtc.ToFileTimeUtc() -ne $before[$_].Time
+    })
     if ($differ.Count -gt 0) {
         Remove-Item -LiteralPath $snapshot -Force
         Write-Host "::warning::$($differ.Count) tracked files changed during the build or the tests, so the build is not recorded and the next run rebuilds everything"
@@ -103,10 +109,12 @@ if ($Record) {
 
 # A new source file is not in the dependency lists cargo wrote for the cached output, so cargo cannot see that it
 # matters (`foo/mod.rs` added next to `foo.rs` fails a clean build, which an output compiled before it would not
-# show). Every file of the crates that gain a `.rs` file is therefore dated as changed. A file belongs to the
-# nearest directory up with a Cargo.toml; a new file counts for that crate and for every crate above it, since an
-# outer crate's module tree can descend into an inner crate's directory, and a file under no crate dates
-# everything. Paths compare without case, as the file system does.
+# show), and a deleted file is not in them either once it is gone (a build script without `rerun-if-changed`
+# that looks whether a file exists would not run again). Every file of the crates that gain a `.rs` file or lose a
+# file is therefore dated as changed. A file belongs to the nearest directory up with a Cargo.toml; a new or deleted
+# file counts for that crate and for every crate above it, since an outer crate's module tree can descend into an
+# inner crate's directory, and a file under no crate dates everything. Paths compare without case, as the file
+# system does.
 function Test-Rust([string] $path) { return $path.EndsWith('.rs', [System.StringComparison]::OrdinalIgnoreCase) }
 $crateDirs = @($now.Keys | Where-Object { $_ -eq 'Cargo.toml' -or $_.EndsWith('/Cargo.toml', [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { $_.Substring(0, $_.Length - 'Cargo.toml'.Length) })
 # The crate directories above a path, nearest first (wrap the call in @(): PowerShell hands one back as a string).
@@ -116,12 +124,13 @@ function Get-CrateDirs([string] $path) {
 $rebuilt = @{}      # a hashtable's keys compare without case
 $everything = $false
 if ($was.Count -gt 0) {
-    foreach ($path in $now.Keys) {
-        if ($was.ContainsKey($path) -or -not (Test-Rust $path)) { continue }
-        $dirs = @(Get-CrateDirs $path)
-        if ($dirs.Count -eq 0) { $everything = $true; Write-Host "new source file $path belongs to no crate; everything is rebuilt"; continue }
+    $added = @($now.Keys | Where-Object { -not $was.ContainsKey($_) -and (Test-Rust $_) } | ForEach-Object { @{ Path = $_; What = 'new source file' } })
+    $deleted = @($was.Keys | Where-Object { -not $now.ContainsKey($_) } | ForEach-Object { @{ Path = $_; What = 'deleted file' } })
+    foreach ($file in $added + $deleted) {
+        $dirs = @(Get-CrateDirs $file.Path)
+        if ($dirs.Count -eq 0) { $everything = $true; Write-Host "$($file.What) $($file.Path) belongs to no crate; everything is rebuilt"; continue }
         foreach ($dir in $dirs) { $rebuilt[$dir] = $true }
-        Write-Host "new source file ${path}: the crates in '$($dirs -join "', '")' are rebuilt"
+        Write-Host "$($file.What) $($file.Path): the crates in '$($dirs -join "', '")' are rebuilt"
     }
 }
 
