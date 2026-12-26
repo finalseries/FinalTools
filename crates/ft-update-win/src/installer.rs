@@ -4,11 +4,11 @@
 //! FinalTools exits ([`start_at_exit`]), when it is told not to.
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command};
 
-/// Starts `setup` with its log at `log`; the new process's id.
-pub fn start(setup: &Path, log: &Path) -> std::io::Result<u32> {
-    Command::new(setup).args(ft_update_core::installer::args(log)).spawn().map(|child| child.id())
+/// Starts `setup` with its log at `log`; the new process, which goes on when this is dropped.
+pub fn start(setup: &Path, log: &Path) -> std::io::Result<Child> {
+    Command::new(setup).args(ft_update_core::installer::args(log)).spawn()
 }
 
 /// Starts `setup` as FinalTools exits: silent, and with `/NOSTART=1`, so the new version is not started afterwards.

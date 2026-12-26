@@ -1,5 +1,6 @@
 //! One running launcher per data folder (REQ-07). A second start hands over to the first and exits.
 
+use std::os::windows::io::{AsHandle, AsRawHandle};
 use std::path::{Path, PathBuf};
 
 use windows::core::{HSTRING, PCWSTR};
@@ -7,7 +8,7 @@ use windows::Win32::Foundation::{
     CloseHandle, DuplicateHandle, GetLastError, DUPLICATE_SAME_ACCESS, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WPARAM,
 };
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, OpenMutexW, OpenProcess, PROCESS_DUP_HANDLE, SYNCHRONIZATION_SYNCHRONIZE,
+    CreateMutexW, GetCurrentProcess, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW,
@@ -154,14 +155,13 @@ pub fn begin_install(data_dir: &Path) -> Option<Installing> {
 }
 
 impl Installing {
-    /// Gives the mark to the installer, process `pid`: it stands for as long as that process runs, however it ends.
-    pub fn hand_to(self, pid: u32) -> windows::core::Result<()> {
-        // SAFETY: the target's handle is closed here; the copy made in it is closed by the system as it ends.
-        unsafe {
-            let installer = Instance(OpenProcess(PROCESS_DUP_HANDLE, false, pid)?);
-            let mut copy = HANDLE::default();
-            DuplicateHandle(GetCurrentProcess(), self.0 .0, installer.0, &mut copy, 0, false, DUPLICATE_SAME_ACCESS)
-        }
+    /// Gives the mark to the installer's process: it stands for as long as that process runs, however it ends. The
+    /// process is named by the handle its start gave, not by an id, which another process may have by now.
+    pub fn hand_to(self, installer: &impl AsHandle) -> windows::core::Result<()> {
+        let installer = HANDLE(installer.as_handle().as_raw_handle());
+        let mut copy = HANDLE::default();
+        // SAFETY: both handles are open for the call; the copy made in the installer is closed by the system as it ends.
+        unsafe { DuplicateHandle(GetCurrentProcess(), self.0 .0, installer, &mut copy, 0, false, DUPLICATE_SAME_ACCESS) }
     }
 }
 
@@ -225,7 +225,7 @@ mod tests {
         let mark = begin_install(&dir).unwrap();
         let installer = start();
         let unrelated = start();
-        mark.hand_to(installer.id()).unwrap();
+        mark.hand_to(&installer).unwrap();
         assert!(installing(&dir), "the installer holds the mark");
         assert!(!installing(&folder("another")), "of its own data folder alone");
         end(installer);

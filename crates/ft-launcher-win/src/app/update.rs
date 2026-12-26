@@ -214,9 +214,9 @@ pub(super) fn pending_at_start(opts: &UpdateOptions, data_dir: &Path, data_dir_g
     let mark = instance::begin_install(data_dir);
     #[cfg(not(feature = "desktop-tests"))]
     let started = match ft_update_win::installer::start(&setup, &log_file) {
-        Ok(pid) => {
-            log(&format!("update: installer {} started at start (process {pid}); it starts the new version", release.version));
-            hand_mark(mark, pid);
+        Ok(setup) => {
+            log(&format!("update: installer {} started at start (process {}); it starts the new version", release.version, setup.id()));
+            hand_mark(mark, &setup);
             true
         }
         Err(e) => {
@@ -229,7 +229,13 @@ pub(super) fn pending_at_start(opts: &UpdateOptions, data_dir: &Path, data_dir_g
         log(&format!("update: installer {} would start at start (test build)", release.version));
         // The desktop tests' stand-in for the installer's process.
         if let Some(pid) = std::env::var("FT_TEST_INSTALLER").ok().and_then(|v| v.parse().ok()) {
-            hand_mark(mark, pid);
+            use std::os::windows::io::{FromRawHandle, OwnedHandle};
+            use windows::Win32::System::Threading::{OpenProcess, PROCESS_DUP_HANDLE};
+            // SAFETY: a process of the test's own, which outlives this start; the handle is owned once.
+            let stand_in = unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, pid).map(|h| OwnedHandle::from_raw_handle(h.0)) };
+            if let Ok(p) = stand_in {
+                hand_mark(mark, &p);
+            }
         }
         hand_in(data_dir, "install-at-start", &format!("{}\t{}", setup.display(), installer::args(&log_file).join("\t")))
     };
@@ -237,8 +243,8 @@ pub(super) fn pending_at_start(opts: &UpdateOptions, data_dir: &Path, data_dir_g
 }
 
 /// The mark of a running installer goes to the installer just started.
-fn hand_mark(mark: Option<instance::Installing>, pid: u32) {
-    if !mark.is_some_and(|m| m.hand_to(pid).is_ok()) {
+fn hand_mark(mark: Option<instance::Installing>, setup: &impl std::os::windows::io::AsHandle) {
+    if !mark.is_some_and(|m| m.hand_to(setup).is_ok()) {
         log("update: the installer could not be marked as running; another start may start it again");
     }
 }
@@ -680,9 +686,9 @@ fn install(version: &Version, file: &Path, asked: bool) {
     let mark = LIVE.with(|l| l.borrow().as_ref().and_then(|live| instance::begin_install(&live.data_dir)));
     #[cfg(not(feature = "desktop-tests"))]
     let ok = match ft_update_win::installer::start(file, &log_file) {
-        Ok(pid) => {
-            log(&format!("update: installer {version} started (process {pid}); FinalTools will be closed by it"));
-            hand_mark(mark, pid);
+        Ok(setup) => {
+            log(&format!("update: installer {version} started (process {}); FinalTools will be closed by it", setup.id()));
+            hand_mark(mark, &setup);
             true
         }
         Err(e) => {
