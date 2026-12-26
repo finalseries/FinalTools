@@ -1,6 +1,8 @@
 //! Session rules that the vectors do not reach directly: menus bound to entries, removed entries, monitor
 //! changes, display limits, stored numbers, name identity, start directories, the alias and window menus.
 
+use std::sync::Arc;
+
 use crate::common::*;
 use ft_launcher_core::catalog::{EntryKey, LaunchTarget, RawItem, RawTarget, SourceId};
 use ft_launcher_core::persist::{decode_user_data, encode_user_data};
@@ -18,6 +20,62 @@ fn with_items(paths: &[&str]) -> Harness {
         h.ev(Event::Command(Command::AddUserItem { path: p.to_string(), is_dir: false }));
     }
     h
+}
+
+#[test]
+fn unchanged_path_checks_reuse_entries_but_still_refresh_the_selection() {
+    let mut h = with_items(&[A, B]);
+    let [a, b] = [A, B].map(EntryKey::for_user_item);
+    let entry = h.s.entries().get(&a).unwrap().entry.clone();
+    assert!(h.ev(Event::UserItemsChecked(vec![(a.clone(), true)])).is_empty());
+    assert!(Arc::ptr_eq(&entry, &h.s.entries().get(&a).unwrap().entry));
+
+    h.type_text("报表");
+    for list in [vec![], vec![(a.clone(), true), (b, true)]] {
+        h.key(Key::Down);
+        assert_eq!(h.s.view().selected, Some(1));
+        assert_eq!(h.ev(Event::UserItemsChecked(list)), [Effect::Redraw]);
+        assert_eq!(h.s.view().selected, Some(0));
+        assert!(Arc::ptr_eq(&entry, &h.s.entries().get(&a).unwrap().entry));
+    }
+}
+
+#[test]
+fn path_checks_apply_every_report_in_order_and_leave_unchecked_items_alone() {
+    let mut h = with_items(&[A, B]);
+    let [a, b] = [A, B].map(EntryKey::for_user_item);
+    let broken = |h: &Harness| [&a, &b].map(|key| h.s.entries().get(key).unwrap().entry.broken);
+    h.ev(Event::UserItemsChecked(vec![(a.clone(), false), (b.clone(), false)]));
+    assert_eq!(broken(&h), [true, true]);
+    h.ev(Event::UserItemsChecked(vec![(a.clone(), true)]));
+    assert_eq!(broken(&h), [false, true]);
+    // The same number are missing, but the mark belongs to the other path.
+    h.ev(Event::UserItemsChecked(vec![(a.clone(), false), (b.clone(), true)]));
+    assert_eq!(broken(&h), [true, false]);
+    h.ev(Event::UserItemsChecked(vec![(a.clone(), true), (a.clone(), false), (b.clone(), false)]));
+    assert_eq!(broken(&h), [true, true]);
+}
+
+#[test]
+fn a_repeated_missing_report_keeps_the_current_alias_and_removal_clears_both() {
+    let mut h = with_items(&[A]);
+    let key = EntryKey::for_user_item(A);
+    h.ev(Event::UserItemsChecked(vec![(key.clone(), false)]));
+    h.ev(Event::Command(Command::AddAlias { key: key.clone(), alias: "周报".into() }));
+    h.type_text("周报");
+    let entry = h.s.view().rows[0].entry.clone();
+    assert_eq!(h.ev(Event::UserItemsChecked(vec![(key.clone(), false)])), [Effect::Redraw]);
+    let row = &h.s.view().rows[0];
+    assert!(Arc::ptr_eq(&entry, &row.entry));
+    assert!(row.entry.broken);
+    assert_eq!(row.alias.as_deref(), Some("周报"));
+
+    h.ev(Event::Command(Command::RemoveUserItem(key.clone())));
+    h.ev(Event::UserItemsChecked(vec![]));
+    assert!(h.s.entries().get(&key).is_none());
+    h.ev(Event::Command(Command::AddUserItem { path: A.into(), is_dir: false }));
+    assert!(h.s.view().rows.is_empty());
+    assert!(!h.s.entries().get(&key).unwrap().entry.broken);
 }
 
 fn menu_items(fx: &[Effect]) -> (EntryKey, Vec<MenuItem>) {
