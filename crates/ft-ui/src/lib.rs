@@ -19,6 +19,7 @@ pub mod picture;
 pub mod picture_view;
 pub mod plugin_panel;
 pub mod setup_window;
+pub mod strip;
 pub mod text_field;
 pub mod theme;
 

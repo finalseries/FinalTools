@@ -41,6 +41,7 @@ section 4 reuses.
 | `panel` | | `true` by default. `false`: choosing the row starts the plug-in and hides the input window |
 | `background` | | `false` by default. `true`: kept running with FinalTools, unless the person turns that off |
 | `gauges` | | `false` by default. `true`: shows something in the input row while it runs, unless the person turns that off (2026-12-25) |
+| `strip` | | `false` by default. `true`: shows a strip over the input window while it runs, on the same terms (2026-12-26) |
 
 The other fields and their rules are unchanged.
 
@@ -71,8 +72,9 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 
 | Host to plug-in, new | |
 | --- | --- |
-| `hello { api, data_dir, dark, gauges }` | First message. `data_dir` is a folder of the plug-in's own (section 6). `gauges`: this host takes `gauges`; one from before it says nothing, and the SDK then sends none |
-| `shown` | The input window came up with the plug-in's gauges in it, after its first frame: the time to see whether they are still right. Told once however often it came up while the plug-in was at work |
+| `hello { api, data_dir, dark, gauges, strip }` | First message. `data_dir` is a folder of the plug-in's own (section 6). `gauges`: this host takes `gauges`; one from before it says nothing, and the SDK then sends none. `strip`: the same of `strip` |
+| `strip { act }` | What the person did on the plug-in's strip (`design.md`, section 3) |
+| `shown` | The input window came up with the plug-in's gauges in it or its strip over it, after its first frame: the time to see whether they are still right. Told once however often it came up while the plug-in was at work |
 | `theme { dark }` | The person changed the theme |
 | `quit` | End now. Follows `close` when the panel was open. A plug-in still at work gets it at once and alone: nothing but `quit` comes before its `done` |
 
@@ -93,7 +95,7 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 A plug-in may do its own file and network work instead of using the services. They remain because they are shorter to use and
 because both published plug-ins then need no change to their logic (section 9).
 
-**With no panel open**, a plug-in's notices and gauges still pass. A tree or a picture is dropped, and a request is answered at once
+**With no panel open**, a plug-in's notices, gauges and strip still pass. A tree or a picture is dropped, and a request is answered at once
 with `missing`, `failed` or `unreachable`, as is every request still open when a panel closes. A background plug-in can
 `save` only with its panel open; what it gathers without one it writes in its own folder. A `reveal` that is not for the
 event being handled is passed over, since a thread may be late with one; it no longer stops the plug-in. What was read before
@@ -170,7 +172,7 @@ installer could not be started, the background ones are started again, but for t
   is read every two seconds, and only while the page is open. One ended with 结束 starts again when the person opens it, or with
   FinalTools. Switched off, 在后台运行 ends the plug-in, or lets it go on until its open panel closes; from then on it runs as if
   its manifest did not say `background`. The answer is kept in `plugins.json` (`background`) for that installation, through its
-  updates. One made to show something in the input row has the switch 在输入栏显示 too, kept the same way (`gauges`); it can be
+  updates. One made to show something in the input row or over it has the switch 在输入栏显示 too, one for both, kept the same way (`gauges`); it can be
   moved only while 在后台运行 is on. Switched off, what the plug-in sends is kept unseen, so switching it on shows it at once.
 - **Before the store changes a background plug-in**, it gets `quit` and its two seconds, so that it can write what it gathered;
   a panel one is ended at once.
