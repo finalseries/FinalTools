@@ -12,7 +12,7 @@ fn quit_row() {
     assert_eq!(Named::Quit.power(), None);
     assert_eq!(Named::from_id("quit"), Some(Named::Quit));
     assert_eq!(Builtin::from_id("quit"), Some(Builtin::Named(Named::Quit)));
-    assert_eq!(NAMED.len(), 13);
+    assert_eq!(NAMED.len(), 15);
     assert_eq!(NAMED[NAMED.len() - 2].action, Named::Quit);
     assert_eq!(NAMED.last().map(|r| r.action), Some(Named::Settings), "设置 stays last");
 }

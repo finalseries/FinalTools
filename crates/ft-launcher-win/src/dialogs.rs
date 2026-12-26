@@ -11,9 +11,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::Ime::{ImmAssociateContext, HIMC};
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VIRTUAL_KEY, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
-    SIGDN_FILESYSPATH,
+    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+    FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Controls::BST_CHECKED;
 use windows::Win32::UI::WindowsAndMessaging::{
     IsDialogMessageW, BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, DC_HASDEFID, DM_GETDEFID, HMENU, WM_COMMAND, WS_TABSTOP,
@@ -100,9 +101,16 @@ pub fn ours(hwnd: HWND) -> bool {
 }
 
 /// A window of FinalTools that counts as this program for 01's REQ-02 and REQ-03 and as "not an origin": every
-/// window of the process except the settings window once it is up (04-preferences' D9).
+/// window of the process except the settings window once it is up (04-preferences' D9), and the notes' window as well,
+/// which a history item can be pasted into (02's REQ-287).
 pub fn counts_as_ours(hwnd: HWND) -> bool {
-    ours(hwnd) && !crate::centre::is_other(hwnd)
+    ours(hwnd) && !works_like_another(hwnd)
+}
+
+/// Whether a window is one of FinalTools that the person works in as in another program's: the settings window or the notes'
+/// window, once it is up.
+pub fn works_like_another(hwnd: HWND) -> bool {
+    crate::centre::is_other(hwnd) || crate::app::notes_is_other(hwnd)
 }
 
 /// Shows a popup menu at a screen point and returns the index of the chosen entry, separators counted.
@@ -261,8 +269,9 @@ impl PickedItems for ShellItems {
 }
 
 /// The system file dialog with several files allowed, owned by `owner` (04-preferences' 添加文件…); folders stay one
-/// per pick through [`pick_path`]. A cancel gives an empty pick.
-pub fn pick_files(owner: HWND) -> Picked {
+/// per pick through [`pick_path`]. `shows` is what it lists at first: a name for it and its patterns, as `*.png;*.jpg`.
+/// A cancel gives an empty pick.
+pub fn pick_files(owner: HWND, title: &str, shows: Option<(&str, &str)>) -> Picked {
     let _modal = Modal::enter();
     // SAFETY: COM calls on a dialog created here.
     let results = unsafe {
@@ -270,12 +279,37 @@ pub fn pick_files(owner: HWND) -> Picked {
             let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
             let o = d.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT;
             d.SetOptions(o).ok()?;
-            let _ = d.SetTitle(w!("添加文件"));
+            let _ = d.SetTitle(&HSTRING::from(title));
+            if let Some((name, patterns)) = shows {
+                let (name, patterns) = (HSTRING::from(name), HSTRING::from(patterns));
+                let all = COMDLG_FILTERSPEC { pszName: w!("所有文件"), pszSpec: w!("*.*") };
+                let _ = d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(patterns.as_ptr()) }, all]);
+            }
             d.Show(Some(owner)).ok()?;
             d.GetResults().ok()
         })()
     };
     collect_picked(results.map(ShellItems).as_ref().map(|r| r as &dyn PickedItems))
+}
+
+/// The system's save dialog, owned by `owner`: a file named `name` at first, of the one kind `kind` whose extension is
+/// `extension`. It asks before a file that is there is replaced. `None` when the person cancelled.
+pub fn save_file(owner: HWND, title: &str, name: &str, kind: &str, extension: &str) -> Option<String> {
+    let _modal = Modal::enter();
+    let pattern = HSTRING::from(format!("*.{extension}"));
+    let (title, name, kind, extension) = (HSTRING::from(title), HSTRING::from(name), HSTRING::from(kind), HSTRING::from(extension));
+    // SAFETY: COM calls on a dialog created here; the strings outlive it, and the returned one is freed by `take_co_string`.
+    unsafe {
+        let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        d.SetOptions(d.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT).ok()?;
+        let _ = d.SetTitle(&title);
+        let _ = d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(kind.as_ptr()), pszSpec: PCWSTR(pattern.as_ptr()) }]);
+        let _ = d.SetDefaultExtension(&extension);
+        let _ = d.SetFileName(&name);
+        d.Show(Some(owner)).ok()?;
+        let path = take_co_string(d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?);
+        (!path.is_empty()).then_some(path)
+    }
 }
 
 unsafe extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1014,6 +1048,7 @@ impl SystemDialog {
 impl Drop for SystemDialog {
     fn drop(&mut self) {
         SYSTEM_DIALOG.with(|d| d.set(false));
+        crate::app::quit_again();
     }
 }
 

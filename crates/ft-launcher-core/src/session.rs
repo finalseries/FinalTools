@@ -662,6 +662,10 @@ pub enum Tool {
     Settings,
     /// 04-preferences' 加入不呼出名单: reads the origin window's program (D12) and adds it to the list.
     NoSummon,
+    /// 11-notes' window, on the note it was left at (its REQ-1101).
+    Notes,
+    /// The same window, with an empty note to type in (its REQ-1102).
+    NewNote,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2600,6 +2604,8 @@ fn route(n: Named) -> Option<Route> {
         Named::ClipboardHistory => Some(Route::Tool(Tool::ClipboardHistory)),
         Named::ColorPicker => Some(Route::Tool(Tool::ColorPicker)),
         Named::NoSummonAdd => Some(Route::Tool(Tool::NoSummon)),
+        Named::Notes => Some(Route::Tool(Tool::Notes)),
+        Named::NewNote => Some(Route::Tool(Tool::NewNote)),
         Named::Quit => Some(Route::Quit),
         Named::Settings => Some(Route::Tool(Tool::Settings)),
     }

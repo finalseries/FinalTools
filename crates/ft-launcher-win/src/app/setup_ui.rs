@@ -66,7 +66,7 @@ mod text {
     pub const WELCOME: &str = "欢迎使用 FinalTools";
     pub const WELCOME_TEXT: &str = "一个快捷键，打开应用、查剪贴板、截图和识别文字。选择要一起安装的插件：";
     pub const UPDATING: &str = "更新 FinalTools";
-    pub const UPDATING_TEXT: &str = "设置、剪贴板历史和插件都会保留。FinalTools 如果正在运行，会先正常退出，更新后再打开。";
+    pub const UPDATING_TEXT: &str = "设置、笔记、剪贴板历史和插件都会保留。FinalTools 如果正在运行，会先正常退出，更新后再打开。";
     pub const PLUGINS_NOTE: &str = "只为当前用户安装，不需要管理员权限。插件在 FinalTools 启动后从 GitHub 下载并校验签名。";
     pub const HERE: &str = "已安装";
     pub const CANCEL: &str = "取消";

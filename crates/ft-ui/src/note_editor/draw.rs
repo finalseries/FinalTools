@@ -285,12 +285,28 @@ impl NoteEditor {
                 });
             let picked = selected(selection, at.line, &range);
             let picked = picked.start - range.start..picked.end - range.start;
-            let runs = runs(spec, mark, text, marked, &picked, t);
+            let found: Vec<Range<usize>> = self
+                .found
+                .iter()
+                .filter(|f| f.line == at.line && self.composed.is_none())
+                .map(|f| {
+                    let within = |p: usize| p.clamp(range.start, range.end) - range.start;
+                    within(f.range.start)..within(f.range.end)
+                })
+                .filter(|f| !f.is_empty())
+                .collect();
+            let runs = runs(spec, mark, text, marked, &picked, &found, t);
             let Some(shaped) = self.layout.shape(at, Some(runs), window) else {
                 continue;
             };
             let left = bounds.left() + line.indent();
             let breaks = !wrapped && ends_selected;
+            for f in &found {
+                let start = point(left + shaped.x_for_index(f.start), top);
+                let end = point(left + shaped.x_for_index(f.end), top + height);
+                let place = Bounds::from_corners(start, end);
+                frame.quads.push(fill(place, t.hover).corner_radii(px(3.0)));
+            }
             if !picked.is_empty() || breaks {
                 let end = shaped.x_for_index(picked.end) + px(if breaks { BREAK } else { 0.0 });
                 let corners = (
@@ -384,13 +400,28 @@ fn plain(font: gpui::Font, len: usize, color: Hsla) -> TextRun {
     }
 }
 
-/// The colours of a row, of which some is composed and some selected.
+/// `piece` cut where one of `found` begins or ends, each part with whether it lies in one. They are in order and apart.
+fn cut_by(piece: Range<usize>, found: &[Range<usize>]) -> Vec<(Range<usize>, bool)> {
+    let mut out = Vec::new();
+    let mut at = piece.start;
+    for f in found {
+        let (start, end) = (f.start.clamp(at, piece.end), f.end.clamp(at, piece.end));
+        out.extend([(at..start, false), (start..end, true)]);
+        at = end;
+    }
+    out.push((at..piece.end, false));
+    out.retain(|(part, _)| !part.is_empty());
+    out
+}
+
+/// The colours of a row, of which some is composed, some selected and some searched for.
 fn runs(
     spec: &Spec,
     mark: Mark,
     text: &str,
     composed: Option<Range<usize>>,
     picked: &Range<usize>,
+    found: &[Range<usize>],
     t: &Theme,
 ) -> Vec<TextRun> {
     let look = spec.look(mark.style);
@@ -405,8 +436,8 @@ fn runs(
         };
         [piece.start..middle, middle..piece.end]
             .into_iter()
-            .filter(|p| !p.is_empty())
-            .map(move |p| (p, composed, picked))
+            .flat_map(|p| cut_by(p, found))
+            .map(move |(p, found)| (p, composed, picked, found))
     };
     pieces(
         text.len(),
@@ -415,11 +446,12 @@ fn runs(
     )
     .into_iter()
     .flat_map(cut)
-    .map(|(piece, composed, picked)| {
-        let color = match (picked, done) {
-            (true, _) => t.field().selected_text,
-            (false, true) => t.secondary.into(),
-            (false, false) => t.text.into(),
+    .map(|(piece, composed, picked, found)| {
+        let color = match (picked, found, done) {
+            (true, ..) => t.field().selected_text,
+            (false, true, _) => t.mark.into(),
+            (false, false, true) => t.secondary.into(),
+            (false, false, false) => t.text.into(),
         };
         TextRun {
             underline: composed.then_some(UnderlineStyle {
@@ -623,7 +655,7 @@ mod tests {
                 style: Style::Todo,
                 done,
             };
-            let runs = runs(&spec, mark, text, composed, &picked, &t);
+            let runs = runs(&spec, mark, text, composed, &picked, &[], &t);
             assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
             runs.iter()
                 .map(|r| (r.len, r.strikethrough.is_some(), r.underline.is_some()))

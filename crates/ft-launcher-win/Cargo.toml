@@ -14,6 +14,9 @@ ft-clip-core = { path = "../ft-clip-core", version = "0.0.0" }
 ft-clip-win = { path = "../ft-clip-win", version = "0.0.0" }
 ft-common = { path = "../ft-common", version = "0.0.0" }
 ft-launcher-core = { path = "../ft-launcher-core", version = "0.0.0" }
+# The notes and their files (11-notes).
+ft-notes-core = { path = "../ft-notes-core", version = "0.0.0" }
+ft-notes-win = { path = "../ft-notes-win", version = "0.0.0" }
 # The plug-in protocol the input window's panel speaks (08-plugins).
 ft-plugin-core = { path = "../ft-plugin-core", version = "0.0.0" }
 ft-plugin-store = { path = "../ft-plugin-store", version = "0.0.0" }
