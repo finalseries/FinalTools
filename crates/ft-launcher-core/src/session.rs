@@ -551,7 +551,7 @@ impl View {
         }
         // With the line its name stands on, where the window has room for both.
         let pinned = |l: &usize| matches!(self.lines.get(*l), Some(Line::Pins { .. }));
-        let name = (l..self.lines.len()).find(|l| !pinned(l)).filter(|n| self.named && pinned(&l) && *n < l + visible);
+        let name = if self.named && pinned(&l) { (l + 1..self.lines.len().min(l + visible)).find(|n| !pinned(n)) } else { None };
         let last = name.unwrap_or(l);
         if last >= self.top + visible {
             self.top = (last + 1 - visible).min(l);

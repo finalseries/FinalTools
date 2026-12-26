@@ -331,7 +331,7 @@ impl Panel {
 
     /// The panel's actions, for the right end of the window's bar: the first one, and what opens the menu of all. None for a
     /// panel without any.
-    pub(crate) fn actions(&self, tree: &Rc<Tree>, host: &Rc<dyn InputHost>, t: &Theme, window: &Window, cx: &mut Context<InputWindow>) -> Option<Vec<AnyElement>> {
+    pub(crate) fn actions(&self, tree: &Rc<Tree>, host: &Rc<dyn InputHost>, t: &Theme, window: &Window, cx: &mut Context<InputWindow>) -> Option<AnyElement> {
         let (id, actions) = tree.actions()?;
         let first = actions.first()?;
         let look = Look::of(t);
@@ -360,7 +360,7 @@ impl Panel {
         let menu = self.menu(id, Anchor::BottomRight, px(240.0), tree, host, &look, window, cx);
         // Over the bar, at the window's right side.
         out.extend(menu.map(|m| div().absolute().right(px(GAP)).top(px(-GAP)).child(m).into_any_element()));
-        Some(out)
+        Some(div().relative().min_w_0().flex().items_center().gap(px(footer::BETWEEN)).child(recorder(self.drawn.clone(), id.to_string())).children(out).into_any_element())
     }
 }
 

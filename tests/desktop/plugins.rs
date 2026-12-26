@@ -1040,7 +1040,7 @@ fn p10_a_plug_in_s_own_window_is_its_panel() {
     let under_the_row = |notice: bool| {
         let i = l.state().rect;
         let dip = |n: i32| (n * i.2 + 320) / 640;
-        stands().is_some_and(|r| (r[0], r[2]) == (i.0, i.2) && (r[1] - i.1 - dip(48)).abs() <= 1 && (r[3] - dip(240)).abs() <= 1 && (r[1] + r[3] + if notice { dip(24) } else { 0 } - i.1 - i.3).abs() <= 1)
+        stands().is_some_and(|r| (r[0], r[2]) == (i.0, i.2) && (r[1] - i.1 - dip(48)).abs() <= 1 && (r[3] - dip(240)).abs() <= 1 && (r[1] + r[3] + if notice { dip(24) } else { 0 } + dip(40) - i.1 - i.3).abs() <= 1)
     };
     let wait = |what: &str, ok: &dyn Fn() -> bool| assert!(wait_until(WAIT, ok), "{what}: {:?}, told {:?}, {:?}\n{}", stands(), told(), l.try_state(), desk_report());
     let says = |text: &str| wait_panel(&setup, text, |p| p.notice.as_deref() == Some(text));
@@ -1445,7 +1445,7 @@ fn p06_an_app_is_connected_used_and_disconnected() {
     assert!(wait_until(WAIT, || site.paths().contains(&revoke)), "{:?}", site.paths());
     query(&l, &setup, "disconnected", |m| says(m, apps::text::PARTED));
     capture_input(&l, "panel-apart");
-    // Its last line is the button, a little over the window's foot.
+    // Its last line is the button, a little over the bar at the window's foot.
     let input = l.input_window().expect("the input window");
     let mut r = RECT::default();
     // SAFETY: plain queries of the launcher's own window into a local.
@@ -1454,7 +1454,7 @@ fn p06_an_app_is_connected_used_and_disconnected() {
         ft_launcher_win::windows::Win32::UI::HiDpi::GetDpiForWindow(input) as f32 / 96.0
     };
     let gone = [30.0, 38.0, 22.0, 46.0].into_iter().any(|over| {
-        click_client(input, (52.0 * scale) as i32, r.bottom - (over * scale) as i32, false);
+        click_client(input, (52.0 * scale) as i32, r.bottom - ((40.0 + over) * scale) as i32, false);
         wait_until(std::time::Duration::from_millis(800), || !l.shown())
     });
     assert!(gone, "the input window gave its place\n{}", desk_report());

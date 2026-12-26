@@ -118,11 +118,13 @@ fn the_plain_look_has_the_recent_area_in_two_columns() {
 #[test]
 fn a_narrow_window_has_one_column() {
     let mut h = Harness::new(cat_a(), snapshot(raw_items(&cat_a())), Settings::default(), UserData::default(), vec![work(380)]);
-    let name = cat_a().into_iter().find(|r| r.id == "A01").expect("a CAT-A row").name;
-    h.open(&name, "A01");
+    for id in ["A01", "A05"] {
+        let name = cat_a().into_iter().find(|r| r.id == id).expect("a CAT-A row").name;
+        h.open(&name, id);
+    }
     h.ev(Event::PinLookChanged(PinLook::Plain));
     h.empty_view();
-    assert_eq!(h.s.view().lines, [Line::Header(Section::Recent), Line::Recents { from: 0, len: 1 }]);
+    assert_eq!(h.s.view().lines, [Line::Header(Section::Recent), Line::Recents { from: 0, len: 1 }, Line::Recents { from: 1, len: 1 }]);
 }
 
 /// 焦点: the name of the selected icon has room under the icons, in the heading's line where there is one.
@@ -145,7 +147,7 @@ fn the_focus_look_has_room_for_a_name_under_the_icons() {
 #[test]
 fn a_low_window_scrolls_to_the_name_under_the_icons() {
     let low = |lines: usize| {
-        let height = (100..).find(|h| {
+        let height = (100..=1000).find(|h| {
             let area = MonitorInfo { bounds: RectPx { bottom: *h, ..work(1000).bounds }, work: RectPx { bottom: *h, ..work(1000).work }, ..work(1000) };
             eighteen(vec![area]).s.placement().is_some_and(|p| p.max_lines as usize == lines)
         });

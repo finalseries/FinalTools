@@ -1423,7 +1423,7 @@ impl Render for InputWindow {
             let host = self.host.clone();
             Some(move |_: &gpui::ClickEvent, _: &mut Window, _: &mut App| host.event(event.clone()))
         };
-        let right = actions.unwrap_or_else(|| {
+        let right = actions.map(|a| vec![a]).unwrap_or_else(|| {
             let f = &scene.footer;
             let main = f.enter.as_ref().map(|label| footer::part("ft-footer-enter", label, "Enter", t.text.into(), &t, does(InputEvent::FooterEnter)).debug_selector(|| "ft-footer-enter".into()));
             let more = f.more.then(|| footer::part("ft-footer-more", "操作", "Ctrl+K", t.secondary.into(), &t, does(InputEvent::MoreMenu)).flex_none().debug_selector(|| "ft-footer-more".into()));
@@ -4202,11 +4202,12 @@ mod tests {
         let (_shared, view, window) = panel_window(cx, host);
         let place = |id: &str| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap();
         assert_eq!(place("two").top() - place("one").bottom(), px(crate::plugin_panel::GAP));
-        let (above, send) = (view.read_with(cx, |v, _| v.panel.view_bounds()), place("do/send"));
+        let (above, all, send) = (view.read_with(cx, |v, _| v.panel.view_bounds()), place("do"), place("do/send"));
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         let bar = cx.debug_bounds("ft-footer").expect("the bar");
         assert!(bar.top() >= above.bottom() && bar.size.height == px(footer::HEIGHT), "{bar:?} {above:?}");
         assert!(send.top() > bar.top() && send.bottom() < bar.bottom() && send.right() < bar.right(), "{send:?} {bar:?}");
+        assert!(all.contains(&send.origin) && all.top() >= bar.top() && all.bottom() <= bar.bottom() && all.right() < bar.right(), "{all:?} {bar:?}");
         assert!(cx.debug_bounds("ft-footer-back").is_none(), "the actions stand there");
     }
 

@@ -25,6 +25,8 @@ const FONT: f32 = 13.0;
 const CAP: f32 = 20.0;
 const CAP_FONT: f32 = 11.0;
 const CAP_RADIUS: f32 = 5.0;
+/// What is between two parts.
+pub(crate) const BETWEEN: f32 = 2.0;
 /// The plug-in's icon.
 const ICON: f32 = 18.0;
 /// The two lines of the launcher's mark, their thickness and how far apart they are.
@@ -212,7 +214,7 @@ pub(crate) fn draw(
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(2.0))
+                .gap(px(BETWEEN))
                 .children(right),
         )
 }
