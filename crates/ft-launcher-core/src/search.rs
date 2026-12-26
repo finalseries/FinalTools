@@ -20,6 +20,13 @@ pub struct Alias {
     pub name: IndexedName,
 }
 
+fn indexed_aliases(user: &UserData, key: &EntryKey) -> Vec<Alias> {
+    user.aliases
+        .get(key)
+        .map(|list| list.iter().map(|a| Alias { text: a.as_str().into(), name: IndexedName::new(a) }).collect())
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchItem {
     pub entry: Arc<Entry>,
@@ -54,11 +61,7 @@ impl SearchSet {
             if by_key.contains_key(&entry.key) {
                 continue;
             }
-            let aliases = user
-                .aliases
-                .get(&entry.key)
-                .map(|list| list.iter().map(|a| Alias { text: a.as_str().into(), name: IndexedName::new(a) }).collect())
-                .unwrap_or_default();
+            let aliases = indexed_aliases(user, &entry.key);
             by_key.insert(entry.key.clone(), items.len());
             items.push(SearchItem { entry, aliases });
         }
@@ -67,6 +70,13 @@ impl SearchSet {
 
     pub fn get(&self, key: &EntryKey) -> Option<&SearchItem> {
         self.by_key.get(key).map(|&i| &self.items[i])
+    }
+
+    /// An imported alias may still belong to an entry that is gone (REQ-427).
+    pub(crate) fn refresh_aliases(&mut self, user: &UserData, key: &EntryKey) {
+        if let Some(&i) = self.by_key.get(key) {
+            self.items[i].aliases = indexed_aliases(user, key);
+        }
     }
 }
 
