@@ -1273,24 +1273,7 @@ fn commands_apply(edit: settings::CommandsEdit) -> settings::CommandsDone {
             None => None,
         },
         CommandsEdit::Add(paths) => Some(add_user_items(paths, dispatch_counted)),
-        CommandsEdit::Remove(keys) => {
-            let keys: HashSet<_> = keys.into_iter().collect();
-            match dispatch_counted(Event::Command(Command::RemoveUserItems(keys.clone()))) {
-                None => Some(settings::general::text::NOT_SAVED.to_string()),
-                Some(n) => {
-                    // A removed item's place in the disabled set goes with it (01's REQ-31).
-                    if n > 0 && with(|a| keys.iter().any(|k| a.prefs.disabled_entries.contains(k))).unwrap_or(false) {
-                        if let Some(why) = disable_entries(|d| {
-                            ft_prefs_core::prefs::DisabledEntries::new(d.iter().filter(|k| !keys.contains(*k)).cloned()).ok()
-                        }) {
-                            log(&format!("settings: the disabled set kept a removed item ({why})"));
-                        }
-                    }
-                    log(&format!("settings: user items removed {n}"));
-                    Some(text::removed(n))
-                }
-            }
-        }
+        CommandsEdit::Remove(keys) => Some(remove_user_items(keys, dispatch_counted)),
         // The check 全部移除 makes first: 01's session takes it as it takes its own check (01's REQ-32).
         CommandsEdit::Checked(list) => {
             log(&format!("settings: user items checked before removal {}, failed {}", list.len(), list.iter().filter(|(_, e)| !e).count()));
@@ -1343,6 +1326,27 @@ fn add_user_items(paths: Vec<(String, bool)>, send: impl FnOnce(Event) -> Option
         Some(name) if added == 0 => text::exists(&name),
         _ => text::added(added, existing),
     }
+}
+
+fn remove_user_items(keys: Vec<EntryKey>, send: impl FnOnce(Event) -> Option<usize>) -> String {
+    let confirmed = keys.len();
+    let keys: HashSet<_> = keys.into_iter().collect();
+    let Some(removed) = send(Event::Command(Command::RemoveUserItems(keys.clone()))) else {
+        return settings::general::text::NOT_SAVED.to_string();
+    };
+    // A removed item's place in the disabled set goes with it (01's REQ-31).
+    if removed > 0 && with(|a| keys.iter().any(|k| a.prefs.disabled_entries.contains(k))).unwrap_or(false) {
+        if let Some(why) = disable_entries(|d| {
+            ft_prefs_core::prefs::DisabledEntries::new(d.iter().filter(|k| !keys.contains(*k)).cloned()).ok()
+        }) {
+            log(&format!("settings: the disabled set kept a removed item ({why})"));
+        }
+    }
+    // A single confirmation names one visible item even when several stored paths share its key.
+    // The bulk confirmation counts each checked path. A no-op must still report zero.
+    let n = removed.min(confirmed);
+    log(&format!("settings: user items removed {n}"));
+    ft_prefs_core::commands::text::removed(n)
 }
 
 /// Saves 停用的条目 as `change` makes it from the stored set, under the generation of `preferences.json` read before
@@ -7213,6 +7217,31 @@ mod tests {
         let drop = vec![file.clone(), ("C:/Work/Folder".into(), true), ("c:/work/folder".into(), false)];
         assert_eq!(add_user_items(drop, &mut send), text::added(1, 2));
         assert_eq!(add_user_items(vec![file], |_| None), settings::general::text::NOT_SAVED);
+    }
+
+    #[test]
+    fn removing_one_visible_item_counts_it_once_even_with_two_stored_spellings() {
+        use ft_launcher_core::user::UserData;
+        use ft_prefs_core::commands::text;
+        let paths = [r"C:\Work\a.txt", "c:/work/A.TXT"];
+        let user = UserData {
+            user_items: paths.iter().map(|p| UserItem { path: p.to_string(), is_dir: false }).collect(),
+            ..Default::default()
+        };
+        let key = EntryKey::for_user_item(paths[0]);
+        for confirmed in 1..=2 {
+            let mut session = Session::new(Default::default(), user.clone(), vec![]);
+            let line = remove_user_items(vec![key.clone(); confirmed], |event| {
+                let before = session.user().user_items.len();
+                assert_eq!(session.handle(1, event), [Effect::SaveUserData]);
+                Some(before - session.user().user_items.len())
+            });
+            assert_eq!(line, text::removed(confirmed));
+            assert!(session.user().user_items.is_empty());
+        }
+        assert_eq!(remove_user_items(vec![key.clone(), key.clone()], |_| Some(1)), text::removed(1));
+        assert_eq!(remove_user_items(vec![key.clone()], |_| Some(0)), text::removed(0));
+        assert_eq!(remove_user_items(vec![key], |_| None), settings::general::text::NOT_SAVED);
     }
 
     /// A line between the groups and nowhere else, and each entry stands for its own item.

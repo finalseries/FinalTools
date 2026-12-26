@@ -20,6 +20,8 @@
 //! - **One check, and it always ends** (B2, B3). At most one check is pending; it ends when its answer is taken, when
 //!   its thread cannot start or ends without an answer, and when the page goes. An empty wake changes nothing.
 
+use std::collections::HashMap;
+
 use ft_launcher_core::catalog::EntryKey;
 
 /// What the check found for one path.
@@ -150,11 +152,27 @@ pub fn decide(keys: &[EntryKey], started_at: u64, answer: &[(EntryKey, Found)], 
     if now != Some(started_at) {
         return Decision::Stale;
     }
-    let found = |k: &EntryKey| answer.iter().find(|(a, _)| a == k).map_or(Found::Unknown, |(_, f)| *f);
-    let mut marks = Vec::new();
+    // A stored list can contain more than one spelling of a path. Each confirmed row needs its
+    // own answer, and contradictory answers for the same identity cannot establish absence.
+    let mut replies = HashMap::with_capacity(answer.len());
+    for (key, state) in answer {
+        let (found, count) = replies.entry(key).or_insert((*state, 0usize));
+        if *found != *state {
+            *found = Found::Unknown;
+        }
+        *count += 1;
+    }
+    let mut marks = Vec::with_capacity(keys.len());
     let mut unknown = 0;
     for k in keys {
-        match found(k) {
+        let found = match replies.get_mut(k) {
+            Some((state, count)) if *count > 0 => {
+                *count -= 1;
+                *state
+            }
+            _ => Found::Unknown,
+        };
+        match found {
             Found::Absent => marks.push((k.clone(), false)),
             Found::Present => marks.push((k.clone(), true)),
             Found::Unknown => unknown += 1,
@@ -163,7 +181,7 @@ pub fn decide(keys: &[EntryKey], started_at: u64, answer: &[(EntryKey, Found)], 
     if unknown > 0 {
         Decision::Unknown { marks, unknown }
     } else if marks.iter().all(|(_, exists)| !exists) {
-        Decision::Remove(keys.to_vec())
+        Decision::Remove(marks.into_iter().map(|(key, _)| key).collect())
     } else {
         Decision::AskAgain { marks }
     }
@@ -363,6 +381,40 @@ mod tests {
     fn only_surely_absent_items_are_removed_and_only_those_confirmed() {
         let answer = [(k("a"), Found::Absent), (k("b"), Found::Absent), (k("other"), Found::Absent)];
         assert_eq!(decide(&[k("a"), k("b")], 7, &answer, Some(7)), Decision::Remove(vec![k("a"), k("b")]));
+    }
+
+    #[test]
+    fn repeated_path_identities_need_consistent_answers_for_every_confirmed_row() {
+        let keys = [EntryKey::for_user_item(r"C:\Work\a.txt"), EntryKey::for_user_item("c:/work/A.TXT")];
+        assert_eq!(keys[0], keys[1]);
+        let mut answer = [(keys[0].clone(), Found::Absent), (keys[1].clone(), Found::Absent)];
+        let check = |a: &[(EntryKey, Found)]| decide(&keys, 7, a, Some(7));
+        assert_eq!(check(&answer), Decision::Remove(keys.to_vec()));
+        assert_eq!(check(&answer[..1]), Decision::Unknown { marks: vec![(keys[0].clone(), false)], unknown: 1 });
+        assert_eq!(decide(&keys, 7, &answer, Some(8)), Decision::Stale);
+        assert_eq!(decide(&keys, 7, &answer, None), Decision::Stale);
+        for state in [Found::Present, Found::Unknown] {
+            answer[1].1 = state;
+            for _ in 0..2 {
+                assert_eq!(check(&answer), Decision::Unknown { marks: vec![], unknown: 2 });
+                assert_eq!(decide(&keys[..1], 7, &answer, Some(7)), Decision::Unknown { marks: vec![], unknown: 1 });
+                answer.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn shuffled_replies_keep_confirmation_order_and_do_not_fill_other_keys() {
+        let keys = [k("b"), k("a"), k("c")];
+        let mut answer = [(k("c"), Found::Absent), (k("other"), Found::Unknown), (k("a"), Found::Absent), (k("b"), Found::Absent)];
+        let check = |a: &[(EntryKey, Found)]| decide(&keys, 1, a, Some(1));
+        assert_eq!(check(&answer), Decision::Remove(keys.to_vec()));
+        answer[2].1 = Found::Present;
+        assert_eq!(check(&answer), Decision::AskAgain { marks: vec![(k("b"), false), (k("a"), true), (k("c"), false)] });
+        answer[0].0 = k("b");
+        assert_eq!(check(&answer), Decision::Unknown { marks: vec![(k("b"), false), (k("a"), true)], unknown: 1 });
+        answer[0].1 = Found::of(Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(check(&answer), Decision::Unknown { marks: vec![(k("a"), true)], unknown: 2 });
     }
 
     #[test]
