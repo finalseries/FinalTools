@@ -1272,37 +1272,24 @@ fn commands_apply(edit: settings::CommandsEdit) -> settings::CommandsDone {
             Some(b) => disable_action(b, on),
             None => None,
         },
-        CommandsEdit::Add(paths) => {
-            let (mut added, mut existing, mut last) = (0usize, 0usize, String::new());
-            for (path, is_dir) in paths {
-                let key = EntryKey::for_user_item(&path);
-                let there = with(|a| a.session.user().user_items.iter().any(|u| EntryKey::for_user_item(&u.path) == key)).unwrap_or(true);
-                if there {
-                    existing += 1;
-                    last = ft_launcher_core::pathkey::file_name(&path).to_string();
-                } else {
-                    dispatch(Event::Command(Command::AddUserItem { path, is_dir }));
-                    added += 1;
-                }
-            }
-            log(&format!("settings: user items added {added}, already there {existing}"));
-            // K-421: a single path already there says so by its name.
-            Some(if added == 0 && existing == 1 { text::exists(&last) } else { text::added(added, existing) })
-        }
+        CommandsEdit::Add(paths) => Some(add_user_items(paths, dispatch_counted)),
         CommandsEdit::Remove(keys) => {
-            let n = keys.len();
-            for key in &keys {
-                dispatch(Event::Command(Command::RemoveUserItem(key.clone())));
-            }
-            // A removed item's place in the disabled set goes with it, as its aliases and history do: a path added
-            // again is a new entry (01's REQ-31).
-            if with(|a| keys.iter().any(|k| a.prefs.disabled_entries.contains(k))).unwrap_or(false) {
-                if let Some(why) = disable_entries(|d| keys.iter().try_fold(d.clone(), |d, k| d.set(k, false).ok())) {
-                    log(&format!("settings: the disabled set kept a removed item ({why})"));
+            let keys: HashSet<_> = keys.into_iter().collect();
+            match dispatch_counted(Event::Command(Command::RemoveUserItems(keys.clone()))) {
+                None => Some(settings::general::text::NOT_SAVED.to_string()),
+                Some(n) => {
+                    // A removed item's place in the disabled set goes with it (01's REQ-31).
+                    if n > 0 && with(|a| keys.iter().any(|k| a.prefs.disabled_entries.contains(k))).unwrap_or(false) {
+                        if let Some(why) = disable_entries(|d| {
+                            ft_prefs_core::prefs::DisabledEntries::new(d.iter().filter(|k| !keys.contains(*k)).cloned()).ok()
+                        }) {
+                            log(&format!("settings: the disabled set kept a removed item ({why})"));
+                        }
+                    }
+                    log(&format!("settings: user items removed {n}"));
+                    Some(text::removed(n))
                 }
             }
-            log(&format!("settings: user items removed {n}"));
-            Some(text::removed(n))
         }
         // The check 全部移除 makes first: 01's session takes it as it takes its own check (01's REQ-32).
         CommandsEdit::Checked(list) => {
@@ -1339,6 +1326,23 @@ fn commands_apply(edit: settings::CommandsEdit) -> settings::CommandsDone {
     };
     write_test_state();
     settings::CommandsDone { line, now: commands_current() }
+}
+
+/// K-421: name the duplicate for a single path. A batch counts duplicates within the pick too.
+fn add_user_items(paths: Vec<(String, bool)>, send: impl FnOnce(Event) -> Option<usize>) -> String {
+    use ft_prefs_core::commands::text;
+    let total = paths.len();
+    let single = (total == 1).then(|| ft_launcher_core::pathkey::file_name(&paths[0].0).to_string());
+    let items = paths.into_iter().map(|(path, is_dir)| UserItem { path, is_dir }).collect();
+    let Some(added) = send(Event::Command(Command::AddUserItems(items))) else {
+        return settings::general::text::NOT_SAVED.to_string();
+    };
+    let existing = total - added;
+    log(&format!("settings: user items added {added}, already there {existing}"));
+    match single {
+        Some(name) if added == 0 => text::exists(&name),
+        _ => text::added(added, existing),
+    }
 }
 
 /// Saves 停用的条目 as `change` makes it from the stored set, under the generation of `preferences.json` read before
@@ -2654,16 +2658,25 @@ fn user_item_paths() -> Vec<(EntryKey, String)> {
 /// One event through the session, then its effects, in order. A panic while the session handles the event,
 /// or while an effect is applied, is caught and logged.
 fn dispatch(event: Event) {
+    dispatch_counted(event);
+}
+
+/// For an add or removal, count the change in the same step, before any effect can re-enter the app.
+/// A dropped or panicking session event has no count.
+fn dispatch_counted(event: Event) -> Option<usize> {
     // 04's 指令 page shows what these change: the catalog, the user items, the user data, the actions and the
     // disabled set; it is read again after them, if it is shown.
     let commands = matches!(
         event,
         Event::CatalogReady(_) | Event::UserItemsChecked(_) | Event::Command(_) | Event::ActionSettingsChanged(_) | Event::DisabledEntries(_)
     );
+    let mut changed = None;
     let effects = with(|a| {
         let now = a.start.elapsed().as_millis() as u64;
         let marks = changes_marks(a, &event);
+        let before = a.session.user().user_items.len();
         let mut effects = guarded("session event", || a.session.handle(now, event));
+        changed = effects.as_ref().map(|_| before.abs_diff(a.session.user().user_items.len()));
         // In the same step as the change: nothing runs between the session's change and the revision's advance.
         advance_revision(marks, effects.as_deref());
         // 11-notes' REQ-1131: before a frame can show the results without the notes.
@@ -2693,6 +2706,7 @@ fn dispatch(event: Event) {
         let _ = guarded("指令 page", settings::commands_changed);
     }
     write_test_state();
+    changed
 }
 
 /// Gives the session the notes that match its text, when it needs them.
@@ -7181,6 +7195,25 @@ fn write_test_state() {}
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn one_drop_counts_both_kinds_of_duplicates_and_a_failed_dispatch_claims_no_additions() {
+        use ft_prefs_core::commands::text;
+        let mut session = Session::new(Default::default(), Default::default(), vec![]);
+        let mut send = |event| {
+            let before = session.user().user_items.len();
+            let effects = session.handle(1, event);
+            let added = session.user().user_items.len() - before;
+            assert_eq!(effects, if added == 0 { vec![] } else { vec![Effect::SaveUserData] });
+            Some(added)
+        };
+        let file = (r"C:\Work\Report.txt".to_string(), false);
+        assert_eq!(add_user_items(vec![file.clone()], &mut send), text::added(1, 0));
+        assert_eq!(add_user_items(vec![file.clone()], &mut send), text::exists("Report.txt"));
+        let drop = vec![file.clone(), ("C:/Work/Folder".into(), true), ("c:/work/folder".into(), false)];
+        assert_eq!(add_user_items(drop, &mut send), text::added(1, 2));
+        assert_eq!(add_user_items(vec![file], |_| None), settings::general::text::NOT_SAVED);
+    }
 
     /// A line between the groups and nowhere else, and each entry stands for its own item.
     #[test]
