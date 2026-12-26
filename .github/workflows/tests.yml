@@ -19,17 +19,19 @@ env:
   # release build are not touched: these variables exist only in this workflow.
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
-  # The crates of the first two groups. The group "rest" tests every other crate of the workspace, so a new crate is
-  # tested without a change here.
+  # The crates of the first three groups. The group "rest" tests every other crate of the workspace, so a new crate
+  # is tested without a change here. "ui" holds the three crates whose tests took half of the old "rest" group's
+  # time, so that the two halves finish together with the clipboard group, the longest of the others.
   CLIPBOARD: ft-clip-win
   LAUNCHER: ft-launcher-core ft-launcher-win
+  UI: ft-shot-core ft-screenshot ft-ui
 
 jobs:
   group:
     strategy:
       fail-fast: false            # like --no-fail-fast: one run shows every failure
       matrix:
-        group: [clipboard, launcher, rest]
+        group: [clipboard, launcher, ui, rest]
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -54,7 +56,7 @@ jobs:
           # Only main writes the cache: a pull request reads main's and saves nothing, so it never uploads at the end
           # of a job, its caches cannot push main's out of the 10 GB store, and nothing a pull request built is read
           # by another run. A request that changes Cargo.lock rebuilds the changed dependencies on each push.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true
       # Skipped by name: it reads the Calculator app of the machine, and the runner's Windows Server has none.
       # Not in bash: Git Bash turns on the administrator's backup privilege, the tests inherit it, and a folder that a
       # test makes unreadable can then still be read.
@@ -66,7 +68,8 @@ jobs:
           $crates = switch ($env:GROUP) {
             'clipboard' { -split $env:CLIPBOARD | ForEach-Object { '-p', $_ } }
             'launcher'  { -split $env:LAUNCHER | ForEach-Object { '-p', $_ } }
-            'rest'      { '--workspace'; -split "finaltools $env:CLIPBOARD $env:LAUNCHER" | ForEach-Object { '--exclude', $_ } }
+            'ui'        { -split $env:UI | ForEach-Object { '-p', $_ } }
+            'rest'      { '--workspace'; -split "finaltools $env:CLIPBOARD $env:LAUNCHER $env:UI" | ForEach-Object { '--exclude', $_ } }
             default     { throw "unknown group: $env:GROUP" }
           }
           Write-Host "crates: $crates"
@@ -97,7 +100,7 @@ jobs:
         with:
           key: lint                 # check artifacts, not the groups' builds
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}  # as in the groups: only main writes the cache
+          save-if: true  # as in the groups: only main writes the cache
       - name: Clippy
         if: ${{ steps.affected.outputs.run != 'false' }}
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
@@ -117,3 +120,4 @@ jobs:
         run: |
           echo "groups: $GROUPS_RESULT, lint: $LINT_RESULT"
           [ "$GROUPS_RESULT" = success ] && [ "$LINT_RESULT" = success ]
+# CI measurement branch (lean): not for merging
