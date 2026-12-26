@@ -165,8 +165,9 @@ impl Plugin for Echo {
                 Event::Clicked { id } if id == "clear" => self.files.clear(),
                 Event::Key { key, held, .. } => {
                     host.notify(&format!("key {key}{}", if held { " held" } else { "" }), Level::Info);
-                    if key == "escape" && self.takes_keys() {
-                        self.typed = "typed".into();
+                    if key == "escape" {
+                        // One step back each time, and then Esc is the input window's.
+                        self.typed = if self.takes_keys() { "typed".into() } else { String::new() };
                     }
                 }
                 Event::Clicked { id } if id == "connect" => host.connect(),

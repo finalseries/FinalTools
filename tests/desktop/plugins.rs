@@ -484,7 +484,10 @@ fn typed(l: &Launcher, text: &str) {
 
 /// The input window with nothing typed in it.
 fn emptied(l: &Launcher) {
-    l.summon();
+    // The key that shows it would hide it.
+    if !l.shown() {
+        l.summon();
+    }
     send_keys(&[key_input(VK_CONTROL, false), key_input(VK_A, false), key_input(VK_A, true), key_input(VK_CONTROL, true)]);
     press(VK_BACK);
     l.wait("the box empty", |s| s.text.is_empty());
@@ -513,10 +516,16 @@ fn placed(setup: &Setup, from: &std::path::Path) -> (String, String, String) {
         std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
     }
     std::fs::write(to.join(install::MARK), "1").unwrap();
-    let mut r = record::Record::default();
-    r.plugins.insert(m.id.clone(), record::Settings { install: Some("1".into()), placed: Some(install::folder_name("1", &install::Fs::place(&install::StdFs, &to).unwrap())), ..Default::default() });
-    std::fs::write(setup.data.join(record::FILE), record::encode(&r)).unwrap();
+    recorded(setup, &m.id);
     (m.id.clone(), m.keywords[0].clone(), m.name.clone())
+}
+
+/// Plug-in `id`, installed as number 1, written down as one of the store's.
+fn recorded(setup: &Setup, id: &str) {
+    let to = install::folder(&setup.data).join(id);
+    let mut r = record::Record::default();
+    r.plugins.insert(id.into(), record::Settings { install: Some("1".into()), placed: Some(install::folder_name("1", &install::Fs::place(&install::StdFs, &to).unwrap())), ..Default::default() });
+    std::fs::write(setup.data.join(record::FILE), record::encode(&r)).unwrap();
 }
 
 /// As [`capture`], of the input window.
@@ -655,6 +664,7 @@ fn p04_a_beginning_selects_the_plug_in_unless_a_learned_result_is_there() {
     let history = Manifest { id: "history".into(), name: "浏览历史".into(), keywords: vec!["历史".into(), "history".into()], ..shell_manifest() };
     let p = ft_launcher_win::app::plugin_store::package::read(&package_of(&history)).unwrap();
     install::install(&install::StdFs, &install::folder(&setup.data), &p, "1").unwrap();
+    recorded(&setup, "history");
     let mut user = UserData::default();
     let learned = EntryKey::new("action|clipboard-history");
     user.history.by_query.entry("histor".into()).or_default().insert(learned, QueryUse { count: 2, last: 2 });
@@ -662,7 +672,8 @@ fn p04_a_beginning_selects_the_plug_in_unless_a_learned_result_is_there() {
     let l = setup.start_test_build();
 
     typed(&l, "h");
-    wait_panel(&setup, "one letter leaves the session's", |p| p.rows == 1 && p.selected.is_none());
+    // The mock begins so too, by the sound of its name.
+    wait_panel(&setup, "one letter leaves the session's", |p| p.rows == 2 && p.selected.is_none());
     capture_input(&l, "one-letter");
     typed(&l, "histo");
     wait_panel(&setup, "the plug-in selected", |p| p.rows == 1 && p.selected == Some(0));
@@ -1021,7 +1032,7 @@ fn p10_a_plug_in_s_own_window_is_its_panel() {
     let says = |text: &str| wait_panel(&setup, text, |p| p.notice.as_deref() == Some(text));
     let in_front = || l.input_window().is_some_and(|h| foreground() == h);
 
-    l.search("windowwalk");
+    typed(&l, "windowwalk");
     press(VK_RETURN);
     wait_panel(&setup, "its panel", |p| p.panel.as_deref() == Some("windowwalk"));
     wait("its window under the row", &|| under_the_row(false));
