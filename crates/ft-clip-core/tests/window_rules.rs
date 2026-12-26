@@ -6,11 +6,12 @@ mod common;
 mod window;
 
 use ft_clip_core::content::{FilePath, PathKind};
+use ft_clip_core::model::{ItemId, Kind, Zone};
 use ft_clip_core::search::names::{files_row, path_name, text_name, text_row, SUMMARY_UNITS};
 use ft_clip_core::search::Filter;
 use ft_clip_core::session::layout::{fit, kept_thumbnail, layout, place, SURFACE};
 use ft_clip_core::history::Refusal;
-use ft_clip_core::session::{Effect, Event, Key, MenuItem, Mods, Notice, Session};
+use ft_clip_core::session::{Effect, Event, Hit, ItemInfo, Key, MenuItem, Mods, Notice, Row, Session};
 use ft_common::placement::Dpi;
 use ft_common::summon::SummonPosition;
 use window::*;
@@ -162,6 +163,50 @@ fn a_stale_answer_is_ignored() {
     assert_eq!(w.s.view(), &before);
     w.answer_request(1);
     assert_eq!(w.rows(), vec!["epsilon"]);
+}
+
+#[test]
+fn large_answers_and_pending_refreshes_use_the_first_history_entry_per_id() {
+    let mut w = five();
+    w.answer = false;
+    let mut items: Vec<_> = (0..512).map(|i| ItemInfo { id: ItemId(i), kind: Kind::Text, zone: Zone::Normal }).collect();
+    let id = ItemId(7);
+    items.push(ItemInfo { id, kind: Kind::Files, zone: Zone::Pinned });
+    w.ev(Event::HistoryChanged(items.clone()));
+    w.type_text("x");
+    let generation = w.requests.last().unwrap().generation;
+
+    // Reverse order, then a missing ID and a second hit with its own marks.
+    let mut hits: Vec<_> = (0..512).rev().map(|i| Hit { id: ItemId(i), text: None }).collect();
+    hits.push(Hit { id: ItemId(999), text: None });
+    let text = Some(text_row(&u("xx"), &[1]));
+    hits.push(Hit { id, text: text.clone() });
+    w.ev(Event::Found { generation, hits });
+    let mut expected: Vec<_> = (0..512)
+        .rev()
+        .map(|i| Row { id: ItemId(i), kind: Kind::Text, zone: Zone::Normal, text: None })
+        .collect();
+    expected.push(Row { id, kind: Kind::Text, zone: Zone::Normal, text });
+    assert_eq!(w.s.view().rows, expected);
+    assert_eq!(w.s.view().selected, Some(0));
+
+    // Remove the highlight. While waiting, keep the old kind and marks but update both hits' zones.
+    let selected = expected.iter().position(|r| r.id == ItemId(8)).unwrap();
+    w.ev(Event::RowClicked(selected));
+    items.remove(8);
+    let pinned = items.pop().unwrap();
+    items.insert(0, pinned);
+    w.ev(Event::HistoryChanged(items));
+    expected.remove(selected);
+    for row in expected.iter_mut().filter(|r| r.id == id) {
+        row.zone = Zone::Pinned;
+    }
+    assert!(w.s.searching());
+    assert_eq!(w.s.view().rows, expected);
+    assert_eq!(w.s.view().selected, Some(selected));
+    assert_eq!(w.s.view().selected_id(), Some(id));
+    assert!(w.ev(Event::Found { generation, hits: Vec::new() }).is_empty());
+    assert_eq!(w.s.view().rows, expected);
 }
 
 #[test]
