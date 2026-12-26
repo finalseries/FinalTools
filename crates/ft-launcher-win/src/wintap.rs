@@ -102,6 +102,21 @@ pub fn judge(press: &mut Option<Press>, vk: u16, down: bool, now: Instant, befor
     false
 }
 
+/// The Win keys that are down after one key event, one bit for each; `now`: before it. `tap`: the event ended a tap, for which no
+/// other Win key was down, so one still noted had its release missed (Win+L).
+pub fn held(now: u8, vk: u16, down: bool, tap: bool) -> u8 {
+    let bit = match vk {
+        LWIN => 1,
+        RWIN => 2,
+        _ => return now,
+    };
+    match (down, tap) {
+        (true, _) => now | bit,
+        (false, true) => 0,
+        (false, false) => now & !bit,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,6 +244,20 @@ mod tests {
         assert_eq!(both.wanted(false, false), Kept::default());
         assert_eq!(tap.wanted(true, false), Kept::default());
         assert_eq!(combination.wanted(false, true), Kept::default());
+    }
+
+    /// Each Win key counts until its own release, whichever goes up first; a tap leaves none.
+    #[test]
+    fn each_win_key_is_down_until_its_own_release() {
+        let both = held(held(0, LWIN, true, false), RWIN, true, false);
+        for (first, last) in [(LWIN, RWIN), (RWIN, LWIN)] {
+            let one = held(both, first, false, false);
+            assert_ne!(one, 0, "the other is still down");
+            assert_eq!(held(one, last, true, false), one, "a repeat");
+            assert_eq!(held(one, E, false, false), one);
+            assert_eq!(held(one, last, false, false), 0);
+        }
+        assert_eq!(held(both, LWIN, false, true), 0, "the release of the other was missed");
     }
 
     /// The hook went in while Win was down: what was pressed with it is not known.

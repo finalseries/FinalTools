@@ -39,7 +39,7 @@
 //! press as this one does.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use std::sync::{mpsc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -97,9 +97,9 @@ static TARGET: AtomicIsize = AtomicIsize::new(0);
 static RELAY: AtomicU32 = AtomicU32::new(0);
 /// A tap of the Win key is kept from the system, and the launcher told. Written by the launcher's thread, read by the hook's.
 static TAPS: AtomicBool = AtomicBool::new(false);
-/// The person has a Win key down, by the events the hook saw. After a tap this is so at once, while the system may still have the
+/// The Win keys the person has down, by the events the hook saw ([`wintap::held`]); 0: none. After a tap this is so at once, while the system may still have the
 /// key as down until it has worked off the release that was put in. Written by the hook's thread, read by the launcher's.
-static WIN_HELD: AtomicBool = AtomicBool::new(false);
+static WIN_HELD: AtomicU8 = AtomicU8::new(0);
 /// The relay key's press was stopped: its release is to be stopped as well.
 static STOPPED: AtomicBool = AtomicBool::new(false);
 /// The main keys that were kept and are down; more than one only when the combination changed meanwhile. One list for
@@ -230,7 +230,7 @@ fn masked_key(vk: u32, scan: u32, flags: KEYBD_EVENT_FLAGS) -> INPUT {
 /// A tap that was kept, and is the system's after all: Win goes down and up once more, and Start opens. Not while the Win key or
 /// another modifier is down again: the person is at something else.
 pub fn give_tap() {
-    if busy(WIN_HELD.load(Ordering::Relaxed), is_down) {
+    if busy(WIN_HELD.load(Ordering::Relaxed) != 0, is_down) {
         return;
     }
     let win = u32::from(VK_LWIN.0);
@@ -311,7 +311,7 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let mut win = WIN.get();
         let tap = wintap::judge(&mut win, vk, down, Instant::now(), || is_down(VIRTUAL_KEY(vk)), || others_down(vk));
         WIN.set(win);
-        WIN_HELD.store(win.is_some(), Ordering::Relaxed);
+        WIN_HELD.store(wintap::held(WIN_HELD.load(Ordering::Relaxed), vk, down, tap), Ordering::Relaxed);
         if tap && TAPS.load(Ordering::Relaxed) && !ENDING.get() && release_masked(event) {
             tell(TAPPED);
             return LRESULT(1);
@@ -443,7 +443,7 @@ impl KeyHook {
     /// is told to.
     pub fn start(hwnd: HWND) -> Result<KeyHook, String> {
         TARGET.store(hwnd.0 as isize, Ordering::Relaxed);
-        WIN_HELD.store(false, Ordering::Relaxed);
+        WIN_HELD.store(0, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new().name("take-back".into()).spawn(move || hook_thread(tx)).map_err(|e| e.to_string())?;
         let id = rx.recv().map_err(|e| e.to_string())??;
@@ -473,7 +473,7 @@ impl KeyHook {
         let mut like = with_modifiers_down(unpack(WANTED.load(Ordering::Relaxed)).virtual_key);
         if tap {
             // The system may not have the release of the tap yet.
-            like.win = WIN_HELD.load(Ordering::Relaxed);
+            like.win = WIN_HELD.load(Ordering::Relaxed) != 0;
         }
         let mut system = crate::hotkeys::System { hwnd: self.hwnd };
         let Some(hk) = relay_id().and_then(|id| relays(like).find(|r| system.register(id, *r).is_ok())) else {
