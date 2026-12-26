@@ -245,6 +245,19 @@ fn the_menu_of_a_note_opens_it() {
     assert!(h.ev(Event::NoteMenuChosen([9; 16])).is_empty(), "gone meanwhile");
 }
 
+#[test]
+fn a_moved_note_keeps_the_selection_and_menu_choice() {
+    let mut h = H::new(&[r"D:\docs\牛奶.txt"]);
+    h.type_with("牛奶", &[1, 2]);
+    let second = h.pick("笔记2");
+    h.ev(Event::RowMenu(second));
+    h.ev(Event::NotesChanged);
+    h.find(&[2, 1]);
+    assert_ne!(h.pick("笔记2"), second);
+    assert_eq!(h.selected().as_deref(), Some("笔记2"));
+    assert_eq!(h.ev(Event::NoteMenuChosen([2; 16])), [Effect::OpenNote { note: [2; 16], text: "牛奶".into() }]);
+}
+
 /// 11's 1.3: never pinned, recent or learned.
 #[test]
 fn a_note_is_not_pinned_and_leaves_nothing_behind() {

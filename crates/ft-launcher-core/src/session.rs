@@ -2296,7 +2296,15 @@ impl Session {
 
     /// The pick that `id` is now.
     fn find_pick(&self, id: &PickId) -> Option<usize> {
-        (0..self.view.pick_count()).find(|&n| self.pick_id(n).as_ref() == Some(id))
+        // Compare as in pick_id, borrowing each candidate as we walk the picks in display order.
+        self.view.picks().position(|(_, pick)| match (id, pick) {
+            (PickId::Entry(key, section), Pick::Entry(r)) => r.section == *section && r.entry.key == *key,
+            (PickId::Entry(key, section), Pick::Extension(r)) => r.section == *section && r.extension.key == *key,
+            (PickId::Action(action, section), Pick::Action(a)) => a.section == *section && self.front_row(a).is_none() && a.action == *action,
+            (PickId::Front(b, section), Pick::Action(a)) => a.section == *section && self.front_row(a) == Some(*b),
+            (PickId::Note(note), Pick::Note(n)) => n.note == *note,
+            _ => false,
+        })
     }
 
     fn pin_key(&self, n: usize) -> Option<EntryKey> {
