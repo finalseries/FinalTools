@@ -322,7 +322,7 @@ folder that only one of them has (`…\a\…`; `*` stands for the rest where a n
 where no short part does it, and the name is cut for it. In a window under 400 units wide each has its number.
 Presses, drags and right clicks name the icon by its key, so they are on the icon that was drawn.
 
-- Pinning: 固定 in the item menu, or Ctrl+P on the highlighted row, which is also what unpins it. The highlight stays on
+- Pinning: 固定 in the item menu, or Ctrl+P on the highlighted row, a plug-in's too, which is also what unpins it. The highlight stays on
   the entry where it still shows. A found row that is pinned has a pin at its end. A pin past the display limit
   (REQ-66) is kept and a notice says why it does not show.
 - Order (REQ-63): an icon is dragged to its place, or moved one place by Ctrl+Shift+Left or Right. A drag opens nothing
@@ -379,7 +379,7 @@ user clicks another window. The session offers:
   dialog), 清空使用历史.
 - The item menu of a row (right-click on the row, or the Apps key or Shift+F10 on the highlighted row): 打开所在位置
   (not for a protocol entry), 以管理员身份运行 (executable targets only), 固定 or 取消固定, 添加别名…, one 移除别名「…」 per alias, 从最近区移除 in the recent area, and 移除条目 on
-  user items only.
+  user items only. A plug-in's row and its pin have 固定 or 取消固定 alone.
 - 添加别名… opens a small prompt owned by the launcher window with one input line; Enter confirms, Esc cancels.
 - The window does not hide while its own menu, dialog or prompt is open, and still hides on a click in another
   application (S-05). Nothing here adds a result row that is not a matching entry (REQ-40), and nothing reads a

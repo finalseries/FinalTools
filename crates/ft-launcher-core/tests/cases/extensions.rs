@@ -22,7 +22,7 @@ fn session() -> Session {
 }
 
 fn capture() -> Extension {
-    Extension { key: EntryKey::new("shot|capture"), display: "FinalTools 截图", aliases: &["畫面", "Screenshot", "截圖"], glyph: 'x', leads: &["截图", "screenshot"] }
+    Extension { key: EntryKey::new("shot|capture"), display: "FinalTools 截图".into(), aliases: &["畫面", "Screenshot", "截圖"], glyph: 'x', leads: &["截图", "screenshot"] }
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn replacing_results_retains_builtin_identity_and_aliases() {
     assert_eq!(s.view().extensions.len(), 1);
     s.handle(6, Event::TextChanged("畫面".into()));
     assert_eq!(s.view().extensions[0].matched.as_deref(), Some("畫面"));
-    s.replace_extensions([Extension { key: EntryKey::new("other"), display: "画面", aliases: &[], glyph: 'y', leads: &[] }], None);
+    s.replace_extensions([Extension { key: EntryKey::new("other"), display: "画面".into(), aliases: &[], glyph: 'y', leads: &[] }], None);
     assert!(s.view().extensions.is_empty());
     s.handle(7, Event::TextChanged("画面".into()));
     assert_eq!(s.view().extensions[0].extension.key.as_str(), "other");
@@ -94,7 +94,7 @@ fn extension_hides_first_learns_on_dispatch_and_keeps_pins_while_disabled() {
 #[test]
 fn pinned_extensions_of_one_name_have_numbers() {
     let mut s = session();
-    let of = |key: &str, display| Extension { key: EntryKey::new(key), display, aliases: &[], glyph: 'x', leads: &[] };
+    let of = |key: &str, display: &'static str| Extension { key: EntryKey::new(key), display: display.into(), aliases: &[], glyph: 'x', leads: &[] };
     let all = [of("a", "翻译"), of("b", "截图"), of("c", "翻译")];
     s.replace_extensions(all.clone(), None);
     for e in &all {
@@ -108,7 +108,7 @@ fn pinned_extensions_of_one_name_have_numbers() {
 #[test]
 fn an_extension_pinned_past_the_limit_is_told() {
     let mut s = session();
-    let of = |key: &str, display| Extension { key: EntryKey::new(key), display, aliases: &[], glyph: 'x', leads: &[] };
+    let of = |key: &str, display: &'static str| Extension { key: EntryKey::new(key), display: display.into(), aliases: &[], glyph: 'x', leads: &[] };
     s.replace_extensions([of("a", "翻译"), of("b", "取色")], None);
     s.handle(3, Event::SettingsChanged(Settings { pinned_limit: 1, ..Settings::default() }));
     s.handle(3, Event::Command(Command::Pin(EntryKey::new("a"))));
@@ -151,4 +151,43 @@ fn the_leading_extension_is_first_whatever_was_learned() {
     s.handle(9, Event::TextChanged("scr".into()));
     assert!(!first(&s));
     assert!(!s.view().first_is_settled);
+}
+
+fn plugin(id: &str, name: &'static str) -> Extension {
+    Extension { key: EntryKey::new(format!("plugin|{id}")), display: name.into(), aliases: &[], glyph: 'p', leads: &[] }
+}
+
+/// The host shows a plug-in's row and finds it; the session keeps its pin, shows it among the pinned ones and has it opened
+/// without hiding, since a panel is in this window.
+#[test]
+fn a_plugin_is_pinned_from_its_row_and_opened_from_its_pin() {
+    let mut s = session();
+    let volume = plugin("volume", "音量");
+    s.replace_plugins(vec![volume.clone()]);
+    s.handle(3, Event::TextChanged("音量".into()));
+    assert!(s.view().extensions.is_empty(), "its row is the host's");
+    let menu = s.handle(4, Event::PluginMenu(volume.key.clone()));
+    assert!(matches!(menu.last(), Some(Effect::ShowMenu { key, items }) if *key == volume.key && items == &[MenuItem::Pin]));
+    let saved = s.handle(5, Event::MenuChosen { key: volume.key.clone(), item: MenuItem::Pin });
+    assert!(saved.contains(&Effect::SaveUserData));
+    let menu = s.handle(6, Event::PluginMenu(volume.key.clone()));
+    assert!(matches!(menu.last(), Some(Effect::ShowMenu { items, .. }) if items == &[MenuItem::Unpin]));
+
+    s.handle(7, Event::TextChanged(String::new()));
+    assert_eq!(s.view().pins.len(), 1);
+    assert_eq!(s.view().extensions[0].extension.display, "音量");
+    assert_eq!(s.handle(8, Event::Key { key: Key::Enter, composing: false }), [Effect::OpenPlugin(volume.key.clone())]);
+    assert!(s.visible() && s.user().recents.is_empty());
+
+    // Switched off, or being updated: its pin is kept for when it is there again.
+    s.replace_plugins(Vec::new());
+    assert!(s.view().pins.is_empty() && s.user().pinned == [volume.key.clone()]);
+    assert!(s.handle(9, Event::PluginMenu(volume.key.clone())).is_empty());
+    s.replace_plugins(vec![volume.clone()]);
+    assert_eq!(s.view().pins.len(), 1);
+
+    s.handle(10, Event::PluginPinToggled(volume.key.clone()));
+    assert!(s.view().pins.is_empty() && s.user().pinned.is_empty());
+    s.handle(11, Event::PluginPinToggled(volume.key.clone()));
+    assert_eq!(s.user().pinned, [volume.key]);
 }
