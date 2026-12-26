@@ -63,6 +63,12 @@ pub(super) fn start() {
     go_on();
 }
 
+/// During a batch, check the folder on disk again after the fetch. A replacement may even carry the same mark.
+pub(super) fn still_wanted(l: &Live, id: &str) -> bool {
+    let Some(entry) = &l.together.now else { return true };
+    entry.id == id && install::look(&StdFs, &l.plugins_dir, id).is_some_and(|f| update_of(&f, &l.record, std::slice::from_ref(entry)).is_some())
+}
+
 /// Once no step is under way: the next of them, or what came of them all.
 pub(super) fn go_on() {
     if with_live(|l| l.job.is_none() && l.together.of > 0).unwrap_or(false) {
@@ -198,6 +204,39 @@ mod tests {
         let said = current().unwrap().outcome.unwrap();
         assert!(!said.ok && said.text.ends_with(&text::updated_all(&[], &[("Echo".into(), text::CHANGED_MEANWHILE.into())], &[])), "{}", said.text);
         over(&data);
+    }
+
+    #[test]
+    fn the_folder_being_fetched_must_still_be_the_one_to_update() {
+        for change in ["gone", "copy", "newer"] {
+            let (data, _) = begin(&format!("together-fetch-{change}"));
+            act(PluginsAct::Refresh);
+            wait_and_drain();
+            assert_eq!(act(PluginsAct::UpdateAll).busy_plugin.as_deref(), Some("echo"));
+            let dir = data.join("plugins").join("echo");
+            let old = data.join("old");
+            if change == "newer" {
+                let newer = Manifest { version: "0.3.0".into(), ..manifest() };
+                std::fs::write(dir.join("plugin.json"), serde_json::to_vec(&newer).unwrap()).unwrap();
+            } else {
+                std::fs::rename(&dir, &old).unwrap();
+                if change == "copy" {
+                    std::fs::create_dir(&dir).unwrap();
+                    for file in std::fs::read_dir(&old).unwrap() {
+                        let file = file.unwrap();
+                        std::fs::copy(file.path(), dir.join(file.file_name())).unwrap();
+                    }
+                }
+            }
+            wait_and_drain();
+            assert_eq!(line(), text::updated_all(&[], &[("Echo".into(), text::CHANGED_MEANWHILE.into())], &[]), "{change}");
+            match change {
+                "gone" => assert!(!dir.exists()),
+                "copy" => assert_eq!(version_of("echo"), "0.1.0"),
+                _ => assert_eq!(version_of("echo"), "0.3.0"),
+            }
+            over(&data);
+        }
     }
 
     #[test]

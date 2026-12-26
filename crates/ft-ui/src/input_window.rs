@@ -3510,6 +3510,19 @@ mod tests {
         assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowClicked { list: "files".into(), row: "f1".into() })]);
     }
 
+    #[gpui::test]
+    fn a_replacement_row_does_not_inherit_the_previous_rows_button(cx: &mut TestAppContext) {
+        let list = |id: &str| column(vec![node("files", Kind::List { rows: vec![row(id, id, &["remove"])] })]);
+        let host = PanelHost::open(list("a"));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        cx.simulate_keystrokes(window, "tab right");
+        *host.tree.borrow_mut() = Some(Rc::new(list("b")));
+        redraw(cx, &view, window);
+        host.events.borrow_mut().clear();
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowClicked { list: "files".into(), row: "b".into() })]);
+    }
+
     #[test]
     fn marks_become_joined_byte_ranges() {
         assert_eq!(mark_ranges("微信", &[0, 1]), vec![0..6]);

@@ -115,6 +115,64 @@ fn list(notes: &Notes, place: Place) -> Vec<NoteId> {
 const A: File = File::Note(NoteId([1; 16]));
 
 #[test]
+fn bulk_jobs_keep_file_order_and_retry_only_due_changes() {
+    let (mut notes, mut disk) = started();
+    let ids: Vec<_> = (1..=128).map(|n| NoteId([n; 16])).collect();
+    let entry = |id, modified| {
+        let head = Head {
+            id,
+            folder: None,
+            pinned: false,
+            created: 1,
+            modified,
+            trashed: None,
+        };
+        (head, common::lines(&["text"]))
+    };
+    let mut entries: Vec<_> = ids.iter().rev().map(|&id| entry(id, 1)).collect();
+    // Like a single save, a batch must use the first head for this id.
+    entries.push(entry(ids[2], 2));
+    notes.load(Some(vec![]), entries, at(0));
+    let later = notes.create(None, at(0));
+    type_text(&mut notes, later, "later", at(0));
+    notes.pin(&ids, true, at(0));
+    notes.trash(&ids[..2], at(0));
+    notes.delete(&ids[..1], at(0));
+    notes.create_folder("work", at(0)).unwrap();
+
+    let jobs = notes.jobs(at(0));
+    assert_eq!(jobs.len(), ids.len() + 1);
+    assert!(matches!(jobs.last(), Some(Job::WriteFolders { .. })));
+    for (&id, job) in ids.iter().zip(&jobs) {
+        assert_eq!(job.task(), Task::File(File::Note(id)));
+        if id == ids[0] {
+            assert!(matches!(job, Job::DeleteNote(_)));
+        } else {
+            let Job::WriteNote { text, .. } = job else {
+                panic!()
+            };
+            let head = notes.library().head(id).unwrap();
+            assert_eq!(*text, write_note(head, notes.lines(id).unwrap()));
+        }
+    }
+    assert!(notes.jobs(at(0)).is_empty());
+    for job in jobs {
+        notes.done(job.task(), false, at(0));
+    }
+    assert_eq!(disk.settle(&mut notes, at(PAUSE)), 1);
+    assert_eq!(disk.text(later).as_deref(), Some("later"));
+    assert!(notes.failing() && notes.jobs(at(RETRY - 1)).is_empty());
+    disk.settle(&mut notes, at(RETRY));
+    assert!(notes.all_saved() && !notes.failing());
+    assert_eq!(disk.notes.len(), ids.len());
+    assert!(!disk.notes.contains_key(&ids[0]));
+    assert_eq!(
+        read_note(&disk.notes[&ids[1]]).unwrap().0.trashed,
+        Some(at(0).date)
+    );
+}
+
+#[test]
 fn req_1135_saved_after_a_pause_and_at_the_latest_every_five_seconds() {
     let mut saves = Saves::default();
     saves.changed(A, 100);
