@@ -764,12 +764,18 @@ pub fn start_open() -> bool {
 pub fn start_opened(what: &str, h: HWND) {
     let in_front = || image_of(pid_of(foreground())).and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())).is_some_and(|n| n == "searchhost.exe" || n == "startmenuexperiencehost.exe");
     assert!(wait_until(WAIT, || start_open() && in_front()), "{what}: Start opens; {}; the Win keys that came to the test's hook: {:x?}", desk_report(), WIN_KEYS_SEEN.lock().unwrap_or_else(|p| p.into_inner()));
-    send_raw(&[key_input(VK_ESCAPE, false), key_input(VK_ESCAPE, true)]);
     // Its window stays over the desk while it fades.
     let mut p = POINT { x: 200, y: 100 };
     // SAFETY: plain conversion.
     let _ = unsafe { ClientToScreen(h, &mut p) };
-    assert!(wait_until(WAIT, || !start_open() && foreground() == h && driven(window_at(p.x, p.y))), "Start closed again; {}", desk_report());
+    // Once more where the first came too early in its opening for it to take.
+    let closed = (0..3).any(|_| {
+        if start_open() && in_front() {
+            send_raw(&[key_input(VK_ESCAPE, false), key_input(VK_ESCAPE, true)]);
+        }
+        wait_until(Duration::from_millis(1500), || !start_open() && foreground() == h && driven(window_at(p.x, p.y)))
+    });
+    assert!(closed, "Start closed again; {}", desk_report());
 }
 
 /// Start does not open: watched for as long as it may take to come up.

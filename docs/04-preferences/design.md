@@ -533,8 +533,9 @@ tap comes to.
   It does not keep which. Nothing is stored or logged.
 - **While a field records** the hook is in with either switch off as well, and a tap does nothing: Start would take the
   foreground and end the recording before the field could say what REQ-414 asks. Win alone in the summon's field names the
-  switch; in any other field it is the line for modifiers alone. That it was Win alone is the hook's word, not the field's: a main
-  key that another program registered never reaches the field, and the line for modifiers alone is the one that names that case.
+  switch; in any other field it is the line for modifiers alone. The field knows a tap by the
+  key the hook puts in before its release, which comes to the field in its place among the others. It cannot tell by itself: a main
+  key that another program registered never reaches it, and the line for modifiers alone is the one that names that case.
 - **What it cannot do.** The keys typed into a window of a program run as administrator do not reach the hook, so there a tap opens Start;
   the page says so for both settings.
 

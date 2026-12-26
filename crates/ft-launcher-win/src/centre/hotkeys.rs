@@ -233,6 +233,17 @@ pub fn default_of(slot: Slot) -> Hotkey {
 /// The options of 全屏时单按 Win 键, as they stand.
 pub const FULLSCREEN_WIN_TAPS: [FullscreenWinTap; 2] = [FullscreenWinTap::StartMenu, FullscreenWinTap::Nothing];
 
+/// Whether the keys a recording field got are a tap of the Win key, after one more key message: `vk` went down or up. The hook, which
+/// sees also a main key that another program registered and that never comes here, puts [`crate::wintap::MASK`] in before the
+/// release of a tap, and of nothing else; so it comes here before that release, and any key-down after it is of another press.
+pub fn win_alone(before: bool, vk: usize, down: bool) -> bool {
+    if down {
+        vk == usize::from(crate::wintap::MASK)
+    } else {
+        before
+    }
+}
+
 /// What the recorder's refusal says on the slot's line: modifiers only (`win_alone`, for the summon: that has a switch of its own,
 /// REQ-414), a form refusal (which carries the combination as pressed, so the text names the key the person pressed), or two main
 /// keys. Nothing else is refused (S1).
@@ -494,6 +505,22 @@ mod tests {
         assert!(text::WIN_ALONE.contains(text::WIN_TAP));
         assert_eq!(refused_text(Slot::History, Refused::ModifiersOnly, true), text::MODIFIERS_ONLY);
         assert_eq!(refused_text(Slot::Summon, Refused::TwoMainKeys, true), text::TWO_MAIN_KEYS);
+    }
+
+    /// Each press is judged by its own keys: a combination whose main key another program holds (only Win comes here), a tap right
+    /// after it, and the combination once more.
+    #[test]
+    fn win_alone_is_told_by_the_key_the_hook_put_in() {
+        let (win, mask) = (0x5B, usize::from(crate::wintap::MASK));
+        let taken = [(win, true), (win, false)];
+        let tap = [(win, true), (mask, true), (mask, false), (win, false)];
+        let mut alone = false;
+        for (keys, is) in [(&taken[..], false), (&tap[..], true), (&taken[..], false), (&tap[..], true), (&tap[..], true)] {
+            for &(vk, down) in keys {
+                alone = win_alone(alone, vk, down);
+            }
+            assert_eq!(alone, is, "{keys:?}");
+        }
     }
 
     /// REQ-440, REQ-441: the switch, what is said when the hook is not in, and the choice, which can be changed only while

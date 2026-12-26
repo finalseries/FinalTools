@@ -976,7 +976,7 @@ mod quiet {
     /// switch off.
     #[test]
     fn win_alone_in_the_summons_field_names_the_switch() {
-        use super::desktop::update::{click, close_settings, open_page, query, says};
+        use super::desktop::update::{arrived, click, close_settings, open_page, query, says};
         use ft_launcher_win::centre::hotkeys::{text, ID_SUMMON};
         let _one = serial();
         let desk = Desk::new();
@@ -985,25 +985,30 @@ mod quiet {
         let l = on(&setup, "{}");
         front_editor_if_needed();
         let settings = open_page(&l, &setup, "快捷键");
+        // The window takes the focus as it comes up, and that ends a recording begun before.
+        arrived(&l, &setup);
         click(&l, ID_SUMMON);
         query(&l, &setup, "the field records", |m| is(m, "recording", "1"));
+        // It goes in a moment after; a press begun before it is not a tap it could know.
+        assert!(wait_until(WAIT, || l.log_text().contains("the keyboard hook is in")), "the hook is in while the field records");
         win_tap(VK_LWIN);
         query(&l, &setup, "the switch named", |m| says(m, text::WIN_ALONE) && is(m, "recording", "1"));
         start_stays_closed("REQ-414");
         // A main key that another program registered does not reach the field, which sees Win alone; the hook knows better.
-        {
-            let main = unused_with_win();
-            let _other = Registered::start(MOD_WIN, main);
-            for _ in 0..2 {
+        // Each press by itself: the tap comes right after such a combination.
+        for _ in 0..2 {
+            {
+                let main = unused_with_win();
+                let _other = Registered::start(MOD_WIN, main);
                 send_keys(&[key_input(VK_LWIN, false)]);
                 std::thread::sleep(Duration::from_millis(30));
                 press(main);
                 send_keys(&[key_input(VK_LWIN, true)]);
                 query(&l, &setup, "a main key that is taken", |m| says(m, text::MODIFIERS_ONLY) && !says(m, text::WIN_ALONE) && is(m, "recording", "1"));
             }
+            win_tap(VK_LWIN);
+            query(&l, &setup, "the switch named again", |m| says(m, text::WIN_ALONE));
         }
-        win_tap(VK_LWIN);
-        query(&l, &setup, "the switch named again", |m| says(m, text::WIN_ALONE));
         assert_eq!(foreground(), settings, "the settings window in front; {}", desk_report());
         press(VK_ESCAPE);
         query(&l, &setup, "the recording ended", |m| is(m, "recording", "0"));

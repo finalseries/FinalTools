@@ -4422,7 +4422,7 @@ fn on_taken() {
 fn win_tapped() {
     use crate::wintap::Tap;
     if settings::swallowing() {
-        settings::win_tapped();
+        // The field's (REQ-414), which knows a tap by the keys it gets.
         return;
     }
     let Some(block) = guard_evaluate("a tap of the Win key") else {
