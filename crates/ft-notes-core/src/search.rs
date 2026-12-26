@@ -109,10 +109,16 @@ impl Index {
         }
     }
 
-    /// The first line that the content matches in, not counting the title's. Only lines with words are counted.
-    fn line(&self, q: &Query, title: usize) -> Option<usize> {
+    /// The first matching line other than the title, and the hit's byte offset in the folded line.
+    /// Only lines with words are counted.
+    fn line(&self, q: &Query, title: usize) -> Option<(usize, usize)> {
         let mut lines = self.content.split('\n').enumerate();
-        lines.find_map(|(at, line)| (at != title && line.contains(&q.content)).then_some(at))
+        lines.find_map(|(at, line)| {
+            if at == title {
+                return None;
+            }
+            line.find(&q.content).map(|first| (at, first))
+        })
     }
 
     /// Whether the note's name or its content matches.
@@ -189,15 +195,32 @@ pub fn excerpts(
     let Some((title, name)) = title_line(lines) else {
         return (None, Excerpt::default());
     };
-    let whole = lines[title].words().map_or(name, |w| &w.text);
-    let marks = marks(&lines[title..=title], q, m);
-    let ranges: Vec<_> = marks.into_iter().map(|f| f.range).collect();
-    let name = excerpt(whole, &ranges, false);
+    let mut ranges = find_visible(name, &q.content, false);
+    if let Some(indexed) = &index.name {
+        // Even an off-screen literal match takes precedence over readings and initials.
+        if indexed.flat.contains(&*q.name.key) {
+            ranges.extend(find_visible(name, &q.name.key, true).into_iter().take(1));
+        } else if let Some(hit) = indexed.match_start(&q.name, m) {
+            ranges.extend(char_ranges(name, &hit.highlights));
+        }
+    }
+    let name = excerpt(name, &ranges, false);
     let texts = || lines.iter().filter_map(|l| Some(&*l.words()?.text));
     let before = lines[..title].iter().filter(|l| l.words().is_some());
-    let text = index.line(q, before.count()).and_then(|at| {
+    let text = index.line(q, before.count()).and_then(|(at, first)| {
         let text = texts().nth(at)?;
-        let ranges = find(text, &q.content, false);
+        // Locate the first source character without building a position map for the skipped text.
+        // Start there even when the hit begins partway through a case expansion.
+        let mut bytes = 0;
+        let (start, _) = text.char_indices().find(|&(_, c)| {
+            fold(c, &mut |f| bytes += f.len_utf8());
+            bytes > first
+        })?;
+        let mut ranges = find_visible(&text[start..], &q.content, false);
+        for range in &mut ranges {
+            range.start += start;
+            range.end += start;
+        }
         (!ranges.is_empty()).then(|| excerpt(text, &ranges, true))
     });
     let next = || excerpt(preview(lines).unwrap_or_default(), &[], false);
@@ -208,6 +231,17 @@ pub fn excerpts(
 const EXCERPT: usize = 120;
 /// How many characters stand before the first mark.
 const BEFORE: usize = 10;
+
+/// Include matches starting at the last visible character. Each source character contributes
+/// at least one folded byte, except for white space omitted from names.
+fn find_visible(text: &str, needle: &str, name: bool) -> Vec<Range<usize>> {
+    let end = text
+        .char_indices()
+        .skip(EXCERPT)
+        .filter(|(_, c)| !name || !c.is_whitespace())
+        .nth(needle.len());
+    find(&text[..end.map_or(text.len(), |(at, _)| at)], needle, name)
+}
 
 fn excerpt(text: &str, marks: &[Range<usize>], follow: bool) -> Excerpt {
     let mut start = text.len() - text.trim_start().len();
@@ -283,7 +317,51 @@ fn char_ranges(text: &str, indices: &[u32]) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::folded;
+    use super::{excerpt, excerpts, folded, marks, Index, Matcher, Query, EXCERPT};
+    use crate::note::{Line, LineId, Mark};
+
+    /// REQ-1131: clipping the search must give the same highlights as clipping the editor's full marks.
+    #[test]
+    fn launcher_excerpts_agree_with_full_marks() {
+        let check = |title: &str, body: &str, raw: &str| {
+            let lines = [
+                Line::new(LineId([1; 16]), Mark::BODY, title.to_owned()),
+                Line::new(LineId([2; 16]), Mark::BODY, body.to_owned()),
+            ];
+            let q = Query::parse(raw).unwrap();
+            let mut m = Matcher::new();
+            let all = marks(&lines, &q, &mut m);
+            let (name, text) = excerpts(&lines, &Index::new(&lines), &q, &mut m);
+            for (line, actual, source) in [(0, name.unwrap(), title), (1, text, body)] {
+                let ranges: Vec<_> = all
+                    .iter()
+                    .filter(|f| f.line == line)
+                    .map(|f| f.range.clone())
+                    .collect();
+                let expected = excerpt(source, &ranges, line == 1);
+                assert_eq!(actual.text, expected.text, "{raw} on line {line}");
+                assert_eq!(actual.marks, expected.marks, "{raw} on line {line}");
+            }
+        };
+        let edge = "文".repeat(EXCERPT - 1);
+        let far = "🙂Ｘß".repeat(500);
+        check(
+            &format!("\t{edge}Ａ{}Ｂ", "　".repeat(500)),
+            &format!("{far}ＡＢ"),
+            "ab",
+        );
+        check(
+            &format!(" {edge}ＡＢ"),
+            &format!("ab{}ＡＢ", "文".repeat(EXCERPT - 3)),
+            "ab",
+        );
+        check(&format!("买牛奶{far}mnn"), "preview", "mnn");
+        check(&format!("买{far}牛奶"), "preview", "mnn");
+        check(&format!("买{}牛奶", "，".repeat(500)), "preview", "mnn");
+        check("  ßßß", &format!(" {far}İİİ"), "\u{307}i");
+        check("a aa", &"aa".repeat(500), "aa");
+        check(&"ß".repeat(500), &"ß".repeat(500), &"s".repeat(300));
+    }
 
     /// REQ-1130: whatever the case a text is written in, it folds to the same.
     #[test]
