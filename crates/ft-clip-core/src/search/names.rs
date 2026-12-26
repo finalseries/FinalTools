@@ -156,72 +156,87 @@ fn ranges(indices: impl IntoIterator<Item = u32>) -> Vec<Range<u32>> {
 /// few characters before that mark (REQ-270). `marks` are character indices of the search name
 /// ([`text_name`]), as the search returns them; the row's marks are the same characters.
 pub fn text_row(units: &[u16], marks: &[u32]) -> RowText {
-    let chars: Vec<char> = shown(units).chars().collect();
-    let Some(start) = chars.iter().position(|c| !c.is_whitespace()) else {
+    // White space is entirely in the BMP. Neither half of a surrogate pair can be trimmed.
+    let visible = |&u: &u16| !char::from_u32(u.into()).is_some_and(char::is_whitespace);
+    let Some(start) = units.iter().position(visible) else {
         return RowText { text: String::new(), marks: Vec::new(), cut_before: false, cut_after: false };
     };
-    let end = chars.iter().rposition(|c| !c.is_whitespace()).map_or(start, |e| e + 1);
-    // The displayed character each search-name character comes from.
-    let mut from = Vec::with_capacity(end - start);
-    for i in start..end {
-        if !(is_name_break(chars[i]) && i > start && is_name_break(chars[i - 1])) {
-            from.push(i);
-        }
+    let units = &units[start..];
+    // Trailing white space is displayed, but belongs to neither the search name nor the ellipsis.
+    let end = units.iter().rposition(visible).unwrap() + 1;
+    let summary = window(units, end, 0, marks);
+    if marks.is_empty() || !summary.marks.is_empty() || !summary.cut_after {
+        return summary;
     }
-    let mut shown_marks: Vec<usize> = marks.iter().filter_map(|&m| from.get(m as usize).copied()).collect();
-    shown_marks.sort_unstable();
-    let first = shown_marks.first().copied();
-    let summary = window(&chars, start);
-    let at = match first {
-        Some(f) if f >= summary.end => {
-            // Back a few characters, never into the middle of a line break written as CR LF.
-            let mut s = f.saturating_sub(FRAGMENT_LEAD).max(start);
-            if s > start && chars[s] == '\n' && chars[s - 1] == '\r' {
-                s -= 1;
-            }
-            window(&chars, s)
-        }
-        _ => summary,
-    };
-    let marks = ranges(shown_marks.iter().filter_map(|&d| at.index.get(d.checked_sub(at.start)?).copied().flatten()));
-    RowText { text: at.text, marks, cut_before: at.start > start, cut_after: at.end < end }
+
+    // Only a late hit needs a scan beyond the summary. Out-of-range marks leave the summary alone.
+    let first = *marks.iter().min().unwrap() as usize;
+    match row_chars(&units[..end]).position(|(_, index)| index == Some(first)) {
+        Some(at) => window(units, end, at.saturating_sub(FRAGMENT_LEAD), marks),
+        None => summary,
+    }
 }
 
-/// A piece of the summary text from display index `start`: at most [`SUMMARY_UNITS`] UTF-16 units, the seven
-/// line breaks and the tab shown as spaces, a CR LF pair as one space (REQ-260).
-struct Window {
-    start: usize,
-    /// One past the last display index inside.
-    end: usize,
-    text: String,
-    /// For each display index from `start`, its character index in `text`.
-    index: Vec<Option<u32>>,
+/// Each decoded character and its position in the search name. Only the first character in a run
+/// of CR, LF and tab has a position (REQ-267), even when the row shows several spaces.
+fn row_chars(units: &[u16]) -> impl Iterator<Item = (char, Option<usize>)> + '_ {
+    let mut in_run = false;
+    let mut next = 0;
+    char::decode_utf16(units.iter().copied()).map(move |decoded| {
+        let c = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+        let is_break = is_name_break(c);
+        let index = (!(in_run && is_break)).then_some(next);
+        next += usize::from(index.is_some());
+        in_run = is_break;
+        (c, index)
+    })
 }
 
-fn window(chars: &[char], start: usize) -> Window {
-    let mut text = String::new();
-    let mut index = Vec::new();
-    let mut units = 0;
+/// Start at a decoded character, keeping at most SUMMARY_UNITS displayed UTF-16 units (REQ-260).
+fn window(units: &[u16], end: usize, start: usize, marks: &[u32]) -> RowText {
+    let mut chars = row_chars(units).enumerate().peekable();
+    let mut text = String::with_capacity(units.len().min(SUMMARY_UNITS));
+    let mut consumed = 0;
+    let mut displayed = 0;
     let mut n = 0u32;
-    let mut i = start;
-    while i < chars.len() {
-        let c = chars[i];
-        let crlf = c == '\r' && chars.get(i + 1) == Some(&'\n');
-        let shown = if is_shown_break(c) { ' ' } else { c };
-        if units + shown.len_utf16() > SUMMARY_UNITS {
+    let mut first = 0;
+    let mut positions = [0u32; SUMMARY_UNITS];
+    let mut count = 0;
+    while let Some((i, (c, index))) = chars.next() {
+        let crlf = c == '\r' && matches!(chars.peek(), Some((_, ('\n', _))));
+        // Back up one character if the fragment would split CR LF.
+        if i < start && !(i + 1 == start && crlf) {
+            consumed += c.len_utf16();
+            continue;
+        }
+        if displayed + c.len_utf16() > SUMMARY_UNITS {
             break;
         }
-        units += shown.len_utf16();
-        text.push(shown);
-        index.push(Some(n));
+        if !marks.is_empty() && consumed < end {
+            if let Some(index) = index {
+                if count == 0 {
+                    first = index;
+                }
+                positions[count] = n;
+                count += 1;
+            }
+        }
+        text.push(if is_shown_break(c) { ' ' } else { c });
+        displayed += c.len_utf16();
+        consumed += c.len_utf16();
         if crlf {
-            index.push(Some(n));
-            i += 1;
+            chars.next();
+            consumed += 1;
         }
         n += 1;
-        i += 1;
     }
-    Window { start, end: i, text, index }
+    // Search-name indices in this window are contiguous, even across collapsed runs.
+    let mut shown: Vec<_> = marks
+        .iter()
+        .filter_map(|&m| positions[..count].get((m as usize).checked_sub(first)?).copied())
+        .collect();
+    shown.sort_unstable();
+    RowText { text, marks: ranges(shown), cut_before: start > 0, cut_after: consumed < end }
 }
 
 /// A file item's row (REQ-262, REQ-270): the name of the first path, or, when the search hit a later name, that

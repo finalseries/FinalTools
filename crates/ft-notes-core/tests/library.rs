@@ -65,6 +65,30 @@ fn req_1128_pinned_first_then_the_last_changed() {
 }
 
 #[test]
+fn bulk_changes_visit_selected_heads_once_in_library_order() {
+    let mut l = Library::new(vec![], (1..=160).map(|n| head(n, None, 1)).collect());
+    l.trash(&[note(2), note(159)], 10);
+    let mut ids: Vec<_> = (1..=128).rev().map(note).collect();
+    ids.extend([note(1), note(2), note(200)]);
+    let active: Vec<_> = (1..=128).filter(|&n| n != 2).map(note).collect();
+    assert_eq!(l.pin(&ids, true), active);
+    assert_eq!(l.pin(&ids, true), []);
+    assert_eq!(l.trash(&ids, 20), active);
+    assert_eq!(l.head(note(2)).unwrap().trashed, Some(10));
+    l.restore(&[note(3)]);
+    let gone: Vec<_> = (1..=128).filter(|&n| n != 3).map(note).collect();
+    assert_eq!(l.forget(&ids), gone);
+    let left: Vec<_> = l.into_heads().into_iter().map(|h| h.id).collect();
+    assert_eq!(
+        left,
+        std::iter::once(3)
+            .chain(129..=160)
+            .map(note)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn req_1126_a_note_is_in_one_folder() {
     let mut l = library();
     assert_eq!(list(&l, Place::Folder(folder(1))), [2, 1]);
