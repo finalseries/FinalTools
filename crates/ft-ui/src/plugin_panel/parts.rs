@@ -302,7 +302,7 @@ impl Panel {
     pub(super) fn document(&self, id: &str, host: &Rc<dyn InputHost>, look: &Look) -> AnyElement {
         let t = look.t;
         let Some(blocks) = self.documents.get(id).cloned() else { return div().into_any_element() };
-        let (fades, last) = (self.fades(id), blocks.len().wrapping_sub(1));
+        let (fades, last) = (if look.still { Vec::new() } else { self.fades(id) }, blocks.len().wrapping_sub(1));
         let words = |i: usize, spans: &[Span]| written(ElementId::Name(SharedString::from(format!("ft-plugin-document-{id}-{i}"))), id, spans, if i == last { &fades } else { &[] }, host, &t);
         // In a talk the words are larger, and all else with them.
         let (more, font, high) = if look.talk { (2.0, super::chat::TALK_FONT, super::chat::TALK_LINE) } else { (0.0, BODY_FONT, BODY_LINE) };

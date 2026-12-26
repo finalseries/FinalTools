@@ -97,6 +97,7 @@ gives the focus to the input box, since what is typed next is for what the row b
   subtitle and what is at the right of a row are not shown.
 - Before anything is asked the chosen sign stands large in the middle, the others beside it, and under it its name, the model and whatever else is in the column.
   Once something was asked the name and the model stand over the talk, the signs small at the right, each always in the same place.
+- A question that is taken leaves the box empty where the text in it is still the one that Enter, an action or a button was pressed with; what was typed after that stays.
 - The questions are in bubbles at the right. One of more than six lines or 280 characters is cut short, with 展开 under it. The last one is brought to the top of what is seen when it is asked and when its talk is opened.
 - What is in the column and in none of the turns is under the talk, over the bar, and does not scroll with it.
 
@@ -205,7 +206,7 @@ after keystrokes.
   thousand characters or more, stands under the lines as a card (粘贴的文字 · 1,240 字): a press on it puts the text in the box, its × or Backspace in an
   empty box takes it away. There are at most six cards, and 400,000 bytes in all; more is refused with a line that says so. The plug-in is told the
   cards and then what is typed, with an empty line between, as one input (`input_window/cards.rs`). What is pasted before the plug-in is open is in
-  one line to look at, and the box remembers its breaks: the plug-in gets them if it says `lines`, and blanks in their place if not.
+  one line to look at, and the box remembers where it is and its breaks, until something in it is changed: the plug-in gets them if it says `lines`, and blanks in their place if not.
 - **Rows.** While no panel is open, the first typed word is compared with every plug-in's keywords (without case).
   A keyword the word begins puts the plug-in's row at the top of the result area, its name as the name and
   `插件 · <keyword>` under it with the typed part marked; the plug-in's icon where an entry's is. The plug-ins whose

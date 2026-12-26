@@ -297,6 +297,8 @@ struct Shared {
     pending_text: RefCell<Option<String>>,
     /// What was pasted in the box with line breaks since the host last put a text in.
     pasted: RefCell<cards::Pasted>,
+    /// An action or a button of the panel was pressed since the text is what it is: it may have been for the text.
+    acted: Cell<bool>,
     /// The system rounds the native window's corners.
     rounded: Cell<bool>,
     pointer: Pointer,
@@ -311,6 +313,37 @@ struct Shared {
     drag: Cell<Option<Drag>>,
     /// An icon was dragged since the right button went down: letting that go opens no menu, whichever is let go first.
     no_menu: Cell<bool>,
+}
+
+/// The host as the window tells it: what may have sent the text in the box is noted on the way.
+struct Heard {
+    host: Rc<dyn InputHost>,
+    shared: Rc<Shared>,
+}
+
+impl InputHost for Heard {
+    fn scene(&self, width_px: i32, height_px: i32, scale: f32) -> Scene {
+        self.host.scene(width_px, height_px, scale)
+    }
+
+    fn event(&self, event: InputEvent) {
+        if let InputEvent::Panel(PanelEvent::Component(ft_plugin_core::ui::Event::Acted { .. } | ft_plugin_core::ui::Event::Clicked { .. })) = &event {
+            self.shared.acted.set(true);
+        }
+        self.host.event(event);
+    }
+
+    fn window_stands(&self) -> bool {
+        self.host.window_stands()
+    }
+
+    fn clipboard_offers_files(&self) -> bool {
+        self.host.clipboard_offers_files()
+    }
+
+    fn logo(&self, side_px: u32) -> Option<Picture> {
+        self.host.logo(side_px)
+    }
 }
 
 /// The button went down on pinned icon `from`; `to` is where it would be put now.
@@ -514,8 +547,6 @@ pub struct InputWindow {
     panel_kept: bool,
     /// The plug-in was told of Enter with the text that is in the box.
     entered: bool,
-    /// A key of the panel or a button of the mouse was pressed since the text is what it is.
-    acted: bool,
     /// The long texts that were pasted for a plug-in that takes line breaks.
     cards: cards::Cards,
     /// The lines of the box were drawn once since it has them.
@@ -559,7 +590,7 @@ impl InputHandle {
         self.refresh();
     }
 
-    /// The box's text, or a part of it, with the line breaks back in what was pasted there: the box itself has one line.
+    /// The box's text with the line breaks back in what was pasted there: the box itself has one line.
     pub fn as_pasted(&self, text: &str) -> String {
         self.shared.pasted.borrow().restore(text)
     }
@@ -655,9 +686,8 @@ impl InputWindow {
                 this.cards.settle();
             }
             let composing = field.read(cx).composing();
-            if !field.read(cx).broken().is_empty() || !this.shared.pasted.borrow().0.is_empty() {
-                this.shared.pasted.borrow_mut().0 = field.read(cx).broken().to_vec();
-            }
+            let parts = field.read(cx).broken();
+            this.shared.pasted.replace(if parts.is_empty() { cards::Pasted::default() } else { cards::Pasted { text: field.read(cx).committed(), parts } });
             let text = this.whole_text(cx);
             this.shared.composing.set(composing);
             this.panel.touch();
@@ -667,7 +697,8 @@ impl InputWindow {
             this.text_is(text);
         });
         let panel = Panel::new(field.focus_handle(cx), cx);
-        InputWindow { host, shared, field, logo: None, chip: false, pins: false, cells: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), glowing: false, panel, panel_tree: None, panel_kept: false, entered: false, acted: false, cards: cards::Cards::default(), laid: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
+        let host: Rc<dyn InputHost> = Rc::new(Heard { host, shared: shared.clone() });
+        InputWindow { host, shared, field, logo: None, chip: false, pins: false, cells: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), glowing: false, panel, panel_tree: None, panel_kept: false, entered: false, cards: cards::Cards::default(), laid: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -764,7 +795,6 @@ impl InputWindow {
                     self.entered = true;
                     self.select_entered(&tree, cx);
                 }
-                self.acted = true;
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -1233,7 +1263,7 @@ impl Render for InputWindow {
             }
         }
         let taken = match &scene.panel {
-            Some(p) => self.panel.sync_talk(p, chat::Around { wide: client.width.into(), high: client.height.into(), top: input_height }, scene.still, window),
+            Some(p) => self.panel.sync_talk(p, chat::Around { wide: client.width.into(), high: client.height.into(), top: input_height }, scene.still, &t, window),
             None => false,
         };
         if taken {
@@ -1243,7 +1273,7 @@ impl Render for InputWindow {
             let host = self.host.clone();
             window.on_next_frame(move |_, _| host.event(InputEvent::Frame));
         }
-        let sky = scene.panel.as_ref().and_then(|p| self.panel.sky(p, scene.still, &t));
+        let sky = scene.panel.as_ref().and_then(|p| self.panel.sky(p, &t));
         let panel = scene.panel.as_ref().map(|p| self.panel.render(p, scene.still, &self.host, &t, window, cx));
         let width = f32::from(client.width);
         if std::mem::replace(&mut self.pins_stamp, scene.pins_stamp) != scene.pins_stamp {
@@ -1531,8 +1561,6 @@ impl Render for InputWindow {
             .text_color(t.text)
             .capture_key_down(cx.listener(Self::on_key))
             .capture_any_mouse_down(cx.listener(|this, _, _, _| {
-                // It may be on what the text is for.
-                this.acted = true;
                 this.panel.touch();
             }))
             .child(glass::ground(&ground))
@@ -4015,9 +4043,18 @@ mod tests {
         type_in(cx, window, "三");
         cx.simulate_keystrokes(window, "enter");
         type_in(cx, window, "四");
+        // So does it where the person only puts the caret elsewhere in it.
+        let mut visual = gpui::VisualTestContext::from_window(window, cx);
+        visual.simulate_click(point(px(400.0), px(INPUT_HEIGHT / 2.0)), Modifiers::none());
         host.tree.replace(Some(Rc::new(talk("b", 2, 2))));
         redraw(cx, &view, window);
         assert_eq!(shared.text.borrow().as_str(), "三四");
+        // A press on the action sends it as Enter does.
+        let send = centre_of(cx, &view, "do/ask");
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(send, Modifiers::none());
+        host.tree.replace(Some(Rc::new(talk("b", 3, 3))));
+        redraw(cx, &view, window);
+        assert_eq!(shared.text.borrow().as_str(), "");
 
         // A card alone goes with Backspace.
         set_text(cx, &shared, &view, window, "");
@@ -4038,7 +4075,7 @@ mod tests {
         cx.simulate_keystrokes(window, "ctrl-v");
         let is = shared.text.borrow().clone();
         assert!(!is.contains('\n') && is.contains("第 11 行"));
-        let whole = shared.pasted.borrow().restore(is.trim_start_matches("ai ").trim());
+        let whole = shared.pasted.borrow().restore(&is).trim_start_matches("ai ").trim().to_string();
         assert_eq!(whole, format!("看看 {}", long.trim_end()));
         // The host opens the plug-in with it.
         view.update(cx, |v, cx| v.field.update(cx, |f, cx| f.set_text(&whole, cx)));

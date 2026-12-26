@@ -13,9 +13,10 @@ use gpui::{linear_color_stop, linear_gradient, point, px, quad, size, transparen
 
 type Rgb = [f32; 3];
 
-/// How bright a colour under a text is at least, as luminance: [`crate::theme::Theme::talk`]'s texts are read on it, and on what
-/// two of them make together.
-const LEAST: f32 = 0.42;
+/// How light a colour under a text is at least, as its channels are written and weighted as in luminance. What any of such
+/// colours make together is as light, being between them; and its luminance is at least 0.42, for a channel's light grows
+/// ever faster than its number: [`crate::theme::Theme::talk`]'s texts are read on that.
+const LEAST: f32 = 0.681;
 /// How long new colours take to come over the window, and to come up where they are not from a side.
 const WASH: f32 = 0.76;
 const FADE: f32 = 0.3;
@@ -45,9 +46,8 @@ pub(super) struct Mood {
     pub edge: [Rgb; 4],
 }
 
-pub(super) fn luminance(c: Rgb) -> f32 {
-    let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-    0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+fn lightness(c: Rgb) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
 
 fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
@@ -59,8 +59,8 @@ impl Mood {
         let raw = |c: [u8; 3]| c.map(|v| f32::from(v) / 255.0);
         let light = |c: [u8; 3]| {
             let c = raw(c);
-            let step = (0..=20).map(|k| k as f32 / 20.0).find(|t| luminance(mix(c, [1.0; 3], *t)) >= LEAST);
-            mix(c, [1.0; 3], step.unwrap_or(1.0))
+            let is = lightness(c);
+            if is >= LEAST { c } else { mix(c, [1.0; 3], (LEAST - is) / (1.0 - is)) }
         };
         Mood { ground: light(c.ground), lights: c.lights.map(light), edge: c.edge.map(raw) }
     }
@@ -98,6 +98,8 @@ impl Shape {
 /// New colours on their way over the window.
 struct Front {
     to: Mood,
+    /// Which change it is, counted.
+    turn: u32,
     /// 1 from the left, -1 from the right, 0 where they come up all over.
     way: f32,
     began: Instant,
@@ -112,6 +114,20 @@ struct Light {
     speed: f32,
     is: Rgb,
     to: Rgb,
+    /// The change `to` is of: an older one does not take it back.
+    turn: u32,
+}
+
+impl Light {
+    fn at_home(c: Rgb) -> Light {
+        Light { off: 0.0, speed: 0.0, is: c, to: c, turn: 0 }
+    }
+
+    fn becomes(&mut self, to: Rgb, turn: u32) {
+        if turn >= self.turn {
+            (self.to, self.turn) = (to, turn);
+        }
+    }
 }
 
 struct Spark {
@@ -136,6 +152,7 @@ pub(super) struct Sky {
     /// What it is or is becoming.
     mood: Mood,
     fronts: Vec<Front>,
+    turns: u32,
     lights: [Light; 4],
     rings: Vec<Instant>,
     sparks: Vec<Spark>,
@@ -163,8 +180,7 @@ pub(super) fn eased(t: f32) -> f32 {
 
 impl Sky {
     pub(super) fn new(mood: Mood, now: Instant) -> Sky {
-        let lights = mood.lights.map(|c| Light { off: 0.0, speed: 0.0, is: c, to: c });
-        Sky { base: mood, mood, fronts: Vec::new(), lights, rings: Vec::new(), sparks: Vec::new(), running: 0.0, busy: false, last: None, drifted: 0.0, ran: 0.0, touched: now, seed: 1 }
+        Sky { base: mood, mood, fronts: Vec::new(), turns: 0, lights: mood.lights.map(Light::at_home), rings: Vec::new(), sparks: Vec::new(), running: 0.0, busy: false, last: None, drifted: 0.0, ran: 0.0, touched: now, seed: 1 }
     }
 
     fn chance(&mut self) -> f32 {
@@ -190,12 +206,12 @@ impl Sky {
         if self.fronts.len() == FRONTS {
             self.base = self.fronts.remove(0).to;
         }
+        self.turns += 1;
+        let turn = self.turns;
         if way == 0.0 {
-            for (light, to) in self.lights.iter_mut().zip(to.lights) {
-                light.to = to;
-            }
+            self.lights.iter_mut().zip(to.lights).for_each(|(light, to)| light.becomes(to, turn));
         }
-        self.fronts.push(Front { to, way, began: now, reached: [false; 4] });
+        self.fronts.push(Front { to, turn, way, began: now, reached: [false; 4] });
     }
 
     fn settle(&mut self) {
@@ -203,7 +219,14 @@ impl Sky {
         self.fronts.clear();
         self.rings.clear();
         self.sparks.clear();
-        self.lights = self.mood.lights.map(|c| Light { off: 0.0, speed: 0.0, is: c, to: c });
+        self.turns = 0;
+        self.lights = self.mood.lights.map(Light::at_home);
+    }
+
+    /// Nothing moves, and nothing that would is left.
+    pub(super) fn rest(&mut self) {
+        self.settle();
+        self.running = 0.0;
     }
 
     /// A question went out.
@@ -255,8 +278,7 @@ impl Sky {
         let dt = self.last.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f32()).min(0.1);
         self.last = Some(now);
         if still {
-            self.settle();
-            self.running = 0.0;
+            self.rest();
         }
         let (wide, high) = (place.wide, place.high);
         let whole = |colour: Background| Shape::Fill { x: 0.0, y: 0.0, wide, high, colour };
@@ -285,7 +307,7 @@ impl Sky {
                     let home = if front.way > 0.0 { HOME[k].0 * wide } else { wide - HOME[k].0 * wide };
                     if !*reached && on - EDGE * 0.6 > home - 150.0 {
                         *reached = true;
-                        self.lights[k].to = front.to.lights[k];
+                        self.lights[k].becomes(front.to.lights[k], front.turn);
                         self.lights[k].speed += front.way * (900.0 + 260.0 * k as f32);
                     }
                 }
@@ -300,6 +322,10 @@ impl Sky {
         }
         if let Some(last) = self.fronts.drain(..done).next_back() {
             self.base = last.to;
+        }
+        if self.fronts.is_empty() {
+            // One that was passed over never got to them.
+            self.lights.iter_mut().zip(self.mood.lights).for_each(|(light, to)| light.to = to);
         }
         for (x, way) in flying {
             // As many whatever the pace is.
@@ -418,6 +444,11 @@ mod tests {
         Mood::of(&ChatColours { ground: c, lights: [c; 4], edge: [c; 4] })
     }
 
+    fn luminance(c: Rgb) -> f32 {
+        let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+    }
+
     fn after(from: Instant, ms: u64) -> Instant {
         from + Duration::from_millis(ms)
     }
@@ -430,7 +461,7 @@ mod tests {
     #[test]
     fn a_colour_too_dark_for_text_is_made_lighter() {
         let dark = Mood::of(&ChatColours { ground: [0, 0, 0], lights: [[0, 0, 160]; 4], edge: [[0, 0, 0]; 4] });
-        assert!(luminance(dark.ground) >= LEAST && dark.lights.iter().all(|c| luminance(*c) >= LEAST));
+        assert!(luminance(dark.ground) >= 0.42 && dark.lights.iter().all(|c| luminance(*c) >= 0.42));
         assert_eq!(dark.edge, [[0.0; 3]; 4], "no text lies on it");
         assert_eq!(mood([255; 3]).ground, [1.0; 3]);
     }
@@ -442,13 +473,15 @@ mod tests {
         use ft_prefs_core::prefs::{Accent, ThemeMode};
         let system = System { dark: true, high_contrast: None, transparency: true };
         let t = crate::theme::Theme::from(Palette::resolve(ThemeMode::Dark, Accent::Custom(ft_actions_core::tools::Rgb(90, 200, 90)), system)).talk();
-        let steps = [0u8, 120, 255];
-        let all: Vec<Rgb> = steps.into_iter().flat_map(|r| steps.into_iter().flat_map(move |g| steps.into_iter().map(move |b| mood([r, g, b]).ground))).collect();
+        let steps = [0u8, 70, 140, 203, 255];
+        let mut all: Vec<Rgb> = steps.into_iter().flat_map(|r| steps.into_iter().flat_map(move |g| steps.into_iter().map(move |b| mood([r, g, b]).ground))).collect();
+        // Each is light enough by itself, and half of both together was not.
+        all.extend([[0, 203, 0], [255, 122, 255]].map(|c| mood(c).ground));
         for text in [t.text, t.secondary, t.mark, t.warning, t.disabled] {
             let text = Rgba::from(Hsla::from(text));
             let dark = luminance([text.r, text.g, text.b]);
             for (a, b) in all.iter().flat_map(|a| all.iter().map(move |b| (*a, *b))) {
-                for ground in [mix(a, b, 0.5), mix(mix(a, b, 0.5), [1.0; 3], 0.42)] {
+                for ground in [mix(a, b, 0.25), mix(a, b, 0.5), mix(mix(a, b, 0.5), [1.0; 3], 0.42)] {
                     let c = (luminance(ground) + 0.05) / (dark + 0.05);
                     assert!(c >= 4.5, "{text:?} on {ground:?}: {c}");
                 }
@@ -487,6 +520,35 @@ mod tests {
         let near = |a: Rgb, b: Rgb| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01);
         assert!(sky.lights.iter().all(|l| near(l.is, sky.mood.lights[0]) && l.off.abs() < 1.0));
         assert!(!sky.lively() && sky.sparks.is_empty());
+    }
+
+    /// A sweep that is still on its way when the colours of another talk come up does not take the lights back.
+    #[test]
+    fn an_older_sweep_does_not_undo_a_newer_change() {
+        let t = Instant::now();
+        let mut sky = Sky::new(mood([250; 3]), t);
+        sky.turn(mood([255, 220, 200]), 1.0, t, false);
+        sky.picture(PLACE, None, after(t, 16), false);
+        sky.turn(mood([200, 255, 220]), 0.0, after(t, 20), false);
+        for ms in (32..6_000).step_by(16) {
+            sky.picture(PLACE, None, after(t, ms), false);
+            assert!(sky.lights.iter().all(|l| l.to == sky.mood.lights[0]), "{ms}");
+        }
+        assert_eq!(sky.base, sky.mood);
+    }
+
+    /// What was on its way is gone at once where nothing may move any more.
+    #[test]
+    fn at_rest_nothing_is_left_on_its_way() {
+        let t = Instant::now();
+        let mut sky = Sky::new(mood([250; 3]), t);
+        sky.set_busy(true, t);
+        sky.turn(mood([200, 255, 220]), 1.0, t, false);
+        sky.open(PLACE, t, false);
+        sky.picture(PLACE, None, after(t, 50), false);
+        sky.rest();
+        assert!(!sky.lively() && sky.around(PLACE).is_empty() && sky.base == mood([200, 255, 220]));
+        assert_eq!(sky.pace(after(t, 60), true), None);
     }
 
     #[test]

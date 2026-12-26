@@ -79,27 +79,38 @@ impl Cards {
     }
 }
 
-/// What was pasted into the box while it had one line, as it was pasted.
+/// The box while it had one line, and what was pasted there with more: where it is, and as it was.
 #[derive(Default)]
-pub(super) struct Pasted(pub Vec<(String, String)>);
+pub(super) struct Pasted {
+    pub text: String,
+    pub parts: Vec<crate::text_field::Broken>,
+}
 
 impl Pasted {
-    /// `text` with the line breaks back in what was pasted.
+    /// `text` with the line breaks back in what was pasted, where it is what the box has.
     pub(super) fn restore(&self, text: &str) -> String {
-        self.0.iter().fold(text.to_string(), |text, (is, was)| {
-            // A plug-in is given its text without the blanks at the ends.
-            let (is, was) = (is.trim(), was.trim_matches('\n').trim_end());
-            if is.is_empty() { text } else { text.replacen(is, was, 1) }
-        })
+        if text != self.text {
+            return text.to_string();
+        }
+        let mut parts: Vec<_> = self.parts.iter().collect();
+        parts.sort_by_key(|(at, _)| at.start);
+        let (mut out, mut done) = (String::new(), 0);
+        for (at, was) in parts {
+            out.push_str(&text[done..at.start]);
+            out.push_str(was);
+            done = at.end;
+        }
+        out + &text[done..]
     }
 
     /// The long ones of these that are in `text`, and what else is, unless that is long itself.
     pub(super) fn split(&self, text: &str) -> (Vec<String>, String) {
         let (mut long, mut rest) = (Vec::new(), text.to_string());
-        for (_, was) in &self.0 {
+        for (_, was) in &self.parts {
             let was = was.trim_matches('\n').trim_end();
-            if crate::text_field::is_long(was) && rest.contains(was) {
-                rest = rest.replacen(was, "", 1).trim().to_string();
+            // A plug-in is given its text without the blanks at the ends.
+            if crate::text_field::is_long(was) && rest.contains(was.trim_start()) {
+                rest = rest.replacen(was.trim_start(), "", 1).trim().to_string();
                 long.push(was.to_string());
             }
         }
@@ -120,7 +131,7 @@ impl InputWindow {
     pub(super) fn text_is(&mut self, text: String) {
         if *self.shared.text.borrow() != text {
             self.entered = false;
-            self.acted = false;
+            self.shared.acted.set(false);
             *self.shared.text.borrow_mut() = text.clone();
             self.host.event(InputEvent::TextChanged(text));
         }
@@ -151,7 +162,7 @@ impl InputWindow {
 
     /// The question went: the box is empty for the next, unless that is being typed already.
     pub(super) fn empty_box(&mut self, cx: &mut Context<Self>) {
-        if !self.entered && !self.acted || self.field.read(cx).composing() {
+        if !self.entered && !self.shared.acted.get() || self.field.read(cx).composing() {
             return;
         }
         self.cards.clear();
@@ -250,12 +261,17 @@ mod tests {
 
     #[test]
     fn what_was_pasted_in_one_line_gets_its_breaks_back() {
-        let pasted = Pasted(vec![("fn a() {     1 } ".into(), "fn a() {\n    1\n}\n".into())]);
-        assert_eq!(pasted.restore("解释 fn a() {     1 }"), "解释 fn a() {\n    1\n}");
+        let at = |text: &str, parts: &[(Range<usize>, &str)]| Pasted { text: text.into(), parts: parts.iter().map(|(at, was)| (at.clone(), was.to_string())).collect() };
+        // Where it was pasted, not where the same was typed; and the later one first in the box.
+        let pasted = at("ai a b c d a b", &[(11..14, "a\nb"), (5..8, "\tb\nc")]);
+        assert_eq!(pasted.restore("ai a b c d a b"), "ai a \tb\nc d a\nb");
         assert_eq!(pasted.restore("别的"), "别的");
-        let long: String = (0..12).map(|i| format!("{i}\n")).collect();
-        let pasted = Pasted(vec![(long.replace('\n', " "), long.clone())]);
-        assert_eq!(pasted.split(&pasted.restore(&format!("看看 {}", long.replace('\n', " ")))), (vec![long.trim_end().to_string()], "看看".into()));
+        let long: String = (0..12).map(|i| format!("    {i}\n")).collect();
+        let is = format!("看看 {}", long.replace('\n', " "));
+        let pasted = at(&is, &[("看看 ".len()..is.len(), &long)]);
+        assert_eq!(pasted.split(pasted.restore(&is).trim()), (vec![long.trim_end().to_string()], "看看".into()));
+        // Alone it lost the blanks before its first line, and has them again.
+        assert_eq!(pasted.split(long.trim()), (vec![long.trim_end().to_string()], String::new()));
         // It came from somewhere else, or was written before.
         assert_eq!(Pasted::default().split(&long), (vec![long.clone()], String::new()));
         assert_eq!(Pasted::default().split("短"), (Vec::new(), "短".into()));

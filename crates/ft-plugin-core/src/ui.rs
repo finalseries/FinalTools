@@ -795,11 +795,11 @@ impl Tree {
             if !turn.question.is_empty() && !matches!(kind(&turn.question), Some(Kind::Text { .. })) {
                 return false;
             }
-            parts.push(&turn.question);
+            parts.extend(Some(turn.question.as_str()).filter(|q| !q.is_empty()));
             parts.extend(turn.answer.iter().map(String::as_str));
         }
-        parts.extend([chat.who.as_str(), chat.model.as_str()]);
-        parts.retain(|p| !p.is_empty());
+        parts.push(&chat.who);
+        parts.extend(Some(chat.model.as_str()).filter(|m| !m.is_empty()));
         let many = parts.len();
         let there = many <= MAX_NODES && parts.iter().all(|p| kind(p).is_some_and(|k| !matches!(k, Kind::Chat(_) | Kind::Actions { .. })));
         parts.sort_unstable();
@@ -1081,7 +1081,7 @@ mod tests {
     fn a_talk_names_parts_that_are_there() {
         assert_eq!(talk().check(), Ok(()));
         assert_eq!(talk().chat().map(|c| c.who.as_str()), Some("who"));
-        let bad: [fn(&mut Chat); 12] = [
+        let bad: [fn(&mut Chat); 13] = [
             |c| c.who = "q".into(),
             |c| c.model = "who".into(),
             |c| c.model = "gone".into(),
@@ -1093,6 +1093,7 @@ mod tests {
             |c| c.waiting = vec!["3".into()],
             |c| c.turns[0].question = "d".into(),
             |c| c.turns[0].answer = vec!["gone".into()],
+            |c| c.turns[0].answer.push(String::new()),
             |c| c.turns[0].answer = vec!["d".into(), "d".into()],
         ];
         for (i, change) in bad.iter().enumerate() {

@@ -36,6 +36,8 @@ const SIGN: f32 = 76.0;
 const OTHER_SIGN: f32 = 34.0;
 const OTHER_FROM: f32 = 132.0;
 const OTHER_STEP: f32 = 92.0;
+/// The first of the others is never so near that it is on the chosen one.
+const NEAREST: f32 = (SIGN + OTHER_SIGN) / 2.0 + 5.0;
 const SIGN_AT: f32 = 168.0;
 const NAME_AT: f32 = 236.0;
 /// How wide what is under the name may be.
@@ -109,6 +111,8 @@ struct ToTop {
 #[derive(Default)]
 pub(super) struct Talk {
     sky: Option<Sky>,
+    /// Nothing of the sky moves.
+    calm: bool,
     who: String,
     /// The last thing pressed was a talk at the side: its colours come up and do not go over the window.
     by_row: bool,
@@ -175,13 +179,12 @@ fn text_of<'a>(tree: &'a Tree, id: &str) -> &'a str {
 
 /// The first of a long question, or none for one that is not.
 fn cut_short(question: &str) -> Option<String> {
+    let question = question.trim_end();
     let mut end = question.char_indices().nth(SHORT_CHARS).map(|(i, _)| i);
     if let Some((i, _)) = question.match_indices('\n').nth(SHORT_LINES - 1) {
         end = Some(end.map_or(i, |e| e.min(i)));
     }
-    let end = end?;
-    // Not for a few more characters.
-    (question[end..].chars().nth(20).is_some() || question[end..].trim().contains('\n')).then(|| format!("{}…", question[..end].trim_end()))
+    end.map(|end| format!("{}…", question[..end].trim_end()))
 }
 
 /// The text of a block of an answer in which words come one after the other.
@@ -242,7 +245,13 @@ impl Talk {
             return (x, HEAD / 2.0, HEAD_SIGN, if i == at { 1.0 } else { 0.42 });
         }
         let off = i as f32 - at as f32;
-        let x = if off == 0.0 { 0.0 } else { off.signum() * (OTHER_FROM + (off.abs() - 1.0) * OTHER_STEP) };
+        // Closer together where the farthest of them would be out of the window.
+        let after = at.max(n - 1 - at).saturating_sub(1) as f32;
+        let room = (wide / 2.0 - OTHER_SIGN).max(0.0);
+        let near = (room / (OTHER_FROM + after * OTHER_STEP)).min(1.0);
+        let from = (OTHER_FROM * near).max(NEAREST);
+        let step = if after > 0.0 { ((room - from) / after).clamp(0.0, OTHER_STEP) } else { 0.0 };
+        let x = if off == 0.0 { 0.0 } else { off.signum() * (from + (off.abs() - 1.0) * step) };
         let (size, seen) = if off == 0.0 { (SIGN, 1.0) } else { (OTHER_SIGN, if off.abs() < 1.5 { 0.62 } else { 0.4 }) };
         (wide / 2.0 + x, SIGN_AT, size, seen)
     }
@@ -255,7 +264,7 @@ impl Panel {
         if self.talk.moving && !still {
             return Some(Duration::ZERO);
         }
-        sky.pace(Instant::now(), still)
+        sky.pace(Instant::now(), still || self.talk.calm)
     }
 
     /// The person is there.
@@ -266,7 +275,7 @@ impl Panel {
     }
 
     /// Brings the state in line with a tree that is a talk. Whether the question in the input box was taken.
-    pub(crate) fn sync_talk(&mut self, scene: &PanelScene, around: Around, still: bool, window: &mut Window) -> bool {
+    pub(crate) fn sync_talk(&mut self, scene: &PanelScene, around: Around, still: bool, t: &Theme, window: &mut Window) -> bool {
         let Some(chat) = talk_of(scene) else {
             if self.talk.sky.is_some() {
                 self.talk.clear(window);
@@ -284,6 +293,9 @@ impl Panel {
         let (left, wide) = around.beside(aside.is_some());
         let talk = &mut self.talk;
         let first = talk.sky.is_none();
+        // With the system's few colours there is no sky to see, and nothing of it moves.
+        talk.calm = still || t.high_contrast;
+        let calm = talk.calm;
         let sky = talk.sky.get_or_insert_with(|| Sky::new(mood, now));
         let way = match index(&talk.who) {
             Some(was) if was < at => 1.0,
@@ -291,7 +303,7 @@ impl Panel {
             _ => 0.0,
         };
         if all[at].id != talk.who {
-            sky.turn(mood, if talk.by_row { 0.0 } else { way }, now, still);
+            sky.turn(mood, if talk.by_row { 0.0 } else { way }, now, calm);
             if !first && !still {
                 talk.named = Some((now, way));
                 if let Some(sign) = talk.signs.get_mut(&all[at].id) {
@@ -300,12 +312,12 @@ impl Panel {
             }
             talk.who = all[at].id.clone();
         } else {
-            sky.turn(mood, 0.0, now, still);
+            sky.turn(mood, 0.0, now, calm);
         }
         sky.set_busy(chat.busy, now);
         let taken = chat.taken > talk.taken;
         if taken {
-            sky.open(Place { wide: around.wide, high: around.high, middle: (left + wide / 2.0, around.top + SIGN_AT) }, now, still);
+            sky.open(Place { wide: around.wide, high: around.high, middle: (left + wide / 2.0, around.top + SIGN_AT) }, now, calm);
             talk.by_row = false;
         }
         talk.taken = chat.taken;
@@ -344,7 +356,7 @@ impl Panel {
     }
 
     /// What is under everything in the window of a talk.
-    pub(crate) fn sky(&mut self, scene: &PanelScene, still: bool, t: &Theme) -> Option<AnyElement> {
+    pub(crate) fn sky(&mut self, scene: &PanelScene, t: &Theme) -> Option<AnyElement> {
         let chat = talk_of(scene)?;
         let around = self.around;
         let aside = side(scene).is_some();
@@ -352,11 +364,13 @@ impl Panel {
         let place = Place { wide: around.wide, high: around.high, middle: (left + wide / 2.0, around.top + SIGN_AT) };
         let now = Instant::now();
         let glow = self.talk.signs.get(&self.talk.who).filter(|_| chat.begins).map(|s| (left + s.x.is, around.top + s.y.is));
+        let calm = self.talk.calm;
         let sky = self.talk.sky.as_mut()?;
         if t.high_contrast {
+            sky.rest();
             return None;
         }
-        let ground = sky.picture(place, glow, now, still);
+        let ground = sky.picture(place, glow, now, calm);
         let edge = sky.around(place);
         let (line, veil) = (t.line, gpui::white().opacity(0.42));
         Some(
@@ -669,8 +683,8 @@ impl Panel {
                     .rounded_full()
                     .border_2()
                     .border_color(if ring { look.accent } else { gpui::transparent_black() })
-                    // The signs are for a light ground.
-                    .when(t.high_contrast, |d| d.bg(gpui::white()))
+                    // The signs are for a light ground; a letter is in the window's own colours.
+                    .when(t.high_contrast && picture.is_some(), |d| d.bg(gpui::white()))
                     .child(recorder(self.drawn.clone(), format!("{}/{}/sign", chat.who, option.id)))
                     .when(enabled && !marked, |d| {
                         d.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
@@ -825,12 +839,14 @@ mod tests {
     #[test]
     fn a_long_question_is_cut_at_a_line_or_after_some_characters() {
         assert_eq!(cut_short("短"), None);
-        assert_eq!(cut_short(&"字".repeat(SHORT_CHARS + 10)), None, "not for a few more");
-        let long = cut_short(&"字".repeat(1_000)).unwrap();
-        assert_eq!(long.chars().count(), SHORT_CHARS + 1);
+        assert_eq!(cut_short(&"字".repeat(SHORT_CHARS)), None);
+        for more in [1, 1_000] {
+            assert_eq!(cut_short(&"字".repeat(SHORT_CHARS + more)).unwrap().chars().count(), SHORT_CHARS + 1);
+        }
         let lines: Vec<String> = (0..20).map(|i| format!("第 {i} 行")).collect();
         assert_eq!(cut_short(&lines.join("\n")).unwrap(), format!("{}…", lines[..SHORT_LINES].join("\n")));
-        assert_eq!(cut_short(&lines[..SHORT_LINES].join("\n")), None);
+        assert_eq!(cut_short(&lines[..=SHORT_LINES].join("\n")).unwrap(), format!("{}…", lines[..SHORT_LINES].join("\n")));
+        assert_eq!(cut_short(&(lines[..SHORT_LINES].join("\n") + "\n")), None);
     }
 
     /// The one chosen is in the middle and the largest; in a talk each has its own place whoever is chosen.
@@ -840,6 +856,12 @@ mod tests {
             let all: Vec<_> = (0..4).map(|i| Talk::place(i, at, 4, true, 744.0)).collect();
             assert_eq!((all[at].0, all[at].2, all[at].3), (372.0, SIGN, 1.0));
             assert!(all.windows(2).all(|w| w[1].0 - w[0].0 >= OTHER_STEP), "{all:?}");
+            // The window is as narrow as the screen: all of them are in it, and none on another.
+            for wide in [564.0, 480.0] {
+                let all: Vec<_> = (0..4).map(|i| Talk::place(i, at, 4, true, wide)).collect();
+                assert!(all.iter().all(|s| s.0 - 17.0 >= 0.0 && s.0 + 17.0 <= wide), "{all:?}");
+                assert!(all.windows(2).all(|w| w[1].0 - w[0].0 >= (w[0].2 + w[1].2) / 2.0), "{all:?}");
+            }
             let small: Vec<_> = (0..4).map(|i| Talk::place(i, at, 4, false, 744.0).0).collect();
             assert_eq!(small[3], 744.0 - BESIDE - HEAD_SIGN / 2.0);
             assert_eq!(small[0], small[3] - 3.0 * HEAD_STEP);

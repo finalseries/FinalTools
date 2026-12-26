@@ -125,6 +125,7 @@ impl TextField {
         self.undo.clear();
         self.redo.clear();
         self.last_step = None;
+        self.broken.clear();
         cx.notify();
     }
 
