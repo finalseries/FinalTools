@@ -84,7 +84,10 @@ input row and the bar at the bottom (`LARGE_PANEL_SURFACE`), from the moment it 
 the panel, and is lower or narrower only where the work area has no room for it. The window grows to both sides of the
 launcher's place and down, within the work area, so the input row stays at its height on the screen (`placement::enlarged`); the place that is
 remembered is always the launcher's, for a dragged one the place it comes to where it was let go from (`placement::launcher_left`). When the tree has one list, the list shows as many rows as everything else leaves room
-for where the window is, at least six.
+for where the window is, at least six. When the tree is a `row` of just a `list` and a `column`, the list stands at the side, 248
+units wide and as high as the panel, and stays there while the column beside it scrolls: for one thing out of many, as the
+talks of a chat. A column with another id is another of them and is shown from its top. A click on a row
+gives the focus to the input box, since what is typed next is for what the row brought. In a panel that is not large, and in a program before this one, the two are drawn as in any other row.
 
 ## 3. Keyboard and focus
 

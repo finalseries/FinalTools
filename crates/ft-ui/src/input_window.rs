@@ -2339,12 +2339,14 @@ mod tests {
         travel: Cell<Option<Travel>>,
         /// How high the tree before it stood.
         least: Cell<f32>,
+        /// The room of a large panel.
+        room: Cell<Option<f32>>,
         events: RefCell<Vec<InputEvent>>,
     }
 
     impl PanelHost {
         fn open(tree: Tree) -> Rc<PanelHost> {
-            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), pictures: RefCell::default(), gauges: RefCell::default(), covered: Cell::new(false), no_room: Cell::new(false), travel: Cell::new(None), least: Cell::new(0.0), events: RefCell::new(Vec::new()) })
+            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), pictures: RefCell::default(), gauges: RefCell::default(), covered: Cell::new(false), no_room: Cell::new(false), travel: Cell::new(None), least: Cell::new(0.0), room: Cell::new(None), events: RefCell::new(Vec::new()) })
         }
 
         /// The panel's events told since the last call.
@@ -2372,7 +2374,7 @@ mod tests {
                 still: false,
                 shown: Shown::default(),
                 covered,
-                panel: tree.map(|tree| PanelScene { tree, pictures: self.pictures.borrow().clone(), notice: None, room: None, least: self.least.get() }),
+                panel: tree.map(|tree| PanelScene { tree, pictures: self.pictures.borrow().clone(), notice: None, room: self.room.get(), least: self.least.get() }),
                 pin_look: PinLook::default(),
                 footer: Footer { plugin: Some(("插件".into(), None)), back: true, ..Footer::default() },
                 travel: self.travel.get(),
@@ -3733,6 +3735,72 @@ mod tests {
         }
         key(cx, "enter");
         assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowClicked { list: "list".into(), row: "r8".into() })]);
+    }
+
+    /// A large panel that is a row of a list and a column: the list stands at the side as high as the panel, and only the column
+    /// scrolls. The keys work both.
+    #[gpui::test]
+    fn a_list_stands_at_the_side_of_a_large_panel(cx: &mut TestAppContext) {
+        let rows: Vec<ListRow> = (0..30).map(|i| row(&format!("r{i}"), &format!("第 {i} 行"), &[])).collect();
+        let button = |id: &str| node(id, Kind::Button { label: id.into(), enabled: true, strong: false });
+        let long = node("long", Kind::Text { text: vec!["一行"; 60].join("\n"), style: TextStyle::Body });
+        let main = node("main", Kind::Column { children: vec![button("top"), long, button("end")] });
+        let host = PanelHost::open(Tree { root: node("root", Kind::Row { children: vec![node("list", Kind::List { rows }), main] }) });
+        host.room.set(Some(500.0));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(gpui::size(px(980.0), px(640.0)));
+        redraw(cx, &view, window);
+        let drawn = |cx: &mut TestAppContext, id: &str| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap_or_else(|| panic!("{id} was drawn"));
+        let (list, main, panel) = (drawn(cx, "list"), drawn(cx, "main"), view.read_with(cx, |v, _| v.panel.view_bounds()));
+        assert_eq!((list.size.width, list.size.height), (px(crate::plugin_panel::SIDE_WIDTH), panel.size.height - px(2.0 * crate::plugin_panel::PAD)));
+        assert!(list.right() < main.left() && main.right() <= panel.right() && main.size.width > px(600.0), "{list:?} {main:?} {panel:?}");
+        assert!(main.size.height > panel.size.height, "there is something to scroll");
+
+        let key = |cx: &mut TestAppContext, k: &str| {
+            cx.simulate_keystrokes(window, k);
+            redraw(cx, &view, window);
+        };
+        key(cx, "shift-tab");
+        assert_eq!(focused_control(cx, &view, window), Some("end".into()));
+        let (end, moved) = (drawn(cx, "end"), drawn(cx, "main"));
+        assert!(end.bottom() <= panel.bottom() && moved.top() < main.top(), "the column scrolled to it");
+        assert_eq!(drawn(cx, "list"), list, "the list stays");
+        let offset = view.read_with(cx, |v, _| v.panel.scroll_offset());
+
+        for k in ["tab", "tab"] {
+            key(cx, k);
+        }
+        assert_eq!(focused_control(cx, &view, window), Some("list".into()));
+        for _ in 0..20 {
+            key(cx, "down");
+        }
+        assert!(view.read_with(cx, |v, _| v.panel.row_seen("list", 20)));
+        assert_eq!(view.read_with(cx, |v, _| v.panel.scroll_offset()), offset, "the list scrolls alone");
+        host.events.borrow_mut().clear();
+        key(cx, "enter");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowClicked { list: "list".into(), row: "r20".into() })]);
+
+        // What is typed after a press on a row is the box's.
+        let at = centre_of(cx, &view, "list/r20");
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(at, gpui::Modifiers::none());
+        redraw(cx, &view, window);
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowClicked { list: "list".into(), row: "r20".into() })]);
+        assert!(box_focused(cx, &view, window));
+        assert_eq!(view.read_with(cx, |v, _| v.panel.selected_row("list")), Some("r20".into()));
+
+        // Another column is seen from its top.
+        let tree = host.tree.borrow().clone().expect("the tree");
+        let mut other = (*tree).clone();
+        let Kind::Row { children } = &mut other.root.kind else { unreachable!("a row") };
+        children[1].id = "other".into();
+        host.tree.replace(Some(Rc::new(other)));
+        redraw(cx, &view, window);
+        assert_eq!(view.read_with(cx, |v, _| v.panel.scroll_offset()), gpui::Point::default());
+
+        // Any other panel has them as a row does.
+        host.room.set(None);
+        redraw(cx, &view, window);
+        assert_eq!(drawn(cx, "list").size.height, px(6.0 * 44.0 + 2.0));
     }
 
     /// Fix round 1, item 6: a long panel scrolls to the control Tab moves to, so the button below the fold is in
