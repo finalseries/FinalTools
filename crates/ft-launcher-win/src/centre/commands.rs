@@ -7,6 +7,7 @@
 //! (SAFE-404); no nested message loop is entered for it.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::sync::mpsc;
 
 use ft_common::matcher::Matcher;
@@ -684,6 +685,23 @@ pub fn rechecked() {
     flow_step(|f, w| f.refresh(w));
 }
 
+/// Index only the confirmed keys. The worker still checks every matching path in live order, including repeats.
+fn paths_to_check(
+    items: Vec<(EntryKey, String, bool)>,
+    keys: &[EntryKey],
+) -> Vec<(EntryKey, String)> {
+    // A short scan avoids allocating and hashing for a handful of confirmed items.
+    let index = (keys.len() > 16).then(|| keys.iter().collect::<HashSet<_>>());
+    items
+        .into_iter()
+        .filter(|(key, _, _)| match &index {
+            Some(set) => set.contains(key),
+            None => keys.contains(key),
+        })
+        .map(|(key, path, _)| (key, path))
+        .collect()
+}
+
 /// The page as the flow sees it: the user items read live from the app, its edits through the hub, the check's thread
 /// and channel, its lines and its question.
 struct PageWorld;
@@ -740,7 +758,7 @@ impl World for PageWorld {
             return false;
         }
         let Some((_, items)) = hooks().and_then(|h| (h.live)()) else { return false };
-        let items: Vec<(EntryKey, String)> = items.into_iter().filter(|(k, _, _)| keys.contains(k)).map(|(k, path, _)| (k, path)).collect();
+        let items = paths_to_check(items, keys);
         let (tx, rx) = mpsc::channel::<Answer>();
         CHECKED.with(|c| *c.borrow_mut() = Some(rx));
         let wake = super::waker();
@@ -980,9 +998,29 @@ mod tests {
     use ft_launcher_core::search::SearchSet;
     use ft_launcher_core::user::UserData;
     use ft_prefs_core::commands::{alias_rows, rows, Inputs};
-    use std::collections::HashSet;
 
     const GONE: [&str; 2] = [r"C:\gone1.txt", r"C:\gone2.txt"];
+
+    #[test]
+    fn confirmed_paths_match_a_scan_in_live_order_with_repeated_keys() {
+        let key = |i| EntryKey::new(format!("item|{i}"));
+        let items: Vec<_> = (0..600)
+            .map(|i| (key(i % 300), format!("path-{i}"), i < 300))
+            .collect();
+        for count in [0, 1, 5, 15, 16, 17, 256] {
+            let keys: Vec<_> = (0..count).rev().map(|i| key(i / 2)).collect();
+            let expected: Vec<_> = items
+                .iter()
+                .filter(|(k, _, _)| keys.contains(k))
+                .map(|(k, path, _)| (k.clone(), path.clone()))
+                .collect();
+            assert_eq!(
+                paths_to_check(items.clone(), &keys),
+                expected,
+                "{count} confirmed keys"
+            );
+        }
+    }
 
     thread_local! {
         static USER: RefCell<UserData> = RefCell::new(UserData::default());
