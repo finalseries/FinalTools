@@ -3,6 +3,7 @@
 use super::{
     confirm::{self, Confirm},
     enumerate_displays,
+    glow::Glow,
     manager::{self, Manager},
     monitor_work_at_cursor, pin_from_shot, Hud, Notice, PinWindow,
 };
@@ -54,6 +55,15 @@ struct PinEntry {
     save_as_recovery: bool,
     copy: Option<Pending<DibV5>>,
     copy_retry_at: Option<u64>,
+    glow: Light,
+}
+
+/// The light that shows where a pin is.
+enum Light {
+    /// To come on at the next turn of the loop.
+    Due,
+    On(Glow),
+    Off,
 }
 
 impl PinEntry {
@@ -268,6 +278,7 @@ impl PinBoard {
                 save_as_recovery: false,
                 copy: None,
                 copy_retry_at: None,
+                glow: Light::Due,
             },
         );
         self.refresh_menu(id);
@@ -324,6 +335,35 @@ impl PinBoard {
             .into_iter()
             .map(|(id, r)| (self.entries[&id].window.hwnd(), r))
             .collect()
+    }
+
+    /// Draws the lights around new pins. True while one of them changes, which
+    /// it does more often than the regular tick.
+    pub fn glow(&mut self, time: u64) -> bool {
+        let mut moves = false;
+        for (id, pin) in &mut self.entries {
+            if matches!(pin.glow, Light::Due) {
+                let view = self.pins.get(*id).filter(|v| v.visible());
+                let glow = view
+                    .zip(self.layout.as_ref())
+                    .and_then(|(view, layout)| Glow::new(view, layout, time));
+                pin.glow = glow.map_or(Light::Off, Light::On);
+            }
+            if let Light::On(glow) = &mut pin.glow {
+                match glow.step(time) {
+                    Some(changes) => moves |= changes,
+                    None => pin.glow = Light::Off,
+                }
+            }
+        }
+        moves
+    }
+
+    /// Before a capture, to stay out of the picture.
+    pub fn put_out_glows(&mut self) {
+        for pin in self.entries.values_mut() {
+            pin.glow = Light::Off;
+        }
     }
 
     pub fn hide_visible_for_capture(&mut self) -> Vec<PinId> {
@@ -391,12 +431,15 @@ impl PinBoard {
                 if let Some(manager) = &self.manager {
                     manager.yield_top();
                 }
-                return self.entries[&id].window.activate();
+                let pin = self.entries.get_mut(&id).unwrap();
+                pin.glow = Light::Due;
+                return pin.window.activate();
             }
             Event::Command(id, command) => {
-                let (Some(layout), Some(pin)) = (&self.layout, self.entries.get(&id)) else {
+                let (Some(layout), Some(pin)) = (&self.layout, self.entries.get_mut(&id)) else {
                     return;
                 };
+                pin.glow = Light::Off;
                 let options = pin.window.menu_options();
                 self.pins.manage(id, command, options, layout)
             }
@@ -424,7 +467,9 @@ impl PinBoard {
             hud.hide_if_expired(u64::MAX);
         }
         for id in ids {
-            self.entries[id].window.hide();
+            let pin = self.entries.get_mut(id).unwrap();
+            pin.glow = Light::Off;
+            pin.window.hide();
         }
     }
 
@@ -484,6 +529,10 @@ impl PinBoard {
         loop {
             let next = self.inputs.borrow_mut().pop_front();
             let Some((id, input)) = next else { break };
+            // The person found it.
+            if let Some(pin) = self.entries.get_mut(&id) {
+                pin.glow = Light::Off;
+            }
             let Some(layout) = &self.layout else { continue };
             match self.pins.interact(id, input, layout) {
                 PinEffect::Update(id) => {
@@ -599,6 +648,7 @@ impl PinBoard {
         if self.layout.as_ref() == Some(&layout) {
             return;
         }
+        self.put_out_glows();
         self.pins.apply_display_layout(&layout);
         self.layout = Some(layout);
         // A new desktop can also reveal a previously clipped portion of a

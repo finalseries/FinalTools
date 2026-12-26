@@ -267,6 +267,14 @@ impl Monitor {
         self.crashes
     }
 
+    /// All pins and the hidden ones among them, as the helper last told.
+    pub fn pins(&self) -> (u32, u32) {
+        match &self.process {
+            Process::Live(live) => (live.state.pins, live.state.hidden_pins),
+            _ => (0, 0),
+        }
+    }
+
     fn hung(&self, now: u64) -> bool {
         matches!(&self.process, Process::Live(live) if live.hung || live.heartbeat_expired(now))
     }

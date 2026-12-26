@@ -1,5 +1,6 @@
 //! Physical pin geometry and state. The helper owns images, windows and output jobs.
 mod geometry;
+pub mod glow;
 mod menu;
 pub use geometry::{Borders, DisplayLayout, DisplayMonitor, PinPlacement, Viewport};
 pub use menu::{menu_items, Command, MenuExtension, MenuItem, MenuOptions};

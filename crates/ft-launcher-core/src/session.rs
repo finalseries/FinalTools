@@ -815,6 +815,8 @@ pub enum Event {
     FrontShown { front: u64, rows: u8, at: u32 },
     /// A click on pick `n`.
     RowClicked(usize),
+    /// A click on the host's own button for this extension: it runs as from its row, and is no recent one for it.
+    ExtensionAsked(EntryKey),
     /// The item menu of pick `n`; an action has none.
     RowMenu(usize),
     /// The item menu of a plug-in's row, which the host shows ([`Session::replace_plugins`]).
@@ -1568,6 +1570,12 @@ impl Session {
                     self.open(now_ms, n, &mut out);
                 }
             }
+            Event::ExtensionAsked(key) => {
+                if self.visible && !self.is_plugin(&key) && self.extension(&key).is_some() {
+                    // Its outcome is not waited for: there is nothing to learn from it.
+                    self.run_extension(now_ms, key, &mut out);
+                }
+            }
             Event::Scrolled(lines) => {
                 if self.visible && self.asking.is_none() {
                     let was = (self.view.top, self.view.selected);
@@ -2042,6 +2050,16 @@ impl Session {
         }
     }
 
+    /// Hides and runs this extension; the ticket its outcome comes back with.
+    fn run_extension(&mut self, now: u64, key: EntryKey, out: &mut Vec<Effect>) -> u64 {
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.finish_hide(now);
+        out.push(Effect::HideForExtension);
+        out.push(Effect::RunExtension { ticket, key });
+        ticket
+    }
+
     /// Opens pick `n`: an entry launches, an action runs.
     fn open(&mut self, now: u64, n: usize, out: &mut Vec<Effect>) {
         match self.view.pick(n) {
@@ -2052,12 +2070,8 @@ impl Session {
             Some(Pick::Extension(row)) => {
                 let key = row.extension.key.clone();
                 let query = self.row_query(row.section);
-                let ticket = self.next_ticket;
-                self.next_ticket += 1;
-                self.running.insert(ticket, Running { ran: Ran::Extension(key.clone()), query });
-                self.finish_hide(now);
-                out.push(Effect::HideForExtension);
-                out.push(Effect::RunExtension { ticket, key });
+                let ticket = self.run_extension(now, key.clone(), out);
+                self.running.insert(ticket, Running { ran: Ran::Extension(key), query });
             }
             Some(Pick::Entry(row)) => {
                 if self.disabled.contains(&row.entry.key) {
@@ -2891,6 +2905,7 @@ fn to_confirm(e: &Event) -> ToConfirm {
         }
         Event::PinToggled | Event::PluginPinToggled(_) | Event::PinShifted { .. } | Event::PinDragged { .. } => ToConfirm::Acts,
         Event::RowClicked(_)
+        | Event::ExtensionAsked(_)
         | Event::RowMenu(_)
         | Event::PluginMenu(_)
         | Event::MenuChosen { .. }

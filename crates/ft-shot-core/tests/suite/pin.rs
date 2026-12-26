@@ -796,3 +796,72 @@ fn the_list_of_pins_reaches_hidden_and_lost_ones() {
     let r = p.get(b).unwrap().content_rect();
     assert_eq!(layout.primary_work().intersection(r), Some(r));
 }
+
+#[test]
+fn the_light_of_a_new_pin_breathes_then_stands_and_goes() {
+    use glow::{light, Light, LASTS_MS};
+    let full = |moves| {
+        Some(Light {
+            strength: 255,
+            moves,
+        })
+    };
+    // At its strongest at once, and three times weaker on the way.
+    assert_eq!(light(0, false), full(true));
+    let weak = (0..2700).filter(|&t| light(t, false).unwrap().strength < 70);
+    assert!(weak.count() > 300);
+    assert_eq!(light(2700, false), full(false));
+    assert_eq!(light(LASTS_MS - 700, false), full(false));
+    let last = light(LASTS_MS - 60, false).unwrap();
+    assert!(last.moves && last.strength < 30);
+    assert_eq!(light(LASTS_MS, false), None);
+    // Where Windows does not animate, it only comes and goes.
+    assert!((0..LASTS_MS).all(|t| light(t, true) == full(false)));
+    assert_eq!(light(LASTS_MS + 5, true), None);
+}
+
+#[test]
+fn the_light_lies_around_a_pin_and_over_it_only_at_the_edge_of_a_screen() {
+    let layout = displays();
+    let light = |width, height, place| {
+        let view = PinView::new(PinId(1), width, height, place, true).unwrap();
+        let glow = glow::Glow::around(&view, 2, &layout)?;
+        let strips = glow.strips();
+        for (i, a) in strips.iter().enumerate() {
+            assert!(strips[..i].iter().all(|b| b.intersection(*a).is_none()));
+        }
+        Some((glow, strips, view.outer_rect(2)))
+    };
+    // 200%, so it reaches 32 pixels.
+    let (glow, strips, outer) = light(400, 300, at(500, 400)).unwrap();
+    assert_eq!(
+        strips,
+        [
+            rect(466, 366, 934, 398),
+            rect(466, 702, 934, 734),
+            rect(466, 398, 498, 702),
+            rect(902, 398, 934, 702),
+        ]
+    );
+    assert!(strips.iter().all(|s| s.intersection(outer).is_none()));
+    assert_eq!((glow.alpha(497, 500), glow.alpha(498, 500)), (255, 0));
+    assert!(glow.alpha(485, 500) > glow.alpha(475, 500));
+    assert!(glow.alpha(466, 500) < 5 && glow.alpha(466, 366) == 0);
+
+    // A picture of the whole screen has no room around it.
+    let (glow, strips, _) = light(1920, 1080, at(0, 0)).unwrap();
+    let screen = rect(0, 0, 1920, 1080);
+    assert_eq!(strips.len(), 4);
+    assert!(strips.iter().all(|s| s.intersection(screen) == Some(*s)));
+    assert_eq!(glow.alpha(0, 500), 255);
+    assert_eq!(glow.alpha(1919, 1079), 255);
+    assert_eq!(glow.alpha(900, 500), 0);
+
+    // At one edge only that side goes inwards. A tiny pin has it all over.
+    let (glow, strips, _) = light(400, 300, at(500, 0)).unwrap();
+    assert_eq!(strips[0], rect(466, 0, 934, 32));
+    assert_eq!((glow.alpha(700, 0), glow.alpha(700, 200)), (255, 0));
+    let (_, strips, _) = light(1, 1, at(0, 0)).unwrap();
+    assert!(!strips.is_empty());
+    assert!(light(10, 10, at(5000, 5000)).is_none());
+}

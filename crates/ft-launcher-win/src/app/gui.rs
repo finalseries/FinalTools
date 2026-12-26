@@ -946,6 +946,8 @@ fn on_event(event: InputEvent, at: u32) {
                 open_plugin(&id);
             }
         }
+        // As 贴图管理 from its row.
+        InputEvent::StickersClicked => dispatch(Event::ExtensionAsked(EntryKey::new(shot::launcher::MANAGE))),
         // 08-plugins: the × beside the plug-in's name. A click told after the panel went closes nothing else.
         InputEvent::ChipClosed => {
             if panel_open {
