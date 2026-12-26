@@ -36,3 +36,5 @@
 {"event":{"kind":"acted","id":"a","action":"b"}}
 {"event":{"kind":"link_clicked","id":"a","link":"https://a.b"}}
 {"event":{"kind":"entered","text":"x"}}
+{"id":"a","kind":"window","window":7,"height":240,"back":true,"keys":true}
+{"event":{"kind":"key","key":"l","ctrl":true,"alt":true,"shift":true,"win":true,"held":true}}

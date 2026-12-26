@@ -105,6 +105,10 @@ impl InputHost for Host {
         }
     }
 
+    fn window_stands(&self) -> bool {
+        hosted::stands()
+    }
+
     fn clipboard_offers_files(&self) -> bool {
         tap::offers_files()
     }
@@ -250,6 +254,7 @@ pub(super) fn refresh() {
         i.refresh();
     }
     strip::settle();
+    hosted::settle();
 }
 
 pub(super) fn set_palette(palette: ft_prefs_core::palette::Palette) {
@@ -328,6 +333,7 @@ pub(super) fn show() {
     // After the first frame: what the plug-ins show there comes a moment later if it was old.
     with(|a| a.plugins.shown());
     strip::settle();
+    hosted::settle();
 }
 
 /// Whether a GPUI window has the keyboard focus on this thread: then GPUI's loop must take the messages.
@@ -590,7 +596,25 @@ fn plugin_outcome(out: plugins::Outcome) {
     if out.connect {
         connect_app();
     }
+    if let Some(window) = out.front {
+        come_forward(window);
+    }
     write_test_state();
+}
+
+/// The plug-in's window in the panel was pressed while another program was in front, and the keyboard with it.
+fn come_forward(window: hosted::Window) {
+    if !hosted::is_seen(window) {
+        return;
+    }
+    let input = handles().input;
+    // SAFETY: activating our own window, unless it was hidden meanwhile; no borrow is held. The plug-in let it; refused, it
+    // stays where it is.
+    unsafe {
+        if IsWindowVisible(input).as_bool() {
+            let _ = SetForegroundWindow(input);
+        }
+    }
 }
 
 /// The open plug-in asked for the person to be shown where its service is connected: 应用 opens on it, in the panel's place.
@@ -686,6 +710,9 @@ fn plugin_step(step: impl FnOnce(&mut App) -> plugins::Outcome) {
     if out.connect {
         connect_app();
     }
+    if let Some(window) = out.front {
+        come_forward(window);
+    }
     write_test_state();
 }
 
@@ -771,6 +798,7 @@ pub(super) fn drain() {
     let _ = guarded("strip events", strip::drain);
     let _ = guarded("plug-in results", plugin_results);
     let _ = guarded("strip", strip::settle);
+    let _ = guarded("a plug-in's window", hosted::settle);
 }
 
 fn on_event(event: InputEvent, at: u32) {
@@ -1033,10 +1061,21 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(r)
         }
-        // The strip over the window goes where this one does.
+        WM_WINDOWPOSCHANGING => {
+            // SAFETY: what the message carries, ours to change until it is done.
+            hosted::under(unsafe { &mut *(lp.0 as *mut WINDOWPOS) });
+            None
+        }
+        // The strip over the window and a plug-in's window in it go where this one does.
         WM_WINDOWPOSCHANGED => {
+            // SAFETY: what the message carries.
+            let raised = !unsafe { &*(lp.0 as *const WINDOWPOS) }.flags.contains(SWP_NOZORDER);
             let r = gpui_proc(hwnd, msg, wp, lp);
             strip::follow();
+            hosted::follow();
+            if raised {
+                hosted::raise();
+            }
             Some(r)
         }
         // Placed by the app onto a monitor with another scale: GPUI learns the scale and keeps the rectangle the app

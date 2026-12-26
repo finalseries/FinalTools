@@ -21,7 +21,7 @@ use ft_launcher_win::windows::Win32::Graphics::Gdi::{
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
 };
 use ft_launcher_core::{catalog::EntryKey, persist, placement, session::PIN_PLACE, user::{QueryUse, UserData}};
-use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_P, VK_RETURN, VK_RIGHT};
+use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_LEFT, VK_P, VK_RETURN, VK_RIGHT};
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW};
 
 use crate::desktop::update::{arrived, click, close_settings, open_page, query, says, show_page, Answer, Server};
@@ -51,6 +51,7 @@ fn shell_manifest() -> Manifest {
         large: false,
         gauges: false,
         strip: false,
+        hosted: false,
         icon: None,
         app: None,
     }
@@ -443,6 +444,7 @@ struct PanelLines {
     rows: usize,
     selected: Option<usize>,
     panel: Option<String>,
+    notice: Option<String>,
 }
 
 fn panel_lines(setup: &Setup) -> Option<PanelLines> {
@@ -457,6 +459,8 @@ fn panel_lines(setup: &Setup) -> Option<PanelLines> {
             seen = true;
         } else if let Some(rest) = l.strip_prefix("plugin_panel\t") {
             out.panel = Some(rest.to_string());
+        } else if let Some(rest) = l.strip_prefix("plugin_notice\t") {
+            out.notice = Some(rest.to_string());
         }
     }
     seen.then_some(out)
@@ -480,7 +484,10 @@ fn typed(l: &Launcher, text: &str) {
 
 /// The input window with nothing typed in it.
 fn emptied(l: &Launcher) {
-    l.summon();
+    // The key that shows it would hide it.
+    if !l.shown() {
+        l.summon();
+    }
     send_keys(&[key_input(VK_CONTROL, false), key_input(VK_A, false), key_input(VK_A, true), key_input(VK_CONTROL, true)]);
     press(VK_BACK);
     l.wait("the box empty", |s| s.text.is_empty());
@@ -509,10 +516,16 @@ fn placed(setup: &Setup, from: &std::path::Path) -> (String, String, String) {
         std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
     }
     std::fs::write(to.join(install::MARK), "1").unwrap();
-    let mut r = record::Record::default();
-    r.plugins.insert(m.id.clone(), record::Settings { install: Some("1".into()), placed: Some(install::folder_name("1", &install::Fs::place(&install::StdFs, &to).unwrap())), ..Default::default() });
-    std::fs::write(setup.data.join(record::FILE), record::encode(&r)).unwrap();
+    recorded(setup, &m.id);
     (m.id.clone(), m.keywords[0].clone(), m.name.clone())
+}
+
+/// Plug-in `id`, installed as number 1, written down as one of the store's.
+fn recorded(setup: &Setup, id: &str) {
+    let to = install::folder(&setup.data).join(id);
+    let mut r = record::Record::default();
+    r.plugins.insert(id.into(), record::Settings { install: Some("1".into()), placed: Some(install::folder_name("1", &install::Fs::place(&install::StdFs, &to).unwrap())), ..Default::default() });
+    std::fs::write(setup.data.join(record::FILE), record::encode(&r)).unwrap();
 }
 
 /// As [`capture`], of the input window.
@@ -651,6 +664,7 @@ fn p04_a_beginning_selects_the_plug_in_unless_a_learned_result_is_there() {
     let history = Manifest { id: "history".into(), name: "浏览历史".into(), keywords: vec!["历史".into(), "history".into()], ..shell_manifest() };
     let p = ft_launcher_win::app::plugin_store::package::read(&package_of(&history)).unwrap();
     install::install(&install::StdFs, &install::folder(&setup.data), &p, "1").unwrap();
+    recorded(&setup, "history");
     let mut user = UserData::default();
     let learned = EntryKey::new("action|clipboard-history");
     user.history.by_query.entry("histor".into()).or_default().insert(learned, QueryUse { count: 2, last: 2 });
@@ -658,7 +672,8 @@ fn p04_a_beginning_selects_the_plug_in_unless_a_learned_result_is_there() {
     let l = setup.start_test_build();
 
     typed(&l, "h");
-    wait_panel(&setup, "one letter leaves the session's", |p| p.rows == 1 && p.selected.is_none());
+    // The mock begins so too, by the sound of its name.
+    wait_panel(&setup, "one letter leaves the session's", |p| p.rows == 2 && p.selected.is_none());
     capture_input(&l, "one-letter");
     typed(&l, "histo");
     wait_panel(&setup, "the plug-in selected", |p| p.rows == 1 && p.selected == Some(0));
@@ -973,6 +988,100 @@ fn p09_a_strip_stands_over_the_input_window_and_leaves_it_the_keyboard() {
     wait_strip(&l, &setup, "the list gone again", |s| s.list.is_none());
     hidden(&l);
     wait_strip(&l, &setup, "both gone", |s| s.strip.is_none() && s.list.is_none());
+    l.quit_clean();
+}
+
+/// A plug-in's own window as its panel: it stands right under the input row, over a notice, moves and hides with the input
+/// window, and never has the keyboard. What is typed is in the box, and the plug-in is told the keys the box has no use for; Esc
+/// is its while it says so, and then closes the panel. Pressed behind another program, it brings the input window back.
+#[test]
+fn p10_a_plug_in_s_own_window_is_its_panel() {
+    let _one = serial();
+    let desk = Desk::new();
+    let setup = Setup::new("plugins-p10");
+    let from = setup.root.dir("windowwalk");
+    let m = Manifest { id: "windowwalk".into(), name: "窗口走查".into(), keywords: vec!["windowwalk".into()], entry: "echo.exe".into(), panel: false, hosted: true, ..shell_manifest() };
+    std::fs::write(from.join(manifest::FILE), manifest::encode(&m)).unwrap();
+    std::fs::write(from.join("echo.exe"), echo_program()).unwrap();
+    placed(&setup, &from);
+    let its = setup.data.join("plugin-data").join("windowwalk");
+    std::fs::create_dir_all(&its).unwrap();
+    std::fs::write(its.join("on-open.txt"), "window").unwrap();
+    let l = setup.start_test_build();
+    // Where it was told to stand, and where the window is.
+    let told = || {
+        let text = std::fs::read_to_string(setup.state_file()).unwrap_or_default();
+        let n: Vec<i32> = text.lines().find_map(|l| l.strip_prefix("hosted\t"))?.split('\t').filter_map(|n| n.parse().ok()).collect();
+        <[i32; 4]>::try_from(n).ok()
+    };
+    let panels = || windows_of("EchoPanel", "");
+    let stands = || {
+        let w = panels().into_iter().find(|h| is_shown(*h))?;
+        let mut r = RECT::default();
+        // SAFETY: a plain query.
+        unsafe { GetWindowRect(w, &mut r) }.ok()?;
+        let r = [r.left, r.top, r.right - r.left, r.bottom - r.top];
+        (told() == Some(r)).then_some(r)
+    };
+    let under_the_row = |notice: bool| {
+        let i = l.state().rect;
+        let dip = |n: i32| (n * i.2 + 320) / 640;
+        stands().is_some_and(|r| (r[0], r[2]) == (i.0, i.2) && (r[1] - i.1 - dip(48)).abs() <= 1 && (r[3] - dip(240)).abs() <= 1 && (r[1] + r[3] + if notice { dip(24) } else { 0 } - i.1 - i.3).abs() <= 1)
+    };
+    let wait = |what: &str, ok: &dyn Fn() -> bool| assert!(wait_until(WAIT, ok), "{what}: {:?}, told {:?}, {:?}\n{}", stands(), told(), l.try_state(), desk_report());
+    let says = |text: &str| wait_panel(&setup, text, |p| p.notice.as_deref() == Some(text));
+    let in_front = || l.input_window().is_some_and(|h| foreground() == h);
+
+    typed(&l, "windowwalk");
+    press(VK_RETURN);
+    wait_panel(&setup, "its panel", |p| p.panel.as_deref() == Some("windowwalk"));
+    wait("its window under the row", &|| under_the_row(false));
+    allow_process(pid_of(panels()[0]));
+    assert!(in_front(), "the input window has the keyboard\n{}", desk_report());
+    capture_input(&l, "own-window-row");
+    capture_window(panels().first().copied(), "own-window");
+    press(VK_DOWN);
+    says("key down");
+    wait("over the notice", &|| under_the_row(true));
+    type_text("ab");
+    let boxed = |text: &str| std::fs::read_to_string(setup.state_file()).is_ok_and(|t| t.lines().any(|l| l == format!("box\t{text}")));
+    wait("typed in the box", &|| boxed("ab"));
+    press(VK_LEFT);
+    press(VK_F5);
+    says("key f5");
+    // Every key is its for a while, and none is typed.
+    press(VK_END);
+    type_text("keys");
+    says("every key");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    press(VK_P);
+    says("key p");
+    press(VK_ESCAPE);
+    says("key escape");
+    assert!(boxed("abkeys"), "nothing of it is typed");
+    press(VK_F5);
+    says("key f5");
+
+    // Pressed, it leaves the keyboard where it is; behind another program, it brings it back.
+    let on_it = || {
+        let r = stands().expect("it stands");
+        click_at(r[0] + r[2] / 2, r[1] + r[3] / 2, false);
+    };
+    on_it();
+    says("pressed");
+    assert!(in_front(), "still\n{}", desk_report());
+    desk.focus_editor();
+    wait("another program in front", &|| !in_front());
+    assert!(stands().is_some(), "the panel stays");
+    on_it();
+    wait("the input window in front again", &in_front);
+    wait("and the window on it", &|| under_the_row(true));
+
+    // Esc is its while something is typed, and closes the panel after.
+    press(VK_ESCAPE);
+    says("key escape");
+    hidden(&l);
+    wait("gone with the input window", &|| told().is_none() && panels().into_iter().all(|h| !is_shown(h)));
     l.quit_clean();
 }
 

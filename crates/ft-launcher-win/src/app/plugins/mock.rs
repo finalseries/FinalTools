@@ -57,6 +57,7 @@ impl MockRuntime {
             large: false,
             gauges: false,
             strip: false,
+            hosted: false,
             icon: None,
             app: None,
         };
@@ -145,7 +146,7 @@ impl Running for Mock {
                 _ => {}
             },
             Event::Changed { id, value } if id == "key" => self.key_chars = value.chars().count(),
-            Event::Changed { .. } | Event::Slid { .. } | Event::Chosen { .. } | Event::TileClicked { .. } | Event::SpotClicked { .. } | Event::Switched { .. } | Event::Acted { .. } | Event::LinkClicked { .. } => {}
+            Event::Changed { .. } | Event::Slid { .. } | Event::Chosen { .. } | Event::TileClicked { .. } | Event::SpotClicked { .. } | Event::Switched { .. } | Event::Acted { .. } | Event::LinkClicked { .. } | Event::Key { .. } => {}
             Event::Submitted { id, value } if id == "name" => self.submitted.push(value),
             Event::Submitted { .. } | Event::Entered { .. } => {}
             Event::Dropped { .. } => {}
