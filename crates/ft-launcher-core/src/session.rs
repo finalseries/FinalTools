@@ -1660,14 +1660,17 @@ impl Session {
                 self.refresh(&mut out);
             }
             Event::UserItemsChecked(list) => {
+                let mut changed = false;
                 for (key, exists) in list {
                     if exists {
-                        self.missing.remove(&key);
+                        changed |= self.missing.remove(&key);
                     } else {
-                        self.missing.insert(key);
+                        changed |= self.missing.insert(key);
                     }
                 }
-                self.rebuild_set();
+                if changed {
+                    self.rebuild_set();
+                }
                 self.refresh(&mut out);
             }
             Event::LaunchFinished { ticket, outcome } => {
