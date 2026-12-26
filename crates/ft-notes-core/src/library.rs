@@ -3,6 +3,8 @@
 //! Every method that changes notes gives back the ids of the notes it changed: those are the files to save.
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use crate::note::{FolderId, Head, NoteId};
 
@@ -51,12 +53,18 @@ pub enum FolderError {
 #[derive(Default)]
 pub struct Library {
     folders: Vec<Folder>,
+    // Only membership matters here. Renaming and reordering leave the index valid.
+    folder_ids: OnceLock<HashSet<FolderId>>,
     heads: Vec<Head>,
 }
 
 impl Library {
     pub fn new(folders: Vec<Folder>, heads: Vec<Head>) -> Library {
-        Library { folders, heads }
+        Library {
+            folders,
+            folder_ids: OnceLock::new(),
+            heads,
+        }
     }
 
     /// In the order the user gave them.
@@ -85,12 +93,26 @@ impl Library {
 
     /// The folder a note is shown in: none when its folder does not exist.
     pub fn folder_of(&self, head: &Head) -> Option<FolderId> {
-        head.folder
-            .filter(|id| self.folders.iter().any(|f| f.id == *id))
+        head.folder.filter(|id| self.has_folder(*id))
+    }
+
+    fn has_folder(&self, id: FolderId) -> bool {
+        // Scanning a few folders is cheaper than hashing each note's folder id.
+        if self.folders.len() <= 32 {
+            return self.index(id).is_some();
+        }
+        self.folder_ids
+            .get_or_init(|| self.folders.iter().map(|f| f.id).collect())
+            .contains(&id)
     }
 
     /// REQ-1128: pinned notes first, then the one changed last.
     pub fn list(&self, place: Place) -> Vec<&Head> {
+        if let Place::Folder(id) = place {
+            if !self.has_folder(id) {
+                return Vec::new();
+            }
+        }
         let mut heads: Vec<&Head> = self.heads.iter().filter(|h| self.holds(place, h)).collect();
         heads.sort_by_key(|h| (!h.pinned, Reverse(h.modified), Reverse(h.created), h.id));
         heads
@@ -102,7 +124,7 @@ impl Library {
             _ if head.trashed.is_some() => false,
             Place::All => true,
             Place::Unfiled => self.folder_of(head).is_none(),
-            Place::Folder(id) => self.folder_of(head) == Some(id),
+            Place::Folder(id) => head.folder == Some(id), // list already checked the folder exists
         }
     }
 
@@ -189,6 +211,7 @@ impl Library {
             return Err(FolderError::IdTaken);
         }
         self.folders.push(Folder { id, name });
+        self.folder_ids.take();
         Ok(())
     }
 
@@ -214,6 +237,7 @@ impl Library {
     pub fn delete_folder(&mut self, id: FolderId, now: u64) -> Vec<NoteId> {
         let notes: Vec<NoteId> = self.list(Place::Folder(id)).iter().map(|h| h.id).collect();
         self.folders.retain(|f| f.id != id);
+        self.folder_ids.take();
         self.trash(&notes, now)
     }
 
