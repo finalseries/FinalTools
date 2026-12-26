@@ -422,8 +422,8 @@ pub struct KeyHook {
     hwnd: HWND,
     /// It takes the summon's combination back, and is not in for the Win key alone.
     pub takes: bool,
-    /// The press on its way to the summon is a tap of the Win key ([`TAPPED`]).
-    pub tapped: bool,
+    /// What is on its way to the summon.
+    kept: wintap::Kept,
     /// The relay hotkey is registered, and its key on the way.
     waiting: bool,
 }
@@ -436,7 +436,7 @@ impl KeyHook {
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new().name("take-back".into()).spawn(move || hook_thread(tx)).map_err(|e| e.to_string())?;
         let id = rx.recv().map_err(|e| e.to_string())??;
-        Ok(KeyHook { id, hwnd, takes: false, tapped: false, waiting: false })
+        Ok(KeyHook { id, hwnd, takes: false, kept: wintap::Kept::default(), waiting: false })
     }
 
     /// The combination taken from here on; `None`: every key passes.
@@ -451,11 +451,13 @@ impl KeyHook {
     }
 
     /// After [`WM_TAKEN`], on the window's thread: a relay hotkey is ours from here to [`KeyHook::relayed`], and its key
-    /// is to be [`press`]ed.
-    pub fn relay(&mut self) -> Relay {
+    /// is to be [`press`]ed. `tap`: it was a tap of the Win key ([`TAPPED`]).
+    pub fn relay(&mut self, tap: bool) -> Relay {
         if self.waiting {
+            self.kept = self.kept.and(tap);
             return Relay::OnTheWay;
         }
+        self.kept = wintap::Kept::default().and(tap);
         // Whatever is down now: a modifier may be up again since the hook saw the press.
         let like = with_modifiers_down(unpack(WANTED.load(Ordering::Relaxed)).virtual_key);
         let mut system = crate::hotkeys::System { hwnd: self.hwnd };
@@ -468,6 +470,11 @@ impl KeyHook {
         // SAFETY: a timer of the launcher's window, on its thread.
         unsafe { SetTimer(Some(self.hwnd), RELAY_TIMER, RELAY_MS, None) };
         Relay::Press(hk.virtual_key)
+    }
+
+    /// What was kept and is now with the launcher; told once.
+    pub fn take_kept(&mut self) -> wintap::Kept {
+        std::mem::take(&mut self.kept)
     }
 
     /// The relay's WM_HOTKEY or [`RELAY_TIMER`] came: the hotkey is given back. False: none was waited for.
@@ -500,7 +507,10 @@ impl Drop for KeyHook {
     fn drop(&mut self) {
         self.want(None);
         self.keep_taps(false);
-        self.relayed();
+        // Its switch is off, or the program ends: a tap that was on its way is the system's again.
+        if self.relayed() && self.kept.tap {
+            give_tap();
+        }
         // SAFETY: a message with no pointers to a thread this value started.
         if let Err(e) = unsafe { PostThreadMessageW(self.id, WM_END, WPARAM(0), LPARAM(0)) } {
             log(&format!("hotkeys: the take-back hook could not be told to end ({e})"));

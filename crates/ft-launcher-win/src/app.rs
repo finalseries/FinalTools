@@ -4369,10 +4369,7 @@ fn hotkeys_switch(edit: settings::HotkeysSwitch) -> Result<settings::HotkeysNow,
 fn relay_taken(tapped: bool) {
     use crate::takeback::{press, Relay};
     let relay = with(|a| {
-        a.key_hook.as_mut().map_or(Relay::None, |t| {
-            t.tapped = tapped;
-            t.relay()
-        })
+        a.key_hook.as_mut().map_or(Relay::None, |t| t.relay(tapped))
     });
     match relay {
         // Outside the borrow: the system asks the hooks before this returns.
@@ -4395,13 +4392,22 @@ fn on_taken() {
     if summon_refused_by_dialog("the summon hotkey") {
         return;
     }
-    let Some((pressed, tapped, checked)) = with(|a| {
-        let tapped = a.key_hook.as_mut().is_some_and(|h| std::mem::take(&mut h.tapped));
+    let Some((pressed, tapped, wanted, checked)) = with(|a| {
+        let kept = a.key_hook.as_mut().map(|h| h.take_kept()).unwrap_or_default();
+        let wanted = kept.wanted(taking(a), a.prefs.win_tap_summon);
         let checked = a.key_hook.is_some().then(|| crate::guard::taken(&a.prefs, HotkeySlot::Summon));
-        (a.table.row(HotkeySlot::Summon).stored, tapped, checked)
+        (a.table.row(HotkeySlot::Summon).stored, kept.tap, wanted, checked)
     }) else {
         return;
     };
+    if !wanted {
+        // The hook is still in, but the switch this press was kept for went off on the way.
+        log(&format!("hotkeys: {} dropped: switched off", if tapped { "a tap of the Win key" } else { "a press taken back" }));
+        if tapped {
+            win_tapped();
+        }
+        return;
+    }
     if !matches!(checked, Some(ft_prefs_core::dnd::Press::Deliver(_))) {
         log(&format!("hotkeys: {} dropped ({checked:?})", if tapped { "a tap of the Win key".to_string() } else { format!("taken back {}", hotkey_text(pressed)) }));
         if tapped && checked == Some(ft_prefs_core::dnd::Press::Blocked) {

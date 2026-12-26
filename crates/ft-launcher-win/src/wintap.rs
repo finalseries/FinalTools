@@ -47,6 +47,26 @@ pub fn becomes(on: bool, fullscreen: FullscreenWinTap, block: Block) -> Tap {
     }
 }
 
+/// What the hook kept that is on its way to the summon. Presses that come while one is on its way join it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    pub tap: bool,
+    /// The summon's combination, for 抢回呼出快捷键.
+    pub combination: bool,
+}
+
+impl Kept {
+    /// With one press more: a tap, or the combination.
+    pub fn and(self, tap: bool) -> Kept {
+        Kept { tap: self.tap || tap, combination: self.combination || !tap }
+    }
+
+    /// One of the presses still has its switch on: `takes` is the combination's, `taps` the Win key's.
+    pub fn wanted(self, takes: bool, taps: bool) -> bool {
+        self.combination && takes || self.tap && taps
+    }
+}
+
 /// A Win key that is down, as far as is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Press {
@@ -57,7 +77,7 @@ pub struct Press {
 }
 
 /// One key event. True: it is the release of a tap. `before`: the system has the key as down already; `others`: Ctrl, Alt,
-/// Shift or the other Win key is down. Both are asked only at the press of a Win key.
+/// Shift or the other Win key is down. Both are asked only at the press of a Win key or its repeat.
 pub fn judge(press: &mut Option<Press>, vk: u16, down: bool, now: Instant, before: impl FnOnce() -> bool, others: impl FnOnce() -> bool) -> bool {
     if !matches!(vk, LWIN | RWIN) {
         if let Some(p) = press.as_mut().filter(|_| down) {
@@ -68,12 +88,14 @@ pub fn judge(press: &mut Option<Press>, vk: u16, down: bool, now: Instant, befor
     if !down {
         return press.take_if(|p| p.vk == vk).is_some_and(|p| p.alone);
     }
+    let held = before();
     match press {
-        Some(p) if p.vk == vk && now.duration_since(p.last) < SILENT => p.last = now,
+        // The system has a key that repeats as down. One it has as up was let go, and that release was missed here alone.
+        Some(p) if held && p.vk == vk && now.duration_since(p.last) < SILENT => p.last = now,
         _ => {
             // Nothing known of a key that is down already: it went down before the hook was in, and what was pressed with it
             // is not known either. Where a press is known, its release was missed, and the system may have missed it too.
-            let unseen = press.is_none() && before();
+            let unseen = press.is_none() && held;
             *press = Some(Press { vk, last: now, alone: !unseen && !others() });
         }
     }
@@ -176,6 +198,34 @@ mod tests {
             assert!(!k.step(LWIN, true, before, false));
             assert!(k.up(LWIN));
         }
+    }
+
+    /// The release was missed here, but not by the system: the next press is a new one at once.
+    #[test]
+    fn a_press_of_a_key_the_system_has_as_up_is_a_new_one() {
+        let mut k = Keys::new();
+        k.down(LWIN);
+        k.down(E);
+        assert!(!k.step(LWIN, true, false, false));
+        assert!(k.up(LWIN));
+        k.down(LWIN);
+        assert!(!k.step(LWIN, true, false, true), "with a modifier down it is no tap");
+        assert!(!k.up(LWIN));
+    }
+
+    /// A press that joins one on its way takes nothing from it, and each counts only while its own switch is on.
+    #[test]
+    fn presses_on_their_way_are_kept_together() {
+        let tap = Kept::default().and(true);
+        let combination = Kept::default().and(false);
+        assert_eq!(tap, Kept { tap: true, combination: false });
+        assert_eq!(combination, Kept { tap: false, combination: true });
+        assert_eq!(tap.and(false), Kept { tap: true, combination: true });
+        assert_eq!(combination.and(true), tap.and(false));
+        assert!(tap.wanted(false, true) && !tap.wanted(true, false));
+        assert!(combination.wanted(true, false) && !combination.wanted(false, true));
+        assert!(tap.and(false).wanted(true, false) && tap.and(false).wanted(false, true) && !tap.and(false).wanted(false, false));
+        assert!(!Kept::default().wanted(true, true));
     }
 
     /// The hook went in while Win was down: what was pressed with it is not known.

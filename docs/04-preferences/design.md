@@ -511,7 +511,8 @@ tap comes to.
 
 - **The press passes, the release is judged.** Win goes down for every program as it came, so Win+E and the others are
   the system's as before. A tap is a press with no other modifier down and no other key pressed before the release. When
-  the release was missed (Win+L: the lock screen gets it), a press after 1.5 s without a repeat is a new one.
+  the release was missed (Win+L: the lock screen gets it), a press after 1.5 s without a repeat is a new one, and at once
+  when the system has the key as up.
 - **How Start stays closed.** The system opens Start at a release of Win with no other key since the press. The hook keeps that
   release and, before it answers, puts three events in with one `SendInput`: a key that no keyboard has and the
   Virtual-Key Codes table leaves unassigned (0x97), down and up, and then the same release. No page of Microsoft's says that this keeps
@@ -528,7 +529,9 @@ tap comes to.
     alone, the release is put in again by itself.
   - Where the program in front cannot be told (7.3's unsettled read), nothing comes of the tap, as of the summon hotkey.
 - **Off is off at once.** Whether taps are kept is one value the hook reads at the release. Dropping the hook sets it to no
-  before the hook's thread has ended, and a process that ends takes its hooks with it. A tap kept just before is given back.
+  before the hook's thread has ended, and a process that ends takes its hooks with it. A tap kept just before is given back,
+  also one that is on its way to the summon, whether the hook goes or stays for 抢回呼出快捷键. A press that joins one on its
+  way leaves it what it is, and each counts only while its own switch is on.
 - **What it keeps.** Of the keys, one thing: the Win key that is down, when it was last pressed or repeated, and whether another key came since.
   It does not keep which. Nothing is stored or logged.
 - **While a field records** the hook is in with either switch off as well, and a tap does nothing: Start would take the
