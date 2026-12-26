@@ -1,11 +1,9 @@
 //! One test per vector id of section 4 that the core can decide, named by the id. Every test drives the
 //! session, typing each query one character at a time, and one test runs them all in a row.
 
-mod common;
-
 use std::sync::Arc;
 
-use common::*;
+use crate::common::*;
 use ft_launcher_core::catalog::{
     CatalogBuilder, Entry, EntryKey, LaunchTarget, RawItem, RawTarget, ScanOutcome, SourceHealth, SourceId, SOURCES,
 };

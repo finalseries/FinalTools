@@ -1,9 +1,7 @@
 //! A match through word initials or readings starts at the beginning of the name only; leading text of
 //! another script is not skipped. A literal substring still matches anywhere (REQ-42).
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ft_launcher_core::matcher::{Matcher, Tier};
 use ft_launcher_core::name::IndexedName;
 use ft_launcher_core::text::Query;

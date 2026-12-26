@@ -1,11 +1,9 @@
 //! The common reading of a character with several readings (REQ-47), as the code owner answered it on
 //! 2026-12-03: the first reading the reading data lists, except inside the two words the spec fixes.
 
-mod common;
-
 use std::collections::HashSet;
 
-use common::*;
+use crate::common::*;
 use ft_launcher_core::matcher::Matcher;
 use ft_launcher_core::reading::{analyse, readings};
 use ft_launcher_core::search::{search, SearchSet};

@@ -1,8 +1,6 @@
 //! Checks of single pieces that the vectors reach only indirectly.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use ft_launcher_core::catalog::EntryKey;
 use ft_launcher_core::filter::{keep_shortcut, keep_url};
 use ft_launcher_core::matcher::{ranges, Matcher};
