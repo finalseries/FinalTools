@@ -4262,7 +4262,7 @@ fn key_hook_aim(block: ft_prefs_core::dnd::Block) {
         let hk = a.table.row(HotkeySlot::Summon).stored;
         if let Some(h) = &mut a.key_hook {
             h.want(Some(hk).filter(|hk| h.takes && !block.blocks(HotkeySlot::Summon.class()) && ft_prefs_core::hotkey::form(*hk).is_ok()));
-            h.keep_taps(a.prefs.win_tap_summon || RECORDS.get());
+            h.keep_taps(crate::takeback::Taps::when(RECORDS.get(), a.prefs.win_tap_summon));
         }
     });
 }
@@ -4321,7 +4321,7 @@ fn key_hook_recording(on: bool) {
     if on {
         with(|a| {
             if let Some(h) = &mut a.key_hook {
-                h.keep_taps(true);
+                h.keep_taps(crate::takeback::Taps::Keep);
             }
         });
     } else {

@@ -101,8 +101,8 @@ static WANTED: AtomicU32 = AtomicU32::new(0);
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 /// The relay hotkey while it is registered, packed; else 0. Written by the launcher's thread, read by the hook's.
 static RELAY: AtomicU32 = AtomicU32::new(0);
-/// A tap of the Win key is kept from the system, and the launcher told. Written by the launcher's thread, read by the hook's.
-static TAPS: AtomicBool = AtomicBool::new(false);
+/// What the hook does with a tap of the Win key, a [`Taps`]. Written by the launcher's thread, read by the hook's.
+static TAPS: AtomicU8 = AtomicU8::new(Taps::Pass as u8);
 /// The Win keys the person has down, by the events the hook saw ([`wintap::held`]); 0: none. After a tap this is so at once, while the system may still have the
 /// key as down until it has worked off the release that was put in. Written by the hook's thread, read by the launcher's.
 static WIN_HELD: AtomicU8 = AtomicU8::new(0);
@@ -113,8 +113,6 @@ static STOPPED: AtomicBool = AtomicBool::new(false);
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 /// The times in [`TAPPED`]'s lParam count from here.
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-/// When the hook kept a tap last: how long it stays goes by this one. Written by the hook's thread.
-static TAPPED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 thread_local! {
     /// The hook's thread was told to end.
@@ -125,6 +123,8 @@ thread_local! {
     static PASSING: Cell<Option<Event>> = const { Cell::new(None) };
     /// The Win key that is down.
     static WIN: Cell<Option<wintap::Press>> = const { Cell::new(None) };
+    /// When this thread kept a tap last and told of it. Its own: a hook put in later never makes an older one stay.
+    static TAPPED_AT: Cell<Option<Instant>> = const { Cell::new(None) };
     /// The press of a tap given back was stopped: its release is to be stopped as well.
     static GIVEN_STOPPED: Cell<bool> = const { Cell::new(false) };
 }
@@ -258,10 +258,6 @@ pub fn tapped_at(lp: LPARAM) -> Instant {
     *START + Duration::from_millis(lp.0.max(0) as u64)
 }
 
-fn last_tap() -> Option<Instant> {
-    *TAPPED_AT.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// One key event of the hook's own about the Win key, told from the person's by `mark`.
 fn own_key(mark: usize, vk: u32, scan: u32, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
@@ -369,9 +365,12 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let tap = wintap::judge(&mut win, vk, down, now, || is_down(VIRTUAL_KEY(vk)), || others_down(vk));
         WIN.set(win);
         WIN_HELD.store(wintap::held(WIN_HELD.load(Ordering::Relaxed), vk, down, tap), Ordering::Relaxed);
-        if tap && TAPS.load(Ordering::Relaxed) && !ENDING.get() && release_masked(event) {
-            *TAPPED_AT.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
-            tell(TAPPED, tapped_lparam(now));
+        let taps = if ENDING.get() { Taps::Pass as u8 } else { TAPS.load(Ordering::Relaxed) };
+        if tap && taps != Taps::Pass as u8 && release_masked(event) {
+            if taps == Taps::Tell as u8 {
+                TAPPED_AT.set(Some(now));
+                tell(TAPPED, tapped_lparam(now));
+            }
             return LRESULT(1);
         }
         let wanted = if ENDING.get() { 0 } else { WANTED.load(Ordering::Relaxed) };
@@ -471,7 +470,7 @@ fn hook_thread(ready: mpsc::Sender<Result<u32, String>>) {
             }
             if ENDING.get() {
                 let now = Instant::now();
-                if !still_kept(&KEPT.lock().unwrap_or_else(PoisonError::into_inner), now) && !tapped_within(last_tap(), now, STAY) {
+                if !still_kept(&KEPT.lock().unwrap_or_else(PoisonError::into_inner), now) && !tapped_within(TAPPED_AT.get(), now, STAY) {
                     break;
                 }
             } else if matches!(msg.message, WM_TIMER | WM_FIRST) {
@@ -518,10 +517,9 @@ impl KeyHook {
         WANTED.store(hk.filter(|hk| may_take(*hk)).map_or(0, pack), Ordering::Relaxed);
     }
 
-    /// From here on a tap of the Win key is kept and told ([`TAPPED`]), or not. What becomes of it is the launcher's to say then,
-    /// by the program that is in front at that moment.
-    pub fn keep_taps(&mut self, on: bool) {
-        TAPS.store(on, Ordering::Relaxed);
+    /// What is done with a tap of the Win key from here on.
+    pub fn keep_taps(&mut self, taps: Taps) {
+        TAPS.store(taps as u8, Ordering::Relaxed);
     }
 
     /// After [`WM_TAKEN`], on the window's thread: a relay hotkey is ours from here to [`KeyHook::relayed`], and its key
@@ -570,6 +568,31 @@ impl KeyHook {
     }
 }
 
+/// What the hook does with a tap of the Win key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Taps {
+    /// It is the system's.
+    Pass,
+    /// It is kept and told ([`TAPPED`]). What becomes of it is the launcher's to say then, by the program that is in front at that
+    /// moment.
+    Tell,
+    /// It is kept, and that is all: a hotkey field records, and hears of it by the key put in ([`wintap::MASK`]). Told, it could
+    /// come to the launcher after the recording and be taken for one of now.
+    Keep,
+}
+
+impl Taps {
+    /// `records`: a hotkey field does; `on`: 单按 Win 键呼出.
+    pub fn when(records: bool, on: bool) -> Taps {
+        match (records, on) {
+            (true, _) => Taps::Keep,
+            (false, true) => Taps::Tell,
+            (false, false) => Taps::Pass,
+        }
+    }
+}
+
 /// How a taken press goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Relay {
@@ -584,7 +607,7 @@ pub enum Relay {
 impl Drop for KeyHook {
     fn drop(&mut self) {
         self.want(None);
-        self.keep_taps(false);
+        self.keep_taps(Taps::Pass);
         // Its switch is off, or the program ends: a tap that was on its way is the system's again.
         if self.relayed() {
             if let Some(at) = self.kept.tap {
@@ -670,6 +693,12 @@ mod tests {
         assert!(!tapped_within(Some(at), at + GIVE, GIVE) && tapped_within(Some(at), at + GIVE, STAY));
         assert!(!tapped_within(Some(at), at + STAY, STAY) && !tapped_within(None, at, STAY));
         assert!(STAY >= GIVE + Duration::from_secs(1));
+    }
+
+    /// REQ-414: a tap while a field records is the field's alone, whatever the switch says.
+    #[test]
+    fn a_tap_while_a_field_records_is_kept_and_not_told() {
+        assert_eq!([(true, true), (true, false), (false, true), (false, false)].map(|(r, on)| Taps::when(r, on)), [Taps::Keep, Taps::Keep, Taps::Tell, Taps::Pass]);
     }
 
     /// Each tap has its own time: a later one does not make an old one good again.

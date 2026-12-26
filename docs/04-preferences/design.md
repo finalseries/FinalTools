@@ -538,7 +538,7 @@ tap comes to.
   way leaves it what it is, and each counts only while its own switch is on.
 - **What it keeps.** Of the keys, one thing: the Win key that is down, when it was last pressed or repeated, and whether another key came since.
   It does not keep which. Nothing is stored or logged.
-- **While a field records** the hook is in with either switch off as well, and a tap does nothing: Start would take the
+- **While a field records** the hook is in with either switch off as well, and a tap does nothing, nor is the launcher told of it, which could come after the recording: Start would take the
   foreground and end the recording before the field could say what REQ-414 asks. Win alone in the summon's field names the
   switch; in any other field it is the line for modifiers alone. The field knows a tap by the
   key the hook puts in before its release, which comes to the field in its place among the others. It cannot tell by itself: a main
