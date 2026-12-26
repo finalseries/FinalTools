@@ -12,6 +12,10 @@ use ft_prefs_core::prefs::FullscreenWinTap;
 const LWIN: u16 = 0x5B;
 const RWIN: u16 = 0x5C;
 
+/// [`held`]'s bits.
+pub const LEFT: u8 = 1;
+pub const RIGHT: u8 = 2;
+
 /// The key that goes in before the release of a tap: the system opens Start only when no key came between the press of
 /// Win and its release. 0x97 is "Unassigned" in the Virtual-Key Codes table, so no program does anything with it.
 /// (https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes)
@@ -106,8 +110,8 @@ pub fn judge(press: &mut Option<Press>, vk: u16, down: bool, now: Instant, befor
 /// other Win key was down, so one still noted had its release missed (Win+L).
 pub fn held(now: u8, vk: u16, down: bool, tap: bool) -> u8 {
     let bit = match vk {
-        LWIN => 1,
-        RWIN => 2,
+        LWIN => LEFT,
+        RWIN => RIGHT,
         _ => return now,
     };
     match (down, tap) {

@@ -87,6 +87,10 @@ const WM_END: u32 = WM_APP + 1;
 /// one is to go.
 const WM_FIRST: u32 = WM_APP + 2;
 const ENDING_MS: u32 = 50;
+/// A tap is given back this long after the hook kept it, and no later: Start would come out of nowhere.
+const GIVE: Duration = Duration::from_secs(2);
+/// A hook told to end stays this long after the last tap it kept, longer than [`GIVE`], so that it is in for every tap given back.
+const STAY: Duration = Duration::from_secs(3);
 /// A kept key that is held repeats sooner than this: the longest delay the keyboard's settings offer is a second
 /// (https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow, SPI_SETKEYBOARDDELAY).
 /// After more, its release was missed (the window in front was an elevated program's, say) and a press is a new one.
@@ -107,6 +111,8 @@ static STOPPED: AtomicBool = AtomicBool::new(false);
 /// The main keys that were kept and are down; more than one only when the combination changed meanwhile. One list for
 /// every hook: one that is ending and one put in after it see the same press.
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+/// When the hook kept a tap last. Written by the hook's thread.
+static TAPPED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 thread_local! {
     /// The hook's thread was told to end.
@@ -225,8 +231,22 @@ fn busy(win_held: bool, down: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
 
 /// Whether an event of a tap given back is to be stopped. The person may have pressed Win after [`give_tap`] looked and before
 /// the event came: its release would let go of the key they hold. `stopped`: its press was.
-fn stops_given(stopped: bool, down: bool, win_held: bool) -> bool {
-    win_held || !down && stopped
+/// Once the press is by, only the same key held by the person stops the release: nothing else would let go of it.
+fn stops_given(stopped: bool, down: bool, held: u8) -> bool {
+    if down {
+        held != 0
+    } else {
+        stopped || held & wintap::LEFT != 0
+    }
+}
+
+/// The hook kept a tap within `time`.
+fn tapped_within(at: Option<Instant>, now: Instant, time: Duration) -> bool {
+    at.is_some_and(|at| now.duration_since(at) < time)
+}
+
+fn last_tap() -> Option<Instant> {
+    *TAPPED_AT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// One key event of the hook's own about the Win key, told from the person's by `mark`.
@@ -241,6 +261,10 @@ fn own_key(mark: usize, vk: u32, scan: u32, flags: KEYBD_EVENT_FLAGS) -> INPUT {
 /// another modifier is down again: the person is at something else.
 pub fn give_tap() {
     if busy(WIN_HELD.load(Ordering::Relaxed) != 0, is_down) {
+        return;
+    }
+    if !tapped_within(last_tap(), Instant::now(), GIVE) {
+        log("hotkeys: a tap of the Win key is not given back: too late");
         return;
     }
     let win = u32::from(VK_LWIN.0);
@@ -322,7 +346,7 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             return hand_on(whole, code, wp, lp);
         }
         if event.dwExtraInfo == GIVEN {
-            let stop = stops_given(GIVEN_STOPPED.get(), down, WIN_HELD.load(Ordering::Relaxed) != 0);
+            let stop = stops_given(GIVEN_STOPPED.get(), down, WIN_HELD.load(Ordering::Relaxed));
             GIVEN_STOPPED.set(stop && down);
             return if stop { LRESULT(1) } else { hand_on(whole, code, wp, lp) };
         }
@@ -332,6 +356,7 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         WIN.set(win);
         WIN_HELD.store(wintap::held(WIN_HELD.load(Ordering::Relaxed), vk, down, tap), Ordering::Relaxed);
         if tap && TAPS.load(Ordering::Relaxed) && !ENDING.get() && release_masked(event) {
+            *TAPPED_AT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
             tell(TAPPED);
             return LRESULT(1);
         }
@@ -409,12 +434,16 @@ fn take_out_older() {
 }
 
 /// The hook's thread: says its id once the hook is in, then waits for the timer and the end. Told to end, it stays
-/// until every key it kept is up (or silent for [`SILENT`]), so that no program gets the rest of a press it never saw begin.
+/// until every key it kept is up (or silent for [`SILENT`]), so that no program gets the rest of a press it never saw begin, and
+/// for [`STAY`] after a tap.
 fn hook_thread(ready: mpsc::Sender<Result<u32, String>>) {
     if let Err(e) = go_first() {
         let _ = ready.send(Err(e.to_string()));
         return;
     }
+    // From here the hook counts the Win keys; what is down already the system says.
+    let down = |vk, bit| if is_down(vk) { bit } else { 0 };
+    WIN_HELD.store(down(VK_LWIN, wintap::LEFT) | down(VK_RWIN, wintap::RIGHT), Ordering::Relaxed);
     let mut msg = MSG::default();
     // SAFETY: a thread timer and this thread's own message loop; no window is involved.
     unsafe {
@@ -427,7 +456,8 @@ fn hook_thread(ready: mpsc::Sender<Result<u32, String>>) {
                 SetTimer(None, 0, ENDING_MS, None);
             }
             if ENDING.get() {
-                if !still_kept(&KEPT.lock().unwrap_or_else(PoisonError::into_inner), Instant::now()) {
+                let now = Instant::now();
+                if !still_kept(&KEPT.lock().unwrap_or_else(PoisonError::into_inner), now) && !tapped_within(last_tap(), now, STAY) {
                     break;
                 }
             } else if matches!(msg.message, WM_TIMER | WM_FIRST) {
@@ -445,7 +475,7 @@ fn hook_thread(ready: mpsc::Sender<Result<u32, String>>) {
 }
 
 /// The hook, while 抢回呼出快捷键 or 单按 Win 键呼出 is on or a hotkey field records; dropping it ends the taking at once, and
-/// takes the hook out as soon as no key it kept is down. Nothing waits for that.
+/// takes the hook out as soon as no key it kept is down and no tap can be given back any more. Nothing waits for that.
 pub struct KeyHook {
     id: u32,
     hwnd: HWND,
@@ -462,7 +492,6 @@ impl KeyHook {
     /// is told to.
     pub fn start(hwnd: HWND) -> Result<KeyHook, String> {
         TARGET.store(hwnd.0 as isize, Ordering::Relaxed);
-        WIN_HELD.store(0, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new().name("take-back".into()).spawn(move || hook_thread(tx)).map_err(|e| e.to_string())?;
         let id = rx.recv().map_err(|e| e.to_string())??;
@@ -603,10 +632,24 @@ mod tests {
     /// up again by its release.
     #[test]
     fn a_tap_given_back_never_lets_go_of_a_win_key_that_is_held() {
-        assert!(!stops_given(false, true, false) && !stops_given(false, false, false), "the tap goes to the system");
-        assert!(stops_given(false, true, true) && stops_given(true, false, true));
-        assert!(stops_given(true, false, false), "a release whose press never came");
-        assert!(stops_given(false, false, true), "Win pressed after the press of the tap: the person's release ends both");
+        use wintap::{LEFT, RIGHT};
+        assert!(!stops_given(false, true, 0) && !stops_given(false, false, 0), "the tap goes to the system");
+        for held in [LEFT, RIGHT, LEFT | RIGHT] {
+            assert!(stops_given(false, true, held) && stops_given(true, false, held));
+        }
+        assert!(stops_given(true, false, 0), "a release whose press never came");
+        assert!(stops_given(false, false, LEFT), "the same key pressed after the press of the tap: the person's release ends both");
+        assert!(!stops_given(false, false, RIGHT), "the other key's release would leave this one down");
+    }
+
+    /// A hook told to end is in for as long as a tap may be given back, the time the events need included.
+    #[test]
+    fn the_hook_outlives_a_tap_that_may_be_given_back() {
+        let at = Instant::now();
+        assert!(tapped_within(Some(at), at + GIVE - Duration::from_millis(1), GIVE));
+        assert!(!tapped_within(Some(at), at + GIVE, GIVE) && tapped_within(Some(at), at + GIVE, STAY));
+        assert!(!tapped_within(Some(at), at + STAY, STAY) && !tapped_within(None, at, STAY));
+        assert!(STAY >= GIVE + Duration::from_secs(1));
     }
 
     /// A tap goes back to the system although it still has the Win key as down: the release that was put in is on its way. Not
