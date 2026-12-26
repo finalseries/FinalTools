@@ -542,15 +542,19 @@ impl Notes {
     /// The work for the disk that is due, to be done in this order. Each is to be answered with [`Notes::done`].
     pub fn jobs(&mut self, now: Now) -> Vec<Job> {
         let files = self.saves.take(now.tick);
-        let mut jobs = self.file_jobs(files);
+        let mut jobs = self.file_jobs(&files);
         if self.sweep_ready() && self.sweep.not_before <= now.tick {
             jobs.push(self.start_sweep());
         }
         jobs
     }
 
-    fn file_jobs(&self, files: Vec<File>) -> Vec<Job> {
-        let head = self.library.lookup(files.len());
+    fn file_jobs(&self, files: &[File]) -> Vec<Job> {
+        let needed = files.iter().filter_map(|file| match file {
+            File::Note(id) if self.contents.contains_key(id) => Some(*id),
+            _ => None,
+        });
+        let head = self.library.lookup_needed(files.len(), needed);
         let job = |file| match file {
             File::Folders => Job::WriteFolders {
                 text: write_folders(self.library.folders()),
@@ -563,7 +567,7 @@ impl Notes {
                 _ => Job::DeleteNote(id),
             },
         };
-        files.into_iter().map(job).collect()
+        files.iter().copied().map(job).collect()
     }
 
     /// The tick at which [`Notes::jobs`] has something next; `None` while it waits for a change or an answer.
