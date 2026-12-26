@@ -39,12 +39,12 @@ jobs:
           - { group: binary, cache: launcher }
           - { group: clipboard-rounds, cache: clipboard }
           - { group: clipboard-clear, cache: clipboard }
-    # Opt in through a tests run number. An unset or expired cutoff, forks and retries use GitHub.
-    # If the Blacksmith spend limit blocks a job early, clear the cutoff and re-run failed jobs.
+    # The owner keeps Blacksmith's GitHub Actions spend limit at $0 (Block new work).
+    # Forks and every retry use GitHub. The quota retry workflow runs only on confirmed blocks.
     runs-on: &windows >-
       ${{ github.run_attempt == '1' &&
           (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) &&
-          fromJSON(github.run_number) <= vars.BLACKSMITH_TESTS_THROUGH_RUN &&
+          vars.BLACKSMITH_TESTS_ENABLED == 'true' &&
           'blacksmith-4vcpu-windows-2025' || 'windows-latest' }}
     timeout-minutes: 60
     steps:
@@ -152,7 +152,7 @@ jobs:
     runs-on: >-
       ${{ github.run_attempt == '1' &&
           (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) &&
-          fromJSON(github.run_number) <= vars.BLACKSMITH_TESTS_THROUGH_RUN &&
+          vars.BLACKSMITH_TESTS_ENABLED == 'true' &&
           'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
