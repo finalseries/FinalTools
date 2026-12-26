@@ -124,6 +124,8 @@ pub(super) struct State {
     dirty: Cell<bool>,
     /// The control has text that the document has not seen.
     pub(super) touched: Cell<bool>,
+    #[cfg(test)]
+    pub(super) refuse_edit: Cell<bool>,
     /// Inside the control's own procedure, or while several messages make up one edit.
     depth: Cell<u32>,
     composing: Cell<bool>,
@@ -332,6 +334,8 @@ impl ResultWindow {
                 document: RefCell::new(document),
                 dirty: Cell::new(false),
                 touched: Cell::new(false),
+                #[cfg(test)]
+                refuse_edit: Cell::new(false),
                 depth: Cell::new(0),
                 composing: Cell::new(false),
                 focus: Cell::new(edit),
@@ -639,6 +643,14 @@ impl State {
         unsafe { SendMessageW(self.edit, m, Some(WPARAM(w)), Some(LPARAM(l))) }.0
     }
 
+    fn record_edit(&self, text: &[u16]) -> Result<(), OutOfMemory> {
+        #[cfg(test)]
+        if self.refuse_edit.get() {
+            return Err(OutOfMemory);
+        }
+        self.document.borrow_mut().edited(text)
+    }
+
     /// Lets the document see the control's text after a finished edit. Reads
     /// the control's own memory, so a large text needs no second copy here.
     // https://learn.microsoft.com/en-us/windows/win32/controls/em-gethandle
@@ -658,9 +670,12 @@ impl State {
                 // SAFETY: a Unicode control keeps `len` units and a zero
                 // here. Nothing below sends it a message.
                 let text = std::slice::from_raw_parts(at, len);
-                let result = self.document.borrow_mut().edited(text);
+                let result = self.record_edit(text);
+                // Losing undo history alone is OK. If the text did not fit
+                // either, the control's selection cannot index the document.
+                let current = result.is_ok() || self.document.borrow().text() == text;
                 let _ = LocalUnlock(handle);
-                Some(result)
+                current.then_some(result)
             }
         };
         self.depth.set(0);
