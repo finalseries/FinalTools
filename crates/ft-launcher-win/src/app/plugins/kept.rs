@@ -294,7 +294,8 @@ fn stale_of(data_dir: &Path, id: &str) -> PathBuf {
 /// Plug-in `id` as it is installed now: its mark, and which folder it is, for a copy put in its place later brings the
 /// mark along. None when it has no mark, or one that is none.
 fn installed_as(data_dir: &Path, id: &str) -> io::Result<Option<String>> {
-    let keeper = Keeper::new(data_dir, id);
+    let Some(folder) = install::current_folder(&StdFs, &install::folder(data_dir), id).map_err(io::Error::other)? else { return Ok(None) };
+    let keeper = Keeper { folder, ..Keeper::new(data_dir, id) };
     match keeper.installation() {
         Ok(Some(mark)) => Ok(Some(install::folder_name(&mark, &StdFs.place(&keeper.folder)?))),
         Ok(None) => Ok(None),

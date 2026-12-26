@@ -335,6 +335,15 @@ impl Standing {
     }
 }
 
+/// The installation an update would keep, including its latest backup while the live folder awaits restoration.
+/// Only a known absence of both lets the caller discard data from an earlier installation.
+pub fn current_folder(fs: &dyn Fs, plugins: &Path, id: &str) -> Result<Option<PathBuf>, Failure> {
+    if !is_id(id) || is_device_name(id) {
+        return Err(Failure::Name(id.to_string()));
+    }
+    Ok(Standing::of(fs, plugins, id)?.current())
+}
+
 /// The list of the plug-ins the person turned off, under the plug-ins folder: one id per line, the file the plug-in
 /// panel reads to skip them. Written whole: a temporary file, then renamed over it ([`Fs::replace`]).
 pub const DISABLED: &str = "disabled.txt";
@@ -566,7 +575,7 @@ pub fn remove(fs: &dyn Fs, plugins: &Path, id: &str, nonce: &str) -> Result<Remo
 /// that cannot be read, is [`Failure::Unknown`] with nothing changed.
 pub fn install_recorded(fs: &dyn Fs, plugins: &Path, record: &mut Record, package: &Package, nonce: &str) -> Result<Placed, Failure> {
     let id = &package.plugin.id;
-    if is_id(id) && Standing::of(fs, plugins, id)?.current().is_none() {
+    if current_folder(fs, plugins, id)?.is_none() {
         let list = plugins.join(DISABLED);
         let mut ids = read_disabled(fs, plugins).map_err(|e| unknown(&list, e))?;
         if ids.iter().any(|i| i == id) {

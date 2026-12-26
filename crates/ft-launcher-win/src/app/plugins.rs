@@ -5553,6 +5553,33 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
+    #[test]
+    fn retry_with_only_a_backup_keeps_the_installations_working_folder() {
+        for noted in [false, true] {
+            let data = temp_dir(&format!("store-backup-{noted}"));
+            store_over(&data);
+            install_package(&spinning_package("spin", "0.1.0", "Spin"), "Spin");
+            let plugins = install::folder(&data);
+            let live = install::plugin_dir(&plugins, "spin");
+            let mark = std::fs::read(live.join(install::MARK)).unwrap();
+            let work = kept::folder_of(&data, "spin");
+            std::fs::create_dir_all(&work).unwrap();
+            std::fs::write(work.join("db"), b"saved").unwrap();
+            if noted {
+                // A removal cut short before it moved the installation.
+                assert!(kept::leaves(&data, "spin").unwrap());
+            }
+            let backup = plugins.join(install::STAGING).join(install::staged_name("spin", "1", install::Kind::Backup));
+            std::fs::rename(&live, &backup).unwrap();
+            install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
+            assert!(current().unwrap().outcome.unwrap().ok);
+            assert_eq!(std::fs::read(live.join(install::MARK)).unwrap(), mark);
+            assert_eq!(std::fs::read(work.join("db")).unwrap(), b"saved");
+            LIVE.with(|l| *l.borrow_mut() = None);
+            let _ = std::fs::remove_dir_all(&data);
+        }
+    }
+
     fn install(data: &Path, id: &str) {
         install_program(data, id, &silent_program());
     }
@@ -7860,6 +7887,9 @@ pub(super) fn drain() {
                         log(&format!("plugins: the download of {id} was stopped; nothing installed"));
                         with_live(|l| l.say_of(&id, false, text::DOWNLOAD_STOPPED));
                     }
+                    Ok(_) if !with_live(|l| together::still_wanted(l, &id)).unwrap_or(false) => {
+                        with_live(|l| l.say_of(&id, false, text::CHANGED_MEANWHILE));
+                    }
                     Ok(package) => install_package(&package, &name),
                     Err(line) => {
                         log(&format!("plugins: {id} not installed: {line}"));
@@ -8079,9 +8109,9 @@ fn ready_for(id: &str) -> Result<(), String> {
     }
     let Some(plugins_dir) = with_live(|l| l.plugins_dir.clone()) else { return Ok(()) };
     let Some(data_dir) = plugins_dir.parent() else { return Ok(()) };
-    let anew = std::fs::symlink_metadata(install::plugin_dir(&plugins_dir, id)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let current = install::current_folder(&StdFs, &plugins_dir, id).map_err(|e| e.to_string())?;
     // Over a folder that is there, only what is known to be a removed one's: that folder may have come by hand since.
-    let left = if anew { kept::set_aside(data_dir, id) } else { kept::settle(data_dir, id) };
+    let left = if current.is_none() { kept::set_aside(data_dir, id) } else { kept::settle(data_dir, id) };
     discard(left.map_err(|_| text::DATA_HELD.to_string())?.into_iter().collect());
     Ok(())
 }
