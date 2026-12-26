@@ -567,7 +567,7 @@ pub(super) fn end_plugin(id: &str) {
 fn plugin_outcome(out: plugins::Outcome) {
     // Those that can be pinned first: a plug-in that is gone takes its open panel with it, and its pin too.
     if out.rows_changed {
-        with(|a| a.session.replace_plugins(a.plugins.pinnable()));
+        with(put_pins);
     }
     if out.closed {
         leave_panel();

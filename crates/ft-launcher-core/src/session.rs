@@ -76,6 +76,11 @@ pub struct Row {
     pub highlights: Vec<u32>,
 }
 
+/// What an empty place among the pins is kept as: a first install puts one after its pins, and the first thing the
+/// person pins takes it away. With a plug-in's id behind it, it is the place of that one, which a first install pins and
+/// which is not there yet: its pin takes the place once it is ([`Session::replace_plugins`]). No plug-in's id has a `+`.
+pub const PIN_PLACE: &str = "plugin|+";
+
 /// Host-provided names are indexed just like built-ins. Keys stay stable across replacements. The host's plug-ins
 /// ([`Session::replace_plugins`]) are only to be pinned.
 #[derive(Clone, Debug)]
@@ -1003,14 +1008,34 @@ impl Session {
 
     /// The host's plug-ins as they are now. The host finds them for the typed text and shows their rows itself; here
     /// they are what a pin of one stands for ([`Event::PluginMenu`], [`Event::PluginPinToggled`]). A pin of one that is
-    /// not among them is kept, as [`Session::replace_extensions`] keeps it.
-    pub fn replace_plugins(&mut self, plugins: Vec<Extension>) {
+    /// not among them is kept, as [`Session::replace_extensions`] keeps it. One that is there now has its pin where its
+    /// place was kept ([`PIN_PLACE`]); true when that changed the user data, which the host then saves.
+    pub fn replace_plugins(&mut self, plugins: Vec<Extension>) -> bool {
         let same = |a: &Extension, b: &Extension| a.key == b.key && a.display == b.display;
-        if self.plugins.len() == plugins.len() && self.plugins.iter().zip(&plugins).all(|(a, b)| same(a, b)) {
-            return;
+        let came = self.take_places(&plugins);
+        if !came && self.plugins.len() == plugins.len() && self.plugins.iter().zip(&plugins).all(|(a, b)| same(a, b)) {
+            return false;
         }
         self.plugins = plugins;
         self.replaced();
+        came
+    }
+
+    fn take_places(&mut self, plugins: &[Extension]) -> bool {
+        let mut came = false;
+        for at in (0..self.user.pinned.len()).rev() {
+            let Some(id) = self.user.pinned[at].as_str().strip_prefix(PIN_PLACE).filter(|id| !id.is_empty()) else { continue };
+            let own = EntryKey::new(format!("plugin|{id}"));
+            if !plugins.iter().any(|p| p.key == own) {
+                continue;
+            }
+            came = true;
+            match self.user.pinned.contains(&own) {
+                true => _ = self.user.pinned.remove(at),
+                false => self.user.pinned[at] = own,
+            }
+        }
+        came
     }
 
     fn replaced(&mut self) {
@@ -2259,6 +2284,10 @@ impl Session {
                     return;
                 }
                 self.user.pin(&key);
+                // Whoever pins something knows that it can be done.
+                if key.as_str() != PIN_PLACE {
+                    self.user.unpin(&EntryKey::new(PIN_PLACE));
+                }
             }
             Command::Unpin(key) => self.user.unpin(&key),
             Command::MovePinned { key, to } => self.user.move_pinned(&key, to),

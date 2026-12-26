@@ -24,10 +24,19 @@ const ID_STORE: Id = 8503;
 const ID_PLUGIN: Id = 8510;
 
 /// The plug-ins offered here and in the installer, which names them the same: the store's id, the name, what it does.
-pub const PLUGINS: [(&str, &str, &str); 2] = [
+pub const PLUGINS: [(&str, &str, &str); 5] = [
+    ("volume", "音量", "分别调整播放设备和每个应用的音量"),
+    ("display", "显示器亮度", "调整显示器的亮度、刷新率和 HDR"),
+    ("localsend", "LocalSend 互传", "和同一个局域网里的手机、平板、电脑互传文件"),
     ("tinyimg", "TinyImg", "在本机压缩图片，不上传"),
     ("imagegen", "AI 生图", "用文字生成图片，需要 ChatGPT 账号或 OpenAI API 密钥，提示词会发送给 OpenAI"),
 ];
+
+/// How many of them, from the first on, are chosen at a first install.
+pub const CHOSEN: usize = 4;
+/// How many of them, from the first on, a first install pins. One that is not there has its place kept
+/// ([`crate::app::plugins::Plugins::pins`]).
+pub const PINNED: usize = 3;
 
 pub mod text {
     pub const TITLE: &str = "快速设置";
@@ -260,12 +269,15 @@ mod tests {
         assert_eq!(said(&Event::Click(ID_PLUGIN + 9)), GuideSaid::Nothing);
     }
 
-    /// The installer names the same plug-ins, the first of them chosen.
+    /// The installer names the same plug-ins in the same order, and chooses as many of them.
     #[test]
     fn the_installer_offers_the_same_plugins() {
         let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../installer/FinalTools.iss")).expect("the installer script");
         for (id, name, _) in PLUGINS {
             assert!(script.contains(&format!("'{id}'")) && script.contains(name), "{id}");
         }
+        let at = |id: &str| script.find(&format!("'{id}'")).unwrap();
+        assert!(PLUGINS.windows(2).all(|two| at(two[0].0) < at(two[1].0)));
+        assert!(script.contains(&format!("  PLUGINS = {};", PLUGINS.len())) && script.contains(&format!("PLUGINS_CHOSEN = {CHOSEN};")));
     }
 }
