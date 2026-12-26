@@ -51,6 +51,8 @@ pub(super) struct Area {
     goal: Option<(usize, Pixels)>,
     /// For the bar: where the text was drawn, how far it is scrolled, and how far it can be.
     place: Rc<Cell<Place>>,
+    /// A long text that is pasted is told to the holder and not put in ([`TextFieldEvent::Pasted`]).
+    holds_long: bool,
 }
 
 impl Area {
@@ -91,7 +93,7 @@ impl Area {
 }
 
 /// A pasted text as a field of many lines takes it: breaks as `\n`, a tab as blanks, no other control character.
-fn many_lines(text: &str) -> String {
+pub(super) fn many_lines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ").chars().filter(|c| *c == '\n' || !c.is_control()).collect()
 }
 
@@ -106,6 +108,50 @@ impl TextField {
 
     pub fn has_lines(&self) -> bool {
         self.area.is_some()
+    }
+
+    /// From now on the field has many lines, or one: as [`TextField::lines`], with what is in it kept, and a long text that is
+    /// pasted for the holder to keep.
+    pub(crate) fn set_lines(&mut self, lines: bool, cx: &mut Context<Self>) {
+        if lines == self.has_lines() || lines && self.masked {
+            return;
+        }
+        self.area = lines.then(|| Area { follow: true, holds_long: true, ..Area::default() });
+        if !lines && self.text.contains('\n') {
+            self.restore(self.snapshot().in_one_line());
+        }
+        // The steps before it are of a field of the other kind.
+        (self.line, self.bounds, self.scroll) = (None, None, px(0.0));
+        self.undo.clear();
+        self.redo.clear();
+        self.last_step = None;
+        cx.notify();
+    }
+
+    pub(super) fn holds_long(&self) -> bool {
+        self.area.as_ref().is_some_and(|a| a.holds_long)
+    }
+
+    /// How many rows the text takes in the width it was last drawn in: one before it was.
+    pub(crate) fn rows(&mut self, window: &Window) -> usize {
+        self.lay_out(window);
+        self.area.as_ref().map_or(1, |a| a.rows.len().max(1))
+    }
+
+    /// Whether Up or Down goes to another row from where the caret is, and not out of the text.
+    pub(crate) fn has_row(&mut self, up: bool, window: &Window) -> bool {
+        self.lay_out(window);
+        let caret = self.caret();
+        self.area.as_ref().is_some_and(|a| {
+            let row = a.row_of(caret);
+            if up { row > 0 } else { row + 1 < a.rows.len() }
+        })
+    }
+
+    /// Puts `text` in at the caret as the person would, with its line breaks.
+    pub(crate) fn put_in(&mut self, text: &str, cx: &mut Context<Self>) {
+        let own = self.pasted(text);
+        self.replace(self.selection.clone(), &own, Step::Other, cx);
     }
 
     /// What is pasted, as this field takes it.

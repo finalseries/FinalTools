@@ -30,7 +30,20 @@ pub enum TextFieldEvent {
     /// An insertion was refused whole because it would take the text past the field's length
     /// ([`TextField::limit`]): the text is as it was.
     Refused,
+    /// A text was pasted that [`TextField::set_lines`] says is the holder's to keep: it is not in the field.
+    Pasted(String),
 }
+
+/// A pasted text of so many lines, or of so many characters, is better kept beside the field than read in it.
+const LONG_LINES: usize = 10;
+const LONG_CHARS: usize = 1_000;
+
+pub(crate) fn is_long(text: &str) -> bool {
+    text.split('\n').count() >= LONG_LINES || text.chars().nth(LONG_CHARS - 1).is_some()
+}
+
+/// How many pasted texts are remembered as they were.
+const PASTES: usize = 8;
 
 /// Steps of the undo history: at most this many are kept.
 const UNDO_STEPS: usize = 200;
@@ -105,6 +118,9 @@ pub struct TextField {
     area: Option<area::Area>,
     /// The holder selected the whole text ([`TextField::offer`]), and the person has selected nothing else since.
     offered: bool,
+    /// What was pasted with line breaks into a field of one line since the holder last put a text in: as it is there, and as
+    /// a field of many lines would have it.
+    broken: Vec<(String, String)>,
 }
 
 impl EventEmitter<TextFieldEvent> for TextField {}
@@ -137,6 +153,7 @@ impl TextField {
             selecting: false,
             area: None,
             offered: false,
+            broken: Vec::new(),
         }
     }
 
@@ -175,7 +192,8 @@ impl TextField {
         if self.masked {
             std::iter::repeat_n(MASK, self.text.chars().count()).collect()
         } else {
-            self.text.clone()
+            // The holder may have put breaks in ahead of the lines for them.
+            self.text.replace('\n', " ")
         }
     }
 
@@ -251,8 +269,14 @@ impl TextField {
         self.undo.clear();
         self.redo.clear();
         self.last_step = None;
+        self.broken.clear();
         self.show_the_start();
         cx.notify();
+    }
+
+    /// The texts pasted into this field of one line that had more: as they are in it, and as they were.
+    pub(crate) fn broken(&self) -> &[(String, String)] {
+        &self.broken
     }
 
     /// What the person typed and where the caret is, for the field that comes in place of this one: none for a secret.
@@ -489,8 +513,21 @@ impl TextField {
 
     /// Puts clipboard text in at the caret, as one line in a field of one.
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        let text = self.pasted(text);
-        self.replace(self.selection.clone(), &text, Step::Other, cx);
+        let own = self.pasted(text);
+        if self.holds_long() && is_long(&own) {
+            cx.emit(TextFieldEvent::Pasted(own));
+            return;
+        }
+        let breaks = !self.has_lines() && !self.masked && text.trim().contains(['\n', '\r']);
+        self.replace(self.selection.clone(), &own, Step::Other, cx);
+        if breaks {
+            if self.broken.len() == PASTES {
+                self.broken.remove(0);
+            }
+            self.broken.push((own, area::many_lines(text)));
+            // Told anew, for the holder heard of the text before this was there.
+            cx.emit(TextFieldEvent::Changed);
+        }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {

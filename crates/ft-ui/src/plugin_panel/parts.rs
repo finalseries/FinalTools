@@ -302,13 +302,16 @@ impl Panel {
     pub(super) fn document(&self, id: &str, host: &Rc<dyn InputHost>, look: &Look) -> AnyElement {
         let t = look.t;
         let Some(blocks) = self.documents.get(id).cloned() else { return div().into_any_element() };
-        let words = |i: usize, spans: &[Span]| written(ElementId::Name(SharedString::from(format!("ft-plugin-document-{id}-{i}"))), id, spans, host, &t);
-        let body = |d: Div| d.text_size(px(BODY_FONT)).line_height(px(BODY_LINE));
+        let (fades, last) = (self.fades(id), blocks.len().wrapping_sub(1));
+        let words = |i: usize, spans: &[Span]| written(ElementId::Name(SharedString::from(format!("ft-plugin-document-{id}-{i}"))), id, spans, if i == last { &fades } else { &[] }, host, &t);
+        // In a talk the words are larger, and all else with them.
+        let (more, font, high) = if look.talk { (2.0, super::chat::TALK_FONT, super::chat::TALK_LINE) } else { (0.0, BODY_FONT, BODY_LINE) };
+        let body = |d: Div| d.text_size(px(font)).line_height(px(high));
         let all = blocks.iter().enumerate().map(|(i, block)| {
             let shape = match block {
                 Block::Heading { level, spans } => {
                     let (font, line) = heading(*level);
-                    div().text_size(px(font)).line_height(px(line)).font_weight(FontWeight::SEMIBOLD).child(words(i, spans))
+                    div().text_size(px(font + more)).line_height(px(line + 2.0 * more)).font_weight(FontWeight::SEMIBOLD).child(words(i, spans))
                 }
                 Block::Paragraph(spans) => body(div()).child(words(i, spans)),
                 Block::Item { steps, number, spans } => {
@@ -321,7 +324,7 @@ impl Panel {
                         .child(div().flex_1().min_w_0().child(words(i, spans)))
                 }
                 Block::Quote(spans) => body(div()).pl(px(QUOTE - 2.0)).border_l_2().border_color(Hsla::from(t.secondary).opacity(0.5)).text_color(t.secondary).child(words(i, spans)),
-                Block::Code(code) => div().p(px(CODE_PAD - 1.0)).rounded(px(glass::ROW_RADIUS)).raised(&t).font_family(CODE_FAMILY).text_size(px(CODE_FONT)).line_height(px(CODE_LINE)).child(SharedString::from(code.clone())),
+                Block::Code(code) => div().p(px(CODE_PAD - 1.0)).rounded(px(glass::ROW_RADIUS)).raised(&t).font_family(CODE_FAMILY).text_size(px(CODE_FONT + more / 2.0)).line_height(px(CODE_LINE + more)).child(SharedString::from(code.clone())),
                 Block::Rule => div().h(px(DIVIDER_HEIGHT)).bg(t.line),
             };
             div().w_full().pt(px(above(i.checked_sub(1).map(|b| &blocks[b]), block))).child(shape.w_full())
@@ -369,8 +372,8 @@ pub(super) fn unknown(look: &Look) -> AnyElement {
     div().text_size(px(SMALL_FONT)).line_height(px(SMALL_LINE)).text_color(look.t.secondary).child(SharedString::from("这一部分要用更新版本的 FinalTools 才能显示")).into_any_element()
 }
 
-/// Spans as one text; a press on a link is told with its address.
-fn written(name: ElementId, id: &str, spans: &[Span], host: &Rc<dyn InputHost>, t: &Theme) -> AnyElement {
+/// Spans as one text; a press on a link is told with its address. `fades`: from which byte on only so much is seen.
+fn written(name: ElementId, id: &str, spans: &[Span], fades: &[(usize, f32)], host: &Rc<dyn InputHost>, t: &Theme) -> AnyElement {
     let (mut text, mut looks, mut code, mut links) = (String::new(), Vec::new(), Vec::new(), Vec::new());
     for span in spans {
         let range = text.len()..text.len() + span.text.len();
@@ -393,6 +396,9 @@ fn written(name: ElementId, id: &str, spans: &[Span], host: &Rc<dyn InputHost>, 
         }
         links.extend(span.link.clone().map(|address| (range, address)));
     }
+    if !fades.is_empty() {
+        looks = faded(&text, looks, fades);
+    }
     let styled = StyledText::new(text).with_highlights(looks).with_font_family_overrides(code);
     if links.is_empty() {
         return styled.into_any_element();
@@ -402,4 +408,34 @@ fn written(name: ElementId, id: &str, spans: &[Span], host: &Rc<dyn InputHost>, 
     InteractiveText::new(name, styled)
         .on_click(ranges, move |i, _, _| host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::LinkClicked { id: id.clone(), link: addresses[i].clone() }))))
         .into_any_element()
+}
+
+/// The looks of a text cut where more or less of it is seen.
+fn faded(text: &str, looks: Vec<(std::ops::Range<usize>, HighlightStyle)>, fades: &[(usize, f32)]) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    // What came may have ended elsewhere before the rest of a mark did.
+    let at = |byte: usize| (0..=byte.min(text.len())).rev().find(|i| text.is_char_boundary(*i)).unwrap_or(0);
+    let mut out = Vec::new();
+    for (range, look) in looks {
+        let mut from = range.start;
+        while from < range.end {
+            let seen = fades.iter().rev().find(|f| at(f.0) <= from).map_or(1.0, |f| f.1);
+            let to = fades.iter().map(|f| at(f.0)).filter(|f| *f > from).min().map_or(range.end, |f| f.min(range.end));
+            out.push((from..to, HighlightStyle { fade_out: (seen < 1.0).then_some(0.92 * (1.0 - seen)), ..look }));
+            from = to;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_is_cut_where_it_fades() {
+        let looks = vec![(0..6, HighlightStyle::default()), (6..9, HighlightStyle { font_weight: Some(FontWeight::BOLD), ..HighlightStyle::default() })];
+        let cut = |fades: &[(usize, f32)]| faded("天空是", looks.clone(), fades).into_iter().map(|(r, l)| (r, l.fade_out.is_some())).collect::<Vec<_>>();
+        assert_eq!(cut(&[(3, 0.5)]), [(0..3, false), (3..6, true), (6..9, true)]);
+        assert_eq!(cut(&[(0, 1.0), (7, 0.0)]), [(0..6, false), (6..9, true)], "never inside a character");
+    }
 }

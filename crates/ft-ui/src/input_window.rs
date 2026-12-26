@@ -26,7 +26,7 @@ use crate::glow;
 use crate::glass::{self, Backdrop, Glassy};
 use crate::listing::{self, Extent, Pointer, Wheel};
 use crate::picture::Picture;
-use crate::plugin_panel::{first_slider, for_window, glows, Panel, PanelEvent, PanelScene, Stroke, Took};
+use crate::plugin_panel::{chat, first_slider, for_window, glows, Panel, PanelEvent, PanelScene, Stroke, Took};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, Theme, GLYPH_FONT, UI_FONT};
 
@@ -156,6 +156,8 @@ impl Shown {
 
 pub use crate::centre::Travel;
 
+mod cards;
+
 /// Everything one frame draws below and beside the input box.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
@@ -181,6 +183,8 @@ pub struct Scene {
     pub shown: Shown,
     /// A plug-in's panel, drawn in the lines' place; the lines are not drawn then.
     pub panel: Option<PanelScene>,
+    /// The box is the open plug-in's, and what is typed there may have line breaks.
+    pub takes_lines: bool,
     /// A panel is open under these lines (a confirm step's) and comes back after them: what the person typed and
     /// chose in it is kept.
     pub covered: bool,
@@ -291,6 +295,8 @@ struct Shared {
     composing: Cell<bool>,
     /// A text the host wants in the box.
     pending_text: RefCell<Option<String>>,
+    /// What was pasted in the box with line breaks since the host last put a text in.
+    pasted: RefCell<cards::Pasted>,
     /// The system rounds the native window's corners.
     rounded: Cell<bool>,
     pointer: Pointer,
@@ -508,6 +514,12 @@ pub struct InputWindow {
     panel_kept: bool,
     /// The plug-in was told of Enter with the text that is in the box.
     entered: bool,
+    /// A key of the panel or a button of the mouse was pressed since the text is what it is.
+    acted: bool,
+    /// The long texts that were pasted for a plug-in that takes line breaks.
+    cards: cards::Cards,
+    /// The lines of the box were drawn once since it has them.
+    laid: bool,
     /// The key that was pressed for the panel and is not let go of yet, as far as is known: held on, it is no press of what
     /// has the focus by then.
     spent: Option<String>,
@@ -545,6 +557,11 @@ impl InputHandle {
         *self.shared.text.borrow_mut() = text.to_string();
         *self.shared.pending_text.borrow_mut() = Some(text.to_string());
         self.refresh();
+    }
+
+    /// The box's text, or a part of it, with the line breaks back in what was pasted there: the box itself has one line.
+    pub fn as_pasted(&self, text: &str) -> String {
+        self.shared.pasted.borrow().restore(text)
     }
 
     /// The colours of every GPUI window from now on.
@@ -629,30 +646,35 @@ impl InputWindow {
     fn new(host: Rc<dyn InputHost>, shared: Rc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> InputWindow {
         let field = cx.new(|cx| TextField::new(PLACEHOLDER, px(FIELD_FONT), cx));
         window.focus(&field.focus_handle(cx), cx);
-        let changes = cx.subscribe(&field, |this: &mut InputWindow, field, _: &TextFieldEvent, cx| {
-            let (text, composing) = {
-                let f = field.read(cx);
-                (f.committed(), f.composing())
-            };
+        let changes = cx.subscribe(&field, |this: &mut InputWindow, field, event: &TextFieldEvent, cx| {
+            if let TextFieldEvent::Pasted(text) = event {
+                let typed = field.read(cx).committed();
+                this.cards.add(text.clone(), &typed);
+                cx.notify();
+            } else {
+                this.cards.settle();
+            }
+            let composing = field.read(cx).composing();
+            if !field.read(cx).broken().is_empty() || !this.shared.pasted.borrow().0.is_empty() {
+                this.shared.pasted.borrow_mut().0 = field.read(cx).broken().to_vec();
+            }
+            let text = this.whole_text(cx);
             this.shared.composing.set(composing);
+            this.panel.touch();
             if this.shared.pointer.rest() {
                 cx.notify();
             }
-            let changed = *this.shared.text.borrow() != text;
-            if changed {
-                this.entered = false;
-                *this.shared.text.borrow_mut() = text.clone();
-                this.host.event(InputEvent::TextChanged(text));
-            }
+            this.text_is(text);
         });
         let panel = Panel::new(field.focus_handle(cx), cx);
-        InputWindow { host, shared, field, logo: None, chip: false, pins: false, cells: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), glowing: false, panel, panel_tree: None, panel_kept: false, entered: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, pins: false, cells: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), glowing: false, panel, panel_tree: None, panel_kept: false, entered: false, acted: false, cards: cards::Cards::default(), laid: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
     fn apply_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = self.shared.pending_text.borrow_mut().take() {
             self.field.update(cx, |f, cx| f.set_text(&text, cx));
+            self.cards.clear();
             // What a panel is opened with is told to its plug-in as entered.
             self.entered = true;
             self.shared.composing.set(false);
@@ -673,6 +695,7 @@ impl InputWindow {
         if self.shared.pointer.rest() {
             cx.notify();
         }
+        self.panel.touch();
         let m = event.keystroke.modifiers;
         let held = event.is_held;
         if self.shared.give_up_drag() {
@@ -687,6 +710,24 @@ impl InputWindow {
         } else if self.spent.as_ref() == Some(&event.keystroke.key) {
             cx.stop_propagation();
             return;
+        }
+        if !composing && !m.control && !m.alt && !m.platform && self.field.read(cx).has_lines() && self.field.read(cx).focus_handle(cx).is_focused(window) {
+            // What moves or writes among the lines of the box is its own.
+            let key = event.keystroke.key.as_str();
+            let own = match key {
+                "enter" => m.shift,
+                "up" | "down" => m.shift || self.field.update(cx, |f, _| f.has_row(key == "up", window)),
+                _ => false,
+            };
+            if own {
+                return;
+            }
+            if key == "backspace" && empty && !held && self.cards.pop() {
+                self.text_is(self.whole_text(cx));
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
         }
         if let Some(tree) = self.panel_tree.clone() {
             // The panel is open: the box or one of the panel's controls has the focus.
@@ -717,6 +758,7 @@ impl InputWindow {
                     self.entered = true;
                     self.select_entered(&tree, cx);
                 }
+                self.acted = true;
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -1131,12 +1173,35 @@ impl Render for InputWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
         self.backdrop.follow(&t, window);
+        let ground = t;
         let scale = window.scale_factor();
         let client = window.viewport_size();
         let to_px = move |v: Pixels| (f32::from(v) * scale).round() as i32;
         let mut scene = self.host.scene(to_px(client.width), to_px(client.height), scale);
+        let chat = scene.panel.as_ref().and_then(chat::talk_of);
+        // It comes up with the panel; until it is there the texts are the person's theme's.
+        let comes = scene.travel.map_or(1.0, |to| to.seen);
+        let t = if chat.is_some() && comes >= 0.5 { t.talk() } else { t };
         self.chip = scene.chip.is_some();
-        let says = if scene.chip_close || scene.covered { "" } else { PLACEHOLDER };
+        self.take_lines(scene.takes_lines, cx);
+        let says = match chat {
+            Some(_) if self.cards.is_empty() => "问点什么",
+            Some(_) => "接着写你的问题",
+            None if scene.chip_close || scene.covered => "",
+            None => PLACEHOLDER,
+        };
+        if let Some(chat) = chat.filter(|c| c.begins) {
+            let several = chat.faces.len() > 1;
+            scene.footer.says = several.then(|| ("← →".into(), "换一家".into()));
+        }
+        let line_count = if scene.takes_lines { self.field.update(cx, |f, _| f.rows(window)).min(cards::MOST_LINES) } else { 1 };
+        let more = (line_count - 1) as f32 * cards::LINE + if self.cards.shows() { cards::ROW } else { 0.0 };
+        let input_height = INPUT_HEIGHT + more;
+        if scene.takes_lines && !std::mem::replace(&mut self.laid, true) {
+            // How many lines there are is known once they were drawn in their width.
+            window.request_animation_frame();
+        }
+        self.laid &= scene.takes_lines;
         self.field.update(cx, |f, cx| f.set_placeholder(says, cx));
         // The panel's state follows the tree; a control that went takes the focus back to the box, and a panel that
         // closed leaves nothing behind.
@@ -1161,10 +1226,18 @@ impl Render for InputWindow {
                 }
             }
         }
+        let taken = match &scene.panel {
+            Some(p) => self.panel.sync_talk(p, chat::Around { wide: client.width.into(), high: client.height.into(), top: input_height }, scene.still, window),
+            None => false,
+        };
+        if taken {
+            self.empty_box(cx);
+        }
         if scene.travel.is_some() {
             let host = self.host.clone();
             window.on_next_frame(move |_, _| host.event(InputEvent::Frame));
         }
+        let sky = scene.panel.as_ref().and_then(|p| self.panel.sky(p, scene.still, &t));
         let panel = scene.panel.as_ref().map(|p| self.panel.render(p, scene.still, &self.host, &t, window, cx));
         let width = f32::from(client.width);
         if std::mem::replace(&mut self.pins_stamp, scene.pins_stamp) != scene.pins_stamp {
@@ -1275,8 +1348,10 @@ impl Render for InputWindow {
             (None, Some(says), _) => Some(bar::hint(&t, "", &says, None, spare.max(0.0))),
             (None, None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref(), widest.min(spare).max(0.0))),
         };
-        let moving = gauges.iter().filter_map(|g| glow::pace(g.glow, scene.still)).chain(scene.panel.as_ref().and_then(|p| glows(&p.tree.root, scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.sound_pace(scene.still))).min();
-        if let Some(after) = moving {
+        let moving = gauges.iter().filter_map(|g| glow::pace(g.glow, scene.still)).chain(scene.panel.as_ref().and_then(|p| glows(&p.tree.root, scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.sound_pace(scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.talk_pace(scene.still))).min();
+        if moving == Some(std::time::Duration::ZERO) {
+            window.request_animation_frame();
+        } else if let Some(after) = moving {
             self.glow_on(after, cx);
         }
         let gauge_row = (!gauges.is_empty()).then(|| {
@@ -1408,12 +1483,13 @@ impl Render for InputWindow {
 
         let logo_host = self.host.clone();
         let chip_host = self.host.clone();
-        let input_row = bar::row()
+        let cards = self.cards.shows().then(|| self.cards(&t, cx));
+        let input_row = bar::row(more)
             // Nothing under the row in a window that is the row alone, or over the tray, which has an edge of its own.
-            .when(!lines.is_empty() && !self.pins || panel.is_some(), |d| d.child(glass::hairline(&t, MARGIN).bottom_0()))
+            .when(!lines.is_empty() && !self.pins || panel.is_some(), |d| d.child(glass::hairline(&t, if sky.is_some() { 0.0 } else { MARGIN }).bottom_0()))
             .children(logo.map(|p| bar::logo(&p, move || logo_host.event(InputEvent::LogoClicked))))
             .children(scene.chip.as_ref().map(|label| bar::chip(&t, label, scene.chip_close.then_some(move || chip_host.event(InputEvent::ChipClosed)))))
-            .child(bar::field(&t, &self.field, cx))
+            .child(bar::field(&t, &self.field, line_count, cards, cx))
             .children(hint)
             .children(gauge_row);
 
@@ -1448,7 +1524,13 @@ impl Render for InputWindow {
             .font_family(UI_FONT)
             .text_color(t.text)
             .capture_key_down(cx.listener(Self::on_key))
-            .child(glass::ground(&t))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                // It may be on what the text is for.
+                this.acted = true;
+                this.panel.touch();
+            }))
+            .child(glass::ground(&ground))
+            .children(sky.map(|sky| div().absolute().top_0().left_0().size_full().opacity(comes).child(sky)))
             .child(mouse)
             .child(input_row)
             // As much of it as there is over the bar, which stays at the window's edge while that moves.
@@ -1458,7 +1540,7 @@ impl Render for InputWindow {
                         .flex()
                         .flex_col()
                         .map(|d| match scene.travel {
-                            Some(to) => d.w(px(to.width_px as f32 / scale)).h(px((to.height_px as f32 / scale - INPUT_HEIGHT - footer::HEIGHT).max(0.0))).opacity(to.seen),
+                            Some(to) => d.w(px(to.width_px as f32 / scale)).h(px((to.height_px as f32 / scale - input_height - footer::HEIGHT).max(0.0))).opacity(to.seen),
                             None => d.size_full(),
                         })
                         .children(panel)
@@ -2341,12 +2423,13 @@ mod tests {
         least: Cell<f32>,
         /// The room of a large panel.
         room: Cell<Option<f32>>,
+        lines: Cell<bool>,
         events: RefCell<Vec<InputEvent>>,
     }
 
     impl PanelHost {
         fn open(tree: Tree) -> Rc<PanelHost> {
-            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), pictures: RefCell::default(), gauges: RefCell::default(), covered: Cell::new(false), no_room: Cell::new(false), travel: Cell::new(None), least: Cell::new(0.0), room: Cell::new(None), events: RefCell::new(Vec::new()) })
+            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), pictures: RefCell::default(), gauges: RefCell::default(), covered: Cell::new(false), no_room: Cell::new(false), travel: Cell::new(None), least: Cell::new(0.0), room: Cell::new(None), lines: Cell::new(false), events: RefCell::new(Vec::new()) })
         }
 
         /// The panel's events told since the last call.
@@ -2364,6 +2447,7 @@ mod tests {
             let covered = self.covered.get();
             let tree = self.tree.borrow().clone().filter(|_| !covered);
             Scene {
+                takes_lines: self.lines.get(),
                 lines: vec![Line::Status("no panel".into())],
                 extent: Extent::default(),
                 chip: tree.as_ref().map(|_| "插件".to_string()),
@@ -3801,6 +3885,163 @@ mod tests {
         host.room.set(None);
         redraw(cx, &view, window);
         assert_eq!(drawn(cx, "list").size.height, px(6.0 * 44.0 + 2.0));
+    }
+
+    /// A talk with `asked` questions, of which `taken` were taken from the box.
+    fn talk(who: &str, asked: usize, taken: u32) -> Tree {
+        let colours = pui::ChatColours { ground: [219, 230, 255], lights: [[120, 168, 255]; 4], edge: [[66, 133, 244]; 4] };
+        let options: Vec<RowButton> = ["a", "b", "c"].map(|id| RowButton { id: id.into(), label: id.into() }).into();
+        let faces = options.iter().map(|o| pui::ChatFace { option: o.id.clone(), picture: None, colours }).collect();
+        let text = |id: String, text: &str| node(&id, Kind::Text { text: text.into(), style: TextStyle::Body });
+        let mut children = vec![
+            node("who", Kind::Choice { label: String::new(), options: options.clone(), chosen: who.into(), enabled: true, arrows: true }),
+            node("model", Kind::Select { label: String::new(), options, chosen: "a".into(), placeholder: String::new(), enabled: true }),
+        ];
+        let mut turns = Vec::new();
+        for i in 0..asked {
+            children.push(text(format!("q{i}"), &"很长的问题\n".repeat(20)));
+            children.push(text(format!("a{i}"), &"回答\n".repeat(30)));
+            turns.push(pui::ChatTurn { question: format!("q{i}"), answer: vec![format!("a{i}")] });
+        }
+        children.push(text("does".into(), "按 Enter 提问"));
+        children.push(node("do", Kind::Actions { actions: vec![action("ask", "", true)] }));
+        let group = pui::ChatGroup { from: "r1".into(), label: "今天".into() };
+        let chat = pui::Chat { who: "who".into(), faces, model: "model".into(), groups: vec![group], open: "r1".into(), waiting: vec!["r2".into()], turns, begins: asked == 0, busy: false, taken };
+        children.push(node("chat", Kind::Chat(Box::new(chat))));
+        let rows = (0..30).map(|i| row(&format!("r{i}"), &format!("第 {i} 行"), &[])).collect();
+        let tree = Tree { root: node("root", Kind::Row { children: vec![node("list", Kind::List { rows }), node(&format!("talk.{who}"), Kind::Column { children })] }) };
+        tree.check().expect("a tree");
+        tree
+    }
+
+    fn type_in(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, text: &str) {
+        gpui::VisualTestContext::from_window(window, cx).simulate_input(text);
+    }
+
+    fn talk_window(cx: &mut TestAppContext) -> (Rc<PanelHost>, Rc<Shared>, Entity<InputWindow>, gpui::AnyWindowHandle) {
+        let host = PanelHost::open(talk("b", 0, 0));
+        host.room.set(Some(500.0));
+        host.lines.set(true);
+        let (shared, view, window) = panel_window(cx, host.clone());
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(gpui::size(px(980.0), px(640.0)));
+        redraw(cx, &view, window);
+        host.events.borrow_mut().clear();
+        (host, shared, view, window)
+    }
+
+    #[gpui::test]
+    fn a_talk_has_the_signs_in_the_middle_and_then_the_last_question_at_the_top(cx: &mut TestAppContext) {
+        let (host, _shared, view, window) = talk_window(cx);
+        let drawn = |cx: &mut TestAppContext, id: &str| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap_or_else(|| panic!("{id} was drawn"));
+        let sign = |cx: &mut TestAppContext, id: &str| drawn(cx, &format!("who/{id}/sign")).center();
+        let (a, b, c) = (sign(cx, "a"), sign(cx, "b"), sign(cx, "c"));
+        let list = drawn(cx, "list");
+        assert!(a.x < b.x && b.x < c.x && (b.x - a.x - (c.x - b.x)).abs() < px(1.0) && b.x > list.right() + px(300.0), "{a:?} {b:?} {c:?} {list:?}");
+        assert!(list.top() > px(INPUT_HEIGHT) && list.bottom() < px(640.0 - footer::HEIGHT), "the list is under the input row");
+
+        // The arrows are for whom to ask, and a press on a sign too.
+        cx.simulate_keystrokes(window, "right");
+        let chosen = |id: &str| [PanelEvent::Component(pui::Event::Chosen { id: "who".into(), option: id.into() })];
+        assert_eq!(host.told(), chosen("c"));
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(a, Modifiers::none());
+        assert_eq!(host.told(), chosen("a"));
+        assert!(box_focused(cx, &view, window));
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(centre_of(cx, &view, "list/r3"), Modifiers::none());
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowClicked { list: "list".into(), row: "r3".into() })]);
+        assert!(box_focused(cx, &view, window));
+
+        // Another talk is seen at once from its last question on.
+        host.tree.replace(Some(Rc::new(talk("c", 3, 0))));
+        for _ in 0..4 {
+            redraw(cx, &view, window);
+        }
+        let (panel, last, first) = (view.read_with(cx, |v, _| v.panel.view_bounds()), drawn(cx, "q2"), drawn(cx, "q0"));
+        assert!((last.top() - panel.top()).abs() < px(24.0), "{last:?} {panel:?}");
+        assert!(first.bottom() < panel.top(), "the older ones are above");
+        // The long one is cut short until it is pressed.
+        let more = centre_of(cx, &view, "q2/whole");
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(more, Modifiers::none());
+        redraw(cx, &view, window);
+        assert!(drawn(cx, "q2").size.height > last.size.height + px(100.0));
+    }
+
+    /// The box of a plug-in that takes line breaks: it grows, a long text that is pasted is a card, and all of it is gone
+    /// when the question is.
+    #[gpui::test]
+    fn the_box_of_a_talk_has_lines_and_cards(cx: &mut TestAppContext) {
+        let (host, shared, view, window) = talk_window(cx);
+        let typed = |host: &PanelHost| host.events.borrow_mut().drain(..).filter_map(|e| if let InputEvent::TextChanged(t) = e { Some(t) } else { None }).next_back();
+        let top = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panel.drawn("list")).expect("the list").top();
+        let one = top(cx);
+        type_in(cx, window, "一");
+        cx.simulate_keystrokes(window, "shift-enter");
+        type_in(cx, window, "二");
+        redraw(cx, &view, window);
+        assert_eq!(typed(&host).as_deref(), Some("一\n二"));
+        assert_eq!(top(cx), one + px(cards::LINE));
+        // Up is the box's while there is a line to go to.
+        cx.simulate_keystrokes(window, "up");
+        assert!(host.told().is_empty() && box_focused(cx, &view, window));
+
+        let long: String = (0..12).map(|i| format!("    第 {i} 行\n")).collect();
+        cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(long.clone())));
+        cx.simulate_keystrokes(window, "ctrl-v");
+        redraw(cx, &view, window);
+        assert_eq!(typed(&host), Some(format!("{long}\n\n一\n二")));
+        assert_eq!(top(cx), one + px(cards::LINE + cards::ROW));
+        // Pressed, it is in the box, which shows six lines of it.
+        let mut visual = gpui::VisualTestContext::from_window(window, cx);
+        let card = visual.debug_bounds("ft-card-0").expect("the card");
+        visual.simulate_click(card.center() - point(px(20.0), px(0.0)), Modifiers::none());
+        redraw(cx, &view, window);
+        assert_eq!(top(cx), one + px(5.0 * cards::LINE));
+        assert!(typed(&host).is_some_and(|t| t.contains("第 11 行") && t.starts_with('一')));
+
+        // The question went: the box is empty.
+        cx.simulate_keystrokes(window, "enter");
+        host.events.borrow_mut().clear();
+        host.tree.replace(Some(Rc::new(talk("b", 1, 1))));
+        redraw(cx, &view, window);
+        redraw(cx, &view, window);
+        assert_eq!(typed(&host).as_deref(), Some(""));
+        assert_eq!((shared.text.borrow().as_str(), top(cx)), ("", one));
+        // What is typed after the press stays.
+        type_in(cx, window, "三");
+        cx.simulate_keystrokes(window, "enter");
+        type_in(cx, window, "四");
+        host.tree.replace(Some(Rc::new(talk("b", 2, 2))));
+        redraw(cx, &view, window);
+        assert_eq!(shared.text.borrow().as_str(), "三四");
+
+        // A card alone goes with Backspace.
+        set_text(cx, &shared, &view, window, "");
+        cx.simulate_keystrokes(window, "ctrl-v");
+        assert_eq!(shared.text.borrow().as_str(), long);
+        cx.simulate_keystrokes(window, "backspace");
+        assert_eq!(shared.text.borrow().as_str(), "");
+    }
+
+    /// What was pasted before the plug-in is open has its breaks when it is, and is a card where it is long.
+    #[gpui::test]
+    fn a_text_pasted_before_keeps_its_lines(cx: &mut TestAppContext) {
+        let host = PanelHost::open(talk("b", 0, 0));
+        let (shared, view, window) = panel_window(cx, host.clone());
+        let long: String = (0..12).map(|i| format!("第 {i} 行\n")).collect();
+        cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(long.clone())));
+        type_in(cx, window, "ai 看看 ");
+        cx.simulate_keystrokes(window, "ctrl-v");
+        let is = shared.text.borrow().clone();
+        assert!(!is.contains('\n') && is.contains("第 11 行"));
+        let whole = shared.pasted.borrow().restore(is.trim_start_matches("ai ").trim());
+        assert_eq!(whole, format!("看看 {}", long.trim_end()));
+        // The host opens the plug-in with it.
+        view.update(cx, |v, cx| v.field.update(cx, |f, cx| f.set_text(&whole, cx)));
+        *shared.text.borrow_mut() = whole;
+        host.room.set(Some(500.0));
+        host.lines.set(true);
+        redraw(cx, &view, window);
+        assert_eq!(shared.text.borrow().as_str(), format!("{}\n\n看看", long.trim_end()));
+        assert_eq!(view.read_with(cx, |v, cx| v.field.read(cx).text().to_string()), "看看");
     }
 
     /// Fix round 1, item 6: a long panel scrolls to the control Tab moves to, so the button below the fold is in

@@ -261,6 +261,7 @@ fn as_manifest(e: &EntryFile) -> Manifest {
         panel: e.panel,
         background: e.background,
         large: false,
+        lines: false,
         gauges: false,
         strip: false,
         hosted: false,

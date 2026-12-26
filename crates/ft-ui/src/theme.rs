@@ -144,6 +144,32 @@ impl Theme {
         *cx.global::<Theme>()
     }
 
+    /// The theme of a talk, whose ground has the colours of the one that is asked: dark texts on light, whatever the
+    /// person's theme is. High contrast stays what it is.
+    pub(crate) fn talk(self) -> Theme {
+        if self.high_contrast {
+            return self;
+        }
+        let system = ft_prefs_core::palette::System { dark: false, high_contrast: None, transparency: false };
+        let ink = ft_prefs_core::prefs::Accent::Custom(Rgb(40, 40, 48));
+        let light = Theme::from(Palette::resolve(ft_prefs_core::prefs::ThemeMode::Light, ink, system));
+        let hex = |c: u32| gpui::rgb(c);
+        Theme {
+            text: hex(0x16161a),
+            secondary: hex(0x32323a),
+            mark: hex(0x0f347e),
+            warning: hex(0x7c0d0d),
+            disabled: hex(0x3a3a44),
+            raised: white().opacity(0.5),
+            hover: white().opacity(0.4),
+            raised_hover: white().opacity(0.78),
+            edge: black().opacity(0.08),
+            line: black().opacity(0.09),
+            glint: white().opacity(0.6),
+            ..light
+        }
+    }
+
     /// The colours of a text field.
     pub(crate) fn field(&self) -> FieldColours {
         // The system's highlight is opaque and has a text colour of its own.
