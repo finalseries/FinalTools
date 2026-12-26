@@ -20,6 +20,8 @@ const TITLE: f32 = 26.0;
 const ITEM: f32 = 44.0;
 const AMOUNT: f32 = 22.0;
 const GAP: f32 = 4.0;
+/// The widest a button is: two of them leave room for the title.
+const BUTTON: f32 = 104.0;
 /// It scrolls from this height on.
 const MOST: f32 = 340.0;
 
@@ -49,6 +51,11 @@ impl ListWindow {
         ListWindow { host, rounded, slides: Slides::default(), set: Default::default(), scroll: ScrollHandle::new(), backdrop: Backdrop::default() }
     }
 
+    #[cfg(test)]
+    pub(super) fn bars(&self) -> Vec<String> {
+        self.slides.names()
+    }
+
     fn item(&self, i: &Item, plugin: &str, came: Instant, colour: Hsla, t: &Theme, cx: &mut Context<Self>) -> Div {
         let mark = i.on.then(|| {
             let check = glyph(ft_plugin_core::strip::Icon::Check);
@@ -61,6 +68,7 @@ impl ListWindow {
                 .id(SharedString::from(name.clone()))
                 .debug_selector(move || name)
                 .flex_none()
+                .max_w(px(BUTTON))
                 .h(px(24.0))
                 .px(px(9.0))
                 .flex()
@@ -71,7 +79,7 @@ impl ListWindow {
                 .cursor_pointer()
                 .hover(|s| glass::lit(s, t, t.raised_hover))
                 .on_click(move |_, _, _| host.event(StripEvent::Did { plugin: plugin.clone(), act: act.clone() }))
-                .child(SharedString::from(b.label.clone()))
+                .child(one_line(b.label.clone()))
         });
         let head = div()
             .h(px(ITEM))
@@ -118,6 +126,7 @@ impl Render for ListWindow {
         self.backdrop.follow(&t, window);
         let root = div().relative().size_full().font_family(UI_FONT).text_color(t.text).child(glass::ground(&t));
         let Some(shown) = self.host.shown() else { return root };
+        self.slides.drawn_anew();
         let strip = shown.strip.clone();
         let Some(choice) = strip.choice.as_ref() else { return root };
         if self.set.0.is_some_and(|came| came != shown.came) && choice.items.iter().all(|i| self.slides.held(&i.id).is_none()) {

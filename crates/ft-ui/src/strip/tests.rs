@@ -120,10 +120,80 @@ fn a_button_says_what_it_does_while_the_pointer_is_on_it(cx: &mut TestAppContext
     let (view, cx) = strip_window(cx, &host, 640.0);
     let at = cx.debug_bounds("ft-strip-next").unwrap().center();
     cx.simulate_mouse_move(at, None, Modifiers::none());
-    assert_eq!(view.read_with(cx, |v, _| v.says.clone()).as_deref(), Some("按next"));
+    let over = |cx: &mut VisualTestContext| view.read_with(cx, |v, _| v.over.clone());
+    assert_eq!(over(cx).as_deref(), Some("ft-strip-next"));
     let away = cx.debug_bounds("ft-strip-title").unwrap().center();
     cx.simulate_mouse_move(away, None, Modifiers::none());
-    assert_eq!(view.read_with(cx, |v, _| v.says.clone()), None);
+    assert_eq!(over(cx), None);
+    // Called something else under the pointer it still goes with it, and with the button.
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    let mut other = song();
+    other.buttons[2].label = "别的".into();
+    show(&host, &view, cx, other);
+    assert_eq!(over(cx).as_deref(), Some("ft-strip-next"));
+    cx.simulate_mouse_move(away, None, Modifiers::none());
+    assert_eq!(over(cx), None);
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    let mut fewer = song();
+    fewer.buttons.clear();
+    show(&host, &view, cx, fewer);
+    assert_eq!(over(cx), None);
+}
+
+/// The plug-in sent this now.
+fn show<V: Render>(host: &Rc<Fake>, view: &gpui::Entity<V>, cx: &mut VisualTestContext, strip: Strip) {
+    let next = Shown { strip: Arc::new(strip), came: cx.executor().now(), ..host.shown.borrow().clone().unwrap() };
+    *host.shown.borrow_mut() = Some(next);
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_song_that_changes_sooner_does_not_wait_for_the_one_before(cx: &mut TestAppContext) {
+    let far = Strip { lines: vec![Line { at: 60_000, text: "很久以后".into() }], progress: Some(Progress { moves: true, ..Progress::default() }), ..song() };
+    let host = host(cx, far);
+    let (view, cx) = strip_window(cx, &host, 640.0);
+    show(&host, &view, cx, song());
+    cx.executor().advance_clock(Duration::from_millis(2_100));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.line.1.to_string()), "第一句");
+}
+
+#[gpui::test]
+fn nothing_is_drawn_any_more_once_it_is_at_its_end(cx: &mut TestAppContext) {
+    let late = Strip { lines: vec![Line { at: 3_001, text: "太晚".into() }], progress: Some(Progress { of: 3_000, moves: true, ..Progress::default() }), ..song() };
+    let host = host(cx, late);
+    let (view, cx) = strip_window(cx, &host, 640.0);
+    for _ in 0..10 {
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+    }
+    assert_eq!(view.read_with(cx, |v, _| (v.due.0, v.line.1.to_string())), (None, "专辑".to_string()));
+}
+
+#[gpui::test]
+fn a_bar_that_is_held_is_let_go_of_when_something_else_plays(cx: &mut TestAppContext) {
+    let host = host(cx, song());
+    let (view, cx) = strip_window(cx, &host, 640.0);
+    let bar = cx.debug_bounds("ft-strip-progress").unwrap();
+    let half = bar.center();
+    let next = || Strip { title: "下一首".into(), progress: Some(Progress { of: 200_000, ..song().progress.unwrap() }), ..song() };
+    cx.simulate_mouse_down(half, MouseButton::Left, Modifiers::none());
+    show(&host, &view, cx, next());
+    cx.simulate_mouse_up(half, MouseButton::Left, Modifiers::none());
+    assert_eq!(host.acts(), []);
+    // Nor when it is let go before that was drawn. The same song told again takes nothing out of the hand.
+    show(&host, &view, cx, song());
+    cx.simulate_mouse_down(half, MouseButton::Left, Modifiers::none());
+    show(&host, &view, cx, song());
+    host.shown.borrow_mut().as_mut().unwrap().strip = Arc::new(next());
+    cx.simulate_mouse_up(half, MouseButton::Left, Modifiers::none());
+    assert_eq!(host.acts(), []);
+    show(&host, &view, cx, song());
+    cx.simulate_mouse_down(half, MouseButton::Left, Modifiers::none());
+    show(&host, &view, cx, song());
+    cx.simulate_mouse_up(half, MouseButton::Left, Modifiers::none());
+    assert_eq!(host.acts().len(), 1);
 }
 
 #[gpui::test]
@@ -193,4 +263,23 @@ fn a_long_list_scrolls() {
     let of = |n: usize| list_height(&Choice { label: "a".into(), title: String::new(), items: (0..n).map(|k| Item { id: k.to_string(), title: "a".into(), ..Item::default() }).collect() });
     assert!(of(0) > 0.0 && of(1) < of(2) && of(2) < of(5));
     assert_eq!(of(20), of(64));
+}
+
+#[gpui::test]
+fn long_words_leave_every_button_in_the_list_and_bars_that_went_are_forgotten(cx: &mut TestAppContext) {
+    let long = |id: &str| ItemButton { id: id.into(), label: "很长".repeat(16) };
+    let item = |id: &str| Item { id: id.into(), title: "很长的名字".repeat(9), amount: Some(Amount { value: 1, text: String::new() }), buttons: vec![long("x"), long("y")], ..Item::default() };
+    let with = |id: &str| Strip { choice: Some(Choice { items: vec![item(id)], ..song().choice.unwrap() }), ..song() };
+    let host = host(cx, with("a"));
+    cx.update(crate::theme::install);
+    let of = host.clone();
+    let (view, cx) = cx.add_window_view(|_, _| list::ListWindow::new(of, Rc::default()));
+    cx.simulate_resize(size(px(LIST_WIDTH), px(200.0)));
+    cx.run_until_parked();
+    let (x, y) = (cx.debug_bounds("ft-strip-a-x").unwrap(), cx.debug_bounds("ft-strip-a-y").unwrap());
+    assert!(x.left() > px(40.0) && x.right() <= y.left() && y.right() < px(LIST_WIDTH - 10.0), "{x:?} {y:?}");
+    for id in ["b", "c"] {
+        show(&host, &view, cx, with(id));
+    }
+    assert_eq!(view.read_with(cx, |v, _| v.bars()), ["c"]);
 }

@@ -35,6 +35,21 @@ impl Slides {
         self.held.borrow().as_ref().filter(|h| h.of == name).map(|h| h.part)
     }
 
+    #[cfg(test)]
+    pub(super) fn names(&self) -> Vec<String> {
+        self.frames.borrow().keys().cloned().collect()
+    }
+
+    /// Lets go of bar `name` where it is, and tells nobody.
+    pub(super) fn forget(&self, name: &str) {
+        self.held.borrow_mut().take_if(|h| h.of == name);
+    }
+
+    /// The window's bars are about to be drawn: those of before that do not come again are forgotten.
+    pub(super) fn drawn_anew(&self) {
+        self.frames.borrow_mut().clear();
+    }
+
     fn part(&self, name: &str, x: Pixels) -> Option<f32> {
         let frames = self.frames.borrow();
         let b = frames.get(name)?;

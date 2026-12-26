@@ -134,12 +134,20 @@ impl Remote {
         self.send(&FromPlugin::Gauges { gauges }, &icons);
     }
 
+    /// Whether this FinalTools shows a strip ([`Remote::strip`]): one from before there were any does not, and nothing has to be
+    /// kept ready for it.
+    pub fn takes_strip(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_strip());
+        #[cfg(not(windows))]
+        true
+    }
+
     /// What the plug-in shows over the input window, replacing what it showed before, with its picture (PNG or JPEG, 104 pixels
     /// wide for a 200 % screen) or none, whose length is filled in here; `None` takes the strip away. Passed over by a FinalTools
     /// from before there were any.
     pub fn strip(&self, strip: Option<(&[u8], Strip)>) {
-        #[cfg(windows)]
-        if self.link().is_some_and(|l| !l.takes_strip()) {
+        if !self.takes_strip() {
             return;
         }
         let picture = strip.as_ref().map_or(&[][..], |(picture, _)| picture);

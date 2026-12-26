@@ -188,11 +188,21 @@ pub struct StripWindow {
     sought: Option<(Instant, u32, Instant)>,
     /// The second line, and the one it took the place of. The number tells a change of them from the next.
     line: (usize, SharedString, Option<SharedString>),
-    /// What the button under the pointer does.
-    says: Option<SharedString>,
-    /// The next picture of what moves is on its way.
-    ticking: bool,
+    /// The button under the pointer: what it does is said as it is called now.
+    over: Option<SharedString>,
+    /// When it is drawn next by itself, and the number of that timer: a sooner one takes its place.
+    due: (Option<Instant>, usize),
+    /// What the progress is of. Of another one nothing is held or put elsewhere any more.
+    about: About,
     backdrop: Backdrop,
+}
+
+/// The plug-in, the title and what stands beside it, and the length.
+type About = (String, String, String, u32);
+
+fn about(shown: &Shown) -> About {
+    let s = &shown.strip;
+    (shown.plugin.clone(), s.title.clone(), s.detail.clone(), s.progress.map_or(0, |p| p.of))
 }
 
 /// `m:ss`, or `h:mm:ss`.
@@ -221,6 +231,8 @@ fn glyph(icon: Icon) -> &'static str {
     }
 }
 
+/// No plug-in's button has it: an id has no space.
+const EXPAND_ID: &str = "ft-strip expand";
 const EXPAND: &str = "\u{E740}";
 const DOWN: &str = "\u{E70D}";
 
@@ -230,19 +242,24 @@ fn one_line(text: impl Into<SharedString>) -> Div {
 
 impl StripWindow {
     fn new(host: Rc<dyn StripHost>, rounded: Rc<Cell<bool>>) -> StripWindow {
-        StripWindow { host, rounded, slides: Slides::default(), sought: None, line: Default::default(), says: None, ticking: false, backdrop: Backdrop::default() }
+        StripWindow { host, rounded, slides: Slides::default(), sought: None, line: Default::default(), over: None, due: (None, 0), about: Default::default(), backdrop: Backdrop::default() }
     }
 
     /// Draws once more in a moment. A hidden window is not drawn, so nothing goes on there.
     fn tick(&mut self, after: Duration, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.ticking, true) {
+        let at = cx.background_executor().now() + after;
+        if self.due.0.is_some_and(|due| due <= at) {
             return;
         }
+        self.due = (Some(at), self.due.1 + 1);
+        let number = self.due.1;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(after).await;
             let _ = this.update(cx, |this, cx| {
-                this.ticking = false;
-                cx.notify();
+                if this.due.1 == number {
+                    this.due.0 = None;
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -265,10 +282,10 @@ impl StripWindow {
     }
 
     /// A round button that says what it does in the second line while the pointer is on it.
-    fn button(&self, id: impl Into<gpui::ElementId>, label: &str, icon: impl IntoElement, (side, font): (f32, f32), t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let says = SharedString::from(label.to_string());
+    fn button(&self, id: impl Into<SharedString>, icon: impl IntoElement, (side, font): (f32, f32), t: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = id.into();
         div()
-            .id(id)
+            .id(id.clone())
             .flex_none()
             .size(px(side))
             .flex()
@@ -281,9 +298,9 @@ impl StripWindow {
             .child(icon.into_element())
             .on_hover(cx.listener(move |this, on: &bool, _, cx| {
                 if *on {
-                    this.says = Some(says.clone());
-                } else if this.says.as_ref() == Some(&says) {
-                    this.says = None;
+                    this.over = Some(id.clone());
+                } else if this.over.as_ref() == Some(&id) {
+                    this.over = None;
                 }
                 cx.notify();
             }))
@@ -300,7 +317,7 @@ impl StripWindow {
             glyph(b.icon).into_any_element()
         };
         let (host, plugin, id, enabled, hover) = (self.host.clone(), plugin.to_string(), b.id.clone(), b.enabled, t.hover);
-        self.button(SharedString::from(name.clone()), &b.label, sign, of, t, cx)
+        self.button(name.clone(), sign, of, t, cx)
             .debug_selector(move || name)
             .when(b.strong, |d| d.bg(t.text).text_color(t.background))
             .when(!enabled, |d| if t.high_contrast { d.text_color(t.disabled) } else { d.opacity(0.35) })
@@ -336,18 +353,26 @@ impl Render for StripWindow {
         self.backdrop.follow(&t, window);
         let root = div().relative().size_full().font_family(UI_FONT).text_color(t.text).child(glass::ground(&t));
         let Some(shown) = self.host.shown() else {
-            self.says = None;
+            self.over = None;
             return root;
         };
+        self.slides.drawn_anew();
+        let about = about(&shown);
+        if self.about != about {
+            self.slides.forget("");
+            (self.about, self.sought) = (about.clone(), None);
+        }
         let (strip, still) = (shown.strip.clone(), self.host.still());
         let now = cx.background_executor().now();
         let at = self.at(&shown, now);
-        let moves = strip.progress.is_some_and(|p| p.moves);
+        // At its end it moves no more, and what is said to come after that does not.
+        let end = strip.progress.map(|p| p.of).filter(|of| *of > 0);
+        let moves = strip.progress.is_some_and(|p| p.moves) && end.is_none_or(|end| at < end);
         let (_, line) = strip.line_at(at);
         if moves {
             // The next line on its moment, and the clock and the bar now and then.
-            let next = strip.lines.get(strip.lines.partition_point(|l| l.at <= at)).map(|l| Duration::from_millis(u64::from(l.at - at)));
-            let bar = (strip.progress.is_some_and(|p| p.of > 0)).then_some(TICK);
+            let next = strip.lines.get(strip.lines.partition_point(|l| l.at <= at)).filter(|l| end.is_none_or(|end| l.at <= end)).map(|l| Duration::from_millis(u64::from(l.at - at)));
+            let bar = end.map(|_| TICK);
             if let Some(after) = next.into_iter().chain(bar).min() {
                 self.tick(after.max(Duration::from_millis(15)), cx);
             }
@@ -376,7 +401,14 @@ impl Render for StripWindow {
                 img(ImageSource::Render(p.0.clone())).size_full().object_fit(ObjectFit::Cover).rounded(px(glass::ROW_RADIUS))
             }));
 
-        let says = self.says.clone();
+        let says = self.over.as_ref().and_then(|over| {
+            let of = |b: &&Button| over.strip_prefix("ft-strip-") == Some(b.id.as_str());
+            let button = strip.buttons.iter().find(of).map(|b| SharedString::from(b.label.clone()));
+            button.or_else(|| (over == EXPAND_ID).then(|| "展开".into()))
+        });
+        if says.is_none() {
+            self.over = None;
+        }
         let second = if let Some(says) = says {
             one_line(says).flex_1().h(px(LINE)).line_height(px(LINE)).text_size(px(SMALL)).text_color(t.secondary).into_any_element()
         } else {
@@ -447,7 +479,7 @@ impl Render for StripWindow {
                 .on_click(move |_, _, _| host.event(StripEvent::ListToggled))
         });
         let buttons: Vec<_> = strip.buttons.iter().map(|b| self.act(b, &shown.plugin, &t, cx)).collect();
-        let expand = opens(self.button("ft-strip-expand", "展开", EXPAND, (BUTTON, 12.0), &t, cx))
+        let expand = opens(self.button(EXPAND_ID, EXPAND, (BUTTON, 12.0), &t, cx))
             .debug_selector(|| "ft-strip-expand".into())
             .text_color(t.secondary)
             .hover(|s| glass::lit(s, &t, hover));
@@ -460,7 +492,8 @@ impl Render for StripWindow {
                 let now = cx.background_executor().now();
                 let at = (part * p.of as f32).round() as u32;
                 let _ = view.update(cx, |this, cx| {
-                    if done {
+                    // Something else took its place while it was held.
+                    if done && this.host.shown().is_some_and(|s| self::about(&s) == about) {
                         this.sought = Some((came, at, now));
                         host.event(StripEvent::Did { plugin: plugin.clone(), act: Act::Sought { at } });
                     }

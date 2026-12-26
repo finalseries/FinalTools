@@ -220,7 +220,8 @@ impl Echo {
     }
 
     fn show_strip(&self, host: &Host) {
-        let strip = self.strip.as_ref().map(|(title, did)| {
+        let Some((title, did)) = &self.strip else { return host.strip(None) };
+        let strip = {
             let button = |id: &str, icon, strong| strip::Button { id: id.into(), icon, label: id.into(), strong, enabled: true };
             let item = |id: &str, on: bool| Item {
                 id: id.into(),
@@ -239,9 +240,9 @@ impl Echo {
                 buttons: vec![button("back", Icon::Previous, false), button("play", Icon::Play, true), button("next", Icon::Next, false)],
                 ..Strip::default()
             }
-        });
+        };
         let picture = std::fs::read(host.data_dir().join("strip.png")).unwrap_or_else(|_| DOT.to_vec());
-        host.strip(strip.map(|s| (&picture[..], s)));
+        host.strip(Some((&picture[..], strip)));
     }
 
     /// A test command; false when nothing more is to be sent.
