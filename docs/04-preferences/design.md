@@ -472,12 +472,20 @@ The owner's request: another program that registered Alt+Space first should not 
 combination another program registered, so the switch 被其他程序占用时抢回呼出快捷键 on 快捷键 (`take_back_summon`, off by
 default) uses a low-level keyboard hook (`takeback.rs`).
 
-- **What it sees and keeps.** The hook exists only while the switch is on and the summon's row is refused as taken (at
-  start or on its return, with ERROR_HOTKEY_ALREADY_REGISTERED; any other error keeps its notice); it goes as soon as the
-  row is held again. It compares each key with that one combination, swallows the main key's press and its release when they match,
+**Against a hook of the other program (2026-12-26).** The owner reported a program that keeps Alt+Space with the switch on.
+Until then the hook was in only while the registration was refused. A program that takes the combination by a hook of its own
+registers nothing: the registration here succeeds, the page says nothing, and the press never comes. So the hook is in for as
+long as the switch is on, and it goes in again each time a modifier of the combination goes down. The system asks the
+hook put in last first, so this one is the first when the main key comes, however late the other program put its own in.
+
+- **What it sees and keeps.** The hook exists only while the switch is on and the summon's row is held here or refused as taken
+  (at start or on its return, with ERROR_HOTKEY_ALREADY_REGISTERED; any other error keeps its notice); it goes while the row is
+  left to the program in front. A press it keeps never becomes the registered hotkey's message, so one press is one summon.
+  It compares each key with that one combination, swallows the main key's press and its release when they match,
   and passes everything else on at once. Nothing is stored, counted or logged about any other key.
 - **Its own thread.** The system calls the hook on the thread that set it and drops a hook that answers late
-  (LowLevelKeyboardProc's page), so the hook has a thread with nothing else to do, and is set again every minute.
+  (LowLevelKeyboardProc's page), so the hook has a thread with nothing else to do, and is set again every minute and
+  at each press of a modifier of the combination.
   Told to end, it takes nothing more and goes once every key it kept is up, so no program gets the repeats or the
   release of a press it never saw.
 - **The foreground.** A process may take the foreground when it received the last input event (SetForegroundWindow's
@@ -488,8 +496,8 @@ default) uses a low-level keyboard hook (`takeback.rs`).
   behind the window in front.
 - **The gates stay.** 免打扰 and the no-summon list are asked before anything is swallowed: where they say no, the key
   goes to the program in front, as REQ-420 and REQ-421 ask.
-- **What it cannot do.** A program that takes the combination by a hook of its own, without registering it, leaves the
-  registration here in place, so nothing says it is taken and the hook stays out. The keys typed into a window of a program run as administrator do not reach the hook of one that
+- **What it cannot do.** Another program's hook still comes first for a combination without a modifier, when it keeps the
+  modifier's press too, or when it is put in again at the same press as this one. The keys typed into a window of a program run as administrator do not reach the hook of one that
   is not; the page says so.
 - Test builds take back only their own test hotkey, never Alt+Space.
 

@@ -154,6 +154,36 @@ fn a_taken_hotkey_is_taken_back_when_the_switch_is_on() {
     l.quit();
 }
 
+/// 抢回呼出快捷键 against a program that registers nothing and keeps the combination by a keyboard hook of its own, put in after
+/// the launcher's: the press summons, once, and that program never sees it.
+#[test]
+fn a_hotkey_another_programs_hook_keeps_is_taken_back() {
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_F9, VK_MENU, VK_SHIFT};
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("take-back-hook");
+    setup.write_settings();
+    std::fs::write(setup.data.join("preferences.json"), r#"{"v":1,"data":{"take_back_summon":true}}"#).unwrap();
+    let l = setup.start_as_written();
+    front_editor_if_needed();
+    let rival = Rival::start(VK_F9);
+    let step = |vk, up| {
+        send_keys(&[key_input(vk, up)]);
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    [VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().for_each(|vk| step(vk, false));
+    step(VK_F9, false);
+    step(VK_F9, true);
+    [VK_SHIFT, VK_MENU, VK_CONTROL].into_iter().for_each(|vk| step(vk, true));
+    l.wait_shown("the press shows the input window", |s| s.notice.is_none());
+    assert_eq!(rival.kept(), 0, "the other program's hook did not get the press");
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(l.input_window().is_some_and(is_shown), "one press is one summon: a second would have hidden it");
+    assert!(wait_until(WAIT, || Some(foreground()) == l.input_window()), "the input window has the foreground: {}", desk_report());
+    drop(rival);
+    l.quit();
+}
+
 /// The settings window is the input window grown larger: its picture has the input window's top edge and middle, with
 /// no title bar over it. Esc leads back: the input window comes up in front as the settings window goes; a close leaves
 /// neither. A size the person gave it is kept for the next time.

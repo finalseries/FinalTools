@@ -21,7 +21,7 @@ use ft_launcher_win::windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRE
 use ft_launcher_win::windows::Win32::Graphics::Gdi::ClientToScreen;
 use ft_launcher_win::windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use ft_launcher_win::windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use ft_launcher_win::windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use ft_launcher_win::windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -547,6 +547,61 @@ fn start_watch() {
         });
         let _ = rx.recv_timeout(Duration::from_secs(2));
     });
+}
+
+/// The key [`Rival`] keeps, 0 while there is none, and the presses it kept.
+static RIVAL_KEY: AtomicU64 = AtomicU64::new(0);
+static RIVAL_KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// Another program's keyboard hook that keeps one key from everyone whose hook is not before it.
+pub struct Rival {
+    thread: u32,
+}
+
+unsafe extern "system" fn on_rival_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 {
+        // SAFETY: the system passes a KBDLLHOOKSTRUCT for this hook.
+        let k = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
+        if u64::from(k.vkCode) == RIVAL_KEY.load(Ordering::SeqCst) {
+            RIVAL_KEPT.fetch_add(1, Ordering::SeqCst);
+            return LRESULT(1);
+        }
+    }
+    // SAFETY: passing the event on unchanged.
+    unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+impl Rival {
+    pub fn start(vk: VIRTUAL_KEY) -> Rival {
+        RIVAL_KEPT.store(0, Ordering::SeqCst);
+        RIVAL_KEY.store(u64::from(vk.0), Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: a hook owned by this thread, which pumps messages for it until it is told to end.
+            unsafe {
+                let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_rival_key), None, 0).expect("the other hook");
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                let _ = tx.send(GetCurrentThreadId());
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        });
+        Rival { thread: rx.recv_timeout(Duration::from_secs(2)).expect("the other hook is in") }
+    }
+
+    /// The key's events it kept.
+    pub fn kept(&self) -> u64 {
+        RIVAL_KEPT.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Rival {
+    fn drop(&mut self) {
+        RIVAL_KEY.store(0, Ordering::SeqCst);
+        // SAFETY: a message with no pointers to a thread this value started.
+        let _ = unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ input

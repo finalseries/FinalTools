@@ -4252,13 +4252,15 @@ fn take_back_aim(block: ft_prefs_core::dnd::Block) {
     });
 }
 
-/// The hook in or out: in while the switch is on and another program holds the summon's combination. Which combination
-/// it takes is the next evaluation's to say.
+/// The hook in or out: in while the switch is on and the summon's combination is ours or another program's. Ours too: a
+/// program that takes it by a hook of its own leaves the registration here as it is. Which combination it takes is the next
+/// evaluation's to say.
 fn take_back_follow() {
     let Some((on, has)) = with(|a| {
         // Refused for any other cause, the row keeps its notice and the hook stays out.
         let taken = a.table.refusal(HotkeySlot::Summon).is_some_and(|e| e.code == windows::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED.0);
-        (a.prefs.take_back_summon && taken, a.take_back.is_some())
+        let ours = matches!(a.table.row(HotkeySlot::Summon).status, RowStatus::Registered(_));
+        (a.prefs.take_back_summon && (ours || taken), a.take_back.is_some())
     }) else {
         return;
     };

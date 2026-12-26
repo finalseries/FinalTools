@@ -1,6 +1,11 @@
-//! 抢回呼出快捷键 (off by default): when another program holds the summon hotkey, a low-level keyboard hook sees the
+//! 抢回呼出快捷键 (off by default): when another program takes the summon hotkey, a low-level keyboard hook sees the
 //! combination first, keeps it from that program and tells the launcher's window. The hook exists only while the person
-//! has the switch on and the combination could not be registered; it compares each key-down with one combination and stores, logs and passes on nothing else.
+//! has the switch on; it compares each key-down with one combination and stores, logs and passes on nothing else.
+//!
+//! It is in whether or not the combination could be registered here: a program that takes it by a hook of its own registers
+//! nothing, so the registration succeeds and its message never comes. The system asks the hook that was put in last first, so
+//! this one is put in again each time a modifier of the combination goes down ([`leads`]): it is the first by the time the main
+//! key comes, whenever the other program put its own in.
 //!
 //! How the window is told: the hook posts [`WM_TAKEN`]. That alone would bring the window up without the keyboard: a
 //! process may take the foreground when it "received the last input event"
@@ -23,9 +28,9 @@
 //! - The same page: a key's asynchronous state is not yet updated inside the procedure. That is the key of the event;
 //!   the modifiers went down in earlier events, so theirs is read with `GetAsyncKeyState`.
 //!
-//! Named limits: a window of an elevated program gives this program's hook no keys, and another program's hook may still
-//! come first. A program that takes the combination by a hook of its own, without registering it, is not seen: the
-//! registration here succeeds then, and this hook stays out.
+//! Named limits: a window of an elevated program gives this program's hook no keys. Another program's hook may still come
+//! first for a combination without a modifier, when it keeps the modifier's press too, or when it goes in again at the same
+//! press as this one does.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -39,11 +44,11 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use ft_prefs_core::table::{HotkeyId, Registrar};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_F13,
-    VK_F24, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    VK_F24, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, KillTimer, PostMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION,
-    HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_SYSKEYDOWN, WM_TIMER,
+    CallNextHookEx, GetMessageW, KillTimer, PeekMessageW, PostMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION,
+    HHOOK, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_SYSKEYDOWN, WM_TIMER,
 };
 
 use crate::util::log;
@@ -65,6 +70,8 @@ const MARK: usize = 0x4654_524C;
 const AGAIN_MS: u32 = 60_000;
 /// To the hook's thread: take nothing more, and go once the keys kept so far are up.
 const WM_END: u32 = WM_APP + 1;
+/// To the hook's thread: a modifier of the combination went down, so the hook goes in again, before all others.
+const WM_FIRST: u32 = WM_APP + 2;
 const ENDING_MS: u32 = 50;
 /// A kept key that is held repeats sooner than this: the longest delay the keyboard's settings offer is a second
 /// (https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow, SPI_SETKEYBOARDDELAY).
@@ -148,6 +155,18 @@ fn still_kept(kept: &[Kept], now: Instant) -> bool {
     kept.iter().any(|k| now.duration_since(k.last) < SILENT)
 }
 
+/// `vk` is a modifier of `wanted`, so its press may be the beginning of the combination.
+fn leads(wanted: u32, vk: u16) -> bool {
+    let hk = unpack(wanted);
+    match VIRTUAL_KEY(vk) {
+        VK_CONTROL | VK_LCONTROL | VK_RCONTROL => hk.ctrl,
+        VK_MENU | VK_LMENU | VK_RMENU => hk.alt,
+        VK_SHIFT | VK_LSHIFT | VK_RSHIFT => hk.shift,
+        VK_LWIN | VK_RWIN => hk.win,
+        _ => false,
+    }
+}
+
 fn is_down(vk: VIRTUAL_KEY) -> bool {
     // SAFETY: a plain query.
     unsafe { GetAsyncKeyState(i32::from(vk.0)) < 0 }
@@ -199,6 +218,11 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let wanted = if ENDING.get() { 0 } else { WANTED.load(Ordering::Relaxed) };
         // The state inside the procedure is from before this event (LowLevelKeyboardProc's page).
         let before = || is_down(VIRTUAL_KEY(vk));
+        if down && leads(wanted, vk) && !before() {
+            // Not from in here, where the system waits for the answer.
+            // SAFETY: a message with no pointers to this thread, whose loop it is.
+            let _ = unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_FIRST, WPARAM(0), LPARAM(0)) };
+        }
         let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
         let key = judge(wanted, &mut kept, vk, down, Instant::now(), before, || with_modifiers_down(vk));
         drop(kept);
@@ -233,6 +257,16 @@ fn take_out(hook: HHOOK) {
     let _ = unsafe { UnhookWindowsHookEx(hook) };
 }
 
+/// A key on its way to the hook that goes would reach neither, for its way through the hooks began before the new one was in:
+/// it is judged before that hook is out. Looking for a message calls the hook for every key that waits ("Dispatches incoming
+/// nonqueued messages", https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-peekmessagew). The other modifiers of
+/// the same press need no hook newer than this one.
+fn answer_what_waits() {
+    let mut msg = MSG::default();
+    // SAFETY: this thread's own queue.
+    while unsafe { PeekMessageW(&mut msg, None, WM_FIRST, WM_FIRST, PM_REMOVE) }.as_bool() {}
+}
+
 /// The hook's thread: says its id once the hook is in, then waits for the timer and the end. Told to end, it stays
 /// until every key it kept is up (or silent for [`SILENT`]), so that no program gets the rest of a press it never saw begin.
 fn hook_thread(ready: mpsc::Sender<Result<u32, String>>) {
@@ -258,10 +292,13 @@ fn hook_thread(ready: mpsc::Sender<Result<u32, String>>) {
                 if !still_kept(&KEPT.lock().unwrap_or_else(PoisonError::into_inner), Instant::now()) {
                     break;
                 }
-            } else if msg.message == WM_TIMER {
+            } else if matches!(msg.message, WM_TIMER | WM_FIRST) {
                 // The new one first: there is no moment without a hook.
                 match put_in() {
-                    Ok(next) => take_out(std::mem::replace(&mut hook, next)),
+                    Ok(next) => {
+                        answer_what_waits();
+                        take_out(std::mem::replace(&mut hook, next));
+                    }
                     Err(e) => log(&format!("hotkeys: the take-back hook could not be put in again ({e})")),
                 }
             }
@@ -454,6 +491,22 @@ mod tests {
             assert!(stops_relay(hotkey, true, || now));
             assert!(stops_relay(hotkey, false, || panic!("a release")));
             assert!(!stops_relay(hotkey, false, || panic!("a release")), "once");
+        }
+    }
+
+    /// The hook goes to the front at the press of a modifier of the combination, on either side of the keyboard, and at no
+    /// other key.
+    #[test]
+    fn a_modifier_of_the_combination_leads_to_it() {
+        let modifiers = [[VK_CONTROL, VK_LCONTROL, VK_RCONTROL], [VK_MENU, VK_LMENU, VK_RMENU], [VK_SHIFT, VK_LSHIFT, VK_RSHIFT], [VK_LWIN, VK_LWIN, VK_RWIN]];
+        for bits in 0..16usize {
+            let has = |n: usize| bits & (1 << n) != 0;
+            let hk = Hotkey { ctrl: has(0), alt: has(1), shift: has(2), win: has(3), virtual_key: 0x20 };
+            for (n, keys) in modifiers.iter().enumerate() {
+                assert!(keys.iter().all(|vk| leads(pack(hk), vk.0) == has(n)), "{hk:?} {keys:?}");
+                assert!(keys.iter().all(|vk| !leads(0, vk.0)), "nothing is wanted");
+            }
+            assert!(!leads(pack(hk), 0x20) && !leads(pack(hk), 0x41));
         }
     }
 
