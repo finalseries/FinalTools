@@ -444,8 +444,8 @@ impl Store for Kept<'_> {
 
     fn record(&mut self, change: &Change, content: Option<&Content>) -> Result<(), StoreFailed> {
         if let Some(d) = self.io.delayed() {
-            if change.removed.contains(&d) {
-                self.io.materialise(d);
+            if change.removed.contains(&d) && !self.io.materialise(d) {
+                return Err(StoreFailed);
             }
         }
         *self.changed = true;
