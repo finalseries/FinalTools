@@ -187,7 +187,7 @@ impl Plugins {
         let plugin = self.runtime.plugins().get(index)?.clone();
         self.background.runs += 1;
         let run = self.background.runs;
-        let alone = !plugin.panel;
+        let alone = !plugin.opens_panel();
         let status = Arc::new(Status { run, alone, stays: AtomicBool::new(plugin.background), windows: AtomicBool::new(alone && gen != 0), ..Status::default() });
         let (calls, stop) = self.start_loop(index, gen, books, status.clone())?;
         log(&format!("plugin {}: started{}", plugin.id, if plugin.background { " in the background" } else { "" }));
@@ -281,7 +281,7 @@ impl Plugins {
         let left = !r.kept && stop.exit_code() == Some(0);
         let why = fault.filter(|_| !left);
         log(&format!("plugin {id}: ended{}", why.as_ref().map(|f| format!("; {f:?}")).unwrap_or_default()));
-        let mut said = why.as_ref().filter(|_| !r.plugin.panel && (r.chosen || !r.kept)).map(|f| match f {
+        let mut said = why.as_ref().filter(|_| !r.plugin.opens_panel() && (r.chosen || !r.kept)).map(|f| match f {
             Fault::Launch(_) => NOT_STARTED,
             Fault::Time => TIMED_OUT,
             _ => EXITED,
@@ -373,7 +373,7 @@ impl Plugins {
             }
             None => {}
         }
-        Outcome { closed: open, rows_changed: false, connect: false }
+        Outcome { closed: open, ..Outcome::default() }
     }
 
     /// The plug-ins that run, each with the memory that is its own.
@@ -977,7 +977,7 @@ mod tests {
             None
         }
         fn opener(&self, _: &str) -> Option<Opener> {
-            let (seed, seen, alone) = (self.1, self.2.clone(), !self.0[0].panel);
+            let (seed, seen, alone) = (self.1, self.2.clone(), !self.0[0].opens_panel());
             Some(Box::new(move |start: Start| {
                 let n = {
                     let mut seen = seen.lock().unwrap();

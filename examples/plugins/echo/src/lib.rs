@@ -26,8 +26,12 @@
 //! shows its number, `!outlive` one that stays when the plug-in ends; `!later <file>` reveals from a thread, a moment
 //! after; `!gauges <percent>` shows a ring of that much in the input row, and from then on each showing of the window
 //! takes one off it (`!gauges` takes it away); `!strip <title>` shows a strip over the input window with all there can be on
-//! it and the picture `strip.png` in its folder, whose second line says what the person did there last (`!strip` takes it away). The command in `on-open.txt` in its folder is carried out at each `Open`,
+//! it and the picture `strip.png` in its folder, whose second line says what the person did there last (`!strip` takes it away);
+//! `!window` makes its panel a window of its own ([`window`]), and says each key told and each press in a notice; once `keys` is typed there, every key is told until Esc. The command in `on-open.txt` in its folder is carried out at each `Open`,
 //! also where nothing is typed, and the one in `on-start.txt` when the process starts.
+
+#[cfg(windows)]
+pub mod window;
 
 use ft_plugin_guest::core::manifest::{is_tool, plugin_url};
 use ft_plugin_guest::core::protocol::{object, AppState, FileId, FileOutcome, FromPlugin, Gauge, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, Ring, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
@@ -73,6 +77,8 @@ pub struct Echo {
     strip: Option<(String, String)>,
     /// How loud the strip's first item is.
     loud: u16,
+    /// `!window`: its handle.
+    window: Option<u64>,
 }
 
 struct Entry {
@@ -142,6 +148,9 @@ impl Plugin for Echo {
                     }
                 } else {
                     self.typed = text;
+                    if self.takes_keys() {
+                        host.notify("every key", Level::Info);
+                    }
                 }
             }
             ToPlugin::Event { event } => match event {
@@ -154,6 +163,13 @@ impl Plugin for Echo {
                     }
                 }
                 Event::Clicked { id } if id == "clear" => self.files.clear(),
+                Event::Key { key, held, .. } => {
+                    host.notify(&format!("key {key}{}", if held { " held" } else { "" }), Level::Info);
+                    if key == "escape" {
+                        // One step back each time, and then Esc is the input window's.
+                        self.typed = if self.takes_keys() { "typed".into() } else { String::new() };
+                    }
+                }
                 Event::Clicked { id } if id == "connect" => host.connect(),
                 Event::Clicked { id } if id == "reveal" => {
                     if let Some((file, n)) = self.armed {
@@ -427,6 +443,8 @@ impl Echo {
                     remote.notify("revealed", Level::Info);
                 });
             }
+            "window" if !host.is_hosted() => self.typed = "no place for a window".into(),
+            "window" => self.window = self.window.or_else(|| window::make(host.remote())),
             "print" => {
                 println!("this is not a frame");
                 eprintln!("nor is this");
@@ -457,7 +475,16 @@ impl Echo {
         request
     }
 
+    /// On its own window, every key is told while what is typed ends so.
+    fn takes_keys(&self) -> bool {
+        self.window.is_some() && self.typed.ends_with("keys")
+    }
+
     fn tree(&self) -> Tree {
+        if let Some(window) = self.window {
+            // There is something to go back from while something is typed.
+            return Tree { root: Node { id: "window".into(), kind: Kind::Window { window, height: 240, back: !self.typed.is_empty(), keys: self.takes_keys() } } };
+        }
         let mut children = vec![
             Node { id: "title".into(), kind: Kind::Text { text: "Echo".into(), style: TextStyle::Title } },
             Node { id: "typed".into(), kind: Kind::Text { text: if self.typed.is_empty() { "在关键字后面输入文字，这里会原样显示。".into() } else { self.typed.clone() }, style: TextStyle::Hint } },
