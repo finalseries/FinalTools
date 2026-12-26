@@ -98,6 +98,24 @@ cargo build --release --locked -p ft-screenshot --bin ft-screenshot
 
 Both programs are written to `target\release`. A copy you build yourself never updates itself.
 
+### Testing in local worktrees
+
+For trusted branches in the same clone, [cargo-local.ps1](scripts/cargo-local.ps1) reuses compiled dependencies between worktrees. Run it from PowerShell with one or more package names.
+
+```powershell
+.\scripts\cargo-local.ps1 check ft-ui
+.\scripts\cargo-local.ps1 test ft-screenshot ft-shot-core
+.\scripts\cargo-local.ps1 clippy ft-clip-core
+```
+
+For shorter logs in an agent session, add `-Quiet`. It passes `--quiet` to Cargo even when the shared cache is busy. The test harness prints dots for passing tests and keeps failure details and the result summary. Omit the switch to see individual test names and build progress.
+
+```powershell
+.\scripts\cargo-local.ps1 -Quiet test ft-actions-core
+```
+
+The first run builds into `ft-local-cache-v1` under the common Git directory. Switching worktrees rebuilds workspace crates so the tests use the current checkout. If another run holds the cache, the script uses ordinary Cargo. All three commands use `--locked`. Use Cargo directly for custom flags or profiles.
+
 ## Where things live
 
 | You want to | Go to |
@@ -107,6 +125,7 @@ Both programs are written to `target\release`. A copy you build yourself never u
 | Write a plug-in | [Plug-in design][plugin-design] and the [echo example][echo] |
 | Make a release | [docs/releasing.md][releasing] |
 | Work on the code, as a person or an agent | [AGENTS.md][agents] |
+| Replay agent failures and compare tooling changes | [Agent evaluation guide][agent-eval] |
 
 ## How this repository is built
 
@@ -141,6 +160,7 @@ Unless you explicitly state otherwise, any contribution intentionally submitted 
 [gaps]: specs/GAPS.md
 [docs]: docs/
 [agents]: AGENTS.md
+[agent-eval]: tools/agent-eval/README.md
 [cleanroom-policy]: .github/cleanroom/
 [deny]: deny.toml
 [apache]: LICENSE-APACHE

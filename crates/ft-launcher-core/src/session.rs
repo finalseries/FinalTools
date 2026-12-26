@@ -1,6 +1,7 @@
 //! The launcher's state machine. Events go in, effects come out; nothing here calls the operating system.
 //! The Windows crate turns effects into calls and what the system reports into events.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -75,11 +76,12 @@ pub struct Row {
     pub highlights: Vec<u32>,
 }
 
-/// Host-provided names are indexed just like built-ins. Keys stay stable across replacements.
+/// Host-provided names are indexed just like built-ins. Keys stay stable across replacements. The host's plug-ins
+/// ([`Session::replace_plugins`]) are only to be pinned.
 #[derive(Clone, Debug)]
 pub struct Extension {
     pub key: EntryKey,
-    pub display: &'static str,
+    pub display: Cow<'static, str>,
     pub aliases: &'static [&'static str],
     pub glyph: char,
     /// The words this row leads the results for, whatever has been learned about the others. Lower case, simplified.
@@ -711,6 +713,8 @@ pub enum Event {
     RowClicked(usize),
     /// The item menu of pick `n`; an action has none.
     RowMenu(usize),
+    /// The item menu of a plug-in's row, which the host shows ([`Session::replace_plugins`]).
+    PluginMenu(EntryKey),
     /// The wheel asked for the result lines to move this many lines, down when above 0. It does nothing in a confirm
     /// step, whose lines all show.
     Scrolled(i32),
@@ -718,6 +722,8 @@ pub enum Event {
     MenuChosen { key: EntryKey, item: MenuItem },
     /// Pins the selected pick, or unpins it when it is pinned (REQ-62).
     PinToggled,
+    /// The same for the plug-in of the host's row that is selected.
+    PluginPinToggled(EntryKey),
     /// Moves the selected pinned icon one place, to the front when `back` (REQ-63).
     PinShifted { back: bool },
     /// The person dragged the pinned pick of this key to the place of the one of the key `to` (REQ-63), on pins of this
@@ -767,6 +773,8 @@ pub enum Effect {
     /// launches.
     Run { ticket: u64, action: Action },
     RunExtension { ticket: u64, key: EntryKey },
+    /// Open the panel or the window of this plug-in, as its row does. The input window stays for a panel.
+    OpenPlugin(EntryKey),
     /// Open a tool while the launcher still shows; its outcome comes back as `ActionFinished` with this ticket.
     Tool { ticket: u64, tool: Tool },
     /// Show the item menu of this entry, at the selected row.
@@ -855,6 +863,8 @@ pub struct Session {
     disabled: BTreeSet<EntryKey>,
     /// The named actions this build runs, with their lookup names.
     named: Vec<Arc<NamedItem<Source>>>,
+    /// What a pin of a plug-in stands for; no name search finds one here.
+    plugins: Vec<Extension>,
     asking: Option<Asking>,
     /// A press cancelled the confirm step, or the step ended while a button that went down during it was down: that
     /// click's release opens nothing.
@@ -959,6 +969,7 @@ impl Session {
             actions,
             disabled: BTreeSet::new(),
             named: named_items().to_vec(),
+            plugins: Vec::new(),
             asking: None,
             swallow_release: false,
             steps: 0,
@@ -984,9 +995,25 @@ impl Session {
             }
         }
         self.named.extend(extensions.into_iter().map(|e| {
-            let names = std::iter::once(e.display).chain(e.aliases.iter().copied()).map(IndexedName::new).collect();
+            let names = std::iter::once(&*e.display).chain(e.aliases.iter().copied()).map(IndexedName::new).collect();
             Arc::new(NamedItem { key: e.key.clone(), action: Source::Extension(e), names })
         }));
+        self.replaced();
+    }
+
+    /// The host's plug-ins as they are now. The host finds them for the typed text and shows their rows itself; here
+    /// they are what a pin of one stands for ([`Event::PluginMenu`], [`Event::PluginPinToggled`]). A pin of one that is
+    /// not among them is kept, as [`Session::replace_extensions`] keeps it.
+    pub fn replace_plugins(&mut self, plugins: Vec<Extension>) {
+        let same = |a: &Extension, b: &Extension| a.key == b.key && a.display == b.display;
+        if self.plugins.len() == plugins.len() && self.plugins.iter().zip(&plugins).all(|(a, b)| same(a, b)) {
+            return;
+        }
+        self.plugins = plugins;
+        self.replaced();
+    }
+
+    fn replaced(&mut self) {
         self.menu = None;
         self.swallow_release |= self.last_press.take().is_some();
         if self.visible {
@@ -995,16 +1022,21 @@ impl Session {
         self.stamp_pins();
     }
 
+    fn is_plugin(&self, key: &EntryKey) -> bool {
+        self.plugins.iter().any(|p| p.key == *key)
+    }
+
     pub fn named_display(&self, n: Named) -> &str {
         self.named.iter().find(|i| matches!(i.action, Source::Builtin(b) if b == n))
             .map_or(n.row().display, |i| &i.names[0].display)
     }
 
     fn extension(&self, key: &EntryKey) -> Option<&Extension> {
-        self.named.iter().find_map(|i| match &i.action {
+        let named = self.named.iter().find_map(|i| match &i.action {
             Source::Extension(e) if &e.key == key => Some(e),
             _ => None,
-        })
+        });
+        named.or_else(|| self.plugins.iter().find(|p| p.key == *key))
     }
 
     pub fn settings(&self) -> &Settings {
@@ -1389,7 +1421,7 @@ impl Session {
                             Pick::Extension(r) => (r.extension.key.clone(), &r.section),
                             _ => return out,
                         };
-                        let mut items = vec![if self.user.pinned.contains(&key) { MenuItem::Unpin } else { MenuItem::Pin }];
+                        let mut items = vec![self.pin_item(&key)];
                         if *section == Section::Recent {
                             items.push(MenuItem::RemoveFromRecents);
                         }
@@ -1402,6 +1434,20 @@ impl Session {
                     self.view.selected = Some(n);
                     out.push(Effect::Redraw);
                     out.push(Effect::ShowMenu { key, items });
+                }
+            }
+            Event::PluginMenu(key) => {
+                if self.visible && self.is_plugin(&key) {
+                    let items = vec![self.pin_item(&key)];
+                    self.menu = Some(OpenMenu { key: key.clone(), items: items.clone(), query: None });
+                    out.push(Effect::Redraw);
+                    out.push(Effect::ShowMenu { key, items });
+                }
+            }
+            Event::PluginPinToggled(key) => {
+                if self.visible && self.is_plugin(&key) {
+                    let on = !self.user.pinned.contains(&key);
+                    self.pin_by_hand(key, on, &mut out);
                 }
             }
             Event::MenuChosen { key, item } => {
@@ -1809,6 +1855,9 @@ impl Session {
     /// Opens pick `n`: an entry launches, an action runs.
     fn open(&mut self, now: u64, n: usize, out: &mut Vec<Effect>) {
         match self.view.pick(n) {
+            Some(Pick::Extension(row)) if self.is_plugin(&row.extension.key) => {
+                out.push(Effect::OpenPlugin(row.extension.key.clone()));
+            }
             Some(Pick::Extension(row)) => {
                 let key = row.extension.key.clone();
                 let query = self.row_query(row.section);
@@ -2029,6 +2078,10 @@ impl Session {
         out.push(Effect::Launch { ticket, request });
     }
 
+    fn pin_item(&self, key: &EntryKey) -> MenuItem {
+        if self.user.pinned.contains(key) { MenuItem::Unpin } else { MenuItem::Pin }
+    }
+
     fn menu_items(&self, r: &Row) -> Vec<MenuItem> {
         let e = &r.entry;
         let mut items = Vec::new();
@@ -2040,7 +2093,7 @@ impl Session {
         if e.target_class == TargetClass::Exe {
             items.push(MenuItem::RunAsAdmin);
         }
-        items.push(if self.user.pinned.contains(&e.key) { MenuItem::Unpin } else { MenuItem::Pin });
+        items.push(self.pin_item(&e.key));
         items.push(MenuItem::AddAlias);
         items.extend(self.user.aliases.get(&e.key).into_iter().flatten().map(|a| MenuItem::RemoveAlias(a.clone())));
         if r.section == Section::Recent {
@@ -2566,8 +2619,8 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::DragEnded { .. } => {
             ToConfirm::Cancels { swallowed: false }
         }
-        Event::PinToggled | Event::PinShifted { .. } | Event::PinDragged { .. } => ToConfirm::Acts,
-        Event::RowClicked(_) | Event::RowMenu(_) | Event::MenuChosen { .. } | Event::WindowMenu | Event::WindowMenuChosen(_) => {
+        Event::PinToggled | Event::PluginPinToggled(_) | Event::PinShifted { .. } | Event::PinDragged { .. } => ToConfirm::Acts,
+        Event::RowClicked(_) | Event::RowMenu(_) | Event::PluginMenu(_) | Event::MenuChosen { .. } | Event::WindowMenu | Event::WindowMenuChosen(_) => {
             ToConfirm::Cancels { swallowed: true }
         }
     }

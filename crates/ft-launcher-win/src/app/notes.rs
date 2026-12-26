@@ -1387,8 +1387,8 @@ fn choose<T>(owner: HWND, at: (i32, i32), mut entries: Vec<(String, T)>) -> Opti
     unsafe {
         let _ = ClientToScreen(owner, &mut point);
     }
-    let labels: Vec<String> = entries.iter().map(|(label, _)| label.clone()).collect();
-    let chosen = crate::dialogs::track_menu(owner, &labels, point)?;
+    let shown: Vec<MenuEntry> = entries.iter().map(|(label, _)| MenuEntry::plain(label.as_str())).collect();
+    let chosen = track_menu(owner, &shown, point)?;
     Some(entries.swap_remove(chosen).1)
 }
 

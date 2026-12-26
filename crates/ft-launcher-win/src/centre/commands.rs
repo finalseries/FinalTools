@@ -583,7 +583,7 @@ fn alias_for(r: usize) {
 fn menu(at: (i32, i32)) {
     let Some(row) = chosen() else { return };
     let entries = menu_of(&row);
-    let labels: Vec<MenuEntry> = entries.iter().map(|e| e.as_ref().map_or(MenuEntry::Separator, |(label, _)| MenuEntry::Item { label: (*label).to_string(), default: false })).collect();
+    let labels: Vec<MenuEntry> = entries.iter().map(|e| e.as_ref().map_or(MenuEntry::Separator, |(label, _)| MenuEntry::plain(*label))).collect();
     let picked = super::popup(&labels, at);
     if !shows() {
         return;
@@ -624,7 +624,7 @@ fn menu_of(row: &Row) -> Vec<Option<(&'static str, Id)>> {
 
 /// 添加文件… and 添加文件夹… (REQ-426): several files at once; a folder one per pick.
 fn add_menu(at: (i32, i32)) {
-    let entries = [text::ADD_FILE, text::ADD_FOLDER].map(|label| MenuEntry::Item { label: label.to_string(), default: false });
+    let entries = [text::ADD_FILE, text::ADD_FOLDER].map(MenuEntry::plain);
     let Some(which) = super::popup(&entries, at) else { return };
     let Some(owner) = super::window().filter(|_| shows()) else { return };
     if which == 1 {

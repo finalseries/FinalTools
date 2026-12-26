@@ -2033,7 +2033,7 @@ fn command_said(said: command_hotkeys::CommandSaid) {
             }
         }
         CommandSaid::Menu(b, at) => {
-            let entries = [command_hotkeys::text::MENU_RETARGET, command_hotkeys::text::MENU_REMOVE].map(|label| crate::dialogs::MenuEntry::Item { label: label.to_string(), default: false });
+            let entries = [command_hotkeys::text::MENU_RETARGET, command_hotkeys::text::MENU_REMOVE].map(crate::dialogs::MenuEntry::plain);
             match popup(&entries, at).filter(|_| shows(PageId::CommandHotkeys)) {
                 Some(0) => command_hotkeys::choose(Some(b)),
                 Some(_) => command_edit(CommandEdit::Remove(b)),
@@ -2496,7 +2496,8 @@ fn quiet_pick() {
         empty_pick_menu(owner, at);
         return;
     }
-    let chosen = crate::dialogs::track_menu(owner, &quiet::labels(&entries), at);
+    let labels: Vec<_> = quiet::labels(&entries).into_iter().map(crate::dialogs::MenuEntry::plain).collect();
+    let chosen = crate::dialogs::track_menu(owner, &labels, at);
     if !shows(PageId::Quiet) {
         return;
     }

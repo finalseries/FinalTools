@@ -56,7 +56,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetDoubleClic
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::copy::{EngineSlot, Slot, ThisRun, EXIT_WAIT, RUN_WITHIN, SHOWINGS};
-use crate::dialogs::{ask_alias, ask_clear, counts_as_ours, modal_open, ours, pick_path, track_menu, track_menu_entries, MenuResult};
+use crate::dialogs::{ask_alias, ask_clear, counts_as_ours, modal_open, ours, pick_path, track_menu, track_menu_entries, MenuEntry, MenuResult};
 use crate::startup::{StartupEntry, StartupError};
 use crate::tray::{self, SelectAction, TrayCommand, TrayEvent};
 use crate::front::{classify, Classified, Give, OnSummon, Reads};
@@ -675,9 +675,11 @@ pub fn run(opts: Options) -> i32 {
     let apps = crate::composio::Apps::new(&opts.data_dir, ft_update_core::manifest::user_agent(opts.update.version));
     let mut plugins = plugins::Plugins::scanned(plugin_scan(&opts.data_dir), plugin_wake(h.hwnd.0 as isize), apps.clone());
     plugins.set_dark(dark(&prefs, look));
+    session.replace_plugins(plugins.pinnable());
     let palette: theme::Palette = resolved.into();
-    crate::dialogs::palette_changed(palette, resolved.disabled.into());
-    settings::palette_changed(palette, resolved.look == ft_prefs_core::palette::Look::HighContrast);
+    let high_contrast = resolved.look == ft_prefs_core::palette::Look::HighContrast;
+    crate::dialogs::palette_changed(palette, resolved.disabled.into(), high_contrast);
+    settings::palette_changed(palette, high_contrast);
     // The palette installed now is the one `refresh_palette` compares with: a first refresh that resolves the same look
     // ends no menu, closes no window info and repaints nothing.
     LAST_RESOLVED.with(|l| l.set(Some(resolved)));
@@ -1532,14 +1534,7 @@ fn on_tray(ev: TrayEvent, menu: bool) -> isize {
             let entries = tray::menu_items();
             #[cfg(feature = "desktop-tests")]
             TRAY_MENU.with(|m| {
-                let labels = entries
-                    .iter()
-                    .filter_map(|e| match e {
-                        crate::dialogs::MenuEntry::Item { label, .. } => Some(label.clone()),
-                        crate::dialogs::MenuEntry::Separator => None,
-                    })
-                    .collect();
-                *m.borrow_mut() = Some(labels);
+                *m.borrow_mut() = Some(entries.iter().filter_map(|e| e.label().map(str::to_string)).collect());
             });
             if !menu {
                 return 1;
@@ -3090,6 +3085,12 @@ fn apply(effect: Effect) {
                 action_finished(ticket, ActionOutcome::Cancelled);
             }
         }
+        // 08-plugins: the pin of a plug-in, opened as its row is.
+        Effect::OpenPlugin(key) => {
+            if let Some(id) = plugins::id_of(&key) {
+                gui::open_plugin(id);
+            }
+        }
         Effect::Run { ticket, action } => {
             let hwnd = h.hwnd.0 as isize;
             // One deadline from here, and the showing this run belongs to: a file action starts or hands over nothing
@@ -3125,19 +3126,15 @@ fn apply(effect: Effect) {
             }
         }
         Effect::ShowMenu { key, items } => {
-            let labels: Vec<String> = items.iter().map(item_label).collect();
             let at = menu_point();
-            let chosen = show_menu(&labels, at);
-            if let Some(i) = chosen {
-                dispatch(Event::MenuChosen { key, item: items[i].clone() });
+            if let Some(item) = show_menu(items, item_look, at) {
+                dispatch(Event::MenuChosen { key, item });
             }
             after_modal();
         }
         Effect::ShowWindowMenu(items) => {
-            let labels: Vec<String> = items.iter().map(|i| window_label(*i).to_string()).collect();
-            let at = pointer();
-            if let Some(i) = show_menu(&labels, at) {
-                dispatch(Event::WindowMenuChosen(items[i]));
+            if let Some(item) = show_menu(items, window_look, pointer()) {
+                dispatch(Event::WindowMenuChosen(item));
             }
             after_modal();
         }
@@ -4701,19 +4698,15 @@ fn apply_history(effect: clip::Effect) {
         clip::Effect::Delete(id) => change(Op::Delete(id)),
         clip::Effect::Clear(c) => change(Op::Clear(c)),
         clip::Effect::ShowItemMenu { id, items } => {
-            let labels: Vec<String> = items.iter().map(|i| history_item_label(*i)).collect();
-            let at = history_menu_point();
-            match show_menu(&labels, at) {
-                Some(i) => history_dispatch(clip::Event::MenuChosen { id, item: items[i] }),
+            match show_menu(items, history_item_look, history_menu_point()) {
+                Some(item) => history_dispatch(clip::Event::MenuChosen { id, item }),
                 None => history_dispatch(clip::Event::MenuClosed),
             }
             after_history_modal();
         }
         clip::Effect::ShowWindowMenu(scopes) => {
-            let labels: Vec<String> = scopes.iter().map(|k| clear_label(*k).to_string()).collect();
-            let at = history_menu_point();
-            match show_menu(&labels, at) {
-                Some(i) => history_dispatch(clip::Event::WindowMenuChosen(scopes[i])),
+            match show_menu(scopes, |k| (0, '\u{E74D}', clear_label(*k).to_string()), history_menu_point()) {
+                Some(scope) => history_dispatch(clip::Event::WindowMenuChosen(scope)),
                 None => history_dispatch(clip::Event::MenuClosed),
             }
             after_history_modal();
@@ -4799,15 +4792,15 @@ fn after_history_modal() {
 }
 
 /// An item menu entry with the key that does the same beside it (REQ-276, REQ-277).
-fn history_item_label(item: clip::MenuItem) -> String {
-    let name = match item {
-        clip::MenuItem::Paste => "粘贴",
-        clip::MenuItem::CopyOnly => "仅复制",
-        clip::MenuItem::Pin => "置顶",
-        clip::MenuItem::Unpin => "取消置顶",
-        clip::MenuItem::Delete => "删除",
+fn history_item_look(item: &clip::MenuItem) -> (u8, char, String) {
+    let (group, glyph, name) = match item {
+        clip::MenuItem::Paste => (0, '\u{E77F}', "粘贴"),
+        clip::MenuItem::CopyOnly => (0, '\u{E8C8}', "仅复制"),
+        clip::MenuItem::Pin => (1, '\u{E718}', "置顶"),
+        clip::MenuItem::Unpin => (1, '\u{E77A}', "取消置顶"),
+        clip::MenuItem::Delete => (1, '\u{E74D}', "删除"),
     };
-    format!("{name}\t{}", item.key_label())
+    (group, glyph, format!("{name}\t{}", item.key_label()))
 }
 
 /// The window menu's clear commands (REQ-292).
@@ -4947,17 +4940,35 @@ fn history_window_menu() {
     history_dispatch(clip::Event::Key { key: clip::WINDOW_MENU_KEY.0, mods: clip::WINDOW_MENU_KEY.1, composing });
 }
 
-fn show_menu(labels: &[String], at: POINT) -> Option<usize> {
+/// A menu of `items` at `at`, and the one chosen. `look` gives each its group, its glyph and its label; a line parts the
+/// groups.
+fn show_menu<T>(items: Vec<T>, look: impl Fn(&T) -> (u8, char, String), at: POINT) -> Option<T> {
+    let (entries, mut items) = menu_entries(items, look);
     #[cfg(feature = "desktop-tests")]
     {
         // A label's key, after a tab, is written after two spaces: a tab separates the labels.
-        with(|a| a.menu_open = Some(labels.iter().map(|l| l.replace('\t', "  ")).collect()));
+        with(|a| a.menu_open = Some(entries.iter().filter_map(|e| e.label()).map(|l| l.replace('\t', "  ")).collect()));
         write_test_state();
     }
-    let chosen = track_menu(handles().hwnd, labels, at);
+    let chosen = track_menu(handles().hwnd, &entries, at);
     #[cfg(feature = "desktop-tests")]
     with(|a| a.menu_open = None);
-    chosen
+    chosen.and_then(|i| items.get_mut(i)?.take())
+}
+
+/// What a menu of `items` shows, and which item each entry stands for.
+fn menu_entries<T>(items: Vec<T>, look: impl Fn(&T) -> (u8, char, String)) -> (Vec<MenuEntry>, Vec<Option<T>>) {
+    let (mut entries, mut stands_for, mut last) = (Vec::new(), Vec::new(), None);
+    for item in items {
+        let (group, glyph, label) = look(&item);
+        if last.replace(group).is_some_and(|g| g != group) {
+            entries.push(MenuEntry::Separator);
+            stands_for.push(None);
+        }
+        entries.push(MenuEntry::with_glyph(label, glyph));
+        stands_for.push(Some(item));
+    }
+    (entries, stands_for)
 }
 
 /// After a menu, prompt or dialog: back to the input box, or hidden when the user went to another application
@@ -5212,25 +5223,27 @@ pub(crate) fn named_glyph(n: Named) -> char {
     }
 }
 
-fn item_label(item: &MenuItem) -> String {
-    match item {
-        MenuItem::OpenLocation => "打开所在位置".into(),
-        MenuItem::RunAsAdmin => "以管理员身份运行".into(),
-        MenuItem::Pin => "固定".into(),
-        MenuItem::Unpin => "取消固定".into(),
-        MenuItem::RemoveFromRecents => "从最近区移除".into(),
-        MenuItem::RemoveUserItem => "移除条目".into(),
-        MenuItem::AddAlias => "添加别名…".into(),
-        MenuItem::RemoveAlias(a) => format!("移除别名「{a}」"),
-    }
+fn item_look(item: &MenuItem) -> (u8, char, String) {
+    let (group, glyph, label) = match item {
+        MenuItem::OpenLocation => (0, '\u{E838}', "打开所在位置"),
+        MenuItem::RunAsAdmin => (0, '\u{E7EF}', "以管理员身份运行"),
+        MenuItem::Pin => (1, '\u{E718}', "固定"),
+        MenuItem::Unpin => (1, '\u{E77A}', "取消固定"),
+        MenuItem::AddAlias => (1, '\u{E8EC}', "添加别名…"),
+        MenuItem::RemoveAlias(a) => return (1, '\u{E711}', format!("移除别名「{a}」")),
+        MenuItem::RemoveFromRecents => (2, '\u{E738}', "从最近区移除"),
+        MenuItem::RemoveUserItem => (2, '\u{E74D}', "移除条目"),
+    };
+    (group, glyph, label.into())
 }
 
-fn window_label(item: WindowItem) -> &'static str {
-    match item {
-        WindowItem::AddFile => "添加文件…",
-        WindowItem::AddFolder => "添加文件夹…",
-        WindowItem::ClearHistory => "清空使用历史",
-    }
+fn window_look(item: &WindowItem) -> (u8, char, String) {
+    let (group, glyph, label) = match item {
+        WindowItem::AddFile => (0, '\u{E8E5}', "添加文件…"),
+        WindowItem::AddFolder => (0, '\u{E8F4}', "添加文件夹…"),
+        WindowItem::ClearHistory => (1, '\u{E74D}', "清空使用历史"),
+    };
+    (group, glyph, label.into())
 }
 
 fn pointer() -> POINT {
@@ -5256,7 +5269,12 @@ fn menu_point() -> POINT {
             }
             _ => 60,
         };
-        (a.menu_at_pointer, line.map(|l| l.saturating_sub(v.top)), left, a.session.placement().copied())
+        // The plug-in rows come before the session's lines.
+        let (slot, left) = match plugin_selected(a) {
+            Some(row) => (Some(row), 60),
+            None => (line.map(|l| l.saturating_sub(v.top) + plugin_lines(a)), left),
+        };
+        (a.menu_at_pointer, slot, left, a.session.placement().copied())
     })
     .unwrap_or((true, None, 60, None));
     match (at_pointer, slot, placement) {
@@ -5651,7 +5669,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let mut lines = Vec::with_capacity(n + plugin_rows);
     // The plug-in rows first (08-plugins); while one of them is selected, no line of the session's is.
     let plugin_selected = plugin_selected(a);
-    lines.extend(a.plugins.lines(a.session.text(), plugin_rows, plugin_selected));
+    lines.extend(a.plugins.lines(a.session.text(), plugin_rows, plugin_selected, &a.session.user().pinned));
     let plugin_selected = plugin_selected.is_some();
     let pinned = |section: Section, key: &EntryKey| section == Section::Results && a.session.user().pinned.contains(key);
     let entry_icon = |e: &ft_launcher_core::catalog::Entry| a.icons.get(&(e.key.clone(), icon_px)).cloned().flatten();
@@ -5676,7 +5694,12 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                                 let e = &row.entry;
                                 (e.shown_name(), Face::Icon(entry_icon(e)), e.broken)
                             }
-                            Pick::Extension(row) => (row.extension.display.to_string(), Face::Glyph(row.extension.glyph), false),
+                            Pick::Extension(row) => {
+                                let e = &row.extension;
+                                let icon = plugins::id_of(&e.key).and_then(|id| a.plugins.icon(id));
+                                let face = icon.map_or(Face::Glyph(e.glyph), |icon| Face::Icon(Some(icon)));
+                                (e.display.to_string(), face, false)
+                            }
                             Pick::Action(row) => {
                                 let (name, _, glyph) = displayed_action(&a.session, row);
                                 (name.text, Face::Glyph(glyph), false)
@@ -5694,7 +5717,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
             Line::Status(s) => SceneLine::Status(status_text(*s)),
             Line::Extension(j) => {
                 let row = &v.extensions[*j];
-                let mut name = Marked::plain(row.extension.display);
+                let mut name = Marked::plain(&*row.extension.display);
                 let second = if let Some(alias) = &row.matched {
                     Marked { text: alias.to_string(), marks: row.highlights.clone() }
                 } else {
@@ -5764,14 +5787,16 @@ pub fn status_text(s: Status) -> String {
 
 /// The item menu of the selected row from the keyboard.
 fn row_menu_from_keyboard() {
-    // 08-plugins: a selected plug-in row has no item menu; the session's pick under it is not the one shown.
-    let selected = with(|a| {
+    // 08-plugins: a selected plug-in row has its own; the session's pick under it is not the one shown.
+    let menu = with(|a| {
         a.menu_at_pointer = false;
-        gui::row_menu_target(plugin_selected(a), a.session.view().selected)
-    })
-    .flatten();
-    if let Some(r) = selected {
-        dispatch(Event::RowMenu(r));
+        match plugin_selected(a) {
+            Some(row) => a.plugins.key_of_row(row, a.session.text()).map(Event::PluginMenu),
+            None => a.session.view().selected.map(Event::RowMenu),
+        }
+    });
+    if let Some(event) = menu.flatten() {
+        dispatch(event);
     }
 }
 
@@ -6096,7 +6121,7 @@ fn refresh_palette() {
         settings::palette_changed(palette, high_contrast);
         notes::palette_changed();
         // Ends a tracked menu of ours (R6) and redraws an open prompt (R15).
-        crate::dialogs::palette_changed(palette, resolved.disabled.into());
+        crate::dialogs::palette_changed(palette, resolved.disabled.into(), high_contrast);
         invalidate_notice();
         // R6 / Q13 (a): window info closes through the path a summon uses to end it; no edit of info.rs.
         drop(info::take_for_summon());
@@ -7053,6 +7078,19 @@ fn write_test_state() {}
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    /// A line between the groups and nowhere else, and each entry stands for its own item.
+    #[test]
+    fn a_menu_parts_its_groups_and_gives_the_item_that_was_chosen() {
+        let items = vec![MenuItem::OpenLocation, MenuItem::RunAsAdmin, MenuItem::Pin, MenuItem::RemoveFromRecents];
+        let (entries, stands_for) = menu_entries(items.clone(), item_look);
+        let labels: Vec<_> = entries.iter().map(|e| e.label().unwrap_or("-")).collect();
+        assert_eq!(labels, ["打开所在位置", "以管理员身份运行", "-", "固定", "-", "从最近区移除"]);
+        assert_eq!(entries.len(), stands_for.len());
+        assert_eq!(stands_for.into_iter().flatten().collect::<Vec<_>>(), items);
+        let (one, _) = menu_entries(vec![MenuItem::Pin], item_look);
+        assert_eq!(one.len(), 1);
+    }
 
     /// Fix round 3: the app as the limits step sees it. `clips` are the settings in effect at each read (the last
     /// one stays); `counts` the engine's counts at each lookup (`None`: no engine, or the lookup failed; the last
