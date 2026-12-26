@@ -1988,7 +1988,7 @@ mod tests {
     /// The box keeps what writes and edits; the plug-in's window has the rest, and Esc while there is a way back in it.
     #[test]
     fn a_window_has_the_keys_the_box_has_no_use_for() {
-        let press = |keys: &str, is_held| KeyDownEvent { keystroke: gpui::Keystroke::parse(keys).unwrap(), is_held, prefer_character_input: false };
+        let press = |keys: &'static str, is_held| KeyDownEvent { keystroke: gpui::Keystroke::parse(keys).unwrap(), is_held, prefer_character_input: false };
         let tree = |back| Tree { root: node("w", Kind::Window { window: 7, height: 300, back, keys: false }) };
         let told = |keys: &'static str, held, empty, back| {
             for_window(&press(keys, held), empty, &tree(back)).map(|k| k.event.is_some())

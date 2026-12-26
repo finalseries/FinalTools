@@ -2237,14 +2237,14 @@ pub struct Outcome {
     pub rows_changed: bool,
     /// The person is to be shown where the open plug-in's service is connected ([`Plugins::open_app`]).
     pub connect: bool,
-    /// The input window is to come to the front: the plug-in's window in the panel was pressed.
-    pub front: bool,
+    /// This window of the plug-in's was pressed: the input window is to come to the front, if that is what is seen in it then.
+    pub front: Option<Hosted>,
 }
 
 impl Outcome {
     /// What both did.
     fn and(self, o: Outcome) -> Outcome {
-        Outcome { closed: self.closed || o.closed, rows_changed: self.rows_changed || o.rows_changed, connect: self.connect || o.connect, front: self.front || o.front }
+        Outcome { closed: self.closed || o.closed, rows_changed: self.rows_changed || o.rows_changed, connect: self.connect || o.connect, front: o.front.or(self.front) }
     }
 }
 
@@ -3248,8 +3248,7 @@ impl Plugins {
             // As a `Reveal`: once for what the person did.
             Step::Connect => return Outcome { connect: true, ..Outcome::default() },
             // The session knows of a `window` in the tree, and not whether that is one of the plug-in's.
-            Step::Front if !open.own.is_some_and(|w| w.is_there()) => {}
-            Step::Front => return Outcome { front: true, ..Outcome::default() },
+            Step::Front => return Outcome { front: open.own.filter(|w| w.is_there()), ..Outcome::default() },
             Step::Notify { text, level } => open.notice = Some(Notice { text, level }),
             Step::Close => {
                 log(&format!("plugin {id}: closed itself"));
@@ -4631,7 +4630,7 @@ mod panel_tests {
         assert_eq!(h.p.window(), Hosted::of(own, std::process::id()));
         let mut asks = |text: &str| {
             let told = h.p.input(text);
-            let front = told.and(h.p.settle()).front;
+            let front = told.and(h.p.settle()).front.is_some();
             (front, h.p.window().is_some())
         };
         assert_eq!(asks("own"), (true, true));
@@ -4643,7 +4642,7 @@ mod panel_tests {
         unsafe { DestroyWindow(made) }.unwrap();
         assert!(h.p.window().is_none() && !h.p.panel_scene().unwrap().tree.is_window());
         let told = h.p.input("front");
-        assert!(!told.and(h.p.settle()).front);
+        assert_eq!(told.and(h.p.settle()).front, None);
     }
 
     /// A plug-in that is an app is told how its service stands, has its tool called for it and no other, hears that the

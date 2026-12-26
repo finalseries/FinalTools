@@ -70,9 +70,12 @@ pub(super) fn settle() {
     }
 }
 
-/// Whether a plug-in's window is the panel that is to be seen now.
-pub(super) fn is_seen() -> bool {
-    APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().and_then(wanted))).is_some()
+/// Whether `window` is the panel now and can be seen: not one that went meanwhile, is under a confirm step or has no room.
+pub(super) fn is_seen(window: Window) -> bool {
+    let wanted = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().and_then(wanted)));
+    let stands = STANDS.with(|s| s.get());
+    // SAFETY: a plain query.
+    wanted.is_some_and(|w| w.window == window) && stands.is_some_and(|(w, _)| w == window) && window.is_there() && unsafe { IsWindowVisible(window.hwnd()) }.as_bool()
 }
 
 /// The place of the panel in the input window at `input`, `under` of it left free at the bottom.
@@ -126,19 +129,20 @@ pub(super) fn under(pos: &mut WINDOWPOS) {
     let Some((window, _)) = STANDS.with(|s| s.get()).filter(|(w, _)| w.is_there()) else { return };
     // SAFETY: plain queries.
     let topmost = unsafe { IsWindowVisible(window.hwnd()).as_bool() && GetWindowLongPtrW(window.hwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0 };
-    // Under one that something covers the input window would be covered too: it comes up alone, and `raise` brings the other.
-    if topmost && !covered(window.hwnd()) {
+    // What is over the plug-in's window and the input window would stay over this one: it comes up alone, and `raise` brings the
+    // other.
+    if topmost && !covered(window.hwnd(), handles().input) {
         pos.hwndInsertAfter = window.hwnd();
     }
 }
 
-/// Whether a window that can be seen lies over some of `hwnd`.
-fn covered(hwnd: HWND) -> bool {
+/// Whether a window that can be seen is above `hwnd` and has some of the place of `area`.
+fn covered(hwnd: HWND, area: HWND) -> bool {
     /// The windows change while they are walked through: an end to it in any case.
     const MOST: usize = 1_000;
     let mut own = RECT::default();
     // SAFETY: a plain query.
-    if unsafe { GetWindowRect(hwnd, &mut own) }.is_err() {
+    if unsafe { GetWindowRect(area, &mut own) }.is_err() {
         return true;
     }
     // SAFETY: plain queries; a window that is gone meanwhile ends the walk.
@@ -201,12 +205,17 @@ mod tests {
         };
         // Far off every screen, where nothing else is.
         let own = make(-30_000, true);
-        assert!(!covered(own));
+        let row = make(-30_020, false);
+        assert!(!covered(own, own));
         let others = [make(-30_000, false), make(-30_010, true)];
-        assert!(!covered(own), "one that is hidden and one beside it");
+        assert!(!covered(own, own), "one that is hidden and one beside it");
         let over = make(-30_005, true);
-        assert!(covered(own) && !covered(over));
-        for w in others.into_iter().chain([own, over]) {
+        assert!(covered(own, own) && !covered(over, own));
+        // Over the row alone, which the plug-in's window leaves free.
+        assert!(!covered(own, row));
+        let on_row = make(-30_025, true);
+        assert!(covered(own, row));
+        for w in others.into_iter().chain([own, over, row, on_row]) {
             // SAFETY: made above.
             unsafe { DestroyWindow(w) }.unwrap();
         }

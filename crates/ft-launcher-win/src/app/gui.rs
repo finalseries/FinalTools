@@ -592,16 +592,15 @@ fn plugin_outcome(out: plugins::Outcome) {
     if out.connect {
         connect_app();
     }
-    if out.front {
-        come_forward();
+    if let Some(window) = out.front {
+        come_forward(window);
     }
     write_test_state();
 }
 
 /// The plug-in's window in the panel was pressed while another program was in front, and the keyboard with it.
-fn come_forward() {
-    // Not when it was closed or covered meanwhile.
-    if !hosted::is_seen() {
+fn come_forward(window: hosted::Window) {
+    if !hosted::is_seen(window) {
         return;
     }
     let input = handles().input;
@@ -707,8 +706,8 @@ fn plugin_step(step: impl FnOnce(&mut App) -> plugins::Outcome) {
     if out.connect {
         connect_app();
     }
-    if out.front {
-        come_forward();
+    if let Some(window) = out.front {
+        come_forward(window);
     }
     write_test_state();
 }
