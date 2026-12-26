@@ -113,6 +113,15 @@ struct Wanted {
     left_out: String,
 }
 
+/// What failed while the window did not show it, so the person cannot know.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Untold {
+    /// A picture did not come into its note.
+    pictures: bool,
+    /// A file of 另存为 was not written.
+    files: bool,
+}
+
 struct State {
     desk: Desk,
     /// `None` when its thread could not be started: then nothing can be saved, and the window says so.
@@ -137,8 +146,9 @@ struct State {
     copies: Arc<Copies>,
     /// The files that 另存为 is writing.
     saving_as: Vec<(u64, JoinHandle<bool>)>,
-    /// One of them failed while the window did not show, so the person cannot know.
-    untold: bool,
+    untold: Untold,
+    /// [`flush_each`] waits: what the window is given to say now is not drawn before the program may end.
+    flushing: bool,
     /// What is to be said of the choice of files that begins with this one, until they are asked for.
     left_out: Option<(PathBuf, String)>,
     /// When the notes whose days are over were looked for last.
@@ -548,7 +558,8 @@ pub(super) fn start(data_dir: &std::path::Path) {
         copied: (0, CopiedPicture::No),
         copies: Arc::default(),
         saving_as: Vec::new(),
-        untold: false,
+        untold: Untold::default(),
+        flushing: false,
         left_out: None,
         expired: 0,
         kept,
@@ -642,14 +653,9 @@ fn on_news(news: News) {
             }
         }
         News::SavedAs(number, saved) => {
-            on(|n| {
-                let files = n.saving_as.len();
-                n.saving_as.retain(|(file, _)| *file != number);
-                // One that is not there any more was waited for, and told about then.
-                n.untold |= !saved && n.saving_as.len() < files && !is_seen();
-            });
+            on(|n| n.saving_as.retain(|(file, _)| *file != number));
             if !saved {
-                say(words::NOT_SAVED_AS);
+                failed(words::NOT_SAVED_AS, Untold { files: true, ..Untold::default() });
             }
         }
     }
@@ -659,9 +665,7 @@ fn on_news(news: News) {
 /// be the one shown any more.
 fn arrived(number: u64, taken: Taken) {
     let Some(Wanted { note, place, left_out }) = on(|n| n.asked.remove(&number)).flatten() else { return };
-    if let Some(text) = words::refused(&taken.refused) {
-        say(&format!("{left_out}{text}"));
-    }
+    not_put_in(&left_out, &taken.refused);
     let here = on(|n| n.desk.shown() == Some(note) && n.desk.editable()).unwrap_or(false);
     let mut again = false;
     match window().filter(|_| here) {
@@ -674,7 +678,7 @@ fn arrived(number: u64, taken: Taken) {
             if let Some((result, shown)) = put {
                 again = shown;
                 if matches!(result, Some(Err(_))) {
-                    say(words::TOO_LONG);
+                    failed(words::TOO_LONG, Untold { pictures: true, ..Untold::default() });
                 }
             }
         }
@@ -685,10 +689,31 @@ fn arrived(number: u64, taken: Taken) {
     }
 }
 
-/// Says one thing at the foot of the window, in place of the last one.
+/// REQ-1117: says which pictures did not come into the note, if any, and why.
+fn not_put_in(left_out: &str, refused: &[(Option<PathBuf>, Refused)]) {
+    if let Some(text) = words::refused(refused) {
+        failed(&format!("{left_out}{text}"), Untold { pictures: true, ..Untold::default() });
+    }
+}
+
+/// Says one thing at the foot of the window, in place of the last one. What nobody could read yet stays before it.
 fn say(text: &str) {
-    on(|n| n.foot.said = Some(text.to_owned()));
+    on(|n| {
+        let unread = n.foot.said.take().filter(|_| n.untold != Untold::default()).unwrap_or_default();
+        n.foot.said = Some(if unread.contains(text) { unread } else { unread + text });
+    });
     dirty();
+}
+
+/// Says what went wrong with a picture. When the person cannot read it now, it is not forgotten: no update starts by itself,
+/// and they are asked before the program ends.
+fn failed(text: &str, what: Untold) {
+    say(text);
+    on(|n| {
+        if n.flushing || !is_seen() {
+            n.untold = Untold { pictures: n.untold.pictures || what.pictures, files: n.untold.files || what.files };
+        }
+    });
 }
 
 /// Something the window draws changed.
@@ -730,37 +755,50 @@ fn mark() {
 }
 
 /// Puts everything on the disk, and waits for that no longer than `within`. False when something is not there then: it is
-/// tried again and again as before.
+/// tried again and again as before. What failed and the person does not know counts too, until they do.
 pub(super) fn flush(within: Duration) -> bool {
-    flush_each(within) == Flushed { notes: true, files: true }
+    flush_each(within) == Flushed::ALL
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Flushed {
     notes: bool,
-    /// What 另存为 writes. False when a file is not done, or failed and the window has not told so before.
+    /// Those that go into a note. False when one is still being read, or failed and the person does not know.
+    pictures: bool,
+    /// What 另存为 writes. False when a file is not done, or failed and the person does not know.
     files: bool,
+}
+
+impl Flushed {
+    const ALL: Flushed = Flushed { notes: true, pictures: true, files: true };
 }
 
 fn flush_each(within: Duration) -> Flushed {
     let until = Instant::now() + within;
-    // Taken first: one that fails while the notes are written counts.
-    let files = on(|n| std::mem::take(&mut n.saving_as)).unwrap_or_default();
-    let notes = flush_notes(until);
-    while files.iter().any(|(_, file)| !file.is_finished()) && Instant::now() < until {
+    on(|n| n.flushing = true);
+    flush_notes(until);
+    while on(|n| n.saving_as.iter().any(|(_, file)| !file.is_finished())).unwrap_or(false) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let (done, left): (Vec<_>, Vec<_>) = files.into_iter().partition(|(_, file)| file.is_finished());
-    let all = left.is_empty();
-    on(|n| n.saving_as.extend(left));
-    let told = is_seen() | !on(|n| std::mem::take(&mut n.untold)).unwrap_or(false);
-    let files = done.into_iter().fold(all && told, |all, (_, file)| file.join().unwrap_or(false) && all);
-    Flushed { notes, files }
+    // A thread leaves its news before it ends: one that has ended and is still here after them left none.
+    let ended = on(|n| n.saving_as.iter().filter(|(_, file)| file.is_finished()).map(|(number, _)| *number).collect::<Vec<_>>());
+    let _ = take_news();
+    for number in ended.unwrap_or_default() {
+        if on(|n| n.saving_as.iter().any(|(file, _)| *file == number)).unwrap_or(false) {
+            on_news(News::SavedAs(number, false));
+        }
+    }
+    let notes = !unsaved();
+    on(|n| {
+        n.flushing = false;
+        Flushed { notes, pictures: n.asked.is_empty() && !n.untold.pictures, files: n.saving_as.is_empty() && !n.untold.files }
+    })
+    .unwrap_or(Flushed::ALL)
 }
 
-fn flush_notes(until: Instant) -> bool {
+fn flush_notes(until: Instant) {
     if on(|n| n.desk.saving().save_all()).is_none() {
-        return true;
+        return;
     }
     loop {
         // Some work waits for the answer to other work, so an answer may be followed by more to do.
@@ -773,7 +811,6 @@ fn flush_notes(until: Instant) -> bool {
         }
     }
     dirty();
-    !unsaved()
 }
 
 /// A note is not on the disk yet (SAFE-1107).
@@ -783,7 +820,15 @@ pub(super) fn unsaved() -> bool {
 
 /// The window is open, or something is not saved: no update is installed by itself then (SAFE-1107).
 pub(super) fn holds_update() -> bool {
-    is_open() || unsaved() || on(|n| n.untold || n.saving_as.iter().any(|(_, file)| !file.is_finished())).unwrap_or(false)
+    is_open() || unsaved() || on(|n| n.untold != Untold::default() || !n.asked.is_empty() || !n.saving_as.is_empty()).unwrap_or(false)
+}
+
+/// [`flush`], for an action that ends the Windows session. When it is false the action says that something is not saved, so
+/// what failed for good does not hold the next try.
+pub(super) fn may_end_session() -> bool {
+    let saved = flush(FLUSH_WITHIN);
+    on(|n| n.untold = Untold::default());
+    saved
 }
 
 /// REQ-1136: whether the program may end now. It asks the person when something cannot be saved.
@@ -802,7 +847,9 @@ fn may_leave(title: &str, when: &str, ok: &str) -> bool {
         return false;
     }
     let done = flush_each(FLUSH_WITHIN);
-    let may = words::leaving(done.notes, done.files, when, ok).is_none_or(|text| confirm(title, &text, ok));
+    // The question tells it. What fails while it is asked is not in it.
+    on(|n| n.untold = Untold::default());
+    let may = words::leaving(done, when, ok).is_none_or(|text| confirm(title, &text, ok));
     ASKING.with(|a| a.set(false));
     if !may {
         log("notes: the program goes on, a note is not saved");
@@ -1083,7 +1130,7 @@ pub(super) fn open(new: bool, launcher: Option<HWND>, opened: impl FnOnce()) -> 
     match up {
         Ok(()) => {
             first_place(hwnd);
-            on(|n| n.untold = false);
+            on(|n| n.untold = Untold::default());
             Started::Up
         }
         Err(why) => {
@@ -1111,8 +1158,10 @@ fn hide_now() {
     EVENTS.with(|q| q.borrow_mut().clear());
     change(|n| {
         n.naming = None;
-        n.untold &= !seen;
-        if !n.untold {
+        if seen {
+            n.untold = Untold::default();
+        }
+        if n.untold == Untold::default() {
             n.foot.said = None;
         }
         n.foot.trashed = false;
@@ -1212,7 +1261,8 @@ fn on_event(event: Asked) {
             });
             dirty();
         }
-        // It is in the note already: the list follows, and it is saved soon.
+        // It is in the note already: the list follows, and it is saved soon. What was searched for is not marked again: the
+        // editor took the marks away as it changed the note, and marking moves the caret to the first of them.
         Asked::Changed => drop(change(|_| ())),
         Asked::TooLong => say(words::TOO_LONG),
         Asked::PicturesGone => say(words::PICTURES_GONE),
@@ -1351,9 +1401,11 @@ fn delete_folder(id: FolderId) {
         return;
     }
     let result = change(|n| {
-        n.foot.trashed = false;
         let now = n.now();
-        n.desk.delete_folder(id, now)
+        let result = n.desk.delete_folder(id, now);
+        // One that stayed leaves the last deletion to be undone.
+        n.foot.trashed &= result.is_err();
+        result
     });
     if let Some(Err(why)) = result {
         say(words::folder_refused(why));

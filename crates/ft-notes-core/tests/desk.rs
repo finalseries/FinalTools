@@ -136,6 +136,44 @@ fn a_search_does_not_wait_for_the_notes() {
     assert_eq!(searched(note(1), "没有这个"), (vec![], None, vec![]));
 }
 
+/// Also one that was edited while they were read, and does not match any more.
+#[test]
+fn a_note_in_the_hands_stays_when_the_others_are_read() {
+    let mut desk = Desk::new(new_id(), None);
+    desk.open();
+    let new = desk.create(false, at(1));
+    write(&mut desk, at(2), "牛奶");
+    desk.search("牛奶");
+    desk.edit(at(3), |e| {
+        e.select_all();
+        e.type_text("面包")
+    });
+    load(&mut desk);
+    assert_eq!((desk.shown(), desk.chosen()), (Some(new), vec![new]));
+    assert_eq!(desk.list().len(), 4);
+    // The same when a deletion is undone, and when a folder goes.
+    desk.trash(&[note(4)], at(4));
+    desk.delete_folder(HOME, at(5)).unwrap();
+    assert_eq!((desk.shown(), desk.list().len()), (Some(new), 2));
+    desk.trash(&[note(2)], at(6));
+    desk.take_back(at(7));
+    assert_eq!(desk.list().len(), 2);
+}
+
+/// REQ-1127: a folder that could not be deleted leaves what 撤销 brings back.
+#[test]
+fn a_folder_that_stays_leaves_the_last_deletion_to_be_undone() {
+    let mut desk = Desk::new(new_id(), None);
+    desk.load(None, vec![], at(0));
+    desk.open();
+    let new = desk.create(false, at(1));
+    write(&mut desk, at(2), "一");
+    assert_eq!(desk.trash(&[new], at(3)), 1);
+    assert!(desk.delete_folder(WORK, at(4)).is_err());
+    desk.take_back(at(5));
+    assert_eq!(desk.list(), [new]);
+}
+
 #[test]
 fn it_opens_without_notes() {
     let mut desk = Desk::new(new_id(), None);

@@ -97,7 +97,7 @@ impl Desk {
         }
         self.notes.load(folders, read, now);
         self.loaded = true;
-        self.search_again();
+        self.search_more();
         if self.open && self.shown.is_none() {
             // The person may have searched already, or looked at another folder: it is a note of that list.
             let list = self.list();
@@ -501,6 +501,15 @@ impl Desk {
         }
     }
 
+    /// [`Desk::search_again`] after other notes came to the list: what was found stays, also when it was edited since.
+    fn search_more(&mut self) {
+        let found = std::mem::take(&mut self.search.hits);
+        self.search_again();
+        let library = self.notes.library();
+        let there = found.into_iter().filter(|id| library.head(*id).is_some());
+        self.search.hits.extend(there);
+    }
+
     /// The places to mark in the note shown.
     pub fn marks(&mut self) -> Vec<Found> {
         let (Some(query), Some(id)) = (&self.search.query, self.shown) else {
@@ -532,7 +541,7 @@ impl Desk {
         self.with_list(|desk| {
             desk.notes.restore(&removed, now);
             // A search finds them again.
-            desk.search_again();
+            desk.search_more();
         });
         if let Some(first) = self.list().into_iter().find(|id| removed.contains(id)) {
             self.show(Some(first));
@@ -601,12 +610,12 @@ impl Desk {
                     desk.place = Place::All;
                 }
                 // Its notes are in 最近删除 now, which may be what is searched.
-                desk.search_again();
+                desk.search_more();
+                // What 撤销 would bring back is not only the last deletion any more.
+                desk.removed.clear();
             }
         });
         self.forget_indexes();
-        // What 撤销 would bring back is not only the last deletion any more.
-        self.removed.clear();
         result
     }
 

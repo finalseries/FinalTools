@@ -3116,7 +3116,7 @@ fn apply(effect: Effect) {
             let seen = seen_reporter(hwnd);
             // The notes are this thread's. What was typed is on the disk within a second anyhow, so there is hardly ever
             // anything to wait for here.
-            if ends_session(&action) && !notes::flush(FLUSH_WITHIN) {
+            if ends_session(&action) && !notes::may_end_session() {
                 action_finished(ticket, ActionOutcome::Failed(Failure::Unsaved));
                 return;
             }

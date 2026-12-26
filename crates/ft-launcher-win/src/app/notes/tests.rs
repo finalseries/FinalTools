@@ -252,12 +252,19 @@ fn a_picture_on_its_way_to_a_file_holds_the_end() {
     let _run = Run::new("export").begin();
     let export = |done: bool| {
         let (go, wait) = std::sync::mpsc::channel::<()>();
-        let file = std::thread::spawn(move || wait.recv().is_ok() && done);
         on(|n| {
-            let number = n.next_number();
+            let (number, mailbox) = (n.next_number(), n.mailbox.clone());
+            let file = std::thread::spawn(move || {
+                let saved = wait.recv().is_ok() && done;
+                mailbox.lock().unwrap().push_back(News::SavedAs(number, saved));
+                saved
+            });
             n.saving_as.push((number, file));
         });
         go
+    };
+    let ends = || while !on(|n| n.saving_as[0].1.is_finished()).unwrap() {
+        std::thread::sleep(Duration::from_millis(5));
     };
     let slow = export(true);
     assert!(!flush(Duration::from_millis(20)) && !unsaved() && holds_update());
@@ -269,29 +276,56 @@ fn a_picture_on_its_way_to_a_file_holds_the_end() {
         bad.send(()).unwrap();
     });
     assert!(!flush(WITHIN), "it failed");
-    assert!(flush(WITHIN), "once");
     later.join().unwrap();
-    // It failed before the notes were written: the window has not told yet.
+    // The window does not show, so nobody knows: an update that nobody asked for does not start, however often it tries.
+    assert!(holds_update() && !flush(WITHIN));
+    assert_eq!(says(), [words::NOT_SAVED_AS]);
+    // An action that ends the session says that something is not saved, once.
+    assert!(!may_end_session());
+    assert!(may_end_session() && !holds_update());
+    // It has failed, and its news were not taken yet.
     export(false).send(()).unwrap();
-    while !on(|n| n.saving_as[0].1.is_finished()).unwrap() {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    ends();
+    assert!(holds_update() && !flush(WITHIN) && holds_update());
+    on(|n| n.untold = Untold::default());
+    // One that ended without a word failed.
+    on(|n| n.saving_as.push((0, std::thread::spawn(|| true))));
+    ends();
     assert!(!flush(WITHIN));
-    // The window does not show, so what it says is not read: the person is asked, once.
-    let late = export(false);
-    let number = on(|n| n.number).unwrap();
-    late.send(()).unwrap();
-    on_news(News::SavedAs(number, false));
-    assert!(holds_update() && !flush(WITHIN), "nobody knows yet");
-    assert!(flush(WITHIN) && !holds_update());
-    // One that the question was about is not asked about again.
-    on_news(News::SavedAs(number, false));
-    assert!(flush(WITHIN));
+    on(|n| n.untold = Untold::default());
     // One that is done is not kept.
     export(true).send(()).unwrap();
-    let number = on(|n| n.number).unwrap();
-    on_news(News::SavedAs(number, true));
-    assert!(on(|n| n.saving_as.is_empty()).unwrap());
+    assert!(flush(WITHIN) && on(|n| n.saving_as.is_empty()).unwrap());
+}
+
+/// REQ-1136: a picture that did not come into its note as the program ends is not passed over.
+#[test]
+fn a_picture_that_was_refused_unseen_holds_the_end() {
+    let _run = Run::new("refused").begin();
+    write("有图");
+    not_put_in("", &[]);
+    assert!(flush(WITHIN) && !holds_update());
+    not_put_in("", &[(None, Refused::NotKept)]);
+    let done = flush_each(WITHIN);
+    assert_eq!(done, Flushed { pictures: false, ..Flushed::ALL });
+    assert!(!unsaved() && holds_update(), "nobody knows yet");
+    // Both are said when the window comes up.
+    failed(words::NOT_SAVED_AS, Untold { files: true, ..Untold::default() });
+    let said = says();
+    assert!(said.len() == 1 && said[0].contains("剪贴板里的图片") && said[0].contains(words::NOT_SAVED_AS), "{said:?}");
+}
+
+/// REQ-1127 and REQ-1132.
+#[test]
+fn a_folder_that_could_not_be_deleted_leaves_the_undoing() {
+    let _run = Run::new("stays").begin();
+    named_folder("工作");
+    let Place::Folder(work) = Host.scene().place else { panic!() };
+    trash(&[write("一")]);
+    assert_eq!(says(), [words::trashed(1)]);
+    on(|n| n.desk.saving().load(None, vec![], Now { date: 0, tick: 0 }));
+    delete_folder(work);
+    assert_eq!(says().len(), 1);
 }
 
 /// The Windows session ends: the place is written beside the notes, and waited for after them within the same time.

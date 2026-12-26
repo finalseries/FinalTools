@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use super::Flushed;
+
 use ft_notes_core::library::FolderError;
 use ft_notes_win::files::Unusable;
 use ft_notes_win::picture::Refused;
@@ -26,14 +28,14 @@ pub(super) const FOLDER_TITLE: &str = "删除文件夹";
 pub(super) const DELETE: &str = "删除";
 
 /// REQ-1136: what is lost when the program ends now. `None` when that is nothing.
-pub(super) fn leaving(notes: bool, files: bool, when: &str, ok: &str) -> Option<String> {
-    let (is, lost) = match (notes, files) {
-        (true, true) => return None,
-        (false, true) => ("有笔记没有保存成功", "没有保存的改动会丢失"),
-        (true, false) => ("另存的图片还没有写完，或者没有写成", "那个文件可能不会出现"),
-        (false, false) => ("有笔记没有保存成功，另存的图片也没有写完或没有写成", "没有保存的改动会丢失，那个文件也可能不会出现"),
-    };
-    Some(format!("{is}。{when}，{lost}。确定{ok}吗？"))
+pub(super) fn leaving(done: Flushed, when: &str, ok: &str) -> Option<String> {
+    let all = [
+        (done.notes, "有笔记没有保存成功", "没有保存的改动会丢失"),
+        (done.pictures, "有图片还没有放进笔记，或者没能放进", "那些图片不会留在笔记里"),
+        (done.files, "另存的图片还没有写完，或者没有写成", "那个文件可能不会出现"),
+    ];
+    let (is, lost): (Vec<&str>, Vec<&str>) = all.into_iter().filter(|(done, ..)| !done).map(|(_, is, lost)| (is, lost)).unzip();
+    (!is.is_empty()).then(|| format!("{}。{when}，{}。确定{ok}吗？", is.join("；"), lost.join("，")))
 }
 
 pub(super) fn trashed(count: usize) -> String {
@@ -128,12 +130,13 @@ mod tests {
 
     #[test]
     fn everything_that_would_be_lost_is_named() {
-        let says = |notes, files| leaving(notes, files, "现在退出", QUIT);
-        assert_eq!(says(true, true), None);
-        assert_eq!(says(false, true).unwrap(), "有笔记没有保存成功。现在退出，没有保存的改动会丢失。确定退出吗？");
-        assert!(!says(true, false).unwrap().contains("笔记"));
-        let both = says(false, false).unwrap();
-        assert!(both.contains("笔记") && both.contains("图片"));
+        let says = |notes, pictures, files| leaving(Flushed { notes, pictures, files }, "现在退出", QUIT);
+        assert_eq!(says(true, true, true), None);
+        assert_eq!(says(false, true, true).unwrap(), "有笔记没有保存成功。现在退出，没有保存的改动会丢失。确定退出吗？");
+        assert!(!says(true, true, false).unwrap().contains("笔记"));
+        let all = "有笔记没有保存成功；有图片还没有放进笔记，或者没能放进；另存的图片还没有写完，或者没有写成。\
+                   现在退出，没有保存的改动会丢失，那些图片不会留在笔记里，那个文件可能不会出现。确定退出吗？";
+        assert_eq!(says(false, false, false).unwrap(), all);
     }
 
     #[test]

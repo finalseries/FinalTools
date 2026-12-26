@@ -249,6 +249,7 @@ key goes into the note, also when the notes are still being read.
 | A note in 最近删除 is moved to a folder | it is restored first |
 | A folder is made while a name is refused | the box stays, with the reason under it |
 | What was searched for, and a new note | the search ends, as the new note would not be found |
+| The note shown is edited while something is searched for | it stays in the list, also when it does not match any more. The marks go, and come back with the next search or the next note: marking puts the caret at the first of them, which must not happen while someone types |
 | A note or a folder is dragged and let go on its own row | it was a press: GPUI takes one for a drag after 2 pixels |
 | Deletion | 撤销 stands at the foot of the window until it is taken away, the next deletion or the window's end |
 
@@ -258,7 +259,9 @@ action of the input window is not done then; when Windows itself ends the sessio
 An update that nobody asked for does not start while the window is open or something is not saved (SAFE-1107), and neither does
 the one that is installed as the program ends. For the button 重新启动以更新 the person is asked.
 A picture that 另存为 is still writing to a file is waited for in the same 2 seconds, and asked about in words of its own.
-So is one that failed after the window was closed, where nobody could read it.
+So is one that failed where nobody could read it: after the window was closed, or during that wait. A picture that is still
+being read for its note then, or did not come into it, is asked about too. Until the person knows of such a failure, by the
+window or the question, no update starts by itself.
 A system dialog that is open as the program ends takes the quit message for itself, so it is posted once more after the dialog.
 
 **The window counts as another program's** for the input window and the history once it is up. So a history item can be pasted
