@@ -59,6 +59,7 @@ use crate::text_field::{Snapshot, TextField, TextFieldEvent};
 use crate::glass::{self, Glassy};
 use crate::theme::Theme;
 
+pub(crate) mod chat;
 mod dials;
 mod menu;
 mod parts;
@@ -82,6 +83,8 @@ pub const PROGRESS_HEIGHT: f32 = 6.0;
 pub const SLIDER_HEIGHT: f32 = 30.0;
 /// A slider's thumb, a circle.
 const THUMB: f32 = 16.0;
+/// The width of a list that stands at the side of a large panel ([`side`]).
+pub const SIDE_WIDTH: f32 = 248.0;
 /// The least width in a row of what stretches there, and of a slider's track: where there is no room for both, the number
 /// beside it is cut off instead.
 const LEAST: f32 = 64.0;
@@ -207,6 +210,17 @@ fn height_with(scene: &PanelScene, rows: usize) -> f32 {
     2.0 * PAD + node_height(&scene.tree.root, rows) + notice
 }
 
+/// The list at the side of a large panel and the column beside it: a tree that is a row of just these two. The list is as high as
+/// the panel and stays where it is, and the column scrolls beside it.
+fn side(scene: &PanelScene) -> Option<(&Node, &Node)> {
+    scene.room?;
+    let Kind::Row { children } = &scene.tree.root.kind else { return None };
+    match &children[..] {
+        [list, column] if matches!(list.kind, Kind::List { .. }) && matches!(column.kind, Kind::Column { .. }) => Some((list, column)),
+        _ => None,
+    }
+}
+
 /// How many rows a list shows at once. In a large panel the only list has the room that everything else leaves.
 fn list_rows(scene: &PanelScene) -> usize {
     fn lists(node: &Node) -> usize {
@@ -227,9 +241,9 @@ fn has_select(node: &Node) -> bool {
     }
 }
 
-/// The children that are drawn where they are: the actions are not, and leave no gap.
+/// The children that are drawn where they are: the actions and what says that this is a talk are not, and leave no gap.
 fn in_place(children: &[Node]) -> impl Iterator<Item = &Node> {
-    children.iter().filter(|c| !matches!(c.kind, Kind::Actions { .. }))
+    children.iter().filter(|c| !matches!(c.kind, Kind::Actions { .. } | Kind::Chat(_)))
 }
 
 fn node_height(node: &Node, list_rows: usize) -> f32 {
@@ -261,7 +275,8 @@ fn node_height(node: &Node, list_rows: usize) -> f32 {
         Kind::Toggle { label, check, .. } => parts::toggle_height(label, *check),
         Kind::TextArea { lines, .. } => parts::area_height(*lines),
         Kind::Document { text } => parts::document_height(&document::parse(text)),
-        Kind::Actions { .. } => 0.0,
+        // In place of nothing: in a panel that is a talk its parts are drawn by it.
+        Kind::Actions { .. } | Kind::Chat(_) => 0.0,
         Kind::Unknown => SMALL_LINE,
         Kind::Gallery { tiles, columns, .. } => {
             let rows = tiles.len().div_ceil(usize::from(*columns).max(1)) as f32;
@@ -470,6 +485,8 @@ struct ListState {
     scroll: UniformListScrollHandle,
     /// The row index last brought into view, so a selection that stayed leaves the list where it was scrolled.
     shown: Option<usize>,
+    /// Which line each row is where there are others between them, and how high a line is: the talks of a chat.
+    slots: Option<(Vec<usize>, f32)>,
 }
 
 /// What a key did.
@@ -521,6 +538,8 @@ pub(crate) struct Panel {
     documents: HashMap<String, Rc<Vec<Block>>>,
     lists: HashMap<String, ListState>,
     scroll: ScrollHandle,
+    /// The column beside the list at the side, as the last frame had it.
+    beside: Option<String>,
     /// Where each component was drawn in the last frame, by id.
     drawn: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
     /// The tree the state was last brought in line with.
@@ -532,6 +551,9 @@ pub(crate) struct Panel {
     turns: HashMap<String, dials::Turn>,
     /// How loud what each slider is for is drawn.
     sounds: sound::Sounds,
+    /// What a panel that is a talk has besides, and the window it is in.
+    talk: chat::Talk,
+    around: chat::Around,
 }
 
 impl Panel {
@@ -548,12 +570,15 @@ impl Panel {
             handles: HashMap::new(),
             lists: HashMap::new(),
             scroll: ScrollHandle::new(),
+            beside: None,
             drawn: Rc::default(),
             tree: None,
             images: Vec::new(),
             started: Instant::now(),
             turns: HashMap::new(),
             sounds: sound::Sounds::default(),
+            talk: chat::Talk::default(),
+            around: chat::Around::default(),
         }
     }
 
@@ -636,6 +661,8 @@ impl Panel {
         self.turns.clear();
         self.sounds.clear();
         self.scroll = ScrollHandle::new();
+        self.beside = None;
+        self.talk.clear(window);
         self.drawn.borrow_mut().clear();
         self.tree = None;
     }
@@ -752,7 +779,7 @@ impl Panel {
         // Lists: the selected row stays while it is there; otherwise the first row.
         self.lists.retain(|id, _| lists.contains_key(id));
         for (id, rows) in lists {
-            let state = self.lists.entry(id).or_insert_with(|| ListState { row: None, target: None, scroll: UniformListScrollHandle::new(), shown: None });
+            let state = self.lists.entry(id).or_insert_with(|| ListState { row: None, target: None, scroll: UniformListScrollHandle::new(), shown: None, slots: None });
             if let Some(row) = state.row.as_ref().and_then(|id| rows.iter().find(|row| &row.id == id)) {
                 if state.target.as_ref().is_some_and(|id| !row.buttons.iter().any(|b| &b.id == id)) {
                     state.target = None;
@@ -878,6 +905,9 @@ impl Panel {
     /// Scrolls the panel the least that brings control `id` wholly into sight (its top, when it is taller than the
     /// panel), by where the last frame drew it: a control the keyboard moved to is always one the person sees.
     pub(crate) fn reveal(&self, id: &str) {
+        if self.talk.fixed.contains(id) {
+            return;
+        }
         let Some(b) = self.drawn.borrow().get(id).copied() else { return };
         self.reveal_bounds(b);
     }
@@ -918,8 +948,9 @@ impl Panel {
         if list.size.height <= px(0.0) {
             return None;
         }
-        let top = list.top() + px(i as f32 * ROW_HEIGHT) + handle.base_handle.offset().y;
-        Some((Bounds { origin: gpui::point(list.origin.x, top), size: gpui::size(list.size.width, px(ROW_HEIGHT)) }, list))
+        let (line, high) = state.slots.as_ref().map_or((i, ROW_HEIGHT), |(lines, high)| (lines.get(i).copied().unwrap_or(i), *high));
+        let top = list.top() + px(line as f32 * high) + handle.base_handle.offset().y;
+        Some((Bounds { origin: gpui::point(list.origin.x, top), size: gpui::size(list.size.width, px(high)) }, list))
     }
 
     /// Whether row `i` of list `id` is wholly in sight: inside the list's own scrolling area and inside the panel's
@@ -928,7 +959,9 @@ impl Panel {
         let Some((row, list)) = self.row_place(id, i) else { return true };
         let inside = |b: Bounds<Pixels>, v: Bounds<Pixels>| b.top() >= v.top() - px(0.5) && b.bottom() <= v.bottom() + px(0.5);
         let panel = self.scroll.bounds();
-        inside(row, list) && (panel.size.height <= px(0.0) || inside(row, panel))
+        // Beside a talk the list does not scroll with it.
+        let aside = self.lists.get(id).is_some_and(|l| l.slots.is_some());
+        inside(row, list) && (aside || panel.size.height <= px(0.0) || inside(row, panel))
     }
 
     /// Brings row `i` of list `id` wholly into sight: the list scrolls the least that puts the row inside it, then
@@ -952,12 +985,17 @@ impl Panel {
             handle.base_handle.set_offset(offset);
             offset.y - before
         };
-        self.reveal_bounds(Bounds { origin: gpui::point(row.origin.x, row.top() + moved), size: row.size });
+        if state.slots.is_none() {
+            self.reveal_bounds(Bounds { origin: gpui::point(row.origin.x, row.top() + moved), size: row.size });
+        }
     }
 
     /// Whether control `id` is wholly in sight in the last frame drawn, as far as the panel knows (`true` when it
     /// was not recorded).
     fn in_sight(&self, id: &str) -> bool {
+        if self.talk.fixed.contains(id) {
+            return true;
+        }
         let Some(b) = self.drawn.borrow().get(id).copied() else { return true };
         let view = self.scroll.bounds();
         view.size.height <= px(0.0) || (b.top() >= view.top() - px(0.5) && b.bottom() <= view.bottom() + px(0.5))
@@ -1073,6 +1111,7 @@ impl Panel {
                         self.reveal_row(&id, at);
                         return (Took::Handled, false);
                     }
+                    self.talk.pressed(true);
                     let row = &rows[at];
                     let target = self.lists.get(&id).and_then(|s| s.target.clone());
                     let event = match target.as_ref().and_then(|t| row.buttons.iter().find(|b| &b.id == t)) {
@@ -1106,7 +1145,7 @@ impl Panel {
     }
 
     /// A key on a choice or a gallery that has the focus, or on a choice that has the box's arrows. False when it is neither, or for Up and Down where they leave it.
-    fn pick(&self, id: &str, key: &str, tree: &Tree, host: &Rc<dyn InputHost>) -> bool {
+    fn pick(&mut self, id: &str, key: &str, tree: &Tree, host: &Rc<dyn InputHost>) -> bool {
         let tell = |event| host.event(InputEvent::Panel(PanelEvent::Component(event)));
         match tree.find(id).map(|n| &n.kind) {
             Some(Kind::Choice { options, chosen, .. }) => {
@@ -1121,6 +1160,7 @@ impl Panel {
                     self.reveal(&from);
                 } else if key != "enter" {
                     if let Some(to) = beside(key, at, options.len(), options.len()) {
+                        self.talk.pressed(false);
                         self.reveal(&tile_of(id, &options[to].id));
                         tell(ui::Event::Chosen { id: id.into(), option: options[to].id.clone() });
                     }
@@ -1168,7 +1208,22 @@ impl Panel {
         let zone = only_zone(&scene.tree.root).map(str::to_string);
         let look = Look { one_zone: zone.is_some(), still, ..Look::of(t) };
         let mut animate = false;
-        let body = self.node(&scene.tree.root, scene, host, &look, window, cx, &mut animate);
+        let talk = self.talk(scene, host, &look, window, cx, &mut animate);
+        let is_talk = talk.is_some();
+        let (beside, main) = side(scene).map_or((None, &scene.tree.root), |(list, column)| (Some(list), column));
+        let beside = beside.filter(|_| !is_talk).map(|list| {
+            let Kind::List { rows } = &list.kind else { unreachable!("a list is at the side") };
+            let frame = recorder(self.drawn.clone(), list.id.clone());
+            let rows = self.list(&list.id, rows, scene, host, &look, window, cx);
+            div().flex_none().w(px(MARGIN + SIDE_WIDTH)).h_full().pl(px(MARGIN)).py(px(PAD)).child(div().relative().size_full().child(rows).child(frame))
+        });
+        // Another column beside the list is another thing, and seen from its top.
+        let shown = beside.is_some().then(|| main.id.clone());
+        if shown.is_some() && self.beside.as_ref().is_some_and(|id| *id != main.id) {
+            self.scroll.set_offset(gpui::Point::default());
+        }
+        self.beside = shown;
+        let body = talk.unwrap_or_else(|| self.columns(main, beside, scene, host, &look, window, cx, &mut animate));
         if animate {
             window.request_animation_frame();
         }
@@ -1208,25 +1263,20 @@ impl Panel {
             .w_full()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .id("ft-plugin-tree")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .px(px(MARGIN))
-                    .py(px(PAD))
-                    .flex()
-                    .flex_col()
-                    .child(body),
-            )
-            .child(listing::bar_of_scroll(self.scroll.clone(), t))
+            .child(body)
+            .children((!is_talk).then(|| listing::bar_of_scroll(self.scroll.clone(), t)))
             .children(holds)
             .children(notice)
             .children(self.beside_menu(cx))
             .into_any_element()
+    }
+
+    /// The tree in its scrolling box, beside what is at the side.
+    #[allow(clippy::too_many_arguments)]
+    fn columns(&mut self, main: &Node, beside: Option<gpui::Div>, scene: &PanelScene, host: &Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>, animate: &mut bool) -> AnyElement {
+        let body = self.node(main, scene, host, look, window, cx, animate);
+        let tree = div().id("ft-plugin-tree").flex_1().min_w_0().h_full().overflow_y_scroll().track_scroll(&self.scroll).px(px(MARGIN)).py(px(PAD)).flex().flex_col().child(body);
+        div().flex_1().min_h_0().w_full().flex().flex_row().children(beside).child(tree).into_any_element()
     }
 
     /// An invisible element that follows the pointer while it holds a slider's thumb, wherever in or out of the window it
@@ -1408,6 +1458,10 @@ impl Panel {
                 self.dials(&node.id, dials, more, scene, host, look, window, cx, animate)
             }
             Kind::List { rows } => self.list(&node.id, rows, scene, host, look, window, cx),
+            Kind::Progress { value: None } if look.talk => {
+                *animate |= !look.still;
+                self.dots(look)
+            }
             Kind::Progress { value } => {
                 let track = div().w_full().h(px(PROGRESS_HEIGHT)).relative().rounded_full().overflow_hidden().bg(t.blank);
                 match value {
@@ -1537,7 +1591,7 @@ impl Panel {
             Kind::Document { .. } => self.document(&node.id, host, look),
             // The bar under the panel.
             // A plug-in's own window is over the panel, and the ground shows where it lets it.
-            Kind::Actions { .. } | Kind::Window { .. } => return div().into_any_element(),
+            Kind::Actions { .. } | Kind::Chat(_) | Kind::Window { .. } => return div().into_any_element(),
             Kind::Unknown => parts::unknown(look),
         };
         div().relative().w_full().flex_none().child(inner).child(frame).into_any_element()
@@ -1697,7 +1751,7 @@ impl Panel {
         grid.relative().children(ring).children(all).into_any_element()
     }
 
-    /// A list: up to [`list_rows`] rows tall, the rest by scrolling; the selected row marked while the list has the
+    /// A list: up to [`list_rows`] rows tall, or as high as the panel at its side ([`side`]), the rest by scrolling; the selected row marked while the list has the
     /// focus, and the chosen row button outlined.
     #[allow(clippy::too_many_arguments)]
     fn list(&mut self, id: &str, rows: &[ListRow], scene: &PanelScene, host: &Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>) -> AnyElement {
@@ -1723,7 +1777,8 @@ impl Panel {
         let drawn = self.drawn.clone();
         let name = SharedString::from(format!("ft-plugin-list-{id}"));
         let count = rows.len();
-        let shown = count.clamp(1, list_rows(scene));
+        let aside = side(scene).is_some_and(|(list, _)| list.id == id);
+        let high = (!aside).then(|| count.clamp(1, list_rows(scene)) as f32 * ROW_HEIGHT);
         let body = uniform_list(ElementId::Name(name.clone()), count, move |range, _, _| {
             range
                 .filter_map(|r| {
@@ -1798,6 +1853,10 @@ impl Panel {
                                 let (list, row) = (list_id.clone(), row_id.clone());
                                 view.update(cx, |this, cx| {
                                     this.panel.choose_row(&list, &row, None, window, cx);
+                                    if aside {
+                                        // It changed what is beside it, and what is typed next is for that.
+                                        window.focus(&this.panel.box_focus, cx);
+                                    }
                                     cx.notify();
                                 });
                                 host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::RowClicked { list, row })));
@@ -1821,12 +1880,18 @@ impl Panel {
         })
         .track_scroll(&scroll)
         .w_full()
-        .h(px(shown as f32 * ROW_HEIGHT));
+        .map(|d| match high {
+            Some(high) => d.h(px(high)),
+            None => d.h_full(),
+        });
         let scrolled = scroll.0.borrow().base_handle.clone();
         let mut frame = div()
             .id(ElementId::Name(SharedString::from(format!("ft-plugin-list-frame-{id}"))))
             .w_full()
-            .h(px(shown as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER))
+            .map(|d| match high {
+                Some(high) => d.h(px(high + 2.0 * LIST_BORDER)),
+                None => d.h_full(),
+            })
             .rounded(px(glass::CARD_RADIUS))
             .raised(&t)
             .when(focused, |d| d.border_color(look.accent))
@@ -1957,11 +2022,13 @@ struct Look {
     one_zone: bool,
     /// Nothing moves that need not.
     still: bool,
+    /// In a talk, whose words are larger.
+    talk: bool,
 }
 
 impl Look {
     fn of(t: &Theme) -> Look {
-        Look { t: *t, accent: t.selected_background.into(), hover: t.hover, raised_hover: t.raised_hover, one_zone: false, still: false }
+        Look { t: *t, accent: t.selected_background.into(), hover: t.hover, raised_hover: t.raised_hover, one_zone: false, still: false, talk: false }
     }
 }
 

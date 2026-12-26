@@ -217,11 +217,11 @@ impl NotesView {
                 .h(px(30.0))
         };
         let (narrow, wide) = ("\u{E923}", "\u{E922}");
-        bar::row()
+        bar::row(0.0)
             .child(glass::hairline(t, 0.0).bottom_0())
             .child(bar::chip(t, "笔记", None::<fn()>))
             .child(
-                bar::field(t, &self.search, cx)
+                bar::field(t, &self.search, 1, None, cx)
                     .debug_selector(|| "ft-notes-search".into())
                     .on_key_down(move |event, window, cx| {
                         view.update(cx, |v, cx| v.search_key(event, window, cx))

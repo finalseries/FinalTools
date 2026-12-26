@@ -636,10 +636,12 @@ fn open_plugin_row(row: usize) {
     open_typed(|p, text| p.open_row(row, text));
 }
 
-/// Opens a plug-in with the typed text as `open` does, which returns what the plug-in was given.
+/// Opens a plug-in with the typed text as `open` does, which returns what the plug-in was given. The session has the text in
+/// one line, as the box shows it; a plug-in may take what was pasted with the breaks it had.
 fn open_typed(open: impl FnOnce(&mut plugins::Plugins, &str) -> Option<String>) {
     glide::hold();
     let text = with(|a| a.session.text().to_string()).unwrap_or_default();
+    let text = input().map_or(text.clone(), |i| i.as_pasted(&text));
     let rest = with(|a| open(&mut a.plugins, &text)).flatten();
     plugin_opened(rest);
 }

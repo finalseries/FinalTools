@@ -45,6 +45,8 @@ pub struct Footer {
     pub more: bool,
     /// Esc closes the panel that shows; said where the panel has no actions.
     pub back: bool,
+    /// Keys and what they do, after what the window is showing.
+    pub says: Option<(String, String)>,
 }
 
 /// `keys` as caps, `Ctrl+Enter` as two.
@@ -208,6 +210,7 @@ pub(crate) fn draw(
         .when(!t.high_contrast, |d| d.bg(t.raised))
         .child(glass::hairline(t, 0.0).top_0())
         .child(mark(footer, t, scale, menu))
+        .children(footer.says.as_ref().map(|(keys, does)| part("ft-footer-says", does, keys, t.secondary.into(), t, None::<fn(&ClickEvent, &mut Window, &mut App)>)))
         .child(div().flex_1())
         .child(
             div()

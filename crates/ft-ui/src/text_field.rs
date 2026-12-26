@@ -30,6 +30,16 @@ pub enum TextFieldEvent {
     /// An insertion was refused whole because it would take the text past the field's length
     /// ([`TextField::limit`]): the text is as it was.
     Refused,
+    /// A text was pasted that [`TextField::set_lines`] says is the holder's to keep: it is not in the field.
+    Pasted(String),
+}
+
+/// A pasted text of so many lines, or of so many characters, is better kept beside the field than read in it.
+const LONG_LINES: usize = 10;
+const LONG_CHARS: usize = 1_000;
+
+pub(crate) fn is_long(text: &str) -> bool {
+    text.split('\n').count() >= LONG_LINES || text.chars().nth(LONG_CHARS - 1).is_some()
 }
 
 /// Steps of the undo history: at most this many are kept.
@@ -41,7 +51,11 @@ pub(crate) struct Snapshot {
     text: String,
     selection: Range<usize>,
     reversed: bool,
+    broken: Vec<Broken>,
 }
+
+/// A text with line breaks that was pasted into a field of one line: where it is there, and as a field of many would have it.
+pub(crate) type Broken = (Range<usize>, String);
 
 impl Snapshot {
     pub(crate) fn has_breaks(&self) -> bool {
@@ -105,6 +119,9 @@ pub struct TextField {
     area: Option<area::Area>,
     /// The holder selected the whole text ([`TextField::offer`]), and the person has selected nothing else since.
     offered: bool,
+    /// What was pasted with line breaks into a field of one line since the holder last put a text in, while nothing in it is
+    /// changed.
+    broken: Vec<Broken>,
 }
 
 impl EventEmitter<TextFieldEvent> for TextField {}
@@ -137,6 +154,7 @@ impl TextField {
             selecting: false,
             area: None,
             offered: false,
+            broken: Vec::new(),
         }
     }
 
@@ -175,7 +193,8 @@ impl TextField {
         if self.masked {
             std::iter::repeat_n(MASK, self.text.chars().count()).collect()
         } else {
-            self.text.clone()
+            // The holder may have put breaks in ahead of the lines for them.
+            self.text.replace('\n', " ")
         }
     }
 
@@ -251,8 +270,29 @@ impl TextField {
         self.undo.clear();
         self.redo.clear();
         self.last_step = None;
+        self.broken.clear();
         self.show_the_start();
         cx.notify();
+    }
+
+    /// The texts pasted into this field of one line that had more: where they are in [`TextField::committed`], and as they
+    /// were.
+    pub(crate) fn broken(&self) -> Vec<Broken> {
+        let held = self.marked.clone().unwrap_or(0..0);
+        let back = |at: usize| if at >= held.end { at - held.len() } else { at };
+        self.broken.iter().map(|(at, was)| (back(at.start)..back(at.end), was.clone())).collect()
+    }
+
+    /// Puts `new` in place of `range`: what was pasted goes along, and is forgotten where it is not whole any more.
+    fn put(&mut self, range: Range<usize>, new: &str) {
+        self.text.replace_range(range.clone(), new);
+        self.broken.retain_mut(|(at, _)| {
+            if range.end <= at.start {
+                *at = at.start - range.len() + new.len()..at.end - range.len() + new.len();
+                return true;
+            }
+            range.start >= at.end
+        });
     }
 
     /// What the person typed and where the caret is, for the field that comes in place of this one: none for a secret.
@@ -262,7 +302,7 @@ impl TextField {
             return None;
         }
         Some(match &self.marked {
-            Some(m) => Snapshot { text: self.committed(), selection: m.start..m.start, reversed: false },
+            Some(m) => Snapshot { text: self.committed(), selection: m.start..m.start, reversed: false, broken: self.broken() },
             None => self.snapshot(),
         })
     }
@@ -292,13 +332,14 @@ impl TextField {
     }
 
     fn snapshot(&self) -> Snapshot {
-        Snapshot { text: self.text.clone(), selection: self.selection.clone(), reversed: self.reversed }
+        Snapshot { text: self.text.clone(), selection: self.selection.clone(), reversed: self.reversed, broken: self.broken.clone() }
     }
 
     fn restore(&mut self, s: Snapshot) {
         self.text = s.text;
         self.selection = s.selection;
         self.reversed = s.reversed;
+        self.broken = s.broken;
         self.marked = None;
         self.follow();
     }
@@ -386,7 +427,7 @@ impl TextField {
             match self.before_composition.take() {
                 Some(before) => self.restore(before),
                 None => {
-                    self.text.replace_range(marked.clone(), "");
+                    self.put(marked.clone(), "");
                     self.selection = marked.start..marked.start;
                     self.reversed = false;
                 }
@@ -458,6 +499,11 @@ impl TextField {
     /// Puts `new` in place of `range` as one step of kind `step`, caret after it. An insertion the field's length
     /// has no room for is refused instead.
     fn replace(&mut self, range: Range<usize>, new: &str, step: Step, cx: &mut Context<Self>) {
+        self.replace_with(range, new, None, step, cx);
+    }
+
+    /// As [`TextField::replace`], where `new` is one line of what `was` more.
+    fn replace_with(&mut self, range: Range<usize>, new: &str, was: Option<String>, step: Step, cx: &mut Context<Self>) {
         if !self.fits(&range, new) {
             self.refuse(cx);
             return;
@@ -468,8 +514,15 @@ impl TextField {
         let step = if composing { Step::Other } else { step };
         let before = if composing { self.before_composition.take() } else { None }.unwrap_or_else(|| self.snapshot());
         let joins = !composing && self.joins_last(step, &range);
-        self.text.replace_range(range.clone(), new);
+        self.put(range.clone(), new);
         let at = range.start + new.len();
+        if composing && before.text == self.text {
+            // It was cancelled.
+            self.broken.clone_from(&before.broken);
+        }
+        if let Some(was) = was {
+            self.broken.push((range.start..at, was));
+        }
         self.selection = at..at;
         self.reversed = false;
         self.marked = None;
@@ -489,8 +542,13 @@ impl TextField {
 
     /// Puts clipboard text in at the caret, as one line in a field of one.
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        let text = self.pasted(text);
-        self.replace(self.selection.clone(), &text, Step::Other, cx);
+        let own = self.pasted(text);
+        if self.holds_long() && is_long(&own) {
+            cx.emit(TextFieldEvent::Pasted(own));
+            return;
+        }
+        let breaks = !self.has_lines() && !self.masked && text.contains(['\n', '\r']);
+        self.replace_with(self.selection.clone(), &own, breaks.then(|| area::many_lines(text)), Step::Other, cx);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -707,7 +765,7 @@ impl EntityInputHandler for TextField {
             // The composition begins: the step it becomes starts from here.
             self.before_composition = Some(self.snapshot());
         }
-        self.text.replace_range(range.clone(), new_text);
+        self.put(range.clone(), new_text);
         self.marked = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
         // The composition was cancelled: the text is as before it, and no step; when it is not (a selection the
         // composition replaced is gone), the change is a step.
@@ -724,6 +782,9 @@ impl EntityInputHandler for TextField {
         self.reversed = false;
         self.follow();
         if let Some(before) = cancelled {
+            if before.text == self.text {
+                self.broken.clone_from(&before.broken);
+            }
             self.record_step(before, Step::Other, false);
         }
         cx.emit(TextFieldEvent::Changed);
@@ -1240,6 +1301,39 @@ mod tests {
         assert_eq!(text(cx, &field), "");
         assert!(events.borrow().is_empty(), "no step was there to undo: {:?}", events.borrow());
         assert!(!field.read_with(cx, |f, _| f.can_undo() || f.can_redo()));
+    }
+
+    /// Where a text with breaks was pasted stays known while the text around it changes, and while it is whole; each paste is
+    /// told once, and one that is refused is not remembered.
+    #[gpui::test]
+    fn a_text_pasted_with_breaks_is_known_where_it_is(cx: &mut TestAppContext) {
+        let (field, window, events) = field(cx, Some(12));
+        let broken = |cx: &TestAppContext| field.read_with(cx, |f, _| f.broken());
+        cx.simulate_input(window, "a b ");
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("a\nb".into())));
+        events.borrow_mut().clear();
+        cx.simulate_keystrokes(window, "ctrl-v");
+        assert_eq!((text(cx, &field).as_str(), broken(cx)), ("a b a b", vec![(4..7, "a\nb".to_string())]));
+        assert_eq!(*events.borrow(), [TextFieldEvent::Changed]);
+        cx.simulate_keystrokes(window, "home");
+        cx.simulate_input(window, "é");
+        assert_eq!(broken(cx)[0].0, 6..9, "in bytes");
+        cx.simulate_keystrokes(window, "end");
+        cx.simulate_input(window, "c");
+        assert_eq!(broken(cx)[0].0, 6..9);
+        // Changed inside, it is no more what was pasted; undone, it is again.
+        cx.simulate_keystrokes(window, "left left");
+        cx.simulate_input(window, "x");
+        assert_eq!(broken(cx), []);
+        cx.simulate_keystrokes(window, "ctrl-z");
+        assert_eq!(broken(cx)[0].0, 6..9);
+
+        cx.simulate_keystrokes(window, "end");
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("1\n2345".into())));
+        events.borrow_mut().clear();
+        cx.simulate_keystrokes(window, "ctrl-v");
+        assert_eq!((*events.borrow()).as_slice(), [TextFieldEvent::Refused]);
+        assert_eq!(broken(cx).len(), 1);
     }
 
     /// A field with a length: a paste that would take the text past it is refused whole, not cut to fit; so is a
