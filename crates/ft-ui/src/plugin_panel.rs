@@ -128,14 +128,16 @@ pub(crate) fn for_window(stroke: &Keystroke, held: bool, empty: bool, tree: &Tre
         "space" | "left" | "right" | "home" | "end" | "delete" if empty => true,
         "left" | "right" | "home" | "end" | "delete" | "insert" => false,
         "a" | "c" | "v" | "x" | "y" | "z" if m.control && !m.alt => false,
+        _ if function => true,
         // AltGr is Ctrl and Alt, and writes a character.
         _ if m.control && m.alt => false,
-        _ => function || with && key.chars().count() == 1 || with && key == "space",
+        _ => with && key.chars().count() == 1 || with && key == "space",
     };
     if !theirs || m.platform && !keys {
         return None;
     }
-    let once = keys || matches!(key, "enter" | "tab" | "escape" | "backspace" | "space") || function;
+    // Only what moves something goes on while it is held.
+    let once = keys || !matches!(key, "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end");
     Some((!(held && once)).then(|| ui::Event::Key { key: key.into(), ctrl: m.control, alt: m.alt, shift: m.shift, win: m.platform, held }))
 }
 
@@ -1981,7 +1983,7 @@ mod tests {
             let stroke = Keystroke::parse(keys).unwrap();
             for_window(&stroke, held, empty, &tree(back)).map(|e| e.is_some())
         };
-        for keys in ["up", "down", "pagedown", "enter", "tab", "shift-tab", "f5", "ctrl-l", "alt-1", "ctrl-shift-r", "ctrl-enter"] {
+        for keys in ["up", "down", "pagedown", "enter", "tab", "shift-tab", "f5", "ctrl-l", "alt-1", "ctrl-shift-r", "ctrl-enter", "ctrl-alt-f5"] {
             assert_eq!(told(keys, false, false, false), Some(true), "{keys}");
         }
         for keys in ["a", "left", "home", "space", "delete", "backspace", "ctrl-left", "ctrl-a", "ctrl-v", "ctrl-z", "ctrl-alt-e", "escape", "alt-f4", "win-e"] {
@@ -1993,6 +1995,10 @@ mod tests {
         assert_eq!((told("backspace", false, true, false), told("a", false, true, true)), (None, None));
         assert_eq!((told("escape", false, false, true), told("backspace", false, true, true), told("backspace", false, false, true)), (Some(true), Some(true), None));
         assert_eq!((told("down", true, false, false), told("enter", true, false, false), told("escape", true, true, true)), (Some(true), Some(false), Some(false)));
+        for keys in ["ctrl-l", "alt-1", "ctrl-space", "f5", "tab"] {
+            assert_eq!(told(keys, true, false, false), Some(false), "{keys} held");
+        }
+        assert_eq!((told("delete", true, true, false), told("end", true, true, false)), (Some(false), Some(true)));
         let all = Tree { root: node("w", Kind::Window { window: 7, height: 300, back: false, keys: true }) };
         let told = |keys: &'static str, held| for_window(&Keystroke::parse(keys).unwrap(), held, false, &all).map(|e| e.is_some());
         for keys in ["a", "left", "backspace", "escape", "ctrl-c", "ctrl-alt-p", "win-shift-p"] {

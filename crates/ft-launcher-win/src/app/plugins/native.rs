@@ -15,7 +15,7 @@ use ft_plugin_core::ui::Event;
 use ft_plugin_host::{Action, Dropped, End, Ender, Host, Launch, Limits, Record, Step};
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
-use super::{Running, Wake};
+use super::{Hosted, Running, Wake};
 
 /// Why a plug-in stopped.
 #[derive(Clone, Debug, PartialEq)]
@@ -295,7 +295,7 @@ impl Running for Native {
     fn file(&self, id: FileId) -> Option<Dropped> {
         self.host.file(id).cloned()
     }
-    fn owns(&self, window: u64) -> bool {
-        crate::app::hosted::belongs(window, self.host.pid())
+    fn own(&self, window: u64) -> Option<Hosted> {
+        Hosted::of(window, self.host.pid())
     }
 }

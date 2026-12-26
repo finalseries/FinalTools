@@ -85,6 +85,7 @@ use ft_update_win::http::{self, FetchError, Response};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
+use super::hosted::Window as Hosted;
 use crate::centre as settings;
 use crate::centre::general::StoreSwitches;
 use crate::centre::plugins::{BrokenNow, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsNow};
@@ -180,9 +181,9 @@ pub trait Running: Send {
     fn picture(&self, id: PictureId) -> Option<Vec<u8>>;
     /// A file dropped on the panel, by the number the plug-in knows it by.
     fn file(&self, id: FileId) -> Option<Dropped>;
-    /// Whether this is a window of the plug-in's own that can stand in the panel.
-    fn owns(&self, _window: u64) -> bool {
-        false
+    /// The window, if it is one of the plug-in's own that can stand in the panel.
+    fn own(&self, _window: u64) -> Option<Hosted> {
+        None
     }
 }
 
@@ -1172,8 +1173,8 @@ enum Call {
 /// a picture's bytes) put in, and counted, on the plug-in's thread before it is handed on. One past the limits holds
 /// no data on its way: its bytes are let go there, and the window answers it at once.
 enum Step {
-    /// The tree, its number, and the dropped files its pictures name.
-    Ui { tree: Tree, number: u64, files: Vec<(FileId, PathBuf, u64)> },
+    /// The tree, its number, the dropped files its pictures name, and the plug-in's window it is, if it is one.
+    Ui { tree: Tree, number: u64, files: Vec<(FileId, PathBuf, u64)>, own: Option<Hosted> },
     /// A file to read with its count (`size` is what it was dropped with), or the answer it gets at once.
     Read { request: RequestId, path: PathBuf, size: u64, held: Result<Held, FileOutcome> },
     /// A file to write with its bytes and their count, or `None`: answered `failed` at once.
@@ -1212,8 +1213,10 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
         .into_iter()
         .filter_map(|a| match a {
             Action::Ui(mut tree) => {
+                let mut own = None;
                 if let Kind::Window { window, .. } = tree.root.kind {
-                    if !running.owns(window) {
+                    own = running.own(window);
+                    if own.is_none() {
                         log(&format!("plugin {id}: names a window for its panel that is none of its own; not shown"));
                         tree.root.kind = Kind::Unknown;
                     }
@@ -1230,7 +1233,7 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
                 });
                 latest.number += 1;
                 latest.tree = Some(tree.clone());
-                Some(Step::Ui { tree, number: latest.number, files })
+                Some(Step::Ui { tree, number: latest.number, files, own })
             }
             Action::Read { request, file, path } => {
                 let size = running.file(file).map_or(0, |d| d.size);
@@ -2112,6 +2115,8 @@ struct Open {
     /// is at work.
     busy: usize,
     tree: Option<Rc<Tree>>,
+    /// The plug-in's window that tree is.
+    own: Option<Hosted>,
     /// The number of the tree on screen.
     tree_number: u64,
     /// The text of the box as the plug-in was last told.
@@ -2623,6 +2628,7 @@ impl Plugins {
             books,
             busy: 1,
             tree: None,
+            own: None,
             tree_number: 0,
             input: rest.to_string(),
             files: HashMap::new(),
@@ -2911,12 +2917,8 @@ impl Plugins {
     }
 
     /// The plug-in's own window that is the open panel, if it is one.
-    pub fn window(&self) -> Option<u64> {
-        let open = self.open.as_ref().filter(|o| o.calls.is_some())?;
-        match open.tree.as_ref()?.root.kind {
-            Kind::Window { window, .. } => Some(window),
-            _ => None,
-        }
+    pub fn window(&self) -> Option<Hosted> {
+        self.open.as_ref().filter(|o| o.calls.is_some())?.own
     }
 
     /// Whether the open panel's plug-in asked for a large one, from the moment it opens.
@@ -3172,7 +3174,7 @@ impl Plugins {
         let Some(open) = self.open.as_mut() else { return Outcome { closed: true, ..Outcome::default() } };
         let stamp = Stamp { gen: open.gen, tree: open.tree_number };
         match step {
-            Step::Ui { tree, number, files } => {
+            Step::Ui { tree, number, files, own } => {
                 // The session checked it; checked again, as everything drawn is.
                 if let Err(fault) = tree.check() {
                     log(&format!("plugin {id}: stopped; its tree failed the check: {fault:?}"));
@@ -3182,6 +3184,7 @@ impl Plugins {
                 open.files.extend(files.into_iter().map(|(f, p, s)| (f, (p, s))));
                 open.let_go(&tree);
                 open.tree = Some(Rc::new(tree));
+                open.own = own;
                 open.tree_number = number;
                 // The dropped files the tree shows as pictures are decoded on the I/O thread, once each.
                 self.want_pictures();
@@ -3244,6 +3247,8 @@ impl Plugins {
             }
             // As a `Reveal`: once for what the person did.
             Step::Connect => return Outcome { connect: true, ..Outcome::default() },
+            // The session knows of a `window` in the tree, and not that it was none of the plug-in's.
+            Step::Front if open.own.is_none() => {}
             Step::Front => return Outcome { front: true, ..Outcome::default() },
             Step::Notify { text, level } => open.notice = Some(Notice { text, level }),
             Step::Close => {
@@ -3454,6 +3459,9 @@ mod panel_tests {
         }
         fn file(&self, id: FileId) -> Option<Dropped> {
             self.files.lock().unwrap().get(&id).cloned()
+        }
+        fn own(&self, window: u64) -> Option<Hosted> {
+            Hosted::of(window, std::process::id())
         }
     }
 
@@ -4599,6 +4607,37 @@ mod panel_tests {
         assert_eq!(echoed(&p), "record of 5: a key");
         drop(p);
         gone(&data);
+    }
+
+    /// Only a plug-in whose own window is the panel has the input window come to the front.
+    #[test]
+    fn only_a_window_of_the_plug_in_s_own_is_shown_and_asks_for_the_front() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP};
+        // SAFETY: a class of Windows' own, and a window that is destroyed below, on this thread.
+        let made = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, 10, 10, None, None, None, None) }.unwrap();
+        let own = made.0 as usize as u64;
+        let tree = |window| Action::Ui(Tree { root: Node { id: "w".into(), kind: Kind::Window { window, height: 300, back: false, keys: false } } });
+        let mut h = scripted(Box::new(move |got, _| {
+            Ok(match got {
+                Got::Open => vec![tree(own)],
+                Got::Input(text) if text == "other" => vec![tree(u64::from(u32::MAX) - 1), Action::Front],
+                Got::Input(_) => vec![tree(own), Action::Front],
+                _ => vec![],
+            })
+        }));
+        assert!(h.p.open_row(0, "p").is_some());
+        h.p.settle();
+        assert_eq!(h.p.window(), Hosted::of(own, std::process::id()));
+        let mut asks = |text: &str| {
+            let told = h.p.input(text);
+            let front = told.and(h.p.settle()).front;
+            (front, h.p.window().is_some())
+        };
+        assert_eq!(asks("own"), (true, true));
+        assert_eq!(asks("other"), (false, false));
+        assert_eq!(asks("own again"), (true, true));
+        // SAFETY: made above.
+        unsafe { DestroyWindow(made) }.unwrap();
     }
 
     /// A plug-in that is an app is told how its service stands, has its tool called for it and no other, hears that the

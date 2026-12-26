@@ -168,7 +168,9 @@ impl Remote {
     /// program is there. Only where [`Remote::is_hosted`].
     pub fn front(&self) {
         #[cfg(windows)]
-        process::let_come_forward();
+        if let Some(link) = self.link() {
+            link.let_come_forward();
+        }
         self.send(&FromPlugin::Front, &[]);
     }
 

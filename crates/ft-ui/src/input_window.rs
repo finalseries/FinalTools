@@ -644,6 +644,10 @@ impl InputWindow {
                 if let Some(key) = told {
                     self.host.event(InputEvent::Panel(PanelEvent::Component(key)));
                 }
+                // One that is told once is done until it is let go, whatever the tree says by then.
+                if !held && for_window(&event.keystroke, true, empty, &tree) == Some(None) {
+                    self.spent = Some(event.keystroke.key.clone());
+                }
                 cx.stop_propagation();
                 return;
             }
@@ -3824,6 +3828,28 @@ mod tests {
         redraw(cx, &view, window);
         cx.simulate_keystrokes(window, "enter 6");
         assert_eq!((host.told(), shared.text.borrow().as_str()), (vec![], "56"), "nothing took the text");
+    }
+
+    /// A shortcut that was just set by pressing it does nothing in the box while it is still held.
+    #[gpui::test]
+    fn a_key_a_window_took_is_done_until_it_is_let_go(cx: &mut TestAppContext) {
+        let tree = |keys| Rc::new(Tree { root: node("w", Kind::Window { window: 7, height: 300, back: false, keys }) });
+        let host = PanelHost::open((*tree(true)).clone());
+        let (shared, view, window) = window(cx, host.clone());
+        set_text(cx, &shared, &view, window, "one two");
+        redraw(cx, &view, window);
+        host.told();
+        let press = |cx: &mut TestAppContext, is_held| gpui::VisualTestContext::from_window(window, cx).simulate_event(gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse("backspace").unwrap(), is_held, prefer_character_input: false });
+        press(cx, false);
+        assert_eq!(host.told().len(), 1);
+        *host.tree.borrow_mut() = Some(tree(false));
+        redraw(cx, &view, window);
+        press(cx, true);
+        press(cx, true);
+        assert_eq!((host.told(), shared.text.borrow().as_str()), (vec![], "one two"));
+        press(cx, false);
+        press(cx, true);
+        assert_eq!((host.told(), shared.text.borrow().as_str()), (vec![], "one t"));
     }
 
     /// An action may cost something, so keys held down are one press, in the box, with Ctrl and in the menu.

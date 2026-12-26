@@ -9,9 +9,9 @@ use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindowThreadProces
 
 use super::*;
 
-/// The plug-in's window and the process it was of when it was first put here.
+/// The plug-in's window and the plug-in's process, which it was a window of when its tree came.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Window {
+pub(crate) struct Window {
     handle: u64,
     process: u32,
 }
@@ -21,16 +21,23 @@ impl Window {
         HWND(self.handle as usize as *mut _)
     }
 
-    /// Not one that got the same handle after it.
+    /// `window` as one of process `pid`, if it is.
+    pub(crate) fn of(window: u64, pid: u32) -> Option<Window> {
+        Some(Window { handle: window, process: pid }).filter(|w| w.is_there())
+    }
+
+    /// Whether it still is a window of that process that is in no other: not one that got the same handle after it.
     fn is_there(self) -> bool {
-        process_of(self.hwnd()) == self.process
+        let hwnd = self.hwnd();
+        // SAFETY: a plain query.
+        self.process != 0 && process_of(hwnd) == self.process && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd
     }
 }
 
 /// What is to be seen now: the window, and what is kept free under it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Wanted {
-    handle: u64,
+    window: Window,
     under: u32,
 }
 
@@ -47,17 +54,10 @@ fn process_of(hwnd: HWND) -> u32 {
     pid
 }
 
-/// Whether `window` is a window of process `pid` that is in no other.
-pub(crate) fn belongs(window: u64, pid: u32) -> bool {
-    let hwnd = HWND(window as usize as *mut _);
-    // SAFETY: a plain query.
-    pid != 0 && process_of(hwnd) == pid && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd
-}
-
 fn wanted(a: &App) -> Option<Wanted> {
     let free = panel_shows(a) && a.surface.shown() != Some(Mode::History);
-    let handle = a.plugins.window().filter(|_| free)?;
-    Some(Wanted { handle, under: if a.plugins.notice().is_some() { NOTICE_HEIGHT as u32 } else { 0 } })
+    let window = a.plugins.window().filter(|_| free)?;
+    Some(Wanted { window, under: if a.plugins.notice().is_some() { NOTICE_HEIGHT as u32 } else { 0 } })
 }
 
 /// The panel may have changed: its window stands there, or goes. Nothing while the app's state is in use: what is changed
@@ -85,13 +85,7 @@ pub(super) fn follow() {
         (IsWindowVisible(input).as_bool(), rect, GetDpiForWindow(input).max(96))
     };
     let stood = STANDS.with(|s| s.get()).filter(|(w, _)| w.is_there());
-    let at = WANTED.with(|w| w.get()).filter(|_| visible).and_then(|w| {
-        let window = stood.map(|(s, _)| s).filter(|s| s.handle == w.handle).or_else(|| {
-            let process = process_of(HWND(w.handle as usize as *mut _));
-            (process != 0).then_some(Window { handle: w.handle, process })
-        })?;
-        Some((window, place(rect, w.under, Dpi(dpi))?))
-    });
+    let at = WANTED.with(|w| w.get()).filter(|w| visible && w.window.is_there()).and_then(|w| Some((w.window, place(rect, w.under, Dpi(dpi))?)));
     if at == stood {
         STANDS.with(|s| s.set(at));
         return;
@@ -165,10 +159,14 @@ mod tests {
         let number = |hwnd: HWND| hwnd.0 as usize as u64;
         let window = make(WS_POPUP, None);
         let inside = make(WS_CHILD, Some(window));
-        assert!(belongs(number(window), own));
-        assert!(!belongs(number(window), own + 1) && !belongs(number(inside), own));
+        let kept = Window::of(number(window), own).unwrap();
+        assert!(kept.is_there());
+        assert_eq!((Window::of(number(window), own + 1), Window::of(number(window), 0), Window::of(number(inside), own)), (None, None, None));
+        // The handle went to another process's window: what is kept is not that one.
+        assert!(!Window { process: own + 1, ..kept }.is_there());
         // SAFETY: made above.
         unsafe { DestroyWindow(window) }.unwrap();
-        assert!(!belongs(number(window), own) && !belongs(0, 0));
+        assert!(!kept.is_there());
+        assert_eq!((Window::of(number(window), own), Window::of(0, 0)), (None, None));
     }
 }
