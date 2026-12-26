@@ -208,11 +208,11 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     assert!(app.join("LICENSE-APACHE").is_file() && app.join("NOTICE").is_file(), "the licence and the notice");
     assert!(reg(&["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FinalToolsTest_is1"]).is_none(), "no uninstall entry");
 
-    // The choices for the next start: a first silent install has the default plug-in.
+    // The choices for the next start: a first silent install has the default plug-ins, and pins.
     let data = tmp.join("testdata");
     let choices = data.join("launcher").join("setup-choices.txt");
     let chosen = || std::fs::read_to_string(&choices).ok().map(|t| t.lines().map(str::to_string).collect::<Vec<_>>());
-    assert_eq!(chosen().as_deref(), Some(&["plugin\ttinyimg".to_string()][..]));
+    assert_eq!(chosen().as_deref(), Some(&["pins", "plugin\tvolume", "plugin\tdisplay", "plugin\tlocalsend", "plugin\ttinyimg"].map(String::from)[..]));
 
     // An upgrade in place: the next version over the first, into the same folder, one uninstall log.
     // The MIT text an older version left is taken away.
@@ -239,7 +239,13 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     assert!(said.lines().any(|l| l == "percent\t100"), "{said}");
     assert_eq!(said.lines().last(), Some(format!("app\t{}", app.display()).as_str()), "{said}");
     install_with(&setup_next, &app, &tmp.join("setup-none.log"), &["/PLUGINS="]);
-    assert_eq!(chosen().unwrap(), hotkeys, "no plug-in chosen");
+    assert_eq!(chosen().unwrap(), hotkeys, "no plug-in chosen, and an update pins nothing");
+    std::fs::write(&choices, "pins\r\nplugin\timagegen\r\n").unwrap();
+    install_with(&setup_next, &app, &tmp.join("setup-pins.log"), &["/PLUGINS=tinyimg"]);
+    assert_eq!(chosen().unwrap(), ["pins", "plugin\ttinyimg"], "a first install's pins wait for the first start");
+    std::fs::write(&choices, "pins_disabled\r\nplugin\timagegen\r\n").unwrap();
+    install_with(&setup_next, &app, &tmp.join("setup-unknown.log"), &["/PLUGINS=tinyimg"]);
+    assert_eq!(chosen().unwrap(), ["plugin\ttinyimg"], "a line that only begins like one is none");
 
     // Choices that cannot be written: the files are in place, and both the exit code and `/TOLD=` say what is not.
     let before = "plugin\timagegen\r\nsummon\t196640\r\n";

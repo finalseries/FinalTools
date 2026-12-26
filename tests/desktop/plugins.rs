@@ -20,8 +20,8 @@ use ft_launcher_win::windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
 };
-use ft_launcher_core::{catalog::EntryKey, persist, placement, user::{QueryUse, UserData}};
-use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_P, VK_RETURN};
+use ft_launcher_core::{catalog::EntryKey, persist, placement, session::PIN_PLACE, user::{QueryUse, UserData}};
+use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VK_A, VK_APPS, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_P, VK_RETURN, VK_RIGHT};
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW};
 
 use crate::desktop::update::{arrived, click, close_settings, open_page, query, says, show_page, Answer, Server};
@@ -689,8 +689,9 @@ fn p07_a_plug_in_is_pinned_by_its_menu_and_opened_from_its_pin() {
     let _desk = Desk::new();
     let setup = Setup::new("plugins-p07");
     let from = std::env::var("FT_WALK_PLUGIN").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-        let from = setup.root.dir("echo");
-        let m = Manifest { id: "echo".into(), name: "回声".into(), keywords: vec!["echo".into()], entry: "echo.exe".into(), ..shell_manifest() };
+        let from = setup.root.dir("pinwalk");
+        // Not by the name of the test build's own plug-in, which is there as well.
+        let m = Manifest { id: "pinwalk".into(), name: "固定走查".into(), keywords: vec!["pinwalk".into()], entry: "echo.exe".into(), ..shell_manifest() };
         std::fs::write(from.join(manifest::FILE), manifest::encode(&m)).unwrap();
         std::fs::write(from.join("echo.exe"), echo_program()).unwrap();
         from
@@ -783,6 +784,80 @@ fn p07_a_plug_in_is_pinned_by_its_menu_and_opened_from_its_pin() {
     wait_panel(&setup, "its row again", |p| p.rows == 1 && p.selected == Some(0));
     send_keys(&[key_input(VK_CONTROL, false), key_input(VK_P, false), key_input(VK_P, true), key_input(VK_CONTROL, true)]);
     assert!(wait_until(WAIT, || !pinned()), "taken away by Ctrl+P");
+    hidden(&l);
+    l.quit_clean();
+}
+
+/// A first install pins 音量, 显示器亮度 and LocalSend 互传. None is there: each keeps its place. Enter on
+/// the first installs it through the store, its own pin takes the place, and opens it. The two others stay, and one goes
+/// by its menu; a later start pins nothing again.
+#[test]
+fn p08_a_first_installs_pins_wait_for_their_plug_ins() {
+    let _one = serial();
+    let program = echo_program();
+    let _desk = Desk::new();
+    let pair = KeyPair::generate().unwrap();
+    let m = Manifest { id: "volume".into(), name: "音量".into(), keywords: vec!["volume".into()], entry: "echo.exe".into(), ..shell_manifest() };
+    let bytes = zip::write(&[(manifest::FILE, manifest::encode(&m).as_bytes()), ("echo.exe", &program), ("LICENSE", b"MIT OR Apache-2.0")], true);
+    let server = Server::start(vec![]);
+    let (index_text, sig_text) = signed_index_of(&pair, &server.releases(), &m, PACKAGE_PATH, &bytes);
+    server.set(vec![(INDEX_PATH, Answer::ok(index_text)), (SIG_PATH, Answer::ok(sig_text)), (PACKAGE_PATH, Answer::ok(bytes))]);
+    let setup = Setup::new("plugins-p08");
+    std::fs::write(setup.data.join(STORE_TEST_FILE), format!("url\t{}\nkey\t{}\n", server.releases(), hex::encode(&pair.public().unwrap()))).unwrap();
+    std::fs::write(setup.data.join("setup-choices.txt"), "pins\n").unwrap();
+    let user_file = setup.data.join(persist::USER_DATA_FILE);
+    let pinned = || persist::decode_user_data(&std::fs::read_to_string(&user_file).unwrap_or_default()).map(|u| u.pinned.iter().map(|k| k.as_str().to_string()).collect::<Vec<_>>()).unwrap_or_default();
+    let shown = |s: &State| s.actions.iter().map(|a| a.kind.clone()).filter(|k| k.starts_with("plugin|")).collect::<Vec<_>>();
+    let first = ["plugin|+volume", "plugin|+display", "plugin|+localsend", PIN_PLACE];
+    let three = ["plugin|volume", first[1], first[2], first[3]];
+
+    let l = setup.start_test_build();
+    assert!(wait_until(WAIT, || pinned() == first), "{:?}", pinned());
+    assert!(!setup.data.join("setup-choices.txt").exists(), "taken over");
+    l.summon();
+    l.wait("the three places", |s| s.text.is_empty() && shown(s) == first);
+    capture_input(&l, "pins-waiting");
+    press(VK_RETURN);
+    let there = install::folder(&setup.data).join("volume").join("echo.exe");
+    assert!(wait_until(WAIT, || there.is_file()), "installed by its pin");
+    if !l.shown() {
+        l.summon();
+    }
+    l.wait("the three places again", |s| s.text.is_empty() && shown(s) == three);
+    assert!(wait_until(WAIT, || pinned() == three), "its own pin is kept: {:?}", pinned());
+    capture_input(&l, "pins-one-there");
+    assert!(
+        wait_until(WAIT, || {
+            press(VK_RETURN);
+            panel_lines(&setup).is_some_and(|p| p.panel.as_deref() == Some("volume"))
+        }),
+        "opened from its pin"
+    );
+    capture_input(&l, "pins-opened");
+    hidden(&l);
+
+    // The second's menu: nothing but its pin.
+    l.summon();
+    l.wait("the empty box", |s| s.text.is_empty() && shown(s) == three);
+    press(VK_RIGHT);
+    press(VK_APPS);
+    l.wait("its menu", |s| s.menu.as_deref() == Some(&["取消固定".to_string()]));
+    press(VK_DOWN);
+    press(VK_RETURN);
+    assert!(wait_until(WAIT, || pinned() == [three[0], three[2], three[3]]), "{:?}", pinned());
+    hidden(&l);
+    l.quit_clean();
+
+    let l = setup.start_test_build();
+    l.summon();
+    l.wait("what was left", |s| s.text.is_empty() && shown(s) == [three[0], three[2], three[3]]);
+    hidden(&l);
+    // Something of their own: the empty place is not needed any more.
+    typed(&l, "shezhi");
+    l.wait("an action found", |s| !s.actions.is_empty());
+    send_keys(&[key_input(VK_CONTROL, false), key_input(VK_P, false), key_input(VK_P, true), key_input(VK_CONTROL, true)]);
+    assert!(wait_until(WAIT, || pinned().len() == 3 && !pinned().iter().any(|k| k == PIN_PLACE)), "{:?}", pinned());
+    capture_input(&l, "pins-own");
     hidden(&l);
     l.quit_clean();
 }

@@ -193,6 +193,13 @@ after keystrokes.
   the key `plugin|<id>`, is drawn with the plug-in's icon among them, and opens the plug-in as its row does with nothing
   typed. While the plug-in is switched off, withheld by the store or not installed the pin does not show, and keeps its
   place. A pinned plug-in's row has the mark of a pin at its end.
+- **What a first install pins keeps its place until it is there.** 音量, 显示器亮度 and LocalSend 互传 (`guide::PINNED`)
+  are pinned as `plugin|+<id>`, and show their icon faintly with the mark of a download (`Plugins::pins`; the icons are in `assets/plugins`); a press
+  installs it through the store as the installer's choices are, with a notice at the start and at the end. 取消固定 takes
+  it away. Once the plug-in is there its own pin, `plugin|<id>`, takes the place (`Session::replace_plugins`), and is then
+  like any other: removed or switched off, it does not show, as a pin the person made does not. After them an empty place, a dashed box with a
+  plus (`session::PIN_PLACE`), shows that something can be pinned; a press on it says how, and the first thing the person
+  pins takes it away.
 - **Opening.** What followed the keyword on the line goes into the box and to the plug-in as its first `input`
   (`关键字 文字`), and then as `entered`: the Enter or the click that opened the panel was made with that text there. The chip shows the plug-in's name; every change of the box is sent as `input`, whole. The session
   is left as it was (it still holds the typed line, hidden under the panel).
