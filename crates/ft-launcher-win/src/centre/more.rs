@@ -104,7 +104,6 @@ pub mod text {
     pub const RESTORE: &str = "恢复默认设置…";
     pub const EXPORT_NOTES: &str = "导出全部笔记…";
     pub const EXPORTING_NOTES: &str = "正在导出笔记…";
-    pub const NOTES_ARE_FILES: &str = "笔记以普通文件保存在数据目录，没有加密：能以这个 Windows 用户身份读取文件的程序，包括已安装的插件，都能读到。";
     pub const VERBOSE: &str = "详细日志";
     pub const PRODUCT: &str = "FinalTools";
     pub const NOTICES: &str = "第三方组件许可声明";
@@ -960,7 +959,6 @@ pub fn items(out: &mut Vec<Item>) {
                 out.push(kit::buttons([kit::button(ids::CLEAR_CLIPBOARD, text::CLEAR_CLIPBOARD)]));
                 out.push(Item::Gap);
                 out.push(kit::text(&d.notes));
-                out.push(kit::note(text::NOTES_ARE_FILES));
                 let export = if d.exporting_notes == Some(true) { text::EXPORTING_NOTES } else { text::EXPORT_NOTES };
                 out.push(kit::buttons([kit::button_if(ids::EXPORT_NOTES, export, d.exporting_notes == Some(false))]));
                 out.push(Item::Gap);

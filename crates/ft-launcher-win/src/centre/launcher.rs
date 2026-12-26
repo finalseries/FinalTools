@@ -151,6 +151,9 @@ pub fn picked(id: Id, option: Option<usize>, now: &Settings) -> Option<Change> {
 /// The names of the page's settings, in its order.
 pub const LABELS: [&str; 7] = ["呼出位置", "输入保留时间", "搜索本机应用", "显示最近区", "在输入窗显示笔记", "固定区显示数量", "最近区显示数量"];
 
+/// 04's REQ-439: said where the notes' setting is.
+const NOTES_ARE_FILES: &str = "笔记以普通文件保存在本机的数据目录，没有另外加密：能以这个 Windows 用户身份读取文件的程序，包括已安装的插件，都能读到。";
+
 pub fn items(now: &Settings, out: &mut Vec<Item>) {
     let positions: Vec<&str> = POSITIONS.iter().map(|p| position_label(*p)).collect();
     let retentions: Vec<&str> = RETENTION.iter().map(|r| retention_label(*r)).collect();
@@ -160,6 +163,7 @@ pub fn items(now: &Settings, out: &mut Vec<Item>) {
     out.push(kit::switch(ID_SEARCH, LABELS[2], now.search_local_apps));
     out.push(kit::switch(ID_RECENTS, LABELS[3], now.show_recents));
     out.push(kit::switch(ID_NOTES, LABELS[4], now.show_notes));
+    out.push(kit::note(NOTES_ARE_FILES));
     out.push(Item::Gap);
     STATE.with(|s| {
         let s = s.borrow();
@@ -230,6 +234,14 @@ mod tests {
         let next = Settings { pinned_limit: now.pinned_limit + 1, ..now.clone() };
         refresh(&now, &next, |_| false);
         assert!(!shows_reason(LauncherField::PinnedLimit));
+    }
+
+    #[test]
+    fn the_notes_switch_says_that_notes_are_ordinary_files() {
+        let mut out = Vec::new();
+        items(&Settings::default(), &mut out);
+        let at = out.iter().position(|i| matches!(i, Item::Switch { id: ID_NOTES, .. })).unwrap();
+        assert!(matches!(&out[at + 1], Item::Text { text, .. } if text == NOTES_ARE_FILES));
     }
 
     #[test]

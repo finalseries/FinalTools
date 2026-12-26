@@ -315,5 +315,5 @@ note stays in the window and is tried again (REQ-1136). The session keeps the ki
 
 It says how many notes there are, those of 最近删除 apart, and the space all files of the notes take together. The space is
 counted by the keeper's thread: the page shows the last number it knows and changes when another one comes. After every save it asks
-again. That the files are not
-encrypted and that other programs can read them is said there. The diagnostics have the two counts and nothing else of the notes.
+again. The diagnostics have the two counts and nothing else of the notes. That the files are not encrypted and that other programs
+can read them is said on the 输入窗 page, below the notes' switch (04's REQ-439).
