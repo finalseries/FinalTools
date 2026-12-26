@@ -108,9 +108,14 @@ impl Pasted {
         let (mut long, mut rest) = (Vec::new(), text.to_string());
         for (_, was) in &self.parts {
             let was = was.trim_matches('\n').trim_end();
-            // A plug-in is given its text without the blanks at the ends.
-            if crate::text_field::is_long(was) && rest.contains(was.trim_start()) {
-                rest = rest.replacen(was.trim_start(), "", 1).trim().to_string();
+            if !crate::text_field::is_long(was) {
+                continue;
+            }
+            // A plug-in is given its text without the blanks at the ends: one that begins it may have lost its own.
+            let at = rest.find(was).map(|at| at..at + was.len()).or_else(|| rest.starts_with(was.trim_start()).then(|| 0..was.trim_start().len()));
+            if let Some(at) = at {
+                rest.replace_range(at, "");
+                rest = rest.trim().to_string();
                 long.push(was.to_string());
             }
         }
@@ -270,6 +275,8 @@ mod tests {
         let is = format!("看看 {}", long.replace('\n', " "));
         let pasted = at(&is, &[("看看 ".len()..is.len(), &long)]);
         assert_eq!(pasted.split(pasted.restore(&is).trim()), (vec![long.trim_end().to_string()], "看看".into()));
+        // Its own blanks go with it, and those around it stay.
+        assert_eq!(pasted.split(&format!("前 {}后", long.trim_end())), (vec![long.trim_end().to_string()], "前 后".into()));
         // Alone it lost the blanks before its first line, and has them again.
         assert_eq!(pasted.split(long.trim()), (vec![long.trim_end().to_string()], String::new()));
         // It came from somewhere else, or was written before.
