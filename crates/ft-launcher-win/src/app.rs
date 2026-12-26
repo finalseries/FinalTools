@@ -26,7 +26,7 @@ use ft_clip_win::tap::{self, Brought, Tap};
 use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::chip;
 use ft_common::placement::{enlarged, launcher_left, lowered, LARGE_PANEL_SURFACE, PIN_CELL_DIP};
-use ft_launcher_core::placement::{pins_left, slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
+use ft_launcher_core::placement::{pins_left, slot_rect, window_height, PlaceInput, PointPx, FOOTER_HEIGHT_DIP, INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::PIN_PLACE;
 use ft_launcher_core::session::{
@@ -57,7 +57,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetDoubleClic
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::copy::{EngineSlot, Slot, ThisRun, EXIT_WAIT, RUN_WITHIN, SHOWINGS};
-use crate::dialogs::{ask_alias, ask_clear, counts_as_ours, modal_open, ours, pick_path, track_menu, track_menu_entries, MenuEntry, MenuResult};
+use crate::dialogs::{ask_alias, ask_clear, counts_as_ours, modal_open, ours, pick_path, track_menu, track_menu_entries, track_menu_from, Corner, MenuEntry, MenuResult};
 use crate::startup::{StartupEntry, StartupError};
 use crate::tray::{self, SelectAction, TrayCommand, TrayEvent};
 use crate::front::{classify, Classified, Give, OnSummon, Reads};
@@ -76,6 +76,7 @@ use crate::live::{
 use crate::launch::launch;
 use crate::monitors::{self, Monitors};
 use crate::paste_slot::PasteSlot;
+use ft_ui::footer::Footer;
 use ft_ui::input_window::{Face, Line as SceneLine, Marked, Pin, Scene, Shown};
 use ft_ui::listing::Extent;
 use crate::sources::SourceDirs;
@@ -106,6 +107,7 @@ mod update;
 pub use update::UpdateOptions;
 #[cfg(feature = "desktop-tests")]
 pub use update::TEST_FILE as UPDATE_TEST_FILE;
+pub use plugins::composio_icon;
 #[cfg(feature = "desktop-tests")]
 pub use plugins::TEST_FILE as STORE_TEST_FILE;
 /// PR B: the update crates, reachable from the program's tests through this library (the root manifest names no
@@ -337,8 +339,8 @@ struct App {
     /// Which mode the window shows, and the window the focus goes back to.
     surface: Surface<HWND>,
     start: Instant,
-    /// Where the next item menu opens: at the pointer after a right-click, else under the selected row.
-    menu_at_pointer: bool,
+    /// Where the next item menu opens.
+    menu_at: MenuAt,
     /// The history's commands, run in order off this thread (plan 1.6).
     ops: Option<Ops>,
     /// Tickets of the history's takes, counting up, and the one whose answer is awaited.
@@ -657,6 +659,7 @@ pub fn run(opts: Options) -> i32 {
     shot::launcher::init(&mut session, &opts.data_dir, fresh);
     // 04's 停用的条目 (REQ-425): the session leaves them out from its first showing.
     let _ = session.handle(0, Event::DisabledEntries(disabled_set(&prefs)));
+    let _ = session.handle(0, Event::PinLookChanged(prefs.pin_look));
     // Both registered here, before the window is named (S-01); what came of it is announced once the app exists.
     let mut table = HotkeyTable::start(settings.hotkey, clip_settings.hotkey, &mut crate::hotkeys::System { hwnd: h.hwnd });
     // 04's command hotkeys (REQ-417), after the summon and history, which win an equal value (D11).
@@ -767,7 +770,7 @@ pub fn run(opts: Options) -> i32 {
         font_dpi: 0,
         surface: Surface::new(),
         start: Instant::now(),
-        menu_at_pointer: false,
+        menu_at: MenuAt::Row,
         ops: None,
         take_ticket: 0,
         pending_take: None,
@@ -1050,9 +1053,10 @@ fn apply_prefs(p: Prefs) {
         let changed = a.table.adopt_commands(&p.command_hotkeys, &mut crate::hotkeys::System { hwnd: h.hwnd });
         (changed, a.table.take_failed())
     });
-    let verbose = p.verbose_log;
+    let (verbose, look) = (p.verbose_log, p.pin_look);
     with(|a| a.prefs = p);
     pr9::prefs_changed(verbose);
+    dispatch(Event::PinLookChanged(look));
     // 04's REQ-425: the disabled entries as the file now holds them.
     if with(|a| *a.session.disabled_entries() != disabled).unwrap_or(false) {
         dispatch(Event::DisabledEntries(disabled));
@@ -1106,6 +1110,7 @@ fn appearance_now(p: &Prefs, system: ft_prefs_core::palette::System) -> settings
     settings::AppearanceNow {
         theme: p.theme,
         accent: p.accent,
+        pins: p.pin_look,
         shade: ft_prefs_core::palette::shade(p.theme, system.dark),
         high_contrast: system.high_contrast.is_some(),
     }
@@ -1131,6 +1136,7 @@ fn appearance_apply(edit: settings::AppearanceEdit, base: settings::appearance::
             settings::AppearanceNow {
                 theme: base.0,
                 accent: base.1,
+                pins: base.2,
                 shade: ft_prefs_core::palette::shade(base.0, system.dark),
                 high_contrast: system.high_contrast.is_some(),
             }
@@ -1151,6 +1157,7 @@ fn appearance_apply(edit: settings::AppearanceEdit, base: settings::appearance::
             match edit {
                 AppearanceEdit::Theme(t) => p.theme = t,
                 AppearanceEdit::Accent(c) => p.accent = c,
+                AppearanceEdit::Pins(l) => p.pin_look = l,
             }
             a.store.save_unless_accepted_since(ft_prefs_core::groups::Value::Preferences(p.clone()), seen).map(|()| p)
         }) else {
@@ -1158,7 +1165,9 @@ fn appearance_apply(edit: settings::AppearanceEdit, base: settings::appearance::
         };
         match saved {
             Ok(p) => {
+                let look = p.pin_look;
                 with(|a| a.prefs = p);
+                dispatch(Event::PinLookChanged(look));
                 // K-402: every window of the program in the new palette before the page shows the answer.
                 refresh_palette();
                 return AppearanceDone::Applied(appearance_current().unwrap_or(now));
@@ -4908,7 +4917,7 @@ fn history_menu_point() -> POINT {
             }
             None => POINT { x: l.search_box.left, y: l.search_box.bottom },
         };
-        Some((a.menu_at_pointer, spot))
+        Some((a.menu_at == MenuAt::Pointer, spot))
     })
     .flatten()
     .unwrap_or((true, POINT::default()));
@@ -5011,9 +5020,48 @@ fn history_window_menu() {
     history_dispatch(clip::Event::Key { key: clip::WINDOW_MENU_KEY.0, mods: clip::WINDOW_MENU_KEY.1, composing });
 }
 
-/// A menu of `items` at `at`, and the one chosen. `look` gives each its group, its glyph and its label; a line parts the
+/// Where an item menu opens: under the selected row, at the pointer after a right-click, or over the bar at the bottom of the
+/// window, whose 操作 it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuAt {
+    Row,
+    Pointer,
+    Footer,
+}
+
+/// A point of the screen, and the corner of the menu that stands there.
+#[derive(Clone, Copy)]
+struct MenuPlace {
+    at: POINT,
+    corner: Corner,
+}
+
+impl From<POINT> for MenuPlace {
+    fn from(at: POINT) -> MenuPlace {
+        MenuPlace { at, corner: Corner::TopLeft }
+    }
+}
+
+/// Over the bar at the bottom of the input window, at its left end or its `right` one.
+fn footer_place(right: bool) -> MenuPlace {
+    let input = handles().input;
+    let mut r = RECT::default();
+    // SAFETY: plain queries of our own window.
+    let dpi = unsafe {
+        let _ = GetWindowRect(input, &mut r);
+        GetDpiForWindow(input).max(96)
+    };
+    let (side, y) = (px(dpi, 8), r.bottom - px(dpi, FOOTER_HEIGHT_DIP));
+    match right {
+        true => MenuPlace { at: POINT { x: r.right - side, y }, corner: Corner::BottomRight },
+        false => MenuPlace { at: POINT { x: r.left + side, y }, corner: Corner::BottomLeft },
+    }
+}
+
+/// A menu of `items` at `place`, and the one chosen. `look` gives each its group, its glyph and its label; a line parts the
 /// groups.
-fn show_menu<T>(items: Vec<T>, look: impl Fn(&T) -> (u8, char, String), at: POINT) -> Option<T> {
+fn show_menu<T>(items: Vec<T>, look: impl Fn(&T) -> (u8, char, String), place: impl Into<MenuPlace>) -> Option<T> {
+    let MenuPlace { at, corner } = place.into();
     let (entries, mut items) = menu_entries(items, look);
     #[cfg(feature = "desktop-tests")]
     {
@@ -5021,7 +5069,7 @@ fn show_menu<T>(items: Vec<T>, look: impl Fn(&T) -> (u8, char, String), at: POIN
         with(|a| a.menu_open = Some(entries.iter().filter_map(|e| e.label()).map(|l| l.replace('\t', "  ")).collect()));
         write_test_state();
     }
-    let chosen = track_menu(handles().hwnd, &entries, at);
+    let chosen = track_menu_from(handles().hwnd, &entries, at, corner);
     #[cfg(feature = "desktop-tests")]
     with(|a| a.menu_open = None);
     chosen.and_then(|i| items.get_mut(i)?.take())
@@ -5335,14 +5383,17 @@ fn pointer() -> POINT {
     pt
 }
 
-/// At the pointer after a right-click; under the selected row after the keyboard.
-fn menu_point() -> POINT {
+/// Where the item menu opens, as [`App::menu_at`] says.
+fn menu_point() -> MenuPlace {
     let h = handles();
-    let (at_pointer, slot, left, placement) = with(|a| {
+    let (menu_at, slot, left, placement) = with(|a| {
         let v = a.session.view();
         let line = v.selected.and_then(|n| v.line_of_pick(n));
         // Under the icon itself on a line of pinned ones.
         let left = match line.map(|l| v.lines[l]) {
+            Some(Line::Recents { from, .. }) if v.selected.is_some_and(|s| s > v.pins.len() + from) => {
+                a.session.placement().map_or(60, |p| p.width.max(0) as u32 * 96 / p.dpi.0.max(1) / 2)
+            }
             Some(Line::Pins { from, .. }) => {
                 let (width, across) = (a.session.placement().map_or(0.0, |p| p.width as f32 * 96.0 / p.dpi.0 as f32), pins_on_first_line(v));
                 pins_left(width, across) as u32 + (v.selected.unwrap_or(from) - from) as u32 * PIN_CELL_DIP
@@ -5354,20 +5405,21 @@ fn menu_point() -> POINT {
             Some(row) => (Some(row), 60),
             None => (line.map(|l| l.saturating_sub(v.top) + plugin_lines(a)), left),
         };
-        (a.menu_at_pointer, slot, left, a.session.placement().copied())
+        (a.menu_at, slot, left, a.session.placement().copied())
     })
-    .unwrap_or((true, None, 60, None));
-    match (at_pointer, slot, placement) {
-        (false, Some(s), Some(p)) => {
+    .unwrap_or((MenuAt::Pointer, None, 60, None));
+    match (menu_at, slot, placement) {
+        (MenuAt::Footer, ..) => footer_place(true),
+        (MenuAt::Row, Some(s), Some(p)) => {
             let (_, bottom) = slot_rect(&p, s);
             let mut pt = POINT { x: px(p.dpi.0, left), y: bottom };
             // SAFETY: converting a point of our own window, the input window: the rows are drawn in it.
             unsafe {
                 let _ = ClientToScreen(h.input, &mut pt);
             }
-            pt
+            pt.into()
         }
-        _ => pointer(),
+        _ => pointer().into(),
     }
 }
 
@@ -5537,7 +5589,7 @@ fn height_for(a: &App, p: &ft_launcher_core::placement::Placement) -> i32 {
     }
     match a.plugins.panel_height(large_room(a, p)).filter(|_| panel_shows(a)) {
         Some(h) => {
-            let dip = INPUT_HEIGHT_DIP + h.ceil().max(0.0) as u32;
+            let dip = INPUT_HEIGHT_DIP + h.ceil().max(0.0) as u32 + FOOTER_HEIGHT_DIP;
             p.dpi.px(dip).min(p.max_height).max(least)
         }
         None => window_height(p, shown_lines(a)),
@@ -5559,7 +5611,7 @@ fn shown_at(a: &App, p: ft_launcher_core::placement::Placement) -> ft_launcher_c
 
 /// How high a large panel may be under the input row of the window placed as `p`, in logical units. `None` for any other panel.
 fn large_room(a: &App, p: &ft_launcher_core::placement::Placement) -> Option<f32> {
-    a.plugins.is_large().then(|| p.max_height as f32 * 96.0 / p.dpi.0 as f32 - INPUT_HEIGHT_DIP as f32)
+    a.plugins.is_large().then(|| p.max_height as f32 * 96.0 / p.dpi.0 as f32 - (INPUT_HEIGHT_DIP + FOOTER_HEIGHT_DIP) as f32)
 }
 
 /// Where the launcher's left edge is when the window was let go on `monitor` with its own at `left`: there, unless it shows a
@@ -5735,6 +5787,38 @@ fn pins_on_first_line(v: &ft_launcher_core::session::View) -> usize {
     if let Some(Line::Pins { len, .. }) = v.lines.first() { *len } else { 1 }
 }
 
+/// The open plug-in's end of the bar at the bottom. Where its own window has Esc for itself nothing says that Esc closes it.
+fn plugin_footer(a: &App) -> Footer {
+    let plugin = a.plugins.open_plugin().map(|p| (p.name.clone(), a.plugins.icon(&p.id)));
+    let takes_esc = |s: ft_ui::plugin_panel::PanelScene| matches!(s.tree.root.kind, ft_plugin_core::ui::Kind::Window { back, keys, .. } if back || keys);
+    Footer { plugin, back: !a.plugins.panel_scene().is_some_and(takes_esc), ..Footer::default() }
+}
+
+/// What Enter does with the selected line, and whether it has a menu.
+fn launcher_footer(a: &App) -> Footer {
+    let v = a.session.view();
+    let (enter, more) = match v.selected.and_then(|n| v.pick(n)) {
+        _ if plugin_selected(a).is_some() => ("打开", true),
+        None => return Footer::default(),
+        Some(Pick::Entry(_) | Pick::Extension(_) | Pick::Note(_)) => ("打开", true),
+        Some(Pick::Action(row)) => match &row.action {
+            Action::Named(_) => ("执行", true),
+            // It has no menu (03).
+            Action::Content(c) => (content_verb(c.kind()), false),
+        },
+    };
+    Footer { enter: Some(enter.into()), more, ..Footer::default() }
+}
+
+fn content_verb(kind: ContentKind) -> &'static str {
+    match kind {
+        ContentKind::OpenUrl | ContentKind::GoToPath | ContentKind::OpenInTerminal => "打开",
+        ContentKind::WebSearch => "搜索",
+        ContentKind::CopyPath => "复制",
+        ContentKind::SaveAsNote => "保存",
+    }
+}
+
 /// What the input window draws now, for a client area `height_px` high at `dpi`: the chip, the lines, and what the
 /// frame is to report once it is on the screen (a confirm step not yet shown, front rows not yet marked on the lines
 /// wholly inside the window).
@@ -5745,9 +5829,10 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
         let chip = a.plugins.open_plugin().map(|p| p.name.clone());
         let shown = Shown { step: None, front: None, showing: None };
         let room = a.session.placement().and_then(|p| large_room(a, &shown_at(a, *p)));
+        let footer = plugin_footer(a);
         return match a.plugins.panel_scene() {
-            Some(panel) => Scene { chip, chip_close: true, shown, panel: Some(ft_ui::plugin_panel::PanelScene { room, ..panel }), ..Scene::default() },
-            None => Scene { lines: vec![SceneLine::Status("插件正在打开……".into())], chip, chip_close: true, shown, ..Scene::default() },
+            Some(panel) => Scene { chip, chip_close: true, shown, footer, panel: Some(ft_ui::plugin_panel::PanelScene { room, ..panel }), ..Scene::default() },
+            None => Scene { lines: vec![SceneLine::Status("插件正在打开……".into())], chip, chip_close: true, shown, footer, ..Scene::default() },
         };
     }
     let chip = chip_label(a);
@@ -5782,12 +5867,13 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
             pick += 1;
         }
         lines.push(match line {
-            Line::Pins { from, len } => {
+            Line::Pins { .. } | Line::Recents { .. } => {
+                let len = v.parts(line).len();
                 let icons: Vec<Pin> = v
                     .picks()
-                    .skip(*from)
-                    .take(*len)
                     .enumerate()
+                    .skip(pick)
+                    .take(len)
                     .filter_map(|(k, (_, pick))| {
                         let key = pick.pin_key()?;
                         let (name, face, gone) = match pick {
@@ -5807,13 +5893,23 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                             // It has no key to be pinned by.
                             Pick::Note(_) => return None,
                         };
-                        Some(Pin { key: key.as_str().into(), selected: v.selected == Some(from + k) && !plugin_selected, name, detail: v.pinned_detail(from + k).map(str::to_string), face, gone })
+                        Some(Pin { key: key.as_str().into(), selected: v.selected == Some(k) && !plugin_selected, name, detail: v.pinned_detail(k).map(str::to_string), face, gone })
                     })
                     .collect();
-                pick += icons.len();
-                let last = !matches!(v.lines.get(at + 1), Some(Line::Pins { .. }));
-                SceneLine::Pins { from: *from, across: pins_on_first_line(v), icons, first: *from == 0, last }
+                pick += len;
+                match line {
+                    Line::Pins { from, .. } => {
+                        let last = !matches!(v.lines.get(at + 1), Some(Line::Pins { .. }));
+                        SceneLine::Pins { from: *from, across: pins_on_first_line(v), icons, first: *from == 0, last }
+                    }
+                    _ => {
+                        // The first line of them is whole, or the only one.
+                        let columns = v.lines.iter().find_map(|l| if let Line::Recents { len, .. } = l { Some(*len) } else { None });
+                        SceneLine::Cells { columns: columns.unwrap_or(1).max(len), cells: icons }
+                    }
+                }
             }
+            Line::PinName => SceneLine::PinName,
             Line::Header(Section::Recent) => SceneLine::Header("最近".into()),
             Line::Header(
                 Section::Pinned | Section::Results | Section::Recognized | Section::Notes | Section::WebSearch | Section::SaveNote | Section::Front,
@@ -5887,7 +5983,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let hint = a.ask_offered().map(|p| ("Ctrl+Enter", p.name.clone()));
     // Typing or something attached needs the room.
     let gauges = if a.session.text().is_empty() && chip.is_none() { a.plugins.gauges() } else { Vec::new() };
-    Scene { lines, extent, chip, shown, hint, gauges, pins_stamp: a.session.pins_stamp(), ..Scene::default() }
+    Scene { lines, extent, chip, shown, hint, gauges, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), footer: launcher_footer(a), ..Scene::default() }
 }
 
 pub fn status_text(s: Status) -> String {
@@ -5899,11 +5995,11 @@ pub fn status_text(s: Status) -> String {
     }
 }
 
-/// The item menu of the selected row from the keyboard.
-fn row_menu_from_keyboard() {
+/// The item menu of the selected row, from the keyboard or the bar at the bottom.
+fn row_menu(at: MenuAt) {
     // 08-plugins: a selected plug-in row has its own; the session's pick under it is not the one shown.
     let menu = with(|a| {
-        a.menu_at_pointer = false;
+        a.menu_at = at;
         match plugin_selected(a) {
             Some(row) => a.plugins.key_of_row(row, a.session.text()).map(Event::PluginMenu),
             None => a.session.view().selected.map(Event::RowMenu),
@@ -6150,11 +6246,11 @@ fn summon_by(slot: HotkeySlot) {
     drop(ending);
 }
 
-/// Of the first `shown` result lines, how many lie wholly inside a client area `height_px` high at `dpi`: line k
-/// ends where 01's placement puts the next line's top, in pixels by the placement's own rounding (`Dpi::px`, which
+/// Of the first `shown` result lines, how many lie wholly inside a client area `height_px` high at `dpi`, over the bar at its
+/// bottom: line k ends where 01's placement puts the next line's top, in pixels by the placement's own rounding (`Dpi::px`, which
 /// `window_height` and `slot_rect` use), so a window sized for its lines holds every one of them at any scale.
 fn lines_inside(height_px: i32, dpi: u32, shown: usize) -> usize {
-    (0..shown).take_while(|k| px(dpi.max(1), INPUT_HEIGHT_DIP + (*k as u32 + 1) * LINE_HEIGHT_DIP) <= height_px).count()
+    (0..shown).take_while(|k| px(dpi.max(1), INPUT_HEIGHT_DIP + (*k as u32 + 1) * LINE_HEIGHT_DIP + FOOTER_HEIGHT_DIP) <= height_px).count()
 }
 
 fn drain_indexer() {
@@ -7056,7 +7152,7 @@ fn write_test_state() {
         out.push_str(&format!("top\t{}\n", v.top));
         for line in v.lines.iter().flat_map(|l| v.parts(l)) {
             match line {
-                Line::Pins { .. } => {}
+                Line::Pins { .. } | Line::PinName | Line::Recents { .. } => {}
                 Line::Header(s) => out.push_str(&format!("header\t{s:?}\n")),
                 Line::Status(s) => out.push_str(&format!("status\t{s:?}\t{}\n", status_text(*s))),
                 Line::Row(r) => {
@@ -8457,7 +8553,7 @@ mod tests {
     /// Only lines wholly inside the client area count as shown: a short area lowers the count.
     #[test]
     fn lines_inside_the_client_height() {
-        let full = (INPUT_HEIGHT_DIP + 3 * LINE_HEIGHT_DIP) as i32;
+        let full = (INPUT_HEIGHT_DIP + 3 * LINE_HEIGHT_DIP + FOOTER_HEIGHT_DIP) as i32;
         assert_eq!(lines_inside(full, 96, 3), 3);
         assert_eq!(lines_inside(full, 96, 2), 2, "never more than the scene's lines");
         assert_eq!(lines_inside(full - 1, 96, 3), 2, "the last line cut by one pixel");
@@ -8468,7 +8564,7 @@ mod tests {
         // A scale where a line's end is no whole pixel: the window 01's placement makes for its lines holds them all.
         for dpi in [100, 106, 110, 115, 120, 131, 144, 168, 192, 211, 240] {
             for lines in 1..=8usize {
-                let height = px(dpi, INPUT_HEIGHT_DIP + lines as u32 * LINE_HEIGHT_DIP);
+                let height = px(dpi, INPUT_HEIGHT_DIP + lines as u32 * LINE_HEIGHT_DIP + FOOTER_HEIGHT_DIP);
                 assert_eq!(lines_inside(height, dpi, lines), lines, "{lines} lines at {dpi} DPI");
                 assert_eq!(lines_inside(height - 1, dpi, lines), lines - 1, "{lines} lines at {dpi} DPI, one pixel short");
             }

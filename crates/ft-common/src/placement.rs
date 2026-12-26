@@ -57,8 +57,8 @@ pub struct MonitorInfo {
     pub dpi: Dpi,
 }
 
-/// A window's logical size: an input row over result lines of one height. The window grows with the lines it
-/// shows, up to `max_lines`.
+/// A window's logical size: an input row over result lines of one height, and a bar at the bottom under them. The window
+/// grows with the lines it shows, up to `max_lines`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SurfaceSpec {
     /// W, the window's logical width.
@@ -67,11 +67,20 @@ pub struct SurfaceSpec {
     pub line_height_dip: u32,
     /// Lines of results, headers included, that the window shows at most.
     pub max_lines: u32,
+    /// The bar at the bottom; 0 for a window without one.
+    pub footer_height_dip: u32,
 }
 
-/// The launcher window's size (01's input window): 640 logical units wide, an input row of 48 and up to 9
-/// result lines of 40.
-pub const LAUNCHER_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 640, input_height_dip: 48, line_height_dip: 40, max_lines: 9 };
+impl SurfaceSpec {
+    /// The height with `lines` result lines.
+    pub fn height_dip(&self, lines: u32) -> u32 {
+        self.input_height_dip + lines * self.line_height_dip + self.footer_height_dip
+    }
+}
+
+/// The launcher window's size (01's input window): 640 logical units wide, an input row of 48, up to 9 result lines of 40
+/// and the bar of 40 at the bottom.
+pub const LAUNCHER_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 640, input_height_dip: 48, line_height_dip: 40, max_lines: 9, footer_height_dip: 40 };
 
 /// The pinned area stands on result lines as icons side by side: a cell's width, and the space kept free left and
 /// right of the cells, in logical units.
@@ -91,7 +100,7 @@ pub fn pins_left(width_dip: f32, across: usize) -> f32 {
 
 /// The input window while it shows a large plug-in panel (08-plugins): as large as the management centre opens, 980 by 640. Its
 /// lines are only the steps in which it gets lower where the work area has no room for all of it.
-pub const LARGE_PANEL_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 980, input_height_dip: 48, line_height_dip: 37, max_lines: 16 };
+pub const LARGE_PANEL_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 980, input_height_dip: 48, line_height_dip: 46, max_lines: 12, footer_height_dip: 40 };
 
 /// What the platform knows when the hotkey arrives. Both indices point into the monitor list; the platform
 /// resolves them with its nearest-monitor answer (WIN-09).
@@ -131,10 +140,10 @@ impl Placement {
 fn size_on(s: SurfaceSpec, m: &MonitorInfo) -> (i32, i32, u32) {
     let width = m.dpi.px(s.width_dip).min(m.work.width());
     let mut lines = s.max_lines;
-    let mut height = m.dpi.px(s.input_height_dip + lines * s.line_height_dip);
+    let mut height = m.dpi.px(s.height_dip(lines));
     while height > m.work.height() && lines > 0 {
         lines -= 1;
-        height = m.dpi.px(s.input_height_dip + lines * s.line_height_dip);
+        height = m.dpi.px(s.height_dip(lines));
     }
     (width, height.min(m.work.height()), lines)
 }
@@ -260,8 +269,7 @@ pub fn dragged(s: SurfaceSpec, top_left: PointPx, monitor: usize, monitors: &[Mo
 /// slots below, so what is drawn and what is clickable agree.
 pub fn window_height(p: &Placement, lines: usize) -> i32 {
     let n = u32::try_from(lines).unwrap_or(u32::MAX).clamp(1, p.max_lines.max(1));
-    let s = p.surface;
-    p.dpi.px(s.input_height_dip + n * s.line_height_dip).min(p.max_height)
+    p.dpi.px(p.surface.height_dip(n)).min(p.max_height)
 }
 
 /// The top and bottom pixel, inside the window, of the `slot`-th visible result line.

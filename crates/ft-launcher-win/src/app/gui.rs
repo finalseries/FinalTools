@@ -462,13 +462,14 @@ fn pick_on((line, pin): At) -> Option<usize> {
     with(|a| {
         let v = a.session.view();
         if let Some(key) = pin {
-            // The icon that was drawn there, wherever it stands by now.
-            return v.pinned_pick(&EntryKey::new(key));
+            // The icon or entry that was drawn there, wherever it stands by now.
+            let key = EntryKey::new(key);
+            return v.pinned_pick(&key).or_else(|| v.recent_pick(&key));
         }
         let k = plugin_lines(a);
         let line = (line >= k && line < shown_lines(a)).then(|| v.top + line - k)?;
         match v.lines.get(line)? {
-            Line::Pins { .. } => None,
+            Line::Pins { .. } | Line::Recents { .. } => None,
             _ => v.pick_at_line(line),
         }
     })
@@ -844,7 +845,19 @@ fn on_event(event: InputEvent, at: u32) {
         // D10 and K-410: Alt+F4 acts as Esc; held down while a confirm step shows, its repeats are no fresh close.
         // 08-plugins: with a panel open it closes the panel, as Esc does.
         InputEvent::CloseKey { held } => close_asked(held, "Alt+F4"),
-        InputEvent::RowMenuKey => row_menu_from_keyboard(),
+        InputEvent::RowMenuKey => row_menu(MenuAt::Row),
+        InputEvent::MoreMenu => {
+            if !panel_open {
+                row_menu(MenuAt::Footer);
+            }
+        }
+        InputEvent::FooterMenu => footer_menu(),
+        // As Enter would, on what is selected now.
+        InputEvent::FooterEnter => {
+            if !panel_open {
+                on_event(InputEvent::Key { key: ui::Key::Enter, composing: false, held: false }, at);
+            }
+        }
         InputEvent::WindowMenuKey => dispatch(Event::WindowMenu),
         // 03's REQ-328: a paste key with files on the clipboard attaches them; any paste key ends a read still out.
         InputEvent::PasteKey { files: true } => start_paste(),
@@ -878,7 +891,7 @@ fn on_event(event: InputEvent, at: u32) {
         }
         // A right-click on a row opens its item menu; anywhere else in the window, the window menu.
         InputEvent::RightUp { line, pin } => {
-            with(|a| a.menu_at_pointer = true);
+            with(|a| a.menu_at = MenuAt::Pointer);
             // 08-plugins: a plug-in's row has a menu of its own, and is the selected one then.
             let plugin = line.and_then(plugin_row_on).and_then(|row| {
                 with(|a| {
@@ -948,6 +961,91 @@ fn on_event(event: InputEvent, at: u32) {
 /// field's new text still goes, for the panel comes back with it, and so does a slider's number.
 fn panel_takes(event: &PanelEvent, shows: bool) -> bool {
     shows || matches!(event, PanelEvent::Component(ft_plugin_core::ui::Event::Changed { .. } | ft_plugin_core::ui::Event::Slid { .. }))
+}
+
+/// What the menu at the bottom left of the window offers: with a plug-in's panel open, what is the plug-in's comes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FooterItem {
+    Settings,
+    Plugins,
+    Window(WindowItem),
+    Quit,
+    PluginSettings,
+    PluginApp,
+    PluginPin { pinned: bool },
+    PluginClose,
+}
+
+fn launcher_items() -> Vec<FooterItem> {
+    let window = ft_launcher_core::session::WINDOW_ITEMS.map(FooterItem::Window);
+    [FooterItem::Settings, FooterItem::Plugins].into_iter().chain(window).chain([FooterItem::Quit]).collect()
+}
+
+/// `app`: it works with a service of the person's.
+fn plugin_items(app: bool, pinned: bool) -> Vec<FooterItem> {
+    let app = app.then_some(FooterItem::PluginApp);
+    [FooterItem::PluginSettings].into_iter().chain(app).chain([FooterItem::PluginPin { pinned }, FooterItem::Settings, FooterItem::PluginClose]).collect()
+}
+
+fn footer_look(item: &FooterItem) -> (u8, char, String) {
+    let (group, glyph, label) = match item {
+        FooterItem::PluginSettings => (0, '\u{E713}', "插件设置"),
+        FooterItem::PluginApp => (0, '\u{E71B}', "应用连接"),
+        FooterItem::PluginPin { pinned: false } => (0, '\u{E718}', "固定到输入窗"),
+        FooterItem::PluginPin { pinned: true } => (0, '\u{E77A}', "取消固定"),
+        FooterItem::Settings => (1, '\u{E713}', "设置"),
+        FooterItem::Plugins => (1, '\u{EA86}', "管理插件"),
+        FooterItem::Window(item) => {
+            let (group, glyph, label) = window_look(item);
+            return (group + 2, glyph, label);
+        }
+        FooterItem::PluginClose => (4, '\u{E711}', "关闭插件\tEsc"),
+        FooterItem::Quit => (4, '\u{E7E8}', "退出 FinalTools"),
+    };
+    (group, glyph, label.into())
+}
+
+/// A click on the bottom left of the window.
+fn footer_menu() {
+    let h = handles();
+    if nested_loop_running(h.hwnd) || crate::dialogs::system_dialog_open() {
+        return;
+    }
+    let Some((plugin, confirm)) = with(|a| {
+        let open = a.plugins.open_plugin().filter(|_| panel_shows(a));
+        let plugin = open.map(|p| (p.id.clone(), p.app.is_some(), a.session.user().pinned.contains(&ft_launcher_core::session::plugin_key(&p.id))));
+        (plugin, a.session.confirm().is_some())
+    }) else {
+        return;
+    };
+    if confirm {
+        // As the window's menu: it answers the step with no.
+        return dispatch(Event::WindowMenu);
+    }
+    let items = plugin.as_ref().map_or_else(launcher_items, |(_, app, pinned)| plugin_items(*app, *pinned));
+    let chosen = show_menu(items, footer_look, footer_place(false));
+    after_modal();
+    // The plug-in may have closed under the menu.
+    let still = |id: &str| with(|a| panel_shows(a) && a.plugins.open_plugin().is_some_and(|p| p.id == id)).unwrap_or(false);
+    let settings = |page| open_settings_at(|h| settings::Entry::Notice { launcher: h }, page);
+    match (chosen, plugin) {
+        (None, _) => {}
+        (Some(FooterItem::Settings), _) => settings(None),
+        (Some(FooterItem::Plugins), _) => settings(Some(settings::PageId::PluginsInstalled)),
+        (Some(FooterItem::Window(item)), _) => dispatch(Event::WindowMenuChosen(item)),
+        (Some(FooterItem::Quit), _) => request_quit(),
+        (Some(FooterItem::PluginSettings), Some((id, ..))) => {
+            settings(Some(settings::PageId::PluginsInstalled));
+            settings::show_installed(&id);
+        }
+        (Some(FooterItem::PluginApp), Some((id, ..))) => {
+            settings(Some(settings::PageId::Apps));
+            settings::show_app(&id);
+        }
+        (Some(FooterItem::PluginPin { .. }), Some((id, ..))) => dispatch(Event::PluginPinToggled(ft_launcher_core::session::plugin_key(&id))),
+        (Some(FooterItem::PluginClose), Some((id, ..))) if still(&id) => leave_panel(),
+        (Some(_), _) => {}
+    }
 }
 
 /// A click on the brand logo: the input window hides and the management centre opens on 指令, as a click on a
@@ -1091,6 +1189,19 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The menu at the bottom left: 设置 is in both, each group is in one piece, and what a plug-in's is about is that plug-in
+    /// before the program.
+    #[test]
+    fn the_menu_at_the_bottom_left_has_the_settings() {
+        let labels = |items: Vec<FooterItem>| items.iter().map(|i| footer_look(i).2).collect::<Vec<_>>();
+        assert_eq!(labels(launcher_items()), ["设置", "管理插件", "添加文件…", "添加文件夹…", "清空使用历史", "退出 FinalTools"]);
+        assert_eq!(labels(plugin_items(true, false)), ["插件设置", "应用连接", "固定到输入窗", "设置", "关闭插件\tEsc"]);
+        assert_eq!(labels(plugin_items(false, true)), ["插件设置", "取消固定", "设置", "关闭插件\tEsc"]);
+        for items in [launcher_items(), plugin_items(true, true)] {
+            assert!(items.iter().map(|i| footer_look(i).0).is_sorted());
+        }
+    }
 
     /// 03's SAFE-301: a choice is the line it is drawn on, as the window tells it; every other place is elsewhere.
     #[test]

@@ -35,6 +35,7 @@ window did: the history preview's info line, and with it the room a picture is f
 | Window | What it became |
 | --- | --- |
 | Input window | The input row on the ground, the attached content as a capsule, the selected line a pill inset from the edges |
+| Bar at the bottom of the input window | A raised layer with a hairline over it; a key is an outline, not a pane, since the bar is the one raised layer its texts may lie on |
 | Plug-in panel | Capsule buttons, raised fields and lists, a rounded progress bar; a field's placeholder is now in the secondary colour, since the old one fell short of 4.5:1 |
 | History window | The selected filter as a capsule, the others as one under the pointer; rows as in the input window; the preview on a raised card behind the pane's content, its info line 36 units high, from 24, to clear the card's corners |
 | Management centre | The input window's row at the top and its edge around; the pages in a column on the ground, the one shown as a pill; settings on raised cards. A card is the one raised layer its texts may lie on, so a control on it has an outline and no pane of its own |
@@ -105,7 +106,7 @@ The blur is GPUI's own `WindowBackgroundAppearance::Blurred`; no dependency and 
 
 ## 7. Looking at it
 
-`cargo run -p ft-launcher-win --example glass_gallery -- <input|panel|history|centre|manage|store|shown> <light|dark> [solid|contrast]`
+`cargo run -p ft-launcher-win --example glass_gallery -- <input|pins|panel|history|centre|manage|store|shown> <light|dark> [solid|contrast]`
 draws one window with made-up contents over a backdrop of strong colours, a black band and a white one. It takes no
 focus, registers no hotkey and touches neither the data folder nor the clipboard. It prints the rectangle to take a
 picture of, in which nothing else of the desktop shows. `store` is the plug-ins' pages over a made-up store, to be clicked; the example's own

@@ -14,6 +14,7 @@ pub use ft_common::placement::LAUNCHER_SURFACE as SURFACE;
 pub const WIDTH_DIP: u32 = SURFACE.width_dip;
 pub const INPUT_HEIGHT_DIP: u32 = SURFACE.input_height_dip;
 pub const LINE_HEIGHT_DIP: u32 = SURFACE.line_height_dip;
+pub const FOOTER_HEIGHT_DIP: u32 = SURFACE.footer_height_dip;
 /// Lines of results, headers included, that the window shows at most.
 pub const MAX_LINES: u32 = SURFACE.max_lines;
 

@@ -14,13 +14,14 @@ use ft_plugin_core::manifest::App;
 use ft_plugin_core::protocol::AppState;
 use ft_plugin_store::index::Entry;
 use ft_plugin_store::text as store;
-use ft_ui::centre::{Act, RowIcon, Sheet, Ware, SHEET};
+use ft_ui::centre::{Act, Sheet, Ware, SHEET};
 use ft_ui::picture::Picture;
 
 use super::kit::{self, Event, Item, Tone};
 use super::plugins::{self, IndexNow, InstalledNow, PluginsAct, PluginsNow, Way};
 use super::{open_address, Waker};
 use crate::account::Cancel;
+use crate::app::composio_icon;
 use crate::composio::{Apps, Page, SignedOut, Why};
 use crate::util::log;
 
@@ -134,9 +135,6 @@ pub mod text {
 
 /// What names Composio among the rows. No plug-in's id has a space.
 const COMPOSIO: &str = " composio";
-
-/// Relationship: one that leads to several.
-const COMPOSIO_ICON: RowIcon = RowIcon::Tile('\u{F003}');
 
 /// A step under way, and the one a failure is said of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -514,7 +512,7 @@ fn composio_row(l: &Live) -> Ware {
     } else {
         Act { label: text::SIGN_IN.into(), strong: false, enabled: l.doing.is_none() && l.apps.there(), sign: None }
     };
-    Ware { key: COMPOSIO.into(), picture: None, icon: Some(COMPOSIO_ICON), name: text::COMPOSIO.into(), line, tone, end: Some(end) }
+    Ware { key: COMPOSIO.into(), picture: composio_icon(), name: text::COMPOSIO.into(), line, tone, end: Some(end) }
 }
 
 fn row(l: &Live, now: &PluginsNow, t: &Thing) -> Ware {
@@ -532,7 +530,7 @@ fn row(l: &Live, now: &PluginsNow, t: &Thing) -> Ware {
     } else {
         Act { label: text::JOIN.into(), strong: true, enabled: hindered.is_none(), sign: None }
     };
-    Ware { key: t.id.clone(), picture: t.picture.clone(), icon: None, name: t.name.clone(), line, tone, end: Some(end) }
+    Ware { key: t.id.clone(), picture: t.picture.clone(), name: t.name.clone(), line, tone, end: Some(end) }
 }
 
 /// What the person knows `services` as: the plug-in, the one that is here before one only listed, and the service, which is
@@ -552,7 +550,7 @@ fn names(l: &Live, now: &PluginsNow, services: Vec<String>) -> Vec<String> {
 
 fn sheet(l: &Live, now: &PluginsNow) -> Option<Sheet> {
     let ask = |picture: Option<Picture>, title: String, note: String, texts: Vec<Item>, buttons: Vec<kit::Button>| Some(Sheet::Ask { picture, icon: None, title, note, texts, buttons });
-    let of_composio = |title: String, note: String, texts: Vec<Item>, buttons: Vec<kit::Button>| Some(Sheet::Ask { picture: None, icon: Some(COMPOSIO_ICON), title, note, texts, buttons });
+    let of_composio = |title: String, note: String, texts: Vec<Item>, buttons: Vec<kit::Button>| ask(composio_icon(), title, note, texts, buttons);
     let free = l.doing.is_none();
     let cancel = kit::button(ids::CLOSE, text::CANCEL);
     let close = kit::button(ids::CLOSE, text::CLOSE);

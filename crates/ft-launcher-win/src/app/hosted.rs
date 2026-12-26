@@ -3,7 +3,7 @@
 //! other's parent or owner, which would tie the two programs' input together, and one that hangs would hold the other. So
 //! everything here is asked of it without waiting.
 
-use ft_launcher_core::placement::Dpi;
+use ft_launcher_core::placement::{Dpi, FOOTER_HEIGHT_DIP};
 use ft_ui::plugin_panel::NOTICE_HEIGHT;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindowThreadProcessId, ShowWindowAsync, GA_ROOT, SWP_ASYNCWINDOWPOS};
@@ -58,7 +58,7 @@ fn process_of(hwnd: HWND) -> u32 {
 fn wanted(a: &App) -> Option<Wanted> {
     let free = panel_shows(a) && a.surface.shown() != Some(Mode::History);
     let window = a.plugins.window().filter(|_| free)?;
-    Some(Wanted { window, under: if a.plugins.notice().is_some() { NOTICE_HEIGHT as u32 } else { 0 } })
+    Some(Wanted { window, under: FOOTER_HEIGHT_DIP + if a.plugins.notice().is_some() { NOTICE_HEIGHT as u32 } else { 0 } })
 }
 
 /// The panel may have changed: its window stands there, or goes. Nothing while the app's state is in use: what is changed

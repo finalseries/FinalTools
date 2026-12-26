@@ -25,7 +25,7 @@
 //! **Forms.** Space or Enter turns a focused toggle and opens a focused select, whose options are a menu ([`menu`]). A text
 //! area has every key but Tab for itself: Enter is a new line there. Ctrl+Enter submits it on a panel without actions.
 //!
-//! **Actions.** A panel's actions are a bar under it. The first is taken by Ctrl+Enter wherever the focus is, and by Enter in
+//! **Actions.** A panel's actions stand in the bar at the bottom of the window ([`crate::footer`]). The first is taken by Ctrl+Enter wherever the focus is, and by Enter in
 //! the input box; Ctrl+K opens the menu of all; each may have keys of its own.
 //!
 //! **Pages.** With the focus in the box Page Up and Page Down scroll the panel, and Up and Down too when it has no control.
@@ -94,8 +94,6 @@ pub const ICON_BOX: (f32, f32) = (40.0, 24.0);
 pub const DIVIDER_HEIGHT: f32 = 1.0;
 /// The notice strip under the tree, when the plug-in sent one.
 pub const NOTICE_HEIGHT: f32 = 24.0;
-/// The bar with the panel's actions, under everything else.
-pub const ACTIONS_HEIGHT: f32 = 44.0;
 /// A panel that can open a menu is at least this high, so that the menu shows a few of its items at once.
 pub const MENU_ROOM: f32 = 220.0;
 const BODY_FONT: f32 = 13.0;
@@ -193,8 +191,7 @@ pub fn wanted_height(scene: &PanelScene) -> f32 {
 /// The same for what is there alone, with lists of at most `rows` rows.
 fn height_with(scene: &PanelScene, rows: usize) -> f32 {
     let notice = if scene.notice.is_some() { NOTICE_HEIGHT } else { 0.0 };
-    let bar = if scene.tree.actions().is_some_and(|(_, all)| !all.is_empty()) { ACTIONS_HEIGHT } else { 0.0 };
-    2.0 * PAD + node_height(&scene.tree.root, rows) + notice + bar
+    2.0 * PAD + node_height(&scene.tree.root, rows) + notice
 }
 
 /// How many rows a list shows at once. In a large panel the only list has the room that everything else leaves.
@@ -1173,7 +1170,6 @@ impl Panel {
                 .overflow_hidden()
                 .child(SharedString::from(n.text.clone()))
         });
-        let bar = scene.tree.actions().map(|(id, all)| self.actions(id, all, &scene.tree, host, &look, window, cx));
         div()
             .id("ft-plugin-panel")
             .relative()
@@ -1206,7 +1202,6 @@ impl Panel {
             .child(listing::bar_of_scroll(self.scroll.clone(), t))
             .children(holds)
             .children(notice)
-            .children(bar)
             .children(self.beside_menu(cx))
             .into_any_element()
     }
@@ -2089,7 +2084,7 @@ mod tests {
         let action = |id: &str| ui::Action { id: id.into(), label: String::new(), shortcut: String::new(), enabled: true, danger: false };
         let bar = |n: usize| node("do", Kind::Actions { actions: (0..n).map(|i| action(&i.to_string())).collect() });
         let button = || node("b", Kind::Button { label: "x".into(), enabled: true, strong: false });
-        assert_eq!(wanted_height(&scene(vec![button(), bar(1)])), 2.0 * PAD + BUTTON_HEIGHT + ACTIONS_HEIGHT, "the bar leaves no gap");
+        assert_eq!(wanted_height(&scene(vec![button(), bar(1)])), 2.0 * PAD + BUTTON_HEIGHT, "the actions are in the window's bar and leave no gap");
         assert_eq!(wanted_height(&scene(vec![button(), bar(2)])), MENU_ROOM);
         let select = node("s", Kind::Select { label: String::new(), options: vec![], chosen: String::new(), placeholder: String::new(), enabled: true });
         assert_eq!(wanted_height(&scene(vec![node("r", Kind::Row { children: vec![select] })])), MENU_ROOM);

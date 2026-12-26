@@ -1688,6 +1688,14 @@ pub fn show_app(id: &str) {
     }
 }
 
+/// 已安装, if it is shown, has plug-in `id` chosen.
+pub fn show_installed(id: &str) {
+    if shows(PageId::PluginsInstalled) {
+        plugins::choose_installed(id);
+        dirty();
+    }
+}
+
 /// Installs the 常规 page's hooks; from then on the window lists 常规. Called once, before the message loop.
 pub fn install_general(hooks: GeneralHooks) {
     GENERAL.with(|g| g.set(Some(hooks)));

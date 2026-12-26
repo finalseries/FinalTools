@@ -43,7 +43,7 @@ The plug-in says what is there and what it says; the panel decides the rest.
 | `toggle` | 30 units high, or higher where the label is more than one line: the label, and a 36 by 20 switch at the right end; with `check` an 18 unit box with a tick, before the label. On, the switch or the box is filled with the accent. All of it takes the press; a ring in the text colour is around the switch while it has the focus |
 | `text_area` | A raised box `lines` text lines high. The text wraps and scrolls inside it, with a bar at the right while there is more than fits; the wheel over it scrolls it, and at its end the panel |
 | `document` | Its blocks under each other: headings of 20, 17 and 15 px semibold, text of 15 px, a dot or a number before an item, a line at the left of a quote, code in Consolas 13 px in a raised box, where a long line wraps; links underlined in the mark colour |
-| `actions` | A bar 44 units high under the panel, off the scrolling part, with a hairline over it: at the right the first action as a pill of the accent (a `danger` one is not filled, its words are in the warning colour), with `Ctrl+Enter` in it, and before it, when there is more than one action, 操作 `Ctrl+K`, which opens the menu of them all, each with its keys |
+| `actions` | In the window's bar at the bottom, at its right end: the first action (a `danger` one in the warning colour) with `Ctrl+Enter`, and after it, when there is more than one action, 操作 `Ctrl+K`, which opens the menu of them all, each with its keys |
 | a kind this program does not know | One line in the hint style: 这一部分要用更新版本的 FinalTools 才能显示 |
 | `dials` | Three or more: cards of one width and height side by side, everything in the middle under the rings. One or two: cards that lie, the rings at the left, the words beside them and the buttons in one row. A ring turns to a new number in 0.7 seconds, or at once where the system does not animate. A button is a pill over the card's width; a `strong` one is filled in the accent. A `glow` is drawn around it and under its words (section 5) |
 | `gallery` | Tiles of one size in the plug-in's columns, sharing the width: the picture whole in a place 104 units high, a line in the hint style under it. A `busy` tile has the sweep of a progress bar along its bottom, a `failed` one a mark, over its picture if it has one, and its line in the warning colour. The chosen tile has a frame in the accent, paler while the gallery has not the focus; with none chosen the focus is a frame around them all. It does not scroll by itself |
@@ -59,14 +59,20 @@ The panel has a 12 unit margin, scrolls as a whole when the tree is taller than 
 notice strip when the plug-in sent a `notify` (warnings and errors in the warning colour). Every component's box is
 recorded as the frame is laid out (the headless tests click components by id through it).
 
+**The bar at the bottom** is the input window's own (`ft_ui::footer`, 40 units high, `docs/01-launcher/design.md`, section 4), so every
+plug-in has it and none can take it away. At its left end stand the plug-in's icon and name; a click opens a menu of the program's,
+not of the plug-in's: 插件设置 (its page in 已安装), 应用连接 (its row in 应用, for one that works with a service), 固定到输入窗 or 取消固定,
+设置, and 关闭插件. At its right end stand the panel's `actions`; where it has none, 返回 `Esc`, but not where the plug-in's own window has
+that key for itself. A plug-in's own window (`native.md`) stands over the bar, never on it.
+
 **Height.** The window is sized by the host, so the panel asks for a height it can work out without laying anything
 out: `plugin_panel::wanted_height` adds the components up by the sizes above (a text by its line breaks, a list by
 its rows up to six, a document and a toggle by about how wide their characters are). A panel that has a menu is at least 220 units high,
-so that the menu has room. The app sizes the window to the input row plus that, within the placement's maximum height,
+so that the menu has room. The app sizes the window to the input row plus that plus the bar, within the placement's maximum height,
 and the panel scrolls for whatever wraps longer than the estimate.
 
 **Large panels.** A plug-in whose manifest says `large` gets a window as large as the management centre opens, 980 by 640 units with the
-input row (`LARGE_PANEL_SURFACE`), from the moment it opens until its panel closes or a confirm step covers it. It has that size whatever is on
+input row and the bar at the bottom (`LARGE_PANEL_SURFACE`), from the moment it opens until its panel closes or a confirm step covers it. It has that size whatever is on
 the panel, and is lower or narrower only where the work area has no room for it. The window grows to both sides of the
 launcher's place and down, within the work area, so the input row stays at its height on the screen (`placement::enlarged`); the place that is
 remembered is always the launcher's, for a dragged one the place it comes to where it was let go from (`placement::launcher_left`). When the tree has one list, the list shows as many rows as everything else leaves room
@@ -493,7 +499,7 @@ all of them at once); a piece past it is refused as one past its own limit is.
 - `ft-ui`, the parts of a form and a page: a toggle and a select told once by the pointer and by the keys, not when off or out
   of sight; the menu's keys, its focus given back, a tree that changes under it; the first action by Enter in the box and
   Ctrl+Enter elsewhere, the shortcuts, none of them while a key is held; a text area's rows, its keys, its undo, its scrolling
-  and the panel's past its end; a document's link told, its height; the bar under the panel however far it is scrolled; the
+  and the panel's past its end; a document's link told, its height; the actions in the bar at the bottom however far the panel is scrolled; the
   line for a kind that is not known. In `ft-plugin-core`: `released.jsonl` read line by line, a document's marks, every limit.
 - `ft-launcher-win`: the keyword match and its marks, the arrow keys over rows and picks, the mock through the whole
   path on its own thread (opened with a first input, a dropped file numbered and read back, its preview decoded, a

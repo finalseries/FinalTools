@@ -198,7 +198,7 @@ fn on_event(event: HistoryEvent) {
         HistoryEvent::TextChanged(text) => history_dispatch(clip::Event::TextChanged(text)),
         HistoryEvent::Key { key, mods, composing } => {
             if matches!(key, clip::Key::Apps | clip::Key::F10 | clip::Key::M) {
-                with(|a| a.menu_at_pointer = false);
+                with(|a| a.menu_at = MenuAt::Row);
             }
             history_dispatch(clip::Event::Key { key, mods, composing });
         }
@@ -224,7 +224,7 @@ fn on_event(event: HistoryEvent) {
         HistoryEvent::LeftUp { x, y, row } => history_click(x, y, row),
         // A right-click on a row opens its item menu (REQ-276, REQ-278); anywhere else in the window, the window menu.
         HistoryEvent::RightUp { row, .. } => {
-            with(|a| a.menu_at_pointer = true);
+            with(|a| a.menu_at = MenuAt::Pointer);
             match row {
                 Some(id) => {
                     if let Some(r) = history_row_of(id) {

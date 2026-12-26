@@ -322,6 +322,26 @@ folder that only one of them has (`…\a\…`; `*` stands for the rest where a n
 where no short part does it, and the name is cut for it. In a window under 400 units wide each has its number.
 Presses, drags and right clicks name the icon by its key, so they are on the icon that was drawn.
 
+**The look of it is the person's choice (2026-12-26).** 外观 has 固定区样式 (`Prefs.pin_look`, `PinLook`), three looks of the
+same area with the same keys, order and menus; it shows at once.
+
+| Look | The pinned icons | The recent area |
+| --- | --- | --- |
+| 托盘 (as before, the first choice) | on a light tray, the name at the end of the input row | one column, name and path |
+| 简洁 | no tray, the name at the end of the input row | two columns of an icon and a name (`Line::Recents`), one in a window under 400 units wide; the arrows move in it as in a grid |
+| 焦点 | no tray; the highlighted icon is larger and the others are fainter | one column; over it a free line (`Line::PinName`), where the name stands under its icon and not in the input row |
+
+**The bar at the bottom (2026-12-26).** The input window ends with a bar 40 units high (`SurfaceSpec.footer_height_dip`,
+`ft_ui::footer`), under the result lines and under a plug-in's panel alike, whatever they are. It is no result line: the count of
+lines (REQ-60's 9) is what it was, and the window is 40 units higher.
+
+- At its left end the launcher's mark opens a menu over the bar: 设置, 管理插件, the window menu's items (添加文件…, 添加文件夹…,
+  清空使用历史) and 退出 FinalTools. With a panel open the plug-in's icon and name stand there instead (`08-plugins/panel.md`,
+  section 2). During a confirm step a click there is the window menu's: it answers the step with no.
+- At its right end stand what Enter does with the highlighted row (打开, 执行, 搜索, 复制 or 保存) with its key, and 操作 with Ctrl+K,
+  which opens the row's item menu over the bar. Neither is there while nothing is highlighted, and 操作 is not for a row without
+  a menu. Both can be clicked and do what the keys do.
+
 - Pinning: 固定 in the item menu, or Ctrl+P on the highlighted row, a plug-in's too, which is also what unpins it. The highlight stays on
   the entry where it still shows. A found row that is pinned has a pin at its end. A pin past the display limit
   (REQ-66) is kept and a notice says why it does not show.
@@ -375,9 +395,9 @@ can do (REQ-30 to REQ-34, REQ-58) but not where; drag and drop is not used, beca
 user clicks another window. The session offers:
 
 - A window menu: opened by a right-click on the window outside the input box and outside a result row, and by
-  Ctrl+M. Items: 添加文件… (system file dialog, owned by the launcher window), 添加文件夹… (system folder
+  Ctrl+M; the menu of the bar at the bottom has its items too. Items: 添加文件… (system file dialog, owned by the launcher window), 添加文件夹… (system folder
   dialog), 清空使用历史.
-- The item menu of a row (right-click on the row, or the Apps key or Shift+F10 on the highlighted row): 打开所在位置
+- The item menu of a row (right-click on the row, or the Apps key or Shift+F10 on the highlighted row, or Ctrl+K): 打开所在位置
   (not for a protocol entry), 以管理员身份运行 (executable targets only), 固定 or 取消固定, 添加别名…, one 移除别名「…」 per alias, 从最近区移除 in the recent area, and 移除条目 on
   user items only. A plug-in's row and its pin have 固定 or 取消固定 alone.
 - 添加别名… opens a small prompt owned by the launcher window with one input line; Enter confirms, Esc cancels.

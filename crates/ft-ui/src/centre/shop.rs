@@ -52,8 +52,6 @@ pub struct Ware {
     /// What tells it from the others: the keyboard stays with it while rows come and go around it.
     pub key: String,
     pub picture: Option<Picture>,
-    /// In the picture's place, an icon.
-    pub icon: Option<RowIcon>,
     pub name: String,
     pub line: String,
     pub tone: Tone,
@@ -299,7 +297,7 @@ impl Centre {
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .hover(|s| glass::lit(s, &t, look.hover))
-                .child(self.face(row.picture.as_ref(), row.icon.as_ref(), WARE_ICON, look, scale))
+                .child(tile(row.picture.as_ref(), WARE_ICON, look, scale))
                 .child(div().flex_1().min_w_0().child(cut(&row.name).text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text)).child(line))
                 .children(row.end.as_ref().map(|act| self.act(id, r, act, look)))
                 // ChevronRight.

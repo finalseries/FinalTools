@@ -209,7 +209,7 @@ impl PageId {
         match self {
             PageId::General => vec!["开机启动", "托盘图标", ft_update_core::text::AUTO_CHECK, ft_update_core::text::INSTALL_ON_EXIT, ft_plugin_store::text::SWITCH],
             PageId::Launcher => super::launcher::LABELS.to_vec(),
-            PageId::Appearance => vec![appearance::text::THEME, appearance::text::ACCENT, appearance::text::CUSTOM, "深色", "浅色"],
+            PageId::Appearance => vec![appearance::text::THEME, appearance::text::ACCENT, appearance::text::CUSTOM, appearance::text::PINS, "深色", "浅色"],
             PageId::Hotkeys => vec![hotkeys::text::SUMMON, hotkeys::text::HISTORY, hotkeys::text::TAKE_BACK],
             PageId::CommandHotkeys => vec!["绑定快捷键"],
             PageId::Quiet => vec![quiet::text::FULLSCREEN, quiet::text::LIST],

@@ -2293,7 +2293,7 @@ mod tests {
     #[test]
     fn a_large_plugin_panel_is_as_large() {
         let s = ft_common::placement::LARGE_PANEL_SURFACE;
-        assert_eq!((s.width_dip as f32, (s.input_height_dip + s.max_lines * s.line_height_dip) as f32), DEFAULT_SIZE);
+        assert_eq!((s.width_dip as f32, (s.input_height_dip + s.max_lines * s.line_height_dip + s.footer_height_dip) as f32), DEFAULT_SIZE);
     }
 
     /// How items come to lie on cards: a title and a gap begin a block, a setting takes the buttons right after it on

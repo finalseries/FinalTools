@@ -4,7 +4,7 @@
 use crate::common::*;
 use ft_launcher_core::placement::{Dpi, MonitorInfo, PointPx, RectPx};
 use ft_launcher_core::session::{Command, Effect, Event, Key, Line, MenuItem, Notice, Section};
-use ft_launcher_core::settings::Settings;
+use ft_launcher_core::settings::{PinLook, Settings};
 use ft_launcher_core::user::UserData;
 use std::collections::HashSet;
 
@@ -77,6 +77,67 @@ fn eighteen(monitors: Vec<MonitorInfo>) -> Harness {
     );
     h.empty_view();
     h
+}
+
+/// 简洁: the recent ones stand two to a line, and the arrows move among them and the icons as in one grid.
+#[test]
+fn the_plain_look_has_the_recent_area_in_two_columns() {
+    let mut h = with(&["A08", "A03", "A02"], &["A01", "A05", "A04"]);
+    h.ev(Event::PinLookChanged(PinLook::Plain));
+    let v = h.s.view();
+    assert_eq!(
+        v.lines,
+        [
+            Line::Pins { from: 0, len: 3 },
+            Line::Header(Section::Recent),
+            Line::Recents { from: 0, len: 2 },
+            Line::Recents { from: 2, len: 1 }
+        ]
+    );
+    assert_eq!(v.pick_count(), 6);
+    let recent = v.rows[4].entry.key.clone();
+    assert_eq!((v.recent_pick(&recent), v.pinned_pick(&recent)), (Some(4), None));
+    assert_eq!(on(&h), "A08");
+    assert_eq!(press(&mut h, &[Key::Down]), "A01");
+    assert_eq!(press(&mut h, &[Key::Right]), "A05");
+    assert_eq!(press(&mut h, &[Key::Down]), "A04", "the line's last");
+    assert_eq!(press(&mut h, &[Key::Up, Key::Right, Key::Up]), "A03");
+    // The look alone goes: what is pinned and in the recent area does not.
+    h.ev(Event::PinLookChanged(PinLook::Tray));
+    assert_eq!(
+        h.s.view().lines[1..],
+        [
+            Line::Header(Section::Recent),
+            Line::Row(3),
+            Line::Row(4),
+            Line::Row(5)
+        ]
+    );
+}
+
+#[test]
+fn a_narrow_window_has_one_column() {
+    let mut h = Harness::new(cat_a(), snapshot(raw_items(&cat_a())), Settings::default(), UserData::default(), vec![work(380)]);
+    let name = cat_a().into_iter().find(|r| r.id == "A01").expect("a CAT-A row").name;
+    h.open(&name, "A01");
+    h.ev(Event::PinLookChanged(PinLook::Plain));
+    h.empty_view();
+    assert_eq!(h.s.view().lines, [Line::Header(Section::Recent), Line::Recents { from: 0, len: 1 }]);
+}
+
+/// 焦点: the name of the selected icon has room under the icons, in the heading's line where there is one.
+#[test]
+fn the_focus_look_has_room_for_a_name_under_the_icons() {
+    let mut h = with(&["A08", "A03"], &["A01"]);
+    h.ev(Event::PinLookChanged(PinLook::Focus));
+    let icons = Line::Pins { from: 0, len: 2 };
+    assert_eq!(h.s.view().lines, [icons, Line::Header(Section::Recent), Line::Row(2)]);
+    let mut h = with(&["A08", "A03"], &[]);
+    h.ev(Event::PinLookChanged(PinLook::Focus));
+    assert_eq!(h.s.view().lines, [icons, Line::PinName]);
+    assert_eq!(press(&mut h, &[Key::Down]), "A08", "the name is nothing to go to");
+    h.ev(Event::PinLookChanged(PinLook::Tray));
+    assert_eq!(h.s.view().lines, [icons]);
 }
 
 /// K-07 to K-10: three pinned on one line, two recent rows under it.

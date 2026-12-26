@@ -190,8 +190,8 @@ impl Panel {
         host.event(InputEvent::Panel(PanelEvent::Component(event)));
     }
 
-    /// What takes a press beside the open menu, over the whole panel.
-    pub(super) fn beside_menu(&self, cx: &mut Context<InputWindow>) -> Option<AnyElement> {
+    /// What takes a press beside the open menu, over all of what it is put in.
+    pub(crate) fn beside_menu(&self, cx: &mut Context<InputWindow>) -> Option<AnyElement> {
         self.menu.as_ref()?;
         let close = cx.listener(|this: &mut InputWindow, _: &MouseDownEvent, window, cx| {
             this.panel.close_menu(window, cx);

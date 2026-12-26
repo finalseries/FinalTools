@@ -1,9 +1,10 @@
 //! The 外观 page (04-preferences' REQ-412, REQ-413): 主题模式, 主题色 with its eight presets and 自定义, the
-//! 自定义颜色 field with 选择颜色…, and the lines under them. As the 常规 page, it holds no value of its own: what it
+//! 自定义颜色 field with 选择颜色…, the lines under them, and 固定区样式. As the 常规 page, it holds no value of its own: what it
 //! shows comes from the app through [`AppearanceHooks`], and an edit goes back through them.
 
 use std::cell::{Cell, RefCell};
 
+use ft_launcher_core::settings::PinLook;
 use ft_prefs_core::palette::{colour_refusal_text, parse_colour_text, AccentUse, BadColour, Shade};
 use ft_prefs_core::prefs::{Accent, Preset, ThemeMode};
 
@@ -17,26 +18,28 @@ pub const ID_CUSTOM: Id = 145;
 /// field past it is refused whole, as the old edit control's limit did (S6), not cut to fit.
 pub const CUSTOM_UNITS: u32 = 7;
 pub const ID_PICK: Id = 146;
+pub const ID_PINS: Id = 147;
 
-/// What the page shows: the two settings as the preferences hold them, the shade the theme mode gives on this
+/// What the page shows: the settings as the preferences hold them, the shade the theme mode gives on this
 /// system, and whether high contrast is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AppearanceNow {
     pub theme: ThemeMode,
     pub accent: Accent,
+    pub pins: PinLook,
     pub shade: Shade,
     pub high_contrast: bool,
 }
 
-/// The stored part of what the page shows: the theme mode and the accent. An edit is applied against the pair it was
-/// made on (R13, S5).
-pub type Stored = (ThemeMode, Accent);
+/// The stored part of what the page shows: the theme mode and the accent, which the colour field's typed edit is about,
+/// and the pinned area's look. An edit is applied against the values it was made on (R13, S5).
+pub type Stored = (ThemeMode, Accent, PinLook);
 
 impl AppearanceNow {
     /// R13: what the preferences store, the only part a stale check compares. `shade` and `high_contrast` follow
     /// the system and never make an edit stale.
     pub fn stored(&self) -> Stored {
-        (self.theme, self.accent)
+        (self.theme, self.accent, self.pins)
     }
 
     /// The accent chosen and drawn in [`Self::shade`].
@@ -49,6 +52,7 @@ impl AppearanceNow {
 pub enum AppearanceEdit {
     Theme(ThemeMode),
     Accent(Accent),
+    Pins(PinLook),
 }
 
 /// How the app answered an edit; the same three answers as the 常规 page's.
@@ -212,6 +216,7 @@ pub fn choose(
     let stored_already = match edit {
         AppearanceEdit::Theme(t) => t == base.0,
         AppearanceEdit::Accent(a) => a == base.1,
+        AppearanceEdit::Pins(p) => p == base.2,
     };
     if stored_already {
         return Chose::Skipped;
@@ -251,6 +256,11 @@ pub mod text {
     pub const CUSTOM_ROW: &str = "自定义";
     pub const CUSTOM: &str = "自定义颜色";
     pub const PICK: &str = "选择颜色…";
+    pub const PINS: &str = "固定区样式";
+    /// In the order of `PinLook::ALL`.
+    pub const PIN_ROWS: [&str; 3] = ["托盘", "简洁", "焦点"];
+    pub const PIN_NOTES: [&str; 3] =
+        ["图标放在一块浅色托盘上，名称显示在输入行右端。", "没有底色，最近使用的条目分成两栏。", "选中的图标放大，名称显示在它下面。"];
     pub const HIGH_CONTRAST: &str = "系统已开启高对比度，主题模式与主题色暂不生效；关闭高对比度后恢复。";
 
     pub fn preset_label(p: ft_prefs_core::prefs::Preset) -> &'static str {
@@ -285,6 +295,11 @@ pub fn accent_row(a: Accent) -> usize {
 /// The theme list's row for a theme mode.
 pub fn theme_row(t: ThemeMode) -> usize {
     THEMES.iter().position(|m| *m == t).unwrap_or(0)
+}
+
+/// The row of a look of the pinned area.
+pub fn pins_row(look: PinLook) -> usize {
+    PinLook::ALL.iter().position(|l| *l == look).unwrap_or(0)
 }
 
 /// The swatch drawn in accent row `row`: the colour drawn for that preset in the page's shade. The 自定义 row shows
@@ -366,6 +381,10 @@ pub fn said(event: &Event, now: &AppearanceNow) -> AppearanceSaid {
             Some(t) if *t != now.theme => AppearanceSaid::Edit(AppearanceEdit::Theme(*t)),
             _ => AppearanceSaid::Nothing,
         },
+        Event::Choose(ID_PINS, r) => match PinLook::ALL.get(*r) {
+            Some(l) if *l != now.pins => AppearanceSaid::Edit(AppearanceEdit::Pins(*l)),
+            _ => AppearanceSaid::Nothing,
+        },
         Event::Choose(ID_ACCENT, r) if *r == accent_row(now.accent) => AppearanceSaid::Nothing,
         Event::Choose(ID_ACCENT, r) => match Preset::ALL.get(*r) {
             Some(p) => AppearanceSaid::Edit(AppearanceEdit::Accent(Accent::Preset(*p))),
@@ -431,6 +450,9 @@ pub fn items(now: &AppearanceNow, last_custom: Option<ft_actions_core::tools::Rg
     });
     out.push(kit::note(&note_text(now)));
     out.push(kit::note(if now.high_contrast { text::HIGH_CONTRAST } else { "" }));
+    let look = pins_row(now.pins);
+    out.push(kit::choice(ID_PINS, text::PINS, &text::PIN_ROWS, Some(look)));
+    out.push(kit::note(text::PIN_NOTES[look]));
 }
 
 #[cfg(test)]
@@ -438,7 +460,7 @@ mod tests {
     use super::*;
 
     fn now(theme: ThemeMode, accent: Accent, shade: Shade, high_contrast: bool) -> AppearanceNow {
-        AppearanceNow { theme, accent, shade, high_contrast }
+        AppearanceNow { theme, accent, pins: PinLook::Tray, shade, high_contrast }
     }
 
     const BLUE: Accent = Accent::Preset(Preset::Blue);
@@ -478,7 +500,7 @@ mod tests {
         assert_eq!(after_drain(base, &now(ThemeMode::System, GREEN, Shade::Light, false)), AfterDrain::Conflict);
         let custom = Accent::Custom(ft_actions_core::tools::Rgb(0x3A, 0x7B, 0xD5));
         let other = Accent::Custom(ft_actions_core::tools::Rgb(0x3A, 0x7B, 0xD6));
-        assert_eq!(after_drain((ThemeMode::Light, custom), &now(ThemeMode::Light, other, Shade::Light, false)), AfterDrain::Conflict);
+        assert_eq!(after_drain((ThemeMode::Light, custom, PinLook::Tray), &now(ThemeMode::Light, other, Shade::Light, false)), AfterDrain::Conflict);
     }
 
     /// S5: typed on (system, blue), a refresh shows a file's (system, green), more typing, then the commit: the base
@@ -491,7 +513,7 @@ mod tests {
         e.typed(&shown);
         let refreshed = now(ThemeMode::System, GREEN, Shade::Light, false);
         e.typed(&refreshed);
-        assert_eq!(e.base(), Some((ThemeMode::System, BLUE)));
+        assert_eq!(e.base(), Some((ThemeMode::System, BLUE, PinLook::Tray)));
         assert_eq!(after_drain(e.base().unwrap(), &refreshed), AfterDrain::Conflict);
         // Against the rows shown it would have been a retry over the file's change (V-B2).
         assert_eq!(after_drain(refreshed.stored(), &refreshed), AfterDrain::Retry);
@@ -526,7 +548,7 @@ mod tests {
         let shown = now(ThemeMode::Dark, BLUE, Shade::Dark, false);
         let cell = cell_with(&[typed, cut, leave], &shown);
         let taken = TypedEdit::take(&cell);
-        assert_eq!(taken.base(), Some((ThemeMode::Dark, BLUE)));
+        assert_eq!(taken.base(), Some((ThemeMode::Dark, BLUE, PinLook::Tray)));
         assert!(taken.is_cut() && taken.is_left());
         assert_eq!(cell.get(), TypedEdit::default(), "the cell holds nothing after the take");
         // A cut waiting for its text goes too.
@@ -535,7 +557,7 @@ mod tests {
         let mut e = cell.get();
         e.typed(&now(ThemeMode::Light, GREEN, Shade::Light, false));
         assert!(!e.is_cut(), "no mark survives the take");
-        assert_eq!(e.base(), Some((ThemeMode::Light, GREEN)), "the next edit takes its own base");
+        assert_eq!(e.base(), Some((ThemeMode::Light, GREEN, PinLook::Tray)), "the next edit takes its own base");
         assert_eq!(TypedEdit::new(), TypedEdit::default());
     }
 
@@ -616,7 +638,7 @@ mod tests {
     /// nothing replaces the reason the stale apply showed; on the file's values it would have been made over the change.
     #[test]
     fn a_stale_typed_colour_stops_the_list_action() {
-        let shown = (ThemeMode::Light, BLUE);
+        let shown = (ThemeMode::Light, BLUE, PinLook::Tray);
         let c = ft_actions_core::tools::Rgb(0x12, 0x34, 0x56);
         let mut f = FakeApply::new(&[None]);
         let orange = AppearanceEdit::Accent(Accent::Preset(Preset::Orange));
@@ -628,9 +650,9 @@ mod tests {
     /// the value stored, so it is skipped: one apply, one save.
     #[test]
     fn custom_after_a_typed_colour_applies_once() {
-        let shown = (ThemeMode::Light, BLUE);
+        let shown = (ThemeMode::Light, BLUE, PinLook::Tray);
         let c = ft_actions_core::tools::Rgb(0x12, 0x34, 0x56);
-        let after = (ThemeMode::Light, Accent::Custom(c));
+        let after = (ThemeMode::Light, Accent::Custom(c), PinLook::Tray);
         let mut f = FakeApply::new(&[Some(after)]);
         // The row's edit as `command` works it out on the shown preset: its colour, replaced by the last custom one.
         let row = AppearanceEdit::Accent(Accent::Custom(ft_actions_core::tools::Rgb(0x00, 0x5F, 0xB8)));
@@ -641,10 +663,10 @@ mod tests {
     /// T2: a typed colour and a different theme are two edits: the theme goes on the pair the typed apply left.
     #[test]
     fn a_typed_colour_and_a_theme_apply_twice() {
-        let shown = (ThemeMode::Light, BLUE);
+        let shown = (ThemeMode::Light, BLUE, PinLook::Tray);
         let c = ft_actions_core::tools::Rgb(0x12, 0x34, 0x56);
-        let after = (ThemeMode::Light, Accent::Custom(c));
-        let mut f = FakeApply::new(&[Some(after), Some((ThemeMode::Dark, Accent::Custom(c)))]);
+        let after = (ThemeMode::Light, Accent::Custom(c), PinLook::Tray);
+        let mut f = FakeApply::new(&[Some(after), Some((ThemeMode::Dark, Accent::Custom(c), PinLook::Tray))]);
         let dark = AppearanceEdit::Theme(ThemeMode::Dark);
         assert_eq!(f.run(Commit::Apply(c, shown), dark, shown, None), Chose::Applied(true));
         assert_eq!(f.calls, [(AppearanceEdit::Accent(Accent::Custom(c)), shown), (dark, after)]);
@@ -654,7 +676,7 @@ mod tests {
     /// list's edit on the pair shown; 自定义 from a preset takes the last custom colour.
     #[test]
     fn the_list_path_without_a_typed_apply() {
-        let shown = (ThemeMode::Light, BLUE);
+        let shown = (ThemeMode::Light, BLUE, PinLook::Tray);
         let mut f = FakeApply::new(&[]);
         assert_eq!(f.run(Commit::Refuse("「abc」不是颜色，请填 #RRGGBB 形式的颜色".to_string()), AppearanceEdit::Theme(ThemeMode::Dark), shown, None), Chose::Held);
         assert!(f.calls.is_empty());
@@ -664,7 +686,7 @@ mod tests {
             assert_eq!(f.calls, [(AppearanceEdit::Accent(GREEN), shown)]);
         }
         let last = ft_actions_core::tools::Rgb(0x3A, 0x7B, 0xD5);
-        let mut f = FakeApply::new(&[Some((ThemeMode::Light, Accent::Custom(last)))]);
+        let mut f = FakeApply::new(&[Some((ThemeMode::Light, Accent::Custom(last), PinLook::Tray))]);
         let row = AppearanceEdit::Accent(Accent::Custom(ft_actions_core::tools::Rgb(0x00, 0x5F, 0xB8)));
         assert_eq!(f.run(Commit::Nothing, row, shown, Some(last)), Chose::Applied(true));
         assert_eq!(f.calls, [(AppearanceEdit::Accent(Accent::Custom(last)), shown)]);

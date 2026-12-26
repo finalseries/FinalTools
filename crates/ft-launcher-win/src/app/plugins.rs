@@ -837,16 +837,23 @@ const PLUGIN_GLYPH: char = '\u{EA86}';
 /// What a press on the empty place among the pins says.
 pub(super) const HOW_TO_PIN: &str = "在应用、动作或插件上按右键，选「固定」，它就会出现在这里。";
 
+/// A picture that is part of the program, from its file in `assets/`.
+macro_rules! icon {
+    ($text:expr) => {{
+        const TEXT: &[u8] = $text;
+        static PNG: [u8; crate::base64::decoded_len(TEXT)] = crate::base64::decode(TEXT);
+        thread_local!(static ICON: Option<Picture> = Picture::from_encoded(&PNG));
+        ICON.with(Clone::clone)
+    }};
+}
+
+/// Composio's own icon, as its site has it for a home screen.
+pub fn composio_icon() -> Option<Picture> {
+    icon!(include_bytes!("../../../../assets/plugins/composio-180.png.b64"))
+}
+
 /// The icon of a plug-in a first install pins, until its own is here.
 fn first_icon(id: &str) -> Option<Picture> {
-    macro_rules! icon {
-        ($text:expr) => {{
-            const TEXT: &[u8] = $text;
-            static PNG: [u8; crate::base64::decoded_len(TEXT)] = crate::base64::decode(TEXT);
-            thread_local!(static ICON: Option<Picture> = Picture::from_encoded(&PNG));
-            ICON.with(Clone::clone)
-        }};
-    }
     match id {
         "volume" => icon!(include_bytes!("../../../../assets/plugins/volume-72.png.b64")),
         "display" => icon!(include_bytes!("../../../../assets/plugins/display-72.png.b64")),

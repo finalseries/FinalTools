@@ -23,7 +23,7 @@ use crate::matcher::Matcher;
 use crate::name::IndexedName;
 use crate::placement::{dragged, pins_across, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES, WIDTH_DIP};
 use crate::search::{ranked, search, search_content, search_named, ContentItem, NamedItem, Ranked, SearchSet};
-use crate::settings::{Hotkey, InputRetention, Settings};
+use crate::settings::{Hotkey, InputRetention, PinLook, Settings};
 use ft_common::summon::SummonPosition;
 use crate::text::Query;
 use crate::user::{UserData, UserItem};
@@ -237,6 +237,11 @@ pub enum Line {
     /// Pinned picks side by side as icons: `len` of [`View::pins`] from `from` on. Such lines come first (REQ-61,
     /// REQ-66).
     Pins { from: usize, len: usize },
+    /// Under the last [`Line::Pins`] where nothing with a heading follows: the room for the name of the selected icon
+    /// ([`PinLook::Focus`]).
+    PinName,
+    /// Recent picks side by side: `len` of [`View::recents`] from `from` on ([`PinLook::Plain`]).
+    Recents { from: usize, len: usize },
     Status(Status),
 }
 
@@ -253,6 +258,8 @@ pub struct View {
     /// The pinned area in its order, each a [`Line::Row`], [`Line::Action`] or [`Line::Extension`] that the
     /// [`Line::Pins`] draw as an icon.
     pub pins: Vec<Line>,
+    /// The recent area in its order, as `pins`, where the [`Line::Recents`] draw it; empty where each has a line of its own.
+    pub recents: Vec<Line>,
     /// What each of `pins` has beside its name ([`View::pinned_detail`]).
     details: Vec<Option<String>>,
     /// The selected pick. With no action line, picks are the rows, so this is an index into `rows`.
@@ -401,10 +408,11 @@ impl View {
         self.lines.iter().enumerate().flat_map(move |(i, l)| self.parts(l).iter().filter_map(move |p| self.pick_of(p).map(|p| (i, p))))
     }
 
-    /// What stands on `line`: the pinned picks side by side, or the line itself.
+    /// What stands on `line`: the pinned or recent picks side by side, or the line itself.
     pub fn parts<'a>(&'a self, line: &'a Line) -> &'a [Line] {
         match *line {
             Line::Pins { from, len } => &self.pins[from..from + len],
+            Line::Recents { from, len } => &self.recents[from..from + len],
             _ => std::slice::from_ref(line),
         }
     }
@@ -415,7 +423,7 @@ impl View {
             Line::Extension(e) => Some(Pick::Extension(&self.extensions[e])),
             Line::Action(a) => Some(Pick::Action(&self.actions[a])),
             Line::Note(n) => Some(Pick::Note(&self.notes[n])),
-            Line::Header(_) | Line::Status(_) | Line::Pins { .. } => None,
+            Line::Header(_) | Line::Status(_) | Line::Pins { .. } | Line::PinName | Line::Recents { .. } => None,
         }
     }
 
@@ -432,7 +440,7 @@ impl View {
         self.picks().nth(n).map(|(l, _)| l)
     }
 
-    /// The pick that line `line` shows, the first of a line of pinned icons; `None` for a header or a status line.
+    /// The pick that line `line` shows, the first of several side by side; `None` for a header or a status line.
     pub fn pick_at_line(&self, line: usize) -> Option<usize> {
         self.picks().position(|(l, _)| l == line)
     }
@@ -440,6 +448,11 @@ impl View {
     /// The pick of the pinned icon with this key; `None` where none shows it.
     pub fn pinned_pick(&self, key: &EntryKey) -> Option<usize> {
         self.picks().take(self.pins.len()).position(|(_, p)| p.pin_key().as_ref() == Some(key))
+    }
+
+    /// The pick of the recent one with this key among those side by side; `None` where none shows it.
+    pub fn recent_pick(&self, key: &EntryKey) -> Option<usize> {
+        self.picks().skip(self.pins.len()).take(self.recents.len()).position(|(_, p)| p.pin_key().as_ref() == Some(key)).map(|n| n + self.pins.len())
     }
 
     /// What tells pinned pick `n` from the other pinned ones whose name is the same as far as it surely shows: a part
@@ -465,7 +478,7 @@ impl View {
             }
             Line::Extension(e) => (self.extensions[e].extension.display.to_string(), self.extensions[e].extension.display.to_string()),
             // Nothing else is pinned.
-            Line::Note(_) | Line::Header(_) | Line::Status(_) | Line::Pins { .. } => Default::default(),
+            Line::Note(_) | Line::Header(_) | Line::Status(_) | Line::Pins { .. } | Line::PinName | Line::Recents { .. } => Default::default(),
         };
         let all: &[(String, String)] = &self.pins.iter().map(whole).collect::<Vec<_>>();
         let clash: Vec<bool> = (0..all.len()).map(|k| (0..all.len()).any(|o| o != k && alike(&all[o].0, &all[k].0))).collect();
@@ -486,12 +499,25 @@ impl View {
         self.pins.iter().enumerate().map(detail).collect()
     }
 
-    /// Puts the pinned picks on lines of `across` icons, above everything else.
-    fn lay_pins(&mut self, across: usize) {
-        self.lines.retain(|l| !matches!(l, Line::Pins { .. }));
+    /// Puts the pinned picks on lines of `across` icons, above everything else, and `named` room for a name under them.
+    fn lay_pins(&mut self, across: usize, named: bool) {
+        self.lines.retain(|l| !matches!(l, Line::Pins { .. } | Line::PinName));
         let across = across.max(1);
         let rows = (0..self.pins.len()).step_by(across).map(|from| Line::Pins { from, len: across.min(self.pins.len() - from) });
+        // A heading leaves the top of its line free, which is room enough.
+        let name = named && !self.pins.is_empty() && !matches!(self.lines.first(), Some(Line::Header(_)));
+        let rows: Vec<Line> = rows.chain(name.then_some(Line::PinName)).collect();
         self.lines.splice(0..0, rows);
+    }
+
+    /// Puts the recent picks that stand side by side on lines of `columns`, under their heading.
+    fn lay_recents(&mut self, columns: usize) {
+        self.lines.retain(|l| !matches!(l, Line::Recents { .. }));
+        let Some(at) = self.lines.iter().position(|l| *l == Line::Header(Section::Recent)) else { return };
+        let columns = columns.max(1);
+        let rows = (0..self.recents.len()).step_by(columns).map(|from| Line::Recents { from, len: columns.min(self.recents.len() - from) });
+        let rows: Vec<Line> = rows.collect();
+        self.lines.splice(at + 1..at + 1, rows);
     }
 
     /// Where an arrow takes the selection from pick `s` (REQ-68): up and down go to the line above or below, round the
@@ -520,8 +546,10 @@ impl View {
         if first < self.top {
             self.top = first;
         }
-        if l >= self.top + visible {
-            self.top = l + 1 - visible;
+        // With the room for its name under it.
+        let last = if self.lines.get(l + 1) == Some(&Line::PinName) { l + 1 } else { l };
+        if last >= self.top + visible {
+            self.top = (last + 1 - visible).min(l);
         }
     }
 
@@ -820,6 +848,8 @@ pub enum Event {
     /// 04-preferences' 停用的条目 (REQ-425): these entries are left out of the results, the pinned and the recent
     /// areas, and nothing of theirs is deleted. Actions are switched off through [`Event::ActionSettingsChanged`].
     DisabledEntries(BTreeSet<EntryKey>),
+    /// 固定区样式, on 外观.
+    PinLookChanged(PinLook),
     MonitorsChanged(Vec<MonitorInfo>),
     Command(Command),
     /// 04-preferences' REQ-418: a command hotkey for `key` was pressed, the window shown or not. `at` is the pointer's
@@ -937,6 +967,7 @@ pub struct Session {
     actions: ActionSettings,
     /// 04-preferences' disabled entries (REQ-425): shown nowhere, kept everywhere.
     disabled: BTreeSet<EntryKey>,
+    pin_look: PinLook,
     /// The named actions this build runs, with their lookup names.
     named: Vec<Arc<NamedItem<Source>>>,
     /// What a pin of a plug-in stands for; no name search finds one here.
@@ -1047,6 +1078,7 @@ impl Session {
             menu: None,
             actions,
             disabled: BTreeSet::new(),
+            pin_look: PinLook::default(),
             named: named_items().to_vec(),
             plugins: Vec::new(),
             asking: None,
@@ -1748,6 +1780,11 @@ impl Session {
                     self.refresh(&mut out);
                 }
             }
+            Event::PinLookChanged(look) => {
+                if std::mem::replace(&mut self.pin_look, look) != look {
+                    self.refresh(&mut out);
+                }
+            }
             Event::SettingsChanged(settings) => {
                 if settings.hotkey != self.settings.hotkey {
                     out.push(Effect::RegisterHotkey(settings.hotkey));
@@ -2361,6 +2398,15 @@ impl Session {
         pins_across(self.width_dip())
     }
 
+    /// How many recent picks stand side by side where they do: two where each has room for its name.
+    fn recents_across(&self) -> usize {
+        if self.width_dip() < TELLS_FROM { 1 } else { 2 }
+    }
+
+    pub fn pin_look(&self) -> PinLook {
+        self.pin_look
+    }
+
     fn width_dip(&self) -> u32 {
         self.placement.map_or(WIDTH_DIP, |p| (p.width.max(0) as u32).saturating_mul(96) / p.dpi.0.max(1))
     }
@@ -2369,7 +2415,8 @@ impl Session {
     /// selected pick is in sight.
     fn lay_pins_again(&mut self) {
         self.view.details = self.view.tell_pins_apart(self.width_dip(), |n| self.named_display(n).to_string());
-        self.view.lay_pins(self.pins_across());
+        self.view.lay_pins(self.pins_across(), self.pin_look == PinLook::Focus);
+        self.view.lay_recents(self.recents_across());
         let visible = self.visible_lines();
         self.view.top = self.view.top.min(self.view.lines.len().saturating_sub(visible));
         self.view.reveal(visible);
@@ -2626,9 +2673,12 @@ impl Session {
                     if section == Section::Pinned {
                         view.pins = std::mem::take(&mut view.lines);
                         view.details = view.tell_pins_apart(self.width_dip(), |n| self.named_display(n).to_string());
+                    } else if self.pin_look == PinLook::Plain {
+                        view.recents = view.lines.split_off(view.lines.len().min(1));
                     }
                 }
-                view.lay_pins(self.pins_across());
+                view.lay_recents(self.recents_across());
+                view.lay_pins(self.pins_across(), self.pin_look == PinLook::Focus);
                 // 03's REQ-303: the rows on the window in front, with no header.
                 if let Offer::Idle(list) = offer(&cx, &self.actions) {
                     for c in list {
@@ -2762,7 +2812,7 @@ pub mod confirm {
     /// Whether a window at this placement shows the whole step. When it does not, the step does not open and the
     /// action does not run: a notice says why (the operator's decision on PR 3's review).
     pub fn fits(p: &Placement) -> bool {
-        p.max_lines as usize >= LINES && crate::placement::window_height(p, LINES) >= crate::placement::slot_rect(p, PROCEED_LINE).1
+        p.max_lines as usize >= LINES && crate::placement::window_height(p, LINES) >= p.dpi.px(p.surface.height_dip(LINES as u32))
     }
 }
 
@@ -2820,6 +2870,7 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::Command(_)
         | Event::ActionSettingsChanged(_)
         | Event::DisabledEntries(_)
+        | Event::PinLookChanged(_)
         | Event::NotesFound { .. }
         | Event::NotesChanged
         | Event::LastCopy(_) => ToConfirm::Keeps,

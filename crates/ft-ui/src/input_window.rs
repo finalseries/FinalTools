@@ -1,6 +1,6 @@
 //! The input window (01-launcher, with 03's actions, chip and confirm step): the input row with the brand logo,
 //! the chip of what is attached and the input box, then the result lines; or, while a plug-in's panel is open
-//! (08-plugins), the panel in the lines' place ([`crate::plugin_panel`]).
+//! (08-plugins), the panel in the lines' place ([`crate::plugin_panel`]); and under them the bar ([`crate::footer`]).
 //!
 //! The window draws what its host says and decides nothing: each frame asks the host for the [`Scene`], and what
 //! the person does is told to the host as an [`InputEvent`]. The host owns the session, places and sizes the native
@@ -12,16 +12,18 @@ use std::rc::Rc;
 
 use ft_common::placement::{pins_left, LAUNCHER_SURFACE, PIN_CELL_DIP, PIN_MARGIN_DIP};
 use ft_prefs_core::palette::Palette;
+pub use ft_prefs_core::prefs::PinLook;
 use gpui::{
-    canvas, div, img, point, prelude::*, px, size, AnyElement, App, AsyncApp, Bounds, Context, DispatchPhase, Entity, FontWeight,
+    canvas, div, img, point, prelude::*, px, size, AnyElement, App, AsyncApp, Bounds, Context, DispatchPhase, Div, Entity, FontWeight,
     Focusable, HighlightStyle, Hsla, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    PlatformInput, ScrollEvent, SharedString, StyledText, Subscription, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    PlatformInput, ScrollEvent, SharedString, StyledText, Subscription, TextRun, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 
 use crate::bar::{self, FIELD_FONT, GAP};
+use crate::footer::{self, Footer};
 use crate::gauge::{self, Gauge};
 use crate::glow;
-use crate::glass::{self, Backdrop};
+use crate::glass::{self, Backdrop, Glassy};
 use crate::listing::{self, Extent, Pointer, Wheel};
 use crate::picture::Picture;
 use crate::plugin_panel::{first_slider, for_window, glows, Panel, PanelEvent, PanelScene, Stroke, Took};
@@ -51,6 +53,14 @@ const PLUS: &str = "\u{E710}";
 const PIN_TRAY_GAP: f32 = 2.0;
 /// From the row to the card that says what a gauge is.
 const GAUGE_CARD_OFF: f32 = 4.0;
+/// How much larger the selected icon is, how faint the others are, and the room of its name, in [`PinLook::Focus`].
+const FOCUS_GROWS: f32 = 1.3;
+const FOCUS_REST: f32 = 0.62;
+const PIN_NAME: f32 = 16.0;
+/// Entries side by side: the space left and right of all of them and between two, and above and below each.
+const CELLS_MARGIN: f32 = 8.0;
+const CELLS_GAP: f32 = 8.0;
+const CELL_INSET: f32 = 2.0;
 /// The dot under the selected one.
 const PIN_DOT: f32 = 4.0;
 /// How far the pointer goes with the button down before it moves a pinned icon, and how far off the icons it may be let
@@ -94,9 +104,14 @@ pub enum Line {
     /// Pinned icons side by side (01's REQ-61, REQ-66), the first of them pinned pick `from`. The longest of these lines
     /// holds `across`; `first` and `last` say where the tray under all of them starts and ends.
     Pins { from: usize, across: usize, icons: Vec<Pin>, first: bool, last: bool },
+    /// Free: the name of the selected pinned icon stands here ([`PinLook::Focus`]).
+    PinName,
+    /// Entries side by side, `columns` of them on a whole line.
+    Cells { columns: usize, cells: Vec<Pin> },
 }
 
-/// A pinned icon; its name shows at the end of the input row while it is selected or under the pointer.
+/// A pinned icon, whose name shows at the end of the input row while it is selected or under the pointer; or an entry of
+/// [`Line::Cells`], which has its name beside the icon.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pin {
     /// What tells it from every other one; two may have the same name.
@@ -153,6 +168,9 @@ pub struct Scene {
     pub hint: Option<(&'static str, String)>,
     /// Another number whenever other icons are pinned or in another order, also on lines that are scrolled away.
     pub pins_stamp: u64,
+    pub pin_look: PinLook,
+    /// The bar at the bottom.
+    pub footer: Footer,
     /// What plug-ins show at the end of the input row, the host's word that the box is empty and its own; not in a window too
     /// narrow for the logo.
     pub gauges: Vec<Gauge>,
@@ -184,7 +202,7 @@ pub enum Key {
 
 /// What the person did. A `line` is a result line of the frame on the screen, counted from the first one drawn: the
 /// line whose drawn box holds the pointer, `None` anywhere else (the input row, a strip no line covers, outside the
-/// window). On a line of pinned icons, `pin` is the key of the icon whose drawn box holds it; between the icons is no line. What is
+/// window). On a line of pinned icons or of [`Line::Cells`], `pin` is the key of the one whose drawn box holds it; between them is no line. What is
 /// clickable is what was drawn (03's SAFE-301).
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
@@ -215,6 +233,12 @@ pub enum InputEvent {
     Scrolled(i32),
     /// A click on the brand logo.
     LogoClicked,
+    /// A click on the left end of the bar at the bottom: the window's menu, or the open plug-in's.
+    FooterMenu,
+    /// A click on what Enter does, in that bar.
+    FooterEnter,
+    /// Ctrl+K with no panel drawn, or a click on what says so in the bar: the selected line's menu.
+    MoreMenu,
     /// A gauge of this plug-in was clicked.
     GaugeClicked(String),
     /// A click on the chip's ×.
@@ -371,6 +395,13 @@ impl PinRows {
     }
 }
 
+/// Entries side by side in a window `width` wide: where the cell `k` of `columns` starts in its line, and its width.
+fn cell_at(k: usize, columns: usize, width: f32) -> (f32, f32) {
+    let columns = columns.max(1) as f32;
+    let wide = ((width - 2.0 * CELLS_MARGIN - (columns - 1.0) * CELLS_GAP) / columns).max(0.0);
+    (CELLS_MARGIN + k as f32 * (wide + CELLS_GAP), wide)
+}
+
 /// The pinned icons on these lines.
 fn pins_of(lines: &[Line]) -> impl Iterator<Item = &Pin> {
     lines.iter().flat_map(|l| if let Line::Pins { icons, .. } = l { icons.as_slice() } else { &[] })
@@ -441,6 +472,8 @@ pub struct InputWindow {
     chip: bool,
     /// Pinned icons are drawn: what takes the left and right keys on an empty box.
     pins: bool,
+    /// Entries side by side are drawn, which take them too.
+    cells: bool,
     /// The pinned icons as the host had them for the last frame.
     pin_icons: Rc<Vec<Pin>>,
     pins_stamp: u64,
@@ -594,7 +627,7 @@ impl InputWindow {
             }
         });
         let panel = Panel::new(field.focus_handle(cx), cx);
-        InputWindow { host, shared, field, logo: None, chip: false, pins: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), glowing: false, panel, panel_tree: None, panel_kept: false, entered: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, pins: false, cells: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), glowing: false, panel, panel_tree: None, panel_kept: false, entered: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -714,13 +747,14 @@ impl InputWindow {
             }
         }
         if self.panel_tree.is_none() && !composing {
-            let along = self.pins && empty && !m.alt && !m.platform;
+            let along = (self.pins || self.cells) && empty && !m.alt && !m.platform;
             let told = match event.keystroke.key.as_str() {
                 side @ ("left" | "right") if along && !m.control && !m.shift => {
                     Some(InputEvent::Key { key: if side == "left" { Key::Left } else { Key::Right }, composing: false, held })
                 }
                 side @ ("left" | "right") if along && m.control && m.shift => Some(InputEvent::PinShifted { back: side == "left" }),
                 "p" if m.control && !m.shift && !m.alt && !m.platform && !held => Some(InputEvent::PinToggled),
+                "k" if m.control && !m.shift && !m.alt && !m.platform && !held => Some(InputEvent::MoreMenu),
                 _ => None,
             };
             if let Some(told) = told {
@@ -833,35 +867,35 @@ fn texts(name: &Marked, flag: Option<&str>, second: Option<&Marked>, fg: Hsla, s
         .children(second.map(|s| div().text_size(px(SMALL_FONT)).line_height(px(17.0)).text_color(sec).whitespace_nowrap().overflow_hidden().child(marked_text(s, mark))))
 }
 
-/// An entry's icon at the size every line draws it.
-fn entry_icon(icon: Option<&Picture>, t: &Theme, scale: f32) -> AnyElement {
+/// An entry's icon `side` wide: [`ICON`] on every line.
+fn entry_icon(icon: Option<&Picture>, side: f32, t: &Theme, scale: f32) -> AnyElement {
     match icon {
-        Some(p) => img(ImageSource::Render(p.drawn_at((ICON * scale).round() as u32).0)).size(px(ICON)).flex_none().into_any_element(),
-        None => div().size(px(ICON)).flex_none().rounded(px(7.0)).bg(t.blank).into_any_element(),
+        Some(p) => img(ImageSource::Render(p.drawn_at((side * scale).round() as u32).0)).size(px(side)).flex_none().into_any_element(),
+        None => div().size(px(side)).flex_none().rounded(px(7.0)).bg(t.blank).into_any_element(),
     }
 }
 
 /// An action's glyph in the room of an icon.
-fn action_glyph(glyph: char, colour: Hsla) -> AnyElement {
+fn action_glyph(glyph: char, side: f32, colour: Hsla) -> AnyElement {
     div()
-        .size(px(ICON))
+        .size(px(side))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
         .font_family(GLYPH_FONT)
-        .text_size(px(GLYPH_SIZE))
+        .text_size(px(GLYPH_SIZE * side / ICON))
         .text_color(colour)
         .child(SharedString::from(glyph.to_string()))
         .into_any_element()
 }
 
-fn tile(icon: &Picture, scale: f32) -> gpui::Img {
-    img(ImageSource::Render(icon.drawn_at((ICON * scale).round() as u32).0)).size(px(ICON)).flex_none().rounded(px(6.0))
+fn tile(icon: &Picture, side: f32, scale: f32) -> gpui::Img {
+    img(ImageSource::Render(icon.drawn_at((side * scale).round() as u32).0)).size(px(side)).flex_none().rounded(px(6.0))
 }
 
 /// The icon of what is not here yet, and at its corner the mark that a press brings it.
-fn waiting_icon(icon: &Picture, t: &Theme, scale: f32) -> AnyElement {
+fn waiting_icon(icon: &Picture, side: f32, t: &Theme, scale: f32) -> AnyElement {
     let mark = div()
         .absolute()
         .right(px(-5.0))
@@ -877,12 +911,12 @@ fn waiting_icon(icon: &Picture, t: &Theme, scale: f32) -> AnyElement {
         .line_height(px(MARK))
         .text_color(t.selected_text)
         .child(DOWN);
-    div().relative().size(px(ICON)).child(div().when(!t.high_contrast, |d| d.opacity(0.5)).child(tile(icon, scale))).child(mark).into_any_element()
+    div().relative().size(px(side)).child(div().when(!t.high_contrast, |d| d.opacity(0.5)).child(tile(icon, side, scale))).child(mark).into_any_element()
 }
 
-fn empty_place(t: &Theme) -> AnyElement {
+fn empty_place(side: f32, t: &Theme) -> AnyElement {
     div()
-        .size(px(ICON))
+        .size(px(side))
         .rounded(px(7.0))
         .border_1()
         .border_dashed()
@@ -897,11 +931,70 @@ fn empty_place(t: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// A line of pinned icons on its part of the tray. The selected one has a light of its own and a dot of the accent; under
-/// high contrast, a line of the system's highlight.
-fn pin_line(across: usize, icons: &[Pin], (first, last): (bool, bool), t: &Theme, lights: bool, scale: f32, width: f32) -> AnyElement {
+fn face(pin: &Pin, side: f32, t: &Theme, colour: Hsla, scale: f32) -> AnyElement {
+    match &pin.face {
+        Face::Icon(icon) => entry_icon(icon.as_ref(), side, t, scale),
+        Face::Glyph(c) => action_glyph(*c, side, colour),
+        Face::Tile(icon) => tile(icon, side, scale).into_any_element(),
+        Face::Waits(icon) => waiting_icon(icon, side, t, scale),
+        Face::Place => empty_place(side, t),
+    }
+}
+
+/// The name of an icon under the lines of them, in the middle under it as far as the window has room.
+fn pin_name(name: &str, detail: Option<&str>, middle: f32, width: f32, t: &Theme, window: &Window) -> Div {
+    let says: String = name.chars().chain(detail.iter().flat_map(|d| "  ".chars().chain(d.chars()))).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let says = SharedString::from(says);
+    let run = TextRun { len: says.len(), font: gpui::font(UI_FONT), color: t.text.into(), background_color: None, underline: None, strikethrough: None };
+    let words = f32::from(window.text_system().shape_line(says.clone(), px(SMALL_FONT), &[run], None).width()).ceil();
+    let wide = (words + 2.0).min(width - 2.0 * MARGIN).max(0.0);
+    div()
+        .debug_selector(|| "ft-pin-name".into())
+        .absolute()
+        .left(px((middle - wide / 2.0).min(width - MARGIN - wide).max(MARGIN)))
+        .w(px(wide))
+        .h(px(PIN_NAME))
+        .text_size(px(SMALL_FONT))
+        .line_height(px(PIN_NAME))
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .text_ellipsis()
+        .child(says)
+}
+
+/// Entries side by side: each an icon and its name.
+fn cells(columns: usize, cells: &[Pin], t: &Theme, lights: bool, scale: f32, width: f32) -> AnyElement {
     let theme = *t;
-    let tray = div()
+    let one = |(k, cell): (usize, &Pin)| {
+        let (left, wide) = cell_at(k, columns, width);
+        let colour: Hsla = if cell.selected { t.selected_text.into() } else { t.text.into() };
+        div()
+            .debug_selector(move || format!("ft-cell-{k}"))
+            .absolute()
+            .left(px(left))
+            .w(px(wide))
+            .top(px(CELL_INSET))
+            .bottom(px(CELL_INSET))
+            .px(px(MARGIN - CELLS_MARGIN))
+            .flex()
+            .items_center()
+            .gap(px(GAP))
+            .rounded(px(glass::ROW_RADIUS))
+            .when(cell.selected, |d| d.accented(t))
+            .when(lights && !cell.selected, |d| d.hover(move |s| glass::lit(s, &theme, theme.hover)))
+            .child(div().flex_none().when(cell.gone, |d| d.opacity(0.4)).child(face(cell, ICON, t, colour, scale)))
+            .child(div().min_w_0().text_size(px(NAME_FONT)).text_color(colour).whitespace_nowrap().overflow_hidden().text_ellipsis().child(SharedString::from(cell.name.clone())))
+    };
+    div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().overflow_hidden().children(cells.iter().enumerate().map(one)).into_any_element()
+}
+
+/// A line of pinned icons, on its part of the tray where the look has one. The selected one has a light of its own and a
+/// dot of the accent, or is larger than the others; under high contrast, a line of the system's highlight.
+#[allow(clippy::too_many_arguments)]
+fn pin_line(across: usize, icons: &[Pin], (first, last): (bool, bool), look: PinLook, t: &Theme, lights: bool, scale: f32, width: f32) -> AnyElement {
+    let theme = *t;
+    let focus = look == PinLook::Focus;
+    let tray = (look == PinLook::Tray).then(|| div()
         .debug_selector(|| "ft-pins".into())
         .absolute()
         .left(px(PIN_MARGIN_DIP as f32))
@@ -910,7 +1003,7 @@ fn pin_line(across: usize, icons: &[Pin], (first, last): (bool, bool), t: &Theme
         .bottom(px(if last { PIN_TRAY_GAP } else { 0.0 }))
         .bg(t.raised)
         .when(first, |d| d.rounded_t(px(glass::CARD_RADIUS)))
-        .when(last, |d| d.rounded_b(px(glass::CARD_RADIUS)));
+        .when(last, |d| d.rounded_b(px(glass::CARD_RADIUS))));
     let left = pins_left(width, across) + (PIN_CELL - PIN_BOX) / 2.0;
     div()
         .relative()
@@ -918,15 +1011,11 @@ fn pin_line(across: usize, icons: &[Pin], (first, last): (bool, bool), t: &Theme
         .h(px(LINE_HEIGHT))
         .flex_none()
         .overflow_hidden()
-        .child(tray)
+        .children(tray)
         .children(icons.iter().enumerate().map(|(k, pin)| {
-            let face = match &pin.face {
-                Face::Icon(icon) => entry_icon(icon.as_ref(), t, scale),
-                Face::Glyph(c) => action_glyph(*c, t.text.into()),
-                Face::Tile(icon) => tile(icon, scale).into_any_element(),
-                Face::Waits(icon) => waiting_icon(icon, t, scale),
-                Face::Place => empty_place(t),
-            };
+            let grows = focus && pin.selected;
+            let face = face(pin, if grows { (ICON * FOCUS_GROWS).round() } else { ICON }, t, t.text.into(), scale);
+            let faint = if pin.gone { 0.4 } else if focus && !pin.selected && !t.high_contrast { FOCUS_REST } else { 1.0 };
             div()
                 .absolute()
                 .left(px(left + k as f32 * PIN_CELL))
@@ -936,10 +1025,10 @@ fn pin_line(across: usize, icons: &[Pin], (first, last): (bool, bool), t: &Theme
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(pin.selected, |d| glass::lit(d, t, t.hover))
+                .when(pin.selected && (!focus || t.high_contrast), |d| glass::lit(d, t, t.hover))
                 .when(lights && !pin.selected, |d| d.hover(move |s| glass::lit(s, &theme, theme.hover)))
-                .child(div().when(pin.gone, |d| d.opacity(0.4)).child(face))
-                .when(pin.selected, |d| {
+                .child(div().when(faint < 1.0, |d| d.opacity(faint)).child(face))
+                .when(pin.selected && !focus, |d| {
                     d.child(
                         div()
                             .debug_selector(|| "ft-pin-selected".into())
@@ -957,7 +1046,7 @@ fn pin_line(across: usize, icons: &[Pin], (first, last): (bool, bool), t: &Theme
 
 /// One result line in a window `width` wide. `lights`: a line that can be picked lights up under the pointer. `scale`:
 /// physical pixels to a unit.
-fn line(line: &Line, t: &Theme, lights: bool, scale: f32, width: f32) -> AnyElement {
+fn line(line: &Line, look: PinLook, t: &Theme, lights: bool, scale: f32, width: f32) -> AnyElement {
     let base = || div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().overflow_hidden();
     let colours = |selected: bool| -> (Hsla, Hsla, Hsla) {
         if selected {
@@ -974,7 +1063,9 @@ fn line(line: &Line, t: &Theme, lights: bool, scale: f32, width: f32) -> AnyElem
         pinned.then(|| div().debug_selector(|| "ft-pinned".into()).flex_none().ml(px(GAP)).font_family(GLYPH_FONT).text_size(px(SMALL_FONT)).text_color(colour).child("\u{E718}"))
     };
     match line {
-        Line::Pins { across, icons, first, last, .. } => pin_line(*across, icons, (*first, *last), t, lights, scale, width),
+        Line::Pins { across, icons, first, last, .. } => pin_line(*across, icons, (*first, *last), look, t, lights, scale, width),
+        Line::PinName => base().into_any_element(),
+        Line::Cells { columns, cells: all } => cells(*columns, all, t, lights, scale, width),
         Line::Header(text) => base()
             .flex()
             .items_end()
@@ -999,7 +1090,7 @@ fn line(line: &Line, t: &Theme, lights: bool, scale: f32, width: f32) -> AnyElem
         Line::Row { selected, name, second, flag, icon, pinned } => {
             let (fg, mark, sec) = colours(*selected);
             picked(*selected)
-                .child(entry_icon(icon.as_ref(), t, scale))
+                .child(entry_icon(icon.as_ref(), ICON, t, scale))
                 .child(div().w(px(TEXT_LEFT - MARGIN - ICON)).flex_none())
                 .child(texts(name, flag.as_deref(), second.as_ref(), fg, sec, mark))
                 .children(mark_pinned(*pinned, sec))
@@ -1008,7 +1099,7 @@ fn line(line: &Line, t: &Theme, lights: bool, scale: f32, width: f32) -> AnyElem
         Line::Action { selected, name, second, glyph, pinned } => {
             let (fg, mark, sec) = colours(*selected);
             picked(*selected)
-                .child(action_glyph(*glyph, sec))
+                .child(action_glyph(*glyph, ICON, sec))
                 .child(div().w(px(TEXT_LEFT - MARGIN - ICON)).flex_none())
                 .child(texts(name, None, second.as_ref(), fg, sec, mark))
                 .children(mark_pinned(*pinned, sec))
@@ -1051,6 +1142,7 @@ impl Render for InputWindow {
                 }
             }
         }
+        let with_panel = scene.panel.is_some();
         let panel = scene.panel.as_ref().map(|p| self.panel.render(p, scene.still, &self.host, &t, window, cx));
         let width = f32::from(client.width);
         if std::mem::replace(&mut self.pins_stamp, scene.pins_stamp) != scene.pins_stamp {
@@ -1073,6 +1165,7 @@ impl Render for InputWindow {
         let lines: &[Line] = if scene.panel.is_some() { &[] } else { &scene.lines };
         let pin_rows = Rc::new(pin_rows);
         self.pins = !pin_rows.rows.is_empty();
+        self.cells = lines.iter().any(|l| matches!(l, Line::Cells { .. }));
         if scene.shown.any() {
             // The next frame starts after this one was put on the screen.
             let (host, shown) = (self.host.clone(), scene.shown);
@@ -1088,12 +1181,29 @@ impl Render for InputWindow {
         let rows_for_place = pin_rows.clone();
         // The line, and on a line of pinned icons the pinned pick, whose box holds the pointer; beside the icons is no line.
         let drawn = pin_rows.clone();
-        let line_at = move |p: gpui::Point<Pixels>| {
+        // Of the lines with entries side by side: the line, how many a whole one holds, and the keys of those on it.
+        let sides: Vec<(usize, usize, Vec<String>)> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(k, l)| if let Line::Cells { columns, cells } = l { Some((k, *columns, cells.iter().map(|c| c.key.clone()).collect())) } else { None })
+            .collect();
+        // The bar at the bottom hides what a window too low for its lines has under it.
+        let bar_top = f32::from(client.height) - footer::HEIGHT;
+        let line_at = Rc::new(move |p: gpui::Point<Pixels>| -> (Option<usize>, Option<usize>, Option<String>) {
             let frames = frames.borrow();
-            let line = frames.iter().position(|b| b.contains(&p));
+            let line = frames.iter().position(|b| b.contains(&p)).filter(|_| f32::from(p.y) < bar_top);
             let pick = line.and_then(|l| pin_rows.pick(l, pin_rows.cell(l, &frames[l], p)?));
-            (line.filter(|l| pick.is_some() || !pin_rows.rows.iter().any(|r| r.0 == *l)), pick)
-        };
+            if let Some((l, columns, keys)) = line.and_then(|l| sides.iter().find(|s| s.0 == l)) {
+                let (x, y) = (f32::from(p.x - frames[*l].left()), f32::from(p.y - frames[*l].top()));
+                let holds = |k: &usize| {
+                    let (left, wide) = cell_at(*k, *columns, width);
+                    (left..left + wide).contains(&x) && (CELL_INSET..LINE_HEIGHT - CELL_INSET).contains(&y)
+                };
+                let key = (0..keys.len()).find(holds).map(|k| keys[k].clone());
+                return (key.is_some().then_some(*l), None, key);
+            }
+            (line.filter(|l| pick.is_some() || !pin_rows.rows.iter().any(|r| r.0 == *l)), pick, None)
+        });
         let mouse_host = self.host.clone();
         let extent = if scene.panel.is_some() { Extent::default() } else { scene.extent };
         let (for_wheel, shared, pin_icons, stamp) = (self.shared.clone(), self.shared.clone(), self.pin_icons.clone(), scene.pins_stamp);
@@ -1103,7 +1213,17 @@ impl Render for InputWindow {
         let over = drawn.under(window.mouse_position()).filter(|_| lights);
         self.shared.over.set(over);
         let named = drag.map(|d| d.to).or(over).and_then(|o| drawn.icon(o)).or_else(|| pins_of(lines).find(|p| p.selected));
-        let pin_named = named.map(|p| (if p.selected { "Enter" } else { "" }, p.name.clone(), p.detail.clone()));
+        let focus = scene.pin_look == PinLook::Focus;
+        // In that look it stands under the icon, on the free part of the line under the last of them.
+        let under_icon = named.filter(|_| focus).and_then(|p| {
+            let n = drawn.icons.iter().position(|q| q.key == p.key)?;
+            let &(last, _, _, across) = drawn.rows.last()?;
+            let k = drawn.rows.iter().find_map(|r| (n + drawn.rows[0].1).checked_sub(r.1).filter(|k| *k < r.2))?;
+            let middle = pins_left(width, across) + (k as f32 + 0.5) * PIN_CELL;
+            let top = INPUT_HEIGHT + (last + 1) as f32 * LINE_HEIGHT;
+            (last + 1 < lines.len()).then(|| pin_name(&p.name, p.detail.as_deref(), middle, width, &t, window).top(px(top)))
+        });
+        let pin_named = named.filter(|_| under_icon.is_none()).map(|p| (if p.selected { "Enter" } else { "" }, p.name.clone(), p.detail.clone()));
         // The icons have no other name on the screen, so theirs shows in a narrow window too: in half the row, and in more of
         // a narrower one than the launcher's, so that what tells two apart is whole.
         let row = width - 2.0 * MARGIN;
@@ -1158,11 +1278,12 @@ impl Render for InputWindow {
                             window.refresh();
                         }
                     } else {
-                        let (line, pick) = at(e.position);
+                        let (line, pick, cell) = at(e.position);
                         let pin = pick.and_then(|n| rows.icon(n)).map(|p| p.key.clone());
                         // Its place as the host had it, which is another one while a drag's picture still stands.
                         let from = pin.as_ref().and_then(|key| Some(rows.rows.first()?.1 + icons.iter().position(|p| p.key == *key)?));
                         pressed.drag.set(from.map(|from| Drag { from, to: from, start: e.position, phase: Phase::Pressed }));
+                        let pin = pin.or(cell);
                         host.event(InputEvent::LeftDown { line, pin, double: e.click_count >= 2 && e.click_count.is_multiple_of(2) });
                     }
                 });
@@ -1189,7 +1310,7 @@ impl Render for InputWindow {
                         return;
                     }
                     let mut again = moved.pointer.at(e.position);
-                    let (_, over) = at(e.position);
+                    let (_, over, _) = at(e.position);
                     again |= moved.over.replace(over) != over;
                     let gauge = gauge::under(e.position, gauge_count, row_place);
                     again |= moved.gauge.replace(gauge) != gauge;
@@ -1208,8 +1329,8 @@ impl Render for InputWindow {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
-                    let (line, pick) = at(e.position);
-                    let pin = pick.and_then(|n| rows.icon(n)).map(|p| p.key.clone());
+                    let (line, pick, cell) = at(e.position);
+                    let pin = pick.and_then(|n| rows.icon(n)).map(|p| p.key.clone()).or(cell);
                     if shared.see(e.position, &rows) {
                         window.refresh();
                     }
@@ -1263,6 +1384,26 @@ impl Render for InputWindow {
             .children(hint)
             .children(gauge_row);
 
+        let actions = scene.panel.as_ref().and_then(|p| self.panel.actions(&p.tree, &self.host, &t, window, cx));
+        let menu_open = scene.panel.is_some() && self.panel.menu_of().is_some();
+        let does = |event: InputEvent| {
+            let host = self.host.clone();
+            Some(move |_: &gpui::ClickEvent, _: &mut Window, _: &mut App| host.event(event.clone()))
+        };
+        let right = actions.unwrap_or_else(|| {
+            let f = &scene.footer;
+            let main = f.enter.as_ref().map(|label| footer::part("ft-footer-enter", label, "Enter", t.text.into(), &t, does(InputEvent::FooterEnter)).debug_selector(|| "ft-footer-enter".into()));
+            let more = f.more.then(|| footer::part("ft-footer-more", "操作", "Ctrl+K", t.secondary.into(), &t, does(InputEvent::MoreMenu)).flex_none().debug_selector(|| "ft-footer-more".into()));
+            let back = f.back.then(|| footer::part("ft-footer-back", "返回", "Esc", t.text.into(), &t, does(InputEvent::ChipClosed)).flex_none().debug_selector(|| "ft-footer-back".into()));
+            let between = (main.is_some() && more.is_some()).then(|| footer::between(&t));
+            [main.map(IntoElement::into_any_element), between.map(IntoElement::into_any_element), more.map(IntoElement::into_any_element), back.map(IntoElement::into_any_element)].into_iter().flatten().collect()
+        });
+        let footer_host = self.host.clone();
+        let radius = glass::window_radius(self.shared.rounded.get());
+        let bottom = footer::draw(&scene.footer, right, &t, scale, radius, move || footer_host.event(InputEvent::FooterMenu))
+            // A press on the bar beside the panel's open menu closes that and does nothing else.
+            .children(menu_open.then(|| self.panel.beside_menu(cx)).flatten());
+
         div()
             .id("ft-input-window")
             .key_context("FtInputWindow")
@@ -1278,7 +1419,7 @@ impl Render for InputWindow {
             .child(mouse)
             .child(input_row)
             .children(panel)
-            .children(lines.iter().enumerate().map(|(k, l)| {
+            .children((!lines.is_empty()).then(|| div().w_full().flex_1().min_h_0().flex().flex_col().overflow_hidden().children(lines.iter().enumerate().map(|(k, l)| {
                 let frames = self.frames.clone();
                 let frame = canvas(
                     move |bounds, _, _| {
@@ -1288,8 +1429,11 @@ impl Render for InputWindow {
                     },
                     |_, _, _, _| (),
                 );
-                div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().child(line(l, &t, lights, scale, width)).child(frame.absolute().top_0().left_0().size_full())
-            }))
+                div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().child(line(l, scene.pin_look, &t, lights, scale, width)).child(frame.absolute().top_0().left_0().size_full())
+            }))))
+            .children((lines.is_empty() && !with_panel).then(|| div().flex_1()))
+            .child(bottom)
+            .children(under_icon)
             .children(listing::bar(
                 extent,
                 INPUT_HEIGHT + lines.len().saturating_sub(extent.shown) as f32 * LINE_HEIGHT,
@@ -1299,7 +1443,7 @@ impl Render for InputWindow {
             .children(gauge_card)
             // The window's edge is drawn over the picture and takes no room: the input row and the lines are where
             // 01's placement puts them, whole.
-            .child(glass::rim(&t, glass::window_radius(self.shared.rounded.get())))
+            .child(glass::rim(&t, radius))
     }
 }
 
@@ -2187,6 +2331,8 @@ mod tests {
                 shown: Shown::default(),
                 covered,
                 panel: tree.map(|tree| PanelScene { tree, pictures: self.pictures.borrow().clone(), notice: None, room: None }),
+                pin_look: PinLook::default(),
+                footer: Footer { plugin: Some(("插件".into(), None)), back: true, ..Footer::default() },
             }
         }
 
@@ -3930,17 +4076,119 @@ mod tests {
         assert_eq!(down("pageup pageup up"), 0.0);
     }
 
-    /// The actions are a bar under the panel wherever they are in the tree, and leave no gap there.
+    /// The actions are in the bar at the bottom wherever they are in the tree, and leave no gap there.
     #[gpui::test]
     fn the_actions_are_under_the_panel(cx: &mut TestAppContext) {
         let button = |id: &str| node(id, Kind::Button { label: id.into(), enabled: true, strong: false });
         let host = PanelHost::open(column(vec![button("one"), node("do", Kind::Actions { actions: vec![action("send", "", true)] }), button("two")]));
-        let (_shared, view, _window) = panel_window(cx, host);
+        let (_shared, view, window) = panel_window(cx, host);
         let place = |id: &str| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap();
         assert_eq!(place("two").top() - place("one").bottom(), px(crate::plugin_panel::GAP));
-        let (view, bar) = (view.read_with(cx, |v, _| v.panel.view_bounds()), place("do"));
-        assert!(bar.top() >= view.bottom() && bar.size.height == px(crate::plugin_panel::ACTIONS_HEIGHT), "{bar:?} {view:?}");
-        let send = place("do/send");
+        let (above, send) = (view.read_with(cx, |v, _| v.panel.view_bounds()), place("do/send"));
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let bar = cx.debug_bounds("ft-footer").expect("the bar");
+        assert!(bar.top() >= above.bottom() && bar.size.height == px(footer::HEIGHT), "{bar:?} {above:?}");
         assert!(send.top() > bar.top() && send.bottom() < bar.bottom() && send.right() < bar.right(), "{send:?} {bar:?}");
+        assert!(cx.debug_bounds("ft-footer-back").is_none(), "the actions stand there");
+    }
+
+    /// A host that shows this scene.
+    struct Shows(RefCell<Scene>, RefCell<Vec<InputEvent>>);
+
+    impl InputHost for Shows {
+        fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
+            let s = self.0.borrow();
+            Scene { lines: s.lines.clone(), extent: s.extent, footer: s.footer.clone(), pin_look: s.pin_look, ..Scene::default() }
+        }
+
+        fn event(&self, event: InputEvent) {
+            self.1.borrow_mut().push(event);
+        }
+
+        fn clipboard_offers_files(&self) -> bool {
+            false
+        }
+
+        fn logo(&self, _: u32) -> Option<Picture> {
+            None
+        }
+    }
+
+    /// Each part of the bar at the bottom tells what was pressed, Ctrl+K is its 操作, and a part with nothing to do is not
+    /// there.
+    #[gpui::test]
+    fn the_bar_at_the_bottom_tells_what_was_pressed(cx: &mut TestAppContext) {
+        let footer = Footer { enter: Some("打开".into()), more: true, ..Footer::default() };
+        let host = Rc::new(Shows(RefCell::new(Scene { lines: vec![Line::Status("无".into())], footer, ..Scene::default() }), RefCell::default()));
+        let (_shared, view, window) = window(cx, host.clone());
+        let press = |id: &'static str| {
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let at = cx.debug_bounds(id).unwrap_or_else(|| panic!("{id} is drawn")).center();
+            host.1.borrow_mut().clear();
+            cx.simulate_click(at, Modifiers::none());
+            host.1.borrow().iter().filter(|e| !matches!(e, InputEvent::LeftDown { line: None, .. } | InputEvent::LeftUp { line: None, .. })).cloned().collect::<Vec<_>>()
+        };
+        assert_eq!(press("ft-footer-menu"), [InputEvent::FooterMenu]);
+        assert_eq!(press("ft-footer-enter"), [InputEvent::FooterEnter]);
+        assert_eq!(press("ft-footer-more"), [InputEvent::MoreMenu]);
+        host.1.borrow_mut().clear();
+        cx.simulate_keystrokes(window, "ctrl-k");
+        assert_eq!(*host.1.borrow(), [InputEvent::MoreMenu]);
+        host.0.borrow_mut().footer = Footer { plugin: Some(("插件".into(), None)), back: true, ..Footer::default() };
+        redraw(cx, &view, window);
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        assert!(cx.debug_bounds("ft-footer-enter").is_none() && cx.debug_bounds("ft-footer-more").is_none());
+        let at = cx.debug_bounds("ft-footer-back").expect("it says how to leave").center();
+        cx.simulate_click(at, Modifiers::none());
+        assert!(host.1.borrow().contains(&InputEvent::ChipClosed));
+    }
+
+    /// Entries side by side: a press is on the one drawn under it and nowhere between two, and the left and right keys go
+    /// through them while the box is empty.
+    #[gpui::test]
+    fn entries_side_by_side_are_picked_by_a_press_and_by_the_keys(cx: &mut TestAppContext) {
+        let cell = |key: &str, selected: bool| Pin { key: key.into(), selected, name: key.into(), detail: None, face: Face::Icon(None), gone: false };
+        let lines = vec![Line::Header("最近".into()), Line::Cells { columns: 2, cells: vec![cell("a", true), cell("b", false)] }, Line::Cells { columns: 2, cells: vec![cell("c", false)] }];
+        let host = Rc::new(Shows(RefCell::new(Scene { lines, extent: Extent { top: 0, shown: 3, total: 3 }, ..Scene::default() }), RefCell::default()));
+        let (_shared, _view, window) = window(cx, host.clone());
+        cx.simulate_keystrokes(window, "right");
+        assert_eq!(*host.1.borrow(), [InputEvent::Key { key: Key::Right, composing: false, held: false }]);
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let width = f32::from(cx.debug_bounds("ft-footer").expect("the bar").size.width);
+        let mut on = |x: f32, line: usize| {
+            host.1.borrow_mut().clear();
+            cx.simulate_click(point(px(x), px(INPUT_HEIGHT + (line as f32 + 0.5) * LINE_HEIGHT)), Modifiers::none());
+            host.1.borrow().iter().find_map(|e| if let InputEvent::LeftUp { line, pin } = e { Some((*line, pin.clone())) } else { None }).expect("a release")
+        };
+        let centre = |k: usize| cell_at(k, 2, width).0 + cell_at(k, 2, width).1 / 2.0;
+        assert_eq!(on(centre(0), 1), (Some(1), Some("a".into())));
+        assert_eq!(on(centre(1), 1), (Some(1), Some("b".into())));
+        assert_eq!(on(centre(0), 2), (Some(2), Some("c".into())));
+        assert_eq!(on(centre(1), 2), (None, None), "nothing stands there");
+        assert_eq!(on(width / 2.0, 1), (None, None), "between two");
+    }
+
+    /// 焦点: the name of the selected icon stands in the middle under it, and not in the input row too.
+    #[gpui::test]
+    fn the_name_stands_under_the_icon_in_focus(cx: &mut TestAppContext) {
+        let pin = |key: &str, selected: bool| Pin { key: key.into(), selected, name: key.into(), detail: None, face: Face::Icon(None), gone: false };
+        let icons = vec![pin("one", false), pin("two", true), pin("three", false)];
+        let lines = vec![Line::Pins { from: 0, across: 3, icons, first: true, last: true }, Line::PinName];
+        let host = Rc::new(Shows(RefCell::new(Scene { lines, extent: Extent { top: 0, shown: 2, total: 2 }, pin_look: PinLook::Focus, ..Scene::default() }), RefCell::default()));
+        let (_shared, view, window) = window(cx, host.clone());
+        let seen = |cx: &mut TestAppContext| {
+            redraw(cx, &view, window);
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            (cx.debug_bounds("ft-pin-name"), cx.debug_bounds("ft-hint"), cx.debug_bounds("ft-pins"), cx.debug_bounds("ft-footer").expect("the bar"))
+        };
+        let (name, hint, tray, bar) = seen(cx);
+        let name = name.expect("the name");
+        let middle = f32::from(bar.size.width) / 2.0;
+        assert!((f32::from(name.center().x) - middle).abs() < 1.5, "{name:?}");
+        assert!(f32::from(name.top()) >= INPUT_HEIGHT + LINE_HEIGHT && name.bottom() <= bar.top());
+        assert!(hint.is_none() && tray.is_none());
+        host.0.borrow_mut().pin_look = PinLook::Tray;
+        let (name, hint, tray, _) = seen(cx);
+        assert!(name.is_none() && hint.is_some() && tray.is_some());
     }
 }
