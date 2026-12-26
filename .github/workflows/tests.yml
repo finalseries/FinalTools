@@ -54,7 +54,7 @@ jobs:
           # Only main writes the cache: a pull request reads main's and saves nothing, so it never uploads at the end
           # of a job, its caches cannot push main's out of the 10 GB store, and nothing a pull request built is read
           # by another run. A request that changes Cargo.lock rebuilds the changed dependencies on each push.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: true
       # Skipped by name: it reads the Calculator app of the machine, and the runner's Windows Server has none.
       # Not in bash: Git Bash turns on the administrator's backup privilege, the tests inherit it, and a folder that a
       # test makes unreadable can then still be read.
@@ -97,7 +97,7 @@ jobs:
         with:
           key: lint                 # check artifacts, not the groups' builds
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}  # as in the groups: only main writes the cache
+          save-if: true  # as in the groups: only main writes the cache
       - name: Clippy
         if: ${{ steps.affected.outputs.run != 'false' }}
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
@@ -117,3 +117,4 @@ jobs:
         run: |
           echo "groups: $GROUPS_RESULT, lint: $LINT_RESULT"
           [ "$GROUPS_RESULT" = success ] && [ "$LINT_RESULT" = success ]
+# CI measurement branch (old2): not for merging
