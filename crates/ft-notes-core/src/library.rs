@@ -102,6 +102,36 @@ impl Library {
         }
     }
 
+    /// Only the ids in `needed` will be written. A sparse batch can stop at their first matches.
+    pub(crate) fn lookup_needed<'a>(
+        &'a self,
+        count: usize,
+        needed: impl Iterator<Item = NoteId>,
+    ) -> impl Fn(NoteId) -> Option<&'a Head> {
+        let mut index = HashMap::new();
+        let all = if (BULK..self.heads.len()).contains(&count) {
+            index.reserve(count);
+            index.extend(needed.map(|id| (id, None)));
+            let mut missing = index.len();
+            for head in &self.heads {
+                if missing == 0 {
+                    break;
+                }
+                if let Some(slot @ None) = index.get_mut(&head.id) {
+                    *slot = Some(head);
+                    missing -= 1;
+                }
+            }
+            None
+        } else {
+            Some(self.lookup(count))
+        };
+        move |id| match &all {
+            Some(lookup) => lookup(id),
+            None => index.get(&id).copied().flatten(),
+        }
+    }
+
     /// Adds a note, in place of the one with its id if there is one: that is one file.
     pub fn add(&mut self, head: Head) {
         self.heads.retain(|h| h.id != head.id);
@@ -300,4 +330,33 @@ impl Library {
 pub fn days_left(head: &Head, now: u64) -> Option<u64> {
     let gone = now.saturating_sub(head.trashed?);
     Some((TRASH_DAYS * DAY).saturating_sub(gone).div_ceil(DAY))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_lookup_indexes_only_needed_ids_and_keeps_the_first_match() {
+        let id = |n| NoteId([n; 16]);
+        let mut heads: Vec<_> = (1..=65)
+            .map(|n| Head {
+                id: id(n),
+                folder: None,
+                pinned: false,
+                created: 1,
+                modified: 1,
+                trashed: None,
+            })
+            .collect();
+        heads[1].id = id(1);
+        heads[1].modified = 2;
+        let library = Library::new(vec![], heads);
+        let needed = [id(1), id(1), id(65), id(99)];
+        let lookup = library.lookup_needed(64, needed.into_iter());
+        for note in needed {
+            assert_eq!(lookup(note), library.head(note));
+        }
+        assert_eq!(lookup(id(3)), None, "an unrelated head was indexed");
+    }
 }

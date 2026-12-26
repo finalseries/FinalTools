@@ -116,8 +116,15 @@ const A: File = File::Note(NoteId([1; 16]));
 
 #[test]
 fn bulk_jobs_keep_file_order_and_retry_only_due_changes() {
+    // The folders file adds one job. Exercise both sides of the 64-file cutoff and a full batch.
+    for due in [62, 63, 64, 128] {
+        check_due_jobs(due);
+    }
+}
+
+fn check_due_jobs(due: usize) {
     let (mut notes, mut disk) = started();
-    let ids: Vec<_> = (1..=128).map(|n| NoteId([n; 16])).collect();
+    let mut ids: Vec<_> = (1..=128).map(|n| NoteId([n; 16])).collect();
     let entry = |id, modified| {
         let head = Head {
             id,
@@ -132,10 +139,13 @@ fn bulk_jobs_keep_file_order_and_retry_only_due_changes() {
     let mut entries: Vec<_> = ids.iter().rev().map(|&id| entry(id, 1)).collect();
     // Like a single save, a batch must use the first head for this id.
     entries.push(entry(ids[2], 2));
+    ids.truncate(due);
     notes.load(Some(vec![]), entries, at(0));
     let later = notes.create(None, at(0));
     type_text(&mut notes, later, "later", at(0));
-    notes.pin(&ids, true, at(0));
+    let mut selected = ids.clone();
+    selected.extend([ids[2], NoteId([200; 16])]); // A duplicate and a stale id add no jobs.
+    notes.pin(&selected, true, at(0));
     notes.trash(&ids[..2], at(0));
     notes.delete(&ids[..1], at(0));
     notes.create_folder("work", at(0)).unwrap();
