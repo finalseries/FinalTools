@@ -53,8 +53,7 @@ fn a_large_batch_preserves_survivor_order_and_unrelated_imported_records() {
     use ft_launcher_core::session::Session;
     let item = |i| UserItem { path: format!("C:/Reports/{i}.txt"), is_dir: false };
     let key = |i| EntryKey::for_user_item(&item(i).path);
-    let mut user = UserData::default();
-    user.user_items = (0..8192).map(item).collect();
+    let mut user = UserData { user_items: (0..8192).map(item).collect(), ..Default::default() };
     // A command import can leave history and aliases for a path that is no longer in the list.
     let absent = key(20000);
     user.add_alias(&absent, "old");
@@ -117,8 +116,8 @@ fn removing_broken_items_matches_single_removals_and_late_launches_do_not_teach_
     h.finish(other, LaunchOutcome::Started);
     let u = decode_user_data(&encode_user_data(h.s.user())).unwrap();
     assert_eq!(&u, h.s.user());
-    assert_eq!(u.pinned, [keep.clone()]);
-    assert_eq!(u.recents, [keep.clone()]);
+    assert_eq!(u.pinned, std::slice::from_ref(&keep));
+    assert_eq!(u.recents, std::slice::from_ref(&keep));
     assert_eq!(u.history.total(&keep), 3);
     for key in [a, b] {
         assert!(!u.aliases.contains_key(&key));
