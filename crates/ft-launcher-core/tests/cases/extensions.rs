@@ -3,8 +3,9 @@ use ft_actions_core::registry::Named;
 use ft_launcher_core::{
     catalog::EntryKey,
     placement::{Dpi, MonitorInfo, PlaceInput, RectPx},
-    session::{Action, ActionOutcome, Command, Effect, Event, Extension, Key, MenuItem, Notice, Pick, Section, Session},
+    session::{Action, ActionOutcome, Command, Effect, Event, Extension, Key, MenuItem, Notice, Pick, Section, Session, PIN_PLACE},
     settings::Settings,
+    user::UserData,
 };
 
 fn summon(s: &mut Session) {
@@ -14,9 +15,13 @@ fn summon(s: &mut Session) {
 }
 
 fn session() -> Session {
+    session_of(Default::default())
+}
+
+fn session_of(user: UserData) -> Session {
     let bounds = RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
     let screen = MonitorInfo { primary: true, bounds, work: bounds, dpi: Dpi(96) };
-    let mut s = Session::with_actions(Default::default(), Default::default(), vec![screen], Default::default());
+    let mut s = Session::with_actions(Default::default(), user, vec![screen], Default::default());
     summon(&mut s);
     s
 }
@@ -190,4 +195,26 @@ fn a_plugin_is_pinned_from_its_row_and_opened_from_its_pin() {
     assert!(s.view().pins.is_empty() && s.user().pinned.is_empty());
     s.handle(11, Event::PluginPinToggled(volume.key.clone()));
     assert_eq!(s.user().pinned, [volume.key]);
+}
+
+/// The place a first install keeps for a plug-in becomes its pin when it comes. From then on it is as every pin is: gone
+/// with the plug-in, and not a place again.
+#[test]
+fn a_kept_place_becomes_the_plugins_pin() {
+    let (volume, waits) = (plugin("volume", "音量"), plugin("+volume", "音量 · 按一下安装"));
+    let place = Extension { key: EntryKey::new(PIN_PLACE), ..plugin("+", "固定") };
+    let mut user = UserData::default();
+    [&waits.key, &place.key].into_iter().for_each(|k| user.pin(k));
+    let mut s = session_of(user);
+    assert!(!s.replace_plugins(vec![waits.clone(), place.clone()]), "nothing to save");
+    s.handle(3, Event::TextChanged(String::new()));
+    assert_eq!(s.view().pins.len(), 2);
+
+    assert!(s.replace_plugins(vec![volume.clone(), place.clone()]), "to be saved");
+    assert_eq!(s.user().pinned, [volume.key.clone(), place.key.clone()]);
+    assert_eq!(s.view().extensions[0].extension.display, "音量");
+    assert!(!s.replace_plugins(vec![volume.clone(), place.clone()]));
+
+    assert!(!s.replace_plugins(vec![waits, place.clone()]));
+    assert_eq!((s.view().pins.len(), s.user().pinned.len()), (1, 2), "removed: its pin does not show");
 }

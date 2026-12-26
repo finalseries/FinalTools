@@ -142,7 +142,7 @@ zh_cn.WelcomeLabel1=欢迎使用 FinalTools
 zh_cn.FinishedHeadingLabel=FinalTools 已安装好
 
 [CustomMessages]
-zh_cn.WelcomeText=按一个快捷键，就能打开应用、查找剪贴板历史、截图并识别文字。%n%n只为当前用户安装，不需要管理员权限。
+zh_cn.WelcomeText=按一个快捷键，就能打开应用、查找剪贴板历史、截图并识别文字。%n只为当前用户安装，不需要管理员权限。
 zh_cn.UpdateHeading=更新 FinalTools
 zh_cn.UpdateText=将更新到 {#AppVersion}。你的设置、剪贴板历史和插件都会保留。%n%nFinalTools 如果正在运行，会先正常退出，更新后再打开。
 zh_cn.Preparing=正在准备安装 FinalTools…
@@ -151,6 +151,9 @@ zh_cn.UpdateButton=更新(&U)
 zh_cn.PluginsHeading=一起安装插件
 zh_cn.PluginsNote=插件在 FinalTools 启动后从 GitHub 下载，并校验签名。以后可以随时在设置里安装或移除。
 zh_cn.PluginHere=%1（已安装）
+zh_cn.VolumeText=分别调整播放设备和每个应用的音量
+zh_cn.DisplayText=调整显示器的亮度、刷新率和 HDR
+zh_cn.LocalSendText=和同一个局域网里的手机、平板、电脑互传文件
 zh_cn.TinyImgText=在本机压缩图片，不上传
 zh_cn.ImageGenText=用文字生成图片，需要 ChatGPT 账号或 OpenAI API 密钥，提示词会发送给 OpenAI
 zh_cn.KeysCaption=快捷键与默认截图程序
@@ -339,7 +342,9 @@ end;
 { ------------------------------------------------------------------------------------------------------ the wizard }
 
 const
-  PLUGINS = 2;
+  PLUGINS = 5;
+  { How many of them, from the first on, a first install has checked. }
+  PLUGINS_CHOSEN = 4;
   { The host API of the plug-ins, and the most bytes of a plugin.json that are read: API and MAX_MANIFEST of
     crates/ft-plugin-core, which a test there holds against these. }
   PLUGIN_API = '2';
@@ -421,17 +426,38 @@ function AssocQueryString(Flags, Str: DWORD; Assoc, Extra: String; Text: String;
 
 function PluginId(I: Integer): String;
 begin
-  if I = 0 then Result := 'tinyimg' else Result := 'imagegen';
+  case I of
+    0: Result := 'volume';
+    1: Result := 'display';
+    2: Result := 'localsend';
+    3: Result := 'tinyimg';
+  else
+    Result := 'imagegen';
+  end;
 end;
 
 function PluginName(I: Integer): String;
 begin
-  if I = 0 then Result := 'TinyImg' else Result := 'AI 生图';
+  case I of
+    0: Result := '音量';
+    1: Result := '显示器亮度';
+    2: Result := 'LocalSend 互传';
+    3: Result := 'TinyImg';
+  else
+    Result := 'AI 生图';
+  end;
 end;
 
 function PluginText(I: Integer): String;
 begin
-  if I = 0 then Result := CustomMessage('TinyImgText') else Result := CustomMessage('ImageGenText');
+  case I of
+    0: Result := CustomMessage('VolumeText');
+    1: Result := CustomMessage('DisplayText');
+    2: Result := CustomMessage('LocalSendText');
+    3: Result := CustomMessage('TinyImgText');
+  else
+    Result := CustomMessage('ImageGenText');
+  end;
 end;
 
 function DataFolder: String;
@@ -544,29 +570,46 @@ begin
   Result := Pos(',' + PluginId(I) + ',', ',' + Lowercase(ExpandConstant('{param:PLUGINS|-}')) + ',') > 0;
 end;
 
-{ The plug-ins to install, in the order shown: those checked; of a silent run, those /PLUGINS names, here or not, since
-  only FinalTools knows whether one that is here can be loaded, else the default of a first install. }
-function PluginWanted(I: Integer): Boolean;
-begin
-  if WizardSilent and PluginsGiven then
-    Result := PluginGiven(I)
-  else if WizardSilent then
-    Result := (I = 0) and not Updating and not PluginHere(I)
-  else
-    Result := PluginBoxes[I].Checked and not PluginHere(I);
-end;
-
 function ChoicesFile: String;
 begin
   Result := DataFolder + '\setup-choices.txt';
 end;
 
+{ Whether an earlier install left this choice, a whole line, and FinalTools has not taken it over yet. }
+function ChoiceLeft(const Choice: String): Boolean;
+var
+  Lines: TArrayOfString;
+  I: Integer;
+begin
+  Result := False;
+  if LoadStringsFromFile(ChoicesFile, Lines) then
+    for I := 0 to GetArrayLength(Lines) - 1 do
+      Result := Result or (Lines[I] = Choice);
+end;
+
 { Chosen at an earlier install and still to be fetched. }
 function PluginWaits(I: Integer): Boolean;
-var
-  Text: AnsiString;
 begin
-  Result := LoadStringFromFile(ChoicesFile, Text) and (Pos('plugin' + #9 + PluginId(I), Text) > 0);
+  Result := ChoiceLeft('plugin' + #9 + PluginId(I));
+end;
+
+{ The plug-ins to install, in the order shown: those checked; of a silent run, those /PLUGINS names, here or not, since
+  only FinalTools knows whether one that is here can be loaded, else the default of a first install, and after an earlier
+  one what of its choice is still to be fetched. }
+function PluginWanted(I: Integer): Boolean;
+begin
+  if WizardSilent and PluginsGiven then
+    Result := PluginGiven(I)
+  else if WizardSilent then
+    Result := (PluginWaits(I) or ((I < PLUGINS_CHOSEN) and not AskedBefore)) and not Updating and not PluginHere(I)
+  else
+    Result := PluginBoxes[I].Checked and not PluginHere(I);
+end;
+
+{ A first install, or one after which FinalTools was not started yet: it pins the first plug-ins at its next start. }
+function PinsWanted: Boolean;
+begin
+  Result := (not Updating and not AskedBefore) or ChoiceLeft('pins');
 end;
 
 procedure AddLine(var Lines: TArrayOfString; const Line: String);
@@ -637,12 +680,12 @@ begin
   else
     WizardForm.WelcomeLabel2.Caption := CustomMessage('WelcomeText');
   WizardForm.WelcomeLabel1.AdjustHeight;
-  WizardForm.WelcomeLabel2.Top := Below(WizardForm.WelcomeLabel1, 10);
+  WizardForm.WelcomeLabel2.Top := Below(WizardForm.WelcomeLabel1, 0);
   WizardForm.WelcomeLabel2.AdjustHeight;
-  Heading := NewText(Page, CustomMessage('PluginsHeading'), Left, Below(WizardForm.WelcomeLabel2, 22), Width);
+  Heading := NewText(Page, CustomMessage('PluginsHeading'), Left, Below(WizardForm.WelcomeLabel2, 12), Width);
   Heading.Font.Style := [fsBold];
   Heading.AdjustHeight;
-  Y := Below(Heading, 8);
+  Y := Below(Heading, 4);
   SetArrayLength(PluginBoxes, PLUGINS);
   for I := 0 to PLUGINS - 1 do
   begin
@@ -659,11 +702,12 @@ begin
     else if PluginsGiven then
       Box.Checked := PluginGiven(I)
     else
-      Box.Checked := PluginWaits(I) or ((I = 0) and not AskedBefore);
+      Box.Checked := PluginWaits(I) or ((I < PLUGINS_CHOSEN) and not AskedBefore);
     PluginBoxes[I] := Box;
     Text := NewText(Page, PluginText(I), Left + ScaleX(18), Below(Box, 0), Width - ScaleX(18));
     Tint(Text, 2);
-    Y := Below(Text, 10);
+    { All of them and the note fit the page. }
+    Y := Below(Text, 3);
   end;
   Text := NewText(Page, CustomMessage('PluginsNote'), Left, Y + ScaleY(4), Width);
   Tint(Text, 2);
@@ -1007,6 +1051,8 @@ begin
   Result := True;
   if WizardSilent and Updating and not PluginsGiven then
     Exit;
+  if PinsWanted then
+    AddLine(Lines, 'pins');
   for I := 0 to PLUGINS - 1 do
     if PluginWanted(I) then
       AddLine(Lines, 'plugin' + #9 + PluginId(I));

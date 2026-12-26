@@ -21,7 +21,7 @@ and Windows' screenshot program that shows how each stands and forces nothing.
 
 | Step | On it |
 |---|---|
-| 欢迎 | TinyImg, on at the first install, and AI 生图, off. A plug-in that is there already is shown and not offered; at a later install nothing is on that the person left out or removed since |
+| 欢迎 | 音量, 显示器亮度, LocalSend 互传 and TinyImg, on at the first install, and AI 生图, off. A plug-in that is there already is shown and not offered; at a later install nothing is on that the person left out or removed since |
 | 安装 | How far it is; nothing ends the window meanwhile. A failure says why, with 重试 |
 | 快捷键与截图 | The summon and the capture's combination, each with a few others to change to; whether each is free (taken for a moment with `RegisterHotKey` and given back) and whether FinalTools is Windows' screenshot program, looked at again every second. 抢回 is offered while another program holds the summon. Alt+Shift+S, which the system holds while another program is its screenshot program, says that choosing FinalTools below frees it (`snip::frees`; the settings pages say it too). A combination something else of FinalTools has, the clipboard history's among them, is not offered, since FinalTools is closed and it would look free; one chosen for both is said to be the same and not written |
 | 完成 | The combination FinalTools will have, 打开 FinalTools. It comes once the choices are written; if they cannot be, the step before says why, with 重试 and 跳过 |
@@ -43,11 +43,15 @@ How it works:
    file once its setting is on disk, a plug-in once it is there. What waits there from an earlier install is chosen
    again at the next one; hotkeys that could not be read stay as they are, but for those the person chooses anew.
    快速设置 has the same things later (`docs/04-preferences`, section 15).
+   A first install also writes `pins`: that start pins 音量, 显示器亮度 and LocalSend 互传, in this order, chosen or not
+   (the owner's request of 2026-12-26). It is dropped without effect where the person's own data is there already, and an
+   update never writes it.
 5. 打开 FinalTools starts it. If Windows refuses, the last step stays and says why, with 重试.
 
 The colours are the system's mode, or the person's own at an update. Inno Setup's own pages have the same steps and are
 shown instead, always dark, when the window cannot be drawn, while a screen reader runs (GPUI's controls are not named
-to one here) and with `/CLASSIC=1`. A silent first install chooses TinyImg, a silent update leaves the choices alone, and
+to one here) and with `/CLASSIC=1`. A silent first install chooses the four that are on, one after an earlier install only what of its choice still waits, a
+silent update leaves the choices alone, and
 `/PLUGINS=<id>,<id>` or `/PLUGINS=` says otherwise in either: it replaces the plug-ins of the file and leaves its hotkeys.
 A silent run whose choices cannot be written ends with exit code 10 and says `failed` before `app` in `/TOLD=`: the files
 are in place, the choices are not. The glass window goes on from there, since it writes them itself.

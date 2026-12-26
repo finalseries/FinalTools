@@ -43,6 +43,10 @@ const TEXT_LEFT: f32 = 52.0;
 const PIN_CELL: f32 = PIN_CELL_DIP as f32;
 const PIN_BOX: f32 = 36.0;
 const PIN_TOP: f32 = 1.0;
+/// The mark at the corner of an icon that waits, its arrow, and the plus of an empty place.
+const MARK: f32 = 13.0;
+const DOWN: &str = "\u{E74B}";
+const PLUS: &str = "\u{E710}";
 /// The tray the pinned icons lie on: what it leaves free under its last line.
 const PIN_TRAY_GAP: f32 = 2.0;
 /// From the row to the card that says what a gauge is.
@@ -111,6 +115,12 @@ pub enum Face {
     /// `None` draws the placeholder (REQ-25).
     Icon(Option<Picture>),
     Glyph(char),
+    /// A plug-in's icon, which fills its square: its corners are rounded.
+    Tile(Picture),
+    /// The icon of what a press brings here first: faint, with the mark of a download.
+    Waits(Picture),
+    /// An empty place, which shows that something can be pinned here.
+    Place,
 }
 
 /// What a frame showed that the host waits to hear about (03's REQ-311: a confirm step can be chosen only once it
@@ -831,6 +841,47 @@ fn action_glyph(glyph: char, colour: Hsla) -> AnyElement {
         .into_any_element()
 }
 
+fn tile(icon: &Picture, scale: f32) -> gpui::Img {
+    img(ImageSource::Render(icon.drawn_at((ICON * scale).round() as u32).0)).size(px(ICON)).flex_none().rounded(px(6.0))
+}
+
+/// The icon of what is not here yet, and at its corner the mark that a press brings it.
+fn waiting_icon(icon: &Picture, t: &Theme, scale: f32) -> AnyElement {
+    let mark = div()
+        .absolute()
+        .right(px(-5.0))
+        .bottom(px(-4.0))
+        .size(px(MARK))
+        .rounded_full()
+        .bg(t.selected_background)
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(GLYPH_FONT)
+        .text_size(px(8.0))
+        .line_height(px(MARK))
+        .text_color(t.selected_text)
+        .child(DOWN);
+    div().relative().size(px(ICON)).child(div().when(!t.high_contrast, |d| d.opacity(0.5)).child(tile(icon, scale))).child(mark).into_any_element()
+}
+
+fn empty_place(t: &Theme) -> AnyElement {
+    div()
+        .size(px(ICON))
+        .rounded(px(7.0))
+        .border_1()
+        .border_dashed()
+        .border_color(t.secondary)
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(GLYPH_FONT)
+        .text_size(px(10.0))
+        .text_color(t.secondary)
+        .child(PLUS)
+        .into_any_element()
+}
+
 /// A line of pinned icons on its part of the tray. The selected one has a light of its own and a dot of the accent; under
 /// high contrast, a line of the system's highlight.
 fn pin_line(across: usize, icons: &[Pin], (first, last): (bool, bool), t: &Theme, lights: bool, scale: f32, width: f32) -> AnyElement {
@@ -857,6 +908,9 @@ fn pin_line(across: usize, icons: &[Pin], (first, last): (bool, bool), t: &Theme
             let face = match &pin.face {
                 Face::Icon(icon) => entry_icon(icon.as_ref(), t, scale),
                 Face::Glyph(c) => action_glyph(*c, t.text.into()),
+                Face::Tile(icon) => tile(icon, scale).into_any_element(),
+                Face::Waits(icon) => waiting_icon(icon, t, scale),
+                Face::Place => empty_place(t),
             };
             div()
                 .absolute()
