@@ -490,6 +490,7 @@ fn panel() -> PanelScene {
                 unit: "%".into(),
                 enabled: true,
                 sounds: Some(70),
+                muted: false,
             },
         ),
         node(

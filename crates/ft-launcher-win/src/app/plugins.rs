@@ -4041,7 +4041,7 @@ mod panel_tests {
     /// went, its field became something else, or its drop zone went (no file is handed over then).
     #[test]
     fn an_event_that_no_longer_fits_the_tree_is_dropped() {
-        let slider = |max, enabled| Kind::Slider { value: 0, min: 0, max, step: 1, shown: false, unit: String::new(), enabled, sounds: None };
+        let slider = |max, enabled| Kind::Slider { value: 0, min: 0, max, step: 1, shown: false, unit: String::new(), enabled, sounds: None, muted: false };
         let slid = |value| pui::Event::Slid { id: "s".into(), value, done: true };
         let one = |enabled| Tree { root: node("s", slider(50, enabled)) };
         let line = Tree { root: node("s", Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }) };
@@ -4147,7 +4147,7 @@ mod panel_tests {
     /// A slider dragged while the plug-in is at work: the numbers do not pile up, and the last ones get there.
     #[test]
     fn a_dragged_sliders_numbers_do_not_pile_up() {
-        let slider = |id: &str| node(id, Kind::Slider { value: 0, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true, sounds: None });
+        let slider = |id: &str| node(id, Kind::Slider { value: 0, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true, sounds: None, muted: false });
         let tree = move || node("root", Kind::Column { children: vec![slider("a"), slider("b")] });
         let (begun, at_work) = std::sync::mpsc::channel();
         let (go_on, wait) = std::sync::mpsc::channel::<()>();

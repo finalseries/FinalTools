@@ -6,12 +6,13 @@ use std::rc::Rc;
 
 use gpui::{canvas, div, prelude::*, px, relative, App, Bounds, DispatchPhase, Div, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels};
 
+use crate::glass;
 use crate::theme::Theme;
 
 /// How high the box that takes the pointer is, the bar in it, and the knob on it.
 const BOX: f32 = 11.0;
 const BAR: f32 = 4.0;
-const KNOB: f32 = 9.0;
+const KNOB: f32 = 10.0;
 
 /// Told where the bar is put, from 0 to 1, and whether it was let go there.
 type Told = Rc<dyn Fn(f32, bool, &mut App)>;
@@ -69,7 +70,7 @@ impl Slides {
             // The bar's track is the blank colour, which high contrast has as an outline alone.
             .when(t.high_contrast, |d| d.border_1().border_color(t.edge))
             .child(div().h_full().w(relative(part)).rounded_full().bg(colour));
-        let knob = moves.then(|| div().absolute().top(px((BOX - KNOB) / 2.0)).left(relative(part)).ml(px(-KNOB / 2.0)).size(px(KNOB)).rounded_full().bg(t.text));
+        let knob = moves.then(|| glass::knob(KNOB, t.text.into(), t).absolute().top(px((BOX - KNOB) / 2.0)).left(relative(part)).ml(px(-KNOB / 2.0)));
         let bar = div()
             .relative()
             .flex_1()
