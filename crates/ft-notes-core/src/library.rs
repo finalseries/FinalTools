@@ -3,7 +3,7 @@
 //! Every method that changes notes gives back the ids of the notes it changed: those are the files to save.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::note::{FolderId, Head, NoteId};
@@ -58,6 +58,17 @@ pub struct Library {
     heads: Vec<Head>,
 }
 
+// For a few ids a short scan costs less than building a table for one operation.
+const BULK: usize = 64;
+
+fn selection(ids: &[NoteId]) -> impl Fn(&NoteId) -> bool + '_ {
+    let set = (ids.len() >= BULK).then(|| ids.iter().copied().collect::<HashSet<_>>());
+    move |id| match &set {
+        Some(set) => set.contains(id),
+        None => ids.contains(id),
+    }
+}
+
 impl Library {
     pub fn new(folders: Vec<Folder>, heads: Vec<Head>) -> Library {
         Library {
@@ -74,6 +85,21 @@ impl Library {
 
     pub fn head(&self, id: NoteId) -> Option<&Head> {
         self.heads.iter().find(|h| h.id == id)
+    }
+
+    /// Look up many heads during one save, with the same first match as `head`.
+    pub(crate) fn lookup<'a>(&'a self, count: usize) -> impl Fn(NoteId) -> Option<&'a Head> {
+        let index = (count >= BULK).then(|| {
+            let mut index = HashMap::with_capacity(self.heads.len());
+            for head in &self.heads {
+                index.entry(head.id).or_insert(head);
+            }
+            index
+        });
+        move |id| match &index {
+            Some(index) => index.get(&id).copied(),
+            None => self.head(id),
+        }
     }
 
     /// Adds a note, in place of the one with its id if there is one: that is one file.
@@ -177,15 +203,16 @@ impl Library {
 
     /// REQ-1134: takes notes in 最近删除 out for good, and gives back the ones whose files are to be deleted.
     pub fn forget(&mut self, ids: &[NoteId]) -> Vec<NoteId> {
-        let gone = |h: &Head| h.trashed.is_some() && ids.contains(&h.id);
-        let ids = self
-            .heads
-            .iter()
-            .filter(|h| gone(h))
-            .map(|h| h.id)
-            .collect();
-        self.heads.retain(|h| !gone(h));
-        ids
+        let selected = selection(ids);
+        let mut gone = Vec::new();
+        self.heads.retain(|h| {
+            if h.trashed.is_some() && selected(&h.id) {
+                gone.push(h.id);
+                return false;
+            }
+            true
+        });
+        gone
     }
 
     /// REQ-1133: the notes whose 30 days are over.
@@ -198,7 +225,8 @@ impl Library {
     }
 
     fn change(&mut self, ids: &[NoteId], mut edit: impl FnMut(&mut Head) -> bool) -> Vec<NoteId> {
-        let heads = self.heads.iter_mut().filter(|h| ids.contains(&h.id));
+        let selected = selection(ids);
+        let heads = self.heads.iter_mut().filter(|h| selected(&h.id));
         heads.filter_map(|h| edit(h).then_some(h.id)).collect()
     }
 
