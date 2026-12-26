@@ -401,6 +401,8 @@ pub(super) fn enter_own_loop() {
 fn own_loop() -> bool {
     let mut msg = MSG::default();
     loop {
+        // The keyboard hook is in while a hotkey field records, so that Win alone does not open Start over it.
+        let _ = guarded("recording", || super::key_hook_recording(settings::swallowing()));
         // While a hotkey field of the management centre records, its keys are taken here, before GPUI sees them.
         if holds_focus() && !settings::swallowing() {
             return true;

@@ -479,7 +479,7 @@ long as the switch is on, and it goes in again each time a modifier of the combi
 hook put in last first, so this one is the first when the main key comes, however late the other program put its own in. It
 goes in before the hook answers for the modifier, so that a main key right after it is not missed; the older one goes after.
 
-- **What it sees and keeps.** The hook exists only while the switch is on and the summon's row is held here or refused as taken
+- **What it sees and keeps.** For this switch (7.4 has the other uses) the hook exists only while the switch is on and the summon's row is held here or refused as taken
   (at start or on its return, with ERROR_HOTKEY_ALREADY_REGISTERED; any other error keeps its notice); it goes while the row is
   left to the program in front. A press it keeps never becomes the registered hotkey's message, so one press is one summon.
   It compares each key with that one combination, swallows the main key's press and its release when they match,
@@ -502,6 +502,39 @@ goes in before the hook answers for the modifier, so that a main key right after
   is not; the page says so.
 - Test builds take back only their own test hotkey, never Alt+Space.
 
+### 7.4 A tap of the Win key (REQ-440, REQ-441; 2026-12-27)
+
+The switch 单按 Win 键呼出 (`win_tap_summon`, off by default) makes a tap of either Win key what the summon hotkey is.
+`RegisterHotKey` has no form for Win alone, so it uses the hook of 7.3 (`takeback.rs`, `KeyHook`), which is now in while either
+switch is on. `wintap.rs` holds the two decisions, both without a call to the system: which release ends a tap, and what a
+tap does now.
+
+- **The press passes, the release is judged.** Win goes down for every program as it came, so Win+E and the others are
+  the system's as before. A tap is a press with no other modifier down and no other key pressed before the release. When
+  the release was missed (Win+L: the lock screen gets it), a press after 1.5 s without a repeat is a new one.
+- **How Start stays closed.** The system opens Start at a release of Win with no other key since the press. The hook keeps that
+  release and, before it answers, puts three events in with one `SendInput`: a key that no keyboard has and the
+  Virtual-Key Codes table leaves unassigned (0x97), down and up, and then the same release. No page of Microsoft's says that this keeps
+  Start closed; the desktop tests of K-435 and K-439 check it. It is not 0xE8, which is unassigned too:
+  another program that uses the Win key answered that one and kept Start closed at the next tap, even with FinalTools gone. When `SendInput` puts in fewer, the release that came
+  goes on, so that Win is never left down; Start then opens.
+- **The summon.** The hook tells the launcher as it does for a combination taken back, and the way from there is 7.3's: the
+  relay key for the foreground, the guard asked once more, then the summon.
+- **Where it does not summon.** Each evaluation of the guard says what a tap does: over a full-screen program, what 全屏时单按 Win 键
+  says (`fullscreen_win_tap`: `start_menu`, the default, or `nothing`); over a program on the do-not-summon list alone, Start.
+  Full screen comes first when both hold. Start here means that the hook leaves the release alone. A program that has just
+  come to the front, or just become full screen, may not have been evaluated yet: the tap is kept then, the guard asked
+  before the summon says no, and after a new evaluation a tap that is Start's is given back, as a press and release of Win.
+- **Off is off at once.** What a tap does is one number the hook reads at the release. Dropping the hook sets it to Off
+  before the hook's thread has ended, and a process that ends takes its hooks with it.
+- **What it keeps.** Of the keys, one thing: the Win key that is down, when it was last pressed or repeated, and whether another key came since.
+  It does not keep which. Nothing is stored or logged.
+- **While a field records** the hook is in with either switch off as well, and a tap does nothing: Start would take the
+  foreground and end the recording before the field could say what REQ-414 asks. Win alone in the summon's field names the
+  switch; in any other field it is the line for modifiers alone.
+- **What it cannot do.** The keys typed into a window of a program run as administrator do not reach the hook, so there a tap opens Start;
+  the page says so for both settings.
+
 ### 7.2 Limits
 
 **A recorder without a hook.** These are the system's or the keyboard's, and the page cannot change them.
@@ -511,8 +544,8 @@ goes in before the hook answers for the modifier, so that a main key right after
 2. The system's own shortcuts cannot be recorded: Win+L, Ctrl+Alt+Delete, Alt+Tab, Ctrl+Alt+Tab, Alt+Esc, Ctrl+Esc,
    Ctrl+Shift+Esc, Alt+PrtScn, and the input-method and layout switches Ctrl+Space, Win+Space and Ctrl+Shift. Win with
    a key is reserved for Windows, and many such combinations are in use.
-3. Win alone opens Start, which takes the foreground and ends the recording. Whether swallowing its messages keeps
-   Start closed is on no page.
+3. Win alone would open Start, which takes the foreground and ends the recording. The hook of 7.4 keeps Start closed while a
+   field records; where the hook could not be put in, Start opens and the recording ends.
 4. PrintScreen captures to the clipboard. If its key-down reaches the field it is taken like any key, and PrintScreen
    alone is refused by the form; if not, the field shows the modifiers-only line with Ctrl held, or nothing.
 5. Fn is handled by the keyboard and never arrives as a virtual key.

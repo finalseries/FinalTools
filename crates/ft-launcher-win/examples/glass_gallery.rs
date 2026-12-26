@@ -771,6 +771,7 @@ impl centre::CentreHost for Centre {
                 label: "主题模式".into(),
                 options: ["跟随系统", "浅色", "深色"].map(Opt::plain).to_vec(),
                 selected: Some(0),
+                enabled: true,
             },
             Item::Choice {
                 id: 2,
@@ -784,6 +785,7 @@ impl centre::CentreHost for Centre {
                     })
                     .collect(),
                 selected: Some(0),
+                enabled: true,
             },
             Item::Field {
                 id: 3,

@@ -167,7 +167,7 @@ pub fn items(now: Option<&HotkeysNow>, view: Option<&View>, plugins: Option<&Plu
         state(summon(now), out);
         if now.take_back || matches!(now.summon.status, Status::Unavailable(Why::Taken | Why::Lost)) {
             out.push(kit::switch(ID_TAKE_BACK, hotkeys::text::TAKE_BACK, now.take_back));
-            out.push(kit::warn(said.unwrap_or(if now.failed { hotkeys::text::TAKE_BACK_FAILED } else { "" })));
+            out.push(kit::warn(said.unwrap_or(if now.take_back && now.failed { hotkeys::text::TAKE_BACK_FAILED } else { "" })));
         }
         out.push(kit::buttons([kit::button(ID_SUMMON, text::CHANGE)]));
     }
@@ -222,7 +222,7 @@ mod tests {
     }
 
     fn hot(status: Status, taking: bool) -> HotkeysNow {
-        HotkeysNow { summon: row(status), history: row(held()), take_back: taking, taking, failed: false }
+        HotkeysNow { take_back: taking, taking, ..HotkeysNow::plain(row(status), row(held())) }
     }
 
     fn view(chosen: bool, status: Option<Status>) -> View {
