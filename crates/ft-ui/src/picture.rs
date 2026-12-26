@@ -153,6 +153,37 @@ impl Picture {
         })
     }
 
+    /// The picture turned around its middle, in the same box: for one that is drawn turning.
+    pub(crate) fn turned(&self, angle: f32) -> Option<Picture> {
+        let (w, h) = self.size();
+        let pixels = self.0.as_bytes(0)?.as_chunks::<4>().0;
+        let (sin, cos) = angle.sin_cos();
+        let (mx, my) = ((w as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0);
+        // Its colour with the alpha in it, or nothing beside the picture.
+        let at = |x: i64, y: i64| -> [f32; 4] {
+            if x < 0 || y < 0 || x >= i64::from(w) || y >= i64::from(h) {
+                return [0.0; 4];
+            }
+            let p = pixels[(y * i64::from(w) + x) as usize].map(f32::from);
+            let a = p[3] / 255.0;
+            [p[0] * a, p[1] * a, p[2] * a, p[3]]
+        };
+        let mut out = Vec::with_capacity(pixels.len() * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let (dx, dy) = (x as f32 - mx, y as f32 - my);
+                let (fx, fy) = (cos * dx + sin * dy + mx, cos * dy - sin * dx + my);
+                let (x0, y0) = (fx.floor(), fy.floor());
+                let (tx, ty) = (fx - x0, fy - y0);
+                let (x0, y0) = (x0 as i64, y0 as i64);
+                let four = [at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1)];
+                let parts = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty];
+                out.extend((0..4).map(|c| four.iter().zip(parts).map(|(p, part)| p[c] * part).sum::<f32>().round() as u8));
+            }
+        }
+        Picture::from_premultiplied_bgra(w, h, &out)
+    }
+
     fn shrunk(&self, width: u32, height: u32) -> Option<Picture> {
         let (w, h) = self.size();
         // What lies under no paint has a colour too, which must not run into its neighbours.

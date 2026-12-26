@@ -5853,8 +5853,8 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
         let room = a.session.placement().and_then(|p| large_room(a, &shown_at(a, *p)));
         let footer = plugin_footer(a);
         return match a.plugins.panel_scene() {
-            Some(panel) => Scene { chip, chip_close: true, shown, footer, panel: Some(ft_ui::plugin_panel::PanelScene { room, ..panel }), ..Scene::default() },
-            None => Scene { lines: vec![SceneLine::Status("插件正在打开……".into())], chip, chip_close: true, shown, footer, ..Scene::default() },
+            Some(panel) => Scene { chip, chip_close: true, shown, footer, takes_lines: a.plugins.takes_lines(), panel: Some(ft_ui::plugin_panel::PanelScene { room, ..panel }), ..Scene::default() },
+            None => Scene { lines: vec![SceneLine::Status("插件正在打开……".into())], chip, chip_close: true, shown, footer, takes_lines: a.plugins.takes_lines(), ..Scene::default() },
         };
     }
     let chip = chip_label(a);

@@ -2556,6 +2556,12 @@ impl Plugins {
         out
     }
 
+    /// `text` as plug-in `index` takes it from the box: in one line, unless its manifest says that it has lines.
+    fn in_lines_of(&self, index: usize, text: String) -> String {
+        let lines = self.runtime.plugins().get(index).is_some_and(|p| p.lines);
+        if lines { text } else { text.replace('\n', " ") }
+    }
+
     /// Return the same initial input to the edit box that the plug-in receives. One without a panel runs then, and none is
     /// open ([`Plugins::is_open`]).
     pub fn open_row(&mut self, row: usize, text: &str) -> Option<String> {
@@ -2565,6 +2571,7 @@ impl Plugins {
             _ if m.pass_rest => rest_of(self.runtime.plugins(), text),
             _ => String::new(),
         };
+        let input = self.in_lines_of(m.index, input);
         self.open_index(m.index, &input).then_some(input)
     }
 
@@ -2588,6 +2595,7 @@ impl Plugins {
         let index = self.asked_index()?;
         let text = text.trim();
         let input = text.strip_prefix(ASK_MARKS).unwrap_or(text).trim_start().to_string();
+        let input = self.in_lines_of(index, input);
         self.open_index(index, &input).then_some(input)
     }
 
@@ -2939,6 +2947,11 @@ impl Plugins {
     /// Whether the open panel's plug-in asked for a large one, from the moment it opens.
     pub fn is_large(&self) -> bool {
         self.open_plugin().is_some_and(|p| p.large)
+    }
+
+    /// Whether the open panel's plug-in takes line breaks in the box.
+    pub fn takes_lines(&self) -> bool {
+        self.open_plugin().is_some_and(|p| p.lines)
     }
 
     /// A tree came: how high the panel is with it is remembered, for one after it that is to stay as high.
@@ -3348,6 +3361,7 @@ fn collect_pictures(node: &Node, f: &mut dyn FnMut(pui::Picture)) {
         Kind::List { rows } => rows.iter().filter_map(|r| r.icon).for_each(&mut *f),
         Kind::Gallery { tiles, .. } => tiles.iter().filter_map(|t| t.picture).for_each(&mut *f),
         Kind::Dials { dials, .. } => dials.iter().filter_map(|d| d.icon).for_each(&mut *f),
+        Kind::Chat(chat) => chat.faces.iter().filter_map(|c| c.picture).for_each(&mut *f),
         _ => {}
     }
 }
@@ -3393,6 +3407,7 @@ mod panel_tests {
             panel: true,
             background: false,
             large: false,
+            lines: false,
             gauges: false,
             strip: false,
             hosted: false,
@@ -8852,6 +8867,7 @@ mod tests {
             panel: true,
             background: false,
             large: false,
+            lines: false,
             gauges: false,
             strip: false,
             hosted: false,

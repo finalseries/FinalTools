@@ -55,6 +55,7 @@ impl MockRuntime {
             panel: true,
             background: false,
             large: false,
+            lines: false,
             gauges: false,
             strip: false,
             hosted: false,

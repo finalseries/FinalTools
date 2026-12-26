@@ -172,6 +172,8 @@ struct Input {
     chip: String,
     /// The plug-in's, at the foot.
     icon: Option<Picture>,
+    /// What is typed may have line breaks.
+    lines: bool,
 }
 
 /// A panel out of a file, with the name on its chip, and what is typed over it.
@@ -198,6 +200,7 @@ fn told(file: &str, icon: Option<&str>) -> (Input, String) {
         panel: Some(panel),
         chip: text(&told["chip"]),
         icon: icon.map(|file| Picture::from_sent(&read(std::path::Path::new(file))).expect("an icon")),
+        lines: told["lines"] == true,
     };
     (input, text(&told["typed"]))
 }
@@ -209,6 +212,7 @@ impl input::InputHost for Input {
                 chip: Some(self.chip.clone()),
                 chip_close: true,
                 panel: self.panel.clone(),
+                takes_lines: self.lines,
                 footer: Footer { plugin: Some((self.chip.clone(), self.icon.clone().or_else(|| icon(0x8E8EF0)))), back: true, ..Default::default() },
                 ..Default::default()
             };
@@ -1502,6 +1506,7 @@ fn main() {
             "panel" => input::open(
                 cx,
                 Rc::new(Input {
+                    lines: false,
                     panel: Some(panel()),
                     chip: "图片工具".into(),
                     icon: None,
@@ -1515,6 +1520,7 @@ fn main() {
             "form" | "menu" | "page" => input::open(
                 cx,
                 Rc::new(Input {
+                    lines: false,
                     panel: Some(parts(surface == "page")),
                     chip: "图片工具".into(),
                     icon: None,
@@ -1525,7 +1531,7 @@ fn main() {
                     show(h.hwnd(), 640.0, 500.0, &palette);
                 },
             ),
-            _ => input::open(cx, Rc::new(Input { panel: None, chip: String::new(), icon: None }), move |h| {
+            _ => input::open(cx, Rc::new(Input { panel: None, chip: String::new(), icon: None, lines: false }), move |h| {
                 let h = h.expect("the window");
                 h.set_rounded(true);
                 h.set_text("记");
