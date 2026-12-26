@@ -56,8 +56,8 @@ fn every_component_and_event_has_a_line() {
             let found = LINES.lines().any(|l| {
                 let line: Value = serde_json::from_str(l).unwrap();
                 let own = if of.contains("Event") { line.get("event") } else { Some(&line) };
-                // A talk is nothing without the parts it names, so its line is a tree that ends with it.
-                let own = if snake == "chat" { own.and_then(|o| o.get("children")?.as_array()?.last()) } else { own };
+                // A talk is nothing without the parts it names, so its line is a list and the column that ends with it.
+                let own = if snake == "chat" { own.and_then(|o| o.get("children")?.as_array()?.last()?.get("children")?.as_array()?.last()) } else { own };
                 own.and_then(|o| o.get("kind")) == Some(&Value::from(snake.as_str()))
             });
             assert!(found, "{name} has no line in released.jsonl");
