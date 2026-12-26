@@ -4255,22 +4255,30 @@ fn taking(a: &App) -> bool {
 }
 
 /// 抢回呼出快捷键: the hook takes the summon's combination while the program in front leaves it to us (REQ-420, REQ-422);
-/// while it does not, the key is that program's, as for a yielded row. 单按 Win 键呼出: taps are kept over every program, and [`win_tapped`]
-/// asks which it is.
+/// while it does not, the key is that program's, as for a yielded row.
 fn key_hook_aim(block: ft_prefs_core::dnd::Block) {
     with(|a| {
         let hk = a.table.row(HotkeySlot::Summon).stored;
         if let Some(h) = &mut a.key_hook {
             h.want(Some(hk).filter(|hk| h.takes && !block.blocks(HotkeySlot::Summon.class()) && ft_prefs_core::hotkey::form(*hk).is_ok()));
-            h.keep_taps(crate::takeback::Taps::when(RECORDS.get(), a.prefs.win_tap_summon));
         }
     });
 }
 
 /// The hook in or out. It takes the summon back while that switch is on and the summon's combination is ours or another
 /// program's. Ours too: a program that takes it by a hook of its own leaves the registration here as it is. It is in for the Win
-/// key as well, while that switch is on or a hotkey field records. What it does with the keys is the next evaluation's to say.
+/// key as well, while that switch is on or a hotkey field records. Whether it takes the combination is the next evaluation's to
+/// say; a tap of the Win key is kept over every program, and [`win_tapped`] asks which it is, so that is settled here at once.
 fn key_hook_follow() {
+    key_hook_in_or_out();
+    with(|a| {
+        if let Some(h) = &mut a.key_hook {
+            h.keep_taps(crate::takeback::Taps::when(RECORDS.get(), a.prefs.win_tap_summon));
+        }
+    });
+}
+
+fn key_hook_in_or_out() {
     let Some((takes, on, has)) = with(|a| {
         // Refused for any other cause, the row keeps its notice and is not taken back.
         let taken = a.table.refusal(HotkeySlot::Summon).is_some_and(|e| e.code == windows::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED.0);
@@ -4318,13 +4326,7 @@ fn key_hook_recording(on: bool) {
         return;
     }
     key_hook_follow();
-    if on {
-        with(|a| {
-            if let Some(h) = &mut a.key_hook {
-                h.keep_taps(crate::takeback::Taps::Keep);
-            }
-        });
-    } else {
+    if !on {
         guard_evaluate("recording ended");
     }
 }
@@ -4359,6 +4361,8 @@ fn hotkeys_switch(edit: settings::HotkeysSwitch) -> Result<settings::HotkeysNow,
     }
     // The person asks again: a hook that could not be put in is tried once more.
     KEY_HOOK_FAILED.set(false);
+    // At once, also when the program in front cannot be told now.
+    key_hook_follow();
     guard_evaluate("hotkey switch changed");
     write_test_state();
     hotkeys_current().ok_or_else(not_saved)

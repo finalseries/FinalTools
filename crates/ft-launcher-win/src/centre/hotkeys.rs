@@ -51,13 +51,15 @@ pub enum HotkeysSwitch {
 }
 
 impl HotkeysSwitch {
-    /// `prefs` with it changed.
+    /// `prefs` with it changed. The full-screen choice stays as it is unless `prefs` has both of its switches on (REQ-441): one may
+    /// have gone off after the page was drawn.
     pub fn on(self, prefs: &Prefs) -> Prefs {
         let mut p = prefs.clone();
         match self {
             HotkeysSwitch::TakeBack(on) => p.take_back_summon = on,
             HotkeysSwitch::WinTap(on) => p.win_tap_summon = on,
-            HotkeysSwitch::FullscreenWinTap(to) => p.fullscreen_win_tap = to,
+            HotkeysSwitch::FullscreenWinTap(to) if p.win_tap_summon && p.fullscreen_dnd => p.fullscreen_win_tap = to,
+            HotkeysSwitch::FullscreenWinTap(_) => {}
         }
         p
     }
@@ -552,7 +554,11 @@ mod tests {
         let d = Prefs::default();
         assert_eq!(HotkeysSwitch::TakeBack(true).on(&d), Prefs { take_back_summon: true, ..d.clone() });
         assert_eq!(HotkeysSwitch::WinTap(true).on(&d), Prefs { win_tap_summon: true, ..d.clone() });
-        assert_eq!(HotkeysSwitch::FullscreenWinTap(FullscreenWinTap::Nothing).on(&d), Prefs { fullscreen_win_tap: FullscreenWinTap::Nothing, ..d });
+        for (win_tap_summon, fullscreen_dnd) in [(false, false), (false, true), (true, false), (true, true)] {
+            let p = Prefs { win_tap_summon, fullscreen_dnd, ..d.clone() };
+            let to = if win_tap_summon && fullscreen_dnd { FullscreenWinTap::Nothing } else { p.fullscreen_win_tap };
+            assert_eq!(HotkeysSwitch::FullscreenWinTap(FullscreenWinTap::Nothing).on(&p), Prefs { fullscreen_win_tap: to, ..p });
+        }
     }
 
     /// The release build's 恢复默认 targets are Alt+Space and Alt+Shift+V (R13). Listed (`--list`), not run, by `release-proof-pr5.ps1`.
