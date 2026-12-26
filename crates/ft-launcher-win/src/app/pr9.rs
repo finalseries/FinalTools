@@ -611,7 +611,7 @@ fn data_current() -> DataNow {
         usage: readout::usage(&c, usage),
         clipboard: readout::clipboard(clip),
         notes: readout::notes(c.notes, notes.and_then(|n| n.size)),
-        exporting_notes: notes.is_some_and(|n| n.exporting),
+        exporting_notes: notes.map(|n| n.exporting),
         log: readout::log(logs.len(), log_bytes),
         verbose: super::with(|a| a.prefs.verbose_log).unwrap_or(false),
     }

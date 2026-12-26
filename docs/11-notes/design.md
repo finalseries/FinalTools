@@ -303,14 +303,17 @@ note stays in the window and is tried again (REQ-1136). The session keeps the ki
 | Everything (the menu of 全部笔记, and the 数据 page) | `FinalTools 笔记\<folder>\…`. 最近删除 is left out, and so are folders without notes |
 
 - A name that is taken gets ` (2)` and so on. Files and folders are only ever made new, so nothing is written over, also when
-  something else takes the name at that moment. A name is free when neither the file nor the folder for its pictures is there.
+  something else takes the name at that moment. A name is free when neither the file nor the folder for its pictures is there,
+  whatever the case they are written in.
 - A note with nothing in it is left out. A picture whose copy is gone is counted and said; the rest of its note is exported.
 - What is exported is the state at the moment the folder was chosen, also what is not saved yet. A thread writes it, one export at
-  a time. When it fails, the notes that are written stay, and no half of one.
+  a time. A note's pictures are written before its file. When it fails, the notes that are written stay, and what is there of the
+  next one is taken away; when that fails too, it is said.
 - Before the program ends it is waited for and asked about as 另存为 is, and no update starts by itself meanwhile.
 
 ### The 数据 page (REQ-1138)
 
 It says how many notes there are, those of 最近删除 apart, and the space all files of the notes take together. The space is
-counted by the keeper's thread: the page shows the last number it knows and changes when another one comes. That the files are not
+counted by the keeper's thread: the page shows the last number it knows and changes when another one comes. After every save it asks
+again. That the files are not
 encrypted and that other programs can read them is said there. The diagnostics have the two counts and nothing else of the notes.

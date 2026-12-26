@@ -18,6 +18,7 @@ pub(super) const NOT_SAVED_AS: &str = "图片没有存成文件。请换一个�
 pub(super) const TAKE_BACK: &str = "撤销";
 pub(super) const NOT_EXPORTED: &str = "没有开始导出。请再试一次。";
 pub(super) const NOTHING_TO_EXPORT: &str = "这里没有可以导出的笔记。";
+pub(super) const STILL_READING: &str = "笔记还没有读完，请稍后再试。";
 pub(super) const STILL_EXPORTING: &str = "上一次导出还没有完成，请稍后再试。";
 /// The new folder that an export of everything makes.
 pub(super) const EXPORT_FOLDER: &str = "FinalTools 笔记";
@@ -61,7 +62,8 @@ pub(super) fn exported(done: &Exported) -> String {
         ErrorKind::NotFound => "那个位置不见了",
         _ => "那个位置写不进去",
     };
-    format!("导出没有完成：{why}。已导出 {} 条笔记。{missing}", done.notes)
+    let left = if done.left { "有一条没有写完的留在了那里。" } else { "" };
+    format!("导出没有完成：{why}。已导出 {} 条笔记。{missing}{left}", done.notes)
 }
 
 pub(super) fn trashed(count: usize) -> String {
@@ -169,11 +171,13 @@ mod tests {
 
     #[test]
     fn the_end_of_an_export_says_what_is_there_and_what_is_not() {
-        let done = |notes, missing, stopped| exported(&Exported { notes, missing, stopped });
+        let done = |notes, missing, stopped| exported(&Exported { notes, missing, stopped, left: false });
         assert_eq!(done(3, 0, None), "已导出 3 条笔记。");
         assert_eq!(done(3, 1, None), "已导出 3 条笔记。有 1 张图片不见了，或者已经损坏，没有导出。");
         let full = done(2, 0, Some(std::io::ErrorKind::StorageFull));
         assert_eq!(full, "导出没有完成：磁盘已满。已导出 2 条笔记。");
+        let left = exported(&Exported { stopped: Some(std::io::ErrorKind::Other), left: true, ..Exported::default() });
+        assert_eq!(left, "导出没有完成：那个位置写不进去。已导出 0 条笔记。有一条没有写完的留在了那里。");
     }
 
     #[test]

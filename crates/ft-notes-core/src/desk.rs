@@ -579,6 +579,13 @@ impl Desk {
 
     // ---- Exporting (REQ-1137) ----
 
+    /// Whether [`Desk::sheets`] has any of the notes of a place, or [`Desk::all_sheets`] any at all.
+    pub fn has_sheets(&self, place: Place) -> bool {
+        let list = self.library().list(place);
+        let mut lines = list.iter().filter_map(|h| self.notes.lines(h.id));
+        lines.any(|lines| title(lines) != Title::Empty)
+    }
+
     /// These notes as they are now. One with nothing in it is left out.
     pub fn sheets(&self, ids: &[NoteId]) -> Vec<Vec<Line>> {
         let lines = ids.iter().filter_map(|id| self.notes.lines(*id));

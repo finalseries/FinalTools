@@ -173,6 +173,30 @@ fn nothing_is_written_over() {
     assert!(dir.read("plan (3).md").contains("](<plan (3)/1.png>)"));
 }
 
+/// The folder may hold files but no folders, and nothing in it can be deleted: a note whose pictures cannot be written is not
+/// there at all.
+#[test]
+fn a_note_does_not_come_without_its_pictures() {
+    let dir = Scratch::new("denied");
+    let (picture, _) = dir.picture(1);
+    let me = std::env::var("USERNAME").unwrap();
+    let icacls = |change: &str, rule: &str| {
+        let mut run = std::process::Command::new("icacls");
+        let done = run.arg(dir.out()).args([change, rule]).output().unwrap();
+        assert!(done.status.success());
+    };
+    icacls("/deny", &format!("{me}:(OI)(CI)(AD,DE,DC)"));
+    let mut note = body("图");
+    note.push(picture_line(picture));
+    let parts = [part(None, vec![body("一"), note, body("二")])];
+    let done = export(&dir.notes(), &dir.out(), None, &parts);
+    let tree = dir.tree();
+    icacls("/remove:d", &me);
+    let stopped = Some(ErrorKind::PermissionDenied);
+    assert_eq!(done, Exported { stopped, ..all(1) });
+    assert_eq!(tree, ["一.md"]);
+}
+
 /// REQ-1122: the rest of the note is exported.
 #[test]
 fn a_picture_that_is_gone_is_counted() {

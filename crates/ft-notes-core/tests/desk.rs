@@ -609,5 +609,8 @@ fn everything_is_exported_by_folder_but_what_was_deleted() {
     assert_eq!(names, [("未分类", 2), ("工作", 2), ("家", 1)]);
     assert!(all[2].1[0] == desk.lines(note(3)).unwrap());
     assert_eq!(desk.sheets(&[note(2), blank, note(5)]).len(), 2);
-    assert!(Desk::new(new_id(), None).all_sheets().is_empty());
+    assert!(desk.has_sheets(Place::All) && desk.has_sheets(Place::Folder(HOME)));
+    let mut empty = Desk::new(new_id(), None);
+    empty.create(false, at(1));
+    assert!(empty.all_sheets().is_empty() && !empty.has_sheets(Place::All));
 }

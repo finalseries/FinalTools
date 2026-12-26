@@ -698,6 +698,8 @@ fn on_news(news: News) {
                 dirty();
             }
             pump();
+            // Whatever changes how many there are, or their size, is written.
+            settings::more::notes_changed();
         }
         News::Keeper(Told::Taken(number, taken)) => arrived(number, taken),
         News::Keeper(Told::Size(size)) => {
@@ -1710,12 +1712,22 @@ impl State {
 /// Asks where to, and has another thread write the notes there. `here`: it was asked for in the notes' window. The text says why
 /// nothing began, unless the person did not want it.
 fn begin_export(owner: HWND, what: Export, here: bool) -> Option<&'static str> {
-    if on(|n| n.exporting.is_some())? {
-        return Some(words::STILL_EXPORTING);
-    }
-    let none = |n: &mut State| n.exports(what).1.iter().all(|part| part.notes.is_empty());
-    if on(none)? {
-        return Some(words::NOTHING_TO_EXPORT);
+    let why_not = on(|n| {
+        let desk = &n.desk;
+        let some = match what {
+            Export::Chosen => !desk.sheets(&desk.chosen()).is_empty(),
+            Export::Folder(place) => desk.has_sheets(place),
+            Export::All => desk.has_sheets(Place::All),
+        };
+        match (desk.is_loaded(), n.exporting.is_some()) {
+            // What is there already may be only a new note.
+            (false, _) => Some(words::STILL_READING),
+            (true, true) => Some(words::STILL_EXPORTING),
+            (true, false) => (!some).then_some(words::NOTHING_TO_EXPORT),
+        }
+    })?;
+    if why_not.is_some() {
+        return why_not;
     }
     let to = PathBuf::from(crate::dialogs::pick_folder(owner, "选择导出到哪个文件夹")?);
     export_to(to, what, here).err()

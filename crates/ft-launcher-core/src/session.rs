@@ -1939,7 +1939,8 @@ impl Session {
         let had_front = self.front.window.is_some();
         self.set_front(None);
         // Nothing of the notes stays in the hidden window, and the next showing finds them as they are then.
-        let had_notes = self.notes.take().is_some_and(|n| !n.notes.is_empty());
+        self.notes = None;
+        let had_notes = !self.view.notes.is_empty();
         if self.attached.take().is_some() || had_front || had_notes {
             self.rebuild_view();
         }

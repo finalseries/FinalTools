@@ -221,6 +221,16 @@ fn enter_and_a_click_open_the_note() {
     assert!(h.s.view().notes.is_empty(), "no text of a note stays");
 }
 
+/// Also when they are to be found again at that moment.
+#[test]
+fn no_note_stays_in_the_hidden_window() {
+    let mut h = H::new(&[]);
+    h.type_with("牛奶", &[1]);
+    h.ev(Event::NotesChanged);
+    assert_eq!(h.ev(Event::Deactivated), [Effect::Hide { restore_previous: false }]);
+    assert!(h.s.view().notes.is_empty());
+}
+
 /// REQ-1131: the menu has 打开 alone, which the host shows.
 #[test]
 fn the_menu_of_a_note_opens_it() {
