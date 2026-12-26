@@ -105,6 +105,10 @@ impl InputHost for Host {
         }
     }
 
+    fn window_stands(&self) -> bool {
+        hosted::stands()
+    }
+
     fn clipboard_offers_files(&self) -> bool {
         tap::offers_files()
     }

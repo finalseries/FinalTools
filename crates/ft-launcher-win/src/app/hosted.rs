@@ -78,6 +78,11 @@ pub(super) fn is_seen(window: Window) -> bool {
     wanted.is_some_and(|w| w.window == window) && stands.is_some_and(|(w, _)| w == window) && window.is_there() && unsafe { IsWindowVisible(window.hwnd()) }.as_bool()
 }
 
+/// Whether the plug-in's window has its place under the input row now, and with it the keys that are its.
+pub(super) fn stands() -> bool {
+    STANDS.with(|s| s.get()).is_some_and(|(w, _)| w.is_there())
+}
+
 /// The place of the panel in the input window at `input`, `under` of it left free at the bottom.
 fn place(input: RECT, under: u32, dpi: Dpi) -> Option<RECT> {
     let r = RECT { top: input.top + dpi.px(INPUT_HEIGHT_DIP), bottom: input.bottom - dpi.px(under), ..input };
@@ -131,20 +136,25 @@ pub(super) fn under(pos: &mut WINDOWPOS) {
     let topmost = unsafe { IsWindowVisible(window.hwnd()).as_bool() && GetWindowLongPtrW(window.hwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0 };
     // What is over the plug-in's window and the input window would stay over this one: it comes up alone, and `raise` brings the
     // other.
-    if topmost && !covered(window.hwnd(), handles().input) {
+    let mut now = RECT::default();
+    // SAFETY: a plain query of our own window.
+    let known = unsafe { GetWindowRect(handles().input, &mut now) }.is_ok();
+    if topmost && known && !covered(window.hwnd(), after(pos, now)) {
         pos.hwndInsertAfter = window.hwnd();
     }
 }
 
+/// Where the window that is at `now` is once `pos` is done.
+fn after(pos: &WINDOWPOS, now: RECT) -> RECT {
+    let (left, top) = if pos.flags.contains(SWP_NOMOVE) { (now.left, now.top) } else { (pos.x, pos.y) };
+    let (width, height) = if pos.flags.contains(SWP_NOSIZE) { (now.right - now.left, now.bottom - now.top) } else { (pos.cx, pos.cy) };
+    RECT { left, top, right: left + width, bottom: top + height }
+}
+
 /// Whether a window that can be seen is above `hwnd` and has some of the place of `area`.
-fn covered(hwnd: HWND, area: HWND) -> bool {
+fn covered(hwnd: HWND, area: RECT) -> bool {
     /// The windows change while they are walked through: an end to it in any case.
     const MOST: usize = 1_000;
-    let mut own = RECT::default();
-    // SAFETY: a plain query.
-    if unsafe { GetWindowRect(area, &mut own) }.is_err() {
-        return true;
-    }
     // SAFETY: plain queries; a window that is gone meanwhile ends the walk.
     let above = |w: &HWND| unsafe { GetWindow(*w, GW_HWNDPREV) }.ok().filter(|w| !w.is_invalid());
     std::iter::successors(above(&hwnd), above).take(MOST).any(|w| {
@@ -153,8 +163,8 @@ fn covered(hwnd: HWND, area: HWND) -> bool {
         unsafe {
             IsWindowVisible(w).as_bool()
                 && GetWindowRect(w, &mut r).is_ok()
-                && r.left.max(own.left) < r.right.min(own.right)
-                && r.top.max(own.top) < r.bottom.min(own.bottom)
+                && r.left.max(area.left) < r.right.min(area.right)
+                && r.top.max(area.top) < r.bottom.min(area.bottom)
                 && !(DwmGetWindowAttribute(w, DWMWA_CLOAKED, std::ptr::from_mut(&mut cloaked).cast(), 4).is_ok() && cloaked != 0)
         }
     })
@@ -190,6 +200,16 @@ mod tests {
     }
 
     #[test]
+    fn a_window_is_looked_at_where_it_goes() {
+        let now = RECT { left: 10, top: 20, right: 110, bottom: 70 };
+        let pos = |flags| WINDOWPOS { x: 300, y: 400, cx: 7, cy: 8, flags, ..Default::default() };
+        assert_eq!(after(&pos(SWP_NOMOVE | SWP_NOSIZE), now), now);
+        assert_eq!(after(&pos(SWP_NOSIZE), now), RECT { left: 300, top: 400, right: 400, bottom: 450 });
+        assert_eq!(after(&pos(SWP_NOMOVE), now), RECT { left: 10, top: 20, right: 17, bottom: 28 });
+        assert_eq!(after(&pos(SET_WINDOW_POS_FLAGS(0)), now), RECT { left: 300, top: 400, right: 307, bottom: 408 });
+    }
+
+    #[test]
     fn a_window_is_covered_by_one_over_it_that_can_be_seen() {
         use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP};
         let make = |left, shown| {
@@ -205,17 +225,18 @@ mod tests {
         };
         // Far off every screen, where nothing else is.
         let own = make(-30_000, true);
-        let row = make(-30_020, false);
-        assert!(!covered(own, own));
+        let at = |left| RECT { left, top: 0, right: left + 10, bottom: 10 };
+        let (place, row) = (at(-30_000), at(-30_020));
+        assert!(!covered(own, place));
         let others = [make(-30_000, false), make(-30_010, true)];
-        assert!(!covered(own, own), "one that is hidden and one beside it");
+        assert!(!covered(own, place), "one that is hidden and one beside it");
         let over = make(-30_005, true);
-        assert!(covered(own, own) && !covered(over, own));
+        assert!(covered(own, place) && !covered(over, place));
         // Over the row alone, which the plug-in's window leaves free.
         assert!(!covered(own, row));
         let on_row = make(-30_025, true);
         assert!(covered(own, row));
-        for w in others.into_iter().chain([own, over, row, on_row]) {
+        for w in others.into_iter().chain([own, over, on_row]) {
             // SAFETY: made above.
             unsafe { DestroyWindow(w) }.unwrap();
         }
