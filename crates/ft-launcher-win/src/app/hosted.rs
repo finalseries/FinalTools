@@ -94,12 +94,13 @@ pub(super) fn follow() {
     let input = handles().input;
     // SAFETY: plain queries of our own window.
     let (visible, rect, dpi) = unsafe {
-        let mut rect = RECT::default();
-        let _ = GetWindowRect(input, &mut rect);
-        (IsWindowVisible(input).as_bool(), rect, GetDpiForWindow(input).max(96))
+        // On its way to another size it is as good as there: the window in it is moved once.
+        (IsWindowVisible(input).as_bool(), glide::rests(), GetDpiForWindow(input).max(96))
     };
     let stood = STANDS.with(|s| s.get()).filter(|(w, _)| w.is_there());
     let at = WANTED.with(|w| w.get()).filter(|w| visible && w.window.is_there()).and_then(|w| Some((w.window, place(rect, w.under, Dpi(dpi))?)));
+    // One that comes waits until the input window is nearly as large as it will be.
+    let at = at.filter(|(new, _)| glide::is_nearly_there() || stood.is_some_and(|(old, _)| old == *new));
     if at == stood {
         STANDS.with(|s| s.set(at));
         return;

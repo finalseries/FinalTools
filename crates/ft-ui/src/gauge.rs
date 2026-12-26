@@ -4,7 +4,7 @@
 
 use std::f32::consts::TAU;
 
-use ft_plugin_core::protocol::{Glow, Level, Ring};
+use ft_plugin_core::protocol::{GaugeCard, Glow, Level, Ring};
 use gpui::{canvas, div, img, point, prelude::*, px, size, Bounds, BoxShadow, Div, FontWeight, Hsla, ImageSource, LineCap, PathBuilder, PathStyle, Pixels, Point, SharedString, StrokeOptions, TextRun, Window};
 
 use crate::glass::ROW_RADIUS;
@@ -37,6 +37,8 @@ pub struct Gauge {
     pub text: String,
     pub badge: String,
     pub glow: Option<Glow>,
+    /// What it says while the pointer is on it, one thing under another; `text` says it where there is none.
+    pub card: Option<GaugeCard>,
 }
 
 /// How wide `n` of them are together.
@@ -47,6 +49,11 @@ pub(crate) fn width(n: usize) -> f32 {
 /// How far from the window's left edge the `k`th of `n` begins, at the end of a row whose margins are `margin`.
 fn left(k: usize, n: usize, width: f32, margin: f32) -> f32 {
     width - margin - self::width(n) + k as f32 * (SIDE + GAP)
+}
+
+/// How far from the window's left edge the middle of the `k`th of `n` is.
+pub(crate) fn middle(k: usize, n: usize, width: f32, margin: f32) -> f32 {
+    left(k, n, width, margin) + SIDE / 2.0
 }
 
 /// Which of the `n` gauges at the end of a row `high` high is at `p`.
@@ -78,7 +85,7 @@ pub(crate) fn card(says: &str, (k, n): (usize, usize), (width, margin, top): (f3
     let words = f32::from(window.text_system().shape_line(says.clone(), px(CARD_FONT), &[run], None).width()).ceil();
     // A unit more than it needs, or a rounded width would cut the last letter.
     let wide = (words + 2.0 * CARD_PAD + 3.0).min(width - 2.0 * margin).max(0.0);
-    let middle = left(k, n, width, margin) + SIDE / 2.0;
+    let middle = middle(k, n, width, margin);
     div()
         .debug_selector(|| "ft-gauge-says".into())
         .absolute()

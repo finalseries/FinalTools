@@ -539,9 +539,19 @@ fn capture_menu(l: &Launcher, name: &str) {
 }
 
 fn capture_window(h: Option<HWND>, name: &str) {
+    if std::env::var_os("FT_WALK_CAPTURES").is_none() {
+        return;
+    }
+    if h.is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+    }
+    capture_now(h, name);
+}
+
+/// As [`capture_window`], without waiting until it is still.
+fn capture_now(h: Option<HWND>, name: &str) {
     let Ok(folder) = std::env::var("FT_WALK_CAPTURES") else { return };
     let Some(h) = h else { return };
-    std::thread::sleep(std::time::Duration::from_millis(600));
     let Some((w, h_px, bgra)) = grab(h) else { return };
     let n = std::fs::read_dir(&folder).map(|d| d.count()).unwrap_or(0) + 1;
     let _ = std::fs::create_dir_all(&folder);
@@ -715,7 +725,8 @@ fn p07_a_plug_in_is_pinned_by_its_menu_and_opened_from_its_pin() {
     let (id, keyword, name) = placed(&setup, &from);
     let exe = setup.root.0.join("Apps").join("ft-tool.exe");
     probe_copy(&exe);
-    let mut user = UserData::default();
+    // Offered the first pins already: this is about one pin alone.
+    let mut user = UserData { offered_pins: true, ..UserData::default() };
     user.add_user_item(&exe.display().to_string(), false);
     std::fs::write(setup.data.join(persist::USER_DATA_FILE), persist::encode_user_data(&user)).unwrap();
     let pinned = || {
@@ -971,7 +982,10 @@ fn p09_a_strip_stands_over_the_input_window_and_leaves_it_the_keyboard() {
     wait_strip(&l, &setup, "the list gone alone", |s| s.list.is_none() && over(s));
     assert_eq!(l.state().text, "shezhi", "Esc was the list's");
 
-    on_strip(TITLE);
+    // It goes into the window as the panel comes.
+    let strip = windows_of_process("Zed::Window", l.pid()).into_iter().find(|h| is_shown(*h) && Some(*h) != l.input_window()).expect("the strip's window");
+    let went = way_of(strip, None, || on_strip(TITLE));
+    assert!(glides(&went, false) && went.last() == Some(&0), "{went:?}\n{}", desk_report());
     wait_panel(&setup, "its panel from the strip", |p| p.panel.as_deref() == Some("stripwalk"));
     wait_strip(&l, &setup, "no strip over a panel", |s| s.strip.is_none());
     hidden(&l);
@@ -1082,6 +1096,126 @@ fn p10_a_plug_in_s_own_window_is_its_panel() {
     says("key escape");
     hidden(&l);
     wait("gone with the input window", &|| told().is_none() && panels().into_iter().all(|h| !is_shown(h)));
+    l.quit_clean();
+}
+
+/// The height of window `h` from the moment `then` is done until it has been still for a while, each change once; 0 once it
+/// is not shown. With `pictured` it is captured on its way, which takes so long that heights are missed.
+fn way_of(h: HWND, pictured: Option<&str>, then: impl FnOnce()) -> Vec<i32> {
+    let at = h.0 as usize;
+    let high = move || {
+        let (h, mut r) = (HWND(at as *mut _), RECT::default());
+        // SAFETY: a plain query.
+        if !is_shown(h) || unsafe { GetWindowRect(h, &mut r) }.is_err() {
+            return 0;
+        }
+        r.bottom - r.top
+    };
+    // On a thread of its own: what `then` presses is waited for after the press.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let (first, done) = (high(), &done);
+        let watch = s.spawn(move || {
+            let mut way = vec![first];
+            let (began, mut still) = (std::time::Instant::now(), std::time::Instant::now());
+            while (still.elapsed().as_millis() < 700 || !done.load(std::sync::atomic::Ordering::Relaxed)) && began.elapsed() < 2 * WAIT {
+                let now = high();
+                if way.last() != Some(&now) {
+                    way.push(now);
+                    still = std::time::Instant::now();
+                    if let Some(name) = pictured.filter(|_| way.len() == 5) {
+                        capture_now(Some(HWND(at as *mut _)), &format!("{name}-on-its-way"));
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            way
+        });
+        then();
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        watch.join().unwrap()
+    })
+}
+
+/// Whether `way` went one way only, and little by little unless Windows is told not to animate what is inside windows.
+fn glides(way: &[i32], up: bool) -> bool {
+    let one_way = if up { way.is_sorted() } else { way.is_sorted_by(|a, b| a >= b) };
+    one_way && (!animates() || way.len() > 4)
+}
+
+/// The person's own switch, 动画效果 in Windows' settings.
+fn animates() -> bool {
+    use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+    let mut on = 1i32;
+    // SAFETY: a documented query into a local of the size it names.
+    let read = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&mut on as *mut i32).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    read.is_err() || on != 0
+}
+
+/// The window glides to a plug-in's panel and back from it: many heights, each further than the last, with no jump back and
+/// never hidden. A ring's card stands under the ring while the pointer is on it, and goes when the panel comes.
+#[test]
+fn p11_the_window_glides_to_a_panel_and_a_ring_shows_its_card() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("plugins-p11");
+    let from = setup.root.dir("glidewalk");
+    let m = Manifest { id: "glidewalk".into(), name: "过渡走查".into(), keywords: vec!["glidewalk".into()], entry: "echo.exe".into(), background: true, gauges: true, large: true, ..shell_manifest() };
+    std::fs::write(from.join(manifest::FILE), manifest::encode(&m)).unwrap();
+    std::fs::write(from.join("echo.exe"), echo_program()).unwrap();
+    placed(&setup, &from);
+    let its = setup.data.join("plugin-data").join("glidewalk");
+    std::fs::create_dir_all(&its).unwrap();
+    std::fs::write(its.join("on-start.txt"), "gauges 70").unwrap();
+    let user = UserData { offered_pins: true, ..UserData::default() };
+    std::fs::write(setup.data.join(persist::USER_DATA_FILE), persist::encode_user_data(&user)).unwrap();
+    let l = setup.start_test_build();
+
+    for (theme, pictured) in [("light", false), ("light", true), ("dark", true)] {
+        std::fs::write(setup.data.join("preferences.json"), format!(r#"{{"v":1,"data":{{"theme":"{theme}"}}}}"#)).unwrap();
+        l.wait("the look", |s| s.settings.get("preferences").is_some_and(|p| p.contains(theme)));
+        typed(&l, "glidewalk");
+        wait_panel(&setup, "its row", |p| p.rows == 1);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let input = l.input_window().expect("the input window");
+        let names = pictured.then(|| (format!("open-{theme}"), format!("close-{theme}")));
+        let opened = way_of(input, names.as_ref().map(|n| n.0.as_str()), || press(VK_RETURN));
+        wait_panel(&setup, "its panel", |p| p.panel.as_deref() == Some("glidewalk"));
+        if pictured {
+            capture_input(&l, &format!("opened-{theme}"));
+        }
+        let closed = way_of(input, names.as_ref().map(|n| n.1.as_str()), || press(VK_ESCAPE));
+        wait_panel(&setup, "no panel", |p| p.panel.is_none());
+        note(&format!("{theme}: opened {opened:?}, closed {closed:?}"));
+        assert!(!opened.contains(&0) && !closed.contains(&0), "never away: {opened:?} {closed:?}");
+        assert!(pictured || glides(&opened, true) && glides(&closed, false), "{opened:?} {closed:?}");
+        hidden(&l);
+    }
+
+    // The card, found by going along the input row.
+    let card = || {
+        let text = std::fs::read_to_string(setup.state_file()).unwrap_or_default();
+        text.lines().any(|l| l.starts_with("gauge_card\t"))
+    };
+    for theme in ["dark", "light"] {
+        std::fs::write(setup.data.join("preferences.json"), format!(r#"{{"v":1,"data":{{"theme":"{theme}"}}}}"#)).unwrap();
+        l.wait("the look", |s| s.settings.get("preferences").is_some_and(|p| p.contains(theme)));
+        emptied(&l);
+        let (x, y, w, _) = l.state().rect;
+        let found = (1..40).map(|n| x + w - n * w / 80).find(|at| {
+            point_at(*at, y + w * 24 / 640);
+            wait_until(std::time::Duration::from_millis(700), card)
+        });
+        let found = found.unwrap_or_else(|| panic!("no card: {:?}\n{}", l.try_state(), desk_report()));
+        capture_input(&l, &format!("card-row-{theme}"));
+        for (n, h) in windows_of_process("Zed::Window", l.pid()).into_iter().filter(|h| is_shown(*h) && Some(*h) != l.input_window()).enumerate() {
+            capture_window(Some(h), &format!("card-{theme}-{n}"));
+        }
+        assert!(card(), "it stays while the pointer does");
+        point_at(found, y - w / 4);
+        assert!(wait_until(WAIT, || !card()), "gone with the pointer\n{}", desk_report());
+        hidden(&l);
+    }
     l.quit_clean();
 }
 

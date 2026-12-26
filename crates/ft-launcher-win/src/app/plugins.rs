@@ -1726,7 +1726,7 @@ impl PluginLoop {
         // They are the plug-in's, whatever panel is open. Of several the last, before any icon is decoded.
         let newest = actions.extract_if(.., |a| matches!(a, Action::Gauges(_))).last();
         if let Some(Action::Gauges(gauges)) = newest.filter(|_| self.status.run != 0 && !self.closing) {
-            let gauges = gauges.into_iter().map(|(g, icon)| Gauge { plugin: self.id.to_string(), icon: small_picture(&icon, MAX_GAUGE_SIDE), rings: g.rings, text: g.text, badge: g.badge, glow: g.glow }).collect();
+            let gauges = gauges.into_iter().map(|(g, icon)| Gauge { plugin: self.id.to_string(), icon: small_picture(&icon, MAX_GAUGE_SIDE), rings: g.rings, text: g.text, badge: g.badge, glow: g.glow, card: g.card }).collect();
             if self.status.gauges.lock().unwrap_or_else(PoisonError::into_inner).replace(gauges).is_none() {
                 (self.wake)();
             }
@@ -2122,6 +2122,8 @@ struct Open {
     /// is at work.
     busy: usize,
     tree: Option<Rc<Tree>>,
+    /// How high the last tree wanted the panel that was not to stay as high as another ([`plugin_panel::stays`]).
+    stood: f32,
     /// The plug-in's window that tree is.
     own: Option<Hosted>,
     /// The number of the tree on screen.
@@ -2382,6 +2384,11 @@ impl Plugins {
         self.open.is_some()
     }
 
+    /// Whether the open panel's plug-in runs and has shown nothing yet.
+    pub fn is_starting(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.calls.is_some() && o.tree.is_none())
+    }
+
     /// Whether the program must not restart on its own now. An open panel counts with the window hidden too: only the
     /// person closes it, at work or not. Closing one may leave its thread or I/O running beyond the last visible frame.
     /// A plug-in with windows of its own counts while it runs, since the person may have work in one; one kept in the
@@ -2635,6 +2642,7 @@ impl Plugins {
             books,
             busy: 1,
             tree: None,
+            stood: 0.0,
             own: None,
             tree_number: 0,
             input: rest.to_string(),
@@ -2906,7 +2914,7 @@ impl Plugins {
         let Some(tree) = open.tree.clone().filter(|t| !t.is_window() || self.window().is_some()) else {
             let text = if open.calls.is_some() && open.tree.is_none() { STARTING } else { "" };
             let root = Node { id: "starting".into(), kind: Kind::Text { text: text.into(), style: TextStyle::Hint } };
-            return Some(PanelScene { tree: Rc::new(Tree { root }), pictures: Vec::new(), notice: open.notice.clone(), room: None });
+            return Some(PanelScene { tree: Rc::new(Tree { root }), pictures: Vec::new(), notice: open.notice.clone(), room: None, least: 0.0 });
         };
         let mut pictures = Vec::new();
         collect_pictures(&tree.root, &mut |k| {
@@ -2920,7 +2928,7 @@ impl Plugins {
                 }
             }
         });
-        Some(PanelScene { tree, pictures, notice: open.notice.clone(), room: None })
+        Some(PanelScene { tree, pictures, notice: open.notice.clone(), room: None, least: open.stood })
     }
 
     /// The plug-in's own window that is the open panel, if it is one, and still there.
@@ -2931,6 +2939,14 @@ impl Plugins {
     /// Whether the open panel's plug-in asked for a large one, from the moment it opens.
     pub fn is_large(&self) -> bool {
         self.open_plugin().is_some_and(|p| p.large)
+    }
+
+    /// A tree came: how high the panel is with it is remembered, for one after it that is to stay as high.
+    fn stand(&mut self) {
+        let high = self.panel_height(None).unwrap_or(0.0);
+        if let Some(open) = self.open.as_mut() {
+            open.stood = high;
+        }
     }
 
     /// The height the open panel asks for under the input row, in logical units; a large one has `room` for it.
@@ -3193,6 +3209,7 @@ impl Plugins {
                 open.tree = Some(Rc::new(tree));
                 open.own = own;
                 open.tree_number = number;
+                self.stand();
                 // The dropped files the tree shows as pictures are decoded on the I/O thread, once each.
                 self.want_pictures();
             }
@@ -3330,7 +3347,7 @@ fn collect_pictures(node: &Node, f: &mut dyn FnMut(pui::Picture)) {
         Kind::Picture { picture, .. } | Kind::Icon { picture } => f(*picture),
         Kind::List { rows } => rows.iter().filter_map(|r| r.icon).for_each(&mut *f),
         Kind::Gallery { tiles, .. } => tiles.iter().filter_map(|t| t.picture).for_each(&mut *f),
-        Kind::Dials { dials } => dials.iter().filter_map(|d| d.icon).for_each(&mut *f),
+        Kind::Dials { dials, .. } => dials.iter().filter_map(|d| d.icon).for_each(&mut *f),
         _ => {}
     }
 }
@@ -3799,6 +3816,26 @@ mod panel_tests {
         assert_eq!(move_selection(Arrow::Down, None, 0, 3, Some(0)), Move::Session);
     }
 
+    /// One card after another is as high as the panel was before it, also where it was a card that made it higher.
+    #[test]
+    fn a_tree_that_stays_is_as_high_as_the_one_before_it() {
+        let mut p = Plugins::new(Box::new(mock::MockRuntime::new()), quiet());
+        p.text_changed("mock x");
+        assert!(p.open_row(0, "mock x").is_some());
+        p.settle();
+        let mut high = |bars: usize, stays| {
+            let mut children: Vec<pui::Node> = (0..bars).map(|k| pui::Node { id: format!("b{k}"), kind: Kind::Progress { value: None } }).collect();
+            children.push(pui::Node { id: "d".into(), kind: Kind::Dials { dials: vec![pui::Dial { id: "a".into(), title: "x".into(), ..pui::Dial::default() }], stays } });
+            p.open.as_mut().unwrap().tree = Some(Rc::new(Tree { root: pui::Node { id: "c".into(), kind: Kind::Column { children } } }));
+            p.stand();
+            p.panel_height(None).unwrap()
+        };
+        let (three, nine) = (high(3, false), high(9, true));
+        assert!(nine > three);
+        assert_eq!((high(0, true), high(3, true)), (nine, nine));
+        assert_eq!((high(3, false), high(0, true)), (three, three), "one that does not is as high as it is");
+    }
+
     /// The mock plug-in through the whole path: opened by its keyword with a first input on its own thread, its tree
     /// drawn, a dropped file numbered and read back, a notice shown, a row button acted on, a sent picture, and its
     /// own close.
@@ -4004,7 +4041,7 @@ mod panel_tests {
     /// went, its field became something else, or its drop zone went (no file is handed over then).
     #[test]
     fn an_event_that_no_longer_fits_the_tree_is_dropped() {
-        let slider = |max, enabled| Kind::Slider { value: 0, min: 0, max, step: 1, shown: false, unit: String::new(), enabled };
+        let slider = |max, enabled| Kind::Slider { value: 0, min: 0, max, step: 1, shown: false, unit: String::new(), enabled, sounds: None };
         let slid = |value| pui::Event::Slid { id: "s".into(), value, done: true };
         let one = |enabled| Tree { root: node("s", slider(50, enabled)) };
         let line = Tree { root: node("s", Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }) };
@@ -4110,7 +4147,7 @@ mod panel_tests {
     /// A slider dragged while the plug-in is at work: the numbers do not pile up, and the last ones get there.
     #[test]
     fn a_dragged_sliders_numbers_do_not_pile_up() {
-        let slider = |id: &str| node(id, Kind::Slider { value: 0, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true });
+        let slider = |id: &str| node(id, Kind::Slider { value: 0, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true, sounds: None });
         let tree = move || node("root", Kind::Column { children: vec![slider("a"), slider("b")] });
         let (begun, at_work) = std::sync::mpsc::channel();
         let (go_on, wait) = std::sync::mpsc::channel::<()>();
@@ -8300,7 +8337,6 @@ fn start_index() {
         // One nobody asked for is on its way: it is the person's from here on.
         if l.job == Some(Job::Index) && std::mem::take(&mut l.auto.step) {
             l.auto.again = l.job_stop.load(Ordering::SeqCst);
-            l.outcome = None;
             return None;
         }
         if let Err(why) = may_connect(l) {
@@ -8309,7 +8345,6 @@ fn start_index() {
         }
         let (releases, key) = (l.releases.clone()?, l.key?);
         l.job = Some(Job::Index);
-        l.outcome = None;
         Some((releases, l.user_agent.clone(), key, l.mailbox.clone(), l.cancel.clone(), new_stop(l), l.hwnd))
     })
     .flatten() else {
@@ -8623,7 +8658,11 @@ pub(super) fn current() -> Option<PluginsNow> {
 pub(super) fn act(a: PluginsAct) -> PluginsNow {
     match a {
         PluginsAct::Shot(on) => super::shot::launcher::switch(on),
-        PluginsAct::Refresh => start_index(),
+        PluginsAct::Refresh => {
+            with_live(|l| l.outcome = None);
+            start_index();
+        }
+        PluginsAct::Renew => start_index(),
         PluginsAct::Look(of) => look(of),
         PluginsAct::Open(id) => {
             #[cfg(not(test))]

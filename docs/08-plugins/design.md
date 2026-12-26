@@ -111,7 +111,7 @@ itself too. The messages about the process, `done` after each of the host's, and
 | `connect` | Show the person where that service is connected. As `reveal`: once for each `event`, while handling it. No answer | |
 | `picture { picture }` | An encoded image (PNG, JPEG, GIF, BMP, WebP; the host decodes) to show as a `picture` component | The image |
 | `notify { text, level }` | One line, up to 256 characters, shown outside the panel | |
-| `gauges { gauges }` | What the plug-in shows at the end of the input row, replacing what it showed before; none takes it away. Up to 5, each `{ icon, rings, text, badge, glow }` (below). With a panel open or not. Only to a host whose `hello` said `gauges` | The icons, one after another |
+| `gauges { gauges }` | What the plug-in shows at the end of the input row, replacing what it showed before; none takes it away. Up to 5, each `{ icon, rings, text, badge, glow, card }` (below). With a panel open or not. Only to a host whose `hello` said `gauges` | The icons, one after another |
 | `strip { strip }` | What the plug-in shows over the input window (below), replacing what it showed before; none takes it away. With a panel open or not. Only to a host whose `hello` said `strip` | Its picture, or empty |
 | `front` | The plug-in's own window in the panel was pressed while another program was in front: the input window comes to the front and has the keyboard. Passed over when the panel is no such window. Only to a host whose `hello` said `hosted` | |
 | `close` | The plug-in is done; the host closes the panel and ends it | |
@@ -166,7 +166,10 @@ KiB, at most 256 pixels a side); `rings`, the outer one first, each `{ value, le
 `info`, `warning` or `error` for its colour; `text`, up to 64 characters on one line, what it says while the pointer is on it. No ring at all
 draws the icon faint: nothing is known. `badge`, up to 2 characters or none, tells it from another with the same icon, and `glow`, left out for none,
 says that something of it is over soon: `{ step, left, of, look }`, `step` 1 to 3, louder each; `left` of the `of` hours there were when it
-first asked to be seen; and `look`, `stripes` (the default, and what an unknown one is taken for), `crumble`, `dust`, `count` or `fuse`. What a ring counts is the plug-in's to say in the text. Where they stand: `panel.md`, section 5.
+first asked to be seen; and `look`, `stripes` (the default, and what an unknown one is taken for), `crumble`, `dust`, `count` or `fuse`. What a ring counts is the plug-in's to say in the text.
+`card`, which a FinalTools from before it leaves for the `text`, says it one thing under another: `title`; `subtitle`, whose it is; up to 4 `lines`, each
+`{ left, right, ring, note }`, a limit, how much of it is left, the same as a bar when there is a `ring`, and when it starts anew; and `foot`. Each up to 64
+characters on one line. Where they stand: `panel.md`, section 5.
 
 **A strip** is one line for something that goes on beside what the person types, such as the music that plays
 (`ft_plugin_core::strip`). `picture` is how many bytes the payload has (up to 1 MiB; 0, and the plug-in's icon stands there); `title`;
@@ -227,7 +230,7 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `drop_zone` | `label`, `accept` (extensions, lower case, no dot; empty takes any), `multiple`, `slim` (default off: one line high) | `dropped { id, files: [{ file, name, size }] }`, only the accepted files; one file when `multiple` is off |
 | `list` | `rows: [{ id, icon?, title, subtitle, right, buttons: [{ id, label }] }]` (up to 1,000 rows, 4 buttons a row) | `row_clicked { list, row }`, `row_button { list, row, button }` |
 | `progress` | `value` 0 to 1, or none for a bar that only moves | |
-| `slider` | `value`, `min` (default 0), `max` (default 100), `step` (default 1), all whole numbers of 32 bits; `shown` (default off: the number is written at the right, with `unit` after it), `unit` (8 characters, one line), `enabled` (default on) | `slid { id, value, done }`: `done` is false while the person drags, true once they let go and for each key |
+| `slider` | `value`, `min` (default 0), `max` (default 100), `step` (default 1), all whole numbers of 32 bits; `shown` (default off: the number is written at the right, with `unit` after it), `unit` (8 characters, one line), `enabled` (default on), `sounds` (0 to 100: how loud what it is the volume of is now, absent while it is silent; the host moves smoothly from one to the next, so ten trees a second are plenty) | `slid { id, value, done }`: `done` is false while the person drags, true once they let go and for each key |
 | `choice` | `label`, `options: [{ id, label }]` (1 to 16), `chosen` (an option's id, or empty), `enabled` (default on), `arrows` (default off: Left and Right in the input box are its while the caret is at the end of the text) | `chosen { id, option }` when another is chosen |
 | `select` | `label`, `options: [{ id, label }]` (1 to 200), `chosen` (an option's id, or empty), `placeholder` (what stands there while none is chosen), `enabled` (default on) | `chosen { id, option }` when another is chosen |
 | `toggle` | `label`, `on` (default off), `check` (default off: a box with a tick instead of a switch), `enabled` (default on) | `switched { id, on }`: what it is to be |
@@ -293,7 +296,8 @@ the one number that counts, in the ring's red at `error`; `label`, what the numb
 then takes no room. A line that is too long is cut off, so a plug-in breaks a long one itself. `strong` is for the one
 button the card is about, and `glow` says that what it offers is over soon, as on a gauge.
 `pale` (default off) draws the rings faint: what is known is old. No ring at all leaves the empty ways. A dial that has the
-same `id` in the same component of the next tree turns its rings from the old number to the new one.
+same `id` in the same component of the next tree turns its rings from the old number to the new one. `stays` on the component (default off)
+is for a tree about one of the dials before it, such as a question: the panel keeps the height it had, and the cards fill it.
 
 `arrows` is for the one choice a person makes again and again as they type, such as whom a question goes to. The first enabled
 choice that has it gets the keys, before a slider does. An older FinalTools leaves them to the caret, so such a plug-in has an

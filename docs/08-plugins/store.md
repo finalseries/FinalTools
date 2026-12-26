@@ -221,7 +221,8 @@ nothing if it cannot (`Failure::List`); a start takes off the ids whose folder i
 
 ## 5. When it connects
 
-Only when 商店 is opened with no index fetched in this run, when 刷新 or 检查插件更新 is pressed, when 安装 or
+Only when 商店 or 已安装 is opened (the owner's wish of 2026-12-26, so that a new plug-in shows without a press; not when the list in hand
+is less than ten seconds old, a step is under way, or the person comes back from a plug-in's page), when 刷新 or 检查插件更新 is pressed, when 安装 or
 更新 is pressed in the question that asks first, or 更新 or 全部更新 on 已安装 (and 安装 on 快速设置, which fetches the index first), or at a start while plug-ins the person chose in the
 installer are still to come (`setup-choices.txt`, `docs/05-installer`): the choice was the press. Such a plug-in goes
 the store's own checked path; one that could not be had is tried at the next starts, five in all, each counted in the file before anything is fetched (where it cannot be,
@@ -237,10 +238,10 @@ comes, and before every chunk: leaving the 插件 pages (another page, or the wi
 fetch no such chosen plug-in waits for, so the signature is not asked for once the page is gone, while a package being fetched for an install the
 person confirmed goes on; turning 允许连接插件商店 off sets it for any step, the index or a package, and what such a
 step brings is dropped, even whole: nothing is installed, and the page says 已停止下载插件包。 A failed index (unreachable, a status, unverifiable) is said
-on the page and not retried on its own. When a list is already in hand, a failed 刷新 or 检查插件更新 keeps it on
+on the page and not retried on its own before the page is opened again. The rows there were stay on both pages while the next list is on its way. When a list is already in hand, a failed 刷新 or 检查插件更新 keeps it on
 the page under 刷新失败 and the reason; it is never shown as freshly fetched.
 
-**全部更新** (2026-12-25, the owner's; `plugins/together.rs`). One press on 已安装 brings in what 自动更新插件 would
+**全部更新** (2026-12-25, the owner's; `plugins/together.rs`). One press on 已安装, or over the rows of 商店, brings in what 自动更新插件 would
 (`auto::update_of`), now and whichever way that switch is, one after another through the same fetch, checks and
 `install_recorded` as 更新. As with 更新, a plug-in in use is ended for it. What the person confirms one by one stays under 有更新:
 a version that starts to run all the time, and a folder put there by hand. One that fails holds up no other. Leaving the pages does
@@ -274,7 +275,7 @@ pages (`PageId::PluginStore`, `PageId::PluginPage`); 已安装 is a page of 管�
 
 **商店.** The window's own box searches it (live, on id, name, author, description, keywords and the page's texts). Over the
 rows: 全部 or 还没装的, how many there are and how long ago the list was fetched (or that a refresh failed), and a button that
-fetches it again. A row (`Item::Shelf`) has the icon, the name, one line (`Page::summary`, else the description), one button and a
+fetches it again; before that 全部更新 (section 5) while there is an update it would bring in and nothing is searched for. A row (`Item::Shelf`) has the icon, the name, one line (`Page::summary`, else the description), one button and a
 mark that it leads on. No version, no keywords: those are on the page. The button is 安装, 更新, 重新安装, or 打开, which brings the
 plug-in up in the input window; a plug-in that is turned off, or has no panel, has 管理 there. 安装 and 重新安装 are an arrow
 down to a line in a circle and 更新 is two arrows round one (`Sign`), here and on the plug-in's page; the word comes up over it once a
@@ -370,7 +371,7 @@ install the app cannot start says why (the list changed, 商店列表里没有�
   with 请稍后再试 while it cannot be read; a picture taken only when it is the file the index names, and which are wanted in what order; the switch turned off while a package comes from a loopback server (no request
   after it, nothing installed, a whole package or index that came before it dropped too); an install of what the
   list does not have saying so; the pages:
-  opening 商店 fetches once, search, the filter, what asks before an install, where each press leads and what is as it was left on the way back, a
+  opening 商店 or 已安装 fetches unless the list is fresh, search, the filter, what asks before an install, where each press leads and what is as it was left on the way back, a
   plug-in's page with its pictures, facts and screenshots, the pages keeping their list while another is fetched,
   a step told on its own row once, why the page does not connect and that it offers
   nothing then, a later and an earlier host said, 已安装's groups, search, enable, update, remove after its confirm, the

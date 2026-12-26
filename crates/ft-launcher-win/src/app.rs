@@ -95,6 +95,7 @@ pub use setup_ui::setup_ui;
 mod shot;
 mod shot_settings;
 pub(crate) mod hosted;
+mod glide;
 mod strip;
 pub(crate) use shot::is_shot_process;
 pub use shot::TEST_ACTIONS as SHOT_TEST_ACTIONS;
@@ -184,6 +185,9 @@ const FRONT_READ_TIMER: usize = 3;
 /// While the tray icon is wanted and the shell has not taken it: try again (04's PR 3, 1.3).
 const TRAY_RETRY_TIMER: usize = 4;
 const TRAY_RETRY_MS: u32 = 5_000;
+/// The input window's way to another size takes too long, and a plug-in that was opened has nothing to show yet ([`glide`]).
+const GLIDE_TIMER: usize = 10;
+const HOLD_TIMER: usize = 11;
 const NOTICE_MS: u32 = 8000;
 const EDIT_FONT_DIP: u32 = 20;
 /// An entry's icon, in logical units.
@@ -644,7 +648,7 @@ pub fn run(opts: Options) -> i32 {
     });
     let Start { mut settings, clip: clip_settings, actions: action_settings, mut prefs, report } = store.cutoff();
     setup::take_hotkeys(&store, &mut settings, &mut prefs);
-    setup::take_pins(&store, &mut user);
+    setup::take_pins(&store, &mut user, settings.pinned_limit, fresh);
     pr9::start_log(&opts.data_dir, prefs.verbose_log);
     // 04's PR 9: a reset clipboard group removes nothing already recorded until the person confirms it.
     pr9::hold_from(&opts.data_dir, &report);
@@ -3076,6 +3080,8 @@ fn apply(effect: Effect) {
             });
         }
         Effect::Hide { .. } | Effect::HideForExtension => {
+            glide::let_go();
+            glide::stop();
             let restore = matches!(effect, Effect::Hide { restore_previous: true });
             let extension = matches!(effect, Effect::HideForExtension);
             // 08-plugins: an open panel stays open under the hidden window, its plug-in at work; the next showing shows
@@ -5635,18 +5641,25 @@ fn place(p: ft_launcher_core::placement::Placement) {
 }
 
 fn resize(p: ft_launcher_core::placement::Placement) {
+    // What was there before a panel is still shown.
+    if with(|a| glide::holds(a)).unwrap_or(false) {
+        return;
+    }
     let at = with(|a| shown_at(a, p)).unwrap_or(p);
     let h = with(|a| height_for(a, &at)).unwrap_or_else(|| window_height(&at, 1));
-    if gui::width() == at.width {
-        gui::set_height(h);
+    let is = glide::rests();
+    let to = if is.right - is.left == at.width {
+        RECT { bottom: is.top + h, ..is }
     } else {
         // A large panel came or went.
-        gui::place_at(at.x, at.y, at.width, h);
-    }
+        RECT { left: at.x, top: at.y, right: at.x + at.width, bottom: at.y + h }
+    };
+    glide::go(to);
 }
 
 /// The open panel changed: the window takes its height and draws it.
 fn plugin_resize() {
+    with(|a| glide::changed(a));
     if let Some(p) = with(|a| a.session.placement().copied().filter(|_| a.surface.shown() != Some(Mode::History))).flatten() {
         resize(p);
     }
@@ -5831,6 +5844,9 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     // area is empty. A confirm step comes first: the panel is under it and comes back after it (`cover_with_step`).
     if panel_shows(a) {
         let chip = a.plugins.open_plugin().map(|p| p.name.clone());
+        if let Some(held) = glide::holds(a).then(|| glide::held_scene(chip.clone(), plugin_footer(a))).flatten() {
+            return held;
+        }
         let shown = Shown { step: None, front: None, showing: None };
         let room = a.session.placement().and_then(|p| large_room(a, &shown_at(a, *p)));
         let footer = plugin_footer(a);
@@ -6567,6 +6583,16 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
             refresh_palette();
             None
+        }
+        WM_TIMER if wp.0 == GLIDE_TIMER => {
+            glide::arrive();
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == HOLD_TIMER => {
+            if glide::let_go() {
+                plugin_resize();
+            }
+            Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == FRONT_READ_TIMER => {
             front_read_late();

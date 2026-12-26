@@ -8,9 +8,17 @@ use super::*;
 struct Fake {
     shown: RefCell<Option<Shown>>,
     events: RefCell<Vec<StripEvent>>,
+    says: RefCell<Option<Says>>,
+    folds: Cell<Option<f32>>,
 }
 
 impl StripHost for Fake {
+    fn says(&self) -> Option<Says> {
+        self.says.borrow().clone()
+    }
+    fn folds(&self) -> Option<f32> {
+        self.folds.get()
+    }
     fn shown(&self) -> Option<Shown> {
         self.shown.borrow().clone()
     }
@@ -56,7 +64,7 @@ fn song() -> Strip {
 
 fn host(cx: &TestAppContext, strip: Strip) -> Rc<Fake> {
     let came = cx.executor().now();
-    Rc::new(Fake { shown: RefCell::new(Some(Shown { plugin: "roon".into(), picture: None, tint: None, strip: Arc::new(strip), came })), events: RefCell::default() })
+    Rc::new(Fake { shown: RefCell::new(Some(Shown { plugin: "roon".into(), picture: None, tint: None, strip: Arc::new(strip), came })), events: RefCell::default(), says: RefCell::default(), folds: Cell::default() })
 }
 
 fn strip_window<'a>(cx: &'a mut TestAppContext, host: &Rc<Fake>, width: f32) -> (gpui::Entity<StripWindow>, &'a mut VisualTestContext) {
@@ -282,4 +290,64 @@ fn long_words_leave_every_button_in_the_list_and_bars_that_went_are_forgotten(cx
         show(&host, &view, cx, with(id));
     }
     assert_eq!(view.read_with(cx, |v, _| v.bars()), ["c"]);
+}
+
+/// Half gone, what is on the strip is where it was, cut off from above; and each frame is told.
+#[gpui::test]
+fn a_strip_that_folds_keeps_what_is_on_it_in_its_place(cx: &mut TestAppContext) {
+    let host = host(cx, song());
+    let (_, cx) = strip_window(cx, &host, 640.0);
+    let under = |cx: &mut VisualTestContext, high: f32| px(high) - cx.debug_bounds("ft-strip-picture").unwrap().bottom();
+    let was = under(cx, HEIGHT);
+    assert!(!host.events.borrow().contains(&StripEvent::Frame));
+    host.folds.set(Some(0.5));
+    cx.simulate_resize(size(px(640.0), px(HEIGHT / 2.0)));
+    cx.run_until_parked();
+    assert_eq!(under(cx, HEIGHT / 2.0), was);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    assert!(host.events.borrow().contains(&StripEvent::Frame));
+}
+
+/// Everything a gauge says fits the window made for it, one line under another; the host is asked again and again whether
+/// the pointer is still there.
+#[gpui::test]
+fn a_gauge_s_card_is_as_high_as_what_it_says(cx: &mut TestAppContext) {
+    use crate::gauge::Gauge;
+    use ft_plugin_core::protocol::{GaugeCard, GaugeLine, Level, Ring};
+    let line = |note: &str, ring: bool| GaugeLine { left: "本周".into(), right: "61%".into(), ring: ring.then_some(Ring { value: 61, level: Level::Info }), note: note.into() };
+    let cards = [
+        GaugeCard { title: "Claude".into(), ..GaugeCard::default() },
+        GaugeCard { title: "Claude".into(), subtitle: "a@example.com".into(), lines: vec![line("周四 2:00 重置", true), line("", false)], foot: "18:05 查到".into() },
+        GaugeCard { title: "很长".repeat(32), subtitle: "很长".repeat(32), lines: vec![GaugeLine { left: "很长".repeat(32), right: "很长".repeat(32), ..line(&"很长".repeat(32), true) }; 4], foot: "很长的一句话".repeat(10) },
+        GaugeCard { title: "x".into(), foot: "WWWW ".repeat(7), ..GaugeCard::default() },
+    ];
+    let host = host(cx, song());
+    let says = |card: &GaugeCard, now| Some(Says { gauge: Gauge { plugin: "p".into(), icon: None, rings: vec![], text: String::new(), badge: String::new(), glow: None, card: Some(card.clone()) }, since: now });
+    cx.update(crate::theme::install);
+    let of = host.clone();
+    let (view, cx) = cx.add_window_view(|_, _| card::CardWindow::new(of, Rc::default()));
+    for c in &cards {
+        *host.says.borrow_mut() = says(c, Instant::now());
+        let high = card_height(c);
+        cx.simulate_resize(size(px(CARD_WIDTH), px(high)));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("ft-gauge-card").unwrap().size, size(px(CARD_WIDTH), px(high)));
+        let last = ["ft-gauge-foot", "ft-gauge-line"].into_iter().zip([!c.foot.is_empty(), !c.lines.is_empty()]).find(|(_, there)| *there);
+        if let Some((name, _)) = last {
+            let end = f32::from(cx.debug_bounds(name).unwrap().bottom());
+            assert!((high - 14.0 - end).abs() <= 1.0, "{end} of {high}");
+        }
+        if let Some(right) = cx.debug_bounds("ft-gauge-right") {
+            assert!(right.left() > px(60.0) && right.right() <= px(CARD_WIDTH - 14.0), "{right:?}");
+        }
+    }
+    host.events.borrow_mut().clear();
+    cx.executor().advance_clock(Duration::from_millis(350));
+    cx.run_until_parked();
+    assert_eq!(*host.events.borrow(), vec![StripEvent::Looked; 3]);
+    *host.says.borrow_mut() = None;
+    cx.executor().advance_clock(Duration::from_millis(350));
+    cx.run_until_parked();
+    assert_eq!(host.events.borrow().len(), 3, "nothing is said: nobody asks");
 }

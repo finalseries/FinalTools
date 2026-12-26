@@ -58,6 +58,8 @@ pub struct UserData {
     pub recents: Vec<EntryKey>,
     pub history: History,
     pub remembered_position: Option<PointPx>,
+    /// The pins a first install has were offered here: whoever took them away since does not get them again.
+    pub offered_pins: bool,
 }
 
 impl UserData {

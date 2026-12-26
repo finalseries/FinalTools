@@ -81,6 +81,7 @@ impl InputHost for Host {
                 scene.shown.showing = timed;
                 // Here for every scene, a plug-in's panel too: the person's own switch, 动画效果 in Windows' settings.
                 scene.still = !crate::centre::animates();
+                scene.travel = glide::travel();
                 LAST_SCENE.with(|l| *l.borrow_mut() = scene.clone());
                 scene
             }
@@ -267,6 +268,8 @@ pub(super) fn set_palette(palette: ft_prefs_core::palette::Palette) {
 /// Moves and sizes the window, on top, without activating it. A DPI change this causes keeps the rectangle asked
 /// for (WIN-03 is about a drag, where the system's suggestion is taken).
 pub(super) fn place_at(x: i32, y: i32, width: i32, height: i32) {
+    glide::let_go();
+    glide::stop();
     let input = handles().input;
     PLACING.with(|p| p.set(Some(RECT { left: x, top: y, right: x + width, bottom: y + height })));
     // SAFETY: moving our own window; no borrow is held.
@@ -276,26 +279,14 @@ pub(super) fn place_at(x: i32, y: i32, width: i32, height: i32) {
     PLACING.with(|p| p.set(None));
 }
 
-pub(super) fn width() -> i32 {
-    let mut rc = RECT::default();
-    // SAFETY: plain query of our own window.
+/// The window takes the rectangle `to` where it is among the windows, shown or hidden as it is.
+pub(super) fn put(to: RECT) {
+    PLACING.with(|p| p.set(Some(to)));
+    // SAFETY: moving and sizing our own window; no borrow is held.
     unsafe {
-        let _ = GetWindowRect(handles().input, &mut rc);
+        let _ = SetWindowPos(handles().input, None, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
     }
-    rc.right - rc.left
-}
-
-/// The window's height, in place.
-pub(super) fn set_height(height: i32) {
-    let input = handles().input;
-    let mut rc = RECT::default();
-    // SAFETY: plain query and resizing our own window.
-    unsafe {
-        let _ = GetWindowRect(input, &mut rc);
-        if rc.bottom - rc.top != height {
-            let _ = SetWindowPos(input, None, 0, 0, rc.right - rc.left, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-    }
+    PLACING.with(|p| p.set(None));
 }
 
 /// Shows the window and gives it the foreground and the keyboard: the summon's own step (REQ-01). The time from the
@@ -647,6 +638,7 @@ fn open_plugin_row(row: usize) {
 
 /// Opens a plug-in with the typed text as `open` does, which returns what the plug-in was given.
 fn open_typed(open: impl FnOnce(&mut plugins::Plugins, &str) -> Option<String>) {
+    glide::hold();
     let text = with(|a| a.session.text().to_string()).unwrap_or_default();
     let rest = with(|a| open(&mut a.plugins, &text)).flatten();
     plugin_opened(rest);
@@ -655,12 +647,16 @@ fn open_typed(open: impl FnOnce(&mut plugins::Plugins, &str) -> Option<String>) 
 /// 打开 in the management centre, which has given its place to the input window.
 #[cfg_attr(test, allow(dead_code))]
 pub(super) fn open_plugin(id: &str) {
+    glide::hold();
     let rest = with(|a| a.plugins.open_named(id)).unwrap_or(false).then(String::new);
     plugin_opened(rest);
 }
 
 /// The box then holds `rest`, unless none was opened.
 fn plugin_opened(rest: Option<String>) {
+    if !with(|a| a.plugins.is_open()).unwrap_or(false) {
+        glide::let_go();
+    }
     if let Some(rest) = rest {
         if !with(|a| a.plugins.is_open()).unwrap_or(true) {
             return dispatch(Event::ToolOpened { hand_back: false });
@@ -677,6 +673,7 @@ fn plugin_opened(rest: Option<String>) {
 /// confirm step (the plug-in closed itself, or the store took it away) the box and the keys are the step's: it stands,
 /// and the session's query is what shows after it.
 fn leave_panel() {
+    glide::let_go();
     let step = with(|a| {
         a.plugins.close();
         a.covered_input = None;
@@ -686,9 +683,11 @@ fn leave_panel() {
         gui::refresh();
         return;
     }
+    glide::because(glide::Why::Closes);
     set_text("");
     dispatch(Event::TextChanged(String::new()));
     plugin_resize();
+    glide::settled();
     // The window stayed through a deactivation for the panel only: closed while another program's window has the
     // activation, it hides now as that deactivation would have hidden it.
     // SAFETY: plain queries.
@@ -814,6 +813,12 @@ fn on_event(event: InputEvent, at: u32) {
     if elsewhere && strip::close_list() && matches!(event, InputEvent::Key { key: ui::Key::Escape, .. }) {
         return;
     }
+    // What was there before a panel is a picture: a press on it is on nothing.
+    let event = match event {
+        InputEvent::LeftDown { double, .. } if panel_open => InputEvent::LeftDown { line: None, pin: None, double },
+        InputEvent::LeftUp { .. } if panel_open => InputEvent::LeftUp { line: None, pin: None },
+        other => other,
+    };
     // What the window tells belongs to the launcher's session; the history has its own window.
     match event {
         // 08-plugins: the box is the open plug-in's; otherwise the text may bring up plug-in rows.
@@ -933,6 +938,7 @@ fn on_event(event: InputEvent, at: u32) {
         InputEvent::Scrolled(lines) => scrolled(lines),
         InputEvent::LogoClicked => logo_clicked(),
         // 08-plugins: what a plug-in shows in the row leads to its panel.
+        InputEvent::GaugeOver(on) => strip::over(on),
         InputEvent::GaugeClicked(id) => {
             if !open {
                 open_plugin(&id);
@@ -947,6 +953,7 @@ fn on_event(event: InputEvent, at: u32) {
             }
         }
         InputEvent::Presented(shown) => presented(shown, at),
+        InputEvent::Frame => glide::step(),
         // 08-plugins: what the person did in the panel goes to the plug-in.
         InputEvent::Panel(e) => {
             if panel_takes(&e, panel_open) {
@@ -1089,6 +1096,7 @@ fn presented(shown: ui::Shown, at: u32) {
 }
 
 unsafe extern "system" fn input_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let lp = if msg == WM_SIZE { glide::told_size(lp) } else { lp };
     let handled = guarded("input window message", || on_message(hwnd, msg, wp, lp)).flatten();
     match handled {
         Some(r) => r,
@@ -1142,6 +1150,11 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_CLOSE => {
             close_asked(false, "WM_CLOSE");
             Some(LRESULT(0))
+        }
+        // Dragged from here on: it is where it goes.
+        WM_ENTERSIZEMOVE => {
+            glide::arrive();
+            None
         }
         WM_EXITSIZEMOVE => {
             let r = gpui_proc(hwnd, msg, wp, lp);

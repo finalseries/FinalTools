@@ -42,6 +42,8 @@ pub struct Strip {
     pub options: Vec<String>,
     pub selected: usize,
     pub text: String,
+    /// What is done with all that is listed, before the button of the list itself.
+    pub lead: Option<Button>,
     /// Its label is a glyph of the system's icon font.
     pub button: Option<Button>,
 }
@@ -319,9 +321,10 @@ impl Centre {
         Rc::new(keys.map(|key| (key.to_string(), heads.entry(key.to_string()).or_insert_with(|| button_focus(cx)).clone())).collect())
     }
 
-    pub(super) fn strip(&mut self, strip: &Strip, look: &Look) -> AnyElement {
+    pub(super) fn strip(&mut self, strip: &Strip, look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = look.t;
         let id = strip.id;
+        let lead = strip.lead.as_ref().map(|b| div().flex_none().mr(px(4.0)).children(self.buttons_as(std::slice::from_ref(b), Kind::Small, look, window, cx)));
         let options = strip.options.iter().enumerate().map(|(i, label)| {
             let (host, chosen) = (self.host.clone(), i == strip.selected);
             pressable(("ft-strip", i), look, move |_| host.event(Event::Choose(id, i)))
@@ -347,6 +350,7 @@ impl Centre {
             .gap(px(4.0))
             .children(options)
             .child(cut(&strip.text).flex_1().pl(px(8.0)).text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(t.secondary))
+            .children(lead)
             .children(button)
             .into_any_element()
     }

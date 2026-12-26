@@ -45,7 +45,7 @@ How it works:
    快速设置 has the same things later (`docs/04-preferences`, section 15).
    A first install also writes `pins`: that start pins 音量, 显示器亮度 and LocalSend 互传, in this order, chosen or not
    (the owner's request of 2026-12-26). It is dropped without effect where the person's own data is there already, and an
-   update never writes it.
+   update never writes it. Someone who had FinalTools before is offered the same pins once by the program itself (`docs/08-plugins/panel.md`, section 5).
 5. 打开 FinalTools starts it. If Windows refuses, the last step stays and says why, with 重试.
 
 The colours are the system's mode, or the person's own at an update. Inno Setup's own pages have the same steps and are
