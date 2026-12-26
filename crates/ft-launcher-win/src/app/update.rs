@@ -45,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, FindWindowW, Is
 use crate::centre as settings;
 use crate::centre::general::UpdateEdit;
 use crate::centre::more::{UpdateAct, UpdateNow};
+use crate::instance;
 use crate::util::log;
 
 /// A check or a download came back; posted by its thread to the launcher window. `WM_APP + 0x3D`: the first value
@@ -189,6 +190,12 @@ pub(super) fn pending_at_start(opts: &UpdateOptions, data_dir: &Path, data_dir_g
     }
     let Setting { place, .. } = placed(opts, data_dir, data_dir_given);
     let mut updater = Updater::new(current, record, place);
+    // A second installer would run into the first one, and this copy's own executable is in the first one's way. Only
+    // while the record still waits for a newer version: the start the installer makes at its end goes on.
+    if updater.record().pending.is_some() && instance::installing(data_dir) {
+        log("update: the waiting installer already runs; it starts the new version");
+        return true;
+    }
     let Some(release) = updater.pending_to_install().and_then(release_of) else {
         log("update: a waiting installer in the record, but not for this start; left to the run");
         return false;
@@ -203,6 +210,11 @@ pub(super) fn pending_at_start(opts: &UpdateOptions, data_dir: &Path, data_dir_g
         return false;
     }
     let log_file = installer::log_file(data_dir);
+    // Held over the start of the installer, which keeps its own copy: other starts meanwhile leave it alone.
+    let mark = instance::begin_install(data_dir);
+    if mark.is_none() {
+        log("update: the installer could not be marked as running; another start may start it again");
+    }
     #[cfg(not(feature = "desktop-tests"))]
     let started = match ft_update_win::installer::start(&setup, &log_file) {
         Ok(pid) => {
@@ -654,6 +666,8 @@ fn install(version: &Version, file: &Path, asked: bool) {
     }
     // The plug-ins that run in the background end by themselves, before they are ended with this program.
     super::with(|a| a.plugins.end_all());
+    // As at a start: another start while it runs leaves it alone.
+    let _mark = LIVE.with(|l| l.borrow().as_ref().and_then(|live| instance::begin_install(&live.data_dir)));
     #[cfg(not(feature = "desktop-tests"))]
     let ok = match ft_update_win::installer::start(file, &log_file) {
         Ok(pid) => {

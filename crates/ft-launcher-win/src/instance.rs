@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WPARAM};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW,
 };
@@ -87,27 +88,37 @@ pub const FOR_SUMMON: usize = 0;
 /// Take a capture.
 pub const FOR_CAPTURE: usize = 1;
 
+/// The mutex by its name: ours, or `None` when another process has it.
+fn claim(name: &HSTRING) -> windows::core::Result<Option<Instance>> {
+    // SAFETY: creating or opening a named mutex; the handle is closed by `Instance`.
+    unsafe {
+        let handle = CreateMutexW(None, false, name)?;
+        let another = GetLastError() == ERROR_ALREADY_EXISTS;
+        let instance = Instance(handle);
+        Ok((!another).then_some(instance))
+    }
+}
+
 pub fn acquire(data_dir: &Path, handover: Handover) -> Acquired {
     let name = HSTRING::from(mutex_name(data_dir));
-    // SAFETY: creating or opening a named mutex; the handle is closed by `Instance` or right here.
-    unsafe {
-        let handle = match CreateMutexW(None, false, &name) {
-            Ok(h) => h,
+    let what = if handover == Handover::Capture { FOR_CAPTURE } else { FOR_SUMMON };
+    let title = HSTRING::from(window_title(data_dir));
+    let class = HSTRING::from(CLASS);
+    // The first instance may still be creating its window.
+    let end = std::time::Instant::now() + HANDOVER_WAIT;
+    loop {
+        // Asked again each time: the first instance may end without ever having a window, as a start that hands over
+        // to a waiting update's installer does, and then this start is the first.
+        match claim(&name) {
+            Ok(Some(instance)) => return Acquired::First(instance),
+            Ok(None) => {}
             Err(e) => return Acquired::Failed(format!("无法确认是否已有 FinalTools 在运行（{e}）。")),
-        };
-        if GetLastError() != ERROR_ALREADY_EXISTS {
-            return Acquired::First(Instance(handle));
         }
-        let _ = CloseHandle(handle);
         if handover == Handover::Silent {
             return Acquired::HandedOver;
         }
-        let what = if handover == Handover::Capture { FOR_CAPTURE } else { FOR_SUMMON };
-        let title = HSTRING::from(window_title(data_dir));
-        let class = HSTRING::from(CLASS);
-        // The first instance may still be creating its window.
-        let end = std::time::Instant::now() + HANDOVER_WAIT;
-        while std::time::Instant::now() < end {
+        // SAFETY: plain queries and a posted number; the strings outlive the calls.
+        unsafe {
             if let Ok(hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR(title.as_ptr())) {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -117,8 +128,97 @@ pub fn acquire(data_dir: &Path, handover: Handover) -> Acquired {
                     Err(e) => Acquired::Failed(format!("FinalTools 已在运行，但无法把输入窗叫到前台（{e}）。")),
                 };
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        Acquired::Failed("FinalTools 已在运行，但它的窗口没有响应，无法把输入窗叫到前台。".into())
+        if std::time::Instant::now() >= end {
+            return Acquired::Failed("FinalTools 已在运行，但它的窗口没有响应，无法把输入窗叫到前台。".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The name of the mutex that exists while an installer started by [`begin_install`]'s caller runs.
+fn install_name(data_dir: &Path) -> HSTRING {
+    HSTRING::from(format!(r"Local\FinalTools.installing.{}", tag(data_dir)))
+}
+
+/// Marks that an installer which starts FinalTools at its end is about to run. The handle is inheritable: a process
+/// that `std::process::Command` starts while it is held gets its own copy, so the mark stands for as long as the
+/// installer runs, however it ends (`an_install_is_marked_for_as_long_as_its_installer_runs`). Dropped by the caller
+/// once the installer is started.
+pub fn begin_install(data_dir: &Path) -> Option<Instance> {
+    let inheritable = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: true.into(),
+    };
+    // SAFETY: creating or opening a named mutex; the attributes outlive the call and `Instance` closes the handle.
+    unsafe { CreateMutexW(Some(&inheritable), false, &install_name(data_dir)) }.ok().map(Instance)
+}
+
+/// Whether an installer marked by [`begin_install`] still runs.
+pub fn installing(data_dir: &Path) -> bool {
+    // SAFETY: opening a named mutex; `Instance` closes the handle.
+    unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &install_name(data_dir)) }.map(Instance).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn folder(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("ft-instance-{name}-{}", std::process::id()))
+    }
+
+    /// The first start ends with no window ever made (it handed over to an update's installer): the start that waited
+    /// for its window goes on in its place, at once and with no dialog.
+    #[test]
+    fn a_waiting_start_takes_the_place_of_a_first_one_that_ends() {
+        for handover in [Handover::Summon, Handover::Capture] {
+            let dir = folder(&format!("ends-{handover:?}"));
+            let Acquired::First(first) = acquire(&dir, handover) else { panic!("the first start") };
+            let waiting = std::thread::spawn({
+                let dir = dir.clone();
+                move || (matches!(acquire(&dir, handover), Acquired::First(_)), Instant::now())
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!waiting.is_finished(), "it waits while the first one runs");
+            let ended = Instant::now();
+            drop(first);
+            let (is_first, at) = waiting.join().unwrap();
+            assert!(is_first, "{handover:?}");
+            assert!(at.duration_since(ended) < HANDOVER_WAIT / 2, "it does not wait the whole time");
+        }
+    }
+
+    #[test]
+    fn a_silent_start_never_waits() {
+        let dir = folder("silent");
+        let Acquired::First(_first) = acquire(&dir, Handover::Silent) else { panic!("the first start") };
+        let began = Instant::now();
+        assert!(matches!(acquire(&dir, Handover::Silent), Acquired::HandedOver));
+        assert!(began.elapsed() < HANDOVER_WAIT / 2);
+    }
+
+    /// The mark stands for as long as the process started under it, not the one that made it.
+    #[test]
+    fn an_install_is_marked_for_as_long_as_its_installer_runs() {
+        let dir = folder("installing");
+        assert!(!installing(&dir));
+        let mark = begin_install(&dir).unwrap();
+        // Stands in for the installer: it ends when its input does.
+        let mut installer = Command::new("cmd").args(["/d", "/c", "set /p x="]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        drop(mark);
+        assert!(installing(&dir), "the installer holds the mark");
+        assert!(!installing(&folder("another")), "of its own data folder alone");
+        drop(installer.stdin.take());
+        installer.wait().unwrap();
+        // A process another test started at the same moment may have a copy too, until it ends.
+        let end = Instant::now() + Duration::from_secs(10);
+        while installing(&dir) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!installing(&dir), "it goes with the installer");
     }
 }

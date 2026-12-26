@@ -585,6 +585,37 @@ fn u05_without_its_server_file_a_test_build_reaches_nothing_and_offers_the_page(
     l.quit();
 }
 
+/// Two starts at the same moment with an installer waiting: the first gives way to the installer and has no window,
+/// and the second does not wait for one and then say that FinalTools does not answer. While the installer runs, a
+/// start leaves it alone. No window of ours shows, so the desktop is not held.
+#[test]
+fn u06_starts_at_the_same_moment_leave_the_waiting_installer_alone_and_say_nothing() {
+    let _one = serial();
+    let pair = KeyPair::generate().unwrap();
+    let bytes = installer_bytes();
+    let server = Server::start(Vec::new());
+    let release = manifest::decode(&signed(&pair, &bytes)).unwrap();
+    let setup = Setup::new("update-u06-together");
+    point_at(&setup, &server, &pair, &["installed"]);
+    setup.write_settings();
+    place_installer(&setup, &bytes);
+    write_full_record(&setup, Record { pending: Some(release.to_manifest()), ..Record::default() });
+
+    // This test's mark stands in for a running installer.
+    let running = ft_launcher_win::instance::begin_install(&setup.data).unwrap();
+    let mut child = ChildGuard::spawn(&mut setup.command());
+    assert_eq!(child.wait_for(Duration::from_secs(20)), Some(0), "it ends on its own");
+    assert_eq!(handed(&setup), "", "no second installer");
+    assert_eq!(read_record(&setup).expect("update.json").pending_starts, 0);
+    drop(running);
+
+    let mut both = [ChildGuard::spawn(&mut setup.command()), ChildGuard::spawn(&mut setup.command())];
+    for (i, child) in both.iter_mut().enumerate() {
+        assert_eq!(child.wait_for(Duration::from_secs(20)), Some(0), "start {i} ends on its own, with no dialog");
+    }
+    assert!(handed(&setup).contains("install-at-start"), "{}", handed(&setup));
+}
+
 /// A downloaded installer that waited through a session's end (decision 20): the next start installs it before
 /// anything else and ends, at most twice (rule 4); the third start runs as usual with the file waiting again. With
 /// 退出时自动安装更新 off, 退出 starts nothing.

@@ -68,6 +68,11 @@ publishes. `specs/` is unchanged.
    an installed copy, automatic installation is on and fewer than 2 starts have begun with it, the file in `updates` is checked against the
    manifest's size and SHA-256; when whole, the start count is written, the installer is started with the silent
    command line (below) and this process ends; the installer starts the new version. Otherwise the start goes on.
+   While that installer runs, any other start of the older version ends at once: it neither starts a second
+   installer nor stays in the way of the files. The mark is a named mutex whose handle the installer inherits
+   (`instance::begin_install`), so it goes with the installer, whether it succeeds or not. The new version goes on:
+   to it the record holds no newer installer. An install as FinalTools exits is not marked, since that installer
+   starts nothing.
 2. Start: `update.json` is read (a file that does not decode logs and takes the defaults; what is not newer than this
    version is dropped), stale `.part` files in `updates` are removed, the copy is placed (`policy::place`: a
    development build is `Development`; installed only when the executable is
