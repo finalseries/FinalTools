@@ -40,7 +40,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
-use std::sync::{mpsc, Mutex, PoisonError};
+use std::sync::{mpsc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ft_common::summon::Hotkey;
@@ -64,7 +64,7 @@ use crate::wintap;
 pub const WM_TAKEN: u32 = WM_APP + 34;
 /// [`WM_TAKEN`]'s wParam: the relay key was stopped on its way, since the modifiers were no longer those of its hotkey.
 pub const STRAYED: usize = 1;
-/// [`WM_TAKEN`]'s wParam: it was a tap of the Win key that was kept, from the system.
+/// [`WM_TAKEN`]'s wParam: it was a tap of the Win key that was kept, from the system. The lParam says when ([`tapped_at`]).
 pub const TAPPED: usize = 2;
 /// WM_HOTKEY's id for the relay: the highest a program may use (RegisterHotKey's page), far above the table's.
 pub const RELAY_ID: u16 = HotkeyId::LAST;
@@ -111,7 +111,9 @@ static STOPPED: AtomicBool = AtomicBool::new(false);
 /// The main keys that were kept and are down; more than one only when the combination changed meanwhile. One list for
 /// every hook: one that is ending and one put in after it see the same press.
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
-/// When the hook kept a tap last. Written by the hook's thread.
+/// The times in [`TAPPED`]'s lParam count from here.
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+/// When the hook kept a tap last: how long it stays goes by this one. Written by the hook's thread.
 static TAPPED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 thread_local! {
@@ -232,9 +234,10 @@ fn busy(win_held: bool, down: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
 /// Whether an event of a tap given back is to be stopped. The person may have pressed Win after [`give_tap`] looked and before
 /// the event came: its release would let go of the key they hold. `stopped`: its press was.
 /// Once the press is by, only the same key held by the person stops the release: nothing else would let go of it.
-fn stops_given(stopped: bool, down: bool, held: u8) -> bool {
+/// `modifiers`: Ctrl, Alt or Shift is down, which stops the press as well: Win with it would be a combination nobody pressed.
+fn stops_given(stopped: bool, down: bool, held: u8, modifiers: impl FnOnce() -> bool) -> bool {
     if down {
-        held != 0
+        held != 0 || modifiers()
     } else {
         stopped || held & wintap::LEFT != 0
     }
@@ -243,6 +246,16 @@ fn stops_given(stopped: bool, down: bool, held: u8) -> bool {
 /// The hook kept a tap within `time`.
 fn tapped_within(at: Option<Instant>, now: Instant, time: Duration) -> bool {
     at.is_some_and(|at| now.duration_since(at) < time)
+}
+
+/// [`TAPPED`]'s lParam for a tap kept at `at`, in milliseconds.
+fn tapped_lparam(at: Instant) -> LPARAM {
+    LPARAM(at.duration_since(*START).as_millis() as isize)
+}
+
+/// When the hook kept the tap that [`TAPPED`]'s lParam tells of.
+pub fn tapped_at(lp: LPARAM) -> Instant {
+    *START + Duration::from_millis(lp.0.max(0) as u64)
 }
 
 fn last_tap() -> Option<Instant> {
@@ -258,12 +271,12 @@ fn own_key(mark: usize, vk: u32, scan: u32, flags: KEYBD_EVENT_FLAGS) -> INPUT {
 }
 
 /// A tap that was kept, and is the system's after all: Win goes down and up once more, and Start opens. Not while the Win key or
-/// another modifier is down again: the person is at something else.
-pub fn give_tap() {
+/// another modifier is down again: the person is at something else. `at`: when the hook kept it.
+pub fn give_tap(at: Instant) {
     if busy(WIN_HELD.load(Ordering::Relaxed) != 0, is_down) {
         return;
     }
-    if !tapped_within(last_tap(), Instant::now(), GIVE) {
+    if !tapped_within(Some(at), Instant::now(), GIVE) {
         log("hotkeys: a tap of the Win key is not given back: too late");
         return;
     }
@@ -305,10 +318,10 @@ fn release_masked(event: &KBDLLHOOKSTRUCT) -> bool {
     sent == 3
 }
 
-fn tell(what: usize) {
+fn tell(what: usize, lp: LPARAM) {
     let target = HWND(TARGET.load(Ordering::Relaxed) as *mut _);
     // SAFETY: posting numbers to our own window.
-    let _ = unsafe { PostMessageW(Some(target), WM_TAKEN, WPARAM(what), LPARAM(0)) };
+    let _ = unsafe { PostMessageW(Some(target), WM_TAKEN, WPARAM(what), lp) };
 }
 
 /// The relay key on its way: a modifier that went up since its hotkey was registered would make it a plain F24 for the
@@ -320,7 +333,7 @@ fn stops_relay(relay: u32, down: bool, now: impl FnOnce() -> Hotkey) -> bool {
     let stops = relay == 0 || pack(now()) != relay;
     STOPPED.store(stops, Ordering::Relaxed);
     if stops {
-        tell(STRAYED);
+        tell(STRAYED, LPARAM(0));
     }
     stops
 }
@@ -346,18 +359,19 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             return hand_on(whole, code, wp, lp);
         }
         if event.dwExtraInfo == GIVEN {
-            let stop = stops_given(GIVEN_STOPPED.get(), down, WIN_HELD.load(Ordering::Relaxed));
+            let stop = stops_given(GIVEN_STOPPED.get(), down, WIN_HELD.load(Ordering::Relaxed), || busy(false, is_down));
             GIVEN_STOPPED.set(stop && down);
             return if stop { LRESULT(1) } else { hand_on(whole, code, wp, lp) };
         }
         // Whether taps are kept now or not: that may change while the key is down.
         let mut win = WIN.get();
-        let tap = wintap::judge(&mut win, vk, down, Instant::now(), || is_down(VIRTUAL_KEY(vk)), || others_down(vk));
+        let now = Instant::now();
+        let tap = wintap::judge(&mut win, vk, down, now, || is_down(VIRTUAL_KEY(vk)), || others_down(vk));
         WIN.set(win);
         WIN_HELD.store(wintap::held(WIN_HELD.load(Ordering::Relaxed), vk, down, tap), Ordering::Relaxed);
         if tap && TAPS.load(Ordering::Relaxed) && !ENDING.get() && release_masked(event) {
-            *TAPPED_AT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
-            tell(TAPPED);
+            *TAPPED_AT.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
+            tell(TAPPED, tapped_lparam(now));
             return LRESULT(1);
         }
         let wanted = if ENDING.get() { 0 } else { WANTED.load(Ordering::Relaxed) };
@@ -374,7 +388,7 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let key = judge(wanted, &mut kept, vk, down, Instant::now(), before, || with_modifiers_down(vk));
         drop(kept);
         if key == Key::Take {
-            tell(0);
+            tell(0, LPARAM(0));
         }
         if key != Key::Pass {
             return LRESULT(1);
@@ -492,6 +506,7 @@ impl KeyHook {
     /// is told to.
     pub fn start(hwnd: HWND) -> Result<KeyHook, String> {
         TARGET.store(hwnd.0 as isize, Ordering::Relaxed);
+        LazyLock::force(&START);
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new().name("take-back".into()).spawn(move || hook_thread(tx)).map_err(|e| e.to_string())?;
         let id = rx.recv().map_err(|e| e.to_string())??;
@@ -510,8 +525,8 @@ impl KeyHook {
     }
 
     /// After [`WM_TAKEN`], on the window's thread: a relay hotkey is ours from here to [`KeyHook::relayed`], and its key
-    /// is to be [`press`]ed. `tap`: it was a tap of the Win key ([`TAPPED`]).
-    pub fn relay(&mut self, tap: bool) -> Relay {
+    /// is to be [`press`]ed. `tap`: it was a tap of the Win key ([`TAPPED`]), kept then.
+    pub fn relay(&mut self, tap: Option<Instant>) -> Relay {
         if self.waiting {
             self.kept = self.kept.and(tap);
             return Relay::OnTheWay;
@@ -519,7 +534,7 @@ impl KeyHook {
         self.kept = wintap::Kept::default().and(tap);
         // Whatever is down now: a modifier may be up again since the hook saw the press.
         let mut like = with_modifiers_down(unpack(WANTED.load(Ordering::Relaxed)).virtual_key);
-        if tap {
+        if tap.is_some() {
             // The system may not have the release of the tap yet.
             like.win = WIN_HELD.load(Ordering::Relaxed) != 0;
         }
@@ -571,8 +586,10 @@ impl Drop for KeyHook {
         self.want(None);
         self.keep_taps(false);
         // Its switch is off, or the program ends: a tap that was on its way is the system's again.
-        if self.relayed() && self.kept.tap {
-            give_tap();
+        if self.relayed() {
+            if let Some(at) = self.kept.tap {
+                give_tap(at);
+            }
         }
         // SAFETY: a message with no pointers to a thread this value started.
         if let Err(e) = unsafe { PostThreadMessageW(self.id, WM_END, WPARAM(0), LPARAM(0)) } {
@@ -633,6 +650,7 @@ mod tests {
     #[test]
     fn a_tap_given_back_never_lets_go_of_a_win_key_that_is_held() {
         use wintap::{LEFT, RIGHT};
+        let stops_given = |stopped, down, held| super::stops_given(stopped, down, held, || false);
         assert!(!stops_given(false, true, 0) && !stops_given(false, false, 0), "the tap goes to the system");
         for held in [LEFT, RIGHT, LEFT | RIGHT] {
             assert!(stops_given(false, true, held) && stops_given(true, false, held));
@@ -640,6 +658,8 @@ mod tests {
         assert!(stops_given(true, false, 0), "a release whose press never came");
         assert!(stops_given(false, false, LEFT), "the same key pressed after the press of the tap: the person's release ends both");
         assert!(!stops_given(false, false, RIGHT), "the other key's release would leave this one down");
+        assert!(super::stops_given(false, true, 0, || true), "Ctrl, Alt or Shift came before the press of the tap");
+        assert!(!super::stops_given(false, false, 0, || true), "after it, Win still goes up");
     }
 
     /// A hook told to end is in for as long as a tap may be given back, the time the events need included.
@@ -650,6 +670,16 @@ mod tests {
         assert!(!tapped_within(Some(at), at + GIVE, GIVE) && tapped_within(Some(at), at + GIVE, STAY));
         assert!(!tapped_within(Some(at), at + STAY, STAY) && !tapped_within(None, at, STAY));
         assert!(STAY >= GIVE + Duration::from_secs(1));
+    }
+
+    /// Each tap has its own time: a later one does not make an old one good again.
+    #[test]
+    fn a_tap_is_told_with_its_own_time() {
+        let first = *START + Duration::from_millis(1500);
+        let second = first + GIVE;
+        assert_eq!((tapped_at(tapped_lparam(first)), tapped_at(tapped_lparam(second))), (first, second));
+        assert!(!tapped_within(Some(tapped_at(tapped_lparam(first))), second, GIVE));
+        assert!(tapped_within(Some(tapped_at(tapped_lparam(second))), second, GIVE));
     }
 
     /// A tap goes back to the system although it still has the Win key as down: the release that was put in is on its way. Not

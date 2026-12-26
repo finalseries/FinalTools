@@ -4365,11 +4365,11 @@ fn hotkeys_switch(edit: settings::HotkeysSwitch) -> Result<settings::HotkeysNow,
 }
 
 /// [`crate::takeback::WM_TAKEN`]: the hook kept a press. A key of ours goes round through the system first, so that the
-/// window may take the foreground (`takeback.rs`). `tapped`: it was a tap of the Win key.
-fn relay_taken(tapped: bool) {
+/// window may take the foreground (`takeback.rs`). `tap`: it was a tap of the Win key, kept then.
+fn relay_taken(tap: Option<Instant>) {
     use crate::takeback::{press, Relay};
     let relay = with(|a| {
-        a.key_hook.as_mut().map_or(Relay::None, |t| t.relay(tapped))
+        a.key_hook.as_mut().map_or(Relay::None, |t| t.relay(tap))
     });
     match relay {
         // Outside the borrow: the system asks the hooks before this returns.
@@ -4400,9 +4400,8 @@ fn on_taken() {
     };
     // The hook may still be in though the switch a press was kept for went off on the way. A tap goes back to the system, before
     // the combination that came after it.
-    let tapped = wanted.tap;
-    if kept.tap && !tapped {
-        win_tapped();
+    if let Some(at) = kept.tap.filter(|_| wanted.tap.is_none()) {
+        win_tapped(at);
     }
     if wanted == crate::wintap::Kept::default() {
         log("hotkeys: a kept press dropped: switched off on its way");
@@ -4415,10 +4414,10 @@ fn on_taken() {
         return;
     };
     if !matches!(checked, Some(ft_prefs_core::dnd::Press::Deliver(_))) {
-        log(&format!("hotkeys: {} dropped ({checked:?})", if tapped { "a tap of the Win key".to_string() } else { format!("taken back {}", hotkey_text(pressed)) }));
-        if tapped && checked == Some(ft_prefs_core::dnd::Press::Blocked) {
+        log(&format!("hotkeys: {} dropped ({checked:?})", if wanted.tap.is_some() { "a tap of the Win key".to_string() } else { format!("taken back {}", hotkey_text(pressed)) }));
+        if let Some(at) = wanted.tap.filter(|_| checked == Some(ft_prefs_core::dnd::Press::Blocked)) {
             // Another program came to the front on the way.
-            win_tapped();
+            win_tapped(at);
         }
         return;
     }
@@ -4430,8 +4429,8 @@ fn on_taken() {
 }
 
 /// The hook kept a tap of the Win key from the system. What becomes of it is asked now, not taken from the last evaluation: a
-/// program may have come to the front, or changed its size, with none since (REQ-440, REQ-441).
-fn win_tapped() {
+/// program may have come to the front, or changed its size, with none since (REQ-440, REQ-441). `at`: when the hook kept it.
+fn win_tapped(at: Instant) {
     use crate::wintap::Tap;
     if settings::swallowing() {
         // The field's (REQ-414), which knows a tap by the keys it gets.
@@ -4441,11 +4440,12 @@ fn win_tapped() {
         log("hotkeys: a tap of the Win key dropped: the program in front could not be told");
         return;
     };
-    // Switched off, or on its way out, since the hook kept it: the system's again.
+    // Switched off, or on its way out, since the hook kept it: the system's again. `KeyHook` may be gone by now, but its thread
+    // keeps the hook in for longer than a tap may be given back, and so still minds the Win key the person may hold.
     let tap = with(|a| crate::wintap::becomes(a.prefs.win_tap_summon && a.key_hook.is_some(), a.prefs.fullscreen_win_tap, block));
     match tap {
-        Some(Tap::Start) => crate::takeback::give_tap(),
-        Some(Tap::Summon) => relay_taken(true),
+        Some(Tap::Start) => crate::takeback::give_tap(at),
+        Some(Tap::Summon) => relay_taken(Some(at)),
         Some(Tap::Nothing) | None => {}
     }
 }
@@ -6539,9 +6539,9 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if wp.0 == crate::takeback::STRAYED {
                 relayed();
             } else if wp.0 == crate::takeback::TAPPED {
-                win_tapped();
+                win_tapped(crate::takeback::tapped_at(lp));
             } else {
-                relay_taken(false);
+                relay_taken(None);
             }
             Some(LRESULT(0))
         }

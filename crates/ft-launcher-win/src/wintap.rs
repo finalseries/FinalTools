@@ -54,20 +54,21 @@ pub fn becomes(on: bool, fullscreen: FullscreenWinTap, block: Block) -> Tap {
 /// What the hook kept that is on its way to the summon. Presses that come while one is on its way join it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Kept {
-    pub tap: bool,
+    /// A tap, and when the hook kept it; of two, the later one.
+    pub tap: Option<Instant>,
     /// The summon's combination, for 抢回呼出快捷键.
     pub combination: bool,
 }
 
 impl Kept {
-    /// With one press more: a tap, or the combination.
-    pub fn and(self, tap: bool) -> Kept {
-        Kept { tap: self.tap || tap, combination: self.combination || !tap }
+    /// With one press more: a tap, or (`None`) the combination.
+    pub fn and(self, tap: Option<Instant>) -> Kept {
+        Kept { tap: tap.or(self.tap), combination: self.combination || tap.is_none() }
     }
 
     /// The presses whose own switch is still on: `takes` is the combination's, `taps` the Win key's.
     pub fn wanted(self, takes: bool, taps: bool) -> Kept {
-        Kept { tap: self.tap && taps, combination: self.combination && takes }
+        Kept { tap: self.tap.filter(|_| taps), combination: self.combination && takes }
     }
 }
 
@@ -235,13 +236,16 @@ mod tests {
     /// A press that joins one on its way takes nothing from it, and each counts only while its own switch is on.
     #[test]
     fn presses_on_their_way_are_kept_together() {
-        let tap = Kept::default().and(true);
-        let combination = Kept::default().and(false);
-        assert_eq!(tap, Kept { tap: true, combination: false });
-        assert_eq!(combination, Kept { tap: false, combination: true });
-        assert_eq!(tap.and(false), Kept { tap: true, combination: true });
-        assert_eq!(combination.and(true), tap.and(false));
-        let both = tap.and(false);
+        let at = Instant::now();
+        let later = at + Duration::from_millis(50);
+        let tap = Kept::default().and(Some(at));
+        let combination = Kept::default().and(None);
+        assert_eq!(tap, Kept { tap: Some(at), combination: false });
+        assert_eq!(combination, Kept { tap: None, combination: true });
+        assert_eq!(tap.and(Some(later)), Kept { tap: Some(later), combination: false });
+        let both = tap.and(None);
+        assert_eq!(both, Kept { tap: Some(at), combination: true });
+        assert_eq!(combination.and(Some(at)), both);
         assert_eq!(both.wanted(true, true), both);
         assert_eq!(both.wanted(true, false), combination, "the tap alone is the system's again");
         assert_eq!(both.wanted(false, true), tap);
