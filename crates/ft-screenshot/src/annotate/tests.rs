@@ -1,6 +1,7 @@
 use super::*;
 use ft_shot_core::annotate::{constrain_line, constrain_rect, AnnotateSession, Tool};
 
+mod ellipse;
 mod redaction;
 mod replay;
 
