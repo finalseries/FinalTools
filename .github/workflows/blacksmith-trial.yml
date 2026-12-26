@@ -30,7 +30,7 @@ jobs:
       matrix:
         group: [launcher, ui, rest, clipboard, core, prefs, screenshot]
         include:
-          # Extra readers reuse the dependency caches already populated by main.
+          # Extra readers reuse the trial branch's caches from the previous run.
           - { group: launcher-root, cache: launcher }
           - { group: binary, cache: launcher }
           - { group: clipboard-rounds, cache: clipboard }
@@ -129,7 +129,7 @@ jobs:
         with:
           key: trial-209-lint                 # check artifacts, not the groups' builds
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/ci/blacksmith-trial-209' }}  # as in the groups: only main writes the cache
+          save-if: ${{ github.ref == 'refs/heads/ci/blacksmith-trial-209' }}  # as in the groups: only this trial writes the cache
       - name: Clippy
         if: ${{ steps.affected.outputs.run != 'false' }}
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
