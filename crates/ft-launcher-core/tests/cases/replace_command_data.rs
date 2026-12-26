@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use ft_launcher_core::catalog::{CatalogBuilder, EntryKey, ScanOutcome, SOURCES};
 use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, RectPx};
+use ft_launcher_core::search::SearchSet;
 use ft_launcher_core::session::{Command, Effect, Event, Pick, Section, Session};
 use ft_launcher_core::settings::Settings;
 use ft_launcher_core::user::{UserData, UserItem};
@@ -90,4 +91,67 @@ fn the_same_item_imported_back_finds_its_usage_again() {
     assert_eq!(s.user().history.total(&b), 2, "kept while the item is gone");
     s.handle(4, Event::Command(Command::ReplaceCommandData { user_items: vec![UserItem { path: OLD.to_string(), is_dir: false }], aliases: BTreeMap::new(), pinned: Vec::new() }));
     assert_eq!(s.user().history.learned("beta", &b).0, 2, "learned again for its query");
+}
+
+#[test]
+fn editing_imported_aliases_matches_a_fresh_index_and_reuses_entries() {
+    let mut s = session(UserData::default());
+    let mut data = before();
+    data.add_user_item(NEW, false);
+    let key = EntryKey::for_user_item(OLD);
+    let other = EntryKey::for_user_item(NEW);
+    data.add_alias(&other, "Web");
+    s.handle(3, Event::Command(Command::ReplaceCommandData {
+        user_items: data.user_items, aliases: data.aliases, pinned: data.pinned,
+    }));
+    s.handle(4, Event::UserItemsChecked(vec![(key.clone(), false)]));
+    s.handle(5, Event::DisabledEntries([key.clone()].into()));
+    let untouched = s.entries().get(&other).unwrap().entry.clone();
+    let missing = [key.clone()].into();
+    for edit in [
+        Command::SetAliases(key.clone(), vec![" 计划 ".into(), "Web".into(), "ＷＥＢ".into()]),
+        Command::AddAlias { key: key.clone(), alias: "Beta2".into() },
+        Command::RenameAlias { key: key.clone(), old: "Web".into(), new: "net".into() },
+        Command::RenameAlias { key: key.clone(), old: "net".into(), new: "BETA2".into() },
+        Command::RemoveAlias { key: key.clone(), alias: "计划".into() },
+        Command::RemoveAlias { key: key.clone(), alias: "gone".into() },
+    ] {
+        assert_eq!(s.handle(6, Event::Command(edit)), [Effect::SaveUserData, Effect::Redraw]);
+        let fresh = SearchSet::new(s.catalog(), s.user(), &missing);
+        assert_eq!(s.entries().items.len(), fresh.items.len());
+        for (item, expected) in s.entries().items.iter().zip(fresh.items) {
+            assert_eq!(item.entry, expected.entry);
+            assert_eq!(item.aliases.len(), expected.aliases.len());
+            for (actual, alias) in item.aliases.iter().zip(expected.aliases) {
+                assert_eq!(actual.text, alias.text);
+                assert_eq!(actual.name, alias.name);
+            }
+        }
+        assert!(Arc::ptr_eq(&untouched, &s.entries().get(&other).unwrap().entry));
+    }
+    s.handle(7, Event::TextChanged("net".into()));
+    assert!(s.view().rows.is_empty());
+    s.handle(8, Event::DisabledEntries(Default::default()));
+    assert_eq!(s.view().rows[0].alias.as_deref(), Some("net"));
+    assert!(s.view().rows[0].entry.broken);
+    assert_eq!(s.user().pinned, [key]);
+}
+
+#[test]
+fn hidden_edits_to_a_stale_import_do_not_create_a_search_entry() {
+    let mut s = Session::new(Settings::default(), UserData::default(), monitors());
+    let key = EntryKey::for_user_item(OLD);
+    s.handle(1, Event::Command(Command::ReplaceCommandData {
+        user_items: vec![], aliases: before().aliases, pinned: vec![],
+    }));
+    assert!(s.handle(2, Event::Command(Command::SetAliases(key.clone(), vec![]))).is_empty());
+    assert!(s.handle(3, Event::Command(Command::AddAlias { key: key.clone(), alias: "new".into() })).is_empty());
+    let rename = Command::RenameAlias { key: key.clone(), old: "bb".into(), new: "cc".into() };
+    assert_eq!(s.handle(4, Event::Command(rename)), [Effect::SaveUserData]);
+    assert_eq!(s.user().aliases[&key], ["cc"]);
+    assert!(s.entries().get(&key).is_none());
+    let remove = Command::RemoveAlias { key: key.clone(), alias: "cc".into() };
+    assert_eq!(s.handle(5, Event::Command(remove)), [Effect::SaveUserData]);
+    assert!(!s.user().aliases.contains_key(&key));
+    assert!(s.entries().get(&key).is_none());
 }

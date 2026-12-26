@@ -2423,16 +2423,26 @@ impl Session {
                     return;
                 }
                 self.user.set_aliases(&key, list);
-                set_changed = true;
+                self.set.refresh_aliases(&self.user, &key);
             }
             Command::AddAlias { key, alias } => {
                 if !exists(self, &key) {
                     return;
                 }
-                set_changed = self.user.add_alias(&key, &alias);
+                if self.user.add_alias(&key, &alias) {
+                    self.set.refresh_aliases(&self.user, &key);
+                }
             }
-            Command::RemoveAlias { key, alias } => set_changed = self.user.remove_alias(&key, &alias),
-            Command::RenameAlias { key, old, new } => set_changed = self.user.rename_alias(&key, &old, &new).is_ok(),
+            Command::RemoveAlias { key, alias } => {
+                if self.user.remove_alias(&key, &alias) {
+                    self.set.refresh_aliases(&self.user, &key);
+                }
+            }
+            Command::RenameAlias { key, old, new } => {
+                if self.user.rename_alias(&key, &old, &new).is_ok() {
+                    self.set.refresh_aliases(&self.user, &key);
+                }
+            }
             Command::ReplaceCommandData { user_items, aliases, pinned } => {
                 self.user.user_items = user_items;
                 self.user.aliases = aliases;
