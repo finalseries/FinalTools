@@ -57,6 +57,7 @@ One per plug-in, beside its program, in the plug-in's folder under the data fold
 | `gauges` | boolean, optional | `false` when absent. `true`: shows something at the end of the input row (`gauges`, section 3), and 已安装 has the switch 在输入栏显示 for it. Only one with `background` does, since nothing else runs with no panel open. A host from before the field ignores it |
 | `strip` | boolean, optional | `false` when absent. `true`: shows a strip over the input window (`strip`, section 3), on the terms of `gauges` and with the same switch |
 | `large` | boolean, optional | `false` when absent. `true`: its panel gets a window as large as the management centre, 980 by 640 units instead of 640 by up to 448 (`panel.md`, section 2). A host from before the field ignores it |
+| `lines` | boolean, optional | `false` when absent. `true`: what is typed in the input box while its panel is open may have line breaks (`panel.md`, section 5). A host from before the field ignores it, and the box has one line |
 | `icon` | string, optional | A plain file name ending in `.png`, same rules as `entry` |
 
 **Amounts.** With `"amounts": ["usd", "$", "日元"]` the lines `100 usd`, `$99`, `1.5万日元` and `(100+20)*3 usd to jpy` show the
@@ -241,6 +242,7 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `gallery` | `tiles: [{ id, picture?, label, state }]` (up to 200; `state` is `ready`, `busy` or `failed`), `columns` (1 to 8), `chosen` (a tile's id, or empty) | `tile_clicked { id, tile }` for a press, an arrow key that goes to the tile, and Enter |
 | `picture` | `picture` (`{ source: "file", file }` for a dropped file, which the host reads itself, or `{ source: "sent", picture }` for one the plug-in sent), `caption`, `large` (default off: for the picture the panel is about), `spots: [{ id, x, y, width, height, round }]` (up to 32, default none: places on it that are buttons, in parts of its own width and height from its top left corner; `round`, default off, is the ellipse in that box) | `spot_clicked { id, spot }` |
 | `icon` | `picture`, as above: a logo or a sign in a row, in its own colours, so the plug-in sends the one for the theme | |
+| `chat` | `who`, `faces`, `model`, `groups`, `open`, `waiting`, `turns`, `begins`, `busy`, `taken`: what of the panel is what of a talk (below) | |
 | `divider` | | |
 | `window` | `window` (the handle of a window of the plug-in's own process), `height` (units under the input row; with `large` in the manifest it is as high as that), `back` (default off: Esc is the plug-in's), `keys` (default off: every key but Alt+F4 is the plug-in's, and the box takes none). The whole tree alone: in another component it is a fault | `key { key, ctrl, alt, shift, win, held }` |
 
@@ -306,6 +308,23 @@ action for it too.
 A picture's spots are for a control that is a picture, such as a dial or a map. The plug-in draws what is there, and the host
 shows only where the pointer and the keyboard are. Where two lie over each other the later one is pressed. An older FinalTools
 shows the picture without them, so a plug-in that needs them asks for a FinalTools that has them.
+
+**A talk.** `chat` has nothing of its own to show. It names other components of the tree by their ids, and a panel that is
+`large` is then drawn as a talk with one of several (`panel.md`, section 2). Those components are drawn as they are anywhere else and
+their events are the same ones; so a plug-in puts it last, and a program before this one shows the panel without it, with one line that says something is for a later one.
+At most one in a tree. The parts it names stand in the column itself, not deeper in it, and the rows in the list at the side where there is one. A name of nothing, or of a component of another kind, and one component named twice are a fault.
+
+| Field | |
+| --- | --- |
+| `who` | The `choice` of whom to ask |
+| `faces` | One for each of its options, in their order: `{ option, picture, colours }`. `picture` is a square sign for a light ground; `colours` is `{ ground, lights, edge }`, each colour three numbers from 0 to 255: the ground, four lights that drift on it, four that run around the window while an answer comes. The program makes a ground or a light on which its texts could not be read lighter |
+| `model` | The `select` of the model, or empty |
+| `groups` | `[{ from, label }]` (up to 32), names over rows of the list at the side, in the rows' order; `from` is the first row under it |
+| `open`, `waiting` | The row of the talk that is shown, and those that are being answered. Without a list at the side these two and `groups` are empty |
+| `turns` | `[{ question, answer }]`, the oldest first: a `text`, and the ids of what is the answer. `question` is empty for what stands between two turns and nobody asked |
+| `begins` | Nothing was asked yet |
+| `busy` | The last turn is being answered |
+| `taken` | How many questions the plug-in took from the input box since the panel opened. With one more the program empties the box, unless something else was typed there since Enter or the first action was pressed; the plug-in is told of the empty box as of any other text |
 
 **Actions.** What can be done on the panel, said once: at most one `actions` in a tree, wherever in it, and it is drawn in
 the bar at the bottom of the window, which does not scroll. The first action is the main one: a button, which Ctrl+Enter presses from

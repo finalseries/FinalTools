@@ -1012,6 +1012,7 @@ impl Centre {
                     let typed = cx.subscribe(&field, move |_: &mut Centre, field, event: &TextFieldEvent, cx| match event {
                         TextFieldEvent::Changed => host.event(Event::Typed(id, field.read(cx).committed())),
                         TextFieldEvent::Refused => host.event(Event::Cut(id)),
+                        TextFieldEvent::Pasted(_) => {}
                     });
                     let focus = field.focus_handle(cx);
                     let host = self.host.clone();
@@ -1080,7 +1081,7 @@ impl Centre {
         });
         let first = first.map(|(id, key)| (id, self.heads_of(id, std::iter::once(key), cx)[0].clone()));
         let view = cx.entity();
-        bar::row()
+        bar::row(0.0)
             .child(glass::hairline(&t, bar::MARGIN).bottom_0())
             .children(logo.map(|p| bar::logo(&p, move || for_logo.event(Event::Home))))
             .child(div().flex_none().when(seen < 1.0, |d| d.max_w(px(bar::CHIP_MAX * seen)).overflow_hidden().opacity(seen)).child(if scene.back {
@@ -1091,7 +1092,7 @@ impl Centre {
             .child(if scene.search.is_empty() {
                 div().flex_1()
             } else {
-                bar::field(&t, &self.search, cx).on_key_down(move |event: &KeyDownEvent, window, cx| match &first {
+                bar::field(&t, &self.search, 1, None, cx).on_key_down(move |event: &KeyDownEvent, window, cx| match &first {
                     // Down from the box is the first of what it searches.
                     Some((id, (key, first))) if event.keystroke.key == "down" && !event.keystroke.modifiers.modified() && !keys.read(cx).composing() => {
                         window.focus(first, cx);

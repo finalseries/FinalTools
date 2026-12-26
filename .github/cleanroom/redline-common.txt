@@ -1,7 +1,7 @@
 # cleanroom-ai redline rules for every kind of project. Read by redline-guard.sh
 # from the base commit. Only a code owner changes this file.
 #
-#   approver <login>       GitHub login whose redline-approved label counts. List people
+#   approver <login>       GitHub login whose review approval of the head commit counts. List people
 #                          only, never the account the agent uses. With none, every hard
 #                          red line stays blocked.
 #   path <name> <regex>    a changed path: added, modified, deleted or either side of a rename

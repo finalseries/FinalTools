@@ -33,12 +33,14 @@ const CLOSE_GLYPH: &str = "\u{E711}";
 const CLOSE_SIZE: f32 = 10.0;
 const CLOSE_MARK: f32 = 18.0;
 
-/// The row, empty: outside what is put in it, it moves the window (REQ-11).
-pub(crate) fn row() -> Div {
+/// The row, empty: outside what is put in it, it moves the window (REQ-11). `more`: how much higher it is than one line of the
+/// box takes; what stands beside the box stays at the first.
+pub(crate) fn row(more: f32) -> Div {
     div()
         .relative()
         .w_full()
-        .h(px(HEIGHT))
+        .h(px(HEIGHT + more))
+        .pb(px(more))
         .flex_none()
         .flex()
         .flex_row()
@@ -168,8 +170,15 @@ pub(crate) fn back_chip(t: &Theme, label: &str, clicked: impl Fn() + 'static) ->
         .child(div().min_w_0().overflow_hidden().child(SharedString::from(label.to_string())))
 }
 
-/// The box, in the room the rest of the row leaves.
-pub(crate) fn field(t: &Theme, field: &Entity<TextField>, cx: &mut App) -> Div {
+/// The box, in the room the rest of the row leaves: `lines` high, with `under` below it.
+pub(crate) fn field(t: &Theme, field: &Entity<TextField>, lines: usize, under: Option<Div>, cx: &mut App) -> Div {
+    if field.read(cx).has_lines() {
+        let line = FIELD_HEIGHT - 4.0;
+        let bar = TextField::bar(field, t, cx);
+        let words = div().relative().w_full().h(px(line * lines as f32)).flex_none().child(TextField::element(field, t.field(), cx)).children(bar);
+        let all = div().absolute().top(px(2.0)).left_0().w_full().flex().flex_col().text_size(px(FIELD_FONT)).line_height(px(line)).child(words).children(under);
+        return div().relative().flex_1().min_w_0().h(px(FIELD_HEIGHT)).occlude().child(all);
+    }
     div()
         .flex_1()
         .min_w_0()

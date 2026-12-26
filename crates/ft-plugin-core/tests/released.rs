@@ -42,7 +42,7 @@ fn every_component_and_event_has_a_line() {
         let body = source.split_once(of).unwrap().1.split_once("\n}").unwrap().0;
         // A variant is a line of one step in that begins with a capital.
         let names = body.lines().filter_map(|l| l.strip_prefix("    ")).filter(|l| l.starts_with(|c: char| c.is_ascii_uppercase()));
-        let names: Vec<&str> = names.filter_map(|l| l.split([' ', ',']).next()).filter(|v| *v != "Unknown").collect();
+        let names: Vec<&str> = names.filter_map(|l| l.split([' ', ',', '(']).next()).filter(|v| *v != "Unknown").collect();
         assert!(names.len() >= least, "{names:?}");
         for name in names {
             let mut snake = String::new();
@@ -56,6 +56,8 @@ fn every_component_and_event_has_a_line() {
             let found = LINES.lines().any(|l| {
                 let line: Value = serde_json::from_str(l).unwrap();
                 let own = if of.contains("Event") { line.get("event") } else { Some(&line) };
+                // A talk is nothing without the parts it names, so its line is a list and the column that ends with it.
+                let own = if snake == "chat" { own.and_then(|o| o.get("children")?.as_array()?.last()?.get("children")?.as_array()?.last()) } else { own };
                 own.and_then(|o| o.get("kind")) == Some(&Value::from(snake.as_str()))
             });
             assert!(found, "{name} has no line in released.jsonl");

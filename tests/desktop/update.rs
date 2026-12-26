@@ -585,6 +585,41 @@ fn u05_without_its_server_file_a_test_build_reaches_nothing_and_offers_the_page(
     l.quit();
 }
 
+/// Two starts at the same moment with an installer waiting: the first gives way to the installer and has no window,
+/// and the second does not wait for one and then say that FinalTools does not answer. While the installer runs, a
+/// start leaves it alone. No window of ours shows, so the desktop is not held.
+#[test]
+fn u06_starts_at_the_same_moment_leave_the_waiting_installer_alone_and_say_nothing() {
+    let _one = serial();
+    let pair = KeyPair::generate().unwrap();
+    let bytes = installer_bytes();
+    let server = Server::start(Vec::new());
+    let release = manifest::decode(&signed(&pair, &bytes)).unwrap();
+    let setup = Setup::new("update-u06-together");
+    point_at(&setup, &server, &pair, &["installed"]);
+    setup.write_settings();
+    place_installer(&setup, &bytes);
+    write_full_record(&setup, Record { pending: Some(release.to_manifest()), ..Record::default() });
+
+    // The start that begins the install gives its mark to this process, which stands in for the installer's.
+    let mut installer = ChildGuard::spawn(std::process::Command::new("cmd").args(["/d", "/c", "set /p x="]).stdin(std::process::Stdio::piped()));
+    let start = || ChildGuard::spawn(setup.command().env("FT_TEST_INSTALLER", installer.0.id().to_string()));
+    let count = || (handed(&setup).matches("install-at-start").count(), read_record(&setup).expect("update.json").pending_starts);
+    for (i, child) in [start(), start()].iter_mut().enumerate() {
+        assert_eq!(child.wait_for(Duration::from_secs(20)), Some(0), "start {i} ends on its own, with no dialog");
+    }
+    assert_eq!(count(), (1, 1), "one installer for both:\n{}", handed(&setup));
+    assert_eq!(start().wait_for(Duration::from_secs(20)), Some(0), "a later start ends, too");
+    assert_eq!(count(), (1, 1), "still one:\n{}", handed(&setup));
+
+    // The installer ends without having brought the new version: the next start tries once more.
+    drop(installer.0.stdin.take());
+    assert!(installer.wait_for(Duration::from_secs(5)).is_some());
+    let mut last = ChildGuard::spawn(&mut setup.command());
+    assert_eq!(last.wait_for(Duration::from_secs(20)), Some(0));
+    assert_eq!(count(), (2, 2), "{}", handed(&setup));
+}
+
 /// A downloaded installer that waited through a session's end (decision 20): the next start installs it before
 /// anything else and ends, at most twice (rule 4); the third start runs as usual with the file waiting again. With
 /// 退出时自动安装更新 off, 退出 starts nothing.
