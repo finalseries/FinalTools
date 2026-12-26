@@ -37,7 +37,7 @@ The plug-in says what is there and what it says; the panel decides the rest.
 | `drop_zone` | 88 units high, a dashed border, the label centred; the border takes the accent and the box the hover tint while files are dragged over it; a `slim` one is 34 units high, with one line in the small font, cut off where it is too long. When it is the tree's only one, files dragged anywhere over the panel light up both, the zone being maybe out of sight, and are dropped on it |
 | `list` | Rows 44 units high (an icon when any row has one, the title over the subtitle, the right-hand text, the row buttons), at most 6 rows tall and scrolling for the rest (`uniform_list`, so a thousand rows cost what six do); the selected row is filled with the accent while the list has the focus, and the chosen row button is outlined |
 | `progress` | A 6 unit track in the placeholder colour with the accent filling `value` of it; with no value a third of the track sweeps across every 1.4 s |
-| `slider` | 30 units high: the same 6 unit track, filled with the accent up to a round 16 unit thumb, which has a ring in the text colour while the slider has the focus; the number and its unit at the right when `shown`, in a width that fits the longest, so the track does not change its length, but cut off where the track would get under 64 units; disabled is drawn in the disabled colour and takes no press |
+| `slider` | 30 units high: the same 6 unit track, filled with the accent up to a round 16 unit thumb, which has a ring in the text colour while the slider has the focus; the number and its unit at the right when `shown`, in a width that fits the longest, so the track does not change its length, but cut off where the track would get under 64 units; with `sounds` waves go up and down around the filled part, as high as it is loud, 60 times a second until it is quiet, and stand still where the system does not animate; disabled is drawn in the disabled colour and takes no press |
 | `choice` | The label in the hint style, then the options side by side in one raised frame, 30 units high and higher where they go on in the next line; the chosen one is a pill of the accent, the frame's border takes the accent while it has the focus. A label over 40% of the width is cut off, and so is an option wider than the frame |
 | `select` | The label as a choice's, then a raised box 30 units high with what is chosen, or the placeholder in the secondary colour, and an arrow at its right; the border takes the accent while it has the focus. Its options are a menu under the box, as wide as the box |
 | `toggle` | 30 units high, or higher where the label is more than one line: the label, and a 36 by 20 switch at the right end; with `check` an 18 unit box with a tick, before the label. On, the switch or the box is filled with the accent. All of it takes the press; a ring in the text colour is around the switch while it has the focus |
@@ -45,7 +45,7 @@ The plug-in says what is there and what it says; the panel decides the rest.
 | `document` | Its blocks under each other: headings of 20, 17 and 15 px semibold, text of 15 px, a dot or a number before an item, a line at the left of a quote, code in Consolas 13 px in a raised box, where a long line wraps; links underlined in the mark colour |
 | `actions` | A bar 44 units high under the panel, off the scrolling part, with a hairline over it: at the right the first action as a pill of the accent (a `danger` one is not filled, its words are in the warning colour), with `Ctrl+Enter` in it, and before it, when there is more than one action, 操作 `Ctrl+K`, which opens the menu of them all, each with its keys |
 | a kind this program does not know | One line in the hint style: 这一部分要用更新版本的 FinalTools 才能显示 |
-| `dials` | Three or more: cards of one width and height side by side, everything in the middle under the rings. One or two: cards that lie, the rings at the left, the words beside them and the buttons in one row. A ring turns to a new number in 0.7 seconds, or at once where the system does not animate. A button is a pill over the card's width; a `strong` one is filled in the accent. A `glow` is drawn around it and under its words (section 5) |
+| `dials` | Three or more: cards of one width and height side by side, everything in the middle under the rings. One or two: cards that lie, the rings at the left, the words beside them and the buttons in one row. A ring turns to a new number in 0.7 seconds, or at once where the system does not animate. A button is a pill over the card's width; a `strong` one is filled in the accent. A `glow` is drawn around it and under its words (section 5). With `stays` the panel is as high as the tree before it made it, and the cards fill that; one alone has larger rings then |
 | `gallery` | Tiles of one size in the plug-in's columns, sharing the width: the picture whole in a place 104 units high, a line in the hint style under it. A `busy` tile has the sweep of a progress bar along its bottom, a `failed` one a mark, over its picture if it has one, and its line in the warning colour. The chosen tile has a frame in the accent, paler while the gallery has not the focus; with none chosen the focus is a frame around them all. It does not scroll by itself |
 | `picture` | 160 units high (`large`: 300), scaled down to fit, the caption under it in the hint style; a placeholder box until the picture is there. Its `spots` lie on the picture as it is drawn, not on the room beside it, and there are none until it is there: the pointer over one is a hand and a tint, and the focus is a frame in the accent while the keyboard is what is used. A press counts when it is let go on the spot it began on |
 | `icon` | Scaled down to fit a box of 40 by 24 units, the same for all, so that rows of them line up; the box is empty until the picture is there |
@@ -64,6 +64,13 @@ out: `plugin_panel::wanted_height` adds the components up by the sizes above (a 
 its rows up to six, a document and a toggle by about how wide their characters are). A panel that has a menu is at least 220 units high,
 so that the menu has room. The app sizes the window to the input row plus that, within the placement's maximum height,
 and the panel scrolls for whatever wraps longer than the estimate.
+
+**The way there** (the owner's wish of 2026-12-27: a panel came up with a flash and a jump; `app/glide.rs`). When a panel comes, changes its height or
+goes, the window takes its new size in 220, 160 or 170 milliseconds, fast at first, and what is in it is laid out once, at
+the size it ends with. A panel comes up out of the ground on the way, and so do the lines when it goes. Until a plug-in that was opened has
+something to show, what was there before stays for up to 250 milliseconds, with the plug-in's name in the row and nothing in
+it to press; only one that is slower says 正在打开插件…. The lines of a search still have their height at once, and so has
+everything while the window is hidden, is dragged, or the person turned 动画效果 off in Windows.
 
 **Large panels.** A plug-in whose manifest says `large` gets a window as large as the management centre opens, 980 by 640 units with the
 input row (`LARGE_PANEL_SURFACE`), from the moment it opens until its panel closes or a confirm step covers it. It has that size whatever is on
@@ -199,7 +206,9 @@ after keystrokes.
   it away. Once the plug-in is there its own pin, `plugin|<id>`, takes the place (`Session::replace_plugins`), and is then
   like any other: removed or switched off, it does not show, as a pin the person made does not. After them an empty place, a dashed box with a
   plus (`session::PIN_PLACE`), shows that something can be pinned; a press on it says how, and the first thing the person
-  pins takes it away.
+  pins takes it away. Whoever had FinalTools before is offered the same once, at the first start of a version that does
+  (`setup::offer_pins`, the owner's wish of 2026-12-27): after their own pins, as far as there is room for them to show, and the
+  empty place only where nothing was pinned. `offered_pins` in `userdata.json` says that it was done, so what they take away stays away.
 - **Opening.** What followed the keyword on the line goes into the box and to the plug-in as its first `input`
   (`关键字 文字`), and then as `entered`: the Enter or the click that opened the panel was made with that text there. The chip shows the plug-in's name; every change of the box is sent as `input`, whole. The session
   is left as it was (it still holds the typed line, hidden under the panel).
@@ -246,7 +255,10 @@ after keystrokes.
   section 3) stands at the end of the input row, right of a pinned icon's name, in the order of the list of plug-ins and
   at most five in all. They show while the box is empty with no chip, no panel and no step, and give way first where
   the window is too narrow. While the pointer is on one, its text stands in a card under it, over
-  what the line there shows (the owner's wish of 2026-12-25), or left of them in the row where the window is the row alone and a card would be cut off. A click opens the plug-in's panel. In high contrast every
+  what the line there shows (the owner's wish of 2026-12-25), or left of them in the row where the window is the row alone and a card would be cut off. One with a `card` says it one thing under another instead, in a small window
+  of its own (`ft_ui::strip::card`): the icon, whose it is, each limit with how much is left as a bar and when it starts anew, and a last
+  line in the colour of the glow (the owner's wish of 2026-12-27). It hangs under the gauge, past the input window's end where that is low, and
+  over the row where the screen ends; the pointer goes through it, and it goes when the pointer leaves the gauge. A click opens the plug-in's panel. In high contrast every
   ring has the text's colour and the way left empty is a hairline. They go with the plug-in's process. Nothing is asked of
   a plug-in for them while the window comes up: the last ones sent are drawn, and `shown` follows the first frame.
   A `badge` stands at the upper left, outside the rings.
@@ -257,6 +269,8 @@ after keystrokes.
   - It follows the input window: shown after its first frame, moved and hidden with it. While a panel or a confirm step has the
     window it is not there, nor over the clipboard history. At the top of a monitor the input window goes down for it, and the place that is
     remembered stays the launcher's; where that would cost the window its height, there is no strip.
+  - When a panel comes, or it has nothing more to show, it goes down into the input window's top in 120 milliseconds, and comes out of it
+    in 190 when the panel goes. It is there at once with the input window itself, and with the system's animation off.
   - Neither it nor its list is ever activated or has the keyboard: the box goes on taking what is typed, with the strip over the results too.
   - The picture, the title and 展开 open the plug-in as choosing it does. The capsule opens the list under it, 324 wide, which scrolls
     from 340 high on; typing, another key or a press in the input window takes the list away, and Esc the list alone.
@@ -271,6 +285,7 @@ after keystrokes.
     the input window, which goes under it whenever it comes up. All of this is asked of it without waiting for an answer: one that hangs holds nothing
     up, and × and the switch from the panel are the host's. Neither window is the other's parent or owner, which would make
     one input queue of the two programs'.
+  - It comes once the input window is nearly as large as it will be, and is given its place once, not on every frame of the way there.
   - The host shows a window of the plug-in's own process and no other, a top-level one, and asks again each time whether it still is that.
   - It is never activated, so that the box keeps the keyboard: the plug-in's window has `WS_EX_NOACTIVATE` and answers
     `WM_MOUSEACTIVATE` with `MA_NOACTIVATE`. What is typed is `input`. The keys the box has no use for are `key` events: the arrows up

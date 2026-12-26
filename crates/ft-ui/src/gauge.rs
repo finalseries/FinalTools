@@ -51,6 +51,11 @@ fn left(k: usize, n: usize, width: f32, margin: f32) -> f32 {
     width - margin - self::width(n) + k as f32 * (SIDE + GAP)
 }
 
+/// How far from the window's left edge the middle of the `k`th of `n` is.
+pub(crate) fn middle(k: usize, n: usize, width: f32, margin: f32) -> f32 {
+    left(k, n, width, margin) + SIDE / 2.0
+}
+
 /// Which of the `n` gauges at the end of a row `high` high is at `p`.
 pub(crate) fn under(p: Point<Pixels>, n: usize, (width, margin, high): (f32, f32, f32)) -> Option<usize> {
     (0..n).find(|&k| Bounds::new(point(px(left(k, n, width, margin)), px((high - SIDE) / 2.0)), size(px(SIDE), px(SIDE))).contains(&p))
@@ -80,7 +85,7 @@ pub(crate) fn card(says: &str, (k, n): (usize, usize), (width, margin, top): (f3
     let words = f32::from(window.text_system().shape_line(says.clone(), px(CARD_FONT), &[run], None).width()).ceil();
     // A unit more than it needs, or a rounded width would cut the last letter.
     let wide = (words + 2.0 * CARD_PAD + 3.0).min(width - 2.0 * margin).max(0.0);
-    let middle = left(k, n, width, margin) + SIDE / 2.0;
+    let middle = middle(k, n, width, margin);
     div()
         .debug_selector(|| "ft-gauge-says".into())
         .absolute()

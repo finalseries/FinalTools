@@ -7,7 +7,8 @@
 //! summon   <combination>     the summon hotkey
 //! capture  <combination>     the capture's hotkey
 //! take_back                  抢回呼出快捷键 on
-//! pins                       a first install: the first plug-ins of 快速设置 are pinned
+//! pins                       a first install: the first plug-ins of 快速设置 are pinned; an earlier one is offered
+//!                            them once at its next start, without this line
 //! plugin   <id>              a plug-in to install from the store
 //! starts   <n>               written by this module: the starts at which the plug-ins could not be had
 //! ```
@@ -22,8 +23,8 @@ use std::time::Duration;
 
 use ft_common::summon::Hotkey;
 use ft_launcher_core::catalog::EntryKey;
-use ft_launcher_core::persist::USER_DATA_FILE;
-use ft_launcher_core::session::PIN_PLACE;
+use ft_launcher_core::persist::{decode_user_data, USER_DATA_FILE};
+use ft_launcher_core::session::{PIN_PLACE, PLUGIN_PREFIX};
 use ft_launcher_core::settings::Settings;
 use ft_launcher_core::user::UserData;
 use ft_prefs_core::groups::{self, Group, Value};
@@ -182,14 +183,25 @@ pub(super) fn take_hotkeys(store: &Store, settings: &mut Settings, prefs: &mut P
     write(store.dir(), &left);
 }
 
-/// The pins of a first install, in `user` and saved. Where the person's own data is there already, from an install before
-/// it or a copy that was not installed, what they pinned stands and nothing is added.
-pub(super) fn take_pins(store: &Store, user: &mut UserData) {
+/// The pins of a first install, in `user` and saved; [`offer_pins`] where the person's own data is there already, from an
+/// install before it. `fresh`: a data folder nothing was in. One the installer did not make gets none.
+pub(super) fn take_pins(store: &Store, user: &mut UserData, limit: u16, fresh: bool) {
     let dir = store.dir();
-    let Some(chosen) = read(dir).filter(|c| c.pins) else { return };
-    if !dir.join(USER_DATA_FILE).exists() && *user == UserData::default() {
+    let Some(chosen) = read(dir) else { return };
+    if !chosen.pins {
+        if fresh {
+            user.offered_pins = true;
+        } else {
+            offer_pins(store, user, limit);
+        }
+        return;
+    }
+    if dir.join(USER_DATA_FILE).exists() || *user != UserData::default() {
+        offer_pins(store, user, limit);
+    } else {
         guide::PLUGINS[..guide::PINNED].iter().for_each(|(id, ..)| user.pin(&super::plugins::place_key(id)));
         user.pin(&EntryKey::new(PIN_PLACE));
+        user.offered_pins = true;
         store.save_user_data(user);
         // Not on disk yet: the next start does it again.
         if !store.flush(WRITTEN_WITHIN) || !dir.join(USER_DATA_FILE).exists() {
@@ -197,6 +209,36 @@ pub(super) fn take_pins(store: &Store, user: &mut UserData) {
         }
     }
     write(dir, &Choices { pins: false, ..chosen });
+}
+
+/// Once, for whoever had FinalTools before a first install pinned anything: the same pins, after their own and as far as
+/// `limit` shows them. A plug-in they pinned already is not pinned twice, and the empty place is for whoever has pinned
+/// nothing. Data that could not be read is left as it is.
+fn offer_pins(store: &Store, user: &mut UserData, limit: u16) {
+    if user.offered_pins || !user_data_reads(store.dir()) {
+        return;
+    }
+    let none = user.pinned.is_empty();
+    let own = |id: &str| EntryKey::new(format!("{PLUGIN_PREFIX}{id}"));
+    for (id, ..) in &guide::PLUGINS[..guide::PINNED] {
+        if user.pinned.len() < usize::from(limit) && !user.pinned.contains(&own(id)) {
+            user.pin(&super::plugins::place_key(id));
+        }
+    }
+    if none && user.pinned.len() < usize::from(limit) {
+        user.pin(&EntryKey::new(PIN_PLACE));
+    }
+    user.offered_pins = true;
+    store.save_user_data(user);
+    log("setup: the pins of a first install are offered to an earlier one");
+}
+
+/// Whether the file of the person's data can be read, or is not there at all.
+fn user_data_reads(dir: &Path) -> bool {
+    match std::fs::read(dir.join(USER_DATA_FILE)) {
+        Ok(bytes) => std::str::from_utf8(&bytes).is_ok_and(|t| decode_user_data(t).is_ok()),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// The plug-ins the person chose and does not have yet; none that was tried as often as it is.
@@ -339,7 +381,7 @@ mod tests {
         std::fs::write(&file, "pins\nplugin\tvolume\n").unwrap();
         let store = Store::open(&dir).unwrap();
         let mut user = store.load_user_data();
-        take_pins(&store, &mut user);
+        take_pins(&store, &mut user, 8, true);
         let keys = ["plugin|+volume", "plugin|+display", "plugin|+localsend", PIN_PLACE];
         assert_eq!(user.pinned.iter().map(|k| k.as_str()).collect::<Vec<_>>(), keys);
         assert_eq!(store.load_user_data(), user, "on disk");
@@ -351,9 +393,51 @@ mod tests {
         assert!(store.flush(WRITTEN_WITHIN));
         std::fs::write(&file, "pins\n").unwrap();
         let mut again = store.load_user_data();
-        take_pins(&store, &mut again);
+        take_pins(&store, &mut again, 8, false);
         assert_eq!(again, user);
         assert!(!file.exists());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_earlier_install_is_offered_the_pins_once() {
+        let dir = folder("offered");
+        let store = Store::open(&dir).unwrap();
+        let shown = |u: &UserData| u.pinned.iter().map(|k| k.as_str().to_string()).collect::<Vec<_>>();
+        // Their own stay first, and one pinned already is not pinned again.
+        let mut user = UserData::default();
+        user.pin(&EntryKey::new("lnk|A"));
+        user.pin(&EntryKey::new("plugin|display"));
+        store.save_user_data(&user);
+        assert!(store.flush(WRITTEN_WITHIN));
+        take_pins(&store, &mut user, 8, false);
+        assert_eq!(shown(&user), ["lnk|A", "plugin|display", "plugin|+volume", "plugin|+localsend"]);
+        assert!(store.flush(WRITTEN_WITHIN));
+        assert_eq!(store.load_user_data(), user, "on disk");
+        user.unpin(&EntryKey::new("plugin|+volume"));
+        let left = user.clone();
+        take_pins(&store, &mut user, 8, false);
+        assert_eq!(user, left, "once");
+
+        // Whoever pinned nothing gets the empty place too; nothing goes past what is shown.
+        let mut none = UserData::default();
+        take_pins(&store, &mut none, 8, false);
+        assert_eq!(shown(&none), ["plugin|+volume", "plugin|+display", "plugin|+localsend", PIN_PLACE]);
+        let mut full = UserData::default();
+        full.pin(&EntryKey::new("lnk|A"));
+        take_pins(&store, &mut full, 2, false);
+        assert_eq!(shown(&full), ["lnk|A", "plugin|+volume"]);
+
+        // A new folder the installer did not make; data that cannot be read.
+        let mut new = UserData::default();
+        take_pins(&store, &mut new, 8, true);
+        assert_eq!(new, UserData { offered_pins: true, ..UserData::default() });
+        assert!(store.flush(WRITTEN_WITHIN));
+        std::fs::write(dir.join(USER_DATA_FILE), "{broken").unwrap();
+        let mut lost = UserData::default();
+        take_pins(&store, &mut lost, 8, false);
+        assert_eq!(lost, UserData::default());
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

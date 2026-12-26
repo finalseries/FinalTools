@@ -187,6 +187,7 @@ fn told(file: &str) -> (Input, String) {
         pictures,
         notice: None,
         room: (told["large"] == true).then_some(LARGE.1 - input::INPUT_HEIGHT),
+        least: 0.0,
     };
     let input = Input {
         panel: Some(panel),
@@ -301,6 +302,7 @@ impl input::InputHost for Gauges {
             text: "本周剩 76%".into(),
             badge: ["Y", "N"].get(k).filter(|_| self.1.is_some()).map_or(String::new(), |b| (*b).into()),
             glow: self.1.filter(|_| k >= 2).map(|look| Glow { step: k as u8 - 1, left: [65, 41, 19][k - 2], of: 72, look }),
+            card: None,
         });
         input::Scene { gauges: gauges.collect(), ..Default::default() }
     }
@@ -422,6 +424,7 @@ fn panel() -> PanelScene {
                 shown: true,
                 unit: "%".into(),
                 enabled: true,
+                sounds: Some(70),
             },
         ),
         node(
@@ -437,6 +440,7 @@ fn panel() -> PanelScene {
         }),
         pictures: Vec::new(),
         room: None,
+        least: 0.0,
         notice: Some(Notice {
             text: "一张图片读不出来，已跳过".into(),
             level: ft_plugin_core::protocol::Level::Warning,
@@ -532,6 +536,7 @@ fn parts(page: bool) -> PanelScene {
         pictures: Vec::new(),
         notice: None,
         room: None,
+        least: 0.0,
     }
 }
 

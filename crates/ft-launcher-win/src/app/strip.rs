@@ -1,6 +1,7 @@
 //! The strip over the input window (08-plugins: `docs/08-plugins/panel.md`, section 5) as the app sees it: a window of its
-//! own above the input window's top, and the list under its capsule. Neither ever has the keyboard or the activation, so
-//! the box goes on taking what is typed, and the input window stays what it is.
+//! own above the input window's top, and the list under its capsule; and what a gauge at the end of the input row says,
+//! which hangs under the row. None ever has the keyboard or the activation, so the box goes on taking what is typed, and
+//! the input window stays what it is.
 //!
 //! They are made when a plug-in first has something to show. They follow the input window: shown after its first frame,
 //! moved with it, hidden with it, and not there while a plug-in's panel or a confirm step has the window.
@@ -10,17 +11,25 @@ use std::rc::Rc;
 
 use ft_plugin_core::strip::Act;
 use ft_ui::gpui::AsyncApp;
-use ft_ui::strip::{self as ui, ListHandle, Shown, StripEvent, StripHandle, StripHost};
+use ft_ui::strip::{self as ui, CardHandle, ListHandle, Says, Shown, StripEvent, StripHandle, StripHost};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 
 use super::*;
 
-/// One of the two windows: which is made, and what stands in front of GPUI's own procedure.
+/// One of the windows: which is made, and what stands in front of GPUI's own procedure.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Which {
     Strip = 0,
     List = 1,
+    Card = 2,
 }
+
+/// The input row, how far under it a card hangs and from the window's right edge at least, and half a gauge, in logical
+/// units.
+const ROW: f32 = 48.0;
+const CARD_OFF: f32 = 2.0;
+const CARD_RIGHT: f32 = 8.0;
+const HALF_GAUGE: f32 = 16.0;
 
 /// A window's native side.
 #[derive(Clone, Copy, Default)]
@@ -39,22 +48,71 @@ thread_local! {
     static GPUI: RefCell<Option<AsyncApp>> = const { RefCell::new(None) };
     static STRIP: RefCell<Option<StripHandle>> = const { RefCell::new(None) };
     static LIST: RefCell<Option<ListHandle>> = const { RefCell::new(None) };
-    static NATIVE: [Cell<Native>; 2] = const { [const { Cell::new(Native { hwnd: HWND(std::ptr::null_mut()), proc: None, asked: false, placing: None }) }; 2] };
+    static CARD: RefCell<Option<CardHandle>> = const { RefCell::new(None) };
+    static NATIVE: [Cell<Native>; 3] = const { [const { Cell::new(Native { hwnd: HWND(std::ptr::null_mut()), proc: None, asked: false, placing: None }) }; 3] };
     /// What is on the strip, while it is to be seen.
     static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
+    /// The gauge the pointer is on, how far its middle is from the input window's left edge, and since when.
+    static OVER: RefCell<Option<(String, f32, Instant)>> = const { RefCell::new(None) };
+    /// What that gauge says, while it is to be seen.
+    static SAYS: RefCell<Option<Says>> = const { RefCell::new(None) };
+    static FOLD: Cell<Option<Fold>> = const { Cell::new(None) };
+    /// What was on the strip last, which it still shows as it goes.
+    static LAST: RefCell<Option<Shown>> = const { RefCell::new(None) };
     static LIST_OPEN: Cell<bool> = const { Cell::new(false) };
     static EVENTS: RefCell<VecDeque<StripEvent>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// How long the strip takes to come out of the input window's top as a panel goes, and to go into it.
+const COMES: Duration = Duration::from_millis(190);
+const GOES: Duration = Duration::from_millis(120);
+
+/// The strip coming out of the input window's top, or going into it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fold {
+    /// Its rectangle when all of it is there.
+    full: RECT,
+    comes: bool,
+    /// How much of it was there at the start.
+    from: f32,
+    began: Option<Instant>,
+}
+
+impl Fold {
+    fn gone(&self, now: Instant) -> f32 {
+        let lasts = if self.comes { COMES } else { GOES };
+        self.began.map_or(0.0, |b| (now.saturating_duration_since(b).as_secs_f32() / lasts.as_secs_f32()).min(1.0))
+    }
+
+    /// How much of it is there at `now`.
+    fn there(&self, now: Instant) -> f32 {
+        let end = if self.comes { 1.0 } else { 0.0 };
+        self.from + (end - self.from) * (1.0 - (1.0 - self.gone(now)).powi(3))
+    }
+
+    fn at(&self, now: Instant) -> RECT {
+        let high = ((self.full.bottom - self.full.top) as f32 * self.there(now)).round() as i32;
+        RECT { top: self.full.bottom - high.max(1), ..self.full }
+    }
 }
 
 struct Host;
 
 impl StripHost for Host {
     fn shown(&self) -> Option<Shown> {
-        SHOWN.with(|s| s.borrow().clone())
+        SHOWN.with(|s| s.borrow().clone()).or_else(|| FOLD.with(|f| f.get()).and_then(|_| LAST.with(|l| l.borrow().clone())))
+    }
+
+    fn folds(&self) -> Option<f32> {
+        FOLD.with(|f| f.get()).map(|f| f.there(Instant::now()))
     }
 
     fn list_open(&self) -> bool {
         LIST_OPEN.with(|l| l.get())
+    }
+
+    fn says(&self) -> Option<Says> {
+        SAYS.with(|s| s.borrow().clone())
     }
 
     fn still(&self) -> bool {
@@ -89,7 +147,7 @@ fn make(which: Which) {
         return;
     }
     set_native(which, |n| n.asked = true);
-    let failed = |e| log(&format!("strip: a window was not made ({e:#}); nothing shows over the input window"));
+    let failed = |e| log(&format!("strip: a window was not made ({e:#}); it does not show"));
     GPUI.with(|g| {
         let g = g.borrow();
         let Some(cx) = g.as_ref() else { return };
@@ -110,6 +168,14 @@ fn make(which: Which) {
                 }
                 Err(e) => failed(e),
             }),
+            Which::Card => ui::open_card(cx, Rc::new(Host), move |made| match made {
+                Ok(h) => {
+                    h.set_rounded(ready(which, h.hwnd()));
+                    CARD.with(|s| *s.borrow_mut() = Some(h));
+                    settle();
+                }
+                Err(e) => failed(e),
+            }),
         });
     });
 }
@@ -118,10 +184,14 @@ fn make(which: Which) {
 /// system rounds its corners.
 fn ready(which: Which, hwnd: isize) -> bool {
     let hwnd = HWND(hwnd as *mut _);
-    let under = if which == Which::Strip { handles().input } else { native(Which::Strip).hwnd };
+    let under = if which == Which::List { native(Which::Strip).hwnd } else { handles().input };
     // SAFETY: our own window on this thread; the procedure it had is kept and called for everything not taken here.
     unsafe {
-        let ours: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT = if which == Which::Strip { strip_proc } else { list_proc };
+        let ours: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT = match which {
+            Which::Strip => strip_proc,
+            Which::List => list_proc,
+            Which::Card => card_proc,
+        };
         let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ours as *const () as isize);
         set_native(which, |n| (n.hwnd, n.proc) = (hwnd, std::mem::transmute::<isize, WNDPROC>(old)));
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize;
@@ -143,11 +213,17 @@ unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     on_message(Which::List, hwnd, msg, wp, lp)
 }
 
+unsafe extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    on_message(Which::Card, hwnd, msg, wp, lp)
+}
+
 fn on_message(which: Which, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let n = native(which);
     // SAFETY: the procedure the window had, called with the message as it came.
     let gpui = |lp: LPARAM| unsafe { CallWindowProcW(n.proc, hwnd, msg, wp, lp) };
     match msg {
+        // The pointer goes through it, to the line it lies on.
+        WM_NCHITTEST if which == Which::Card => LRESULT(HTTRANSPARENT as isize),
         // The box keeps the keyboard, and the input window the activation.
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         // All of it is its client area, as of the input window.
@@ -164,8 +240,12 @@ fn on_message(which: Which, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 
 /// What is to stand over the input window: the plug-in's strip, unless something else has the window.
 pub(super) fn wanted(a: &App) -> Option<Shown> {
-    let free = a.surface.shown() != Some(Mode::History) && !a.plugins.is_open() && a.session.confirm().is_none();
-    if free { a.plugins.strip() } else { None }
+    if free(a) { a.plugins.strip() } else { None }
+}
+
+/// The input window is the launcher's own, with neither a panel nor a confirm step in it.
+fn free(a: &App) -> bool {
+    a.surface.shown() != Some(Mode::History) && !a.plugins.is_open() && a.session.confirm().is_none()
 }
 
 /// The room over the input window that the strip needs, in pixels.
@@ -180,12 +260,92 @@ pub(super) fn settle() {
     let changed = SHOWN.with(|s| {
         let mut s = s.borrow_mut();
         let changed = *s != wanted;
+        if s.is_some() && wanted.is_none() {
+            LAST.with(|l| *l.borrow_mut() = s.clone());
+        }
         *s = wanted;
         changed
     });
     follow();
     if changed {
         refresh();
+    }
+    settle_card();
+}
+
+/// The pointer came to a gauge that has a card, or to none.
+pub(super) fn over(gauge: Option<(String, f32)>) {
+    let changed = OVER.with(|o| {
+        let mut o = o.borrow_mut();
+        let same = match (&*o, &gauge) {
+            (Some((was, at, _)), Some((id, x))) => was == id && at == x,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            *o = gauge.map(|(id, x)| (id, x, Instant::now()));
+        }
+        !same
+    });
+    if changed {
+        settle_card();
+    }
+}
+
+/// What the gauge under the pointer says shows as it is now, or goes. Nothing while the app's state is in use.
+fn settle_card() {
+    let over = OVER.with(|o| o.borrow().clone());
+    if over.is_none() && SAYS.with(|s| s.borrow().is_none()) {
+        return;
+    }
+    let of = |a: &App| {
+        let (id, x, since) = over.as_ref()?;
+        let gauge = a.plugins.gauges().into_iter().find(|g| &g.plugin == id && g.card.is_some()).filter(|_| free(a) && a.session.text().is_empty())?;
+        Some((Says { gauge, since: *since }, *x))
+    };
+    let Some(now) = APP.with(|a| a.try_borrow().ok().map(|a| a.as_ref().and_then(of))) else { return };
+    let place = now.as_ref().and_then(|(says, x)| {
+        let (rect, work, dpi) = input_place()?;
+        Some(card_place(rect, work, dpi, *x, says.gauge.card.as_ref().map(ui::card_height)?))
+    });
+    let says = now.filter(|_| place.is_some()).map(|(says, _)| says);
+    if says.is_none() {
+        OVER.with(|o| *o.borrow_mut() = None);
+    }
+    let changed = SAYS.with(|s| s.replace(says.clone()) != says);
+    // Before it comes, or it would come as what it was last.
+    if changed {
+        if let Some(h) = CARD.with(|s| s.borrow().clone()) {
+            h.refresh();
+        }
+    }
+    if put(Which::Card, place) {
+        write_test_state();
+    }
+}
+
+/// Where what a gauge says goes, `high` high, for the gauge whose middle is `x` from the left edge of the input window at
+/// `input`: under the row, or over it where the work area ends.
+fn card_place(input: RECT, work: RECT, dpi: ft_launcher_core::placement::Dpi, x: f32, high: f32) -> RECT {
+    let px = |v: f32| (v * dpi.0 as f32 / 96.0).round() as i32;
+    let (wide, high) = (px(ui::CARD_WIDTH), px(high));
+    let left = (input.left + px(x) - wide / 2).min(input.right - px(CARD_RIGHT) - wide).max(input.left);
+    let under = input.top + px(ROW + CARD_OFF);
+    let top = if under + high <= work.bottom { under } else { input.top - px(CARD_OFF) - high };
+    RECT { left, top, right: left + wide, bottom: top + high }
+}
+
+/// The pointer is still on the gauge that says something: the input window does not hear of one that left it.
+fn look() {
+    let on = OVER.with(|o| o.borrow().as_ref().map(|(_, x, _)| *x)).is_some_and(|x| {
+        let (Some((r, _, dpi)), mut p) = (input_place(), POINT::default()) else { return false };
+        // SAFETY: reads the pointer's place.
+        let known = unsafe { GetCursorPos(&mut p) }.is_ok();
+        let px = |v: f32| (v * dpi.0 as f32 / 96.0).round() as i32;
+        known && (p.x - r.left - px(x)).abs() <= px(HALF_GAUGE) && (p.y - r.top - px(ROW / 2.0)).abs() <= px(HALF_GAUGE)
+    });
+    if !on {
+        over(None);
     }
 }
 
@@ -215,33 +375,93 @@ fn places(input: RECT, work: RECT, dpi: ft_launcher_core::placement::Dpi, list: 
     Some((strip, list))
 }
 
+/// The input window's rectangle, its monitor's work area and its DPI; `None` while it is hidden.
+fn input_place() -> Option<(RECT, RECT, ft_launcher_core::placement::Dpi)> {
+    let input = handles().input;
+    // SAFETY: plain queries of our own window.
+    unsafe {
+        let (rect, mut mi) = (glide::rests(), MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() });
+        let _ = GetMonitorInfoW(MonitorFromWindow(input, MONITOR_DEFAULTTONEAREST), &mut mi);
+        IsWindowVisible(input).as_bool().then(|| (rect, mi.rcWork, ft_launcher_core::placement::Dpi(GetDpiForWindow(input).max(96))))
+    }
+}
+
 /// The windows stand where the input window is now, or are hidden with it.
 pub(super) fn follow() {
-    let input = handles().input;
     let shown = SHOWN.with(|s| s.borrow().clone());
-    // SAFETY: plain queries of our own window.
-    let (visible, rect, work, dpi) = unsafe {
-        let (mut rect, mut mi) = (RECT::default(), MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() });
-        let _ = GetWindowRect(input, &mut rect);
-        let _ = GetMonitorInfoW(MonitorFromWindow(input, MONITOR_DEFAULTTONEAREST), &mut mi);
-        (IsWindowVisible(input).as_bool(), rect, mi.rcWork, GetDpiForWindow(input).max(96))
-    };
-    let Some(shown) = shown.filter(|_| visible) else { return hide() };
+    let place = input_place();
+    if place.is_none() {
+        over(None);
+    }
+    let Some((shown, (rect, work, dpi))) = shown.zip(place) else { return hide(place.is_some()) };
     if LIST_OPEN.with(|l| l.get()) && shown.strip.choice.is_none() {
         LIST_OPEN.with(|l| l.set(false));
     }
     let list = shown.strip.choice.as_ref().filter(|_| LIST_OPEN.with(|l| l.get())).map(ui::list_height);
-    let Some((strip, list)) = places(rect, work, ft_launcher_core::placement::Dpi(dpi), list) else { return hide() };
-    if put(Which::Strip, Some(strip)) | put(Which::List, list) {
+    let Some((strip, list)) = places(rect, work, dpi, list) else { return hide(false) };
+    if put_strip(Some(strip), true) | put(Which::List, list) {
         write_test_state();
     }
 }
 
-fn hide() {
+/// `seen`: the input window stays, and the strip goes into it.
+fn hide(seen: bool) {
     LIST_OPEN.with(|l| l.set(false));
-    if put(Which::List, None) | put(Which::Strip, None) {
+    if put(Which::List, None) | put_strip(None, seen) {
         write_test_state();
     }
+}
+
+/// The strip stands at `at`, or goes; whether it came or went. While a panel comes or goes it does so with it, as far as
+/// Windows is to animate that.
+fn put_strip(at: Option<RECT>, seen: bool) -> bool {
+    let hwnd = native(Which::Strip).hwnd;
+    // SAFETY: plain queries of our own window.
+    let is = unsafe {
+        let mut r = RECT::default();
+        (!hwnd.is_invalid() && IsWindowVisible(hwnd).as_bool() && GetWindowRect(hwnd, &mut r).is_ok()).then_some(r)
+    };
+    let (fold, now) = (FOLD.with(|f| f.get()), Instant::now());
+    // One whose frames do not come is as good as over.
+    let fold = fold.filter(|f| is.is_some() && f.began.is_none_or(|b| now.saturating_duration_since(b) < 4 * COMES));
+    let moves = seen && !hwnd.is_invalid() && crate::centre::animates();
+    let next = match (at, fold, is) {
+        _ if !moves => None,
+        (Some(full), Some(f), _) if f.comes => Some(Fold { full, ..f }),
+        (Some(full), Some(f), _) => Some(Fold { full, comes: true, from: f.there(now), began: Some(now) }),
+        (Some(full), None, None) if glide::is_on_its_way() => Some(Fold { full, comes: true, from: 0.0, began: None }),
+        (None, Some(f), _) if !f.comes => Some(f),
+        (None, Some(f), _) => Some(Fold { comes: false, from: f.there(now), began: Some(now), ..f }),
+        (None, None, Some(full)) => Some(Fold { full, comes: false, from: 1.0, began: None }),
+        _ => None,
+    };
+    FOLD.with(|f| f.set(next));
+    match next {
+        None => put(Which::Strip, at),
+        Some(f) if fold.is_none() => {
+            let came = put(Which::Strip, Some(f.at(now)));
+            refresh();
+            came || !f.comes
+        }
+        // Its frames move it.
+        Some(_) => false,
+    }
+}
+
+/// A frame of the strip's coming or going is on the screen.
+fn fold_on() {
+    let Some(mut fold) = FOLD.with(|f| f.get()) else { return };
+    let now = Instant::now();
+    fold.began.get_or_insert(now);
+    if fold.gone(now) >= 1.0 {
+        FOLD.with(|f| f.set(None));
+        put(Which::Strip, fold.comes.then_some(fold.full));
+        refresh();
+        return write_test_state();
+    }
+    FOLD.with(|f| f.set(Some(fold)));
+    put(Which::Strip, Some(fold.at(now)));
+    glide::draw_now(native(Which::Strip).hwnd);
 }
 
 /// Shows the window at `at`, or hides it; whether that made it come or go.
@@ -269,7 +489,9 @@ fn put(which: Which, at: Option<RECT>) -> bool {
         if !was {
             let _ = ShowWindow(n.hwnd, SW_SHOWNA);
             // It may have been drawn long ago.
-            refresh();
+            if which != Which::Card {
+                refresh();
+            }
             let _ = UpdateWindow(n.hwnd);
         }
     }
@@ -305,6 +527,8 @@ pub(super) fn drain() {
                     refresh();
                 }
             }
+            StripEvent::Frame => fold_on(),
+            StripEvent::Looked => look(),
             StripEvent::Did { plugin, act } => {
                 if let Act::Pressed { button } = &act {
                     trace(|| format!("strip: {button} of {plugin} pressed"));
@@ -333,7 +557,7 @@ pub(super) fn state() -> String {
     };
     let line = |name: &str, r: Option<RECT>| r.map_or(String::new(), |r| format!("{name}\t{}\t{}\t{}\t{}\n", r.left, r.top, r.right - r.left, r.bottom - r.top));
     let says = SHOWN.with(|s| s.borrow().as_ref().map_or(String::new(), |s| format!("strip_says\t{}\t{}\n", s.strip.title, s.strip.text)));
-    line("strip", rect(Which::Strip)) + &line("strip_list", rect(Which::List)) + &says
+    line("strip", rect(Which::Strip)) + &line("strip_list", rect(Which::List)) + &line("gauge_card", rect(Which::Card)) + &says
 }
 
 #[cfg(test)]
@@ -353,5 +577,31 @@ mod tests {
         assert!(places(input(119), work, Dpi(144), None).is_none());
         let (_, list) = places(input(1200), work, Dpi(144), Some(340.0)).unwrap();
         assert_eq!(list.unwrap().bottom, 1400, "no further than the work area");
+    }
+
+    #[test]
+    fn the_strip_goes_into_the_input_window_s_top_and_comes_out_of_it() {
+        let (full, t) = (RECT { left: 800, top: 160, right: 1760, bottom: 268 }, Instant::now());
+        let goes = Fold { full, comes: false, from: 1.0, began: Some(t) };
+        assert_eq!((goes.at(t), goes.there(t + GOES)), (full, 0.0));
+        let half = goes.at(t + GOES / 2);
+        assert!(half.top > full.top && half.bottom == full.bottom, "{half:?}");
+        let back = Fold { comes: true, from: goes.there(t + GOES / 2), began: Some(t + GOES / 2), ..goes };
+        assert_eq!((back.at(t + GOES / 2), back.at(t + GOES + COMES)), (half, full));
+    }
+
+    #[test]
+    fn what_a_gauge_says_hangs_under_it() {
+        let work = RECT { left: 0, top: 0, right: 2560, bottom: 1400 };
+        let input = |top| RECT { left: 800, top, right: 1760, bottom: top + 72 };
+        let at = |top, x| {
+            let r = card_place(input(top), work, Dpi(144), x, 100.0);
+            assert_eq!((r.right - r.left, r.bottom - r.top), ((ui::CARD_WIDTH * 1.5) as i32, 150));
+            (r.left, r.top)
+        };
+        assert_eq!(at(280, 400.0), (800 + 600 - 198, 280 + 75), "its middle under the gauge's, the row and a gap down");
+        assert_eq!(at(280, 612.0), (1760 - 12 - 396, 355), "not past the window's end");
+        assert_eq!(at(280, 20.0).0, 800);
+        assert_eq!(at(1250, 400.0).1, 1250 - 3 - 150, "over the row where there is no room under it");
     }
 }

@@ -62,6 +62,7 @@ use crate::theme::Theme;
 mod dials;
 mod menu;
 mod parts;
+mod sound;
 mod spots;
 
 /// The panel's inner margin and the gap between a column's children.
@@ -163,6 +164,8 @@ pub struct PanelScene {
     pub notice: Option<Notice>,
     /// A large panel: how high it may be under the input row, in logical units, where the window is.
     pub room: Option<f32>,
+    /// What the panel is at least high, in logical units, where its cards fill what is left ([`Kind::Dials`]'s `stays`).
+    pub least: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,7 +190,15 @@ pub enum PanelEvent {
 pub fn wanted_height(scene: &PanelScene) -> f32 {
     let actions = scene.tree.actions().map_or(0, |(_, all)| all.len());
     let least = if actions > 1 || has_select(&scene.tree.root) { MENU_ROOM } else { 0.0 };
-    height_with(scene, list_rows(scene)).max(least)
+    height_with(scene, list_rows(scene)).max(least).max(if stays(&scene.tree.root) { scene.least } else { 0.0 })
+}
+
+/// Whether the tree is to be as high as the one before it.
+pub fn stays(node: &Node) -> bool {
+    match &node.kind {
+        Kind::Column { children } | Kind::Row { children } => children.iter().any(stays),
+        kind => matches!(kind, Kind::Dials { stays: true, .. }),
+    }
 }
 
 /// The same for what is there alone, with lists of at most `rows` rows.
@@ -520,6 +531,8 @@ pub(crate) struct Panel {
     started: Instant,
     /// The rings of the dials, on their way to what the tree says.
     turns: HashMap<String, dials::Turn>,
+    /// How loud what each slider is for is drawn.
+    sounds: sound::Sounds,
 }
 
 impl Panel {
@@ -541,6 +554,7 @@ impl Panel {
             images: Vec::new(),
             started: Instant::now(),
             turns: HashMap::new(),
+            sounds: sound::Sounds::default(),
         }
     }
 
@@ -621,9 +635,15 @@ impl Panel {
         self.menu = None;
         self.documents.clear();
         self.turns.clear();
+        self.sounds.clear();
         self.scroll = ScrollHandle::new();
         self.drawn.borrow_mut().clear();
         self.tree = None;
+    }
+
+    /// When the panel is to be drawn again for what can be heard.
+    pub(crate) fn sound_pace(&self, still: bool) -> Option<std::time::Duration> {
+        self.sounds.pace(still)
     }
 
     /// The id of the panel's control that has the focus, if the focus is in the panel.
@@ -718,6 +738,7 @@ impl Panel {
         }
         // Sliders: as the fields, and one the pointer holds stays under it, unless it no longer goes there.
         self.slides.retain(|id, _| scales.contains_key(id));
+        self.sounds.keep(&scales.keys().collect());
         if self.drag.as_ref().is_some_and(|d| !scales.get(&d.id).is_some_and(|s| s.enabled && self.slides.get(&d.id).is_some_and(|slide| s.reaches(slide.value)))) {
             self.drag = None;
         }
@@ -1385,7 +1406,10 @@ impl Panel {
                 *animate |= tiles.iter().any(|t| t.state == TileState::Busy);
                 self.gallery(&node.id, tiles, *columns, chosen, scene, host, look, window, cx)
             }
-            Kind::Dials { dials, .. } => self.dials(&node.id, dials, scene, host, look, window, cx, animate),
+            Kind::Dials { dials, stays } => {
+                let more = if *stays { (scene.least - height_with(scene, LIST_ROWS)).max(0.0) } else { 0.0 };
+                self.dials(&node.id, dials, more, scene, host, look, window, cx, animate)
+            }
             Kind::List { rows } => self.list(&node.id, rows, scene, host, look, window, cx),
             Kind::Progress { value } => {
                 let track = div().w_full().h(px(PROGRESS_HEIGHT)).relative().rounded_full().overflow_hidden().bg(t.blank);
@@ -1397,13 +1421,14 @@ impl Panel {
                     }
                 }
             }
-            Kind::Slider { min, max, shown, unit, enabled, .. } => {
+            Kind::Slider { min, max, shown, unit, enabled, sounds, .. } => {
                 let Some(slide) = self.slides.get(&node.id) else { return div().into_any_element() };
                 let (part, value) = (slide.scale.part(slide.value) as f32, slide.value);
                 let handle = self.handles.get(&node.id).cloned();
                 let focused = handle.as_ref().is_some_and(|h| h.is_focused(window));
                 let colour: Hsla = if *enabled { look.accent } else { t.disabled.into() };
                 let (host, id) = (host.clone(), node.id.clone());
+                let waves = self.sounds.waves(&node.id, *sounds, part, colour.opacity(if t.high_contrast { 1.0 } else { 0.5 }), look.still);
                 let mut track = div()
                     .id(ElementId::Name(SharedString::from(format!("ft-plugin-slider-{}", node.id))))
                     .relative()
@@ -1413,6 +1438,7 @@ impl Panel {
                     .flex()
                     .items_center()
                     .child(recorder(self.drawn.clone(), track_of(&node.id)))
+                    .children(waves)
                     .child(
                         div().relative().w_full().h(px(PROGRESS_HEIGHT)).rounded_full().overflow_hidden().bg(t.blank).child(div().absolute().left_0().top_0().h_full().w(relative(part)).rounded_full().bg(colour)),
                     )
@@ -2019,7 +2045,7 @@ mod tests {
         assert_eq!(told("alt-f4", false), None);
         let other = Tree { root: node("d", Kind::Divider) };
         assert_eq!(for_window(&press("up", false), true, &other), None);
-        let scene = PanelScene { tree: Rc::new(tree(false)), pictures: vec![], notice: None, room: None };
+        let scene = PanelScene { tree: Rc::new(tree(false)), pictures: vec![], notice: None, room: None, least: 0.0 };
         assert_eq!(wanted_height(&scene), 300.0);
     }
 
@@ -2049,7 +2075,7 @@ mod tests {
 
     #[test]
     fn the_wanted_height_adds_the_column_and_takes_the_tallest_of_a_row() {
-        let scene = |root: Node| PanelScene { tree: Rc::new(Tree { root }), pictures: vec![], notice: None, room: None };
+        let scene = |root: Node| PanelScene { tree: Rc::new(Tree { root }), pictures: vec![], notice: None, room: None, least: 0.0 };
         let one = scene(node("b", Kind::Button { label: "x".into(), enabled: true, strong: false }));
         assert_eq!(wanted_height(&one), 2.0 * PAD + BUTTON_HEIGHT);
         let column = scene(node("c", Kind::Column { children: vec![node("b", Kind::Button { label: "x".into(), enabled: true, strong: false }), node("d", Kind::Divider)] }));
@@ -2085,7 +2111,7 @@ mod tests {
 
     #[test]
     fn a_panel_with_a_menu_has_room_for_it() {
-        let scene = |children| PanelScene { tree: Rc::new(Tree { root: node("root", Kind::Column { children }) }), pictures: vec![], notice: None, room: None };
+        let scene = |children| PanelScene { tree: Rc::new(Tree { root: node("root", Kind::Column { children }) }), pictures: vec![], notice: None, room: None, least: 0.0 };
         let action = |id: &str| ui::Action { id: id.into(), label: String::new(), shortcut: String::new(), enabled: true, danger: false };
         let bar = |n: usize| node("do", Kind::Actions { actions: (0..n).map(|i| action(&i.to_string())).collect() });
         let button = || node("b", Kind::Button { label: "x".into(), enabled: true, strong: false });

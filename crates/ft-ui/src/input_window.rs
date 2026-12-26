@@ -139,6 +139,8 @@ impl Shown {
     }
 }
 
+pub use crate::centre::Travel;
+
 /// Everything one frame draws below and beside the input box.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
@@ -164,6 +166,8 @@ pub struct Scene {
     /// A panel is open under these lines (a confirm step's) and comes back after them: what the person typed and
     /// chose in it is kept.
     pub covered: bool,
+    /// The window is on its way to another size: what is under the row is drawn at the size it ends with, and comes up.
+    pub travel: Option<Travel>,
 }
 
 /// A key the window hands to the host instead of the input box.
@@ -217,10 +221,15 @@ pub enum InputEvent {
     LogoClicked,
     /// A gauge of this plug-in was clicked.
     GaugeClicked(String),
+    /// The pointer is on this plug-in's gauge, whose middle is this far from the window's left edge, or on none that has a
+    /// card ([`Gauge::card`]). Told again while it moves there.
+    GaugeOver(Option<(String, f32)>),
     /// A click on the chip's ×.
     ChipClosed,
     /// A frame that drew these was put on the screen.
     Presented(Shown),
+    /// A frame drawn while the window is on its way ([`Scene::travel`]) is on the screen: time for the next.
+    Frame,
     /// The person did something in the plug-in's panel.
     Panel(PanelEvent),
 }
@@ -259,6 +268,8 @@ struct Shared {
     over: Cell<Option<usize>>,
     /// The gauge under the pointer.
     gauge: Cell<Option<usize>>,
+    /// The last [`InputEvent::GaugeOver`] had one.
+    gauge_told: Cell<bool>,
     drag: Cell<Option<Drag>>,
     /// An icon was dragged since the right button went down: letting that go opens no menu, whichever is let go first.
     no_menu: Cell<bool>,
@@ -1051,6 +1062,10 @@ impl Render for InputWindow {
                 }
             }
         }
+        if scene.travel.is_some() {
+            let host = self.host.clone();
+            window.on_next_frame(move |_, _| host.event(InputEvent::Frame));
+        }
         let panel = scene.panel.as_ref().map(|p| self.panel.render(p, scene.still, &self.host, &t, window, cx));
         let width = f32::from(client.width);
         if std::mem::replace(&mut self.pins_stamp, scene.pins_stamp) != scene.pins_stamp {
@@ -1113,7 +1128,14 @@ impl Render for InputWindow {
         let (gauge_count, row_place) = (gauges.len(), (width, MARGIN, INPUT_HEIGHT));
         let gauge = gauge::under(window.mouse_position(), gauge_count, row_place).filter(|_| lights);
         self.shared.gauge.set(gauge);
-        let gauge_says = gauge.and_then(|k| Some((k, gauges.get(k)?.text.clone()))).filter(|(_, says)| !says.is_empty());
+        // What each says that has a card is in a window of its own.
+        let with_card: Vec<Option<(String, f32)>> = gauges.iter().enumerate().map(|(k, g)| g.card.is_some().then(|| (g.plugin.clone(), gauge::middle(k, gauge_count, width, MARGIN)))).collect();
+        let on_card = gauge.and_then(|k| with_card.get(k)?.clone());
+        if on_card.is_some() || self.shared.gauge_told.get() {
+            self.shared.gauge_told.set(on_card.is_some());
+            self.host.event(InputEvent::GaugeOver(on_card));
+        }
+        let gauge_says = gauge.and_then(|k| gauges.get(k).filter(|g| g.card.is_none()).map(|g| (k, g.text.clone()))).filter(|(_, says)| !says.is_empty());
         // Under the row, or in it where the window is the row alone.
         let below = f32::from(client.height) >= INPUT_HEIGHT + LINE_HEIGHT;
         let gauge_card = gauge_says.as_ref().filter(|_| below).map(|(k, says)| gauge::card(says, (*k, gauges.len()), (width, MARGIN, INPUT_HEIGHT + GAUGE_CARD_OFF), &t, window));
@@ -1125,7 +1147,7 @@ impl Render for InputWindow {
             (None, Some(says), _) => Some(bar::hint(&t, "", &says, None, spare.max(0.0))),
             (None, None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref(), widest.min(spare).max(0.0))),
         };
-        let moving = gauges.iter().filter_map(|g| glow::pace(g.glow, scene.still)).chain(scene.panel.as_ref().and_then(|p| glows(&p.tree.root, scene.still))).min();
+        let moving = gauges.iter().filter_map(|g| glow::pace(g.glow, scene.still)).chain(scene.panel.as_ref().and_then(|p| glows(&p.tree.root, scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.sound_pace(scene.still))).min();
         if let Some(after) = moving {
             self.glow_on(after, cx);
         }
@@ -1183,7 +1205,7 @@ impl Render for InputWindow {
                         host.event(InputEvent::Scrolled(lines));
                     }
                 });
-                let (moved, at, rows) = (shared.clone(), line_at.clone(), rows_for_place.clone());
+                let (moved, at, rows, over_host) = (shared.clone(), line_at.clone(), rows_for_place.clone(), mouse_host.clone());
                 window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, _| {
                     if phase != DispatchPhase::Capture {
                         return;
@@ -1193,6 +1215,9 @@ impl Render for InputWindow {
                     again |= moved.over.replace(over) != over;
                     let gauge = gauge::under(e.position, gauge_count, row_place);
                     again |= moved.gauge.replace(gauge) != gauge;
+                    if let Some(on) = gauge.filter(|_| !again).and_then(|k| with_card.get(k)?.clone()) {
+                        over_host.event(InputEvent::GaugeOver(Some(on)));
+                    }
                     if e.pressed_button == Some(MouseButton::Left) {
                         again |= moved.see(e.position, &rows);
                     } else {
@@ -1277,25 +1302,30 @@ impl Render for InputWindow {
             .child(glass::ground(&t))
             .child(mouse)
             .child(input_row)
-            .children(panel)
-            .children(lines.iter().enumerate().map(|(k, l)| {
-                let frames = self.frames.clone();
-                let frame = canvas(
-                    move |bounds, _, _| {
-                        if let Some(f) = frames.borrow_mut().get_mut(k) {
-                            *f = bounds;
-                        }
-                    },
-                    |_, _, _, _| (),
-                );
-                div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().child(line(l, &t, lights, scale, width)).child(frame.absolute().top_0().left_0().size_full())
-            }))
-            .children(listing::bar(
-                extent,
-                INPUT_HEIGHT + lines.len().saturating_sub(extent.shown) as f32 * LINE_HEIGHT,
-                extent.shown as f32 * LINE_HEIGHT,
-                &t,
-            ))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .map(|d| match scene.travel {
+                        Some(to) => d.flex_none().w(px(to.width_px as f32 / scale)).h(px((to.height_px as f32 / scale - INPUT_HEIGHT).max(0.0))).opacity(to.seen),
+                        None => d.flex_1().min_h_0(),
+                    })
+                    .children(panel)
+                    .children(lines.iter().enumerate().map(|(k, l)| {
+                        let frames = self.frames.clone();
+                        let frame = canvas(
+                            move |bounds, _, _| {
+                                if let Some(f) = frames.borrow_mut().get_mut(k) {
+                                    *f = bounds;
+                                }
+                            },
+                            |_, _, _, _| (),
+                        );
+                        div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().child(line(l, &t, lights, scale, width)).child(frame.absolute().top_0().left_0().size_full())
+                    })),
+            )
+            .children(scene.travel.is_none().then(|| listing::bar(extent, INPUT_HEIGHT + lines.len().saturating_sub(extent.shown) as f32 * LINE_HEIGHT, extent.shown as f32 * LINE_HEIGHT, &t)).flatten())
             .children(gauge_card)
             // The window's edge is drawn over the picture and takes no room: the input row and the lines are where
             // 01's placement puts them, whole.
@@ -1848,7 +1878,7 @@ mod tests {
         let host = PanelHost::open(Tree { root: Node { id: "t".into(), kind: Kind::Divider } });
         let gauge = |k: usize| {
             let rings = [100, 38, 0].map(|value| Ring { value, level: Level::Warning })[..k.min(2)].to_vec();
-            Gauge { plugin: format!("p{k}"), icon: None, rings, text: "每周剩 25%，周三重置".repeat(k), badge: "甲".repeat(k % 3), glow: (k > 0).then(|| Glow { step: k.min(3) as u8, left: 24, of: 72, look: LOOKS[k] }) }
+            Gauge { plugin: format!("p{k}"), icon: None, rings, text: "每周剩 25%，周三重置".repeat(k), badge: "甲".repeat(k % 3), glow: (k > 0).then(|| Glow { step: k.min(3) as u8, left: 24, of: 72, look: LOOKS[k] }), card: None }
         };
         *host.gauges.borrow_mut() = (0..5).map(gauge).collect();
         let (shared, _, window) = window(cx, host.clone());
@@ -2153,12 +2183,15 @@ mod tests {
         covered: Cell<bool>,
         /// There is no room for the plug-in's own window.
         no_room: Cell<bool>,
+        travel: Cell<Option<Travel>>,
+        /// How high the tree before it stood.
+        least: Cell<f32>,
         events: RefCell<Vec<InputEvent>>,
     }
 
     impl PanelHost {
         fn open(tree: Tree) -> Rc<PanelHost> {
-            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), pictures: RefCell::default(), gauges: RefCell::default(), covered: Cell::new(false), no_room: Cell::new(false), events: RefCell::new(Vec::new()) })
+            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), pictures: RefCell::default(), gauges: RefCell::default(), covered: Cell::new(false), no_room: Cell::new(false), travel: Cell::new(None), least: Cell::new(0.0), events: RefCell::new(Vec::new()) })
         }
 
         /// The panel's events told since the last call.
@@ -2186,7 +2219,8 @@ mod tests {
                 still: false,
                 shown: Shown::default(),
                 covered,
-                panel: tree.map(|tree| PanelScene { tree, pictures: self.pictures.borrow().clone(), notice: None, room: None }),
+                travel: self.travel.get(),
+                panel: tree.map(|tree| PanelScene { tree, pictures: self.pictures.borrow().clone(), notice: None, room: None, least: self.least.get() }),
             }
         }
 
@@ -2596,6 +2630,70 @@ mod tests {
             let last = drawn(&format!("d/{}", ["p", "q", "r"][n - 1]), cx);
             assert!(right.left() > last.left() && right.right() < last.right(), "{n}: {right:?} in {last:?}");
         }
+    }
+
+    /// A card that is about one of those before it has the height they had.
+    #[gpui::test]
+    fn a_card_that_stays_fills_the_height_there_was(cx: &mut TestAppContext) {
+        let tree = |stays| Tree { root: node("d", Kind::Dials { dials: vec![pui::Dial { id: "a".into(), title: "x".into(), ..pui::Dial::default() }], stays }) };
+        let host = PanelHost::open(tree(false));
+        host.least.set(330.0);
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let high = |cx: &mut TestAppContext| f32::from(view.read_with(cx, |v, _| v.panel.drawn("d/a")).unwrap().size.height);
+        let own = high(cx);
+        assert!(own < 200.0, "{own}");
+        *host.tree.borrow_mut() = Some(Rc::new(tree(true)));
+        redraw(cx, &view, window);
+        assert_eq!(high(cx), 330.0 - 2.0 * crate::plugin_panel::PAD - 2.0, "inside its one pixel edge");
+        assert_eq!(crate::plugin_panel::wanted_height(&host.scene(0, 0, 1.0).panel.unwrap()), 330.0);
+    }
+
+    /// While the window is on its way what is in it has the place it ends with, and each frame is told.
+    #[gpui::test]
+    fn what_is_in_a_window_on_its_way_is_laid_out_once(cx: &mut TestAppContext) {
+        let button = Node { id: "b".into(), kind: Kind::Progress { value: Some(0.5) } };
+        let host = PanelHost::open(Tree { root: node("c", Kind::Column { children: vec![button.clone(), Node { id: "d".into(), kind: Kind::Dials { dials: vec![pui::Dial { id: "a".into(), title: "x".into(), ..pui::Dial::default() }], stays: false } }] }) });
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let size_to = |w: f32, h: f32, cx: &mut TestAppContext| {
+            gpui::VisualTestContext::from_window(window, cx).simulate_resize(size(px(w), px(h)));
+            redraw(cx, &view, window);
+            view.read_with(cx, |v, _| v.panel.drawn("d/a")).unwrap()
+        };
+        let there = size_to(980.0, 600.0, cx);
+        assert!(!host.events.borrow().contains(&InputEvent::Frame));
+        let scale = cx.update_window(window, |_, window, _| window.scale_factor()).unwrap();
+        host.travel.set(Some(Travel { width_px: (980.0 * scale) as i32, height_px: (600.0 * scale) as i32, seen: 0.4 }));
+        assert_eq!([size_to(640.0, 120.0, cx), size_to(800.0, 400.0, cx)], [there, there]);
+        cx.update_window(window, |_, window, cx| window.simulate_next_frame(cx)).unwrap();
+        assert!(host.events.borrow().contains(&InputEvent::Frame));
+    }
+
+    /// What a gauge says that has a card is the host's to show: it is told which and where, again while the pointer moves
+    /// there, and once when it is on none any more.
+    #[gpui::test]
+    fn a_gauge_with_a_card_is_told_while_the_pointer_is_on_it(cx: &mut TestAppContext) {
+        let host = PanelHost::open(Tree { root: node("t", Kind::Divider) });
+        *host.tree.borrow_mut() = None;
+        let gauge = |k: usize| Gauge { plugin: format!("p{k}"), icon: None, rings: vec![], text: "说明".into(), badge: String::new(), glow: None, card: (k == 1).then(Default::default) };
+        *host.gauges.borrow_mut() = (0..2).map(gauge).collect();
+        let (_, _, window) = window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        cx.simulate_resize(size(px(640.0), px(400.0)));
+        cx.run_until_parked();
+        let at = ["ft-gauge-0", "ft-gauge-1"].map(|n| cx.debug_bounds(n).expect("a gauge").center());
+        let mut to = |p: gpui::Point<Pixels>| {
+            cx.simulate_mouse_move(p, None, Modifiers::none());
+            cx.run_until_parked();
+            let told = std::mem::take(&mut *host.events.borrow_mut()).into_iter().filter_map(|e| if let InputEvent::GaugeOver(on) = e { Some(on) } else { None }).collect::<Vec<_>>();
+            (told, cx.debug_bounds("ft-gauge-says").is_some())
+        };
+        to(point(px(100.0), px(200.0)));
+        assert_eq!(to(at[0]), (vec![], true), "it has none: said here");
+        let on = Some(("p1".to_string(), f32::from(at[1].x)));
+        assert!(matches!(to(at[1]), (told, false) if told.last() == Some(&on)));
+        assert!(matches!(to(at[1] + point(px(3.0), px(2.0))), (told, false) if told.last() == Some(&on)));
+        assert_eq!(to(point(px(100.0), px(200.0))), (vec![None], false));
+        assert_eq!(to(point(px(120.0), px(200.0))), (vec![], false));
     }
 
     /// Cards of one name in two components turn each to its own number, and a ring that went is forgotten.

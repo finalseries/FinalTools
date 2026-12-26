@@ -2115,6 +2115,8 @@ struct Open {
     /// is at work.
     busy: usize,
     tree: Option<Rc<Tree>>,
+    /// How high the last tree wanted the panel that was not to stay as high as another ([`plugin_panel::stays`]).
+    stood: f32,
     /// The plug-in's window that tree is.
     own: Option<Hosted>,
     /// The number of the tree on screen.
@@ -2375,6 +2377,11 @@ impl Plugins {
         self.open.is_some()
     }
 
+    /// Whether the open panel's plug-in runs and has shown nothing yet.
+    pub fn is_starting(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.calls.is_some() && o.tree.is_none())
+    }
+
     /// Whether the program must not restart on its own now. An open panel counts with the window hidden too: only the
     /// person closes it, at work or not. Closing one may leave its thread or I/O running beyond the last visible frame.
     /// A plug-in with windows of its own counts while it runs, since the person may have work in one; one kept in the
@@ -2628,6 +2635,7 @@ impl Plugins {
             books,
             busy: 1,
             tree: None,
+            stood: 0.0,
             own: None,
             tree_number: 0,
             input: rest.to_string(),
@@ -2899,7 +2907,7 @@ impl Plugins {
         let Some(tree) = open.tree.clone().filter(|t| !t.is_window() || self.window().is_some()) else {
             let text = if open.calls.is_some() && open.tree.is_none() { STARTING } else { "" };
             let root = Node { id: "starting".into(), kind: Kind::Text { text: text.into(), style: TextStyle::Hint } };
-            return Some(PanelScene { tree: Rc::new(Tree { root }), pictures: Vec::new(), notice: open.notice.clone(), room: None });
+            return Some(PanelScene { tree: Rc::new(Tree { root }), pictures: Vec::new(), notice: open.notice.clone(), room: None, least: 0.0 });
         };
         let mut pictures = Vec::new();
         collect_pictures(&tree.root, &mut |k| {
@@ -2913,7 +2921,7 @@ impl Plugins {
                 }
             }
         });
-        Some(PanelScene { tree, pictures, notice: open.notice.clone(), room: None })
+        Some(PanelScene { tree, pictures, notice: open.notice.clone(), room: None, least: open.stood })
     }
 
     /// The plug-in's own window that is the open panel, if it is one, and still there.
@@ -2924,6 +2932,17 @@ impl Plugins {
     /// Whether the open panel's plug-in asked for a large one, from the moment it opens.
     pub fn is_large(&self) -> bool {
         self.open_plugin().is_some_and(|p| p.large)
+    }
+
+    /// A tree came: how high it wants the panel is remembered, for one after it that is to stay as high.
+    fn stand(&mut self) {
+        let of_its_own = |t: &Rc<Tree>| !plugin_panel::stays(&t.root);
+        if self.open.as_ref().and_then(|o| o.tree.as_ref()).is_some_and(of_its_own) {
+            let high = self.panel_height(None).unwrap_or(0.0);
+            if let Some(open) = self.open.as_mut() {
+                open.stood = high;
+            }
+        }
     }
 
     /// The height the open panel asks for under the input row, in logical units; a large one has `room` for it.
@@ -3186,6 +3205,7 @@ impl Plugins {
                 open.tree = Some(Rc::new(tree));
                 open.own = own;
                 open.tree_number = number;
+                self.stand();
                 // The dropped files the tree shows as pictures are decoded on the I/O thread, once each.
                 self.want_pictures();
             }
@@ -8293,7 +8313,6 @@ fn start_index() {
         // One nobody asked for is on its way: it is the person's from here on.
         if l.job == Some(Job::Index) && std::mem::take(&mut l.auto.step) {
             l.auto.again = l.job_stop.load(Ordering::SeqCst);
-            l.outcome = None;
             return None;
         }
         if let Err(why) = may_connect(l) {
@@ -8302,7 +8321,6 @@ fn start_index() {
         }
         let (releases, key) = (l.releases.clone()?, l.key?);
         l.job = Some(Job::Index);
-        l.outcome = None;
         Some((releases, l.user_agent.clone(), key, l.mailbox.clone(), l.cancel.clone(), new_stop(l), l.hwnd))
     })
     .flatten() else {
@@ -8616,7 +8634,11 @@ pub(super) fn current() -> Option<PluginsNow> {
 pub(super) fn act(a: PluginsAct) -> PluginsNow {
     match a {
         PluginsAct::Shot(on) => super::shot::launcher::switch(on),
-        PluginsAct::Refresh => start_index(),
+        PluginsAct::Refresh => {
+            with_live(|l| l.outcome = None);
+            start_index();
+        }
+        PluginsAct::Renew => start_index(),
         PluginsAct::Look(of) => look(of),
         PluginsAct::Open(id) => {
             #[cfg(not(test))]

@@ -35,6 +35,9 @@ const FOOT_APART: f32 = 7.0;
 /// How long a ring turns to a new number.
 const TURN: f32 = 0.7;
 const PALE: f32 = 0.55;
+/// The rings of one card alone where the panel is high, and what is then left over and under them together.
+const LARGE: f32 = 172.0;
+const ROOMY: f32 = 36.0;
 
 /// A ring on its way from one number to another.
 pub(super) struct Turn {
@@ -150,18 +153,19 @@ fn number_colour(level: Level, t: &Theme) -> Hsla {
 
 impl Panel {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn dials(&mut self, id: &str, dials: &[Dial], scene: &PanelScene, host: &std::rc::Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>, animate: &mut bool) -> AnyElement {
+    pub(super) fn dials(&mut self, id: &str, dials: &[Dial], more: f32, scene: &PanelScene, host: &std::rc::Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>, animate: &mut bool) -> AnyElement {
         let lies = dials.len() <= LYING;
-        let high = height(dials);
-        let cards: Vec<AnyElement> = dials.iter().map(|d| self.dial(id, d, dials.len(), lies, scene, host, look, window, cx, animate).h(px(high)).into_any_element()).collect();
+        let high = height(dials) + more;
+        let cards: Vec<AnyElement> = dials.iter().map(|d| self.dial(id, d, (dials.len(), high), lies, scene, host, look, window, cx, animate).h(px(high)).into_any_element()).collect();
         div().w_full().grid().grid_cols(dials.len().max(1) as u16).gap(px(GAP)).children(cards).into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dial(&mut self, id: &str, dial: &Dial, count: usize, lies: bool, scene: &PanelScene, host: &std::rc::Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>, animate: &mut bool) -> Div {
+    fn dial(&mut self, id: &str, dial: &Dial, (count, high): (usize, f32), lies: bool, scene: &PanelScene, host: &std::rc::Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>, animate: &mut bool) -> Div {
         let t = &look.t;
         let secondary = Hsla::from(t.secondary);
-        let side = side(count);
+        // One alone in a high panel has larger rings.
+        let side = if count == 1 { (high - 2.0 * AROUND - ROOMY).clamp(side(count), LARGE) } else { side(count) };
         let line = side * 0.07;
         let parts: Vec<(f32, Hsla)> = dial.rings.iter().enumerate().map(|(k, r)| (self.turned(ring_of(id, &dial.id, k), r.value, look.still, animate), gauge::colour(r.level, t))).collect();
         let sign = side * if parts.len() > 1 { 0.3 } else { 0.36 };
