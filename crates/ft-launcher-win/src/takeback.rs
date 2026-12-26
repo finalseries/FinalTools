@@ -97,6 +97,9 @@ static TARGET: AtomicIsize = AtomicIsize::new(0);
 static RELAY: AtomicU32 = AtomicU32::new(0);
 /// A tap of the Win key is kept from the system, and the launcher told. Written by the launcher's thread, read by the hook's.
 static TAPS: AtomicBool = AtomicBool::new(false);
+/// The person has a Win key down, by the events the hook saw. After a tap this is so at once, while the system may still have the
+/// key as down until it has worked off the release that was put in. Written by the hook's thread, read by the launcher's.
+static WIN_HELD: AtomicBool = AtomicBool::new(false);
 /// The relay key's press was stopped: its release is to be stopped as well.
 static STOPPED: AtomicBool = AtomicBool::new(false);
 /// The main keys that were kept and are down; more than one only when the combination changed meanwhile. One list for
@@ -210,6 +213,12 @@ fn others_down(win: u16) -> bool {
     [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].into_iter().any(|vk| vk.0 != win && is_down(vk))
 }
 
+/// The person is at something else than the tap that was kept: a Win key is down again (`win_held`, [`WIN_HELD`]), or another
+/// modifier is. The system's word on the Win key is not asked, as it may be from before the release of the tap.
+fn busy(win_held: bool, down: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
+    win_held || [VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(down)
+}
+
 /// One key event of the hook's own about the Win key, which the hook lets by.
 fn masked_key(vk: u32, scan: u32, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
@@ -221,7 +230,7 @@ fn masked_key(vk: u32, scan: u32, flags: KEYBD_EVENT_FLAGS) -> INPUT {
 /// A tap that was kept, and is the system's after all: Win goes down and up once more, and Start opens. Not while the Win key or
 /// another modifier is down again: the person is at something else.
 pub fn give_tap() {
-    if others_down(0) {
+    if busy(WIN_HELD.load(Ordering::Relaxed), is_down) {
         return;
     }
     let win = u32::from(VK_LWIN.0);
@@ -302,6 +311,7 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let mut win = WIN.get();
         let tap = wintap::judge(&mut win, vk, down, Instant::now(), || is_down(VIRTUAL_KEY(vk)), || others_down(vk));
         WIN.set(win);
+        WIN_HELD.store(win.is_some(), Ordering::Relaxed);
         if tap && TAPS.load(Ordering::Relaxed) && !ENDING.get() && release_masked(event) {
             tell(TAPPED);
             return LRESULT(1);
@@ -433,6 +443,7 @@ impl KeyHook {
     /// is told to.
     pub fn start(hwnd: HWND) -> Result<KeyHook, String> {
         TARGET.store(hwnd.0 as isize, Ordering::Relaxed);
+        WIN_HELD.store(false, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new().name("take-back".into()).spawn(move || hook_thread(tx)).map_err(|e| e.to_string())?;
         let id = rx.recv().map_err(|e| e.to_string())??;
@@ -459,7 +470,11 @@ impl KeyHook {
         }
         self.kept = wintap::Kept::default().and(tap);
         // Whatever is down now: a modifier may be up again since the hook saw the press.
-        let like = with_modifiers_down(unpack(WANTED.load(Ordering::Relaxed)).virtual_key);
+        let mut like = with_modifiers_down(unpack(WANTED.load(Ordering::Relaxed)).virtual_key);
+        if tap {
+            // The system may not have the release of the tap yet.
+            like.win = WIN_HELD.load(Ordering::Relaxed);
+        }
         let mut system = crate::hotkeys::System { hwnd: self.hwnd };
         let Some(hk) = relay_id().and_then(|id| relays(like).find(|r| system.register(id, *r).is_ok())) else {
             log("hotkeys: no key is free to relay the summon hotkey; the window may come up without the keyboard");
@@ -564,6 +579,18 @@ mod tests {
     }
 
     const NONE: Hotkey = Hotkey { alt: false, ..ALT_SPACE };
+
+    /// A tap goes back to the system although it still has the Win key as down: the release that was put in is on its way. Not
+    /// while the person has pressed Win again, or holds another modifier.
+    #[test]
+    fn a_tap_is_given_back_before_the_system_has_its_release() {
+        let late = |vk| vk == VK_LWIN || vk == VK_RWIN;
+        assert!(!busy(false, late));
+        assert!(busy(true, late) && busy(true, |_| false));
+        for held in [VK_CONTROL, VK_MENU, VK_SHIFT] {
+            assert!(busy(false, |vk| vk == held));
+        }
+    }
 
     /// The release is missed: after a silence no repeat leaves, the next press is judged anew, and an ending hook does
     /// not wait for it.
