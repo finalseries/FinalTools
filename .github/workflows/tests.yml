@@ -19,17 +19,19 @@ env:
   # release build are not touched: these variables exist only in this workflow.
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
-  # The crates of the first two groups. The group "rest" tests every other crate of the workspace, so a new crate is
-  # tested without a change here.
+  # The crates of the first three groups. The group "rest" tests every other crate of the workspace, so a new crate
+  # is tested without a change here. "ui" holds the three crates whose tests took half of the old "rest" group's
+  # time, so that the two halves finish together with the clipboard group, the longest of the others.
   CLIPBOARD: ft-clip-win
   LAUNCHER: ft-launcher-core ft-launcher-win
+  UI: ft-shot-core ft-screenshot ft-ui
 
 jobs:
   group:
     strategy:
       fail-fast: false            # like --no-fail-fast: one run shows every failure
       matrix:
-        group: [clipboard, launcher, rest]
+        group: [clipboard, launcher, ui, rest]
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -66,7 +68,8 @@ jobs:
           $crates = switch ($env:GROUP) {
             'clipboard' { -split $env:CLIPBOARD | ForEach-Object { '-p', $_ } }
             'launcher'  { -split $env:LAUNCHER | ForEach-Object { '-p', $_ } }
-            'rest'      { '--workspace'; -split "finaltools $env:CLIPBOARD $env:LAUNCHER" | ForEach-Object { '--exclude', $_ } }
+            'ui'        { -split $env:UI | ForEach-Object { '-p', $_ } }
+            'rest'      { '--workspace'; -split "finaltools $env:CLIPBOARD $env:LAUNCHER $env:UI" | ForEach-Object { '--exclude', $_ } }
             default     { throw "unknown group: $env:GROUP" }
           }
           Write-Host "crates: $crates"
