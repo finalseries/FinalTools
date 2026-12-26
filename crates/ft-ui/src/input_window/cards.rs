@@ -21,8 +21,8 @@ const MOST: usize = 400_000;
 #[derive(Default)]
 pub(super) struct Cards {
     all: Vec<String>,
-    /// One more did not fit.
-    refused: bool,
+    /// More did not fit: what is said of it.
+    refused: Option<&'static str>,
     scroll: ScrollHandle,
 }
 
@@ -45,7 +45,7 @@ impl Cards {
     }
 
     pub(super) fn shows(&self) -> bool {
-        self.refused || !self.all.is_empty()
+        self.refused.is_some() || !self.all.is_empty()
     }
 
     pub(super) fn clear(&mut self) {
@@ -53,18 +53,26 @@ impl Cards {
     }
 
     pub(super) fn settle(&mut self) {
-        self.refused = false;
+        self.refused = None;
     }
 
     /// Keeps `text`, unless that is too much with what is `typed`.
     pub(super) fn add(&mut self, text: String, typed: &str) {
-        self.refused = !self.hold(vec![text], typed);
+        if !self.hold(vec![text], typed) {
+            self.refused = Some("太长了，没有放进来。");
+        }
     }
 
-    /// Keeps all of `texts`, or none where that is too much with what is `typed`. Whether there are more cards now.
+    /// Keeps all of `texts` that are in the box, or leaves them there where that is too much with what is `typed`. Whether there
+    /// are more cards now.
     pub(super) fn hold(&mut self, texts: Vec<String>, typed: &str) -> bool {
+        self.refused = None;
+        if texts.is_empty() {
+            return false;
+        }
         let long = self.all.iter().chain(&texts).map(String::len).sum::<usize>() + typed.len();
-        if texts.is_empty() || long > MOST || self.all.len() + texts.len() > CARDS {
+        if long > MOST || self.all.len() + texts.len() > CARDS {
+            self.refused = Some("太长了，收不成卡片，留在输入框里。");
             return false;
         }
         self.all.extend(texts);
@@ -262,7 +270,7 @@ impl InputWindow {
                 )
         };
         let cards: Vec<_> = self.cards.all.iter().enumerate().map(card).collect();
-        let refused = self.cards.refused.then(|| div().flex_none().text_size(px(SMALL_FONT)).text_color(t.warning).child("太长了，没有放进来。"));
+        let refused = self.cards.refused.map(|says| div().flex_none().text_size(px(SMALL_FONT)).text_color(t.warning).child(says));
         let cards = div().id("ft-cards").min_w_0().h_full().flex().items_center().gap(px(GAP)).overflow_x_scroll().track_scroll(&self.cards.scroll).children(cards);
         div().w_full().h(px(ROW)).flex_none().flex().items_center().gap(px(GAP)).occlude().child(cards).children(refused)
     }
@@ -280,10 +288,13 @@ mod tests {
         cards.add("二".into(), "");
         assert_eq!((cards.with("问题"), cards.with(" ")), ("一\n\n二\n\n问题".into(), "一\n\n二".into()));
         cards.add("x".repeat(MOST), "");
-        assert!(cards.refused && cards.all.len() == 2);
+        assert!(cards.refused.is_some() && cards.all.len() == 2);
         // Several that were in the box already: all of them, or they stay there.
-        assert!(!cards.hold(vec!["x".into(); CARDS - 1], "") && cards.all.len() == 2);
-        assert!(cards.hold(vec!["x".into(); CARDS - 2], "") && cards.all.len() == CARDS);
+        assert!(!cards.hold(Vec::new(), "") && cards.refused.is_none(), "there is nothing to say of none");
+        assert!(!cards.hold(vec!["x".into(); CARDS - 1], "") && cards.all.len() == 2 && cards.refused.is_some());
+        assert!(cards.hold(vec!["x".into(); CARDS - 2], "") && cards.all.len() == CARDS && cards.refused.is_none());
+        let mut none = Cards::default();
+        assert!(!none.hold(vec!["x".into(); CARDS + 1], "") && none.shows(), "said where there is no card too");
         assert_eq!([0, 999, 1_240, 1_234_567].map(counted), ["0", "999", "1,240", "1,234,567"]);
     }
 
