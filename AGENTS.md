@@ -49,10 +49,13 @@ The owner may let a pull request into `main` merge without their approval. It is
    `git worktree remove <path>` and `git branch -D <branch>`.
 
 **When `redline-guard` fails, stop.** Report each finding, why the change needs it and a short diff summary, then wait for the owner.
-Only the owner reviews a hard red line and adds `redline-approved`. Each later push or label change needs that approval again, so
-add every other label first. Its `release:` lines do not stop a merge: the owner reads them before the next release.
+Only the owner reviews a hard red line, and approves it with one review approval of that head. The approval does not start a run:
+rerun the failed one with `gh run rerun <run id> --failed`, the command the job log prints, within 30 days of it. The rerun checks
+the same head against the same `main` commit as the original run, so if `main` changed `.github/` since, update the branch instead
+(see below). Each later push makes a new head, which needs its own approval, so push everything else first. Its `release:` lines do
+not stop a merge: the owner reads them before the next release.
 
-Leave these to the owner in every case: adding `redline-approved`, deciding to change `SKIP_DESKTOP_RUN`, merging with `--admin`, creating release tags or releases,
+Leave these to the owner in every case: approving a red line, deciding to change `SKIP_DESKTOP_RUN`, merging with `--admin`, creating release tags or releases,
 setting the `AI PR Review` status by any means other than the review tool, and any change that hides a red line from the guard
 or weakens a check. Splitting or rewording a change to pass counts as hiding it.
 
@@ -61,9 +64,10 @@ Being behind `main` is normal and not a reason to update a branch: updating for 
 right before you merge, or tell the owner that the pull request is ready, fetch and read `git diff HEAD...origin/main`.
 
 - **Update the branch**, then test and review the new head, when there is a conflict, both sides changed the same file, or `main`
-  changed `.github/`. Also before the owner adds `redline-approved`, because `redline-guard` rejects a head without the current `main`.
-  Also after you edit the title or description while behind: that runs `cleanroom-diff` again, which rejects such a head too and
-  is required. So finish both before your last push.
+  changed `.github/`. Do it before the owner approves a red line, because the approval is for one head and a later push throws it
+  away; a rerun of `redline-guard` after a change to `.github/` would also check with the old rules, not the current ones.
+  Also after you edit the title or description while behind: that runs `cleanroom-diff` again, which rejects a head without the
+  current `main` and is required. So finish both before your last push.
 - **Test the merge result**, without a push, when `main` changed something your change depends on, or something that depends on
   your change: code, a dependency version, a file format. Merge `origin/main` on a detached `HEAD` in your worktree and run the
   tests of the crates involved. Go on when they pass; otherwise update the branch and fix it there.
