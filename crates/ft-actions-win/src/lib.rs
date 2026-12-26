@@ -149,6 +149,8 @@ pub fn run(action: &Action, system: &dyn System) -> Outcome {
             Ok(text) => system.copy_text(text),
         },
         ContentAction::OpenInTerminal(t) => terminal(t, system),
+        // The notes are the launcher's own: it never comes here.
+        ContentAction::SaveAsNote(_) => Outcome::Failed(Failure::Refused),
     }
 }
 

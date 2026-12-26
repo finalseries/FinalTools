@@ -22,6 +22,8 @@ pub struct Settings {
     pub show_recents: bool,
     pub pinned_limit: u16,
     pub recents_limit: u16,
+    /// 11's REQ-1138.
+    pub show_notes: bool,
 }
 
 impl Default for Settings {
@@ -34,6 +36,7 @@ impl Default for Settings {
             show_recents: true,
             pinned_limit: 10,
             recents_limit: 10,
+            show_notes: true,
         }
     }
 }

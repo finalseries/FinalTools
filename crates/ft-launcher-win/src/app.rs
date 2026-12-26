@@ -2662,9 +2662,13 @@ fn dispatch(event: Event) {
     let effects = with(|a| {
         let now = a.start.elapsed().as_millis() as u64;
         let marks = changes_marks(a, &event);
-        let effects = guarded("session event", || a.session.handle(now, event));
+        let mut effects = guarded("session event", || a.session.handle(now, event));
         // In the same step as the change: nothing runs between the session's change and the revision's advance.
         advance_revision(marks, effects.as_deref());
+        // 11-notes' REQ-1131: before a frame can show the results without the notes.
+        if let Some(effects) = &mut effects {
+            effects.extend(guarded("notes found", || find_notes(&mut a.session, now)).unwrap_or_default());
+        }
         // 08-plugins: the plug-in rows for the text as it is now take their lines from the session's.
         let rows = plugin_lines(a);
         a.session.set_reserved_lines(rows);
@@ -2688,6 +2692,13 @@ fn dispatch(event: Event) {
         let _ = guarded("指令 page", settings::commands_changed);
     }
     write_test_state();
+}
+
+/// Gives the session the notes that match its text, when it needs them.
+fn find_notes(session: &mut Session, now: u64) -> Vec<Effect> {
+    let Some(text) = session.notes_wanted().map(str::to_owned) else { return Vec::new() };
+    let notes = notes::find(&text);
+    session.handle(now, Event::NotesFound { text, notes })
 }
 
 /// The chip's label for what is attached.
@@ -3114,6 +3125,10 @@ fn apply(effect: Effect) {
             }) else {
                 return;
             };
+            // 11-notes' REQ-1104: the notes are this thread's. They answer when the note is on the disk.
+            if let Action::Content(ContentAction::SaveAsNote(s)) = &action {
+                return notes::save_text(ticket, s.text());
+            }
             let seen = seen_reporter(hwnd);
             // The notes are this thread's. What was typed is on the disk within a second anyhow, so there is hardly ever
             // anything to wait for here.
@@ -3162,6 +3177,16 @@ fn apply(effect: Effect) {
             after_modal();
         }
         Effect::Tool { ticket, tool } => run_tool(ticket, tool),
+        Effect::OpenNote { note, text } => open_note(note, &text),
+        Effect::ShowNoteMenu { note } => {
+            let at = menu_point();
+            let open = show_menu(vec![()], |()| (0, '\u{E8E5}', "打开".into()), at);
+            // The menu's owner is another window of ours, and a note opens only from the input window in front.
+            after_modal();
+            if open.is_some() {
+                dispatch(Event::NoteMenuChosen(note));
+            }
+        }
         // An action's notice names its target, which the log never holds.
         Effect::Notify(n @ Notice::ActionFailed { .. }) => {
             log("notice: an action failed");
@@ -3289,12 +3314,29 @@ fn run_tool(ticket: u64, tool: Tool) {
         // 11-notes' REQ-1101 and REQ-1102, in the way of the settings window.
         Tool::Notes | Tool::NewNote => {
             let from = (front == h.input).then_some(h.input);
-            let started = notes::open(tool == Tool::NewNote, from, || tool_opened(showing, false));
+            let what = if tool == Tool::NewNote { notes::Show::New } else { notes::Show::Last };
+            let started = notes::open(what, from, || tool_opened(showing, false));
             log(&format!("notes: {started:?}"));
             match started {
                 Started::Up => action_finished(ticket, ActionOutcome::Done),
                 other => tool_not_started(ticket, other),
             }
+        }
+    }
+}
+
+/// 11-notes' REQ-1131: a note among the results, opened as the tools are. Only the input window shows such a row, so it is in
+/// front.
+fn open_note(note: [u8; 16], text: &str) {
+    let showing = with(|a| a.showings).unwrap_or(0);
+    let started = notes::open(notes::Show::Found { note, text }, Some(handles().input), || tool_opened(showing, false));
+    log(&format!("notes: a result, {started:?}"));
+    match started {
+        Started::Up => {}
+        Started::WentElsewhere => dispatch(Event::ToolOpened { hand_back: false }),
+        Started::Failed(failure) => {
+            dispatch(Event::ToolOpened { hand_back: true });
+            show_notice(&named_failed_text(Named::Notes, failure));
         }
     }
 }
@@ -5018,6 +5060,7 @@ fn notice_text(n: &Notice) -> String {
         ),
         Notice::AttachedFailed { kind, engine, failure } => attached_failed_text(*kind, engine.as_deref(), *failure),
         Notice::ColorCopied(c) => format!("已复制颜色值 {}", c.hex()),
+        Notice::NoteSaved => "已存为笔记。".into(),
         Notice::CommandTarget { hotkey, name, why } => command_target_text(*hotkey, name, *why),
         Notice::PinnedPastLimit { name, limit } => {
             format!("已固定「{name}」，但固定区最多显示 {limit} 个，所以暂时看不到它。可以在设置中心「输入窗」页调大「固定区显示数量」，或取消固定其他项目。")
@@ -5044,6 +5087,9 @@ fn attached_failed_text(kind: ContentKind, engine: Option<&str>, failure: Failur
         (ContentKind::GoToPath, Failure::Missing) => "无法前往附带的路径：路径不存在，或没有访问权限。".to_string(),
         (ContentKind::GoToPath, _) => "无法前往附带的路径：系统拒绝了打开这个位置。".to_string(),
         (ContentKind::CopyPath | ContentKind::OpenInTerminal, _) => file_failed_text(kind, failure),
+        // The note is there and is tried again: nothing is lost while the program runs (11's REQ-1136).
+        (ContentKind::SaveAsNote, Failure::Unsaved) => "「存为笔记」还没有写进磁盘：文字在笔记窗里，会自动重试。请检查磁盘空间，以及数据文件夹能不能写入。".to_string(),
+        (ContentKind::SaveAsNote, _) => "没有存为笔记：这段文字放不进一条笔记，或者笔记现在不能用。".to_string(),
     }
 }
 
@@ -5095,6 +5141,8 @@ fn action_failed_text(action: &Action, failure: Failure) -> String {
         (ContentAction::OpenUrl(u), _) => format!("无法打开「{}」：{NO_BROWSER}", clipped(u.address())),
         (ContentAction::WebSearch(_), _) => format!("无法打开「{}」：{NO_BROWSER}", clipped(&c.display())),
         (ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_), _) => file_failed_text(c.kind(), failure),
+        // The session keeps none of the text, so this is not asked for: [`Notice::AttachedFailed`] is.
+        (ContentAction::SaveAsNote(_), _) => attached_failed_text(c.kind(), None, failure),
     }
 }
 
@@ -5176,6 +5224,8 @@ fn action_face(action: &Action) -> (String, char) {
         ContentAction::OpenUrl(u) => (u.address().to_owned(), content_glyph(ContentKind::OpenUrl)),
         ContentAction::GoToPath(p) => (p.text().to_owned(), content_glyph(ContentKind::GoToPath)),
         ContentAction::WebSearch(s) => (s.query().to_owned(), content_glyph(ContentKind::WebSearch)),
+        // One more than are shown, so that it is seen to go on.
+        ContentAction::SaveAsNote(s) => (s.text().trim_start().chars().take(TARGET_CHARS + 1).collect(), content_glyph(ContentKind::SaveAsNote)),
         ContentAction::CopyPath(p) => (file_target(p.text()), content_glyph(ContentKind::CopyPath)),
         ContentAction::OpenInTerminal(t) => {
             let at = t.at().map(|a| match a {
@@ -5209,6 +5259,7 @@ pub(crate) fn content_glyph(kind: ContentKind) -> char {
         ContentKind::WebSearch => '\u{E721}',
         ContentKind::CopyPath => '\u{E8C8}',
         ContentKind::OpenInTerminal => '\u{E756}',
+        ContentKind::SaveAsNote => '\u{E74E}',
     }
 }
 
@@ -5706,8 +5757,9 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     // The pick each visible row or action line is: picks above the first visible line come first.
     let mut pick = v.picks().take_while(|(l, _)| *l < v.top).count();
     for (at, line) in v.lines.iter().enumerate().skip(v.top).take(n) {
-        let selected = matches!(line, Line::Row(_) | Line::Action(_) | Line::Extension(_)) && v.selected == Some(pick) && !plugin_selected;
-        if matches!(line, Line::Row(_) | Line::Action(_) | Line::Extension(_)) {
+        let one_pick = matches!(line, Line::Row(_) | Line::Action(_) | Line::Extension(_) | Line::Note(_));
+        let selected = one_pick && v.selected == Some(pick) && !plugin_selected;
+        if one_pick {
             pick += 1;
         }
         lines.push(match line {
@@ -5733,6 +5785,8 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                                 let (name, _, glyph) = displayed_action(&a.session, row);
                                 (name.text, Face::Glyph(glyph), false)
                             }
+                            // It has no key to be pinned by.
+                            Pick::Note(_) => return None,
                         };
                         Some(Pin { key: key.as_str().into(), selected: v.selected == Some(from + k) && !plugin_selected, name, detail: v.pinned_detail(from + k).map(str::to_string), face, gone })
                     })
@@ -5742,7 +5796,9 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                 SceneLine::Pins { from: *from, across: pins_on_first_line(v), icons, first: *from == 0, last }
             }
             Line::Header(Section::Recent) => SceneLine::Header("最近".into()),
-            Line::Header(Section::Pinned | Section::Results | Section::Recognized | Section::WebSearch | Section::Front) => SceneLine::Header(String::new()),
+            Line::Header(
+                Section::Pinned | Section::Results | Section::Recognized | Section::Notes | Section::WebSearch | Section::SaveNote | Section::Front,
+            ) => SceneLine::Header(String::new()),
             Line::Status(s) => SceneLine::Status(status_text(*s)),
             Line::Extension(j) => {
                 let row = &v.extensions[*j];
@@ -5758,6 +5814,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
             Line::Action(j) => {
                 let row = &v.actions[*j];
                 let (name, mut second, glyph) = displayed_action(&a.session, row);
+                let one_line = one_line || matches!(row.action, Action::Content(ContentAction::SaveAsNote(_)));
                 // A target from what was attached, or a folder, may hold line breaks and run long: one line, cut short.
                 if row.matched.is_none() {
                     let file = matches!(row.action, Action::Content(ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_)));
@@ -5765,6 +5822,15 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                 }
                 let pinned = matches!(row.action, Action::Named(n) if pinned(row.section, &EntryKey::for_named(n)));
                 SceneLine::Action { selected, name, second: Some(second), glyph, pinned }
+            }
+            Line::Note(j) => {
+                let row = &v.notes[*j];
+                let second = match row.text.is_empty() {
+                    true => Marked::plain("笔记"),
+                    false => Marked { text: row.text.clone(), marks: row.text_marks.clone() },
+                };
+                let name = Marked { text: row.name.clone(), marks: row.name_marks.clone() };
+                SceneLine::Action { selected, name, second: Some(second), glyph: named_glyph(Named::Notes), pinned: false }
             }
             Line::Row(r) => {
                 let row = &v.rows[*r];
@@ -6988,6 +7054,7 @@ fn write_test_state() {
                     let row = &v.extensions[*j];
                     out.push_str(&format!("action\t{:?}\t{}\t{}\t截图与贴图\n", row.section, row.extension.display, row.extension.key.as_str()));
                 }
+                Line::Note(j) => out.push_str(&format!("note\tNotes\t{}\t{}\n", v.notes[*j].name, v.notes[*j].text)),
                 // 03: one line per action, the second line it shows as its target.
                 Line::Action(j) => {
                     let row = &v.actions[*j];
@@ -7002,11 +7069,15 @@ fn write_test_state() {
             }
         }
         // The selected pick: which list, and its index there.
-        let is_row = |p: &Pick| matches!(p, Pick::Entry(_));
-        out.push_str(&match v.selected.and_then(|n| Some((n, is_row(&v.pick(n)?)))) {
-            Some((n, row)) => {
-                let j = v.picks().take(n).filter(|(_, p)| is_row(p) == row).count();
-                format!("pick\t{}\t{j}\n", if row { "row" } else { "action" })
+        let list = |p: &Pick| match p {
+            Pick::Entry(_) => "row",
+            Pick::Note(_) => "note",
+            Pick::Action(_) | Pick::Extension(_) => "action",
+        };
+        out.push_str(&match v.selected.and_then(|n| Some((n, list(&v.pick(n)?)))) {
+            Some((n, kind)) => {
+                let j = v.picks().take(n).filter(|(_, p)| list(p) == kind).count();
+                format!("pick\t{kind}\t{j}\n")
             }
             None => "pick\t-\n".to_string(),
         });
@@ -8294,8 +8365,10 @@ mod tests {
     fn attached_failure_text_names_no_target() {
         let t = notice_text(&Notice::AttachedFailed { kind: ContentKind::WebSearch, engine: Some("必应".into()), failure: Failure::Refused });
         assert_eq!(t, "无法用必应搜索附带的文字：系统没有可用的默认浏览器，或拒绝了打开。");
-        for kind in [ContentKind::OpenUrl, ContentKind::GoToPath, ContentKind::WebSearch, ContentKind::CopyPath, ContentKind::OpenInTerminal] {
-            for failure in [Failure::Missing, Failure::Refused] {
+        let kinds =
+            [ContentKind::OpenUrl, ContentKind::GoToPath, ContentKind::WebSearch, ContentKind::CopyPath, ContentKind::OpenInTerminal, ContentKind::SaveAsNote];
+        for kind in kinds {
+            for failure in [Failure::Missing, Failure::Refused, Failure::Unsaved] {
                 let t = attached_failed_text(kind, None, failure);
                 assert!(t.contains("附带") || t.contains(kind.row().display), "{t}");
                 assert!(!t.contains("「」"), "{t}");

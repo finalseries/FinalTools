@@ -428,6 +428,7 @@ pub(super) fn install() {
         copy_diagnostics,
         about,
         backup,
+        export_notes: || super::notes::export_all(dialog_parts().0).map(str::to_string),
         update_current: super::update::current,
         update_act: super::update::act,
     });
@@ -587,7 +588,8 @@ fn clip_readouts() -> Option<(ClipCounts, u64, u64)> {
 }
 
 fn counts(clip: Option<ClipCounts>) -> Option<Counts> {
-    super::with(|a| Counts::of(a.session.user(), &a.prefs, a.session.action_settings(), clip))
+    let notes = super::notes::facts().map(|n| n.counts);
+    super::with(|a| Counts::of(a.session.user(), &a.prefs, a.session.action_settings(), clip, notes))
 }
 
 fn data_current() -> DataNow {
@@ -601,11 +603,15 @@ fn data_current() -> DataNow {
         + size_of(&dir.join(ft_launcher_core::persist::USER_DATA_FILE)).saturating_sub(usage);
     let logs: Vec<PathBuf> = [LOG, LOG_KEPT].iter().map(|n| dir.join(n)).filter(|p| p.is_file()).collect();
     let log_bytes: u64 = logs.iter().map(|p| size_of(p)).sum();
+    let notes = super::notes::facts();
+    super::notes::count_size();
     DataNow {
         dir: dir.display().to_string(),
         settings: readout::settings(&c, files),
         usage: readout::usage(&c, usage),
         clipboard: readout::clipboard(clip),
+        notes: readout::notes(c.notes, notes.and_then(|n| n.size)),
+        exporting_notes: notes.is_some_and(|n| n.exporting),
         log: readout::log(logs.len(), log_bytes),
         verbose: super::with(|a| a.prefs.verbose_log).unwrap_or(false),
     }

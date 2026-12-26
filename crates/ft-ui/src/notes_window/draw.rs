@@ -383,18 +383,20 @@ impl NotesView {
                     .text_color(second)
                     .child(shared(&row.count.to_string()))
             }));
+        let shape = shape.when(place != Place::Trash, |d| {
+            d.on_aux_click(move |event, _, _| {
+                if event.is_right_click() {
+                    let at = menu_at(event.position(), scale);
+                    menu.event(Event::FolderMenu { place, at });
+                }
+            })
+        });
         let Some((id, at)) = own.filter(|_| scene.folders_change) else {
             return shape;
         };
         // REQ-1125: another order, and the rest by its menu.
         let name = shared(&row.name);
         shape
-            .on_aux_click(move |event, _, _| {
-                if event.is_right_click() {
-                    let at = menu_at(event.position(), scale);
-                    menu.event(Event::FolderMenu { id, at });
-                }
-            })
             .on_drag(DragFolder { id, at, name }, |d, _, _, cx| {
                 cx.new(|_| Ghost(d.name.clone()))
             })

@@ -71,6 +71,7 @@ impl H {
                 },
                 Pick::Entry(e) => (e.entry.name.display.to_string(), e.section),
                 Pick::Extension(e) => (e.extension.display.to_string(), e.section),
+                Pick::Note(n) => (n.name.clone(), Section::Notes),
             })
             .collect()
     }

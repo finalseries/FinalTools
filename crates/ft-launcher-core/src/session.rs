@@ -57,8 +57,12 @@ pub enum Section {
     Recent,
     /// Open URL and go to path for the typed text (03's REQ-301 section 2).
     Recognized,
-    /// One web search per enabled engine (03's REQ-301 section 3).
+    /// The notes that match (03's REQ-301 section 3).
+    Notes,
+    /// One web search per enabled engine (03's REQ-301 section 4).
     WebSearch,
+    /// Save as note (03's REQ-301 section 5).
+    SaveNote,
     /// Copy path and open in terminal on the window in front at summon, below the pinned and recent areas, with no
     /// header (03's REQ-303).
     Front,
@@ -117,6 +121,36 @@ pub struct ExtensionRow {
     pub matched: Option<Box<str>>,
 }
 
+/// The most notes among the results (11's REQ-1131).
+pub const MAX_NOTES: usize = 3;
+
+/// A note among the results (11's REQ-1131). It is no entry and no action: it is never pinned, recent or learned. The host
+/// finds it and opens it. `Debug` shows none of its text (11's SAFE-1105).
+#[derive(Clone, PartialEq, Eq)]
+pub struct NoteRow {
+    /// The note's id.
+    pub note: [u8; 16],
+    pub name: String,
+    /// Character indices of the name to mark.
+    pub name_marks: Vec<u32>,
+    /// What stands under the name: the first other line that matches, or the beginning of the next one.
+    pub text: String,
+    pub text_marks: Vec<u32>,
+}
+
+impl fmt::Debug for NoteRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "NoteRow({} chars)", self.name.chars().count() + self.text.chars().count())
+    }
+}
+
+/// The notes found for a text of the box.
+#[derive(Clone, Debug)]
+struct NotesFound {
+    text: String,
+    notes: Vec<NoteRow>,
+}
+
 #[derive(Clone, Debug)]
 enum Source {
     Builtin(Named),
@@ -157,16 +191,17 @@ pub enum Spot {
     Elsewhere,
 }
 
-/// What a selectable line shows: an entry or an action.
+/// What a selectable line shows: an entry, an action or a note.
 #[derive(Clone, Copy, Debug)]
 pub enum Pick<'a> {
     Entry(&'a Row),
     Action(&'a ActionRow),
     Extension(&'a ExtensionRow),
+    Note(&'a NoteRow),
 }
 
 impl Pick<'_> {
-    /// The key it is pinned by; `None` for a content action, which cannot be pinned (03's REQ-305).
+    /// The key it is pinned by; `None` for a content action and a note, which cannot be pinned (03's REQ-305, 11's 1.3).
     pub fn pin_key(&self) -> Option<EntryKey> {
         match self {
             Pick::Entry(r) => Some(r.entry.key.clone()),
@@ -175,6 +210,7 @@ impl Pick<'_> {
                 Action::Named(n) => Some(EntryKey::for_named(*n)),
                 Action::Content(_) => None,
             },
+            Pick::Note(_) => None,
         }
     }
 }
@@ -196,6 +232,8 @@ pub enum Line {
     /// An index into [`View::actions`].
     Action(usize),
     Extension(usize),
+    /// An index into [`View::notes`].
+    Note(usize),
     /// Pinned picks side by side as icons: `len` of [`View::pins`] from `from` on. Such lines come first (REQ-61,
     /// REQ-66).
     Pins { from: usize, len: usize },
@@ -210,6 +248,7 @@ pub struct View {
     pub rows: Vec<Row>,
     pub actions: Vec<ActionRow>,
     pub extensions: Vec<ExtensionRow>,
+    pub notes: Vec<NoteRow>,
     pub lines: Vec<Line>,
     /// The pinned area in its order, each a [`Line::Row`], [`Line::Action`] or [`Line::Extension`] that the
     /// [`Line::Pins`] draw as an icon.
@@ -352,6 +391,11 @@ impl View {
         self.extensions.push(ExtensionRow { extension, section, highlights, matched });
     }
 
+    fn push_notes(&mut self, notes: Vec<NoteRow>) {
+        self.lines.extend((0..notes.len()).map(|n| Line::Note(self.notes.len() + n)));
+        self.notes.extend(notes);
+    }
+
     /// Every pick in display order, with its line.
     pub fn picks(&self) -> impl Iterator<Item = (usize, Pick<'_>)> + '_ {
         self.lines.iter().enumerate().flat_map(move |(i, l)| self.parts(l).iter().filter_map(move |p| self.pick_of(p).map(|p| (i, p))))
@@ -370,6 +414,7 @@ impl View {
             Line::Row(r) => Some(Pick::Entry(&self.rows[r])),
             Line::Extension(e) => Some(Pick::Extension(&self.extensions[e])),
             Line::Action(a) => Some(Pick::Action(&self.actions[a])),
+            Line::Note(n) => Some(Pick::Note(&self.notes[n])),
             Line::Header(_) | Line::Status(_) | Line::Pins { .. } => None,
         }
     }
@@ -379,7 +424,7 @@ impl View {
     }
 
     pub fn pick_count(&self) -> usize {
-        self.rows.len() + self.actions.len() + self.extensions.len()
+        self.rows.len() + self.actions.len() + self.extensions.len() + self.notes.len()
     }
 
     /// The line that shows pick `n`.
@@ -419,7 +464,8 @@ impl View {
                 (name.clone(), name)
             }
             Line::Extension(e) => (self.extensions[e].extension.display.to_string(), self.extensions[e].extension.display.to_string()),
-            Line::Header(_) | Line::Status(_) | Line::Pins { .. } => Default::default(),
+            // Nothing else is pinned.
+            Line::Note(_) | Line::Header(_) | Line::Status(_) | Line::Pins { .. } => Default::default(),
         };
         let all: &[(String, String)] = &self.pins.iter().map(whole).collect::<Vec<_>>();
         let clash: Vec<bool> = (0..all.len()).map(|k| (0..all.len()).any(|o| o != k && alike(&all[o].0, &all[k].0))).collect();
@@ -621,10 +667,12 @@ pub enum Notice {
     /// The window has no room for the whole confirm step of this action, so it neither asked nor ran (03's REQ-311;
     /// the operator's decision on PR 3's review).
     NoRoomToConfirm(Named),
-    /// 03's REQ-307 for an action run on what was attached: its kind and engine, never the content.
+    /// 03's REQ-307 for save as note and an action run on what was attached: its kind and engine, never the content.
     AttachedFailed { kind: ContentKind, engine: Option<Box<str>>, failure: Failure },
     /// 03's REQ-337: the colour picked is on the clipboard.
     ColorCopied(Rgb),
+    /// 11's REQ-1104: the text is a note now, and on the disk.
+    NoteSaved,
     /// 04-preferences' REQ-419: a command hotkey whose target is gone or disabled was pressed; nothing ran. `name` is
     /// the target's name as last known, or what its key says.
     CommandTarget { hotkey: Hotkey, name: String, why: TargetState },
@@ -700,6 +748,12 @@ pub enum Event {
     Pasted(PastedPaths),
     HotkeyRegistered { ok: bool },
     TextChanged(String),
+    /// The notes that match `text`, for [`Session::notes_wanted`]; the first [`MAX_NOTES`] are shown.
+    NotesFound { text: String, notes: Vec<NoteRow> },
+    /// Other notes than before are there: what was found is asked for again.
+    NotesChanged,
+    /// 打开 was chosen in the menu of this note.
+    NoteMenuChosen([u8; 16]),
     /// A fresh key press. `composing` is set while an input method holds uncommitted text (REQ-54). Its time is
     /// unknown: inside a confirm step it does nothing.
     Key { key: Key, composing: bool },
@@ -790,6 +844,11 @@ pub enum Effect {
     OpenPlugin(EntryKey),
     /// Open a tool while the launcher still shows; its outcome comes back as `ActionFinished` with this ticket.
     Tool { ticket: u64, tool: Tool },
+    /// Open the notes' window on this note, where `text` stands in it (11's REQ-1131), in the way of a tool: the launcher
+    /// still shows, and hides with [`Event::ToolOpened`].
+    OpenNote { note: [u8; 16], text: String },
+    /// Show the menu of this note, which has 打开 alone (11's REQ-1131), at the selected row.
+    ShowNoteMenu { note: [u8; 16] },
     /// Show the item menu of this entry, at the selected row.
     ShowMenu { key: EntryKey, items: Vec<MenuItem> },
     ShowWindowMenu(Vec<WindowItem>),
@@ -826,8 +885,8 @@ struct Running {
     query: Option<Box<str>>,
 }
 
-/// What a running action keeps: the action itself, or, for one built from what was attached, only its kind and
-/// engine, so nothing of the content stays once the window hides (03's REQ-330, SAFE-303).
+/// What a running action keeps: the action itself, or, for save as note and one built from what was attached, only its kind
+/// and engine, so nothing of the content stays once the window hides (03's REQ-330, SAFE-303).
 enum Ran {
     Extension(EntryKey),
     Action(Action),
@@ -895,6 +954,8 @@ pub struct Session {
     offered: Option<Copied>,
     /// The window in front at summon and which of its rows a frame displayed, until the next hide.
     front: FrontRows,
+    /// The notes found last, until the next hide.
+    notes: Option<NotesFound>,
     /// When the last press outside a confirm step was made: spent by its release, cleared by a hide and by any
     /// change of the front rows.
     last_press: Option<u32>,
@@ -936,6 +997,7 @@ enum PickId {
     Entry(EntryKey, Section),
     Action(Action, Section),
     Front(usize, Section),
+    Note([u8; 16]),
 }
 
 /// The named actions a session can find, with their lookup names indexed once per process: they never change.
@@ -992,6 +1054,7 @@ impl Session {
             attached: None,
             offered: None,
             front: FrontRows::default(),
+            notes: None,
             last_press: None,
             confirm_only: None,
             reserved: 0,
@@ -1158,6 +1221,17 @@ impl Session {
         self.attaches && !self.visible && self.actions.bring_in.limit().is_some()
     }
 
+    /// The text whose notes are to be found now, and given with [`Event::NotesFound`] before the next frame. `None` when they
+    /// are known, and when none would show: with something attached (03's REQ-302) or switched off (11's REQ-1138).
+    pub fn notes_wanted(&self) -> Option<&str> {
+        let wanted = self.visible && self.shows_notes() && self.notes.as_ref().is_none_or(|n| n.text != self.text);
+        (wanted && !self.text.trim().is_empty()).then_some(&*self.text)
+    }
+
+    fn shows_notes(&self) -> bool {
+        self.settings.show_notes && self.attached.is_none() && self.confirm_only.is_none()
+    }
+
     /// The confirm step while it shows (03's REQ-311).
     pub fn confirm(&self) -> Option<Confirm> {
         self.asking.as_ref().map(|a| a.shown)
@@ -1292,6 +1366,7 @@ impl Session {
                 Some(b) => PickId::Front(b, a.section),
                 None => PickId::Action(a.action.clone(), a.section),
             }),
+            Pick::Note(n) => Some(PickId::Note(n.note)),
         }
     }
 
@@ -1381,6 +1456,26 @@ impl Session {
                 self.text = text;
                 self.refresh(&mut out);
             }
+            Event::NotesFound { text, notes } => {
+                let shown = !notes.is_empty() || !self.view.notes.is_empty();
+                self.notes = Some(NotesFound { text, notes });
+                if self.visible && shown {
+                    // The first pick stays the selected one (REQ-67), whichever it is now; one that the person went to stays.
+                    let kept = self.view.selected.filter(|n| *n > 0).and_then(|n| self.pick_id(n));
+                    self.rebuild_view();
+                    if let Some(n) = kept.and_then(|id| self.find_pick(&id)) {
+                        self.view.selected = Some(n);
+                    }
+                    self.view.reveal(self.visible_lines());
+                    out.push(Effect::Redraw);
+                }
+            }
+            Event::NotesChanged => self.notes = None,
+            Event::NoteMenuChosen(note) => {
+                if let Some(n) = self.find_pick(&PickId::Note(note)).filter(|_| self.visible) {
+                    self.open(now_ms, n, &mut out);
+                }
+            }
             Event::Key { key, composing } => {
                 if self.visible && !composing {
                     self.key_made(now_ms, key, None, &mut out);
@@ -1405,7 +1500,7 @@ impl Session {
                     let kept = self.view.selected.and_then(|n| self.pick_id(n));
                     self.set_front(window);
                     self.rebuild_view();
-                    if let Some(n) = kept.and_then(|id| (0..self.view.pick_count()).find(|&n| self.pick_id(n).as_ref() == Some(&id))) {
+                    if let Some(n) = kept.and_then(|id| self.find_pick(&id)) {
                         self.view.selected = Some(n);
                     }
                     self.view.reveal(self.visible_lines());
@@ -1446,6 +1541,13 @@ impl Session {
             Event::RowMenu(n) => {
                 // A content action has no item menu (the operator's decision 7.2 for 03); a named action has pin,
                 // unpin and removal from the recent area only (03's REQ-304).
+                if let (true, Some(Pick::Note(row))) = (self.visible, self.view.pick(n)) {
+                    let note = row.note;
+                    self.view.selected = Some(n);
+                    out.push(Effect::Redraw);
+                    out.push(Effect::ShowNoteMenu { note });
+                    return out;
+                }
                 let shown = match (self.visible, self.view.pick(n)) {
                     (true, Some(Pick::Entry(row))) => Some((row.entry.key.clone(), self.menu_items(row), self.row_query(row.section))),
                     (true, Some(pick)) => {
@@ -1609,6 +1711,9 @@ impl Session {
                             self.refresh(&mut out);
                             out.push(Effect::Notify(Notice::ColorCopied(c)));
                         }
+                        (Ran::Attached { kind: ContentKind::SaveAsNote, .. }, ActionOutcome::Done) => {
+                            out.push(Effect::Notify(Notice::NoteSaved));
+                        }
                         (Ran::Action(Action::Content(_)) | Ran::Attached { .. }, ActionOutcome::Done | ActionOutcome::Picked(_)) => {}
                         // Ended by the user, or refused by the summon gate: nothing done and nothing to say.
                         (_, ActionOutcome::Cancelled) => {}
@@ -1751,7 +1856,7 @@ impl Session {
         self.placement = Some(p);
         let kept = self.view.selected.and_then(|n| self.pick_id(n));
         self.rebuild_view();
-        if let Some(n) = kept.and_then(|id| (0..self.view.pick_count()).find(|&n| self.pick_id(n).as_ref() == Some(&id))) {
+        if let Some(n) = kept.and_then(|id| self.find_pick(&id)) {
             self.view.selected = Some(n);
         }
         self.view.reveal(self.visible_lines());
@@ -1833,7 +1938,9 @@ impl Session {
         // actions built from it.
         let had_front = self.front.window.is_some();
         self.set_front(None);
-        if self.attached.take().is_some() || had_front {
+        // Nothing of the notes stays in the hidden window, and the next showing finds them as they are then.
+        let had_notes = self.notes.take().is_some_and(|n| !n.notes.is_empty());
+        if self.attached.take().is_some() || had_front || had_notes {
             self.rebuild_view();
         }
     }
@@ -1881,13 +1988,14 @@ impl Session {
     fn row_query(&self, section: Section) -> Option<Box<str>> {
         match section {
             Section::Results => Query::parse(&self.text).map(|q| q.key),
-            Section::Pinned | Section::Recent | Section::Recognized | Section::WebSearch | Section::Front => None,
+            Section::Pinned | Section::Recent | Section::Recognized | Section::Notes | Section::WebSearch | Section::SaveNote | Section::Front => None,
         }
     }
 
     /// Opens pick `n`: an entry launches, an action runs.
     fn open(&mut self, now: u64, n: usize, out: &mut Vec<Effect>) {
         match self.view.pick(n) {
+            Some(Pick::Note(row)) => out.push(Effect::OpenNote { note: row.note, text: self.text.clone() }),
             Some(Pick::Extension(row)) if self.is_plugin(&row.extension.key) => {
                 out.push(Effect::OpenPlugin(row.extension.key.clone()));
             }
@@ -1924,8 +2032,9 @@ impl Session {
                         }
                     }
                     Action::Named(n) => self.run_named(now, n, query, out),
-                    // With something attached, every content action shown was built from it (03's REQ-309).
-                    Action::Content(ref c) if self.attached.is_some() => {
+                    // With something attached, every content action shown was built from it (03's REQ-309). The text of a note
+                    // is not kept either (11's SAFE-1105).
+                    Action::Content(ref c) if self.attached.is_some() || matches!(c, ContentAction::SaveAsNote(_)) => {
                         let engine = match c {
                             ContentAction::WebSearch(s) => Some(s.engine().into()),
                             _ => None,
@@ -2181,6 +2290,11 @@ impl Session {
         self.menu = None;
     }
 
+    /// The pick that `id` is now.
+    fn find_pick(&self, id: &PickId) -> Option<usize> {
+        (0..self.view.pick_count()).find(|&n| self.pick_id(n).as_ref() == Some(id))
+    }
+
     fn pin_key(&self, n: usize) -> Option<EntryKey> {
         self.view.pick(n)?.pin_key()
     }
@@ -2401,11 +2515,20 @@ impl Session {
                         }
                     }
                 }
-                // 03's REQ-301: the recognized actions, then the web searches, on the typed text.
+                // 03's REQ-301: the recognized actions, the notes, the web searches and save as note, on the typed text.
+                let mut notes = match &self.notes {
+                    Some(found) if found.text == self.text && self.shows_notes() => found.notes.iter().take(MAX_NOTES).cloned().collect(),
+                    _ => Vec::new(),
+                };
                 for c in after {
+                    let section = section_of(&c);
+                    if section != Section::Recognized {
+                        view.push_notes(std::mem::take(&mut notes));
+                    }
                     view.lines.push(Line::Action(view.actions.len()));
-                    view.actions.push(ActionRow { section: section_of(&c), action: Action::Content(c), highlights: Vec::new(), matched: None });
+                    view.actions.push(ActionRow { section, action: Action::Content(c), highlights: Vec::new(), matched: None });
                 }
+                view.push_notes(notes);
                 let leader = view.lines.iter().position(|l| matches!(l, Line::Extension(e) if view.extensions[*e].extension.leads(&q)));
                 if let Some(at) = leader {
                     view.lines[..=at].rotate_right(1);
@@ -2470,12 +2593,12 @@ impl Session {
     }
 }
 
-/// Where a content action shows outside the name search (03's REQ-301 sections 2 and 3).
+/// Where a content action shows outside the name search (03's REQ-301 sections 2, 4 and 5).
 fn section_of(c: &ContentAction) -> Section {
-    if c.kind() == ContentKind::WebSearch {
-        Section::WebSearch
-    } else {
-        Section::Recognized
+    match c.kind() {
+        ContentKind::WebSearch => Section::WebSearch,
+        ContentKind::SaveAsNote => Section::SaveNote,
+        ContentKind::OpenUrl | ContentKind::GoToPath | ContentKind::CopyPath | ContentKind::OpenInTerminal => Section::Recognized,
     }
 }
 
@@ -2645,6 +2768,8 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::Command(_)
         | Event::ActionSettingsChanged(_)
         | Event::DisabledEntries(_)
+        | Event::NotesFound { .. }
+        | Event::NotesChanged
         | Event::LastCopy(_) => ToConfirm::Keeps,
         // 04-preferences' C3: the app drops a command hotkey's press while a step shows; one that came here anyway is
         // the step's, which does nothing with it.
@@ -2657,9 +2782,13 @@ fn to_confirm(e: &Event) -> ToConfirm {
             ToConfirm::Cancels { swallowed: false }
         }
         Event::PinToggled | Event::PluginPinToggled(_) | Event::PinShifted { .. } | Event::PinDragged { .. } => ToConfirm::Acts,
-        Event::RowClicked(_) | Event::RowMenu(_) | Event::PluginMenu(_) | Event::MenuChosen { .. } | Event::WindowMenu | Event::WindowMenuChosen(_) => {
-            ToConfirm::Cancels { swallowed: true }
-        }
+        Event::RowClicked(_)
+        | Event::RowMenu(_)
+        | Event::PluginMenu(_)
+        | Event::MenuChosen { .. }
+        | Event::NoteMenuChosen(_)
+        | Event::WindowMenu
+        | Event::WindowMenuChosen(_) => ToConfirm::Cancels { swallowed: true },
     }
 }
 

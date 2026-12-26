@@ -98,6 +98,7 @@ impl H {
             .map(|(_, p)| match p {
                 Pick::Entry(r) => r.entry.name.display.to_string(),
                 Pick::Extension(r) => r.extension.display.to_string(),
+                Pick::Note(n) => n.name.clone(),
                 Pick::Action(a) => a.action.display().into_owned(),
             })
             .collect()
@@ -110,6 +111,7 @@ impl H {
             .map(|(_, p)| match p {
                 Pick::Entry(r) => r.section,
                 Pick::Extension(r) => r.section,
+                Pick::Note(_) => Section::Notes,
                 Pick::Action(a) => a.section,
             })
             .collect()
@@ -159,14 +161,14 @@ fn with_bring_in(b: BringIn) -> ActionSettings {
 }
 
 /// K-12: a copied `hello` brought in shows as attached text, and the result area holds only its content actions,
-/// the three web searches, with no pinned or recent area (REQ-302, REQ-325).
+/// the three web searches and last save as note, with no pinned or recent area (REQ-302, REQ-325).
 #[test]
 fn k12_attached_text_offers_only_its_content_actions() {
     let mut h = H::new(all_on(), &[r"D:\docs\readme.txt"]);
     h.summon_after_copy("hello", 500);
     assert_eq!(h.attached_text().as_deref(), Some("hello"));
-    assert_eq!(h.picks(), SEARCHES);
-    assert_eq!(h.sections(), [Section::WebSearch; 3]);
+    assert_eq!(h.picks(), [SEARCHES[0], SEARCHES[1], SEARCHES[2], "存为笔记"]);
+    assert_eq!(h.sections(), [Section::WebSearch, Section::WebSearch, Section::WebSearch, Section::SaveNote]);
     assert!(!h.s.view().lines.iter().any(|l| matches!(l, Line::Header(_))), "no pinned or recent area");
     assert_eq!(h.s.view().selected, Some(0));
 }
@@ -371,6 +373,7 @@ fn attached_files_offer_copy_path_and_terminal() {
 fn attached_text_with_no_action_on_shows_the_status_line() {
     let mut s = ActionSettings::default();
     s.engines.clear();
+    s.disabled.insert(ContentKind::SaveAsNote.into());
     let mut h = H::new(s, &[]);
     h.summon_after_copy("hello", 100);
     assert!(h.s.attachment().is_some());
@@ -454,9 +457,9 @@ fn content_hits_rank_with_entries_and_named_actions_by_the_01_order() {
     };
     let offered: Vec<String> = searched
         .iter()
-        .map(|c| match c {
-            ContentAction::WebSearch(w) => w.url().to_string(),
-            other => panic!("{other:?}"),
+        .filter_map(|c| match c {
+            ContentAction::WebSearch(w) => Some(w.url().to_string()),
+            _ => None,
         })
         .collect();
     assert_eq!(urls, offered, "a tie keeps the offer order");

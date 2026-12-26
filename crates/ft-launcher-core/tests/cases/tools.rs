@@ -74,6 +74,7 @@ impl H {
                 },
                 Pick::Entry(_) => None,
                 Pick::Extension(_) => None,
+                Pick::Note(_) => None,
             })
             .collect()
     }

@@ -213,7 +213,7 @@ impl PageId {
             PageId::Hotkeys => vec![hotkeys::text::SUMMON, hotkeys::text::HISTORY, hotkeys::text::TAKE_BACK],
             PageId::CommandHotkeys => vec!["绑定快捷键"],
             PageId::Quiet => vec![quiet::text::FULLSCREEN, quiet::text::LIST],
-            PageId::Data => vec![more::text::DIR, more::text::EXPORT, more::text::IMPORT, more::text::RESTORE, more::text::CLEAR_USAGE, more::text::CLEAR_CLIPBOARD, more::text::CLEAR_LOG, more::text::VERBOSE],
+            PageId::Data => vec![more::text::DIR, more::text::EXPORT, more::text::IMPORT, more::text::RESTORE, more::text::CLEAR_USAGE, more::text::CLEAR_CLIPBOARD, more::text::EXPORT_NOTES, more::text::CLEAR_LOG, more::text::VERBOSE],
             PageId::About => vec!["版本", "检查更新", "许可证", more::text::NOTICES, more::text::COPY_DIAGNOSTICS, more::text::OPEN_LOG],
             PageId::Commands => vec!["别名", "停用指令", "固定指令"],
             PageId::Actions => vec!["内置动作", more::text::ENGINES],

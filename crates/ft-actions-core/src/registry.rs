@@ -180,7 +180,11 @@ pub enum ContentKind {
     WebSearch,
     CopyPath,
     OpenInTerminal,
+    SaveAsNote,
 }
+
+/// The largest text that can be a note (11's REQ-1115), as [`Rule::Whole`] counts it.
+pub const NOTE_TEXT_LIMIT: usize = 1_048_576;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContentRow {
@@ -196,8 +200,9 @@ pub struct ContentRow {
 }
 
 /// In the order of [`ContentKind`], which is the order they show in: REQ-301's section 2 (the two recognizers,
-/// in the fixed order REQ-320 asks for), then its section 3 (web search), then the file actions.
-pub static CONTENT: [ContentRow; 5] = [
+/// in the fixed order REQ-320 asks for), then its section 4 (web search), then the file actions, which never meet a text,
+/// and its section 5 (save as note), which is always the last.
+pub static CONTENT: [ContentRow; 6] = [
     ContentRow {
         kind: ContentKind::OpenUrl,
         id: "open-url",
@@ -238,6 +243,13 @@ pub static CONTENT: [ContentRow; 5] = [
             Rule::Files { count: 1..=1, kind: FileKind::Any, extensions: &[] },
             Rule::Window { file_manager: true, programs: &[] },
         ],
+    },
+    ContentRow {
+        kind: ContentKind::SaveAsNote,
+        id: "save-as-note",
+        display: "存为笔记",
+        names: &["存为笔记", "Save as Note", "存為筆記"],
+        rules: &[Rule::Whole { bytes: NOTE_TEXT_LIMIT }],
     },
 ];
 

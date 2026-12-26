@@ -394,6 +394,7 @@ fn shown(s: &Session) -> (Vec<String>, Option<String>) {
     let label = |p: Pick<'_>| match p {
         Pick::Entry(r) => format!("entry {}", r.entry.name.display),
         Pick::Extension(r) => format!("extension {}", r.extension.display),
+        Pick::Note(n) => format!("note {}", n.name),
         Pick::Action(a) => format!("action {}", a.action.display()),
     };
     let picks: Vec<String> = v.picks().map(|(_, p)| label(p)).collect();

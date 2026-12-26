@@ -24,14 +24,16 @@ fn after(typed: &str) -> Vec<ContentAction> {
 #[test]
 fn an_action_shows_the_name_of_its_content_action() {
     let names: Vec<String> = after("github.com").into_iter().map(|c| Action::Content(c).display().into_owned()).collect();
-    assert_eq!(names, ["打开网址", "用Google搜索", "用必应搜索", "用百度搜索"]);
+    assert_eq!(names, ["打开网址", "用Google搜索", "用必应搜索", "用百度搜索", "存为笔记"]);
 }
 
-/// Every action of PR 2 hands its target to another window: the browser or the file manager.
+/// Every action of PR 2 hands its target to another window: the browser or the file manager. Save as note opens none
+/// (11's REQ-1104).
 #[test]
-fn content_actions_but_copy_path_open_a_window() {
+fn content_actions_on_a_text_but_save_as_note_open_a_window() {
     for c in after(r"D:\资料").into_iter().chain(after("github.com")) {
-        assert!(Action::Content(c.clone()).opens_window(), "{c:?}");
+        let saves = matches!(c, ContentAction::SaveAsNote(_));
+        assert_eq!(Action::Content(c.clone()).opens_window(), !saves, "{c:?}");
     }
 }
 

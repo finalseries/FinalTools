@@ -28,6 +28,7 @@ pub enum LauncherField {
     Retention,
     SearchApps,
     ShowRecents,
+    ShowNotes,
     PinnedLimit,
     RecentsLimit,
 }
@@ -39,6 +40,8 @@ pub enum LauncherEdit {
     Retention(InputRetention),
     SearchApps(bool),
     ShowRecents(bool),
+    /// 11's REQ-1138.
+    ShowNotes(bool),
     PinnedLimit(u16),
     RecentsLimit(u16),
 }
@@ -52,6 +55,7 @@ impl LauncherEdit {
             LauncherEdit::Retention(r) => next.input_retention = r,
             LauncherEdit::SearchApps(on) => next.search_local_apps = on,
             LauncherEdit::ShowRecents(on) => next.show_recents = on,
+            LauncherEdit::ShowNotes(on) => next.show_notes = on,
             LauncherEdit::PinnedLimit(n) => next.pinned_limit = n,
             LauncherEdit::RecentsLimit(n) => next.recents_limit = n,
         }
@@ -64,6 +68,7 @@ impl LauncherEdit {
             LauncherEdit::Retention(_) => LauncherField::Retention,
             LauncherEdit::SearchApps(_) => LauncherField::SearchApps,
             LauncherEdit::ShowRecents(_) => LauncherField::ShowRecents,
+            LauncherEdit::ShowNotes(_) => LauncherField::ShowNotes,
             LauncherEdit::PinnedLimit(_) => LauncherField::PinnedLimit,
             LauncherEdit::RecentsLimit(_) => LauncherField::RecentsLimit,
         }
@@ -481,6 +486,7 @@ mod tests {
             LauncherEdit::Retention(InputRetention::Never),
             LauncherEdit::SearchApps(false),
             LauncherEdit::ShowRecents(false),
+            LauncherEdit::ShowNotes(false),
             LauncherEdit::PinnedLimit(3),
             LauncherEdit::RecentsLimit(4),
         ];
@@ -491,6 +497,7 @@ mod tests {
                 next.input_retention != now.input_retention,
                 next.search_local_apps != now.search_local_apps,
                 next.show_recents != now.show_recents,
+                next.show_notes != now.show_notes,
                 next.pinned_limit != now.pinned_limit,
                 next.recents_limit != now.recents_limit,
                 next.hotkey != now.hotkey,

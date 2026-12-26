@@ -18,6 +18,7 @@ pub enum ContentAction {
     WebSearch(WebSearch),
     CopyPath(CopyPath),
     OpenInTerminal(OpenInTerminal),
+    SaveAsNote(SaveAsNote),
 }
 
 /// REQ-317: an `http://` or `https://` address to open in the default browser.
@@ -132,6 +133,25 @@ impl OpenInTerminal {
     }
 }
 
+/// 11's REQ-1104: the text that becomes a note. Its `Debug` never shows the text (11's SAFE-1105).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SaveAsNote {
+    text: String,
+}
+
+impl SaveAsNote {
+    /// As it was typed or attached, with the white space around it.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+impl fmt::Debug for SaveAsNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SaveAsNote({} bytes)", self.text.len())
+    }
+}
+
 impl ContentAction {
     pub fn kind(&self) -> ContentKind {
         match self {
@@ -140,6 +160,7 @@ impl ContentAction {
             ContentAction::WebSearch(_) => ContentKind::WebSearch,
             ContentAction::CopyPath(_) => ContentKind::CopyPath,
             ContentAction::OpenInTerminal(_) => ContentKind::OpenInTerminal,
+            ContentAction::SaveAsNote(_) => ContentKind::SaveAsNote,
         }
     }
 
@@ -177,7 +198,7 @@ pub enum Offer {
     /// Empty input with content attached: only these show, and no pinned or recent zone (REQ-302).
     Attached(Vec<ContentAction>),
     /// Text in the input. `searched` join the entries and named actions in the name search (REQ-302, REQ-303);
-    /// `after` follow the name matches in this order (REQ-301 sections 2 and 3).
+    /// `after` follow the name matches in this order (REQ-301 sections 2, 4 and 5).
     Query { searched: Vec<ContentAction>, after: Vec<ContentAction> },
 }
 
@@ -190,7 +211,7 @@ pub fn offer(cx: &Context, settings: &ActionSettings) -> Offer {
         (None, None) => Offer::Idle(list(facts)),
         (None, Some(_)) => Offer::Query {
             searched: list(Facts { window: facts.window, ..Facts::default() }),
-            after: list(Facts { text: facts.text, ..Facts::default() }),
+            after: list(Facts { text: facts.text, whole: facts.whole, ..Facts::default() }),
         },
     }
 }
@@ -224,6 +245,9 @@ fn content_actions(facts: &Facts, settings: &ActionSettings) -> Vec<ContentActio
                         query: text.to_owned(),
                     }))
                 }));
+            }
+            (ContentKind::SaveAsNote, Selected::Whole(text)) => {
+                out.push(ContentAction::SaveAsNote(SaveAsNote { text: text.to_owned() }));
             }
             (ContentKind::CopyPath, Selected::Files(files)) => {
                 let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
