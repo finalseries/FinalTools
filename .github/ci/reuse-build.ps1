@@ -103,24 +103,36 @@ if ($Record) {
 
 # A new source file is not in the dependency lists cargo wrote for the cached output, so cargo cannot see that it
 # matters (`foo/mod.rs` added next to `foo.rs` fails a clean build, which an output compiled before it would not
-# show). Every file of the crate that gains a `.rs` file is therefore dated as changed; the crate is the nearest
-# directory up from the file with a Cargo.toml, and a file under none dates everything.
-$crateDirs = @($now.Keys | Where-Object { $_ -eq 'Cargo.toml' -or $_.EndsWith('/Cargo.toml') } | ForEach-Object { $_.Substring(0, $_.Length - 'Cargo.toml'.Length) })
-function Get-CrateDir([string] $path) {
-    $best = $null
-    foreach ($dir in $crateDirs) {
-        if ($path.StartsWith($dir) -and ($null -eq $best -or $dir.Length -gt $best.Length)) { $best = $dir }
-    }
-    return $best
+# show). Every file of the crates that gain a `.rs` file is therefore dated as changed. A file belongs to the
+# nearest directory up with a Cargo.toml; a new file also counts for an outer crate whose own sources share the
+# top-level directory under it with the new file (a module tree descends from the crate's root files, so
+# `src/foo/mod.rs` can be reached by an outer `src/main.rs`, but a file under `crates/` cannot be reached by a root
+# crate without sources there); a file under no crate dates everything. Paths compare without case, as the file
+# system does.
+function Test-Rust([string] $path) { return $path.EndsWith('.rs', [System.StringComparison]::OrdinalIgnoreCase) }
+$crateDirs = @($now.Keys | Where-Object { $_ -eq 'Cargo.toml' -or $_.EndsWith('/Cargo.toml', [System.StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { $_.Substring(0, $_.Length - 'Cargo.toml'.Length) })
+# The crate directories above a path, nearest first (wrap the call in @(): PowerShell hands one back as a string).
+function Get-CrateDirs([string] $path) {
+    return @($crateDirs | Where-Object { $path.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) } | Sort-Object -Property Length -Descending)
 }
-$rebuilt = @{}
+function Get-TopDir([string] $path, [string] $crateDir) { return $path.Substring($crateDir.Length).Split('/')[0] }
+$rebuilt = @{}      # a hashtable's keys compare without case
 $everything = $false
 if ($was.Count -gt 0) {
+    # "<crate dir>|<top-level directory>" of every source file, by its nearest crate.
+    $sources = @{}
     foreach ($path in $now.Keys) {
-        if ($was.ContainsKey($path) -or -not $path.EndsWith('.rs', [System.StringComparison]::OrdinalIgnoreCase)) { continue }   # the file system does not mind the case either
-        $dir = Get-CrateDir $path
-        if ($null -eq $dir) { $everything = $true; Write-Host "new source file $path belongs to no crate; everything is rebuilt" }
-        else { $rebuilt[$dir] = $true; Write-Host "new source file ${path}: the crate in '$dir' is rebuilt" }
+        if (-not (Test-Rust $path)) { continue }
+        $dirs = @(Get-CrateDirs $path)   # @(): one directory would otherwise come back as a string
+        if ($dirs.Count -gt 0) { $sources["$($dirs[0])|$(Get-TopDir $path $dirs[0])"] = $true }
+    }
+    foreach ($path in $now.Keys) {
+        if ($was.ContainsKey($path) -or -not (Test-Rust $path)) { continue }
+        $dirs = @(Get-CrateDirs $path)   # @(): one directory would otherwise come back as a string
+        if ($dirs.Count -eq 0) { $everything = $true; Write-Host "new source file $path belongs to no crate; everything is rebuilt"; continue }
+        $marked = @($dirs[0]) + @($dirs | Select-Object -Skip 1 | Where-Object { $sources.ContainsKey("$_|$(Get-TopDir $path $_)") })
+        foreach ($dir in $marked) { $rebuilt[$dir] = $true }
+        Write-Host "new source file ${path}: the crates in '$($marked -join "', '")' are rebuilt"
     }
 }
 
@@ -131,7 +143,8 @@ $next = @{}
 $changed = @()
 $withCrate = 0
 foreach ($path in $now.Keys) {
-    if ($was.ContainsKey($path) -and $was[$path].Hash -eq $now[$path] -and -not $everything -and -not $rebuilt.ContainsKey("$(Get-CrateDir $path)")) {
+    $nearest = @(Get-CrateDirs $path)
+    if ($was.ContainsKey($path) -and $was[$path].Hash -eq $now[$path] -and -not $everything -and -not ($nearest.Count -gt 0 -and $rebuilt.ContainsKey($nearest[0]))) {
         $next[$path] = @{ Hash = $now[$path]; Time = $was[$path].Time }
     } else {
         $next[$path] = @{ Hash = $now[$path]; Time = $fresh.ToFileTimeUtc() }
