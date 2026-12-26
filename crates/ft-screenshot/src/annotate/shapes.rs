@@ -29,10 +29,33 @@ impl Canvas<'_> {
         );
         let (cx, cy) = (f64::from(bounds.left) + a, f64::from(bounds.top) + b);
         let s = f64::from(stroke);
+        let clip = |x: f64| (x as i32).clamp(area.left, area.right);
         for y in area.top..area.bottom {
             let dy = f64::from(y) + 0.5 - cy;
+            // For q = (dx/rx)^2 + (dy/ry)^2 and r = min(rx, ry),
+            // |distance| >= r*|q-1| / (2*sqrt(q)). In the outer box q <= 2,
+            // and inside the hole q <= 1. Padding q by 2/r thus keeps more
+            // than the half-pixel fringe, even before rounding outwards.
+            let half_width = |rx: f64, ry: f64, pad: f64| {
+                rx * (1. + pad / rx.min(ry) - (dy / ry).powi(2)).max(0.).sqrt()
+            };
+            let outer = half_width(a, b, 2.);
+            let inner = if a > s && b > s {
+                half_width(a - s, b - s, -2.)
+            } else {
+                0.
+            };
+            let left = clip((cx - outer).floor());
+            let right = clip((cx + outer).ceil());
+            let hole_start = clip((cx - inner).ceil());
+            let hole_end = clip((cx + inner).floor()).max(hole_start);
             let row = self.span(y.into(), area.left.into(), area.right.into());
-            for (x, pixel) in (area.left..area.right).zip(row) {
+            // Even blend with zero coverage sets the destination alpha.
+            for pixel in &mut *row {
+                pixel[3] = 255;
+            }
+            for x in (left..hole_start).chain(hole_end..right) {
+                let pixel = &mut row[(x - area.left) as usize];
                 let dx = f64::from(x) + 0.5 - cx;
                 // Signed distance approximation f / |grad f| at the pixel center.
                 let distance = |rx: f64, ry: f64| {
