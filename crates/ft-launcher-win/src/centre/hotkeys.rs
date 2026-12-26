@@ -111,7 +111,7 @@ pub mod text {
     pub const TO_COMMANDS: &str = "指令快捷键";
     pub const DEFAULT: &str = "恢复默认";
     pub const TAKE_BACK: &str = "被其他程序占用时抢回呼出快捷键";
-    pub const TAKE_BACK_NOTE: &str = "开启后，呼出快捷键被其他程序占用时，FinalTools 会先收到它。只在被占用期间使用系统的键盘钩子，只比对这一个组合，不记录任何按键。前台是以管理员身份运行的程序时可能无效。";
+    pub const TAKE_BACK_NOTE: &str = "开启后，即使其他程序也在用这个快捷键，FinalTools 也会先收到它。开启期间会使用系统的键盘钩子，只比对这一个组合，不记录任何按键。前台是以管理员身份运行的程序时可能无效。";
     pub const TAKE_BACK_FAILED: &str = "无法启用抢回功能，呼出快捷键仍按原来的方式工作。";
     /// The summon's line while another program holds it and the hook takes it back.
     pub fn taken_back(hotkey: &str) -> String {
@@ -281,7 +281,7 @@ pub fn items(now: &HotkeysNow, recording: Option<Slot>, said: Option<(Slot, &str
         if slot == Slot::Summon {
             out.push(kit::switch(ID_TAKE_BACK, text::TAKE_BACK, now.take_back));
             out.push(kit::note(text::TAKE_BACK_NOTE));
-            if now.take_back && now.failed && taken {
+            if now.take_back && now.failed {
                 out.push(kit::warn(text::TAKE_BACK_FAILED));
             }
         }
