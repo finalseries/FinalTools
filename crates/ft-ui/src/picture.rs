@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::io::Cursor;
 use std::sync::{Arc, Weak};
 
-use gpui::RenderImage;
+use gpui::{RenderImage, Rgba};
 use image::{DynamicImage, Frame, ImageFormat, ImageReader, Limits, RgbaImage};
 
 /// The most pixels a decoded picture keeps on either side: a larger one is scaled down to fit, so a plug-in's
@@ -167,6 +167,36 @@ impl Picture {
         Picture::from_premultiplied_bgra(width, height, &made)
     }
 
+    /// The colour there is most of, as its hue and its saturation from 0 to 1, for what goes with the picture. `None` for one that
+    /// is grey, black and white, as far as it can be seen.
+    pub fn tint(&self) -> Option<(f32, f32)> {
+        const HUES: usize = 12;
+        let pixels = self.0.as_bytes(0)?.as_chunks::<4>().0;
+        let step = (pixels.len() / 4_096).max(1);
+        // How much colour there is of each hue, and its sum: a pale or a dark pixel counts for little.
+        let mut of = [(0.0f32, [0.0f32; 3]); HUES];
+        let mut seen = 0.0;
+        for p in pixels.iter().step_by(step) {
+            let [b, g, r, a] = p.map(|c| f32::from(c) / 255.0);
+            seen += a;
+            let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+            let much = (most - least) * a;
+            let hue = gpui::Hsla::from(Rgba { r, g, b, a: 1.0 }).h;
+            let (sum, colour) = &mut of[((hue * HUES as f32).round() as usize) % HUES];
+            *sum += much;
+            for (c, v) in colour.iter_mut().zip([r, g, b]) {
+                *c += v * much;
+            }
+        }
+        let (much, colour) = of.into_iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
+        if much < seen * 0.03 || much <= 0.0 {
+            return None;
+        }
+        let [r, g, b] = colour.map(|c| c / much);
+        let c = gpui::Hsla::from(Rgba { r, g, b, a: 1.0 });
+        Some((c.h, c.s))
+    }
+
     /// The picture's size in pixels.
     pub fn size(&self) -> (u32, u32) {
         let s = self.0.size(0);
@@ -191,6 +221,19 @@ mod tests {
         let middle = &small.0.as_bytes(0).unwrap()[(3 * 8 + 3) * 4..][..4];
         assert!(middle[..3].iter().all(|c| *c > 250), "the see-through ones darken nothing: {middle:?}");
         assert!((110..146).contains(&middle[3]), "{middle:?}");
+    }
+
+    #[test]
+    fn the_tint_is_the_colour_there_is_most_of() {
+        let of = |parts: &[(usize, [u8; 4])]| {
+            let pixels: Vec<u8> = parts.iter().flat_map(|(n, bgra)| bgra.repeat(*n)).collect();
+            Picture::from_premultiplied_bgra((pixels.len() / 4) as u32, 1, &pixels).unwrap().tint()
+        };
+        let (orange, blue, grey, none) = ([0, 90, 230, 255], [220, 60, 20, 255], [128, 128, 128, 255], [0; 4]);
+        let (h, s) = of(&[(60, orange), (20, blue), (400, grey)]).unwrap();
+        assert!((0.04..0.1).contains(&h) && s > 0.8, "{h} {s}");
+        assert!((0.55..0.7).contains(&of(&[(20, orange), (60, blue)]).unwrap().0));
+        assert_eq!((of(&[(500, grey)]), of(&[(9, none)]), of(&[(1, orange), (99, grey)])), (None, None, None));
     }
 
     #[test]

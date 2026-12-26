@@ -162,6 +162,13 @@ pub fn enlarged(p: &Placement, to: SurfaceSpec, m: &MonitorInfo) -> Placement {
     Placement { surface: to, x, width, max_height, max_lines, ..*p }
 }
 
+/// The window placed as `p`, on `m`, as much lower as it takes for `room` pixels over it. Where that leaves it less than all of
+/// its height it stays, and has none.
+pub fn lowered(p: &Placement, room: i32, m: &MonitorInfo) -> Placement {
+    let y = p.y.max(m.work.top + room);
+    if y + p.max_height <= m.work.bottom { Placement { y, ..*p } } else { *p }
+}
+
 /// The left edge of the launcher's place on `m` when the window, enlarged from `from` to `to`, was let go with its own at `left`:
 /// the place [`enlarged`] comes to `left` from. At an edge of the work area several do; then it is the one next to `was`, where
 /// the launcher was before, so a window that was not moved leaves it there.

@@ -25,11 +25,13 @@
 //! trees from a thread without end; `!print` prints; `!exit [code]` ends the process; `!child` starts a program that waits and
 //! shows its number, `!outlive` one that stays when the plug-in ends; `!later <file>` reveals from a thread, a moment
 //! after; `!gauges <percent>` shows a ring of that much in the input row, and from then on each showing of the window
-//! takes one off it (`!gauges` takes it away). The command in `on-open.txt` in its folder is carried out at each `Open`,
+//! takes one off it (`!gauges` takes it away); `!strip <title>` shows a strip over the input window with all there can be on
+//! it and the picture `strip.png` in its folder, whose second line says what the person did there last (`!strip` takes it away). The command in `on-open.txt` in its folder is carried out at each `Open`,
 //! also where nothing is typed, and the one in `on-start.txt` when the process starts.
 
 use ft_plugin_guest::core::manifest::{is_tool, plugin_url};
 use ft_plugin_guest::core::protocol::{object, AppState, FileId, FileOutcome, FromPlugin, Gauge, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, Ring, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
+use ft_plugin_guest::core::strip::{self, Act, Amount, Choice, Icon, Item, ItemButton, Progress, Strip, STEPS};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin};
 
@@ -67,6 +69,10 @@ pub struct Echo {
     greedy: Option<String>,
     /// `!gauges`: how much of its ring is left.
     gauge: Option<u8>,
+    /// `!strip`: its title, and what was done on it last.
+    strip: Option<(String, String)>,
+    /// How loud the strip's first item is.
+    loud: u16,
 }
 
 struct Entry {
@@ -89,6 +95,20 @@ impl Plugin for Echo {
     fn shown(&mut self, host: &mut Host) {
         self.gauge = self.gauge.map(|g| g.saturating_sub(1));
         self.show_gauge(host);
+    }
+
+    fn strip(&mut self, act: Act, host: &mut Host) {
+        let Some((_, did)) = &mut self.strip else { return };
+        *did = match act {
+            Act::Pressed { button } => button,
+            Act::Sought { at } => format!("at {at}"),
+            Act::ItemPressed { item, button } => format!("{item} {button}"),
+            Act::ItemSet { item, value, .. } => {
+                self.loud = value;
+                format!("{item} {value}")
+            }
+        };
+        self.show_strip(host);
     }
 
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
@@ -197,6 +217,32 @@ impl Echo {
     fn show_gauge(&self, host: &Host) {
         let gauges: Vec<_> = self.gauge.iter().map(|&value| (DOT, Gauge { rings: vec![Ring { value, level: Level::Info }], text: format!("{value}%"), ..Gauge::default() })).collect();
         host.gauges(&gauges);
+    }
+
+    fn show_strip(&self, host: &Host) {
+        let Some((title, did)) = &self.strip else { return host.strip(None) };
+        let strip = {
+            let button = |id: &str, icon, strong| strip::Button { id: id.into(), icon, label: id.into(), strong, enabled: true };
+            let item = |id: &str, on: bool| Item {
+                id: id.into(),
+                title: id.into(),
+                on,
+                amount: on.then(|| Amount { value: self.loud, text: format!("{}%", u32::from(self.loud) * 100 / u32::from(STEPS)) }),
+                buttons: if on { vec![] } else { vec![ItemButton { id: "go".into(), label: "转到这里".into() }] },
+                ..Item::default()
+            };
+            Strip {
+                title: title.clone(),
+                detail: "Echo".into(),
+                text: did.clone(),
+                progress: Some(Progress { at: 30_000, of: 100_000, moves: false, seeks: true }),
+                choice: Some(Choice { label: "one".into(), title: "音箱".into(), items: vec![item("one", true), item("two", false)] }),
+                buttons: vec![button("back", Icon::Previous, false), button("play", Icon::Play, true), button("next", Icon::Next, false)],
+                ..Strip::default()
+            }
+        };
+        let picture = std::fs::read(host.data_dir().join("strip.png")).unwrap_or_else(|_| DOT.to_vec());
+        host.strip(Some((&picture[..], strip)));
     }
 
     /// A test command; false when nothing more is to be sent.
@@ -314,6 +360,10 @@ impl Echo {
             "gauges" => {
                 self.gauge = arg.parse().ok();
                 self.show_gauge(host);
+            }
+            "strip" => {
+                self.strip = (!arg.is_empty()).then(|| (arg.to_string(), String::new()));
+                self.show_strip(host);
             }
             "pictures" => {
                 let (n, kib) = arg.split_once(' ').unwrap_or((arg, "1"));

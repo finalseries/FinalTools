@@ -50,6 +50,7 @@ fn shell_manifest() -> Manifest {
         background: false,
         large: false,
         gauges: false,
+        strip: false,
         icon: None,
         app: None,
     }
@@ -826,13 +827,8 @@ fn p08_a_first_installs_pins_wait_for_their_plug_ins() {
     l.wait("the three places again", |s| s.text.is_empty() && shown(s) == three);
     assert!(wait_until(WAIT, || pinned() == three), "its own pin is kept: {:?}", pinned());
     capture_input(&l, "pins-one-there");
-    assert!(
-        wait_until(WAIT, || {
-            press(VK_RETURN);
-            panel_lines(&setup).is_some_and(|p| p.panel.as_deref() == Some("volume"))
-        }),
-        "opened from its pin"
-    );
+    press(VK_RETURN);
+    wait_panel(&setup, "opened from its pin", |p| p.panel.as_deref() == Some("volume"));
     capture_input(&l, "pins-opened");
     hidden(&l);
 
@@ -859,6 +855,124 @@ fn p08_a_first_installs_pins_wait_for_their_plug_ins() {
     assert!(wait_until(WAIT, || pinned().len() == 3 && !pinned().iter().any(|k| k == PIN_PLACE)), "{:?}", pinned());
     capture_input(&l, "pins-own");
     hidden(&l);
+    l.quit_clean();
+}
+
+/// The strip and its list from the state file (left, top, width, height), and what the strip says.
+#[derive(Debug, Default, PartialEq)]
+struct StripLines {
+    strip: Option<[i32; 4]>,
+    list: Option<[i32; 4]>,
+    says: String,
+}
+
+fn wait_strip(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&StripLines) -> bool) -> StripLines {
+    let mut last = StripLines::default();
+    let ok = wait_until(WAIT, || {
+        let Ok(text) = std::fs::read_to_string(setup.state_file()) else { return false };
+        if !text.lines().any(|l| l.starts_with("plugin_rows\t")) {
+            return false;
+        }
+        let rect = |name: &str| {
+            let n: Vec<i32> = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('\t'))?.split('\t').filter_map(|n| n.parse().ok()).collect();
+            n.try_into().ok()
+        };
+        let says = text.lines().find_map(|l| l.strip_prefix("strip_says\t")).unwrap_or_default().to_string();
+        last = StripLines { strip: rect("strip"), list: rect("strip_list"), says };
+        pred(&last)
+    });
+    assert!(ok, "{what}: not reached; last {last:?}, {:?}\n{}", l.try_state(), desk_report());
+    last
+}
+
+/// A plug-in's strip stands over the input window and goes with it. What is pressed on it is told to the plug-in, and the
+/// box keeps the keyboard; Esc takes its list away first; its title opens the plug-in, under whose panel it is not there.
+#[test]
+fn p09_a_strip_stands_over_the_input_window_and_leaves_it_the_keyboard() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("plugins-p09");
+    // Not `echo`: the test build has one of its own.
+    let from = setup.root.dir("stripwalk");
+    let m = Manifest { id: "stripwalk".into(), name: "条走查".into(), keywords: vec!["stripwalk".into()], entry: "echo.exe".into(), background: true, strip: true, ..shell_manifest() };
+    std::fs::write(from.join(manifest::FILE), manifest::encode(&m)).unwrap();
+    std::fs::write(from.join("echo.exe"), echo_program()).unwrap();
+    placed(&setup, &from);
+    let its = setup.data.join("plugin-data").join("stripwalk");
+    std::fs::create_dir_all(&its).unwrap();
+    std::fs::write(its.join("on-start.txt"), "strip 琥珀色黄昏").unwrap();
+    // An evening: from orange down to a dark violet.
+    let evening: Vec<u8> = (0..104 * 104).flat_map(|i| { let k = i / 104; [60 + k / 3, 150 - k, 240 - k * 3 / 2, 255].map(|c| c as u8) }).collect();
+    std::fs::write(its.join("strip.png"), png(104, 104, &evening)).unwrap();
+    let look = |theme: &str| std::fs::write(setup.data.join("preferences.json"), format!(r#"{{"v":1,"data":{{"theme":"{theme}"}}}}"#)).unwrap();
+    look("light");
+    let l = setup.start_test_build();
+    let capture_strip = |name: &str| {
+        let all = windows_of_process("Zed::Window", l.pid()).into_iter().filter(|h| is_shown(*h) && title_of(*h) == "FinalTools");
+        for (n, h) in all.enumerate() {
+            capture_window(Some(h), &format!("{name}-{n}"));
+        }
+        capture_input(&l, name);
+    };
+    // A press at a place of the strip or its list, in logical units from its upper left.
+    let press_at = |r: [i32; 4], width: f32, (x, y): (f32, f32)| {
+        let scale = r[2] as f32 / width;
+        click_at(r[0] + (x * scale) as i32, r[1] + (y * scale) as i32, false);
+    };
+    let on_strip = |at: (f32, f32)| {
+        let r = wait_strip(&l, &setup, "the strip to press", |s| s.strip.is_some()).strip.unwrap();
+        press_at(r, 640.0, at);
+    };
+    const NEXT: (f32, f32) = (581.0, 29.0);
+    const CAPSULE: (f32, f32) = (466.0, 29.0);
+    const TITLE: (f32, f32) = (100.0, 20.0);
+    const MIDDLE: (f32, f32) = (350.0, 56.5);
+    const SECOND_GOES: (f32, f32) = (274.0, 126.0);
+    let in_front = || l.input_window().is_some_and(|h| foreground() == h);
+
+    emptied(&l);
+    let over = |s: &StripLines| {
+        let Some([x, y, w, h]) = s.strip else { return false };
+        let i = l.state().rect;
+        (x, w) == (i.0, i.2) && y + h < i.1 && i.1 - (y + h) <= h / 6
+    };
+    wait_strip(&l, &setup, "the strip over the window", |s| over(s) && s.says == "琥珀色黄昏\t" && s.list.is_none());
+    capture_strip("strip-light");
+    on_strip(NEXT);
+    wait_strip(&l, &setup, "its button told", |s| s.says.ends_with("\tnext"));
+    on_strip(MIDDLE);
+    wait_strip(&l, &setup, "its progress told", |s| s.says.rsplit_once("\tat ").and_then(|(_, at)| at.parse().ok()).is_some_and(|at: u32| (45_000..55_000).contains(&at)));
+    assert!(in_front(), "the input window is in front\n{}", desk_report());
+    l.search("shezhi");
+    wait_strip(&l, &setup, "the strip over the results", |s| over(s));
+
+    on_strip(CAPSULE);
+    let s = wait_strip(&l, &setup, "its list", |s| s.list.is_some());
+    capture_strip("strip-list-light");
+    press_at(s.list.unwrap(), 324.0, SECOND_GOES);
+    wait_strip(&l, &setup, "the list's button told", |s| s.says.ends_with("\ttwo go") && s.list.is_some());
+    assert!(in_front(), "still\n{}", desk_report());
+    press(VK_ESCAPE);
+    wait_strip(&l, &setup, "the list gone alone", |s| s.list.is_none() && over(s));
+    assert_eq!(l.state().text, "shezhi", "Esc was the list's");
+
+    on_strip(TITLE);
+    wait_panel(&setup, "its panel from the strip", |p| p.panel.as_deref() == Some("stripwalk"));
+    wait_strip(&l, &setup, "no strip over a panel", |s| s.strip.is_none());
+    hidden(&l);
+    wait_strip(&l, &setup, "none without the window", |s| s.strip.is_none());
+
+    look("dark");
+    l.wait("the look", |s| s.settings.get("preferences").is_some_and(|p| p.contains("dark")));
+    emptied(&l);
+    wait_strip(&l, &setup, "the strip again", |s| over(s));
+    on_strip(CAPSULE);
+    wait_strip(&l, &setup, "its list again", |s| s.list.is_some());
+    capture_strip("strip-dark");
+    press(VK_ESCAPE);
+    wait_strip(&l, &setup, "the list gone again", |s| s.list.is_none());
+    hidden(&l);
+    wait_strip(&l, &setup, "both gone", |s| s.strip.is_none() && s.list.is_none());
     l.quit_clean();
 }
 

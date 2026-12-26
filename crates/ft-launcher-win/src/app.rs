@@ -25,7 +25,7 @@ use ft_clip_win::paste::Delivered;
 use ft_clip_win::tap::{self, Brought, Tap};
 use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::chip;
-use ft_common::placement::{enlarged, launcher_left, LARGE_PANEL_SURFACE, PIN_CELL_DIP};
+use ft_common::placement::{enlarged, launcher_left, lowered, LARGE_PANEL_SURFACE, PIN_CELL_DIP};
 use ft_launcher_core::placement::{pins_left, slot_rect, window_height, PlaceInput, PointPx, INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::PIN_PLACE;
@@ -93,6 +93,7 @@ mod setup_ui;
 pub use setup_ui::setup_ui;
 mod shot;
 mod shot_settings;
+mod strip;
 pub(crate) use shot::is_shot_process;
 pub use shot::TEST_ACTIONS as SHOT_TEST_ACTIONS;
 #[cfg(feature = "shot-test-actions")]
@@ -5473,10 +5474,17 @@ fn height_for(a: &App, p: &ft_launcher_core::placement::Placement) -> i32 {
     }
 }
 
-/// Where the window goes for the launcher's placement `p`: there, or larger around it while it shows a large panel.
+/// Where the window goes for the launcher's placement `p`: there, larger around it while it shows a large panel, or lower at the
+/// top of a monitor while a plug-in's strip stands over it.
 fn shown_at(a: &App, p: ft_launcher_core::placement::Placement) -> ft_launcher_core::placement::Placement {
-    let monitor = a.monitors.infos.get(p.monitor).filter(|_| panel_shows(a) && a.plugins.is_large());
-    monitor.map_or(p, |m| enlarged(&p, LARGE_PANEL_SURFACE, m))
+    let Some(m) = a.monitors.infos.get(p.monitor) else { return p };
+    if panel_shows(a) && a.plugins.is_large() {
+        enlarged(&p, LARGE_PANEL_SURFACE, m)
+    } else if strip::wanted(a).is_some() {
+        lowered(&p, strip::room(p.dpi), m)
+    } else {
+        p
+    }
 }
 
 /// How high a large panel may be under the input row of the window placed as `p`, in logical units. `None` for any other panel.
@@ -5490,6 +5498,12 @@ fn dragged_left(a: &App, monitor: usize, left: i32) -> i32 {
     let large = panel_shows(a) && a.plugins.is_large();
     let (Some(p), Some(m), true) = (a.session.placement(), a.monitors.infos.get(monitor), large) else { return left };
     launcher_left(left, p.x, p.surface, LARGE_PANEL_SURFACE, m)
+}
+
+/// And its top: where the launcher's is when it was let go as low as a strip had put it.
+fn dragged_top(a: &App, monitor: usize, top: i32) -> i32 {
+    let p = a.session.placement().filter(|p| p.monitor == monitor && !a.plugins.is_large());
+    p.map_or(top, |p| if shown_at(a, *p).y == top { p.y } else { top })
 }
 
 fn place(p: ft_launcher_core::placement::Placement) {
@@ -6917,6 +6931,7 @@ fn write_test_state() {
             out.push_str(&format!("plugin_notice\t{text}\n"));
         }
         out.push_str(&format!("plugin_rows\t{}\t{}\n", plugin_lines(a), plugin_selected(a).map_or("-".to_string(), |s| s.to_string())));
+        out.push_str(&strip::state());
         out.push_str(&format!("rect\t{}\t{}\t{}\t{}\n", rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top));
         if let Some(p) = a.session.placement() {
             out.push_str(&format!("placement\t{}\t{}\t{}\t{}\n", p.monitor, p.x, p.y, p.width));

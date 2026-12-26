@@ -54,6 +54,7 @@ One per plug-in, beside its program, in the plug-in's folder under the data fold
 | `panel` | boolean, optional | `true` when absent: choosing the plug-in opens its panel. `false`: it has none (`native.md`, section 1) |
 | `background` | boolean, optional | `false` when absent. `true`: kept running with FinalTools (`native.md`, section 4) |
 | `gauges` | boolean, optional | `false` when absent. `true`: shows something at the end of the input row (`gauges`, section 3), and 已安装 has the switch 在输入栏显示 for it. Only one with `background` does, since nothing else runs with no panel open. A host from before the field ignores it |
+| `strip` | boolean, optional | `false` when absent. `true`: shows a strip over the input window (`strip`, section 3), on the terms of `gauges` and with the same switch |
 | `large` | boolean, optional | `false` when absent. `true`: its panel gets a window as large as the management centre, 980 by 640 units instead of 640 by up to 408 (`panel.md`, section 2). A host from before the field ignores it |
 | `icon` | string, optional | A plain file name ending in `.png`, same rules as `entry` |
 
@@ -110,6 +111,7 @@ itself too. The messages about the process, `done` after each of the host's, and
 | `picture { picture }` | An encoded image (PNG, JPEG, GIF, BMP, WebP; the host decodes) to show as a `picture` component | The image |
 | `notify { text, level }` | One line, up to 256 characters, shown outside the panel | |
 | `gauges { gauges }` | What the plug-in shows at the end of the input row, replacing what it showed before; none takes it away. Up to 5, each `{ icon, rings, text, badge, glow }` (below). With a panel open or not. Only to a host whose `hello` said `gauges` | The icons, one after another |
+| `strip { strip }` | What the plug-in shows over the input window (below), replacing what it showed before; none takes it away. With a panel open or not. Only to a host whose `hello` said `strip` | Its picture, or empty |
 | `close` | The plug-in is done; the host closes the panel and ends it | |
 
 **Requests** carry a number the plug-in chooses (`request`, distinct among its open requests); the answer carries
@@ -163,6 +165,19 @@ KiB, at most 256 pixels a side); `rings`, the outer one first, each `{ value, le
 draws the icon faint: nothing is known. `badge`, up to 2 characters or none, tells it from another with the same icon, and `glow`, left out for none,
 says that something of it is over soon: `{ step, left, of, look }`, `step` 1 to 3, louder each; `left` of the `of` hours there were when it
 first asked to be seen; and `look`, `stripes` (the default, and what an unknown one is taken for), `crumble`, `dust`, `count` or `fuse`. What a ring counts is the plug-in's to say in the text. Where they stand: `panel.md`, section 5.
+
+**A strip** is one line for something that goes on beside what the person types, such as the music that plays
+(`ft_plugin_core::strip`). `picture` is how many bytes the payload has (up to 1 MiB; 0, and the plug-in's icon stands there); `title`;
+`detail` beside it; `text`, the second line, with `note`, a word before it. `progress`, `{ at, of, moves, seeks }` in milliseconds: the
+host counts on from `at` by its own clock while it `moves`, draws a bar when there is an end (`of`), and lets the person move it when it
+`seeks`. `lines`, up to 1,000 of `{ at, text }`, take the place of `text` from their moment of the progress on, so the words of a song are
+sent once and not line by line; an empty one gives the place back. `buttons`, up to 5 of `{ id, icon, label, strong, enabled }`; `icon` is one of
+the host's (`play`, `pause`, `stop`, `previous`, `next`, `close`, `check`, `add`; another is a dot). `choice`,
+`{ label, title, items }`: a capsule that opens a list of up to 64 of `{ id, title, detail, on, amount, buttons }`, where `amount` is
+`{ value, text }` in 1,000 steps and there are up to 2 buttons `{ id, label }`. A text has up to 200 characters on one line, a label or note 32. What
+the person did comes back as `strip` (`native.md`, section 3): `pressed { button }`, `sought { at }`, `item_pressed { item, button }`,
+`item_set { item, value, done }`, which is told while the amount is dragged too. Only what the last strip offers is told, and an older
+place of what is dragged gives way to a newer one. Where it stands: `panel.md`, section 5.
 
 **An address** is read by `ft_plugin_core::url::parse`, the one parser in the program (the update module sends its own
 requests through it), and must be `https://`, a host name in lower case, no port written, no
