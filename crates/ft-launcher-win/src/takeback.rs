@@ -29,16 +29,17 @@
 //!   the modifiers went down in earlier events, so theirs is read with `GetAsyncKeyState`.
 //!
 //! 单按 Win 键呼出 (REQ-440, REQ-441; off by default) uses the same hook. [`wintap`] says which release of a Win key ends a tap;
-//! such a release is kept, and [`release_masked`] puts it in again behind a key that does nothing ([`wintap::MASK`]), so that the
-//! system does not open Start. All in one go and before the procedure answers, so that no key of the person's comes
-//! between. While a hotkey field records, the hook is in as well, for Start to stay closed.
+//! such a release is kept, and [`release_masked`] puts it in again behind a key that does nothing ([`wintap::MASK`]), so that
+//! the system does not open Start; all in one go and before the procedure answers, so that no key of the person's comes
+//! between. Then the launcher is told, and gives the tap back where it is Start's after all ([`give_tap`]). While a hotkey field
+//! records, the hook is in as well, for Start to stay closed.
 //!
 //! Named limits: a window of an elevated program gives this program's hook no keys. Another program's hook may still come
 //! first for a combination without a modifier, when it keeps the modifier's press too, or when it goes in again at the same
 //! press as this one does.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -94,8 +95,8 @@ static WANTED: AtomicU32 = AtomicU32::new(0);
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 /// The relay hotkey while it is registered, packed; else 0. Written by the launcher's thread, read by the hook's.
 static RELAY: AtomicU32 = AtomicU32::new(0);
-/// What a tap of the Win key does ([`wintap::Mode::code`]). Written by the launcher's thread, read by the hook's.
-static TAP: AtomicU8 = AtomicU8::new(0);
+/// A tap of the Win key is kept from the system, and the launcher told. Written by the launcher's thread, read by the hook's.
+static TAPS: AtomicBool = AtomicBool::new(false);
 /// The relay key's press was stopped: its release is to be stopped as well.
 static STOPPED: AtomicBool = AtomicBool::new(false);
 /// The main keys that were kept and are down; more than one only when the combination changed meanwhile. One list for
@@ -225,10 +226,22 @@ pub fn give_tap() {
     }
     let win = u32::from(VK_LWIN.0);
     let keys = [masked_key(win, 0, KEYEVENTF_EXTENDEDKEY), masked_key(win, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP)];
-    // SAFETY: two input structures built here.
-    if unsafe { SendInput(&keys, std::mem::size_of::<INPUT>() as i32) } != 2 {
-        log("hotkeys: a tap of the Win key could not be given back");
+    let mut sent = put_in_keys(&keys);
+    // The press alone would leave Win down for every key that follows.
+    for _ in 0..3 {
+        if sent == 1 {
+            sent += put_in_keys(&keys[1..]);
+        }
     }
+    if sent != 2 {
+        log(&format!("hotkeys: a tap of the Win key could not be given back ({sent} of 2 events)"));
+    }
+}
+
+/// How many of `keys` the system took, from the first on.
+fn put_in_keys(keys: &[INPUT]) -> u32 {
+    // SAFETY: input structures the caller built.
+    unsafe { SendInput(keys, std::mem::size_of::<INPUT>() as i32) }
 }
 
 /// The release of the Win key in `event`, put in again behind [`wintap::MASK`]. False: it was not, and the one that came is to
@@ -237,8 +250,12 @@ fn release_masked(event: &KBDLLHOOKSTRUCT) -> bool {
     let extended = if event.flags.contains(LLKHF_EXTENDED) { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
     let mask = u32::from(wintap::MASK);
     let keys = [masked_key(mask, 0, KEYBD_EVENT_FLAGS(0)), masked_key(mask, 0, KEYEVENTF_KEYUP), masked_key(event.vkCode, event.scanCode, KEYEVENTF_KEYUP | extended)];
-    // SAFETY: three input structures built here.
-    unsafe { SendInput(&keys, std::mem::size_of::<INPUT>() as i32) == 3 }
+    let sent = put_in_keys(&keys);
+    if sent == 1 {
+        // The key before it is not to stay down either.
+        put_in_keys(&keys[1..2]);
+    }
+    sent == 3
 }
 
 fn tell(what: usize) {
@@ -281,15 +298,12 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if event.dwExtraInfo == MASKED {
             return hand_on(whole, code, wp, lp);
         }
-        // Whatever a tap does now: the setting may change, or a window come to the front, while the key is down.
+        // Whether taps are kept now or not: that may change while the key is down.
         let mut win = WIN.get();
         let tap = wintap::judge(&mut win, vk, down, Instant::now(), || is_down(VIRTUAL_KEY(vk)), || others_down(vk));
         WIN.set(win);
-        let mode = wintap::Mode::from_code(TAP.load(Ordering::Relaxed));
-        if tap && mode != wintap::Mode::Off && !ENDING.get() && release_masked(event) {
-            if mode == wintap::Mode::Summon {
-                tell(TAPPED);
-            }
+        if tap && TAPS.load(Ordering::Relaxed) && !ENDING.get() && release_masked(event) {
+            tell(TAPPED);
             return LRESULT(1);
         }
         let wanted = if ENDING.get() { 0 } else { WANTED.load(Ordering::Relaxed) };
@@ -408,15 +422,15 @@ pub struct KeyHook {
     hwnd: HWND,
     /// It takes the summon's combination back, and is not in for the Win key alone.
     pub takes: bool,
-    /// The press told last was a tap of the Win key ([`TAPPED`]).
+    /// The press on its way to the summon is a tap of the Win key ([`TAPPED`]).
     pub tapped: bool,
     /// The relay hotkey is registered, and its key on the way.
     waiting: bool,
 }
 
 impl KeyHook {
-    /// Puts the hook in, for `hwnd`. It takes nothing until [`KeyHook::want`] names a combination or [`KeyHook::tap`] a use of the Win
-    /// key.
+    /// Puts the hook in, for `hwnd`. It takes nothing until [`KeyHook::want`] names a combination or [`KeyHook::keep_taps`]
+    /// is told to.
     pub fn start(hwnd: HWND) -> Result<KeyHook, String> {
         TARGET.store(hwnd.0 as isize, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
@@ -430,14 +444,10 @@ impl KeyHook {
         WANTED.store(hk.filter(|hk| may_take(*hk)).map_or(0, pack), Ordering::Relaxed);
     }
 
-    /// What a tap of the Win key does from here on.
-    pub fn tap(&mut self, mode: wintap::Mode) {
-        TAP.store(mode.code(), Ordering::Relaxed);
-    }
-
-    /// As [`KeyHook::tap`] was told last.
-    pub fn tap_mode(&self) -> wintap::Mode {
-        wintap::Mode::from_code(TAP.load(Ordering::Relaxed))
+    /// From here on a tap of the Win key is kept and told ([`TAPPED`]), or not. What becomes of it is the launcher's to say then,
+    /// by the program that is in front at that moment.
+    pub fn keep_taps(&mut self, on: bool) {
+        TAPS.store(on, Ordering::Relaxed);
     }
 
     /// After [`WM_TAKEN`], on the window's thread: a relay hotkey is ours from here to [`KeyHook::relayed`], and its key
@@ -489,7 +499,7 @@ pub enum Relay {
 impl Drop for KeyHook {
     fn drop(&mut self) {
         self.want(None);
-        self.tap(wintap::Mode::Off);
+        self.keep_taps(false);
         self.relayed();
         // SAFETY: a message with no pointers to a thread this value started.
         if let Err(e) = unsafe { PostThreadMessageW(self.id, WM_END, WPARAM(0), LPARAM(0)) } {

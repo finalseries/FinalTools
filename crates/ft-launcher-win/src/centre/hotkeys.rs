@@ -233,13 +233,13 @@ pub fn default_of(slot: Slot) -> Hotkey {
 /// The options of 全屏时单按 Win 键, as they stand.
 pub const FULLSCREEN_WIN_TAPS: [FullscreenWinTap; 2] = [FullscreenWinTap::StartMenu, FullscreenWinTap::Nothing];
 
-/// What the recorder's refusal says on the slot's line: modifiers only (for the summon, Win alone has a switch of its own,
+/// What the recorder's refusal says on the slot's line: modifiers only (`win_alone`, for the summon: that has a switch of its own,
 /// REQ-414), a form refusal (which carries the combination as pressed, so the text names the key the person pressed), or two main
 /// keys. Nothing else is refused (S1).
-pub fn refused_text(slot: Slot, r: Refused) -> String {
+pub fn refused_text(slot: Slot, r: Refused, win_alone: bool) -> String {
     match r {
-        Refused::WinAlone if slot == Slot::Summon => text::WIN_ALONE.to_string(),
-        Refused::ModifiersOnly | Refused::WinAlone => text::MODIFIERS_ONLY.to_string(),
+        Refused::ModifiersOnly if win_alone && slot == Slot::Summon => text::WIN_ALONE.to_string(),
+        Refused::ModifiersOnly => text::MODIFIERS_ONLY.to_string(),
         Refused::Form { error, pressed } => form_text(error, pressed),
         Refused::TwoMainKeys => text::TWO_MAIN_KEYS.to_string(),
     }
@@ -394,19 +394,19 @@ mod tests {
     #[test]
     fn refused_text_says_each_recorder_refusal() {
         assert_eq!(
-            refused_text(Slot::Summon, Refused::ModifiersOnly),
+            refused_text(Slot::Summon, Refused::ModifiersOnly, false),
             "只按了修饰键。请再按一个主键，例如 Ctrl+Alt+K。若已按了主键仍看到这句，该组合可能已被系统或其他程序占用。"
         );
-        assert_eq!(refused_text(Slot::Summon, Refused::TwoMainKeys), "只能有一个主键。");
+        assert_eq!(refused_text(Slot::Summon, Refused::TwoMainKeys, false), "只能有一个主键。");
         let bare_k = Hotkey { ctrl: false, alt: false, shift: false, win: false, virtual_key: 0x4B };
         assert_eq!(
-            refused_text(Slot::Summon, Refused::Form { error: FormError::NoModifier, pressed: bare_k }),
+            refused_text(Slot::Summon, Refused::Form { error: FormError::NoModifier, pressed: bare_k }, false),
             "「K」需要配合 Ctrl、Alt、Shift 或 Win 使用；只有 F1～F24（F12 除外）可以单独使用。"
         );
         let f12 = Hotkey { virtual_key: 0x7B, ..bare_k };
-        assert_eq!(refused_text(Slot::Summon, Refused::Form { error: FormError::F12Alone, pressed: f12 }), "F12 保留给调试器，不能单独使用。");
+        assert_eq!(refused_text(Slot::Summon, Refused::Form { error: FormError::F12Alone, pressed: f12 }, false), "F12 保留给调试器，不能单独使用。");
         for e in [FormError::NotAKey, FormError::ModifierAsMainKey] {
-            assert_eq!(refused_text(Slot::Summon, Refused::Form { error: e, pressed: bare_k }), "这个按键不能用作快捷键。");
+            assert_eq!(refused_text(Slot::Summon, Refused::Form { error: e, pressed: bare_k }, false), "这个按键不能用作快捷键。");
         }
     }
 
@@ -490,9 +490,10 @@ mod tests {
     /// REQ-414: only the summon's field names the switch for Win alone.
     #[test]
     fn win_alone_names_the_switch_on_the_summons_field_only() {
-        assert_eq!(refused_text(Slot::Summon, Refused::WinAlone), text::WIN_ALONE);
+        assert_eq!(refused_text(Slot::Summon, Refused::ModifiersOnly, true), text::WIN_ALONE);
         assert!(text::WIN_ALONE.contains(text::WIN_TAP));
-        assert_eq!(refused_text(Slot::History, Refused::WinAlone), text::MODIFIERS_ONLY);
+        assert_eq!(refused_text(Slot::History, Refused::ModifiersOnly, true), text::MODIFIERS_ONLY);
+        assert_eq!(refused_text(Slot::Summon, Refused::TwoMainKeys, true), text::TWO_MAIN_KEYS);
     }
 
     /// REQ-440, REQ-441: the switch, what is said when the hook is not in, and the choice, which can be changed only while

@@ -507,7 +507,7 @@ goes in before the hook answers for the modifier, so that a main key right after
 The switch 单按 Win 键呼出 (`win_tap_summon`, off by default) makes a tap of either Win key what the summon hotkey is.
 `RegisterHotKey` has no form for Win alone, so it uses the hook of 7.3 (`takeback.rs`, `KeyHook`), which is now in while either
 switch is on. `wintap.rs` holds the two decisions, both without a call to the system: which release ends a tap, and what a
-tap does now.
+tap comes to.
 
 - **The press passes, the release is judged.** Win goes down for every program as it came, so Win+E and the others are
   the system's as before. A tap is a press with no other modifier down and no other key pressed before the release. When
@@ -518,20 +518,23 @@ tap does now.
   Start closed; the desktop tests of K-435 and K-439 check it. It is not 0xE8, which is unassigned too:
   another program that uses the Win key answered that one and kept Start closed at the next tap, even with FinalTools gone. When `SendInput` puts in fewer, the release that came
   goes on, so that Win is never left down; Start then opens.
-- **The summon.** The hook tells the launcher as it does for a combination taken back, and the way from there is 7.3's: the
-  relay key for the foreground, the guard asked once more, then the summon.
-- **Where it does not summon.** Each evaluation of the guard says what a tap does: over a full-screen program, what 全屏时单按 Win 键
-  says (`fullscreen_win_tap`: `start_menu`, the default, or `nothing`); over a program on the do-not-summon list alone, Start.
-  Full screen comes first when both hold. Start here means that the hook leaves the release alone. A program that has just
-  come to the front, or just become full screen, may not have been evaluated yet: the tap is kept then, the guard asked
-  before the summon says no, and after a new evaluation a tap that is Start's is given back, as a press and release of Win.
-- **Off is off at once.** What a tap does is one number the hook reads at the release. Dropping the hook sets it to Off
-  before the hook's thread has ended, and a process that ends takes its hooks with it.
+- **What becomes of a tap is asked at the tap.** The hook keeps every tap while the switch is on and tells the launcher, which has
+  the guard evaluate then: a program may have come to the front, or left full screen, with no evaluation since the last one.
+  - Nothing in the way: the summon. The way from there is 7.3's: the relay key for the foreground, the guard asked once more, then
+    the summon. Where it says no this time, the tap is asked about again.
+  - Over a full-screen program, what 全屏时单按 Win 键 says (`fullscreen_win_tap`: `start_menu`, the default, or `nothing`). Over a
+    program on the do-not-summon list alone, Start. Full screen comes first when both hold.
+  - Where it is Start's, the tap is given back, as a press and release of Win that the hook lets by. When the system takes the press
+    alone, the release is put in again by itself.
+  - Where the program in front cannot be told (7.3's unsettled read), nothing comes of the tap, as of the summon hotkey.
+- **Off is off at once.** Whether taps are kept is one value the hook reads at the release. Dropping the hook sets it to no
+  before the hook's thread has ended, and a process that ends takes its hooks with it. A tap kept just before is given back.
 - **What it keeps.** Of the keys, one thing: the Win key that is down, when it was last pressed or repeated, and whether another key came since.
   It does not keep which. Nothing is stored or logged.
 - **While a field records** the hook is in with either switch off as well, and a tap does nothing: Start would take the
   foreground and end the recording before the field could say what REQ-414 asks. Win alone in the summon's field names the
-  switch; in any other field it is the line for modifiers alone.
+  switch; in any other field it is the line for modifiers alone. That it was Win alone is the hook's word, not the field's: a main
+  key that another program registered never reaches the field, and the line for modifiers alone is the one that names that case.
 - **What it cannot do.** The keys typed into a window of a program run as administrator do not reach the hook, so there a tap opens Start;
   the page says so for both settings.
 

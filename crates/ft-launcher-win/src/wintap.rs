@@ -24,49 +24,26 @@ pub const MASK: u16 = 0x97;
 /// release was missed (Win+L: the lock screen got it) and a press is a new one.
 const SILENT: Duration = Duration::from_millis(1500);
 
-/// What a tap does now.
+/// What becomes of a tap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode {
+pub enum Tap {
     /// It is the system's: Start opens.
-    Off,
+    Start,
     /// Start stays closed, and nothing else comes of it.
     Nothing,
-    /// Start stays closed, and the launcher is told.
     Summon,
 }
 
-impl Mode {
-    pub fn code(self) -> u8 {
-        match self {
-            Mode::Off => 0,
-            Mode::Nothing => 1,
-            Mode::Summon => 2,
-        }
-    }
-
-    pub fn from_code(code: u8) -> Mode {
-        match code {
-            1 => Mode::Nothing,
-            2 => Mode::Summon,
-            _ => Mode::Off,
-        }
-    }
-}
-
-/// `recording`: a hotkey field records. Start would take the foreground from it and end the recording before the field
-/// could say that Win alone is no hotkey (REQ-414). Full screen comes before the list (REQ-440).
-pub fn mode(on: bool, fullscreen: FullscreenWinTap, block: Block, recording: bool) -> Mode {
-    if recording {
-        return Mode::Nothing;
-    }
+/// `on`: 单按 Win 键呼出. `block`: what the program in front asks for at the tap. Full screen comes before the list (REQ-440).
+pub fn becomes(on: bool, fullscreen: FullscreenWinTap, block: Block) -> Tap {
     match (on, block) {
-        (false, _) => Mode::Off,
+        (false, _) => Tap::Start,
         (true, Block { fullscreen: true, .. }) => match fullscreen {
-            FullscreenWinTap::StartMenu => Mode::Off,
-            FullscreenWinTap::Nothing => Mode::Nothing,
+            FullscreenWinTap::StartMenu => Tap::Start,
+            FullscreenWinTap::Nothing => Tap::Nothing,
         },
-        (true, Block { listed: true, .. }) => Mode::Off,
-        (true, _) => Mode::Summon,
+        (true, Block { listed: true, .. }) => Tap::Start,
+        (true, _) => Tap::Summon,
     }
 }
 
@@ -213,26 +190,21 @@ mod tests {
     }
 
     /// REQ-440 and REQ-441: off is the system's; full screen asks the setting, also for a listed program; the list alone
-    /// leaves the key to the system; a field that records keeps Start closed.
+    /// leaves the key to the system.
     #[test]
-    fn what_a_tap_does() {
+    fn what_becomes_of_a_tap() {
         use FullscreenWinTap::{Nothing, StartMenu};
         let block = |fullscreen, listed| Block { fullscreen, listed };
         for full in [StartMenu, Nothing] {
             for b in [block(false, false), block(true, false), block(false, true), block(true, true)] {
-                assert_eq!(mode(false, full, b, false), Mode::Off);
-                assert_eq!(mode(false, full, b, true), Mode::Nothing);
-                assert_eq!(mode(true, full, b, true), Mode::Nothing);
+                assert_eq!(becomes(false, full, b), Tap::Start);
             }
-            assert_eq!(mode(true, full, Block::NONE, false), Mode::Summon);
-            assert_eq!(mode(true, full, block(false, true), false), Mode::Off);
+            assert_eq!(becomes(true, full, Block::NONE), Tap::Summon);
+            assert_eq!(becomes(true, full, block(false, true)), Tap::Start);
         }
         for listed in [false, true] {
-            assert_eq!(mode(true, StartMenu, block(true, listed), false), Mode::Off);
-            assert_eq!(mode(true, Nothing, block(true, listed), false), Mode::Nothing);
-        }
-        for m in [Mode::Off, Mode::Nothing, Mode::Summon] {
-            assert_eq!(Mode::from_code(m.code()), m);
+            assert_eq!(becomes(true, StartMenu, block(true, listed)), Tap::Start);
+            assert_eq!(becomes(true, Nothing, block(true, listed)), Tap::Nothing);
         }
     }
 }

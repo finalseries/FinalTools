@@ -48,7 +48,7 @@ use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFrom
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::Ime::{ImmAssociateContext, ImmAssociateContextEx, HIMC, IACE_DEFAULT};
-use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetFocus, VK_LWIN, VK_RWIN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::theme::{Palette, Rgb};
@@ -1908,6 +1908,21 @@ pub fn hotkey_pressed(hk: ft_common::summon::Hotkey) -> bool {
     true
 }
 
+thread_local! {
+    /// REQ-414, since the last key-down: the field refused modifiers alone; and the hook, which sees also the keys that never
+    /// reach the field, said that it was the Win key by itself. The two come in either order, and the second takes both.
+    static WIN_ALONE: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+}
+
+/// The keyboard hook kept a tap of the Win key while a field records.
+pub fn win_tapped() {
+    let refused = WIN_ALONE.with(|w| w.get().0);
+    WIN_ALONE.with(|w| w.set((false, !refused)));
+    let Some(slot) = RECORDING.with(|r| r.get()).slot.filter(|_| refused) else { return };
+    hotkeys_say(slot, Some(hotkeys::refused_text(slot, ft_prefs_core::recorder::Refused::ModifiersOnly, true)));
+    dirty();
+}
+
 /// One input to the recorder of the field being recorded, and what its step means for the page: `Some(true)`
 /// swallowed, `Some(false)` the recording ended and the key is an ordinary one again (Tab), `None` passed on as if
 /// the recorder were not there.
@@ -1941,7 +1956,10 @@ fn recorder_step(input: ft_prefs_core::recorder::Input) -> Option<bool> {
             Some(true)
         }
         Step::Refused(r) => {
-            let text = hotkeys::refused_text(slot, r);
+            let by_modifiers = r == ft_prefs_core::recorder::Refused::ModifiersOnly;
+            let win_alone = by_modifiers && WIN_ALONE.with(|w| w.get().1);
+            WIN_ALONE.with(|w| w.set((by_modifiers && !win_alone, false)));
+            let text = hotkeys::refused_text(slot, r, win_alone);
             log(&format!("settings: recording refused: {text}"));
             hotkeys_say(slot, Some(text));
             Some(true)
@@ -1968,6 +1986,7 @@ fn hotkeys_arm(slot: Slot) {
     let mut recorder = ft_prefs_core::recorder::Recorder::OFF;
     let _ = recorder.step(ft_prefs_core::recorder::Input::Arm);
     RECORDING.with(|r| r.set(hotkeys::Recording { slot: Some(slot), recorder }));
+    WIN_ALONE.with(|w| w.set((false, false)));
     hotkeys_say(slot, None);
     if let Some(ask) = OWN_LOOP.with(|o| o.get()) {
         ask();
@@ -1991,6 +2010,11 @@ pub fn pre_translate(msg: &MSG) -> bool {
         return true;
     }
     let holds_now = |hk| hotkeys_now().is_some_and(|n| n.holds(hk));
+    if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        // The hook's word may come before the press it is about: only another key makes it an old one.
+        let win = [VK_LWIN, VK_RWIN].iter().any(|vk| msg.wParam.0 == usize::from(vk.0));
+        WIN_ALONE.with(|w| w.set((false, win && w.get().1)));
+    }
     let Some(input) = crate::hotkeys::recorder_input(msg, holds_now) else { return false };
     let answer = recorder_step(input);
     dirty();

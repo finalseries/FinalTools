@@ -448,7 +448,7 @@ mod quiet {
     use ft_launcher_core::persist::{encode_user_data, USER_DATA_FILE};
     use ft_launcher_core::user::UserData;
     use ft_launcher_win::windows::Win32::Foundation::HWND;
-    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_F15, VK_LWIN, VK_RWIN};
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_WIN, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_F15, VK_LWIN, VK_RWIN};
     use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{IsWindow, WM_APP};
     use ft_prefs_core::groups::Group;
     use std::collections::BTreeMap;
@@ -747,6 +747,24 @@ mod quiet {
         l.quit_clean();
     }
 
+    /// A hotkey of this test's thread, as another program has it; its message is read by nobody.
+    struct Registered;
+
+    impl Registered {
+        fn start(mods: HOT_KEY_MODIFIERS, vk: VIRTUAL_KEY) -> Registered {
+            // SAFETY: a hotkey of this thread, given back below.
+            unsafe { RegisterHotKey(None, 1, mods, u32::from(vk.0)) }.expect("the other program's hotkey");
+            Registered
+        }
+    }
+
+    impl Drop for Registered {
+        fn drop(&mut self) {
+            // SAFETY: the hotkey registered above, on the same thread.
+            let _ = unsafe { UnregisterHotKey(None, 1) };
+        }
+    }
+
     const TAP_ON: &str = r#"{"win_tap_summon":true}"#;
     const TAP_ON_NOTHING: &str = r#"{"win_tap_summon":true,"fullscreen_win_tap":"nothing"}"#;
 
@@ -939,9 +957,8 @@ mod quiet {
         assert!(!l.shown());
         assert_eq!(foreground(), full.hwnd, "K-439: the program still in front; {}", desk_report());
         assert!(!full.lost_focus_in(&full.tail(from)), "K-439: the program kept its focus");
+        // At once: the tap is judged by what is in front then, not by the last evaluation.
         full.shape(FRAMED);
-        front(&desk, &full);
-        state(&l, &setup, "the summon back", |m| m.get("hotkey summon").is_some_and(|v| v.contains("registered")));
         win_tap(VK_LWIN);
         shown_in_front(&l, "K-439: no longer full screen");
         start_stays_closed("K-439: no longer full screen");
@@ -966,6 +983,19 @@ mod quiet {
         win_tap(VK_LWIN);
         query(&l, &setup, "the switch named", |m| says(m, text::WIN_ALONE) && is(m, "recording", "1"));
         start_stays_closed("REQ-414");
+        // A main key that another program registered does not reach the field, which sees Win alone; the hook knows better.
+        {
+            let _other = Registered::start(MOD_WIN, VK_F15);
+            for _ in 0..2 {
+                send_keys(&[key_input(VK_LWIN, false)]);
+                std::thread::sleep(Duration::from_millis(30));
+                press(VK_F15);
+                send_keys(&[key_input(VK_LWIN, true)]);
+                query(&l, &setup, "a main key that is taken", |m| says(m, text::MODIFIERS_ONLY) && !says(m, text::WIN_ALONE) && is(m, "recording", "1"));
+            }
+        }
+        win_tap(VK_LWIN);
+        query(&l, &setup, "the switch named again", |m| says(m, text::WIN_ALONE));
         assert_eq!(foreground(), settings, "the settings window in front; {}", desk_report());
         press(VK_ESCAPE);
         query(&l, &setup, "the recording ended", |m| is(m, "recording", "0"));

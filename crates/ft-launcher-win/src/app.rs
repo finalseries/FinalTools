@@ -4196,13 +4196,13 @@ fn without_save(effects: Vec<Effect>) -> impl Iterator<Item = Effect> {
 }
 
 /// PR 6: one evaluation after a change of the table or of the two settings (not posted).
-fn guard_evaluate(why: &str) {
-    guard_run(why);
+fn guard_evaluate(why: &str) -> Option<ft_prefs_core::dnd::Block> {
+    guard_run(why)
 }
 
 /// PR 6: one evaluation, its log line, and one notice for each row lost while it was handed over: a posted WM_GUARD,
-/// or the evaluation that follows a change.
-fn guard_run(why: &str) {
+/// or the evaluation that follows a change. What the program in front asks for; `None`: that could not be told.
+fn guard_run(why: &str) -> Option<ft_prefs_core::dnd::Block> {
     let h = handles();
     let Some(done) = with(|a| crate::guard::evaluate(&a.prefs, &mut a.table, &mut crate::hotkeys::System { hwnd: h.hwnd })).flatten() else {
         // The app state or the guard is in use (this runs inside a nested loop of a `with`): nothing was evaluated.
@@ -4210,13 +4210,15 @@ fn guard_run(why: &str) {
         // here: it would run in the same loop (R4).
         crate::guard::not_evaluated();
         log(&format!("guard: {why}: not evaluated (state in use)"));
-        return;
+        return None;
     };
     // Test builds only (finding 15): every evaluation that ran counts, changed or not, so a desktop test sees a
     // trigger even when no row changed (no log line is written then).
     #[cfg(feature = "desktop-tests")]
     GUARD_RUNS.with(|c| c.set(c.get() + 1));
+    let mut blocks = None;
     if let ft_prefs_core::dnd::Evaluated::Done { block, reconciled } = &done {
+        blocks = Some(*block);
         // Every change of the summon's row is followed by an evaluation.
         key_hook_follow();
         key_hook_aim(*block);
@@ -4236,7 +4238,7 @@ fn guard_run(why: &str) {
             && reconciled.yield_failed.is_empty();
         if quiet {
             // Cost: an evaluation that changed nothing writes nothing (no log line while typing or dragging).
-            return;
+            return blocks;
         }
         if let Some(now) = hotkeys_current() {
             settings::hotkeys_changed(&now);
@@ -4244,6 +4246,7 @@ fn guard_run(why: &str) {
     }
     log(&format!("guard: {why}: {done:?}"));
     write_test_state();
+    blocks
 }
 
 /// The hook takes the summon's combination back now: it works although another program holds it.
@@ -4252,14 +4255,14 @@ fn taking(a: &App) -> bool {
 }
 
 /// 抢回呼出快捷键: the hook takes the summon's combination while the program in front leaves it to us (REQ-420, REQ-422);
-/// while it does not, the key is that program's, as for a yielded row. 单按 Win 键呼出: what a tap does over it (REQ-440, REQ-441).
+/// while it does not, the key is that program's, as for a yielded row. 单按 Win 键呼出: taps are kept over every program, and [`win_tapped`]
+/// asks which it is.
 fn key_hook_aim(block: ft_prefs_core::dnd::Block) {
     with(|a| {
         let hk = a.table.row(HotkeySlot::Summon).stored;
-        let tap = crate::wintap::mode(a.prefs.win_tap_summon, a.prefs.fullscreen_win_tap, block, RECORDS.get());
         if let Some(h) = &mut a.key_hook {
             h.want(Some(hk).filter(|hk| h.takes && !block.blocks(HotkeySlot::Summon.class()) && ft_prefs_core::hotkey::form(*hk).is_ok()));
-            h.tap(tap);
+            h.keep_taps(a.prefs.win_tap_summon || RECORDS.get());
         }
     });
 }
@@ -4318,7 +4321,7 @@ fn key_hook_recording(on: bool) {
     if on {
         with(|a| {
             if let Some(h) = &mut a.key_hook {
-                h.tap(crate::wintap::Mode::Nothing);
+                h.keep_taps(true);
             }
         });
     } else {
@@ -4402,7 +4405,8 @@ fn on_taken() {
     if !matches!(checked, Some(ft_prefs_core::dnd::Press::Deliver(_))) {
         log(&format!("hotkeys: {} dropped ({checked:?})", if tapped { "a tap of the Win key".to_string() } else { format!("taken back {}", hotkey_text(pressed)) }));
         if tapped && checked == Some(ft_prefs_core::dnd::Press::Blocked) {
-            blocked_tap();
+            // Another program came to the front on the way.
+            win_tapped();
         }
         return;
     }
@@ -4413,13 +4417,24 @@ fn on_taken() {
     summon_by(HotkeySlot::Summon);
 }
 
-/// A tap was kept to summon, and the program in front turns out to be one we do not summon over: it came to the front, or became
-/// full screen, with no evaluation since. Now there is one, and where it leaves the key to the system, the tap is given back
-/// (REQ-440, REQ-441).
-fn blocked_tap() {
-    guard_evaluate("a tap of the Win key");
-    if with(|a| a.key_hook.as_ref().is_some_and(|h| h.tap_mode() == crate::wintap::Mode::Off)) == Some(true) {
-        crate::takeback::give_tap();
+/// The hook kept a tap of the Win key from the system. What becomes of it is asked now, not taken from the last evaluation: a
+/// program may have come to the front, or changed its size, with none since (REQ-440, REQ-441).
+fn win_tapped() {
+    use crate::wintap::Tap;
+    if settings::swallowing() {
+        settings::win_tapped();
+        return;
+    }
+    let Some(block) = guard_evaluate("a tap of the Win key") else {
+        log("hotkeys: a tap of the Win key dropped: the program in front could not be told");
+        return;
+    };
+    // Switched off, or on its way out, since the hook kept it: the system's again.
+    let tap = with(|a| crate::wintap::becomes(a.prefs.win_tap_summon && a.key_hook.is_some(), a.prefs.fullscreen_win_tap, block));
+    match tap {
+        Some(Tap::Start) => crate::takeback::give_tap(),
+        Some(Tap::Summon) => relay_taken(true),
+        Some(Tap::Nothing) | None => {}
     }
 }
 
@@ -6509,8 +6524,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             gui::message_taken();
             if wp.0 == crate::takeback::STRAYED {
                 relayed();
+            } else if wp.0 == crate::takeback::TAPPED {
+                win_tapped();
             } else {
-                relay_taken(wp.0 == crate::takeback::TAPPED);
+                relay_taken(false);
             }
             Some(LRESULT(0))
         }

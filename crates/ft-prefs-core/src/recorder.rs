@@ -59,11 +59,6 @@ impl Mods {
         Hotkey { ctrl: self.ctrl, alt: self.alt, shift: self.shift, win: self.win, virtual_key: vk }
     }
 
-    /// One that is not Win is held.
-    fn beside_win(self) -> bool {
-        self.ctrl || self.alt || self.shift
-    }
-
     /// Every modifier of `needs` is held here.
     fn covers(self, needs: Mods) -> bool {
         (self.ctrl || !needs.ctrl) && (self.alt || !needs.alt) && (self.shift || !needs.shift) && (self.win || !needs.win)
@@ -132,13 +127,11 @@ pub enum Input {
     Edited { in_hand: bool },
 }
 
-/// Why an attempt was refused. Exactly four reasons; nothing is said for a key-up with no main key seen (S1).
+/// Why an attempt was refused. Exactly three reasons; nothing is said for a key-up with no main key seen (S1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
     /// A modifier went up, leaving none held, and no main key went down.
     ModifiersOnly,
-    /// The same, and the modifier was Win alone: the summon has a switch for it (REQ-414, REQ-440).
-    WinAlone,
     /// The combination as pressed is not of the form; `pressed` names the key the person pressed.
     Form { error: FormError, pressed: Hotkey },
     /// A second main key went down before any key-up, or our own hotkey for a different key arrived while a main key
@@ -165,13 +158,12 @@ pub enum Step {
     Recorded(Hotkey),
 }
 
-/// One phase, the modifier state of the last key message (for V1's `shown`), and whether a modifier other than Win was held
-/// at any time since none was (for [`Refused::WinAlone`]): no key is remembered from one message to the next (T1).
+/// One phase, and the modifier state of the last key message (for V1's `shown`): no key is remembered from one message
+/// to the next (T1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Recorder {
     phase: Phase,
     last: Mods,
-    beside_win: bool,
 }
 
 impl Default for Recorder {
@@ -181,7 +173,7 @@ impl Default for Recorder {
 }
 
 impl Recorder {
-    pub const OFF: Recorder = Recorder { phase: Phase::Off, last: Mods::NONE, beside_win: false };
+    pub const OFF: Recorder = Recorder { phase: Phase::Off, last: Mods::NONE };
 
     pub fn phase(&self) -> Phase {
         self.phase
@@ -234,9 +226,7 @@ impl Recorder {
 
     pub fn step(&mut self, input: Input) -> Step {
         let recording = self.recording();
-        if let Input::KeyDown { vk, mods, .. } | Input::KeyUp { vk, mods } = input {
-            // This message's own modifier with those it says are held.
-            self.beside_win = (self.last.any() && self.beside_win) || mods.and_released(vk).beside_win();
+        if let Input::KeyDown { mods, .. } | Input::KeyUp { mods, .. } = input {
             self.last = mods;
             if let Phase::Notified { recording, needs, shown: false } = self.phase {
                 // W1: a modifier's key-up shows that modifier, down until this message; the drain still ends on the
@@ -251,7 +241,7 @@ impl Recorder {
         match (self.phase, input) {
             // A click or Enter starts the attempt over, whatever was held.
             (_, Input::Arm) => {
-                *self = Recorder { phase: Phase::Armed, last: Mods::NONE, beside_win: false };
+                *self = Recorder { phase: Phase::Armed, last: Mods::NONE };
                 Step::Armed
             }
             (_, Input::Cancel) => {
@@ -382,9 +372,7 @@ impl Recorder {
                 self.after(!matches!(step, Step::Recorded(_)), mods);
                 step
             }
-            Phase::Armed if is_modifier(vk) && !mods.any() => {
-                Step::Refused(if self.beside_win { Refused::ModifiersOnly } else { Refused::WinAlone })
-            }
+            Phase::Armed if is_modifier(vk) && !mods.any() => Step::Refused(Refused::ModifiersOnly),
             // A drain ends only at a modifier's key-up leaving none held (or at Esc, or a fresh key-down that is not
             // ours). No key-up of a main key ends it (T1, B2).
             Phase::Draining { recording } if is_modifier(vk) && !mods.any() => {
@@ -552,26 +540,6 @@ mod tests {
         let s = chord(&mut r, &[CONTROL, MENU], &[MENU, CONTROL]);
         assert_eq!(s, vec![Step::Swallow, Step::Swallow, Step::Swallow, Step::Refused(Refused::ModifiersOnly)]);
         assert_eq!(r.phase(), Phase::Armed, "still recording (Q1 a)");
-    }
-
-    /// REQ-414: Win alone is told apart from the other modifiers, also when they were let go first; the attempt before it
-    /// does not count.
-    #[test]
-    fn win_alone_is_told_apart() {
-        for (keys, release, why) in [
-            (&[LWIN][..], &[LWIN][..], Refused::WinAlone),
-            (&[RWIN], &[RWIN], Refused::WinAlone),
-            (&[CONTROL, LWIN], &[CONTROL, LWIN], Refused::ModifiersOnly),
-            (&[LWIN, SHIFT], &[SHIFT, LWIN], Refused::ModifiersOnly),
-            (&[MENU], &[MENU], Refused::ModifiersOnly),
-        ] {
-            let mut r = armed();
-            for _ in 0..2 {
-                assert_eq!(only_result(&chord(&mut r, keys, release)), vec![Step::Refused(why)], "{keys:?}");
-            }
-            assert_eq!(only_result(&chord(&mut r, &[LWIN], &[LWIN])), vec![Step::Refused(Refused::WinAlone)], "after {keys:?}");
-            assert_eq!(r.phase(), Phase::Armed, "still recording (Q1 a)");
-        }
     }
 
     #[test]
@@ -2295,13 +2263,13 @@ mod tests {
 
     #[test]
     fn every_refusal_is_by_form_modifiers_only_or_two_main_keys() {
-        // No sequence ends in a refusal other than these four, and each is earned. A form refusal names a key that
+        // No sequence ends in a refusal other than these three, and each is earned. A form refusal names a key that
         // went down (or our own hotkey), with exactly the error `form` gives it; the one exception is the unmapped
         // input-method key, VK_PROCESSKEY, which `form` may accept and the recorder refuses as `NotAKey` (C1). Two
         // main keys means two distinct main keys went down since the attempt began. Modifiers-only comes at a
-        // modifier's key-up leaving none held, and so does its case of Win alone.
+        // modifier's key-up leaving none held.
         let mut g = Rng(0x0DDB_A11C_0FFE_E123);
-        let mut seen = [0u32; 4];
+        let mut seen = [0u32; 3];
         for _ in 0..2_000 {
             let mut r = Recorder::OFF;
             let mut mains: Vec<u16> = vec![];
@@ -2328,12 +2296,8 @@ mod tests {
                             seen[1] += 1;
                             assert!(matches!(i, Input::KeyUp { vk, mods } if is_modifier(vk) && !mods.any()), "{i:?}");
                         }
-                        Refused::WinAlone => {
-                            seen[2] += 1;
-                            assert!(matches!(i, Input::KeyUp { vk, mods } if is_modifier(vk) && !mods.any()), "{i:?}");
-                        }
                         Refused::TwoMainKeys => {
-                            seen[3] += 1;
+                            seen[2] += 1;
                             assert!(mains.len() >= 2, "two main keys with {mains:?}");
                         }
                     }
