@@ -190,14 +190,16 @@ pub enum PanelEvent {
 pub fn wanted_height(scene: &PanelScene) -> f32 {
     let actions = scene.tree.actions().map_or(0, |(_, all)| all.len());
     let least = if actions > 1 || has_select(&scene.tree.root) { MENU_ROOM } else { 0.0 };
-    height_with(scene, list_rows(scene)).max(least).max(if stays(&scene.tree.root) { scene.least } else { 0.0 })
+    height_with(scene, list_rows(scene)).max(least).max(if staying(&scene.tree.root).is_some() { scene.least } else { 0.0 })
 }
 
-/// Whether the tree is to be as high as the one before it.
-pub fn stays(node: &Node) -> bool {
+/// The cards that make the tree as high as the one before it: the first that are to. What is left goes to them alone, or the
+/// tree would be higher than that.
+fn staying(node: &Node) -> Option<&str> {
     match &node.kind {
-        Kind::Column { children } | Kind::Row { children } => children.iter().any(stays),
-        kind => matches!(kind, Kind::Dials { stays: true, .. }),
+        Kind::Column { children } | Kind::Row { children } => children.iter().find_map(staying),
+        Kind::Dials { stays: true, .. } => Some(&node.id),
+        _ => None,
     }
 }
 
@@ -1406,8 +1408,8 @@ impl Panel {
                 *animate |= tiles.iter().any(|t| t.state == TileState::Busy);
                 self.gallery(&node.id, tiles, *columns, chosen, scene, host, look, window, cx)
             }
-            Kind::Dials { dials, stays } => {
-                let more = if *stays { (scene.least - height_with(scene, LIST_ROWS)).max(0.0) } else { 0.0 };
+            Kind::Dials { dials, .. } => {
+                let more = if staying(&scene.tree.root) == Some(&node.id) { (scene.least - height_with(scene, LIST_ROWS)).max(0.0) } else { 0.0 };
                 self.dials(&node.id, dials, more, scene, host, look, window, cx, animate)
             }
             Kind::List { rows } => self.list(&node.id, rows, scene, host, look, window, cx),

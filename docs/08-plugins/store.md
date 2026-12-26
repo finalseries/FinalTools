@@ -221,7 +221,7 @@ nothing if it cannot (`Failure::List`); a start takes off the ids whose folder i
 
 ## 5. When it connects
 
-Only when 商店 or 已安装 is opened (the owner's wish of 2026-12-27, so that a new plug-in shows without a press; not when the list in hand
+Only when 商店 or 已安装 is opened (the owner's wish of 2026-12-26, so that a new plug-in shows without a press; not when the list in hand
 is less than ten seconds old, a step is under way, or the person comes back from a plug-in's page), when 刷新 or 检查插件更新 is pressed, when 安装 or
 更新 is pressed in the question that asks first, or 更新 or 全部更新 on 已安装 (and 安装 on 快速设置, which fetches the index first), or at a start while plug-ins the person chose in the
 installer are still to come (`setup-choices.txt`, `docs/05-installer`): the choice was the press. Such a plug-in goes

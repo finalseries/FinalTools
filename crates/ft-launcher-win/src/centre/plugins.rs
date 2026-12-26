@@ -1194,10 +1194,11 @@ fn mate(l: &Live, id: &str) -> Mate {
     Mate { picture, name: b.map_or(id, broken_name).to_string(), note: b.map(broken_mark).unwrap_or_default().to_string() }
 }
 
-/// 全部更新, over those an update waits for. Not over the few a search has found: it brings in the others too.
+/// 全部更新, over those an update waits for. Not over the few a search has found, nor over those that are not installed: it
+/// brings in others than those that are seen.
 fn update_all(l: &Live) -> Option<Button> {
-    let searched = if l.page == PageId::PluginStore { l.query.as_str() } else { l.find.text() };
-    (l.now.together > 0 && searched.trim().is_empty()).then(|| kit::button_if(ids::UPDATE_ALL, text::UPDATE_ALL, can_connect(&l.now)))
+    let (searched, only_new) = if l.page == PageId::PluginStore { (l.query.as_str(), l.only_new) } else { (l.find.text(), false) };
+    (l.now.together > 0 && searched.trim().is_empty() && !only_new).then(|| kit::button_if(ids::UPDATE_ALL, text::UPDATE_ALL, can_connect(&l.now)))
 }
 
 fn installed_drawn(l: &Live) -> Drawn {
@@ -2377,6 +2378,10 @@ pub(crate) mod tests {
             assert_eq!(button(ids::UPDATE_ALL), None, "a search shows a few of them");
             click(ids::UPDATE_ALL);
             did(Event::Search(String::new()));
+            did(Event::Choose(ids::FILTER, 1));
+            assert_eq!(button(ids::UPDATE_ALL), None, "nor are those that are not installed");
+            click(ids::UPDATE_ALL);
+            did(Event::Choose(ids::FILTER, 0));
             assert!(enabled(ids::UPDATE_ALL));
             click(ids::UPDATE_ALL);
             assert_eq!(asked(), [PluginsAct::UpdateAll]);

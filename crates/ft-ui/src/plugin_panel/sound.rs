@@ -42,6 +42,8 @@ impl Sounds {
 
     /// How loud slider `id` is drawn at `now`, from 0 to 1.
     fn level(&mut self, id: &str, told: Option<u8>, now: Instant) -> f32 {
+        // Silence is told as well, for as long as the plug-in likes: that costs nothing either.
+        let told = told.filter(|v| *v > 0);
         let to = f32::from(told.unwrap_or(0).min(100)) / 100.0;
         if told.is_none() && !self.levels.contains_key(id) {
             return 0.0;
@@ -123,8 +125,9 @@ mod tests {
         assert!(up > 0.6 && up < 0.8, "{up}");
         let down = s.level("a", None, at(200));
         assert!(down > 0.3 && down < up, "{down}");
-        assert!(s.level("a", None, at(3_000)) < GONE);
+        assert!(s.level("a", Some(0), at(3_000)) < GONE);
         assert_eq!(s.pace(false), None);
+        assert_eq!((s.level("a", Some(0), at(3_100)), s.pace(false)), (0.0, None), "silence that is told");
     }
 
     #[test]

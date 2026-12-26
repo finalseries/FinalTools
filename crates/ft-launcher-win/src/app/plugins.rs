@@ -2934,14 +2934,11 @@ impl Plugins {
         self.open_plugin().is_some_and(|p| p.large)
     }
 
-    /// A tree came: how high it wants the panel is remembered, for one after it that is to stay as high.
+    /// A tree came: how high the panel is with it is remembered, for one after it that is to stay as high.
     fn stand(&mut self) {
-        let of_its_own = |t: &Rc<Tree>| !plugin_panel::stays(&t.root);
-        if self.open.as_ref().and_then(|o| o.tree.as_ref()).is_some_and(of_its_own) {
-            let high = self.panel_height(None).unwrap_or(0.0);
-            if let Some(open) = self.open.as_mut() {
-                open.stood = high;
-            }
+        let high = self.panel_height(None).unwrap_or(0.0);
+        if let Some(open) = self.open.as_mut() {
+            open.stood = high;
         }
     }
 
@@ -3810,6 +3807,26 @@ mod panel_tests {
         assert_eq!(move_selection(Arrow::Down, None, 1, 0, None), Move::SessionThen(Some(0)));
         // No rows: the session's.
         assert_eq!(move_selection(Arrow::Down, None, 0, 3, Some(0)), Move::Session);
+    }
+
+    /// One card after another is as high as the panel was before it, also where it was a card that made it higher.
+    #[test]
+    fn a_tree_that_stays_is_as_high_as_the_one_before_it() {
+        let mut p = Plugins::new(Box::new(mock::MockRuntime::new()), quiet());
+        p.text_changed("mock x");
+        assert!(p.open_row(0, "mock x").is_some());
+        p.settle();
+        let mut high = |bars: usize, stays| {
+            let mut children: Vec<pui::Node> = (0..bars).map(|k| pui::Node { id: format!("b{k}"), kind: Kind::Progress { value: None } }).collect();
+            children.push(pui::Node { id: "d".into(), kind: Kind::Dials { dials: vec![pui::Dial { id: "a".into(), title: "x".into(), ..pui::Dial::default() }], stays } });
+            p.open.as_mut().unwrap().tree = Some(Rc::new(Tree { root: pui::Node { id: "c".into(), kind: Kind::Column { children } } }));
+            p.stand();
+            p.panel_height(None).unwrap()
+        };
+        let (three, nine) = (high(3, false), high(9, true));
+        assert!(nine > three);
+        assert_eq!((high(0, true), high(3, true)), (nine, nine));
+        assert_eq!((high(3, false), high(0, true)), (three, three), "one that does not is as high as it is");
     }
 
     /// The mock plug-in through the whole path: opened by its keyword with a first input on its own thread, its tree

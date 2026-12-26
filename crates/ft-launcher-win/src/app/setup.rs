@@ -190,7 +190,9 @@ pub(super) fn take_pins(store: &Store, user: &mut UserData, limit: u16, fresh: b
     let Some(chosen) = read(dir) else { return };
     if !chosen.pins {
         if fresh {
+            // On disk too: the next start does not see that the folder was new.
             user.offered_pins = true;
+            store.save_user_data(user);
         } else {
             offer_pins(store, user, limit);
         }
@@ -434,6 +436,9 @@ mod tests {
         take_pins(&store, &mut new, 8, true);
         assert_eq!(new, UserData { offered_pins: true, ..UserData::default() });
         assert!(store.flush(WRITTEN_WITHIN));
+        let mut next = store.load_user_data();
+        take_pins(&store, &mut next, 8, false);
+        assert_eq!(next, new, "nor at its next start");
         std::fs::write(dir.join(USER_DATA_FILE), "{broken").unwrap();
         let mut lost = UserData::default();
         take_pins(&store, &mut lost, 8, false);

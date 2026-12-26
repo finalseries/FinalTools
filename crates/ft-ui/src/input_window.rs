@@ -186,6 +186,15 @@ pub enum Key {
     Backspace,
 }
 
+/// One of [`Scene::gauges`]: which of them, whose, and how far its middle is from the window's left edge. A plug-in may have
+/// several.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GaugeAt {
+    pub which: usize,
+    pub plugin: String,
+    pub middle: f32,
+}
+
 /// What the person did. A `line` is a result line of the frame on the screen, counted from the first one drawn: the
 /// line whose drawn box holds the pointer, `None` anywhere else (the input row, a strip no line covers, outside the
 /// window). On a line of pinned icons, `pin` is the key of the icon whose drawn box holds it; between the icons is no line. What is
@@ -221,9 +230,8 @@ pub enum InputEvent {
     LogoClicked,
     /// A gauge of this plug-in was clicked.
     GaugeClicked(String),
-    /// The pointer is on this plug-in's gauge, whose middle is this far from the window's left edge, or on none that has a
-    /// card ([`Gauge::card`]). Told again while it moves there.
-    GaugeOver(Option<(String, f32)>),
+    /// The pointer is on this one of the gauges, or on none that has a card ([`Gauge::card`]). Told again while it moves there.
+    GaugeOver(Option<GaugeAt>),
     /// A click on the chip's ×.
     ChipClosed,
     /// A frame that drew these was put on the screen.
@@ -1129,7 +1137,7 @@ impl Render for InputWindow {
         let gauge = gauge::under(window.mouse_position(), gauge_count, row_place).filter(|_| lights);
         self.shared.gauge.set(gauge);
         // What each says that has a card is in a window of its own.
-        let with_card: Vec<Option<(String, f32)>> = gauges.iter().enumerate().map(|(k, g)| g.card.is_some().then(|| (g.plugin.clone(), gauge::middle(k, gauge_count, width, MARGIN)))).collect();
+        let with_card: Vec<Option<GaugeAt>> = gauges.iter().enumerate().map(|(k, g)| g.card.is_some().then(|| GaugeAt { which: k, plugin: g.plugin.clone(), middle: gauge::middle(k, gauge_count, width, MARGIN) })).collect();
         let on_card = gauge.and_then(|k| with_card.get(k)?.clone());
         if on_card.is_some() || self.shared.gauge_told.get() {
             self.shared.gauge_told.set(on_card.is_some());
@@ -2646,6 +2654,14 @@ mod tests {
         redraw(cx, &view, window);
         assert_eq!(high(cx), 330.0 - 2.0 * crate::plugin_panel::PAD - 2.0, "inside its one pixel edge");
         assert_eq!(crate::plugin_panel::wanted_height(&host.scene(0, 0, 1.0).panel.unwrap()), 330.0);
+        // Two of them have what is left once.
+        host.least.set(500.0);
+        let Kind::Dials { dials, .. } = tree(true).root.kind else { unreachable!() };
+        let two = ["d", "e"].map(|id| node(id, Kind::Dials { dials: dials.clone(), stays: true }));
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("c", Kind::Column { children: two.to_vec() }) }));
+        redraw(cx, &view, window);
+        let other = f32::from(view.read_with(cx, |v, _| v.panel.drawn("e/a")).unwrap().size.height);
+        assert!(other == own && high(cx) > own && high(cx) + other < 500.0, "{} {other} of {own}", high(cx));
     }
 
     /// While the window is on its way what is in it has the place it ends with, and each frame is told.
@@ -2689,7 +2705,7 @@ mod tests {
         };
         to(point(px(100.0), px(200.0)));
         assert_eq!(to(at[0]), (vec![], true), "it has none: said here");
-        let on = Some(("p1".to_string(), f32::from(at[1].x)));
+        let on = Some(GaugeAt { which: 1, plugin: "p1".into(), middle: f32::from(at[1].x) });
         assert!(matches!(to(at[1]), (told, false) if told.last() == Some(&on)));
         assert!(matches!(to(at[1] + point(px(3.0), px(2.0))), (told, false) if told.last() == Some(&on)));
         assert_eq!(to(point(px(100.0), px(200.0))), (vec![None], false));

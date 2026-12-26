@@ -24,6 +24,8 @@ const GAP: f32 = 11.0;
 const NAME: f32 = 18.0;
 const BAR: f32 = 4.0;
 const OFF_BAR: f32 = 4.0;
+/// The most of a line that is the value's, which leaves the name some.
+const RIGHT: f32 = 150.0;
 const FOOT_FONT: f32 = 11.5;
 /// How long what it says takes to come, and how far from.
 const COMES: Duration = Duration::from_millis(160);
@@ -46,10 +48,17 @@ fn line_height(l: &GaugeLine) -> f32 {
     NAME + if l.ring.is_some() { OFF_BAR + BAR } else { 0.0 } + if l.note.is_empty() { 0.0 } else { 3.0 + SMALL }
 }
 
-/// How many lines the foot has, one or two: a letter of the Latin ones is about half as wide as another.
+/// How many lines there is room for in the foot, one or two. It is one only where the text is sure to fit: no letter is wider
+/// than it is counted as here.
 fn foot_lines(text: &str) -> usize {
-    let wide: f32 = text.chars().map(|c| if c.is_ascii() { 0.56 } else { 1.0 }).sum();
-    if wide * FOOT_FONT > CARD_WIDTH - 2.0 * PAD { 2 } else { 1 }
+    let wide = |c: char| match c {
+        'm' | 'w' => 1.0,
+        'a'..='z' | '0'..='9' | ' ' | ':' | '.' | ',' => 0.62,
+        // Pictures are the widest there are.
+        '\u{2600}'..='\u{27BF}' | '\u{1F000}'.. => 1.5,
+        _ => 1.0,
+    };
+    if text.chars().map(wide).sum::<f32>() * FOOT_FONT > CARD_WIDTH - 2.0 * PAD { 2 } else { 1 }
 }
 
 /// How high the window is for `card`, in logical units.
@@ -116,7 +125,7 @@ fn line(l: &GaugeLine, t: &Theme) -> Div {
                 .justify_between()
                 .gap(px(10.0))
                 .child(one_line(l.left.clone()).text_size(px(12.5)).text_color(t.secondary))
-                .child(div().flex_none().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(SharedString::from(l.right.clone()))),
+                .child(one_line(l.right.clone()).debug_selector(|| "ft-gauge-right".into()).flex_none().max_w(px(RIGHT)).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD)),
         )
         .children(bar)
         .when(!l.note.is_empty(), |d| d.child(one_line(l.note.clone()).mt(px(3.0)).h(px(SMALL)).line_height(px(SMALL)).text_size(px(11.0)).text_color(t.secondary)))
@@ -148,7 +157,7 @@ fn says(g: &Gauge, c: &GaugeCard, t: &Theme, scale: f32) -> Div {
             .text_size(px(FOOT_FONT))
             .line_height(px(SMALL))
             .text_color(level.map_or(t.secondary.into(), |l| gauge::colour(l, t)))
-            .child(div().w_full().line_clamp(foot_lines(&c.foot)).child(SharedString::from(c.foot.clone())))
+            .child(div().w_full().line_clamp(2).child(SharedString::from(c.foot.clone())))
     });
     div().size_full().p(px(PAD)).flex().flex_col().child(head).children(c.lines.iter().map(|l| line(l, t))).children(foot)
 }

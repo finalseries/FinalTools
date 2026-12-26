@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use ft_plugin_core::strip::Act;
 use ft_ui::gpui::AsyncApp;
+use ft_ui::input_window::GaugeAt;
 use ft_ui::strip::{self as ui, CardHandle, ListHandle, Says, Shown, StripEvent, StripHandle, StripHost};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 
@@ -53,7 +54,7 @@ thread_local! {
     /// What is on the strip, while it is to be seen.
     static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
     /// The gauge the pointer is on, how far its middle is from the input window's left edge, and since when.
-    static OVER: RefCell<Option<(String, f32, Instant)>> = const { RefCell::new(None) };
+    static OVER: RefCell<Option<(GaugeAt, Instant)>> = const { RefCell::new(None) };
     /// What that gauge says, while it is to be seen.
     static SAYS: RefCell<Option<Says>> = const { RefCell::new(None) };
     static FOLD: Cell<Option<Fold>> = const { Cell::new(None) };
@@ -277,18 +278,14 @@ pub(super) fn settle() {
 }
 
 /// The pointer came to a gauge that has a card, or to none.
-pub(super) fn over(gauge: Option<(String, f32)>) {
+pub(super) fn over(gauge: Option<GaugeAt>) {
     let changed = OVER.with(|o| {
         let mut o = o.borrow_mut();
-        let same = match (&*o, &gauge) {
-            (Some((was, at, _)), Some((id, x))) => was == id && at == x,
-            (None, None) => true,
-            _ => false,
-        };
-        if !same {
-            *o = gauge.map(|(id, x)| (id, x, Instant::now()));
+        if o.as_ref().map(|(at, _)| at) == gauge.as_ref() {
+            return false;
         }
-        !same
+        *o = gauge.map(|at| (at, Instant::now()));
+        true
     });
     if changed {
         settle_card();
@@ -302,9 +299,9 @@ fn settle_card() {
         return;
     }
     let of = |a: &App| {
-        let (id, x, since) = over.as_ref()?;
-        let gauge = a.plugins.gauges().into_iter().find(|g| &g.plugin == id && g.card.is_some()).filter(|_| free(a) && a.session.text().is_empty())?;
-        Some((Says { gauge, since: *since }, *x))
+        let (at, since) = over.as_ref()?;
+        let gauge = a.plugins.gauges().into_iter().nth(at.which).filter(|g| g.plugin == at.plugin && g.card.is_some() && free(a) && a.session.text().is_empty())?;
+        Some((Says { gauge, since: *since }, at.middle))
     };
     let Some(now) = APP.with(|a| a.try_borrow().ok().map(|a| a.as_ref().and_then(of))) else { return };
     let place = now.as_ref().and_then(|(says, x)| {
@@ -340,7 +337,7 @@ fn card_place(input: RECT, work: RECT, dpi: ft_launcher_core::placement::Dpi, x:
 
 /// The pointer is still on the gauge that says something: the input window does not hear of one that left it.
 fn look() {
-    let on = OVER.with(|o| o.borrow().as_ref().map(|(_, x, _)| *x)).is_some_and(|x| {
+    let on = OVER.with(|o| o.borrow().as_ref().map(|(at, _)| at.middle)).is_some_and(|x| {
         let (Some((r, _, dpi)), mut p) = (input_place(), POINT::default()) else { return false };
         // SAFETY: reads the pointer's place.
         let known = unsafe { GetCursorPos(&mut p) }.is_ok();

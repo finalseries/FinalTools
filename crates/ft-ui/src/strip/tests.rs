@@ -318,7 +318,8 @@ fn a_gauge_s_card_is_as_high_as_what_it_says(cx: &mut TestAppContext) {
     let cards = [
         GaugeCard { title: "Claude".into(), ..GaugeCard::default() },
         GaugeCard { title: "Claude".into(), subtitle: "a@example.com".into(), lines: vec![line("周四 2:00 重置", true), line("", false)], foot: "18:05 查到".into() },
-        GaugeCard { title: "很长".repeat(32), subtitle: "很长".repeat(32), lines: vec![line(&"很长".repeat(32), true); 4], foot: "很长的一句话".repeat(10) },
+        GaugeCard { title: "很长".repeat(32), subtitle: "很长".repeat(32), lines: vec![GaugeLine { left: "很长".repeat(32), right: "很长".repeat(32), ..line(&"很长".repeat(32), true) }; 4], foot: "很长的一句话".repeat(10) },
+        GaugeCard { title: "x".into(), foot: "WWWW ".repeat(7), ..GaugeCard::default() },
     ];
     let host = host(cx, song());
     let says = |card: &GaugeCard, now| Some(Says { gauge: Gauge { plugin: "p".into(), icon: None, rings: vec![], text: String::new(), badge: String::new(), glow: None, card: Some(card.clone()) }, since: now });
@@ -336,6 +337,9 @@ fn a_gauge_s_card_is_as_high_as_what_it_says(cx: &mut TestAppContext) {
         if let Some((name, _)) = last {
             let end = f32::from(cx.debug_bounds(name).unwrap().bottom());
             assert!((high - 14.0 - end).abs() <= 1.0, "{end} of {high}");
+        }
+        if let Some(right) = cx.debug_bounds("ft-gauge-right") {
+            assert!(right.left() > px(60.0) && right.right() <= px(CARD_WIDTH - 14.0), "{right:?}");
         }
     }
     host.events.borrow_mut().clear();

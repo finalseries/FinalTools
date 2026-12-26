@@ -45,7 +45,7 @@ The plug-in says what is there and what it says; the panel decides the rest.
 | `document` | Its blocks under each other: headings of 20, 17 and 15 px semibold, text of 15 px, a dot or a number before an item, a line at the left of a quote, code in Consolas 13 px in a raised box, where a long line wraps; links underlined in the mark colour |
 | `actions` | A bar 44 units high under the panel, off the scrolling part, with a hairline over it: at the right the first action as a pill of the accent (a `danger` one is not filled, its words are in the warning colour), with `Ctrl+Enter` in it, and before it, when there is more than one action, 操作 `Ctrl+K`, which opens the menu of them all, each with its keys |
 | a kind this program does not know | One line in the hint style: 这一部分要用更新版本的 FinalTools 才能显示 |
-| `dials` | Three or more: cards of one width and height side by side, everything in the middle under the rings. One or two: cards that lie, the rings at the left, the words beside them and the buttons in one row. A ring turns to a new number in 0.7 seconds, or at once where the system does not animate. A button is a pill over the card's width; a `strong` one is filled in the accent. A `glow` is drawn around it and under its words (section 5). With `stays` the panel is as high as the tree before it made it, and the cards fill that; one alone has larger rings then |
+| `dials` | Three or more: cards of one width and height side by side, everything in the middle under the rings. One or two: cards that lie, the rings at the left, the words beside them and the buttons in one row. A ring turns to a new number in 0.7 seconds, or at once where the system does not animate. A button is a pill over the card's width; a `strong` one is filled in the accent. A `glow` is drawn around it and under its words (section 5). With `stays` the panel is as high as the tree before it made it, and the cards fill that (the first that say so, where several do); one alone has larger rings then |
 | `gallery` | Tiles of one size in the plug-in's columns, sharing the width: the picture whole in a place 104 units high, a line in the hint style under it. A `busy` tile has the sweep of a progress bar along its bottom, a `failed` one a mark, over its picture if it has one, and its line in the warning colour. The chosen tile has a frame in the accent, paler while the gallery has not the focus; with none chosen the focus is a frame around them all. It does not scroll by itself |
 | `picture` | 160 units high (`large`: 300), scaled down to fit, the caption under it in the hint style; a placeholder box until the picture is there. Its `spots` lie on the picture as it is drawn, not on the room beside it, and there are none until it is there: the pointer over one is a hand and a tint, and the focus is a frame in the accent while the keyboard is what is used. A press counts when it is let go on the spot it began on |
 | `icon` | Scaled down to fit a box of 40 by 24 units, the same for all, so that rows of them line up; the box is empty until the picture is there |
@@ -65,7 +65,7 @@ its rows up to six, a document and a toggle by about how wide their characters a
 so that the menu has room. The app sizes the window to the input row plus that, within the placement's maximum height,
 and the panel scrolls for whatever wraps longer than the estimate.
 
-**The way there** (the owner's wish of 2026-12-27: a panel came up with a flash and a jump; `app/glide.rs`). When a panel comes, changes its height or
+**The way there** (the owner's wish of 2026-12-26: a panel came up with a flash and a jump; `app/glide.rs`). When a panel comes, changes its height or
 goes, the window takes its new size in 220, 160 or 170 milliseconds, fast at first, and what is in it is laid out once, at
 the size it ends with. A panel comes up out of the ground on the way, and so do the lines when it goes. Until a plug-in that was opened has
 something to show, what was there before stays for up to 250 milliseconds, with the plug-in's name in the row and nothing in
@@ -207,7 +207,7 @@ after keystrokes.
   like any other: removed or switched off, it does not show, as a pin the person made does not. After them an empty place, a dashed box with a
   plus (`session::PIN_PLACE`), shows that something can be pinned; a press on it says how, and the first thing the person
   pins takes it away. Whoever had FinalTools before is offered the same once, at the first start of a version that does
-  (`setup::offer_pins`, the owner's wish of 2026-12-27): after their own pins, as far as there is room for them to show, and the
+  (`setup::offer_pins`, the owner's wish of 2026-12-26): after their own pins, as far as there is room for them to show, and the
   empty place only where nothing was pinned. `offered_pins` in `userdata.json` says that it was done, so what they take away stays away.
 - **Opening.** What followed the keyword on the line goes into the box and to the plug-in as its first `input`
   (`关键字 文字`), and then as `entered`: the Enter or the click that opened the panel was made with that text there. The chip shows the plug-in's name; every change of the box is sent as `input`, whole. The session
@@ -257,7 +257,7 @@ after keystrokes.
   the window is too narrow. While the pointer is on one, its text stands in a card under it, over
   what the line there shows (the owner's wish of 2026-12-25), or left of them in the row where the window is the row alone and a card would be cut off. One with a `card` says it one thing under another instead, in a small window
   of its own (`ft_ui::strip::card`): the icon, whose it is, each limit with how much is left as a bar and when it starts anew, and a last
-  line in the colour of the glow (the owner's wish of 2026-12-27). It hangs under the gauge, past the input window's end where that is low, and
+  line in the colour of the glow (the owner's wish of 2026-12-26). It hangs under the gauge, past the input window's end where that is low, and
   over the row where the screen ends; the pointer goes through it, and it goes when the pointer leaves the gauge. A click opens the plug-in's panel. In high contrast every
   ring has the text's colour and the way left empty is a hairline. They go with the plug-in's process. Nothing is asked of
   a plug-in for them while the window comes up: the last ones sent are drawn, and `shown` follows the first frame.
