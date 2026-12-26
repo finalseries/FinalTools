@@ -45,6 +45,14 @@ pub struct ClipCounts {
     pub pinned: u32,
 }
 
+/// How many notes there are (11's REQ-1138), and nothing else of them (11's SAFE-1105).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoteCounts {
+    pub kept: usize,
+    /// In 最近删除.
+    pub trashed: usize,
+}
+
 /// How many of each kind of data the program holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -61,11 +69,13 @@ pub struct Counts {
     pub engines: usize,
     pub engines_enabled: usize,
     pub clipboard: Option<ClipCounts>,
+    /// `None` while they are not read yet.
+    pub notes: Option<NoteCounts>,
 }
 
 impl Counts {
     /// The counts of the data as the program holds it.
-    pub fn of(user: &UserData, prefs: &Prefs, actions: &ActionSettings, clipboard: Option<ClipCounts>) -> Counts {
+    pub fn of(user: &UserData, prefs: &Prefs, actions: &ActionSettings, clipboard: Option<ClipCounts>, notes: Option<NoteCounts>) -> Counts {
         Counts {
             user_items: user.user_items.len(),
             aliases: user.aliases.values().map(Vec::len).sum(),
@@ -79,6 +89,7 @@ impl Counts {
             engines: actions.engines.len(),
             engines_enabled: actions.engines.iter().filter(|e| e.enabled).count(),
             clipboard,
+            notes,
         }
     }
 }
@@ -135,6 +146,10 @@ pub fn text(f: &Facts) -> String {
         )),
         None => out.push_str("  剪贴板历史：不可用\n"),
     }
+    match c.notes {
+        Some(n) => out.push_str(&format!("  笔记：{} 条，最近删除 {} 条\n", n.kept, n.trashed)),
+        None => out.push_str("  笔记：还没有读完\n"),
+    }
     out.push_str(&format!("详细日志：{}\n", if f.verbose_log { "开" } else { "关" }));
     out
 }
@@ -146,7 +161,7 @@ pub fn usage_bytes(user: &UserData) -> u64 {
 
 /// The 数据 page's readouts (REQ-431), one line each.
 pub mod readout {
-    use super::{ClipCounts, Counts};
+    use super::{ClipCounts, Counts, NoteCounts};
     use crate::clipfields::readout_size;
 
     /// 设置与指令数据: what the settings files and the rest of `userdata.json` hold, and their size.
@@ -185,6 +200,15 @@ pub mod readout {
         }
     }
 
+    /// 笔记 (11's REQ-1138): how many, and the space all their files take, those of 最近删除 included. `bytes` is `None` until it
+    /// was counted.
+    pub fn notes(n: Option<NoteCounts>, bytes: Option<u64>) -> String {
+        let Some(n) = n else { return "笔记：正在读取".to_string() };
+        let trashed = if n.trashed > 0 { format!("，最近删除 {} 条", n.trashed) } else { String::new() };
+        let size = bytes.map_or("正在计算占用空间".to_string(), |b| format!("磁盘占用 {}", readout_size(b)));
+        format!("笔记：{} 条{trashed}；{size}", n.kept)
+    }
+
     /// 日志: the files there are and their size together (REQ-431); in normal operation at most two of about 1 MB
     /// each (REQ-437).
     pub fn log(files: usize, bytes: u64) -> String {
@@ -201,6 +225,16 @@ mod tests {
         assert_eq!(readout::log(0, 0), "日志：0 个文件，共 0 B（正常情况下最多保留两个，各约 1 MB）");
         assert_eq!(readout::log(2, 1536), "日志：2 个文件，共 1.5 KB（正常情况下最多保留两个，各约 1 MB）");
     }
+
+    #[test]
+    fn the_notes_readout_counts_the_deleted_ones_apart() {
+        let n = |kept, trashed| Some(NoteCounts { kept, trashed });
+        assert_eq!(readout::notes(None, None), "笔记：正在读取");
+        assert_eq!(readout::notes(n(0, 0), None), "笔记：0 条；正在计算占用空间");
+        assert_eq!(readout::notes(n(12, 0), Some(1536)), "笔记：12 条；磁盘占用 1.5 KB");
+        assert_eq!(readout::notes(n(12, 3), Some(0)), "笔记：12 条，最近删除 3 条；磁盘占用 0 B");
+    }
+
     use ft_actions_core::search::Engine;
     use ft_launcher_core::catalog::EntryKey;
     use ft_launcher_core::user::UserItem;
@@ -231,7 +265,7 @@ mod tests {
                 Monitor { width: 2560, height: 1440, dpi: 144, primary: true },
                 Monitor { width: 1920, height: 1080, dpi: 96, primary: false },
             ],
-            counts: Counts::of(&user, &prefs, &actions, clip),
+            counts: Counts::of(&user, &prefs, &actions, clip, Some(NoteCounts { kept: 7, trashed: 2 })),
             verbose_log: false,
         }
     }
@@ -249,7 +283,7 @@ mod tests {
     #[test]
     fn the_readouts_say_counts_and_sizes() {
         let (user, prefs, actions) = fixture();
-        let c = Counts::of(&user, &prefs, &actions, None);
+        let c = Counts::of(&user, &prefs, &actions, None, None);
         let s = readout::settings(&c, 3 * 1024 + 512);
         assert!(s.contains("自添条目 1 项") && s.contains("别名 2 个") && s.ends_with("约 3.5 KB"), "{s}");
         assert_eq!(readout::usage(&c, 100), "使用历史：最近区 1 项，学习记录 1 条；约 100 B");
@@ -284,6 +318,7 @@ mod tests {
         assert!(t.contains("最近区：1\n") && t.contains("学习记录：1\n"), "{t}");
         assert!(t.contains("搜索引擎：4（启用 1）\n"), "{t}");
         assert!(t.contains("剪贴板历史：共 10 条（文本 8、图片 1、文件 1），置顶 2 条\n"), "{t}");
+        assert!(t.contains("笔记：7 条，最近删除 2 条\n"), "{t}");
         assert!(t.ends_with("详细日志：关\n"), "{t}");
     }
 }

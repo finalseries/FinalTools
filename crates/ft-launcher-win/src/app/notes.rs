@@ -15,16 +15,20 @@ use std::sync::PoisonError;
 use std::thread::JoinHandle;
 
 use ft_clip_win::tap::clipboard_number;
-use ft_notes_core::desk::{Choice, Desk};
+use ft_notes_core::desk::{Choice, Desk, Hit};
 use ft_notes_core::edit::Editor;
 use ft_notes_core::library::{self, Folder, Place};
 use ft_notes_core::note::{self, FolderId, Head, Line, NoteId, Picture, Source, Title};
+use ft_launcher_core::session::{NoteRow as FoundNote, MAX_NOTES};
 use ft_notes_core::notes::{Now, Task};
-use ft_notes_core::search::Index;
+use ft_notes_core::saves::File;
+use ft_notes_core::search::{Excerpt, Index};
+use ft_notes_win::export::{export, Exported, Part as Exports};
 use ft_notes_win::files::{self, Unusable};
 use ft_notes_win::intake::Taken;
 use ft_notes_win::keeper::{Keeper, Told};
 use ft_notes_win::picture::Refused;
+use ft_prefs_core::diagnostics::NoteCounts;
 use ft_ui::album::PictureLoader;
 use ft_ui::note_editor::{NoteHost, PicturePlace};
 use ft_ui::notes_window::{self as ui, Event as Asked, FolderRow, Naming, NoteRow, NotesHandle, NotesHost, Part, Said};
@@ -68,6 +72,8 @@ enum News {
     Copied(u64, Result<Option<u32>, &'static str>),
     /// This file of [`State::saving_as`] is written, or could not be.
     SavedAs(u64, bool),
+    /// [`State::exporting`] has ended.
+    Exported(Exported),
 }
 
 type Mailbox = Arc<Mutex<VecDeque<News>>>;
@@ -96,6 +102,8 @@ struct Foot {
     unreadable: Option<String>,
     /// What is said about the last thing that did not work.
     said: Option<String>,
+    /// How the last export went, when all of it did.
+    exported: Option<String>,
     /// The last deletion is said, while it can be undone.
     trashed: bool,
 }
@@ -104,6 +112,7 @@ const FAILING: u32 = 1;
 const UNREADABLE: u32 = 2;
 const SAID: u32 = 3;
 const TRASHED: u32 = 4;
+const EXPORTED: u32 = 5;
 
 /// Pictures that were asked for.
 struct Wanted {
@@ -120,6 +129,23 @@ struct Untold {
     pictures: bool,
     /// A file of 另存为 was not written.
     files: bool,
+    /// An export ended before it was done.
+    exports: bool,
+}
+
+/// An export that runs (REQ-1137). There is one at a time.
+struct Exporting {
+    thread: JoinHandle<()>,
+    /// It was asked for in the notes' window.
+    here: bool,
+}
+
+/// What is exported.
+#[derive(Clone, Copy)]
+enum Export {
+    Chosen,
+    Folder(Place),
+    All,
 }
 
 struct State {
@@ -146,6 +172,13 @@ struct State {
     copies: Arc<Copies>,
     /// The files that 另存为 is writing.
     saving_as: Vec<(u64, JoinHandle<bool>)>,
+    exporting: Option<Exporting>,
+    /// The bytes that the notes' files take, as far as that was asked for ([`facts`]).
+    size: Option<u64>,
+    /// The notes that 存为笔记 made and that are not on the disk yet, with the action's number.
+    texts: Vec<(NoteId, u64)>,
+    /// The actions that are done, and whether the note is on the disk: to be told.
+    told: Vec<(u64, bool)>,
     untold: Untold,
     /// [`flush_each`] waits: what the window is given to say now is not drawn before the program may end.
     flushing: bool,
@@ -237,6 +270,11 @@ impl State {
     fn done(&mut self, task: Task, done: bool) -> bool {
         let now = self.now();
         self.desk.saving().done(task, done, now);
+        if let Task::File(File::Note(note)) = task {
+            // One that was not written is tried again, and that is said in the window. The action has its answer.
+            let answered = self.texts.extract_if(.., |(id, _)| *id == note);
+            self.told.extend(answered.map(|(_, ticket)| (ticket, done)));
+        }
         let failing = self.desk.notes().failing();
         let turned = std::mem::replace(&mut self.failing, failing) != failing;
         if turned {
@@ -316,6 +354,7 @@ impl State {
         }
         said.extend(self.foot.unreadable.as_ref().map(|text| line(UNREADABLE, text)));
         said.extend(self.foot.said.as_ref().map(|text| line(SAID, text)));
+        said.extend(self.foot.exported.as_ref().map(|text| Said { warning: false, ..line(EXPORTED, text) }));
         // Some of them may have been restored one by one.
         let back = self.desk.to_take_back();
         if self.foot.trashed && back > 0 {
@@ -558,6 +597,10 @@ pub(super) fn start(data_dir: &std::path::Path) {
         copied: (0, CopiedPicture::No),
         copies: Arc::default(),
         saving_as: Vec::new(),
+        exporting: None,
+        size: None,
+        texts: Vec::new(),
+        told: Vec::new(),
         untold: Untold::default(),
         flushing: false,
         left_out: None,
@@ -600,11 +643,27 @@ fn pump() {
     if turned {
         dirty();
     }
+    tell_saved();
     let rest = if is_open() { LOOK_AGAIN } else { EXPIRE_EVERY };
     let wait = next.unwrap_or(rest).clamp(10, rest) as u32;
     // SAFETY: a timer of our own window.
     if unsafe { SetTimer(Some(handles().hwnd), NOTES_TIMER, wait, None) } == 0 {
         log("notes: the timer that saves could not be set");
+    }
+}
+
+/// Tells the actions that are done, in a message of their own: this can run inside anything that waits for the notes.
+fn tell_saved() {
+    let told = on(|n| std::mem::take(&mut n.told)).unwrap_or_default();
+    if told.is_empty() {
+        return;
+    }
+    let Some(mailbox) = with(|a| a.acted.clone()) else { return };
+    for (ticket, saved) in told {
+        let outcome = if saved { ActionOutcome::Done } else { ActionOutcome::Failed(Failure::Unsaved) };
+        if !mailbox.deliver(handles().hwnd.0 as isize, WM_ACTED, ticket, outcome) {
+            log("notes: an action's outcome is queued; its message could not be posted");
+        }
     }
 }
 
@@ -630,16 +689,26 @@ fn on_news(news: News) {
                 n.desk.load(folders, notes, now);
                 n.expire();
             });
+            // The input window may show results that were found without them, and the 数据 page none.
+            dispatch(Event::NotesChanged);
+            settings::more::notes_changed();
         }
         News::Keeper(Told::Done(task, done)) => {
             if on(|n| n.done(task, done)) == Some(true) {
                 dirty();
             }
             pump();
+            // Whatever changes how many there are, or their size, is written.
+            settings::more::notes_changed();
         }
         News::Keeper(Told::Taken(number, taken)) => arrived(number, taken),
-        // The size is asked for by no page yet, and [`News::Loaded`] took the place of the other.
-        News::Keeper(Told::Size(_) | Told::Loaded(_)) => {}
+        News::Keeper(Told::Size(size)) => {
+            if on(|n| n.size.replace(size) != Some(size)) == Some(true) {
+                settings::more::notes_changed();
+            }
+        }
+        // [`News::Loaded`] took its place.
+        News::Keeper(Told::Loaded(_)) => {}
         News::Copied(number, result) => {
             let failed = on(|n| {
                 if n.copied.0 != number || n.copied.1 == CopiedPicture::No {
@@ -658,7 +727,28 @@ fn on_news(news: News) {
                 failed(words::NOT_SAVED_AS, Untold { files: true, ..Untold::default() });
             }
         }
+        News::Exported(done) => exported(&done),
     }
+}
+
+/// REQ-1137: says how the export went, where it was asked for.
+fn exported(done: &Exported) {
+    let Some((here, flushing)) = on(|n| n.exporting.take().map(|e| (e.here, n.flushing))).flatten() else { return };
+    log(&format!("notes: exported {}, pictures missing: {}, stopped: {:?}", done.notes, done.missing, done.stopped));
+    let text = words::exported(done);
+    let good = done.stopped.is_none() && done.missing == 0;
+    if flushing && !good {
+        failed(&text, Untold { exports: true, ..Untold::default() });
+    } else if here && is_seen() && good {
+        on(|n| n.foot.exported = Some(text));
+        dirty();
+    } else if here && is_seen() {
+        say(&text);
+    } else if !settings::more::notes_exported(&text) {
+        // Neither shows any more.
+        place_notice(&text);
+    }
+    settings::more::notes_changed();
 }
 
 /// REQ-1116: the copies of the pictures that are good are on the disk. They go into the note they were asked for, which may not
@@ -711,7 +801,11 @@ fn failed(text: &str, what: Untold) {
     say(text);
     on(|n| {
         if n.flushing || !is_seen() {
-            n.untold = Untold { pictures: n.untold.pictures || what.pictures, files: n.untold.files || what.files };
+            n.untold = Untold {
+                pictures: n.untold.pictures || what.pictures,
+                files: n.untold.files || what.files,
+                exports: n.untold.exports || what.exports,
+            };
         }
     });
 }
@@ -767,22 +861,30 @@ struct Flushed {
     pictures: bool,
     /// What 另存为 writes. False when a file is not done, or failed and the person does not know.
     files: bool,
+    /// An export. False when it still runs, or ended early and the person does not know.
+    exported: bool,
 }
 
 impl Flushed {
-    const ALL: Flushed = Flushed { notes: true, pictures: true, files: true };
+    const ALL: Flushed = Flushed { notes: true, pictures: true, files: true, exported: true };
 }
 
 fn flush_each(within: Duration) -> Flushed {
     let until = Instant::now() + within;
     on(|n| n.flushing = true);
     flush_notes(until);
-    while on(|n| n.saving_as.iter().any(|(_, file)| !file.is_finished())).unwrap_or(false) && Instant::now() < until {
+    let runs = |n: &mut State| n.saving_as.iter().any(|(_, file)| !file.is_finished()) || n.exporting.as_ref().is_some_and(|e| !e.thread.is_finished());
+    while on(runs).unwrap_or(false) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(5));
     }
     // A thread leaves its news before it ends: one that has ended and is still here after them left none.
     let ended = on(|n| n.saving_as.iter().filter(|(_, file)| file.is_finished()).map(|(number, _)| *number).collect::<Vec<_>>());
+    let export_ended = on(|n| n.exporting.as_ref().is_some_and(|e| e.thread.is_finished())).unwrap_or(false);
     let _ = take_news();
+    if export_ended {
+        // Nothing, when its news were among them.
+        exported(&Exported { stopped: Some(std::io::ErrorKind::Other), ..Exported::default() });
+    }
     for number in ended.unwrap_or_default() {
         if on(|n| n.saving_as.iter().any(|(file, _)| *file == number)).unwrap_or(false) {
             on_news(News::SavedAs(number, false));
@@ -791,7 +893,12 @@ fn flush_each(within: Duration) -> Flushed {
     let notes = !unsaved();
     on(|n| {
         n.flushing = false;
-        Flushed { notes, pictures: n.asked.is_empty() && !n.untold.pictures, files: n.saving_as.is_empty() && !n.untold.files }
+        Flushed {
+            notes,
+            pictures: n.asked.is_empty() && !n.untold.pictures,
+            files: n.saving_as.is_empty() && !n.untold.files,
+            exported: n.exporting.is_none() && !n.untold.exports,
+        }
     })
     .unwrap_or(Flushed::ALL)
 }
@@ -820,7 +927,8 @@ pub(super) fn unsaved() -> bool {
 
 /// The window is open, or something is not saved: no update is installed by itself then (SAFE-1107).
 pub(super) fn holds_update() -> bool {
-    is_open() || unsaved() || on(|n| n.untold != Untold::default() || !n.asked.is_empty() || !n.saving_as.is_empty()).unwrap_or(false)
+    let busy = |n: &mut State| n.untold != Untold::default() || !n.asked.is_empty() || !n.saving_as.is_empty() || n.exporting.is_some();
+    is_open() || unsaved() || on(busy).unwrap_or(false)
 }
 
 /// [`flush`], for an action that ends the Windows session. When it is false the action says that something is not saved, so
@@ -896,6 +1004,36 @@ pub(super) fn stop() -> bool {
         log("notes: ended with something not saved");
     }
     saved
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The input window.
+
+/// 03's 存为笔记 takes a text that a note can hold.
+const _: () = assert!(ft_actions_core::registry::NOTE_TEXT_LIMIT == note::TEXT_LIMIT);
+
+/// REQ-1131: the notes that match what is typed in the input window. It can be asked while the program's state is in use.
+pub(super) fn find(text: &str) -> Vec<FoundNote> {
+    let hits = on(|n| n.desk.find(text, MAX_NOTES)).unwrap_or_default();
+    let row = |hit: Hit| {
+        let name = hit.name.unwrap_or_else(|| Excerpt { text: "图片".into(), marks: Vec::new() });
+        FoundNote { note: hit.id.0, name: name.text, name_marks: name.marks, text: hit.text.text, text_marks: hit.text.marks }
+    };
+    hits.into_iter().map(row).collect()
+}
+
+/// REQ-1104: the action `ticket` makes a note of a text. It is told how that went when the note is on the disk, or could not be
+/// written ([`tell_saved`]).
+pub(super) fn save_text(ticket: u64, text: &str) {
+    let made = change(|n| {
+        let now = n.now();
+        let made = n.desk.add_text(text, now);
+        n.texts.extend(made.map(|note| (note, ticket)));
+        made
+    });
+    if made.flatten().is_none() {
+        action_finished(ticket, ActionOutcome::Failed(Failure::Refused));
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1071,10 +1209,21 @@ impl Drop for Opening {
     }
 }
 
-/// Opens the window or brings it forward: on the note shown last (REQ-1101), or on a `new` one (REQ-1102). `launcher` is the
-/// input window when the action was run there; it must have the foreground then, and `opened` runs once this window has it.
-/// However it was asked for, a window that did not get the keyboard is not up: what is typed would go to another program.
-pub(super) fn open(new: bool, launcher: Option<HWND>, opened: impl FnOnce()) -> Started {
+/// What the window opens on.
+#[derive(Clone, Copy)]
+pub(super) enum Show<'a> {
+    /// REQ-1101: the note shown last.
+    Last,
+    /// REQ-1102.
+    New,
+    /// REQ-1131: a note that was found for this text of the input window.
+    Found { note: [u8; 16], text: &'a str },
+}
+
+/// Opens the window or brings it forward. `launcher` is the input window when the action was run there; it must have the
+/// foreground then, and `opened` runs once this window has it. However it was asked for, a window that did not get the
+/// keyboard is not up: what is typed would go to another program.
+pub(super) fn open(what: Show, launcher: Option<HWND>, opened: impl FnOnce()) -> Started {
     let (Some(hwnd), Some(window)) = (hwnd(), window()) else {
         log("notes: asked for before the window was made");
         return Started::Failed(Failure::Refused);
@@ -1088,8 +1237,12 @@ pub(super) fn open(new: bool, launcher: Option<HWND>, opened: impl FnOnce()) -> 
     let was_open = is_open();
     change(|n| {
         n.expire();
-        n.desk.open();
-        if new {
+        // One that is gone since it was found leaves the window with the note shown last.
+        let found = matches!(what, Show::Found { note, .. } if n.desk.open_on(NoteId(note)));
+        if !found {
+            n.desk.open();
+        }
+        if matches!(what, Show::New) {
             let now = n.now();
             n.desk.create(false, now);
         }
@@ -1100,10 +1253,14 @@ pub(super) fn open(new: bool, launcher: Option<HWND>, opened: impl FnOnce()) -> 
     OPEN.with(|o| o.set(true));
     // The times in the list go on from now on.
     pump();
-    if new || !was_open {
+    if !matches!(what, Show::Last) || !was_open {
         // Before the window has the keyboard, so that not one key is lost (K-1101).
         let some = on(|n| n.desk.shown().is_some()).unwrap_or(false);
         window.focus(if some { Part::Note } else { Part::List });
+    }
+    if let Show::Found { text, .. } = what {
+        // K-1108.
+        window.mark(on(|n| n.desk.marks_of(text)).unwrap_or_default());
     }
     let maximised = on(|n| n.kept.maximised).unwrap_or(false);
     // SAFETY: showing, restoring and activating our own window.
@@ -1165,6 +1322,7 @@ fn hide_now() {
             n.foot.said = None;
         }
         n.foot.trashed = false;
+        n.foot.exported = None;
         n.desk.close();
     });
     if let Some(window) = window() {
@@ -1245,7 +1403,7 @@ fn on_event(event: Asked) {
         Asked::NotNamed => drop(change(|n| n.naming = None)),
         Asked::MoveFolder { id, to } => folder_moved(id, to),
         Asked::NoteMenu { note, at } => note_menu(hwnd, note, at),
-        Asked::FolderMenu { id, at } => folder_menu(hwnd, id, at),
+        Asked::FolderMenu { place, at } => folder_menu(hwnd, place, at),
         Asked::PictureMenu { at } => picture_menu(hwnd, at),
         Asked::AddPictures => add_pictures(hwnd),
         Asked::Answer(TRASHED) => {
@@ -1257,6 +1415,7 @@ fn on_event(event: Asked) {
                 UNREADABLE => n.foot.unreadable = None,
                 SAID => n.foot.said = None,
                 TRASHED => n.foot.trashed = false,
+                EXPORTED => n.foot.exported = None,
                 _ => {}
             });
             dirty();
@@ -1449,6 +1608,7 @@ fn note_menu(owner: HWND, note: NoteId, at: (i32, i32)) {
     enum Do {
         Pin,
         Move,
+        Export,
         Delete,
         Restore,
         DeleteForGood,
@@ -1459,7 +1619,12 @@ fn note_menu(owner: HWND, note: NoteId, at: (i32, i32)) {
     }
     let entries = match in_trash() {
         true => vec![("恢复", Do::Restore), ("永久删除", Do::DeleteForGood)],
-        false => vec![(if all_pinned() { "取消置顶" } else { "置顶" }, Do::Pin), ("移动到…", Do::Move), ("删除", Do::Delete)],
+        false => vec![
+            (if all_pinned() { "取消置顶" } else { "置顶" }, Do::Pin),
+            ("移动到…", Do::Move),
+            ("导出…", Do::Export),
+            ("删除", Do::Delete),
+        ],
     };
     let entries = entries.into_iter().map(|(label, act)| (label.to_string(), act)).collect();
     match choose(owner, at, entries) {
@@ -1472,6 +1637,7 @@ fn note_menu(owner: HWND, note: NoteId, at: (i32, i32)) {
                 put_in(&chosen(), to);
             }
         }
+        Some(Do::Export) => say_if(begin_export(owner, Export::Chosen, true)),
         Some(Do::Delete) => delete(),
         Some(Do::Restore) => restore(),
         Some(Do::DeleteForGood) => delete_for_good(),
@@ -1479,30 +1645,139 @@ fn note_menu(owner: HWND, note: NoteId, at: (i32, i32)) {
     }
 }
 
-fn folder_menu(owner: HWND, id: FolderId, at: (i32, i32)) {
+fn folder_menu(owner: HWND, place: Place, at: (i32, i32)) {
     #[derive(Clone, Copy)]
     enum Do {
-        Rename,
-        Move(usize),
-        Delete,
+        Rename(FolderId),
+        Move(FolderId, usize),
+        Export,
+        Delete(FolderId),
     }
-    let Some((index, count)) = on(|n| {
-        let folders = n.desk.library().folders();
-        folders.iter().position(|f| f.id == id).map(|at| (at, folders.len()))
-    })
-    .flatten() else {
-        return;
-    };
-    let mut entries = vec![("改名".to_string(), Do::Rename)];
-    entries.extend(index.checked_sub(1).map(|to| ("上移".to_string(), Do::Move(to))));
-    entries.extend((index + 1 < count).then(|| ("下移".to_string(), Do::Move(index + 1))));
-    entries.push(("删除".to_string(), Do::Delete));
-    match choose(owner, at, entries) {
-        Some(Do::Rename) => name_folder(Some(id)),
-        Some(Do::Move(to)) => folder_moved(id, to),
-        Some(Do::Delete) => delete_folder(id),
+    let mut entries: Vec<(&str, Do)> = Vec::new();
+    // REQ-1124: the fixed ones can only be exported. So can all, while the record of the folders cannot be written.
+    if let Place::Folder(id) = place {
+        let found = on(|n| {
+            let folders = n.desk.library().folders();
+            folders.iter().position(|f| f.id == id).map(|at| (at, folders.len(), n.folders_known))
+        });
+        let Some((index, count, change)) = found.flatten() else { return };
+        if change {
+            entries.push(("改名", Do::Rename(id)));
+            entries.extend(index.checked_sub(1).map(|to| ("上移", Do::Move(id, to))));
+            entries.extend((index + 1 < count).then_some(("下移", Do::Move(id, index + 1))));
+        }
+        entries.push(("导出…", Do::Export));
+        entries.extend(change.then_some(("删除", Do::Delete(id))));
+    } else {
+        entries.push((if place == Place::All { "导出全部…" } else { "导出…" }, Do::Export));
+    }
+    match choose(owner, at, entries.into_iter().map(|(label, act)| (label.to_string(), act)).collect()) {
+        Some(Do::Rename(id)) => name_folder(Some(id)),
+        Some(Do::Move(id, to)) => folder_moved(id, to),
+        Some(Do::Export) => {
+            let what = if place == Place::All { Export::All } else { Export::Folder(place) };
+            say_if(begin_export(owner, what, true));
+        }
+        Some(Do::Delete(id)) => delete_folder(id),
         None => {}
     }
+}
+
+// ---- Exporting (REQ-1137) ----
+
+fn say_if(why_not: Option<&str>) {
+    if let Some(text) = why_not {
+        say(text);
+    }
+}
+
+impl State {
+    /// The notes to export, as they are now, and the new folder they go into.
+    fn exports(&self, what: Export) -> (Option<&'static str>, Vec<Exports>) {
+        let desk = &self.desk;
+        let part = |folder: Option<String>, notes| Exports { folder, notes };
+        match what {
+            Export::Chosen => (None, vec![part(None, desk.sheets(&desk.chosen()))]),
+            Export::Folder(place) => {
+                let library = desk.library();
+                let name = library.folders().iter().find(|f| Place::Folder(f.id) == place).map_or(library::UNFILED, |f| &f.name);
+                let ids: Vec<NoteId> = library.list(place).iter().map(|h| h.id).collect();
+                (None, vec![part(Some(name.to_owned()), desk.sheets(&ids))])
+            }
+            Export::All => (Some(words::EXPORT_FOLDER), desk.all_sheets().into_iter().map(|(name, notes)| part(Some(name), notes)).collect()),
+        }
+    }
+}
+
+/// Asks where to, and has another thread write the notes there. `here`: it was asked for in the notes' window. The text says why
+/// nothing began, unless the person did not want it.
+fn begin_export(owner: HWND, what: Export, here: bool) -> Option<&'static str> {
+    let why_not = on(|n| {
+        let desk = &n.desk;
+        let some = match what {
+            Export::Chosen => !desk.sheets(&desk.chosen()).is_empty(),
+            Export::Folder(place) => desk.has_sheets(place),
+            Export::All => desk.has_sheets(Place::All),
+        };
+        match (desk.is_loaded(), n.exporting.is_some()) {
+            // What is there already may be only a new note.
+            (false, _) => Some(words::STILL_READING),
+            (true, true) => Some(words::STILL_EXPORTING),
+            (true, false) => (!some).then_some(words::NOTHING_TO_EXPORT),
+        }
+    })?;
+    if why_not.is_some() {
+        return why_not;
+    }
+    let to = PathBuf::from(crate::dialogs::pick_folder(owner, "选择导出到哪个文件夹")?);
+    export_to(to, what, here).err()
+}
+
+fn export_to(to: PathBuf, what: Export, here: bool) -> Result<(), &'static str> {
+    let begun = on(|n| {
+        if n.exporting.is_some() {
+            return Err(words::STILL_EXPORTING);
+        }
+        n.foot.exported = None;
+        let (dir, mailbox, hwnd) = (n.dir.clone(), n.mailbox.clone(), handles().hwnd.0 as isize);
+        let (within, parts) = n.exports(what);
+        let write = move || deliver(&mailbox, hwnd, News::Exported(export(&dir, &to, within, &parts)));
+        let thread = std::thread::Builder::new().name("notes: export".into()).spawn(write).map_err(|_| words::NOT_EXPORTED)?;
+        n.exporting = Some(Exporting { thread, here });
+        Ok(())
+    });
+    dirty();
+    begun.unwrap_or(Err(words::NOT_EXPORTED))
+}
+
+/// REQ-1138, 导出全部 on the 数据 page: why nothing began, unless the person did not want it.
+pub(super) fn export_all(owner: HWND) -> Option<&'static str> {
+    begin_export(owner, Export::All, false)
+}
+
+/// What the 数据 page says of the notes (REQ-1138).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Facts {
+    pub(super) counts: NoteCounts,
+    /// `None` until it was counted for the first time.
+    pub(super) size: Option<u64>,
+    pub(super) exporting: bool,
+}
+
+/// `None` while the notes are being read. The size is the last one that is known.
+pub(super) fn facts() -> Option<Facts> {
+    on(|n| {
+        let library = n.desk.library();
+        let count = |place| library.list(place).len();
+        let counts = NoteCounts { kept: count(Place::All), trashed: count(Place::Trash) };
+        n.desk.is_loaded().then_some(Facts { counts, size: n.size, exporting: n.exporting.is_some() })
+    })
+    .flatten()
+}
+
+/// Has the size counted. [`facts`] knows it when the 数据 page is told that the notes changed.
+pub(super) fn count_size() {
+    on(|n| n.keeper.as_ref().map(Keeper::size));
 }
 
 /// REQ-1120: for the picture that is selected in the note.

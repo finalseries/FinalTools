@@ -75,6 +75,7 @@ fn req_305_ids_are_stable_and_name_one_action_each() {
         (ContentKind::WebSearch, "web-search"),
         (ContentKind::CopyPath, "copy-path"),
         (ContentKind::OpenInTerminal, "open-in-terminal"),
+        (ContentKind::SaveAsNote, "save-as-note"),
     ];
     for (kind, id) in content_ids {
         assert_eq!(kind.row().id, id);

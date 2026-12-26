@@ -1135,7 +1135,7 @@ pub struct State {
     pub step_shown: bool,
     /// 03: every power action the test build recorded instead of running it, by id, oldest first.
     pub ran: Vec<String>,
-    /// 03: the kind of every line of the view in order (`header`, `status`, `row` or `action`), from the first.
+    /// 03: the kind of every line of the view in order (`header`, `status`, `row`, `action` or `note`), from the first.
     pub lines: Vec<String>,
     /// 03: what is attached, as the chip shows it.
     pub attached: Option<AttachedLine>,
@@ -1330,7 +1330,7 @@ fn parse(text: &str) -> Option<State> {
     let mut complete = false;
     for line in text.lines() {
         let f: Vec<&str> = line.split('\t').collect();
-        if matches!(f[0], "header" | "status" | "row" | "action") {
+        if matches!(f[0], "header" | "status" | "row" | "action" | "note") {
             s.lines.push(f[0].to_string());
         }
         match f[0] {

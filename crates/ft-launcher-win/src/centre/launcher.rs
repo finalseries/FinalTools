@@ -15,6 +15,7 @@ pub const ID_SEARCH: Id = 112;
 pub const ID_RECENTS: Id = 113;
 pub const ID_PINNED: Id = 114;
 pub const ID_RECENTS_LIMIT: Id = 115;
+pub const ID_NOTES: Id = 116;
 
 /// What a field's reason line does when the field shows the value in effect (4.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,13 +142,17 @@ pub fn picked(id: Id, option: Option<usize>, now: &Settings) -> Option<Change> {
         (ID_RETENTION, Some(i)) => LauncherEdit::Retention(*RETENTION.get(i)?),
         (ID_SEARCH, None) => LauncherEdit::SearchApps(!now.search_local_apps),
         (ID_RECENTS, None) => LauncherEdit::ShowRecents(!now.show_recents),
+        (ID_NOTES, None) => LauncherEdit::ShowNotes(!now.show_notes),
         _ => return None,
     };
     Some(Change::Edit(edit))
 }
 
 /// The names of the page's settings, in its order.
-pub const LABELS: [&str; 6] = ["呼出位置", "输入保留时间", "搜索本机应用", "显示最近区", "固定区显示数量", "最近区显示数量"];
+pub const LABELS: [&str; 7] = ["呼出位置", "输入保留时间", "搜索本机应用", "显示最近区", "在输入窗显示笔记", "固定区显示数量", "最近区显示数量"];
+
+/// 04's REQ-439: said where the notes' setting is.
+const NOTES_ARE_FILES: &str = "笔记以普通文件保存在本机的数据目录，没有另外加密：能以这个 Windows 用户身份读取文件的程序，包括已安装的插件，都能读到。";
 
 pub fn items(now: &Settings, out: &mut Vec<Item>) {
     let positions: Vec<&str> = POSITIONS.iter().map(|p| position_label(*p)).collect();
@@ -157,12 +162,14 @@ pub fn items(now: &Settings, out: &mut Vec<Item>) {
     out.push(Item::Gap);
     out.push(kit::switch(ID_SEARCH, LABELS[2], now.search_local_apps));
     out.push(kit::switch(ID_RECENTS, LABELS[3], now.show_recents));
+    out.push(kit::switch(ID_NOTES, LABELS[4], now.show_notes));
+    out.push(kit::note(NOTES_ARE_FILES));
     out.push(Item::Gap);
     STATE.with(|s| {
         let s = s.borrow();
-        out.push(s.pinned.hinted(ID_PINNED, LABELS[4], &hint_text(LimitField::Pinned)));
+        out.push(s.pinned.hinted(ID_PINNED, LABELS[5], &hint_text(LimitField::Pinned)));
         out.push(kit::warn(&s.reasons[0]));
-        out.push(s.recents.hinted(ID_RECENTS_LIMIT, LABELS[5], &hint_text(LimitField::Recents)));
+        out.push(s.recents.hinted(ID_RECENTS_LIMIT, LABELS[6], &hint_text(LimitField::Recents)));
         out.push(kit::warn(&s.reasons[1]));
     });
 }
@@ -174,11 +181,12 @@ pub fn reasons() -> [String; 2] {
 }
 
 /// Every field, in the page's order.
-pub const ALL: [LauncherField; 6] = [
+pub const ALL: [LauncherField; 7] = [
     LauncherField::Position,
     LauncherField::Retention,
     LauncherField::SearchApps,
     LauncherField::ShowRecents,
+    LauncherField::ShowNotes,
     LauncherField::PinnedLimit,
     LauncherField::RecentsLimit,
 ];
@@ -189,6 +197,7 @@ fn differs(f: LauncherField, a: &Settings, b: &Settings) -> bool {
         LauncherField::Retention => a.input_retention != b.input_retention,
         LauncherField::SearchApps => a.search_local_apps != b.search_local_apps,
         LauncherField::ShowRecents => a.show_recents != b.show_recents,
+        LauncherField::ShowNotes => a.show_notes != b.show_notes,
         LauncherField::PinnedLimit => a.pinned_limit != b.pinned_limit,
         LauncherField::RecentsLimit => a.recents_limit != b.recents_limit,
     }
@@ -228,9 +237,18 @@ mod tests {
     }
 
     #[test]
+    fn the_notes_switch_says_that_notes_are_ordinary_files() {
+        let mut out = Vec::new();
+        items(&Settings::default(), &mut out);
+        let at = out.iter().position(|i| matches!(i, Item::Switch { id: ID_NOTES, .. })).unwrap();
+        assert!(matches!(&out[at + 1], Item::Text { text, .. } if text == NOTES_ARE_FILES));
+    }
+
+    #[test]
     fn a_switch_asks_for_the_other_state() {
         let now = Settings::default();
         assert_eq!(picked(ID_SEARCH, None, &now), Some(Change::Edit(LauncherEdit::SearchApps(!now.search_local_apps))));
+        assert_eq!(picked(ID_NOTES, None, &now), Some(Change::Edit(LauncherEdit::ShowNotes(!now.show_notes))));
         assert_eq!(picked(ID_POSITION, Some(0), &now), Some(Change::Edit(LauncherEdit::Position(POSITIONS[0]))));
         assert_eq!(picked(ID_POSITION, Some(99), &now), None);
     }

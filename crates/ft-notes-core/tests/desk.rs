@@ -10,7 +10,7 @@ use ft_notes_core::desk::{Choice, Desk};
 use ft_notes_core::library::{Folder, FolderError, Place, TRASH_DAYS};
 use ft_notes_core::note::{title, FolderId, Head, NoteId, Title};
 use ft_notes_core::notes::Now;
-use ft_notes_core::search::Index;
+use ft_notes_core::search::{Excerpt, Index};
 
 const DAY: u64 = 86_400_000;
 
@@ -504,4 +504,113 @@ fn pictures_come_into_a_note_that_is_not_shown() {
 
     let (done, again) = desk.insert_pictures(note(99), at(5), spot, vec![]);
     assert!(done.is_none() && !again);
+}
+
+fn found(desk: &mut Desk, text: &str) -> Vec<(u8, String, String)> {
+    let marked = |e: &Excerpt| {
+        let mut out = String::new();
+        for (i, c) in e.text.chars().enumerate() {
+            if e.marks.contains(&(i as u32)) {
+                out.extend(['[', c, ']']);
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+    let hits = desk.find(text, 3).into_iter();
+    hits.map(|h| {
+        let name = h.name.as_ref().map_or("图片".to_owned(), marked);
+        (h.id.0[0], name, marked(&h.text))
+    })
+    .collect()
+}
+
+/// REQ-1131: the first three in the order of the list, none of 最近删除, and where they match.
+#[test]
+fn the_input_window_finds_notes() {
+    let mut desk = desk();
+    let hit = |n: u8, name: &str, text: &str| (n, name.to_owned(), text.to_owned());
+    assert_eq!(
+        found(&mut desk, "牛奶"),
+        [
+            hit(2, "预算", "[牛][奶]不算"),
+            hit(3, "购物", "[牛][奶]"),
+            hit(4, "[牛][奶]", "很好"),
+        ]
+    );
+    assert_eq!(found(&mut desk, "hy"), [hit(1, "[会][议]", "下周一")]);
+    assert!(found(&mut desk, "旧的").is_empty(), "in 最近删除");
+    assert!(found(&mut desk, "  ").is_empty());
+    assert!(!desk.is_open(), "nothing is opened by it");
+
+    // The newest first, and no more than were asked for.
+    desk.open();
+    desk.create(false, at(1));
+    write(&mut desk, at(2), "牛奶又来了");
+    let ids: Vec<u8> = found(&mut desk, "牛奶").iter().map(|h| h.0).collect();
+    assert_eq!((ids.len(), &ids[1..]), (3, &[2, 3][..]));
+    assert_eq!(desk.searched(), "", "the window's own search is left alone");
+}
+
+/// A hit far into a long line is seen, and a long text is cut.
+#[test]
+fn what_is_shown_of_a_long_line_has_the_hit() {
+    let mut desk = desk();
+    desk.open();
+    desk.create(false, at(1));
+    let long = format!(
+        "\t{}\n {}牛奶\t{}",
+        "长".repeat(200),
+        "前".repeat(50),
+        "后".repeat(200)
+    );
+    write(&mut desk, at(2), &long);
+    let (_, name, text) = found(&mut desk, "牛奶").remove(0);
+    assert_eq!(name, format!("{}…", "长".repeat(120)));
+    let after = 120 - 10 - 2 - 1;
+    assert_eq!(
+        text,
+        format!("…{}[牛][奶] {}…", "前".repeat(10), "后".repeat(after))
+    );
+}
+
+/// REQ-1131, K-1108: the note is shown, whatever the window looked at.
+#[test]
+fn a_note_that_was_found_is_opened() {
+    let mut desk = desk();
+    assert!(desk.open_on(note(3)));
+    assert!(desk.is_open());
+    assert_eq!((shown(&desk), desk.place()), (Some(3), Place::All));
+    let marks = desk.marks_of("牛奶");
+    assert_eq!((marks.len(), marks[0].line), (1, 1));
+
+    desk.go_to(Place::Folder(WORK));
+    desk.search("预算");
+    assert!(desk.open_on(note(1)));
+    assert_eq!((desk.searched(), desk.place()), ("", Place::Folder(WORK)));
+    assert_eq!(shown(&desk), Some(1));
+    assert!(desk.open_on(note(4)));
+    assert_eq!((shown(&desk), desk.place()), (Some(4), Place::All));
+
+    assert!(!desk.open_on(note(6)), "in 最近删除");
+    assert!(!desk.open_on(note(99)));
+    assert_eq!(shown(&desk), Some(4));
+}
+
+/// REQ-1137: what is exported.
+#[test]
+fn everything_is_exported_by_folder_but_what_was_deleted() {
+    let mut desk = desk();
+    desk.open();
+    let blank = desk.create(false, at(1));
+    let all = desk.all_sheets();
+    let names: Vec<(&str, usize)> = all.iter().map(|(n, s)| (n.as_str(), s.len())).collect();
+    assert_eq!(names, [("未分类", 2), ("工作", 2), ("家", 1)]);
+    assert!(all[2].1[0] == desk.lines(note(3)).unwrap());
+    assert_eq!(desk.sheets(&[note(2), blank, note(5)]).len(), 2);
+    assert!(desk.has_sheets(Place::All) && desk.has_sheets(Place::Folder(HOME)));
+    let mut empty = Desk::new(new_id(), None);
+    empty.create(false, at(1));
+    assert!(empty.all_sheets().is_empty() && !empty.has_sheets(Place::All));
 }

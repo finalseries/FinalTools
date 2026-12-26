@@ -4,7 +4,7 @@
 use ft_actions_core::content::{Attached, Context, FileKind, FileRef, FrontWindow, ItemKind, Rule, TextForm, Unread, WindowKind};
 use ft_actions_core::offer::{named_actions, offer, ContentAction, Offer, StartAt};
 use ft_actions_core::recognize::PathForm;
-use ft_actions_core::registry::{ContentKind, Named};
+use ft_actions_core::registry::{ContentKind, Named, NOTE_TEXT_LIMIT};
 use ft_actions_core::search::{Engine, SEARCH_TEXT_LIMIT};
 use ft_actions_core::settings::ActionSettings;
 
@@ -16,6 +16,7 @@ enum A {
     WebSearch { engine: String, url: String },
     CopyPath(Option<String>),
     OpenInTerminal(Option<String>),
+    SaveAsNote(String),
 }
 
 fn view(action: &ContentAction) -> A {
@@ -29,6 +30,7 @@ fn view(action: &ContentAction) -> A {
             Ok(StartAt::Item(i)) => panic!("a known kind is offered its folder, not the item {}", i.len()),
             Err(_) => None,
         }),
+        ContentAction::SaveAsNote(a) => A::SaveAsNote(a.text().into()),
     }
 }
 
@@ -101,6 +103,11 @@ fn searches(encoded: &str) -> Vec<A> {
     .collect()
 }
 
+/// [`searches`], then save as note with the text as it is (REQ-301, sections 4 and 5).
+fn on_text(text: &str, encoded: &str) -> Vec<A> {
+    searches(encoded).into_iter().chain([A::SaveAsNote(text.into())]).collect()
+}
+
 fn on(path: &str) -> Vec<A> {
     vec![A::CopyPath(Some(path.into())), A::OpenInTerminal(Some(path.into()))]
 }
@@ -114,9 +121,9 @@ fn req_309_which_content_the_rules_look_at() {
     let typed = r"D:\x";
 
     let typed_after: Vec<A> =
-        std::iter::once(A::GoToPath(typed.into(), PathForm::Drive)).chain(searches("D%3A%5Cx")).collect();
+        std::iter::once(A::GoToPath(typed.into(), PathForm::Drive)).chain(on_text(typed, "D%3A%5Cx")).collect();
     let on_text: Vec<A> =
-        std::iter::once(A::OpenUrl("https://example.com".into())).chain(searches("example.com")).collect();
+        std::iter::once(A::OpenUrl("https://example.com".into())).chain(on_text("example.com", "example.com")).collect();
     let on_files = on(r"D:\资料");
     let on_window = on(r"E:\窗口");
 
@@ -211,13 +218,13 @@ fn k06_k07_k08_recognition_in_section_two_before_web_search() {
     assert_eq!(view(&after("github.com/rust-lang", &settings)[0]), A::OpenUrl("https://github.com/rust-lang".into()));
     for typed in ["3.14", "v1.2", "hello world.com"] {
         let kinds: Vec<ContentKind> = after(typed, &settings).iter().map(ContentAction::kind).collect();
-        assert_eq!(kinds, [ContentKind::WebSearch; 3], "{typed:?}");
+        assert_eq!(kinds, [ContentKind::WebSearch, ContentKind::WebSearch, ContentKind::WebSearch, ContentKind::SaveAsNote], "{typed:?}");
     }
     // K-08: recognition looks only at the text, so `readme.txt` gets open URL whatever the catalog holds; the
     // caller lists it after the name matches, where the catalog entry ranks.
     let readme = views(&after("readme.txt", &settings));
     assert_eq!(readme[0], A::OpenUrl("https://readme.txt".into()));
-    assert_eq!(readme[1..], searches("readme.txt"));
+    assert_eq!(readme[1..], on_text("readme.txt", "readme.txt"));
 }
 
 #[test]
@@ -232,9 +239,9 @@ fn req_301_whitespace_alone_is_an_empty_input() {
 fn k12_attached_text_is_searched_and_found_by_engine_name() {
     let settings = all_on();
     let hello = Attached::Text("hello".into());
-    assert_eq!(show(&cx(Some(&hello), "", None), &settings), O::Attached(searches("hello")));
+    assert_eq!(show(&cx(Some(&hello), "", None), &settings), O::Attached(on_text("hello", "hello")));
     let Offer::Query { searched, after } = offer(&cx(Some(&hello), "bing", None), &settings) else { panic!() };
-    assert_eq!(views(&searched), searches("hello"));
+    assert_eq!(views(&searched), on_text("hello", "hello"));
     assert_eq!(after, []);
     // 必应 is the second engine of the default list.
     let names: Vec<String> = searched[1].names().into_iter().map(|n| n.into_owned()).collect();
@@ -249,7 +256,8 @@ fn k12_attached_text_is_searched_and_found_by_engine_name() {
 /// `www` find none of them (the operator's decision of 2026-12-07).
 #[test]
 fn k12_the_default_engines_lookup_names() {
-    let searched = after("hello", &all_on());
+    let mut searched = after("hello", &all_on());
+    searched.retain(|a| a.kind() == ContentKind::WebSearch);
     let names: Vec<Vec<String>> =
         searched.iter().map(|a| a.names().into_iter().map(|n| n.into_owned()).collect()).collect();
     let lookups: Vec<&str> = names.iter().map(|n| n[2].as_str()).collect();
@@ -277,7 +285,37 @@ fn k19_k20_window_actions_only_on_a_file_manager() {
     assert_eq!(show(&cx(None, "", Some(&editor)), &settings), O::Idle(vec![]));
     let Offer::Query { searched, after } = offer(&cx(None, "复制路径", Some(&editor)), &settings) else { panic!() };
     assert_eq!(searched, []);
-    assert!(after.iter().all(|a| a.kind() == ContentKind::WebSearch));
+    assert!(after.iter().all(|a| matches!(a.kind(), ContentKind::WebSearch | ContentKind::SaveAsNote)));
+}
+
+/// 11's REQ-1104: the text as it is, unless it is blank or larger than a note.
+#[test]
+fn a_text_is_saved_as_it_is_when_a_note_can_hold_it() {
+    let settings = ActionSettings::default();
+    let saved = |text: String| match offer(&cx(Some(&Attached::Text(text)), "", None), &settings) {
+        Offer::Attached(list) => views(&list).into_iter().find_map(|a| if let A::SaveAsNote(text) = a { Some(text) } else { None }),
+        other => panic!("{other:?}"),
+    };
+    let text = "  中文\r\n\r\n- b \n";
+    assert_eq!(saved(text.into()).as_deref(), Some(text));
+    assert_eq!(views(&after(" hello ", &settings)).last(), Some(&A::SaveAsNote(" hello ".into())));
+    assert_eq!(saved(" \r\n\t ".into()), None);
+    // A line break is one byte of a note, however it is written; the white space counts.
+    let full = "a\r\n".repeat(NOTE_TEXT_LIMIT / 2);
+    assert_eq!(saved(full.clone()).map(|t| t.len()), Some(full.len()));
+    assert_eq!(saved(full + " "), None);
+    assert_eq!(saved("中".repeat(NOTE_TEXT_LIMIT / 3 + 1)), None);
+    // Attached files are no text.
+    let files = Attached::Files(vec![file(r"D:\a.txt")]);
+    let Offer::Attached(list) = offer(&cx(Some(&files), "", None), &settings) else { panic!("attached") };
+    assert!(list.iter().all(|a| a.kind() != ContentKind::SaveAsNote));
+}
+
+/// 11's SAFE-1105: an action in a log line does not tell the text.
+#[test]
+fn save_as_note_does_not_print_its_text() {
+    let action = after("secret", &ActionSettings::default()).pop().unwrap();
+    assert_eq!(format!("{action:?}"), "SaveAsNote(SaveAsNote(6 bytes))");
 }
 
 #[test]
@@ -343,13 +381,14 @@ fn req_323_one_action_per_enabled_engine_in_list_order() {
         [
             A::WebSearch { engine: "B".into(), url: "https://b.example/?q=x%20y".into() },
             A::WebSearch { engine: "A".into(), url: "https://a.example/find/x%20y".into() },
+            A::SaveAsNote("x y".into()),
         ]
     );
     assert_eq!(list[1].display(), "用A搜索");
 
     // REQ-324: `..` would leave A's path, so only B searches it.
     let engines: Vec<String> = after("..", &settings).iter().map(|a| a.display().into_owned()).collect();
-    assert_eq!(engines, ["用B搜索"]);
+    assert_eq!(engines, ["用B搜索", "存为笔记"]);
 }
 
 #[test]
@@ -357,11 +396,12 @@ fn spec_2_8_switched_off_actions_appear_nowhere() {
     let mut settings = all_on();
     settings.disabled.insert(ContentKind::OpenUrl.into());
     settings.disabled.insert(ContentKind::OpenInTerminal.into());
-    assert_eq!(views(&after("example.com", &settings)), searches("example.com"));
+    assert_eq!(views(&after("example.com", &settings)), on_text("example.com", "example.com"));
     let window = explorer(Some(r"D:\x"));
     assert_eq!(show(&cx(None, "", Some(&window)), &settings), O::Idle(vec![A::CopyPath(Some(r"D:\x".into()))]));
 
     settings.disabled.insert(ContentKind::WebSearch.into());
+    settings.disabled.insert(ContentKind::SaveAsNote.into());
     assert_eq!(show(&cx(None, "hello", None), &settings), O::Query { searched: vec![], after: vec![] });
 }
 
@@ -383,7 +423,9 @@ fn content_actions_are_found_by_their_names() {
     let Offer::Idle(on_window) = offer(&cx(None, "", Some(&window)), &settings) else { panic!() };
     let url = after("x.com", &settings).remove(0);
     let path = after(r"D:\x", &settings).remove(0);
+    let note = after("x", &settings).pop().unwrap();
     let cases = [
+        (&note, "存为笔记", "Save as Note", "存為筆記"),
         (&url, "打开网址", "Open URL", "開啟網址"),
         (&path, "前往路径", "Go to Path", "前往路徑"),
         (&on_window[0], "复制路径", "Copy Path", "複製路徑"),

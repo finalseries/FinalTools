@@ -60,6 +60,8 @@ pub mod ids {
     pub const EXPORT: Id = 1420;
     pub const IMPORT: Id = 1421;
     pub const RESTORE: Id = 1422;
+    // 11's REQ-1138.
+    pub const EXPORT_NOTES: Id = 1430;
     // 关于
     pub const COPY_DIAGNOSTICS: Id = 1505;
     pub const OPEN_LOG: Id = 1506;
@@ -100,6 +102,8 @@ pub mod text {
     pub const EXPORT: &str = "导出备份…";
     pub const IMPORT: &str = "导入备份…";
     pub const RESTORE: &str = "恢复默认设置…";
+    pub const EXPORT_NOTES: &str = "导出全部笔记…";
+    pub const EXPORTING_NOTES: &str = "正在导出笔记…";
     pub const VERBOSE: &str = "详细日志";
     pub const PRODUCT: &str = "FinalTools";
     pub const NOTICES: &str = "第三方组件许可声明";
@@ -145,6 +149,9 @@ pub struct DataNow {
     pub settings: String,
     pub usage: String,
     pub clipboard: String,
+    pub notes: String,
+    /// An export of notes runs; `None` while they are being read, when none can begin.
+    pub exporting_notes: Option<bool>,
     pub log: String,
     pub verbose: bool,
 }
@@ -224,6 +231,9 @@ pub struct MoreHooks {
     /// 04's PR 10: the file dialog, the confirm (default 取消) and the flow; the line to show, `None` when cancelled;
     /// nothing while another flow is open.
     pub backup: fn(Backup) -> BackupLine,
+    /// 11's REQ-1138, 导出全部: asks where to and begins; the line to show when nothing began, `None` when it did or the person
+    /// did not want it. [`notes_exported`] is told how it ended.
+    pub export_notes: fn() -> Option<String>,
     pub copy_diagnostics: fn() -> String,
     pub about: fn() -> AboutNow,
     /// PR B: the update's status and buttons, and one button pressed; each answers with what the page shows then.
@@ -468,6 +478,26 @@ pub fn refresh() {
         let _ = with_live(|l| l.shown = s);
         show_all();
     }
+}
+
+fn shows_data() -> bool {
+    matches!(shown(), Some(Shown::Data(_)))
+}
+
+/// The notes, or the space they take, are not what the 数据 page says any more.
+pub fn notes_changed() {
+    if shows_data() {
+        refresh();
+    }
+}
+
+/// An export of notes ended. False when the 数据 page does not show, so nobody was told.
+pub fn notes_exported(line: &str) -> bool {
+    let shows = shows_data();
+    if shows {
+        say(ids::DATA_LINE, line);
+    }
+    shows
 }
 
 /// The page goes: nothing of it is kept.
@@ -816,6 +846,7 @@ fn command(id: Id, did: Did) -> bool {
                     Some((h.clear)(what).0)
                 }
                 ids::VERBOSE => Some((h.verbose)(!d.verbose).unwrap_or_default()),
+                ids::EXPORT_NOTES => Some((h.export_notes)().unwrap_or_default()),
                 _ => None,
             };
             let Some(line) = line else { return false };
@@ -927,6 +958,10 @@ pub fn items(out: &mut Vec<Item>) {
                 out.push(kit::text(&d.clipboard));
                 out.push(kit::buttons([kit::button(ids::CLEAR_CLIPBOARD, text::CLEAR_CLIPBOARD)]));
                 out.push(Item::Gap);
+                out.push(kit::text(&d.notes));
+                let export = if d.exporting_notes == Some(true) { text::EXPORTING_NOTES } else { text::EXPORT_NOTES };
+                out.push(kit::buttons([kit::button_if(ids::EXPORT_NOTES, export, d.exporting_notes == Some(false))]));
+                out.push(Item::Gap);
                 out.push(kit::text(&d.log));
                 out.push(kit::buttons([kit::button(ids::CLEAR_LOG, text::CLEAR_LOG)]));
                 out.push(kit::switch(ids::VERBOSE, text::VERBOSE, d.verbose));
@@ -1010,6 +1045,7 @@ mod tests {
             verbose: |_| unreachable!(),
             open: |_| unreachable!(),
             backup: |_| unreachable!(),
+            export_notes: || unreachable!(),
             copy_diagnostics: || unreachable!(),
             about: || unreachable!(),
             update_current: UpdateNow::default,

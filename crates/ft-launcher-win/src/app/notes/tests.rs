@@ -315,6 +315,113 @@ fn a_picture_that_was_refused_unseen_holds_the_end() {
     assert!(said.len() == 1 && said[0].contains("剪贴板里的图片") && said[0].contains(words::NOT_SAVED_AS), "{said:?}");
 }
 
+/// REQ-1131.
+#[test]
+fn the_input_window_is_given_the_notes_that_match() {
+    let _run = Run::new("found").begin();
+    write("购物\n要买牛奶");
+    let first = on(|n| n.desk.shown()).flatten().unwrap();
+    write("别的");
+    let found = find("牛奶");
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].note, found[0].name.as_str(), found[0].text.as_str()), (first.0, "购物", "要买牛奶"));
+    assert_eq!((found[0].name_marks.len(), found[0].text_marks.as_slice()), (0, &[2, 3][..]));
+    trash(&[first]);
+    assert!(find("牛奶").is_empty());
+    assert_eq!(Host.scene().searched.0, "", "the window's own search is another one");
+}
+
+/// REQ-1104, K-1114: the action has its answer when the note is on the disk, or could not be written.
+#[test]
+fn a_text_that_is_saved_is_told_when_it_is_on_the_disk() {
+    let run = Run::new("text").begin();
+    // Nothing takes the answers here: they stay where the action's would be taken from.
+    let told = |within: Duration| {
+        let until = Instant::now() + within;
+        while on(|n| n.texts.len()).unwrap() > 0 && Instant::now() < until {
+            on(State::hand_out);
+            while let Some(News::Keeper(Told::Done(task, done))) = on(|n| n.mailbox.lock().unwrap().pop_front()).flatten() {
+                on(|n| n.done(task, done));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        on(|n| std::mem::take(&mut n.told)).unwrap()
+    };
+    let add = |ticket, text: &str| {
+        on(|n| {
+            let now = n.now();
+            let note = n.desk.add_text(text, now).unwrap();
+            n.texts.push((note, ticket));
+            note
+        })
+        .unwrap()
+    };
+    let note = add(7, "hello\r\n  world");
+    assert_eq!(told(WITHIN), [(7, true)]);
+    let text = std::fs::read_to_string(files::notes_dir(&run.0).join(format!("{note}.json"))).unwrap();
+    assert!(text.contains("hello") && text.contains("  world"));
+    // The empty window goes on with it, and nothing waits any more.
+    dirty();
+    assert_eq!(Host.scene().shown, Some(note));
+    assert!(on(|n| n.texts.is_empty()).unwrap());
+    // A file stands where the folder of the notes is to be: the note stays, and it is said that it is not saved.
+    let dir = files::notes_dir(&run.0);
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, "").unwrap();
+    add(8, "不能丢");
+    assert_eq!(told(WITHIN), [(8, false)]);
+    dirty();
+    assert!(unsaved() && names().contains(&"不能丢".to_string()));
+    std::fs::remove_file(&dir).unwrap();
+    assert!(flush(WITHIN));
+}
+
+/// REQ-1137, REQ-1138: what is exported, and where that is said.
+#[test]
+fn an_export_goes_by_folder_and_is_said_when_it_ends() {
+    let run = Run::new("exports").begin();
+    named_folder("工作");
+    let place = Host.scene().place;
+    write("报告");
+    desk(|d, now| d.create(false, now));
+    add("零散");
+    let to = run.0.join("out");
+    std::fs::create_dir(&to).unwrap();
+    let there = |name: &str| to.join(name).is_file();
+    let export = |what| {
+        export_to(to.clone(), what, true).unwrap();
+        assert!(holds_update(), "it runs, or its news wait");
+        assert!(flush(WITHIN));
+        assert!(on(|n| n.exporting.is_none()).unwrap());
+    };
+    export(Export::Chosen);
+    export(Export::Folder(place));
+    export(Export::All);
+    assert!(there("零散.md") && there("工作/报告.md"));
+    assert!(there("FinalTools 笔记/未分类/零散.md") && there("FinalTools 笔记/工作/报告.md"));
+    // One that fails as the program is about to end is not passed over.
+    export_to(run.0.join("none"), Export::All, false).unwrap();
+    let done = flush_each(WITHIN);
+    assert_eq!(done, Flushed { exported: false, ..Flushed::ALL });
+    assert!(says()[0].contains("那个位置不见了") && holds_update());
+    assert!(!may_end_session() && may_end_session());
+}
+
+/// REQ-1138.
+#[test]
+fn the_data_page_is_told_how_many_notes_there_are_and_their_size() {
+    let _run = Run::new("facts").begin();
+    let first = write("一");
+    write("二");
+    trash(&[first]);
+    assert!(flush(WITHIN));
+    let facts = || super::facts().unwrap();
+    assert_eq!((facts().counts, facts().size), (NoteCounts { kept: 1, trashed: 1 }, None));
+    count_size();
+    assert!(flush(WITHIN));
+    assert!(facts().size.unwrap() > 0 && !facts().exporting);
+}
+
 /// REQ-1127 and REQ-1132.
 #[test]
 fn a_folder_that_could_not_be_deleted_leaves_the_undoing() {

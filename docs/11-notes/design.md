@@ -12,7 +12,7 @@ specification leaves the choice to the implementation or says nothing.
 | 3 | `ft_ui::note_editor`: layout by line, headings, lists, selecting, input methods | done |
 | 4 | Pictures: pasting, dropping, showing, the large view | done |
 | 5a | The window, 笔记 and 新建笔记, and what the program does before it ends | done |
-| 5b | Notes among the results of the input window, 存为笔记, the setting, the data page, exporting | |
+| 5b | Notes among the results of the input window, 存为笔记, the setting, the data page, exporting | done |
 
 Synchronising with an account is not in the specification.
 The ids of the lines are kept from the first version on because it would need them: without ids, two computers would
@@ -271,7 +271,49 @@ into a note (REQ-287 of 02), and the input window goes away when the notes are c
 transparent is white in it. The clipboard's number is remembered: as long as it is the same, pasting into a note uses the
 picture itself, not the bitmap. When something else was copied before the bitmap was ready, that stays.
 
-### For the next stage
+## 9. The rest of the program
 
-- `Told::Size` answers `Keeper::size`, for the data page (REQ-1138). The host drops it so far.
-- `Notes::add_text` is for 存为笔记 (REQ-1104), and `export` for REQ-1137.
+### Notes in the input window (REQ-1131)
+
+The session of the input window (`ft-launcher-core`) knows nothing of the notes' store. After each event it says for which text it
+wants notes (`Session::notes_wanted`), and the program answers in the same step (`Event::NotesFound`). So no frame shows the
+results without the notes, and nothing has to wait. `Desk::find` looks through all notes in the order of the list and stops at the
+third that matches. It uses the same indexes as the window's search, and leaves that search as it is.
+
+| Case | What happens |
+| --- | --- |
+| What a result shows | the name, and under it the first other line that matches, from shortly before the hit; the next line with words when only the name matches |
+| The notes are read while results show | they are asked for again; a result that the person went to stays selected |
+| The input window hides | the notes found are dropped (SAFE-1105) |
+| A result is opened | as 笔记 is: the input window goes once the notes' window has the keyboard. The window's own search ends, the note is shown in the folder that was looked at or else in 全部笔记, and what was typed is marked in it (K-1108) |
+| The note is gone by then | the window comes up with the note shown last |
+
+### 存为笔记 (REQ-1104)
+
+The text is offered when a note can hold it, so that the limit is known before the action runs. The launcher hides, the note is
+made and written at once, and 已存为笔记 is said when it is on the disk. When it could not be written, that is said instead; the
+note stays in the window and is tried again (REQ-1136). The session keeps the kind of the action only, never the text.
+
+### Exporting (REQ-1137)
+
+| What | Where it goes in the folder chosen |
+| --- | --- |
+| The chosen notes | `<name>.md`, with the pictures in `<name>\` |
+| A folder, or 未分类 | a new folder of its name |
+| Everything (the menu of 全部笔记, and the 数据 page) | `FinalTools 笔记\<folder>\…`. 最近删除 is left out, and so are folders without notes |
+
+- A name that is taken gets ` (2)` and so on. Files and folders are only ever made new, so nothing is written over, also when
+  something else takes the name at that moment. A name is free when neither the file nor the folder for its pictures is there,
+  whatever the case they are written in.
+- A note with nothing in it is left out. A picture whose copy is gone is counted and said; the rest of its note is exported.
+- What is exported is the state at the moment the folder was chosen, also what is not saved yet. A thread writes it, one export at
+  a time. A note's pictures are written before its file. When it fails, the notes that are written stay, and what is there of the
+  next one is taken away; when that fails too, it is said.
+- Before the program ends it is waited for and asked about as 另存为 is, and no update starts by itself meanwhile.
+
+### The 数据 page (REQ-1138)
+
+It says how many notes there are, those of 最近删除 apart, and the space all files of the notes take together. The space is
+counted by the keeper's thread: the page shows the last number it knows and changes when another one comes. After every save it asks
+again. The diagnostics have the two counts and nothing else of the notes. That the files are not encrypted and that other programs
+can read them is said on the 输入窗 page, below the notes' switch (04's REQ-439).

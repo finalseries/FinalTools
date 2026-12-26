@@ -163,8 +163,9 @@ pub enum Event {
         note: NoteId,
         at: (i32, i32),
     },
+    /// Not for 最近删除.
     FolderMenu {
-        id: FolderId,
+        place: Place,
         at: (i32, i32),
     },
     PictureMenu {

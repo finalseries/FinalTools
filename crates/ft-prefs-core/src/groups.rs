@@ -286,6 +286,7 @@ mod tests {
                 input_retention: InputRetention::Never,
                 search_local_apps: false,
                 show_recents: false,
+                show_notes: false,
                 pinned_limit: 1,
                 recents_limit: 50,
             }),

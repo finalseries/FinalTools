@@ -200,6 +200,15 @@ pub fn track_menu_entries(owner: HWND, entries: &[MenuEntry], at: POINT) -> Menu
 
 /// The system file or folder dialog, owned by the launcher window.
 pub fn pick_path(owner: HWND, folder: bool) -> Option<String> {
+    pick(owner, folder, if folder { "添加文件夹" } else { "添加文件" })
+}
+
+/// [`pick_path`] for a folder that something goes to; `title` says what.
+pub fn pick_folder(owner: HWND, title: &str) -> Option<String> {
+    pick(owner, true, title)
+}
+
+fn pick(owner: HWND, folder: bool, title: &str) -> Option<String> {
     let _modal = Modal::enter();
     // SAFETY: COM calls on a dialog created here; the returned string is freed by `take_co_string`.
     unsafe {
@@ -208,7 +217,7 @@ pub fn pick_path(owner: HWND, folder: bool) -> Option<String> {
         o |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
         o |= if folder { FOS_PICKFOLDERS } else { FOS_FILEMUSTEXIST };
         d.SetOptions(o).ok()?;
-        let _ = d.SetTitle(if folder { w!("添加文件夹") } else { w!("添加文件") });
+        let _ = d.SetTitle(&HSTRING::from(title));
         d.Show(Some(owner)).ok()?;
         let item = d.GetResult().ok()?;
         let path = take_co_string(item.GetDisplayName(SIGDN_FILESYSPATH).ok()?);

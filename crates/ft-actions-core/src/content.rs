@@ -91,6 +91,9 @@ pub enum Rule {
     Text { chars: RangeInclusive<usize>, form: TextForm },
     /// Attached files: their number, and what every one of them must be.
     Files { count: RangeInclusive<usize>, kind: FileKind, extensions: &'static [&'static str] },
+    /// Text as it is, with the white space around it, of at most so many bytes, each line break counted as one (11's
+    /// REQ-1104). White space alone is no text.
+    Whole { bytes: usize },
     /// The front window. `programs` empty means any program.
     Window { file_manager: bool, programs: &'static [&'static str] },
 }
@@ -115,6 +118,8 @@ pub enum FileKind {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Facts<'a> {
     pub text: Option<&'a str>,
+    /// `text` before it was trimmed.
+    pub whole: Option<&'a str>,
     pub files: Option<&'a [FileRef]>,
     pub window: Option<&'a FrontWindow>,
 }
@@ -122,6 +127,7 @@ pub(crate) struct Facts<'a> {
 /// The content a rule held on, with what recognition found in it.
 pub(crate) enum Selected<'a> {
     Text(&'a str),
+    Whole(&'a str),
     Url(String),
     Path(PathForm, &'a str),
     Files(&'a [FileRef]),
@@ -144,8 +150,8 @@ impl Context<'_> {
     pub(crate) fn facts(&self) -> Facts<'_> {
         match self.attachment() {
             Some(Attached::Files(files)) => Facts { files: Some(files), ..Facts::default() },
-            Some(Attached::Text(text)) => Facts { text: non_empty(text.trim()), ..Facts::default() },
-            None => Facts { text: self.query(), files: None, window: self.window },
+            Some(Attached::Text(text)) => Facts { text: non_empty(text.trim()), whole: Some(text), ..Facts::default() },
+            None => Facts { text: self.query(), whole: Some(self.typed), files: None, window: self.window },
         }
     }
 }
@@ -169,6 +175,12 @@ impl Rule {
                     TextForm::Url => recognize_url(text).map(Selected::Url),
                     TextForm::Path => recognize_path(text).map(|f| Selected::Path(f, text)),
                 }
+            }
+            Rule::Whole { bytes } => {
+                facts.text?;
+                let text = facts.whole?;
+                let size = text.len() - text.matches("\r\n").count();
+                (size <= *bytes).then_some(Selected::Whole(text))
             }
             Rule::Files { count, kind, extensions } => {
                 let files = facts.files.filter(|fs| count.contains(&fs.len()))?;

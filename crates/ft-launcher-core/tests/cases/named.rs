@@ -107,6 +107,7 @@ impl H {
             .map(|(_, p)| match p {
                 Pick::Entry(r) => r.entry.name.display.to_string(),
                 Pick::Extension(r) => r.extension.display.to_string(),
+                Pick::Note(n) => n.name.clone(),
                 Pick::Action(a) => a.action.display().into_owned(),
             })
             .collect()
@@ -124,6 +125,7 @@ impl H {
                 },
                 Pick::Entry(_) => None,
                 Pick::Extension(_) => None,
+                Pick::Note(_) => None,
             })
             .collect()
     }

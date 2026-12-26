@@ -7,7 +7,7 @@ use ft_common::matcher::{Match, Matcher};
 use ft_common::name::{flat, IndexedName};
 use ft_common::text;
 
-use crate::note::{title_line, Line};
+use crate::note::{preview, title_line, Line};
 
 /// Characters of a name that are indexed for its readings and initials.
 const HEAD: usize = 128;
@@ -109,6 +109,12 @@ impl Index {
         }
     }
 
+    /// The first line that the content matches in, not counting the title's. Only lines with words are counted.
+    fn line(&self, q: &Query, title: usize) -> Option<usize> {
+        let mut lines = self.content.split('\n').enumerate();
+        lines.find_map(|(at, line)| (at != title && line.contains(&q.content)).then_some(at))
+    }
+
     /// Whether the note's name or its content matches.
     pub fn matches(&self, q: &Query, m: &mut Matcher) -> bool {
         let name = |n: &Name| n.flat.contains(&*q.name.key) || n.match_start(&q.name, m).is_some();
@@ -161,6 +167,71 @@ pub fn marks(lines: &[Line], q: &Query, m: &mut Matcher) -> Vec<Found> {
         });
     }
     found
+}
+
+/// A line of a note as another window shows it: from the beginning, or from shortly before the first mark. It is the
+/// user's, so it has no `Debug` (SAFE-1105).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Excerpt {
+    pub text: String,
+    /// The characters to mark, by their indices.
+    pub marks: Vec<u32>,
+}
+
+/// REQ-1131: a note that matches, in two lines. The first is its name, and `None` when it has only pictures. The second is
+/// the first other line that matches, or else the next one with words.
+pub fn excerpts(
+    lines: &[Line],
+    index: &Index,
+    q: &Query,
+    m: &mut Matcher,
+) -> (Option<Excerpt>, Excerpt) {
+    let Some((title, name)) = title_line(lines) else {
+        return (None, Excerpt::default());
+    };
+    let whole = lines[title].words().map_or(name, |w| &w.text);
+    let marks = marks(&lines[title..=title], q, m);
+    let ranges: Vec<_> = marks.into_iter().map(|f| f.range).collect();
+    let name = excerpt(whole, &ranges, false);
+    let texts = || lines.iter().filter_map(|l| Some(&*l.words()?.text));
+    let before = lines[..title].iter().filter(|l| l.words().is_some());
+    let text = index.line(q, before.count()).and_then(|at| {
+        let text = texts().nth(at)?;
+        let ranges = find(text, &q.content, false);
+        (!ranges.is_empty()).then(|| excerpt(text, &ranges, true))
+    });
+    let next = || excerpt(preview(lines).unwrap_or_default(), &[], false);
+    (Some(name), text.unwrap_or_else(next))
+}
+
+/// The most characters of an [`Excerpt`]: more than there is room for.
+const EXCERPT: usize = 120;
+/// How many characters stand before the first mark.
+const BEFORE: usize = 10;
+
+fn excerpt(text: &str, marks: &[Range<usize>], follow: bool) -> Excerpt {
+    let mut start = text.len() - text.trim_start().len();
+    let first = marks.first().map_or(start, |r| r.start).max(start);
+    let mut out = Excerpt::default();
+    if follow {
+        let back = text[start..first].char_indices().rev().nth(BEFORE);
+        if let Some((at, c)) = back {
+            start += at + c.len_utf8();
+            out.text.push('…');
+        }
+    }
+    let shown = text[start..].trim_end();
+    let from = out.text.chars().count();
+    for (i, (at, c)) in shown.char_indices().take(EXCERPT).enumerate() {
+        if marks.iter().any(|r| r.contains(&(start + at))) {
+            out.marks.push((from + i) as u32);
+        }
+        out.text.push(if c.is_control() { ' ' } else { c });
+    }
+    if shown.chars().nth(EXCERPT).is_some() {
+        out.text.push('…');
+    }
+    out
 }
 
 /// Where `needle` stands in `text`, one place after the other. For a name, folded as names are and with the white

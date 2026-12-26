@@ -7,10 +7,10 @@ use std::ops::Range;
 use ft_common::matcher::Matcher;
 
 use crate::edit::{Editor, Spot, TooLong};
-use crate::library::{Folder, FolderError, Library, Place};
-use crate::note::{FolderId, Head, Line, NoteId, Picture};
+use crate::library::{Folder, FolderError, Library, Place, UNFILED};
+use crate::note::{title, FolderId, Head, Line, NoteId, Picture, Title};
 use crate::notes::{Notes, Now};
-use crate::search::{self, Found, Index, Query};
+use crate::search::{self, Excerpt, Found, Index, Query};
 
 /// How a press on a note of the list, or a key, chooses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +21,14 @@ pub enum Choice {
     Toggle,
     /// All from the one chosen first to this one.
     Through,
+}
+
+/// A note that the input window shows (REQ-1131).
+pub struct Hit {
+    pub id: NoteId,
+    /// `None`: it has only pictures.
+    pub name: Option<Excerpt>,
+    pub text: Excerpt,
 }
 
 struct Search {
@@ -139,6 +147,21 @@ impl Desk {
 
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// REQ-1131: the window comes up, or is up, with this note, which is not in 最近删除. False when it is not there.
+    pub fn open_on(&mut self, id: NoteId) -> bool {
+        let head = self.library().head(id);
+        if head.is_none_or(|h| h.trashed.is_some()) {
+            return false;
+        }
+        self.open = true;
+        self.clear_search();
+        if !self.list().contains(&id) {
+            self.place = Place::All;
+        }
+        self.show(Some(id));
+        true
     }
 
     fn show_last(&mut self) {
@@ -440,6 +463,13 @@ impl Desk {
         id
     }
 
+    /// REQ-1104: [`Notes::add_text`]. The window, when it is up, goes on with the note it shows.
+    pub fn add_text(&mut self, text: &str, now: Now) -> Option<NoteId> {
+        let mut made = None;
+        self.with_list(|desk| made = desk.notes.add_text(text, now));
+        made
+    }
+
     // ---- Searching (REQ-1130) ----
 
     pub fn searched(&self) -> &str {
@@ -489,16 +519,35 @@ impl Desk {
             return;
         };
         for head in self.notes.library().list(scope) {
-            let index = match self.indexes.entry(head.id) {
-                std::collections::hash_map::Entry::Occupied(known) => known.into_mut(),
-                std::collections::hash_map::Entry::Vacant(new) => {
-                    new.insert(Index::new(self.notes.lines(head.id).unwrap_or_default()))
-                }
-            };
+            let index = index_of(&mut self.indexes, &self.notes, head.id);
             if index.matches(query, &mut self.matcher) {
                 self.search.hits.insert(head.id);
             }
         }
+    }
+
+    /// REQ-1131: the first notes that match, in the order of all notes. It leaves what the window searches for as it is.
+    pub fn find(&mut self, raw: &str, most: usize) -> Vec<Hit> {
+        let Some(query) = Query::parse(raw) else {
+            return Vec::new();
+        };
+        let mut hits = Vec::new();
+        for head in self.notes.library().list(Place::All) {
+            if hits.len() == most {
+                break;
+            }
+            let index = index_of(&mut self.indexes, &self.notes, head.id);
+            if index.matches(&query, &mut self.matcher) {
+                let lines = self.notes.lines(head.id).unwrap_or_default();
+                let (name, text) = search::excerpts(lines, index, &query, &mut self.matcher);
+                hits.push(Hit {
+                    id: head.id,
+                    name,
+                    text,
+                });
+            }
+        }
+        hits
     }
 
     /// [`Desk::search_again`] after other notes came to the list: what was found stays, also when it was edited since.
@@ -517,6 +566,48 @@ impl Desk {
         };
         let lines = self.notes.lines(id).unwrap_or_default();
         search::marks(lines, query, &mut self.matcher)
+    }
+
+    /// The places to mark in the note shown, for a text that was searched for in the input window (K-1108).
+    pub fn marks_of(&mut self, raw: &str) -> Vec<Found> {
+        let (Some(query), Some(id)) = (Query::parse(raw), self.shown) else {
+            return Vec::new();
+        };
+        let lines = self.notes.lines(id).unwrap_or_default();
+        search::marks(lines, &query, &mut self.matcher)
+    }
+
+    // ---- Exporting (REQ-1137) ----
+
+    /// Whether [`Desk::sheets`] has any of the notes of a place, or [`Desk::all_sheets`] any at all.
+    pub fn has_sheets(&self, place: Place) -> bool {
+        let list = self.library().list(place);
+        let mut lines = list.iter().filter_map(|h| self.notes.lines(h.id));
+        lines.any(|lines| title(lines) != Title::Empty)
+    }
+
+    /// These notes as they are now. One with nothing in it is left out.
+    pub fn sheets(&self, ids: &[NoteId]) -> Vec<Vec<Line>> {
+        let lines = ids.iter().filter_map(|id| self.notes.lines(*id));
+        lines
+            .filter(|lines| title(lines) != Title::Empty)
+            .map(<[Line]>::to_vec)
+            .collect()
+    }
+
+    /// All notes by their folders, 未分类 first. 最近删除 is not among them, nor is a folder without notes.
+    pub fn all_sheets(&self) -> Vec<(String, Vec<Vec<Line>>)> {
+        let library = self.library();
+        let own = library.folders().iter();
+        let own = own.map(|f| (Place::Folder(f.id), f.name.as_str()));
+        std::iter::once((Place::Unfiled, UNFILED))
+            .chain(own)
+            .map(|(place, name)| {
+                let ids: Vec<NoteId> = library.list(place).iter().map(|h| h.id).collect();
+                (name.to_owned(), self.sheets(&ids))
+            })
+            .filter(|(_, notes)| !notes.is_empty())
+            .collect()
     }
 
     // ---- What is done with notes ----
@@ -642,4 +733,13 @@ impl Desk {
         let head = self.shown.and_then(|id| self.library().head(id));
         head.map(|h| h.trashed.is_some())
     }
+}
+
+fn index_of<'a>(
+    indexes: &'a mut HashMap<NoteId, Index>,
+    notes: &Notes,
+    id: NoteId,
+) -> &'a mut Index {
+    let made = || Index::new(notes.lines(id).unwrap_or_default());
+    indexes.entry(id).or_insert_with(made)
 }

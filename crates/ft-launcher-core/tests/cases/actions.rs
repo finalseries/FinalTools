@@ -69,6 +69,7 @@ impl H {
             .map(|(_, p)| match p {
                 Pick::Entry(r) => r.entry.name.display.to_string(),
                 Pick::Extension(r) => r.extension.display.to_string(),
+                Pick::Note(n) => n.name.clone(),
                 Pick::Action(a) => a.action.display().into_owned(),
             })
             .collect()
@@ -81,6 +82,7 @@ impl H {
             .map(|(_, p)| match p {
                 Pick::Entry(r) => r.section,
                 Pick::Extension(r) => r.section,
+                Pick::Note(_) => Section::Notes,
                 Pick::Action(a) => a.section,
             })
             .collect()
@@ -133,30 +135,31 @@ fn all_on() -> ActionSettings {
 }
 
 const SEARCHES: [&str; 3] = ["用Google搜索", "用必应搜索", "用百度搜索"];
+const SAVE: &str = "存为笔记";
 
-/// REQ-301: entries, then the recognized actions, then one web search per enabled engine in list order; the first
-/// line is selected, and no header separates the sections (the operator's decision 7.4).
+/// REQ-301: entries, then the recognized actions, then one web search per enabled engine in list order, then save as note
+/// (the notes are in `notes.rs`); the first line is selected, and no header separates the sections (the operator's decision 7.4).
 #[test]
-fn three_sections_in_order() {
+fn sections_in_order() {
     let mut h = H::new(all_on(), &[r"D:\docs\readme.txt"]);
     h.type_text("readme.txt");
-    assert_eq!(h.picks(), ["readme.txt", "打开网址", SEARCHES[0], SEARCHES[1], SEARCHES[2]]);
-    assert_eq!(h.sections(), [Section::Results, Section::Recognized, Section::WebSearch, Section::WebSearch, Section::WebSearch]);
+    assert_eq!(h.picks(), ["readme.txt", "打开网址", SEARCHES[0], SEARCHES[1], SEARCHES[2], SAVE]);
+    assert_eq!(h.sections(), [Section::Results, Section::Recognized, Section::WebSearch, Section::WebSearch, Section::WebSearch, Section::SaveNote]);
     let v = h.s.view();
-    assert_eq!(v.lines, [Line::Row(0), Line::Action(0), Line::Action(1), Line::Action(2), Line::Action(3)]);
+    assert_eq!(v.lines, [Line::Row(0), Line::Action(0), Line::Action(1), Line::Action(2), Line::Action(3), Line::Action(4)]);
     assert_eq!(v.selected, Some(0));
     h.type_text(r"D:\资料");
-    assert_eq!(h.picks(), ["前往路径", SEARCHES[0], SEARCHES[1], SEARCHES[2]]);
+    assert_eq!(h.picks(), ["前往路径", SEARCHES[0], SEARCHES[1], SEARCHES[2], SAVE]);
     assert_eq!(h.s.view().selected, Some(0), "REQ-301: the first line of the whole area, an action here");
 }
 
 #[test]
 fn empty_sections_do_not_show() {
-    let mut h = H::new(off(&[ContentKind::WebSearch]), &[r"D:\docs\readme.txt"]);
+    let mut h = H::new(off(&[ContentKind::WebSearch, ContentKind::SaveAsNote]), &[r"D:\docs\readme.txt"]);
     h.type_text("zzz");
     assert_eq!(h.s.view().lines, [Line::Status(Status::NoMatch { loading: false })]);
     assert_eq!(h.s.view().selected, None);
-    let all_off = off(&[ContentKind::WebSearch, ContentKind::OpenUrl, ContentKind::GoToPath]);
+    let all_off = off(&[ContentKind::WebSearch, ContentKind::SaveAsNote, ContentKind::OpenUrl, ContentKind::GoToPath]);
     let mut h = H::new(all_off, &[r"D:\docs\readme.txt"]);
     h.type_text("readme.txt");
     assert_eq!(h.s.view().lines, [Line::Row(0)], "entries alone add no action line");
@@ -181,8 +184,7 @@ fn k07_numbers_versions_and_spaces_are_not_urls() {
     let mut h = H::new(all_on(), &[]);
     for q in ["3.14", "v1.2", "hello world.com"] {
         h.type_text(q);
-        assert_eq!(h.kinds(), [ContentKind::WebSearch; 3], "{q}");
-        assert_eq!(h.picks(), SEARCHES, "{q}");
+        assert_eq!(h.picks(), [SEARCHES[0], SEARCHES[1], SEARCHES[2], SAVE], "{q}");
     }
 }
 
@@ -194,8 +196,8 @@ fn k08_a_matching_entry_comes_first() {
     let v = h.s.view();
     assert!(matches!(v.pick(0), Some(Pick::Entry(r)) if &*r.entry.name.display == "readme.txt"));
     assert!(matches!(v.pick(1), Some(Pick::Action(a)) if content(&a.action).kind() == ContentKind::OpenUrl));
-    assert_eq!(v.pick_count(), 5);
-    assert!(v.pick(5).is_none());
+    assert_eq!(v.pick_count(), 6);
+    assert!(v.pick(6).is_none());
 }
 
 /// REQ-304, REQ-306: Enter or a click runs the action after hiding, without giving the focus back (the action
@@ -281,7 +283,7 @@ fn selection_wraps_across_entries_and_actions() {
     let mut h = H::new(all_on(), &refs);
     h.type_text("item");
     let n = h.s.view().pick_count();
-    assert_eq!(n, 13);
+    assert_eq!(n, 14);
     h.key(Key::Up);
     let v = h.s.view();
     assert_eq!(v.selected, Some(n - 1));
@@ -308,14 +310,14 @@ fn action_settings_apply_while_shown() {
     s.engines.swap(1, 2);
     let fx = h.ev(Event::ActionSettingsChanged(s.clone()));
     assert_eq!(fx, [Effect::Redraw]);
-    assert_eq!(h.picks(), ["用百度搜索", "用必应搜索"]);
+    assert_eq!(h.picks(), ["用百度搜索", "用必应搜索", SAVE]);
     assert_eq!(h.s.action_settings(), &s);
     s.engines.push(Engine::new("Example", "https://example.com/?q={q}", true).unwrap());
     h.ev(Event::ActionSettingsChanged(s));
-    assert_eq!(h.picks(), ["用百度搜索", "用必应搜索", "用Example搜索"]);
+    assert_eq!(h.picks(), ["用百度搜索", "用必应搜索", "用Example搜索", SAVE]);
     h.key(Key::Escape);
     h.key(Key::Escape);
-    assert!(h.ev(Event::ActionSettingsChanged(off(&[ContentKind::WebSearch]))).is_empty(), "hidden: no redraw");
+    assert!(h.ev(Event::ActionSettingsChanged(off(&[ContentKind::WebSearch, ContentKind::SaveAsNote]))).is_empty(), "hidden: no redraw");
     h.ev(Event::Hotkey { focused: false, at: AT });
     h.type_text("abc");
     assert_eq!(h.s.view().lines, [Line::Status(Status::NoMatch { loading: false })]);

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use super::Flushed;
 
 use ft_notes_core::library::FolderError;
+use ft_notes_win::export::Exported;
 use ft_notes_win::files::Unusable;
 use ft_notes_win::picture::Refused;
 
@@ -15,6 +16,12 @@ pub(super) const PICTURE_MISSING: &str = "这张图片不见了，或者已经�
 pub(super) const NOT_COPIED: &str = "没有复制图片：剪贴板被其他程序占用。";
 pub(super) const NOT_SAVED_AS: &str = "图片没有存成文件。请换一个位置再试。";
 pub(super) const TAKE_BACK: &str = "撤销";
+pub(super) const NOT_EXPORTED: &str = "没有开始导出。请再试一次。";
+pub(super) const NOTHING_TO_EXPORT: &str = "这里没有可以导出的笔记。";
+pub(super) const STILL_READING: &str = "笔记还没有读完，请稍后再试。";
+pub(super) const STILL_EXPORTING: &str = "上一次导出还没有完成，请稍后再试。";
+/// The new folder that an export of everything makes.
+pub(super) const EXPORT_FOLDER: &str = "FinalTools 笔记";
 
 pub(super) const QUIT_TITLE: &str = "退出 FinalTools";
 pub(super) const QUIT: &str = "退出";
@@ -33,9 +40,30 @@ pub(super) fn leaving(done: Flushed, when: &str, ok: &str) -> Option<String> {
         (done.notes, "有笔记没有保存成功", "没有保存的改动会丢失"),
         (done.pictures, "有图片还没有放进笔记，或者没能放进", "那些图片不会留在笔记里"),
         (done.files, "另存的图片还没有写完，或者没有写成", "那个文件可能不会出现"),
+        (done.exported, "导出还没有完成，或者没有全部导出", "导出的文件会不齐全"),
     ];
     let (is, lost): (Vec<&str>, Vec<&str>) = all.into_iter().filter(|(done, ..)| !done).map(|(_, is, lost)| (is, lost)).unzip();
     (!is.is_empty()).then(|| format!("{}。{when}，{}。确定{ok}吗？", is.join("；"), lost.join("，")))
+}
+
+/// REQ-1137: how an export ended. It says no name and no path.
+pub(super) fn exported(done: &Exported) -> String {
+    use std::io::ErrorKind;
+    let missing = match done.missing {
+        0 => String::new(),
+        n => format!("有 {n} 张图片不见了，或者已经损坏，没有导出。"),
+    };
+    let Some(why) = done.stopped else {
+        return format!("已导出 {} 条笔记。{missing}", done.notes);
+    };
+    let why = match why {
+        ErrorKind::StorageFull => "磁盘已满",
+        ErrorKind::PermissionDenied => "没有权限写入那个位置",
+        ErrorKind::NotFound => "那个位置不见了",
+        _ => "那个位置写不进去",
+    };
+    let left = if done.left { "有一条没有写完的留在了那里。" } else { "" };
+    format!("导出没有完成：{why}。已导出 {} 条笔记。{missing}{left}", done.notes)
 }
 
 pub(super) fn trashed(count: usize) -> String {
@@ -130,13 +158,26 @@ mod tests {
 
     #[test]
     fn everything_that_would_be_lost_is_named() {
-        let says = |notes, pictures, files| leaving(Flushed { notes, pictures, files }, "现在退出", QUIT);
+        let says = |notes, pictures, files| leaving(Flushed { notes, pictures, files, exported: true }, "现在退出", QUIT);
         assert_eq!(says(true, true, true), None);
         assert_eq!(says(false, true, true).unwrap(), "有笔记没有保存成功。现在退出，没有保存的改动会丢失。确定退出吗？");
         assert!(!says(true, true, false).unwrap().contains("笔记"));
         let all = "有笔记没有保存成功；有图片还没有放进笔记，或者没能放进；另存的图片还没有写完，或者没有写成。\
                    现在退出，没有保存的改动会丢失，那些图片不会留在笔记里，那个文件可能不会出现。确定退出吗？";
         assert_eq!(says(false, false, false).unwrap(), all);
+        let export = leaving(Flushed { exported: false, ..Flushed::ALL }, "现在退出", QUIT).unwrap();
+        assert_eq!(export, "导出还没有完成，或者没有全部导出。现在退出，导出的文件会不齐全。确定退出吗？");
+    }
+
+    #[test]
+    fn the_end_of_an_export_says_what_is_there_and_what_is_not() {
+        let done = |notes, missing, stopped| exported(&Exported { notes, missing, stopped, left: false });
+        assert_eq!(done(3, 0, None), "已导出 3 条笔记。");
+        assert_eq!(done(3, 1, None), "已导出 3 条笔记。有 1 张图片不见了，或者已经损坏，没有导出。");
+        let full = done(2, 0, Some(std::io::ErrorKind::StorageFull));
+        assert_eq!(full, "导出没有完成：磁盘已满。已导出 2 条笔记。");
+        let left = exported(&Exported { stopped: Some(std::io::ErrorKind::Other), left: true, ..Exported::default() });
+        assert_eq!(left, "导出没有完成：那个位置写不进去。已导出 0 条笔记。有一条没有写完的留在了那里。");
     }
 
     #[test]
