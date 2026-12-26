@@ -56,7 +56,7 @@ One per plug-in, beside its program, in the plug-in's folder under the data fold
 | `background` | boolean, optional | `false` when absent. `true`: kept running with FinalTools (`native.md`, section 4) |
 | `gauges` | boolean, optional | `false` when absent. `true`: shows something at the end of the input row (`gauges`, section 3), and 已安装 has the switch 在输入栏显示 for it. Only one with `background` does, since nothing else runs with no panel open. A host from before the field ignores it |
 | `strip` | boolean, optional | `false` when absent. `true`: shows a strip over the input window (`strip`, section 3), on the terms of `gauges` and with the same switch |
-| `large` | boolean, optional | `false` when absent. `true`: its panel gets a window as large as the management centre, 980 by 640 units instead of 640 by up to 408 (`panel.md`, section 2). A host from before the field ignores it |
+| `large` | boolean, optional | `false` when absent. `true`: its panel gets a window as large as the management centre, 980 by 640 units instead of 640 by up to 448 (`panel.md`, section 2). A host from before the field ignores it |
 | `icon` | string, optional | A plain file name ending in `.png`, same rules as `entry` |
 
 **Amounts.** With `"amounts": ["usd", "$", "日元"]` the lines `100 usd`, `$99`, `1.5万日元` and `(100+20)*3 usd to jpy` show the
@@ -307,8 +307,8 @@ A picture's spots are for a control that is a picture, such as a dial or a map. 
 shows only where the pointer and the keyboard are. Where two lie over each other the later one is pressed. An older FinalTools
 shows the picture without them, so a plug-in that needs them asks for a FinalTools that has them.
 
-**Actions.** What can be done on the panel, said once: at most one `actions` in a tree, wherever in it, and it is drawn as a
-bar under the panel that does not scroll. The first action is the main one: a button, which Ctrl+Enter presses from
+**Actions.** What can be done on the panel, said once: at most one `actions` in a tree, wherever in it, and it is drawn in
+the bar at the bottom of the window, which does not scroll. The first action is the main one: a button, which Ctrl+Enter presses from
 anywhere and Enter from the input box. When there are more, all of them are in a menu, which Ctrl+K
 opens; one alone is its button and has no menu. So a person who knows one plug-in
 knows where to look in the next. A `shortcut` is `ctrl+` or `ctrl+shift+` and a lower-case letter or a digit, and does its

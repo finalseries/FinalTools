@@ -7,6 +7,7 @@
 pub mod album;
 mod bar;
 pub mod centre;
+pub mod footer;
 pub mod gauge;
 mod glow;
 mod glass;

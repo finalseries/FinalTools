@@ -1,11 +1,12 @@
-//! The parts of a form and of a page: a toggle, a select, a text area, a document, and the bar of the panel's actions.
+//! The parts of a form and of a page: a toggle, a select, a text area, a document, and the panel's actions.
 
 use ft_common::placement::LAUNCHER_SURFACE;
 use ft_plugin_core::document::{Block, Span};
-use gpui::{Anchor, Div, FontStyle, HighlightStyle, InteractiveText, Keystroke, StyledText, UnderlineStyle};
+use gpui::{Anchor, ClickEvent, Div, FontStyle, HighlightStyle, InteractiveText, Keystroke, StyledText, UnderlineStyle};
 
 use super::menu::FIRST_KEYS;
 use super::*;
+use crate::footer;
 use crate::theme::GLYPH_FONT;
 
 const SWITCH: (f32, f32) = (36.0, 20.0);
@@ -328,66 +329,38 @@ impl Panel {
         div().w_full().flex().flex_col().text_color(t.text).children(all.collect::<Vec<_>>()).into_any_element()
     }
 
-    /// The bar under the panel: the first action as its button, and what opens the rest.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn actions(&self, id: &str, actions: &[ui::Action], tree: &Rc<Tree>, host: &Rc<dyn InputHost>, look: &Look, window: &Window, cx: &mut Context<InputWindow>) -> AnyElement {
-        let t = look.t;
-        let shape = |name: &str, key: String, label: &str, keys: &str| {
-            div()
-                .id(ElementId::Name(SharedString::from(format!("ft-plugin-{name}-{id}"))))
-                .relative()
-                .child(recorder(self.drawn.clone(), key))
-                .min_w_0()
-                .h(px(BUTTON_HEIGHT))
-                .px(px(14.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(GAP))
-                .rounded_full()
-                .border_1()
-                .border_color(t.line)
-                .text_size(px(BODY_FONT))
-                .whitespace_nowrap()
-                .child(div().min_w_0().overflow_hidden().text_ellipsis().child(one_line(label)))
-                .child(div().flex_none().text_size(px(SMALL_FONT)).child(SharedString::from(keys.to_string())))
+    /// The panel's actions, for the right end of the window's bar: the first one, and what opens the menu of all. None for a
+    /// panel without any.
+    pub(crate) fn actions(&self, tree: &Rc<Tree>, host: &Rc<dyn InputHost>, t: &Theme, window: &Window, cx: &mut Context<InputWindow>) -> Option<AnyElement> {
+        let (id, actions) = tree.actions()?;
+        let first = actions.first()?;
+        let look = Look::of(t);
+        let named = |name: &str| ElementId::Name(SharedString::from(format!("ft-plugin-{name}-{id}")));
+        let colour = match (first.enabled, first.danger) {
+            (false, _) => t.disabled,
+            (true, true) => t.warning,
+            (true, false) => t.text,
         };
-        let first = &actions[0];
-        let main = shape("action", tile_of(id, &first.id), &first.label, FIRST_KEYS);
-        let main = match (first.enabled, first.danger) {
-            (false, _) => main.text_color(t.disabled),
-            (true, true) => main.raised(&t).text_color(t.warning).hover(|s| glass::lit(s, &t, look.raised_hover)),
-            (true, false) => main.accented(&t).text_color(t.selected_text),
-        };
-        let main = main.when(first.enabled, |d| {
+        let press = first.enabled.then(|| {
             let (host, id, action) = (host.clone(), id.to_string(), first.id.clone());
-            d.cursor_pointer().on_click(move |_, _, _| host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Acted { id: id.clone(), action: action.clone() }))))
+            move |_: &ClickEvent, _: &mut Window, _: &mut App| host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Acted { id: id.clone(), action: action.clone() })))
         });
-        let more = (actions.len() > 1).then(|| {
-            let (tree, id) = (tree.clone(), id.to_string());
-            shape("actions", format!("{id}/menu"), "操作", "Ctrl+K").flex_none().raised(&t).text_color(t.text).cursor_pointer().hover(|s| glass::lit(s, &t, look.raised_hover)).on_click(cx.listener(move |this, _, window, cx| {
-                this.panel.open_menu(&id, &tree, window, cx);
+        let main = footer::part(named("action"), &first.label, FIRST_KEYS, colour.into(), t, press).child(recorder(self.drawn.clone(), tile_of(id, &first.id)));
+        let mut out = vec![main.into_any_element()];
+        if actions.len() > 1 {
+            let (of, all) = (id.to_string(), tree.clone());
+            let open = cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.panel.open_menu(&of, &all, window, cx);
                 cx.notify();
-            }))
-        });
-        let menu = self.menu(id, Anchor::BottomRight, px(240.0), tree, host, look, window, cx);
-        div()
-            .relative()
-            .w_full()
-            .h(px(ACTIONS_HEIGHT))
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_end()
-            .gap(px(GAP))
-            .px(px(MARGIN))
-            .child(glass::hairline(&t, MARGIN).top_0())
-            .child(recorder(self.drawn.clone(), id.to_string()))
-            .children(more)
-            .child(main)
-            .children(menu.map(|m| div().absolute().right(px(MARGIN)).top(px(2.0)).child(m)))
-            .into_any_element()
+            });
+            let more = footer::part(named("actions"), "操作", "Ctrl+K", t.secondary.into(), t, Some(open)).flex_none();
+            out.push(footer::between(t).into_any_element());
+            out.push(more.child(recorder(self.drawn.clone(), format!("{id}/menu"))).into_any_element());
+        }
+        let menu = self.menu(id, Anchor::BottomRight, px(240.0), tree, host, &look, window, cx);
+        // Over the bar, at the window's right side.
+        out.extend(menu.map(|m| div().absolute().right(px(GAP)).top(px(-GAP)).child(m).into_any_element()));
+        Some(div().relative().min_w_0().flex().items_center().gap(px(footer::BETWEEN)).child(recorder(self.drawn.clone(), id.to_string())).children(out).into_any_element())
     }
 }
 

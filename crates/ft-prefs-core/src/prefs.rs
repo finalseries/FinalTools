@@ -14,6 +14,7 @@ use ft_actions_core::tools::Rgb;
 use ft_common::pathkey::PathKey;
 use ft_common::summon::Hotkey;
 use ft_launcher_core::catalog::EntryKey;
+pub use ft_launcher_core::settings::PinLook;
 use serde::{Deserialize, Serialize};
 
 use crate::groups::{Field, Refused};
@@ -48,6 +49,8 @@ pub struct Prefs {
     pub verbose_log: bool,
     /// 抢回呼出快捷键: the summon hotkey is taken back from a program that holds it (the owner's request).
     pub take_back_summon: bool,
+    /// 固定区样式 (the owner's request).
+    pub pin_look: PinLook,
 }
 
 impl Default for Prefs {
@@ -63,6 +66,7 @@ impl Default for Prefs {
             disabled_entries: DisabledEntries::default(),
             verbose_log: false,
             take_back_summon: false,
+            pin_look: PinLook::default(),
         }
     }
 }
@@ -398,6 +402,7 @@ struct Raw {
     disabled_entries: Vec<String>,
     verbose_log: bool,
     take_back_summon: bool,
+    pin_look: PinLook,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -428,6 +433,7 @@ impl From<&Prefs> for Raw {
             disabled_entries: p.disabled_entries.iter().map(|k| k.as_str().to_owned()).collect(),
             verbose_log: p.verbose_log,
             take_back_summon: p.take_back_summon,
+            pin_look: p.pin_look,
         }
     }
 }
@@ -510,6 +516,7 @@ pub fn decode(text: &str) -> Result<Prefs, Refused> {
         disabled_entries: disabled,
         verbose_log: raw.verbose_log,
         take_back_summon: raw.take_back_summon,
+        pin_look: raw.pin_look,
     })
 }
 
@@ -536,6 +543,7 @@ pub(crate) mod tests {
             disabled_entries: DisabledEntries::new([EntryKey::new("lnk|C:\\MENU\\X.LNK")]).unwrap(),
             verbose_log: true,
             take_back_summon: true,
+            pin_look: PinLook::Focus,
         }
     }
 
@@ -608,6 +616,7 @@ pub(crate) mod tests {
         assert_eq!(decode(r#"{ "v": 1 }"#), Err(Refused::Unreadable), "no data");
         assert_eq!(decode("{ broken"), Err(Refused::Unreadable));
         assert_eq!(decode(&with_data(r#"{ "theme": "sepia" }"#)), Err(Refused::Unreadable), "an unknown mode");
+        assert_eq!(decode(&with_data(r#"{ "pin_look": "plain" }"#)).map(|p| p.pin_look), Ok(PinLook::Plain));
         // The accent.
         assert_eq!(parse_hex("#3a7bd5"), parse_hex("#3A7BD5"));
         assert_eq!(parse_hex("#3a7bd5").map(Rgb::hex), Ok("#3A7BD5".to_string()));

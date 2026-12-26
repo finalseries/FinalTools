@@ -30,7 +30,7 @@ pub const PREVIEW_PAD_DIP: u32 = 8;
 /// The history window's size: the input row and the status line are its fixed part, then up to 9 rows; 472
 /// logical units in all.
 pub const SURFACE: SurfaceSpec =
-    SurfaceSpec { width_dip: WIDTH_DIP, input_height_dip: INPUT_ROW_DIP + STATUS_DIP, line_height_dip: ROW_DIP, max_lines: MAX_ROWS };
+    SurfaceSpec { width_dip: WIDTH_DIP, input_height_dip: INPUT_ROW_DIP + STATUS_DIP, line_height_dip: ROW_DIP, max_lines: MAX_ROWS, footer_height_dip: 0 };
 
 /// `monitors` is never empty.
 pub fn place(mode: SummonPosition, input: PlaceInput, remembered: Option<PointPx>, monitors: &[MonitorInfo]) -> Placement {

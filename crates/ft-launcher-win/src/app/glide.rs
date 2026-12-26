@@ -96,6 +96,7 @@ struct Held {
     lines: Vec<SceneLine>,
     extent: ft_ui::listing::Extent,
     pins_stamp: u64,
+    pin_look: ft_launcher_core::settings::PinLook,
 }
 
 thread_local! {
@@ -260,7 +261,7 @@ pub(super) fn hold() {
     let dpi = unsafe { GetDpiForWindow(handles().input) }.max(96);
     let held = with(|a| (!panel_shows(a) && a.session.confirm().is_none()).then(|| input_scene(a, r.bottom - r.top, dpi))).flatten();
     if let Some(s) = held {
-        HELD.with(|h| *h.borrow_mut() = Some(Held { lines: s.lines, extent: s.extent, pins_stamp: s.pins_stamp }));
+        HELD.with(|h| *h.borrow_mut() = Some(Held { lines: s.lines, extent: s.extent, pins_stamp: s.pins_stamp, pin_look: s.pin_look }));
         // SAFETY: our own timer.
         unsafe {
             SetTimer(Some(handles().hwnd), HOLD_TIMER, HOLDS.as_millis() as u32, None);
@@ -285,12 +286,12 @@ pub(super) fn let_go() -> bool {
     was
 }
 
-/// The picture of what was there, under the name of the plug-in that is on its way.
-pub(super) fn held_scene(chip: Option<String>) -> Option<Scene> {
+/// The picture of what was there, under the name of the plug-in that is on its way and over that one's bar.
+pub(super) fn held_scene(chip: Option<String>, footer: Footer) -> Option<Scene> {
     HELD.with(|h| {
         let h = h.borrow();
         let h = h.as_ref()?;
-        Some(Scene { lines: h.lines.clone(), extent: h.extent, pins_stamp: h.pins_stamp, chip, chip_close: true, shown: ui::Shown::default(), ..Scene::default() })
+        Some(Scene { lines: h.lines.clone(), extent: h.extent, pins_stamp: h.pins_stamp, pin_look: h.pin_look, footer, chip, chip_close: true, shown: ui::Shown::default(), ..Scene::default() })
     })
 }
 

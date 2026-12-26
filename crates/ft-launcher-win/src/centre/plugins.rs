@@ -1036,7 +1036,7 @@ fn ware(l: &Live, e: &Entry, standing: &Standing) -> Ware {
     } else {
         installed_of(now, &e.id).map(|p| Act { label: if p.opens() { text::OPEN } else { text::MANAGE }.into(), strong: false, enabled: true, sign: None })
     };
-    Ware { key: e.id.clone(), picture: icon(l, &e.id), icon: None, name: e.name.clone(), line, tone, end }
+    Ware { key: e.id.clone(), picture: icon(l, &e.id), name: e.name.clone(), line, tone, end }
 }
 
 /// What a step does with a plug-in, or what the last one came to: how to open one that was installed.

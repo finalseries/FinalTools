@@ -1111,7 +1111,7 @@ fn a_released_button_leaves_nothing_behind() {
 
 /// A monitor whose work area holds the input row and `lines` result lines, at 96 DPI.
 fn short_monitor(lines: u32) -> Vec<MonitorInfo> {
-    let height = 56 + 40 * lines as i32 + 10;
+    let height = 56 + 40 * lines as i32 + 40 + 10;
     let b = RectPx { left: 0, top: 0, right: 1920, bottom: height };
     vec![MonitorInfo { primary: true, bounds: b, work: b, dpi: Dpi(96) }]
 }
@@ -1155,14 +1155,14 @@ fn the_room_rule() {
     for dpi in [96, 120, 144, 192] {
         for max_lines in 0..=8 {
             let d = Dpi(dpi);
-            let max_height = d.px(SURFACE.input_height_dip + max_lines * SURFACE.line_height_dip);
+            let max_height = d.px(SURFACE.height_dip(max_lines));
             let p = Placement { surface: SURFACE, monitor: 0, dpi: d, x: 0, y: 0, width: d.px(SURFACE.width_dip), max_height, max_lines, new_remembered: None };
             assert_eq!(confirm::fits(&p), max_lines as usize >= confirm::LINES, "{dpi} {max_lines}");
         }
-        // Lines enough, height not: a window one pixel short of the proceed line's bottom does not fit.
+        // Lines enough, height not: a window one pixel short of the proceed line and the bar under it does not fit.
         for max_lines in 3..=8 {
             let d = Dpi(dpi);
-            let needed = d.px(SURFACE.input_height_dip + confirm::LINES as u32 * SURFACE.line_height_dip);
+            let needed = d.px(SURFACE.height_dip(confirm::LINES as u32));
             for (max_height, fits) in [(needed - 1, false), (needed, true)] {
                 let p = Placement { surface: SURFACE, monitor: 0, dpi: d, x: 0, y: 0, width: d.px(SURFACE.width_dip), max_height, max_lines, new_remembered: None };
                 assert_eq!(confirm::fits(&p), fits, "{dpi} {max_lines} lines, {max_height} px");

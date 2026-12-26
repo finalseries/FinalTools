@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, PostMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetMenuDefaultItem, ShowWindow, TrackPopupMenuEx, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, IDC_ARROW, MSG, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, IDC_ARROW, MSG, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TPM_TOPALIGN, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_KEYDOWN, WM_NULL, WM_SETFONT,
     WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
@@ -113,8 +113,21 @@ pub fn works_like_another(hwnd: HWND) -> bool {
     crate::centre::is_other(hwnd) || crate::app::notes_is_other(hwnd)
 }
 
+/// Which corner of a menu stands where it is shown; the system moves it where the screen has no room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Corner {
+    TopLeft,
+    BottomLeft,
+    BottomRight,
+}
+
 /// Shows a popup menu at a screen point and returns the index of the chosen entry, separators counted.
 pub fn track_menu(owner: HWND, entries: &[MenuEntry], at: POINT) -> Option<usize> {
+    track_menu_from(owner, entries, at, Corner::TopLeft)
+}
+
+/// [`track_menu`] with this corner of the menu at the point.
+pub fn track_menu_from(owner: HWND, entries: &[MenuEntry], at: POINT, corner: Corner) -> Option<usize> {
     let _modal = Modal::enter();
     // SAFETY: a menu created, shown and destroyed here; the owner is our window.
     unsafe {
@@ -126,7 +139,12 @@ pub fn track_menu(owner: HWND, entries: &[MenuEntry], at: POINT) -> Option<usize
         guard.fill(&mut items, menu_look(at)?);
         let menu = guard.menu;
         let _ = SetForegroundWindow(owner);
-        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN;
+        let corner = match corner {
+            Corner::TopLeft => TPM_LEFTALIGN | TPM_TOPALIGN,
+            Corner::BottomLeft => TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            Corner::BottomRight => TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
+        };
+        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | corner;
         let cmd = TrackPopupMenuEx(menu, flags.0, at.x, at.y, owner, None).0;
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
         usize::try_from(cmd).ok().filter(|&c| c >= 1 && c <= entries.len()).map(|c| c - 1)

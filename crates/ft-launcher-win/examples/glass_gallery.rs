@@ -2,9 +2,10 @@
 //! contents, no hotkey, no tray, no data folder, no clipboard. A picture taken of the rectangle printed shows nothing
 //! else of the desktop.
 //!
-//! `cargo run -p ft-launcher-win --example glass_gallery -- <input|gauges|panel|form|menu|page|history|centre|manage|store|shown>
+//! `cargo run -p ft-launcher-win --example glass_gallery -- <input|pins|gauges|panel|form|menu|page|history|centre|manage|store|shown>
 //! <light|dark> [solid|contrast] [<seconds>]`. It takes no focus and ends by itself after the seconds given (20 at first).
-//! `gauges` is the empty input row with what plug-ins show at its end; `pictures=<folder>` gives their icons (`<n>.png`, from 0),
+//! `pins` is what the empty input box shows, pinned icons over the entries used last; `plain` or `focus` in another look of
+//! theirs than the tray. `gauges` is the empty input row with what plug-ins show at its end; `pictures=<folder>` gives their icons (`<n>.png`, from 0),
 //! `glow` lets the last three say, each louder than the one before, that something is over soon; `glow=<look>` in another look
 //! than stripes: `crumble`, `dust`, `count` or `fuse`.
 //! `store` is the program's own pages of the plug-ins over a made-up store, to be clicked, 已安装 first; `small` gives them
@@ -20,11 +21,12 @@ use std::time::Duration;
 use ft_plugin_core::protocol::{Glow, GlowLook, Level, Ring};
 use ft_plugin_core::ui::{Action, Kind, ListRow, Node, RowButton, TextStyle, Tile, TileState, Tree};
 use ft_prefs_core::palette::{Look, Palette, Shade, System, SystemColours};
-use ft_prefs_core::prefs::{Accent, Preset, ThemeMode};
+use ft_prefs_core::prefs::{Accent, PinLook, Preset, ThemeMode};
 use ft_ui::gpui::{
     self, div, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, size, App, Bounds,
     Context, Render, Window, WindowBounds, WindowKind, WindowOptions,
 };
+use ft_ui::footer::{self, Footer};
 use ft_ui::gauge::Gauge;
 use ft_ui::listing::Extent;
 use ft_ui::picture::Picture;
@@ -186,7 +188,7 @@ fn told(file: &str) -> (Input, String) {
         tree: Rc::new(tree),
         pictures,
         notice: None,
-        room: (told["large"] == true).then_some(LARGE.1 - input::INPUT_HEIGHT),
+        room: (told["large"] == true).then_some(LARGE.1 - input::INPUT_HEIGHT - footer::HEIGHT),
         least: 0.0,
     };
     let input = Input {
@@ -203,6 +205,7 @@ impl input::InputHost for Input {
                 chip: Some(self.chip.clone()),
                 chip_close: true,
                 panel: self.panel.clone(),
+                footer: Footer { plugin: Some((self.chip.clone(), icon(0x8E8EF0))), back: true, ..Default::default() },
                 ..Default::default()
             };
         }
@@ -267,8 +270,70 @@ impl input::InputHost for Input {
             extent,
             chip: Some("3 个文件".into()),
             hint: Some(("Ctrl+Enter", "问 Gemini".into())),
+            footer: opens(),
             ..Default::default()
         }
+    }
+
+    fn event(&self, _: input::InputEvent) {}
+
+    fn clipboard_offers_files(&self) -> bool {
+        false
+    }
+
+    fn logo(&self, side_px: u32) -> Option<Picture> {
+        let (pixels, side) = ft_launcher_win::logo::for_side(side_px);
+        Picture::from_premultiplied_bgra(side, side, pixels)
+    }
+}
+
+/// The bar's right end over an entry.
+fn opens() -> Footer {
+    Footer { enter: Some("打开".into()), more: true, ..Default::default() }
+}
+
+/// The empty input box with pinned icons, in this look.
+struct Pins(PinLook);
+
+impl Pins {
+    const COLOURS: [u32; 8] = [0x3B82F6, 0xEF6C4D, 0x35B37E, 0xD97757, 0x8E8EF0, 0x4285F4, 0x9AA0AA, 0xE0A030];
+
+    fn lines(&self) -> Vec<input::Line> {
+        let pin = |n: usize, name: &str, selected: bool| input::Pin {
+            key: n.to_string(),
+            selected,
+            name: name.into(),
+            detail: None,
+            face: input::Face::Icon(icon(Self::COLOURS[n % Self::COLOURS.len()])),
+            gone: false,
+        };
+        let names = ["终端", "记事本", "图片工具", "音量", "计算器", "浏览器", "日历", "邮件"];
+        let icons = names.iter().enumerate().map(|(n, name)| pin(n, name, n == 2)).collect();
+        let mut lines = vec![input::Line::Pins { from: 0, across: names.len(), icons, first: true, last: true }];
+        lines.push(input::Line::Header("最近".into()));
+        let recent = ["资源管理器", "画图", "设置", "一个名字特别长长长长长长长长长长长长长长的程序", "命令提示符"];
+        if self.0 == PinLook::Plain {
+            let cells: Vec<_> = recent.iter().enumerate().map(|(n, name)| pin(n + 8, name, false)).collect();
+            lines.extend(cells.chunks(2).map(|c| input::Line::Cells { columns: 2, cells: c.to_vec() }));
+        } else {
+            lines.extend(recent.iter().enumerate().map(|(n, name)| input::Line::Row {
+                selected: false,
+                name: input::Marked::plain(*name),
+                second: None,
+                flag: None,
+                icon: icon(Self::COLOURS[n]),
+                pinned: false,
+            }));
+        }
+        lines
+    }
+}
+
+impl input::InputHost for Pins {
+    fn scene(&self, _: i32, _: i32, _: f32) -> input::Scene {
+        let lines = self.lines();
+        let extent = Extent { top: 0, shown: lines.len(), total: lines.len() };
+        input::Scene { lines, extent, pin_look: self.0, footer: opens(), ..Default::default() }
     }
 
     fn event(&self, _: input::InputEvent) {}
@@ -1326,7 +1391,7 @@ fn main() {
                 let (input, typed) = told(file.expect("tree=<file>"));
                 let large = input.panel.as_ref().is_some_and(|p| p.room.is_some());
                 let wanted = input.panel.as_ref().map_or(0.0, plugin_panel::wanted_height);
-                let high = input::INPUT_HEIGHT + wanted.ceil();
+                let high = input::INPUT_HEIGHT + wanted.ceil() + footer::HEIGHT;
                 let room = |seen: &(f32, f32)| seen.1 - 2.0 * FREE;
                 let seen = *SHOWN.iter().find(|s| high <= room(s)).unwrap_or(&SHOWN[1]);
                 let (seen, (wide, high)) = match large {
@@ -1411,7 +1476,20 @@ fn main() {
                 input::open(cx, Rc::new(Gauges(icons, glow)), move |h| {
                     let h = h.expect("the window");
                     h.set_rounded(true);
-                    show(h.hwnd(), 640.0, input::INPUT_HEIGHT + input::LINE_HEIGHT, &palette);
+                    show(h.hwnd(), 640.0, input::INPUT_HEIGHT + input::LINE_HEIGHT + footer::HEIGHT, &palette);
+                })
+            }
+            "pins" => {
+                let host = Pins(match args.iter().find(|a| ["plain", "focus"].contains(&a.as_str())).map(String::as_str) {
+                    Some("plain") => PinLook::Plain,
+                    Some(_) => PinLook::Focus,
+                    None => PinLook::Tray,
+                });
+                let high = input::INPUT_HEIGHT + host.lines().len() as f32 * input::LINE_HEIGHT + footer::HEIGHT;
+                input::open(cx, Rc::new(host), move |h| {
+                    let h = h.expect("the window");
+                    h.set_rounded(true);
+                    show(h.hwnd(), 640.0, high, &palette);
                 })
             }
             "panel" => input::open(
@@ -1445,7 +1523,7 @@ fn main() {
                 show(
                     h.hwnd(),
                     640.0,
-                    input::INPUT_HEIGHT + 7.0 * input::LINE_HEIGHT,
+                    input::INPUT_HEIGHT + 7.0 * input::LINE_HEIGHT + footer::HEIGHT,
                     &palette,
                 );
             }),

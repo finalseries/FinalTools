@@ -138,7 +138,7 @@ fn the_page_says_which_project_to_choose() {
     let (apps, _dir, _asked) = with_site(&waiting, false);
     alone(apps, || {
         event(&Event::Press(ids::LIST, 0));
-        assert!(matches!(page().sheet, Some(Sheet::Ask { icon: Some(COMPOSIO_ICON), .. })), "not the puzzle of a plug-in without a picture");
+        assert!(matches!(page().sheet, Some(Sheet::Ask { picture: Some(_), .. })), "Composio's own");
         click(ids::SIGN_IN);
         until(|| texts().contains(text::COMES_BACK));
         assert!(texts().contains("选第一个就好") && texts().contains("AB12"), "{}", texts());
