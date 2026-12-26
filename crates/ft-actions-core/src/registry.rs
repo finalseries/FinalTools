@@ -22,6 +22,10 @@ pub enum Named {
     ColorPicker,
     /// 04-preferences' 加入不呼出名单 (its REQ-422): the origin window's program goes on the do-not-summon list.
     NoSummonAdd,
+    /// 11-notes' 笔记 (its REQ-1101): its window, on the note it was left at.
+    Notes,
+    /// 11-notes' 新建笔记 (its REQ-1102): its window, with an empty note to type in.
+    NewNote,
     /// 04-preferences' 退出 (its REQ-407): the one close path of the program.
     Quit,
     /// 04-preferences' 设置 (its REQ-401 way 1): opens the settings window. Never switched off (its SAFE-401).
@@ -42,7 +46,7 @@ pub struct NamedRow {
 }
 
 /// In the order of [`Named`].
-pub static NAMED: [NamedRow; 13] = [
+pub static NAMED: [NamedRow; 15] = [
     NamedRow {
         action: Named::Lock,
         id: "lock",
@@ -118,6 +122,20 @@ pub static NAMED: [NamedRow; 13] = [
         id: "no-summon-add",
         display: "加入不呼出名单",
         names: &["加入不呼出名单", "Add to Do-Not-Summon List", "加入不呼出名單"],
+        confirm: false,
+    },
+    NamedRow {
+        action: Named::Notes,
+        id: "notes",
+        display: "笔记",
+        names: &["笔记", "备忘录", "Notes", "筆記", "備忘錄"],
+        confirm: false,
+    },
+    NamedRow {
+        action: Named::NewNote,
+        id: "new-note",
+        display: "新建笔记",
+        names: &["新建笔记", "New Note", "新增筆記", "新建筆記"],
         confirm: false,
     },
     NamedRow {
@@ -259,6 +277,8 @@ impl Named {
             | Named::Screenshot
             | Named::ColorPicker
             | Named::NoSummonAdd
+            | Named::Notes
+            | Named::NewNote
             | Named::Quit
             | Named::Settings => None,
         }

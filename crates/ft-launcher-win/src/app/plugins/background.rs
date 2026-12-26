@@ -44,6 +44,8 @@ struct Resident {
     crashes: usize,
     /// What it shows in the input row while it runs.
     gauges: Vec<Gauge>,
+    /// And over the input window.
+    strip: Option<Shown>,
     state: State,
 }
 
@@ -74,13 +76,16 @@ impl Background {
         self.list.iter().any(|r| r.plugin.id == id && r.rests() == Some(false))
     }
 
-    /// Takes what the plug-ins sent for the input row since the last time; whether there was any.
-    pub(super) fn take_gauges(&mut self) -> bool {
+    /// Takes what the plug-ins sent for the input row and over it since the last time; whether there was any.
+    pub(super) fn take_shows(&mut self) -> bool {
         let mut any = false;
         for r in &mut self.list {
             let State::Runs { status, .. } = &r.state else { continue };
             if let Some(gauges) = status.gauges.lock().unwrap_or_else(PoisonError::into_inner).take() {
                 (r.gauges, any) = (gauges, true);
+            }
+            if let Some(strip) = status.strip.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                (r.strip, any) = (strip, true);
             }
         }
         any
@@ -133,9 +138,34 @@ impl Plugins {
         self.in_input_row().flat_map(|(_, gauges)| gauges).cloned().collect()
     }
 
-    /// The input window came up: the plug-ins whose gauges are in it may see whether they are still right.
+    /// The running plug-in whose strip stands over the input window: of several, the first in the list.
+    fn over_input(&self) -> Option<(&Calls, &Shown)> {
+        self.runtime.plugins().iter().filter(|p| p.strip && !self.is_withheld(&p.id)).find_map(|p| {
+            let r = self.background.list.iter().find(|r| r.plugin.id == p.id)?;
+            let State::Runs { calls, .. } = &r.state else { return None };
+            Some((calls, r.strip.as_ref()?))
+        })
+    }
+
+    /// What stands over the input window. Without a picture of its own it has the plug-in's icon.
+    pub fn strip(&self) -> Option<Shown> {
+        let (_, shown) = self.over_input()?;
+        Some(Shown { picture: shown.picture.clone().or_else(|| self.icon(&shown.plugin)), ..shown.clone() })
+    }
+
+    /// The person did this on the strip of plug-in `id`. Nothing when that is not there any more, or offers it no more.
+    pub fn strip_did(&self, id: &str, act: Act) {
+        if let Some((calls, _)) = self.over_input().filter(|(_, shown)| shown.plugin == id && shown.strip.offers(&act)) {
+            let _ = calls.send(Call::Strip(act));
+        }
+    }
+
+    /// The input window came up: the plug-ins whose gauges are in it and the one whose strip is over it may see whether they
+    /// are still right.
     pub fn shown(&self) {
-        for (calls, _) in self.in_input_row() {
+        let over = self.over_input().map(|(calls, _)| calls);
+        let row = self.in_input_row().map(|(calls, _)| calls).filter(|c| !over.is_some_and(|o| Arc::ptr_eq(&o.status, &c.status)));
+        for calls in row.chain(over) {
             let _ = calls.send(Call::Shown);
         }
     }
@@ -162,7 +192,7 @@ impl Plugins {
         let (calls, stop) = self.start_loop(index, gen, books, status.clone())?;
         log(&format!("plugin {}: started{}", plugin.id, if plugin.background { " in the background" } else { "" }));
         let state = State::Runs { calls: calls.clone(), stop: stop.clone(), status, since: Instant::now() };
-        self.background.list.push(Resident { kept: plugin.background, plugin, run, chosen: gen != 0, crashes, gauges: Vec::new(), state });
+        self.background.list.push(Resident { kept: plugin.background, plugin, run, chosen: gen != 0, crashes, gauges: Vec::new(), strip: None, state });
         Some((run, calls, stop))
     }
 
@@ -337,7 +367,7 @@ impl Plugins {
                 if let Some(plugin) = self.open_plugin().filter(|p| p.background).cloned() {
                     self.background.runs += 1;
                     self.background.list.retain(|r| r.plugin.id != id);
-                    self.background.list.push(Resident { plugin, run: self.background.runs, kept: true, chosen: false, crashes: 0, gauges: Vec::new(), state: State::Down });
+                    self.background.list.push(Resident { plugin, run: self.background.runs, kept: true, chosen: false, crashes: 0, gauges: Vec::new(), strip: None, state: State::Down });
                 }
                 self.close();
             }
@@ -614,6 +644,49 @@ mod tests {
             p.end_all();
             gone(&data);
         }
+    }
+
+    /// So does its strip, which is told what is done on it, as long as it still offers that.
+    #[test]
+    fn a_strip_stands_while_its_plugin_runs_and_tells_what_was_done_on_it() {
+        let wait = |p: &mut Plugins, says: &str| {
+            let t = Instant::now();
+            while p.strip().is_none_or(|s| s.strip.text != says) {
+                assert!(t.elapsed() < Duration::from_secs(20), "no {says}: {:?}", p.strip());
+                std::thread::sleep(Duration::from_millis(5));
+                p.poll();
+            }
+        };
+        let press = |b: &str| Act::Pressed { button: b.into() };
+        let data = echo("background-strip", r#","background":true,"strip":true"#);
+        std::fs::create_dir_all(folder_in(&data)).unwrap();
+        std::fs::write(folder_in(&data).join("on-start.txt"), "strip 歌").unwrap();
+        let mut p = begun(&data, Limits::default());
+        wait(&mut p, "");
+        let shown = p.strip().unwrap();
+        assert_eq!((shown.plugin.as_str(), shown.strip.title.as_str(), shown.picture.is_some()), ("echo", "歌", true));
+        p.strip_did("echo", press("next"));
+        wait(&mut p, "next");
+        assert_eq!(p.strip().unwrap().picture, shown.picture, "the same picture is not made again");
+        p.strip_did("other", press("back"));
+        p.strip_did("echo", press("gone"));
+        p.strip_did("echo", Act::ItemPressed { item: "two".into(), button: "go".into() });
+        wait(&mut p, "two go");
+        // With its panel open too, and not once the person switched it off.
+        open(&mut p, "echo");
+        p.strip_did("echo", Act::Sought { at: 7 });
+        wait(&mut p, "at 7");
+        p.close();
+        let mut off = Installed::scan(&data, Limits::default());
+        off.plugins[0].strip = false;
+        p.replace(Box::new(off), HashMap::new());
+        assert_eq!(p.strip(), None);
+        p.replace(Box::new(Installed::scan(&data, Limits::default())), HashMap::new());
+        assert!(p.strip().is_some());
+        p.end_plugin("echo");
+        assert_eq!(p.strip(), None);
+        p.end_all();
+        gone(&data);
     }
 
     /// 在后台运行 switched off with its panel open: it ends as that closes, and runs as any plug-in from then on. Switched on

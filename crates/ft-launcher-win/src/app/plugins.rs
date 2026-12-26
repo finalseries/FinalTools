@@ -97,15 +97,18 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::mpsc;
 
 use ft_launcher_core::catalog::EntryKey;
-use ft_launcher_core::session::Extension;
+pub(super) use ft_launcher_core::session::plugin_key as pin_key;
+use ft_launcher_core::session::{Extension, PIN_PLACE, PLUGIN_PREFIX};
 use ft_plugin_core::manifest::{App, Plugin};
+use ft_plugin_core::strip::Act;
 use ft_plugin_core::protocol::{AppState, FileId, FileOutcome, Header, HttpOutcome, Level, Method, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome, MAX_GAUGES};
 use ft_plugin_core::ui::{self as pui, Kind, Node, TextStyle, Tree};
 use ft_plugin_core::url::Url;
 use ft_plugin_core::wire::{HEADER, MAX_JSON, MAX_PAYLOAD};
 use ft_plugin_host::{Action, Dropped, Limits};
 use ft_ui::gauge::Gauge;
-use ft_ui::input_window::{Line as SceneLine, Marked};
+use ft_ui::input_window::{Face, Line as SceneLine, Marked};
+use ft_ui::strip::Shown;
 use ft_ui::picture::Picture;
 use ft_ui::plugin_panel::{self, Notice, PanelEvent, PanelScene};
 
@@ -141,8 +144,12 @@ pub trait Running: Send {
     fn written(&mut self, request: RequestId, outcome: Result<PathBuf, WriteOutcome>) -> Result<Vec<Action>, Fault>;
     fn http(&mut self, request: RequestId, outcome: HttpOutcome, body: Vec<u8>) -> Result<Vec<Action>, Fault>;
     fn saved(&mut self, request: RequestId, outcome: SaveOutcome) -> Result<Vec<Action>, Fault>;
-    /// The input window came up with its gauges.
+    /// The input window came up with its gauges or its strip.
     fn shown(&mut self) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
+    /// The person did this on its strip.
+    fn strip(&mut self, _act: Act) -> Result<Vec<Action>, Fault> {
         Ok(Vec::new())
     }
     fn theme(&mut self, _dark: bool) -> Result<Vec<Action>, Fault> {
@@ -214,6 +221,8 @@ pub trait Runtime: Send {
 const MAX_MANIFEST: u64 = 64 << 10;
 /// The widest or tallest icon a gauge may have, in pixels.
 const MAX_GAUGE_SIDE: u32 = 256;
+/// And the picture of a strip, which is drawn 52 units wide.
+const MAX_STRIP_SIDE: u32 = 1_024;
 /// The longest icon read for a row.
 const MAX_ICON: u64 = 1 << 20;
 /// The list of the plug-ins the person switched off, in the data folder's `plugins/` folder: one id a line.
@@ -291,7 +300,8 @@ impl Installed {
                     }
                     // What the person said of it, from here on: it is kept running, or it is one like any other.
                     p.background &= record.as_ref().is_some_and(|r| r.in_background(&f.id, f.mark.as_deref()));
-                    p.gauges &= record.as_ref().is_some_and(|r| r.in_input_row(&f.id, f.mark.as_deref()));
+                    let shows = record.as_ref().is_some_and(|r| r.in_input_row(&f.id, f.mark.as_deref()));
+                    (p.gauges, p.strip) = (p.gauges && shows, p.strip && shows);
                     found.push((p, f));
                 }
             }
@@ -812,18 +822,37 @@ pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
     found.into_iter().map(|(_, m)| m).collect()
 }
 
-/// What the pin of plug-in `id` is kept as.
-fn pin_key(id: &str) -> EntryKey {
-    EntryKey::new(format!("{PIN_PREFIX}{id}"))
+/// What the place of plug-in `id` is kept as until it is here.
+pub(super) fn place_key(id: &str) -> EntryKey {
+    EntryKey::new(format!("{PIN_PLACE}{id}"))
 }
 
-const PIN_PREFIX: &str = "plugin|";
 /// A piece of a puzzle, for one without an icon.
 const PLUGIN_GLYPH: char = '\u{EA86}';
+/// What a press on the empty place among the pins says.
+pub(super) const HOW_TO_PIN: &str = "在应用、动作或插件上按右键，选「固定」，它就会出现在这里。";
+
+/// The icon of a plug-in a first install pins, until its own is here.
+fn first_icon(id: &str) -> Option<Picture> {
+    macro_rules! icon {
+        ($text:expr) => {{
+            const TEXT: &[u8] = $text;
+            static PNG: [u8; crate::base64::decoded_len(TEXT)] = crate::base64::decode(TEXT);
+            thread_local!(static ICON: Option<Picture> = Picture::from_encoded(&PNG));
+            ICON.with(Clone::clone)
+        }};
+    }
+    match id {
+        "volume" => icon!(include_bytes!("../../../../assets/plugins/volume-72.png.b64")),
+        "display" => icon!(include_bytes!("../../../../assets/plugins/display-72.png.b64")),
+        "localsend" => icon!(include_bytes!("../../../../assets/plugins/localsend-72.png.b64")),
+        _ => None,
+    }
+}
 
 /// The plug-in a pin stands for, if it is one's.
 pub fn id_of(key: &EntryKey) -> Option<&str> {
-    key.as_str().strip_prefix(PIN_PREFIX)
+    key.as_str().strip_prefix(PLUGIN_PREFIX)
 }
 
 /// How many plug-in rows show above the session's lines when `found` match and the placement has `max_lines`: at
@@ -1114,8 +1143,10 @@ enum Call {
     Saved { request: RequestId, outcome: SaveOutcome },
     Tool { request: RequestId, outcome: ToolOutcome, result: Vec<u8>, held: Option<Held> },
     Theme(bool),
-    /// The input window came up with its gauges.
+    /// The input window came up with its gauges or its strip.
     Shown,
+    /// The person did this on its strip.
+    Strip(Act),
     /// How one of the person's services stands may have changed.
     Services,
     /// Panel `gen` opens in the process that runs, or the plug-in, which has windows of its own, was chosen again.
@@ -1247,15 +1278,15 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
             Action::Connect => Some(Step::Connect),
             Action::Notify { text, level } => Some(Step::Notify { text, level }),
             // Taken out before.
-            Action::Gauges(_) => None,
+            Action::Gauges(_) | Action::Strip(_) => None,
             Action::Close => Some(Step::Close),
         })
         .collect()
 }
 
-/// The icon of a gauge, when it is a picture a plug-in may send and no larger than one has use for.
-fn gauge_icon(bytes: &[u8]) -> Option<Picture> {
-    Picture::sent_size(bytes).filter(|(w, h)| (*w).max(*h) <= MAX_GAUGE_SIDE).and_then(|_| Picture::from_sent(bytes))
+/// The icon of a gauge or the picture of a strip, when it is one a plug-in may send and no larger than there is use for.
+fn small_picture(bytes: &[u8], most: u32) -> Option<Picture> {
+    Picture::sent_size(bytes).filter(|(w, h)| (*w).max(*h) <= most).and_then(|_| Picture::from_sent(bytes))
 }
 
 /// What comes back to the window's thread.
@@ -1294,6 +1325,8 @@ struct Status {
     windows: AtomicBool,
     /// What it shows in the input row from now on, until the window took it: however often it sends, only the newest waits.
     gauges: Mutex<Option<Vec<Gauge>>>,
+    /// And over the input window, as it sent it last: nothing there any more is news too.
+    strip: Mutex<Option<Option<Shown>>>,
     /// How many calls it was sent.
     sent: AtomicU64,
     /// How many of them it was done with when it last had nothing to do, and one; 0 while it is at work.
@@ -1449,6 +1482,8 @@ struct PluginLoop {
     /// What it ended for, for the window.
     fault: Option<Fault>,
     ended: bool,
+    /// The picture of its strip, as it was sent and as it is drawn.
+    strip_picture: (Vec<u8>, Option<Picture>, Option<(f32, f32)>),
     _alive: Alive,
 }
 
@@ -1573,6 +1608,7 @@ impl PluginLoop {
             }
             Call::Theme(dark) => running.theme(dark),
             Call::Shown => running.shown(),
+            Call::Strip(act) => running.strip(act),
             Call::Services => app.map_or(Ok(Vec::new()), |app| running.app(app)),
             Call::Open { gen, books } => {
                 (self.gen, self.books, self.latest) = (gen, books, Latest::default());
@@ -1666,8 +1702,24 @@ impl PluginLoop {
         // They are the plug-in's, whatever panel is open. Of several the last, before any icon is decoded.
         let newest = actions.extract_if(.., |a| matches!(a, Action::Gauges(_))).last();
         if let Some(Action::Gauges(gauges)) = newest.filter(|_| self.status.run != 0 && !self.closing) {
-            let gauges = gauges.into_iter().map(|(g, icon)| Gauge { plugin: self.id.to_string(), icon: gauge_icon(&icon), rings: g.rings, text: g.text, badge: g.badge, glow: g.glow }).collect();
+            let gauges = gauges.into_iter().map(|(g, icon)| Gauge { plugin: self.id.to_string(), icon: small_picture(&icon, MAX_GAUGE_SIDE), rings: g.rings, text: g.text, badge: g.badge, glow: g.glow }).collect();
             if self.status.gauges.lock().unwrap_or_else(PoisonError::into_inner).replace(gauges).is_none() {
+                (self.wake)();
+            }
+        }
+        let newest = actions.extract_if(.., |a| matches!(a, Action::Strip(_))).last();
+        if let Some(Action::Strip(strip)) = newest.filter(|_| self.status.run != 0 && !self.closing) {
+            let came = Instant::now();
+            let shown = strip.map(|(strip, bytes)| {
+                // The same picture again, as with every other thing that changes, is not made again.
+                if self.strip_picture.0 != bytes {
+                    let made = small_picture(&bytes, MAX_STRIP_SIDE);
+                    let tint = made.as_ref().and_then(Picture::tint);
+                    self.strip_picture = (bytes, made, tint);
+                }
+                Shown { plugin: self.id.to_string(), picture: self.strip_picture.1.clone(), tint: self.strip_picture.2, strip: Arc::from(strip), came }
+            });
+            if self.status.strip.lock().unwrap_or_else(PoisonError::into_inner).replace(shown).is_none() {
                 (self.wake)();
             }
         }
@@ -1786,7 +1838,7 @@ fn keeping<'a>(keeper: &'a Option<Keeper>, stop: &'a Stop, newest: &'a AtomicU64
 
 /// Whether a plug-in without a panel is to hear this too.
 fn no_panels(call: &Call) -> bool {
-    matches!(call, Call::Theme(_) | Call::Shown | Call::Services | Call::Tool { .. } | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
+    matches!(call, Call::Theme(_) | Call::Shown | Call::Strip(_) | Call::Services | Call::Tool { .. } | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
 }
 
 /// Whether an event still fits the latest tree the session gave (none before its first). Enter in the box is of no tree.
@@ -2411,10 +2463,36 @@ impl Plugins {
         there.map(|p| Extension { key: pin_key(&p.id), display: p.name.clone().into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] }).collect()
     }
 
+    /// The same, and the places a first install keeps: that of each plug-in which is not here yet, a press on it installing
+    /// it ([`fetch`]), and the empty one ([`PIN_PLACE`]). A pin the person made of such a plug-in is none of them.
+    pub fn pins(&self) -> Vec<Extension> {
+        let mut all = self.pinnable();
+        for (id, name, _) in settings::guide::PLUGINS[..settings::guide::PINNED].iter().filter(|(id, ..)| self.is_missing(id)) {
+            all.push(Extension { key: place_key(id), display: format!("{name} · 按一下安装").into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] });
+        }
+        all.push(Extension { key: EntryKey::new(PIN_PLACE), display: "固定应用或插件".into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] });
+        all
+    }
+
+    /// Whether plug-in `id` is not here. One that is switched off is.
+    fn is_missing(&self, id: &str) -> bool {
+        !self.runtime.plugins().iter().any(|p| p.id == id)
+            && !with_live(|l| l.found.iter().any(|f| f.id == id && f.plugin.is_ok())).unwrap_or(false)
+    }
+
     /// What the plug-in of row `row` for `text` is pinned by.
     pub fn key_of_row(&self, row: usize, text: &str) -> Option<EntryKey> {
         let m = self.matches(text).into_iter().nth(row)?;
         self.runtime.plugins().get(m.index).map(|p| pin_key(&p.id))
+    }
+
+    /// What the pin `key` of a plug-in, or a place among the pins, shows; `None` for one without an icon.
+    pub fn pin_face(&self, key: &EntryKey) -> Option<Face> {
+        match key.as_str().strip_prefix(PIN_PLACE) {
+            Some("") => Some(Face::Place),
+            Some(waits) => first_icon(waits).map(Face::Waits),
+            None => self.icon(id_of(key)?).map(Face::Tile),
+        }
     }
 
     /// The icon of plug-in `id`.
@@ -2588,6 +2666,7 @@ impl Plugins {
             closing: false,
             fault: None,
             ended: false,
+            strip_picture: Default::default(),
             _alive: Alive(self.alive.clone()),
         };
         self.runner.run(format!("plugin {id}"), move |block| plugin_loop.turn(block)).then_some((calls, stop))
@@ -2834,7 +2913,7 @@ impl Plugins {
             let o = self.take(back);
             outcome = outcome.and(o);
         }
-        any |= self.background.take_gauges();
+        any |= self.background.take_shows();
         if outcome.closed {
             self.tend();
         }
@@ -3194,10 +3273,10 @@ fn still_there((_, stop): &(String, Stop)) -> bool {
 }
 
 /// Whether `now` is the plug-in `was` read again, not another version of it: the same manifest, whatever its keywords
-/// and whether it is kept running or shows in the input row (the person's choice on the 已安装 page changes them, not the
+/// and whether it is kept running or shows in and over the input row (the person's choice on the 已安装 page changes them, not the
 /// plug-in).
 fn same_installation(was: &Plugin, now: &Plugin) -> bool {
-    Plugin { keywords: now.keywords.clone(), background: now.background, gauges: now.gauges, ..was.clone() } == *now
+    Plugin { keywords: now.keywords.clone(), background: now.background, gauges: now.gauges, strip: now.strip, ..was.clone() } == *now
 }
 
 /// Whether the tree shows `picture` anywhere.
@@ -3261,6 +3340,7 @@ mod panel_tests {
             background: false,
             large: false,
             gauges: false,
+            strip: false,
             icon: None,
             app: None,
         }
@@ -3527,6 +3607,27 @@ mod panel_tests {
             lines.map(|l| matches!(l, SceneLine::Row { pinned: true, .. })).collect()
         };
         assert_eq!((pins(&[]), pins(&[key])), (vec![false, false], vec![true, false]));
+    }
+
+    #[test]
+    fn a_first_installs_pin_keeps_its_place_until_the_plugin_is_there() {
+        LIVE.with(|l| *l.borrow_mut() = None);
+        let h = scripted_among(vec![Plugin { name: "音量".into(), ..plugin("volume", &["yl"]) }], Box::new(|_, _| Ok(vec![])));
+        let of = |id: &str| h.p.pins().into_iter().find(|e| e.key == pin_key(id));
+        let place = |id: &str| h.p.pins().into_iter().find(|e| e.key == place_key(id));
+        // Not in the store's list yet, and there all the same: its own name and icon.
+        assert_eq!(of("volume").unwrap().display, "音量");
+        assert!(place("volume").is_none() && of("display").is_none(), "a pin the person made does not show without its plug-in");
+        let gone = place("display").unwrap();
+        assert!(gone.display.starts_with("显示器亮度 · "));
+        assert_eq!(h.p.pins().last().map(|e| e.key.as_str().to_string()).as_deref(), Some(PIN_PLACE));
+        for (id, ..) in &settings::guide::PLUGINS[..settings::guide::PINNED] {
+            assert!(first_icon(id).is_some_and(|p| p.size() == (72, 72)), "{id}");
+        }
+        assert!(matches!(h.p.pin_face(&gone.key), Some(Face::Waits(_))) && matches!(h.p.pin_face(&EntryKey::new(PIN_PLACE)), Some(Face::Place)));
+        assert!(h.p.pin_face(&pin_key("volume")).is_none(), "here, without an icon");
+        assert!(place("localsend").is_some() && place("tinyimg").is_none() && !h.p.pinnable().iter().any(|e| e.key == gone.key));
+        assert!(h.p.is_missing("display") && !h.p.is_missing("volume"));
     }
 
     #[test]
@@ -7810,6 +7911,19 @@ pub(super) fn whole(data_dir: &Path) -> Vec<String> {
     listed.into_iter().filter(|f| f.plugin.is_ok()).map(|f| f.id).collect()
 }
 
+/// Installs the plug-in of a pin that is not here, through the store, as the installer's are: what came of it is said
+/// in a notice.
+pub(super) fn fetch(id: &str) {
+    let name = settings::guide::plugin_name(id);
+    say(&format!("正在安装插件「{name}」，装好后就能使用。"));
+    with_live(|l| {
+        if !l.wanted.setup.iter().any(|w| w == id) {
+            l.wanted.setup.push(id.to_string());
+        }
+    });
+    act(PluginsAct::Want(id.to_string()));
+}
+
 /// The plug-ins chosen in the installer that are not here yet. Where no store is reached, in a development build or
 /// with 允许连接插件商店 off, they are left, and the start does not count as a try.
 pub(super) fn take_setup(data_dir: &Path) {
@@ -8349,7 +8463,7 @@ fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
                     panel: p.panel,
                     background: p.background,
                     stays: l.record.in_background(&f.id, f.mark.as_deref()),
-                    in_row: p.gauges.then(|| l.record.in_input_row(&f.id, f.mark.as_deref())),
+                    in_row: (p.gauges || p.strip).then(|| l.record.in_input_row(&f.id, f.mark.as_deref())),
                     // Asked of the window when a page is shown ([`current`]).
                     running: false,
                     memory: None,
@@ -8622,6 +8736,7 @@ mod tests {
             background: false,
             large: false,
             gauges: false,
+            strip: false,
             icon: None,
             app: None,
         }

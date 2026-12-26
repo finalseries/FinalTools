@@ -469,7 +469,7 @@ fn activity() -> Activity {
     // dialogs and tool windows too. The screenshot helper owns a hidden top-level control
     // window for its lifetime (ft-screenshot's control_window), including between frames.
     unsafe {
-        let window = shown || settings::open_window().is_some()
+        let window = shown || settings::open_window().is_some() || super::notes::holds_update()
             || [h.input, h.history, h.notice].into_iter().any(|w| IsWindowVisible(w).as_bool())
             || !EnumThreadWindows(GetCurrentThreadId(), Some(hidden), LPARAM(0)).as_bool();
         let screenshot = FindWindowW(w!("FinalTools.Screenshot"), None).is_ok();
@@ -636,6 +636,13 @@ fn install(version: &Version, file: &Path, asked: bool) {
     let Some((log_file, show)) = LIVE.with(|l| l.borrow().as_ref().map(|live| (installer::log_file(&live.data_dir), live.data_dir.join(SHOW_FILE)))) else { return };
     if SESSION_ENDING.load(Ordering::SeqCst) {
         log(&format!("update: installer {version} not started: the Windows session ends"));
+        run(drive(|u, now| u.install_started(now, false)));
+        return;
+    }
+    // 11-notes' REQ-1136 and SAFE-1107: the installer closes this program, so a note that cannot be saved holds an update that
+    // nobody asked for, and the person decides about one they did.
+    if !(if asked { super::notes::may_update() } else { super::notes::flush(super::FLUSH_WITHIN) }) {
+        log(&format!("update: installer {version} not started: a note is not saved"));
         run(drive(|u, now| u.install_started(now, false)));
         return;
     }

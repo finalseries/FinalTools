@@ -99,11 +99,11 @@ fn tool(fx: &[Effect], want: Tool) -> u64 {
     }
 }
 
-/// Enter on 取色, 窗口信息 or 剪贴板历史 asks for the tool and nothing else: the launcher stays, so the foreground
+/// Enter on 取色, 窗口信息, 剪贴板历史, 笔记 or 新建笔记 asks for the tool and nothing else: the launcher stays, so the foreground
 /// never leaves this program before the tool's window has it.
 #[test]
 fn picker_and_info_ask_for_their_tool_with_the_launcher_shown() {
-    for (q, n, t) in [("取色", Named::ColorPicker, Tool::ColorPicker), ("窗口信息", Named::WindowInfo, Tool::WindowInfo), ("剪贴板历史", Named::ClipboardHistory, Tool::ClipboardHistory)] {
+    for (q, n, t) in [("取色", Named::ColorPicker, Tool::ColorPicker), ("窗口信息", Named::WindowInfo, Tool::WindowInfo), ("剪贴板历史", Named::ClipboardHistory, Tool::ClipboardHistory), ("笔记", Named::Notes, Tool::Notes), ("新建笔记", Named::NewNote, Tool::NewNote)] {
         let mut h = H::new(UserData::default(), &[]);
         tool(&h.run(q, n), t);
         assert!(h.s.view().picks().count() > 0, "{q}: still showing its rows");

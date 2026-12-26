@@ -1,6 +1,6 @@
-//! 08-plugins, a large panel: where the input window goes for one, from the launcher's own place.
+//! 08-plugins, a large panel and a strip: where the input window goes for one, from the launcher's own place.
 
-use ft_common::placement::{dragged, enlarged, launcher_left, place, Dpi, MonitorInfo, PlaceInput, PointPx, RectPx, LARGE_PANEL_SURFACE, LAUNCHER_SURFACE};
+use ft_common::placement::{dragged, enlarged, launcher_left, lowered, place, Dpi, MonitorInfo, PlaceInput, PointPx, RectPx, LARGE_PANEL_SURFACE, LAUNCHER_SURFACE};
 use ft_common::summon::SummonPosition;
 
 fn monitor(left: i32, width: i32, height: i32, dpi: u32) -> MonitorInfo {
@@ -34,6 +34,17 @@ fn it_stays_in_the_work_area_and_is_never_smaller() {
             assert!(large.x <= p.x && large.x + large.width >= p.x + p.width, "{i} {at:?} {large:?}");
         }
     }
+}
+
+#[test]
+fn it_goes_down_for_a_strip_only_at_the_top_and_keeps_its_height() {
+    let m = [monitor(0, 1920, 1080, 96), monitor(1920, 1366, 500, 96)];
+    let at = |y: i32, i: usize| dragged(LAUNCHER_SURFACE, PointPx { x: 2000 * i as i32, y }, i, &m);
+    for (y, to) in [(0, 80), (79, 80), (80, 80), (300, 300)] {
+        let (p, l) = (at(y, 0), lowered(&at(y, 0), 80, &m[0]));
+        assert_eq!((l.y, l.x, l.max_height), (to, p.x, p.max_height));
+    }
+    assert_eq!(lowered(&at(0, 1), 80, &m[1]), at(0, 1), "it would reach past the bottom");
 }
 
 #[test]

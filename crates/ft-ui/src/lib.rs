@@ -15,10 +15,12 @@ pub mod input_window;
 pub mod listing;
 mod native;
 pub mod note_editor;
+pub mod notes_window;
 pub mod picture;
 pub mod picture_view;
 pub mod plugin_panel;
 pub mod setup_window;
+pub mod strip;
 pub mod text_field;
 pub mod theme;
 

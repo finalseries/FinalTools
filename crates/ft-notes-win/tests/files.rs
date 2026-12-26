@@ -16,7 +16,9 @@ use ft_notes_core::note::{
     Digest, FolderId, Format, Head, Line, LineId, Mark, NoteId, Picture, Source,
 };
 use ft_notes_core::notes::{Job, Notes, Now};
-use ft_notes_win::files::{picture_pixels, read_picture, save_picture_as, Files, Unusable};
+use ft_notes_win::files::{
+    picture_dib, picture_pixels, read_picture, save_picture_as, Files, Unusable,
+};
 use ft_notes_win::intake::Taken;
 use ft_notes_win::keeper::{Keeper, Told};
 use ft_notes_win::picture::{check, Refused, FILE_LIMIT};
@@ -426,6 +428,43 @@ fn req_1117_only_the_first_image_of_an_animation_is_shown() {
     Files::open(&dir).0.add_picture(&picture, &bytes).unwrap();
     let shown = picture_pixels(&dir, &picture).unwrap();
     assert!(shown.pixels().all(|p| p.0 == [0, 0, 0, 255]));
+}
+
+/// REQ-1120: other programs do not go by the transparency of a bitmap on the clipboard.
+#[test]
+fn a_picture_for_the_clipboard_has_white_where_it_was_transparent() {
+    let dir = Scratch::new("dib");
+    let colours = [
+        [255, 0, 0, 255],
+        [0, 0, 0, 0],
+        [0, 0, 255, 0],
+        [0, 0, 0, 128],
+    ];
+    let image = RgbaImage::from_fn(4, 1, |x, _| image::Rgba(colours[x as usize]));
+    let mut png = Cursor::new(Vec::new());
+    image.write_to(&mut png, ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    let picture = check(&png).unwrap();
+    Files::open(&dir).0.add_picture(&picture, &png).unwrap();
+    let bitmap = picture_dib(&dir, &picture).unwrap();
+    let back = ft_clip_core::dib::read(&bitmap, u64::MAX).unwrap();
+    assert_eq!((back.width(), back.height()), (4, 1));
+    let pixels: Vec<&[u8]> = back.pixels().chunks(4).map(|p| &p[..3]).collect();
+    // Blue, green, red.
+    assert_eq!(
+        pixels,
+        [
+            [0, 0, 255],
+            [255, 255, 255],
+            [255, 255, 255],
+            [127, 127, 127]
+        ]
+    );
+    let gone = Picture {
+        sha256: ft_notes_core::note::Digest([1; 32]),
+        ..picture
+    };
+    assert!(picture_dib(&dir, &gone).is_none());
 }
 
 #[test]

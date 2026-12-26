@@ -2468,3 +2468,50 @@ fn typing_in_a_long_note() {
         assert!(widest <= 700.0 - 6.0);
     }
 }
+
+/// REQ-1130: the first place found comes into sight and all are marked, until the note is changed.
+#[gpui::test]
+fn what_was_searched_for_is_marked(cx: &mut TestAppContext) {
+    let text = format!("{}- 买牛奶和牛奶粉\n牛奶", "一\n".repeat(20));
+    let mut t = Test::new(cx, &text, 8, 5.0);
+    let found = |line, range| Found { line, range };
+    let all = vec![found(20, 3..9), found(20, 12..18), found(21, 0..6)];
+    t.put((0, 0));
+    assert_eq!(t.down(), 0.0);
+    t.input(|e, _, cx| e.mark(all.clone(), cx));
+    assert!(t.down() > 0.0, "it was scrolled to");
+    assert_eq!(t.caret(), (20, 9));
+
+    let marks = |t: &mut Test| {
+        t.input(|e, window, cx| {
+            let theme = Theme::of(cx);
+            let spec = e.layout.spec().unwrap().clone();
+            let frame = e.paint_list(&spec, e.bounds.unwrap(), window, &theme);
+            let quads = frame.quads.iter();
+            quads.filter(|q| q.background == theme.hover.into()).count()
+        })
+    };
+    // The second place is cut in two where its row ends, and the third is below what is in sight.
+    assert_eq!(marks(&mut t), 3);
+
+    // Looking around and an input method's text that is not committed leave them.
+    t.keys("up down");
+    assert!(marks(&mut t) >= 3);
+    t.compose("ni");
+    assert_eq!(marks(&mut t), 0, "not while the rows are other ones");
+    t.compose("");
+    assert!(marks(&mut t) >= 3);
+    t.typed("x");
+    assert_eq!(marks(&mut t), 0);
+    t.keys("ctrl-z");
+    assert_eq!(marks(&mut t), 0);
+
+    // Another note has marks of its own.
+    t.input(|e, _, cx| e.mark(all, cx));
+    t.input(|e, _, cx| e.show_another(cx));
+    assert_eq!(marks(&mut t), 0);
+    // Nothing found does not move the caret.
+    t.put((3, 0));
+    t.input(|e, _, cx| e.mark(vec![], cx));
+    assert_eq!(t.caret(), (3, 0));
+}

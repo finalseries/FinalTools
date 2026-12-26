@@ -43,7 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostQuitMessage, SetForegroundWind
 
 use super::setup::{self, Choices, Keys};
 use crate::base64::{decode, decoded_len};
-use crate::centre::guide::PLUGINS;
+use crate::centre::guide::{CHOSEN, PLUGINS};
 use crate::snip::{self, Standing};
 
 /// The app icon at the window's 104 units on a screen of 200 %.
@@ -66,7 +66,7 @@ mod text {
     pub const WELCOME: &str = "欢迎使用 FinalTools";
     pub const WELCOME_TEXT: &str = "一个快捷键，打开应用、查剪贴板、截图和识别文字。选择要一起安装的插件：";
     pub const UPDATING: &str = "更新 FinalTools";
-    pub const UPDATING_TEXT: &str = "设置、剪贴板历史和插件都会保留。FinalTools 如果正在运行，会先正常退出，更新后再打开。";
+    pub const UPDATING_TEXT: &str = "设置、笔记、剪贴板历史和插件都会保留。FinalTools 如果正在运行，会先正常退出，更新后再打开。";
     pub const PLUGINS_NOTE: &str = "只为当前用户安装，不需要管理员权限。插件在 FinalTools 启动后从 GitHub 下载并校验签名。";
     pub const HERE: &str = "已安装";
     pub const CANCEL: &str = "取消";
@@ -301,10 +301,10 @@ impl State {
         let plugins = std::array::from_fn(|i| {
             let id = PLUGINS[i].0;
             let here = whole.iter().any(|w| w == id);
-            // The first is offered checked, once: what the person left out or removed since is not offered so again.
+            // The first ones are offered checked, once: what the person left out or removed since is not offered so again.
             let on = match &request.plugins {
                 Some(given) => given.iter().any(|g| g == id),
-                None => waits.iter().any(|w| w == id) || (i == 0 && !request.asked),
+                None => waits.iter().any(|w| w == id) || (i < CHOSEN && !request.asked),
             };
             Plugin { here, on: here || on }
         });
@@ -336,6 +336,11 @@ impl State {
         true
     }
 
+    /// Nothing of FinalTools was here before.
+    fn first(&self) -> bool {
+        !self.updating && !self.request.asked
+    }
+
     fn wanted(&self) -> Vec<String> {
         PLUGINS.iter().zip(self.plugins).filter(|(_, p)| p.on && !p.here).map(|((id, ..), _)| id.to_string()).collect()
     }
@@ -348,7 +353,7 @@ impl State {
     /// What is written. Of two that are the same neither is: what is in force stays.
     fn choices(&self) -> Choices {
         let changed = |row: &Row| row.changed().filter(|_| !self.clash());
-        Choices { summon: changed(&self.summon), capture: changed(&self.capture), take_back: self.take_back, plugins: self.wanted(), starts: 0 }
+        Choices { summon: changed(&self.summon), capture: changed(&self.capture), take_back: self.take_back, pins: self.keys.waits.pins || self.first(), plugins: self.wanted(), starts: 0 }
     }
 
     /// The two rows as they stand: `wanted` chosen, and nothing offered that something else of FinalTools has.
@@ -780,6 +785,7 @@ mod tests {
     use super::*;
 
     const LOG: &str = r"C:\t\setup.log";
+    const FIRST: [&str; 4] = ["volume", "display", "localsend", "tinyimg"];
 
     fn state(asked: bool) -> State {
         let nowhere = std::env::temp_dir().join("ft-setup-ui-nowhere");
@@ -822,13 +828,13 @@ mod tests {
     }
 
     #[test]
-    fn the_first_install_offers_tinyimg_and_a_later_one_what_is_missing_unchecked() {
-        assert_eq!(state(false).wanted(), ["tinyimg"]);
+    fn the_first_install_offers_the_first_ones_and_a_later_one_what_is_missing_unchecked() {
+        assert_eq!(state(false).wanted(), FIRST);
         let mut s = state(true);
         assert!(s.wanted().is_empty());
-        s.event(Event::Control(1));
+        s.event(Event::Control(4));
         assert_eq!(s.wanted(), ["imagegen"]);
-        s.event(Event::Control(1));
+        s.event(Event::Control(4));
         assert!(s.wanted().is_empty());
     }
 
@@ -839,7 +845,7 @@ mod tests {
         let card = |s: &State, i: usize| s.scene().cards[i].clone();
         assert_eq!(card(&s, 0).status, Some((Tone::Bad, text::TAKEN.into())));
         assert_eq!(card(&s, 0).extra, Some((text::TAKE_BACK.into(), false)));
-        assert_eq!(s.choices(), Choices { plugins: vec!["tinyimg".into()], ..Choices::default() }, "what holds already is not written");
+        assert_eq!(s.choices(), Choices { pins: true, plugins: FIRST.map(String::from).to_vec(), ..Choices::default() }, "what holds already is not written");
 
         assert_eq!(s.event(Event::Extra(0)), Do::Look);
         assert_eq!(card(&s, 0).status, Some((Tone::Good, text::TAKEN_BACK.into())));
@@ -886,7 +892,7 @@ mod tests {
         let waits = Choices { summon: Some(combination(true, true, true, SPACE)), capture: Some(CAPTURES[1]), take_back: true, ..Choices::default() };
         let mut s = installed_with(state(false), Vec::new(), waits.clone());
         s.look(Standing::default(), |_| true);
-        assert_eq!(s.choices(), Choices { plugins: vec!["tinyimg".into()], ..waits });
+        assert_eq!(s.choices(), Choices { pins: true, plugins: FIRST.map(String::from).to_vec(), ..waits });
         s.event(Event::Choose(0, 0));
         s.look(Standing::default(), |_| true);
         assert_eq!(s.choices().summon, None);
@@ -929,7 +935,7 @@ mod tests {
         assert!(given("").wanted().is_empty());
         let mut s = given("imagegen");
         assert_eq!(s.wanted(), ["imagegen"]);
-        s.event(Event::Control(1));
+        s.event(Event::Control(4));
         assert!(s.wanted().is_empty(), "the box says what is installed");
         let mut s = installed(s);
         s.saved(Ok(()));
@@ -1020,12 +1026,12 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("plugin.json"), "{").unwrap();
         let s = State::new(Request { data: data.clone(), ..state(false).request });
-        assert!(!s.plugins[0].here && s.wanted() == ["tinyimg"]);
+        assert!(!s.plugins[3].here && s.wanted() == FIRST);
         let manifest = r#"{"api":2,"id":"tinyimg","name":"TinyImg","version":"1.0.0","author":"B","keywords":["tiny"],"entry":"p.exe"}"#;
         std::fs::write(folder.join("plugin.json"), manifest).unwrap();
-        assert!(!State::new(s.request.clone()).plugins[0].here, "its program is missing");
+        assert!(!State::new(s.request.clone()).plugins[3].here, "its program is missing");
         std::fs::write(folder.join("p.exe"), b"").unwrap();
-        assert!(State::new(s.request.clone()).plugins[0].here);
+        assert!(State::new(s.request.clone()).plugins[3].here);
         let _ = std::fs::remove_dir_all(&data);
     }
 

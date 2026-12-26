@@ -193,6 +193,13 @@ after keystrokes.
   the key `plugin|<id>`, is drawn with the plug-in's icon among them, and opens the plug-in as its row does with nothing
   typed. While the plug-in is switched off, withheld by the store or not installed the pin does not show, and keeps its
   place. A pinned plug-in's row has the mark of a pin at its end.
+- **What a first install pins keeps its place until it is there.** 音量, 显示器亮度 and LocalSend 互传 (`guide::PINNED`)
+  are pinned as `plugin|+<id>`, and show their icon faintly with the mark of a download (`Plugins::pins`; the icons are in `assets/plugins`); a press
+  installs it through the store as the installer's choices are, with a notice at the start and at the end. 取消固定 takes
+  it away. Once the plug-in is there its own pin, `plugin|<id>`, takes the place (`Session::replace_plugins`), and is then
+  like any other: removed or switched off, it does not show, as a pin the person made does not. After them an empty place, a dashed box with a
+  plus (`session::PIN_PLACE`), shows that something can be pinned; a press on it says how, and the first thing the person
+  pins takes it away.
 - **Opening.** What followed the keyword on the line goes into the box and to the plug-in as its first `input`
   (`关键字 文字`), and then as `entered`: the Enter or the click that opened the panel was made with that text there. The chip shows the plug-in's name; every change of the box is sent as `input`, whole. The session
   is left as it was (it still holds the typed line, hidden under the panel).
@@ -243,6 +250,20 @@ after keystrokes.
   ring has the text's colour and the way left empty is a hairline. They go with the plug-in's process. Nothing is asked of
   a plug-in for them while the window comes up: the last ones sent are drawn, and `shown` follows the first frame.
   A `badge` stands at the upper left, outside the rings.
+- **The strip** (the owner's wish of 2026-12-26: the music that plays, over the box and not in it). What a background plug-in sends as
+  `strip` (`design.md`, section 3) stands 8 units over the input window, as wide as that and 72 high, in a window of its own
+  (`ft_ui::strip`, `app/strip.rs`): the input window keeps its size, place and height, and every plug-in can have one with no
+  drawing of its own. There is one strip: with several, that of the first in the list of plug-ins.
+  - It follows the input window: shown after its first frame, moved and hidden with it. While a panel or a confirm step has the
+    window it is not there, nor over the clipboard history. At the top of a monitor the input window goes down for it, and the place that is
+    remembered stays the launcher's; where that would cost the window its height, there is no strip.
+  - Neither it nor its list is ever activated or has the keyboard: the box goes on taking what is typed, with the strip over the results too.
+  - The picture, the title and 展开 open the plug-in as choosing it does. The capsule opens the list under it, 324 wide, which scrolls
+    from 340 high on; typing, another key or a press in the input window takes the list away, and Esc the list alone.
+  - Its bars, and a breath of its ground, have the colour there is most of in the picture the plug-in sent; a grey picture, or none,
+    leaves them as they are, and so does high contrast.
+  - What a button does is said in the second line while the pointer is on it. The second line changes by going up, at once with
+    the system's animation off. Nothing is drawn while it is hidden, and else only when a line is due or every half second for the bar.
 - **A glow** says that something is over soon, on a gauge and on a dial's button, in the look the plug-in asks for. It covers
   nothing of a gauge's rings: all of it stands outside them. Yellow at step 1, orange at 2, red at 3. `stripes`: a band of warning
   stripes and a sign, at a gauge's lower right and a button's upper right. `crumble`: it falls to crumbs, as far as time is gone.
