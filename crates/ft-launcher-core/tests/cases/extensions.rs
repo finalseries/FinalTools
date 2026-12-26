@@ -95,6 +95,24 @@ fn extension_hides_first_learns_on_dispatch_and_keeps_pins_while_disabled() {
     assert_eq!(s.view().extensions[0].section, Section::Recent);
 }
 
+/// The host's own button for one runs it as its row does; it is no recent one for that.
+#[test]
+fn an_extension_asked_for_by_its_button_hides_and_runs() {
+    let mut s = session();
+    let ask = || Event::ExtensionAsked(capture().key);
+    assert!(s.handle(3, ask()).is_empty(), "it is not there");
+    s.replace_extensions([capture()], None);
+    let effects = s.handle(4, ask());
+    let [Effect::HideForExtension, Effect::RunExtension { ticket, key }] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(*key, capture().key);
+    assert!(!s.visible());
+    s.handle(5, Event::ActionFinished { ticket: *ticket, outcome: ActionOutcome::Done });
+    assert!(s.user().recents.is_empty() && s.user().history.total(key) == 0);
+    assert!(s.handle(6, ask()).is_empty(), "the window is hidden");
+}
+
 /// Two of one name, which are nowhere, are told apart by their numbers; one of another name needs none.
 #[test]
 fn pinned_extensions_of_one_name_have_numbers() {

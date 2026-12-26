@@ -66,6 +66,8 @@ enum Command {
 #[derive(Debug, PartialEq, Eq)]
 enum Reply {
     Status(Status),
+    /// How many pins there are, and how many of them are hidden.
+    Pins(u32, u32),
     Dispatched(u64, bool),
     Notice(HostNotice),
     Languages(Option<Languages>),
@@ -623,10 +625,14 @@ fn start_worker<C: Child>(hwnd: HWND, clock: fn() -> u64) {
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
             };
-            let status = s.monitor.status();
+            let (status, pins) = (s.monitor.status(), s.monitor.pins());
             s.step(clock(), command);
             if s.monitor.status() != status {
                 (s.reply)(Reply::Status(s.monitor.status()));
+            }
+            let (all, hidden) = s.monitor.pins();
+            if (all, hidden) != pins {
+                (s.reply)(Reply::Pins(all, hidden));
             }
         }
     };
@@ -708,6 +714,7 @@ pub(super) fn on_reply() {
                 launcher::changed(status);
                 crate::centre::screenshot::ask_languages();
             }
+            Reply::Pins(all, hidden) => launcher::pins_changed((all, hidden)),
             Reply::Languages(list) => crate::centre::screenshot::answer_languages(list),
             Reply::Recognition(prefs) => super::shot_settings::from_result(prefs),
             Reply::Dispatched(ticket, accepted) => {

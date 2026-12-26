@@ -373,7 +373,8 @@ impl input::InputHost for Gauges {
             glow: self.1.filter(|_| k >= 2).map(|look| Glow { step: k as u8 - 1, left: [65, 41, 19][k - 2], of: 72, look }),
             card: None,
         });
-        input::Scene { gauges: gauges.collect(), ..Default::default() }
+        let stickers = Some(ft_ui::gauge::Stickers { count: 3, text: "3 张贴图，点击管理".into() });
+        input::Scene { gauges: gauges.collect(), stickers, ..Default::default() }
     }
 
     fn event(&self, _: input::InputEvent) {}

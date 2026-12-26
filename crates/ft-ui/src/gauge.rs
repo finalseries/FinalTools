@@ -7,10 +7,10 @@ use std::f32::consts::TAU;
 use ft_plugin_core::protocol::{GaugeCard, Glow, Level, Ring};
 use gpui::{canvas, div, img, point, prelude::*, px, size, Bounds, BoxShadow, Div, FontWeight, Hsla, ImageSource, LineCap, PathBuilder, PathStyle, Pixels, Point, SharedString, StrokeOptions, TextRun, Window};
 
-use crate::glass::ROW_RADIUS;
+use crate::glass::{Glassy, ROW_RADIUS};
 use crate::glow;
 use crate::picture::Picture;
-use crate::theme::{Theme, UI_FONT};
+use crate::theme::{Theme, GLYPH_FONT, UI_FONT};
 
 /// A gauge's side, and the gap between two.
 pub(crate) const SIDE: f32 = 32.0;
@@ -39,6 +39,26 @@ pub struct Gauge {
     pub glow: Option<Glow>,
     /// What it says while the pointer is on it, one thing under another; `text` says it where there is none.
     pub card: Option<GaugeCard>,
+}
+
+/// The pictures the person has stuck on the screen, while there are any: a pin with their number, in a gauge's place.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stickers {
+    pub count: u32,
+    /// What it says while the pointer is on it.
+    pub text: String,
+}
+
+/// The circle under that pin, and the pin's size.
+const STICKER: f32 = 26.0;
+const STICKER_GLYPH: f32 = 14.0;
+const PIN: &str = "\u{E718}";
+
+pub(crate) fn stickers(s: &Stickers, over: bool, t: &Theme) -> Div {
+    let count = if s.count > 99 { "99+".to_string() } else { s.count.to_string() };
+    let glyph = div().font_family(GLYPH_FONT).text_size(px(STICKER_GLYPH)).text_color(t.text).child(PIN);
+    let circle = div().size(px(STICKER)).flex().items_center().justify_center().rounded_full().raised(t).when(over, |d| d.bg(t.raised_hover)).child(glyph);
+    div().relative().flex_none().size(px(SIDE)).flex().items_center().justify_center().child(circle).child(badge(&count, t))
 }
 
 /// How wide `n` of them are together.
@@ -108,31 +128,34 @@ pub(crate) fn card(says: &str, (k, n): (usize, usize), (width, margin, top): (f3
         .child(div().min_w_0().overflow_hidden().text_ellipsis().child(says))
 }
 
+/// The badge at the top left of a gauge.
+fn badge(says: &str, t: &Theme) -> Div {
+    div()
+        .absolute()
+        .right(px(SIDE / 2.0 + BADGE_OFF))
+        .bottom(px(SIDE / 2.0 + BADGE_OFF))
+        .min_w(px(BADGE))
+        .h(px(BADGE))
+        .px(px(2.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(t.text)
+        .text_color(t.background)
+        .text_size(px(8.5))
+        .line_height(px(BADGE))
+        .font_weight(FontWeight::BOLD)
+        .child(SharedString::from(says.to_string()))
+}
+
 /// `still`: nothing moves.
 pub(crate) fn draw(gauge: &Gauge, t: &Theme, scale: f32, still: bool) -> Div {
     let side = if gauge.rings.len() > 1 { ICON_IN_TWO } else { ICON };
     let icon = gauge.icon.as_ref().map(|p| p.drawn_at((side * scale).round() as u32));
     let parts: Vec<(f32, Hsla)> = gauge.rings.iter().map(|r| (f32::from(r.value.min(100)) / 100.0, colour(r.level, t))).collect();
     let around = gauge.glow.map_or(Vec::new(), |g| glow::around(g, t, still));
-    let badge = (!gauge.badge.is_empty()).then(|| {
-        div()
-            .absolute()
-            .right(px(SIDE / 2.0 + BADGE_OFF))
-            .bottom(px(SIDE / 2.0 + BADGE_OFF))
-            .min_w(px(BADGE))
-            .h(px(BADGE))
-            .px(px(2.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .bg(t.text)
-            .text_color(t.background)
-            .text_size(px(8.5))
-            .line_height(px(BADGE))
-            .font_weight(FontWeight::BOLD)
-            .child(SharedString::from(gauge.badge.clone()))
-    });
+    let badge = (!gauge.badge.is_empty()).then(|| badge(&gauge.badge, t));
     div()
         .relative()
         .flex_none()

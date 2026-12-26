@@ -6004,8 +6004,10 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let extent = Extent { top: v.top, shown: n, total: v.lines.len() };
     let hint = a.ask_offered().map(|p| ("Ctrl+Enter", p.name.clone()));
     // Typing or something attached needs the room.
-    let gauges = if a.session.text().is_empty() && chip.is_none() { a.plugins.gauges() } else { Vec::new() };
-    Scene { lines, extent, chip, shown, hint, gauges, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), footer: launcher_footer(a), ..Scene::default() }
+    let room = a.session.text().is_empty() && chip.is_none();
+    let gauges = if room { a.plugins.gauges() } else { Vec::new() };
+    let stickers = if room { shot::launcher::stickers() } else { None };
+    Scene { lines, extent, chip, shown, hint, gauges, stickers, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), footer: launcher_footer(a), ..Scene::default() }
 }
 
 pub fn status_text(s: Status) -> String {
@@ -7145,6 +7147,9 @@ fn write_test_state() {
         }
         out.push_str(&format!("plugin_rows\t{}\t{}\n", plugin_lines(a), plugin_selected(a).map_or("-".to_string(), |s| s.to_string())));
         out.push_str(&strip::state());
+        if let Some(s) = shot::launcher::stickers() {
+            out.push_str(&format!("stickers\t{}\t{}\n", s.count, s.text));
+        }
         out.push_str(&hosted::state());
         out.push_str(&format!("rect\t{}\t{}\t{}\t{}\n", rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top));
         if let Some(p) = a.session.placement() {
