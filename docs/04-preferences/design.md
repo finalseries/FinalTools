@@ -527,7 +527,8 @@ tap comes to.
     program on the do-not-summon list alone, Start. Full screen comes first when both hold.
   - Where it is Start's, the tap is given back, as a press and release of Win that the hook lets by. When the system takes the press
     alone, the release is put in again by itself. It is not given back while a modifier is down again; whether Win is, the hook
-    says, since the system may not have worked off the release of the tap yet.
+    says, since the system may not have worked off the release of the tap yet, and the hook
+    asks itself once more as the tap comes by, so that a Win key pressed meanwhile is never let go.
   - Where the program in front cannot be told (7.3's unsettled read), nothing comes of the tap, as of the summon hotkey.
 - **Off is off at once.** Whether taps are kept is one value the hook reads at the release. Dropping the hook sets it to no
   before the hook's thread has ended, and a process that ends takes its hooks with it. A tap kept just before is given back,

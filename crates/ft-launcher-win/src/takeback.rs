@@ -77,6 +77,8 @@ const RELAY_MS: u32 = 200;
 const MARK: usize = 0x4654_524C;
 /// The same for the release of a Win key and the key before it ([`release_masked`]).
 const MASKED: usize = 0x4654_5754;
+/// The same for a tap given back to the system ([`give_tap`]).
+const GIVEN: usize = 0x4654_4754;
 
 const AGAIN_MS: u32 = 60_000;
 /// To the hook's thread: take nothing more, and go once the keys kept so far are up.
@@ -115,6 +117,8 @@ thread_local! {
     static PASSING: Cell<Option<Event>> = const { Cell::new(None) };
     /// The Win key that is down.
     static WIN: Cell<Option<wintap::Press>> = const { Cell::new(None) };
+    /// The press of a tap given back was stopped: its release is to be stopped as well.
+    static GIVEN_STOPPED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// One key event, told from others by all that is said of it: which message, key, scan code, flags, time and mark.
@@ -219,11 +223,17 @@ fn busy(win_held: bool, down: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
     win_held || [VK_CONTROL, VK_MENU, VK_SHIFT].into_iter().any(down)
 }
 
-/// One key event of the hook's own about the Win key, which the hook lets by.
-fn masked_key(vk: u32, scan: u32, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+/// Whether an event of a tap given back is to be stopped. The person may have pressed Win after [`give_tap`] looked and before
+/// the event came: its release would let go of the key they hold. `stopped`: its press was.
+fn stops_given(stopped: bool, down: bool, win_held: bool) -> bool {
+    win_held || !down && stopped
+}
+
+/// One key event of the hook's own about the Win key, told from the person's by `mark`.
+fn own_key(mark: usize, vk: u32, scan: u32, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk as u16), wScan: scan as u16, dwFlags: flags, dwExtraInfo: MASKED, ..Default::default() } },
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk as u16), wScan: scan as u16, dwFlags: flags, dwExtraInfo: mark, ..Default::default() } },
     }
 }
 
@@ -234,7 +244,7 @@ pub fn give_tap() {
         return;
     }
     let win = u32::from(VK_LWIN.0);
-    let keys = [masked_key(win, 0, KEYEVENTF_EXTENDEDKEY), masked_key(win, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP)];
+    let keys = [own_key(GIVEN, win, 0, KEYEVENTF_EXTENDEDKEY), own_key(GIVEN, win, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP)];
     let mut sent = put_in_keys(&keys);
     // The press alone would leave Win down for every key that follows.
     for _ in 0..3 {
@@ -258,7 +268,11 @@ fn put_in_keys(keys: &[INPUT]) -> u32 {
 fn release_masked(event: &KBDLLHOOKSTRUCT) -> bool {
     let extended = if event.flags.contains(LLKHF_EXTENDED) { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
     let mask = u32::from(wintap::MASK);
-    let keys = [masked_key(mask, 0, KEYBD_EVENT_FLAGS(0)), masked_key(mask, 0, KEYEVENTF_KEYUP), masked_key(event.vkCode, event.scanCode, KEYEVENTF_KEYUP | extended)];
+    let keys = [
+        own_key(MASKED, mask, 0, KEYBD_EVENT_FLAGS(0)),
+        own_key(MASKED, mask, 0, KEYEVENTF_KEYUP),
+        own_key(MASKED, event.vkCode, event.scanCode, KEYEVENTF_KEYUP | extended),
+    ];
     let sent = put_in_keys(&keys);
     if sent == 1 {
         // The key before it is not to stay down either.
@@ -306,6 +320,11 @@ unsafe extern "system" fn on_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         }
         if event.dwExtraInfo == MASKED {
             return hand_on(whole, code, wp, lp);
+        }
+        if event.dwExtraInfo == GIVEN {
+            let stop = stops_given(GIVEN_STOPPED.get(), down, WIN_HELD.load(Ordering::Relaxed) != 0);
+            GIVEN_STOPPED.set(stop && down);
+            return if stop { LRESULT(1) } else { hand_on(whole, code, wp, lp) };
         }
         // Whether taps are kept now or not: that may change while the key is down.
         let mut win = WIN.get();
@@ -579,6 +598,16 @@ mod tests {
     }
 
     const NONE: Hotkey = Hotkey { alt: false, ..ALT_SPACE };
+
+    /// Win pressed between the look and the events: neither event of the tap reaches the system, also when the person's Win is
+    /// up again by its release.
+    #[test]
+    fn a_tap_given_back_never_lets_go_of_a_win_key_that_is_held() {
+        assert!(!stops_given(false, true, false) && !stops_given(false, false, false), "the tap goes to the system");
+        assert!(stops_given(false, true, true) && stops_given(true, false, true));
+        assert!(stops_given(true, false, false), "a release whose press never came");
+        assert!(stops_given(false, false, true), "Win pressed after the press of the tap: the person's release ends both");
+    }
 
     /// A tap goes back to the system although it still has the Win key as down: the release that was put in is on its way. Not
     /// while the person has pressed Win again, or holds another modifier.
