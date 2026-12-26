@@ -473,7 +473,9 @@ the hotkey is registered (PERF-04). The window is created without its name and n
 registered: the name is how a second start (or anything else) finds it, so whoever can find it can summon it. The single-instance name is derived from the canonical data folder (links,
 `.` and `..` resolved, spelling as stored, compared without case), so every spelling of one folder gives one
 instance. A second start finds the first window and asks it to summon (REQ-07), waiting up to 10 seconds for
-it to appear. A second start that cannot hand over shows the reason in a message box and exits with code 4,
+it to appear. It asks for the single-instance name again all the while: when the first instance ends before it has a
+window, as a start that gives way to a waiting update's installer does (06-update), the second start goes on as the
+first. A second start that cannot hand over shows the reason in a message box and exits with code 4,
 never 0. A setup step that fails releases what the earlier steps created.
 
 **Summon.** On the hotkey message: remember the foreground window, read the pointer position that belongs to
