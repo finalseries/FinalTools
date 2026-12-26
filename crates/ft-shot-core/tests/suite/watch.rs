@@ -642,3 +642,23 @@ fn loading_a_picture_is_not_idle_and_needs_no_confirmation() {
     assert!(!loading.idle());
     assert!(!loading.needs_confirmation());
 }
+
+#[test]
+fn pins_are_known_only_while_their_helper_lives() {
+    let mut m = live();
+    assert_eq!(m.pins(), (0, 0));
+    let state = |pins, hidden_pins| {
+        msg(FromHelper::State(State {
+            pins,
+            hidden_pins,
+            ..State::default()
+        }))
+    };
+    m.handle(1, state(3, 1));
+    assert_eq!(m.pins(), (3, 1));
+    m.handle(2, state(0, 0));
+    assert_eq!(m.pins(), (0, 0));
+    m.handle(3, state(2, 0));
+    m.handle(4, Exited);
+    assert_eq!(m.pins(), (0, 0));
+}

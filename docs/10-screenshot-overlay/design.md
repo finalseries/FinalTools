@@ -97,6 +97,21 @@ there is no translation and no search here.
 front), kept on top or not, copied, saved and closed; all together can be shown, hidden or closed. The helper draws the window
 and keeps the pictures (`pin_window/manager.rs`); the host asks only for the window to open and is told no picture and no text.
 
+While there are pins, hidden ones counted, the end of the input row has a pin with their number, before what plug-ins show
+there and under the same rule: the box is empty, nothing is attached and no panel is open. The pointer on it brings how many there are and how
+many are hidden; a click opens the window above. It goes with the last pin. The host knows the numbers from the state the helper sends anyway
+(`ft-launcher-win`, `app/shot/launcher.rs`; drawn in `ft-ui`, `gauge.rs`).
+
+### The light around a new pin
+
+A pin lies exactly over what it is a picture of, so nothing would show that it is there. A light in the accent of the
+capture screen comes on around it, breathes three times and stands. It goes at the first click, drag, turn of the wheel or key on
+the pin, or fades after ten seconds; a new capture, hiding the pin and a change of the screens put it out too. Found
+from 贴图管理, a pin has it again. On a side with no room, as around a picture of the whole screen, it goes inwards from the edge
+of the screen. It takes no input, never the focus, and is in no picture that is copied or saved. Without
+动画效果 in Windows' settings it only comes and goes. When and how strong: `ft-shot-core`, `pin/glow.rs`; its windows:
+`ft-screenshot`, `pin_window/glow.rs`.
+
 ### The key
 
 With no key of the person's own, a capture starts by Alt+Shift+S while FinalTools is Windows' screenshot program, and by

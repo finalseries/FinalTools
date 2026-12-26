@@ -18,6 +18,7 @@ mod session;
 mod source;
 
 use ft_shot_core::annotate::AnnotatePrefs;
+use ft_shot_core::pin::glow::FRAME_MS;
 use ft_shot_core::region::Purpose;
 use ft_shot_core::wire::{Action, FromHelper, State, ToHelper};
 use pin_window::PinBoard;
@@ -40,6 +41,7 @@ const CONTROL: PCWSTR = w!("FinalTools.Screenshot");
 const RUN: u32 = WM_APP + 1;
 const TICK_TIMER: usize = 1;
 const COPY_TIMER: usize = 2;
+const GLOW_TIMER: usize = 3;
 
 thread_local! {
     static DISPLAY_CHANGED: Cell<bool> = const { Cell::new(false) };
@@ -227,6 +229,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         continue;
                     }
                     output.reset();
+                    board.put_out_glows();
                     if settings.hide_pins {
                         hidden = Some(board.hide_visible_for_capture());
                         recognition.follow(&board);
@@ -348,6 +351,11 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 SetTimer(Some(control), COPY_TIMER, USER_TIMER_MINIMUM, None);
             }
         }
+        if board.glow(time) {
+            unsafe {
+                SetTimer(Some(control), GLOW_TIMER, FRAME_MS as u32, None);
+            }
+        }
         if tick {
             board.tick(time);
             last_tick = time;
@@ -431,9 +439,10 @@ unsafe extern "system" fn control_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             NESTED_RUN.set(true);
             let _ = EndMenu();
         }
-        // One shot. The outer loop starts it again while a copy waits.
-        WM_TIMER if w.0 == COPY_TIMER => {
-            let _ = KillTimer(Some(h), COPY_TIMER);
+        // One shot. The outer loop starts it again while a copy waits or a
+        // light changes.
+        WM_TIMER if matches!(w.0, COPY_TIMER | GLOW_TIMER) => {
+            let _ = KillTimer(Some(h), w.0);
         }
         _ => (),
     }

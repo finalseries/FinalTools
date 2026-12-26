@@ -21,7 +21,7 @@ use gpui::{
 
 use crate::bar::{self, FIELD_FONT, GAP};
 use crate::footer::{self, Footer};
-use crate::gauge::{self, Gauge};
+use crate::gauge::{self, Gauge, Stickers};
 use crate::glow;
 use crate::glass::{self, Backdrop, Glassy};
 use crate::listing::{self, Extent, Pointer, Wheel};
@@ -178,6 +178,8 @@ pub struct Scene {
     /// What plug-ins show at the end of the input row, the host's word that the box is empty and its own; not in a window too
     /// narrow for the logo.
     pub gauges: Vec<Gauge>,
+    /// The pictures stuck on the screen, before the gauges and under the same rule.
+    pub stickers: Option<Stickers>,
     /// The system does not animate what is inside windows: what a plug-in's dials and gauges do then is not moved.
     pub still: bool,
     pub shown: Shown,
@@ -258,6 +260,8 @@ pub enum InputEvent {
     MoreMenu,
     /// A gauge of this plug-in was clicked.
     GaugeClicked(String),
+    /// The pin of [`Scene::stickers`] was clicked.
+    StickersClicked,
     /// The pointer is on this one of the gauges, or on none that has a card ([`Gauge::card`]). Told again while it moves there.
     GaugeOver(Option<GaugeAt>),
     /// A click on the chip's ×.
@@ -308,7 +312,7 @@ struct Shared {
     pending_palette: Cell<Option<Palette>>,
     /// The pinned icon under the pointer, and the one the button went down on.
     over: Cell<Option<usize>>,
-    /// The gauge under the pointer.
+    /// The gauge under the pointer, the pin of the stickers counted as the first where it is.
     gauge: Cell<Option<usize>>,
     /// The last [`InputEvent::GaugeOver`] had one.
     gauge_told: Cell<bool>,
@@ -1364,24 +1368,32 @@ impl Render for InputWindow {
         let row = width - 2.0 * MARGIN;
         let widest = (row / 2.0).max((row - HINT_LEAVES).min(HINT_ROOM)).max(row.min(HINT_LEAST));
         let gauges: &[Gauge] = if with_logo && scene.panel.is_none() { &scene.gauges } else { &[] };
+        let stickers = scene.stickers.as_ref().filter(|_| with_logo && scene.panel.is_none());
+        // The places at the end of the row: the stickers' pin has the first, so the gauges stay where they are.
+        let before = usize::from(stickers.is_some());
         // As with the icons, others may stand under a pointer that did not move.
-        let (gauge_count, row_place) = (gauges.len(), (width, MARGIN, INPUT_HEIGHT));
+        let (gauge_count, row_place) = (before + gauges.len(), (width, MARGIN, INPUT_HEIGHT));
         let gauge = gauge::under(window.mouse_position(), gauge_count, row_place).filter(|_| lights);
         self.shared.gauge.set(gauge);
         // What each says that has a card is in a window of its own.
-        let with_card: Vec<Option<GaugeAt>> = gauges.iter().enumerate().map(|(k, g)| g.card.is_some().then(|| GaugeAt { which: k, plugin: g.plugin.clone(), middle: gauge::middle(k, gauge_count, width, MARGIN) })).collect();
+        let cards = gauges.iter().enumerate().map(|(k, g)| g.card.is_some().then(|| GaugeAt { which: k, plugin: g.plugin.clone(), middle: gauge::middle(before + k, gauge_count, width, MARGIN) }));
+        let with_card: Vec<Option<GaugeAt>> = stickers.map(|_| None).into_iter().chain(cards).collect();
         let on_card = gauge.and_then(|k| with_card.get(k)?.clone());
         if on_card.is_some() || self.shared.gauge_told.get() {
             self.shared.gauge_told.set(on_card.is_some());
             self.host.event(InputEvent::GaugeOver(on_card));
         }
-        let gauge_says = gauge.and_then(|k| gauges.get(k).filter(|g| g.card.is_none()).map(|g| (k, g.text.clone()))).filter(|(_, says)| !says.is_empty());
+        let says = |k: usize| match k.checked_sub(before) {
+            None => stickers.map(|s| s.text.clone()),
+            Some(k) => gauges.get(k).filter(|g| g.card.is_none()).map(|g| g.text.clone()),
+        };
+        let gauge_says = gauge.and_then(|k| Some((k, says(k)?))).filter(|(_, says)| !says.is_empty());
         // Under the row, or in it where the window is the row alone.
         let below = f32::from(client.height) >= INPUT_HEIGHT + LINE_HEIGHT;
-        let gauge_card = gauge_says.as_ref().filter(|_| below).map(|(k, says)| gauge::card(says, (*k, gauges.len()), (width, MARGIN, INPUT_HEIGHT + GAUGE_CARD_OFF), &t, window));
+        let gauge_card = gauge_says.as_ref().filter(|_| below).map(|(k, says)| gauge::card(says, (*k, gauge_count), (width, MARGIN, INPUT_HEIGHT + GAUGE_CARD_OFF), &t, window));
         let gauge_says = gauge_says.filter(|_| !below).map(|(_, says)| says);
         // Beside the gauges a hint has what the box can spare.
-        let spare = if gauges.is_empty() { f32::MAX } else { width - 2.0 * MARGIN - (LOGO + GAP) - 2.0 * GAP - gauge::width(gauges.len()) - LOGO_MIN_FIELD };
+        let spare = if gauge_count == 0 { f32::MAX } else { width - 2.0 * MARGIN - (LOGO + GAP) - 2.0 * GAP - gauge::width(gauge_count) - LOGO_MIN_FIELD };
         let hint = match (&scene.hint, gauge_says, pin_named) {
             (Some((key, does)), ..) => with_logo.then(|| bar::hint(&t, key, does, None, bar::HINT_MAX)),
             (None, Some(says), _) => Some(bar::hint(&t, "", &says, None, spare.max(0.0))),
@@ -1393,7 +1405,16 @@ impl Render for InputWindow {
         } else if let Some(after) = moving {
             self.glow_on(after, cx);
         }
-        let gauge_row = (!gauges.is_empty()).then(|| {
+        let gauge_row = (gauge_count > 0).then(|| {
+            let pin = stickers.map(|s| {
+                let host = self.host.clone();
+                gauge::stickers(s, gauge == Some(0), &t)
+                    .id("ft-stickers")
+                    .debug_selector(|| "ft-stickers".into())
+                    .occlude()
+                    .cursor_pointer()
+                    .on_click(move |_, _, _| host.event(InputEvent::StickersClicked))
+            });
             let drawn = gauges.iter().enumerate().map(|(k, g)| {
                 let (host, plugin) = (self.host.clone(), g.plugin.clone());
                 gauge::draw(g, &t, scale, scene.still)
@@ -1403,7 +1424,7 @@ impl Render for InputWindow {
                     .cursor_pointer()
                     .on_click(move |_, _, _| host.event(InputEvent::GaugeClicked(plugin.clone())))
             });
-            div().flex_none().ml(px(GAP)).flex().items_center().gap(px(gauge::GAP)).children(drawn)
+            div().flex_none().ml(px(GAP)).flex().items_center().gap(px(gauge::GAP)).children(pin).children(drawn)
         });
         let mouse = canvas(
             |_, _, _| (),
@@ -2208,6 +2229,49 @@ mod tests {
         assert!(cx.debug_bounds("ft-gauge-0").is_none(), "too narrow");
     }
 
+    /// The stickers' pin stands before the gauges, which stay where they are, says how many there are and is clicked; it goes
+    /// with the last of them.
+    #[gpui::test]
+    fn the_stickers_pin_stands_before_the_gauges(cx: &mut TestAppContext) {
+        let host = PanelHost::open(Tree { root: Node { id: "t".into(), kind: Kind::Divider } });
+        *host.tree.borrow_mut() = None;
+        let gauge = |k: usize| Gauge { plugin: format!("p{k}"), icon: None, rings: vec![], text: "说明".into(), badge: String::new(), glow: None, card: (k == 1).then(Default::default) };
+        *host.gauges.borrow_mut() = (0..2).map(gauge).collect();
+        let (_, _, window) = window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        cx.simulate_resize(size(px(640.0), px(400.0)));
+        cx.run_until_parked();
+        let alone = ["ft-gauge-0", "ft-gauge-1"].map(|n| cx.debug_bounds(n).expect("a gauge"));
+        assert!(cx.debug_bounds("ft-stickers").is_none());
+
+        *host.stickers.borrow_mut() = Some(Stickers { count: 3, text: "3 张贴图，点击管理".into() });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(["ft-gauge-0", "ft-gauge-1"].map(|n| cx.debug_bounds(n).expect("a gauge")), alone);
+        let pin = cx.debug_bounds("ft-stickers").expect("the pin");
+        assert!(pin.right() < alone[0].left() && pin.size == alone[0].size && pin.center().y == alone[0].center().y, "{pin:?}");
+        cx.simulate_mouse_move(point(px(100.0), px(200.0)), None, Modifiers::none());
+        cx.simulate_mouse_move(pin.center(), None, Modifiers::none());
+        assert!(cx.debug_bounds("ft-gauge-says").is_some_and(|s| s.left() < pin.center().x && s.right() > pin.center().x));
+        cx.simulate_click(pin.center(), Modifiers::none());
+        // What is told of a gauge is still by its own number and place.
+        cx.simulate_mouse_move(alone[1].center(), None, Modifiers::none());
+        let told = std::mem::take(&mut *host.events.borrow_mut());
+        assert!(told.contains(&InputEvent::StickersClicked) && !told.iter().any(|e| matches!(e, InputEvent::GaugeClicked(_))), "{told:?}");
+        let on = GaugeAt { which: 1, plugin: "p1".into(), middle: f32::from(alone[1].center().x) };
+        assert!(told.contains(&InputEvent::GaugeOver(Some(on))), "{told:?}");
+
+        // Alone in the row too, and gone with the last sticker.
+        host.gauges.borrow_mut().clear();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("ft-stickers").map(|b| b.right()), Some(px(640.0 - MARGIN)));
+        *host.stickers.borrow_mut() = None;
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ft-stickers").is_none());
+    }
+
     /// The empty box says what it searches while it is the launcher's own, and nothing while it is a plug-in's.
     #[gpui::test]
     fn the_box_says_what_it_searches_unless_it_is_a_plug_ins(cx: &mut TestAppContext) {
@@ -2451,6 +2515,7 @@ mod tests {
         tree: RefCell<Option<Rc<Tree>>>,
         pictures: RefCell<Vec<(pui::Picture, Picture)>>,
         gauges: RefCell<Vec<Gauge>>,
+        stickers: RefCell<Option<Stickers>>,
         /// A confirm step shows over the panel.
         covered: Cell<bool>,
         /// There is no room for the plug-in's own window.
@@ -2466,7 +2531,7 @@ mod tests {
 
     impl PanelHost {
         fn open(tree: Tree) -> Rc<PanelHost> {
-            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), pictures: RefCell::default(), gauges: RefCell::default(), covered: Cell::new(false), no_room: Cell::new(false), travel: Cell::new(None), least: Cell::new(0.0), room: Cell::new(None), lines: Cell::new(false), events: RefCell::new(Vec::new()) })
+            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), pictures: RefCell::default(), gauges: RefCell::default(), stickers: RefCell::default(), covered: Cell::new(false), no_room: Cell::new(false), travel: Cell::new(None), least: Cell::new(0.0), room: Cell::new(None), lines: Cell::new(false), events: RefCell::new(Vec::new()) })
         }
 
         /// The panel's events told since the last call.
@@ -2492,6 +2557,7 @@ mod tests {
                 hint: None,
                 pins_stamp: 0,
                 gauges: self.gauges.borrow().clone(),
+                stickers: self.stickers.borrow().clone(),
                 still: false,
                 shown: Shown::default(),
                 covered,

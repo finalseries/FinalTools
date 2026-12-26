@@ -5,6 +5,7 @@ use ft_launcher_core::{
     session::{Extension, Session},
 };
 use ft_shot_core::wire::Action;
+use ft_ui::gauge::Stickers;
 use std::{cell::Cell, io, path::Path};
 
 struct Row {
@@ -18,6 +19,9 @@ struct Row {
 /// Not to be taken for the tools of Windows and of others.
 const CAPTURE: &str = "FinalTools 截图";
 
+/// The window that lists every pin.
+pub(crate) const MANAGE: &str = "shot|manage";
+
 const ROWS: &[Row] = &[
     Row { id: "shot|capture", display: CAPTURE, aliases: &["截图", "截屏", "Screenshot", "截圖", "螢幕截圖"], glyph: '\u{E722}', action: Some(Action::Capture) },
     Row { id: "shot|ocr", display: "文字识别", aliases: &["识别文字", "OCR", "文字辨識", "辨識文字"], glyph: '\u{E8D2}', action: Some(Action::Ocr) },
@@ -25,7 +29,7 @@ const ROWS: &[Row] = &[
     Row { id: "shot|file", display: "从文件贴图", aliases: &["打开图片贴图", "Pin from File", "從檔案貼圖"], glyph: '\u{E8E5}', action: Some(Action::PinFile) },
     Row { id: "shot|toggle", display: "收起或显示所有贴图", aliases: &["隐藏贴图", "显示贴图", "Toggle Pins", "收起貼圖"], glyph: '\u{E7B3}', action: Some(Action::TogglePins) },
     Row { id: "shot|close", display: "关闭所有贴图", aliases: &["清除贴图", "Close All Pins", "關閉所有貼圖"], glyph: '\u{E894}', action: Some(Action::ClosePins) },
-    Row { id: "shot|manage", display: "贴图管理", aliases: &["管理贴图", "Manage Pins", "貼圖管理", "管理貼圖"], glyph: '\u{E8A9}', action: Some(Action::ManagePins) },
+    Row { id: MANAGE, display: "贴图管理", aliases: &["管理贴图", "Manage Pins", "貼圖管理", "管理貼圖"], glyph: '\u{E8A9}', action: Some(Action::ManagePins) },
     Row { id: "shot|end", display: "结束截图插件", aliases: &["强制结束截图", "Kill Screenshot Plug-in", "結束截圖插件"], glyph: '\u{E71A}', action: None },
     #[cfg(feature = "shot-test-actions")]
     Row { id: "shot|overlay", display: "测试：画面", aliases: &[], glyph: '\u{E722}', action: Some(Action::TestOverlay) },
@@ -37,6 +41,26 @@ const ROWS: &[Row] = &[
 
 thread_local! {
     static STATUS: Cell<Status> = const { Cell::new(Status::Disabled) };
+    /// All pins and the hidden ones among them.
+    static PINS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+}
+
+/// What the input row shows of the pins: nothing without any, or where the window that lists them could not be opened.
+pub(crate) fn stickers() -> Option<Stickers> {
+    let (count, hidden) = PINS.get();
+    (count > 0 && status().actions_and_hotkeys()).then(|| Stickers { count, text: says(count, hidden) })
+}
+
+fn says(count: u32, hidden: u32) -> String {
+    let hidden = if hidden > 0 { format!("（{hidden} 张已隐藏）") } else { String::new() };
+    format!("{count} 张贴图{hidden}，点击管理")
+}
+
+/// Pins came, went, or were hidden or shown.
+pub(super) fn pins_changed(now: (u32, u32)) {
+    PINS.set(now);
+    super::super::gui::refresh();
+    super::super::write_test_state();
 }
 
 pub(crate) fn status() -> Status {
@@ -162,6 +186,18 @@ mod tests {
         fs::create_dir(dir.join(MARKER)).unwrap();
         assert!(!initial(&dir, true));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_input_row_tells_how_many_pins_there_are_and_how_many_are_hidden() {
+        assert_eq!(says(1, 0), "1 张贴图，点击管理");
+        assert_eq!(says(3, 2), "3 张贴图（2 张已隐藏），点击管理");
+        STATUS.set(Status::Enabled);
+        assert_eq!(stickers(), None);
+        PINS.set((2, 0));
+        assert_eq!(stickers().map(|s| s.count), Some(2));
+        STATUS.set(Status::Disabled);
+        assert_eq!(stickers(), None);
     }
 
     #[test]

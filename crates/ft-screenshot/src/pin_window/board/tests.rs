@@ -752,3 +752,66 @@ fn the_manager_lists_every_pin_and_works_on_hidden_ones() {
     assert!(b.manager.is_some());
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn a_new_pin_has_a_light_until_it_is_touched_or_time_is_up() {
+    use ft_shot_core::pin::glow::LASTS_MS;
+    let (_guard, mut b, rx) = setup();
+    let lit = |b: &PinBoard, id: PinId| match &b.entries[&id].glow {
+        Light::On(glow) => glow.windows(),
+        _ => Vec::new(),
+    };
+    let id = b.create_centered(image(200, 120), true).unwrap();
+    assert!(lit(&b, id).is_empty());
+    b.glow(0);
+    let windows = lit(&b, id);
+    assert_eq!(windows.len(), 4);
+    let through = WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+    for &h in &windows {
+        assert!(unsafe { IsWindowVisible(h) }.as_bool());
+        let style = WINDOW_EX_STYLE(unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32);
+        assert!(style.contains(through));
+        assert_ne!(unsafe { GetForegroundWindow() }, h);
+    }
+    // It is no window that keeps the helper running, or a pin.
+    assert_eq!(b.merge_state(State::default()).pins, 1);
+    assert_eq!(b.visible_content_rects().len(), 1);
+    let out = |b: &PinBoard| {
+        lit(b, id).is_empty()
+            && windows
+                .iter()
+                .all(|&h| !unsafe { IsWindow(Some(h)) }.as_bool())
+    };
+    b.inputs.borrow_mut().push_back((id, PinInput::Raise));
+    b.drain_inputs();
+    assert!(out(&b) && !b.glow(10) && out(&b));
+
+    // 定位 in the list shows it again.
+    b.manage(manager::Event::Locate(id));
+    b.glow(100);
+    assert_eq!(lit(&b, id).len(), 4);
+    b.glow(100 + LASTS_MS - 1);
+    assert_eq!(lit(&b, id).len(), 4);
+    assert!(!b.glow(100 + LASTS_MS) && lit(&b, id).is_empty());
+
+    // Another capture, hiding and closing put it out too.
+    let relight = |b: &mut PinBoard| {
+        b.entries.get_mut(&id).unwrap().glow = Light::Due;
+        b.glow(0);
+        assert_eq!(lit(b, id).len(), 4);
+    };
+    relight(&mut b);
+    b.put_out_glows();
+    assert!(lit(&b, id).is_empty());
+    relight(&mut b);
+    b.handle_run(Action::TogglePins, 0, false);
+    assert!(lit(&b, id).is_empty() && !b.glow(1) && lit(&b, id).is_empty());
+    b.handle_run(Action::TogglePins, 0, false);
+    relight(&mut b);
+    let windows = lit(&b, id);
+    command(&mut b, id, Command::Close);
+    assert!(windows
+        .iter()
+        .all(|&h| !unsafe { IsWindow(Some(h)) }.as_bool()));
+    assert!(rx.try_recv().is_err());
+}

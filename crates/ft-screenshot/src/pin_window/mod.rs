@@ -2,6 +2,7 @@
 mod board;
 mod confirm;
 mod display;
+mod glow;
 mod hud;
 mod manager;
 mod menu;
