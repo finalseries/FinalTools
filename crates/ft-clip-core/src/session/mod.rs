@@ -9,6 +9,8 @@
 
 pub mod layout;
 
+use std::collections::HashMap;
+
 use ft_common::placement::{MonitorInfo, PlaceInput, Placement, PointPx};
 use ft_common::summon::{Hotkey, SummonGate, SummonPosition};
 use ft_common::text::Query;
@@ -297,6 +299,32 @@ pub struct Session {
     taking: Option<TakeMode>,
 }
 
+fn item_lookup<'a>(items: &'a [ItemInfo], count: usize) -> impl FnMut(ItemId) -> Option<&'a ItemInfo> {
+    // A few scans cost less than building a table. Count actual work too, so hits clustered
+    // near the front of a long history can finish without indexing the rest.
+    let mut budget = items.len().saturating_mul(16);
+    let mut index = None;
+    move |id| {
+        if count <= 256 {
+            return items.iter().find(|i| i.id == id);
+        }
+        if budget > 0 {
+            let pos = items.iter().position(|i| i.id == id);
+            budget = budget.saturating_sub(pos.map_or(items.len(), |p| p + 1));
+            return pos.map(|p| &items[p]);
+        }
+        let by_id = index.get_or_insert_with(|| {
+            let mut map = HashMap::with_capacity(items.len());
+            for item in items {
+                // Match iter().find even if a history contains the same ID twice.
+                map.entry(item.id).or_insert(item);
+            }
+            map
+        });
+        by_id.get(&id).copied()
+    }
+}
+
 impl Session {
     /// `monitors` must not be empty. `remembered` is the history window's own remembered position.
     pub fn new(settings: Settings, monitors: Vec<MonitorInfo>, remembered: Option<PointPx>, gate: Box<dyn SummonGate>) -> Session {
@@ -464,10 +492,11 @@ impl Session {
             Event::Found { generation, hits } => {
                 if let Some((_, reason)) = self.pending.filter(|(g, _)| *g == generation) {
                     self.pending = None;
+                    let mut lookup = item_lookup(&self.items, hits.len());
                     let rows = hits
                         .into_iter()
-                        .filter_map(|h| {
-                            let info = self.items.iter().find(|i| i.id == h.id)?;
+                        .filter_map(move |h| {
+                            let info = lookup(h.id)?;
                             Some(Row { id: h.id, kind: info.kind, zone: info.zone, text: h.text })
                         })
                         .collect();
@@ -553,11 +582,12 @@ impl Session {
                 self.pending = Some((self.generation, reason));
                 if reason == Reason::Keep {
                     // Items that are gone leave the list at once (REQ-258, REQ-290); new hits come with the answer.
+                    let mut lookup = item_lookup(&self.items, self.view.rows.len());
                     let rows = self
                         .view
                         .rows
                         .iter()
-                        .filter_map(|r| self.items.iter().find(|i| i.id == r.id).map(|i| Row { zone: i.zone, ..r.clone() }))
+                        .filter_map(move |r| lookup(r.id).map(|i| Row { zone: i.zone, ..r.clone() }))
                         .collect();
                     self.apply(rows, Reason::Keep);
                 }

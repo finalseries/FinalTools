@@ -264,6 +264,24 @@ after keystrokes.
     leaves them as they are, and so does high contrast.
   - What a button does is said in the second line while the pointer is on it. The second line changes by going up, at once with
     the system's animation off. Nothing is drawn while it is hidden, and else only when a line is due or every half second for the bar.
+- **A window of the plug-in's own** (the owner's wish of 2026-12-26: a plug-in that draws what the components cannot is in the panel
+  all the same, with no second window). The tree is a `window` alone (`design.md`, section 4), and that window stands over the place
+  under the input row, with a notice's strip left free under it (`app/hosted.rs`).
+  - The host places it, shows it and hides it: with the input window, wherever that is dragged, and not under a confirm step. It stays right on top of
+    the input window, which goes under it whenever it comes up. All of this is asked of it without waiting for an answer: one that hangs holds nothing
+    up, and × and the switch from the panel are the host's. Neither window is the other's parent or owner, which would make
+    one input queue of the two programs'.
+  - The host shows a window of the plug-in's own process and no other, a top-level one, and asks again each time whether it still is that.
+  - It is never activated, so that the box keeps the keyboard: the plug-in's window has `WS_EX_NOACTIVATE` and answers
+    `WM_MOUSEACTIVATE` with `MA_NOACTIVATE`. What is typed is `input`. The keys the box has no use for are `key` events: the arrows up
+    and down, Page Up and Down, Enter, Tab, the F keys, and what is held with Ctrl or Alt and edits no text; on the empty box
+    Space, Left, Right, Home, End and Delete too. Enter is such a key and no `entered`. Esc closes the panel unless the tree says `back`: then it is the
+    plug-in's, as is Backspace on the empty box. With `keys` in the tree every key is told, once however long it is held, and none is typed:
+    for a plug-in that has a shortcut set by pressing it. × and Alt+F4 always close it.
+  - Without a frame and with a transparent ground it looks like any panel: FinalTools' own ground, its corners and its edge show through.
+    The plug-in leaves the lower corners free. Its window takes the size it is given, also when the scale changes.
+  - Pressed while another program is in front, it cannot take the keyboard; the plug-in sends `front`, and the input window comes forward.
+  - A plug-in that stops takes its window with it, and what is left of the panel says why.
 - **A glow** says that something is over soon, on a gauge and on a dial's button, in the look the plug-in asks for. It covers
   nothing of a gauge's rings: all of it stands outside them. Yellow at step 1, orange at 2, red at 3. `stripes`: a band of warning
   stripes and a sign, at a gauge's lower right and a button's upper right. `crumble`: it falls to crumbs, as far as time is gone.

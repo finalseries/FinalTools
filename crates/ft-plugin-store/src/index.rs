@@ -263,6 +263,7 @@ fn as_manifest(e: &EntryFile) -> Manifest {
         large: false,
         gauges: false,
         strip: false,
+        hosted: false,
         icon: None,
         app: e.app.clone(),
     }

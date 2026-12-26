@@ -1,0 +1,91 @@
+//! The least a window needs to be a plug-in's panel (`docs/08-plugins/panel.md`, section 5): top-level, without a frame, on
+//! top, and never active, also when it is pressed. FinalTools places it, shows it and hides it.
+
+use std::ffi::c_void;
+use std::sync::{mpsc, OnceLock};
+
+use ft_plugin_guest::core::protocol::Level;
+use ft_plugin_guest::Remote;
+
+type Handle = *mut c_void;
+type Procedure = unsafe extern "system" fn(Handle, u32, usize, isize) -> isize;
+
+#[repr(C)]
+struct Class {
+    style: u32,
+    procedure: Procedure,
+    extra: [i32; 2],
+    instance: Handle,
+    icon: Handle,
+    cursor: Handle,
+    background: Handle,
+    menu: *const u16,
+    name: *const u16,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassW(class: *const Class) -> u16;
+    fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, width: i32, height: i32, parent: Handle, menu: Handle, instance: Handle, param: *const c_void) -> Handle;
+    fn DefWindowProcW(window: Handle, message: u32, w: usize, l: isize) -> isize;
+    fn GetMessageW(message: *mut [usize; 8], window: Handle, first: u32, last: u32) -> i32;
+    fn DispatchMessageW(message: *const [usize; 8]) -> isize;
+    fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateSolidBrush(colour: u32) -> Handle;
+}
+
+static HOST: OnceLock<Remote> = OnceLock::new();
+
+unsafe extern "system" fn procedure(window: Handle, message: u32, w: usize, l: isize) -> isize {
+    const WM_MOUSEACTIVATE: u32 = 0x21;
+    const MA_NOACTIVATE: isize = 3;
+    const WM_LBUTTONDOWN: u32 = 0x201;
+    match message {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE,
+        WM_LBUTTONDOWN => {
+            if let Some(host) = HOST.get() {
+                host.front();
+                host.notify("pressed", Level::Info);
+            }
+            return 0;
+        }
+        _ => {}
+    }
+    // SAFETY: the message as it came.
+    unsafe { DefWindowProcW(window, message, w, l) }
+}
+
+/// Makes the window, hidden, on a thread of its own that sees to it as long as the process lives. Its handle.
+pub fn make(host: Remote) -> Option<u64> {
+    let _ = HOST.set(host);
+    let (to, from) = mpsc::channel();
+    std::thread::spawn(move || {
+        const PER_MONITOR_V2: isize = -4;
+        const TOPMOST_TOOL_NOACTIVATE: u32 = 0x8 | 0x80 | 0x0800_0000;
+        const WS_POPUP: u32 = 0x8000_0000;
+        let name: Vec<u16> = "EchoPanel\0".encode_utf16().collect();
+        let null = std::ptr::null_mut();
+        // SAFETY: the texts and the class outlive the calls, and the window lives and dies on this thread.
+        unsafe {
+            SetProcessDpiAwarenessContext(PER_MONITOR_V2);
+            // A teal, as 0x00BBGGRR.
+            let class = Class { style: 0, procedure, extra: [0; 2], instance: null, icon: null, cursor: null, background: CreateSolidBrush(0x0080_8020), menu: std::ptr::null(), name: name.as_ptr() };
+            RegisterClassW(&class);
+            let window = CreateWindowExW(TOPMOST_TOOL_NOACTIVATE, name.as_ptr(), name.as_ptr(), WS_POPUP, 0, 0, 100, 100, null, null, null, std::ptr::null());
+            let _ = to.send(window as usize as u64);
+            if window.is_null() {
+                return;
+            }
+            // As long as a `MSG`, and as aligned.
+            let mut message = [0usize; 8];
+            while GetMessageW(&mut message, null, 0, 0) > 0 {
+                DispatchMessageW(&message);
+            }
+        }
+    });
+    from.recv().ok().filter(|w| *w != 0)
+}

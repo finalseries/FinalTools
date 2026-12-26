@@ -93,6 +93,7 @@ mod setup_ui;
 pub use setup_ui::setup_ui;
 mod shot;
 mod shot_settings;
+pub(crate) mod hosted;
 mod strip;
 pub(crate) use shot::is_shot_process;
 pub use shot::TEST_ACTIONS as SHOT_TEST_ACTIONS;
@@ -7012,6 +7013,7 @@ fn write_test_state() {
         }
         out.push_str(&format!("plugin_rows\t{}\t{}\n", plugin_lines(a), plugin_selected(a).map_or("-".to_string(), |s| s.to_string())));
         out.push_str(&strip::state());
+        out.push_str(&hosted::state());
         out.push_str(&format!("rect\t{}\t{}\t{}\t{}\n", rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top));
         if let Some(p) = a.session.placement() {
             out.push_str(&format!("placement\t{}\t{}\t{}\t{}\n", p.monitor, p.x, p.y, p.width));

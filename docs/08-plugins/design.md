@@ -52,6 +52,7 @@ One per plug-in, beside its program, in the plug-in's folder under the data fold
 | `amounts` | array of strings, optional | Up to 256 distinct units, each as a keyword is written but without digits. A number beside one of them summons the plug-in with no keyword, and it is given the whole line (below) |
 | `entry` | string | A plain file name ending in `.exe`: ASCII letters, digits, `.`, `_`, `-`, not starting with `.`, no separator, not a device name, at most 128 bytes. Started from the plug-in's folder and nowhere else |
 | `panel` | boolean, optional | `true` when absent: choosing the plug-in opens its panel. `false`: it has none (`native.md`, section 1) |
+| `hosted` | boolean, optional | `false` when absent. `true`, beside `panel: false`: the plug-in puts a window of its own where a panel would be (`window`, section 4), and choosing it opens a panel like any other. A host from before the field ignores it, and there the plug-in shows its window by itself; `hello` says which host it is |
 | `background` | boolean, optional | `false` when absent. `true`: kept running with FinalTools (`native.md`, section 4) |
 | `gauges` | boolean, optional | `false` when absent. `true`: shows something at the end of the input row (`gauges`, section 3), and 已安装 has the switch 在输入栏显示 for it. Only one with `background` does, since nothing else runs with no panel open. A host from before the field ignores it |
 | `strip` | boolean, optional | `false` when absent. `true`: shows a strip over the input window (`strip`, section 3), on the terms of `gauges` and with the same switch |
@@ -112,6 +113,7 @@ itself too. The messages about the process, `done` after each of the host's, and
 | `notify { text, level }` | One line, up to 256 characters, shown outside the panel | |
 | `gauges { gauges }` | What the plug-in shows at the end of the input row, replacing what it showed before; none takes it away. Up to 5, each `{ icon, rings, text, badge, glow }` (below). With a panel open or not. Only to a host whose `hello` said `gauges` | The icons, one after another |
 | `strip { strip }` | What the plug-in shows over the input window (below), replacing what it showed before; none takes it away. With a panel open or not. Only to a host whose `hello` said `strip` | Its picture, or empty |
+| `front` | The plug-in's own window in the panel was pressed while another program was in front: the input window comes to the front and has the keyboard. Passed over when the panel is no such window. Only to a host whose `hello` said `hosted` | |
 | `close` | The plug-in is done; the host closes the panel and ends it | |
 
 **Requests** carry a number the plug-in chooses (`request`, distinct among its open requests); the answer carries
@@ -237,6 +239,7 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `picture` | `picture` (`{ source: "file", file }` for a dropped file, which the host reads itself, or `{ source: "sent", picture }` for one the plug-in sent), `caption`, `large` (default off: for the picture the panel is about), `spots: [{ id, x, y, width, height, round }]` (up to 32, default none: places on it that are buttons, in parts of its own width and height from its top left corner; `round`, default off, is the ellipse in that box) | `spot_clicked { id, spot }` |
 | `icon` | `picture`, as above: a logo or a sign in a row, in its own colours, so the plug-in sends the one for the theme | |
 | `divider` | | |
+| `window` | `window` (the handle of a window of the plug-in's own process), `height` (units under the input row; with `large` in the manifest it is as high as that), `back` (default off: Esc is the plug-in's), `keys` (default off: every key but Alt+F4 is the plug-in's, and the box takes none). The whole tree alone: in another component it is a fault | `key { key, ctrl, alt, shift, win, held }` |
 
 **A component, once released, stays.** From the first release that has them, components, their fields and their events are
 only added to: none is taken away, renamed or made to mean something else, and a field added later has a default that
@@ -261,6 +264,13 @@ is selected or content attached; the end of the input row says so with the plug-
 is Enter. A plug-in that has
 a button for what is typed does here what the button does; one whose panel does not say what Enter does, does nothing. On a panel with `actions` Enter
 is the first action instead, and `entered` comes only at the opening.
+
+**A window of the plug-in's own** is for what the components cannot draw. FinalTools puts it where the panel is and
+shows, moves and hides it (`panel.md`, section 5, says what the window has to be like); the plug-in makes it hidden, sends the
+tree once it can be seen, and draws. The box stays the person's to type in. `key` says a key pressed there that the box has no
+use for, in lower case (`up`, `pagedown`, `enter`, `space`, `f5`, `l`); `ctrl`, `alt`, `shift`, `win` and `held` are left out when off. `held`: the key repeats, which is
+told of those that move something alone. A plug-in in a host whose `hello` did not say `hosted` sends no such tree and shows its
+window itself.
 
 A slider's `min` is under its `max`, its `value` between them and its `step` at least 1; anything else is a fault. The
 person can set `min` and each whole count of steps from it (the keys count from where the slider is), and always `max`,

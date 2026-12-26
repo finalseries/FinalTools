@@ -24,7 +24,7 @@ use crate::glow;
 use crate::glass::{self, Backdrop};
 use crate::listing::{self, Extent, Pointer, Wheel};
 use crate::picture::Picture;
-use crate::plugin_panel::{first_slider, glows, Panel, PanelEvent, PanelScene, Stroke, Took};
+use crate::plugin_panel::{first_slider, for_window, glows, Panel, PanelEvent, PanelScene, Stroke, Took};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, Theme, GLYPH_FONT, UI_FONT};
 
@@ -232,6 +232,10 @@ pub trait InputHost {
     /// Called from inside GPUI's handling of an input message: the host must not show, hide, move, size or
     /// activate a window before it returns (queue the event and act on it from its own message).
     fn event(&self, event: InputEvent);
+    /// Whether the plug-in's own window that is the panel has its place under the row now. Without one the box has every key.
+    fn window_stands(&self) -> bool {
+        true
+    }
     /// Whether a paste key would attach files (03's REQ-328).
     fn clipboard_offers_files(&self) -> bool;
     /// The brand logo for a box `side_px` physical pixels wide.
@@ -638,6 +642,17 @@ impl InputWindow {
             let composing = if in_box { composing } else { self.panel.composing(window, cx) };
             if composing {
                 // The input method's key (REQ-54).
+                return;
+            }
+            if let Some(theirs) = for_window(event, empty, &tree).filter(|_| in_box && self.host.window_stands()) {
+                if let Some(key) = theirs.event {
+                    self.host.event(InputEvent::Panel(PanelEvent::Component(key)));
+                }
+                // One that is told once is done until it is let go, whatever the tree says by then.
+                if !held && theirs.once {
+                    self.spent = Some(event.keystroke.key.clone());
+                }
+                cx.stop_propagation();
                 return;
             }
             if self.panel.command(&event.keystroke, held, &tree, in_box, &self.host, window, cx) {
@@ -2136,12 +2151,14 @@ mod tests {
         gauges: RefCell<Vec<Gauge>>,
         /// A confirm step shows over the panel.
         covered: Cell<bool>,
+        /// There is no room for the plug-in's own window.
+        no_room: Cell<bool>,
         events: RefCell<Vec<InputEvent>>,
     }
 
     impl PanelHost {
         fn open(tree: Tree) -> Rc<PanelHost> {
-            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), pictures: RefCell::default(), gauges: RefCell::default(), covered: Cell::new(false), events: RefCell::new(Vec::new()) })
+            Rc::new(PanelHost { tree: RefCell::new(Some(Rc::new(tree))), pictures: RefCell::default(), gauges: RefCell::default(), covered: Cell::new(false), no_room: Cell::new(false), events: RefCell::new(Vec::new()) })
         }
 
         /// The panel's events told since the last call.
@@ -2175,6 +2192,10 @@ mod tests {
 
         fn event(&self, event: InputEvent) {
             self.events.borrow_mut().push(event);
+        }
+
+        fn window_stands(&self) -> bool {
+            !self.no_room.get()
         }
 
         fn clipboard_offers_files(&self) -> bool {
@@ -3817,6 +3838,34 @@ mod tests {
         redraw(cx, &view, window);
         cx.simulate_keystrokes(window, "enter 6");
         assert_eq!((host.told(), shared.text.borrow().as_str()), (vec![], "56"), "nothing took the text");
+    }
+
+    /// A shortcut that was just set by pressing it does nothing in the box while it is still held.
+    #[gpui::test]
+    fn a_key_a_window_took_is_done_until_it_is_let_go(cx: &mut TestAppContext) {
+        let tree = |keys| Rc::new(Tree { root: node("w", Kind::Window { window: 7, height: 300, back: false, keys }) });
+        let host = PanelHost::open((*tree(true)).clone());
+        let (shared, view, window) = window(cx, host.clone());
+        set_text(cx, &shared, &view, window, "one two");
+        redraw(cx, &view, window);
+        host.told();
+        let press = |cx: &mut TestAppContext, is_held| gpui::VisualTestContext::from_window(window, cx).simulate_event(gpui::KeyDownEvent { keystroke: gpui::Keystroke::parse("backspace").unwrap(), is_held, prefer_character_input: false });
+        press(cx, false);
+        assert_eq!(host.told().len(), 1);
+        *host.tree.borrow_mut() = Some(tree(false));
+        redraw(cx, &view, window);
+        press(cx, true);
+        press(cx, true);
+        assert_eq!((host.told(), shared.text.borrow().as_str()), (vec![], "one two"));
+        press(cx, false);
+        press(cx, true);
+        assert_eq!((host.told(), shared.text.borrow().as_str()), (vec![], "one t"));
+        // Without a place there is nothing to be seen that the keys could be for.
+        *host.tree.borrow_mut() = Some(tree(true));
+        host.no_room.set(true);
+        redraw(cx, &view, window);
+        press(cx, false);
+        assert_eq!((host.told(), shared.text.borrow().as_str()), (vec![], "one "));
     }
 
     /// An action may cost something, so keys held down are one press, in the box, with Ctrl and in the menu.
