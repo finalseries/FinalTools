@@ -19,19 +19,26 @@ env:
   # release build are not touched: these variables exist only in this workflow.
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
-  # The crates of the first three groups. The group "rest" tests every other crate of the workspace, so a new crate
-  # is tested without a change here. "ui" holds the three crates whose tests took half of the old "rest" group's
-  # time, so that the two halves finish together with the clipboard group, the longest of the others.
+  # The "rest" group tests every other workspace crate, including new ones.
   CLIPBOARD: ft-clip-win
-  LAUNCHER: ft-launcher-core ft-launcher-win
-  UI: ft-shot-core ft-screenshot ft-ui
+  LAUNCHER: ft-launcher-win
+  UI: ft-ui
+  SCREENSHOT: ft-screenshot
+  CORE: ft-launcher-core ft-shot-core
+  PREFS: ft-prefs-core ft-clip-core
 
 jobs:
   group:
     strategy:
       fail-fast: false            # like --no-fail-fast: one run shows every failure
       matrix:
-        group: [clipboard, launcher, ui, rest]
+        group: [launcher, ui, rest, clipboard, core, prefs, screenshot]
+        include:
+          # Extra readers reuse the dependency caches already populated by main.
+          - { group: launcher-root, cache: launcher }
+          - { group: binary, cache: launcher }
+          - { group: clipboard-rounds, cache: clipboard }
+          - { group: clipboard-clear, cache: clipboard }
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -51,12 +58,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: ${{ steps.affected.outputs.run != 'false' }}
         with:
-          key: ${{ matrix.group }}  # the groups build different crates
+          key: ${{ matrix.cache || matrix.group }}
           cache-on-failure: true
           # Only main writes the cache: a pull request reads main's and saves nothing, so it never uploads at the end
           # of a job, its caches cannot push main's out of the 10 GB store, and nothing a pull request built is read
           # by another run. A request that changes Cargo.lock rebuilds the changed dependencies on each push.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && !matrix.cache }}
       # Skipped by name: it reads the Calculator app of the machine, and the runner's Windows Server has none.
       # Not in bash: Git Bash turns on the administrator's backup privilege, the tests inherit it, and a folder that a
       # test makes unreadable can then still be read.
@@ -65,18 +72,44 @@ jobs:
         env:
           GROUP: ${{ matrix.group }}
         run: |
+          # Apply complementary filters to whole crates. New binaries and doctests are included.
+          # The CR-05 rounds wait at least 64 s under a session lock. The clear starts 2,010 processes.
+          $rounds = 'cr_05_rounds_'
+          $clear = 'kill_between_every_two_steps_of_a_clear_of_1000_items'
+          $filters = @('--skip', 'src13_packaged_calculator_has_name_and_icon')
           $crates = switch ($env:GROUP) {
-            'clipboard' { -split $env:CLIPBOARD | ForEach-Object { '-p', $_ } }
-            'launcher'  { -split $env:LAUNCHER | ForEach-Object { '-p', $_ } }
-            'ui'        { -split $env:UI | ForEach-Object { '-p', $_ } }
-            'rest'      { '--workspace'; -split "finaltools $env:CLIPBOARD $env:LAUNCHER $env:UI" | ForEach-Object { '--exclude', $_ } }
+            'clipboard' {
+              $filters += '--skip', $rounds, '--skip', $clear
+              '-p', $env:CLIPBOARD
+            }
+            'clipboard-rounds' {
+              $filters += $rounds
+              '-p', $env:CLIPBOARD
+            }
+            'clipboard-clear' {
+              $filters += $clear, '--skip', $rounds
+              '-p', $env:CLIPBOARD
+            }
+            # Module-qualified names and top-level names take about half the test time each.
+            'launcher'      { $filters += '::'; '-p', $env:LAUNCHER }
+            'launcher-root' { $filters += '--skip', '::'; '-p', $env:LAUNCHER }
+            'binary' {
+              $filters = @()
+              '-p', 'finaltools', '--bin', 'finaltools', '--test', 'version_resource'
+            }
+            'ui'        { '-p', $env:UI }
+            'screenshot' { '-p', $env:SCREENSHOT }
+            'core'      { -split $env:CORE | ForEach-Object { '-p', $_ } }
+            'prefs'     { -split $env:PREFS | ForEach-Object { '-p', $_ } }
+            'rest' {
+              '--workspace'
+              -split "finaltools $env:CLIPBOARD $env:LAUNCHER $env:UI $env:SCREENSHOT $env:CORE $env:PREFS" |
+                ForEach-Object { '--exclude', $_ }
+            }
             default     { throw "unknown group: $env:GROUP" }
           }
-          Write-Host "crates: $crates"
-          cargo test --locked --no-fail-fast @crates -- --skip src13_packaged_calculator_has_name_and_icon
-      - name: Launcher binary and version resource
-        if: ${{ !cancelled() && matrix.group == 'launcher' && steps.affected.outputs.run != 'false' }}
-        run: cargo test --locked --no-fail-fast -p finaltools --bin finaltools --test version_resource
+          Write-Host "crates: $crates, filters: $filters"
+          cargo test --locked --no-fail-fast @crates -- @filters
 
   # Clippy over every target and feature, with warnings as errors. It also compiles what no test job builds: the
   # desktop tests, the installer tests, ft-probe and every feature, so a change that breaks them is seen here.

@@ -111,6 +111,43 @@ fn req_1126_a_note_is_in_one_folder() {
 }
 
 #[test]
+fn folder_membership_follows_the_folders_even_with_missing_or_repeated_ids() {
+    let mut folders: Vec<_> = (1..=64)
+        .map(|n| Folder {
+            id: folder(n),
+            name: n.to_string(),
+        })
+        .collect();
+    folders.push(folders[0].clone());
+    let missing = folder(99);
+    let mut l = Library::new(
+        folders,
+        vec![
+            head(1, Some(folder(1)), 10),
+            head(2, Some(folder(1)), 20),
+            head(2, Some(folder(1)), 20),
+            head(3, Some(missing), 30),
+        ],
+    );
+    assert!(list(&l, Place::Folder(missing)).is_empty());
+    assert_eq!(list(&l, Place::Unfiled), [3]);
+    assert_eq!(list(&l, Place::Folder(folder(1))), [2, 2, 1]);
+    l.create_folder(missing, "New").unwrap();
+    l.rename_folder(missing, "Renamed").unwrap();
+    l.move_folder(missing, 0);
+    assert_eq!(l.folders()[0].name, "Renamed");
+    assert_eq!(list(&l, Place::Folder(missing)), [3]);
+    assert!(list(&l, Place::Unfiled).is_empty());
+
+    l.trash(&[note(1)], 40);
+    assert_eq!(list(&l, Place::Folder(folder(1))), [2, 2]);
+    assert_eq!(l.delete_folder(folder(1), 50), [note(2), note(2)]);
+    assert_eq!(l.folder_of(l.head(note(1)).unwrap()), None);
+    assert_eq!(list(&l, Place::Trash), [2, 2, 1]);
+    assert_eq!(list(&l, Place::Folder(missing)), [3]);
+}
+
+#[test]
 fn req_1125_folder_names() {
     let mut l = library();
     for name in ["", " \u{3000}"] {
