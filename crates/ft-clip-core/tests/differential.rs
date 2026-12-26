@@ -4,7 +4,8 @@
 
 mod support;
 
-use ft_clip_core::search::{marks_ref, Caps, Cost, FastIndex, Filter, Item, Query};
+use ft_clip_core::model::ItemId;
+use ft_clip_core::search::{marks_ref, Caps, Cost, FastIndex, Filter, Item, NameSource, Query};
 use ft_common::matcher::Matcher;
 use ft_common::name::{flat, IndexedName};
 use support::*;
@@ -22,6 +23,11 @@ fn corpus(rng: &mut Rng) -> Vec<Vec<String>> {
     names.push(vec!["readme.md".into(), "alpha-1.txt".into(), "alpha-2.txt".into()]);
     names.push(vec![format!("{}needle", "甲".repeat(500))]);
     names.push(vec![format!("{}tail-xyz", "row ".repeat(199))]);
+    // The first 128 characters are one word. A later word start or Han character can still matter.
+    for suffix in ["Zulu", "1", " zulu", "-zulu", "Ｚulu", "中", "az"] {
+        names.push(vec![format!("{}{suffix}", "ab".repeat(64))]);
+    }
+    names.push(vec![format!("{}zulu", "12".repeat(64))]);
     for _ in 0..360 {
         if rng.chance(15) {
             let k = 2 + rng.below(4);
@@ -40,7 +46,10 @@ fn table_set() -> Vec<String> {
     let mut q = table_queries(SPEC_02, &["CQ-"]);
     q.extend(table_queries(SPEC_01, &["M-", "H-", "X-", "Y-"]));
     q.extend(["row tail", "rowtail", "tail-xyz", "needle", "alpha", "d:\\", "share", "a\u{FFFD}b"].map(String::from));
-    with_prefixes(&q)
+    q.extend(["az", "a1", "1z"].map(String::from));
+    let mut keys = with_prefixes(&q);
+    keys.push(format!("{}zhong", "ab".repeat(64)));
+    keys
 }
 
 struct Diff {
@@ -124,6 +133,49 @@ fn search_returns_the_items_that_hit() {
 /// Small heads and pieces, so that every boundary is met by short queries; and a `flat` cap that keeps only
 /// some names, so the rest are searched in pieces.
 const SMALL: Caps = Caps { flat_bytes: 6_000, head_bytes: 40_000, head_units: 3, head_chars: 8, grow_from: 4 };
+
+#[test]
+fn too_few_ascii_initials_need_no_query_index() {
+    for (text, raw) in [
+        ("acgt".repeat(1024), "Ａ Ｇ"),
+        ("12345678".repeat(513), "19"),
+        (format!("ABC{} 12\n", "a".repeat(4096)), "a1z"),
+    ] {
+        let items = items_of(&[vec![text.clone()]]);
+        let q = Query::parse(raw).unwrap();
+        let mut m = Matcher::new();
+        assert_eq!(marks_ref(&q, &IndexedName::new(&text), &mut m), None);
+        for caps in [Caps::PLAN, Caps { flat_bytes: 0, head_bytes: 0, ..Caps::PLAN }] {
+            let index = FastIndex::build(&items, caps);
+            let mut src = MemSource::new(&items, 61);
+            let mut cost = Cost::default();
+            assert_eq!(index.hit(&q, 0, &mut src, &mut m, &mut cost), None);
+            assert_eq!(cost.indexed_chars, 0, "{raw}: {cost:?}");
+            assert_eq!(index.marks(&q, 0, 0, &mut src, &mut m), None);
+        }
+    }
+}
+
+#[test]
+fn changed_or_failed_source_preserves_literal_fallback() {
+    struct Source(bool);
+    impl NameSource for Source {
+        fn read(&mut self, _: ItemId, _: usize, piece: &mut dyn FnMut(&str) -> bool) -> bool {
+            if piece("aaaa") {
+                piece("z");
+            }
+            self.0
+        }
+    }
+    let index = FastIndex::build(&items_of(&[vec!["a".repeat(256)]]), SMALL);
+    let q = Query::parse("az").unwrap();
+    let mut m = Matcher::new();
+    for ok in [true, false] {
+        let mut src = Source(ok);
+        assert_eq!(index.hit(&q, 0, &mut src, &mut m, &mut Cost::default()), ok.then_some(0));
+        assert_eq!(index.marks(&q, 0, 0, &mut src, &mut m), ok.then_some(vec![3, 4]));
+    }
+}
 
 #[test]
 fn fast_search_equals_reference_search() {

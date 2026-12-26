@@ -117,6 +117,31 @@ fn units(name: &IndexedName) -> usize {
     name.chars.iter().filter(|c| is_unit(c)).count()
 }
 
+/// An ASCII prefix has no readings or mixed form. Count even word starts past characters that
+/// would stop initials, so this is an upper bound on how many query characters they can match.
+fn too_few_ascii_initials(text: &str, need: usize) -> bool {
+    let mut prev = b' ';
+    let mut starts = 0;
+    for b in text.bytes() {
+        // REQ-81: only an uppercase letter can continue into another uppercase letter.
+        let start = match b {
+            b'0'..=b'9' => !prev.is_ascii_digit(),
+            b'a'..=b'z' => !prev.is_ascii_alphabetic(),
+            b'A'..=b'Z' => !prev.is_ascii_uppercase(),
+            _ if !b.is_ascii() => return false,
+            _ => false,
+        };
+        if start {
+            starts += 1;
+            if starts >= need {
+                return false;
+            }
+        }
+        prev = b;
+    }
+    true
+}
+
 /// What a head of `chars` characters costs in memory (01 design, section 3).
 fn head_cost(chars: u32) -> usize {
     88 + 56 * chars as usize
@@ -371,6 +396,11 @@ impl FastIndex {
                 text.push(c);
                 count += 1;
                 if count == len {
+                    len *= 2;
+                    // This prefix cannot decide the search. Keep reading at the same doubling boundaries.
+                    if last.is_none() && too_few_ascii_initials(&text, need) {
+                        continue;
+                    }
                     let ix = IndexedName::new(&text);
                     indexed += count as u64;
                     if units(&ix) > need {
@@ -378,7 +408,6 @@ impl FastIndex {
                         return false;
                     }
                     last = Some(ix);
-                    len *= 2;
                 }
             }
             true
@@ -391,9 +420,12 @@ impl FastIndex {
         let head = match decided {
             Some(ix) => ix,
             // The name ended first: the whole name, which is the reference path.
-            None => match last.filter(|ix| ix.char_count as usize == count) {
-                Some(ix) => ix,
-                None => {
+            None => match last {
+                Some(ix) if ix.char_count as usize == count => ix,
+                // Only a literal could hit. Check the actual source as the matcher would, even
+                // if the cached flat text differed or the earlier literal read failed.
+                None if too_few_ascii_initials(&text, need) && !flat(&text).contains(&*q.key) => return None,
+                _ => {
                     indexed += count as u64;
                     IndexedName::new(&text)
                 }
