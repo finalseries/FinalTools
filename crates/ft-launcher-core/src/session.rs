@@ -262,6 +262,8 @@ pub struct View {
     pub recents: Vec<Line>,
     /// What each of `pins` has beside its name ([`View::pinned_detail`]).
     details: Vec<Option<String>>,
+    /// The name of a pinned icon stands on the line under the last of them.
+    named: bool,
     /// The selected pick. With no action line, picks are the rows, so this is an index into `rows`.
     pub selected: Option<usize>,
     /// The first visible line (REQ-69).
@@ -502,6 +504,7 @@ impl View {
     /// Puts the pinned picks on lines of `across` icons, above everything else, and `named` room for a name under them.
     fn lay_pins(&mut self, across: usize, named: bool) {
         self.lines.retain(|l| !matches!(l, Line::Pins { .. } | Line::PinName));
+        self.named = named;
         let across = across.max(1);
         let rows = (0..self.pins.len()).step_by(across).map(|from| Line::Pins { from, len: across.min(self.pins.len() - from) });
         // A heading leaves the top of its line free, which is room enough.
@@ -546,8 +549,10 @@ impl View {
         if first < self.top {
             self.top = first;
         }
-        // With the room for its name under it.
-        let last = if self.lines.get(l + 1) == Some(&Line::PinName) { l + 1 } else { l };
+        // With the line its name stands on, where the window has room for both.
+        let pinned = |l: &usize| matches!(self.lines.get(*l), Some(Line::Pins { .. }));
+        let name = (l..self.lines.len()).find(|l| !pinned(l)).filter(|n| self.named && pinned(&l) && *n < l + visible);
+        let last = name.unwrap_or(l);
         if last >= self.top + visible {
             self.top = (last + 1 - visible).min(l);
         }

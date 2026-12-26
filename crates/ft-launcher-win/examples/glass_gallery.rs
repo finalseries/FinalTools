@@ -309,7 +309,6 @@ impl Pins {
         let names = ["终端", "记事本", "图片工具", "音量", "计算器", "浏览器", "日历", "邮件"];
         let icons = names.iter().enumerate().map(|(n, name)| pin(n, name, n == 2)).collect();
         let mut lines = vec![input::Line::Pins { from: 0, across: names.len(), icons, first: true, last: true }];
-        lines.extend((self.0 == PinLook::Focus).then_some(input::Line::PinName));
         lines.push(input::Line::Header("最近".into()));
         let recent = ["资源管理器", "画图", "设置", "一个名字特别长长长长长长长长长长长长长长的程序", "命令提示符"];
         if self.0 == PinLook::Plain {

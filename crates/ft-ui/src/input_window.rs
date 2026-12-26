@@ -1221,7 +1221,8 @@ impl Render for InputWindow {
             let k = drawn.rows.iter().find_map(|r| (n + drawn.rows[0].1).checked_sub(r.1).filter(|k| *k < r.2))?;
             let middle = pins_left(width, across) + (k as f32 + 0.5) * PIN_CELL;
             let top = INPUT_HEIGHT + (last + 1) as f32 * LINE_HEIGHT;
-            (last + 1 < lines.len()).then(|| pin_name(&p.name, p.detail.as_deref(), middle, width, &t, window).top(px(top)))
+            // Else at the end of the input row, as in the other looks.
+            (last + 1 < lines.len() && top + PIN_NAME <= bar_top).then(|| pin_name(&p.name, p.detail.as_deref(), middle, width, &t, window).top(px(top)))
         });
         let pin_named = named.filter(|_| under_icon.is_none()).map(|p| (if p.selected { "Enter" } else { "" }, p.name.clone(), p.detail.clone()));
         // The icons have no other name on the screen, so theirs shows in a narrow window too: in half the row, and in more of
@@ -4190,5 +4191,11 @@ mod tests {
         host.0.borrow_mut().pin_look = PinLook::Tray;
         let (name, hint, tray, _) = seen(cx);
         assert!(name.is_none() && hint.is_some() && tray.is_some());
+        // Only the icons have room over the bar: the name is in the input row, and not on the bar.
+        host.0.borrow_mut().pin_look = PinLook::Focus;
+        let low = INPUT_HEIGHT + LINE_HEIGHT + footer::HEIGHT;
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(size(px(640.0), px(low)));
+        let (name, hint, _, _) = seen(cx);
+        assert!(name.is_none() && hint.is_some());
     }
 }
