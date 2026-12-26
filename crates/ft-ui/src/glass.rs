@@ -136,6 +136,22 @@ pub(crate) fn row_box() -> Div {
         .rounded(px(ROW_RADIUS))
 }
 
+/// What a person drags along a track: white and round over every colour, with an edge and a shadow that hold it off a light
+/// ground too. High contrast has no white of its own there, so it is `plain` then.
+pub(crate) fn knob(wide: f32, plain: Hsla, t: &Theme) -> Div {
+    let knob = div().size(px(wide)).rounded_full();
+    if t.high_contrast {
+        return knob.bg(plain);
+    }
+    let (edge, near, far) = if t.dark { (0.45, 0.50, 0.40) } else { (0.20, 0.22, 0.20) };
+    let shade = |strong: f32| gpui::black().opacity(strong);
+    knob.bg(gpui::white()).shadow(vec![
+        BoxShadow::new(px(0.0), px(0.0), shade(edge)).spread_radius(px(0.75)),
+        BoxShadow::new(px(0.0), px(0.5), shade(near)).blur_radius(px(1.0)),
+        BoxShadow::new(px(0.0), px(2.0), shade(far)).blur_radius(px(5.0)),
+    ])
+}
+
 /// The accent with the light on it.
 pub(crate) fn accent_fill(t: &Theme) -> gpui::Background {
     linear_gradient(

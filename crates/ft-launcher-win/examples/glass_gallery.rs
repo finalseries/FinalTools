@@ -14,6 +14,7 @@
 //! `busy=<plug-in>` how they start; a plug-in is told by its id or its place in the list, from 0.
 //! `shown <light|dark> tree=<file>` is a plug-in's panel out of a file, over a quiet backdrop: for the pictures in the
 //! store. The file has `chip`, `typed`, `tree` as the plug-in sent it, and `pictures`: what the tree calls each, and its file.
+//! `icon=<file>` is the plug-in's own, for the foot of the window.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -169,10 +170,12 @@ fn marked(text: &str, marks: &[u32]) -> input::Marked {
 struct Input {
     panel: Option<PanelScene>,
     chip: String,
+    /// The plug-in's, at the foot.
+    icon: Option<Picture>,
 }
 
 /// A panel out of a file, with the name on its chip, and what is typed over it.
-fn told(file: &str) -> (Input, String) {
+fn told(file: &str, icon: Option<&str>) -> (Input, String) {
     let read = |path: &std::path::Path| std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let file = std::path::Path::new(file);
     let mut told: serde_json::Value = serde_json::from_slice(&read(file)).expect("a panel");
@@ -194,6 +197,7 @@ fn told(file: &str) -> (Input, String) {
     let input = Input {
         panel: Some(panel),
         chip: text(&told["chip"]),
+        icon: icon.map(|file| Picture::from_sent(&read(std::path::Path::new(file))).expect("an icon")),
     };
     (input, text(&told["typed"]))
 }
@@ -205,7 +209,7 @@ impl input::InputHost for Input {
                 chip: Some(self.chip.clone()),
                 chip_close: true,
                 panel: self.panel.clone(),
-                footer: Footer { plugin: Some((self.chip.clone(), icon(0x8E8EF0))), back: true, ..Default::default() },
+                footer: Footer { plugin: Some((self.chip.clone(), self.icon.clone().or_else(|| icon(0x8E8EF0)))), back: true, ..Default::default() },
                 ..Default::default()
             };
         }
@@ -490,6 +494,7 @@ fn panel() -> PanelScene {
                 unit: "%".into(),
                 enabled: true,
                 sounds: Some(70),
+                muted: false,
             },
         ),
         node(
@@ -1388,7 +1393,8 @@ fn main() {
         backdrop(cx, quiet, move |cx| match surface.as_str() {
             "shown" => {
                 let file = args.iter().find_map(|a| a.strip_prefix("tree="));
-                let (input, typed) = told(file.expect("tree=<file>"));
+                let icon = args.iter().find_map(|a| a.strip_prefix("icon="));
+                let (input, typed) = told(file.expect("tree=<file>"), icon);
                 let large = input.panel.as_ref().is_some_and(|p| p.room.is_some());
                 let wanted = input.panel.as_ref().map_or(0.0, plugin_panel::wanted_height);
                 let high = input::INPUT_HEIGHT + wanted.ceil() + footer::HEIGHT;
@@ -1497,6 +1503,7 @@ fn main() {
                 Rc::new(Input {
                     panel: Some(panel()),
                     chip: "图片工具".into(),
+                    icon: None,
                 }),
                 move |h| {
                     let h = h.expect("the window");
@@ -1509,6 +1516,7 @@ fn main() {
                 Rc::new(Input {
                     panel: Some(parts(surface == "page")),
                     chip: "图片工具".into(),
+                    icon: None,
                 }),
                 move |h| {
                     let h = h.expect("the window");
@@ -1516,7 +1524,7 @@ fn main() {
                     show(h.hwnd(), 640.0, 500.0, &palette);
                 },
             ),
-            _ => input::open(cx, Rc::new(Input { panel: None, chip: String::new() }), move |h| {
+            _ => input::open(cx, Rc::new(Input { panel: None, chip: String::new(), icon: None }), move |h| {
                 let h = h.expect("the window");
                 h.set_rounded(true);
                 h.set_text("记");

@@ -208,7 +208,7 @@ impl Panel {
         });
         // Two on each of two cards have little room: it goes to their words.
         let tight = count > 1 && dial.buttons.len() > 1;
-        let buttons: Vec<AnyElement> = dial.buttons.iter().map(|b| self.dial_button(id, &dial.id, b, (lies, tight), host, look, window, cx)).collect();
+        let buttons: Vec<AnyElement> = dial.buttons.iter().map(|b| self.dial_button(id, &dial.id, b, (lies, tight, count == 1), host, look, window, cx)).collect();
         let most = dial.buttons.iter().filter_map(|b| b.glow).map(|g| g.step).max().unwrap_or(0);
         // A colour of its own for what it says of the glow, and heavier with it.
         let (says, weight) = match most {
@@ -246,7 +246,7 @@ impl Panel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dial_button(&self, id: &str, dial: &str, b: &DialButton, (lies, tight): (bool, bool), host: &std::rc::Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>) -> AnyElement {
+    fn dial_button(&self, id: &str, dial: &str, b: &DialButton, (lies, tight, alone): (bool, bool, bool), host: &std::rc::Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>) -> AnyElement {
         let t = &look.t;
         let key = button_of(id, dial, &b.id);
         let handle = self.handles.get(&key).cloned();
@@ -269,7 +269,13 @@ impl Panel {
             .relative()
             .w_full()
             .h(px(BUTTON))
-            .px(px(if !lies || tight { 6.0 } else if warned.is_some() { 30.0 } else { 16.0 }))
+            // What warns shows beside the words, as far as these leave it room: one of two cards has little.
+            .px(px(match warned {
+                _ if !lies || tight => 6.0,
+                Some(_) if alone => 30.0,
+                Some(_) => 18.0,
+                None => 16.0,
+            }))
             .flex()
             .items_center()
             .justify_center()

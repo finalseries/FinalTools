@@ -1418,14 +1418,28 @@ impl Panel {
                     }
                 }
             }
-            Kind::Slider { min, max, shown, unit, enabled, sounds, .. } => {
+            Kind::Slider { min, max, shown, unit, enabled, sounds, muted, .. } => {
                 let Some(slide) = self.slides.get(&node.id) else { return div().into_any_element() };
                 let (part, value) = (slide.scale.part(slide.value) as f32, slide.value);
                 let handle = self.handles.get(&node.id).cloned();
                 let focused = handle.as_ref().is_some_and(|h| h.is_focused(window));
                 let colour: Hsla = if *enabled { look.accent } else { t.disabled.into() };
                 let (host, id) = (host.clone(), node.id.clone());
-                let waves = self.sounds.waves(&node.id, *sounds, part, colour.opacity(if t.high_contrast { 1.0 } else { 0.5 }), look.still);
+                let volume = sound::Track::of(*sounds, *muted, look.accent, t).filter(|_| *enabled);
+                let heard = sounds.filter(|_| *enabled && !*muted);
+                let light = match (&volume, heard) {
+                    (Some(v), Some(told)) => self.sounds.light(&node.id, told, part, v, look.still),
+                    _ => {
+                        self.sounds.forget(&node.id);
+                        None
+                    }
+                };
+                let filled = div().absolute().left_0().top_0().h_full().w(relative(part)).rounded_full();
+                let filled = match &volume {
+                    Some(v) if v.outlined => filled.border_1().border_color(v.filled),
+                    Some(v) => filled.bg(v.filled),
+                    None => filled.bg(colour),
+                };
                 let mut track = div()
                     .id(ElementId::Name(SharedString::from(format!("ft-plugin-slider-{}", node.id))))
                     .relative()
@@ -1435,21 +1449,15 @@ impl Panel {
                     .flex()
                     .items_center()
                     .child(recorder(self.drawn.clone(), track_of(&node.id)))
-                    .children(waves)
-                    .child(
-                        div().relative().w_full().h(px(PROGRESS_HEIGHT)).rounded_full().overflow_hidden().bg(t.blank).child(div().absolute().left_0().top_0().h_full().w(relative(part)).rounded_full().bg(colour)),
-                    )
+                    .child(div().relative().w_full().h(px(PROGRESS_HEIGHT)).rounded_full().overflow_hidden().bg(t.blank).child(filled).children(light))
                     // Its middle goes from half a thumb in to half a thumb before the end, so that it is never cut off.
                     .child(
-                        div()
+                        glass::knob(THUMB, colour, t)
                             .absolute()
                             .top(px((SLIDER_HEIGHT - THUMB) / 2.0))
                             .left(relative(part))
                             .ml(px(-THUMB * part))
-                            .size(px(THUMB))
-                            .rounded_full()
-                            .bg(colour)
-                            .when(focused, |d| d.border_2().border_color(t.text)),
+                            .when(focused, |d| d.border_2().border_color(if t.high_contrast { t.text.into() } else { look.accent })),
                     );
                 if let Some(h) = &handle {
                     track = track.track_focus(h);
@@ -1470,7 +1478,13 @@ impl Panel {
                         .overflow_hidden()
                         .w(px(number_width(*min, *max, unit)))
                         .text_size(px(BODY_FONT))
-                        .text_color(if *enabled { t.text } else { t.disabled })
+                        .text_color(if !*enabled {
+                            t.disabled
+                        } else if *muted {
+                            t.secondary
+                        } else {
+                            t.text
+                        })
                         .text_right()
                         .whitespace_nowrap()
                         .child(SharedString::from(format!("{value}{unit}")))
