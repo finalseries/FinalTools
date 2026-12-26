@@ -1427,7 +1427,13 @@ impl Panel {
                 let (host, id) = (host.clone(), node.id.clone());
                 let volume = sound::Track::of(*sounds, *muted, look.accent, t).filter(|_| *enabled);
                 let heard = sounds.filter(|_| *enabled && !*muted);
-                let light = volume.as_ref().and_then(|v| self.sounds.light(&node.id, heard, part, v, look.still));
+                let light = match (&volume, heard) {
+                    (Some(v), Some(told)) => self.sounds.light(&node.id, told, part, v, look.still),
+                    _ => {
+                        self.sounds.forget(&node.id);
+                        None
+                    }
+                };
                 let filled = div().absolute().left_0().top_0().h_full().w(relative(part)).rounded_full();
                 let filled = match &volume {
                     Some(v) if v.outlined => filled.border_1().border_color(v.filled),

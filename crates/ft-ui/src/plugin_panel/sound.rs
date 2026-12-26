@@ -49,6 +49,15 @@ impl Track {
         };
         Some(Track { filled, outlined, light })
     }
+
+    /// The light's colour for something so loud, and how long its end is. Under high contrast it is the system's colour to its end
+    /// however faint the sound: there is nothing between two of those.
+    fn shine(&self, level: f32) -> (Hsla, f32) {
+        match self.outlined {
+            true => (self.light, 0.0),
+            false => (self.light.opacity((level / BRIGHT).min(1.0)), SOFT),
+        }
+    }
 }
 
 /// How loud a slider's thing is drawn, when that was, and when it was last heard.
@@ -71,16 +80,20 @@ impl Sounds {
         self.0.retain(|id, _| there.contains(id));
     }
 
+    /// Slider `id` is muted, off or no volume any more: its light is gone at once and does not fall.
+    pub(super) fn forget(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+
     /// How loud slider `id` is drawn at `now`, from 0 to 1. `still`: it is there or not, and nothing between.
-    fn level(&mut self, id: &str, told: Option<u8>, now: Instant, still: bool) -> f32 {
+    fn level(&mut self, id: &str, told: u8, now: Instant, still: bool) -> f32 {
         // Silence is told as well, for as long as the plug-in likes: that costs nothing.
-        let told = told.filter(|v| *v > 0);
-        if told.is_none() && !self.0.contains_key(id) {
+        if told == 0 && !self.0.contains_key(id) {
             return 0.0;
         }
-        let to = f32::from(told.unwrap_or(0).min(100)) / 100.0;
+        let to = f32::from(told.min(100)) / 100.0;
         let heard = self.0.entry(id.to_string()).or_insert(Heard { level: 0.0, at: now, last: None });
-        if told.is_some() {
+        if told > 0 {
             heard.last = Some(now);
         }
         let gone = now.saturating_duration_since(heard.at).as_secs_f32();
@@ -91,7 +104,7 @@ impl Sounds {
         };
         heard.at = now;
         let level = heard.level;
-        if told.is_none() && level < GONE {
+        if told == 0 && level < GONE {
             self.0.remove(id);
         }
         level
@@ -103,13 +116,12 @@ impl Sounds {
     }
 
     /// The light in slider `id`'s track, over all of that; `part` of it is filled.
-    pub(super) fn light(&mut self, id: &str, told: Option<u8>, part: f32, track: &Track, still: bool) -> Option<impl IntoElement> {
+    pub(super) fn light(&mut self, id: &str, told: u8, part: f32, track: &Track, still: bool) -> Option<impl IntoElement> {
         let level = self.level(id, told, Instant::now(), still);
         if level < GONE {
             return None;
         }
-        // Without a soft end under high contrast: there is nothing between two of its colours.
-        let (colour, soft) = (track.light.opacity((level / BRIGHT).min(1.0)), if track.outlined { 0.0 } else { SOFT });
+        let (colour, soft) = track.shine(level);
         let paint = move |bounds: Bounds<gpui::Pixels>, _: (), window: &mut Window, _: &mut gpui::App| {
             let long = reach(f32::from(bounds.size.width), part, level);
             let ground: Background = match soft.min(long * SOFT_PART) {
@@ -142,15 +154,14 @@ mod tests {
     fn it_rises_fast_falls_slower_and_is_forgotten_at_last() {
         let (mut s, began) = (Sounds::default(), Instant::now());
         let at = |ms| began + Duration::from_millis(ms);
-        assert_eq!((s.level("a", None, began, false), s.pace(false)), (0.0, None), "what is not heard costs nothing");
-        assert_eq!((s.level("a", Some(0), began, false), s.pace(false)), (0.0, None), "nor does silence that is told");
-        assert_eq!(s.level("a", Some(80), began, false), 0.0);
+        assert_eq!((s.level("a", 0, began, false), s.pace(false)), (0.0, None), "silence costs nothing");
+        assert_eq!(s.level("a", 80, began, false), 0.0);
         assert_eq!(s.pace(false), Some(PACE));
-        let up = s.level("a", Some(80), at(100), false);
+        let up = s.level("a", 80, at(100), false);
         assert!(up > 0.6 && up < 0.8, "{up}");
-        let down = s.level("a", None, at(200), false);
+        let down = s.level("a", 0, at(200), false);
         assert!(down > 0.3 && down < up, "{down}");
-        assert!(s.level("a", Some(0), at(3_000), false) < GONE);
+        assert!(s.level("a", 0, at(3_000), false) < GONE);
         assert_eq!(s.pace(false), None);
     }
 
@@ -165,11 +176,23 @@ mod tests {
     fn where_nothing_moves_a_short_pause_changes_nothing() {
         let (mut s, began) = (Sounds::default(), Instant::now());
         let mut level = |told, ms| (s.level("a", told, began + Duration::from_millis(ms), true), s.pace(true));
-        assert_eq!(level(Some(20), 0), (1.0, Some(HOLD)), "however loud");
-        assert_eq!(level(Some(0), 300), (1.0, Some(HOLD)), "and it is looked at again when the pause is over");
-        assert_eq!(level(Some(90), 500).0, 1.0);
-        assert_eq!(level(Some(0), 1_099).0, 1.0);
-        assert_eq!(level(Some(0), 1_100), (0.0, None));
+        assert_eq!(level(20, 0), (1.0, Some(HOLD)), "however loud");
+        assert_eq!(level(0, 300), (1.0, Some(HOLD)), "and it is looked at again when the pause is over");
+        assert_eq!(level(90, 500).0, 1.0);
+        assert_eq!(level(0, 1_099).0, 1.0);
+        assert_eq!(level(0, 1_100), (0.0, None));
+    }
+
+    #[test]
+    fn what_is_forgotten_is_dark_at_once_and_drawn_no_more() {
+        let (mut s, began) = (Sounds::default(), Instant::now());
+        for still in [false, true] {
+            s.level("a", 80, began, still);
+            assert!(s.level("a", 80, began + Duration::from_millis(100), still) > 0.6);
+            s.forget("a");
+            assert_eq!(s.pace(still), None);
+            assert_eq!(s.level("a", 0, began + Duration::from_millis(110), still), 0.0);
+        }
     }
 
     #[test]
@@ -193,6 +216,7 @@ mod tests {
             assert!(Track::of(None, false, accent, &t).is_none());
             let heard = Track::of(Some(0), false, accent, &t).unwrap();
             assert!(!heard.outlined && heard.filled.a < 0.6 && heard.light.a == 1.0 && heard.filled.h == accent.h);
+            assert!(heard.shine(0.04).0.a < 1.0 && heard.shine(0.5) == (heard.light, SOFT));
             let muted = Track::of(None, true, accent, &t).unwrap();
             assert!(!muted.outlined && muted.filled.s == 0.0);
         }
@@ -201,6 +225,7 @@ mod tests {
         let accent = Hsla::from(t.selected_background);
         let heard = Track::of(Some(50), false, accent, &t).unwrap();
         assert!(heard.outlined && heard.light == accent, "the system's own colours alone");
+        assert_eq!(heard.shine(0.04), (accent, 0.0), "and whole, however faint the sound");
         assert_eq!(Track::of(None, true, accent, &t).unwrap().filled, t.disabled.into());
     }
 }
