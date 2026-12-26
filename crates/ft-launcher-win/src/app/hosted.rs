@@ -5,6 +5,7 @@
 
 use ft_launcher_core::placement::Dpi;
 use ft_ui::plugin_panel::NOTICE_HEIGHT;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindowThreadProcessId, ShowWindowAsync, GA_ROOT, SWP_ASYNCWINDOWPOS};
 
 use super::*;
@@ -69,6 +70,11 @@ pub(super) fn settle() {
     }
 }
 
+/// Whether a plug-in's window is the panel that is to be seen now.
+pub(super) fn is_seen() -> bool {
+    APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().and_then(wanted))).is_some()
+}
+
 /// The place of the panel in the input window at `input`, `under` of it left free at the bottom.
 fn place(input: RECT, under: u32, dpi: Dpi) -> Option<RECT> {
     let r = RECT { top: input.top + dpi.px(INPUT_HEIGHT_DIP), bottom: input.bottom - dpi.px(under), ..input };
@@ -114,12 +120,40 @@ pub(super) fn follow() {
 /// The input window is about to move among the windows: it goes right under the plug-in's, which would be covered for a moment
 /// otherwise.
 pub(super) fn under(pos: &mut WINDOWPOS) {
+    if pos.flags.contains(SWP_NOZORDER) || !matches!(pos.hwndInsertAfter, HWND_TOP | HWND_TOPMOST) {
+        return;
+    }
     let Some((window, _)) = STANDS.with(|s| s.get()).filter(|(w, _)| w.is_there()) else { return };
-    // SAFETY: plain queries. Under one that is not on top yet, the input window would not be either.
-    let on_top = unsafe { IsWindowVisible(window.hwnd()).as_bool() && GetWindowLongPtrW(window.hwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0 };
-    if on_top && !pos.flags.contains(SWP_NOZORDER) {
+    // SAFETY: plain queries.
+    let topmost = unsafe { IsWindowVisible(window.hwnd()).as_bool() && GetWindowLongPtrW(window.hwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0 };
+    // Under one that something covers the input window would be covered too: it comes up alone, and `raise` brings the other.
+    if topmost && !covered(window.hwnd()) {
         pos.hwndInsertAfter = window.hwnd();
     }
+}
+
+/// Whether a window that can be seen lies over some of `hwnd`.
+fn covered(hwnd: HWND) -> bool {
+    /// The windows change while they are walked through: an end to it in any case.
+    const MOST: usize = 1_000;
+    let mut own = RECT::default();
+    // SAFETY: a plain query.
+    if unsafe { GetWindowRect(hwnd, &mut own) }.is_err() {
+        return true;
+    }
+    // SAFETY: plain queries; a window that is gone meanwhile ends the walk.
+    let above = |w: &HWND| unsafe { GetWindow(*w, GW_HWNDPREV) }.ok().filter(|w| !w.is_invalid());
+    std::iter::successors(above(&hwnd), above).take(MOST).any(|w| {
+        let (mut r, mut cloaked) = (RECT::default(), 0u32);
+        // SAFETY: plain queries; a u32 for DWMWA_CLOAKED, as the attribute's page gives.
+        unsafe {
+            IsWindowVisible(w).as_bool()
+                && GetWindowRect(w, &mut r).is_ok()
+                && r.left.max(own.left) < r.right.min(own.right)
+                && r.top.max(own.top) < r.bottom.min(own.bottom)
+                && !(DwmGetWindowAttribute(w, DWMWA_CLOAKED, std::ptr::from_mut(&mut cloaked).cast(), 4).is_ok() && cloaked != 0)
+        }
+    })
 }
 
 /// The input window moved among the windows: the plug-in's is on top again.
@@ -149,6 +183,33 @@ mod tests {
         assert_eq!((r.left, r.top, r.right, r.bottom), (100, 200 + 72, 1570, 1160));
         assert_eq!(place(input, 24, Dpi(144)).unwrap().bottom, 1160 - 36);
         assert_eq!(place(RECT { bottom: 272, ..input }, 0, Dpi(144)), None);
+    }
+
+    #[test]
+    fn a_window_is_covered_by_one_over_it_that_can_be_seen() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP};
+        let make = |left, shown| {
+            // SAFETY: a class of Windows' own, and a window that is destroyed below, on this thread. Never active.
+            unsafe {
+                let ex = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+                let made = CreateWindowExW(ex, windows::core::w!("STATIC"), None, WS_POPUP, left, 0, 10, 10, None, None, None, None).unwrap();
+                if shown {
+                    let _ = SetWindowPos(made, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+                made
+            }
+        };
+        // Far off every screen, where nothing else is.
+        let own = make(-30_000, true);
+        assert!(!covered(own));
+        let others = [make(-30_000, false), make(-30_010, true)];
+        assert!(!covered(own), "one that is hidden and one beside it");
+        let over = make(-30_005, true);
+        assert!(covered(own) && !covered(over));
+        for w in others.into_iter().chain([own, over]) {
+            // SAFETY: made above.
+            unsafe { DestroyWindow(w) }.unwrap();
+        }
     }
 
     #[test]

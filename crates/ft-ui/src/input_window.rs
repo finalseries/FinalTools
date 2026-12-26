@@ -640,12 +640,12 @@ impl InputWindow {
                 // The input method's key (REQ-54).
                 return;
             }
-            if let Some(told) = for_window(&event.keystroke, held, empty, &tree).filter(|_| in_box) {
-                if let Some(key) = told {
+            if let Some(theirs) = for_window(event, empty, &tree).filter(|_| in_box) {
+                if let Some(key) = theirs.event {
                     self.host.event(InputEvent::Panel(PanelEvent::Component(key)));
                 }
                 // One that is told once is done until it is let go, whatever the tree says by then.
-                if !held && for_window(&event.keystroke, true, empty, &tree) == Some(None) {
+                if !held && theirs.once {
                     self.spent = Some(event.keystroke.key.clone());
                 }
                 cx.stop_propagation();

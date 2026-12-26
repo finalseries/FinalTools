@@ -600,6 +600,10 @@ fn plugin_outcome(out: plugins::Outcome) {
 
 /// The plug-in's window in the panel was pressed while another program was in front, and the keyboard with it.
 fn come_forward() {
+    // Not when it was closed or covered meanwhile.
+    if !hosted::is_seen() {
+        return;
+    }
     let input = handles().input;
     // SAFETY: activating our own window, unless it was hidden meanwhile; no borrow is held. The plug-in let it; refused, it
     // stays where it is.
