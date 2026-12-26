@@ -14,7 +14,7 @@ use ft_common::placement::LAUNCHER_SURFACE;
 use ft_plugin_core::strip::{Act, Button, Icon, Strip};
 use gpui::{
     div, ease_out_quint, hsla, img, linear_color_stop, linear_gradient, point, prelude::*, px, size, Animation, AnimationExt, AnyElement, App, AsyncApp, Bounds, Context, Div, FontWeight, Hsla, ImageSource, ObjectFit, Render, SharedString,
-    Stateful, StyledImage, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    Stateful, StyledImage, Task, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 
 use crate::glass::{self, Backdrop, Glassy};
@@ -190,8 +190,8 @@ pub struct StripWindow {
     line: (usize, SharedString, Option<SharedString>),
     /// The button under the pointer: what it does is said as it is called now.
     over: Option<SharedString>,
-    /// When it is drawn next by itself, and the number of that timer: a sooner one takes its place.
-    due: (Option<Instant>, usize),
+    /// When it is drawn next by itself, and the timer until then. A sooner one takes its place, and that ends it.
+    due: Option<(Instant, Task<()>)>,
     /// What the progress is of. Of another one nothing is held or put elsewhere any more.
     about: About,
     backdrop: Backdrop,
@@ -242,27 +242,23 @@ fn one_line(text: impl Into<SharedString>) -> Div {
 
 impl StripWindow {
     fn new(host: Rc<dyn StripHost>, rounded: Rc<Cell<bool>>) -> StripWindow {
-        StripWindow { host, rounded, slides: Slides::default(), sought: None, line: Default::default(), over: None, due: (None, 0), about: Default::default(), backdrop: Backdrop::default() }
+        StripWindow { host, rounded, slides: Slides::default(), sought: None, line: Default::default(), over: None, due: None, about: Default::default(), backdrop: Backdrop::default() }
     }
 
     /// Draws once more in a moment. A hidden window is not drawn, so nothing goes on there.
     fn tick(&mut self, after: Duration, cx: &mut Context<Self>) {
         let at = cx.background_executor().now() + after;
-        if self.due.0.is_some_and(|due| due <= at) {
+        if self.due.as_ref().is_some_and(|due| due.0 <= at) {
             return;
         }
-        self.due = (Some(at), self.due.1 + 1);
-        let number = self.due.1;
-        cx.spawn(async move |this, cx| {
+        let timer = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(after).await;
             let _ = this.update(cx, |this, cx| {
-                if this.due.1 == number {
-                    this.due.0 = None;
-                    cx.notify();
-                }
+                this.due = None;
+                cx.notify();
             });
-        })
-        .detach();
+        });
+        self.due = Some((at, timer));
     }
 
     /// Where the progress is: where the person holds it, or put it, or as the plug-in has it.

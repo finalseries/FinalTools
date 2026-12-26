@@ -168,7 +168,7 @@ fn nothing_is_drawn_any_more_once_it_is_at_its_end(cx: &mut TestAppContext) {
         cx.executor().advance_clock(Duration::from_millis(500));
         cx.run_until_parked();
     }
-    assert_eq!(view.read_with(cx, |v, _| (v.due.0, v.line.1.to_string())), (None, "专辑".to_string()));
+    assert_eq!(view.read_with(cx, |v, _| (v.due.is_none(), v.line.1.to_string())), (true, "专辑".to_string()));
 }
 
 #[gpui::test]
