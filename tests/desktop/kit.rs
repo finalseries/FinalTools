@@ -676,6 +676,13 @@ fn mouse_at(x: i32, y: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
     i
 }
 
+/// The pointer to (x, y), with no press.
+pub fn point_at(x: i32, y: i32) {
+    quiet_desk();
+    send_raw(&[mouse_at(x, y, MOUSE_EVENT_FLAGS(0))]);
+    std::thread::sleep(Duration::from_millis(30));
+}
+
 pub fn click_at(x: i32, y: i32, right: bool) {
     quiet_desk();
     note(&format!("kit: click at ({x}, {y}) over {}", describe_window(window_at(x, y))));

@@ -228,6 +228,9 @@ fn on_message(which: Which, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         // All of it is its client area, as of the input window.
         WM_NCCALCSIZE if wp.0 != 0 => LRESULT(0),
+        // As low as it is put. The system would keep it as high as a caption, and it would come down over the input window
+        // from half way on.
+        WM_WINDOWPOSCHANGING if which == Which::Strip && FOLD.with(|f| f.get()).is_some() => LRESULT(0),
         // It goes with the input window, whatever asks for it.
         WM_CLOSE => LRESULT(0),
         WM_DPICHANGED => match n.placing {
@@ -461,6 +464,8 @@ fn fold_on() {
     }
     FOLD.with(|f| f.set(Some(fold)));
     put(Which::Strip, Some(fold.at(now)));
+    // As in `glide::step`: the next frame is only told of one that is drawn.
+    refresh();
     glide::draw_now(native(Which::Strip).hwnd);
 }
 

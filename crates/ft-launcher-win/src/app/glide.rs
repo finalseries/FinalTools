@@ -215,6 +215,8 @@ pub(super) fn step() {
     AHEAD.with(|a| a.set(Some((is.0.max(next.0), is.1.max(next.1)))));
     gui::put(at);
     AHEAD.with(|a| a.set(None));
+    // Also where it stands as it did, as on the first: the next frame is only told of one that is drawn.
+    gui::refresh();
     draw_now(handles().input);
 }
 
@@ -225,6 +227,7 @@ pub(super) fn arrive() {
     gui::put(way.to);
     gui::refresh();
     draw_now(handles().input);
+    write_test_state();
 }
 
 /// Draws a window of ours at the size it has just been given, in the same refresh of the screen.
