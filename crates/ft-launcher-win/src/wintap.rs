@@ -61,9 +61,9 @@ impl Kept {
         Kept { tap: self.tap || tap, combination: self.combination || !tap }
     }
 
-    /// One of the presses still has its switch on: `takes` is the combination's, `taps` the Win key's.
-    pub fn wanted(self, takes: bool, taps: bool) -> bool {
-        self.combination && takes || self.tap && taps
+    /// The presses whose own switch is still on: `takes` is the combination's, `taps` the Win key's.
+    pub fn wanted(self, takes: bool, taps: bool) -> Kept {
+        Kept { tap: self.tap && taps, combination: self.combination && takes }
     }
 }
 
@@ -222,10 +222,13 @@ mod tests {
         assert_eq!(combination, Kept { tap: false, combination: true });
         assert_eq!(tap.and(false), Kept { tap: true, combination: true });
         assert_eq!(combination.and(true), tap.and(false));
-        assert!(tap.wanted(false, true) && !tap.wanted(true, false));
-        assert!(combination.wanted(true, false) && !combination.wanted(false, true));
-        assert!(tap.and(false).wanted(true, false) && tap.and(false).wanted(false, true) && !tap.and(false).wanted(false, false));
-        assert!(!Kept::default().wanted(true, true));
+        let both = tap.and(false);
+        assert_eq!(both.wanted(true, true), both);
+        assert_eq!(both.wanted(true, false), combination, "the tap alone is the system's again");
+        assert_eq!(both.wanted(false, true), tap);
+        assert_eq!(both.wanted(false, false), Kept::default());
+        assert_eq!(tap.wanted(true, false), Kept::default());
+        assert_eq!(combination.wanted(false, true), Kept::default());
     }
 
     /// The hook went in while Win was down: what was pressed with it is not known.

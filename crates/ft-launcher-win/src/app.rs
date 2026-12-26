@@ -4392,22 +4392,28 @@ fn on_taken() {
     if summon_refused_by_dialog("the summon hotkey") {
         return;
     }
-    let Some((pressed, tapped, wanted, checked)) = with(|a| {
+    let Some((kept, wanted)) = with(|a| {
         let kept = a.key_hook.as_mut().map(|h| h.take_kept()).unwrap_or_default();
-        let wanted = kept.wanted(taking(a), a.prefs.win_tap_summon);
-        let checked = a.key_hook.is_some().then(|| crate::guard::taken(&a.prefs, HotkeySlot::Summon));
-        (a.table.row(HotkeySlot::Summon).stored, kept.tap, wanted, checked)
+        (kept, kept.wanted(taking(a), a.prefs.win_tap_summon))
     }) else {
         return;
     };
-    if !wanted {
-        // The hook is still in, but the switch this press was kept for went off on the way.
-        log(&format!("hotkeys: {} dropped: switched off", if tapped { "a tap of the Win key" } else { "a press taken back" }));
-        if tapped {
-            win_tapped();
-        }
+    // The hook may still be in though the switch a press was kept for went off on the way. A tap goes back to the system, before
+    // the combination that came after it.
+    let tapped = wanted.tap;
+    if kept.tap && !tapped {
+        win_tapped();
+    }
+    if wanted == crate::wintap::Kept::default() {
+        log("hotkeys: a kept press dropped: switched off on its way");
         return;
     }
+    let Some((pressed, checked)) = with(|a| {
+        let checked = a.key_hook.is_some().then(|| crate::guard::taken(&a.prefs, HotkeySlot::Summon));
+        (a.table.row(HotkeySlot::Summon).stored, checked)
+    }) else {
+        return;
+    };
     if !matches!(checked, Some(ft_prefs_core::dnd::Press::Deliver(_))) {
         log(&format!("hotkeys: {} dropped ({checked:?})", if tapped { "a tap of the Win key".to_string() } else { format!("taken back {}", hotkey_text(pressed)) }));
         if tapped && checked == Some(ft_prefs_core::dnd::Press::Blocked) {
