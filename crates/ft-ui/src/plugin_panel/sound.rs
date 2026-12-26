@@ -186,7 +186,7 @@ mod tests {
     fn a_volume_is_pale_a_muted_one_grey_and_any_other_slider_as_it_was() {
         use ft_prefs_core::palette::{Palette, System, SystemColours};
         use ft_prefs_core::prefs::{Accent, Preset, ThemeMode};
-        use ft_prefs_core::Rgb;
+        use ft_actions_core::tools::Rgb;
         let theme = |mode, high_contrast| Theme::from(Palette::resolve(mode, Accent::Preset(Preset::Blue), System { dark: false, high_contrast, transparency: true }));
         for t in [theme(ThemeMode::Light, None), theme(ThemeMode::Dark, None)] {
             let accent = Hsla::from(t.selected_background);
