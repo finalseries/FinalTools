@@ -1,6 +1,6 @@
 //! User data: user items, aliases, pinned and recent lists, usage history, remembered position.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -81,18 +81,44 @@ impl UserData {
     /// Removes a user item from the catalog, the pinned and the recent areas (REQ-31), and deletes its
     /// aliases and its usage history (the code owner's answer of 2026-12-04).
     pub fn remove_user_item(&mut self, key: &EntryKey) {
-        if !self.user_items.iter().any(|u| EntryKey::for_user_item(&u.path) == *key) {
-            return;
+        self.remove_user_items(&HashSet::from([key.clone()]));
+    }
+
+    /// REQ-426: walk the paths and history once for the whole selection. Only an actual user item can
+    /// take its records with it: a stale key may still have e.g. aliases from an import (REQ-427).
+    pub(crate) fn remove_user_items(&mut self, keys: &HashSet<EntryKey>) -> HashSet<EntryKey> {
+        let mut removed = HashSet::new();
+        if keys.is_empty() {
+            return removed;
         }
-        self.user_items.retain(|u| EntryKey::for_user_item(&u.path) != *key);
-        self.pinned.retain(|k| k != key);
-        self.recents.retain(|k| k != key);
-        self.aliases.remove(key);
-        self.history.totals.remove(key);
-        for m in self.history.by_query.values_mut() {
-            m.remove(key);
+        self.user_items.retain(|u| {
+            let key = EntryKey::for_user_item(&u.path);
+            if !keys.contains(&key) {
+                return true;
+            }
+            removed.insert(key);
+            false
+        });
+        if !removed.is_empty() {
+            self.pinned.retain(|k| !removed.contains(k));
+            self.recents.retain(|k| !removed.contains(k));
+            for key in &removed {
+                self.aliases.remove(key);
+                self.history.totals.remove(key);
+            }
+            self.history.by_query.retain(|_, m| {
+                // A single removal still needs only a lookup even for a very broad query.
+                if removed.len() < m.len() {
+                    for key in &removed {
+                        m.remove(key);
+                    }
+                } else {
+                    m.retain(|k, _| !removed.contains(k));
+                }
+                !m.is_empty()
+            });
         }
-        self.history.by_query.retain(|_, m| !m.is_empty());
+        removed
     }
 
     /// Empty or blank aliases are dropped, and so is one equal to an earlier one after REQ-41 folding (04's D4); an

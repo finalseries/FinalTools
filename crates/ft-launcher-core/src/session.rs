@@ -720,6 +720,10 @@ pub enum Tool {
 pub enum Command {
     AddUserItem { path: String, is_dir: bool },
     RemoveUserItem(EntryKey),
+    /// One pick or drop on the commands page, in input order (04's REQ-426).
+    AddUserItems(Vec<UserItem>),
+    /// The confirmed selection of broken user items (04's REQ-426).
+    RemoveUserItems(HashSet<EntryKey>),
     SetAliases(EntryKey, Vec<String>),
     AddAlias { key: EntryKey, alias: String },
     RemoveAlias { key: EntryKey, alias: String },
@@ -2378,6 +2382,32 @@ impl Session {
         let exists = |s: &Self, k: &EntryKey| s.set.get(k).is_some();
         match c {
             Command::AddUserItem { path, is_dir } => set_changed = self.user.add_user_item(&path, is_dir),
+            Command::AddUserItems(items) => {
+                // The search set already indexes every stored path, even disabled and missing ones.
+                // Keep the first spelling and kind within this pick, just as for successive adds.
+                let mut added = HashSet::new();
+                for item in items {
+                    let key = EntryKey::for_user_item(&item.path);
+                    if !exists(self, &key) && added.insert(key) {
+                        self.user.user_items.push(item);
+                    }
+                }
+                if added.is_empty() {
+                    return;
+                }
+                set_changed = true;
+            }
+            Command::RemoveUserItems(keys) => {
+                let removed = self.user.remove_user_items(&keys);
+                if removed.is_empty() {
+                    return;
+                }
+                self.missing.retain(|k| !removed.contains(k));
+                for p in self.pending.values_mut().filter(|p| removed.contains(&p.key)) {
+                    p.learns = false;
+                }
+                set_changed = true;
+            }
             Command::RemoveUserItem(key) => {
                 self.user.remove_user_item(&key);
                 self.missing.remove(&key);
