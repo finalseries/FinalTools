@@ -601,19 +601,23 @@ fn u06_starts_at_the_same_moment_leave_the_waiting_installer_alone_and_say_nothi
     place_installer(&setup, &bytes);
     write_full_record(&setup, Record { pending: Some(release.to_manifest()), ..Record::default() });
 
-    // This test's mark stands in for a running installer.
-    let running = ft_launcher_win::instance::begin_install(&setup.data).unwrap();
-    let mut child = ChildGuard::spawn(&mut setup.command());
-    assert_eq!(child.wait_for(Duration::from_secs(20)), Some(0), "it ends on its own");
-    assert_eq!(handed(&setup), "", "no second installer");
-    assert_eq!(read_record(&setup).expect("update.json").pending_starts, 0);
-    drop(running);
-
-    let mut both = [ChildGuard::spawn(&mut setup.command()), ChildGuard::spawn(&mut setup.command())];
-    for (i, child) in both.iter_mut().enumerate() {
+    // The start that begins the install gives its mark to this process, which stands in for the installer's.
+    let mut installer = ChildGuard::spawn(std::process::Command::new("cmd").args(["/d", "/c", "set /p x="]).stdin(std::process::Stdio::piped()));
+    let start = || ChildGuard::spawn(setup.command().env("FT_TEST_INSTALLER", installer.0.id().to_string()));
+    let count = || (handed(&setup).matches("install-at-start").count(), read_record(&setup).expect("update.json").pending_starts);
+    for (i, child) in [start(), start()].iter_mut().enumerate() {
         assert_eq!(child.wait_for(Duration::from_secs(20)), Some(0), "start {i} ends on its own, with no dialog");
     }
-    assert!(handed(&setup).contains("install-at-start"), "{}", handed(&setup));
+    assert_eq!(count(), (1, 1), "one installer for both:\n{}", handed(&setup));
+    assert_eq!(start().wait_for(Duration::from_secs(20)), Some(0), "a later start ends, too");
+    assert_eq!(count(), (1, 1), "still one:\n{}", handed(&setup));
+
+    // The installer ends without having brought the new version: the next start tries once more.
+    drop(installer.0.stdin.take());
+    assert!(installer.wait_for(Duration::from_secs(5)).is_some());
+    let mut last = ChildGuard::spawn(&mut setup.command());
+    assert_eq!(last.wait_for(Duration::from_secs(20)), Some(0));
+    assert_eq!(count(), (2, 2), "{}", handed(&setup));
 }
 
 /// A downloaded installer that waited through a session's end (decision 20): the next start installs it before

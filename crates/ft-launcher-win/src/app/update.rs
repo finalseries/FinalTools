@@ -210,15 +210,13 @@ pub(super) fn pending_at_start(opts: &UpdateOptions, data_dir: &Path, data_dir_g
         return false;
     }
     let log_file = installer::log_file(data_dir);
-    // Held over the start of the installer, which keeps its own copy: other starts meanwhile leave it alone.
+    // Held over the start of the installer, then given to it: other starts meanwhile leave it alone.
     let mark = instance::begin_install(data_dir);
-    if mark.is_none() {
-        log("update: the installer could not be marked as running; another start may start it again");
-    }
     #[cfg(not(feature = "desktop-tests"))]
     let started = match ft_update_win::installer::start(&setup, &log_file) {
         Ok(pid) => {
             log(&format!("update: installer {} started at start (process {pid}); it starts the new version", release.version));
+            hand_mark(mark, pid);
             true
         }
         Err(e) => {
@@ -229,9 +227,20 @@ pub(super) fn pending_at_start(opts: &UpdateOptions, data_dir: &Path, data_dir_g
     #[cfg(feature = "desktop-tests")]
     let started = {
         log(&format!("update: installer {} would start at start (test build)", release.version));
+        // The desktop tests' stand-in for the installer's process.
+        if let Some(pid) = std::env::var("FT_TEST_INSTALLER").ok().and_then(|v| v.parse().ok()) {
+            hand_mark(mark, pid);
+        }
         hand_in(data_dir, "install-at-start", &format!("{}\t{}", setup.display(), installer::args(&log_file).join("\t")))
     };
     started
+}
+
+/// The mark of a running installer goes to the installer just started.
+fn hand_mark(mark: Option<instance::Installing>, pid: u32) {
+    if !mark.is_some_and(|m| m.hand_to(pid).is_ok()) {
+        log("update: the installer could not be marked as running; another start may start it again");
+    }
 }
 
 /// Reads `update.json`, places this copy, resumes a waiting installer, and starts the clock with one tick now (the
@@ -667,11 +676,13 @@ fn install(version: &Version, file: &Path, asked: bool) {
     // The plug-ins that run in the background end by themselves, before they are ended with this program.
     super::with(|a| a.plugins.end_all());
     // As at a start: another start while it runs leaves it alone.
-    let _mark = LIVE.with(|l| l.borrow().as_ref().and_then(|live| instance::begin_install(&live.data_dir)));
+    #[cfg(not(feature = "desktop-tests"))]
+    let mark = LIVE.with(|l| l.borrow().as_ref().and_then(|live| instance::begin_install(&live.data_dir)));
     #[cfg(not(feature = "desktop-tests"))]
     let ok = match ft_update_win::installer::start(file, &log_file) {
         Ok(pid) => {
             log(&format!("update: installer {version} started (process {pid}); FinalTools will be closed by it"));
+            hand_mark(mark, pid);
             true
         }
         Err(e) => {

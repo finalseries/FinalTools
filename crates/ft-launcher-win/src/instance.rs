@@ -3,9 +3,12 @@
 use std::path::{Path, PathBuf};
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WPARAM};
-use windows::Win32::Security::SECURITY_ATTRIBUTES;
-use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+use windows::Win32::Foundation::{
+    CloseHandle, DuplicateHandle, GetLastError, DUPLICATE_SAME_ACCESS, ERROR_ALREADY_EXISTS, HANDLE, LPARAM, WPARAM,
+};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenMutexW, OpenProcess, PROCESS_DUP_HANDLE, SYNCHRONIZATION_SYNCHRONIZE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW,
 };
@@ -141,18 +144,25 @@ fn install_name(data_dir: &Path) -> HSTRING {
     HSTRING::from(format!(r"Local\FinalTools.installing.{}", tag(data_dir)))
 }
 
-/// Marks that an installer which starts FinalTools at its end is about to run. The handle is inheritable: a process
-/// that `std::process::Command` starts while it is held gets its own copy, so the mark stands for as long as the
-/// installer runs, however it ends (`an_install_is_marked_for_as_long_as_its_installer_runs`). Dropped by the caller
-/// once the installer is started.
-pub fn begin_install(data_dir: &Path) -> Option<Instance> {
-    let inheritable = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: std::ptr::null_mut(),
-        bInheritHandle: true.into(),
-    };
-    // SAFETY: creating or opening a named mutex; the attributes outlive the call and `Instance` closes the handle.
-    unsafe { CreateMutexW(Some(&inheritable), false, &install_name(data_dir)) }.ok().map(Instance)
+/// The mark that an installer which starts FinalTools at its end runs, held by this process until it is handed over.
+pub struct Installing(Instance);
+
+/// Marks the installer about to be started. This process alone holds the mark: no process it starts inherits it.
+pub fn begin_install(data_dir: &Path) -> Option<Installing> {
+    // SAFETY: creating or opening a named mutex; `Instance` closes the handle.
+    unsafe { CreateMutexW(None, false, &install_name(data_dir)) }.ok().map(|h| Installing(Instance(h)))
+}
+
+impl Installing {
+    /// Gives the mark to the installer, process `pid`: it stands for as long as that process runs, however it ends.
+    pub fn hand_to(self, pid: u32) -> windows::core::Result<()> {
+        // SAFETY: the target's handle is closed here; the copy made in it is closed by the system as it ends.
+        unsafe {
+            let installer = Instance(OpenProcess(PROCESS_DUP_HANDLE, false, pid)?);
+            let mut copy = HANDLE::default();
+            DuplicateHandle(GetCurrentProcess(), self.0 .0, installer.0, &mut copy, 0, false, DUPLICATE_SAME_ACCESS)
+        }
+    }
 }
 
 /// Whether an installer marked by [`begin_install`] still runs.
@@ -201,24 +211,25 @@ mod tests {
         assert!(began.elapsed() < HANDOVER_WAIT / 2);
     }
 
-    /// The mark stands for as long as the process started under it, not the one that made it.
+    /// The mark stands for as long as the process it was given to, and no other process keeps it.
     #[test]
     fn an_install_is_marked_for_as_long_as_its_installer_runs() {
+        // Stands in for a process of ours: it ends when its input does.
+        let start = || Command::new("cmd").args(["/d", "/c", "set /p x="]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let end = |mut child: std::process::Child| {
+            drop(child.stdin.take());
+            child.wait().unwrap();
+        };
         let dir = folder("installing");
         assert!(!installing(&dir));
         let mark = begin_install(&dir).unwrap();
-        // Stands in for the installer: it ends when its input does.
-        let mut installer = Command::new("cmd").args(["/d", "/c", "set /p x="]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
-        drop(mark);
+        let installer = start();
+        let unrelated = start();
+        mark.hand_to(installer.id()).unwrap();
         assert!(installing(&dir), "the installer holds the mark");
         assert!(!installing(&folder("another")), "of its own data folder alone");
-        drop(installer.stdin.take());
-        installer.wait().unwrap();
-        // A process another test started at the same moment may have a copy too, until it ends.
-        let end = Instant::now() + Duration::from_secs(10);
-        while installing(&dir) && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(!installing(&dir), "it goes with the installer");
+        end(installer);
+        assert!(!installing(&dir), "it goes with the installer, whatever else was started meanwhile");
+        end(unrelated);
     }
 }
