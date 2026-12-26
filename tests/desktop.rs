@@ -448,7 +448,7 @@ mod quiet {
     use ft_launcher_core::persist::{encode_user_data, USER_DATA_FILE};
     use ft_launcher_core::user::UserData;
     use ft_launcher_win::windows::Win32::Foundation::HWND;
-    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_WIN, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_F15, VK_LWIN, VK_RWIN};
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_WIN, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_F13, VK_F23, VK_LWIN, VK_RWIN};
     use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{IsWindow, WM_APP};
     use ft_prefs_core::groups::Group;
     use std::collections::BTreeMap;
@@ -765,6 +765,13 @@ mod quiet {
         }
     }
 
+    /// A key that no keyboard has and that no program has registered with Win: pressed with Win, it does nothing to the desk.
+    fn unused_with_win() -> VIRTUAL_KEY {
+        // SAFETY: a hotkey of this thread, given back at once.
+        let free = |vk: &u16| unsafe { RegisterHotKey(None, 2, MOD_WIN, u32::from(*vk)).and_then(|()| UnregisterHotKey(None, 2)) }.is_ok();
+        VIRTUAL_KEY((VK_F13.0..=VK_F23.0).find(free).expect("a key from F13 to F23 that is free with Win"))
+    }
+
     const TAP_ON: &str = r#"{"win_tap_summon":true}"#;
     const TAP_ON_NOTHING: &str = r#"{"win_tap_summon":true,"fullscreen_win_tap":"nothing"}"#;
 
@@ -817,7 +824,7 @@ mod quiet {
         l.quit_clean();
     }
 
-    /// K-436, with keys that do nothing to the desk: Win with another key (F15, which no keyboard has) and Win with Ctrl held
+    /// K-436, with keys that do nothing to the desk: Win with another key ([`unused_with_win`]) and Win with Ctrl held
     /// before are no tap; the tap after them is one. Win+E and Win+L are for a person to try.
     #[test]
     fn k436_win_with_another_key_is_no_tap() {
@@ -828,7 +835,7 @@ mod quiet {
         let l = on(&setup, TAP_ON);
         front_editor_if_needed();
         let before = shows(&l, &setup);
-        for (first, second) in [(VK_LWIN, VK_F15), (VK_CONTROL, VK_LWIN)] {
+        for (first, second) in [(VK_LWIN, unused_with_win()), (VK_CONTROL, VK_LWIN)] {
             send_keys(&[key_input(first, false)]);
             std::thread::sleep(Duration::from_millis(30));
             press(second);
@@ -985,11 +992,12 @@ mod quiet {
         start_stays_closed("REQ-414");
         // A main key that another program registered does not reach the field, which sees Win alone; the hook knows better.
         {
-            let _other = Registered::start(MOD_WIN, VK_F15);
+            let main = unused_with_win();
+            let _other = Registered::start(MOD_WIN, main);
             for _ in 0..2 {
                 send_keys(&[key_input(VK_LWIN, false)]);
                 std::thread::sleep(Duration::from_millis(30));
-                press(VK_F15);
+                press(main);
                 send_keys(&[key_input(VK_LWIN, true)]);
                 query(&l, &setup, "a main key that is taken", |m| says(m, text::MODIFIERS_ONLY) && !says(m, text::WIN_ALONE) && is(m, "recording", "1"));
             }
