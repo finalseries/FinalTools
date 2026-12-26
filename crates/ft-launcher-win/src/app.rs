@@ -4267,12 +4267,16 @@ fn key_hook_aim(block: ft_prefs_core::dnd::Block) {
 
 /// The hook in or out. It takes the summon back while that switch is on and the summon's combination is ours or another
 /// program's. Ours too: a program that takes it by a hook of its own leaves the registration here as it is. It is in for the Win
-/// key as well, while that switch is on or a hotkey field records. Whether it takes the combination is the next evaluation's to
-/// say; a tap of the Win key is kept over every program, and [`win_tapped`] asks which it is, so that is settled here at once.
+/// key as well, while that switch is on or a hotkey field records. When it is to take the combination is the next evaluation's
+/// to say, that it is not to any more is settled here at once; a tap of the Win key is kept over every program, and [`win_tapped`] asks which it is, so that is settled here as well.
 fn key_hook_follow() {
     key_hook_in_or_out();
     with(|a| {
         if let Some(h) = &mut a.key_hook {
+            if !h.takes {
+                // In for the Win key alone: the combination is its holder's again.
+                h.want(None);
+            }
             h.keep_taps(crate::takeback::Taps::when(RECORDS.get(), a.prefs.win_tap_summon));
         }
     });
