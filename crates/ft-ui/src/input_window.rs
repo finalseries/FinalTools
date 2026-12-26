@@ -2223,7 +2223,7 @@ mod tests {
     }
 
     fn slider(id: &str, value: i32, enabled: bool) -> Node {
-        node(id, Kind::Slider { value, min: 0, max: 100, step: 1, shown: true, unit: "%".into(), enabled })
+        node(id, Kind::Slider { value, min: 0, max: 100, step: 1, shown: true, unit: "%".into(), enabled, sounds: None })
     }
 
     /// One of every component: the panel of the tests.
@@ -2547,7 +2547,7 @@ mod tests {
         let dial = |id: &str, buttons| pui::Dial { id: id.into(), rings: vec![Ring { value: 40, level: Level::Warning }], title: "x".into(), value: "40".into(), buttons, ..pui::Dial::default() };
         let tree = |n: usize| {
             let dials = [dial("a", vec![button("use", true, glow(3, GlowLook::Stripes))]), dial("b", vec![button("use", false, glow(2, GlowLook::Dust))]), dial("c", vec![button("no", true, glow(1, GlowLook::Fuse)), button("use", true, None)])];
-            Tree { root: node("d", Kind::Dials { dials: dials[..n].to_vec() }) }
+            Tree { root: node("d", Kind::Dials { dials: dials[..n].to_vec(), stays: false }) }
         };
         let press = |dial: &str, button: &str| PanelEvent::Component(pui::Event::RowButton { list: "d".into(), row: dial.into(), button: button.into() });
         let host = PanelHost::open(tree(3));
@@ -2583,7 +2583,7 @@ mod tests {
         let button = |id: &str| pui::DialButton { id: id.into(), label: long.clone(), enabled: true, strong: false, glow: Some(Glow { step: 3, left: 9, of: 72, look: GlowLook::Stripes }) };
         let dial = |id: &str| pui::Dial { id: id.into(), title: "x".into(), lines: vec![pui::DialLine { left: "左".into(), right: long.clone(), level: Default::default() }], buttons: vec![button("a"), button("b")], ..pui::Dial::default() };
         for n in 1..=3 {
-            let host = PanelHost::open(Tree { root: node("d", Kind::Dials { dials: ["p", "q", "r"][..n].iter().map(|id| dial(id)).collect() }) });
+            let host = PanelHost::open(Tree { root: node("d", Kind::Dials { dials: ["p", "q", "r"][..n].iter().map(|id| dial(id)).collect(), stays: false }) });
             let (_shared, view, window) = panel_window(cx, host);
             let drawn = |id: &str, cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap();
             let card = drawn("d/p", cx);
@@ -2602,7 +2602,7 @@ mod tests {
     #[gpui::test]
     fn a_ring_is_its_component_s(cx: &mut TestAppContext) {
         use ft_plugin_core::protocol::{Level, Ring};
-        let dials = |id: &str, names: std::ops::Range<usize>, value| node(id, Kind::Dials { dials: names.map(|k| pui::Dial { id: k.to_string(), title: "x".into(), rings: vec![Ring { value, level: Level::Info }; 2], ..pui::Dial::default() }).collect() });
+        let dials = |id: &str, names: std::ops::Range<usize>, value| node(id, Kind::Dials { dials: names.map(|k| pui::Dial { id: k.to_string(), title: "x".into(), rings: vec![Ring { value, level: Level::Info }; 2], ..pui::Dial::default() }).collect(), stays: false });
         let tree = |children| Some(Rc::new(Tree { root: node("root", Kind::Column { children }) }));
         let host = PanelHost::open(Tree { root: node("none", Kind::Divider) });
         *host.tree.borrow_mut() = tree((0..7).map(|k| dials(&format!("d{k}"), 0..5, 10 * k as u8)).collect());
@@ -2772,7 +2772,7 @@ mod tests {
         assert_eq!(host.told(), [slid(50, false), slid(50, true)]);
 
         // A number between two steps stays until the thumb goes to a side.
-        let coarse = Kind::Slider { value: 3, min: 0, max: 7, step: 50, shown: false, unit: String::new(), enabled: true };
+        let coarse = Kind::Slider { value: 3, min: 0, max: 7, step: 50, shown: false, unit: String::new(), enabled: true, sounds: None };
         *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("root", Kind::Column { children: vec![node("a", coarse)] }) }));
         redraw(cx, &view, window);
         // With no number beside it, its track is longer.
@@ -2788,7 +2788,7 @@ mod tests {
         assert_eq!(host.told(), [slid(0, false), slid(0, true)]);
 
         // Its number comes out beside it, which makes the track shorter, while the pointer stays where it is.
-        let alone = |shown| Tree { root: node("root", Kind::Column { children: vec![node("a", Kind::Slider { value: 20, min: 0, max: 100, step: 1, shown, unit: String::new(), enabled: true })] }) };
+        let alone = |shown| Tree { root: node("root", Kind::Column { children: vec![node("a", Kind::Slider { value: 20, min: 0, max: 100, step: 1, shown, unit: String::new(), enabled: true, sounds: None })] }) };
         *host.tree.borrow_mut() = Some(Rc::new(alone(false)));
         redraw(cx, &view, window);
         let middle = track("a", cx).center();
@@ -2820,7 +2820,7 @@ mod tests {
         assert_eq!(host.told(), [slid(30, false), slid(30, true), of_b(false), of_b(true)]);
 
         // Beside the round thumb, a little lower than its middle, is the track.
-        let fine = node("a", Kind::Slider { value: 500, min: 0, max: 1000, step: 1, shown: false, unit: String::new(), enabled: true });
+        let fine = node("a", Kind::Slider { value: 500, min: 0, max: 1000, step: 1, shown: false, unit: String::new(), enabled: true, sounds: None });
         *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("root", Kind::Column { children: vec![fine] }) }));
         redraw(cx, &view, window);
         let middle = track("a", cx).center();
@@ -2831,7 +2831,7 @@ mod tests {
 
         // The slider goes no further than here any more: it is where the plug-in has it, which hears of no number the
         // person did not choose.
-        let to = |max| Tree { root: node("root", Kind::Column { children: vec![node("a", Kind::Slider { value: 0, min: 0, max, step: 1, shown: true, unit: "%".into(), enabled: true })] }) };
+        let to = |max| Tree { root: node("root", Kind::Column { children: vec![node("a", Kind::Slider { value: 0, min: 0, max, step: 1, shown: true, unit: "%".into(), enabled: true, sounds: None })] }) };
         *host.tree.borrow_mut() = Some(Rc::new(to(100)));
         redraw(cx, &view, window);
         cx.simulate_mouse_down(place(0.0), MouseButton::Left, none);
@@ -2844,7 +2844,7 @@ mod tests {
         assert_eq!(host.told(), []);
 
         // On a long scale the number is exact to the step: 90 of 100 units along.
-        let long = node("a", Kind::Slider { value: 0, min: 0, max: 2_000_000_000, step: 1, shown: false, unit: String::new(), enabled: true });
+        let long = node("a", Kind::Slider { value: 0, min: 0, max: 2_000_000_000, step: 1, shown: false, unit: String::new(), enabled: true, sounds: None });
         *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("root", Kind::Column { children: vec![long] }) }));
         redraw(cx, &view, window);
         let long = track("a", cx);
@@ -2861,7 +2861,7 @@ mod tests {
         assert_eq!(host.told(), [slid(further, false), slid(exact, false), slid(exact, true)]);
 
         // From a number between two steps it goes the pointer's way or stays, never the other.
-        let between = node("a", Kind::Slider { value: 70, min: 0, max: 100, step: 30, shown: false, unit: String::new(), enabled: true });
+        let between = node("a", Kind::Slider { value: 70, min: 0, max: 100, step: 30, shown: false, unit: String::new(), enabled: true, sounds: None });
         *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("root", Kind::Column { children: vec![between] }) }));
         redraw(cx, &view, window);
         let long = track("a", cx);
@@ -2935,7 +2935,7 @@ mod tests {
     /// The longest numbers and units beside sliders that share a row leave each a track to be dragged on.
     #[gpui::test]
     fn a_slider_with_little_room_still_has_its_track(cx: &mut TestAppContext) {
-        let long = |id: &str| node(id, Kind::Slider { value: i32::MIN, min: i32::MIN, max: i32::MAX, step: 1, shown: true, unit: "WWWWWWWW".into(), enabled: true });
+        let long = |id: &str| node(id, Kind::Slider { value: i32::MIN, min: i32::MIN, max: i32::MAX, step: 1, shown: true, unit: "WWWWWWWW".into(), enabled: true, sounds: None });
         let host = PanelHost::open(Tree { root: node("root", Kind::Row { children: ["a", "b", "c", "d", "e", "f", "g", "h"].map(long).to_vec() }) });
         let (_shared, view, window) = panel_window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
@@ -2954,7 +2954,7 @@ mod tests {
     #[gpui::test]
     fn sliders_with_no_room_go_under_the_others(cx: &mut TestAppContext) {
         let ids: Vec<String> = (0..60).map(|i| format!("s{i}")).collect();
-        let row = |id: &str, of: &[String]| node(id, Kind::Row { children: of.iter().map(|i| node(i, Kind::Slider { value: 50, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true })).collect() });
+        let row = |id: &str, of: &[String]| node(id, Kind::Row { children: of.iter().map(|i| node(i, Kind::Slider { value: 50, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true, sounds: None })).collect() });
         for root in [row("root", &ids), node("root", Kind::Row { children: vec![row("one", &ids[..29]), row("two", &ids[29..])] })] {
             let host = PanelHost::open(Tree { root });
             let (_shared, view, window) = panel_window(cx, host.clone());

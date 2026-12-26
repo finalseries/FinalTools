@@ -38,3 +38,5 @@
 {"event":{"kind":"entered","text":"x"}}
 {"id":"a","kind":"window","window":7,"height":240,"back":true,"keys":true}
 {"event":{"kind":"key","key":"l","ctrl":true,"alt":true,"shift":true,"win":true,"held":true}}
+{"id":"a","kind":"slider","value":1,"min":0,"max":2,"step":1,"shown":true,"unit":"%","enabled":false,"sounds":40}
+{"id":"a","kind":"dials","dials":[{"id":"d","title":"x"}],"stays":true}

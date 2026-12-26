@@ -257,7 +257,7 @@ fn node_height(node: &Node, list_rows: usize) -> f32 {
             let rows = tiles.len().div_ceil(usize::from(*columns).max(1)) as f32;
             (rows * (TILE_HEIGHT + GAP) - GAP).max(0.0)
         }
-        Kind::Dials { dials } => dials::height(dials),
+        Kind::Dials { dials, .. } => dials::height(dials),
         Kind::List { rows } => rows.len().clamp(1, list_rows) as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER,
         Kind::Progress { .. } => PROGRESS_HEIGHT,
         Kind::Window { height, .. } => *height as f32 - 2.0 * PAD,
@@ -333,7 +333,7 @@ fn collect_focusable(node: &Node, out: &mut Vec<String>) {
         Kind::Choice { enabled: true, .. } | Kind::Toggle { enabled: true, .. } | Kind::Select { enabled: true, .. } => out.push(node.id.clone()),
         Kind::List { rows } if !rows.is_empty() => out.push(node.id.clone()),
         Kind::Gallery { tiles, .. } if !tiles.is_empty() => out.push(node.id.clone()),
-        Kind::Dials { dials } => out.extend(dials::buttons(&node.id, dials)),
+        Kind::Dials { dials, .. } => out.extend(dials::buttons(&node.id, dials)),
         Kind::Picture { spots, .. } => out.extend(spots.iter().map(|s| tile_of(&node.id, &s.id))),
         _ => {}
     }
@@ -352,7 +352,7 @@ pub(crate) fn first_slider(node: &Node) -> Option<&str> {
 pub(crate) fn glows(node: &Node, still: bool) -> Option<std::time::Duration> {
     match &node.kind {
         Kind::Column { children } | Kind::Row { children } => children.iter().filter_map(|c| glows(c, still)).min(),
-        Kind::Dials { dials } => dials.iter().flat_map(|d| &d.buttons).filter(|b| b.enabled).filter_map(|b| crate::glow::pace(b.glow, still)).min(),
+        Kind::Dials { dials, .. } => dials.iter().flat_map(|d| &d.buttons).filter(|b| b.enabled).filter_map(|b| crate::glow::pace(b.glow, still)).min(),
         _ => None,
     }
 }
@@ -1385,7 +1385,7 @@ impl Panel {
                 *animate |= tiles.iter().any(|t| t.state == TileState::Busy);
                 self.gallery(&node.id, tiles, *columns, chosen, scene, host, look, window, cx)
             }
-            Kind::Dials { dials } => self.dials(&node.id, dials, scene, host, look, window, cx, animate),
+            Kind::Dials { dials, .. } => self.dials(&node.id, dials, scene, host, look, window, cx, animate),
             Kind::List { rows } => self.list(&node.id, rows, scene, host, look, window, cx),
             Kind::Progress { value } => {
                 let track = div().w_full().h(px(PROGRESS_HEIGHT)).relative().rounded_full().overflow_hidden().bg(t.blank);
@@ -1903,7 +1903,7 @@ fn collect(node: &Node, fields: &mut FieldSpecs, lists: &mut HashMap<String, Vec
         }
         Kind::Button { enabled: true, .. } | Kind::Choice { enabled: true, .. } | Kind::Toggle { enabled: true, .. } | Kind::Select { enabled: true, .. } => buttons.push(node.id.clone()),
         Kind::Gallery { tiles, .. } if !tiles.is_empty() => buttons.push(node.id.clone()),
-        Kind::Dials { dials } => buttons.extend(dials::buttons(&node.id, dials)),
+        Kind::Dials { dials, .. } => buttons.extend(dials::buttons(&node.id, dials)),
         Kind::Picture { spots, .. } => buttons.extend(spots.iter().map(|s| tile_of(&node.id, &s.id))),
         _ => {}
     }

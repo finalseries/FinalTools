@@ -4,7 +4,7 @@
 
 use std::f32::consts::TAU;
 
-use ft_plugin_core::protocol::{Glow, Level, Ring};
+use ft_plugin_core::protocol::{GaugeCard, Glow, Level, Ring};
 use gpui::{canvas, div, img, point, prelude::*, px, size, Bounds, BoxShadow, Div, FontWeight, Hsla, ImageSource, LineCap, PathBuilder, PathStyle, Pixels, Point, SharedString, StrokeOptions, TextRun, Window};
 
 use crate::glass::ROW_RADIUS;
@@ -37,6 +37,8 @@ pub struct Gauge {
     pub text: String,
     pub badge: String,
     pub glow: Option<Glow>,
+    /// What it says while the pointer is on it, one thing under another; `text` says it where there is none.
+    pub card: Option<GaugeCard>,
 }
 
 /// How wide `n` of them are together.

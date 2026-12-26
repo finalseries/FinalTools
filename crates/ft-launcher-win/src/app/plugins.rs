@@ -1719,7 +1719,7 @@ impl PluginLoop {
         // They are the plug-in's, whatever panel is open. Of several the last, before any icon is decoded.
         let newest = actions.extract_if(.., |a| matches!(a, Action::Gauges(_))).last();
         if let Some(Action::Gauges(gauges)) = newest.filter(|_| self.status.run != 0 && !self.closing) {
-            let gauges = gauges.into_iter().map(|(g, icon)| Gauge { plugin: self.id.to_string(), icon: small_picture(&icon, MAX_GAUGE_SIDE), rings: g.rings, text: g.text, badge: g.badge, glow: g.glow }).collect();
+            let gauges = gauges.into_iter().map(|(g, icon)| Gauge { plugin: self.id.to_string(), icon: small_picture(&icon, MAX_GAUGE_SIDE), rings: g.rings, text: g.text, badge: g.badge, glow: g.glow, card: g.card }).collect();
             if self.status.gauges.lock().unwrap_or_else(PoisonError::into_inner).replace(gauges).is_none() {
                 (self.wake)();
             }
@@ -3323,7 +3323,7 @@ fn collect_pictures(node: &Node, f: &mut dyn FnMut(pui::Picture)) {
         Kind::Picture { picture, .. } | Kind::Icon { picture } => f(*picture),
         Kind::List { rows } => rows.iter().filter_map(|r| r.icon).for_each(&mut *f),
         Kind::Gallery { tiles, .. } => tiles.iter().filter_map(|t| t.picture).for_each(&mut *f),
-        Kind::Dials { dials } => dials.iter().filter_map(|d| d.icon).for_each(&mut *f),
+        Kind::Dials { dials, .. } => dials.iter().filter_map(|d| d.icon).for_each(&mut *f),
         _ => {}
     }
 }
@@ -3997,7 +3997,7 @@ mod panel_tests {
     /// went, its field became something else, or its drop zone went (no file is handed over then).
     #[test]
     fn an_event_that_no_longer_fits_the_tree_is_dropped() {
-        let slider = |max, enabled| Kind::Slider { value: 0, min: 0, max, step: 1, shown: false, unit: String::new(), enabled };
+        let slider = |max, enabled| Kind::Slider { value: 0, min: 0, max, step: 1, shown: false, unit: String::new(), enabled, sounds: None };
         let slid = |value| pui::Event::Slid { id: "s".into(), value, done: true };
         let one = |enabled| Tree { root: node("s", slider(50, enabled)) };
         let line = Tree { root: node("s", Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }) };
@@ -4103,7 +4103,7 @@ mod panel_tests {
     /// A slider dragged while the plug-in is at work: the numbers do not pile up, and the last ones get there.
     #[test]
     fn a_dragged_sliders_numbers_do_not_pile_up() {
-        let slider = |id: &str| node(id, Kind::Slider { value: 0, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true });
+        let slider = |id: &str| node(id, Kind::Slider { value: 0, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true, sounds: None });
         let tree = move || node("root", Kind::Column { children: vec![slider("a"), slider("b")] });
         let (begun, at_work) = std::sync::mpsc::channel();
         let (go_on, wait) = std::sync::mpsc::channel::<()>();

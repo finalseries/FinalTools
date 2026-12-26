@@ -109,7 +109,7 @@ fn ring_of(id: &str, dial: &str, k: usize) -> String {
 pub(super) fn rings_under(node: &ui::Node, out: &mut HashSet<String>) {
     match &node.kind {
         ui::Kind::Column { children } | ui::Kind::Row { children } => children.iter().for_each(|c| rings_under(c, out)),
-        ui::Kind::Dials { dials } => out.extend(dials.iter().flat_map(|d| (0..d.rings.len()).map(|k| ring_of(&node.id, &d.id, k)))),
+        ui::Kind::Dials { dials, .. } => out.extend(dials.iter().flat_map(|d| (0..d.rings.len()).map(|k| ring_of(&node.id, &d.id, k)))),
         _ => {}
     }
 }
