@@ -348,7 +348,9 @@ impl Panel {
             let (host, id, action) = (host.clone(), id.to_string(), first.id.clone());
             move |_: &ClickEvent, _: &mut Window, _: &mut App| host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Acted { id: id.clone(), action: action.clone() })))
         });
-        let main = footer::part(named("action"), &first.label, FIRST_KEYS, colour.into(), t, press).child(recorder(self.drawn.clone(), tile_of(id, &first.id)));
+        // A talk is asked from the box, over and over: there it says the key that does it there.
+        let keys = if tree.chat().is_some() && self.box_focus.is_focused(window) { "Enter" } else { FIRST_KEYS };
+        let main = footer::part(named("action"), &first.label, keys, colour.into(), t, press).child(recorder(self.drawn.clone(), tile_of(id, &first.id)));
         let mut out = vec![main.into_any_element()];
         if actions.len() > 1 {
             let (of, all) = (id.to_string(), tree.clone());

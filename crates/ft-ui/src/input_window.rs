@@ -673,8 +673,14 @@ impl InputWindow {
     /// Takes what the host left in the shared state, then draws again.
     fn apply_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = self.shared.pending_text.borrow_mut().take() {
-            self.field.update(cx, |f, cx| f.set_text(&text, cx));
             self.cards.clear();
+            let mut rest = None;
+            if self.field.read(cx).has_lines() {
+                let (long, short) = cards::Pasted::default().split(&text);
+                long.into_iter().for_each(|text| self.cards.add(text, &short));
+                rest = self.cards.shows().then_some(short);
+            }
+            self.field.update(cx, |f, cx| f.set_text(rest.as_ref().unwrap_or(&text), cx));
             // What a panel is opened with is told to its plug-in as entered.
             self.entered = true;
             self.shared.composing.set(false);

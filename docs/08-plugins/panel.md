@@ -89,6 +89,22 @@ units wide and as high as the panel, and stays there while the column beside it 
 talks of a chat. A column with another id is another of them and is shown from its top. A click on a row
 gives the focus to the input box, since what is typed next is for what the row brought. In a panel that is not large, and in a program before this one, the two are drawn as in any other row.
 
+**A talk.** A large panel whose tree has a `chat` (`design.md`, section 3) is drawn as one (`plugin_panel/chat.rs`, `plugin_panel/chat/sky.rs`).
+
+- The whole window, with the input row and the bar at the bottom, is in the colours of the one that is chosen, four soft lights drifting on them.
+  Its texts are dark whatever the person's theme is (`Theme::talk`).
+- The list is at the side, 236 units wide, under the input row: one line for each row, with its icon or, where it has none, a pencil. The
+  subtitle and what is at the right of a row are not shown.
+- Before anything is asked the chosen sign stands large in the middle, the others beside it, and under it its name, the model and whatever else is in the column.
+  Once something was asked the name and the model stand over the talk, the signs small at the right, each always in the same place.
+- The questions are in bubbles at the right. One of more than six lines or 280 characters is cut short, with 展开 under it. The last one is brought to the top of what is seen when it is asked and when its talk is opened.
+- What is in the column and in none of the turns is under the talk, over the bar, and does not scroll with it.
+
+What moves: when another is chosen its colours come over the window from the side it is on, in 0.76 seconds, with sparks along the way, and its sign turns into the middle; a row that is
+of another only fades to its colours. A question that is taken opens a ring of light from the middle. While an answer comes light runs around the window's edge, and new words come up from pale.
+While only the lights drift there are 15 pictures a second, while an answer comes 30, and as many as the screen has while something is on its way.
+After 45 seconds without a key or the pointer the lights come to rest and nothing is drawn until there is something new. With 动画效果 off in Windows nothing moves and the colours only change; in high contrast there are no colours.
+
 ## 3. Keyboard and focus
 
 The focus is GPUI's own. The input box, the enabled buttons, sliders, choices, selects and toggles, the text fields and areas, the lists with rows and the galleries with tiles are the stops,
@@ -183,6 +199,13 @@ after keystrokes.
 
 ## 5. The input window
 
+- **Line breaks.** The box has one line, and is the plug-in's with many once one is open whose manifest says `lines`. It grows
+  with its text to six lines and scrolls for more, and what is under it moves down. Shift+Enter puts a break in. Up and Down
+  are the box's while there is a line to go to, and leave it after that. A pasted text of ten lines or more, or of a
+  thousand characters or more, stands under the lines as a card (粘贴的文字 · 1,240 字): a press on it puts the text in the box, its × or Backspace in an
+  empty box takes it away. There are at most six cards, and 400,000 bytes in all; more is refused with a line that says so. The plug-in is told the
+  cards and then what is typed, with an empty line between, as one input (`input_window/cards.rs`). What is pasted before the plug-in is open is in
+  one line to look at, and the box remembers its breaks: the plug-in gets them if it says `lines`, and blanks in their place if not.
 - **Rows.** While no panel is open, the first typed word is compared with every plug-in's keywords (without case).
   A keyword the word begins puts the plug-in's row at the top of the result area, its name as the name and
   `插件 · <keyword>` under it with the typed part marked; the plug-in's icon where an entry's is. The plug-ins whose

@@ -42,6 +42,7 @@ window did: the history preview's info line, and with it the room a picture is f
 | Store and plug-in pages | Rows on the ground with a hairline between, the facts on a raised card. What asks first is an opaque card over a veil, since its texts may lie on nothing else; so are the words under a screenshot made large |
 | Notice | Rounded by the system |
 | Installer | New (`ft-ui`, `setup_window.rs`): the steps in a column on the ground, the one in hand a pill; plug-ins and hotkeys on raised cards. Three coloured lights lie under the ground, where whatever is behind the window is, so section 3 covers them; without glass there are none |
+| A panel that is a talk | No glass: the ground has the colours of whom is asked (`docs/08-plugins/panel.md`, section 2). A test puts each text on every mixture of two such colours, with and without the veil at the side |
 
 Not changed: the menus, the prompts and the small tools (Win32, `docs/07-gpui`, section 3) and the screenshot
 helper's own windows. They follow the theme's colours as before. The capture screen has since got a glass of its own:

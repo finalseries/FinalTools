@@ -93,7 +93,7 @@ impl Pasted {
         })
     }
 
-    /// The long ones of these that are in `text`, and what else is.
+    /// The long ones of these that are in `text`, and what else is, unless that is long itself.
     pub(super) fn split(&self, text: &str) -> (Vec<String>, String) {
         let (mut long, mut rest) = (Vec::new(), text.to_string());
         for (_, was) in &self.0 {
@@ -102,6 +102,9 @@ impl Pasted {
                 rest = rest.replacen(was, "", 1).trim().to_string();
                 long.push(was.to_string());
             }
+        }
+        if crate::text_field::is_long(&rest) {
+            long.push(std::mem::take(&mut rest));
         }
         (long, rest)
     }
@@ -253,5 +256,8 @@ mod tests {
         let long: String = (0..12).map(|i| format!("{i}\n")).collect();
         let pasted = Pasted(vec![(long.replace('\n', " "), long.clone())]);
         assert_eq!(pasted.split(&pasted.restore(&format!("看看 {}", long.replace('\n', " ")))), (vec![long.trim_end().to_string()], "看看".into()));
+        // It came from somewhere else, or was written before.
+        assert_eq!(Pasted::default().split(&long), (vec![long.clone()], String::new()));
+        assert_eq!(Pasted::default().split("短"), (Vec::new(), "短".into()));
     }
 }
