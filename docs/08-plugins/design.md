@@ -320,7 +320,7 @@ At most one in a tree. The parts it names stand in the column itself, not deeper
 | `faces` | One for each of its options, in their order: `{ option, picture, colours }`. `picture` is a square sign for a light ground; `colours` is `{ ground, lights, edge }`, each colour three numbers from 0 to 255: the ground, four lights that drift on it, four that run around the window while an answer comes. The program makes a ground or a light on which its texts could not be read lighter |
 | `model` | The `select` of the model, or empty |
 | `groups` | `[{ from, label }]` (up to 32), names over rows of the list at the side, in the rows' order; `from` is the first row under it |
-| `open`, `waiting` | The row of the talk that is shown, and those that are being answered |
+| `open`, `waiting` | The row of the talk that is shown, and those that are being answered. Without a list at the side these two and `groups` are empty |
 | `turns` | `[{ question, answer }]`, the oldest first: a `text`, and the ids of what is the answer. `question` is empty for what stands between two turns and nobody asked |
 | `begins` | Nothing was asked yet |
 | `busy` | The last turn is being answered |
