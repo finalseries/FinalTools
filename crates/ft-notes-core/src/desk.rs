@@ -391,8 +391,8 @@ impl Desk {
     }
 
     fn forget_indexes(&mut self) {
-        let library = self.notes.library();
-        self.indexes.retain(|id, _| library.head(*id).is_some());
+        // Notes keeps the contents by id, including those in Trash. Looking up each head scans the whole list.
+        self.indexes.retain(|id, _| self.notes.lines(*id).is_some());
     }
 
     // ---- The note shown ----
@@ -742,4 +742,56 @@ fn index_of<'a>(
 ) -> &'a mut Index {
     let made = || Index::new(notes.lines(id).unwrap_or_default());
     indexes.entry(id).or_insert_with(made)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::TRASH_DAYS;
+    use std::cell::Cell;
+
+    #[test]
+    fn cleanup_keeps_only_existing_indexes_of_surviving_notes() {
+        let next = Cell::new(0_u128);
+        let mut desk = Desk::new(
+            move || {
+                next.set(next.get() + 1);
+                next.get().to_le_bytes()
+            },
+            None,
+        );
+        let now = Now { date: 1, tick: 0 };
+        let later = Now {
+            date: now.date + TRASH_DAYS * 86_400_000,
+            tick: 1,
+        };
+        let old = desk.add_text("note one", now).unwrap();
+        let recent = desk.add_text("note two", now).unwrap();
+        let edited = desk.add_text("note three", now).unwrap();
+        assert_eq!(desk.find("note", 3).len(), 3);
+        desk.trash(&[old], now);
+        desk.trash(&[recent], later);
+        assert!(desk.open_on(edited));
+        desk.edit(later, |e| {
+            e.select_all();
+            e.type_text("changed")
+        });
+        desk.add_text("unindexed", later).unwrap();
+        desk.close();
+        assert_eq!(desk.indexes.len(), 2);
+        assert!(desk.indexes.contains_key(&old));
+        assert!(desk.indexes.contains_key(&recent));
+
+        desk.expire(later);
+        assert_eq!(desk.indexes.len(), 1);
+        assert!(desk.indexes.contains_key(&recent));
+        desk.restore(&[recent], later);
+        desk.delete(&[recent, old], later);
+        assert!(desk.indexes.contains_key(&recent));
+        assert_eq!(desk.find("changed", 1)[0].id, edited);
+        desk.trash(&[recent], later);
+        desk.delete(&[recent], later);
+        assert!(!desk.indexes.contains_key(&recent));
+        assert!(desk.indexes.contains_key(&edited));
+    }
 }
