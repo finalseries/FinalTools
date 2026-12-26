@@ -217,30 +217,30 @@ fn set(format: u32, payload: Option<Payload>) -> bool {
             }
             ok
         }
-        Some(Payload::Bitmap(b)) => {
-            // SAFETY: as above, for a bitmap this program owns and that no DC has selected.
-            let ok = unsafe { SetClipboardData(format, Some(b.handle())) }.is_ok();
-            if ok {
-                b.given();
-            }
-            ok
-        }
+        Some(Payload::Bitmap(b)) => set_bitmap(b).is_ok(),
     }
 }
 
-/// Renders a delayed image: the item's pixel file, checked as the store checks it (REQ-243), made into a 32-bit
-/// `CF_BITMAP` with `CreateBitmap` from the stored rows. `None` when the file is missing or damaged.
-pub(crate) fn render(src: &RenderSource) -> Option<Bitmap> {
-    let bytes = std::fs::read(&src.path).ok()?;
-    let head = PixelHead::decode(BlobKind::Pixels, &bytes)?;
+pub(super) enum RenderError {
+    Damaged,
+    Unavailable,
+}
+
+/// Renders a delayed image, distinguishing lost pixels from a temporary read or allocation failure.
+pub(super) fn render(src: &RenderSource) -> Result<Bitmap, RenderError> {
+    let bytes = std::fs::read(&src.path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => RenderError::Damaged,
+        _ => RenderError::Unavailable,
+    })?;
+    let head = PixelHead::decode(BlobKind::Pixels, &bytes).ok_or(RenderError::Damaged)?;
     if head.id != src.id || head.width != src.width || head.height != src.height || bytes.len() as u64 != head.file_len() {
-        return None;
+        return Err(RenderError::Damaged);
     }
     let rows = &bytes[PIXEL_HEAD_LEN..];
     if crc32(rows) != head.pixels {
-        return None;
+        return Err(RenderError::Damaged);
     }
-    rows_bitmap(src.width, src.height, rows)
+    rows_bitmap(src.width, src.height, rows).ok_or(RenderError::Unavailable)
 }
 
 fn bitmap(image: &ImageBody) -> Option<Bitmap> {
@@ -258,7 +258,13 @@ fn rows_bitmap(width: u32, height: u32, rows: &[u8]) -> Option<Bitmap> {
     (!hbm.is_invalid()).then_some(Bitmap(hbm))
 }
 
-/// Hands a rendered bitmap to the open clipboard, or to the system inside `WM_RENDERFORMAT`.
-pub(crate) fn set_bitmap(b: Bitmap) -> bool {
-    set(cf::BITMAP, Some(Payload::Bitmap(b)))
+/// Returns ownership on refusal so a delayed bitmap can be offered again.
+pub(super) fn set_bitmap(b: Bitmap) -> Result<(), Bitmap> {
+    // SAFETY: the clipboard is open or the system requested this format. No DC has selected this bitmap.
+    if unsafe { SetClipboardData(cf::BITMAP, Some(b.handle())) }.is_ok() {
+        b.given();
+        Ok(())
+    } else {
+        Err(b)
+    }
 }

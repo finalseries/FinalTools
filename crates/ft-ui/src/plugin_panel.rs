@@ -692,13 +692,13 @@ impl Panel {
         self.lists.retain(|id, _| lists.contains_key(id));
         for (id, rows) in lists {
             let state = self.lists.entry(id).or_insert_with(|| ListState { row: None, target: None, scroll: UniformListScrollHandle::new(), shown: None });
-            let row = match &state.row {
-                Some(r) if rows.iter().any(|x| &x.id == r) => Some(r.clone()),
-                _ => rows.first().map(|r| r.id.clone()),
-            };
-            state.row = row;
-            let kept = state.target.as_ref().is_some_and(|b| state.row.as_ref().and_then(|r| rows.iter().find(|x| &x.id == r)).is_some_and(|r| r.buttons.iter().any(|x| &x.id == b)));
-            if !kept {
+            if let Some(row) = state.row.as_ref().and_then(|id| rows.iter().find(|row| &row.id == id)) {
+                if state.target.as_ref().is_some_and(|id| !row.buttons.iter().any(|b| &b.id == id)) {
+                    state.target = None;
+                }
+            } else {
+                // Button ids are local to a row.
+                state.row = rows.first().map(|row| row.id.clone());
                 state.target = None;
             }
         }

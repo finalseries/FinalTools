@@ -151,6 +151,8 @@ pub enum Step {
     /// Start the installer now, then report with [`Updater::install_started`]; it closes FinalTools and starts the
     /// new version.
     Install(Release, PathBuf),
+    /// The installer did not close this copy. Resume work suspended for installation.
+    InstallTimedOut,
     /// Start the installer as FinalTools exits, told not to start the new version; nothing is reported back.
     InstallAtExit(Release, PathBuf),
     /// Write `update.json`, then report with [`Updater::saved`].
@@ -394,6 +396,7 @@ impl Updater {
                 let (r, f) = (release.clone(), file.clone());
                 self.phase = Phase::Ready { release: r, file: f };
                 self.trouble = Some(Trouble::Install);
+                steps.push(Step::InstallTimedOut);
                 steps.push(Step::Refresh);
             }
         }
@@ -1026,7 +1029,8 @@ mod tests {
         assert_eq!(u.phase(), &Phase::Installing { release: release("0.1.1"), file: file(), since: T0 + 201 });
         // The installer should have closed this copy; when it has not after the timeout, the file waits again.
         assert!(u.tick(T0 + 201 + INSTALL_TIMEOUT_SECS - 1, 500).is_empty());
-        assert_eq!(u.tick(T0 + 201 + INSTALL_TIMEOUT_SECS, 500), vec![Step::Refresh]);
+        assert_eq!(u.tick(T0 + 201 + INSTALL_TIMEOUT_SECS, 500), vec![Step::InstallTimedOut, Step::Refresh]);
+        assert!(u.tick(T0 + 202 + INSTALL_TIMEOUT_SECS, 501).is_empty());
         assert_eq!(u.status(T0 + 400).line, text::INSTALL_FAILED);
         assert_eq!(u.phase(), &Phase::Ready { release: release("0.1.1"), file: file() });
         assert!(u.status(T0 + 400).can_check && u.status(T0 + 400).can_install);
