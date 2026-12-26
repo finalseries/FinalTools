@@ -36,7 +36,7 @@ use ft_clip_core::store::blob::{
     PIXEL_HEAD_LEN,
 };
 use ft_clip_core::store::compact::compact;
-use ft_clip_core::store::frame::{LogHead, Sync};
+use ft_clip_core::store::frame::{LogHead, Sync, LOG_HEAD_LEN};
 use ft_clip_core::store::ledger::{change_steps, record_frame, Kill, Ledger, Span, Step, Where};
 use ft_clip_core::store::load::{compaction_due, load, record_at, Damage, Loaded};
 use ft_clip_core::store::record::{Body, Cause, Record, TextSummary};
@@ -175,6 +175,8 @@ impl FileStore {
         let mut loaded = None;
         if let Some(bytes) = log {
             match load(&bytes, &listing) {
+                // No record fits here. Recreate both head copies before the first append.
+                Ok(_) if bytes.len() < LOG_HEAD_LEN => store.disk.close_log(),
                 Ok(l) => loaded = Some((l, bytes.len() as u64)),
                 Err(_) => {
                     // Nothing in it can be told from noise: keep it under another name, start a new log.
@@ -322,7 +324,10 @@ impl FileStore {
             // The old log stays in use unless the rename went through.
             match self.disk.open_log() {
                 Ok(now) if LogHead::decode(&now) == Ok(loaded.head) => {}
-                Ok(now) if LogHead::decode(&now) == Ok(old) => return Err(e),
+                Ok(now) if LogHead::decode(&now) == Ok(old) => {
+                    self.disk.remove_temp_log();
+                    return Err(e);
+                }
                 _ => {
                     self.disk.close_log();
                     self.head = None;
