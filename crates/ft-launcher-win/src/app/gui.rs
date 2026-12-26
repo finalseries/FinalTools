@@ -130,6 +130,7 @@ pub(super) fn run() -> bool {
         // The management centre, hidden until it is asked for.
         settings::make(cx, ask_own_loop);
         hgui::open(cx);
+        strip::begin(cx);
         // Until the window exists, the messages already waiting are handled by the own loop, as before.
         ask_own_loop();
     })
@@ -246,6 +247,7 @@ pub(super) fn refresh() {
     if let Some(i) = input() {
         i.refresh();
     }
+    strip::settle();
 }
 
 pub(super) fn set_palette(palette: ft_prefs_core::palette::Palette) {
@@ -323,6 +325,7 @@ pub(super) fn show() {
     }
     // After the first frame: what the plug-ins show there comes a moment later if it was old.
     with(|a| a.plugins.shown());
+    strip::settle();
 }
 
 /// Whether a GPUI window has the keyboard focus on this thread: then GPUI's loop must take the messages.
@@ -763,7 +766,9 @@ pub(super) fn drain() {
             break;
         }
     }
+    let _ = guarded("strip events", strip::drain);
     let _ = guarded("plug-in results", plugin_results);
+    let _ = guarded("strip", strip::settle);
 }
 
 fn on_event(event: InputEvent, at: u32) {
@@ -771,6 +776,11 @@ fn on_event(event: InputEvent, at: u32) {
     // confirm step shows over the panel is the step's.
     let (open, panel_open) = with(|a| (a.plugins.is_open(), panel_shows(a))).unwrap_or((false, false));
     if panel_open && matches!(event, InputEvent::RowMenuKey | InputEvent::RightUp { .. }) || open && matches!(event, InputEvent::PasteKey { files: true }) {
+        return;
+    }
+    // The list of the strip over the window goes with whatever is done here, and an Esc is for it alone.
+    let elsewhere = matches!(event, InputEvent::TextChanged(_) | InputEvent::Key { .. } | InputEvent::LeftDown { .. } | InputEvent::RightUp { .. });
+    if elsewhere && strip::close_list() && matches!(event, InputEvent::Key { key: ui::Key::Escape, .. }) {
         return;
     }
     // What the window tells belongs to the launcher's session; the history has its own window.
@@ -1013,12 +1023,18 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             refresh_monitors();
             let at = with(|a| {
                 let monitor = a.monitors.of_window(hwnd);
-                (monitor, dragged_left(a, monitor, rc.left))
+                (monitor, PointPx { x: dragged_left(a, monitor, rc.left), y: dragged_top(a, monitor, rc.top) })
             });
-            if let Some((monitor, x)) = at {
-                // The place that is remembered is the launcher's, also when a large panel was dragged.
-                dispatch(Event::DragEnded { top_left: PointPx { x, y: rc.top }, monitor });
+            if let Some((monitor, top_left)) = at {
+                // The place that is remembered is the launcher's, also when a large panel or a strip had moved it.
+                dispatch(Event::DragEnded { top_left, monitor });
             }
+            Some(r)
+        }
+        // The strip over the window goes where this one does.
+        WM_WINDOWPOSCHANGED => {
+            let r = gpui_proc(hwnd, msg, wp, lp);
+            strip::follow();
             Some(r)
         }
         // Placed by the app onto a monitor with another scale: GPUI learns the scale and keeps the rectangle the app

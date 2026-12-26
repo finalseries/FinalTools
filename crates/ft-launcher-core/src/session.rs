@@ -81,6 +81,14 @@ pub struct Row {
 /// which is not there yet: its pin takes the place once it is ([`Session::replace_plugins`]). No plug-in's id has a `+`.
 pub const PIN_PLACE: &str = "plugin|+";
 
+/// What the pin of a plug-in is kept as, before its id.
+pub const PLUGIN_PREFIX: &str = "plugin|";
+
+/// What the pin of plug-in `id` is kept as.
+pub fn plugin_key(id: &str) -> EntryKey {
+    EntryKey::new(format!("{PLUGIN_PREFIX}{id}"))
+}
+
 /// Host-provided names are indexed just like built-ins. Keys stay stable across replacements. The host's plug-ins
 /// ([`Session::replace_plugins`]) are only to be pinned.
 #[derive(Clone, Debug)]
@@ -1021,7 +1029,7 @@ impl Session {
         let mut came = false;
         for at in (0..self.user.pinned.len()).rev() {
             let Some(id) = self.user.pinned[at].as_str().strip_prefix(PIN_PLACE).filter(|id| !id.is_empty()) else { continue };
-            let own = EntryKey::new(format!("plugin|{id}"));
+            let own = plugin_key(id);
             if !plugins.iter().any(|p| p.key == own) {
                 continue;
             }

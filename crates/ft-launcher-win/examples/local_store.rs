@@ -45,6 +45,7 @@ fn main() {
         background: false,
         large: false,
         gauges: false,
+        strip: false,
         icon: None,
         app: None,
     };
