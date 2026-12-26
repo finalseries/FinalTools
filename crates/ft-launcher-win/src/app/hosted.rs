@@ -1,0 +1,174 @@
+//! A plug-in's own window as its panel (08-plugins: `docs/08-plugins/panel.md`, section 5): it stands over the place under the
+//! input row, comes and goes with the input window, and is moved with it. It stays the plug-in's: neither window is made the
+//! other's parent or owner, which would tie the two programs' input together, and one that hangs would hold the other. So
+//! everything here is asked of it without waiting.
+
+use ft_launcher_core::placement::Dpi;
+use ft_ui::plugin_panel::NOTICE_HEIGHT;
+use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindowThreadProcessId, ShowWindowAsync, GA_ROOT, SWP_ASYNCWINDOWPOS};
+
+use super::*;
+
+/// The plug-in's window and the process it was of when it was first put here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Window {
+    handle: u64,
+    process: u32,
+}
+
+impl Window {
+    fn hwnd(self) -> HWND {
+        HWND(self.handle as usize as *mut _)
+    }
+
+    /// Not one that got the same handle after it.
+    fn is_there(self) -> bool {
+        process_of(self.hwnd()) == self.process
+    }
+}
+
+/// What is to be seen now: the window, and what is kept free under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Wanted {
+    handle: u64,
+    under: u32,
+}
+
+thread_local! {
+    static WANTED: Cell<Option<Wanted>> = const { Cell::new(None) };
+    /// The window that was told to stand, and where.
+    static STANDS: Cell<Option<(Window, RECT)>> = const { Cell::new(None) };
+}
+
+fn process_of(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    // SAFETY: a plain query; 0 for a handle that is no window.
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
+/// Whether `window` is a window of process `pid` that is in no other.
+pub(crate) fn belongs(window: u64, pid: u32) -> bool {
+    let hwnd = HWND(window as usize as *mut _);
+    // SAFETY: a plain query.
+    pid != 0 && process_of(hwnd) == pid && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd
+}
+
+fn wanted(a: &App) -> Option<Wanted> {
+    let free = panel_shows(a) && a.surface.shown() != Some(Mode::History);
+    let handle = a.plugins.window().filter(|_| free)?;
+    Some(Wanted { handle, under: if a.plugins.notice().is_some() { NOTICE_HEIGHT as u32 } else { 0 } })
+}
+
+/// The panel may have changed: its window stands there, or goes. Nothing while the app's state is in use: what is changed
+/// then is drawn after it.
+pub(super) fn settle() {
+    if let Some(wanted) = APP.with(|a| a.try_borrow().ok().map(|a| a.as_ref().and_then(wanted))) {
+        WANTED.with(|w| w.set(wanted));
+        follow();
+    }
+}
+
+/// The place of the panel in the input window at `input`, `under` of it left free at the bottom.
+fn place(input: RECT, under: u32, dpi: Dpi) -> Option<RECT> {
+    let r = RECT { top: input.top + dpi.px(INPUT_HEIGHT_DIP), bottom: input.bottom - dpi.px(under), ..input };
+    (r.bottom > r.top).then_some(r)
+}
+
+/// The window stands where the input window is now, or is hidden with it.
+pub(super) fn follow() {
+    let input = handles().input;
+    // SAFETY: plain queries of our own window.
+    let (visible, rect, dpi) = unsafe {
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(input, &mut rect);
+        (IsWindowVisible(input).as_bool(), rect, GetDpiForWindow(input).max(96))
+    };
+    let stood = STANDS.with(|s| s.get()).filter(|(w, _)| w.is_there());
+    let at = WANTED.with(|w| w.get()).filter(|_| visible).and_then(|w| {
+        let window = stood.map(|(s, _)| s).filter(|s| s.handle == w.handle).or_else(|| {
+            let process = process_of(HWND(w.handle as usize as *mut _));
+            (process != 0).then_some(Window { handle: w.handle, process })
+        })?;
+        Some((window, place(rect, w.under, Dpi(dpi))?))
+    });
+    if at == stood {
+        STANDS.with(|s| s.set(at));
+        return;
+    }
+    if let Some((old, _)) = stood.filter(|(old, _)| at.is_none_or(|(new, _)| new != *old)) {
+        // SAFETY: asked of another process's window, which is still the one it was, without waiting.
+        unsafe {
+            let _ = ShowWindowAsync(old.hwnd(), SW_HIDE);
+        }
+    }
+    STANDS.with(|s| s.set(at));
+    if let Some((window, r)) = at {
+        let shown = if stood.is_some_and(|(old, _)| old == window) { SET_WINDOW_POS_FLAGS(0) } else { SWP_SHOWWINDOW };
+        // SAFETY: as above.
+        unsafe {
+            let _ = SetWindowPos(window.hwnd(), Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | shown);
+        }
+    }
+    write_test_state();
+}
+
+/// The input window is about to move among the windows: it goes right under the plug-in's, which would be covered for a moment
+/// otherwise.
+pub(super) fn under(pos: &mut WINDOWPOS) {
+    let Some((window, _)) = STANDS.with(|s| s.get()).filter(|(w, _)| w.is_there()) else { return };
+    // SAFETY: plain queries. Under one that is not on top yet, the input window would not be either.
+    let on_top = unsafe { IsWindowVisible(window.hwnd()).as_bool() && GetWindowLongPtrW(window.hwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0 };
+    if on_top && !pos.flags.contains(SWP_NOZORDER) {
+        pos.hwndInsertAfter = window.hwnd();
+    }
+}
+
+/// The input window moved among the windows: the plug-in's is on top again.
+pub(super) fn raise() {
+    if let Some((window, _)) = STANDS.with(|s| s.get()).filter(|(w, _)| w.is_there()) {
+        // SAFETY: asked of another process's window without waiting.
+        unsafe {
+            let _ = SetWindowPos(window.hwnd(), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+        }
+    }
+}
+
+/// For the tests' state file: where the plug-in's window was told to stand.
+#[cfg(feature = "desktop-tests")]
+pub(super) fn state() -> String {
+    STANDS.with(|s| s.get()).map_or(String::new(), |(_, r)| format!("hosted\t{}\t{}\t{}\t{}\n", r.left, r.top, r.right - r.left, r.bottom - r.top))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_stands_under_the_input_row_and_over_a_notice() {
+        let input = RECT { left: 100, top: 200, right: 1570, bottom: 1160 };
+        let r = place(input, 0, Dpi(144)).unwrap();
+        assert_eq!((r.left, r.top, r.right, r.bottom), (100, 200 + 72, 1570, 1160));
+        assert_eq!(place(input, 24, Dpi(144)).unwrap().bottom, 1160 - 36);
+        assert_eq!(place(RECT { bottom: 272, ..input }, 0, Dpi(144)), None);
+    }
+
+    #[test]
+    fn only_a_top_level_window_of_the_process_is_the_plug_in_s() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WINDOW_EX_STYLE, WS_CHILD, WS_POPUP};
+        let own = std::process::id();
+        let make = |style, parent| {
+            // SAFETY: a class of Windows' own, and a window that is destroyed below, on this thread.
+            let made = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), None, style, 0, 0, 10, 10, parent, None, None, None) };
+            made.unwrap()
+        };
+        let number = |hwnd: HWND| hwnd.0 as usize as u64;
+        let window = make(WS_POPUP, None);
+        let inside = make(WS_CHILD, Some(window));
+        assert!(belongs(number(window), own));
+        assert!(!belongs(number(window), own + 1) && !belongs(number(inside), own));
+        // SAFETY: made above.
+        unsafe { DestroyWindow(window) }.unwrap();
+        assert!(!belongs(number(window), own) && !belongs(0, 0));
+    }
+}

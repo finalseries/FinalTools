@@ -295,4 +295,7 @@ impl Running for Native {
     fn file(&self, id: FileId) -> Option<Dropped> {
         self.host.file(id).cloned()
     }
+    fn owns(&self, window: u64) -> bool {
+        crate::app::hosted::belongs(window, self.host.pid())
+    }
 }

@@ -48,7 +48,7 @@ use ft_plugin_core::protocol::Level;
 use ft_plugin_core::ui::{self, Kind, ListRow, Node, RowButton, TextStyle, Tile, TileState, Tree};
 use gpui::{
     canvas, div, img, prelude::*, px, relative, uniform_list, AnyElement, App, Bounds, BoxShadow, Context, DispatchPhase, ElementId, Entity, ExternalPaths,
-    FocusHandle, Focusable, FontWeight, Hsla, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollHandle, ScrollStrategy, SharedString, Subscription,
+    FocusHandle, Focusable, FontWeight, Hsla, ImageSource, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollHandle, ScrollStrategy, SharedString, Subscription,
     UniformListScrollHandle, Window,
 };
 
@@ -110,6 +110,34 @@ const ROW_BUTTON_HEIGHT: f32 = 24.0;
 const SWEEP_MS: f32 = 1_400.0;
 /// The panel, whose one drop zone lights up wherever over it files are dragged.
 const PANEL_GROUP: &str = "ft-plugin-panel-group";
+
+/// What a key in the input box is over the plug-in's own window ([`Kind::Window`]): `None` when it is the box's or the host's,
+/// `Some` when it is the plug-in's, with nothing to tell for one that is done once and is only still held. With `keys` in the tree
+/// all are the plug-in's but Alt+F4, and none is told again.
+pub(crate) fn for_window(stroke: &Keystroke, held: bool, empty: bool, tree: &Tree) -> Option<Option<ui::Event>> {
+    let Kind::Window { back, keys, .. } = tree.root.kind else { return None };
+    let (m, key) = (stroke.modifiers, stroke.key.as_str());
+    let (plain, with) = (!m.control && !m.alt, m.control || m.alt);
+    let function = key.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=24).contains(&n));
+    let theirs = match key {
+        "f4" if m.alt && !m.control => false,
+        _ if keys => true,
+        "up" | "down" | "pageup" | "pagedown" | "enter" | "tab" => true,
+        "escape" => back,
+        "backspace" => back && empty && plain,
+        "space" | "left" | "right" | "home" | "end" | "delete" if empty => true,
+        "left" | "right" | "home" | "end" | "delete" | "insert" => false,
+        "a" | "c" | "v" | "x" | "y" | "z" if m.control && !m.alt => false,
+        // AltGr is Ctrl and Alt, and writes a character.
+        _ if m.control && m.alt => false,
+        _ => function || with && key.chars().count() == 1 || with && key == "space",
+    };
+    if !theirs || m.platform && !keys {
+        return None;
+    }
+    let once = keys || matches!(key, "enter" | "tab" | "escape" | "backspace" | "space") || function;
+    Some((!(held && once)).then(|| ui::Event::Key { key: key.into(), ctrl: m.control, alt: m.alt, shift: m.shift, win: m.platform, held }))
+}
 
 /// What the host puts in the scene while a plug-in's panel is open.
 #[derive(Clone, Debug, PartialEq)]
@@ -220,6 +248,7 @@ fn node_height(node: &Node, list_rows: usize) -> f32 {
         Kind::Dials { dials } => dials::height(dials),
         Kind::List { rows } => rows.len().clamp(1, list_rows) as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER,
         Kind::Progress { .. } => PROGRESS_HEIGHT,
+        Kind::Window { height, .. } => *height as f32 - 2.0 * PAD,
         Kind::Slider { .. } => SLIDER_HEIGHT,
         Kind::Picture { caption, large, .. } => picture_height(*large) + if caption.is_empty() { 0.0 } else { SMALL_LINE },
         Kind::Icon { .. } => ICON_BOX.1,
@@ -1458,7 +1487,8 @@ impl Panel {
             Kind::TextArea { lines, .. } => self.text_area(&node.id, *lines, look, window, cx),
             Kind::Document { .. } => self.document(&node.id, host, look),
             // The bar under the panel.
-            Kind::Actions { .. } => return div().into_any_element(),
+            // A plug-in's own window is over the panel, and the ground shows where it lets it.
+            Kind::Actions { .. } | Kind::Window { .. } => return div().into_any_element(),
             Kind::Unknown => parts::unknown(look),
         };
         div().relative().w_full().flex_none().child(inner).child(frame).into_any_element()
@@ -1941,6 +1971,38 @@ mod tests {
             ),
         };
         assert_eq!(focusable(&tree), ["f", "go", "l"]);
+    }
+
+    /// The box keeps what writes and edits; the plug-in's window has the rest, and Esc while there is a way back in it.
+    #[test]
+    fn a_window_has_the_keys_the_box_has_no_use_for() {
+        let tree = |back| Tree { root: node("w", Kind::Window { window: 7, height: 300, back, keys: false }) };
+        let told = |keys: &'static str, held, empty, back| {
+            let stroke = Keystroke::parse(keys).unwrap();
+            for_window(&stroke, held, empty, &tree(back)).map(|e| e.is_some())
+        };
+        for keys in ["up", "down", "pagedown", "enter", "tab", "shift-tab", "f5", "ctrl-l", "alt-1", "ctrl-shift-r", "ctrl-enter"] {
+            assert_eq!(told(keys, false, false, false), Some(true), "{keys}");
+        }
+        for keys in ["a", "left", "home", "space", "delete", "backspace", "ctrl-left", "ctrl-a", "ctrl-v", "ctrl-z", "ctrl-alt-e", "escape", "alt-f4", "win-e"] {
+            assert_eq!(told(keys, false, false, false), None, "{keys}");
+        }
+        for keys in ["space", "left", "end", "delete"] {
+            assert_eq!(told(keys, false, true, false), Some(true), "{keys} on the empty box");
+        }
+        assert_eq!((told("backspace", false, true, false), told("a", false, true, true)), (None, None));
+        assert_eq!((told("escape", false, false, true), told("backspace", false, true, true), told("backspace", false, false, true)), (Some(true), Some(true), None));
+        assert_eq!((told("down", true, false, false), told("enter", true, false, false), told("escape", true, true, true)), (Some(true), Some(false), Some(false)));
+        let all = Tree { root: node("w", Kind::Window { window: 7, height: 300, back: false, keys: true }) };
+        let told = |keys: &'static str, held| for_window(&Keystroke::parse(keys).unwrap(), held, false, &all).map(|e| e.is_some());
+        for keys in ["a", "left", "backspace", "escape", "ctrl-c", "ctrl-alt-p", "win-shift-p"] {
+            assert_eq!((told(keys, false), told(keys, true)), (Some(true), Some(false)), "{keys} of all");
+        }
+        assert_eq!(told("alt-f4", false), None);
+        let other = Tree { root: node("d", Kind::Divider) };
+        assert_eq!(for_window(&Keystroke::parse("up").unwrap(), false, true, &other), None);
+        let scene = PanelScene { tree: Rc::new(tree(false)), pictures: vec![], notice: None, room: None };
+        assert_eq!(wanted_height(&scene), 300.0);
     }
 
     #[test]

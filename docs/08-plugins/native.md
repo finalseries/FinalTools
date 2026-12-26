@@ -42,6 +42,7 @@ section 4 reuses.
 | `background` | | `false` by default. `true`: kept running with FinalTools, unless the person turns that off |
 | `gauges` | | `false` by default. `true`: shows something in the input row while it runs, unless the person turns that off (2026-12-25) |
 | `strip` | | `false` by default. `true`: shows a strip over the input window while it runs, on the same terms (2026-12-26) |
+| `hosted` | | `false` by default. `true` with `panel` `false`: its window stands in FinalTools' panel, and it is opened and closed as one (2026-12-26) |
 
 The other fields and their rules are unchanged.
 
@@ -72,7 +73,7 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 
 | Host to plug-in, new | |
 | --- | --- |
-| `hello { api, data_dir, dark, gauges, strip }` | First message. `data_dir` is a folder of the plug-in's own (section 6). `gauges`: this host takes `gauges`; one from before it says nothing, and the SDK then sends none. `strip`: the same of `strip` |
+| `hello { api, data_dir, dark, gauges, strip, hosted }` | First message. `data_dir` is a folder of the plug-in's own (section 6). `gauges`: this host takes `gauges`; one from before it says nothing, and the SDK then sends none. `strip`: the same of `strip`. `hosted`: the same of a tree that is a `window`, and of `front` |
 | `strip { act }` | What the person did on the plug-in's strip (`design.md`, section 3) |
 | `shown` | The input window came up with the plug-in's gauges in it or its strip over it, after its first frame: the time to see whether they are still right. Told once however often it came up while the plug-in was at work |
 | `theme { dark }` | The person changed the theme |

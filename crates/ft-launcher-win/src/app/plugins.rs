@@ -180,6 +180,10 @@ pub trait Running: Send {
     fn picture(&self, id: PictureId) -> Option<Vec<u8>>;
     /// A file dropped on the panel, by the number the plug-in knows it by.
     fn file(&self, id: FileId) -> Option<Dropped>;
+    /// Whether this is a window of the plug-in's own that can stand in the panel.
+    fn owns(&self, _window: u64) -> bool {
+        false
+    }
 }
 
 /// What a plug-in is started with, on its own thread.
@@ -941,6 +945,7 @@ pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
         // Drops are numbered by the host and checked when they come in ([`Plugins::panel_event`]).
         pui::Event::Dropped { id, .. } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::DropZone { .. })),
         pui::Event::Entered { .. } => true,
+        pui::Event::Key { .. } => tree.is_window(),
     }
 }
 
@@ -1179,6 +1184,8 @@ enum Step {
     Tool { request: RequestId, job: Option<(ToolJob, Held)> },
     /// 应用, at the plug-in's service.
     Connect,
+    /// The input window to the front.
+    Front,
     /// The record was saved, or not: carried out on the plug-in's thread already, to be answered.
     Saved { request: RequestId, outcome: SaveOutcome },
     /// A picture sent, counted by its bytes and what its header says decoding takes (width × height × 4).
@@ -1204,7 +1211,13 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
     actions
         .into_iter()
         .filter_map(|a| match a {
-            Action::Ui(tree) => {
+            Action::Ui(mut tree) => {
+                if let Kind::Window { window, .. } = tree.root.kind {
+                    if !running.owns(window) {
+                        log(&format!("plugin {id}: names a window for its panel that is none of its own; not shown"));
+                        tree.root.kind = Kind::Unknown;
+                    }
+                }
                 let mut files = Vec::new();
                 collect_pictures(&tree.root, &mut |k| {
                     if let pui::Picture::File { file } = k {
@@ -1276,6 +1289,7 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
                 Some(Step::Tool { request, job })
             }
             Action::Connect => Some(Step::Connect),
+            Action::Front => Some(Step::Front),
             Action::Notify { text, level } => Some(Step::Notify { text, level }),
             // Taken out before.
             Action::Gauges(_) | Action::Strip(_) => None,
@@ -1776,7 +1790,7 @@ impl PluginLoop {
                 Step::Write { request, .. } => answers.push(Call::Written { request, outcome: Err(WriteOutcome::Failed) }),
                 Step::Http { request, .. } => answers.push(Call::Http { request, outcome: HttpOutcome::Unreachable, body: Vec::new(), held: None }),
                 Step::Tool { request, .. } => answers.push(Call::Tool { request, outcome: ToolOutcome::Unreachable, result: Vec::new(), held: None }),
-                Step::Ui { .. } | Step::Picture { .. } | Step::Reveal { .. } | Step::Connect | Step::Close => {}
+                Step::Ui { .. } | Step::Picture { .. } | Step::Reveal { .. } | Step::Connect | Step::Front | Step::Close => {}
             }
         }
         answers.into_iter().rev().for_each(|a| self.waiting.push_front(a));
@@ -2218,12 +2232,14 @@ pub struct Outcome {
     pub rows_changed: bool,
     /// The person is to be shown where the open plug-in's service is connected ([`Plugins::open_app`]).
     pub connect: bool,
+    /// The input window is to come to the front: the plug-in's window in the panel was pressed.
+    pub front: bool,
 }
 
 impl Outcome {
     /// What both did.
     fn and(self, o: Outcome) -> Outcome {
-        Outcome { closed: self.closed || o.closed, rows_changed: self.rows_changed || o.rows_changed, connect: self.connect || o.connect }
+        Outcome { closed: self.closed || o.closed, rows_changed: self.rows_changed || o.rows_changed, connect: self.connect || o.connect, front: self.front || o.front }
     }
 }
 
@@ -2574,7 +2590,7 @@ impl Plugins {
             log(&format!("plugin {id}: being changed by the store; not opened until the plug-ins are read again"));
             return false;
         }
-        let (panel, goes_on) = (plugin.panel, plugin.background || !plugin.panel);
+        let (panel, goes_on) = (plugin.opens_panel(), plugin.background || !plugin.opens_panel());
         self.gens += 1;
         let gen = self.gens;
         // Before this panel's plug-in reads its record: a save of an earlier one is on disk by then or not done.
@@ -2873,7 +2889,8 @@ impl Plugins {
     /// The panel's picture for the window while one is open: the plug-in's tree, or 正在打开插件… until it comes.
     pub fn panel_scene(&self) -> Option<PanelScene> {
         let open = self.open.as_ref()?;
-        let Some(tree) = open.tree.clone() else {
+        // The window of one that stopped went with it, and the keys are nobody's.
+        let Some(tree) = open.tree.clone().filter(|t| open.calls.is_some() || !t.is_window()) else {
             let text = if open.calls.is_some() { STARTING } else { "" };
             let root = Node { id: "starting".into(), kind: Kind::Text { text: text.into(), style: TextStyle::Hint } };
             return Some(PanelScene { tree: Rc::new(Tree { root }), pictures: Vec::new(), notice: open.notice.clone(), room: None });
@@ -2891,6 +2908,15 @@ impl Plugins {
             }
         });
         Some(PanelScene { tree, pictures, notice: open.notice.clone(), room: None })
+    }
+
+    /// The plug-in's own window that is the open panel, if it is one.
+    pub fn window(&self) -> Option<u64> {
+        let open = self.open.as_ref().filter(|o| o.calls.is_some())?;
+        match open.tree.as_ref()?.root.kind {
+            Kind::Window { window, .. } => Some(window),
+            _ => None,
+        }
     }
 
     /// Whether the open panel's plug-in asked for a large one, from the moment it opens.
@@ -3218,6 +3244,7 @@ impl Plugins {
             }
             // As a `Reveal`: once for what the person did.
             Step::Connect => return Outcome { connect: true, ..Outcome::default() },
+            Step::Front => return Outcome { front: true, ..Outcome::default() },
             Step::Notify { text, level } => open.notice = Some(Notice { text, level }),
             Step::Close => {
                 log(&format!("plugin {id}: closed itself"));
@@ -3234,8 +3261,7 @@ impl Plugins {
         self.open_plugin().map(|p| p.id.clone())
     }
 
-    /// Test builds: the open panel's notice, for the state file.
-    #[cfg(feature = "desktop-tests")]
+    /// The open panel's notice.
     pub fn notice(&self) -> Option<String> {
         self.open.as_ref()?.notice.as_ref().map(|n| n.text.clone())
     }
@@ -3341,6 +3367,7 @@ mod panel_tests {
             large: false,
             gauges: false,
             strip: false,
+            hosted: false,
             icon: None,
             app: None,
         }
@@ -8460,7 +8487,7 @@ fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
                     keywords: s.keywords.clone().unwrap_or_else(|| p.keywords.clone()),
                     custom_keywords: s.keywords.is_some(),
                     enabled: l.disabled.as_ref().map(|d| !d.contains(&f.id)),
-                    panel: p.panel,
+                    panel: p.opens_panel(),
                     background: p.background,
                     stays: l.record.in_background(&f.id, f.mark.as_deref()),
                     in_row: (p.gauges || p.strip).then(|| l.record.in_input_row(&f.id, f.mark.as_deref())),
@@ -8737,6 +8764,7 @@ mod tests {
             large: false,
             gauges: false,
             strip: false,
+            hosted: false,
             icon: None,
             app: None,
         }

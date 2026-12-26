@@ -24,7 +24,7 @@ use crate::glow;
 use crate::glass::{self, Backdrop};
 use crate::listing::{self, Extent, Pointer, Wheel};
 use crate::picture::Picture;
-use crate::plugin_panel::{first_slider, glows, Panel, PanelEvent, PanelScene, Stroke, Took};
+use crate::plugin_panel::{first_slider, for_window, glows, Panel, PanelEvent, PanelScene, Stroke, Took};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, Theme, GLYPH_FONT, UI_FONT};
 
@@ -638,6 +638,13 @@ impl InputWindow {
             let composing = if in_box { composing } else { self.panel.composing(window, cx) };
             if composing {
                 // The input method's key (REQ-54).
+                return;
+            }
+            if let Some(told) = for_window(&event.keystroke, held, empty, &tree).filter(|_| in_box) {
+                if let Some(key) = told {
+                    self.host.event(InputEvent::Panel(PanelEvent::Component(key)));
+                }
+                cx.stop_propagation();
                 return;
             }
             if self.panel.command(&event.keystroke, held, &tree, in_box, &self.host, window, cx) {

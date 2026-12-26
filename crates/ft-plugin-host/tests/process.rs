@@ -202,7 +202,7 @@ fn a_plug_in_told_to_quit_lets_go_of_what_it_holds_though_the_pipe_closes() {
         let folder = Folder::new(&format!("quit-{n}"));
         let mut child = Command::new(echo()).current_dir(&folder.0).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
         let mut frames = Vec::new();
-        let hello = ToProcess::Hello { api: ft_plugin_core::API, data_dir: folder.0.to_str().unwrap().into(), dark: false, gauges: true, strip: true };
+        let hello = ToProcess::Hello { api: ft_plugin_core::API, data_dir: folder.0.to_str().unwrap().into(), dark: false, gauges: true, strip: true, hosted: true };
         let open = protocol::ToPlugin::Open { api: ft_plugin_core::API, record: None, app: None };
         for frame in [wire::encode(&hello, &[]), wire::encode(&open, &[]), wire::encode(&ToProcess::Quit, &[])] {
             frames.extend_from_slice(&u32::try_from(frame.len()).unwrap().to_le_bytes());

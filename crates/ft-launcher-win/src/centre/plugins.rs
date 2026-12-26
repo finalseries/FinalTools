@@ -1094,7 +1094,7 @@ fn page_items(l: &Live) -> Vec<Item> {
         fact("开发者", e.author.clone()),
         fact("版本", e.version.to_string()),
         fact("大小", text::size(e.size)),
-        e.panel.then(|| Fact { name: "打开方式".into(), text: text::TYPE_IT.into(), keys, ..Fact::default() }),
+        installed.map_or(e.panel, |p| p.panel).then(|| Fact { name: "打开方式".into(), text: text::TYPE_IT.into(), keys, ..Fact::default() }),
         fact("需要", page.needs),
         fact("联网", page.network),
         fact("后台", running),
