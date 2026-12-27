@@ -52,6 +52,7 @@ const NOT_SHOWN: &[&str] = &[
     "ft-screenshot/src/acceptance.rs",
     "ft-screenshot/src/acceptance/ocr.rs",
     "ft-screenshot/src/ocr/fake.rs",
+    "ft-shot-core/src/ocr/names.rs",
 ];
 
 /// 04's REQ-442 has these the same in both languages: the names of files, the name of the setting, and that of Chinese in

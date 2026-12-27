@@ -283,6 +283,10 @@ const
   PM_REMOVE = 1;
   CREATE_SUSPENDED = 4;
   FILE_TYPE_DISK = 1;
+  FILE_SHARE_ALL = 7;
+  OPEN_EXISTING = 3;
+  FILE_FLAG_BACKUP_SEMANTICS = $02000000;
+  MAX_PATH_CHARS = 2048;
 
 type
   { STARTUPINFO, PROCESS_INFORMATION and MSG in 64 bits, as the numbers of eight bytes they are made of. }
@@ -309,6 +313,8 @@ function ResumeThread(Handle: THandle): DWORD;
   external 'ResumeThread@kernel32.dll stdcall';
 function GetFileType(Handle: THandle): DWORD;
   external 'GetFileType@kernel32.dll stdcall';
+function CreateFile(Name: String; Access, Share: DWORD; Security: NativeUInt; How, Flags: DWORD; Template: NativeUInt): THandle;
+  external 'CreateFileW@kernel32.dll stdcall';
 function GetFinalPathNameByHandle(Handle: THandle; Path: String; Size, Flags: DWORD): DWORD;
   external 'GetFinalPathNameByHandleW@kernel32.dll stdcall';
 function MsgWaitForMultipleObjects(Count: DWORD; var Handle: NativeUInt; All: BOOL; Milliseconds, Mask: DWORD): DWORD;
@@ -964,10 +970,18 @@ begin
     SetPreviousData(PreviousDataKey, 'PluginsAsked', '1');
 end;
 
+{ The language the first wizard of this run came up in: only another one is a choice of the person's. }
+function LanguageShown: String;
+begin
+  Result := Lowercase(ExpandConstant('{param:SHOWN|}'));
+  if Result = '' then
+    Result := Language;
+end;
+
 { The wizard in this language in place of this Setup. What Setup's loader adds for the Setup it starts is not passed on. }
 procedure GoOnInClassic(const Language, More: String);
 begin
-  GoOnAs(ExpandConstant('{srcexe}'), '/sl5=/lang=/classic=/plugins=', '/CLASSIC=1 /LANG=' + Language + ' ' + More, 0);
+  GoOnAs(ExpandConstant('{srcexe}'), '/sl5=/lang=/classic=/plugins=/shown=', '/CLASSIC=1 /LANG=' + Language + ' /SHOWN=' + LanguageShown + ' ' + More, 0);
 end;
 
 function NewText(Parent: TWinControl; const Caption: String; Left, Top, Width: Integer): TNewStaticText;
@@ -1443,7 +1457,7 @@ begin
     if PluginWanted(I) then
       AddLine(Lines, 'plugin' + #9 + PluginId(I));
   { A silent run changes no language; one that waits goes on waiting. }
-  if not WizardSilent and (Language <> LanguageSet) then
+  if not WizardSilent and (Language <> LanguageShown) then
     AddLine(Lines, 'language' + #9 + SetName(Language))
   else if ChoiceLeft('language' + #9 + SetName(LanguageSet)) then
     AddLine(Lines, 'language' + #9 + SetName(LanguageSet));
@@ -1715,25 +1729,38 @@ begin
     Result := MsgBox(Said('DeleteData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
 end;
 
+{ The path of an open file or folder as the disk has it, in small letters; '' where there is none. }
+function PathOf(Handle: THandle): String;
+var
+  Size: DWORD;
+begin
+  SetLength(Result, MAX_PATH_CHARS);
+  Size := GetFinalPathNameByHandle(Handle, Result, MAX_PATH_CHARS, 0);
+  if Size >= MAX_PATH_CHARS then
+    Size := 0;
+  Result := Lowercase(Copy(Result, 1, Size));
+end;
+
 { The list of what was installed, which the uninstaller keeps open for itself from its start on; 0 where it is not found. }
 function InstalledList: THandle;
 var
   Handle: Integer;
-  Name, Path: String;
-  Size: DWORD;
+  Folder: THandle;
+  Name: String;
 begin
   Result := 0;
-  Name := Lowercase(ChangeFileExt(ExtractFileName(ExpandConstant('{uninstallexe}')), '.dat'));
+  { The list itself cannot be opened again: its folder says where it is. }
+  Folder := CreateFile(ExtractFileDir(ExpandConstant('{uninstallexe}')), 0, FILE_SHARE_ALL, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
+  Name := PathOf(Folder);
+  CloseHandle(Folder);
+  if Name = '' then
+    Exit;
+  Name := AddBackslash(Name) + Lowercase(ChangeFileExt(ExtractFileName(ExpandConstant('{uninstallexe}')), '.dat'));
   { Handles are multiples of four, and a process this young has few. }
   for Handle := 1 to 4096 do
     if (Result = 0) and (GetFileType(Handle * 4) = FILE_TYPE_DISK) then
-    begin
-      SetLength(Path, 2048);
-      Size := GetFinalPathNameByHandle(Handle * 4, Path, 2048, 0);
-      if (Size > 0) and (Size < 2048) then
-        if Lowercase(ExtractFileName(Copy(Path, 1, Size))) = Name then
-          Result := Handle * 4;
-    end;
+      if PathOf(Handle * 4) = Name then
+        Result := Handle * 4;
 end;
 
 { The second run is one of this process's own program, in the place of this process: the first part of the uninstaller,

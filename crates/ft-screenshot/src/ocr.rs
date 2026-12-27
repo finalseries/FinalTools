@@ -20,7 +20,7 @@ pub use hint::Place;
 
 use crate::platform::report;
 use ft_shot_core::{
-    ocr::{Language, Languages},
+    ocr::{chinese_name, Language, Languages},
     wire::FromHelper,
 };
 use std::sync::Mutex;
@@ -29,7 +29,7 @@ use windows::{
     Media::Ocr::OcrEngine,
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
-        Globalization::{GetLocaleInfoEx, LOCALE_SENGLISHDISPLAYNAME},
+        Globalization::{GetLocaleInfoEx, GetUserDefaultUILanguage, LOCALE_SENGLISHDISPLAYNAME},
         System::{
             Com::CoIncrementMTAUsage,
             WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
@@ -74,14 +74,26 @@ fn installed() -> Option<Languages> {
         let language = installed.GetAt(index).ok()?;
         list.try_reserve(1).ok()?;
         let tag = language.LanguageTag().ok()?;
-        let name = text(&language.DisplayName().ok()?)?;
+        let own = text(&language.DisplayName().ok()?)?;
+        let english = english_name(&tag).unwrap_or_else(|| own.clone());
+        let tag = text(&tag)?;
         list.push(Language {
-            english: english_name(&tag).unwrap_or_else(|| name.clone()),
-            tag: text(&tag)?,
-            name,
+            name: if own_names_are_chinese() {
+                own
+            } else {
+                chinese_name(&tag).unwrap_or_else(|| english.clone())
+            },
+            tag,
+            english,
         });
     }
     list.try_into().ok()
+}
+
+/// Whether `DisplayName` is in Chinese: it is in the language Windows is in.
+fn own_names_are_chinese() -> bool {
+    const LANG_CHINESE: u16 = 0x04;
+    unsafe { GetUserDefaultUILanguage() & 0x3ff == LANG_CHINESE }
 }
 
 /// None if the system knows none for this tag.

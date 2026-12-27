@@ -70,7 +70,8 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
 - **A silent run** writes no language and keeps one that waits.
 - **The wizard** has the choice in the line of its buttons, on the first page. Inno Setup reads its own texts once, so
   choosing the other language starts the wizard anew in it, with the plug-ins as they were checked. It
-  is started anew in the same way where Setup came up in another language than the rule says. The one it replaces waits out
+  is started anew in the same way where Setup came up in another language than the rule says. The new one gets the
+  language the first came up in as `/SHOWN=`: as in the glass window, only another one is written. The one it replaces waits out
   of sight and ends with its exit code. The start goes through `CreateProcess`: the script's `Exec` refuses to start the
   Setup it is called from. With `/LOG=x.log` the new one writes `x-2.log`, or the next number no file has, because the first still
   has its own open.

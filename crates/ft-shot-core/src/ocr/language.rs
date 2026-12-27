@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub struct Language {
     /// BCP-47, as the system reports it. This is what the setting stores.
     pub tag: String,
-    /// The system's display name for the user.
+    /// Its Chinese name.
     pub name: String,
     /// The system's English name.
     pub english: String,
