@@ -2413,10 +2413,11 @@ fn general_apply(edit: settings::GeneralEdit, shown: &settings::GeneralNow) -> s
             for attempt in 0..2 {
                 let Some(saved) = with(|a| {
                     let mut p = a.prefs.clone();
-                    match edit {
-                        GeneralEdit::Tray(on) => p.tray = on,
-                        GeneralEdit::Language(l) => p.language = l,
-                        GeneralEdit::Autostart(_) => {}
+                    if let GeneralEdit::Tray(on) = edit {
+                        p.tray = on;
+                    }
+                    if let GeneralEdit::Language(l) = edit {
+                        p.language = l;
                     }
                     a.store.save_unless_accepted_since(ft_prefs_core::groups::Value::Preferences(p.clone()), seen).map(|()| p)
                 }) else {
@@ -2431,8 +2432,7 @@ fn general_apply(edit: settings::GeneralEdit, shown: &settings::GeneralNow) -> s
                     }
                     Err(crate::storage::SaveRefusal::Stale { now: fresh }) if attempt == 0 => {
                         // An outside edit was accepted after the generation was read: it is applied first, then the
-                        // click is merged onto it once more.
-                        // Where that edit changed what the page showed, the click was made on another value and is not merged.
+                        // click is merged onto it once more, unless the edit changed what the page showed.
                         log("settings: preferences.json changed under the 常规 click; looked at again");
                         seen = fresh;
                         drain_mailboxes();

@@ -75,7 +75,10 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
   Setup it is called from. With `/LOG=x.log` the new one writes `x-again.log`, because the first still has its own open.
 - **The uninstaller** keeps the texts of the language FinalTools was installed in. Where the one set since is another, it
   asks its first question with the script's own texts and then runs itself once more with `/SILENT /ASKED=1`: Inno Setup asks
-  nothing then, and what is still to be asked and said comes from the script, in that language.
+  nothing then, and what is still to be asked and said comes from the script, in that language. The second run takes the
+  place of the first: it is started from the same copy in the temporary folder, with the first part of the uninstaller
+  (`unins000.exe`) as its own, and the one it replaces lets go of `unins000.dat`, waits, and ends with its exit code. So
+  whoever waits for `unins000.exe` sees what they would without it.
 - `Said` reads a text that is there in both languages, `<Name>_en` and `<Name>_zh_cn`, for all that is said where Setup's own
   language can be another one.
 

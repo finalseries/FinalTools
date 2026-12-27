@@ -281,6 +281,8 @@ const
   INFINITE_WAIT = $FFFFFFFF;
   QS_ALLINPUT = $04FF;
   PM_REMOVE = 1;
+  CREATE_SUSPENDED = 4;
+  FILE_TYPE_DISK = 1;
 
 type
   { STARTUPINFO, PROCESS_INFORMATION and MSG in 64 bits, as the numbers of eight bytes they are made of. }
@@ -303,6 +305,12 @@ function GetExitCodeProcess(Handle: THandle; var Code: DWORD): BOOL;
 function CreateProcess(Exe, CommandLine: String; ProcessSecurity, ThreadSecurity: NativeUInt; InheritHandles: BOOL; Flags: DWORD;
   Environment, Folder: NativeUInt; var Startup: TStartupInfo; var Made: TProcessInfo): BOOL;
   external 'CreateProcessW@kernel32.dll stdcall';
+function ResumeThread(Handle: THandle): DWORD;
+  external 'ResumeThread@kernel32.dll stdcall';
+function GetFileType(Handle: THandle): DWORD;
+  external 'GetFileType@kernel32.dll stdcall';
+function GetFinalPathNameByHandle(Handle: THandle; Path: String; Size, Flags: DWORD): DWORD;
+  external 'GetFinalPathNameByHandleW@kernel32.dll stdcall';
 function MsgWaitForMultipleObjects(Count: DWORD; var Handle: NativeUInt; All: BOOL; Milliseconds, Mask: DWORD): DWORD;
   external 'MsgWaitForMultipleObjects@user32.dll stdcall';
 function PeekMessage(var Message: TWaitingMessage; Wnd: HWND; First, Last, Remove: UINT): BOOL;
@@ -394,9 +402,9 @@ begin
   Folder := AddBackslash(Folder) + 'launcher\';
   if LoadStringsFromFile(Folder + 'setup-choices.txt', Lines) then
     for I := 0 to GetArrayLength(Lines) - 1 do
-      if Lines[I] = 'language' + #9 + ENGLISH_SET then
+      if Trim(Lines[I]) = 'language' + #9 + ENGLISH_SET then
         Result := ENGLISH
-      else if Lines[I] = 'language' + #9 + CHINESE_SET then
+      else if Trim(Lines[I]) = 'language' + #9 + CHINESE_SET then
         Result := CHINESE;
   if (Result = '') and LoadStringFromFile(Folder + 'preferences.json', Read) then
   begin
@@ -444,13 +452,16 @@ begin
     Result := DataRootFor(WizardDirValue);
 end;
 
-{ This Setup or uninstaller started once more, without what it was given in LeaveOut and with More. Code is what it ends
-  with, where that is waited for. Setup's own Exec refuses to start the Setup it is called from. This one still has the
-  file of its /LOG= open, and a Setup that cannot write its log ends: the other gets a file beside it. }
-function StartAgain(const Exe, LeaveOut, More: String; Wait: Boolean; var Code: DWORD): Boolean;
+{ This Setup or uninstaller started once more in place of this one, without what it was given in LeaveOut and with More.
+  This one waits for it out of sight and ends as it did: whoever started this one learns when it is over, and how. Comes
+  back only where the other could not be started. LetGo is a file of this one that the other needs for itself, or 0.
+  Setup's own Exec refuses to start the Setup it is called from. This one still has the file of its /LOG= open, and a Setup
+  that cannot write its log ends: the other gets a file beside it. }
+procedure GoOnAs(const Exe, LeaveOut, More: String; LetGo: THandle);
 var
   Params, Param, LogFile: String;
   I: Integer;
+  Code: DWORD;
   Startup: TStartupInfo;
   Made: TProcessInfo;
   Message: TWaitingMessage;
@@ -467,23 +478,25 @@ begin
       Params := Params + AddQuotes(Param) + ' ';
   end;
   Startup[0] := STARTUP_INFO_BYTES;
-  Result := CreateProcess(Exe, AddQuotes(Exe) + ' ' + Params + More, 0, 0, False, 0, 0, 0, Startup, Made);
-  if not Result then
+  if not CreateProcess(Exe, AddQuotes(Exe) + ' ' + Params + More, 0, 0, False, CREATE_SUSPENDED, 0, 0, Startup, Made) then
   begin
     Log('could not be started once more: ' + SysErrorMessage(DLLGetLastError));
     Exit;
   end;
+  if LetGo <> 0 then
+    CloseHandle(LetGo);
+  ResumeThread(Made[1]);
   CloseHandle(Made[1]);
-  if Wait then
-  begin
-    { Windows are kept answering meanwhile. }
-    while MsgWaitForMultipleObjects(1, Made[0], False, INFINITE_WAIT, QS_ALLINPUT) = 1 do
-      while PeekMessage(Message, 0, 0, 0, PM_REMOVE) do
-        DispatchMessage(Message);
-    if not GetExitCodeProcess(Made[0], Code) then
-      Code := 1;
-  end;
-  CloseHandle(Made[0]);
+  { Windows are kept answering meanwhile. }
+  while MsgWaitForMultipleObjects(1, Made[0], False, INFINITE_WAIT, QS_ALLINPUT) = 1 do
+    while PeekMessage(Message, 0, 0, 0, PM_REMOVE) do
+      DispatchMessage(Message);
+  if not GetExitCodeProcess(Made[0], Code) then
+    Code := 1;
+  { Neither Setup nor the uninstaller has a way of its own to end with a code this early. Its loader, or the uninstaller's
+    first part, takes the rest away. }
+  DelTree(ExpandConstant('{tmp}'), True, True, True);
+  ExitProcess(Code);
 end;
 
 { The uninstaller keeps the language FinalTools was installed in. Where the one set since is another, it asks here, and
@@ -854,7 +867,8 @@ begin
   Result := DataFolder + '\setup-choices.txt';
 end;
 
-{ Whether an earlier install left this choice, a whole line, and FinalTools has not taken it over yet. }
+{ Whether an earlier install left this choice, a line without the white space around it, and FinalTools
+  has not taken it over yet. }
 function ChoiceLeft(const Choice: String): Boolean;
 var
   Lines: TArrayOfString;
@@ -863,7 +877,7 @@ begin
   Result := False;
   if LoadStringsFromFile(ChoicesFile, Lines) then
     for I := 0 to GetArrayLength(Lines) - 1 do
-      Result := Result or (Lines[I] = Choice);
+      Result := Result or (Trim(Lines[I]) = Choice);
 end;
 
 { Chosen at an earlier install and still to be fetched. }
@@ -906,19 +920,10 @@ begin
     SetPreviousData(PreviousDataKey, 'PluginsAsked', '1');
 end;
 
-{ The wizard in this language in place of this Setup, which waits for it out of sight and ends as it did: whoever started
-  this one learns when it is over, and how. Comes back only where it could not be started. What Setup's loader adds for the
-  Setup it starts is not passed on. }
+{ The wizard in this language in place of this Setup. What Setup's loader adds for the Setup it starts is not passed on. }
 procedure GoOnInClassic(const Language, More: String);
-var
-  Code: DWORD;
 begin
-  if StartAgain(ExpandConstant('{srcexe}'), '/sl5=/lang=/classic=/plugins=', '/CLASSIC=1 /LANG=' + Language + ' ' + More, True, Code) then
-  begin
-    { Setup itself has no way to end with a code before it installed anything. Its loader takes the rest away. }
-    DelTree(ExpandConstant('{tmp}'), True, True, True);
-    ExitProcess(Code);
-  end;
+  GoOnAs(ExpandConstant('{srcexe}'), '/sl5=/lang=/classic=/plugins=', '/CLASSIC=1 /LANG=' + Language + ' ' + More, 0);
 end;
 
 function NewText(Parent: TWinControl; const Caption: String; Left, Top, Width: Integer): TNewStaticText;
@@ -1367,10 +1372,13 @@ var
 begin
   Result := not FileExists(ChoicesFile) or LoadStringsFromFile(ChoicesFile, Was);
   for I := 0 to GetArrayLength(Was) - 1 do
+  begin
+    Was[I] := Trim(Was[I]);
     if ((Pos('summon' + #9, Was[I]) = 1) and not Summon.Touched)
       or ((Pos('capture' + #9, Was[I]) = 1) and not Capture.Touched)
       or ((Was[I] = 'take_back') and not TakeBackTouched) then
       AddLine(Lines, Was[I]);
+  end;
 end;
 
 { One choice a line, a tab between its parts; FinalTools takes the file over and removes it. Of the combinations only
@@ -1663,16 +1671,46 @@ begin
     Result := MsgBox(Said('DeleteData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
 end;
 
-{ The second run deletes the file this one was started from, so it is not waited for. Where it cannot be started, this one
-  goes on, in the language it was installed in. }
+{ The list of what was installed, which the uninstaller keeps open for itself from its start on; 0 where it is not found. }
+function InstalledList: THandle;
+var
+  Handle: Integer;
+  Name, Path: String;
+  Size: DWORD;
+begin
+  Result := 0;
+  Name := Lowercase(ChangeFileExt(ExtractFileName(ExpandConstant('{uninstallexe}')), '.dat'));
+  { Handles are multiples of four, and a process this young has few. }
+  for Handle := 1 to 4096 do
+    if (Result = 0) and (GetFileType(Handle * 4) = FILE_TYPE_DISK) then
+    begin
+      SetLength(Path, 2048);
+      Size := GetFinalPathNameByHandle(Handle * 4, Path, 2048, 0);
+      if (Size > 0) and (Size < 2048) then
+        if Lowercase(ExtractFileName(Copy(Path, 1, Size))) = Name then
+          Result := Handle * 4;
+    end;
+end;
+
+{ The second run is one of this process's own program, in the place of this process: the first part of the uninstaller,
+  which whoever uninstalls waits for, is told by it when to end. Where it cannot be started, this one goes on, in the
+  language FinalTools was installed in. }
 function InitializeUninstall: Boolean;
 var
-  Code: DWORD;
+  List: THandle;
 begin
   Result := UninstallSilent or (Language = ActiveLanguage);
+  if Result then
+    Exit;
+  Result := SayInOther('ConfirmUninstall', MB_YESNO or MB_ICONQUESTION or MB_DEFBUTTON2) = IDYES;
   if not Result then
-    if SayInOther('ConfirmUninstall', MB_YESNO or MB_ICONQUESTION or MB_DEFBUTTON2) = IDYES then
-      Result := not StartAgain(ExpandConstant('{uninstallexe}'), '/secondphase=/firstphasewnd=/initprocwnd=/asked=', '/SILENT /ASKED=1', False, Code);
+    Exit;
+  List := InstalledList;
+  if List = 0 then
+    Log('the open list of installed files is not found')
+  else
+    GoOnAs(ParamStr(0), '/secondphase=/firstphasewnd=/asked=', '/SECONDPHASE=' + AddQuotes(ExpandConstant('{uninstallexe}'))
+      + ' /FIRSTPHASEWND=' + ExpandConstant('{param:FIRSTPHASEWND|0}') + ' /SILENT /ASKED=1', List);
 end;
 
 procedure InitializeUninstallProgressForm;
