@@ -1,5 +1,6 @@
 //! Shared command availability for keyboard and menu dispatch.
 
+use ft_common::lang::Text;
 use ft_common::tr;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -17,7 +18,7 @@ pub enum Command {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MenuExtension {
     pub id: u32,
-    pub label: &'static str,
+    pub label: Text,
     pub enabled: bool,
 }
 
@@ -70,7 +71,7 @@ pub fn menu_items(topmost: bool, options: MenuOptions<'_>) -> Vec<MenuItem> {
         options
             .extensions
             .iter()
-            .map(|e| item(Command::Extension(e.id), e.label)),
+            .map(|e| item(Command::Extension(e.id), e.label.s())),
     );
     menu.extend([
         MenuItem::Separator,

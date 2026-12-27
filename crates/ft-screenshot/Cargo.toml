@@ -12,6 +12,7 @@ description = "Private Windows screenshot helper for FinalTools."
 shot-test-actions = ["ft-shot-core/shot-test-actions"]
 
 [dependencies]
+ft-common = { path = "../ft-common", version = "0.0.0" }
 ft-shot-core = { path = "../ft-shot-core", version = "0.0.0" }
 image = { version = "0.25.9", default-features = false, features = ["gif", "jpeg", "png"] }
 windows-core = "0.101"

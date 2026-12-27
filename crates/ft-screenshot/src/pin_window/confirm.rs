@@ -1,6 +1,7 @@
 //! A modeless prompt. The window procedure records a choice only. The
 //! board consumes it after dispatch, before the next queued message.
 use super::{monitor_work_at_cursor, Class, Notice, Window};
+use ft_common::{tr, trf, wtr};
 use ft_shot_core::watch::Choice;
 use windows::{
     core::{w, Owned, HSTRING, PCWSTR},
@@ -51,7 +52,7 @@ impl Confirm {
             let h = CreateWindowExW(
                 ex,
                 CLASS,
-                w!("关闭所有贴图"),
+                wtr!("关闭所有贴图", "Close all pins"),
                 style,
                 cx,
                 cy,
@@ -132,21 +133,23 @@ impl Confirm {
             child(
                 100,
                 w!("STATIC"),
-                &HSTRING::from(format!("确定要关闭全部 {count} 张贴图吗？")),
+                &HSTRING::from(
+                    trf!(zh: ("确定要关闭全部 {count} 张贴图吗？"), en: ("Close {}?", ft_common::lang::count(count, "pin", "pins"))),
+                ),
                 WINDOW_STYLE::default(),
                 [18, 20, 324, 42],
             )?;
             child(
                 CLOSE_ALL,
                 w!("BUTTON"),
-                &HSTRING::from("关闭全部"),
+                &HSTRING::from(tr!("关闭全部", "Close all")),
                 WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 [132, 70, 100, 34],
             )?;
             let cancel = child(
                 CANCEL,
                 w!("BUTTON"),
-                &HSTRING::from("取消"),
+                &HSTRING::from(tr!("取消", "Cancel")),
                 WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
                 [244, 70, 100, 34],
             )?;

@@ -11,6 +11,10 @@ use super::{
     Class, Notice, Origin, Window,
 };
 use crate::ocr::recognizer::Read;
+use ft_common::{
+    lang::{self, Lang},
+    tr, trf, wtr,
+};
 use ft_screenshot::pin::PinImage;
 use ft_shot_core::{
     ocr::{Document, Languages, Layout, OutOfMemory, Page, Recognition, TextSize},
@@ -46,7 +50,6 @@ use windows::{
 };
 
 const CLASS: PCWSTR = w!("FinalTools.Screenshot.OcrResult");
-const TITLE: PCWSTR = w!("文字识别结果");
 const COPY: usize = 100;
 /// The first of the tools. The others follow in their order.
 const TOOLS: usize = 110;
@@ -249,7 +252,7 @@ impl ResultWindow {
             let frame = CreateWindowExW(
                 WS_EX_APPWINDOW,
                 CLASS,
-                TITLE,
+                wtr!("文字识别结果", "Recognized text"),
                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 at.left,
                 at.top,
@@ -287,7 +290,7 @@ impl ResultWindow {
             let label = child(
                 plain,
                 w!("STATIC"),
-                w!("识别出的文字"),
+                wtr!("识别出的文字", "Recognized text"),
                 Default::default(),
                 0,
             )?;
@@ -296,7 +299,7 @@ impl ResultWindow {
                 | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32);
             let edit = child(plain, w!("EDIT"), PCWSTR::null(), style, 0)?;
             let style = WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
-            let button = child(plain, w!("BUTTON"), w!("复制"), style, COPY)?;
+            let button = child(plain, w!("BUTTON"), wtr!("复制", "Copy"), style, COPY)?;
             let mut tools = [HWND::default(); 5];
             for (i, tool) in Tool::ALL.into_iter().enumerate() {
                 let label: Vec<u16> = tool.label().encode_utf16().chain([0]).collect();
@@ -602,7 +605,7 @@ impl State {
     /// Says how much text there is, in which language, or what is going on.
     pub(super) fn tell(&self) {
         let line = if self.reading.get() {
-            "正在重新识别…".to_owned()
+            tr!("正在重新识别…", "Recognizing again…").to_owned()
         } else {
             let document = self.document.borrow();
             let text = document.text();
@@ -613,7 +616,7 @@ impl State {
             };
             let count = text.iter().filter(seen).count();
             let lines = text.split(|u| *u == u16::from(b'\n')).count();
-            format!("{count} 字 · {lines} 行 · {}", self.language_name())
+            trf!(zh: ("{count} 字 · {lines} 行 · {}", self.language_name()), en: ("{} · {} · {}", ft_common::lang::count(count, "character", "characters"), ft_common::lang::count(lines, "line", "lines"), self.language_name()))
         };
         let line: Vec<u16> = line.encode_utf16().chain([0]).collect();
         unsafe {
@@ -833,14 +836,14 @@ impl State {
         let undo = self.document.borrow().can_undo();
         let paste = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_ok();
         let items = [
-            (w!("撤销(&U)\tCtrl+Z"), undo),
+            (wtr!("撤销(&U)\tCtrl+Z", "&Undo\tCtrl+Z"), undo),
             (PCWSTR::null(), false),
-            (w!("剪切(&T)\tCtrl+X"), selected),
-            (w!("复制(&C)\tCtrl+C"), selected),
-            (w!("粘贴(&P)\tCtrl+V"), paste),
-            (w!("删除(&D)\tDel"), selected),
+            (wtr!("剪切(&T)\tCtrl+X", "Cu&t\tCtrl+X"), selected),
+            (wtr!("复制(&C)\tCtrl+C", "&Copy\tCtrl+C"), selected),
+            (wtr!("粘贴(&P)\tCtrl+V", "&Paste\tCtrl+V"), paste),
+            (wtr!("删除(&D)\tDel", "&Delete\tDel"), selected),
             (PCWSTR::null(), false),
-            (w!("全选(&A)\tCtrl+A"), text),
+            (wtr!("全选(&A)\tCtrl+A", "Select &all\tCtrl+A"), text),
         ];
         let mut at = POINT {
             x: l.0 as i16 as i32,
@@ -1060,7 +1063,7 @@ impl Area {
 /// The tools from this edge on, and where the text begins below them. Those
 /// that do not fit go on the next line.
 fn bar(area: &Area, edge: i32) -> ([RECT; 5], i32) {
-    let (gap, width, height) = (area.px(6), area.px(TOOL.0), area.px(TOOL.1));
+    let (gap, width, height) = (area.px(6), area.px(tool()), area.px(30));
     let (mut left, mut top) = (edge, area.px(8));
     let tools = Tool::ALL.map(|_| {
         if left > edge && left + width > area.width - area.px(8) {
@@ -1078,8 +1081,13 @@ fn bar(area: &Area, edge: i32) -> ([RECT; 5], i32) {
     (tools, top + height + area.px(8))
 }
 
-/// A tool, in logical pixels.
-const TOOL: (i32, i32) = (70, 30);
+/// How wide a tool is, in logical pixels, for the names in the language.
+fn tool() -> i32 {
+    match lang::current() {
+        Lang::Zh => 70,
+        Lang::En => 84,
+    }
+}
 
 /// The resolution that makes the message font as large as the user wants it.
 fn scaled(dpi: u32, size: TextSize) -> u32 {

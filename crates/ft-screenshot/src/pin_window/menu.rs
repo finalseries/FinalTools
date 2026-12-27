@@ -87,7 +87,7 @@ fn native_flags_and_dispatch() {
             save_as_recovery: true,
             extensions: &[MenuExtension {
                 id: 0,
-                label: "OCR",
+                label: ft_common::lang::Text::same("OCR"),
                 enabled: true,
             }],
             ..Default::default()

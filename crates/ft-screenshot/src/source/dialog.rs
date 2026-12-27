@@ -8,6 +8,7 @@
 //! Known exception, accepted by the owner: Windows may ask a site whether an
 //! address exists while the user still types it, mostly on a busy computer.
 //! Nothing here can prevent that and keep both fields.
+use ft_common::wtr;
 use ft_shot_core::notice::{Notice, PinError};
 use std::{
     cell::{Cell, RefCell},
@@ -430,11 +431,11 @@ fn show(
 ) -> Result<PathBuf> {
     let filters = [
         COMDLG_FILTERSPEC {
-            pszName: w!("图片"),
+            pszName: wtr!("图片", "Images"),
             pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.gif"),
         },
         COMDLG_FILTERSPEC {
-            pszName: w!("所有文件"),
+            pszName: wtr!("所有文件", "All files"),
             pszSpec: w!("*.*"),
         },
     ];

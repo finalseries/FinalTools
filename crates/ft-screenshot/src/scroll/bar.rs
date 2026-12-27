@@ -1,6 +1,10 @@
 //! The small bar beside the region: how it goes, and the two ways to end it.
 //! Everything is in physical pixels, and the buttons are in those of the bar.
 use crate::annotate_win::gdi_text;
+use ft_common::{
+    lang::{self, Lang},
+    tr,
+};
 use ft_screenshot::glass::{Canvas, Rect, ACCENT, WHITE};
 use ft_shot_core::{
     notice::Notice,
@@ -8,12 +12,20 @@ use ft_shot_core::{
 };
 
 // Logical pixels.
-const SIZE: (i32, i32) = (364, 48);
-const BUTTON: (i32, i32) = (76, 32);
+const HEIGHT: i32 = 48;
+const BUTTON: i32 = 32;
 const PAD: i32 = 8;
 /// From the region to the bar, with the border between them.
 const GAP: i32 = 10;
 const BORDER: i32 = 3;
+
+/// How wide the bar and each of its buttons are, for the texts of the language.
+fn widths() -> (i32, i32) {
+    match lang::current() {
+        Lang::Zh => (364, 76),
+        Lang::En => (440, 88),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
@@ -25,6 +37,8 @@ pub enum Button {
 pub struct Place {
     pub rect: DesktopRect,
     pub dpi: u32,
+    /// Of one button, in logical pixels.
+    button: i32,
     /// There is no room beside the region.
     pub inside: bool,
 }
@@ -76,7 +90,8 @@ pub fn place(layout: &Layout, region: DesktopRect) -> Option<Place> {
     let (monitor, seen) =
         shown.max_by_key(|(_, r)| i64::from(r.width()) * i64::from(r.height()))?;
     let (screen, dpi) = (monitor.rect, monitor.dpi);
-    let size = (px(dpi, SIZE.0), px(dpi, SIZE.1));
+    let (width, button) = widths();
+    let size = (px(dpi, width), px(dpi, HEIGHT));
     if size.0 > screen.width() || size.1 > screen.height() {
         return None;
     }
@@ -96,6 +111,7 @@ pub fn place(layout: &Layout, region: DesktopRect) -> Option<Place> {
     Some(Place {
         rect: beside.unwrap_or(sized(x, within, size)),
         dpi,
+        button,
         inside: beside.is_none(),
     })
 }
@@ -121,7 +137,7 @@ pub fn border(region: DesktopRect, dpi: u32) -> [DesktopRect; 4] {
 
 impl Place {
     fn buttons(self) -> [(Button, DesktopRect); 2] {
-        let (w, h) = (px(self.dpi, BUTTON.0), px(self.dpi, BUTTON.1));
+        let (w, h) = (px(self.dpi, self.button), px(self.dpi, BUTTON));
         let pad = px(self.dpi, PAD);
         let top = (self.rect.height() - h) / 2;
         let last = self.rect.width() - pad - w;
@@ -164,14 +180,14 @@ impl Place {
             let name = match button {
                 Button::Finish => {
                     canvas.button(r, corner, ACCENT, scale);
-                    "完成"
+                    tr!("完成", "Done")
                 }
                 Button::Cancel => {
                     canvas.fill(r, corner, WHITE, 0.14);
                     if escape {
-                        "取消 Esc"
+                        tr!("取消 Esc", "Cancel Esc")
                     } else {
-                        "取消"
+                        tr!("取消", "Cancel")
                     }
                 }
             };

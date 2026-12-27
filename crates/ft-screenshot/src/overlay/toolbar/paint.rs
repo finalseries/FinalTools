@@ -2,6 +2,7 @@
 //! one private buffer, so no half-painted state reaches the screen.
 use super::*;
 use crate::annotate_win::gdi_text;
+use ft_common::{tr, trf};
 use ft_screenshot::{
     annotate::GlyphMask,
     glass::{icon, to_rgb, Canvas, Icon, Rect, Rgb, ACCENT, WHITE},
@@ -201,7 +202,7 @@ impl Bar {
             Piece::Layer => {
                 let session = overlay.annotate.borrow();
                 let at = session.selected().map_or(0, |at| at + 1);
-                let text = format!("图层 {at}/{}", session.active_count());
+                let text = trf!("图层 {at}/{}", "Layer {at}/{}", session.active_count());
                 let r = brush.rect(r);
                 brush.text(r, &text, 13., false, 0.85)?;
             }
@@ -350,7 +351,7 @@ impl Bar {
                     let hover = self.hover == Some(button);
                     let fill = if hover { 0.24 } else { 0.12 };
                     brush.canvas.fill(r, r.h / 2., WHITE, fill);
-                    brush.text(r, "更多颜色…", 13., false, 1.)?;
+                    brush.text(r, tr!("更多颜色…", "More colors…"), 13., false, 1.)?;
                 }
                 _ => (),
             }
