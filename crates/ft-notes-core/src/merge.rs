@@ -218,13 +218,33 @@ impl Marks {
     }
 }
 
-/// A choice between a text and the same text is none: of the lines that belong together one with each text stays (REQ-1143),
-/// the one that has it on the `site` when there is one.
-fn without_doubles(lines: &mut Vec<Line>, site: &HashMap<LineId, &Line>) {
+type ById<'a> = HashMap<LineId, &'a Line>;
+
+/// A choice between a text and the same text is none: of the lines with one mark one with each text stays (REQ-1143), the one
+/// that has it on the `site` when there is one. Where one side chose a line and dropped another, which the other side made the
+/// same as the chosen one, there is nothing to keep of it. Two that were both kept on purpose stay.
+fn without_doubles(lines: &mut Vec<Line>, base: &ById<'_>, local: &ById<'_>, site: &ById<'_>) {
     fn same(a: &Body, b: &Body) -> bool {
         match (a, b) {
             (Body::Words(a), Body::Words(b)) => a.text == b.text,
             (a, b) => a == b,
+        }
+    }
+    let sides = [(local, site), (site, local)];
+    let mark = |side: &ById<'_>, id: &LineId| side.get(id).and_then(|l| l.rival);
+    // What one side kept, by the mark it has on the other. A line that is new now stands under the one it is a text of.
+    let mut kept: [HashMap<LineId, Vec<&Body>>; 2] = Default::default();
+    let mut id = None;
+    for line in lines.iter() {
+        if local.contains_key(&line.id) || site.contains_key(&line.id) {
+            id = Some(line.id);
+        }
+        for ((open, other), kept) in sides.iter().zip(&mut kept) {
+            let known = id.filter(|id| other.contains_key(id));
+            let mark = known.and_then(|id| mark(open, &id));
+            if let Some(mark) = mark {
+                kept.entry(mark).or_default().push(&line.body);
+            }
         }
     }
     let mut marked: Vec<&Line> = lines.iter().filter(|l| l.rival.is_some()).collect();
@@ -236,8 +256,15 @@ fn without_doubles(lines: &mut Vec<Line>, site: &HashMap<LineId, &Line>) {
     let mut there: HashMap<Option<LineId>, Vec<&Body>> = HashMap::new();
     let mut doubles: HashSet<LineId> = HashSet::new();
     for line in marked {
+        let has = |bodies: &[&Body]| bodies.iter().any(|body| same(body, &line.body));
+        let dropped = sides.iter().zip(&kept).any(|((open, other), kept)| {
+            let mark = mark(open, &line.id)
+                .filter(|_| base.contains_key(&line.id) && !other.contains_key(&line.id));
+            mark.and_then(|mark| kept.get(&mark))
+                .is_some_and(|k| has(k))
+        });
         let there = there.entry(line.rival).or_default();
-        if there.iter().any(|body| same(body, &line.body)) {
+        if dropped || has(there) {
             doubles.insert(line.id);
         } else {
             there.push(&line.body);
@@ -252,7 +279,7 @@ fn merge_lines(
     site: &[Line],
     new_id: &mut dyn FnMut() -> [u8; 16],
 ) -> Vec<Line> {
-    fn by_id(lines: &[Line]) -> HashMap<LineId, &Line> {
+    fn by_id(lines: &[Line]) -> ById<'_> {
         lines.iter().map(|l| (l.id, l)).collect()
     }
     let only = match (local == site || base == local, base == site) {
@@ -262,7 +289,7 @@ fn merge_lines(
     };
     if let Some(only) = only {
         let mut out = only.to_vec();
-        without_doubles(&mut out, &by_id(site));
+        without_doubles(&mut out, &by_id(base), &by_id(local), &by_id(site));
         unmark_single(&mut out);
         return out;
     }
@@ -313,7 +340,7 @@ fn merge_lines(
     for line in &mut out {
         line.rival = line.rival.map(|mark| marks.meaning(mark));
     }
-    without_doubles(&mut out, &s);
+    without_doubles(&mut out, &b, &l, &s);
     unmark_single(&mut out);
     if out.is_empty() {
         // Each side deleted what the other had left. A note has a line.
@@ -334,8 +361,9 @@ fn merge_line(
     let id = site.id;
     let one = |body: Body| (Line { id, body, rival }, None);
     let mut both = |site: Body, local: Body| {
-        let rival = Some(rival.unwrap_or(id));
         let other = LineId(new_id());
+        // A new id also for the two: that of the line can still be the mark of others.
+        let rival = Some(rival.unwrap_or(other));
         (
             Line {
                 id,

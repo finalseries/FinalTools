@@ -3,6 +3,7 @@
 mod common;
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::{ids, line, lines, picture, show};
 use ft_notes_core::edit::{Editor, Pos, Selection};
@@ -25,9 +26,14 @@ fn head() -> Head {
 
 fn merged(base: &[Line], local: &[Line], site: &[Line]) -> Vec<Line> {
     let h = head();
-    let mut new = ids(5000);
+    // As new ids are: never one that was there before, also when merging what came out of merging.
+    static NEXT: AtomicU64 = AtomicU64::new(1 << 40);
+    let mut new = || u128::from(NEXT.fetch_add(1, Ordering::Relaxed)).to_be_bytes();
     let of = |lines| Version::new(&h, lines);
-    merge_note(Some(of(base)), of(local), of(site), &mut new).1
+    let out = merge_note(Some(of(base)), of(local), of(site), &mut new).1;
+    let every: HashSet<LineId> = out.iter().map(|l| l.id).collect();
+    assert_eq!(every.len(), out.len(), "every id once");
+    out
 }
 
 /// The lines as entries, with `!` before a line that has a rival.
@@ -254,13 +260,8 @@ fn k_1132_chosen_differently_on_two_computers() {
         lines[1] = line(lines[1].id, text);
         lines
     };
-    let later = |lines: &[Line]| {
-        let h = head();
-        let (local, site) = (rewritten(lines, "丙版"), rewritten(lines, "丁版"));
-        let of = |lines| Version::new(&h, lines);
-        // Another id than the line of the first conflict got.
-        merge_note(Some(of(lines)), of(&local), of(&site), &mut ids(6000)).1
-    };
+    let later =
+        |lines: &[Line]| merged(lines, &rewritten(lines, "丙版"), &rewritten(lines, "丁版"));
     let three = ["!丁版", "!丙版", "!乙版", "x", "y"];
     assert_eq!(texts(&merged(&both, &second, &later(&first))), three);
     assert_eq!(texts(&merged(&both, &later(&first), &second)), three);
@@ -311,6 +312,30 @@ fn k_1132_chosen_differently_on_two_computers() {
             ["x", "y", "丙版", "甲版"]
         );
     }
+    // One side chose the one that the other made the second one the same as.
+    for (local, site) in [(&first, &double), (&double, &first)] {
+        assert_eq!(shown(&merged(&both, local, site)), ["x", "甲版", "y"]);
+    }
+    // One of three is chosen, the other two are changed there. When the chosen one is changed on both sides after that, its
+    // two texts are no choice between four.
+    let mut had = note(&[(1, "甲"), (2, "乙"), (3, "丙")]);
+    had.iter_mut()
+        .for_each(|l| l.rival = Some(LineId(1u128.to_be_bytes())));
+    let mark = had[0].rival;
+    let mut there = note(&[(1, "甲"), (2, "乙改"), (3, "丙改")]);
+    there.iter_mut().for_each(|l| l.rival = mark);
+    let one = merged(&had, &note(&[(1, "甲")]), &there);
+    assert_eq!(shown(&one), ["甲", "!乙改", "!丙改"]);
+    let with = |text: &str| {
+        let mut lines = one.clone();
+        lines[0] = line(one[0].id, text);
+        lines
+    };
+    let four = merged(&one, &with("甲一"), &with("甲二"));
+    assert_eq!(shown(&four), ["!甲二", "!甲一", "!乙改", "!丙改"]);
+    assert_eq!(four[0].rival, four[1].rival);
+    assert_eq!(four[2].rival, four[3].rival);
+    assert_ne!(four[0].rival, four[2].rival);
     // The same choice twice is a choice.
     assert_eq!(shown(&merged(&both, &first, &first)), ["x", "甲版", "y"]);
     let mut elsewhere = first.clone();
@@ -1194,15 +1219,15 @@ fn random_rivals_are_the_same_from_both_sides() {
         out
     }
     let texts = ["甲", "乙", "丙", "丁", "戊"];
-    for seed in 1..=40_000u64 {
+    let case = |seed: u64| {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut base = note(&[(1, "甲"), (2, "乙"), (3, "丙"), (4, "丁"), (9, "end")]);
         let first = 2 + rng.below(3);
         for line in &mut base[..first] {
             line.rival = Some(LineId(1u128.to_be_bytes()));
         }
-        let mut side = |n: u128| {
-            let mut lines = base.clone();
+        let mut side = |base: &[Line], n: u128| {
+            let mut lines = base.to_vec();
             for step in 0..rng.below(5) as u128 {
                 let at = rng.below(lines.len());
                 match rng.below(6) {
@@ -1239,27 +1264,64 @@ fn random_rivals_are_the_same_from_both_sides() {
             }
             lines
         };
-        let (a, b) = (side(1), side(2));
-        let (one, other) = (merged(&base, &a, &b), merged(&base, &b, &a));
-        sound(&one);
-        assert_eq!(seen(&one), seen(&other), "seed {seed}");
-        for out in [&one, &merged(&base, &base, &b), &merged(&base, &a, &base)] {
-            sound(out);
-            assert!(unmarked(out) == *out, "seed {seed}: a mark was left alone");
-        }
-        let plain = merged(&base, &unmarked(&a), &unmarked(&b));
-        assert_eq!(seen(&one), seen(&plain), "seed {seed}: a mark alone");
-        // What was written is there.
-        for line in a.iter().chain(&b) {
-            let old = base.iter().find(|l| l.id == line.id);
-            if old.is_none_or(|old| old.body != line.body) {
-                assert!(one.iter().any(|l| l.body == line.body), "seed {seed}: lost");
+        for round in [0, 1] {
+            let (a, b) = (side(&base, 10 * round + 1), side(&base, 10 * round + 2));
+            let (one, other) = (merged(&base, &a, &b), merged(&base, &b, &a));
+            sound(&one);
+            assert_eq!(seen(&one), seen(&other), "seed {seed}");
+            for out in [&one, &merged(&base, &base, &b), &merged(&base, &a, &base)] {
+                sound(out);
+                assert!(unmarked(out) == *out, "seed {seed}: a mark was left alone");
             }
+            let plain = merged(&base, &unmarked(&a), &unmarked(&b));
+            assert_eq!(seen(&one), seen(&plain), "seed {seed}: a mark alone");
+            // Which id a mark is makes no difference.
+            let renamed = |lines: &[Line]| {
+                let mut lines = lines.to_vec();
+                for line in &mut lines {
+                    line.rival = line
+                        .rival
+                        .map(|mark| LineId(mark.0.map(|byte| byte ^ 0xA5)));
+                }
+                lines
+            };
+            let plain = merged(&renamed(&base), &renamed(&a), &renamed(&b));
+            assert_eq!(seen(&one), seen(&plain), "seed {seed}: another mark");
+            // Two of one group have one text only where a side had chosen to keep both.
+            let (a, b) = (unmarked(&a), unmarked(&b));
+            let find = |lines: &[Line], id| lines.iter().find(|l| l.id == id).cloned();
+            for (at, x) in one.iter().enumerate() {
+                for y in one[at + 1..].iter().filter(|y| y.body == x.body) {
+                    let mark = |l: &Line| find(&base, l.id).and_then(|l| l.rival);
+                    if mark(x).is_some() && mark(x) == mark(y) {
+                        let left = |side: &[Line]| match (find(side, x.id), find(side, y.id)) {
+                            (Some(x), Some(y)) => x.rival.is_none() || x.rival != y.rival,
+                            _ => false,
+                        };
+                        assert!(left(&a) || left(&b), "seed {seed}: a text twice");
+                    }
+                }
+            }
+            // What was written is there.
+            for line in a.iter().chain(&b) {
+                let old = base.iter().find(|l| l.id == line.id);
+                if old.is_none_or(|old| old.body != line.body) {
+                    assert!(one.iter().any(|l| l.body == line.body), "seed {seed}: lost");
+                }
+            }
+            // Once more changes nothing, and neither does it without a common version.
+            assert_eq!(seen(&merged(&one, &one, &one)), seen(&one), "seed {seed}");
+            assert_eq!(seen(&merged(&[], &one, &one)), seen(&one), "seed {seed}");
+            // And on with what came out.
+            base = one;
         }
-        // Once more changes nothing, and neither does it without a common version.
-        assert_eq!(seen(&merged(&one, &one, &one)), seen(&one), "seed {seed}");
-        assert_eq!(seen(&merged(&[], &one, &one)), seen(&one), "seed {seed}");
-    }
+    };
+    // Four threads, a quarter of the seeds each. A panic in one fails the test.
+    std::thread::scope(|scope| {
+        for part in 1..=4 {
+            scope.spawn(move || (part..=40_000).step_by(4).for_each(case));
+        }
+    });
 }
 
 /// The first of a note with a great many lines, all changed on both sides: seconds would be felt.

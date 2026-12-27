@@ -29,7 +29,7 @@ changed in different ways is the site's, but words are never dropped for it.
 | One of the two has no words left | the words stay, and there is nothing to choose between |
 | A line of the two is deleted, or the mark is taken away | that is the choice. A mark on one line alone means nothing. A choice does not count for a text that came after it: that one stays marked |
 | Other choices on two computers | all the lines that one of them kept, marked again, also when one of these has a new rival by now |
-| Two of a group have the same text | one of them stays, the site's first |
+| Two of a group have the same text | one of them stays: the one that was chosen, or else the site's. Two that were both kept on purpose stay |
 | A line that was deleted on one side | goes when the other left it as it was. Moving it does not count as a change |
 | The order | the site's. Lines that only this computer moved, added or kept go after the line that is before them here; the site's new lines come first at one place, and so does a line that was deleted here, changed there, and before it in `base` |
 | Each side deleted what the other had left | one empty line |
