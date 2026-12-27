@@ -49,22 +49,15 @@ fn main() {
         println!("cargo:rerun-if-changed=../../assets/brand/app-icon.ico.b64");
         println!("cargo:rerun-if-changed=../ft-launcher-win/src/base64.rs");
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-            let dir =
-                std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets the package directory");
+            let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets the package directory");
             let manifest = Path::new(&dir).join("src/ft-screenshot.manifest");
             println!("cargo:rustc-link-arg-bin={BIN}=/MANIFEST:EMBED");
-            println!(
-                "cargo:rustc-link-arg-bin={BIN}=/MANIFESTINPUT:{}",
-                manifest.display()
-            );
+            println!("cargo:rustc-link-arg-bin={BIN}=/MANIFESTINPUT:{}", manifest.display());
             // Its result and pin manager windows carry the same icon as the launcher's.
             embed_icon(&Path::new(&dir).join("../../assets/brand/app-icon.ico.b64"));
             // Ship the host's product version even though this internal crate stays at 0.0.0.
             let cargo = std::fs::read_to_string("../../Cargo.toml").expect("workspace manifest");
-            let version = cargo
-                .lines()
-                .skip_while(|line| *line != "[package]")
-                .skip(1)
+            let version = cargo.lines().skip_while(|line| *line != "[package]").skip(1)
                 .take_while(|line| !line.starts_with('['))
                 .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
                 .expect("FinalTools package version");
@@ -81,16 +74,8 @@ fn main() {
     let manifest = Path::new(&dir).join("src").join("finaltools.manifest");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bin=finaltools=/MANIFEST:EMBED");
-        println!(
-            "cargo:rustc-link-arg-bin=finaltools=/MANIFESTINPUT:{}",
-            manifest.display()
-        );
-        embed_icon(
-            &Path::new(&dir)
-                .join("assets")
-                .join("brand")
-                .join("app-icon.ico.b64"),
-        );
+        println!("cargo:rustc-link-arg-bin=finaltools=/MANIFESTINPUT:{}", manifest.display());
+        embed_icon(&Path::new(&dir).join("assets").join("brand").join("app-icon.ico.b64"));
         let version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets the package version");
         embed_version(&version);
     }
@@ -98,8 +83,7 @@ fn main() {
 
 fn embed_icon(base64: &Path) {
     let text = std::fs::read(base64).expect("assets/brand/app-icon.ico.b64 is in the repository");
-    let res =
-        icon_res(&base64::decode_vec(&text)).expect("assets/brand/app-icon.ico.b64 holds an .ico");
+    let res = icon_res(&base64::decode_vec(&text)).expect("assets/brand/app-icon.ico.b64 holds an .ico");
     let out_dir = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");
     let out = Path::new(&out_dir).join(format!("{BIN}-icon.res"));
     std::fs::write(&out, res).expect("OUT_DIR is writable");
@@ -130,10 +114,7 @@ fn version_parts(version: &str) -> Option<[u16; 4]> {
 
 /// A string as the resource holds it: UTF-16 with its terminator.
 fn wide(s: &str) -> Vec<u8> {
-    s.encode_utf16()
-        .chain([0])
-        .flat_map(u16::to_le_bytes)
-        .collect()
+    s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
 }
 
 fn pad4(v: &mut Vec<u8>) {
@@ -174,24 +155,7 @@ fn string(key: &str, value: &str) -> Vec<u8> {
 fn fixed_file_info(v: [u16; 4]) -> Vec<u8> {
     let ms = (u32::from(v[0]) << 16) | u32::from(v[1]);
     let ls = (u32::from(v[2]) << 16) | u32::from(v[3]);
-    [
-        0xFEEF_04BDu32,
-        0x0001_0000,
-        ms,
-        ls,
-        ms,
-        ls,
-        0x3F,
-        0,
-        0x0004_0004,
-        1,
-        0,
-        0,
-        0,
-    ]
-    .iter()
-    .flat_map(|d| d.to_le_bytes())
-    .collect()
+    [0xFEEF_04BDu32, 0x0001_0000, ms, ls, ms, ls, 0x3F, 0, 0x0004_0004, 1, 0, 0, 0].iter().flat_map(|d| d.to_le_bytes()).collect()
 }
 
 /// The whole `VS_VERSIONINFO` tree as a .res file holding one `RT_VERSION` entry.
@@ -213,20 +177,11 @@ fn version_res(version: &str, parts: [u16; 4]) -> Vec<u8> {
     ];
     let table = block(&table_key, 1, 0, &[], &strings);
     let string_file_info = block("StringFileInfo", 1, 0, &[], &[table]);
-    let translation: Vec<u8> = [LANGUAGE, CODE_PAGE]
-        .iter()
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
+    let translation: Vec<u8> = [LANGUAGE, CODE_PAGE].iter().flat_map(|w| w.to_le_bytes()).collect();
     let var = block("Translation", 0, 4, &translation, &[]);
     let var_file_info = block("VarFileInfo", 1, 0, &[], &[var]);
     let fixed = fixed_file_info(parts);
-    let root = block(
-        "VS_VERSION_INFO",
-        0,
-        fixed.len() as u16,
-        &fixed,
-        &[string_file_info, var_file_info],
-    );
+    let root = block("VS_VERSION_INFO", 0, fixed.len() as u16, &fixed, &[string_file_info, var_file_info]);
     let mut res = Vec::new();
     push_entry(&mut res, 0, 0, &[]);
     push_entry(&mut res, RT_VERSION, VERSION_ID, &root);
