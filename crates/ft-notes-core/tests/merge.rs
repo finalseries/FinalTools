@@ -1,0 +1,682 @@
+//! Notes and folders that were changed on two computers (REQ-1154 to REQ-1157), by cases and by many random edits.
+
+mod common;
+
+use std::collections::HashSet;
+
+use common::{ids, line, lines, picture, show};
+use ft_notes_core::edit::{Editor, Pos, Selection};
+use ft_notes_core::file::{read_folders, read_note, write_folders, write_note};
+use ft_notes_core::library::{Folder, Library, Place};
+use ft_notes_core::merge::{merge_folders, merge_note, outlives, Version};
+use ft_notes_core::note::{Body, FolderId, Head, Line, LineId, Mark, NoteId, Style};
+
+fn head() -> Head {
+    Head {
+        id: NoteId([1; 16]),
+        folder: None,
+        pinned: false,
+        created: 1,
+        modified: 1,
+        trashed: None,
+        with_folder: false,
+    }
+}
+
+fn merged(base: &[Line], local: &[Line], site: &[Line]) -> Vec<Line> {
+    let h = head();
+    let mut new = ids(5000);
+    let of = |lines| Version::new(&h, lines);
+    merge_note(Some(of(base)), of(local), of(site), &mut new).1
+}
+
+/// The lines as entries, with `!` before a line that has a rival.
+fn shown(lines: &[Line]) -> Vec<String> {
+    let shown = show(&Editor::open(lines.to_vec(), Box::new(ids(9000))));
+    let carries = |line: &Line| {
+        let same = |l: &&Line| l.rival.is_some() && l.rival == line.rival;
+        lines.iter().filter(same).count() > 1
+    };
+    let mut out: Vec<String> = shown
+        .into_iter()
+        .zip(lines)
+        .map(|(text, line)| format!("{}{text}", if carries(line) { "!" } else { "" }))
+        .collect();
+    out[0] = out[0].replace('|', "");
+    out
+}
+
+fn note(entries: &[(u128, &str)]) -> Vec<Line> {
+    let made = entries
+        .iter()
+        .map(|(n, e)| line(LineId(n.to_be_bytes()), e));
+    made.collect()
+}
+
+fn case(base: &[(u128, &str)], local: &[(u128, &str)], site: &[(u128, &str)]) -> Vec<String> {
+    shown(&merged(&note(base), &note(local), &note(site)))
+}
+
+#[test]
+fn k_1120_a_tick_new_words_and_a_line_each() {
+    let base = [(1, "[ ] 牛奶"), (2, "[ ] 鸡蛋")];
+    let first = [(1, "[x] 牛奶"), (2, "[ ] 鸡蛋"), (10, "[ ] 面包")];
+    let second = [(1, "[ ] 牛奶两盒"), (2, "[ ] 鸡蛋"), (20, "[ ] 茶")];
+    let both = ["[x] 牛奶两盒", "[ ] 鸡蛋", "[ ] 面包", "[ ] 茶"];
+    assert_eq!(case(&base, &second, &first), both);
+    assert_eq!(
+        case(&base, &first, &second),
+        ["[x] 牛奶两盒", "[ ] 鸡蛋", "[ ] 茶", "[ ] 面包"],
+        "what the site had first comes first"
+    );
+}
+
+#[test]
+fn req_1154_what_each_side_did_to_the_lines() {
+    let base = [(1, "a"), (2, "b"), (3, "c"), (4, "d")];
+    // Moved on one side, changed on the other.
+    assert_eq!(
+        case(
+            &base,
+            &[(3, "c"), (1, "a"), (2, "b"), (4, "d")],
+            &[(1, "a"), (2, "b"), (3, "# cc"), (4, "d")]
+        ),
+        ["# cc", "a", "b", "d"]
+    );
+    // Deleted on one side: gone when the other left it, there when the other changed it.
+    let without = [(1, "a"), (4, "d")];
+    let changed = [(1, "a"), (2, "b"), (3, "[x] c"), (4, "d")];
+    assert_eq!(case(&base, &without, &changed), ["a", "[x] c", "d"]);
+    assert_eq!(case(&base, &changed, &without), ["a", "[x] c", "d"]);
+    // Moving a line is no change of it.
+    let turned = [(1, "a"), (3, "c"), (2, "b"), (4, "d")];
+    assert_eq!(case(&base, &without, &turned), ["a", "d"]);
+    // Moved to two places, and made two kinds of line: the site's.
+    assert_eq!(
+        case(
+            &base,
+            &[(4, "- d"), (1, "a"), (2, "b"), (3, "c")],
+            &[(1, "a"), (4, "# d"), (2, "b"), (3, "c")]
+        ),
+        ["a", "# d", "b", "c"]
+    );
+    // Several lines at one place, and at the very beginning.
+    assert_eq!(
+        case(
+            &[(1, "a"), (2, "b")],
+            &[(10, "l0"), (1, "a"), (11, "l1"), (12, "l2"), (2, "b")],
+            &[(20, "s0"), (1, "a"), (21, "s1"), (22, "s2"), (2, "b")]
+        ),
+        ["s0", "l0", "a", "s1", "s2", "l1", "l2", "b"]
+    );
+    // A tick goes when the other side made the line something that has none.
+    assert_eq!(
+        case(&[(1, "[ ] a")], &[(1, "[x] a")], &[(1, "- a")]),
+        ["- a"]
+    );
+    // Pictures go the same way.
+    assert_eq!(
+        case(
+            &[(1, "a"), (2, "<7>")],
+            &[(1, "a")],
+            &[(2, "<7>"), (1, "a"), (3, "<8>")]
+        ),
+        ["a", "<8>"]
+    );
+    // Each side deleted what the other had left.
+    assert_eq!(
+        case(&[(1, "a"), (2, "b")], &[(1, "a")], &[(2, "b")]),
+        [""],
+        "a note has a line"
+    );
+}
+
+#[test]
+fn k_1121_one_line_with_two_new_texts() {
+    let base = note(&[(1, "x"), (2, "旧"), (3, "y")]);
+    let first = note(&[(1, "x"), (2, "甲版"), (3, "y")]);
+    let second = note(&[(1, "x"), (2, "乙版"), (3, "y")]);
+    let both = merged(&base, &second, &first);
+    assert_eq!(shown(&both), ["x", "!甲版", "!乙版", "y"]);
+    assert_eq!(both[1].id, first[1].id, "the site's words stay in the line");
+
+    // One is chosen: the other computer, which did nothing, has it too.
+    let mut chosen = both.clone();
+    chosen.remove(1);
+    chosen[1].rival = None;
+    assert_eq!(shown(&merged(&both, &both, &chosen)), ["x", "乙版", "y"]);
+    assert_eq!(shown(&merged(&both, &chosen, &both)), ["x", "乙版", "y"]);
+    // Something else was changed there.
+    let mut other = both.clone();
+    other[3] = line(other[3].id, "yy");
+    assert_eq!(shown(&merged(&both, &other, &chosen)), ["x", "乙版", "yy"]);
+    // The one that was not chosen was changed there: it stays.
+    other[1] = Line {
+        rival: other[1].rival,
+        ..line(other[1].id, "甲版改")
+    };
+    let kept = shown(&merged(&both, &other, &chosen));
+    assert_eq!(kept, ["x", "甲版改", "乙版", "yy"]);
+    // A third text goes with the two.
+    let third = Line {
+        rival: both[1].rival,
+        ..line(both[1].id, "丙版")
+    };
+    let (mut a, mut b) = (both.clone(), both.clone());
+    a[1] = third;
+    b[1] = other[1].clone();
+    assert_eq!(
+        shown(&merged(&both, &a, &b)),
+        ["x", "!甲版改", "!丙版", "!乙版", "y"]
+    );
+    // With no words left on one side there is nothing to choose.
+    let empty = note(&[(1, "x"), (2, ""), (3, "y")]);
+    assert_eq!(shown(&merged(&base, &empty, &first)), ["x", "甲版", "y"]);
+    assert_eq!(shown(&merged(&base, &first, &empty)), ["x", "甲版", "y"]);
+}
+
+#[test]
+fn k_1132_chosen_differently_on_two_computers() {
+    let base = note(&[(1, "x"), (2, "旧"), (3, "y")]);
+    let both = merged(
+        &base,
+        &note(&[(1, "x"), (2, "乙版"), (3, "y")]),
+        &note(&[(1, "x"), (2, "甲版"), (3, "y")]),
+    );
+    let only = |at: usize| {
+        let mut one = both.clone();
+        one.remove(3 - at);
+        one[1].rival = None;
+        one
+    };
+    let (first, second) = (only(1), only(2));
+    assert_eq!(shown(&first), ["x", "甲版", "y"]);
+    assert_eq!(shown(&second), ["x", "乙版", "y"]);
+    let texts = |lines: &[Line]| {
+        let mut texts = shown(lines);
+        texts.sort();
+        texts
+    };
+    for (local, site) in [(&first, &second), (&second, &first)] {
+        let again = merged(&both, local, site);
+        assert_eq!(texts(&again), ["!乙版", "!甲版", "x", "y"]);
+        assert_eq!((again[0].id, again[3].id), (both[0].id, both[3].id));
+    }
+    // Both kept on one side, one on the other.
+    let mut two = both.clone();
+    two.iter_mut().for_each(|l| l.rival = None);
+    assert_eq!(
+        texts(&merged(&both, &first, &two)),
+        ["!乙版", "!甲版", "x", "y"]
+    );
+    // The same choice twice is a choice.
+    assert_eq!(shown(&merged(&both, &first, &first)), ["x", "甲版", "y"]);
+    let mut elsewhere = first.clone();
+    elsewhere[0] = line(elsewhere[0].id, "xx");
+    assert_eq!(
+        shown(&merged(&both, &first, &elsewhere)),
+        ["xx", "甲版", "y"]
+    );
+}
+
+#[test]
+fn req_1143_without_a_common_version_nothing_is_lost_or_doubled() {
+    let h = head();
+    let local = note(&[(1, "a"), (2, "本机"), (3, "c")]);
+    let site = note(&[(1, "a"), (2, "网站"), (4, "d")]);
+    let (_, both) = merge_note(
+        None,
+        Version::new(&h, &local),
+        Version::new(&h, &site),
+        &mut ids(5000),
+    );
+    assert_eq!(shown(&both), ["a", "!网站", "!本机", "d", "c"]);
+    let (_, same) = merge_note(
+        None,
+        Version::new(&h, &local),
+        Version::new(&h, &local),
+        &mut ids(5000),
+    );
+    assert!(same == local);
+}
+
+#[test]
+fn heads() {
+    let folder = |n: u8| Some(FolderId([n; 16]));
+    let text = note(&[(1, "a")]);
+    let changed = note(&[(1, "b")]);
+    let both = |base: &Head, local: (&Head, &[Line]), site: (&Head, &[Line])| {
+        let (l, s) = (Version::new(local.0, local.1), Version::new(site.0, site.1));
+        merge_note(Some(Version::new(base, &text)), l, s, &mut ids(5000)).0
+    };
+    let base = Head {
+        folder: folder(1),
+        ..head()
+    };
+    // Each side's own change, the later date, and the site's folder when both moved it.
+    let local = Head {
+        pinned: true,
+        modified: 9,
+        folder: folder(2),
+        ..base
+    };
+    let site = Head {
+        modified: 5,
+        folder: folder(3),
+        ..base
+    };
+    let got = both(&base, (&local, &text), (&site, &text));
+    assert_eq!((got.pinned, got.modified, got.folder), (true, 9, folder(3)));
+    assert_eq!(both(&base, (&local, &text), (&base, &text)), local);
+
+    // REQ-1156, both ways round.
+    let gone = Head {
+        trashed: Some(7),
+        ..base
+    };
+    let with_folder = Head {
+        with_folder: true,
+        ..gone
+    };
+    let elsewhere = Head {
+        folder: folder(2),
+        ..base
+    };
+    let pinned = Head {
+        pinned: true,
+        ..base
+    };
+    for (deleted, other, lines, stays) in [
+        (&gone, &base, &text, false),
+        (&gone, &base, &changed, true),
+        (&gone, &elsewhere, &text, false),
+        (&gone, &pinned, &text, false),
+        // REQ-1157: it went with its folder, and the other side had moved it out.
+        (&with_folder, &elsewhere, &text, true),
+        (&with_folder, &base, &text, false),
+        (&with_folder, &base, &changed, true),
+    ] {
+        for got in [
+            both(&base, (deleted, &text), (other, lines)),
+            both(&base, (other, lines), (deleted, &text)),
+        ] {
+            let expected = if stays {
+                (None, false)
+            } else {
+                (Some(7), deleted.with_folder)
+            };
+            assert_eq!((got.trashed, got.with_folder), expected);
+            assert_eq!(got.folder, other.folder);
+        }
+    }
+    // Restored on one side; deleted twice.
+    assert_eq!(both(&gone, (&base, &text), (&gone, &text)).trashed, None);
+    assert_eq!(both(&gone, (&gone, &text), (&base, &text)).trashed, None);
+    let later = Head {
+        trashed: Some(8),
+        ..base
+    };
+    assert_eq!(
+        both(&base, (&gone, &text), (&later, &text)).trashed,
+        Some(8)
+    );
+
+    // K-1122: deleted for good on one side.
+    let lives = |base: &Head, other: &Head, lines: &[Line]| {
+        outlives(Version::new(base, &text), Version::new(other, lines))
+    };
+    assert!(lives(&base, &base, &changed));
+    assert!(lives(&gone, &base, &text), "restored");
+    assert!(!lives(&base, &base, &text));
+    assert!(!lives(&base, &pinned, &text));
+    assert!(!lives(&gone, &gone, &text));
+    assert!(!lives(&base, &gone, &changed), "deleted here too");
+}
+
+// ---- Folders ----
+
+fn folder(n: u8, name: &str) -> Folder {
+    Folder {
+        id: FolderId([n; 16]),
+        name: name.to_owned(),
+        also: vec![],
+    }
+}
+
+fn names(folders: &[Folder]) -> Vec<(u8, &str, Vec<u8>)> {
+    let also = |f: &Folder| f.also.iter().map(|id| id.0[0]).collect();
+    folders
+        .iter()
+        .map(|f| (f.id.0[0], f.name.as_str(), also(f)))
+        .collect()
+}
+
+#[test]
+fn req_1157_folders() {
+    let base = [folder(1, "工作"), folder(2, "家"), folder(3, "旅行")];
+    // K-1133: two new names. A new folder on each side, and another order.
+    let local = [
+        folder(1, "乙名"),
+        folder(2, "家"),
+        folder(3, "旅行"),
+        folder(4, "新"),
+    ];
+    let site = [
+        folder(3, "旅行"),
+        folder(1, "甲名"),
+        folder(2, "家"),
+        folder(5, "书"),
+    ];
+    assert_eq!(
+        names(&merge_folders(&base, &local, &site)),
+        [
+            (3, "旅行", vec![]),
+            (4, "新", vec![]),
+            (1, "甲名", vec![]),
+            (2, "家", vec![]),
+            (5, "书", vec![])
+        ],
+        "a new folder stays behind the one it was made behind"
+    );
+    // Deleted on one side, only renamed on the other.
+    let without = [folder(2, "家"), folder(3, "旅行")];
+    let renamed = [folder(1, "办公"), folder(2, "家"), folder(3, "旅行")];
+    assert_eq!(
+        names(&merge_folders(&base, &without, &renamed)),
+        names(&without)
+    );
+    assert_eq!(
+        names(&merge_folders(&base, &renamed, &without)),
+        names(&without)
+    );
+    // K-1136.
+    let base = [folder(1, "工作")];
+    let first = [folder(4, "专案")];
+    let second = [folder(1, "专案")];
+    assert_eq!(
+        names(&merge_folders(&base, &second, &first)),
+        [(4, "专案", vec![])]
+    );
+    assert_eq!(
+        names(&merge_folders(&base, &first, &second)),
+        [(4, "专案", vec![])]
+    );
+    // One became another's name by being renamed.
+    let base = [folder(1, "a"), folder(2, "b")];
+    let local = [folder(1, "a"), folder(2, "C")];
+    let site = [folder(1, "a"), folder(2, "b"), folder(3, "c")];
+    assert_eq!(
+        names(&merge_folders(&base, &local, &site)),
+        [(1, "a", vec![]), (2, "C", vec![3])]
+    );
+}
+
+#[test]
+fn k_1123_two_folders_of_one_name_are_one() {
+    let (local, site) = ([folder(7, "工作")], [folder(4, "工作")]);
+    let one = merge_folders(&[], &local, &site);
+    assert_eq!(names(&one), [(4, "工作", vec![7])]);
+    // The notes of both are in it, also one that a third computer writes into the folder that is gone.
+    let note = |n: u8, folder: u8| Head {
+        id: NoteId([n; 16]),
+        folder: Some(FolderId([folder; 16])),
+        ..head()
+    };
+    let mut library = Library::new(one.clone(), vec![note(1, 4), note(2, 7), note(3, 9)]);
+    let id = one[0].id;
+    let count = |l: &Library, place| l.list(place).len();
+    assert_eq!(count(&library, Place::Folder(id)), 2);
+    assert_eq!(count(&library, Place::Unfiled), 1);
+    assert_eq!(library.folder_of(&note(2, 7)), Some(id));
+    let two = NoteId([2; 16]);
+    library.trash(&[two], 5);
+    library.restore(&[two]);
+    assert_eq!(library.folder_of(library.head(two).unwrap()), Some(id));
+    // Deleting it takes them all.
+    assert_eq!(library.delete_folder(id, 6).len(), 2);
+    assert!(library.head(two).unwrap().with_folder);
+    library.restore(&[two]);
+    assert!(!library.head(two).unwrap().with_folder);
+    assert_eq!(count(&library, Place::Unfiled), 2);
+
+    // Nothing more happens when both have it.
+    assert!(merge_folders(&one, &one, &one) == one);
+    // The computer that did not know renamed the one that is gone, or has no common version any more.
+    let mine = [folder(7, "办公")];
+    let had = [folder(7, "工作")];
+    assert_eq!(names(&merge_folders(&had, &mine, &one)), names(&one));
+    assert_eq!(names(&merge_folders(&[], &had, &one)), names(&one));
+    assert_eq!(names(&merge_folders(&[], &mine, &one)), names(&one));
+}
+
+// ---- The files ----
+
+/// The format as version 2 of it will be on users' disks and in what is synchronised: this text must stay readable.
+#[test]
+fn the_format_of_version_2() {
+    let text = concat!(
+        r#"{"v":2,"data":{"id":"01010101010101010101010101010101","folder":null,"pinned":false,"created":1,"modified":1,"trashed":5,"with_folder":true,"lines":["#,
+        r#"{"id":"00000000000000000000000000000001","style":"body","text":"甲","rival":"00000000000000000000000000000001"}]}}"#
+    );
+    let head = Head {
+        trashed: Some(5),
+        with_folder: true,
+        ..head()
+    };
+    let mut lines = lines(&["甲"]);
+    lines[0].rival = Some(lines[0].id);
+    assert_eq!(write_note(&head, &lines), text);
+    assert!(read_note(text) == Ok((head, lines)));
+    // Only what needs it is of version 2, and nothing is taken that is not written so.
+    for (from, to) in [
+        (r#""v":2"#, r#""v":1"#),
+        (r#","with_folder":true"#, r#","with_folder":null"#),
+        (r#""trashed":5"#, r#""trashed":null"#),
+    ] {
+        assert!(read_note(&text.replacen(from, to, 1)).is_err(), "{to}");
+    }
+    let plain = write_note(&common_head(), &common::lines(&["a"]));
+    assert!(plain.starts_with(r#"{"v":1,"#));
+    assert!(read_note(&plain.replacen(r#""v":1"#, r#""v":2"#, 1)).is_err());
+
+    let text = r#"{"v":2,"data":[{"id":"01010101010101010101010101010101","name":"工作","also":["02020202020202020202020202020202"]}]}"#;
+    let one = Folder {
+        also: vec![FolderId([2; 16])],
+        ..folder(1, "工作")
+    };
+    assert_eq!(write_folders(std::slice::from_ref(&one)), text);
+    assert!(read_folders(text) == Ok(vec![one]));
+    assert!(read_folders(&text.replace(
+        "02020202020202020202020202020202",
+        "01010101010101010101010101010101"
+    ))
+    .is_err());
+    assert!(read_folders(&text.replacen(r#""v":2"#, r#""v":1"#, 1)).is_err());
+}
+
+fn common_head() -> Head {
+    head()
+}
+
+// ---- Many random edits ----
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+/// A few edits as a person makes them. `side` keeps the texts and the ids of two sides apart.
+fn edited(lines: &[Line], rng: &mut Rng, side: u64, moves: bool) -> Vec<Line> {
+    let mut e = Editor::open(lines.to_vec(), Box::new(ids(side * 1_000_000)));
+    for n in 0..rng.below(6) {
+        let at = rng.below(e.lines().len());
+        let end = e.lines()[at].end();
+        e.select(Selection::at(Pos::new(at, end)));
+        match rng.below(if moves { 9 } else { 7 }) {
+            0 | 1 => e.type_text(&format!("{side}.{n}")).unwrap(),
+            2 => {
+                e.enter().unwrap();
+                e.type_text(&format!("新{side}.{n}")).unwrap();
+            }
+            3 => e.switch_style([Style::Heading, Style::Item, Style::Todo][rng.below(3)]),
+            4 => e.tick_selected(),
+            5 => {
+                // The whole line, with its break.
+                let to = match at + 1 < e.lines().len() {
+                    true => Pos::new(at + 1, 0),
+                    false => Pos::new(at, end),
+                };
+                e.select(Selection::new(Pos::new(at, 0), to));
+                e.delete_selection();
+            }
+            6 => {
+                let spot = e.spot();
+                e.insert_pictures(spot, vec![picture(side as u8)]).unwrap();
+            }
+            7 => e.move_up(),
+            _ => e.move_down(),
+        }
+    }
+    e.into_lines()
+}
+
+fn sound(lines: &[Line]) {
+    assert!(!lines.is_empty());
+    let every: HashSet<LineId> = lines.iter().map(|l| l.id).collect();
+    assert_eq!(every.len(), lines.len(), "every id once");
+    for words in lines.iter().filter_map(Line::words) {
+        assert!(!words.mark.done || words.mark.style == Style::Todo);
+    }
+}
+
+fn check(base: &[Line], local: &[Line], site: &[Line], out: &[Line], moves: bool) {
+    sound(out);
+    let find = |lines: &[Line], id: LineId| lines.iter().find(|l| l.id == id).cloned();
+    let of = |lines: &[Line], within: &[Line]| -> Vec<LineId> {
+        let ids = lines.iter().map(|l| l.id);
+        ids.filter(|id| find(within, *id).is_some()).collect()
+    };
+    if !moves {
+        assert_eq!(of(out, base), of(base, out), "the order there was");
+    }
+    for (side, other) in [(local, site), (site, local)] {
+        for line in side {
+            let old = find(base, line.id);
+            let changed = old.as_ref().is_none_or(|b| b.body != line.body);
+            if changed {
+                // Whatever was written is there, word for word.
+                let new_text = match (&line.body, old.as_ref().map(|b| &b.body)) {
+                    (Body::Words(w), Some(Body::Words(b))) => {
+                        w.text != b.text && !w.text.is_empty()
+                    }
+                    (Body::Words(w), _) => !w.text.is_empty(),
+                    (Body::Picture(_), _) => true,
+                };
+                let there = out.iter().any(|l| match (&l.body, &line.body) {
+                    (Body::Words(a), Body::Words(b)) => a.text == b.text,
+                    (a, b) => a == b,
+                });
+                assert!(there || !new_text, "words were lost");
+                assert!(find(out, line.id).is_some(), "a line was lost");
+            } else if find(other, line.id).is_none() {
+                assert!(find(out, line.id).is_none(), "a deleted line came back");
+            }
+        }
+        for line in base {
+            if find(local, line.id).is_none() && find(site, line.id).is_none() {
+                assert!(find(out, line.id).is_none());
+            }
+        }
+        if !moves {
+            // Nobody moved a line, so what a side has stands as it has it.
+            assert_eq!(of(out, side), of(side, out), "the order of a side");
+        }
+    }
+}
+
+#[test]
+fn random_edits_on_two_computers_lose_nothing() {
+    // Four threads, a quarter of the seeds each. A panic in one fails the test.
+    std::thread::scope(|scope| {
+        for part in 1..=4 {
+            scope.spawn(move || (part..=24_000).step_by(4).for_each(random));
+        }
+    });
+}
+
+fn random(seed: u64) {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let moves = seed % 3 != 0;
+    let entries = [
+        "牛奶",
+        "# 标题",
+        "- 项目",
+        "[ ] 待办",
+        "[x] 做完",
+        "",
+        "<7>",
+    ];
+    let mut new = ids(0);
+    let base: Vec<Line> = (0..1 + rng.below(6))
+        .map(|_| line(LineId(new()), entries[rng.below(entries.len())]))
+        .collect();
+    let mut made = ids(9_000_000);
+    let h = head();
+    let mut both = |base: &[Line], local: &[Line], site: &[Line]| {
+        let of = |lines| Version::new(&h, lines);
+        merge_note(Some(of(base)), of(local), of(site), &mut made).1
+    };
+    let (a, b) = (
+        edited(&base, &mut rng, 1, moves),
+        edited(&base, &mut rng, 2, moves),
+    );
+    assert!(
+        both(&base, &a, &base) == a,
+        "seed {seed}: only this computer"
+    );
+    assert!(both(&base, &base, &b) == b, "seed {seed}: only the other");
+    let one = both(&base, &b, &a);
+    check(&base, &b, &a, &one, moves);
+    // Then a third computer comes, that has seen neither, and the first one goes on meanwhile.
+    let c = edited(&base, &mut rng, 3, moves);
+    let two = both(&base, &c, &one);
+    check(&base, &c, &one, &two, moves);
+    let on = edited(&one, &mut rng, 4, moves);
+    let three = both(&one, &on, &two);
+    check(&one, &on, &two, &three, moves);
+    // It goes through the file as it is.
+    assert!(
+        read_note(&write_note(&h, &three)) == Ok((h, three)),
+        "seed {seed}"
+    );
+}
+
+/// The first of a note with a great many lines, all changed on both sides: seconds would be felt.
+#[test]
+fn a_long_note_is_merged_at_once() {
+    let base: Vec<Line> = (0..20_000u128)
+        .map(|n| Line::new(LineId(n.to_be_bytes()), Mark::BODY, "x"))
+        .collect();
+    let mut local = base.clone();
+    local.reverse();
+    let site: Vec<Line> = base
+        .iter()
+        .flat_map(|l| {
+            let new = u128::from_be_bytes(l.id.0) + 1_000_000;
+            [
+                l.clone(),
+                Line::new(LineId(new.to_be_bytes()), Mark::BODY, "y"),
+            ]
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    let out = merged(&base, &local, &site);
+    assert_eq!(out.len(), 40_000);
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}

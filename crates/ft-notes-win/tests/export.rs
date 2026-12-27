@@ -83,6 +83,7 @@ fn picture_line(picture: Picture) -> Line {
     Line {
         id: LineId([2; 16]),
         body: Body::Picture(picture),
+        rival: None,
     }
 }
 

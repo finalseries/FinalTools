@@ -271,6 +271,7 @@ fn random_edits(seeds: impl Iterator<Item = u64>) {
             created: seed,
             modified: seed,
             trashed: None,
+            with_folder: false,
         };
         assert!(
             read_note(&write_note(&head, &last)) == Ok((head, last)),

@@ -111,6 +111,7 @@ fn note(text: &str) -> Editor {
             return Line {
                 id,
                 body: Body::Picture(picture),
+                rival: None,
             };
         }
         let done = Mark {

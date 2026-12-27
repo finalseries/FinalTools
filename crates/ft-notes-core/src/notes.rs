@@ -227,6 +227,7 @@ impl Notes {
             created: now.date,
             modified: now.date,
             trashed: None,
+            with_folder: false,
         });
         self.contents.insert(id, content);
     }

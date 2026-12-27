@@ -3,6 +3,9 @@
 //! Reading is strict, and nothing is repaired: a file that does not read whole is left alone and reported (SAFE-1102),
 //! because writing back what was understood of it would lose the rest. The same holds for a file of a newer version
 //! (SAFE-1103). So every change to the format, a new field included, needs a new [`VERSION`].
+//!
+//! Version 2 adds what synchronising needs: the rivals of a line, a note that was deleted with its folder, and the folders that
+//! became one. A file that has none of it is written as version 1, which programs before version 2 read, and nothing else is.
 
 use std::collections::HashSet;
 
@@ -11,7 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::library::{Folder, Library};
 use crate::note::{Body, FolderId, Head, Line, LineId, Mark, NoteId, Picture, Style, Words};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Why a file cannot be used. It stays as it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +44,8 @@ struct StoredNote<L> {
     modified: u64,
     #[serde(deserialize_with = "Option::deserialize")]
     trashed: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    with_folder: bool,
     lines: L,
 }
 
@@ -56,6 +61,8 @@ struct LineOut<'a> {
     text: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     picture: Option<&'a Picture>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rival: Option<LineId>,
 }
 
 #[derive(Deserialize)]
@@ -70,6 +77,8 @@ struct LineIn {
     text: Option<String>,
     #[serde(default, deserialize_with = "some")]
     picture: Option<Picture>,
+    #[serde(default, deserialize_with = "some")]
+    rival: Option<LineId>,
 }
 
 /// A field that can be left out but is never null.
@@ -82,9 +91,26 @@ fn some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T
 struct StoredFolder {
     id: FolderId,
     name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    also: Vec<FolderId>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
+/// The first version that can hold it.
+fn note_version(head: &Head, lines: &[Line]) -> u32 {
+    let new = head.with_folder || lines.iter().any(|l| l.rival.is_some());
+    1 + u32::from(new)
+}
+
+fn folders_version(folders: &[Folder]) -> u32 {
+    1 + u32::from(folders.iter().any(|f| !f.also.is_empty()))
 }
 
 pub fn write_note(head: &Head, lines: &[Line]) -> String {
+    let v = note_version(head, lines);
     let lines: Vec<LineOut<'_>> = lines.iter().map(line_out).collect();
     let Head {
         id,
@@ -93,20 +119,23 @@ pub fn write_note(head: &Head, lines: &[Line]) -> String {
         created,
         modified,
         trashed,
+        with_folder,
     } = *head;
-    write(StoredNote {
+    let data = StoredNote {
         id,
         folder,
         pinned,
         created,
         modified,
         trashed,
+        with_folder,
         lines,
-    })
+    };
+    write(v, data)
 }
 
 pub fn read_note(text: &str) -> Result<(Head, Vec<Line>), ReadError> {
-    let note: StoredNote<Vec<LineIn>> = read(text)?;
+    let (v, note): (u32, StoredNote<Vec<LineIn>>) = read(text)?;
     let lines: Option<Vec<Line>> = note.lines.into_iter().map(line_in).collect();
     let lines = lines
         .filter(|l| !l.is_empty() && unique(l.iter().map(|l| l.id)))
@@ -118,63 +147,76 @@ pub fn read_note(text: &str) -> Result<(Head, Vec<Line>), ReadError> {
         created,
         modified,
         trashed,
+        with_folder,
         ..
     } = note;
-    Ok((
-        Head {
-            id,
-            folder,
-            pinned,
-            created,
-            modified,
-            trashed,
-        },
-        lines,
-    ))
+    let head = Head {
+        id,
+        folder,
+        pinned,
+        created,
+        modified,
+        trashed,
+        with_folder,
+    };
+    if v != note_version(&head, &lines) || (with_folder && trashed.is_none()) {
+        return Err(ReadError::Damaged);
+    }
+    Ok((head, lines))
 }
 
 pub fn write_folders(folders: &[Folder]) -> String {
     write(
+        folders_version(folders),
         folders
             .iter()
             .map(|f| StoredFolder {
                 id: f.id,
                 name: f.name.clone(),
+                also: f.also.clone(),
             })
             .collect::<Vec<_>>(),
     )
 }
 
 /// Only folders that could have been made one after the other are read: no name or id twice, no name that is not
-/// allowed (REQ-1125).
+/// allowed (REQ-1125). An id of a folder that became one with another counts too.
 pub fn read_folders(text: &str) -> Result<Vec<Folder>, ReadError> {
+    let (v, stored): (u32, Vec<StoredFolder>) = read(text)?;
     let mut library = Library::default();
-    for StoredFolder { id, name } in read::<Vec<StoredFolder>>(text)? {
+    let mut folders = Vec::with_capacity(stored.len());
+    for StoredFolder { id, name, also } in stored {
         let made = library.create_folder(id, &name);
         if made.is_err() || name.trim() != name {
             return Err(ReadError::Damaged);
         }
+        folders.push(Folder { id, name, also });
     }
-    Ok(library.folders().to_vec())
+    let ids = folders.iter().flat_map(|f| f.also.iter().chain([&f.id]));
+    if v != folders_version(&folders) || !unique(ids) {
+        return Err(ReadError::Damaged);
+    }
+    Ok(folders)
 }
 
-fn write<T: Serialize>(data: T) -> String {
-    serde_json::to_string(&Stored { v: VERSION, data }).expect("plain data serializes")
+fn write<T: Serialize>(v: u32, data: T) -> String {
+    serde_json::to_string(&Stored { v, data }).expect("plain data serializes")
 }
 
-fn read<T: for<'de> Deserialize<'de>>(text: &str) -> Result<T, ReadError> {
+/// The version of the file, and what it holds.
+fn read<T: for<'de> Deserialize<'de>>(text: &str) -> Result<(u32, T), ReadError> {
     #[derive(Deserialize)]
     struct Version {
         v: u32,
     }
     let Version { v } = serde_json::from_str(text).map_err(|_| ReadError::Damaged)?;
     match v {
-        VERSION => {}
+        1..=VERSION => {}
         v if v > VERSION => return Err(ReadError::Newer(v)),
         _ => return Err(ReadError::Damaged),
     }
     let stored: Stored<T> = serde_json::from_str(text).map_err(|_| ReadError::Damaged)?;
-    Ok(stored.data)
+    Ok((v, stored.data))
 }
 
 fn line_out(line: &Line) -> LineOut<'_> {
@@ -185,6 +227,7 @@ fn line_out(line: &Line) -> LineOut<'_> {
         done: words.map(|w| w.mark.done).filter(|done| *done),
         text: words.map(|w| w.text.as_str()),
         picture: line.picture(),
+        rival: line.rival,
     }
 }
 
@@ -203,7 +246,11 @@ fn line_in(line: LineIn) -> Option<Line> {
         (None, None, Some(picture)) if line.done.is_none() => Body::Picture(picture),
         _ => return None,
     };
-    Some(Line { id: line.id, body })
+    Some(Line {
+        id: line.id,
+        body,
+        rival: line.rival,
+    })
 }
 
 fn unique<T: std::hash::Hash + Eq>(mut ids: impl Iterator<Item = T>) -> bool {

@@ -10,6 +10,7 @@ pub mod export;
 pub mod file;
 pub mod fragment;
 pub mod library;
+pub mod merge;
 pub mod note;
 pub mod notes;
 pub mod saves;

@@ -30,6 +30,7 @@ pub fn line(id: LineId, entry: &str) -> Line {
         return Line {
             id,
             body: Body::Picture(picture(n)),
+            rival: None,
         };
     }
     let todo = |done| Mark {
