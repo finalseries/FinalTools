@@ -25,7 +25,7 @@ use ft_clip_win::paste::Delivered;
 use ft_clip_win::tap::{self, Brought, Tap};
 use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::chip;
-use ft_common::placement::{enlarged, launcher_left, lowered, LARGE_PANEL_SURFACE, PIN_CELL_DIP};
+use ft_common::placement::{centred_under, enlarged, launcher_left, under_strip, LARGE_PANEL_SURFACE, PIN_CELL_DIP};
 use ft_launcher_core::placement::{pins_left, slot_rect, window_height, PlaceInput, PointPx, FOOTER_HEIGHT_DIP, INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::PIN_PLACE;
@@ -308,6 +308,9 @@ struct App {
     brought_age: Option<u32>,
     /// The window the focus went back to before the launcher's last hide, as the surface had it then.
     hidden_origin: Option<HWND>,
+    /// A plug-in had a strip when the launcher was summoned: a centred window leaves room for it until the next summon, so the
+    /// input row stays where it is when the strip comes or goes.
+    strip_at_summon: bool,
     /// What the command hotkey being dispatched acts on (04's REQ-418, rule C1): set by [`command_press`] around the
     /// dispatch of its own event only, and taken by the tool that event runs. No later effect can see it.
     press: Option<Press>,
@@ -753,6 +756,7 @@ pub fn run(opts: Options) -> i32 {
         #[cfg(feature = "desktop-tests")]
         brought_age: None,
         hidden_origin: None,
+        strip_at_summon: false,
         press: None,
         running: HashMap::new(),
         showings: 0,
@@ -3069,6 +3073,9 @@ fn apply(effect: Effect) {
             if let Some(text) = &boxed {
                 gui::set_text_at_show(text);
             }
+            if was != Some(Mode::Launcher) {
+                with(|a| a.strip_at_summon = a.plugins.strip().is_some());
+            }
             place(placement);
             if let Some(w) = front_of(was, fg, origin) {
                 front_at_summon(w);
@@ -3393,7 +3400,7 @@ fn settings_current() -> Option<settings::Current> {
 
 /// How the management centre looks and where it goes: over the launcher's place.
 fn settings_look() -> Option<settings::Look> {
-    let (palette, over) = with(|a| (a.palette, a.session.placement().map(|p| POINT { x: p.x + p.width / 2, y: p.y })))?;
+    let (palette, over) = with(|a| (a.palette, a.session.placement().map(|p| launcher_at(a, *p, a.strip_at_summon)).map(|p| POINT { x: p.x + p.width / 2, y: p.y })))?;
     settings::Look::at(handles().input, palette, over)
 }
 
@@ -3407,7 +3414,7 @@ fn settings_back() {
 /// keeps what it showed.
 fn settings_row() -> Option<RECT> {
     with(|a| {
-        let p = a.session.placement()?;
+        let p = launcher_at(a, *a.session.placement()?, a.plugins.strip().is_some());
         let row = (ft_ui::input_window::INPUT_HEIGHT * p.dpi.0 as f32 / 96.0).round() as i32;
         let mut last = RECT::default();
         // SAFETY: a plain query of our own window into a local.
@@ -3419,7 +3426,7 @@ fn settings_row() -> Option<RECT> {
 
 /// Where window info goes: on the launcher's place, at its width, in its palette.
 fn info_look(a: &mut App) -> Option<info::Look> {
-    let p = a.session.placement()?;
+    let p = launcher_at(a, *a.session.placement()?, a.strip_at_summon);
     Some(info::Look { palette: a.palette, dpi: p.dpi.0, x: p.x, y: p.y, width: p.width, bottom: p.y + p.max_height })
 }
 
@@ -5698,16 +5705,19 @@ fn height_for(a: &App, p: &ft_launcher_core::placement::Placement) -> i32 {
     }
 }
 
-/// Where the window goes for the launcher's placement `p`: there, larger around it while it shows a large panel, or lower at the
+/// The launcher's own place for its placement `p`: there, or with a plug-in's `strip` over it, the two together in the middle.
+fn launcher_at(a: &App, p: ft_launcher_core::placement::Placement, strip: bool) -> ft_launcher_core::placement::Placement {
+    a.monitors.infos.get(p.monitor).filter(|_| strip).map_or(p, |m| centred_under(&p, strip::room(p.dpi), m))
+}
+
+/// Where the window goes for the launcher's placement `p`: its own place, larger around it while it shows a large panel, or lower at the
 /// top of a monitor while a plug-in's strip stands over it.
 fn shown_at(a: &App, p: ft_launcher_core::placement::Placement) -> ft_launcher_core::placement::Placement {
     let Some(m) = a.monitors.infos.get(p.monitor) else { return p };
     if panel_shows(a) && a.plugins.is_large() {
-        enlarged(&p, LARGE_PANEL_SURFACE, m)
-    } else if strip::wanted(a).is_some() {
-        lowered(&p, strip::room(p.dpi), m)
+        enlarged(&launcher_at(a, p, a.strip_at_summon), LARGE_PANEL_SURFACE, m)
     } else {
-        p
+        under_strip(&p, strip::room(p.dpi), a.strip_at_summon, strip::wanted(a).is_some(), m)
     }
 }
 
@@ -5727,7 +5737,7 @@ fn dragged_left(a: &App, monitor: usize, left: i32) -> i32 {
 /// And its top: where the launcher's is when it was let go as low as a strip had put it.
 fn dragged_top(a: &App, monitor: usize, top: i32) -> i32 {
     let p = a.session.placement().filter(|p| p.monitor == monitor && !a.plugins.is_large());
-    p.map_or(top, |p| if shown_at(a, *p).y == top { p.y } else { top })
+    p.map_or(top, |p| if shown_at(a, *p).y == top { launcher_at(a, *p, a.strip_at_summon).y } else { top })
 }
 
 fn place(p: ft_launcher_core::placement::Placement) {

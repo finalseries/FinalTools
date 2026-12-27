@@ -1,6 +1,6 @@
 //! 08-plugins, a large panel and a strip: where the input window goes for one, from the launcher's own place.
 
-use ft_common::placement::{dragged, enlarged, launcher_left, lowered, place, Dpi, MonitorInfo, PlaceInput, PointPx, RectPx, LARGE_PANEL_SURFACE, LAUNCHER_SURFACE};
+use ft_common::placement::{centred_under, dragged, enlarged, launcher_left, lowered, place, under_strip, Dpi, MonitorInfo, PlaceInput, PointPx, RectPx, LARGE_PANEL_SURFACE, LAUNCHER_SURFACE};
 use ft_common::summon::SummonPosition;
 
 fn monitor(left: i32, width: i32, height: i32, dpi: u32) -> MonitorInfo {
@@ -34,6 +34,47 @@ fn it_stays_in_the_work_area_and_is_never_smaller() {
             assert!(large.x <= p.x && large.x + large.width >= p.x + p.width, "{i} {at:?} {large:?}");
         }
     }
+}
+
+/// In the middle of the work area, not of the monitor, also where that starts below 0 or has a bar at the top.
+#[test]
+fn it_is_in_the_middle_and_so_is_it_with_a_strip() {
+    let at = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
+    let middle = |top: i32, bottom: i32, m: &MonitorInfo| ((top - m.work.top) - (m.work.bottom - bottom)).abs() <= 1;
+    for (top, width, height, dpi, bar) in [(0, 2560, 1440, 144, 0), (0, 1920, 1080, 96, 48), (-1201, 1920, 1201, 120, 0), (0, 1366, 768, 96, 0)] {
+        let bounds = RectPx { left: 0, top, right: width, bottom: top + height };
+        let m = [MonitorInfo { primary: true, bounds, work: RectPx { top: top + bar, bottom: top + height - 72 + bar, ..bounds }, dpi: Dpi(dpi) }];
+        let room = Dpi(dpi).px(80);
+        let p = place(LAUNCHER_SURFACE, SummonPosition::PointerMonitor, at, None, &m);
+        assert!(middle(p.y, p.y + p.max_height, &m[0]), "{p:?}");
+        let under = centred_under(&p, room, &m[0]);
+        assert!(middle(under.y - room, under.y + under.max_height, &m[0]), "{under:?}");
+        assert_eq!((under.x, under.width, under.max_height), (p.x, p.width, p.max_height));
+        assert_eq!(lowered(&under, room, &m[0]), under, "it has its room");
+        // Where the person let it go, it stays, in the very middle too.
+        let put = dragged(LAUNCHER_SURFACE, PointPx { x: p.x, y: p.y }, 0, &m);
+        assert_eq!(centred_under(&put, room, &m[0]), put);
+        let again = place(LAUNCHER_SURFACE, SummonPosition::Remembered, at, Some(PointPx { x: p.x, y: p.y }), &m);
+        assert_eq!(centred_under(&again, room, &m[0]), again);
+    }
+    // No room for both: the window keeps its place.
+    let low = [monitor(0, 1366, 540, 96)];
+    let p = place(LAUNCHER_SURFACE, SummonPosition::PointerMonitor, at, None, &low);
+    assert_eq!(centred_under(&p, 80, &low[0]), p);
+}
+
+/// A work area with room for a strip, but not for one over a window that is in the middle alone.
+#[test]
+fn a_strip_that_comes_later_does_not_move_the_row() {
+    let m = [monitor(0, 1366, 448 + 120 + 48, 96)];
+    let at = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
+    let p = place(LAUNCHER_SURFACE, SummonPosition::PointerMonitor, at, None, &m);
+    assert_eq!((p.y, p.max_height), (60, 448));
+    let y = |p: &_, at_summon, now| under_strip(p, 80, at_summon, now, &m[0]).y;
+    assert_eq!((y(&p, false, false), y(&p, false, true)), (60, 60), "it came later");
+    assert_eq!((y(&p, true, true), y(&p, true, false)), (100, 100), "it was there, and went");
+    let put = dragged(LAUNCHER_SURFACE, PointPx { x: p.x, y: p.y }, 0, &m);
+    assert_eq!((y(&put, false, false), y(&put, false, true), y(&put, true, true)), (60, 80, 80), "where the person put it");
 }
 
 #[test]
