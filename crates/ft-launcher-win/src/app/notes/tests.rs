@@ -310,9 +310,9 @@ fn a_picture_that_was_refused_unseen_holds_the_end() {
     assert_eq!(done, Flushed { pictures: false, ..Flushed::ALL });
     assert!(!unsaved() && holds_update(), "nobody knows yet");
     // Both are said when the window comes up.
-    failed(words::NOT_SAVED_AS, Untold { files: true, ..Untold::default() });
+    failed(words::NOT_SAVED_AS.s(), Untold { files: true, ..Untold::default() });
     let said = says();
-    assert!(said.len() == 1 && said[0].contains("剪贴板里的图片") && said[0].contains(words::NOT_SAVED_AS), "{said:?}");
+    assert!(said.len() == 1 && said[0].contains("剪贴板里的图片") && said[0].contains(words::NOT_SAVED_AS.s()), "{said:?}");
 }
 
 /// REQ-1131.

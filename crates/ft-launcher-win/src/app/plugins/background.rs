@@ -3,6 +3,8 @@
 //! own, which run until they end themselves. Their process is a [`PluginLoop`]'s as any plug-in's; what is different is
 //! that a panel comes and goes ([`Call::Open`], [`Call::Leave`]) while it goes on.
 
+use ft_common::lang::Text;
+use ft_common::trf;
 use super::*;
 
 /// How long after each crash in a row a plug-in is started again. After one more it is left until the person starts it.
@@ -10,7 +12,7 @@ const RESTART_AFTER: [Duration; 3] = [Duration::from_secs(1), Duration::from_sec
 /// One that ran this long before a crash starts the count anew.
 const RAN_WELL: Duration = Duration::from_secs(10 * 60);
 /// It crashed once more than that.
-pub const LEFT_STOPPED: &str = "多次意外退出，已停止运行。再次打开它会重新启动";
+pub const LEFT_STOPPED: Text = Text::new("多次意外退出，已停止运行。再次打开它会重新启动", "It quit unexpectedly several times and was stopped. Opening it again restarts it");
 
 pub(super) struct Background {
     list: Vec<Resident>,
@@ -256,7 +258,7 @@ impl Plugins {
         if let State::Runs { calls, .. } = &r.state {
             let _ = calls.send(Call::Heard);
         }
-        let said = format!("{}：{text}", r.plugin.name);
+        let said = trf!("{}：{text}", "{}: {text}", r.plugin.name);
         self.background.said.push(said);
     }
 
@@ -301,7 +303,7 @@ impl Plugins {
             }
         }
         if let Some(said) = said {
-            self.background.said.push(format!("{name}：{said}"));
+            self.background.said.push(trf!("{name}：{said}", "{name}: {said}"));
         }
         if let Some(wait) = wait {
             self.start_after(run, wait);
@@ -517,7 +519,7 @@ mod tests {
         let data = echo("background-crash", KEPT);
         let mut p = begun(&data, Limits::default());
         open(&mut p, "echo !exit");
-        assert_eq!(notice(&p).as_deref(), Some(EXITED));
+        assert_eq!(notice(&p).as_deref(), Some(EXITED.s()));
         until(&mut p, |p| p.background.list[0].crashes == 1 && p.running().len() == 1);
         assert!(p.is_open(), "the panel stays to say so");
         p.close();

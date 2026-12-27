@@ -6,6 +6,7 @@ mod card;
 mod list;
 mod slide;
 
+use ft_common::tr;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -420,7 +421,7 @@ impl Render for StripWindow {
         let says = self.over.as_ref().and_then(|over| {
             let of = |b: &&Button| over.strip_prefix("ft-strip-") == Some(b.id.as_str());
             let button = strip.buttons.iter().find(of).map(|b| SharedString::from(b.label.clone()));
-            button.or_else(|| (over == EXPAND_ID).then(|| "展开".into()))
+            button.or_else(|| (over == EXPAND_ID).then(|| tr!("展开", "Show more").into()))
         });
         if says.is_none() {
             self.over = None;

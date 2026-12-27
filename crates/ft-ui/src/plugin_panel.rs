@@ -35,6 +35,7 @@
 //! their ids and sizes; nothing about a file is read here. With one drop zone in the tree the whole panel takes the drop
 //! for it.
 
+use ft_common::tr;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -1561,7 +1562,7 @@ impl Panel {
                         .raised(t)
                         .text_size(px(SMALL_FONT))
                         .text_color(t.secondary)
-                        .child(SharedString::from("图片"))
+                        .child(SharedString::from(tr!("图片", "Picture")))
                         .into_any_element(),
                 };
                 // In a column, as without spots: in a block a wide picture takes its height from its width.

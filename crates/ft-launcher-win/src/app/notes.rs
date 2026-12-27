@@ -8,6 +8,8 @@
 //!
 //! Nothing here calls the window, a menu or a dialog while it holds [`STATE`]: the window asks its host for things at once.
 
+use ft_common::lang::Text;
+use ft_common::tr;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,7 +52,7 @@ mod tests;
 use place::{Kept, Spot};
 
 /// The window's title.
-const TITLE: &str = "笔记";
+const TITLE: Text = Text::new("笔记", "Notes");
 /// The window told something, or the keeper did: both wait in queues.
 pub(super) const WM_NOTES: u32 = WM_APP + 37;
 /// The timer of the launcher's window that goes off when something is to be saved, and now and then besides.
@@ -340,11 +342,11 @@ impl State {
 
     fn empty(&self) -> &'static str {
         if !self.desk.is_loaded() {
-            "正在读取笔记…"
+            tr!("正在读取笔记…", "Reading notes…")
         } else if !self.desk.searched().trim().is_empty() {
-            "没有找到"
+            tr!("没有找到", "Nothing found")
         } else {
-            "没有笔记"
+            tr!("没有笔记", "No notes")
         }
     }
 
@@ -353,7 +355,7 @@ impl State {
         let mut said = Vec::new();
         if self.failing {
             // REQ-1136: it stays for as long as it is so.
-            said.push(Said { closes: false, ..line(FAILING, words::FAILING) });
+            said.push(Said { closes: false, ..line(FAILING, words::FAILING.s()) });
         }
         said.extend(self.foot.unreadable.as_ref().map(|text| line(UNREADABLE, text)));
         said.extend(self.foot.said.as_ref().map(|text| line(SAID, text)));
@@ -362,7 +364,7 @@ impl State {
         let back = self.desk.to_take_back();
         if self.foot.trashed && back > 0 {
             let text = words::trashed(back);
-            said.push(Said { warning: false, button: Some(words::TAKE_BACK), ..line(TRASHED, &text) });
+            said.push(Said { warning: false, button: Some(words::TAKE_BACK.s()), ..line(TRASHED, &text) });
         }
         said
     }
@@ -375,8 +377,8 @@ impl State {
         Some(NoteRow {
             name: match note::title(lines) {
                 Title::Words(name) => words::clipped(name, ROW_TEXT),
-                Title::Picture => "图片".into(),
-                Title::Empty => "新笔记".into(),
+                Title::Picture => tr!("图片", "Picture").into(),
+                Title::Empty => tr!("新笔记", "New note").into(),
             },
             preview: note::preview(lines).map_or(String::new(), |text| words::clipped(text, ROW_TEXT)),
             time: time.unwrap_or_else(|| {
@@ -503,7 +505,7 @@ impl State {
         let (dir, mailbox, hwnd) = (self.dir.clone(), self.mailbox.clone(), handles().hwnd.0 as isize);
         let copy = move || {
             let result = match files::picture_dib(&dir, &picture) {
-                None => Err(words::PICTURE_MISSING),
+                None => Err(words::PICTURE_MISSING.s()),
                 Some(bitmap) => {
                     let mut wrote = copies.wrote.lock().unwrap_or_else(PoisonError::into_inner);
                     let until = Instant::now() + COPY_WITHIN;
@@ -513,7 +515,7 @@ impl State {
                             *wrote = now;
                             Ok(now)
                         }
-                        _ => Err(words::NOT_COPIED),
+                        _ => Err(words::NOT_COPIED.s()),
                     }
                 }
             };
@@ -727,7 +729,7 @@ fn on_news(news: News) {
         News::SavedAs(number, saved) => {
             on(|n| n.saving_as.retain(|(file, _)| *file != number));
             if !saved {
-                failed(words::NOT_SAVED_AS, Untold { files: true, ..Untold::default() });
+                failed(words::NOT_SAVED_AS.s(), Untold { files: true, ..Untold::default() });
             }
         }
         News::Exported(done) => exported(&done),
@@ -771,7 +773,7 @@ fn arrived(number: u64, taken: Taken) {
             if let Some((result, shown)) = put {
                 again = shown;
                 if matches!(result, Some(Err(_))) {
-                    failed(words::TOO_LONG, Untold { pictures: true, ..Untold::default() });
+                    failed(words::TOO_LONG.s(), Untold { pictures: true, ..Untold::default() });
                 }
             }
         }
@@ -785,7 +787,7 @@ fn arrived(number: u64, taken: Taken) {
 /// REQ-1117: says which pictures did not come into the note, if any, and why.
 fn not_put_in(left_out: &str, refused: &[(Option<PathBuf>, Refused)]) {
     if let Some(text) = words::refused(refused) {
-        failed(&format!("{left_out}{text}"), Untold { pictures: true, ..Untold::default() });
+        failed(&ft_common::lang::sentences([left_out, &text]), Untold { pictures: true, ..Untold::default() });
     }
 }
 
@@ -944,12 +946,12 @@ pub(super) fn may_end_session() -> bool {
 
 /// REQ-1136: whether the program may end now. It asks the person when something cannot be saved.
 pub(super) fn may_close() -> bool {
-    may_leave(words::QUIT_TITLE, "现在退出", words::QUIT)
+    may_leave(words::QUIT_TITLE.s(), tr!("现在退出", "If you quit now"), words::QUIT.s())
 }
 
 /// [`may_close`], for the installer that the person has asked for.
 pub(super) fn may_update() -> bool {
-    may_leave(words::UPDATE_TITLE, "更新会关闭 FinalTools", words::UPDATE)
+    may_leave(words::UPDATE_TITLE.s(), tr!("更新会关闭 FinalTools", "When FinalTools closes for the update"), words::UPDATE.s())
 }
 
 fn may_leave(title: &str, when: &str, ok: &str) -> bool {
@@ -1019,7 +1021,7 @@ const _: () = assert!(ft_actions_core::registry::NOTE_TEXT_LIMIT == note::TEXT_L
 pub(super) fn find(text: &str) -> Vec<FoundNote> {
     let hits = on(|n| n.desk.find(text, MAX_NOTES)).unwrap_or_default();
     let row = |hit: Hit| {
-        let name = hit.name.unwrap_or_else(|| Excerpt { text: "图片".into(), marks: Vec::new() });
+        let name = hit.name.unwrap_or_else(|| Excerpt { text: tr!("图片", "Picture").into(), marks: Vec::new() });
         FoundNote { note: hit.id.0, name: name.text, name_marks: name.marks, text: hit.text.text, text_marks: hit.text.marks }
     };
     hits.into_iter().map(row).collect()
@@ -1044,7 +1046,7 @@ pub(super) fn save_text(ticket: u64, text: &str) {
 
 /// Has GPUI make the window, hidden. Called once, as GPUI starts.
 pub(super) fn make(cx: &mut ft_ui::gpui::App) {
-    ui::open(cx, Rc::new(Host), TITLE, |opened| match opened {
+    ui::open(cx, Rc::new(Host), TITLE.s(), |opened| match opened {
         Ok(handle) => ready(handle),
         Err(e) => log(&format!("notes: the window was not made ({e:#}); it cannot open")),
     });
@@ -1426,8 +1428,8 @@ fn on_event(event: Asked) {
         // It is in the note already: the list follows, and it is saved soon. What was searched for is not marked again: the
         // editor took the marks away as it changed the note, and marking moves the caret to the first of them.
         Asked::Changed => drop(change(|_| ())),
-        Asked::TooLong => say(words::TOO_LONG),
-        Asked::PicturesGone => say(words::PICTURES_GONE),
+        Asked::TooLong => say(words::TOO_LONG.s()),
+        Asked::PicturesGone => say(words::PICTURES_GONE.s()),
         // SAFETY: the state of our own window.
         Asked::Minimise => drop(unsafe { ShowWindow(hwnd, SW_MINIMIZE) }),
         // SAFETY: as above.
@@ -1490,7 +1492,7 @@ fn restore() {
 /// REQ-1134.
 fn delete_for_good() {
     let ids = chosen();
-    if !ids.is_empty() && in_trash() && confirm(words::DELETE_TITLE, &words::delete_for_good(ids.len()), words::DELETE_TITLE) {
+    if !ids.is_empty() && in_trash() && confirm(words::DELETE_TITLE.s(), &words::delete_for_good(ids.len()), words::DELETE_TITLE.s()) {
         desk(|d, now| d.delete(&ids, now));
     }
 }
@@ -1498,7 +1500,7 @@ fn delete_for_good() {
 /// REQ-1134.
 fn empty_trash() {
     let ids: Vec<NoteId> = on(|n| n.desk.library().list(Place::Trash).iter().map(|h| h.id).collect()).unwrap_or_default();
-    if !ids.is_empty() && confirm(words::EMPTY_TITLE, &words::empty_trash(ids.len()), words::EMPTY) {
+    if !ids.is_empty() && confirm(words::EMPTY_TITLE.s(), &words::empty_trash(ids.len()), words::EMPTY.s()) {
         desk(|d, now| d.delete(&ids, now));
     }
 }
@@ -1559,7 +1561,7 @@ fn delete_folder(id: FolderId) {
         Some((name, library.list(Place::Folder(id)).len()))
     });
     let Some((name, count)) = found.flatten() else { return };
-    if count > 0 && !confirm(words::FOLDER_TITLE, &words::delete_folder(&name, count), words::DELETE) {
+    if count > 0 && !confirm(words::FOLDER_TITLE.s(), &words::delete_folder(&name, count), words::DELETE.s()) {
         return;
     }
     let result = change(|n| {
@@ -1621,12 +1623,12 @@ fn note_menu(owner: HWND, note: NoteId, at: (i32, i32)) {
         desk(|d, _| d.choose(note, Choice::Only));
     }
     let entries = match in_trash() {
-        true => vec![("恢复", Do::Restore), ("永久删除", Do::DeleteForGood)],
+        true => vec![(tr!("恢复", "Restore"), Do::Restore), (tr!("永久删除", "Delete permanently"), Do::DeleteForGood)],
         false => vec![
-            (if all_pinned() { "取消置顶" } else { "置顶" }, Do::Pin),
-            ("移动到…", Do::Move),
-            ("导出…", Do::Export),
-            ("删除", Do::Delete),
+            (if all_pinned() { tr!("取消置顶", "Unpin") } else { tr!("置顶", "Pin") }, Do::Pin),
+            (tr!("移动到…", "Move to…"), Do::Move),
+            (tr!("导出…", "Export…"), Do::Export),
+            (tr!("删除", "Delete"), Do::Delete),
         ],
     };
     let entries = entries.into_iter().map(|(label, act)| (label.to_string(), act)).collect();
@@ -1665,14 +1667,14 @@ fn folder_menu(owner: HWND, place: Place, at: (i32, i32)) {
         });
         let Some((index, count, change)) = found.flatten() else { return };
         if change {
-            entries.push(("改名", Do::Rename(id)));
-            entries.extend(index.checked_sub(1).map(|to| ("上移", Do::Move(id, to))));
-            entries.extend((index + 1 < count).then_some(("下移", Do::Move(id, index + 1))));
+            entries.push((tr!("改名", "Rename"), Do::Rename(id)));
+            entries.extend(index.checked_sub(1).map(|to| (tr!("上移", "Move up"), Do::Move(id, to))));
+            entries.extend((index + 1 < count).then_some((tr!("下移", "Move down"), Do::Move(id, index + 1))));
         }
-        entries.push(("导出…", Do::Export));
-        entries.extend(change.then_some(("删除", Do::Delete(id))));
+        entries.push((tr!("导出…", "Export…"), Do::Export));
+        entries.extend(change.then_some((tr!("删除", "Delete"), Do::Delete(id))));
     } else {
-        entries.push((if place == Place::All { "导出全部…" } else { "导出…" }, Do::Export));
+        entries.push((if place == Place::All { tr!("导出全部…", "Export all…") } else { tr!("导出…", "Export…") }, Do::Export));
     }
     match choose(owner, at, entries.into_iter().map(|(label, act)| (label.to_string(), act)).collect()) {
         Some(Do::Rename(id)) => name_folder(Some(id)),
@@ -1724,33 +1726,33 @@ fn begin_export(owner: HWND, what: Export, here: bool) -> Option<&'static str> {
         };
         match (desk.is_loaded(), n.exporting.is_some()) {
             // What is there already may be only a new note.
-            (false, _) => Some(words::STILL_READING),
-            (true, true) => Some(words::STILL_EXPORTING),
-            (true, false) => (!some).then_some(words::NOTHING_TO_EXPORT),
+            (false, _) => Some(words::STILL_READING.s()),
+            (true, true) => Some(words::STILL_EXPORTING.s()),
+            (true, false) => (!some).then_some(words::NOTHING_TO_EXPORT.s()),
         }
     })?;
     if why_not.is_some() {
         return why_not;
     }
-    let to = PathBuf::from(crate::dialogs::pick_folder(owner, "选择导出到哪个文件夹")?);
+    let to = PathBuf::from(crate::dialogs::pick_folder(owner, tr!("选择导出到哪个文件夹", "Choose the folder to export to"))?);
     export_to(to, what, here).err()
 }
 
 fn export_to(to: PathBuf, what: Export, here: bool) -> Result<(), &'static str> {
     let begun = on(|n| {
         if n.exporting.is_some() {
-            return Err(words::STILL_EXPORTING);
+            return Err(words::STILL_EXPORTING.s());
         }
         n.foot.exported = None;
         let (dir, mailbox, hwnd) = (n.dir.clone(), n.mailbox.clone(), handles().hwnd.0 as isize);
         let (within, parts) = n.exports(what);
         let write = move || deliver(&mailbox, hwnd, News::Exported(export(&dir, &to, within, &parts)));
-        let thread = std::thread::Builder::new().name("notes: export".into()).spawn(write).map_err(|_| words::NOT_EXPORTED)?;
+        let thread = std::thread::Builder::new().name("notes: export".into()).spawn(write).map_err(|_| words::NOT_EXPORTED.s())?;
         n.exporting = Some(Exporting { thread, here });
         Ok(())
     });
     dirty();
-    begun.unwrap_or(Err(words::NOT_EXPORTED))
+    begun.unwrap_or(Err(words::NOT_EXPORTED.s()))
 }
 
 /// REQ-1138, 导出全部 on the 数据 page: why nothing began, unless the person did not want it.
@@ -1798,9 +1800,9 @@ fn picture_menu(owner: HWND, at: (i32, i32)) {
     .flatten() else {
         return;
     };
-    let mut entries = vec![("复制".to_string(), Do::Copy), ("另存为…".to_string(), Do::SaveAs)];
+    let mut entries = vec![(tr!("复制", "Copy").to_string(), Do::Copy), (tr!("另存为…", "Save as…").to_string(), Do::SaveAs)];
     if editable {
-        entries.push(("删除".to_string(), Do::Delete));
+        entries.push((tr!("删除", "Delete").to_string(), Do::Delete));
     }
     let (Some(act), Some(window)) = (choose(owner, at, entries), window()) else { return };
     match act {
@@ -1820,7 +1822,7 @@ fn picture_menu(owner: HWND, at: (i32, i32)) {
 
 fn save_as(owner: HWND, picture: Picture) {
     let extension = picture.format.extension();
-    let Some(to) = crate::dialogs::save_file(owner, "图片另存为", &format!("图片.{extension}"), "图片", extension) else { return };
+    let Some(to) = crate::dialogs::save_file(owner, tr!("图片另存为", "Save picture as"), &format!("图片.{extension}"), tr!("图片", "Pictures"), extension) else { return };
     on(|n| {
         let (dir, mailbox, hwnd) = (n.dir.clone(), n.mailbox.clone(), handles().hwnd.0 as isize);
         let number = n.next_number();
@@ -1843,8 +1845,8 @@ fn save_as(owner: HWND, picture: Picture) {
 
 /// REQ-1116: files are chosen for the note shown.
 fn add_pictures(owner: HWND) {
-    let shows = ("图片", "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp");
-    let picked = crate::dialogs::pick_files(owner, "放入图片", Some(shows));
+    let shows = (tr!("图片", "Pictures"), "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp");
+    let picked = crate::dialogs::pick_files(owner, tr!("放入图片", "Add pictures"), Some(shows));
     if picked.unreadable > 0 {
         let text = words::left_out(picked.unreadable);
         say(&text);

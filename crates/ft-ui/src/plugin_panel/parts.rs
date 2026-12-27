@@ -1,5 +1,6 @@
 //! The parts of a form and of a page: a toggle, a select, a text area, a document, and the panel's actions.
 
+use ft_common::tr;
 use ft_common::placement::LAUNCHER_SURFACE;
 use ft_plugin_core::document::{Block, Span};
 use gpui::{Anchor, ClickEvent, Div, FontStyle, HighlightStyle, InteractiveText, Keystroke, StyledText, UnderlineStyle};
@@ -358,7 +359,7 @@ impl Panel {
                 this.panel.open_menu(&of, &all, window, cx);
                 cx.notify();
             });
-            let more = footer::part(named("actions"), "操作", "Ctrl+K", t.secondary.into(), t, Some(open)).flex_none();
+            let more = footer::part(named("actions"), tr!("操作", "Actions"), "Ctrl+K", t.secondary.into(), t, Some(open)).flex_none();
             out.push(footer::between(t).into_any_element());
             out.push(more.child(recorder(self.drawn.clone(), format!("{id}/menu"))).into_any_element());
         }
@@ -371,7 +372,7 @@ impl Panel {
 
 /// What the component of a later host has in its place.
 pub(super) fn unknown(look: &Look) -> AnyElement {
-    div().text_size(px(SMALL_FONT)).line_height(px(SMALL_LINE)).text_color(look.t.secondary).child(SharedString::from("这一部分要用更新版本的 FinalTools 才能显示")).into_any_element()
+    div().text_size(px(SMALL_FONT)).line_height(px(SMALL_LINE)).text_color(look.t.secondary).child(SharedString::from(tr!("这一部分要用更新版本的 FinalTools 才能显示", "This part needs a newer version of FinalTools to be shown"))).into_any_element()
 }
 
 /// Spans as one text; a press on a link is told with its address. `fades`: from which byte on only so much is seen.

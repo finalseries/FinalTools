@@ -1,5 +1,6 @@
 //! Runtime launcher registrations and the per-data-folder switch.
 use ft_common::lang::Text;
+use ft_common::trf;
 use super::{submit, Command, Event, EventSource, Status, ToHelper};
 use ft_launcher_core::{
     catalog::EntryKey,
@@ -11,33 +12,34 @@ use std::{cell::Cell, io, path::Path};
 
 struct Row {
     id: &'static str,
-    display: &'static str,
+    display: Text,
+    /// The display in both languages is among them, so the row is found by either (04's REQ-442).
     aliases: &'static [&'static str],
     glyph: char,
     action: Option<Action>,
 }
 
 /// Not to be taken for the tools of Windows and of others.
-const CAPTURE: &str = "FinalTools 截图";
+const CAPTURE: Text = Text::new("FinalTools 截图", "FinalTools Screenshot");
 
 /// The window that lists every pin.
 pub(crate) const MANAGE: &str = "shot|manage";
 
 const ROWS: &[Row] = &[
-    Row { id: "shot|capture", display: CAPTURE, aliases: &["截图", "截屏", "Screenshot", "截圖", "螢幕截圖"], glyph: '\u{E722}', action: Some(Action::Capture) },
-    Row { id: "shot|ocr", display: "文字识别", aliases: &["识别文字", "OCR", "文字辨識", "辨識文字"], glyph: '\u{E8D2}', action: Some(Action::Ocr) },
-    Row { id: "shot|clipboard", display: "从剪贴板贴图", aliases: &["贴图", "Pin from Clipboard", "從剪貼簿貼圖"], glyph: '\u{E77F}', action: Some(Action::PinClipboard) },
-    Row { id: "shot|file", display: "从文件贴图", aliases: &["打开图片贴图", "Pin from File", "從檔案貼圖"], glyph: '\u{E8E5}', action: Some(Action::PinFile) },
-    Row { id: "shot|toggle", display: "收起或显示所有贴图", aliases: &["隐藏贴图", "显示贴图", "Toggle Pins", "收起貼圖"], glyph: '\u{E7B3}', action: Some(Action::TogglePins) },
-    Row { id: "shot|close", display: "关闭所有贴图", aliases: &["清除贴图", "Close All Pins", "關閉所有貼圖"], glyph: '\u{E894}', action: Some(Action::ClosePins) },
-    Row { id: MANAGE, display: "贴图管理", aliases: &["管理贴图", "Manage Pins", "貼圖管理", "管理貼圖"], glyph: '\u{E8A9}', action: Some(Action::ManagePins) },
-    Row { id: "shot|end", display: "结束截图插件", aliases: &["强制结束截图", "Kill Screenshot Plug-in", "結束截圖插件"], glyph: '\u{E71A}', action: None },
+    Row { id: "shot|capture", display: CAPTURE, aliases: &["FinalTools 截图", "FinalTools Screenshot", "截图", "截屏", "Screenshot", "截圖", "螢幕截圖"], glyph: '\u{E722}', action: Some(Action::Capture) },
+    Row { id: "shot|ocr", display: Text::new("文字识别", "Recognize Text"), aliases: &["文字识别", "Recognize Text", "识别文字", "OCR", "文字辨識", "辨識文字"], glyph: '\u{E8D2}', action: Some(Action::Ocr) },
+    Row { id: "shot|clipboard", display: Text::new("从剪贴板贴图", "Pin from Clipboard"), aliases: &["从剪贴板贴图", "贴图", "Pin from Clipboard", "從剪貼簿貼圖"], glyph: '\u{E77F}', action: Some(Action::PinClipboard) },
+    Row { id: "shot|file", display: Text::new("从文件贴图", "Pin from File"), aliases: &["从文件贴图", "打开图片贴图", "Pin from File", "從檔案貼圖"], glyph: '\u{E8E5}', action: Some(Action::PinFile) },
+    Row { id: "shot|toggle", display: Text::new("收起或显示所有贴图", "Toggle Pins"), aliases: &["收起或显示所有贴图", "隐藏贴图", "显示贴图", "Toggle Pins", "收起貼圖"], glyph: '\u{E7B3}', action: Some(Action::TogglePins) },
+    Row { id: "shot|close", display: Text::new("关闭所有贴图", "Close All Pins"), aliases: &["关闭所有贴图", "清除贴图", "Close All Pins", "關閉所有貼圖"], glyph: '\u{E894}', action: Some(Action::ClosePins) },
+    Row { id: MANAGE, display: Text::new("贴图管理", "Manage Pins"), aliases: &["贴图管理", "管理贴图", "Manage Pins", "貼圖管理", "管理貼圖"], glyph: '\u{E8A9}', action: Some(Action::ManagePins) },
+    Row { id: "shot|end", display: Text::new("结束截图插件", "Kill Screenshot Plug-in"), aliases: &["结束截图插件", "强制结束截图", "Kill Screenshot Plug-in", "結束截圖插件"], glyph: '\u{E71A}', action: None },
     #[cfg(feature = "shot-test-actions")]
-    Row { id: "shot|overlay", display: "测试：画面", aliases: &[], glyph: '\u{E722}', action: Some(Action::TestOverlay) },
+    Row { id: "shot|overlay", display: Text::new("测试：画面", "Test: overlay"), aliases: &["测试：画面", "Test: overlay"], glyph: '\u{E722}', action: Some(Action::TestOverlay) },
     #[cfg(feature = "shot-test-actions")]
-    Row { id: "shot|hang", display: "测试：卡住", aliases: &[], glyph: '\u{E722}', action: Some(Action::TestHangUi) },
+    Row { id: "shot|hang", display: Text::new("测试：卡住", "Test: hang"), aliases: &["测试：卡住", "Test: hang"], glyph: '\u{E722}', action: Some(Action::TestHangUi) },
     #[cfg(feature = "shot-test-actions")]
-    Row { id: "shot|crash", display: "测试：崩溃", aliases: &[], glyph: '\u{E722}', action: Some(Action::TestCrash) },
+    Row { id: "shot|crash", display: Text::new("测试：崩溃", "Test: crash"), aliases: &["测试：崩溃", "Test: crash"], glyph: '\u{E722}', action: Some(Action::TestCrash) },
 ];
 
 thread_local! {
@@ -53,8 +55,8 @@ pub(crate) fn stickers() -> Option<Stickers> {
 }
 
 fn says(count: u32, hidden: u32) -> String {
-    let hidden = if hidden > 0 { format!("（{hidden} 张已隐藏）") } else { String::new() };
-    format!("{count} 张贴图{hidden}，点击管理")
+    let hidden = if hidden > 0 { trf!("（{hidden} 张已隐藏）", " ({hidden} hidden)") } else { String::new() };
+    trf!(zh: ("{count} 张贴图{hidden}，点击管理"), en: ("{}{hidden}. Click to manage", ft_common::lang::count(count, "pin", "pins")))
 }
 
 /// Pins came, went, or were hidden or shown.
@@ -76,7 +78,7 @@ pub(crate) fn switch(on: bool) {
 fn install(session: &mut Session, on: bool) {
     let rows = ROWS.iter().filter(|_| on).map(|r| Extension {
         key: EntryKey::new(r.id),
-        display: r.display.into(),
+        display: r.display.s().into(),
         aliases: r.aliases,
         glyph: r.glyph,
         leads: if r.id == "shot|capture" { &["截图", "screenshot"] } else { &[] },
@@ -208,5 +210,8 @@ mod tests {
         assert_eq!(actions, [Some(Capture), Some(Ocr), Some(PinClipboard), Some(PinFile), Some(TogglePins), Some(ClosePins), Some(ManagePins), None]);
         #[cfg(not(feature = "shot-test-actions"))]
         assert_eq!(ROWS.len(), 8);
+        for r in ROWS {
+            assert!(r.display.both().iter().all(|name| r.aliases.contains(name)), "{} is found by its name in either language", r.id);
+        }
     }
 }

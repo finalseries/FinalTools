@@ -1119,7 +1119,7 @@ impl Session {
         self.screenshot_name = screenshot_name;
         self.show_builtins_in(current());
         self.named.extend(extensions.into_iter().map(|e| {
-            let names = std::iter::once(&*e.display).chain(e.aliases.iter().copied()).map(IndexedName::new).collect();
+            let names = std::iter::once(&*e.display).chain(e.aliases.iter().copied().filter(|a| *a != e.display)).map(IndexedName::new).collect();
             Arc::new(NamedItem { key: e.key.clone(), action: Source::Extension(e), names })
         }));
         self.replaced();
@@ -2131,7 +2131,7 @@ impl Session {
                     // is not kept either (11's SAFE-1105).
                     Action::Content(ref c) if self.attached.is_some() || matches!(c, ContentAction::SaveAsNote(_)) => {
                         let engine = match c {
-                            ContentAction::WebSearch(s) => Some(s.engine().into()),
+                            ContentAction::WebSearch(s) => Some(s.shown_engine().into()),
                             _ => None,
                         };
                         let ran = Ran::Attached { kind: c.kind(), engine };

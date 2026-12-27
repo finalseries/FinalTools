@@ -8,7 +8,7 @@ use windows::Win32::Foundation::HWND;
 
 /// The name the save dialog offers.
 #[cfg(not(feature = "desktop-tests"))]
-pub const DEFAULT_NAME: &str = "FinalTools 备份.json";
+pub const DEFAULT_NAME: ft_common::lang::Text = ft_common::lang::Text::new("FinalTools 备份.json", "FinalTools backup.json");
 /// The test builds' stand-in for the dialogs, in the data folder.
 #[cfg(feature = "desktop-tests")]
 pub const PATH_FILE: &str = "backup-path.txt";
@@ -30,6 +30,7 @@ fn pick(_owner: HWND, data_dir: &Path, _save: bool) -> Option<PathBuf> {
 
 #[cfg(not(feature = "desktop-tests"))]
 fn pick(owner: HWND, _data_dir: &Path, save: bool) -> Option<PathBuf> {
+    use ft_common::tr;
     use windows::core::PCWSTR;
     use windows::Win32::UI::Controls::Dialogs::{
         CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
@@ -37,11 +38,11 @@ fn pick(owner: HWND, _data_dir: &Path, save: bool) -> Option<PathBuf> {
     };
     let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
     // Pairs of a label and a pattern, each ended by a NUL, the list by a second NUL.
-    let mut filter = wide("FinalTools 备份 (*.json)");
+    let mut filter = wide(tr!("FinalTools 备份 (*.json)", "FinalTools backup (*.json)"));
     filter.push(0);
     filter.extend(wide("*.json"));
     filter.push(0);
-    filter.extend(wide("所有文件"));
+    filter.extend(wide(tr!("所有文件", "All files")));
     filter.push(0);
     filter.extend(wide("*.*"));
     filter.extend([0, 0]);
@@ -53,7 +54,7 @@ fn pick(owner: HWND, _data_dir: &Path, save: bool) -> Option<PathBuf> {
     }
     let mut ext = wide("json");
     ext.push(0);
-    let mut title = wide(if save { "导出备份" } else { "导入备份" });
+    let mut title = wide(if save { tr!("导出备份", "Export backup") } else { tr!("导入备份", "Import backup") });
     title.push(0);
     // The OPENFILENAMEW page: OFN_OVERWRITEPROMPT makes the Save As dialog ask before an existing file is replaced;
     // OFN_NOCHANGEDIR "is ineffective for GetOpenFileName", so the open dialog may leave the current directory changed,

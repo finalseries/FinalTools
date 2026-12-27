@@ -7,6 +7,8 @@
 //! of the program. Only the preview's scroll position lives here: it starts at the top for every text the host
 //! hands over.
 
+use ft_common::lang::Text;
+use ft_common::trf;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -49,7 +51,7 @@ const THUMB_GAP: f32 = 8.0;
 const FIELD_HEIGHT: f32 = 32.0;
 const FIELD_FONT: f32 = 18.0;
 /// What the empty search box says.
-const PLACEHOLDER: &str = "搜索剪贴板历史";
+const PLACEHOLDER: Text = Text::new("搜索剪贴板历史", "Search clipboard history");
 /// The space between two key hints of the status line, and between the line's text and the first of them.
 const HINT_GAP: f32 = 14.0;
 const NAME_FONT: f32 = 14.0;
@@ -299,7 +301,7 @@ pub fn open(cx: &mut App, host: Rc<dyn HistoryHost>, ready: impl FnOnce(gpui::Re
 
 impl HistoryWindow {
     fn new(host: Rc<dyn HistoryHost>, shared: Rc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> HistoryWindow {
-        let field = cx.new(|cx| TextField::new(PLACEHOLDER, px(FIELD_FONT), cx));
+        let field = cx.new(|cx| TextField::new(PLACEHOLDER.s(), px(FIELD_FONT), cx));
         window.focus(&field.focus_handle(cx), cx);
         let changes = cx.subscribe(&field, |this: &mut HistoryWindow, field, _: &TextFieldEvent, cx| {
             let (text, composing) = {
@@ -553,7 +555,7 @@ fn row(r: &Row, t: &Theme, window: &Window, text_width: f32, lights: bool) -> An
     } else {
         (t.text.into(), t.mark.into(), t.secondary.into())
     };
-    let detail = if r.pinned { format!("置顶  ·  {}", r.detail) } else { r.detail.clone() };
+    let detail = if r.pinned { trf!("置顶  ·  {}", "Pinned  ·  {}", r.detail) } else { r.detail.clone() };
     let small = || div().text_size(px(SMALL_FONT)).line_height(px(17.0)).text_color(sec).whitespace_nowrap().overflow_hidden();
     div()
         .relative()

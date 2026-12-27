@@ -60,64 +60,67 @@ const NO_WINDOW: i32 = 3;
 const BAD_REQUEST: i32 = 5;
 
 mod text {
-    pub const TITLE: &str = "安装 FinalTools";
-    pub const STEPS: [&str; 4] = ["欢迎", "安装", "快捷键与截图", "完成"];
-    pub const UPDATE: &str = "更新";
-    pub const WELCOME: &str = "欢迎使用 FinalTools";
-    pub const WELCOME_TEXT: &str = "一个快捷键，打开应用、查剪贴板、截图和识别文字。选择要一起安装的插件：";
-    pub const UPDATING: &str = "更新 FinalTools";
-    pub const UPDATING_TEXT: &str = "设置、笔记、剪贴板历史和插件都会保留。FinalTools 如果正在运行，会先正常退出，更新后再打开。";
-    pub const PLUGINS_NOTE: &str = "只为当前用户安装，不需要管理员权限。插件在 FinalTools 启动后从 GitHub 下载并校验签名。";
-    pub const HERE: &str = "已安装";
-    pub const CANCEL: &str = "取消";
-    pub const INSTALL: &str = "安装";
-    pub const INSTALLING: &str = "正在安装";
-    pub const PREPARING: &str = "正在准备…";
-    pub const COPYING: &str = "正在写入文件…";
-    pub const FINISHING: &str = "正在完成…";
-    pub const FAILED: &str = "安装没有完成";
-    pub const NOT_STARTED: &str = "安装程序无法启动。";
-    pub const RETRY: &str = "重试";
-    pub const CLOSE: &str = "关闭";
-    pub const KEYS: &str = "快捷键与默认截图程序";
-    pub const KEYS_TEXT: &str = "看看这几项是否可用，状态会自动更新。都可以跳过。";
-    pub const KEYS_NOTE: &str = "以后可以在「设置 › 快速设置」里再改。";
-    pub const SUMMON: &str = "呼出快捷键";
-    pub const SUMMON_TEXT: &str = "打开 FinalTools 的输入窗";
-    pub const CAPTURE: &str = "截图快捷键";
-    pub const CAPTURE_TEXT: &str = "框选屏幕并截图";
-    pub const NO_KEY: &str = "不设置";
-    pub const FREE: &str = "已设好，可以使用";
-    pub const TAKEN: &str = "已被其他程序占用，请换一个";
-    pub const SAME: &str = "与另一个快捷键相同，请换一个";
-    pub const OWN: &str = "FinalTools 的其他功能也在用，请换一个";
-    pub const TAKEN_BACK: &str = "已被其他程序占用，将由 FinalTools 抢回使用";
-    pub const NOT_SET: &str = "未设置";
-    pub const TAKE_BACK: &str = "抢回：让 FinalTools 先收到这个快捷键";
-    pub const SNIP: &str = "Windows 默认截图程序";
-    pub const SNIP_TEXT: &str = "Windows 只允许由你本人更改：在打开的页面里找到 MS-SCREENCLIP，改为 FinalTools。";
-    pub const SNIP_OPEN: &str = "打开 Windows 设置";
-    pub const SNIP_YES: &str = "已设好：FinalTools";
-    pub const SNIP_NO: &str = "未设置：现在由其他程序截图";
-    pub const SNIP_FAILED: &str = "无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。";
-    pub const NEXT: &str = "下一步";
-    pub const SKIP: &str = "跳过";
-    pub const DONE: &str = "FinalTools 已安装好";
-    pub const DONE_TEXT: &str = "随时按下这个快捷键，打开 FinalTools：";
-    pub const DONE_PLUGINS: &str = "选择的插件会在启动后自动下载并装好。";
-    pub const OPEN: &str = "打开 FinalTools";
+    use ft_common::lang::Text;
+    use ft_common::trf;
+
+    pub const TITLE: Text = Text::new("安装 FinalTools", "Install FinalTools");
+    pub const STEPS: [Text; 4] = [Text::new("欢迎", "Welcome"), Text::new("安装", "Install"), Text::new("快捷键与截图", "Shortcuts and screenshots"), Text::new("完成", "Done")];
+    pub const UPDATE: Text = Text::new("更新", "Update");
+    pub const WELCOME: Text = Text::new("欢迎使用 FinalTools", "Welcome to FinalTools");
+    pub const WELCOME_TEXT: Text = Text::new("一个快捷键，打开应用、查剪贴板、截图和识别文字。选择要一起安装的插件：", "One shortcut to open apps, find what you copied, take screenshots and recognize text. Choose the plug-ins to install with it:");
+    pub const UPDATING: Text = Text::new("更新 FinalTools", "Update FinalTools");
+    pub const UPDATING_TEXT: Text = Text::new("设置、笔记、剪贴板历史和插件都会保留。FinalTools 如果正在运行，会先正常退出，更新后再打开。", "Settings, notes, clipboard history and plug-ins are kept. If FinalTools is running, it quits normally first and opens again after the update.");
+    pub const PLUGINS_NOTE: Text = Text::new("只为当前用户安装，不需要管理员权限。插件在 FinalTools 启动后从 GitHub 下载并校验签名。", "Installs for the current user only; no administrator rights are needed. Plug-ins are downloaded from GitHub after FinalTools starts, and their signatures are checked.");
+    pub const HERE: Text = Text::new("已安装", "Installed");
+    pub const CANCEL: Text = Text::new("取消", "Cancel");
+    pub const INSTALL: Text = Text::new("安装", "Install");
+    pub const INSTALLING: Text = Text::new("正在安装", "Installing");
+    pub const PREPARING: Text = Text::new("正在准备…", "Preparing…");
+    pub const COPYING: Text = Text::new("正在写入文件…", "Writing files…");
+    pub const FINISHING: Text = Text::new("正在完成…", "Finishing…");
+    pub const FAILED: Text = Text::new("安装没有完成", "The installation was not completed");
+    pub const NOT_STARTED: Text = Text::new("安装程序无法启动。", "The installer could not start.");
+    pub const RETRY: Text = Text::new("重试", "Try again");
+    pub const CLOSE: Text = Text::new("关闭", "Close");
+    pub const KEYS: Text = Text::new("快捷键与默认截图程序", "Shortcuts and default screenshot app");
+    pub const KEYS_TEXT: Text = Text::new("看看这几项是否可用，状态会自动更新。都可以跳过。", "See whether these work. The status updates by itself. You can skip all of them.");
+    pub const KEYS_NOTE: Text = Text::new("以后可以在「设置 › 快速设置」里再改。", "You can change them later in “Settings › Quick setup”.");
+    pub const SUMMON: Text = Text::new("呼出快捷键", "Summon shortcut");
+    pub const SUMMON_TEXT: Text = Text::new("打开 FinalTools 的输入窗", "Opens the FinalTools launcher");
+    pub const CAPTURE: Text = Text::new("截图快捷键", "Screenshot shortcut");
+    pub const CAPTURE_TEXT: Text = Text::new("框选屏幕并截图", "Selects a part of the screen and takes a screenshot");
+    pub const NO_KEY: Text = Text::new("不设置", "None");
+    pub const FREE: Text = Text::new("已设好，可以使用", "Set up and ready to use");
+    pub const TAKEN: Text = Text::new("已被其他程序占用，请换一个", "Taken by another program. Choose another one");
+    pub const SAME: Text = Text::new("与另一个快捷键相同，请换一个", "Same as the other shortcut. Choose another one");
+    pub const OWN: Text = Text::new("FinalTools 的其他功能也在用，请换一个", "Also used by another feature of FinalTools. Choose another one");
+    pub const TAKEN_BACK: Text = Text::new("已被其他程序占用，将由 FinalTools 抢回使用", "Taken by another program. FinalTools will take it back");
+    pub const NOT_SET: Text = Text::new("未设置", "Not set");
+    pub const TAKE_BACK: Text = Text::new("抢回：让 FinalTools 先收到这个快捷键", "Take back: FinalTools gets this shortcut first");
+    pub const SNIP: Text = Text::new("Windows 默认截图程序", "Default screenshot app in Windows");
+    pub const SNIP_TEXT: Text = Text::new("Windows 只允许由你本人更改：在打开的页面里找到 MS-SCREENCLIP，改为 FinalTools。", "Windows only lets you change this yourself: on the page that opens, find MS-SCREENCLIP and change it to FinalTools.");
+    pub const SNIP_OPEN: Text = Text::new("打开 Windows 设置", "Open Windows Settings");
+    pub const SNIP_YES: Text = Text::new("已设好：FinalTools", "Set up: FinalTools");
+    pub const SNIP_NO: Text = Text::new("未设置：现在由其他程序截图", "Not set: another program takes screenshots now");
+    pub const SNIP_FAILED: Text = Text::new("无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。", "Could not open Windows Settings. Open “Settings → Apps → Default apps” yourself.");
+    pub const NEXT: Text = Text::new("下一步", "Next");
+    pub const SKIP: Text = Text::new("跳过", "Skip");
+    pub const DONE: Text = Text::new("FinalTools 已安装好", "FinalTools is installed");
+    pub const DONE_TEXT: Text = Text::new("随时按下这个快捷键，打开 FinalTools：", "Press this shortcut at any time to open FinalTools:");
+    pub const DONE_PLUGINS: Text = Text::new("选择的插件会在启动后自动下载并装好。", "The plug-ins you chose are downloaded and installed after it starts.");
+    pub const OPEN: Text = Text::new("打开 FinalTools", "Open FinalTools");
     pub fn not_saved(why: &str) -> String {
-        format!("选择没有保存：{why} 可以重试，或跳过，以后在设置里再改。")
+        trf!("选择没有保存：{why} 可以重试，或跳过，以后在设置里再改。", "Your choices were not saved: {why} Try again, or skip and change them later in Settings.")
     }
     pub fn not_opened(why: &str) -> String {
-        format!("FinalTools 没有打开：{why} 可以重试，或关闭后从开始菜单打开。")
+        trf!("FinalTools 没有打开：{why} 可以重试，或关闭后从开始菜单打开。", "FinalTools did not open: {why} Try again, or close this and open it from the Start menu.")
     }
     pub fn version(v: &str) -> String {
-        format!("版本 {v}")
+        trf!("版本 {v}", "Version {v}")
     }
     pub fn stopped(code: Option<i32>, log: &std::path::Path) -> String {
-        let code = code.map(|c| format!("（代码 {c}）")).unwrap_or_default();
-        format!("安装程序中途停止{code}。详细记录：{}", log.display())
+        let code = code.map(|c| trf!("（代码 {c}）", " (code {c})")).unwrap_or_default();
+        trf!("安装程序中途停止{code}。详细记录：{}", "The installer stopped halfway{code}. Details: {}", log.display())
     }
 }
 
@@ -460,7 +463,7 @@ impl State {
     }
 
     fn scene(&self) -> Scene {
-        let mut steps = text::STEPS.map(str::to_string).to_vec();
+        let mut steps = text::STEPS.map(String::from).to_vec();
         if self.updating {
             steps[1] = text::UPDATE.to_string();
         }
@@ -475,7 +478,7 @@ impl State {
                     ..Card::default()
                 });
                 let (heading, says, go) = if self.updating { (text::UPDATING, text::UPDATING_TEXT, text::UPDATE) } else { (text::WELCOME, text::WELCOME_TEXT, text::INSTALL) };
-                Scene { heading: heading.into(), text: says.into(), cards: cards.collect(), note: text::PLUGINS_NOTE.into(), buttons: words(&[text::CANCEL, go]), ..base }
+                Scene { heading: heading.into(), text: says.into(), cards: cards.collect(), note: text::PLUGINS_NOTE.into(), buttons: words(&[text::CANCEL.s(), go.s()]), ..base }
             }
             Step::Installing => {
                 let percent = self.told.percent.unwrap_or(0);
@@ -486,7 +489,7 @@ impl State {
                 };
                 Scene { at: 1, heading: if self.updating { text::UPDATING } else { text::INSTALLING }.into(), progress: Some((percent, says.into())), ..base }
             }
-            Step::Failed(why) => Scene { at: 1, heading: text::FAILED.into(), text: why.clone(), buttons: words(&[text::CLOSE, text::RETRY]), ..base },
+            Step::Failed(why) => Scene { at: 1, heading: text::FAILED.into(), text: why.clone(), buttons: words(&[text::CLOSE.s(), text::RETRY.s()]), ..base },
             Step::Keys => {
                 let taking = self.take_back || self.keys.take_back;
                 // Offered while it helps, and for as long as it is on.
@@ -500,17 +503,17 @@ impl State {
                     ..Card::default()
                 };
                 let snip = Card {
-                    title: text::SNIP.into(),
-                    text: if self.settings_failed { text::SNIP_FAILED } else { text::SNIP_TEXT }.into(),
-                    control: Control::Button(text::SNIP_OPEN.into()),
-                    status: Some(if self.standing.chosen { (Tone::Good, text::SNIP_YES.into()) } else { (Tone::Open, text::SNIP_NO.into()) }),
+                    title: text::SNIP.s().into(),
+                    text: if self.settings_failed { text::SNIP_FAILED.s() } else { text::SNIP_TEXT.s() }.into(),
+                    control: Control::Button(text::SNIP_OPEN.s().into()),
+                    status: Some(if self.standing.chosen { (Tone::Good, text::SNIP_YES.s().into()) } else { (Tone::Open, text::SNIP_NO.s().into()) }),
                     ..Card::default()
                 };
-                let summon = Card { extra: offered.then(|| (text::TAKE_BACK.to_string(), self.take_back)), ..row(text::SUMMON, text::SUMMON_TEXT, &self.summon, taking) };
-                let cards = vec![summon, row(text::CAPTURE, text::CAPTURE_TEXT, &self.capture, false), snip];
+                let summon = Card { extra: offered.then(|| (text::TAKE_BACK.s().to_string(), self.take_back)), ..row(text::SUMMON.s(), text::SUMMON_TEXT.s(), &self.summon, taking) };
+                let cards = vec![summon, row(text::CAPTURE.s(), text::CAPTURE_TEXT.s(), &self.capture, false), snip];
                 let (note, buttons) = match &self.not_saved {
-                    None => (text::KEYS_NOTE.into(), words(&[text::NEXT])),
-                    Some(why) => (text::not_saved(why), words(&[text::SKIP, text::RETRY])),
+                    None => (text::KEYS_NOTE.s().into(), words(&[text::NEXT.s()])),
+                    Some(why) => (text::not_saved(why), words(&[text::SKIP.s(), text::RETRY.s()])),
                 };
                 Scene { at: 2, heading: text::KEYS.into(), text: text::KEYS_TEXT.into(), cards, note, buttons, ..base }
             }
@@ -518,12 +521,12 @@ impl State {
                 // The one FinalTools will have: of two that are the same nothing was written.
                 let summon = if self.clash() { self.keys.summon } else { self.summon.now() };
                 let keys = summon.map(|hk| caps(&crate::hotkeys::text(hk))).unwrap_or_default();
-                let plugins = if self.wanted().is_empty() { "" } else { text::DONE_PLUGINS };
+                let plugins = if self.wanted().is_empty() { "" } else { text::DONE_PLUGINS.s() };
                 let (note, open) = match &self.not_opened {
-                    None => (format!("{plugins}{}", text::KEYS_NOTE), text::OPEN),
+                    None => (ft_common::lang::sentences([plugins, text::KEYS_NOTE.s()]), text::OPEN),
                     Some(why) => (text::not_opened(why), text::RETRY),
                 };
-                let buttons = if self.request.no_start { words(&[text::CLOSE]) } else { words(&[text::CLOSE, open]) };
+                let buttons = if self.request.no_start { words(&[text::CLOSE.s()]) } else { words(&[text::CLOSE.s(), open.s()]) };
                 Scene { at: 3, heading: text::DONE.into(), text: text::DONE_TEXT.into(), keys, note, buttons, ..base }
             }
         }
@@ -597,7 +600,7 @@ impl Host {
         }
         match setup.spawn() {
             Ok(child) => *self.child.borrow_mut() = Some(child),
-            Err(e) => state.step = Step::Failed(format!("{}{e}", text::NOT_STARTED)),
+            Err(e) => state.step = Step::Failed(ft_common::lang::sentences([text::NOT_STARTED.s(), &e.to_string()])),
         }
     }
 
@@ -733,7 +736,7 @@ pub fn setup_ui(request: &Path) -> i32 {
     let ran = ft_ui::run(move |cx| {
         for_run.colours(cx);
         let made = for_run.clone();
-        ui::open(cx, for_run.clone(), text::TITLE, move |opened| match opened {
+        ui::open(cx, for_run.clone(), text::TITLE.s(), move |opened| match opened {
             Ok(window) => {
                 let hwnd = HWND(window.hwnd() as *mut _);
                 *made.window.borrow_mut() = Some(window);
@@ -912,12 +915,12 @@ mod tests {
         // Skipped: what is in force is what is shown.
         assert_eq!(s.event(Event::Button(0)), Do::Nothing);
         assert_eq!((s.step.clone(), s.scene().keys), (Step::Done, vec!["Alt".to_string(), "Space".to_string()]));
-        assert!(!s.scene().note.contains(text::DONE_PLUGINS), "nothing was written that would bring a plug-in");
+        assert!(!s.scene().note.contains(text::DONE_PLUGINS.s()), "nothing was written that would bring a plug-in");
         let mut s = installed_with(state(false), Vec::new(), Choices { plugins: vec!["imagegen".into()], ..Choices::default() });
         s.saved(Err("磁盘已满。".into()));
         s.event(Event::Button(0));
         assert_eq!(s.wanted(), ["imagegen"]);
-        assert!(s.scene().note.contains(text::DONE_PLUGINS));
+        assert!(s.scene().note.contains(text::DONE_PLUGINS.s()));
 
         // Closed, it says so once.
         let mut s = installed(state(false));
@@ -984,7 +987,7 @@ mod tests {
         assert!(!s.scene().closes);
         s.told = Told { closed: true, failed: Some("仍在运行".into()), ..Told::default() };
         s.ended(Some(1), Path::new(LOG), |_| unreachable!());
-        assert_eq!((s.scene().heading.as_str(), s.scene().text.as_str()), (text::FAILED, "仍在运行"));
+        assert_eq!((s.scene().heading.as_str(), s.scene().text.as_str()), (text::FAILED.s(), "仍在运行"));
         assert_eq!(s.event(Event::Button(1)), Do::Install);
         s.ended(Some(2), Path::new(LOG), |_| unreachable!());
         assert!(s.scene().text.contains("（代码 2）") && s.scene().text.contains(LOG));
