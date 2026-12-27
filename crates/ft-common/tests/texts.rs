@@ -154,6 +154,11 @@ fn pieces(source: &str) -> Vec<Piece> {
                     let to = (start..s.len()).find(|at| ends(*at)).unwrap_or(s.len());
                     i = to + hashes + 1;
                     Some(Piece::Text { says: s[start..to].iter().collect(), line })
+                } else if word == "r" && hashes == 1 {
+                    // `r#name` is the name.
+                    let start = i + 1;
+                    i = start + s[start..].iter().take_while(|c| c.is_alphanumeric() || **c == '_').count();
+                    Some(Piece::Word(s[start..i].iter().collect()))
                 } else {
                     Some(Piece::Word(word))
                 }
@@ -276,7 +281,7 @@ impl Scan {
     /// The call at the start of `at`, when it makes a text, and how many pieces it is.
     fn call(&mut self, at: &[Piece]) -> Option<usize> {
         let (name, inner, length) = match at {
-            [Piece::Word(name), bang, Piece::Group(_, inner), ..] if bang.is('!') => (name.as_str(), inner, 3),
+            [Piece::Word(name), bang, Piece::Group(_, inner), ..] if bang.is('!') && ["tr", "trf", "wtr"].contains(&name.as_str()) => (name.as_str(), inner, 3),
             // `Text::new(..)`, and `<Text>::new(..)`.
             [text, close, of @ ..] if text.named("Text") => match if close.is('>') { of } else { &at[1..] } {
                 [a, b, Piece::Word(name), rest @ ..] if a.is(':') && b.is(':') && ["new", "same"].contains(&name.as_str()) => {
@@ -433,6 +438,7 @@ fn what_the_english_reads_is_told_from_what_the_chinese_does() {
     assert_eq!(lines("tr!(\"吉\", \"\u{20bb7}\");\ntr!(\"吉\", \"\\u{20bb7}\");\na(\"\u{20bb7}\");\na(\"\u{f900}\")"), [1, 2, 3, 4], "rare Han");
     assert_eq!(lines("Text::new(NAME, \"one\");\nText::same(concat!(\"one\"));\nText::new($zh, $en);\nText::same($name)"), [0, 0, 0, 0], "a text is written out");
     assert_eq!(lines("<Text>::new(\"\", \"Save\");\n<a::lang::Text>::new(\"保存\", \"保存\");\nlang::Text::new(\"\", \"Save\");\na.map(Text::new);\n<Text>::new(\"保存\", \"Save\")"), [1, 2, 3, 0], "in every form");
+    assert_eq!(lines("Text::r#new(\"\", \"Save\");\nr#tr!(\"保存\", \"保存\");\na(r#\"一\"#);\nnew!(42);\nsame!(b)"), [1, 2, 3], "a raw name, and a macro that only sounds like one");
     assert_eq!(lines("use a::{lang::Text as Label, Text};\ntype Name = Text;\ntype Full = a::lang::Text;\ntype Other = Texts;"), [0, 0, 0], "a text keeps its name");
     assert_eq!(lines("trf!(\"保存{}\", \"\", a);\ntrf!(zh: (\"保存\"), en: (\" \"));\ntrf!(zh: (\"\"), en: (\"{}\", a));\nwtr!(\"保存\", \"\");\ntrf!(\"{}项\", \"{}\", a)"), [1, 2, 3, 4], "a language that is left out");
     let spoken = "trf!(zh: (\"一\"), en: (ONE));\nlet label = \"二\";\ntrf!(zh: (\"三\"), en: (\"three\"))";
