@@ -20,6 +20,7 @@
 //! - [`linked_notice`]: a hold of notices that knows which carry the 快捷键 entry (REQ-401 ③).
 //! - [`palette`]: the colours drawn for a theme mode, an accent and the system (REQ-412, REQ-413), and the contrast
 //!   arithmetic; [`glass`]: the see-through ground of the windows, and the text colours that can be read over anything.
+//! - [`skin`]: 外观主题 (REQ-443): the one chosen, its colours, and the ground they are drawn on.
 //! - [`bindings`]: command hotkeys as plain data: which equals the summon or history hotkey (D11), which an earlier one.
 //! - [`startup`]: 开机启动 (REQ-410): the Run value's text, the approval states and the test builds' fake entry.
 //! - [`commands`]: the 指令 page's model (REQ-424 to REQ-427); [`bulk`]: its confirm rows, 移除全部失效项's check before it
@@ -59,6 +60,7 @@ pub mod notice;
 pub mod palette;
 pub mod prefs;
 pub mod recorder;
+pub mod skin;
 pub mod startup;
 pub mod table;
 pub mod wrap;

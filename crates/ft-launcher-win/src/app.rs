@@ -89,6 +89,7 @@ mod hgui;
 mod notes;
 pub(crate) use notes::is_other as notes_is_other;
 mod notice;
+mod skins;
 use notice::*;
 pub(crate) use notice::show_reminder;
 mod words;
@@ -303,6 +304,8 @@ struct App {
     _actions_watch: Option<SettingsFileWatch>,
     /// 04's settings now in force (spec 2.9).
     prefs: Prefs,
+    /// 外观主题 the windows wear (04's REQ-443).
+    worn: skins::Worn,
     /// The system's startup entry, through the seam (04's REQ-410).
     startup: Option<&'static dyn StartupEntry>,
     prefs_link: PrefsLink,
@@ -699,10 +702,15 @@ pub fn run(opts: Options) -> i32 {
     let (indexer, from_indexer) = indexer::spawn(opts.sources.clone(), h.hwnd.0 as isize, WM_INDEXER);
     let (icon_tx, icon_rx) = icons::spawn(h.hwnd.0 as isize, WM_ICON);
     let look = theme::system();
-    let resolved = theme::current(prefs.theme, prefs.accent, look);
+    let chosen = prefs.skin.clone();
+    let (worn, skin_told) = skins::wear(&opts.data_dir, &mut prefs);
+    if prefs.skin != chosen {
+        let _ = store.save(ft_prefs_core::groups::Value::Preferences(prefs.clone()));
+    }
+    let resolved = theme::worn(&prefs, look, worn.skin());
     let apps = crate::composio::Apps::new(&opts.data_dir, ft_update_core::manifest::user_agent(opts.update.version));
     let mut plugins = plugins::Plugins::scanned(plugin_scan(&opts.data_dir), plugin_wake(h.hwnd.0 as isize), apps.clone());
-    plugins.set_dark(dark(&prefs, look));
+    plugins.set_dark(dark(&prefs, look, worn.skin()));
     if session.replace_plugins(plugins.pins()) {
         store.save_user_data(session.user());
     }
@@ -756,6 +764,7 @@ pub fn run(opts: Options) -> i32 {
         actions_link: links.actions.clone(),
         _actions_watch: actions_watch,
         prefs,
+        worn,
         startup,
         prefs_link: links.prefs.clone(),
         _prefs_watch: prefs_watch,
@@ -877,6 +886,9 @@ pub fn run(opts: Options) -> i32 {
         if wanted && unsafe { PostMessageW(Some(h.hwnd), WM_SECOND_INSTANCE, WPARAM(what), LPARAM(0)) }.is_err() {
             log("start: the request could not be posted");
         }
+    }
+    if let Some(text) = &skin_told {
+        hold_or_show(text);
     }
     // The startup notice (REQ-408), after the notices start placed and held.
     let report = report_notice(&report);
@@ -1153,25 +1165,28 @@ fn disabled_set(p: &Prefs) -> std::collections::BTreeSet<EntryKey> {
 /// What the 外观 page shows: the two settings, the shade the theme mode gives on the system as it is, and high
 /// contrast. The page's own reads (at opening, at a page switch) read the system once here.
 fn appearance_current() -> Option<settings::AppearanceNow> {
-    let prefs = with(|a| a.prefs.clone())?;
-    Some(appearance_now(&prefs, theme::system()))
+    with(|a| appearance_now(&a.prefs, theme::system(), a.worn.skin()))
 }
 
 /// The same from preferences and a system already read: [`refresh_palette`] reads the system once and hands it to
 /// both the palette and the page (R1, one reader, one read).
-fn appearance_now(p: &Prefs, system: ft_prefs_core::palette::System) -> settings::AppearanceNow {
+fn appearance_now(p: &Prefs, system: ft_prefs_core::palette::System, skin: Option<&ft_prefs_core::skin::Skin>) -> settings::AppearanceNow {
+    let high_contrast = system.high_contrast.is_some();
+    // High contrast goes before a theme (REQ-446).
+    let skin = skin.filter(|_| !high_contrast);
     settings::AppearanceNow {
         theme: p.theme,
-        accent: p.accent,
+        accent: ft_prefs_core::skin::accent(p, system.dark, skin),
+        chosen: p.own_accent.then_some(p.accent),
         pins: p.pin_look,
-        shade: ft_prefs_core::palette::shade(p.theme, system.dark),
-        high_contrast: system.high_contrast.is_some(),
+        ground: ft_prefs_core::skin::Ground::of(p.theme, system.dark, skin),
+        high_contrast,
     }
 }
 
 /// Whether the program's look is dark, for the plug-ins.
-fn dark(p: &Prefs, system: ft_prefs_core::palette::System) -> bool {
-    appearance_now(p, system).shade == ft_prefs_core::palette::Shade::Dark
+fn dark(p: &Prefs, system: ft_prefs_core::palette::System, skin: Option<&ft_prefs_core::skin::Skin>) -> bool {
+    appearance_now(p, system, skin).ground.shade == ft_prefs_core::palette::Shade::Dark
 }
 
 /// The hub of the 外观 page: one edit, applied against the values the page showed under the store's generation
@@ -1186,13 +1201,9 @@ fn appearance_apply(edit: settings::AppearanceEdit, base: settings::appearance::
     let fallback = || {
         appearance_current().unwrap_or_else(|| {
             let system = theme::system();
-            settings::AppearanceNow {
-                theme: base.0,
-                accent: base.1,
-                pins: base.2,
-                shade: ft_prefs_core::palette::shade(base.0, system.dark),
-                high_contrast: system.high_contrast.is_some(),
-            }
+            let defaults = Prefs::default();
+            let made_on = Prefs { theme: base.0, accent: base.1.unwrap_or(defaults.accent), own_accent: base.1.is_some(), pin_look: base.2, ..defaults };
+            appearance_now(&made_on, system, None)
         })
     };
     let refused = || AppearanceDone::Refused { reason: settings::general::text::NOT_SAVED.to_string(), now: fallback() };
@@ -1209,7 +1220,7 @@ fn appearance_apply(edit: settings::AppearanceEdit, base: settings::appearance::
             let mut p = a.prefs.clone();
             match edit {
                 AppearanceEdit::Theme(t) => p.theme = t,
-                AppearanceEdit::Accent(c) => p.accent = c,
+                AppearanceEdit::Accent(c) => (p.accent, p.own_accent) = (c, true),
                 AppearanceEdit::Pins(l) => p.pin_look = l,
             }
             a.store.save_unless_accepted_since(ft_prefs_core::groups::Value::Preferences(p.clone()), seen).map(|()| p)
@@ -4347,15 +4358,20 @@ fn drain_icons() {
 /// notice, the settings window, later menus and an open prompt; the 外观 page shows the system's part. Run by the
 /// system's messages, by every change of the preferences and by the test seam.
 fn refresh_palette() {
-    let Some(prefs) = with(|a| a.prefs.clone()) else { return };
+    skins::follow();
     // R1: the one read of the system for this refresh, for the palette and the page alike.
     let system = theme::system();
-    let resolved = theme::current(prefs.theme, prefs.accent, system);
+    let Some((resolved, now, dark)) = with(|a| {
+        let skin = a.worn.skin();
+        (theme::worn(&a.prefs, system, skin), appearance_now(&a.prefs, system, skin), dark(&a.prefs, system, skin))
+    }) else {
+        return;
+    };
     let palette: theme::Palette = resolved.into();
     let high_contrast = resolved.look == ft_prefs_core::palette::Look::HighContrast;
-    settings::appearance_changed(&appearance_now(&prefs, system));
+    settings::appearance_changed(&now);
     let changed = with(|a| {
-        a.plugins.set_dark(dark(&prefs, system));
+        a.plugins.set_dark(dark);
         if a.palette == palette {
             return false;
         }

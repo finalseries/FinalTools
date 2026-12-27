@@ -19,6 +19,7 @@ pub use ft_launcher_core::settings::PinLook;
 use serde::{Deserialize, Serialize};
 
 use crate::groups::{Field, Refused};
+use crate::skin::{SkinChoice, SkinId};
 
 /// The file, beside the other modules' files in the data folder.
 pub const FILE: &str = "preferences.json";
@@ -38,6 +39,10 @@ pub struct Prefs {
     pub theme: ThemeMode,
     /// 主题色 (REQ-413).
     pub accent: Accent,
+    /// The person chose [`Self::accent`], so it goes before the one an 外观主题 gives (REQ-413).
+    pub own_accent: bool,
+    /// 外观主题 (REQ-443).
+    pub skin: SkinChoice,
     /// 全屏免打扰 (REQ-420).
     pub fullscreen_dnd: bool,
     /// 不呼出名单 (REQ-422).
@@ -112,6 +117,8 @@ impl Default for Prefs {
             tray: true,
             theme: ThemeMode::System,
             accent: Accent::Preset(Preset::Blue),
+            own_accent: false,
+            skin: SkinChoice::Default,
             fullscreen_dnd: true,
             no_summon: NoSummonList::default(),
             command_hotkeys: CommandHotkeys::default(),
@@ -451,6 +458,10 @@ struct Raw {
     tray: bool,
     theme: ThemeMode,
     accent: RawAccent,
+    /// A file from before it leaves it out: an accent that is not the one the preferences start with was chosen.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    own_accent: Option<bool>,
+    skin: RawSkin,
     fullscreen_dnd: bool,
     no_summon: Vec<String>,
     command_hotkeys: Vec<RawCommandHotkey>,
@@ -471,6 +482,13 @@ enum RawAccent {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RawSkin {
+    Default,
+    Installed(String),
+}
+
+#[derive(Serialize, Deserialize)]
 struct RawCommandHotkey {
     hotkey: Hotkey,
     target: String,
@@ -484,6 +502,11 @@ impl From<&Prefs> for Raw {
             accent: match p.accent {
                 Accent::Preset(preset) => RawAccent::Preset(preset.name().to_owned()),
                 Accent::Custom(rgb) => RawAccent::Custom(rgb.hex()),
+            },
+            own_accent: Some(p.own_accent),
+            skin: match &p.skin {
+                SkinChoice::Default => RawSkin::Default,
+                SkinChoice::Installed(id) => RawSkin::Installed(id.as_str().to_owned()),
             },
             fullscreen_dnd: p.fullscreen_dnd,
             no_summon: p.no_summon.iter().map(|n| n.as_str().to_owned()).collect(),
@@ -501,7 +524,7 @@ impl From<&Prefs> for Raw {
 
 impl Default for Raw {
     fn default() -> Raw {
-        Raw::from(&Prefs::default())
+        Raw { own_accent: None, ..Raw::from(&Prefs::default()) }
     }
 }
 
@@ -547,6 +570,10 @@ pub fn decode(text: &str) -> Result<Prefs, Refused> {
         RawAccent::Preset(name) => Accent::Preset(Preset::from_name(name).ok_or(Refused::Invalid(Field::Accent))?),
         RawAccent::Custom(hex) => Accent::Custom(parse_hex(hex).map_err(|_| Refused::Invalid(Field::Accent))?),
     };
+    let skin = match &raw.skin {
+        RawSkin::Default => SkinChoice::Default,
+        RawSkin::Installed(id) => SkinChoice::Installed(SkinId::new(id).ok_or(Refused::Invalid(Field::Skin))?),
+    };
     let names = raw
         .no_summon
         .iter()
@@ -571,6 +598,8 @@ pub fn decode(text: &str) -> Result<Prefs, Refused> {
         tray: raw.tray,
         theme: raw.theme,
         accent,
+        own_accent: raw.own_accent.unwrap_or(accent != Prefs::default().accent),
+        skin,
         fullscreen_dnd: raw.fullscreen_dnd,
         no_summon: NoSummonList::new(names),
         command_hotkeys: CommandHotkeys::new(commands).map_err(|_| Refused::Invalid(Field::CommandHotkeysFull))?,
@@ -601,6 +630,8 @@ pub(crate) mod tests {
             tray: false,
             theme: ThemeMode::Dark,
             accent: Accent::Custom(Rgb(0x3A, 0x7B, 0xD5)),
+            own_accent: true,
+            skin: SkinChoice::Installed(SkinId::new("sakura").unwrap()),
             fullscreen_dnd: false,
             no_summon: NoSummonList::new(["Game.exe", "obs64.exe"].map(|n| ProgramName::new(n).unwrap())),
             command_hotkeys: CommandHotkeys::new(vec![command(CTRL_ALT_L, "action|lock"), command(bare_k, "item|C:\\TOOLS\\A.EXE")]).unwrap(),
@@ -687,6 +718,20 @@ pub(crate) mod tests {
         for (name, language, shown) in [("system", UiLanguage::System, Lang::En), ("zh-CN", UiLanguage::Chinese, Lang::Zh), ("en", UiLanguage::English, Lang::En)] {
             assert_eq!(decode(&with_data(&format!(r#"{{ "language": "{name}" }}"#))).map(|p| p.language), Ok(language));
             assert_eq!(language.lang(Lang::En), shown, "on an English Windows");
+        }
+        // 外观主题, and whether the accent was chosen: a file from before the two says it by the accent.
+        assert_eq!(decode(&with_data(r#"{ "skin": "default" }"#)).map(|p| p.skin), Ok(SkinChoice::Default));
+        assert_eq!(decode(&with_data(r#"{ "skin": { "installed": "sakura" } }"#)).map(|p| p.skin), Ok(p.skin.clone()));
+        for bad in ["", "..", "a/b", "Sakura"] {
+            assert_eq!(decode(&with_data(&format!(r#"{{ "skin": {{ "installed": "{bad}" }} }}"#))), Err(Refused::Invalid(Field::Skin)), "{bad}");
+        }
+        for (data, own) in [
+            (r#"{ "accent": { "preset": "blue" } }"#, false),
+            (r#"{ "accent": { "preset": "pink" } }"#, true),
+            (r#"{ "accent": { "preset": "blue" }, "own_accent": true }"#, true),
+            (r#"{ "accent": { "preset": "pink" }, "own_accent": false }"#, false),
+        ] {
+            assert_eq!(decode(&with_data(data)).map(|p| p.own_accent), Ok(own), "{data}");
         }
         // The accent.
         assert_eq!(parse_hex("#3a7bd5"), parse_hex("#3A7BD5"));

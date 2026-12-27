@@ -172,6 +172,12 @@ impl From<ft_prefs_core::palette::Palette> for Palette {
     }
 }
 
+/// The palette of the windows, for the preferences as a whole and the 外观主题 they wear.
+pub fn worn(prefs: &ft_prefs_core::prefs::Prefs, system: ft_prefs_core::palette::System, skin: Option<&ft_prefs_core::skin::Skin>) -> ft_prefs_core::palette::Palette {
+    let accent = ft_prefs_core::skin::accent(prefs, system.dark, skin);
+    ft_prefs_core::palette::Palette::resolve_in(prefs.theme, accent, system, skin)
+}
+
 /// The palette drawn for these preferences on `system` (one read of [`system`], shared with the 外观 page's line).
 pub fn current(mode: ThemeMode, accent: Accent, system: ft_prefs_core::palette::System) -> ft_prefs_core::palette::Palette {
     ft_prefs_core::palette::Palette::resolve(mode, accent, system)
