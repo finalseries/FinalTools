@@ -179,6 +179,7 @@ impl Engine {
         let sources = opened.store.sources().iter().map(|(id, name)| (name.clone(), SourceId(*id))).collect();
         let core = Core {
             history: opened.history,
+            expiry: Expiry::Unchecked,
             store: opened.store,
             io,
             clock,
@@ -407,9 +408,18 @@ impl Drop for Engine {
     }
 }
 
+/// After a full policy check only time can cause another removal until the history or settings change.
+#[derive(Clone, Copy)]
+enum Expiry {
+    Unchecked,
+    /// The first millisecond a normal item expires, or no normal items.
+    Checked(Option<Time>),
+}
+
 /// What the engine thread owns.
 struct Core {
     history: History,
+    expiry: Expiry,
     store: FileStore,
     io: Io,
     clock: Box<dyn Clock>,
@@ -600,6 +610,9 @@ impl Core {
 
     /// Runs `f` on the history with the store, at the clock's time.
     fn with_store<R>(&mut self, f: impl FnOnce(&mut History, &mut Kept<'_>, Time) -> R) -> R {
+        // All mutable history access goes through here. Even a settings change without a store
+        // record or a take whose refresh could not be recorded can move the deadline.
+        self.expiry = Expiry::Unchecked;
         let now = self.clock.now();
         let Core { history, store, io, changed, summaries, .. } = self;
         let mut kept = Kept { store, io, changed, summaries };
@@ -608,11 +621,18 @@ impl Core {
 
     /// Removes what has expired by now, and says how long until the next item expires (REQ-233, REQ-234).
     fn expire(&mut self) -> Option<Duration> {
-        let days = i64::from(self.history.settings().retention_days);
         let now = self.clock.now();
-        let oldest = self.with_store(|h, s, now| h.at(now, s).normal().map(|e| e.last_used().0).min())?;
-        let due = oldest.saturating_add(days * Time::DAY).saturating_add(1);
-        Some(Duration::from_millis(due.saturating_sub(now.0).max(0) as u64))
+        let previous = self.expiry;
+        let due = self.with_store(|h, s, at| match previous {
+            Expiry::Checked(due) if due.is_none_or(|t| at < t) => due,
+            _ => {
+                let retention = i64::from(h.settings().retention_days) * Time::DAY;
+                let oldest = h.at(at, s).normal().map(|e| e.last_used()).min()?;
+                Some(oldest.plus(retention).plus(1))
+            }
+        });
+        self.expiry = Expiry::Checked(due);
+        Some(Duration::from_millis(due?.0.saturating_sub(now.0).max(0) as u64))
     }
 
     fn on_io(&mut self, m: FromIo) {
