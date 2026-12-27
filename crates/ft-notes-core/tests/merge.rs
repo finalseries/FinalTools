@@ -285,6 +285,32 @@ fn k_1132_chosen_differently_on_two_computers() {
     for (local, site) in [(same(1), same(2)), (same(2), same(1))] {
         assert_eq!(shown(&merged(&both, &local, &site)), ["x", "丙版", "y"]);
     }
+    // The same when only one side did it, and when the one it was changed to is the other one of the two.
+    let mut double = both.clone();
+    double[2] = Line {
+        rival: both[2].rival,
+        ..line(both[2].id, "甲版")
+    };
+    for (local, site) in [(&both, &double), (&double, &both), (&double, &double)] {
+        assert_eq!(shown(&merged(&both, local, site)), ["x", "甲版", "y"]);
+    }
+    // Of two with one text the site's stays as it is there, wherever they stand here.
+    let (mut local, mut site) = (same(2), same(1));
+    local.swap(1, 2);
+    site[1] = Line {
+        rival: site[1].rival,
+        ..line(site[1].id, "[x] 丙版")
+    };
+    assert_eq!(shown(&merged(&both, &local, &site)), ["x", "[x] 丙版", "y"]);
+    // Deleting the other one is the choice, whether the mark was taken away or not.
+    let mut deleted = both.clone();
+    deleted.remove(2);
+    for (local, site) in [(&deleted, &same(2)), (&same(2), &deleted)] {
+        assert_eq!(
+            texts(&merged(&both, local, site)),
+            ["x", "y", "丙版", "甲版"]
+        );
+    }
     // The same choice twice is a choice.
     assert_eq!(shown(&merged(&both, &first, &first)), ["x", "甲版", "y"]);
     let mut elsewhere = first.clone();
@@ -993,6 +1019,93 @@ fn random_choices_on_two_computers() {
                 );
             }
         }
+    }
+}
+
+/// Few texts, so that many are the same, and everything that can be done to lines that have rivals.
+#[test]
+fn random_rivals_are_the_same_from_both_sides() {
+    // Each text with how many texts it is to be chosen from.
+    fn seen(lines: &[Line]) -> Vec<(String, usize)> {
+        let of = |line: &Line| {
+            let with = |l: &&Line| line.rival.is_some() && l.rival == line.rival;
+            let text = line.words().unwrap().text.clone();
+            (text, lines.iter().filter(with).count().max(1))
+        };
+        let mut seen: Vec<_> = lines.iter().map(of).collect();
+        seen.sort();
+        seen
+    }
+    fn unmarked(lines: &[Line]) -> Vec<Line> {
+        let alone = |line: &Line| lines.iter().filter(|l| l.rival == line.rival).count() == 1;
+        let mut out = lines.to_vec();
+        for line in out.iter_mut().filter(|l| l.rival.is_some() && alone(l)) {
+            line.rival = None;
+        }
+        out
+    }
+    let texts = ["甲", "乙", "丙", "丁", "戊"];
+    for seed in 1..=40_000u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut base = note(&[(1, "甲"), (2, "乙"), (3, "丙"), (4, "丁"), (9, "end")]);
+        let first = 2 + rng.below(3);
+        for line in &mut base[..first] {
+            line.rival = Some(LineId(1u128.to_be_bytes()));
+        }
+        let mut side = |n: u128| {
+            let mut lines = base.clone();
+            for step in 0..rng.below(5) as u128 {
+                let at = rng.below(lines.len());
+                match rng.below(6) {
+                    0 | 1 => {
+                        let rival = lines[at].rival;
+                        let id = lines[at].id;
+                        lines[at] = Line {
+                            rival,
+                            ..line(id, texts[rng.below(5)])
+                        };
+                    }
+                    2 if lines.len() > 1 => drop(lines.remove(at)),
+                    // The two are kept.
+                    3 => {
+                        let mark = lines[at].rival;
+                        let of = lines.iter_mut().filter(|l| l.rival == mark);
+                        of.for_each(|l| l.rival = None);
+                    }
+                    4 => {
+                        let rival = lines[at].rival.or(Some(lines[at].id));
+                        lines[at].rival = rival;
+                        let id = LineId((n * 100 + step).to_be_bytes());
+                        let new = Line {
+                            rival,
+                            ..line(id, texts[rng.below(5)])
+                        };
+                        lines.insert(at + 1, new);
+                    }
+                    _ => {
+                        let to = rng.below(lines.len());
+                        lines.swap(at, to);
+                    }
+                }
+            }
+            lines
+        };
+        let (a, b) = (side(1), side(2));
+        let (one, other) = (merged(&base, &a, &b), merged(&base, &b, &a));
+        sound(&one);
+        assert_eq!(seen(&one), seen(&other), "seed {seed}");
+        let plain = merged(&base, &unmarked(&a), &unmarked(&b));
+        assert_eq!(seen(&one), seen(&plain), "seed {seed}: a mark alone");
+        // What was written is there.
+        for line in a.iter().chain(&b) {
+            let old = base.iter().find(|l| l.id == line.id);
+            if old.is_none_or(|old| old.body != line.body) {
+                assert!(one.iter().any(|l| l.body == line.body), "seed {seed}: lost");
+            }
+        }
+        // Once more changes nothing, and neither does it without a common version.
+        assert_eq!(seen(&merged(&one, &one, &one)), seen(&one), "seed {seed}");
+        assert_eq!(seen(&merged(&[], &one, &one)), seen(&one), "seed {seed}");
     }
 }
 

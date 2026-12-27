@@ -113,6 +113,14 @@ fn rivals(lines: &[Line]) -> HashMap<LineId, Vec<LineId>> {
     groups
 }
 
+/// Takes the mark from every line that has no rival left, as after one of two was deleted: that was the choice.
+fn unmark_single(lines: &mut [Line]) {
+    let groups = rivals(lines);
+    for line in lines {
+        line.rival = line.rival.filter(|group| groups.contains_key(group));
+    }
+}
+
 /// REQ-1155: the lines that were chosen in different ways on the two sides, with the id they carry. All of them stay, and
 /// the choice is to be made once more. A side that has not chosen yet goes along with the other.
 fn chosen_differently(base: &[Line], local: &[Line], site: &[Line]) -> HashMap<LineId, LineId> {
@@ -201,7 +209,7 @@ impl Marks {
 }
 
 /// A choice between a text and the same text is none: of the lines that belong together one with each text stays (REQ-1143),
-/// one that the `site` has when there is one.
+/// the one that has it on the `site` when there is one.
 fn without_doubles(lines: &mut Vec<Line>, site: &HashMap<LineId, &Line>) {
     fn same(a: &Body, b: &Body) -> bool {
         match (a, b) {
@@ -209,13 +217,15 @@ fn without_doubles(lines: &mut Vec<Line>, site: &HashMap<LineId, &Line>) {
             (a, b) => a == b,
         }
     }
-    let (first, rest): (Vec<&Line>, Vec<&Line>) = lines
-        .iter()
-        .filter(|l| l.rival.is_some())
-        .partition(|l| site.contains_key(&l.id));
+    let mut marked: Vec<&Line> = lines.iter().filter(|l| l.rival.is_some()).collect();
+    marked.sort_by_key(|line| match site.get(&line.id) {
+        Some(there) if same(&there.body, &line.body) => 0,
+        Some(_) => 1,
+        None => 2,
+    });
     let mut there: HashMap<Option<LineId>, Vec<&Body>> = HashMap::new();
     let mut doubles: HashSet<LineId> = HashSet::new();
-    for line in first.into_iter().chain(rest) {
+    for line in marked {
         let there = there.entry(line.rival).or_default();
         if there.iter().any(|body| same(body, &line.body)) {
             doubles.insert(line.id);
@@ -232,16 +242,22 @@ fn merge_lines(
     site: &[Line],
     new_id: &mut dyn FnMut() -> [u8; 16],
 ) -> Vec<Line> {
-    if local == site || base == local {
-        return site.to_vec();
-    }
-    if base == site {
-        return local.to_vec();
-    }
-    let by_id = |lines| -> HashMap<LineId, &Line> {
-        let lines: &[Line] = lines;
+    fn by_id(lines: &[Line]) -> HashMap<LineId, &Line> {
         lines.iter().map(|l| (l.id, l)).collect()
+    }
+    let only = match (local == site || base == local, base == site) {
+        (true, _) => Some(site),
+        (_, true) => Some(local),
+        _ => None,
     };
+    if let Some(only) = only {
+        let mut out = only.to_vec();
+        without_doubles(&mut out, &by_id(site));
+        return out;
+    }
+    let mut sides = [local.to_vec(), site.to_vec()];
+    sides.iter_mut().for_each(|side| unmark_single(side));
+    let [local, site] = &sides;
     let (b, l, s) = (by_id(base), by_id(local), by_id(site));
     let again = chosen_differently(base, local, site);
     // A line that only one side has is new there, or was deleted on the other. It goes when it is as it was.
@@ -287,6 +303,7 @@ fn merge_lines(
         line.rival = line.rival.map(|mark| marks.meaning(mark));
     }
     without_doubles(&mut out, &s);
+    unmark_single(&mut out);
     if out.is_empty() {
         // Each side deleted what the other had left. A note has a line.
         out.push(Line::new(LineId(new_id()), Mark::BODY, ""));
