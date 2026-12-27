@@ -166,7 +166,8 @@ fn chosen_differently(base: &[Line], local: &[Line], site: &[Line]) -> HashMap<L
 
 /// The marks of the lines that have rivals: which of them are new since `base`, and which mean the same.
 struct Marks {
-    before: HashSet<LineId>,
+    /// Of the lines that had rivals in `base`, the mark there.
+    before: HashMap<LineId, LineId>,
     /// Of this computer and of the site, those with a line that had no rival in `base`: nobody can have chosen there yet.
     fresh: [HashSet<LineId>; 2],
     joined: HashMap<LineId, LineId>,
@@ -174,10 +175,12 @@ struct Marks {
 
 impl Marks {
     fn new(base: &[Line], local: &[Line], site: &[Line]) -> Marks {
-        let before: HashSet<LineId> = rivals(base).into_values().flatten().collect();
+        let groups = rivals(base).into_iter();
+        let marks = groups.flat_map(|(group, lines)| lines.into_iter().map(move |id| (id, group)));
+        let before: HashMap<LineId, LineId> = marks.collect();
         let fresh = [local, site].map(|side| {
             let groups = rivals(side).into_iter();
-            let fresh = groups.filter(|(_, lines)| lines.iter().any(|id| !before.contains(id)));
+            let fresh = groups.filter(|(_, lines)| lines.iter().any(|id| !before.contains_key(id)));
             fresh.map(|(group, _)| group).collect()
         });
         let joined = HashMap::new();
@@ -188,18 +191,24 @@ impl Marks {
         }
     }
 
-    /// The mark of a line that both have. Taking it away is a choice, but only between the lines that were known.
+    /// The mark of a line that both have. Taking it away is a choice, but only between the lines that were known. So is another
+    /// mark: the line was chosen, and got a new rival afterwards.
     fn of(&mut self, local: &Line, site: &Line) -> Option<LineId> {
-        let (mark, fresh) = match (local.rival, site.rival) {
-            (Some(l), Some(s)) => {
-                self.join(l, s);
-                return Some(s);
-            }
-            (Some(l), None) => (l, &self.fresh[0]),
-            (None, Some(s)) => (s, &self.fresh[1]),
-            (None, None) => return None,
+        let before = self.before.get(&local.id).copied();
+        let sides = [local.rival, site.rival];
+        let as_before = |at: usize| {
+            let mark = sides[at].filter(|mark| Some(*mark) == before);
+            mark.is_some_and(|mark| !self.fresh[at].contains(&mark))
         };
-        (!self.before.contains(&local.id) || fresh.contains(&mark)).then_some(mark)
+        match (as_before(0), as_before(1)) {
+            (true, false) => return site.rival,
+            (false, true) => return local.rival,
+            _ => {}
+        }
+        if let [Some(local), Some(site)] = sides {
+            self.join(local, site);
+        }
+        site.rival.or(local.rival)
     }
 
     /// From now on `other` means the same as `one`.
@@ -220,10 +229,16 @@ impl Marks {
 
 type ById<'a> = HashMap<LineId, &'a Line>;
 
-/// A choice between a text and the same text is none: of the lines with one mark one with each text stays (REQ-1143), the one
-/// that has it on the `site` when there is one. Where one side chose a line and dropped another, which the other side made the
+/// A choice between a text and the same text is none: of the lines with one mark one with each text stays (REQ-1143), one that
+/// was chosen, or else the one that has it on the `site`. Where one side chose a line and dropped another, which the other side made the
 /// same as the chosen one, there is nothing to keep of it. Two that were both kept on purpose stay.
-fn without_doubles(lines: &mut Vec<Line>, base: &ById<'_>, local: &ById<'_>, site: &ById<'_>) {
+fn without_doubles(
+    marks: &Marks,
+    lines: &mut Vec<Line>,
+    base: &ById<'_>,
+    local: &ById<'_>,
+    site: &ById<'_>,
+) {
     fn same(a: &Body, b: &Body) -> bool {
         match (a, b) {
             (Body::Words(a), Body::Words(b)) => a.text == b.text,
@@ -248,10 +263,16 @@ fn without_doubles(lines: &mut Vec<Line>, base: &ById<'_>, local: &ById<'_>, sit
         }
     }
     let mut marked: Vec<&Line> = lines.iter().filter(|l| l.rival.is_some()).collect();
+    let was_chosen = |line: &Line| {
+        let before = marks.before.get(&line.id).copied();
+        let taken = |side: &ById<'_>| side.get(&line.id).is_some_and(|l| l.rival != before);
+        before.is_some() && (taken(local) || taken(site))
+    };
     marked.sort_by_key(|line| match site.get(&line.id) {
-        Some(there) if same(&there.body, &line.body) => 0,
-        Some(_) => 1,
-        None => 2,
+        _ if was_chosen(line) => 0,
+        Some(there) if same(&there.body, &line.body) => 1,
+        Some(_) => 2,
+        None => 3,
     });
     let mut there: HashMap<Option<LineId>, Vec<&Body>> = HashMap::new();
     let mut doubles: HashSet<LineId> = HashSet::new();
@@ -289,7 +310,8 @@ fn merge_lines(
     };
     if let Some(only) = only {
         let mut out = only.to_vec();
-        without_doubles(&mut out, &by_id(base), &by_id(local), &by_id(site));
+        let marks = Marks::new(base, local, site);
+        without_doubles(&marks, &mut out, &by_id(base), &by_id(local), &by_id(site));
         unmark_single(&mut out);
         return out;
     }
@@ -340,7 +362,7 @@ fn merge_lines(
     for line in &mut out {
         line.rival = line.rival.map(|mark| marks.meaning(mark));
     }
-    without_doubles(&mut out, &b, &l, &s);
+    without_doubles(&marks, &mut out, &b, &l, &s);
     unmark_single(&mut out);
     if out.is_empty() {
         // Each side deleted what the other had left. A note has a line.

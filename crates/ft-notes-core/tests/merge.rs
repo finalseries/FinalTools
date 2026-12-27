@@ -336,6 +336,34 @@ fn k_1132_chosen_differently_on_two_computers() {
     assert_eq!(four[0].rival, four[1].rival);
     assert_eq!(four[2].rival, four[3].rival);
     assert_ne!(four[0].rival, four[2].rival);
+    // Both were kept, and each got a new rival after that: two choices, whatever the other computer did elsewhere.
+    let on = |lines: &[Line], text: &str| {
+        let mut lines = lines.to_vec();
+        lines[1] = line(lines[1].id, &format!("甲{text}"));
+        lines[2] = line(lines[2].id, &format!("乙{text}"));
+        lines
+    };
+    let twice = merged(&two, &on(&two, "一"), &on(&two, "二"));
+    assert_eq!(
+        shown(&twice),
+        ["x", "!甲二", "!甲一", "!乙二", "!乙一", "y"]
+    );
+    let mut elsewhere = both.clone();
+    elsewhere[3] = line(both[3].id, "yy");
+    for (local, site) in [(&twice, &elsewhere), (&elsewhere, &twice)] {
+        let out = merged(&both, local, site);
+        assert_eq!(shown(&out), ["x", "!甲二", "!甲一", "!乙二", "!乙一", "yy"]);
+        assert!(out[1].rival == out[2].rival && out[3].rival == out[4].rival);
+        assert_ne!(out[1].rival, out[3].rival);
+    }
+    // The one that was chosen, and ticked, stays when a new text there says the same.
+    let mut had = note(&[(1, "[ ] 甲"), (2, "[ ] 乙")]);
+    had.iter_mut().for_each(|l| l.rival = mark);
+    let mut there = note(&[(1, "[ ] 甲"), (3, "[ ] 丙"), (2, "[ ] 乙")]);
+    there.iter_mut().for_each(|l| l.rival = mark);
+    let chosen = note(&[(1, "[x] 丙")]);
+    assert_eq!(shown(&merged(&had, &chosen, &there)), ["[x] 丙"]);
+    assert_eq!(shown(&merged(&had, &there, &chosen)), ["[x] 丙"]);
     // The same choice twice is a choice.
     assert_eq!(shown(&merged(&both, &first, &first)), ["x", "甲版", "y"]);
     let mut elsewhere = first.clone();
@@ -1299,6 +1327,40 @@ fn random_rivals_are_the_same_from_both_sides() {
                             _ => false,
                         };
                         assert!(left(&a) || left(&b), "seed {seed}: a text twice");
+                    }
+                }
+            }
+            let mark = |lines: &[Line], id| find(lines, id).and_then(|l| l.rival);
+            // One that was chosen is only gone for another one that was, with the same text. It can have a new rival since.
+            let chose = |side: &[Line], id: LineId| {
+                let before = mark(&base, id);
+                before.is_some() && find(side, id).is_some_and(|l| l.rival != before)
+            };
+            let chosen = |id: LineId| chose(&a, id) || chose(&b, id);
+            for (side, other) in [(&a, &b), (&b, &a)] {
+                for l in side.iter().filter(|l| chose(side, l.id)) {
+                    let now = match find(other, l.id) {
+                        // Not chosen there, or changed there.
+                        Some(other) if other.body != l.body => continue,
+                        _ => find(&one, l.id),
+                    };
+                    let twin = || one.iter().any(|o| o.body == l.body && chosen(o.id));
+                    assert!(now.is_some() || twin(), "seed {seed}: a chosen line");
+                }
+            }
+            // What a side made two choices of stays two, unless the other one dropped a line or has a new text for them.
+            for (side, other) in [(&a, &b), (&b, &a)] {
+                let known = |l: &Line| l.rival.is_none() || mark(&base, l.id) == l.rival;
+                let has = |lines: &[Line], l: &Line| find(lines, l.id).is_some();
+                let all = base.iter().all(|l| has(side, l) && has(other, l));
+                if !all || !other.iter().all(known) {
+                    continue;
+                }
+                for (at, x) in one.iter().enumerate().filter(|(_, x)| x.rival.is_some()) {
+                    for y in one[at + 1..].iter().filter(|y| y.rival == x.rival) {
+                        if let (Some(x), Some(y)) = (find(side, x.id), find(side, y.id)) {
+                            assert_eq!(x.rival, y.rival, "seed {seed}: two choices");
+                        }
                     }
                 }
             }
