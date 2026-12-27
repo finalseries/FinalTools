@@ -1742,8 +1742,8 @@ impl Session {
                 out.push(Effect::RememberFromNow);
             }
             Event::CatalogReady(snapshot) => {
+                self.set.replace_catalog(&self.catalog, &snapshot, &self.user, &self.missing);
                 self.catalog = snapshot;
-                self.rebuild_set();
                 self.refresh(&mut out);
             }
             Event::UserItemsChecked(list) => {
@@ -2975,6 +2975,109 @@ fn actions_off() -> ActionSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::user_entry;
+    use crate::placement::{Dpi, RectPx};
+
+    fn catalog_session(paths: &[&str]) -> Session {
+        let bounds = RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let monitor = MonitorInfo { primary: true, bounds, work: bounds, dpi: Dpi(96) };
+        let user_items = paths.iter().map(|&path| UserItem { path: path.into(), is_dir: false }).collect();
+        Session::new(Settings::default(), UserData { user_items, ..UserData::default() }, vec![monitor])
+    }
+
+    fn check_refresh(s: &mut Session, entries: &[Entry]) {
+        let mut catalog = CatalogSnapshot::default();
+        for entry in entries {
+            catalog.by_key.entry(entry.key.clone()).or_insert(catalog.entries.len());
+            catalog.entries.push(Arc::new(entry.clone()));
+        }
+        let expected = SearchSet::new(&catalog, &s.user, &s.missing);
+        let effects = s.handle(0, Event::CatalogReady(Arc::new(catalog)));
+        assert_eq!(effects.contains(&Effect::Redraw), s.visible());
+        assert_eq!(s.entries().items.len(), expected.items.len());
+        for (item, want) in s.entries().items.iter().zip(&expected.items) {
+            assert_eq!(item.entry, want.entry);
+            assert!(std::ptr::eq(s.entries().get(&want.entry.key).unwrap(), item));
+            assert_eq!(item.aliases.len(), want.aliases.len());
+            for (alias, expected) in item.aliases.iter().zip(&want.aliases) {
+                assert_eq!(alias.text, expected.text);
+                assert_eq!(alias.name, expected.name);
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_refresh_keeps_current_user_indexes_and_refreshes_visible_results() {
+        let mut s = catalog_session(&[r"C:\first", r"C:\second"]);
+        let key = EntryKey::for_user_item(r"C:\second");
+        let a = user_entry(r"C:\alpha", false, true);
+        let b = user_entry(r"C:\beta", false, true);
+        s.handle(0, Event::Command(Command::SetAliases(key.clone(), vec!["lookup".into()])));
+        let indexed = s.entries().get(&key).unwrap().entry.clone();
+        check_refresh(&mut s, &[a.clone(), b.clone()]);
+        assert!(Arc::ptr_eq(&indexed, &s.entries().get(&key).unwrap().entry));
+        s.handle(0, Event::Command(Command::AddAlias { key: a.key.clone(), alias: "lookup".into() }));
+        let plugin = plugin_key("volume");
+        s.replace_plugins(vec![Extension { key: plugin.clone(), display: "Volume".into(), aliases: &[], glyph: 'v', leads: &[] }]);
+        s.handle(0, Event::Command(Command::Pin(plugin.clone())));
+        s.handle(0, Event::Hotkey { focused: false, at: PlaceInput { pointer_monitor: 0, foreground_monitor: 0 } });
+        check_refresh(&mut s, &[b.clone(), a.clone()]);
+        assert!(s.view().pinned_pick(&plugin).is_some());
+        s.handle(0, Event::TextChanged("lookup".into()));
+        assert_eq!(s.view().rows.len(), 2);
+        check_refresh(&mut s, std::slice::from_ref(&b));
+        assert!(s.entries().get(&a.key).is_none());
+        assert_eq!(s.view().rows.len(), 1);
+        assert_eq!(s.view().rows[0].entry.key, key);
+        s.handle(0, Event::Command(Command::RenameAlias { key: key.clone(), old: "lookup".into(), new: "other".into() }));
+        check_refresh(&mut s, &[a]);
+        assert_eq!(s.view().rows.len(), 1);
+        assert_eq!(s.view().rows[0].entry.name.display.as_ref(), "alpha");
+        s.handle(0, Event::UserItemsChecked(vec![(key.clone(), false)]));
+        check_refresh(&mut s, &[]);
+        assert!(s.entries().get(&key).unwrap().entry.broken);
+        s.handle(0, Event::Command(Command::RemoveUserItem(key.clone())));
+        check_refresh(&mut s, std::slice::from_ref(&b));
+        assert!(s.entries().get(&key).is_none());
+        s.handle(0, Event::Command(Command::AddUserItem { path: r"C:\second".into(), is_dir: true }));
+        check_refresh(&mut s, &[]);
+        assert!(!s.entries().get(&key).unwrap().entry.broken);
+        assert!(s.entries().get(&key).unwrap().aliases.is_empty());
+    }
+
+    #[test]
+    fn catalog_refresh_restores_shadowed_items_and_respects_import_order_and_duplicates() {
+        let mut s = catalog_session(&[r"C:\one", r"C:\two"]);
+        let shadow = user_entry(r"C:\ONE", true, true);
+        let other = user_entry(r"C:\other", false, true);
+        check_refresh(&mut s, &[other.clone(), shadow.clone()]);
+        s.handle(0, Event::Command(Command::AddAlias { key: shadow.key.clone(), alias: "shared".into() }));
+        check_refresh(&mut s, std::slice::from_ref(&other));
+        assert_eq!(s.entries().get(&shadow.key).unwrap().entry.name.display.as_ref(), "one");
+        check_refresh(&mut s, &[other.clone(), user_entry(r"C:\OTHER", true, true)]);
+        check_refresh(&mut s, &[]);
+
+        let mut user_items = s.user.user_items.clone();
+        user_items.reverse();
+        s.handle(0, Event::Command(Command::ReplaceCommandData {
+            user_items: user_items.clone(),
+            aliases: BTreeMap::from([(shadow.key.clone(), vec!["imported".into()])]),
+            pinned: Vec::new(),
+        }));
+        check_refresh(&mut s, std::slice::from_ref(&other));
+        s.handle(0, Event::Command(Command::RemoveAlias { key: shadow.key.clone(), alias: "imported".into() }));
+        check_refresh(&mut s, &[]);
+
+        user_items.push(UserItem { path: r"C:\ONE".into(), is_dir: true });
+        s.handle(0, Event::Command(Command::ReplaceCommandData {
+            user_items,
+            aliases: BTreeMap::new(),
+            pinned: Vec::new(),
+        }));
+        check_refresh(&mut s, &[shadow]);
+        check_refresh(&mut s, &[other]);
+        check_refresh(&mut s, &[]);
+    }
 
     /// The part for each of `set` among them all.
     fn parts(set: &[String]) -> Vec<String> {
