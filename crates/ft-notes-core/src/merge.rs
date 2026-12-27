@@ -8,7 +8,7 @@
 //! Nothing here asks what the time is or who is asking: the same three versions always give the same result, but for the ids of
 //! new lines.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 
 use crate::library::Folder;
@@ -543,21 +543,27 @@ fn merge_order<I: Copy + Eq + Hash>(
     let (base, local, site) = (&left(base), &left(local), &left(site));
     let had = places(base);
     let of_local: HashSet<I> = local.iter().copied().collect();
-    let all = with_site(&shared_order(base, local, site), site);
+    let shared = shared_order(base, local, site);
+    let mut of_site: Vec<Vec<I>> = vec![Vec::new(); shared.len() + 1];
+    for (id, gap) in own_places(&shared, site, true) {
+        of_site[gap].push(id);
+    }
+    let all = fill(shared.clone(), of_site);
 
     // Now what only this computer has goes in, after the line before it here.
     let moved_there = moved(base, site);
     let moved_here = moved(base, local);
     let index = places(&all);
     let mut gaps: Vec<Vec<I>> = vec![Vec::new(); all.len() + 1];
-    let mut gap = 0;
-    let mut passes = true;
-    for id in local {
-        if let Some(at) = index.get(id) {
-            gap = at + 1;
-            passes = true;
-            continue;
-        }
+    // For each place between the shared lines: how far it is filled, and whether the site's lines can still be passed there.
+    let first = |at: usize| {
+        at.checked_sub(1)
+            .map_or(0, |before| index[&shared[before]] + 1)
+    };
+    let starts = (0..=shared.len()).map(|at| (first(at), true));
+    let mut filled: Vec<(usize, bool)> = starts.collect();
+    for (id, at) in &own_places(&shared, local, false) {
+        let (mut gap, mut passes) = filled[at.to_owned()];
         let place = had.get(id).filter(|_| !moved_here.contains(id));
         while let Some(next) = all.get(gap).filter(|next| !of_local.contains(next)) {
             // Not between what the site has added. After one that only this computer has there is nothing of it to pass.
@@ -571,7 +577,7 @@ fn merge_order<I: Copy + Eq + Hash>(
             passes = true;
             gap += 1;
         }
-        passes = false;
+        filled[*at] = (gap, false);
         gaps[gap].push(*id);
     }
     fill(all, gaps)
@@ -588,51 +594,66 @@ fn fill<I>(lines: Vec<I>, gaps: Vec<Vec<I>>) -> Vec<I> {
     out
 }
 
-/// The lines that both sides have, in the order of `shared`, with those that only the site has at their places.
-fn with_site<I: Copy + Eq + Hash>(shared: &[I], site: &[I]) -> Vec<I> {
-    let there = places(site);
-    let of_both: HashSet<I> = shared.iter().copied().collect();
-    let taken = moved(site, shared);
+/// The lines that only `side` has, in its order, each with its place in `shared`: before the line with that number.
+///
+/// Such a line stays between the two shared lines that it is between there, right after the first one. Within that the lines
+/// keep their order as well, where that can be. When its two lines were turned it goes after the first one, or, if it `stays`,
+/// to where those are that were not moved.
+fn own_places<I: Copy + Eq + Hash>(shared: &[I], side: &[I], stays: bool) -> Vec<(I, usize)> {
     let order = places(shared);
-    let mut carried: HashMap<I, Vec<I>> = HashMap::new();
-    let mut stay: Vec<I> = Vec::with_capacity(site.len());
-    let mut between: Vec<I> = Vec::new();
-    let mut last: Option<I> = None;
-    for id in site {
-        if !of_both.contains(id) {
-            between.push(*id);
-            continue;
+    let moved = moved(side, shared);
+    let known = |id: &I| order.get(id).map(|at| (*at, !moved.contains(id)));
+    let end = shared.len();
+    // From the end on: the next shared line, and the next one that was not moved.
+    let mut nexts: Vec<((usize, bool), usize)> = Vec::with_capacity(side.len());
+    let mut next = ((end, true), end);
+    for id in side.iter().rev() {
+        match known(id) {
+            Some((at, true)) => next = ((at, true), at),
+            Some((at, false)) => next.0 = (at, false),
+            None => {}
         }
-        // What the site has between two lines stays between them, also when both were moved, unless they were turned.
-        let both_taken = |last: &I| taken.contains(last) && taken.contains(id);
-        match last.filter(|last| both_taken(last) && order[last] < order[id]) {
-            Some(last) => drop(carried.insert(last, std::mem::take(&mut between))),
-            None => stay.append(&mut between),
-        }
-        if !taken.contains(id) {
-            stay.push(*id);
-        }
-        last = Some(*id);
+        nexts.push(next);
     }
-    stay.append(&mut between);
 
-    let index = places(&stay);
-    let mut gaps: Vec<Vec<I>> = vec![Vec::new(); stay.len() + 1];
-    let mut gap = 0;
-    for id in shared {
-        if let Some(at) = index.get(id) {
-            gap = at + 1;
+    // The lowest and the highest place of each, and the one that it would have alone.
+    let mut own: Vec<(I, usize, usize, usize)> = Vec::new();
+    let mut last = ((0, true), 0);
+    for (id, ((high, next_still), next)) in side.iter().zip(nexts.into_iter().rev()) {
+        if let Some((at, still)) = known(id) {
+            last = ((at + 1, still), if still { at + 1 } else { last.1 });
             continue;
         }
-        // What only the site has stays before it when it is before it there.
-        let only_there = |at: usize| stay.get(at).filter(|id| !of_both.contains(id));
-        while only_there(gap).is_some_and(|other| there[other] < there[id]) {
-            gap += 1;
-        }
-        gaps[gap].push(*id);
-        gaps[gap].extend(carried.remove(id).into_iter().flatten());
+        let ((low, still), last) = last;
+        let turned = low > high;
+        own.push(match (turned, stays) {
+            (true, false) => (*id, low, low, low),
+            (true, true) => {
+                let low = if still { low } else { last };
+                (*id, low, if next_still { high } else { next }, low)
+            }
+            (false, true) if !still && next_still => (*id, low, high, low.max(last)),
+            (false, _) => (*id, low, high, low),
+        });
     }
-    fill(stay, gaps)
+
+    // None goes further than one that comes after it can go, nor less far than one before it, when it has the choice.
+    let mut later: BTreeSet<usize> = BTreeSet::new();
+    for (_, low, high, alone) in own.iter_mut().rev() {
+        if let Some(limit) = later.range(*low..).next() {
+            *alone = (*alone).min(*limit);
+        }
+        later.insert(*high);
+    }
+    let mut earlier: BTreeSet<usize> = BTreeSet::new();
+    let mut out = Vec::with_capacity(own.len());
+    for (id, _, high, alone) in own {
+        let at = earlier.range(..=high).next_back();
+        let at = at.map_or(alone, |at| alone.max(*at));
+        earlier.insert(at);
+        out.push((id, at));
+    }
+    out
 }
 
 /// The order of the lines that both sides have. Two that one side turned since `base` are turned. When that is not possible, as
@@ -878,10 +899,12 @@ pub fn merge_folders(base: &[Folder], local: &[Folder], site: &[Folder]) -> Vec<
     }
     // An id that only stands for a deleted folder gives way to a folder's own.
     let own = |folders: &[Folder], id| folders.iter().any(|f| f.id == id);
+    // Of the site's, one that this computer made a part of another comes after that other.
+    let part = |id| local.iter().any(|f| f.also.contains(&id));
     let mut out = join_ids(out, |id| match (own(site, id), own(local, id)) {
-        (true, _) => 0,
-        (_, true) => 1,
-        _ => 2,
+        (true, _) => u8::from(part(id)),
+        (_, true) => 2,
+        _ => 3,
     });
     for folder in &mut out {
         folder.name = folder_name(folder, base, local, site);
@@ -913,38 +936,36 @@ pub fn merge_folders(base: &[Folder], local: &[Folder], site: &[Folder]) -> Vec<
 /// The name of a folder with all its ids: the one that a side gave it, the site's when both did.
 fn folder_name(folder: &Folder, base: &[Folder], local: &[Folder], site: &[Folder]) -> String {
     let holds = |f: &Folder, id: FolderId| f.id == id || f.also.contains(&id);
-    let find = |folders: &[Folder], id: FolderId| {
-        let own = folders.iter().find(|f| f.id == id);
-        own.or(folders.iter().find(|f| holds(f, id))).cloned()
-    };
     // Whether the side renamed it. `None` when it was not there before. A new one that others were made parts of was called what
     // they were: folders become one by their name.
     let renamed = |f: &Folder| {
         let (parts, deleted): (Vec<FolderId>, Vec<FolderId>) =
             f.also.iter().partition(|id| holds(folder, **id));
         let mut ids = [f.id].into_iter().chain(parts).chain(deleted);
-        let was = ids.find_map(|id| find(base, id));
+        let was = ids.find_map(|id| base.iter().find(|f| holds(f, id)));
         was.map(|was| was.name != f.name)
     };
-    // A folder that is deleted by now does not bring its name along, unless it got that name since.
-    let deleted = |f: &Folder| !holds(folder, f.id) && renamed(f) != Some(true);
     // The folder that a side has for it: the one with its id, else the one that has it, else any part, a renamed one first.
     let of = |side: &[Folder]| {
         let part = |f: &&Folder| holds(folder, f.id) || f.also.iter().any(|id| holds(folder, *id));
         let best = |f: &&Folder| {
             let other = f.id != folder.id;
-            (
-                other,
-                deleted(f),
-                !holds(f, folder.id),
-                renamed(f) != Some(true),
-            )
+            (other, !holds(f, folder.id), renamed(f) != Some(true))
         };
         side.iter().filter(part).min_by_key(best).cloned()
     };
+    // Whether one of its parts has another name on the side than before, if only by becoming a part of another folder.
+    let other = |f: &Folder| {
+        let ids = [f.id].into_iter().chain(f.also.iter().copied());
+        let mut had = ids.filter_map(|id| base.iter().find(|b| holds(folder, id) && holds(b, id)));
+        had.any(|had| had.name != f.name)
+    };
     let one = match (of(local), of(site)) {
-        (Some(l), Some(s)) if renamed(&l) == Some(true) && renamed(&s) == Some(false) => Some(l),
-        (Some(l), Some(s)) if deleted(&s) && !deleted(&l) => Some(l),
+        (Some(l), Some(s)) if renamed(&s) == Some(false) => match renamed(&l) {
+            Some(true) => Some(l),
+            Some(false) if other(&l) && !other(&s) => Some(l),
+            _ => Some(s),
+        },
         (l, s) => s.or(l),
     };
     one.map(|f| f.name).unwrap_or_default()

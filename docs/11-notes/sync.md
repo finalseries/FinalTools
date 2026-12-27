@@ -32,13 +32,13 @@ changed in different ways is the site's, but words are never dropped for it.
 | Of three or more, each side deleted another one and has not chosen yet | those are gone, as long as one is left that both have |
 | Two of a group have the same text | one of them stays: the one that was chosen, or else the site's. Two that were both kept on purpose stay |
 | A line that was deleted on one side | goes when the other left it as it was. Moving it does not count as a change |
-| The order | first of the lines that both have: two of them stand as on the side that turned them. When that cannot be, or one line was moved to two places, the site's order stays. Then what only one side has goes after the line that is before it there; the site's new lines come first at one place, and so does a line that was deleted here, changed there, and before it in `base`. What was added between two lines stays between them, unless the other side turned these. Lines that go do not count when it is asked what was moved |
+| The order | first of the lines that both have: two of them stand as on the side that turned them. When that cannot be, or one line was moved to two places, the site's order stays. Then what only one side has goes after the line that is before it there; the site's new lines come first at one place, and so does a line that was deleted here, changed there, and before it in `base`. What was added between two lines stays between them, unless the other side turned these, and what one side added at several places keeps its order when that can be. Lines that go do not count when it is asked what was moved |
 | Each side deleted what the other had left | one empty line |
 | No `base` | nothing is known to be deleted, so all lines of both stay. Lines with one id are one |
 | 最近删除 | a note whose lines were changed on the other side does not go there. One that went with its folder (`with_folder`) does not either when the other side had moved it (REQ-1157). To another id of the same folder (`also`) is no move |
 | Deleted for good | `outlives` says whether the other version stays |
 | Folders of one name | one folder: the site's. It keeps the ids of the others in `also`, because a computer that was away may still write notes with them |
-| A folder that one side renamed and the other made a part of another one of the old name | one folder with the new name. The same when the one that was renamed is deleted on the other side, and a part of it is left. When both renamed it: the site's name |
+| The name of a folder that one side renamed and the other made a part of another one | the new name. To become a part of a folder with another name is a new name too, also when that folder is deleted by now. When both gave it one: the site's |
 | A folder that was joined on one side and deleted on the other | each id is looked at alone. Those that were not deleted stay one folder |
 
 `merge` gives the same result for the same three versions, but for the ids of new lines. So the result is kept on the disk
