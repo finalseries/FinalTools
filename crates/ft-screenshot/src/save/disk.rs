@@ -229,11 +229,12 @@ mod tests {
     }
 
     #[test]
-    fn a_disk_says_whether_it_takes_links() {
+    fn a_disk_that_takes_links_says_so() {
         let dir = Sandbox::new();
         let (a, b) = (dir.0.join("a"), dir.0.join("b"));
         let said = System.links(&File::create(&a).unwrap());
-        assert_eq!(said, fs::hard_link(a, b).is_ok());
+        // One that says so can still refuse them.
+        assert!(said || fs::hard_link(a, b).is_err());
     }
 
     /// The share for administrators stands in for a server. Not every computer

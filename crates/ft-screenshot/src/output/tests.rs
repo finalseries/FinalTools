@@ -53,7 +53,9 @@ impl Disk for Linked {
 #[derive(Default)]
 struct Unlinked {
     says_so: bool,
-    refuses_mark: bool,
+    /// How many marks it takes before it refuses them.
+    takes_marks: Option<u8>,
+    marks: AtomicU8,
     marked: AtomicBool,
     moves: AtomicU8,
 }
@@ -63,8 +65,11 @@ impl Disk for Unlinked {
         !self.says_so
     }
     fn mark_deleted(&self, _: &File, deleted: bool) -> io::Result<()> {
-        if self.refuses_mark {
-            return Err(io::ErrorKind::PermissionDenied.into());
+        if deleted {
+            let before = self.marks.fetch_add(1, Ordering::SeqCst);
+            if self.takes_marks.is_some_and(|limit| before >= limit) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
         }
         self.marked.store(deleted, Ordering::SeqCst);
         Ok(())
@@ -196,17 +201,23 @@ fn a_move_that_does_not_happen_leaves_the_mark() {
 fn a_file_that_cannot_be_marked_is_removed_at_once() {
     let dir = Sandbox::new();
     let name = png();
-    let disk = Unlinked {
-        says_so: true,
-        refuses_mark: true,
-        ..Default::default()
-    };
-    let mut save = request(&dir.0, &name);
-    save.disk = &disk;
-    let result = save.run(&Cancellation::default());
-    assert_eq!(result, Err(Error::Failed(SaveError::Permission)));
-    assert_eq!(disk.moves.load(Ordering::SeqCst), 0);
-    assert_eq!(dir.count(), 0);
+    let old = dir.0.join("sample.png");
+    fs::write(&old, b"original").unwrap();
+    // At the start, and after a move that found the name taken.
+    for (takes_marks, moves) in [(0, 0), (1, 1)] {
+        let disk = Unlinked {
+            says_so: true,
+            takes_marks: Some(takes_marks),
+            ..Default::default()
+        };
+        let mut save = request(&dir.0, &name);
+        save.disk = &disk;
+        let result = save.run(&Cancellation::default());
+        assert_eq!(result, Err(Error::Failed(SaveError::Permission)));
+        assert_eq!(disk.moves.load(Ordering::SeqCst), moves);
+        assert_eq!(dir.count(), 1);
+        assert_eq!(fs::read(&old).unwrap(), b"original");
+    }
 }
 
 #[test]

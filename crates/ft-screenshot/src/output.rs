@@ -177,9 +177,14 @@ impl Save<'_> {
         let from = inside(&temp);
         self.publish(cancel, |dest| {
             self.disk.mark_deleted(&file, false)?;
-            self.disk
-                .move_new(&from, &inside(dest))
-                .inspect_err(|_| drop(self.disk.mark_deleted(&file, true)))
+            let moved = self.disk.move_new(&from, &inside(dest));
+            if moved.is_err() {
+                self.disk.mark_deleted(&file, true).inspect_err(|_| {
+                    // The handle keeps the name ours. This also ends the tries.
+                    let _ = fs::remove_file(&from);
+                })?;
+            }
+            moved
         })
     }
 

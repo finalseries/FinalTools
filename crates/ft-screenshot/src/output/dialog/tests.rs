@@ -55,18 +55,17 @@ fn missing_subfolders_use_the_closest_parent_and_cancel_creates_nothing() {
     assert_eq!(sandbox.count(), 0);
 }
 
-/// SC-EDGE-302. No drive has this letter on any computer the tests know of,
-/// and the test looks for a free one all the same.
+/// SC-EDGE-302. With a drive that is not there, if a letter is free.
 #[test]
 fn a_folder_that_cannot_be_used_gives_way_to_the_pictures() {
     let sandbox = Sandbox::new();
+    let file = sandbox.0.join("file");
+    fs::write(&file, b"keep").unwrap();
     let gone = ('D'..='Z')
         .rev()
         .map(|letter| PathBuf::from(format!(r"{letter}:\shots\a")))
         .find(|p| fs::read_dir(p.ancestors().last().unwrap()).is_err())
-        .unwrap();
-    let file = sandbox.0.join("file");
-    fs::write(&file, b"keep").unwrap();
+        .unwrap_or_else(|| file.clone());
     for wanted in [&gone, &file, &PathBuf::from("relative")] {
         let folder = initial_folder(wanted, || Some(sandbox.0.join("missing")));
         assert_eq!(folder.as_deref(), Some(sandbox.0.as_path()));
