@@ -63,8 +63,8 @@ fn a_folder_that_cannot_be_used_gives_way_to_the_pictures() {
     fs::write(&file, b"keep").unwrap();
     let gone = ('D'..='Z')
         .rev()
-        .map(|letter| PathBuf::from(format!(r"{letter}:\shots\a")))
-        .find(|p| fs::read_dir(p.ancestors().last().unwrap()).is_err())
+        .map(|letter| PathBuf::from(format!(r"{letter}:\")))
+        .find(|p| fs::read_dir(p).is_err())
         .unwrap_or_else(|| file.clone());
     for wanted in [&gone, &file, &PathBuf::from("relative")] {
         let folder = initial_folder(wanted, || Some(sandbox.0.join("missing")));

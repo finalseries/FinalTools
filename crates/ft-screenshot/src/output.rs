@@ -18,7 +18,7 @@ use windows::Win32::{
         ERROR_FILENAME_EXCED_RANGE, ERROR_HANDLE_DISK_FULL, ERROR_INVALID_FUNCTION,
         ERROR_NOT_SUPPORTED, GENERIC_WRITE, WIN32_ERROR,
     },
-    Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE},
+    Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE},
 };
 
 pub mod capture;
@@ -54,8 +54,9 @@ pub trait Disk: Sync {
     fn links(&self, file: &File) -> bool;
     /// With the mark, the file goes away with its last handle.
     fn mark_deleted(&self, file: &File, deleted: bool) -> io::Result<()>;
-    /// Fails with `AlreadyExists` instead of replacing anything.
-    fn move_new(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Gives the open file another name on its disk. Fails with
+    /// `AlreadyExists` instead of replacing anything.
+    fn rename_new(&self, file: &File, to: &Path) -> io::Result<()>;
 }
 
 pub struct Save<'a> {
@@ -161,7 +162,9 @@ impl Save<'_> {
     /// For disks without hard links, such as FAT32 and exFAT (SC-REQ-316).
     /// Such a move cannot replace an existing name either. A file that is to
     /// go away with its handle cannot be kept, so this one is only marked for
-    /// deletion, and only the move itself runs without the mark.
+    /// deletion, and only the move itself runs without the mark. A process
+    /// that ends right then leaves it under its temporary name (SC-EDGE-309).
+    /// The handle keeps all others away from the file until it is closed.
     fn stage_by_move(
         &self,
         cancel: &Cancellation,
@@ -173,19 +176,23 @@ impl Save<'_> {
         sync(&file).map_err(write_error)?;
         // Without the limit on the length of a path.
         let folder = fs::canonicalize(self.folder).unwrap_or_else(|_| self.folder.to_owned());
-        let inside = |path: &Path| folder.join(path.file_name().unwrap_or_default());
-        let from = inside(&temp);
-        self.publish(cancel, |dest| {
+        let mut unmarked = false;
+        let result = self.publish(cancel, |dest| {
             self.disk.mark_deleted(&file, false)?;
-            let moved = self.disk.move_new(&from, &inside(dest));
+            let dest = folder.join(dest.file_name().unwrap_or_default());
+            let moved = self.disk.rename_new(&file, &dest);
             if moved.is_err() {
-                self.disk.mark_deleted(&file, true).inspect_err(|_| {
-                    // The handle keeps the name ours. This also ends the tries.
-                    let _ = fs::remove_file(&from);
-                })?;
+                self.disk
+                    .mark_deleted(&file, true)
+                    .inspect_err(|_| unmarked = true)?;
             }
             moved
-        })
+        });
+        if unmarked {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+        }
+        result
     }
 
     fn create_temp(
@@ -195,7 +202,7 @@ impl Save<'_> {
     ) -> Result<(PathBuf, File), Error> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         // The OS owns cleanup from creation, including process termination.
-        // No directory scan, and no deletion by name of anything with content.
+        // No directory scan, and no deletion by name unless a disk refuses.
         loop {
             cancel.check()?;
             let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -204,22 +211,18 @@ impl Save<'_> {
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
             match cleanup {
-                Cleanup::OnClose => options
-                    .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
-                    .share_mode(0),
-                // Only for the move, which opens the file once more.
-                Cleanup::ByMark => options
-                    .access_mode(GENERIC_WRITE.0 | DELETE.0)
-                    .share_mode(FILE_SHARE_DELETE.0),
-            };
+                Cleanup::OnClose => options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0),
+                Cleanup::ByMark => options.access_mode(GENERIC_WRITE.0 | DELETE.0),
+            }
+            .share_mode(0);
             match options.open(&path) {
                 Ok(file) => {
                     if matches!(cleanup, Cleanup::ByMark) {
-                        self.disk.mark_deleted(&file, true).map_err(|e| {
-                            // Still empty, and the handle keeps the name ours.
+                        if let Err(e) = self.disk.mark_deleted(&file, true) {
+                            drop(file);
                             let _ = fs::remove_file(&path);
-                            write_error(e)
-                        })?;
+                            return Err(write_error(e));
+                        }
                     }
                     return Ok((path, file));
                 }

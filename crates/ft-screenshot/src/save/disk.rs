@@ -3,20 +3,17 @@ use ft_screenshot::output::Disk;
 use std::{
     fs::File,
     io,
-    os::windows::io::AsRawHandle,
+    os::windows::{ffi::OsStrExt, io::AsRawHandle},
     path::{Path, PathBuf},
 };
-use windows::{
-    core::HSTRING,
-    Win32::{
-        Foundation::HANDLE,
-        Storage::FileSystem::{
-            FileDispositionInfo, GetVolumeInformationByHandleW, MoveFileExW,
-            SetFileInformationByHandle, FILE_DISPOSITION_INFO, MOVE_FILE_FLAGS,
-        },
-        System::{Com::CoTaskMemFree, SystemServices::FILE_SUPPORTS_HARD_LINKS},
-        UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY},
+use windows::Win32::{
+    Foundation::HANDLE,
+    Storage::FileSystem::{
+        FileDispositionInfo, FileRenameInfo, GetVolumeInformationByHandleW,
+        SetFileInformationByHandle, FILE_DISPOSITION_INFO, FILE_RENAME_INFO,
     },
+    System::{Com::CoTaskMemFree, SystemServices::FILE_SUPPORTS_HARD_LINKS},
+    UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY},
 };
 
 pub struct System;
@@ -48,15 +45,28 @@ impl Disk for System {
         .map_err(|_| io::Error::last_os_error())
     }
 
-    // https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-movefileexw
-    fn move_new(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let (from, to) = (
-            HSTRING::from(from.as_os_str()),
-            HSTRING::from(to.as_os_str()),
-        );
-        // SAFETY: both strings end in a null and outlive the call.
-        unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }
-            .map_err(|_| io::Error::last_os_error())
+    // https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_rename_info
+    fn rename_new(&self, file: &File, to: &Path) -> io::Result<()> {
+        let name: Vec<u16> = to.as_os_str().encode_wide().collect();
+        // The structure has room for the null at the end of the name.
+        let size = size_of::<FILE_RENAME_INFO>() + size_of_val(&name[..]);
+        let mut buffer = vec![0_u64; size.div_ceil(size_of::<u64>())];
+        let info: *mut FILE_RENAME_INFO = buffer.as_mut_ptr().cast();
+        // SAFETY: the buffer is aligned for the structure and holds it with the
+        // whole name. All zero, it says to replace nothing.
+        unsafe {
+            (*info).FileNameLength = size_of_val(&name[..]) as u32;
+            (&raw mut (*info).FileName)
+                .cast::<u16>()
+                .copy_from_nonoverlapping(name.as_ptr(), name.len());
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileRenameInfo,
+                info.cast(),
+                size as u32,
+            )
+        }
+        .map_err(|_| io::Error::last_os_error())
     }
 }
 
@@ -87,10 +97,7 @@ mod tests {
         os::windows::fs::OpenOptionsExt,
         sync::atomic::{AtomicU32, Ordering},
     };
-    use windows::Win32::{
-        Foundation::GENERIC_WRITE,
-        Storage::FileSystem::{DELETE, FILE_SHARE_DELETE},
-    };
+    use windows::Win32::{Foundation::GENERIC_WRITE, Storage::FileSystem::DELETE};
 
     /// The real calls, on a disk that says it has no links. NTFS stands in for
     /// those that have none.
@@ -103,8 +110,8 @@ mod tests {
         fn mark_deleted(&self, file: &File, deleted: bool) -> io::Result<()> {
             System.mark_deleted(file, deleted)
         }
-        fn move_new(&self, from: &Path, to: &Path) -> io::Result<()> {
-            System.move_new(from, to)
+        fn rename_new(&self, file: &File, to: &Path) -> io::Result<()> {
+            System.rename_new(file, to)
         }
     }
 
@@ -158,7 +165,7 @@ mod tests {
             .create_new(true)
             .write(true)
             .access_mode(GENERIC_WRITE.0 | DELETE.0)
-            .share_mode(FILE_SHARE_DELETE.0)
+            .share_mode(0)
             .open(path)
             .unwrap()
     }
@@ -197,11 +204,11 @@ mod tests {
         file.write_all(b"all").unwrap();
         System.mark_deleted(&file, false).unwrap();
         fs::write(&to, b"old").unwrap();
-        let taken = System.move_new(&from, &to).unwrap_err();
+        let taken = System.rename_new(&file, &to).unwrap_err();
         assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&to).unwrap(), b"old");
         fs::remove_file(&to).unwrap();
-        System.move_new(&from, &to).unwrap();
+        System.rename_new(&file, &to).unwrap();
         drop(file);
         assert_eq!(fs::read(&to).unwrap(), b"all");
         assert_eq!(dir.count(), 1);
