@@ -45,34 +45,29 @@ fn chinese(s: &str) -> bool {
     han(s) || s.chars().any(|c| matches!(c, '\u{3000}'..='\u{303f}' | '\u{ff00}'..='\u{ffef}'))
 }
 
-struct Literal {
-    text: String,
-    line: usize,
-    /// The code just before it and just after it, without white space.
-    before: String,
-    after: String,
-    /// The brackets that are open around it, each by its number in the file.
-    within: Vec<usize>,
+/// A piece of the source, comments left out.
+#[derive(Debug)]
+enum Piece {
+    Text { says: String, line: usize },
+    /// A character of its own, as `'。'`.
+    Char { says: String, line: usize },
+    Word(String),
+    Sign(char),
+    /// What stands between two brackets, of any of the three kinds.
+    Group(Vec<Piece>),
 }
 
-impl Literal {
-    /// The call whose argument in parentheses it is a part of: `trf!(` of the texts in `trf!(zh: (..), en: (..))`.
-    fn call(&self) -> Option<usize> {
-        self.within.iter().rev().nth(1).copied()
+impl Piece {
+    fn is(&self, sign: char) -> bool {
+        matches!(self, Piece::Sign(c) if *c == sign)
+    }
+
+    fn named(&self, word: &str) -> bool {
+        matches!(self, Piece::Word(w) if w == word)
     }
 }
 
-/// Where the text of a string that starts at `i` starts, and how many `#` a raw one has. A name can end with `r` too.
-fn opens(s: &[char], i: usize) -> Option<(usize, usize)> {
-    if s[i] == '"' {
-        return Some((i + 1, 0));
-    }
-    let named = i.checked_sub(1).is_some_and(|b| s[b].is_alphanumeric() || s[b] == '_') && s[i - 1] != 'b';
-    let hashes = s[i + 1..].iter().take_while(|c| **c == '#').count();
-    (!named && s.get(i + 1 + hashes) == Some(&'"')).then_some((i + 2 + hashes, hashes))
-}
-
-/// What a string says, its escapes read.
+/// What a string or a character says, its escapes read.
 fn read(written: &str) -> String {
     let (mut out, mut rest) = (String::new(), written.chars());
     while let Some(c) = rest.next() {
@@ -99,163 +94,206 @@ fn read(written: &str) -> String {
     out
 }
 
-/// The string literals outside comments and modules of tests.
-fn literals(source: &str) -> Vec<Literal> {
+/// The source as a tree of its brackets.
+fn pieces(source: &str) -> Vec<Piece> {
     let s: Vec<char> = source.chars().collect();
-    let (mut i, mut line, mut code, mut found) = (0, 1, String::new(), Vec::<Literal>::new());
-    let (mut within, mut brackets) = (Vec::new(), 0usize);
-    // How many `{` are open, and at how many the module of tests we are in began.
-    let (mut braces, mut tests) = (0usize, None::<usize>);
+    let (mut i, mut line) = (0, 1);
+    let mut open = vec![Vec::new()];
     while i < s.len() {
+        let from = i;
         let next = s.get(i + 1).copied();
-        match s[i] {
+        let piece = match s[i] {
             '/' if next == Some('/') => {
-                while i < s.len() && s[i] != '\n' {
-                    i += 1;
-                }
-                continue;
+                i += s[i..].iter().take_while(|c| **c != '\n').count();
+                None
             }
             // Block comments nest.
             '/' if next == Some('*') => {
-                let mut open = 0;
-                loop {
-                    match (s.get(i), s.get(i + 1)) {
-                        (Some('/'), Some('*')) => (open, i) = (open + 1, i + 2),
-                        (Some('*'), Some('/')) => (open, i) = (open - 1, i + 2),
-                        (Some(c), _) => (line, i) = (line + usize::from(*c == '\n'), i + 1),
-                        (None, _) => break,
+                let mut deep = 0;
+                while i < s.len() {
+                    match (s[i], s.get(i + 1)) {
+                        ('/', Some('*')) => (deep, i) = (deep + 1, i + 2),
+                        ('*', Some('/')) => (deep, i) = (deep - 1, i + 2),
+                        _ => i += 1,
                     }
-                    if open == 0 {
+                    if deep == 0 {
                         break;
                     }
                 }
-                continue;
+                None
             }
             // A character: 'x', '\n', '\''. A lifetime has no closing quote there.
-            '\'' if next == Some('\\') => {
-                i += 3;
-                while i < s.len() && s[i] != '\'' {
-                    i += 1;
-                }
+            '\'' if next == Some('\\') || s.get(i + 2) == Some(&'\'') => {
+                i += if next == Some('\\') { 3 } else { 2 };
+                i += s[i.min(s.len())..].iter().take_while(|c| **c != '\'').count() + 1;
+                Some(Piece::Char { says: read(&s[from + 1..(i - 1).min(s.len())].iter().collect::<String>()), line })
             }
-            '\'' if s.get(i + 2) == Some(&'\'') => i += 2,
-            '"' | 'r' if opens(&s, i).is_some() => {
-                let (from, hashes) = opens(&s, i).unwrap_or_default();
-                let raw = s[i] == 'r';
-                let mut to = from;
-                while to < s.len() && !(s[to] == '"' && s[to + 1..].iter().take(hashes).filter(|c| **c == '#').count() == hashes) {
-                    to += if s[to] == '\\' && !raw { 2 } else { 1 };
+            '"' => {
+                i += 1;
+                while i < s.len() && s[i] != '"' {
+                    i += if s[i] == '\\' { 2 } else { 1 };
                 }
-                let written: String = s[from..to.min(s.len())].iter().collect();
-                let at = line;
-                line += written.matches('\n').count();
-                i = to + hashes + 1;
-                if tests.is_some() {
-                    continue;
+                i += 1;
+                Some(Piece::Text { says: read(&s[from + 1..(i - 1).min(s.len())].iter().collect::<String>()), line })
+            }
+            c if c.is_alphanumeric() || c == '_' => {
+                i += s[i..].iter().take_while(|c| c.is_alphanumeric() || **c == '_').count();
+                let word: String = s[from..i].iter().collect();
+                let hashes = s[i..].iter().take_while(|c| **c == '#').count();
+                if matches!(word.as_str(), "r" | "br" | "cr") && s.get(i + hashes) == Some(&'"') {
+                    let start = i + hashes + 1;
+                    let ends = |at: usize| s[at] == '"' && s[at + 1..].iter().take(hashes).filter(|c| **c == '#').count() == hashes;
+                    let to = (start..s.len()).find(|at| ends(*at)).unwrap_or(s.len());
+                    i = to + hashes + 1;
+                    Some(Piece::Text { says: s[start..to].iter().collect(), line })
+                } else {
+                    Some(Piece::Word(word))
                 }
-                if let Some(last) = found.last_mut() {
-                    last.after = std::mem::take(&mut code);
-                }
-                let before = found.last().map_or_else(|| std::mem::take(&mut code), |l| l.after.clone());
-                found.push(Literal { text: if raw { written } else { read(&written) }, line: at, before, after: String::new(), within: within.clone() });
-                continue;
             }
             c => {
-                line += usize::from(c == '\n');
+                i += 1;
                 match c {
                     '(' | '[' | '{' => {
-                        within.push(brackets);
-                        brackets += 1;
+                        open.push(Vec::new());
+                        None
                     }
-                    ')' | ']' | '}' => _ = within.pop(),
-                    _ => {}
-                }
-                match c {
-                    '{' => {
-                        if tests.is_none() && starts_tests(&code) {
-                            tests = Some(braces);
-                        }
-                        braces += 1;
-                    }
-                    '}' => {
-                        braces = braces.saturating_sub(1);
-                        tests = tests.filter(|at| *at != braces);
-                    }
-                    _ => {}
-                }
-                if !c.is_whitespace() {
-                    // A macro can be called with any of the three.
-                    let call = matches!(c, '[' | '{') && ["tr!", "trf!"].iter().any(|m| code.ends_with(m));
-                    code.push(if call { '(' } else { c });
+                    ')' | ']' | '}' if open.len() > 1 => open.pop().map(Piece::Group),
+                    c => (!c.is_whitespace()).then_some(Piece::Sign(c)),
                 }
             }
+        };
+        i = i.min(s.len());
+        line += s[from..i].iter().filter(|c| **c == '\n').count();
+        if let Some(last) = open.last_mut() {
+            last.extend(piece);
         }
-        i += 1;
     }
-    if let Some(last) = found.last_mut() {
-        last.after = code;
+    // Every bracket of a source that compiles is closed; what is not is read all the same.
+    while open.len() > 1 {
+        let inner = open.pop().map(Piece::Group);
+        open.last_mut().unwrap().extend(inner);
     }
-    found
+    open.remove(0)
 }
 
-/// The code just before a `{` starts a module of tests.
-fn starts_tests(code: &str) -> bool {
-    code.rsplit_once("#[cfg(test)]").is_some_and(|(_, head)| {
-        let head = head.strip_prefix("pub").map_or(head, |h| h.split_once(')').map_or(h, |(_, h)| h));
-        head.starts_with("mod") && head.chars().all(|c| c.is_alphanumeric() || c == '_')
-    })
+/// Who reads what is written at a place.
+#[derive(Clone, Copy, PartialEq)]
+enum Reader {
+    /// Not said there, so Chinese is a text without its English.
+    Anyone,
+    /// The same, in a file where Chinese may stand alone.
+    Nobody,
+    Chinese,
+    English,
 }
 
-/// What a text in both languages is written in: its Chinese comes first, its English next.
-const PAIRS: &[&str] = &["tr!(", "trf!(", "Text::new("];
+struct Scan {
+    /// The texts that miss a language, with their lines.
+    wrong: Vec<(usize, String)>,
+}
+
+/// The arguments of a call.
+fn arguments(of: &[Piece]) -> Vec<&[Piece]> {
+    of.split(|p| p.is(',')).filter(|a| !a.is_empty()).collect()
+}
+
+/// `zh: (..)` or `en: (..)`: what is in its brackets.
+fn of_language<'a>(argument: &'a [Piece], name: &str) -> Option<&'a [Piece]> {
+    match argument {
+        [word, colon, Piece::Group(inner)] if word.named(name) && colon.is(':') => Some(inner),
+        _ => None,
+    }
+}
+
+/// How many pieces at the start of `at` are a module of tests.
+fn tests(at: &[Piece]) -> Option<usize> {
+    let [hash, Piece::Group(attribute), rest @ ..] = at else { return None };
+    let [cfg, Piece::Group(when)] = &attribute[..] else { return None };
+    if !(hash.is('#') && cfg.named("cfg") && matches!(&when[..], [only] if only.named("test"))) {
+        return None;
+    }
+    let public = match rest {
+        [word, Piece::Group(_), ..] if word.named("pub") => 2,
+        [word, ..] if word.named("pub") => 1,
+        _ => 0,
+    };
+    matches!(&rest[public..], [word, Piece::Word(_), Piece::Group(_), ..] if word.named("mod")).then_some(2 + public + 3)
+}
+
+impl Scan {
+    /// A text in both languages, each written as its argument is.
+    fn both(&mut self, zh: &[Piece], en: &[Piece]) {
+        self.read(zh, Reader::Chinese);
+        self.read(en, Reader::English);
+        // What stands between two texts, a comma say, may be nothing in Chinese.
+        if let ([Piece::Text { says: zh, line }], [Piece::Text { says: en, .. }]) = (zh, en) {
+            if if zh.trim().is_empty() { en.chars().any(char::is_alphanumeric) } else { en.trim().is_empty() } {
+                self.wrong.push((*line, zh.clone()));
+            }
+        }
+    }
+
+    /// The call at the start of `at`, when it makes a text, and how many pieces it is.
+    fn call(&mut self, at: &[Piece]) -> Option<usize> {
+        let (name, inner, length) = match at {
+            [Piece::Word(name), bang, Piece::Group(inner), ..] if bang.is('!') => (name.as_str(), inner, 3),
+            [text, a, b, Piece::Word(name), Piece::Group(inner), ..] if text.named("Text") && a.is(':') && b.is(':') => (name.as_str(), inner, 5),
+            _ => return None,
+        };
+        let arguments = arguments(inner);
+        match (name, length, &arguments[..]) {
+            ("trf", 3, [zh, en]) if of_language(zh, "zh").is_some() => {
+                let (zh, en) = (of_language(zh, "zh")?, of_language(en, "en")?);
+                let first = |of| self::arguments(of).first().copied().unwrap_or_default();
+                self.both(first(zh), first(en));
+                self.read(&zh[first(zh).len()..], Reader::Chinese);
+                self.read(&en[first(en).len()..], Reader::English);
+            }
+            ("tr", 3, [zh, en]) | ("new", 5, [zh, en]) => self.both(zh, en),
+            // What follows the two is in the English as well.
+            ("trf", 3, [zh, en, values @ ..]) => {
+                self.both(zh, en);
+                values.iter().for_each(|v| self.read(v, Reader::English));
+            }
+            // The same in both languages, so it is the English too.
+            ("same", 5, _) => self.read(inner, Reader::English),
+            _ => return None,
+        }
+        Some(length)
+    }
+
+    fn read(&mut self, of: &[Piece], reader: Reader) {
+        let mut i = 0;
+        while i < of.len() {
+            if let Some(length) = tests(&of[i..]).or_else(|| self.call(&of[i..])) {
+                i += length;
+                continue;
+            }
+            match &of[i..] {
+                // A macro that makes a table takes the two at the end of its row.
+                [before, zh @ Piece::Text { .. }, comma, en @ Piece::Text { .. }, end, ..] if before.is(',') && comma.is(',') && end.is(';') => {
+                    self.both(std::slice::from_ref(zh), std::slice::from_ref(en));
+                    i += 4;
+                    continue;
+                }
+                [Piece::Text { says, line }, ..] if reader == Reader::Anyone && han(says) || reader == Reader::English && chinese(says) => {
+                    self.wrong.push((*line, says.clone()));
+                }
+                // On its own a character is what code compares with, and no text.
+                [Piece::Char { says, line }, ..] if reader == Reader::English && chinese(says) => self.wrong.push((*line, says.clone())),
+                [Piece::Group(inner), ..] => self.read(inner, reader),
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
 
 /// The texts of one file that miss a language, with their lines. With `alone`, Chinese outside of a text is allowed.
 fn one_sided(source: &str, alone: bool) -> Vec<(usize, String)> {
-    let all = literals(source);
-    let mut out = Vec::new();
-    // The brackets of what only the Chinese reads, `zh: (..)`, and of what the English does.
-    let (mut chinese_in, mut english_in) = (Vec::new(), Vec::new());
-    for (i, l) in all.iter().enumerate() {
-        let inside = |of: &[usize]| l.within.iter().any(|b| of.contains(b));
-        // Whatever holds the call that the Chinese is of, the English never reads that.
-        let only_chinese = inside(&chinese_in);
-        let in_english = !only_chinese && inside(&english_in);
-        let next = all.get(i + 1).filter(|_| l.after == ",");
-        // The same in both languages, so it is the English too.
-        if l.before.ends_with("Text::same(") {
-            if chinese(&l.text) {
-                out.push((l.line, l.text.clone()));
-            }
-            continue;
-        }
-        // A macro that makes a table takes the two at the end of its row.
-        let (text, english) = if PAIRS.iter().any(|p| l.before.ends_with(p)) {
-            // What follows the two is in the English as well.
-            if l.before.ends_with("trf!(") {
-                english_in.extend(l.within.last());
-            }
-            (true, next)
-        } else if l.before.ends_with("trf!(zh:(") {
-            let en = (i + 1..all.len()).find(|n| all[*n].call() == l.call() && all[*n].before.ends_with("en:("));
-            chinese_in.extend(l.within.last());
-            english_in.extend(en.and_then(|n| all[n].within.last()));
-            (true, en.map(|n| &all[n]))
-        } else {
-            let row = next.filter(|e| l.before.ends_with(',') && e.after.starts_with(';'));
-            (row.is_some() || in_english || !(alone || only_chinese), row)
-        };
-        let blank = |s: &str| s.trim().is_empty();
-        let whole = match english {
-            // What stands between two texts, a comma say, may be nothing in Chinese.
-            Some(e) => !chinese(&e.text) && if blank(&l.text) { !e.text.chars().any(char::is_alphanumeric) } else { !blank(&e.text) },
-            None => false,
-        };
-        // Outside of a text only Chinese is one; `tr!` can pick among values that are no literals too.
-        if text && !whole && (han(&l.text) || english.is_some() || in_english && chinese(&l.text)) {
-            out.push((l.line, l.text.clone()));
-        }
-    }
-    out
+    let mut scan = Scan { wrong: Vec::new() };
+    scan.read(&pieces(source), if alone { Reader::Nobody } else { Reader::Anyone });
+    scan.wrong
 }
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -291,29 +329,37 @@ fn a_text_without_its_english_is_found() {
     let lines = |s: &str| one_sided(s, false).into_iter().map(|(line, _)| line).collect::<Vec<_>>();
     assert_eq!(lines("// 注释 \"注释\"\nlet a = tr!(\"一\", \"one\");\nlet q = '\"';\nlet b = \"二\";"), [4]);
     assert_eq!(lines("trf!(zh: (\"{n} 项\"), en: (\"{}\", count(n, \"item\", \"items\")))"), [0; 0]);
-    assert_eq!(lines("tr!(\"一\", \"一\")"), [1, 1], "the English is Chinese");
+    assert_eq!(lines("tr!(\"一\", \"一\")"), [1], "the English is Chinese");
     assert_eq!(lines("Text::new(\"保存\", \"\");\ntr!(\"保存\", \" \")"), [1, 2], "the English is empty");
     assert_eq!(lines("/* \"一\" /* \" */\n\"二\" */ a(\"三\")"), [2], "after a block comment");
     assert_eq!(lines("tr!(\"打开「设置」\", \"Open 「Settings」\")"), [1], "and so is its punctuation");
     assert_eq!(lines("format!(\"打开 {}\", \"FinalTools\")"), [1], "a value is no translation");
-    assert_eq!(lines("a: b = c, \"一\", \"one\";"), [0; 0], "a row of a table");
+    assert_eq!(lines("a: b = c, \"一\", \"one\";\nd: e = f, \"一\", \"二\";"), [2], "a row of a table");
     assert_eq!(lines("a(r\"\\\", \"一\")"), [1], "after a raw string");
     assert_eq!(lines("a(r\"一\");\nText::new(\"一\", r\"one\");\nb(r##\"\"#二\"##);\nvar(\"三\")"), [1, 3, 4], "a raw one is read");
     assert_eq!(lines(r#"Text::new("一", "\n"); a("\u{4e00}")"#), [1, 1], "escapes are read");
     assert_eq!(lines(r#"Text::new("一", "\x20"); a("\u{4e_00}")"#), [1, 1], "and the rare ones");
+    assert_eq!(lines("\"a\\\nb\";\n\"一\""), [3], "a string over two lines");
     assert_eq!(lines("Text::new(\"\", \"Save\"); tr!(\" \", \"Save\"); tr!(\"\", \" \")"), [1, 1], "the Chinese is empty");
     assert_eq!(lines("x(\"one\");\n#[cfg(test)]\nmod tests {\n\"一\";\n}\n\"二\""), [6], "after the tests");
     assert_eq!(lines("#[cfg(test)]\nmod tests {\n\"一\";\n}\n\"二\""), [5], "tests at the start");
     assert_eq!(lines("#[cfg(test)]\npub(crate) mod a_tests {\nif x { \"一\" } else { '}' }\n} // mod tests\n\"二\";\nfn b() {}"), [5], "their end has a comment");
+}
+
+#[test]
+fn what_the_english_reads_is_told_from_what_the_chinese_does() {
+    let lines = |s: &str| one_sided(s, false).into_iter().map(|(line, _)| line).collect::<Vec<_>>();
     assert_eq!(lines("trf!(zh: (\"{}个\", if one { \"一\" } else { \"两\" }), en: (\"{}\", if one { \"One\" } else { \"Two\" })); a(\"三\")"), [1], "values of the Chinese");
     assert_eq!(lines("trf!(zh: (\"一{}\", trf!(zh: (\"二\"), en: (\"two\"))), en: (\"\"))"), [1], "the English of a text within");
     assert_eq!(lines("trf!(zh: (\"{}{}\", trf!(zh: (\"一\"), en: (\"one\")), \"二\"), en: (\"one two\"))"), [0; 0], "a value after a text within");
     assert_eq!(lines("trf!(\"{}\", \"{}\", trf!(zh: (\"{}\", \"一\"), en: (\"one\")))"), [0; 0], "a value of the Chinese in a value of both");
     assert_eq!(lines("trf!(\"保存{}\", \"Save{}\", \"。\");\ntrf!(zh: (\"一{}\", \"。\"), en: (\"one{}\", \"。\"));\na(\"。\")"), [1, 2], "punctuation in the English");
-    let unread = "trf!(zh: (\"一\"), en: (concat!(\"one\")));\nlet label = \"二\";\ntrf!(zh: (\"三\"), en: (\"three\"))";
-    assert_eq!(lines(unread), [1, 2], "the English of another text is not taken");
-    assert_eq!(lines("tr![\"一\", \"one\"]; tr! { \"一\", \"one\" }; trf![\"一\", \"one\"]; trf! { zh: (\"一\"), en: (\"one\") }"), [0; 0], "any brackets");
-    assert_eq!(lines("tr![\"一\", \"二\"];\ntr! { \"一\", \"二\" };\ntrf! { zh: (\"一\"), en: (\"二\") }"), [1, 1, 2, 2, 3, 3], "and their English is read");
+    assert_eq!(lines("trf!(\"一{}\", \"one{}\", '。');\ntrf!(\"一{}\", \"one{}\", '\\u{4e00}');\ntrf!(zh: (\"一{}\", '。'), en: (\"one{}\", '\\''));\n('一', '\\u{9fff}')"), [1, 2], "a character");
+    assert_eq!(lines("tr!(name, \"。\");\ntr!(a.name(1, 2), if b { \"one\" } else { \"二\" });\ntr!(\"一\", ONE);\nText::new(NAME, \"二\")"), [1, 2, 4], "one of the two is no string");
+    let spoken = "trf!(zh: (\"一\"), en: (concat!(\"one\")));\nlet label = \"二\";\ntrf!(zh: (\"三\"), en: (\"three\"))";
+    assert_eq!(lines(spoken), [2], "the English of another text is not taken");
+    assert_eq!(lines("tr![\"一\", \"one\"]; tr! { \"一\", \"one\" }; trf![\"一\", \"one\"]; trf! { zh: (\"一\"), en: (\"one\"), }"), [0; 0], "any brackets");
+    assert_eq!(lines("tr![\"一\", \"二\"];\ntr! { \"一\", \"二\" };\ntrf! { zh: (\"一\"), en: (\"二\") }"), [1, 2, 3], "and their English is read");
 }
 
 #[test]
@@ -323,6 +369,6 @@ fn a_name_may_stand_alone_but_a_text_beside_it_may_not() {
     assert_eq!(lines("names: &[\"一\"],\ndisplay: Text::new(\"一\", \"二\"),"), [2]);
     assert_eq!(lines("names: &[\"一\"],\ntrf!(zh: (\"{}\", \"一\"), en: (\"{}\", \"二\")),\n\"三\""), [2], "a value in the English");
     assert_eq!(lines("names: &[\"一\"],\ntrf!(\"{}\", \"{}\", \"一\"),\n\"二\""), [2], "a value in both");
-    assert_eq!(lines("names: &[\"一\"],\ntr![\"一\", \"二\"],\ntr! { \"一\", \"二\" }"), [2, 3]);
+    assert_eq!(lines("names: &[\"一\"],\ntr![\"一\", \"二\"],\ntr! { \"一\", \"二\" },\ntr!(name, \"必应\")"), [2, 3, 4]);
     assert_eq!(lines("names: &[\"一\"],\ndisplay: Text::same(\"一\"),\ndisplay: Text::same(\"TinyImg\"),"), [2]);
 }

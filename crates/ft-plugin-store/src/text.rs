@@ -228,7 +228,8 @@ pub fn updated_all(done: &[(String, Version)], failed: &[(String, String)], apar
         }
     }
     for (why, names) in reasons {
-        out.push(trf!("{names}没有更新：{}。", "Not updated: {names} ({}).", why.trim_end_matches(['。', '.'])));
+        let why = why.trim_end_matches(['。', '.']);
+        out.push(trf!("{names}没有更新：{why}。", "Not updated: {names} ({why})."));
     }
     if !apart.is_empty() {
         let names: Vec<String> = apart.iter().map(|name| trf!("「{name}」", "“{name}”")).collect();
