@@ -1409,7 +1409,7 @@ fn p06_an_app_is_connected_used_and_disconnected() {
     let l = setup.start_test_build();
     let opened = |address: &str| assert!(wait_until(WAIT, || l.log_text().contains(&format!("would open {address}"))), "{address}\n{}", l.log_text());
 
-    open_page(&l, &setup, apps::text::TITLE);
+    open_page(&l, &setup, apps::text::TITLE.s());
     arrived(&l, &setup);
     query(&l, &setup, "the app listed", |m| m.get("list_1701").is_some_and(|v| v.ends_with("\t2")));
     capture(&l, "apps");

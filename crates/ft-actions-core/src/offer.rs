@@ -71,6 +71,11 @@ impl WebSearch {
         &self.engine
     }
 
+    /// The engine's name as it is shown.
+    pub fn shown_engine(&self) -> &str {
+        shown_name(&self.engine, &self.lookup)
+    }
+
     /// The address to open.
     pub fn url(&self) -> &str {
         &self.url

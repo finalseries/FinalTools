@@ -5,6 +5,7 @@
 mod card;
 mod list;
 
+use ft_common::tr;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -389,7 +390,7 @@ impl Render for StripWindow {
                     .iter()
                     .find(|b| over.strip_prefix("ft-strip-") == Some(b.id.as_str()))
                     .map(|b| SharedString::from(b.label.clone()));
-                button.or_else(|| (over == EXPAND_ID).then(|| "展开".into()))
+                button.or_else(|| (over == EXPAND_ID).then(|| tr!("展开", "Show more").into()))
             });
             if let Some(says) = says {
                 one_line(says).flex_1().h(px(LINE)).line_height(px(LINE)).text_size(px(SMALL)).text_color(t.secondary).into_any_element()

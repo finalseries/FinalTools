@@ -10,6 +10,7 @@
 //! handled in a message of the app's own window ([`WM_UI`]), and what the app tells the window is left for its next
 //! frame.
 
+use ft_common::tr;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -1003,19 +1004,19 @@ fn plugin_items(app: bool, pinned: bool, esc: bool) -> Vec<FooterItem> {
 
 fn footer_look(item: &FooterItem) -> (u8, char, String) {
     let (group, glyph, label) = match item {
-        FooterItem::PluginSettings => (0, '\u{E713}', "插件设置"),
-        FooterItem::PluginApp => (0, '\u{E71B}', "应用连接"),
-        FooterItem::PluginPin { pinned: false } => (0, '\u{E718}', "固定到输入窗"),
-        FooterItem::PluginPin { pinned: true } => (0, '\u{E77A}', "取消固定"),
-        FooterItem::Settings => (1, '\u{E713}', "设置"),
-        FooterItem::Plugins => (1, '\u{EA86}', "管理插件"),
+        FooterItem::PluginSettings => (0, '\u{E713}', tr!("插件设置", "Plug-in settings")),
+        FooterItem::PluginApp => (0, '\u{E71B}', tr!("应用连接", "App connection")),
+        FooterItem::PluginPin { pinned: false } => (0, '\u{E718}', tr!("固定到输入窗", "Pin to the launcher")),
+        FooterItem::PluginPin { pinned: true } => (0, '\u{E77A}', tr!("取消固定", "Unpin")),
+        FooterItem::Settings => (1, '\u{E713}', tr!("设置", "Settings")),
+        FooterItem::Plugins => (1, '\u{EA86}', tr!("管理插件", "Manage plug-ins")),
         FooterItem::Window(item) => {
             let (group, glyph, label) = window_look(item);
             return (group + 2, glyph, label);
         }
-        FooterItem::PluginClose { esc: true } => (4, '\u{E711}', "关闭插件\tEsc"),
-        FooterItem::PluginClose { esc: false } => (4, '\u{E711}', "关闭插件"),
-        FooterItem::Quit => (4, '\u{E7E8}', "退出 FinalTools"),
+        FooterItem::PluginClose { esc: true } => (4, '\u{E711}', tr!("关闭插件\tEsc", "Close plug-in\tEsc")),
+        FooterItem::PluginClose { esc: false } => (4, '\u{E711}', tr!("关闭插件", "Close plug-in")),
+        FooterItem::Quit => (4, '\u{E7E8}', tr!("退出 FinalTools", "Quit FinalTools")),
     };
     (group, glyph, label.into())
 }

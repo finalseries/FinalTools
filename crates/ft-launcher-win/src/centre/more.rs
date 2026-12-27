@@ -6,6 +6,7 @@
 //! The page's state lives in `LIVE`, a `RefCell` borrowed only for pure work, never across a call into the app (a
 //! confirm it opens runs a message loop, in which the window draws): what a call needs is copied out first.
 
+use ft_common::trf;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
@@ -74,43 +75,45 @@ pub mod ids {
 
 /// The texts of PR 9's pages.
 pub mod text {
-    pub const RECORD: &str = "记录剪贴板历史";
-    pub const HELD: &str = "保存的设置会移除已有的剪贴板历史，尚未生效：为免未经确认就移除，最大条数、保留天数与图片总量上限暂按原来的值运行，确认整理后才按保存的设置移除。";
-    pub const TIDY: &str = "按当前设置整理历史…";
-    pub const TAKE: &str = "默认取用动作";
-    pub const BRING_IN: &str = "带入时限";
-    pub const SWITCHES: &str = "内置动作（关闭的动作不出现在结果里）";
-    pub const ENGINES: &str = "搜索引擎";
-    pub const ENGINE_NAME: &str = "名称";
-    pub const ENGINE_TEMPLATE: &str = "地址模板（{q} 代表搜索的文字）";
-    pub const ADD: &str = "新增";
-    pub const SAVE: &str = "保存修改";
-    pub const REMOVE: &str = "删除";
-    pub const UP: &str = "上移";
-    pub const DOWN: &str = "下移";
-    pub const TOGGLE: &str = "启用/停用";
-    pub const DEFAULTS: &str = "恢复默认列表…";
-    pub const NO_ROW: &str = "请先在列表里选一个搜索引擎。";
-    pub const DRAFT_LOST: &str = "搜索引擎列表已在别处更改，无法确定刚才选中的是哪一项，请重新选择。";
-    pub const TERMINAL: &str = "终端";
-    pub const COMMAND: &str = "自定义终端命令（{path} 代表起始目录）";
-    pub const DIR: &str = "数据目录";
-    pub const OPEN_DIR: &str = "打开数据目录";
-    pub const CLEAR_USAGE: &str = "清空使用历史…";
-    pub const CLEAR_CLIPBOARD: &str = "清空剪贴板历史…";
-    pub const CLEAR_LOG: &str = "清空日志…";
-    pub const EXPORT: &str = "导出备份…";
-    pub const IMPORT: &str = "导入备份…";
-    pub const RESTORE: &str = "恢复默认设置…";
-    pub const EXPORT_NOTES: &str = "导出全部笔记…";
-    pub const EXPORTING_NOTES: &str = "正在导出笔记…";
-    pub const VERBOSE: &str = "详细日志";
+    use ft_common::lang::Text;
+
+    pub const RECORD: Text = Text::new("记录剪贴板历史", "Record clipboard history");
+    pub const HELD: Text = Text::new("保存的设置会移除已有的剪贴板历史，尚未生效：为免未经确认就移除，最大条数、保留天数与图片总量上限暂按原来的值运行，确认整理后才按保存的设置移除。", "The saved settings would remove existing clipboard history and are not in effect yet. So that nothing is removed without your confirmation, the maximum number of items, the days to keep and the total image limit stay at their earlier values until you confirm the cleanup.");
+    pub const TIDY: Text = Text::new("按当前设置整理历史…", "Clean up history to match the settings…");
+    pub const TAKE: Text = Text::new("默认取用动作", "Default action when choosing an item");
+    pub const BRING_IN: Text = Text::new("带入时限", "Attach what was just copied");
+    pub const SWITCHES: Text = Text::new("内置动作（关闭的动作不出现在结果里）", "Built-in actions (those turned off don't show in results)");
+    pub const ENGINES: Text = Text::new("搜索引擎", "Search engines");
+    pub const ENGINE_NAME: Text = Text::new("名称", "Name");
+    pub const ENGINE_TEMPLATE: Text = Text::new("地址模板（{q} 代表搜索的文字）", "Address template ({q} stands for the text to search for)");
+    pub const ADD: Text = Text::new("新增", "Add");
+    pub const SAVE: Text = Text::new("保存修改", "Save changes");
+    pub const REMOVE: Text = Text::new("删除", "Delete");
+    pub const UP: Text = Text::new("上移", "Move up");
+    pub const DOWN: Text = Text::new("下移", "Move down");
+    pub const TOGGLE: Text = Text::new("启用/停用", "Enable/disable");
+    pub const DEFAULTS: Text = Text::new("恢复默认列表…", "Restore default list…");
+    pub const NO_ROW: Text = Text::new("请先在列表里选一个搜索引擎。", "Select a search engine in the list first.");
+    pub const DRAFT_LOST: Text = Text::new("搜索引擎列表已在别处更改，无法确定刚才选中的是哪一项，请重新选择。", "The list of search engines was changed elsewhere, so it is not certain which one was selected. Select it again.");
+    pub const TERMINAL: Text = Text::new("终端", "Terminal");
+    pub const COMMAND: Text = Text::new("自定义终端命令（{path} 代表起始目录）", "Custom terminal command ({path} stands for the starting folder)");
+    pub const DIR: Text = Text::new("数据目录", "Data folder");
+    pub const OPEN_DIR: Text = Text::new("打开数据目录", "Open data folder");
+    pub const CLEAR_USAGE: Text = Text::new("清空使用历史…", "Clear usage history…");
+    pub const CLEAR_CLIPBOARD: Text = Text::new("清空剪贴板历史…", "Clear clipboard history…");
+    pub const CLEAR_LOG: Text = Text::new("清空日志…", "Clear logs…");
+    pub const EXPORT: Text = Text::new("导出备份…", "Export backup…");
+    pub const IMPORT: Text = Text::new("导入备份…", "Import backup…");
+    pub const RESTORE: Text = Text::new("恢复默认设置…", "Restore default settings…");
+    pub const EXPORT_NOTES: Text = Text::new("导出全部笔记…", "Export all notes…");
+    pub const EXPORTING_NOTES: Text = Text::new("正在导出笔记…", "Exporting notes…");
+    pub const VERBOSE: Text = Text::new("详细日志", "Detailed log");
     pub const PRODUCT: &str = "FinalTools";
-    pub const NOTICES: &str = "第三方组件许可声明";
-    pub const COPY_DIAGNOSTICS: &str = "复制诊断信息";
-    pub const OPEN_LOG: &str = "打开日志文件夹";
-    pub const FILE_CHANGED: &str = "设置已被文件更改，请重试。";
-    pub const NOT_SAVED: &str = "设置未保存。";
+    pub const NOTICES: Text = Text::new("第三方组件许可声明", "Third-party license notices");
+    pub const COPY_DIAGNOSTICS: Text = Text::new("复制诊断信息", "Copy diagnostics");
+    pub const OPEN_LOG: Text = Text::new("打开日志文件夹", "Open log folder");
+    pub const FILE_CHANGED: Text = Text::new("设置已被文件更改，请重试。", "The settings were changed by a file. Try again.");
+    pub const NOT_SAVED: Text = Text::new("设置未保存。", "The setting was not saved.");
 }
 
 /// What the 剪贴板历史 page shows: the stored settings, and whether their removals are held (04's PR 9 hold).
@@ -402,7 +405,7 @@ fn draft_row(a: &ActionSettings) -> Option<usize> {
         }
         None => {
             clear_draft();
-            say(ids::ENGINE_REASON, text::DRAFT_LOST);
+            say(ids::ENGINE_REASON, text::DRAFT_LOST.s());
             None
         }
     }
@@ -422,7 +425,7 @@ fn draft_is_selected(a: &ActionSettings, row: Option<usize>) -> bool {
 /// Row `r` of `a`'s engines selected, its fields filled, the draft its.
 fn load_draft(a: &ActionSettings, r: usize) {
     let Some(e) = a.engines.get(r) else { return };
-    set_field(ids::ENGINE_NAME, e.name());
+    set_field(ids::ENGINE_NAME, e.shown_name());
     set_field(ids::ENGINE_TEMPLATE, e.template.as_str());
     let _ = with_live(|l| {
         l.engine_row = Some(r);
@@ -621,7 +624,7 @@ fn actions_done(done: Done<ActionSettings>, reason_line: Option<Id>) {
     };
     say(reason_line.unwrap_or(ids::ACTIONS_LINE), &line);
     if matches!(done, Done::Stale(_)) {
-        say(ids::ACTIONS_LINE, text::FILE_CHANGED);
+        say(ids::ACTIONS_LINE, text::FILE_CHANGED.s());
     }
     let now = done.now().clone();
     let _ = with_live(|l| l.shown = Shown::Actions(now));
@@ -692,7 +695,12 @@ fn command(id: Id, did: Did) -> bool {
             }
             let Some(Shown::Actions(base)) = self::shown() else { return true };
             let row = with_live(|l| l.engine_row).flatten();
-            let name = || field_text(ids::ENGINE_NAME);
+            // A name left as it was shown stays the stored one, in whatever language it was shown (04's REQ-442). A new
+            // engine has the name that was read in the field.
+            let kept_name = || {
+                let (name, changed) = with_live(|l| l.fields.get(&ids::ENGINE_NAME).map(|f| (f.text().to_string(), f.is_changed()))).flatten().unwrap_or_default();
+                row.and_then(|r| base.engines.get(r)).filter(|_| !changed).map_or(name, |e| e.name().to_string())
+            };
             let template = || field_text(ids::ENGINE_TEMPLATE);
             let edit = match id {
                 ids::BRING_IN => chosen.and_then(|r| BRING_IN.get(r)).map(|(b, _)| *b).filter(|b| *b != base.bring_in).map(ActionsEdit::BringIn),
@@ -724,7 +732,7 @@ fn command(id: Id, did: Did) -> bool {
                 // carries the row it was built from, and the hub refuses it when the store moved on unseen.
                 ids::ENGINES if placed.is_some() => placed.and_then(|(from, to, was)| {
                     if base.engines.iter().map(actionfields::engine_row).ne(was.iter().cloned()) {
-                        say(ids::ACTIONS_LINE, text::FILE_CHANGED);
+                        say(ids::ACTIONS_LINE, text::FILE_CHANGED.s());
                         show_all();
                         return None;
                     }
@@ -737,21 +745,21 @@ fn command(id: Id, did: Did) -> bool {
                     }
                     None
                 }
-                ids::ADD if clicked => Some(ActionsEdit::AddEngine { name: name(), template: template() }),
+                ids::ADD if clicked => Some(ActionsEdit::AddEngine { name: field_text(ids::ENGINE_NAME), template: template() }),
                 // G1-4: 保存修改 replaces the row the draft came from, and only while the selection is that row.
                 ids::SAVE if clicked && !draft_is_selected(&base, row) => {
-                    say(ids::ENGINE_REASON, text::NO_ROW);
+                    say(ids::ENGINE_REASON, text::NO_ROW.s());
                     None
                 }
                 ids::SAVE | ids::REMOVE | ids::UP | ids::DOWN | ids::TOGGLE if clicked => match row {
                     None => {
-                        say(ids::ENGINE_REASON, text::NO_ROW);
+                        say(ids::ENGINE_REASON, text::NO_ROW.s());
                         None
                     }
                     Some(index) => {
                         // S3: the edit carries the row it was built from; the hub refuses it as stale otherwise.
                         let op = match id {
-                            ids::SAVE => RowOp::Save { name: name(), template: template() },
+                            ids::SAVE => RowOp::Save { name: kept_name(), template: template() },
                             ids::REMOVE => RowOp::Remove,
                             ids::UP => RowOp::Up,
                             ids::DOWN => RowOp::Down,
@@ -759,7 +767,7 @@ fn command(id: Id, did: Did) -> bool {
                         };
                         let edit = actionfields::row_edit(&base, index, op);
                         if edit.is_none() {
-                            say(ids::ENGINE_REASON, text::NO_ROW);
+                            say(ids::ENGINE_REASON, text::NO_ROW.s());
                         }
                         edit
                     }
@@ -815,7 +823,7 @@ fn command(id: Id, did: Did) -> bool {
                     load_draft(&after, r);
                 }
                 if lost {
-                    say(ids::ENGINE_REASON, text::DRAFT_LOST);
+                    say(ids::ENGINE_REASON, text::DRAFT_LOST.s());
                 }
             }
         }
@@ -894,10 +902,10 @@ pub fn items(out: &mut Vec<Item>) {
         let field = |id: Id| l.fields.get(&id).cloned().unwrap_or_default();
         match &l.shown {
             Shown::Clip(now) => {
-                out.push(kit::switch(ids::RECORD, text::RECORD, now.stored.record));
+                out.push(kit::switch(ids::RECORD, text::RECORD.s(), now.stored.record));
                 if now.held {
-                    out.push(kit::warn(text::HELD));
-                    out.push(kit::buttons([kit::button(ids::TIDY, text::TIDY)]));
+                    out.push(kit::warn(text::HELD.s()));
+                    out.push(kit::buttons([kit::button(ids::TIDY, text::TIDY.s())]));
                 }
                 out.push(Item::Gap);
                 for f in ClipField::ALL {
@@ -907,70 +915,70 @@ pub fn items(out: &mut Vec<Item>) {
                 }
                 out.push(Item::Gap);
                 let rows: Vec<&str> = TAKE_MODES.iter().map(|(_, n)| n.s()).collect();
-                out.push(kit::choice(ids::TAKE, text::TAKE, &rows, TAKE_MODES.iter().position(|(t, _)| *t == now.stored.default_take)));
+                out.push(kit::choice(ids::TAKE, text::TAKE.s(), &rows, TAKE_MODES.iter().position(|(t, _)| *t == now.stored.default_take)));
                 out.push(line(ids::CLIP_LINE));
             }
             Shown::Actions(a) if l.id == PageId::ActionSettings => {
                 let rows: Vec<&str> = BRING_IN.iter().map(|(_, n)| n.s()).collect();
-                out.push(kit::choice(ids::BRING_IN, text::BRING_IN, &rows, BRING_IN.iter().position(|(b, _)| *b == a.bring_in)));
+                out.push(kit::choice(ids::BRING_IN, text::BRING_IN.s(), &rows, BRING_IN.iter().position(|(b, _)| *b == a.bring_in)));
                 out.push(Item::Gap);
                 let choice = if l.custom_pending { Terminal::Custom } else { a.terminal.choice() };
                 let rows: Vec<&str> = TERMINALS.iter().map(|(_, n)| n.s()).collect();
-                out.push(kit::choice(ids::TERMINAL, text::TERMINAL, &rows, TERMINALS.iter().position(|(t, _)| *t == choice)));
+                out.push(kit::choice(ids::TERMINAL, text::TERMINAL.s(), &rows, TERMINALS.iter().position(|(t, _)| *t == choice)));
                 if choice == Terminal::Custom {
-                    out.push(field(ids::COMMAND).wide(ids::COMMAND, text::COMMAND, ""));
+                    out.push(field(ids::COMMAND).wide(ids::COMMAND, text::COMMAND.s(), ""));
                     out.push(line(ids::COMMAND_REASON));
                 }
                 out.push(line(ids::ACTIONS_LINE));
             }
             Shown::Actions(a) => {
-                out.push(kit::heading(text::SWITCHES));
+                out.push(kit::heading(text::SWITCHES.s()));
                 for (i, (b, name)) in actionfields::switches().iter().enumerate() {
                     out.push(kit::switch(ids::SWITCH + i as Id, name, a.enabled(*b)));
                 }
                 out.push(Item::Gap);
-                out.push(kit::heading(text::ENGINES));
+                out.push(kit::heading(text::ENGINES.s()));
                 out.push(kit::sortable_list(ids::ENGINES, a.engines.iter().map(|e| kit::Row::plain(actionfields::engine_row(e))).collect(), l.engine_row, 5, ""));
                 out.push(kit::buttons([
-                    kit::button(ids::UP, text::UP),
-                    kit::button(ids::DOWN, text::DOWN),
-                    kit::button(ids::TOGGLE, text::TOGGLE),
-                    kit::button(ids::REMOVE, text::REMOVE),
-                    kit::button(ids::DEFAULTS, text::DEFAULTS),
+                    kit::button(ids::UP, text::UP.s()),
+                    kit::button(ids::DOWN, text::DOWN.s()),
+                    kit::button(ids::TOGGLE, text::TOGGLE.s()),
+                    kit::button(ids::REMOVE, text::REMOVE.s()),
+                    kit::button(ids::DEFAULTS, text::DEFAULTS.s()),
                 ]));
-                out.push(field(ids::ENGINE_NAME).wide(ids::ENGINE_NAME, text::ENGINE_NAME, ""));
-                out.push(field(ids::ENGINE_TEMPLATE).wide(ids::ENGINE_TEMPLATE, text::ENGINE_TEMPLATE, ""));
-                out.push(kit::buttons([kit::button(ids::ADD, text::ADD), kit::button(ids::SAVE, text::SAVE)]));
+                out.push(field(ids::ENGINE_NAME).wide(ids::ENGINE_NAME, text::ENGINE_NAME.s(), ""));
+                out.push(field(ids::ENGINE_TEMPLATE).wide(ids::ENGINE_TEMPLATE, text::ENGINE_TEMPLATE.s(), ""));
+                out.push(kit::buttons([kit::button(ids::ADD, text::ADD.s()), kit::button(ids::SAVE, text::SAVE.s())]));
                 out.push(line(ids::ENGINE_REASON));
                 out.push(line(ids::ACTIONS_LINE));
             }
             Shown::Data(d) => {
-                out.push(kit::heading(text::DIR));
+                out.push(kit::heading(text::DIR.s()));
                 out.push(kit::note(&d.dir));
-                out.push(kit::buttons([kit::button(ids::OPEN_DIR, text::OPEN_DIR)]));
+                out.push(kit::buttons([kit::button(ids::OPEN_DIR, text::OPEN_DIR.s())]));
                 out.push(Item::Gap);
                 out.push(kit::text(&d.settings));
-                out.push(kit::buttons([kit::button(ids::EXPORT, text::EXPORT), kit::button(ids::IMPORT, text::IMPORT), kit::button(ids::RESTORE, text::RESTORE)]));
+                out.push(kit::buttons([kit::button(ids::EXPORT, text::EXPORT.s()), kit::button(ids::IMPORT, text::IMPORT.s()), kit::button(ids::RESTORE, text::RESTORE.s())]));
                 out.push(Item::Gap);
                 out.push(kit::text(&d.usage));
-                out.push(kit::buttons([kit::button(ids::CLEAR_USAGE, text::CLEAR_USAGE)]));
+                out.push(kit::buttons([kit::button(ids::CLEAR_USAGE, text::CLEAR_USAGE.s())]));
                 out.push(Item::Gap);
                 out.push(kit::text(&d.clipboard));
-                out.push(kit::buttons([kit::button(ids::CLEAR_CLIPBOARD, text::CLEAR_CLIPBOARD)]));
+                out.push(kit::buttons([kit::button(ids::CLEAR_CLIPBOARD, text::CLEAR_CLIPBOARD.s())]));
                 out.push(Item::Gap);
                 out.push(kit::text(&d.notes));
                 let export = if d.exporting_notes == Some(true) { text::EXPORTING_NOTES } else { text::EXPORT_NOTES };
-                out.push(kit::buttons([kit::button_if(ids::EXPORT_NOTES, export, d.exporting_notes == Some(false))]));
+                out.push(kit::buttons([kit::button_if(ids::EXPORT_NOTES, export.s(), d.exporting_notes == Some(false))]));
                 out.push(Item::Gap);
                 out.push(kit::text(&d.log));
-                out.push(kit::buttons([kit::button(ids::CLEAR_LOG, text::CLEAR_LOG)]));
-                out.push(kit::switch(ids::VERBOSE, text::VERBOSE, d.verbose));
+                out.push(kit::buttons([kit::button(ids::CLEAR_LOG, text::CLEAR_LOG.s())]));
+                out.push(kit::switch(ids::VERBOSE, text::VERBOSE.s(), d.verbose));
                 out.push(line(ids::DATA_LINE));
             }
             Shown::About(about, update) => {
                 out.push(kit::heading(text::PRODUCT));
-                out.push(kit::note(&format!("版本 {}", about.version)));
-                out.push(kit::note(&format!("许可证：{}", about.licence)));
+                out.push(kit::note(&trf!("版本 {}", "Version {}", about.version)));
+                out.push(kit::note(&trf!("许可证：{}", "License: {}", about.licence)));
                 out.push(kit::note(ft_update_core::text::ABOUT_NOTE.s()));
                 out.push(Item::Gap);
                 out.push(kit::text(&update.line));
@@ -983,10 +991,10 @@ pub fn items(out: &mut Vec<Item>) {
                     out.push(kit::buttons(wanted.iter().filter(|(_, _, on)| *on).map(|(id, label, _)| kit::button(*id, label))));
                 }
                 out.push(Item::Gap);
-                out.push(kit::buttons([kit::button(ids::COPY_DIAGNOSTICS, text::COPY_DIAGNOSTICS), kit::button(ids::OPEN_LOG, text::OPEN_LOG)]));
+                out.push(kit::buttons([kit::button(ids::COPY_DIAGNOSTICS, text::COPY_DIAGNOSTICS.s()), kit::button(ids::OPEN_LOG, text::OPEN_LOG.s())]));
                 out.push(line(ids::ABOUT_LINE));
                 out.push(Item::Gap);
-                out.push(kit::heading(text::NOTICES));
+                out.push(kit::heading(text::NOTICES.s()));
                 out.push(Item::Box { text: about.notices.to_string(), rows: 12 });
             }
         }
@@ -1077,6 +1085,42 @@ mod tests {
         with_live(|l| l.lines.get(&ids::ACTIONS_LINE).cloned()).flatten()
     }
 
+    /// 04's REQ-442: 必应 is Bing in English, in its field too. Saved without a change it stays 必应 in the file; another
+    /// name is the user's own.
+    #[test]
+    fn an_engine_shown_by_its_english_name_keeps_the_stored_one() {
+        use ft_common::lang::{with, Lang};
+        with(Lang::En, || {
+            STORED.with(|s| s.borrow_mut().engines = ft_actions_core::search::default_engines());
+            let at = names().iter().position(|n| n == "必应").unwrap();
+            install(hooks());
+            assert!(create(PageId::Actions));
+            assert!(event(&Event::Select(ids::ENGINES, at)));
+            assert_eq!(field_text(ids::ENGINE_NAME), "Bing");
+            assert!(event(&Event::Click(ids::SAVE)));
+            assert_eq!(names()[at], "必应");
+            // Another engine made from it is called what the field said.
+            set_field(ids::ENGINE_TEMPLATE, "https://example.com/?q={q}");
+            assert!(event(&Event::Click(ids::ADD)));
+            assert_eq!(names().last().unwrap(), "Bing");
+        });
+        // Shown in one language and saved in that one or the other: only what was typed in the field is a new name.
+        for (from, to) in [(Lang::Zh, Lang::Zh), (Lang::Zh, Lang::En), (Lang::En, Lang::Zh), (Lang::En, Lang::En)] {
+            let shown = with(from, || ft_common::tr!("必应", "Bing"));
+            for typed in [None, Some("必应"), Some("Bing"), Some("Mine")] {
+                STORED.with(|s| s.borrow_mut().engines = ft_actions_core::search::default_engines());
+                let at = names().iter().position(|n| n == "必应").unwrap();
+                with(from, || {
+                    assert!(create(PageId::Actions) && event(&Event::Select(ids::ENGINES, at)));
+                    assert_eq!(field_text(ids::ENGINE_NAME), shown);
+                    assert!(typed.is_none_or(|t| event(&Event::Typed(ids::ENGINE_NAME, t.into()))));
+                });
+                with(to, || assert!(event(&Event::Click(ids::SAVE))));
+                assert_eq!(names()[at], typed.filter(|t| *t != shown).unwrap_or("必应"), "{from:?} {to:?} {typed:?}");
+            }
+        }
+    }
+
     /// A row dragged to another place on the 动作 page: the list is sortable, the edit goes through the hub and the
     /// page shows the new order; the selected row (the draft) follows its engine; a drag that began on a list the
     /// page has since refreshed (so that `from` names another row) moves nothing and the page says so; a drag on
@@ -1114,7 +1158,7 @@ mod tests {
         assert!(now[0].starts_with('D') && now[3].starts_with('B'), "the page shows the refreshed list: {now:?}");
         assert!(event(&Event::Dragged { id: ids::ENGINES, from: 0, to: 2, was: rows }));
         assert_eq!(names(), ["D", "C", "A", "B"], "nothing moved");
-        assert_eq!(actions_line().as_deref(), Some(text::FILE_CHANGED));
+        assert_eq!(actions_line().as_deref(), Some(text::FILE_CHANGED.s()));
         // The same drag, begun on the list as it is now, goes through.
         assert!(event(&Event::Dragged { id: ids::ENGINES, from: 0, to: 2, was: now }));
         assert_eq!(names(), ["C", "A", "D", "B"]);
@@ -1123,7 +1167,7 @@ mod tests {
         STORED.with(|s| s.borrow_mut().engines.swap(0, 3));
         assert!(event(&Event::Dragged { id: ids::ENGINES, from: 0, to: 1, was: rows }));
         assert_eq!(names(), ["B", "A", "D", "C"], "nothing moved");
-        assert_eq!(actions_line().as_deref(), Some(text::FILE_CHANGED));
+        assert_eq!(actions_line().as_deref(), Some(text::FILE_CHANGED.s()));
         forget();
     }
 }

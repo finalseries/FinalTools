@@ -59,6 +59,8 @@
 //! package whose size and SHA-256 are the index's and whose manifest says what the index said. Anything else is
 //! refused with a line on the page and nothing on disk.
 
+use ft_common::lang::{sentences, Text};
+use ft_common::{tr, trf};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -662,21 +664,21 @@ fn reveal_in_folder(path: &Path) {
 /// How long a plug-in told to close may take over its `Close` before it is stopped.
 pub const CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// What the panel says when its plug-in ran past the host's time for one message.
-pub const TIMED_OUT: &str = "插件处理超时，已停止";
+pub const TIMED_OUT: Text = Text::new("插件处理超时，已停止", "The plug-in took too long and was stopped");
 /// What the panel says when its plug-in was stopped by the program while the panel stayed.
-pub const CANCELLED: &str = "插件已停止";
+pub const CANCELLED: Text = Text::new("插件已停止", "The plug-in was stopped");
 /// What the panel says when its plug-in's program ended on its own.
-pub const EXITED: &str = "插件意外退出";
+pub const EXITED: Text = Text::new("插件意外退出", "The plug-in quit unexpectedly");
 /// What the panel says when its plug-in's program did not start.
-pub const NOT_STARTED: &str = "插件无法启动";
+pub const NOT_STARTED: Text = Text::new("插件无法启动", "The plug-in could not start");
 /// What the panel shows while its plug-in starts and has sent no tree yet.
-const STARTING: &str = "正在打开插件…";
+const STARTING: Text = Text::new("正在打开插件…", "Opening plug-in…");
 
 /// A dropped picture file larger than this is not decoded for a `picture` component (it can still be read by the
 /// plug-in).
 const MAX_PICTURE_FILE: u64 = 64 << 20;
 /// The second line of a plug-in's row, before the keyword.
-const ROW_PREFIX: &str = "插件 · ";
+const ROW_PREFIX: Text = Text::new("插件 · ", "Plug-in · ");
 /// The most plug-in rows the result area shows above the session's lines.
 pub const MAX_ROWS: usize = 3;
 /// The bytes of files being read for the open plug-in at once: a read that would go past it is answered `failed`
@@ -835,7 +837,7 @@ pub(super) fn place_key(id: &str) -> EntryKey {
 /// A piece of a puzzle, for one without an icon.
 const PLUGIN_GLYPH: char = '\u{EA86}';
 /// What a press on the empty place among the pins says.
-pub(super) const HOW_TO_PIN: &str = "在应用、动作或插件上按右键，选「固定」，它就会出现在这里。";
+pub(super) const HOW_TO_PIN: Text = Text::new("在应用、动作或插件上按右键，选「固定」，它就会出现在这里。", "Right-click an app, an action or a plug-in and choose “Pin” to show it here.");
 
 /// A picture that is part of the program, from its file in `assets/`.
 macro_rules! icon {
@@ -2516,9 +2518,9 @@ impl Plugins {
     pub fn pins(&self) -> Vec<Extension> {
         let mut all = self.pinnable();
         for (id, name, _) in settings::guide::PLUGINS[..settings::guide::PINNED].iter().filter(|(id, ..)| self.is_missing(id)) {
-            all.push(Extension { key: place_key(id), display: format!("{name} · 按一下安装").into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] });
+            all.push(Extension { key: place_key(id), display: trf!("{name} · 按一下安装", "{name} · Click to install").into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] });
         }
-        all.push(Extension { key: EntryKey::new(PIN_PLACE), display: "固定应用或插件".into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] });
+        all.push(Extension { key: EntryKey::new(PIN_PLACE), display: tr!("固定应用或插件", "Pin an app or a plug-in").into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] });
         all
     }
 
@@ -2933,7 +2935,7 @@ impl Plugins {
         let open = self.open.as_ref()?;
         // Where the plug-in's window is gone, as with one that stopped, the keys are nobody's.
         let Some(tree) = open.tree.clone().filter(|t| !t.is_window() || self.window().is_some()) else {
-            let text = if open.calls.is_some() && open.tree.is_none() { STARTING } else { "" };
+            let text = if open.calls.is_some() && open.tree.is_none() { STARTING.s() } else { "" };
             let root = Node { id: "starting".into(), kind: Kind::Text { text: text.into(), style: TextStyle::Hint } };
             return Some(PanelScene { tree: Rc::new(Tree { root }), pictures: Vec::new(), notice: open.notice.clone(), room: None, least: 0.0 });
         };
@@ -4775,7 +4777,7 @@ mod panel_tests {
             let mut p = native(&data, limits);
             assert!(p.open_row(0, typed).is_some(), "{typed}");
             assert!(!p.settle().closed && p.is_open(), "{typed}");
-            assert_eq!(notice(&p).as_deref(), Some(said), "{typed}");
+            assert_eq!(notice(&p).as_deref(), Some(said.s()), "{typed}");
             threads_end(&p, Duration::from_secs(5));
             p.close();
             assert!(!p.is_open());
@@ -4862,7 +4864,7 @@ mod panel_tests {
         let (mark, before) = (std::fs::read(folder.join(install::KEPT)).unwrap(), told());
         std::fs::remove_file(folder.join(install::KEPT)).unwrap();
         std::fs::remove_dir_all(data.join(kept::FOLDER)).unwrap();
-        assert_eq!(opens(&mut p).as_deref(), Some(NOT_STARTED));
+        assert_eq!(opens(&mut p).as_deref(), Some(NOT_STARTED.s()));
         assert!(!folder.join(install::KEPT).exists() && !data.join(kept::FOLDER).exists(), "left as it is");
         assert_eq!(told(), before, "asked for on the plug-in's thread");
         std::fs::write(folder.join(install::KEPT), mark).unwrap();
@@ -4877,13 +4879,13 @@ mod panel_tests {
         };
         std::fs::rename(&folder, &away).unwrap();
         copy(&away, &folder);
-        assert_eq!(opens(&mut p).as_deref(), Some(NOT_STARTED));
+        assert_eq!(opens(&mut p).as_deref(), Some(NOT_STARTED.s()));
         std::fs::remove_dir_all(&folder).unwrap();
         std::fs::rename(&away, &folder).unwrap();
         // The one that was allowed, and no longer is.
         let mut p = native(&data, Limits::default());
         allow(None);
-        assert_eq!(opens(&mut p).as_deref(), Some(NOT_STARTED));
+        assert_eq!(opens(&mut p).as_deref(), Some(NOT_STARTED.s()));
         gone(&data);
     }
 
@@ -4917,7 +4919,7 @@ mod panel_tests {
         let mut p = native(&data, Limits::default());
         assert!(p.open_row(0, "echo").is_some());
         p.settle();
-        assert_eq!(notice(&p).as_deref(), Some(NOT_STARTED));
+        assert_eq!(notice(&p).as_deref(), Some(NOT_STARTED.s()));
         p.close();
         drop(held);
         assert!(p.open_row(0, "echo").is_some());
@@ -7428,7 +7430,7 @@ pub(crate) fn fetch_index(get: Getter<'_>, releases: &str, key: &[u8; 64]) -> Re
 pub(crate) fn fetch_package(get: Getter<'_>, entry: &Entry) -> Result<Package, String> {
     let bytes = match get(&entry.url, entry.size as usize) {
         Ok(Response { status: 200, body }) => body,
-        Ok(Response { status, .. }) => return Err(format!("{} GitHub 返回了 {status}。", text::DOWNLOAD_FAILED)),
+        Ok(Response { status, .. }) => return Err(trf!("{} GitHub 返回了 {status}。", "{} GitHub returned {status}.", text::DOWNLOAD_FAILED)),
         Err(FetchError::TooLarge) => return Err(text::HASH_FAILED.to_string()),
         Err(FetchError::Cancelled) => return Err(text::DOWNLOAD_FAILED.to_string()),
         Err(_) => return Err(text::DOWNLOAD_FAILED.to_string()),
@@ -8058,7 +8060,7 @@ pub(super) fn whole(data_dir: &Path) -> Vec<String> {
 /// in a notice.
 pub(super) fn fetch(id: &str) {
     let name = settings::guide::plugin_name(id);
-    say(&format!("正在安装插件「{name}」，装好后就能使用。"));
+    say(&trf!("正在安装插件「{name}」，装好后就能使用。", "Installing the plug-in “{name}”. You can use it when it is installed."));
     with_live(|l| {
         if !l.wanted.setup.iter().any(|w| w == id) {
             l.wanted.setup.push(id.to_string());
@@ -8170,23 +8172,23 @@ fn wanted_done(wanted: &Wanted) {
     }
     let Some(dir) = with_live(|l| l.record_file.parent().map(Path::to_path_buf)).flatten() else { return };
     let left = super::setup::settled(&dir, &failed);
-    let names = |ids: &[String]| ids.iter().map(|id| format!("「{}」", settings::guide::plugin_name(id))).collect::<Vec<_>>().join("");
+    let names = |ids: &[String]| ids.iter().map(|id| trf!("「{}」", "“{}”", settings::guide::plugin_name(id))).collect::<Vec<_>>().join(tr!("", ", "));
     let mut said = Vec::new();
     if !done.is_empty() {
-        said.push(format!("已装好你选择的插件{}。", names(&done)));
+        said.push(trf!("已装好你选择的插件{}。", "Installed the plug-ins you chose: {}.", names(&done)));
     }
     if !failed.is_empty() {
         use super::setup::Left;
         log(&format!("plugins: of the installer's, not installed: {why:?} {left:?}"));
-        let each = |how: &str| why.iter().map(|(why, ids)| format!("插件{}{how}：{why}", names(ids))).collect::<String>();
+        let each = |how: &str| sentences(why.iter().map(|(why, ids)| trf!("插件{}{how}：{why}", "{how}: {}. {why}", names(ids))));
         match left {
             Left::Waits { told: true } => {}
-            Left::Waits { told: false } => said.push(format!("{}下次启动时会再试，也可以到「设置 › 快速设置」安装。", each("还没有装上"))),
-            Left::GivenUp => said.push(format!("{}需要时可以到「设置 › 快速设置」安装。", each("没有装上"))),
+            Left::Waits { told: false } => said.push(sentences([&*each(tr!("还没有装上", "Plug-ins not installed yet")), tr!("下次启动时会再试，也可以到「设置 › 快速设置」安装。", "They are tried again at the next start, or you can install them in “Settings › Quick setup”.")])),
+            Left::GivenUp => said.push(sentences([&*each(tr!("没有装上", "Plug-ins not installed")), tr!("需要时可以到「设置 › 快速设置」安装。", "You can install them in “Settings › Quick setup” when you need them.")])),
         }
     }
     if !said.is_empty() {
-        say(&said.join(""));
+        say(&sentences(&said));
     }
 }
 

@@ -24,6 +24,8 @@
 //! whose folder was put there by hand is not started until 允许运行 was pressed. Every button that is enabled acts: one
 //! that cannot act is not enabled.
 
+use ft_common::lang::Text;
+use ft_common::tr;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -43,7 +45,7 @@ use super::kit::{self, Button, Event, FieldText, Id, Item, Tone};
 use super::page::PageId;
 
 /// The switch of the built-in screenshot helper, on 截图与贴图.
-pub const SHOT_SWITCH: &str = "启用截图与贴图";
+pub const SHOT_SWITCH: Text = Text::new("启用截图与贴图", "Enable screenshots and pins");
 
 /// The controls' ids.
 pub mod ids {
@@ -1047,7 +1049,7 @@ fn said_of(l: &Live, e: &Entry) -> Option<(String, Tone)> {
     }
     let o = now.outcome.as_ref().filter(|o| !l.seen && now.busy.is_none() && o.plugin.as_ref() == Some(&e.id))?;
     let opens = installed_of(now, &e.id).filter(|p| o.ok && p.opens()).and_then(|p| p.keywords.first());
-    Some((format!("{}{}", o.text, opens.map(|k| text::try_it(k)).unwrap_or_default()), if o.ok { Tone::Text } else { Tone::Warning }))
+    Some((ft_common::lang::sentences([&*o.text, &opens.map(|k| text::try_it(k)).unwrap_or_default()]), if o.ok { Tone::Text } else { Tone::Warning }))
 }
 
 fn fact(name: &str, text: impl Into<String>) -> Option<Fact> {
@@ -1117,16 +1119,16 @@ fn page_items(l: &Live) -> Vec<Item> {
     let running = if page.running.is_empty() && e.background { text::BACKGROUND.to_string() } else { page.running };
     let keys = installed.map_or(&e.keywords, |p| &p.keywords).clone();
     let facts = [
-        fact("开发者", e.author.clone()),
-        fact("版本", e.version.to_string()),
-        fact("大小", text::size(e.size)),
-        installed.map_or(e.panel, |p| p.panel).then(|| Fact { name: "打开方式".into(), text: text::TYPE_IT.into(), keys, ..Fact::default() }),
-        fact("需要", page.needs),
-        fact("联网", page.network),
-        fact("后台", running),
-        fact("费用", page.cost),
-        fact("说明", page.note),
-        Some(Fact { name: "源代码".into(), text: text::ON_GITHUB.into(), link: Some(ids::SOURCE), ..Fact::default() }),
+        fact(tr!("开发者", "Developer"), e.author.clone()),
+        fact(tr!("版本", "Version"), e.version.to_string()),
+        fact(tr!("大小", "Size"), text::size(e.size)),
+        installed.map_or(e.panel, |p| p.panel).then(|| Fact { name: tr!("打开方式", "How to open").into(), text: text::TYPE_IT.into(), keys, ..Fact::default() }),
+        fact(tr!("需要", "Needs"), page.needs),
+        fact(tr!("联网", "Network"), page.network),
+        fact(tr!("后台", "Background"), running),
+        fact(tr!("费用", "Cost"), page.cost),
+        fact(tr!("说明", "Notes"), page.note),
+        Some(Fact { name: tr!("源代码", "Source code").into(), text: text::ON_GITHUB.into(), link: Some(ids::SOURCE), ..Fact::default() }),
     ];
     out.push(Item::About { blocks, facts: facts.into_iter().flatten().collect() });
     out
@@ -1342,7 +1344,7 @@ fn broken_items(l: &Live, b: &BrokenNow, items: &mut Vec<Item>, foot: &mut Vec<I
 /// The switch of the built-in screenshot helper, for 截图与贴图.
 pub(super) fn shot_items(out: &mut Vec<Item>) {
     let Some(now) = current() else { return };
-    out.push(kit::switch(ids::SHOT, SHOT_SWITCH, now.shot.actions_and_hotkeys()));
+    out.push(kit::switch(ids::SHOT, SHOT_SWITCH.s(), now.shot.actions_and_hotkeys()));
     if now.shot == ft_shot_core::watch::Status::Paused {
         out.push(kit::buttons([kit::button_if(ids::RESUME_SHOT, now.shot.label(), true)]));
     }
@@ -1968,7 +1970,7 @@ pub(crate) mod tests {
                 shot_items(&mut out);
                 out
             };
-            let on = |on| kit::switch(ids::SHOT, SHOT_SWITCH, on);
+            let on = |on| kit::switch(ids::SHOT, SHOT_SWITCH.s(), on);
             assert_eq!(shown(), [on(true), kit::buttons([kit::button(ids::RESUME_SHOT, "已暂停，点此重新启用")])]);
             assert!(shot_event(&Event::Click(ids::RESUME_SHOT)));
             assert_eq!(shown(), [on(true)]);

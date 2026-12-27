@@ -1,5 +1,7 @@
 //! The launcher owns the effective snapshot. Only an explicit edit or a
 //! confirmed import writes screenshot.json. Each Run gets a separate copy.
+use ft_common::lang::Text;
+use ft_common::{tr, trf};
 use super::{handles, place_notice, with};
 use crate::centre::{
     self,
@@ -21,8 +23,8 @@ use crate::{
 };
 use std::{io, path::Path};
 
-const OFF: &str = "截图与贴图已停用。在「设置 › 截图与贴图」启用后即可截图。";
-const UNREADABLE: &str = "无法读取 screenshot.json，已使用默认值。请修复文件后再修改设置。";
+const OFF: Text = Text::new("截图与贴图已停用。在「设置 › 截图与贴图」启用后即可截图。", "Screenshots and pins are disabled. Enable them in “Settings › Screenshots and pins” to take screenshots.");
+const UNREADABLE: Text = Text::new("无法读取 screenshot.json，已使用默认值。请修复文件后再修改设置。", "screenshot.json could not be read, so the defaults are used. Repair the file before you change the settings.");
 
 fn pictures() -> Option<String> {
     use windows::Win32::{
@@ -196,9 +198,10 @@ impl FileSettings {
                     }
                 }
                 let notice = (!invalid.is_empty()).then(|| {
-                    format!(
+                    trf!(
                         "以下截图设置无效，已使用默认值：{}",
-                        invalid.iter().map(|k| k.label()).collect::<Vec<_>>().join("、")
+                        "These screenshot settings are not valid, so the defaults are used: {}",
+                        invalid.iter().map(|k| k.label()).collect::<Vec<_>>().join(tr!("、", ", "))
                     )
                 });
                 (values, notice)
@@ -334,7 +337,7 @@ pub(super) fn asked_by_system() {
     if with(|a| a.screenshot.enabled) == Some(true) {
         press(0);
     } else {
-        place_notice(OFF);
+        place_notice(OFF.s());
     }
 }
 
@@ -357,15 +360,16 @@ pub(super) fn register() {
         a.table.load_plugins(saved, &mut crate::hotkeys::System { hwnd: handles().hwnd });
         let mut errors = Vec::new();
         if a.screenshot.enabled {
-            errors.extend(keys.suspended_text().map(|t| format!("{}：{t}", ACTIONS[0].0.label())));
+            errors.extend(keys.suspended_text().map(|t| trf!("{}：{t}", "{}: {t}", ACTIONS[0].0.label())));
         }
         for (i, (key, _)) in ACTIONS.iter().enumerate() {
             let slot = Slot::Plugin(i as u8);
             if a.table.has(slot) {
                 let row = a.table.row(slot);
                 if let Status::Unavailable(why) = row.status {
-                    errors.push(format!(
+                    errors.push(trf!(
                         "{}：{}",
+                        "{}: {}",
                         key.label(),
                         centre::hotkeys::text::unavailable(&crate::hotkeys::text(row.stored), why)
                     ));
@@ -409,7 +413,7 @@ fn apply(edit: Edit) -> Result<(), String> {
         let file = &mut a.screenshot;
         let not_saved = centre::general::text::NOT_SAVED;
         if !file.enabled {
-            return Err("插件已停用".into());
+            return Err(tr!("插件已停用", "The plug-in is disabled").into());
         }
         let ctx = context(&file.pictures);
         let source = read(a.store.dir()).map_err(|_| UNREADABLE)?;
@@ -510,7 +514,7 @@ pub(super) fn from_result(prefs: Recognition) {
         result
     });
     if let Some(Err(reason)) = stored {
-        place_notice(reason);
+        place_notice(reason.s());
     }
     // Only the values: what is being recorded or typed on the page stays.
     centre::screenshot::standing_changed();
