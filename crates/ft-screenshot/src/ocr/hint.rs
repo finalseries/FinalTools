@@ -1,6 +1,8 @@
 //! "正在识别…" beside a pin, with a way to cancel (SC-REQ-808, 809). It never
 //! takes the focus. The pin owns it, so it stays above the pin and only there.
 use crate::result_window::message_font;
+use ft_common::lang::Text;
+use ft_common::wtr;
 use ft_shot_core::{notice::Notice, region::DesktopRect};
 use std::{
     cell::{Cell, RefCell},
@@ -18,8 +20,8 @@ use windows::{
 };
 
 const CLASS: PCWSTR = w!("FinalTools.Screenshot.OcrHint");
-const TEXT: &str = "正在识别…";
-const CANCEL: &str = "取消";
+const TEXT: Text = Text::new("正在识别…", "Recognizing…");
+const CANCEL: Text = Text::new("取消", "Cancel");
 
 /// Where a pin is, for a window beside it.
 pub struct Place {
@@ -93,8 +95,8 @@ impl Look {
                 return Err(Notice::OutOfMemory);
             }
             let old = SelectObject(dc, (*font).into());
-            let measured = GetTextExtentPoint32W(dc, &wide(TEXT), &mut text).as_bool()
-                && GetTextExtentPoint32W(dc, &wide(CANCEL), &mut cancel).as_bool();
+            let measured = GetTextExtentPoint32W(dc, &wide(TEXT.s()), &mut text).as_bool()
+                && GetTextExtentPoint32W(dc, &wide(CANCEL.s()), &mut cancel).as_bool();
             SelectObject(dc, old);
             ReleaseDC(Some(window), dc);
             measured
@@ -147,7 +149,7 @@ impl Hint {
             let window = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 CLASS,
-                w!("正在识别…"),
+                wtr!("正在识别…", "Recognizing…"),
                 WS_POPUP,
                 0,
                 0,
@@ -251,7 +253,7 @@ fn paint(h: HWND, state: &State) {
             SetTextColor(dc, COLORREF(0xffffff));
             let flags = DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX;
             for (text, mut r) in [(TEXT, look.text), (CANCEL, look.button)] {
-                DrawTextW(dc, &mut wide(text), &mut r, flags);
+                DrawTextW(dc, &mut wide(text.s()), &mut r, flags);
             }
             SelectObject(dc, old);
         }

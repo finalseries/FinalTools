@@ -1,5 +1,6 @@
 //! Each monitor has a private back buffer. The frozen BGRA slices are
 //! read-only, including during drag, repaint and display cancellation.
+use ft_common::lang::Text;
 use ft_screenshot::glass::{self, Canvas, EDGE, WHITE};
 use ft_shot_core::{
     notice::Notice,
@@ -25,7 +26,7 @@ pub(super) fn dimensions(layout: &Layout, r: Rect) -> Option<Placement> {
     })
 }
 
-const HINT: &str = "正在识别… 按 Esc 取消";
+const HINT: Text = Text::new("正在识别… 按 Esc 取消", "Recognizing… Press Esc to cancel");
 
 /// Below the selection. At the bottom of the screen it goes into the corner
 /// of the selection, or above the dimensions if the selection is too flat.
@@ -533,7 +534,7 @@ impl Frame {
             if let Some(hint) = hint {
                 // The other font has no Chinese characters of its own.
                 let font = unsafe { SelectObject(dc, (*self.hint_font).into()) };
-                ok &= !font.is_invalid() && write(hint, HINT);
+                ok &= !font.is_invalid() && write(hint, HINT.s());
                 unsafe { SelectObject(dc, font) };
             }
             if !ok {

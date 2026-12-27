@@ -1,6 +1,7 @@
 //! Acceptance-only 1:1 result. A native caption sits outside the client pixels.
 use super::*;
 use crate::capture::Shot;
+use ft_common::{tr, trf};
 use windows::Win32::{Foundation::RECT, UI::HiDpi::AdjustWindowRectExForDpi};
 
 const CLASS: PCWSTR = w!("FinalTools.Screenshot.Result");
@@ -26,13 +27,20 @@ impl Preview {
         }
         let rect = shot.rect;
         let check = if errors == 0 {
-            "坐标校验：通过".to_owned()
+            tr!("坐标校验：通过", "Coordinate check: passed").to_owned()
         } else {
-            format!("坐标校验：不符 {errors} 个像素")
+            trf!(
+                "坐标校验：不符 {errors} 个像素",
+                "Coordinate check: {errors} pixels differ"
+            )
         };
-        let title: Vec<_> = format!("测试结果 · {} · {check}\0", rect.dimensions())
-            .encode_utf16()
-            .collect();
+        let title: Vec<_> = trf!(
+            "测试结果 · {} · {check}\0",
+            "Test result · {} · {check}\0",
+            rect.dimensions()
+        )
+        .encode_utf16()
+        .collect();
         let style = WS_POPUP | WS_CAPTION;
         let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
         // Build hidden. The outer loop drops the overlay and restores focus

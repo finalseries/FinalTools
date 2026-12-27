@@ -107,3 +107,11 @@ fn dragged_it_stays_where_it_was_let_go() {
         }
     }
 }
+
+#[test]
+fn a_taller_strip_leaves_the_remembered_place_intact() {
+    let m = [monitor(0, 1920, 1080, 96)];
+    let p = dragged(LAUNCHER_SURFACE, PointPx { x: 200, y: 60 }, 0, &m);
+    assert_eq!(under_strip(&p, 96 + 8, true, true, &m[0]).y, 104);
+    assert_eq!(under_strip(&p, 96 + 8, true, false, &m[0]).y, 60);
+}

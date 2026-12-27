@@ -57,6 +57,7 @@ thread_local! {
     /// While the app itself places the window: the rectangle it asked for, which a DPI change then takes instead of
     /// the system's suggestion.
     static PLACING: Cell<Option<RECT>> = const { Cell::new(None) };
+    static DRAGGING: Cell<bool> = const { Cell::new(false) };
     /// A summon being timed: its number, the time of its message (when the key was pressed, to the system's tick), and
     /// the moment its message was taken.
     static SUMMON: Cell<Option<(u64, u32, Instant)>> = const { Cell::new(None) };
@@ -298,6 +299,10 @@ pub(super) fn place_at(x: i32, y: i32, width: i32, height: i32) {
         let _ = SetWindowPos(input, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE);
     }
     PLACING.with(|p| p.set(None));
+}
+
+pub(super) fn moving() -> bool {
+    DRAGGING.with(Cell::get) || PLACING.with(|p| p.get().is_some()) || glide::is_on_its_way()
 }
 
 /// The window takes the rectangle `to` where it is among the windows, shown or hidden as it is.
@@ -1180,6 +1185,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         // Dragged from here on: it is where it goes.
         WM_ENTERSIZEMOVE => {
+            DRAGGING.with(|d| d.set(true));
             glide::arrive();
             grabbed(hwnd);
             None
@@ -1193,6 +1199,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 let monitor = a.monitors.of_window(hwnd);
                 (monitor, PointPx { x: dragged_left(a, monitor, rc.left), y: dragged_top(a, monitor, rc.top) })
             });
+            DRAGGING.with(|d| d.set(false));
             if let Some((monitor, top_left)) = at {
                 // The place that is remembered is the launcher's, also when a large panel or a strip had moved it.
                 dispatch(Event::DragEnded { top_left, monitor, moved });

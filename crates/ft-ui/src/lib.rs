@@ -6,6 +6,8 @@
 
 pub mod album;
 mod bar;
+mod blocks;
+mod slide;
 pub mod centre;
 pub mod footer;
 pub mod gauge;
