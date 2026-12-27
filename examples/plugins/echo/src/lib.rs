@@ -237,9 +237,9 @@ fn file_and_count(arg: &str) -> (FileId, u32) {
 
 impl Echo {
     fn show_gauge(&self, host: &Host) {
-        let line = |left: &str, value: u8, note: &str| GaugeLine { left: left.into(), right: format!("剩 {value}%"), ring: Some(Ring { value, level: Level::Info }), note: note.into() };
+        let line = |left: &str, value: u8, note: &str| GaugeLine { left: left.into(), right: format!("剩 {value}%"), ring: Some(Ring { value, ..Ring::default() }), note: note.into() };
         let card = |value: u8| GaugeCard { title: "Echo".into(), subtitle: "示例额度".into(), lines: vec![line("5 小时", value, "3 小时后重置"), line("7 天", value / 2, "周日 08:00 重置")], foot: "每次显示少 1%".into() };
-        let gauges: Vec<_> = self.gauge.iter().map(|&value| (DOT, Gauge { rings: vec![Ring { value, level: Level::Info }], text: format!("{value}%"), card: Some(card(value)), ..Gauge::default() })).collect();
+        let gauges: Vec<_> = self.gauge.iter().map(|&value| (DOT, Gauge { rings: vec![Ring { value, ..Ring::default() }], text: format!("{value}%"), card: Some(card(value)), ..Gauge::default() })).collect();
         host.gauges(&gauges);
     }
 

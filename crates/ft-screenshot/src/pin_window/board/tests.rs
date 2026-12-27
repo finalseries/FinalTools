@@ -459,10 +459,10 @@ fn toggle_capture_and_modeless_confirmation() {
     });
     assert_eq!((state.pins, state.hidden_pins, state.dialog), (5, 3, true));
     let mut label = [0; 64];
-    let len = unsafe { GetDlgItemTextW(h, 100, &mut label) };
+    let len = unsafe { GetDlgItemTextW(h, confirm::TITLE as i32, &mut label) };
     assert_eq!(
         String::from_utf16_lossy(&label[..len as usize]),
-        "确定要关闭全部 2 张贴图吗？"
+        "关闭全部 2 张贴图？"
     );
     b.handle_run(Action::ClosePins, 0, false);
     b.handle_run(Action::TogglePins, 0, false);

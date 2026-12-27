@@ -163,8 +163,9 @@ seconds. A plug-in saves when something changes and not at its `close`, where no
 more. How the record is kept on disk: `panel.md`, section 6.
 
 **A gauge** is an icon with up to two rings around it. `icon` is how many bytes of the payload are its picture (1 byte to 64
-KiB, at most 256 pixels a side); `rings`, the outer one first, each `{ value, level }`: 0 to 100, how far it is filled from the top clockwise, and
-`info`, `warning` or `error` for its colour; `text`, up to 64 characters on one line, what it says while the pointer is on it. No ring at all
+KiB, at most 256 pixels a side); `rings`, the outer one first, each `{ value, level, mark }`: 0 to 100, how far it is filled from the top clockwise;
+`info`, `warning` or `error` for its colour; and, left out for none, where a mark stands across it, 0 to 100, which `value` is compared with: how much of the
+time is left, for one (an older FinalTools draws none); `text`, up to 64 characters on one line, what it says while the pointer is on it. No ring at all
 draws the icon faint: nothing is known. `badge`, up to 2 characters or none, tells it from another with the same icon, and `glow`, left out for none,
 says that something of it is over soon: `{ step, left, of, look }`, `step` 1 to 3, louder each; `left` of the `of` hours there were when it
 first asked to be seen; and `look`, `stripes` (the default, and what an unknown one is taken for), `crumble`, `dust`, `count` or `fuse`. What a ring counts is the plug-in's to say in the text.
@@ -342,7 +343,7 @@ options than a choice has room for. An event for an option, a tile, a toggle, an
 have, or has switched off, is not handed on; nor is one for a spot it does not have.
 
 **Dials** are cards about things of which a part is left, such as an allowance. In a card, from the top: up to two `rings`
-(each `{ value, level }`, as a gauge's, the outer one first) around `icon`, a picture source; `title`; `subtitle`; `value` with `unit`,
+(each `{ value, level, mark }`, as a gauge's, the outer one first) around `icon`, a picture source; `title`; `subtitle`; `value` with `unit`,
 the one number that counts, in the ring's red at `error`; `label`, what the number is of; `note`; up to 3 `lines`, each
 `{ left, right, level }`; up to 2 `buttons`, each `{ id, label, enabled, strong, glow }`; `foot`, in small letters. Every text may be empty and
 then takes no room. A line that is too long is cut off, so a plug-in breaks a long one itself. `strong` is for the one
