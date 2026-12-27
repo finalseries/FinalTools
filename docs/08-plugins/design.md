@@ -1,46 +1,44 @@
-# 08-plugins: plug-ins run in a WebAssembly sandbox (2026-12-18)
+# 08-plugins: the model of a plug-in (2026-12-18, API 2 since 2026-12-23)
 
-The owner's ruling of 2026-12-18, recorded outside the repository: a plug-in has its own interface (typed by keyword
-in the input window, shown as a panel under the input row), drawn by FinalTools with fixed GPUI components from the
-plug-in's description; a plug-in is Rust compiled to WebAssembly and run in a sandbox, touching only the files the
-person hands it and the domains it declares, with its memory measured; the store is a public GitHub repository whose
-index the owner signs. This document covers the first pull request: the model crate `ft-plugin-core`, the ABI and the plug-in side
-`ft-plugin-guest`, the host crate `ft-plugin-host` with the engine's choice and the sandbox, the example plug-in and
-the memory measurement. Drawing and the input window (PR 2), the store and the management centre's page (PR 3) and the first
-official plug-in (PR 4) are later documents' matter.
+What a plug-in is to the program: its `plugin.json`, the messages, the interface tree. A plug-in is summoned by a keyword
+typed in the input window and shown as a panel under the input row, drawn by FinalTools with fixed GPUI components from the
+plug-in's description. How it runs is `native.md`: a program in a process of its own, with everything the person can do.
+The panel is `panel.md`, the store and installing `store.md`.
+
+Until 2026-12-23 a plug-in was a WebAssembly module in a sandbox, with permissions in its manifest. The owner's ruling of that
+day ended both; what was decided and measured for them is in this file's history.
 
 ## 1. Shape
 
-| Layer | Crate | State |
-| --- | --- | --- |
-| Pure logic | `ft-plugin-core`: `plugin.json`, the messages, the interface tree, the frame | This pull request |
-| Plug-in side | `ft-plugin-guest`: the module's exports and import around a `Plugin` trait; `examples/plugins/echo`, the example plug-in | This pull request |
-| Engine | `ft-plugin-host`: `wasmi`, the sandbox, the limits, the session that turns messages into actions | This pull request |
-| Screens | `ft-ui`: drawing a tree as a panel, events back | PR 2 |
-| Services | `ft-launcher-win`: the keyword in the session, file and HTTP requests through the system, the store | PR 2 and 3 |
+| Layer | Crate |
+| --- | --- |
+| Pure logic | `ft-plugin-core`: `plugin.json`, the messages, the interface tree, the frame |
+| Plug-in side | `ft-plugin-guest`: a program's `main` around a `Plugin` trait; `examples/plugins/echo`, the example plug-in |
+| Host | `ft-plugin-host`: the process, the limits, what turns messages into actions |
+| Screens | `ft-ui`: drawing a tree as a panel, events back |
+| Services | `ft-launcher-win`: the keyword in the session, file and HTTP requests through the system, the store |
 
 `ft-plugin-core` depends on `serde` and `serde_json` only, both in the lockfile already. It has no operating-system
-call and no engine: everything the engine, the screens and the store agree on is fixed here, and tested here without
-either.
+call: everything the host, the screens and the store agree on is fixed here, and tested here without them.
 
 | Module | What |
 | --- | --- |
-| `manifest` | `plugin.json`: its fields, the check every manifest passes, the URL rule the `net` permission is applied with |
+| `manifest` | `plugin.json`: its fields, the check every manifest passes |
 | `protocol` | `ToPlugin` (host to plug-in) and `FromPlugin` (plug-in to host), the request, file and picture ids, the check a plug-in's message passes before the host acts |
 | `ui` | `Tree`, `Node`, `Kind` (the components), `Event`, and the tree's shape check |
 | `wire` | The frame: a length, the JSON message, the payload |
+| `process` | Frames one after another on a pipe, and the messages about the process itself (`native.md`, section 3) |
 | `version` | `MAJOR.MINOR.PATCH` |
 
-`ft_plugin_core::API` is the host API version, `1`. A manifest names the API it was built against; a plug-in built
-against another is refused with the number, before its module is loaded. The number moves only for a change an older
+`ft_plugin_core::API` is the host API version, `2`. A manifest names the API it was built against; a plug-in built
+against another is refused with the number, before its program is started. The number moves only for a change an older
 plug-in could not read past (a renamed field, a changed meaning); a new component kind, a new message or a new
 optional field does not move it, since an older plug-in never sends the new thing and the host defaults what an
 older plug-in leaves out.
 
 ## 2. `plugin.json`
 
-One per plug-in, beside its module, in the plug-in's folder under the data folder's `plugins/<id>/` (the store's
-pull request fixes the folder). At most 64 KiB.
+One per plug-in, beside its program, in the plug-in's folder under the data folder's `plugins/<id>/`. At most 64 KiB.
 
 | Field | Form | Rule |
 | --- | --- | --- |
@@ -50,18 +48,32 @@ pull request fixes the folder). At most 64 KiB.
 | `version` | string | `MAJOR.MINOR.PATCH`, as `Cargo.toml` writes it; the store orders versions by it |
 | `author` | string | As `name` |
 | `description` | string, optional | Up to 512 characters, same rules; empty when absent |
-| `keywords` | array of strings | 1 to 8 distinct entries of 1 to 32 characters without white space or control characters; any script. Typed in the input window to summon the plug-in; a person can change them on the installed page later (PR 3) |
-| `entry` | string | A plain file name ending in `.wasm`: ASCII letters, digits, `.`, `_`, `-`, not starting with `.`, no separator, not a device name, at most 128 bytes. Opened from the plug-in's folder and nowhere else |
-| `permissions.files` | array, optional | A set of `"read"` (the files the person dropped on the panel or chose for it) and `"write"` (an output file to a place the person agreed to). Nothing else about files is grantable |
-| `permissions.net` | array, optional | Up to 16 distinct host names, lower case, labels of letters, digits and inner hyphens, at least two labels, the last not all digits. A request goes out only to `https://<one of these>` exactly: no sub-domain, no wildcard, no port, no user name; section 3 says what else an address may hold |
+| `keywords` | array of strings | 1 to 8 distinct entries of 1 to 32 characters without white space or control characters; any script. Typed in the input window to summon the plug-in; a person can change them on the installed page |
+| `amounts` | array of strings, optional | Up to 256 distinct units, each as a keyword is written but without digits. A number beside one of them summons the plug-in with no keyword, and it is given the whole line (below) |
+| `entry` | string | A plain file name ending in `.exe`: ASCII letters, digits, `.`, `_`, `-`, not starting with `.`, no separator, not a device name, at most 128 bytes. Started from the plug-in's folder and nowhere else |
+| `panel` | boolean, optional | `true` when absent: choosing the plug-in opens its panel. `false`: it has none (`native.md`, section 1) |
+| `hosted` | boolean, optional | `false` when absent. `true`, beside `panel: false`: the plug-in puts a window of its own where a panel would be (`window`, section 4), and choosing it opens a panel like any other. A host from before the field ignores it, and there the plug-in shows its window by itself; `hello` says which host it is |
+| `background` | boolean, optional | `false` when absent. `true`: kept running with FinalTools (`native.md`, section 4) |
+| `gauges` | boolean, optional | `false` when absent. `true`: shows something at the end of the input row (`gauges`, section 3), and 已安装 has the switch 在输入栏显示 for it. Only one with `background` does, since nothing else runs with no panel open. A host from before the field ignores it |
+| `strip` | boolean, optional | `false` when absent. `true`: shows a strip over the input window (`strip`, section 3), on the terms of `gauges` and with the same switch |
+| `large` | boolean, optional | `false` when absent. `true`: its panel gets a window as large as the management centre, 980 by 640 units instead of 640 by up to 448 (`panel.md`, section 2). A host from before the field ignores it |
+| `lines` | boolean, optional | `false` when absent. `true`: what is typed in the input box while its panel is open may have line breaks (`panel.md`, section 5). A host from before the field ignores it, and the box has one line |
 | `icon` | string, optional | A plain file name ending in `.png`, same rules as `entry` |
+
+**Amounts.** With `"amounts": ["usd", "$", "日元"]` the lines `100 usd`, `$99`, `1.5万日元` and `(100+20)*3 usd to jpy` show the
+plug-in's row, selected, as an exact keyword does. An exact keyword of any plug-in comes before it, a plug-in's name after. The
+unit is right after the number or the finished sum (`100 + usd` is none), or right before one; `1,299.50` and `1 299.50` are numbers; width, letter case and
+script aside. In a script with spaces between words a unit is only a whole word (`100 usdt` is no amount of `usd`). A plug-in
+names only units that are not words a person would search for after a number. A host from before the field ignores it: there the keyword is needed.
 
 Unknown fields are ignored, so a manifest written for a later host still loads where its known fields pass. A
 required field that is not there is `Refusal::Missing` with the field's name; a field outside its rule is the
 `Refusal` named for it; a file that is not the JSON object of a manifest at all (bad JSON, a wrong type) is
-`Refusal::Json`. The store shows the person the checked `Plugin` (name, version, author, the two permissions) before
-anything is installed, and `Session::open` runs the same check on the `Plugin` it is handed before the module is
-loaded, so a `Plugin` built or changed by hand is held to the rules too.
+`Refusal::Json`. The store shows the person the checked `Plugin` (name, version, author, whether it runs all the time)
+before anything is installed.
+
+**No permissions.** API 1 had a `permissions` field that the sandbox enforced. A manifest that lists anything in it is
+refused (`Refusal::Permissions`): there is no such limit now, and nobody is to read one there.
 
 **Device names.** Windows treats `CON`, `PRN`, `AUX`, `NUL`, `COM0` to `COM9`, `LPT0` to `LPT9` (and the console's
 `CONIN$` and `CONOUT$`) as devices in any folder, in any letter case, with any extension (`nul.png`), with trailing
@@ -71,73 +83,176 @@ spaces or dots, and with the superscript digits `¹`, `²`, `³` standing for di
 ## 3. The protocol
 
 The host speaks first and last. Every message the host sends is something that happened; every message the plug-in
-sends is a whole new interface or a request. A plug-in reaches nothing except by sending one of these, so the
-sandbox's whole surface is this list and the engine's enforcement of it.
+sends is a whole new interface or a request. The requests are services: a plug-in may read a file or open a connection by
+itself too. The messages about the process, `done` after each of the host's, and what may be sent unasked are in
+`native.md`, section 3.
 
 | Host to plug-in (`ToPlugin`) | When | Payload |
 | --- | --- | --- |
-| `open { api }` | The person summoned the plug-in. The plug-in answers with its first tree | |
+| `open { api, record?, app? }` | The person summoned the plug-in. The plug-in answers with its first tree. `record` says what is kept for it (below): `data { size }`, `empty`, `unreadable`, `failed`. `app` says how the service in its manifest stands (`apps.md`, section 3) | The record (`data`) |
 | `input { text }` | What is typed after the keyword, whole, after each change | |
 | `event { event }` | A component was used (section 4) | |
-| `file { request, outcome }` | Answer to `read`: `data { size }` with the bytes, or `refused`, `missing`, `too_large { size }`, `failed` | The file |
-| `written { request, outcome }` | Answer to `write`: `written { file, name }` (the file's number, like a dropped file's, and its name as written), or `refused`, `declined`, `too_large`, `failed` | |
-| `http { request, outcome }` | Answer to `http`: `response { status, headers }` with the body, or `refused`, `unreachable`, `too_large` | The body |
-| `close` | The panel is closing; the plug-in is unloaded after it | |
+| `file { request, outcome }` | Answer to `read`: `data { size }` with the bytes, or `missing`, `too_large { size }`, `failed` | The file |
+| `written { request, outcome }` | Answer to `write`: `written { file, name }` (the file's number, like a dropped file's, and its name as written), or `declined`, `too_large`, `failed` | |
+| `http { request, outcome }` | Answer to `http`: `response { status, headers }` with the body, or `unreachable`, `too_large` | The body |
+| `saved { request, outcome }` | Answer to `save`: `saved`, `too_large`, `failed` | |
+| `app { app }` | The service in the manifest's `app` stands differently now (`apps.md`) | |
+| `tool { request, outcome }` | Answer to `tool` (`apps.md`) | What the tool gave, as JSON (`done`) |
+| `close` | The panel is closing; the program is told to end after it | |
 
 | Plug-in to host (`FromPlugin`) | What | Payload |
 | --- | --- | --- |
 | `ui { tree }` | The whole interface, replacing the one before | |
 | `read { request, file }` | Read a file the person handed over | |
 | `write { request, name, beside? }` | Write the payload as a file of that name (rules below), next to the dropped file `beside` names, or in the person's Downloads folder | The file |
-| `reveal { file }` | 打开所在文件夹: open the folder of a file this plug-in wrote, by the number `written` gave, with the file selected. Only while handling an `event` (something the person did), at most one per host message; outside an event, a second one, a dropped file's number or any other stops the plug-in. No answer | |
-| `http { request, method, url, headers }` | `GET`, `POST` or `PUT` to an `https` address of a listed host (rules below) | The body (`GET`: none) |
+| `reveal { file }` | 打开所在文件夹: open the folder of a file this plug-in wrote, by the number `written` gave, with the file selected. Once for each `event` (something the person did), while handling it; at any other time it is passed over. A dropped file's number, or any that is no written file's, stops the plug-in. No answer | |
+| `http { request, method, url, headers, wait?, after? }` | `GET`, `POST` or `PUT` to an `https` address (rules below); `wait`, how many seconds the server has for its whole headers and again for each part of the body; `after`, how many the host holds the request first | The body (`GET`: none) |
+| `save { request }` | Keep the payload as this plug-in's record, replacing the one before; none forgets it. Only to a host whose `open` carried `record` | The record |
+| `tool { request, tool }` | Call a tool of the service in the manifest's `app` (`apps.md`). Only to a host whose `open` carried `app` | The arguments, a JSON object |
+| `connect` | Show the person where that service is connected. As `reveal`: once for each `event`, while handling it. No answer | |
 | `picture { picture }` | An encoded image (PNG, JPEG, GIF, BMP, WebP; the host decodes) to show as a `picture` component | The image |
 | `notify { text, level }` | One line, up to 256 characters, shown outside the panel | |
-| `close` | The plug-in is done; the host closes the panel and unloads it | |
+| `gauges { gauges }` | What the plug-in shows at the end of the input row, replacing what it showed before; none takes it away. Up to 5, each `{ icon, rings, text, badge, glow, card }` (below). With a panel open or not. Only to a host whose `hello` said `gauges` | The icons, one after another |
+| `strip { strip }` | What the plug-in shows over the input window (below), replacing what it showed before; none takes it away. With a panel open or not. Only to a host whose `hello` said `strip` | Its picture(s), or empty |
+| `front` | The plug-in's own window in the panel was pressed while another program was in front: the input window comes to the front and has the keyboard. Passed over when the panel is no such window. Only to a host whose `hello` said `hosted` | |
+| `close` | The plug-in is done; the host closes the panel and ends it | |
 
 **Requests** carry a number the plug-in chooses (`request`, distinct among its open requests); the answer carries
 the same number. **Files** are named by numbers the host issues when files are dropped (the `dropped` event) and
-when a `write` is done (`written { file }`), in one series; the plug-in never sees a path, and the host reads the
-file itself. A dropped file's number is for `read` and `beside`, a written file's for `reveal` alone (a `read` of it
+when a `write` is done (`written { file }`), in one series; a dropped file comes with its path too, for a plug-in
+that opens it itself (`native.md`, section 3). A dropped file's number is for `read` and `beside`, a written file's for `reveal` alone (a `read` of it
 is `missing`). A file's number is good until the panel closes.
 **Pictures** are numbered by the plug-in; sending the same number again replaces the picture.
 
 **An output file's name** (`is_write_name`): letters and digits of any script, spaces inside, `.`, `_`, `-`, `(`
 and `)`, 1 to 128 characters, not starting with a dot or a space, not ending with a space or a dot, not a device
-name, and not ending in an extension the host never writes whatever the manifest grants: what Windows runs or the
+name, and not ending in an extension the host never writes for a plug-in: what Windows runs or the
 shell follows or what configures a folder or a program. The list is `protocol::BLOCKED_EXTENSIONS`: `exe`, `com`,
 `bat`, `cmd`, `ps1`, `psm1`, `psd1`, `ps1xml`, `vbs`, `vbe`, `js`, `jse`, `wsf`, `wsh`, `wsc`, `hta`, `cpl`, `msi`,
 `msp`, `mst`, `msc`, `scr`, `pif`, `lnk`, `url`, `dll`, `sys`, `drv`, `ocx`, `inf`, `ini`, `reg`, `application`,
 `appref-ms`, `gadget`, `jar`, `vb`, `settingcontent-ms`, `appx`, `msix`, `diagcab`, `chm`, `hlp`, `library-ms`,
 `website`, `search-ms`, `searchconnector-ms`, `xll`, and the disk images that open as a drive, `iso`, `img`, `vhd`,
 `vhdx`; compared without regard to letter case against what follows the last dot. The host chooses the folder; the plug-in
-never names one. **Where a written file goes** (PR 2, the coordinator's ruling of 2026-12-19): into the folder of
+never names one. **Where a written file goes** (the coordinator's ruling of 2026-12-19): into the folder of
 the dropped file the plug-in names as `beside`, and when it names none, into the person's Downloads folder (the known
 folder `FOLDERID_Downloads`); there is no setting. Nothing is ever written over: the name is created only if it is
 free, otherwise `name (1).ext`, `name (2).ext`..., so the dropped file itself is never overwritten. A blocked list is never complete, so every file the host writes for a plug-in also carries the mark
 of the web (a `Zone.Identifier` stream with `ZoneId=3`), which puts SmartScreen and Office's protected view in front of
-it whatever its extension; the Windows side writes it (PR 2).
+it whatever its extension; the Windows side writes it.
+
+**A request's wait** (`wait`, whole seconds, 1 to 300, 15 when left out) is how long the server may be silent, before its
+answer and between two pieces of it. It is for a service that works for minutes before its first byte (a picture being
+generated). `after` (0 to 300 seconds, none when left out) holds the request before it is sent, for a service that said
+to come back later. A request ends at once when its panel closes, however long it may
+still wait. Up to 8 requests of a plug-in, held ones among them, are on their way side by side; a plug-in with more to
+ask sends the next one as an answer comes.
+
+**A plug-in's record** is what it asks the host to keep: one piece of bytes, at most 8 MiB, the plug-in's own format,
+replaced whole by each `save` and handed back as the payload of the next `open`. It is for settings, a key the person
+typed and a short list of what was done; files go to the person's folders with `write`. `open` says what the host has:
+
+- `data`: the payload is the record.
+- `empty`: nothing was saved.
+- `unreadable`: there is one that cannot be opened (damaged, or another Windows account's); the next `save` replaces it.
+- `failed`: it could not be read just now. Every `save` is answered `failed` until the next `open`, so what is there is
+  not lost to a plug-in that never saw it.
+
+An `open` without `record` is a host from before records: a plug-in sends it no `save`, which it would not know and
+would stop the plug-in for. A host from before `wait` and `after` ignores both: it sends at once and gives up after 15
+seconds. A plug-in saves when something changes and not at its `close`, where nothing but its own `close` is heard any
+more. How the record is kept on disk: `panel.md`, section 6.
+
+**A gauge** is an icon with up to two rings around it. `icon` is how many bytes of the payload are its picture (1 byte to 64
+KiB, at most 256 pixels a side); `rings`, the outer one first, each `{ value, level }`: 0 to 100, how far it is filled from the top clockwise, and
+`info`, `warning` or `error` for its colour; `text`, up to 64 characters on one line, what it says while the pointer is on it. No ring at all
+draws the icon faint: nothing is known. `badge`, up to 2 characters or none, tells it from another with the same icon, and `glow`, left out for none,
+says that something of it is over soon: `{ step, left, of, look }`, `step` 1 to 3, louder each; `left` of the `of` hours there were when it
+first asked to be seen; and `look`, `stripes` (the default, and what an unknown one is taken for), `crumble`, `dust`, `count` or `fuse`. What a ring counts is the plug-in's to say in the text.
+`card`, which a FinalTools from before it leaves for the `text`, says it one thing under another: `title`; `subtitle`, whose it is; up to 4 `lines`, each
+`{ left, right, ring, note }`, a limit, how much of it is left, the same as a bar when there is a `ring`, and when it starts anew; and `foot`. Each up to 64
+characters on one line. Where they stand: `panel.md`, section 5.
+
+**A strip** is one line for something that goes on beside what the person types, such as the music that plays
+(`ft_plugin_core::strip`). `picture` is how many bytes the payload has (up to 1 MiB; 0, and the plug-in's icon stands there); `title`;
+`detail` beside it; `text`, the second line, with `note`, a word before it. `progress`, `{ at, of, moves, seeks }` in milliseconds: the
+host counts on from `at` by its own clock while it `moves`, draws a bar when there is an end (`of`), and lets the person move it when it
+`seeks`. `lines`, up to 1,000 of `{ at, text }`, take the place of `text` from their moment of the progress on, so the words of a song are
+sent once and not line by line; an empty one gives the place back. `buttons`, up to 5 of `{ id, icon, label, strong, enabled }`; `icon` is one of
+the host's (`play`, `pause`, `stop`, `previous`, `next`, `close`, `check`, `add`; another is a dot). `choice`,
+`{ label, title, items }`: a capsule that opens a list of up to 64 of `{ id, title, detail, on, amount, buttons }`, where `amount` is
+`{ value, text }` in 1,000 steps and there are up to 2 buttons `{ id, label }`. A text has up to 200 characters on one line, a label or note 32. What
+the person did comes back as `strip` (`native.md`, section 3): `pressed { button }`, `sought { at }`, `item_pressed { item, button }`,
+`item_set { item, value, done }`, which is told while the amount is dragged too. Only what the last strip offers is told, and an older
+place of what is dragged gives way to a newer one. Where it stands: `panel.md`, section 5.
+
+**Block layouts.** A host advertising `hello.blocks` also accepts `strip { strip: { picture, layout } }`.
+Leave the old fields out. The SDK call is `host.blocks(layout, &[&cover, &other])`. It fills in `picture` (total bytes) and
+`layout.images` (the lengths in payload order). Image indices are zero-based. The first picture supplies the tint unless used as a mask.
+For an older host use `host.takes_blocks()`, then `host.takes_strip()` for the original form. Both forms still use API 2.
+Sending no strip clears either form.
+
+A layout has `height` in logical units, `root`, and optionally `images`, `progress`, `lines` and `edge`. Progress and
+lines share one clock, in milliseconds, as above. `edge: true` draws a thin progress track along the bottom of the frame.
+Each node has a `kind`, optional `width` (`"auto"`, `"fill"` or e.g. `{"fixed":72}`), optional `high` (0 for natural
+height), and optional `click` (`"open"`, `{"press":"id"}` or `{"toggle":"key"}`). A press sends `pressed`, open
+chooses the plug-in and a toggle is local. Keep each control's identity stable across updates.
+
+| Kind | Fields and behaviour |
+| --- | --- |
+| `row`, `column` | `children`, `gap` and `pad` (top, right, bottom, left, all zero by default). `align` across and `justify` along the row or column take `start`, `center` (default), `end`, `stretch` (space between children along the main axis). |
+| `divider`, `scroll` | A vertical rule, horizontal with `horizontal: true`. A scroll has an `id`, a viewport height and a column of `children`. |
+| `image`, `text` | An `index` cropped to cover the box. Single-line `text` with ellipsis and `style` of `title`, `strong`, `body`, `secondary`, `quiet`, `small` or `badge`. |
+| `icon`, `capsule` | An `icon` as above, also `mute`, `volume`, `minus`, `down`, `expand`, with optional `strong`, `disabled` and `mask` (picture index, only alpha is used). A capsule takes `text`. |
+| `slider` | `id`, `value` in 0–1000, optional `neutral`, `muted` and `wheel` (step, 0 disables). Sends `item_set` with that id as `item` and `done` on release. |
+| `progress`, `lines` | A bar with optional `remaining` or `times` (elapsed and total). One cue or, with `three`, the neighbouring cues too. `fallback` is a node for an empty interval. A seekable clock sends `sought` on release or a cue click. A change to `of` cancels a seek in progress and leaves other controls alone. |
+| `hover`, `view` | Two alternative nodes. The first chooses `idle` or `over` for the whole surface. A view has a `key`, `closed`, `open` and `reset_ms` after leaving. A `down` icon in a toggle points right while its view is open. Put sizing on the alternatives. |
+
+The host clamps height to 40–128. Limits are 1,024 nodes including alternate branches, depth 16 counting the root,
+200 characters per single-line string without control characters, 1,000 ordered cues, 86,400,000 ms, 640 units of fixed width,
+128 of height, gap or padding, and 16 encoded pictures totalling 1 MiB (64 KiB per mask).
+Slider and scroll ids and view keys are distinct across the tree. Ids use the panel id rules. Overruns are strip protocol errors.
+As with the original fields, a picture of no bytes, an unreadable one or one larger than 1,024 pixels on either side leaves just its box blank.
+An unreadable mask or one larger than 64 pixels on either side falls back to the built-in icon. The plug-in keeps running.
+An unknown kind occupies no space. There are no coordinates, negative margins, stacking, arbitrary colours, filters,
+animation controls, scripts, expressions or menus. **Add a block only when at least two kinds of plug-in need it.**
+
+A countdown (倒计时) can run to completion without another message.
+
+```json
+{"height":48,"progress":{"at":0,"of":60000,"moves":true},
+ "root":{"kind":"row","gap":12,"pad":[0,14,0,14],"children":[
+   {"kind":"text","text":"倒计时","style":"strong"},
+   {"kind":"progress","width":"fill","remaining":true}]}}
+```
+
+A download (下载进度) can send a new snapshot for each change. Here 420 of 1,000 units have arrived and the clock stays still.
+
+```json
+{"height":52,"progress":{"at":420,"of":1000},"edge":true,
+ "root":{"kind":"row","gap":8,"pad":[0,12,0,12],"children":[
+   {"kind":"text","text":"下载进度 · archive.zip","width":"fill"},
+   {"kind":"text","text":"42%","style":"strong"},
+   {"kind":"capsule","text":"取消","click":{"press":"cancel"}}]}}
+```
 
 **An address** is read by `ft_plugin_core::url::parse`, the one parser in the program (the update module sends its own
-requests through it), and must be `https://`, a host by the manifest's rules in lower case, no port written, no
+requests through it), and must be `https://`, a host name in lower case, no port written, no
 user name, no fragment (`#` never goes on the wire and parsers differ on where the host ends before it), and a path
 and query of RFC 3986's printable characters only: no `\`, no space, no control character, nothing outside ASCII,
-at most 2,048 characters. The host is compared with the manifest's `net` list byte for byte; `Action::Http` carries
-the parsed address beside the text so the request goes to the host that was checked. **Redirects are not followed
+at most 2,048 characters. `Action::Http` carries
+the parsed address beside the text so the request goes to the host that was read there. **Redirects are not followed
 on their own**: the program sends the request with automatic redirects off, answers the plug-in with the `3xx` it
-got, and the plug-in may ask again for the new address, which is checked like any other. A listed host that
-resolves to a private or loopback address is the manifest reviewer's concern, not the host's.
+got, and the plug-in may ask again for the new address, which is checked like any other.
 
 **Headers** a plug-in sets are token names and printable ASCII values, at most 32 of them, and never the ones that
 name the host, frame the request or carry the person's cookies (`protocol::BLOCKED_HEADERS`): `Host`,
 `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Upgrade`, `TE`, `Trailer`, `Expect`, `Cookie`,
 `Cookie2`, and any `Proxy-*`; the comparison is without regard to letter case.
 
-**Permission refusals are answers, not faults**: a `read` without `files: read`, or an `http` to an unlisted host,
-is answered with `refused`, so the plug-in can tell the person why nothing happened. A **fault** is a message the
-host will not act on at all (a tree over its limits, a bad file name, a non-`https` address, a header outside
+**`refused`** is an outcome API 1 answered with for want of a permission. It stays in the types and is not sent any more.
+A **fault** is a message the host will not act on at all (a tree over its limits, a bad file name, a non-`https` address, a header outside
 printable ASCII, a payload where none belongs or none where one does; `FromPlugin::check`); a plug-in with a fault
-is stopped, as one that traps is.
+is ended, and its panel closes.
 
 **Serialisation: one JSON object per message**, framed by `wire` as a 4-byte little-endian length, the JSON, then
 the payload (the rest of the frame). JSON because the manifest and every settings file of the program are JSON
@@ -152,7 +267,7 @@ tighten under its memory limit.
 
 ## 4. The interface tree
 
-A plug-in describes a tree of components; `ft-ui` draws it (PR 2) with the program's own components in the person's
+A plug-in describes a tree of components; `ft-ui` draws it with the program's own components in the person's
 theme; the plug-in says nothing about colour, size or font. Each component has an id the plug-in chooses (1 to 64 of
 ASCII letters, digits, `.`, `_`, `-`), unique in the tree; a list's rows have ids unique within the list, a row's
 buttons ids unique on the row, so events name a path rather than making a plug-in invent a unique id per row button.
@@ -161,229 +276,168 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | --- | --- | --- |
 | `column`, `row` | `children` | |
 | `text` | `text`, `style` (`body`, `title`, `hint`) | |
-| `button` | `label`, `enabled` (default on) | `clicked { id }` |
+| `button` | `label`, `enabled` (default on), `strong` (default off): filled with the accent, for what Enter in the input box does, or for the one of several that is on, which has nothing to do and so is not `enabled` | `clicked { id }` |
 | `text_field` | `value`, `placeholder` (one line each), `masked` (default off, left out when off: for a secret such as a service key, the host draws a dot per character and the text cannot be copied or cut out of the field; the plug-in still gets the value in its events) | `changed { id, value }` on each edit; `submitted { id, value }` on Enter |
-| `drop_zone` | `label`, `accept` (extensions, lower case, no dot; empty takes any), `multiple` | `dropped { id, files: [{ file, name, size }] }`, only the accepted files; one file when `multiple` is off |
+| `drop_zone` | `label`, `accept` (extensions, lower case, no dot; empty takes any), `multiple`, `slim` (default off: one line high) | `dropped { id, files: [{ file, name, size }] }`, only the accepted files; one file when `multiple` is off |
 | `list` | `rows: [{ id, icon?, title, subtitle, right, buttons: [{ id, label }] }]` (up to 1,000 rows, 4 buttons a row) | `row_clicked { list, row }`, `row_button { list, row, button }` |
 | `progress` | `value` 0 to 1, or none for a bar that only moves | |
-| `picture` | `picture` (`{ source: "file", file }` for a dropped file, which the host reads itself, or `{ source: "sent", picture }` for one the plug-in sent), `caption` | |
+| `slider` | `value`, `min` (default 0), `max` (default 100), `step` (default 1), all whole numbers of 32 bits; `shown` (default off: the number is written at the right, with `unit` after it), `unit` (8 characters, one line), `enabled` (default on), `sounds` (for the volume of something that can be heard, 0 to 100: how much of what the volume lets through it is now, 0 while it is silent; the host moves smoothly from one to the next, so ten trees a second are plenty), `muted` (default off: the volume is kept and can be set, but nothing is heard) | `slid { id, value, done }`: `done` is false while the person drags, true once they let go and for each key |
+| `choice` | `label`, `options: [{ id, label }]` (1 to 16), `chosen` (an option's id, or empty), `enabled` (default on), `arrows` (default off: Left and Right in the input box are its while the caret is at the end of the text) | `chosen { id, option }` when another is chosen |
+| `select` | `label`, `options: [{ id, label }]` (1 to 200), `chosen` (an option's id, or empty), `placeholder` (what stands there while none is chosen), `enabled` (default on) | `chosen { id, option }` when another is chosen |
+| `toggle` | `label`, `on` (default off), `check` (default off: a box with a tick instead of a switch), `enabled` (default on) | `switched { id, on }`: what it is to be |
+| `text_area` | `value`, `placeholder`, `lines` (1 to 16 in sight, default 4) | `changed { id, value }` on each edit; `submitted { id, value }` on Ctrl+Enter, on a panel without `actions` |
+| `document` | `text` (up to 32,768 characters), formatted as below | `link_clicked { id, link }`: the address |
+| `actions` | `actions: [{ id, label, shortcut, enabled, danger }]` (1 to 24; `shortcut` empty or as below, `enabled` default on, `danger` default off) | `acted { id, action }` |
+| `dials` | `dials: [{ id, icon?, rings, title, subtitle, value, unit, level, label, note, lines, buttons, foot, pale }]` (1 to 5): cards about things of which a part is left (below) | `row_button { list, row, button }` for a button, the dial as the row |
+| `gallery` | `tiles: [{ id, picture?, label, state }]` (up to 200; `state` is `ready`, `busy` or `failed`), `columns` (1 to 8), `chosen` (a tile's id, or empty) | `tile_clicked { id, tile }` for a press, an arrow key that goes to the tile, and Enter |
+| `picture` | `picture` (`{ source: "file", file }` for a dropped file, which the host reads itself, or `{ source: "sent", picture }` for one the plug-in sent), `caption`, `large` (default off: for the picture the panel is about), `spots: [{ id, x, y, width, height, round }]` (up to 32, default none: places on it that are buttons, in parts of its own width and height from its top left corner; `round`, default off, is the ellipse in that box) | `spot_clicked { id, spot }` |
+| `icon` | `picture`, as above: a logo or a sign in a row, in its own colours, so the plug-in sends the one for the theme | |
+| `chat` | `who`, `faces`, `model`, `groups`, `open`, `waiting`, `turns`, `begins`, `busy`, `taken`: what of the panel is what of a talk (below) | |
 | `divider` | | |
+| `window` | `window` (the handle of a window of the plug-in's own process), `height` (units under the input row; with `large` in the manifest it is as high as that), `back` (default off: Esc is the plug-in's), `keys` (default off: every key but Alt+F4 is the plug-in's, and the box takes none). The whole tree alone: in another component it is a fault | `key { key, ctrl, alt, shift, win, held }` |
 
-Limits: 2,000 components, 16 deep, texts of 4,096 characters (a text field's value 65,536), control characters
-other than a line break refused everywhere and a line break refused in a text field. The plug-in replaces the whole
+**A component, once released, stays.** From the first release that has them, components, their fields and their events are
+only added to: none is taken away, renamed or made to mean something else, and a field added later has a default that
+does what was done before it. So a plug-in goes on working on every later FinalTools without being built again.
+`ft-plugin-core/tests/released.jsonl` holds one of each as it is on the wire, and a test reads every line; a line is added to it
+for what is new, and none is changed. The other way round, a plug-in made for a later FinalTools than the person has: a
+component of a `kind` this one does not know is drawn as a line that says so, a field it does not know is passed over, and
+the rest of the panel works.
+
+Limits: 2,000 components (each block of a document counts as one), 16 deep, texts of 4,096 characters (the value of a text
+field or a text area 65,536), control characters other than a line break refused everywhere and a line break refused in a
+text field. A line break is `\n` alone, both ways. The plug-in replaces the whole
 tree on each change: trees are a panel's worth, and a whole tree is simpler on both sides than a diff. The host keeps
-the caret and the text a person is typing in a text field whose `value` did not change between two trees, so a
+the caret and the text a person is typing in a text field or a text area whose `value` did not change between two trees, so a
 plug-in that redraws on every keystroke does not fight the person. An icon of a list row is a `picture` source too.
 
-## 5. The module ABI
+`entered { text }` is of no component: Enter in the input box, with the text there. It also follows the first `input` when
+the panel was opened with text after the keyword, so that `关键字 文字` and one Enter can be all it takes. The keywords `?` and
+`？` need no space after them: `?文字` is `? 文字`, unless the whole word is a keyword itself. Ctrl+Enter in the input window, with text in it and no panel open, opens the
+first plug-in that has one of the two as a keyword and gives it the whole text (less such a mark at its beginning), whatever row
+is selected or content attached; the end of the input row says so with the plug-in's name. With no such plug-in Ctrl+Enter
+is Enter. A plug-in that has
+a button for what is typed does here what the button does; one whose panel does not say what Enter does, does nothing. On a panel with `actions` Enter
+is the first action instead, and `entered` comes only at the opening.
 
-A plug-in is a core WebAssembly module for `wasm32-unknown-unknown`: no WASI, no component model (the engines'
-component support would bring more code than the whole of this; a core module with four exports is enough). The
-ABI is the frame of section 3 passed through the module's memory:
+**A window of the plug-in's own** is for what the components cannot draw. FinalTools puts it where the panel is and
+shows, moves and hides it (`panel.md`, section 5, says what the window has to be like); the plug-in makes it hidden, sends the
+tree once it can be seen, and draws. The box stays the person's to type in. `key` says a key pressed there that the box has no
+use for, in lower case (`up`, `pagedown`, `enter`, `space`, `f5`, `l`); `ctrl`, `alt`, `shift`, `win` and `held` are left out when off. `held`: the key repeats, which is
+told of those that move something alone. A plug-in in a host whose `hello` did not say `hosted` sends no such tree and shows its
+window itself.
 
-| The module exports | |
+A slider's `min` is under its `max`, its `value` between them and its `step` at least 1; anything else is a fault. The
+person can set `min` and each whole count of steps from it (the keys count from where the slider is), and always `max`,
+even where no step comes to it. The number follows the pointer without waiting for the plug-in, and a tree that comes while
+the person drags does not move the thumb, unless the slider no longer reaches it there, which ends the drag; afterwards it moves when the tree's `value` is another than the tree before said,
+like a text field's text. A `slid` that still waits for a busy plug-in gives way to a newer one of the same slider, so a
+plug-in that is slow is told fewer numbers, not late ones, and the last is always told, unless the slider meanwhile went,
+was disabled or no longer reaches it.
+
+A choice is for a few options the person should see all at once, instead of a button that goes on to the next one. A choice
+and a gallery mark what the tree says is chosen and nothing else, so a plug-in that takes the choice answers with a tree
+that has it, and one that does not leaves the old one marked. A select and a toggle do the same; a select is for more
+options than a choice has room for. An event for an option, a tile, a toggle, an action or a link the newest tree does not
+have, or has switched off, is not handed on; nor is one for a spot it does not have.
+
+**Dials** are cards about things of which a part is left, such as an allowance. In a card, from the top: up to two `rings`
+(each `{ value, level }`, as a gauge's, the outer one first) around `icon`, a picture source; `title`; `subtitle`; `value` with `unit`,
+the one number that counts, in the ring's red at `error`; `label`, what the number is of; `note`; up to 3 `lines`, each
+`{ left, right, level }`; up to 2 `buttons`, each `{ id, label, enabled, strong, glow }`; `foot`, in small letters. Every text may be empty and
+then takes no room. A line that is too long is cut off, so a plug-in breaks a long one itself. `strong` is for the one
+button the card is about, and `glow` says that what it offers is over soon, as on a gauge.
+`pale` (default off) draws the rings faint: what is known is old. No ring at all leaves the empty ways. A dial that has the
+same `id` in the same component of the next tree turns its rings from the old number to the new one. `stays` on the component (default off)
+is for a tree about one of the dials before it, such as a question: the panel keeps the height it had, and the cards fill it.
+
+`arrows` is for the one choice a person makes again and again as they type, such as whom a question goes to. The first enabled
+choice that has it gets the keys, before a slider does. An older FinalTools leaves them to the caret, so such a plug-in has an
+action for it too.
+
+A picture's spots are for a control that is a picture, such as a dial or a map. The plug-in draws what is there, and the host
+shows only where the pointer and the keyboard are. Where two lie over each other the later one is pressed. An older FinalTools
+shows the picture without them, so a plug-in that needs them asks for a FinalTools that has them.
+
+**A talk.** `chat` has nothing of its own to show. It names other components of the tree by their ids, and a panel that is
+`large` is then drawn as a talk with one of several (`panel.md`, section 2). Those components are drawn as they are anywhere else and
+their events are the same ones; so a plug-in puts it last, and a program before this one shows the panel without it, with one line that says something is for a later one.
+At most one in a tree. The parts it names stand in the column itself, not deeper in it, and the rows in the list at the side where there is one. A name of nothing, or of a component of another kind, and one component named twice are a fault.
+
+| Field | |
 | --- | --- |
-| `memory` | Its linear memory |
-| `ft_api() -> i32` | The host API it was built against; must equal `API`, checked at load before anything of the module runs: a module with a start function is refused at load, so nothing runs before this |
-| `ft_alloc(len: i32) -> i32` | A place for the host's next frame of `len` bytes. Good until `ft_handle` is called; the plug-in owns it again then |
-| `ft_handle(ptr: i32, len: i32)` | Handle the frame the host wrote at `ptr` (the place `ft_alloc` gave) |
+| `who` | The `choice` of whom to ask |
+| `faces` | One for each of its options, in their order: `{ option, picture, colours }`. `picture` is a square sign for a light ground; `colours` is `{ ground, lights, edge }`, each colour three numbers from 0 to 255: the ground, four lights that drift on it, four that run around the window while an answer comes. The program makes a ground or a light on which its texts could not be read lighter |
+| `model` | The `select` of the model, or empty |
+| `groups` | `[{ from, label }]` (up to 32), names over rows of the list at the side, in the rows' order; `from` is the first row under it |
+| `open`, `waiting` | The row of the talk that is shown, and those that are being answered. Without a list at the side these two and `groups` are empty |
+| `turns` | `[{ question, answer }]`, the oldest first: a `text`, and the ids of what is the answer. `question` is empty for what stands between two turns and nobody asked |
+| `begins` | Nothing was asked yet |
+| `busy` | The last turn is being answered |
+| `taken` | How many questions the plug-in took from the input box since the panel opened. With one more the program empties the box, unless something else was typed there since Enter or the first action was pressed; the plug-in is told of the empty box as of any other text |
 
-| The module imports, from the module `finaltools` | |
+**Actions.** What can be done on the panel, said once: at most one `actions` in a tree, wherever in it, and it is drawn in
+the bar at the bottom of the window, which does not scroll. The first action is the main one: a button, which Ctrl+Enter presses from
+anywhere and Enter from the input box. When there are more, all of them are in a menu, which Ctrl+K
+opens; one alone is its button and has no menu. So a person who knows one plug-in
+knows where to look in the next. A `shortcut` is `ctrl+` or `ctrl+shift+` and a lower-case letter or a digit, and does its
+action wherever the focus is; the keys that edit a text (Ctrl+A, C, X, V, Z, Y, Ctrl+Shift+Z), Ctrl+K and Ctrl+M
+are refused, and so is one shortcut for two actions. `danger` is for an action that takes something away for good.
+
+**A document's text** is written with a few marks, most of them Markdown's; it is not Markdown, and there is no HTML in it.
+- A line that starts with `# `, `## ` or `### ` is a heading, with `- ` an item, with `1. ` (any number) a numbered item, with
+  `> ` a quote; two spaces before an item put it one step in, three steps at most. `---` alone is a line across. Three
+  backticks, alone or with a word after them, begin and end code.
+- Any other line is text. A line break is kept, and an empty line ends the paragraph.
+- In a line: `**bold**`, `*slanted*`, `` `code` `` and `[words](https://address)`, stars with no space just inside them. A backslash before a mark makes it a
+  plain character, and so does leaving it open to the end of its line: no text is a fault for its marks.
+
+A picture between the texts is a `picture` between two documents. A press on a link tells the plug-in, which opens it, or
+does something else, as for any other event; links have no keys yet, so what matters should be an action too.
+
+## 5. The host: `ft-plugin-host`
+
+How the process is started, spoken with and ended is `native.md`, sections 3 and 4. `Host` has no file, network or screen
+call of its own: it turns the plug-in's messages into `Action`s the program carries out, and takes the program's answers
+back as messages.
+
+| `Host` | |
 | --- | --- |
-| `ft_send(ptr: i32, len: i32)` | One frame for the host, at `ptr` in the plug-in's memory, read before the call returns; the plug-in may reuse the bytes after |
-
-For each message the host calls `ft_alloc`, writes the frame, calls `ft_handle`. While `ft_handle` runs the plug-in
-calls `ft_send` for each frame it answers with, in the order the host is to act on them, and returns; the host
-collects the frames during the call, checks each (`wire::from_plugin`, then `FromPlugin::check`) and acts on them
-after `ft_handle` returned. Nothing happens between calls: a plug-in has no thread, no timer, no entry but
-`ft_handle`, and the host calls it from one thread (the program's thread for that plug-in, not the interface's;
-section 7). A trap, a frame the host cannot read, a message that fails the
-check, more than the host's number of frames in one call, or `ft_api` not equal to `API`, stops the plug-in: the
-panel closes and the instance is dropped.
-
-`ft-plugin-guest` is this ABI from the plug-in's side: a plug-in implements `Plugin::handle(message, payload,
-host)` and names its type with `plugin!(Type)`, which writes the three exports around one instance kept in a
-thread-local (a module has one thread); `Host::send` is the import. On a target other than `wasm32` the same crate
-puts the sent frames in a thread-local outbox, so a plug-in's logic is tested natively with `deliver` and `sent`,
-as `examples/plugins/echo` does. The echo plug-in is built with
-
-    cargo build -p ft-plugin-echo --release --target wasm32-unknown-unknown --target-dir target/plugins
-
-which the host crate's tests run themselves (section 6), so no `.wasm` is checked in. The target is installed with
-`rustup target add wasm32-unknown-unknown` on each toolchain the gate uses.
-
-## 6. The engine
-
-The plan named two candidates, `wasmi` (an interpreter) and `wasmtime` (a compiler, Cranelift, machine code at
-load). For the comparison both were put behind the same `Sandbox` trait in `ft-plugin-host`, each as a cargo
-feature, and the same example (`examples/measure.rs`, driven by `scripts/plugin-memory.ps1`) ran over both in a
-release build on 2026-12-19: the engine made, the echo plug-in loaded and opened, a 16 MiB file handed over and
-hashed by the plug-in (FNV-1a, a few instructions a byte), the session dropped, the engine dropped. Private bytes and
-working set are the process's, read from outside at each stop; the baseline is the same example built with no
-engine. Both passed `cargo deny` under `deny.toml` as it stands, from crates.io. The numbers are the median of three
-runs; the runs agreed within a few hundred KB. The comparison was a one-off: the `wasmtime` module, the feature
-switch and the no-engine build were removed once the choice was made, so of the table below only the `wasmi` column
-can be run again with the script as it stands (section 7, "Measuring"); the other two columns are the record of that
-day's runs.
-
-| | No engine | `wasmi` 2.0.6 | `wasmtime` 51.0.2 (`runtime`, `cranelift`, `std`) |
-| --- | --- | --- | --- |
-| Crates brought in | | 11 | about 100 |
-| Release example, size | 250 KB | 1,862 KB (+1.6 MB) | 12,934 KB (+12.7 MB) |
-| Private bytes at start | 1.0 MB | 1.0 MB | 1.0 MB |
-| Engine made, echo loaded and opened: private / working set | | 4.4 / 8.4 MB | 6.3 to 8.1 / 12.6 to 21.6 MB |
-| The same with a 16 MiB file inside the plug-in | | 19.9 / 24.9 MB | 22.8 to 24.6 / 29.0 to 38.0 MB |
-| Session dropped, engine kept | | 2.3 / 7.3 MB | 3.2 to 4.2 / 11.4 to 20.1 MB |
-| Engine dropped | | 2.1 / 6.2 MB | 3.2 / 11.2 to 20.1 MB |
-| First load and open (compile, instantiate, `Open`) | | 5 ms | 240 ms |
-| Hashing 16 MiB inside the plug-in | | 52 to 64 ms | 21 to 22 ms |
-| Hashing 64 MiB | | 216 to 264 ms | 87 ms |
-
-**`wasmi` is the engine.** On the three measures the plan asked for it wins each: a tenth of the size, about 2 MB
-less private memory with a plug-in open and 1 MB less at rest, and a load fifty times faster, which matters for a
-panel that is summoned by a keyword and dropped when it closes. What it gives up is speed inside the plug-in: on the
-one workload measured, a byte-at-a-time hash over 16 and 64 MiB, two and a half times slower than machine code.
-That is the measured fact; how a real plug-in's work compares (an image codec is not a hash loop) is for that
-plug-in's pull request to measure. Long work is not cut off for being long: fuel only slices a call so the host can
-look at it, and the bound is the time limit per message (section 7). The first such measure: TinyImg (the plug-in
-repository's head `52c144f`, release wasm, release host, default limits, 2026-12-19) compressing its test images
-took 3.2 s for `gradient.png` (282 KB to 123 KB), 3.3 s for `screenshot.png` (88 KB to 23 KB) and 2.1 s for
-`icon.png` (25 KB to 12 KB), the time of the one `file_read` call that hands the image over, two runs each agreeing
-within 0.1 s; under the earlier fixed allowance of 4,000,000,000 fuel per message, TinyImg's review found such
-images trapping for fuel. Should a
-plug-in ever need Cranelift's speed, the trait is where it would go back in.
-
-The file's bytes are in the plug-in's memory once: the program's buffer is moved into the frame, the frame is written
-into the module's memory, and both host copies are dropped before the call returns, which is why the 16 MiB file
-adds 15.5 MB and not 32 or 48. Dropping the session gives the module's memory back at once (phase 3), on both
-engines; what stays above the start is the allocator's retention, not the engine's.
-
-The debug build of `wasmi` needs its `auto-dispatch` feature: optimised, the interpreter dispatches by tail calls;
-unoptimised, LLVM does not make them sibling calls and the interpreter would recurse once per instruction and
-overflow a test thread's stack, so the feature switches debug builds to a loop. The host crate's tests run in debug.
-
-## 7. The host: `ft-plugin-host`
-
-The engine is behind a small trait (`engine::Sandbox`: `api`, `handle` a frame and give back the frames sent,
-`memory_bytes`); for the measurement above each candidate was a module of the same shape behind a cargo feature, and
-only `wasmi`'s is kept. Around it, `Session` is the sandbox's policy and the
-message loop, with no file, network or screen call of its own: it turns the plug-in's messages into `Action`s the
-program carries out and takes the program's answers back as messages, so all of it is tested in memory.
-
-| `Session` | |
-| --- | --- |
-| `open(engine, plugin, wasm, limits)` | Checks the manifest again (`Fault::Manifest`), loads the module under it, checks the exports and `ft_api`, sends `Open`; the actions are the first tree |
-| `open_with(engine, plugin, wasm, limits, stop)` | The same under a `Stop` the program already holds, so `ft_api` and `Open` can be ended too (`Fault::Trap(Trap::Cancelled)`) |
-| `stop_handle()` | A clone of the session's `Stop`, for the interface thread |
-| `input(text)`, `event(event)` | What the person typed after the keyword; a component used |
-| `drop_files(zone, files)` | Files dropped on a drop zone of the last tree: the zone's `accept` and `multiple` are applied here, the files taken are numbered, the paths kept in the session, and the `dropped` event sent with the numbers |
-| `file_read`, `written`, `http` | The program's answers, by request number; an answer to a request that is not open is ignored; a payload over the limit becomes `too_large`. `written` takes the path of the file as written (the session numbers it and tells the plug-in the number and the name) or the outcome that says why not |
-| `close()` | `Close` to the plug-in; the session is closed whatever it answers, and the program drops it, which drops the instance and its memory |
-| `tree()`, `picture(id)`, `file(id)`, `memory_bytes()` | What the drawing side needs |
+| `start(launch, limits, wake)` | Starts the program; `wake` is called from the host's threads whenever there is something for `next` |
+| `open(record)`, `close()` | The panel opens, with what is kept for the plug-in (without a record a `save` is answered `failed`); it closes, and the process goes on |
+| `input(text)`, `event(event)`, `theme(dark)` | What the person typed after the keyword; a component used; the theme |
+| `drop_files(zone, files)` | Files dropped on a drop zone of the last tree: the zone's `accept` and `multiple` are applied here, the files taken are numbered and told |
+| `file_read`, `written`, `http`, `saved` | The program's answers, by request number; one to a request that is not open is ignored |
+| `next()`, `due()` | The next thing the plug-in did, and when to look though nothing came |
+| `quit()`, `end(limit)`, `ender()` | Told to end; ended now; a handle that ends it from another thread and waits for it |
+| `at_work()`, `busy()` | Whether it is not done with what it was told; whether it is that or waits for an answer |
 
 | `Action` | The program |
 | --- | --- |
 | `Ui(tree)` | Draws it |
 | `Read { request, file, path }` | Reads the file and answers `file_read` |
 | `Write { request, name, bytes, beside }` | Writes next to `beside` or in Downloads, never over a file (section 3), with the mark of the web, and answers `written` |
-| `Http { request, method, url, target, headers, body }` | Sends it through the system HTTP the update module uses, to `target` (the address as `ft_plugin_core::url::parse` read it, its host already passed against the manifest's `net`), with automatic redirects off, and answers `http` |
+| `Http { request, method, url, target, headers, body, wait, after }` | Sends it through the system HTTP the update module uses, to `target` (the address as `ft_plugin_core::url::parse` read it), with automatic redirects off, once `after` is over, gives the server `wait` to answer, and answers `http` |
+| `Save { request, bytes }` | Keeps them as the plug-in's record, or forgets the record when there are none, and answers `saved` |
 | `Picture(id)` | Decodes the bytes `picture(id)` holds and shows them where the tree says |
-| `Reveal { path }` | Opens the file's folder with the file selected (`SHOpenFolderAndSelectItems`, or `explorer /select,`), never the file itself (no `ShellExecute` on it); the file is one the plug-in wrote through `Write`, and the session lets at most one through per program call, only in answer to an event |
+| `Reveal { path }` | Opens the file's folder with the file selected (`SHOpenFolderAndSelectItems`), never the file itself; it is one the plug-in wrote through `Write` |
 | `Notify { text, level }` | Shows the line |
-| `Close` | Closes the panel and drops the session |
+| `Close` | Closes the panel |
 
-Inside the loop, a `read` without `files: read`, a `write` without `files: write` and an `http` to a host the
-manifest does not list are answered `refused` by the session itself, in the same call, before the actions are
-returned; a `read` of an unknown number is `missing`. Each such answer is one more `ft_handle` call inside the same
-loop, so the loop is bounded in two ways: at most `replies_per_message` answers of the session's own per program
-call (a plug-in that meets each refusal with another request is stopped at the 65th, not fed for ever), and at most
-`bytes_per_message` bytes out of the plug-in per program call, summed over every `ft_handle` call the loop made.
-While the panel is closing (`close()`), only the plug-in's own `Close` is heard: a tree, a request or a picture sent
-then is dropped, not acted on. A fault (`Fault`: a trap, a frame that cannot be read, a message that fails its
-check, a request number still open used again, a `reveal` of a file the plug-in did not write or outside an event or
-a second in one call, too many or too
-large pictures, too many replies, too many bytes) stops the session: the call returns the fault, every later call
-returns `Stopped`, and the program drops the session and the panel. No plug-in is restarted on its own; the person
-summons it again.
-
-**Threads, fuel and time.** A `Session` is `Send`: the program runs each plug-in on a thread of its own and keeps the
-`Stop` from `stop_handle()` on the interface thread, so a plug-in at work never holds up drawing or typing. Every
-call into the module runs in slices of `fuel_per_slice` (wasmi's resumable calls: a slice that runs out pauses the
-call where it was). Between two slices the host checks the `Stop` and the message's time; if neither says stop, the
-call gets another slice and goes on, so the plug-in does nothing for it and long work is never cut off by fuel. The
-time is counted from the start of the program call (`open`, `input`, `file_read`...) and covers every call into the
-module that program call makes: for `open`, `ft_api` and `Open` together; for the others, the session's own answers
-inside it. Past `time_per_message` the call ends with `Fault::Trap(Trap::Time)`, and after `stop()` with
-`Fault::Trap(Trap::Cancelled)`, each at the end of the slice running then (or before the first, if the `Stop` was
-already used), and the session is stopped like after any trap; `open` reports these the same way, never as a load
-error. The
-panel closing while its plug-in is busy is `stop()` and then dropping the session; the person cancelling a long piece
-of work is the same, and the plug-in is summoned again. In a release build a slice of the default 100,000,000 is a
-few hundredths of a second: a spin under a one-second limit ended 3 to 70 ms after it (2026-12-19), and a loop of a
-billion rounds (some 5,000,000,000 fuel) finished in 5 s.
-
-**Limits** (`Limits`, settable by the program), each on something a plug-in could otherwise make the host spend
-without end:
+**Limits** (`Limits`, settable by the program), each on what a plug-in could otherwise make *this* program hold or wait for.
+What the plug-in uses itself is Windows' to say and the person's to see.
 
 | | Default | Bounds |
 | --- | --- | --- |
-| `wasm_bytes` | 32 MiB | The module itself: a larger one is not compiled (`LoadError::TooLarge`). Compiling is the host's own work, which no fuel slice or time limit reaches, so it is bounded by size, and it is not started for a plug-in whose `Stop` is already used. (wasmi's `EnforcedLimits` on the module's shape are left for the store's install check, PR 3.) |
-| `memory_bytes` | 512 MB | The module's linear memory; a growth past it traps |
-| `table_elements` | 10,000 | The module's function table; a `table.grow` past it traps (a table is not memory, and each element costs the host a pointer) |
-| `fuel_per_slice` | 100,000,000 | Not a bound but a rhythm: how much a call runs (about one unit per instruction) before the host looks at its `Stop` and its time, and gives it the next slice |
-| `time_per_message` | 120 s | One program call: `open` (`ft_api` and `Open` together), or any other with the session's own answers in it; past it `Trap::Time` |
-| `frames_per_message` | 64 | Frames one `ft_handle` call may send |
-| `frame_bytes` | 4 B + 1 MiB + 256 MiB | One frame, either way |
-| `bytes_per_message` | 4 B + 1 MiB + 256 MiB | All frames of one `ft_handle` call together, checked on the length before a byte is copied out of the module; and all frames of one program call together, across the session's own answers |
-| `replies_per_message` | 64 | Answers of the session's own (`refused`, `missing`) in one program call |
-| `picture_bytes` | 32 MiB | Every picture the session keeps for the plug-in, together; 64 pictures at most |
+| `time_to_start` | 30 s | From the start of the program to its `ready` |
+| `time_per_message` | 120 s | One message until its `done` |
+| `frame_bytes` | 4 B + 1 MiB + 256 MiB | One frame, either way. A payload over it that the program hands the plug-in is told as `too_large` |
+| `replies_per_message` | 64 | Answers of the host's own waiting for the plug-in (a request with no panel open, a file that is not there) |
+| `picture_bytes` | 32 MiB | Every picture kept for the plug-in, together; 64 pictures at most |
 
-The engine's limiter is wasmi's `StoreLimits` on the one memory, one table and one instance a module may have, with
-`trap_on_grow_failure`; a start function is not allowed (`allow_start_fn(false)`), so the first code of the module
-to run is its `ft_api`. The frame limit also bounds what the program hands the plug-in (a file, a body): over it,
-the plug-in is told `too_large` instead.
+A plug-in past one of them, or with a fault (section 3), is ended with everything it started. None is started again on its
+own while it has only a panel; the person summons it again.
 
-**Tests.** `ft-plugin-host`'s `tests/echo.rs` builds the echo plug-in for `wasm32-unknown-unknown` (into
-`target/plugins`, its own target directory, so the test's own cargo lock is not in the way) and runs it on every
-engine compiled in: the panel opens, typed text is echoed, two dropped files are asked to be read and shown with
-their sizes, a read answered with bytes shows the count and the hash, a `missing` answer gives a notice, a row
-button removes a row and 清空 empties the list, `Close` closes; the drop zone's filter and an unknown zone; the
-refusals (no `files: read`, no `files: write`, a host not listed) answered by the session and the same requests
-granted under a manifest that allows them, with the write's `beside` path; a picture kept; a trap, a bad tree, a
-flood of frames, a repeated request each stopping the plug-in; a spin stopped by the time limit and a growth stopped by the
-memory limit, both followed by `Stopped`; a module that is not WebAssembly and the empty module refused at load;
-a 4 MiB file handed over whole and `too_large` when the frame limit is lower. `tests/sandbox.rs` is the security
-review's findings as regression tests: the refusal loop stopped by the reply budget (with `files: read` missing,
-with a missing file, with an unlisted host, and while closing), the per-call byte budget over 64 pictures of 1 MiB
-from an 8 MiB plug-in and the same budget summed across a program call, the pictures' byte budget and count, the
-manifest checked again at `open`, only `Close` heard while closing, `reveal` of a written file and of anything else
-(and a written file's number not readable), `reveal` only in answer to a click and once per click, a module over
-`wasm_bytes` and a stopped plug-in not compiled, and, with modules written byte by byte in the test (the echo plug-in
-cannot be these), a start function refused before it runs, a `table.grow` of forty million elements stopped by the
-table limit, the limit holding across calls, and a table declared past it refused at load. The checks of names,
-headers and addresses (device names, blocked extensions, blocked headers, the address forms of the review) are unit
-tests of `ft-plugin-core`. Long work has its own three: two million rounds of a hash in slices of a hundred
-thousand fuel units finishing, a spin ended by the time limit, and the echo plug-in spinning on a thread of its own
-while the test's main thread goes on, then ended by `Stop` from that thread; and starting has three: a `Stop` used
-before `open` and one used while a module's `ft_api` spins, both `Fault::Trap(Trap::Cancelled)`, and a spin in
-`ft_api` or in `Open` ended by the time limit. The echo plug-in's own logic and the guest glue have native tests too.
+## 6. Set aside
 
-**Measuring.** `cargo build --release -p ft-plugin-host --example measure`, then
-`scripts/plugin-memory.ps1 -Exe target/release/examples/measure.exe -MiB 16`: the script starts the example, which
-stops between phases, and reads its private bytes and working set at each; this reproduces the `wasmi` column of
-section 6 (the `wasmtime` and no-engine columns were the one-off comparison of section 6 and cannot be run again from
-this tree). The program itself does not show a panel yet (PR 2), so the three points of the plan (no plug-in, the
-echo panel open, the panel closed) are the example's phases 0, 2 and 3 of a release build of the host; the same
-script will run against the program once PR 2 lands.
-
-## 8. Set aside
-
-- Drawing the tree and the panel under the input row, the keyword in the session, the file actions on Windows: PR 2
-  (`panel.md`), and the HTTP action through the update module's WinHTTP (`panel.md`, section 6). The file dialogs:
-  still to come.
-- The store, installation into the data folder, the installed page, changing a plug-in's keywords: PR 3.
-- A plug-in's settings of its own (an API key for a cloud service): the first official plug-in's pull request says
-  how; the manifest has no field for it yet.
-- A plug-in kept loaded between summons, or running in the background: the ruling is one instance per panel, dropped
-  when the panel closes.
-- The component model and WASI: not needed by the ABI; a plug-in links no system interface.
+- Choosing files through a file dialog: still to come.

@@ -2,6 +2,7 @@
 //!
 //! Ids are stable: the pinned and recent lists, learning and `actions.json` store them.
 
+use ft_common::lang::Text;
 use crate::action::Power;
 use crate::content::{FileKind, Rule, TextForm};
 use crate::search::SEARCH_TEXT_LIMIT;
@@ -22,6 +23,10 @@ pub enum Named {
     ColorPicker,
     /// 04-preferences' 加入不呼出名单 (its REQ-422): the origin window's program goes on the do-not-summon list.
     NoSummonAdd,
+    /// 11-notes' 笔记 (its REQ-1101): its window, on the note it was left at.
+    Notes,
+    /// 11-notes' 新建笔记 (its REQ-1102): its window, with an empty note to type in.
+    NewNote,
     /// 04-preferences' 退出 (its REQ-407): the one close path of the program.
     Quit,
     /// 04-preferences' 设置 (its REQ-401 way 1): opens the settings window. Never switched off (its SAFE-401).
@@ -32,94 +37,137 @@ pub enum Named {
 pub struct NamedRow {
     pub action: Named,
     pub id: &'static str,
-    /// The first Chinese name the spec gives.
-    pub display: &'static str,
-    /// Every lookup name, the display name first: the spec's Simplified Chinese and English names, then
-    /// Traditional Chinese ones.
+    /// The first Chinese and the first English name the spec gives.
+    pub display: Text,
+    /// Every lookup name: the spec's Simplified Chinese and English names, then Traditional Chinese ones.
+    /// [`NamedRow::lookup`] has them with the display name first.
     pub names: &'static [&'static str],
     /// REQ-311: a confirm step comes before it runs, from every place it can be run (SAFE-301).
     pub confirm: bool,
 }
 
 /// In the order of [`Named`].
-pub static NAMED: [NamedRow; 13] = [
+pub static NAMED: [NamedRow; 15] = [
     NamedRow {
         action: Named::Lock,
         id: "lock",
-        display: "锁屏",
+        display: Text::new("锁屏", "Lock Screen"),
         names: &["锁屏", "锁定屏幕", "Lock Screen", "鎖屏", "鎖定螢幕"],
         confirm: false,
     },
-    NamedRow { action: Named::Sleep, id: "sleep", display: "睡眠", names: &["睡眠", "Sleep"], confirm: false },
+    NamedRow { action: Named::Sleep, id: "sleep", display: Text::new("睡眠", "Sleep"), names: &["睡眠", "Sleep"], confirm: false },
     NamedRow {
         action: Named::SignOut,
         id: "sign-out",
-        display: "注销",
-        names: &["注销", "退出登录", "Sign Out", "Log Off", "登出", "註銷"],
+        display: Text::new("注销", "Sign Out"),
+        names: &["注销", "退出登录", "Sign Out", "Log Off", "Log Out", "Logout", "退出登入", "登出", "註銷"],
         confirm: true,
     },
     NamedRow {
-        action: Named::Restart,
-        id: "restart",
-        display: "重启",
-        names: &["重启", "Restart", "Reboot", "重新啟動", "重啟"],
-        confirm: true,
+        action: Named::Restart, id: "restart", display: Text::new("重启", "Restart"), names: &["重启", "Restart", "Reboot", "重新启动", "重新啟動", "重啟"], confirm: true
     },
     NamedRow {
         action: Named::ShutDown,
         id: "shut-down",
-        display: "关机",
-        names: &["关机", "Shutdown", "關機"],
+        display: Text::new("关机", "Shutdown"),
+        names: &["关机", "Shutdown", "Power Off", "关闭电脑", "關閉電腦", "關機"],
         confirm: true,
     },
     NamedRow {
         action: Named::ClearUsageHistory,
         id: "clear-usage-history",
-        display: "清空使用历史",
-        names: &["清空使用历史", "Clear History", "清空使用歷史", "清空使用紀錄"],
+        display: Text::new("清空使用历史", "Clear History"),
+        names: &[
+            "清空使用历史",
+            "Clear History",
+            "清空使用记录",
+            "清除使用历史",
+            "清除使用歷史",
+            "清除使用紀錄",
+            "清除使用記錄",
+            "清空使用歷史",
+            "清空使用紀錄",
+        ],
         confirm: true,
     },
     NamedRow {
         action: Named::WindowInfo,
         id: "window-info",
-        display: "窗口信息",
+        display: Text::new("窗口信息", "Window Info"),
         names: &["窗口信息", "Window Info", "視窗資訊", "窗口資訊"],
         confirm: false,
     },
     NamedRow {
         action: Named::ClipboardHistory,
         id: "clipboard-history",
-        display: "剪贴板历史",
+        display: Text::new("剪贴板历史", "Clipboard History"),
         names: &["剪贴板历史", "Clipboard History", "剪貼簿歷史", "剪貼板歷史"],
         confirm: false,
     },
     NamedRow {
         action: Named::Screenshot,
         id: "screenshot",
-        display: "截图",
-        names: &["截图", "截屏", "Screenshot", "截圖", "螢幕截圖"],
+        display: Text::new("截图", "Screenshot"),
+        names: &["截图", "截屏", "Screenshot", "屏幕截图", "截圖", "螢幕截圖"],
         confirm: false,
     },
     NamedRow {
         action: Named::ColorPicker,
         id: "color-picker",
-        display: "取色",
-        names: &["取色", "屏幕取色", "Color Picker", "螢幕取色"],
+        display: Text::new("取色", "Color Picker"),
+        names: &["取色", "屏幕取色", "Color Picker", "颜色选择器", "顏色選擇器", "吸管", "Eyedropper", "螢幕取色"],
         confirm: false,
     },
     NamedRow {
         action: Named::NoSummonAdd,
         id: "no-summon-add",
-        display: "加入不呼出名单",
+        display: Text::new("加入不呼出名单", "Add to Do-Not-Summon List"),
         names: &["加入不呼出名单", "Add to Do-Not-Summon List", "加入不呼出名單"],
         confirm: false,
     },
-    NamedRow { action: Named::Quit, id: "quit", display: "退出", names: &["退出", "退出 FinalTools", "Quit", "Exit"], confirm: false },
+    NamedRow {
+        action: Named::Notes,
+        id: "notes",
+        display: Text::new("笔记", "Notes"),
+        names: &["笔记", "备忘录", "Notes", "筆記", "備忘錄"],
+        confirm: false,
+    },
+    NamedRow {
+        action: Named::NewNote,
+        id: "new-note",
+        display: Text::new("新建笔记", "New Note"),
+        names: &["新建笔记", "New Note", "新增筆記", "新建筆記"],
+        confirm: false,
+    },
+    NamedRow {
+        action: Named::Quit,
+        id: "quit",
+        display: Text::new("退出 FinalTools", "Quit FinalTools"),
+        names: &["退出 FinalTools", "Quit FinalTools", "Exit FinalTools", "退出", "Quit", "Exit"],
+        confirm: false,
+    },
     NamedRow {
         action: Named::Settings,
         id: "settings",
-        display: "设置",
-        names: &["设置", "偏好设置", "Settings", "Preferences", "設定", "偏好設定", "設置", "偏好設置"],
+        display: Text::new("FinalTools 设置", "FinalTools Settings"),
+        names: &[
+            "FinalTools 设置",
+            "FinalTools Settings",
+            "FinalTools 設置",
+            "FinalTools 設定",
+            "FinalTools 偏好设置",
+            "FinalTools 偏好設置",
+            "FinalTools 偏好設定",
+            "FinalTools Preferences",
+            "设置",
+            "偏好设置",
+            "Settings",
+            "Preferences",
+            "設定",
+            "偏好設定",
+            "設置",
+            "偏好設置",
+        ],
         confirm: false,
     },
 ];
@@ -133,15 +181,19 @@ pub enum ContentKind {
     WebSearch,
     CopyPath,
     OpenInTerminal,
+    SaveAsNote,
 }
+
+/// The largest text that can be a note (11's REQ-1115), as [`Rule::Whole`] counts it.
+pub const NOTE_TEXT_LIMIT: usize = 1_048_576;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContentRow {
     pub kind: ContentKind,
     pub id: &'static str,
     /// For web search, the switch's label; each engine's action shows as 用〈名称〉搜索.
-    pub display: &'static str,
-    /// Lookup names, the display name first. A web search action is also found by its engine's name and its
+    pub display: Text,
+    /// Lookup names; [`crate::offer::ContentAction::names`] has them with the display name first. A web search action is also found by its engine's name and its
     /// template's lookup name.
     pub names: &'static [&'static str],
     /// The action appears when any one holds.
@@ -149,33 +201,34 @@ pub struct ContentRow {
 }
 
 /// In the order of [`ContentKind`], which is the order they show in: REQ-301's section 2 (the two recognizers,
-/// in the fixed order REQ-320 asks for), then its section 3 (web search), then the file actions.
-pub static CONTENT: [ContentRow; 5] = [
+/// in the fixed order REQ-320 asks for), then its section 4 (web search), then the file actions, which never meet a text,
+/// and its section 5 (save as note), which is always the last.
+pub static CONTENT: [ContentRow; 6] = [
     ContentRow {
         kind: ContentKind::OpenUrl,
         id: "open-url",
-        display: "打开网址",
-        names: &["打开网址", "Open URL", "開啟網址"],
+        display: Text::new("打开网址", "Open URL"),
+        names: &["打开网址", "Open URL", "打开链接", "開啟連結", "打開網址", "開啟網址"],
         rules: &[Rule::Text { chars: 1..=usize::MAX, form: TextForm::Url }],
     },
     ContentRow {
         kind: ContentKind::GoToPath,
         id: "go-to-path",
-        display: "前往路径",
+        display: Text::new("前往路径", "Go to Path"),
         names: &["前往路径", "Go to Path", "前往路徑"],
         rules: &[Rule::Text { chars: 1..=usize::MAX, form: TextForm::Path }],
     },
     ContentRow {
         kind: ContentKind::WebSearch,
         id: "web-search",
-        display: "网页搜索",
-        names: &["网页搜索", "Web Search", "網頁搜尋"],
+        display: Text::new("网页搜索", "Web Search"),
+        names: &["网页搜索", "Web Search", "網頁搜索", "網頁搜尋"],
         rules: &[Rule::Text { chars: 1..=SEARCH_TEXT_LIMIT, form: TextForm::Any }],
     },
     ContentRow {
         kind: ContentKind::CopyPath,
         id: "copy-path",
-        display: "复制路径",
+        display: Text::new("复制路径", "Copy Path"),
         names: &["复制路径", "Copy Path", "複製路徑"],
         rules: &[
             Rule::Files { count: 1..=usize::MAX, kind: FileKind::Any, extensions: &[] },
@@ -185,12 +238,19 @@ pub static CONTENT: [ContentRow; 5] = [
     ContentRow {
         kind: ContentKind::OpenInTerminal,
         id: "open-in-terminal",
-        display: "在终端打开",
+        display: Text::new("在终端打开", "Open in Terminal"),
         names: &["在终端打开", "Open in Terminal", "在終端機開啟", "在終端機打開", "在終端打開"],
         rules: &[
             Rule::Files { count: 1..=1, kind: FileKind::Any, extensions: &[] },
             Rule::Window { file_manager: true, programs: &[] },
         ],
+    },
+    ContentRow {
+        kind: ContentKind::SaveAsNote,
+        id: "save-as-note",
+        display: Text::new("存为笔记", "Save as Note"),
+        names: &["存为笔记", "Save as Note", "存為筆記"],
+        rules: &[Rule::Whole { bytes: NOTE_TEXT_LIMIT }],
     },
 ];
 
@@ -230,13 +290,33 @@ impl Named {
             | Named::Screenshot
             | Named::ColorPicker
             | Named::NoSummonAdd
+            | Named::Notes
+            | Named::NewNote
             | Named::Quit
             | Named::Settings => None,
         }
     }
 }
 
+/// Every lookup name, first the display name in the language it shows in now (REQ-442).
+fn lookup(display: Text, names: &'static [&'static str]) -> impl Iterator<Item = &'static str> {
+    let display = display.s();
+    std::iter::once(display).chain(names.iter().copied().filter(move |n| *n != display))
+}
+
+impl ContentRow {
+    /// Every lookup name, the display name first.
+    pub fn lookup(&self) -> impl Iterator<Item = &'static str> + use<> {
+        lookup(self.display, self.names)
+    }
+}
+
 impl NamedRow {
+    /// Every lookup name, the display name first.
+    pub fn lookup(&self) -> impl Iterator<Item = &'static str> + use<> {
+        lookup(self.display, self.names)
+    }
+
     /// Its first English lookup name.
     pub fn english(&self) -> &'static str {
         self.names.iter().copied().find(|n| n.is_ascii()).expect("every named action has an English name (REQ-308)")

@@ -1,0 +1,43 @@
+# cleanroom-ai Rust pack v2. Install as .github/workflows/cleanroom-diff.yml.
+# The workflow, the gate scripts and the policy all come from one commit: the
+# commit this workflow file was read from (github.workflow_sha).
+name: cleanroom-diff
+on:
+  pull_request_target:            # workflow and gate scripts come from the base repo, not from the PR
+    branches: [main]              # must be the default branch
+    types: [opened, synchronize, reopened, edited]
+permissions:
+  contents: read                  # no secrets, no caches, no write scopes anywhere in this workflow
+concurrency:
+  group: cleanroom-diff-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+env:
+  PR: ${{ github.event.pull_request.number }}
+  BASE_SHA: ${{ github.workflow_sha }}                   # the commit this workflow came from; check it out
+  EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }} # logged for comparison only
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}   # check exactly this commit
+  GIT_LFS_SKIP_SMUDGE: "1"
+  CLEANROOM_CARGO_ROOT: "."       # directory of the workspace root Cargo.toml, relative to the repo root
+
+jobs:
+  cleanroom-diff:                 # reads git objects only; nothing from the PR is checked out or run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          fetch-depth: 0
+      - name: Fetch the PR head, check it against the event and check that it contains the base
+        id: fetch
+        run: |
+          echo "workflow commit ${BASE_SHA}; event pull_request.base.sha ${EVENT_BASE_SHA}"
+          .github/cleanroom/fetch-pr.sh "$PR" "$BASE_SHA" "$HEAD_SHA"
+      - name: diff-scan
+        run: .github/cleanroom/diff-scan.sh "$BASE_SHA" "$HEAD_SHA"
+      - name: gap-gate
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+        run: .github/cleanroom/gap-gate.sh "$HEAD_SHA"
+      - name: lock-delta
+        if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
+        run: .github/cleanroom/lock-delta.sh "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_STEP_SUMMARY"

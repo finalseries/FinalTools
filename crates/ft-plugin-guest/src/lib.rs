@@ -1,169 +1,265 @@
-//! The plug-in side of the ABI (`docs/08-plugins/design.md`, section 6). A plug-in is a core WebAssembly module for
-//! `wasm32-unknown-unknown`, no WASI, that exports:
+//! What a plug-in is written with (`docs/08-plugins/native.md`, section 3). It is a Windows program whose `main` is [`run`]
+//! with a type that implements [`Plugin`]: this crate reads what FinalTools says, hands it over one message at a time, and
+//! gives the way back, [`Host`], or [`Remote`] for a thread. Beside that the program is the author's own: its threads, its
+//! windows, its files.
 //!
-//! - `memory`: its linear memory;
-//! - `ft_api() -> i32`: the host API it was built against ([`ft_plugin_core::API`]);
-//! - `ft_alloc(len: i32) -> i32`: a place for the host to write the next frame of `len` bytes; good until `ft_handle`;
-//! - `ft_handle(ptr: i32, len: i32)`: handle the frame the host wrote at the place `ft_alloc` gave.
-//!
-//! and imports, from the module `finaltools`:
-//!
-//! - `ft_send(ptr: i32, len: i32)`: one frame for the host, read before the call returns.
-//!
-//! Every frame is [`ft_plugin_core::wire`]'s. The host writes a `ToPlugin` frame into the plug-in's memory and calls
-//! `ft_handle`; while it runs the plug-in calls `ft_send` for each `FromPlugin` frame it has, in the order the host is
-//! to act on them, and returns. Nothing happens between calls: a plug-in has no thread, no timer and no entry but
-//! `ft_handle`. A trap, a frame the host cannot read, or a message that fails `FromPlugin::check` stops the plug-in.
-//!
-//! A plug-in implements [`Plugin`] and names the type with [`plugin!`], which writes the exports around one instance
-//! of it. On a target other than `wasm32`, `ft_send` goes to a thread-local outbox instead ([`sent`]), so a plug-in's
-//! logic can be tested natively with [`deliver`].
+//! In a test there is no FinalTools. [`deliver`] hands a message over and [`sent`] gives what came back.
 
-use std::cell::RefCell;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use ft_plugin_core::protocol::{FileId, FromPlugin, Level, ToPlugin};
+use ft_plugin_core::protocol::{FileId, FromPlugin, Gauge, Level, RequestId, ToPlugin};
+use ft_plugin_core::strip::{Act, Strip};
 use ft_plugin_core::ui::Tree;
 use ft_plugin_core::wire;
 
 pub use ft_plugin_core as core;
 
-/// What a plug-in does with each message. One instance lives from `Open` to `Close`.
+#[cfg(windows)]
+mod process;
+#[cfg(windows)]
+pub use process::{outlive, run};
+
+/// What a plug-in does with each message. One instance lives as long as the process, through every `Open` and `Close` of
+/// its panel.
 pub trait Plugin: Default {
-    /// `payload` is the frame's payload: a file's bytes after a `Read`, an HTTP body after an `Http`, empty otherwise.
+    /// `payload` is the frame's payload: the record with an `Open` that has one, a file's bytes after a `Read`, an HTTP
+    /// body after an `Http`, what a tool gave after a `Tool`, empty otherwise.
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host);
+
+    /// The process runs, and nothing was asked of it yet: for a background plug-in FinalTools may just have started. The time
+    /// for the first [`Remote::gauges`] and the first [`Remote::strip`].
+    fn started(&mut self, _host: &mut Host) {}
+
+    /// The person changed the theme. For a plug-in with a window of its own; a panel's colours are the host's.
+    fn theme(&mut self, _dark: bool, _host: &mut Host) {}
+
+    /// The input window came up with this plug-in's gauges ([`Remote::gauges`]) or its strip ([`Remote::strip`]). What they show may be old by now:
+    /// a thread sees to that, and sends them again.
+    fn shown(&mut self, _host: &mut Host) {}
+
+    /// The person did this on the plug-in's strip ([`Remote::strip`]). What it changes is sent with the next strip.
+    fn strip(&mut self, _act: Act, _host: &mut Host) {}
+
+    /// The process ends when this returns, and soon in any case.
+    fn quit(&mut self, _host: &mut Host) {}
 }
 
-/// The plug-in's way back to the host: every method sends one frame.
+/// The plug-in's way back to the host while it handles a message: everything a [`Remote`] does.
 #[derive(Debug, Default)]
 pub struct Host {
-    _private: (),
+    remote: Remote,
 }
 
 impl Host {
-    pub fn send(&mut self, message: &FromPlugin, payload: &[u8]) {
-        send_frame(&wire::encode(message, payload));
+    /// The way back for a thread of the plug-in's own, good as long as the process. What it sends with no panel open is
+    /// dropped, but for a notice. What it sends once the plug-in is handling the next `Open` is that panel's, so a thread
+    /// that worked for the one before is to stop at its `Close`.
+    pub fn remote(&self) -> Remote {
+        self.remote.clone()
+    }
+}
+
+impl Deref for Host {
+    type Target = Remote;
+
+    fn deref(&self) -> &Remote {
+        &self.remote
+    }
+}
+
+/// The way back to the host: every method that sends, sends one frame.
+#[derive(Clone, Debug, Default)]
+pub struct Remote {
+    way: Way,
+}
+
+#[derive(Clone, Debug)]
+enum Way {
+    #[cfg(windows)]
+    Process(Arc<process::Link>),
+    /// To [`sent`] on the thread this was made on, from whichever thread sends.
+    Test(Arc<Outbox>),
+}
+
+type Outbox = Mutex<Vec<Vec<u8>>>;
+
+impl Default for Way {
+    fn default() -> Way {
+        Way::Test(OUTBOX.with(Arc::clone))
+    }
+}
+
+impl Remote {
+    pub fn send(&self, message: &FromPlugin, payload: &[u8]) {
+        let frame = wire::encode(message, payload);
+        match &self.way {
+            #[cfg(windows)]
+            Way::Process(link) => link.send(&frame),
+            Way::Test(outbox) => outbox.lock().unwrap_or_else(PoisonError::into_inner).push(frame),
+        }
     }
 
     /// The whole interface, replacing the one before.
-    pub fn ui(&mut self, tree: Tree) {
+    pub fn ui(&self, tree: Tree) {
         self.send(&FromPlugin::Ui { tree }, &[]);
     }
 
-    pub fn notify(&mut self, text: &str, level: Level) {
+    pub fn notify(&self, text: &str, level: Level) {
         self.send(&FromPlugin::Notify { text: text.to_string(), level }, &[]);
     }
 
     /// 打开所在文件夹 for a file this plug-in wrote, by the number `Written` gave. Only while handling an event, once
-    /// per message: the host stops a plug-in that sends it otherwise.
-    pub fn reveal(&mut self, file: FileId) {
+    /// for each: the host passes over any other.
+    pub fn reveal(&self, file: FileId) {
         self.send(&FromPlugin::Reveal { file }, &[]);
     }
 
-    pub fn close(&mut self) {
+    /// Keeps `record` for this plug-in's next `Open`, replacing the one before; empty forgets it. Answered with
+    /// `Failed` when `Open` carried no `record`.
+    pub fn save(&self, request: RequestId, record: &[u8]) {
+        self.send(&FromPlugin::Save { request }, record);
+    }
+
+    /// What the plug-in shows at the end of the input row, replacing what it showed before: each with its icon, a PNG
+    /// with something to spare for a 200 % screen, 48 pixels wide, whose length is filled in here. Passed over by a
+    /// FinalTools from before there were any.
+    pub fn gauges(&self, gauges: &[(&[u8], Gauge)]) {
+        #[cfg(windows)]
+        if self.link().is_some_and(|l| !l.takes_gauges()) {
+            return;
+        }
+        let icons = gauges.iter().flat_map(|(icon, ..)| icon.iter().copied()).collect::<Vec<u8>>();
+        let gauges = gauges.iter().map(|(icon, gauge)| Gauge { icon: icon.len() as u32, ..gauge.clone() }).collect();
+        self.send(&FromPlugin::Gauges { gauges }, &icons);
+    }
+
+    /// When false send the older fields instead, if the host takes them.
+    pub fn takes_blocks(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_blocks());
+        #[cfg(not(windows))]
+        true
+    }
+
+    /// Image indices refer to this slice, in order.
+    pub fn blocks(&self, mut layout: ft_plugin_core::blocks::Layout, images: &[&[u8]]) {
+        if !self.takes_blocks() {
+            return;
+        }
+        layout.images = images.iter().map(|b| b.len() as u32).collect();
+        self.strip(Some((&images.concat(), Strip { layout: Some(Box::new(layout)), ..Strip::default() })));
+    }
+
+    /// Whether this FinalTools shows a strip ([`Remote::strip`]): one from before there were any does not, and nothing has to be
+    /// kept ready for it.
+    pub fn takes_strip(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_strip());
+        #[cfg(not(windows))]
+        true
+    }
+
+    /// What the plug-in shows over the input window, replacing what it showed before, with its picture (PNG or JPEG, 104 pixels
+    /// wide for a 200 % screen) or none, whose length is filled in here; `None` takes the strip away. Passed over by a FinalTools
+    /// from before there were any.
+    pub fn strip(&self, strip: Option<(&[u8], Strip)>) {
+        if !self.takes_strip() || (strip.as_ref().is_some_and(|(_, s)| s.layout.is_some()) && !self.takes_blocks()) {
+            return;
+        }
+        let picture = strip.as_ref().map_or(&[][..], |(picture, _)| picture);
+        let strip = strip.as_ref().map(|(picture, strip)| Box::new(Strip { picture: picture.len() as u32, ..strip.clone() }));
+        self.send(&FromPlugin::Strip { strip }, picture);
+    }
+
+    /// Whether this FinalTools has a place in its panel for a window of the plug-in's own ([`ft_plugin_core::ui::Kind::Window`]).
+    /// One from before it has not, and there the window is one like any other.
+    pub fn is_hosted(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.is_hosted());
+        #[cfg(not(windows))]
+        true
+    }
+
+    /// The person pressed the plug-in's own window in the panel: FinalTools' input window comes to the front if another
+    /// program is there. Nothing where it is not [`Remote::is_hosted`].
+    pub fn front(&self) {
+        if !self.is_hosted() {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(link) = self.link() {
+            link.let_come_forward();
+        }
+        self.send(&FromPlugin::Front, &[]);
+    }
+
+    /// Calls `tool` of the service in the manifest's `app` with `arguments`, a JSON object. Only when `Open` carried `app`: a
+    /// host from before it ends a plug-in that asks.
+    pub fn tool(&self, request: RequestId, tool: &str, arguments: &[u8]) {
+        self.send(&FromPlugin::Tool { request, tool: tool.to_string() }, arguments);
+    }
+
+    /// Shows the person where the service in the manifest's `app` is connected. Only when `Open` carried `app`, and while
+    /// handling an event, once for each: the host passes over any other.
+    pub fn connect(&self) {
+        self.send(&FromPlugin::Connect, &[]);
+    }
+
+    pub fn close(&self) {
         self.send(&FromPlugin::Close, &[]);
     }
 }
 
-thread_local! {
-    /// The buffer `ft_alloc` made for the next frame; `ft_handle` takes it.
-    static INBOX: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
-    /// Off `wasm32`: the frames sent, for tests.
-    static OUTBOX: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-}
+/// What the host told the plug-in.
+#[cfg(windows)]
+impl Remote {
+    fn link(&self) -> Option<&process::Link> {
+        match &self.way {
+            Way::Process(link) => Some(link),
+            Way::Test(_) => None,
+        }
+    }
 
-#[cfg(target_arch = "wasm32")]
-mod imports {
-    #[link(wasm_import_module = "finaltools")]
-    extern "C" {
-        pub fn ft_send(ptr: i32, len: i32);
+    /// The plug-in's own folder, for a database or a cache. The host makes it, and removes it with the plug-in. Empty in
+    /// a test.
+    pub fn data_dir(&self) -> &std::path::Path {
+        self.link().map_or(std::path::Path::new(""), process::Link::data_dir)
+    }
+
+    /// Whether the person's theme is the dark one.
+    pub fn dark(&self) -> bool {
+        self.link().is_some_and(process::Link::dark)
+    }
+
+    /// The host has said that the process is to end: a long piece of work may stop here.
+    pub fn quitting(&self) -> bool {
+        self.link().is_some_and(process::Link::quitting)
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-fn send_frame(frame: &[u8]) {
-    // SAFETY: the host reads `len` bytes at `ptr` from this module's memory before the call returns and keeps no
-    // reference to them; the slice is alive for the whole call.
-    unsafe { imports::ft_send(frame.as_ptr() as i32, frame.len() as i32) }
+thread_local! {
+    /// The frames sent in the test that runs on this thread.
+    static OUTBOX: Arc<Outbox> = Arc::default();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn send_frame(frame: &[u8]) {
-    OUTBOX.with(|o| o.borrow_mut().push(frame.to_vec()));
-}
-
-/// Off `wasm32`: the frames sent since the last call, decoded, in order. Panics on a frame the host would refuse.
-#[cfg(not(target_arch = "wasm32"))]
+/// In a test: the frames sent since the last call, decoded, in order; those of a thread of the plug-in's too, as far as
+/// it got. Panics on a frame the host would refuse.
 pub fn sent() -> Vec<(FromPlugin, Vec<u8>)> {
-    OUTBOX.with(|o| {
-        o.borrow_mut()
-            .drain(..)
-            .map(|f| {
-                let (m, p) = wire::from_plugin(&f).expect("a frame the host can read");
-                (m, p.to_vec())
-            })
-            .collect()
-    })
+    let frames = OUTBOX.with(|o| std::mem::take(&mut *o.lock().unwrap_or_else(PoisonError::into_inner)));
+    let read = |frame: Vec<u8>| {
+        let (message, payload) = wire::from_plugin(&frame).expect("a frame the host can read");
+        (message, payload.to_vec())
+    };
+    frames.into_iter().map(read).collect()
 }
 
-/// Off `wasm32`: one message to a plug-in, as the host would deliver it; the answers are in [`sent`].
-#[cfg(not(target_arch = "wasm32"))]
+/// In a test: one message to a plug-in, as the host would deliver it; the answers are in [`sent`].
 pub fn deliver<P: Plugin>(plugin: &mut P, message: ToPlugin, payload: &[u8]) {
     plugin.handle(message, payload, &mut Host::default());
 }
 
-/// The export `ft_alloc`: a buffer of `len` bytes for the host's next frame.
-#[doc(hidden)]
-pub fn alloc(len: i32) -> i32 {
-    let mut buffer = vec![0u8; usize::try_from(len).unwrap_or(0)];
-    let ptr = buffer.as_mut_ptr() as usize as i32;
-    INBOX.with(|b| *b.borrow_mut() = Some(buffer));
-    ptr
-}
-
-/// The export `ft_handle`: the frame at the buffer `ft_alloc` gave, handled by `plugin`.
-#[doc(hidden)]
-pub fn handle<P: Plugin>(plugin: &mut P, ptr: i32, len: i32) {
-    let Some(buffer) = INBOX.with(|b| b.borrow_mut().take()) else { return };
-    if buffer.as_ptr() as usize as i32 != ptr || buffer.len() != usize::try_from(len).unwrap_or(usize::MAX) {
-        return;
-    }
-    let Ok((message, payload)) = wire::decode::<ToPlugin>(&buffer) else { return };
-    plugin.handle(message, payload, &mut Host::default());
-}
-
-/// Writes the module's exports around one instance of `$plugin`.
-///
-/// ```ignore
-/// #[derive(Default)]
-/// struct Echo { /* ... */ }
-/// impl ft_plugin_guest::Plugin for Echo { /* ... */ }
-/// ft_plugin_guest::plugin!(Echo);
-/// ```
-#[macro_export]
-macro_rules! plugin {
-    ($plugin:ty) => {
-        thread_local! {
-            static FT_PLUGIN: ::std::cell::RefCell<$plugin> = ::std::cell::RefCell::new(<$plugin as ::std::default::Default>::default());
-        }
-
-        #[no_mangle]
-        pub extern "C" fn ft_api() -> i32 {
-            $crate::core::API as i32
-        }
-
-        #[no_mangle]
-        pub extern "C" fn ft_alloc(len: i32) -> i32 {
-            $crate::alloc(len)
-        }
-
-        #[no_mangle]
-        pub extern "C" fn ft_handle(ptr: i32, len: i32) {
-            FT_PLUGIN.with(|p| $crate::handle(&mut *p.borrow_mut(), ptr, len));
-        }
-    };
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use ft_plugin_core::ui::{Kind, Node};
@@ -185,38 +281,37 @@ mod tests {
     }
 
     #[test]
-    fn the_exports_take_a_frame_through_the_inbox_and_the_answers_come_out_of_the_outbox() {
-        let mut plugin = Counter::default();
-        let frame = wire::to_plugin(&ToPlugin::Open { api: ft_plugin_core::API }, b"xyz");
-        let ptr = alloc(frame.len() as i32);
-        INBOX.with(|b| b.borrow_mut().as_mut().unwrap().copy_from_slice(&frame));
-        handle(&mut plugin, ptr, frame.len() as i32);
+    fn blocks_frame_keeps_the_picture_order_and_lengths() {
+        use ft_plugin_core::blocks::{Kind, Layout, Node};
+        let root = Node::row(0, vec![Node::new(Kind::Image { index: 1 }), Node::new(Kind::Image { index: 0 })]);
+        Host::default().blocks(Layout::new(95, root), &[&[3, 4], &[5]]);
         let out = sent();
-        assert_eq!(out.len(), 1);
-        assert!(matches!(&out[0].0, FromPlugin::Ui { tree } if tree.root.id == "n1-3"));
-        assert_eq!(plugin.seen, 1);
+        assert_eq!(out[0].1, [3, 4, 5]);
+        assert!(out[0].0.check(3).is_ok());
+        assert!(out[0].0.check(2).is_err());
+        let FromPlugin::Strip { strip: Some(s) } = &out[0].0 else { panic!("missing layout") };
+        assert_eq!(s.layout.as_ref().unwrap().images, [2, 1]);
     }
 
     #[test]
-    fn a_handle_without_a_matching_alloc_does_nothing() {
-        let mut plugin = Counter::default();
-        handle(&mut plugin, 16, 4);
-        let ptr = alloc(8);
-        handle(&mut plugin, ptr + 1, 8);
-        assert_eq!(plugin.seen, 0);
-        assert!(sent().is_empty());
-        let ptr = alloc(2);
-        handle(&mut plugin, ptr, 2);
-        assert_eq!(plugin.seen, 0, "a frame too short to read is dropped");
-    }
-
-    #[test]
-    fn deliver_is_the_native_shortcut() {
+    fn what_a_test_delivers_is_answered_into_sent() {
         let mut plugin = Counter::default();
         deliver(&mut plugin, ToPlugin::Input { text: "hi".into() }, &[]);
         deliver(&mut plugin, ToPlugin::Close, &[]);
         let out = sent();
         assert_eq!(out.len(), 2);
         assert_eq!(out[1].0, FromPlugin::Close);
+    }
+
+    #[test]
+    fn what_a_thread_of_the_plug_in_sends_is_in_the_test_that_made_it() {
+        let remote = Host::default().remote();
+        let elsewhere = std::thread::spawn(move || {
+            remote.notify("done", Level::Info);
+            sent().len()
+        });
+        assert_eq!(elsewhere.join().unwrap(), 0, "that thread is no test of its own");
+        assert_eq!(sent(), [(FromPlugin::Notify { text: "done".into(), level: Level::Info }, vec![])]);
+        assert!(sent().is_empty());
     }
 }

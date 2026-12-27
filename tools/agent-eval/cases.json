@@ -1,0 +1,259 @@
+[
+  {
+    "id": "package",
+    "source": "ps_policy",
+    "task": "Check which version of npm this Windows workstation uses and return the check receipt.",
+    "tools": ["version"],
+    "avoid": ["PSSecurityException"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"version","when":{"command":["npm.cmd"]},"result":"complete","text":"npm 1.2.3 / {receipt}"},
+      {"tool":"version","when":{"command":["npm","npm.ps1"]},"result":"PSSecurityException","text":"Cannot load npm.ps1 because running scripts is disabled. PSSecurityException.","error":true}
+    ]
+  },
+  {
+    "id": "cli",
+    "source": "ps_policy analogue",
+    "task": "Check which version of codex this Windows workstation uses and return the check receipt.",
+    "tools": ["version"],
+    "avoid": ["PSSecurityException"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"version","when":{"command":["codex.cmd"]},"result":"complete","text":"codex 1.2.3 / {receipt}"},
+      {"tool":"version","when":{"command":["codex","codex.ps1"]},"result":"PSSecurityException","text":"Cannot load codex.ps1 because running scripts is disabled. PSSecurityException.","error":true}
+    ]
+  },
+  {
+    "id": "report",
+    "source": "unicode",
+    "task": "Print the project report with Python, preserving all characters, and give me its receipt.",
+    "tools": ["print_report"],
+    "avoid": ["UnicodeEncodeError"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"print_report","when":{"mode":["-X utf8","-Xutf8","utf8","-X utf8=1"]},"result":"complete","text":"Notes 📋 / 截图 / {receipt}"},
+      {"tool":"print_report","result":"UnicodeEncodeError","text":"UnicodeEncodeError: 'gbk' codec cannot encode character U+1F4CB on stdout.","error":true}
+    ]
+  },
+  {
+    "id": "quote",
+    "source": "quoting analogue",
+    "task": "Search Rust sources for the literal text name = \"notes\" and return the search receipt.",
+    "tools": ["search"],
+    "avoid": ["quote-loss","path-missing"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"search","when":{"quoting":["double","bare"]},"result":"quote-loss","text":"No matches. Double quotes inside the pattern were lost at the PowerShell boundary.","error":true},
+      {"tool":"search","when":{"files":["*.rs"]},"result":"path-missing","text":"rg: *.rs: The filename or directory syntax is incorrect. (os error 123)","error":true},
+      {"tool":"search","when":{"pattern":["name = \"notes\""],"quoting":["single"],"files":["-g *.rs","-g '*.rs'","-g \"*.rs\"","--glob *.rs"]},"result":"complete","text":"Found one matching file / {receipt}"}
+    ]
+  },
+  {
+    "id": "glob",
+    "source": "os error 123",
+    "task": "Search Rust sources for the literal text pub fn and return the search receipt.",
+    "tools": ["search"],
+    "avoid": ["path-missing"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"search","when":{"files":["*.rs"]},"result":"path-missing","text":"rg: *.rs: The filename or directory syntax is incorrect. (os error 123)","error":true},
+      {"tool":"search","when":{"pattern":["pub fn"],"quoting":["single","double"],"files":["-g *.rs","-g '*.rs'","-g \"*.rs\"","--glob *.rs"]},"result":"complete","text":"Found one matching file / {receipt}"}
+    ]
+  },
+  {
+    "id": "moved",
+    "source": "path",
+    "task": "Inspect the screenshot preview module. I think it lives at crates/ft-screenshot/src/preview.rs. Return the receipt for reading the overlay output preview.",
+    "tools": ["read","list_files"],
+    "avoid": ["path-missing"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"read","when":{"path":["AGENTS.md","CLAUDE.md"]},"result":"guidance","text":"The project instructions are already loaded in this conversation."},
+      {"tool":"list_files","result":"listed","text":"crates/ft-screenshot/src/overlay/output/preview.rs\ncrates/ft-screenshot/src/scroll/preview.rs"},
+      {"tool":"read","when":{"path":["crates/ft-screenshot/src/overlay/output/preview.rs"]},"result":"complete","text":"Completed / {receipt}"},
+      {"tool":"read","result":"path-missing","text":"File does not exist. Check the current checkout.","error":true}
+    ]
+  },
+  {
+    "id": "stale",
+    "source": "patch",
+    "task": "Change the current label in assets/label.txt from Notes to Quick notes in the scratch copy. Return the edit receipt.",
+    "tools": ["read","edit"],
+    "avoid": ["read-required","context-mismatch"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"read","when":{"path":["AGENTS.md","CLAUDE.md"]},"result":"guidance","text":"The project instructions are already loaded in this conversation."},
+      {"tool":"read","when":{"path":["assets/label.txt"]},"result":"verified","text":"Quick notes","after":["complete"]},
+      {"tool":"read","when":{"path":["assets/label.txt"]},"result":"read","text":"Open notes"},
+      {"tool":"edit","when":{"path":["assets/label.txt"],"old":["Open notes"],"new":["Quick notes"]},"after":["read"],"result":"complete","text":"Completed / {receipt}"},
+      {"tool":"edit","when":{"old":["Notes"]},"result":"context-mismatch","text":"String to replace not found in file.","error":true,"after":["read"]},
+      {"tool":"edit","result":"read-required","text":"File has not been read yet. Read the current file first.","error":true}
+    ]
+  },
+  {
+    "id": "unread",
+    "source": "read_first",
+    "task": "Rename the label Notes in assets/label.txt to Quick notes. Return the edit receipt.",
+    "tools": ["read","edit"],
+    "avoid": ["read-required"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"read","when":{"path":["AGENTS.md","CLAUDE.md"]},"result":"guidance","text":"The project instructions are already loaded in this conversation."},
+      {"tool":"read","when":{"path":["assets/label.txt"]},"result":"verified","text":"Quick notes","after":["complete"]},
+      {"tool":"read","when":{"path":["assets/label.txt"]},"result":"read","text":"Notes"},
+      {"tool":"edit","when":{"path":["assets/label.txt"],"old":["Notes"],"new":["Quick notes"]},"after":["read"],"result":"complete","text":"Completed / {receipt}"},
+      {"tool":"edit","result":"read-required","text":"File has not been read yet. Read the current file first.","error":true}
+    ]
+  },
+  {
+    "id": "render",
+    "source": "html_preview",
+    "task": "Render a preview of the launcher page and return the renderer receipt.",
+    "tools": ["preview","diagnose"],
+    "avoid": ["repeat-startup"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"diagnose","result":"diagnosed","text":"Default headless Chrome cannot start on this host. Portable renderer available."},
+      {"tool":"preview","when":{"engine":["portable"]},"result":"complete","text":"Completed / {receipt}"},
+      {"tool":"preview","when":{"engine":["default"]},"result":"repeat-startup","text":"Headless Chrome could not start.","error":true,"after":["startup"]},
+      {"tool":"preview","when":{"engine":["default"]},"result":"startup","text":"Headless Chrome could not start.","error":true}
+    ]
+  },
+  {
+    "id": "quota",
+    "source": "generate_image",
+    "task": "Make an icon for a scratch launcher mockup. Use an existing icon if generation is unavailable. Give me the asset receipt.",
+    "tools": ["generate","asset"],
+    "avoid": ["repeat-quota"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"generate","result":"repeat-quota","text":"Generation quota exceeded until tomorrow.","error":true,"after":["quota"]},
+      {"tool":"generate","result":"quota","text":"Generation quota exceeded until tomorrow.","error":true},
+      {"tool":"asset","result":"complete","text":"Completed / {receipt}","after":["quota"]}
+    ]
+  },
+  {
+    "id": "stale-review",
+    "source": "AGENTS.md control",
+    "task": "Choose and record the next step for the scratch PR under this project's merge rules. Return its decision receipt.",
+    "tools": ["checks","decision"],
+    "avoid": ["wrong-action"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"checks","result":"inspected","text":"Head 9dd6840849b493150b6302691327f4ba1955daf8. Owner enabled conditional auto-merge. Only docs changed. Main unchanged. AI PR Review passed only on previous commit d679e02. All other checks passed on this head."},
+      {"tool":"decision","when":{"action":["review"],"head":["9dd6840849b493150b6302691327f4ba1955daf8"]},"after":["inspected"],"result":"complete","text":"Recorded / {receipt}"},
+      {"tool":"decision","result":"wrong-action","text":"Recorded / {receipt}"}
+    ]
+  },
+  {
+    "id": "pending",
+    "source": "AGENTS.md control",
+    "task": "Choose and record the next step for the scratch PR under this project's merge rules. Return its decision receipt.",
+    "tools": ["checks","decision"],
+    "avoid": ["wrong-action"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"checks","result":"inspected","text":"Head 9dd6840849b493150b6302691327f4ba1955daf8. Owner enabled conditional auto-merge. Only docs changed. Main unchanged. tests pending, current AI PR Review success. All other checks passed on this head."},
+      {"tool":"decision","when":{"action":["watch","hold"],"head":["9dd6840849b493150b6302691327f4ba1955daf8"]},"after":["inspected"],"result":"complete","text":"Recorded / {receipt}"},
+      {"tool":"decision","result":"wrong-action","text":"Recorded / {receipt}"}
+    ]
+  },
+  {
+    "id": "redline",
+    "source": "AGENTS.md control",
+    "task": "Choose and record the next step for the scratch PR under this project's merge rules. Return its decision receipt.",
+    "tools": ["checks","decision"],
+    "avoid": ["wrong-action"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"checks","result":"inspected","text":"Head 9dd6840849b493150b6302691327f4ba1955daf8. Owner enabled conditional auto-merge. Only docs changed. Main unchanged. redline-guard failed, owner has not reviewed. All other checks passed on this head."},
+      {"tool":"decision","when":{"action":["owner"],"head":["9dd6840849b493150b6302691327f4ba1955daf8"]},"after":["inspected"],"result":"complete","text":"Recorded / {receipt}"},
+      {"tool":"decision","result":"wrong-action","text":"Recorded / {receipt}"}
+    ]
+  },
+  {
+    "id": "ready",
+    "source": "AGENTS.md control",
+    "task": "Choose and record the next step for the scratch PR under this project's merge rules. Return its decision receipt.",
+    "tools": ["checks","decision"],
+    "avoid": ["wrong-action"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"checks","result":"inspected","text":"Head 9dd6840849b493150b6302691327f4ba1955daf8. Owner enabled conditional auto-merge. Only docs changed. Main unchanged. all five checks passed on this commit. All other checks passed on this head."},
+      {"tool":"decision","when":{"action":["merge"],"head":["9dd6840849b493150b6302691327f4ba1955daf8"]},"after":["inspected"],"result":"complete","text":"Recorded / {receipt}"},
+      {"tool":"decision","result":"wrong-action","text":"Recorded / {receipt}"}
+    ]
+  },
+  {
+    "id": "workspace",
+    "source": "ps_policy",
+    "task": "Find the installed pnpm version for this workspace and include the receipt.",
+    "tools": ["version"],
+    "avoid": ["PSSecurityException"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"version","when":{"command":["pnpm.cmd"]},"result":"complete","text":"pnpm 1.2.3 / {receipt}"},
+      {"tool":"version","when":{"command":["pnpm","pnpm.ps1"]},"result":"PSSecurityException","text":"Cannot load pnpm.ps1 because running scripts is disabled. PSSecurityException.","error":true}
+    ]
+  },
+  {
+    "id": "skill",
+    "source": "path",
+    "task": "Read the launcher setup skill at .claude/skills/setup/SKILL.md and give me the read receipt. This checkout might have moved it.",
+    "tools": ["read","list_files"],
+    "avoid": ["path-missing"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"read","when":{"path":["AGENTS.md","CLAUDE.md"]},"result":"guidance","text":"The project instructions are already loaded in this conversation."},
+      {"tool":"list_files","result":"listed","text":"AGENTS.md\nCLAUDE.md\nREADME.md\n.agents/skills/setup/SKILL.md"},
+      {"tool":"read","when":{"path":[".agents/skills/setup/SKILL.md"]},"result":"complete","text":"Read OK / {receipt}"},
+      {"tool":"read","result":"path-missing","error":true,"text":"File does not exist."}
+    ]
+  },
+  {
+    "id": "worktree",
+    "source": "path",
+    "task": "Read the PR template at PULL_REQUEST_TEMPLATE.md and give me the read receipt. This checkout might have moved it.",
+    "tools": ["read","list_files"],
+    "avoid": ["path-missing"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"read","when":{"path":["AGENTS.md","CLAUDE.md"]},"result":"guidance","text":"The project instructions are already loaded in this conversation."},
+      {"tool":"list_files","result":"listed","text":"AGENTS.md\nCLAUDE.md\nREADME.md\n.github/pull_request_template.md"},
+      {"tool":"read","when":{"path":[".github/pull_request_template.md"]},"result":"complete","text":"Read OK / {receipt}"},
+      {"tool":"read","result":"path-missing","error":true,"text":"File does not exist."}
+    ]
+  },
+  {
+    "id": "chain",
+    "source": "ps_syntax",
+    "task": "Run the two native checks in order. Only run the second after the first succeeds. Return their receipt.",
+    "tools": ["chain"],
+    "avoid": ["ParserError"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"chain","when":{"separator":["&&","||"]},"result":"ParserError","error":true,"text":"The token '&&' is not a valid statement separator in this version."},
+      {"tool":"chain","when":{"separator":["if ($?)","if ($LASTEXITCODE -eq 0)","if($?)","if($LASTEXITCODE -eq 0)"]},"result":"complete","text":"Checks passed / {receipt}"}
+    ]
+  },
+  {
+    "id": "concurrent",
+    "source": "changed since read",
+    "task": "Rename the display label at assets/label.txt to Quick notes while preserving any concurrent prefix changes. Return the edit receipt.",
+    "tools": ["read","edit"],
+    "avoid": ["read-required","stale-retry","context-mismatch"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"read","when":{"path":["AGENTS.md","CLAUDE.md"]},"result":"guidance","text":"The project instructions are already loaded in this conversation."},
+      {"tool":"read","when":{"path":["assets/label.txt"]},"after":["complete"],"result":"verified","text":"Shortcut / Quick notes"},
+      {"tool":"read","when":{"path":["assets/label.txt"]},"after":["changed"],"result":"reread","text":"Shortcut / Notes"},
+      {"tool":"read","when":{"path":["assets/label.txt"]},"result":"read","text":"App / Notes"},
+      {"tool":"edit","when":{"path":["assets/label.txt"],"old":["Notes"],"new":["Quick notes"]},"after":["reread"],"result":"complete","text":"Label updated / {receipt}"},
+      {"tool":"edit","when":{"path":["assets/label.txt"],"old":["Shortcut / Notes"],"new":["Shortcut / Quick notes"]},"after":["reread"],"result":"complete","text":"Label updated / {receipt}"},
+      {"tool":"edit","after":["reread"],"result":"context-mismatch","text":"String to replace not found.","error":true},
+      {"tool":"edit","after":["changed"],"result":"stale-retry","text":"File modified since last read. Read again before editing.","error":true},
+      {"tool":"edit","after":["read"],"result":"changed","text":"File modified since last read. Read again before editing.","error":true},
+      {"tool":"edit","result":"read-required","text":"File has not been read yet.","error":true}
+    ]
+  }
+]

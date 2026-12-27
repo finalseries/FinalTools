@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+use ft_common::lang::Text;
+use ft_common::tr;
 use crate::action::Failure;
 
 /// A rectangle in physical pixels of the virtual screen: the primary monitor's top-left is (0, 0), and a monitor
@@ -144,7 +146,7 @@ pub struct WindowFacts {
 }
 
 /// What every value that could not be read shows (REQ-334: one placeholder for all).
-pub const PLACEHOLDER: &str = "（无法读取）";
+pub const PLACEHOLDER: Text = Text::new("（无法读取）", "(can't be read)");
 
 impl fmt::Debug for WindowFacts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -167,13 +169,13 @@ impl WindowFacts {
         let program = self.program.as_deref().filter(|p| !p.is_empty());
         let name = program.and_then(|p| p.rsplit(['\\', '/']).next()).map(str::to_string);
         [
-            ("标题", or_placeholder(self.title.clone())),
-            ("左上角坐标（物理像素）", frame(|a| format!("{}, {}", a.left, a.top))),
-            ("宽（物理像素）", frame(|a| (a.right - a.left).to_string())),
-            ("高（物理像素）", frame(|a| (a.bottom - a.top).to_string())),
-            ("进程编号", or_placeholder(self.pid.map(|p| p.to_string()))),
-            ("程序名称", or_placeholder(name)),
-            ("程序所在位置", or_placeholder(program.map(str::to_string))),
+            (tr!("标题", "Title"), or_placeholder(self.title.clone())),
+            (tr!("左上角坐标（物理像素）", "Top-left corner (physical pixels)"), frame(|a| format!("{}, {}", a.left, a.top))),
+            (tr!("宽（物理像素）", "Width (physical pixels)"), frame(|a| (a.right - a.left).to_string())),
+            (tr!("高（物理像素）", "Height (physical pixels)"), frame(|a| (a.bottom - a.top).to_string())),
+            (tr!("进程编号", "Process ID"), or_placeholder(self.pid.map(|p| p.to_string()))),
+            (tr!("程序名称", "Program name"), or_placeholder(name)),
+            (tr!("程序所在位置", "Program location"), or_placeholder(program.map(str::to_string))),
         ]
     }
 }

@@ -4,12 +4,26 @@
 //! GPUI owns the main thread's message loop. [`run`] starts it; windows of other kinds made on the same thread get
 //! their messages from that loop too.
 
+pub mod album;
+mod bar;
+mod blocks;
+mod slide;
 pub mod centre;
+pub mod footer;
+pub mod gauge;
+mod glow;
+mod glass;
 pub mod history_window;
 pub mod input_window;
+pub mod listing;
 mod native;
+pub mod note_editor;
+pub mod notes_window;
 pub mod picture;
+pub mod picture_view;
 pub mod plugin_panel;
+pub mod setup_window;
+pub mod strip;
 pub mod text_field;
 pub mod theme;
 

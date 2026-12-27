@@ -12,6 +12,7 @@
 //! recorded earlier, and a close wins over the rest. A close is terminal: from its first moment until a new install,
 //! every request is ignored. A state read answers at any time.
 
+use ft_common::tr;
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
@@ -645,11 +646,11 @@ pub fn on_select(mark: Option<ClickMark>, keyboard: bool, shown_now: Option<Mode
 /// The menu: 显示输入窗 (default), 剪贴板历史, a separator, 设置, 退出.
 pub fn menu_items() -> Vec<MenuEntry> {
     vec![
-        MenuEntry::Item { label: "显示输入窗".to_string(), default: true },
-        MenuEntry::Item { label: "剪贴板历史".to_string(), default: false },
+        MenuEntry::Item { label: tr!("显示输入窗", "Show launcher").to_string(), glyph: None, default: true },
+        MenuEntry::plain(tr!("剪贴板历史", "Clipboard history")),
         MenuEntry::Separator,
-        MenuEntry::Item { label: "设置".to_string(), default: false },
-        MenuEntry::Item { label: "退出".to_string(), default: false },
+        MenuEntry::plain(tr!("设置", "Settings")),
+        MenuEntry::plain(tr!("退出", "Quit")),
     ]
 }
 
@@ -675,7 +676,7 @@ mod tests {
         let labels: Vec<Option<(&str, bool)>> = items
             .iter()
             .map(|e| match e {
-                MenuEntry::Item { label, default } => Some((label.as_str(), *default)),
+                MenuEntry::Item { label, default, .. } => Some((label.as_str(), *default)),
                 MenuEntry::Separator => None,
             })
             .collect();

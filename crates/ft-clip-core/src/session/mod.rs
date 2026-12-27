@@ -9,6 +9,8 @@
 
 pub mod layout;
 
+use std::collections::HashMap;
+
 use ft_common::placement::{MonitorInfo, PlaceInput, Placement, PointPx};
 use ft_common::summon::{Hotkey, SummonGate, SummonPosition};
 use ft_common::text::Query;
@@ -154,6 +156,16 @@ impl View {
             self.top = s + 1 - visible;
         }
     }
+
+    /// Moves the list `rows` rows, down when above 0, and no further than its ends. A highlight that would leave the
+    /// `visible` rows goes along, on the nearest of them: the one highlighted row is always one that is seen (REQ-273,
+    /// REQ-274), so Enter never takes an item off the screen.
+    fn scroll(&mut self, rows: i32, visible: usize) {
+        let visible = visible.max(1);
+        let Some(s) = self.selected else { return };
+        self.top = self.top.saturating_add_signed(rows as isize).min(self.rows.len().saturating_sub(visible));
+        self.selected = Some(s.clamp(self.top, self.top + visible - 1));
+    }
 }
 
 /// A search for the worker to run: the items `filter` admits that hit the query in the box, in zone order.
@@ -197,6 +209,8 @@ pub enum Event {
     RowClicked(usize),
     RowDoubleClicked(usize),
     RowMenu(usize),
+    /// The wheel asked for the list to move this many rows, down when above 0.
+    Scrolled(i32),
     FilterChosen(Filter),
     /// A choice from the item menu shown for `id`; nothing happens once the item is gone.
     MenuChosen { id: ItemId, item: MenuItem },
@@ -208,7 +222,8 @@ pub enum Event {
     ClearAnswered(Option<Clear>),
     /// The window lost activation (REQ-252).
     Deactivated,
-    DragEnded { top_left: PointPx, monitor: usize },
+    /// The window was let go. `moved`: it is not where it was when it was taken hold of; a press alone is no drag (01's REQ-11).
+    DragEnded { top_left: PointPx, monitor: usize, moved: bool },
     MonitorsChanged(Vec<MonitorInfo>),
     SettingsChanged(Settings),
     /// The history as it now is (REQ-258), in zone order.
@@ -257,6 +272,10 @@ pub enum Effect {
     Notify(Notice),
     /// Keep this as the history window's remembered position (REQ-257).
     SaveRemembered(PointPx),
+    /// The person dragged the window: 呼出位置, which the input window and the history have in common, is to be the
+    /// remembered one from now on (REQ-257). Asked for by every drag: a change of it made just before may still wait
+    /// outside this session.
+    RememberFromNow,
 }
 
 /// Why the list is rebuilt: a new query or filter highlights the first row (REQ-273); a change of the history
@@ -283,6 +302,32 @@ pub struct Session {
     modal: bool,
     /// A take was requested and has not been answered.
     taking: Option<TakeMode>,
+}
+
+fn item_lookup<'a>(items: &'a [ItemInfo], count: usize) -> impl FnMut(ItemId) -> Option<&'a ItemInfo> {
+    // A few scans cost less than building a table. Count actual work too, so hits clustered
+    // near the front of a long history can finish without indexing the rest.
+    let mut budget = items.len().saturating_mul(16);
+    let mut index = None;
+    move |id| {
+        if count <= 256 {
+            return items.iter().find(|i| i.id == id);
+        }
+        if budget > 0 {
+            let pos = items.iter().position(|i| i.id == id);
+            budget = budget.saturating_sub(pos.map_or(items.len(), |p| p + 1));
+            return pos.map(|p| &items[p]);
+        }
+        let by_id = index.get_or_insert_with(|| {
+            let mut map = HashMap::with_capacity(items.len());
+            for item in items {
+                // Match iter().find even if a history contains the same ID twice.
+                map.entry(item.id).or_insert(item);
+            }
+            map
+        });
+        by_id.get(&id).copied()
+    }
 }
 
 impl Session {
@@ -386,6 +431,15 @@ impl Session {
                     self.item_menu(&mut out);
                 }
             }
+            Event::Scrolled(rows) => {
+                if self.visible {
+                    let was = (self.view.top, self.view.selected);
+                    self.view.scroll(rows, self.visible_rows());
+                    if was != (self.view.top, self.view.selected) {
+                        out.push(Effect::Redraw);
+                    }
+                }
+            }
             Event::FilterChosen(filter) => {
                 if self.visible && filter != self.view.filter {
                     self.view.filter = filter;
@@ -416,8 +470,8 @@ impl Session {
                     self.hide(false, &mut out);
                 }
             }
-            Event::DragEnded { top_left, monitor } => {
-                if self.visible {
+            Event::DragEnded { top_left, monitor, moved } => {
+                if self.visible && moved {
                     let p = dragged(top_left, monitor, &self.monitors);
                     let at = PointPx { x: p.x, y: p.y };
                     self.remembered = Some(at);
@@ -426,6 +480,7 @@ impl Session {
                     self.view.reveal(l.rows as usize);
                     out.push(Effect::Move { placement: p, layout: l });
                     out.push(Effect::SaveRemembered(at));
+                    out.push(Effect::RememberFromNow);
                 }
             }
             Event::MonitorsChanged(monitors) => {
@@ -443,10 +498,11 @@ impl Session {
             Event::Found { generation, hits } => {
                 if let Some((_, reason)) = self.pending.filter(|(g, _)| *g == generation) {
                     self.pending = None;
+                    let mut lookup = item_lookup(&self.items, hits.len());
                     let rows = hits
                         .into_iter()
-                        .filter_map(|h| {
-                            let info = self.items.iter().find(|i| i.id == h.id)?;
+                        .filter_map(move |h| {
+                            let info = lookup(h.id)?;
                             Some(Row { id: h.id, kind: info.kind, zone: info.zone, text: h.text })
                         })
                         .collect();
@@ -532,11 +588,12 @@ impl Session {
                 self.pending = Some((self.generation, reason));
                 if reason == Reason::Keep {
                     // Items that are gone leave the list at once (REQ-258, REQ-290); new hits come with the answer.
+                    let mut lookup = item_lookup(&self.items, self.view.rows.len());
                     let rows = self
                         .view
                         .rows
                         .iter()
-                        .filter_map(|r| self.items.iter().find(|i| i.id == r.id).map(|i| Row { zone: i.zone, ..r.clone() }))
+                        .filter_map(move |r| lookup(r.id).map(|i| Row { zone: i.zone, ..r.clone() }))
                         .collect();
                     self.apply(rows, Reason::Keep);
                 }
@@ -570,10 +627,10 @@ impl Session {
         };
         self.view.rows = rows;
         self.view.selected = selected;
-        if self.view.top >= self.view.rows.len() {
-            self.view.top = 0;
-        }
-        self.view.reveal(self.visible_rows());
+        // A list that got shorter fills the rows on screen before it is moved to the highlight.
+        let visible = self.visible_rows();
+        self.view.top = self.view.top.min(self.view.rows.len().saturating_sub(visible));
+        self.view.reveal(visible);
     }
 
     fn key(&mut self, key: Key, mods: Mods, out: &mut Vec<Effect>) {

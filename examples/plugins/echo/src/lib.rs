@@ -1,25 +1,63 @@
 //! The example plug-in. It shows a title, what was typed after the keyword, a drop zone that takes any file and a
 //! list with one row per dropped file: the name, the size the host reported, and once the file is read, how many
-//! bytes arrived and their FNV-1a hash (a few instructions per byte, so the host crate's measurement has a number
-//! for the engines' speed). 清空 empties the list. It is what the host crate's tests load, and the model of a plug-in
-//! for the document.
+//! bytes arrived and their FNV-1a hash. 清空 empties the list. It is what the host crate's tests start, and the model of
+//! a plug-in for the document.
 //!
-//! Text typed after the keyword that starts with `!` is a test command, for the host crate's tests of the sandbox:
+//! Text typed after the keyword that starts with `!` is a test command, for the host crate's tests:
 //! `!grow <MiB>` keeps that much more memory, `!spin` never returns, `!busy <n>` works through `n` million rounds of
-//! a hash and says so (long, but it ends), `!trap` panics, `!flood` sends a hundred trees, `!bad` sends a tree the
+//! a hash and says so (long, but it ends), `!trap` panics, `!huge` has a thread send more than a frame holds, `!flood` sends a hundred trees, `!bad` sends a tree the
 //! host refuses, `!dup <n>` reads file 1 twice under request `n`, `!read <file>`, `!http <url>`, `!write <name>`
 //! (five bytes), `!picture` and `!reveal <file> [n]` (`n` times) make those requests, `!arm <file> [n]` makes each
 //! click on `reveal` send `n` reveals, `!pictures <n> <KiB>` sends `n` pictures of that size in one call, and
 //! `!greedy` makes the plug-in answer every message from then on with a read of file 1, `!greedy <url>` with a
 //! request for that address (the loop a host must bound). What came back is shown where the typed text is.
+//!
+//! The host sends the text at every key, so the commands whose half-typed forms would do harm run only once the line
+//! ends with ` ;`: `!wait <seconds> <url> ;` and `!after <seconds> <url> ;` are `!http` with that field,
+//! `!save <text> ;` keeps the text as the record (the next `Open` shows it), `!save-large ;` one byte too many, and
+//! `!forget ;` forgets it.
+//!
+//! With an `app` in its manifest it shows how the service stands and a button that asks for it to be connected, and
+//! `!tool <NAME> <JSON object> ;` calls a tool of it.
+//!
+//! These are about its process: `!where` shows the file dropped last, the working folder, the plug-in's
+//! own and the theme; `!tick <n>` sends `n` notices and a tree from a thread, a few milliseconds apart; `!chatter` sends
+//! trees from a thread without end; `!print` prints; `!exit [code]` ends the process; `!child` starts a program that waits and
+//! shows its number, `!outlive` one that stays when the plug-in ends; `!later <file>` reveals from a thread, a moment
+//! after; `!gauges <percent>` shows a ring of that much with a card in the input row, and from then on each showing of the window
+//! takes one off it (`!gauges` takes it away); `!strip <title>` shows a strip over the input window with all there can be on
+//! it and the picture `strip.png` in its folder, whose second line says what the person did there last (`!strip` takes it away);
+//! `!window` makes its panel a window of its own ([`window`]), and says each key told and each press in a notice; once `keys` is typed there, every key is told until Esc. The command in `on-open.txt` in its folder is carried out at each `Open`,
+//! also where nothing is typed, and the one in `on-start.txt` when the process starts.
 
-use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RequestId, ToPlugin, WriteOutcome};
+mod blocks;
+#[cfg(windows)]
+pub mod window;
+
+use ft_plugin_guest::core::manifest::{is_tool, plugin_url};
+use ft_plugin_guest::core::protocol::{object, AppState, FileId, FileOutcome, FromPlugin, Gauge, GaugeCard, GaugeLine, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, Ring, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
+use ft_plugin_guest::core::strip::{self, Act, Amount, Choice, Icon, Item, ItemButton, Progress, Strip, STEPS};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin};
 
+/// Writes `dropped.txt` in the plug-in's folder when it goes, as a buffered file would write its last bytes.
+#[derive(Default)]
+struct Last(Option<std::path::PathBuf>);
+
+impl Drop for Last {
+    fn drop(&mut self) {
+        if let Some(folder) = &self.0 {
+            let _ = std::fs::write(folder.join("dropped.txt"), b"");
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Echo {
+    last: Last,
     typed: String,
+    /// The host keeps records (`Open` carried `record`): one that does not would stop a plug-in that sends a `Save`.
+    keeps: bool,
     files: Vec<Entry>,
     next_request: u32,
     /// `!grow` keeps its memory here.
@@ -28,8 +66,21 @@ pub struct Echo {
     picture: bool,
     /// `!arm`: the file a click on `reveal` reveals, and how many times.
     armed: Option<(FileId, u32)>,
+    /// How the service in the manifest's `app` stands; none without one, or on a host from before it.
+    app: Option<AppState>,
+    /// Where the file dropped last is, when the host says.
+    path: Option<String>,
     /// `!greedy`: a read of file 1 (`Some("")`) or a request for this address with every message.
     greedy: Option<String>,
+    /// `!gauges`: how much of its ring is left.
+    gauge: Option<u8>,
+    /// `!strip`: its title, and what was done on it last.
+    strip: Option<(String, String)>,
+    /// How loud the strip's first item is.
+    loud: u16,
+    player: Option<blocks::Player>,
+    /// `!window`: its handle.
+    window: Option<u64>,
 }
 
 struct Entry {
@@ -43,16 +94,59 @@ struct Entry {
 }
 
 impl Plugin for Echo {
+    fn started(&mut self, host: &mut Host) {
+        if let Ok(command) = std::fs::read_to_string(host.data_dir().join("on-start.txt")) {
+            self.command(command.trim_end(), host);
+        }
+    }
+
+    fn shown(&mut self, host: &mut Host) {
+        self.gauge = self.gauge.map(|g| g.saturating_sub(1));
+        self.show_gauge(host);
+    }
+
+    fn strip(&mut self, act: Act, host: &mut Host) {
+        if let Some(player) = &mut self.player {
+            player.act(act);
+            return player.show(host);
+        }
+        let Some((_, did)) = &mut self.strip else { return };
+        *did = match act {
+            Act::Pressed { button } => button,
+            Act::Sought { at } => format!("at {at}"),
+            Act::ItemPressed { item, button } => format!("{item} {button}"),
+            Act::ItemSet { item, value, .. } => {
+                self.loud = value;
+                format!("{item} {value}")
+            }
+        };
+        self.show_strip(host);
+    }
+
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
         if let Some(url) = self.greedy.clone().filter(|_| !matches!(message, ToPlugin::Close)) {
             let request = self.request();
             match url.as_str() {
                 "" => host.send(&FromPlugin::Read { request, file: FileId(1) }, &[]),
-                url => host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![] }, &[]),
+                url => host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![], wait: None, after: None }, &[]),
             }
         }
         match message {
-            ToPlugin::Open { .. } => {}
+            ToPlugin::Open { record, app, .. } => {
+                self.app = app;
+                self.last = Last(Some(host.data_dir().to_path_buf()).filter(|d| !d.as_os_str().is_empty()));
+                self.keeps = record.is_some();
+                match record {
+                    None | Some(RecordOutcome::Empty) => {}
+                    Some(RecordOutcome::Data { size }) => self.typed = format!("record of {size}: {}", String::from_utf8_lossy(payload)),
+                    Some(other) => self.typed = format!("record: {other:?}"),
+                }
+                if let Ok(command) = std::fs::read_to_string(host.data_dir().join("on-open.txt")) {
+                    if !self.command(command.trim_end(), host) {
+                        return;
+                    }
+                }
+            }
             ToPlugin::Input { text } => {
                 if let Some(command) = text.strip_prefix('!') {
                     if !self.command(command, host) {
@@ -60,17 +154,29 @@ impl Plugin for Echo {
                     }
                 } else {
                     self.typed = text;
+                    if self.takes_keys() {
+                        host.notify("every key", Level::Info);
+                    }
                 }
             }
             ToPlugin::Event { event } => match event {
                 Event::Dropped { files, .. } => {
                     for f in files {
+                        self.path = f.path;
                         let request = self.request();
                         host.send(&FromPlugin::Read { request, file: f.file }, &[]);
                         self.files.push(Entry { file: f.file, name: f.name, size: f.size, request: Some(request), read: None });
                     }
                 }
                 Event::Clicked { id } if id == "clear" => self.files.clear(),
+                Event::Key { key, held, .. } => {
+                    host.notify(&format!("key {key}{}", if held { " held" } else { "" }), Level::Info);
+                    if key == "escape" {
+                        // One step back each time, and then Esc is the input window's.
+                        self.typed = if self.takes_keys() { "typed".into() } else { String::new() };
+                    }
+                }
+                Event::Clicked { id } if id == "connect" => host.connect(),
                 Event::Clicked { id } if id == "reveal" => {
                     if let Some((file, n)) = self.armed {
                         for _ in 0..n {
@@ -111,6 +217,9 @@ impl Plugin for Echo {
                     other => format!("http #{}: {other:?}", request.0),
                 };
             }
+            ToPlugin::Saved { request, outcome } => self.typed = format!("saved #{}: {outcome:?}", request.0),
+            ToPlugin::App { app } => self.app = Some(app),
+            ToPlugin::Tool { request, outcome } => self.typed = format!("tool #{}: {outcome:?} {}", request.0, String::from_utf8_lossy(payload)),
             ToPlugin::Close => {
                 host.close();
                 return;
@@ -127,9 +236,58 @@ fn file_and_count(arg: &str) -> (FileId, u32) {
 }
 
 impl Echo {
+    fn show_gauge(&self, host: &Host) {
+        let line = |left: &str, value: u8, note: &str| GaugeLine { left: left.into(), right: format!("剩 {value}%"), ring: Some(Ring { value, level: Level::Info }), note: note.into() };
+        let card = |value: u8| GaugeCard { title: "Echo".into(), subtitle: "示例额度".into(), lines: vec![line("5 小时", value, "3 小时后重置"), line("7 天", value / 2, "周日 08:00 重置")], foot: "每次显示少 1%".into() };
+        let gauges: Vec<_> = self.gauge.iter().map(|&value| (DOT, Gauge { rings: vec![Ring { value, level: Level::Info }], text: format!("{value}%"), card: Some(card(value)), ..Gauge::default() })).collect();
+        host.gauges(&gauges);
+    }
+
+    fn show_strip(&self, host: &Host) {
+        let Some((title, did)) = &self.strip else { return host.strip(None) };
+        let strip = {
+            let button = |id: &str, icon, strong| strip::Button { id: id.into(), icon, label: id.into(), strong, enabled: true };
+            let item = |id: &str, on: bool| Item {
+                id: id.into(),
+                title: id.into(),
+                on,
+                amount: on.then(|| Amount { value: self.loud, text: format!("{}%", u32::from(self.loud) * 100 / u32::from(STEPS)) }),
+                buttons: if on { vec![] } else { vec![ItemButton { id: "go".into(), label: "转到这里".into() }] },
+                ..Item::default()
+            };
+            Strip {
+                title: title.clone(),
+                detail: "Echo".into(),
+                text: did.clone(),
+                progress: Some(Progress { at: 30_000, of: 100_000, moves: false, seeks: true }),
+                choice: Some(Choice { label: "one".into(), title: "音箱".into(), items: vec![item("one", true), item("two", false)] }),
+                buttons: vec![button("back", Icon::Previous, false), button("play", Icon::Play, true), button("next", Icon::Next, false)],
+                ..Strip::default()
+            }
+        };
+        let picture = std::fs::read(host.data_dir().join("strip.png")).unwrap_or_else(|_| DOT.to_vec());
+        host.strip(Some((&picture[..], strip)));
+    }
+
     /// A test command; false when nothing more is to be sent.
     fn command(&mut self, command: &str, host: &mut Host) -> bool {
         let (verb, arg) = command.split_once(' ').unwrap_or((command, ""));
+        let arg = match verb {
+            // The two without an argument are whole with the mark alone; anything before it is no form of theirs.
+            "save-large" | "forget" if arg == ";" => "",
+            "wait" | "after" | "save" | "tool" => match arg.strip_suffix(" ;") {
+                Some(whole) => whole,
+                None => {
+                    self.typed = format!("!{verb} runs once the line ends with \" ;\"");
+                    return true;
+                }
+            },
+            "save-large" | "forget" => {
+                self.typed = format!("!{verb} takes nothing but \";\"");
+                return true;
+            }
+            _ => arg,
+        };
         match verb {
             "grow" => {
                 let mib: usize = arg.parse().unwrap_or(1);
@@ -148,6 +306,10 @@ impl Echo {
                 std::hint::black_box(());
             },
             "trap" => panic!("asked to trap"),
+            "huge" => {
+                let remote = host.remote();
+                std::thread::spawn(move || remote.save(RequestId(1), &vec![0; ft_plugin_guest::core::wire::MAX_PAYLOAD + 1]));
+            }
             "flood" => {
                 for _ in 0..100 {
                     host.ui(self.tree());
@@ -168,7 +330,48 @@ impl Echo {
             }
             "http" => {
                 let request = self.request();
-                host.send(&FromPlugin::Http { request, method: Method::Get, url: arg.to_string(), headers: vec![] }, &[]);
+                host.send(&FromPlugin::Http { request, method: Method::Get, url: arg.to_string(), headers: vec![], wait: None, after: None }, &[]);
+            }
+            "wait" | "after" => {
+                let (seconds, url) = arg.split_once(' ').unwrap_or((arg, ""));
+                let Ok(seconds) = seconds.parse::<u32>() else {
+                    self.typed = format!("{seconds:?} is not a number of seconds; nothing sent");
+                    return true;
+                };
+                // A request with a time out of the protocol's range, or without an address the host could ask, stops the
+                // plug-in.
+                if seconds > MAX_WAIT || verb == "wait" && seconds == 0 {
+                    self.typed = format!("{seconds} seconds is not from {} to {MAX_WAIT}; nothing sent", u32::from(verb == "wait"));
+                    return true;
+                }
+                if plugin_url(url).is_none() {
+                    self.typed = format!("{url:?} is not an address; nothing sent (!{verb} <seconds> <url> ;)");
+                    return true;
+                }
+                let request = self.request();
+                let (wait, after) = if verb == "wait" { (Some(seconds), None) } else { (None, Some(seconds)) };
+                host.send(&FromPlugin::Http { request, method: Method::Get, url: url.to_string(), headers: vec![], wait, after }, &[]);
+            }
+            "save" | "forget" | "save-large" if !self.keeps => self.typed = "this host keeps no records; nothing sent".into(),
+            "save" if arg.trim().is_empty() => self.typed = "nothing to save; !forget ; forgets the record".into(),
+            "save" | "forget" => {
+                let request = self.request();
+                host.save(request, if verb == "save" { arg.as_bytes() } else { &[] });
+            }
+            "save-large" => {
+                let request = self.request();
+                host.save(request, &vec![0; MAX_RECORD + 1]);
+            }
+            "tool" if self.app.is_none() => self.typed = "no app here; nothing sent".into(),
+            "tool" => {
+                let (tool, arguments) = arg.split_once(' ').unwrap_or((arg, "{}"));
+                // The host ends a plug-in that sends another shape.
+                if !is_tool(tool) || object(arguments.as_bytes()).is_none() {
+                    self.typed = "not a tool's name and a JSON object; nothing sent (!tool <NAME> <JSON object> ;)".into();
+                    return true;
+                }
+                let request = self.request();
+                host.tool(request, tool, arguments.as_bytes());
             }
             "write" => {
                 let request = self.request();
@@ -177,6 +380,22 @@ impl Echo {
             "picture" => {
                 host.send(&FromPlugin::Picture { picture: PictureId(1) }, &[1, 2, 3]);
                 self.picture = true;
+            }
+            "gauges" => {
+                self.gauge = arg.parse().ok();
+                self.show_gauge(host);
+            }
+            "blocks" if host.takes_blocks() && !arg.is_empty() => {
+                let player = blocks::Player::new(arg);
+                player.show(host);
+                self.player = Some(player);
+                self.strip = None;
+            }
+            "strip" | "blocks" => {
+                self.player = None;
+                let arg = if verb == "blocks" && !arg.is_empty() { "月光码头" } else { arg };
+                self.strip = (!arg.is_empty()).then(|| (arg.to_string(), String::new()));
+                self.show_strip(host);
             }
             "pictures" => {
                 let (n, kib) = arg.split_once(' ').unwrap_or((arg, "1"));
@@ -194,6 +413,73 @@ impl Echo {
             }
             "arm" => self.armed = Some(file_and_count(arg)),
             "greedy" => self.greedy = Some(arg.to_string()),
+            #[cfg(windows)]
+            _ => return self.process_command(verb, arg, host),
+            #[cfg(not(windows))]
+            _ => self.typed = format!("unknown command {verb:?}"),
+        }
+        true
+    }
+
+    /// The commands only a process can carry out.
+    #[cfg(windows)]
+    fn process_command(&mut self, verb: &str, arg: &str, host: &mut Host) -> bool {
+        use std::time::Duration;
+        let pause = || std::thread::sleep(Duration::from_millis(5));
+        match verb {
+            "where" => {
+                let here = std::env::current_dir().unwrap_or_default();
+                self.typed = format!("{}|{}|{}|{}", self.path.as_deref().unwrap_or(""), here.display(), host.data_dir().display(), host.dark());
+            }
+            "tick" => {
+                let n: u32 = arg.parse().unwrap_or(1);
+                let remote = host.remote();
+                std::thread::spawn(move || {
+                    for i in 0..n {
+                        pause();
+                        remote.notify(&format!("tick {i}"), Level::Info);
+                    }
+                    remote.ui(Tree { root: Node { id: "ticked".into(), kind: Kind::Divider } });
+                });
+                self.typed = "ticking".into();
+            }
+            "chatter" => {
+                let (remote, tree) = (host.remote(), self.tree());
+                std::thread::spawn(move || loop {
+                    remote.ui(tree.clone());
+                });
+                self.typed = "chattering".into();
+            }
+            "later" => {
+                let (file, _) = file_and_count(arg);
+                let remote = host.remote();
+                std::thread::spawn(move || {
+                    pause();
+                    remote.reveal(file);
+                    remote.notify("revealed", Level::Info);
+                });
+            }
+            "window" if !host.is_hosted() => self.typed = "no place for a window".into(),
+            "window" => self.window = self.window.or_else(|| window::make(host.remote())),
+            "print" => {
+                println!("this is not a frame");
+                eprintln!("nor is this");
+                self.typed = "printed".into();
+            }
+            "close" => host.close(),
+            "exit" => std::process::exit(arg.parse().unwrap_or(3)),
+            "child" | "outlive" => {
+                // A program every Windows has that runs for a minute.
+                let mut command = std::process::Command::new("ping");
+                command.args(["-n", "60", "127.0.0.1"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
+                if verb == "outlive" {
+                    ft_plugin_guest::outlive(&mut command, 0);
+                }
+                self.typed = match command.spawn() {
+                    Ok(child) => format!("child {}", child.id()),
+                    Err(e) => format!("no child: {e}"),
+                };
+            }
             _ => self.typed = format!("unknown command {verb:?}"),
         }
         true
@@ -205,12 +491,25 @@ impl Echo {
         request
     }
 
+    /// On its own window, every key is told while what is typed ends so.
+    fn takes_keys(&self) -> bool {
+        self.window.is_some() && self.typed.ends_with("keys")
+    }
+
     fn tree(&self) -> Tree {
+        if let Some(window) = self.window {
+            // There is something to go back from while something is typed.
+            return Tree { root: Node { id: "window".into(), kind: Kind::Window { window, height: 240, back: !self.typed.is_empty(), keys: self.takes_keys() } } };
+        }
         let mut children = vec![
             Node { id: "title".into(), kind: Kind::Text { text: "Echo".into(), style: TextStyle::Title } },
             Node { id: "typed".into(), kind: Kind::Text { text: if self.typed.is_empty() { "在关键字后面输入文字，这里会原样显示。".into() } else { self.typed.clone() }, style: TextStyle::Hint } },
-            Node { id: "drop".into(), kind: Kind::DropZone { label: "把文件拖到这里".into(), accept: vec![], multiple: true } },
+            Node { id: "drop".into(), kind: Kind::DropZone { label: "把文件拖到这里".into(), accept: vec![], multiple: true, slim: false } },
         ];
+        if let Some(app) = self.app {
+            children.push(Node { id: "app".into(), kind: Kind::Text { text: format!("app: {app:?}"), style: TextStyle::Hint } });
+            children.push(Node { id: "connect".into(), kind: Kind::Button { label: "接入".into(), enabled: app != AppState::Ready, strong: false } });
+        }
         if !self.files.is_empty() {
             let rows = self
                 .files
@@ -229,14 +528,21 @@ impl Echo {
                 })
                 .collect();
             children.push(Node { id: "files".into(), kind: Kind::List { rows } });
-            children.push(Node { id: "clear".into(), kind: Kind::Button { label: "清空".into(), enabled: true } });
+            children.push(Node { id: "clear".into(), kind: Kind::Button { label: "清空".into(), enabled: true, strong: false } });
         }
         if self.picture {
-            children.push(Node { id: "picture".into(), kind: Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "sent".into() } });
+            children.push(Node { id: "picture".into(), kind: Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "sent".into(), large: false, spots: vec![] } });
         }
         Tree { root: Node { id: "root".into(), kind: Kind::Column { children } } }
     }
 }
+
+/// A picture of one pixel (PNG).
+const DOT: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+    0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0x0f, 0x04, 0x00, 0x09, 0xfb, 0x03, 0xfd, 0xfb, 0x5e, 0x6b, 0x2b,
+    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
 
 /// FNV-1a over the bytes, 64-bit.
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -256,9 +562,8 @@ fn size_text(size: u64) -> String {
     }
 }
 
-ft_plugin_guest::plugin!(Echo);
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use ft_plugin_guest::core::ui::DroppedFile;
@@ -272,14 +577,27 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_saved_with_a_host_that_keeps_no_records() {
+        for (record, sends) in [(None, false), (Some(RecordOutcome::Empty), true)] {
+            let mut echo = Echo::default();
+            deliver(&mut echo, ToPlugin::Open { api: 2, record, app: None }, &[]);
+            sent();
+            for line in ["!save x ;", "!forget ;", "!save-large ;"] {
+                deliver(&mut echo, ToPlugin::Input { text: line.into() }, &[]);
+                assert_eq!(sent().iter().any(|(m, _)| matches!(m, FromPlugin::Save { .. })), sends, "{line}");
+            }
+        }
+    }
+
+    #[test]
     fn open_shows_the_panel_and_a_drop_asks_to_read_each_file() {
         let mut echo = Echo::default();
-        deliver(&mut echo, ToPlugin::Open { api: 1 }, &[]);
+        deliver(&mut echo, ToPlugin::Open { api: 2, record: None, app: None }, &[]);
         let out = sent();
         assert_eq!(out.len(), 1);
         assert!(ui(&out).find("drop").is_some());
         assert!(ui(&out).find("files").is_none());
-        let files = vec![DroppedFile { file: FileId(1), name: "a.png".into(), size: 1200 }, DroppedFile { file: FileId(2), name: "b.txt".into(), size: 3 * 1024 * 1024 }];
+        let files = vec![DroppedFile { file: FileId(1), name: "a.png".into(), size: 1200, path: None }, DroppedFile { file: FileId(2), name: "b.txt".into(), size: 3 * 1024 * 1024, path: None }];
         deliver(&mut echo, ToPlugin::Event { event: Event::Dropped { id: "drop".into(), files } }, &[]);
         let out = sent();
         assert_eq!(out[0].0, FromPlugin::Read { request: RequestId(0), file: FileId(1) });
@@ -323,7 +641,7 @@ mod tests {
         let mut echo = Echo::default();
         deliver(&mut echo, ToPlugin::Input { text: "!http https://a.b/c".into() }, &[]);
         let out = sent();
-        assert_eq!(out[0].0, FromPlugin::Http { request: RequestId(0), method: Method::Get, url: "https://a.b/c".into(), headers: vec![] });
+        assert_eq!(out[0].0, FromPlugin::Http { request: RequestId(0), method: Method::Get, url: "https://a.b/c".into(), headers: vec![], wait: None, after: None });
         deliver(&mut echo, ToPlugin::Http { request: RequestId(0), outcome: HttpOutcome::Refused }, &[]);
         let out = sent();
         assert_eq!(ui(&out).find("typed").unwrap().kind, Kind::Text { text: "http #0: Refused".into(), style: TextStyle::Hint });

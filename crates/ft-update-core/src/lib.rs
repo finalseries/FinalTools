@@ -16,6 +16,7 @@
 
 pub mod base64;
 pub mod hex;
+pub mod idle;
 pub mod installer;
 pub mod key;
 pub mod manifest;

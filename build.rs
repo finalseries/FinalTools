@@ -36,12 +36,35 @@ const MEMORY_FLAGS: u16 = 0x1030;
 /// holder is the one the repository's policy allows.
 const PRODUCT_NAME: &str = "FinalTools";
 const COMPANY_NAME: &str = "The FinalTools contributors";
-const ORIGINAL_FILENAME: &str = "finaltools.exe";
+const BIN: &str = env!("CARGO_PKG_NAME");
 /// Language 0x0804 (zh-CN), code page 0x04B0 (Unicode): the `StringTable` key and the `Translation` value.
 const LANGUAGE: u16 = 0x0804;
 const CODE_PAGE: u16 = 0x04B0;
 
 fn main() {
+    if BIN == "ft-screenshot" {
+        println!("cargo:rerun-if-changed=../../Cargo.toml");
+        println!("cargo:rerun-if-changed=../../build.rs");
+        println!("cargo:rerun-if-changed=src/ft-screenshot.manifest");
+        println!("cargo:rerun-if-changed=../../assets/brand/app-icon.ico.b64");
+        println!("cargo:rerun-if-changed=../ft-launcher-win/src/base64.rs");
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets the package directory");
+            let manifest = Path::new(&dir).join("src/ft-screenshot.manifest");
+            println!("cargo:rustc-link-arg-bin={BIN}=/MANIFEST:EMBED");
+            println!("cargo:rustc-link-arg-bin={BIN}=/MANIFESTINPUT:{}", manifest.display());
+            // Its result and pin manager windows carry the same icon as the launcher's.
+            embed_icon(&Path::new(&dir).join("../../assets/brand/app-icon.ico.b64"));
+            // Ship the host's product version even though this internal crate stays at 0.0.0.
+            let cargo = std::fs::read_to_string("../../Cargo.toml").expect("workspace manifest");
+            let version = cargo.lines().skip_while(|line| *line != "[package]").skip(1)
+                .take_while(|line| !line.starts_with('['))
+                .find_map(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
+                .expect("FinalTools package version");
+            embed_version(version);
+        }
+        return;
+    }
     println!("cargo:rerun-if-changed=src/finaltools.manifest");
     println!("cargo:rerun-if-changed=assets/brand/app-icon.ico.b64");
     println!("cargo:rerun-if-changed=crates/ft-launcher-win/src/base64.rs");
@@ -52,19 +75,27 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bin=finaltools=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bin=finaltools=/MANIFESTINPUT:{}", manifest.display());
-        let out_dir = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");
-        let text = std::fs::read(Path::new(&dir).join("assets").join("brand").join("app-icon.ico.b64"))
-            .expect("assets/brand/app-icon.ico.b64 is in the repository");
-        let res = icon_res(&base64::decode_vec(&text)).expect("assets/brand/app-icon.ico.b64 holds an .ico");
-        let out = Path::new(&out_dir).join("finaltools-icon.res");
-        std::fs::write(&out, res).expect("OUT_DIR is writable");
-        println!("cargo:rustc-link-arg-bin=finaltools={}", out.display());
+        embed_icon(&Path::new(&dir).join("assets").join("brand").join("app-icon.ico.b64"));
         let version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets the package version");
-        let parts = version_parts(&version).expect("Cargo.toml's version is MAJOR.MINOR.PATCH");
-        let out = Path::new(&out_dir).join("finaltools-version.res");
-        std::fs::write(&out, version_res(&version, parts)).expect("OUT_DIR is writable");
-        println!("cargo:rustc-link-arg-bin=finaltools={}", out.display());
+        embed_version(&version);
     }
+}
+
+fn embed_icon(base64: &Path) {
+    let text = std::fs::read(base64).expect("assets/brand/app-icon.ico.b64 is in the repository");
+    let res = icon_res(&base64::decode_vec(&text)).expect("assets/brand/app-icon.ico.b64 holds an .ico");
+    let out_dir = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");
+    let out = Path::new(&out_dir).join(format!("{BIN}-icon.res"));
+    std::fs::write(&out, res).expect("OUT_DIR is writable");
+    println!("cargo:rustc-link-arg-bin={BIN}={}", out.display());
+}
+
+fn embed_version(version: &str) {
+    let parts = version_parts(version).expect("Cargo.toml's version is MAJOR.MINOR.PATCH");
+    let out_dir = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");
+    let out = Path::new(&out_dir).join(format!("{BIN}-version.res"));
+    std::fs::write(&out, version_res(version, parts)).expect("OUT_DIR is writable");
+    println!("cargo:rustc-link-arg-bin={BIN}={}", out.display());
 }
 
 /// `MAJOR.MINOR.PATCH` as the four numbers of a binary version, the fourth 0; no pre-release or build text.
@@ -138,9 +169,9 @@ fn version_res(version: &str, parts: [u16; 4]) -> Vec<u8> {
         // would be.
         string("CompanyName", COMPANY_NAME),
         string("FileVersion", version),
-        string("InternalName", "finaltools"),
+        string("InternalName", BIN),
         string("LegalCopyright", &format!("Copyright {COMPANY_NAME}")),
-        string("OriginalFilename", ORIGINAL_FILENAME),
+        string("OriginalFilename", &format!("{BIN}.exe")),
         string("ProductName", PRODUCT_NAME),
         string("ProductVersion", version),
     ];

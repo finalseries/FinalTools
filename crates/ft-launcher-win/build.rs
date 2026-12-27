@@ -29,6 +29,13 @@ fn main() {
         }
     };
     std::fs::write(&out, text).expect("OUT_DIR is writable");
+    // An example that runs GPUI imports what only Common Controls v6 has, so it needs the program's own manifest.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        let program = manifest.join("../../src/finaltools.manifest");
+        println!("cargo:rerun-if-changed={}", program.display());
+        println!("cargo:rustc-link-arg-examples=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-examples=/MANIFESTINPUT:{}", program.display());
+    }
 }
 
 fn find_lock(from: &Path) -> Option<PathBuf> {
@@ -148,6 +155,8 @@ fn licence_files(dir: &Path) -> Vec<(String, String)> {
     files
 }
 
+/// A line for each package, then the texts, each after the packages it covers. The page says so in its own language:
+/// nothing here is in one.
 fn notices(lock: &str) -> String {
     let packages = parse_lock(lock);
     let roots = source_roots();
@@ -155,36 +164,32 @@ fn notices(lock: &str) -> String {
     // Each distinct text, with the packages (and file names) it covers.
     let mut texts: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut order: HashMap<String, usize> = HashMap::new();
-    let mut count = 0;
     for i in reached(&packages) {
         let p = &packages[i];
         if !p.registry {
             continue;
         }
-        count += 1;
         let label = format!("{} {}", p.name, p.version);
         let dir = roots.iter().map(|r| r.join(format!("{}-{}", p.name, p.version))).find(|d| d.is_dir());
         let Some(dir) = dir else {
             println!("cargo:warning=no unpacked source for {label}; its notice lists the name only");
-            list.push_str(&format!("{label}（未找到许可证文件）\n"));
+            list.push_str(&format!("{label}: NOASSERTION (no license file)\n"));
             continue;
         };
-        let expression = licence_expression(&dir).unwrap_or_else(|| "未注明".to_string());
-        list.push_str(&format!("{label}：{expression}\n"));
+        let expression = licence_expression(&dir).unwrap_or_else(|| "NOASSERTION".to_string());
+        list.push_str(&format!("{label}: {expression}\n"));
         for (file, text) in licence_files(&dir) {
             let n = order.len();
             order.entry(text.clone()).or_insert(n);
-            texts.entry(text).or_default().push(format!("{label}（{file}）"));
+            texts.entry(text).or_default().push(format!("{label} ({file})"));
         }
     }
-    let mut out = String::from("第三方组件许可声明\n\n");
-    out.push_str(&format!("本程序包含以下 {count} 个第三方组件，各按其许可证使用：\n\n"));
-    out.push_str(&list);
+    let mut out = list;
     let mut by_order: Vec<(usize, &String, &Vec<String>)> = texts.iter().map(|(t, who)| (order[t], t, who)).collect();
     by_order.sort();
     for (_, text, who) in by_order {
-        out.push_str("\n――――――――\n适用于：");
-        out.push_str(&who.join("、"));
+        out.push_str("\n――――――――\n");
+        out.push_str(&who.join(", "));
         out.push_str("\n\n");
         out.push_str(text);
         out.push('\n');

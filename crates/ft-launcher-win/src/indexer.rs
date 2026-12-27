@@ -423,10 +423,11 @@ impl State {
         });
         if spawned.is_err() {
             log(&format!("scan of {s:?}: worker could not start"));
-            let first_retry = self.timing.retry[0];
+            let retry = self.timing.retry;
             let st = self.state(s);
             st.running = None;
-            st.due = Some(now + first_retry);
+            st.due = Some(now + retry[st.failures.min(retry.len() - 1)]);
+            st.failures += 1;
         }
     }
 
@@ -476,11 +477,14 @@ impl State {
         }
     }
 
-    /// Unwatched sources whose last scan started at least `age` ago.
+    /// Failures wait for their retry. A mere change hint must not postpone a healthy source's rescan.
     fn stale_unwatched(&self, now: Instant, age: Duration) -> Vec<SourceId> {
         self.sources
             .iter()
-            .filter(|(s, st)| self.scanner.enabled(**s) && !st.covered && st.last_scan.is_none_or(|t| now.duration_since(t) >= age))
+            .filter(|(s, st)| {
+                st.running.is_none() && st.failures == 0 && self.scanner.enabled(**s)
+                    && !st.covered && st.last_scan.is_none_or(|t| now.duration_since(t) >= age)
+            })
             .map(|(s, _)| *s)
             .collect()
     }
@@ -496,7 +500,7 @@ impl State {
                     if let Some(d) = st.due {
                         take(d);
                     }
-                    if self.shown && self.scanner.enabled(*s) && !st.covered {
+                    if self.shown && st.failures == 0 && self.scanner.enabled(*s) && !st.covered {
                         if let Some(t) = st.last_scan {
                             take(t + self.timing.shown_rescan);
                         }
@@ -645,5 +649,34 @@ fn outcome_name(o: &ScanOutcome) -> String {
         ScanOutcome::Partial { items, unreadable } => format!("partial, {} items, unreadable {unreadable:?}", items.len()),
         ScanOutcome::Failed => "failed".into(),
         ScanOutcome::TimedOut => "timed out".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shown_failed_source_waits_for_its_retry_even_with_a_stale_catalog() {
+        let (tx, _rx) = channel();
+        let mailbox = Mailbox { tx, wake: Arc::new(Wake::new().unwrap()) };
+        let scanner = SystemScanner(SourceDirs { packaged: true, ..SourceDirs::none() });
+        let mut state = State::new(Arc::new(scanner), Timing::default(), mailbox);
+        state.shown = true;
+        let s = SourceId::PackagedApps;
+        let age = state.timing.shown_rescan;
+        let now = Instant::now();
+        for last in [None, Some(now - age)] {
+            state.state(s).last_scan = last;
+            state.finish_scan(s, now, Scanned { outcome: ScanOutcome::Failed, watch: None, watch_covers: false }, &|_| {});
+            let retry = state.state(s).due.unwrap();
+            assert!(state.stale_unwatched(now, age).is_empty());
+            assert_eq!(state.next_deadline(), Some(retry));
+        }
+        state.state(s).due = None;
+        state.finish_scan(s, now, Scanned { outcome: ScanOutcome::Ok(vec![]), watch: None, watch_covers: false }, &|_| {});
+        state.state(s).due = Some(now + age + Duration::from_millis(500));
+        assert_eq!(state.next_deadline(), Some(now + age));
+        assert_eq!(state.stale_unwatched(now + age, age), [s]);
     }
 }

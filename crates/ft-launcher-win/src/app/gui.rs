@@ -10,12 +10,13 @@
 //! handled in a message of the app's own window ([`WM_UI`]), and what the app tells the window is left for its next
 //! frame.
 
+use ft_common::tr;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
 use ft_ui::input_window::{self as ui, InputEvent, InputHandle, InputHost};
 use ft_ui::picture::Picture;
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+use ft_ui::plugin_panel::PanelEvent;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 
@@ -51,9 +52,12 @@ thread_local! {
     /// The own loop runs; one was asked for and its message is still queued.
     static OWN_LOOP: Cell<bool> = const { Cell::new(false) };
     static OWN_LOOP_ASKED: Cell<bool> = const { Cell::new(false) };
+    /// Where the window being moved by its row was when that began: this one or the history's, one at a time.
+    static GRABBED_AT: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// While the app itself places the window: the rectangle it asked for, which a DPI change then takes instead of
     /// the system's suggestion.
     static PLACING: Cell<Option<RECT>> = const { Cell::new(None) };
+    static DRAGGING: Cell<bool> = const { Cell::new(false) };
     /// A summon being timed: its number, the time of its message (when the key was pressed, to the system's tick), and
     /// the moment its message was taken.
     static SUMMON: Cell<Option<(u64, u32, Instant)>> = const { Cell::new(None) };
@@ -61,11 +65,29 @@ thread_local! {
     static TAKEN: Cell<Option<Instant>> = const { Cell::new(None) };
     static SUMMONS: Cell<u64> = const { Cell::new(0) };
     /// The result line the left button went down on, while it is down and no confirm step shows.
-    static PRESSED: Cell<Option<usize>> = const { Cell::new(None) };
+    static PRESSED: Cell<Option<At>> = const { Cell::new(None) };
     /// Summons that came before the window existed: the message, and when and where it was made.
     static HELD: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
     /// While a held summon is handled: its own time and pointer, in place of those of the message being handled.
     static REPLAYED: Cell<Option<(u32, POINT)>> = const { Cell::new(None) };
+}
+
+/// The person took hold of the window's row.
+pub(super) fn grabbed(hwnd: HWND) {
+    let mut r = RECT::default();
+    // SAFETY: plain query into a local.
+    let known = unsafe { GetWindowRect(hwnd, &mut r) }.is_ok();
+    GRABBED_AT.with(|h| h.set(known.then_some((r.left, r.top))));
+}
+
+/// And let go of it: where the window is now, and whether that is another place. `None` when the system does not say
+/// where it is, which is no drag.
+pub(super) fn let_go(hwnd: HWND) -> Option<(RECT, bool)> {
+    let from = GRABBED_AT.with(|h| h.take());
+    let mut r = RECT::default();
+    // SAFETY: plain query into a local.
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+    Some((r, from.is_some_and(|at| at != (r.left, r.top))))
 }
 
 struct Host;
@@ -79,6 +101,9 @@ impl InputHost for Host {
         match with(|a| input_scene(a, height_px, dpi)) {
             Some(mut scene) => {
                 scene.shown.showing = timed;
+                // Here for every scene, a plug-in's panel too: the person's own switch, 动画效果 in Windows' settings.
+                scene.still = !crate::centre::animates();
+                scene.travel = glide::travel();
                 LAST_SCENE.with(|l| *l.borrow_mut() = scene.clone());
                 scene
             }
@@ -101,6 +126,10 @@ impl InputHost for Host {
         if unsafe { PostMessageW(Some(handles().hwnd), WM_UI, WPARAM(0), LPARAM(0)) }.is_err() {
             log("input window: an event is queued; its message could not be posted");
         }
+    }
+
+    fn window_stands(&self) -> bool {
+        hosted::stands()
     }
 
     fn clipboard_offers_files(&self) -> bool {
@@ -127,7 +156,10 @@ pub(super) fn run() -> bool {
         });
         // The management centre, hidden until it is asked for.
         settings::make(cx, ask_own_loop);
+        // The notes' window, too.
+        notes::make(cx);
         hgui::open(cx);
+        strip::begin(cx);
         // Until the window exists, the messages already waiting are handled by the own loop, as before.
         ask_own_loop();
     })
@@ -145,7 +177,8 @@ fn ready(handle: InputHandle) {
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         // Rounded corners where the system draws them (Windows 11); elsewhere the call fails and the corners are square.
         let round = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, std::ptr::from_ref(&round).cast(), std::mem::size_of_val(&round) as u32);
+        let rounded = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, std::ptr::from_ref(&round).cast(), std::mem::size_of_val(&round) as u32);
+        handle.set_rounded(rounded.is_ok());
         if with(|a| a.detach_input_method).unwrap_or(false) {
             windows::Win32::UI::Input::Ime::ImmAssociateContext(hwnd, windows::Win32::UI::Input::Ime::HIMC::default());
         }
@@ -225,8 +258,7 @@ pub(super) fn set_text(text: &str) {
     }
 }
 
-/// Test builds: what the input box shows, for the state file.
-#[cfg(feature = "desktop-tests")]
+/// What the input box shows.
 pub(super) fn box_text() -> String {
     input().map(|i| i.text()).unwrap_or_default()
 }
@@ -244,6 +276,8 @@ pub(super) fn refresh() {
     if let Some(i) = input() {
         i.refresh();
     }
+    strip::settle();
+    hosted::settle();
 }
 
 pub(super) fn set_palette(palette: ft_prefs_core::palette::Palette) {
@@ -256,6 +290,8 @@ pub(super) fn set_palette(palette: ft_prefs_core::palette::Palette) {
 /// Moves and sizes the window, on top, without activating it. A DPI change this causes keeps the rectangle asked
 /// for (WIN-03 is about a drag, where the system's suggestion is taken).
 pub(super) fn place_at(x: i32, y: i32, width: i32, height: i32) {
+    glide::let_go();
+    glide::stop();
     let input = handles().input;
     PLACING.with(|p| p.set(Some(RECT { left: x, top: y, right: x + width, bottom: y + height })));
     // SAFETY: moving our own window; no borrow is held.
@@ -265,17 +301,18 @@ pub(super) fn place_at(x: i32, y: i32, width: i32, height: i32) {
     PLACING.with(|p| p.set(None));
 }
 
-/// The window's height, in place.
-pub(super) fn set_height(height: i32) {
-    let input = handles().input;
-    let mut rc = RECT::default();
-    // SAFETY: plain query and resizing our own window.
+pub(super) fn moving() -> bool {
+    DRAGGING.with(Cell::get) || PLACING.with(|p| p.get().is_some()) || glide::is_on_its_way()
+}
+
+/// The window takes the rectangle `to` where it is among the windows, shown or hidden as it is.
+pub(super) fn put(to: RECT) {
+    PLACING.with(|p| p.set(Some(to)));
+    // SAFETY: moving and sizing our own window; no borrow is held.
     unsafe {
-        let _ = GetWindowRect(input, &mut rc);
-        if rc.bottom - rc.top != height {
-            let _ = SetWindowPos(input, None, 0, 0, rc.right - rc.left, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
+        let _ = SetWindowPos(handles().input, None, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
     }
+    PLACING.with(|p| p.set(None));
 }
 
 /// Shows the window and gives it the foreground and the keyboard: the summon's own step (REQ-01). The time from the
@@ -288,7 +325,9 @@ pub(super) fn show() {
     });
     let taken = TAKEN.with(|t| t.take()).unwrap_or_else(Instant::now);
     SUMMON.with(|s| s.set(Some((n, message_time(), taken))));
-    refresh();
+    if let Some(i) = input() {
+        i.comes_up();
+    }
     // SAFETY: showing and activating our own window; no borrow is held.
     unsafe {
         let _ = ShowWindow(h.input, SW_SHOW);
@@ -308,6 +347,10 @@ pub(super) fn show() {
             )
         });
     }
+    // After the first frame: what the plug-ins show there comes a moment later if it was old.
+    with(|a| a.plugins.shown());
+    strip::settle();
+    hosted::settle();
 }
 
 /// Whether a GPUI window has the keyboard focus on this thread: then GPUI's loop must take the messages.
@@ -384,6 +427,8 @@ pub(super) fn enter_own_loop() {
 fn own_loop() -> bool {
     let mut msg = MSG::default();
     loop {
+        // The keyboard hook is in while a hotkey field records, so that Win alone does not open Start over it.
+        let _ = guarded("recording", || super::key_hook_recording(settings::swallowing()));
         // While a hotkey field of the management centre records, its keys are taken here, before GPUI sees them.
         if holds_focus() && !settings::swallowing() {
             return true;
@@ -422,20 +467,54 @@ fn spot_of(line: Option<usize>) -> Spot {
     }
 }
 
-/// The line a press and its release clicked: both on the same line. A press in the input box or on another line
-/// that is let go over a line clicks nothing.
-fn clicked(pressed: Option<usize>, released: Option<usize>) -> Option<usize> {
-    pressed.filter(|p| released == Some(*p))
+/// A result line of the window and, on a line of pinned icons, the key of the icon.
+type At = (usize, Option<String>);
+
+/// Where a press and its release clicked: both on the same line, and the same icon of it. A press in the input box or
+/// elsewhere on the lines that is let go over a line clicks nothing.
+fn clicked(pressed: Option<At>, released: Option<At>) -> Option<At> {
+    pressed.filter(|p| released.as_ref() == Some(p))
 }
 
-/// The pick drawn on the `line`-th result line of the window: the session's lines come after the plug-in rows.
-fn pick_on(line: usize) -> Option<usize> {
+/// The pick drawn there: the session's lines come after the plug-in rows. Beside the icons of a pinned line is none.
+fn pick_on((line, pin): At) -> Option<usize> {
     with(|a| {
         let v = a.session.view();
+        if let Some(key) = pin {
+            // The icon or entry that was drawn there, wherever it stands by now.
+            let key = EntryKey::new(key);
+            return v.pinned_pick(&key).or_else(|| v.recent_pick(&key));
+        }
         let k = plugin_lines(a);
-        (line >= k && line < shown_lines(a)).then(|| v.pick_at_line(v.top + line - k)).flatten()
+        let line = (line >= k && line < shown_lines(a)).then(|| v.top + line - k)?;
+        match v.lines.get(line)? {
+            Line::Pins { .. } | Line::Recents { .. } => None,
+            _ => v.pick_at_line(line),
+        }
     })
     .flatten()
+}
+
+/// The wheel over the results. What a button still held was pressed on has moved away: letting it go clicks nothing.
+/// The plug-in rows stay where they are; a selected one keeps the selection until the session's own had to move to stay
+/// in sight, which is then the one that shows (08-plugins: one line is selected in all).
+fn scrolled(lines: i32) {
+    if with(|a| a.session.confirm().is_some() || a.plugins.is_open()).unwrap_or(true) {
+        return;
+    }
+    let at = || with(|a| (a.session.view().top, a.session.view().selected)).unwrap_or_default();
+    let was = at();
+    dispatch(Event::Scrolled(lines));
+    let now = at();
+    if now == was {
+        return;
+    }
+    PRESSED.with(|p| p.set(None));
+    if now.1 != was.1 {
+        with(|a| a.plugins.set_selected(None));
+    }
+    gui::refresh();
+    write_test_state();
 }
 
 /// The plug-in row drawn on the `line`-th result line, if that line is one.
@@ -456,7 +535,7 @@ enum CloseAs {
     Escape,
 }
 
-/// A confirm step comes first (it takes every key, and closes a panel the moment it opens); then an open panel,
+/// A confirm step comes first (it takes every key, a panel open under it or not); then an open panel,
 /// which Esc closes before anything of the session's.
 fn close_as(held: bool, confirm: bool, panel_open: bool) -> CloseAs {
     match (confirm, panel_open, held) {
@@ -489,15 +568,6 @@ fn close_asked(held: bool, how: &str) {
     }
 }
 
-/// The item menu Shift+F10 (or the menu key) opens: the selected pick's, unless a plug-in row is selected, which has
-/// no item menu (the session's selection under it is not the one shown).
-pub(super) fn row_menu_target(plugin_selected: Option<usize>, session_selected: Option<usize>) -> Option<usize> {
-    match plugin_selected {
-        Some(_) => None,
-        None => session_selected,
-    }
-}
-
 /// [`WM_UI`] also announces the plug-ins' thread's results: each read is answered to the plug-in and each decoded
 /// picture drawn; and [`super::plugins_changed`], which starts reading the plug-ins again. When the new list comes,
 /// the rows for the text in the box are made again (their selection too) and take their lines from the session's.
@@ -508,11 +578,26 @@ fn plugin_results() {
     if let Some(out) = with(|a| a.plugins.poll()).flatten() {
         plugin_outcome(out);
     }
+    for text in with(|a| a.plugins.take_said()).unwrap_or_default() {
+        super::show_notice(&text);
+    }
+}
+
+/// 结束 on the 已安装 page ([`plugins::Plugins::end_plugin`]).
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn end_plugin(id: &str) {
+    if let Some(out) = with(|a| a.plugins.end_plugin(id)) {
+        plugin_outcome(out);
+    }
 }
 
 /// What a change of the plug-ins did to the panel, drawn: the panel left when it closed, otherwise the rows for the
 /// text in the box made again (their selection too) when they changed.
 fn plugin_outcome(out: plugins::Outcome) {
+    // Those that can be pinned first: a plug-in that is gone takes its open panel with it, and its pin too.
+    if out.rows_changed {
+        with(put_pins);
+    }
     if out.closed {
         leave_panel();
     } else {
@@ -528,25 +613,84 @@ fn plugin_outcome(out: plugins::Outcome) {
         }
         plugin_resize();
     }
+    if out.connect {
+        connect_app();
+    }
+    if let Some(window) = out.front {
+        come_forward(window);
+    }
     write_test_state();
 }
 
-/// #60's store is about to change plug-in `id` on disk: before it does, its open panel closes with the plug-in
-/// stopped, and its rows go until the plug-ins are read again ([`plugins::Plugins::withdraw`]). On the window's
-/// thread, from the store's step (the unit tests stand in for it).
-#[cfg_attr(test, allow(dead_code))]
-pub(super) fn withdraw_plugin(id: &str) {
-    if let Some(out) = with(|a| a.plugins.withdraw(id)) {
-        plugin_outcome(out);
+/// The plug-in's window in the panel was pressed while another program was in front, and the keyboard with it.
+fn come_forward(window: hosted::Window) {
+    if !hosted::is_seen(window) {
+        return;
+    }
+    let input = handles().input;
+    // SAFETY: activating our own window, unless it was hidden meanwhile; no borrow is held. The plug-in let it; refused, it
+    // stays where it is.
+    unsafe {
+        if IsWindowVisible(input).as_bool() {
+            let _ = SetForegroundWindow(input);
+        }
     }
 }
 
-/// Opens the plug-in of row `row` for the typed text: the box then holds what followed the keyword, for the plug-in.
+/// The open plug-in asked for the person to be shown where its service is connected: 应用 opens on it, in the panel's place.
+fn connect_app() {
+    let Some(id) = with(|a| a.plugins.open_app()).flatten() else { return };
+    if nested_loop_running(handles().hwnd) || crate::dialogs::system_dialog_open() {
+        log("input window: a plug-in asked for 应用 while a dialog is open; nothing opened");
+        return;
+    }
+    open_settings_at(|h| settings::Entry::Notice { launcher: h }, Some(settings::PageId::Apps));
+    settings::show_app(&id);
+}
+
+/// #60's store is about to change plug-in `id` on disk: before it does, its open panel closes with the plug-in
+/// stopped, and its rows go until the plug-ins are read again ([`plugins::Plugins::withdraw`]). Whether no process of it
+/// is left. On the window's thread, from the store's step (the unit tests stand in for it).
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn withdraw_plugin(id: &str) -> bool {
+    let Some((out, gone)) = with(|a| a.plugins.withdraw(id)) else { return true };
+    plugin_outcome(out);
+    gone
+}
+
+/// Opens the plug-in of row `row` for the typed text: the box then holds what followed the keyword, for the plug-in. One
+/// without a panel has the foreground for a window of its own instead, as an entry that is started has.
 fn open_plugin_row(row: usize) {
+    open_typed(|p, text| p.open_row(row, text));
+}
+
+/// Opens a plug-in with the typed text as `open` does, which returns what the plug-in was given. The session has the text in
+/// one line, as the box shows it; a plug-in may take what was pasted with the breaks it had.
+fn open_typed(open: impl FnOnce(&mut plugins::Plugins, &str) -> Option<String>) {
+    glide::hold();
     let text = with(|a| a.session.text().to_string()).unwrap_or_default();
-    let rest = plugins::rest_of(&text);
-    let opened = with(|a| a.plugins.open_row(row, &text)).unwrap_or(false);
-    if opened {
+    let text = input().map_or(text.clone(), |i| i.as_pasted(&text));
+    let rest = with(|a| open(&mut a.plugins, &text)).flatten();
+    plugin_opened(rest);
+}
+
+/// 打开 in the management centre, which has given its place to the input window.
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn open_plugin(id: &str) {
+    glide::hold();
+    let rest = with(|a| a.plugins.open_named(id)).unwrap_or(false).then(String::new);
+    plugin_opened(rest);
+}
+
+/// The box then holds `rest`, unless none was opened.
+fn plugin_opened(rest: Option<String>) {
+    if !with(|a| a.plugins.is_open()).unwrap_or(false) {
+        glide::let_go();
+    }
+    if let Some(rest) = rest {
+        if !with(|a| a.plugins.is_open()).unwrap_or(true) {
+            return dispatch(Event::ToolOpened { hand_back: false });
+        }
         if let Some(i) = input() {
             i.set_text(&rest);
         }
@@ -555,12 +699,25 @@ fn open_plugin_row(row: usize) {
     write_test_state();
 }
 
-/// The panel closes: the plug-in is told, the box is emptied, and the session searches for nothing again.
-pub(super) fn leave_panel() {
-    with(|a| a.plugins.close());
+/// The panel closes: the plug-in is told, the box is emptied, and the session searches for nothing again. Under a
+/// confirm step (the plug-in closed itself, or the store took it away) the box and the keys are the step's: it stands,
+/// and the session's query is what shows after it.
+fn leave_panel() {
+    glide::let_go();
+    let step = with(|a| {
+        a.plugins.close();
+        a.covered_input = None;
+        a.session.confirm().is_some()
+    });
+    if step == Some(true) {
+        gui::refresh();
+        return;
+    }
+    glide::because(glide::Why::Closes);
     set_text("");
     dispatch(Event::TextChanged(String::new()));
     plugin_resize();
+    glide::settled();
     // The window stayed through a deactivation for the panel only: closed while another program's window has the
     // activation, it hides now as that deactivation would have hidden it.
     // SAFETY: plain queries.
@@ -580,11 +737,17 @@ fn plugin_step(step: impl FnOnce(&mut App) -> plugins::Outcome) {
     } else {
         plugin_resize();
     }
+    if out.connect {
+        connect_app();
+    }
+    if let Some(window) = out.front {
+        come_forward(window);
+    }
     write_test_state();
 }
 
 /// A key the plug-ins take before the session (08-plugins): while a panel is open, Esc and Backspace close it and
-/// Enter and the arrows do nothing of the session's; while plug-in rows show, the arrows walk them with the picks as
+/// Enter is told to the plug-in and the arrows do nothing of the session's; while plug-in rows show, the arrows walk them with the picks as
 /// one column and Enter on a selected row opens it. `true` when the session is not to see the key.
 fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
     let Some((open, rows, selected, picks, session_selected, confirm)) = with(|a| {
@@ -597,6 +760,13 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
     if confirm {
         return false;
     }
+    // Ctrl+Enter is Enter where it asks no plug-in: in a panel, on a blank box, or when none has a question mark as keyword.
+    if key == ui::Key::Ask && with(|a| a.ask_offered().is_some()).unwrap_or(false) {
+        if !held {
+            open_typed(plugins::Plugins::ask);
+        }
+        return true;
+    }
     if open {
         match key {
             ui::Key::Escape | ui::Key::Backspace => {
@@ -604,7 +774,12 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
                     leave_panel();
                 }
             }
-            ui::Key::Enter | ui::Key::Up | ui::Key::Down => {}
+            ui::Key::Enter | ui::Key::Ask => {
+                if !held {
+                    with(|a| a.plugins.entered());
+                }
+            }
+            ui::Key::Up | ui::Key::Down | ui::Key::Left | ui::Key::Right => {}
         }
         return true;
     }
@@ -629,7 +804,7 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
             write_test_state();
             true
         }
-        ui::Key::Enter => match selected {
+        ui::Key::Enter | ui::Key::Ask => match selected {
             Some(row) => {
                 if !held {
                     open_plugin_row(row);
@@ -638,7 +813,7 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
             }
             None => false,
         },
-        ui::Key::Escape | ui::Key::Backspace => false,
+        ui::Key::Escape | ui::Key::Backspace | ui::Key::Left | ui::Key::Right => false,
     }
 }
 
@@ -650,15 +825,30 @@ pub(super) fn drain() {
             break;
         }
     }
+    let _ = guarded("strip events", strip::drain);
     let _ = guarded("plug-in results", plugin_results);
+    let _ = guarded("strip", strip::settle);
+    let _ = guarded("a plug-in's window", hosted::settle);
 }
 
 fn on_event(event: InputEvent, at: u32) {
-    // 08-plugins: while a panel is open the menus and the paste of files are not offered.
-    let panel_open = with(|a| a.plugins.is_open()).unwrap_or(false);
-    if panel_open && matches!(event, InputEvent::RowMenuKey | InputEvent::RightUp { .. } | InputEvent::PasteKey { files: true }) {
+    // 08-plugins: while a panel is open the menus and the paste of files are not offered. What the person does while a
+    // confirm step shows over the panel is the step's.
+    let (open, panel_open) = with(|a| (a.plugins.is_open(), panel_shows(a))).unwrap_or((false, false));
+    if panel_open && matches!(event, InputEvent::RowMenuKey | InputEvent::RightUp { .. }) || open && matches!(event, InputEvent::PasteKey { files: true }) {
         return;
     }
+    // The list of the strip over the window goes with whatever is done here, and an Esc is for it alone.
+    let elsewhere = matches!(event, InputEvent::TextChanged(_) | InputEvent::Key { .. } | InputEvent::LeftDown { .. } | InputEvent::RightUp { .. });
+    if elsewhere && strip::close_list() && matches!(event, InputEvent::Key { key: ui::Key::Escape, .. }) {
+        return;
+    }
+    // What was there before a panel is a picture: a press on it is on nothing.
+    let event = match event {
+        InputEvent::LeftDown { double, .. } if panel_open => InputEvent::LeftDown { line: None, pin: None, double },
+        InputEvent::LeftUp { .. } if panel_open => InputEvent::LeftUp { line: None, pin: None },
+        other => other,
+    };
     // What the window tells belongs to the launcher's session; the history has its own window.
     match event {
         // 08-plugins: the box is the open plug-in's; otherwise the text may bring up plug-in rows.
@@ -677,8 +867,10 @@ fn on_event(event: InputEvent, at: u32) {
             let event = match key {
                 ui::Key::Up => Event::KeyMade { key: Key::Up, composing, held, made: at },
                 ui::Key::Down => Event::KeyMade { key: Key::Down, composing, held, made: at },
+                ui::Key::Left => Event::KeyMade { key: Key::Left, composing, held, made: at },
+                ui::Key::Right => Event::KeyMade { key: Key::Right, composing, held, made: at },
                 // A repeat of a key held down is never a fresh press; `at` is when the key was made (03's REQ-311).
-                ui::Key::Enter => Event::KeyMade { key: Key::Enter, composing, held, made: at },
+                ui::Key::Enter | ui::Key::Ask => Event::KeyMade { key: Key::Enter, composing, held, made: at },
                 ui::Key::Escape => Event::KeyMade { key: Key::Escape, composing, held, made: at },
                 // 03's REQ-330: the window sends it only as a fresh press on an empty box with something attached.
                 ui::Key::Backspace => Event::KeyMade { key: Key::Backspace, composing: false, held: false, made: at },
@@ -688,7 +880,19 @@ fn on_event(event: InputEvent, at: u32) {
         // D10 and K-410: Alt+F4 acts as Esc; held down while a confirm step shows, its repeats are no fresh close.
         // 08-plugins: with a panel open it closes the panel, as Esc does.
         InputEvent::CloseKey { held } => close_asked(held, "Alt+F4"),
-        InputEvent::RowMenuKey => row_menu_from_keyboard(),
+        InputEvent::RowMenuKey => row_menu(MenuAt::Row),
+        InputEvent::MoreMenu => {
+            if !panel_open {
+                row_menu(MenuAt::Footer);
+            }
+        }
+        InputEvent::FooterMenu => footer_menu(),
+        // As Enter would, on what is selected now.
+        InputEvent::FooterEnter => {
+            if !panel_open {
+                on_event(InputEvent::Key { key: ui::Key::Enter, composing: false, held: false }, at);
+            }
+        }
         InputEvent::WindowMenuKey => dispatch(Event::WindowMenu),
         // 03's REQ-328: a paste key with files on the clipboard attaches them; any paste key ends a read still out.
         InputEvent::PasteKey { files: true } => start_paste(),
@@ -696,24 +900,24 @@ fn on_event(event: InputEvent, at: u32) {
             with(|a| a.paste.end());
         }
         // Every left press reaches the session, which voids a confirm step on any press but a fresh one on a choice.
-        InputEvent::LeftDown { line, double } => {
+        InputEvent::LeftDown { line, pin, double } => {
             let confirm = with(|a| a.session.confirm().is_some()).unwrap_or(false);
-            PRESSED.with(|p| p.set(if confirm { None } else { line }));
+            PRESSED.with(|p| p.set(if confirm { None } else { line.map(|l| (l, pin)) }));
             let spot = if confirm { spot_of(line) } else { Spot::Elsewhere };
             // SAFETY: plain query.
             let double_click_ms = unsafe { GetDoubleClickTime() };
             dispatch(Event::Pressed { spot, double, double_click_ms, made: at });
         }
-        InputEvent::LeftUp { line } => {
-            let pressed = PRESSED.with(|p| p.take());
+        InputEvent::LeftUp { line, pin } => {
+            let clicked = clicked(PRESSED.with(|p| p.take()), line.map(|l| (l, pin)));
             if with(|a| a.session.confirm().is_some()).unwrap_or(false) {
                 dispatch(Event::Released { spot: spot_of(line) });
-            } else if let Some(row) = clicked(pressed, line).and_then(plugin_row_on) {
+            } else if let Some(row) = clicked.as_ref().and_then(|(line, _)| plugin_row_on(*line)) {
                 // 08-plugins: a click on a plug-in row opens its panel.
                 dispatch(Event::Released { spot: Spot::Elsewhere });
                 open_plugin_row(row);
             } else {
-                match clicked(pressed, line).and_then(pick_on) {
+                match clicked.and_then(pick_on) {
                     Some(r) => dispatch(Event::RowClicked(r)),
                     // The press this release ends opens nothing later.
                     None => dispatch(Event::Released { spot: Spot::Elsewhere }),
@@ -721,17 +925,167 @@ fn on_event(event: InputEvent, at: u32) {
             }
         }
         // A right-click on a row opens its item menu; anywhere else in the window, the window menu.
-        InputEvent::RightUp { line } => {
-            with(|a| a.menu_at_pointer = true);
-            match line.and_then(pick_on) {
-                Some(r) => dispatch(Event::RowMenu(r)),
-                None => dispatch(Event::WindowMenu),
+        InputEvent::RightUp { line, pin } => {
+            with(|a| a.menu_at = MenuAt::Pointer);
+            // 08-plugins: a plug-in's row has a menu of its own, and is the selected one then.
+            let plugin = line.and_then(plugin_row_on).and_then(|row| {
+                with(|a| {
+                    let key = a.plugins.key_of_row(row, a.session.text())?;
+                    a.plugins.set_selected(Some(row));
+                    Some(key)
+                })?
+            });
+            match (plugin, line.map(|l| (l, pin)).and_then(pick_on)) {
+                (Some(key), _) => dispatch(Event::PluginMenu(key)),
+                (None, Some(r)) => {
+                    with(|a| a.plugins.set_selected(None));
+                    dispatch(Event::RowMenu(r));
+                }
+                (None, None) => dispatch(Event::WindowMenu),
             }
         }
+        // 08-plugins: the session's pick under a selected plug-in row is not the one that shows.
+        InputEvent::PinToggled => {
+            let event = with(|a| match plugin_selected(a) {
+                _ if open => None,
+                Some(row) => a.plugins.key_of_row(row, a.session.text()).map(Event::PluginPinToggled),
+                None => Some(Event::PinToggled),
+            });
+            if let Some(event) = event.flatten() {
+                dispatch(event);
+            }
+        }
+        InputEvent::PinShifted { back } => {
+            if !open {
+                dispatch(Event::PinShifted { back });
+            }
+        }
+        InputEvent::PinDragged { key, to, stamp } => {
+            if !open {
+                dispatch(Event::PinDragged { key: EntryKey::new(key), to: EntryKey::new(to), stamp });
+            }
+        }
+        InputEvent::Scrolled(lines) => scrolled(lines),
         InputEvent::LogoClicked => logo_clicked(),
+        // 08-plugins: what a plug-in shows in the row leads to its panel.
+        InputEvent::GaugeOver(on) => strip::over(on),
+        InputEvent::GaugeClicked(id) => {
+            if !open {
+                open_plugin(&id);
+            }
+        }
+        // As 贴图管理 from its row.
+        InputEvent::StickersClicked => dispatch(Event::ExtensionAsked(EntryKey::new(shot::launcher::MANAGE))),
+        // 08-plugins: the × beside the plug-in's name. A click told after the panel went closes nothing else.
+        InputEvent::ChipClosed => {
+            if panel_open {
+                log("input window: the plug-in's × clicked; its panel closes");
+                leave_panel();
+                write_test_state();
+            }
+        }
         InputEvent::Presented(shown) => presented(shown, at),
+        InputEvent::Frame => glide::step(),
         // 08-plugins: what the person did in the panel goes to the plug-in.
-        InputEvent::Panel(e) => plugin_step(|a| a.plugins.panel_event(e)),
+        InputEvent::Panel(e) => {
+            if panel_takes(&e, panel_open) {
+                plugin_step(|a| a.plugins.panel_event(e));
+            }
+        }
+    }
+}
+
+/// Whether the plug-in gets what the person did in its panel. `shows` is false once a confirm step is over the panel: a
+/// press told before the next frame drew the step does nothing, since what it asked for could no longer be seen. A
+/// field's new text still goes, for the panel comes back with it, and so does a slider's number.
+fn panel_takes(event: &PanelEvent, shows: bool) -> bool {
+    shows || matches!(event, PanelEvent::Component(ft_plugin_core::ui::Event::Changed { .. } | ft_plugin_core::ui::Event::Slid { .. }))
+}
+
+/// What the menu at the bottom left of the window offers: with a plug-in's panel open, what is the plug-in's comes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FooterItem {
+    Settings,
+    Plugins,
+    Window(WindowItem),
+    Quit,
+    PluginSettings,
+    PluginApp,
+    PluginPin { pinned: bool },
+    /// `esc`: that key does it too.
+    PluginClose { esc: bool },
+}
+
+fn launcher_items() -> Vec<FooterItem> {
+    let window = ft_launcher_core::session::WINDOW_ITEMS.map(FooterItem::Window);
+    [FooterItem::Settings, FooterItem::Plugins].into_iter().chain(window).chain([FooterItem::Quit]).collect()
+}
+
+/// `app`: it works with a service of the person's. `esc`: that key closes it.
+fn plugin_items(app: bool, pinned: bool, esc: bool) -> Vec<FooterItem> {
+    let app = app.then_some(FooterItem::PluginApp);
+    [FooterItem::PluginSettings].into_iter().chain(app).chain([FooterItem::PluginPin { pinned }, FooterItem::Settings, FooterItem::PluginClose { esc }]).collect()
+}
+
+fn footer_look(item: &FooterItem) -> (u8, char, String) {
+    let (group, glyph, label) = match item {
+        FooterItem::PluginSettings => (0, '\u{E713}', tr!("插件设置", "Plug-in settings")),
+        FooterItem::PluginApp => (0, '\u{E71B}', tr!("应用连接", "App connection")),
+        FooterItem::PluginPin { pinned: false } => (0, '\u{E718}', tr!("固定到输入窗", "Pin to the launcher")),
+        FooterItem::PluginPin { pinned: true } => (0, '\u{E77A}', tr!("取消固定", "Unpin")),
+        FooterItem::Settings => (1, '\u{E713}', tr!("设置", "Settings")),
+        FooterItem::Plugins => (1, '\u{EA86}', tr!("管理插件", "Manage plug-ins")),
+        FooterItem::Window(item) => {
+            let (group, glyph, label) = window_look(item);
+            return (group + 2, glyph, label);
+        }
+        FooterItem::PluginClose { esc: true } => (4, '\u{E711}', tr!("关闭插件\tEsc", "Close plug-in\tEsc")),
+        FooterItem::PluginClose { esc: false } => (4, '\u{E711}', tr!("关闭插件", "Close plug-in")),
+        FooterItem::Quit => (4, '\u{E7E8}', tr!("退出 FinalTools", "Quit FinalTools")),
+    };
+    (group, glyph, label.into())
+}
+
+/// A click on the bottom left of the window.
+fn footer_menu() {
+    let h = handles();
+    if nested_loop_running(h.hwnd) || crate::dialogs::system_dialog_open() {
+        return;
+    }
+    let Some((plugin, confirm, esc)) = with(|a| {
+        let open = a.plugins.open_plugin().filter(|_| panel_shows(a));
+        let plugin = open.map(|p| (p.id.clone(), p.app.is_some(), a.session.user().pinned.contains(&ft_launcher_core::session::plugin_key(&p.id))));
+        (plugin, a.session.confirm().is_some(), esc_closes(a.plugins.panel_scene().as_ref()))
+    }) else {
+        return;
+    };
+    if confirm {
+        // As the window's menu: it answers the step with no.
+        return dispatch(Event::WindowMenu);
+    }
+    let items = plugin.as_ref().map_or_else(launcher_items, |(_, app, pinned)| plugin_items(*app, *pinned, esc));
+    let chosen = show_menu(items, footer_look, footer_place(false));
+    after_modal();
+    // The plug-in may have closed under the menu.
+    let still = |id: &str| with(|a| panel_shows(a) && a.plugins.open_plugin().is_some_and(|p| p.id == id)).unwrap_or(false);
+    let settings = |page| open_settings_at(|h| settings::Entry::Notice { launcher: h }, page);
+    match (chosen, plugin) {
+        (None, _) => {}
+        (Some(FooterItem::Settings), _) => settings(None),
+        (Some(FooterItem::Plugins), _) => settings(Some(settings::PageId::PluginsInstalled)),
+        (Some(FooterItem::Window(item)), _) => dispatch(Event::WindowMenuChosen(item)),
+        (Some(FooterItem::Quit), _) => request_quit(),
+        (Some(FooterItem::PluginSettings), Some((id, ..))) => {
+            settings(Some(settings::PageId::PluginsInstalled));
+            settings::show_installed(&id);
+        }
+        (Some(FooterItem::PluginApp), Some((id, ..))) => {
+            settings(Some(settings::PageId::Apps));
+            settings::show_app(&id);
+        }
+        (Some(FooterItem::PluginPin { .. }), Some((id, ..))) => dispatch(Event::PluginPinToggled(ft_launcher_core::session::plugin_key(&id))),
+        (Some(FooterItem::PluginClose { .. }), Some((id, ..))) if still(&id) => leave_panel(),
+        (Some(_), _) => {}
     }
 }
 
@@ -774,6 +1128,7 @@ fn presented(shown: ui::Shown, at: u32) {
 }
 
 unsafe extern "system" fn input_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let lp = if msg == WM_SIZE { glide::told_size(lp) } else { lp };
     let handled = guarded("input window message", || on_message(hwnd, msg, wp, lp)).flatten();
     match handled {
         Some(r) => r,
@@ -796,9 +1151,9 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 trace(|| format!("deactivated: to {}", describe(other)));
             }
             if inactive && !modal_open() && !counts_as_ours(other) && !history_shown() {
-                // Toward this program's settings window, once it is up, the hide waits until that activation has
+                // Toward this program's settings window or its notes, once up, the hide waits until that activation has
                 // finished (04's D9); every other deactivation is handled here.
-                if crate::centre::is_other(other) {
+                if crate::dialogs::works_like_another(other) {
                     defer_deactivation(Mode::Launcher);
                 } else {
                     // 08-plugins: not while a plug-in's panel is open.
@@ -828,16 +1183,47 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             close_asked(false, "WM_CLOSE");
             Some(LRESULT(0))
         }
+        // Dragged from here on: it is where it goes.
+        WM_ENTERSIZEMOVE => {
+            DRAGGING.with(|d| d.set(true));
+            glide::arrive();
+            grabbed(hwnd);
+            None
+        }
         WM_EXITSIZEMOVE => {
             let r = gpui_proc(hwnd, msg, wp, lp);
-            let mut rc = RECT::default();
-            // SAFETY: plain query.
-            unsafe {
-                let _ = GetWindowRect(hwnd, &mut rc);
-            }
+            let let_go = let_go(hwnd);
             refresh_monitors();
-            if let Some(monitor) = with(|a| a.monitors.of_window(hwnd)) {
-                dispatch(Event::DragEnded { top_left: PointPx { x: rc.left, y: rc.top }, monitor });
+            let ended = let_go.and_then(|(rc, moved)| {
+                with(|a| {
+                    let monitor = a.monitors.of_window(hwnd);
+                    // The place that is remembered is the launcher's, also when a large panel or a strip had moved it.
+                    let top_left = PointPx { x: dragged_left(a, monitor, rc.left), y: dragged_top(a, monitor, rc.top) };
+                    Event::DragEnded { top_left, monitor, moved }
+                })
+            });
+            DRAGGING.with(|d| d.set(false));
+            match ended {
+                Some(e) => dispatch(e),
+                // The room a strip asked for meanwhile is made now, as a dispatch does.
+                None => refresh(),
+            }
+            Some(r)
+        }
+        WM_WINDOWPOSCHANGING => {
+            // SAFETY: what the message carries, ours to change until it is done.
+            hosted::under(unsafe { &mut *(lp.0 as *mut WINDOWPOS) });
+            None
+        }
+        // The strip over the window and a plug-in's window in it go where this one does.
+        WM_WINDOWPOSCHANGED => {
+            // SAFETY: what the message carries.
+            let raised = !unsafe { &*(lp.0 as *const WINDOWPOS) }.flags.contains(SWP_NOZORDER);
+            let r = gpui_proc(hwnd, msg, wp, lp);
+            strip::follow();
+            hosted::follow();
+            if raised {
+                hosted::raise();
             }
             Some(r)
         }
@@ -854,6 +1240,19 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The menu at the bottom left: 设置 is in both, each group is in one piece, and what a plug-in's is about is that plug-in
+    /// before the program.
+    #[test]
+    fn the_menu_at_the_bottom_left_has_the_settings() {
+        let labels = |items: Vec<FooterItem>| items.iter().map(|i| footer_look(i).2).collect::<Vec<_>>();
+        assert_eq!(labels(launcher_items()), ["设置", "管理插件", "添加文件…", "添加文件夹…", "清空使用历史", "退出 FinalTools"]);
+        assert_eq!(labels(plugin_items(true, false, true)), ["插件设置", "应用连接", "固定到输入窗", "设置", "关闭插件\tEsc"]);
+        assert_eq!(labels(plugin_items(false, true, false)), ["插件设置", "取消固定", "设置", "关闭插件"]);
+        for items in [launcher_items(), plugin_items(true, true, true)] {
+            assert!(items.iter().map(|i| footer_look(i).0).is_sorted());
+        }
+    }
 
     /// 03's SAFE-301: a choice is the line it is drawn on, as the window tells it; every other place is elsewhere.
     #[test]
@@ -905,22 +1304,36 @@ mod tests {
         assert_eq!(close_as(false, true, true), CloseAs::Escape, "the confirm step's");
     }
 
-    /// Fix round 1, item 4: Shift+F10 on a selected plug-in row opens no item menu of the session's pick under it.
+    /// A press in the panel told after a confirm step came over it reaches no plug-in; the text typed before it does.
     #[test]
-    fn the_menu_key_on_a_plugin_row_opens_nothing() {
-        assert_eq!(row_menu_target(Some(0), Some(0)), None);
-        assert_eq!(row_menu_target(None, Some(2)), Some(2));
-        assert_eq!(row_menu_target(None, None), None);
+    fn a_panel_under_a_confirm_step_is_not_pressed() {
+        use ft_plugin_core::ui::Event;
+        let changed = PanelEvent::Component(Event::Changed { id: "a".into(), value: "x".into() });
+        let presses = [
+            PanelEvent::Component(Event::Clicked { id: "a".into() }),
+            PanelEvent::Component(Event::Submitted { id: "a".into(), value: "x".into() }),
+            PanelEvent::Component(Event::RowClicked { list: "l".into(), row: "r".into() }),
+            PanelEvent::Component(Event::RowButton { list: "l".into(), row: "r".into(), button: "b".into() }),
+            PanelEvent::Dropped { id: "d".into(), paths: vec!["a.png".into()] },
+        ];
+        assert!(presses.iter().all(|e| panel_takes(e, true) && !panel_takes(e, false)));
+        let slid = PanelEvent::Component(Event::Slid { id: "s".into(), value: 1, done: true });
+        assert!([changed, slid].iter().all(|e| panel_takes(e, true) && panel_takes(e, false)));
     }
+
 
     /// A click is a press and a release on the same line: a drag out of the input box, or from one line to another,
     /// clicks nothing.
     #[test]
     fn a_click_needs_its_press_on_the_same_line() {
-        assert_eq!(clicked(Some(2), Some(2)), Some(2));
-        assert_eq!(clicked(None, Some(2)), None, "pressed in the input box");
-        assert_eq!(clicked(Some(1), Some(2)), None, "pressed on another line");
-        assert_eq!(clicked(Some(1), None), None, "let go outside the lines");
+        assert_eq!(clicked(Some((2, None)), Some((2, None))), Some((2, None)));
+        assert_eq!(clicked(None, Some((2, None))), None, "pressed in the input box");
+        assert_eq!(clicked(Some((1, None)), Some((2, None))), None, "pressed on another line");
+        assert_eq!(clicked(Some((1, None)), None), None, "let go outside the lines");
+        let pin = |key: &str| Some((0, Some(key.to_string())));
+        assert_eq!(clicked(pin("a"), pin("a")), pin("a"), "one pinned icon");
+        assert_eq!(clicked(pin("a"), pin("b")), None, "pressed on another icon, or on what stood there before");
+        assert_eq!(clicked(Some((0, None)), pin("b")), None, "pressed beside the icons");
         assert_eq!(clicked(None, None), None);
     }
 }

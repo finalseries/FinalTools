@@ -1,0 +1,78 @@
+# Blacksmith blocks jobs before checkout at the owner's $0 spend limit.
+# Only this default-branch workflow can request a retry. Never check out PR code here.
+name: Retry quota-blocked tests
+on:
+  workflow_run:
+    workflows: [tests]
+    types: [completed]
+permissions: {}
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.path == '.github/workflows/tests.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Retry only confirmed spend-limit failures on GitHub
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          import json, os, re, subprocess
+          from urllib.parse import urlencode
+
+          api = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions"
+          run = f"{api}/runs/{os.environ['RUN_ID']}"
+
+          def get(path):
+              return json.loads(subprocess.check_output(["gh", "api", path]))
+
+          # A real failure in any group or lint must stay red, even in a mixed run.
+          jobs = get(f"{run}/attempts/1/jobs?per_page=100")
+          if any(j["conclusion"] not in ("success", "failure", "skipped") for j in jobs["jobs"]):
+              raise SystemExit(0)
+          failed = [j for j in jobs["jobs"] if j["conclusion"] == "failure"]
+          if not failed or jobs["total_count"] != len(jobs["jobs"]):
+              raise SystemExit(0)
+          for job in failed:
+              # GitHub always reruns the dependent aggregate with its failed inputs.
+              if job["name"] == "tests" and len(failed) > 1:
+                  continue
+              if not any(label.startswith("blacksmith-") for label in job["labels"]):
+                  raise SystemExit(0)
+              if any(s["name"] in ("Affected", "Crates", "Clippy", "Every group and lint passed")
+                     and s["conclusion"] != "skipped" for s in job["steps"]):
+                  raise SystemExit(0)
+              # Treat the log as data only. Do not emit its contents to the runner.
+              url = f"{os.environ['GITHUB_API_URL']}/{api}/jobs/{job['id']}/logs"
+              log = subprocess.check_output(
+                  ["curl", "--disable", "--fail", "--silent", "--show-error", "--location",
+                   "--proto", "=https", "--header", "@-", url],
+                  input=f"Authorization: Bearer {os.environ['GH_TOKEN']}\n".encode(),
+              )
+              if not re.search(rb"spend(?:ing)? limit.{0,100}(reached|exceeded)|"
+                               rb"(reached|exceeded).{0,100}spend(?:ing)? limit", log, re.I):
+                  raise SystemExit(0)
+
+          # A manual retry might already have started while this workflow queued.
+          latest = get(run)
+          if latest["run_attempt"] != 1 or latest["conclusion"] != "failure":
+              raise SystemExit(0)
+
+          # PR attempts share one concurrency group. An old retry could cancel a newer build.
+          if latest["event"] == "pull_request":
+              query = urlencode({"event": "pull_request", "branch": latest["head_branch"], "per_page": 1})
+              newest = get(f"{api}/workflows/tests.yml/runs?{query}")["workflow_runs"]
+              if not newest or newest[0]["id"] != latest["id"]:
+                  print("Skipping a superseded or unconfirmed PR run.")
+                  raise SystemExit(0)
+
+          print("Blacksmith spend limit confirmed. Retrying failed jobs once on GitHub.")
+          subprocess.run(["gh", "api", "-X", "POST", f"{run}/rerun-failed-jobs"], check=True)

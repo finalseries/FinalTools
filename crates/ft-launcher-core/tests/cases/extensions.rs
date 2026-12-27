@@ -1,0 +1,239 @@
+//! The host may swap its action source while the launcher is already visible.
+use ft_actions_core::registry::Named;
+use ft_common::lang::Text;
+use ft_launcher_core::{
+    catalog::EntryKey,
+    placement::{Dpi, MonitorInfo, PlaceInput, RectPx},
+    session::{Action, ActionOutcome, Command, Effect, Event, Extension, Key, MenuItem, Notice, Pick, Section, Session, PIN_PLACE},
+    settings::Settings,
+    user::UserData,
+};
+
+fn summon(s: &mut Session) {
+    let at = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
+    s.handle(1, Event::Hotkey { focused: false, at });
+    s.handle(2, Event::TextChanged(String::new()));
+}
+
+fn session() -> Session {
+    session_of(Default::default())
+}
+
+fn session_of(user: UserData) -> Session {
+    let bounds = RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
+    let screen = MonitorInfo { primary: true, bounds, work: bounds, dpi: Dpi(96) };
+    let mut s = Session::with_actions(Default::default(), user, vec![screen], Default::default());
+    summon(&mut s);
+    s
+}
+
+fn capture() -> Extension {
+    Extension { key: EntryKey::new("shot|capture"), display: "FinalTools 截图".into(), aliases: &["畫面", "Screenshot", "截圖"], glyph: 'x', leads: &["截图", "screenshot"] }
+}
+
+#[test]
+fn replacing_results_retains_builtin_identity_and_aliases() {
+    let mut s = session();
+    let key = EntryKey::for_named(Named::Screenshot);
+    s.handle(3, Event::TextChanged("截图".into()));
+    s.replace_extensions([capture()], Some(Text::new("系统截图工具", "Windows' screenshot tool")));
+    assert_eq!(s.named_display(Named::Screenshot), "系统截图工具");
+    assert_eq!(s.target_label(&key).unwrap().0, "系统截图工具");
+    assert_eq!(s.view().extensions[0].extension.display, "FinalTools 截图");
+    let builtin = |s: &Session| s.view().actions.iter().any(|a| a.action == Action::Named(Named::Screenshot));
+    assert!(builtin(&s));
+    for query in ["系统截图工具", "截图", "截屏", "截圖", "螢幕截圖", "Screenshot"] {
+        s.handle(4, Event::TextChanged(query.into()));
+        assert!(builtin(&s), "{query}");
+    }
+    s.handle(5, Event::TextChanged("jietu".into()));
+    assert_eq!(s.view().extensions.len(), 1);
+    s.handle(6, Event::TextChanged("畫面".into()));
+    assert_eq!(s.view().extensions[0].matched.as_deref(), Some("畫面"));
+    s.replace_extensions([Extension { key: EntryKey::new("other"), display: "画面".into(), aliases: &[], glyph: 'y', leads: &[] }], None);
+    assert!(s.view().extensions.is_empty());
+    s.handle(7, Event::TextChanged("画面".into()));
+    assert_eq!(s.view().extensions[0].extension.key.as_str(), "other");
+    s.replace_extensions([], None);
+    assert!(s.view().extensions.is_empty());
+    assert_eq!(s.named_display(Named::Screenshot), "截图");
+    s.handle(8, Event::TextChanged("截图".into()));
+    assert!(builtin(&s));
+    assert!(s.view().extensions.is_empty());
+}
+
+#[test]
+fn extension_hides_first_learns_on_dispatch_and_keeps_pins_while_disabled() {
+    let mut s = session();
+    s.replace_extensions([capture()], None);
+    s.handle(3, Event::TextChanged("畫面".into()));
+    let effects = s.handle(4, Event::Key { key: Key::Enter, composing: false });
+    let [Effect::HideForExtension, Effect::RunExtension { ticket, key }] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(*key, capture().key);
+    assert!(s.user().recents.is_empty());
+    s.handle(5, Event::ActionFinished { ticket: *ticket, outcome: ActionOutcome::Done });
+    assert_eq!(s.user().history.total(key), 1);
+    summon(&mut s);
+    assert_eq!(s.view().extensions[0].section, Section::Recent);
+    let menu = s.handle(6, Event::RowMenu(0));
+    assert!(matches!(menu.last(), Some(Effect::ShowMenu { items, .. }) if items == &[MenuItem::Pin, MenuItem::RemoveFromRecents]));
+    s.handle(7, Event::MenuChosen { key: key.clone(), item: MenuItem::Pin });
+    assert_eq!(s.view().extensions[0].section, Section::Pinned);
+    let stamp = s.pins_stamp();
+    s.replace_extensions([], None);
+    assert!(s.view().extensions.is_empty());
+    assert!(s.user().pinned.contains(key));
+    // What the next frame shows has its own stamp, which an event that changes no pin leaves.
+    let next = s.pins_stamp();
+    s.handle(7, Event::Scrolled(1));
+    assert!(next > stamp && s.pins_stamp() == next);
+    s.replace_extensions([capture()], None);
+    assert_eq!(s.view().extensions[0].section, Section::Pinned);
+    s.handle(8, Event::RowMenu(0));
+    s.handle(9, Event::MenuChosen { key: key.clone(), item: MenuItem::Unpin });
+    assert_eq!(s.view().extensions[0].section, Section::Recent);
+}
+
+/// The host's own button for one runs it as its row does; it is no recent one for that.
+#[test]
+fn an_extension_asked_for_by_its_button_hides_and_runs() {
+    let mut s = session();
+    let ask = || Event::ExtensionAsked(capture().key);
+    assert!(s.handle(3, ask()).is_empty(), "it is not there");
+    s.replace_extensions([capture()], None);
+    let effects = s.handle(4, ask());
+    let [Effect::HideForExtension, Effect::RunExtension { ticket, key }] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(*key, capture().key);
+    assert!(!s.visible());
+    s.handle(5, Event::ActionFinished { ticket: *ticket, outcome: ActionOutcome::Done });
+    assert!(s.user().recents.is_empty() && s.user().history.total(key) == 0);
+    assert!(s.handle(6, ask()).is_empty(), "the window is hidden");
+}
+
+/// Two of one name, which are nowhere, are told apart by their numbers; one of another name needs none.
+#[test]
+fn pinned_extensions_of_one_name_have_numbers() {
+    let mut s = session();
+    let of = |key: &str, display: &'static str| Extension { key: EntryKey::new(key), display: display.into(), aliases: &[], glyph: 'x', leads: &[] };
+    let all = [of("a", "翻译"), of("b", "截图"), of("c", "翻译")];
+    s.replace_extensions(all.clone(), None);
+    for e in &all {
+        s.handle(3, Event::Command(Command::Pin(e.key.clone())));
+    }
+    assert_eq!(s.view().pins.len(), 3);
+    assert_eq!([0, 1, 2].map(|n| s.view().pinned_detail(n)), [Some("(1)"), None, Some("(3)")]);
+}
+
+/// REQ-66: one pinned from its menu where the pinned area is full is kept, and the notice says why it does not show.
+#[test]
+fn an_extension_pinned_past_the_limit_is_told() {
+    let mut s = session();
+    let of = |key: &str, display: &'static str| Extension { key: EntryKey::new(key), display: display.into(), aliases: &[], glyph: 'x', leads: &[] };
+    s.replace_extensions([of("a", "翻译"), of("b", "取色")], None);
+    s.handle(3, Event::SettingsChanged(Settings { pinned_limit: 1, ..Settings::default() }));
+    s.handle(3, Event::Command(Command::Pin(EntryKey::new("a"))));
+    s.handle(4, Event::TextChanged("取色".into()));
+    let at = s.view().picks().position(|(_, p)| matches!(p, Pick::Extension(_))).unwrap();
+    s.handle(5, Event::RowMenu(at));
+    let told = |effects: &[Effect]| effects.iter().any(|e| *e == Effect::Notify(Notice::PinnedPastLimit { name: "取色".into(), limit: 1 }));
+    let effects = s.handle(6, Event::MenuChosen { key: EntryKey::new("b"), item: MenuItem::Pin });
+    assert!(told(&effects), "{effects:?}");
+    assert!(s.user().pinned.contains(&EntryKey::new("b")));
+}
+
+#[test]
+fn the_leading_extension_is_first_whatever_was_learned() {
+    let mut s = session();
+    s.replace_extensions([capture()], None);
+    let first = |s: &Session| matches!(s.view().pick(0), Some(Pick::Extension(e)) if e.extension.key == capture().key);
+    // The built-in one is chosen again and again.
+    for i in 0..9 {
+        s.handle(3, Event::TextChanged("截图".into()));
+        let at = s.view().picks().position(|(_, p)| matches!(p, Pick::Action(_))).unwrap();
+        for _ in 0..at {
+            s.handle(4, Event::Key { key: Key::Down, composing: false });
+        }
+        let effects = s.handle(5 + i, Event::Key { key: Key::Enter, composing: false });
+        for e in effects {
+            if let Effect::Run { ticket, .. } = e {
+                s.handle(6, Event::ActionFinished { ticket, outcome: ActionOutcome::Done });
+            }
+        }
+        summon(&mut s);
+    }
+    for query in ["截图", "截圖", "截", " 截图 ", "screenshot", "Screenshot", "screens"] {
+        s.handle(9, Event::TextChanged(query.into()));
+        assert!(first(&s), "{query}");
+        assert_eq!(s.view().selected, Some(0));
+        assert!(s.view().first_is_settled, "{query}");
+    }
+    // A few letters say too little.
+    s.handle(9, Event::TextChanged("scr".into()));
+    assert!(!first(&s));
+    assert!(!s.view().first_is_settled);
+}
+
+fn plugin(id: &str, name: &'static str) -> Extension {
+    Extension { key: EntryKey::new(format!("plugin|{id}")), display: name.into(), aliases: &[], glyph: 'p', leads: &[] }
+}
+
+/// The host shows a plug-in's row and finds it; the session keeps its pin, shows it among the pinned ones and has it opened
+/// without hiding, since a panel is in this window.
+#[test]
+fn a_plugin_is_pinned_from_its_row_and_opened_from_its_pin() {
+    let mut s = session();
+    let volume = plugin("volume", "音量");
+    s.replace_plugins(vec![volume.clone()]);
+    s.handle(3, Event::TextChanged("音量".into()));
+    assert!(s.view().extensions.is_empty(), "its row is the host's");
+    let menu = s.handle(4, Event::PluginMenu(volume.key.clone()));
+    assert!(matches!(menu.last(), Some(Effect::ShowMenu { key, items }) if *key == volume.key && items == &[MenuItem::Pin]));
+    let saved = s.handle(5, Event::MenuChosen { key: volume.key.clone(), item: MenuItem::Pin });
+    assert!(saved.contains(&Effect::SaveUserData));
+    let menu = s.handle(6, Event::PluginMenu(volume.key.clone()));
+    assert!(matches!(menu.last(), Some(Effect::ShowMenu { items, .. }) if items == &[MenuItem::Unpin]));
+
+    s.handle(7, Event::TextChanged(String::new()));
+    assert_eq!(s.view().pins.len(), 1);
+    assert_eq!(s.view().extensions[0].extension.display, "音量");
+    assert_eq!(s.handle(8, Event::Key { key: Key::Enter, composing: false }), [Effect::OpenPlugin(volume.key.clone())]);
+    assert!(s.visible() && s.user().recents.is_empty());
+
+    // Switched off, or being updated: its pin is kept for when it is there again.
+    s.replace_plugins(Vec::new());
+    assert!(s.view().pins.is_empty() && s.user().pinned == [volume.key.clone()]);
+    assert!(s.handle(9, Event::PluginMenu(volume.key.clone())).is_empty());
+    s.replace_plugins(vec![volume.clone()]);
+    assert_eq!(s.view().pins.len(), 1);
+
+    s.handle(10, Event::PluginPinToggled(volume.key.clone()));
+    assert!(s.view().pins.is_empty() && s.user().pinned.is_empty());
+    s.handle(11, Event::PluginPinToggled(volume.key.clone()));
+    assert_eq!(s.user().pinned, [volume.key]);
+}
+
+/// The place a first install keeps for a plug-in becomes its pin when it comes. From then on it is as every pin is: gone
+/// with the plug-in, and not a place again.
+#[test]
+fn a_kept_place_becomes_the_plugins_pin() {
+    let (volume, waits) = (plugin("volume", "音量"), plugin("+volume", "音量 · 按一下安装"));
+    let place = Extension { key: EntryKey::new(PIN_PLACE), ..plugin("+", "固定") };
+    let mut user = UserData::default();
+    [&waits.key, &place.key].into_iter().for_each(|k| user.pin(k));
+    let mut s = session_of(user);
+    assert!(!s.replace_plugins(vec![waits.clone(), place.clone()]), "nothing to save");
+    s.handle(3, Event::TextChanged(String::new()));
+    assert_eq!(s.view().pins.len(), 2);
+
+    assert!(s.replace_plugins(vec![volume.clone(), place.clone()]), "to be saved");
+    assert_eq!(s.user().pinned, [volume.key.clone(), place.key.clone()]);
+    assert_eq!(s.view().extensions[0].extension.display, "音量");
+    assert!(!s.replace_plugins(vec![volume.clone(), place.clone()]));
+
+    assert!(!s.replace_plugins(vec![waits, place.clone()]));
+    assert_eq!((s.view().pins.len(), s.user().pinned.len()), (1, 2), "removed: its pin does not show");
+}

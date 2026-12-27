@@ -308,8 +308,48 @@ dragged, catalog ready, launch finished, settings changed, monitors changed, com
 milliseconds inside events; nothing in core reads a clock or a file.
 
 The highlighted row is an index into the visible rows, kept valid by the session on every change: on any
-result change it becomes the first row (REQ-67, K-05), and arrow keys wrap in the single column (REQ-68). The
+result change it becomes the first row (REQ-67, K-05), and arrow keys wrap round the ends (REQ-68). The
 view scrolls so the highlighted row, and the section header right above it, stay visible (REQ-69).
+
+**The pinned area is icons side by side (2026-12-25).** REQ-61 shows the pinned area in the result area and REQ-66
+leaves its layout to the implementation: with an empty box the first result line is a tray of icons (`Line::Pins`), as
+many as the window's width holds (15 at the default width), and more of them take the next line. The recent area stays
+one column under it. The arrows move as REQ-68 has it for a grid: left and right along a line of icons, up and down
+between lines, to the same place or the line's last. The left and right keys are the box's as soon as it holds a text.
+The end of the input row names the highlighted icon with the key that opens it, and the icon the pointer is on; pins
+whose names are the same, or the same as far as a long one shows, are told apart there by the part of the name or the
+folder that only one of them has (`…\a\…`; `*` stands for the rest where a name has a `…` itself), or by a number
+where no short part does it, and the name is cut for it. In a window under 400 units wide each has its number.
+Presses, drags and right clicks name the icon by its key, so they are on the icon that was drawn.
+
+**The look of it is the person's choice (2026-12-26).** 外观 has 固定区样式 (`Prefs.pin_look`, `PinLook`), three looks of the
+same area with the same keys, order and menus; it shows at once.
+
+| Look | The pinned icons | The recent area |
+| --- | --- | --- |
+| 托盘 (as before, the first choice) | on a light tray, the name at the end of the input row | one column, name and path |
+| 简洁 | no tray, the name at the end of the input row | two columns of an icon and a name (`Line::Recents`), one in a window under 400 units wide; the arrows move in it as in a grid |
+| 焦点 | no tray; the highlighted icon is larger and the others are fainter | one column; over it a free line (`Line::PinName`), where the name stands under its icon and not in the input row |
+
+**The bar at the bottom (2026-12-26).** The input window ends with a bar 40 units high (`SurfaceSpec.footer_height_dip`,
+`ft_ui::footer`), under the result lines and under a plug-in's panel alike, whatever they are. It is no result line: the count of
+lines (REQ-60's 9) is what it was, and the window is 40 units higher.
+
+- At its left end the launcher's mark opens a menu over the bar: 设置, 管理插件, the window menu's items (添加文件…, 添加文件夹…,
+  清空使用历史) and 退出 FinalTools. With a panel open the plug-in's icon and name stand there instead (`08-plugins/panel.md`,
+  section 2). During a confirm step a click there is the window menu's: it answers the step with no.
+- At its right end stand what Enter does with the highlighted row (打开, 执行, 搜索, 复制 or 保存) with its key, and 操作 with Ctrl+K,
+  which opens the row's item menu over the bar. Neither is there while nothing is highlighted, and 操作 is not for a row without
+  a menu. Both can be clicked and do what the keys do.
+
+- Pinning: 固定 in the item menu, or Ctrl+P on the highlighted row, a plug-in's too, which is also what unpins it. The highlight stays on
+  the entry where it still shows. A found row that is pinned has a pin at its end. A pin past the display limit
+  (REQ-66) is kept and a notice says why it does not show.
+- Order (REQ-63): an icon is dragged to its place, or moved one place by Ctrl+Shift+Left or Right. A drag opens nothing
+  wherever it ends. Let go beside the icons, it takes the end of their line. Any key, the wheel, letting go more than a
+  line above or below the icons or as far beyond the window's sides, or a change of what is pinned meanwhile leaves the
+  order as it was. Pins that do not show (a disabled entry, a system one while "search local apps" is off) keep their
+  places among the rest.
 
 Input retention (REQ-08) compares the time since the last hide with the setting: up to the limit keeps the
 text, beyond it clears it. A drag stores where the window was dropped, clamped into the work area of the
@@ -318,6 +358,11 @@ the window in the primary monitor's work area as it is at that summon (the code 
 and writes nothing: the first drag release writes the first remembered position. Writing nothing before the
 first drag is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04. WIN-07 applies to a remembered position that is no longer fully visible: the window is
 centred on the primary monitor and that position replaces the remembered one.
+
+A drag also turns 呼出位置 to the remembered place (REQ-11, the code owner's decision of 2026-12-27). The setting is the
+input window's and the history's together, so the session of the one that was dragged asks for it (`RememberFromNow`)
+and the app changes it for both, as a change made on the page (`remember_from_now`). A press on the row that leaves
+the window where it was is no drag (`moved`): nothing is stored.
 
 **Bound to entries.** An item menu, and every action that comes back later, is bound to the entry's key and
 never to a row number: the menu shown is remembered with its entry, a choice counts only when it was offered
@@ -355,11 +400,11 @@ can do (REQ-30 to REQ-34, REQ-58) but not where; drag and drop is not used, beca
 user clicks another window. The session offers:
 
 - A window menu: opened by a right-click on the window outside the input box and outside a result row, and by
-  Ctrl+M. Items: 添加文件… (system file dialog, owned by the launcher window), 添加文件夹… (system folder
+  Ctrl+M; the menu of the bar at the bottom has its items too. Items: 添加文件… (system file dialog, owned by the launcher window), 添加文件夹… (system folder
   dialog), 清空使用历史.
-- The item menu of a row (right-click on the row, or the Apps key or Shift+F10 on the highlighted row): 打开所在位置
+- The item menu of a row (right-click on the row, or the Apps key or Shift+F10 on the highlighted row, or Ctrl+K): 打开所在位置
   (not for a protocol entry), 以管理员身份运行 (executable targets only), 固定 or 取消固定, 添加别名…, one 移除别名「…」 per alias, 从最近区移除 in the recent area, and 移除条目 on
-  user items only.
+  user items only. A plug-in's row and its pin have 固定 or 取消固定 alone.
 - 添加别名… opens a small prompt owned by the launcher window with one input line; Enter confirms, Esc cancels.
 - The window does not hide while its own menu, dialog or prompt is open, and still hides on a click in another
   application (S-05). Nothing here adds a result row that is not a matching entry (REQ-40), and nothing reads a
@@ -433,7 +478,9 @@ the hotkey is registered (PERF-04). The window is created without its name and n
 registered: the name is how a second start (or anything else) finds it, so whoever can find it can summon it. The single-instance name is derived from the canonical data folder (links,
 `.` and `..` resolved, spelling as stored, compared without case), so every spelling of one folder gives one
 instance. A second start finds the first window and asks it to summon (REQ-07), waiting up to 10 seconds for
-it to appear. A second start that cannot hand over shows the reason in a message box and exits with code 4,
+it to appear. It asks for the single-instance name again all the while: when the first instance ends before it has a
+window, as a start that gives way to a waiting update's installer does (06-update), the second start goes on as the
+first. A second start that cannot hand over shows the reason in a message box and exits with code 4,
 never 0. A setup step that fails releases what the earlier steps created.
 
 **Summon.** On the hotkey message: remember the foreground window, read the pointer position that belongs to
@@ -593,7 +640,10 @@ Declared before any measurement. A change needs a measurement that forces it.
 | Window width W | 640 DIP |
 | Input retention default | 30 seconds |
 | Pinned and recent display limits | 10 and 10 |
-| Layout | single column, so K-07 to K-10 do not apply |
+| Layout | pinned area: a grid of icons 40 DIP apart, 15 across at the default width; everything else one column. K-07, K-08 and K-10 apply; K-09 with the recent area one item wide |
+| Result lines | 40 DIP high, at most 9, headers and lines of pinned icons included |
+| Pin and unpin | the item menu, or Ctrl+P on the highlighted row |
+| Pinned order | drag an icon, or Ctrl+Shift+Left and Right |
 | P-10 | A08 reappears in the recent area after it is unpinned |
 | Window menu | right-click outside the input box and the rows, or Ctrl+M |
 | Item menu | right-click on a row, or the Apps key or Shift+F10 on the highlighted row |

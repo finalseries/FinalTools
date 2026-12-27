@@ -1,0 +1,306 @@
+//! One length-prefixed JSON object per frame. No binary tail.
+//!
+//! The host starts ft-screenshot.exe with STARTUPINFOEX and STARTF_USESTDHANDLES.
+//! Of the two anonymous pipes, only the child's ends appear in the handle list:
+//! hStdInput reads ToHelper frames and hStdOutput writes FromHelper frames.
+//! hStdError is NULL. The helper obtains both pipes with GetStdHandle. Neither
+//! stream carries diagnostics. Closing the host writer signals immediate exit.
+//! In acceptance builds only, --crash-on-start triggers a crash before hello.
+use crate::{
+    annotate::AnnotatePrefs,
+    notice::{FileName, Notice},
+    ocr::{Languages, Recognition},
+    settings::{valid_folder, Format, SaveMode, Settings},
+};
+use ft_common::lang::Lang;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+pub const VERSION: u32 = 14;
+pub const MAX_JSON: usize = 1 << 20;
+
+/// One successful parent directory, only for the lifetime of the host.
+/// Never serialize it into a notice, preferences, or diagnostics.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct SaveFolder(String);
+
+impl SaveFolder {
+    pub fn path(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SaveFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SaveFolder(..)")
+    }
+}
+
+impl TryFrom<String> for SaveFolder {
+    type Error = &'static str;
+
+    fn try_from(path: String) -> Result<Self, Self::Error> {
+        let drive = path.strip_prefix(r"\\?\").unwrap_or(&path);
+        if drive.as_bytes().get(1) == Some(&b':')
+            && path.encode_utf16().count() < 32_768
+            && valid_folder(&path)
+        {
+            Ok(Self(path))
+        } else {
+            Err("invalid save directory")
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveOptions {
+    pub save_mode: SaveMode,
+    pub folder: String,
+    pub format: Format,
+    pub quality: u8,
+}
+
+impl std::fmt::Debug for SaveOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SaveOptions(..)")
+    }
+}
+
+impl From<&Settings> for SaveOptions {
+    fn from(s: &Settings) -> Self {
+        Self {
+            save_mode: s.save_mode,
+            folder: s.folder.clone(),
+            format: s.format,
+            quality: s.quality,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Capture,
+    Ocr,
+    PinClipboard,
+    PinFile,
+    TogglePins,
+    ClosePins,
+    /// The window that lists every pin.
+    ManagePins,
+    #[cfg(feature = "shot-test-actions")]
+    TestOverlay,
+    #[cfg(feature = "shot-test-actions")]
+    TestCrash,
+    #[cfg(feature = "shot-test-actions")]
+    TestHangUi,
+    #[cfg(feature = "shot-test-actions")]
+    TestHangProcess,
+    #[cfg(feature = "shot-test-actions")]
+    TestFailAllocation,
+}
+
+#[cfg(feature = "shot-test-actions")]
+pub const TEST_ACTIONS: &[Action] = &[
+    Action::TestOverlay,
+    Action::TestCrash,
+    Action::TestHangUi,
+    Action::TestHangProcess,
+    Action::TestFailAllocation,
+];
+
+#[cfg(not(feature = "shot-test-actions"))]
+pub const TEST_ACTIONS: &[Action] = &[];
+
+/// Acceptance overlay's 输出为贴图 button. These (left, top, right, bottom)
+/// offsets from the primary monitor's center are physical pixels at every DPI.
+#[cfg(feature = "shot-test-actions")]
+pub const TEST_PIN_BUTTON: (i32, i32, i32, i32) = (-100, 0, 100, 48);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuitReason {
+    Disable,
+    HostExit,
+    Shutdown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ToHelper {
+    Hello {
+        version: u32,
+    },
+    Run {
+        action: Action,
+        trigger_window: u64,
+        settings: Box<Settings>,
+    },
+    AnnotatePrefs(AnnotatePrefs),
+    /// The stored settings for recognitions. Sent after Ready and at every
+    /// change: the menu of a pin starts recognitions without a Run
+    /// (SC-REQ-825).
+    Recognition(Recognition),
+    /// The language of the interface. Sent after Ready, before anything that
+    /// shows a text, and at every change.
+    Interface {
+        language: Lang,
+    },
+    SaveContext {
+        id: u64,
+        previous: Option<SaveFolder>,
+        options: Option<SaveOptions>,
+    },
+    Quit {
+        reason: QuitReason,
+    },
+    /// The settings page lists what is installed at that moment (SC-REQ-802).
+    Languages {},
+    Ping {},
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct State {
+    pub overlay: bool,
+    pub overlay_window: Option<u64>,
+    pub pins: u32,
+    pub hidden_pins: u32,
+    pub unexported_marks: bool,
+    /// Total open result windows, including those with edits.
+    pub results: u32,
+    pub dirty_results: u32,
+    pub dialog: bool,
+    pub recognizing: bool,
+    /// A picture is on its way to a pin, from the clipboard or a file.
+    pub loading: bool,
+    /// The window that lists the pins is open, even over none.
+    pub manager: bool,
+}
+
+impl State {
+    pub fn needs_confirmation(self) -> bool {
+        self.unexported_marks || self.pins != 0 || self.hidden_pins != 0 || self.dirty_results != 0
+    }
+    pub fn idle(self) -> bool {
+        !self.needs_confirmation()
+            && !self.overlay
+            && self.results == 0
+            && !self.dialog
+            && !self.recognizing
+            && !self.loading
+            && !self.manager
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FromHelper {
+    Ready {},
+    Mismatch {},
+    Pong {},
+    State(State),
+    AnnotatePrefs(AnnotatePrefs),
+    /// A result window changed them. The host stores what is new.
+    Recognition(Recognition),
+    RequestSaveContext {
+        id: u64,
+    },
+    Saved {
+        folder: SaveFolder,
+        file_name: FileName,
+    },
+    /// None if the system could not be asked.
+    Languages {
+        list: Option<Languages>,
+    },
+    Notice(Notice),
+    Crashing {},
+    IdleExit {},
+}
+
+/// The helper sends this reply first and exits on mismatch.
+pub fn handshake(version: u32) -> FromHelper {
+    if version == VERSION {
+        FromHelper::Ready {}
+    } else {
+        FromHelper::Mismatch {}
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Truncated,
+    Oversize,
+    Trailing,
+    InvalidMessage,
+}
+
+/// Check before allocating a body buffer or waiting for its bytes.
+pub fn body_len(header: &[u8]) -> Result<usize, Error> {
+    let bytes: [u8; 4] = header.first_chunk().copied().ok_or(Error::Truncated)?;
+    let len = u32::from_le_bytes(bytes) as usize;
+    if len > MAX_JSON {
+        return Err(Error::Oversize);
+    }
+    Ok(len)
+}
+
+fn encode(message: &impl Serialize) -> Result<Vec<u8>, Error> {
+    let mut frame = vec![0; 4];
+    serde_json::to_writer(&mut frame, message).map_err(|_| Error::InvalidMessage)?;
+    let len = frame.len() - 4;
+    if len > MAX_JSON {
+        return Err(Error::Oversize);
+    }
+    frame[..4].copy_from_slice(&(len as u32).to_le_bytes());
+    Ok(frame)
+}
+
+fn decode<T: DeserializeOwned>(frame: &[u8]) -> Result<T, Error> {
+    let end = 4 + body_len(frame)?;
+    let body = frame.get(4..end).ok_or(Error::Truncated)?;
+    if frame.len() != end {
+        return Err(Error::Trailing);
+    }
+    serde_json::from_slice(body).map_err(|_| Error::InvalidMessage)
+}
+
+impl ToHelper {
+    fn validate(&self) -> Result<(), Error> {
+        if let Self::SaveContext {
+            options: Some(s), ..
+        } = self
+        {
+            if !(1..=100).contains(&s.quality) || !valid_folder(&s.folder) {
+                return Err(Error::InvalidMessage);
+            }
+        }
+        if let Self::Run { settings, .. } = self {
+            if !(1..=100).contains(&settings.quality) || !valid_folder(&settings.folder) {
+                return Err(Error::InvalidMessage);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        self.validate()?;
+        encode(self)
+    }
+    pub fn decode(frame: &[u8]) -> Result<Self, Error> {
+        let message: Self = decode(frame)?;
+        message.validate()?;
+        Ok(message)
+    }
+}
+
+impl FromHelper {
+    pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        encode(self)
+    }
+    pub fn decode(frame: &[u8]) -> Result<Self, Error> {
+        decode(frame)
+    }
+}

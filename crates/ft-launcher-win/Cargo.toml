@@ -14,37 +14,51 @@ ft-clip-core = { path = "../ft-clip-core", version = "0.0.0" }
 ft-clip-win = { path = "../ft-clip-win", version = "0.0.0" }
 ft-common = { path = "../ft-common", version = "0.0.0" }
 ft-launcher-core = { path = "../ft-launcher-core", version = "0.0.0" }
+# The notes and their files (11-notes).
+ft-notes-core = { path = "../ft-notes-core", version = "0.0.0" }
+ft-notes-win = { path = "../ft-notes-win", version = "0.0.0" }
 # The plug-in protocol the input window's panel speaks (08-plugins).
 ft-plugin-core = { path = "../ft-plugin-core", version = "0.0.0" }
 ft-plugin-store = { path = "../ft-plugin-store", version = "0.0.0" }
-# Runs the plug-ins: the WebAssembly engine and the session around each (08-plugins).
+# Runs the plug-ins: a process of its own for each, and the session around it (08-plugins).
 ft-plugin-host = { path = "../ft-plugin-host", version = "0.0.0" }
 ft-prefs-core = { path = "../ft-prefs-core", version = "0.0.0" }
+ft-shot-core = { path = "../ft-shot-core", version = "0.0.0" }
 ft-ui = { path = "../ft-ui", version = "0.0.0" }
 ft-update-core = { path = "../ft-update-core", version = "0.0.0" }
 ft-update-win = { path = "../ft-update-win", version = "0.0.0" }
 ft-win-common = { path = "../ft-win-common", version = "0.0.0" }
+# The account server's answers.
+serde_json = "1"
 
 [features]
 # Test-only switches: no input method on the input boxes, a state file for the desktop tests, and the test
 # stand-ins (the recorder, the startup fake, the fixed system look). `ft-clip-win/diag` is the paste's diagnostic
 # trace; `ft-actions-win/desktop-tests` records addresses and network paths instead of handing them to a browser or
 # Explorer. Release builds compile none of them.
-desktop-tests = ["ft-clip-win/diag", "ft-actions-win/desktop-tests"]
+desktop-tests = ["ft-clip-win/diag", "ft-actions-win/desktop-tests", "shot-test-actions"]
+shot-test-actions = ["ft-shot-core/shot-test-actions"]
 
 [dependencies.windows]
 version = "0.101"
 features = [
     "Win32_Foundation",
+    # Unicode normalisation of a typed amount and its unit.
+    "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    # The plug-ins' records are encrypted for the person's account (DPAPI).
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",

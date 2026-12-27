@@ -1,5 +1,5 @@
-//! The mock plug-in of the test builds: a plug-in written in Rust that stands where the host's session stands
-//! ([`Running`]), so the panel can be driven and walked through without a WebAssembly module. It echoes: the typed
+//! The mock plug-in of the test builds: a plug-in written in Rust that stands where an installed one's process stands
+//! ([`Running`]), so the panel can be driven and walked through without one. It echoes: the typed
 //! input, the files dropped on it (each read back through the program, its size shown), the text submitted in its
 //! field, how many characters its masked field holds; it sends a picture of its own on request, writes a file next
 //! to the last dropped one and shows its folder, runs out of time on 超时, works until it is stopped on 忙, and closes
@@ -10,14 +10,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use ft_plugin_core::manifest::{Files, Plugin};
-use ft_plugin_core::protocol::{FileId, FileOutcome, HttpOutcome, Level, PictureId, RequestId, WriteOutcome};
+use ft_plugin_core::manifest::Plugin;
+use ft_plugin_core::protocol::{FileId, FileOutcome, HttpOutcome, Level, PictureId, RequestId, SaveOutcome, WriteOutcome};
 use ft_plugin_core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_core::version::Version;
 use ft_plugin_core::API;
-use ft_plugin_host::{Action, Dropped, Fault, Stop, Trap};
+use ft_plugin_host::{Action, Dropped};
 
-use super::{Opener, Running, Runtime};
+use super::{Fault, Opener, Running, Runtime, Start, Stop};
 
 pub const ID: &str = "mock-echo";
 /// Typed in the input window to summon it: an ASCII word and a Chinese one (an input method passes the Chinese one
@@ -50,10 +50,17 @@ impl MockRuntime {
             author: "FinalTools".into(),
             description: "测试用：回显输入、拖入的文件与提交的文字。".into(),
             keywords: KEYWORDS.iter().map(|k| k.to_string()).collect(),
-            entry: "mock.wasm".into(),
-            files: Files { read: true, write: true },
-            net: Vec::new(),
+            amounts: Vec::new(),
+            entry: "mock.exe".into(),
+            panel: true,
+            background: false,
+            large: false,
+            lines: false,
+            gauges: false,
+            strip: false,
+            hosted: false,
             icon: None,
+            app: None,
         };
         MockRuntime { plugins: vec![plugin] }
     }
@@ -70,7 +77,7 @@ impl Runtime for MockRuntime {
 
     fn opener(&self, id: &str) -> Option<Opener> {
         (id == ID).then(|| {
-            Box::new(|stop: Stop| {
+            Box::new(|Start { stop, .. }: Start| {
                 let mock = Mock { stop, ..Mock::default() };
                 let first = vec![Action::Ui(mock.tree())];
                 Ok((Box::new(mock) as Box<dyn Running>, first))
@@ -124,25 +131,25 @@ impl Running for Mock {
                 "reveal" => out.extend(self.written.clone().map(|path| Action::Reveal { path })),
                 "timeout" => {
                     std::thread::sleep(TIMEOUT_AFTER);
-                    return Err(Fault::Trap(Trap::Time));
+                    return Err(Fault::Time);
                 }
                 "busy" => {
                     let start = Instant::now();
                     while start.elapsed() < BUSY_FOR {
                         if self.stop.is_stopped() {
-                            return Err(Fault::Trap(Trap::Cancelled));
+                            return Err(Fault::Cancelled);
                         }
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    return Err(Fault::Trap(Trap::Time));
+                    return Err(Fault::Time);
                 }
                 "close" => return Ok(vec![Action::Close]),
                 _ => {}
             },
             Event::Changed { id, value } if id == "key" => self.key_chars = value.chars().count(),
-            Event::Changed { .. } => {}
+            Event::Changed { .. } | Event::Slid { .. } | Event::Chosen { .. } | Event::TileClicked { .. } | Event::SpotClicked { .. } | Event::Switched { .. } | Event::Acted { .. } | Event::LinkClicked { .. } | Event::Key { .. } => {}
             Event::Submitted { id, value } if id == "name" => self.submitted.push(value),
-            Event::Submitted { .. } => {}
+            Event::Submitted { .. } | Event::Entered { .. } => {}
             Event::Dropped { .. } => {}
             Event::RowClicked { row, .. } => {
                 let name = self.files.iter().find(|(f, _)| row_id(**f) == row).map(|(_, d)| d.name.clone()).unwrap_or(row);
@@ -202,6 +209,10 @@ impl Running for Mock {
         Ok(Vec::new())
     }
 
+    fn saved(&mut self, _request: RequestId, _outcome: SaveOutcome) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
+
     fn close(&mut self) -> Result<Vec<Action>, Fault> {
         Ok(Vec::new())
     }
@@ -224,7 +235,7 @@ fn node(id: &str, kind: Kind) -> Node {
 }
 
 fn button(id: &str, label: &str, enabled: bool) -> Node {
-    node(id, Kind::Button { label: label.into(), enabled })
+    node(id, Kind::Button { label: label.into(), enabled, strong: false })
 }
 
 impl Mock {
@@ -243,9 +254,9 @@ impl Mock {
             .collect();
         let last = self.files.keys().last().copied();
         let preview = if self.sent_picture {
-            Some(node("preview", Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "插件发来的图".into() }))
+            Some(node("preview", Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "插件发来的图".into(), large: false, spots: vec![] }))
         } else {
-            last.map(|f| node("preview", Kind::Picture { picture: Picture::File { file: f }, caption: self.files[&f].name.clone() }))
+            last.map(|f| node("preview", Kind::Picture { picture: Picture::File { file: f }, caption: self.files[&f].name.clone(), large: false, spots: vec![] }))
         };
         let progress = if self.files.is_empty() { None } else { Some((self.files.len() as f32 / 4.0).min(1.0)) };
         let mut children = vec![
@@ -281,6 +292,7 @@ impl Mock {
                     label: "把图片拖到这里（png、jpg、gif、bmp、webp）".into(),
                     accept: ["png", "jpg", "jpeg", "gif", "bmp", "webp"].iter().map(|e| e.to_string()).collect(),
                     multiple: true,
+                    slim: false,
                 },
             ),
             node("files", Kind::List { rows }),
@@ -296,7 +308,7 @@ impl Mock {
 }
 
 /// A 24-bit BMP of `width` x `height` pixels, red rising left to right and green top to bottom.
-fn gradient_bmp(width: u32, height: u32) -> Vec<u8> {
+pub(super) fn gradient_bmp(width: u32, height: u32) -> Vec<u8> {
     let row = (width * 3).div_ceil(4) * 4;
     let pixels = row * height;
     let mut out = Vec::with_capacity(54 + pixels as usize);

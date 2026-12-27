@@ -110,6 +110,11 @@ pub fn flat(display: &str) -> String {
         if c.is_whitespace() {
             continue;
         }
+        // ASCII already has the right width and lowercases to exactly one character.
+        if c.is_ascii() {
+            flat.push(c.to_ascii_lowercase());
+            continue;
+        }
         buf.clear();
         fold_into(c, &mut buf);
         flat.extend(buf.iter());

@@ -6,11 +6,12 @@ mod common;
 mod window;
 
 use ft_clip_core::content::{FilePath, PathKind};
+use ft_clip_core::model::{ItemId, Kind, Zone};
 use ft_clip_core::search::names::{files_row, path_name, text_name, text_row, SUMMARY_UNITS};
 use ft_clip_core::search::Filter;
 use ft_clip_core::session::layout::{fit, kept_thumbnail, layout, place, SURFACE};
 use ft_clip_core::history::Refusal;
-use ft_clip_core::session::{Effect, Event, Key, MenuItem, Mods, Notice, Session};
+use ft_clip_core::session::{Effect, Event, Hit, ItemInfo, Key, MenuItem, Mods, Notice, Row, Session};
 use ft_common::placement::Dpi;
 use ft_common::summon::SummonPosition;
 use window::*;
@@ -75,6 +76,58 @@ fn a_mark_beyond_the_summary_shows_a_fragment_from_eight_characters_before_it() 
     assert!(r.cut_before);
     assert!(r.text.starts_with("yyyyyyyyneedle"));
     assert_eq!(spans(&r.marks), [(8, 14)]);
+}
+
+#[test]
+fn trailing_white_space_is_shown_but_neither_marked_nor_counted_as_a_cut() {
+    let spaces = "\u{3000}".repeat(1 << 16);
+    let r = text_row(&u(&spaces), &[0]);
+    assert!(r.text.is_empty() && r.marks.is_empty() && !r.cut_before && !r.cut_after);
+
+    let text = format!("{spaces}{}\r\n\t{spaces}", "a".repeat(SUMMARY_UNITS - 2));
+    let r = text_row(&u(&text), &[94, 95, u32::MAX]);
+    assert_eq!(r.text, format!("{}  ", "a".repeat(SUMMARY_UNITS - 2)));
+    assert!(r.marks.is_empty() && !r.cut_before && !r.cut_after);
+    let r = text_row(&u(&format!("{text}b")), &[94, 95, u32::MAX]);
+    assert_eq!(spans(&r.marks), [(94, 95)]);
+    assert!(r.cut_after && !r.cut_before);
+}
+
+#[test]
+fn a_large_row_marks_only_visible_characters_even_with_unpaired_surrogates() {
+    let mut units = u("\t\u{3000}a\r\n\t\n");
+    units.extend([0xd800, 0xd840, 0xdc00, 0xdc00]);
+    units.resize(1 << 20, b'x' as u16);
+    let plain = text_row(&units, &[]);
+    assert_eq!(plain.text, format!("a   \u{fffd}\u{20000}\u{fffd}{}", "x".repeat(SUMMARY_UNITS - 8)));
+    assert!(!plain.cut_before && plain.cut_after);
+    let marked = text_row(&units, &[200, 4, 1, 3, 2, 3, u32::MAX]);
+    assert_eq!(spans(&marked.marks), [(1, 2), (4, 7)]);
+    assert_eq!(marked.text, plain.text);
+    assert!(!marked.cut_before && marked.cut_after);
+    assert_eq!(text_row(&units, &[u32::MAX]), plain);
+}
+
+#[test]
+fn fragments_respect_crlf_and_astral_characters_at_both_edges() {
+    // A pair at the last display position consumes one unit. The following astral character
+    // is the first mark outside the summary.
+    let text = format!("{}\r\n\u{20000}z", "x".repeat(SUMMARY_UNITS - 1));
+    let r = text_row(&u(&text), &[95, 96]);
+    assert_eq!(r.text, format!("{} ", "x".repeat(SUMMARY_UNITS - 1)));
+    assert_eq!(spans(&r.marks), [(95, 96)]);
+    assert!(!r.cut_before && r.cut_after);
+    let r = text_row(&u(&text), &[96, 97]);
+    assert_eq!(r.text, "xxxxxx \u{20000}z");
+    assert_eq!(spans(&r.marks), [(7, 9)]);
+    assert!(r.cut_before && !r.cut_after);
+
+    // Eight decoded characters before the hit lands on LF. Include its CR too.
+    let text = format!("a{}\u{20000}123456Z", "\r\n".repeat(1 << 16));
+    let r = text_row(&u(&text), &[9]);
+    assert_eq!(r.text, " \u{20000}123456Z");
+    assert_eq!(spans(&r.marks), [(8, 9)]);
+    assert!(r.cut_before && !r.cut_after);
 }
 
 #[test]
@@ -162,6 +215,50 @@ fn a_stale_answer_is_ignored() {
     assert_eq!(w.s.view(), &before);
     w.answer_request(1);
     assert_eq!(w.rows(), vec!["epsilon"]);
+}
+
+#[test]
+fn large_answers_and_pending_refreshes_use_the_first_history_entry_per_id() {
+    let mut w = five();
+    w.answer = false;
+    let mut items: Vec<_> = (0..512).map(|i| ItemInfo { id: ItemId(i), kind: Kind::Text, zone: Zone::Normal }).collect();
+    let id = ItemId(7);
+    items.push(ItemInfo { id, kind: Kind::Files, zone: Zone::Pinned });
+    w.ev(Event::HistoryChanged(items.clone()));
+    w.type_text("x");
+    let generation = w.requests.last().unwrap().generation;
+
+    // Reverse order, then a missing ID and a second hit with its own marks.
+    let mut hits: Vec<_> = (0..512).rev().map(|i| Hit { id: ItemId(i), text: None }).collect();
+    hits.push(Hit { id: ItemId(999), text: None });
+    let text = Some(text_row(&u("xx"), &[1]));
+    hits.push(Hit { id, text: text.clone() });
+    w.ev(Event::Found { generation, hits });
+    let mut expected: Vec<_> = (0..512)
+        .rev()
+        .map(|i| Row { id: ItemId(i), kind: Kind::Text, zone: Zone::Normal, text: None })
+        .collect();
+    expected.push(Row { id, kind: Kind::Text, zone: Zone::Normal, text });
+    assert_eq!(w.s.view().rows, expected);
+    assert_eq!(w.s.view().selected, Some(0));
+
+    // Remove the highlight. While waiting, keep the old kind and marks but update both hits' zones.
+    let selected = expected.iter().position(|r| r.id == ItemId(8)).unwrap();
+    w.ev(Event::RowClicked(selected));
+    items.remove(8);
+    let pinned = items.pop().unwrap();
+    items.insert(0, pinned);
+    w.ev(Event::HistoryChanged(items));
+    expected.remove(selected);
+    for row in expected.iter_mut().filter(|r| r.id == id) {
+        row.zone = Zone::Pinned;
+    }
+    assert!(w.s.searching());
+    assert_eq!(w.s.view().rows, expected);
+    assert_eq!(w.s.view().selected, Some(selected));
+    assert_eq!(w.s.view().selected_id(), Some(id));
+    assert!(w.ev(Event::Found { generation, hits: Vec::new() }).is_empty());
+    assert_eq!(w.s.view().rows, expected);
 }
 
 #[test]
@@ -329,4 +426,59 @@ fn a_take_answered_after_the_window_was_hidden_pastes_nothing() {
     s.handle(Event::Key { key: Key::Enter, mods: Mods::NONE, composing: false });
     s.handle(Event::Replaced);
     assert_eq!(s.handle(Event::TakeDone(Err(Refusal::ClipboardBusy))), vec![Effect::Notify(Notice::Refused(Refusal::ClipboardBusy))]);
+}
+
+/// The wheel moves the list and stops at its ends; the one highlighted row is always one of the rows on the screen
+/// (REQ-273), so Enter takes what is seen.
+#[test]
+fn the_wheel_moves_the_list_and_the_highlight_stays_in_sight() {
+    let mut w = numbered(20);
+    let visible = w.s.layout().unwrap().rows as usize;
+    assert_eq!(visible, 9);
+    let at = |w: &W| (w.s.view().top, w.s.view().selected.unwrap());
+    // At the top there is nowhere further up, and nothing to draw again.
+    assert!(w.ev(Event::Scrolled(-3)).is_empty());
+    // The highlighted row leaves by the top: the first row on the screen has it.
+    assert_eq!(w.ev(Event::Scrolled(3)), [Effect::Redraw]);
+    assert_eq!(at(&w), (3, 3));
+    // A row still on the screen keeps it.
+    w.key(Key::Down);
+    w.key(Key::Down);
+    w.ev(Event::Scrolled(1));
+    assert_eq!(at(&w), (4, 5));
+    // Past the end is the end, by any distance.
+    w.ev(Event::Scrolled(i32::MAX));
+    assert_eq!(at(&w), (11, 11));
+    assert!(w.ev(Event::Scrolled(1)).is_empty());
+    // And up again: the last row on the screen has it.
+    w.ev(Event::Scrolled(-6));
+    assert_eq!(at(&w), (5, 11));
+    w.ev(Event::Scrolled(i32::MIN));
+    assert_eq!(at(&w), (0, 8));
+    let id = w.s.view().rows[8].id;
+    assert_eq!(w.s.handle(Event::Key { key: Key::Enter, mods: Mods::NONE, composing: false }), [Effect::Take { id, mode: ft_clip_core::settings::TakeMode::Paste }]);
+}
+
+#[test]
+fn a_list_that_fits_or_is_empty_or_hidden_does_not_move() {
+    let mut w = five();
+    assert!(w.ev(Event::Scrolled(2)).is_empty());
+    assert_eq!((w.s.view().top, w.s.view().selected), (0, Some(0)));
+    w.type_text("zzz");
+    assert!(w.rows().is_empty());
+    assert!(w.ev(Event::Scrolled(2)).is_empty());
+    let mut w = numbered(20);
+    w.key(Key::Escape);
+    assert!(w.ev(Event::Scrolled(2)).is_empty());
+}
+
+/// Deleting at the end of a scrolled list leaves no empty rows under it while others are above.
+#[test]
+fn a_list_that_got_shorter_fills_the_screen() {
+    let mut w = numbered(12);
+    w.ev(Event::Scrolled(i32::MAX));
+    w.key(Key::Down);
+    assert_eq!((w.s.view().top, w.s.view().selected), (3, Some(4)));
+    w.chord(Key::D, Mods::CTRL);
+    assert_eq!((w.s.view().top, w.s.view().selected, w.s.view().rows.len()), (2, Some(4), 11));
 }

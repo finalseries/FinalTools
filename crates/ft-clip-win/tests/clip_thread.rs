@@ -5,6 +5,7 @@
 
 #[macro_use]
 mod kit;
+mod support;
 
 use std::io::{BufRead, BufReader, Write as _};
 use std::os::windows::process::CommandExt;
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 use ft_clip_core::capture::Decision;
 use ft_clip_core::content::{Alpha, Content, ImageBody, TextBody};
 use ft_clip_core::history::{Refusal, Written};
-use ft_clip_core::model::Measure;
+use ft_clip_core::model::{Measure, Time};
 use ft_clip_core::settings::{ClipSettings, TakeMode};
 use ft_clip_core::search::names::text_row;
 use ft_clip_win::engine::{attempt_at, Event, Preview, RowSummary, UpdateOutcome, WriteOutcome, READ_DEADLINE_MS, WRITE_DEADLINE_MS};
@@ -258,6 +259,80 @@ impl Drop for Rival {
 const S3_ROUNDS: u32 = 200;
 
 isolated! {
+    // Read the store through search calls. A snapshot would run its own expiry check and hide a stale timer.
+    fn req_233_search_reads_follow_the_clock_and_the_earliest_normal_item() {
+        let mut k = Kit::set_up(|s| s.retention_days = 1);
+        assert!(k.engine().search_names(Vec::new()).is_empty());
+        k.copy_text("pinned");
+        k.pin("pinned").unwrap();
+        k.set_now(T0.plus(Time::DAY * 2));
+        assert!(k.content("pinned").is_some());
+
+        k.copy_text("later");
+        k.set_now(T0);
+        k.copy_text("earlier");
+        let id = k.id("earlier");
+        k.set_now(T0.plus(Time::DAY));
+        assert_eq!(k.engine().search_name(id, 0).as_deref(), Some("earlier"));
+        // Cross the cutoff without clock_changed. The first read wakes the engine for its next check.
+        k.clock.fetch_add(1, Ordering::SeqCst);
+        assert!(k.content("later").is_some());
+        assert!(k.engine().hit_row(id, 0, vec![0]).is_none());
+        k.set_now(T0);
+        assert!(k.content("earlier").is_none());
+        k.unpin("pinned").unwrap();
+        k.set_now(T0.plus(Time::DAY + 1));
+        assert!(k.content("pinned").is_none());
+        assert!(k.content("later").is_some());
+    }
+
+    fn req_237_search_reads_use_new_limits_even_without_a_removal_record() {
+        let mut k = Kit::new();
+        k.copy_text("old");
+        k.copy_text("kept");
+        k.settings(|s| s.max_items = 1).unwrap();
+        assert!(k.content("old").is_none());
+        let short = ClipSettings { retention_days: 1, ..k.engine().settings() };
+        assert_eq!(k.engine().set_settings_if(short, 0), Ok(Ok(())));
+        k.set_now(T0.plus(Time::DAY + 1));
+        assert!(k.engine().search_name(k.id("kept"), 0).is_none());
+        k.copy_text("new");
+        k.settings(|s| s.retention_days = 2).unwrap();
+        k.set_now(T0.plus(2 * Time::DAY + 2));
+        assert!(k.content("new").is_some());
+        k.delete("new").unwrap();
+        assert!(k.content("new").is_none());
+    }
+
+    fn req_229_a_take_moves_expiry_even_if_the_store_cannot_record_the_refresh() {
+        use ft_clip_win::engine::{Engine, EngineOptions};
+        use ft_clip_win::store::{clipboard_dir, label, Fault, FileStore};
+
+        let data = TempDir::new("refresh");
+        let settings = ClipSettings { retention_days: 1, ..ClipSettings::default() };
+        let mut opened = FileStore::open(&clipboard_dir(data.path()), settings);
+        let Decision::Added(id) = support::copy(&mut opened.history, &mut opened.store, &text("taken"), T0) else { panic!() };
+        drop(opened);
+
+        // A clock correction makes the refreshed deadline earlier than the one computed at startup.
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(T0.0 - Time::HOUR));
+        let watch = support::Watch::default();
+        let options = EngineOptions {
+            settings,
+            store: watch.options(true),
+            clock: Box::new(TestClock(clock.clone())),
+            io: hooks(IoHooks::default()),
+            ..EngineOptions::default()
+        };
+        let engine = Engine::start(data.path(), options).unwrap();
+        assert!(engine.content(id).is_some());
+        watch.fail(label::APPEND, 0, Fault::Fail);
+        assert!(engine.take(id, TakeMode::CopyOnly).result.is_ok());
+        clock.fetch_add(Time::DAY + 1, Ordering::SeqCst);
+        engine.clock_changed();
+        assert!(engine.search_name(id, 0).is_none());
+    }
+
     /// S3 (b) as a regression: a second process spins on `OpenClipboard` and writes `rival-k` the instant it
     /// gets it while this program takes an item, 200 rounds. In every round `rival-k` is collected once with the
     /// rival's source; the taken item is only refreshed by the take; nothing of this program's own content is
@@ -605,6 +680,51 @@ isolated! {
         assert_eq!(clip::reading(clip::text).as_deref(), Some("a"));
     }
 
+    fn a_failed_request_wake_cannot_leave_a_take_for_the_next_wake() {
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut k = Kit::with_hooks(ClipSettings::default(), IoHooks { fail_next_post: Some(fail.clone()), ..IoHooks::default() });
+        k.copy_text("a");
+        k.copy_text("b");
+        let before = clip::seq();
+        fail.store(true, Ordering::SeqCst);
+        let r = k.engine().take(k.id("a"), TakeMode::Paste);
+        assert_eq!(r.result, Err(Refusal::ClipboardBusy));
+        assert!(!r.paste);
+        k.engine().catch_up();
+        assert!(k.engine().test_post(WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK));
+        assert_eq!(next_not_changed(&mut k), Event::Reregistered { changed: false });
+        assert_eq!(clip::seq(), before);
+        assert_eq!(clip::reading(clip::text).as_deref(), Some("b"));
+        assert!(k.take("a").result.is_ok());
+        fail.store(true, Ordering::SeqCst);
+        k.stop();
+        assert!(!fail.load(Ordering::SeqCst));
+    }
+
+    fn failed_retry_timers_settle_both_reads_and_writes() {
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut k = Kit::with_hooks(ClipSettings::default(), IoHooks { fail_next_timer: Some(fail.clone()), ..IoHooks::default() });
+        k.copy_text("a");
+        k.engine().test_unlisten();
+        // This synchronous write makes sure the listener has stopped before the external copy.
+        assert!(matches!(k.engine().copy_for_user(text("b")), WriteOutcome::Written { .. }));
+        let n = k.writer.text("held");
+        let held = clip::hold_open();
+        fail.store(true, Ordering::SeqCst);
+        k.engine().catch_up();
+        assert_eq!(k.update(n), UpdateOutcome::GaveUp);
+        assert!(!fail.load(Ordering::SeqCst));
+        fail.store(true, Ordering::SeqCst);
+        let r = k.engine().take(k.id("a"), TakeMode::Paste);
+        assert_eq!(r.result, Err(Refusal::ClipboardBusy));
+        assert!(!r.paste);
+        assert!(!fail.load(Ordering::SeqCst));
+        held.release();
+        assert_eq!(clip::seq(), n);
+        assert_eq!(clip::reading(clip::text).as_deref(), Some("held"));
+        assert!(k.engine().take(k.id("a"), TakeMode::CopyOnly).result.is_ok());
+    }
+
     // ---- images: delayed rendering (S1) ---------------------------------------------------------------------
 
     /// A taken image is a delayed `CF_BITMAP`; what a program reads back is the stored picture, pixel-exact with
@@ -661,6 +781,49 @@ isolated! {
         let (_, _, rows) = clip::reading(clip::bitmap).expect("the image is still on the clipboard");
         assert_eq!(rows, pic.pixels());
         assert!(decided(&k.seen).len() == 2, "the rendering is not a copy: {:?}", k.seen);
+    }
+
+    fn deleting_or_clearing_a_delayed_image_while_busy_preserves_the_pixels() {
+        let mut k = Kit::new();
+        for (label, clear) in [("delete", false), ("clear", true)] {
+            let pic = picture(if clear { 6 } else { 5 }, 24, 24);
+            k.copy_image(label, &pic);
+            let path = ft_clip_win::store::clipboard_dir(k.data.path()).join("blobs").join(format!("{}.px", k.id(label).0));
+            assert!(k.take(label).result.is_ok());
+            let before = clip::seq();
+            let held = clip::hold_open();
+            if clear {
+                assert_eq!(k.clear(None, true), Ok(1));
+            } else {
+                k.delete(label).unwrap();
+            }
+            assert!(!path.exists());
+            held.release();
+            assert_eq!(clip::seq(), before);
+            if clear {
+                k.stop();
+            }
+            let (_, _, rows) = clip::reading(clip::bitmap).expect("the delayed image is still available");
+            assert_eq!(rows, pic.pixels());
+        }
+    }
+
+    fn a_temporary_pixel_read_failure_keeps_the_delayed_source_for_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut k = Kit::new();
+        let pic = picture(5, 24, 24);
+        k.copy_image("I", &pic);
+        assert!(k.take("I").result.is_ok());
+        let path = ft_clip_win::store::clipboard_dir(k.data.path()).join("blobs").join(format!("{}.px", k.id("I").0));
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert_eq!(k.delete("I"), Err(Refusal::StoreFailed));
+        drop(lock);
+        assert!(path.exists());
+        assert_eq!(k.readouts().total, 1);
+        k.delete("I").unwrap();
+        assert!(!path.exists());
+        let (_, _, rows) = clip::reading(clip::bitmap).expect("the original image can still be rendered");
+        assert_eq!(rows, pic.pixels());
     }
 
     /// When the program ends with its delayed image on the clipboard, the image is rendered and stays.

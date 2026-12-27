@@ -10,7 +10,6 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use ft_ui::history_window::{self as ui, HistoryEvent, HistoryHandle, HistoryHost};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 
 use super::*;
 
@@ -83,7 +82,8 @@ fn ready(handle: HistoryHandle) {
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         // Rounded corners where the system draws them (Windows 11); elsewhere the call fails and the corners are square.
         let round = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, std::ptr::from_ref(&round).cast(), std::mem::size_of_val(&round) as u32);
+        let rounded = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, std::ptr::from_ref(&round).cast(), std::mem::size_of_val(&round) as u32);
+        handle.set_rounded(rounded.is_ok());
         if with(|a| a.detach_input_method).unwrap_or(false) {
             windows::Win32::UI::Input::Ime::ImmAssociateContext(hwnd, windows::Win32::UI::Input::Ime::HIMC::default());
         }
@@ -153,7 +153,9 @@ pub(super) fn place_at(x: i32, y: i32, width: i32, height: i32) {
 /// other half of a switch (REQ-255).
 pub(super) fn show() {
     let h = handles();
-    refresh();
+    if let Some(w) = window() {
+        w.comes_up();
+    }
     // SAFETY: showing and activating our own window; no borrow is held.
     unsafe {
         let _ = ShowWindow(h.history, SW_SHOW);
@@ -196,7 +198,7 @@ fn on_event(event: HistoryEvent) {
         HistoryEvent::TextChanged(text) => history_dispatch(clip::Event::TextChanged(text)),
         HistoryEvent::Key { key, mods, composing } => {
             if matches!(key, clip::Key::Apps | clip::Key::F10 | clip::Key::M) {
-                with(|a| a.menu_at_pointer = false);
+                with(|a| a.menu_at = MenuAt::Row);
             }
             history_dispatch(clip::Event::Key { key, mods, composing });
         }
@@ -218,10 +220,11 @@ fn on_event(event: HistoryEvent) {
                 }
             }
         }
+        HistoryEvent::Scrolled(rows) => history_dispatch(clip::Event::Scrolled(rows)),
         HistoryEvent::LeftUp { x, y, row } => history_click(x, y, row),
         // A right-click on a row opens its item menu (REQ-276, REQ-278); anywhere else in the window, the window menu.
         HistoryEvent::RightUp { row, .. } => {
-            with(|a| a.menu_at_pointer = true);
+            with(|a| a.menu_at = MenuAt::Pointer);
             match row {
                 Some(id) => {
                     if let Some(r) = history_row_of(id) {
@@ -258,9 +261,9 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             // REQ-252. A test build can ask that the next loss of activation leaves the history shown (CW-12).
             if inactive && !modal_open() && !counts_as_ours(other) && history_shown() && !with(|a| std::mem::take(&mut a.history.hold)).unwrap_or(false) {
-                // Toward this program's settings window, once it is up, the hide waits until that activation has
+                // Toward this program's settings window or its notes, once up, the hide waits until that activation has
                 // finished (04's D9); every other deactivation is handled here.
-                if crate::centre::is_other(other) {
+                if crate::dialogs::works_like_another(other) {
                     defer_deactivation(Mode::History);
                 } else {
                     history_dispatch(clip::Event::Deactivated);
@@ -296,17 +299,18 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             queue(HistoryEvent::RightUp { x: -1, y: -1, row: None });
             Some(LRESULT(0))
         }
+        WM_ENTERSIZEMOVE => {
+            gui::grabbed(hwnd);
+            None
+        }
         WM_EXITSIZEMOVE => {
             let r = gpui_proc(hwnd, msg, wp, lp);
-            let mut rc = RECT::default();
-            // SAFETY: plain query.
-            unsafe {
-                let _ = GetWindowRect(hwnd, &mut rc);
-            }
+            let let_go = gui::let_go(hwnd);
             refresh_monitors();
+            let Some((rc, moved)) = let_go else { return Some(r) };
             if let Some(monitor) = with(|a| a.monitors.of_window(hwnd)) {
                 if history_shown() {
-                    history_dispatch(clip::Event::DragEnded { top_left: PointPx { x: rc.left, y: rc.top }, monitor });
+                    history_dispatch(clip::Event::DragEnded { top_left: PointPx { x: rc.left, y: rc.top }, monitor, moved });
                 }
             }
             Some(r)

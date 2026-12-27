@@ -20,6 +20,13 @@ pub struct Alias {
     pub name: IndexedName,
 }
 
+fn indexed_aliases(user: &UserData, key: &EntryKey) -> Vec<Alias> {
+    user.aliases
+        .get(key)
+        .map(|list| list.iter().map(|a| Alias { text: a.as_str().into(), name: IndexedName::new(a) }).collect())
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchItem {
     pub entry: Arc<Entry>,
@@ -28,7 +35,7 @@ pub struct SearchItem {
 
 impl SearchItem {
     fn names(&self) -> impl Iterator<Item = &IndexedName> {
-        std::iter::once(&self.entry.name).chain(self.aliases.iter().map(|a| &a.name))
+        std::iter::once(&self.entry.name).chain(self.aliases.iter().map(|a| &a.name)).chain(&self.entry.synonyms)
     }
 }
 
@@ -44,8 +51,9 @@ impl SearchSet {
     pub fn new(catalog: &CatalogSnapshot, user: &UserData, missing: &HashSet<EntryKey>) -> SearchSet {
         let mut entries: Vec<Arc<Entry>> = catalog.entries.clone();
         for u in &user.user_items {
-            let key = EntryKey::for_user_item(&u.path);
-            entries.push(Arc::new(user_entry(&u.path, u.is_dir, !missing.contains(&key))));
+            let mut entry = user_entry(&u.path, u.is_dir, true);
+            entry.broken = missing.contains(&entry.key);
+            entries.push(Arc::new(entry));
         }
         let mut items = Vec::with_capacity(entries.len());
         let mut by_key = HashMap::with_capacity(entries.len());
@@ -53,28 +61,63 @@ impl SearchSet {
             if by_key.contains_key(&entry.key) {
                 continue;
             }
-            let aliases = user
-                .aliases
-                .get(&entry.key)
-                .map(|list| list.iter().map(|a| Alias { text: a.as_str().into(), name: IndexedName::new(a) }).collect())
-                .unwrap_or_default();
+            let aliases = indexed_aliases(user, &entry.key);
             by_key.insert(entry.key.clone(), items.len());
             items.push(SearchItem { entry, aliases });
         }
         SearchSet { items, by_key }
     }
 
+    /// Only the catalog changed. The session keeps the user items, missing flags and aliases up to date
+    /// as they change. Reuse that entire suffix only if no input was hidden by a duplicate key.
+    pub(crate) fn replace_catalog(&mut self, previous: &CatalogSnapshot, catalog: &CatalogSnapshot, user: &UserData, missing: &HashSet<EntryKey>) {
+        let old = previous.entries.len();
+        if user.user_items.is_empty() || self.items.len() != old + user.user_items.len() {
+            *self = Self::new(catalog, user, missing);
+            return;
+        }
+
+        for item in &self.items[..old] {
+            self.by_key.remove(&item.entry.key);
+        }
+        if old != catalog.entries.len() {
+            for index in self.by_key.values_mut() {
+                *index = *index - old + catalog.entries.len();
+            }
+        }
+        for (index, entry) in catalog.entries.iter().enumerate() {
+            if self.by_key.insert(entry.key.clone(), index).is_some() {
+                // A new catalog key hides a user item or duplicates an earlier catalog key.
+                *self = Self::new(catalog, user, missing);
+                return;
+            }
+        }
+        self.items.splice(..old, catalog.entries.iter().map(|entry| SearchItem {
+            entry: entry.clone(),
+            aliases: indexed_aliases(user, &entry.key),
+        }));
+    }
+
     pub fn get(&self, key: &EntryKey) -> Option<&SearchItem> {
         self.by_key.get(key).map(|&i| &self.items[i])
+    }
+
+    /// An imported alias may still belong to an entry that is gone (REQ-427).
+    pub(crate) fn refresh_aliases(&mut self, user: &UserData, key: &EntryKey) {
+        if let Some(&i) = self.by_key.get(key) {
+            self.items[i].aliases = indexed_aliases(user, key);
+        }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct Hit {
     pub entry: Arc<Entry>,
-    /// The alias the best match went through (REQ-34); `None` when it was the display name.
+    /// The user alias the best match went through (REQ-34).
     pub alias: Option<Box<str>>,
-    /// Highlights index the characters of the alias when `alias` is set, else of the display name.
+    /// The system synonym, distinct from editable aliases.
+    pub matched: Option<Box<str>>,
+    /// Highlights index the winning alias, synonym or display name.
     pub m: Match,
     /// The REQ-55 level used for sorting: 0 exact, 1 prefix, 2 word initials, 3 inner.
     pub class: u8,
@@ -110,7 +153,8 @@ pub fn search(q: &Query, set: &SearchSet, history: &History, include_apps: bool,
         if let Some((w, m)) = winner(q, item.names(), matcher) {
             hits.push(Hit {
                 entry: item.entry.clone(),
-                alias: (w > 0).then(|| item.aliases[w - 1].text.clone()),
+                alias: (1..=item.aliases.len()).contains(&w).then(|| item.aliases[w - 1].text.clone()),
+                matched: (w > item.aliases.len()).then(|| item.entry.synonyms[w - 1 - item.aliases.len()].display.clone()),
                 class: class(&m),
                 m,
                 learned: history.learned(&q.key, &item.entry.key),
@@ -148,7 +192,8 @@ struct Rank<'a> {
 /// never learned (03's REQ-305), after them by the order it was offered in.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Tie<'a> {
-    Key(&'a EntryKey),
+    Entry(&'a EntryKey),
+    Named(&'a EntryKey),
     Offered(usize),
 }
 
@@ -158,27 +203,27 @@ fn rank<'a>(m: &Match, class: u8, learned: (u32, u64), total: u32, name: &'a Ind
 
 impl Hit {
     fn rank(&self) -> Rank<'_> {
-        rank(&self.m, self.class, self.learned, self.total, &self.entry.name, Tie::Key(&self.entry.key))
+        rank(&self.m, self.class, self.learned, self.total, &self.entry.name, Tie::Entry(&self.entry.key))
     }
 }
 
 /// A named action as the name search sees it (03's REQ-308): its key and every lookup name, the display name first.
 #[derive(Clone, Debug)]
-pub struct NamedItem {
-    pub action: Named,
+pub struct NamedItem<T = Named> {
+    pub action: T,
     pub key: EntryKey,
     pub names: Vec<IndexedName>,
 }
 
 impl NamedItem {
     pub fn new(action: Named) -> NamedItem {
-        NamedItem { action, key: EntryKey::for_named(action), names: action.row().names.iter().map(|n| IndexedName::new(n)).collect() }
+        NamedItem { action, key: EntryKey::for_named(action), names: action.row().lookup().map(IndexedName::new).collect() }
     }
 }
 
 #[derive(Clone, Debug)]
-pub struct NamedHit {
-    pub item: Arc<NamedItem>,
+pub struct NamedHit<T = Named> {
+    pub item: Arc<NamedItem<T>>,
     /// The lookup name the best match went through when it is not the display name.
     pub matched: Option<Box<str>>,
     /// Highlights index the characters of `matched` when it is set, else of the display name.
@@ -188,15 +233,15 @@ pub struct NamedHit {
     pub total: u32,
 }
 
-impl NamedHit {
+impl<T> NamedHit<T> {
     fn rank(&self) -> Rank<'_> {
-        rank(&self.m, self.class, self.learned, self.total, &self.item.names[0], Tie::Key(&self.item.key))
+        rank(&self.m, self.class, self.learned, self.total, &self.item.names[0], Tie::Named(&self.item.key))
     }
 }
 
 /// The named actions among `items` that match `q`, in the order of [`compare`].
-pub fn search_named(q: &Query, items: &[Arc<NamedItem>], history: &History, matcher: &mut Matcher) -> Vec<NamedHit> {
-    let mut hits: Vec<NamedHit> = items
+pub fn search_named<T>(q: &Query, items: &[Arc<NamedItem<T>>], history: &History, matcher: &mut Matcher) -> Vec<NamedHit<T>> {
+    let mut hits: Vec<NamedHit<T>> = items
         .iter()
         .filter_map(|item| {
             let (w, m) = winner(q, item.names.iter(), matcher)?;
@@ -268,13 +313,13 @@ pub fn search_content(q: &Query, items: Vec<ContentItem>, matcher: &mut Matcher)
 /// One line of 03's REQ-301 first section, or of REQ-302's name search: an entry, a named action, or a content
 /// action offered for what is attached.
 #[derive(Clone, Debug)]
-pub enum Ranked {
+pub enum Ranked<T = Named> {
     Entry(Hit),
-    Named(NamedHit),
+    Named(NamedHit<T>),
     Content(ContentHit),
 }
 
-impl Ranked {
+impl<T> Ranked<T> {
     fn rank(&self) -> Rank<'_> {
         match self {
             Ranked::Entry(h) => h.rank(),
@@ -282,12 +327,17 @@ impl Ranked {
             Ranked::Content(h) => h.rank(),
         }
     }
+
+    /// Whether the person has opened it for this query often enough to count (REQ-56). Such results come first.
+    pub fn is_learned(&self) -> bool {
+        self.rank().learned.0.0 > 0
+    }
 }
 
 /// Entries, named actions and content actions in one order, the order of [`compare`] (03's 1.3 ③). Each list comes
 /// sorted.
-pub fn ranked(entries: Vec<Hit>, named: Vec<NamedHit>, content: Vec<ContentHit>) -> Vec<Ranked> {
-    let lists: [Vec<Ranked>; 3] = [
+pub fn ranked<T>(entries: Vec<Hit>, named: Vec<NamedHit<T>>, content: Vec<ContentHit>) -> Vec<Ranked<T>> {
+    let lists: [Vec<Ranked<T>>; 3] = [
         entries.into_iter().map(Ranked::Entry).collect(),
         named.into_iter().map(Ranked::Named).collect(),
         content.into_iter().map(Ranked::Content).collect(),

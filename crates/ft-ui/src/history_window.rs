@@ -7,6 +7,8 @@
 //! of the program. Only the preview's scroll position lives here: it starts at the top for every text the host
 //! hands over.
 
+use ft_common::lang::Text;
+use ft_common::trf;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -17,32 +19,42 @@ use ft_clip_core::session::layout::{CHIP_DIP, INPUT_ROW_DIP, LIST_DIP, MAX_ROWS,
 use ft_clip_core::session::{Key, Mods};
 use gpui::{
     canvas, div, img, list, point, prelude::*, px, size, AnyElement, App, AsyncApp, Bounds, Context, DispatchPhase, Entity, FontWeight,
-    Focusable, HighlightStyle, Hsla, ImageSource, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseUpEvent,
-    Pixels, RenderImage, SharedString, StyledText, Subscription, TextRun, Window, WindowBounds, WindowControlArea, WindowHandle,
+    Focusable, HighlightStyle, Hsla, ImageSource, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, RenderImage, ScrollEvent, SharedString, StyledText, Subscription, TextRun, Window, WindowBounds, WindowControlArea, WindowHandle,
     WindowKind, WindowOptions,
 };
 use image::{Frame, RgbaImage};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub use crate::input_window::Marked;
+use crate::glass::{self, Backdrop, Glassy};
+use crate::listing::{self, Extent, Pointer, Wheel};
 use crate::picture::Picture;
-use crate::text_field::{FieldColours, TextField, TextFieldEvent};
+use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{Theme, UI_FONT};
 
 /// The preview pane's margin, and the height of its line of source, time and size, in logical units. The host
 /// sizes a preview picture by them.
 pub const PREVIEW_MARGIN: f32 = 8.0;
-pub const PREVIEW_INFO: f32 = 24.0;
+pub const PREVIEW_INFO: f32 = 36.0;
+/// How far the preview's card starts under the input row's line, and how much further in than a picture its text is:
+/// clear of the card's round corners.
+const CARD_TOP: f32 = 6.0;
+const CARD_TEXT: f32 = 8.0;
 /// The space left and right of the search box, the list's texts and the status line.
 const MARGIN: f32 = 16.0;
 /// A row: where its type mark and its texts start, and the gap after a thumbnail.
-const KIND_LEFT: f32 = 10.0;
+const KIND_LEFT: f32 = 14.0;
 const ROW_TEXT_LEFT: f32 = 52.0;
 const THUMB_GAP: f32 = 8.0;
 /// The search box: its height and font, as the input window's.
 const FIELD_HEIGHT: f32 = 32.0;
-const FIELD_FONT: f32 = 20.0;
-const NAME_FONT: f32 = 15.0;
+const FIELD_FONT: f32 = 18.0;
+/// What the empty search box says.
+const PLACEHOLDER: Text = Text::new("搜索剪贴板历史", "Search clipboard history");
+/// The space between two key hints of the status line, and between the line's text and the first of them.
+const HINT_GAP: f32 = 14.0;
+const NAME_FONT: f32 = 14.0;
 const SMALL_FONT: f32 = 12.0;
 /// The preview's text: its font and the height of one of its lines.
 const BODY_FONT: f32 = 13.0;
@@ -119,16 +131,21 @@ pub struct Scene {
     /// 全部, 文本, 图片, 文件, and whether each is the filter in effect (REQ-269).
     pub chips: Vec<(&'static str, bool)>,
     pub rows: Vec<Row>,
+    /// Which rows of the whole list `rows` are.
+    pub extent: Extent,
     /// What the list area says when it has no row (REQ-256, REQ-271).
     pub empty: Option<String>,
     /// `None` on a work area narrower than the window: the list takes the width (WIN-203).
     pub preview: Option<Preview>,
     pub status: String,
+    /// The keys that act on the list now, each with what it does, at the right end of the status line. The ones that do
+    /// not fit are left out from the last on.
+    pub hints: Vec<(&'static str, &'static str)>,
 }
 
 impl Default for Scene {
     fn default() -> Scene {
-        Scene { chips: Vec::new(), rows: Vec::new(), empty: None, preview: Some(Preview { info: String::new(), body: PreviewBody::Waiting }), status: String::new() }
+        Scene { chips: Vec::new(), rows: Vec::new(), extent: Extent::default(), empty: None, preview: Some(Preview { info: String::new(), body: PreviewBody::Waiting }), status: String::new(), hints: Vec::new() }
     }
 }
 
@@ -146,6 +163,9 @@ pub enum HistoryEvent {
     LeftDown { x: i32, y: i32, row: Option<u64>, double: bool },
     LeftUp { x: i32, y: i32, row: Option<u64> },
     RightUp { x: i32, y: i32, row: Option<u64> },
+    /// The wheel turned anywhere but over the preview, which scrolls itself: the list is to move this many rows, down
+    /// when above 0. Told only while there are rows that do not show.
+    Scrolled(i32),
 }
 
 /// The other side of the window: the session, the history and the system services.
@@ -165,6 +185,18 @@ struct Shared {
     composing: Cell<bool>,
     /// A text the host wants in the box.
     pending_text: RefCell<Option<String>>,
+    /// The system rounds the native window's corners.
+    rounded: Cell<bool>,
+    pointer: Pointer,
+    wheel: Wheel,
+}
+
+impl Shared {
+    /// The window comes up now: nothing of how the pointer and the wheel were left counts in this showing.
+    fn comes_up(&self) {
+        self.pointer.comes_up();
+        self.wheel.comes_up();
+    }
 }
 
 pub struct HistoryWindow {
@@ -173,6 +205,7 @@ pub struct HistoryWindow {
     field: Entity<TextField>,
     /// The preview's text now shown: its token and where it is scrolled to.
     lines: Option<(u64, ListState)>,
+    backdrop: Backdrop,
     _field_changes: Subscription,
 }
 
@@ -205,6 +238,18 @@ impl HistoryHandle {
     pub fn set_text(&self, text: &str) {
         *self.shared.text.borrow_mut() = text.to_string();
         *self.shared.pending_text.borrow_mut() = Some(text.to_string());
+        self.refresh();
+    }
+
+    /// The window comes up now: no row lights up under the pointer until the person moves it.
+    pub fn comes_up(&self) {
+        self.shared.comes_up();
+        self.refresh();
+    }
+
+    /// Whether the system rounds the native window's corners: the edge drawn inside it goes along.
+    pub fn set_rounded(&self, rounded: bool) {
+        self.shared.rounded.set(rounded);
         self.refresh();
     }
 
@@ -256,7 +301,7 @@ pub fn open(cx: &mut App, host: Rc<dyn HistoryHost>, ready: impl FnOnce(gpui::Re
 
 impl HistoryWindow {
     fn new(host: Rc<dyn HistoryHost>, shared: Rc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> HistoryWindow {
-        let field = cx.new(|cx| TextField::new("", px(FIELD_FONT), cx));
+        let field = cx.new(|cx| TextField::new(PLACEHOLDER.s(), px(FIELD_FONT), cx));
         window.focus(&field.focus_handle(cx), cx);
         let changes = cx.subscribe(&field, |this: &mut HistoryWindow, field, _: &TextFieldEvent, cx| {
             let (text, composing) = {
@@ -264,13 +309,16 @@ impl HistoryWindow {
                 (f.committed(), f.composing())
             };
             this.shared.composing.set(composing);
+            if this.shared.pointer.rest() {
+                cx.notify();
+            }
             let changed = *this.shared.text.borrow() != text;
             if changed {
                 *this.shared.text.borrow_mut() = text.clone();
                 this.host.event(HistoryEvent::TextChanged(text));
             }
         });
-        HistoryWindow { host, shared, field, lines: None, _field_changes: changes }
+        HistoryWindow { host, shared, field, lines: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again. The keyboard stays in the search box
@@ -280,6 +328,7 @@ impl HistoryWindow {
             self.field.update(cx, |f, cx| f.set_text(&text, cx));
             self.shared.composing.set(false);
         }
+        self.field.update(cx, |f, cx| f.set_placeholder(PLACEHOLDER.s(), cx));
         window.focus(&self.field.focus_handle(cx), cx);
         cx.notify();
     }
@@ -287,6 +336,9 @@ impl HistoryWindow {
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let composing = self.field.read(cx).composing();
         self.shared.composing.set(composing);
+        if self.shared.pointer.rest() {
+            cx.notify();
+        }
         let m = event.keystroke.modifiers;
         if event.keystroke.key.as_str() == "f4" && m.alt {
             self.host.event(HistoryEvent::CloseKey);
@@ -496,16 +548,18 @@ fn shown_piece(piece: &str) -> SharedString {
     }
 }
 
-/// One row of the list, its text fitted to `text_width` logical units (REQ-270).
-fn row(r: &Row, t: &Theme, window: &Window, text_width: f32) -> AnyElement {
+/// One row of the list, its text fitted to `text_width` logical units (REQ-270). `lights`: it lights up under the
+/// pointer.
+fn row(r: &Row, t: &Theme, window: &Window, text_width: f32, lights: bool) -> AnyElement {
     let (fg, mark, sec): (Hsla, Hsla, Hsla) = if r.selected {
         (t.selected_text.into(), t.selected_text.into(), t.selected_text.into())
     } else {
         (t.text.into(), t.mark.into(), t.secondary.into())
     };
-    let detail = if r.pinned { format!("置顶  ·  {}", r.detail) } else { r.detail.clone() };
+    let detail = if r.pinned { trf!("置顶  ·  {}", "Pinned  ·  {}", r.detail) } else { r.detail.clone() };
     let small = || div().text_size(px(SMALL_FONT)).line_height(px(17.0)).text_color(sec).whitespace_nowrap().overflow_hidden();
     div()
+        .relative()
         .w_full()
         .h(px(ROW_DIP as f32))
         .flex_none()
@@ -514,8 +568,9 @@ fn row(r: &Row, t: &Theme, window: &Window, text_width: f32) -> AnyElement {
         .items_center()
         .overflow_hidden()
         .pr(px(MARGIN))
-        .when(r.selected, |d| d.bg(t.selected_background))
-        .when(r.rule_above, |d| d.border_t_1().border_color(t.border))
+        .when(r.rule_above, |d| d.child(glass::hairline(t, MARGIN).top_0()))
+        .when(r.selected, |d| d.child(glass::row_mark(t)))
+        .when(lights && !r.selected, |d| listing::lights_up(d, t))
         .child(div().w(px(ROW_TEXT_LEFT - KIND_LEFT)).ml(px(KIND_LEFT)).flex_none().child(small().child(SharedString::from(r.kind))))
         .children(r.thumb.as_ref().map(|(p, w, h)| {
             div()
@@ -538,11 +593,25 @@ fn row(r: &Row, t: &Theme, window: &Window, text_width: f32) -> AnyElement {
                 .overflow_hidden()
                 .child(match fitted_for(window, &r.text, text_width) {
                     // The window's own cut: drawn whole, nothing for GPUI to truncate.
-                    Some(shown) => div().text_size(px(NAME_FONT)).line_height(px(21.0)).text_color(fg).whitespace_nowrap().overflow_hidden().child(marked_text(&shown, mark)),
-                    None => div().text_size(px(NAME_FONT)).line_height(px(21.0)).text_color(fg).truncate().child(marked_text(&r.text, mark)),
+                    Some(shown) => div().text_size(px(NAME_FONT)).line_height(px(20.0)).text_color(fg).whitespace_nowrap().overflow_hidden().child(marked_text(&shown, mark)),
+                    None => div().text_size(px(NAME_FONT)).line_height(px(20.0)).text_color(fg).truncate().child(marked_text(&r.text, mark)),
                 })
                 .child(small().child(SharedString::from(detail))),
         )
+        .into_any_element()
+}
+
+/// A key and what it does, for the status line.
+fn hint(key: &'static str, does: &'static str, t: &Theme) -> AnyElement {
+    div()
+        .flex_none()
+        .h(px(STATUS_DIP as f32))
+        .ml(px(HINT_GAP))
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(div().text_color(t.text).child(key))
+        .child(does)
         .into_any_element()
 }
 
@@ -565,6 +634,7 @@ impl HistoryWindow {
                         .into_any_element()
                 })
                 .size_full()
+                .px(px(CARD_TEXT))
                 .into_any_element()
             }
             PreviewBody::Picture(picture, w, h) => div()
@@ -577,6 +647,7 @@ impl HistoryWindow {
             PreviewBody::Waiting => div().into_any_element(),
             PreviewBody::Unavailable(text) => div()
                 .h(px(32.0))
+                .px(px(CARD_TEXT))
                 .flex()
                 .items_center()
                 .text_size(px(NAME_FONT))
@@ -585,6 +656,7 @@ impl HistoryWindow {
                 .into_any_element(),
         };
         div()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -593,9 +665,14 @@ impl HistoryWindow {
             .overflow_hidden()
             .px(px(PREVIEW_MARGIN))
             .pb(px(PREVIEW_MARGIN))
+            // The card is behind the pane's content and takes no room: the pane keeps the size the host fits its
+            // picture to.
+            .child(div().absolute().top(px(CARD_TOP)).bottom_0().left_0().right(px(PREVIEW_MARGIN / 2.0)).rounded(px(glass::CARD_RADIUS)).raised(t))
             .child(
                 div()
                     .h(px(PREVIEW_INFO))
+                    .pt(px(CARD_TOP))
+                    .px(px(CARD_TEXT))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -606,6 +683,7 @@ impl HistoryWindow {
                     .child(SharedString::from(p.info.clone())),
             )
             .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(body))
+            .children(self.lines.as_ref().map(|(_, state)| listing::bar_of_lines(state.clone(), t)))
             .into_any_element()
     }
 }
@@ -613,6 +691,7 @@ impl HistoryWindow {
 impl Render for HistoryWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = Theme::of(cx);
+        self.backdrop.follow(&t, window);
         let scale = window.scale_factor();
         let client = window.viewport_size();
         let to_px = move |v: Pixels| (f32::from(v) * scale).round() as i32;
@@ -626,6 +705,7 @@ impl Render for HistoryWindow {
         // The rows of this frame: a press is on what was drawn, not on what the host's list holds when it is told.
         let drawn: Rc<[u64]> = scene.rows.iter().map(|r| r.id).collect();
         let list_width = if scene.preview.is_some() { px(LIST_DIP as f32) } else { client.width };
+        let (extent, previewed, for_wheel, shared) = (scene.extent, scene.preview.is_some(), self.shared.clone(), self.shared.clone());
         let mouse = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
@@ -648,6 +728,23 @@ impl Render for HistoryWindow {
                     }
                 });
                 let host = mouse_host.clone();
+                window.on_mouse_event(move |e: &ScrollEvent, phase, _, _| {
+                    // The preview lies between the input row and the status line, which goes over the whole width.
+                    let pane = px(INPUT_ROW_DIP as f32)..client.height - px(STATUS_DIP as f32);
+                    let over_preview = previewed && e.position.x >= list_width && pane.contains(&e.position.y);
+                    if phase == DispatchPhase::Capture && extent.scrolls() && !over_preview {
+                        let rows = for_wheel.wheel.rows(e.delta, ROW_DIP as f32, extent.shown);
+                        if rows != 0 {
+                            host.event(HistoryEvent::Scrolled(rows));
+                        }
+                    }
+                });
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, _| {
+                    if phase == DispatchPhase::Capture && shared.pointer.at(e.position) {
+                        window.refresh();
+                    }
+                });
+                let host = mouse_host.clone();
                 window.on_mouse_event(move |e: &MouseUpEvent, phase, _, _| {
                     if phase != DispatchPhase::Capture {
                         return;
@@ -665,8 +762,6 @@ impl Render for HistoryWindow {
         .absolute()
         .size_full();
 
-        let field_colours =
-            FieldColours { text: t.text.into(), placeholder: t.secondary.into(), selection: Hsla::from(t.selected_background).opacity(0.45), caret: t.text.into() };
         let input_row = div()
             .relative()
             .w_full()
@@ -676,8 +771,7 @@ impl Render for HistoryWindow {
             .flex_row()
             .items_center()
             .pl(px(MARGIN))
-            .border_b_1()
-            .border_color(t.border)
+            .child(glass::hairline(&t, MARGIN).bottom_0())
             // The row outside the search box and the chips moves the window (REQ-257).
             .child(div().absolute().top_0().left_0().size_full().window_control_area(WindowControlArea::Drag))
             .child(
@@ -691,32 +785,38 @@ impl Render for HistoryWindow {
                     .occlude()
                     .text_size(px(FIELD_FONT))
                     .line_height(px(FIELD_HEIGHT - 4.0))
-                    .child(TextField::element(&self.field, field_colours, cx)),
+                    .child(TextField::element(&self.field, t.field(), cx)),
             )
-            .children(scene.chips.iter().map(|(label, on)| {
+            .children(scene.chips.iter().enumerate().map(|(i, (label, on))| {
                 div().w(px(CHIP_DIP as f32)).h_full().flex_none().occlude().flex().items_center().justify_center().child(
                     div()
+                        .id(("ft-filter", i))
+                        .cursor_pointer()
                         .w(px(CHIP_DIP as f32 - 4.0))
                         .h(px(INPUT_ROW_DIP as f32 - 24.0))
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_size(px(SMALL_FONT))
+                        .rounded_full()
                         .text_color(if *on { t.selected_text } else { t.secondary })
-                        .when(*on, |d| d.bg(t.selected_background))
+                        .when(*on, |d| d.accented(&t))
+                        .when(!*on, |d| d.hover(|s| glass::lit(s, &t, t.hover)))
                         .child(SharedString::from(*label)),
                 )
             }));
 
+        let lights = self.shared.pointer.moved();
         let rows = div()
+            .relative()
             .h_full()
             .flex_none()
             .flex()
             .flex_col()
             .overflow_hidden()
-            // The rule between the list and the pane is the list's: the pane keeps the width the host sized its picture by.
-            .map(|d| if scene.preview.is_some() { d.w(px(LIST_DIP as f32)).border_r_1().border_color(t.border) } else { d.w_full() })
-            .children(scene.rows.iter().map(|r| row(r, &t, window, f32::from(list_width) - ROW_TEXT_LEFT - MARGIN)))
+            .map(|d| if scene.preview.is_some() { d.w(px(LIST_DIP as f32)) } else { d.w_full() })
+            .children(scene.rows.iter().map(|r| row(r, &t, window, f32::from(list_width) - ROW_TEXT_LEFT - MARGIN, lights)))
+            .children(listing::bar(scene.extent, 0.0, scene.rows.len() as f32 * ROW_DIP as f32, &t))
             .children(scene.empty.as_ref().map(|text| {
                 div()
                     .w_full()
@@ -740,10 +840,10 @@ impl Render for HistoryWindow {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(t.background)
             .font_family(UI_FONT)
             .text_color(t.text)
             .capture_key_down(cx.listener(Self::on_key))
+            .child(glass::ground(&t))
             .child(mouse)
             .child(input_row)
             .child(div().flex_1().min_h_0().w_full().flex().flex_row().overflow_hidden().child(rows).children(preview))
@@ -755,16 +855,26 @@ impl Render for HistoryWindow {
                     .flex()
                     .items_center()
                     .px(px(MARGIN))
-                    .border_t_1()
-                    .border_color(t.border)
                     .text_size(px(SMALL_FONT))
                     .text_color(t.secondary)
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .child(SharedString::from(scene.status.clone())),
+                    .child(div().flex_none().child(SharedString::from(scene.status.clone())))
+                    // What does not fit goes to a second line, which the status line's height cuts off.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .overflow_hidden()
+                            .children(scene.hints.iter().map(|(key, does)| hint(key, does, &t))),
+                    ),
             )
             // The window's edge, drawn over its parts so that none of them loses a unit to it.
-            .child(div().absolute().top_0().left_0().size_full().border_1().border_color(t.border))
+            .child(glass::rim(&t, glass::window_radius(self.shared.rounded.get())))
     }
 }
 
@@ -775,6 +885,8 @@ mod tests {
     /// A host that shows one row for each of its ids and keeps what it is told.
     struct Recorder {
         ids: RefCell<Vec<u64>>,
+        /// How many rows the whole list has.
+        total: Cell<usize>,
         events: RefCell<Vec<HistoryEvent>>,
     }
 
@@ -796,7 +908,9 @@ mod tests {
                 rows: self.ids.borrow().iter().map(row).collect(),
                 empty: None,
                 preview: Some(Preview { info: "记事本".into(), body: PreviewBody::Lines(lines) }),
+                extent: Extent { top: 0, shown: self.ids.borrow().len(), total: self.total.get() },
                 status: "共 1 条".into(),
+                hints: vec![("Enter", "粘贴")],
             }
         }
 
@@ -808,11 +922,72 @@ mod tests {
     /// The window over a host with these rows, drawn once, without a display.
     fn opened(ids: &[u64], cx: &mut gpui::TestAppContext) -> (Rc<Recorder>, WindowHandle<HistoryWindow>) {
         cx.update(crate::theme::install);
-        let host = Rc::new(Recorder { ids: RefCell::new(ids.to_vec()), events: RefCell::default() });
+        let host = Rc::new(Recorder { ids: RefCell::new(ids.to_vec()), total: Cell::new(ids.len()), events: RefCell::default() });
         let for_view: Rc<dyn HistoryHost> = host.clone();
         let window = cx.add_window(move |window, cx| HistoryWindow::new(for_view, Rc::new(Shared::default()), window, cx));
         cx.run_until_parked();
         (host, window)
+    }
+
+    fn wheel(x: f32, y: f32, lines: f32) -> ScrollEvent {
+        ScrollEvent { position: point(px(x), px(y)), delta: gpui::ScrollDelta::Lines(point(0.0, lines)), ..Default::default() }
+    }
+
+    /// The wheel asks for the list to move from anywhere but the preview, which scrolls itself, and only when there is
+    /// more than what shows.
+    #[gpui::test]
+    fn the_wheel_moves_the_list_and_not_from_over_the_preview(cx: &mut gpui::TestAppContext) {
+        let (host, window) = opened(&[7, 8, 9], cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_event(wheel(100.0, 100.0, -3.0));
+        assert!(host.events.borrow().is_empty(), "every row shows");
+        assert!(cx.debug_bounds("ft-bar").is_none());
+
+        host.total.set(40);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.simulate_event(wheel(100.0, 100.0, -3.0));
+        cx.simulate_event(wheel(600.0, 200.0, -3.0));
+        cx.simulate_event(wheel(100.0, 20.0, 1.0));
+        // The status line under the preview is not the preview.
+        let bottom = cx.update(|window, _| f32::from(window.viewport_size().height));
+        cx.simulate_event(wheel(600.0, bottom - STATUS_DIP as f32 / 2.0, -2.0));
+        cx.simulate_event(wheel(600.0, bottom - STATUS_DIP as f32 - 1.0, -2.0));
+        assert_eq!(std::mem::take(&mut *host.events.borrow_mut()), [HistoryEvent::Scrolled(3), HistoryEvent::Scrolled(-1), HistoryEvent::Scrolled(2)]);
+        let bar = cx.debug_bounds("ft-bar").expect("the bar is drawn");
+        assert_eq!(f32::from(bar.origin.y), INPUT_ROW_DIP as f32, "the list is at its start");
+        assert!(f32::from(bar.right()) <= LIST_DIP as f32, "inside the list, not on the preview");
+    }
+
+    /// A window that comes up under a pointer at rest lights no row; the person's first move does, and the next showing
+    /// starts over.
+    #[gpui::test]
+    fn no_row_lights_up_until_the_pointer_was_moved(cx: &mut gpui::TestAppContext) {
+        let (_, window) = opened(&[7, 8], cx);
+        let shared = window.update(cx, |w, _, _| w.shared.clone()).unwrap();
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let to = |cx: &mut gpui::VisualTestContext, x: f32| cx.simulate_mouse_move(point(px(x), px(120.0)), None, gpui::Modifiers::default());
+        to(&mut cx, 50.0);
+        to(&mut cx, 50.0);
+        assert!(!shared.pointer.moved());
+        to(&mut cx, 52.0);
+        assert!(shared.pointer.moved());
+        // Typing puts it at rest where it is, and so does what an input method commits without a key press.
+        cx.simulate_keystrokes("a");
+        to(&mut cx, 52.0);
+        assert!(!shared.pointer.moved());
+        to(&mut cx, 54.0);
+        assert!(shared.pointer.moved());
+        // The field's own word that its text changed, with no key press before it.
+        window.update(&mut cx, |w, _, cx| w.field.update(cx, |_, cx| cx.emit(TextFieldEvent::Changed))).unwrap();
+        cx.run_until_parked();
+        assert!(!shared.pointer.moved());
+        to(&mut cx, 56.0);
+        shared.wheel.rows(gpui::ScrollDelta::Lines(point(0.0, -0.75)), 44.0, 9);
+        shared.comes_up();
+        to(&mut cx, 56.0);
+        assert!(!shared.pointer.moved());
+        assert_eq!(shared.wheel.rows(gpui::ScrollDelta::Lines(point(0.0, -0.25)), 44.0, 9), 0, "nor is a part of a row kept");
     }
 
     /// Without a display: the window draws a full scene, the keys of REQ-274 to REQ-277 go to the host and not into

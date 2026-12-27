@@ -62,37 +62,40 @@ pub struct QuietHooks {
 
 /// The page's texts, in full (the sketch's section 8).
 pub mod text {
-    pub const TITLE: &str = "免打扰";
-    pub const FULLSCREEN: &str = "全屏免打扰";
-    pub const FULLSCREEN_NOTE: &str = "开启后，前台是全屏程序时，全局快捷键不生效，按键交给那个程序。刚切换窗口或刚离开全屏时可能例外。";
-    pub const LIST: &str = "不呼出名单";
-    pub const LIST_NOTE: &str = "前台是名单里的程序时，呼出快捷键和剪贴板历史快捷键不生效，按键交给那个程序。刚切换窗口时可能例外。按程序文件名判断，不区分大小写。";
-    pub const EMPTY: &str = "名单是空的。";
-    pub const REMOVE: &str = "移除";
-    pub const NAME_LABEL: &str = "程序文件名";
-    pub const NAME_CUE: &str = "例如 game.exe";
-    pub const ADD: &str = "加入";
-    pub const PICK: &str = "从当前有窗口的程序中选择…";
-    pub const PICK_NONE: &str = "没有可加入的程序。";
-    pub const EMPTY_NAME: &str = "请输入程序文件名。";
-    pub const NOT_A_FILE_NAME: &str = "只能输入文件名，不能含路径或 \\ / : * ? \" < > | 这些字符。";
-    pub const DOTS: &str = "「.」和「..」不是文件名。";
-    pub const CONTROL: &str = "文件名不能含控制字符。";
-    pub const TOO_LONG: &str = "文件名不能超过 255 个 UTF-16 代码单元。";
-    pub const OURS: &str = "不能把 FinalTools 加入不呼出名单。";
-    pub const NOT_SAVED: &str = "设置未保存。";
-    pub const FILE_CHANGED: &str = "设置已被文件更改，请重试。";
+    use ft_common::lang::Text;
+    use ft_common::trf;
+
+    pub const TITLE: Text = Text::new("免打扰", "Do not disturb");
+    pub const FULLSCREEN: Text = Text::new("全屏免打扰", "Do not disturb in full screen");
+    pub const FULLSCREEN_NOTE: Text = Text::new("开启后，前台是全屏程序时，全局快捷键不生效，按键交给那个程序。刚切换窗口或刚离开全屏时可能例外。", "When on, global shortcuts don't work while a full-screen program is in front; the keys go to that program. There can be exceptions right after switching windows or leaving full screen.");
+    pub const LIST: Text = Text::new("不呼出名单", "Do-not-summon list");
+    pub const LIST_NOTE: Text = Text::new("前台是名单里的程序时，呼出快捷键和剪贴板历史快捷键不生效，按键交给那个程序。刚切换窗口时可能例外。按程序文件名判断，不区分大小写。", "While a program in this list is in front, the summon shortcut and the clipboard history shortcut don't work; the keys go to that program. There can be exceptions right after switching windows. Programs are told apart by file name, ignoring case.");
+    pub const EMPTY: Text = Text::new("名单是空的。", "The list is empty.");
+    pub const REMOVE: Text = Text::new("移除", "Remove");
+    pub const NAME_LABEL: Text = Text::new("程序文件名", "Program file name");
+    pub const NAME_CUE: Text = Text::new("例如 game.exe", "For example game.exe");
+    pub const ADD: Text = Text::new("加入", "Add");
+    pub const PICK: Text = Text::new("从当前有窗口的程序中选择…", "Choose from programs with open windows…");
+    pub const PICK_NONE: Text = Text::new("没有可加入的程序。", "There are no programs to add.");
+    pub const EMPTY_NAME: Text = Text::new("请输入程序文件名。", "Enter a program's file name.");
+    pub const NOT_A_FILE_NAME: Text = Text::new("只能输入文件名，不能含路径或 \\ / : * ? \" < > | 这些字符。", "Enter only a file name, without a path or any of these characters: \\ / : * ? \" < > |");
+    pub const DOTS: Text = Text::new("「.」和「..」不是文件名。", "“.” and “..” are not file names.");
+    pub const CONTROL: Text = Text::new("文件名不能含控制字符。", "A file name can't contain control characters.");
+    pub const TOO_LONG: Text = Text::new("文件名不能超过 255 个 UTF-16 代码单元。", "A file name can't be longer than 255 UTF-16 code units.");
+    pub const OURS: Text = Text::new("不能把 FinalTools 加入不呼出名单。", "FinalTools itself can't be added to the do-not-summon list.");
+    pub const NOT_SAVED: Text = Text::new("设置未保存。", "The setting was not saved.");
+    pub const FILE_CHANGED: Text = Text::new("设置已被文件更改，请重试。", "The settings were changed by a file. Try again.");
     /// `已加入 X。`
     pub fn added(name: &str) -> String {
-        format!("已加入 {name}。")
+        trf!("已加入 {name}。", "Added {name}.")
     }
     /// `X 已在名单中。`
     pub fn already(name: &str) -> String {
-        format!("{name} 已在名单中。")
+        trf!("{name} 已在名单中。", "{name} is already in the list.")
     }
     /// `已移除 X。`
     pub fn removed(name: &str) -> String {
-        format!("已移除 {name}。")
+        trf!("已移除 {name}。", "Removed {name}.")
     }
 }
 
@@ -101,20 +104,20 @@ pub mod text {
 /// name in this order: length, the two dot names, a control character, a reserved character.
 pub fn typed(name: &str) -> Result<ProgramName, &'static str> {
     ProgramName::new(name).map_err(|e| match e {
-        NameError::Empty => text::EMPTY_NAME,
+        NameError::Empty => text::EMPTY_NAME.s(),
         NameError::NotAFileName => {
             let n = name.trim();
             if n.encode_utf16().count() > 255 {
-                text::TOO_LONG
+                text::TOO_LONG.s()
             } else if n == "." || n == ".." {
-                text::DOTS
+                text::DOTS.s()
             } else if n.chars().any(char::is_control) {
-                text::CONTROL
+                text::CONTROL.s()
             } else {
-                text::NOT_A_FILE_NAME
+                text::NOT_A_FILE_NAME.s()
             }
         }
-        NameError::Ours => text::OURS,
+        NameError::Ours => text::OURS.s(),
     })
 }
 
@@ -208,6 +211,11 @@ pub fn refresh(now: &QuietNow) {
     });
 }
 
+/// What was said is in the language from before: it goes.
+pub fn language_changed() {
+    say("");
+}
+
 /// The name of the selected row.
 pub fn selected() -> Option<ProgramName> {
     STATE.with(|s| s.borrow().selected.clone())
@@ -241,18 +249,18 @@ pub fn line_text() -> String {
 }
 
 pub fn items(now: &QuietNow, out: &mut Vec<Item>) {
-    out.push(kit::switch(ID_FULLSCREEN, text::FULLSCREEN, now.fullscreen_dnd));
-    out.push(kit::note(text::FULLSCREEN_NOTE));
+    out.push(kit::switch(ID_FULLSCREEN, text::FULLSCREEN.s(), now.fullscreen_dnd));
+    out.push(kit::note(text::FULLSCREEN_NOTE.s()));
     out.push(Item::Gap);
-    out.push(kit::heading(text::LIST));
-    out.push(kit::note(text::LIST_NOTE));
+    out.push(kit::heading(text::LIST.s()));
+    out.push(kit::note(text::LIST_NOTE.s()));
     STATE.with(|s| {
         let s = s.borrow();
         let row = s.selected.as_ref().and_then(|k| now.list.iter().position(|n| n == k));
-        out.push(kit::list(ID_LIST, now.list.iter().map(|n| Row::plain(n.as_str())).collect(), row, 6, text::EMPTY));
-        out.push(kit::buttons([kit::button_if(ID_REMOVE, text::REMOVE, row.is_some())]));
-        out.push(s.name.wide(ID_NAME, text::NAME_LABEL, text::NAME_CUE));
-        out.push(kit::buttons([kit::button(ID_ADD, text::ADD), kit::button(ID_PICK, text::PICK)]));
+        out.push(kit::list(ID_LIST, now.list.iter().map(|n| Row::plain(n.as_str())).collect(), row, 6, text::EMPTY.s()));
+        out.push(kit::buttons([kit::button_if(ID_REMOVE, text::REMOVE.s(), row.is_some())]));
+        out.push(s.name.wide(ID_NAME, text::NAME_LABEL.s(), text::NAME_CUE.s()));
+        out.push(kit::buttons([kit::button(ID_ADD, text::ADD.s()), kit::button(ID_PICK, text::PICK.s())]));
         out.push(kit::warn(&s.line));
     });
 }
@@ -274,7 +282,7 @@ mod tests {
             ("C:\\game.exe", text::NOT_A_FILE_NAME),
             ("FinalTools.EXE", text::OURS),
         ] {
-            assert_eq!(typed(name).err(), Some(why), "{name:?}");
+            assert_eq!(typed(name).err(), Some(why.s()), "{name:?}");
         }
         assert!(typed(" game.exe ").is_ok());
     }

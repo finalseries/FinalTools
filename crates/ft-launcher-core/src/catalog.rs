@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use ft_common::lang::Text;
 use serde::{Deserialize, Serialize};
 
 use ft_actions_core::registry::Named;
@@ -84,6 +85,7 @@ pub struct Entry {
     pub kind: EntryKind,
     pub source: Option<SourceId>,
     pub name: IndexedName,
+    pub synonyms: Vec<IndexedName>,
     /// Shown under the name when two entries share a name (REQ-24).
     pub detail: Option<String>,
     pub launch: LaunchTarget,
@@ -94,7 +96,15 @@ pub struct Entry {
     pub broken: bool,
 }
 
+/// What stands after the name of an entry whose target is gone.
+pub const BROKEN: Text = Text::new("（已失效）", " (missing)");
+
 impl Entry {
+    /// The name as it shows where there is one text for all of it, with the mark of a target that is gone.
+    pub fn shown_name(&self) -> String {
+        format!("{}{}", self.name.display, if self.broken { BROKEN.s() } else { "" })
+    }
+
     pub fn is_system(&self) -> bool {
         self.source.is_some()
     }
@@ -268,6 +278,7 @@ fn target_identity(it: &RawItem) -> Option<String> {
 
 fn entry_from(it: &RawItem, display: &str, identity: &str) -> Entry {
     let name = IndexedName::new(&it.display_name);
+    let synonyms = crate::system_names::synonyms(&it.target).iter().map(|n| IndexedName::new(n)).filter(|n| n.folded != name.folded).collect();
     let file = it.file.clone();
     match &it.target {
         RawTarget::File { path, .. } => Entry {
@@ -275,6 +286,7 @@ fn entry_from(it: &RawItem, display: &str, identity: &str) -> Entry {
             kind: EntryKind::Shortcut,
             source: Some(it.source),
             name,
+            synonyms,
             detail: None,
             launch: LaunchTarget::ShellFile { file: file.unwrap_or_else(|| path.clone()), working_dir: None },
             location: Some(path.clone()),
@@ -286,6 +298,7 @@ fn entry_from(it: &RawItem, display: &str, identity: &str) -> Entry {
             kind: EntryKind::AppProtocol,
             source: Some(it.source),
             name,
+            synonyms,
             detail: None,
             launch: LaunchTarget::ShellFile { file: file.unwrap_or_else(|| url.clone()), working_dir: None },
             location: None,
@@ -297,6 +310,7 @@ fn entry_from(it: &RawItem, display: &str, identity: &str) -> Entry {
             kind: EntryKind::PackagedApp,
             source: Some(it.source),
             name,
+            synonyms,
             detail: None,
             launch: LaunchTarget::Packaged { app_id: app_id.clone() },
             location: None,
@@ -306,7 +320,7 @@ fn entry_from(it: &RawItem, display: &str, identity: &str) -> Entry {
     }
 }
 
-fn detail_of(e: &Entry) -> String {
+pub(crate) fn detail_of(e: &Entry) -> String {
     match (&e.location, &e.launch) {
         (Some(p), _) => p.clone(),
         (None, LaunchTarget::Packaged { app_id }) => app_id.clone(),
@@ -328,6 +342,7 @@ pub fn user_entry(path: &str, is_dir: bool, exists: bool) -> Entry {
         kind: if is_dir { EntryKind::UserFolder } else { EntryKind::UserFile },
         source: None,
         name: IndexedName::new(file_name(path)),
+        synonyms: Vec::new(),
         detail: None,
         launch: LaunchTarget::ShellFile {
             file: path.to_string(),

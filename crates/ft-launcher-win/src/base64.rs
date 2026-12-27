@@ -36,7 +36,10 @@ pub const fn decoded_len(text: &[u8]) -> usize {
 
 /// Decodes `text` into exactly `N` bytes; panics (at compile time in a `const`) when it holds another length.
 pub const fn decode<const N: usize>(text: &[u8]) -> [u8; N] {
-    assert!(decoded_len(text) == N, "the base64 text does not hold the expected number of bytes");
+    assert!(
+        decoded_len(text) == N,
+        "the base64 text does not hold the expected number of bytes"
+    );
     let mut out = [0u8; N];
     let mut acc: u32 = 0;
     let mut bits = 0;

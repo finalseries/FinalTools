@@ -73,10 +73,23 @@ pub enum Verdict {
 /// The release's signed line hashed and its signature checked against `public_key`.
 pub fn verify_release(release: &Release, public_key: Option<&[u8; 64]>) -> Verdict {
     let Some(key) = public_key else { return Verdict::NoKey };
-    match sha256(&release.signed) {
-        Some(hash) if verify_p256(key, &hash, &release.signature) => Verdict::Verified,
-        _ => Verdict::BadSignature,
+    let valid = |bytes: &[u8], sig| sha256(bytes).is_some_and(|hash| verify_p256(key, &hash, sig));
+    if !valid(&release.signed, &release.signature) {
+        return Verdict::BadSignature;
     }
+    if release.minimum.as_ref().is_some_and(|m| !valid(&release.minimum_line(m.version), &m.signature)) {
+        return Verdict::BadSignature;
+    }
+    Verdict::Verified
+}
+
+/// One draw for the idle install delay.
+pub fn random_u32() -> Option<u32> {
+    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut bytes = [0; 4];
+    // SAFETY: the system RNG takes no handle and writes only the supplied buffer.
+    let result = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    (result.0 >= 0).then(|| u32::from_ne_bytes(bytes))
 }
 
 /// A fresh P-256 key pair in this process, for tests that sign manifests of their own.
@@ -122,6 +135,24 @@ mod tests {
     use super::*;
     use ft_update_core::manifest::{self, Manifest};
     use ft_update_core::{base64, hex};
+
+    #[test]
+    fn minimum_needs_its_own_signature_bound_to_the_release() {
+        let pair = KeyPair::generate().unwrap();
+        let public = pair.public().unwrap();
+        let sign = |line| base64::encode(&pair.sign(&sha256(line).unwrap()).unwrap());
+        let hash = hex::encode(&[9; 32]);
+        let line = format!("v1\n0.1.1\nFinalTools-0.1.1-Setup.exe\n100\n{hash}\n");
+        let sig = sign(line.as_bytes());
+        let minimum_sig = sign(format!("{line}minimum_version=0.1.0\n").as_bytes());
+        let check = |version: &str, second: &str| {
+            let json = format!(r#"{{"v":1,"version":"0.1.1","file":"FinalTools-0.1.1-Setup.exe","size":100,"sha256":"{hash}","sig":"{sig}","minimum_version":"{version}","minimum_sig":"{second}"}}"#);
+            verify_release(&manifest::decode(&json).unwrap(), Some(&public))
+        };
+        assert_eq!(check("0.1.0", &minimum_sig), Verdict::Verified);
+        assert_eq!(check("0.1.1", &minimum_sig), Verdict::BadSignature);
+        assert_eq!(check("0.1.0", &sig), Verdict::BadSignature);
+    }
 
     #[test]
     fn sha256_matches_the_known_vectors() {

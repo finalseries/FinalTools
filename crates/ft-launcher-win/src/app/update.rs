@@ -3,14 +3,14 @@
 //! steps (a check or a download on a short-lived thread, the installer, `update.json`, a notice, the pages) and
 //! answers the two pages' hooks. It reaches the one address of [`ft_update_core::manifest::RELEASES`] (a test build
 //! may be pointed at a loopback server of the test's own); the launcher's only other network is a plug-in's requests
-//! (`plugins.rs`, 08-plugins), to the `https` hosts its manifest lists and never from a test build.
+//! (`plugins.rs`, 08-plugins), never from a test build.
 //!
 //! Network (rule 2): a normal build reaches [`ft_update_core::manifest::RELEASES`] unless 03's gate says it is a
 //! development build; a test build reaches only a loopback server named in its `update-test.txt`, and without one it
 //! reaches nothing at all. Both are [`ft_update_core::policy::Place::Development`] to the policy, which then asks
 //! for no network step; this module refuses one anyway should it get it.
 //!
-//! The install (rule 5, decision 20): the policy gives [`Step::Install`] only for 重新启动以更新, and
+//! The install (decisions 20–21): the policy gives [`Step::Install`] for 重新启动以更新 or an idle install, and
 //! [`Step::InstallAtExit`] only from [`at_exit`], which the close path calls on the person's 退出. When the Windows
 //! session ends instead, [`session_ending`] is set first and nothing is started: "the session can end any time after
 //! all applications have returned from processing this message" (Microsoft Learn, WM_ENDSESSION, 2026-12-18), and
@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ft_update_core::idle::Activity;
 use ft_update_core::installer;
 use ft_update_core::key::PUBLIC_KEY;
 use ft_update_core::manifest::{self, Manifest, Release};
@@ -35,11 +36,16 @@ use ft_update_core::record::{self, Record, Switches};
 use ft_update_core::text;
 use ft_update_core::version::Version;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SetTimer, WM_APP};
+use windows::core::{w, BOOL};
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, FindWindowW, IsWindowVisible, KillTimer, PostMessageW, SetTimer, WM_APP};
 
 use crate::centre as settings;
 use crate::centre::general::UpdateEdit;
 use crate::centre::more::{UpdateAct, UpdateNow};
+use crate::instance;
 use crate::util::log;
 
 /// A check or a download came back; posted by its thread to the launcher window. `WM_APP + 0x3D`: the first value
@@ -47,6 +53,7 @@ use crate::util::log;
 pub(super) const WM_UPDATE: u32 = WM_APP + 0x3D;
 /// The policy's clock: one tick a minute.
 pub(super) const UPDATE_TIMER: usize = 5;
+pub(super) const IDLE_TIMER: usize = 6;
 const TICK_MS: u32 = 60_000;
 /// Test builds with `fast` in their test file: the clock and the waits in seconds instead of minutes and hours.
 #[cfg(feature = "desktop-tests")]
@@ -84,8 +91,34 @@ enum Arrived {
     Downloaded(Result<PathBuf, DownloadFailure>, String),
 }
 
+/// Written as an installer the person asked for starts, read once by the next start: that start brings the input window
+/// up. An installer started on its own (idle, exit, a waiting one) leaves none, and the new version starts unseen.
+const SHOW_FILE: &str = "update-show.txt";
+/// How long after the click such a start still counts.
+const SHOW_WITHIN_SECS: u64 = 15 * 60;
+
+/// Whether `text` was left by a click for `version`, not long before `now`.
+fn asked_to_show(text: &str, version: &str, now: u64) -> bool {
+    text.trim_end()
+        .split_once('\t')
+        .is_some_and(|(v, at)| v == version && at.parse::<u64>().is_ok_and(|at| at <= now && now - at <= SHOW_WITHIN_SECS))
+}
+
+/// This start follows an update the person asked for: its input window comes up. The note is removed whatever it says,
+/// and one that cannot be removed counts for nothing: it would bring the window up at every start.
+pub(super) fn show_after_update(version: &str, data_dir: &Path) -> bool {
+    let file = data_dir.join(SHOW_FILE);
+    let Ok(text) = std::fs::read_to_string(&file) else { return false };
+    if let Err(e) = std::fs::remove_file(&file) {
+        log(&format!("update: {SHOW_FILE} not removed ({e}); the window stays away"));
+        return false;
+    }
+    asked_to_show(&text, version, now_secs())
+}
+
 struct Live {
     updater: Updater,
+    clock: Instant,
     /// The releases address; `None` for a build that reaches nothing (rule 2).
     releases: Option<String>,
     user_agent: String,
@@ -157,6 +190,12 @@ pub(super) fn pending_at_start(opts: &UpdateOptions, data_dir: &Path, data_dir_g
     }
     let Setting { place, .. } = placed(opts, data_dir, data_dir_given);
     let mut updater = Updater::new(current, record, place);
+    // A second installer would run into the first one, and this copy's own executable is in the first one's way. Only
+    // while the record still waits for a newer version: the start the installer makes at its end goes on.
+    if updater.record().pending.is_some() && instance::installing(data_dir) {
+        log("update: the waiting installer already runs; it starts the new version");
+        return true;
+    }
     let Some(release) = updater.pending_to_install().and_then(release_of) else {
         log("update: a waiting installer in the record, but not for this start; left to the run");
         return false;
@@ -171,10 +210,13 @@ pub(super) fn pending_at_start(opts: &UpdateOptions, data_dir: &Path, data_dir_g
         return false;
     }
     let log_file = installer::log_file(data_dir);
+    // Held over the start of the installer, then given to it: other starts meanwhile leave it alone.
+    let mark = instance::begin_install(data_dir);
     #[cfg(not(feature = "desktop-tests"))]
     let started = match ft_update_win::installer::start(&setup, &log_file) {
-        Ok(pid) => {
-            log(&format!("update: installer {} started at start (process {pid}); it starts the new version", release.version));
+        Ok(setup) => {
+            log(&format!("update: installer {} started at start (process {}); it starts the new version", release.version, setup.id()));
+            hand_mark(mark, &setup);
             true
         }
         Err(e) => {
@@ -185,9 +227,26 @@ pub(super) fn pending_at_start(opts: &UpdateOptions, data_dir: &Path, data_dir_g
     #[cfg(feature = "desktop-tests")]
     let started = {
         log(&format!("update: installer {} would start at start (test build)", release.version));
+        // The desktop tests' stand-in for the installer's process.
+        if let Some(pid) = std::env::var("FT_TEST_INSTALLER").ok().and_then(|v| v.parse().ok()) {
+            use std::os::windows::io::{FromRawHandle, OwnedHandle};
+            use windows::Win32::System::Threading::{OpenProcess, PROCESS_DUP_HANDLE};
+            // SAFETY: a process of the test's own, which outlives this start; the handle is owned once.
+            let stand_in = unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, pid).map(|h| OwnedHandle::from_raw_handle(h.0)) };
+            if let Ok(p) = stand_in {
+                hand_mark(mark, &p);
+            }
+        }
         hand_in(data_dir, "install-at-start", &format!("{}\t{}", setup.display(), installer::args(&log_file).join("\t")))
     };
     started
+}
+
+/// The mark of a running installer goes to the installer just started.
+fn hand_mark(mark: Option<instance::Installing>, setup: &impl std::os::windows::io::AsHandle) {
+    if !mark.is_some_and(|m| m.hand_to(setup).is_ok()) {
+        log("update: the installer could not be marked as running; another start may start it again");
+    }
 }
 
 /// Reads `update.json`, places this copy, resumes a waiting installer, and starts the clock with one tick now (the
@@ -207,7 +266,7 @@ pub(super) fn start(opts: UpdateOptions, data_dir: &Path, data_dir_given: bool, 
         log(&format!("update: {gone} partial download(s) removed"));
     }
     log(&format!(
-        "update: version {current}, {}, 自动检查更新 {}, 退出时自动安装更新 {}, last check {:?}, waiting {:?}, key {}",
+        "update: version {current}, {}, 自动检查更新 {}, 自动安装更新（闲置或退出时） {}, last check {:?}, waiting {:?}, key {}",
         match place {
             Place::Installed => "an installed copy",
             Place::Elsewhere => "not an installed copy",
@@ -224,6 +283,7 @@ pub(super) fn start(opts: UpdateOptions, data_dir: &Path, data_dir_given: bool, 
     let resumed = updater.resume(verified);
     let live = Live {
         updater,
+        clock: Instant::now(),
         releases,
         user_agent: manifest::user_agent(opts.version),
         key,
@@ -361,11 +421,21 @@ pub(super) fn drain() {
 }
 
 fn run(steps: Vec<Step>) {
+    run_for(steps, true);
+}
+
+/// `asked`: an installer among the steps is one the person asked for with 重新启动以更新.
+fn run_for(steps: Vec<Step>, asked: bool) {
     for step in steps {
         match step {
             Step::Check => start_check(),
             Step::Download(release) => start_download(release),
-            Step::Install(release, file) => install(&release.version, &file),
+            Step::Install(release, file) => install(&release.version, &file, asked),
+            Step::InstallTimedOut => {
+                if !SESSION_ENDING.load(Ordering::SeqCst) {
+                    super::with(|a| a.plugins.resume());
+                }
+            }
             Step::InstallAtExit(release, file) => install_at_exit(&release.version, &file),
             Step::Save => {
                 let _ = save();
@@ -373,6 +443,65 @@ fn run(steps: Vec<Step>) {
             Step::Notify(text) => super::show_notice(&text),
             Step::Refresh => refresh(),
         }
+    }
+    arm_idle_timer();
+}
+
+/// Separate from the minute timer. Recomputing the remaining wait also handles a switch
+/// edit, a check that held the ready file, and a stale WM_TIMER after cancellation.
+fn arm_idle_timer() {
+    let Some((hwnd, wait)) = LIVE.with(|l| {
+        let mut state = l.borrow_mut();
+        let live = state.as_mut()?;
+        let wait = live.updater.idle_wait(live.clock.elapsed(), ft_update_win::crypto::random_u32);
+        Some((HWND(live.hwnd as *mut _), wait))
+    }) else { return };
+    // SAFETY: a dedicated timer on our own message window, with no callback.
+    unsafe {
+        match wait {
+            Some(d) if !SESSION_ENDING.load(Ordering::SeqCst) => {
+                if SetTimer(Some(hwnd), IDLE_TIMER, (d.as_millis() as u32).max(1), None) == 0 {
+                    log("update: could not set idle timer");
+                }
+            }
+            _ => { let _ = KillTimer(Some(hwnd), IDLE_TIMER); }
+        }
+    }
+}
+
+pub(super) fn idle_tick() {
+    if SESSION_ENDING.load(Ordering::SeqCst) {
+        return;
+    }
+    let steps = LIVE.with(|l| {
+        let mut state = l.borrow_mut();
+        let Some(live) = state.as_mut() else { return Vec::new() };
+        live.updater.idle_tick(now_secs(), live.clock.elapsed(), activity)
+    });
+    run_for(steps, false);
+}
+
+fn activity() -> Activity {
+    unsafe extern "system" fn hidden(hwnd: HWND, _: LPARAM) -> BOOL {
+        // SAFETY: a visibility query on the handle being enumerated.
+        BOOL::from(!unsafe { IsWindowVisible(hwnd) }.as_bool())
+    }
+
+    let Some((shown, action, plugin)) = super::with(|a| {
+        (a.surface.shown().is_some(), a.session.has_pending_actions() || a.pending_take.is_some(), a.plugins.busy())
+    }) else { return Activity::default() };
+    let h = super::handles();
+    let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: synchronous queries, no retained pointers. Enumerate our UI thread for menus,
+    // dialogs and tool windows too. The screenshot helper owns a hidden top-level control
+    // window for its lifetime (ft-screenshot's control_window), including between frames.
+    unsafe {
+        let window = shown || settings::open_window().is_some() || super::notes::holds_update()
+            || [h.input, h.history, h.notice].into_iter().any(|w| IsWindowVisible(w).as_bool())
+            || !EnumThreadWindows(GetCurrentThreadId(), Some(hidden), LPARAM(0)).as_bool();
+        let screenshot = FindWindowW(w!("FinalTools.Screenshot"), None).is_ok();
+        let input = GetLastInputInfo(&mut last).as_bool().then(|| (GetTickCount(), last.dwTime));
+        Activity { input, window, action, plugin, screenshot }
     }
 }
 
@@ -447,7 +576,7 @@ pub(super) fn session_ending() {
 }
 
 /// The person's 退出, before the windows go: a downloaded file is installed as FinalTools exits when
-/// 退出时自动安装更新 is on (decision 20), never while the Windows session is ending.
+/// 自动安装更新（闲置或退出时） is on, never while the Windows session is ending.
 pub(super) fn at_exit() {
     if SESSION_ENDING.load(Ordering::SeqCst) {
         return;
@@ -530,17 +659,36 @@ fn deliver(mailbox: &Mutex<Vec<Arrived>>, hwnd: isize, arrived: Arrived) {
 
 /// 重新启动以更新: starts the verified installer silently; it closes FinalTools itself and starts the new version at
 /// its end (decision 15). A test build records what it would have started and starts nothing.
-fn install(version: &Version, file: &Path) {
-    let Some(log_file) = LIVE.with(|l| l.borrow().as_ref().map(|live| installer::log_file(&live.data_dir))) else { return };
+fn install(version: &Version, file: &Path, asked: bool) {
+    let Some((log_file, show)) = LIVE.with(|l| l.borrow().as_ref().map(|live| (installer::log_file(&live.data_dir), live.data_dir.join(SHOW_FILE)))) else { return };
     if SESSION_ENDING.load(Ordering::SeqCst) {
         log(&format!("update: installer {version} not started: the Windows session ends"));
         run(drive(|u, now| u.install_started(now, false)));
         return;
     }
+    // 11-notes' REQ-1136 and SAFE-1107: the installer closes this program, so a note that cannot be saved holds an update that
+    // nobody asked for, and the person decides about one they did.
+    if !(if asked { super::notes::may_update() } else { super::notes::flush(super::FLUSH_WITHIN) }) {
+        log(&format!("update: installer {version} not started: a note is not saved"));
+        run(drive(|u, now| u.install_started(now, false)));
+        return;
+    }
+    // Before the installer starts: it may close this program at once.
+    if asked {
+        if let Err(e) = std::fs::write(&show, format!("{version}\t{}\n", now_secs())) {
+            log(&format!("update: {SHOW_FILE} not written ({e}); the new version starts without its window"));
+        }
+    }
+    // The plug-ins that run in the background end by themselves, before they are ended with this program.
+    super::with(|a| a.plugins.end_all());
+    // As at a start: another start while it runs leaves it alone.
+    #[cfg(not(feature = "desktop-tests"))]
+    let mark = LIVE.with(|l| l.borrow().as_ref().and_then(|live| instance::begin_install(&live.data_dir)));
     #[cfg(not(feature = "desktop-tests"))]
     let ok = match ft_update_win::installer::start(file, &log_file) {
-        Ok(pid) => {
-            log(&format!("update: installer {version} started (process {pid}); FinalTools will be closed by it"));
+        Ok(setup) => {
+            log(&format!("update: installer {version} started (process {}); FinalTools will be closed by it", setup.id()));
+            hand_mark(mark, &setup);
             true
         }
         Err(e) => {
@@ -553,6 +701,10 @@ fn install(version: &Version, file: &Path) {
         log(&format!("update: installer {version} would start (test build)"));
         super::pr9::hand("install", &format!("{}\t{}", file.display(), installer::args(&log_file).join("\t")))
     };
+    if !ok {
+        let _ = std::fs::remove_file(&show);
+        super::with(|a| a.plugins.resume());
+    }
     run(drive(|u, now| u.install_started(now, ok)));
 }
 
@@ -620,7 +772,7 @@ pub(super) fn switches_apply(edit: UpdateEdit) -> Result<Switches, String> {
     if write_record(&file, &text).is_err() {
         return Err(not_saved());
     }
-    log(&format!("update: 自动检查更新 {}, 退出时自动安装更新 {}", on_off(new.auto_check), on_off(new.install_on_exit)));
+    log(&format!("update: 自动检查更新 {}, 自动安装更新（闲置或退出时） {}", on_off(new.auto_check), on_off(new.install_on_exit)));
     let steps = drive(|u, _| {
         u.saved(true);
         u.set_switches(new)
@@ -670,7 +822,7 @@ pub(super) fn act(act: UpdateAct) -> UpdateNow {
     current()
 }
 
-/// Test builds only: `update\t<自动检查更新>\t<退出时自动安装更新>\t<phase>\t<check button>\t<install button>\t<page button>\t<line>`,
+/// Test builds only: `update\t<自动检查更新>\t<自动安装更新>\t<phase>\t<check button>\t<install button>\t<page button>\t<line>`,
 /// and `update_line\t<text>` for the 常规 page's line while that page is shown.
 #[cfg(feature = "desktop-tests")]
 pub(super) fn test_lines() -> String {
@@ -707,4 +859,38 @@ pub(super) fn test_lines() -> String {
         out.push_str(&format!("update_line\t{}\n", esc(&l)));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_recent_click_for_this_version_shows_the_window() {
+        for (text, shows) in [
+            ("0.7.0\t1000\n", true),
+            ("0.7.0\t100\n", true),
+            ("0.7.0\t99\n", false),
+            ("0.7.0\t1001\n", false),
+            ("0.6.0\t1000\n", false),
+            ("0.7.0", false),
+            ("", false),
+        ] {
+            assert_eq!(asked_to_show(text, "0.7.0", 1000), shows, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_note_is_read_once() {
+        // A folder this test made: one that is there already is somebody's.
+        let dir = (0..100)
+            .map(|n| std::env::temp_dir().join(format!("ft-update-show-{}-{n}", std::process::id())))
+            .find(|dir| std::fs::create_dir(dir).is_ok())
+            .expect("a new folder");
+        assert!(!show_after_update("0.7.0", &dir));
+        std::fs::write(dir.join(SHOW_FILE), format!("0.7.0\t{}\n", now_secs())).unwrap();
+        assert!(show_after_update("0.7.0", &dir));
+        assert!(!show_after_update("0.7.0", &dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

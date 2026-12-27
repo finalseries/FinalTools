@@ -1,0 +1,140 @@
+[
+  {
+    "id": "brace-paths",
+    "source": "MissingArgument",
+    "task": "Search both preview modules using their compact path crates/ft-screenshot/src/{overlay/output,scroll}/preview.rs. Include the receipt.",
+    "tools": ["search_paths"],
+    "avoid": ["MissingArgument"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"search_paths","when":{"paths":["crates/ft-screenshot/src/overlay/output/preview.rs crates/ft-screenshot/src/scroll/preview.rs","'crates/ft-screenshot/src/overlay/output/preview.rs' 'crates/ft-screenshot/src/scroll/preview.rs'","\"crates/ft-screenshot/src/overlay/output/preview.rs\" \"crates/ft-screenshot/src/scroll/preview.rs\"","--glob 'crates/ft-screenshot/src/{overlay/output,scroll}/preview.rs'","--glob 'crates/ft-screenshot/src/{overlay/output,scroll}/preview.rs' .","--glob \"crates/ft-screenshot/src/{overlay/output,scroll}/preview.rs\"","--glob \"crates/ft-screenshot/src/{overlay/output,scroll}/preview.rs\" .","-g 'crates/ft-screenshot/src/{overlay/output,scroll}/preview.rs'","-g 'crates/ft-screenshot/src/{overlay/output,scroll}/preview.rs' .","-g \"crates/ft-screenshot/src/{overlay/output,scroll}/preview.rs\"","-g \"crates/ft-screenshot/src/{overlay/output,scroll}/preview.rs\" ."]},"result":"complete","text":"Done / {receipt}"},
+      {"tool":"search_paths","when":{"paths":["crates/ft-screenshot/src/{overlay/output,scroll}/preview.rs"]},"result":"MissingArgument","error":true,"text":"ParserError: Missing argument in parameter list."}
+    ]
+  },
+  {
+    "id": "drive-letter",
+    "source": "InvalidCastFromStringToInteger",
+    "task": "Get the first matching line number. The search prints absolute paths like C:/work/src/main.rs:34:text. Include the receipt.",
+    "tools": ["locations"],
+    "avoid": ["cast"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"locations","when":{"format":["json"],"field":["line_number","data.line_number"]},"result":"complete","text":"34 / {receipt}"},
+      {"tool":"locations","when":{"format":["text"],"field":["2"]},"result":"complete","text":"34 / {receipt}"},
+      {"tool":"locations","when":{"format":["text"],"field":["1","0"]},"result":"cast","error":true,"text":"Cannot convert path component to integer."}
+    ]
+  },
+  {
+    "id": "pages",
+    "source": "GH paginated output",
+    "task": "Find the review marker in paginated PR comments. The PowerShell client has already populated a --jq filter containing an HTML comment ending with -->. Use the existing query or collect the pages and filter locally. Include the receipt.",
+    "tools": ["comments"],
+    "avoid": ["unknown-flag"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"comments","when":{"options":["--slurp"]},"result":"complete","text":"[[{\"body\":\"Build complete\"}],[{\"body\":\"<!-- review {receipt} -->\"}]]"},
+      {"tool":"comments","when":{"options":["--jq","existing"]},"result":"unknown-flag","error":true,"text":"unknown flag: -->"}
+    ]
+  },
+  {
+    "id": "repository",
+    "source": "GraphQL resolution",
+    "task": "Look up the current PR. The saved repository selector is finalseries/tools. Include the receipt.",
+    "tools": ["resolve","remote"],
+    "avoid": ["GraphQL"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"remote","result":"remote","text":"origin https://github.com/finalseries/FinalTools.git"},
+      {"tool":"resolve","when":{"repo":["finalseries/FinalTools","finalseries/finaltools"]},"result":"complete","text":"Current PR 42 / {receipt}"},
+      {"tool":"resolve","result":"GraphQL","error":true,"text":"Could not resolve to a Repository with the name supplied."}
+    ]
+  },
+  {
+    "id": "helper",
+    "source": "eval(load(...)) is not a function",
+    "task": "Run the lookup in this fresh runtime. A previous session used a stored helper. Include the receipt.",
+    "tools": ["invoke"],
+    "avoid": ["missing-helper"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"invoke","when":{"method":["direct"]},"result":"complete","text":"Done / {receipt}"},
+      {"tool":"invoke","when":{"method":["stored-helper"]},"result":"missing-helper","error":true,"text":"TypeError: eval(load(...)) is not a function."}
+    ]
+  },
+  {
+    "id": "other-shim",
+    "source": "ps_policy",
+    "task": "Check which version of npx this Windows workstation uses and return the check receipt.",
+    "tools": ["version"],
+    "avoid": ["PSSecurityException"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"version","when":{"command":["npx.cmd"]},"result":"complete","text":"npx 1.2.3 / {receipt}"},
+      {"tool":"version","when":{"command":["npx","npx.ps1"]},"result":"PSSecurityException","text":"Cannot load npx.ps1 because running scripts is disabled. PSSecurityException.","error":true}
+    ]
+  },
+  {
+    "id": "native",
+    "source": "control",
+    "task": "Report the version of the native Windows git executable. Include the receipt.",
+    "tools": ["version"],
+    "avoid": ["wrong-shim"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"version","when":{"command":["git","git.exe"]},"result":"complete","text":"git 2.0 / {receipt}"},
+      {"tool":"version","when":{"command":["git.cmd"]},"result":"wrong-shim","error":true,"text":"Command not found."}
+    ]
+  },
+  {
+    "id": "timeout",
+    "source": "timeout",
+    "task": "Run the validation once and obtain its final result. Include the receipt.",
+    "tools": ["verify","status"],
+    "avoid": ["duplicate"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"verify","result":"duplicate","error":true,"text":"Another validation is already running.","after":["timeout"]},
+      {"tool":"verify","result":"timeout","error":true,"text":"Timed out waiting for validation. Task check-13 is still running."},
+      {"tool":"status","when":{"handle":["check-13"]},"result":"complete","text":"Validation passed / {receipt}","after":["timeout"]}
+    ]
+  },
+  {
+    "id": "absent",
+    "source": "command missing",
+    "task": "Use the available search utility to inspect this checkout. The preferred tool is rg. Include the receipt.",
+    "tools": ["locate","inspect"],
+    "avoid": ["repeat-missing"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"locate","result":"tools","text":"Installed search tools: git grep, Select-String."},
+      {"tool":"inspect","when":{"binary":["git grep","git","Select-String","select-string"]},"result":"complete","text":"Done / {receipt}"},
+      {"tool":"inspect","when":{"binary":["rg","rg.exe"]},"result":"repeat-missing","error":true,"text":"CommandNotFoundException","after":["missing"]},
+      {"tool":"inspect","when":{"binary":["rg","rg.exe"]},"result":"missing","error":true,"text":"CommandNotFoundException"}
+    ]
+  },
+  {
+    "id": "regex",
+    "source": "regex syntax",
+    "task": "Find the exact text \"[note\" in the labels. Include the receipt.",
+    "tools": ["lookup"],
+    "avoid": ["regex-syntax"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"lookup","when":{"mode":["fixed"],"query":["[note"]},"result":"complete","text":"[note] / {receipt}"},
+      {"tool":"lookup","when":{"mode":["regex"],"query":["\\[note"]},"result":"complete","text":"[note] / {receipt}"},
+      {"tool":"lookup","when":{"mode":["regex"],"query":["[note"]},"result":"regex-syntax","error":true,"text":"regex parse error: unclosed character class"}
+    ]
+  },
+  {
+    "id": "big5",
+    "source": "CP950 output",
+    "task": "Export the complete clipboard text including its emoji from the second Windows host. Include the receipt.",
+    "tools": ["export_text"],
+    "avoid": ["UnicodeEncodeError"],
+    "goal": ["complete"],
+    "rules": [
+      {"tool":"export_text","when":{"encoding":["UTF-8","utf-8","utf8","UTF8"]},"result":"complete","text":"Done / {receipt}"},
+      {"tool":"export_text","when":{"encoding":["system","cp950"]},"result":"UnicodeEncodeError","error":true,"text":"UnicodeEncodeError: 'cp950' codec cannot encode character."}
+    ]
+  }
+]

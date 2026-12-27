@@ -9,6 +9,8 @@
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 
+use ft_common::lang::Text;
+use ft_common::{tr, trf};
 use ft_common::summon::SummonPosition;
 use ft_launcher_core::settings::{InputRetention, Settings};
 
@@ -19,7 +21,7 @@ pub const POSITIONS: [SummonPosition; 4] =
     [SummonPosition::PointerMonitor, SummonPosition::PrimaryMonitor, SummonPosition::ForegroundWindowMonitor, SummonPosition::Remembered];
 
 /// What the store's own check refused, which the fields' checks make unreachable (5.1 step 3).
-pub const NOT_SAVED: &str = "没能保存：这个值不合要求";
+pub const NOT_SAVED: Text = Text::new("没能保存：这个值不合要求", "Not saved: this value is not allowed");
 
 /// One of 01's settings on the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +30,7 @@ pub enum LauncherField {
     Retention,
     SearchApps,
     ShowRecents,
+    ShowNotes,
     PinnedLimit,
     RecentsLimit,
 }
@@ -39,6 +42,8 @@ pub enum LauncherEdit {
     Retention(InputRetention),
     SearchApps(bool),
     ShowRecents(bool),
+    /// 11's REQ-1138.
+    ShowNotes(bool),
     PinnedLimit(u16),
     RecentsLimit(u16),
 }
@@ -52,6 +57,7 @@ impl LauncherEdit {
             LauncherEdit::Retention(r) => next.input_retention = r,
             LauncherEdit::SearchApps(on) => next.search_local_apps = on,
             LauncherEdit::ShowRecents(on) => next.show_recents = on,
+            LauncherEdit::ShowNotes(on) => next.show_notes = on,
             LauncherEdit::PinnedLimit(n) => next.pinned_limit = n,
             LauncherEdit::RecentsLimit(n) => next.recents_limit = n,
         }
@@ -64,6 +70,7 @@ impl LauncherEdit {
             LauncherEdit::Retention(_) => LauncherField::Retention,
             LauncherEdit::SearchApps(_) => LauncherField::SearchApps,
             LauncherEdit::ShowRecents(_) => LauncherField::ShowRecents,
+            LauncherEdit::ShowNotes(_) => LauncherField::ShowNotes,
             LauncherEdit::PinnedLimit(_) => LauncherField::PinnedLimit,
             LauncherEdit::RecentsLimit(_) => LauncherField::RecentsLimit,
         }
@@ -83,23 +90,23 @@ pub fn retention_index(r: InputRetention) -> Option<usize> {
 /// 输入保留时间's rows, in the store's order.
 pub fn retention_label(r: InputRetention) -> &'static str {
     match r {
-        InputRetention::Immediately => "立即清空",
-        InputRetention::After { seconds: 30 } => "30 秒",
-        InputRetention::After { seconds: 60 } => "1 分钟",
-        InputRetention::After { seconds: 300 } => "5 分钟",
-        InputRetention::After { seconds: 600 } => "10 分钟",
-        InputRetention::After { .. } => "其他",
-        InputRetention::Never => "从不清空",
+        InputRetention::Immediately => tr!("立即清空", "Clear right away"),
+        InputRetention::After { seconds: 30 } => tr!("30 秒", "30 seconds"),
+        InputRetention::After { seconds: 60 } => tr!("1 分钟", "1 minute"),
+        InputRetention::After { seconds: 300 } => tr!("5 分钟", "5 minutes"),
+        InputRetention::After { seconds: 600 } => tr!("10 分钟", "10 minutes"),
+        InputRetention::After { .. } => tr!("其他", "Other"),
+        InputRetention::Never => tr!("从不清空", "Never clear"),
     }
 }
 
 /// 呼出位置's rows (01's REQ-10).
 pub fn position_label(p: SummonPosition) -> &'static str {
     match p {
-        SummonPosition::PointerMonitor => "鼠标指针所在屏幕",
-        SummonPosition::PrimaryMonitor => "主屏幕",
-        SummonPosition::ForegroundWindowMonitor => "呼出前前台窗口所在屏幕",
-        SummonPosition::Remembered => "上次拖放的位置",
+        SummonPosition::PointerMonitor => tr!("鼠标指针所在屏幕", "Screen with the mouse pointer"),
+        SummonPosition::PrimaryMonitor => tr!("主屏幕", "Primary screen"),
+        SummonPosition::ForegroundWindowMonitor => tr!("呼出前前台窗口所在屏幕", "Screen of the window in front"),
+        SummonPosition::Remembered => tr!("上次拖放的位置", "Where it was last dragged"),
     }
 }
 
@@ -203,11 +210,11 @@ pub(crate) fn quoted(text: &str) -> String {
 
 /// The text beside the field after a refusal (Q5).
 pub fn refusal_text(text: &str, why: BadLimit, range: &RangeInclusive<u16>) -> String {
-    let allowed = format!("请填 {}～{} 的整数", range.start(), range.end());
+    let allowed = trf!("请填 {}～{} 的整数", "enter a whole number from {} to {}", range.start(), range.end());
     match why {
-        BadLimit::Empty => format!("不能为空，{allowed}"),
-        BadLimit::NotInteger => format!("「{}」不是整数，{allowed}", quoted(text)),
-        BadLimit::OutOfRange => format!("「{}」超出范围，{allowed}", quoted(text)),
+        BadLimit::Empty => trf!("不能为空，{allowed}", "This can't be empty; {allowed}"),
+        BadLimit::NotInteger => trf!("「{}」不是整数，{allowed}", "“{}” is not a whole number; {allowed}", quoted(text)),
+        BadLimit::OutOfRange => trf!("「{}」超出范围，{allowed}", "“{}” is out of range; {allowed}", quoted(text)),
     }
 }
 
@@ -481,6 +488,7 @@ mod tests {
             LauncherEdit::Retention(InputRetention::Never),
             LauncherEdit::SearchApps(false),
             LauncherEdit::ShowRecents(false),
+            LauncherEdit::ShowNotes(false),
             LauncherEdit::PinnedLimit(3),
             LauncherEdit::RecentsLimit(4),
         ];
@@ -491,6 +499,7 @@ mod tests {
                 next.input_retention != now.input_retention,
                 next.search_local_apps != now.search_local_apps,
                 next.show_recents != now.show_recents,
+                next.show_notes != now.show_notes,
                 next.pinned_limit != now.pinned_limit,
                 next.recents_limit != now.recents_limit,
                 next.hotkey != now.hotkey,

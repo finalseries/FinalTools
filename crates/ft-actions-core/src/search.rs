@@ -1,5 +1,6 @@
 //! Web search (REQ-321 to REQ-324).
 
+use ft_common::tr;
 use crate::recognize::is_ipv4;
 
 /// The longest text, in characters after trimming, that gets web search actions (REQ-323 asks for at least
@@ -139,6 +140,22 @@ impl Engine {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// [`shown_name`] of it.
+    pub fn shown_name(&self) -> &str {
+        shown_name(&self.name, self.template.lookup_name())
+    }
+}
+
+/// An engine's name as it is shown: the two of [`default_engines`] with a Chinese name have an English one. The name
+/// itself, which `actions.json` holds and the user can change, stays the same in both languages. `lookup` is the
+/// engine's [`Template::lookup_name`].
+pub fn shown_name<'a>(name: &'a str, lookup: &str) -> &'a str {
+    match (name, lookup) {
+        ("必应", "bing") => tr!("必应", "Bing"),
+        ("百度", "baidu") => tr!("百度", "Baidu"),
+        _ => name,
     }
 }
 

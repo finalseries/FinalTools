@@ -400,9 +400,9 @@ fn wait_until(within: Duration, mut f: impl FnMut() -> bool) -> bool {
 fn a_failed_save_is_tried_again_with_the_newest_data() {
     let t = Temp::new("retry");
     let store = Store::open(&t.0).unwrap();
-    // A folder where the temporary file goes makes every write fail.
-    let blocker = t.0.join(format!("{USER_DATA_FILE}.tmp"));
-    std::fs::create_dir_all(&blocker).unwrap();
+    // With no name left for the temporary file every write fails.
+    let blocked = t.0.join(USER_DATA_FILE);
+    ft_win_common::files::temps(&blocked).for_each(|t| std::fs::create_dir(t).unwrap());
     let mut u = UserData::default();
     for i in 0..300u32 {
         u.recents = vec![EntryKey::new(format!("K{i}"))];
@@ -410,7 +410,7 @@ fn a_failed_save_is_tried_again_with_the_newest_data() {
     }
     std::thread::sleep(Duration::from_millis(300));
     assert!(!t.0.join(USER_DATA_FILE).exists(), "nothing written while writes fail");
-    std::fs::remove_dir(&blocker).unwrap();
+    ft_win_common::files::temps(&blocked).for_each(|t| std::fs::remove_dir(t).unwrap());
     assert!(wait_until(Duration::from_secs(5), || t.0.join(USER_DATA_FILE).exists()), "the write was tried again");
     drop(store);
     let back = Store::open(&t.0).unwrap().load_user_data();

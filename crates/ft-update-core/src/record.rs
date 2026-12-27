@@ -10,7 +10,7 @@ use crate::manifest::Manifest;
 pub const FILE: &str = "update.json";
 pub const FORMAT: u32 = 1;
 
-/// 自动检查更新 (on by default, decision 5) and 退出时自动安装更新 (on by default, decision 20).
+/// 自动检查更新 and 自动安装更新（闲置或退出时）. Keep the original key and default (decisions 20–21).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Switches {
     pub auto_check: bool,
@@ -57,6 +57,9 @@ pub struct Record {
     /// the file again and install it before anything else (a session that ended, decision 20).
     #[serde(default)]
     pub pending: Option<Manifest>,
+    /// Verified along with the pending installer. A resumed file keeps the same delay exemption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_minimum: Option<String>,
     /// How many starts have begun installing `pending`; after [`crate::policy::MAX_START_INSTALLS`] it is left alone.
     #[serde(default)]
     pub pending_starts: u32,
@@ -112,6 +115,7 @@ mod tests {
             failed_version: Some("0.1.1".into()),
             notified: Some("0.1.1".into()),
             pending: Some(m),
+            pending_minimum: Some("0.1.0".into()),
             pending_starts: 1,
         };
         let text = encode(&r);

@@ -40,6 +40,11 @@ impl FieldText {
         self.typed.is_some()
     }
 
+    /// Whether it holds something else than it was last shown with.
+    pub fn is_changed(&self) -> bool {
+        self.typed.as_ref().is_some_and(|t| *t != self.shown)
+    }
+
     /// The typed text, taken: the field then counts as holding what it shows, which is that text until the next
     /// [`FieldText::show`].
     pub fn take_typed(&mut self) -> Option<String> {
@@ -90,11 +95,19 @@ pub fn warn(text: &str) -> Item {
 }
 
 pub fn switch(id: Id, label: &str, on: bool) -> Item {
-    Item::Switch { id, label: label.to_string(), on }
+    switch_if(id, label, on, true)
+}
+
+pub fn switch_if(id: Id, label: &str, on: bool, enabled: bool) -> Item {
+    Item::Switch { id, label: label.to_string(), on, enabled }
 }
 
 pub fn choice(id: Id, label: &str, options: &[&str], selected: Option<usize>) -> Item {
-    Item::Choice { id, label: label.to_string(), options: options.iter().map(|o| Opt::plain(*o)).collect(), selected }
+    choice_if(id, label, options, selected, true)
+}
+
+pub fn choice_if(id: Id, label: &str, options: &[&str], selected: Option<usize>, enabled: bool) -> Item {
+    Item::Choice { id, label: label.to_string(), options: options.iter().map(|o| Opt::plain(*o)).collect(), selected, enabled }
 }
 
 pub fn button(id: Id, label: &str) -> Button {
@@ -102,7 +115,12 @@ pub fn button(id: Id, label: &str) -> Button {
 }
 
 pub fn button_if(id: Id, label: &str, enabled: bool) -> Button {
-    Button { id, label: label.to_string(), enabled }
+    Button { enabled, ..Button::new(id, label) }
+}
+
+/// The button a page, or an open row, is there for.
+pub fn strong_if(id: Id, label: &str, enabled: bool) -> Button {
+    Button { strong: true, ..button_if(id, label, enabled) }
 }
 
 pub fn buttons(all: impl IntoIterator<Item = Button>) -> Item {
@@ -127,7 +145,10 @@ mod tests {
         let mut f = FieldText::new();
         f.show("7");
         let Item::Field { epoch: first, .. } = f.item(1, "") else { panic!() };
+        f.typed("7".into());
+        assert!(f.is_typed() && !f.is_changed(), "typed back");
         f.typed("12".into());
+        assert!(f.is_changed());
         f.show_unless_typed("9");
         assert_eq!(f.text(), "12", "a refresh leaves typed text alone");
         let Item::Field { epoch, value, .. } = f.item(1, "") else { panic!() };

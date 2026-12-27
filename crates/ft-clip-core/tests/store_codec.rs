@@ -515,6 +515,53 @@ fn req_247_the_file_head_has_two_copies() {
     assert!(Sync::new([0; 8]).is_none() && Sync::new([7; 8]).is_none());
 }
 
+#[test]
+fn req_247_reads_records_already_appended_after_a_partial_second_head() {
+    let s = sync();
+    let head = LogHead { sync: s }.encode();
+    let source = record_frame(s, &Record::Source { id: SourceId(1), name: "Editor".into() }).unwrap();
+    for cut in LOG_HEAD_LEN / 2..=LOG_HEAD_LEN {
+        let mut log = head[..cut].to_vec();
+        log.extend_from_slice(&source);
+        let loaded = load(&log, &[]).unwrap();
+        assert_eq!(loaded.sources.get(&1).map(String::as_str), Some("Editor"), "cut at {cut}");
+        assert_eq!(loaded.clean_end, log.len() as u64);
+    }
+}
+
+#[test]
+fn req_247_killing_a_torn_add_cannot_skip_an_exactly_aligned_live_neighbor() {
+    let s = sync();
+    let add = |id, n| {
+        let units = vec![65; n];
+        record_frame(s, &Record::Add {
+            id: ItemId(id), at: Time(1), source: SourceId(1), hash: ContentHash(id),
+            measure: text_measure(&units), body: Body::Text(TextBody::new(units)), removed: vec![],
+        }).unwrap()
+    };
+    let first = add(1, 512);
+    let next = add(2, 5);
+    for delta in [-1, 0, 1] {
+        let mut log = LogHead { sync: s }.encode().to_vec();
+        log.extend_from_slice(&first[..(first.len() - next.len()).checked_add_signed(delta).unwrap()]);
+        log.extend_from_slice(&next);
+        log.extend(record_frame(s, &Record::Remove { cause: Cause::Delete, ids: vec![ItemId(1)] }).unwrap());
+        let before = load(&log, &[]).unwrap();
+        assert!(before.ledger.get(ItemId(2)).is_some());
+        assert_eq!(before.kills.len(), 1);
+        for step in before.recovery_steps(log.len() as u64) {
+            match step {
+                Step::Zero { from, to } => log[from as usize..to as usize].fill(0),
+                Step::Overwrite { at, bytes } => log[at as usize..at as usize + bytes.len()].copy_from_slice(&bytes),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let after = load(&log, &[]).unwrap();
+        assert!(after.ledger.get(ItemId(2)).is_some(), "neighbor lost at offset {delta}");
+        assert!(after.kills.is_empty());
+    }
+}
+
 // REQ-210, REQ-247: framed bytes inside a copied text are content, not records. With the outer record's header
 // damaged the reader searches through its payload, and finds nothing: the copied bytes cannot carry this log's
 // sync mark, which is chosen when the log is created.

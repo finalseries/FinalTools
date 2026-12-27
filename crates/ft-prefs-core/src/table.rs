@@ -12,6 +12,7 @@ pub enum Slot {
     History,
     /// A command hotkey's row (REQ-417), by the number the table gave it.
     Command(Binding),
+    Plugin(u8),
 }
 
 impl Slot {
@@ -23,7 +24,7 @@ impl Slot {
     pub fn class(self) -> Class {
         match self {
             Slot::Summon | Slot::History => Class::Summons,
-            Slot::Command(_) => Class::Command,
+            Slot::Command(_) | Slot::Plugin(_) => Class::Command,
         }
     }
 }
@@ -239,6 +240,7 @@ pub struct HotkeyTable {
     history: Row,
     /// The command rows, in the order `preferences.json` lists them.
     commands: Vec<CommandRow>,
+    plugins: std::collections::BTreeMap<u8, Row>,
     /// The last binding given.
     bindings: u32,
     /// Every row a change, a hand edit or a removal tried again since the app last asked (`take_retried`).
@@ -253,6 +255,8 @@ pub struct HotkeyTable {
     /// The first failure of each id put aside since the app last asked (`take_failed`), with its error, so each
     /// failure is logged once and with the system's code.
     failed: Vec<Failed>,
+    /// The combinations the system refused when last asked, with its answer ([`HotkeyTable::refusal`]).
+    refused: Vec<(Hotkey, RegisterError)>,
     /// Set by `release_all`: `change`, `adopt` and `retry` register nothing after it.
     closed: bool,
 }
@@ -266,12 +270,14 @@ impl HotkeyTable {
             summon: blank,
             history: Row { stored: history, ..blank },
             commands: Vec::new(),
+            plugins: Default::default(),
             bindings: 0,
             retried: Vec::new(),
             spare: blank,
             last: 0,
             aside: Vec::new(),
             failed: Vec::new(),
+            refused: Vec::new(),
             closed: false,
         };
         t.summon.status = t.try_hold(summon, reg);
@@ -284,6 +290,7 @@ impl HotkeyTable {
         match slot {
             Slot::Summon => self.summon,
             Slot::History => self.history,
+            Slot::Plugin(key) => self.plugins.get(&key).copied().unwrap_or(self.spare),
             Slot::Command(b) => self.command(b).map_or(self.spare, |c| c.row),
         }
     }
@@ -292,6 +299,7 @@ impl HotkeyTable {
         match slot {
             Slot::Summon => &mut self.summon,
             Slot::History => &mut self.history,
+            Slot::Plugin(key) => self.plugins.get_mut(&key).unwrap_or(&mut self.spare),
             Slot::Command(b) => match self.commands.iter_mut().find(|c| c.binding == b) {
                 Some(c) => &mut c.row,
                 None => &mut self.spare,
@@ -304,12 +312,80 @@ impl HotkeyTable {
         match slot {
             Slot::Summon | Slot::History => true,
             Slot::Command(b) => self.command(b).is_some(),
+            Slot::Plugin(key) => self.plugins.contains_key(&key),
         }
     }
 
     /// Every row in order: summon, history, then the command rows as listed. A row is ahead of every row after it.
     pub fn slots(&self) -> Vec<Slot> {
-        Slot::ALL.into_iter().chain(self.commands.iter().map(|c| Slot::Command(c.binding))).collect()
+        Slot::ALL.into_iter().chain(self.commands.iter().map(|c| Slot::Command(c.binding))).chain(self.plugins.keys().copied().map(Slot::Plugin)).collect()
+    }
+
+    /// Activation, import or disable. Empty settings have no row and claim no combination.
+    pub fn load_plugins(&mut self, keys: impl IntoIterator<Item = (u8, Hotkey)>, reg: &mut impl Registrar) {
+        if self.closed {
+            return;
+        }
+        self.release_aside(reg);
+        for row in std::mem::take(&mut self.plugins).into_values() {
+            if let Status::Registered(id) = row.status {
+                self.release(id, reg);
+            }
+        }
+        self.plugins.extend(keys.into_iter().map(|(key, stored)| (key, Row { stored, status: Status::Unavailable(Why::Taken) })));
+        for key in self.plugins.keys().copied().collect::<Vec<_>>() {
+            let slot = Slot::Plugin(key);
+            let status = self.settle(slot, reg);
+            self.row_mut(slot).status = status;
+        }
+    }
+
+    /// A first recording and a clear have no old or new row respectively.
+    pub fn edit_plugin(
+        &mut self,
+        key: u8,
+        value: Option<Hotkey>,
+        reg: &mut impl Registrar,
+        save: impl FnOnce() -> Result<(), SaveRefused>,
+    ) -> Edited {
+        if self.closed {
+            return Edited::Closed;
+        }
+        let slot = Slot::Plugin(key);
+        self.release_aside(reg);
+        let Some(new) = value else {
+            if let Err(e) = save() {
+                return Edited::Refused(Refusal::NotSaved(e));
+            }
+            if let Some(Row { status: Status::Registered(id), .. }) = self.plugins.remove(&key) {
+                self.release(id, reg);
+            }
+            self.retry_waiting(slot, reg);
+            return Edited::Done;
+        };
+        if self.has(slot) {
+            return match self.change(slot, new, self.row(slot).stored, reg, |_| save()) {
+                Outcome::Closed => Edited::Closed,
+                Outcome::Refused(e) => Edited::Refused(e),
+                _ => Edited::Done,
+            };
+        }
+        if let Err(e) = form(new) {
+            return Edited::Refused(Refusal::Form(e));
+        }
+        if let Some(other) = self.holder(new, slot) {
+            return Edited::Refused(Refusal::SameAs(other));
+        }
+        let id = match self.register(new, reg) {
+            Ok(id) => id,
+            Err(e) => return Edited::Refused(Refusal::Taken(e)),
+        };
+        if let Err(e) = save() {
+            self.release(id, reg);
+            return Edited::Refused(Refusal::NotSaved(e));
+        }
+        self.plugins.insert(key, Row { stored: new, status: Status::Registered(id) });
+        Edited::Done
     }
 
     /// The command rows in order.
@@ -394,7 +470,7 @@ impl HotkeyTable {
         }
         match slot {
             Slot::Summon | Slot::History => Slot::ALL.into_iter().find(|s| *s != slot && self.row(*s).stored == hk),
-            Slot::Command(_) => self.holder(hk, slot),
+            Slot::Command(_) | Slot::Plugin(_) => self.holder(hk, slot),
         }
     }
 
@@ -412,8 +488,18 @@ impl HotkeyTable {
     }
 
     fn register(&mut self, hk: Hotkey, reg: &mut impl Registrar) -> Result<HotkeyId, RegisterError> {
-        let id = self.fresh_id().ok_or(RegisterError::NO_FREE_ID)?;
-        reg.register(id, hk).map(|()| id)
+        let done = self.fresh_id().ok_or(RegisterError::NO_FREE_ID).and_then(|id| reg.register(id, hk).map(|()| id));
+        self.refused.retain(|(other, _)| *other != hk);
+        self.refused.extend(done.err().map(|e| (hk, e)));
+        done
+    }
+
+    /// What the system said when it last refused the row's combination; `None` for a row that is not refused.
+    /// [`Why::Taken`] and [`Why::Lost`] name no cause, and this is where one is read.
+    pub fn refusal(&self, slot: Slot) -> Option<RegisterError> {
+        let row = self.row(slot);
+        let refused = matches!(row.status, Status::Unavailable(Why::Taken | Why::Lost));
+        self.refused.iter().find(|(hk, _)| refused && *hk == row.stored).map(|(_, e)| *e)
     }
 
     fn try_hold(&mut self, hk: Hotkey, reg: &mut impl Registrar) -> Status {
@@ -465,14 +551,15 @@ impl HotkeyTable {
     /// D11: a fixed slot takes `hk` from every command row that stores it; each such row lets its id go and waits on
     /// `slot`, keeping its setting.
     fn take_from_commands(&mut self, slot: Slot, hk: Hotkey, reg: &mut impl Registrar) {
-        let taken: Vec<(Binding, Status)> = self.commands.iter().filter(|c| c.row.stored == hk).map(|c| (c.binding, c.row.status)).collect();
-        for (b, status) in taken {
+        let taken = self.slots().into_iter().filter(|s| s.class() == Class::Command && self.row(*s).stored == hk).collect::<Vec<_>>();
+        for other in taken {
+            let status = self.row(other).status;
             if let Status::Registered(id) = status {
                 self.release(id, reg);
             }
             let now = Status::Unavailable(Why::SameAs(slot));
-            self.row_mut(Slot::Command(b)).status = now;
-            self.retried.push(Retried { slot: Slot::Command(b), status: now });
+            self.row_mut(other).status = now;
+            self.retried.push(Retried { slot: other, status: now });
         }
     }
 
@@ -636,8 +723,7 @@ impl HotkeyTable {
         }
         self.commands = rows;
         // Rows that must give way first, so the row ahead can take the value.
-        for b in self.commands.iter().map(|c| c.binding).collect::<Vec<_>>() {
-            let slot = Slot::Command(b);
+        for slot in self.slots().into_iter().filter(|s| s.class() == Class::Command) {
             let row = self.row(slot);
             if self.ahead(slot, row.stored).is_none() {
                 continue;
@@ -650,8 +736,7 @@ impl HotkeyTable {
             self.row_mut(slot).status = Status::Unavailable(Why::Taken);
             changed = true;
         }
-        for b in self.commands.iter().map(|c| c.binding).collect::<Vec<_>>() {
-            let slot = Slot::Command(b);
+        for slot in self.slots().into_iter().filter(|s| s.class() == Class::Command) {
             let before = self.row(slot).status;
             // Held, or given to the program in front (PR 6): the guard's reconcile owns its return.
             if matches!(before, Status::Registered(_) | Status::Yielded) {
@@ -854,6 +939,48 @@ mod tests {
         let mut sys = FakeSystem { others: vec![k(F15)], ..Default::default() };
         let t = HotkeyTable::start(k(F9), k(F11), &mut sys);
         (t, sys)
+    }
+
+    #[test]
+    fn plugin_keys_follow_commands_and_release_independently() {
+        let (mut t, mut sys) = started();
+        t.load_plugins([], &mut sys);
+        assert_eq!(sys.log.len(), 2);
+        let keys = [0, 1, 2, 3, 4, 5].map(|i| (i, k(0x41 + u16::from(i))));
+        for _ in 0..2 {
+            t.load_plugins(keys, &mut sys);
+            for (i, hk) in keys {
+                let slot = Slot::Plugin(i);
+                assert_eq!(slot.class(), Class::Command);
+                let Status::Registered(id) = t.row(slot).status else { panic!() };
+                assert_eq!(t.pressed(id.get(), hk), Ok(slot));
+            }
+            assert_eq!(t.reconcile(|s| s.class() != Class::Command, true, &mut sys).yielded.len(), 6);
+            assert_eq!(t.reconcile(|_| true, true, &mut sys).returned.len(), 6);
+            t.load_plugins([], &mut sys);
+            assert_eq!(sys.ours.len(), 2);
+            assert!(sys.holds(k(F9)) && sys.holds(k(F11)));
+        }
+    }
+
+    #[test]
+    fn plugin_refusals_name_the_owner_and_leave_the_previous_key_held() {
+        let (mut t, mut sys) = started();
+        t.load_plugins([(0, k(F15)), (1, k(F13))], &mut sys);
+        assert_eq!(t.row(Slot::Plugin(0)).status, Status::Unavailable(Why::Taken));
+        assert!(sys.holds(k(F13)));
+        for (hk, owner) in [(F9, Slot::Summon), (F11, Slot::History), (F13, Slot::Plugin(1))] {
+            assert_eq!(t.edit_plugin(2, Some(k(hk)), &mut sys, || panic!()), Edited::Refused(Refusal::SameAs(owner)));
+        }
+        assert!(matches!(t.edit_plugin(1, Some(k(F15)), &mut sys, || panic!()), Edited::Refused(Refusal::SameAs(_))));
+        t.edit_plugin(0, None, &mut sys, || Ok(()));
+        assert!(matches!(t.edit_plugin(1, Some(k(F15)), &mut sys, || panic!()), Edited::Refused(Refusal::Taken(_))));
+        assert_eq!(t.edit_plugin(1, Some(k(F14)), &mut sys, || Err(SaveRefused::Refused)), Edited::Refused(Refusal::NotSaved(SaveRefused::Refused)));
+        assert!(sys.holds(k(F13)) && !sys.holds(k(F14)));
+        assert_eq!(t.edit_plugin(1, Some(k(F14)), &mut sys, || Ok(())), Edited::Done);
+        assert!(sys.holds(k(F14)) && !sys.holds(k(F13)));
+        assert_eq!(t.edit_plugin(1, None, &mut sys, || Ok(())), Edited::Done);
+        assert_eq!(sys.ours.len(), 2);
     }
 
     /// SAFE-402 over every step: after any refused change the old value is still held under its id.
@@ -1611,10 +1738,31 @@ mod pr6_tests {
         let r = t.reconcile(|_| true, true, &mut f);
         assert_eq!(r.lost, [(Slot::Summon, RegisterError { code: 1409 })]);
         assert_eq!(t.row(Slot::Summon).status, Status::Unavailable(Why::Lost));
+        assert_eq!(t.refusal(Slot::Summon), Some(RegisterError { code: 1409 }));
         f.others.clear();
         assert!(t.reconcile(|_| true, false, &mut f).is_empty(), "the same foreground: not tried again");
         assert_eq!(t.reconcile(|_| true, true, &mut f).recovered, [Slot::Summon]);
         assert!(matches!(t.row(Slot::Summon).status, Status::Registered(_)));
+        assert_eq!(t.refusal(Slot::Summon), None);
+    }
+
+    /// The last answer counts, whatever the row's status says of it.
+    #[test]
+    fn a_refusal_is_the_systems_last_answer() {
+        struct Says(u32);
+        impl Registrar for Says {
+            fn register(&mut self, _: HotkeyId, _: Hotkey) -> Result<(), RegisterError> {
+                Err(RegisterError { code: self.0 })
+            }
+            fn unregister(&mut self, _: HotkeyId) -> Result<(), RegisterError> {
+                Ok(())
+            }
+        }
+        let mut t = HotkeyTable::start(k(0x7C), k(0x7C), &mut Says(8));
+        assert_eq!(t.refusal(Slot::Summon), Some(RegisterError { code: 8 }));
+        assert_eq!(t.refusal(Slot::History), None, "equal to the summon: the system was not asked");
+        t.retry(Slot::Summon, &mut Says(1409));
+        assert_eq!(t.refusal(Slot::Summon), Some(RegisterError { code: 1409 }));
     }
 
     #[test]

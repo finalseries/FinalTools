@@ -1,17 +1,17 @@
-//! `plugin.json`, one per plug-in, beside its `.wasm` file. It names the plug-in, the keywords that summon it in the
-//! input window, the module to run and what the plug-in is allowed to reach: the files the person hands it (`files`)
-//! and the domains it may send HTTP requests to (`net`). What the manifest does not list, the plug-in does not get;
-//! a manifest with no `permissions` describes a plug-in that reaches nothing outside its own memory.
+//! `plugin.json`, one per plug-in, beside its program. It names the plug-in, the keywords that summon it in the input
+//! window, the program to run, and how it lives: with a panel or a window of its own, for as long as it is used or for as
+//! long as FinalTools runs. It says nothing of what the plug-in may reach: a plug-in runs as the person, with everything
+//! the person can do (`docs/08-plugins/native.md`).
 //!
-//! Every manifest passes [`decode`] before its module is loaded, and the store shows a person the checked
-//! [`Plugin`] (name, version, author, permissions) before it installs anything. The rules are strict on purpose:
-//! a plug-in id is a file name and a key, a keyword is typed, an entry is opened from the plug-in's own folder and
-//! nowhere else, a domain is compared with a request's host byte for byte.
+//! Every manifest passes [`decode`] before its program is started, and the store shows a person the checked
+//! [`Plugin`] (name, version, author) before it installs anything. The rules are strict on purpose: a plug-in id is a
+//! file name and a key, a keyword is typed, an entry is started from the plug-in's own folder and nowhere else.
 
 use std::fmt;
 
 use crate::url::{self, Url};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::version::Version;
 use crate::API;
@@ -26,12 +26,16 @@ pub const MAX_AUTHOR: usize = 64;
 pub const MAX_DESCRIPTION: usize = 512;
 pub const MAX_KEYWORDS: usize = 8;
 pub const MAX_KEYWORD: usize = 32;
+/// Units in `amounts`: each has a few names.
+pub const MAX_AMOUNTS: usize = 256;
 pub const MAX_FILE_NAME: usize = 128;
-pub const MAX_DOMAINS: usize = 16;
+pub const MAX_SERVICE: usize = 64;
+pub const MAX_TOOLS: usize = 32;
+pub const MAX_TOOL: usize = 128;
 pub const MAX_DOMAIN: usize = 253;
 
 /// The file as written.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     /// The host API the plug-in was built against ([`crate::API`]).
     pub api: u32,
@@ -42,30 +46,77 @@ pub struct Manifest {
     #[serde(default)]
     pub description: String,
     pub keywords: Vec<String>,
-    /// The `.wasm` file in the plug-in's folder.
+    /// The units the plug-in is for, as a keyword is written but with no digit: a number beside one of them, such as
+    /// `100 usd` or `$99`, summons it without a keyword, and it is given the whole line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amounts: Vec<String>,
+    /// The `.exe` file in the plug-in's folder.
     pub entry: String,
-    #[serde(default)]
-    pub permissions: Permissions,
+    /// Host API 1 listed here what the sandbox let a plug-in reach. There is no such limit now, so a manifest that lists
+    /// anything is refused: nobody is to take it for one.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub permissions: Value,
+    /// Whether choosing the plug-in opens its panel. Without one the input window hides, and what shows is the plug-in's
+    /// own.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub panel: bool,
+    /// Whether a plug-in without a panel puts its window where a panel would be ([`crate::ui::Kind::Window`]). A host from
+    /// before this passes it over, and the window is one like any other there.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub hosted: bool,
+    /// Whether it is kept running with FinalTools, unless the person turns that off.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub background: bool,
+    /// Whether its panel is better with more room than the launcher has, as one with a long list is.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub large: bool,
+    /// Whether what is typed in the input box while its panel is open may have line breaks, as a question with a piece of
+    /// code in it does. The box grows with its lines, Shift+Enter puts one in, and a long text that is pasted stands there as
+    /// a card. What the plug-in is told as the input is always the whole text.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub lines: bool,
+    /// Whether it shows something at the end of the input row ([`crate::protocol::FromPlugin::Gauges`]), unless the
+    /// person turns that off. Only one kept in the background does: with no panel open nothing else runs.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub gauges: bool,
+    /// Whether it shows a strip over the input window ([`crate::protocol::FromPlugin::Strip`]), on the same terms.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub strip: bool,
     /// A `.png` in the plug-in's folder, for the store and the result rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// The service the plug-in reaches through FinalTools, which makes it an app of 应用 (`docs/08-plugins/apps.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<App>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Permissions {
-    #[serde(default)]
-    pub files: Vec<FileAccess>,
-    #[serde(default)]
-    pub net: Vec<String>,
+/// A service the person connects on 应用, and what the plug-in does with it. What a plug-in asks for that is not in `tools`
+/// is not done. That holds it to its word where FinalTools acts for it; it is no fence around the program itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct App {
+    /// The service by the name Composio has for it, such as `gmail`.
+    pub service: String,
+    /// The tools the plug-in calls, by Composio's names for them.
+    pub tools: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FileAccess {
-    /// Read the files the person dropped on the plug-in's panel or chose for it; nothing else.
-    Read,
-    /// Write an output file to a place the person agreed to; nothing else.
-    Write,
+impl App {
+    /// Whether this asks for something `had` did not: another service, or a tool that is not among its tools.
+    pub fn asks_more_than(&self, had: Option<&App>) -> bool {
+        had.is_none_or(|had| self.service != had.service || self.tools.iter().any(|t| !had.tools.contains(t)))
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_yes(b: &bool) -> bool {
+    *b
+}
+
+fn is_no(b: &bool) -> bool {
+    !*b
 }
 
 /// A manifest that passed: what the host loads, what the store shows.
@@ -78,35 +129,27 @@ pub struct Plugin {
     pub author: String,
     pub description: String,
     pub keywords: Vec<String>,
+    pub amounts: Vec<String>,
     pub entry: String,
-    pub files: Files,
-    /// Exact host names, lower case, in the manifest's order.
-    pub net: Vec<String>,
+    pub panel: bool,
+    pub hosted: bool,
+    pub background: bool,
+    pub large: bool,
+    pub lines: bool,
+    pub gauges: bool,
+    pub strip: bool,
     pub icon: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Files {
-    pub read: bool,
-    pub write: bool,
+    pub app: Option<App>,
 }
 
 impl Plugin {
-    /// Whether the plug-in may send a request to `url`: an address by [`plugin_url`] whose host is one of the
-    /// manifest's domains byte for byte (no sub-domains, no wildcards).
-    pub fn allows_url(&self, url: &str) -> bool {
-        plugin_url(url).is_some_and(|u| self.net.contains(&u.host))
+    /// Whether choosing it opens a panel in this host: one it describes, or one with its own window in it.
+    pub fn opens_panel(&self) -> bool {
+        self.panel || self.hosted
     }
 
     /// The manifest this plug-in decodes from again.
     pub fn to_manifest(&self) -> Manifest {
-        let mut files = Vec::new();
-        if self.files.read {
-            files.push(FileAccess::Read);
-        }
-        if self.files.write {
-            files.push(FileAccess::Write);
-        }
         Manifest {
             api: self.api,
             id: self.id.clone(),
@@ -115,17 +158,25 @@ impl Plugin {
             author: self.author.clone(),
             description: self.description.clone(),
             keywords: self.keywords.clone(),
+            amounts: self.amounts.clone(),
             entry: self.entry.clone(),
-            permissions: Permissions { files, net: self.net.clone() },
+            permissions: Value::Null,
+            panel: self.panel,
+            hosted: self.hosted,
+            background: self.background,
+            large: self.large,
+            lines: self.lines,
+            gauges: self.gauges,
+            strip: self.strip,
             icon: self.icon.clone(),
+            app: self.app.clone(),
         }
     }
 }
 
 /// An address a plug-in may ask for, read by the parser the update module sends with ([`crate::url`]): `https`
 /// only, no port written, no user name, no fragment, nothing outside printable ASCII, and a host by [`is_domain`]'s
-/// rules in lower case. The host is compared with the manifest's list; the path and query are checked for shape
-/// only.
+/// rules in lower case. The path and query are checked for shape only.
 pub fn plugin_url(text: &str) -> Option<Url> {
     let u = url::parse(text)?;
     (u.secure && u.port.is_none() && is_domain(&u.host) && !u.host.bytes().any(|b| b.is_ascii_uppercase())).then_some(u)
@@ -155,8 +206,7 @@ pub fn is_device_name(name: &str) -> bool {
 
 /// A host name as the manifest writes it: ASCII letters, digits and hyphens in labels of 1 to 63 joined by dots,
 /// no label starting or ending with a hyphen, at least two labels, the last one not all digits, at most 253 bytes.
-/// Upper-case letters are accepted here and refused by [`decode`], which wants the manifest to carry the form the
-/// host compares with.
+/// Upper-case letters are accepted here and refused by [`plugin_url`], which wants the form hosts are compared in.
 pub fn is_domain(s: &str) -> bool {
     if s.is_empty() || s.len() > MAX_DOMAIN {
         return false;
@@ -202,6 +252,16 @@ pub fn is_keyword(s: &str) -> bool {
     (1..=MAX_KEYWORD).contains(&n) && !s.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// Composio's name for a service: 1 to 64 of `a-z`, `0-9`, `_` and `-`.
+pub fn is_service(s: &str) -> bool {
+    (1..=MAX_SERVICE).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Composio's name for a tool: 1 to 128 of `A-Z`, `0-9` and `_`.
+pub fn is_tool(s: &str) -> bool {
+    (1..=MAX_TOOL).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// A name, an author or a description: no control character, no white space at either end, at most `max` characters.
 fn is_text(s: &str, max: usize, required: bool) -> bool {
     let n = s.chars().count();
@@ -226,12 +286,14 @@ pub enum Refusal {
     /// None, too many, or a repeat.
     Keywords,
     Keyword(String),
+    /// Too many, a repeat, or one that is not a unit.
+    Amounts,
     Entry,
-    /// A repeated `files` entry.
-    Files,
-    /// Too many, a repeat, or not a lower-case host name.
-    Domain(String),
+    /// It lists permissions, which this host API has none of.
+    Permissions,
     Icon,
+    /// The service or a tool is not a name of one, or there are no tools, too many, or a repeat.
+    App,
 }
 
 impl fmt::Display for Refusal {
@@ -248,10 +310,11 @@ impl fmt::Display for Refusal {
             Refusal::Description => write!(f, "description is longer than {MAX_DESCRIPTION} characters or has control characters or outer spaces"),
             Refusal::Keywords => write!(f, "keywords must be 1 to {MAX_KEYWORDS} distinct entries"),
             Refusal::Keyword(k) => write!(f, "keyword {k:?} is not 1 to {MAX_KEYWORD} characters without spaces"),
-            Refusal::Entry => write!(f, "entry is not a plain .wasm file name"),
-            Refusal::Files => write!(f, "permissions.files repeats an entry"),
-            Refusal::Domain(d) => write!(f, "permissions.net entry {d:?} is not a distinct lower-case host name, or there are more than {MAX_DOMAINS}"),
+            Refusal::Amounts => write!(f, "amounts must be at most {MAX_AMOUNTS} distinct units of 1 to {MAX_KEYWORD} characters without spaces or digits"),
+            Refusal::Entry => write!(f, "entry is not a plain .exe file name"),
+            Refusal::Permissions => write!(f, "permissions are not part of host API {API}: a plug-in runs with everything the person can do"),
             Refusal::Icon => write!(f, "icon is not a plain .png file name"),
+            Refusal::App => write!(f, "app is not a service of 1 to {MAX_SERVICE} of a-z, 0-9, _ and - with 1 to {MAX_TOOLS} distinct tools of 1 to {MAX_TOOL} of A-Z, 0-9 and _"),
         }
     }
 }
@@ -301,27 +364,25 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
     if let Some(k) = m.keywords.iter().find(|k| !is_keyword(k)) {
         return Err(Refusal::Keyword(k.clone()));
     }
-    if !is_plain_file(&m.entry, "wasm") {
+    let is_unit = |s: &String| is_keyword(s) && !s.chars().any(char::is_numeric);
+    if m.amounts.len() > MAX_AMOUNTS || repeats(&m.amounts) || !m.amounts.iter().all(is_unit) {
+        return Err(Refusal::Amounts);
+    }
+    if !is_plain_file(&m.entry, "exe") {
         return Err(Refusal::Entry);
     }
-    let files = Files {
-        read: m.permissions.files.contains(&FileAccess::Read),
-        write: m.permissions.files.contains(&FileAccess::Write),
-    };
-    if m.permissions.files.len() != usize::from(files.read) + usize::from(files.write) {
-        return Err(Refusal::Files);
-    }
-    if m.permissions.net.len() > MAX_DOMAINS {
-        return Err(Refusal::Domain(m.permissions.net[MAX_DOMAINS].clone()));
-    }
-    for (i, d) in m.permissions.net.iter().enumerate() {
-        if !is_domain(d) || d.bytes().any(|b| b.is_ascii_uppercase()) || m.permissions.net[..i].contains(d) {
-            return Err(Refusal::Domain(d.clone()));
-        }
+    if lists_anything(&m.permissions) {
+        return Err(Refusal::Permissions);
     }
     if let Some(icon) = &m.icon {
         if !is_plain_file(icon, "png") {
             return Err(Refusal::Icon);
+        }
+    }
+    if let Some(app) = &m.app {
+        let tools = &app.tools;
+        if !is_service(&app.service) || !(1..=MAX_TOOLS).contains(&tools.len()) || repeats(tools) || !tools.iter().all(|t| is_tool(t)) {
+            return Err(Refusal::App);
         }
     }
     Ok(Plugin {
@@ -332,15 +393,33 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
         author: m.author.clone(),
         description: m.description.clone(),
         keywords: m.keywords.clone(),
+        amounts: m.amounts.clone(),
         entry: m.entry.clone(),
-        files,
-        net: m.permissions.net.clone(),
+        panel: m.panel,
+        hosted: m.hosted,
+        background: m.background,
+        large: m.large,
+        lines: m.lines,
+        gauges: m.gauges,
+        strip: m.strip,
         icon: m.icon.clone(),
+        app: m.app.clone(),
     })
 }
 
 fn repeats(items: &[String]) -> bool {
     items.iter().enumerate().any(|(i, k)| items[..i].contains(k))
+}
+
+/// Whether `permissions` says more than that there are none: anything but nothing at all, `{}` or `[]`. A name with an
+/// empty list is something too: of one written twice only the last is here, and the first may have had more in it.
+fn lists_anything(permissions: &Value) -> bool {
+    match permissions {
+        Value::Null => false,
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -356,10 +435,55 @@ mod tests {
             author: "FinalTools".into(),
             description: "Shows the files you drop on it.".into(),
             keywords: vec!["echo".into(), "回声".into()],
-            entry: "echo.wasm".into(),
-            permissions: Permissions { files: vec![FileAccess::Read], net: vec!["api.example.com".into()] },
+            amounts: vec!["usd".into(), "$".into()],
+            entry: "echo.exe".into(),
+            permissions: Value::Null,
+            panel: true,
+            hosted: true,
+            background: true,
+            large: true,
+            lines: true,
+            gauges: true,
+            strip: true,
             icon: Some("icon.png".into()),
+            app: Some(app("gmail", &["GMAIL_FETCH_EMAILS"])),
         }
+    }
+
+    fn app(service: &str, tools: &[&str]) -> App {
+        App { service: service.into(), tools: tools.iter().map(|t| t.to_string()).collect() }
+    }
+
+    #[test]
+    fn an_app_names_one_service_and_its_distinct_tools() {
+        let of = |a: App| check(&Manifest { app: Some(a), ..good() }).map(|p| p.app);
+        let many: Vec<String> = (0..=MAX_TOOLS).map(|n| format!("T_{n}")).collect();
+        let most = App { service: "s".repeat(MAX_SERVICE), tools: many[1..].to_vec() };
+        for ok in [app("google_drive-2", &["A"]), app("gmail", &[&"T".repeat(MAX_TOOL), "B_2"]), most] {
+            assert_eq!(of(ok.clone()), Ok(Some(ok)));
+        }
+        for bad in [app("", &["A"]), app("Gmail", &["A"]), app("g mail", &["A"]), app("../x", &["A"]), app(&"s".repeat(MAX_SERVICE + 1), &["A"])] {
+            assert_eq!(of(bad.clone()), Err(Refusal::App), "{bad:?}");
+        }
+        for bad in [&[][..], &["A", "A"], &["a"], &[""], &["A B"], &["A/B"], &[&"T".repeat(MAX_TOOL + 1)]] {
+            assert_eq!(of(app("gmail", bad)), Err(Refusal::App), "{bad:?}");
+        }
+        assert_eq!(of(App { service: "gmail".into(), tools: many }), Err(Refusal::App));
+        assert_eq!(check(&Manifest { app: None, ..good() }).map(|p| p.app), Ok(None));
+        assert!(!encode(&Manifest { app: None, ..good() }).contains("app\""), "what is not there is not written");
+        let text = encode(&good()).replace("\"tools\"", "\"later\": 1, \"tools\"");
+        assert_eq!(decode(&text).map(|p| p.app), Ok(good().app), "a field of a later host's is passed over");
+    }
+
+    #[test]
+    fn an_app_asks_for_more_with_a_new_tool_or_another_service() {
+        let had = app("gmail", &["A", "B"]);
+        for no_more in [app("gmail", &["B", "A"]), app("gmail", &["A"])] {
+            assert!(!no_more.asks_more_than(Some(&had)), "{no_more:?}");
+        }
+        assert!(app("gmail", &["A", "C"]).asks_more_than(Some(&had)));
+        assert!(app("slack", &["A"]).asks_more_than(Some(&had)));
+        assert!(had.asks_more_than(None), "it was no app");
     }
 
     #[test]
@@ -367,28 +491,43 @@ mod tests {
         let p = decode(&encode(&good())).unwrap();
         assert_eq!(p.id, "echo");
         assert_eq!(p.version, Version { major: 0, minor: 1, patch: 0 });
-        assert_eq!(p.files, Files { read: true, write: false });
-        assert_eq!(p.net, vec!["api.example.com".to_string()]);
+        assert_eq!((p.panel, p.hosted, p.background, p.large, p.lines, p.gauges, p.strip), (true, true, true, true, true, true, true));
         assert_eq!(p.to_manifest(), good());
     }
 
     #[test]
-    fn the_smallest_manifest_has_no_permissions_and_no_icon() {
-        let text = r#"{"api":1,"id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.wasm"}"#;
+    fn the_smallest_manifest_has_a_panel_no_background_and_no_icon() {
+        let text = r#"{"api":2,"id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.exe"}"#;
         let p = decode(text).unwrap();
-        assert_eq!(p.files, Files::default());
-        assert!(p.net.is_empty());
+        assert_eq!((p.panel, p.hosted, p.background, p.large, p.lines, p.gauges, p.strip), (true, false, false, false, false, false, false));
+        assert_eq!(encode(&p.to_manifest()).matches("background").count(), 0, "what is as usual is not written");
+        assert_eq!(encode(&p.to_manifest()).matches("large").count(), 0);
+        assert_eq!(encode(&p.to_manifest()).matches("gauges").count(), 0);
+        assert_eq!(encode(&p.to_manifest()).matches("strip").count(), 0);
         assert_eq!(p.icon, None);
         assert_eq!(p.description, "");
     }
 
     #[test]
+    fn amounts_are_distinct_units_without_digits() {
+        let amounts = |v: Vec<String>| check(&Manifest { amounts: v, ..good() });
+        assert!(amounts(vec![]).unwrap().amounts.is_empty());
+        assert!(amounts(vec!["日元".into(), "HK$".into()]).is_ok());
+        for bad in [vec!["".into()], vec!["a b".into()], vec!["m2".into()], vec!["$".into(), "$".into()], vec!["x".repeat(MAX_KEYWORD + 1)]] {
+            assert_eq!(amounts(bad.clone()), Err(Refusal::Amounts), "{bad:?}");
+        }
+        let letters = |i: usize| ["a", "b"][i % 2].repeat(i / 2 % 16 + 1) + &"c".repeat(i / 32);
+        assert!(amounts((0..MAX_AMOUNTS).map(letters).collect()).is_ok());
+        assert_eq!(amounts((0..=MAX_AMOUNTS).map(letters).collect()), Err(Refusal::Amounts));
+    }
+
+    #[test]
     fn unknown_fields_are_ignored_and_missing_ones_refused() {
-        let text = r#"{"api":1,"id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.wasm","later":true}"#;
+        let text = r#"{"api":2,"id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.exe","later":true}"#;
         assert!(decode(text).is_ok());
-        assert_eq!(decode(r#"{"api":1,"id":"a"}"#), Err(Refusal::Missing("name".into())));
+        assert_eq!(decode(r#"{"api":2,"id":"a"}"#), Err(Refusal::Missing("name".into())));
         assert_eq!(decode(r#"{"id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"]}"#), Err(Refusal::Missing("api".into())));
-        assert_eq!(decode(r#"{"api":"1","id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.wasm"}"#), Err(Refusal::Json));
+        assert_eq!(decode(r#"{"api":"1","id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.exe"}"#), Err(Refusal::Json));
         assert_eq!(decode("[]"), Err(Refusal::Json));
         assert_eq!(decode(""), Err(Refusal::Json));
         assert_eq!(decode(&" ".repeat(MAX_MANIFEST + 1)), Err(Refusal::TooLong));
@@ -396,8 +535,11 @@ mod tests {
 
     #[test]
     fn another_host_api_is_refused_by_number() {
-        let m = Manifest { api: 2, ..good() };
-        assert_eq!(check(&m), Err(Refusal::Api(2)));
+        let m = Manifest { api: API + 1, ..good() };
+        assert_eq!(check(&m), Err(Refusal::Api(API + 1)));
+        // One of the sandbox's, whose entry and permissions this build would refuse too: told by its API.
+        let old = r#"{"api":1,"id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.wasm","permissions":{"files":["read"]}}"#;
+        assert_eq!(decode(old), Err(Refusal::Api(1)));
         let m = Manifest { api: 0, ..good() };
         assert_eq!(check(&m), Err(Refusal::Api(0)));
     }
@@ -449,41 +591,48 @@ mod tests {
 
     #[test]
     fn the_entry_and_the_icon_are_plain_file_names_in_the_plug_ins_folder() {
-        for ok in ["echo.wasm", "my-plugin_1.wasm", "a.b.wasm", "console.wasm", "com.wasm", "lpt.wasm", "nul2.wasm"] {
-            assert!(is_plain_file(ok, "wasm"), "{ok:?}");
+        for ok in ["echo.exe", "my-plugin_1.exe", "a.b.exe", "console.exe", "com.exe", "lpt.exe", "nul2.exe"] {
+            assert!(is_plain_file(ok, "exe"), "{ok:?}");
         }
-        for bad in ["", ".wasm", ".echo.wasm", "echo.WASM", "echo.wasm ", "sub/echo.wasm", "sub\\echo.wasm", "..\\echo.wasm", "C:echo.wasm", "回声.wasm", "echo.png", "con.wasm", "NUL.wasm", "Com1.wasm", "lpt9.x.wasm"] {
-            assert!(!is_plain_file(bad, "wasm"), "{bad:?}");
+        for bad in ["", ".exe", ".echo.exe", "echo.EXE", "echo.exe ", "sub/echo.exe", "sub\\echo.exe", "..\\echo.exe", "C:echo.exe", "回声.exe", "echo.png", "con.exe", "NUL.exe", "Com1.exe", "lpt9.x.exe"] {
+            assert!(!is_plain_file(bad, "exe"), "{bad:?}");
             assert_eq!(check(&Manifest { entry: bad.into(), ..good() }), Err(Refusal::Entry), "{bad:?}");
         }
-        assert_eq!(check(&Manifest { entry: format!("{}.wasm", "a".repeat(MAX_FILE_NAME - 4)), ..good() }), Err(Refusal::Entry));
-        assert!(check(&Manifest { entry: format!("{}.wasm", "a".repeat(MAX_FILE_NAME - 5)), ..good() }).is_ok());
+        assert_eq!(check(&Manifest { entry: format!("{}.exe", "a".repeat(MAX_FILE_NAME - 3)), ..good() }), Err(Refusal::Entry));
+        assert!(check(&Manifest { entry: format!("{}.exe", "a".repeat(MAX_FILE_NAME - 4)), ..good() }).is_ok());
         assert_eq!(check(&Manifest { icon: Some("icon.jpg".into()), ..good() }), Err(Refusal::Icon));
         assert_eq!(check(&Manifest { icon: Some("nul.png".into()), ..good() }), Err(Refusal::Icon));
         assert_eq!(check(&Manifest { icon: Some("../icon.png".into()), ..good() }), Err(Refusal::Icon));
     }
 
+    /// The installer looks at the manifests of what is installed by itself.
     #[test]
-    fn file_permissions_are_a_set() {
-        let files = |v: Vec<FileAccess>| check(&Manifest { permissions: Permissions { files: v, net: vec![] }, ..good() });
-        assert_eq!(files(vec![]).unwrap().files, Files::default());
-        assert_eq!(files(vec![FileAccess::Write, FileAccess::Read]).unwrap().files, Files { read: true, write: true });
-        assert_eq!(files(vec![FileAccess::Read, FileAccess::Read]), Err(Refusal::Files));
-        assert_eq!(serde_json::from_str::<Permissions>(r#"{"files":["execute"]}"#).ok(), None);
+    fn the_installer_knows_the_same_api_and_limit() {
+        let script = include_str!("../../../installer/FinalTools.iss");
+        for line in [format!("  PLUGIN_API = '{API}';"), format!("  MAX_MANIFEST = {MAX_MANIFEST};")] {
+            assert!(script.lines().any(|l| l == line), "{line}");
+        }
     }
 
     #[test]
-    fn domains_are_distinct_lower_case_host_names() {
-        let net = |v: &[&str]| check(&Manifest { permissions: Permissions { files: vec![], net: v.iter().map(|s| s.to_string()).collect() }, ..good() });
-        assert!(net(&["api.tinify.com", "example.org", "a-b.c-d.io", "xn--fiqs8s.cn"]).is_ok());
-        for bad in ["", "localhost", "API.tinify.com", "https://api.tinify.com", "api.tinify.com/", "api.tinify.com:443", "-a.com", "a-.com", "a..com", ".a.com", "a.com.", "1.2.3.4", "a_b.com", "api.tinify.com "] {
-            assert_eq!(net(&[bad]), Err(Refusal::Domain(bad.into())), "{bad:?}");
+    fn a_manifest_that_lists_permissions_is_refused() {
+        let of = |text: &str| check(&Manifest { permissions: serde_json::from_str(text).unwrap(), ..good() }).map(|_| ());
+        for none in ["null", "{}", "[]"] {
+            assert_eq!(of(none), Ok(()), "{none}");
         }
-        assert_eq!(net(&["a.com", "a.com"]), Err(Refusal::Domain("a.com".into())));
-        let many: Vec<String> = (0..=MAX_DOMAINS).map(|i| format!("d{i}.com")).collect();
-        let many: Vec<&str> = many.iter().map(String::as_str).collect();
-        assert_eq!(net(&many), Err(Refusal::Domain(format!("d{MAX_DOMAINS}.com"))));
-        assert!(net(&many[..MAX_DOMAINS]).is_ok());
+        for some in [r#"{"files":["read"]}"#, r#"{"files":["read"],"files":[]}"#, r#"{"files":[]}"#, r#"{"net":["a.com"],"files":[]}"#, r#"{"clipboard":true}"#, r#""all""#, "1"] {
+            assert_eq!(of(some), Err(Refusal::Permissions), "{some}");
+        }
+    }
+
+    #[test]
+    fn a_domain_is_labels_joined_by_dots() {
+        for ok in ["api.tinify.com", "example.org", "a-b.c-d.io", "xn--fiqs8s.cn", "API.tinify.com"] {
+            assert!(is_domain(ok), "{ok:?}");
+        }
+        for bad in ["", "localhost", "https://api.tinify.com", "api.tinify.com/", "api.tinify.com:443", "-a.com", "a-.com", "a..com", ".a.com", "a.com.", "1.2.3.4", "a_b.com", "api.tinify.com "] {
+            assert!(!is_domain(bad), "{bad:?}");
+        }
         let label = "a".repeat(63);
         assert!(is_domain(&format!("{label}.com")));
         assert!(!is_domain(&format!("{label}a.com")));
@@ -504,20 +653,15 @@ mod tests {
     }
 
     #[test]
-    fn a_url_is_allowed_only_to_a_listed_host_over_https() {
-        let p = check(&good()).unwrap();
-        assert!(p.allows_url("https://api.example.com/shrink"));
-        assert!(p.allows_url("https://api.example.com"));
-        assert!(p.allows_url("https://api.example.com?x=1"));
-        assert!(!p.allows_url("https://api.example.com#top"), "a fragment never goes on the wire");
+    fn a_plug_ins_address_is_https_with_nothing_beside_host_path_and_query() {
+        let ok = |u: &str| plugin_url(u).is_some();
+        assert!(ok("https://api.example.com/shrink") && ok("https://api.example.com") && ok("https://api.example.com?x=1"));
+        assert!(!ok("https://api.example.com#top"), "a fragment never goes on the wire");
         for bad in [
             "http://api.example.com/",
             "https://API.example.com/",
             "https://api.example.com:443/",
             "https://user@api.example.com/",
-            "https://api.example.com.evil.net/",
-            "https://sub.api.example.com/",
-            "https://example.com/",
             "https:///api.example.com",
             "api.example.com",
             "",
@@ -527,9 +671,9 @@ mod tests {
             "https://api.example.com/a b",
             "https://api.example.com/\u{0}",
         ] {
-            assert!(!p.allows_url(bad), "{bad:?}");
+            assert!(!ok(bad), "{bad:?}");
         }
-        assert!(p.allows_url("https://api.example.com?@evil.com"), "the query is not the host");
+        assert_eq!(plugin_url("https://api.example.com?@evil.com").map(|u| u.host), Some("api.example.com".into()), "the query is not the host");
         assert_eq!(plugin_url("https://a.b/c").map(|u| (u.host, u.path)), Some(("a.b".into(), "/c".into())));
         assert_eq!(plugin_url("https://a.b").map(|u| u.path), Some("/".into()));
         assert_eq!(plugin_url("https://a.b@c.d/"), None);

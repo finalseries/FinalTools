@@ -12,6 +12,24 @@ pub enum InputRetention {
     Never,
 }
 
+/// 固定区样式: how the pinned icons and the recent area under them look (REQ-66 leaves it to the implementation). The icons,
+/// their order and what is done with them are the same in all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PinLook {
+    /// 托盘: the icons lie on a tray.
+    #[default]
+    Tray,
+    /// 简洁: no tray, and the recent area in two columns.
+    Plain,
+    /// 焦点: the selected icon is larger, with its name under it.
+    Focus,
+}
+
+impl PinLook {
+    pub const ALL: [PinLook; 3] = [PinLook::Tray, PinLook::Plain, PinLook::Focus];
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -22,6 +40,8 @@ pub struct Settings {
     pub show_recents: bool,
     pub pinned_limit: u16,
     pub recents_limit: u16,
+    /// 11's REQ-1138.
+    pub show_notes: bool,
 }
 
 impl Default for Settings {
@@ -34,6 +54,7 @@ impl Default for Settings {
             show_recents: true,
             pinned_limit: 10,
             recents_limit: 10,
+            show_notes: true,
         }
     }
 }

@@ -10,7 +10,8 @@ startup entry and the 常规 page (section 5); PR 4 adds the theme mode, the acc
 (`crates/ft-ui/src/centre.rs`) with a rail of functions (指令, 剪贴板历史, 插件, 设置) and the pages under each, hosted
 by `crates/ft-launcher-win/src/centre/` (one file per page where this document says `settings/…`; `centre/page.rs`
 keeps the page order of section 13). What each page shows and does, the fields, the hub, the recorder, the tray, the
-theme, the backup and the diagnostics are as the sections below say; the window itself, its classic controls, its
+theme, the backup and the diagnostics are as the sections below say (section 14 has what the window became on
+2026-12-23); the window itself, its classic controls, its
 geometry and the desktop tests through it (including K-431 of section 4, whose `WM_RENDERER_RELEASE` is gone) are
 not. `docs/07-gpui/design.md` has the arrangement and what is set aside.
 
@@ -322,9 +323,9 @@ option: Q5 (b), the other fourteen (a).
 | Presets | `ft-prefs-core/src/prefs.rs`, `palette.rs` | Eight names: `blue` (01's accent, the default), `teal`, `green`, `purple`, `pink`, `red`, `orange`, `graphite`, each a light and a dark colour that meets 4.5:1 unadjusted; shown as 蓝色 青色 绿色 紫色 粉色 红色 橙色 石墨. A custom colour is stored as typed and adjusted only when drawn. |
 | The reader | `ft-launcher-win/src/theme.rs` | `theme::system()` is the one reader of the system's look: 01's registry value for the mode, re-read at `WM_SETTINGCHANGE` (Q5 b), `SPI_GETHIGHCONTRAST` and `GetSysColor` for high contrast. It lives in `mod real`, which a desktop-tests build does not compile; such a build reads a stand-in that `WM_TEST_LOOK` sets. The settings window's own high-contrast read is gone: it takes the bit the app resolved. |
 | One repaint path | `app.rs` (`refresh_palette`) | Every change reaches every window by one path: an edit on 外观, a hand edit of `preferences.json`, the system's messages (`WM_SETTINGCHANGE`, `WM_SYSCOLORCHANGE`, `WM_THEMECHANGED`) and the test seam. It reads the system once, resolves, updates the 外观 page, and only when the palette changed repaints the input window and the history, the settings window and its title bar, an open prompt and the notice, ends a tracked menu and closes 03's window info. |
-| Menus | `dialogs.rs` | Every popup menu of ours is owner-drawn from one snapshot of the palette, two fonts and a brush taken when it opens, at the DPI of the monitor that holds it. Selected items take the selected pair, the default item is bold, a label's key after a tab is right-aligned, separators are lines and cannot be selected. Each item's data starts with `MSAAMENUINFO`, so a screen reader reads its label. A change of the look while a menu is tracked ends it (`EndMenu`); the next one opens in the new look. |
+| Menus | `dialogs.rs` | Every popup menu of ours is owner-drawn from one snapshot of the palette, three fonts and a brush taken when it opens, at the DPI of the monitor that holds it. An entry has a glyph before its label where it has one, and lines part the groups. The selected item has a rounded tint of the text colour under it, in high contrast the selected pair; the default item is bold, a label's key after a tab is right-aligned, separators are lines and cannot be selected. Each item's data starts with `MSAAMENUINFO`, so a screen reader reads its label. A change of the look while a menu is tracked ends it (`EndMenu`); the next one opens in the new look. The window of the menu is the system's: `menu_frame.rs` asks DWM for round corners and a border in the palette's colour, and paints the ring inside it in the menu's background. |
 | Prompts | `dialogs.rs` | The alias prompt and the clear dialog answer `WM_CTLCOLOR*` and paint their background in the palette; an open one is redrawn when the palette changes. The clear dialog's classic push buttons and its check box's square stay light. By the owner's ruling the clear dialog is 400 DIP wide instead of 02's 380, so its sentence is not cut; no other part of it changes. |
-| The 外观 page | `settings/appearance.rs`, `settings/mod.rs`, `settings/controls.rs` | The third page (Q12): 主题模式 (跟随系统 / 浅色 / 深色), 主题色 (the eight presets and 自定义, each row with a square in the colour drawn; while a preset is chosen, 自定义's square shows the colour choosing it would apply, the last custom colour of this opening or else the preset's colour, drawn adjusted like the other rows), 自定义颜色 with its field and 选择颜色…, then a reason line, the adjusted note and the high-contrast line. In two columns the note is a row of its own across the page under the field's block, so it stands on one line with any colour, and the high-contrast line beside that block has three lines; in one column they follow the reason line in the column. List edits apply at once. The field follows PR 2's fields: it commits at Enter, by a commit posted when it loses the focus, and at a page switch, a list edit, close and 选择颜色… when its text is still uncommitted; Esc puts back the value in effect. The button is owner-drawn from the palette's pairs. |
+| The 外观 page | `settings/appearance.rs`, `settings/mod.rs`, `settings/controls.rs` | The third page (Q12): 主题模式 (跟随系统 / 浅色 / 深色), 主题色 (the eight presets and 自定义, each row with a square in the colour drawn; while a preset is chosen, 自定义's square shows the colour choosing it would apply, the last custom colour of this opening or else the preset's colour, drawn adjusted like the other rows), 自定义颜色 with its field and 选择颜色…, then a reason line, the adjusted note and the high-contrast line. In two columns the note is a row of its own across the page under the field's block, so it stands on one line with any colour, and the high-contrast line beside that block has three lines; in one column they follow the reason line in the column. List edits apply at once. The field follows PR 2's fields: it commits at Enter, by a commit posted when it loses the focus, and at a page switch, a list edit, close and 选择颜色… when its text is still uncommitted; Esc puts back the value in effect. The button is owner-drawn from the palette's pairs. Since 2026-12-26 it has 固定区样式 too (托盘 / 简洁 / 焦点, `Prefs.pin_look`, kept as `pin_look` in `preferences.json`; `docs/01-launcher/design.md`, section 4), with a line that says what the chosen one is; it applies at once, as the lists above it do. |
 | The colour dialog | `dialogs.rs` | `ChooseColorW`, full, starting on the field's colour; the custom colours made in it last until the program ends. While it is open the summon hotkey, the history hotkey, a second start and the tray do nothing and each logs one line (Q15 a). Its own look is the system's (Q6). |
 
 ### 6.1 Choices and their reasons
@@ -420,10 +421,11 @@ PR 5 builds the design of `pr5-sketch-v7.md` as the owner approved it, every own
 - **Register before save, release last.** The order makes "没有哪一刻新旧都不可用" (REQ-416) hold by construction, and every
   refusal leaves the row as it was. The only time both ids are held is between the new registration and the old
   release.
-- **No hook.** A low-level keyboard hook would see combinations another program holds, but it is a system-wide filter
+- **No hook to record.** A low-level keyboard hook would see combinations another program holds, but it is a system-wide filter
   in the input path of every program. The recorder works from the key messages that reach the field and from our own
-  `WM_HOTKEY`; what that costs is section 7.2's first list. The release proof kept with the plans checks that neither
-  build imports `SetWindowsHookExW` or `SetWindowsHookExA`.
+  `WM_HOTKEY`; what that costs is section 7.2's first list. Since 2026-12-23 the program does have such a hook for one
+  other purpose, off until the person asks for it (section 7.3), so the release proof kept with the plans that neither
+  build imports `SetWindowsHookExW` holds for `ft-screenshot.exe` only.
 - **The modifier state of each message.** "An application calls GetKeyState in response to a keyboard-input message.
   This function retrieves the state of the key when the input message was generated." So a modifier held before the
   field was armed counts, and two Shift keys are one Shift. The recorder remembers no key from one message to the
@@ -464,6 +466,86 @@ PR 5 builds the design of `pr5-sketch-v7.md` as the owner approved it, every own
   queues it again. PR 5's own path does not have this, since its one save is the guarded one and the echo's save is
   dropped. The sealed path is left until a PR that changes it anyway.
 
+### 7.3 Taking the summon hotkey back (2026-12-23)
+
+The owner's request: another program that registered Alt+Space first should not keep it. `RegisterHotKey` fails for a
+combination another program registered, so the switch 被其他程序占用时抢回呼出快捷键 on 快捷键 (`take_back_summon`, off by
+default) uses a low-level keyboard hook (`takeback.rs`).
+
+**Against a hook of the other program (2026-12-26).** The owner reported a program that keeps Alt+Space with the switch on.
+Until then the hook was in only while the registration was refused. A program that takes the combination by a hook of its own
+registers nothing: the registration here succeeds, the page says nothing, and the press never comes. So the hook is in for as
+long as the switch is on, and it goes in again each time a modifier of the combination goes down. The system asks the
+hook put in last first, so this one is the first when the main key comes, however late the other program put its own in. It
+goes in before the hook answers for the modifier, so that a main key right after it is not missed; the older one goes after.
+
+- **What it sees and keeps.** For this switch (7.4 has the other uses) the hook exists only while the switch is on and the summon's row is held here or refused as taken
+  (at start or on its return, with ERROR_HOTKEY_ALREADY_REGISTERED; any other error keeps its notice); it goes while the row is
+  left to the program in front. A press it keeps never becomes the registered hotkey's message, so one press is one summon.
+  It compares each key with that one combination, swallows the main key's press and its release when they match,
+  and passes everything else on at once. Nothing is stored, counted or logged about any other key.
+- **Its own thread.** The system calls the hook on the thread that set it and drops a hook that answers late
+  (LowLevelKeyboardProc's page), so the hook has a thread with nothing else to do, and is set again every minute and
+  at each press of a modifier of the combination.
+  Told to end, it takes nothing more and goes once every key it kept is up, so no program gets the repeats or the
+  release of a press it never saw.
+- **The foreground.** A process may take the foreground when it received the last input event (SetForegroundWindow's
+  page). A swallowed key was received by nobody, so the hook posts a message, and the launcher then registers a key no
+  keyboard has (the first free of F24 to F13, with the modifiers that are down), presses it with `SendInput`, gives it
+  back as its hotkey message arrives, and summons. The hotkey is held only for that moment, so a program that uses such
+  a key keeps it, and the hook stops the key when a modifier went up meanwhile, so no program gets it. When none can be registered, or none arrives in 200 ms, the launcher summons all the same, perhaps
+  behind the window in front.
+- **The gates stay.** 免打扰 and the no-summon list are asked before anything is swallowed: where they say no, the key
+  goes to the program in front, as REQ-420 and REQ-421 ask.
+- **What it cannot do.** Another program's hook still comes first for a combination without a modifier, when it keeps the
+  modifier's press too, or when it is put in again at the same press as this one. The keys typed into a window of a program run as administrator do not reach the hook of one that
+  is not; the page says so.
+- Test builds take back only their own test hotkey, never Alt+Space.
+
+### 7.4 A tap of the Win key (REQ-440, REQ-441; 2026-12-27)
+
+The switch 单按 Win 键呼出 (`win_tap_summon`, off by default) makes a tap of either Win key what the summon hotkey is.
+`RegisterHotKey` has no form for Win alone, so it uses the hook of 7.3 (`takeback.rs`, `KeyHook`), which is now in while either
+switch is on. `wintap.rs` holds the two decisions, both without a call to the system: which release ends a tap, and what a
+tap comes to.
+
+- **The press passes, the release is judged.** Win goes down for every program as it came, so Win+E and the others are
+  the system's as before. A tap is a press with no other modifier down and no other key pressed before the release. When
+  the release was missed (Win+L: the lock screen gets it), a press after 1.5 s without a repeat is a new one, and at once
+  when the system has the key as up.
+- **How Start stays closed.** The system opens Start at a release of Win with no other key since the press. The hook keeps that
+  release and, before it answers, puts three events in with one `SendInput`: a key that no keyboard has and the
+  Virtual-Key Codes table leaves unassigned (0x97), down and up, and then the same release. No page of Microsoft's says that this keeps
+  Start closed; the desktop tests of K-435 and K-439 check it. It is not 0xE8, which is unassigned too:
+  another program that uses the Win key answered that one and kept Start closed at the next tap, even with FinalTools gone. When `SendInput` puts in fewer, the release that came
+  goes on, so that Win is never left down; Start then opens.
+- **What becomes of a tap is asked at the tap.** The hook keeps every tap while the switch is on and tells the launcher, which has
+  the guard evaluate then: a program may have come to the front, or left full screen, with no evaluation since the last one.
+  - Nothing in the way: the summon. The way from there is 7.3's: the relay key for the foreground, the guard asked once more, then
+    the summon. Where it says no this time, the tap is asked about again.
+  - Over a full-screen program, what 全屏时单按 Win 键 says (`fullscreen_win_tap`: `start_menu`, the default, or `nothing`). Over a
+    program on the do-not-summon list alone, Start. Full screen comes first when both hold.
+  - Where it is Start's, the tap is given back, as a press and release of Win that the hook lets by. When the system takes the press
+    alone, the release is put in again by itself. It is not given back while a modifier is down again; whether Win is, the hook
+    says, since the system may not have worked off the release of the tap yet, and the hook
+    asks itself once more as the tap comes by, so that a Win key pressed meanwhile is never let go.
+    For that a hook told to end stays 3 s after the last tap it kept, keeping nothing more, and a tap is given back within 2 s or not at all;
+    each is told with its own time. A Ctrl, Alt or Shift that went down meanwhile stops the tap there as well.
+  - Where the program in front cannot be told (7.3's unsettled read), nothing comes of the tap, as of the summon hotkey.
+- **Off is off at once.** Whether taps are kept is one value the hook reads at the release. Dropping the hook sets it to no
+  before the hook's thread has ended, and a process that ends takes its hooks with it. A tap kept just before is given back,
+  also one that is on its way to the summon, whether the hook goes or stays for 抢回呼出快捷键. A press that joins one on its
+  way leaves it what it is, and each counts only while its own switch is on.
+- **What it keeps.** Of the keys, one thing: the Win key that is down, when it was last pressed or repeated, and whether another key came since.
+  It does not keep which. Nothing is stored or logged.
+- **While a field records** the hook is in with either switch off as well, and a tap does nothing, nor is the launcher told of it, which could come after the recording: Start would take the
+  foreground and end the recording before the field could say what REQ-414 asks. Win alone in the summon's field names the
+  switch; in any other field it is the line for modifiers alone. The field knows a tap by the
+  key the hook puts in before its release, which comes to the field in its place among the others. It cannot tell by itself: a main
+  key that another program registered never reaches it, and the line for modifiers alone is the one that names that case.
+- **What it cannot do.** The keys typed into a window of a program run as administrator do not reach the hook, so there a tap opens Start;
+  the page says so for both settings.
+
 ### 7.2 Limits
 
 **A recorder without a hook.** These are the system's or the keyboard's, and the page cannot change them.
@@ -473,8 +555,8 @@ PR 5 builds the design of `pr5-sketch-v7.md` as the owner approved it, every own
 2. The system's own shortcuts cannot be recorded: Win+L, Ctrl+Alt+Delete, Alt+Tab, Ctrl+Alt+Tab, Alt+Esc, Ctrl+Esc,
    Ctrl+Shift+Esc, Alt+PrtScn, and the input-method and layout switches Ctrl+Space, Win+Space and Ctrl+Shift. Win with
    a key is reserved for Windows, and many such combinations are in use.
-3. Win alone opens Start, which takes the foreground and ends the recording. Whether swallowing its messages keeps
-   Start closed is on no page.
+3. Win alone would open Start, which takes the foreground and ends the recording. The hook of 7.4 keeps Start closed while a
+   field records; where the hook could not be put in, Start opens and the recording ends.
 4. PrintScreen captures to the clipboard. If its key-down reaches the field it is taken like any key, and PrintScreen
    alone is refused by the form; if not, the field shows the modifiers-only line with Ctrl held, or nothing.
 5. Fn is handled by the keyboard and never arrives as a virtual key.
@@ -1198,8 +1280,131 @@ overwritten.
 
 ## 13. The page order
 
-The owner's final order (2026-12-17), in `PageId::ALL`: 常规, 输入窗, 外观, 快捷键, 免打扰, 剪贴板历史, 动作, 指令, 数据,
-关于. The window opens on the first page it lists and lists a page only when the app installed its hooks
-(`pages_shown`), keeping this order; the test command for a page (`WM_TEST_SETTINGS` 6) takes its row in that list. In the management
-centre the same ten pages are reached through the rail (`centre/page.rs`): 指令 holds 指令 and 动作, 剪贴板历史 holds
-剪贴板历史, 设置 holds the other seven in this order (数据 second to last, 关于 last), and the avatar opens 关于.
+`centre/page.rs` has the pages in their groups, and the groups on the two sides of the centre (section 16). The window
+lists a page only when the app installed its hooks (`pages_shown`), keeping this order; the test command for a page
+(`WM_TEST_SETTINGS` 6) takes its row in that list, 管理中心 first. An entry that names no page (the tray's 设置, the
+设置 action) opens the first page of 设置 listed.
+
+## 14. The input window grown larger (2026-12-23)
+
+The owner's request: settings not in a separate, old-looking window but as part of the input window, larger where it
+needs to be. The centre keeps being a window of its own, as REQ-402 asks (a taskbar button, Alt+Tab, movable,
+minimised and closed on its own, the input and history windows summoned as ever while it is open). What changed is what
+it looks like and where it comes from:
+
+- **One row at the top of both.** The logo, a chip and the box are drawn by the same code (`ft-ui`, `bar.rs`). In the
+  centre the chip says which side is open (section 16) with a × and the box searches it. There is no title bar; the row moves the window,
+  its borders size it, and a double click on the row maximises it.
+- **It opens over the input window**: the same top edge, about the same middle, kept inside the work area (`placed`). It
+  keeps the size the person gave it until the program ends.
+- **Back and closed are two things.** The × of the chip, and Esc that no field, recording or drag took, lead one step
+  back; from the page the person came in by, the centre goes and the input window comes up, if that is where they came
+  from. The × at the right end, Alt+F4 and the system menu close it and nothing comes
+  up. Either way a refused value keeps the window open, as REQ-404 and REQ-405 ask. The input window comes up after the
+  centre is hidden, so that what it hands the foreground back to later is the program the person came from.
+- **The search** (`PageId::found`) goes by the pages' titles and the names of what is set on them, with 01's matcher, so
+  the pinyin and its initials find them too. The column keeps the pages found and says which setting it was. Enter opens
+  the first, the arrows walk the column.
+- **One scale** (2026-12-24, the owner: the type was too large to look careful). The top row is 48 units high in every window, its box
+  18 units; titles 17, names 14, texts 13, notes and labels 12; rows of the column 30. The window opens at 980 × 640 and
+  goes down to 680 × 420.
+- **Cards.** A page is still a plain list of items. `ft_ui::centre::parts` lays them out: a heading or a gap begins a
+  block, a setting and the buttons right after it share a line, the texts after those are its notes, a list is a card of
+  its own. No page had to be rewritten for it, and a test checks that no item gets lost.
+
+### 14.1 It grows, and shrinks back
+
+Two windows, one movement (`centre/grow.rs`). REQ-402 needs the centre to be a window of its own, so nothing is
+reparented; what the person sees is one surface changing its size:
+
+- Opened from the input window, the centre is shown at the input window's own rectangle, under it, with its first frame
+  drawn; only then does the input window go. From there it grows to its place in 220 ms, fast first. The logo and the
+  row stay where they are, the chip opens and the page appears as it grows. The page is laid out at its final size the
+  whole way, so nothing in it wraps or moves; the window uncovers it.
+- A window's edges move at once and its picture a frame later. So each step draws at once (`draw_now`), and while it grows
+  the picture is drawn two frames ahead of the window (`AHEAD`): what reaches past the edges is not seen, where a
+  picture behind them would leave a clear strip.
+- The way back is the same in reverse, in 150 ms, to where the input window will be and as high. There the centre gives
+  the foreground to the window below it and stays in sight until the input window lies over it (`gone_back`), so the
+  screen never shows neither, and the input window still hands the foreground back to the right program. Asked for again on
+  its way out, it turns round.
+- The system's own open and close animation is off for the two moments, or the hand-over would fade.
+- With "animation effects" off in Windows (`SPI_GETCLIENTAREAANIMATION`), and for a maximised window, there is no
+  movement. The tray's 设置 and a notice open the centre at its place at once: there is nothing to grow from.
+- A person who takes hold of the window (moves, sizes, maximises it) ends the movement; the rest follows at once.
+
+## 15. 快速设置 (2026-12-23)
+
+The owner's request: what the installer's hotkey step has, for someone who installed long ago. The page is the second under
+系统 in 设置 (`centre/guide.rs`): 呼出快捷键, 截图快捷键, Windows 默认截图程序 and 推荐插件, each with how it stands and the button
+that leads to where it is set; its first line says how many are open. Nothing on it has to be set. While it shows, the
+registrations that failed are tried again and Windows' choice is read every two seconds, so a combination another program
+let go of appears without a click. The plug-ins and their words are the installer's (`guide::PLUGINS`; a test compares
+them with the script).
+
+## 16. Two sides: 管理中心 and 设置 (2026-12-23)
+
+The owner's request: the window called itself one thing and was the other. Managing goes in 管理中心, settings in 设置,
+opened by a gear beside a picture at the bottom left that can sign in.
+
+**The test for each thing on a page**: does it change *what there is to use*? Then it is managed. Or *how the program
+behaves*? Then it is a setting.
+
+| Side | Group | Pages |
+|---|---|---|
+| 管理中心 | 指令 | 指令, 指令快捷键, 动作与搜索引擎 |
+| 管理中心 | 插件 | 已安装, 商店 |
+| 设置 | 系统 | 常规, 快速设置, 外观, 快捷键, 免打扰 |
+| 设置 | 功能 | 输入窗, 动作, 剪贴板历史, 截图与贴图 |
+| 设置 | 维护 | 数据, 关于 |
+
+- **Two pages held both and were cut.** 快捷键 keeps the two hotkeys that summon a window, with a button to 指令快捷键,
+  the list a person keeps. The built-in actions' switches and the search engines are 动作与搜索引擎; 带入时限 and 终端 stay in 设置 as
+  动作.
+- **管理中心 is home.** The logo leads there: from the input window, and from anywhere in the centre. In 设置 a row at the top
+  of the column does the same.
+- **The store has the window to itself** (2026-12-24): 商店 and a plug-in's page show no column, the chip names the store, and its box
+  searches the plug-ins (`docs/08-plugins/store.md`, section 6). They lie one and two steps deeper than 已安装, so back leads through them in order.
+  How a page was left comes back with it: `TRAIL` keeps each page's visit, by which its place and search are found again.
+- **The foot of the column** does not scroll: the person, and the gear, lit while the settings are open.
+- **Back goes up, never sideways** (`TRAIL`). 管理中心, 设置, the account are three depths. Going deeper remembers the page
+  left; moving on one level or up forgets what is below. So at most three steps back lead out.
+- **A search goes through both sides**, the one open first; the hits of the other are one group that says where they are.
+- **A notice opens the page its hotkey is changed on**: 指令快捷键 for a command's, 快捷键 for the other two.
+- **The account** is the person's at yohaneowo.com (the owner's decision of 2026-12-23), and everything works without. It adds
+  their name and picture; what else it may be for later is not decided (`account.rs`, `centre/account.rs`). 登录 waits at a port
+  of 127.0.0.1 and opens the site's page in the browser; the person signs in there, with Google or Discord, and allows it, and the
+  browser brings a code back to that port, which the program trades for a token (RFC 8252, RFC 7636). No password and
+  no browser session comes near the program. A code to compare by eye, the first design, was dropped: it is one step
+  more on the same computer, and a link someone else sends could have the person allow a stranger's sign-in, which an
+  answer that only comes to this computer cannot. The port is closed when the wait ends, after ten minutes at most. The token reads the name
+  and picture and signs itself out. It is kept with them in `account.bin`, encrypted for the Windows account, and no
+  backup takes it along. Nothing is asked of the site before the first 登录; after it, once an hour at most as the centre opens and
+  once a minute at most as the account's page does. A site that does not answer signs nobody out; one that no longer knows the
+  token does. 退出登录 is at once here, and says so when the site could not be told. A test build reaches only a loopback
+  address (`account-test.txt`) and opens no browser. The spec has it as REQ-438 (定稿 2, which resolved
+  the question it came with).
+
+## 17. The language of the interface (REQ-442, 2026-12-27)
+
+| Part | Where | What |
+| --- | --- | --- |
+| The texts | `ft_common::lang` | `Text::new(zh, en)` for a text with a name, `tr!` and `trf!` where it is used. Both languages stand side by side in the source; there is no file of translations |
+| The setting | `ft_prefs_core::prefs::UiLanguage` | `language` in `preferences.json`: `system` (the default), `zh-CN` or `en` |
+| What Windows shows | `ft-launcher-win/src/language.rs` | `GetUserDefaultUILanguage`, which Setup asks too, read once: a Windows that changes its language signs the person out |
+| The change | `language_sync` in `ft-launcher-win/src/app.rs` | Called where the settings are applied, so an import and 恢复默认 change it as the row on 常规 does |
+| The check | `crates/ft-common/tests/texts.rs` | Reads the sources: a text in one language only, or Chinese left in the English, fails |
+
+- **One thread, one language.** A thread keeps the language of its first text until it asks again (`lang::follow`), so a
+  sentence made of parts never mixes two. The window's thread changes with the setting; a worker that lives on follows
+  between two jobs.
+- **Texts are made as they are drawn.** What is kept is what happened, not its sentence, so an open window has no words of
+  the other language after the change. What was already said stays as it was said: a notice that is up, a prompt that is open,
+  and the log, which is Chinese in either language.
+- **Nothing typed is lost.** The fields keep their text; only their placeholders change.
+- **What finds a thing does not change.** Names, aliases and pinyin of both languages find it in either, and pins and
+  use counts go by its id.
+- **The names of fixed places** (全部笔记, 未分类, 最近删除) are refused in both languages for a new folder. A folder that
+  had such a name before is kept and shown as it is.
+- **The screenshot program** is a process of its own. It gets the language as it starts and again with each change.
+- **Not translated:** the names of apps and files, what the person wrote, Windows' own dialogs and errors, and what a plug-in says.

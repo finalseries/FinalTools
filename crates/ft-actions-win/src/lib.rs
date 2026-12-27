@@ -19,7 +19,7 @@ use ft_actions_core::registry::Named;
 use ft_actions_core::terminal::{launches, refused_spelling, start_folder, CustomCommand, Launch, Refusal, Started, Terminal};
 
 pub use ft_actions_core::action::{Action, Failure, Outcome, Power};
-pub use clipboard::{write_text, Seen};
+pub use clipboard::{write_bitmap, write_text, Seen};
 pub use explorer::folder_of;
 pub use start::is_test_helper;
 
@@ -149,6 +149,8 @@ pub fn run(action: &Action, system: &dyn System) -> Outcome {
             Ok(text) => system.copy_text(text),
         },
         ContentAction::OpenInTerminal(t) => terminal(t, system),
+        // The notes are the launcher's own: it never comes here.
+        ContentAction::SaveAsNote(_) => Outcome::Failed(Failure::Refused),
     }
 }
 

@@ -5,17 +5,17 @@ The owner's ruling of 2026-12-18 (recorded outside the repository): the store is
 request to that repository, which the owner reviews and merges. This document covers the third pull request: the
 index and the package formats (fixed with the plug-in repository's tooling, PR 4), fetching and verifying them
 through the update module's adapters, installing into the data folder, `plugins.json`, and the management centre's
-插件 function with its two pages. The WebAssembly host (PR 1), the panel (PR 2) and the first official plug-in
-(PR 4) are other documents' matter.
+插件 function with its two pages. The model (`design.md`), the process (`native.md`) and the panel (`panel.md`) are other
+documents' matter.
 
 ## 1. Shape
 
 | Layer | Crate | What |
 | --- | --- | --- |
-| Pure logic | `ft-plugin-store` | `index` (the signed list), `zip` (the archive, read with limits), `package` (the archive against `plugin.json` and the index entry), `install` (staged, whole or not at all, over an `Fs` trait), `record` (`plugins.json`), `catalog` (what the store page lists), `text` |
+| Pure logic | `ft-plugin-store` | `index` (the signed list), `zip` (the archive, read with limits), `package` (the archive against `plugin.json` and the index entry), `install` (staged, whole or not at all, over an `Fs` trait), `record` (`plugins.json`), `catalog` (what the store page lists), `page` (what a plug-in's own page shows), `auto` (when plug-ins are updated unasked, and which), `text` |
 | Network and crypto | `ft-update-win` | `http::get_guarded` (WinHTTP, added for the store: redirects checked hop by hop), `crypto::sha256` and `crypto::verify_p256` (CNG); `http::get` and `get_to_file`, the update's, are unchanged |
-| Service | `ft-launcher-win/src/app/plugins.rs` | The state, the two short-lived threads, `WM_PLUGINS`, the pages' hooks, the 常规 switch's hooks |
-| Screens | `ft-launcher-win/src/centre/plugins.rs` | 商店 and 已安装 as items of the centre window, with `ft-ui`'s existing components |
+| Service | `ft-launcher-win/src/app/plugins.rs` | The state, the short-lived threads (the index, a package, the pictures), `WM_PLUGINS`, the pages' hooks, the 常规 switches' hooks; `plugins/auto.rs` runs `auto`'s steps |
+| Screens | `ft-launcher-win/src/centre/plugins.rs` | 商店, a plug-in's page and 已安装 as items of the centre window, drawn by `ft-ui` (`centre/shop.rs`) |
 
 `ft-plugin-store` depends on `ft-plugin-core`, `ft-update-core` (the hex, base64 and the key), `serde`,
 `serde_json` and `miniz_oxide 0.8` (the inflate of a package's entries, with a size limit; the same version GPUI's
@@ -30,12 +30,13 @@ changes. Not under `releases/latest`: every plug-in has a release of its own, so
 
 `index.json` is UTF-8, at most 1 MiB, at most 500 plug-ins: `{ "v": 1, "generated": <Unix seconds>, "plugins": [ … ] }`.
 Each plug-in: `{ "id", "name", "version": "MAJOR.MINOR.PATCH", "author", "description"?, "api", "keywords": [1..8],
-"permissions": { "files": ["read"|"write"], "net": [host…] }?, "icon"?, "package": { "url", "size", "sha256" } }`.
-The id, name, version, author, description, keywords and permissions follow `plugin.json`'s rules exactly:
+"panel"?, "background"?, "icon"?, "page"?, "package": { "url", "size", "sha256" } }`.
+The id, name, version, author, description and keywords follow `plugin.json`'s rules exactly:
 `index::decode` runs `ft_plugin_core::manifest::check` over them (with a stand-in entry name), so there is one rule
 set. The id is unique in the index. `api` is the plug-in's host API, per entry, so an older FinalTools can tell which
-entries it may install once the API moves: an entry for another API is listed with 需要更新 FinalTools 才能安装此插件
-and no live button. Unknown fields are ignored.
+entries it may install once the API moves: an entry for a later API is listed with 需要更新 FinalTools 才能安装此插件
+and one for an earlier API with 插件尚未更新，暂时无法安装, neither with a live button. An entry for API 1 may list
+`permissions`, which are not looked at; one for this build's API that lists any is refused. Unknown fields are ignored.
 
 `package.url` must be a release asset of the plug-in repository: `<releases>/download/<tag>/<file>`, exactly two
 segments of 1 to 128 bytes of ASCII letters, digits, `.`, `_`, `-`, neither starting with `.`, no query, no fragment
@@ -43,15 +44,22 @@ segments of 1 to 128 bytes of ASCII letters, digits, `.`, `_`, `-`, neither star
 with `ft_plugin_core::url::parse`, the parser every request goes out with, and the scheme, host and port as written
 must be the repository's. `size` is 1 to 64 MiB
 and `sha256` the zip's SHA-256 as exactly 64 lower-case hexadecimal digits (upper case, another length or anything
-around them is refused). `icon` is optional and follows the same rule with a `.png` name;
-PR 3 checks it and does not fetch or show it (the list row has no picture).
+around them is refused). `icon` is optional and follows the same rule with a `.png` name; it is checked and not used, since the
+page names the icon with its size and hash.
+
+`page` is what the store shows besides the manifest (`page::Page`, 2026-12-24): `{ "summary", "features"?, "changes"?, "released"?, "needs"?,
+"network"?, "running"?, "cost"?, "note"?, "icon"?, "shots"? }`. `summary` is one line of at most 40 characters; a list has at most 8
+lines, each line at most 100; `released` is `YYYY-MM-DD`. `icon` is `{ "url", "size", "sha256" }` and each of up to 5 `shots` the
+same with a `title` of at most 24 characters: a `.png` by the asset rule, an icon at most 1 MiB, a screenshot at most 2 MiB. The
+page is only read: it decides nothing about what is installed or run. So one that breaks a rule is left out, and its plug-in is listed without it.
+FinalTools 0.8.1 and earlier ignore the field. The plug-in repository's `ft-store` writes pages with a copy of this very file.
 
 `index.json.sig` is one base64 line (standard alphabet, padded, at most 1 KiB, one line feed after it allowed and no
 other white space anywhere, a carriage return or a second line feed among it): the 64-byte `r‖s` ECDSA P-256
 signature over the SHA-256 of `index.json`'s bytes as served, byte for byte, with the key of
 `ft_update_core::key::PUBLIC_KEY`. The app fetches both, hashes the index's bytes with `crypto::sha256`, checks the
 signature with `crypto::verify_p256`, and only then reads the shape. A test build takes its key and its loopback
-server from `store-test.txt` in the data folder (`url\t…`, `key\t…`), as the update takes `update-test.txt`; a normal
+server from `store-test.txt` in the data folder (`url\t…`, `key\t…`, and `auto` for the updates nobody asks for, section 5), as the update takes `update-test.txt`; a normal
 build never reads it.
 
 Every request of the store goes through `http::get_guarded`: WinHTTP's own following of redirects is turned off on
@@ -81,13 +89,12 @@ descriptor may be present and is not read);
 inflating stops at the announced size and the result must be exactly that long; the CRC-32 must match. Limits: 32
 entries, 64 MiB per entry, 96 MiB together, and a deflated entry over 100 times its compressed size is a bomb.
 
-Inside: `plugin.json` (checked as the host checks it), the `.wasm` it names (first bytes `\0asm`, at most 32 MiB:
-`package::MAX_WASM`, the host's default `Limits::wasm_bytes`, so a plug-in that installs also loads), the `.png` it
-names if any, and anything else at the root (a licence, a readme). The manifest must say what the index entry said,
-field by field: id, version, api, name, author, description, keywords, and the permissions as written, both lists
-in their order (`package::matches`; `["write", "read"]` is not `["read", "write"]`). The
-store page showed the entry's permissions before 安装 was pressed, so a package that asks for more is refused with
-the field named, however good its hash.
+Inside: `plugin.json` (checked as the host checks it), the `.exe` it names (`package::is_program`: `MZ`, then the header
+of a 64-bit program for the Windows desktop or console, not a DLL and not a driver, so a mistake in packing is told at install), the `.png` it names if any,
+and anything else at the root (a DLL, a licence, a readme). The manifest must say what the index entry said,
+field by field: id, version, api, name, author, description, keywords, `panel` and `background` (`package::matches`). The
+store page showed the entry before 安装 was pressed, so a package that says otherwise (that it runs all the time, say) is
+refused with the field named, however good its hash.
 
 ## 4. Installing, updating, removing
 
@@ -130,8 +137,9 @@ after it fails); a `plugins.json` that cannot be read, or that is there and cann
 strictly; not JSON; not a record; a format this build does not know), leaves the settings unknown: the file is kept byte for byte, the start makes no
 settings, the store does not connect this run, no save writes over it, and the page says 无法读取插件设置文件….
 
-`install::install` over an `Fs` (the real disk is `StdFs`; the tests drive a disk in memory that refuses, or cuts
-the run at, one chosen operation): the `.new` folder is made and the files written, with the mark `.install`; an
+`install::install` over an `Fs` (the real disk is `StdFs`, whose folder renames wait up to two seconds for a file in the
+folder that somebody has open: the virus scanner reads a program just written; the tests drive a disk in memory that
+refuses, or cuts the run at, one chosen operation): the `.new` folder is made and the files written, with the mark `.install`; an
 installed folder (an update) has its older backups retired and is renamed to `.old`; `.new` is renamed to
 `plugins/<id>` (the commit); then the backups are retired and the `.done` folders removed. The mark is the plug-in's
 as it stands (its folder, or the backup that is the plug-in after `Lost`), or the install's own number for a new
@@ -146,7 +154,9 @@ backups are retired, then the plug-in is renamed to `.gone` (the commit: a renam
 held open, changes nothing, keeps the settings and is said on the page); after it its settings go, its id leaves
 `disabled.txt`, and `.gone` is
 removed, or left for the next start if part of it cannot be removed now. Nothing is ever deleted in place under the
-plug-in's name.
+plug-in's name. What the plug-in had saved (`plugin-data/<id>.bin`, `panel.md`, section 6) and its own folder (`plugin-data/<id>/`,
+`native.md`, section 6) are deleted after the commit,
+and by the next start if they could not be then.
 
 `install::start` at start, with `plugins.json` as read (or none, when it could not be read): `clean_staging` first
 asks the staging listing and, for each id with a backup, whether its folder is there, then puts the latest backup
@@ -156,7 +166,7 @@ their marks, the settings of a plug-in that is gone are forgotten (not for a bac
 mark the record has no entry for (a first install whose write of `plugins.json` never happened), or only another
 installation's, is given an entry of its own (the defaults, with the folder's mark), an entry that names no
 installation is given the folder's mark (its keywords kept), and the ids that are gone leave `disabled.txt`. The app writes `plugins.json` when an entry was forgotten or made. `scan` lists every folder named
-like an id with its manifest checked (the id must be the folder's, the module must be there). `plugins.json` is
+like an id with its manifest checked (the id must be the folder's, the program must be there). `plugins.json` is
 read and written through the same `Fs` as the steps (`install::read_record`, `install::write_record`:
 `plugins.json.tmp`, then renamed over it in one step).
 
@@ -180,12 +190,17 @@ local disk that keeps failing beyond that (more faults in a row, or at every sta
 rules above give then is that every step that cannot ask the disk changes nothing, and that every start leaves what
 it could not settle for the next one.
 
-`plugins.json` in the data folder (`record`, `{ "v": 1, "data": { "store_allowed": true, "plugins": { "<id>": {
-"keywords": […]?, "install": "<mark>"? } } } }`): the switch 允许连接插件商店 (on by default) and each plug-in's
+`plugins.json` in the data folder (`record`, `{ "v": 1, "data": { "store_allowed": true, "auto_update": true, "plugins": { "<id>": {
+"keywords": […]?, "install": "<mark>"?, "placed": "<mark> <place>"?, "allowed": "<mark> <place>"? } } } }`): the switch 允许连接插件商店 and the switch 自动更新插件 (both on by default) and each plug-in's
 keywords the person chose over the manifest's (checked as the manifest checks them: 1 to 8, each 1 to 32
 characters without white space, distinct; the field splits on white space only, so a comma is part of a keyword).
 Keywords saved that are the manifest's own are stored as no choice at all, so they follow the manifest when an update
-changes it. Removing a plug-in removes its entry. Each entry names the installation it belongs to: the mark is the
+changes it. Removing a plug-in removes its entry. `placed` is the folder
+the store itself made, by its mark and its place on the disk (`install::folder_name`): written by an install or an update alone, never from what a folder says of itself, so
+that a folder copied from elsewhere with a mark in it is asked about, and so is a first install whose write of this file never
+happened. `allowed` is a folder the store did not make that the person let run with 允许运行: its mark (`.install`, or this
+program's own `.kept`, `panel.md`, section 6) and its place on the disk (`Fs::place`). Another folder in its place, a copy with
+the same mark too, is asked about again. Each entry names the installation it belongs to: the mark is the
 first install's number, written into the plug-in's folder as `.install` and carried over by every update. An install
 over settings that name another installation (a removal whose write of `plugins.json` never happened) starts from
 the defaults, and so does a start that finds the folder's mark is not the settings' own: a plug-in installed again
@@ -206,49 +221,126 @@ nothing if it cannot (`Failure::List`); a start takes off the ids whose folder i
 
 ## 5. When it connects
 
-Only when 商店 is opened with no index fetched in this run, when 刷新 or 检查插件更新 is pressed, or when 安装 or
-更新 is pressed; never on a clock. Never while 允许连接插件商店 is off (the page says so and points at 设置 › 常规),
-never in a development build as the update module places it (`policy::place`), never without the public key. One
+Only when 商店 or 已安装 is opened (the owner's wish of 2026-12-26, so that a new plug-in shows without a press; not when the list in hand
+is less than ten seconds old, a step is under way, or the person comes back from a plug-in's page), when 刷新 or 检查插件更新 is pressed, when 安装 or
+更新 is pressed in the question that asks first, or 更新 or 全部更新 on 已安装 (and 安装 on 快速设置, which fetches the index first), or at a start while plug-ins the person chose in the
+installer are still to come (`setup-choices.txt`, `docs/05-installer`): the choice was the press. Such a plug-in goes
+the store's own checked path; one that could not be had is tried at the next starts, five in all, each counted in the file before anything is fetched (where it cannot be,
+nothing is), and said once, each with its own reason; a start with 允许连接插件商店 off is not one of them; and for 自动更新插件, below. Never while 允许连接插件商店 is off (the page says so and points at 设置 › 常规),
+never in a development build as the update module places it (`policy::place`), never without the public key. The pictures the index names (section 2) are fetched while the store or a plug-in's page shows, that
+plug-in's own first, four at a time, each taken only at its announced size and SHA-256, with no cookie and no name of the person's;
+leaving the store, or turning 允许连接插件商店 off, stops them. They are kept in memory alone (the screenshots until the store is left, the icons
+until the program ends), and one that cannot be had leaves its place empty. One
 step at a time: a second press while one runs is answered with 请等待当前操作完成. The threads deliver to a mailbox
 and post `WM_PLUGINS`; a result after exit is dropped (`stop` sets the flag and waits up to two seconds). Each step has
 a stop of its own, looked at before every request, before every hop of a redirect is sent, as soon as each answer
 comes, and before every chunk: leaving the 插件 pages (another page, or the window closed) sets it for an index
-fetch, so the signature is not asked for once the page is gone, while a package being fetched for an install the
+fetch no such chosen plug-in waits for, so the signature is not asked for once the page is gone, while a package being fetched for an install the
 person confirmed goes on; turning 允许连接插件商店 off sets it for any step, the index or a package, and what such a
 step brings is dropped, even whole: nothing is installed, and the page says 已停止下载插件包。 A failed index (unreachable, a status, unverifiable) is said
-on the page and not retried on its own. When a list is already in hand, a failed 刷新 or 检查插件更新 keeps it on
+on the page and not retried on its own before the page is opened again. The rows there were stay on both pages while the next list is on its way. When a list is already in hand, a failed 刷新 or 检查插件更新 keeps it on
 the page under 刷新失败 and the reason; it is never shown as freshly fetched.
+
+**全部更新** (2026-12-25, the owner's; `plugins/together.rs`). One press on 已安装, or over the rows of 商店, brings in what 自动更新插件 would
+(`auto::update_of`), now and whichever way that switch is, one after another through the same fetch, checks and
+`install_recorded` as 更新. As with 更新, a plug-in in use is ended for it. What the person confirms one by one stays under 有更新:
+a version that starts to run all the time, and a folder put there by hand. One that fails holds up no other. Leaving the pages does
+not stop them; turning 允许连接插件商店 off stops the one under way and all after it. The folders are read again before each: one that is gone or
+another by then is left alone. What came of them is said once, at the end:
+what was updated, what was not and why (every one that was stopped or left alone among them), and what is left to be updated on its own.
+
+**自动更新插件** (2026-12-24, the owner's; it replaces "never on a clock"). While it is on, with 允许连接插件商店 on and at least one
+plug-in here that the store installed, the index is fetched when none was in this run, or when the one in hand is six
+hours old (every time here is on a clock nobody can set). The update's timer asks once a minute, so the first is a minute after the start. A newer version is fetched
+and installed while the person is away (no key or mouse for a minute, neither the input window nor the history up) and the
+plug-in is not in use (no panel open, not at work, no window of its own): installing ends its process, on the window's
+thread. When the person comes back before the package is here, it waits in memory for the next such minute (so does one whose plug-in is in use by then; either switch turned off lets it go), and then goes in only
+if that is still the next step and the list names the very same package; else it is fetched anew. It goes through the same fetch, checks and `install_recorded` as 更新, so the
+keywords, 停用 and 在后台运行 stay.
+
+- A version that starts to run all the time, or that does more with a service of the person's (`apps.md`, section 2), waits for them.
+- Only a folder the store made (`Found::from_store`) is updated. One put there by hand is the person's own work, even one they allowed.
+- A version that runs all the time where the installed one does not is left under 有更新 on 已安装, where the person confirms it.
+- One made for an earlier host API is brought over, since it does not run before that: to the same version or a newer one,
+  never an older one, and not when its version cannot be read.
+- A failure is logged and not shown. The next step waits an hour, also after a 刷新 that failed, and a version is tried three times in a run. What was
+  updated is said on the 插件 pages, and by no notice.
+- Leaving the pages does not stop such an index fetch; 刷新 pressed meanwhile takes it over, with its failure shown.
+  Turning either switch off stops the step under way.
 
 ## 6. The pages
 
-商店: the source line, a search field (live, on id, name, author, description and keywords), 刷新, the status line
-(fetching, fetched n ago, why not), the list (name; version · author · description; a mark 已安装 / 可更新 / 需要更新
-FinalTools), and for the selected row its details, the keywords, the permissions as a sentence (`text::permissions_line`),
-插件在沙盒中运行，只能读取你交给它的文件, and 安装 or 更新. 已安装: 检查插件更新, the list (a mark 已停用 / 状态未知 / 可更新; the
-folders that do not load after the rest, marked 无法加载 with the reason),
-and for the selected row its details (with an update: the new version's permissions from the index, what it adds
-over the installed version, the source line and the sandbox note, as before a first install), the keywords field
+Three pages (2026-12-24, the owner's design): the store and a plug-in's page have the whole window, without the column of
+pages (`PageId::PluginStore`, `PageId::PluginPage`); 已安装 is a page of 管理中心.
+
+**商店.** The window's own box searches it (live, on id, name, author, description, keywords and the page's texts). Over the
+rows: 全部 or 还没装的, how many there are and how long ago the list was fetched (or that a refresh failed), and a button that
+fetches it again; before that 全部更新 (section 5) while there is an update it would bring in and nothing is searched for. A row (`Item::Shelf`) has the icon, the name, one line (`Page::summary`, else the description), one button and a
+mark that it leads on. No version, no keywords: those are on the page. The button is 安装, 更新, 重新安装, or 打开, which brings the
+plug-in up in the input window; a plug-in that is turned off, or has no panel, has 管理 there. 安装 and 重新安装 are an arrow
+down to a line in a circle and 更新 is two arrows round one (`Sign`), here and on the plug-in's page; the word comes up over it once a
+pointer rests on it. 打开 and 管理 are words. The line under the name says 需要更新
+FinalTools or 插件尚未更新 where that is why there is none. With no row to show, the page says why (fetching, not reached, the
+store off, nothing found) and offers 重试 or 清空搜索 where that helps. The source is said once, under the rows.
+
+**A plug-in's page.** A press on a row, or Enter in the box for the first one found. The icon, the name, its line, who made it and the
+version (an update: the one installed → the one listed), 安装, 更新 or 打开, and 管理 for an installed one. Then the screenshots, each
+made large by a press, with the arrows to the next; what it does; what the listed version changed, and when it came out; and the
+facts: who made it, version, size, what to type (the person's own keywords once installed), what it needs, what it connects to,
+whether it runs all the time, what it costs, and its source code, which opens in the browser. A fact nobody gave is left out.
+A plug-in without a page of its own shows its manifest's words. Back leads to the store as it was left: the search, the place
+and the row; or to 已安装, whichever it was opened from.
+
+**What asks first.** 安装 and 更新 on either page open a question over the window: the version, the size, who made it,
+此插件会在后台持续运行 where it does (or, for an update that starts to, that the installed version does not), and
+插件以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的插件 (`text::TRUST`). The keyboard is on 取消, so a second Enter
+installs nothing. So every install and update there is two presses, never three, and nothing is fetched before the second. The
+version confirmed is the one shown; a list that lists another closes the question.
+
+What a step does stands on its plug-in's row and on its page: a ring that goes round in the button's place (下载中…, which stands
+still where the person turned 动画效果 off in Windows), then why it failed, or that it is
+installed and the keyword that opens it. It goes when another plug-in is asked about or another step begins; only a failure is
+still said when the page is next opened. While that row is not among those shown it stands over the rows, and never in both places.
+What is wrong whatever the plug-in (`PluginsNow::alerts`: `plugins.json` not read or not written, `disabled.txt` not read) stands at
+the top of the page, apart from it.
+
+The arrows walk the rows, Enter opens one, Tab reaches its button. Esc takes one step back at a time: the question or the picture
+closes, then the search empties, then the window goes back.
+
+**已安装.** Beside the pages of 管理中心 a column of the installed ones: a search of its own (it also finds keywords), 检查插件更新,
+those an update waits for under 有更新, the others under 已安装, each with its icon and its version or a mark (尚未允许 / 状态未知 /
+已停用 / 无法加载 / 需要更新插件), and the way to the store. Beside 有更新 stands 全部更新 (section 5) while there is one it would bring in and nothing is searched for; no question comes first, since these are the updates that come unasked while 自动更新插件 is on. How many updates wait stands beside 已安装 among the pages. One is always
+chosen: the one the person came for, else the first. A search that finds none offers to look in the store, and with no plug-in at all
+the page leads there. For the one chosen: its name, version and 在商店查看, 启用, the switch 在后台运行 for one made
+to run all the time and 在输入栏显示 for one that shows something there or over it, its memory and 结束 while it runs (`native.md`, section 5), the keywords field
 with 保存关键字 (Enter saves too; a refusal shows under the
-field, Esc puts the saved text back) and 恢复默认关键字, then 停用/启用, 更新 and 移除…, which asks inline (确定移除…,
-移除 and 取消, the keyboard on 取消). An update (更新 on 已安装, or on an updatable row of 商店) whose new version asks
-for permissions the installed one lacks asks first, inline: the added permissions, the source, the sandbox note,
-确认更新 and 取消 (the keyboard on 取消); the version confirmed is the one installed, and a list that changed under
-the confirm closes it. An update that adds nothing installs on the press. A folder that does not load stands
-apart: no version (商店 never offers it an update; its row there is marked 无法加载 and its button is 重新安装), nothing
-to enable, no keywords; its details say why, and offer 重新安装 (the index's version with its permissions, the source
-and the sandbox note) when the index lists a version this build runs, or say why not (no list yet, not listed, a
-later FinalTools needed), and 移除… always. Every enabled button acts or opens a confirm whose buttons act; an
-install the app cannot start says why (the list changed, 商店列表里没有这个插件。). 常规 gains 允许连接插件商店 under the update's switches, written to `plugins.json`
-before the switch moves.
+field, Esc puts the saved text back) and 恢复默认关键字, then 移除…, which asks inline (确定移除…,
+移除 and 取消, the keyboard on 取消). Under it, where it does not scroll away: 打开, and 更新 beside whether the new version runs all the
+time, what a plug-in can do and the source. An update whose new version runs
+all the time, as the installed one does not, asks as the store does; any other installs on the press, since what it does stood beside it.
+A folder that does not load stands
+apart: no version (商店 never offers it an update; its row there says why it does not load and its button is 重新安装), nothing
+to enable, no keywords; its details say why, and offer 重新安装 (the index's version, with the lines of a
+first install) when the index lists a version this build runs, or say why not (no list yet, not listed, a
+later FinalTools needed), and 移除… always. One made for an earlier host API is not broken: marked 需要更新插件, it offers 更新,
+and what it saved stays. A folder put there by hand says 不是从商店安装, and is not started until 允许运行 was pressed under
+what a plug-in can do. Every enabled button acts, leads to another page, or opens a question whose buttons act; an
+install the app cannot start says why (the list changed, 商店列表里没有这个插件。). 常规 has 允许连接插件商店 under the update's switches, and under it, while it is on,
+自动更新插件; each is written to `plugins.json` before the switch moves. 截图与贴图, which is built in, is turned on and off on its own page in 设置.
 
 ## 7. Tests
 
-- `ft-plugin-store` (58): the zip reader's every refusal (device names, local headers that differ from the
+- 自动更新插件: the rules in `ft-plugin-store` (`auto`: when the list is fetched, which folders and versions go in, the waits
+  and the tries), and the steps in `ft-launcher-win` (`plugins/auto.rs`) against a loopback server: found at once and installed only
+  once the person is away, a package that waits, one let go, a failure that is not shown, 刷新 taking a check over, the switch.
+- 全部更新: the steps in `ft-launcher-win` (`plugins/together.rs`) against the same server: one after another, one that fails,
+  those left to the person, the store turned off meanwhile, a press during another step.
+- `ft-plugin-store`: the zip reader's every refusal (device names, local headers that differ from the
   directory, a data descriptor's zeros among them, a zip64 end record or locator behind a classic record that fits), each its own test (names, case-only repeats, counts and
   sizes, the ratio, the announced size and the CRC, encryption and methods, zip64 markers and disks, headers that
   do not line up); the index's addresses, the asset rule, a good index back to its file, each entry rule and the
   index's own; the signature file; the package without each of its parts and against a differing entry, field by
-  field, and a module over 32 MiB; the record and the keyword rules; the catalogue's search and standings (a folder
+  field, one that is no 64-bit Windows program, and one of API 1; the record and the keyword rules; the catalogue's search and standings (a folder
   that does not load among them); the texts; the installer's first install, update, a device name or a bad name
   refused before anything is written, each failing step's rollback, removal (a refused rename touching nothing, a
   refused delete finished at the next start), a backup put back at start (after a cut between the renames, after
@@ -263,7 +355,7 @@ before the switch moves.
   given the mark by the healthy start), `plugins.json` read and
   written through the disk, the scan, the real disk once in a temporary folder, and the sequences above
   (`every_refusal_and_cut_in_install_update_and_remove_sequences_keeps_the_invariants`); the redirect hosts; the
-  permissions an update adds.
+  update that starts to run all the time; a folder's rename that waits for a file in it somebody reads.
 - `ft-update-win`: `get_guarded` against a loopback server of the test's own (hops followed on the same server, a hop
   elsewhere refused before it is sent, a loop ended at the limit, no `Location`, a stop before the first request, a
   stop that comes while a hop is under way sending no further hop),
@@ -276,22 +368,24 @@ before the switch moves.
   off); a `disabled.txt` that cannot be read keeping the last one read or showing 状态未知, and a `plugins.json` that
   cannot be read, or cannot be understood (not JSON, an unknown format, a byte that is not UTF-8 in a keyword), kept byte for byte through a start over a
   plug-in it would record and through every save, with the store off; keywords saved bound to the mark, refused
-  with 请稍后再试 while it cannot be read; the switch turned off while a package comes from a loopback server (no request
+  with 请稍后再试 while it cannot be read; a picture taken only when it is the file the index names, and which are wanted in what order; the switch turned off while a package comes from a loopback server (no request
   after it, nothing installed, a whole package or index that came before it dropped too); an install of what the
-  list does not have saying so; the two pages:
-  opening 商店 fetches once, search, the details and 安装, the marks, why the page does not connect and that it offers
-  nothing then, an update offered and a later host said, 已安装's enable, update, remove after its confirm, the
-  keywords saved on Enter and checked first, a step under way disabling the buttons, an update that adds permissions
-  asking first on either page, 刷新失败 over the old list, leaving the pages telling the app once, the keywords field
+  list does not have saying so; the pages:
+  opening 商店 or 已安装 fetches unless the list is fresh, search, the filter, what asks before an install, where each press leads and what is as it was left on the way back, a
+  plug-in's page with its pictures, facts and screenshots, the pages keeping their list while another is fetched,
+  a step told on its own row once, why the page does not connect and that it offers
+  nothing then, a later and an earlier host said, 已安装's groups, search, enable, update, remove after its confirm, the
+  keywords saved on Enter and checked first, a step under way disabling the buttons, an update that starts to run all
+  the time asking first on either page, one made for an earlier FinalTools offering 更新, a folder made by hand allowed, 刷新失败 over the old list, leaving the pages telling the app once, the keywords field
   following an update unless typed in, a plug-in whose state is unknown marked 状态未知 with nothing to turn on or
   off, a folder that does not load shown apart with 重新安装 or 移除 (and why not),
-  every enabled button of both pages coming to something; the centre's rail and tabs.
+  every enabled button of the pages coming to something; the centre's rail and tabs.
 - Nothing connects to a network beyond loopback servers the tests start, and nothing touches the real data folder.
 
 ## 8. The walk (by hand, a release build with `desktop-tests`)
 
 `cargo run -p ft-launcher-win --example local_store -- <folder>` writes a key pair, a signed index of one shell
-plug-in (an empty WebAssembly module) and its package into `<folder>` and serves them on a loopback port; its output
+plug-in (a program that does not answer) and its package into `<folder>` and serves them on a loopback port; its output
 names the lines for `store-test.txt`. A release build with the test feature (the only build whose key can be the
-test's) started with `--data-dir` on a folder holding that file: 设置 › 插件 › 商店 lists the plug-in, 安装 puts it
-under `plugins/<id>/`, 已安装 shows it, 停用 and 启用 move the mark, 移除… asks and removes the folder and the entry.
+test's) started with `--data-dir` on a folder holding that file: 管理中心 › 插件 › 商店 lists the plug-in, 安装 and then 安装 in the question put it
+under `plugins/<id>/`, 已安装 shows it, 启用 off and on moves the mark, 移除… asks and removes the folder and the entry.

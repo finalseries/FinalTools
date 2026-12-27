@@ -1,53 +1,106 @@
-//! The functions on the management centre's rail and the pages each holds: which exist, in what order, and under
-//! which function a page is found.
+//! The pages of the centre: which exist, which of its two sides each is on, in what groups and order the column lists
+//! them, and what of each the search at the top finds.
+//!
+//! The two sides, by one question about each thing on a page: does it change *what there is to use* (the commands, their
+//! hotkeys, the search engines, the plug-ins)? Then it is managed, in 管理中心. Or *how the program behaves*? Then it is
+//! a setting, in 设置.
 
+use ft_common::lang::{self, Lang, Text};
+use ft_common::tr;
+use ft_common::matcher::Matcher;
+use ft_common::name::IndexedName;
+use ft_common::text::Query;
 use ft_launcher_core::settings::Settings;
 
-use super::quiet;
+use super::{appearance, apps, command_hotkeys, guide, hotkeys, more, plugins, quiet};
 
-/// One icon of the rail.
+/// A side of the centre. The column shows one at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Section {
-    /// The commands the program knows, and 03's actions on what is typed or attached.
-    Commands,
-    Clipboard,
-    Plugins,
+pub enum Side {
+    Manage,
     Settings,
 }
 
+impl Side {
+    pub const ALL: [Side; 2] = [Side::Manage, Side::Settings];
+
+    /// What the chip in the top row says is open.
+    pub fn title(self) -> &'static str {
+        match self {
+            Side::Manage => tr!("管理中心", "Management center"),
+            Side::Settings => tr!("设置", "Settings"),
+        }
+    }
+
+    /// What the empty box says.
+    pub fn search(self) -> &'static str {
+        match self {
+            Side::Manage => tr!("搜索管理中心", "Search the management center"),
+            Side::Settings => tr!("搜索设置", "Search settings"),
+        }
+    }
+
+    /// The name of its pages in a search made on the other side.
+    pub fn elsewhere(self) -> &'static str {
+        match self {
+            Side::Manage => tr!("在管理中心中", "In the management center"),
+            Side::Settings => tr!("在设置中", "In Settings"),
+        }
+    }
+
+    pub fn other(self) -> Side {
+        match self {
+            Side::Manage => Side::Settings,
+            Side::Settings => Side::Manage,
+        }
+    }
+
+    pub fn sections(self) -> impl Iterator<Item = Section> {
+        Section::ALL.into_iter().filter(move |s| s.side() == self)
+    }
+}
+
+/// One group of the column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Commands,
+    Plugins,
+    /// The program in the system.
+    System,
+    /// How each of its functions behaves.
+    Functions,
+    Upkeep,
+}
+
 impl Section {
-    /// The rail's order, top to bottom.
-    pub const ALL: [Section; 4] = [Section::Commands, Section::Clipboard, Section::Plugins, Section::Settings];
+    /// The column's order, top to bottom.
+    pub const ALL: [Section; 5] = [Section::Commands, Section::Plugins, Section::System, Section::Functions, Section::Upkeep];
+
+    pub fn side(self) -> Side {
+        match self {
+            Section::Commands | Section::Plugins => Side::Manage,
+            Section::System | Section::Functions | Section::Upkeep => Side::Settings,
+        }
+    }
 
     pub fn title(self) -> &'static str {
         match self {
-            Section::Commands => ft_prefs_core::commands::text::TITLE,
-            Section::Clipboard => "剪贴板历史",
-            Section::Plugins => "插件",
-            Section::Settings => "设置",
+            Section::Commands => tr!("指令", "Commands"),
+            Section::Plugins => tr!("插件", "Plug-ins"),
+            Section::System => tr!("系统", "System"),
+            Section::Functions => tr!("功能", "Features"),
+            Section::Upkeep => tr!("维护", "Maintenance"),
         }
     }
 
-    /// The function's icon: a glyph of Segoe MDL2 Assets.
-    pub fn glyph(self) -> char {
-        match self {
-            // AllApps, Paste, Puzzle, Setting.
-            Section::Commands => '\u{E71D}',
-            Section::Clipboard => '\u{E77F}',
-            Section::Plugins => '\u{EA86}',
-            Section::Settings => '\u{E713}',
-        }
-    }
-
-    /// The function's pages, in the order of its page column; the first shows when the function is chosen.
+    /// The group's pages, in order.
     pub fn pages(self) -> &'static [PageId] {
         match self {
-            Section::Commands => &[PageId::Commands, PageId::Actions],
-            Section::Clipboard => &[PageId::Clipboard],
-            Section::Plugins => &[PageId::PluginStore, PageId::PluginsInstalled],
-            // The owner's order of 04's pages (decisions.md, K-431 and the page order), less the three found under
-            // their own function: 数据 second to last, 关于 last.
-            Section::Settings => &[PageId::General, PageId::Launcher, PageId::Appearance, PageId::Hotkeys, PageId::Quiet, PageId::Data, PageId::About],
+            Section::Commands => &[PageId::Commands, PageId::CommandHotkeys, PageId::Actions],
+            Section::Plugins => &[PageId::Apps, PageId::PluginsInstalled, PageId::PluginStore],
+            Section::System => &[PageId::General, PageId::Guide, PageId::Appearance, PageId::Hotkeys, PageId::Quiet],
+            Section::Functions => &[PageId::Launcher, PageId::ActionSettings, PageId::Clipboard, PageId::Screenshot],
+            Section::Upkeep => &[PageId::Data, PageId::About],
         }
     }
 }
@@ -59,65 +112,158 @@ pub enum PageId {
     Launcher,
     /// 04's 外观 page (REQ-412, REQ-413).
     Appearance,
-    /// 04's 快捷键 page (REQ-414 to REQ-416).
+    /// 04's 快捷键 page (REQ-414 to REQ-416): the two hotkeys that bring a window up.
     Hotkeys,
+    /// The 指令快捷键 (REQ-417 to REQ-419), a list the person keeps.
+    CommandHotkeys,
     /// 04's 免打扰 page (REQ-420 to REQ-422).
     Quiet,
     /// 02's settings (REQ-428, REQ-429), on [`super::more`].
     Clipboard,
-    /// 03's settings (REQ-430), on [`super::more`].
+    /// What 03 lets a person add and switch off (REQ-430): the built-in actions and the search engines, on
+    /// [`super::more`].
     Actions,
+    /// How 03 behaves (REQ-430): 带入时限 and 终端, on [`super::more`].
+    ActionSettings,
     /// 04's 指令 page (REQ-424 to REQ-427).
     Commands,
     /// 数据 (REQ-431, REQ-432, REQ-437), on [`super::more`].
     Data,
     /// 关于 (REQ-436), on [`super::more`].
     About,
-    /// 插件 › 商店: the plug-in store (plug-ins PR 3).
+    /// 插件 › 应用: the plug-ins that work with a service of the person's, and what they reach it through.
+    Apps,
+    /// 插件商店, which has the window to itself: from the column it is a step deeper, as 设置 is.
     PluginStore,
+    /// The store's page of one plug-in, reached from the store or from 已安装; no column lists it.
+    PluginPage,
     /// 插件 › 已安装: the installed plug-ins.
     PluginsInstalled,
+    Screenshot,
+    /// 快速设置: what the installer's last step sets, to look at again.
+    Guide,
+    /// Who uses the program: reached by the picture at the column's foot, on neither side.
+    Account,
 }
 
 impl PageId {
-    /// 04's ten pages, in the order the owner gave them.
-    pub const ALL: &'static [PageId] = &[
-        PageId::General,
-        PageId::Launcher,
-        PageId::Appearance,
-        PageId::Hotkeys,
-        PageId::Quiet,
-        PageId::Clipboard,
-        PageId::Actions,
-        PageId::Commands,
-        PageId::Data,
-        PageId::About,
-    ];
-
     pub fn title(self) -> &'static str {
         match self {
-            PageId::General => "常规",
-            PageId::Launcher => "输入窗",
-            PageId::Appearance => "外观",
-            PageId::Hotkeys => "快捷键",
-            PageId::Commands => ft_prefs_core::commands::text::TITLE,
-            PageId::Quiet => quiet::text::TITLE,
-            PageId::Clipboard => "剪贴板历史",
-            PageId::Actions => "动作",
-            PageId::Data => "数据",
-            PageId::About => "关于",
-            PageId::PluginStore => ft_plugin_store::text::STORE,
-            PageId::PluginsInstalled => ft_plugin_store::text::INSTALLED,
+            PageId::General => tr!("常规", "General"),
+            PageId::Launcher => tr!("输入窗", "Launcher"),
+            PageId::Appearance => tr!("外观", "Appearance"),
+            PageId::Hotkeys => tr!("快捷键", "Shortcuts"),
+            PageId::Commands => ft_prefs_core::commands::text::TITLE.s(),
+            PageId::Quiet => quiet::text::TITLE.s(),
+            PageId::Clipboard => tr!("剪贴板历史", "Clipboard history"),
+            PageId::Actions => tr!("动作与搜索引擎", "Actions and search"),
+            PageId::ActionSettings => tr!("动作", "Actions"),
+            PageId::CommandHotkeys => command_hotkeys::text::TITLE.s(),
+            PageId::Account => tr!("账号", "Account"),
+            PageId::Data => tr!("数据", "Data"),
+            PageId::About => tr!("关于", "About"),
+            PageId::Screenshot => tr!("截图与贴图", "Screenshots and pins"),
+            PageId::Guide => guide::text::TITLE.s(),
+            PageId::Apps => apps::text::TITLE.s(),
+            PageId::PluginStore => ft_plugin_store::text::STORE.s(),
+            PageId::PluginPage => ft_plugin_store::text::STORE_TITLE.s(),
+            PageId::PluginsInstalled => ft_plugin_store::text::INSTALLED.s(),
         }
     }
 
-    /// The function the page is found under.
-    pub fn section(self) -> Section {
+    /// The page's icon: a glyph of Segoe MDL2 Assets.
+    pub fn glyph(self) -> char {
         match self {
-            PageId::Commands | PageId::Actions => Section::Commands,
-            PageId::Clipboard => Section::Clipboard,
-            PageId::PluginStore | PageId::PluginsInstalled => Section::Plugins,
-            PageId::General | PageId::Launcher | PageId::Appearance | PageId::Hotkeys | PageId::Quiet | PageId::Data | PageId::About => Section::Settings,
+            // Devices, Search, Color, KeyboardClassic, QuietHours.
+            PageId::General => '\u{E772}',
+            PageId::Launcher => '\u{E721}',
+            // CheckList.
+            PageId::Guide => '\u{E9D5}',
+            PageId::Appearance => '\u{E790}',
+            PageId::Hotkeys => '\u{E765}',
+            PageId::Quiet => '\u{E708}',
+            // Save, Info.
+            PageId::Data => '\u{E74E}',
+            PageId::About => '\u{E946}',
+            // AllApps, Globe, LightningBolt, a keyboard key, Paste, Crop.
+            PageId::Commands => '\u{E71D}',
+            PageId::Actions => '\u{E774}',
+            PageId::ActionSettings => '\u{E945}',
+            PageId::CommandHotkeys => '\u{E92E}',
+            // Contact.
+            PageId::Account => '\u{E77B}',
+            PageId::Clipboard => '\u{E77F}',
+            PageId::Screenshot => '\u{E7A8}',
+            // Link, Shop, Puzzle.
+            PageId::Apps => '\u{E71B}',
+            PageId::PluginStore | PageId::PluginPage => '\u{E719}',
+            PageId::PluginsInstalled => '\u{EA86}',
+        }
+    }
+
+    /// What names the page to the window.
+    pub fn key(self) -> u32 {
+        self as u32
+    }
+
+    /// What is set on the page, in the words the page uses: what the search finds it by, besides its title.
+    fn words(self) -> Vec<&'static str> {
+        match self {
+            PageId::General => vec![tr!("开机启动", "Start with Windows"), tr!("托盘图标", "Tray icon"), ft_update_core::text::AUTO_CHECK.s(), ft_update_core::text::INSTALL_ON_EXIT.s(), ft_plugin_store::text::SWITCH.s()],
+            PageId::Launcher => super::launcher::LABELS.map(Text::s).to_vec(),
+            PageId::Appearance => vec![appearance::text::THEME.s(), appearance::text::ACCENT.s(), appearance::text::CUSTOM.s(), appearance::text::PINS.s(), tr!("深色", "Dark"), tr!("浅色", "Light")],
+            PageId::Hotkeys => vec![hotkeys::text::SUMMON.s(), hotkeys::text::HISTORY.s(), hotkeys::text::TAKE_BACK.s()],
+            PageId::CommandHotkeys => vec![tr!("绑定快捷键", "Bind a shortcut")],
+            PageId::Quiet => vec![quiet::text::FULLSCREEN.s(), quiet::text::LIST.s()],
+            PageId::Data => vec![more::text::DIR.s(), more::text::EXPORT.s(), more::text::IMPORT.s(), more::text::RESTORE.s(), more::text::CLEAR_USAGE.s(), more::text::CLEAR_CLIPBOARD.s(), more::text::EXPORT_NOTES.s(), more::text::CLEAR_LOG.s(), more::text::VERBOSE.s()],
+            PageId::About => vec![tr!("版本", "Version"), tr!("检查更新", "Check for updates"), tr!("许可证", "License"), more::text::NOTICES.s(), more::text::COPY_DIAGNOSTICS.s(), more::text::OPEN_LOG.s()],
+            PageId::Commands => vec![tr!("别名", "Alias"), tr!("停用指令", "Disable a command"), tr!("固定指令", "Pin a command")],
+            PageId::Actions => vec![tr!("内置动作", "Built-in actions"), more::text::ENGINES.s()],
+            PageId::ActionSettings => vec![more::text::BRING_IN.s(), more::text::TERMINAL.s()],
+            PageId::Account | PageId::PluginPage => vec![],
+            PageId::Clipboard => vec![more::text::RECORD.s(), tr!("最大条数", "Maximum items"), tr!("保留时间", "Days to keep"), more::text::TAKE.s()],
+            PageId::Screenshot => [tr!("默认截图程序", "Default screenshot app"), plugins::SHOT_SWITCH.s()].into_iter().chain(ft_shot_core::settings::Key::ALL.iter().map(|k| k.label())).collect(),
+            PageId::Apps => vec![apps::text::JOIN.s(), apps::text::COMPOSIO, apps::text::PART.s()],
+            PageId::PluginStore => vec![tr!("安装插件", "Install plug-ins"), ft_plugin_store::text::STORE_TITLE.s()],
+            PageId::Guide => vec![hotkeys::text::SUMMON.s(), guide::text::DEFAULT.s(), guide::text::PLUGINS.s(), tr!("引导", "Guide")],
+            PageId::PluginsInstalled => vec![ft_plugin_store::text::CHECK_UPDATES.s(), ft_plugin_store::text::KEYWORDS.s()],
+        }
+    }
+
+    /// Whether `q` finds the page, and what of it: empty for its title, else the first of its settings that matches. The
+    /// words of both languages find it (04's REQ-442); what is said is in the language in use.
+    pub(super) fn found(self, q: &Query, m: &mut Matcher) -> Option<&'static str> {
+        let mut hit = |name: &str| m.match_name(q, &IndexedName::new(name)).is_some();
+        let other = if lang::current() == Lang::Zh { Lang::En } else { Lang::Zh };
+        if hit(self.title()) || hit(lang::with(other, || self.title())) {
+            return Some("");
+        }
+        let there = lang::with(other, || self.words());
+        self.words().into_iter().zip(there).find(|(here, there)| hit(here) || hit(there)).map(|(here, _)| here)
+    }
+
+    /// The side the page is on; none for the account.
+    pub fn side(self) -> Option<Side> {
+        if self == PageId::PluginPage {
+            return Some(Side::Manage);
+        }
+        Section::ALL.into_iter().find(|s| s.pages().contains(&self)).map(Section::side)
+    }
+
+    /// Whether the page has the window to itself: no column, and the box is its own or none.
+    pub fn is_store(self) -> bool {
+        matches!(self, PageId::PluginStore | PageId::PluginPage)
+    }
+
+    /// How deep the page lies: 设置 and the store are opened from 管理中心, the account and a plug-in's page from either. Going deeper remembers the page
+    /// it was gone from; coming back up forgets it.
+    pub fn depth(self) -> u8 {
+        match self.side() {
+            _ if self == PageId::PluginStore => 1,
+            _ if self == PageId::PluginPage => 2,
+            Some(Side::Manage) => 0,
+            Some(Side::Settings) => 1,
+            None => 2,
         }
     }
 }
@@ -132,16 +278,59 @@ pub struct Current {
 mod tests {
     use super::*;
 
-    /// Every one of 04's ten pages is found under exactly one function, and under the function it names.
+    fn all() -> impl Iterator<Item = PageId> {
+        Section::ALL.into_iter().flat_map(|s| s.pages().iter().copied())
+    }
+
+    /// 04's REQ-442: what a page is found by works in both languages, and is said in the one in use.
     #[test]
-    fn every_page_is_found_under_one_function() {
-        for page in PageId::ALL.iter().chain([&PageId::PluginStore, &PageId::PluginsInstalled]) {
-            let holders: Vec<Section> = Section::ALL.into_iter().filter(|s| s.pages().contains(page)).collect();
-            assert_eq!(holders, [page.section()], "{page:?}");
+    fn a_page_is_found_by_its_words_in_either_language() {
+        let found = |page: PageId, typed: &str| page.found(&Query::parse(typed).expect("a text"), &mut Matcher::new());
+        for (lang, says) in [(Lang::Zh, "开机启动"), (Lang::En, "Start with Windows")] {
+            lang::with(lang, || {
+                assert_eq!((found(PageId::General, "开机启动"), found(PageId::General, "start with")), (Some(says), Some(says)));
+                assert_eq!((found(PageId::Hotkeys, "快捷键"), found(PageId::Hotkeys, "shortcuts")), (Some(""), Some("")));
+            });
         }
-        assert_eq!(Section::ALL.map(Section::title), ["指令", "剪贴板历史", "插件", "设置"]);
-        assert_eq!(Section::Settings.pages().iter().map(|p| p.title()).collect::<Vec<_>>(), ["常规", "输入窗", "外观", "快捷键", "免打扰", "数据", "关于"]);
-        assert_eq!(Section::Commands.pages().iter().map(|p| p.title()).collect::<Vec<_>>(), ["指令", "动作"]);
-        assert_eq!(Section::Plugins.pages().iter().map(|p| p.title()).collect::<Vec<_>>(), ["商店", "已安装"]);
+    }
+
+    /// 管理中心 holds what there is to use, 设置 how the program behaves; no page is in two groups, and only the account
+    /// and the page of a plug-in are in none.
+    #[test]
+    fn every_page_is_on_one_side_under_one_group() {
+        let titles = |side: Side| side.sections().map(|s| (s.title(), s.pages().iter().map(|p| p.title()).collect())).collect::<Vec<(_, Vec<_>)>>();
+        assert_eq!(titles(Side::Manage), [("指令", vec!["指令", "指令快捷键", "动作与搜索引擎"]), ("插件", vec!["应用", "已安装", "商店"])]);
+        assert_eq!(
+            titles(Side::Settings),
+            [("系统", vec!["常规", "快速设置", "外观", "快捷键", "免打扰"]), ("功能", vec!["输入窗", "动作", "剪贴板历史", "截图与贴图"]), ("维护", vec!["数据", "关于"])]
+        );
+        let mut keys: Vec<u32> = all().chain([PageId::Account, PageId::PluginPage]).map(PageId::key).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, (0..=PageId::Account.key()).collect::<Vec<_>>(), "each page once");
+        assert_eq!(PageId::Account.side(), None);
+    }
+
+    /// The search finds a page by its title and by what is set on it, by the characters or their readings as the input
+    /// window does, and says which setting it was.
+    #[test]
+    fn the_search_finds_a_page_by_its_title_or_a_setting_on_it() {
+        let mut m = Matcher::new();
+        let mut find = |text: &str| -> Vec<(PageId, &str)> {
+            let q = Query::parse(text).expect("a text");
+            all().filter_map(|p| p.found(&q, &mut m).map(|w| (p, w))).collect()
+        };
+        assert_eq!(find("外观"), [(PageId::Appearance, "")]);
+        assert!(find("kjj").contains(&(PageId::Hotkeys, "")), "the readings' initials");
+        assert!(find("开机").contains(&(PageId::General, "开机启动")));
+        assert!(find("抢回").contains(&(PageId::Hotkeys, hotkeys::text::TAKE_BACK.s())));
+        assert!(find("放大镜").contains(&(PageId::Screenshot, "放大镜")));
+        assert_eq!(find("没有这样的设置"), []);
+        for page in all() {
+            let (zh, en) = (page.title(), lang::with(Lang::En, || page.title()));
+            assert!(find(zh).contains(&(page, "")) && find(en).contains(&(page, "")), "{page:?}");
+            assert!(lang::with(Lang::En, || find(zh)).contains(&(page, "")), "{page:?}, in the other language");
+        }
+        let says = ft_plugin_store::text::CHECK_UPDATES;
+        assert!(lang::with(Lang::En, || find(says.both()[0])).contains(&(PageId::PluginsInstalled, says.both()[1])));
     }
 }

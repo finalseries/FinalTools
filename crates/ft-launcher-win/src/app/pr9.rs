@@ -59,41 +59,44 @@ const LOG: &str = "launcher.log";
 const LOG_KEPT: &str = "launcher.log.1";
 
 pub(super) mod text {
+    use ft_common::lang::Text;
+    use ft_common::{lang, trf};
+
     pub use crate::centre::more::text::{FILE_CHANGED, NOT_SAVED};
-    pub const NOT_READY: &str = "剪贴板历史还在启动，请稍后再试。";
-    pub const REMOVE_TITLE: &str = "移除剪贴板历史";
-    pub const REMOVE_OK: &str = "移除";
+    pub const NOT_READY: Text = Text::new("剪贴板历史还在启动，请稍后再试。", "The clipboard history is still starting. Try again later.");
+    pub const REMOVE_TITLE: Text = Text::new("移除剪贴板历史", "Remove clipboard history");
+    pub const REMOVE_OK: Text = Text::new("移除", "Remove");
     pub fn remove(n: usize) -> String {
-        format!("按新的设置，将移除 {n} 条剪贴板历史，移除后无法恢复。")
+        trf!(zh: ("按新的设置，将移除 {n} 条剪贴板历史，移除后无法恢复。"), en: ("With the new settings, {} will be removed from the clipboard history. This can't be undone.", lang::count(n, "item", "items")))
     }
-    pub const UNKNOWN: &str = "剪贴板历史没有在运行，无法得知会移除多少条，这项更改没有进行。";
-    pub const ENGINE_REFUSED: &str = "剪贴板历史没有接受这项更改，设置保持原样。";
-    pub const BUSY: &str = "剪贴板历史一直在变化，这项更改没有进行，请稍后再试。";
-    pub const NOT_RECORDED: &str = "没能写入 clipboard-hold.json，这项更改没有进行，请稍后再试。";
-    pub const WAITING: &str = "新的设置已保存，但会移除历史的部分暂未生效：确认“按当前设置整理历史”后才会移除。";
+    pub const UNKNOWN: Text = Text::new("剪贴板历史没有在运行，无法得知会移除多少条，这项更改没有进行。", "The clipboard history is not running, so it is not known how many items would be removed. This change was not made.");
+    pub const ENGINE_REFUSED: Text = Text::new("剪贴板历史没有接受这项更改，设置保持原样。", "The clipboard history did not accept this change. The settings stay as they were.");
+    pub const BUSY: Text = Text::new("剪贴板历史一直在变化，这项更改没有进行，请稍后再试。", "The clipboard history keeps changing, so this change was not made. Try again later.");
+    pub const NOT_RECORDED: Text = Text::new("没能写入 clipboard-hold.json，这项更改没有进行，请稍后再试。", "clipboard-hold.json could not be written, so this change was not made. Try again later.");
+    pub const WAITING: Text = Text::new("新的设置已保存，但会移除历史的部分暂未生效：确认“按当前设置整理历史”后才会移除。", "The new settings were saved, but the part that removes history is not in effect yet. It is removed only after you confirm “Clean up history to match the settings”.");
     pub fn held(n: usize) -> String {
-        format!("FinalTools：剪贴板历史的新设置会移除 {n} 条已有历史，暂未生效。到 设置 › 剪贴板历史 确认整理后才会移除。")
+        trf!(zh: ("FinalTools：剪贴板历史的新设置会移除 {n} 条已有历史，暂未生效。到 设置 › 剪贴板历史 确认整理后才会移除。"), en: ("FinalTools: the new clipboard history settings would remove {} and are not in effect yet. To remove, confirm the cleanup in Settings › Clipboard history.", lang::count(n, "existing item", "existing items")))
     }
-    pub const DEFAULTS_TITLE: &str = "恢复默认搜索引擎";
-    pub const DEFAULTS: &str = "搜索引擎列表将恢复为默认的几项，你添加或修改过的搜索引擎都会删除。";
-    pub const DEFAULTS_OK: &str = "恢复默认";
-    pub const USAGE_TITLE: &str = "清空使用历史";
-    pub const USAGE: &str = "将清空最近区和学习记录。自添条目、别名、固定的条目和各项设置都会保留。";
-    pub const LOG_TITLE: &str = "清空日志";
-    pub const LOG: &str = "将清空日志文件 launcher.log，并删除较早的 launcher.log.1。设置和数据都不受影响。";
-    pub const CLEAR_OK: &str = "清空";
-    pub const USAGE_DONE: &str = "已清空使用历史。";
+    pub const DEFAULTS_TITLE: Text = Text::new("恢复默认搜索引擎", "Restore default search engines");
+    pub const DEFAULTS: Text = Text::new("搜索引擎列表将恢复为默认的几项，你添加或修改过的搜索引擎都会删除。", "The list of search engines goes back to the default ones. All search engines you added or changed will be deleted.");
+    pub const DEFAULTS_OK: Text = Text::new("恢复默认", "Restore default");
+    pub const USAGE_TITLE: Text = Text::new("清空使用历史", "Clear usage history");
+    pub const USAGE: Text = Text::new("将清空最近区和学习记录。自添条目、别名、固定的条目和各项设置都会保留。", "This clears Recent and what was learned from your use. Items you added, aliases, pinned items and all settings are kept.");
+    pub const LOG_TITLE: Text = Text::new("清空日志", "Clear logs");
+    pub const LOG: Text = Text::new("将清空日志文件 launcher.log，并删除较早的 launcher.log.1。设置和数据都不受影响。", "This clears the log file launcher.log and deletes the older launcher.log.1. Settings and data are not affected.");
+    pub const CLEAR_OK: Text = Text::new("清空", "Clear");
+    pub const USAGE_DONE: Text = Text::new("已清空使用历史。", "The usage history was cleared.");
     pub fn clipboard_done(n: usize) -> String {
-        format!("已移除 {n} 条剪贴板历史。")
+        trf!(zh: ("已移除 {n} 条剪贴板历史。"), en: ("Removed {} from the clipboard history.", lang::count(n, "item", "items")))
     }
-    pub const CLIPBOARD_NONE: &str = "剪贴板历史不可用，没有清空。";
-    pub const CLIPBOARD_FAILED: &str = "剪贴板历史没能清空，请重试。";
-    pub const LOG_DONE: &str = "已清空日志。";
-    pub const LOG_FAILED: &str = "日志没能全部清空，请稍后重试。";
-    pub const OPEN_FAILED: &str = "无法打开文件夹。";
-    pub const COPIED: &str = "已复制诊断信息。";
-    pub const COPY_FAILED: &str = "诊断信息没能复制，请重试。";
-    pub const LICENCE: &str = "MIT OR Apache-2.0";
+    pub const CLIPBOARD_NONE: Text = Text::new("剪贴板历史不可用，没有清空。", "The clipboard history is not available. Nothing was cleared.");
+    pub const CLIPBOARD_FAILED: Text = Text::new("剪贴板历史没能清空，请重试。", "The clipboard history could not be cleared. Try again.");
+    pub const LOG_DONE: Text = Text::new("已清空日志。", "The logs were cleared.");
+    pub const LOG_FAILED: Text = Text::new("日志没能全部清空，请稍后重试。", "Not all logs could be cleared. Try again later.");
+    pub const OPEN_FAILED: Text = Text::new("无法打开文件夹。", "Could not open the folder.");
+    pub const COPIED: Text = Text::new("已复制诊断信息。", "The diagnostics were copied.");
+    pub const COPY_FAILED: Text = Text::new("诊断信息没能复制，请重试。", "The diagnostics could not be copied. Try again.");
+    pub const LICENCE: &str = env!("CARGO_PKG_LICENSE");
 }
 
 /// The third-party notices `build.rs` wrote (D13).
@@ -231,7 +234,7 @@ impl Host for App {
     }
 
     fn ask(&mut self, n: usize) -> bool {
-        confirm(text::REMOVE_TITLE, &text::remove(n), text::REMOVE_OK)
+        confirm(text::REMOVE_TITLE.s(), &text::remove(n), text::REMOVE_OK.s())
     }
 
     fn apply_if(&mut self, s: ClipSettings, agreed: usize) -> Option<Result<(), usize>> {
@@ -375,7 +378,7 @@ pub(crate) fn apply_agreed(new: ClipSettings, count: usize) -> Agreed {
             self.app.tell(n)
         }
     }
-    let Some(base) = super::with(|a| a.clip) else { return Agreed::NotDone(text::NOT_SAVED) };
+    let Some(base) = super::with(|a| a.clip) else { return Agreed::NotDone(text::NOT_SAVED.s()) };
     let mut host = NoAsk { app: App::now(), moved: None };
     IN_CHANGE.with(|c| c.set(true));
     let out = cliphold::change(&mut host, base, |_| new, false, Some(count));
@@ -383,10 +386,10 @@ pub(crate) fn apply_agreed(new: ClipSettings, count: usize) -> Agreed {
     more::refresh();
     match out {
         Outcome::Applied(_) | Outcome::Same => Agreed::Applied,
-        Outcome::Cancelled => host.moved.map_or(Agreed::NotDone(text::BUSY), Agreed::Recount),
-        Outcome::Stale => Agreed::NotDone(text::FILE_CHANGED),
+        Outcome::Cancelled => host.moved.map_or(Agreed::NotDone(text::BUSY.s()), Agreed::Recount),
+        Outcome::Stale => Agreed::NotDone(text::FILE_CHANGED.s()),
         Outcome::NotDone(why) => Agreed::NotDone(not_done_text(why)),
-        Outcome::Waiting => Agreed::NotDone(text::WAITING),
+        Outcome::Waiting => Agreed::NotDone(text::WAITING.s()),
     }
 }
 
@@ -406,12 +409,12 @@ pub(crate) enum Agreed {
 
 fn not_done_text(why: NotDone) -> &'static str {
     match why {
-        NotDone::Unknown if super::with(|a| a.engine_start.is_some()).unwrap_or(false) => text::NOT_READY,
-        NotDone::Unknown => text::UNKNOWN,
-        NotDone::Refused => text::ENGINE_REFUSED,
-        NotDone::NotSaved => text::NOT_SAVED,
-        NotDone::Busy => text::BUSY,
-        NotDone::NotRecorded => text::NOT_RECORDED,
+        NotDone::Unknown if super::with(|a| a.engine_start.is_some()).unwrap_or(false) => text::NOT_READY.s(),
+        NotDone::Unknown => text::UNKNOWN.s(),
+        NotDone::Refused => text::ENGINE_REFUSED.s(),
+        NotDone::NotSaved => text::NOT_SAVED.s(),
+        NotDone::Busy => text::BUSY.s(),
+        NotDone::NotRecorded => text::NOT_RECORDED.s(),
     }
 }
 
@@ -428,6 +431,7 @@ pub(super) fn install() {
         copy_diagnostics,
         about,
         backup,
+        export_notes: || super::notes::export_all(dialog_parts().0).map(str::to_string),
         update_current: super::update::current,
         update_act: super::update::act,
     });
@@ -557,7 +561,7 @@ fn actions_apply(edit: &ActionsEdit, base: &ActionSettings) -> Done<ActionSettin
     if next == current {
         return Done::Same(current);
     }
-    if *edit == ActionsEdit::DefaultEngines && !confirm(text::DEFAULTS_TITLE, text::DEFAULTS, text::DEFAULTS_OK) {
+    if *edit == ActionsEdit::DefaultEngines && !confirm(text::DEFAULTS_TITLE.s(), text::DEFAULTS.s(), text::DEFAULTS_OK.s()) {
         return Done::Cancelled(now());
     }
     let base = base.clone();
@@ -587,7 +591,8 @@ fn clip_readouts() -> Option<(ClipCounts, u64, u64)> {
 }
 
 fn counts(clip: Option<ClipCounts>) -> Option<Counts> {
-    super::with(|a| Counts::of(a.session.user(), &a.prefs, a.session.action_settings(), clip))
+    let notes = super::notes::facts().map(|n| n.counts);
+    super::with(|a| Counts::of(a.session.user(), &a.prefs, a.session.action_settings(), clip, notes))
 }
 
 fn data_current() -> DataNow {
@@ -601,11 +606,15 @@ fn data_current() -> DataNow {
         + size_of(&dir.join(ft_launcher_core::persist::USER_DATA_FILE)).saturating_sub(usage);
     let logs: Vec<PathBuf> = [LOG, LOG_KEPT].iter().map(|n| dir.join(n)).filter(|p| p.is_file()).collect();
     let log_bytes: u64 = logs.iter().map(|p| size_of(p)).sum();
+    let notes = super::notes::facts();
+    super::notes::count_size();
     DataNow {
         dir: dir.display().to_string(),
         settings: readout::settings(&c, files),
         usage: readout::usage(&c, usage),
         clipboard: readout::clipboard(clip),
+        notes: readout::notes(c.notes, notes.and_then(|n| n.size)),
+        exporting_notes: notes.map(|n| n.exporting),
         log: readout::log(logs.len(), log_bytes),
         verbose: super::with(|a| a.prefs.verbose_log).unwrap_or(false),
     }
@@ -627,7 +636,7 @@ pub(super) fn clear_log(dir: &Path) -> std::io::Result<()> {
 fn clear(what: Clearing) -> (String, bool) {
     match what {
         Clearing::Usage => {
-            if !confirm(text::USAGE_TITLE, text::USAGE, text::CLEAR_OK) {
+            if !confirm(text::USAGE_TITLE.s(), text::USAGE.s(), text::CLEAR_OK.s()) {
                 return (String::new(), false);
             }
             // 01's REQ-58, as its window menu's 清空历史 does.
@@ -642,7 +651,7 @@ fn clear(what: Clearing) -> (String, bool) {
             let (owner, dpi, font) = dialog_parts();
             #[cfg(feature = "desktop-tests")]
             {
-                super::with(|a| a.dialog_open = Some("清空剪贴板历史".to_string()));
+                super::with(|a| a.dialog_open = Some(ft_common::tr!("清空剪贴板历史", "Clear clipboard history").to_string()));
                 super::write_test_state();
             }
             // 02's own dialog: pinned items stay unless 同时移除置顶项 is ticked.
@@ -667,7 +676,7 @@ fn clear(what: Clearing) -> (String, bool) {
             }
         }
         Clearing::Log => {
-            if !confirm(text::LOG_TITLE, text::LOG, text::CLEAR_OK) {
+            if !confirm(text::LOG_TITLE.s(), text::LOG.s(), text::CLEAR_OK.s()) {
                 return (String::new(), false);
             }
             let Some(dir) = data_dir() else { return (text::LOG_FAILED.to_string(), false) };
@@ -979,12 +988,12 @@ mod tests {
         std::fs::create_dir_all(ft_clip_win::store::clipboard_dir(&d)).unwrap();
         let old = Record { applied: Limits { max_items: 3, ..Limits::MAX }, told: None };
         assert!(write_record(&d, old));
-        // The write goes through `clipboard-hold.json.tmp`; a folder there makes it fail.
-        let tmp = record_file(&d).with_extension("json.tmp");
-        std::fs::create_dir_all(&tmp).unwrap();
+        // With no name left for the new file the write fails.
+        let blocked = || ft_win_common::files::temps(&record_file(&d)).collect::<Vec<_>>();
+        blocked().iter().for_each(|t| std::fs::create_dir(t).unwrap());
         assert!(!write_record(&d, Record { applied: Limits::MAX, told: None }));
         assert!(!record_file(&d).exists(), "the older record is removed");
-        std::fs::remove_dir_all(&tmp).unwrap();
+        blocked().iter().for_each(|t| std::fs::remove_dir(t).unwrap());
         let ten = ClipSettings { max_items: 10, ..ClipSettings::default() };
         hold_from(&d, &[]);
         assert_eq!(engine_view(ten), Limits::MAX.on(ten), "unknown over a history: the maxima");
@@ -993,7 +1002,8 @@ mod tests {
 
     #[test]
     fn the_notices_list_packages_and_hold_their_texts() {
-        assert!(NOTICES.starts_with("第三方组件许可声明"), "{}", &NOTICES[..NOTICES.len().min(200)]);
-        assert!(NOTICES.contains("windows "), "the windows crate is listed");
+        let list: Vec<&str> = NOTICES.lines().take_while(|l| !l.is_empty()).collect();
+        assert!(list.iter().any(|l| l.starts_with("windows 0.") && l.ends_with(": MIT OR Apache-2.0")), "{list:?}");
+        assert!(list.iter().all(|l| l.is_ascii()), "what this program writes itself has no language");
     }
 }

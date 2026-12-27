@@ -1,7 +1,8 @@
 //! What the launcher window opens over itself: popup menus, the alias prompt and the system file dialogs. Each
 //! runs a modal loop; the caller holds no borrow of the app state across these calls.
 
-use std::cell::Cell;
+use ft_common::{tr, trf};
+use std::cell::{Cell, RefCell};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -11,9 +12,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::Ime::{ImmAssociateContext, HIMC};
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VIRTUAL_KEY, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
-    SIGDN_FILESYSPATH,
+    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+    FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Controls::BST_CHECKED;
 use windows::Win32::UI::WindowsAndMessaging::{
     IsDialogMessageW, BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, DC_HASDEFID, DM_GETDEFID, HMENU, WM_COMMAND, WS_TABSTOP,
@@ -22,17 +24,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, PostMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetMenuDefaultItem, ShowWindow, TrackPopupMenuEx, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, IDC_ARROW, MSG, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, IDC_ARROW, MSG, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TPM_TOPALIGN, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_KEYDOWN, WM_NULL, WM_SETFONT,
     WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
+use crate::menu_frame::{fill_round, mix, Frame};
 use crate::theme::{Palette, Rgb};
 use crate::util::{log, take_co_string};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetDC, MonitorFromPoint, RedrawWindow, ReleaseDC, SelectObject,
+    CreateFontIndirectW, CreateSolidBrush, DeleteObject, CLEARTYPE_QUALITY, DrawTextW, FillRect, GetDC, MonitorFromPoint, RedrawWindow, ReleaseDC, SelectObject,
     SetBkColor, SetBkMode, SetTextColor, BACKGROUND_MODE, CLR_INVALID, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, LOGFONTW,
     MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, TRANSPARENT, DT_WORDBREAK,
 };
@@ -99,36 +102,79 @@ pub fn ours(hwnd: HWND) -> bool {
 }
 
 /// A window of FinalTools that counts as this program for 01's REQ-02 and REQ-03 and as "not an origin": every
-/// window of the process except the settings window once it is up (04-preferences' D9).
+/// window of the process except the settings window once it is up (04-preferences' D9), and the notes' window as well,
+/// which a history item can be pasted into (02's REQ-287).
 pub fn counts_as_ours(hwnd: HWND) -> bool {
-    ours(hwnd) && !crate::centre::is_other(hwnd)
+    ours(hwnd) && !works_like_another(hwnd)
 }
 
-/// Shows a popup menu at a screen point and returns the index of the chosen label.
-pub fn track_menu(owner: HWND, labels: &[String], at: POINT) -> Option<usize> {
+/// Whether a window is one of FinalTools that the person works in as in another program's: the settings window or the notes'
+/// window, once it is up.
+pub fn works_like_another(hwnd: HWND) -> bool {
+    crate::centre::is_other(hwnd) || crate::app::notes_is_other(hwnd)
+}
+
+/// Which corner of a menu stands where it is shown; the system moves it where the screen has no room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Corner {
+    TopLeft,
+    BottomLeft,
+    BottomRight,
+}
+
+/// Shows a popup menu at a screen point and returns the index of the chosen entry, separators counted.
+pub fn track_menu(owner: HWND, entries: &[MenuEntry], at: POINT) -> Option<usize> {
+    track_menu_from(owner, entries, at, Corner::TopLeft)
+}
+
+/// [`track_menu`] with this corner of the menu at the point.
+pub fn track_menu_from(owner: HWND, entries: &[MenuEntry], at: POINT, corner: Corner) -> Option<usize> {
     let _modal = Modal::enter();
     // SAFETY: a menu created, shown and destroyed here; the owner is our window.
     unsafe {
         // The item data is declared before the guard, so it is dropped after it: it outlives the menu that points
         // into it on every way out.
-        let mut items: Vec<MenuItemData> = labels.iter().map(|l| MenuItemData::item(l, false)).collect();
+        let mut items: Vec<MenuItemData> = entries.iter().map(MenuItemData::of).collect();
         // R14: the guard owns the menu from its creation, so every early return destroys it.
         let mut guard = MenuGuard::new(CreatePopupMenu().ok()?);
         guard.fill(&mut items, menu_look(at)?);
         let menu = guard.menu;
         let _ = SetForegroundWindow(owner);
-        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN;
+        let corner = match corner {
+            Corner::TopLeft => TPM_LEFTALIGN | TPM_TOPALIGN,
+            Corner::BottomLeft => TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            Corner::BottomRight => TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
+        };
+        let flags = TPM_RETURNCMD | TPM_RIGHTBUTTON | corner;
         let cmd = TrackPopupMenuEx(menu, flags.0, at.x, at.y, owner, None).0;
         let _ = PostMessageW(Some(owner), WM_NULL, WPARAM(0), LPARAM(0));
-        usize::try_from(cmd).ok().filter(|&c| c >= 1 && c <= labels.len()).map(|c| c - 1)
+        usize::try_from(cmd).ok().filter(|&c| c >= 1 && c <= entries.len()).map(|c| c - 1)
     }
 }
 
-/// An entry of the tray menu (04-preferences' REQ-411).
+/// An entry of a menu of ours. `glyph` is of Segoe MDL2 Assets, before the label; the labels of a menu line up when any entry
+/// has one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MenuEntry {
-    Item { label: String, default: bool },
+    Item { label: String, glyph: Option<char>, default: bool },
     Separator,
+}
+
+impl MenuEntry {
+    pub fn plain(label: impl Into<String>) -> MenuEntry {
+        MenuEntry::Item { label: label.into(), glyph: None, default: false }
+    }
+
+    pub fn with_glyph(label: impl Into<String>, glyph: char) -> MenuEntry {
+        MenuEntry::Item { label: label.into(), glyph: Some(glyph), default: false }
+    }
+
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            MenuEntry::Item { label, .. } => Some(label),
+            MenuEntry::Separator => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,13 +199,7 @@ pub fn track_menu_entries(owner: HWND, entries: &[MenuEntry], at: POINT) -> Menu
         }
         // The item data is declared before the guard, so it is dropped after it: it outlives the menu that points
         // into it on every way out.
-        let mut items: Vec<MenuItemData> = entries
-            .iter()
-            .map(|e| match e {
-                MenuEntry::Item { label, default } => MenuItemData::item(label, *default),
-                MenuEntry::Separator => MenuItemData::separator(),
-            })
-            .collect();
+        let mut items: Vec<MenuItemData> = entries.iter().map(MenuItemData::of).collect();
         let Ok(menu) = CreatePopupMenu() else { return MenuResult::Dismissed };
         let mut guard = MenuGuard::new(menu);
         let Some(look) = menu_look(at) else { return MenuResult::Dismissed };
@@ -179,6 +219,15 @@ pub fn track_menu_entries(owner: HWND, entries: &[MenuEntry], at: POINT) -> Menu
 
 /// The system file or folder dialog, owned by the launcher window.
 pub fn pick_path(owner: HWND, folder: bool) -> Option<String> {
+    pick(owner, folder, if folder { tr!("添加文件夹", "Add a folder") } else { tr!("添加文件", "Add files") })
+}
+
+/// [`pick_path`] for a folder that something goes to; `title` says what.
+pub fn pick_folder(owner: HWND, title: &str) -> Option<String> {
+    pick(owner, true, title)
+}
+
+fn pick(owner: HWND, folder: bool, title: &str) -> Option<String> {
     let _modal = Modal::enter();
     // SAFETY: COM calls on a dialog created here; the returned string is freed by `take_co_string`.
     unsafe {
@@ -187,7 +236,7 @@ pub fn pick_path(owner: HWND, folder: bool) -> Option<String> {
         o |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
         o |= if folder { FOS_PICKFOLDERS } else { FOS_FILEMUSTEXIST };
         d.SetOptions(o).ok()?;
-        let _ = d.SetTitle(if folder { w!("添加文件夹") } else { w!("添加文件") });
+        let _ = d.SetTitle(&HSTRING::from(title));
         d.Show(Some(owner)).ok()?;
         let item = d.GetResult().ok()?;
         let path = take_co_string(item.GetDisplayName(SIGDN_FILESYSPATH).ok()?);
@@ -248,8 +297,9 @@ impl PickedItems for ShellItems {
 }
 
 /// The system file dialog with several files allowed, owned by `owner` (04-preferences' 添加文件…); folders stay one
-/// per pick through [`pick_path`]. A cancel gives an empty pick.
-pub fn pick_files(owner: HWND) -> Picked {
+/// per pick through [`pick_path`]. `shows` is what it lists at first: a name for it and its patterns, as `*.png;*.jpg`.
+/// A cancel gives an empty pick.
+pub fn pick_files(owner: HWND, title: &str, shows: Option<(&str, &str)>) -> Picked {
     let _modal = Modal::enter();
     // SAFETY: COM calls on a dialog created here.
     let results = unsafe {
@@ -257,12 +307,37 @@ pub fn pick_files(owner: HWND) -> Picked {
             let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
             let o = d.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT;
             d.SetOptions(o).ok()?;
-            let _ = d.SetTitle(w!("添加文件"));
+            let _ = d.SetTitle(&HSTRING::from(title));
+            if let Some((name, patterns)) = shows {
+                let (name, patterns) = (HSTRING::from(name), HSTRING::from(patterns));
+                let all = COMDLG_FILTERSPEC { pszName: ft_common::wtr!("所有文件", "All files"), pszSpec: w!("*.*") };
+                let _ = d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(patterns.as_ptr()) }, all]);
+            }
             d.Show(Some(owner)).ok()?;
             d.GetResults().ok()
         })()
     };
     collect_picked(results.map(ShellItems).as_ref().map(|r| r as &dyn PickedItems))
+}
+
+/// The system's save dialog, owned by `owner`: a file named `name` at first, of the one kind `kind` whose extension is
+/// `extension`. It asks before a file that is there is replaced. `None` when the person cancelled.
+pub fn save_file(owner: HWND, title: &str, name: &str, kind: &str, extension: &str) -> Option<String> {
+    let _modal = Modal::enter();
+    let pattern = HSTRING::from(format!("*.{extension}"));
+    let (title, name, kind, extension) = (HSTRING::from(title), HSTRING::from(name), HSTRING::from(kind), HSTRING::from(extension));
+    // SAFETY: COM calls on a dialog created here; the strings outlive it, and the returned one is freed by `take_co_string`.
+    unsafe {
+        let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        d.SetOptions(d.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT).ok()?;
+        let _ = d.SetTitle(&title);
+        let _ = d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(kind.as_ptr()), pszSpec: PCWSTR(pattern.as_ptr()) }]);
+        let _ = d.SetDefaultExtension(&extension);
+        let _ = d.SetFileName(&name);
+        d.Show(Some(owner)).ok()?;
+        let path = take_co_string(d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?);
+        (!path.is_empty()).then_some(path)
+    }
 }
 
 unsafe extern "system" fn prompt_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -345,7 +420,7 @@ pub fn ask_alias(owner: HWND, name: &str, dpi: u32, font: HFONT, detach_input_me
         let prompt = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             &HSTRING::from(PROMPT_CLASS),
-            w!("添加别名"),
+            ft_common::wtr!("添加别名", "Add alias"),
             WS_POPUP | WS_BORDER,
             owner_rect.left,
             owner_rect.top + px(56),
@@ -360,7 +435,7 @@ pub fn ask_alias(owner: HWND, name: &str, dpi: u32, font: HFONT, detach_input_me
         // Destroys the prompt and its children on every way out, early ones included.
         let _prompt_guard = DestroyOnDrop(prompt);
         let _open = OpenPrompt::set(prompt);
-        let label = HSTRING::from(format!("为「{name}」添加别名（Enter 确认，Esc 取消）"));
+        let label = HSTRING::from(trf!("为「{name}」添加别名（Enter 确认，Esc 取消）", "Add an alias for “{name}” (Enter to confirm, Esc to cancel)"));
         let label_w = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), &label, WS_CHILD | WS_VISIBLE, px(12), px(10), w - px(24), px(28), Some(prompt), None, Some(instance), None).ok();
         let edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -424,9 +499,9 @@ const ID_PINNED_TOO: usize = 3;
 /// cancels unless 清空 has the focus; Esc cancels, and so does activating another application. `scope` names what is
 /// cleared. `Some(pinned_too)` when confirmed.
 pub fn ask_clear(owner: HWND, scope: &str, dpi: u32, font: HFONT) -> Option<bool> {
-    // 400 wide, so the sentence (18 characters of the 20 DIP font, 360 DIP) stands on the label's one line.
-    let label = format!("{scope}？置顶的条目默认保留。");
-    ask("清空剪贴板历史", &label, Some("同时移除置顶项"), "清空", owner, dpi, font)
+    // 400 wide, so the Chinese sentence (18 characters of the 20 DIP font, 360 DIP) stands on the label's one line.
+    let label = trf!("{scope}？置顶的条目默认保留。", "{scope}? Pinned items are kept unless you choose otherwise.");
+    ask(tr!("清空剪贴板历史", "Clear clipboard history"), &label, Some(tr!("同时移除置顶项", "Also remove pinned items")), tr!("清空", "Clear"), owner, dpi, font)
 }
 
 /// 04-preferences' confirm step (SAFE-404, REQ-429, REQ-432): `text`, then `ok` and 取消, 取消 the default and
@@ -449,16 +524,7 @@ fn ask(title: &str, label: &str, check: Option<&str>, ok: &str, owner: HWND, dpi
         let mut owner_rect = RECT::default();
         let _ = GetWindowRect(owner, &mut owner_rect);
         let w = px(400);
-        // The clear dialog keeps 02's layout exactly: a one-line label 28 high, the check box at 48 and a height of
-        // 156, each scaled on its own as on main. A confirm's label is measured, so a longer text wraps inside the
-        // dialog.
-        let (label_h, h) = match check {
-            Some(_) => (px(28), px(156)),
-            None => {
-                let l = label_height(label, w - px(24), font).max(px(28));
-                (l, px(12) + l + px(8) + px(32) + px(20))
-            }
-        };
+        let Places { label_h, check_y, ok_w: ok_wide, h } = places(label, check.is_some(), ok, w, dpi, font);
         let x = owner_rect.left + ((owner_rect.right - owner_rect.left) - w) / 2;
         let dialog = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -483,11 +549,11 @@ fn ask(title: &str, label: &str, check: Option<&str>, ok: &str, owner: HWND, dpi
         // A label shows `&&` as `&` and would take a single one for an access key.
         let label_w = child(w!("STATIC"), &HSTRING::from(label.replace('&', "&&")), WINDOW_STYLE(0), px(12), px(12), w - px(24), label_h, 0);
         let check_w = match check {
-            Some(text) => Some(child(w!("BUTTON"), &HSTRING::from(text), WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), px(12), px(48), w - px(24), px(28), ID_PINNED_TOO)?),
+            Some(text) => Some(child(w!("BUTTON"), &HSTRING::from(text), WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32), px(12), check_y, w - px(24), px(28), ID_PINNED_TOO)?),
             None => None,
         };
-        let ok_w = child(w!("BUTTON"), &HSTRING::from(ok), WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), w - px(196), h - px(52), px(88), px(32), ID_OK);
-        let cancel = child(w!("BUTTON"), &HSTRING::from("取消"), WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), w - px(100), h - px(52), px(88), px(32), ID_CANCEL)?;
+        let ok_w = child(w!("BUTTON"), &HSTRING::from(ok), WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), w - px(108) - ok_wide, h - px(52), ok_wide, px(32), ID_OK);
+        let cancel = child(w!("BUTTON"), &HSTRING::from(tr!("取消", "Cancel")), WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), w - px(100), h - px(52), px(88), px(32), ID_CANCEL)?;
         for c in [label_w, check_w, ok_w, Some(cancel)].into_iter().flatten() {
             SendMessageW(c, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         }
@@ -516,6 +582,29 @@ fn ask(title: &str, label: &str, check: Option<&str>, ok: &str, owner: HWND, dpi
         };
         let checked = check_w.is_some_and(|c| SendMessageW(c, BM_GETCHECK, None, None).0 == BST_CHECKED.0 as isize);
         confirmed.then_some(checked)
+    }
+}
+
+/// What of [`ask`]'s dialog goes by its texts.
+struct Places {
+    label_h: i32,
+    check_y: i32,
+    ok_w: i32,
+    h: i32,
+}
+
+/// With a label of one line the clear dialog has 02's layout exactly: the label 28 high, the check box at 48 and a
+/// height of 156, each scaled on its own. A longer label wraps inside the dialog and moves what is below it, and a
+/// button with a longer text than 88 holds is as wide as that takes.
+fn places(label: &str, check: bool, ok: &str, w: i32, dpi: u32, font: HFONT) -> Places {
+    let px = |dip: i32| dip * dpi as i32 / 96;
+    let label_h = label_height(label, w - px(24), font).max(px(28));
+    let ok: Vec<u16> = ok.encode_utf16().collect();
+    Places {
+        label_h,
+        check_y: px(48) + label_h - px(28),
+        ok_w: (text_size(&ok, font).0 + px(24)).max(px(88)),
+        h: if check { px(156) + label_h - px(28) } else { px(12) + label_h + px(8) + px(32) + px(20) },
     }
 }
 
@@ -555,6 +644,9 @@ thread_local! {
     /// The palette menus and prompts open in, and the colour of disabled menu items (R3: `secondary` in the two
     /// shades, `COLOR_GRAYTEXT` under high contrast): set by the app before the message loop and on every change.
     static LOOK: Cell<Option<(Palette, Rgb)>> = const { Cell::new(None) };
+    /// Whether that palette is the system's high contrast one: its two selection colours mark the item chosen in a menu then,
+    /// and nothing is mixed.
+    static HIGH_CONTRAST: Cell<bool> = const { Cell::new(false) };
     /// The prompts' background brush, made from [`LOOK`]; replaced with it.
     static PROMPT_BRUSH: Cell<HBRUSH> = const { Cell::new(HBRUSH(std::ptr::null_mut())) };
     /// R15: the prompt open now (the alias prompt or the clear dialog), so a palette change can redraw it.
@@ -567,8 +659,9 @@ thread_local! {
 
 /// The palette changed: a tracked menu of ours is ended (R6, `EndMenu`), later menus open in the new palette and an
 /// open prompt redraws in it (R15).
-pub fn palette_changed(p: Palette, disabled: Rgb) {
+pub fn palette_changed(p: Palette, disabled: Rgb, high_contrast: bool) {
     LOOK.with(|l| l.set(Some((p, disabled))));
+    HIGH_CONTRAST.with(|h| h.set(high_contrast));
     // SAFETY: a brush the prompts use; the old one is deleted once the new one is in place.
     unsafe {
         let brush = CreateSolidBrush(p.background.colorref());
@@ -578,17 +671,27 @@ pub fn palette_changed(p: Palette, disabled: Rgb) {
         }
     }
     // R6: a menu tracked now was opened in the old palette; it ends, and the next one opens in the new one.
-    if MENU_LOOK.with(|l| l.get()).is_some() {
-        // SAFETY: ends this thread's active menu, the one tracked by `track_menu` or `track_menu_entries`.
-        let ended = unsafe { EndMenu() }.is_ok();
-        log(&format!("menu: ended by a change of the look ({})", if ended { "done" } else { "refused" }));
-    }
+    end_menu("look");
     let prompt = OPEN_PROMPT.with(|o| o.get());
     if !prompt.is_invalid() {
         // SAFETY: repainting our own open prompt and its children.
         unsafe {
             let _ = RedrawWindow(Some(prompt), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
         }
+    }
+}
+
+/// The language of the interface changed (04's REQ-442): a tracked menu of ours is ended, as by a change of the palette. A
+/// prompt that is open asks what it was opened to ask, in the words it began with.
+pub fn language_changed() {
+    end_menu("language");
+}
+
+fn end_menu(changed: &str) {
+    if MENU_LOOK.with(|l| l.get()).is_some() {
+        // SAFETY: ends this thread's active menu, the one tracked by `track_menu` or `track_menu_entries`.
+        let ended = unsafe { EndMenu() }.is_ok();
+        log(&format!("menu: ended by a change of the {changed} ({})", if ended { "done" } else { "refused" }));
     }
 }
 
@@ -625,13 +728,14 @@ struct MenuItemData {
     /// item menu writes `"{name}\t{key}"` [app.rs:2694].
     name: Vec<u16>,
     shortcut: Vec<u16>,
+    glyph: Option<char>,
     /// Measured and drawn with the look's bold font (`MEASUREITEMSTRUCT` has no item state, so the measure reads it
     /// here).
     default: bool,
     separator: bool,
 }
 
-/// The palette, the two fonts, the background brush and the DPI a menu was opened with: one snapshot for its life.
+/// The palette, the three fonts, the background brush and the DPI a menu was opened with: one snapshot for its life.
 /// The fonts come from `SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, …, dpi)` at `dpi` (R14, S8).
 #[derive(Clone, Copy)]
 struct MenuLook {
@@ -639,16 +743,29 @@ struct MenuLook {
     disabled: Rgb,
     font: HFONT,
     bold: HFONT,
+    glyphs: HFONT,
     brush: HBRUSH,
     dpi: u32,
+    high_contrast: bool,
+    /// Room is left for a glyph before every label.
+    has_glyphs: bool,
 }
 
 thread_local! {
     /// The look of the menu tracked now; `None` outside a menu.
     static MENU_LOOK: Cell<Option<MenuLook>> = const { Cell::new(None) };
+    /// The window of that menu, from its first drawing on.
+    static MENU_FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
 }
 
 impl MenuItemData {
+    fn of(entry: &MenuEntry) -> MenuItemData {
+        match entry {
+            MenuEntry::Item { label, glyph, default } => MenuItemData { glyph: *glyph, ..MenuItemData::item(label, *default) },
+            MenuEntry::Separator => MenuItemData::separator(),
+        }
+    }
+
     fn item(label: &str, default: bool) -> MenuItemData {
         let (name, shortcut) = split_label(label);
         let mut whole: Vec<u16> = label.encode_utf16().collect();
@@ -659,6 +776,7 @@ impl MenuItemData {
             label: whole,
             name: name.encode_utf16().collect(),
             shortcut: shortcut.encode_utf16().collect(),
+            glyph: None,
             default,
             separator: false,
         };
@@ -668,7 +786,7 @@ impl MenuItemData {
     }
 
     fn separator() -> MenuItemData {
-        MenuItemData { msaa: MSAAMENUINFO::default(), label: Vec::new(), name: Vec::new(), shortcut: Vec::new(), default: false, separator: true }
+        MenuItemData { msaa: MSAAMENUINFO::default(), label: Vec::new(), name: Vec::new(), shortcut: Vec::new(), glyph: None, default: false, separator: true }
     }
 }
 
@@ -697,8 +815,14 @@ fn menu_look(at: POINT) -> Option<MenuLook> {
         let font = CreateFontIndirectW(&lf);
         lf.lfWeight = 700;
         let bold = CreateFontIndirectW(&lf);
+        let mut lf = LOGFONTW { lfHeight: -px_at(GLYPH_DIP, dpi), lfQuality: CLEARTYPE_QUALITY, ..Default::default() };
+        for (to, from) in lf.lfFaceName.iter_mut().zip(ft_ui::theme::GLYPH_FONT.encode_utf16()) {
+            *to = from;
+        }
+        let glyphs = CreateFontIndirectW(&lf);
         let brush = CreateSolidBrush(palette.background.colorref());
-        Some(MenuLook { palette, disabled, font, bold, brush, dpi })
+        let high_contrast = HIGH_CONTRAST.with(|h| h.get());
+        Some(MenuLook { palette, disabled, font, bold, glyphs, brush, dpi, high_contrast, has_glyphs: false })
     }
 }
 
@@ -708,8 +832,8 @@ fn px_at(v: i32, dpi: u32) -> i32 {
     i32::try_from(if v >= 0 { (v + 48) / 96 } else { (v - 48) / 96 }).unwrap_or(0)
 }
 
-/// R14: owns a popup menu from `CreatePopupMenu` on. Its drop destroys the menu, then deletes the look's three GDI
-/// objects (font, bold font, brush) and clears [`MENU_LOOK`]; the item data it holds outlives the menu.
+/// R14: owns a popup menu from `CreatePopupMenu` on. Its drop destroys the menu, then deletes the look's GDI
+/// objects (three fonts and the brush) and clears [`MENU_LOOK`]; the item data it holds outlives the menu.
 struct MenuGuard {
     menu: HMENU,
     look: Option<MenuLook>,
@@ -723,6 +847,7 @@ impl MenuGuard {
     /// Appends `items` as owner-drawn items pointing into `items` (ids from 1; separators with no id), sets the
     /// menu's background brush (`MIM_BACKGROUND`) and holds `look` for the measure and draw calls.
     fn fill(&mut self, items: &mut [MenuItemData], look: MenuLook) {
+        let look = MenuLook { has_glyphs: items.iter().any(|i| i.glyph.is_some()), ..look };
         self.look = Some(look);
         MENU_LOOK.with(|l| l.set(Some(look)));
         for (i, item) in items.iter_mut().enumerate() {
@@ -754,12 +879,14 @@ impl MenuGuard {
 impl Drop for MenuGuard {
     fn drop(&mut self) {
         MENU_LOOK.with(|l| l.set(None));
+        drop(MENU_FRAME.with(|f| f.borrow_mut().take()));
         // SAFETY: our own menu, destroyed once; then the objects only it used.
         unsafe {
             let _ = DestroyMenu(self.menu);
             if let Some(l) = self.look {
                 let _ = DeleteObject(l.font.into());
                 let _ = DeleteObject(l.bold.into());
+                let _ = DeleteObject(l.glyphs.into());
                 let _ = DeleteObject(l.brush.into());
             }
         }
@@ -785,17 +912,28 @@ pub fn measure_menu_item(m: &mut MEASUREITEMSTRUCT) -> bool {
     let (nw, nh) = text_size(&data.name, font);
     let (sw, _) = if data.shortcut.is_empty() { (0, 0) } else { text_size(&data.shortcut, font) };
     let gap = if data.shortcut.is_empty() { 0 } else { s(SHORTCUT_GAP_DIP) };
-    m.itemWidth = u32::try_from(2 * s(ITEM_PAD_DIP) + nw + gap + sw).unwrap_or(0);
+    let glyph = if look.has_glyphs { s(GLYPH_COLUMN_DIP) } else { 0 };
+    m.itemWidth = u32::try_from((2 * s(ITEM_PAD_DIP) + glyph + nw + gap + sw).max(s(MENU_MIN_DIP))).unwrap_or(0);
     m.itemHeight = u32::try_from((nh + 2 * s(ITEM_VPAD_DIP)).max(s(ITEM_MIN_DIP))).unwrap_or(0);
     true
 }
 
 /// Logical pixels of the owner-drawn menu items.
-const ITEM_PAD_DIP: i32 = 12;
-const ITEM_VPAD_DIP: i32 = 4;
-const ITEM_MIN_DIP: i32 = 24;
+const ITEM_PAD_DIP: i32 = 13;
+const ITEM_VPAD_DIP: i32 = 7;
+const ITEM_MIN_DIP: i32 = 34;
 const SHORTCUT_GAP_DIP: i32 = 24;
 const SEPARATOR_DIP: i32 = 9;
+const MENU_MIN_DIP: i32 = 168;
+/// A glyph, and it with what is free after it.
+const GLYPH_DIP: i32 = 15;
+const GLYPH_COLUMN_DIP: i32 = 27;
+/// What is free around the shape of the item chosen, at its sides and above and below, and its corners.
+const CHOSEN_SIDE_DIP: i32 = 3;
+const CHOSEN_GAP_DIP: i32 = 1;
+const CHOSEN_ROUND_DIP: i32 = 5;
+/// How much of the text's colour it has, of 255.
+const CHOSEN_TINT: u8 = 24;
 
 /// The width and height of `text` in `font`, on the screen.
 fn text_size(text: &[u16], font: HFONT) -> (i32, i32) {
@@ -815,8 +953,8 @@ fn text_size(text: &[u16], font: HFONT) -> (i32, i32) {
     (r.right - r.left, r.bottom - r.top)
 }
 
-/// `WM_DRAWITEM` with `ODT_MENU`: draws one item in the menu's palette. Selected items take the selection colours,
-/// the default item is bold, `ODS_DISABLED` takes the disabled colour, the shortcut is right-aligned, separators are
+/// `WM_DRAWITEM` with `ODT_MENU`: draws one item in the menu's palette. The selected item has a rounded shape in a tint of the
+/// text's colour behind it, or the selection colours under high contrast; the default item is bold, `ODS_DISABLED` takes the disabled colour, the shortcut is right-aligned, separators are
 /// a line in the border colour. False when the item is not one of ours.
 pub fn draw_menu_item(d: &DRAWITEMSTRUCT) -> bool {
     if d.CtlType != ODT_MENU {
@@ -824,6 +962,12 @@ pub fn draw_menu_item(d: &DRAWITEMSTRUCT) -> bool {
     }
     let Some(look) = MENU_LOOK.with(|l| l.get()) else { return false };
     let p = look.palette;
+    MENU_FRAME.with(|f| {
+        let mut frame = f.borrow_mut();
+        if frame.is_none() {
+            *frame = Frame::of_open_menu(p.background, p.border);
+        }
+    });
     let s = |v: i32| px_at(v, look.dpi);
     let r = d.rcItem;
     // SAFETY: brushes made, used and deleted here, on the device context the menu handed us.
@@ -843,17 +987,31 @@ pub fn draw_menu_item(d: &DRAWITEMSTRUCT) -> bool {
     let data = unsafe { &*(d.itemData as *const MenuItemData) };
     let selected = d.itemState.0 & ODS_SELECTED.0 != 0;
     let disabled = d.itemState.0 & (ODS_DISABLED.0 | ODS_GRAYED.0) != 0;
-    let (back, fore) = match (selected, disabled) {
-        (_, true) => (p.background, look.disabled),
-        (true, false) => (p.selected_background, p.selected_text),
-        (false, false) => (p.background, p.text),
+    // The name, and what is less than it: the glyph and the shortcut.
+    let (fore, less) = match (selected, disabled) {
+        (_, true) => (look.disabled, look.disabled),
+        (true, false) if look.high_contrast => (p.selected_text, p.selected_text),
+        (_, false) => (p.text, p.secondary),
     };
-    fill(back, &r);
+    fill(p.background, &r);
+    if selected && !disabled {
+        if look.high_contrast {
+            fill(p.selected_background, &r);
+        } else {
+            let shape = RECT { left: r.left + s(CHOSEN_SIDE_DIP), top: r.top + s(CHOSEN_GAP_DIP), right: r.right - s(CHOSEN_SIDE_DIP), bottom: r.bottom - s(CHOSEN_GAP_DIP) };
+            fill_round(d.hDC, &shape, s(CHOSEN_ROUND_DIP), mix(p.text, p.background, CHOSEN_TINT), p.background);
+        }
+    }
     let bold = data.default || d.itemState.0 & ODS_DEFAULT.0 != 0;
     let font = if bold { look.bold } else { look.font };
     let mut name_rect = RECT { left: r.left + s(ITEM_PAD_DIP), top: r.top, right: r.right - s(ITEM_PAD_DIP), bottom: r.bottom };
     let mut key_rect = name_rect;
+    let mut glyph_rect = name_rect;
+    if look.has_glyphs {
+        name_rect.left += s(GLYPH_COLUMN_DIP);
+    }
     let mut name = data.name.clone();
+    let mut glyph: Vec<u16> = data.glyph.iter().collect::<String>().encode_utf16().collect();
     let mut key = data.shortcut.clone();
     // SAFETY: drawing into the device context the menu handed us, with the look's font, background mode and text
     // colour, each put back as it was.
@@ -864,8 +1022,13 @@ pub fn draw_menu_item(d: &DRAWITEMSTRUCT) -> bool {
         if !name.is_empty() {
             DrawTextW(d.hDC, &mut name, &mut name_rect, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         }
+        SetTextColor(d.hDC, less.colorref());
         if !key.is_empty() {
             DrawTextW(d.hDC, &mut key, &mut key_rect, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        }
+        if !glyph.is_empty() {
+            SelectObject(d.hDC, look.glyphs.into());
+            DrawTextW(d.hDC, &mut glyph, &mut glyph_rect, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         }
         SelectObject(d.hDC, old);
         if old_colour != COLORREF(CLR_INVALID) {
@@ -937,6 +1100,7 @@ impl SystemDialog {
 impl Drop for SystemDialog {
     fn drop(&mut self) {
         SYSTEM_DIALOG.with(|d| d.set(false));
+        crate::app::quit_again();
     }
 }
 
@@ -974,6 +1138,34 @@ pub fn pick_colour(owner: HWND, start: Rgb) -> Option<Rgb> {
     let _dialog = SystemDialog::enter();
     let _ = (owner, start, CUSTOM_COLOURS.with(|c| c.get()));
     None
+}
+
+#[cfg(test)]
+mod ask_tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS};
+
+    /// 04's REQ-442: 02's layout stays for texts that fit it, and a longer one is shown whole.
+    #[test]
+    fn a_dialog_has_room_for_the_texts_of_either_language() {
+        for dpi in [96, 144] {
+            let px = |dip: i32| dip * dpi as i32 / 96;
+            // SAFETY: a font of the test's own, deleted below.
+            let font = unsafe { CreateFontW(-px(20), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI")) };
+            let of = |label: &str, check: bool, ok: &str| places(label, check, ok, px(400), dpi, font);
+            let short = of("Clear?", true, "Clear");
+            assert_eq!((short.label_h, short.check_y, short.ok_w, short.h), (px(28), px(48), px(88), px(156)));
+            let long = "Clear all of the clipboard history? Pinned items are kept unless you choose otherwise.";
+            let wrapped = of(long, true, "Delete permanently");
+            assert!(wrapped.label_h >= label_height(long, px(376), font) && wrapped.label_h > px(28));
+            assert!(wrapped.check_y >= px(12) + wrapped.label_h && wrapped.check_y + px(28) <= wrapped.h - px(52), "the check box is between the label and the buttons");
+            assert!(wrapped.ok_w > px(150) && px(108) + wrapped.ok_w <= px(400), "{}", wrapped.ok_w);
+            let confirm = of(long, false, "OK");
+            assert!(px(12) + confirm.label_h <= confirm.h - px(52));
+            // SAFETY: nothing uses it any more.
+            let _ = unsafe { DeleteObject(font.into()) };
+        }
+    }
 }
 
 #[cfg(test)]

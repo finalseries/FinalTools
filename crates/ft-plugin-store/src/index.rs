@@ -12,11 +12,14 @@
 
 use std::fmt;
 
-use ft_plugin_core::manifest::{self, Files, Manifest, Permissions, Plugin};
+use ft_plugin_core::manifest::{self, App, Manifest, Plugin};
 use ft_plugin_core::url;
 use ft_plugin_core::version::Version;
 use ft_update_core::{base64, hex};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::page::Page;
 
 pub const FORMAT: u32 = 1;
 pub const INDEX_NAME: &str = "index.json";
@@ -80,7 +83,19 @@ pub struct File {
     pub plugins: Vec<EntryFile>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn yes() -> bool {
+    true
+}
+
+fn is_yes(b: &bool) -> bool {
+    *b
+}
+
+fn is_no(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryFile {
     pub id: String,
     pub name: String,
@@ -90,10 +105,21 @@ pub struct EntryFile {
     pub description: String,
     pub api: u32,
     pub keywords: Vec<String>,
-    #[serde(default)]
-    pub permissions: Permissions,
+    /// As in `plugin.json`: a plug-in of this build's host API lists none. One of another's may, and it is not looked at.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub permissions: Value,
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub panel: bool,
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub background: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// As in `plugin.json`: 应用 lists the entries that have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<App>,
+    /// What the store's page of it shows ([`Page`]), as written: one that is off its shape leaves the entry without a page.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub page: Value,
     pub package: PackageFile,
 }
 
@@ -114,11 +140,13 @@ pub struct Entry {
     pub description: String,
     pub api: u32,
     pub keywords: Vec<String>,
-    pub files: Files,
-    pub net: Vec<String>,
-    /// The permissions as the index wrote them, in its order: the package's `plugin.json` must say exactly this.
-    pub permissions: Permissions,
+    /// What an entry for another host API says of permissions, as it says it: not looked at here.
+    pub permissions: Value,
+    pub panel: bool,
+    pub background: bool,
     pub icon: Option<String>,
+    pub app: Option<App>,
+    pub page: Option<Page>,
     pub url: String,
     pub size: u64,
     pub sha256: [u8; 32],
@@ -141,7 +169,11 @@ impl Entry {
             api: self.api,
             keywords: self.keywords.clone(),
             permissions: self.permissions.clone(),
+            panel: self.panel,
+            background: self.background,
             icon: self.icon.clone(),
+            app: self.app.clone(),
+            page: self.page.as_ref().and_then(|p| serde_json::to_value(p).ok()).unwrap_or_default(),
             package: PackageFile { url: self.url.clone(), size: self.size, sha256: hex::encode(&self.sha256) },
         }
     }
@@ -211,7 +243,7 @@ pub fn encode(file: &File) -> String {
 }
 
 /// A stand-in for the two fields the index does not carry, so the manifest's check can run on an entry.
-const ENTRY_STAND_IN: &str = "plugin.wasm";
+const ENTRY_STAND_IN: &str = "plugin.exe";
 
 /// The manifest rules over an entry's fields; the entry and the icon are not the index's to say.
 fn as_manifest(e: &EntryFile) -> Manifest {
@@ -223,16 +255,29 @@ fn as_manifest(e: &EntryFile) -> Manifest {
         author: e.author.clone(),
         description: e.description.clone(),
         keywords: e.keywords.clone(),
+        amounts: Vec::new(),
         entry: ENTRY_STAND_IN.into(),
         permissions: e.permissions.clone(),
+        panel: e.panel,
+        background: e.background,
+        large: false,
+        lines: false,
+        gauges: false,
+        strip: false,
+        hosted: false,
         icon: None,
+        app: e.app.clone(),
     }
 }
 
-/// The manifest's checks over an entry, with the API left to the entry: a plug-in for a later host is listed, not
-/// refused, and [`Entry::runnable`] says it cannot be installed here.
+/// The manifest's checks over an entry, with the API left to the entry: a plug-in for another host is listed, not
+/// refused, and [`Entry::runnable`] says it cannot be installed here. What such a one says of permissions is its own
+/// host's to read.
 fn check_entry(e: &EntryFile, releases: &str, seen: &[Entry]) -> Result<Entry, EntryRefusal> {
-    let m = Manifest { api: ft_plugin_core::API, ..as_manifest(e) };
+    let mut m = Manifest { api: ft_plugin_core::API, ..as_manifest(e) };
+    if e.api != ft_plugin_core::API {
+        m.permissions = Value::Null;
+    }
     let p: Plugin = manifest::check(&m).map_err(EntryRefusal::Manifest)?;
     if seen.iter().any(|s| s.id == p.id) {
         return Err(EntryRefusal::Repeated);
@@ -257,10 +302,13 @@ fn check_entry(e: &EntryFile, releases: &str, seen: &[Entry]) -> Result<Entry, E
         description: p.description,
         api: e.api,
         keywords: p.keywords,
-        files: p.files,
-        net: p.net,
         permissions: e.permissions.clone(),
+        panel: p.panel,
+        background: p.background,
         icon: e.icon.clone(),
+        app: p.app,
+        // A list would be read as the fields in their order.
+        page: Some(&e.page).filter(|page| page.is_object()).and_then(|page| Page::deserialize(page).ok()).filter(|p| p.check(&|url| is_asset(releases, url)).is_ok()),
         url: e.package.url.clone(),
         size: e.package.size,
         sha256,
@@ -316,7 +364,6 @@ pub fn encode_signature(signature: &[u8; 64]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_plugin_core::manifest::FileAccess;
 
     const R: &str = crate::RELEASES;
 
@@ -329,8 +376,12 @@ mod tests {
             description: "A test plug-in.".into(),
             api: ft_plugin_core::API,
             keywords: vec![id.into()],
-            permissions: Permissions { files: vec![FileAccess::Read], net: vec![] },
+            permissions: Value::Null,
+            panel: true,
+            background: false,
             icon: None,
+            app: None,
+            page: Value::Null,
             package: PackageFile { url: format!("{R}/download/{id}-v{version}/{id}-{version}.zip"), size: 1234, sha256: "ab".repeat(32) },
         }
     }
@@ -344,6 +395,17 @@ mod tests {
         assert_eq!(index_url(R), "https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/index.json");
         assert_eq!(signature_url(R), "https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/index.json.sig");
         assert_eq!(index_url("http://127.0.0.1:9/r"), "http://127.0.0.1:9/r/download/store-index/index.json");
+    }
+
+    #[test]
+    fn an_entry_of_an_app_says_so_and_is_held_to_the_manifests_rules() {
+        let app = |tools: &[&str]| Some(App { service: "gmail".into(), tools: tools.iter().map(|t| t.to_string()).collect() });
+        let with = |tools: &[&str]| decode(&encode(&file(vec![EntryFile { app: app(tools), ..entry("gmail", "0.1.0") }])), R);
+        let listed = with(&["GMAIL_FETCH_EMAILS"]).unwrap().plugins.remove(0);
+        assert_eq!(listed.app, app(&["GMAIL_FETCH_EMAILS"]));
+        assert_eq!(listed.to_file().app, listed.app);
+        assert_eq!(with(&[]), Err(Refusal::Entry { at: 0, id: "gmail".into(), why: EntryRefusal::Manifest(manifest::Refusal::App) }));
+        assert!(!encode(&file(vec![entry("echo", "0.1.0")])).contains("\"app\""));
     }
 
     #[test]
@@ -409,13 +471,13 @@ mod tests {
 
     #[test]
     fn a_good_index_decodes_and_its_entries_write_back_the_same() {
-        let f = file(vec![entry("echo", "0.1.0"), EntryFile { icon: Some(format!("{R}/download/unit-v1.2.3/icon.png")), api: 2, ..entry("unit", "1.2.3") }]);
+        let f = file(vec![entry("echo", "0.1.0"), EntryFile { icon: Some(format!("{R}/download/unit-v1.2.3/icon.png")), api: ft_plugin_core::API + 1, background: true, ..entry("unit", "1.2.3") }]);
         let text = encode(&f);
         let index = decode(&text, R).unwrap();
         assert_eq!(index.generated, 1_766_100_000);
         assert_eq!(index.plugins.len(), 2);
         let e = &index.plugins[0];
-        assert_eq!((e.id.as_str(), e.version.to_string().as_str(), e.files, e.size), ("echo", "0.1.0", Files { read: true, write: false }, 1234));
+        assert_eq!((e.id.as_str(), e.version.to_string().as_str(), e.panel, e.background, e.size), ("echo", "0.1.0", true, false, 1234));
         assert_eq!(e.sha256, [0xab; 32]);
         assert!(e.runnable());
         assert!(!index.plugins[1].runnable(), "a plug-in for a later host is listed, not installable");
@@ -439,6 +501,16 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_for_an_earlier_host_is_written_again_as_it_was() {
+        let old = EntryFile { api: ft_plugin_core::API - 1, permissions: serde_json::json!({"files": ["read"], "net": ["a.example"]}), ..entry("echo", "0.1.0") };
+        let text = encode(&file(vec![old.clone()]));
+        let read = decode(&text, R).unwrap().plugins.remove(0);
+        assert!(!read.runnable());
+        assert_eq!(read.to_file(), old);
+        assert_eq!(encode(&file(vec![read.to_file()])), text);
+    }
+
+    #[test]
     fn each_entry_is_held_to_the_manifest_rules_and_its_own() {
         let with = |f: &dyn Fn(&mut EntryFile)| {
             let mut e = entry("echo", "0.1.0");
@@ -453,8 +525,11 @@ mod tests {
         assert_eq!(with(&|e| e.description = "a\nb".into()), rule(manifest::Refusal::Description));
         assert_eq!(with(&|e| e.keywords = vec![]), rule(manifest::Refusal::Keywords));
         assert_eq!(with(&|e| e.keywords = vec!["a b".into()]), rule(manifest::Refusal::Keyword("a b".into())));
-        assert_eq!(with(&|e| e.permissions.net = vec!["Bad.Host".into()]), rule(manifest::Refusal::Domain("Bad.Host".into())));
-        assert_eq!(with(&|e| e.permissions.files = vec![FileAccess::Read, FileAccess::Read]), rule(manifest::Refusal::Files));
+        let read = || serde_json::json!({ "files": ["read"], "net": ["api.example.com"] });
+        assert_eq!(with(&|e| e.permissions = read()), rule(manifest::Refusal::Permissions));
+        assert_eq!(with(&|e| e.permissions = serde_json::json!({ "files": [], "net": [] })), rule(manifest::Refusal::Permissions));
+        assert_eq!(with(&|e| e.permissions = serde_json::json!({})), Ok(()));
+        assert_eq!(with(&|e| (e.api, e.permissions) = (1, read())), Ok(()), "one of the sandbox's stays listed");
         assert_eq!(with(&|e| e.package.url = "https://example.com/f.zip".into()), entry_err(EntryRefusal::Url));
         assert_eq!(with(&|e| e.package.size = 0), entry_err(EntryRefusal::Size));
         assert_eq!(with(&|e| e.package.size = MAX_PACKAGE + 1), entry_err(EntryRefusal::Size));
@@ -474,6 +549,19 @@ mod tests {
         assert_eq!(decode(&encode(&file(vec![bad])), R), Err(Refusal::Entry { at: 0, id: "Echo".into(), why: EntryRefusal::Manifest(manifest::Refusal::Id) }));
         let twice = file(vec![entry("echo", "0.1.0"), entry("echo", "0.2.0")]);
         assert_eq!(decode(&encode(&twice), R), Err(Refusal::Entry { at: 1, id: "echo".into(), why: EntryRefusal::Repeated }));
+    }
+
+    #[test]
+    fn a_page_is_shown_when_it_is_whole_and_never_costs_the_entry() {
+        let icon = |url: &str| serde_json::json!({"summary": "一句话", "icon": {"url": url, "size": 10, "sha256": "ab".repeat(32)}});
+        let read = |page: Value| decode(&encode(&file(vec![EntryFile { page, ..entry("echo", "0.1.0") }])), R).unwrap().plugins.remove(0);
+        let good = icon(&format!("{R}/download/store-index/echo-icon.png"));
+        let listed = read(good.clone());
+        assert_eq!(listed.page.as_ref().unwrap().summary, "一句话");
+        assert_eq!(listed.to_file().page, good);
+        for off in [Value::Null, serde_json::json!("text"), serde_json::json!(["一句话"]), serde_json::json!({}), serde_json::json!({"summary": 1}), icon("https://evil.example/icon.png")] {
+            assert_eq!(read(off).page, None);
+        }
     }
 
     #[test]

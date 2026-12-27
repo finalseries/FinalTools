@@ -2,6 +2,7 @@
 //! the contrast arithmetic that keeps text at 4.5:1 or more (B6). Integers only: the luminance of each channel is a
 //! table, and a ratio is compared by cross-multiplying, so a result never depends on floating point.
 
+use ft_common::{tr, trf};
 use ft_actions_core::tools::Rgb;
 
 use crate::fields::quoted;
@@ -24,6 +25,17 @@ pub struct System {
     pub dark: bool,
     /// `Some` while a high-contrast theme is on (B7).
     pub high_contrast: Option<SystemColours>,
+    /// The system draws see-through windows: its transparency effects are on and it can blur what lies behind one.
+    pub transparency: bool,
+}
+
+/// What a window's ground is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Material {
+    /// What lies behind the window shows through, blurred ([`crate::glass`]).
+    Glass,
+    /// One opaque colour: the system's transparency effects are off, or a high-contrast theme is on.
+    Solid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +56,7 @@ pub enum Look {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub look: Look,
+    pub material: Material,
     pub background: Rgb,
     pub text: Rgb,
     pub secondary: Rgb,
@@ -70,6 +83,7 @@ impl Palette {
         if let Some(c) = system.high_contrast {
             return Palette {
                 look: Look::HighContrast,
+                material: Material::Solid,
                 background: c.window,
                 text: c.window_text,
                 secondary: c.window_text,
@@ -87,6 +101,7 @@ impl Palette {
         let a = accent_use(accent, sh).drawn;
         Palette {
             look: Look::Shaded(sh),
+            material: if system.transparency { Material::Glass } else { Material::Solid },
             background: b.background,
             text: b.text,
             secondary: b.secondary,
@@ -355,14 +370,14 @@ fn half_width(c: char) -> char {
 /// The line beside the field after a refusal (the sketch's 3.3).
 pub fn colour_refusal_text(text: &str, why: BadColour) -> String {
     match why {
-        BadColour::Empty => "不能为空，请填 #RRGGBB 形式的颜色".to_string(),
-        BadColour::NotColour => format!("「{}」不是颜色，请填 #RRGGBB 形式的颜色", quoted(text)),
+        BadColour::Empty => tr!("不能为空，请填 #RRGGBB 形式的颜色", "This can't be empty. Enter a color like #RRGGBB").to_string(),
+        BadColour::NotColour => trf!("「{}」不是颜色，请填 #RRGGBB 形式的颜色", "“{}” is not a color. Enter a color like #RRGGBB", quoted(text)),
     }
 }
 
 /// The note when the drawn colour differs from the chosen one (Q3 a): `为保证文字清晰，实际使用 #767676。`
 pub fn adjusted_note(drawn: Rgb) -> String {
-    format!("为保证文字清晰，实际使用 {}。", drawn.hex())
+    trf!("为保证文字清晰，实际使用 {}。", "To keep text readable, {} is used.", drawn.hex())
 }
 
 #[cfg(test)]
@@ -443,11 +458,11 @@ mod tests {
     fn k404_exact_values() {
         assert_eq!(adjust(Rgb(0xFF, 0xFF, 0xFF), LIGHT_BG).hex(), "#767676");
         assert_eq!(adjust(Rgb(0, 0, 0), DARK_BG).hex(), "#878787");
-        let light = Palette::resolve(ThemeMode::Light, Accent::Custom(Rgb(0xFF, 0xFF, 0xFF)), System { dark: false, high_contrast: None });
+        let light = Palette::resolve(ThemeMode::Light, Accent::Custom(Rgb(0xFF, 0xFF, 0xFF)), System { dark: false, high_contrast: None, transparency: false });
         assert_eq!(light.mark.hex(), "#767676");
         assert_eq!(light.selected_background.hex(), "#767676");
         assert!(meets_text(light.selected_text, light.selected_background));
-        let dark = Palette::resolve(ThemeMode::Dark, Accent::Custom(Rgb(0, 0, 0)), System { dark: false, high_contrast: None });
+        let dark = Palette::resolve(ThemeMode::Dark, Accent::Custom(Rgb(0, 0, 0)), System { dark: false, high_contrast: None, transparency: false });
         assert_eq!(dark.mark.hex(), "#878787");
         assert!(accent_use(Accent::Custom(Rgb(0, 0, 0)), Shade::Dark).adjusted());
     }
@@ -503,7 +518,7 @@ mod tests {
     #[test]
     fn high_contrast_takes_the_single_pair_and_ignores_the_preferences() {
         let c = colours();
-        let hc = System { dark: true, high_contrast: Some(c) };
+        let hc = System { dark: true, high_contrast: Some(c), transparency: false };
         let p = Palette::resolve(ThemeMode::Dark, Accent::Custom(Rgb(0x12, 0x34, 0x56)), hc);
         assert_eq!(p.look, Look::HighContrast);
         assert_eq!(p.background, c.window);
@@ -520,14 +535,14 @@ mod tests {
         }
         // A system pair below 4.5 is used as it is.
         let weak = SystemColours { window: Rgb(0x80, 0x80, 0x80), window_text: Rgb(0x90, 0x90, 0x90), ..c };
-        let w = Palette::resolve(ThemeMode::Light, Accent::Preset(Preset::Blue), System { dark: false, high_contrast: Some(weak) });
+        let w = Palette::resolve(ThemeMode::Light, Accent::Preset(Preset::Blue), System { dark: false, high_contrast: Some(weak), transparency: false });
         assert!(!meets_text(w.text, w.background));
         assert_eq!((w.text, w.background), (weak.window_text, weak.window));
     }
 
     #[test]
     fn the_mode_and_the_system() {
-        let sys = |dark| System { dark, high_contrast: None };
+        let sys = |dark| System { dark, high_contrast: None, transparency: false };
         let blue = Accent::Preset(Preset::Blue);
         assert_eq!(Palette::resolve(ThemeMode::System, blue, sys(true)).look, Look::Shaded(Shade::Dark));
         assert_eq!(Palette::resolve(ThemeMode::System, blue, sys(false)).look, Look::Shaded(Shade::Light));

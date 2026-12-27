@@ -153,7 +153,7 @@ pub fn frame(sync: Sync, kind: RecordKind, id: u64, payload: &[u8]) -> Option<Ve
 pub enum Scanned<'a> {
     /// A live record whose header and payload both hold their checksums.
     Live { at: u64, header: Header, payload: &'a [u8] },
-    /// A killed record. Its payload is not read, so damage inside it goes unnoticed and changes nothing.
+    /// A killed record. Its payload is never decoded.
     Dead { at: u64, header: Header },
     /// A live header whose payload fails its checksum or runs past the end of the file: an append cut short,
     /// a kill cut short after the payload was zeroed, or damage. `zero_end` bounds the bytes a kill zeroes:
@@ -172,7 +172,12 @@ pub struct Scanner<'a> {
 
 impl<'a> Scanner<'a> {
     pub fn new(log: &'a [u8], head: LogHead) -> Scanner<'a> {
-        Scanner { log, sync: head.sync, pos: LOG_HEAD_LEN.min(log.len()) }
+        let mut pos = LOG_HEAD_LEN.min(log.len());
+        // Older writers could append after just one intact copy and a partial second copy.
+        if log.len() > LOG_HEAD_LEN && head_copy(&log[HEAD_COPY_LEN..LOG_HEAD_LEN]).is_none() {
+            pos = (HEAD_COPY_LEN..pos).find(|&at| Header::decode(&log[at..], head.sync).is_some()).unwrap_or(pos);
+        }
+        Scanner { log, sync: head.sync, pos }
     }
 
     /// Where the next item starts: after the last one returned.
@@ -213,14 +218,10 @@ impl<'a> Iterator for Scanner<'a> {
         let start = at + HEADER_LEN;
         let end = start.checked_add(header.len as usize).filter(|e| e.checked_add(TRAILER_LEN).is_some_and(|t| t <= self.log.len()));
         match (header.state, end) {
-            // A dead record is passed by its length only when a header or the end of the file follows; a
-            // killed torn record can claim more bytes than it has.
-            (Liveness::Dead, end) => {
-                let after = end.map(|e| e + TRAILER_LEN);
-                self.pos = match after {
-                    Some(a) if a == self.log.len() || Header::decode(&self.log[a..], self.sync).is_some() => a,
-                    _ => self.next_header(start),
-                };
+            // A killed torn record can span a later record exactly, even when its claimed end
+            // lands on another header or EOF. Zeroed payload bytes cannot hold a sync mark.
+            (Liveness::Dead, _) => {
+                self.pos = self.next_header(start);
                 Some(Scanned::Dead { at: at as u64, header })
             }
             (Liveness::Live, Some(end)) if crc32(&self.log[start..end]).to_le_bytes() == self.log[end..end + TRAILER_LEN] => {

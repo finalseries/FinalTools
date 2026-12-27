@@ -40,6 +40,25 @@ fn id_of(d: Decision) -> ItemId {
     }
 }
 
+#[test]
+fn req_247_a_short_empty_head_is_rebuilt_before_the_next_append() {
+    let dir = TempDir::new("short-head");
+    let path = dir.path().join("history.log");
+    drop(open(dir.path()));
+    let head = fs::read(&path).unwrap();
+    for cut in [head.len() / 2, head.len() - 1] {
+        fs::write(&path, &head[..cut]).unwrap();
+        {
+            let Opened { mut store, mut history, .. } = open(dir.path());
+            let rebuilt = fs::read(&path).unwrap();
+            assert_eq!(rebuilt, LogHead::decode(&rebuilt).unwrap().encode());
+            id_of(copy(&mut history, &mut store, &text("after"), T0));
+        }
+        let Opened { store, mut history, .. } = open(dir.path());
+        assert_eq!(zones(&mut history, &store).1, vec!["after"]);
+    }
+}
+
 // ---- REQ-207 ----------------------------------------------------------------------------------------------------
 
 #[test]
@@ -489,6 +508,23 @@ fn req_261_thumbnails_keep_the_aspect_and_are_rebuilt_when_missing() {
 }
 
 // ---- compaction, cause ------------------------------------------------------------------------------------------
+
+#[test]
+fn a_refused_compaction_rename_leaves_only_the_recoverable_log() {
+    let dir = TempDir::new("compact-refused");
+    let watch = Watch::default();
+    let Opened { mut store, mut history, .. } = FileStore::open_with(dir.path(), ClipSettings::default(), watch.options(true));
+    id_of(copy(&mut history, &mut store, &text("kept"), T0));
+    let id = id_of(copy(&mut history, &mut store, &text(&"x".repeat(2048)), T0.plus(1)));
+    watch.clear();
+    watch.fail(step::LOG_RENAME, 0, Fault::Fail);
+    history.delete(id, T0.plus(2), &mut store).unwrap();
+    assert!(watch.trace().contains(&step::LOG_WRITE));
+    assert!(!dir.path().join("history.log.tmp").exists());
+    drop(store);
+    let Opened { store, mut history, .. } = open(dir.path());
+    assert_eq!(zones(&mut history, &store).1, vec!["kept"]);
+}
 
 #[test]
 fn compaction_goes_through_a_temporary_file_and_keeps_the_history() {

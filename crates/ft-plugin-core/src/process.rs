@@ -1,0 +1,172 @@
+//! What a plug-in that is a process of its own needs beside [`crate::protocol`] (`docs/08-plugins/native.md`,
+//! section 3): how frames follow each other on its standard input and output, and the few messages about the process
+//! itself. Those are a pair of their own, so the SDK can answer them and a plug-in's logic never meets them.
+//!
+//! **The stream.** A 4-byte little-endian length, then a frame of [`crate::wire`] of that length.
+//!
+//! **The order.** The host speaks first ([`ToProcess::Hello`]) and the plug-in answers [`FromProcess::Ready`]. From then
+//! on the host sends one message at a time and waits for [`FromProcess::Done`] before the next; [`ToProcess::Quit`]
+//! alone does not wait. The plug-in sends whatever else it likes at any time. What it sends before
+//! [`FromProcess::Taken`], it sent without the message that is on its way: a tree from then is none of a panel that opens.
+
+use std::io::{self, Read, Write};
+
+use serde::{Deserialize, Serialize};
+
+use crate::strip::Act;
+use crate::wire::{HEADER, MAX_JSON, MAX_PAYLOAD};
+#[cfg(test)]
+use crate::API;
+
+/// The longest frame either side takes.
+pub const MAX_FRAME: usize = HEADER + MAX_JSON + MAX_PAYLOAD;
+
+/// Host to plug-in, about the process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToProcess {
+    /// The first message. `data_dir` is the plug-in's own folder, there already. `gauges`: this host takes
+    /// [`crate::protocol::FromPlugin::Gauges`]; one from before it says nothing, and would end the plug-in for sending it. `strip`: so
+    /// with [`crate::protocol::FromPlugin::Strip`]. `blocks`: the layout form of that message. `hosted`: so with [`crate::ui::Kind::Window`] and
+    /// [`crate::protocol::FromPlugin::Front`]. `host`: the number of the host's process, which alone is then let come to the front.
+    Hello {
+        api: u32,
+        data_dir: String,
+        dark: bool,
+        #[serde(default)]
+        gauges: bool,
+        #[serde(default)]
+        strip: bool,
+        #[serde(default)]
+        blocks: bool,
+        #[serde(default)]
+        hosted: bool,
+        #[serde(default)]
+        host: u32,
+    },
+    /// The person changed the theme.
+    Theme { dark: bool },
+    /// The input window came up, with the plug-in's gauges in it or its strip over it: the time to see whether they are still right. The SDK
+    /// from before it passes it over.
+    Shown,
+    /// The person did this on the plug-in's strip, which offered it.
+    Strip(Act),
+    /// End now. Sent whether or not the plug-in is at work; soon after it the host ends the process itself.
+    Quit,
+}
+
+/// Plug-in to host, about the process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FromProcess {
+    /// The answer to `Hello`, with the [`crate::API`] the plug-in was built against.
+    Ready { api: u32 },
+    /// The plug-in begins with the last message of the host's. Before anything it does about it.
+    Taken,
+    /// That message is handled; the host may send the next.
+    Done,
+}
+
+/// Writes one frame, whole.
+pub fn write_frame(to: &mut impl Write, frame: &[u8]) -> io::Result<()> {
+    to.write_all(&prefix(frame)?)?;
+    to.write_all(frame)?;
+    to.flush()
+}
+
+/// What goes before a frame: its length, unless that is over [`MAX_FRAME`].
+pub fn prefix(frame: &[u8]) -> io::Result<[u8; HEADER]> {
+    if frame.len() > MAX_FRAME {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    u32::try_from(frame.len()).map(u32::to_le_bytes).map_err(io::Error::other)
+}
+
+/// The next frame, or none when the stream ended between two. One that ends inside a frame is `UnexpectedEof`, a
+/// length over [`MAX_FRAME`] `InvalidData`. The buffer grows with what arrives, never to what the length announces.
+pub fn read_frame(from: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+    let mut head = Vec::with_capacity(HEADER);
+    from.by_ref().take(HEADER as u64).read_to_end(&mut head)?;
+    let Ok(head) = <[u8; HEADER]>::try_from(head.as_slice()) else {
+        return if head.is_empty() { Ok(None) } else { Err(io::ErrorKind::UnexpectedEof.into()) };
+    };
+    let len = u32::from_le_bytes(head) as usize;
+    if len > MAX_FRAME {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut frame = Vec::new();
+    from.by_ref().take(len as u64).read_to_end(&mut frame)?;
+    if frame.len() != len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(Some(frame))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{FromPlugin, ToPlugin};
+    use crate::wire;
+
+    /// Gives one byte a read, as a pipe may.
+    struct Drip<'a>(&'a [u8]);
+
+    impl Read for Drip<'_> {
+        fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+            let n = to.len().min(1).min(self.0.len());
+            to[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn frames_follow_each_other_however_they_arrive() {
+        let mut stream = Vec::new();
+        for frame in [&b"one"[..], b"", b"three"] {
+            write_frame(&mut stream, frame).unwrap();
+        }
+        assert_eq!(stream, b"\x03\0\0\0one\0\0\0\0\x05\0\0\0three");
+        let mut from = Drip(&stream);
+        for frame in [&b"one"[..], b"", b"three"] {
+            assert_eq!(read_frame(&mut from).unwrap().as_deref(), Some(frame));
+        }
+        assert_eq!(read_frame(&mut from).unwrap(), None);
+    }
+
+    #[test]
+    fn a_stream_cut_inside_a_frame_or_with_a_length_over_the_limit_is_an_error() {
+        let whole = b"\x03\0\0\0abc";
+        for end in 1..whole.len() {
+            assert_eq!(read_frame(&mut Drip(&whole[..end])).unwrap_err().kind(), io::ErrorKind::UnexpectedEof, "{end}");
+        }
+        for len in [MAX_FRAME as u32 + 1, u32::MAX] {
+            assert_eq!(read_frame(&mut Drip(&len.to_le_bytes())).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+        // Announced and not sent: refused for being short, with nothing of that size made first.
+        assert_eq!(read_frame(&mut Drip(&(MAX_FRAME as u32).to_le_bytes())).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn an_older_hello_offers_only_the_original_fields() {
+        let hello: ToProcess = serde_json::from_str(r#"{"type":"hello","api":2,"data_dir":"test","dark":false,"strip":true}"#).unwrap();
+        assert!(matches!(hello,ToProcess::Hello{strip:true,blocks:false,..}));
+    }
+
+    #[test]
+    fn a_process_message_is_never_read_as_a_plug_ins_nor_the_other_way() {
+        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, gauges: true, strip: true, blocks: true, hosted: true, host: 7 }, ToProcess::Theme { dark: false }, ToProcess::Shown, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Quit];
+        for m in to {
+            let frame = wire::encode(&m, &[]);
+            assert_eq!(wire::decode::<ToProcess>(&frame).unwrap().0, m);
+            assert_eq!(wire::decode::<ToPlugin>(&frame).err(), Some(wire::Error::Json));
+        }
+        for m in [FromProcess::Ready { api: API }, FromProcess::Taken, FromProcess::Done] {
+            let frame = wire::encode(&m, &[]);
+            assert_eq!(wire::decode::<FromProcess>(&frame).unwrap().0, m);
+            assert_eq!(wire::decode::<FromPlugin>(&frame).err(), Some(wire::Error::Json));
+        }
+        assert_eq!(wire::decode::<ToProcess>(&wire::encode(&ToPlugin::Close, &[])).err(), Some(wire::Error::Json));
+        assert_eq!(wire::decode::<FromProcess>(&wire::encode(&FromPlugin::Close, &[])).err(), Some(wire::Error::Json));
+    }
+}

@@ -307,7 +307,8 @@ fn writer_loop(rx: Receiver<Job>, ready: SyncSender<u32>) {
                             let ok = put_open(&formats);
                             let _ = CloseClipboard();
                             let n = GetClipboardSequenceNumber();
-                            let held = OpenClipboard(None).is_ok();
+                            // The reader may take the clipboard the moment it is closed: the hold waits its turn, as a program would.
+                            let held = open(None);
                             let _ = reply.send(if ok && held { n } else { 0 });
                             if held {
                                 std::thread::sleep(Duration::from_millis(hold));

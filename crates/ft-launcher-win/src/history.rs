@@ -7,6 +7,7 @@
 //! fast index of plan 1.5 from the search names, answers search requests with their row texts, and reads previews,
 //! a picture scaled to the pane before it reaches the window (S2).
 
+use ft_common::{lang, tr, trf};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -21,11 +22,13 @@ use ft_clip_core::search::{Caps, Cost, FastIndex, NameSource};
 use ft_clip_core::search::names::RowText;
 use ft_clip_core::search::{Filter, Item};
 use ft_clip_core::session::layout::{Layout, PREVIEW_PAD_DIP};
-use ft_clip_core::session::{Hit, ItemInfo, Request, Session, Status, View};
+use ft_clip_core::session::{Hit, ItemInfo, MenuItem, Request, Session, Status, View};
+use ft_clip_core::settings::TakeMode;
 use ft_clip_win::engine::{Engine, Preview, RowSummary};
 use ft_common::matcher::Matcher;
 use ft_common::text::Query;
 use ft_ui::history_window::{Lines, Marked, Preview as PreviewScene, PreviewBody, Row, Scene, PREVIEW_INFO};
+use ft_ui::listing::Extent;
 use ft_ui::picture::Picture;
 
 use crate::util::{guarded, log};
@@ -106,6 +109,8 @@ pub struct HistoryMode {
     pub readouts: Readouts,
     /// Preview texts handed to the window so far: each gets a number of its own, so the window starts it at its top.
     texts: u64,
+    /// What the status line says of the rows shown, as of the last answer.
+    counted: String,
 }
 
 impl HistoryMode {
@@ -123,6 +128,7 @@ impl HistoryMode {
             hold: false,
             readouts: Readouts::default(),
             texts: 0,
+            counted: String::new(),
         }
     }
 
@@ -250,11 +256,11 @@ impl HistoryMode {
     /// Source, time of last use, and size (REQ-263).
     fn info(&mut self, id: ItemId) -> String {
         let Some(e) = self.entries.get(&id).cloned() else { return String::new() };
-        let source = self.source_name(e.source()).unwrap_or_else(|| "未知来源".into());
+        let source = self.source_name(e.source()).unwrap_or_else(|| tr!("未知来源", "Unknown source").into());
         let size = match e.measure() {
             Measure::Text { .. } => String::new(),
             Measure::Image { width, height } => format!("{width} × {height}"),
-            Measure::Files { files, folders, unknown } => format!("{} 个路径", files + folders + unknown),
+            Measure::Files { files, folders, unknown } => trf!(zh: ("{} 个路径", files + folders + unknown), en: ("{}", lang::count(files + folders + unknown, "path", "paths"))),
         };
         let mut parts = vec![source, ago(now(), e.last_used())];
         if !size.is_empty() {
@@ -282,13 +288,13 @@ impl HistoryMode {
         let kind = self.entries.get(&id).map(|e| e.kind());
         let doc = match preview {
             Preview::Text { text, chars } => {
-                info.push_str(&format!("  ·  {chars} 个字符"));
+                info.push_str(&trf!(zh: ("  ·  {chars} 个字符"), en: ("  ·  {}", lang::count(chars, "character", "characters"))));
                 let pieces = pieces(&text);
                 Doc::Lines { info, lines: self.lines(text, pieces) }
             }
             Preview::Image { shown, .. } => match Picture::from_straight_bgra(shown.width(), shown.height(), shown.pixels()) {
                 Some(picture) => Doc::Picture { info, picture, width: shown.width(), height: shown.height() },
-                None => Doc::Unavailable { info, text: "图片不可用" },
+                None => Doc::Unavailable { info, text: tr!("图片不可用", "Image not available") },
             },
             Preview::Files(paths) => {
                 let mut body = String::new();
@@ -297,12 +303,12 @@ impl HistoryMode {
                     let start = body.len();
                     body.push_str(&p.path);
                     body.push_str(match p.kind {
-                        PathKind::File => "（文件）",
-                        PathKind::Folder => "（文件夹）",
+                        PathKind::File => tr!("（文件）", " (file)"),
+                        PathKind::Folder => tr!("（文件夹）", " (folder)"),
                         PathKind::Unknown => "",
                     });
                     if !exists {
-                        body.push_str("（已失效）");
+                        body.push_str(tr!("（已失效）", " (missing)"));
                     }
                     pieces.push(start..body.len());
                 }
@@ -311,7 +317,7 @@ impl HistoryMode {
             Preview::Unavailable => {
                 // The row read again: an image found damaged here shows 图片不可用 in its row too (REQ-243).
                 self.summaries.remove(&id);
-                Doc::Unavailable { info, text: if kind == Some(Kind::Image) { "图片不可用" } else { "内容不可用" } }
+                Doc::Unavailable { info, text: if kind == Some(Kind::Image) { tr!("图片不可用", "Image not available") } else { tr!("内容不可用", "Content not available") } }
             }
             // Handled above.
             Preview::Damaged => return true,
@@ -347,7 +353,7 @@ impl HistoryMode {
         for &k in &on_screen {
             let row = &view.rows[k];
             let Some(entry) = self.entries.get(&row.id).cloned() else { continue };
-            let source = self.source_name(entry.source()).unwrap_or_else(|| "未知来源".into());
+            let source = self.source_name(entry.source()).unwrap_or_else(|| tr!("未知来源", "Unknown source").into());
             let (text, thumb) = row_text(row.text.as_ref(), self.summaries.get(&row.id), &entry, &layout, dpi);
             rows.push(Row {
                 id: row.id.0,
@@ -368,10 +374,16 @@ impl HistoryMode {
             Some((_, at, doc @ Doc::Picture { .. })) if Some(*at) != pane => PreviewScene { info: doc.info().to_string(), body: PreviewBody::Waiting },
             Some((_, _, doc)) => PreviewScene { info: doc.info().to_string(), body: paint_body(doc, dpi) },
         });
-        let pinned = self.items.iter().filter(|i| i.zone == Zone::Pinned).count();
-        let status = if pinned > 0 { format!("共 {} 条，置顶 {pinned} 条", self.items.len()) } else { format!("共 {} 条", self.items.len()) };
+        // Until the answer to a new query comes the rows are the last one's, and so is what is said of them.
+        if !self.session.searching() {
+            let pinned = self.items.iter().filter(|i| i.zone == Zone::Pinned).count();
+            let narrowed = view.filter != Filter::All || Query::parse(self.session.text()).is_some();
+            self.counted = count_text(self.items.len(), pinned, narrowed.then_some(view.rows.len()));
+        }
+        let hints = hints(self.session.settings().take, view.selected.and_then(|s| view.rows.get(s)).map(|r| r.zone), self.items.is_empty());
+        let extent = Extent { top: view.top, shown: on_screen.len(), total: view.rows.len() };
         let chips = Filter::ORDER.iter().map(|f| (filter_label(*f), *f == view.filter)).collect();
-        Some(Scene { chips, rows, empty, preview, status })
+        Some(Scene { chips, rows, extent, empty, preview, status: self.counted.clone(), hints })
     }
 
     /// Test builds only: the history's lines of the state file the desktop tests read.
@@ -408,7 +420,7 @@ impl HistoryMode {
             let Some(entry) = self.entries.get(&row.id).cloned() else { continue };
             let (text, thumb) = row_text(row.text.as_ref(), self.summaries.get(&row.id), &entry, &layout, dpi);
             let marks: Vec<String> = text.marks.iter().map(|m| m.to_string()).collect();
-            let source = self.source_name(entry.source()).unwrap_or_else(|| "未知来源".into());
+            let source = self.source_name(entry.source()).unwrap_or_else(|| tr!("未知来源", "Unknown source").into());
             out.push_str(&format!(
                 "hrow\t{}\t{:?}\t{}\t{}\t{}\t{}\n",
                 kind_mark(row.kind),
@@ -481,8 +493,8 @@ fn row_text(hit: Option<&RowText>, summary: Option<&Summary>, entry: &Entry, lay
             m.text.push_str(&suffix);
             (m, None)
         }
-        (Some(Summary::Unavailable), Measure::Image { .. }) => (Marked { text: "图片不可用".into(), marks: Vec::new() }, None),
-        (Some(Summary::Unavailable), _) => (Marked { text: "内容不可用".into(), marks: Vec::new() }, None),
+        (Some(Summary::Unavailable), Measure::Image { .. }) => (Marked { text: tr!("图片不可用", "Image not available").into(), marks: Vec::new() }, None),
+        (Some(Summary::Unavailable), _) => (Marked { text: tr!("内容不可用", "Content not available").into(), marks: Vec::new() }, None),
         _ => (Marked::default(), None),
     }
 }
@@ -507,22 +519,22 @@ pub fn marked(t: &RowText) -> Marked {
 /// unknown kind says nothing); several, how many files and folders, a count of 0 left out.
 pub fn files_suffix(single: Option<PathKind>, files: u32, folders: u32, unknown: u32) -> String {
     match single {
-        Some(PathKind::File) => "（文件）".into(),
-        Some(PathKind::Folder) => "（文件夹）".into(),
+        Some(PathKind::File) => tr!("（文件）", " (file)").into(),
+        Some(PathKind::Folder) => tr!("（文件夹）", " (folder)").into(),
         Some(PathKind::Unknown) => String::new(),
         None => {
             let mut parts = Vec::new();
             if files > 0 {
-                parts.push(format!("{files} 个文件"));
+                parts.push(trf!(zh: ("{files} 个文件"), en: ("{}", lang::count(files, "file", "files"))));
             }
             if folders > 0 {
-                parts.push(format!("{folders} 个文件夹"));
+                parts.push(trf!(zh: ("{folders} 个文件夹"), en: ("{}", lang::count(folders, "folder", "folders"))));
             }
             let n = files + folders + unknown;
             if parts.is_empty() {
-                format!("  等 {n} 项")
+                trf!(zh: ("  等 {n} 项"), en: ("  ·  {} in total", lang::count(n, "item", "items")))
             } else {
-                format!("  等 {n} 项：{}", parts.join("，"))
+                trf!(zh: ("  等 {n} 项：{}", parts.join("，")), en: ("  ·  {} in total: {}", lang::count(n, "item", "items"), parts.join(", ")))
             }
         }
     }
@@ -532,10 +544,10 @@ pub fn files_suffix(single: Option<PathKind>, files: u32, folders: u32, unknown:
 pub fn ago(now: Time, then: Time) -> String {
     let minutes = (now.0 - then.0).max(0) / 60_000;
     match minutes {
-        0 => "刚刚".into(),
-        1..=59 => format!("{minutes} 分钟前"),
-        60..=1_439 => format!("{} 小时前", minutes / 60),
-        _ => format!("{} 天前", minutes / 1_440),
+        0 => tr!("刚刚", "just now").into(),
+        1..=59 => trf!("{minutes} 分钟前", "{minutes} min ago"),
+        60..=1_439 => trf!("{} 小时前", "{} h ago", minutes / 60),
+        _ => trf!(zh: ("{} 天前", minutes / 1_440), en: ("{} ago", lang::count(minutes / 1_440, "day", "days"))),
     }
 }
 
@@ -575,27 +587,58 @@ pub fn pieces(text: &str) -> Vec<Range<usize>> {
 
 pub fn kind_mark(kind: Kind) -> &'static str {
     match kind {
-        Kind::Text => "文本",
-        Kind::Image => "图片",
-        Kind::Files => "文件",
+        Kind::Text => tr!("文本", "Text"),
+        Kind::Image => tr!("图片", "Image"),
+        Kind::Files => tr!("文件", "Files"),
     }
 }
 
 pub fn filter_label(f: Filter) -> &'static str {
     match f {
-        Filter::All => "全部",
-        Filter::Text => "文本",
-        Filter::Image => "图片",
-        Filter::Files => "文件",
+        Filter::All => tr!("全部", "All"),
+        Filter::Text => tr!("文本", "Text"),
+        Filter::Image => tr!("图片", "Images"),
+        Filter::Files => tr!("文件", "Files"),
     }
 }
 
 /// What the list area says without a row (REQ-256, REQ-271).
 pub fn status_text(s: Status) -> &'static str {
     match s {
-        Status::Empty => "剪贴板历史为空",
-        Status::NoMatch => "没有匹配的历史项",
+        Status::Empty => tr!("剪贴板历史为空", "The clipboard history is empty"),
+        Status::NoMatch => tr!("没有匹配的历史项", "No matching history items"),
     }
+}
+
+/// What the status line says of the history: `found` is how many rows a query or a type filter left.
+fn count_text(all: usize, pinned: usize, found: Option<usize>) -> String {
+    match (found, pinned) {
+        (Some(n), _) => trf!("找到 {n} 条，共 {all} 条", "{n} of {all} found"),
+        (None, 0) => trf!(zh: ("共 {all} 条"), en: ("{}", lang::count(all, "item", "items"))),
+        (None, _) => trf!(zh: ("共 {all} 条，置顶 {pinned} 条"), en: ("{}, {pinned} pinned", lang::count(all, "item", "items"))),
+    }
+}
+
+/// The keys the status line names, the most used first: what Enter does by the preferences and the other way to take,
+/// then what acts on the highlighted item, which is in `zone`. Without an item there is only the filter to change, and
+/// with an empty history nothing.
+fn hints(take: TakeMode, zone: Option<Zone>, empty: bool) -> Vec<(&'static str, &'static str)> {
+    let mut hints = Vec::new();
+    if let Some(zone) = zone {
+        hints.extend(match take {
+            TakeMode::Paste => [("Enter", tr!("粘贴", "Paste")), (MenuItem::CopyOnly.key_label(), tr!("仅复制", "Copy only"))],
+            TakeMode::CopyOnly => [("Enter", tr!("仅复制", "Copy only")), (MenuItem::Paste.key_label(), tr!("粘贴", "Paste"))],
+        });
+        hints.push(match zone {
+            Zone::Pinned => (MenuItem::Unpin.key_label(), tr!("取消置顶", "Unpin")),
+            Zone::Normal => (MenuItem::Pin.key_label(), tr!("置顶", "Pin")),
+        });
+        hints.push((MenuItem::Delete.key_label(), tr!("删除", "Delete")));
+    }
+    if !empty {
+        hints.push(("Tab", tr!("切换类型", "Switch type")));
+    }
+    hints
 }
 
 // ------------------------------------------------------------------------------------------------ worker
@@ -770,6 +813,29 @@ mod tests {
     }
 
     #[test]
+    fn the_status_line_counts_what_was_found() {
+        assert_eq!(count_text(128, 0, None), "共 128 条");
+        assert_eq!(count_text(128, 2, None), "共 128 条，置顶 2 条");
+        assert_eq!(count_text(128, 2, Some(0)), "找到 0 条，共 128 条");
+    }
+
+    /// The status line names the keys that do something now, and Enter by what the preferences make it do (REQ-278).
+    #[test]
+    fn req_277_the_status_line_names_the_keys_that_act_now() {
+        let keys = |h: &[(&'static str, &'static str)]| h.iter().map(|(k, d)| format!("{k} {d}")).collect::<Vec<_>>();
+        assert_eq!(
+            keys(&hints(TakeMode::Paste, Some(Zone::Normal), false)),
+            ["Enter 粘贴", "Shift+Enter 仅复制", "Ctrl+P 置顶", "Ctrl+D 删除", "Tab 切换类型"]
+        );
+        assert_eq!(
+            keys(&hints(TakeMode::CopyOnly, Some(Zone::Pinned), false)),
+            ["Enter 仅复制", "Ctrl+Enter 粘贴", "Ctrl+P 取消置顶", "Ctrl+D 删除", "Tab 切换类型"]
+        );
+        assert_eq!(keys(&hints(TakeMode::Paste, None, false)), ["Tab 切换类型"]);
+        assert!(hints(TakeMode::Paste, None, true).is_empty());
+    }
+
+    #[test]
     fn req_262_a_file_row_says_what_its_paths_are() {
         assert_eq!(files_suffix(Some(PathKind::File), 0, 0, 0), "（文件）");
         assert_eq!(files_suffix(Some(PathKind::Folder), 0, 0, 0), "（文件夹）");
@@ -894,7 +960,7 @@ mod tests {
         assert!(matches!(drawn(&mut h), Some(PreviewBody::Picture(_, w, he)) if (w, he) == (20.0, 14.0)), "30 x 21 pixels at 150%");
 
         // Dragged to the monitor at 100%.
-        h.session.handle(Event::DragEnded { top_left: PointPx { x: 2000, y: 100 }, monitor: 1 });
+        h.session.handle(Event::DragEnded { top_left: PointPx { x: 2000, y: 100 }, monitor: 1, moved: true });
         let at_100 = pane(&h);
         assert_ne!(at_100, at_150);
         assert!(matches!(drawn(&mut h), Some(PreviewBody::Waiting)), "the picture scaled for 150% is not drawn at 100%");

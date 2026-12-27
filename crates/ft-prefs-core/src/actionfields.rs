@@ -2,6 +2,8 @@
 //! engine list and the terminal. Every rule is 03's own: an engine is built by `Engine::new` (REQ-321), a terminal by
 //! `TerminalSetting::new` (REQ-333, D7); this module only edits the list and says why something was refused.
 
+use ft_common::lang::Text;
+use ft_common::{tr, trf};
 use ft_actions_core::registry::{Builtin, Named, CONTENT, NAMED};
 use ft_actions_core::search::{default_engines, Engine, EngineError, TemplateError};
 use ft_actions_core::settings::{ActionSettings, BringIn, TerminalSetting};
@@ -12,28 +14,28 @@ pub mod draft;
 use draft::Row;
 
 /// The 带入时限 rows, in order.
-pub const BRING_IN: [(BringIn, &str); 5] = [
-    (BringIn::Off, "关闭"),
-    (BringIn::OneSecond, "1 秒"),
-    (BringIn::ThreeSeconds, "3 秒"),
-    (BringIn::FiveSeconds, "5 秒"),
-    (BringIn::TenSeconds, "10 秒"),
+pub const BRING_IN: [(BringIn, Text); 5] = [
+    (BringIn::Off, Text::new("关闭", "Off")),
+    (BringIn::OneSecond, Text::new("1 秒", "1 second")),
+    (BringIn::ThreeSeconds, Text::new("3 秒", "3 seconds")),
+    (BringIn::FiveSeconds, Text::new("5 秒", "5 seconds")),
+    (BringIn::TenSeconds, Text::new("10 秒", "10 seconds")),
 ];
 
 /// The 终端 rows, in order.
-pub const TERMINALS: [(Terminal, &str); 5] = [
-    (Terminal::SystemDefault, "系统默认"),
-    (Terminal::WindowsTerminal, "Windows Terminal"),
-    (Terminal::PowerShell, "PowerShell"),
-    (Terminal::CommandPrompt, "命令提示符"),
-    (Terminal::Custom, "自定义命令"),
+pub const TERMINALS: [(Terminal, Text); 5] = [
+    (Terminal::SystemDefault, Text::new("系统默认", "System default")),
+    (Terminal::WindowsTerminal, Text::same("Windows Terminal")),
+    (Terminal::PowerShell, Text::same("PowerShell")),
+    (Terminal::CommandPrompt, Text::new("命令提示符", "Command Prompt")),
+    (Terminal::Custom, Text::new("自定义命令", "Custom command")),
 ];
 
 /// The built-in actions the page lists with a switch, with the text shown: every named action but 设置, which no
 /// switch turns off (SAFE-401), then the content actions.
 pub fn switches() -> Vec<(Builtin, &'static str)> {
-    let named = NAMED.iter().filter(|r| r.action != Named::Settings).map(|r| (Builtin::Named(r.action), r.display));
-    let content = CONTENT.iter().map(|r| (Builtin::Content(r.kind), r.display));
+    let named = NAMED.iter().filter(|r| r.action != Named::Settings).map(|r| (Builtin::Named(r.action), r.display.s()));
+    let content = CONTENT.iter().map(|r| (Builtin::Content(r.kind), r.display.s()));
     named.chain(content).collect()
 }
 
@@ -103,7 +105,7 @@ impl Refusal {
         match self {
             Refusal::Engine(e) => engine_text(*e).to_string(),
             Refusal::Command(e) => command_text(*e),
-            Refusal::Stale => "设置已被文件更改，请重试。".to_string(),
+            Refusal::Stale => tr!("设置已被文件更改，请重试。", "The settings were changed by a file. Try again.").to_string(),
         }
     }
 }
@@ -111,24 +113,24 @@ impl Refusal {
 /// The reason under the engine fields (REQ-321).
 pub fn engine_text(e: EngineError) -> &'static str {
     match e {
-        EngineError::EmptyName => "名称不能为空。",
-        EngineError::Template(TemplateError::Scheme) => "地址模板要以 http:// 或 https:// 开头。",
-        EngineError::Template(TemplateError::NoPlaceholder) => "地址模板里要有一个 {q}，代表搜索的文字。",
-        EngineError::Template(TemplateError::ManyPlaceholders) => "地址模板里只能有一个 {q}。",
-        EngineError::Template(TemplateError::PlaceholderInAuthority) => "{q} 不能放在网址的主机部分。",
+        EngineError::EmptyName => tr!("名称不能为空。", "The name can't be empty."),
+        EngineError::Template(TemplateError::Scheme) => tr!("地址模板要以 http:// 或 https:// 开头。", "The address template must start with http:// or https://."),
+        EngineError::Template(TemplateError::NoPlaceholder) => tr!("地址模板里要有一个 {q}，代表搜索的文字。", "The address template needs a {q}, which stands for the text to search for."),
+        EngineError::Template(TemplateError::ManyPlaceholders) => tr!("地址模板里只能有一个 {q}。", "The address template can have only one {q}."),
+        EngineError::Template(TemplateError::PlaceholderInAuthority) => tr!("{q} 不能放在网址的主机部分。", "{q} can't be in the host part of the address."),
     }
 }
 
 /// The reason under the command field (REQ-333).
 pub fn command_text(e: CommandError) -> String {
     match e {
-        CommandError::LineBreak => "命令只能有一行。".into(),
-        CommandError::Empty => "命令不能为空。".into(),
-        CommandError::NoPlaceholder => "命令的参数里要有 {path}，代表起始目录。".into(),
-        CommandError::PlaceholderInProgram => "{path} 不能放在程序名里。".into(),
+        CommandError::LineBreak => tr!("命令只能有一行。", "The command must be one line.").into(),
+        CommandError::Empty => tr!("命令不能为空。", "The command can't be empty.").into(),
+        CommandError::NoPlaceholder => tr!("命令的参数里要有 {path}，代表起始目录。", "The command's arguments need a {path}, which stands for the starting folder.").into(),
+        CommandError::PlaceholderInProgram => tr!("{path} 不能放在程序名里。", "{path} can't be in the program name.").into(),
         CommandError::PathGivenToShell { preset } => {
-            let name = TERMINALS.iter().find(|(t, _)| *t == preset).map_or("对应的终端", |(_, n)| n);
-            format!("这样写，文件夹路径可能被当作命令执行；要用这个程序，请直接选「{name}」。")
+            let name = TERMINALS.iter().find(|(t, _)| *t == preset).map_or(Text::new("对应的终端", "the matching terminal"), |(_, n)| *n);
+            trf!("这样写，文件夹路径可能被当作命令执行；要用这个程序，请直接选「{name}」。", "Written this way, a folder's path could be run as a command. To use this program, choose “{name}” instead.")
         }
     }
 }
@@ -192,13 +194,14 @@ pub fn apply(s: &ActionSettings, edit: &ActionsEdit) -> Result<ActionSettings, R
 
 /// The row an engine shows in the list.
 pub fn engine_row(e: &Engine) -> String {
-    let state = if e.enabled { "" } else { "（已停用）" };
-    format!("{}{state}　{}", e.name(), e.template.as_str())
+    let state = if e.enabled { "" } else { tr!("（已停用）", " (disabled)") };
+    format!("{}{state}　{}", e.shown_name(), e.template.as_str())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ft_common::lang::{with, Lang};
     use ft_actions_core::registry::ContentKind;
 
     #[test]
@@ -320,5 +323,12 @@ mod tests {
         let done = apply(&s, &ActionsEdit::Custom(r#""C:\T\t.exe" -d {path}"#.into())).unwrap();
         assert_eq!(done.terminal.choice(), Terminal::Custom);
         assert_eq!(done.terminal.custom_command(), r#""C:\T\t.exe" -d {path}"#);
+    }
+
+    #[test]
+    fn a_reason_and_the_terminal_in_it_are_in_one_language() {
+        let e = CommandError::PathGivenToShell { preset: Terminal::SystemDefault };
+        assert!(command_text(e).ends_with("请直接选「系统默认」。"));
+        assert!(with(Lang::En, || command_text(e)).ends_with("choose “System default” instead."));
     }
 }

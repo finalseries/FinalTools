@@ -1,8 +1,8 @@
 //! The messages between the host and a plug-in. The host speaks first ([`ToPlugin::Open`]) and last
 //! ([`ToPlugin::Close`]); in between, every message the host sends is something that happened (text typed, a
 //! component used, a request answered), and every message the plug-in sends is a whole new interface tree or a
-//! request the host carries out or refuses. A plug-in never reaches a file, the network or the screen except by
-//! sending one of these; that is the whole of the sandbox's surface, and the engine crate enforces it.
+//! request the host carries out or says why not. The requests are services, not a fence: a plug-in is a program that may
+//! read a file or open a connection itself (`docs/08-plugins/native.md`).
 //!
 //! **Serialisation.** Each message is one JSON object (`serde_json`, already in the lockfile; no new dependency).
 //! The reasons: the manifest and every settings file of the program are JSON already, so plug-in authors learn one
@@ -15,10 +15,11 @@
 //!
 //! **Requests.** A plug-in numbers each request it makes ([`RequestId`], its own choice, distinct among the requests
 //! still open); the host's answer names the same number. Files are named by [`FileId`]s the host issues when files
-//! are dropped; the plug-in never sees a path. Pictures a plug-in sends are named by [`PictureId`]s of its own choice.
+//! are dropped, beside their paths. Pictures a plug-in sends are named by [`PictureId`]s of its own choice.
 
 use serde::{Deserialize, Serialize};
 
+use crate::strip::Strip;
 use crate::ui::{Event, Tree};
 
 /// A plug-in's own number for a request; the host echoes it in the answer.
@@ -42,8 +43,20 @@ pub struct PictureId(pub u32);
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToPlugin {
     /// The first message: the person summoned the plug-in (typed its keyword and chose it). `api` is the host's
-    /// [`crate::API`]. The plug-in answers with its first tree.
-    Open { api: u32 },
+    /// [`crate::API`]. The plug-in answers with its first tree. `record` says what the host holds for this plug-in
+    /// from an earlier [`FromPlugin::Save`]; with `Data`, the frame's payload is that record. Absent from a host that
+    /// keeps no records: a plug-in sends such a host no `Save` (it does not know the message and would stop the
+    /// plug-in).
+    /// `app` says how the service in the manifest's `app` stands. Absent for a plug-in that names none, and from a host
+    /// from before it, to which a plug-in sends neither `Tool` nor `Connect` (it does not know them and would stop the
+    /// plug-in): the person needs a newer FinalTools.
+    Open {
+        api: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<RecordOutcome>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<AppState>,
+    },
     /// What the person typed after the keyword in the input window, whole, after each change.
     Input { text: String },
     /// The person used a component.
@@ -54,7 +67,13 @@ pub enum ToPlugin {
     Written { request: RequestId, outcome: WriteOutcome },
     /// The answer to an `Http` request: with `Response`, the frame's payload is the body.
     Http { request: RequestId, outcome: HttpOutcome },
-    /// The last message: the panel is closing. The plug-in is unloaded after this whatever it answers.
+    /// The answer to a `Save`.
+    Saved { request: RequestId, outcome: SaveOutcome },
+    /// The person connected or disconnected the plug-in's service while its panel is open. Only when `Open` carried `app`.
+    App { app: AppState },
+    /// The answer to a `Tool`: with `Done`, the frame's payload is what the tool gave, as JSON.
+    Tool { request: RequestId, outcome: ToolOutcome },
+    /// The last message: the panel is closing. The plug-in's program is told to end after it.
     Close,
 }
 
@@ -63,7 +82,7 @@ pub enum ToPlugin {
 pub enum FileOutcome {
     /// The payload holds the whole file.
     Data { size: u64 },
-    /// The manifest does not grant `files: read`.
+    /// Never sent since host API 2, which has no permissions; it keeps a plug-in's `match` as it was.
     Refused,
     /// No file by that id, or the file is gone since it was dropped.
     Missing,
@@ -79,7 +98,7 @@ pub enum WriteOutcome {
     /// Written under this name (the one asked for, or the host's variant of it when that name was taken), and
     /// numbered like a dropped file; the number names it to `Reveal`.
     Written { file: FileId, name: String },
-    /// The manifest does not grant `files: write`.
+    /// Never sent since host API 2.
     Refused,
     /// The person did not agree to the place.
     Declined,
@@ -93,11 +112,71 @@ pub enum WriteOutcome {
 pub enum HttpOutcome {
     /// The server answered; the payload holds the body, whatever the status.
     Response { status: u16, headers: Vec<Header> },
-    /// The address is not `https` to a host the manifest lists.
+    /// Never sent since host API 2.
     Refused,
     /// No connection, no name, or the host's time limit passed.
     Unreachable,
     /// The body is larger than the host's limit.
+    TooLarge,
+}
+
+/// What the host holds of a plug-in's record when the plug-in opens.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecordOutcome {
+    /// The payload holds the whole record as it was last saved.
+    Data { size: u64 },
+    /// Nothing was saved, or the record was forgotten.
+    Empty,
+    /// There is a record, but it cannot be opened: it is damaged, or belongs to another Windows account. The next
+    /// `Save` replaces it.
+    Unreadable,
+    /// It could not be read just now. The host leaves it as it is and answers every `Save` with `Failed` until the
+    /// plug-in is opened again, so what is there is not written over by a plug-in that never saw it.
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SaveOutcome {
+    Saved,
+    /// Larger than [`MAX_RECORD`]; the record before is kept.
+    TooLarge,
+    /// It could not be written; the record before is kept.
+    Failed,
+}
+
+/// How the service a plug-in is an app of stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AppState {
+    /// Connected: the plug-in's tools may be called.
+    Ready,
+    /// FinalTools is signed in and the service is not connected.
+    Apart,
+    /// FinalTools is not signed in to what connects services.
+    Out,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolOutcome {
+    /// The tool did it; the payload holds what it gave, as JSON.
+    Done,
+    /// The service or the tool said no, in its own words.
+    Failed { text: String },
+    /// Not one of the tools in the plug-in's manifest; nothing was sent.
+    Refused,
+    /// As [`AppState::Apart`]: the connection is not there, or not any more.
+    Apart,
+    /// As [`AppState::Out`].
+    Out,
+    /// No connection, or the host's time limit passed. The tool may have done its work all the same.
+    Unreachable,
+    /// Too many calls for now, or the month's are used up; the tool did nothing.
+    Busy,
+    /// The arguments are longer than [`MAX_ARGUMENTS`] and nothing was sent, or what the tool gave is longer than the
+    /// host's limit.
     TooLarge,
 }
 
@@ -132,29 +211,169 @@ pub enum FromPlugin {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         beside: Option<FileId>,
     },
-    /// Send an HTTPS request; the frame's payload is the body (empty for `GET`). Answered by `Http`.
+    /// Send an HTTPS request; the frame's payload is the body (empty for `GET`). Answered by `Http`. `wait` is how many
+    /// seconds the server has for its status and headers, whole, once the request is sent, and again for each further
+    /// part of the body, before the host gives up ([`DEFAULT_WAIT`] when left out, 1 to [`MAX_WAIT`]): for a service
+    /// that works on a request before it answers. `after` is how many seconds the host holds the
+    /// request before it sends it (0 when left out, at most [`MAX_WAIT`]): for a service that said to come back later,
+    /// since a plug-in has no timer. A host from before the two ignores them.
     Http {
         request: RequestId,
         method: Method,
         url: String,
         #[serde(default)]
         headers: Vec<Header>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<u32>,
     },
+    /// Keep the frame's payload as this plug-in's record, replacing the one before; an empty payload forgets it.
+    /// Answered by `Saved`, and handed back with the next `Open`. The host encrypts it for the person's Windows
+    /// account and removes it with the plug-in. For settings, a key the person typed and a short list of what was
+    /// done, not for files. Only when `Open` carried `record`.
+    Save { request: RequestId },
     /// The frame's payload is an encoded image (PNG, JPEG, GIF, BMP or WebP; the host decodes) to show as
     /// [`crate::ui::Picture::Sent`] with this id.
     Picture { picture: PictureId },
     /// 打开所在文件夹: open the folder of a file this plug-in wrote (by the number `Written` gave; a dropped file's
     /// number is refused) with the file selected. Only while handling an `Event` (something the person did), at most
-    /// one per host message. No answer; the session stops a plug-in that sends one otherwise or names any other number.
+    /// one per host message; one at any other time is passed over. No answer; the host ends a plug-in that names any other
+    /// number.
     Reveal { file: FileId },
+    /// Call a tool of the service the plug-in is an app of, one its manifest names; the frame's payload is the arguments, a
+    /// JSON object. Answered by `Tool`. The host sends it with the person's sign-in, which the plug-in never sees. Only when
+    /// `Open` carried `app`.
+    Tool { request: RequestId, tool: String },
+    /// Show the person where the plug-in's service is connected. Only while handling an `Event`, at most one per host
+    /// message, as `Reveal`; one at any other time is passed over. No answer: an `App` says when it is connected. Only when
+    /// `Open` carried `app`.
+    Connect,
     /// A line the host shows the person outside the panel (the input window's notice).
     Notify {
         text: String,
         #[serde(default)]
         level: Level,
     },
-    /// The plug-in is done; the host closes the panel and unloads it.
+    /// What the plug-in shows at the end of the input row while the box is empty, replacing what it showed before; none
+    /// takes it away. With a panel open or not. The payload is the icons (PNG) one after the other, each as long as its
+    /// gauge says. Only to a host whose `Hello` said that it takes them, from a plug-in whose manifest says `gauges`.
+    Gauges { gauges: Vec<Gauge> },
+    /// What the plug-in shows over the input window, replacing what it showed before; none takes it away. With a panel open or
+    /// not. The payload is its picture or, with `blocks`, the pictures of the layout in order. Only to a host whose `Hello` said that it takes one, from a plug-in whose
+    /// manifest says `strip`.
+    Strip {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strip: Option<Box<Strip>>,
+    },
+    /// The person pressed the plug-in's own window in the panel ([`crate::ui::Kind::Window`]) while another program was in front:
+    /// the input window comes to the front, and has the keyboard again. The plug-in lets it first (the SDK does), for it is
+    /// the one that was pressed. Passed over while the panel is no such window.
+    Front,
+    /// The plug-in is done; the host closes the panel and ends it.
     Close,
+}
+
+/// An icon with up to two rings around it, each filled as far as something is left.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gauge {
+    /// How many bytes of the payload are its icon.
+    pub icon: u32,
+    /// The outer one first. Without any the icon is drawn faint: nothing is known.
+    pub rings: Vec<Ring>,
+    /// What it says in words while the pointer is on it.
+    pub text: String,
+    /// One or two characters in its corner that tell it from another with the same icon, or none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub badge: String,
+    /// Something of it is over soon. Drawn around the rings, over none of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glow: Option<Glow>,
+    /// The same as `text` and more, one thing under another: a card that is shown in place of `text`. A host from before it
+    /// shows `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<GaugeCard>,
+}
+
+/// What a gauge says while the pointer is on it. What is empty takes no room; a line that is too long is cut off.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GaugeCard {
+    pub title: String,
+    /// Whose it is, in the hint style.
+    #[serde(default)]
+    pub subtitle: String,
+    /// Each limit, with how much of it is left and when it starts anew.
+    #[serde(default)]
+    pub lines: Vec<GaugeLine>,
+    /// Under them, and in the colour of the glow when there is one.
+    #[serde(default)]
+    pub foot: String,
+}
+
+/// One line of a [`GaugeCard`]: a name and a value with a bar under them, and a note under that.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GaugeLine {
+    pub left: String,
+    pub right: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring: Option<Ring>,
+    #[serde(default)]
+    pub note: String,
+}
+
+impl GaugeCard {
+    pub fn fits(&self) -> bool {
+        let lines = self.lines.iter().flat_map(|l| [&l.left, &l.right, &l.note]);
+        let mut texts = [&self.title, &self.subtitle, &self.foot].into_iter().chain(lines);
+        self.lines.len() <= MAX_GAUGE_LINES
+            && self.lines.iter().all(|l| l.ring.as_ref().is_none_or(|r| r.value <= 100))
+            && texts.all(|t| t.chars().count() <= MAX_GAUGE_TEXT && !t.chars().any(char::is_control))
+    }
+}
+
+/// That something is over soon, and how it asks to be seen for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Glow {
+    /// 1 to [`MAX_GLOW`], louder each step.
+    pub step: u8,
+    /// Hours left, of the `of` there were when it first asked to be seen.
+    pub left: u16,
+    pub of: u16,
+    #[serde(default)]
+    pub look: GlowLook,
+}
+
+impl Glow {
+    pub fn fits(&self) -> bool {
+        (1..=MAX_GLOW).contains(&self.step) && self.of > 0 && self.left <= self.of
+    }
+}
+
+/// What a [`Glow`] looks like. One of a later host is drawn as stripes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlowLook {
+    /// It crumbles away, as far as time is gone.
+    Crumble,
+    /// Dust goes round it and falls in at last.
+    Dust,
+    /// A mark for each day left, and for each hour on the last.
+    Count,
+    /// A fuse burns, as far as time is gone.
+    Fuse,
+    /// Warning stripes, and a sign at the corner.
+    #[default]
+    #[serde(other)]
+    Stripes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ring {
+    /// How much of the ring is filled, in percent.
+    pub value: u8,
+    /// The colour: `info` is all well.
+    #[serde(default)]
+    pub level: Level,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +387,20 @@ pub enum Level {
 
 /// Characters in a notice.
 pub const MAX_NOTICE: usize = 256;
+/// Gauges the input row has room for.
+pub const MAX_GAUGES: usize = 5;
+/// Rings around one icon.
+pub const MAX_RINGS: usize = 2;
+/// Characters of a gauge's badge.
+pub const MAX_BADGE: usize = 2;
+/// The loudest step of a [`Glow`].
+pub const MAX_GLOW: u8 = 3;
+/// Bytes of a gauge's icon.
+pub const MAX_GAUGE_ICON: usize = 64 << 10;
+/// Characters of what a gauge says.
+pub const MAX_GAUGE_TEXT: usize = 64;
+/// Lines of a gauge's card.
+pub const MAX_GAUGE_LINES: usize = 4;
 /// Characters in a URL.
 pub const MAX_URL: usize = 2_048;
 /// Headers on one request.
@@ -176,6 +409,15 @@ pub const MAX_HEADERS: usize = 32;
 pub const MAX_HEADER: usize = 4_096;
 /// Characters in a file name a plug-in asks to write.
 pub const MAX_WRITE_NAME: usize = 128;
+
+/// The `wait` of an `Http` that does not say, in seconds.
+pub const DEFAULT_WAIT: u32 = 15;
+/// The longest `wait` of an `Http` and the longest `after`, in seconds.
+pub const MAX_WAIT: u32 = 300;
+/// Bytes of a plug-in's record. A larger one is answered with [`SaveOutcome::TooLarge`].
+pub const MAX_RECORD: usize = 8 * 1024 * 1024;
+/// Bytes of a tool's arguments. Longer ones are answered with [`ToolOutcome::TooLarge`].
+pub const MAX_ARGUMENTS: usize = 1024 * 1024;
 
 /// Why a plug-in's message is refused; the plug-in is stopped for any of these.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,13 +432,22 @@ pub enum Fault {
     /// Too many, a name or value outside printable ASCII or over [`MAX_HEADER`], or a header of
     /// [`BLOCKED_HEADERS`] (or `Proxy-*`).
     Header,
+    /// A `wait` of no seconds, or a `wait` or an `after` over [`MAX_WAIT`].
+    Wait,
     /// Over [`MAX_NOTICE`] or with a control character.
     Notice,
-    /// A payload where none belongs, or none where one belongs (a `Write`, a `Picture`).
+    /// Over [`MAX_GAUGES`], [`MAX_RINGS`], [`MAX_GAUGE_ICON`], [`MAX_GAUGE_TEXT`], [`MAX_GAUGE_LINES`], [`MAX_BADGE`] or [`MAX_GLOW`], a ring over 100, a control character,
+    /// or a payload that is not as long as the icons together.
+    Gauges,
+    /// Not a strip the host takes ([`Strip::fits`]).
+    Strip,
+    /// Not a tool's name ([`crate::manifest::is_tool`]).
+    Tool,
+    /// A payload where none belongs, or none where one belongs (a `Write`, a `Picture`, a `Tool`).
     Payload,
 }
 
-/// Extensions the host never writes, whatever the manifest grants: what Windows runs, what the shell follows, what
+/// Extensions the host never writes for a plug-in: what Windows runs, what the shell follows, what
 /// configures a folder or a program, and the disk images that open as a drive. Compared without regard to letter
 /// case against the text after the last dot.
 pub const BLOCKED_EXTENSIONS: [&str; 52] = [
@@ -230,31 +481,38 @@ pub fn header_ok(h: &Header) -> bool {
     token(&h.name) && value(&h.value) && !BLOCKED_HEADERS.contains(&lower.as_str()) && !lower.starts_with("proxy-")
 }
 
+/// The text of a tool's arguments: a JSON object, and nothing beside it.
+pub fn object(payload: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(payload).ok()?;
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text).ok().map(|_| text)
+}
+
 impl FromPlugin {
     /// The shape check the host runs before it acts on a message: the tree's limits, the names, the addresses, and
-    /// whether the frame carried a payload where one belongs. Permissions (`files`, `net`) are the host's check
-    /// against the manifest; they are answered with `Refused`, not with a fault, so a plug-in can show the person
-    /// why.
+    /// whether the frame carried a payload where one belongs.
     pub fn check(&self, payload_len: usize) -> Result<(), Fault> {
-        let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. });
+        let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. } | FromPlugin::Save { .. } | FromPlugin::Tool { .. } | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. });
         if !payload_expected && payload_len > 0 {
             return Err(Fault::Payload);
         }
         match self {
             FromPlugin::Ui { tree } => tree.check().map_err(Fault::Tree),
-            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Close => Ok(()),
+            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Save { .. } | FromPlugin::Connect | FromPlugin::Front | FromPlugin::Close => Ok(()),
             FromPlugin::Write { name, .. } => {
                 if !is_write_name(name) {
                     return Err(Fault::WriteName);
                 }
                 (payload_len > 0).then_some(()).ok_or(Fault::Payload)
             }
-            FromPlugin::Http { url, headers, method, .. } => {
+            FromPlugin::Http { url, headers, method, wait, after, .. } => {
                 if url.len() > MAX_URL || crate::manifest::plugin_url(url).is_none() {
                     return Err(Fault::Url);
                 }
                 if headers.len() > MAX_HEADERS || !headers.iter().all(header_ok) {
                     return Err(Fault::Header);
+                }
+                if wait.is_some_and(|w| !(1..=MAX_WAIT).contains(&w)) || after.is_some_and(|a| a > MAX_WAIT) {
+                    return Err(Fault::Wait);
                 }
                 if *method == Method::Get && payload_len > 0 {
                     return Err(Fault::Payload);
@@ -262,10 +520,27 @@ impl FromPlugin {
                 Ok(())
             }
             FromPlugin::Picture { .. } => (payload_len > 0).then_some(()).ok_or(Fault::Payload),
+            FromPlugin::Tool { tool, .. } if !crate::manifest::is_tool(tool) => Err(Fault::Tool),
+            FromPlugin::Tool { .. } => (payload_len > 0).then_some(()).ok_or(Fault::Payload),
             FromPlugin::Notify { text, .. } => {
                 let ok = text.chars().count() <= MAX_NOTICE && !text.chars().any(char::is_control);
                 ok.then_some(()).ok_or(Fault::Notice)
             }
+            FromPlugin::Gauges { gauges } => {
+                let ok = |g: &Gauge| {
+                    (1..=MAX_GAUGE_ICON).contains(&(g.icon as usize))
+                        && g.rings.len() <= MAX_RINGS
+                        && g.rings.iter().all(|r| r.value <= 100)
+                        && g.text.chars().count() <= MAX_GAUGE_TEXT
+                        && g.badge.chars().count() <= MAX_BADGE
+                        && g.glow.is_none_or(|g| g.fits())
+                        && g.card.as_ref().is_none_or(GaugeCard::fits)
+                        && !g.text.chars().chain(g.badge.chars()).any(char::is_control)
+                };
+                let icons = || gauges.iter().map(|g| g.icon as usize).sum::<usize>();
+                (gauges.len() <= MAX_GAUGES && gauges.iter().all(ok) && icons() == payload_len).then_some(()).ok_or(Fault::Gauges)
+            }
+            FromPlugin::Strip { strip } => strip.as_ref().map_or(payload_len == 0, |s| s.fits(payload_len)).then_some(()).ok_or(Fault::Strip),
         }
     }
 }
@@ -280,9 +555,59 @@ mod tests {
     }
 
     #[test]
+    fn gauges_are_few_and_their_icons_are_the_payload() {
+        let ring = |value| Ring { value, level: Level::Info };
+        let glow = Glow { step: MAX_GLOW, left: 24, of: 24, look: GlowLook::Fuse };
+        let gauge = Gauge { icon: 3, rings: vec![ring(100), ring(0)], text: "每周剩 25%".into(), badge: "Y".into(), glow: Some(glow), card: None };
+        let line = GaugeLine { left: "本周".into(), right: "25%".into(), ring: Some(ring(25)), note: "周一 2:00 重置".into() };
+        let card = GaugeCard { title: "x".into(), subtitle: "a@b".into(), lines: vec![line.clone(); MAX_GAUGE_LINES], foot: "还剩 2 小时".into() };
+        let carded = |card: GaugeCard| FromPlugin::Gauges { gauges: vec![Gauge { card: Some(card), ..gauge.clone() }] }.check(3);
+        assert_eq!(carded(card.clone()), Ok(()));
+        assert_eq!(carded(GaugeCard { lines: vec![line.clone(); MAX_GAUGE_LINES + 1], ..card.clone() }), Err(Fault::Gauges));
+        assert_eq!(carded(GaugeCard { title: "a\nb".into(), ..card.clone() }), Err(Fault::Gauges));
+        assert_eq!(carded(GaugeCard { foot: "x".repeat(MAX_GAUGE_TEXT + 1), ..card.clone() }), Err(Fault::Gauges));
+        assert_eq!(carded(GaugeCard { lines: vec![GaugeLine { ring: Some(ring(101)), ..line }], ..card }), Err(Fault::Gauges));
+        let check = |gauges: Vec<Gauge>, payload| FromPlugin::Gauges { gauges }.check(payload);
+        assert_eq!(check(vec![], 0), Ok(()));
+        assert_eq!(check(vec![gauge.clone(); MAX_GAUGES], 3 * MAX_GAUGES), Ok(()));
+        assert_eq!(check(vec![Gauge { rings: vec![], text: String::new(), ..gauge.clone() }], 3), Ok(()));
+        assert_eq!(check(vec![gauge.clone(); MAX_GAUGES + 1], 3 * (MAX_GAUGES + 1)), Err(Fault::Gauges));
+        let bad = [
+            Gauge { icon: 0, ..gauge.clone() },
+            Gauge { icon: MAX_GAUGE_ICON as u32 + 1, ..gauge.clone() },
+            Gauge { icon: u32::MAX, ..gauge.clone() },
+            Gauge { rings: vec![ring(1); MAX_RINGS + 1], ..gauge.clone() },
+            Gauge { rings: vec![ring(101)], ..gauge.clone() },
+            Gauge { text: "x".repeat(MAX_GAUGE_TEXT + 1), ..gauge.clone() },
+            Gauge { text: "a\nb".into(), ..gauge.clone() },
+            Gauge { badge: "abc".into(), ..gauge.clone() },
+            Gauge { badge: "\n".into(), ..gauge.clone() },
+            Gauge { glow: Some(Glow { step: MAX_GLOW + 1, ..glow }), ..gauge.clone() },
+            Gauge { glow: Some(Glow { step: 0, ..glow }), ..gauge.clone() },
+            Gauge { glow: Some(Glow { left: 25, ..glow }), ..gauge.clone() },
+            Gauge { glow: Some(Glow { left: 0, of: 0, ..glow }), ..gauge.clone() },
+        ];
+        for g in bad {
+            assert_eq!(check(vec![g.clone()], g.icon as usize), Err(Fault::Gauges), "{g:?}");
+        }
+        for payload in [0, 2, 4] {
+            assert_eq!(check(vec![gauge.clone()], payload), Err(Fault::Gauges), "{payload}");
+        }
+        let json = r#"{"type":"gauges","gauges":[{"icon":3,"rings":[{"value":7}],"text":"a"}]}"#;
+        let read: FromPlugin = serde_json::from_str(json).unwrap();
+        assert_eq!(read, FromPlugin::Gauges { gauges: vec![Gauge { icon: 3, rings: vec![ring(7)], text: "a".into(), badge: String::new(), glow: None, card: None }] });
+        let look = |json: &str| serde_json::from_str::<Glow>(json).unwrap().look;
+        assert_eq!(look(r#"{"step":1,"left":2,"of":3}"#), GlowLook::Stripes);
+        assert_eq!(look(r#"{"step":1,"left":2,"of":3,"look":"of a later host"}"#), GlowLook::Stripes);
+        for look in [GlowLook::Stripes, GlowLook::Crumble, GlowLook::Dust, GlowLook::Count, GlowLook::Fuse] {
+            assert_eq!(serde_json::from_str::<GlowLook>(&serde_json::to_string(&look).unwrap()).unwrap(), look);
+        }
+    }
+
+    #[test]
     fn host_messages_are_tagged_json_objects() {
-        let open = serde_json::to_string(&ToPlugin::Open { api: crate::API }).unwrap();
-        assert_eq!(open, r#"{"type":"open","api":1}"#);
+        let open = serde_json::to_string(&ToPlugin::Open { api: crate::API, record: None, app: None }).unwrap();
+        assert_eq!(open, r#"{"type":"open","api":2}"#);
         assert_eq!(serde_json::to_string(&ToPlugin::Close).unwrap(), r#"{"type":"close"}"#);
         let file = ToPlugin::File { request: RequestId(3), outcome: FileOutcome::Data { size: 10 } };
         assert_eq!(serde_json::to_string(&file).unwrap(), r#"{"type":"file","request":3,"outcome":{"kind":"data","size":10}}"#);
@@ -300,9 +625,13 @@ mod tests {
             FromPlugin::Read { request: RequestId(1), file: FileId(2) },
             FromPlugin::Reveal { file: FileId(9) },
             FromPlugin::Write { request: RequestId(2), name: "a (compressed).png".into(), beside: Some(FileId(2)) },
-            FromPlugin::Http { request: RequestId(3), method: Method::Post, url: "https://api.example.com/shrink".into(), headers: vec![Header { name: "Authorization".into(), value: "Basic x".into() }] },
+            FromPlugin::Http { request: RequestId(3), method: Method::Post, url: "https://api.example.com/shrink".into(), headers: vec![Header { name: "Authorization".into(), value: "Basic x".into() }], wait: Some(180), after: Some(20) },
+            FromPlugin::Save { request: RequestId(4) },
             FromPlugin::Picture { picture: PictureId(1) },
+            FromPlugin::Tool { request: RequestId(5), tool: "GMAIL_FETCH_EMAILS".into() },
+            FromPlugin::Connect,
             FromPlugin::Notify { text: "done".into(), level: Level::Warning },
+            FromPlugin::Front,
             FromPlugin::Close,
         ];
         for m in msgs {
@@ -312,7 +641,7 @@ mod tests {
         let w: FromPlugin = serde_json::from_str(r#"{"type":"write","request":1,"name":"out.png"}"#).unwrap();
         assert_eq!(w, FromPlugin::Write { request: RequestId(1), name: "out.png".into(), beside: None });
         let h: FromPlugin = serde_json::from_str(r#"{"type":"http","request":1,"method":"GET","url":"https://a.b/"}"#).unwrap();
-        assert_eq!(h, FromPlugin::Http { request: RequestId(1), method: Method::Get, url: "https://a.b/".into(), headers: vec![] });
+        assert_eq!(h, FromPlugin::Http { request: RequestId(1), method: Method::Get, url: "https://a.b/".into(), headers: vec![], wait: None, after: None });
         let n: FromPlugin = serde_json::from_str(r#"{"type":"notify","text":"hi"}"#).unwrap();
         assert_eq!(n, FromPlugin::Notify { text: "hi".into(), level: Level::Info });
     }
@@ -330,12 +659,74 @@ mod tests {
         assert_eq!(write.check(1), Ok(()));
         assert_eq!(FromPlugin::Picture { picture: PictureId(1) }.check(0), Err(Fault::Payload));
         assert_eq!(FromPlugin::Picture { picture: PictureId(1) }.check(1), Ok(()));
-        let http = |m: Method| FromPlugin::Http { request: RequestId(1), method: m, url: "https://a.b/".into(), headers: vec![] };
+        let http = |m: Method| FromPlugin::Http { request: RequestId(1), method: m, url: "https://a.b/".into(), headers: vec![], wait: None, after: None };
         assert_eq!(http(Method::Get).check(0), Ok(()));
         assert_eq!(http(Method::Get).check(1), Err(Fault::Payload));
         assert_eq!(http(Method::Post).check(0), Ok(()));
         assert_eq!(http(Method::Post).check(1), Ok(()));
         assert_eq!(http(Method::Put).check(1), Ok(()));
+    }
+
+    #[test]
+    fn open_tells_of_the_record_only_when_the_host_keeps_one() {
+        let open = |record| serde_json::to_string(&ToPlugin::Open { api: 2, record, app: None }).unwrap();
+        assert_eq!(open(None), r#"{"type":"open","api":2}"#, "what a host from before records sends");
+        assert_eq!(open(Some(RecordOutcome::Data { size: 3 })), r#"{"type":"open","api":2,"record":{"kind":"data","size":3}}"#);
+        assert_eq!(open(Some(RecordOutcome::Empty)), r#"{"type":"open","api":2,"record":{"kind":"empty"}}"#);
+        assert_eq!(serde_json::from_str::<ToPlugin>(r#"{"type":"open","api":2}"#).unwrap(), ToPlugin::Open { api: 2, record: None, app: None });
+        let saved = ToPlugin::Saved { request: RequestId(2), outcome: SaveOutcome::TooLarge };
+        assert_eq!(serde_json::to_string(&saved).unwrap(), r#"{"type":"saved","request":2,"outcome":{"kind":"too_large"}}"#);
+    }
+
+    #[test]
+    fn open_tells_of_the_app_only_to_one() {
+        let open = ToPlugin::Open { api: 2, record: None, app: Some(AppState::Apart) };
+        let text = serde_json::to_string(&open).unwrap();
+        assert_eq!(text, r#"{"type":"open","api":2,"app":{"kind":"apart"}}"#);
+        assert_eq!(serde_json::from_str::<ToPlugin>(&text).unwrap(), open);
+        let ready = r#"{"type":"app","app":{"kind":"ready","since":"a later host's"}}"#;
+        assert_eq!(serde_json::from_str::<ToPlugin>(ready).unwrap(), ToPlugin::App { app: AppState::Ready });
+        let failed = ToPlugin::Tool { request: RequestId(2), outcome: ToolOutcome::Failed { text: "no".into() } };
+        assert_eq!(serde_json::to_string(&failed).unwrap(), r#"{"type":"tool","request":2,"outcome":{"kind":"failed","text":"no"}}"#);
+    }
+
+    #[test]
+    fn a_tool_has_a_tools_name_and_arguments() {
+        let tool = |name: &str, payload| FromPlugin::Tool { request: RequestId(1), tool: name.into() }.check(payload);
+        assert_eq!(tool("GMAIL_FETCH_EMAILS", 2), Ok(()));
+        assert_eq!(tool("GMAIL_FETCH_EMAILS", MAX_ARGUMENTS + 1), Ok(()), "too large is answered, not a fault");
+        assert_eq!(tool("GMAIL_FETCH_EMAILS", 0), Err(Fault::Payload));
+        for bad in ["", "gmail_fetch", "A/../B", "A B"] {
+            assert_eq!(tool(bad, 2), Err(Fault::Tool), "{bad:?}");
+        }
+        assert_eq!(object(br#" {"q":"is:unread"} "#), Some(r#" {"q":"is:unread"} "#));
+        for bad in [&b""[..], b"[]", b"1", b"{", b"{} {}", b"{\"a\":1},\"b\":{}", b"\xff{}"] {
+            assert_eq!(object(bad), None, "{bad:?}");
+        }
+        assert_eq!((FromPlugin::Connect.check(0), FromPlugin::Connect.check(1)), (Ok(()), Err(Fault::Payload)));
+    }
+
+    #[test]
+    fn a_record_is_saved_or_forgotten_by_its_payload() {
+        assert_eq!(FromPlugin::Save { request: RequestId(1) }.check(0), Ok(()), "forgets it");
+        assert_eq!(FromPlugin::Save { request: RequestId(1) }.check(MAX_RECORD + 1), Ok(()), "too large is answered, not a fault");
+    }
+
+    #[test]
+    fn a_wait_is_one_second_to_the_longest_and_a_request_may_be_held_as_long() {
+        let timed = |wait, after| FromPlugin::Http { request: RequestId(1), method: Method::Get, url: "https://a.b/".into(), headers: vec![], wait, after };
+        let http = |wait| timed(wait, None);
+        let plain = serde_json::to_string(&http(None)).unwrap();
+        assert!(!plain.contains("wait") && !plain.contains("after"));
+        assert_eq!(timed(None, Some(0)).check(0), Ok(()));
+        assert_eq!(timed(None, Some(MAX_WAIT)).check(0), Ok(()));
+        assert_eq!(timed(None, Some(MAX_WAIT + 1)).check(0), Err(Fault::Wait));
+        for ok in [None, Some(1), Some(DEFAULT_WAIT), Some(MAX_WAIT)] {
+            assert_eq!(http(ok).check(0), Ok(()), "{ok:?}");
+        }
+        for bad in [0, MAX_WAIT + 1, u32::MAX] {
+            assert_eq!(http(Some(bad)).check(0), Err(Fault::Wait), "{bad}");
+        }
     }
 
     #[test]
@@ -371,7 +762,7 @@ mod tests {
 
     #[test]
     fn the_host_and_framing_headers_are_the_hosts_alone() {
-        let http = |name: &str| FromPlugin::Http { request: RequestId(1), method: Method::Get, url: "https://a.b/".into(), headers: vec![Header { name: name.into(), value: "x".into() }] }.check(0);
+        let http = |name: &str| FromPlugin::Http { request: RequestId(1), method: Method::Get, url: "https://a.b/".into(), headers: vec![Header { name: name.into(), value: "x".into() }], wait: None, after: None }.check(0);
         for bad in ["Host", "host", "HOST", "Content-Length", "Transfer-Encoding", "Connection", "Keep-Alive", "Upgrade", "TE", "Trailer", "Expect", "Cookie", "Cookie2", "Proxy-Authorization", "proxy-connection", "Proxy-Anything"] {
             assert_eq!(http(bad), Err(Fault::Header), "{bad:?}");
         }
@@ -390,6 +781,8 @@ mod tests {
             method: Method::Get,
             url: url.into(),
             headers: headers.into_iter().map(|(n, v)| Header { name: n.into(), value: v.into() }).collect(),
+            wait: None,
+            after: None,
         }
         .check(0);
         assert_eq!(http("https://api.example.com/v1?x=1&y=%20", vec![("Accept", "image/png"), ("X-Empty", "")]), Ok(()));

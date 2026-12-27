@@ -30,7 +30,7 @@ use crate::kit::*;
 const QUERY: usize = 5;
 const CLOSE: usize = 3;
 const CLICK: usize = 0;
-const CLASS: &str = ft_launcher_win::centre::CLASS;
+pub const CLASS: &str = ft_launcher_win::centre::CLASS;
 /// The version the test server offers: above any version this program will carry for a while.
 const NEW: &str = "9.9.9";
 const MANIFEST_PATH: &str = "/releases/latest/download/FinalTools-update.json";
@@ -43,14 +43,19 @@ const INSTALLER_PATH: &str = "/releases/download/v9.9.9/FinalTools-9.9.9-Setup.e
 pub struct Answer {
     status: u32,
     body: Vec<u8>,
+    after: Duration,
 }
 
 impl Answer {
     pub fn ok(body: impl Into<Vec<u8>>) -> Answer {
-        Answer { status: 200, body: body.into() }
+        Answer { status: 200, body: body.into(), after: Duration::ZERO }
+    }
+    /// Sent only after a while, so that what the program shows meanwhile can be seen.
+    pub fn late(self, after: Duration) -> Answer {
+        Answer { after, ..self }
     }
     fn missing() -> Answer {
-        Answer { status: 404, body: b"not found".to_vec() }
+        Answer { status: 404, body: b"not found".to_vec(), after: Duration::ZERO }
     }
 }
 
@@ -112,6 +117,7 @@ fn serve(stream: &mut TcpStream, routes: &Mutex<Vec<(String, Answer)>>, seen: &M
     seen.lock().unwrap().push(head.clone());
     let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
     let answer = routes.lock().unwrap().iter().find(|(p, _)| *p == path).map(|(_, a)| a.clone()).unwrap_or_else(Answer::missing);
+    thread::sleep(answer.after);
     let out = format!("HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.status, answer.body.len());
     let _ = stream.write_all(out.as_bytes());
     let _ = stream.write_all(&answer.body);
@@ -254,6 +260,11 @@ pub fn query(l: &Launcher, setup: &Setup, what: &str, pred: impl Fn(&BTreeMap<St
     last.unwrap()
 }
 
+/// Waits for the window to be at its own place: it grows as its page comes up.
+pub fn arrived(l: &Launcher, setup: &Setup) {
+    query(l, setup, "the window has grown", |m| line(m, "moving") == "0");
+}
+
 fn line<'a>(m: &'a BTreeMap<String, String>, key: &str) -> &'a str {
     m.get(key).map_or("", String::as_str)
 }
@@ -275,7 +286,7 @@ fn picked(s: &State) -> Option<&str> {
 pub fn open_page(l: &Launcher, setup: &Setup, title: &str) -> HWND {
     l.summon();
     l.search("shezhi");
-    l.wait("设置 selected", |s| picked(s) == Some("设置"));
+    l.wait("设置 selected", |s| picked(s) == Some("FinalTools 设置"));
     assert!(wait_until(WAIT, || l.input_window().is_some_and(|h| foreground() == h)), "the input window in front before Enter\n{}", desk_report());
     press(VK_RETURN);
     let mut hwnd = HWND::default();
@@ -289,6 +300,11 @@ pub fn open_page(l: &Launcher, setup: &Setup, title: &str) -> HWND {
     );
     show_page(l, setup, title);
     hwnd
+}
+
+/// Waits until the window shows the page titled `title`.
+pub fn on_page(l: &Launcher, setup: &Setup, title: &str) {
+    query(l, setup, title, |m| line(m, "page") == title);
 }
 
 pub fn show_page(l: &Launcher, setup: &Setup, title: &str) -> BTreeMap<String, String> {
@@ -567,6 +583,41 @@ fn u05_without_its_server_file_a_test_build_reaches_nothing_and_offers_the_page(
     assert!(l.state().notice.as_deref().is_none_or(|n| !n.contains("有新版本")), "no notice");
     close_settings(&l);
     l.quit();
+}
+
+/// Two starts at the same moment with an installer waiting: the first gives way to the installer and has no window,
+/// and the second does not wait for one and then say that FinalTools does not answer. While the installer runs, a
+/// start leaves it alone. No window of ours shows, so the desktop is not held.
+#[test]
+fn u06_starts_at_the_same_moment_leave_the_waiting_installer_alone_and_say_nothing() {
+    let _one = serial();
+    let pair = KeyPair::generate().unwrap();
+    let bytes = installer_bytes();
+    let server = Server::start(Vec::new());
+    let release = manifest::decode(&signed(&pair, &bytes)).unwrap();
+    let setup = Setup::new("update-u06-together");
+    point_at(&setup, &server, &pair, &["installed"]);
+    setup.write_settings();
+    place_installer(&setup, &bytes);
+    write_full_record(&setup, Record { pending: Some(release.to_manifest()), ..Record::default() });
+
+    // The start that begins the install gives its mark to this process, which stands in for the installer's.
+    let mut installer = ChildGuard::spawn(std::process::Command::new("cmd").args(["/d", "/c", "set /p x="]).stdin(std::process::Stdio::piped()));
+    let start = || ChildGuard::spawn(setup.command().env("FT_TEST_INSTALLER", installer.0.id().to_string()));
+    let count = || (handed(&setup).matches("install-at-start").count(), read_record(&setup).expect("update.json").pending_starts);
+    for (i, child) in [start(), start()].iter_mut().enumerate() {
+        assert_eq!(child.wait_for(Duration::from_secs(20)), Some(0), "start {i} ends on its own, with no dialog");
+    }
+    assert_eq!(count(), (1, 1), "one installer for both:\n{}", handed(&setup));
+    assert_eq!(start().wait_for(Duration::from_secs(20)), Some(0), "a later start ends, too");
+    assert_eq!(count(), (1, 1), "still one:\n{}", handed(&setup));
+
+    // The installer ends without having brought the new version: the next start tries once more.
+    drop(installer.0.stdin.take());
+    assert!(installer.wait_for(Duration::from_secs(5)).is_some());
+    let mut last = ChildGuard::spawn(&mut setup.command());
+    assert_eq!(last.wait_for(Duration::from_secs(20)), Some(0));
+    assert_eq!(count(), (2, 2), "{}", handed(&setup));
 }
 
 /// A downloaded installer that waited through a session's end (decision 20): the next start installs it before

@@ -11,9 +11,11 @@ use std::hash::{Hash, Hasher};
 
 use ft_actions_core::registry::ContentKind;
 use ft_actions_core::tools::Rgb;
+use ft_common::lang::Lang;
 use ft_common::pathkey::PathKey;
 use ft_common::summon::Hotkey;
 use ft_launcher_core::catalog::EntryKey;
+pub use ft_launcher_core::settings::PinLook;
 use serde::{Deserialize, Serialize};
 
 use crate::groups::{Field, Refused};
@@ -46,6 +48,61 @@ pub struct Prefs {
     pub disabled_entries: DisabledEntries,
     /// 详细日志 (REQ-437).
     pub verbose_log: bool,
+    /// 抢回呼出快捷键: the summon hotkey is taken back from a program that holds it (the owner's request).
+    pub take_back_summon: bool,
+    /// 固定区样式 (the owner's request).
+    pub pin_look: PinLook,
+    /// 单按 Win 键呼出 (REQ-440).
+    pub win_tap_summon: bool,
+    /// 全屏时单按 Win 键 (REQ-441).
+    pub fullscreen_win_tap: FullscreenWinTap,
+    /// 界面语言 (REQ-442).
+    pub language: UiLanguage,
+}
+
+/// The language of the interface (REQ-442). A name, once shipped, never changes: files hold it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiLanguage {
+    /// 跟随系统: what [`Lang::of_windows`] gives.
+    #[default]
+    #[serde(rename = "system")]
+    System,
+    #[serde(rename = "zh-CN")]
+    Chinese,
+    #[serde(rename = "en")]
+    English,
+}
+
+impl UiLanguage {
+    pub const ALL: [UiLanguage; 3] = [UiLanguage::System, UiLanguage::Chinese, UiLanguage::English];
+
+    /// The language to show, on a Windows that gives `system`.
+    pub fn lang(self, system: Lang) -> Lang {
+        match self {
+            UiLanguage::System => system,
+            UiLanguage::Chinese => Lang::Zh,
+            UiLanguage::English => Lang::En,
+        }
+    }
+
+    /// The setting that shows `lang` on every Windows.
+    pub fn always(lang: Lang) -> UiLanguage {
+        match lang {
+            Lang::Zh => UiLanguage::Chinese,
+            Lang::En => UiLanguage::English,
+        }
+    }
+}
+
+/// What a tap of the Win key does while 全屏免打扰 keeps it from summoning (REQ-441).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FullscreenWinTap {
+    /// 打开开始菜单, as if this program were not there.
+    #[default]
+    StartMenu,
+    /// 不起作用.
+    Nothing,
 }
 
 impl Default for Prefs {
@@ -60,6 +117,11 @@ impl Default for Prefs {
             command_hotkeys: CommandHotkeys::default(),
             disabled_entries: DisabledEntries::default(),
             verbose_log: false,
+            take_back_summon: false,
+            pin_look: PinLook::default(),
+            win_tap_summon: false,
+            fullscreen_win_tap: FullscreenWinTap::default(),
+            language: UiLanguage::default(),
         }
     }
 }
@@ -394,6 +456,11 @@ struct Raw {
     command_hotkeys: Vec<RawCommandHotkey>,
     disabled_entries: Vec<String>,
     verbose_log: bool,
+    take_back_summon: bool,
+    pin_look: PinLook,
+    win_tap_summon: bool,
+    fullscreen_win_tap: FullscreenWinTap,
+    language: UiLanguage,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -423,6 +490,11 @@ impl From<&Prefs> for Raw {
             command_hotkeys: p.command_hotkeys.iter().map(|c| RawCommandHotkey { hotkey: c.hotkey, target: c.target.key().as_str().to_owned() }).collect(),
             disabled_entries: p.disabled_entries.iter().map(|k| k.as_str().to_owned()).collect(),
             verbose_log: p.verbose_log,
+            take_back_summon: p.take_back_summon,
+            pin_look: p.pin_look,
+            win_tap_summon: p.win_tap_summon,
+            fullscreen_win_tap: p.fullscreen_win_tap,
+            language: p.language,
         }
     }
 }
@@ -504,6 +576,11 @@ pub fn decode(text: &str) -> Result<Prefs, Refused> {
         command_hotkeys: CommandHotkeys::new(commands).map_err(|_| Refused::Invalid(Field::CommandHotkeysFull))?,
         disabled_entries: disabled,
         verbose_log: raw.verbose_log,
+        take_back_summon: raw.take_back_summon,
+        pin_look: raw.pin_look,
+        win_tap_summon: raw.win_tap_summon,
+        fullscreen_win_tap: raw.fullscreen_win_tap,
+        language: raw.language,
     })
 }
 
@@ -529,6 +606,11 @@ pub(crate) mod tests {
             command_hotkeys: CommandHotkeys::new(vec![command(CTRL_ALT_L, "action|lock"), command(bare_k, "item|C:\\TOOLS\\A.EXE")]).unwrap(),
             disabled_entries: DisabledEntries::new([EntryKey::new("lnk|C:\\MENU\\X.LNK")]).unwrap(),
             verbose_log: true,
+            take_back_summon: true,
+            pin_look: PinLook::Focus,
+            win_tap_summon: true,
+            fullscreen_win_tap: FullscreenWinTap::Nothing,
+            language: UiLanguage::English,
         }
     }
 
@@ -601,6 +683,11 @@ pub(crate) mod tests {
         assert_eq!(decode(r#"{ "v": 1 }"#), Err(Refused::Unreadable), "no data");
         assert_eq!(decode("{ broken"), Err(Refused::Unreadable));
         assert_eq!(decode(&with_data(r#"{ "theme": "sepia" }"#)), Err(Refused::Unreadable), "an unknown mode");
+        assert_eq!(decode(&with_data(r#"{ "pin_look": "plain" }"#)).map(|p| p.pin_look), Ok(PinLook::Plain));
+        for (name, language, shown) in [("system", UiLanguage::System, Lang::En), ("zh-CN", UiLanguage::Chinese, Lang::Zh), ("en", UiLanguage::English, Lang::En)] {
+            assert_eq!(decode(&with_data(&format!(r#"{{ "language": "{name}" }}"#))).map(|p| p.language), Ok(language));
+            assert_eq!(language.lang(Lang::En), shown, "on an English Windows");
+        }
         // The accent.
         assert_eq!(parse_hex("#3a7bd5"), parse_hex("#3A7BD5"));
         assert_eq!(parse_hex("#3a7bd5").map(Rgb::hex), Ok("#3A7BD5".to_string()));

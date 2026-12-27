@@ -1,6 +1,6 @@
 [package]
 name = "finaltools"
-version = "0.3.0"
+version = "0.12.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -37,13 +37,13 @@ path = "tests/desktop.rs"
 required-features = ["desktop-tests"]
 
 [workspace]
-members = ["crates/ft-actions-core", "crates/ft-actions-win", "crates/ft-clip-core", "crates/ft-clip-win", "crates/ft-common", "crates/ft-launcher-core", "crates/ft-launcher-win", "crates/ft-plugin-core", "crates/ft-plugin-guest", "crates/ft-plugin-host", "crates/ft-plugin-store", "crates/ft-prefs-core", "crates/ft-ui", "crates/ft-update-core", "crates/ft-update-win", "crates/ft-win-common", "examples/plugins/echo"]
+members = ["crates/ft-actions-core", "crates/ft-actions-win", "crates/ft-clip-core", "crates/ft-clip-win", "crates/ft-common", "crates/ft-launcher-core", "crates/ft-launcher-win", "crates/ft-notes-core", "crates/ft-notes-win", "crates/ft-plugin-core", "crates/ft-plugin-guest", "crates/ft-plugin-host", "crates/ft-plugin-store", "crates/ft-prefs-core", "crates/ft-screenshot", "crates/ft-shot-core", "crates/ft-ui", "crates/ft-update-core", "crates/ft-update-win", "crates/ft-win-common", "examples/plugins/echo"]
 resolver = "3"
 
 [workspace.package]
 edition = "2021"
 rust-version = "1.100"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 
 [profile.release]
 codegen-units = 1
