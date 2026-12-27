@@ -27,6 +27,12 @@ pub(super) struct Cards {
     scroll: ScrollHandle,
 }
 
+/// What a card with `text` says.
+fn label(text: &str) -> String {
+    let n = text.chars().filter(|c| !c.is_whitespace()).count();
+    trf!(zh: ("粘贴的文字 · {} 字", counted(n)), en: ("Pasted text · {} {}", counted(n), if n == 1 { "character" } else { "characters" }))
+}
+
 /// `12,345`.
 fn counted(n: usize) -> String {
     let digits = n.to_string();
@@ -216,7 +222,7 @@ impl InputWindow {
     /// The row of cards.
     pub(super) fn cards(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let card = |(i, text): (usize, &String)| -> Stateful<Div> {
-            let label = trf!("粘贴的文字 · {} 字", "Pasted text · {} characters", counted(text.chars().filter(|c| !c.is_whitespace()).count()));
+            let label = label(text);
             let theme = *t;
             let open = cx.listener(move |this, _: &gpui::ClickEvent, window, cx| this.open_card(i, window, cx));
             let close = cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
@@ -297,6 +303,15 @@ mod tests {
         let mut none = Cards::default();
         assert!(!none.hold(vec!["x".into(); CARDS + 1], "") && none.shows(), "said where there is no card too");
         assert_eq!([0, 999, 1_240, 1_234_567].map(counted), ["0", "999", "1,240", "1,234,567"]);
+    }
+
+    #[test]
+    fn a_card_says_how_much_it_holds() {
+        let long = "字 ".repeat(1_240);
+        assert_eq!((label("\n一"), label(&long)), ("粘贴的文字 · 1 字".into(), "粘贴的文字 · 1,240 字".into()));
+        ft_common::lang::with(ft_common::lang::Lang::En, || {
+            assert_eq!((label("\na"), label(&long)), ("Pasted text · 1 character".into(), "Pasted text · 1,240 characters".into()));
+        });
     }
 
     #[test]

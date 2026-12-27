@@ -307,8 +307,14 @@ fn a_plugin_that_is_turned_off_is_turned_on() {
 }
 
 #[test]
-fn steps_read_as_a_sentence_in_either_language() {
+fn steps_and_names_read_as_a_sentence_in_either_language() {
     use ft_common::lang::{with, Lang};
+    let names = ["Gmail".to_string(), "Slack".to_string()];
+    assert!(text::unsure(&names).contains("断开 Gmail、Slack。"));
+    with(Lang::En, || {
+        assert!(text::unsure(&names).contains(" disconnecting Gmail, Slack. "));
+        assert!(text::sign_out_about(&names).contains(": Gmail, Slack. ") && text::forget_about(&names).contains(" Gmail, Slack would "));
+    });
     assert_eq!(text::steps(&["安装插件", "同意授权"]), "接下来会安装插件，然后同意授权。");
     assert_eq!(with(Lang::En, || text::steps(&["install the plug-in", "open the browser"])), "Next steps: install the plug-in, then open the browser.");
 }

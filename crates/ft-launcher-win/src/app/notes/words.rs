@@ -69,7 +69,7 @@ pub(super) fn exported(done: &Exported) -> String {
 }
 
 pub(super) fn trashed(count: usize) -> String {
-    trf!(zh: ("已删除 {count} 条笔记，可以在「最近删除」里找到。"), en: ("Deleted {}. Look in “Recently deleted” to get it back.", lang::count(count, "note", "notes")))
+    trf!(zh: ("已删除 {count} 条笔记，可以在「最近删除」里找到。"), en: ("Deleted {}. Look in “Recently deleted” to get deleted notes back.", lang::count(count, "note", "notes")))
 }
 
 pub(super) fn days(left: u64) -> String {
@@ -125,7 +125,7 @@ pub(super) fn refused(pictures: &[(Option<PathBuf>, Refused)]) -> Option<String>
     };
     let mut says: Vec<String> = pictures.iter().take(NAMED).map(|(file, why)| trf!("{}{}", "{} ({})", what(file), reason(*why))).collect();
     if pictures.len() > NAMED {
-        says.push(trf!("另外 {} 个也没有放入", "{} more were not added either", pictures.len() - NAMED));
+        says.push(trf!(zh: ("另外 {} 个也没有放入", pictures.len() - NAMED), en: ("{} not added either", lang::count(pictures.len() - NAMED, "more was", "more were"))));
     }
     (!says.is_empty()).then(|| trf!("没有放入：{}。", "Not added: {}.", says.join(tr!("；", "; "))))
 }
@@ -195,6 +195,8 @@ mod tests {
         let many: Vec<_> = (0..5).map(|i| (file(&format!("{i}.txt")), Refused::Unsupported)).collect();
         let says = refused(&many).unwrap();
         assert!(says.contains("「2.txt」") && !says.contains("「3.txt」") && says.contains("另外 2 个"), "{says}");
+        let ends = |n: usize| lang::with(lang::Lang::En, || refused(&many[..n]).unwrap());
+        assert!(ends(4).ends_with("; 1 more was not added either.") && ends(5).ends_with("; 2 more were not added either."), "{}", ends(4));
     }
 
     #[test]

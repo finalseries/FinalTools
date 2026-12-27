@@ -7043,9 +7043,10 @@ fn hide_notice(hwnd: HWND) {
     write_test_state();
 }
 
-/// The page a notice with the entry opens: where the hotkey it names is changed.
+/// The page a notice with the entry opens: where the hotkey it names is changed. The notice may have come before the
+/// language changed (04's REQ-442).
 fn notice_page(text: &str) -> settings::PageId {
-    if text.starts_with(COMMAND_NOTICE.s()) {
+    if COMMAND_NOTICE.both().iter().any(|begins| text.starts_with(begins)) {
         settings::PageId::CommandHotkeys
     } else {
         settings::PageId::Hotkeys
@@ -7446,6 +7447,16 @@ fn write_test_state() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notice_opens_its_page_after_a_change_of_the_language() {
+        use lang::{with, Lang};
+        for (then, now) in [(Lang::Zh, Lang::En), (Lang::En, Lang::Zh), (Lang::En, Lang::En)] {
+            let said = with(then, || command_target_text(OLD, "x", TargetState::Gone));
+            assert_eq!(with(now, || notice_page(&said)), settings::PageId::CommandHotkeys, "{said}");
+        }
+        assert_eq!(notice_page("FinalTools："), settings::PageId::Hotkeys);
+    }
     use std::sync::Mutex;
 
     #[test]

@@ -121,19 +121,23 @@ pub mod text {
         keyword.map_or_else(|| JOINED.to_string(), |k| trf!("{JOINED} · 在输入窗输入「{k}」打开", "{JOINED} · Type “{k}” in the launcher to open it"))
     }
 
+    fn list(names: &[String]) -> String {
+        names.join(tr!("、", ", "))
+    }
+
     pub fn sign_out_about(names: &[String]) -> String {
         if names.is_empty() {
             return tr!("登出后，应用要重新登录才能使用。", "After signing out, apps need a new sign-in before you can use them.").into();
         }
-        trf!("会先断开已接入的应用：{}。之后要重新登录、重新授权才能使用。", "The connected apps are disconnected first: {}. You then have to sign in and give access again to use them.", names.join(tr!("、", ",")))
+        trf!("会先断开已接入的应用：{}。之后要重新登录、重新授权才能使用。", "The connected apps are disconnected first: {}. You then have to sign in and give access again to use them.", list(names))
     }
 
     pub fn unsure(names: &[String]) -> String {
-        trf!("Composio 的登录已经失效，没能确认断开 {}。请到 Composio 的网站上检查并断开。", "The Composio sign-in is no longer valid, so it could not be confirmed that {} is disconnected. Check and disconnect it on Composio's website.", names.join(tr!("、", ",")))
+        trf!("Composio 的登录已经失效，没能确认断开 {}。请到 Composio 的网站上检查并断开。", "The Composio sign-in is no longer valid, so FinalTools could not confirm disconnecting {}. Check on Composio's website and disconnect there.", list(names))
     }
 
     pub fn forget_about(names: &[String]) -> String {
-        trf!("可以只在这台电脑登出。{}在 Composio 那边仍然保持授权，要到 Composio 的网站上断开。", "You can sign out on this computer only. {} would stay connected at Composio and must be disconnected on Composio's website.", names.join(tr!("、", ",")))
+        trf!("可以只在这台电脑登出。{}在 Composio 那边仍然保持授权，要到 Composio 的网站上断开。", "You can sign out on this computer only. {} would stay connected at Composio and must be disconnected on Composio's website.", list(names))
     }
 }
 
