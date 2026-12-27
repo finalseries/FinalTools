@@ -740,10 +740,10 @@ pub mod text {
     pub fn label(item: &Item) -> String {
         match item {
             Item::Section(s) => match s {
-                Section::Launcher => tr!("「输入窗」设置", "The “Launcher” settings").to_string(),
-                Section::Clipboard => tr!("「剪贴板历史」设置", "The “Clipboard history” settings").to_string(),
-                Section::Actions => tr!("「动作」设置", "The “Actions” settings").to_string(),
-                Section::Preferences => tr!("「个性化」设置", "The “Personalization” settings").to_string(),
+                Section::Launcher => tr!("「输入窗」设置", "The “Launcher” settings section").to_string(),
+                Section::Clipboard => tr!("「剪贴板历史」设置", "The “Clipboard history” settings section").to_string(),
+                Section::Actions => tr!("「动作」设置", "The “Actions” settings section").to_string(),
+                Section::Preferences => tr!("「个性化」设置", "The “Personalization” settings section").to_string(),
                 Section::Autostart => tr!("「开机启动」", "“Start with Windows”").to_string(),
                 Section::Commands => tr!("指令数据", "The command data").to_string(),
             },
@@ -754,7 +754,7 @@ pub mod text {
             Item::InputRetention => tr!("输入保留时间", "The time to keep input").to_string(),
             Item::Clipboard(c) => match c {
                 clip::Setting::MaxItems => tr!("最大条数", "The maximum number of items"),
-                clip::Setting::RetentionDays => tr!("保留天数", "The days to keep"),
+                clip::Setting::RetentionDays => tr!("保留天数", "The number of days to keep"),
                 clip::Setting::TextLimit => tr!("单条文本上限", "The limit for one text"),
                 clip::Setting::ImageLimit => tr!("单张图片上限", "The limit for one image"),
                 clip::Setting::ImageTotal => tr!("图片总量上限", "The total image limit"),
@@ -1101,11 +1101,14 @@ mod tests {
         assert_eq!(text::refused(&same, &oem), "无法导入：第 1 个指令快捷键（Ctrl+Alt+K）与呼出快捷键相同。什么都没有改变。");
         let long = invalid(Item::Alias { entry: 0, position: 0, alias: "一二三四五六七八九十一二三四五六七八九十多".to_string() }, Why::Duplicate);
         assert_eq!(text::refused(&long, &oem), "无法导入：别名「一二三四五六七八九十一二三四五六七八九十…」重复。什么都没有改变。");
-        let english = |e| ft_common::lang::with(ft_common::lang::Lang::En, || text::refused(e, &oem));
+        let english = |e: &ImportError| ft_common::lang::with(ft_common::lang::Lang::En, || text::refused(e, &oem));
         assert_eq!(english(&ImportError::Newer(2)), "Can't import: the backup's format version (2) is newer than this program. Nothing was changed.");
         assert_eq!(english(&same), "Can't import: Command shortcut 1 (Ctrl+Alt+K) is the same as another shortcut: The summon shortcut. Nothing was changed.");
         let blank = invalid(Item::NoSummon { index: 1 }, Why::Blank);
         assert_eq!(english(&blank), "Can't import: Item 2 of the do-not-summon list is empty. Nothing was changed.");
+        let launcher = |why| english(&invalid(Item::Section(Section::Launcher), why));
+        assert_eq!(launcher(Why::Missing), "Can't import: The “Launcher” settings section is missing. Nothing was changed.");
+        assert_eq!(launcher(Why::Malformed), "Can't import: The “Launcher” settings section has the wrong format. Nothing was changed.");
         for t in [text::IMPORT_ASK.s(), text::RESTORE_ASK.s(), &text::refused(&engine, &oem)] {
             assert!(!t.contains(['\n', '\r', '\t']), "{t}");
         }

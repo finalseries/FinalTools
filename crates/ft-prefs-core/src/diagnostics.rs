@@ -303,7 +303,8 @@ mod tests {
         use ft_common::lang::{with, Lang};
         assert_eq!(with(Lang::En, || readout::usage(&c, 100)), "Usage history: 1 recent, 1 learning record; about 100 B");
         let one = Counts { aliases: 1, command_hotkeys: 1, ..c };
-        assert!(with(Lang::En, || readout::settings(&one, 1)).contains(" 1 alias, ") && with(Lang::En, || readout::settings(&one, 1)).contains(" 1 command shortcut;"));
+        let en = with(Lang::En, || readout::settings(&one, 1));
+        assert!(en.contains(" 1 alias, ") && en.contains(" 1 command shortcut;"), "{en}");
         assert_eq!(readout::clipboard(None), "剪贴板历史：不可用");
         let k = ClipCounts { total: 3, text: 2, image: 1, files: 0, pinned: 1 };
         assert_eq!(readout::clipboard(Some((k, 1024 * 1024, 0))), "剪贴板历史：共 3 条（文本 2、图片 1、文件 0），置顶 1 条；图片 1.0 MB，磁盘占用 0 B");

@@ -53,7 +53,40 @@ struct Literal {
     after: String,
 }
 
-/// The string literals outside comments. Raw strings are left out: no text is written as one.
+/// Where the text of a string that starts at `i` starts, and how many `#` a raw one has. A name can end with `r` too.
+fn opens(s: &[char], i: usize) -> Option<(usize, usize)> {
+    if s[i] == '"' {
+        return Some((i + 1, 0));
+    }
+    let named = i.checked_sub(1).is_some_and(|b| s[b].is_alphanumeric() || s[b] == '_') && s[i - 1] != 'b';
+    let hashes = s[i + 1..].iter().take_while(|c| **c == '#').count();
+    (!named && s.get(i + 1 + hashes) == Some(&'"')).then_some((i + 2 + hashes, hashes))
+}
+
+/// What a string says, its escapes read.
+fn read(written: &str) -> String {
+    let (mut out, mut rest) = (String::new(), written.chars());
+    while let Some(c) = rest.next() {
+        let escaped = if c == '\\' { rest.next() } else { None };
+        match escaped {
+            None => out.push(c),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some('u') => {
+                let code: String = rest.by_ref().skip(1).take_while(|c| *c != '}').collect();
+                out.extend(u32::from_str_radix(&code, 16).ok().and_then(char::from_u32));
+            }
+            // The rest of the line is left out, and the space the next one starts with.
+            Some('\n') => rest = rest.as_str().trim_start().chars(),
+            Some(c) => out.push(c),
+        }
+    }
+    out
+}
+
+/// The string literals outside comments.
 fn literals(source: &str) -> Vec<Literal> {
     let s: Vec<char> = source.chars().collect();
     let (mut i, mut line, mut code, mut found) = (0, 1, String::new(), Vec::<Literal>::new());
@@ -90,39 +123,22 @@ fn literals(source: &str) -> Vec<Literal> {
                 }
             }
             '\'' if s.get(i + 2) == Some(&'\'') => i += 2,
-            'r' if next == Some('#') && s.get(i + 2) == Some(&'"') => {
-                i += 3;
-                while i < s.len() && !(s[i] == '"' && s.get(i + 1) == Some(&'#')) {
-                    line += usize::from(s[i] == '\n');
-                    i += 1;
+            '"' | 'r' if opens(&s, i).is_some() => {
+                let (from, hashes) = opens(&s, i).unwrap_or_default();
+                let raw = s[i] == 'r';
+                let mut to = from;
+                while to < s.len() && !(s[to] == '"' && s[to + 1..].iter().take(hashes).filter(|c| **c == '#').count() == hashes) {
+                    to += if s[to] == '\\' && !raw { 2 } else { 1 };
                 }
-                i += 1;
-            }
-            // A raw one ends at the next quote.
-            'r' if next == Some('"') && !i.checked_sub(1).is_some_and(|b| s[b].is_alphanumeric() || s[b] == '_') => {
-                i += 2;
-                while i < s.len() && s[i] != '"' {
-                    line += usize::from(s[i] == '\n');
-                    i += 1;
-                }
-            }
-            '"' => {
-                let (at, mut text) = (line, String::new());
-                i += 1;
-                while i < s.len() && s[i] != '"' {
-                    if s[i] == '\\' {
-                        text.push(s[i]);
-                        i += 1;
-                    }
-                    text.push(s[i]);
-                    line += usize::from(s[i] == '\n');
-                    i += 1;
-                }
+                let written: String = s[from..to.min(s.len())].iter().collect();
                 if let Some(last) = found.last_mut() {
                     last.after = std::mem::take(&mut code);
                 }
                 let before = found.last().map_or_else(|| std::mem::take(&mut code), |l| l.after.clone());
-                found.push(Literal { text, line: at, before, after: String::new() });
+                let at = line;
+                line += written.matches('\n').count();
+                found.push(Literal { text: if raw { written } else { read(&written) }, line: at, before, after: String::new() });
+                i = to + hashes;
             }
             c => {
                 line += usize::from(c == '\n');
@@ -213,6 +229,8 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("format!(\"打开 {}\", \"FinalTools\")"), [1], "a value is no translation");
     assert_eq!(lines("a: b = c, \"一\", \"one\";"), [0; 0], "a row of a table");
     assert_eq!(lines("a(r\"\\\", \"一\")"), [1], "after a raw string");
+    assert_eq!(lines("a(r\"一\");\nText::new(\"一\", r\"one\");\nb(r##\"\"#二\"##);\nvar(\"三\")"), [1, 3, 4], "a raw one is read");
+    assert_eq!(lines(r#"Text::new("一", "\n"); a("\u{4e00}")"#), [1, 1], "escapes are read");
     assert_eq!(lines("x(\"one\");\n#[cfg(test)]\nmod tests {\n\"一\" }"), [0; 0]);
 }
 
