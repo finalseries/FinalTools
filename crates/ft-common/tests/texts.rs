@@ -197,13 +197,28 @@ fn arguments(of: &[Piece]) -> Vec<&[Piece]> {
     of.split(|p| p.is(',')).filter(|a| !a.is_empty()).collect()
 }
 
-/// What an argument says that is one literal, in brackets or not.
-fn alone(of: &[Piece]) -> Option<(&str, usize)> {
-    match of {
-        [Piece::Text { says, line } | Piece::Char { says, line }] => Some((says, *line)),
-        [Piece::Group(inner)] => alone(inner),
-        _ => None,
+/// What turns a literal into the type asked for, and says nothing.
+const ADDS_NOTHING: &[&str] = &["String", "as_str", "from", "into", "to_owned", "to_string"];
+
+/// What the literals of an argument say together, with the line of the first; `None` where a value has a part in it, or
+/// there is none. The place of a value written after it, `{}`, says nothing itself.
+fn says(of: &[Piece]) -> Option<(String, usize)> {
+    let mut all = None::<(String, usize)>;
+    for piece in of {
+        let part = match piece {
+            Piece::Text { says, line } if !says.replace("{}", "").contains('{') => Some((says.replace("{}", ""), *line)),
+            Piece::Char { says, line } => Some((says.clone(), *line)),
+            Piece::Sign(_) => None,
+            Piece::Group(inner) if inner.is_empty() => None,
+            Piece::Group(inner) => Some(says(inner)?),
+            Piece::Word(word) if ADDS_NOTHING.contains(&word.as_str()) => None,
+            Piece::Text { .. } | Piece::Word(_) => return None,
+        };
+        if let Some((said, line)) = part {
+            all.get_or_insert_with(|| (String::new(), line)).0.push_str(&said);
+        }
     }
+    all
 }
 
 /// `zh: (..)` or `en: (..)`: what is in its brackets.
@@ -244,16 +259,20 @@ fn tests(at: &[Piece]) -> Option<usize> {
 }
 
 impl Scan {
-    /// A text in both languages, each written as its argument is.
+    /// A text in both languages, each with the values it alone has.
     fn both(&mut self, zh: &[Piece], en: &[Piece]) {
         self.read(zh, Reader::Chinese);
         self.read(en, Reader::English);
+        self.blank(says(zh), says(en));
+    }
+
+    fn blank(&mut self, zh: Option<(String, usize)>, en: Option<(String, usize)>) {
         // What stands between two texts, a comma say, may be nothing in Chinese.
         let blank = |s: &str| s.trim().is_empty();
-        match (alone(zh), alone(en)) {
-            (Some((zh, line)), Some((en, _))) if if blank(zh) { en.chars().any(char::is_alphanumeric) } else { blank(en) } => self.wrong.push((line, zh.to_string())),
+        match (zh, en) {
+            (Some((zh, line)), Some((en, _))) if if blank(&zh) { en.chars().any(char::is_alphanumeric) } else { blank(&en) } => self.wrong.push((line, zh)),
             // A value on one side says something: beside it nothing is no text.
-            (None, Some((nothing, line))) | (Some((nothing, line)), None) if blank(nothing) => self.wrong.push((line, nothing.to_string())),
+            (None, Some((nothing, line))) | (Some((nothing, line)), None) if blank(&nothing) => self.wrong.push((line, nothing)),
             _ => {}
         }
     }
@@ -273,17 +292,17 @@ impl Scan {
             ("tr" | "wtr" | "trf", 3, _) | ("new" | "same", 5, _) if puts_together(inner) => self.wrong.push((line_of(inner).unwrap_or(0), "concat!".into())),
             ("trf", 3, [zh, en]) if of_language(zh, "zh").is_some() => {
                 let (zh, en) = (of_language(zh, "zh")?, of_language(en, "en")?);
-                let first = |of| self::arguments(of).first().copied().unwrap_or_default();
-                self.both(first(zh), first(en));
-                self.read(&zh[first(zh).len()..], Reader::Chinese);
-                self.read(&en[first(en).len()..], Reader::English);
+                self.both(zh, en);
             }
             ("tr" | "wtr", 3, [zh, en]) | ("new", 5, [zh, en]) => self.both(zh, en),
             ("tr" | "wtr", 3, _) | ("new", 5, _) => self.wrong.push((line_of(inner).unwrap_or(0), "more than two sides".into())),
             // What follows the two is in the English as well.
             ("trf", 3, [zh, en, values @ ..]) => {
-                self.both(zh, en);
-                values.iter().for_each(|v| self.read(v, Reader::English));
+                self.read(zh, Reader::Chinese);
+                values.iter().chain([en]).for_each(|v| self.read(v, Reader::English));
+                if values.is_empty() {
+                    self.blank(says(zh), says(en));
+                }
             }
             // The same in both languages, so it is the English too.
             ("same", 5, _) => self.read(inner, Reader::English),
@@ -389,6 +408,8 @@ fn what_the_english_reads_is_told_from_what_the_chinese_does() {
     assert_eq!(lines("tr!(\"保存\", (\"\"));\ntr!((\"保存\"), {\" \"});\ntr!((\"\"), \"Save\");\ntr!(name, \"\");\ntr!((\"一\"), (\"one\"))"), [1, 2, 3, 4], "nothing, in brackets");
     assert_eq!(lines("tr!(\"吉\", \"\u{20bb7}\");\ntr!(\"吉\", \"\\u{20bb7}\");\na(\"\u{20bb7}\");\na(\"\u{f900}\")"), [1, 2, 3, 4], "rare Han");
     assert_eq!(lines("tr!(a::<u8, u8>(), \"one\");\ntr!(\"一\", concat!(\"\"));\ntrf!(\"一{}\", \"one{}\", f(concat!('一')));\nText::new(\"一\", \"one\", \"二\")"), [1, 2, 3, 4], "not written plainly");
+    assert_eq!(lines("tr!(\"保存\".to_owned(), \"\".to_owned());\ntr!(String::from(\"保存\"), String::from(\" \"));\ntr!(\"保存\".to_owned(), \"Save\".to_owned())"), [1, 2], "nothing, as another type");
+    assert_eq!(lines("trf!(zh: (\"保存\"), en: (\"{}\", \"\"));\ntrf!(zh: (\"{}\", ' '), en: (\"Save\"));\ntrf!(zh: (\"{}\", \"保存\"), en: (\"{}\", \"Save\"));\ntrf!(zh: (\"第{}\", n), en: (\"{}\", n));\ntrf!(\"第{n}\", \"{n}\")"), [1, 2], "nothing, as a value");
     let spoken = "trf!(zh: (\"一\"), en: (ONE));\nlet label = \"二\";\ntrf!(zh: (\"三\"), en: (\"three\"))";
     assert_eq!(lines(spoken), [2], "the English of another text is not taken");
     assert_eq!(lines("tr![\"一\", \"one\"]; tr! { \"一\", \"one\" }; trf![\"一\", \"one\"]; trf! { zh: (\"一\"), en: (\"one\"), }"), [0; 0], "any brackets");

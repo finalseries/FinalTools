@@ -180,14 +180,13 @@ impl ContentAction {
     /// its engine's name, its template's lookup name (so `bing` finds 用必应搜索) and the names of web search
     /// itself.
     pub fn names(&self) -> Vec<Cow<'_, str>> {
-        let mut names = vec![self.display()];
-        if let ContentAction::WebSearch(search) = self {
-            names.push(Cow::Borrowed(search.engine.as_str()));
-            if !search.lookup.is_empty() {
-                names.push(Cow::Borrowed(search.lookup.as_str()));
-            }
+        let row = self.kind().row();
+        let ContentAction::WebSearch(search) = self else { return row.lookup().map(Cow::Borrowed).collect() };
+        let mut names = vec![self.display(), Cow::Borrowed(search.engine.as_str())];
+        if !search.lookup.is_empty() {
+            names.push(Cow::Borrowed(search.lookup.as_str()));
         }
-        names.extend(self.kind().row().names.iter().map(|n| Cow::Borrowed(*n)));
+        names.extend(row.names.iter().map(|n| Cow::Borrowed(*n)));
         // REQ-442: what finds it does not depend on the language it shows in.
         names.push(with(if current() == Lang::Zh { Lang::En } else { Lang::Zh }, || self.display()));
         for at in (1..names.len()).rev() {

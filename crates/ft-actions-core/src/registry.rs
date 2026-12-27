@@ -298,11 +298,23 @@ impl Named {
     }
 }
 
-impl NamedRow {
-    /// Every lookup name, first the display name in the language it shows in now (REQ-442).
+/// Every lookup name, first the display name in the language it shows in now (REQ-442).
+fn lookup(display: Text, names: &'static [&'static str]) -> impl Iterator<Item = &'static str> {
+    let display = display.s();
+    std::iter::once(display).chain(names.iter().copied().filter(move |n| *n != display))
+}
+
+impl ContentRow {
+    /// Every lookup name, the display name first.
     pub fn lookup(&self) -> impl Iterator<Item = &'static str> + use<> {
-        let display = self.display.s();
-        std::iter::once(display).chain(self.names.iter().copied().filter(move |n| *n != display))
+        lookup(self.display, self.names)
+    }
+}
+
+impl NamedRow {
+    /// Every lookup name, the display name first.
+    pub fn lookup(&self) -> impl Iterator<Item = &'static str> + use<> {
+        lookup(self.display, self.names)
     }
 
     /// Its first English lookup name.
