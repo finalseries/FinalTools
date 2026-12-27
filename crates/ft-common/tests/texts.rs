@@ -261,7 +261,9 @@ fn tests(at: &[Piece]) -> Option<usize> {
     } else {
         return None;
     };
-    Some(i + at[i..].iter().position(ends)? + 1)
+    // Brackets among types, `A<{ 1 }>`, are no end.
+    let typed = |n: usize| matches!(at[n], Piece::Group('{', _)) && at.get(n + 1).is_some_and(|p| p.is('>') || p.is(','));
+    (i..at.len()).find(|n| ends(&at[*n]) && !typed(*n)).map(|end| end + 1)
 }
 
 impl Scan {
@@ -322,7 +324,7 @@ impl Scan {
             match &of[i..] {
                 [Piece::Text { says, .. }, ..] if IN_BOTH.contains(&says.as_str()) => {}
                 // By another name it would not be known here.
-                [text, renamed, Piece::Word(name), ..] if text.named("Text") && renamed.named("as") => self.wrong.push((0, format!("Text as {name}"))),
+                [text, renamed, Piece::Word(name), after @ ..] if text.named("Text") && renamed.named("as") && after.first().is_none_or(|p| p.is(',') || p.is(';')) => self.wrong.push((0, format!("Text as {name}"))),
                 [kind, Piece::Word(name), rest @ ..] if kind.named("type") && rest.split(|p| p.is(';')).next().and_then(|of| of.last()).is_some_and(|p| p.named("Text")) => {
                     self.wrong.push((0, format!("type {name} = Text")));
                 }
@@ -423,6 +425,7 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("#[cfg(test)]\nmacro_rules! a { () => { \"一\" } }\n\"二\";\n#[cfg(test)]\nmacro_rules! b ( () => { \"三\" } );\n\"四\""), [3, 6], "a macro for the tests");
     assert_eq!(lines("#[cfg(test,)]\nfn a() { \"一\" }\n#[cfg(all(windows, test,),)]\nfn b() { \"二\" }\n\"三\""), [5], "a comma at the end");
     assert_eq!(lines("#[cfg(test)]\na!(\"一\");\n#[cfg(test)]\nb::a! { \"二\" }\nc!(\"三\");"), [5], "a call of a macro");
+    assert_eq!(lines("#[cfg(test)]\nfn a() -> A<{ 1 + 1 }, { 2 }> { \"一\" }\nfn b() { \"二\" }"), [3], "brackets among the types");
     assert_eq!(lines("match a {\n#[cfg(test)]\nA => \"一\",\nB => \"二\",\n}"), [3, 4], "an arm is no item");
 }
 
@@ -440,6 +443,7 @@ fn what_the_english_reads_is_told_from_what_the_chinese_does() {
     assert_eq!(lines("<Text>::new(\"\", \"Save\");\n<a::lang::Text>::new(\"保存\", \"保存\");\nlang::Text::new(\"\", \"Save\");\na.map(Text::new);\n<Text>::new(\"保存\", \"Save\")"), [1, 2, 3, 0], "in every form");
     assert_eq!(lines("Text::r#new(\"\", \"Save\");\nr#tr!(\"保存\", \"保存\");\na(r#\"一\"#);\nnew!(42);\nsame!(b)"), [1, 2, 3], "a raw name, and a macro that only sounds like one");
     assert_eq!(lines("use a::{lang::Text as Label, Text};\ntype Name = Text;\ntype Full = a::lang::Text;\ntype Other = Texts;"), [0, 0, 0], "a text keeps its name");
+    assert_eq!(lines("use a::Text as Label;\n<Text as AsRef<str>>::as_ref(&a);\n<Text as Deref>::deref(&a)"), [0], "a trait is no name");
     assert_eq!(lines("trf!(\"保存{}\", \"\", a);\ntrf!(zh: (\"保存\"), en: (\" \"));\ntrf!(zh: (\"\"), en: (\"{}\", a));\nwtr!(\"保存\", \"\");\ntrf!(\"{}项\", \"{}\", a)"), [1, 2, 3, 4], "a language that is left out");
     let spoken = "trf!(zh: (\"一\"), en: (ONE));\nlet label = \"二\";\ntrf!(zh: (\"三\"), en: (\"three\"))";
     assert_eq!(lines(spoken), [2], "the English of another text is not taken");
