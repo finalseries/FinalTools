@@ -68,6 +68,36 @@ impl SearchSet {
         SearchSet { items, by_key }
     }
 
+    /// Only the catalog changed. The session keeps the user items, missing flags and aliases up to date
+    /// as they change. Reuse that entire suffix only if no input was hidden by a duplicate key.
+    pub(crate) fn replace_catalog(&mut self, previous: &CatalogSnapshot, catalog: &CatalogSnapshot, user: &UserData, missing: &HashSet<EntryKey>) {
+        let old = previous.entries.len();
+        if user.user_items.is_empty() || self.items.len() != old + user.user_items.len() {
+            *self = Self::new(catalog, user, missing);
+            return;
+        }
+
+        for item in &self.items[..old] {
+            self.by_key.remove(&item.entry.key);
+        }
+        if old != catalog.entries.len() {
+            for index in self.by_key.values_mut() {
+                *index = *index - old + catalog.entries.len();
+            }
+        }
+        for (index, entry) in catalog.entries.iter().enumerate() {
+            if self.by_key.insert(entry.key.clone(), index).is_some() {
+                // A new catalog key hides a user item or duplicates an earlier catalog key.
+                *self = Self::new(catalog, user, missing);
+                return;
+            }
+        }
+        self.items.splice(..old, catalog.entries.iter().map(|entry| SearchItem {
+            entry: entry.clone(),
+            aliases: indexed_aliases(user, &entry.key),
+        }));
+    }
+
     pub fn get(&self, key: &EntryKey) -> Option<&SearchItem> {
         self.by_key.get(key).map(|&i| &self.items[i])
     }
