@@ -30,7 +30,7 @@ fn merged(base: &[Line], local: &[Line], site: &[Line]) -> Vec<Line> {
     static NEXT: AtomicU64 = AtomicU64::new(1 << 40);
     let mut new = || u128::from(NEXT.fetch_add(1, Ordering::Relaxed)).to_be_bytes();
     let of = |lines| Version::new(&h, lines);
-    let out = merge_note(Some(of(base)), of(local), of(site), &mut new).1;
+    let out = merge_note(Some(of(base)), of(local), of(site), &[], &mut new).1;
     let every: HashSet<LineId> = out.iter().map(|l| l.id).collect();
     assert_eq!(every.len(), out.len(), "every id once");
     out
@@ -165,6 +165,31 @@ fn req_1154_what_each_side_did_to_the_lines() {
             &[(2, "a"), (3, "b"), (1, "p"), (4, "y"), (20, "s"), (5, "c")]
         ),
         ["a", "b", "p", "y", "s", "l", "c"]
+    );
+    // Two that were moved together take along what the site has added between them.
+    assert_eq!(
+        case(
+            &[(1, "a"), (2, "b"), (3, "c"), (4, "y"), (5, "z"), (6, "d")],
+            &[
+                (4, "y"),
+                (10, "l"),
+                (5, "z"),
+                (1, "a"),
+                (2, "b"),
+                (3, "c"),
+                (6, "d")
+            ],
+            &[
+                (1, "a"),
+                (2, "b"),
+                (3, "c"),
+                (4, "y"),
+                (20, "s"),
+                (5, "z"),
+                (6, "d")
+            ]
+        ),
+        ["y", "s", "l", "z", "a", "b", "c", "d"]
     );
     // Nor does what was added here before it.
     assert_eq!(
@@ -457,6 +482,7 @@ fn req_1143_without_a_common_version_nothing_is_lost_or_doubled() {
         None,
         Version::new(&h, &local),
         Version::new(&h, &site),
+        &[],
         &mut ids(5000),
     );
     assert_eq!(shown(&both), ["a", "!网站", "!本机", "d", "c"]);
@@ -464,6 +490,7 @@ fn req_1143_without_a_common_version_nothing_is_lost_or_doubled() {
         None,
         Version::new(&h, &local),
         Version::new(&h, &local),
+        &[],
         &mut ids(5000),
     );
     assert!(same == local);
@@ -475,6 +502,7 @@ fn req_1143_without_a_common_version_nothing_is_lost_or_doubled() {
         None,
         Version::new(&h, &local),
         Version::new(&h, &site),
+        &[],
         &mut ids(5000),
     );
     assert_eq!(shown(&both), ["a", "x", "b", "z", "y", "c"]);
@@ -488,7 +516,7 @@ fn req_1143_without_a_common_version_nothing_is_lost_or_doubled() {
     turned[2].rival = Some(turned[1].id);
     let every = |local: &[Line], site: &[Line]| {
         let of = |lines| Version::new(&h, lines);
-        merge_note(None, of(local), of(site), &mut ids(5000)).1
+        merge_note(None, of(local), of(site), &[], &mut ids(5000)).1
     };
     for text in ["甲版", "乙版"] {
         let one = note(&[(1, "a"), (2, text)]);
@@ -508,7 +536,7 @@ fn heads() {
     let changed = note(&[(1, "b")]);
     let both = |base: &Head, local: (&Head, &[Line]), site: (&Head, &[Line])| {
         let (l, s) = (Version::new(local.0, local.1), Version::new(site.0, site.1));
-        merge_note(Some(Version::new(base, &text)), l, s, &mut ids(5000)).0
+        merge_note(Some(Version::new(base, &text)), l, s, &[], &mut ids(5000)).0
     };
     let base = Head {
         folder: folder(1),
@@ -570,6 +598,34 @@ fn heads() {
             assert_eq!(got.folder, other.folder);
         }
     }
+    // Folder 7 is a part of 1: a note that is said to be in 1 now was not moved out of it.
+    let one = [Folder {
+        id: FolderId([1; 16]),
+        name: "工作".to_owned(),
+        also: vec![FolderId([7; 16])],
+    }];
+    let had = Head {
+        folder: folder(7),
+        ..base
+    };
+    let went = Head {
+        folder: folder(7),
+        ..with_folder
+    };
+    let v = |head| Version::new(head, &text);
+    let merge = |local, site| merge_note(Some(v(&had)), v(local), v(site), &one, &mut ids(5000)).0;
+    for got in [merge(&base, &went), merge(&went, &base)] {
+        assert_eq!((got.trashed, got.with_folder), (Some(7), true));
+    }
+    assert_eq!(merge(&elsewhere, &went).trashed, None);
+    assert_eq!(
+        merge(&elsewhere, &base).folder,
+        folder(2),
+        "moved on one side only"
+    );
+    assert_eq!(merge(&base, &elsewhere).folder, folder(2));
+    assert_eq!(merge(&base, &had).folder, folder(1));
+    assert_eq!(merge(&had, &base).folder, folder(1));
     // Restored on one side; deleted twice.
     assert_eq!(both(&gone, (&base, &text), (&gone, &text)).trashed, None);
     assert_eq!(both(&gone, (&gone, &text), (&base, &text)).trashed, None);
@@ -614,7 +670,7 @@ fn a_mark_alone_is_no_change() {
         assert!(!outlives(had, now));
         let deleted = Version::new(&gone, base);
         for (local, site) in [(deleted, now), (now, deleted)] {
-            let (head, _) = merge_note(Some(had), local, site, &mut ids(5000));
+            let (head, _) = merge_note(Some(had), local, site, &[], &mut ids(5000));
             assert_eq!(head.trashed, Some(5));
         }
     }
@@ -1292,7 +1348,7 @@ fn random(seed: u64) {
     let h = head();
     let mut both = |base: &[Line], local: &[Line], site: &[Line]| {
         let of = |lines| Version::new(&h, lines);
-        merge_note(Some(of(base)), of(local), of(site), &mut made).1
+        merge_note(Some(of(base)), of(local), of(site), &[], &mut made).1
     };
     let (a, b) = (
         edited(&base, &mut rng, 1, moves),
@@ -1594,6 +1650,27 @@ fn random_rivals_are_the_same_from_both_sides() {
                 !askew(&ids(&one), [&ids(&a), &ids(&b)]),
                 "seed {seed}: askew"
             );
+            // What one side has between two lines that follow each other on the other side too is between them.
+            for (side, other) in [(&a, &b), (&b, &a)] {
+                // `None` is before the first and after the last.
+                let ends = |ids: Vec<LineId>| -> Vec<Option<LineId>> {
+                    let ids = ids.into_iter().map(Some);
+                    [None].into_iter().chain(ids).chain([None]).collect()
+                };
+                let shared = ends(order(other, side));
+                let every = ends(order(side, side));
+                let at = |id: LineId| one.iter().position(|l| l.id == id);
+                let is_new = |id: &Option<LineId>| id.is_some_and(|id| find(other, id).is_none());
+                for (n, s) in every.iter().enumerate().filter(|(_, id)| is_new(id)) {
+                    let x = *every[..n].iter().rfind(|id| !is_new(id)).unwrap();
+                    let y = *every[n..].iter().find(|id| !is_new(id)).unwrap();
+                    if shared.windows(2).any(|two| two == [x, y]) {
+                        let s = at(s.unwrap());
+                        let between = x.is_none_or(|x| at(x) < s) && y.is_none_or(|y| s < at(y));
+                        assert!(between, "seed {seed}: between");
+                    }
+                }
+            }
             // Two lines that stand the same way on both sides do so now.
             let both = order(&one, &a)
                 .into_iter()
