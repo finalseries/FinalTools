@@ -20,6 +20,9 @@ impl RenderedSurface {
     pub fn bgra(&self) -> &[u8] {
         &self.pixels
     }
+    pub fn into_bgra(self) -> Vec<u8> {
+        self.pixels
+    }
 }
 
 fn premultiply([b, g, r, a]: Pixel) -> Pixel {
