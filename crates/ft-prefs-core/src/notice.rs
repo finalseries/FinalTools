@@ -67,8 +67,7 @@ pub fn label(h: Holder) -> &'static str {
 }
 
 fn quoted<'a>(found: impl Iterator<Item = &'a Holder>) -> String {
-    let names: Vec<&str> = found.map(|h| label(*h)).collect();
-    tr!(names.iter().map(|n| format!("「{n}」")).collect(), names.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", "))
+    found.map(|h| trf!("「{}」", "“{}”", label(*h))).collect::<Vec<_>>().join(tr!("", ", "))
 }
 
 /// The startup notice (REQ-408): the groups that run their defaults and `userdata.json` if it is empty, with the

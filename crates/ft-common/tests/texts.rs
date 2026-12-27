@@ -24,7 +24,8 @@ const CRATES: &[&str] = &[
     "ft-win-common",
 ];
 
-/// Chinese that is no text of the interface: names things are found by, tables, and words to measure with.
+/// Files with Chinese that is no text of the interface: names things are found by, tables, and words to measure with.
+/// It may stand alone there; what is written as a text still needs its English.
 const NOT_SHOWN: &[&str] = &[
     "ft-actions-core/src/registry.rs",
     "ft-actions-core/src/search.rs",
@@ -116,11 +117,17 @@ fn literals(source: &str) -> Vec<Literal> {
         }
         i += 1;
     }
+    if let Some(last) = found.last_mut() {
+        last.after = code;
+    }
     found
 }
 
-/// The texts of one file that miss a language, with their lines.
-fn one_sided(source: &str) -> Vec<(usize, String)> {
+/// What a text in both languages is written in: its Chinese comes first, its English next.
+const PAIRS: &[&str] = &["tr!(", "trf!(", "Text::new("];
+
+/// The texts of one file that miss a language, with their lines. With `alone`, Chinese outside of a text is allowed.
+fn one_sided(source: &str, alone: bool) -> Vec<(usize, String)> {
     // Tests stand at the end of a file.
     let tests = source.match_indices("\n#[cfg(test)]\n").find(|(i, mark)| {
         let head = source[i + mark.len()..].lines().next().unwrap_or_default();
@@ -130,7 +137,19 @@ fn one_sided(source: &str) -> Vec<(usize, String)> {
     let all = literals(source);
     let mut out = Vec::new();
     for (i, l) in all.iter().enumerate().filter(|(_, l)| han(&l.text)) {
-        let english = if l.before.ends_with("zh:(") { all[i + 1..].iter().find(|n| n.before.ends_with("en:(")) } else { all.get(i + 1).filter(|_| l.after == ",") };
+        let next = all.get(i + 1).filter(|_| l.after == ",");
+        // A macro that makes a table takes the two at the end of its row.
+        let english = if PAIRS.iter().any(|p| l.before.ends_with(p)) {
+            next
+        } else if l.before.ends_with("trf!(zh:(") {
+            all[i + 1..].iter().find(|n| n.before.ends_with("en:("))
+        } else {
+            let row = next.filter(|e| l.before.ends_with(',') && e.after.starts_with(';'));
+            if row.is_none() && alone {
+                continue;
+            }
+            row
+        };
         if english.is_none_or(|e| chinese(&e.text)) {
             out.push((l.line, l.text.clone()));
         }
@@ -159,11 +178,8 @@ fn every_text_is_in_both_languages() {
         assert!(!files.is_empty(), "{name} has sources");
         for file in files {
             let shown = file.strip_prefix(crates).unwrap().to_string_lossy().replace('\\', "/");
-            if NOT_SHOWN.contains(&shown.as_str()) {
-                continue;
-            }
             let source = fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
-            wrong.extend(one_sided(&source).into_iter().map(|(line, text)| format!("{shown}:{line}: {text}")));
+            wrong.extend(one_sided(&source, NOT_SHOWN.contains(&shown.as_str())).into_iter().map(|(line, text)| format!("{shown}:{line}: {text}")));
         }
     }
     assert!(wrong.is_empty(), "write these with tr!, trf! or Text::new, in both languages:\n{}", wrong.join("\n"));
@@ -171,11 +187,20 @@ fn every_text_is_in_both_languages() {
 
 #[test]
 fn a_text_without_its_english_is_found() {
-    let lines = |s: &str| one_sided(s).into_iter().map(|(line, _)| line).collect::<Vec<_>>();
+    let lines = |s: &str| one_sided(s, false).into_iter().map(|(line, _)| line).collect::<Vec<_>>();
     assert_eq!(lines("// 注释 \"注释\"\nlet a = tr!(\"一\", \"one\");\nlet q = '\"';\nlet b = \"二\";"), [4]);
     assert_eq!(lines("trf!(zh: (\"{n} 项\"), en: (\"{}\", count(n, \"item\", \"items\")))"), [0; 0]);
     assert_eq!(lines("tr!(\"一\", \"一\")"), [1, 1], "the English is Chinese");
     assert_eq!(lines("tr!(\"打开「设置」\", \"Open 「Settings」\")"), [1], "and so is its punctuation");
+    assert_eq!(lines("format!(\"打开 {}\", \"FinalTools\")"), [1], "a value is no translation");
+    assert_eq!(lines("a: b = c, \"一\", \"one\";"), [0; 0], "a row of a table");
     assert_eq!(lines("a(r\"\\\", \"一\")"), [1], "after a raw string");
     assert_eq!(lines("x(\"one\");\n#[cfg(test)]\nmod tests {\n\"一\" }"), [0; 0]);
+}
+
+#[test]
+fn a_name_may_stand_alone_but_a_text_beside_it_may_not() {
+    let lines = |s: &str| one_sided(s, true).into_iter().map(|(line, _)| line).collect::<Vec<_>>();
+    assert_eq!(lines("names: &[\"一\", \"二\"],\ndisplay: Text::new(\"一\", \"one\"),"), [0; 0]);
+    assert_eq!(lines("names: &[\"一\"],\ndisplay: Text::new(\"一\", \"二\"),"), [2]);
 }

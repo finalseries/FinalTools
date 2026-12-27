@@ -49,8 +49,14 @@ pub fn with<R>(lang: Lang, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// A text of the interface in both languages. It reads as the `str` of the language in use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What stands between two sentences that are put together: nothing in Chinese, a space in English.
+pub fn gap() -> &'static str {
+    crate::tr!("", " ")
+}
+
+/// A text of the interface in both languages. It reads as the `str` of the language in use, and is equal to what reads
+/// the same there, a text or a string.
+#[derive(Clone, Copy, Debug)]
 pub struct Text {
     pub zh: &'static str,
     pub en: &'static str,
@@ -105,6 +111,14 @@ impl From<Text> for String {
         t.s().to_string()
     }
 }
+
+impl PartialEq for Text {
+    fn eq(&self, other: &Text) -> bool {
+        self.s() == other.s()
+    }
+}
+
+impl Eq for Text {}
 
 impl PartialEq<str> for Text {
     fn eq(&self, other: &str) -> bool {
@@ -184,12 +198,20 @@ mod tests {
         assert_eq!(all(), ("你好", "你好".into(), "一", "「x」2".into()));
         assert_eq!(with(Lang::En, all), ("Hello", "Hello".into(), "one", "“x” 2".into()));
         assert_eq!(current(), Lang::Zh, "`with` ends with its closure");
+        assert_eq!((gap(), with(Lang::En, gap)), ("", " "));
     }
 
     #[test]
     fn with_ends_when_its_closure_panics() {
         assert!(std::panic::catch_unwind(|| with(Lang::En, || panic!("on purpose"))).is_err());
         assert_eq!(current(), Lang::Zh);
+    }
+
+    #[test]
+    fn equal_is_what_reads_the_same() {
+        let (a, b) = (Text::new("打开", "Open"), Text::new("打开", "Launch"));
+        assert!(a == "打开" && b == "打开" && a == b);
+        with(Lang::En, || assert!(a == "Open" && b != "Open" && a != b));
     }
 
     #[test]

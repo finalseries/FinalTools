@@ -31,6 +31,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ft_common::lang::gap;
 use ft_common::pathkey::PathKey;
 
 use crate::idle::{Activity, Schedule};
@@ -628,7 +629,7 @@ impl Updater {
             Phase::Ready { release, .. } => text::ready(&release.version, self.record.switches.install_on_exit),
             Phase::Installing { release, .. } => text::installing(&release.version),
             Phase::Found(r) => {
-                let mut s = text::found(&r.version);
+                let mut s = text::found(&r.version) + gap();
                 if !installed {
                     s.push_str(text::NOT_INSTALLED.s());
                 } else if self.automatic() {
@@ -652,12 +653,12 @@ impl Updater {
             line = match t {
                 Trouble::Hash => text::HASH_FAILED.to_string(),
                 Trouble::DownloadGaveUp => text::DOWNLOAD_GAVE_UP.to_string(),
-                Trouble::Download => format!("{}{}", text::DOWNLOAD_FAILED, line),
+                Trouble::Download => format!("{}{}{}", text::DOWNLOAD_FAILED, gap(), line),
                 Trouble::Install => text::INSTALL_FAILED.to_string(),
             };
         }
         if self.unsaved {
-            line = format!("{}{}", text::RECORD_NOT_SAVED, line);
+            line = format!("{}{}{}", text::RECORD_NOT_SAVED, gap(), line);
         }
         let can_check = matches!(self.phase, Phase::Idle | Phase::Found(_) | Phase::Ready { .. });
         let page = match (&self.phase, self.record.last_result.as_ref(), self.trouble) {
@@ -673,6 +674,7 @@ impl Updater {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ft_common::lang::{with, Lang};
     use crate::{base64, hex};
 
     const SIX_HOURS: u64 = CHECK_EVERY_SECS;
@@ -833,6 +835,7 @@ mod tests {
         u.checked(T0, CheckOutcome::None);
         u.saved(false);
         assert_eq!(u.status(T0).line, format!("{}{}", text::RECORD_NOT_SAVED, text::up_to_date(0)));
+        assert_eq!(with(Lang::En, || u.status(T0).line), "The update status could not be written to a file. You have the latest version (checked just now).");
         u.saved(true);
         assert_eq!(u.status(T0).line, text::up_to_date(0));
     }
@@ -911,6 +914,7 @@ mod tests {
         for attempt in 1..MAX_DOWNLOAD_ATTEMPTS {
             assert_eq!(u.downloaded(T0 + t, Err(DownloadFailure::Fetch)), vec![Step::Refresh], "attempt {attempt}");
             assert_eq!(u.status(T0 + t).line, format!("{}发现新版本 0.1.1。将在后台自动下载。", text::DOWNLOAD_FAILED));
+            assert_eq!(with(Lang::En, || u.status(T0 + t).line), "The update could not be downloaded. Version 0.1.1 is available. It will be downloaded in the background.");
             assert!(run(&mut u, t + 60, t + HOUR - 60).is_empty(), "attempt {attempt}: no download for an hour");
             t += HOUR;
             assert_eq!(u.tick(T0 + t, t), vec![Step::Download(release("0.1.1"))], "attempt {attempt}");

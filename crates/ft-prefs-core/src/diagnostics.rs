@@ -2,6 +2,7 @@
 //! data, so no entry name, path, alias, search text or clipboard content can reach it; the Windows display version,
 //! the one string from the system, is kept only as letters and digits.
 
+use ft_common::lang::count;
 use ft_common::{tr, trf};
 use ft_actions_core::settings::ActionSettings;
 use ft_launcher_core::user::UserData;
@@ -105,6 +106,14 @@ pub struct Facts {
     pub verbose_log: bool,
 }
 
+/// 剪贴板历史's counts, as the diagnostics and the 数据 page say them.
+fn clip_counts(k: ClipCounts) -> String {
+    trf!(
+        zh: ("剪贴板历史：共 {} 条（文本 {}、图片 {}、文件 {}），置顶 {} 条", k.total, k.text, k.image, k.files, k.pinned),
+        en: ("Clipboard history: {} in total ({} text, {}, {}), {} pinned", k.total, k.text, count(k.image, "image", "images"), count(k.files, "file", "files"), k.pinned)
+    )
+}
+
 /// The text 复制诊断信息 puts on the clipboard.
 pub fn text(f: &Facts) -> String {
     let mut out = String::from(tr!("FinalTools 诊断信息\n", "FinalTools diagnostics\n"));
@@ -141,11 +150,7 @@ pub fn text(f: &Facts) -> String {
     }
     out.push_str(&trf!("  搜索引擎：{}（启用 {}）\n", "  Search engines: {} ({} on)\n", c.engines, c.engines_enabled));
     match c.clipboard {
-        Some(k) => out.push_str(&trf!(
-            "  剪贴板历史：共 {} 条（文本 {}、图片 {}、文件 {}），置顶 {} 条\n",
-            "  Clipboard history: {} in total ({} text, {} images, {} files), {} pinned\n",
-            k.total, k.text, k.image, k.files, k.pinned
-        )),
+        Some(k) => out.push_str(&format!("  {}\n", clip_counts(k))),
         None => out.push_str(tr!("  剪贴板历史：不可用\n", "  Clipboard history: not available\n")),
     }
     match c.notes {
@@ -192,17 +197,9 @@ pub mod readout {
     /// 剪贴板历史: 02's readouts (REQ-298), or that the history is not available.
     pub fn clipboard(r: Option<(ClipCounts, u64, u64)>) -> String {
         match r {
-            Some((k, image, disk)) => trf!(
-                "剪贴板历史：共 {} 条（文本 {}、图片 {}、文件 {}），置顶 {} 条；图片 {}，磁盘占用 {}",
-                "Clipboard history: {} in total ({} text, {} images, {} files), {} pinned; images {}, on disk {}",
-                k.total,
-                k.text,
-                k.image,
-                k.files,
-                k.pinned,
-                readout_size(image),
-                readout_size(disk)
-            ),
+            Some((k, image, disk)) => {
+                trf!("{}；图片 {}，磁盘占用 {}", "{}; images {}, on disk {}", super::clip_counts(k), readout_size(image), readout_size(disk))
+            }
             None => tr!("剪贴板历史：不可用", "Clipboard history: not available").to_string(),
         }
     }

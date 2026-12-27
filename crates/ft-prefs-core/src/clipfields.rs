@@ -96,9 +96,8 @@ impl ClipField {
     pub fn allowed(self) -> String {
         let r = self.range();
         match self {
-            ClipField::MaxItems => trf!("请填 {}～{} 的整数", "enter a whole number from {} to {}", r.start(), r.end()),
+            ClipField::MaxItems | ClipField::FileListLimit => trf!("请填 {}～{} 的整数", "enter a whole number from {} to {}", r.start(), r.end()),
             ClipField::RetentionDays => trf!("请填 {}～{} 的整数（天）", "enter a whole number of days from {} to {}", r.start(), r.end()),
-            ClipField::FileListLimit => trf!("请填 {}～{} 的整数", "enter a whole number from {} to {}", r.start(), r.end()),
             _ => trf!("请填 {}～{}，可带单位 B、KB、MB、GB，不带单位按 MB", "enter {} to {}; B, KB, MB and GB are understood, and a number alone is in MB", size_text(*r.start()), size_text(*r.end())),
         }
     }
