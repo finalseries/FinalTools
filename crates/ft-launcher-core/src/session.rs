@@ -1747,16 +1747,15 @@ impl Session {
                 self.refresh(&mut out);
             }
             Event::UserItemsChecked(list) => {
-                let mut changed = false;
                 for (key, exists) in list {
                     if exists {
-                        changed |= self.missing.remove(&key);
-                    } else {
-                        changed |= self.missing.insert(key);
+                        if self.missing.remove(&key) {
+                            self.set.set_user_broken(&self.catalog, &key, false);
+                        }
+                    } else if !self.missing.contains(&key) {
+                        self.set.set_user_broken(&self.catalog, &key, true);
+                        self.missing.insert(key);
                     }
-                }
-                if changed {
-                    self.rebuild_set();
                 }
                 self.refresh(&mut out);
             }
