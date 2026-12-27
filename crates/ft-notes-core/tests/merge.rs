@@ -612,7 +612,7 @@ fn random_edits_on_two_computers_lose_nothing() {
 
 fn random(seed: u64) {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let moves = seed % 3 != 0;
+    let moves = !seed.is_multiple_of(3);
     let entries = [
         "牛奶",
         "# 标题",
