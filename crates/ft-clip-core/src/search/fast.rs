@@ -234,20 +234,43 @@ fn literal_in_pieces(src: &mut dyn NameSource, (id, k): (ItemId, usize), q: &Que
     let mut kmp = Kmp::new(&q.chars);
     let mut window: VecDeque<u32> = VecDeque::with_capacity(q.chars.len());
     let mut buf = Vec::new();
-    let mut i = 0u32;
+    let first = q.chars[0];
     let mut found = None;
     let mut read = 0u64;
-    let ok = src.read(id, k, &mut |piece: &str| {
-        for c in piece.chars() {
+    let ok = src.read(id, k, &mut |mut piece: &str| {
+        while !piece.is_empty() {
+            // With no partial match, skip ASCII up to the next possible start. Each skipped byte
+            // is one source character, and the next match will replace the entire marks window.
+            if kmp.at == 0 {
+                let skip = piece
+                    .bytes()
+                    .take_while(|b| b.is_ascii() && char::from(b.to_ascii_lowercase()) != first)
+                    .count();
+                read += skip as u64;
+                piece = &piece[skip..];
+            }
+            let mut chars = piece.chars();
+            let Some(c) = chars.next() else { break };
+            piece = chars.as_str();
+            let src_index = read as u32;
             read += 1;
-            let src_index = i;
-            i += 1;
             if c.is_whitespace() {
                 continue;
             }
-            buf.clear();
-            fold_into(c, &mut buf);
-            for &f in &buf {
+            let ascii;
+            let folded = if c.is_ascii() {
+                ascii = c.to_ascii_lowercase();
+                std::slice::from_ref(&ascii)
+            } else {
+                buf.clear();
+                fold_into(c, &mut buf);
+                &buf[..]
+            };
+            for &f in folded {
+                // A Unicode fold may start a match partway through its expansion.
+                if kmp.at == 0 && f != first {
+                    continue;
+                }
                 if window.len() == q.chars.len() {
                     window.pop_front();
                 }
