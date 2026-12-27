@@ -371,7 +371,7 @@ impl input::InputHost for Gauges {
         let gauges = rings.iter().zip(&self.0).enumerate().map(|(k, (rings, icon))| Gauge {
             plugin: "made-up".into(),
             icon: icon.clone(),
-            rings: rings.iter().map(|&(value, level)| Ring { value, level }).collect(),
+            rings: rings.iter().map(|&(value, level)| Ring { value, level, mark: None }).collect(),
             text: "本周剩 76%".into(),
             badge: ["Y", "N"].get(k).filter(|_| self.1.is_some()).map_or(String::new(), |b| (*b).into()),
             glow: self.1.filter(|_| k >= 2).map(|look| Glow { step: k as u8 - 1, left: [65, 41, 19][k - 2], of: 72, look }),

@@ -1,11 +1,11 @@
 //! What plug-ins show at the end of the input row while the box is empty (`docs/08-plugins/panel.md`, section 5): an icon
 //! with up to two rings around it, each filled clockwise from the top as far as something is left. The rings of a panel's
-//! cards ([`crate::plugin_panel`]) are drawn here too.
+//! cards ([`crate::plugin_panel`]) are drawn here too. A mark across a ring says what it is to be compared with.
 
 use std::f32::consts::TAU;
 
 use ft_plugin_core::protocol::{GaugeCard, Glow, Level, Ring};
-use gpui::{canvas, div, img, point, prelude::*, px, size, Bounds, BoxShadow, Div, FontWeight, Hsla, ImageSource, LineCap, PathBuilder, PathStyle, Pixels, Point, SharedString, StrokeOptions, TextRun, Window};
+use gpui::{canvas, div, fill, img, point, prelude::*, px, size, Bounds, BoxShadow, Div, FontWeight, Hsla, ImageSource, LineCap, PathBuilder, PathStyle, Pixels, Point, SharedString, StrokeOptions, TextRun, Window};
 
 use crate::glass::{Glassy, ROW_RADIUS};
 use crate::glow;
@@ -155,7 +155,7 @@ fn badge(says: &str, off: f32, t: &Theme) -> Div {
 pub(crate) fn draw(gauge: &Gauge, t: &Theme, scale: f32, still: bool) -> Div {
     let side = if gauge.rings.len() > 1 { ICON_IN_TWO } else { ICON };
     let icon = gauge.icon.as_ref().map(|p| p.drawn_at((side * scale).round() as u32));
-    let parts: Vec<(f32, Hsla)> = gauge.rings.iter().map(|r| (f32::from(r.value.min(100)) / 100.0, colour(r.level, t))).collect();
+    let parts = gauge.rings.iter().map(|r| Part::of(r, t)).collect();
     let around = gauge.glow.map_or(Vec::new(), |g| glow::around(g, t, still));
     let badge = (!gauge.badge.is_empty()).then(|| badge(&gauge.badge, BADGE_OFF, t));
     div()
@@ -171,45 +171,154 @@ pub(crate) fn draw(gauge: &Gauge, t: &Theme, scale: f32, still: bool) -> Div {
         .children(badge)
 }
 
+/// How far a ring or a bar is filled, and where its mark is, each a part of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Part {
+    pub value: f32,
+    pub mark: Option<f32>,
+    pub colour: Hsla,
+}
+
+impl Part {
+    pub fn of(ring: &Ring, t: &Theme) -> Part {
+        let part = |v: u8| f32::from(v.min(100)) / 100.0;
+        Part { value: part(ring.value), mark: ring.mark.map(part), colour: colour(ring.level, t) }
+    }
+}
+
+/// How wide a mark is on a line this thick, and how much is left empty on each side of it, or it would be lost in what is
+/// filled.
+fn mark_size(line: f32) -> (f32, f32) {
+    ((line * 0.4).max(1.4), (line * 0.35).max(0.9))
+}
+
+/// What is drawn from the beginning as far as `to`: all of it, but for `gap` on both sides of the mark. `round`: the end meets
+/// the beginning.
+fn beside(to: f32, mark: Option<f32>, gap: f32, round: bool) -> Vec<(f32, f32)> {
+    let mut pieces = vec![(0.0, to)];
+    for turn in [-1.0, 0.0, 1.0].into_iter().filter(|turn| round || *turn == 0.0) {
+        let Some(mark) = mark.map(|m| m + turn) else { break };
+        pieces = pieces.into_iter().flat_map(|(from, to): (f32, f32)| [(from, to.min(mark - gap)), (from.max(mark + gap), to)]).filter(|(from, to)| to > from).collect();
+    }
+    pieces.retain(|(from, to)| to > from);
+    pieces
+}
+
+/// The way left empty: its colour, and how thick it is on a line this thick. The system's grey may be as bright as its text:
+/// there it is a hairline.
+fn track(line: f32, t: &Theme) -> (Hsla, f32) {
+    if t.high_contrast { (t.disabled.into(), 0.8) } else { (t.blank, line) }
+}
+
 /// Rings in a box of this side, over all of it: each a line this thick, `step` from the middle of one to the middle of the
-/// next, filled that far.
-pub(crate) fn rings(parts: Vec<(f32, Hsla)>, side: f32, line: f32, step: f32, t: &Theme) -> Div {
-    // The system's grey may be as bright as its text: there the way left empty is a hairline.
-    let (track, thin): (Hsla, f32) = if t.high_contrast { (t.disabled.into(), 0.8) } else { (t.blank, line) };
+/// next.
+pub(crate) fn rings(parts: Vec<Part>, side: f32, line: f32, step: f32, t: &Theme) -> Div {
+    let ((track, thin), ink) = (track(line, t), Hsla::from(t.text));
+    let (wide, off) = mark_size(line);
     let all = canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            for (k, (value, colour)) in parts.iter().enumerate() {
+            for (k, part) in parts.iter().enumerate() {
                 let radius = side / 2.0 - line / 2.0 - k as f32 * step;
-                arc(bounds, radius, thin, 1.0, track, window);
-                arc(bounds, radius, line, *value, *colour, window);
+                // The ends are round, and reach half a line further.
+                let gap = |line: f32| (wide / 2.0 + off + line / 2.0) / (TAU * radius);
+                for piece in beside(1.0, part.mark, gap(thin), true) {
+                    arc(bounds, radius, thin, piece, track, window);
+                }
+                for piece in beside(part.value, part.mark, gap(line), true) {
+                    arc(bounds, radius, line, piece, part.colour, window);
+                }
+                if let Some(mark) = part.mark {
+                    // Over the ring on both sides, but not as far as the next one.
+                    let far = line / 2.0 + (step - line) / 2.0;
+                    let mut path = PathBuilder::stroke(px(wide));
+                    path.move_to(on_circle(bounds, radius - far, mark));
+                    path.line_to(on_circle(bounds, radius + far, mark));
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, ink);
+                    }
+                }
             }
         },
     );
     div().absolute().top_0().left_0().size_full().child(all.size_full())
 }
 
-/// `part` of a circle around the middle of `bounds`, from the top, clockwise.
-fn arc(bounds: Bounds<Pixels>, radius: f32, line: f32, part: f32, colour: Hsla, window: &mut Window) {
-    if part <= 0.0 {
+/// The same as a bar as large as what it is in, with its mark higher than it.
+pub(crate) fn bar(part: Part, t: &Theme) -> Div {
+    let (blank, ink) = (if t.high_contrast { t.disabled.into() } else { t.blank }, Hsla::from(t.text));
+    let all = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let (long, high) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            let (wide, off) = mark_size(high);
+            let gap = (wide / 2.0 + off) / long.max(1.0);
+            for (to, colour) in [(1.0, blank), (part.value, part.colour)] {
+                for (from, to) in beside(to, part.mark, gap, false) {
+                    let piece = Bounds::new(point(bounds.left() + px(from * long), bounds.top()), size(px((to - from) * long), bounds.size.height));
+                    window.paint_quad(fill(piece, colour).corner_radii(px(high / 2.0)));
+                }
+            }
+            if let Some(mark) = part.mark {
+                let at = (mark * long - wide / 2.0).min(long - wide).max(0.0);
+                let mark = Bounds::new(point(bounds.left() + px(at), bounds.top() - px(MARK_OVER)), size(px(wide), px(high + 2.0 * MARK_OVER)));
+                window.paint_quad(fill(mark, ink).corner_radii(px(wide / 2.0)));
+            }
+        },
+    );
+    div().size_full().child(all.size_full())
+}
+
+/// How far a bar's mark reaches over it, and under it.
+const MARK_OVER: f32 = 2.5;
+
+/// So much of the way around the middle of `bounds`, from the top, clockwise.
+fn on_circle(bounds: Bounds<Pixels>, radius: f32, part: f32) -> Point<Pixels> {
+    let middle = bounds.center();
+    point(middle.x + px(radius * (part * TAU).sin()), middle.y - px(radius * (part * TAU).cos()))
+}
+
+/// A circle around the middle of `bounds`, from one part of it to another.
+fn arc(bounds: Bounds<Pixels>, radius: f32, line: f32, (from, to): (f32, f32), colour: Hsla, window: &mut Window) {
+    if to <= from {
         return;
     }
-    let middle = bounds.center();
-    let at = |part: f32| point(middle.x + px(radius * (part * TAU).sin()), middle.y - px(radius * (part * TAU).cos()));
     let round = StrokeOptions { line_width: line, line_cap: LineCap::Round, ..StrokeOptions::default() };
     let mut path = PathBuilder::default().with_style(PathStyle::Stroke(round));
-    path.move_to(at(0.0));
+    path.move_to(on_circle(bounds, radius, from));
     // An arc that ends where it starts is none: a longer one goes in two.
-    if part > 0.5 {
-        path.arc_to(point(px(radius), px(radius)), px(0.0), false, true, at(0.5));
+    if to - from > 0.5 {
+        path.arc_to(point(px(radius), px(radius)), px(0.0), false, true, on_circle(bounds, radius, from + 0.5));
     }
-    if part >= 1.0 {
-        path.arc_to(point(px(radius), px(radius)), px(0.0), false, true, at(0.0));
+    path.arc_to(point(px(radius), px(radius)), px(0.0), false, true, on_circle(bounds, radius, to));
+    if to - from >= 1.0 {
         path.close();
-    } else {
-        path.arc_to(point(px(radius), px(radius)), px(0.0), false, true, at(part));
     }
     if let Ok(path) = path.build() {
         window.paint_path(path, colour);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mark_has_room_on_both_sides_also_where_a_ring_begins() {
+        let near = |pieces: Vec<(f32, f32)>, to: &[(f32, f32)]| {
+            assert_eq!(pieces.len(), to.len(), "{pieces:?}");
+            assert!(pieces.iter().zip(to).all(|(a, b)| (a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5), "{pieces:?}");
+        };
+        near(beside(0.5, None, 0.1, true), &[(0.0, 0.5)]);
+        near(beside(0.0, Some(0.5), 0.1, true), &[]);
+        near(beside(0.3, Some(0.5), 0.1, true), &[(0.0, 0.3)]);
+        near(beside(0.45, Some(0.5), 0.1, true), &[(0.0, 0.4)]);
+        near(beside(1.0, Some(0.5), 0.1, true), &[(0.0, 0.4), (0.6, 1.0)]);
+        for mark in [0.0, 1.0] {
+            near(beside(1.0, Some(mark), 0.1, true), &[(0.1, 0.9)]);
+        }
+        near(beside(1.0, Some(0.05), 0.1, true), &[(0.15, 0.95)]);
+        near(beside(1.0, Some(1.0), 0.1, false), &[(0.0, 0.9)]);
+        near(beside(1.0, Some(0.0), 0.1, false), &[(0.1, 1.0)]);
     }
 }

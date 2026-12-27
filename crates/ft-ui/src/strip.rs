@@ -296,7 +296,7 @@ impl StripWindow {
         // An empty frame retires every image of the previous one.
         self.finish_frame(window);
         self.slides.keep(|_| false);
-        self.local = Local::default();
+        self.local.renew();
         self.received = Default::default();
         self.translated = None;
     }
@@ -367,6 +367,8 @@ impl Render for StripWindow {
         let root = div().relative().size_full().font_family(UI_FONT).text_color(t.text).child(glass::ground(&t));
         let Some(shown) = self.host.shown().filter(|_| self.host.visible()) else {
             self.suspend(window);
+            // What the pointer was on is not there in this frame. If it is again, that is told.
+            self.local = Local::default();
             return root;
         };
         self.slides.drawn_anew();

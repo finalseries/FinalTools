@@ -84,6 +84,14 @@ impl Local {
         self.inside = inside;
         self.left = (!inside).then_some(now);
     }
+    /// Everything begins anew but where the pointer is: that is only told as it changes.
+    pub fn renew(&mut self) {
+        *self = Local { inside: self.inside, left: self.left, ..Local::default() };
+    }
+    #[cfg(test)]
+    pub fn inside(&self) -> bool {
+        self.inside
+    }
     pub fn toggle(&mut self, key: String, tree: &Layout) {
         if !self.open.remove(&key) {
             let mut present = false;
