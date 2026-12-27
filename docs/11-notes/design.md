@@ -14,9 +14,9 @@ specification leaves the choice to the implementation or says nothing.
 | 5a | The window, 笔记 and 新建笔记, and what the program does before it ends | done |
 | 5b | Notes among the results of the input window, 存为笔记, the setting, the data page, exporting | done |
 
-Synchronising with an account is not in the specification.
-The ids of the lines are kept from the first version on because it would need them: without ids, two computers would
-give one line two different ones later.
+Synchronising with an account is in [sync.md](sync.md).
+The ids of the lines were kept from the first version on because it needs them: without ids, two computers would
+have given one line two different ones later.
 
 ## 2. The note
 
@@ -58,10 +58,12 @@ A note is a list of lines. A line is words with a style and a tick, or one pictu
 
 ## 4. The files
 
-One JSON file for each note and one for the folders, each with the number of its format, now 1. Reading is strict: a
+One JSON file for each note and one for the folders, each with the number of its format: 1, or 2 when it holds
+something that only synchronising needs ([sync.md](sync.md), section 3). Reading is strict: a
 field, a style or an order of things this version does not write makes the file unreadable, and it is then left as it is
 and reported (SAFE-1102, SAFE-1103). Repairing it would write back only what was understood. So **each change to the
-format, a new field included, needs a new number**, and the test `the_format_of_version_1` must keep passing.
+format, a new field included, needs a new number**, and the tests `the_format_of_version_1` and
+`the_format_of_version_2` must keep passing.
 
 A note keeps the id of its folder. When that folder does not exist, the note is shown in 未分类. So losing the folders'
 file loses no note.

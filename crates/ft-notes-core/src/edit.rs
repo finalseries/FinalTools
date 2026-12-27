@@ -937,6 +937,7 @@ impl Editor {
         Line {
             id: LineId((self.new_id)()),
             body: Body::Picture(picture),
+            rival: None,
         }
     }
 

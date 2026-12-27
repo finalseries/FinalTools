@@ -6,8 +6,8 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use ft_common::lang::Text;
 use crate::note::{FolderId, Head, NoteId};
+use ft_common::lang::Text;
 
 /// REQ-1133.
 pub const TRASH_DAYS: u64 = 30;
@@ -25,6 +25,9 @@ pub const TRASH: Text = Text::new("最近删除", "Recently deleted");
 pub struct Folder {
     pub id: FolderId,
     pub name: String,
+    /// REQ-1157: the folders that became one with this one, because two computers had given them one name. A note that still
+    /// names one of them is in here: a computer that was not connected may write such a note much later.
+    pub also: Vec<FolderId>,
 }
 
 /// Never the name (SAFE-1105).
@@ -59,6 +62,8 @@ pub struct Library {
     folders: Vec<Folder>,
     // Only membership matters here. Renaming and reordering leave the index valid.
     folder_ids: OnceLock<HashSet<FolderId>>,
+    /// Some folder is more than one: see [`Folder::also`]. Most people never have such a folder.
+    joined: bool,
     heads: Vec<Head>,
 }
 
@@ -76,6 +81,7 @@ fn selection(ids: &[NoteId]) -> impl Fn(&NoteId) -> bool + '_ {
 impl Library {
     pub fn new(folders: Vec<Folder>, heads: Vec<Head>) -> Library {
         Library {
+            joined: folders.iter().any(|f| !f.also.is_empty()),
             folders,
             folder_ids: OnceLock::new(),
             heads,
@@ -153,7 +159,15 @@ impl Library {
 
     /// The folder a note is shown in: none when its folder does not exist.
     pub fn folder_of(&self, head: &Head) -> Option<FolderId> {
-        head.folder.filter(|id| self.has_folder(*id))
+        let id = head.folder?;
+        if self.has_folder(id) {
+            return Some(id);
+        }
+        if !self.joined {
+            return None;
+        }
+        let holds = |f: &&Folder| f.also.contains(&id);
+        self.folders.iter().find(holds).map(|f| f.id)
     }
 
     fn has_folder(&self, id: FolderId) -> bool {
@@ -184,7 +198,10 @@ impl Library {
             _ if head.trashed.is_some() => false,
             Place::All => true,
             Place::Unfiled => self.folder_of(head).is_none(),
-            Place::Folder(id) => head.folder == Some(id), // list already checked the folder exists
+            // list already checked the folder exists.
+            Place::Folder(id) => {
+                head.folder == Some(id) || (self.joined && self.folder_of(head) == Some(id))
+            }
         }
     }
 
@@ -225,10 +242,15 @@ impl Library {
 
     /// REQ-1133: back to the folder each note was in, or to 未分类 when that folder is gone.
     pub fn restore(&mut self, ids: &[NoteId]) -> Vec<NoteId> {
-        let folders: Vec<FolderId> = self.folders.iter().map(|f| f.id).collect();
+        let folders = self
+            .folders
+            .iter()
+            .flat_map(|f| f.also.iter().chain([&f.id]));
+        let folders: Vec<FolderId> = folders.copied().collect();
         self.change(ids, |h| {
             let changed = h.trashed.take().is_some();
             if changed {
+                h.with_folder = false;
                 h.folder = h.folder.filter(|id| folders.contains(id));
             }
             changed
@@ -269,10 +291,12 @@ impl Library {
     /// REQ-1125: a new folder, after the others.
     pub fn create_folder(&mut self, id: FolderId, name: &str) -> Result<(), FolderError> {
         let name = self.check_name(name, None)?;
-        if self.index(id).is_some() {
+        let taken = |f: &Folder| f.id == id || f.also.contains(&id);
+        if self.folders.iter().any(taken) {
             return Err(FolderError::IdTaken);
         }
-        self.folders.push(Folder { id, name });
+        let also = Vec::new();
+        self.folders.push(Folder { id, name, also });
         self.folder_ids.take();
         Ok(())
     }
@@ -300,7 +324,11 @@ impl Library {
         let notes: Vec<NoteId> = self.list(Place::Folder(id)).iter().map(|h| h.id).collect();
         self.folders.retain(|f| f.id != id);
         self.folder_ids.take();
-        self.trash(&notes, now)
+        self.change(&notes, |h| {
+            h.trashed = Some(now);
+            h.with_folder = true;
+            true
+        })
     }
 
     fn index(&self, id: FolderId) -> Option<usize> {
@@ -353,6 +381,7 @@ mod tests {
                 created: 1,
                 modified: 1,
                 trashed: None,
+                with_folder: false,
             })
             .collect();
         heads[1].id = id(1);

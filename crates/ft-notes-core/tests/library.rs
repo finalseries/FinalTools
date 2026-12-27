@@ -25,6 +25,7 @@ fn head(n: u8, folder: Option<FolderId>, modified: u64) -> Head {
         created: 1,
         modified,
         trashed: None,
+        with_folder: false,
     }
 }
 
@@ -116,6 +117,7 @@ fn folder_membership_follows_the_folders_even_with_missing_or_repeated_ids() {
         .map(|n| Folder {
             id: folder(n),
             name: n.to_string(),
+            also: vec![],
         })
         .collect();
     folders.push(folders[0].clone());
@@ -156,7 +158,16 @@ fn req_1125_folder_names() {
             Err(FolderError::EmptyName)
         );
     }
-    for name in ["工作", " HOME ", "全部笔记", "未分类", "最近删除", "All notes", "uncategorized", "Recently Deleted"] {
+    for name in [
+        "工作",
+        " HOME ",
+        "全部笔记",
+        "未分类",
+        "最近删除",
+        "All notes",
+        "uncategorized",
+        "Recently Deleted",
+    ] {
         assert_eq!(
             l.create_folder(folder(3), name),
             Err(FolderError::NameTaken),
@@ -269,6 +280,7 @@ fn the_format_of_version_1() {
     let kept = [Folder {
         id: folder(1),
         name: "工作".into(),
+        also: vec![],
     }];
     assert_eq!(write_folders(&kept), folders);
     assert_eq!(read_folders(folders).as_deref(), Ok(&kept[..]));
@@ -283,10 +295,10 @@ fn safe_1102_and_1103_a_file_that_is_not_understood_whole_is_refused() {
         read_note(&good.replacen(from, to, 1)).err()
     };
     let damaged = Some(ReadError::Damaged);
-    assert_eq!(bad(r#""v":1"#, r#""v":2"#), Some(ReadError::Newer(2)));
+    assert_eq!(bad(r#""v":1"#, r#""v":3"#), Some(ReadError::Newer(3)));
     assert_eq!(
-        bad(r#""v":1,"data":{"#, r#""v":2,"other":{"#),
-        Some(ReadError::Newer(2)),
+        bad(r#""v":1,"data":{"#, r#""v":3,"other":{"#),
+        Some(ReadError::Newer(3)),
         "whatever else a newer file holds"
     );
     assert_eq!(bad(r#""v":1"#, r#""v":0"#), damaged);
@@ -323,6 +335,7 @@ fn folders_that_could_not_have_been_made_are_refused() {
         let made = |(id, name): &(u8, &str)| Folder {
             id: folder(*id),
             name: (*name).to_owned(),
+            also: vec![],
         };
         read_folders(&write_folders(
             &folders.iter().map(made).collect::<Vec<_>>(),
@@ -350,8 +363,18 @@ fn safe_1105_debug_output_has_no_folder_name() {
 /// 04's REQ-442: a folder that had a fixed place's English name before there was English stays as it is.
 #[test]
 fn a_folder_that_already_has_a_fixed_places_name_keeps_it() {
-    let mut l = Library::new(vec![Folder { id: folder(1), name: "All notes".into() }], Vec::new());
+    let mut l = Library::new(
+        vec![Folder {
+            id: folder(1),
+            name: "All notes".into(),
+            also: vec![],
+        }],
+        Vec::new(),
+    );
     assert_eq!(l.folders()[0].name, "All notes");
     assert_eq!(l.rename_folder(folder(1), "工作"), Ok(()));
-    assert_eq!(l.rename_folder(folder(1), "All notes"), Err(FolderError::NameTaken));
+    assert_eq!(
+        l.rename_folder(folder(1), "All notes"),
+        Err(FolderError::NameTaken)
+    );
 }

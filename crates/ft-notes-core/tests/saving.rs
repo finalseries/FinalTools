@@ -133,6 +133,7 @@ fn check_due_jobs(due: usize) {
             created: 1,
             modified,
             trashed: None,
+            with_folder: false,
         };
         (head, common::lines(&["text"]))
     };

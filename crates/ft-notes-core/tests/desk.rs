@@ -51,6 +51,7 @@ fn load(desk: &mut Desk) {
     let folder = |id, name: &str| Folder {
         id,
         name: name.to_owned(),
+        also: vec![],
     };
     let made = |n: u8, folder, trashed, entries: &[&str]| {
         let head = Head {
@@ -60,6 +61,7 @@ fn load(desk: &mut Desk) {
             created: u64::from(n),
             modified: 100 - u64::from(n),
             trashed,
+            with_folder: false,
         };
         let lines = lines(entries);
         let index = Index::new(&lines);
@@ -626,6 +628,7 @@ fn all_sheets_matches_individual_exports() {
             .map(|i| Folder {
                 id: FolderId([i; 16]),
                 name: format!("Folder {i}"),
+                also: vec![],
             })
             .collect();
         let entries = (1..=240)
@@ -643,6 +646,7 @@ fn all_sheets_matches_individual_exports() {
                     created: u64::from(i % 4),
                     modified: u64::from(i % 5),
                     trashed: (i % 11 == 0).then_some(at(0).date),
+                    with_folder: false,
                 };
                 let lines = match i % 13 {
                     0 => lines(&["  "]),

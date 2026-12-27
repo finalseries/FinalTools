@@ -66,6 +66,7 @@ fn head(n: u8) -> Head {
         created: 1,
         modified: 1,
         trashed: None,
+        with_folder: false,
     }
 }
 
@@ -124,6 +125,7 @@ fn notes_and_folders_come_back_as_they_were() {
     let folders = [Folder {
         id: FolderId([7; 16]),
         name: "工作".into(),
+        also: vec![],
     }];
     files.run(&note(1, "一")).unwrap();
     files.run(&note(2, "two")).unwrap();
@@ -146,7 +148,7 @@ fn k_1110_a_note_that_cannot_be_read_stays_and_the_others_work() {
         files.run(&note(n, "text")).unwrap();
     }
     let newer = fs::read_to_string(path(&dir, 2)).unwrap();
-    let newer = newer.replacen("\"v\":1", "\"v\":2", 1);
+    let newer = newer.replacen("\"v\":1", "\"v\":3", 1);
     fs::write(path(&dir, 1), b"\xff\xfe garbage").unwrap();
     fs::write(path(&dir, 2), &newer).unwrap();
     // The file of another note under this name.
@@ -607,7 +609,7 @@ fn req_1123_copies_that_nothing_uses_go() {
     // JSON may write any letter as its number, and it is the same name.
     let first = p[4].sha256.to_string();
     let escaped = format!("\\u{:04x}{}", first.as_bytes()[0], &first[1..]);
-    fs::write(path(&dir, 1), format!("{{\"v\":2,\"x\":\"{escaped}\"}}")).unwrap();
+    fs::write(path(&dir, 1), format!("{{\"v\":3,\"x\":\"{escaped}\"}}")).unwrap();
     files.run(&sweep(&p[..1], &p[4..5])).unwrap();
     assert!(read_picture(&dir, &p[4]).is_some());
     // While the file cannot be looked at, it is not known, and it is tried again.

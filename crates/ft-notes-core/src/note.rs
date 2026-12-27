@@ -189,6 +189,9 @@ pub enum Body {
 pub struct Line {
     pub id: LineId,
     pub body: Body,
+    /// REQ-1155: two computers gave the line different words, and this is one of them. All of them carry the id of the line
+    /// they come from. A line that is the only one left with an id has won, whatever it carries.
+    pub rival: Option<LineId>,
 }
 
 impl Line {
@@ -198,6 +201,7 @@ impl Line {
         Line {
             id,
             body: Body::Words(Words { mark, text }),
+            rival: None,
         }
     }
 
@@ -247,6 +251,8 @@ pub struct Head {
     pub modified: u64,
     /// When the note went to 最近删除 (REQ-1132).
     pub trashed: Option<u64>,
+    /// It went there because its folder was deleted, not by itself (REQ-1157). Only ever with `trashed`.
+    pub with_folder: bool,
 }
 
 /// REQ-1107: what a note is called.

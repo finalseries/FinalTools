@@ -17,11 +17,19 @@ use windows::Win32::Storage::FileSystem::{
 /// # Panics
 /// When Windows has no random numbers. An id that is not random could be the one of another note.
 pub fn random_id() -> [u8; 16] {
-    let mut id = [0; 16];
+    random()
+}
+
+/// Random bytes, also for keys and nonces.
+///
+/// # Panics
+/// As [`random_id`]: a nonce that is not random would give away what it seals.
+pub(crate) fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
     // SAFETY: the slice is writable for the whole call; the flag asks for no algorithm handle.
-    let status = unsafe { BCryptGenRandom(None, &mut id, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    let status = unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
     assert!(status.is_ok(), "no random numbers: {status:?}");
-    id
+    bytes
 }
 
 pub(crate) fn sha256(data: &[u8]) -> io::Result<[u8; 32]> {
