@@ -97,7 +97,7 @@ impl Library {
         self.heads.iter().find(|h| h.id == id)
     }
 
-    /// Look up many heads during one save, with the same first match as `head`.
+    /// Look up many heads with the same first match as `head`.
     pub(crate) fn lookup<'a>(&'a self, count: usize) -> impl Fn(NoteId) -> Option<&'a Head> {
         let index = (count >= BULK).then(|| {
             let mut index = HashMap::with_capacity(self.heads.len());
@@ -112,7 +112,7 @@ impl Library {
         }
     }
 
-    /// Only the ids in `needed` will be written. A sparse batch can stop at their first matches.
+    /// Only the ids in `needed` will be queried. A sparse batch can stop at their first matches.
     pub(crate) fn lookup_needed<'a>(
         &'a self,
         count: usize,
@@ -212,6 +212,24 @@ impl Library {
         self.change(&[id], |h| {
             h.trashed.is_none() && std::mem::replace(&mut h.modified, now) != now
         });
+    }
+
+    /// REQ-1129. Offer Unpin only when every selected id has a pinned head.
+    pub fn all_pinned(&self, ids: &[NoteId]) -> bool {
+        let pinned = |id: &NoteId| self.head(*id).is_some_and(|h| h.pinned);
+        if ids.len() < BULK {
+            return ids.iter().all(pinned);
+        }
+        // The list puts pinned notes first. Check both ends before building an index,
+        // but still check the middle since callers can supply ids in any order.
+        let last = ids.len() - 1;
+        if !pinned(&ids[0]) || !pinned(&ids[last]) {
+            return false;
+        }
+        let lookup = self.lookup_needed(ids.len(), ids.iter().copied());
+        ids[1..last]
+            .iter()
+            .all(|&id| lookup(id).is_some_and(|h| h.pinned))
     }
 
     /// REQ-1129.
