@@ -139,6 +139,15 @@ fn req_1154_what_each_side_did_to_the_lines() {
         case(&base, &local, &site),
         ["a", "bb", "e", "f", "c", "x", "dd"]
     );
+    // A line that goes does not make the one it stood by a moved one.
+    assert_eq!(
+        case(
+            &[(1, "a"), (2, "b"), (3, "c"), (4, "d")],
+            &[(3, "c"), (10, "l"), (1, "a"), (2, "b"), (4, "d")],
+            &[(3, "c"), (20, "s"), (4, "d")]
+        ),
+        ["c", "s", "l", "d"]
+    );
     // With a new line before the two.
     assert_eq!(
         case(
@@ -364,6 +373,19 @@ fn k_1132_chosen_differently_on_two_computers() {
     let chosen = note(&[(1, "[x] 丙")]);
     assert_eq!(shown(&merged(&had, &chosen, &there)), ["[x] 丙"]);
     assert_eq!(shown(&merged(&had, &there, &chosen)), ["[x] 丙"]);
+    // Also when it was changed there too, so that this computer's text goes into a new line.
+    let mut both_changed = there.clone();
+    both_changed[0] = Line {
+        rival: mark,
+        ..line(there[0].id, "[ ] 丁")
+    };
+    let out = shown(&merged(&had, &chosen, &both_changed));
+    assert!(out.contains(&"![x] 丙".to_owned()), "{out:?}");
+    // Each side chose another one, and made the same of it: the site's stays.
+    let one = note(&[(1, "[ ] 丙")]);
+    let other = note(&[(2, "[x] 丙")]);
+    assert_eq!(shown(&merged(&had, &one, &other)), ["[x] 丙"]);
+    assert_eq!(shown(&merged(&had, &other, &one)), ["[ ] 丙"]);
     // The same choice twice is a choice.
     assert_eq!(shown(&merged(&both, &first, &first)), ["x", "甲版", "y"]);
     let mut elsewhere = first.clone();
@@ -1046,6 +1068,12 @@ fn check(base: &[Line], local: &[Line], site: &[Line], out: &[Line], moves: bool
         let ids = lines.iter().map(|l| l.id);
         ids.filter(|id| find(within, *id).is_some()).collect()
     };
+    // Of two texts to choose from that are both empty by now, one stays.
+    let double = |l: &Line| {
+        let empty = l.words().is_some_and(|w| w.text.is_empty());
+        empty && l.rival.is_some() && find(out, l.id).is_none()
+    };
+    let doubles = local.iter().chain(site).any(double);
     if !moves {
         assert_eq!(of(out, base), of(base, out), "the order there was");
     }
@@ -1067,7 +1095,10 @@ fn check(base: &[Line], local: &[Line], site: &[Line], out: &[Line], moves: bool
                     (a, b) => a == b,
                 });
                 assert!(there || !new_text, "words were lost");
-                assert!(find(out, line.id).is_some(), "a line was lost");
+                assert!(
+                    double(line) || find(out, line.id).is_some(),
+                    "a line was lost"
+                );
             } else if find(other, line.id).is_none() {
                 assert!(find(out, line.id).is_none(), "a deleted line came back");
             }
@@ -1076,6 +1107,15 @@ fn check(base: &[Line], local: &[Line], site: &[Line], out: &[Line], moves: bool
             if find(local, line.id).is_none() && find(site, line.id).is_none() {
                 assert!(find(out, line.id).is_none());
             }
+        }
+        // Where neither side moved a line that is left, each finds its own order again. What was dropped does not count.
+        let left = |ids: Vec<LineId>| -> Vec<LineId> {
+            let there = |id: &LineId| find(out, *id).is_some();
+            ids.into_iter().filter(there).collect()
+        };
+        let as_before = |side| left(of(base, side)) == left(of(side, base));
+        if !base.is_empty() && !doubles && as_before(local) && as_before(site) {
+            assert_eq!(of(out, side), of(side, out), "the order of a side");
         }
         if !moves {
             // Nobody moved a line, so what a side has stands as it has it.
@@ -1238,6 +1278,9 @@ fn random_rivals_are_the_same_from_both_sides() {
         seen.sort();
         seen
     }
+    fn text(line: &Line) -> &str {
+        &line.words().unwrap().text
+    }
     fn unmarked(lines: &[Line]) -> Vec<Line> {
         let alone = |line: &Line| lines.iter().filter(|l| l.rival == line.rival).count() == 1;
         let mut out = lines.to_vec();
@@ -1249,7 +1292,13 @@ fn random_rivals_are_the_same_from_both_sides() {
     let texts = ["甲", "乙", "丙", "丁", "戊"];
     let case = |seed: u64| {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let mut base = note(&[(1, "甲"), (2, "乙"), (3, "丙"), (4, "丁"), (9, "end")]);
+        let mut base = note(&[
+            (1, "[ ] 甲"),
+            (2, "[ ] 乙"),
+            (3, "[ ] 丙"),
+            (4, "[ ] 丁"),
+            (9, "[ ] end"),
+        ]);
         let first = 2 + rng.below(3);
         for line in &mut base[..first] {
             line.rival = Some(LineId(1u128.to_be_bytes()));
@@ -1264,7 +1313,10 @@ fn random_rivals_are_the_same_from_both_sides() {
                         let id = lines[at].id;
                         lines[at] = Line {
                             rival,
-                            ..line(id, texts[rng.below(5)])
+                            ..line(
+                                id,
+                                &format!("[{}] {}", [" ", "x"][rng.below(2)], texts[rng.below(5)]),
+                            )
                         };
                     }
                     2 if lines.len() > 1 => drop(lines.remove(at)),
@@ -1280,7 +1332,10 @@ fn random_rivals_are_the_same_from_both_sides() {
                         let id = LineId((n * 100 + step).to_be_bytes());
                         let new = Line {
                             rival,
-                            ..line(id, texts[rng.below(5)])
+                            ..line(
+                                id,
+                                &format!("[{}] {}", [" ", "x"][rng.below(2)], texts[rng.below(5)]),
+                            )
                         };
                         lines.insert(at + 1, new);
                     }
@@ -1319,7 +1374,7 @@ fn random_rivals_are_the_same_from_both_sides() {
             let (a, b) = (unmarked(&a), unmarked(&b));
             let find = |lines: &[Line], id| lines.iter().find(|l| l.id == id).cloned();
             for (at, x) in one.iter().enumerate() {
-                for y in one[at + 1..].iter().filter(|y| y.body == x.body) {
+                for y in one[at + 1..].iter().filter(|y| text(y) == text(x)) {
                     let mark = |l: &Line| find(&base, l.id).and_then(|l| l.rival);
                     if mark(x).is_some() && mark(x) == mark(y) {
                         let left = |side: &[Line]| match (find(side, x.id), find(side, y.id)) {
@@ -1337,15 +1392,24 @@ fn random_rivals_are_the_same_from_both_sides() {
                 before.is_some() && find(side, id).is_some_and(|l| l.rival != before)
             };
             let chosen = |id: LineId| chose(&a, id) || chose(&b, id);
-            for (side, other) in [(&a, &b), (&b, &a)] {
+            for (side, other, is_site) in [(&a, &b, false), (&b, &a, true)] {
                 for l in side.iter().filter(|l| chose(side, l.id)) {
-                    let now = match find(other, l.id) {
-                        // Not chosen there, or changed there.
-                        Some(other) if other.body != l.body => continue,
-                        _ => find(&one, l.id),
+                    let was = find(&base, l.id).unwrap();
+                    // Changed there as well, or a tick or another text there that wins or is as good.
+                    let there = find(other, l.id).filter(|o| o.body != was.body);
+                    // Of two that were chosen, the one that has the text on the site.
+                    let twin = |o: &Line| {
+                        let there = find(&b, o.id).is_some_and(|o| text(&o) == text(l));
+                        chosen(o.id) && (there || !is_site)
                     };
-                    let twin = || one.iter().any(|o| o.body == l.body && chosen(o.id));
-                    assert!(now.is_some() || twin(), "seed {seed}: a chosen line");
+                    // A text that got a line of its own in this merge.
+                    let parted = |o: &Line| find(&a, o.id).is_none() && find(&b, o.id).is_none();
+                    let says = |o: &&Line| text(o) == text(l);
+                    let kept = one.iter().any(|o| o.body == l.body)
+                        || one.iter().filter(says).any(|o| twin(o) || parted(o))
+                        || (there.is_some() && one.iter().any(|o| says(&o)))
+                        || (text(l) == text(&was) && there.is_some());
+                    assert!(kept, "seed {seed}: a chosen line");
                 }
             }
             // What a side made two choices of stays two, unless the other one dropped a line or has a new text for them.
@@ -1367,8 +1431,11 @@ fn random_rivals_are_the_same_from_both_sides() {
             // What was written is there.
             for line in a.iter().chain(&b) {
                 let old = base.iter().find(|l| l.id == line.id);
-                if old.is_none_or(|old| old.body != line.body) {
-                    assert!(one.iter().any(|l| l.body == line.body), "seed {seed}: lost");
+                if old.is_none_or(|old| text(old) != text(line)) {
+                    assert!(
+                        one.iter().any(|l| text(l) == text(line)),
+                        "seed {seed}: lost"
+                    );
                 }
             }
             // Once more changes nothing, and neither does it without a common version.

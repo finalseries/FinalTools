@@ -229,12 +229,14 @@ impl Marks {
 
 type ById<'a> = HashMap<LineId, &'a Line>;
 
-/// A choice between a text and the same text is none: of the lines with one mark one with each text stays (REQ-1143), one that
-/// was chosen, or else the one that has it on the `site`. Where one side chose a line and dropped another, which the other side made the
-/// same as the chosen one, there is nothing to keep of it. Two that were both kept on purpose stay.
+/// A choice between a text and the same text is none: of the lines with one mark one with each text stays (REQ-1143). That is
+/// one that was chosen before one that was not, and then one that has it on the `site`. Where one side chose a line and dropped
+/// another, which the other side made the same as the chosen one, there is nothing to keep of it. Two that were both kept on
+/// purpose stay. `parted` has the lines that are new now, with the line they are a text of.
 fn without_doubles(
     marks: &Marks,
     lines: &mut Vec<Line>,
+    parted: &HashMap<LineId, LineId>,
     base: &ById<'_>,
     local: &ById<'_>,
     site: &ById<'_>,
@@ -247,32 +249,31 @@ fn without_doubles(
     }
     let sides = [(local, site), (site, local)];
     let mark = |side: &ById<'_>, id: &LineId| side.get(id).and_then(|l| l.rival);
-    // What one side kept, by the mark it has on the other. A line that is new now stands under the one it is a text of.
+    let origin = |line: &Line| parted.get(&line.id).copied().unwrap_or(line.id);
+    // What one side kept, by the mark it has on the other.
     let mut kept: [HashMap<LineId, Vec<&Body>>; 2] = Default::default();
-    let mut id = None;
     for line in lines.iter() {
-        if local.contains_key(&line.id) || site.contains_key(&line.id) {
-            id = Some(line.id);
-        }
+        let id = origin(line);
         for ((open, other), kept) in sides.iter().zip(&mut kept) {
-            let known = id.filter(|id| other.contains_key(id));
-            let mark = known.and_then(|id| mark(open, &id));
+            let mark = mark(open, &id).filter(|_| other.contains_key(&id));
             if let Some(mark) = mark {
                 kept.entry(mark).or_default().push(&line.body);
             }
         }
     }
     let mut marked: Vec<&Line> = lines.iter().filter(|l| l.rival.is_some()).collect();
-    let was_chosen = |line: &Line| {
-        let before = marks.before.get(&line.id).copied();
-        let taken = |side: &ById<'_>| side.get(&line.id).is_some_and(|l| l.rival != before);
+    let was_chosen = |id: LineId| {
+        let before = marks.before.get(&id).copied();
+        let taken = |side: &ById<'_>| side.get(&id).is_some_and(|l| l.rival != before);
         before.is_some() && (taken(local) || taken(site))
     };
-    marked.sort_by_key(|line| match site.get(&line.id) {
-        _ if was_chosen(line) => 0,
-        Some(there) if same(&there.body, &line.body) => 1,
-        Some(_) => 2,
-        None => 3,
+    marked.sort_by_key(|line| {
+        let there = match site.get(&line.id) {
+            Some(there) if same(&there.body, &line.body) => 0,
+            Some(_) => 1,
+            None => 2,
+        };
+        (!was_chosen(origin(line)), there)
     });
     let mut there: HashMap<Option<LineId>, Vec<&Body>> = HashMap::new();
     let mut doubles: HashSet<LineId> = HashSet::new();
@@ -311,7 +312,14 @@ fn merge_lines(
     if let Some(only) = only {
         let mut out = only.to_vec();
         let marks = Marks::new(base, local, site);
-        without_doubles(&marks, &mut out, &by_id(base), &by_id(local), &by_id(site));
+        without_doubles(
+            &marks,
+            &mut out,
+            &HashMap::new(),
+            &by_id(base),
+            &by_id(local),
+            &by_id(site),
+        );
         unmark_single(&mut out);
         return out;
     }
@@ -343,6 +351,7 @@ fn merge_lines(
     }
 
     let mut out = Vec::with_capacity(order.len());
+    let mut parted = HashMap::new();
     for id in order {
         let (line, other) = match (l.get(&id), s.get(&id)) {
             (Some(local), Some(site)) => {
@@ -356,13 +365,14 @@ fn merge_lines(
             }
             (None, None) => unreachable!("every id is of a side"),
         };
+        parted.extend(other.iter().map(|other| (other.id, id)));
         out.push(line);
         out.extend(other);
     }
     for line in &mut out {
         line.rival = line.rival.map(|mark| marks.meaning(mark));
     }
-    without_doubles(&marks, &mut out, &b, &l, &s);
+    without_doubles(&marks, &mut out, &parted, &b, &l, &s);
     unmark_single(&mut out);
     if out.is_empty() {
         // Each side deleted what the other had left. A note has a line.
@@ -478,6 +488,10 @@ fn merge_order<I: Copy + Eq + Hash>(
     site: &[I],
     kept: &HashSet<I>,
 ) -> Vec<I> {
+    // A line that goes is in nobody's way, and nothing was moved past it.
+    let left =
+        |ids: &[I]| -> Vec<I> { ids.iter().filter(|id| kept.contains(id)).copied().collect() };
+    let (base, local, site) = (&left(base), &left(local), &left(site));
     let places: HashMap<I, usize> = base.iter().enumerate().map(|(at, id)| (*id, at)).collect();
     let of_site: HashSet<I> = site.iter().copied().collect();
     let of_local: HashSet<I> = local.iter().copied().collect();
@@ -486,13 +500,12 @@ fn merge_order<I: Copy + Eq + Hash>(
     let mut own = moved_here.clone();
     own.retain(|id| !moved_there.contains(id));
     own.extend(local.iter().filter(|id| !of_site.contains(id)));
-    own.retain(|id| kept.contains(id));
 
     // A chain, so that putting something in costs the same everywhere. `None` is before the first.
     let mut next: HashMap<Option<I>, I> = HashMap::with_capacity(kept.len());
     let mut last = None;
     for id in site {
-        if kept.contains(id) && !own.contains(id) {
+        if !own.contains(id) {
             next.insert(last, *id);
             last = Some(*id);
         }
@@ -506,7 +519,7 @@ fn merge_order<I: Copy + Eq + Hash>(
         there.zip(place).is_some_and(|(there, place)| there < place)
     };
     let mut before = None;
-    for id in local.iter().filter(|id| kept.contains(id)) {
+    for id in local {
         if own.contains(id) {
             let place = places.get(id).filter(|_| !moved_here.contains(id));
             // Not between what the site has added there. After one of this computer's own there is nothing of it to pass.
