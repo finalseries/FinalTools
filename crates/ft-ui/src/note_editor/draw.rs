@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use ft_notes_core::edit::{Pos, Selection};
 use ft_notes_core::note::{Mark, Picture, Style};
+use ft_notes_core::search::Found;
 use gpui::{
     div, fill, point, prelude::*, px, relative, size, App, BorderStyle, Bounds, ContentMask,
     Context, CursorStyle, DragMoveEvent, Element, ElementId, ElementInputHandler, Entity,
@@ -85,6 +86,49 @@ pub(super) struct Frame {
     pub(super) boxes: Vec<Hitbox>,
     /// The pictures in sight, and where they are.
     pub(super) pictures: Vec<(Picture, Bounds<Pixels>)>,
+}
+
+/// Search returns marks in order, but callers of `NoteEditor::mark` can supply any order.
+/// Check both endpoints once so a long wrapped line can skip marks on either side of each row.
+#[derive(Default)]
+pub(super) struct SearchMarks {
+    marks: Vec<Found>,
+    ordered: bool,
+}
+
+impl SearchMarks {
+    pub(super) fn new(marks: Vec<Found>) -> Self {
+        let ordered = marks.is_sorted_by(|a, b| {
+            a.line < b.line
+                || (a.line == b.line
+                    && a.range.start <= b.range.start
+                    && a.range.end <= b.range.end)
+        });
+        Self { marks, ordered }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.marks.clear();
+    }
+
+    fn in_row(&self, line: usize, row: &Range<usize>) -> Vec<Range<usize>> {
+        let mut marks = self.marks.as_slice();
+        if self.ordered {
+            let first = marks.partition_point(|m| (m.line, m.range.end) <= (line, row.start));
+            marks = &marks[first..];
+            let count = marks.partition_point(|m| (m.line, m.range.start) < (line, row.end));
+            marks = &marks[..count];
+        }
+        marks
+            .iter()
+            .filter(|m| m.line == line)
+            .map(|m| {
+                let within = |p: usize| p.clamp(row.start, row.end) - row.start;
+                within(m.range.start)..within(m.range.end)
+            })
+            .filter(|m| !m.is_empty())
+            .collect()
+    }
 }
 
 /// The part of the row's words or picture that is selected.
@@ -285,16 +329,11 @@ impl NoteEditor {
                 });
             let picked = selected(selection, at.line, &range);
             let picked = picked.start - range.start..picked.end - range.start;
-            let found: Vec<Range<usize>> = self
-                .found
-                .iter()
-                .filter(|f| f.line == at.line && self.composed.is_none())
-                .map(|f| {
-                    let within = |p: usize| p.clamp(range.start, range.end) - range.start;
-                    within(f.range.start)..within(f.range.end)
-                })
-                .filter(|f| !f.is_empty())
-                .collect();
+            let found = if self.composed.is_none() {
+                self.found.in_row(at.line, &range)
+            } else {
+                Vec::new()
+            };
             let runs = runs(spec, mark, text, marked, &picked, &found, t);
             let Some(shaped) = self.layout.shape(at, Some(runs), window) else {
                 continue;
@@ -630,6 +669,47 @@ impl Element for Rows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// REQ-1130. Compare with scanning every mark, including across wrap boundaries and
+    /// when a caller supplies overlapping, nested, repeated or out-of-order ranges.
+    #[test]
+    fn row_marks_match_the_full_scan_in_input_order() {
+        let mark = |line, range| Found { line, range };
+        let cases = [
+            vec![],
+            vec![
+                mark(0, 1..8),
+                mark(1, 0..3),
+                mark(1, 3..3),
+                mark(1, 3..5),
+                mark(1, 3..5),
+                mark(1, 4..usize::MAX),
+                mark(2, 0..1),
+            ],
+            vec![mark(1, 0..8), mark(1, 2..4), mark(1, 5..6)],
+            vec![mark(1, 3..5), mark(1, 0..6)],
+            vec![mark(2, 0..2), mark(1, 3..6), mark(2, 1..4)],
+        ];
+        for all in cases {
+            let marks = SearchMarks::new(all.clone());
+            for line in 0..4 {
+                for start in 0..=8 {
+                    for end in start..=8 {
+                        let expected: Vec<_> = all
+                            .iter()
+                            .filter(|m| m.line == line)
+                            .filter_map(|m| {
+                                let a = start.max(m.range.start);
+                                let b = end.min(m.range.end);
+                                (a < b).then(|| a - start..b - start)
+                            })
+                            .collect();
+                        assert_eq!(marks.in_row(line, &(start..end)), expected);
+                    }
+                }
+            }
+        }
+    }
 
     /// REQ-1111. Every byte is drawn once, whatever is ticked, composed and selected.
     #[test]
