@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use ft_common::lang::{with, Lang};
+use ft_common::lang::{current, with, Lang};
 use ft_common::trf;
 
 use crate::content::{Context, Facts, FileRef, FrontWindow, ItemKind, Selected, Unread, WindowKind};
@@ -190,11 +190,9 @@ impl ContentAction {
         }
         names.extend(row_names);
         // REQ-442: what finds it does not depend on the language it shows in.
-        for lang in [Lang::Zh, Lang::En] {
-            let other = with(lang, || self.display());
-            if other != names[0] {
-                names.push(other);
-            }
+        let other = with(if current() == Lang::Zh { Lang::En } else { Lang::Zh }, || self.display());
+        if other != names[0] {
+            names.push(other);
         }
         names
     }

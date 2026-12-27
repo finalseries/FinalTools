@@ -66,6 +66,22 @@ fn literals(source: &str) -> Vec<Literal> {
                 }
                 continue;
             }
+            // Block comments nest.
+            '/' if next == Some('*') => {
+                let mut open = 0;
+                loop {
+                    match (s.get(i), s.get(i + 1)) {
+                        (Some('/'), Some('*')) => (open, i) = (open + 1, i + 2),
+                        (Some('*'), Some('/')) => (open, i) = (open - 1, i + 2),
+                        (Some(c), _) => (line, i) = (line + usize::from(*c == '\n'), i + 1),
+                        (None, _) => break,
+                    }
+                    if open == 0 {
+                        break;
+                    }
+                }
+                continue;
+            }
             // A character: 'x', '\n', '\''. A lifetime has no closing quote there.
             '\'' if next == Some('\\') => {
                 i += 3;
@@ -150,7 +166,7 @@ fn one_sided(source: &str, alone: bool) -> Vec<(usize, String)> {
             }
             row
         };
-        if english.is_none_or(|e| chinese(&e.text)) {
+        if english.is_none_or(|e| chinese(&e.text) || e.text.trim().is_empty()) {
             out.push((l.line, l.text.clone()));
         }
     }
@@ -191,6 +207,8 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("// 注释 \"注释\"\nlet a = tr!(\"一\", \"one\");\nlet q = '\"';\nlet b = \"二\";"), [4]);
     assert_eq!(lines("trf!(zh: (\"{n} 项\"), en: (\"{}\", count(n, \"item\", \"items\")))"), [0; 0]);
     assert_eq!(lines("tr!(\"一\", \"一\")"), [1, 1], "the English is Chinese");
+    assert_eq!(lines("Text::new(\"保存\", \"\");\ntr!(\"保存\", \" \")"), [1, 2], "the English is empty");
+    assert_eq!(lines("/* \"一\" /* \" */\n\"二\" */ a(\"三\")"), [2], "after a block comment");
     assert_eq!(lines("tr!(\"打开「设置」\", \"Open 「Settings」\")"), [1], "and so is its punctuation");
     assert_eq!(lines("format!(\"打开 {}\", \"FinalTools\")"), [1], "a value is no translation");
     assert_eq!(lines("a: b = c, \"一\", \"one\";"), [0; 0], "a row of a table");

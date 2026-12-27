@@ -176,22 +176,31 @@ pub mod readout {
 
     /// 设置与指令数据: what the settings files and the rest of `userdata.json` hold, and their size.
     pub fn settings(c: &Counts, bytes: u64) -> String {
+        let size = readout_size(bytes);
         trf!(
-            "设置与指令数据：自添条目 {} 项，别名 {} 个，固定 {} 项，停用的条目 {} 项，停用的动作 {} 个，指令快捷键 {} 个；约 {}",
-            "Settings and command data: {} items added, {} aliases, {} pinned, {} items disabled, {} actions disabled, {} command shortcuts; about {}",
-            c.user_items,
-            c.aliases,
-            c.pinned,
-            c.disabled_entries,
-            c.disabled_actions,
-            c.command_hotkeys,
-            readout_size(bytes)
+            zh: (
+                "设置与指令数据：自添条目 {} 项，别名 {} 个，固定 {} 项，停用的条目 {} 项，停用的动作 {} 个，指令快捷键 {} 个；约 {size}",
+                c.user_items, c.aliases, c.pinned, c.disabled_entries, c.disabled_actions, c.command_hotkeys
+            ),
+            en: (
+                "Settings and command data: {} added, {}, {} pinned, {} disabled, {} disabled, {}; about {size}",
+                count(c.user_items, "item", "items"),
+                count(c.aliases, "alias", "aliases"),
+                c.pinned,
+                count(c.disabled_entries, "item", "items"),
+                count(c.disabled_actions, "action", "actions"),
+                count(c.command_hotkeys, "command shortcut", "command shortcuts")
+            )
         )
     }
 
     /// 使用历史: 最近区 and 学习记录, and their estimated share of `userdata.json`.
     pub fn usage(c: &Counts, bytes: u64) -> String {
-        trf!("使用历史：最近区 {} 项，学习记录 {} 条；约 {}", "Usage history: {} recent, {} learning records; about {}", c.recents, c.learned, readout_size(bytes))
+        let size = readout_size(bytes);
+        trf!(
+            zh: ("使用历史：最近区 {} 项，学习记录 {} 条；约 {size}", c.recents, c.learned),
+            en: ("Usage history: {} recent, {}; about {size}", c.recents, count(c.learned, "learning record", "learning records"))
+        )
     }
 
     /// 剪贴板历史: 02's readouts (REQ-298), or that the history is not available.
@@ -291,6 +300,10 @@ mod tests {
         let s = readout::settings(&c, 3 * 1024 + 512);
         assert!(s.contains("自添条目 1 项") && s.contains("别名 2 个") && s.ends_with("约 3.5 KB"), "{s}");
         assert_eq!(readout::usage(&c, 100), "使用历史：最近区 1 项，学习记录 1 条；约 100 B");
+        use ft_common::lang::{with, Lang};
+        assert_eq!(with(Lang::En, || readout::usage(&c, 100)), "Usage history: 1 recent, 1 learning record; about 100 B");
+        let one = Counts { aliases: 1, command_hotkeys: 1, ..c };
+        assert!(with(Lang::En, || readout::settings(&one, 1)).contains(" 1 alias, ") && with(Lang::En, || readout::settings(&one, 1)).contains(" 1 command shortcut;"));
         assert_eq!(readout::clipboard(None), "剪贴板历史：不可用");
         let k = ClipCounts { total: 3, text: 2, image: 1, files: 0, pinned: 1 };
         assert_eq!(readout::clipboard(Some((k, 1024 * 1024, 0))), "剪贴板历史：共 3 条（文本 2、图片 1、文件 0），置顶 1 条；图片 1.0 MB，磁盘占用 0 B");
