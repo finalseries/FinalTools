@@ -229,7 +229,7 @@ pub fn updated_all(done: &[(String, Version)], failed: &[(String, String)], apar
     }
     if !apart.is_empty() {
         let names: Vec<String> = apart.iter().map(|name| trf!("「{name}」", "“{name}”")).collect();
-        out.push_str(&trf!(zh: ("{}需要选中后单独更新。", names.concat()), en: ("Select these to update them on their own: {}.", names.join(", "))));
+        out.push_str(&trf!(zh: ("{}需要选中后单独更新。", names.concat()), en: ("To update separately, select: {}.", names.join(", "))));
     }
     out.trim_end().to_string()
 }
@@ -310,8 +310,9 @@ mod tests {
         ft_common::lang::with(ft_common::lang::Lang::En, || {
             assert_eq!(
                 updated_all(&[(a(), v)], &[(b(), DOWNLOAD_FAILED.into()), (c(), DOWNLOAD_FAILED.into())], &["D".into(), "E".into()]),
-                "Updated: “A” 0.1.0. Not updated: “B”, “C” (The plug-in package could not be downloaded). Select these to update them on their own: “D”, “E”."
+                "Updated: “A” 0.1.0. Not updated: “B”, “C” (The plug-in package could not be downloaded). To update separately, select: “D”, “E”."
             );
+            assert_eq!(updated_all(&[], &[], &["D".into()]), "To update separately, select: “D”.");
             assert_eq!((updated_all(&[(a(), v)], &[], &[]), listed(1, 180)), ("Updated: “A” 0.1.0.".into(), "1 plug-in · updated 3 min ago".into()));
             assert_eq!(day("2026-12-04"), "2026-12-04");
         });

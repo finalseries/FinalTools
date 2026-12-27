@@ -74,8 +74,12 @@ fn read(written: &str) -> String {
             Some('r') => out.push('\r'),
             Some('t') => out.push('\t'),
             Some('0') => out.push('\0'),
+            Some('x') => {
+                let code: String = rest.by_ref().take(2).collect();
+                out.extend(u8::from_str_radix(&code, 16).ok().map(char::from));
+            }
             Some('u') => {
-                let code: String = rest.by_ref().skip(1).take_while(|c| *c != '}').collect();
+                let code: String = rest.by_ref().skip(1).take_while(|c| *c != '}').filter(|c| *c != '_').collect();
                 out.extend(u32::from_str_radix(&code, 16).ok().and_then(char::from_u32));
             }
             // The rest of the line is left out, and the space the next one starts with.
@@ -155,34 +159,47 @@ fn literals(source: &str) -> Vec<Literal> {
     found
 }
 
+/// The source with every module of tests blank, its lines kept. Such a module ends at the first `}` that starts a line.
+fn without_tests(source: &str) -> String {
+    let (mut out, mut rest) = (String::new(), source);
+    while let Some(at) = rest.match_indices("\n#[cfg(test)]\n").map(|(i, mark)| i + mark.len()).find(|&i| {
+        let head = rest[i..].lines().next().unwrap_or_default();
+        head.contains("mod ") && head.ends_with('{')
+    }) {
+        let end = rest[at..].find("\n}\n").map_or(rest.len(), |i| at + i + 2);
+        out.push_str(&rest[..at]);
+        out.extend(rest[at..end].matches('\n'));
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
 /// What a text in both languages is written in: its Chinese comes first, its English next.
 const PAIRS: &[&str] = &["tr!(", "trf!(", "Text::new("];
 
 /// The texts of one file that miss a language, with their lines. With `alone`, Chinese outside of a text is allowed.
 fn one_sided(source: &str, alone: bool) -> Vec<(usize, String)> {
-    // Tests stand at the end of a file.
-    let tests = source.match_indices("\n#[cfg(test)]\n").find(|(i, mark)| {
-        let head = source[i + mark.len()..].lines().next().unwrap_or_default();
-        head.contains("mod ") && head.ends_with('{')
-    });
-    let source = &source[..tests.map_or(source.len(), |(i, _)| i)];
-    let all = literals(source);
+    let all = literals(&without_tests(source));
     let mut out = Vec::new();
-    for (i, l) in all.iter().enumerate().filter(|(_, l)| han(&l.text)) {
+    for (i, l) in all.iter().enumerate() {
         let next = all.get(i + 1).filter(|_| l.after == ",");
         // A macro that makes a table takes the two at the end of its row.
-        let english = if PAIRS.iter().any(|p| l.before.ends_with(p)) {
-            next
+        let (text, english) = if PAIRS.iter().any(|p| l.before.ends_with(p)) {
+            (true, next)
         } else if l.before.ends_with("trf!(zh:(") {
-            all[i + 1..].iter().find(|n| n.before.ends_with("en:("))
+            (true, all[i + 1..].iter().find(|n| n.before.ends_with("en:(")))
         } else {
             let row = next.filter(|e| l.before.ends_with(',') && e.after.starts_with(';'));
-            if row.is_none() && alone {
-                continue;
-            }
-            row
+            (row.is_some() || !alone, row)
         };
-        if english.is_none_or(|e| chinese(&e.text) || e.text.trim().is_empty()) {
+        let blank = |s: &str| s.trim().is_empty();
+        let whole = match english {
+            // What stands between two texts, a comma say, may be nothing in Chinese.
+            Some(e) => !chinese(&e.text) && if blank(&l.text) { !e.text.chars().any(char::is_alphanumeric) } else { !blank(&e.text) },
+            None => false,
+        };
+        // Outside of a text only Chinese is one; `tr!` can pick among values that are no literals too.
+        if text && !whole && (han(&l.text) || english.is_some()) {
             out.push((l.line, l.text.clone()));
         }
     }
@@ -231,7 +248,9 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("a(r\"\\\", \"一\")"), [1], "after a raw string");
     assert_eq!(lines("a(r\"一\");\nText::new(\"一\", r\"one\");\nb(r##\"\"#二\"##);\nvar(\"三\")"), [1, 3, 4], "a raw one is read");
     assert_eq!(lines(r#"Text::new("一", "\n"); a("\u{4e00}")"#), [1, 1], "escapes are read");
-    assert_eq!(lines("x(\"one\");\n#[cfg(test)]\nmod tests {\n\"一\" }"), [0; 0]);
+    assert_eq!(lines(r#"Text::new("一", "\x20"); a("\u{4e_00}")"#), [1, 1], "and the rare ones");
+    assert_eq!(lines("Text::new(\"\", \"Save\"); tr!(\" \", \"Save\"); tr!(\"\", \" \")"), [1, 1], "the Chinese is empty");
+    assert_eq!(lines("x(\"one\");\n#[cfg(test)]\nmod tests {\n\"一\";\n}\n\"二\""), [6], "after the tests");
 }
 
 #[test]
