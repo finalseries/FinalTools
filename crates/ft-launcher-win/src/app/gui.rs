@@ -51,6 +51,8 @@ thread_local! {
     /// The own loop runs; one was asked for and its message is still queued.
     static OWN_LOOP: Cell<bool> = const { Cell::new(false) };
     static OWN_LOOP_ASKED: Cell<bool> = const { Cell::new(false) };
+    /// Where the window being moved by its row was when that began: this one or the history's, one at a time.
+    static GRABBED_AT: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// While the app itself places the window: the rectangle it asked for, which a DPI change then takes instead of
     /// the system's suggestion.
     static PLACING: Cell<Option<RECT>> = const { Cell::new(None) };
@@ -66,6 +68,19 @@ thread_local! {
     static HELD: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
     /// While a held summon is handled: its own time and pointer, in place of those of the message being handled.
     static REPLAYED: Cell<Option<(u32, POINT)>> = const { Cell::new(None) };
+}
+
+/// The person took hold of the window's row.
+pub(super) fn grabbed(hwnd: HWND) {
+    let mut r = RECT::default();
+    // SAFETY: plain query into a local.
+    let known = unsafe { GetWindowRect(hwnd, &mut r) }.is_ok();
+    GRABBED_AT.with(|h| h.set(known.then_some((r.left, r.top))));
+}
+
+/// And let go of it at `now`: whether that is another place.
+pub(super) fn let_go_elsewhere(now: &RECT) -> bool {
+    GRABBED_AT.with(|h| h.take()).is_some_and(|at| at != (now.left, now.top))
 }
 
 struct Host;
@@ -1160,6 +1175,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         // Dragged from here on: it is where it goes.
         WM_ENTERSIZEMOVE => {
             glide::arrive();
+            grabbed(hwnd);
             None
         }
         WM_EXITSIZEMOVE => {
@@ -1176,7 +1192,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             });
             if let Some((monitor, top_left)) = at {
                 // The place that is remembered is the launcher's, also when a large panel or a strip had moved it.
-                dispatch(Event::DragEnded { top_left, monitor });
+                dispatch(Event::DragEnded { top_left, monitor, moved: let_go_elsewhere(&rc) });
             }
             Some(r)
         }

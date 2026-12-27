@@ -2572,6 +2572,15 @@ fn apply_settings(mut s: ft_launcher_core::settings::Settings) {
     }
 }
 
+/// A window was dragged: 呼出位置 is the remembered one from now on (01's REQ-11), saved, shown and followed as a change made on
+/// the page. Settings that wait to be applied come with it, or its save would undo them.
+fn remember_from_now() {
+    let Some(mut s) = with(|a| a.settings_link.take().unwrap_or_else(|| a.session.settings().clone())) else { return };
+    s.summon_position = ft_launcher_core::settings::SummonPosition::Remembered;
+    log("呼出位置: a window was dragged, remembered from now on");
+    apply_settings(s);
+}
+
 /// Destroys what a partial setup created, unless disarmed.
 struct SetupGuard {
     instance: HINSTANCE,
@@ -3252,6 +3261,7 @@ fn apply(effect: Effect) {
         Effect::SaveUserData => {
             with(|a| a.store.save_user_data(a.session.user()));
         }
+        Effect::RememberFromNow => remember_from_now(),
         // 04's REQ-407: the program ends through the one close path.
         Effect::Quit => request_quit(),
     }
@@ -4858,6 +4868,7 @@ fn apply_history(effect: clip::Effect) {
                 e.remember(at);
             }
         }
+        clip::Effect::RememberFromNow => remember_from_now(),
         // REQ-401 ③: the history-taken notice carries the entry too (S4).
         clip::Effect::Notify(n @ clip::Notice::HotkeyUnavailable(_)) => show_linked_notice(&history_notice_text(&n)),
         clip::Effect::Notify(n) => show_notice(&history_notice_text(&n)),

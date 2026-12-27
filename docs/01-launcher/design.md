@@ -359,6 +359,11 @@ and writes nothing: the first drag release writes the first remembered position.
 first drag is the lead's ruling on the third review, confirmed by the code owner on 2026-12-04. WIN-07 applies to a remembered position that is no longer fully visible: the window is
 centred on the primary monitor and that position replaces the remembered one.
 
+A drag also turns 呼出位置 to the remembered place (REQ-11, the code owner's decision of 2026-12-27). The setting is the
+input window's and the history's together, so the session of the one that was dragged asks for it (`RememberFromNow`)
+and the app changes it for both, as a change made on the page (`remember_from_now`). A press on the row that leaves
+the window where it was is no drag (`moved`): nothing is stored.
+
 **Bound to entries.** An item menu, and every action that comes back later, is bound to the entry's key and
 never to a row number: the menu shown is remembered with its entry, a choice counts only when it was offered
 for that entry in that menu, and it does nothing once the entry is gone. The alias prompt's answer and the
