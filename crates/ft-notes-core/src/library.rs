@@ -16,6 +16,9 @@ const DAY: u64 = 24 * 60 * 60 * 1000;
 /// REQ-1124: the entries that are always there, whose names no folder can have.
 pub const ALL: Text = Text::new("全部笔记", "All notes");
 pub const UNFILED: Text = Text::new("未分类", "Uncategorized");
+/// What the folder of its notes is called when they are exported: the same in both languages, as the name of any file is
+/// (04's REQ-442).
+pub const UNFILED_EXPORTED: &str = UNFILED.both()[0];
 pub const TRASH: Text = Text::new("最近删除", "Recently deleted");
 
 #[derive(Clone, PartialEq, Eq)]

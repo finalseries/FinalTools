@@ -5,6 +5,7 @@
 //! hotkeys, the search engines, the plug-ins)? Then it is managed, in 管理中心. Or *how the program behaves*? Then it is
 //! a setting, in 设置.
 
+use ft_common::lang::{self, Lang};
 use ft_common::matcher::Matcher;
 use ft_common::name::IndexedName;
 use ft_common::text::Query;
@@ -228,13 +229,16 @@ impl PageId {
         }
     }
 
-    /// Whether `q` finds the page, and what of it: empty for its title, else the first of its settings that matches.
+    /// Whether `q` finds the page, and what of it: empty for its title, else the first of its settings that matches. The
+    /// words of both languages find it (04's REQ-442); what is said is in the language in use.
     pub(super) fn found(self, q: &Query, m: &mut Matcher) -> Option<&'static str> {
         let mut hit = |name: &str| m.match_name(q, &IndexedName::new(name)).is_some();
-        if hit(self.title()) {
+        let other = if lang::current() == Lang::Zh { Lang::En } else { Lang::Zh };
+        if hit(self.title()) || hit(lang::with(other, || self.title())) {
             return Some("");
         }
-        self.words().into_iter().find(|w| hit(w))
+        let there = lang::with(other, || self.words());
+        self.words().into_iter().zip(there).find(|(here, there)| hit(here) || hit(there)).map(|(here, _)| here)
     }
 
     /// The side the page is on; none for the account.
@@ -309,7 +313,11 @@ mod tests {
         assert!(find("放大镜").contains(&(PageId::Screenshot, "放大镜")));
         assert_eq!(find("没有这样的设置"), []);
         for page in all() {
-            assert!(find(page.title()).contains(&(page, "")), "{page:?}");
+            let (zh, en) = (page.title(), lang::with(Lang::En, || page.title()));
+            assert!(find(zh).contains(&(page, "")) && find(en).contains(&(page, "")), "{page:?}");
+            assert!(lang::with(Lang::En, || find(zh)).contains(&(page, "")), "{page:?}, in the other language");
         }
+        let says = ft_plugin_store::text::CHECK_UPDATES;
+        assert!(lang::with(Lang::En, || find(says.both()[0])).contains(&(PageId::PluginsInstalled, says.both()[1])));
     }
 }

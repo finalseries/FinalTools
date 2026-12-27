@@ -6,7 +6,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use ft_common::tr;
 use ft_notes_core::export::{file_name, free_name, markdown};
 use ft_notes_core::note::{title, Line, Title};
 
@@ -115,7 +114,7 @@ impl Folder {
 
     /// Makes a new folder in this one.
     fn folder(&mut self, name: &str) -> Result<Folder, Failed> {
-        let name = file_name(name, tr!("文件夹", "Folder"));
+        let name = file_name(name, "文件夹");
         self.new_one(&name, |folder, name| {
             let path = folder.path.join(name);
             fs::create_dir(&path)?;
@@ -127,10 +126,10 @@ impl Folder {
     fn note(&mut self, dir: &Path, lines: &[Line]) -> Result<usize, Failed> {
         let name = match title(lines) {
             Title::Words(name) => name,
-            Title::Picture => tr!("图片", "Picture"),
+            Title::Picture => "图片",
             Title::Empty => "",
         };
-        let name = file_name(name, tr!("笔记", "Note"));
+        let name = file_name(name, "笔记");
         self.new_one(&name, |folder, name| folder.write(dir, name, lines))
     }
 

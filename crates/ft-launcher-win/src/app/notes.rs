@@ -1703,7 +1703,7 @@ impl State {
             Export::Chosen => (None, vec![part(None, desk.sheets(&desk.chosen()))]),
             Export::Folder(place) => {
                 let library = desk.library();
-                let name = library.folders().iter().find(|f| Place::Folder(f.id) == place).map_or(library::UNFILED.s(), |f| &f.name);
+                let name = library.folders().iter().find(|f| Place::Folder(f.id) == place).map_or(library::UNFILED_EXPORTED, |f| &f.name);
                 let ids: Vec<NoteId> = library.list(place).iter().map(|h| h.id).collect();
                 (None, vec![part(Some(name.to_owned()), desk.sheets(&ids))])
             }

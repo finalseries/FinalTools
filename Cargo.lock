@@ -965,7 +965,6 @@ name = "ft-notes-win"
 version = "0.0.0"
 dependencies = [
  "ft-clip-core",
- "ft-common",
  "ft-notes-core",
  "ft-win-common",
  "image",

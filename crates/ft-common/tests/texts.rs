@@ -26,7 +26,8 @@ const CRATES: &[&str] = &[
     "ft-win-common",
 ];
 
-/// Files with Chinese that is no text of the interface: names things are found by, tables, and words to measure with.
+/// Files with Chinese that is no text of the interface: names things are found by, names of files, tables, and words to
+/// measure with.
 /// It may stand alone there; what is written as a text still needs its English.
 const NOT_SHOWN: &[&str] = &[
     "ft-actions-core/src/registry.rs",
@@ -36,6 +37,7 @@ const NOT_SHOWN: &[&str] = &[
     "ft-common/src/reading.rs",
     "ft-launcher-core/src/bench.rs",
     "ft-launcher-core/src/system_names.rs",
+    "ft-notes-win/src/export.rs",
 ];
 
 /// 04's REQ-442 has these the same in both languages: the name of a file.
@@ -250,6 +252,11 @@ fn tests(at: &[Piece]) -> Option<usize> {
         // A field, an arm, a call of a macro.
         |p| p.is(';') || p.is(',') || matches!(p, Piece::Group('{', _))
     };
+    // What an arm matches may have brackets of its own.
+    let arm = at[i..].windows(2).position(|w| w[0].is('=') && w[1].is('>'));
+    if let Some(arrow) = arm.filter(|n| !at[i..i + n].iter().any(|p| p.is(';') || p.is(','))) {
+        i += arrow + 2;
+    }
     Some(at[i..].iter().position(ends).map_or(at.len(), |end| i + end + 1))
 }
 
@@ -387,6 +394,7 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("#[cfg(test)]\nmacro_rules! a { () => { \"一\" } }\n\"二\";\n#[cfg(test)]\nmacro_rules! b ( () => { \"三\" } );\n\"四\""), [3, 6], "a macro for the tests");
     assert_eq!(lines("#[cfg(test,)]\nfn a() { \"一\" }\n#[cfg(all(windows, test,),)]\nfn b() { \"二\" }\n\"三\""), [5], "a comma at the end");
     assert_eq!(lines("#[cfg(test)]\na!(\"一\");\n#[cfg(test)]\nb::a! { \"二\" }\nc!(\"三\");\nd {\n#[cfg(test)]\ne: \"四\",\nf: \"五\"\n}"), [5, 9], "a call of a macro, and a field");
+    assert_eq!(lines("match a {\n#[cfg(test)]\nA::B { .. } if c => \"一\",\n#[cfg(test)]\nA::C { .. } => { \"二\" }\nA::D { .. } => \"三\",\n#[cfg(test)]\nA::E => {}\n_ => \"四\",\n}"), [6, 9], "an arm");
 }
 
 #[test]

@@ -203,15 +203,15 @@ const fn blank(s: &str) -> bool {
     true
 }
 
-/// Whether neither language of a text is left out. Only what stands between two texts, a space say, may be nothing in
-/// Chinese.
+/// Whether neither language of a text is left out. Only what stands between two texts, a space or a comma, may be nothing
+/// in Chinese.
 pub const fn in_both(zh: &str, en: &str) -> bool {
     if blank(en) {
         return blank(zh);
     }
     let (en, mut i, mut speaks) = (en.as_bytes(), 0, false);
     while i < en.len() {
-        speaks |= en[i].is_ascii_alphanumeric() || en[i] == b'{';
+        speaks |= !(en[i].is_ascii_whitespace() || en[i].is_ascii_punctuation()) || en[i] == b'{';
         i += 1;
     }
     !(blank(zh) && speaks)
@@ -274,7 +274,7 @@ mod tests {
 
     #[test]
     fn a_text_with_a_language_left_out_is_none() {
-        for (zh, en) in [("保存", ""), ("保存", " \n"), ("", "Save"), (" ", "{}"), ("保存", "\u{a0}"), ("\u{3000}\t", "Save"), ("保存", "\u{2003}")] {
+        for (zh, en) in [("保存", ""), ("保存", " \n"), ("", "Save"), (" ", "{}"), ("保存", "\u{a0}"), ("\u{3000}\t", "Save"), ("保存", "\u{2003}"), ("", "é"), ("", "\u{1d40e}\u{1d40a}")] {
             assert!(!in_both(zh, en), "{zh:?} {en:?}");
         }
         for (zh, en) in [("保存", "Save"), ("", " "), ("", ", "), ("", ""), ("{}", "{}"), ("é", "…"), ("\u{20000}", "\u{1f600}")] {
