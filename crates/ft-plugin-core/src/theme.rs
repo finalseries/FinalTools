@@ -210,8 +210,9 @@ pub fn decode(text: &str) -> Result<Theme, Refusal> {
     let json = |e: serde_json::Error| Refusal::Json(e.to_string());
     let doc: Value = serde_json::from_str(text).map_err(json)?;
     // serde reads a struct from an array too, field by field; the format names its fields.
-    if !named_fields(&doc) {
-        return Err(Refusal::Json("an array stands where an object belongs".into()));
+    let array = || Refusal::Json("an array stands where an object belongs".into());
+    if doc.is_array() {
+        return Err(array());
     }
     // The format first: what a later one looks like is not known here.
     let head = Head::deserialize(&doc).map_err(json)?;
@@ -219,6 +220,9 @@ pub fn decode(text: &str) -> Result<Theme, Refusal> {
         FORMAT => {}
         0 => return Err(Refusal::Json("there is no format 0".into())),
         later => return Err(Refusal::Newer(later)),
+    }
+    if !named_fields(&doc) {
+        return Err(array());
     }
     let raw = Raw::deserialize(&doc).map_err(json)?;
     if !is_id(&raw.id) {
@@ -248,11 +252,11 @@ pub fn decode(text: &str) -> Result<Theme, Refusal> {
     Ok(Theme { id: raw.id, name: raw.name, version, author: raw.author, description: raw.description, art: raw.art, light, dark })
 }
 
-/// Whether nothing in the file that has named fields is written as an array.
+/// Whether nothing in a file of this format that has named fields is written as an array.
 fn named_fields(doc: &Value) -> bool {
     let plain = |v: Option<&Value>| !v.is_some_and(Value::is_array);
     let side = |v: Option<&Value>| plain(v) && ["colours", "images", "character"].iter().all(|k| plain(v.and_then(|v| v.get(k))));
-    doc.is_object() && plain(doc.get("art")) && side(doc.get("light")) && side(doc.get("dark"))
+    plain(doc.get("art")) && side(doc.get("light")) && side(doc.get("dark"))
 }
 
 /// One side, `of` being its name in the file.
@@ -347,8 +351,10 @@ mod tests {
     #[test]
     fn the_format_comes_first() {
         // What a later format holds is not looked at.
-        assert_eq!(decode(r#"{"format":2,"light":[]}"#), Err(Refusal::Json("an array stands where an object belongs".into())));
-        assert_eq!(decode(r#"{"format":2,"id":7}"#), Err(Refusal::Newer(2)));
+        for later in [r#"{"format":2,"light":[]}"#, r#"{"format":2,"art":[1]}"#, r#"{"format":2,"dark":{"images":[]}}"#, r#"{"format":2,"id":7}"#] {
+            assert_eq!(decode(later), Err(Refusal::Newer(2)), "{later}");
+        }
+        assert!(matches!(decode("[2]"), Err(Refusal::Json(_))), "a list has no format");
         assert!(matches!(decode(r#"{"format":0}"#), Err(Refusal::Json(_))));
         assert!(matches!(without("", "format"), Err(Refusal::Json(_))));
         assert!(matches!(decode("{ broken"), Err(Refusal::Json(_))));
