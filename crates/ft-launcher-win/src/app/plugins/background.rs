@@ -656,7 +656,7 @@ mod tests {
         let mut p = begun(&data, Limits::default());
         open(&mut p, "echo");
         for (bytes, expected) in
-            [(b"not a picture".to_vec(), None), (gradient_bmp(MAX_STRIP_SIDE + 1, 1), None), (gradient_bmp(360, 360), Some((360, 360)))]
+            [(b"not a picture".to_vec(), None), (Vec::new(), None), (gradient_bmp(MAX_STRIP_SIDE + 1, 1), None), (gradient_bmp(360, 360), Some((360, 360)))]
         {
             std::fs::write(folder_in(&data).join("strip.png"), bytes).unwrap();
             p.input("!blocks normal");
