@@ -25,6 +25,7 @@ use windows::Win32::{
     },
     UI::{
         HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+        Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC, VK_ESCAPE},
         WindowsAndMessaging::*,
     },
 };
@@ -67,6 +68,37 @@ pub fn host_in_front() -> bool {
     let mut process = 0;
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process)) };
     process != 0 && process == HOST.load(Ordering::Relaxed)
+}
+
+/// Hands the host an Esc that came here although it is in front.
+// https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-keydown
+pub fn escape_to_host() {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let front = GetForegroundWindow();
+        let mut process = 0;
+        let thread = GetWindowThreadProcessId(front, Some(&mut process));
+        if process == 0
+            || process != HOST.load(Ordering::Relaxed)
+            || GetGUIThreadInfo(thread, &mut info).is_err()
+        {
+            return;
+        }
+        let focus = if info.hwndFocus.is_invalid() {
+            front
+        } else {
+            info.hwndFocus
+        };
+        let key = VK_ESCAPE.0;
+        let press = MapVirtualKeyW(key.into(), MAPVK_VK_TO_VSC) << 16 | 1;
+        for (message, bits) in [(WM_KEYDOWN, press), (WM_KEYUP, press | 0xc000_0000)] {
+            let bits = LPARAM(bits as isize);
+            let _ = PostMessageW(Some(focus), message, WPARAM(key.into()), bits);
+        }
+    }
 }
 
 pub fn now() -> u64 {

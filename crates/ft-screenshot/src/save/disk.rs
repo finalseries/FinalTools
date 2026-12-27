@@ -229,9 +229,11 @@ mod tests {
     }
 
     #[test]
-    fn the_disk_for_temporary_files_says_it_has_links() {
+    fn a_disk_says_whether_it_takes_links() {
         let dir = Sandbox::new();
-        assert!(System.links(&File::create(dir.0.join("a")).unwrap()));
+        let (a, b) = (dir.0.join("a"), dir.0.join("b"));
+        let said = System.links(&File::create(&a).unwrap());
+        assert_eq!(said, fs::hard_link(a, b).is_ok());
     }
 
     /// The share for administrators stands in for a server. Not every computer

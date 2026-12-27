@@ -39,8 +39,12 @@ impl std::fmt::Debug for SaveFolder {
 impl TryFrom<String> for SaveFolder {
     type Error = &'static str;
 
-    fn try_from(path: String) -> Result<Self, Self::Error> {
+    fn try_from(mut path: String) -> Result<Self, Self::Error> {
         if path.encode_utf16().count() < 32_768 && valid_folder(&path) {
+            // Windows takes `unc` in any case, the paths of Rust do not.
+            if path.get(..8).is_some_and(|start| start.eq_ignore_ascii_case(r"\\?\UNC\")) {
+                path.replace_range(4..7, "UNC");
+            }
             Ok(Self(path))
         } else {
             Err("invalid save directory")

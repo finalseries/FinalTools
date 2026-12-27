@@ -161,7 +161,7 @@ impl Save<'_> {
     /// For disks without hard links, such as FAT32 and exFAT (SC-REQ-316).
     /// Such a move cannot replace an existing name either. A file that is to
     /// go away with its handle cannot be kept, so this one is only marked for
-    /// deletion, and the mark goes just before the move.
+    /// deletion, and only the move itself runs without the mark.
     fn stage_by_move(
         &self,
         cancel: &Cancellation,
@@ -171,16 +171,16 @@ impl Save<'_> {
         let (temp, mut file) = self.create_temp(cancel, Cleanup::ByMark)?;
         write(&mut file)?;
         sync(&file).map_err(write_error)?;
-        self.disk.mark_deleted(&file, false).map_err(write_error)?;
         // Without the limit on the length of a path.
         let folder = fs::canonicalize(self.folder).unwrap_or_else(|_| self.folder.to_owned());
         let inside = |path: &Path| folder.join(path.file_name().unwrap_or_default());
         let from = inside(&temp);
-        let result = self.publish(cancel, |dest| self.disk.move_new(&from, &inside(dest)));
-        if result.is_err() {
-            let _ = self.disk.mark_deleted(&file, true);
-        }
-        result
+        self.publish(cancel, |dest| {
+            self.disk.mark_deleted(&file, false)?;
+            self.disk
+                .move_new(&from, &inside(dest))
+                .inspect_err(|_| drop(self.disk.mark_deleted(&file, true)))
+        })
     }
 
     fn create_temp(
@@ -190,7 +190,7 @@ impl Save<'_> {
     ) -> Result<(PathBuf, File), Error> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         // The OS owns cleanup from creation, including process termination.
-        // No directory scan or deletion by name, even on a failed commit.
+        // No directory scan, and no deletion by name of anything with content.
         loop {
             cancel.check()?;
             let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -210,7 +210,11 @@ impl Save<'_> {
             match options.open(&path) {
                 Ok(file) => {
                     if matches!(cleanup, Cleanup::ByMark) {
-                        self.disk.mark_deleted(&file, true).map_err(write_error)?;
+                        self.disk.mark_deleted(&file, true).map_err(|e| {
+                            // Still empty, and the handle keeps the name ours.
+                            let _ = fs::remove_file(&path);
+                            write_error(e)
+                        })?;
                     }
                     return Ok((path, file));
                 }

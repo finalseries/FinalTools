@@ -13,7 +13,7 @@ use crate::{
     capture,
     overlay::snapshot,
     pin_window::{upload, Class, PinBoard, Window},
-    platform::host_in_front,
+    platform::{escape_to_host, host_in_front},
 };
 use bar::{Button, Place};
 use ft_shot_core::{
@@ -375,8 +375,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
         WM_CAPTURECHANGED => DOWN.set(None),
         WM_HOTKEY if w.0 == ESCAPE as usize => {
-            // The host can have come to the front since the last look.
-            if !host_in_front() {
+            // The host can have come to the front since the last look. Then
+            // the key was for its window.
+            if host_in_front() {
+                escape_to_host();
+            } else {
                 CHOICE.set(Some(Button::Cancel));
             }
         }

@@ -101,6 +101,8 @@ fn v3_save_context_is_typed_bounded_and_redacted() {
     ] {
         assert_eq!(SaveFolder::try_from(path.to_owned()).unwrap().path(), path);
     }
+    let lower = SaveFolder::try_from(r"\\?\unc\Server\unc\a".to_owned()).unwrap();
+    assert_eq!(lower.path(), r"\\?\UNC\Server\unc\a");
     assert!(SaveFolder::try_from(format!("C:\\{}", "x".repeat(32_768))).is_err());
     options.quality = 0;
     let invalid = ToHelper::SaveContext {

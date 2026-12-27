@@ -53,6 +53,7 @@ impl Disk for Linked {
 #[derive(Default)]
 struct Unlinked {
     says_so: bool,
+    refuses_mark: bool,
     marked: AtomicBool,
     moves: AtomicU8,
 }
@@ -62,6 +63,9 @@ impl Disk for Unlinked {
         !self.says_so
     }
     fn mark_deleted(&self, _: &File, deleted: bool) -> io::Result<()> {
+        if self.refuses_mark {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         self.marked.store(deleted, Ordering::SeqCst);
         Ok(())
     }
@@ -186,6 +190,23 @@ fn a_move_that_does_not_happen_leaves_the_mark() {
     let result = save.stage_by_move(&Cancellation::default(), |_| Ok(()), File::sync_all);
     assert_eq!(result, Err(Error::Failed(SaveError::PathTooLong)));
     assert!(marked());
+}
+
+#[test]
+fn a_file_that_cannot_be_marked_is_removed_at_once() {
+    let dir = Sandbox::new();
+    let name = png();
+    let disk = Unlinked {
+        says_so: true,
+        refuses_mark: true,
+        ..Default::default()
+    };
+    let mut save = request(&dir.0, &name);
+    save.disk = &disk;
+    let result = save.run(&Cancellation::default());
+    assert_eq!(result, Err(Error::Failed(SaveError::Permission)));
+    assert_eq!(disk.moves.load(Ordering::SeqCst), 0);
+    assert_eq!(dir.count(), 0);
 }
 
 #[test]
