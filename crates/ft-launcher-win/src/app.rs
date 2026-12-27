@@ -89,6 +89,7 @@ mod hgui;
 mod notes;
 pub(crate) use notes::is_other as notes_is_other;
 mod notice;
+mod skins;
 use notice::*;
 pub(crate) use notice::show_reminder;
 mod words;
@@ -106,6 +107,26 @@ use backup::*;
 pub use backup::{backup_ui, BackupAsk};
 mod limits;
 use limits::*;
+mod history;
+use history::*;
+mod appearance;
+use appearance::*;
+mod commands;
+use commands::*;
+mod tray_hooks;
+use tray_hooks::*;
+pub(crate) use tray_hooks::quit_again;
+mod general_page;
+use general_page::*;
+mod settings_hooks;
+use settings_hooks::*;
+mod placement;
+use placement::*;
+mod scene;
+use scene::*;
+mod row_icons;
+use row_icons::*;
+pub use row_icons::{icon_keep, prune_icons};
 mod plugins;
 mod pr9;
 mod setup;
@@ -198,15 +219,9 @@ const STEP_PAINT_TIMER: usize = 2;
 const STEP_PAINT_MS: u32 = 100;
 /// The running read of File Explorer's folder reached its deadline.
 const FRONT_READ_TIMER: usize = 3;
-/// While the tray icon is wanted and the shell has not taken it: try again (04's PR 3, 1.3).
-const TRAY_RETRY_TIMER: usize = 4;
-const TRAY_RETRY_MS: u32 = 5_000;
 /// The input window's way to another size takes too long, and a plug-in that was opened has nothing to show yet ([`glide`]).
 const GLIDE_TIMER: usize = 10;
 const HOLD_TIMER: usize = 11;
-const EDIT_FONT_DIP: u32 = 20;
-/// An entry's icon, in logical units.
-const ICON_DIP: u32 = 32;
 
 pub struct Options {
     pub data_dir: PathBuf,
@@ -303,6 +318,8 @@ struct App {
     _actions_watch: Option<SettingsFileWatch>,
     /// 04's settings now in force (spec 2.9).
     prefs: Prefs,
+    /// 外观主题 the windows wear (04's REQ-443).
+    worn: skins::Worn,
     /// The system's startup entry, through the seam (04's REQ-410).
     startup: Option<&'static dyn StartupEntry>,
     prefs_link: PrefsLink,
@@ -402,13 +419,6 @@ struct Summoner {
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static H: Cell<Handles> = Cell::new(Handles::default());
-    /// The launcher's window is gone: this thread's message loop is to end.
-    static ENDS: Cell<bool> = const { Cell::new(false) };
-    /// Approval bytes off the observed rule that were logged already, so one value is logged once, not at every read.
-    static UNKNOWN_APPROVAL_LOGGED: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-    /// Test builds only: the tray menu's labels after a context-menu seam call.
-    #[cfg(feature = "desktop-tests")]
-    static TRAY_MENU: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     /// The deactivation toward the settings window waiting to be settled (04's D9), and the last number given.
     static SETTLING: Cell<Option<Settling>> = const { Cell::new(None) };
     static SETTLE_SEQ: Cell<usize> = const { Cell::new(0) };
@@ -699,10 +709,15 @@ pub fn run(opts: Options) -> i32 {
     let (indexer, from_indexer) = indexer::spawn(opts.sources.clone(), h.hwnd.0 as isize, WM_INDEXER);
     let (icon_tx, icon_rx) = icons::spawn(h.hwnd.0 as isize, WM_ICON);
     let look = theme::system();
-    let resolved = theme::current(prefs.theme, prefs.accent, look);
+    let chosen = prefs.skin.clone();
+    let (worn, skin_told) = skins::wear(&opts.data_dir, &mut prefs);
+    if prefs.skin != chosen {
+        let _ = store.save(ft_prefs_core::groups::Value::Preferences(prefs.clone()));
+    }
+    let resolved = theme::worn(&prefs, look, worn.skin());
     let apps = crate::composio::Apps::new(&opts.data_dir, ft_update_core::manifest::user_agent(opts.update.version));
     let mut plugins = plugins::Plugins::scanned(plugin_scan(&opts.data_dir), plugin_wake(h.hwnd.0 as isize), apps.clone());
-    plugins.set_dark(dark(&prefs, look));
+    plugins.set_dark(dark(&prefs, look, worn.skin()));
     if session.replace_plugins(plugins.pins()) {
         store.save_user_data(session.user());
     }
@@ -756,6 +771,7 @@ pub fn run(opts: Options) -> i32 {
         actions_link: links.actions.clone(),
         _actions_watch: actions_watch,
         prefs,
+        worn,
         startup,
         prefs_link: links.prefs.clone(),
         _prefs_watch: prefs_watch,
@@ -877,6 +893,9 @@ pub fn run(opts: Options) -> i32 {
         if wanted && unsafe { PostMessageW(Some(h.hwnd), WM_SECOND_INSTANCE, WPARAM(what), LPARAM(0)) }.is_err() {
             log("start: the request could not be posted");
         }
+    }
+    if let Some(text) = &skin_told {
+        hold_or_show(text);
     }
     // The startup notice (REQ-408), after the notices start placed and held.
     let report = report_notice(&report);
@@ -1148,726 +1167,6 @@ fn language_sync() -> bool {
 /// 04's 停用的条目 as the session takes them.
 fn disabled_set(p: &Prefs) -> std::collections::BTreeSet<EntryKey> {
     p.disabled_entries.iter().cloned().collect()
-}
-
-/// What the 外观 page shows: the two settings, the shade the theme mode gives on the system as it is, and high
-/// contrast. The page's own reads (at opening, at a page switch) read the system once here.
-fn appearance_current() -> Option<settings::AppearanceNow> {
-    let prefs = with(|a| a.prefs.clone())?;
-    Some(appearance_now(&prefs, theme::system()))
-}
-
-/// The same from preferences and a system already read: [`refresh_palette`] reads the system once and hands it to
-/// both the palette and the page (R1, one reader, one read).
-fn appearance_now(p: &Prefs, system: ft_prefs_core::palette::System) -> settings::AppearanceNow {
-    settings::AppearanceNow {
-        theme: p.theme,
-        accent: p.accent,
-        pins: p.pin_look,
-        shade: ft_prefs_core::palette::shade(p.theme, system.dark),
-        high_contrast: system.high_contrast.is_some(),
-    }
-}
-
-/// Whether the program's look is dark, for the plug-ins.
-fn dark(p: &Prefs, system: ft_prefs_core::palette::System) -> bool {
-    appearance_now(p, system).shade == ft_prefs_core::palette::Shade::Dark
-}
-
-/// The hub of the 外观 page: one edit, applied against the values the page showed under the store's generation
-/// (as [`general_apply`]), then the palette everywhere before it returns (K-402). R13: stale compares the stored
-/// theme and accent only ([`settings::AppearanceNow::stored`]); after each stale drain it compares again against
-/// `base` ([`settings::appearance::after_drain`]) and retries only over unrelated changes. `base` is the stored pair
-/// the edit was made on: the rows shown, the dialog's opening, or the first change of typed text (S5).
-fn appearance_apply(edit: settings::AppearanceEdit, base: settings::appearance::Stored) -> settings::AppearanceDone {
-    use settings::appearance::{after_drain, AfterDrain};
-    use settings::{AppearanceDone, AppearanceEdit};
-    // With the app state in use, the values the edit was made on, on the system as it is.
-    let fallback = || {
-        appearance_current().unwrap_or_else(|| {
-            let system = theme::system();
-            settings::AppearanceNow {
-                theme: base.0,
-                accent: base.1,
-                pins: base.2,
-                shade: ft_prefs_core::palette::shade(base.0, system.dark),
-                high_contrast: system.high_contrast.is_some(),
-            }
-        })
-    };
-    let refused = || AppearanceDone::Refused { reason: settings::general::text::NOT_SAVED.to_string(), now: fallback() };
-    let Some(seen) = with(|a| a.store.accepted(Group::Preferences)) else { return refused() };
-    drain_mailboxes();
-    let Some(now) = appearance_current() else { return refused() };
-    if now.stored() != base {
-        log("settings: a 外观 edit was made on values that had changed; nothing written");
-        return AppearanceDone::Stale(now);
-    }
-    let mut seen = seen;
-    for attempt in 0..2 {
-        let Some(saved) = with(|a| {
-            let mut p = a.prefs.clone();
-            match edit {
-                AppearanceEdit::Theme(t) => p.theme = t,
-                AppearanceEdit::Accent(c) => p.accent = c,
-                AppearanceEdit::Pins(l) => p.pin_look = l,
-            }
-            a.store.save_unless_accepted_since(ft_prefs_core::groups::Value::Preferences(p.clone()), seen).map(|()| p)
-        }) else {
-            return refused();
-        };
-        match saved {
-            Ok(p) => {
-                let look = p.pin_look;
-                with(|a| a.prefs = p);
-                dispatch(Event::PinLookChanged(look));
-                // K-402: every window of the program in the new palette before the page shows the answer.
-                refresh_palette();
-                return AppearanceDone::Applied(appearance_current().unwrap_or(now));
-            }
-            Err(crate::storage::SaveRefusal::Stale { now: fresh }) if attempt == 0 => {
-                // R13: an outside edit was accepted after the generation was read. It is applied first; the edit is
-                // made again only if the theme and the accent are still those it was made on.
-                seen = fresh;
-                drain_mailboxes();
-                let Some(after) = appearance_current() else { return refused() };
-                if after_drain(base, &after) == AfterDrain::Conflict {
-                    log("settings: preferences.json changed the theme or the accent under the 外观 edit; nothing written");
-                    return AppearanceDone::Stale(after);
-                }
-                log("settings: preferences.json changed under the 外观 edit; merged again");
-            }
-            Err(crate::storage::SaveRefusal::Stale { .. }) => {
-                drain_mailboxes();
-                return AppearanceDone::Stale(fallback());
-            }
-            Err(crate::storage::SaveRefusal::Refused(e)) => {
-                log(&format!("settings: preferences not saved ({e:?})"));
-                return refused();
-            }
-        }
-    }
-    AppearanceDone::Stale(fallback())
-}
-
-// ------------------------------------------------------------------------------------------ 04's 指令 page
-
-/// What the 指令 page shows (REQ-424, REQ-427): every command from 01's session (its entries, disabled ones included,
-/// its user data and 03's settings as it runs them) and 04's preferences, and every alias with its entry.
-fn commands_current() -> Option<settings::CommandsNow> {
-    with(|a| {
-        let name = |hk: ft_common::summon::Hotkey| crate::hotkeys::text(hk);
-        let inputs = ft_prefs_core::commands::Inputs {
-            entries: a.session.entries(),
-            user: a.session.user(),
-            actions: a.session.action_settings(),
-            prefs: &a.prefs,
-            runs: ft_launcher_core::session::runs,
-            hotkey_name: &name,
-        };
-        settings::CommandsNow {
-            rows: ft_prefs_core::commands::rows(&inputs),
-            aliases: ft_prefs_core::commands::alias_rows(a.session.entries(), a.session.user(), a.session.catalog().all_scanned()),
-        }
-    })
-}
-
-/// What the shell is asked for to get the icon of the entry `key`; `None` when there is no such entry.
-fn icon_source(key: &EntryKey) -> Option<String> {
-    with(|a| a.session.entries().get(key).map(|i| icons::source_of(&i.entry))).flatten()
-}
-
-thread_local! {
-    /// The revision of the user items and of what belongs to them, for the 指令 page's confirm rows and its check
-    /// before 全部移除: advanced by [`dispatch`] in the same step as every change (`ft_prefs_core::bulk::advances`).
-    static USER_REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// The user items now, for the 指令 page: the revision, and each item's key, path and 已失效 mark, read live.
-fn commands_live() -> Option<settings::UserItemsNow> {
-    with(|a| {
-        let items = a
-            .session
-            .user()
-            .user_items
-            .iter()
-            .map(|u| {
-                let key = EntryKey::for_user_item(&u.path);
-                let broken = a.session.entries().get(&key).is_some_and(|i| i.entry.broken);
-                (key, u.path.clone(), broken)
-            })
-            .collect();
-        (USER_REVISION.with(|r| r.get()), items)
-    })
-}
-
-/// Whether `event`, about to go to the session, is a check that changes a user item's 已失效 mark.
-fn changes_marks(a: &App, event: &Event) -> bool {
-    match event {
-        Event::UserItemsChecked(list) => ft_prefs_core::bulk::marks_change(list, |k| a.session.entries().get(k).map(|i| i.entry.broken)),
-        _ => false,
-    }
-}
-
-/// Advances the user items' revision if the step that gave `effects` changed them (or panicked, which may have).
-fn advance_revision(marks: bool, effects: Option<&[Effect]>) {
-    let saves = effects.is_none_or(|e| e.iter().any(|e| matches!(e, Effect::SaveUserData)));
-    if ft_prefs_core::bulk::advances(saves, marks) {
-        USER_REVISION.with(|r| r.set(r.get() + 1));
-    }
-}
-
-/// The hub of the 指令 page: one edit, through 01's session for the user data, `preferences.json` for a disabled
-/// entry and 03's `actions.json` for a disabled action (REQ-425), each under its store generation as the other pages'
-/// saves; the answer is the line to show and the values after it.
-fn commands_apply(edit: settings::CommandsEdit) -> settings::CommandsDone {
-    use ft_prefs_core::commands::{alias_refusal, text, CommandId};
-    use settings::CommandsEdit;
-    let line = match edit {
-        CommandsEdit::Pin(key, on) => {
-            dispatch(Event::Command(if on { Command::Pin(key) } else { Command::Unpin(key) }));
-            None
-        }
-        CommandsEdit::Disable(CommandId::Entry(key), on) => disable_entries(|d| d.set(&key, on).ok()),
-        CommandsEdit::Disable(CommandId::Named(Named::Settings), _) => Some(text::NO_DISABLE_SETTINGS.to_string()),
-        CommandsEdit::Disable(id, on) => match id.builtin() {
-            Some(b) => disable_action(b, on),
-            None => None,
-        },
-        CommandsEdit::Add(paths) => Some(add_user_items(paths, dispatch_counted)),
-        CommandsEdit::Remove(keys) => Some(remove_user_items(keys, dispatch_counted)),
-        // The check 全部移除 makes first: 01's session takes it as it takes its own check (01's REQ-32).
-        CommandsEdit::Checked(list) => {
-            log(&format!("settings: user items checked before removal {}, failed {}", list.len(), list.iter().filter(|(_, e)| !e).count()));
-            dispatch(Event::UserItemsChecked(list));
-            None
-        }
-        CommandsEdit::AddAlias(key, alias) => {
-            let list = with(|a| a.session.entries().get(&key).map(|_| a.session.user().aliases.get(&key).cloned().unwrap_or_default())).flatten();
-            match list.map(|l| ft_launcher_core::user::check_alias(&l, &alias, None)) {
-                None => Some(text::GONE.to_string()),
-                Some(Err(e)) => Some(alias_refusal(&e)),
-                Some(Ok(a)) => {
-                    dispatch(Event::Command(Command::AddAlias { key, alias: a }));
-                    Some(String::new())
-                }
-            }
-        }
-        CommandsEdit::RenameAlias { key, old, new } => {
-            let list = with(|a| a.session.user().aliases.get(&key).cloned()).flatten().unwrap_or_default();
-            match list.iter().position(|x| *x == old).map(|at| ft_launcher_core::user::check_alias(&list, &new, Some(at))) {
-                None => Some(text::NO_SUCH_ALIAS.to_string()),
-                Some(Err(e)) => Some(alias_refusal(&e)),
-                Some(Ok(_)) => {
-                    dispatch(Event::Command(Command::RenameAlias { key, old, new }));
-                    Some(String::new())
-                }
-            }
-        }
-        CommandsEdit::RemoveAlias(key, alias) => {
-            dispatch(Event::Command(Command::RemoveAlias { key, alias }));
-            Some(String::new())
-        }
-    };
-    write_test_state();
-    settings::CommandsDone { line, now: commands_current() }
-}
-
-/// K-421: name the duplicate for a single path. A batch counts duplicates within the pick too.
-fn add_user_items(paths: Vec<(String, bool)>, send: impl FnOnce(Event) -> Option<usize>) -> String {
-    use ft_prefs_core::commands::text;
-    let total = paths.len();
-    let single = (total == 1).then(|| ft_launcher_core::pathkey::file_name(&paths[0].0).to_string());
-    let items = paths.into_iter().map(|(path, is_dir)| UserItem { path, is_dir }).collect();
-    let Some(added) = send(Event::Command(Command::AddUserItems(items))) else {
-        return settings::general::text::NOT_SAVED.to_string();
-    };
-    let existing = total - added;
-    log(&format!("settings: user items added {added}, already there {existing}"));
-    match single {
-        Some(name) if added == 0 => text::exists(&name),
-        _ => text::added(added, existing),
-    }
-}
-
-fn remove_user_items(keys: Vec<EntryKey>, send: impl FnOnce(Event) -> Option<usize>) -> String {
-    let confirmed = keys.len();
-    let keys: HashSet<_> = keys.into_iter().collect();
-    let Some(removed) = send(Event::Command(Command::RemoveUserItems(keys.clone()))) else {
-        return settings::general::text::NOT_SAVED.to_string();
-    };
-    // A removed item's place in the disabled set goes with it (01's REQ-31).
-    if removed > 0 && with(|a| keys.iter().any(|k| a.prefs.disabled_entries.contains(k))).unwrap_or(false) {
-        if let Some(why) = disable_entries(|d| {
-            ft_prefs_core::prefs::DisabledEntries::new(d.iter().filter(|k| !keys.contains(*k)).cloned()).ok()
-        }) {
-            log(&format!("settings: the disabled set kept a removed item ({why})"));
-        }
-    }
-    // A single confirmation names one visible item even when several stored paths share its key.
-    // The bulk confirmation counts each checked path. A no-op must still report zero.
-    let n = removed.min(confirmed);
-    log(&format!("settings: user items removed {n}"));
-    ft_prefs_core::commands::text::removed(n)
-}
-
-/// Saves 停用的条目 as `change` makes it from the stored set, under the generation of `preferences.json` read before
-/// the outside edits are taken (as [`general_apply`]): a Stale answer takes them and merges once more. `None` when
-/// saved (or nothing changed); otherwise the line to show.
-fn disable_entries(change: impl Fn(&ft_prefs_core::prefs::DisabledEntries) -> Option<ft_prefs_core::prefs::DisabledEntries>) -> Option<String> {
-    use settings::general::text::{FILE_CHANGED, NOT_SAVED};
-    let Some(mut seen) = with(|a| a.store.accepted(Group::Preferences)) else { return Some(NOT_SAVED.to_string()) };
-    drain_mailboxes();
-    for attempt in 0..2 {
-        let saved = with(|a| {
-            let set = change(&a.prefs.disabled_entries)?;
-            if set == a.prefs.disabled_entries {
-                return Some(Ok(None));
-            }
-            let mut p = a.prefs.clone();
-            p.disabled_entries = set;
-            Some(a.store.save_unless_accepted_since(ft_prefs_core::groups::Value::Preferences(p.clone()), seen).map(|()| Some(p)))
-        })
-        .flatten();
-        match saved {
-            None => return Some(NOT_SAVED.to_string()),
-            Some(Ok(None)) => return None,
-            Some(Ok(Some(p))) => {
-                let disabled = disabled_set(&p);
-                with(|a| a.prefs = p);
-                dispatch(Event::DisabledEntries(disabled));
-                return None;
-            }
-            Some(Err(crate::storage::SaveRefusal::Stale { now })) if attempt == 0 => {
-                log("settings: preferences.json changed under the 指令 edit; merged again");
-                seen = now;
-                drain_mailboxes();
-            }
-            Some(Err(crate::storage::SaveRefusal::Stale { .. })) => {
-                drain_mailboxes();
-                return Some(FILE_CHANGED.to_string());
-            }
-            Some(Err(crate::storage::SaveRefusal::Refused(e))) => {
-                log(&format!("settings: preferences not saved ({e:?})"));
-                return Some(NOT_SAVED.to_string());
-            }
-        }
-    }
-    Some(FILE_CHANGED.to_string())
-}
-
-/// Switches a built-in action off or on in 03's `actions.json` (REQ-425: the same setting as 03's switches), under its
-/// generation as [`disable_entries`]; then applied as a hand edit of the file would be. 设置 never reaches here.
-fn disable_action(b: ft_actions_core::registry::Builtin, off: bool) -> Option<String> {
-    use settings::general::text::{FILE_CHANGED, NOT_SAVED};
-    let Some(mut seen) = with(|a| a.store.accepted(Group::Actions)) else { return Some(NOT_SAVED.to_string()) };
-    drain_mailboxes();
-    for attempt in 0..2 {
-        let saved = with(|a| {
-            let mut s = a.session.action_settings().clone();
-            if off {
-                s.disabled.insert(b);
-            } else {
-                s.disabled.remove(&b);
-            }
-            // 设置 stays out of the file (SAFE-401).
-            let s = s.with_settings_on();
-            if s == *a.session.action_settings() {
-                return Ok(None);
-            }
-            a.store.save_unless_accepted_since(ft_prefs_core::groups::Value::Actions(s.clone()), seen).map(|()| Some(s))
-        });
-        match saved {
-            None => return Some(NOT_SAVED.to_string()),
-            Some(Ok(None)) => return None,
-            Some(Ok(Some(s))) => {
-                apply_action_settings(s);
-                return None;
-            }
-            Some(Err(crate::storage::SaveRefusal::Stale { now })) if attempt == 0 => {
-                log("settings: actions.json changed under the 指令 edit; merged again");
-                seen = now;
-                drain_mailboxes();
-            }
-            Some(Err(crate::storage::SaveRefusal::Stale { .. })) => {
-                drain_mailboxes();
-                return Some(FILE_CHANGED.to_string());
-            }
-            Some(Err(crate::storage::SaveRefusal::Refused(e))) => {
-                log(&format!("settings: actions not saved ({e:?})"));
-                return Some(NOT_SAVED.to_string());
-            }
-        }
-    }
-    Some(FILE_CHANGED.to_string())
-}
-
-// -------------------------------------------------------------------------------------------- 04's tray
-
-/// The tray icon as 托盘图标 says, through the tray module's one rule (which logs every change), then the retry timer.
-fn tray_sync() {
-    let wanted = with(|a| a.prefs.tray).unwrap_or(true);
-    tray::sync(wanted);
-    settle_tray_timer();
-}
-
-/// While the shell has not taken a wanted icon, a timer tries again every 5 s (sketch 1.3); it stops once the icon is
-/// there or unwanted. Run after every call into the tray; only the outermost one decides, once whatever its shell call
-/// let in has run, from the tray as it is then (`tray::retry`); nothing is decided once a close has started.
-fn settle_tray_timer() {
-    let h = handles();
-    // SAFETY: a timer on our own window.
-    unsafe {
-        match tray::retry() {
-            Some(true) => {
-                SetTimer(Some(h.hwnd), TRAY_RETRY_TIMER, TRAY_RETRY_MS, None);
-            }
-            Some(false) => {
-                let _ = KillTimer(Some(h.hwnd), TRAY_RETRY_TIMER);
-            }
-            None => {}
-        }
-    }
-}
-
-/// The two checks every tray event and every seam command passes first, in this order: 2 while a nested loop of ours
-/// runs (logged), 0 while the icon may not act (not shown, not wanted, or a close started: `tray::may_act`); `None`
-/// lets it through.
-fn tray_gate(hwnd: HWND, what: &dyn std::fmt::Debug) -> Option<isize> {
-    if nested_loop_running(hwnd) {
-        log(&format!("tray: {what:?} ignored, a menu, prompt or dialog of ours is open"));
-        return Some(2);
-    }
-    if !tray::may_act() {
-        return Some(0);
-    }
-    None
-}
-
-/// Whether a nested message loop of ours runs: a tracked menu, the file picker, a prompt, 02's clear dialog, or the
-/// settings window's own menu, move or size loop, which the system runs on this thread. Read at the tray's first
-/// line and the quit's, nowhere else.
-fn nested_loop_running(hwnd: HWND) -> bool {
-    modal_open() || gui_thread_in_loop(hwnd)
-}
-
-/// The UI thread is in a menu, a pop-up menu, the system menu or a move-size loop, as the system reports it.
-fn gui_thread_in_loop(hwnd: HWND) -> bool {
-    let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-    // SAFETY: the structure is sized as the page requires and outlives the call.
-    let ok = unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, None), &mut info) }.is_ok();
-    ok && (info.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)).0 != 0
-}
-
-/// A hide asked from outside the window (the tray): the path a deactivation runs, so a shown surface hides with its
-/// text kept and its retention stamp moved, and nothing happens when nothing is shown.
-fn hide_from_outside() {
-    match with(|a| a.surface.shown()).flatten() {
-        Some(Mode::Launcher) => dispatch(Event::Deactivated),
-        Some(Mode::History) => history_dispatch(clip::Event::Deactivated),
-        None => {}
-    }
-}
-
-/// A summon from the tray (REQ-411): the second start's path, at the pointer's monitor, asking no gate and never a
-/// focused hotkey; the history through the same summon with its mode.
-fn summon_from_tray(mode: Mode) {
-    gui::message_taken();
-    refresh_monitors();
-    let pointer = Monitors::pointer_now();
-    match with(|a| (!a.monitors.infos.is_empty()).then(|| a.monitors.place_input(pointer))).flatten() {
-        Some(at) => {
-            let ending = (picker::take_for_summon(), info::take_for_summon());
-            surface_step(surface::Event::Summon { mode }, Some(at));
-            surface_step(surface::Event::StepEnded, Some(at));
-            drop(ending);
-        }
-        None => log("tray: no monitor is known; the window is not shown"),
-    }
-}
-
-/// What the tray does with an event: 1 handled, 2 refused because a nested loop of ours runs, 0 when the tray is not
-/// shown. `menu` shows the menu and runs the chosen command; the test seam passes `false` and only records the labels.
-fn on_tray(ev: TrayEvent, menu: bool) -> isize {
-    let h = handles();
-    if let Some(answer) = tray_gate(h.hwnd, &ev) {
-        return answer;
-    }
-    let shown_now = with(|a| a.surface.shown()).flatten();
-    tray::note(ev, shown_now);
-    match ev {
-        TrayEvent::Hover | TrayEvent::Press | TrayEvent::Other(_) => {}
-        TrayEvent::Select { keyboard, .. } => {
-            let mark = tray::take_mark();
-            let action = tray::on_select(mark, keyboard, shown_now);
-            trace(|| format!("tray: select (keyboard {keyboard}), mark {mark:?}, shown {shown_now:?}: {action:?}"));
-            match action {
-                SelectAction::Hide(_) => hide_from_outside(),
-                SelectAction::Summon => summon_from_tray(Mode::Launcher),
-                SelectAction::Nothing => {}
-            }
-        }
-        TrayEvent::ContextMenu { .. } => {
-            let entries = tray::menu_items();
-            #[cfg(feature = "desktop-tests")]
-            TRAY_MENU.with(|m| {
-                *m.borrow_mut() = Some(entries.iter().filter_map(|e| e.label().map(str::to_string)).collect());
-            });
-            if !menu {
-                return 1;
-            }
-            let at = tray::anchor();
-            settle_tray_timer();
-            let Some(at) = at else {
-                log("tray: menu not shown, the program is closing or the icon went");
-                return 1;
-            };
-            match track_menu_entries(h.hwnd, &entries, at) {
-                MenuResult::Chosen(i) => {
-                    if let Some(c) = tray::command_of(i) {
-                        run_tray_command(c);
-                    }
-                }
-                MenuResult::Dismissed | MenuResult::ForegroundRefused => {}
-            }
-        }
-    }
-    write_test_state();
-    1
-}
-
-/// A command chosen in the tray menu, run on the UI thread once the menu's loop has ended.
-fn run_tray_command(c: TrayCommand) {
-    log(&format!("tray: {c:?}"));
-    match c {
-        TrayCommand::ShowInput => summon_from_tray(Mode::Launcher),
-        TrayCommand::ClipboardHistory => summon_from_tray(Mode::History),
-        TrayCommand::Settings => open_settings_at(|h| settings::Entry::Tray { launcher: h }, None),
-        TrayCommand::Quit => request_quit(),
-    }
-}
-
-/// 退出 (REQ-407): posts `WM_CLOSE` to the launcher window, whose arm is the one close path. While a nested loop of
-/// ours runs nothing is posted; a failed post closes nothing, and the program keeps running.
-fn request_quit() {
-    let h = handles();
-    if nested_loop_running(h.hwnd) {
-        log("quit: ignored, a menu, prompt or dialog of ours is open");
-        return;
-    }
-    // SAFETY: posting to our own window.
-    match unsafe { PostMessageW(Some(h.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
-        Ok(()) => log("quit: asked"),
-        Err(e) => log(&format!("quit: the close could not be posted ({}); the program keeps running", e.code().0)),
-    }
-}
-
-/// `WM_CLOSE`'s body (REQ-407): the icon goes and its remakes are destroyed, then [`finish_close`]. A close asked
-/// while a shell call is in flight runs whole once the call has returned, so the icon is deleted from a window that
-/// still exists. The close is terminal in the tray: a second close, before or during [`finish_close`], is ignored, so
-/// [`finish_close`] runs once.
-fn close_all() {
-    tray::close(finish_close);
-}
-
-/// The rest of the close, after the icon: the retry timer stopped, the hot keys freed, then the notice and the launcher
-/// window destroyed; the loop then ends.
-fn finish_close() {
-    let h = handles();
-    // PR 6: the guard first, so no event or posted evaluation changes a row after the release (N8); its hooks go
-    // before the windows. WM_DESTROY closes it again, which does nothing more.
-    crate::guard::close();
-    // The keyboard hook goes with it.
-    drop(with(|a| a.key_hook.take()));
-    with(|a| a.plugins.end_all());
-    // PR B: the person's 退出 installs a downloaded update as FinalTools exits (decision 20); then a download under
-    // way is stopped and its partial file removed before the windows go.
-    // Not when a note is not saved, though the person has said that the program may end (11-notes' SAFE-1107).
-    if notes::stop() {
-        update::at_exit();
-    }
-    update::stop();
-    plugins::stop();
-    if let Some((_, unresolved)) = crate::guard::hooks() {
-        log(&format!("guard: closed; {unresolved} hooks unresolved"));
-    }
-    let (failed, held) = with(|a| {
-        a.table.release_all(&mut crate::hotkeys::System { hwnd: h.hwnd });
-        (a.table.take_failed(), a.table.aside().len())
-    })
-    .unwrap_or_default();
-    log_failed(&failed);
-    log(&format!("hotkeys: closed; {held} ids still held"));
-    // SAFETY: destroying our own windows.
-    unsafe {
-        let _ = KillTimer(Some(h.hwnd), TRAY_RETRY_TIMER);
-        // GPUI destroys the input window as it ends; hidden here, it never outlives the program's other windows.
-        let _ = ShowWindow(h.input, SW_HIDE);
-        let _ = DestroyWindow(h.notice);
-        let _ = DestroyWindow(h.hwnd);
-    }
-}
-
-// ------------------------------------------------------------------------------------- 04's 常规 page
-
-/// The values the 常规 page shows: 托盘图标 from the preferences, the startup entry read now through the seam.
-fn general_current() -> Option<settings::GeneralNow> {
-    let (tray, language, startup) = with(|a| (a.prefs.tray, a.prefs.language, a.startup))?;
-    Some(settings::GeneralNow { tray, language, startup: read_startup(startup) })
-}
-
-/// The startup entry as the system holds it, classified against this executable; approval bytes off the observed
-/// rule are logged in hex once per distinct value (the settings window reads at every activation).
-fn read_startup(seam: Option<&'static dyn StartupEntry>) -> Result<ft_prefs_core::startup::StartupState, StartupError> {
-    let Some(seam) = seam else { return Err(StartupError::NotProvided) };
-    let raw = seam.read()?;
-    let exe = std::env::current_exe().map_err(|e| {
-        log(&format!("startup: the program's own path is unknown ({e})"));
-        StartupError::Unavailable
-    })?;
-    let state = ft_prefs_core::startup::classify(&raw, &exe);
-    if let Some(ft_prefs_core::startup::Entry { approval: ft_prefs_core::startup::Approval::Unknown(bytes), .. }) = &state.entry {
-        let first_time = UNKNOWN_APPROVAL_LOGGED.with(|seen| {
-            let mut seen = seen.borrow_mut();
-            let new = !seen.contains(bytes);
-            if new {
-                seen.push(bytes.clone());
-            }
-            new
-        });
-        if first_time {
-            log(&format!("startup: approval bytes not recognised: {}", ft_prefs_core::startup::hex(bytes)));
-        }
-    }
-    Ok(state)
-}
-
-/// Whether the entry starts this program at sign-in, as the 常规 page's switch shows it.
-fn entry_on(s: &ft_prefs_core::startup::StartupState) -> bool {
-    matches!(&s.entry, Some(e) if e.approval != ft_prefs_core::startup::Approval::Disabled)
-}
-
-/// The startup seam as an import or a restore reaches it (J5a): the raw values, unclassified.
-struct StartupSeam(&'static dyn StartupEntry);
-
-impl ft_prefs_core::backup::StartupIo for StartupSeam {
-    fn read(&self) -> Result<ft_prefs_core::startup::RawEntry, String> {
-        self.0.read().map_err(|e| format!("{e:?}"))
-    }
-    fn write(&self, command: &str) -> Result<(), String> {
-        self.0.write(command).map_err(|e| format!("{e:?}"))
-    }
-    fn remove(&self) -> Result<(), String> {
-        self.0.remove().map_err(|e| format!("{e:?}"))
-    }
-}
-
-/// Applies the startup entry once for an import or a restore: [`ft_prefs_core::backup::apply_startup`] through the
-/// seam this build hands over; none is not applied.
-fn apply_startup(seam: Option<&'static dyn StartupEntry>, on: bool) -> Result<(), ft_prefs_core::backup::StartupNotApplied> {
-    let Some(seam) = seam else {
-        log("startup (import or restore): this build provides no startup entry; not applied");
-        return Err(ft_prefs_core::backup::StartupNotApplied::Failed);
-    };
-    let exe = std::env::current_exe().ok();
-    ft_prefs_core::backup::apply_startup(&StartupSeam(seam), exe.as_deref(), on, &mut |line| log(&line))
-}
-
-/// The hub of the 常规 page (04's PR 3, 8.2): one click, applied against the values the page showed, under the
-/// store's generation so an outside edit of `preferences.json` is never overwritten; the answer is what the page
-/// shows next.
-fn general_apply(edit: settings::GeneralEdit, shown: &settings::GeneralNow) -> settings::GeneralDone {
-    use settings::{GeneralDone, GeneralEdit};
-    let refused = |reason: String| GeneralDone::Refused { reason, now: general_current().unwrap_or_else(|| shown.clone()) };
-    let Some(seen) = with(|a| a.store.accepted(Group::Preferences)) else { return refused(settings::general::text::NOT_SAVED.to_string()) };
-    drain_mailboxes();
-    let Some(now) = general_current() else { return refused(settings::general::text::NOT_SAVED.to_string()) };
-    if now != *shown {
-        log("settings: a 常规 click was made on values that had changed; nothing written");
-        return GeneralDone::Stale(now);
-    }
-    // Q6 a, against the entry as read now: an entry the system switched off is not switched on from here.
-    if edit == GeneralEdit::Autostart(true) && settings::general::system_disabled(&now) {
-        log("settings: 开机启动 is switched off by the system; the click does nothing");
-        return GeneralDone::Refused { reason: settings::general::note(&now).1.to_string(), now };
-    }
-    match edit {
-        GeneralEdit::Tray(_) | GeneralEdit::Language(_) => {
-            let mut seen = seen;
-            for attempt in 0..2 {
-                let Some(saved) = with(|a| {
-                    let mut p = a.prefs.clone();
-                    if let GeneralEdit::Tray(on) = edit {
-                        p.tray = on;
-                    }
-                    if let GeneralEdit::Language(l) = edit {
-                        p.language = l;
-                    }
-                    a.store.save_unless_accepted_since(ft_prefs_core::groups::Value::Preferences(p.clone()), seen).map(|()| p)
-                }) else {
-                    return refused(settings::general::text::NOT_SAVED.to_string());
-                };
-                match saved {
-                    Ok(p) => {
-                        with(|a| a.prefs = p);
-                        tray_sync();
-                        language_sync();
-                        break;
-                    }
-                    Err(crate::storage::SaveRefusal::Stale { now: fresh }) if attempt == 0 => {
-                        // An outside edit was accepted after the generation was read: it is applied first, then the
-                        // click is merged onto it once more, unless the edit changed what the page showed.
-                        log("settings: preferences.json changed under the 常规 click; looked at again");
-                        seen = fresh;
-                        drain_mailboxes();
-                        let Some(now) = general_current() else { return refused(settings::general::text::NOT_SAVED.to_string()) };
-                        if now != *shown {
-                            return GeneralDone::Stale(now);
-                        }
-                    }
-                    Err(crate::storage::SaveRefusal::Stale { .. }) => {
-                        drain_mailboxes();
-                        return GeneralDone::Stale(general_current().unwrap_or_else(|| shown.clone()));
-                    }
-                    Err(crate::storage::SaveRefusal::Refused(e)) => {
-                        log(&format!("settings: preferences not saved ({e:?})"));
-                        return refused(settings::general::text::NOT_SAVED.to_string());
-                    }
-                }
-            }
-        }
-        GeneralEdit::Autostart(on) => {
-            let Some(seam) = with(|a| a.startup).flatten() else { return refused(settings::general::text::NOT_PROVIDED.to_string()) };
-            let result = if on {
-                match std::env::current_exe() {
-                    Err(e) => {
-                        log(&format!("startup: the program's own path is unknown ({e})"));
-                        Err(StartupError::Unavailable)
-                    }
-                    Ok(exe) => match ft_prefs_core::startup::command_line(&exe) {
-                        Err(ft_prefs_core::startup::TooLong) => return refused(settings::general::text::TOO_LONG.to_string()),
-                        Ok(command) => seam.write(&command),
-                    },
-                }
-            } else {
-                seam.remove()
-            };
-            log(&format!("startup: {} -> {result:?}", if on { "write" } else { "remove" }));
-            if let Err(e) = result {
-                let reason = match e {
-                    StartupError::Refused(code) => settings::general::text::write_refused(code),
-                    StartupError::DevelopmentBuild => settings::general::text::DEVELOPMENT_BUILD.to_string(),
-                    StartupError::Unavailable => settings::general::text::write_refused(0),
-                    StartupError::NotProvided => settings::general::text::NOT_PROVIDED.to_string(),
-                };
-                return refused(reason);
-            }
-        }
-    }
-    let now = general_current().unwrap_or_else(|| shown.clone());
-    settings::general_changed(&now);
-    write_test_state();
-    GeneralDone::Applied(now)
 }
 
 /// At the end of the Windows session: only what the save needs, and nothing whose wait has no bound, until `until`.
@@ -2838,46 +2137,6 @@ fn open_note(note: [u8; 16], text: &str) {
     }
 }
 
-/// The hub of the settings window (04-preferences' 5.1): its waiting changes in order, each over the values in
-/// effect when its turn comes. The link's value is taken before each; a value passes the store's own check before
-/// anything changes; the session's `SaveSettings` is its one save.
-fn settings_run() {
-    settings::run_queue(drain_mailboxes, || with(|a| a.session.settings().clone()), apply_settings);
-}
-
-const SETTINGS_HOOKS: settings::Hooks = settings::Hooks { run: settings_run, current: settings_current, back: settings_back, row: settings_row };
-
-/// The values the settings window shows.
-fn settings_current() -> Option<settings::Current> {
-    with(|a| settings::Current { launcher: a.session.settings().clone() })
-}
-
-/// How the management centre looks and where it goes: over the launcher's place.
-fn settings_look() -> Option<settings::Look> {
-    let (palette, over) = with(|a| (a.palette, a.session.placement().map(|p| launcher_at(a, *p, a.strip_at_summon)).map(|p| POINT { x: p.x + p.width / 2, y: p.y })))?;
-    settings::Look::at(handles().input, palette, over)
-}
-
-/// The way back from the management centre: the input window comes up, as from the tray.
-fn settings_back() {
-    log("settings: back to the input window");
-    summon_from_tray(Mode::Launcher);
-}
-
-/// Where a summon from the tray would put the input window now ([`settings_back`]), as high as it was when it went: it
-/// keeps what it showed.
-fn settings_row() -> Option<RECT> {
-    with(|a| {
-        let p = launcher_at(a, *a.session.placement()?, a.plugins.strip().map(|s| s.strip.height()));
-        let row = (ft_ui::input_window::INPUT_HEIGHT * p.dpi.0 as f32 / 96.0).round() as i32;
-        let mut last = RECT::default();
-        // SAFETY: a plain query of our own window into a local.
-        let height = unsafe { GetWindowRect(handles().input, &mut last) }.map_or(row, |()| (last.bottom - last.top).clamp(row, p.max_height.max(row)));
-        Some(RECT { left: p.x, top: p.y, right: p.x + p.width, bottom: p.y + height })
-    })
-    .flatten()
-}
-
 /// Where window info goes: on the launcher's place, at its width, in its palette.
 fn info_look(a: &mut App) -> Option<info::Look> {
     let p = launcher_at(a, *a.session.placement()?, a.strip_at_summon);
@@ -2963,8 +2222,6 @@ fn copy_colour(ticket: u64, origin: Option<HWND>, c: Rgb) {
     }
 }
 
-// ------------------------------------------------------------------------------------------------ history
-
 /// Test builds only: every monitor's work area cut to this size (CM-05).
 #[cfg(feature = "desktop-tests")]
 static WORK_AREA: std::sync::OnceLock<(i32, i32)> = std::sync::OnceLock::new();
@@ -2981,129 +2238,6 @@ fn enumerate_monitors() -> Monitors {
         }
     }
     m
-}
-
-/// The history window's settings: its own hotkey and take, and the launcher's 呼出位置 (REQ-257).
-fn history_settings(launcher: &ft_launcher_core::settings::Settings, clip: &ClipSettings) -> clip::Settings {
-    clip::Settings { take: clip.default_take, position: launcher.summon_position, hotkey: clip.hotkey }
-}
-
-/// The history's session. Its gate always allows: the surface asks the program's gate for every press (WIN-204).
-fn history_session(
-    launcher: &ft_launcher_core::settings::Settings,
-    clip: &ClipSettings,
-    monitors: &Monitors,
-    remembered: Option<PointPx>,
-) -> clip::Session {
-    clip::Session::new(history_settings(launcher, clip), monitors.infos.clone(), remembered, Box::new(AllowAll))
-}
-
-/// The clipboard history's engine while it starts: the store is opened and the clipboard thread started on a
-/// thread of their own, so neither the launcher's start nor a summon right after it waits for them.
-struct EngineStart {
-    thread: std::thread::JoinHandle<()>,
-    answer: Receiver<Result<Arc<Engine>, String>>,
-    /// The settings it was started with.
-    settings: ClipSettings,
-    /// Its answer has arrived.
-    ready: bool,
-}
-
-/// Starts the clipboard history's engine and clipboard threads (plan 1.1) on a thread of their own; the window is
-/// told when they are ready. Copy path's slot learns the outcome before the window can attach the engine.
-fn start_engine(data_dir: &std::path::Path, settings: ClipSettings, hwnd: HWND) {
-    let Some(slot) = with(|a| a.engine_slot.clone()) else { return };
-    // Test builds only: the engine never starts, as when its start thread cannot be made (K-18's direct write).
-    #[cfg(feature = "desktop-tests")]
-    if std::env::var_os("FT_TEST_ENGINE_FAIL").is_some() {
-        slot.publish(Slot::Failed);
-        log("clipboard history: the engine could not be started (test switch); the history stays empty");
-        return;
-    }
-    let started = slot.clone();
-    let dir = data_dir.to_path_buf();
-    let window = hwnd.0 as isize;
-    let (tx, answer) = std::sync::mpsc::channel();
-    #[cfg(feature = "desktop-tests")]
-    let fault = with(|a| a.write_fault.clone());
-    // 03's tap: the clipboard thread hands it each copy it reads, with recording on or off (03's REQ-327).
-    let tap = with(|a| a.tap.clone());
-    let thread = std::thread::Builder::new().name("clip-start".into()).spawn(move || {
-        #[cfg_attr(not(feature = "desktop-tests"), allow(unused_mut))]
-        let mut options = EngineOptions { settings, tap, ..EngineOptions::default() };
-        #[cfg(feature = "desktop-tests")]
-        {
-            options.io.write_fault = fault;
-        }
-        let answer = Engine::start(&dir, options).map(Arc::new);
-        started.publish(match &answer {
-            Ok(e) => Slot::Ready(e.clone()),
-            Err(_) => Slot::Failed,
-        });
-        let _ = tx.send(answer);
-        // SAFETY: posting a message with no pointers in it; a window that is gone makes the call fail.
-        unsafe {
-            let _ = PostMessageW(Some(HWND(window as *mut _)), WM_ENGINE_STARTED, WPARAM(0), LPARAM(0));
-        }
-    });
-    match thread {
-        Ok(thread) => {
-            with(|a| a.engine_start = Some(EngineStart { thread, answer, settings, ready: false }));
-        }
-        Err(e) => {
-            slot.publish(Slot::Failed);
-            log(&format!("clipboard history: the engine could not be started ({e}); the history stays empty"));
-        }
-    }
-}
-
-/// Takes the started engine into the history mode: when its answer has arrived and the history is not shown (a
-/// shown history takes it at its next hide).
-fn attach_engine() {
-    if history_shown() {
-        return;
-    }
-    let Some(start) = with(|a| if a.engine_start.as_ref().is_some_and(|s| s.ready) { a.engine_start.take() } else { None }).flatten() else {
-        return;
-    };
-    let _ = start.thread.join();
-    let engine = match start.answer.try_recv() {
-        Ok(Ok(e)) => e,
-        Ok(Err(e)) => {
-            log(&format!("clipboard history: the engine could not start ({e}); the history stays empty"));
-            return;
-        }
-        Err(_) => {
-            log("clipboard history: the engine's start gave no answer; the history stays empty");
-            return;
-        }
-    };
-    // 04's PR 9: the stored settings reach it through the hold, as at any arrival; the pages refresh after.
-    pr9::attached(&engine, start.settings);
-    engine.notify(handles().hwnd.0 as isize, WM_HISTORY_CHANGED);
-    let remembered = engine.remembered();
-    let ops = Ops::start(engine.clone(), (handles().hwnd.0 as isize, WM_HISTORY_OPS));
-    if ops.is_none() {
-        log("clipboard history: the command thread could not be started; takes and changes are refused");
-    }
-    with(|a| {
-        a.history.session = history_session(a.session.settings(), &a.clip, &a.monitors, remembered);
-        a.history.engine = Some(engine);
-        a.ops = ops;
-    });
-}
-
-/// The history's settings after the page's guarded save: in force at once, as `apply_clip_settings` puts a hand
-/// edit's (the clipboard session pushes no save).
-fn history_settings_saved(c: ClipSettings) {
-    with(|a| a.clip = c);
-    let engine = with(|a| a.history.engine.clone()).flatten();
-    if engine.is_some() {
-        // 04's PR 9: through the hold (H2); limits that would remove items are held.
-        pr9::arrive(c);
-    }
-    let Some(settings) = with(|a| history_settings(a.session.settings(), &c)) else { return };
-    history_dispatch(clip::Event::SettingsChanged(settings));
 }
 
 /// The session's `SettingsChanged` after the page's guarded save, with its `SaveSettings` dropped and every other
@@ -3170,362 +2304,6 @@ fn open_settings_at(entry: fn(HWND) -> settings::Entry, page: Option<settings::P
         hide_from_outside();
     }
     log(&format!("settings ({from}): {started:?}"));
-}
-
-/// New clipboard history settings, from the link or `clipboard.json`, applied without a restart (REQ-297). A
-/// history hotkey equal to the launcher's is refused with a notice and the earlier one stays (REQ-249).
-fn apply_clip_settings(mut s: ClipSettings) {
-    let Some((refused, stored)) = with(|a| (a.table.refuses(HotkeySlot::History, s.hotkey), a.table.row(HotkeySlot::History).stored)) else { return };
-    if refused.is_some() {
-        show_notice(&equal_hotkeys_text(s.hotkey, true));
-        s.hotkey = stored;
-    }
-    with(|a| a.clip = s);
-    // 04's PR 9 (H2): an outside edit that would remove items is held and told; it removes only once confirmed.
-    pr9::arrive(s);
-    let Some(settings) = with(|a| history_settings(a.session.settings(), &s)) else { return };
-    history_dispatch(clip::Event::SettingsChanged(settings));
-    adopt(HotkeySlot::History, s.hotkey);
-    settings::more::refresh();
-}
-
-/// One event through the history's session, then its effects, in order; then the preview follows the highlight.
-fn history_dispatch(event: clip::Event) {
-    let effects = with(|a| guarded("history event", || a.history.session.handle(event))).flatten().unwrap_or_default();
-    for e in effects {
-        if guarded("history effect", || apply_history(e)).is_none() {
-            break;
-        }
-    }
-    follow_highlight();
-    write_test_state();
-}
-
-/// Asks the worker for the preview of the highlighted item when it changed (REQ-250, REQ-263).
-fn follow_highlight() {
-    with(|a| {
-        if !a.history.session.visible() {
-            return;
-        }
-        let pane = a.history.session.layout().as_ref().and_then(crate::history::preview_pane);
-        if let Some((id, pane)) = a.history.preview_wanted(pane) {
-            a.history.send(Job::Preview { id, pane });
-        }
-    });
-}
-
-fn apply_history(effect: clip::Effect) {
-    let h = handles();
-    match effect {
-        clip::Effect::Show { placement, .. } => {
-            // A take of an earlier showing that is still unanswered is no longer this window's (REQ-282).
-            with(|a| a.pending_take = None);
-            // A press before this showing was not in the history: its double-click takes nothing.
-            with(|a| a.history_pressed = false);
-            surface_step(surface::Event::Shown { mode: Mode::History, foreground: foreground() }, None);
-            with(|a| a.history.start_worker(h.hwnd.0 as isize, WM_HISTORY_WORKER));
-            hgui::clear_text();
-            place_history(placement);
-            hgui::show();
-        }
-        clip::Effect::Focus => {
-            // Back to the front as it is; the origin becomes the window in front now (REQ-248, REQ-287).
-            surface_step(surface::Event::Shown { mode: Mode::History, foreground: foreground() }, None);
-            with(|a| a.history.hold = false);
-            hgui::focus();
-        }
-        clip::Effect::Hide { restore_origin } => {
-            // The surface forgets the origin as it hides; a paste that follows goes to it (REQ-280, REQ-287).
-            with(|a| {
-                a.handed = if restore_origin { a.surface.origin() } else { None };
-                a.history.release();
-            });
-            surface_step(surface::Event::Hidden { mode: Mode::History, restore: restore_origin }, None);
-            // Hidden, not switched: an engine that started while the history was shown is taken now.
-            if with(|a| a.surface.shown().is_none()).unwrap_or(false) {
-                attach_engine();
-            }
-        }
-        clip::Effect::Move { placement, .. } => place_history(placement),
-        clip::Effect::SetText(text) => hgui::set_text(&text),
-        clip::Effect::Redraw => hgui::refresh(),
-        clip::Effect::Search(r) => with(|a| a.history.send(Job::Search(r))).unwrap_or(()),
-        clip::Effect::SaveRemembered(at) => {
-            if let Some(e) = with(|a| a.history.engine.clone()).flatten() {
-                e.remember(at);
-            }
-        }
-        clip::Effect::RememberFromNow => remember_from_now(),
-        // REQ-401 ③: the history-taken notice carries the entry too (S4).
-        clip::Effect::Notify(n @ clip::Notice::HotkeyUnavailable(_)) => show_linked_notice(&history_notice_text(&n)),
-        clip::Effect::Notify(n) => show_notice(&history_notice_text(&n)),
-        clip::Effect::Take { id, mode } => {
-            let queued = with(|a| {
-                a.take_ticket += 1;
-                let ticket = a.take_ticket;
-                a.pending_take = Some(ticket);
-                a.ops.as_ref().is_some_and(|o| o.send(Op::Take { ticket, id, mode }))
-            })
-            .unwrap_or(false);
-            if !queued {
-                with(|a| a.pending_take = None);
-                history_dispatch(clip::Event::TakeDone(Err(Refusal::StoreFailed)));
-            }
-        }
-        clip::Effect::Paste | clip::Effect::Settle => {
-            let paste = matches!(effect, clip::Effect::Paste);
-            let origin = with(|a| a.handed.take()).flatten().map(|w| w.0 as isize);
-            trace(|| format!("take written: {} toward the origin {}", if paste { "paste" } else { "settle" }, origin.unwrap_or(0)));
-            if !send_op(Op::Deliver { origin, paste }) && paste {
-                history_dispatch(clip::Event::Pasted { sent: false });
-            }
-        }
-        clip::Effect::Pin(id) => change(Op::Pin(id)),
-        clip::Effect::Unpin(id) => change(Op::Unpin(id)),
-        clip::Effect::Delete(id) => change(Op::Delete(id)),
-        clip::Effect::Clear(c) => change(Op::Clear(c)),
-        clip::Effect::ShowItemMenu { id, items } => {
-            match show_menu(items, history_item_look, history_menu_point()) {
-                Some(item) => history_dispatch(clip::Event::MenuChosen { id, item }),
-                None => history_dispatch(clip::Event::MenuClosed),
-            }
-            after_history_modal();
-        }
-        clip::Effect::ShowWindowMenu(scopes) => {
-            match show_menu(scopes, |k| (0, '\u{E74D}', clear_label(*k).to_string()), history_menu_point()) {
-                Some(scope) => history_dispatch(clip::Event::WindowMenuChosen(scope)),
-                None => history_dispatch(clip::Event::MenuClosed),
-            }
-            after_history_modal();
-        }
-        clip::Effect::AskClear(scope) => {
-            let (dpi, font) = with(|a| (a.font_dpi, a.font)).unwrap_or((96, HFONT::default()));
-            let what = clear_question(scope);
-            #[cfg(feature = "desktop-tests")]
-            {
-                with(|a| a.dialog_open = Some(clear_label(scope).to_string()));
-                write_test_state();
-            }
-            let answer = ask_clear(h.history, what, dpi, font);
-            #[cfg(feature = "desktop-tests")]
-            with(|a| a.dialog_open = None);
-            history_dispatch(clip::Event::ClearAnswered(answer.map(|pinned_too| Clear { kind: scope, pinned_too })));
-            after_history_modal();
-        }
-    }
-}
-
-/// Queues a command for the history's command thread; false when there is none.
-fn send_op(op: Op) -> bool {
-    with(|a| a.ops.as_ref().is_some_and(|o| o.send(op))).unwrap_or(false)
-}
-
-/// A pin, unpin, delete or clear; refused at once when it cannot be queued.
-fn change(op: Op) {
-    if !send_op(op) {
-        history_dispatch(clip::Event::Refused(Refusal::StoreFailed));
-    }
-}
-
-/// The command thread's answers: a take's outcome, a refused change, the paste's fate.
-fn drain_history_ops() {
-    let Some(answers) = with(|a| a.ops.as_ref().map(Ops::answers).unwrap_or_default()) else { return };
-    for answer in answers {
-        match answer {
-            Done::Take { ticket, id, reply } => {
-                let current = with(|a| {
-                    if let Err(r) = reply.result {
-                        a.history.take_refused(id, r);
-                    }
-                    let current = a.pending_take == Some(ticket);
-                    if current {
-                        a.pending_take = None;
-                    }
-                    current
-                })
-                .unwrap_or(false);
-                trace(|| format!("take {ticket} answered: written {}, current {current}", reply.result.is_ok()));
-                if current {
-                    history_dispatch(clip::Event::TakeDone(reply.result));
-                }
-            }
-            Done::Changed(Ok(())) => {}
-            Done::Changed(Err(r)) => history_dispatch(clip::Event::Refused(r)),
-            Done::Delivered { paste, outcome } => {
-                trace(|| format!("delivered: paste {paste}, {outcome:?}"));
-                if paste {
-                    history_dispatch(clip::Event::Pasted { sent: outcome == Delivered::Sent });
-                }
-            }
-        }
-    }
-}
-
-/// After a menu or the clear dialog of the history: back to the search box, or hidden when the user went to
-/// another application meanwhile (REQ-252).
-fn after_history_modal() {
-    let h = handles();
-    if !history_shown() || !with(|a| a.history.session.visible()).unwrap_or(false) {
-        return;
-    }
-    // SAFETY: plain queries and focusing our own control.
-    unsafe {
-        if counts_as_ours(GetForegroundWindow()) {
-            let _ = SetFocus(Some(h.history));
-        } else {
-            history_dispatch(clip::Event::Deactivated);
-        }
-    }
-}
-
-/// An item menu entry with the key that does the same beside it (REQ-276, REQ-277).
-fn history_item_look(item: &clip::MenuItem) -> (u8, char, String) {
-    let (group, glyph, name) = match item {
-        clip::MenuItem::Paste => (0, '\u{E77F}', tr!("粘贴", "Paste")),
-        clip::MenuItem::CopyOnly => (0, '\u{E8C8}', tr!("仅复制", "Copy only")),
-        clip::MenuItem::Pin => (1, '\u{E718}', tr!("置顶", "Pin")),
-        clip::MenuItem::Unpin => (1, '\u{E77A}', tr!("取消置顶", "Unpin")),
-        clip::MenuItem::Delete => (1, '\u{E74D}', tr!("删除", "Delete")),
-    };
-    (group, glyph, format!("{name}\t{}", item.key_label()))
-}
-
-/// The window menu's clear commands (REQ-292).
-fn clear_label(scope: Option<Kind>) -> &'static str {
-    match scope {
-        None => tr!("清空全部", "Clear all"),
-        Some(Kind::Text) => tr!("清空文本", "Clear text"),
-        Some(Kind::Image) => tr!("清空图片", "Clear images"),
-        Some(Kind::Files) => tr!("清空文件", "Clear files"),
-    }
-}
-
-/// What the clear dialog asks (REQ-292, REQ-293).
-fn clear_question(scope: Option<Kind>) -> &'static str {
-    match scope {
-        None => tr!("清空全部历史项", "Clear all history items"),
-        Some(Kind::Text) => tr!("清空全部文本项", "Clear all text items"),
-        Some(Kind::Image) => tr!("清空全部图片项", "Clear all image items"),
-        Some(Kind::Files) => tr!("清空全部文件项", "Clear all file items"),
-    }
-}
-
-/// Where a history menu opens: at the pointer after a right-click, else under the highlighted row, or under the
-/// search box when no row is highlighted.
-fn history_menu_point() -> POINT {
-    let h = handles();
-    let (at_pointer, spot) = with(|a| {
-        let l = a.history.session.layout()?;
-        let v = a.history.session.view();
-        let spot = match v.selected.filter(|s| *s >= v.top && *s < v.top + l.rows as usize) {
-            Some(s) => {
-                let r = l.row((s - v.top) as u32);
-                POINT { x: r.left + l.dpi.px(48), y: r.bottom }
-            }
-            None => POINT { x: l.search_box.left, y: l.search_box.bottom },
-        };
-        Some((a.menu_at == MenuAt::Pointer, spot))
-    })
-    .flatten()
-    .unwrap_or((true, POINT::default()));
-    if at_pointer {
-        return pointer();
-    }
-    let mut pt = spot;
-    // SAFETY: converting a point of our own window.
-    unsafe {
-        let _ = ClientToScreen(h.history, &mut pt);
-    }
-    pt
-}
-
-fn history_notice_text(n: &clip::Notice) -> String {
-    match n {
-        clip::Notice::HotkeyUnavailable(hk) => trf!(
-            "FinalTools：快捷键 {} 已被其他程序占用，暂时无法用它呼出剪贴板历史。{HOTKEY_LINK}更换剪贴板历史的快捷键。",
-            "FinalTools: {} is taken by another program, so it can't open the clipboard history for now. {HOTKEY_LINK} and change the clipboard history shortcut.",
-            hotkey_text(*hk)
-        ),
-        clip::Notice::Refused(r) => refusal_text(r),
-        clip::Notice::SkippedPaths(n) => trf!(zh: ("FinalTools：已复制，略过了 {n} 项已不存在的路径。"), en: ("FinalTools: copied, leaving out {}.", lang::count(*n, "path that no longer exists", "paths that no longer exist"))),
-        clip::Notice::PasteByHand => tr!("FinalTools：内容已复制到剪贴板，但没能自动粘贴，请手动粘贴（Ctrl+V）。", "FinalTools: the content is on the clipboard but could not be pasted automatically. Paste it yourself (Ctrl+V).").to_owned(),
-    }
-}
-
-/// The notice for a refused history command (REQ-236, REQ-243, REQ-245, REQ-286). The wording is the
-/// implementation's choice; each says what failed and what was left unchanged.
-fn refusal_text(r: &Refusal) -> String {
-    let text = match r {
-        Refusal::Gone => tr!("这一条已不在历史里。", "This item is no longer in the history."),
-        Refusal::PinnedFull => tr!("置顶的条目已达上限，请先取消一些置顶。", "The limit of pinned items is reached. Unpin some first."),
-        Refusal::ImageUnavailable => tr!("这张图片不可用，没有复制。可以删除这一条。", "This image is not available and was not copied. You can delete this item."),
-        Refusal::TextDamaged => tr!("这一条的内容已损坏，无法使用，已从历史里移除。", "This item's content is damaged and can't be used. It was removed from the history."),
-        Refusal::AllPathsGone => tr!("这一条里的文件都已不存在，没有复制。可以删除这一条。", "None of the files in this item exist any more, so nothing was copied. You can delete this item."),
-        Refusal::ClipboardBusy => tr!("剪贴板正被其他程序占用，没有复制。请稍后再试。", "Another program is using the clipboard, so nothing was copied. Try again later."),
-        Refusal::ClipboardEmptied => tr!("写入剪贴板失败：剪贴板已被清空，这一条没能写入。请再试一次。", "Could not write to the clipboard: it was emptied, and this item was not written. Try again."),
-        Refusal::OutOfRange(_) => tr!("设置的值超出了允许的范围。", "The value is outside the allowed range."),
-        Refusal::StoreFailed => tr!("没能保存这次更改，请稍后再试。", "This change could not be saved. Try again later."),
-    };
-    trf!("FinalTools：{text}", "FinalTools: {text}")
-}
-
-/// Moves the history window to its placement at its full size. The font of the dialogs it owns follows its scale.
-fn place_history(p: ft_launcher_core::placement::Placement) {
-    hgui::place_at(p.x, p.y, p.width, p.max_height);
-    set_edit_font(p.dpi.0);
-}
-
-fn history_shown() -> bool {
-    with(|a| a.surface.shown() == Some(Mode::History)).unwrap_or(false)
-}
-
-/// The engine says the history changed (REQ-258, CW-10): the list follows while the window is shown.
-fn on_history_changed() {
-    let Some(items) = with(|a| a.history.session.visible().then(|| a.history.load())).flatten() else { return };
-    history_dispatch(clip::Event::HistoryChanged(items));
-}
-
-/// The worker's answers: search results and previews.
-fn drain_history_worker() {
-    let Some(answers) = with(|a| a.history.answers()) else { return };
-    let mut redraw = false;
-    for answer in answers {
-        match answer {
-            Answer::Found { generation, hits } => history_dispatch(clip::Event::Found { generation, hits }),
-            Answer::Preview { id, pane, preview } => {
-                if with(|a| a.history.preview_read(id, pane, preview)) == Some(true) {
-                    history_dispatch(clip::Event::Refused(Refusal::TextDamaged));
-                }
-                redraw = true;
-            }
-        }
-    }
-    if redraw {
-        write_test_state();
-        hgui::refresh();
-    }
-}
-
-/// A click in the history window: on a filter chip, at this pixel of the window, or on the row the window drew
-/// under the pointer (REQ-269, REQ-273).
-fn history_click(x: i32, y: i32, row: Option<u64>) {
-    let chip = with(|a| a.history.session.layout().and_then(|l| l.chip_at(x, y))).flatten();
-    if let Some(c) = chip {
-        history_dispatch(clip::Event::FilterChosen(ft_clip_core::search::Filter::ORDER[c]));
-    } else if let Some(r) = row.and_then(history_row_of) {
-        history_dispatch(clip::Event::RowClicked(r));
-    }
-}
-
-/// Where the item a row was drawn for is in the list now; `None` once it has left the list.
-fn history_row_of(id: u64) -> Option<usize> {
-    with(|a| crate::history::row_of(a.history.session.view(), ft_clip_core::model::ItemId(id))).flatten()
-}
-
-/// The window menu, as Ctrl+M opens it.
-fn history_window_menu() {
-    let composing = hgui::composing();
-    history_dispatch(clip::Event::Key { key: clip::WINDOW_MENU_KEY.0, mods: clip::WINDOW_MENU_KEY.1, composing });
 }
 
 /// Where an item menu opens: under the selected row, at the pointer after a right-click, or over the bar at the bottom of the
@@ -3730,22 +2508,6 @@ fn plugin_wake(hwnd: isize) -> Arc<dyn Fn() + Send + Sync> {
     })
 }
 
-/// The plug-in rows over the session's lines for the typed text: at most [`plugins::MAX_ROWS`], a line always left
-/// for the session's own (the session keeps its selection inside the rest, [`Session::set_reserved_lines`]); none
-/// in a confirm step or while a panel is open.
-fn plugin_lines(a: &App) -> usize {
-    if a.session.confirm().is_some() || a.plugins.is_open() {
-        return 0;
-    }
-    let max = a.session.placement().map_or(1, |p| p.max_lines as usize);
-    plugins::rows_shown(a.plugins.matches(a.session.text()).len(), max)
-}
-
-/// The selected plug-in row, if it is one of the rows shown.
-fn plugin_selected(a: &App) -> Option<usize> {
-    a.plugins.selected(a.session.view().first_is_settled).filter(|s| *s < plugin_lines(a))
-}
-
 impl App {
     /// The plug-in Ctrl+Enter gives the typed text now; none for a blank box, in a confirm step or while a panel is open.
     fn ask_offered(&self) -> Option<&ft_plugin_core::manifest::Plugin> {
@@ -3754,478 +2516,6 @@ impl App {
         }
         self.plugins.asked()
     }
-}
-
-/// Result lines shown now: the plug-in rows, then the session's from its first visible one, as many as the
-/// session's own lines (the placement's, less the rows); none while a plug-in's panel takes the area.
-fn shown_lines(a: &App) -> usize {
-    if a.session.confirm().is_some() {
-        return CONFIRM_LINES;
-    }
-    if a.plugins.is_open() {
-        return 0;
-    }
-    let v = a.session.view();
-    let rows = plugin_lines(a);
-    let max = a.session.placement().map_or(1, |p| p.max_lines as usize);
-    let own = a.session.session_lines().min(max.saturating_sub(rows));
-    rows + v.lines.len().saturating_sub(v.top).min(own)
-}
-
-/// A plug-in's panel is what the window draws: one is open and no confirm step shows over it.
-fn panel_shows(a: &App) -> bool {
-    a.plugins.is_open() && a.session.confirm().is_none()
-}
-
-/// What the box is given as a confirm step comes over an open panel or goes from it: empty while the step shows, as D8
-/// has it, then the plug-in's input back, which `kept` holds meanwhile. `None` when the box keeps what it has. A panel
-/// that closed under the step has no input to come back.
-fn cover_panel(kept: &mut Option<String>, open: bool, step: bool, boxed: impl FnOnce() -> String) -> Option<String> {
-    if !open {
-        *kept = None;
-        return None;
-    }
-    match (step, kept.is_some()) {
-        (true, false) => {
-            *kept = Some(boxed());
-            Some(String::new())
-        }
-        (false, true) => kept.take(),
-        _ => None,
-    }
-}
-
-/// 08-plugins: a confirm step that opened while a panel is open (a command hotkey's, which shows over whatever the
-/// window holds) takes the window and its keys; the panel and its plug-in go on under it, and are what the window
-/// shows again when the step goes.
-fn cover_with_step() {
-    let text = with(|a| {
-        let (open, step) = (a.plugins.is_open(), a.session.confirm().is_some());
-        cover_panel(&mut a.covered_input, open, step, gui::box_text)
-    });
-    if let Some(text) = text.flatten() {
-        gui::set_text(&text);
-    }
-}
-
-/// The text the input box takes for a session's effect, if any: a `SetText`'s and a showing's, unless a plug-in's panel
-/// is open: the box then holds the plug-in's input, which the session knows nothing of (its text is the query the panel
-/// opened with).
-fn box_text_for(effect: &Effect, panel_open: bool) -> Option<&str> {
-    match effect {
-        Effect::SetText(text) | Effect::Show { text, .. } if !panel_open => Some(text),
-        _ => None,
-    }
-}
-
-/// Of the lines shown, the session's own: those after the plug-in rows.
-fn session_lines_shown(a: &App) -> usize {
-    shown_lines(a).saturating_sub(plugin_lines(a))
-}
-
-/// The window's height for this placement: the lines', or the open panel's wanted height under the input row,
-/// within the placement's limit and never under one line. A large panel has all of its placement's height whatever is on it.
-fn height_for(a: &App, p: &ft_launcher_core::placement::Placement) -> i32 {
-    let least = window_height(p, 1);
-    if panel_shows(a) && a.plugins.is_large() {
-        return p.max_height.max(least);
-    }
-    match a.plugins.panel_height(large_room(a, p)).filter(|_| panel_shows(a)) {
-        Some(h) => {
-            let dip = INPUT_HEIGHT_DIP + h.ceil().max(0.0) as u32 + FOOTER_HEIGHT_DIP;
-            p.dpi.px(dip).min(p.max_height).max(least)
-        }
-        None => window_height(p, shown_lines(a)),
-    }
-}
-
-/// The launcher's own place for its placement `p`: there, or with a plug-in's `strip` over it, the two together in the middle.
-fn launcher_at(a: &App, p: ft_launcher_core::placement::Placement, height: Option<u32>) -> ft_launcher_core::placement::Placement {
-    a.monitors.infos.get(p.monitor).zip(height).map_or(p, |(m, h)| centred_under(&p, strip::room(p.dpi, h), m))
-}
-
-/// Where the window goes for the launcher's placement `p`: its own place, larger around it while it shows a large panel, or lower at the
-/// top of a monitor while a plug-in's strip stands over it.
-fn shown_at(a: &App, p: ft_launcher_core::placement::Placement, now: Option<u32>) -> ft_launcher_core::placement::Placement {
-    let Some(m) = a.monitors.infos.get(p.monitor) else { return p };
-    if panel_shows(a) && a.plugins.is_large() {
-        enlarged(&launcher_at(a, p, a.strip_at_summon), LARGE_PANEL_SURFACE, m)
-    } else {
-        below_strip(p, m, a.strip_at_summon, now)
-    }
-}
-
-fn below_strip(
-    p: ft_launcher_core::placement::Placement,
-    m: &ft_launcher_core::placement::MonitorInfo,
-    at_summon: Option<u32>,
-    now: Option<u32>,
-) -> ft_launcher_core::placement::Placement {
-    // A centred input row stays put until the next summon, even across a resize.
-    let height = if p.centred { at_summon } else { now };
-    height.map_or(p, |h| under_strip(&p, strip::room(p.dpi, h), at_summon.is_some(), now.is_some(), m))
-}
-
-fn strip_height(a: &App) -> Option<u32> {
-    strip::wanted(a).map(|s| s.strip.height())
-}
-
-/// How high a large panel may be under the input row of the window placed as `p`, in logical units. `None` for any other panel.
-fn large_room(a: &App, p: &ft_launcher_core::placement::Placement) -> Option<f32> {
-    a.plugins.is_large().then(|| p.max_height as f32 * 96.0 / p.dpi.0 as f32 - (INPUT_HEIGHT_DIP + FOOTER_HEIGHT_DIP) as f32)
-}
-
-/// Where the launcher's left edge is when the window was let go on `monitor` with its own at `left`: there, unless it shows a
-/// large panel.
-fn dragged_left(a: &App, monitor: usize, left: i32) -> i32 {
-    let large = panel_shows(a) && a.plugins.is_large();
-    let (Some(p), Some(m), true) = (a.session.placement(), a.monitors.infos.get(monitor), large) else { return left };
-    launcher_left(left, p.x, p.surface, LARGE_PANEL_SURFACE, m)
-}
-
-/// And its top: where the launcher's is when it was let go as low as a strip had put it.
-fn dragged_top(a: &App, monitor: usize, top: i32) -> i32 {
-    let p = a.session.placement().filter(|p| p.monitor == monitor && !a.plugins.is_large());
-    p.zip(a.monitors.infos.get(monitor)).map_or(top, |(p, m)| released_top(*p, m, a.strip_at_summon, a.strip_at_place, top))
-}
-
-fn released_top(
-    p: ft_launcher_core::placement::Placement,
-    m: &ft_launcher_core::placement::MonitorInfo,
-    at_summon: Option<u32>,
-    at_place: Option<u32>,
-    top: i32,
-) -> i32 {
-    if below_strip(p, m, at_summon, at_place).y == top {
-        at_summon.map_or(p.y, |h| centred_under(&p, strip::room(p.dpi, h), m).y)
-    } else {
-        top
-    }
-}
-
-fn place(p: ft_launcher_core::placement::Placement) {
-    let p = with(|a| {
-        a.strip_at_place = strip_height(a);
-        shown_at(a, p, a.strip_at_place)
-    })
-    .unwrap_or(p);
-    let h = with(|a| height_for(a, &p)).unwrap_or_else(|| window_height(&p, 1));
-    gui::place_at(p.x, p.y, p.width, h);
-}
-
-fn resize(p: ft_launcher_core::placement::Placement) {
-    // What was there before a panel is still shown.
-    if with(|a| glide::holds(a)).unwrap_or(false) {
-        return;
-    }
-    let (at, height) = with(|a| {
-        let height = strip_height(a);
-        (shown_at(a, p, height), height)
-    })
-    .unwrap_or((p, None));
-    let h = with(|a| height_for(a, &at)).unwrap_or_else(|| window_height(&at, 1));
-    let is = glide::rests();
-    let to = if is.right - is.left == at.width {
-        RECT { bottom: is.top + h, ..is }
-    } else {
-        // A large panel came or went.
-        with(|a| a.strip_at_place = height);
-        RECT { left: at.x, top: at.y, right: at.x + at.width, bottom: at.y + h }
-    };
-    glide::go(to);
-}
-
-/// The open panel changed: the window takes its height and draws it.
-fn plugin_resize() {
-    with(|a| glide::changed(a));
-    if let Some(p) = with(|a| a.session.placement().copied().filter(|_| a.surface.shown() != Some(Mode::History))).flatten() {
-        resize(p);
-    }
-    gui::refresh();
-}
-
-/// The font of our dialogs for this DPI (the input box's size), made again only when the DPI changes.
-fn set_edit_font(dpi: u32) {
-    let made = with(|a| {
-        if a.font_dpi == dpi && !a.font.is_invalid() {
-            return None;
-        }
-        // SAFETY: a font owned by the app; the old one is deleted after the control lets go of it.
-        let font = unsafe {
-            CreateFontW(
-                -px(dpi, EDIT_FONT_DIP),
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                FONT,
-            )
-        };
-        let old = std::mem::replace(&mut a.font, font);
-        a.font_dpi = dpi;
-        Some(old)
-    })
-    .flatten();
-    if let Some(old) = made.filter(|old| !old.is_invalid()) {
-        // SAFETY: deleting a font of ours that nothing uses any more.
-        unsafe {
-            let _ = DeleteObject(old.into());
-        }
-    }
-}
-
-/// Asks the icon thread for the icons of the rows on screen that are not known yet.
-fn ask_icons() {
-    let h = handles();
-    // SAFETY: plain query.
-    let dpi = unsafe { GetDpiForWindow(h.input) }.max(96);
-    let size = px(dpi, ICON_DIP) as u32;
-    with(|a| {
-        let v = a.session.view();
-        let n = session_lines_shown(a);
-        for line in v.lines.iter().skip(v.top).take(n).flat_map(|l| v.parts(l)) {
-            if let Line::Row(r) = line {
-                let e = &v.rows[*r].entry;
-                let k = (e.key.clone(), size);
-                if !a.icons.contains_key(&k) && a.icons_asked.insert(k.clone()) {
-                    let _ = a.icon_tx.send(IconRequest { key: k.0, source: icons::source_of(e), px: size });
-                }
-            }
-        }
-    });
-}
-
-/// The confirm step's lines (03's REQ-311): what will happen, then Cancel, then the action.
-use ft_launcher_core::session::confirm::{CANCEL_LINE, LINES as CONFIRM_LINES, PROCEED_LINE};
-
-fn confirm_scene(c: Confirm) -> Vec<SceneLine> {
-    let line = |text: &str, glyph: char, selected: bool| SceneLine::Action { selected, name: Marked::plain(text), second: None, glyph, pinned: false };
-    vec![
-        SceneLine::Status(confirm_prompt(c.action).to_string()),
-        line(tr!("取消", "Cancel"), '\u{E711}', c.choice == Choice::Cancel),
-        line(c.action.row().display.s(), named_glyph(c.action), c.choice == Choice::Proceed),
-    ]
-}
-
-/// An action line as the session shows it: a renamed built-in shows its new name, marked where the match falls in it.
-fn displayed_action(session: &Session, row: &ActionRow) -> (Marked, Marked, char) {
-    let name = match row.action {
-        Action::Named(n) => session.named_display(n).to_owned(),
-        _ => row.action.display().into_owned(),
-    };
-    labelled_action_text(row, name)
-}
-
-/// How many pinned icons the longest line of them holds, which is the first.
-fn pins_on_first_line(v: &ft_launcher_core::session::View) -> usize {
-    if let Some(Line::Pins { len, .. }) = v.lines.first() { *len } else { 1 }
-}
-
-/// The open plug-in's end of the bar at the bottom. Where its own window has Esc for itself nothing says that Esc closes it.
-fn plugin_footer(a: &App) -> Footer {
-    let plugin = a.plugins.open_plugin().map(|p| (p.name.clone(), a.plugins.icon(&p.id)));
-    Footer { plugin, back: esc_closes(a.plugins.panel_scene().as_ref()), ..Footer::default() }
-}
-
-/// Esc closes the open plug-in, and is not its own window's.
-fn esc_closes(panel: Option<&ft_ui::plugin_panel::PanelScene>) -> bool {
-    !panel.is_some_and(|s| matches!(s.tree.root.kind, ft_plugin_core::ui::Kind::Window { back, keys, .. } if back || keys))
-}
-
-/// What Enter does with the selected line, and whether it has a menu.
-fn launcher_footer(a: &App) -> Footer {
-    let v = a.session.view();
-    let (enter, more) = match v.selected.and_then(|n| v.pick(n)) {
-        _ if plugin_selected(a).is_some() => (tr!("打开", "Open"), true),
-        None => return Footer::default(),
-        Some(Pick::Entry(_) | Pick::Extension(_) | Pick::Note(_)) => (tr!("打开", "Open"), true),
-        Some(Pick::Action(row)) => match &row.action {
-            Action::Named(_) => (tr!("执行", "Run"), true),
-            // It has no menu (03).
-            Action::Content(c) => (content_verb(c.kind()), false),
-        },
-    };
-    Footer { enter: Some(enter.into()), more, ..Footer::default() }
-}
-
-/// What the input window draws now, for a client area `height_px` high at `dpi`: the chip, the lines, and what the
-/// frame is to report once it is on the screen (a confirm step not yet shown, front rows not yet marked on the lines
-/// wholly inside the window).
-fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
-    // A plug-in's panel takes the whole result area; the chip names the plug-in. Until its first tree arrives the
-    // area is empty. A confirm step comes first: the panel is under it and comes back after it (`cover_with_step`).
-    if panel_shows(a) {
-        let chip = a.plugins.open_plugin().map(|p| p.name.clone());
-        if let Some(held) = glide::holds(a).then(|| glide::held_scene(chip.clone(), plugin_footer(a))).flatten() {
-            return held;
-        }
-        let shown = Shown { step: None, front: None, showing: None };
-        let room = a.session.placement().and_then(|p| large_room(a, &shown_at(a, *p, strip_height(a))));
-        let footer = plugin_footer(a);
-        return match a.plugins.panel_scene() {
-            Some(panel) => Scene { chip, chip_close: true, shown, footer, takes_lines: a.plugins.takes_lines(), panel: Some(ft_ui::plugin_panel::PanelScene { room, ..panel }), ..Scene::default() },
-            None => Scene { lines: vec![SceneLine::Status(tr!("插件正在打开……", "Opening plug-in…").into())], chip, chip_close: true, shown, footer, takes_lines: a.plugins.takes_lines(), ..Scene::default() },
-        };
-    }
-    let chip = chip_label(a);
-    let plugin_rows = plugin_lines(a);
-    let shown = Shown {
-        step: a.session.confirm_unshown(),
-        front: a.session.front_unshown(lines_inside(height_px, dpi, shown_lines(a)).saturating_sub(plugin_rows)),
-        showing: None,
-    };
-    if let Some(c) = a.session.confirm() {
-        // Over a panel the chip would name what the session has attached under it, which is not the panel's.
-        let covered = a.plugins.is_open();
-        return Scene { lines: confirm_scene(c), chip: chip.filter(|_| !covered), shown, covered, ..Scene::default() };
-    }
-    let one_line = a.session.attachment().is_some();
-    let v = a.session.view();
-    let icon_px = px(dpi, ICON_DIP) as u32;
-    let n = session_lines_shown(a);
-    let mut lines = Vec::with_capacity(n + plugin_rows);
-    // The plug-in rows first (08-plugins); while one of them is selected, no line of the session's is.
-    let plugin_selected = plugin_selected(a);
-    lines.extend(a.plugins.lines(a.session.text(), plugin_rows, plugin_selected, &a.session.user().pinned));
-    let plugin_selected = plugin_selected.is_some();
-    let pinned = |section: Section, key: &EntryKey| section == Section::Results && a.session.user().pinned.contains(key);
-    let entry_icon = |e: &ft_launcher_core::catalog::Entry| a.icons.get(&(e.key.clone(), icon_px)).cloned().flatten();
-    // The pick each visible row or action line is: picks above the first visible line come first.
-    let mut pick = v.picks().take_while(|(l, _)| *l < v.top).count();
-    for (at, line) in v.lines.iter().enumerate().skip(v.top).take(n) {
-        let one_pick = matches!(line, Line::Row(_) | Line::Action(_) | Line::Extension(_) | Line::Note(_));
-        let selected = one_pick && v.selected == Some(pick) && !plugin_selected;
-        if one_pick {
-            pick += 1;
-        }
-        lines.push(match line {
-            Line::Pins { .. } | Line::Recents { .. } => {
-                let len = v.parts(line).len();
-                let icons: Vec<Pin> = v
-                    .picks()
-                    .enumerate()
-                    .skip(pick)
-                    .take(len)
-                    .filter_map(|(k, (_, pick))| {
-                        let key = pick.pin_key()?;
-                        let (name, face, gone) = match pick {
-                            Pick::Entry(row) => {
-                                let e = &row.entry;
-                                (e.shown_name(), Face::Icon(entry_icon(e)), e.broken)
-                            }
-                            Pick::Extension(row) => {
-                                let e = &row.extension;
-                                let face = a.plugins.pin_face(&e.key).unwrap_or(Face::Glyph(e.glyph));
-                                (e.display.to_string(), face, false)
-                            }
-                            Pick::Action(row) => {
-                                let (name, _, glyph) = displayed_action(&a.session, row);
-                                (name.text, Face::Glyph(glyph), false)
-                            }
-                            // It has no key to be pinned by.
-                            Pick::Note(_) => return None,
-                        };
-                        Some(Pin { key: key.as_str().into(), selected: v.selected == Some(k) && !plugin_selected, name, detail: v.pinned_detail(k).map(str::to_string), face, gone })
-                    })
-                    .collect();
-                pick += len;
-                match line {
-                    Line::Pins { from, .. } => {
-                        let last = !matches!(v.lines.get(at + 1), Some(Line::Pins { .. }));
-                        SceneLine::Pins { from: *from, across: pins_on_first_line(v), icons, first: *from == 0, last }
-                    }
-                    _ => {
-                        // The first line of them is whole, or the only one.
-                        let columns = v.lines.iter().find_map(|l| if let Line::Recents { len, .. } = l { Some(*len) } else { None });
-                        SceneLine::Cells { columns: columns.unwrap_or(1).max(len), cells: icons }
-                    }
-                }
-            }
-            Line::PinName => SceneLine::PinName,
-            Line::Header(Section::Recent) => SceneLine::Header(tr!("最近", "Recent").into()),
-            Line::Header(
-                Section::Pinned | Section::Results | Section::Recognized | Section::Notes | Section::WebSearch | Section::SaveNote | Section::Front,
-            ) => SceneLine::Header(String::new()),
-            Line::Status(s) => SceneLine::Status(status_text(*s)),
-            Line::Extension(j) => {
-                let row = &v.extensions[*j];
-                let mut name = Marked::plain(&*row.extension.display);
-                let second = if let Some(alias) = &row.matched {
-                    Marked { text: alias.to_string(), marks: row.highlights.clone() }
-                } else {
-                    name.marks.clone_from(&row.highlights);
-                    Marked::plain(tr!("截图与贴图", "Screenshots and pins"))
-                };
-                SceneLine::Action { selected, name, second: Some(second), glyph: row.extension.glyph, pinned: pinned(row.section, &row.extension.key) }
-            }
-            Line::Action(j) => {
-                let row = &v.actions[*j];
-                let (name, mut second, glyph) = displayed_action(&a.session, row);
-                let one_line = one_line || matches!(row.action, Action::Content(ContentAction::SaveAsNote(_)));
-                // A target from what was attached, or a folder, may hold line breaks and run long: one line, cut short.
-                if row.matched.is_none() {
-                    let file = matches!(row.action, Action::Content(ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_)));
-                    second.text = shown_target(second.text, one_line || file);
-                }
-                let pinned = matches!(row.action, Action::Named(n) if pinned(row.section, &EntryKey::for_named(n)));
-                SceneLine::Action { selected, name, second: Some(second), glyph, pinned }
-            }
-            Line::Note(j) => {
-                let row = &v.notes[*j];
-                let second = match row.text.is_empty() {
-                    true => Marked::plain(tr!("笔记", "Notes")),
-                    false => Marked { text: row.text.clone(), marks: row.text_marks.clone() },
-                };
-                let name = Marked { text: row.name.clone(), marks: row.name_marks.clone() };
-                SceneLine::Action { selected, name, second: Some(second), glyph: named_glyph(Named::Notes), pinned: false }
-            }
-            Line::Row(r) => {
-                let row = &v.rows[*r];
-                let e = &row.entry;
-                let detail = e.detail.clone();
-                let (name, second) = match row.alias.as_ref().or(row.matched.as_ref()) {
-                    Some(term) => {
-                        let prefix = if row.alias.is_some() { tr!("别名：", "Alias: ") } else { "" };
-                        let mut text = format!("{prefix}{term}");
-                        let shift = prefix.chars().count() as u32;
-                        if let Some(d) = &detail {
-                            text.push_str("  ·  ");
-                            text.push_str(d);
-                        }
-                        let marks = row.highlights.iter().map(|m| m + shift).collect();
-                        (Marked { text: e.name.display.to_string(), marks: Vec::new() }, Some(Marked { text, marks }))
-                    }
-                    None => (
-                        Marked { text: e.name.display.to_string(), marks: row.highlights.clone() },
-                        detail.map(|d| Marked { text: d, marks: Vec::new() }),
-                    ),
-                };
-                SceneLine::Row {
-                    selected,
-                    name,
-                    second,
-                    flag: e.broken.then(|| ft_launcher_core::catalog::BROKEN.to_string()),
-                    icon: entry_icon(e),
-                    pinned: pinned(row.section, &e.key),
-                }
-            }
-        });
-    }
-    let extent = Extent { top: v.top, shown: n, total: v.lines.len() };
-    let hint = a.ask_offered().map(|p| ("Ctrl+Enter", p.name.clone()));
-    // Typing or something attached needs the room.
-    let room = a.session.text().is_empty() && chip.is_none();
-    let gauges = if room { a.plugins.gauges() } else { Vec::new() };
-    let stickers = if room { shot::launcher::stickers() } else { None };
-    Scene { lines, extent, chip, shown, hint, gauges, stickers, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), footer: launcher_footer(a), ..Scene::default() }
 }
 
 /// The item menu of the selected row, from the keyboard or the bar at the bottom.
@@ -4286,13 +2576,6 @@ fn tool_target(press: Option<Press>, surface_origin: Option<HWND>, launcher: HWN
     }
 }
 
-/// Of the first `shown` result lines, how many lie wholly inside a client area `height_px` high at `dpi`, over the bar at its
-/// bottom: line k ends where 01's placement puts the next line's top, in pixels by the placement's own rounding (`Dpi::px`, which
-/// `window_height` and `slot_rect` use), so a window sized for its lines holds every one of them at any scale.
-fn lines_inside(height_px: i32, dpi: u32, shown: usize) -> usize {
-    (0..shown).take_while(|k| px(dpi.max(1), INPUT_HEIGHT_DIP + (*k as u32 + 1) * LINE_HEIGHT_DIP + FOOTER_HEIGHT_DIP) <= height_px).count()
-}
-
 fn drain_indexer() {
     let (catalog, checked) = with(|a| {
         let mut catalog = None;
@@ -4318,44 +2601,24 @@ fn drain_indexer() {
     }
 }
 
-/// Which entries keep their icons after a catalog replacement: the catalog's entries and the user items. The
-/// user items' keys are made once here, so each cached icon is one lookup; this runs on the UI thread.
-pub fn icon_keep<'a>(catalog: &'a CatalogSnapshot, user_items: &[UserItem]) -> impl Fn(&EntryKey) -> bool + 'a {
-    let users: HashSet<EntryKey> = user_items.iter().map(|u| EntryKey::for_user_item(&u.path)).collect();
-    move |k: &EntryKey| catalog.get(k).is_some() || users.contains(k)
-}
-
-/// After a catalog replacement: icons of entries that are gone are dropped, and icons that failed are asked
-/// for again when next shown.
-pub fn prune_icons<V>(icons: &mut HashMap<(EntryKey, u32), Option<V>>, asked: &mut HashSet<(EntryKey, u32)>, keep: impl Fn(&EntryKey) -> bool) {
-    let failed: HashSet<(EntryKey, u32)> = icons.iter().filter(|(_, v)| v.is_none()).map(|(k, _)| k.clone()).collect();
-    icons.retain(|(k, _), v| v.is_some() && keep(k));
-    asked.retain(|k| keep(&k.0) && !failed.contains(k));
-}
-
-fn drain_icons() {
-    with(|a| {
-        while let Ok(r) = a.icon_rx.try_recv() {
-            let picture = r.pixels.and_then(|p| ft_ui::picture::Picture::from_premultiplied_bgra(r.px, r.px, &p));
-            a.icons.insert((r.key, r.px), picture);
-        }
-    });
-    gui::refresh();
-}
-
 /// The palette for the preferences and the system as they are now, everywhere: the launcher and history window, the
 /// notice, the settings window, later menus and an open prompt; the 外观 page shows the system's part. Run by the
 /// system's messages, by every change of the preferences and by the test seam.
 fn refresh_palette() {
-    let Some(prefs) = with(|a| a.prefs.clone()) else { return };
+    skins::follow();
     // R1: the one read of the system for this refresh, for the palette and the page alike.
     let system = theme::system();
-    let resolved = theme::current(prefs.theme, prefs.accent, system);
+    let Some((resolved, now, dark)) = with(|a| {
+        let skin = a.worn.skin();
+        (theme::worn(&a.prefs, system, skin), appearance_now(&a.prefs, system, skin), dark(&a.prefs, system, skin))
+    }) else {
+        return;
+    };
     let palette: theme::Palette = resolved.into();
     let high_contrast = resolved.look == ft_prefs_core::palette::Look::HighContrast;
-    settings::appearance_changed(&appearance_now(&prefs, system));
+    settings::appearance_changed(&now);
     let changed = with(|a| {
-        a.plugins.set_dark(dark(&prefs, system));
+        a.plugins.set_dark(dark);
         if a.palette == palette {
             return false;
         }
@@ -4399,17 +2662,6 @@ pub(crate) fn modal_ended() {
     if !quit_again() {
         gui::settle_loop();
     }
-}
-
-/// A system dialog that was open as the program ended may have taken the quit message for itself, and the program would stay
-/// with nothing to show. True when the program ends.
-pub(crate) fn quit_again() -> bool {
-    let ends = ENDS.with(|e| e.get());
-    if ends {
-        // SAFETY: ends this thread's message loop.
-        unsafe { PostQuitMessage(0) };
-    }
-    ends
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -4784,50 +3036,6 @@ mod tests {
     }
     use std::sync::Mutex;
 
-    #[test]
-    fn one_drop_counts_both_kinds_of_duplicates_and_a_failed_dispatch_claims_no_additions() {
-        use ft_prefs_core::commands::text;
-        let mut session = Session::new(Default::default(), Default::default(), vec![]);
-        let mut send = |event| {
-            let before = session.user().user_items.len();
-            let effects = session.handle(1, event);
-            let added = session.user().user_items.len() - before;
-            assert_eq!(effects, if added == 0 { vec![] } else { vec![Effect::SaveUserData] });
-            Some(added)
-        };
-        let file = (r"C:\Work\Report.txt".to_string(), false);
-        assert_eq!(add_user_items(vec![file.clone()], &mut send), text::added(1, 0));
-        assert_eq!(add_user_items(vec![file.clone()], &mut send), text::exists("Report.txt"));
-        let drop = vec![file.clone(), ("C:/Work/Folder".into(), true), ("c:/work/folder".into(), false)];
-        assert_eq!(add_user_items(drop, &mut send), text::added(1, 2));
-        assert_eq!(add_user_items(vec![file], |_| None), settings::general::text::NOT_SAVED);
-    }
-
-    #[test]
-    fn removing_one_visible_item_counts_it_once_even_with_two_stored_spellings() {
-        use ft_launcher_core::user::UserData;
-        use ft_prefs_core::commands::text;
-        let paths = [r"C:\Work\a.txt", "c:/work/A.TXT"];
-        let user = UserData {
-            user_items: paths.iter().map(|p| UserItem { path: p.to_string(), is_dir: false }).collect(),
-            ..Default::default()
-        };
-        let key = EntryKey::for_user_item(paths[0]);
-        for confirmed in 1..=2 {
-            let mut session = Session::new(Default::default(), user.clone(), vec![]);
-            let line = remove_user_items(vec![key.clone(); confirmed], |event| {
-                let before = session.user().user_items.len();
-                assert_eq!(session.handle(1, event), [Effect::SaveUserData]);
-                Some(before - session.user().user_items.len())
-            });
-            assert_eq!(line, text::removed(confirmed));
-            assert!(session.user().user_items.is_empty());
-        }
-        assert_eq!(remove_user_items(vec![key.clone(), key.clone()], |_| Some(1)), text::removed(1));
-        assert_eq!(remove_user_items(vec![key.clone()], |_| Some(0)), text::removed(0));
-        assert_eq!(remove_user_items(vec![key], |_| None), settings::general::text::NOT_SAVED);
-    }
-
     /// A line between the groups and nowhere else, and each entry stands for its own item.
     #[test]
     fn a_menu_parts_its_groups_and_gives_the_item_that_was_chosen() {
@@ -4839,21 +3047,6 @@ mod tests {
         assert_eq!(stands_for.into_iter().flatten().collect::<Vec<_>>(), items);
         let (one, _) = menu_entries(vec![MenuItem::Pin], item_look);
         assert_eq!(one.len(), 1);
-    }
-
-    /// A system dialog's own loop takes the quit message without handing it on.
-    #[test]
-    fn the_program_ends_though_a_dialog_took_the_quit_message() {
-        use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_QUIT};
-        let quits = || {
-            let mut msg = MSG::default();
-            // SAFETY: this thread's own queue.
-            unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() && msg.message == WM_QUIT }
-        };
-        assert!(!quit_again() && !quits());
-        ENDS.with(|e| e.set(true));
-        modal_ended();
-        assert!(quits());
     }
 
     /// R15 (S9): the echo of a page change goes through the production filter. A fake store has the guarded save
@@ -5012,12 +3205,6 @@ mod tests {
         assert_eq!(step_to_report(None, true, true, None), None, "no step drawn");
     }
 
-    /// The step's lines come from the one rule that decides whether it fits.
-    #[test]
-    fn the_step_draws_the_lines_the_room_rule_counts() {
-        assert_eq!((CONFIRM_LINES, CANCEL_LINE, PROCEED_LINE), (3, 1, 2));
-    }
-
     /// Amendment 4's guards, one at a time: each alone keeps the focus where it is.
     #[test]
     fn a_failed_action_gives_the_focus_back_only_when_every_guard_holds() {
@@ -5071,41 +3258,8 @@ mod tests {
         assert_eq!(tool_target(None, None, launcher), ToolTarget { origin: None, front: launcher });
     }
 
-    /// The confirm step says what will happen for each of the four that ask, and draws Cancel, then the action.
-    #[test]
-    fn the_confirm_step_names_what_will_happen() {
-        use ft_actions_core::registry::NAMED;
-        for r in NAMED.iter().filter(|r| r.confirm) {
-            let prompt = confirm_prompt(r.action);
-            assert!(prompt.starts_with(r.display.s()), "{prompt}");
-            for (choice, selected) in [(Choice::Cancel, [true, false]), (Choice::Proceed, [false, true])] {
-                let lines = confirm_scene(Confirm { action: r.action, choice });
-                assert_eq!(lines.len(), CONFIRM_LINES);
-                assert_eq!(lines[0], SceneLine::Status(prompt.to_string()));
-                let SceneLine::Action { selected: cancel, name, .. } = &lines[CANCEL_LINE] else { panic!("{lines:?}") };
-                assert_eq!((name.text.as_str(), *cancel), ("取消", selected[0]));
-                let SceneLine::Action { selected: proceed, name, .. } = &lines[PROCEED_LINE] else { panic!("{lines:?}") };
-                assert_eq!((name.text.as_str(), *proceed), (r.display.s(), selected[1]));
-            }
-        }
-    }
-
-    /// A renamed built-in found by its original name: the marks sit on that name inside the shown label.
-    #[test]
-    fn a_renamed_action_marks_the_matched_name_in_its_shown_label() {
-        let (mut s, _) = shown_session();
-        s.replace_extensions([], Some(ft_common::lang::Text::new("系统截图工具", "Windows' screenshot tool")));
-        let original = Named::Screenshot.row().display.s();
-        let count = original.chars().count() as u32;
-        let row = ActionRow { action: Action::Named(Named::Screenshot), section: Section::Results, matched: Some(original.into()), highlights: (0..count).collect() };
-        let (name, _, _) = displayed_action(&s, &row);
-        assert_eq!(name.text, "系统截图工具");
-        let marked: String = name.marks.iter().map(|&i| name.text.chars().nth(i as usize).unwrap()).collect();
-        assert!(name.marks.is_empty() || marked == original, "marks {:?} spell {marked:?} in {:?}", name.marks, name.text);
-    }
-
     /// A shown session, as at a summon, and two settings changes, each of which a shown window would be redrawn for.
-    fn shown_session() -> (Session, Vec<Event>) {
+    pub(super) fn shown_session() -> (Session, Vec<Event>) {
         use ft_launcher_core::catalog::{CatalogBuilder, ScanOutcome, SOURCES};
         use ft_launcher_core::placement::{Dpi, MonitorInfo, RectPx};
         let b = RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
@@ -5341,26 +3495,5 @@ mod tests {
         assert_eq!(front_to_report(Some((2, 0b10)), true, true, Some((2, 0b01))), Some((2, 0b10)), "another row");
         assert_eq!(front_to_report(Some((3, 0b01)), true, true, Some((2, 0b01))), Some((3, 0b01)), "a new generation");
         assert_eq!(front_to_report(None, true, true, None), None, "no front row drawn");
-    }
-
-    /// Only lines wholly inside the client area count as shown: a short area lowers the count.
-    #[test]
-    fn lines_inside_the_client_height() {
-        let full = (INPUT_HEIGHT_DIP + 3 * LINE_HEIGHT_DIP + FOOTER_HEIGHT_DIP) as i32;
-        assert_eq!(lines_inside(full, 96, 3), 3);
-        assert_eq!(lines_inside(full, 96, 2), 2, "never more than the scene's lines");
-        assert_eq!(lines_inside(full - 1, 96, 3), 2, "the last line cut by one pixel");
-        assert_eq!(lines_inside(full * 2, 192, 3), 3, "the same height at 200 %");
-        assert_eq!(lines_inside(full * 2 - 1, 192, 3), 2);
-        assert_eq!(lines_inside(INPUT_HEIGHT_DIP as i32, 96, 3), 0);
-        assert_eq!(lines_inside(0, 96, 3), 0);
-        // A scale where a line's end is no whole pixel: the window 01's placement makes for its lines holds them all.
-        for dpi in [100, 106, 110, 115, 120, 131, 144, 168, 192, 211, 240] {
-            for lines in 1..=8usize {
-                let height = px(dpi, INPUT_HEIGHT_DIP + lines as u32 * LINE_HEIGHT_DIP + FOOTER_HEIGHT_DIP);
-                assert_eq!(lines_inside(height, dpi, lines), lines, "{lines} lines at {dpi} DPI");
-                assert_eq!(lines_inside(height - 1, dpi, lines), lines - 1, "{lines} lines at {dpi} DPI, one pixel short");
-            }
-        }
     }
 }

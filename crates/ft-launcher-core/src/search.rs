@@ -347,26 +347,72 @@ impl<T> Ranked<T> {
 /// Entries, named actions and content actions in one order, the order of [`compare`] (03's 1.3 ③). Each list comes
 /// sorted.
 pub fn ranked<T>(entries: Vec<Hit>, named: Vec<NamedHit<T>>, content: Vec<ContentHit>) -> Vec<Ranked<T>> {
-    let lists: [Vec<Ranked<T>>; 3] = [
-        entries.into_iter().map(Ranked::Entry).collect(),
-        named.into_iter().map(Ranked::Named).collect(),
-        content.into_iter().map(Ranked::Content).collect(),
-    ];
-    let mut at = [0; 3];
-    let mut order = Vec::with_capacity(lists.iter().map(Vec::len).sum());
+    let mut results = Vec::with_capacity(entries.len() + named.len() + content.len());
+    let mut entries = entries.into_iter();
+    let mut named = named.into_iter();
+    let mut content = content.into_iter();
     loop {
-        // On a tie the earlier list goes first: entries, then named actions, then content actions.
-        let mut best: Option<usize> = None;
-        for (i, list) in lists.iter().enumerate() {
-            let Some(head) = list.get(at[i]) else { continue };
-            if best.is_none_or(|b| head.rank() < lists[b][at[b]].rank()) {
-                best = Some(i);
+        // Compare only competing heads. On ties prefer entries, then named actions, then content.
+        match (entries.as_slice().first(), named.as_slice().first(), content.as_slice().first()) {
+            (None, None, _) | (None, _, None) | (_, None, None) => break,
+            (Some(e), n, c) if n.is_none_or(|n| e.rank() <= n.rank()) && c.is_none_or(|c| e.rank() <= c.rank()) => {
+                results.push(Ranked::Entry(entries.next().expect("entry head")));
+            }
+            (_, Some(n), c) if c.is_none_or(|c| n.rank() <= c.rank()) => {
+                results.push(Ranked::Named(named.next().expect("named head")));
+            }
+            _ => results.push(Ranked::Content(content.next().expect("content head"))),
+        }
+    }
+    // At most one source remains, including when only one had matches to begin with.
+    results.extend(entries.map(Ranked::Entry));
+    results.extend(named.map(Ranked::Named));
+    results.extend(content.map(Ranked::Content));
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::user::UserItem;
+    use ft_actions_core::content::{Attached, Context};
+    use ft_actions_core::offer::{offer, Offer};
+
+    #[test]
+    fn merging_sorted_hits_agrees_with_a_stable_sort() {
+        let query = Query::parse("x").unwrap();
+        let mut matcher = Matcher::new();
+        let names = ["x", "xx", "xxx"];
+        let user = UserData {
+            user_items: names.map(|name| UserItem { path: format!(r"C:\{name}"), is_dir: false }).into(),
+            ..UserData::default()
+        };
+        let set = SearchSet::new(&CatalogSnapshot::default(), &user, &HashSet::new());
+        let entries = search(&query, &set, &user.history, true, &mut matcher);
+        let actions = names.map(|name| Arc::new(NamedItem { action: (), key: EntryKey::new(name), names: vec![IndexedName::new(name)] }));
+        let mut named = search_named(&query, &actions, &user.history, &mut matcher);
+        named[0].learned = (3, 7);
+
+        let text = Attached::Text("sample".into());
+        let cx = Context { attached: Some(&text), typed: "", window: None };
+        let Offer::Attached(offers) = offer(&cx, &Default::default()) else { panic!("expected content actions") };
+        let items = ["x", "x", "xx"].map(|name| ContentItem { action: offers[0].clone(), names: vec![IndexedName::new(name)] });
+        let content = search_content(&query, items.into(), &mut matcher);
+
+        // Vary which lists run out first, including empty lists and ties on the display name.
+        for e in 0..=3 {
+            for n in 0..=3 {
+                for c in 0..=3 {
+                    let actual = ranked(entries[..e].to_vec(), named[..n].to_vec(), content[..c].to_vec());
+                    let mut expected: Vec<_> = entries[..e].iter().cloned().map(Ranked::Entry)
+                        .chain(named[..n].iter().cloned().map(Ranked::Named))
+                        .chain(content[..c].iter().cloned().map(Ranked::Content))
+                        .collect();
+                    expected.sort_by(|a, b| a.rank().cmp(&b.rank()));
+                    assert!(actual.iter().map(Ranked::rank).eq(expected.iter().map(Ranked::rank)));
+                    assert_eq!(actual.first().is_some_and(Ranked::is_learned), n > 0);
+                }
             }
         }
-        let Some(i) = best else { break };
-        order.push((i, at[i]));
-        at[i] += 1;
     }
-    let mut lists = lists.map(|l| l.into_iter().map(Some).collect::<Vec<_>>());
-    order.into_iter().map(|(i, j)| lists[i][j].take().expect("each once")).collect()
 }

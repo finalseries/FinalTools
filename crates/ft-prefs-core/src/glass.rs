@@ -10,7 +10,7 @@
 
 use ft_actions_core::tools::Rgb;
 
-use crate::palette::{adjust, meets_text, Look, Material, Palette, Shade};
+use crate::palette::{adjust_to, blend, ink, meets_text, Look, Material, Palette, Shade};
 
 const BLACK: Rgb = Rgb(0, 0, 0);
 const WHITE: Rgb = Rgb(0xFF, 0xFF, 0xFF);
@@ -76,36 +76,76 @@ impl Surface {
             Shade::Light => (
                 Layer::new(Rgb(0xFA, 0xFB, 0xFD), 189),
                 Layer::new(WHITE, 115),
-                Layer::new(BLACK, 13),
+                hover_layer(shade),
             ),
             Shade::Dark => (
                 Layer::new(Rgb(0x10, 0x11, 0x14), 204),
-                Layer::new(WHITE, 22),
-                Layer::new(WHITE, 13),
+                solid_raised(shade),
+                hover_layer(shade),
             ),
         };
         let (tint, raised) = match (palette.material, shade) {
             (Material::Glass, _) => (tint, raised),
-            // White laid on the solid white ground would show nothing: there a control is a shade darker instead.
-            (Material::Solid, Shade::Light) => {
-                (Layer::new(palette.background, 255), Layer::new(BLACK, 10))
-            }
-            (Material::Solid, Shade::Dark) => (Layer::new(palette.background, 255), raised),
+            (Material::Solid, _) => (Layer::new(palette.background, 255), solid_raised(shade)),
+        };
+        let tint = match palette.tint {
+            // Any colour may be a theme's background: it hides as much more of what is behind as its texts need.
+            // `skin::Ground` made sure that they can be read once it hides everything.
+            Some(colour) => (tint.alpha..=255)
+                .map(|alpha| Layer::new(colour, alpha))
+                .find(|&t| carries(shade, worst_ground(shade, t, raised, hover)))
+                .unwrap_or(Layer::new(colour, 255)),
+            None => tint,
         };
         let worst = worst_ground(shade, tint, raised, hover);
-        let text = adjust(palette.text, worst);
+        let read = |c: Rgb| adjust_to(c, worst, ink(shade));
+        let text = read(palette.text);
         Some(Surface {
             tint,
             raised,
             hover,
             text,
-            secondary: adjust(palette.secondary, worst),
-            mark: adjust(palette.mark, worst),
-            warning: adjust(palette.warning, worst),
-            disabled: adjust(palette.disabled, worst),
+            secondary: read(palette.secondary),
+            mark: read(palette.mark),
+            warning: read(palette.warning),
+            disabled: read(palette.disabled),
             selection: selection(palette.selected_background, text, worst),
         })
     }
+}
+
+/// Under the pointer.
+fn hover_layer(shade: Shade) -> Layer {
+    Layer::new(ink(shade), 13)
+}
+
+/// Under a control on a ground nothing shows through. White laid on the solid white one would show nothing: there a
+/// control is a shade darker instead.
+fn solid_raised(shade: Shade) -> Layer {
+    match shade {
+        Shade::Light => Layer::new(BLACK, 10),
+        Shade::Dark => Layer::new(WHITE, 22),
+    }
+}
+
+/// The hardest ground for a text on an opaque `background`: with a control and the pointer on it.
+pub(crate) fn hardest_solid(shade: Shade, background: Rgb) -> Rgb {
+    worst_ground(shade, Layer::new(background, 255), solid_raised(shade), hover_layer(shade))
+}
+
+/// Whether the texts of this shade can be read on `ground`, the plainest of them at least.
+fn carries(shade: Shade, ground: Rgb) -> bool {
+    meets_text(ink(shade), ground)
+}
+
+/// `background`, or the nearest to it on the way to the shade's own end that carries the shade's texts on its hardest
+/// ground.
+pub(crate) fn settled(shade: Shade, background: Rgb) -> Rgb {
+    let end = match shade {
+        Shade::Light => WHITE,
+        Shade::Dark => BLACK,
+    };
+    (0..=256).map(|t| blend(background, end, t)).find(|&b| carries(shade, hardest_solid(shade, b))).unwrap_or(end)
 }
 
 /// The ground a text of this shade is hardest to read on.
@@ -218,6 +258,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// REQ-446, K-446: whatever colours a theme gives, white on white and grey on grey among them, over whatever is behind.
+    #[test]
+    fn every_theme_reads_over_anything() {
+        use crate::skin::{Colours, Skin};
+        let backgrounds = behind();
+        let texts = [BLACK, WHITE, Rgb(0x80, 0x80, 0x80), Rgb(0xE0, 0x68, 0x8F)];
+        let corners = [BLACK, WHITE, Rgb(255, 0, 0), Rgb(0, 255, 0), Rgb(0, 0, 255), Rgb(0x80, 0x80, 0x80)];
+        for background in backgrounds.into_iter().chain((0x60..0xB0).map(|v| Rgb(v, v, v))) {
+            for text in texts {
+                let c = Colours { background: Some(background), text: Some(text), secondary: Some(text), accent: Some(text), border: None, warning: Some(text) };
+                for transparency in [true, false] {
+                    let system = System { dark: false, high_contrast: None, transparency };
+                    let p = Palette::resolve_in(ThemeMode::Light, Accent::Custom(text), system, Some(&Skin { light: Some(c), dark: None }));
+                    check(&p, &corners);
+                    // What Win32 draws: the menus and prompts, on the background itself and on a menu's chosen item.
+                    let chosen = Layer::new(p.text, 24).over(p.background);
+                    for (what, fore) in [("text", p.text), ("secondary", p.secondary), ("mark", p.mark), ("warning", p.warning), ("disabled", p.disabled)] {
+                        for ground in [p.background, chosen] {
+                            assert!(meets_text(fore, ground), "{what} {} on {} for {} on {}", fore.hex(), ground.hex(), text.hex(), background.hex());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A theme whose colours can be read as they are is drawn as it was written, and as see-through as the program's own.
+    #[test]
+    fn a_readable_theme_is_left_alone() {
+        use crate::skin::{Colours, Skin};
+        let light = Colours { background: Some(Rgb(0xFF, 0xF0, 0xF5)), text: Some(Rgb(0x33, 0x20, 0x2A)), secondary: Some(Rgb(0x55, 0x3A, 0x48)), accent: None, border: Some(Rgb(0xE3, 0xC4, 0xD1)), warning: None };
+        let dark = Colours { background: Some(Rgb(0x15, 0x12, 0x2E)), text: Some(Rgb(0xF5, 0xF1, 0xFF)), secondary: Some(Rgb(0xE0, 0xD8, 0xF4)), accent: None, border: None, warning: None };
+        let skin = Skin { light: Some(light), dark: Some(dark) };
+        for (mode, c, own) in [(ThemeMode::Light, light, 189), (ThemeMode::Dark, dark, 204)] {
+            let p = Palette::resolve_in(mode, Accent::Preset(Preset::Pink), System { dark: false, high_contrast: None, transparency: true }, Some(&skin));
+            assert_eq!((Some(p.background), Some(p.text), Some(p.secondary)), (c.background, c.text, c.secondary));
+            let s = Surface::of(&p).expect("shaded");
+            assert_eq!((Some(s.tint.colour), s.tint.alpha), (c.background, own));
+            assert_eq!(Some(s.text), c.text);
+        }
+    }
+
+    /// A theme that says nothing about a side's colours leaves the program's own, and high contrast goes before any.
+    #[test]
+    fn a_theme_changes_only_what_it_gives() {
+        use crate::skin::{Colours, Skin};
+        let blank = Skin { light: Some(Colours::default()), dark: Some(Colours::default()) };
+        let accent = Accent::Preset(Preset::Blue);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for transparency in [true, false] {
+                let system = System { dark: false, high_contrast: None, transparency };
+                assert_eq!(Palette::resolve_in(mode, accent, system, Some(&blank)), Palette::resolve(mode, accent, system), "{mode:?}");
+            }
+        }
+        let c = SystemColours { window: BLACK, window_text: WHITE, gray_text: Rgb(0, 255, 0), highlight: Rgb(0, 255, 255), highlight_text: BLACK };
+        let system = System { dark: false, high_contrast: Some(c), transparency: true };
+        let loud = Skin { light: Some(Colours { background: Some(Rgb(255, 0, 0)), ..Colours::default() }), dark: None };
+        assert_eq!(Palette::resolve_in(ThemeMode::Light, accent, system, Some(&loud)), Palette::resolve(ThemeMode::Light, accent, system));
     }
 
     /// K-404's white and black among them.

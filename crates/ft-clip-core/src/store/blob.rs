@@ -30,6 +30,9 @@ pub enum BlobKind {
 }
 
 impl BlobKind {
+    /// In derived sort order, for parsing and recovery.
+    pub(super) const ALL: [Self; 3] = [Self::Text, Self::Pixels, Self::Thumb];
+
     pub fn ext(self) -> &'static str {
         match self {
             BlobKind::Text => "txt",
@@ -78,7 +81,7 @@ impl BlobName {
             None => (name, false),
         };
         let (stem, ext) = rest.split_once('.')?;
-        let kind = [BlobKind::Text, BlobKind::Pixels, BlobKind::Thumb].into_iter().find(|k| k.ext() == ext)?;
+        let kind = BlobKind::ALL.into_iter().find(|k| k.ext() == ext)?;
         if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) || (stem.len() > 1 && stem.starts_with('0')) {
             return None;
         }

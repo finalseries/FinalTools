@@ -124,6 +124,7 @@ pub enum Item {
     Engine { index: usize, name: String },
     CustomCommand,
     Accent,
+    Skin,
     CommandHotkeys,
     CommandHotkey { index: usize },
     CommandTarget { index: usize },
@@ -385,6 +386,7 @@ fn group(s: Section, json: &serde_json::Value) -> Result<Value, ImportError> {
                 Field::Clipboard(c) => (Item::Clipboard(c), Why::OutOfRange),
                 Field::Actions => (Item::Section(Section::Actions), Why::Malformed),
                 Field::Accent => (Item::Accent, Why::Malformed),
+                Field::Skin => (Item::Skin, Why::Malformed),
                 Field::CommandHotkeysFull => (Item::CommandHotkeys, Why::TooMany),
                 Field::CommandTarget { index } => {
                     let raw = obj["data"]["command_hotkeys"][index]["target"].as_str().unwrap_or_default();
@@ -766,6 +768,7 @@ pub mod text {
             Item::Engine { index, name } => trf!("第 {} 个搜索引擎「{}」", "Search engine {} (“{}”)", index + 1, short(name)),
             Item::CustomCommand => tr!("自定义终端命令", "The custom terminal command").to_string(),
             Item::Accent => tr!("主题色", "The accent color").to_string(),
+            Item::Skin => tr!("外观主题", "The appearance theme").to_string(),
             Item::CommandHotkeys => tr!("指令快捷键列表", "The list of command shortcuts").to_string(),
             Item::CommandHotkey { index } => trf!("第 {} 个指令快捷键", "Command shortcut {}", index + 1),
             Item::CommandTarget { index } => trf!("第 {} 个指令快捷键的目标", "The target of command shortcut {}", index + 1),
@@ -1031,6 +1034,7 @@ mod tests {
                 invalid(Item::CustomCommand, Why::Command(CommandError::PathGivenToShell { preset: Terminal::CommandPrompt })),
             ),
             ("an accent", edited(|d| d["preferences"]["data"]["accent"] = serde_json::json!({"preset": "mauve"})), invalid(Item::Accent, Why::Malformed)),
+            ("a theme that is no folder name", edited(|d| d["preferences"]["data"]["skin"] = serde_json::json!({"installed": "../x"})), invalid(Item::Skin, Why::Malformed)),
             ("our own exe", edited(|d| d["preferences"]["data"]["no_summon"] = serde_json::json!(["finaltools.exe"])), invalid(Item::NoSummon { index: 0 }, Why::Malformed)),
             ("a bad-form summon hotkey", edited(|d| d["launcher"]["data"]["hotkey"] = serde_json::to_value(BARE_K).unwrap()), invalid(Item::SummonHotkey, Why::Form(BARE_K, FormError::NoModifier))),
             (

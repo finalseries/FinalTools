@@ -365,13 +365,14 @@ impl Picture {
             bottom: view.pane.1 as i32,
         };
         let content = view.content();
+        let destination = content.intersection(window);
         let surface = render_viewport(
             &self.image,
             &Viewport {
                 outer: window,
                 window,
                 content,
-                destination: content.intersection(window),
+                destination,
                 source: None,
                 borders: Borders {
                     left: false,
@@ -381,20 +382,26 @@ impl Picture {
                 },
             },
         )?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(surface.bgra().len())
-            .map_err(|_| Notice::OutOfMemory)?;
-        let points = (0..window.bottom).flat_map(|y| (0..window.right).map(move |x| (x, y)));
-        for (&[b, g, r, a], (x, y)) in surface.bgra().as_chunks::<4>().0.iter().zip(points) {
-            let inside = (content.left..content.right).contains(&x)
-                && (content.top..content.bottom).contains(&y);
-            // What shows through is white, as it was for the recognition.
-            let under = if inside { [255; 3] } else { ground };
-            let over = |c: u8, u: u8| {
-                let u = u16::from(u) * u16::from(255 - a);
-                (u16::from(c) + (u + 127) / 255).min(255) as u8
+        let mut out = surface.into_bgra();
+        let [r, g, b] = ground;
+        let ground = [b, g, r, 255];
+        let pixels = out.as_chunks_mut::<4>().0;
+        for (y, row) in (0..window.bottom).zip(pixels.chunks_exact_mut(window.right as usize)) {
+            // Without pin borders the margins are transparent.
+            let Some(d) = destination.filter(|d| (d.top..d.bottom).contains(&y)) else {
+                row.fill(ground);
+                continue;
             };
-            out.extend([over(b, under[2]), over(g, under[1]), over(r, under[0]), 255]);
+            row[..d.left as usize].fill(ground);
+            row[d.right as usize..].fill(ground);
+            // The picture is premultiplied. Adding the missing alpha to every
+            // channel composites it over white and makes the result opaque.
+            for pixel in &mut row[d.left as usize..d.right as usize] {
+                let white = 255 - pixel[3];
+                if white != 0 {
+                    *pixel = pixel.map(|c| c.saturating_add(white));
+                }
+            }
         }
         if self.marked.get() {
             self.draw_words(&view, content, &mut out);
@@ -736,9 +743,39 @@ mod tests {
         v.resize(4, 1);
         let pixels = p.render(v, [7, 8, 9]).unwrap();
         let ground = [9, 8, 7, 255];
-        // Transparent pixels stay clickable in a pin, hence the 1 off.
-        let expected = [ground, [1, 2, 3, 255], [255; 4], ground].concat();
-        assert!(pixels.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1));
+        // The pin renderer raises zero alpha to one to keep pixels clickable.
+        let expected = [ground, [1, 2, 3, 255], [254, 254, 254, 255], ground].concat();
+        assert_eq!(pixels, expected);
+    }
+
+    #[test]
+    fn a_panned_picture_composites_only_the_visible_pixels_over_white() {
+        let image =
+            PinImage::from_vec(3, 1, vec![0, 0, 0, 255, 255, 128, 1, 128, 4, 5, 6, 255]).unwrap();
+        let p = Picture::new(image, DARK);
+        let mut v = p.view.get();
+        v.resize(2, 3);
+        v.scale_to(1., v.centre());
+        v.pan(-10., 0.);
+        let ground = [9, 8, 7, 255];
+        let expected = [
+            ground,
+            ground,
+            [255, 191, 128, 255],
+            [4, 5, 6, 255],
+            ground,
+            ground,
+        ];
+        assert_eq!(p.render(v, [7, 8, 9]).unwrap(), expected.concat());
+    }
+
+    #[test]
+    fn an_oversized_pane_reports_allocation_failure() {
+        let image = PinImage::from_vec(1, 1, vec![0; 4]).unwrap();
+        let p = Picture::new(image, DARK);
+        let mut v = p.view.get();
+        v.resize(i32::MAX, i32::MAX);
+        assert!(matches!(p.render(v, [0; 3]), Err(Notice::OutOfMemory)));
     }
 
     #[test]

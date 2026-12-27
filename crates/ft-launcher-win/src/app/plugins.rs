@@ -2041,24 +2041,41 @@ fn decoded(picture: Option<Picture>, mut held: Held) -> Option<(Picture, Held)> 
 /// A file read for the plug-in: no more than `budget` bytes (its size when it was dropped, which the read was
 /// counted by). A file that grew past that since is `failed`, one that went is `missing`.
 fn read_file(path: &Path, budget: u64) -> (FileOutcome, Vec<u8>) {
-    use std::io::Read;
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (FileOutcome::Missing, Vec::new()),
         Err(_) => return (FileOutcome::Failed, Vec::new()),
     };
-    match file.metadata() {
+    let len = match file.metadata() {
         Ok(m) if !m.is_file() => return (FileOutcome::Missing, Vec::new()),
         Ok(m) if m.len() > MAX_PAYLOAD as u64 => return (FileOutcome::TooLarge { size: m.len() }, Vec::new()),
         Ok(m) if m.len() > budget => return (FileOutcome::Failed, Vec::new()),
-        Ok(_) => {}
+        Ok(m) => m.len() as usize,
         Err(_) => return (FileOutcome::Failed, Vec::new()),
-    }
+    };
+    read_file_bytes(file, len, budget)
+}
+
+fn read_file_bytes(file: std::fs::File, len: usize, budget: u64) -> (FileOutcome, Vec<u8>) {
+    use std::io::Read;
+    // Leave room to probe for EOF without doubling the buffer. The checked length can still change under us.
     let mut bytes = Vec::new();
-    match file.take(budget.saturating_add(1)).read_to_end(&mut bytes) {
-        Ok(_) if bytes.len() as u64 <= budget => (FileOutcome::Data { size: bytes.len() as u64 }, bytes),
-        _ => (FileOutcome::Failed, Vec::new()),
+    if len != 0 && bytes.try_reserve_exact(len + 1).is_err() {
+        return (FileOutcome::Failed, Vec::new());
     }
+    if file.take(budget.saturating_add(1)).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > budget {
+        return (FileOutcome::Failed, Vec::new());
+    }
+    // A truncation can leave most of the reservation unused. Keep the copy fallible too.
+    if bytes.len() < len / 2 {
+        let mut short = Vec::new();
+        if short.try_reserve_exact(bytes.len()).is_err() {
+            return (FileOutcome::Failed, Vec::new());
+        }
+        short.extend_from_slice(&bytes);
+        bytes = short;
+    }
+    (FileOutcome::Data { size: bytes.len() as u64 }, bytes)
 }
 
 /// The most names a write tries (`name`, `name (1)`... `name (999)`) before it is answered `failed`.
@@ -4231,6 +4248,43 @@ mod panel_tests {
         assert_eq!(dropped_files(&paths, &["gif".into()], true), []);
         let many: Vec<PathBuf> = std::iter::repeat_n(png.clone(), MAX_LOOKED + 10).collect();
         assert_eq!(dropped_files(&many, &[], true).len(), MAX_DROPPED, "at most this many handed on");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_read_reserves_for_the_current_file_and_checks_both_limits() {
+        let dir = temp_dir("read-file");
+        let path = dir.join("dropped.bin");
+        assert_eq!(read_file(&path, 0), (FileOutcome::Missing, Vec::new()));
+        for len in [0, 5, 8193, 1 << 20] {
+            let contents = vec![0xa5; len];
+            std::fs::write(&path, &contents).unwrap();
+            for budget in [len as u64, MAX_READING] {
+                let (outcome, bytes) = read_file(&path, budget);
+                assert_eq!(outcome, FileOutcome::Data { size: len as u64 });
+                assert_eq!(bytes, contents);
+                assert!(bytes.capacity() <= len + 1);
+            }
+        }
+        assert_eq!(read_file(&path, (1 << 20) - 1), (FileOutcome::Failed, Vec::new()));
+        let size = MAX_PAYLOAD as u64 + 1;
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+        assert_eq!(read_file(&path, MAX_READING), (FileOutcome::TooLarge { size }, Vec::new()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_can_change_after_the_length_check() {
+        let dir = temp_dir("read-changed");
+        let path = dir.join("dropped.bin");
+        std::fs::write(&path, b"abcde").unwrap();
+        let read = |len, budget| read_file_bytes(std::fs::File::open(&path).unwrap(), len, budget);
+        assert_eq!(read(2, 5), (FileOutcome::Data { size: 5 }, b"abcde".to_vec()));
+        assert_eq!(read(2, 4), (FileOutcome::Failed, Vec::new()));
+        let (outcome, bytes) = read(1 << 20, 1 << 20);
+        assert_eq!(outcome, FileOutcome::Data { size: 5 });
+        assert_eq!(bytes, b"abcde");
+        assert!(bytes.capacity() <= 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

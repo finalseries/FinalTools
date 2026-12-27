@@ -7,6 +7,7 @@ use ft_actions_core::tools::Rgb;
 
 use crate::fields::quoted;
 use crate::prefs::{Accent, Preset, ThemeMode};
+use crate::skin::{Ground, Skin};
 
 /// The system colours a high-contrast theme asks for (B7), as 01 maps them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +58,8 @@ pub enum Look {
 pub struct Palette {
     pub look: Look,
     pub material: Material,
+    /// What the glass is tinted with when it is an 外观主题's background; `None` for the program's own.
+    pub tint: Option<Rgb>,
     pub background: Rgb,
     pub text: Rgb,
     pub secondary: Rgb,
@@ -80,10 +83,17 @@ impl Palette {
     /// warning are `window_text`; the selection is `highlight` / `highlight_text`; `disabled` is `gray_text`. A system
     /// pair that falls short of 4.5:1 is used as it is, never adjusted (REQ-413: the system's colours).
     pub fn resolve(mode: ThemeMode, accent: Accent, system: System) -> Palette {
+        Palette::resolve_in(mode, accent, system, None)
+    }
+
+    /// The same under an 外观主题, `accent` being the one in force ([`crate::skin::accent`]). The theme's colours are
+    /// adjusted as an accent is, against the hardest ground a text of its lies on (REQ-446); high contrast goes before it.
+    pub fn resolve_in(mode: ThemeMode, accent: Accent, system: System, skin: Option<&Skin>) -> Palette {
         if let Some(c) = system.high_contrast {
             return Palette {
                 look: Look::HighContrast,
                 material: Material::Solid,
+                tint: None,
                 background: c.window,
                 text: c.window_text,
                 secondary: c.window_text,
@@ -96,12 +106,13 @@ impl Palette {
                 disabled: c.gray_text,
             };
         }
-        let sh = shade(mode, system.dark);
-        let b = base(sh);
-        let a = accent_use(accent, sh).drawn;
-        Palette {
-            look: Look::Shaded(sh),
+        let ground = Ground::of(mode, system.dark, skin);
+        let b = base(ground.shade);
+        let a = accent_on(accent, ground).drawn;
+        let plain = Palette {
+            look: Look::Shaded(ground.shade),
             material: if system.transparency { Material::Glass } else { Material::Solid },
+            tint: None,
             background: b.background,
             text: b.text,
             secondary: b.secondary,
@@ -112,6 +123,27 @@ impl Palette {
             placeholder: b.placeholder,
             warning: b.warning,
             disabled: b.secondary,
+        };
+        let Some((_, own)) = skin.and_then(|s| s.side(shade(mode, system.dark))) else { return plain };
+        let ink = ink(ground.shade);
+        let hardest = crate::glass::hardest_solid(ground.shade, ground.colour);
+        // The program's own colour on its own background is as it always was.
+        let read = |own: Option<Rgb>, usual: Rgb| match own {
+            None if !ground.own => usual,
+            c => adjust_to(c.unwrap_or(usual), hardest, ink),
+        };
+        let secondary = read(own.secondary, b.secondary);
+        Palette {
+            tint: ground.own.then_some(ground.colour),
+            background: ground.colour,
+            text: read(own.text, b.text),
+            secondary,
+            border: own.border.unwrap_or(b.border),
+            // What is not there yet stands out from the background as the program's own does.
+            placeholder: if ground.own { blend(ground.colour, ink, 64) } else { b.placeholder },
+            warning: read(own.warning, b.warning),
+            disabled: secondary,
+            ..plain
         }
     }
 }
@@ -172,11 +204,24 @@ impl AccentUse {
 
 /// The accent chosen for a shade, and the colour drawn for it on that shade's background.
 pub fn accent_use(accent: Accent, shade: Shade) -> AccentUse {
+    accent_on(accent, Ground::plain(shade))
+}
+
+/// The same on the ground it is drawn on.
+pub fn accent_on(accent: Accent, ground: Ground) -> AccentUse {
     let chosen = match accent {
-        Accent::Preset(p) => preset_colour(p, shade),
+        Accent::Preset(p) => preset_colour(p, ground.shade),
         Accent::Custom(c) => c,
     };
-    AccentUse { chosen, drawn: adjust(chosen, background(shade)) }
+    AccentUse { chosen, drawn: adjust_to(chosen, ground.hardest, ink(ground.shade)) }
+}
+
+/// What the texts of a shade tend to: black on light, white on dark.
+pub(crate) fn ink(shade: Shade) -> Rgb {
+    match shade {
+        Shade::Light => BLACK,
+        Shade::Dark => WHITE,
+    }
 }
 
 /// A preset's colour in a shade. Every preset meets 4.5:1 on its shade's background unadjusted (a unit test).
@@ -282,7 +327,7 @@ fn extreme(back: Rgb) -> Rgb {
 }
 
 /// Each channel moved toward `toward` by `t`/256, rounded half up: monotone in `t`, exact at 0 and 256.
-fn blend(c: Rgb, toward: Rgb, t: u32) -> Rgb {
+pub(crate) fn blend(c: Rgb, toward: Rgb, t: u32) -> Rgb {
     let f = |c: u8, e: u8| -> u8 {
         let (c, e) = (u32::from(c), u32::from(e));
         let moved = if e >= c { c + ((e - c) * t + 128) / 256 } else { c - ((c - e) * t + 128) / 256 };
@@ -295,24 +340,33 @@ fn blend(c: Rgb, toward: Rgb, t: u32) -> Rgb {
 /// The colour to draw for `colour` as text on `background`: `colour` itself when it reaches 4.5:1, else the least
 /// blend toward black or white (whichever `background` favours) that does. Idempotent.
 pub fn adjust(colour: Rgb, background: Rgb) -> Rgb {
-    blend(colour, extreme(background), least_t(colour, background))
+    if meets_text(colour, background) {
+        return colour;
+    }
+    adjust_to(colour, background, extreme(background))
 }
 
-/// The least blend toward `background`'s extreme that brings `colour` to 4.5:1 on its side of `background`; 0 when
-/// `colour` already reaches it.
-fn least_t(colour: Rgb, background: Rgb) -> u32 {
-    if meets_text(colour, background) {
-        return 0;
-    }
-    let e = extreme(background);
+/// The colour to draw for `colour` as text on `background` and on every ground beyond it, away from `ink` (black or
+/// white): on `ink`'s side of the background, and 4.5:1 or more from it. The least blend toward `ink` that is both.
+/// `ink` itself has to reach 4.5:1 there, as the one `background` favours does.
+pub(crate) fn adjust_to(colour: Rgb, background: Rgb, ink: Rgb) -> Rgb {
+    blend(colour, ink, least_t(colour, background, ink))
+}
+
+/// The least blend toward `e` that brings `colour` to 4.5:1 on its side of `background`; 0 when `colour` already is
+/// there.
+fn least_t(colour: Rgb, background: Rgb, e: Rgb) -> u32 {
     let yb = luminance(background);
     let ok = |t: u32| {
         let x = blend(colour, e, t);
         let side = if e == BLACK { luminance(x) <= yb } else { luminance(x) >= yb };
         side && meets_text(x, background)
     };
-    // `ok(256)` holds: black's contrast times white's is 21 for any colour, so the better one reaches √21 > 4.5.
-    // `ok(0)` does not: `colour` itself falls short. Binary search for the least `t` that holds.
+    if ok(0) {
+        return 0;
+    }
+    // `ok(256)` holds: `e` reaches 4.5:1. (Black's contrast times white's is 21 for any colour, so the better one of the
+    // two reaches √21 > 4.5.) Binary search for the least `t` that holds.
     let (mut lo, mut hi) = (0u32, 256u32);
     while hi - lo > 1 {
         let mid = (lo + hi) / 2;
@@ -425,7 +479,7 @@ mod tests {
     /// Everything 10.1 asks of one adjustment: 4.5 reached, idempotent, one step less falls short, and the integer
     /// model agrees with f64 on both.
     fn check_adjust(c: Rgb, bg: Rgb) {
-        let t = least_t(c, bg);
+        let t = least_t(c, bg, extreme(bg));
         let a = adjust(c, bg);
         assert!(meets_text(a, bg), "{} on {}: {}", c.hex(), bg.hex(), a.hex());
         assert_eq!(adjust(a, bg), a, "idempotent: {} on {}", c.hex(), bg.hex());
