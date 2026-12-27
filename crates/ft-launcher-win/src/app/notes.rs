@@ -101,7 +101,8 @@ struct Copies {
 /// The lines at the foot of the window.
 #[derive(Default)]
 struct Foot {
-    unreadable: Option<String>,
+    /// The files that could not be read.
+    unreadable: Vec<(PathBuf, Unusable)>,
     /// What is said about the last thing that did not work.
     said: Option<String>,
     /// How the last export went, when all of it did.
@@ -357,7 +358,7 @@ impl State {
             // REQ-1136: it stays for as long as it is so.
             said.push(Said { closes: false, ..line(FAILING, words::FAILING.s()) });
         }
-        said.extend(self.foot.unreadable.as_ref().map(|text| line(UNREADABLE, text)));
+        said.extend(words::unreadable(&self.foot.unreadable, &self.dir).map(|text| line(UNREADABLE, &text)));
         said.extend(self.foot.said.as_ref().map(|text| line(SAID, text)));
         said.extend(self.foot.exported.as_ref().map(|text| Said { warning: false, ..line(EXPORTED, text) }));
         // Some of them may have been restored one by one.
@@ -689,7 +690,7 @@ fn on_news(news: News) {
         News::Loaded { folders, notes, unusable } => {
             change(|n| {
                 n.folders_known = folders.is_some();
-                n.foot.unreadable = words::unreadable(&unusable, &n.dir);
+                n.foot.unreadable = unusable;
                 let now = n.now();
                 n.desk.load(folders, notes, now);
                 n.expire();
@@ -1350,6 +1351,25 @@ pub(super) fn palette_changed() {
     dirty();
 }
 
+/// The window is in another language, its name in the taskbar too. What was said of an earlier step goes, except what the
+/// person could not see yet.
+pub(super) fn language_changed() {
+    if let Some(hwnd) = hwnd() {
+        // SAFETY: naming our own window.
+        let _ = unsafe { SetWindowTextW(hwnd, &HSTRING::from(TITLE.s())) };
+    }
+    on(|n| {
+        if n.untold == Untold::default() {
+            n.foot.said = None;
+        }
+        n.foot.exported = None;
+    });
+    if let Some(window) = window() {
+        window.language_changed();
+    }
+    dirty();
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // What the person does.
 
@@ -1417,7 +1437,7 @@ fn on_event(event: Asked) {
         Asked::Answer(_) => {}
         Asked::Dismiss(id) => {
             on(|n| match id {
-                UNREADABLE => n.foot.unreadable = None,
+                UNREADABLE => n.foot.unreadable.clear(),
                 SAID => n.foot.said = None,
                 TRASHED => n.foot.trashed = false,
                 EXPORTED => n.foot.exported = None,

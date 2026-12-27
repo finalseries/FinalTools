@@ -11,6 +11,7 @@ use std::hash::{Hash, Hasher};
 
 use ft_actions_core::registry::ContentKind;
 use ft_actions_core::tools::Rgb;
+use ft_common::lang::Lang;
 use ft_common::pathkey::PathKey;
 use ft_common::summon::Hotkey;
 use ft_launcher_core::catalog::EntryKey;
@@ -55,6 +56,42 @@ pub struct Prefs {
     pub win_tap_summon: bool,
     /// 全屏时单按 Win 键 (REQ-441).
     pub fullscreen_win_tap: FullscreenWinTap,
+    /// 界面语言 (REQ-442).
+    pub language: UiLanguage,
+}
+
+/// The language of the interface (REQ-442). A name, once shipped, never changes: files hold it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiLanguage {
+    /// 跟随系统: what [`Lang::of_windows`] gives.
+    #[default]
+    #[serde(rename = "system")]
+    System,
+    #[serde(rename = "zh-CN")]
+    Chinese,
+    #[serde(rename = "en")]
+    English,
+}
+
+impl UiLanguage {
+    pub const ALL: [UiLanguage; 3] = [UiLanguage::System, UiLanguage::Chinese, UiLanguage::English];
+
+    /// The language to show, on a Windows that gives `system`.
+    pub fn lang(self, system: Lang) -> Lang {
+        match self {
+            UiLanguage::System => system,
+            UiLanguage::Chinese => Lang::Zh,
+            UiLanguage::English => Lang::En,
+        }
+    }
+
+    /// The setting that shows `lang` on every Windows.
+    pub fn always(lang: Lang) -> UiLanguage {
+        match lang {
+            Lang::Zh => UiLanguage::Chinese,
+            Lang::En => UiLanguage::English,
+        }
+    }
 }
 
 /// What a tap of the Win key does while 全屏免打扰 keeps it from summoning (REQ-441).
@@ -84,6 +121,7 @@ impl Default for Prefs {
             pin_look: PinLook::default(),
             win_tap_summon: false,
             fullscreen_win_tap: FullscreenWinTap::default(),
+            language: UiLanguage::default(),
         }
     }
 }
@@ -422,6 +460,7 @@ struct Raw {
     pin_look: PinLook,
     win_tap_summon: bool,
     fullscreen_win_tap: FullscreenWinTap,
+    language: UiLanguage,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -455,6 +494,7 @@ impl From<&Prefs> for Raw {
             pin_look: p.pin_look,
             win_tap_summon: p.win_tap_summon,
             fullscreen_win_tap: p.fullscreen_win_tap,
+            language: p.language,
         }
     }
 }
@@ -540,6 +580,7 @@ pub fn decode(text: &str) -> Result<Prefs, Refused> {
         pin_look: raw.pin_look,
         win_tap_summon: raw.win_tap_summon,
         fullscreen_win_tap: raw.fullscreen_win_tap,
+        language: raw.language,
     })
 }
 
@@ -569,6 +610,7 @@ pub(crate) mod tests {
             pin_look: PinLook::Focus,
             win_tap_summon: true,
             fullscreen_win_tap: FullscreenWinTap::Nothing,
+            language: UiLanguage::English,
         }
     }
 
@@ -642,6 +684,10 @@ pub(crate) mod tests {
         assert_eq!(decode("{ broken"), Err(Refused::Unreadable));
         assert_eq!(decode(&with_data(r#"{ "theme": "sepia" }"#)), Err(Refused::Unreadable), "an unknown mode");
         assert_eq!(decode(&with_data(r#"{ "pin_look": "plain" }"#)).map(|p| p.pin_look), Ok(PinLook::Plain));
+        for (name, language, shown) in [("system", UiLanguage::System, Lang::En), ("zh-CN", UiLanguage::Chinese, Lang::Zh), ("en", UiLanguage::English, Lang::En)] {
+            assert_eq!(decode(&with_data(&format!(r#"{{ "language": "{name}" }}"#))).map(|p| p.language), Ok(language));
+            assert_eq!(language.lang(Lang::En), shown, "on an English Windows");
+        }
         // The accent.
         assert_eq!(parse_hex("#3a7bd5"), parse_hex("#3A7BD5"));
         assert_eq!(parse_hex("#3a7bd5").map(Rgb::hex), Ok("#3A7BD5".to_string()));

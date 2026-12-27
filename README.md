@@ -29,7 +29,7 @@
   <img src="docs/images/clipboard-history-light.svg" alt="The clipboard history window: a searchable list of copied texts, pictures and files on the left, a preview of the selected one on the right" width="760">
 </picture>
 
-<sub>Clipboard history with sample data. The text is translated for this picture: the interface is currently in Simplified Chinese only.</sub>
+<sub>Clipboard history with sample data.</sub>
 
 </div>
 
@@ -43,10 +43,10 @@
 | Clipboard history | Keeps copied text, pictures and files, with search, pinning and a preview; skips what an app marks as private | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> |
 | Screenshots | Captures a region, a window or a detected box, with arrows, text, mosaic, blur and editable layers; or a long picture of a page while you scroll it | <kbd>Ctrl</kbd>+<kbd>1</kbd>, or type `Screenshot` in the launcher |
 | Pins and text recognition | Pins a picture on top of the screen, and reads text with the recognition built into Windows | From the screenshot toolbar |
-| Plug-ins | Adds small tools from a reviewed, signed store. A plug-in is a program that runs as you and can reach your files, your network and your other programs, so install only the ones you trust | Plug-ins → Store in the management centre |
+| Plug-ins | Adds small tools from a reviewed, signed store. A plug-in is a program that runs as you and can reach your files, your network and your other programs, so install only the ones you trust | Plug-ins → Store in the management center |
 
-Click the logo in the launcher to open the management centre; the gear at its bottom left opens the settings. Every shortcut can be changed there: the summon ones under Settings → Shortcuts, the screenshot one under Settings → Screenshots and pins, and those of single commands in the management centre under Command shortcuts. It is <kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> instead of <kbd>Ctrl</kbd>+<kbd>1</kbd> while FinalTools is the default screenshot app in Windows.
-Menu names in this README are translations of the Simplified Chinese interface.
+Click the logo in the launcher to open the management center; the gear at its bottom left opens the settings. Every shortcut can be changed there: the summon ones under Settings → Shortcuts, the screenshot one under Settings → Screenshots and pins, and those of single commands in the management center under Command shortcuts. It is <kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> instead of <kbd>Ctrl</kbd>+<kbd>1</kbd> while FinalTools is the default screenshot app in Windows.
+The interface is in English and Simplified Chinese. It follows the language of Windows; you can choose another in the installer or under Settings → General. Menu names in this README are those of the English interface.
 The windows follow the system's light, dark and high-contrast themes.
 
 ## Quickstart
@@ -55,8 +55,8 @@ The windows follow the system's light, dark and high-contrast themes.
 Requires Windows 10 or 11, 64-bit (x64). No administrator rights are needed.
 
 1. Download `FinalTools-<version>-Setup.exe` from the [latest release][latest] and run it.
-2. Choose the plug-ins to install with it, and check the hotkeys and the Windows screenshot app; you can skip all of it.
-3. Choose **打开 FinalTools**. Press <kbd>Alt</kbd>+<kbd>Space</kbd> and type the name of an app.
+2. Choose the language and the plug-ins to install with it, and check the shortcuts and the default screenshot app in Windows; you can skip all of it.
+3. Choose **Open FinalTools**. Press <kbd>Alt</kbd>+<kbd>Space</kbd> and type the name of an app.
 
 > [!WARNING]
 > The installer is not code-signed, so SmartScreen warns about it. Compare its SHA-256 with `SHA256SUMS.txt` from the same release, then choose **More info** → **Run anyway**.

@@ -94,7 +94,9 @@ SetupIconFile={#SetupIcon}
 CreateUninstallRegKey=no
 #endif
 
+; [Code] says which one is in use (Language there); the first is Setup's own where it finds none for Windows' language.
 [Languages]
+Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "zh_cn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [InstallDelete]
@@ -119,13 +121,13 @@ Name: "{userprograms}\FinalTools"; Filename: "{app}\finaltools.exe"
 ; capabilities the Settings page lists (https://learn.microsoft.com/en-us/windows/win32/shell/default-programs). Being
 ; listed changes no default; the person chooses in Settings (crates\ft-launcher-win\src\snip.rs reads these names). All
 ; of it goes on uninstall.
-Root: HKCU; Subkey: "Software\Classes\FinalTools.ScreenClip"; ValueType: string; ValueName: ""; ValueData: "URL:FinalTools 截图"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\FinalTools.ScreenClip"; ValueType: string; ValueName: ""; ValueData: "URL:FinalTools {code:Said|ScreenClip}"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\FinalTools.ScreenClip"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\FinalTools.ScreenClip\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\finaltools.exe,0"
 Root: HKCU; Subkey: "Software\Classes\FinalTools.ScreenClip\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\finaltools.exe"" ""%1"""
 Root: HKCU; Subkey: "Software\FinalTools"; Flags: uninsdeletekeyifempty
 Root: HKCU; Subkey: "Software\FinalTools\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "FinalTools"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\FinalTools\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "FinalTools 截图与贴图"
+Root: HKCU; Subkey: "Software\FinalTools\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "FinalTools {code:Said|ShotName}"
 Root: HKCU; Subkey: "Software\FinalTools\Capabilities\UrlAssociations"; ValueType: string; ValueName: "ms-screenclip"; ValueData: "FinalTools.ScreenClip"
 Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "FinalTools"; ValueData: "Software\FinalTools\Capabilities"; Flags: uninsdeletevalue
 
@@ -138,19 +140,71 @@ Filename: "{app}\finaltools.exe"; Description: "{cm:LaunchProgram,FinalTools}"; 
 #endif
 
 [Messages]
+en.WelcomeLabel1=Welcome to FinalTools
+en.FinishedHeadingLabel=FinalTools is installed
 zh_cn.WelcomeLabel1=欢迎使用 FinalTools
 zh_cn.FinishedHeadingLabel=FinalTools 已安装好
 
 [CustomMessages]
+en.WelcomeText=One shortcut to open apps, find what you copied, take screenshots and recognize text.%nInstalls for the current user only; no administrator rights are needed.
+en.UpdateHeading=Update FinalTools
+en.UpdateText=This updates FinalTools to {#AppVersion}. Your settings, notes, clipboard history and plug-ins are kept.%n%nIf FinalTools is running, it quits normally first and opens again after the update.
+en.InstallButton=&Install
+en.UpdateButton=&Update
+en.PluginsHeading=Plug-ins to install with it
+en.PluginsNote=Plug-ins are downloaded from GitHub after FinalTools starts, and their signatures are checked. You can install or remove them at any time in Settings.
+en.PluginHere=%1 (installed)
+en.VolumeName=Volume
+en.DisplayName=Display brightness
+en.LocalSendName=LocalSend transfer
+en.TinyImgName=TinyImg
+en.ImageGenName=AI images
+en.VolumeText=Sets the volume of playback devices and of each app
+en.DisplayText=Sets the brightness, refresh rate and HDR of your displays
+en.LocalSendText=Sends files to and from phones, tablets and computers in the same local network
+en.TinyImgText=Compresses images on this computer, without uploading them
+en.ImageGenText=Makes images from text. Needs a ChatGPT account or an OpenAI API key; prompts are sent to OpenAI
+en.KeysCaption=Shortcuts and default screenshot app
+en.KeysText=See whether these work. You can skip all of them and change them later in “Settings › Quick setup”.
+en.Summon=Summon shortcut
+en.SummonText=Opens the FinalTools launcher
+en.Capture=Screenshot shortcut
+en.CaptureText=Selects a part of the screen and takes a screenshot
+en.NoKey=None
+en.KeyFree=✓ Set up and ready to use
+en.KeyTaken=● Taken by another program. Choose another one
+en.KeyTakenSnip=● Taken by Windows now. Make FinalTools the default screenshot app below to use it
+en.KeyTakenSummon=● Taken by another program. Choose another one, or check “Take back” below
+en.KeyTakenBack=✓ Taken by another program. FinalTools will take it back
+en.KeySame=● Same as the other shortcut. Choose another one
+en.KeyOwn=● Also used by another feature of FinalTools. Choose another one
+en.KeyNone=○ Not set
+en.TakeBack=Take back: FinalTools gets this shortcut first
+en.Snip=Default screenshot app in Windows
+en.SnipYes=✓ Set up: FinalTools
+en.SnipNo=○ Not set: another program takes screenshots now
+en.SnipHow=Windows only lets you change this yourself: on the page that opens, find MS-SCREENCLIP and change it to FinalTools. The status here updates by itself.
+en.SnipButton=Open Windows Settings
+en.SnipFailed=Could not open Windows Settings. Open “Settings → Apps → Default apps” yourself.
+en.NotSaved=Your choices were not saved. The data folder may not be writable. Try again, or cancel and change them later in Settings.
+en.FinishedKey=Press %1 to open FinalTools.
+en.FinishedPlugins= The plug-ins you chose are downloaded and installed after it starts.
+en.FinishedLater=You can see and change the shortcuts, the default screenshot app and the plug-ins at any time in “Settings › Quick setup”.
+en.Language=Language:
+
 zh_cn.WelcomeText=按一个快捷键，就能打开应用、查找剪贴板历史、截图并识别文字。%n只为当前用户安装，不需要管理员权限。
 zh_cn.UpdateHeading=更新 FinalTools
 zh_cn.UpdateText=将更新到 {#AppVersion}。你的设置、笔记、剪贴板历史和插件都会保留。%n%nFinalTools 如果正在运行，会先正常退出，更新后再打开。
-zh_cn.Preparing=正在准备安装 FinalTools…
 zh_cn.InstallButton=安装(&I)
 zh_cn.UpdateButton=更新(&U)
 zh_cn.PluginsHeading=一起安装插件
 zh_cn.PluginsNote=插件在 FinalTools 启动后从 GitHub 下载，并校验签名。以后可以随时在设置里安装或移除。
 zh_cn.PluginHere=%1（已安装）
+zh_cn.VolumeName=音量
+zh_cn.DisplayName=显示器亮度
+zh_cn.LocalSendName=LocalSend 互传
+zh_cn.TinyImgName=TinyImg
+zh_cn.ImageGenName=AI 生图
 zh_cn.VolumeText=分别调整播放设备和每个应用的音量
 zh_cn.DisplayText=调整显示器的亮度、刷新率和 HDR
 zh_cn.LocalSendText=和同一个局域网里的手机、平板、电脑互传文件
@@ -179,18 +233,45 @@ zh_cn.SnipHow=Windows 只允许由你本人更改：在打开的页面里找到 
 zh_cn.SnipButton=打开 Windows 设置
 zh_cn.SnipFailed=无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。
 zh_cn.NotSaved=选择没有保存，可能是数据文件夹无法写入。可以重试，或取消保存，以后在设置里再改。
-zh_cn.NotChosen=文件已装好，但选择没有保存，可能是数据文件夹无法写入。
 zh_cn.FinishedKey=按 %1 打开 FinalTools。
 zh_cn.FinishedPlugins=选择的插件会在启动后自动下载并装好。
 zh_cn.FinishedLater=快捷键、默认截图程序和插件，以后都可以在「设置 › 快速设置」里查看和更改。
-zh_cn.DeleteData=是否同时删除 FinalTools 的用户数据（包括笔记、设置、剪贴板历史、日志）？%n%n选择「否」将保留这些数据。
-zh_cn.StillRunning=FinalTools 仍在运行，无法继续。请先退出 FinalTools，再重试。
+zh_cn.Language=语言：
+
+; What Said reads: in both languages, whichever is Setup's own.
+Preparing_en=Preparing to install FinalTools…
+Preparing_zh_cn=正在准备安装 FinalTools…
+NotChosen_en=The files are installed, but your choices were not saved. The data folder may not be writable.
+NotChosen_zh_cn=文件已装好，但选择没有保存，可能是数据文件夹无法写入。
+DeleteData_en=Also delete the FinalTools user data (notes, settings, clipboard history and logs)?%n%nChoose No to keep it.
+DeleteData_zh_cn=是否同时删除 FinalTools 的用户数据（包括笔记、设置、剪贴板历史、日志）？%n%n选择「否」将保留这些数据。
+StillRunning_en=FinalTools is still running, so this cannot go on. Quit FinalTools and try again.
+StillRunning_zh_cn=FinalTools 仍在运行，无法继续。请先退出 FinalTools，再重试。
+ScreenClip_en=screenshot
+ScreenClip_zh_cn=截图
+ShotName_en=screenshots and pins
+ShotName_zh_cn=截图与贴图
+UninstallTitle_en=Uninstall FinalTools
+UninstallTitle_zh_cn=卸载 FinalTools
+ConfirmUninstall_en=Remove FinalTools from this computer?
+ConfirmUninstall_zh_cn=要从这台电脑中卸载 FinalTools 吗？
+Uninstalling_en=Uninstalling FinalTools…
+Uninstalling_zh_cn=正在卸载 FinalTools…
+UninstallCancel_en=Cancel
+UninstallCancel_zh_cn=取消
+Uninstalled_en=FinalTools was removed from this computer.
+Uninstalled_zh_cn=FinalTools 已从这台电脑中卸载。
+UninstalledMost_en=FinalTools was uninstalled, but some files could not be removed. You can delete them yourself.
+UninstalledMost_zh_cn=FinalTools 已卸载，但有些文件没有删掉，可以手动删除。
 
 [Code]
 const
   WM_CLOSE = $0010;
   SYNCHRONIZE = $00100000;
   WAIT_OBJECT_0 = 0;
+  MB_ICONERROR = $10;
+  MB_ICONQUESTION = $20;
+  MB_ICONINFORMATION = $40;
   { How long one FinalTools gets to end after WM_CLOSE: its one close path writes what waits, then exits. }
   CLOSE_WAIT_MS = 10000;
   { At most this many launcher windows are closed; each data folder has one. }
@@ -204,6 +285,135 @@ function WaitForSingleObject(Handle: THandle; Milliseconds: DWORD): DWORD;
   external 'WaitForSingleObject@kernel32.dll stdcall';
 function CloseHandle(Handle: THandle): Integer;
   external 'CloseHandle@kernel32.dll stdcall';
+function MessageBox(Wnd: HWND; Text, Caption: String; Flags: UINT): Integer;
+  external 'MessageBoxW@user32.dll stdcall';
+
+{ The root the program's data folders live under: %LOCALAPPDATA%\FinalTools (ft-launcher-win's
+  storage::default_data_dir is <root>\launcher). The test variant uses a folder beside the install folder. }
+function DataRootFor(const AppFolder: String): String;
+begin
+#ifdef TEST
+  Result := AddBackslash(ExtractFileDir(AppFolder)) + 'testdata';
+#else
+  Result := ExpandConstant('{localappdata}\FinalTools');
+#endif
+end;
+
+{ Where FinalTools is installed, or will be, before the wizard is there to ask. }
+function AppFolder: String;
+begin
+  Result := ExpandConstant('{param:DIR|}');
+  if (Result = '') and not RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppId}_is1', 'Inno Setup: App Path', Result) then
+    Result := ExpandConstant('{userpf}\FinalTools');
+end;
+
+{ The languages of [Languages] by their names there, and by those of 04's 界面语言 and of the file of choices. }
+const
+  ENGLISH = 'en';
+  CHINESE = 'zh_cn';
+  ENGLISH_SET = 'en';
+  CHINESE_SET = 'zh-CN';
+  LANG_CHINESE = $04;
+
+var
+  LanguageInUse, LanguageFound: String;
+
+{ The language FinalTools has, or will have at its next start (04's REQ-442): chosen at an earlier install and not taken
+  over yet, or set in its settings, where the text stands as it is written there; else, as for 跟随系统, Chinese on a
+  Windows shown in Chinese of either script, and English on any other. }
+function LanguageSet: String;
+var
+  Folder, Text: String;
+  Read: AnsiString;
+begin
+  Result := LanguageFound;
+  if Result <> '' then
+    Exit;
+  if IsUninstaller then
+    Folder := DataRootFor(ExpandConstant('{app}'))
+  else
+    Folder := DataRootFor(AppFolder);
+  Folder := AddBackslash(Folder) + 'launcher\';
+  if LoadStringFromFile(Folder + 'setup-choices.txt', Read) then
+  begin
+    Text := #10 + String(Read);
+    if Pos(#10 + 'language' + #9 + ENGLISH_SET, Text) > 0 then
+      Result := ENGLISH
+    else if Pos(#10 + 'language' + #9 + CHINESE_SET, Text) > 0 then
+      Result := CHINESE;
+  end;
+  if (Result = '') and LoadStringFromFile(Folder + 'preferences.json', Read) then
+  begin
+    Text := String(Read);
+    StringChangeEx(Text, ' ', '', True);
+    if Pos('"language":"' + ENGLISH_SET + '"', Text) > 0 then
+      Result := ENGLISH
+    else if Pos('"language":"' + CHINESE_SET + '"', Text) > 0 then
+      Result := CHINESE;
+  end;
+  if Result = '' then
+    if GetUILanguage and $3FF = LANG_CHINESE then Result := CHINESE else Result := ENGLISH;
+  LanguageFound := Result;
+end;
+
+{ The language spoken here: that of /LANG=, which FinalTools' own window and the wizard's choice give, else the one set. }
+function Language: String;
+begin
+  Result := LanguageInUse;
+  if Result <> '' then
+    Exit;
+  Result := Lowercase(ExpandConstant('{param:LANG|}'));
+  if (Result <> ENGLISH) and (Result <> CHINESE) then
+    Result := LanguageSet;
+  LanguageInUse := Result;
+end;
+
+function SetName(const Language: String): String;
+begin
+  if Language = ENGLISH then Result := ENGLISH_SET else Result := CHINESE_SET;
+end;
+
+{ A text that is there in both languages: for where Setup's own language may be another, as in a silent run, before the
+  wizard and in the uninstaller, which keeps the language it was installed in. }
+function Said(Name: String): String;
+begin
+  Result := CustomMessage(Name + '_' + Language);
+end;
+
+function DataRoot: String;
+begin
+  { The wizard asks before the constant is there. }
+  if IsUninstaller then
+    Result := DataRootFor(ExpandConstant('{app}'))
+  else
+    Result := DataRootFor(WizardDirValue);
+end;
+
+{ This Setup or uninstaller started once more, without what it was given in LeaveOut and with More. }
+function StartAgain(const Exe, LeaveOut, More: String): Boolean;
+var
+  Params: String;
+  I, Code: Integer;
+begin
+  for I := 1 to ParamCount do
+    if Pos(Lowercase(Copy(ParamStr(I), 1, Pos('=', ParamStr(I)))), LeaveOut) = 0 then
+      Params := Params + AddQuotes(ParamStr(I)) + ' ';
+  Result := Exec(Exe, Params + More, '', SW_SHOWNORMAL, ewNoWait, Code);
+  if not Result then
+    Log('could not be started once more: ' + SysErrorMessage(Code));
+end;
+
+{ The uninstaller keeps the language FinalTools was installed in. Where the one set since is another, it asks here, and
+  runs once more with its own questions left out: /SILENT, and /ASKED=1 for those below. }
+function AskedInOther: Boolean;
+begin
+  Result := IsUninstaller and (ExpandConstant('{param:ASKED|0}') = '1');
+end;
+
+function SayInOther(const Name: String; Flags: UINT): Integer;
+begin
+  Result := MessageBox(0, Said(Name), Said('UninstallTitle'), Flags or MB_SETFOREGROUND);
+end;
 
 { One line for the window that runs this Setup silently (/TOLD=<file>): a word, a tab, what it is about. }
 procedure Tell(const Name, Value: String);
@@ -271,8 +481,11 @@ begin
     if CloseRunningWindows('{#ShotClass}') then
       Exit;
   Log('FinalTools is still running; stopping before any file is replaced or removed');
-  Tell('failed', CustomMessage('StillRunning'));
-  SuppressibleMsgBox(CustomMessage('StillRunning'), mbCriticalError, MB_OK, IDOK);
+  Tell('failed', Said('StillRunning'));
+  if AskedInOther then
+    SayInOther('StillRunning', MB_OK or MB_ICONERROR)
+  else
+    SuppressibleMsgBox(Said('StillRunning'), mbCriticalError, MB_OK, IDOK);
   Abort;
 end;
 
@@ -317,26 +530,6 @@ begin
     else
       Log('startup entry starts another copy; kept');
   end;
-end;
-
-{ The root the program's data folders live under: %LOCALAPPDATA%\FinalTools (ft-launcher-win's
-  storage::default_data_dir is <root>\launcher). The test variant uses a folder beside the install folder. }
-function DataRootFor(const AppFolder: String): String;
-begin
-#ifdef TEST
-  Result := AddBackslash(ExtractFileDir(AppFolder)) + 'testdata';
-#else
-  Result := ExpandConstant('{localappdata}\FinalTools');
-#endif
-end;
-
-function DataRoot: String;
-begin
-  { The wizard asks before the constant is there. }
-  if IsUninstaller then
-    Result := DataRootFor(ExpandConstant('{app}'))
-  else
-    Result := DataRootFor(WizardDirValue);
 end;
 
 { ------------------------------------------------------------------------------------------------------ the wizard }
@@ -385,6 +578,10 @@ type
 var
   { This version goes over an installed one. }
   Updating: Boolean;
+  { The first page's choice of language, and the wizard goes for one in the other. }
+  LanguageText: TNewStaticText;
+  LanguageBox: TNewComboBox;
+  Leaving: Boolean;
   { The person was asked about the plug-ins here before: what is not there now they do not want. }
   AskedBefore: Boolean;
   PluginBoxes: array of TNewCheckBox;
@@ -439,12 +636,12 @@ end;
 function PluginName(I: Integer): String;
 begin
   case I of
-    0: Result := '音量';
-    1: Result := '显示器亮度';
-    2: Result := 'LocalSend 互传';
-    3: Result := 'TinyImg';
+    0: Result := CustomMessage('VolumeName');
+    1: Result := CustomMessage('DisplayName');
+    2: Result := CustomMessage('LocalSendName');
+    3: Result := CustomMessage('TinyImgName');
   else
-    Result := 'AI 生图';
+    Result := CustomMessage('ImageGenName');
   end;
 end;
 
@@ -627,6 +824,12 @@ begin
     SetPreviousData(PreviousDataKey, 'PluginsAsked', '1');
 end;
 
+{ The wizard in this language. What Setup's loader adds for the Setup it starts is not passed on. }
+function StartInClassic(const Language, More: String): Boolean;
+begin
+  Result := StartAgain(ExpandConstant('{srcexe}'), '/sl5=/lang=/classic=/plugins=', '/CLASSIC=1 /LANG=' + Language + ' ' + More);
+end;
+
 function NewText(Parent: TWinControl; const Caption: String; Left, Top, Width: Integer): TNewStaticText;
 begin
   Result := TNewStaticText.Create(WizardForm);
@@ -660,6 +863,52 @@ begin
   { Else a dark style draws its own colour. }
   Text.StyleElements := [seClient, seBorder];
   if IsDarkInstallMode then Text.Font.Color := Dark else Text.Font.Color := Light;
+end;
+
+{ The wizard in the other language, with the plug-ins as they are checked, in place of this one: what Setup says itself
+  has the language it was started in. }
+procedure LanguageChosen(Sender: TObject);
+var
+  Wanted, Ids: String;
+  I: Integer;
+begin
+  if LanguageBox.ItemIndex = 0 then Wanted := CHINESE else Wanted := ENGLISH;
+  if Leaving or (Wanted = Language) then
+    Exit;
+  for I := 0 to PLUGINS - 1 do
+    if PluginBoxes[I].Checked and PluginBoxes[I].Enabled then
+      Ids := Ids + ',' + PluginId(I);
+  Leaving := StartInClassic(Wanted, '/PLUGINS=' + Copy(Ids, 2, Length(Ids)));
+  if Leaving then
+    WizardForm.Close
+  else if Language = CHINESE then
+    LanguageBox.ItemIndex := 0
+  else
+    LanguageBox.ItemIndex := 1;
+end;
+
+{ In the line of the buttons, each language by its own name. }
+procedure MakeLanguage;
+begin
+  LanguageText := NewText(WizardForm, CustomMessage('Language'), ScaleX(20), 0, ScaleX(80));
+  LanguageText.AutoSize := True;
+  LanguageBox := TNewComboBox.Create(WizardForm);
+  LanguageBox.Parent := WizardForm;
+  LanguageBox.Style := csDropDownList;
+  LanguageBox.SetBounds(LanguageText.Left + LanguageText.Width + ScaleX(8), WizardForm.CancelButton.Top, ScaleX(110), LanguageBox.Height);
+  LanguageText.Top := LanguageBox.Top + (LanguageBox.Height - LanguageText.Height) div 2;
+  LanguageText.Anchors := [akLeft, akBottom];
+  LanguageBox.Anchors := [akLeft, akBottom];
+  LanguageBox.Items.Add('简体中文');
+  LanguageBox.Items.Add('English');
+  if Language = CHINESE then LanguageBox.ItemIndex := 0 else LanguageBox.ItemIndex := 1;
+  LanguageBox.OnChange := @LanguageChosen;
+end;
+
+procedure CancelButtonClick(CurPageID: Integer; var Cancel, Confirm: Boolean);
+begin
+  if Leaving then
+    Confirm := False;
 end;
 
 procedure MakeWelcome;
@@ -1056,6 +1305,11 @@ begin
   for I := 0 to PLUGINS - 1 do
     if PluginWanted(I) then
       AddLine(Lines, 'plugin' + #9 + PluginId(I));
+  { A silent run changes no language; one that waits goes on waiting. }
+  if not WizardSilent and (Language <> LanguageSet) then
+    AddLine(Lines, 'language' + #9 + SetName(Language))
+  else if ChoiceLeft('language' + #9 + SetName(LanguageSet)) then
+    AddLine(Lines, 'language' + #9 + SetName(LanguageSet));
   if WizardSilent or not KeysRead then
     Result := KeepHotkeys(Lines);
   if not WizardSilent then
@@ -1093,7 +1347,7 @@ begin
         NotSaved := not WriteChoices;
         { With pages, the person is asked as the page is left. }
         if WizardSilent and NotSaved then
-          Tell('failed', CustomMessage('NotChosen'));
+          Tell('failed', Said('NotChosen'));
         Tell('app', ExpandConstant('{app}'));
       end;
   end;
@@ -1114,14 +1368,6 @@ begin
   if Percent <> ToldPercent then
     Tell('percent', IntToStr(Percent));
   ToldPercent := Percent;
-end;
-
-{ Where FinalTools is installed, or will be, before the wizard is there to ask. }
-function AppFolder: String;
-begin
-  Result := ExpandConstant('{param:DIR|}');
-  if (Result = '') and not RegQueryStringValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#MyAppId}_is1', 'Inno Setup: App Path', Result) then
-    Result := ExpandConstant('{userpf}\FinalTools');
 end;
 
 function ScreenReaderRuns: Boolean;
@@ -1145,7 +1391,7 @@ begin
   Result.Position := poScreenCenter;
   Text := TNewStaticText.Create(Result);
   Text.Parent := Result;
-  Text.Caption := CustomMessage('Preparing');
+  Text.Caption := Said('Preparing');
   Text.Font.Size := 11;
   if not HighContrastActive then
   begin
@@ -1202,12 +1448,20 @@ begin
   Preparing.Free;
 end;
 
-{ Setup ends here once the window did everything. }
+{ Setup ends here once the window did everything, or the wizard was started in the language in use. }
 function InitializeSetup: Boolean;
+var
+  Given: String;
 begin
   Result := True;
   if not WizardSilent and (ExpandConstant('{param:CLASSIC|0}') <> '1') and not ScreenReaderRuns then
     Result := not ShowOwnWindow;
+  if Result and not WizardSilent and (Language <> ActiveLanguage) then
+  begin
+    if PluginsGiven then
+      Given := AddQuotes('/PLUGINS=' + ExpandConstant('{param:PLUGINS|}'));
+    Result := not StartInClassic(Language, Given);
+  end;
 end;
 
 procedure InitializeWizard;
@@ -1217,6 +1471,7 @@ begin
   if WizardSilent then
     Exit;
   MakeWelcome;
+  MakeLanguage;
   MakeKeysPage;
 end;
 
@@ -1246,6 +1501,8 @@ begin
   if WizardSilent then
     Exit;
   StopLooking;
+  LanguageText.Visible := CurPageID = wpWelcome;
+  LanguageBox.Visible := CurPageID = wpWelcome;
   if CurPageID = wpWelcome then
   begin
     if Updating then
@@ -1313,10 +1570,31 @@ function WantsDataDeleted: Boolean;
 begin
   if ExpandConstant('{param:DELETEDATA|0}') = '1' then
     Result := True
+  else if AskedInOther then
+    Result := SayInOther('DeleteData', MB_YESNO or MB_ICONQUESTION or MB_DEFBUTTON2) = IDYES
   else if UninstallSilent then
     Result := False
   else
-    Result := MsgBox(CustomMessage('DeleteData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+    Result := MsgBox(Said('DeleteData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  Result := UninstallSilent or (Language = ActiveLanguage);
+  if not Result then
+    if SayInOther('ConfirmUninstall', MB_YESNO or MB_ICONQUESTION or MB_DEFBUTTON2) = IDYES then
+      StartAgain(ExpandConstant('{uninstallexe}'), '/secondphase=/firstphasewnd=/initprocwnd=/asked=', '/SILENT /ASKED=1');
+end;
+
+procedure InitializeUninstallProgressForm;
+begin
+  if not AskedInOther then
+    Exit;
+  UninstallProgressForm.Caption := Said('UninstallTitle');
+  UninstallProgressForm.PageNameLabel.Caption := Said('UninstallTitle');
+  UninstallProgressForm.PageDescriptionLabel.Caption := '';
+  UninstallProgressForm.StatusLabel.Caption := Said('Uninstalling');
+  UninstallProgressForm.CancelButton.Caption := Said('UninstallCancel');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -1330,5 +1608,11 @@ begin
         if WantsDataDeleted then
           DeleteOwnedData;
       end;
+    usDone:
+      if AskedInOther then
+        if FileExists(ExpandConstant('{app}\finaltools.exe')) then
+          SayInOther('UninstalledMost', MB_OK or MB_ICONINFORMATION)
+        else
+          SayInOther('Uninstalled', MB_OK or MB_ICONINFORMATION);
   end;
 end;

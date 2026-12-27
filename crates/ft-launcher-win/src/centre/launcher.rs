@@ -131,6 +131,11 @@ fn clear_reason(f: LauncherField) {
     }
 }
 
+/// What was said is in the language from before: it goes.
+pub fn language_changed() {
+    STATE.with(|s| s.borrow_mut().reasons.iter_mut().for_each(String::clear));
+}
+
 /// Whether a refusal of field `f` shows now.
 pub fn shows_reason(f: LauncherField) -> bool {
     limit_of(f).is_some_and(|limit| STATE.with(|s| !s.borrow().reasons[side(limit)].is_empty()))

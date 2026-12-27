@@ -10,6 +10,7 @@ use super::{
     tools::Tool,
     Class, Notice, Origin, Window,
 };
+use crate::labels::{keep, RENEWED};
 use crate::ocr::recognizer::Read;
 use ft_common::{
     lang::{self, Lang},
@@ -265,6 +266,7 @@ impl ResultWindow {
             )
             .map_err(oom)?;
             let window = Window(frame);
+            keep(frame, || tr!("文字识别结果", "Recognized text").to_owned());
             Class::double_clicks(frame);
             crate::platform::set_icon(frame);
             let child = |ex, class, label, style: WINDOW_STYLE, id: usize| {
@@ -294,17 +296,20 @@ impl ResultWindow {
                 Default::default(),
                 0,
             )?;
+            keep(label, || tr!("识别出的文字", "Recognized text").to_owned());
             let style = WS_VSCROLL
                 | WS_TABSTOP
                 | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32);
             let edit = child(plain, w!("EDIT"), PCWSTR::null(), style, 0)?;
             let style = WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
             let button = child(plain, w!("BUTTON"), wtr!("复制", "Copy"), style, COPY)?;
+            keep(button, || tr!("复制", "Copy").to_owned());
             let mut tools = [HWND::default(); 5];
             for (i, tool) in Tool::ALL.into_iter().enumerate() {
                 let label: Vec<u16> = tool.label().encode_utf16().chain([0]).collect();
                 let label = PCWSTR(label.as_ptr());
                 tools[i] = child(plain, w!("BUTTON"), label, style, TOOLS + i)?;
+                keep(tools[i], move || tool.label().to_owned());
             }
             let style = WINDOW_STYLE(SS_CENTERIMAGE.0 | SS_ENDELLIPSIS.0 | SS_NOPREFIX.0);
             let status = child(plain, w!("STATIC"), PCWSTR::null(), style, 0)?;
@@ -1206,6 +1211,11 @@ unsafe extern "system" fn frame_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
         WM_CTLCOLORSTATIC => {
             let theme = s.theme.get();
             return LRESULT(theme.control(HDC(w.0 as *mut _), theme.quiet, theme.ground));
+        }
+        // The line at the bottom, and the tools' widths.
+        RENEWED => {
+            s.tell();
+            s.layout();
         }
         // What the picture has no use for.
         picture::UNUSED_KEY => match VIRTUAL_KEY(w.0 as u16) {

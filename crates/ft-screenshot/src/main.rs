@@ -6,6 +6,7 @@ pub mod annotate_win;
 pub mod capture;
 #[cfg(not(feature = "shot-test-actions"))]
 mod image_clipboard;
+mod labels;
 mod ocr;
 mod overlay;
 pub mod pin_window;
@@ -94,7 +95,10 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
                 save::receive(id, previous, options);
             }
             ToHelper::Languages {} => ocr::report_languages(),
-            ToHelper::Run { .. } | ToHelper::AnnotatePrefs(_) | ToHelper::Recognition(_) => {
+            ToHelper::Run { .. }
+            | ToHelper::AnnotatePrefs(_)
+            | ToHelper::Recognition(_)
+            | ToHelper::Interface { .. } => {
                 if tx.send(message).is_err()
                     || unsafe {
                         PostMessageW(Some(HWND(control as *mut _)), RUN, WPARAM(0), LPARAM(0))
@@ -181,6 +185,11 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     ToHelper::Recognition(prefs) => {
                         recognition_prefs = prefs.clone();
                         recognition.set_prefs(prefs);
+                        continue;
+                    }
+                    ToHelper::Interface { language } => {
+                        ft_common::lang::set(language);
+                        labels::renew();
                         continue;
                     }
                     ToHelper::Run {

@@ -1633,6 +1633,23 @@ pub fn palette_changed(p: Palette, high_contrast: bool) {
     dirty();
 }
 
+/// The interface is in another language (04's REQ-442): the page shown is too. What is typed, chosen or recorded stays;
+/// what was said of an earlier step is not said again.
+pub fn language_changed() {
+    HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
+    general::language_changed();
+    launcher::language_changed();
+    appearance::say("");
+    quiet::language_changed();
+    command_hotkeys::language_changed();
+    commands::language_changed();
+    screenshot::language_changed();
+    apps::language_changed();
+    plugins::language_changed();
+    more::language_changed();
+    dirty();
+}
+
 /// At exit: the window goes. Text typed and not committed is dropped, with one log line.
 pub fn close_exit() {
     hide_now();

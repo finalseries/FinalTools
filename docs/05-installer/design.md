@@ -9,7 +9,7 @@ first version `0.1.0`, the owner alone publishes. `specs/` is unchanged by this 
 | Piece | Where | Notes |
 |---|---|---|
 | Version | `Cargo.toml` `[package] version` | The one source. `build.rs` writes it into the launcher's `VS_VERSIONINFO` resource (file and product version `a.b.c.0`, strings in a zh-CN Unicode table, no `FileDescription`: 02 names a copy's program by that string and "FinalTools" is its label for the launcher's own writes, so the file name stays the source of an ordinary copy made from the launcher's window); 关于 shows `CARGO_PKG_VERSION`; the release script passes it to the installer as `/DAppVersion` and names the files after it. |
-| Installer script | `installer/FinalTools.iss` | Inno Setup 7; `PrivilegesRequired=lowest`, `{userpf}\FinalTools` = `%LOCALAPPDATA%\Programs\FinalTools`, x64 Setup, Simplified Chinese (the official `ChineseSimplified.isl` bundled with Inno Setup), Start-menu shortcut, uninstall entry under HKCU. |
+| Installer script | `installer/FinalTools.iss` | Inno Setup 7; `PrivilegesRequired=lowest`, `{userpf}\FinalTools` = `%LOCALAPPDATA%\Programs\FinalTools`, x64 Setup, English and Simplified Chinese (`Default.isl` and the official `ChineseSimplified.isl`, both bundled with Inno Setup; see The language below), Start-menu shortcut, uninstall entry under HKCU. |
 | Release steps | `scripts/release.ps1` | Clean tree; the tag `v<version>` points at HEAD and names HEAD on `finalseries/FinalTools` too (`git ls-remote`, the peeled tag; `-SkipTagCheck` for a local dry run, refused with `-Publish`); offline locked release build, the executable taken from cargo's own artifact report (`--message-format=json`), so another target folder cannot hand over a stale file; the C runtime is linked in (`+crt-static`, set by the script for these two builds) and the script stops if either program still needs `VCRUNTIME140.dll` or its like, which a new Windows does not have and the installer does not bring; the non-desktop tests; the version read back from both executables; ISCC; `SHA256SUMS.txt`. Publishes only with `-Publish -Notes <file>`, which the owner runs; the `gh` command names `-R finalseries/FinalTools`. |
 | Program folder | `%LOCALAPPDATA%\Programs\FinalTools` | `finaltools.exe`, `LICENSE-APACHE`, `NOTICE`, `unins000.exe`/`.dat`. |
 | User data | `%LOCALAPPDATA%\FinalTools\launcher` | Unchanged: `storage::default_data_dir` does not depend on where the exe is, so an installed copy and an earlier loose copy share it. |
@@ -21,7 +21,7 @@ and Windows' screenshot program that shows how each stands and forces nothing.
 
 | Step | On it |
 |---|---|
-| 欢迎 | 音量, 显示器亮度, LocalSend 互传 and TinyImg, on at the first install, and AI 生图, off. A plug-in that is there already is shown and not offered; at a later install nothing is on that the person left out or removed since |
+| 欢迎 | 简体中文 or English, by the heading. 音量, 显示器亮度, LocalSend 互传 and TinyImg, on at the first install, and AI 生图, off. A plug-in that is there already is shown and not offered; at a later install nothing is on that the person left out or removed since |
 | 安装 | How far it is; nothing ends the window meanwhile. A failure says why, with 重试 |
 | 快捷键与截图 | The summon and the capture's combination, each with a few others to change to; whether each is free (taken for a moment with `RegisterHotKey` and given back) and whether FinalTools is Windows' screenshot program, looked at again every second. 抢回 is offered while another program holds the summon. Alt+Shift+S, which the system holds while another program is its screenshot program, says that choosing FinalTools below frees it (`snip::frees`; the settings pages say it too). A combination something else of FinalTools has, the clipboard history's among them, is not offered, since FinalTools is closed and it would look free; one chosen for both is said to be the same and not written |
 | 完成 | The combination FinalTools will have, 打开 FinalTools. It comes once the choices are written; if they cannot be, the step before says why, with 重试 and 跳过 |
@@ -56,6 +56,26 @@ silent update leaves the choices alone, and
 A silent run whose choices cannot be written ends with exit code 10 and says `failed` before `app` in `/TOLD=`: the files
 are in place, the choices are not. The glass window goes on from there, since it writes them itself.
 In an install a person sees, `/PLUGINS=` says which are checked at first, and `/NOSTART=1` leaves 打开 FinalTools out.
+
+## The language (04's REQ-442, 2026-12-27)
+
+- **Which one.** `Language` in `[Code]` and `language` in `app/setup_ui.rs` have one rule: a choice in
+  `setup-choices.txt` that FinalTools has not taken over yet, else 界面语言 in `preferences.json`, else Chinese on a
+  Windows shown in Chinese of either script and English on any other. Inno Setup's own detection does not do: it knows
+  neither the settings nor that a Windows in Traditional Chinese gets the Simplified texts ("Simplified Chinese is
+  excluded from consideration in this step if the user's UI language or locale ... is Traditional Chinese").
+- **The glass window** changes at once, in place. A language other than the one it came up in is written as
+  `language\t<zh-CN|en>` with the other choices; coming back to that one writes none, so 跟随系统 stays. FinalTools takes it over
+  before its first text (`setup::take_settings`). The silent Setup inside gets it as `/LANG=`, for its messages in `/TOLD=`.
+- **A silent run** writes no language and keeps one that waits.
+- **The wizard** has the choice in the line of its buttons, on the first page. Inno Setup reads its own texts once, so
+  choosing the other language starts the wizard anew in it, with the plug-ins as they were checked, and closes this one. It
+  is started anew in the same way where Setup came up in another language than the rule says.
+- **The uninstaller** keeps the texts of the language FinalTools was installed in. Where the one set since is another, it
+  asks its first question with the script's own texts and then runs itself once more with `/SILENT /ASKED=1`: Inno Setup asks
+  nothing then, and what is still to be asked and said comes from the script, in that language.
+- `Said` reads a text that is there in both languages, `<Name>_en` and `<Name>_zh_cn`, for all that is said where Setup's own
+  language can be another one.
 
 ## Behaviour the script rests on (Inno Setup help, opened 2026-12-18)
 
@@ -95,7 +115,7 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
   run alone, the data root beside the install folder), twice: this version and the next patch. It installs into
   `%TEMP%\ft-installer-test-<pid>\app`, checks the files and that no uninstall entry exists; upgrades in place with the
   next version (same folder, one uninstall log, a stray file untouched); checks the choices a first install, an update and
-  `/PLUGINS=` leave, what `/TOLD=` is told, and the exit code when they cannot be written; then uninstalls three times: a foreign Run
+  `/PLUGINS=` leave, a language that waits among them, what `/TOLD=` is told and in which language, and the exit code when they cannot be written; then uninstalls three times: a foreign Run
   value and the whole data root are kept; the own Run value is removed and `/DELETEDATA=1` removes `launcher` while
   the user's file beside it and the root stay; with only `launcher` under the root, the root goes too. The folder and
   the key are removed at the end, after a failing run too (`HKCU\Software\FinalTools` only when nothing else is under
@@ -110,7 +130,7 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
 
 1. Run the real installer: SmartScreen shows its warning for an unsigned, not yet known file (更多信息 → 仍要运行);
    compare the SHA-256 with `SHA256SUMS.txt`.
-2. The window is FinalTools' own, in Simplified Chinese; with `/CLASSIC=1` the dark wizard has the same steps; the program lands in `%LOCALAPPDATA%\Programs\FinalTools`; the Start menu
+2. The window is FinalTools' own, in the language of Windows or of the settings, and changes with the choice on its first page; with `/CLASSIC=1` the dark wizard has the same steps; the program lands in `%LOCALAPPDATA%\Programs\FinalTools`; the Start menu
    has FinalTools; 关于 shows the version; Explorer's Details tab on `finaltools.exe` shows it.
 3. Install over a running FinalTools: it closes before the files are replaced and starts again at the end.
 4. 开机启动 on, sign out and in: the installed copy starts.

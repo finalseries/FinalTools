@@ -234,6 +234,13 @@ impl NoteEditor {
         }
     }
 
+    pub fn set_texts(&mut self, texts: NoteTexts, cx: &mut Context<Self>) {
+        self.texts = texts;
+        // The line in the place of a picture is laid out with the note.
+        self.layout.clear();
+        cx.notify();
+    }
+
     /// The host shows another note now, or the same one as it was read again. It is seen where its caret is. What an input
     /// method is composing goes on at that caret, if the note can be edited. What is selected there was not to be replaced.
     pub fn show_another(&mut self, cx: &mut Context<Self>) {

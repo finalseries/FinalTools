@@ -13,11 +13,22 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Lang {
     #[default]
     Zh,
     En,
+}
+
+impl Lang {
+    /// The one 跟随系统 gives where Windows shows itself in `tag`, a language name as `zh-TW` or `en-US`: Simplified
+    /// Chinese for any Chinese, English for every other.
+    pub fn of_windows(tag: &str) -> Lang {
+        if tag.split(['-', '_']).next().is_some_and(|l| l.eq_ignore_ascii_case("zh")) { Lang::Zh } else { Lang::En }
+    }
 }
 
 /// The process's language is English. Simplified Chinese until [`set`].
@@ -300,6 +311,14 @@ mod tests {
         assert_eq!((gap(), with(Lang::En, gap)), ("", " "));
         let put = || sentences(["", "A.", "", "B."]);
         assert_eq!((put(), with(Lang::En, put)), ("A.B.".into(), "A. B.".into()));
+    }
+
+    /// 04's K-442.
+    #[test]
+    fn any_chinese_windows_gives_simplified_chinese_and_every_other_english() {
+        for (tag, lang) in [("en-US", Lang::En), ("zh-CN", Lang::Zh), ("zh-TW", Lang::Zh), ("zh-Hant-HK", Lang::Zh), ("ZH", Lang::Zh), ("ja-JP", Lang::En), ("zha", Lang::En), ("", Lang::En)] {
+            assert_eq!(Lang::of_windows(tag), lang, "{tag}");
+        }
     }
 
     #[test]

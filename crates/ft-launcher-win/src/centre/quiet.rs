@@ -211,6 +211,11 @@ pub fn refresh(now: &QuietNow) {
     });
 }
 
+/// What was said is in the language from before: it goes.
+pub fn language_changed() {
+    say("");
+}
+
 /// The name of the selected row.
 pub fn selected() -> Option<ProgramName> {
     STATE.with(|s| s.borrow().selected.clone())

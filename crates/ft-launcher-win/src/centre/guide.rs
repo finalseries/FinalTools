@@ -281,9 +281,9 @@ mod tests {
     /// The installer names the same plug-ins in the same order, and chooses as many of them.
     #[test]
     fn the_installer_offers_the_same_plugins() {
-        let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../installer/FinalTools.iss")).expect("the installer script");
+        let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../installer/FinalTools.iss")).expect("the installer script").replace("\r\n", "\n");
         for (id, name, _) in PLUGINS {
-            assert!(script.contains(&format!("'{id}'")) && script.contains(name.both()[0]), "{id}");
+            assert!(script.contains(&format!("'{id}'")) && name.both().iter().all(|n| script.contains(&format!("Name={n}\n"))), "{id}");
         }
         let at = |id: &str| script.find(&format!("'{id}'")).unwrap();
         assert!(PLUGINS.windows(2).all(|two| at(two[0].0) < at(two[1].0)));

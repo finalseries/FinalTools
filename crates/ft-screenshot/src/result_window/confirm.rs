@@ -1,10 +1,11 @@
 //! A modeless prompt that locks its own result window and nothing else. The
 //! window procedure records a choice only, and the result reads it after dispatch.
 use super::{window::work_area, Class, Notice, Window};
-use ft_common::wtr;
+use crate::labels::keep;
+use ft_common::{tr, wtr};
 use ft_shot_core::{region::DesktopRect, watch::Choice};
 use windows::{
-    core::{w, Owned, PCWSTR},
+    core::{w, Owned, HSTRING, PCWSTR},
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::*,
@@ -72,6 +73,7 @@ impl Confirm {
             .map_err(oom)?;
             let font;
             let window = Window(h);
+            keep(h, || tr!("文字识别结果", "Recognized text").to_owned());
             let dpi = GetDpiForWindow(h);
             if dpi == 0 {
                 return Err(Notice::OutOfMemory);
@@ -88,11 +90,15 @@ impl Confirm {
             let (x, y) = beside(work, at, width, height);
             SetWindowPos(h, None, x, y, width, height, flags).map_err(oom)?;
             font = super::window::message_font(dpi)?;
-            let child = |id: usize, class, label, style: WINDOW_STYLE, [x, y, w, h_]: [i32; 4]| {
+            let child = |id: usize,
+                         class,
+                         label: fn() -> String,
+                         style: WINDOW_STYLE,
+                         [x, y, w, h_]: [i32; 4]| {
                 let control = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     class,
-                    label,
+                    &HSTRING::from(label()),
                     WS_VISIBLE | WS_CHILD | style,
                     px(x),
                     px(y),
@@ -104,6 +110,7 @@ impl Confirm {
                     None,
                 )
                 .map_err(oom)?;
+                keep(control, label);
                 SendMessageW(control, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
                 Ok::<_, Notice>(control)
             };
@@ -111,24 +118,27 @@ impl Confirm {
             child(
                 100,
                 w!("STATIC"),
-                wtr!(
-                    "舍弃未复制的修改？",
-                    "Discard the changes you have not copied?"
-                ),
+                || {
+                    tr!(
+                        "舍弃未复制的修改？",
+                        "Discard the changes you have not copied?"
+                    )
+                    .to_owned()
+                },
                 WINDOW_STYLE::default(),
                 [18, 20, 284, 36],
             )?;
             child(
                 DISCARD,
                 w!("BUTTON"),
-                wtr!("舍弃", "Discard"),
+                || tr!("舍弃", "Discard").to_owned(),
                 button(BS_PUSHBUTTON),
                 [106, 68, 92, 32],
             )?;
             let cancel = child(
                 CANCEL,
                 w!("BUTTON"),
-                wtr!("取消", "Cancel"),
+                || tr!("取消", "Cancel").to_owned(),
                 button(BS_DEFPUSHBUTTON),
                 [210, 68, 92, 32],
             )?;

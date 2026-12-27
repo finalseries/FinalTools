@@ -587,6 +587,8 @@ pub fn run(opts: Options) -> i32 {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let _apartment = Apartment::enter();
+    // What a start without its settings has to say.
+    crate::language::apply(ft_prefs_core::prefs::UiLanguage::System);
     // 04's PR 3 (7.1): a test build never runs on the real data folder.
     #[cfg(feature = "desktop-tests")]
     if !opts.data_dir_given {
@@ -654,7 +656,8 @@ pub fn run(opts: Options) -> i32 {
         watch
     });
     let Start { mut settings, clip: clip_settings, actions: action_settings, mut prefs, report } = store.cutoff();
-    setup::take_hotkeys(&store, &mut settings, &mut prefs);
+    setup::take_settings(&store, &mut settings, &mut prefs);
+    crate::language::apply(prefs.language);
     setup::take_pins(&store, &mut user, settings.pinned_limit, fresh);
     pr9::start_log(&opts.data_dir, prefs.verbose_log);
     // 04's PR 9: a reset clipboard group removes nothing already recorded until the person confirms it.
@@ -841,6 +844,7 @@ pub fn run(opts: Options) -> i32 {
     plugins::start(opts.update.version, opts.update.dev_build, &opts.data_dir, opts.data_dir_given, h.hwnd);
     plugins::take_setup(&opts.data_dir);
     shot::start(h.hwnd);
+    shot::update_language(lang::current());
     shot_settings::install();
     // The input window's plug-ins were read before the store's start put back or cleared what an unfinished step left:
     // read again once it has. Which are switched off is known only now.
@@ -1067,6 +1071,7 @@ fn apply_prefs(p: Prefs) {
     });
     let (verbose, look) = (p.verbose_log, p.pin_look);
     with(|a| a.prefs = p);
+    language_sync();
     pr9::prefs_changed(verbose);
     dispatch(Event::PinLookChanged(look));
     // 04's REQ-425: the disabled entries as the file now holds them.
@@ -1101,6 +1106,31 @@ fn apply_prefs(p: Prefs) {
         settings::hotkeys_changed(&now);
     }
     refresh_palette();
+    write_test_state();
+}
+
+/// The interface goes over to the language the settings ask for (04's REQ-442), every window that is open too. This
+/// thread is the one that makes the change, so nothing it has put together before is half in either; what a window
+/// keeps of it is written again here, or goes.
+fn language_sync() {
+    let Some((wanted, look)) = with(|a| (a.prefs.language, a.prefs.pin_look)) else { return };
+    if !crate::language::apply(wanted) {
+        return;
+    }
+    let now = lang::current();
+    log(&format!("language: {now:?}"));
+    with(|a| shot::launcher::language_changed(&mut a.session));
+    shot::update_language(now);
+    // Any event has the session follow; this one changes nothing else.
+    dispatch(Event::PinLookChanged(look));
+    plugins::language_changed();
+    cmd_hotkeys_publish();
+    settings::language_changed();
+    notes::language_changed();
+    crate::dialogs::language_changed();
+    drop(info::take_for_summon());
+    gui::refresh();
+    hgui::refresh();
     write_test_state();
 }
 
@@ -1671,8 +1701,8 @@ fn finish_close() {
 
 /// The values the 常规 page shows: 托盘图标 from the preferences, the startup entry read now through the seam.
 fn general_current() -> Option<settings::GeneralNow> {
-    let (tray, startup) = with(|a| (a.prefs.tray, a.startup))?;
-    Some(settings::GeneralNow { tray, startup: read_startup(startup) })
+    let (tray, language, startup) = with(|a| (a.prefs.tray, a.prefs.language, a.startup))?;
+    Some(settings::GeneralNow { tray, language, startup: read_startup(startup) })
 }
 
 /// The startup entry as the system holds it, classified against this executable; approval bytes off the observed
@@ -2008,10 +2038,8 @@ fn replace_settings(
     };
     let (summon_new, history_new) = new_of(&values);
     let order = backup::hotkey_order(summon_now, history_now, summon_new, history_new);
-    let mut lines = String::new();
     if order == HotkeyOrder::Swapped {
         log("settings replace: the summon and history hotkeys are exchanged; both keep the values in effect");
-        lines = backup::text::swapped(&hotkey_text(summon_new), &hotkey_text(history_new));
         for v in &mut values {
             match v {
                 Value::Launcher(s) => s.hotkey = summon_now,
@@ -2078,6 +2106,11 @@ fn replace_settings(
     retry_unavailable("settings replaced");
     if let Some(now) = general_current() {
         settings::general_changed(&now);
+    }
+    // Only now: what was replaced may have changed the language.
+    let mut lines = String::new();
+    if order == HotkeyOrder::Swapped {
+        lines = backup::text::swapped(&hotkey_text(summon_new), &hotkey_text(history_new));
     }
     if let (Some(on), Some(false)) = (autostart, result.autostart) {
         lines = lang::sentences([lines, backup::text::autostart_not_applied(on, why == Some(backup::StartupNotApplied::Disabled))]);
@@ -2369,12 +2402,16 @@ fn general_apply(edit: settings::GeneralEdit, shown: &settings::GeneralNow) -> s
         return GeneralDone::Refused { reason: settings::general::note(&now).1.to_string(), now };
     }
     match edit {
-        GeneralEdit::Tray(on) => {
+        GeneralEdit::Tray(_) | GeneralEdit::Language(_) => {
             let mut seen = seen;
             for attempt in 0..2 {
                 let Some(saved) = with(|a| {
                     let mut p = a.prefs.clone();
-                    p.tray = on;
+                    match edit {
+                        GeneralEdit::Tray(on) => p.tray = on,
+                        GeneralEdit::Language(l) => p.language = l,
+                        GeneralEdit::Autostart(_) => {}
+                    }
                     a.store.save_unless_accepted_since(ft_prefs_core::groups::Value::Preferences(p.clone()), seen).map(|()| p)
                 }) else {
                     return refused(settings::general::text::NOT_SAVED.to_string());
@@ -2383,6 +2420,7 @@ fn general_apply(edit: settings::GeneralEdit, shown: &settings::GeneralNow) -> s
                     Ok(p) => {
                         with(|a| a.prefs = p);
                         tray_sync();
+                        language_sync();
                         break;
                     }
                     Err(crate::storage::SaveRefusal::Stale { now: fresh }) if attempt == 0 => {

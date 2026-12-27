@@ -1,6 +1,6 @@
 //! Deterministic supervision. Times are monotonic milliseconds from the caller.
 //! Each monitor belongs to one host session. Route events only from its current process.
-use ft_common::tr;
+use ft_common::{lang::Lang, tr};
 use crate::{
     annotate::AnnotatePrefs,
     notice::{HostNotice, Notice},
@@ -92,6 +92,9 @@ pub enum Event {
     /// Handle it before any message already in the pipe: a Ready among them
     /// passes them on, followed by the pending Run.
     Recognition(Recognition),
+    /// The language of the interface, at startup and after every change. As
+    /// Recognition, before any message already in the pipe.
+    Interface(Lang),
     /// The process asked for by StartHelper or StartForQuery could not be created.
     LaunchFailed,
     EndPlugin,
@@ -230,6 +233,8 @@ pub struct Monitor {
     annotate_prefs: Option<AnnotatePrefs>,
     /// None until the host has said it.
     recognition: Option<Recognition>,
+    /// None until the host has said it.
+    language: Option<Lang>,
     previous: Option<SaveFolder>,
     process: Process,
     status: Status,
@@ -246,6 +251,7 @@ impl Monitor {
         Self {
             annotate_prefs: None,
             recognition: None,
+            language: None,
             previous: None,
             process: Process::Absent,
             status: if enabled {
@@ -344,6 +350,12 @@ impl Monitor {
                     out.push(Effect::Send(ToHelper::Recognition(prefs.clone())));
                 }
                 self.recognition = Some(prefs);
+            }
+            Event::Interface(language) => {
+                let ready = matches!(&self.process, Process::Live(live) if live.ready);
+                if self.language.replace(language) != Some(language) && ready {
+                    out.push(Effect::Send(ToHelper::Interface { language }));
+                }
             }
             Event::LaunchFailed => {
                 self.spare = false;
@@ -446,6 +458,9 @@ impl Monitor {
                 live.ready = true;
                 live.last_ping = now;
                 // The supervisor drains these effects in order before the pending Run.
+                if let Some(language) = self.language {
+                    out.push(Effect::Send(ToHelper::Interface { language }));
+                }
                 if let Some(prefs) = self.annotate_prefs {
                     out.push(Effect::Send(ToHelper::AnnotatePrefs(prefs)));
                 }

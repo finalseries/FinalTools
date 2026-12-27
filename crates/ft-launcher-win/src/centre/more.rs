@@ -483,6 +483,12 @@ pub fn refresh() {
     }
 }
 
+/// What was said is in the language from before: it goes.
+pub fn language_changed() {
+    let _ = with_live(|l| l.lines.clear());
+    refresh();
+}
+
 fn shows_data() -> bool {
     matches!(shown(), Some(Shown::Data(_)))
 }

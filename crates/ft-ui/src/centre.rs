@@ -994,6 +994,7 @@ impl Centre {
             let id = *id;
             match self.fields.get_mut(&id) {
                 Some(slot) => {
+                    slot.field.update(cx, |f, cx| f.set_placeholder(placeholder, cx));
                     if slot.epoch != *epoch {
                         slot.epoch = *epoch;
                         slot.field.update(cx, |f, cx| f.set_text(value, cx));

@@ -5,7 +5,6 @@
 //! [`NoteHost`]. The window is made hidden once and kept for the life of the program.
 
 use ft_common::lang::Text;
-use ft_common::tr;
 use std::rc::Rc;
 
 use ft_notes_core::desk::Choice;
@@ -33,6 +32,7 @@ pub const DEFAULT_SIZE: (f32, f32) = (960.0, 640.0);
 pub const MIN_SIZE: (f32, f32) = (700.0, 420.0);
 
 const PLACEHOLDER: Text = Text::new("写点什么", "Write something");
+const FOLDER: Text = Text::new("文件夹的名称", "Folder name");
 const MISSING: Text = Text::new("图片不见了，或者已经损坏", "The picture is missing or damaged");
 const SEARCH: Text = Text::new("搜索笔记", "Search notes");
 /// The most UTF-16 units of a folder's name.
@@ -199,6 +199,10 @@ pub trait NotesHost {
     fn event(&self, event: Event);
 }
 
+fn note_texts() -> NoteTexts {
+    NoteTexts { placeholder: PLACEHOLDER.s().into(), missing: MISSING.s().into() }
+}
+
 /// What has the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
@@ -233,14 +237,10 @@ pub struct NotesView {
 
 impl NotesView {
     pub fn new(host: Rc<dyn NotesHost>, window: &mut Window, cx: &mut Context<Self>) -> NotesView {
-        let texts = NoteTexts {
-            placeholder: PLACEHOLDER.s().into(),
-            missing: MISSING.s().into(),
-        };
-        let editor = cx.new(|cx| NoteEditor::new(host.note(), texts, px(BODY_SIZE), cx));
+        let editor = cx.new(|cx| NoteEditor::new(host.note(), note_texts(), px(BODY_SIZE), cx));
         let search = cx.new(|cx| TextField::new(SEARCH.s(), px(crate::bar::FIELD_FONT), cx).tab_stop());
         let name = cx.new(|cx| {
-            TextField::new(tr!("文件夹的名称", "Folder name"), px(draw::FONT), cx)
+            TextField::new(FOLDER.s(), px(draw::FONT), cx)
                 .tab_stop()
                 .limit(NAME_LIMIT)
         });
@@ -288,6 +288,18 @@ impl NotesView {
             backdrop: Backdrop::default(),
             _heard: heard,
         }
+    }
+
+    /// The language of the interface changed (04's REQ-442).
+    fn language_changed(&mut self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.set_texts(note_texts(), cx));
+        for (field, says) in [(&self.search, SEARCH), (&self.name, FOLDER)] {
+            field.update(cx, |f, cx| f.set_placeholder(says.s(), cx));
+        }
+        if let Some((view, _)) = &self.picture {
+            view.update(cx, |v, cx| v.set_missing(MISSING.s(), cx));
+        }
+        cx.notify();
     }
 
     fn focus(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) {
@@ -502,6 +514,11 @@ impl NotesHandle {
     /// Draws the window again: the host's scene changed.
     pub fn refresh(&self) {
         self.act(|_, _, cx| cx.notify());
+    }
+
+    /// The language of the interface changed: the window's own texts are in the new one.
+    pub fn language_changed(&self) {
+        self.act(|view, _, cx| view.language_changed(cx));
     }
 
     /// Whether the system rounds the native window's corners: the edge drawn follows them.

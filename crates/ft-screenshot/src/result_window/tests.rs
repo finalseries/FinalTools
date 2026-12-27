@@ -1020,12 +1020,17 @@ fn nothing_is_taken_from_a_text_that_is_no_longer_there() {
         act(&desk, Act::TakeAll(Find::Mail));
         act(&desk, Act::Take(0..6));
         let state = desk.results.windows[0].state();
-        state.open_menu(Tool::Find, desk.child(0, windows::core::w!("BUTTON"))).unwrap();
+        state
+            .open_menu(Tool::Find, desk.child(0, windows::core::w!("BUTTON")))
+            .unwrap();
     });
     desk.poll();
     assert!(desk.taken().is_empty());
     let notices = desk.notices();
-    assert!(notices.len() >= 3 && notices.iter().all(|n| *n == Notice::OutOfMemory), "{notices:?}");
+    assert!(
+        notices.len() >= 3 && notices.iter().all(|n| *n == Notice::OutOfMemory),
+        "{notices:?}"
+    );
 }
 
 #[test]
@@ -1133,7 +1138,11 @@ fn each_window_keeps_its_own_size_of_the_text() {
             _ => None,
         });
         sizes.unwrap().into_iter().find_map(|e| match e {
-            Entry::Item { act: Act::Size(size), checked: true, .. } => Some(size),
+            Entry::Item {
+                act: Act::Size(size),
+                checked: true,
+                ..
+            } => Some(size),
             _ => None,
         })
     };
@@ -1141,7 +1150,13 @@ fn each_window_keeps_its_own_size_of_the_text() {
         let font = send(desk.child(1, windows::core::w!("EDIT")), WM_GETFONT, 0, 0);
         let mut of = LOGFONTW::default();
         let size = size_of::<LOGFONTW>() as i32;
-        unsafe { GetObjectW(HGDIOBJ(font as *mut _), size, Some(std::ptr::from_mut(&mut of).cast())) };
+        unsafe {
+            GetObjectW(
+                HGDIOBJ(font as *mut _),
+                size,
+                Some(std::ptr::from_mut(&mut of).cast()),
+            )
+        };
         of.lfHeight
     };
     let (size, before) = (desk.results.prefs().size, height());
@@ -1163,7 +1178,9 @@ fn each_window_switches_its_own_picture_and_marks() {
     let checked = |i: usize| {
         let entries = desk.results.windows[i].state().entries(Tool::Settings);
         let find = |what: Act| {
-            entries.iter().any(|e| matches!(e, Entry::Item { act, checked: true, .. } if *act == what))
+            entries
+                .iter()
+                .any(|e| matches!(e, Entry::Item { act, checked: true, .. } if *act == what))
         };
         (find(Act::Picture), find(Act::Marks))
     };
@@ -1172,18 +1189,28 @@ fn each_window_switches_its_own_picture_and_marks() {
         (prefs.picture, prefs.marks)
     };
     do_(0, Act::Picture);
-    assert_eq!((checked(0), checked(1), prefs()), ((false, false), (true, false), (false, false)));
+    assert_eq!(
+        (checked(0), checked(1), prefs()),
+        ((false, false), (true, false), (false, false))
+    );
     do_(1, Act::Picture);
     assert_eq!((checked(1), prefs()), ((false, false), (false, false)));
     do_(0, Act::Picture);
     do_(0, Act::Marks);
-    assert_eq!((checked(0), checked(1), prefs()), ((true, true), (false, false), (true, true)));
+    assert_eq!(
+        (checked(0), checked(1), prefs()),
+        ((true, true), (false, false), (true, true))
+    );
     // The settings have the picture, this window does not.
     do_(1, Act::Marks);
     assert_eq!((checked(1), prefs()), ((true, true), (true, true)));
     do_(1, Act::Picture);
     do_(1, Act::Marks);
-    assert_eq!((checked(1), prefs()), ((true, true), (true, true)), "marks nobody saw come with the picture");
+    assert_eq!(
+        (checked(1), prefs()),
+        ((true, true), (true, true)),
+        "marks nobody saw come with the picture"
+    );
 }
 
 /// Another window changed the settings while the picture was being read.
@@ -1196,7 +1223,16 @@ fn a_result_knows_the_language_that_was_asked_for() {
     desk.results.set_prefs(prefs);
     desk.add("CD");
     let state = desk.results.windows[1].state();
-    let chosen = |e: &Entry| matches!(e, Entry::Item { act: Act::Language(None), checked: true, .. });
+    let chosen = |e: &Entry| {
+        matches!(
+            e,
+            Entry::Item {
+                act: Act::Language(None),
+                checked: true,
+                ..
+            }
+        )
+    };
     assert!(state.entries(Tool::Language).iter().any(chosen));
     state.act(Act::KeepLanguage);
     assert_eq!(desk.results.prefs().language, None);
@@ -1222,7 +1258,10 @@ fn a_text_that_cannot_be_shown_changes_nothing() {
     assert!(text(edit) == "AB\r\nCD" && desk.taken().is_empty());
     assert!(desk.notices().iter().all(|n| *n == Notice::OutOfMemory));
     let state = desk.results.windows[0].state();
-    assert_eq!((state.used.borrow().as_str(), state.layout_used.get()), ("zh-Hans-CN", Layout::Lines));
+    assert_eq!(
+        (state.used.borrow().as_str(), state.layout_used.get()),
+        ("zh-Hans-CN", Layout::Lines)
+    );
     assert_eq!(*state.wanted.borrow(), None);
     // The page is still the one of the text.
     act(&desk, Act::Layout(Layout::OneLine));
@@ -1236,9 +1275,15 @@ fn a_high_contrast_theme_has_only_the_colours_of_the_system() {
     assert_eq!(system.quiet, system.text);
     // Each kind of ground has its own colour for text, and only that one is
     // sure to be seen on it.
-    use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_BTNTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT};
+    use windows::Win32::Graphics::Gdi::{
+        GetSysColor, COLOR_BTNTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
+    };
     let of = |index| unsafe { GetSysColor(index) };
-    let pairs = [(system.text, COLOR_BTNTEXT), (system.written, COLOR_WINDOWTEXT), (system.field, COLOR_WINDOW)];
+    let pairs = [
+        (system.text, COLOR_BTNTEXT),
+        (system.written, COLOR_WINDOWTEXT),
+        (system.field, COLOR_WINDOW),
+    ];
     for (own, index) in pairs {
         assert_eq!(super::theme::colour(own).0, of(index));
     }
@@ -1255,4 +1300,30 @@ fn every_tool_has_a_menu() {
     for tool in Tool::ALL {
         assert!(!state.entries(tool).is_empty(), "{tool:?}");
     }
+}
+
+/// 04's REQ-442: an open window goes along with the language, and what was
+/// typed stays.
+#[test]
+fn an_open_window_and_its_prompt_change_their_language() {
+    let _guard = native();
+    let desk = Desk::new("AB CD\r\nEF");
+    let (frame, edit) = (desk.frame(0), desk.edit());
+    type_(edit, "x");
+    let prompt = Confirm::open(frame, false).unwrap();
+    let discard = unsafe { GetDlgItem(Some(prompt.hwnd()), DISCARD as i32) }.unwrap();
+    let seen = || [frame, desk.button(), prompt.hwnd(), discard].map(text);
+    let chinese = ["文字识别结果", "复制", "文字识别结果", "舍弃"];
+    assert_eq!(seen(), chinese);
+    ft_common::lang::with(ft_common::lang::Lang::En, || {
+        crate::labels::renew();
+        assert_eq!(
+            seen(),
+            ["Recognized text", "Copy", "Recognized text", "Discard"]
+        );
+        assert_eq!(status(&desk), "7 characters · 2 lines · 中文");
+        assert!(text(edit) == "xAB CD\r\nEF");
+    });
+    crate::labels::renew();
+    assert_eq!(seen(), chinese);
 }

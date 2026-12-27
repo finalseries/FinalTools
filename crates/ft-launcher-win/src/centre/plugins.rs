@@ -391,6 +391,12 @@ pub fn refresh() {
     settle();
 }
 
+/// What was said is in the language from before: it goes.
+pub fn language_changed() {
+    with_live(|l| l.keywords_line.clear());
+    refresh();
+}
+
 /// The app's values as they stand now. A step begun, or one that came to something else, is news.
 fn take(l: &mut Live, now: PluginsNow) {
     if now.busy_plugin.is_some() || now.outcome != l.now.outcome {

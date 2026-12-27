@@ -1384,3 +1384,27 @@ behaves*? Then it is a setting.
   token does. 退出登录 is at once here, and says so when the site could not be told. A test build reaches only a loopback
   address (`account-test.txt`) and opens no browser. The spec has it as REQ-438 (定稿 2, which resolved
   the question it came with).
+
+## 17. The language of the interface (REQ-442, 2026-12-27)
+
+| Part | Where | What |
+| --- | --- | --- |
+| The texts | `ft_common::lang` | `Text::new(zh, en)` for a text with a name, `tr!` and `trf!` where it is used. Both languages stand side by side in the source; there is no file of translations |
+| The setting | `ft_prefs_core::prefs::UiLanguage` | `language` in `preferences.json`: `system` (the default), `zh-CN` or `en` |
+| What Windows shows | `ft-launcher-win/src/language.rs` | `GetUserPreferredUILanguages`, read once: a Windows that changes its language signs the person out |
+| The change | `language_sync` in `ft-launcher-win/src/app.rs` | Called where the settings are applied, so an import and 恢复默认 change it as the row on 常规 does |
+| The check | `crates/ft-common/tests/texts.rs` | Reads the sources: a text in one language only, or Chinese left in the English, fails |
+
+- **One thread, one language.** A thread keeps the language of its first text until it asks again (`lang::follow`), so a
+  sentence made of parts never mixes two. The window's thread changes with the setting; a worker that lives on follows
+  between two jobs.
+- **Texts are made as they are drawn.** What is kept is what happened, not its sentence, so an open window has no words of
+  the other language after the change. What was already said stays as it was said: a notice that is up, a prompt that is open,
+  and the log, which is Chinese in either language.
+- **Nothing typed is lost.** The fields keep their text; only their placeholders change.
+- **What finds a thing does not change.** Names, aliases and pinyin of both languages find it in either, and pins and
+  use counts go by its id.
+- **The names of fixed places** (全部笔记, 未分类, 最近删除) are refused in both languages for a new folder. A folder that
+  had such a name before is kept and shown as it is.
+- **The screenshot program** is a process of its own. It gets the language as it starts and again with each change.
+- **Not translated:** the names of apps and files, what the person wrote, Windows' own dialogs and errors, and what a plug-in says.

@@ -236,6 +236,12 @@ pub fn standing_changed() {
     }
 }
 
+/// What was said is in the language from before: it goes, and what is being recorded or typed stays.
+pub fn language_changed() {
+    WARNING.with(|w| w.take());
+    pull();
+}
+
 pub fn refresh() {
     pull();
     if super::shows(super::PageId::Screenshot) {
