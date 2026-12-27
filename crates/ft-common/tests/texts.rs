@@ -37,7 +37,7 @@ const NOT_SHOWN: &[&str] = &[
 ];
 
 fn han(s: &str) -> bool {
-    s.chars().any(|c| matches!(c, '\u{3400}'..='\u{9fff}'))
+    s.chars().any(|c| matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}'))
 }
 
 /// Han, or punctuation that only stands in Chinese text.
@@ -197,6 +197,15 @@ fn arguments(of: &[Piece]) -> Vec<&[Piece]> {
     of.split(|p| p.is(',')).filter(|a| !a.is_empty()).collect()
 }
 
+/// What a literal says that stands alone, in brackets of its own or not.
+fn alone(of: &[Piece]) -> Option<(&str, usize)> {
+    match of {
+        [Piece::Text { says, line }] => Some((says, *line)),
+        [Piece::Group(inner)] => alone(inner),
+        _ => None,
+    }
+}
+
 /// `zh: (..)` or `en: (..)`: what is in its brackets.
 fn of_language<'a>(argument: &'a [Piece], name: &str) -> Option<&'a [Piece]> {
     match argument {
@@ -226,10 +235,12 @@ impl Scan {
         self.read(zh, Reader::Chinese);
         self.read(en, Reader::English);
         // What stands between two texts, a comma say, may be nothing in Chinese.
-        if let ([Piece::Text { says: zh, line }], [Piece::Text { says: en, .. }]) = (zh, en) {
-            if if zh.trim().is_empty() { en.chars().any(char::is_alphanumeric) } else { en.trim().is_empty() } {
-                self.wrong.push((*line, zh.clone()));
-            }
+        let blank = |s: &str| s.trim().is_empty();
+        match (alone(zh), alone(en)) {
+            (Some((zh, line)), Some((en, _))) if if blank(zh) { en.chars().any(char::is_alphanumeric) } else { blank(en) } => self.wrong.push((line, zh.to_string())),
+            // A value on one side says something: beside it nothing is no text.
+            (None, Some((nothing, line))) | (Some((nothing, line)), None) if blank(nothing) => self.wrong.push((line, nothing.to_string())),
+            _ => {}
         }
     }
 
@@ -249,7 +260,12 @@ impl Scan {
                 self.read(&zh[first(zh).len()..], Reader::Chinese);
                 self.read(&en[first(en).len()..], Reader::English);
             }
-            ("tr", 3, [zh, en]) | ("new", 5, [zh, en]) => self.both(zh, en),
+            // There are two; more, where one has a comma outside of brackets, as in `::<A, B>`. Which of them it is in is
+            // not looked for: what is between counts as English, so no Chinese hides there.
+            ("tr", 3, [zh, between @ .., en]) | ("new", 5, [zh, between @ .., en]) => {
+                self.both(zh, en);
+                between.iter().for_each(|b| self.read(b, Reader::English));
+            }
             // What follows the two is in the English as well.
             ("trf", 3, [zh, en, values @ ..]) => {
                 self.both(zh, en);
@@ -356,6 +372,9 @@ fn what_the_english_reads_is_told_from_what_the_chinese_does() {
     assert_eq!(lines("trf!(\"保存{}\", \"Save{}\", \"。\");\ntrf!(zh: (\"一{}\", \"。\"), en: (\"one{}\", \"。\"));\na(\"。\")"), [1, 2], "punctuation in the English");
     assert_eq!(lines("trf!(\"一{}\", \"one{}\", '。');\ntrf!(\"一{}\", \"one{}\", '\\u{4e00}');\ntrf!(zh: (\"一{}\", '。'), en: (\"one{}\", '\\''));\n('一', '\\u{9fff}')"), [1, 2], "a character");
     assert_eq!(lines("tr!(name, \"。\");\ntr!(a.name(1, 2), if b { \"one\" } else { \"二\" });\ntr!(\"一\", ONE);\nText::new(NAME, \"二\")"), [1, 2, 4], "one of the two is no string");
+    assert_eq!(lines("tr!(a::<B<u8, u8>>(), \"。\");\ntr!(\"一\", a::<u8, u8>(\"二\"));\ntr!(a::<u8, u8>(), \"one\")"), [1, 2], "a comma outside of brackets");
+    assert_eq!(lines("tr!(\"保存\", (\"\"));\ntr!((\"保存\"), {\" \"});\ntr!((\"\"), \"Save\");\ntr!(name, \"\");\ntr!((\"一\"), (\"one\"))"), [1, 2, 3, 4], "nothing, in brackets");
+    assert_eq!(lines("tr!(\"吉\", \"\u{20bb7}\");\ntr!(\"吉\", \"\\u{20bb7}\");\na(\"\u{20bb7}\");\na(\"\u{f900}\")"), [1, 2, 3, 4], "rare Han");
     let spoken = "trf!(zh: (\"一\"), en: (concat!(\"one\")));\nlet label = \"二\";\ntrf!(zh: (\"三\"), en: (\"three\"))";
     assert_eq!(lines(spoken), [2], "the English of another text is not taken");
     assert_eq!(lines("tr![\"一\", \"one\"]; tr! { \"一\", \"one\" }; trf![\"一\", \"one\"]; trf! { zh: (\"一\"), en: (\"one\"), }"), [0; 0], "any brackets");

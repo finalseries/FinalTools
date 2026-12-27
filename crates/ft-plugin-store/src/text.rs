@@ -228,7 +228,8 @@ pub fn updated_all(done: &[(String, Version)], failed: &[(String, String)], apar
         }
     }
     for (why, names) in reasons {
-        let why = why.trim_end_matches(['。', '.']);
+        // The sentence ends after it. A “..” at its end is what it is about.
+        let why = tr!(why.trim_end_matches('。'), why.strip_suffix('.').filter(|w| !w.ends_with('.')).unwrap_or(why));
         out.push(trf!("{names}没有更新：{why}。", "Not updated: {names} ({why})."));
     }
     if !apart.is_empty() {
@@ -311,11 +312,13 @@ mod tests {
         assert_eq!(updated_all(&[(a(), v), (b(), v)], &[], &[]), "已更新：「A」0.1.0、「B」0.1.0。");
         assert_eq!(updated_all(&[(a(), v)], &[(b(), DOWNLOAD_FAILED.into()), (c(), DOWNLOAD_FAILED.into())], &[]), "已更新：「A」0.1.0。「B」「C」没有更新：下载插件包失败。");
         assert_eq!(updated_all(&[], &[(a(), "x".into()), (b(), "y".into())], &[c()]), "「A」没有更新：x。「B」没有更新：y。「C」需要选中后单独更新。");
+        assert_eq!(updated_all(&[], &[(a(), "路径不能是 ..".into())], &[]), "「A」没有更新：路径不能是 ..。", "no end of a sentence");
         ft_common::lang::with(ft_common::lang::Lang::En, || {
             assert_eq!(
                 updated_all(&[(a(), v)], &[(b(), DOWNLOAD_FAILED.into()), (c(), DOWNLOAD_FAILED.into())], &["D".into(), "E".into()]),
                 "Updated: “A” 0.1.0. Not updated: “B”, “C” (The plug-in package could not be downloaded). To update separately, select: “D”, “E”."
             );
+            assert_eq!(updated_all(&[], &[(a(), "The path cannot be ..".into())], &[]), "Not updated: “A” (The path cannot be ..).");
             assert_eq!(updated_all(&[], &[], &["D".into()]), "To update separately, select: “D”.");
             assert_eq!((updated_all(&[(a(), v)], &[], &[]), listed(1, 180)), ("Updated: “A” 0.1.0.".into(), "1 plug-in · updated 3 min ago".into()));
             assert_eq!(day("2026-12-04"), "2026-12-04");
