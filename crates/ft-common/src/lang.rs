@@ -184,8 +184,23 @@ pub fn count(n: impl TryInto<u64> + fmt::Display + Copy, one: &str, many: &str) 
     format!("{n} {}", if n.try_into().is_ok_and(|n| n == 1) { one } else { many })
 }
 
+/// Whether there is nothing but white space.
 const fn blank(s: &str) -> bool {
-    s.as_bytes().trim_ascii().is_empty()
+    let (s, mut i) = (s.as_bytes(), 0);
+    while i < s.len() {
+        // White space takes three bytes at most.
+        let (c, length) = match s[i] {
+            b @ ..0x80 => (b as u32, 1),
+            b @ ..0xe0 => ((b as u32 & 0x1f) << 6 | s[i + 1] as u32 & 0x3f, 2),
+            b @ ..0xf0 => ((b as u32 & 0xf) << 12 | (s[i + 1] as u32 & 0x3f) << 6 | s[i + 2] as u32 & 0x3f, 3),
+            _ => return false,
+        };
+        match char::from_u32(c) {
+            Some(c) if c.is_whitespace() => i += length,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Whether neither language of a text is left out. Only what stands between two texts, a space say, may be nothing in
@@ -259,10 +274,10 @@ mod tests {
 
     #[test]
     fn a_text_with_a_language_left_out_is_none() {
-        for (zh, en) in [("保存", ""), ("保存", " \n"), ("", "Save"), (" ", "{}")] {
+        for (zh, en) in [("保存", ""), ("保存", " \n"), ("", "Save"), (" ", "{}"), ("保存", "\u{a0}"), ("\u{3000}\t", "Save"), ("保存", "\u{2003}")] {
             assert!(!in_both(zh, en), "{zh:?} {en:?}");
         }
-        for (zh, en) in [("保存", "Save"), ("", " "), ("", ", "), ("", ""), ("{}", "{}")] {
+        for (zh, en) in [("保存", "Save"), ("", " "), ("", ", "), ("", ""), ("{}", "{}"), ("é", "…"), ("\u{20000}", "\u{1f600}")] {
             assert!(in_both(zh, en), "{zh:?} {en:?}");
         }
     }

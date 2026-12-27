@@ -38,6 +38,9 @@ const NOT_SHOWN: &[&str] = &[
     "ft-launcher-core/src/system_names.rs",
 ];
 
+/// 04's REQ-442 has these the same in both languages: the name of a file.
+const IN_BOTH: &[&str] = &["截圖 {:04}{:02}{:02}-{:02}{:02}{:02}"];
+
 fn han(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}'))
 }
@@ -210,20 +213,19 @@ fn of_language<'a>(argument: &'a [Piece], name: &str) -> Option<&'a [Piece]> {
 
 /// Whether an attribute leaves what it is on to the tests: `cfg(test)`, `cfg(all(test, ..))` or `test`.
 fn only_tests(attribute: &[Piece]) -> bool {
+    let test = |of: &[Piece]| matches!(of, [one] if one.named("test"));
     match attribute {
-        [test] => test.named("test"),
-        [cfg, Piece::Group('(', when)] if cfg.named("cfg") => match &when[..] {
-            [only] => only.named("test"),
-            [all, Piece::Group('(', of)] => all.named("all") && arguments(of).iter().any(|a| matches!(a, [one] if one.named("test"))),
+        [cfg, Piece::Group('(', when)] if cfg.named("cfg") => match arguments(when)[..] {
+            [[all, Piece::Group('(', of)]] => all.named("all") && arguments(of).into_iter().any(test),
+            [only] => test(only),
             _ => false,
         },
-        _ => false,
+        _ => test(attribute),
     }
 }
 
-/// How many pieces at the start of `at` are an item that only the tests have: the attribute, what else is said of the
-/// item, and the item to its end. What is no item, a field say, is read like the rest. `#![cfg(test)]` stands in what it
-/// is about, so all that follows is that.
+/// How many pieces at the start of `at` only the tests have: the attribute, what else is said of the thing it is on, and
+/// that to its end, whatever it is. `#![cfg(test)]` stands in what it is about, so all that follows is that.
 fn tests(at: &[Piece]) -> Option<usize> {
     match at {
         [hash, bang, Piece::Group('[', attribute), ..] if hash.is('#') && bang.is('!') && only_tests(attribute) => return Some(at.len()),
@@ -231,27 +233,24 @@ fn tests(at: &[Piece]) -> Option<usize> {
         _ => return None,
     }
     let mut i = 2;
-    while let [hash, Piece::Group('[', _), ..] = &at[i..] {
-        if !hash.is('#') {
-            break;
-        }
+    while matches!(&at[i..], [hash, Piece::Group('[', _), ..] if hash.is('#')) {
         i += 2;
     }
-    if at.get(i)?.named("pub") {
+    if at.get(i).is_some_and(|p| p.named("pub")) {
         i += if matches!(at.get(i + 1), Some(Piece::Group('(', _))) { 2 } else { 1 };
     }
-    // `const fn`, `unsafe impl`, `extern "C" fn`: the item is said by a later word.
-    let first = i;
-    while matches!(at.get(i), Some(Piece::Text { .. })) || ["const", "async", "unsafe", "extern"].iter().any(|w| at.get(i).is_some_and(|p| p.named(w))) {
-        i += 1;
-    }
-    let braced = ["mod", "fn", "impl", "struct", "enum", "trait", "macro_rules"].iter().any(|w| at.get(i).is_some_and(|p| p.named(w)));
-    let ended = ["const", "static", "use", "type"].iter().any(|w| at[first].named(w));
-    if !braced && !ended {
-        return None;
-    }
-    let end = at[i..].iter().position(|p| p.is(';') || braced && matches!(p, Piece::Group('{', _)))?;
-    Some(i + end + 1)
+    let named = |p: &Piece, words: &[&str]| words.iter().any(|w| p.named(w));
+    // `const fn`, `unsafe impl`, `extern "C" fn`: a later word says what it is.
+    let kind = at[i..].iter().find(|p| !matches!(p, Piece::Text { .. }) && !named(p, &["const", "async", "unsafe", "extern"]));
+    let ends: fn(&Piece) -> bool = if kind.is_some_and(|p| named(p, &["mod", "fn", "impl", "struct", "enum", "trait"])) {
+        |p| p.is(';') || matches!(p, Piece::Group('{', _))
+    } else if at.get(i).is_some_and(|p| named(p, &["const", "static", "use", "type", "let"])) {
+        |p| p.is(';')
+    } else {
+        // A field, an arm, a call of a macro.
+        |p| p.is(';') || p.is(',') || matches!(p, Piece::Group('{', _))
+    };
+    Some(at[i..].iter().position(ends).map_or(at.len(), |end| i + end + 1))
 }
 
 impl Scan {
@@ -301,6 +300,7 @@ impl Scan {
                 continue;
             }
             match &of[i..] {
+                [Piece::Text { says, .. }, ..] if IN_BOTH.contains(&says.as_str()) => {}
                 // A macro that makes a table takes the two at the end of its row.
                 [before, zh @ Piece::Text { .. }, comma, en @ Piece::Text { .. }, end, ..] if before.is(',') && comma.is(',') && end.is(';') => {
                     self.both(std::slice::from_ref(zh), std::slice::from_ref(en));
@@ -385,6 +385,8 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("#![cfg(test)]\nconst A: &str = \"一\";"), [0; 0], "a file for the tests");
     assert_eq!(lines("mod a {\n#![allow(dead_code)]\n#![cfg(all(test, windows))]\n\"一\"\n}\n\"二\";\nmod b {\n#![cfg(windows)]\n\"三\"\n}"), [6, 9], "a module that says so itself");
     assert_eq!(lines("#[cfg(test)]\nmacro_rules! a { () => { \"一\" } }\n\"二\";\n#[cfg(test)]\nmacro_rules! b ( () => { \"三\" } );\n\"四\""), [3, 6], "a macro for the tests");
+    assert_eq!(lines("#[cfg(test,)]\nfn a() { \"一\" }\n#[cfg(all(windows, test,),)]\nfn b() { \"二\" }\n\"三\""), [5], "a comma at the end");
+    assert_eq!(lines("#[cfg(test)]\na!(\"一\");\n#[cfg(test)]\nb::a! { \"二\" }\nc!(\"三\");\nd {\n#[cfg(test)]\ne: \"四\",\nf: \"五\"\n}"), [5, 9], "a call of a macro, and a field");
 }
 
 #[test]
