@@ -439,6 +439,9 @@ fn content_actions_are_found_by_their_names() {
     ];
     for (action, display, english, traditional) in cases {
         assert_eq!(action.display(), display);
+        for lang in [Lang::Zh, Lang::En] {
+            with(lang, || assert_eq!(action.names()[0], action.display(), "{lang:?}"));
+        }
         let names = action.names();
         for name in [display, english, traditional] {
             assert!(names.iter().any(|n| n == name), "{display}: {name}");

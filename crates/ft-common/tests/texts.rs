@@ -92,10 +92,12 @@ fn read(written: &str) -> String {
     out
 }
 
-/// The string literals outside comments.
+/// The string literals outside comments and modules of tests.
 fn literals(source: &str) -> Vec<Literal> {
     let s: Vec<char> = source.chars().collect();
     let (mut i, mut line, mut code, mut found, mut depth) = (0, 1, String::new(), Vec::<Literal>::new(), 0usize);
+    // How many `{` are open, and at how many the module of tests we are in began.
+    let (mut braces, mut tests) = (0usize, None::<usize>);
     while i < s.len() {
         let next = s.get(i + 1).copied();
         match s[i] {
@@ -137,20 +139,34 @@ fn literals(source: &str) -> Vec<Literal> {
                     to += if s[to] == '\\' && !raw { 2 } else { 1 };
                 }
                 let written: String = s[from..to.min(s.len())].iter().collect();
+                let at = line;
+                line += written.matches('\n').count();
+                i = to + hashes + 1;
+                if tests.is_some() {
+                    continue;
+                }
                 if let Some(last) = found.last_mut() {
                     last.after = std::mem::take(&mut code);
                 }
                 let before = found.last().map_or_else(|| std::mem::take(&mut code), |l| l.after.clone());
-                let at = line;
-                line += written.matches('\n').count();
                 found.push(Literal { text: if raw { written } else { read(&written) }, line: at, before, after: String::new(), depth });
-                i = to + hashes;
+                continue;
             }
             c => {
                 line += usize::from(c == '\n');
                 match c {
                     '(' => depth += 1,
                     ')' => depth = depth.saturating_sub(1),
+                    '{' => {
+                        if tests.is_none() && starts_tests(&code) {
+                            tests = Some(braces);
+                        }
+                        braces += 1;
+                    }
+                    '}' => {
+                        braces = braces.saturating_sub(1);
+                        tests = tests.filter(|at| *at != braces);
+                    }
                     _ => {}
                 }
                 if !c.is_whitespace() {
@@ -166,19 +182,12 @@ fn literals(source: &str) -> Vec<Literal> {
     found
 }
 
-/// The source with every module of tests blank, its lines kept. Such a module ends at the first `}` that starts a line.
-fn without_tests(source: &str) -> String {
-    let (mut out, mut rest) = (String::new(), source);
-    while let Some(at) = rest.match_indices("#[cfg(test)]\n").filter(|(i, _)| *i == 0 || rest[..*i].ends_with('\n')).map(|(i, mark)| i + mark.len()).find(|&i| {
-        let head = rest[i..].lines().next().unwrap_or_default();
-        head.contains("mod ") && head.ends_with('{')
-    }) {
-        let end = rest[at..].find("\n}\n").map_or(rest.len(), |i| at + i + 2);
-        out.push_str(&rest[..at]);
-        out.extend(rest[at..end].matches('\n'));
-        rest = &rest[end..];
-    }
-    out + rest
+/// The code just before a `{` starts a module of tests.
+fn starts_tests(code: &str) -> bool {
+    code.rsplit_once("#[cfg(test)]").is_some_and(|(_, head)| {
+        let head = head.strip_prefix("pub").map_or(head, |h| h.split_once(')').map_or(h, |(_, h)| h));
+        head.starts_with("mod") && head.chars().all(|c| c.is_alphanumeric() || c == '_')
+    })
 }
 
 /// What a text in both languages is written in: its Chinese comes first, its English next.
@@ -186,8 +195,10 @@ const PAIRS: &[&str] = &["tr!(", "trf!(", "Text::new("];
 
 /// The texts of one file that miss a language, with their lines. With `alone`, Chinese outside of a text is allowed.
 fn one_sided(source: &str, alone: bool) -> Vec<(usize, String)> {
-    let all = literals(&without_tests(source));
+    let all = literals(source);
     let mut out = Vec::new();
+    // Up to here the literals are values of a Chinese text, whose English has its own.
+    let mut values = 0;
     for (i, l) in all.iter().enumerate() {
         let next = all.get(i + 1).filter(|_| l.after == ",");
         // The same in both languages, so it is the English too.
@@ -201,10 +212,12 @@ fn one_sided(source: &str, alone: bool) -> Vec<(usize, String)> {
         let (text, english) = if PAIRS.iter().any(|p| l.before.ends_with(p)) {
             (true, next)
         } else if l.before.ends_with("trf!(zh:(") {
-            (true, all[i + 1..].iter().find(|n| n.depth == l.depth && n.before.ends_with("en:(")))
+            let en = (i + 1..all.len()).find(|n| all[*n].depth == l.depth && all[*n].before.ends_with("en:("));
+            values = en.unwrap_or(values);
+            (true, en.map(|n| &all[n]))
         } else {
             let row = next.filter(|e| l.before.ends_with(',') && e.after.starts_with(';'));
-            (row.is_some() || !alone, row)
+            (row.is_some() || !(alone || i < values), row)
         };
         let blank = |s: &str| s.trim().is_empty();
         let whole = match english {
@@ -266,6 +279,8 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("Text::new(\"\", \"Save\"); tr!(\" \", \"Save\"); tr!(\"\", \" \")"), [1, 1], "the Chinese is empty");
     assert_eq!(lines("x(\"one\");\n#[cfg(test)]\nmod tests {\n\"一\";\n}\n\"二\""), [6], "after the tests");
     assert_eq!(lines("#[cfg(test)]\nmod tests {\n\"一\";\n}\n\"二\""), [5], "tests at the start");
+    assert_eq!(lines("#[cfg(test)]\npub(crate) mod a_tests {\nif x { \"一\" } else { '}' }\n} // mod tests\n\"二\";\nfn b() {}"), [5], "their end has a comment");
+    assert_eq!(lines("trf!(zh: (\"{}个\", if one { \"一\" } else { \"两\" }), en: (\"{}\", if one { \"One\" } else { \"Two\" })); a(\"三\")"), [1], "values of the Chinese");
     assert_eq!(lines("trf!(zh: (\"一{}\", trf!(zh: (\"二\"), en: (\"two\"))), en: (\"\"))"), [1], "the English of a text within");
 }
 
