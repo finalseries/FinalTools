@@ -259,6 +259,8 @@ enum Step {
     Superseded,
     /// Kept to try again.
     Retry,
+    /// Like Retry, but a handle may be blocking the replacement of userdata.json.
+    UserDataBlocked,
 }
 
 /// What the load found.
@@ -300,7 +302,7 @@ impl Store {
         let files = Arc::new(Mutex::new(Files::new()));
         let (inner, held) = (shared.clone(), files.clone());
         let folder = dir.to_path_buf();
-        let thread = std::thread::Builder::new().name("writer".into()).spawn(move || writer(&folder, &inner, &held))?;
+        let thread = std::thread::Builder::new().name("writer".into()).spawn(move || writer(&folder, &inner, &held, std::thread::sleep))?;
         Ok(Store { dir: dir.to_path_buf(), shared, files, thread: Some(thread) })
     }
 
@@ -1195,7 +1197,13 @@ fn run_one(dir: &Path, f: &mut Files, shared: &Shared, name: &'static str, snaps
                 Ok(()) => Step::Written,
                 Err(e) => {
                     log(&format!("write {name} failed: {e}; kept to try again"));
-                    Step::Retry
+                    // Replacing a file opened without delete sharing can give ERROR_ACCESS_DENIED
+                    // as well as ERROR_SHARING_VIOLATION or ERROR_LOCK_VIOLATION.
+                    if matches!(e.raw_os_error(), Some(5 | 32 | 33)) {
+                        Step::UserDataBlocked
+                    } else {
+                        Step::Retry
+                    }
                 }
             }
         }
@@ -1205,8 +1213,7 @@ fn run_one(dir: &Path, f: &mut Files, shared: &Shared, name: &'static str, snaps
 
 /// What one batch did.
 struct Round {
-    /// Each snapshot's result; the unit tests read it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Each snapshot's result.
     steps: Vec<(&'static str, Step)>,
     failed: bool,
     stop: bool,
@@ -1238,7 +1245,7 @@ fn batch(dir: &Path, shared: &Shared, files: &Mutex<Files>) -> Round {
                 }
             }
             Step::Superseded => {}
-            Step::Retry => failed.push((name, snapshot)),
+            Step::Retry | Step::UserDataBlocked => failed.push((name, snapshot)),
         }
         steps.push((name, done));
     }
@@ -1288,7 +1295,7 @@ fn last_try(dir: &Path, shared: &Shared, files: &Mutex<Files>) -> Vec<(&'static 
         match done {
             Step::Written | Step::KeptThenWritten => wrote.push(name),
             Step::Superseded => {}
-            Step::Retry => {
+            Step::Retry | Step::UserDataBlocked => {
                 log(&format!("write {name} failed at shutdown; the change is lost"));
                 lost = true;
             }
@@ -1312,7 +1319,7 @@ fn last_try(dir: &Path, shared: &Shared, files: &Mutex<Files>) -> Vec<(&'static 
     steps
 }
 
-fn writer(dir: &Path, shared: &Shared, files: &Mutex<Files>) {
+fn writer(dir: &Path, shared: &Shared, files: &Mutex<Files>, shutdown_wait: impl FnOnce(Duration)) {
     let mut retry: Option<Duration> = None;
     loop {
         {
@@ -1328,6 +1335,10 @@ fn writer(dir: &Path, shared: &Shared, files: &Mutex<Files>) {
         let round = batch(dir, shared, files);
         if round.stop {
             if round.failed {
+                // Give a short-lived handle time to close outside both locks. Never delay a group's last try.
+                if round.steps.contains(&(USER_DATA_FILE, Step::UserDataBlocked)) && !round.steps.iter().any(|&(_, step)| step == Step::Retry) {
+                    shutdown_wait(Duration::from_millis(50));
+                }
                 last_try(dir, shared, files);
             }
             return;
@@ -1575,7 +1586,7 @@ mod tests {
             /// The real writer loop on its own thread.
             fn spawn_writer(&self) -> JoinHandle<()> {
                 let (dir, shared, files) = (self.dir.clone(), self.shared.clone(), self.files.clone());
-                std::thread::spawn(move || writer(&dir, &shared, &files))
+                std::thread::spawn(move || writer(&dir, &shared, &files, std::thread::sleep))
             }
 
             /// Asks the writer to stop, as dropping a store does.
@@ -2374,6 +2385,75 @@ mod tests {
             assert!(!h.flusher().flush(Duration::from_millis(100)));
             temps(&block).for_each(|t| std::fs::remove_dir(t).unwrap());
             assert_eq!(h.on_disk(g), val(g, 10));
+        }
+
+        #[test]
+        fn a_short_user_data_lock_can_clear_before_the_last_try() {
+            let g = Group::Preferences;
+            let h = Hand::started("stop-user", &val(g, 10));
+            let path = h.dir.join(USER_DATA_FILE);
+            std::fs::write(&path, encode_user_data(&UserData::default())).unwrap();
+            let held = locked(&path, FILE_SHARE_READ);
+            let mut user = UserData::default();
+            user.add_user_item(r"C:\Tools\A.exe", false);
+            h.save_user_data(&user);
+            h.save(&val(g, 11)).unwrap();
+            h.stop();
+
+            // Release the handle in place of sleeping, independent of thread scheduling.
+            writer(&h.dir, &h.shared, &h.files, |wait| {
+                assert_eq!(wait, Duration::from_millis(50));
+                assert!(h.shared.pending.try_lock().unwrap().busy);
+                assert!(h.files.try_lock().is_ok());
+                assert_eq!(h.on_disk(g), val(g, 11));
+                std::fs::write(h.path(g), hand_text(&val(g, 12))).unwrap();
+                h.check(g).unwrap();
+                assert_eq!(h.link(g), Some(val(g, 12)));
+                user.add_user_item(r"C:\Tools\B.exe", false);
+                h.save_user_data(&user);
+                drop(held);
+            });
+            assert_eq!(std::fs::read_to_string(path).unwrap(), encode_user_data(&user));
+            assert_eq!(h.text(g), hand_text(&val(g, 12)));
+            assert!(h.flusher().flush(Duration::from_secs(5)));
+        }
+
+        #[test]
+        fn a_persistent_user_data_lock_still_loses_the_save() {
+            let h = Hand::new("stop-user-lost");
+            let path = h.dir.join(USER_DATA_FILE);
+            let mut original = UserData::default();
+            original.add_user_item(r"C:\Tools\A.exe", false);
+            std::fs::write(&path, encode_user_data(&original)).unwrap();
+            let _held = locked(&path, FILE_SHARE_READ);
+            h.save_user_data(&UserData::default());
+            h.stop();
+            let mut waited = false;
+            writer(&h.dir, &h.shared, &h.files, |_| waited = true);
+            assert!(waited);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), encode_user_data(&original));
+            let p = h.shared.pending.lock().unwrap();
+            assert!(p.lost && !p.busy && p.files.is_empty());
+        }
+
+        #[test]
+        fn shutdown_skips_the_wait_on_success_group_failures_and_exhausted_temp_names() {
+            for (block_user, block_group, exhaust) in [(false, false, false), (false, true, false), (true, true, false), (false, false, true)] {
+                let g = Group::Preferences;
+                let h = Hand::started("stop-no-wait", &val(g, 10));
+                let path = h.dir.join(USER_DATA_FILE);
+                std::fs::write(&path, encode_user_data(&UserData::default())).unwrap();
+                let _user = block_user.then(|| locked(&path, FILE_SHARE_READ));
+                let _group = block_group.then(|| locked(&h.path(g), FILE_SHARE_READ));
+                if exhaust {
+                    temps(&path).for_each(|t| std::fs::create_dir(t).unwrap());
+                }
+                h.save_user_data(&UserData::default());
+                h.save(&val(g, 11)).unwrap();
+                h.stop();
+                writer(&h.dir, &h.shared, &h.files, |_| panic!("unexpected shutdown wait"));
+                assert_eq!(h.shared.pending.lock().unwrap().lost, block_user || block_group || exhaust);
+            }
         }
 
         /// The real writer loop: saves made while it runs are all written, and a flush then succeeds.
