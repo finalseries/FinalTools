@@ -189,7 +189,7 @@ pub struct NoteEditor {
     /// Files are held over the note, and would go after this line.
     dropping: Option<usize>,
     /// What was searched for, where it stands in the note as it is now (REQ-1130).
-    found: Vec<Found>,
+    found: draw::SearchMarks,
     album: Album,
     /// For the bar: where the note was drawn, how far it is scrolled, and how far it can be.
     place: Rc<Cell<Place>>,
@@ -228,7 +228,7 @@ impl NoteEditor {
             goal: None,
             drag: None,
             dropping: None,
-            found: Vec::new(),
+            found: draw::SearchMarks::default(),
             album: Album::default(),
             place: Rc::default(),
         }
@@ -276,7 +276,7 @@ impl NoteEditor {
         if let Some(first) = found.first().filter(|_| !self.composing()) {
             self.go(Pos::new(first.line, first.range.end), false, cx);
         }
-        self.found = found;
+        self.found = draw::SearchMarks::new(found);
         cx.notify();
     }
 
