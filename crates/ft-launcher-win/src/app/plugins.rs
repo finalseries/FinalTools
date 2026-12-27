@@ -1509,7 +1509,7 @@ struct PluginLoop {
     fault: Option<Fault>,
     ended: bool,
     /// The picture of its strip, as it was sent and as it is drawn.
-    strip_picture: (Vec<u8>, Option<Picture>, Option<(f32, f32)>),
+    strip_picture: Vec<(Vec<u8>, Option<Picture>)>,
     _alive: Alive,
 }
 
@@ -1738,12 +1738,25 @@ impl PluginLoop {
             let came = Instant::now();
             let shown = strip.map(|(strip, bytes)| {
                 // The same picture again, as with every other thing that changes, is not made again.
-                if self.strip_picture.0 != bytes {
-                    let made = small_picture(&bytes, MAX_STRIP_SIDE);
-                    let tint = made.as_ref().and_then(Picture::tint);
-                    self.strip_picture = (bytes, made, tint);
+                let lengths = strip.layout.as_ref().map_or(std::slice::from_ref(&strip.picture), |l| l.images.as_slice());
+                self.strip_picture.resize_with(lengths.len(), Default::default);
+                let mut payload = &bytes[..];
+                for (cache, &len) in self.strip_picture.iter_mut().zip(lengths) {
+                    let (part, rest) = payload.split_at(len as usize);
+                    payload = rest;
+                    if cache.0 != part {
+                        *cache = (part.to_vec(), small_picture(part, MAX_STRIP_SIDE));
+                    }
                 }
-                Shown { plugin: self.id.to_string(), picture: self.strip_picture.1.clone(), tint: self.strip_picture.2, strip: Arc::from(strip), came }
+                let images: Arc<[_]> = self.strip_picture.iter().map(|(_, p)| p.clone()).collect();
+                let picture = images.first().cloned().flatten();
+                // A mask supplies opacity only, including when it is the first picture in the frame.
+                let mut mask = false;
+                if let Some(tree) = &strip.layout {
+                    tree.root.visit(&mut |n| mask |= matches!(n.kind, ft_plugin_core::blocks::Kind::Icon { mask: Some(0), .. }));
+                }
+                let tint = picture.as_ref().filter(|_| !mask).and_then(Picture::tint);
+                Shown { plugin: self.id.to_string(), picture, images, tint, strip: Arc::from(strip), came }
             });
             if self.status.strip.lock().unwrap_or_else(PoisonError::into_inner).replace(shown).is_none() {
                 (self.wake)();

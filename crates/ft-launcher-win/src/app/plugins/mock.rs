@@ -308,7 +308,7 @@ impl Mock {
 }
 
 /// A 24-bit BMP of `width` x `height` pixels, red rising left to right and green top to bottom.
-fn gradient_bmp(width: u32, height: u32) -> Vec<u8> {
+pub(super) fn gradient_bmp(width: u32, height: u32) -> Vec<u8> {
     let row = (width * 3).div_ceil(4) * 4;
     let pixels = row * height;
     let mut out = Vec::with_capacity(54 + pixels as usize);
