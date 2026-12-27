@@ -141,19 +141,18 @@ pub fn marks(lines: &[Line], q: &Query, m: &mut Matcher) -> Vec<Found> {
         .iter()
         .enumerate()
         .filter_map(|(i, l)| Some((i, l.words()?.text.as_str())));
-    let mut found: Vec<Found> = texts
-        .flat_map(|(line, text)| {
-            find(text, &q.content, false)
-                .into_iter()
-                .map(move |range| Found { line, range })
-        })
-        .collect();
+    let mut found = Vec::new();
+    for (line, text) in texts {
+        find(text, &q.content, false, |range| {
+            found.push(Found { line, range })
+        });
+    }
     // The name can match in more ways than the content does: with spaces left out, by readings or by initials.
     if let Some((line, name)) = title_line(lines) {
         let whole = lines[line].words().map_or("", |w| &w.text);
         let shift = whole.len() - whole.trim_start().len();
-        let mut ranges = find(name, &q.name.key, true);
-        ranges.truncate(1);
+        let mut ranges = Vec::new();
+        find(name, &q.name.key, true, |range| ranges.push(range));
         if ranges.is_empty() {
             let hit = Name::new(name).match_start(&q.name, m);
             ranges = hit.map_or_else(Vec::new, |hit| char_ranges(name, &hit.highlights));
@@ -199,7 +198,7 @@ pub fn excerpts(
     if let Some(indexed) = &index.name {
         // Even an off-screen literal match takes precedence over readings and initials.
         if indexed.flat.contains(&*q.name.key) {
-            ranges.extend(find_visible(name, &q.name.key, true).into_iter().take(1));
+            ranges.extend(find_visible(name, &q.name.key, true));
         } else if let Some(hit) = indexed.match_start(&q.name, m) {
             ranges.extend(char_ranges(name, &hit.highlights));
         }
@@ -240,7 +239,14 @@ fn find_visible(text: &str, needle: &str, name: bool) -> Vec<Range<usize>> {
         .skip(EXCERPT)
         .filter(|(_, c)| !name || !c.is_whitespace())
         .nth(needle.len());
-    find(&text[..end.map_or(text.len(), |(at, _)| at)], needle, name)
+    let mut ranges = Vec::new();
+    find(
+        &text[..end.map_or(text.len(), |(at, _)| at)],
+        needle,
+        name,
+        |range| ranges.push(range),
+    );
+    ranges
 }
 
 fn excerpt(text: &str, marks: &[Range<usize>], follow: bool) -> Excerpt {
@@ -268,32 +274,45 @@ fn excerpt(text: &str, marks: &[Range<usize>], follow: bool) -> Excerpt {
     out
 }
 
-/// Where `needle` stands in `text`, one place after the other. For a name, folded as names are and with the white
-/// space of `text` left out.
-fn find(text: &str, needle: &str, name: bool) -> Vec<Range<usize>> {
-    // For each folded character: where it is in the folded text, and the character of `text` it came from.
-    let mut folded = String::with_capacity(text.len());
-    let mut from: Vec<(usize, Range<usize>)> = Vec::new();
-    for (at, c) in text.char_indices() {
-        let source = at..at + c.len_utf8();
-        let mut push = |f: char| {
-            from.push((folded.len(), source.clone()));
-            folded.push(f);
-        };
-        if !name {
-            fold(c, &mut push);
-        } else if !c.is_whitespace() {
-            text::full_width_to_ascii(c)
-                .to_lowercase()
-                .for_each(&mut push);
+/// Emit every content match, or just the first literal name match (ignoring white space).
+fn find(text: &str, needle: &str, name: bool, mut emit: impl FnMut(Range<usize>)) {
+    if needle.is_empty() {
+        return;
+    }
+    let key = if name { flat(text) } else { folded(text) };
+    let hits = key.match_indices(needle);
+    // ASCII content folds byte for byte, including CR and LF. Names can lose spaces.
+    if !name && text.is_ascii() {
+        for (at, hit) in hits {
+            emit(at..at + hit.len());
+        }
+        return;
+    }
+
+    // Match endpoints arrive in order. Walk the source only as far as needed, keeping
+    // the current character for hits that start or end inside the same case expansion.
+    let mut chars = text.char_indices();
+    let mut end = 0;
+    let mut range = 0..0;
+    let mut source = |byte| {
+        while end <= byte {
+            let (at, c) = chars.next().expect("byte in folded text");
+            range = at..at + c.len_utf8();
+            let mut count = |f: char| end += f.len_utf8();
+            if !name {
+                fold(c, &mut count);
+            } else if !c.is_whitespace() {
+                text::full_width_to_ascii(c).to_lowercase().for_each(count);
+            }
+        }
+        range.clone()
+    };
+    for (at, hit) in hits {
+        emit(source(at).start..source(at + hit.len() - 1).end);
+        if name {
+            break;
         }
     }
-    let source = |at: usize| from[from.partition_point(|(f, _)| *f <= at) - 1].1.clone();
-    let hits = folded
-        .match_indices(needle)
-        .filter(|(_, hit)| !hit.is_empty());
-    hits.map(|(at, hit)| source(at).start..source(at + hit.len() - 1).end)
-        .collect()
 }
 
 /// Byte ranges of characters given by their indices, neighbours joined.
@@ -317,8 +336,41 @@ fn char_ranges(text: &str, indices: &[u32]) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{excerpt, excerpts, folded, marks, Index, Matcher, Query, EXCERPT};
+    use super::{excerpt, excerpts, find, flat, folded, marks, Index, Matcher, Query, EXCERPT};
     use crate::note::{Line, LineId, Mark};
+
+    /// REQ-1130: compare the forward scan with a source range for every folded byte.
+    #[test]
+    fn matches_agree_with_byte_map() {
+        for text in [
+            " A aA\tA\r\nb AAaa",
+            "🙂Ａ　a\u{b}Ｂ！ ＡＢ ab",
+            "ßßẞs ﬃ İİ Σς 买牛奶",
+        ] {
+            for name in [false, true] {
+                let mut key = String::new();
+                let mut bytes = Vec::new();
+                for (at, c) in text.char_indices() {
+                    let s = c.to_string();
+                    key.push_str(&if name { flat(&s) } else { folded(&s) });
+                    bytes.resize(key.len(), at..at + c.len_utf8());
+                }
+                for needle in [
+                    "a", "aa", "ab", "a  b", "!", "！", "s", "ss", "sss", "f", "fi", "i",
+                    "\u{307}i", "σ", "🙂", "牛奶", "missing",
+                ] {
+                    let expected: Vec<_> = key
+                        .match_indices(needle)
+                        .take(if name { 1 } else { usize::MAX })
+                        .map(|(at, hit)| bytes[at].start..bytes[at + hit.len() - 1].end)
+                        .collect();
+                    let mut actual = Vec::new();
+                    find(text, needle, name, |range| actual.push(range));
+                    assert_eq!(actual, expected, "{text:?} {needle:?} name={name}");
+                }
+            }
+        }
+    }
 
     /// REQ-1131: clipping the search must give the same highlights as clipping the editor's full marks.
     #[test]
