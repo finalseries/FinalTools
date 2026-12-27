@@ -244,6 +244,7 @@ fn tests(at: &[Piece]) -> Option<usize> {
     let named = |p: &Piece, words: &[&str]| words.iter().any(|w| p.named(w));
     // `const fn`, `unsafe impl`, `extern "C" fn`: a later word says what it is.
     let kind = at[i..].iter().find(|p| !matches!(p, Piece::Text { .. }) && !named(p, &["const", "async", "unsafe", "extern"]));
+    // Brackets end it, unless what they are part of goes on.
     let ends: fn(&Piece) -> bool = if kind.is_some_and(|p| named(p, &["mod", "fn", "impl", "struct", "enum", "trait"])) {
         |p| p.is(';') || matches!(p, Piece::Group('{', _))
     } else if at.get(i).is_some_and(|p| named(p, &["const", "static", "use", "type", "let"])) {
@@ -257,13 +258,19 @@ fn tests(at: &[Piece]) -> Option<usize> {
     if let Some(arrow) = arm.filter(|n| !at[i..i + n].iter().any(|p| p.is(';') || p.is(','))) {
         i += arrow + 2;
     }
-    Some(at[i..].iter().position(ends).map_or(at.len(), |end| i + end + 1))
+    while let Some(end) = at[i..].iter().position(ends) {
+        i += end + 1;
+        if !(matches!(at[i - 1], Piece::Group(..)) && at.get(i).is_some_and(|p| p.named("else") || p.is('.') || p.is('?') || p.is(','))) {
+            return Some(i);
+        }
+    }
+    Some(at.len())
 }
 
 impl Scan {
     /// A text in both languages: neither is left out, and each is read as what it is. The macros take nothing but
-    /// literals and refuse an empty one themselves, so only `Text::new` has more to be told. What a value of `trf!` turns
-    /// out to be is not asked.
+    /// literals and refuse an empty one themselves, as a constant `Text` does; one that is made as the program runs is
+    /// told here. What a value of `trf!` turns out to be is not asked.
     fn both(&mut self, zh: &[Piece], en: &[Piece]) {
         if let ([Piece::Text { says: zh, line }, ..], [Piece::Text { says: en, .. }, ..]) = (zh, en) {
             if !in_both(zh, en) {
@@ -395,6 +402,7 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("#[cfg(test,)]\nfn a() { \"一\" }\n#[cfg(all(windows, test,),)]\nfn b() { \"二\" }\n\"三\""), [5], "a comma at the end");
     assert_eq!(lines("#[cfg(test)]\na!(\"一\");\n#[cfg(test)]\nb::a! { \"二\" }\nc!(\"三\");\nd {\n#[cfg(test)]\ne: \"四\",\nf: \"五\"\n}"), [5, 9], "a call of a macro, and a field");
     assert_eq!(lines("match a {\n#[cfg(test)]\nA::B { .. } if c => \"一\",\n#[cfg(test)]\nA::C { .. } => { \"二\" }\nA::D { .. } => \"三\",\n#[cfg(test)]\nA::E => {}\n_ => \"四\",\n}"), [6, 9], "an arm");
+    assert_eq!(lines("match a {\n#[cfg(test)]\nA => if b { \"一\" } else if c { \"二\" } else { \"三\" },\nB => \"四\",\n#[cfg(test)]\nC => match b { _ => \"五\" }\nD => \"六\",\n#[cfg(test)]\nE => A { b: \"七\" }.c(\"八\"),\nF => \"九\",\n}"), [4, 7, 10], "an arm with more than one pair of brackets");
 }
 
 #[test]

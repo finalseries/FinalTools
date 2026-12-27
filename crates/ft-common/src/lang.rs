@@ -77,7 +77,15 @@ pub struct Text {
 }
 
 impl Text {
+    /// Both are written out, and a constant with one that is empty does not compile.
+    ///
+    /// ```compile_fail
+    /// use ft_common::lang::Text as Label;
+    /// const SAVE: Label = Label::new("", "Save");
+    /// println!("{SAVE}");
+    /// ```
     pub const fn new(zh: &'static str, en: &'static str) -> Text {
+        check(zh, en);
         Text { zh, en }
     }
 
@@ -209,15 +217,10 @@ pub const fn in_both(zh: &str, en: &str) -> bool {
     if blank(en) {
         return blank(zh);
     }
-    let (en, mut i, mut speaks) = (en.as_bytes(), 0, false);
-    while i < en.len() {
-        speaks |= !(en[i].is_ascii_whitespace() || en[i].is_ascii_punctuation()) || en[i] == b'{';
-        i += 1;
-    }
-    !(blank(zh) && speaks)
+    !blank(zh) || matches!(en.as_bytes().trim_ascii(), b",")
 }
 
-/// What the macros below ask as they are compiled.
+/// What every text is asked, as it is compiled where it is a constant or one of the macros below.
 #[doc(hidden)]
 pub const fn check(zh: &str, en: &str) {
     assert!(in_both(zh, en), "a text without its Chinese or its English");
@@ -274,7 +277,7 @@ mod tests {
 
     #[test]
     fn a_text_with_a_language_left_out_is_none() {
-        for (zh, en) in [("保存", ""), ("保存", " \n"), ("", "Save"), (" ", "{}"), ("保存", "\u{a0}"), ("\u{3000}\t", "Save"), ("保存", "\u{2003}"), ("", "é"), ("", "\u{1d40e}\u{1d40a}")] {
+        for (zh, en) in [("保存", ""), ("保存", " \n"), ("", "Save"), (" ", "{}"), ("保存", "\u{a0}"), ("\u{3000}\t", "Save"), ("保存", "\u{2003}"), ("", "é"), ("", "+"), ("", "?"), ("", ",,"), ("", "\u{1d40e}\u{1d40a}")] {
             assert!(!in_both(zh, en), "{zh:?} {en:?}");
         }
         for (zh, en) in [("保存", "Save"), ("", " "), ("", ", "), ("", ""), ("{}", "{}"), ("é", "…"), ("\u{20000}", "\u{1f600}")] {
