@@ -2820,9 +2820,10 @@ fn areas(
     };
     let pinned: Vec<Zoned> = user.pinned.iter().filter_map(resolve).take(settings.pinned_limit as usize).collect();
     let recent: Vec<Zoned> = if settings.show_recents {
+        let mut is_pinned = pin_lookup(&user.pinned);
         user.recents
             .iter()
-            .filter(|k| !user.pinned.contains(k))
+            .filter(|k| !is_pinned(k))
             .filter_map(resolve)
             .take(settings.recents_limit as usize)
             .collect()
@@ -2830,6 +2831,25 @@ fn areas(
         Vec::new()
     };
     (pinned, recent)
+}
+
+/// A long run of pinned recents can otherwise scan the whole pin list for each key.
+/// Allow 16 full scans (more than the default ten recents), counting early hits only
+/// up to the match. Build a temporary index only if we still need more candidates.
+fn pin_lookup(pins: &[EntryKey]) -> impl FnMut(&EntryKey) -> bool + '_ {
+    let mut budget = pins.len().saturating_mul(16);
+    let mut index: Option<HashSet<&EntryKey>> = None;
+    move |key| {
+        if pins.len() < 64 {
+            return pins.contains(key);
+        }
+        if budget > 0 {
+            let found = pins.iter().position(|pin| pin == key);
+            budget = budget.saturating_sub(found.map_or(pins.len(), |i| i + 1));
+            return found.is_some();
+        }
+        index.get_or_insert_with(|| pins.iter().collect()).contains(key)
+    }
 }
 
 /// What a command hotkey's key says of its target when the target is gone: a named action's id, or the last part of
@@ -2982,6 +3002,35 @@ mod tests {
         let monitor = MonitorInfo { primary: true, bounds, work: bounds, dpi: Dpi(96) };
         let user_items = paths.iter().map(|&path| UserItem { path: path.into(), is_dir: false }).collect();
         Session::new(Settings::default(), UserData { user_items, ..UserData::default() }, vec![monitor])
+    }
+
+    #[test]
+    fn areas_match_linear_filtering_even_after_a_long_run_of_pinned_recents() {
+        let user_items: Vec<_> = (0..140).map(|i| UserItem { path: format!(r"C:\file{i}"), is_dir: false }).collect();
+        let keys: Vec<_> = user_items.iter().map(|u| EntryKey::for_user_item(&u.path)).collect();
+        let mut user = UserData { user_items, ..UserData::default() };
+        let set = SearchSet::new(&CatalogSnapshot::default(), &user, &HashSet::new());
+        let disabled = BTreeSet::from([keys[1].clone(), keys[130].clone()]);
+        let missing = EntryKey::new("item|missing");
+        for count in [0, 10, 63, 64, 128] {
+            user.pinned = keys[..count].to_vec();
+            if count >= 4 {
+                user.pinned[2] = missing.clone();
+                user.pinned[3] = keys[0].clone();
+            }
+            user.recents = keys[..count].iter().rev().cloned().collect();
+            user.recents.extend([missing.clone(), keys[130].clone(), keys[131].clone(), keys[0].clone(), keys[131].clone()]);
+            user.recents.extend_from_slice(&keys[count..]);
+            for (pinned_limit, recents_limit, show_recents) in [(3, 0, true), (0, 10, true), (3, 2, true), (200, 200, true), (3, 10, false)] {
+                let settings = Settings { pinned_limit, recents_limit, show_recents, ..Settings::default() };
+                let (pins, recent) = empty_areas_without(&set, &user, &settings, &ActionSettings::default(), &disabled);
+                let visible = |k: &&EntryKey| !disabled.contains(*k) && set.get(k).is_some();
+                let expected_pins = user.pinned.iter().filter(visible).take(pinned_limit as usize);
+                let expected_recent = user.recents.iter().filter(|k| show_recents && !user.pinned.contains(k)).filter(visible).take(recents_limit as usize);
+                assert_eq!(pins.iter().map(Zoned::key).collect::<Vec<_>>(), expected_pins.cloned().collect::<Vec<_>>());
+                assert_eq!(recent.iter().map(Zoned::key).collect::<Vec<_>>(), expected_recent.cloned().collect::<Vec<_>>());
+            }
+        }
     }
 
     fn check_refresh(s: &mut Session, entries: &[Entry]) {
