@@ -28,14 +28,16 @@ changed in different ways is the site's, but words are never dropped for it.
 | Both gave a line other words | the site's words stay in the line, this computer's go under it in a new line. Both carry one id in `rival` (REQ-1155) |
 | One of the two has no words left | the words stay, and there is nothing to choose between |
 | A line of the two is deleted, or the mark is taken away | that is the choice. A mark on one line alone means nothing |
-| Other choices on two computers | all the lines that one of them kept, marked again |
+| Other choices on two computers | all the lines that one of them kept, marked again, also when one of these has a new rival by now |
+| A text that is in the group already | not added once more |
 | A line that was deleted on one side | goes when the other left it as it was. Moving it does not count as a change |
-| The order | the site's. Lines that only this computer moved, added or kept go after the line that is before them here; the site's new lines come first at one place |
+| The order | the site's. Lines that only this computer moved, added or kept go after the line that is before them here; the site's new lines come first at one place, and so does a line that was deleted here, changed there, and before it in `base` |
 | Each side deleted what the other had left | one empty line |
 | No `base` | nothing is known to be deleted, so all lines of both stay. Lines with one id are one |
 | 最近删除 | a note whose lines were changed on the other side does not go there. One that went with its folder (`with_folder`) does not either when the other side had moved it (REQ-1157) |
 | Deleted for good | `outlives` says whether the other version stays |
 | Folders of one name | one folder: the site's. It keeps the ids of the others in `also`, because a computer that was away may still write notes with them |
+| A folder that was joined on one side and deleted on the other | each id is looked at alone. Those that were not deleted stay one folder |
 
 `merge` gives the same result for the same three versions, but for the ids of new lines. So the result is kept on the disk
 together with the version it was made from, before it is sent.

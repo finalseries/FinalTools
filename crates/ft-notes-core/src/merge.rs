@@ -114,29 +114,66 @@ fn rivals(lines: &[Line]) -> HashMap<LineId, Vec<LineId>> {
 }
 
 /// REQ-1155: the lines that were chosen in different ways on the two sides, with the id they carry. All of them stay, and
-/// the choice is to be made once more.
+/// the choice is to be made once more. A side that has not chosen yet goes along with the other.
 fn chosen_differently(base: &[Line], local: &[Line], site: &[Line]) -> HashMap<LineId, LineId> {
     let groups = rivals(base);
     if groups.is_empty() {
         return HashMap::new();
     }
-    let ids = |lines: &[Line]| lines.iter().map(|l| l.id).collect::<HashSet<_>>();
-    let (left, open) = ([ids(local), ids(site)], [rivals(local), rivals(site)]);
+    let carried = |lines: &[Line]| -> HashMap<LineId, Option<LineId>> {
+        lines.iter().map(|l| (l.id, l.rival)).collect()
+    };
+    let sides = [carried(local), carried(site)];
     let mut again = HashMap::new();
     for (group, lines) in groups {
-        if open.iter().any(|o| o.contains_key(&group)) {
-            continue;
-        }
-        let kept = |side: &HashSet<LineId>| {
-            let kept = lines.iter().filter(|id| side.contains(id));
+        let [l, s] = sides.each_ref().map(|side| {
+            let kept = lines.iter().filter(|id| side.contains_key(id));
             kept.copied().collect::<Vec<_>>()
+        });
+        // Of those the group had: one that is left can have new rivals by now, and was chosen all the same.
+        let open = |kept: &[LineId], side: &HashMap<LineId, Option<LineId>>| {
+            kept.len() > 1 && kept.iter().all(|id| side[id] == Some(group))
         };
-        let (l, s) = (kept(&left[0]), kept(&left[1]));
-        if l != s {
+        let within = |a: &[LineId], b: &[LineId]| a.iter().all(|id| b.contains(id));
+        let agreed = l == s
+            || (within(&l, &s) && open(&s, &sides[1]))
+            || (within(&s, &l) && open(&l, &sides[0]));
+        if !agreed {
             again.extend(l.into_iter().chain(s).map(|id| (id, group)));
         }
     }
     again
+}
+
+/// A choice between a text and the same text is none: of the lines that belong together, one that only this computer has (`own`)
+/// goes when its words are there already (REQ-1143).
+fn without_doubles(lines: Vec<Line>, own: &HashSet<LineId>) -> Vec<Line> {
+    fn same(a: &Body, b: &Body) -> bool {
+        match (a, b) {
+            (Body::Words(a), Body::Words(b)) => a.text == b.text,
+            (a, b) => a == b,
+        }
+    }
+    let mut there: HashMap<LineId, Vec<Body>> = HashMap::new();
+    for line in lines.iter().filter(|l| !own.contains(&l.id)) {
+        if let Some(group) = line.rival {
+            there.entry(group).or_default().push(line.body.clone());
+        }
+    }
+    let new = |line: &Line| {
+        let Some(group) = line.rival.filter(|_| own.contains(&line.id)) else {
+            return true;
+        };
+        let there = there.entry(group).or_default();
+        let new = !there.iter().any(|body| same(body, &line.body));
+        if new {
+            there.push(line.body.clone());
+        }
+        new
+    };
+    let mut lines = lines;
+    lines.retain(new);
+    lines
 }
 
 fn merge_lines(
@@ -171,22 +208,33 @@ fn merge_lines(
     let ids = |lines: &[Line]| lines.iter().map(|l| l.id).collect::<Vec<_>>();
     let order = merge_order(&ids(base), &ids(local), &ids(site), &kept);
 
+    // What came to belong to one of them since belongs to all of them.
+    let mut groups: HashMap<LineId, LineId> = HashMap::new();
+    for line in local.iter().chain(site) {
+        if let (Some(rival), Some(group)) = (line.rival, again.get(&line.id)) {
+            groups.insert(rival, *group);
+        }
+    }
+
     let mut out = Vec::with_capacity(order.len());
+    let mut own = HashSet::new();
     for id in order {
-        let (mut line, mut other) = match (l.get(&id), s.get(&id)) {
+        let (line, other) = match (l.get(&id), s.get(&id)) {
             (Some(local), Some(site)) => merge_line(b.get(&id).copied(), local, site, new_id),
             (Some(line), None) | (None, Some(line)) => ((*line).clone(), None),
             (None, None) => unreachable!("every id is of a side"),
         };
-        if let Some(group) = again.get(&id) {
-            line.rival = Some(*group);
-            if let Some(other) = &mut other {
-                other.rival = Some(*group);
-            }
+        if !s.contains_key(&id) && !b.contains_key(&id) {
+            own.insert(id);
         }
-        out.push(line);
-        out.extend(other);
+        own.extend(other.as_ref().map(|other| other.id));
+        for mut line in [line].into_iter().chain(other) {
+            let group = line.rival.map(|r| groups.get(&r).copied().unwrap_or(r));
+            line.rival = again.get(&id).copied().or(group);
+            out.push(line);
+        }
     }
+    let mut out = without_doubles(out, &own);
     if out.is_empty() {
         // Each side deleted what the other had left. A note has a line.
         out.push(Line::new(LineId(new_id()), Mark::BODY, ""));
@@ -292,31 +340,20 @@ fn moved<I: Copy + Eq + Hash>(base: &[I], side: &[I]) -> HashSet<I> {
 
 /// The `kept` ids, each of which is in `local` or in `site`. They stand as the site has them. What only this computer added,
 /// moved or did not let go stands where this computer has it: after what is before it there. Where both added something at one
-/// place, the site's comes first, and neither runs into the other (REQ-1154).
+/// place, the site's comes first, and neither runs into the other (REQ-1154). Of two neighbours that were each deleted on one
+/// side and changed on the other, only `base` knows which was first.
 fn merge_order<I: Copy + Eq + Hash>(
     base: &[I],
     local: &[I],
     site: &[I],
     kept: &HashSet<I>,
 ) -> Vec<I> {
-    let of_base: HashSet<I> = base.iter().copied().collect();
+    let places: HashMap<I, usize> = base.iter().enumerate().map(|(at, id)| (*id, at)).collect();
     let of_site: HashSet<I> = site.iter().copied().collect();
+    let of_local: HashSet<I> = local.iter().copied().collect();
     let moved_there = moved(base, site);
     let moved_here = moved(base, local);
-    // Two lines next to each other, each deleted on one side and changed on the other: only `base` knows which was first.
-    let of_local: HashSet<I> = local.iter().copied().collect();
-    let mut behind: HashMap<I, I> = HashMap::new();
-    let mut above = None;
-    for id in base.iter().filter(|id| kept.contains(id)) {
-        if let Some(above) = above.filter(|a| !of_local.contains(a) && !moved_here.contains(id)) {
-            behind.insert(*id, above);
-        }
-        // One that the site moved stands somewhere else now, and takes nothing along.
-        if !moved_there.contains(id) {
-            above = Some(*id);
-        }
-    }
-    let mut own = moved_here;
+    let mut own = moved_here.clone();
     own.retain(|id| !moved_there.contains(id));
     own.extend(local.iter().filter(|id| !of_site.contains(id)));
     own.retain(|id| kept.contains(id));
@@ -330,17 +367,26 @@ fn merge_order<I: Copy + Eq + Hash>(
             last = Some(*id);
         }
     }
-    let known = |id: &I| of_base.contains(id) || of_local.contains(id);
-    let new_there = |id: &I| of_site.contains(id) && !known(id);
+    let new_there = |id: &I| !places.contains_key(id) && !of_local.contains(id);
+    // Deleted here, and before `place` when both had it.
+    let was_before = |id: &I, place: Option<&usize>| {
+        let there = places
+            .get(id)
+            .filter(|_| !of_local.contains(id) && !moved_there.contains(id));
+        there.zip(place).is_some_and(|(there, place)| there < place)
+    };
     let mut before = None;
     for id in local.iter().filter(|id| kept.contains(id)) {
         if own.contains(id) {
-            before = behind.get(id).copied().or(before);
-            // Not between what the site has added there. After one of this computer's own there is nothing to pass.
-            if before.is_none_or(|b| !own.contains(&b)) {
-                while let Some(added) = next.get(&before).filter(|id| new_there(id)) {
-                    before = Some(*added);
+            let place = places.get(id).filter(|_| !moved_here.contains(id));
+            // Not between what the site has added there. After one of this computer's own there is nothing of it to pass.
+            let mut passes = before.is_none_or(|b| !own.contains(&b));
+            while let Some(there) = next.get(&before) {
+                if !was_before(there, place) && !(passes && new_there(there)) {
+                    break;
                 }
+                passes = true;
+                before = Some(*there);
             }
             if let Some(after) = next.insert(before, *id) {
                 next.insert(Some(*id), after);
@@ -358,52 +404,53 @@ fn merge_order<I: Copy + Eq + Hash>(
 /// REQ-1157 for the folders themselves. First what became of each one, then those of one name become one: the site's, when it
 /// has one of them, so that the ids there stay.
 pub fn merge_folders(base: &[Folder], local: &[Folder], site: &[Folder]) -> Vec<Folder> {
-    fn find(folders: &[Folder], id: FolderId) -> Option<&Folder> {
-        folders.iter().find(|f| f.id == id)
-    }
-    let ids = |folders: &[Folder]| folders.iter().map(|f| f.id).collect::<Vec<_>>();
-    // One that became a part of another is not deleted.
-    let has = |folders: &[Folder], id: &FolderId| {
-        let mut folders = folders.iter();
-        folders.any(|f| f.id == *id || f.also.contains(id))
+    let find = |folders: &[Folder], id| folders.iter().find(|f| f.id == id).cloned();
+    let all = |f: &Folder| [f.id].into_iter().chain(f.also.clone()).collect::<Vec<_>>();
+    let every = |folders: &[Folder]| folders.iter().flat_map(all).collect::<HashSet<_>>();
+    // Whether an id is deleted is asked for each by itself: one that became a part of another folder is not.
+    let (b, l, s) = (every(base), every(local), every(site));
+    let stays = |id: &FolderId| !b.contains(id) || (l.contains(id) && s.contains(id));
+    // What is left of each folder. When its own id was deleted, the first of the others stands for it.
+    let left = |folders: &[Folder]| -> Vec<Folder> {
+        let left = folders.iter().filter_map(|f| {
+            let mut ids = all(f).into_iter().filter(stays);
+            Some(Folder {
+                id: ids.next()?,
+                name: f.name.clone(),
+                also: ids.collect(),
+            })
+        });
+        left.collect()
     };
-    let both = || site.iter().chain(local);
-    let mut kept: HashSet<FolderId> = both()
-        .map(|f| f.id)
-        .filter(|id| !has(base, id) || (has(local, id) && has(site, id)))
-        .collect();
-    // One that both sides still have, but each in a folder that the other deleted: a folder of it stays.
-    let mut held: HashSet<FolderId> = both()
-        .filter(|f| kept.contains(&f.id))
-        .flat_map(|f| f.also.iter().copied().chain([f.id]))
-        .collect();
-    for folder in both().filter(|f| !f.also.is_empty()) {
-        let lost = |id: &FolderId| has(local, id) && has(site, id) && !held.contains(id);
-        if folder.also.iter().any(lost) {
-            kept.insert(folder.id);
-            held.extend(&folder.also);
-        }
-    }
-    let order = merge_order(&ids(base), &ids(local), &ids(site), &kept);
+    let (left_here, left_there) = (left(local), left(site));
+    let ids = |folders: &[Folder]| folders.iter().map(|f| f.id).collect::<Vec<_>>();
+    let (here, there) = (ids(&left_here), ids(&left_there));
+    let kept: HashSet<FolderId> = here.iter().chain(&there).copied().collect();
+    let order = merge_order(&ids(&left(base)), &here, &there, &kept);
 
     let mut out: Vec<Folder> = Vec::with_capacity(order.len());
     for id in order {
-        let (l, s) = (find(local, id), find(site, id));
-        let name = match (l, s) {
-            (Some(l), Some(s)) => pick(find(base, id).map(|b| &b.name), &l.name, &s.name).clone(),
-            (one, other) => one.or(other).map(|f| f.name.clone()).unwrap_or_default(),
+        let parts = [find(&left_there, id), find(&left_here, id)];
+        let name = match (find(local, id), find(site, id)) {
+            (Some(l), Some(s)) => pick(find(base, id).map(|b| b.name), l.name, s.name),
+            (Some(one), None) | (None, Some(one)) => one.name,
+            // Both sides had made it a part of a folder that is deleted.
+            (None, None) => parts
+                .iter()
+                .flatten()
+                .next()
+                .map_or_else(String::new, |f| f.name.clone()),
         };
-        let mut also: Vec<FolderId> = Vec::new();
-        also.extend([l, s].into_iter().flatten().flat_map(|f| &f.also));
+        let also = parts.into_iter().flatten().flat_map(|f| f.also).collect();
         out.push(Folder { id, name, also });
     }
-    join(out, site)
+    join(out, &there)
 }
 
 /// Makes one of the folders that one side made one already, and then of those that have one name. What each folder is comes
 /// first: a name can be another folder's by now.
-fn join(folders: Vec<Folder>, site: &[Folder]) -> Vec<Folder> {
-    let there: HashSet<FolderId> = site.iter().map(|f| f.id).collect();
+fn join(folders: Vec<Folder>, site: &[FolderId]) -> Vec<Folder> {
+    let there: HashSet<FolderId> = site.iter().copied().collect();
     let places = folders.iter().enumerate().map(|(at, f)| (f.id, at));
     let places: HashMap<FolderId, usize> = places.collect();
     // The site's first, each part in its order: the first of those that become one keeps its id and its name.

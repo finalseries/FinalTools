@@ -125,6 +125,23 @@ fn req_1154_what_each_side_did_to_the_lines() {
         case(&base, &local, &[(1, "a"), (4, "d"), (5, "e"), (2, "bb")]),
         ["a", "cc", "d", "e", "bb"]
     );
+    // Nor before what stands above it here, when that went along with a line the site moved.
+    let base = [(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e"), (6, "f")];
+    let local = [(1, "a"), (3, "c"), (10, "x"), (4, "dd"), (5, "e"), (6, "f")];
+    let site = [(1, "a"), (2, "bb"), (5, "e"), (6, "f"), (3, "c")];
+    assert_eq!(
+        case(&base, &local, &site),
+        ["a", "bb", "e", "f", "c", "x", "dd"]
+    );
+    // With a new line before the two.
+    assert_eq!(
+        case(
+            &[(1, "a"), (2, "b"), (3, "c")],
+            &[(1, "a"), (10, "x"), (3, "cc")],
+            &[(1, "a"), (20, "y"), (2, "bb"), (21, "z")]
+        ),
+        ["a", "y", "x", "bb", "z", "cc"]
+    );
     // Pictures go the same way.
     assert_eq!(
         case(
@@ -231,6 +248,25 @@ fn k_1132_chosen_differently_on_two_computers() {
     let four = ["!乙版一", "!乙版二", "!甲版", "x", "y"];
     assert_eq!(texts(&merged(&both, &local, &site)), four);
     assert_eq!(texts(&merged(&both, &site, &local)), four);
+    // The one that was chosen got a new rival before the other computer came: all of them are there to choose from.
+    let rewritten = |lines: &[Line], text: &str| {
+        let mut lines = lines.to_vec();
+        lines[1] = line(lines[1].id, text);
+        lines
+    };
+    let later = |lines: &[Line]| {
+        let h = head();
+        let (local, site) = (rewritten(lines, "丙版"), rewritten(lines, "丁版"));
+        let of = |lines| Version::new(&h, lines);
+        // Another id than the line of the first conflict got.
+        merge_note(Some(of(lines)), of(&local), of(&site), &mut ids(6000)).1
+    };
+    let three = ["!丁版", "!丙版", "!乙版", "x", "y"];
+    assert_eq!(texts(&merged(&both, &second, &later(&first))), three);
+    assert_eq!(texts(&merged(&both, &later(&first), &second)), three);
+    let three = ["!丁版", "!丙版", "!甲版", "x", "y"];
+    assert_eq!(texts(&merged(&both, &first, &later(&second))), three);
+    assert_eq!(texts(&merged(&both, &later(&second), &first)), three);
     // The same choice twice is a choice.
     assert_eq!(shown(&merged(&both, &first, &first)), ["x", "甲版", "y"]);
     let mut elsewhere = first.clone();
@@ -271,6 +307,24 @@ fn req_1143_without_a_common_version_nothing_is_lost_or_doubled() {
         &mut ids(5000),
     );
     assert_eq!(shown(&both), ["a", "x", "b", "z", "y", "c"]);
+
+    // The site has both texts of a line already: this computer's is not added once more, whichever of the two stands first.
+    let mut two = note(&[(1, "a"), (2, "甲版"), (5, "乙版")]);
+    two[1].rival = Some(two[1].id);
+    two[2].rival = Some(two[1].id);
+    let mut turned = note(&[(1, "a"), (2, "乙版"), (6, "甲版")]);
+    turned[1].rival = Some(turned[1].id);
+    turned[2].rival = Some(turned[1].id);
+    let every = |local: &[Line], site: &[Line]| {
+        let of = |lines| Version::new(&h, lines);
+        merge_note(None, of(local), of(site), &mut ids(5000)).1
+    };
+    for text in ["甲版", "乙版"] {
+        let one = note(&[(1, "a"), (2, text)]);
+        assert!(every(&one, &two) == two);
+        assert_eq!(shown(&every(&two, &one)).len(), 3, "{text}");
+    }
+    assert!(every(&turned, &two) == two);
 }
 
 #[test]
@@ -526,6 +580,13 @@ fn folders_that_are_one_stay_one_whichever_side_knows_it() {
     // Made one here, and one of the two deleted there: the other one is still there.
     let out = merge_folders(&had, &[with(4, "工作", &[7])], &[folder(7, "办公")]);
     assert_eq!(names(&out), [(7, "办公", vec![])]);
+    // The folder that two were made parts of was deleted there: the two are still one.
+    let had = [folder(4, "a"), folder(7, "b"), folder(8, "c")];
+    let site = [folder(7, "b"), folder(8, "c")];
+    let out = merge_folders(&had, &[with(4, "a", &[7, 8])], &site);
+    assert_eq!(names(&out), [(7, "b", vec![8])]);
+    let out = merge_folders(&had, &site, &[with(4, "a", &[7, 8])]);
+    assert_eq!(names(&out), [(7, "b", vec![8])]);
     // One that is gone for both, and a chain of three.
     assert_eq!(
         one(&[with(5, "b", &[9])], &[with(4, "a", &[9])]),
@@ -569,7 +630,7 @@ fn random_folders() {
                 .filter(|f| f.id == *id || f.also.contains(id))
                 .count()
         };
-        // With a version that both had: what both still have is there, and what one side deleted is only there as a part.
+        // With a version that both had: what both still have is there, and what one side deleted is not.
         let out = merge_folders(&base, &local, &site);
         assert!(
             read_folders(&write_folders(&out)) == Ok(out.clone()),
@@ -580,17 +641,15 @@ fn random_folders() {
             match (b, l + s) {
                 (_, 2) => assert_eq!(holds(&out, &id), 1, "seed {seed}: one that both have"),
                 (_, 0) => assert_eq!(holds(&out, &id), 0, "seed {seed}"),
-                // Unless it was the last place of another one, which both still have.
-                (1, _) => {
-                    let of = |f: &&Folder| f.id == id && f.also.is_empty();
-                    let deleted = local.iter().chain(&site).any(|f| of(&f));
-                    assert!(
-                        !deleted || out.iter().all(|f| f.id != id),
-                        "seed {seed}: deleted"
-                    );
-                }
-                _ => {}
+                (1, _) => assert_eq!(holds(&out, &id), 0, "seed {seed}: deleted"),
+                _ => assert_eq!(holds(&out, &id), 1, "seed {seed}: new"),
             }
+        }
+        // Those that a side made one are one, as far as they are still there.
+        for folder in local.iter().chain(&site) {
+            let ids = || folder.also.iter().chain([&folder.id]);
+            let parts = |f: &&Folder| ids().any(|id| f.id == *id || f.also.contains(id));
+            assert!(out.iter().filter(parts).count() <= 1, "seed {seed}");
         }
         let out = merge_folders(&[], &local, &site);
         assert!(
@@ -830,6 +889,77 @@ fn random(seed: u64) {
         read_note(&write_note(&h, &three)) == Ok((h, three)),
         "seed {seed}"
     );
+}
+
+/// Lines with several texts, chosen, changed and left alone at random: what was chosen somewhere is never dropped.
+#[test]
+fn random_choices_on_two_computers() {
+    for seed in 1..=20_000u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let count = 2 + rng.below(3);
+        let group = LineId(1u128.to_be_bytes());
+        let mut base = note(&[(1, "一"), (2, "二"), (3, "三"), (4, "四")]);
+        base.truncate(count);
+        base.iter_mut().for_each(|l| l.rival = Some(group));
+        base.extend(note(&[(9, "end")]));
+        // What a side did: the lines, and those it chose, if it did.
+        let mut side = |n: u128| {
+            let mut lines = base.clone();
+            let mut chosen = Vec::new();
+            if rng.below(3) > 0 {
+                let mut of: Vec<usize> = (0..count).filter(|_| rng.below(2) == 0).collect();
+                if of.is_empty() {
+                    of.push(rng.below(count));
+                }
+                lines = of.iter().map(|at| base[*at].clone()).collect();
+                lines.iter_mut().for_each(|l| l.rival = None);
+                chosen = lines.iter().map(|l| l.id).collect();
+                lines.push(base[count].clone());
+            }
+            if rng.below(3) == 0 {
+                // Another conflict, or one more text of this one.
+                let at = rng.below(lines.len() - 1);
+                let rival = lines[at].rival.or(Some(lines[at].id));
+                lines[at].rival = rival;
+                let new = Line {
+                    rival,
+                    ..line(LineId((n * 100).to_be_bytes()), &format!("新{n}"))
+                };
+                lines.insert(at + 1, new);
+            }
+            (lines, chosen)
+        };
+        let ((local, here), (site, there)) = (side(1), side(2));
+        let out = merged(&base, &local, &site);
+        sound(&out);
+        let find = |id: LineId| out.iter().find(|l| l.id == id);
+        for id in here.iter().chain(&there) {
+            assert!(find(*id).is_some(), "seed {seed}: a choice was dropped");
+        }
+        for new in [100u128, 200] {
+            let was = |l: &Line| l.id == LineId(new.to_be_bytes());
+            assert_eq!(
+                out.iter().any(was),
+                local.iter().chain(&site).any(was),
+                "seed {seed}"
+            );
+        }
+        if !here.is_empty() && !there.is_empty() && here != there {
+            // Everything is to be chosen from once more, in one group.
+            let marked = |id: &LineId| find(*id).unwrap().rival == Some(group);
+            assert!(here.iter().chain(&there).all(marked), "seed {seed}");
+        } else if here.is_empty() != there.is_empty() {
+            // Only one side chose.
+            let chosen = if here.is_empty() { &there } else { &here };
+            for line in &base[..count] {
+                assert_eq!(
+                    find(line.id).is_some(),
+                    chosen.contains(&line.id),
+                    "seed {seed}"
+                );
+            }
+        }
+    }
 }
 
 /// The first of a note with a great many lines, all changed on both sides: seconds would be felt.
