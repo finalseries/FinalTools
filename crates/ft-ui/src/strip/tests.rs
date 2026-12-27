@@ -64,14 +64,14 @@ fn song() -> Strip {
 
 fn host(cx: &TestAppContext, strip: Strip) -> Rc<Fake> {
     let came = cx.executor().now();
-    Rc::new(Fake { shown: RefCell::new(Some(Shown { plugin: "roon".into(), picture: None, tint: None, strip: Arc::new(strip), came })), events: RefCell::default(), says: RefCell::default(), folds: Cell::default() })
+    Rc::new(Fake { shown: RefCell::new(Some(Shown { plugin: "roon".into(), picture: None, images:Arc::default(), tint: None, strip: Arc::new(strip), came })), events: RefCell::default(), says: RefCell::default(), folds: Cell::default() })
 }
 
 fn strip_window<'a>(cx: &'a mut TestAppContext, host: &Rc<Fake>, width: f32) -> (gpui::Entity<StripWindow>, &'a mut VisualTestContext) {
     cx.update(crate::theme::install);
     let of = host.clone();
     let (view, cx) = cx.add_window_view(|_, _| StripWindow::new(of, Rc::default()));
-    cx.simulate_resize(size(px(width), px(HEIGHT)));
+    cx.simulate_resize(size(px(width), px(INITIAL_HEIGHT)));
     cx.run_until_parked();
     (view, cx)
 }
@@ -113,6 +113,7 @@ fn each_press_is_told_with_the_plug_in_it_is_for(cx: &mut TestAppContext) {
     song.buttons[0].enabled = false;
     let host = host(cx, song);
     let (_, cx) = strip_window(cx, &host, 640.0);
+    assert_eq!(cx.debug_bounds("ft-strip-title").unwrap().left(), cx.debug_bounds("ft-strip-picture").unwrap().right() + px(12.));
     for name in ["ft-strip-back", "ft-strip-play", "ft-strip-next", "ft-strip-choice", "ft-strip-picture", "ft-strip-meta", "ft-strip-expand"] {
         let at = cx.debug_bounds(name).unwrap_or_else(|| panic!("{name}")).center();
         cx.simulate_click(at, Modifiers::none());
@@ -298,12 +299,12 @@ fn a_strip_that_folds_keeps_what_is_on_it_in_its_place(cx: &mut TestAppContext) 
     let host = host(cx, song());
     let (_, cx) = strip_window(cx, &host, 640.0);
     let under = |cx: &mut VisualTestContext, high: f32| px(high) - cx.debug_bounds("ft-strip-picture").unwrap().bottom();
-    let was = under(cx, HEIGHT);
+    let was = under(cx, INITIAL_HEIGHT);
     assert!(!host.events.borrow().contains(&StripEvent::Frame));
     host.folds.set(Some(0.5));
-    cx.simulate_resize(size(px(640.0), px(HEIGHT / 2.0)));
+    cx.simulate_resize(size(px(640.0), px(INITIAL_HEIGHT / 2.0)));
     cx.run_until_parked();
-    assert_eq!(under(cx, HEIGHT / 2.0), was);
+    assert_eq!(under(cx, INITIAL_HEIGHT / 2.0), was);
     cx.update(|window, cx| window.simulate_next_frame(cx));
     assert!(host.events.borrow().contains(&StripEvent::Frame));
 }
@@ -350,4 +351,76 @@ fn a_gauge_s_card_is_as_high_as_what_it_says(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_millis(350));
     cx.run_until_parked();
     assert_eq!(host.events.borrow().len(), 3, "nothing is said: nobody asks");
+}
+
+#[gpui::test]
+fn local_views_hold_hover_and_keep_drag_and_scroll_across_updates(cx: &mut TestAppContext) {
+    use ft_plugin_core::blocks::*;
+    let make = |value| {
+        let toggle = Node::text("show", Style::Body).click(Click::Toggle("more".into()));
+        let slider = Node::new(Kind::Slider { id: "gain".into(), value, muted: false, neutral: true, wheel: 10 }).fill();
+        let scroll = Node::new(Kind::Scroll { id: "rows".into(), children: vec![slider, Node::text("row", Style::Body).high(100)] }).fixed(220).high(50);
+        let view = Node::view("more", 500, Node::text("closed", Style::Body), scroll);
+        let root = Node::row(10, vec![Node::hover(Node::text("idle", Style::Body), toggle), view]);
+        Strip { layout: Some(Box::new(Layout::new(72, root))), ..Strip::default() }
+    };
+    let host = host(cx, make(250));
+    let (v, cx) = strip_window(cx, &host, 640.);
+    let move_to = |cx: &mut VisualTestContext, y| cx.simulate_mouse_move(point(px(15.), px(y)), None, Modifiers::none());
+    move_to(cx, 35.);
+    let toggle = cx.debug_bounds("toggle-more").unwrap().center();
+    cx.simulate_click(toggle, Modifiers::none());
+    let bar = cx.debug_bounds("slider-gain").unwrap().center();
+    cx.simulate_mouse_move(bar, None, Modifiers::none());
+    cx.executor().advance_clock(Duration::from_millis(550));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("slider-gain").is_some(), "the pointer is still in the window");
+    cx.simulate_mouse_down(bar, MouseButton::Left, Modifiers::none());
+    v.read_with(cx, |v, _| v.local.scroll["rows"].set_offset(point(px(0.), px(-5.))));
+    show(&host, &v, cx, make(0));
+    v.read_with(cx, |v, _| {
+        assert_eq!(v.slides.held("gain"), Some(0.5));
+        assert_eq!(v.local.scroll["rows"].offset().y, px(-5.));
+    });
+    cx.simulate_mouse_up(bar, MouseButton::Left, Modifiers::none());
+    move_to(cx, 120.);
+    cx.executor().advance_clock(Duration::from_millis(499));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("toggle-more").is_some() && cx.debug_bounds("slider-gain").is_some());
+    cx.executor().advance_clock(Duration::from_millis(2));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("toggle-more").is_none() && cx.debug_bounds("slider-gain").is_none());
+}
+
+#[gpui::test]
+fn cues_seek_locally_and_a_hidden_layout_has_no_timer(cx: &mut TestAppContext) {
+    use ft_actions_core::tools::Rgb;
+    use ft_plugin_core::blocks::{Kind, Layout, Node};
+    use ft_prefs_core::palette::{Palette, System, SystemColours};
+    use ft_prefs_core::prefs::{Accent, ThemeMode};
+    let mut tree = Layout::new(72, Node::new(Kind::Lines { three: true, fallback: Box::default() }));
+    tree.progress = Some(Progress { at: 1000, of: 5000, moves: true, seeks: true });
+    tree.lines = (0..4).map(|i| Line { at: i * 1000, text: format!("第{i}行 line") }).collect();
+    let host = host(cx, Strip { layout: Some(Box::new(tree)), ..Strip::default() });
+    let (v, cx) = strip_window(cx, &host, 640.);
+    let c = SystemColours {
+        window: Rgb(0, 0, 0),
+        window_text: Rgb(255, 255, 255),
+        gray_text: Rgb(0, 255, 0),
+        highlight: Rgb(0, 255, 255),
+        highlight_text: Rgb(0, 0, 0),
+    };
+    cx.update(|_, cx| {
+        crate::theme::set(
+            cx,
+            Palette::resolve(ThemeMode::Light, Accent::Custom(Rgb(1, 2, 3)), System { dark: false, high_contrast: Some(c), transparency: true }),
+        )
+    });
+    cx.run_until_parked();
+    let next = cx.debug_bounds("cue-1").unwrap().center();
+    cx.simulate_click(next, Modifiers::none());
+    assert_eq!(host.acts(), [Act::Sought { at: 2000 }]);
+    assert_eq!(v.read_with(cx, |v, _| v.due.as_ref().unwrap().0) - cx.executor().now(), Duration::from_secs(1));
+    v.update(cx, |v, _| v.suspend());
+    assert!(v.read_with(cx, |v, _| v.due.is_none()));
 }

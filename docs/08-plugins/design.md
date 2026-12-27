@@ -113,7 +113,7 @@ itself too. The messages about the process, `done` after each of the host's, and
 | `picture { picture }` | An encoded image (PNG, JPEG, GIF, BMP, WebP; the host decodes) to show as a `picture` component | The image |
 | `notify { text, level }` | One line, up to 256 characters, shown outside the panel | |
 | `gauges { gauges }` | What the plug-in shows at the end of the input row, replacing what it showed before; none takes it away. Up to 5, each `{ icon, rings, text, badge, glow, card }` (below). With a panel open or not. Only to a host whose `hello` said `gauges` | The icons, one after another |
-| `strip { strip }` | What the plug-in shows over the input window (below), replacing what it showed before; none takes it away. With a panel open or not. Only to a host whose `hello` said `strip` | Its picture, or empty |
+| `strip { strip }` | What the plug-in shows over the input window (below), replacing what it showed before; none takes it away. With a panel open or not. Only to a host whose `hello` said `strip` | Its picture(s), or empty |
 | `front` | The plug-in's own window in the panel was pressed while another program was in front: the input window comes to the front and has the keyboard. Passed over when the panel is no such window. Only to a host whose `hello` said `hosted` | |
 | `close` | The plug-in is done; the host closes the panel and ends it | |
 
@@ -184,6 +184,54 @@ the host's (`play`, `pause`, `stop`, `previous`, `next`, `close`, `check`, `add`
 the person did comes back as `strip` (`native.md`, section 3): `pressed { button }`, `sought { at }`, `item_pressed { item, button }`,
 `item_set { item, value, done }`, which is told while the amount is dragged too. Only what the last strip offers is told, and an older
 place of what is dragged gives way to a newer one. Where it stands: `panel.md`, section 5.
+
+**Block layouts.** A host advertising `hello.blocks` also accepts `strip { strip: { picture, layout } }`.
+Leave the old fields out. The SDK call is `host.blocks(layout, &[&cover, &other])`. It fills in `picture` (total bytes) and
+`layout.images` (the lengths in payload order). Image indices are zero-based. The first picture supplies the tint unless used as a mask.
+For an older host use `host.takes_blocks()`, then `host.takes_strip()` for the original form. Both forms still use API 2.
+Sending no strip clears either form.
+
+A layout has `height` in logical units, `root`, and optionally `images`, `progress`, `lines` and `edge`. Progress and
+lines share one clock, in milliseconds, as above. `edge: true` draws a thin progress track along the bottom of the frame.
+Each node has a `kind`, optional `width` (`"auto"`, `"fill"` or e.g. `{"fixed":72}`), optional `high` (0 for natural
+height), and optional `click` (`"open"`, `{"press":"id"}` or `{"toggle":"key"}`). A press sends `pressed`, open
+chooses the plug-in and a toggle is local. Keep each control's identity stable across updates.
+
+| Kind | Fields and behaviour |
+| --- | --- |
+| `row`, `column` | `children`, `gap` and `pad` (top, right, bottom, left, all zero by default). `align` across and `justify` along the row or column take `start`, `center` (default), `end`, `stretch` (space between children along the main axis). |
+| `divider`, `scroll` | A vertical rule, horizontal with `horizontal: true`. A scroll has an `id`, a viewport height and a column of `children`. |
+| `image`, `text` | An `index` cropped to cover the box. Single-line `text` with ellipsis and `style` of `title`, `strong`, `body`, `secondary`, `quiet`, `small` or `badge`. |
+| `icon`, `capsule` | An `icon` as above, also `mute`, `volume`, `minus`, `down`, `expand`, with optional `strong`, `disabled` and `mask` (picture index, only alpha is used). A capsule takes `text`. |
+| `slider` | `id`, `value` in 0–1000, optional `neutral`, `muted` and `wheel` (step, 0 disables). Sends `item_set` with that id as `item` and `done` on release. |
+| `progress`, `lines` | A bar with optional `remaining` or `times` (elapsed and total). One cue or, with `three`, the neighbouring cues too. `fallback` is a node for an empty interval. A seekable clock sends `sought` on release or a cue click. |
+| `hover`, `view` | Two alternative nodes. The first chooses `idle` or `over` for the whole surface. A view has a `key`, `closed`, `open` and `reset_ms` after leaving. Put sizing on the alternatives. |
+
+The host clamps height to 40–128. Limits are 1,024 nodes including alternate branches, depth 16 counting the root,
+200 characters per single-line string without control characters, 1,000 ordered cues, 86,400,000 ms, 640 units of fixed width,
+128 of height, gap or padding, and 16 encoded pictures totalling 1 MiB, each at most 256 pixels on a side (masks 64 pixels and 64 KiB).
+Slider and scroll ids and view keys are distinct across the tree. Ids use the panel id rules. Overruns are strip protocol errors.
+An unknown kind occupies no space. There are no coordinates, negative margins, stacking, arbitrary colours, filters,
+animation controls, scripts, expressions or menus. **Add a block only when at least two kinds of plug-in need it.**
+
+A countdown (倒计时) can run to completion without another message.
+
+```json
+{"height":48,"progress":{"at":0,"of":60000,"moves":true},
+ "root":{"kind":"row","gap":12,"pad":[0,14,0,14],"children":[
+   {"kind":"text","text":"倒计时","style":"strong"},
+   {"kind":"progress","width":"fill","remaining":true}]}}
+```
+
+A download (下载进度) can send a new snapshot for each change. Here 420 of 1,000 units have arrived and the clock stays still.
+
+```json
+{"height":52,"progress":{"at":420,"of":1000},"edge":true,
+ "root":{"kind":"row","gap":8,"pad":[0,12,0,12],"children":[
+   {"kind":"text","text":"下载进度 · archive.zip","width":"fill"},
+   {"kind":"text","text":"42%","style":"strong"},
+   {"kind":"capsule","text":"取消","click":{"press":"cancel"}}]}}
+```
 
 **An address** is read by `ft_plugin_core::url::parse`, the one parser in the program (the update module sends its own
 requests through it), and must be `https://`, a host name in lower case, no port written, no

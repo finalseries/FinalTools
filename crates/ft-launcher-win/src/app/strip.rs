@@ -100,6 +100,12 @@ impl Fold {
 struct Host;
 
 impl StripHost for Host {
+    fn visible(&self) -> bool {
+        let hwnd = native(Which::Strip).hwnd;
+        // SAFETY: plain query of our own window.
+        !hwnd.is_invalid() && unsafe { IsWindowVisible(hwnd).as_bool() }
+    }
+
     fn shown(&self) -> Option<Shown> {
         SHOWN.with(|s| s.borrow().clone()).or_else(|| FOLD.with(|f| f.get()).and_then(|_| LAST.with(|l| l.borrow().clone())))
     }
@@ -253,8 +259,8 @@ fn free(a: &App) -> bool {
 }
 
 /// The room over the input window that the strip needs, in pixels.
-pub(super) fn room(dpi: ft_launcher_core::placement::Dpi) -> i32 {
-    dpi.px((ui::HEIGHT + ui::GAP) as u32)
+pub(super) fn room(dpi: ft_launcher_core::placement::Dpi, height: u32) -> i32 {
+    dpi.px(height) + dpi.px(ui::GAP as u32)
 }
 
 /// Something of what is shown may have changed: the strip shows it, or goes. Nothing while the app's state is in use: the
@@ -362,12 +368,12 @@ fn refresh() {
 
 /// Where the two windows go for the input window at `input` in the work area `work`, both in pixels: none for the strip when
 /// it has no room there, and for the list, `list` high, as much of it as there is room for.
-fn places(input: RECT, work: RECT, dpi: ft_launcher_core::placement::Dpi, list: Option<f32>) -> Option<(RECT, Option<RECT>)> {
-    let top = input.top - room(dpi);
+fn places(input: RECT, work: RECT, dpi: ft_launcher_core::placement::Dpi, height: u32, list: Option<f32>) -> Option<(RECT, Option<RECT>)> {
+    let top = input.top - room(dpi, height);
     if top < work.top {
         return None;
     }
-    let strip = RECT { left: input.left, top, right: input.right, bottom: top + dpi.px(ui::HEIGHT as u32) };
+    let strip = RECT { left: input.left, top, right: input.right, bottom: top + dpi.px(height) };
     let list = list.map(|high| {
         let (top, right) = (strip.top + dpi.px(ui::LIST_TOP as u32), strip.right - dpi.px(ui::LIST_RIGHT as u32));
         RECT { left: (right - dpi.px(ui::LIST_WIDTH as u32)).max(strip.left), top, right, bottom: (top + dpi.px(high.ceil() as u32)).min(work.bottom) }
@@ -398,7 +404,7 @@ pub(super) fn follow() {
         LIST_OPEN.with(|l| l.set(false));
     }
     let list = shown.strip.choice.as_ref().filter(|_| LIST_OPEN.with(|l| l.get())).map(ui::list_height);
-    let Some((strip, list)) = places(rect, work, dpi, list) else { return hide(false) };
+    let Some((strip, list)) = places(rect, work, dpi, shown.strip.height(), list) else { return hide(false) };
     if put_strip(Some(strip), true) | put(Which::List, list) {
         write_test_state();
     }
@@ -476,6 +482,11 @@ fn put(which: Which, at: Option<RECT>) -> bool {
             // SAFETY: hiding our own window.
             unsafe {
                 let _ = ShowWindow(n.hwnd, SW_HIDE);
+            }
+            if which == Which::Strip {
+                if let Some(handle) = STRIP.with(|s| s.borrow().clone()) {
+                    handle.hidden();
+                }
             }
         }
         return was;
@@ -571,13 +582,21 @@ mod tests {
     fn the_strip_stands_over_the_input_window_and_only_where_it_has_room() {
         let work = RECT { left: 0, top: 0, right: 2560, bottom: 1400 };
         let input = |top| RECT { left: 800, top, right: 1760, bottom: top + 132 };
-        let (strip, list) = places(input(280), work, Dpi(144), Some(200.0)).unwrap();
+        for dpi in [Dpi(96), Dpi(120), Dpi(144)] {
+            for h in [40, 71, 96, 127, 128] {
+                let top = dpi.px(h) + dpi.px(8);
+                let (r, _) = places(input(top), work, dpi, h, None).unwrap();
+                assert_eq!((r.top, r.bottom), (0, dpi.px(h)));
+                assert!(places(input(top - 1), work, dpi, h, None).is_none());
+            }
+        }
+        let (strip, list) = places(input(280), work, Dpi(144), 72, Some(200.0)).unwrap();
         assert_eq!((strip.left, strip.top, strip.right, strip.bottom), (800, 160, 1760, 268), "72 high, 8 over the window");
         let list = list.unwrap();
         assert_eq!((list.right, list.top, list.bottom - list.top), (1760 - 18, 160 + 72, 300));
-        assert!(places(input(120), work, Dpi(144), None).is_some_and(|(s, l)| s.top == 0 && l.is_none()));
-        assert!(places(input(119), work, Dpi(144), None).is_none());
-        let (_, list) = places(input(1200), work, Dpi(144), Some(340.0)).unwrap();
+        assert!(places(input(120), work, Dpi(144), 72, None).is_some_and(|(s, l)| s.top == 0 && l.is_none()));
+        assert!(places(input(119), work, Dpi(144), 72, None).is_none());
+        let (_, list) = places(input(1200), work, Dpi(144), 72, Some(340.0)).unwrap();
         assert_eq!(list.unwrap().bottom, 1400, "no further than the work area");
     }
 

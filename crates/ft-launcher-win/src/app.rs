@@ -310,7 +310,7 @@ struct App {
     hidden_origin: Option<HWND>,
     /// A plug-in had a strip when the launcher was summoned: a centred window leaves room for it until the next summon, so the
     /// input row stays where it is when the strip comes or goes.
-    strip_at_summon: bool,
+    strip_at_summon: Option<u32>,
     /// What the command hotkey being dispatched acts on (04's REQ-418, rule C1): set by [`command_press`] around the
     /// dispatch of its own event only, and taken by the tool that event runs. No later effect can see it.
     press: Option<Press>,
@@ -756,7 +756,7 @@ pub fn run(opts: Options) -> i32 {
         #[cfg(feature = "desktop-tests")]
         brought_age: None,
         hidden_origin: None,
-        strip_at_summon: false,
+        strip_at_summon: None,
         press: None,
         running: HashMap::new(),
         showings: 0,
@@ -3074,7 +3074,7 @@ fn apply(effect: Effect) {
                 gui::set_text_at_show(text);
             }
             if was != Some(Mode::Launcher) {
-                with(|a| a.strip_at_summon = a.plugins.strip().is_some());
+                with(|a| a.strip_at_summon = a.plugins.strip().map(|s| s.strip.height()));
             }
             place(placement);
             if let Some(w) = front_of(was, fg, origin) {
@@ -3414,7 +3414,7 @@ fn settings_back() {
 /// keeps what it showed.
 fn settings_row() -> Option<RECT> {
     with(|a| {
-        let p = launcher_at(a, *a.session.placement()?, a.plugins.strip().is_some());
+        let p = launcher_at(a, *a.session.placement()?, a.plugins.strip().map(|s| s.strip.height()));
         let row = (ft_ui::input_window::INPUT_HEIGHT * p.dpi.0 as f32 / 96.0).round() as i32;
         let mut last = RECT::default();
         // SAFETY: a plain query of our own window into a local.
@@ -5706,8 +5706,8 @@ fn height_for(a: &App, p: &ft_launcher_core::placement::Placement) -> i32 {
 }
 
 /// The launcher's own place for its placement `p`: there, or with a plug-in's `strip` over it, the two together in the middle.
-fn launcher_at(a: &App, p: ft_launcher_core::placement::Placement, strip: bool) -> ft_launcher_core::placement::Placement {
-    a.monitors.infos.get(p.monitor).filter(|_| strip).map_or(p, |m| centred_under(&p, strip::room(p.dpi), m))
+fn launcher_at(a: &App, p: ft_launcher_core::placement::Placement, height: Option<u32>) -> ft_launcher_core::placement::Placement {
+    a.monitors.infos.get(p.monitor).zip(height).map_or(p, |(m, h)| centred_under(&p, strip::room(p.dpi, h), m))
 }
 
 /// Where the window goes for the launcher's placement `p`: its own place, larger around it while it shows a large panel, or lower at the
@@ -5717,7 +5717,10 @@ fn shown_at(a: &App, p: ft_launcher_core::placement::Placement) -> ft_launcher_c
     if panel_shows(a) && a.plugins.is_large() {
         enlarged(&launcher_at(a, p, a.strip_at_summon), LARGE_PANEL_SURFACE, m)
     } else {
-        under_strip(&p, strip::room(p.dpi), a.strip_at_summon, strip::wanted(a).is_some(), m)
+        // A centred input row stays put until the next summon, even across a resize.
+        let now = strip::wanted(a).map(|s| s.strip.height());
+        let height = if p.centred { a.strip_at_summon } else { now };
+        height.map_or(p, |h| under_strip(&p, strip::room(p.dpi, h), a.strip_at_summon.is_some(), now.is_some(), m))
     }
 }
 

@@ -1308,6 +1308,29 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
         .collect()
 }
 
+/// Byte lengths have already passed the wire check. Check dimensions before decoding, on the worker.
+fn check_block_images(actions: Vec<Action>) -> Result<Vec<Action>, Fault> {
+    for action in &actions {
+        let Action::Strip(Some((strip, bytes))) = action else { continue };
+        let Some(tree) = &strip.layout else { continue };
+        let mut limits = vec![256; tree.images.len()];
+        tree.root.visit(&mut |n| {
+            if let ft_plugin_core::blocks::Kind::Icon { mask: Some(i), .. } = n.kind {
+                limits[i] = 64;
+            }
+        });
+        let mut rest = &bytes[..];
+        for (&len, limit) in tree.images.iter().zip(limits) {
+            let (part, tail) = rest.split_at(len as usize);
+            if Picture::sent_size(part).is_none_or(|(w, h)| w.max(h) > limit || w.min(h) == 0) {
+                return Err(Fault::Host(ft_plugin_host::Fault::Message(ft_plugin_core::protocol::Fault::Strip)));
+            }
+            rest = tail;
+        }
+    }
+    Ok(actions)
+}
+
 /// The icon of a gauge or the picture of a strip, when it is one a plug-in may send and no larger than there is use for.
 fn small_picture(bytes: &[u8], most: u32) -> Option<Picture> {
     Picture::sent_size(bytes).filter(|(w, h)| (*w).max(*h) <= most).and_then(|_| Picture::from_sent(bytes))
@@ -1507,7 +1530,7 @@ struct PluginLoop {
     fault: Option<Fault>,
     ended: bool,
     /// The picture of its strip, as it was sent and as it is drawn.
-    strip_picture: (Vec<u8>, Option<Picture>, Option<(f32, f32)>),
+    strip_picture: Vec<(Vec<u8>, Option<Picture>)>,
     _alive: Alive,
 }
 
@@ -1710,7 +1733,7 @@ impl PluginLoop {
     /// once the plug-in is done with them.
     fn came(&mut self, calls: usize, result: Result<Vec<Action>, Fault>) -> Turn {
         self.owed += calls;
-        let mut actions = match result {
+        let mut actions = match result.and_then(check_block_images) {
             Ok(actions) => actions,
             Err(fault) => {
                 if self.closing {
@@ -1736,12 +1759,26 @@ impl PluginLoop {
             let came = Instant::now();
             let shown = strip.map(|(strip, bytes)| {
                 // The same picture again, as with every other thing that changes, is not made again.
-                if self.strip_picture.0 != bytes {
-                    let made = small_picture(&bytes, MAX_STRIP_SIDE);
-                    let tint = made.as_ref().and_then(Picture::tint);
-                    self.strip_picture = (bytes, made, tint);
+                let lengths = strip.layout.as_ref().map_or(std::slice::from_ref(&strip.picture), |l| l.images.as_slice());
+                let limit = if strip.layout.is_some() { 256 } else { MAX_STRIP_SIDE };
+                self.strip_picture.resize_with(lengths.len(), Default::default);
+                let mut payload = &bytes[..];
+                for (cache, &len) in self.strip_picture.iter_mut().zip(lengths) {
+                    let (part, rest) = payload.split_at(len as usize);
+                    payload = rest;
+                    if cache.0 != part {
+                        *cache = (part.to_vec(), small_picture(part, limit));
+                    }
                 }
-                Shown { plugin: self.id.to_string(), picture: self.strip_picture.1.clone(), tint: self.strip_picture.2, strip: Arc::from(strip), came }
+                let images: Arc<[_]> = self.strip_picture.iter().map(|(_, p)| p.clone()).collect();
+                let picture = images.first().cloned().flatten();
+                // A mask supplies opacity only, including when it is the first picture in the frame.
+                let mut mask = false;
+                if let Some(tree) = &strip.layout {
+                    tree.root.visit(&mut |n| mask |= matches!(n.kind, ft_plugin_core::blocks::Kind::Icon { mask: Some(0), .. }));
+                }
+                let tint = picture.as_ref().filter(|_| !mask).and_then(Picture::tint);
+                Shown { plugin: self.id.to_string(), picture, images, tint, strip: Arc::from(strip), came }
             });
             if self.status.strip.lock().unwrap_or_else(PoisonError::into_inner).replace(shown).is_none() {
                 (self.wake)();
