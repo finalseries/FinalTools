@@ -210,5 +210,8 @@ mod tests {
         assert_eq!(actions, [Some(Capture), Some(Ocr), Some(PinClipboard), Some(PinFile), Some(TogglePins), Some(ClosePins), Some(ManagePins), None]);
         #[cfg(not(feature = "shot-test-actions"))]
         assert_eq!(ROWS.len(), 8);
+        for r in ROWS {
+            assert!(r.display.both().iter().all(|name| r.aliases.contains(name)), "{} is found by its name in either language", r.id);
+        }
     }
 }

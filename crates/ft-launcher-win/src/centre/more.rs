@@ -695,11 +695,11 @@ fn command(id: Id, did: Did) -> bool {
             }
             let Some(Shown::Actions(base)) = self::shown() else { return true };
             let row = with_live(|l| l.engine_row).flatten();
-            // A name left as it was shown stays the stored one, whatever the language (04's REQ-442). A new engine has
-            // the name that was read in the field.
+            // A name left as it was shown stays the stored one, in whatever language it was shown (04's REQ-442). A new
+            // engine has the name that was read in the field.
             let kept_name = || {
-                let typed = field_text(ids::ENGINE_NAME);
-                row.and_then(|r| base.engines.get(r)).filter(|e| e.shown_name() == typed).map_or(typed, |e| e.name().to_string())
+                let (name, typed) = with_live(|l| l.fields.get(&ids::ENGINE_NAME).map(|f| (f.text().to_string(), f.is_typed()))).flatten().unwrap_or_default();
+                row.and_then(|r| base.engines.get(r)).filter(|e| !typed || e.shown_name() == name).map_or(name, |e| e.name().to_string())
             };
             let template = || field_text(ids::ENGINE_TEMPLATE);
             let edit = match id {
@@ -1103,10 +1103,15 @@ mod tests {
             set_field(ids::ENGINE_TEMPLATE, "https://example.com/?q={q}");
             assert!(event(&Event::Click(ids::ADD)));
             assert_eq!(names().last().unwrap(), "Bing");
+            // Shown in one language and saved in the other.
             assert!(event(&Event::Select(ids::ENGINES, at)));
-            set_field(ids::ENGINE_NAME, "Mine");
-            assert!(event(&Event::Click(ids::SAVE)));
-            assert_eq!(names()[at], "Mine");
+            with(Lang::Zh, || assert!(event(&Event::Click(ids::SAVE))));
+            assert_eq!(names()[at], "必应");
+            for (typed, saved) in [("Bing", "必应"), ("Mine", "Mine")] {
+                assert!(event(&Event::Typed(ids::ENGINE_NAME, typed.into())));
+                assert!(event(&Event::Click(ids::SAVE)));
+                assert_eq!(names()[at], saved);
+            }
         });
     }
 
