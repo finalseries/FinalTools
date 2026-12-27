@@ -378,6 +378,36 @@ fn what_was_deleted_can_be_taken_back_once() {
     assert_eq!((list(&desk), shown(&desk)), (vec![3], Some(3)));
 }
 
+/// REQ-1132 to REQ-1134. Undo shows the first remaining note in list order.
+#[test]
+fn undo_after_partly_restoring_and_deleting_a_batch() {
+    let mut desk = Desk::new(new_id(), None);
+    desk.load(Some(vec![]), vec![], at(0));
+    let mut ids: Vec<_> = (1..=160)
+        .map(|i| desk.add_text("Note", at(i)).unwrap())
+        .collect();
+    desk.open();
+    assert_eq!(desk.trash(&ids[..144], at(161)), 144);
+    desk.go_to(Place::Trash);
+
+    let mut restore = ids[80..144].to_vec();
+    restore.extend([ids[80], note(255)]);
+    desk.restore(&restore, at(162));
+    assert_eq!(desk.to_take_back(), 80);
+    desk.delete(&[ids[79], ids[79], note(255)], at(163));
+    desk.expire(at(164));
+    assert_eq!(desk.to_take_back(), 79);
+
+    desk.go_to(Place::All);
+    desk.take_back(at(165));
+    assert_eq!(desk.shown(), Some(ids[78]));
+    assert_eq!(desk.chosen(), [ids[78]]);
+    assert_eq!(desk.to_take_back(), 0);
+    ids.remove(79);
+    ids.reverse();
+    assert_eq!(desk.list(), ids);
+}
+
 /// REQ-1133 and REQ-1134.
 #[test]
 fn a_deleted_note_is_read_and_restored() {
