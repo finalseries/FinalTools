@@ -498,6 +498,30 @@ fn moved<I: Copy + Eq + Hash>(base: &[I], side: &[I]) -> HashSet<I> {
     moved
 }
 
+/// Of the ids that both have, those that do not stand to all the others as on the other side.
+fn turned<I: Copy + Eq + Hash>(local: &[I], site: &[I]) -> HashSet<I> {
+    let places: HashMap<I, usize> = site.iter().enumerate().map(|(at, id)| (*id, at)).collect();
+    let both = local.iter().filter_map(|id| Some((*id, *places.get(id)?)));
+    let both: Vec<(I, usize)> = both.collect();
+    let mut turned = HashSet::new();
+    // After one that comes later there, or before one that comes earlier.
+    let mut last = 0;
+    for (id, place) in &both {
+        if *place < last {
+            turned.insert(*id);
+        }
+        last = last.max(*place);
+    }
+    let mut first = usize::MAX;
+    for (id, place) in both.iter().rev() {
+        if *place > first {
+            turned.insert(*id);
+        }
+        first = first.min(*place);
+    }
+    turned
+}
+
 /// The `kept` ids, each of which is in `local` or in `site`. They stand as the site has them. What only this computer added,
 /// moved or did not let go stands where this computer has it: after what is before it there. Where both added something at one
 /// place, the site's comes first, and neither runs into the other (REQ-1154). Of two neighbours that were each deleted on one
@@ -516,9 +540,12 @@ fn merge_order<I: Copy + Eq + Hash>(
     let of_site: HashSet<I> = site.iter().copied().collect();
     let of_local: HashSet<I> = local.iter().copied().collect();
     let moved_there = moved(base, site);
-    let moved_here = moved(base, local);
-    let mut own = moved_here.clone();
-    own.retain(|id| !moved_there.contains(id));
+    // What the site moved stands as it is there. So what counts here is only how the others stand to each other: to have two
+    // lines the other way round, one side can have moved the one and the other side the other.
+    let others = local.iter().filter(|id| !moved_there.contains(id));
+    let moved_here = moved(base, &others.copied().collect::<Vec<_>>());
+    let mut own = turned(local, site);
+    own.retain(|id| moved_here.contains(id));
     own.extend(local.iter().filter(|id| !of_site.contains(id)));
 
     // A chain, so that putting something in costs the same everywhere. `None` is before the first.

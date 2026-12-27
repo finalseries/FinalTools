@@ -148,6 +148,15 @@ fn req_1154_what_each_side_did_to_the_lines() {
         ),
         ["c", "s", "l", "d"]
     );
+    // The same two lines are the other way round on both sides, by moving one of them here and the other one there.
+    assert_eq!(
+        case(
+            &[(1, "a"), (2, "b"), (3, "c")],
+            &[(2, "b"), (10, "l"), (1, "a"), (3, "c")],
+            &[(2, "b"), (20, "s"), (3, "c"), (1, "a")]
+        ),
+        ["b", "s", "l", "c", "a"]
+    );
     // Nor does one that goes because its text is there already.
     let of = |entries: &[(u128, &str)], marks: usize| {
         let mut lines = note(entries);
@@ -977,6 +986,11 @@ fn random_folders_by_the_rule() {
             ids.iter().filter(|id| of.contains(id)).copied().collect()
         };
         let [b, l, s, o] = [&base, &local, &site, &out].map(|folders| stand(folders));
+        if within(&l, &s) == within(&s, &l) {
+            for side in [&l, &s] {
+                assert_eq!(within(&o, side), *side, "seed {seed}: the order of both");
+            }
+        }
         if within(&b, &l) == within(&l, &b) && within(&b, &s) == within(&s, &b) {
             for side in [&l, &s] {
                 let new = side
@@ -1158,7 +1172,8 @@ fn check(base: &[Line], local: &[Line], site: &[Line], out: &[Line], moves: bool
             ids.into_iter().filter(there).collect()
         };
         let as_before = |side| left(of(base, side)) == left(of(side, base));
-        if !base.is_empty() && as_before(local) && as_before(site) {
+        let agree = left(of(local, site)) == left(of(site, local));
+        if agree || (!base.is_empty() && as_before(local) && as_before(site)) {
             assert_eq!(of(out, side), of(side, out), "the order of a side");
         }
         if !moves {
@@ -1479,13 +1494,20 @@ fn random_rivals_are_the_same_from_both_sides() {
                 ids.filter(|id| find(within, *id).is_some() && find(&one, *id).is_some())
                     .collect()
             };
-            if [&a, &b].map(|side| order(side, &base) == order(&base, side)) == [true, true] {
+            let as_before = |side: &[Line]| order(side, &base) == order(&base, side);
+            if order(&a, &b) == order(&b, &a) || (as_before(&a) && as_before(&b)) {
                 for side in [&a, &b] {
                     assert_eq!(
                         order(side, side),
                         order(&one, side),
                         "seed {seed}: the order"
                     );
+                }
+            }
+            // What only one side moved stands as it does there.
+            for (still, side) in [(&a, &b), (&b, &a)] {
+                if as_before(still) {
+                    assert_eq!(order(side, side), order(&one, side), "seed {seed}: moved");
                 }
             }
             let on_both = |group| {
