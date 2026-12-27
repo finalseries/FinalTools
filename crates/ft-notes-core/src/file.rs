@@ -44,8 +44,13 @@ struct StoredNote<L> {
     modified: u64,
     #[serde(deserialize_with = "Option::deserialize")]
     trashed: Option<u64>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    with_folder: bool,
+    // Only ever true.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some"
+    )]
+    with_folder: Option<bool>,
     lines: L,
 }
 
@@ -91,12 +96,13 @@ fn some<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T
 struct StoredFolder {
     id: FolderId,
     name: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    also: Vec<FolderId>,
-}
-
-fn is_false(b: &bool) -> bool {
-    !b
+    // Never empty.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some"
+    )]
+    also: Option<Vec<FolderId>>,
 }
 
 /// The first version that can hold it.
@@ -128,7 +134,7 @@ pub fn write_note(head: &Head, lines: &[Line]) -> String {
         created,
         modified,
         trashed,
-        with_folder,
+        with_folder: with_folder.then_some(true),
         lines,
     };
     write(v, data)
@@ -157,9 +163,10 @@ pub fn read_note(text: &str) -> Result<(Head, Vec<Line>), ReadError> {
         created,
         modified,
         trashed,
-        with_folder,
+        with_folder: with_folder.is_some(),
     };
-    if v != note_version(&head, &lines) || (with_folder && trashed.is_none()) {
+    let wrong = with_folder == Some(false) || (head.with_folder && trashed.is_none());
+    if wrong || v != note_version(&head, &lines) {
         return Err(ReadError::Damaged);
     }
     Ok((head, lines))
@@ -173,7 +180,7 @@ pub fn write_folders(folders: &[Folder]) -> String {
             .map(|f| StoredFolder {
                 id: f.id,
                 name: f.name.clone(),
-                also: f.also.clone(),
+                also: Some(f.also.clone()).filter(|also| !also.is_empty()),
             })
             .collect::<Vec<_>>(),
     )
@@ -187,9 +194,10 @@ pub fn read_folders(text: &str) -> Result<Vec<Folder>, ReadError> {
     let mut folders = Vec::with_capacity(stored.len());
     for StoredFolder { id, name, also } in stored {
         let made = library.create_folder(id, &name);
-        if made.is_err() || name.trim() != name {
+        if made.is_err() || name.trim() != name || also.as_ref().is_some_and(Vec::is_empty) {
             return Err(ReadError::Damaged);
         }
+        let also = also.unwrap_or_default();
         folders.push(Folder { id, name, also });
     }
     let ids = folders.iter().flat_map(|f| f.also.iter().chain([&f.id]));

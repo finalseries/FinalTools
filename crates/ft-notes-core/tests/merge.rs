@@ -209,6 +209,17 @@ fn k_1132_chosen_differently_on_two_computers() {
         texts(&merged(&both, &first, &two)),
         ["!乙版", "!甲版", "x", "y"]
     );
+    // The one that both kept was changed on both sides as well: all the words are there to choose from.
+    let with = |lines: &[Line], text: &str| {
+        let mut lines = lines.to_vec();
+        let at = lines.iter().position(|l| l.id == both[2].id).unwrap();
+        lines[at] = line(both[2].id, text);
+        lines
+    };
+    let (local, site) = (with(&second, "乙版一"), with(&two, "乙版二"));
+    let four = ["!乙版一", "!乙版二", "!甲版", "x", "y"];
+    assert_eq!(texts(&merged(&both, &local, &site)), four);
+    assert_eq!(texts(&merged(&both, &site, &local)), four);
     // The same choice twice is a choice.
     assert_eq!(shown(&merged(&both, &first, &first)), ["x", "甲版", "y"]);
     let mut elsewhere = first.clone();
@@ -238,6 +249,17 @@ fn req_1143_without_a_common_version_nothing_is_lost_or_doubled() {
         &mut ids(5000),
     );
     assert!(same == local);
+
+    // What is only here stands between the lines that both have, as it does here.
+    let local = note(&[(1, "a"), (10, "x"), (2, "b"), (11, "y"), (3, "c")]);
+    let site = note(&[(1, "a"), (2, "b"), (20, "z"), (3, "c")]);
+    let (_, both) = merge_note(
+        None,
+        Version::new(&h, &local),
+        Version::new(&h, &site),
+        &mut ids(5000),
+    );
+    assert_eq!(shown(&both), ["a", "x", "b", "z", "y", "c"]);
 }
 
 #[test]
@@ -449,11 +471,101 @@ fn k_1123_two_folders_of_one_name_are_one() {
     assert_eq!(names(&merge_folders(&[], &mine, &one)), names(&one));
 }
 
+#[test]
+fn folders_that_are_one_stay_one_whichever_side_knows_it() {
+    let with = |n, name: &str, also: &[u8]| Folder {
+        also: also.iter().map(|n| FolderId([*n; 16])).collect(),
+        ..folder(n, name)
+    };
+    let one = |local: &[Folder], site: &[Folder]| {
+        let out = merge_folders(&[], local, site);
+        let out: Vec<_> = names(&out)
+            .into_iter()
+            .map(|(n, name, also)| (n, name.to_owned(), also))
+            .collect();
+        out
+    };
+    // Only this computer knows that 7 is in 4.
+    assert_eq!(
+        one(&[with(4, "工作", &[7])], &[folder(7, "办公")]),
+        [(7, "办公".to_owned(), vec![4])]
+    );
+    // 7 has a name here that is another folder's there, wherever that one stands.
+    let (two, four) = (folder(2, "办公"), with(4, "工作", &[7]));
+    let expected = [
+        (2, "办公".to_owned(), vec![]),
+        (4, "工作".to_owned(), vec![7]),
+    ];
+    let site = [two.clone(), four.clone()];
+    assert_eq!(one(&[folder(7, "办公")], &site), expected);
+    let mut turned = one(&[folder(7, "办公")], &[four, two]);
+    turned.reverse();
+    assert_eq!(turned, expected);
+    // One that is gone for both, and a chain of three.
+    assert_eq!(
+        one(&[with(5, "b", &[9])], &[with(4, "a", &[9])]),
+        [(4, "a".to_owned(), vec![5, 9])]
+    );
+    assert_eq!(
+        one(&[with(5, "c", &[4, 6])], &[folder(4, "a"), folder(6, "b")]),
+        [(4, "a".to_owned(), vec![5, 6])]
+    );
+}
+
+/// Whatever two computers know of their folders: afterwards each id leads to one folder, those that were one on a side are
+/// one, and the file can be read.
+#[test]
+fn random_folders() {
+    for seed in 1..=20_000u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut side = || {
+            let mut ids: Vec<u8> = (1..=7).collect();
+            let mut names = vec!["a", "b", "c", "d", "A1"];
+            let mut out = Vec::new();
+            for _ in 0..rng.below(5) {
+                let mut take = || ids.remove(rng.below(ids.len()));
+                let id = take();
+                let mut also = Vec::new();
+                if ids.len() > 4 && rng.below(3) == 0 {
+                    also.push(FolderId([ids.remove(rng.below(ids.len())); 16]));
+                }
+                let name = names.remove(rng.below(names.len()));
+                out.push(Folder {
+                    also,
+                    ..folder(id, name)
+                });
+            }
+            out
+        };
+        let (local, site) = (side(), side());
+        let out = merge_folders(&[], &local, &site);
+        assert!(
+            read_folders(&write_folders(&out)) == Ok(out.clone()),
+            "seed {seed}"
+        );
+        let all = |f: &Folder| f.also.iter().copied().chain([f.id]).collect::<Vec<_>>();
+        for folder in local.iter().chain(&site) {
+            let holds = |f: &&Folder| all(folder).iter().all(|id| all(f).contains(id));
+            assert_eq!(out.iter().filter(holds).count(), 1, "seed {seed}");
+        }
+        let stays = |f: &Folder| {
+            site.iter().any(|s| s.id == f.id) || !site.iter().any(|s| all(f).contains(&s.id))
+        };
+        assert!(out.iter().all(stays), "seed {seed}: the site's id stays");
+        assert!(merge_folders(&site, &out, &site) == out, "seed {seed}");
+        assert!(
+            merge_folders(&[], &out, &out) == out,
+            "seed {seed}: nothing more to do"
+        );
+    }
+}
+
 // ---- The files ----
 
 /// The format as version 2 of it will be on users' disks and in what is synchronised: this text must stay readable.
 #[test]
 fn the_format_of_version_2() {
+    let simple = head();
     let text = concat!(
         r#"{"v":2,"data":{"id":"01010101010101010101010101010101","folder":null,"pinned":false,"created":1,"modified":1,"trashed":5,"with_folder":true,"lines":["#,
         r#"{"id":"00000000000000000000000000000001","style":"body","text":"甲","rival":"00000000000000000000000000000001"}]}}"#
@@ -475,10 +587,20 @@ fn the_format_of_version_2() {
     ] {
         assert!(read_note(&text.replacen(from, to, 1)).is_err(), "{to}");
     }
-    let plain = write_note(&common_head(), &common::lines(&["a"]));
+    for (from, to) in [
+        (r#""trashed":null"#, r#""trashed":null,"with_folder":false"#),
+        (r#""trashed":null"#, r#""trashed":5,"with_folder":true"#),
+    ] {
+        let plain = write_note(&simple, &common::lines(&["a"]));
+        assert!(read_note(&plain.replacen(from, to, 1)).is_err(), "{to}");
+    }
+    let plain = write_note(&simple, &common::lines(&["a"]));
     assert!(plain.starts_with(r#"{"v":1,"#));
     assert!(read_note(&plain.replacen(r#""v":1"#, r#""v":2"#, 1)).is_err());
 
+    let plain = write_folders(&[folder(1, "工作")]);
+    assert!(read_folders(&plain).is_ok());
+    assert!(read_folders(&plain.replacen('}', r#","also":[]}"#, 1)).is_err());
     let text = r#"{"v":2,"data":[{"id":"01010101010101010101010101010101","name":"工作","also":["02020202020202020202020202020202"]}]}"#;
     let one = Folder {
         also: vec![FolderId([2; 16])],
@@ -492,10 +614,6 @@ fn the_format_of_version_2() {
     ))
     .is_err());
     assert!(read_folders(&text.replacen(r#""v":2"#, r#""v":1"#, 1)).is_err());
-}
-
-fn common_head() -> Head {
-    head()
 }
 
 // ---- Many random edits ----
@@ -643,6 +761,9 @@ fn random(seed: u64) {
     assert!(both(&base, &base, &b) == b, "seed {seed}: only the other");
     let one = both(&base, &b, &a);
     check(&base, &b, &a, &one, moves);
+    // The same without a version that both had: nothing is known to be deleted.
+    let every = both(&[], &b, &a);
+    check(&[], &b, &a, &every, moves);
     // Then a third computer comes, that has seen neither, and the first one goes on meanwhile.
     let c = edited(&base, &mut rng, 3, moves);
     let two = both(&base, &c, &one);

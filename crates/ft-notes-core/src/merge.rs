@@ -173,13 +173,16 @@ fn merge_lines(
 
     let mut out = Vec::with_capacity(order.len());
     for id in order {
-        let (mut line, other) = match (l.get(&id), s.get(&id)) {
+        let (mut line, mut other) = match (l.get(&id), s.get(&id)) {
             (Some(local), Some(site)) => merge_line(b.get(&id).copied(), local, site, new_id),
             (Some(line), None) | (None, Some(line)) => ((*line).clone(), None),
             (None, None) => unreachable!("every id is of a side"),
         };
         if let Some(group) = again.get(&id) {
             line.rival = Some(*group);
+            if let Some(other) = &mut other {
+                other.rival = Some(*group);
+            }
         }
         out.push(line);
         out.extend(other);
@@ -324,7 +327,8 @@ fn merge_order<I: Copy + Eq + Hash>(
             last = Some(*id);
         }
     }
-    let new_there = |id: &I| of_site.contains(id) && !of_base.contains(id);
+    let known = |id: &I| of_base.contains(id) || of_local.contains(id);
+    let new_there = |id: &I| of_site.contains(id) && !known(id);
     let mut before = None;
     for id in local.iter().filter(|id| kept.contains(id)) {
         if own.contains(id) {
@@ -378,37 +382,50 @@ pub fn merge_folders(base: &[Folder], local: &[Folder], site: &[Folder]) -> Vec<
     join(out, site)
 }
 
-/// Makes one of the folders that have one name, or that one side made one already.
+/// Makes one of the folders that one side made one already, and then of those that have one name. What each folder is comes
+/// first: a name can be another folder's by now.
 fn join(folders: Vec<Folder>, site: &[Folder]) -> Vec<Folder> {
     let there: HashSet<FolderId> = site.iter().map(|f| f.id).collect();
-    let mut out: Vec<Folder> = Vec::with_capacity(folders.len());
-    // The site's first, each group in its order.
-    let (first, rest): (Vec<_>, Vec<_>) =
-        folders.iter().cloned().partition(|f| there.contains(&f.id));
-    for folder in first.into_iter().chain(rest) {
+    let places = folders.iter().enumerate().map(|(at, f)| (f.id, at));
+    let places: HashMap<FolderId, usize> = places.collect();
+    // The site's first, each part in its order: the first of those that become one keeps its id and its name.
+    let (first, rest): (Vec<_>, Vec<_>) = folders.into_iter().partition(|f| there.contains(&f.id));
+
+    // Which folders share an id, directly or by a third one.
+    let mut out: Vec<Folder> = Vec::with_capacity(places.len());
+    for mut folder in first.into_iter().chain(rest) {
+        let ids: HashSet<FolderId> = folder.also.iter().copied().chain([folder.id]).collect();
+        let shares = |f: &Folder| ids.contains(&f.id) || f.also.iter().any(|id| ids.contains(id));
+        let (same, others): (Vec<_>, Vec<_>) = out.into_iter().partition(shares);
+        out = others;
+        let mut same = same.into_iter();
+        if let Some(mut one) = same.next() {
+            same.chain([folder]).for_each(|f| absorb(&mut one, f));
+            folder = one;
+        }
+        out.push(folder);
+    }
+    out.sort_by_key(|f| (!there.contains(&f.id), places[&f.id]));
+
+    let mut named: Vec<Folder> = Vec::with_capacity(out.len());
+    for folder in out {
         let name = folder.name.to_lowercase();
-        let same = out
-            .iter_mut()
-            .find(|f| f.name.to_lowercase() == name || f.also.contains(&folder.id));
-        match same {
-            Some(one) => {
-                one.also.push(folder.id);
-                one.also.extend(folder.also);
-            }
-            None => out.push(folder),
+        match named.iter_mut().find(|f| f.name.to_lowercase() == name) {
+            Some(one) => absorb(one, folder),
+            None => named.push(folder),
         }
     }
-    let places: HashMap<FolderId, usize> = folders
-        .iter()
-        .enumerate()
-        .map(|(at, f)| (f.id, at))
-        .collect();
-    out.sort_by_key(|f| places[&f.id]);
-    // One id leads to one folder.
-    let mut taken: HashSet<FolderId> = out.iter().map(|f| f.id).collect();
-    for folder in &mut out {
+    named.sort_by_key(|f| places[&f.id]);
+    for folder in &mut named {
+        let own = folder.id;
+        folder.also.retain(|id| *id != own);
         folder.also.sort_unstable();
-        folder.also.retain(|id| taken.insert(*id));
+        folder.also.dedup();
     }
-    out
+    named
+}
+
+fn absorb(one: &mut Folder, other: Folder) {
+    one.also.push(other.id);
+    one.also.extend(other.also);
 }

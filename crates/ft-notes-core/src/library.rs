@@ -163,8 +163,11 @@ impl Library {
         if self.has_folder(id) {
             return Some(id);
         }
-        let mut joined = self.folders.iter().filter(|_| self.joined);
-        joined.find(|f| f.also.contains(&id)).map(|f| f.id)
+        if !self.joined {
+            return None;
+        }
+        let holds = |f: &&Folder| f.also.contains(&id);
+        self.folders.iter().find(holds).map(|f| f.id)
     }
 
     fn has_folder(&self, id: FolderId) -> bool {
