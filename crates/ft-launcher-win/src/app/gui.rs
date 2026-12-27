@@ -1194,15 +1194,19 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let r = gpui_proc(hwnd, msg, wp, lp);
             let let_go = let_go(hwnd);
             refresh_monitors();
-            let Some((rc, moved)) = let_go else { return Some(r) };
-            let at = with(|a| {
-                let monitor = a.monitors.of_window(hwnd);
-                (monitor, PointPx { x: dragged_left(a, monitor, rc.left), y: dragged_top(a, monitor, rc.top) })
+            let ended = let_go.and_then(|(rc, moved)| {
+                with(|a| {
+                    let monitor = a.monitors.of_window(hwnd);
+                    // The place that is remembered is the launcher's, also when a large panel or a strip had moved it.
+                    let top_left = PointPx { x: dragged_left(a, monitor, rc.left), y: dragged_top(a, monitor, rc.top) };
+                    Event::DragEnded { top_left, monitor, moved }
+                })
             });
             DRAGGING.with(|d| d.set(false));
-            if let Some((monitor, top_left)) = at {
-                // The place that is remembered is the launcher's, also when a large panel or a strip had moved it.
-                dispatch(Event::DragEnded { top_left, monitor, moved });
+            match ended {
+                Some(e) => dispatch(e),
+                // The room a strip asked for meanwhile is made now, as a dispatch does.
+                None => refresh(),
             }
             Some(r)
         }
