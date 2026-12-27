@@ -117,6 +117,8 @@ pub enum Field {
     /// A value 03's decoder refuses: a bring-in time, or an engine.
     Actions,
     Accent,
+    /// 外观主题 names no folder.
+    Skin,
     /// More command hotkeys than [`prefs::COMMAND_HOTKEY_CAP`].
     CommandHotkeysFull,
     CommandTarget { index: usize },
