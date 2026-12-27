@@ -364,15 +364,9 @@ impl Desk {
     fn settle(&mut self, before: &[NoteId]) {
         let list = self.list();
         // A large selection or a run of removed neighbours can ask about many ids.
-        // Use the set only for membership, never for the order of either list.
         let probes = self.chosen.len() + before.len().saturating_sub(list.len());
-        let set =
-            (list.len().min(probes) >= 64).then(|| list.iter().copied().collect::<HashSet<_>>());
-        let listed = |id: &NoteId| match &set {
-            Some(set) => set.contains(id),
-            None => list.contains(id),
-        };
-        self.chosen.retain(listed);
+        let listed = membership(&list, probes);
+        self.chosen.retain(&listed);
         if let Some(shown) = self.shown.filter(|id| !listed(id)) {
             let at = before.iter().position(|id| *id == shown).unwrap_or(0);
             let below = before[at.min(before.len())..].iter();
@@ -669,7 +663,9 @@ impl Desk {
             // A search finds them again.
             desk.search_more();
         });
-        if let Some(first) = self.list().into_iter().find(|id| removed.contains(id)) {
+        let list = self.list();
+        let restored = membership(&removed, list.len());
+        if let Some(first) = list.into_iter().find(restored) {
             self.show(Some(first));
         }
     }
@@ -677,7 +673,8 @@ impl Desk {
     /// REQ-1133.
     pub fn restore(&mut self, ids: &[NoteId], now: Now) {
         self.with_list(|desk| desk.notes.restore(ids, now));
-        self.removed.retain(|id| !ids.contains(id));
+        let restored = membership(ids, self.removed.len());
+        self.removed.retain(|id| !restored(id));
     }
 
     /// REQ-1134, after the person confirmed.
@@ -694,8 +691,8 @@ impl Desk {
 
     fn after_deleting(&mut self) {
         self.forget_indexes();
-        let library = self.notes.library();
-        self.removed.retain(|id| library.head(*id).is_some());
+        let head = self.notes.library().lookup(self.removed.len());
+        self.removed.retain(|id| head(*id).is_some());
     }
 
     /// REQ-1129.
@@ -767,6 +764,15 @@ impl Desk {
     fn shown_is_trashed(&self) -> Option<bool> {
         let head = self.shown.and_then(|id| self.library().head(id));
         head.map(|h| h.trashed.is_some())
+    }
+}
+
+// Keep short scans cheap. Only membership uses the set, never the order of either list.
+fn membership(ids: &[NoteId], probes: usize) -> impl Fn(&NoteId) -> bool + '_ {
+    let set = (ids.len().min(probes) >= 64).then(|| ids.iter().copied().collect::<HashSet<_>>());
+    move |id| match &set {
+        Some(set) => set.contains(id),
+        None => ids.contains(id),
     }
 }
 

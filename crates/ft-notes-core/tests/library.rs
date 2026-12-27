@@ -5,7 +5,7 @@ mod common;
 use common::lines;
 use ft_notes_core::file::{read_folders, read_note, write_folders, write_note, ReadError};
 use ft_notes_core::library::{days_left, Folder, FolderError, Library, Place};
-use ft_notes_core::note::{FolderId, Head, NoteId};
+use ft_notes_core::note::{Digest, FolderId, Head, LineId, NoteId};
 
 const DAY: u64 = 86_400_000;
 
@@ -262,6 +262,29 @@ fn a_note_file_gives_the_note_back() {
     };
     let lines = lines(&["# \"标题\"", "\t- \u{0}\\", "[x] ", "<7>", ""]);
     assert!(read_note(&write_note(&head, &lines)) == Ok((head, lines)));
+}
+
+#[test]
+fn ids_and_digests_keep_two_lowercase_hex_digits_per_byte() {
+    fn check(value: impl std::fmt::Display + serde::Serialize, bytes: &[u8]) {
+        let expected: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(value.to_string(), expected);
+        assert_eq!(
+            serde_json::to_string(&value).unwrap(),
+            format!(r#""{expected}""#)
+        );
+    }
+
+    // Exercise every byte at every position, including a leading zero.
+    for start in 0..=u8::MAX {
+        let byte = |i| start.wrapping_add(i as u8);
+        let id = std::array::from_fn(byte);
+        let digest = std::array::from_fn(byte);
+        check(NoteId(id), &id);
+        check(FolderId(id), &id);
+        check(LineId(id), &id);
+        check(Digest(digest), &digest);
+    }
 }
 
 /// The format as version 1 of it is on users' disks: this text must stay readable.
