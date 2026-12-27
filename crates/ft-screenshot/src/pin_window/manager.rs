@@ -35,8 +35,8 @@ use windows::{
 };
 
 const CLASS: PCWSTR = w!("FinalTools.Screenshot.PinManager");
-const GROUND: Rgb = [24, 28, 38];
-const DANGER: Rgb = [196, 43, 48];
+pub(super) const GROUND: Rgb = [24, 28, 38];
+pub(super) const DANGER: Rgb = [196, 43, 48];
 
 // Logical pixels.
 const SIZE: (i32, i32) = (800, 560);
@@ -768,7 +768,7 @@ impl State {
 }
 
 /// The whole picture within these limits. A small one keeps its size.
-fn shrink(image: &PinImage, width: i32, height: i32) -> Result<(Vec<u8>, usize), Notice> {
+pub(super) fn shrink(image: &PinImage, width: i32, height: i32) -> Result<(Vec<u8>, usize), Notice> {
     let of = image.as_output_image();
     let (w, h) = (f64::from(of.width), f64::from(of.height));
     let scale = (f64::from(width) / w).min(f64::from(height) / h).min(1.);
@@ -796,10 +796,10 @@ fn shrink(image: &PinImage, width: i32, height: i32) -> Result<(Vec<u8>, usize),
     Ok((surface.bgra().to_vec(), all.right as usize))
 }
 
-struct Brush<'a> {
-    canvas: Canvas<'a>,
-    texts: &'a mut HashMap<(String, u32), GlyphMask>,
-    scale: f32,
+pub(super) struct Brush<'a> {
+    pub canvas: Canvas<'a>,
+    pub texts: &'a mut HashMap<(String, u32), GlyphMask>,
+    pub scale: f32,
 }
 
 fn float(r: RECT) -> Rect {
@@ -812,17 +812,17 @@ fn float(r: RECT) -> Rect {
 }
 
 impl Brush<'_> {
-    fn fill(&mut self, r: RECT, radius: f32, color: Rgb, alpha: f32) {
+    pub fn fill(&mut self, r: RECT, radius: f32, color: Rgb, alpha: f32) {
         (self.canvas).fill(float(r), radius * self.scale, color, alpha);
     }
 
-    fn outline(&mut self, r: RECT, radius: f32, color: Rgb) {
+    pub fn outline(&mut self, r: RECT, radius: f32, color: Rgb) {
         let s = self.scale;
         self.canvas.outline(float(r), radius * s, 2. * s, color, 1.);
     }
 
     /// Between top and bottom, from the left or in the middle.
-    fn text(
+    pub fn text(
         &mut self,
         r: RECT,
         text: &str,

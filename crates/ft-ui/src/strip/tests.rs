@@ -314,8 +314,8 @@ fn a_strip_that_folds_keeps_what_is_on_it_in_its_place(cx: &mut TestAppContext) 
 #[gpui::test]
 fn a_gauge_s_card_is_as_high_as_what_it_says(cx: &mut TestAppContext) {
     use crate::gauge::Gauge;
-    use ft_plugin_core::protocol::{GaugeCard, GaugeLine, Level, Ring};
-    let line = |note: &str, ring: bool| GaugeLine { left: "本周".into(), right: "61%".into(), ring: ring.then_some(Ring { value: 61, level: Level::Info }), note: note.into() };
+    use ft_plugin_core::protocol::{GaugeCard, GaugeLine, Ring};
+    let line = |note: &str, ring: bool| GaugeLine { left: "本周".into(), right: "61%".into(), ring: ring.then_some(Ring { value: 61, mark: Some(40), ..Ring::default() }), note: note.into() };
     let cards = [
         GaugeCard { title: "Claude".into(), ..GaugeCard::default() },
         GaugeCard { title: "Claude".into(), subtitle: "a@example.com".into(), lines: vec![line("周四 2:00 重置", true), line("", false)], foot: "18:05 查到".into() },
@@ -464,4 +464,41 @@ fn cues_seek_locally_and_a_hidden_layout_has_no_timer(cx: &mut TestAppContext) {
     assert_eq!(v.read_with(cx, |v, _| v.due.as_ref().unwrap().0) - cx.executor().now(), Duration::from_secs(1));
     cx.update(|window, cx| v.update(cx, |v, _| v.suspend(window)));
     assert!(v.read_with(cx, |v, _| v.due.is_none()));
+}
+
+/// GPUI tells only that the pointer came or went. A song that changes under it, or a strip that was hidden under it and is
+/// back, must not take the buttons away until it leaves and comes again.
+#[gpui::test]
+fn the_buttons_stay_under_a_pointer_that_stays(cx: &mut TestAppContext) {
+    use ft_plugin_core::blocks::*;
+    let make = |title: &str| {
+        let over = Node::new(Kind::Icon { icon: Icon::Play, mask: None, strong: true, disabled: false }).fixed(28).click(Click::Press("play".into()));
+        let root = Node::row(10, vec![Node::hover(Node::text("idle", Style::Body), over)]);
+        Strip { title: title.into(), layout: Some(Box::new(Layout::new(72, root))), ..Strip::default() }
+    };
+    let host = host(cx, make("one"));
+    let (v, cx) = strip_window(cx, &host, 640.);
+    let there = |v: &gpui::Entity<StripWindow>, cx: &mut VisualTestContext| v.read_with(cx, |v, _| v.local.inside());
+    cx.simulate_mouse_move(point(px(15.), px(200.)), None, Modifiers::none());
+    assert!(!there(&v, cx));
+    cx.simulate_mouse_move(point(px(15.), px(35.)), None, Modifiers::none());
+    assert!(there(&v, cx));
+    show(&host, &v, cx, make("two"));
+    assert!(there(&v, cx), "another song");
+    // Hidden there is no frame, so GPUI still takes the pointer for the one it was.
+    v.update_in(cx, |v, window, _| v.suspend(window));
+    show(&host, &v, cx, make("two"));
+    assert!(there(&v, cx), "it is back");
+    cx.simulate_mouse_move(point(px(15.), px(200.)), None, Modifiers::none());
+    assert!(!there(&v, cx));
+    // A frame with nothing on it: GPUI begins anew with the next one.
+    cx.simulate_mouse_move(point(px(15.), px(35.)), None, Modifiers::none());
+    let was = host.shown.borrow_mut().take();
+    v.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(!there(&v, cx));
+    *host.shown.borrow_mut() = was;
+    v.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(there(&v, cx), "GPUI says so of a new one under the pointer");
 }

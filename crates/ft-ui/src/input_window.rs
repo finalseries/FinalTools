@@ -2172,7 +2172,7 @@ mod tests {
         const LOOKS: [GlowLook; 5] = [GlowLook::Stripes, GlowLook::Crumble, GlowLook::Dust, GlowLook::Count, GlowLook::Fuse];
         let host = PanelHost::open(Tree { root: Node { id: "t".into(), kind: Kind::Divider } });
         let gauge = |k: usize| {
-            let rings = [100, 38, 0].map(|value| Ring { value, level: Level::Warning })[..k.min(2)].to_vec();
+            let rings = [100, 38, 0].map(|value| Ring { value, level: Level::Warning, mark: Some(41) })[..k.min(2)].to_vec();
             Gauge { plugin: format!("p{k}"), icon: None, rings, text: "每周剩 25%，周三重置".repeat(k), badge: "甲".repeat(k % 3), glow: (k > 0).then(|| Glow { step: k.min(3) as u8, left: 24, of: 72, look: LOOKS[k] }), card: None }
         };
         *host.gauges.borrow_mut() = (0..5).map(gauge).collect();
@@ -2924,7 +2924,7 @@ mod tests {
         use ft_plugin_core::protocol::{Glow, GlowLook, Level, Ring};
         let glow = |step, look| Some(Glow { step, left: 24, of: 72, look });
         let button = |id: &str, enabled, glow| pui::DialButton { id: id.into(), label: "用".into(), enabled, strong: false, glow };
-        let dial = |id: &str, buttons| pui::Dial { id: id.into(), rings: vec![Ring { value: 40, level: Level::Warning }], title: "x".into(), value: "40".into(), buttons, ..pui::Dial::default() };
+        let dial = |id: &str, buttons| pui::Dial { id: id.into(), rings: vec![Ring { value: 40, level: Level::Warning, mark: Some(60) }], title: "x".into(), value: "40".into(), buttons, ..pui::Dial::default() };
         let tree = |n: usize| {
             let dials = [dial("a", vec![button("use", true, glow(3, GlowLook::Stripes))]), dial("b", vec![button("use", false, glow(2, GlowLook::Dust))]), dial("c", vec![button("no", true, glow(1, GlowLook::Fuse)), button("use", true, None)])];
             Tree { root: node("d", Kind::Dials { dials: dials[..n].to_vec(), stays: false }) }
@@ -3056,8 +3056,8 @@ mod tests {
     /// Cards of one name in two components turn each to its own number, and a ring that went is forgotten.
     #[gpui::test]
     fn a_ring_is_its_component_s(cx: &mut TestAppContext) {
-        use ft_plugin_core::protocol::{Level, Ring};
-        let dials = |id: &str, names: std::ops::Range<usize>, value| node(id, Kind::Dials { dials: names.map(|k| pui::Dial { id: k.to_string(), title: "x".into(), rings: vec![Ring { value, level: Level::Info }; 2], ..pui::Dial::default() }).collect(), stays: false });
+        use ft_plugin_core::protocol::Ring;
+        let dials = |id: &str, names: std::ops::Range<usize>, value| node(id, Kind::Dials { dials: names.map(|k| pui::Dial { id: k.to_string(), title: "x".into(), rings: vec![Ring { value, ..Ring::default() }; 2], ..pui::Dial::default() }).collect(), stays: false });
         let tree = |children| Some(Rc::new(Tree { root: node("root", Kind::Column { children }) }));
         let host = PanelHost::open(Tree { root: node("none", Kind::Divider) });
         *host.tree.borrow_mut() = tree((0..7).map(|k| dials(&format!("d{k}"), 0..5, 10 * k as u8)).collect());

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::protocol::{GaugeCard, GaugeLine};
-use gpui::{div, ease_out_quint, img, prelude::*, px, Animation, AnimationExt, Context, Div, FontWeight, Hsla, ImageSource, Render, SharedString, Task, Window};
+use gpui::{div, ease_out_quint, img, prelude::*, px, Animation, AnimationExt, Context, Div, FontWeight, ImageSource, Render, SharedString, Task, Window};
 
 use super::{one_line, StripEvent, StripHost};
 use crate::gauge::{self, Gauge};
@@ -105,11 +105,7 @@ impl CardWindow {
 }
 
 fn line(l: &GaugeLine, t: &Theme) -> Div {
-    let bar = l.ring.as_ref().map(|r| {
-        let part = f32::from(r.value.min(100)) / 100.0;
-        let all: Hsla = if t.high_contrast { t.disabled.into() } else { t.blank };
-        div().mt(px(OFF_BAR)).h(px(BAR)).w_full().rounded_full().overflow_hidden().bg(all).child(div().h_full().w(gpui::relative(part)).rounded_full().bg(gauge::colour(r.level, t)))
-    });
+    let bar = l.ring.as_ref().map(|r| div().mt(px(OFF_BAR)).h(px(BAR)).w_full().child(gauge::bar(gauge::Part::of(r, t), t)));
     div()
         .debug_selector(|| "ft-gauge-line".into())
         .mt(px(GAP))
