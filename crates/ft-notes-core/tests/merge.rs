@@ -166,6 +166,15 @@ fn req_1154_what_each_side_did_to_the_lines() {
         ),
         ["a", "b", "p", "y", "s", "l", "c"]
     );
+    // Nor does what was added here before it.
+    assert_eq!(
+        case(
+            &[(1, "p"), (2, "a"), (3, "b"), (4, "y"), (5, "c")],
+            &[(1, "p"), (10, "l"), (4, "y"), (2, "a"), (3, "b"), (5, "c")],
+            &[(2, "a"), (3, "b"), (1, "p"), (4, "y"), (20, "s"), (5, "c")]
+        ),
+        ["a", "b", "p", "l", "y", "s", "c"]
+    );
     // Nor does one that goes because its text is there already.
     let of = |entries: &[(u128, &str)], marks: usize| {
         let mut lines = note(entries);
@@ -1137,6 +1146,17 @@ fn edited(lines: &[Line], rng: &mut Rng, side: u64, moves: bool) -> Vec<Line> {
 /// Whether two lines that stand one after the other behind a third on a side are the other way round there, though the other
 /// side does not have them so.
 fn askew<I: PartialEq + Copy>(out: &[I], sides: [&[I]; 2]) -> bool {
+    // What only one side has can stand between them.
+    let without = |side: usize| -> Vec<I> {
+        let only = |id: &I| sides[side].contains(id) && !sides[1 - side].contains(id);
+        out.iter().filter(|id| !only(id)).copied().collect()
+    };
+    [out, &without(0), &without(1)]
+        .into_iter()
+        .any(|out| turned_in(out, sides))
+}
+
+fn turned_in<I: PartialEq + Copy>(out: &[I], sides: [&[I]; 2]) -> bool {
     // With a place before the first one.
     let threes = |ids: &[I]| -> Vec<(Option<I>, I, I)> {
         let mut before = None;

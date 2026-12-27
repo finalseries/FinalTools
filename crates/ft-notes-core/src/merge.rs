@@ -498,30 +498,6 @@ fn moved<I: Copy + Eq + Hash>(base: &[I], side: &[I]) -> HashSet<I> {
     moved
 }
 
-/// Of the ids that both have, those that do not stand to all the others as on the other side.
-fn turned<I: Copy + Eq + Hash>(local: &[I], site: &[I]) -> HashSet<I> {
-    let places: HashMap<I, usize> = site.iter().enumerate().map(|(at, id)| (*id, at)).collect();
-    let both = local.iter().filter_map(|id| Some((*id, *places.get(id)?)));
-    let both: Vec<(I, usize)> = both.collect();
-    let mut turned = HashSet::new();
-    // After one that comes later there, or before one that comes earlier.
-    let mut last = 0;
-    for (id, place) in &both {
-        if *place < last {
-            turned.insert(*id);
-        }
-        last = last.max(*place);
-    }
-    let mut first = usize::MAX;
-    for (id, place) in both.iter().rev() {
-        if *place > first {
-            turned.insert(*id);
-        }
-        first = first.min(*place);
-    }
-    turned
-}
-
 /// The `kept` ids, each of which is in `local` or in `site`. They stand as the site has them. What only this computer added,
 /// moved or did not let go stands where this computer has it: after what is before it there. Where both added something at one
 /// place, the site's comes first, and neither runs into the other (REQ-1154). Of two neighbours that were each deleted on one
@@ -549,9 +525,7 @@ fn merge_order<I: Copy + Eq + Hash>(
         .into_iter()
         .filter(|id| there.contains_key(id))
         .collect();
-    let mut own = turned(local, site);
-    let moved_of_both = moved(base, &both);
-    own.retain(|id| moved_of_both.contains(id));
+    let mut own = moved(base, &both);
     own.extend(local.iter().filter(|id| !there.contains_key(id)));
 
     // The site's lines stay as they are. The others go into the gaps between them, in the order they have here: gap `n` is before
@@ -579,10 +553,19 @@ fn merge_order<I: Copy + Eq + Hash>(
         there.zip(place).is_some_and(|(there, place)| there < place)
     };
     let new_there = |id: &I| !places.contains_key(id) && !of_local.contains(id);
+    // Of the lines both have that follow in the same gap, the first place on the site: what the site added behind that line is
+    // not passed by what goes before it.
+    let mut follow: Vec<usize> = vec![usize::MAX; local.len()];
+    for at in (1..local.len()).rev() {
+        if own.contains(&local[at]) {
+            let place = there.get(&local[at]).copied().unwrap_or(usize::MAX);
+            follow[at - 1] = follow[at].min(place);
+        }
+    }
     let mut gap = 0;
     // After a line that only this computer has there is nothing new of the site to pass.
     let mut passes = true;
-    for id in local {
+    for (id, follow) in local.iter().zip(follow) {
         if let Some(at) = index.get(id) {
             to_come.remove(&there[id]);
             been.insert(there[id], *at);
@@ -620,7 +603,8 @@ fn merge_order<I: Copy + Eq + Hash>(
             let place = places.get(id).filter(|_| !moved_here.contains(id));
             while let Some(next) = stay.get(gap) {
                 // Two that were each deleted on one side stand as they did. And this is not put between what the site added.
-                if !was_before(next, place) && !(passes && new_there(next)) {
+                let new = passes && new_there(next) && there[next] < follow;
+                if !was_before(next, place) && !new {
                     break;
                 }
                 passes = true;
