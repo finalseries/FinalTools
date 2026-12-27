@@ -7,6 +7,8 @@
 use std::ops::RangeInclusive;
 
 use ft_clip_core::settings::{ClipSettings, TakeMode, MB};
+use ft_common::lang::Text;
+use ft_common::{tr, trf};
 
 use crate::fields::quoted;
 
@@ -30,12 +32,12 @@ impl ClipField {
 
     pub fn label(self) -> &'static str {
         match self {
-            ClipField::MaxItems => "最大条数",
-            ClipField::RetentionDays => "保留天数",
-            ClipField::TextLimit => "单条文本上限",
-            ClipField::ImageLimit => "单张图片上限",
-            ClipField::ImageTotal => "图片总量上限",
-            ClipField::FileListLimit => "文件列表项数上限",
+            ClipField::MaxItems => tr!("最大条数", "Maximum items"),
+            ClipField::RetentionDays => tr!("保留天数", "Days to keep"),
+            ClipField::TextLimit => tr!("单条文本上限", "Limit for one text"),
+            ClipField::ImageLimit => tr!("单张图片上限", "Limit for one image"),
+            ClipField::ImageTotal => tr!("图片总量上限", "Total image limit"),
+            ClipField::FileListLimit => tr!("文件列表项数上限", "Limit for items in a file list"),
         }
     }
 
@@ -94,10 +96,9 @@ impl ClipField {
     pub fn allowed(self) -> String {
         let r = self.range();
         match self {
-            ClipField::MaxItems => format!("请填 {}～{} 的整数", r.start(), r.end()),
-            ClipField::RetentionDays => format!("请填 {}～{} 的整数（天）", r.start(), r.end()),
-            ClipField::FileListLimit => format!("请填 {}～{} 的整数", r.start(), r.end()),
-            _ => format!("请填 {}～{}，可带单位 B、KB、MB、GB，不带单位按 MB", size_text(*r.start()), size_text(*r.end())),
+            ClipField::MaxItems | ClipField::FileListLimit => trf!("请填 {}～{} 的整数", "enter a whole number from {} to {}", r.start(), r.end()),
+            ClipField::RetentionDays => trf!("请填 {}～{} 的整数（天）", "enter a whole number of days from {} to {}", r.start(), r.end()),
+            _ => trf!("请填 {}～{}，可带单位 B、KB、MB、GB，不带单位按 MB", "enter {} to {}; B, KB, MB and GB are understood, and a number alone is in MB", size_text(*r.start()), size_text(*r.end())),
         }
     }
 }
@@ -186,10 +187,10 @@ pub fn parse(field: ClipField, text: &str) -> Result<u64, BadNumber> {
 pub fn refusal_text(field: ClipField, text: &str, why: BadNumber) -> String {
     let allowed = field.allowed();
     match why {
-        BadNumber::Empty => format!("不能为空，{allowed}"),
-        BadNumber::NotNumber if field.is_size() => format!("「{}」不是有效的大小，{allowed}", quoted(text)),
-        BadNumber::NotNumber => format!("「{}」不是整数，{allowed}", quoted(text)),
-        BadNumber::OutOfRange => format!("「{}」超出范围，{allowed}", quoted(text)),
+        BadNumber::Empty => trf!("不能为空，{allowed}", "This can't be empty; {allowed}"),
+        BadNumber::NotNumber if field.is_size() => trf!("「{}」不是有效的大小，{allowed}", "“{}” is not a valid size; {allowed}", quoted(text)),
+        BadNumber::NotNumber => trf!("「{}」不是整数，{allowed}", "“{}” is not a whole number; {allowed}", quoted(text)),
+        BadNumber::OutOfRange => trf!("「{}」超出范围，{allowed}", "“{}” is out of range; {allowed}", quoted(text)),
     }
 }
 
@@ -222,11 +223,13 @@ pub fn held(s: &ClipSettings) -> ClipSettings {
 }
 
 /// The 默认取用动作 rows, in order.
-pub const TAKE_MODES: [(TakeMode, &str); 2] = [(TakeMode::Paste, "粘贴"), (TakeMode::CopyOnly, "仅复制")];
+pub const TAKE_MODES: [(TakeMode, Text); 2] =
+    [(TakeMode::Paste, Text::new("粘贴", "Paste")), (TakeMode::CopyOnly, Text::new("仅复制", "Copy only"))];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ft_common::lang::{with, Lang};
 
     #[test]
     fn counts_read_as_the_launcher_page_reads_them() {
@@ -306,5 +309,12 @@ mod tests {
         assert_eq!(readout_size(1536), "1.5 KB");
         assert_eq!(readout_size(12 * MB + MB / 2), "12.5 MB");
         assert_eq!(readout_size(3 * GB), "3.0 GB");
+    }
+
+    #[test]
+    fn a_refusal_and_what_is_allowed_are_in_one_language() {
+        let said = || refusal_text(ClipField::MaxItems, "x", BadNumber::NotNumber);
+        assert_eq!(said(), "「x」不是整数，请填 1～10000 的整数");
+        assert_eq!(with(Lang::En, said), "“x” is not a whole number; enter a whole number from 1 to 10000");
     }
 }

@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use ft_actions_core::registry::{Builtin, Named, NAMED};
+use ft_common::lang::{with, Lang, Text};
 use ft_launcher_core::catalog::{CatalogBuilder, EntryKey, ScanOutcome, SOURCES};
 use ft_launcher_core::persist::{decode_user_data, encode_user_data};
 use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, PointPx, RectPx};
@@ -210,6 +211,47 @@ fn a_row_keeps_the_name_it_was_found_by() {
     h.type_text("cq");
     let a = &h.s.view().actions[0];
     assert_eq!((a.action.clone(), a.matched.as_deref(), a.highlights.clone()), (Action::Named(Named::Restart), None, vec![0, 1]));
+}
+
+/// 04's REQ-442: the row shows the name of the language in use, and the other one still finds it.
+#[test]
+fn a_row_shows_the_name_of_the_language_in_use() {
+    for (lang, shown, other) in [(Lang::En, "Restart", "重启"), (Lang::Zh, "重启", "Restart")] {
+        with(lang, || {
+            let mut h = H::new(UserData::default(), &[]);
+            assert_eq!(h.s.named_display(Named::Restart), shown);
+            for (typed, matched) in [(shown, None), (other, Some(other))] {
+                h.type_text(typed);
+                let a = &h.s.view().actions[0];
+                assert_eq!((a.action.clone(), a.matched.as_deref()), (Action::Named(Named::Restart), matched), "{lang:?} {typed}");
+            }
+        });
+    }
+}
+
+/// 04's REQ-442: the same session after a change of the language, with what is typed still there.
+#[test]
+fn a_change_of_the_language_reaches_the_actions_of_a_session() {
+    let mut h = H::new(UserData::default(), &[]);
+    h.s.replace_extensions([], Some(Text::new("系统截图工具", "Windows' screenshot tool")));
+    h.type_text("reboot");
+    let shown = |h: &H| (h.s.named_display(Named::Restart).to_string(), h.s.named_display(Named::Screenshot).to_string());
+    assert_eq!(shown(&h), ("重启".into(), "系统截图工具".into()));
+    with(Lang::En, || {
+        h.ev(Event::NotesChanged);
+        assert_eq!(shown(&h), ("Restart".into(), "Windows' screenshot tool".into()));
+        assert_eq!(h.named(), [(Named::Restart, Section::Results)], "the text and its results stay");
+        h.type_text("restart");
+        assert_eq!(h.s.view().actions[0].matched, None, "its name now");
+        h.type_text("重启");
+        assert_eq!(h.s.view().actions[0].matched.as_deref(), Some("重启"));
+        for name in ["系统截图工具", "Windows' screenshot tool"] {
+            h.type_text(name);
+            assert_eq!(h.named(), [(Named::Screenshot, Section::Results)], "{name}");
+        }
+    });
+    h.ev(Event::NotesChanged);
+    assert_eq!(shown(&h).0, "重启");
 }
 
 /// 03's 1.3 ③: entries and named actions share 01's order: the level, the shorter name, and above both what was

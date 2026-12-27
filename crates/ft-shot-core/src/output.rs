@@ -39,6 +39,7 @@ impl SaveName {
             Format::Jpeg => "jpg",
         };
         let stem = match source {
+            // 04's REQ-442: a file's name is the same in both languages.
             NameSource::Default(t) => format!(
                 "截圖 {:04}{:02}{:02}-{:02}{:02}{:02}",
                 t.year, t.month, t.day, t.hour, t.minute, t.second

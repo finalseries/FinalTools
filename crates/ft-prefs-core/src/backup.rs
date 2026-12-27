@@ -629,106 +629,109 @@ pub fn apply_startup(io: &dyn StartupIo, this_exe: Option<&std::path::Path>, on:
 
 /// The user-visible texts (REQ-433 to REQ-435, SAFE-404).
 pub mod text {
+    use ft_common::lang::Text;
+    use ft_common::{tr, trf};
+
     use super::*;
 
-    pub const EXPORT: &str = "导出备份…";
-    pub const IMPORT: &str = "导入备份…";
-    pub const RESTORE: &str = "恢复默认设置…";
+    pub const EXPORT: Text = Text::new("导出备份…", "Export backup…");
+    pub const IMPORT: Text = Text::new("导入备份…", "Import backup…");
+    pub const RESTORE: Text = Text::new("恢复默认设置…", "Restore default settings…");
     /// The import's confirm step; its default button is 取消.
-    pub const IMPORT_ASK: &str = "导入这份备份将替换当前的全部设置项与指令数据（自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单），不是合并。剪贴板历史与使用历史不受影响。";
+    pub const IMPORT_ASK: Text = Text::new("导入这份备份将替换当前的全部设置项与指令数据（自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单），不是合并。剪贴板历史与使用历史不受影响。", "Importing this backup replaces all your current settings and command data (items you added, aliases, pins, disabled items, command shortcuts, search engines and the do-not-summon list) instead of merging with them. Clipboard history and usage history are not affected.");
     /// [`IMPORT_ASK`] when the confirm step also says how many items of the clipboard history go (fix round 3, G2 2):
     /// the clipboard history is not said to be unaffected; the usage history still is.
-    pub const IMPORT_ASK_REMOVING: &str = "导入这份备份将替换当前的全部设置项与指令数据（自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单），不是合并。使用历史不受影响。";
-    pub const IMPORT_YES: &str = "导入";
+    pub const IMPORT_ASK_REMOVING: Text = Text::new("导入这份备份将替换当前的全部设置项与指令数据（自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单），不是合并。使用历史不受影响。", "Importing this backup replaces all your current settings and command data (items you added, aliases, pins, disabled items, command shortcuts, search engines and the do-not-summon list) instead of merging with them. Usage history is not affected.");
+    pub const IMPORT_YES: Text = Text::new("导入", "Import");
     /// The restore's confirm step; its default button is 取消.
-    pub const RESTORE_ASK: &str = "全部设置项将回到默认值，开机启动将关闭。自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单、使用历史与剪贴板历史不受影响。";
+    pub const RESTORE_ASK: Text = Text::new("全部设置项将回到默认值，开机启动将关闭。自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单、使用历史与剪贴板历史不受影响。", "All settings go back to their defaults, and starting with Windows is turned off. Items you added, aliases, pins, disabled items, command shortcuts, search engines, the do-not-summon list, usage history and clipboard history are not affected.");
     /// [`RESTORE_ASK`] when the confirm step also says how many items of the clipboard history go (G2 2).
-    pub const RESTORE_ASK_REMOVING: &str = "全部设置项将回到默认值，开机启动将关闭。自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单与使用历史不受影响。";
-    pub const RESTORE_YES: &str = "恢复默认";
-    pub const CANCEL: &str = "取消";
+    pub const RESTORE_ASK_REMOVING: Text = Text::new("全部设置项将回到默认值，开机启动将关闭。自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单与使用历史不受影响。", "All settings go back to their defaults, and starting with Windows is turned off. Items you added, aliases, pins, disabled items, command shortcuts, search engines, the do-not-summon list and usage history are not affected.");
+    pub const RESTORE_YES: Text = Text::new("恢复默认", "Restore defaults");
+    pub const CANCEL: Text = Text::new("取消", "Cancel");
     /// The confirm step's added line when the clipboard limits change and the count cannot be had now, a raise too
     /// (04's integration with PR 9, fix round 3 L3): the limits stay, the rest is changed.
-    pub const LIMITS_UNKNOWN: &str = "现在无法得知会移除多少条剪贴板历史，所以剪贴板历史的最大条数、保留天数和图片总量上限将保持原样，其他设置照常更改。";
+    pub const LIMITS_UNKNOWN: Text = Text::new("现在无法得知会移除多少条剪贴板历史，所以剪贴板历史的最大条数、保留天数和图片总量上限将保持原样，其他设置照常更改。", "It is not known right now how many clipboard history items this would remove, so the maximum number of items, the days to keep and the total image limit of clipboard history stay as they are. Other settings are changed as usual.");
     /// The result's line for [`LIMITS_UNKNOWN`].
-    pub const LIMITS_UNKNOWN_KEPT: &str = "无法得知会移除多少条剪贴板历史，剪贴板历史的最大条数、保留天数和图片总量上限保持原样。";
+    pub const LIMITS_UNKNOWN_KEPT: Text = Text::new("无法得知会移除多少条剪贴板历史，剪贴板历史的最大条数、保留天数和图片总量上限保持原样。", "It is not known how many clipboard history items this would remove, so the maximum number of items, the days to keep and the total image limit of clipboard history stay as they are.");
     /// The result's line when the clipboard limits were not applied after the files (declined on a recount, or the
     /// engine's step not done; its own reason comes first).
-    pub const LIMITS_KEPT: &str = "剪贴板历史的最大条数、保留天数和图片总量上限保持原样。";
-    pub const IMPORTED: &str = "已导入备份。";
-    pub const RESTORED: &str = "已恢复默认设置。";
+    pub const LIMITS_KEPT: Text = Text::new("剪贴板历史的最大条数、保留天数和图片总量上限保持原样。", "The maximum number of items, the days to keep and the total image limit of clipboard history stay as they are.");
+    pub const IMPORTED: Text = Text::new("已导入备份。", "Backup imported.");
+    pub const RESTORED: Text = Text::new("已恢复默认设置。", "Default settings restored.");
     /// Shown when the files could not be written: nothing changed.
-    pub const NOT_WRITTEN: &str = "未能写入设置文件，什么都没有改变。";
-    pub const EXPORT_STARTUP_UNREAD: &str = "无法读取开机启动状态，未导出备份。";
-    pub const EXPORT_TOO_LARGE: &str = "这份备份超过 4 MiB，导入时会被拒绝，未导出。";
-    pub const EXPORT_IN_DATA_FOLDER: &str = "不能把备份保存在数据文件夹里，请选择其他位置。";
-    pub const EXPORT_PLACE_UNKNOWN: &str = "无法确认所选位置不在数据文件夹里，未导出备份；请选择其他位置。";
-    pub const STALE: &str = "设置刚刚被其他方式更改，没有恢复默认设置；请再试一次。";
+    pub const NOT_WRITTEN: Text = Text::new("未能写入设置文件，什么都没有改变。", "The settings files could not be written. Nothing was changed.");
+    pub const EXPORT_STARTUP_UNREAD: Text = Text::new("无法读取开机启动状态，未导出备份。", "Could not read whether FinalTools starts with Windows. The backup was not exported.");
+    pub const EXPORT_TOO_LARGE: Text = Text::new("这份备份超过 4 MiB，导入时会被拒绝，未导出。", "This backup is larger than 4 MiB and would be refused on import. It was not exported.");
+    pub const EXPORT_IN_DATA_FOLDER: Text = Text::new("不能把备份保存在数据文件夹里，请选择其他位置。", "A backup can't be saved in the data folder. Choose another location.");
+    pub const EXPORT_PLACE_UNKNOWN: Text = Text::new("无法确认所选位置不在数据文件夹里，未导出备份；请选择其他位置。", "Could not make sure that the chosen location is outside the data folder. The backup was not exported; choose another location.");
+    pub const STALE: Text = Text::new("设置刚刚被其他方式更改，没有恢复默认设置；请再试一次。", "The settings were just changed in another way, so the defaults were not restored. Try again.");
     /// An import whose clipboard settings were accepted from outside after it read them (fix round 4, M1).
-    pub const IMPORT_STALE: &str = "设置刚刚被其他方式更改，没有导入备份；请再试一次。";
-    pub const UNFINISHED: &str = "设置文件只替换了一部分，下次启动时会完成替换；在此之前不保存任何设置更改。";
-    pub const PENDING: &str = "上次的导入或恢复默认设置还没有完成，下次启动时会完成；在此之前不能导入或恢复默认设置。";
+    pub const IMPORT_STALE: Text = Text::new("设置刚刚被其他方式更改，没有导入备份；请再试一次。", "The settings were just changed in another way, so the backup was not imported. Try again.");
+    pub const UNFINISHED: Text = Text::new("设置文件只替换了一部分，下次启动时会完成替换；在此之前不保存任何设置更改。", "Only some of the settings files were replaced. The rest are replaced at the next start; until then no changes to settings are saved.");
+    pub const PENDING: Text = Text::new("上次的导入或恢复默认设置还没有完成，下次启动时会完成；在此之前不能导入或恢复默认设置。", "The last import or restore has not finished yet and will finish at the next start. Until then you can't import a backup or restore the defaults.");
 
     pub fn export_failed(why: &str) -> String {
-        format!("未能导出备份：{why}")
+        trf!("未能导出备份：{why}", "Could not export the backup: {why}")
     }
 
     /// Something of a journal's is in the data folder, by its file name.
     pub fn in_the_way(name: &str) -> String {
-        format!("数据文件夹里有 {name}，可能是没有完成的导入留下的；什么都没有改变。")
+        trf!("数据文件夹里有 {name}，可能是没有完成的导入留下的；什么都没有改变。", "The data folder contains {name}, which may be left over from an unfinished import. Nothing was changed.")
     }
 
     /// `已导出备份：<file name>`
     pub fn exported(file_name: &str) -> String {
-        format!("已导出备份：{file_name}")
+        trf!("已导出备份：{file_name}", "Backup exported: {file_name}")
     }
 
     /// The export's warning when what it would write breaks a rule; its default button is 取消.
     pub fn export_warning(e: &ImportError, oem: &OemNames) -> String {
-        format!("这份备份导入时会被拒绝：{}。仍要导出吗？", reason(e, oem))
+        trf!("这份备份导入时会被拒绝：{}。仍要导出吗？", "This backup would be refused on import: {}. Export it anyway?", reason(e, oem))
     }
-    pub const EXPORT_ANYWAY: &str = "仍要导出";
+    pub const EXPORT_ANYWAY: Text = Text::new("仍要导出", "Export anyway");
 
     /// The refusal, ending in 什么都没有改变 (REQ-434).
     pub fn refused(e: &ImportError, oem: &OemNames) -> String {
-        format!("无法导入：{}。什么都没有改变。", reason(e, oem))
+        trf!("无法导入：{}。什么都没有改变。", "Can't import: {}. Nothing was changed.", reason(e, oem))
     }
 
     /// The summon and history hotkeys of a backup or of the defaults exchange the two in effect: both stay.
     pub fn swapped(summon_new: &str, history_new: &str) -> String {
-        format!("呼出快捷键 {summon_new} 与剪贴板历史快捷键 {history_new} 正好与现在的互换，两者都没有更改，仍使用原来的快捷键。")
+        trf!("呼出快捷键 {summon_new} 与剪贴板历史快捷键 {history_new} 正好与现在的互换，两者都没有更改，仍使用原来的快捷键。", "The summon shortcut {summon_new} and the clipboard history shortcut {history_new} are the current two swapped. Neither was changed; the current shortcuts stay in use.")
     }
 
     /// D11: a kept command hotkey equal to the restored summon or history hotkey, as the table holds it after the
     /// restore ([`super::taken_by_globals`]). It stays in the list, unregistered, and its row shows it unavailable;
     /// `index` counts from 0, `target` is its command's name.
     pub fn restore_clash(index: usize, hotkey: &str, target: &str, of_history: bool) -> String {
-        let other = if of_history { "剪贴板历史快捷键" } else { "呼出快捷键" };
-        format!("第 {} 个指令快捷键 {hotkey}（{}）与恢复默认后的{other}相同，现在不可用；请在管理中心的「指令快捷键」页更换。", index + 1, short(target))
+        let other = if of_history { Text::new("剪贴板历史快捷键", "the clipboard history shortcut") } else { Text::new("呼出快捷键", "the summon shortcut") };
+        trf!("第 {} 个指令快捷键 {hotkey}（{}）与恢复默认后的{other}相同，现在不可用；请在管理中心的「指令快捷键」页更换。", "Command shortcut {}, {hotkey} (“{}”), is the same as {other} after the restore and does not work now. Change it on the “Command shortcuts” page of the management center.", index + 1, short(target))
     }
 
     /// J5b: the startup entry an import or a restore asked for was not applied, and nothing tries it again; the rest
     /// stands. `disabled`: the system switched the entry off.
     pub fn autostart_not_applied(on: bool, disabled: bool) -> String {
         if disabled {
-            "开机启动已被系统禁用，没有改为开启；其余设置已生效。请在任务管理器的「启动应用」中启用。".to_string()
+            tr!("开机启动已被系统禁用，没有改为开启；其余设置已生效。请在任务管理器的「启动应用」中启用。", "Windows has turned off starting FinalTools at sign-in, so it was not turned on; all other settings are in effect. Turn it on under “Startup apps” in Task Manager.").to_string()
         } else {
-            format!("开机启动没有改为{}；其余设置已生效。请在设置的「常规」页设置开机启动。", if on { "开启" } else { "关闭" })
+            trf!("开机启动没有改为{}；其余设置已生效。请在设置的「常规」页设置开机启动。", "Starting with Windows was not turned {}; all other settings are in effect. Set it on the “General” page of Settings.", if on { tr!("开启", "on") } else { tr!("关闭", "off") })
         }
     }
 
     /// J5c: an earlier import or restore is finished, and its startup entry may not have been applied; this time
     /// nothing was changed.
     pub fn earlier_startup(on: bool) -> String {
-        format!("上次导入备份或恢复默认设置时的开机启动（{}）可能没有应用，请在设置的「常规」页确认。这次没有进行任何更改，请再试一次。", if on { "开启" } else { "关闭" })
+        trf!("上次导入备份或恢复默认设置时的开机启动（{}）可能没有应用，请在设置的「常规」页确认。这次没有进行任何更改，请再试一次。", "At the last import or restore, starting with Windows ({}) may not have been applied. Check it on the “General” page of Settings. Nothing was changed this time; try again.", if on { tr!("开启", "on") } else { tr!("关闭", "off") })
     }
 
     fn reason(e: &ImportError, oem: &OemNames) -> String {
         match e {
-            ImportError::Unread(why) => format!("文件读不出（{why}）"),
-            ImportError::TooLarge => "文件太大，不是 FinalTools 的备份文件".to_string(),
-            ImportError::Unreadable => "文件内容不完整或不是 JSON 文本".to_string(),
-            ImportError::NotABackup => "这不是 FinalTools 的备份文件".to_string(),
-            ImportError::Newer(v) => format!("备份的格式版本（{v}）比本程序新"),
+            ImportError::Unread(why) => trf!("文件读不出（{why}）", "the file could not be read ({why})"),
+            ImportError::TooLarge => tr!("文件太大，不是 FinalTools 的备份文件", "the file is too large to be a FinalTools backup").to_string(),
+            ImportError::Unreadable => tr!("文件内容不完整或不是 JSON 文本", "the file is incomplete or is not JSON text").to_string(),
+            ImportError::NotABackup => tr!("这不是 FinalTools 的备份文件", "this is not a FinalTools backup").to_string(),
+            ImportError::Newer(v) => trf!("备份的格式版本（{v}）比本程序新", "the backup's format version ({v}) is newer than this program"),
             ImportError::Invalid { item, why } => format!("{}{}", label(item), why_text(why, oem)),
         }
     }
@@ -737,44 +740,44 @@ pub mod text {
     pub fn label(item: &Item) -> String {
         match item {
             Item::Section(s) => match s {
-                Section::Launcher => "「输入窗」设置".to_string(),
-                Section::Clipboard => "「剪贴板历史」设置".to_string(),
-                Section::Actions => "「动作」设置".to_string(),
-                Section::Preferences => "「个性化」设置".to_string(),
-                Section::Autostart => "「开机启动」".to_string(),
-                Section::Commands => "指令数据".to_string(),
+                Section::Launcher => tr!("「输入窗」设置", "The “Launcher” settings section").to_string(),
+                Section::Clipboard => tr!("「剪贴板历史」设置", "The “Clipboard history” settings section").to_string(),
+                Section::Actions => tr!("「动作」设置", "The “Actions” settings section").to_string(),
+                Section::Preferences => tr!("「个性化」设置", "The “Personalization” settings section").to_string(),
+                Section::Autostart => tr!("「开机启动」", "“Start with Windows”").to_string(),
+                Section::Commands => tr!("指令数据", "The command data").to_string(),
             },
-            Item::SummonHotkey => "呼出快捷键".to_string(),
-            Item::HistoryHotkey => "剪贴板历史快捷键".to_string(),
-            Item::PinnedLimit => "固定区显示数量".to_string(),
-            Item::RecentsLimit => "最近区显示数量".to_string(),
-            Item::InputRetention => "输入保留时间".to_string(),
+            Item::SummonHotkey => tr!("呼出快捷键", "The summon shortcut").to_string(),
+            Item::HistoryHotkey => tr!("剪贴板历史快捷键", "The clipboard history shortcut").to_string(),
+            Item::PinnedLimit => tr!("固定区显示数量", "The number of pinned items shown").to_string(),
+            Item::RecentsLimit => tr!("最近区显示数量", "The number of recent items shown").to_string(),
+            Item::InputRetention => tr!("输入保留时间", "The time to keep input").to_string(),
             Item::Clipboard(c) => match c {
-                clip::Setting::MaxItems => "最大条数",
-                clip::Setting::RetentionDays => "保留天数",
-                clip::Setting::TextLimit => "单条文本上限",
-                clip::Setting::ImageLimit => "单张图片上限",
-                clip::Setting::ImageTotal => "图片总量上限",
-                clip::Setting::FileListLimit => "文件列表项数上限",
+                clip::Setting::MaxItems => tr!("最大条数", "The maximum number of items"),
+                clip::Setting::RetentionDays => tr!("保留天数", "The number of days to keep"),
+                clip::Setting::TextLimit => tr!("单条文本上限", "The limit for one text"),
+                clip::Setting::ImageLimit => tr!("单张图片上限", "The limit for one image"),
+                clip::Setting::ImageTotal => tr!("图片总量上限", "The total image limit"),
+                clip::Setting::FileListLimit => tr!("文件列表项数上限", "The limit for items in a file list"),
             }
             .to_string(),
-            Item::BringIn => "带入时限".to_string(),
-            Item::Engine { index, name } if name.trim().is_empty() => format!("第 {} 个搜索引擎", index + 1),
-            Item::Engine { index, name } => format!("第 {} 个搜索引擎「{}」", index + 1, short(name)),
-            Item::CustomCommand => "自定义终端命令".to_string(),
-            Item::Accent => "主题色".to_string(),
-            Item::CommandHotkeys => "指令快捷键列表".to_string(),
-            Item::CommandHotkey { index } => format!("第 {} 个指令快捷键", index + 1),
-            Item::CommandTarget { index } => format!("第 {} 个指令快捷键的目标", index + 1),
-            Item::NoSummon { index } => format!("不呼出名单第 {} 项", index + 1),
-            Item::DisabledEntry { index } => format!("停用清单第 {} 项", index + 1),
-            Item::UserItem { index } => format!("第 {} 个自添条目", index + 1),
-            Item::Alias { entry, position, alias } if alias.trim().is_empty() => format!("第 {} 个有别名的条目的第 {} 个别名", entry + 1, position + 1),
-            Item::Alias { alias, .. } => format!("别名「{}」", short(alias)),
-            Item::AliasEntry { entry } => format!("第 {} 个有别名的条目", entry + 1),
-            Item::Pinned { index } => format!("固定区第 {} 项", index + 1),
-            Item::ActionDisabled { index } => format!("「动作」设置里停用的第 {} 项", index + 1),
-            Item::Member(name) => format!("文件里的「{}」", short(name)),
+            Item::BringIn => tr!("带入时限", "The time limit for attaching copied content").to_string(),
+            Item::Engine { index, name } if name.trim().is_empty() => trf!("第 {} 个搜索引擎", "Search engine {}", index + 1),
+            Item::Engine { index, name } => trf!("第 {} 个搜索引擎「{}」", "Search engine {} (“{}”)", index + 1, short(name)),
+            Item::CustomCommand => tr!("自定义终端命令", "The custom terminal command").to_string(),
+            Item::Accent => tr!("主题色", "The accent color").to_string(),
+            Item::CommandHotkeys => tr!("指令快捷键列表", "The list of command shortcuts").to_string(),
+            Item::CommandHotkey { index } => trf!("第 {} 个指令快捷键", "Command shortcut {}", index + 1),
+            Item::CommandTarget { index } => trf!("第 {} 个指令快捷键的目标", "The target of command shortcut {}", index + 1),
+            Item::NoSummon { index } => trf!("不呼出名单第 {} 项", "Item {} of the do-not-summon list", index + 1),
+            Item::DisabledEntry { index } => trf!("停用清单第 {} 项", "Item {} of the disabled items", index + 1),
+            Item::UserItem { index } => trf!("第 {} 个自添条目", "Added item {}", index + 1),
+            Item::Alias { entry, position, alias } if alias.trim().is_empty() => trf!("第 {} 个有别名的条目的第 {} 个别名", "In entry {} of the aliases, alias {}", entry + 1, position + 1),
+            Item::Alias { alias, .. } => trf!("别名「{}」", "The alias “{}”", short(alias)),
+            Item::AliasEntry { entry } => trf!("第 {} 个有别名的条目", "Entry {} of the aliases", entry + 1),
+            Item::Pinned { index } => trf!("固定区第 {} 项", "Pinned item {}", index + 1),
+            Item::ActionDisabled { index } => trf!("「动作」设置里停用的第 {} 项", "Item {} of the actions turned off", index + 1),
+            Item::Member(name) => trf!("文件里的「{}」", "“{}” in the file", short(name)),
         }
     }
 
@@ -790,39 +793,39 @@ pub mod text {
 
     fn why_text(why: &Why, oem: &OemNames) -> String {
         match why {
-            Why::Missing => "缺失".to_string(),
-            Why::Malformed => "格式不对".to_string(),
-            Why::OutOfRange => "超出范围".to_string(),
+            Why::Missing => tr!("缺失", " is missing").to_string(),
+            Why::Malformed => tr!("格式不对", " has the wrong format").to_string(),
+            Why::OutOfRange => tr!("超出范围", " is out of range").to_string(),
             Why::Form(hk, e) => {
                 let k = keyname::text(*hk, oem);
                 match e {
-                    FormError::NotAKey => format!("（{k}）不能用作快捷键"),
-                    FormError::ModifierAsMainKey => format!("（{k}）只有修饰键"),
-                    FormError::NoModifier => format!("（{k}）需要配合 Ctrl、Alt、Shift 或 Win 使用"),
-                    FormError::F12Alone => "（F12）保留给调试器，不能单独使用".to_string(),
+                    FormError::NotAKey => trf!("（{k}）不能用作快捷键", " ({k}) can't be used as a shortcut"),
+                    FormError::ModifierAsMainKey => trf!("（{k}）只有修饰键", " ({k}) is only modifier keys"),
+                    FormError::NoModifier => trf!("（{k}）需要配合 Ctrl、Alt、Shift 或 Win 使用", " ({k}) needs Ctrl, Alt, Shift or Win with it"),
+                    FormError::F12Alone => tr!("（F12）保留给调试器，不能单独使用", " (F12) is reserved for debuggers and can't be used on its own").to_string(),
                 }
             }
-            Why::SameAs(hk, other) => format!("（{}）与{}相同", keyname::text(*hk, oem), label(other)),
-            Why::Engine(EngineError::EmptyName) => "的名称为空".to_string(),
+            Why::SameAs(hk, other) => trf!("（{}）与{}相同", " ({}) is the same as another shortcut: {}", keyname::text(*hk, oem), label(other)),
+            Why::Engine(EngineError::EmptyName) => tr!("的名称为空", " has no name").to_string(),
             Why::Engine(EngineError::Template(t)) => match t {
-                TemplateError::Scheme => "的地址不是以 http:// 或 https:// 开头".to_string(),
-                TemplateError::NoPlaceholder => "的地址模板不含 {q}".to_string(),
-                TemplateError::ManyPlaceholders => "的地址模板含有多个 {q}".to_string(),
-                TemplateError::PlaceholderInAuthority => "的地址模板把 {q} 放在了网址的主机部分".to_string(),
+                TemplateError::Scheme => tr!("的地址不是以 http:// 或 https:// 开头", " has an address that does not start with http:// or https://").to_string(),
+                TemplateError::NoPlaceholder => tr!("的地址模板不含 {q}", " has an address template without {q}").to_string(),
+                TemplateError::ManyPlaceholders => tr!("的地址模板含有多个 {q}", " has an address template with more than one {q}").to_string(),
+                TemplateError::PlaceholderInAuthority => tr!("的地址模板把 {q} 放在了网址的主机部分", " has an address template with {q} in the host part").to_string(),
             },
             Why::Command(c) => match c {
-                CommandError::LineBreak => "含有换行".to_string(),
-                CommandError::Empty => "没有程序".to_string(),
-                CommandError::NoPlaceholder => "不含 {path}".to_string(),
-                CommandError::PlaceholderInProgram => "把 {path} 放在了程序名里".to_string(),
-                CommandError::PathGivenToShell { .. } => "会把 {path} 交给命令解释器当作命令执行".to_string(),
+                CommandError::LineBreak => tr!("含有换行", " contains a line break").to_string(),
+                CommandError::Empty => tr!("没有程序", " has no program").to_string(),
+                CommandError::NoPlaceholder => tr!("不含 {path}", " does not contain {path}").to_string(),
+                CommandError::PlaceholderInProgram => tr!("把 {path} 放在了程序名里", " has {path} in the program name").to_string(),
+                CommandError::PathGivenToShell { .. } => tr!("会把 {path} 交给命令解释器当作命令执行", " would pass {path} to a command interpreter, which would run it as a command").to_string(),
             },
-            Why::Blank => "为空".to_string(),
-            Why::Duplicate => "重复".to_string(),
-            Why::ContentAction => "是内容动作，不能这样使用".to_string(),
-            Why::TooMany => format!("超过 {} 个", crate::prefs::COMMAND_HOTKEY_CAP),
-            Why::Settings => "是「设置」，「设置」不能停用".to_string(),
-            Why::ActionAlias => "是动作，只有条目可以有别名".to_string(),
+            Why::Blank => tr!("为空", " is empty").to_string(),
+            Why::Duplicate => tr!("重复", " is a duplicate").to_string(),
+            Why::ContentAction => tr!("是内容动作，不能这样使用", " is a content action and can't be used this way").to_string(),
+            Why::TooMany => trf!("超过 {} 个", " has more than {} entries", crate::prefs::COMMAND_HOTKEY_CAP),
+            Why::Settings => tr!("是「设置」，「设置」不能停用", " is “Settings”, which can't be turned off").to_string(),
+            Why::ActionAlias => tr!("是动作，只有条目可以有别名", " is an action; only items can have aliases").to_string(),
         }
     }
 }
@@ -830,6 +833,7 @@ pub mod text {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ft_common::lang::{with, Lang};
     use crate::prefs::{CommandHotkey, CommandHotkeys, CommandTarget, ThemeMode};
     use ft_launcher_core::user::{History, QueryUse};
 
@@ -1098,7 +1102,15 @@ mod tests {
         assert_eq!(text::refused(&same, &oem), "无法导入：第 1 个指令快捷键（Ctrl+Alt+K）与呼出快捷键相同。什么都没有改变。");
         let long = invalid(Item::Alias { entry: 0, position: 0, alias: "一二三四五六七八九十一二三四五六七八九十多".to_string() }, Why::Duplicate);
         assert_eq!(text::refused(&long, &oem), "无法导入：别名「一二三四五六七八九十一二三四五六七八九十…」重复。什么都没有改变。");
-        for t in [text::IMPORT_ASK, text::RESTORE_ASK, &text::refused(&engine, &oem)] {
+        let english = |e: &ImportError| ft_common::lang::with(ft_common::lang::Lang::En, || text::refused(e, &oem));
+        assert_eq!(english(&ImportError::Newer(2)), "Can't import: the backup's format version (2) is newer than this program. Nothing was changed.");
+        assert_eq!(english(&same), "Can't import: Command shortcut 1 (Ctrl+Alt+K) is the same as another shortcut: The summon shortcut. Nothing was changed.");
+        let blank = invalid(Item::NoSummon { index: 1 }, Why::Blank);
+        assert_eq!(english(&blank), "Can't import: Item 2 of the do-not-summon list is empty. Nothing was changed.");
+        let launcher = |why| english(&invalid(Item::Section(Section::Launcher), why));
+        assert_eq!(launcher(Why::Missing), "Can't import: The “Launcher” settings section is missing. Nothing was changed.");
+        assert_eq!(launcher(Why::Malformed), "Can't import: The “Launcher” settings section has the wrong format. Nothing was changed.");
+        for t in [text::IMPORT_ASK.s(), text::RESTORE_ASK.s(), &text::refused(&engine, &oem)] {
             assert!(!t.contains(['\n', '\r', '\t']), "{t}");
         }
     }
@@ -1452,5 +1464,13 @@ mod tests {
         let f = FakeEntry::holding(None, None);
         assert_eq!(apply_startup(&f, None, true, &mut |_| {}), Err(StartupNotApplied::Failed));
         assert_eq!((*f.reads.borrow(), f.written.borrow().len()), (0, 0));
+    }
+
+    #[test]
+    fn a_clash_and_the_shortcut_in_it_are_in_one_language() {
+        let said = |of_history| text::restore_clash(0, "Ctrl+K", "A", of_history);
+        assert!(said(true).contains("恢复默认后的剪贴板历史快捷键相同"));
+        assert!(with(Lang::En, || said(true)).contains("is the same as the clipboard history shortcut after"));
+        assert!(with(Lang::En, || said(false)).contains("is the same as the summon shortcut after"));
     }
 }

@@ -7,7 +7,7 @@ use std::ops::Range;
 use ft_common::matcher::Matcher;
 
 use crate::edit::{Editor, Spot, TooLong};
-use crate::library::{Folder, FolderError, Library, Place, UNFILED};
+use crate::library::{Folder, FolderError, Library, Place, UNFILED_EXPORTED};
 use crate::note::{title, FolderId, Head, Line, NoteId, Picture, Title};
 use crate::notes::{Notes, Now};
 use crate::search::{self, Excerpt, Found, Index, Query};
@@ -624,7 +624,7 @@ impl Desk {
                 .folders()
                 .iter()
                 .map(|f| (Some(f.id), f.name.as_str()));
-            return std::iter::once((None, UNFILED))
+            return std::iter::once((None, UNFILED_EXPORTED))
                 .chain(own)
                 .filter_map(|(folder, name)| {
                     let notes = self.sheets(groups.get(&folder)?);
@@ -635,7 +635,7 @@ impl Desk {
 
         let own = library.folders().iter();
         let own = own.map(|f| (Place::Folder(f.id), f.name.as_str()));
-        std::iter::once((Place::Unfiled, UNFILED))
+        std::iter::once((Place::Unfiled, UNFILED_EXPORTED))
             .chain(own)
             .map(|(place, name)| {
                 let ids: Vec<NoteId> = library.list(place).iter().map(|h| h.id).collect();

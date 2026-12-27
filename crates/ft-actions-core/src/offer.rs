@@ -3,9 +3,13 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use ft_common::lang::{current, with, Lang};
+use ft_common::trf;
+
 use crate::content::{Context, Facts, FileRef, FrontWindow, ItemKind, Selected, Unread, WindowKind};
 use crate::recognize::PathForm;
 use crate::registry::{ContentKind, NamedRow, CONTENT, NAMED};
+use crate::search::shown_name;
 use crate::settings::{ActionSettings, TerminalSetting};
 use crate::terminal::start_folder;
 
@@ -167,8 +171,8 @@ impl ContentAction {
     /// The name shown in the result list; a web search shows as 用〈名称〉搜索 (REQ-323).
     pub fn display(&self) -> Cow<'static, str> {
         match self {
-            ContentAction::WebSearch(s) => Cow::Owned(format!("用{}搜索", s.engine)),
-            _ => Cow::Borrowed(self.kind().row().display),
+            ContentAction::WebSearch(s) => Cow::Owned(trf!("用{}搜索", "Search with {}", shown_name(&s.engine, &s.lookup))),
+            _ => Cow::Borrowed(self.kind().row().display.s()),
         }
     }
 
@@ -176,15 +180,20 @@ impl ContentAction {
     /// its engine's name, its template's lookup name (so `bing` finds 用必应搜索) and the names of web search
     /// itself.
     pub fn names(&self) -> Vec<Cow<'_, str>> {
-        let row_names = self.kind().row().names.iter().map(|n| Cow::Borrowed(*n));
-        let ContentAction::WebSearch(search) = self else {
-            return row_names.collect();
-        };
+        let row = self.kind().row();
+        let ContentAction::WebSearch(search) = self else { return row.lookup().map(Cow::Borrowed).collect() };
         let mut names = vec![self.display(), Cow::Borrowed(search.engine.as_str())];
         if !search.lookup.is_empty() {
             names.push(Cow::Borrowed(search.lookup.as_str()));
         }
-        names.extend(row_names);
+        names.extend(row.names.iter().map(|n| Cow::Borrowed(*n)));
+        // REQ-442: what finds it does not depend on the language it shows in.
+        names.push(with(if current() == Lang::Zh { Lang::En } else { Lang::Zh }, || self.display()));
+        for at in (1..names.len()).rev() {
+            if names[..at].contains(&names[at]) {
+                names.remove(at);
+            }
+        }
         names
     }
 }

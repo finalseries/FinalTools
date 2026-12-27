@@ -8,7 +8,7 @@ use ft_actions_core::settings::{decode, encode, ActionSettings};
 #[test]
 fn req_401_the_settings_row() {
     let row = Named::Settings.row();
-    assert_eq!((row.action, row.id, row.display, row.confirm), (Named::Settings, "settings", "FinalTools 设置", false));
+    assert_eq!((row.action, row.id, row.display.s(), row.confirm), (Named::Settings, "settings", "FinalTools 设置", false));
     for name in [
         "FinalTools 设置",
         "FinalTools Settings",

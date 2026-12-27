@@ -43,7 +43,7 @@ pub enum ColorFormat {
 
 // One table ties each file key to its snapshot field, default and notification label.
 macro_rules! settings {
-    ($ctx:ident; $($id:ident $key:ident: $ty:ty = $default:expr, $label:literal;)+) => {
+    ($ctx:ident; $($id:ident $key:ident: $ty:ty = $default:expr, $zh:literal, $en:literal;)+) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Key { $($id,)+ }
 
@@ -67,7 +67,7 @@ macro_rules! settings {
                 match self { $(Self::$id => stringify!($key),)+ }
             }
             pub fn label(self) -> &'static str {
-                match self { $(Self::$id => $label,)+ }
+                match self { $(Self::$id => ft_common::tr!($zh, $en),)+ }
             }
 
             fn apply(self, snapshot: &mut Settings, value: Value, ctx: &Context<'_>) -> Result<(), Error> {
@@ -83,28 +83,28 @@ macro_rules! settings {
 
 settings! {
     ctx;
-    CaptureKey capture_key: Option<String> = None, "截图快捷键";
-    OcrKey ocr_key: Option<String> = None, "文字识别快捷键";
-    ClipboardKey clipboard_key: Option<String> = None, "从剪贴板贴图快捷键";
-    FileKey file_key: Option<String> = None, "从文件贴图快捷键";
-    ToggleKey toggle_key: Option<String> = None, "收起或叫回所有贴图快捷键";
-    CloseKey close_key: Option<String> = None, "关闭所有贴图快捷键";
-    Selection selection: Selection = Selection::Toolbar, "确认选区后的动作";
-    HidePins hide_pins: bool = false, "框选期间收起贴图";
-    SaveMode save_mode: SaveMode = SaveMode::Ask, "保存方式";
-    Folder folder: String = ctx.pictures.to_owned(), "保存文件夹";
-    Format format: Format = Format::Png, "保存格式";
-    Quality quality: u8 = 85, "JPEG 质量";
-    Topmost topmost: bool = true, "新贴图保持在最上层";
-    Loupe loupe: bool = true, "放大镜";
-    ColorFormat color_format: ColorFormat = ColorFormat::Hex, "色码格式";
-    DetectWindows detect_windows: bool = true, "窗口自动检测";
-    Language language: Option<String> = None, "文字识别语言";
-    OcrLayout ocr_layout: Layout = Layout::Lines, "识别结果的版面";
-    OcrCopy ocr_copy: bool = false, "识别后自动复制文字";
-    OcrPicture ocr_picture: bool = true, "识别结果旁显示原图";
-    OcrMarks ocr_marks: bool = false, "在原图上标出识别到的文字";
-    OcrSize ocr_size: TextSize = TextSize::Normal, "识别结果的文字大小";
+    CaptureKey capture_key: Option<String> = None, "截图快捷键", "Screenshot shortcut";
+    OcrKey ocr_key: Option<String> = None, "文字识别快捷键", "Text recognition shortcut";
+    ClipboardKey clipboard_key: Option<String> = None, "从剪贴板贴图快捷键", "Pin from clipboard shortcut";
+    FileKey file_key: Option<String> = None, "从文件贴图快捷键", "Pin from file shortcut";
+    ToggleKey toggle_key: Option<String> = None, "收起或叫回所有贴图快捷键", "Hide or show all pins shortcut";
+    CloseKey close_key: Option<String> = None, "关闭所有贴图快捷键", "Close all pins shortcut";
+    Selection selection: Selection = Selection::Toolbar, "确认选区后的动作", "After selecting an area";
+    HidePins hide_pins: bool = false, "框选期间收起贴图", "Hide pins while selecting";
+    SaveMode save_mode: SaveMode = SaveMode::Ask, "保存方式", "How to save";
+    Folder folder: String = ctx.pictures.to_owned(), "保存文件夹", "Save folder";
+    Format format: Format = Format::Png, "保存格式", "Save format";
+    Quality quality: u8 = 85, "JPEG 质量", "JPEG quality";
+    Topmost topmost: bool = true, "新贴图保持在最上层", "Keep new pins on top";
+    Loupe loupe: bool = true, "放大镜", "Magnifier";
+    ColorFormat color_format: ColorFormat = ColorFormat::Hex, "色码格式", "Color code format";
+    DetectWindows detect_windows: bool = true, "窗口自动检测", "Detect windows";
+    Language language: Option<String> = None, "文字识别语言", "Text recognition language";
+    OcrLayout ocr_layout: Layout = Layout::Lines, "识别结果的版面", "Layout of recognized text";
+    OcrCopy ocr_copy: bool = false, "识别后自动复制文字", "Copy text after recognition";
+    OcrPicture ocr_picture: bool = true, "识别结果旁显示原图", "Show the picture beside the text";
+    OcrMarks ocr_marks: bool = false, "在原图上标出识别到的文字", "Mark recognized text on the picture";
+    OcrSize ocr_size: TextSize = TextSize::Normal, "识别结果的文字大小", "Size of recognized text";
 }
 
 impl Key {

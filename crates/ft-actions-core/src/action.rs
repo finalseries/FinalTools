@@ -20,7 +20,7 @@ impl Action {
     pub fn display(&self) -> Cow<'static, str> {
         match self {
             Action::Content(c) => c.display(),
-            Action::Named(n) => Cow::Borrowed(n.row().display),
+            Action::Named(n) => Cow::Borrowed(n.row().display.s()),
         }
     }
 

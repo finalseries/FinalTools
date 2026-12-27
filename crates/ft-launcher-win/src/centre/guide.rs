@@ -189,16 +189,16 @@ pub fn items(now: Option<&HotkeysNow>, view: Option<&View>, plugins: Option<&Plu
         for (i, (id, name, what)) in PLUGINS.iter().enumerate() {
             out.push(kit::text(&format!("{name}：{what}。")));
             let (label, can) = if has(now, id) {
-                (ft_plugin_store::text::INSTALLED_MARK, false)
+                (ft_plugin_store::text::INSTALLED_MARK.s(), false)
             } else if now.wanted.iter().any(|w| w == id) {
                 ("正在安装…", false)
             } else {
-                (ft_plugin_store::text::INSTALL, now.store_allowed && now.offline.is_none())
+                (ft_plugin_store::text::INSTALL.s(), now.store_allowed && now.offline.is_none())
             };
             out.push(kit::buttons([kit::button_if(ID_PLUGIN + i as Id, label, can)]));
         }
         let line = now.line();
-        let why = if !now.store_allowed { ft_plugin_store::text::STORE_OFF } else { now.offline.as_deref().unwrap_or(&line) };
+        let why = if !now.store_allowed { ft_plugin_store::text::STORE_OFF.s() } else { now.offline.as_deref().unwrap_or(&line) };
         out.push(kit::note(why));
         out.push(kit::buttons([kit::button(ID_STORE, text::STORE)]));
     }

@@ -1,4 +1,6 @@
 //! Shared command availability for keyboard and menu dispatch.
+
+use ft_common::tr;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Copy,
@@ -58,11 +60,11 @@ pub fn menu_items(topmost: bool, options: MenuOptions<'_>) -> Vec<MenuItem> {
         checked: command == Command::ToggleTopmost && topmost,
     };
     let mut menu = vec![
-        item(Command::Copy, "复制 (Ctrl+C)"),
-        item(Command::Save, "保存 (Ctrl+S)"),
+        item(Command::Copy, tr!("复制 (Ctrl+C)", "Copy (Ctrl+C)")),
+        item(Command::Save, tr!("保存 (Ctrl+S)", "Save (Ctrl+S)")),
     ];
     if options.save_as_recovery {
-        menu.push(item(Command::SaveAs, "另存为…"));
+        menu.push(item(Command::SaveAs, tr!("另存为…", "Save as…")));
     }
     menu.extend(
         options
@@ -72,11 +74,11 @@ pub fn menu_items(topmost: bool, options: MenuOptions<'_>) -> Vec<MenuItem> {
     );
     menu.extend([
         MenuItem::Separator,
-        item(Command::ResetZoom, "恢复 100% (Ctrl+0)"),
-        item(Command::ToggleTopmost, "保持在最上层"),
+        item(Command::ResetZoom, tr!("恢复 100% (Ctrl+0)", "Reset to 100% (Ctrl+0)")),
+        item(Command::ToggleTopmost, tr!("保持在最上层", "Keep on top")),
         MenuItem::Separator,
-        item(Command::Manage, "管理贴图…"),
-        item(Command::Close, "关闭 (Esc)"),
+        item(Command::Manage, tr!("管理贴图…", "Manage pins…")),
+        item(Command::Close, tr!("关闭 (Esc)", "Close (Esc)")),
     ]);
     menu
 }

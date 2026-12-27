@@ -1,4 +1,5 @@
 //! Runtime launcher registrations and the per-data-folder switch.
+use ft_common::lang::Text;
 use super::{submit, Command, Event, EventSource, Status, ToHelper};
 use ft_launcher_core::{
     catalog::EntryKey,
@@ -80,7 +81,7 @@ fn install(session: &mut Session, on: bool) {
         glyph: r.glyph,
         leads: if r.id == "shot|capture" { &["截图", "screenshot"] } else { &[] },
     });
-    session.replace_extensions(rows, on.then_some("系统截图工具"));
+    session.replace_extensions(rows, on.then_some(Text::new("系统截图工具", "Windows' screenshot tool")));
 }
 
 const MARKER: &str = "screenshot-enabled";

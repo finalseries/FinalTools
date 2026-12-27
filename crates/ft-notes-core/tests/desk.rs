@@ -607,6 +607,8 @@ fn everything_is_exported_by_folder_but_what_was_deleted() {
     let all = desk.all_sheets();
     let names: Vec<(&str, usize)> = all.iter().map(|(n, s)| (n.as_str(), s.len())).collect();
     assert_eq!(names, [("未分类", 2), ("工作", 2), ("家", 1)]);
+    // 04's REQ-442: the names of files do not follow the language.
+    assert!(ft_common::lang::with(ft_common::lang::Lang::En, || desk.all_sheets()) == all);
     assert!(all[2].1[0] == desk.lines(note(3)).unwrap());
     assert_eq!(desk.sheets(&[note(2), blank, note(5)]).len(), 2);
     assert!(desk.has_sheets(Place::All) && desk.has_sheets(Place::Folder(HOME)));
@@ -659,7 +661,7 @@ fn all_sheets_matches_individual_exports() {
             .folders()
             .iter()
             .map(|f| (Place::Folder(f.id), f.name.as_str()));
-        for (place, name) in std::iter::once((Place::Unfiled, UNFILED)).chain(folders) {
+        for (place, name) in std::iter::once((Place::Unfiled, UNFILED.s())).chain(folders) {
             let ids: Vec<_> = library.list(place).iter().map(|h| h.id).collect();
             let sheets = desk.sheets(&ids);
             if !sheets.is_empty() {

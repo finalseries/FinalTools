@@ -156,7 +156,7 @@ fn req_1125_folder_names() {
             Err(FolderError::EmptyName)
         );
     }
-    for name in ["工作", " HOME ", "全部笔记", "未分类", "最近删除"] {
+    for name in ["工作", " HOME ", "全部笔记", "未分类", "最近删除", "All notes", "uncategorized", "Recently Deleted"] {
         assert_eq!(
             l.create_folder(folder(3), name),
             Err(FolderError::NameTaken),
@@ -345,4 +345,13 @@ fn folders_that_could_not_have_been_made_are_refused() {
 #[test]
 fn safe_1105_debug_output_has_no_folder_name() {
     assert!(!format!("{:?}", library().folders()).contains("工作"));
+}
+
+/// 04's REQ-442: a folder that had a fixed place's English name before there was English stays as it is.
+#[test]
+fn a_folder_that_already_has_a_fixed_places_name_keeps_it() {
+    let mut l = Library::new(vec![Folder { id: folder(1), name: "All notes".into() }], Vec::new());
+    assert_eq!(l.folders()[0].name, "All notes");
+    assert_eq!(l.rename_folder(folder(1), "工作"), Ok(()));
+    assert_eq!(l.rename_folder(folder(1), "All notes"), Err(FolderError::NameTaken));
 }

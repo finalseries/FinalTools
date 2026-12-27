@@ -2,6 +2,7 @@
 //! the contrast arithmetic that keeps text at 4.5:1 or more (B6). Integers only: the luminance of each channel is a
 //! table, and a ratio is compared by cross-multiplying, so a result never depends on floating point.
 
+use ft_common::{tr, trf};
 use ft_actions_core::tools::Rgb;
 
 use crate::fields::quoted;
@@ -369,14 +370,14 @@ fn half_width(c: char) -> char {
 /// The line beside the field after a refusal (the sketch's 3.3).
 pub fn colour_refusal_text(text: &str, why: BadColour) -> String {
     match why {
-        BadColour::Empty => "不能为空，请填 #RRGGBB 形式的颜色".to_string(),
-        BadColour::NotColour => format!("「{}」不是颜色，请填 #RRGGBB 形式的颜色", quoted(text)),
+        BadColour::Empty => tr!("不能为空，请填 #RRGGBB 形式的颜色", "This can't be empty. Enter a color like #RRGGBB").to_string(),
+        BadColour::NotColour => trf!("「{}」不是颜色，请填 #RRGGBB 形式的颜色", "“{}” is not a color. Enter a color like #RRGGBB", quoted(text)),
     }
 }
 
 /// The note when the drawn colour differs from the chosen one (Q3 a): `为保证文字清晰，实际使用 #767676。`
 pub fn adjusted_note(drawn: Rgb) -> String {
-    format!("为保证文字清晰，实际使用 {}。", drawn.hex())
+    trf!("为保证文字清晰，实际使用 {}。", "To keep text readable, {} is used.", drawn.hex())
 }
 
 #[cfg(test)]

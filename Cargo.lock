@@ -874,6 +874,7 @@ dependencies = [
 name = "ft-actions-core"
 version = "0.0.0"
 dependencies = [
+ "ft-common",
  "serde",
  "serde_json",
 ]
@@ -996,6 +997,7 @@ dependencies = [
 name = "ft-plugin-host"
 version = "0.0.0"
 dependencies = [
+ "ft-common",
  "ft-plugin-core",
  "ft-win-common",
 ]
@@ -1040,6 +1042,7 @@ dependencies = [
 name = "ft-shot-core"
 version = "0.0.0"
 dependencies = [
+ "ft-common",
  "serde",
  "serde_json",
 ]

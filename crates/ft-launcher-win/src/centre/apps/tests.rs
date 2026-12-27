@@ -114,7 +114,7 @@ fn one_press_installs_signs_in_and_connects() {
         event(&Event::Press(ids::LIST, 1));
         let (title, said, buttons) = over_it().unwrap();
         assert_eq!((title, buttons), (text::ask("mail tool"), vec![ids::CLOSE, ids::JOIN]));
-        assert!(said.contains(&text::steps(&["安装插件", "打开浏览器登录 Composio", "在网页上同意授权"])) && said.contains(text::SCOPE) && said.contains(store::TRUST), "{said}");
+        assert!(said.contains(&text::steps(&["安装插件", "打开浏览器登录 Composio", "在网页上同意授权"])) && said.contains(text::SCOPE) && said.contains(store::TRUST.s()), "{said}");
         click(ids::JOIN);
         assert_eq!(over_it(), None);
         assert_eq!(rows()[1], ("mail tool".into(), text::INSTALLING.into(), text::DOING.into()));

@@ -10,6 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::mpsc;
 
+use ft_common::lang::Text;
 use ft_common::matcher::Matcher;
 use ft_launcher_core::catalog::EntryKey;
 use ft_prefs_core::bulk::{Answer, Flow, Found, Live, Lost, Row as Confirm, Said, World};
@@ -614,7 +615,7 @@ fn menu_of(row: &Row) -> Vec<Option<(&'static str, Id)>> {
         (Op::Alias, text::MENU_ALIAS, ID_ALIAS_ADD),
     ];
     let last = [(Op::Disable, if row.disabled { text::ENABLE } else { text::MENU_DISABLE }, ID_DISABLE), (Op::Remove, text::REMOVE, ID_REMOVE)];
-    let of = |all: &[(Op, &'static str, Id)]| all.iter().filter(|(op, ..)| row.allows(*op)).map(|&(_, label, id)| Some((label, id))).collect::<Vec<_>>();
+    let of = |all: &[(Op, Text, Id)]| all.iter().filter(|(op, ..)| row.allows(*op)).map(|&(_, label, id)| Some((label.s(), id))).collect::<Vec<_>>();
     let (mut out, last) = (of(&first), of(&last));
     if !out.is_empty() && !last.is_empty() {
         out.push(None);
@@ -791,14 +792,14 @@ impl World for PageWorld {
         }
         let unknown;
         let t = match line {
-            Said::Checking => text::CHECKING,
-            Said::CheckPending => text::CHECK_PENDING,
-            Said::CheckLost => text::CHECK_LOST,
-            Said::NoBroken => text::NO_BROKEN,
-            Said::BrokenChanged => text::BROKEN_CHANGED,
-            Said::ItemChanged => text::ITEM_CHANGED,
-            Said::Gone => text::GONE,
-            Said::ChangedDuringCheck => text::CHANGED_DURING_CHECK,
+            Said::Checking => text::CHECKING.s(),
+            Said::CheckPending => text::CHECK_PENDING.s(),
+            Said::CheckLost => text::CHECK_LOST.s(),
+            Said::NoBroken => text::NO_BROKEN.s(),
+            Said::BrokenChanged => text::BROKEN_CHANGED.s(),
+            Said::ItemChanged => text::ITEM_CHANGED.s(),
+            Said::Gone => text::GONE.s(),
+            Said::ChangedDuringCheck => text::CHANGED_DURING_CHECK.s(),
             Said::Unknown(n) => {
                 unknown = text::unknown_paths(n);
                 unknown.as_str()
@@ -811,8 +812,8 @@ impl World for PageWorld {
     /// The question the flow asks, or none, 取消 first (SAFE-404).
     fn show(&mut self, row: Option<&Confirm>) {
         let question = row.map(|c| match c {
-            Confirm::Remove { key, name, .. } => Question { title: text::confirm_remove(name), ok: text::CONFIRM_REMOVE, of: Some(key.clone()) },
-            Confirm::Broken { keys, .. } => Question { title: text::confirm_remove_broken(keys.len()), ok: text::REMOVE_ALL, of: None },
+            Confirm::Remove { key, name, .. } => Question { title: text::confirm_remove(name), ok: text::CONFIRM_REMOVE.s(), of: Some(key.clone()) },
+            Confirm::Broken { keys, .. } => Question { title: text::confirm_remove_broken(keys.len()), ok: text::REMOVE_ALL.s(), of: None },
         });
         let shows = question.is_some();
         with_state(|st| st.question = question);
@@ -861,7 +862,7 @@ pub fn drawn(recording: Option<Slot>, said: Option<&str>) -> Drawn {
 fn roster(st: &State) -> Roster {
     let mut lines = Vec::with_capacity(st.shown.len() + st.groups.len());
     for (group, rows) in &st.groups {
-        let button = (*group == Group::Broken).then(|| kit::button(ID_REMOVE_BROKEN, text::REMOVE_BROKEN));
+        let button = (*group == Group::Broken).then(|| kit::button(ID_REMOVE_BROKEN, text::REMOVE_BROKEN.s()));
         lines.push(RosterLine::Group(group.title().to_string(), button));
         lines.extend(rows.iter().map(|&i| RosterLine::Row(member(&st.rows[i]))));
     }
@@ -870,7 +871,7 @@ fn roster(st: &State) -> Roster {
     let status = if st.question.is_some() { "" } else { &st.status };
     Roster {
         id: ID_LIST,
-        field: Some(st.query.wide(ID_QUERY, "", text::QUERY)),
+        field: Some(st.query.wide(ID_QUERY, "", text::QUERY.s())),
         // Add.
         add: Some(kit::button(ID_ADD, "\u{E710}")),
         kinds: Some((ID_FILTER, FILTERS.iter().map(|f| filter_title(*f).to_string()).collect(), FILTERS.iter().position(|f| *f == st.filter).unwrap_or(0))),
@@ -879,9 +880,9 @@ fn roster(st: &State) -> Roster {
         empty: empty.to_string(),
         said: if status.is_empty() { Vec::new() } else { vec![kit::note(status)] },
         // Tag.
-        foot: Some(('\u{E8EC}', kit::button(ID_ALL_ALIASES, text::ALIASES_TITLE))),
+        foot: Some(('\u{E8EC}', kit::button(ID_ALL_ALIASES, text::ALIASES_TITLE.s()))),
         open: st.open && st.selected.is_some(),
-        back: kit::button(ID_BACK, text::TITLE),
+        back: kit::button(ID_BACK, text::TITLE.s()),
     }
 }
 
@@ -902,7 +903,7 @@ fn member(row: &Row) -> Member {
 fn detail(st: &State, row: &Row, recording: Option<Slot>, said: Option<&str>, out: &mut Vec<Item>) {
     out.push(Item::Hero(Hero { icon: Some(row_icons::of_command(&row.id)), name: row.name.clone(), line: row.category.title().to_string(), ..Hero::default() }));
     if row.broken {
-        out.extend([Item::Gap, kit::text(text::MISSING_FILE), kit::buttons([kit::button(ID_REMOVE, text::REMOVE)]), kit::note(text::MISSING_NOTE)]);
+        out.extend([Item::Gap, kit::text(text::MISSING_FILE.s()), kit::buttons([kit::button(ID_REMOVE, text::REMOVE.s())]), kit::note(text::MISSING_NOTE.s())]);
     }
     out.push(Item::Gap);
     if row.allows(Op::Bind) {
@@ -917,12 +918,12 @@ fn detail(st: &State, row: &Row, recording: Option<Slot>, said: Option<&str>, ou
             label: text::HOTKEY.to_string(),
             tokens: lines.iter().map(|l| Token::Keys(command_hotkeys::keycaps(&crate::hotkeys::text(l.row.stored)))).collect(),
             entering: at.map(|at| (at, Entering::Keys(command_hotkeys::text::PRESS.to_string()))),
-            button: at.is_none().then(|| kit::button(ID_RECORD, if lines.is_empty() { text::RECORD } else { text::RECORD_MORE })),
+            button: at.is_none().then(|| kit::button(ID_RECORD, if lines.is_empty() { text::RECORD.s() } else { text::RECORD_MORE.s() })),
         });
         out.push(kit::warn(said.unwrap_or_default()));
         out.push(kit::warn(&command_hotkeys::status_text()));
         out.extend(lines.iter().map(|l| kit::warn(&command_hotkeys::hotkey_line(l))));
-        out.push(kit::note(text::HOTKEY_NOTE));
+        out.push(kit::note(text::HOTKEY_NOTE.s()));
     }
     if row.allows(Op::Alias) {
         let at = match &st.typing {
@@ -935,24 +936,24 @@ fn detail(st: &State, row: &Row, recording: Option<Slot>, said: Option<&str>, ou
             label: text::ALIAS.to_string(),
             tokens: row.aliases.iter().map(|a| Token::Word(a.clone())).collect(),
             entering: at.map(|at| (at, Entering::Word(Box::new(st.alias.item(ID_ALIAS_FIELD, ""))))),
-            button: at.is_none().then(|| kit::button(ID_ALIAS_ADD, text::ADD_ALIAS)),
+            button: at.is_none().then(|| kit::button(ID_ALIAS_ADD, text::ADD_ALIAS.s())),
         });
         out.push(kit::warn(&st.alias_refused));
-        out.push(kit::note(text::ALIAS_NOTE));
+        out.push(kit::note(text::ALIAS_NOTE.s()));
     }
     out.push(Item::Gap);
     if row.allows(Op::Pin) {
-        out.extend([kit::switch(ID_PIN, text::PIN, row.pinned), kit::note(text::PIN_NOTE)]);
+        out.extend([kit::switch(ID_PIN, text::PIN.s(), row.pinned), kit::note(text::PIN_NOTE.s())]);
     }
     let disables = row.allows(Op::Disable);
-    out.push(kit::switch_if(ID_DISABLE, text::ENABLE, !row.disabled, disables));
+    out.push(kit::switch_if(ID_DISABLE, text::ENABLE.s(), !row.disabled, disables));
     out.push(kit::warn(&st.refused));
-    out.push(kit::note(if disables { text::ENABLE_NOTE } else { text::NO_DISABLE_SETTINGS }));
+    out.push(kit::note(if disables { text::ENABLE_NOTE.s() } else { text::NO_DISABLE_SETTINGS.s() }));
     if let Some(location) = &row.location {
         out.extend([Item::Gap, Item::Fact { label: text::LOCATION.to_string(), text: location.clone() }]);
     }
     if row.allows(Op::Remove) && !row.broken {
-        out.extend([Item::Gap, kit::buttons([kit::button(ID_REMOVE, text::REMOVE)])]);
+        out.extend([Item::Gap, kit::buttons([kit::button(ID_REMOVE, text::REMOVE.s())])]);
     }
 }
 
@@ -963,8 +964,8 @@ fn sheet(st: &State) -> Option<Sheet> {
             icon: Some(q.of.as_ref().map_or(ft_ui::centre::RowIcon::Glyph('\u{E74D}'), row_icons::of)),
             title: q.title.clone(),
             note: String::new(),
-            texts: vec![kit::text(text::REMOVE_NOTE), kit::warn(&st.status)],
-            buttons: vec![kit::button(ID_CONFIRM_CANCEL, text::CANCEL), kit::strong_if(ID_CONFIRM_OK, q.ok, true)],
+            texts: vec![kit::text(text::REMOVE_NOTE.s()), kit::warn(&st.status)],
+            buttons: vec![kit::button(ID_CONFIRM_CANCEL, text::CANCEL.s()), kit::strong_if(ID_CONFIRM_OK, q.ok, true)],
         });
     }
     let pick = |id, title: &str, field, rows: Vec<PickRow>, selected, empty: &str, buttons| {
@@ -974,12 +975,12 @@ fn sheet(st: &State) -> Option<Sheet> {
         Over::Nothing => None,
         Over::Aliases => {
             let rows = st.aliases.iter().map(|a| PickRow { icon: Some(row_icons::of(&a.key)), name: a.alias.clone(), note: a.owner_line(), warns: a.lost, edits: a.owner.is_some(), removes: true }).collect();
-            pick(ID_ALIAS_LIST, text::ALIASES_TITLE, None, rows, None, text::NO_ALIASES, vec![kit::button(ID_ALIAS_NEW, text::NEW_ALIAS), kit::strong_if(ID_DONE, text::DONE, true)])
+            pick(ID_ALIAS_LIST, text::ALIASES_TITLE.s(), None, rows, None, text::NO_ALIASES.s(), vec![kit::button(ID_ALIAS_NEW, text::NEW_ALIAS.s()), kit::strong_if(ID_DONE, text::DONE.s(), true)])
         }
         Over::Entries => {
             let rows: Vec<PickRow> = st.found.iter().map(|&i| &st.rows[i]).map(|r| PickRow { icon: Some(row_icons::of_command(&r.id)), name: r.name.clone(), note: r.note(), warns: r.broken, ..PickRow::default() }).collect();
             let marked = (!rows.is_empty()).then_some(st.marked);
-            pick(ID_ENTRIES, text::PICK_ENTRY, Some(st.find.wide(ID_ENTRY_FIND, "", text::QUERY)), rows, marked, text::NO_MATCH, vec![kit::button(ID_DONE, text::CANCEL)])
+            pick(ID_ENTRIES, text::PICK_ENTRY.s(), Some(st.find.wide(ID_ENTRY_FIND, "", text::QUERY.s())), rows, marked, text::NO_MATCH.s(), vec![kit::button(ID_DONE, text::CANCEL.s())])
         }
     }
 }
@@ -1164,7 +1165,7 @@ mod tests {
         assert_eq!(listed(), (vec!["Bravo".into()], "Bravo".into()));
         did(Event::Typed(ID_QUERY, "没有这个".into()));
         let d = drawn(None, None);
-        assert_eq!((d.roster.empty.as_str(), d.roster.selected, d.items.len()), (text::NO_MATCH, None, 0));
+        assert_eq!((d.roster.empty.as_str(), d.roster.selected, d.items.len()), (text::NO_MATCH.s(), None, 0));
         did(Event::Typed(ID_QUERY, "brav".into()));
         did(Event::Escape(ID_QUERY));
         assert_eq!(listed().1, "Bravo");
@@ -1262,7 +1263,7 @@ mod tests {
         assert_eq!(tokens(), Some((0, Some(0), false)));
         did(Event::Enter(ID_ALIAS_FIELD));
         assert_eq!(tokens(), Some((0, Some(0), false)));
-        assert!(drawn(None, None).items.contains(&kit::warn(text::ALIAS_EMPTY)));
+        assert!(drawn(None, None).items.contains(&kit::warn(text::ALIAS_EMPTY.s())));
         did(Event::Typed(ID_ALIAS_FIELD, "a".into()));
         did(Event::Enter(ID_ALIAS_FIELD));
         assert_eq!(tokens(), Some((1, None, true)));

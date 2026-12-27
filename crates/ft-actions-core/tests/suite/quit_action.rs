@@ -6,7 +6,7 @@ use ft_actions_core::registry::{Builtin, Named, NAMED};
 #[test]
 fn quit_row() {
     let row = Named::Quit.row();
-    assert_eq!((row.action, row.id, row.display, row.confirm), (Named::Quit, "quit", "退出 FinalTools", false));
+    assert_eq!((row.action, row.id, row.display.s(), row.confirm), (Named::Quit, "quit", "退出 FinalTools", false));
     assert_eq!(row.names, ["退出 FinalTools", "Quit FinalTools", "Exit FinalTools", "退出", "Quit", "Exit"]);
     assert_eq!(row.english(), "Quit FinalTools");
     assert_eq!(Named::Quit.power(), None);

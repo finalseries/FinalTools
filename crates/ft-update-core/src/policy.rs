@@ -31,6 +31,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ft_common::lang::gap;
 use ft_common::pathkey::PathKey;
 
 use crate::idle::{Activity, Schedule};
@@ -628,13 +629,13 @@ impl Updater {
             Phase::Ready { release, .. } => text::ready(&release.version, self.record.switches.install_on_exit),
             Phase::Installing { release, .. } => text::installing(&release.version),
             Phase::Found(r) => {
-                let mut s = text::found(&r.version);
+                let mut s = text::found(&r.version) + gap();
                 if !installed {
-                    s.push_str(text::NOT_INSTALLED);
+                    s.push_str(text::NOT_INSTALLED.s());
                 } else if self.automatic() {
-                    s.push_str(text::AUTO_SOON);
+                    s.push_str(text::AUTO_SOON.s());
                 } else {
-                    s.push_str(text::CLICK_TO_INSTALL);
+                    s.push_str(text::CLICK_TO_INSTALL.s());
                 }
                 s
             }
@@ -652,12 +653,12 @@ impl Updater {
             line = match t {
                 Trouble::Hash => text::HASH_FAILED.to_string(),
                 Trouble::DownloadGaveUp => text::DOWNLOAD_GAVE_UP.to_string(),
-                Trouble::Download => format!("{}{}", text::DOWNLOAD_FAILED, line),
+                Trouble::Download => format!("{}{}{}", text::DOWNLOAD_FAILED, gap(), line),
                 Trouble::Install => text::INSTALL_FAILED.to_string(),
             };
         }
         if self.unsaved {
-            line = format!("{}{}", text::RECORD_NOT_SAVED, line);
+            line = format!("{}{}{}", text::RECORD_NOT_SAVED, gap(), line);
         }
         let can_check = matches!(self.phase, Phase::Idle | Phase::Found(_) | Phase::Ready { .. });
         let page = match (&self.phase, self.record.last_result.as_ref(), self.trouble) {
@@ -673,6 +674,7 @@ impl Updater {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ft_common::lang::{with, Lang};
     use crate::{base64, hex};
 
     const SIX_HOURS: u64 = CHECK_EVERY_SECS;
@@ -833,6 +835,7 @@ mod tests {
         u.checked(T0, CheckOutcome::None);
         u.saved(false);
         assert_eq!(u.status(T0).line, format!("{}{}", text::RECORD_NOT_SAVED, text::up_to_date(0)));
+        assert_eq!(with(Lang::En, || u.status(T0).line), "The update status could not be written to a file. You have the latest version (checked just now).");
         u.saved(true);
         assert_eq!(u.status(T0).line, text::up_to_date(0));
     }
@@ -875,7 +878,7 @@ mod tests {
         assert_eq!(s.line, "上次检查发现新版本 0.1.1。点击「检查更新」确认后可安装。");
         assert!(s.can_check && !s.can_install, "not until this run has verified it");
         assert_eq!(s.page, Some(Some(v("0.1.1"))));
-        assert!(!s.line.contains(text::INSTALL), "no button is named that is not there");
+        assert!(!s.line.contains(text::INSTALL.s()), "no button is named that is not there");
         // A downloaded file waiting: the person may check again; the file comes back unless something newer is found.
         let mut u = ready_waiting();
         assert!(u.status(T0 + 10).can_check);
@@ -911,6 +914,7 @@ mod tests {
         for attempt in 1..MAX_DOWNLOAD_ATTEMPTS {
             assert_eq!(u.downloaded(T0 + t, Err(DownloadFailure::Fetch)), vec![Step::Refresh], "attempt {attempt}");
             assert_eq!(u.status(T0 + t).line, format!("{}发现新版本 0.1.1。将在后台自动下载。", text::DOWNLOAD_FAILED));
+            assert_eq!(with(Lang::En, || u.status(T0 + t).line), "The update could not be downloaded. Version 0.1.1 is available. It will be downloaded in the background.");
             assert!(run(&mut u, t + 60, t + HOUR - 60).is_empty(), "attempt {attempt}: no download for an hour");
             t += HOUR;
             assert_eq!(u.tick(T0 + t, t), vec![Step::Download(release("0.1.1"))], "attempt {attempt}");
@@ -1210,7 +1214,7 @@ mod tests {
         u.tick(T0, 0);
         u.checked(T0 + 1, CheckOutcome::Found(release("0.1.1")));
         u.downloaded(T0 + 10, Err(DownloadFailure::Fetch));
-        assert!(u.status(T0 + 10).line.starts_with(text::DOWNLOAD_FAILED));
+        assert!(u.status(T0 + 10).line.starts_with(text::DOWNLOAD_FAILED.s()));
         u.tick(T0 + 10 + HOUR, 4000);
         u.downloaded(T0 + 4000, Ok(file()));
         assert_eq!(u.status(T0 + 4000).line, text::ready(&v("0.1.1"), true));
@@ -1498,7 +1502,7 @@ mod tests {
                 } else {
                     let under_way = matches!(u.phase(), Phase::Checking { .. } | Phase::Downloading { .. } | Phase::Installing { .. });
                     assert!(s.can_check || under_way, "rule 4: no check from {:?}: {}", u.phase(), ctx(place));
-                    assert!(!s.line.contains(text::INSTALL) || s.can_install, "rule 4: {} named but not shown: {s:?}: {}", text::INSTALL, ctx(place));
+                    assert!(!s.line.contains(text::INSTALL.s()) || s.can_install, "rule 4: {} named but not shown: {s:?}: {}", text::INSTALL, ctx(place));
                     assert!(!s.can_install || (place == Place::Installed && matches!(u.phase(), Phase::Found(_) | Phase::Ready { .. })), "the button shown with nothing to install: {s:?}: {}", ctx(place));
                     assert!(!s.line.contains("发现新版本") || s.page.is_some(), "rule 4: a version named without its page: {s:?}: {}", ctx(place));
                     for stale in &not_newer {

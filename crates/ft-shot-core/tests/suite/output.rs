@@ -26,6 +26,11 @@ fn default_name_pads_each_local_calendar_field() {
     let name = SaveName::resolve(NameSource::Default(time), Png).unwrap();
     assert_eq!(name.leaf(), "截圖 20270102-030405.png");
     assert_eq!(name.format(), Png);
+    // 04's REQ-442: the interface language does not change it.
+    let english = ft_common::lang::with(ft_common::lang::Lang::En, || {
+        SaveName::resolve(NameSource::Default(time), Png).unwrap()
+    });
+    assert_eq!(english.leaf(), name.leaf());
 }
 
 #[test]

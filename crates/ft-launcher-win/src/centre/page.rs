@@ -5,6 +5,7 @@
 //! hotkeys, the search engines, the plug-ins)? Then it is managed, in 管理中心. Or *how the program behaves*? Then it is
 //! a setting, in 设置.
 
+use ft_common::lang::{self, Lang};
 use ft_common::matcher::Matcher;
 use ft_common::name::IndexedName;
 use ft_common::text::Query;
@@ -151,7 +152,7 @@ impl PageId {
             PageId::Launcher => "输入窗",
             PageId::Appearance => "外观",
             PageId::Hotkeys => "快捷键",
-            PageId::Commands => ft_prefs_core::commands::text::TITLE,
+            PageId::Commands => ft_prefs_core::commands::text::TITLE.s(),
             PageId::Quiet => quiet::text::TITLE,
             PageId::Clipboard => "剪贴板历史",
             PageId::Actions => "动作与搜索引擎",
@@ -163,9 +164,9 @@ impl PageId {
             PageId::Screenshot => "截图与贴图",
             PageId::Guide => guide::text::TITLE,
             PageId::Apps => apps::text::TITLE,
-            PageId::PluginStore => ft_plugin_store::text::STORE,
-            PageId::PluginPage => ft_plugin_store::text::STORE_TITLE,
-            PageId::PluginsInstalled => ft_plugin_store::text::INSTALLED,
+            PageId::PluginStore => ft_plugin_store::text::STORE.s(),
+            PageId::PluginPage => ft_plugin_store::text::STORE_TITLE.s(),
+            PageId::PluginsInstalled => ft_plugin_store::text::INSTALLED.s(),
         }
     }
 
@@ -207,7 +208,7 @@ impl PageId {
     /// What is set on the page, in the words the page uses: what the search finds it by, besides its title.
     fn words(self) -> Vec<&'static str> {
         match self {
-            PageId::General => vec!["开机启动", "托盘图标", ft_update_core::text::AUTO_CHECK, ft_update_core::text::INSTALL_ON_EXIT, ft_plugin_store::text::SWITCH],
+            PageId::General => vec!["开机启动", "托盘图标", ft_update_core::text::AUTO_CHECK.s(), ft_update_core::text::INSTALL_ON_EXIT.s(), ft_plugin_store::text::SWITCH.s()],
             PageId::Launcher => super::launcher::LABELS.to_vec(),
             PageId::Appearance => vec![appearance::text::THEME, appearance::text::ACCENT, appearance::text::CUSTOM, appearance::text::PINS, "深色", "浅色"],
             PageId::Hotkeys => vec![hotkeys::text::SUMMON, hotkeys::text::HISTORY, hotkeys::text::TAKE_BACK],
@@ -222,19 +223,22 @@ impl PageId {
             PageId::Clipboard => vec![more::text::RECORD, "最大条数", "保留时间", more::text::TAKE],
             PageId::Screenshot => ["默认截图程序", plugins::SHOT_SWITCH].into_iter().chain(ft_shot_core::settings::Key::ALL.iter().map(|k| k.label())).collect(),
             PageId::Apps => vec![apps::text::JOIN, apps::text::COMPOSIO, apps::text::PART],
-            PageId::PluginStore => vec!["安装插件", ft_plugin_store::text::STORE_TITLE],
+            PageId::PluginStore => vec!["安装插件", ft_plugin_store::text::STORE_TITLE.s()],
             PageId::Guide => vec![hotkeys::text::SUMMON, guide::text::DEFAULT, guide::text::PLUGINS, "引导"],
-            PageId::PluginsInstalled => vec![ft_plugin_store::text::CHECK_UPDATES, ft_plugin_store::text::KEYWORDS],
+            PageId::PluginsInstalled => vec![ft_plugin_store::text::CHECK_UPDATES.s(), ft_plugin_store::text::KEYWORDS.s()],
         }
     }
 
-    /// Whether `q` finds the page, and what of it: empty for its title, else the first of its settings that matches.
+    /// Whether `q` finds the page, and what of it: empty for its title, else the first of its settings that matches. The
+    /// words of both languages find it (04's REQ-442); what is said is in the language in use.
     pub(super) fn found(self, q: &Query, m: &mut Matcher) -> Option<&'static str> {
         let mut hit = |name: &str| m.match_name(q, &IndexedName::new(name)).is_some();
-        if hit(self.title()) {
+        let other = if lang::current() == Lang::Zh { Lang::En } else { Lang::Zh };
+        if hit(self.title()) || hit(lang::with(other, || self.title())) {
             return Some("");
         }
-        self.words().into_iter().find(|w| hit(w))
+        let there = lang::with(other, || self.words());
+        self.words().into_iter().zip(there).find(|(here, there)| hit(here) || hit(there)).map(|(here, _)| here)
     }
 
     /// The side the page is on; none for the account.
@@ -309,7 +313,11 @@ mod tests {
         assert!(find("放大镜").contains(&(PageId::Screenshot, "放大镜")));
         assert_eq!(find("没有这样的设置"), []);
         for page in all() {
-            assert!(find(page.title()).contains(&(page, "")), "{page:?}");
+            let (zh, en) = (page.title(), lang::with(Lang::En, || page.title()));
+            assert!(find(zh).contains(&(page, "")) && find(en).contains(&(page, "")), "{page:?}");
+            assert!(lang::with(Lang::En, || find(zh)).contains(&(page, "")), "{page:?}, in the other language");
         }
+        let says = ft_plugin_store::text::CHECK_UPDATES;
+        assert!(lang::with(Lang::En, || find(says.both()[0])).contains(&(PageId::PluginsInstalled, says.both()[1])));
     }
 }

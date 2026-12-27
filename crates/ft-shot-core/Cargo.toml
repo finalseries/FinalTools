@@ -11,5 +11,6 @@ description = "Messages, settings and process supervision for the built-in scree
 shot-test-actions = []
 
 [dependencies]
+ft-common = { path = "../ft-common", version = "0.0.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

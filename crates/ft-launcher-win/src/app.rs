@@ -2193,9 +2193,9 @@ fn backup_ui_open(ask: BackupAsk, owner: HWND, confirm: fn(&str, &str, &str) -> 
         BackupAsk::Restore => None,
     };
     let r = with_notices_held(|| match (ask, &path) {
-        (BackupAsk::Export, Some(p)) => export_backup(p, confirm("导出备份", text::EXPORT_ANYWAY)),
-        (BackupAsk::Import, Some(p)) => import_backup(p, confirm("导入备份", text::IMPORT_YES)),
-        _ => restore_defaults(confirm("恢复默认设置", text::RESTORE_YES)),
+        (BackupAsk::Export, Some(p)) => export_backup(p, confirm("导出备份", text::EXPORT_ANYWAY.s())),
+        (BackupAsk::Import, Some(p)) => import_backup(p, confirm("导入备份", text::IMPORT_YES.s())),
+        _ => restore_defaults(confirm("恢复默认设置", text::RESTORE_YES.s())),
     });
     let line = match r {
         Ok(t) | Err(t) => t,
@@ -5860,7 +5860,7 @@ fn confirm_scene(c: Confirm) -> Vec<SceneLine> {
     vec![
         SceneLine::Status(confirm_prompt(c.action).to_string()),
         line("取消", '\u{E711}', c.choice == Choice::Cancel),
-        line(c.action.row().display, named_glyph(c.action), c.choice == Choice::Proceed),
+        line(c.action.row().display.s(), named_glyph(c.action), c.choice == Choice::Proceed),
     ]
 }
 
@@ -8299,7 +8299,7 @@ mod tests {
             let texts: Vec<String> =
                 [Failure::Unsupported, Failure::Unsaved, Failure::DevelopmentBuild, Failure::Refused].iter().map(|f| action_failed_text(&Action::Named(r.action), *f)).collect();
             for t in &texts {
-                assert!(t.contains(r.display), "{t}");
+                assert!(t.contains(r.display.s()), "{t}");
             }
             let mut unique = texts.clone();
             unique.sort();
@@ -8342,7 +8342,7 @@ mod tests {
                 Named::WindowInfo => "窗口信息",
                 _ => "颜色值",
             };
-            assert!(t.contains(named) || t.contains(n.row().display), "{t}");
+            assert!(t.contains(named) || t.contains(n.row().display.s()), "{t}");
         }
         assert_eq!(notice_text(&Notice::ColorCopied(Rgb(0x1E, 0x90, 0xFF))), "已复制颜色值 #1E90FF");
     }
@@ -8353,7 +8353,7 @@ mod tests {
         use ft_actions_core::registry::NAMED;
         for r in NAMED.iter().filter(|r| r.confirm) {
             let prompt = confirm_prompt(r.action);
-            assert!(prompt.starts_with(r.display), "{prompt}");
+            assert!(prompt.starts_with(r.display.s()), "{prompt}");
             for (choice, selected) in [(Choice::Cancel, [true, false]), (Choice::Proceed, [false, true])] {
                 let lines = confirm_scene(Confirm { action: r.action, choice });
                 assert_eq!(lines.len(), CONFIRM_LINES);
@@ -8361,7 +8361,7 @@ mod tests {
                 let SceneLine::Action { selected: cancel, name, .. } = &lines[CANCEL_LINE] else { panic!("{lines:?}") };
                 assert_eq!((name.text.as_str(), *cancel), ("取消", selected[0]));
                 let SceneLine::Action { selected: proceed, name, .. } = &lines[PROCEED_LINE] else { panic!("{lines:?}") };
-                assert_eq!((name.text.as_str(), *proceed), (r.display, selected[1]));
+                assert_eq!((name.text.as_str(), *proceed), (r.display.s(), selected[1]));
             }
         }
     }
@@ -8407,8 +8407,8 @@ mod tests {
     #[test]
     fn a_renamed_action_marks_the_matched_name_in_its_shown_label() {
         let (mut s, _) = shown_session();
-        s.replace_extensions([], Some("系统截图工具"));
-        let original = Named::Screenshot.row().display;
+        s.replace_extensions([], Some(ft_common::lang::Text::new("系统截图工具", "Windows' screenshot tool")));
+        let original = Named::Screenshot.row().display.s();
         let count = original.chars().count() as u32;
         let row = ActionRow { action: Action::Named(Named::Screenshot), section: Section::Results, matched: Some(original.into()), highlights: (0..count).collect() };
         let (name, _, _) = displayed_action(&s, &row);
@@ -8673,7 +8673,7 @@ mod tests {
         for kind in kinds {
             for failure in [Failure::Missing, Failure::Refused, Failure::Unsaved] {
                 let t = attached_failed_text(kind, None, failure);
-                assert!(t.contains("附带") || t.contains(kind.row().display), "{t}");
+                assert!(t.contains("附带") || t.contains(kind.row().display.s()), "{t}");
                 assert!(!t.contains("「」"), "{t}");
             }
         }
