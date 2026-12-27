@@ -2575,12 +2575,21 @@ fn apply_settings(mut s: ft_launcher_core::settings::Settings) {
 }
 
 /// A window was dragged: 呼出位置 is the remembered one from now on (01's REQ-11), saved, shown and followed as a change made on
-/// the page. Settings that wait to be applied come with it, or its save would undo them.
+/// the page; nothing is saved when it was that already.
 fn remember_from_now() {
-    let Some(mut s) = with(|a| a.settings_link.take().unwrap_or_else(|| a.session.settings().clone())) else { return };
-    s.summon_position = ft_launcher_core::settings::SummonPosition::Remembered;
-    log("呼出位置: a window was dragged, remembered from now on");
+    let Some(s) = with(|a| after_drag(a.settings_link.take(), a.session.settings())) else { return };
     apply_settings(s);
+}
+
+/// The settings once a window was dragged. Those that still wait to be applied come with it, or they would undo it later.
+fn after_drag(
+    waiting: Option<ft_launcher_core::settings::Settings>,
+    now: &ft_launcher_core::settings::Settings,
+) -> ft_launcher_core::settings::Settings {
+    ft_launcher_core::settings::Settings {
+        summon_position: ft_launcher_core::settings::SummonPosition::Remembered,
+        ..waiting.unwrap_or_else(|| now.clone())
+    }
 }
 
 /// Destroys what a partial setup created, unless disarmed.
@@ -8592,6 +8601,17 @@ mod tests {
         boxed(&mut shown, &summon, p.is_open());
         assert_eq!(shown, "xyz", "the box keeps the plug-in's input");
         p.close();
+    }
+
+    /// A drag wins over a 呼出位置 chosen on the page just before that still waits, and keeps what else waits with it.
+    #[test]
+    fn a_drag_comes_after_the_settings_that_wait() {
+        use ft_launcher_core::settings::{Settings, SummonPosition};
+        let now = Settings { summon_position: SummonPosition::Remembered, ..Settings::default() };
+        assert_eq!(after_drag(None, &now), now, "that already: nothing to save");
+        let waiting = Settings { summon_position: SummonPosition::PrimaryMonitor, pinned_limit: 7, ..now.clone() };
+        assert_eq!(after_drag(Some(waiting), &now), Settings { pinned_limit: 7, ..now.clone() });
+        assert_eq!(after_drag(None, &Settings::default()), now);
     }
 
     /// Fix round 1 (the coordinator's ruling A): with a panel open, losing the activation to another program's

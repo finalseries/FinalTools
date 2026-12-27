@@ -273,7 +273,8 @@ pub enum Effect {
     /// Keep this as the history window's remembered position (REQ-257).
     SaveRemembered(PointPx),
     /// The person dragged the window: 呼出位置, which the input window and the history have in common, is to be the
-    /// remembered one from now on (REQ-257).
+    /// remembered one from now on (REQ-257). Asked for by every drag: a change of it made just before may still wait
+    /// outside this session.
     RememberFromNow,
 }
 
@@ -479,9 +480,7 @@ impl Session {
                     self.view.reveal(l.rows as usize);
                     out.push(Effect::Move { placement: p, layout: l });
                     out.push(Effect::SaveRemembered(at));
-                    if self.settings.position != SummonPosition::Remembered {
-                        out.push(Effect::RememberFromNow);
-                    }
+                    out.push(Effect::RememberFromNow);
                 }
             }
             Event::MonitorsChanged(monitors) => {

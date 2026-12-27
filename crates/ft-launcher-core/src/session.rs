@@ -904,7 +904,8 @@ pub enum Effect {
     SaveSettings,
     SaveUserData,
     /// The person dragged the window: 呼出位置, which the input window and the history have in common, is to be the
-    /// remembered one from now on (REQ-11).
+    /// remembered one from now on (REQ-11). Asked for by every drag: a change of it made just before may still wait
+    /// outside this session.
     RememberFromNow,
     /// Ask the program to end (04-preferences' REQ-407). The last effect of its step.
     Quit,
@@ -1738,9 +1739,7 @@ impl Session {
                 self.lay_pins_again();
                 out.push(Effect::Move(p));
                 out.push(Effect::SaveUserData);
-                if self.settings.summon_position != SummonPosition::Remembered {
-                    out.push(Effect::RememberFromNow);
-                }
+                out.push(Effect::RememberFromNow);
             }
             Event::CatalogReady(snapshot) => {
                 self.catalog = snapshot;

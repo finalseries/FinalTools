@@ -572,9 +572,9 @@ fn dragged_on_m1() -> (W, PointPx) {
     w.at = PlaceInput { pointer_monitor: 1, foreground_monitor: 1 };
     let p = shown(&w.summon()).unwrap();
     assert_eq!((p.monitor, p.x, p.y), (0, drop.x, drop.y));
-    // It is the remembered one already: another drag asks for nothing.
+    // Every drag asks for it: a change made on the page just before may not have reached the session yet.
     let fx = w.ev(Event::DragEnded { top_left: drop, monitor: 0, moved: true });
-    assert!(!fx.contains(&Effect::RememberFromNow), "{fx:?}");
+    assert_eq!(fx.iter().filter(|e| **e == Effect::RememberFromNow).count(), 1, "{fx:?}");
     (w, drop)
 }
 
