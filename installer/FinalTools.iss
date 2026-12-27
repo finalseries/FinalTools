@@ -342,6 +342,38 @@ const
 var
   LanguageInUse, LanguageFound: String;
 
+{ The JSON text without the white space between its parts, and with the letters and hyphens that are written as \u and four
+  digits as themselves; the names and values looked for here have no others. }
+function PlainJson(const Json: String): String;
+var
+  At, Code: Integer;
+begin
+  Result := Json;
+  StringChangeEx(Result, ' ', '', True);
+  StringChangeEx(Result, #9, '', True);
+  StringChangeEx(Result, #13, '', True);
+  StringChangeEx(Result, #10, '', True);
+  At := 1;
+  while At < Length(Result) do
+  begin
+    if Result[At] = '\' then
+    begin
+      Code := 0;
+      if Result[At + 1] = 'u' then
+        Code := StrToIntDef('$' + Copy(Result, At + 2, 4), 0);
+      if (Code = $2D) or ((Code >= $41) and (Code <= $5A)) or ((Code >= $61) and (Code <= $7A)) then
+      begin
+        Delete(Result, At, 6);
+        Insert(Chr(Code), Result, At);
+      end
+      else
+        { What this one stands before belongs to it, a second one too. }
+        At := At + 1;
+    end;
+    At := At + 1;
+  end;
+end;
+
 { The language FinalTools has, or will have at its next start (04's REQ-442): chosen at an earlier install and not taken
   over yet, or set in its settings, where the text stands as it is written there; else, as for 跟随系统, Chinese on a
   Windows shown in Chinese of either script, and English on any other. }
@@ -368,12 +400,7 @@ begin
         Result := CHINESE;
   if (Result = '') and LoadStringFromFile(Folder + 'preferences.json', Read) then
   begin
-    Text := String(Read);
-    { The white space JSON has between its parts. }
-    StringChangeEx(Text, ' ', '', True);
-    StringChangeEx(Text, #9, '', True);
-    StringChangeEx(Text, #13, '', True);
-    StringChangeEx(Text, #10, '', True);
+    Text := PlainJson(String(Read));
     if Pos('"language":"' + ENGLISH_SET + '"', Text) > 0 then
       Result := ENGLISH
     else if Pos('"language":"' + CHINESE_SET + '"', Text) > 0 then
@@ -418,18 +445,27 @@ begin
 end;
 
 { This Setup or uninstaller started once more, without what it was given in LeaveOut and with More. Code is what it ends
-  with, where that is waited for. Setup's own Exec refuses to start the Setup it is called from. }
+  with, where that is waited for. Setup's own Exec refuses to start the Setup it is called from. This one still has the
+  file of its /LOG= open, and a Setup that cannot write its log ends: the other gets a file beside it. }
 function StartAgain(const Exe, LeaveOut, More: String; Wait: Boolean; var Code: DWORD): Boolean;
 var
-  Params: String;
+  Params, Param, LogFile: String;
   I: Integer;
   Startup: TStartupInfo;
   Made: TProcessInfo;
   Message: TWaitingMessage;
 begin
   for I := 1 to ParamCount do
-    if Pos(Lowercase(Copy(ParamStr(I), 1, Pos('=', ParamStr(I)))), LeaveOut) = 0 then
-      Params := Params + AddQuotes(ParamStr(I)) + ' ';
+  begin
+    Param := ParamStr(I);
+    if Pos('/log=', Lowercase(Param)) = 1 then
+    begin
+      LogFile := Copy(Param, 6, Length(Param));
+      Param := '/LOG=' + ChangeFileExt(LogFile, '') + '-again' + ExtractFileExt(LogFile);
+    end;
+    if Pos(Lowercase(Copy(Param, 1, Pos('=', Param))), LeaveOut) = 0 then
+      Params := Params + AddQuotes(Param) + ' ';
+  end;
   Startup[0] := STARTUP_INFO_BYTES;
   Result := CreateProcess(Exe, AddQuotes(Exe) + ' ' + Params + More, 0, 0, False, 0, 0, 0, Startup, Made);
   if not Result then

@@ -2429,9 +2429,14 @@ fn general_apply(edit: settings::GeneralEdit, shown: &settings::GeneralNow) -> s
                     Err(crate::storage::SaveRefusal::Stale { now: fresh }) if attempt == 0 => {
                         // An outside edit was accepted after the generation was read: it is applied first, then the
                         // click is merged onto it once more.
-                        log("settings: preferences.json changed under the 常规 click; merged again");
+                        // Where that edit changed what the page showed, the click was made on another value and is not merged.
+                        log("settings: preferences.json changed under the 常规 click; looked at again");
                         seen = fresh;
                         drain_mailboxes();
+                        let Some(now) = general_current() else { return refused(settings::general::text::NOT_SAVED.to_string()) };
+                        if now != *shown {
+                            return GeneralDone::Stale(now);
+                        }
                     }
                     Err(crate::storage::SaveRefusal::Stale { .. }) => {
                         drain_mailboxes();
