@@ -88,6 +88,15 @@ mod gui;
 mod hgui;
 mod notes;
 pub(crate) use notes::is_other as notes_is_other;
+mod notice;
+use notice::*;
+pub(crate) use notice::show_reminder;
+mod words;
+use words::*;
+pub use words::{hotkey_text, no_summon_text, status_text};
+pub(crate) use words::{content_glyph, named_glyph};
+mod test_state;
+use test_state::*;
 mod plugins;
 mod pr9;
 mod setup;
@@ -175,10 +184,6 @@ pub const WM_TEST_TRAY: u32 = WM_APP + 0x37;
 pub const WM_TEST_BACKUP: u32 = WM_APP + 0x50;
 /// The sentence of a hotkey notice whose click opens the 快捷键 page (REQ-401 ③).
 const HOTKEY_LINK: Text = Text::new("点击此提示，打开设置", "Click this notice to open Settings");
-/// How a notice about a command hotkey begins ([`notice_page`]).
-const COMMAND_NOTICE: Text = Text::new("FinalTools：指令快捷键", "FinalTools: command shortcut");
-const NOTICE_CLASS: &str = "FinalTools.Notice";
-const NOTICE_TIMER: usize = 1;
 /// On the launcher window: paint a confirm step again that no frame has shown yet.
 const STEP_PAINT_TIMER: usize = 2;
 const STEP_PAINT_MS: u32 = 100;
@@ -190,7 +195,6 @@ const TRAY_RETRY_MS: u32 = 5_000;
 /// The input window's way to another size takes too long, and a plug-in that was opened has nothing to show yet ([`glide`]).
 const GLIDE_TIMER: usize = 10;
 const HOLD_TIMER: usize = 11;
-const NOTICE_MS: u32 = 8000;
 const EDIT_FONT_DIP: u32 = 20;
 /// An entry's icon, in logical units.
 const ICON_DIP: u32 = 32;
@@ -4535,28 +4539,6 @@ fn win_tapped(at: Instant) {
     }
 }
 
-/// PR 6: a row that could not be registered again when the foreground let it go (`Why::Lost`).
-fn lost_text(hk: Hotkey) -> String {
-    trf!("FinalTools：快捷键 {} 暂时无法重新启用。打开快捷键页时会重试，也可以在那里录制其他快捷键。{HOTKEY_LINK}。", "FinalTools: {} can't be turned on again for now. It is retried when the Shortcuts page opens, and you can record another shortcut there. {HOTKEY_LINK}.", hotkey_text(hk))
-}
-
-/// PR 6: 加入不呼出名单's two success notices; its failures go through [`tool_failed_text`] (03's REQ-307).
-pub mod no_summon_text {
-    use ft_common::lang::Text;
-    use ft_common::trf;
-
-    /// `已把 X 加入不呼出名单。`
-    pub fn added(name: &str) -> String {
-        trf!("已把 {name} 加入不呼出名单。", "Added {name} to the do-not-summon list.")
-    }
-    /// `X 已在不呼出名单中。`
-    pub fn already(name: &str) -> String {
-        trf!("{name} 已在不呼出名单中。", "{name} is already in the do-not-summon list.")
-    }
-    /// Another copy of FinalTools in front (the origin is never a window of this process).
-    pub const OURS: Text = Text::new("不能把 FinalTools 加入不呼出名单。", "FinalTools can't be added to the do-not-summon list.");
-}
-
 /// PR 6 (REQ-422 way ①): the origin window's program on the list. A closed origin is `NoWindow`; a live one whose
 /// program cannot be read is `Refused`; a frame host whose app is not found, or whose app's file cannot be read, is
 /// `Unsupported` (D12, finding 8 of review round 3): three notices (B6). The save is the page's own hub,
@@ -4822,31 +4804,6 @@ fn open_settings_at(entry: fn(HWND) -> settings::Entry, page: Option<settings::P
         hide_from_outside();
     }
     log(&format!("settings ({from}): {started:?}"));
-}
-
-/// The history's hotkey equal to the summon's at start: the summon keeps it, the history's is not registered (the
-/// code owner's ruling of 2026-12-06); a click on the notice opens 快捷键 (REQ-401 ③).
-fn equal_at_start_text(hk: Hotkey) -> String {
-    trf!("FinalTools：剪贴板历史的快捷键 {} 与输入窗的呼出快捷键相同，暂时无法用它呼出剪贴板历史。{HOTKEY_LINK}把它换成另一个快捷键。", "FinalTools: the clipboard history shortcut {} is the same as the summon shortcut, so it can't open the clipboard history for now. {HOTKEY_LINK} and choose another shortcut.", hotkey_text(hk))
-}
-
-/// A stored launcher hotkey of a form that is not a hotkey (REQ-416 ③).
-fn launcher_bad_form_text(hk: Hotkey) -> String {
-    trf!(
-        "FinalTools：保存的呼出快捷键 {} 不是可用的组合，没有启用。{HOTKEY_LINK}更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。",
-        "FinalTools: the saved summon shortcut {} is not a usable combination and is not in use. {HOTKEY_LINK} and change the shortcut. Until then, start FinalTools again to open the launcher.",
-        hotkey_text(hk)
-    )
-}
-
-/// A stored history hotkey of a form that is not a hotkey (REQ-416 ③).
-fn history_bad_form_text(hk: Hotkey) -> String {
-    trf!("FinalTools：保存的剪贴板历史快捷键 {} 不是可用的组合，没有启用。{HOTKEY_LINK}更换剪贴板历史的快捷键。", "FinalTools: the saved clipboard history shortcut {} is not a usable combination and is not in use. {HOTKEY_LINK} and change the clipboard history shortcut.", hotkey_text(hk))
-}
-
-fn equal_hotkeys_text(hk: Hotkey, of_history: bool) -> String {
-    let (mine, other) = if of_history { (tr!("剪贴板历史", "clipboard history"), tr!("输入窗的呼出", "summon")) } else { (tr!("输入窗的呼出", "summon"), tr!("剪贴板历史", "clipboard history")) };
-    trf!("FinalTools：快捷键 {} 已用作{other}快捷键，{mine}快捷键的这次更改没有生效，仍使用原来的快捷键。", "FinalTools: {} is already the {other} shortcut, so this change to the {mine} shortcut did not take effect. The earlier shortcut is still used.", hotkey_text(hk))
 }
 
 /// New clipboard history settings, from the link or `clipboard.json`, applied without a restart (REQ-297). A
@@ -5294,273 +5251,6 @@ fn after_modal() {
     }
 }
 
-pub fn hotkey_text(hk: Hotkey) -> String {
-    crate::hotkeys::text(hk)
-}
-
-fn notice_text(n: &Notice) -> String {
-    match n {
-        Notice::HotkeyUnavailable(hk) => trf!(
-            "FinalTools：快捷键 {} 已被其他程序占用，暂时无法用它呼出输入窗。{HOTKEY_LINK}更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。",
-            "FinalTools: {} is taken by another program, so it can't open the launcher for now. {HOTKEY_LINK} and change the shortcut. Until then, start FinalTools again to open the launcher.",
-            hotkey_text(*hk)
-        ),
-        Notice::LaunchFailed { name } => trf!("无法打开「{name}」：目标不存在、没有权限，或系统拒绝了启动。", "Could not open “{name}”: it does not exist, there is no permission, or Windows refused to start it."),
-        Notice::ActionFailed { action, failure } => action_failed_text(action, *failure),
-        Notice::NoRoomToConfirm(n) => trf!(
-            "没有执行「{}」：这里放不下它的确认步骤。请把输入窗移到更高的屏幕上，或缩小显示比例，再试一次。",
-            "“{}” was not run: there is no room here for its confirmation. Move the launcher to a taller screen or lower the display scale, then try again.",
-            n.row().display
-        ),
-        Notice::AttachedFailed { kind, engine, failure } => attached_failed_text(*kind, engine.as_deref(), *failure),
-        Notice::ColorCopied(c) => trf!("已复制颜色值 {}", "Copied the color {}", c.hex()),
-        Notice::NoteSaved => tr!("已存为笔记。", "Saved as a note.").into(),
-        Notice::CommandTarget { hotkey, name, why } => command_target_text(*hotkey, name, *why),
-        Notice::PinnedPastLimit { name, limit } => {
-            trf!("已固定「{name}」，但固定区最多显示 {limit} 个，所以暂时看不到它。可以在设置中心「输入窗」页调大「固定区显示数量」，或取消固定其他项目。", "“{name}” is pinned, but the pinned area shows at most {limit}, so you can't see it for now. Raise “Number of pinned items shown” on the “Launcher” page of Settings, or unpin something else.")
-        }
-    }
-}
-
-/// 04's REQ-419: a command hotkey whose target is gone or disabled, named by its hotkey; a click opens 快捷键.
-fn command_target_text(hk: Hotkey, name: &str, why: TargetState) -> String {
-    let state = match why {
-        TargetState::Disabled => tr!("已停用", "is disabled"),
-        TargetState::Gone | TargetState::Ready => tr!("已不存在", "no longer exists"),
-    };
-    trf!("{COMMAND_NOTICE} {} 的目标「{name}」{state}。{HOTKEY_LINK}修改或删除它。", "{COMMAND_NOTICE} {} is for “{name}”, which {state}. {HOTKEY_LINK} and change or delete it.", hotkey_text(hk))
-}
-
-/// 03's REQ-307 for an action run on what was attached: the kind, the engine, and why; never the attached text,
-/// address or path, which the session no longer holds.
-fn attached_failed_text(kind: ContentKind, engine: Option<&str>, failure: Failure) -> String {
-    const NO_BROWSER: Text = Text::new("系统没有可用的默认浏览器，或拒绝了打开。", "Windows has no usable default browser, or refused to open it.");
-    match (kind, failure) {
-        (ContentKind::WebSearch, _) => trf!("无法用{}搜索附带的文字：{NO_BROWSER}", "Could not search for the attached text with {}. {NO_BROWSER}", engine.unwrap_or(tr!("网页", "a search engine"))),
-        (ContentKind::OpenUrl, _) => trf!("无法打开附带的网址：{NO_BROWSER}", "Could not open the attached address. {NO_BROWSER}"),
-        (ContentKind::GoToPath, Failure::Missing) => tr!("无法前往附带的路径：路径不存在，或没有访问权限。", "Could not go to the attached path: it does not exist, or there is no permission.").to_string(),
-        (ContentKind::GoToPath, _) => tr!("无法前往附带的路径：系统拒绝了打开这个位置。", "Could not go to the attached path: Windows refused to open this place.").to_string(),
-        (ContentKind::CopyPath | ContentKind::OpenInTerminal, _) => file_failed_text(kind, failure),
-        // The note is there and is tried again: nothing is lost while the program runs (11's REQ-1136).
-        (ContentKind::SaveAsNote, Failure::Unsaved) => tr!("「存为笔记」还没有写进磁盘：文字在笔记窗里，会自动重试。请检查磁盘空间，以及数据文件夹能不能写入。", "“Save as Note” has not reached the disk yet: the text is in the notes window and is tried again automatically. Check the disk space and whether the data folder can be written to.").to_string(),
-        (ContentKind::SaveAsNote, _) => tr!("没有存为笔记：这段文字放不进一条笔记，或者笔记现在不能用。", "Not saved as a note: this text does not fit in one note, or notes can't be used now.").to_string(),
-    }
-}
-
-/// Why copy path or open in terminal failed (03's REQ-307): one text per failure, never the path or the command.
-fn file_failed_text(kind: ContentKind, failure: Failure) -> String {
-    let name = kind.row().display;
-    match failure {
-        Failure::NoFolder => trf!("无法{name}：这个文件资源管理器窗口显示的位置没有文件夹路径。", "“{name}” failed: this File Explorer window shows a place that has no folder path."),
-        Failure::SeveralTabs => trf!("无法{name}：这个文件资源管理器窗口打开了多个标签页，无法识别当前是哪一个。", "“{name}” failed: this File Explorer window has several tabs open, and it can't be told which one is current."),
-        Failure::NoAnswer => trf!("无法{name}：文件资源管理器没有及时响应。", "“{name}” failed: File Explorer did not answer in time."),
-        Failure::Gone => trf!("无法{name}：文件资源管理器窗口已关闭。", "“{name}” failed: the File Explorer window was closed."),
-        Failure::Missing => trf!("无法{name}：文件或文件夹不存在，或没有访问权限。", "“{name}” failed: the file or folder does not exist, or there is no permission."),
-        Failure::NotInstalled => tr!("无法在终端打开：所选的终端没有安装。", "Could not open in terminal: the chosen terminal is not installed.").to_string(),
-        Failure::CommandRefused => tr!("没有执行自定义终端命令：它在运行时被拒绝（命令无效，或程序、{path} 的位置不安全）。请在设置中检查这条命令。", "The custom terminal command was not run: it was refused (the command is not valid, or the program or the place of {path} is not safe). Check the command in Settings.").to_string(),
-        Failure::TooLong => tr!("无法在终端打开：文件夹路径太长。", "Could not open in terminal: the folder path is too long.").to_string(),
-        Failure::Semicolon => tr!("文件夹名含有「;」，Windows Terminal 无法在此打开。", "The folder name contains “;”, so Windows Terminal can't open it here.").to_string(),
-        Failure::Unsupported => tr!("无法在终端打开：不在网络文件夹中打开终端。", "Could not open in terminal: terminals are not opened in network folders.").to_string(),
-        Failure::ClipboardBusy => tr!("剪贴板被其他程序占用，没有复制。", "Another program is using the clipboard, so nothing was copied.").to_string(),
-        Failure::ClipboardEmptied => tr!("复制路径没有完成，剪贴板已被清空。", "The path was not copied, and the clipboard was emptied.").to_string(),
-        Failure::ClipboardLate => tr!("复制路径没有及时完成，剪贴板可能稍后改变。", "The path was not copied in time. The clipboard may still change later.").to_string(),
-        Failure::TooLate => trf!("没有执行「{name}」：已超时或已重新呼出。", "“{name}” was not run: it took too long, or the launcher was summoned again."),
-        // The last three belong to the tools; a file action never fails with them.
-        Failure::Refused | Failure::NoWindow | Failure::Disabled | Failure::NoFocus => trf!("无法{name}：系统拒绝了这个操作。", "“{name}” failed: Windows refused."),
-        Failure::Unsaved | Failure::DevelopmentBuild => trf!("无法执行「{name}」。", "Could not run “{name}”."),
-    }
-}
-
-/// The second line of a copy path or open in terminal row: the path, or why the file manager gave none.
-fn file_target(target: Result<&str, Unread>) -> String {
-    match target {
-        Ok(path) => path.to_owned(),
-        Err(Unread::NoPath) => tr!("此位置没有文件夹路径", "This place has no folder path").to_string(),
-        Err(Unread::SeveralTabs) => tr!("打开了多个标签页", "Several tabs are open").to_string(),
-        Err(Unread::NoAnswer) => tr!("文件资源管理器没有响应", "File Explorer does not respond").to_string(),
-        Err(Unread::Gone) => tr!("窗口已关闭", "The window was closed").to_string(),
-    }
-}
-
-/// 03's REQ-307: what failed, by the kind of action and why. A browser is named only where one was asked for.
-fn action_failed_text(action: &Action, failure: Failure) -> String {
-    let c = match action {
-        Action::Content(c) => c,
-        Action::Named(n) => return named_failed_text(*n, failure),
-    };
-    const NO_BROWSER: Text = Text::new("系统没有可用的默认浏览器，或拒绝了打开。", "Windows has no usable default browser, or refused to open it.");
-    match (c, failure) {
-        (ContentAction::GoToPath(p), Failure::Missing) => trf!("无法前往「{}」：路径不存在，或没有访问权限。", "Could not go to “{}”: the path does not exist, or there is no permission.", clipped(p.text())),
-        (ContentAction::GoToPath(p), _) => trf!("无法前往「{}」：系统拒绝了打开这个位置。", "Could not go to “{}”: Windows refused to open this place.", clipped(p.text())),
-        (ContentAction::OpenUrl(u), _) => trf!("无法打开「{}」：{NO_BROWSER}", "Could not open “{}”. {NO_BROWSER}", clipped(u.address())),
-        (ContentAction::WebSearch(_), _) => trf!("无法打开「{}」：{NO_BROWSER}", "Could not open “{}”. {NO_BROWSER}", clipped(&c.display())),
-        (ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_), _) => file_failed_text(c.kind(), failure),
-        // The session keeps none of the text, so this is not asked for: [`Notice::AttachedFailed`] is.
-        (ContentAction::SaveAsNote(_), _) => attached_failed_text(c.kind(), None, failure),
-    }
-}
-
-/// A named action's failure (REQ-307, REQ-313): the action and why.
-fn named_failed_text(n: Named, failure: Failure) -> String {
-    let name = n.row().display;
-    if let Some(text) = tool_failed_text(n, failure) {
-        return text;
-    }
-    match failure {
-        Failure::Unsupported => trf!("无法{name}：这台电脑不支持{name}。", "Could not run “{name}”: this computer does not support it."),
-        Failure::Unsaved => trf!("FinalTools 的数据没能及时保存到磁盘，所以没有执行「{name}」。请稍后再试，或从开始菜单操作。", "FinalTools could not save its data to the disk in time, so “{name}” was not run. Try again later, or use the Start menu."),
-        Failure::DevelopmentBuild => {
-            trf!("这份 FinalTools 是开发版本（在构建文件夹中，或由 cargo 启动），不执行「{name}」等电源操作。请使用复制到单独文件夹或安装的版本。", "This FinalTools is a development version (in a build folder, or started by cargo) and does not run “{name}” and other power actions. Use a version that is installed or copied to its own folder.")
-        }
-        // The others belong to the file actions; a named action never fails with them.
-        Failure::Missing
-        | Failure::Refused
-        | Failure::NoFolder
-        | Failure::SeveralTabs
-        | Failure::NoAnswer
-        | Failure::Gone
-        | Failure::NotInstalled
-        | Failure::CommandRefused
-        | Failure::TooLong
-        | Failure::Semicolon
-        | Failure::ClipboardBusy
-        | Failure::ClipboardEmptied
-        | Failure::ClipboardLate
-        | Failure::TooLate
-        | Failure::NoWindow
-        | Failure::Disabled
-        | Failure::NoFocus => trf!("无法执行「{name}」：系统拒绝了这个操作。", "Could not run “{name}”: Windows refused."),
-    }
-}
-
-/// A tool's own failures (03's REQ-307, REQ-334, REQ-336, REQ-337); `None` for the ones it shares with every named
-/// action. The colour's copy fails as copy path's does, said for the colour.
-fn tool_failed_text(n: Named, failure: Failure) -> Option<String> {
-    let name = n.row().display;
-    Some(match (n, failure) {
-        (Named::Screenshot, Failure::NotInstalled) => tr!("无法截图：系统截图工具不可用。", "Could not take a screenshot: Windows' screenshot tool is not available.").to_string(),
-        (Named::Screenshot, Failure::Disabled) => tr!("无法截图：系统截图工具已被策略禁用。", "Could not take a screenshot: Windows' screenshot tool is disabled by policy.").to_string(),
-        (Named::WindowInfo, Failure::NoWindow) => tr!("无法显示窗口信息：呼出输入窗之前没有窗口在前台，或那个窗口已关闭。", "Could not show window info: no window was in front before the launcher was summoned, or that window was closed.").to_string(),
-        (Named::ColorPicker, Failure::Unsupported) => tr!("无法取色：无法确定屏幕的实际像素位置。", "Could not pick a color: the actual pixel positions of the screen can't be determined.").to_string(),
-        (Named::ColorPicker, Failure::ClipboardBusy) => tr!("剪贴板被其他程序占用，没有复制颜色值。", "Another program is using the clipboard, so the color was not copied.").to_string(),
-        (Named::ColorPicker, Failure::ClipboardEmptied) => tr!("复制颜色值没有完成，剪贴板已被清空。", "The color was not copied, and the clipboard was emptied.").to_string(),
-        (Named::ColorPicker, Failure::ClipboardLate) => tr!("复制颜色值没有及时完成，剪贴板可能稍后改变。", "The color was not copied in time. The clipboard may still change later.").to_string(),
-        (Named::ColorPicker, Failure::TooLate) => tr!("没有复制颜色值：已超时或已重新呼出。", "The color was not copied: it took too long, or the launcher was summoned again.").to_string(),
-        (Named::NoSummonAdd, Failure::NoWindow) => tr!("无法加入不呼出名单：呼出输入窗之前没有其他程序的窗口在前台，或那个窗口已关闭。", "Could not add to the do-not-summon list: no other program's window was in front before the launcher was summoned, or that window was closed.").to_string(),
-        // `Missing` reads as `Refused`, as for every named action (`every_named_failure_has_a_notice`).
-        (Named::NoSummonAdd, Failure::Refused | Failure::Missing) => tr!("无法加入不呼出名单：读不到这个窗口属于哪个程序。", "Could not add to the do-not-summon list: it can't be read which program this window belongs to.").to_string(),
-        (Named::NoSummonAdd, Failure::Unsupported) => tr!("无法加入不呼出名单：认不出这个应用的程序。", "Could not add to the do-not-summon list: this app's program can't be identified.").to_string(),
-        (Named::NoSummonAdd, Failure::Unsaved) => tr!("无法加入不呼出名单：设置没能保存。请稍后再试，或在设置的「免打扰」页加入。", "Could not add to the do-not-summon list: the setting could not be saved. Try again later, or add it on the “Do not disturb” page of Settings.").to_string(),
-        (Named::WindowInfo | Named::ColorPicker | Named::Settings | Named::Notes | Named::NewNote, Failure::NoFocus) => {
-            trf!("无法打开「{name}」：它的窗口没能取得键盘焦点。请再试一次。", "Could not open “{name}”: its window could not get the keyboard focus. Try again.")
-        }
-        _ => return None,
-    })
-}
-
-/// A user's text in a notice: its first 60 characters, and an ellipsis when it is longer.
-fn clipped(text: &str) -> String {
-    const MAX: usize = 60;
-    match text.char_indices().nth(MAX) {
-        Some((at, _)) => format!("{}…", &text[..at]),
-        None => text.to_owned(),
-    }
-}
-
-/// What an action row shows under its name, and its glyph from Segoe MDL2 Assets (the operator's decision 7.1):
-/// the address, the path as typed, or the searched text.
-fn action_face(action: &Action) -> (String, char) {
-    let c = match action {
-        Action::Content(c) => c,
-        Action::Named(n) => return (n.row().english().to_owned(), named_glyph(*n)),
-    };
-    match c {
-        ContentAction::OpenUrl(u) => (u.address().to_owned(), content_glyph(ContentKind::OpenUrl)),
-        ContentAction::GoToPath(p) => (p.text().to_owned(), content_glyph(ContentKind::GoToPath)),
-        ContentAction::WebSearch(s) => (s.query().to_owned(), content_glyph(ContentKind::WebSearch)),
-        // One more than are shown, so that it is seen to go on.
-        ContentAction::SaveAsNote(s) => (s.text().trim_start().chars().take(TARGET_CHARS + 1).collect(), content_glyph(ContentKind::SaveAsNote)),
-        ContentAction::CopyPath(p) => (file_target(p.text()), content_glyph(ContentKind::CopyPath)),
-        ContentAction::OpenInTerminal(t) => {
-            let at = t.at().map(|a| match a {
-                StartAt::Folder(p) | StartAt::Item(p) => p.as_str(),
-            });
-            (file_target(at), content_glyph(ContentKind::OpenInTerminal))
-        }
-    }
-}
-
-/// How many characters of an attached target the second line shows.
-const TARGET_CHARS: usize = 200;
-
-/// The target as its line shows it: an attached one on one line and cut at [`TARGET_CHARS`]; a typed one as typed.
-fn shown_target(target: String, one_line: bool) -> String {
-    if !one_line {
-        return target;
-    }
-    let line = chip::one_line(&target);
-    match line.char_indices().nth(TARGET_CHARS) {
-        Some((cut, _)) => format!("{}…", &line[..cut]),
-        None => line,
-    }
-}
-
-/// A content action's glyph from Segoe MDL2 Assets.
-pub(crate) fn content_glyph(kind: ContentKind) -> char {
-    match kind {
-        ContentKind::OpenUrl => '\u{E774}',
-        ContentKind::GoToPath => '\u{E838}',
-        ContentKind::WebSearch => '\u{E721}',
-        ContentKind::CopyPath => '\u{E8C8}',
-        ContentKind::OpenInTerminal => '\u{E756}',
-        ContentKind::SaveAsNote => '\u{E74E}',
-    }
-}
-
-/// A named action's glyph from Segoe MDL2 Assets.
-pub(crate) fn named_glyph(n: Named) -> char {
-    match n {
-        Named::Lock => '\u{E72E}',
-        Named::Sleep => '\u{E708}',
-        Named::SignOut => '\u{E748}',
-        Named::Restart => '\u{E777}',
-        Named::ShutDown => '\u{E7E8}',
-        Named::ClearUsageHistory => '\u{E74D}',
-        Named::WindowInfo => '\u{E946}',
-        Named::ClipboardHistory => '\u{E77F}',
-        Named::Screenshot => '\u{E722}',
-        Named::ColorPicker => '\u{E790}',
-        Named::NoSummonAdd => '\u{E8F8}',
-        Named::Notes => '\u{E70B}',
-        Named::NewNote => '\u{E710}',
-        Named::Quit => '\u{E8BB}',
-        Named::Settings => '\u{E713}',
-    }
-}
-
-fn item_look(item: &MenuItem) -> (u8, char, String) {
-    let (group, glyph, label) = match item {
-        MenuItem::OpenLocation => (0, '\u{E838}', tr!("打开所在位置", "Open file location")),
-        MenuItem::RunAsAdmin => (0, '\u{E7EF}', tr!("以管理员身份运行", "Run as administrator")),
-        MenuItem::Pin => (1, '\u{E718}', tr!("固定", "Pin")),
-        MenuItem::Unpin => (1, '\u{E77A}', tr!("取消固定", "Unpin")),
-        MenuItem::AddAlias => (1, '\u{E8EC}', tr!("添加别名…", "Add alias…")),
-        MenuItem::RemoveAlias(a) => return (1, '\u{E711}', trf!("移除别名「{a}」", "Remove alias “{a}”")),
-        MenuItem::RemoveFromRecents => (2, '\u{E738}', tr!("从最近区移除", "Remove from Recent")),
-        MenuItem::RemoveUserItem => (2, '\u{E74D}', tr!("移除条目", "Remove item")),
-    };
-    (group, glyph, label.into())
-}
-
-fn window_look(item: &WindowItem) -> (u8, char, String) {
-    let (group, glyph, label) = match item {
-        WindowItem::AddFile => (0, '\u{E8E5}', tr!("添加文件…", "Add files…")),
-        WindowItem::AddFolder => (0, '\u{E8F4}', tr!("添加文件夹…", "Add folder…")),
-        WindowItem::ClearHistory => (1, '\u{E74D}', tr!("清空使用历史", "Clear usage history")),
-    };
-    (group, glyph, label.into())
-}
-
 fn pointer() -> POINT {
     let mut pt = POINT::default();
     // SAFETY: plain query.
@@ -5950,27 +5640,6 @@ fn ask_icons() {
 /// The confirm step's lines (03's REQ-311): what will happen, then Cancel, then the action.
 use ft_launcher_core::session::confirm::{CANCEL_LINE, LINES as CONFIRM_LINES, PROCEED_LINE};
 
-/// What the confirm step says will happen.
-fn confirm_prompt(n: Named) -> &'static str {
-    match n {
-        Named::SignOut => tr!("注销：关闭所有程序并注销当前用户。确定吗？", "Sign Out: closes all programs and signs out the current user. Continue?"),
-        Named::Restart => tr!("重启：关闭所有程序并重新启动电脑。确定吗？", "Restart: closes all programs and restarts the computer. Continue?"),
-        Named::ShutDown => tr!("关机：关闭所有程序并关闭电脑。确定吗？", "Shutdown: closes all programs and turns off the computer. Continue?"),
-        Named::ClearUsageHistory => tr!("清空使用历史：清除最近使用和学到的排序，固定的条目保留。确定吗？", "Clear History: clears Recent and the order learned from your use. Pinned items are kept. Continue?"),
-        Named::Lock
-        | Named::Sleep
-        | Named::WindowInfo
-        | Named::ClipboardHistory
-        | Named::Screenshot
-        | Named::ColorPicker
-        | Named::NoSummonAdd
-        | Named::Notes
-        | Named::NewNote
-        | Named::Quit
-        | Named::Settings => tr!("确定吗？", "Continue?"),
-    }
-}
-
 fn confirm_scene(c: Confirm) -> Vec<SceneLine> {
     let line = |text: &str, glyph: char, selected: bool| SceneLine::Action { selected, name: Marked::plain(text), second: None, glyph, pinned: false };
     vec![
@@ -5987,34 +5656,6 @@ fn displayed_action(session: &Session, row: &ActionRow) -> (Marked, Marked, char
         _ => row.action.display().into_owned(),
     };
     labelled_action_text(row, name)
-}
-
-#[cfg(test)]
-fn action_text(row: &ActionRow) -> (Marked, Marked, char) {
-    labelled_action_text(row, row.action.display().into_owned())
-}
-
-/// Preserve the branded label when the winning lookup name is part of it.
-/// Otherwise show the alternate name itself so highlights always have a home.
-fn labelled_action_text(row: &ActionRow, name: String) -> (Marked, Marked, char) {
-    let (target, glyph) = action_face(&row.action);
-    let marked = |text: String, byte: usize| {
-        let shift = text[..byte].chars().count() as u32;
-        let marks = row.highlights.iter().map(|i| i + shift).collect();
-        Marked { text, marks }
-    };
-    let Some(m) = row.matched.as_deref() else {
-        return (marked(name, 0), Marked::plain(target), glyph);
-    };
-    if matches!(row.action, Action::Named(_)) {
-        if let Some(pos) = name.find(m) {
-            return (marked(name, pos), Marked::plain(target), glyph);
-        }
-        if let Some(pos) = target.to_ascii_lowercase().find(&m.to_ascii_lowercase()) {
-            return (Marked::plain(name), marked(target, pos), glyph);
-        }
-    }
-    (Marked::plain(name), marked(m.to_owned(), 0), glyph)
 }
 
 /// How many pinned icons the longest line of them holds, which is the first.
@@ -6047,15 +5688,6 @@ fn launcher_footer(a: &App) -> Footer {
         },
     };
     Footer { enter: Some(enter.into()), more, ..Footer::default() }
-}
-
-fn content_verb(kind: ContentKind) -> &'static str {
-    match kind {
-        ContentKind::OpenUrl | ContentKind::GoToPath | ContentKind::OpenInTerminal => tr!("打开", "Open"),
-        ContentKind::WebSearch => tr!("搜索", "Search"),
-        ContentKind::CopyPath => tr!("复制", "Copy"),
-        ContentKind::SaveAsNote => tr!("保存", "Save"),
-    }
 }
 
 /// What the input window draws now, for a client area `height_px` high at `dpi`: the chip, the lines, and what the
@@ -6228,15 +5860,6 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let gauges = if room { a.plugins.gauges() } else { Vec::new() };
     let stickers = if room { shot::launcher::stickers() } else { None };
     Scene { lines, extent, chip, shown, hint, gauges, stickers, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), footer: launcher_footer(a), ..Scene::default() }
-}
-
-pub fn status_text(s: Status) -> String {
-    let loading = |l: bool| if l { tr!("（部分条目仍在加载）", " (some items are still loading)") } else { "" };
-    match s {
-        Status::NoMatch { loading: l } => trf!("没有匹配的条目{}", "No matching items{}", loading(l)),
-        Status::Guide { loading: l } => trf!("输入名称、拼音或首字母来搜索{}", "Type a name, pinyin or initials to search{}", loading(l)),
-        Status::NoActions => tr!("没有适用于附带内容的动作；输入名称可照常搜索", "No actions for the attached content. Type a name to search as usual").to_string(),
-    }
 }
 
 /// The item menu of the selected row, from the keyboard or the bar at the bottom.
@@ -6437,26 +6060,6 @@ fn press_goes_to(recording: bool, nested_loop: bool) -> PressTo {
     }
 }
 
-/// What a click on the notice does once it has hidden it (N1 b).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NoticeClick {
-    /// The notice carried no entry: nothing more.
-    Nothing,
-    /// The settings window opens on 快捷键.
-    Open,
-    /// It carried the entry, but a nested loop of ours runs or the colour dialog is open: one log line, nothing opens.
-    Blocked,
-}
-
-/// N1 (b): a notice with the entry opens 快捷键 unless a nested loop of ours runs or the colour dialog is open.
-fn notice_click(entry: bool, nested_loop: bool, colour_dialog: bool) -> NoticeClick {
-    match (entry, nested_loop || colour_dialog) {
-        (false, _) => NoticeClick::Nothing,
-        (true, false) => NoticeClick::Open,
-        (true, true) => NoticeClick::Blocked,
-    }
-}
-
 /// A slot's hotkey pressed, or the 剪贴板历史 action's switch (REQ-335).
 fn summon_by(slot: HotkeySlot) {
     if summon_refused_by_dialog(if slot == HotkeySlot::History { "the history hotkey" } else { "the summon hotkey" }) {
@@ -6595,17 +6198,6 @@ fn summon_refused_by_dialog(what: &str) -> bool {
     }
     log(&format!("summon: {what} ignored, the colour dialog is open"));
     true
-}
-
-/// Repaints the notice window if it shows.
-fn invalidate_notice() {
-    let h = handles();
-    // SAFETY: plain query and repaint of our own window.
-    unsafe {
-        if IsWindowVisible(h.notice).as_bool() {
-            let _ = InvalidateRect(Some(h.notice), None, true);
-        }
-    }
 }
 
 /// A menu, prompt or dialog of the launcher's has ended: its loop no longer takes the messages, so the own loop is
@@ -6984,573 +6576,6 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     }
 }
 
-// ------------------------------------------------------------------------------------------------ notice
-
-/// A notice (REQ-05, REQ-74): a small window that does not take the focus, near the bottom of the monitor
-/// under the pointer, gone after a few seconds or on a click.
-fn show_notice(text: &str) {
-    log(&format!("notice: {text}"));
-    place_notice(text);
-}
-
-thread_local! {
-    /// PR 10's L5 (fix round 3): the start's report as it was placed (the startup-entry warning, kept files, the
-    /// clipboard limits), or that report with a hold reminder after it; `None` when the start told nothing.
-    static START_NOTICE: RefCell<Option<String>> = const { RefCell::new(None) };
-}
-
-/// PR 9's hold reminder (`cliphold`'s tell). While the start's report is still the notice on screen, the reminder goes
-/// after it, so what the start had to tell is not replaced; otherwise it shows as any notice.
-pub(crate) fn show_reminder(text: &str) {
-    let start = START_NOTICE.with(|s| s.borrow().clone());
-    let h = handles();
-    // SAFETY: a plain query on our notice window.
-    let shown = unsafe { IsWindowVisible(h.notice).as_bool() };
-    let current = with(|a| a.notice.clone()).unwrap_or_default();
-    match joined_notice(start.as_deref(), &current, shown, text) {
-        Some(joined) => {
-            START_NOTICE.with(|s| *s.borrow_mut() = Some(joined.clone()));
-            // The start's notice keeps its click (a hotkey notice opens 快捷键).
-            let linked = with(|a| a.notice_entry).unwrap_or(false);
-            log(&format!("notice: {joined}"));
-            place_entry(&joined, linked);
-        }
-        None => show_notice(text),
-    }
-}
-
-/// L5's rule: the notice to place for `reminder` when the start placed `start` and `current` is the notice now
-/// (`shown`: on screen). `None`: the reminder alone. A reminder the joined text already ends with is not added again.
-fn joined_notice(start: Option<&str>, current: &str, shown: bool, reminder: &str) -> Option<String> {
-    let start = start.filter(|s| shown && *s == current)?;
-    if start.ends_with(reminder) {
-        return Some(start.to_string());
-    }
-    Some(lang::sentences([start, reminder]))
-}
-
-/// Shows a notice without logging it.
-fn place_notice(text: &str) {
-    place_entry(text, false);
-}
-
-/// Shows a notice, `linked` if a click on it opens 快捷键. Text and flag are published in one borrow, before the test
-/// state is written (S4).
-fn place_entry(text: &str, linked: bool) {
-    let h = handles();
-    let (mons, font) = match with(|a| {
-        if let Some(held) = &mut a.held { held.place(text, &a.notice, linked) }
-        a.notice = text.to_string();
-        a.notice_entry = linked;
-        (a.monitors.clone(), a.font)
-    }) {
-        Some(v) => v,
-        None => return,
-    };
-    let at = mons.place_input(Monitors::pointer_now());
-    let Some(m) = mons.infos.get(at.pointer_monitor).or(mons.infos.first()) else { return };
-    let dpi = m.dpi.0;
-    let width = px(dpi, 480).min(m.work.width());
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    let mut rc = RECT { left: 0, top: 0, right: width - 2 * px(dpi, 16), bottom: 0 };
-    // SAFETY: measuring and showing our own notice window.
-    unsafe {
-        let hdc = windows::Win32::Graphics::Gdi::GetDC(Some(h.notice));
-        let old = SelectObject(hdc, font.into());
-        let mut buf = wide.clone();
-        DrawTextW(hdc, &mut buf, &mut rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-        SelectObject(hdc, old);
-        windows::Win32::Graphics::Gdi::ReleaseDC(Some(h.notice), hdc);
-        let height = rc.bottom + 2 * px(dpi, 12);
-        let x = m.work.left + (m.work.width() - width) / 2;
-        let y = m.work.bottom - height - px(dpi, 24);
-        // During a pick the notice goes right under the overlay: it never covers it or takes its clicks (03).
-        let after = picker::overlay().unwrap_or(HWND_TOPMOST);
-        let _ = SetWindowPos(h.notice, Some(after), x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        let _ = InvalidateRect(Some(h.notice), None, true);
-        SetTimer(Some(h.notice), NOTICE_TIMER, NOTICE_MS, None);
-    }
-    // Test builds only: every placement counts, before its state write, so two placements of one text differ.
-    #[cfg(feature = "desktop-tests")]
-    NOTICES.with(|c| c.set(c.get() + 1));
-    write_test_state();
-}
-
-/// Begins a hold of notices; false when one is already on, and then the caller releases nothing.
-fn hold_notices() -> bool {
-    with(|a| {
-        if a.held.is_some() {
-            return false;
-        }
-        a.held = Some(LinkedHeld::new());
-        true
-    })
-    .unwrap_or(false)
-}
-
-/// Logs a notice as [`show_notice`] does; holds it while a hold is on, and shows it otherwise.
-fn hold_or_show(text: &str) {
-    hold_or_show_as(text, false);
-}
-
-fn hold_or_show_as(text: &str, linked: bool) {
-    log(&format!("notice: {text}"));
-    let held = with(|a| match &mut a.held {
-        Some(h) => {
-            h.push(text.to_string(), linked);
-            true
-        }
-        None => false,
-    })
-    .unwrap_or(false);
-    if !held {
-        place_entry(text, linked);
-    }
-}
-
-/// Ends the hold: the notices placed during it and still to be read, the held ones and `report`, joined on one line,
-/// are placed once. Only the notice already on screen: nothing new is placed.
-fn release_notices(report: Option<&str>) {
-    if let Some((text, linked)) = with(|a| a.held.take().and_then(|h| h.release(&a.notice, report))).flatten() {
-        place_entry(&text, linked);
-    }
-}
-
-/// A hotkey notice (Q6): shown as any notice, and a click on it opens 快捷键.
-fn show_linked_notice(text: &str) {
-    log(&format!("notice: {text}"));
-    place_entry(text, true);
-}
-
-/// [`hold_or_show`] for a hotkey notice: the entry goes with it into the join.
-fn hold_or_show_linked(text: &str) {
-    hold_or_show_as(text, true);
-}
-
-unsafe extern "system" fn notice_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let handled = guarded("notice message", || on_notice(hwnd, msg)).flatten();
-    match handled {
-        Some(r) => r,
-        // SAFETY: default handling of a message for our window.
-        None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
-    }
-}
-
-fn hide_notice(hwnd: HWND) {
-    log("notice: closed");
-    with(|a| {
-        a.notice.clear();
-        a.notice_entry = false;
-    });
-    // SAFETY: hiding our own window and stopping its timer.
-    unsafe {
-        let _ = KillTimer(Some(hwnd), NOTICE_TIMER);
-        let _ = ShowWindow(hwnd, SW_HIDE);
-    }
-    write_test_state();
-}
-
-/// The page a notice with the entry opens: where the hotkey it names is changed. The notice may have come before the
-/// language changed (04's REQ-442).
-fn notice_page(text: &str) -> settings::PageId {
-    if COMMAND_NOTICE.both().iter().any(|begins| text.starts_with(begins)) {
-        settings::PageId::CommandHotkeys
-    } else {
-        settings::PageId::Hotkeys
-    }
-}
-
-/// A click on the notice hides it. If the notice carried the entry (`notice_entry`), the settings window opens on 快捷键
-/// (REQ-401 ③) through `open_settings_at`, unless a nested loop of ours runs or the system colour dialog is open:
-/// then one log line and nothing opens (R9, as the tray and the hotkeys then). The foreground is not promised: the
-/// notice never activates (WS_EX_NOACTIVATE, MA_NOACTIVATE), and no page settles whether its click counts as our last
-/// input (R10). Test builds advance `notice_clicks` and write the test state after the gate and the decision to open,
-/// on every return path, so a test that sees the count grow sees what the click did (T5).
-fn notice_clicked(hwnd: HWND) {
-    let (entry, page) = with(|a| (a.notice_entry, notice_page(&a.notice))).unwrap_or((false, settings::PageId::Hotkeys));
-    hide_notice(hwnd);
-    let launcher = handles().hwnd;
-    let click = notice_click(entry, nested_loop_running(launcher), crate::dialogs::system_dialog_open());
-    if click == NoticeClick::Blocked {
-        log("notice: clicked while a dialog is open; nothing opened");
-    }
-    // T5: counted after the gate and the decision to open, before what the decision runs, so the count never runs
-    // ahead of what the click did: for an open, the window's own start is part of this message.
-    if click == NoticeClick::Open {
-        open_settings_at(|h| settings::Entry::Notice { launcher: h }, Some(page));
-    }
-    #[cfg(feature = "desktop-tests")]
-    NOTICE_CLICKS.with(|c| c.set(c.get() + 1));
-    write_test_state();
-}
-
-fn on_notice(hwnd: HWND, msg: u32) -> Option<LRESULT> {
-    match msg {
-        WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),
-        WM_TIMER => {
-            hide_notice(hwnd);
-            Some(LRESULT(0))
-        }
-        // Every left press on a window of ours reaches the launcher's session while it shows: a press here voids a
-        // confirm step (03's REQ-311), as one on the input window does.
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !history_shown() => {
-            // SAFETY: plain queries; the time of the message being handled is when the press was made.
-            let (double_click_ms, made) = unsafe { (GetDoubleClickTime(), GetMessageTime() as u32) };
-            dispatch(Event::Pressed { spot: Spot::Elsewhere, double: msg == WM_LBUTTONDBLCLK, double_click_ms, made });
-            None
-        }
-        WM_LBUTTONUP => {
-            notice_clicked(hwnd);
-            Some(LRESULT(0))
-        }
-        // A close from outside hides it: the default would destroy it, and every later notice would use a dead handle.
-        WM_CLOSE => {
-            hide_notice(hwnd);
-            Some(LRESULT(0))
-        }
-        WM_PAINT => {
-            let (text, palette, font) = with(|a| (a.notice.clone(), a.palette, a.font))?;
-            let mut ps = PAINTSTRUCT::default();
-            // SAFETY: the paint cycle of our window with objects the app owns.
-            unsafe {
-                let dpi = GetDpiForWindow(hwnd).max(96);
-                let hdc = BeginPaint(hwnd, &mut ps);
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
-                let brush = CreateSolidBrush(palette.background.colorref());
-                FillRect(hdc, &rc, brush);
-                let _ = DeleteObject(brush.into());
-                let old = SelectObject(hdc, font.into());
-                SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, palette.text.colorref());
-                let mut r = RECT { left: px(dpi, 16), top: px(dpi, 12), right: rc.right - px(dpi, 16), bottom: rc.bottom - px(dpi, 12) };
-                let mut wide: Vec<u16> = text.encode_utf16().collect();
-                DrawTextW(hdc, &mut wide, &mut r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
-                SelectObject(hdc, old);
-                let _ = EndPaint(hwnd, &ps);
-            }
-            Some(LRESULT(0))
-        }
-        WM_ERASEBKGND => Some(LRESULT(1)),
-        _ => None,
-    }
-}
-
-// ------------------------------------------------------------------------------------------- test state
-
-/// Test builds only, written whether or not a notice is up, from the app's own state inside `write_test_state`'s one
-/// borrow (S4): `hotkey` with the slot as the second field, then the name and `registered <id>`, `form`, `taken` or
-/// `same`; `hotkey_counts` with the registrations and releases since start and the ids kept aside; PR 6's
-/// `quiet_dnd` 0 or 1, `quiet_list` with how many names the list holds, `quiet_commits` with the page's adds since
-/// start, and `guard_hooks` with the hooks installed and
-/// the hooks whose removal was refused; `notice_entry` 0 or 1 from `a.notice_entry`; `notice_clicks`, the clicks on
-/// the notice since start. All fields tab-separated. The tests read these raw from the state file: the kit's `query`
-/// keeps only `settings_` keys.
-#[cfg(feature = "desktop-tests")]
-fn hotkey_lines(a: &App) -> String {
-    let mut out = String::new();
-    for slot in HotkeySlot::ALL {
-        let row = a.table.row(slot);
-        let status = match row.status {
-            RowStatus::Registered(id) => format!("registered {}", id.get()),
-            RowStatus::Unavailable(Why::Form(_)) => "form".to_string(),
-            RowStatus::Unavailable(Why::Taken) => "taken".to_string(),
-            RowStatus::Unavailable(Why::SameAs(_)) => "same".to_string(),
-            RowStatus::Unavailable(Why::Lost) => "lost".to_string(),
-            RowStatus::Yielded => "yielded".to_string(),
-        };
-        out.push_str(&format!("hotkey	{}	{}	{status}
-", slot_name(slot), hotkey_text(row.stored)));
-    }
-    let (registered, released) = crate::hotkeys::counts();
-    out.push_str(&format!("hotkey_counts	{registered}	{released}	{}
-", a.table.aside().len()));
-    // PR 6, always written (B1): the two settings as the guard reads them, and the guard's hooks: installed now
-    // (foreground, window) and those whose removal was refused (N9; kept and tried again).
-    out.push_str(&format!("quiet_dnd	{}
-", u8::from(a.prefs.fullscreen_dnd)));
-    out.push_str(&format!("quiet_list	{}
-", a.prefs.no_summon.iter().count()));
-    // Each add the 免打扰 page sent to the hub since start, session-wide (8.3).
-    out.push_str(&format!("quiet_commits	{}
-", settings::quiet_commits()));
-    // Always present: the guard's borrows never span a call into the app, so `hooks` answers here; were it ever in
-    // use, the line says so rather than going missing.
-    match crate::guard::hooks() {
-        Some((installed, unresolved)) => out.push_str(&format!("guard_hooks	{installed}	{unresolved}
-")),
-        None => out.push_str("guard_hooks	busy	busy
-"),
-    }
-    out.push_str(&format!("notice_entry	{}
-", u8::from(a.notice_entry)));
-    out.push_str(&format!("notice_clicks	{}
-", NOTICE_CLICKS.with(|c| c.get())));
-    // PR 6 (B14): each showing of the launcher or the history (`a.showings`), and each notice placed (`place_entry`).
-    out.push_str(&format!("shows	{}
-", a.showings));
-    out.push_str(&format!("notices	{}
-", NOTICES.with(|c| c.get())));
-    out.push_str(&format!("guard_runs	{}
-", GUARD_RUNS.with(|c| c.get())));
-    out.push_str(&command_lines(a));
-    out
-}
-
-/// Test builds only: PR 8's lines, after the lines above: each command row (`command`, its binding, hotkey, target
-/// key, status and the target's state now), whether a confirm-only step shows, the repeated Alt+F4 messages
-/// swallowed (K-410) and the command presses C3 dropped.
-#[cfg(feature = "desktop-tests")]
-fn command_lines(a: &App) -> String {
-    let mut out = String::new();
-    for c in a.table.commands() {
-        let key = c.target.key();
-        let state = match a.session.target_state(key) {
-            TargetState::Ready => "ready",
-            TargetState::Gone => "gone",
-            TargetState::Disabled => "disabled",
-        };
-        let status = match c.row.status {
-            RowStatus::Registered(id) => format!("registered {}", id.get()),
-            RowStatus::Unavailable(Why::Form(_)) => "form".to_string(),
-            RowStatus::Unavailable(Why::Taken) => "taken".to_string(),
-            RowStatus::Unavailable(Why::SameAs(_)) => "same".to_string(),
-            RowStatus::Unavailable(Why::Lost) => "lost".to_string(),
-            RowStatus::Yielded => "yielded".to_string(),
-        };
-        out.push_str(&format!("command\t{}\t{}\t{}\t{status}\t{state}\n", c.binding.get(), hotkey_text(c.row.stored), key.as_str()));
-    }
-    out.push_str(&format!("confirm_only\t{}\n", u8::from(a.session.confirm_only())));
-    out.push_str(&format!("repeats_swallowed\t{}\n", REPEATS_SWALLOWED.with(|c| c.get())));
-    out.push_str(&format!("presses_dropped\t{}\n", PRESSES_DROPPED.with(|c| c.get())));
-    out
-}
-
-#[cfg(feature = "desktop-tests")]
-thread_local! {
-    /// Test builds only (S8, T5): clicks on the notice since start, advanced and published after the gate and the
-    /// decision to open, on every return path of `notice_clicked`, so a test knows the click was handled in full
-    /// before it asserts that nothing opened.
-    static NOTICE_CLICKS: Cell<u32> = const { Cell::new(0) };
-    /// Test builds only (PR 6, B14): notices placed since start, counted in `place_entry`, the writer every notice
-    /// path goes through (linked notices and released holds included).
-    static NOTICES: Cell<u64> = const { Cell::new(0) };
-    /// Test builds only (PR 6, finding 15): evaluations that ran since start (`guard_run`), changed or not.
-    static GUARD_RUNS: Cell<u64> = const { Cell::new(0) };
-}
-
-/// Test builds only: what the window shows, one fact per line, for the desktop tests to read.
-#[cfg(feature = "desktop-tests")]
-fn write_test_state() {
-    let h = handles();
-    // SAFETY: plain queries on our windows.
-    let shown = if history_shown() { h.history } else { h.input };
-    let (visible, rect) = unsafe {
-        let mut rc = RECT::default();
-        let _ = GetWindowRect(shown, &mut rc);
-        (IsWindowVisible(shown).as_bool(), rc)
-    };
-    let in_box = gui::box_text();
-    let Some((path, text)) = with(|a| {
-        let path = a.state_file.clone()?;
-        let v = a.session.view();
-        let mut out = String::new();
-        // Written only by a desktop-tests build: the desktop tests check it before any input.
-        out.push_str("build\tdesktop-tests\n");
-        out.push_str(&format!("visible\t{}\n", u8::from(visible)));
-        out.push_str(&format!("text\t{}\n", a.session.text()));
-        // 08-plugins: what the input box shows (the plug-in's input while a panel is open).
-        out.push_str(&format!("box\t{in_box}\n"));
-        // 08-plugins: the open panel's plug-in, and the plug-in rows for the text with the selected one.
-        if let Some(id) = a.plugins.open_id() {
-            out.push_str(&format!("plugin_panel\t{id}\n"));
-        }
-        if let Some(text) = a.plugins.notice() {
-            out.push_str(&format!("plugin_notice\t{text}\n"));
-        }
-        out.push_str(&format!("plugin_rows\t{}\t{}\n", plugin_lines(a), plugin_selected(a).map_or("-".to_string(), |s| s.to_string())));
-        out.push_str(&strip::state());
-        if let Some(s) = shot::launcher::stickers() {
-            out.push_str(&format!("stickers\t{}\t{}\n", s.count, s.text));
-        }
-        out.push_str(&hosted::state());
-        out.push_str(&format!("rect\t{}\t{}\t{}\t{}\n", rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top));
-        if let Some(p) = a.session.placement() {
-            out.push_str(&format!("placement\t{}\t{}\t{}\t{}\n", p.monitor, p.x, p.y, p.width));
-        }
-        // 03: what is attached, its count (characters or files), the chip's label, and the age the tap gave it at
-        // its summon (`-` for a paste).
-        if let Some(at) = a.session.attachment() {
-            let (kind, n) = match at {
-                Attachment::Text(_) => ("text", at.as_text().map_or(0, |t| t.chars().count())),
-                Attachment::Files(p) => ("files", p.len()),
-            };
-            let age = a.brought_age.map_or("-".to_string(), |ms| ms.to_string());
-            out.push_str(&format!("attached\t{kind}\t{n}\t{}\t{age}\n", chip::label(at)));
-        }
-        // 03: the window in front, its folder or why there is none, and which of its rows a frame displayed.
-        if let Some(w) = a.session.front() {
-            let folder = match &w.kind {
-                WindowKind::FileManager { folder } => file_target(folder.as_deref().map_err(|e| *e)),
-                WindowKind::Other => "-".to_string(),
-            };
-            out.push_str(&format!("front\t{}\t{folder}\n", w.program));
-        }
-        let [copy, terminal] = a.session.front_shown();
-        out.push_str(&format!("front_shown\t{}\t{}\n", u8::from(copy), u8::from(terminal)));
-        {
-            use std::sync::atomic::Ordering;
-            out.push_str(&format!("direct_opens_failed\t{}\n", a.direct_seen.opens_failed.load(Ordering::SeqCst)));
-            let owner = match a.direct_seen.owner.load(Ordering::SeqCst) {
-                2 => "1",
-                1 => "0",
-                _ => "-",
-            };
-            out.push_str(&format!("direct_owner_ok\t{owner}\n"));
-        }
-        out.push_str(&format!("selected\t{}\n", v.selected.map_or("-".to_string(), |s| s.to_string())));
-        out.push_str(&format!("top\t{}\n", v.top));
-        for line in v.lines.iter().flat_map(|l| v.parts(l)) {
-            match line {
-                Line::Pins { .. } | Line::PinName | Line::Recents { .. } => {}
-                Line::Header(s) => out.push_str(&format!("header\t{s:?}\n")),
-                Line::Status(s) => out.push_str(&format!("status\t{s:?}\t{}\n", status_text(*s))),
-                Line::Row(r) => {
-                    let row = &v.rows[*r];
-                    out.push_str(&format!(
-                        "row\t{:?}\t{}\t{}\t{}\t{}\n",
-                        row.section,
-                        row.entry.name.display,
-                        row.alias.as_deref().unwrap_or(""),
-                        u8::from(row.entry.broken),
-                        row.entry.key.as_str()
-                    ));
-                }
-                Line::Extension(j) => {
-                    let row = &v.extensions[*j];
-                    out.push_str(&trf!("action\t{:?}\t{}\t{}\t截图与贴图\n", "action\t{:?}\t{}\t{}\tScreenshots and pins\n", row.section, row.extension.display, row.extension.key.as_str()));
-                }
-                Line::Note(j) => out.push_str(&format!("note\tNotes\t{}\t{}\n", v.notes[*j].name, v.notes[*j].text)),
-                // 03: one line per action, the second line it shows as its target.
-                Line::Action(j) => {
-                    let row = &v.actions[*j];
-                    let id = match &row.action {
-                        Action::Content(c) => c.kind().row().id,
-                        Action::Named(n) => n.row().id,
-                    };
-                    let (target, _) = action_face(&row.action);
-                    let target = shown_target(target, a.session.attachment().is_some());
-                    out.push_str(&format!("action\t{:?}\t{}\t{id}\t{target}\n", row.section, displayed_action(&a.session, row).0.text));
-                }
-            }
-        }
-        // The selected pick: which list, and its index there.
-        let list = |p: &Pick| match p {
-            Pick::Entry(_) => "row",
-            Pick::Note(_) => "note",
-            Pick::Action(_) | Pick::Extension(_) => "action",
-        };
-        out.push_str(&match v.selected.and_then(|n| Some((n, list(&v.pick(n)?)))) {
-            Some((n, kind)) => {
-                let j = v.picks().take(n).filter(|(_, p)| list(p) == kind).count();
-                format!("pick\t{kind}\t{j}\n")
-            }
-            None => "pick\t-\n".to_string(),
-        });
-        for handed in a.recorder.handed() {
-            out.push_str(&match handed {
-                ft_actions_win::Handed::Address(x) => format!("opened\t{x}\n"),
-                ft_actions_win::Handed::Explorer(x) => format!("explorer\t{x}\n"),
-                // What a normal build would have locked, slept, signed out, restarted or shut down, by action id.
-                ft_actions_win::Handed::Power(p) => {
-                    let id = ft_actions_core::registry::NAMED.iter().find(|r| r.action.power() == Some(p)).map_or("?", |r| r.id);
-                    format!("ran\t{id}\n")
-                }
-                // A terminal start that was recorded, not made: preset or custom, the file, the start folder, then
-                // each argument.
-                ft_actions_win::Handed::Start { exe, args, dir, custom } => {
-                    let from = if custom { "custom" } else { "preset" };
-                    format!("started\t{from}\t{exe}\t{dir}\t{}\n", args.join("\t"))
-                }
-                // A screenshot that would have started the snipping tool.
-                ft_actions_win::Handed::Snip => "snipped\n".to_string(),
-            });
-        }
-        // 03's tools: window info's values while it is up, and the pick's phase.
-        out.push_str(&info::test_lines());
-        out.push_str(&settings::test_lines());
-        out.push_str(&update::test_lines());
-        out.push_str(&plugins::test_lines());
-        out.push_str(&settings::plugins::test_lines());
-        if let Some(phase) = picker::test_phase() {
-            out.push_str(&format!("picker\t{phase}\n"));
-        }
-        if let Some(c) = a.session.confirm() {
-            let choice = match c.choice {
-                Choice::Cancel => "cancel",
-                Choice::Proceed => "proceed",
-            };
-            let shown = if a.session.confirm_unshown().is_some() { "unshown" } else { "shown" };
-            out.push_str(&format!("confirm\t{}\t{choice}\t{shown}\n", c.action.row().id));
-        }
-        if let Some(m) = &a.menu_open {
-            out.push_str(&format!("menu\t{}\n", m.join("\t")));
-        }
-        if let Some(d) = &a.dialog_open {
-            out.push_str(&format!("dialog\tclear\t{d}\n"));
-        }
-        if !a.notice.is_empty() {
-            out.push_str(&format!("notice\t{}\n", a.notice));
-        }
-        out.push_str(&hotkey_lines(a));
-        // The history mode, and the window the focus goes back to (02's REQ-287), so the tests can tell it from
-        // the window the system would choose.
-        let mode = match a.surface.shown() {
-            None => "hidden",
-            Some(Mode::Launcher) => "launcher",
-            Some(Mode::History) => "history",
-        };
-        out.push_str(&format!("mode\t{mode}\n"));
-        out.push_str(&format!("origin\t{}\n", a.surface.origin().map_or("-".to_string(), |w| (w.0 as isize).to_string())));
-        // 04's tray: shown, adds, resyncs, fails, and what the last press saw.
-        if let Some(tray::Counts { shown, adds, resyncs, fails, mark }) = tray::state() {
-            let mark = match mark {
-                Some(tray::ClickMark { shown_at_press: Some(_) }) => "shown",
-                Some(tray::ClickMark { shown_at_press: None }) => "hidden",
-                None => "none",
-            };
-            out.push_str(&format!("tray\t{}\t{adds}\t{resyncs}\t{fails}\t{mark}\n", u8::from(shown)));
-        }
-        if let Some(labels) = TRAY_MENU.with(|m| m.borrow().clone()) {
-            out.push_str(&format!("tray_menu\t{}\n", labels.join("\t")));
-        }
-        if a.history.session.visible() {
-            out.push_str(&a.history.test_lines());
-        }
-        // What the program runs for each settings group, one line each.
-        for (name, v) in [
-            ("launcher", ft_prefs_core::groups::Value::Launcher(a.session.settings().clone())),
-            ("clipboard", ft_prefs_core::groups::Value::Clipboard(a.clip)),
-            ("actions", ft_prefs_core::groups::Value::Actions(a.session.action_settings().clone())),
-            ("preferences", ft_prefs_core::groups::Value::Preferences(a.prefs.clone())),
-        ] {
-            out.push_str(&format!("settings\t{name}\t{}\n", v.compact()));
-        }
-        out.push_str(&format!("catalog\t{}\t{}\n", a.session.catalog().entries.len(), u8::from(a.session.catalog().all_scanned())));
-        Some((path, out))
-    })
-    .flatten() else {
-        return;
-    };
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
-}
-
-#[cfg(not(feature = "desktop-tests"))]
-fn write_test_state() {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7839,19 +6864,6 @@ mod tests {
         let second = FlowOpen::begin().expect("the next flow starts");
         assert!(!FLOW.with(|c| c.get().wrote), "it has written nothing yet");
         drop(second);
-    }
-
-    /// L5: a reminder while the start's report is on screen goes after it, once; when the start told nothing, its
-    /// notice was replaced or hidden, the reminder shows alone.
-    #[test]
-    fn l5_a_reminder_goes_after_the_start_report_on_screen() {
-        let (start, reminder) = ("FinalTools：设置无法读取。", "暂未生效。");
-        assert_eq!(joined_notice(Some(start), start, true, reminder), Some(lang::sentences([start, reminder])));
-        let joined = lang::sentences([start, reminder]);
-        assert_eq!(joined_notice(Some(&joined), &joined, true, reminder), Some(joined.clone()), "not twice");
-        assert_eq!(joined_notice(None, "", true, reminder), None);
-        assert_eq!(joined_notice(Some(start), "已导出备份。", true, reminder), None, "replaced meanwhile");
-        assert_eq!(joined_notice(Some(start), start, false, reminder), None, "no longer on screen");
     }
 
     /// Finding 1 of review round 2: the 免打扰 hub's own order (`quiet_run` and `quiet_save`) over a real store on a
@@ -8168,19 +7180,6 @@ mod tests {
         assert_eq!(press_goes_to(false, true), PressTo::Summon);
     }
 
-    /// N1 (b): a click on a notice with the entry opens 快捷键 unless a nested loop of ours runs or the colour dialog
-    /// is open; a notice without the entry does nothing more in any case.
-    #[test]
-    fn n1_a_notice_click_opens_nothing_inside_a_dialog() {
-        for nested in [false, true] {
-            for dialog in [false, true] {
-                assert_eq!(notice_click(false, nested, dialog), NoticeClick::Nothing, "no entry, nested {nested}, dialog {dialog}");
-                let want = if nested || dialog { NoticeClick::Blocked } else { NoticeClick::Open };
-                assert_eq!(notice_click(true, nested, dialog), want, "entry, nested {nested}, dialog {dialog}");
-            }
-        }
-    }
-
     #[test]
     fn fix1_a_release_that_failed_is_not_said_to_be_released() {
         let id = |n: i32| HotkeyId::from_message(n).expect("an id");
@@ -8318,14 +7317,6 @@ mod tests {
         assert_eq!((CONFIRM_LINES, CANCEL_LINE, PROCEED_LINE), (3, 1, 2));
     }
 
-    #[test]
-    fn the_no_room_notice_names_the_action() {
-        for n in [Named::SignOut, Named::Restart, Named::ShutDown, Named::ClearUsageHistory] {
-            let text = notice_text(&Notice::NoRoomToConfirm(n));
-            assert!(text.contains(&format!("「{}」", n.row().display)) && text.contains("没有执行"), "{text}");
-        }
-    }
-
     /// Amendment 4's guards, one at a time: each alone keeps the focus where it is.
     #[test]
     fn a_failed_action_gives_the_focus_back_only_when_every_guard_holds() {
@@ -8418,62 +7409,6 @@ mod tests {
         assert_eq!(press_dropped(true, true), Some("a confirm step shows"));
     }
 
-    /// Every way a named action can fail has its own notice, naming the action.
-    #[test]
-    fn every_named_failure_has_a_notice() {
-        use ft_actions_core::registry::NAMED;
-        for r in NAMED.iter() {
-            let texts: Vec<String> =
-                [Failure::Unsupported, Failure::Unsaved, Failure::DevelopmentBuild, Failure::Refused].iter().map(|f| action_failed_text(&Action::Named(r.action), *f)).collect();
-            for t in &texts {
-                assert!(t.contains(r.display.s()), "{t}");
-            }
-            let mut unique = texts.clone();
-            unique.sort();
-            unique.dedup();
-            assert_eq!(unique.len(), texts.len(), "{texts:?}");
-            assert_eq!(action_failed_text(&Action::Named(r.action), Failure::Missing), texts[3], "missing reads as refused");
-        }
-    }
-
-    /// 03's REQ-307 for the tools: each failure of its own has its own text, naming the tool, and the colour's
-    /// notice holds the value picked.
-    #[test]
-    fn each_tool_failure_has_its_own_text() {
-        let cases = [
-            (Named::Screenshot, Failure::NotInstalled),
-            (Named::Screenshot, Failure::Disabled),
-            (Named::WindowInfo, Failure::NoWindow),
-            (Named::WindowInfo, Failure::NoFocus),
-            (Named::Notes, Failure::NoFocus),
-            (Named::NewNote, Failure::NoFocus),
-            (Named::ColorPicker, Failure::Unsupported),
-            (Named::ColorPicker, Failure::NoFocus),
-            (Named::ColorPicker, Failure::ClipboardBusy),
-            (Named::ColorPicker, Failure::ClipboardEmptied),
-            (Named::ColorPicker, Failure::ClipboardLate),
-            (Named::ColorPicker, Failure::TooLate),
-        ];
-        let texts: Vec<String> = cases.iter().map(|(n, f)| action_failed_text(&Action::Named(*n), *f)).collect();
-        let refused: Vec<String> = cases.iter().map(|(n, _)| action_failed_text(&Action::Named(*n), Failure::Refused)).collect();
-        for (((n, f), t), r) in cases.iter().zip(&texts).zip(&refused) {
-            assert_ne!(t, r, "{n:?} {f:?} has a text of its own");
-        }
-        let mut unique = texts.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), texts.len(), "{texts:?}");
-        for (t, n) in texts.iter().zip(cases.iter().map(|(n, _)| n)) {
-            let named = match n {
-                Named::Screenshot => "截图",
-                Named::WindowInfo => "窗口信息",
-                _ => "颜色值",
-            };
-            assert!(t.contains(named) || t.contains(n.row().display.s()), "{t}");
-        }
-        assert_eq!(notice_text(&Notice::ColorCopied(Rgb(0x1E, 0x90, 0xFF))), "已复制颜色值 #1E90FF");
-    }
-
     /// The confirm step says what will happen for each of the four that ask, and draws Cancel, then the action.
     #[test]
     fn the_confirm_step_names_what_will_happen() {
@@ -8493,43 +7428,6 @@ mod tests {
         }
     }
 
-    /// A named row found by another lookup name shows that name under it, marked; found by its own name, its English
-    /// name, unmarked.
-    #[test]
-    fn a_named_row_shows_the_name_it_was_found_by() {
-        let row = |matched: Option<&str>, highlights: Vec<u32>| ActionRow {
-            action: Action::Named(Named::Restart),
-            section: Section::Results,
-            highlights,
-            matched: matched.map(Into::into),
-        };
-        let (name, second, glyph) = action_text(&row(Some("Reboot"), vec![0, 1]));
-        assert_eq!((name.text.as_str(), name.marks.as_slice()), ("重启", &[][..]));
-        assert_eq!((second.text.as_str(), second.marks.as_slice()), ("Reboot", &[0, 1][..]));
-        assert_eq!(glyph, named_glyph(Named::Restart));
-        let (name, second, _) = action_text(&row(None, vec![0]));
-        assert_eq!((name.text.as_str(), name.marks.as_slice()), ("重启", &[0][..]));
-        assert_eq!((second.text.as_str(), second.marks.as_slice()), ("Restart", &[][..]));
-    }
-
-    #[test]
-    fn branded_action_labels_keep_their_highlights() {
-        for (action, term, count, line, offset) in
-            [(Named::Settings, "设置", 2, 0, 11), (Named::Settings, "Settings", 7, 1, 11), (Named::Quit, "退出", 2, 0, 0), (Named::Quit, "quit", 4, 1, 0)]
-        {
-            let row = ActionRow { action: Action::Named(action), section: Section::Results, matched: Some(term.into()), highlights: (0..count).collect() };
-            let (name, second, _) = action_text(&row);
-            assert_eq!(name.text, action.row().display);
-            assert_eq!(second.text, action.row().english());
-            let lines = [name, second];
-            assert_eq!(lines[line].marks, (offset..offset + count).collect::<Vec<_>>());
-            assert!(lines[1 - line].marks.is_empty());
-            for l in lines {
-                assert!(l.marks.iter().all(|&i| (i as usize) < l.text.chars().count()));
-            }
-        }
-    }
-
     /// A renamed built-in found by its original name: the marks sit on that name inside the shown label.
     #[test]
     fn a_renamed_action_marks_the_matched_name_in_its_shown_label() {
@@ -8542,24 +7440,6 @@ mod tests {
         assert_eq!(name.text, "系统截图工具");
         let marked: String = name.marks.iter().map(|&i| name.text.chars().nth(i as usize).unwrap()).collect();
         assert!(name.marks.is_empty() || marked == original, "marks {:?} spell {marked:?} in {:?}", name.marks, name.text);
-    }
-
-    /// A configured engine's name is the user's text too: the failure notice clips it as it clips an address.
-    #[test]
-    fn a_web_search_failure_clips_the_engine_name() {
-        use ft_actions_core::content::Context;
-        use ft_actions_core::offer::{offer, Offer};
-        let search = |name: &str| {
-            let json = format!(r#"{{ "v": 1, "data": {{ "engines": [ {{ "name": "{name}", "template": "https://example.com/?q={{q}}", "enabled": true }} ] }} }}"#);
-            let settings = ft_actions_core::settings::decode(&json).expect("valid settings");
-            let Offer::Query { after, .. } = offer(&Context { attached: None, typed: "abc", window: None }, &settings) else { panic!("a query") };
-            Action::Content(after.into_iter().next().expect("one web search"))
-        };
-        assert_eq!(action_failed_text(&search("必应"), Failure::Refused), "无法打开「用必应搜索」：系统没有可用的默认浏览器，或拒绝了打开。");
-        let text = action_failed_text(&search(&"长".repeat(100)), Failure::Refused);
-        let quoted = text.split(['「', '」']).nth(1).expect("a quoted name");
-        assert_eq!(quoted.chars().count(), 61, "60 characters and the ellipsis: {text}");
-        assert!(quoted.starts_with("用长长") && quoted.ends_with("长…"), "{text}");
     }
 
     /// A shown session, as at a summon, and two settings changes, each of which a shown window would be redrawn for.
@@ -8788,36 +7668,6 @@ mod tests {
 
     // ---- 03's attached content (PR 4) ------------------------------------------------------------------------
 
-    /// An attached text with line breaks shows on one line, cut short; a typed target shows as typed.
-    #[test]
-    fn an_attached_web_search_shows_one_line() {
-        assert_eq!(shown_target("first
- second	third".into(), true), "first second third");
-        let long = "x".repeat(TARGET_CHARS + 5);
-        let shown = shown_target(long.clone(), true);
-        assert_eq!(shown.chars().count(), TARGET_CHARS + 1);
-        assert!(shown.ends_with('…'));
-        assert_eq!(shown_target("a  b".into(), false), "a  b", "typed text unchanged");
-        assert_eq!(shown_target(long.clone(), false), long);
-    }
-
-    /// The failure notice of an action run on what was attached names its kind and engine, never a target.
-    #[test]
-    fn attached_failure_text_names_no_target() {
-        let t = notice_text(&Notice::AttachedFailed { kind: ContentKind::WebSearch, engine: Some("必应".into()), failure: Failure::Refused });
-        assert_eq!(t, "无法用必应搜索附带的文字：系统没有可用的默认浏览器，或拒绝了打开。");
-        let kinds =
-            [ContentKind::OpenUrl, ContentKind::GoToPath, ContentKind::WebSearch, ContentKind::CopyPath, ContentKind::OpenInTerminal, ContentKind::SaveAsNote];
-        for kind in kinds {
-            for failure in [Failure::Missing, Failure::Refused, Failure::Unsaved] {
-                let t = attached_failed_text(kind, None, failure);
-                assert!(t.contains("附带") || t.contains(kind.row().display.s()), "{t}");
-                assert!(!t.contains("「」"), "{t}");
-            }
-        }
-        assert_eq!(status_text(Status::NoActions), "没有适用于附带内容的动作；输入名称可照常搜索");
-    }
-
     /// Front rows are reported shown only after a frame that drew them was drawn whole and composed, and each
     /// `(generation, rows)` pair only once.
     #[test]
@@ -8848,65 +7698,6 @@ mod tests {
                 let height = px(dpi, INPUT_HEIGHT_DIP + lines as u32 * LINE_HEIGHT_DIP + FOOTER_HEIGHT_DIP);
                 assert_eq!(lines_inside(height, dpi, lines), lines, "{lines} lines at {dpi} DPI");
                 assert_eq!(lines_inside(height - 1, dpi, lines), lines - 1, "{lines} lines at {dpi} DPI, one pixel short");
-            }
-        }
-    }
-
-    /// Every way copy path or open in terminal can fail has its own notice, with none of the path in it.
-    #[test]
-    fn every_file_action_failure_has_its_own_notice() {
-        let failures = [
-            Failure::NoFolder,
-            Failure::SeveralTabs,
-            Failure::NoAnswer,
-            Failure::Gone,
-            Failure::Missing,
-            Failure::NotInstalled,
-            Failure::CommandRefused,
-            Failure::TooLong,
-            Failure::Semicolon,
-            Failure::Unsupported,
-            Failure::ClipboardBusy,
-            Failure::ClipboardEmptied,
-            Failure::ClipboardLate,
-            Failure::TooLate,
-            Failure::Refused,
-        ];
-        let texts: Vec<String> = failures.iter().map(|f| file_failed_text(ContentKind::OpenInTerminal, *f)).collect();
-        let mut unique = texts.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), texts.len(), "{texts:?}");
-        let copy = |f| file_failed_text(ContentKind::CopyPath, f);
-        assert_eq!(copy(Failure::TooLate), "没有执行「复制路径」：已超时或已重新呼出。");
-        assert_eq!(copy(Failure::ClipboardBusy), "剪贴板被其他程序占用，没有复制。");
-        assert_eq!(copy(Failure::ClipboardLate), "复制路径没有及时完成，剪贴板可能稍后改变。");
-        assert_eq!(copy(Failure::ClipboardEmptied), "复制路径没有完成，剪贴板已被清空。");
-        assert_eq!(file_failed_text(ContentKind::OpenInTerminal, Failure::Semicolon), "文件夹名含有「;」，Windows Terminal 无法在此打开。");
-        assert_eq!(copy(Failure::SeveralTabs), "无法复制路径：这个文件资源管理器窗口打开了多个标签页，无法识别当前是哪一个。");
-        assert_eq!(
-            file_failed_text(ContentKind::OpenInTerminal, Failure::SeveralTabs),
-            "无法在终端打开：这个文件资源管理器窗口打开了多个标签页，无法识别当前是哪一个。"
-        );
-        assert_eq!(file_target(Err(Unread::NoPath)), "此位置没有文件夹路径");
-        assert_eq!(file_target(Err(Unread::SeveralTabs)), "打开了多个标签页");
-        assert_eq!(file_target(Err(Unread::NoAnswer)), "文件资源管理器没有响应");
-        assert_eq!(file_target(Err(Unread::Gone)), "窗口已关闭");
-        let long: String = "长".repeat(300);
-        assert_eq!(shown_target(long, true).chars().count(), TARGET_CHARS + 1, "cut at 200, with an ellipsis");
-    }
-
-    /// Every hotkey the bad-form guard can name, over every code and modifier set: both texts stay on one line, so the
-    /// notice line of the test state holds them whole (sketch 5.4).
-    #[test]
-    fn bad_form_texts_are_one_line() {
-        for virtual_key in 0..=u16::MAX {
-            for m in 0..16u8 {
-                let hk = Hotkey { ctrl: m & 1 != 0, alt: m & 2 != 0, shift: m & 4 != 0, win: m & 8 != 0, virtual_key };
-                for text in [launcher_bad_form_text(hk), history_bad_form_text(hk)] {
-                    assert!(!text.contains(['\n', '\r', '\t']), "{text:?}");
-                    assert!(text.contains(&hotkey_text(hk)));
-                }
             }
         }
     }
