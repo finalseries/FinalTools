@@ -5,6 +5,7 @@
 
 #[macro_use]
 mod kit;
+mod support;
 
 use std::io::{BufRead, BufReader, Write as _};
 use std::os::windows::process::CommandExt;
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 use ft_clip_core::capture::Decision;
 use ft_clip_core::content::{Alpha, Content, ImageBody, TextBody};
 use ft_clip_core::history::{Refusal, Written};
-use ft_clip_core::model::Measure;
+use ft_clip_core::model::{Measure, Time};
 use ft_clip_core::settings::{ClipSettings, TakeMode};
 use ft_clip_core::search::names::text_row;
 use ft_clip_win::engine::{attempt_at, Event, Preview, RowSummary, UpdateOutcome, WriteOutcome, READ_DEADLINE_MS, WRITE_DEADLINE_MS};
@@ -258,6 +259,80 @@ impl Drop for Rival {
 const S3_ROUNDS: u32 = 200;
 
 isolated! {
+    // Read the store through search calls. A snapshot would run its own expiry check and hide a stale timer.
+    fn req_233_search_reads_follow_the_clock_and_the_earliest_normal_item() {
+        let mut k = Kit::set_up(|s| s.retention_days = 1);
+        assert!(k.engine().search_names(Vec::new()).is_empty());
+        k.copy_text("pinned");
+        k.pin("pinned").unwrap();
+        k.set_now(T0.plus(Time::DAY * 2));
+        assert!(k.content("pinned").is_some());
+
+        k.copy_text("later");
+        k.set_now(T0);
+        k.copy_text("earlier");
+        let id = k.id("earlier");
+        k.set_now(T0.plus(Time::DAY));
+        assert_eq!(k.engine().search_name(id, 0).as_deref(), Some("earlier"));
+        // Cross the cutoff without clock_changed. The first read wakes the engine for its next check.
+        k.clock.fetch_add(1, Ordering::SeqCst);
+        assert!(k.content("later").is_some());
+        assert!(k.engine().hit_row(id, 0, vec![0]).is_none());
+        k.set_now(T0);
+        assert!(k.content("earlier").is_none());
+        k.unpin("pinned").unwrap();
+        k.set_now(T0.plus(Time::DAY + 1));
+        assert!(k.content("pinned").is_none());
+        assert!(k.content("later").is_some());
+    }
+
+    fn req_237_search_reads_use_new_limits_even_without_a_removal_record() {
+        let mut k = Kit::new();
+        k.copy_text("old");
+        k.copy_text("kept");
+        k.settings(|s| s.max_items = 1).unwrap();
+        assert!(k.content("old").is_none());
+        let short = ClipSettings { retention_days: 1, ..k.engine().settings() };
+        assert_eq!(k.engine().set_settings_if(short, 0), Ok(Ok(())));
+        k.set_now(T0.plus(Time::DAY + 1));
+        assert!(k.engine().search_name(k.id("kept"), 0).is_none());
+        k.copy_text("new");
+        k.settings(|s| s.retention_days = 2).unwrap();
+        k.set_now(T0.plus(2 * Time::DAY + 2));
+        assert!(k.content("new").is_some());
+        k.delete("new").unwrap();
+        assert!(k.content("new").is_none());
+    }
+
+    fn req_229_a_take_moves_expiry_even_if_the_store_cannot_record_the_refresh() {
+        use ft_clip_win::engine::{Engine, EngineOptions};
+        use ft_clip_win::store::{clipboard_dir, label, Fault, FileStore};
+
+        let data = TempDir::new("refresh");
+        let settings = ClipSettings { retention_days: 1, ..ClipSettings::default() };
+        let mut opened = FileStore::open(&clipboard_dir(data.path()), settings);
+        let Decision::Added(id) = support::copy(&mut opened.history, &mut opened.store, &text("taken"), T0) else { panic!() };
+        drop(opened);
+
+        // A clock correction makes the refreshed deadline earlier than the one computed at startup.
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(T0.0 - Time::HOUR));
+        let watch = support::Watch::default();
+        let options = EngineOptions {
+            settings,
+            store: watch.options(true),
+            clock: Box::new(TestClock(clock.clone())),
+            io: hooks(IoHooks::default()),
+            ..EngineOptions::default()
+        };
+        let engine = Engine::start(data.path(), options).unwrap();
+        assert!(engine.content(id).is_some());
+        watch.fail(label::APPEND, 0, Fault::Fail);
+        assert!(engine.take(id, TakeMode::CopyOnly).result.is_ok());
+        clock.fetch_add(Time::DAY + 1, Ordering::SeqCst);
+        engine.clock_changed();
+        assert!(engine.search_name(id, 0).is_none());
+    }
+
     /// S3 (b) as a regression: a second process spins on `OpenClipboard` and writes `rival-k` the instant it
     /// gets it while this program takes an item, 200 rounds. In every round `rival-k` is collected once with the
     /// rival's source; the taken item is only refreshed by the take; nothing of this program's own content is
