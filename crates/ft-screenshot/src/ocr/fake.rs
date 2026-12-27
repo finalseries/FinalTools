@@ -30,6 +30,7 @@ pub struct Fake {
     pub delay: Duration,
     pub outcome: Outcome,
     pub calls: AtomicUsize,
+    pub lookups: AtomicUsize,
 }
 
 impl Default for Fake {
@@ -42,6 +43,7 @@ impl Default for Fake {
             delay: Duration::ZERO,
             outcome: Outcome::Text("Clean Room 2026\r\n离线辨识测试"),
             calls: AtomicUsize::new(0),
+            lookups: AtomicUsize::new(0),
         }
     }
 }
@@ -93,6 +95,7 @@ pub fn blank(width: u32, height: u32) -> Option<Picture> {
 
 impl Engine for Fake {
     fn installed(&self) -> Option<Installed> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
         std::thread::sleep(self.lookup);
         let languages = self.tags?.iter().map(|tag| Language {
             tag: (*tag).into(),

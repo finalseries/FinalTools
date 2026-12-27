@@ -3,7 +3,7 @@ use ft_shot_core::{
     output::{LocalTime, NameSource},
     settings::Format,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::atomic::AtomicBool};
 
 pub(super) struct Sandbox(pub(super) PathBuf);
 
@@ -33,8 +33,64 @@ impl Drop for Sandbox {
     }
 }
 
+/// A disk with links needs nothing else.
+pub(super) struct Linked;
+
+impl Disk for Linked {
+    fn links(&self, _: &File) -> bool {
+        true
+    }
+    fn mark_deleted(&self, _: &File, _: bool) -> io::Result<()> {
+        panic!("not needed")
+    }
+    fn rename_new(&self, _: &File, _: &Path) -> io::Result<()> {
+        panic!("not needed")
+    }
+    fn discard(&self, _: File, _: &Path) {
+        panic!("not needed")
+    }
+}
+
+/// Only keeps the mark, for the tests to look at. What Windows makes of it is
+/// tested with the program, which has the real calls.
+#[derive(Default)]
+struct Unlinked {
+    says_so: bool,
+    /// How many marks it takes before it refuses them.
+    takes_marks: Option<u8>,
+    marks: AtomicU8,
+    marked: AtomicBool,
+    moves: AtomicU8,
+}
+
+impl Disk for Unlinked {
+    fn links(&self, _: &File) -> bool {
+        !self.says_so
+    }
+    fn mark_deleted(&self, _: &File, deleted: bool) -> io::Result<()> {
+        if deleted {
+            let before = self.marks.fetch_add(1, Ordering::SeqCst);
+            if self.takes_marks.is_some_and(|limit| before >= limit) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        self.marked.store(deleted, Ordering::SeqCst);
+        Ok(())
+    }
+    fn rename_new(&self, _: &File, to: &Path) -> io::Result<()> {
+        assert!(!self.marked.load(Ordering::SeqCst));
+        self.moves.fetch_add(1, Ordering::SeqCst);
+        File::create_new(to).map(drop)
+    }
+    fn discard(&self, file: File, path: &Path) {
+        drop(file);
+        fs::remove_file(path).unwrap();
+    }
+}
+
 fn request<'a>(folder: &'a Path, name: &'a SaveName) -> Save<'a> {
     Save {
+        disk: &Linked,
         image: Image {
             width: 1,
             height: 1,
@@ -88,6 +144,101 @@ fn no_files_after_partial_write_failure_or_cancellation() {
     assert_eq!(fs::read(unrelated).unwrap(), b"keep");
 }
 
+#[test]
+fn a_disk_without_links_gets_the_file_by_a_move() {
+    let dir = Sandbox::new();
+    let name = png();
+    let old = dir.0.join("sample.png");
+    fs::write(&old, b"original").unwrap();
+    let disk = Unlinked {
+        says_so: true,
+        ..Default::default()
+    };
+    let mut save = request(&dir.0, &name);
+    save.disk = &disk;
+    let actual = save.run(&Cancellation::default());
+    let second = FileName::try_from("sample (2).png".to_owned()).unwrap();
+    assert_eq!(actual, Ok(second));
+    assert_eq!(disk.moves.load(Ordering::SeqCst), 2);
+    assert!(!disk.marked.load(Ordering::SeqCst));
+    assert_eq!(fs::read(&old).unwrap(), b"original");
+}
+
+#[test]
+fn a_move_that_does_not_happen_leaves_the_mark() {
+    let dir = Sandbox::new();
+    let name = png();
+    let long = "x".repeat(252);
+    let long = SaveName::resolve(NameSource::Explicit(&long), Format::Png).unwrap();
+    let disk = Unlinked::default();
+    let mut save = request(&dir.0, &name);
+    save.disk = &disk;
+    let marked = || disk.marked.swap(false, Ordering::SeqCst);
+    let full = |_: &mut File| Err(write_error(io::Error::from_raw_os_error(112)));
+    let result = save.stage_by_move(&Cancellation::default(), full, File::sync_all);
+    assert_eq!(result, Err(Error::Failed(SaveError::DiskFull)));
+    assert!(marked());
+    let full = |_: &File| Err(io::ErrorKind::StorageFull.into());
+    let result = save.stage_by_move(&Cancellation::default(), |_| Ok(()), full);
+    assert_eq!(result, Err(Error::Failed(SaveError::DiskFull)));
+    assert!(marked());
+    let cancel = Cancellation::default();
+    let cancelled = |_: &File| {
+        assert!(cancel.cancel());
+        Ok(())
+    };
+    let result = save.stage_by_move(&cancel, |_| Ok(()), cancelled);
+    assert_eq!(result, Err(Error::Cancelled));
+    assert!(marked());
+    save.name = &long;
+    let result = save.stage_by_move(&Cancellation::default(), |_| Ok(()), File::sync_all);
+    assert_eq!(result, Err(Error::Failed(SaveError::PathTooLong)));
+    assert!(marked());
+}
+
+#[test]
+fn a_file_that_cannot_be_marked_is_removed_at_once() {
+    let dir = Sandbox::new();
+    let name = png();
+    let old = dir.0.join("sample.png");
+    fs::write(&old, b"original").unwrap();
+    // At the start, and after a move that found the name taken.
+    for (takes_marks, moves) in [(0, 0), (1, 1)] {
+        let disk = Unlinked {
+            says_so: true,
+            takes_marks: Some(takes_marks),
+            ..Default::default()
+        };
+        let mut save = request(&dir.0, &name);
+        save.disk = &disk;
+        let result = save.run(&Cancellation::default());
+        assert_eq!(result, Err(Error::Failed(SaveError::Permission)));
+        assert_eq!(disk.moves.load(Ordering::SeqCst), moves);
+        assert_eq!(dir.count(), 1);
+        assert_eq!(fs::read(&old).unwrap(), b"original");
+    }
+}
+
+#[test]
+fn only_a_missing_ability_to_link_leads_to_a_move() {
+    for (code, moves) in [
+        (1, true),
+        (5, true),
+        (50, true),
+        (120, true),
+        (39, false),
+        (112, false),
+        (183, false),
+        (206, false),
+    ] {
+        assert_eq!(
+            no_links(&io::Error::from_raw_os_error(code)),
+            moves,
+            "{code}"
+        );
+    }
+}
+
 #[cfg(feature = "shot-test-actions")]
 #[test]
 fn exiting_before_or_after_publication_removes_only_the_temporary_link() {
@@ -98,7 +249,7 @@ fn exiting_before_or_after_publication_removes_only_the_temporary_link() {
         let name = png();
         let save = request(&dir, &name);
         let cancel = Cancellation::default();
-        let (path, mut file) = save.create_temp(&cancel).unwrap();
+        let (path, mut file) = save.create_temp(&cancel, Cleanup::OnClose).unwrap();
         file.write_all(b"test").unwrap();
         if point == "after" {
             file.sync_all().unwrap();

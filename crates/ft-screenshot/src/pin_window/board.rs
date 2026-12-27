@@ -17,7 +17,7 @@ use ft_screenshot::{
     output::{
         capture::Clipboard,
         copy::{self, DibV5, Pending, Progress},
-        dialog, Error,
+        dialog,
     },
     pin::PinImage,
 };
@@ -52,7 +52,6 @@ pub trait MenuProvider {
 struct PinEntry {
     window: PinWindow,
     save: Option<save::Job>,
-    save_as_recovery: bool,
     copy: Option<Pending<DibV5>>,
     copy_retry_at: Option<u64>,
     glow: Light,
@@ -77,17 +76,10 @@ impl PinEntry {
 
     fn poll_save(&mut self) {
         let Some(job) = &self.save else { return };
-        match job.try_finish_with_mode() {
-            Err(TryRecvError::Empty) => return,
-            Ok((Ok(()), _)) => self.save_as_recovery = false,
-            Ok((Err(Error::Cancelled), _)) | Err(TryRecvError::Disconnected) => (),
-            Ok((Err(_), automatic)) => self.save_as_recovery |= automatic,
+        // It has told the user how it ended.
+        if job.try_finish() != Err(TryRecvError::Empty) {
+            self.save = None;
         }
-        self.save = None;
-        self.window.set_menu_options(MenuOptions {
-            save_as_recovery: self.save_as_recovery,
-            ..self.window.menu_options()
-        });
     }
 
     fn poll_copy(&mut self, time: u64, commit: &mut Clipboard) -> Option<Notice> {
@@ -195,7 +187,6 @@ impl PinBoard {
         };
         entry.window.set_menu_options(MenuOptions {
             copy_available: self.clipboard.is_some(),
-            save_as_recovery: entry.save_as_recovery,
             extensions: self.menu.as_ref().map_or(&[], |m| m.items(id)),
         });
     }
@@ -275,7 +266,6 @@ impl PinBoard {
             PinEntry {
                 window,
                 save: None,
-                save_as_recovery: false,
                 copy: None,
                 copy_retry_at: None,
                 glow: Light::Due,

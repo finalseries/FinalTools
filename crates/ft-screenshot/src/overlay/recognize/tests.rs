@@ -361,6 +361,10 @@ fn what_can_be_tried_again_returns_to_no_selection() {
             d.late = 0;
             d.drag();
             d.turn();
+            if late != 0 {
+                // On a busy computer its thread may not have come so far yet.
+                d.until(|d| d.calls() == tries);
+            }
             d.late = late;
             d.until(|d| d.notices.len() == tries);
             assert_eq!(d.notices[tries - 1], notice);
@@ -441,14 +445,17 @@ fn another_desktop_holds_back_the_start_and_the_result() {
 
 #[test]
 fn without_a_language_there_is_no_capture() {
-    for tags in [Some(&[][..]), None] {
+    for (tags, notice) in [
+        (Some(&[][..]), Notice::OcrNoLanguage),
+        (None, Notice::OcrUnavailable),
+    ] {
         let mut d = Desk::new(Fake {
             tags,
             preferred: None,
             ..Fake::default()
         });
         assert!(!d.open(Selection::Toolbar));
-        assert_eq!(d.notices, [Notice::OcrNoLanguage]);
+        assert_eq!(d.notices, [notice]);
     }
 }
 

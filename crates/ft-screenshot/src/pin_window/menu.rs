@@ -84,7 +84,6 @@ fn native_flags_and_dispatch() {
     let items = menu_items(
         true,
         MenuOptions {
-            save_as_recovery: true,
             extensions: &[MenuExtension {
                 id: 0,
                 label: ft_common::lang::Text::same("OCR"),

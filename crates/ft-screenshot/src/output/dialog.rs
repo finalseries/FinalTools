@@ -1,6 +1,6 @@
 //! Resolve one save using a frozen settings snapshot and the last successful
 //! directory of this host session. The picker never receives image data.
-use super::{failure, Cancellation, Error, Image, Save};
+use super::{Cancellation, Disk, Error, Image, Save};
 use ft_shot_core::{
     notice::{FileName, Notice, SaveError},
     output::{LocalTime, NameSource, SaveName},
@@ -15,7 +15,7 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-/// SaveAs is the one-off recovery action after a failed automatic save.
+/// SaveAs opens the dialog whatever the settings say.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Save,
@@ -23,7 +23,8 @@ pub enum Action {
 }
 
 pub struct Prompt<'a> {
-    pub folder: &'a Path,
+    /// Where to begin. None leaves that to Windows.
+    pub folder: Option<&'a Path>,
     pub format: Format,
     pub name: &'a str,
     time: LocalTime,
@@ -59,7 +60,7 @@ pub struct Saved {
     pub file_name: FileName,
 }
 
-fn local_folder(path: &Path) -> Result<SaveFolder, Error> {
+fn save_folder(path: &Path) -> Result<SaveFolder, Error> {
     let path = path.to_str().ok_or(Error::Failed(SaveError::Write))?;
     if path.encode_utf16().count() >= 32_768 {
         return Err(Error::Failed(SaveError::PathTooLong));
@@ -68,34 +69,44 @@ fn local_folder(path: &Path) -> Result<SaveFolder, Error> {
 }
 
 // Walk only missing components, never switch drives or create directories
-// while choosing a location. Unavailable roots and denied access are errors.
-fn initial_folder(path: &Path) -> Result<&Path, Error> {
-    local_folder(path)?;
+// while choosing a location. None for unavailable roots and denied access.
+fn usable(path: &Path) -> Option<&Path> {
+    save_folder(path).ok()?;
     for candidate in path.ancestors() {
         match fs::read_dir(candidate) {
-            Ok(_) => return Ok(candidate),
+            Ok(_) => return Some(candidate),
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(failure(&e, SaveError::Write)),
+            Err(_) => return None,
         }
     }
-    Err(Error::Failed(SaveError::Write))
+    None
+}
+
+/// SC-EDGE-302: a drive that is gone must not keep the dialog from opening.
+fn initial_folder(wanted: &Path, pictures: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(folder) = usable(wanted) {
+        return Some(folder.to_owned());
+    }
+    usable(&pictures()?).map(Path::to_owned)
 }
 
 impl Destination {
     /// Capture callers supply the Run snapshot. Pin callers obtain fresh
     /// settings at the start of each save, before showing the dialog.
+    /// `pictures` is where that begins if the folder cannot be used.
     pub fn choose(
         settings: &SaveOptions,
         previous: Option<&SaveFolder>,
         action: Action,
         time: LocalTime,
+        pictures: impl FnOnce() -> Option<PathBuf>,
         pick: impl FnOnce(&Prompt<'_>) -> Result<Option<Choice>, SaveError>,
     ) -> Result<Self, Error> {
         let name = SaveName::resolve(NameSource::Default(time), settings.format)
             .map_err(|_| Error::Failed(SaveError::Write))?;
         let quality = settings.quality;
         if action == Action::Save && settings.save_mode == SaveMode::Automatic {
-            let folder = local_folder(Path::new(&settings.folder))?;
+            let folder = save_folder(Path::new(&settings.folder))?;
             return Ok(Self {
                 folder,
                 mode: SaveMode::Automatic,
@@ -103,10 +114,10 @@ impl Destination {
                 quality,
             });
         }
+        let wanted = previous.map_or(settings.folder.as_str(), SaveFolder::path);
+        let folder = initial_folder(Path::new(wanted), pictures);
         let prompt = Prompt {
-            folder: initial_folder(Path::new(
-                previous.map_or(settings.folder.as_str(), SaveFolder::path),
-            ))?,
+            folder: folder.as_deref(),
             format: settings.format,
             name: name.leaf(),
             time,
@@ -115,7 +126,7 @@ impl Destination {
             .map_err(Error::Failed)?
             .ok_or(Error::Cancelled)?;
         let invalid = || Error::Failed(SaveError::Write);
-        let folder = local_folder(choice.path.parent().ok_or_else(invalid)?)?;
+        let folder = save_folder(choice.path.parent().ok_or_else(invalid)?)?;
         let leaf = choice
             .path
             .file_name()
@@ -131,8 +142,14 @@ impl Destination {
         })
     }
 
-    pub fn write(self, image: Image<'_>, cancel: &Cancellation) -> Result<Saved, Error> {
+    pub fn write(
+        self,
+        image: Image<'_>,
+        cancel: &Cancellation,
+        disk: &dyn Disk,
+    ) -> Result<Saved, Error> {
         let file_name = Save {
+            disk,
             image,
             folder: Path::new(self.folder.path()),
             mode: self.mode,

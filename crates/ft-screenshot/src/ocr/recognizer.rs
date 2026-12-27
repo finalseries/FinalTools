@@ -1,22 +1,23 @@
 //! Runs recognitions beside the UI thread (SC-REQ-803/804, SC-EDGE-802–805,
-//! 808). The UI thread never waits for a running engine.
-use super::engine::{Engine, Failure, Picture, Stop};
+//! 808, 813). The UI thread never waits for a running engine.
+use super::engine::{Engine, Failure, Installed, Picture, Stop};
 use ft_shot_core::{
     notice::Notice,
     ocr::{choose, JobId, Jobs, Languages, Page, Source, TIMEOUT},
 };
 use std::{
+    cell::Cell,
     collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex, MutexGuard,
+        mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
+        Arc, Mutex, MutexGuard,
     },
     thread,
     time::Duration,
 };
 
 /// Longest wait for the installed languages. Measured cold: about 5 ms.
-pub(super) const LOOKUP: Duration = Duration::from_millis(300);
+pub(super) const LOOKUP: Duration = Duration::from_secs(1);
 /// Engines that ignore the request to stop keep their picture. Beyond this
 /// many, a new recognition fails instead of taking more memory.
 const STUCK: usize = 4;
@@ -78,7 +79,8 @@ pub struct Recognizer {
     threads: Vec<(JobId, Arc<Stop>)>,
     /// Threads hold it weakly: once this is gone, no text is kept for anyone.
     outbox: Arc<Outbox>,
-    looking: Arc<AtomicBool>,
+    /// A lookup that did not answer in time. There is one at most.
+    looking: Cell<Option<Receiver<Option<Installed>>>>,
     /// `LOOKUP`, except in tests that are not about it.
     pub(super) lookup: Duration,
 }
@@ -98,7 +100,7 @@ impl Recognizer {
             jobs: Jobs::default(),
             threads: Vec::new(),
             outbox: Arc::default(),
-            looking: Arc::default(),
+            looking: Cell::default(),
             lookup: LOOKUP,
         }
     }
@@ -106,7 +108,7 @@ impl Recognizer {
     /// Call before anything becomes visible. None after a notice that says why.
     pub fn prepare(&self, stored: Option<&str>, notify: &mut dyn FnMut(Notice)) -> Option<Ready> {
         let Some(installed) = self.look_up() else {
-            notify(Notice::OcrNoLanguage);
+            notify(Notice::OcrUnavailable);
             return None;
         };
         let tags: Vec<_> = installed.languages.iter().map(|l| l.tag.as_str()).collect();
@@ -126,24 +128,38 @@ impl Recognizer {
         })
     }
 
-    fn look_up(&self) -> Option<super::engine::Installed> {
-        // One lookup at a time, so a stuck system call holds one thread at most.
-        if self.looking.swap(true, Ordering::AcqRel) {
-            return None;
+    /// None if it failed or is not done yet. The next call then waits for the
+    /// one still running, so a stuck system call holds one thread at most.
+    fn look_up(&self) -> Option<Installed> {
+        let mut running = self.looking.take();
+        match running.as_ref().map(Receiver::try_recv) {
+            Some(Ok(Some(installed))) => return Some(installed),
+            Some(Err(TryRecvError::Empty)) => (),
+            // It failed after the last call had given up on it.
+            _ => running = None,
         }
+        let rx = match running {
+            Some(rx) => rx,
+            None => self.ask()?,
+        };
+        match rx.recv_timeout(self.lookup) {
+            Ok(installed) => installed,
+            Err(RecvTimeoutError::Timeout) => {
+                self.looking.set(Some(rx));
+                None
+            }
+            Err(RecvTimeoutError::Disconnected) => None,
+        }
+    }
+
+    fn ask(&self) -> Option<Receiver<Option<Installed>>> {
         let (tx, rx) = mpsc::channel();
-        let (engine, looking) = (self.engine.clone(), self.looking.clone());
-        let spawned = thread::Builder::new()
+        let engine = self.engine.clone();
+        thread::Builder::new()
             .name("shot-languages".into())
-            .spawn(move || {
-                let installed = engine.installed();
-                looking.store(false, Ordering::Release);
-                let _ = tx.send(installed);
-            });
-        if spawned.is_err() {
-            self.looking.store(false, Ordering::Release);
-        }
-        rx.recv_timeout(self.lookup).ok()?
+            .spawn(move || tx.send(engine.installed()))
+            .ok()?;
+        Some(rx)
     }
 
     /// False if this source is already being recognised (SC-EDGE-808).
