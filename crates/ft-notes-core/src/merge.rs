@@ -155,16 +155,17 @@ fn unmark_single(lines: &mut [Line]) {
 }
 
 /// REQ-1155: the lines that were chosen in different ways on the two sides, with the id they carry. All of them stay, and
-/// the choice is to be made once more. A side that has not chosen yet goes along with the other.
+/// the choice is to be made once more. A side that has not chosen yet goes along with the other, but for a line that it changed
+/// and the other dropped: that is another text than the one that was not chosen, and is to be chosen from with those that were.
 fn chosen_differently(base: &[Line], local: &[Line], site: &[Line]) -> HashMap<LineId, LineId> {
     let groups = rivals(base);
     if groups.is_empty() {
         return HashMap::new();
     }
-    let carried = |lines: &[Line]| -> HashMap<LineId, Option<LineId>> {
-        lines.iter().map(|l| (l.id, l.rival)).collect()
-    };
-    let sides = [carried(local), carried(site)];
+    fn by_id(lines: &[Line]) -> ById<'_> {
+        lines.iter().map(|l| (l.id, l)).collect()
+    }
+    let (had, sides) = (by_id(base), [by_id(local), by_id(site)]);
     let mut again = HashMap::new();
     for (group, lines) in groups {
         let [l, s] = sides.each_ref().map(|side| {
@@ -172,21 +173,33 @@ fn chosen_differently(base: &[Line], local: &[Line], site: &[Line]) -> HashMap<L
             kept.copied().collect::<Vec<_>>()
         });
         // Of those the group had: one that is left can have new rivals by now, and was chosen all the same.
-        let open = |kept: &[LineId], side: &HashMap<LineId, Option<LineId>>| {
-            let mark = kept.first().and_then(|id| side[id]);
-            kept.len() > 1 && mark.is_some() && kept.iter().all(|id| side[id] == mark)
+        let open = |kept: &[LineId], side: &ById<'_>| {
+            let mark = kept.first().and_then(|id| side[id].rival);
+            kept.len() > 1 && mark.is_some() && kept.iter().all(|id| side[id].rival == mark)
         };
         let within = |a: &[LineId], b: &[LineId]| a.iter().all(|id| b.contains(id));
-        let agreed = match (open(&l, &sides[0]), open(&s, &sides[1])) {
-            // Neither chose yet: what one deleted goes, as other lines do. But not all of them, one side's by the other.
-            (true, true) => l.iter().any(|id| s.contains(id)),
-            (true, false) => within(&s, &l),
-            (false, true) => within(&l, &s),
-            (false, false) => l == s,
+        // What stays when the first chose, and the second changed what the first dropped.
+        let changed = |chosen: &[LineId], open: &[LineId], side: &ById<'_>| -> Vec<LineId> {
+            let dropped = open.iter().filter(|id| !chosen.contains(id));
+            let mut new: Vec<LineId> = dropped
+                .filter(|id| side[id].body != had[id].body)
+                .copied()
+                .collect();
+            if !new.is_empty() {
+                new.extend(chosen);
+            }
+            new
         };
-        if !agreed {
-            again.extend(l.into_iter().chain(s).map(|id| (id, group)));
-        }
+        let every = || l.iter().chain(&s).copied().collect::<Vec<_>>();
+        let once_more = match (open(&l, &sides[0]), open(&s, &sides[1])) {
+            // Neither chose yet: what one deleted goes, as other lines do. But not all of them, one side's by the other.
+            (true, true) if l.iter().any(|id| s.contains(id)) => Vec::new(),
+            (true, false) if within(&s, &l) => changed(&s, &l, &sides[0]),
+            (false, true) if within(&l, &s) => changed(&l, &s, &sides[1]),
+            (false, false) if l == s => Vec::new(),
+            _ => every(),
+        };
+        again.extend(once_more.into_iter().map(|id| (id, group)));
     }
     again
 }
@@ -555,29 +568,27 @@ fn merge_order<I: Copy + Eq + Hash>(
     let moved_here = moved(base, local);
     let index = places(&all);
     let mut gaps: Vec<Vec<I>> = vec![Vec::new(); all.len() + 1];
-    // For each place between the shared lines: how far it is filled, and whether the site's lines can still be passed there.
+    // For each place between the shared lines, how far it is filled.
     let first = |at: usize| {
         at.checked_sub(1)
             .map_or(0, |before| index[&shared[before]] + 1)
     };
-    let starts = (0..=shared.len()).map(|at| (first(at), true));
-    let mut filled: Vec<(usize, bool)> = starts.collect();
+    let mut filled: Vec<usize> = (0..=shared.len()).map(first).collect();
     for (id, at) in &own_places(&shared, local, false) {
-        let (mut gap, mut passes) = filled[at.to_owned()];
+        let mut gap = filled[*at];
         let place = had.get(id).filter(|_| !moved_here.contains(id));
         while let Some(next) = all.get(gap).filter(|next| !of_local.contains(next)) {
-            // Not between what the site has added. After one that only this computer has there is nothing of it to pass.
-            let new = passes && !had.contains_key(next);
+            // Not between what the site has added.
+            let new = !had.contains_key(next);
             // Two that were each deleted on one side stand as they did.
             let was = had.get(next).filter(|_| !moved_there.contains(next));
             let older = was.zip(place).is_some_and(|(was, place)| was < place);
             if !new && !older {
                 break;
             }
-            passes = true;
             gap += 1;
         }
-        filled[*at] = (gap, false);
+        filled[*at] = gap;
         gaps[gap].push(*id);
     }
     fill(all, gaps)

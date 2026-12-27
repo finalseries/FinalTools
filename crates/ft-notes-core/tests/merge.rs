@@ -294,13 +294,15 @@ fn k_1121_one_line_with_two_new_texts() {
     let mut other = both.clone();
     other[3] = line(other[3].id, "yy");
     assert_eq!(shown(&merged(&both, &other, &chosen)), ["x", "乙版", "yy"]);
-    // The one that was not chosen was changed there: it stays.
+    // The one that was not chosen was changed there: it stays, to be chosen from once more.
     other[1] = Line {
         rival: other[1].rival,
         ..line(other[1].id, "甲版改")
     };
     let kept = shown(&merged(&both, &other, &chosen));
-    assert_eq!(kept, ["x", "甲版改", "乙版", "yy"]);
+    assert_eq!(kept, ["x", "!甲版改", "!乙版", "yy"]);
+    let kept = shown(&merged(&both, &chosen, &other));
+    assert_eq!(kept, ["x", "!甲版改", "!乙版", "yy"]);
     // A third text goes with the two.
     let third = Line {
         rival: both[1].rival,
@@ -413,29 +415,37 @@ fn k_1132_chosen_differently_on_two_computers() {
         ..line(site[1].id, "[x] 丙版")
     };
     assert_eq!(shown(&merged(&both, &local, &site)), ["x", "[x] 丙版", "y"]);
-    // Deleting the other one is the choice, whether the mark was taken away or not.
+    // Deleting the other one is the choice, whether the mark was taken away or not. New words of that one are to be chosen from.
     let mut deleted = both.clone();
     deleted.remove(2);
-    for (local, site) in [(&deleted, &same(2)), (&same(2), &deleted)] {
-        assert_eq!(
-            texts(&merged(&both, local, site)),
-            ["x", "y", "丙版", "甲版"]
-        );
+    let mut chosen = deleted.clone();
+    chosen[1].rival = None;
+    for mine in [&deleted, &chosen] {
+        for (local, site) in [(mine, &both), (&both, mine)] {
+            assert_eq!(texts(&merged(&both, local, site)), texts(&chosen));
+        }
+        for (local, site) in [(mine, &same(2)), (&same(2), mine)] {
+            assert_eq!(
+                texts(&merged(&both, local, site)),
+                ["!丙版", "!甲版", "x", "y"]
+            );
+        }
     }
     // One side chose the one that the other made the second one the same as.
     for (local, site) in [(&first, &double), (&double, &first)] {
         assert_eq!(shown(&merged(&both, local, site)), ["x", "甲版", "y"]);
     }
-    // One of three is chosen, the other two are changed there. When the chosen one is changed on both sides after that, its
-    // two texts are no choice between four.
+    // One of three is chosen, the other two are changed there: all three are to be chosen from. When one is taken out of that and
+    // changed on both sides afterwards, its two texts are no choice between four.
     let mut had = note(&[(1, "甲"), (2, "乙"), (3, "丙")]);
     had.iter_mut()
         .for_each(|l| l.rival = Some(LineId(1u128.to_be_bytes())));
     let mark = had[0].rival;
     let mut there = note(&[(1, "甲"), (2, "乙改"), (3, "丙改")]);
     there.iter_mut().for_each(|l| l.rival = mark);
-    let one = merged(&had, &note(&[(1, "甲")]), &there);
-    assert_eq!(shown(&one), ["甲", "!乙改", "!丙改"]);
+    let mut one = merged(&had, &note(&[(1, "甲")]), &there);
+    assert_eq!(shown(&one), ["!甲", "!乙改", "!丙改"]);
+    one[0].rival = None;
     let with = |text: &str| {
         let mut lines = one.clone();
         lines[0] = line(one[0].id, text);
@@ -1427,6 +1437,20 @@ fn check(base: &[Line], local: &[Line], site: &[Line], out: &[Line], moves: bool
     }
     let ids = |lines: &[Line]| lines.iter().map(|l| l.id).collect::<Vec<_>>();
     assert!(!askew(&ids(out), [&ids(local), &ids(site)]), "askew");
+    for line in base {
+        if find(local, line.id).is_none() && find(site, line.id).is_none() {
+            assert!(find(out, line.id).is_none());
+        }
+    }
+    // Where neither side moved a line that is left, each finds its own order again. What was dropped does not count.
+    let left = |ids: Vec<LineId>| -> Vec<LineId> {
+        let there = |id: &LineId| find(out, *id).is_some();
+        ids.into_iter().filter(there).collect()
+    };
+    let as_before = |side| left(of(base, side)) == left(of(side, base));
+    let agree = left(of(local, site)) == left(of(site, local));
+    // The same when nobody moved a line at all.
+    let keeps = !moves || agree || (!base.is_empty() && as_before(local) && as_before(site));
     for (side, other) in [(local, site), (site, local)] {
         for line in side {
             let old = find(base, line.id);
@@ -1453,20 +1477,7 @@ fn check(base: &[Line], local: &[Line], site: &[Line], out: &[Line], moves: bool
                 assert!(find(out, line.id).is_none(), "a deleted line came back");
             }
         }
-        for line in base {
-            if find(local, line.id).is_none() && find(site, line.id).is_none() {
-                assert!(find(out, line.id).is_none());
-            }
-        }
-        // Where neither side moved a line that is left, each finds its own order again. What was dropped does not count.
-        let left = |ids: Vec<LineId>| -> Vec<LineId> {
-            let there = |id: &LineId| find(out, *id).is_some();
-            ids.into_iter().filter(there).collect()
-        };
-        let as_before = |side| left(of(base, side)) == left(of(side, base));
-        let agree = left(of(local, site)) == left(of(site, local));
-        // The same when nobody moved a line at all.
-        if !moves || agree || (!base.is_empty() && as_before(local) && as_before(site)) {
+        if keeps {
             assert_eq!(of(out, side), of(side, out), "the order of a side");
         }
     }
@@ -1918,6 +1929,29 @@ fn random_rivals_are_the_same_from_both_sides() {
                     && on_both(group)
                 {
                     assert!(find(&one, l.id).is_none(), "seed {seed}: came back");
+                }
+            }
+            // One side chose, and the other changed what it dropped: that is to be chosen from with what was chosen.
+            for (chose, side) in [(&a, &b), (&b, &a)] {
+                for l in &base {
+                    let Some(group) = l.rival else { continue };
+                    let new = find(side, l.id).is_some_and(|new| new.body != l.body);
+                    if !new
+                        || find(chose, l.id).is_some()
+                        || !open(side, group)
+                        || open(chose, group)
+                    {
+                        continue;
+                    }
+                    let Some(new) = find(&one, l.id) else {
+                        continue;
+                    };
+                    let kept = base.iter().filter(|k| k.rival == Some(group));
+                    let kept = kept.filter(|k| find(chose, k.id).is_some());
+                    for k in kept.filter_map(|k| find(&one, k.id)) {
+                        assert!(new.rival.is_some(), "seed {seed}: not marked");
+                        assert_eq!(new.rival, k.rival, "seed {seed}: marked apart");
+                    }
                 }
             }
             // What was written is there.

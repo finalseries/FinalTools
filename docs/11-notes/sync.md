@@ -27,7 +27,7 @@ changed in different ways is the site's, but words are never dropped for it.
 | Words, kind and tick of a line | each looked at alone (REQ-1154) |
 | Both gave a line other words | the site's words stay in the line, this computer's go under it in a new line. Both carry one id in `rival` (REQ-1155) |
 | One of the two has no words left | the words stay, and there is nothing to choose between |
-| A line of the two is deleted, or the mark is taken away | that is the choice. A mark on one line alone means nothing. A choice does not count for a text that came after it: that one stays marked |
+| A line of the two is deleted, or the mark is taken away | that is the choice. A mark on one line alone means nothing. A choice does not count for a text that came after it: that one stays marked. When the line that was dropped was changed on the other side, it stays and is marked again together with what was chosen |
 | Other choices on two computers | all the lines that one of them kept, marked again, also when one of these has a new rival by now |
 | Of three or more, each side deleted another one and has not chosen yet | those are gone, as long as one is left that both have |
 | Two of a group have the same text | one of them stays: the one that was chosen, or else the site's. Two that were both kept on purpose stay |
