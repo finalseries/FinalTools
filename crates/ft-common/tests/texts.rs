@@ -215,6 +215,8 @@ fn one_sided(source: &str, alone: bool) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     // Up to here the literals are values of a Chinese text, whose English has its own.
     let mut values = 0;
+    // The brackets of the English of such texts: every value in them is a part of it.
+    let mut english_in = Vec::new();
     for (i, l) in all.iter().enumerate() {
         let next = all.get(i + 1).filter(|_| l.after == ",");
         // The same in both languages, so it is the English too.
@@ -231,10 +233,12 @@ fn one_sided(source: &str, alone: bool) -> Vec<(usize, String)> {
             let en = (i + 1..all.len()).find(|n| all[*n].call() == l.call() && all[*n].before.ends_with("en:("));
             // One within the Chinese of another ends before that does.
             values = values.max(en.unwrap_or(0));
+            english_in.extend(en.and_then(|n| all[n].within.last()));
             (true, en.map(|n| &all[n]))
         } else {
             let row = next.filter(|e| l.before.ends_with(',') && e.after.starts_with(';'));
-            (row.is_some() || !(alone || i < values), row)
+            let in_english = l.within.iter().any(|b| english_in.contains(b));
+            (row.is_some() || in_english || !(alone || i < values), row)
         };
         let blank = |s: &str| s.trim().is_empty();
         let whole = match english {
@@ -311,6 +315,7 @@ fn a_name_may_stand_alone_but_a_text_beside_it_may_not() {
     let lines = |s: &str| one_sided(s, true).into_iter().map(|(line, _)| line).collect::<Vec<_>>();
     assert_eq!(lines("names: &[\"一\", \"二\"],\ndisplay: Text::new(\"一\", \"one\"),"), [0; 0]);
     assert_eq!(lines("names: &[\"一\"],\ndisplay: Text::new(\"一\", \"二\"),"), [2]);
+    assert_eq!(lines("names: &[\"一\"],\ntrf!(zh: (\"{}\", \"一\"), en: (\"{}\", \"二\")),\n\"三\""), [2], "a value in the English");
     assert_eq!(lines("names: &[\"一\"],\ntr![\"一\", \"二\"],\ntr! { \"一\", \"二\" }"), [2, 3]);
     assert_eq!(lines("names: &[\"一\"],\ndisplay: Text::same(\"一\"),\ndisplay: Text::same(\"TinyImg\"),"), [2]);
 }

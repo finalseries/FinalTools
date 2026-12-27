@@ -179,14 +179,18 @@ macro_rules! tr {
 }
 
 /// `tr!` for a text with values in it: `trf!("第 {n} 项", "Item {n}")`. Values after the two texts go to both; where
-/// the languages need different ones, `trf!(zh: ("{n} 项"), en: ("{}", count(n, "item", "items")))`.
+/// the languages need different ones, `trf!(zh: ("{n} 项"), en: ("{}", count(n, "item", "items")))`. The values are read in
+/// the language of the text too, whatever another thread sets meanwhile.
 #[macro_export]
 macro_rules! trf {
     (zh: ($($zh:tt)*), en: ($($en:tt)*) $(,)?) => {
-        $crate::tr!(format!($($zh)*), format!($($en)*))
+        match $crate::lang::current() {
+            $crate::lang::Lang::Zh => $crate::lang::with($crate::lang::Lang::Zh, || format!($($zh)*)),
+            $crate::lang::Lang::En => $crate::lang::with($crate::lang::Lang::En, || format!($($en)*)),
+        }
     };
     ($zh:literal, $en:literal $(, $($arg:tt)*)?) => {
-        $crate::tr!(format!($zh $(, $($arg)*)?), format!($en $(, $($arg)*)?))
+        $crate::trf!(zh: ($zh $(, $($arg)*)?), en: ($en $(, $($arg)*)?))
     };
 }
 
@@ -205,6 +209,15 @@ mod tests {
         assert_eq!(with(Lang::En, all), ("Hello", "Hello".into(), "one", "“x” 2".into()));
         assert_eq!(current(), Lang::Zh, "`with` ends with its closure");
         assert_eq!((gap(), with(Lang::En, gap)), ("", " "));
+    }
+
+    #[test]
+    fn a_text_and_the_values_in_it_are_in_one_language() {
+        // Fixed for this thread while the values are read, so a `set` on another one does not reach them.
+        let fixed = || HERE.with(Cell::get);
+        assert_eq!(fixed(), None);
+        assert_eq!(trf!("{:?}", "{:?}", fixed()), "Some(Zh)");
+        assert_eq!(with(Lang::En, || trf!(zh: ("{:?}", fixed()), en: ("{:?}", fixed()))), "Some(En)");
     }
 
     #[test]

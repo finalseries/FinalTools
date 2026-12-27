@@ -24,7 +24,7 @@ use crate::name::IndexedName;
 use crate::placement::{dragged, pins_across, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES, WIDTH_DIP};
 use crate::search::{ranked, search, search_content, search_named, ContentItem, NamedItem, Ranked, SearchSet};
 use crate::settings::{Hotkey, InputRetention, PinLook, Settings};
-use ft_common::lang::{current, with, Lang};
+use ft_common::lang::{current, with, Lang, Text};
 use ft_common::summon::SummonPosition;
 use crate::text::Query;
 use crate::user::{UserData, UserItem};
@@ -978,6 +978,10 @@ pub struct Session {
     pin_look: PinLook,
     /// The named actions this build runs, with their lookup names.
     named: Vec<Arc<NamedItem<Source>>>,
+    /// The language `named` shows in.
+    lang: Lang,
+    /// What 截图 is called while an extension has its place.
+    screenshot_name: Option<Text>,
     /// What a pin of a plug-in stands for; no name search finds one here.
     plugins: Vec<Extension>,
     asking: Option<Asking>,
@@ -1043,12 +1047,10 @@ enum PickId {
     Note([u8; 16]),
 }
 
-/// The named actions a session can find, with their lookup names indexed once per process for each language they
-/// show in: they never change.
-fn named_items() -> &'static [Arc<NamedItem<Source>>] {
+/// The named actions a session can find as they show in `lang`, with their lookup names indexed once per process: they
+/// never change.
+fn named_items(lang: Lang) -> &'static [Arc<NamedItem<Source>>] {
     static ITEMS: [OnceLock<Vec<Arc<NamedItem<Source>>>>; 2] = [const { OnceLock::new() }; 2];
-    // The language is read once: it may change on another thread meanwhile.
-    let lang = current();
     ITEMS[usize::from(lang == Lang::En)].get_or_init(|| with(lang, || NAMED.iter().filter(|r| route(r.action).is_some()).map(|r| {
         let NamedItem { action, key, names } = NamedItem::new(r.action);
         Arc::new(NamedItem { action: Source::Builtin(action), key, names })
@@ -1067,6 +1069,7 @@ impl Session {
     }
 
     fn build(settings: Settings, user: UserData, monitors: Vec<MonitorInfo>, actions: ActionSettings) -> Session {
+        let lang = current();
         let catalog = Arc::new(CatalogSnapshot::default());
         let missing = HashSet::new();
         let set = SearchSet::new(&catalog, &user, &missing);
@@ -1090,7 +1093,9 @@ impl Session {
             actions,
             disabled: BTreeSet::new(),
             pin_look: PinLook::default(),
-            named: named_items().to_vec(),
+            named: named_items(lang).to_vec(),
+            lang,
+            screenshot_name: None,
             plugins: Vec::new(),
             asking: None,
             swallow_release: false,
@@ -1110,17 +1115,37 @@ impl Session {
 
     /// Replace the host's entire source. Keep pins and history for absent keys, but
     /// drop stale selections and menus, including a press awaiting mouse release.
-    pub fn replace_extensions(&mut self, extensions: impl IntoIterator<Item = Extension>, screenshot_name: Option<&str>) {
-        self.named = named_items().to_vec();
-        if let Some(name) = screenshot_name {
-            if let Some(item) = self.named.iter_mut().find(|i| matches!(i.action, Source::Builtin(Named::Screenshot))) {
-                Arc::make_mut(item).names.insert(0, IndexedName::new(name));
-            }
-        }
+    pub fn replace_extensions(&mut self, extensions: impl IntoIterator<Item = Extension>, screenshot_name: Option<Text>) {
+        self.screenshot_name = screenshot_name;
+        self.show_builtins_in(current());
         self.named.extend(extensions.into_iter().map(|e| {
             let names = std::iter::once(&*e.display).chain(e.aliases.iter().copied()).map(IndexedName::new).collect();
             Arc::new(NamedItem { key: e.key.clone(), action: Source::Extension(e), names })
         }));
+        self.replaced();
+    }
+
+    /// Only the built-in actions, as they show in `lang`.
+    fn show_builtins_in(&mut self, lang: Lang) {
+        self.lang = lang;
+        self.named = named_items(lang).to_vec();
+        if let Some(name) = self.screenshot_name {
+            if let Some(item) = self.named.iter_mut().find(|i| matches!(i.action, Source::Builtin(Named::Screenshot))) {
+                Arc::make_mut(item).names.insert(0, with(lang, || IndexedName::new(name.s())));
+            }
+        }
+    }
+
+    /// 04's REQ-442: after a change of the language the built-in actions show in the new one, and are still found by
+    /// every name. What the host registered keeps the names it was given until the host replaces it.
+    fn follow_language(&mut self) {
+        let lang = current();
+        if self.lang == lang {
+            return;
+        }
+        let extensions: Vec<_> = self.named.drain(..).filter(|i| !matches!(i.action, Source::Builtin(_))).collect();
+        self.show_builtins_in(lang);
+        self.named.extend(extensions);
         self.replaced();
     }
 
@@ -1170,8 +1195,7 @@ impl Session {
     }
 
     pub fn named_display(&self, n: Named) -> &str {
-        self.named.iter().find(|i| matches!(i.action, Source::Builtin(b) if b == n))
-            .map_or(n.row().display.s(), |i| &i.names[0].display)
+        self.screenshot_name.filter(|_| n == Named::Screenshot).unwrap_or(n.row().display).s()
     }
 
     fn extension(&self, key: &EntryKey) -> Option<&Extension> {
@@ -1419,6 +1443,7 @@ impl Session {
 
     /// `now_ms` is a monotonic clock in milliseconds.
     pub fn handle(&mut self, now_ms: u64, event: Event) -> Vec<Effect> {
+        self.follow_language();
         let out = self.act(now_ms, event);
         self.stamp_pins();
         out
