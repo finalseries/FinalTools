@@ -2,6 +2,7 @@
 //! something is added, and where the user has to go back to when it is lost.
 use super::bar::{filled, px, rounded, sized};
 use crate::annotate_win::gdi_text;
+use ft_common::tr;
 use ft_screenshot::glass::{Canvas, Rect, Rgb, WHITE};
 use ft_shot_core::{
     notice::Notice,
@@ -125,7 +126,11 @@ impl Place {
         let edge = if lost { (2.4, 1.) } else { (1.2, 0.3) };
         canvas.outline(whole, radius, edge.0 * scale, color, edge.1);
         if lost {
-            let mask = gdi_text::label("滚回这里", (13. * scale + 0.5) as u32, true)?;
+            let mask = gdi_text::label(
+                tr!("滚回这里", "Scroll back to here"),
+                (13. * scale + 0.5) as u32,
+                true,
+            )?;
             let end = (pad + rows) as f32;
             let line = 3. * scale;
             canvas.fill(

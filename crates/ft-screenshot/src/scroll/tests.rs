@@ -95,6 +95,12 @@ fn the_bar_shows_every_text_beside_its_buttons() {
     let _guard = crate::pin_window::NATIVE_TEST
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    use ft_common::lang::{with, Lang};
+    with(Lang::Zh, every_text_is_beside_the_buttons);
+    with(Lang::En, every_text_is_beside_the_buttons);
+}
+
+fn every_text_is_beside_the_buttons() {
     for dpi in [96, 120, 144, 192] {
         let p = a_place(dpi);
         let width = p.rect.width() as usize;

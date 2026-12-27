@@ -26,6 +26,7 @@ const CRATES: &[&str] = &[
     "ft-plugin-host",
     "ft-plugin-store",
     "ft-prefs-core",
+    "ft-screenshot",
     "ft-shot-core",
     "ft-ui",
     "ft-update-core",
@@ -48,6 +49,9 @@ const NOT_SHOWN: &[&str] = &[
     "ft-launcher-win/src/app/plugins/amount.rs",
     "ft-launcher-win/src/app/plugins/mock.rs",
     "ft-launcher-win/src/app/shot/launcher.rs",
+    "ft-screenshot/src/acceptance.rs",
+    "ft-screenshot/src/acceptance/ocr.rs",
+    "ft-screenshot/src/ocr/fake.rs",
 ];
 
 /// 04's REQ-442 has these the same in both languages: the names of files.
