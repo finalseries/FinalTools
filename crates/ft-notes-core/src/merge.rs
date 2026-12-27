@@ -8,7 +8,7 @@
 //! Nothing here asks what the time is or who is asking: the same three versions always give the same result, but for the ids of
 //! new lines.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 
 use crate::library::Folder;
@@ -537,56 +537,106 @@ fn merge_order<I: Copy + Eq + Hash>(
         |ids: &[I]| -> Vec<I> { ids.iter().filter(|id| kept.contains(id)).copied().collect() };
     let (base, local, site) = (&left(base), &left(local), &left(site));
     let places: HashMap<I, usize> = base.iter().enumerate().map(|(at, id)| (*id, at)).collect();
-    let of_site: HashSet<I> = site.iter().copied().collect();
+    let there: HashMap<I, usize> = site.iter().enumerate().map(|(at, id)| (*id, at)).collect();
     let of_local: HashSet<I> = local.iter().copied().collect();
     let moved_there = moved(base, site);
     // What the site moved stands as it is there. So what counts here is only how the others stand to each other: to have two
     // lines the other way round, one side can have moved the one and the other side the other.
     let others = local.iter().filter(|id| !moved_there.contains(id));
-    let moved_here = moved(base, &others.copied().collect::<Vec<_>>());
+    let others: Vec<I> = others.copied().collect();
+    let moved_here = moved(base, &others);
+    let both: Vec<I> = others
+        .into_iter()
+        .filter(|id| there.contains_key(id))
+        .collect();
     let mut own = turned(local, site);
-    own.retain(|id| moved_here.contains(id));
-    own.extend(local.iter().filter(|id| !of_site.contains(id)));
+    let moved_of_both = moved(base, &both);
+    own.retain(|id| moved_of_both.contains(id));
+    own.extend(local.iter().filter(|id| !there.contains_key(id)));
 
-    // A chain, so that putting something in costs the same everywhere. `None` is before the first.
-    let mut next: HashMap<Option<I>, I> = HashMap::with_capacity(kept.len());
-    let mut last = None;
-    for id in site {
-        if !own.contains(id) {
-            next.insert(last, *id);
-            last = Some(*id);
-        }
-    }
-    let new_there = |id: &I| !places.contains_key(id) && !of_local.contains(id);
-    // Deleted here, and before `place` when both had it.
+    // The site's lines stay as they are. The others go into the gaps between them, in the order they have here: gap `n` is before
+    // the line `n` of `stay`.
+    let stay: Vec<I> = site
+        .iter()
+        .filter(|id| !own.contains(id))
+        .copied()
+        .collect();
+    let mut gaps: Vec<Vec<I>> = vec![Vec::new(); stay.len() + 1];
+    let index: HashMap<I, usize> = stay.iter().enumerate().map(|(at, id)| (*id, at)).collect();
+    // Of the lines that both have and that stay, by their place on the site: which gap is before each. First those that are
+    // still to come here, then those that have been.
+    let shared = stay.iter().filter(|id| of_local.contains(id));
+    let mut to_come: BTreeMap<usize, usize> = shared.map(|id| (there[id], index[id])).collect();
+    let mut been: BTreeMap<usize, usize> = BTreeMap::new();
+    // The same of those that were put in: a gap only counts when it is after those of the lines before.
+    let mut put: BTreeMap<usize, usize> = BTreeMap::new();
+
+    // Whether this computer deleted it, and it was before `place` when both had it.
     let was_before = |id: &I, place: Option<&usize>| {
         let there = places
             .get(id)
             .filter(|_| !of_local.contains(id) && !moved_there.contains(id));
         there.zip(place).is_some_and(|(there, place)| there < place)
     };
-    let mut before = None;
+    let new_there = |id: &I| !places.contains_key(id) && !of_local.contains(id);
+    let mut gap = 0;
+    // After a line that only this computer has there is nothing new of the site to pass.
+    let mut passes = true;
     for id in local {
-        if own.contains(id) {
+        if let Some(at) = index.get(id) {
+            to_come.remove(&there[id]);
+            been.insert(there[id], *at);
+            gap = at + 1;
+            passes = true;
+            continue;
+        }
+        if let Some(place) = there.get(id) {
+            // Both have it. After the line before it here, but not before or after one that it is after or before on both sides.
+            let last = been.range(..place).next_back().map(|(_, at)| at + 1);
+            let put_before = put.range(..place).next_back().map(|(_, gap)| *gap);
+            let first = last.unwrap_or(0).max(put_before.unwrap_or(0));
+            gap = gap.max(first);
+            let only_there = |at: usize| stay.get(at).filter(|id| !of_local.contains(id));
+            if let Some((_, at)) = to_come.range(place..).next().filter(|(_, at)| **at < gap) {
+                gap = *at;
+                // Nor behind what the site has added after it.
+                while gap > first && only_there(gap - 1).is_some_and(|id| there[id] > *place) {
+                    gap -= 1;
+                }
+            }
+            // What only the site has stays before it when it is before it there.
+            while only_there(gap).is_some_and(|id| there[id] < *place) {
+                gap += 1;
+            }
+            while let Some((covered, _)) = put.range(place..).next().filter(|(_, g)| **g <= gap) {
+                let covered = *covered;
+                put.remove(&covered);
+            }
+            if put_before.is_none_or(|before| before < gap) {
+                put.insert(*place, gap);
+            }
+            passes = true;
+        } else {
             let place = places.get(id).filter(|_| !moved_here.contains(id));
-            // Not between what the site has added there. After one of this computer's own there is nothing of it to pass.
-            let mut passes = before.is_none_or(|b| !own.contains(&b));
-            while let Some(there) = next.get(&before) {
-                if !was_before(there, place) && !(passes && new_there(there)) {
+            while let Some(next) = stay.get(gap) {
+                // Two that were each deleted on one side stand as they did. And this is not put between what the site added.
+                if !was_before(next, place) && !(passes && new_there(next)) {
                     break;
                 }
                 passes = true;
-                before = Some(*there);
+                gap += 1;
             }
-            if let Some(after) = next.insert(before, *id) {
-                next.insert(Some(*id), after);
-            }
+            passes = false;
         }
-        before = Some(*id);
+        gaps[gap].push(*id);
     }
-    let first = next.get(&None).copied();
-    let order = std::iter::successors(first, |id| next.get(&Some(*id)).copied());
-    order.collect()
+    let mut gaps = gaps.into_iter();
+    let mut out: Vec<I> = gaps.next().unwrap_or_default();
+    for (id, gap) in stay.into_iter().zip(gaps) {
+        out.push(id);
+        out.extend(gap);
+    }
+    out
 }
 
 // ---- Folders ----
@@ -640,12 +690,23 @@ pub fn merge_folders(base: &[Folder], local: &[Folder], site: &[Folder]) -> Vec<
         (_, true) => 1,
         _ => 2,
     });
-    // As with the lines, the order is that of those that are left.
+    // As with the lines, the order is that of those that are left. One that became a part of another says where that one is.
+    let whole = out
+        .iter()
+        .flat_map(|f| all(f).into_iter().map(|id| (id, f.id)));
+    let whole: HashMap<FolderId, FolderId> = whole.collect();
+    let places = |ids: &[FolderId]| -> Vec<FolderId> {
+        let own = |id: &&FolderId| whole.get(id) == Some(*id) || !ids.contains(&whole[id]);
+        let mut seen = HashSet::new();
+        let ids = ids.iter().filter(own).map(|id| whole[id]);
+        ids.filter(|id| seen.insert(*id)).collect()
+    };
+    let had = places(&ids(&left(base)));
     let order = merge_order(
-        &ids(&left(base)),
-        &here,
-        &there,
-        &out.iter().map(|f| f.id).collect(),
+        &had,
+        &places(&here),
+        &places(&there),
+        &whole.values().copied().collect(),
     );
     let places: HashMap<FolderId, usize> = order.into_iter().zip(0..).collect();
     out.sort_by_key(|f| places.get(&f.id).copied());

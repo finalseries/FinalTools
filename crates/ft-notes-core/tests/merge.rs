@@ -157,6 +157,15 @@ fn req_1154_what_each_side_did_to_the_lines() {
         ),
         ["b", "s", "l", "c", "a"]
     );
+    // One that was moved here does not pass what the site has added behind it.
+    assert_eq!(
+        case(
+            &[(1, "p"), (2, "a"), (3, "b"), (4, "y"), (5, "c")],
+            &[(1, "p"), (4, "y"), (10, "l"), (2, "a"), (3, "b"), (5, "c")],
+            &[(2, "a"), (3, "b"), (1, "p"), (4, "y"), (20, "s"), (5, "c")]
+        ),
+        ["a", "b", "p", "y", "s", "l", "c"]
+    );
     // Nor does one that goes because its text is there already.
     let of = |entries: &[(u128, &str)], marks: usize| {
         let mut lines = note(entries);
@@ -799,6 +808,14 @@ fn folders_that_are_one_stay_one_whichever_side_knows_it() {
         names(&merge_folders(&had, &local, &site)),
         [(1, "甲", vec![2, 3, 5, 8, 9]), (6, "乙", vec![])]
     );
+    // One that was moved here and made a part of another there: that one is moved.
+    let had = [folder(7, "a"), folder(9, "b")];
+    let out = merge_folders(
+        &had,
+        &[folder(9, "b"), folder(7, "a")],
+        &[with(4, "a", &[7]), folder(9, "b")],
+    );
+    assert_eq!(names(&out), [(9, "b", vec![]), (4, "a", vec![7])]);
     // One that is gone for both, and a chain of three.
     assert_eq!(
         one(&[with(5, "b", &[9])], &[with(4, "a", &[9])]),
@@ -980,12 +997,22 @@ fn random_folders_by_the_rule() {
             let first = folders
                 .iter()
                 .filter_map(|f| all(f).into_iter().find(|id| left.contains(id)));
-            first.filter(|id| own(&out, id)).collect()
+            let first: Vec<FolderId> = first.collect();
+            // One that is a part of another now stands for that one, unless that one is there too.
+            let mut out_ids = Vec::new();
+            for id in &first {
+                let whole = out.iter().find(|f| holds(f, id)).unwrap().id;
+                if (whole == *id || !first.contains(&whole)) && !out_ids.contains(&whole) {
+                    out_ids.push(whole);
+                }
+            }
+            out_ids
         };
         let within = |ids: &[FolderId], of: &[FolderId]| -> Vec<FolderId> {
             ids.iter().filter(|id| of.contains(id)).copied().collect()
         };
         let [b, l, s, o] = [&base, &local, &site, &out].map(|folders| stand(folders));
+        assert!(!askew(&o, [&l, &s]), "seed {seed}: askew");
         if within(&l, &s) == within(&s, &l) {
             for side in [&l, &s] {
                 assert_eq!(within(&o, side), *side, "seed {seed}: the order of both");
@@ -1107,6 +1134,36 @@ fn edited(lines: &[Line], rng: &mut Rng, side: u64, moves: bool) -> Vec<Line> {
     e.into_lines()
 }
 
+/// Whether two lines that stand one after the other behind a third on a side are the other way round there, though the other
+/// side does not have them so.
+fn askew<I: PartialEq + Copy>(out: &[I], sides: [&[I]; 2]) -> bool {
+    // With a place before the first one.
+    let threes = |ids: &[I]| -> Vec<(Option<I>, I, I)> {
+        let mut before = None;
+        let two = ids.windows(2).map(|two| {
+            let three = (before, two[0], two[1]);
+            before = Some(two[0]);
+            three
+        });
+        two.collect()
+    };
+    let at = |side: &[I], id: &I| side.iter().position(|other| other == id);
+    let out_threes = threes(out);
+    let [a, b] = sides.map(|side| {
+        let left = side.iter().filter(|id| out.contains(id)).copied();
+        left.collect::<Vec<I>>()
+    });
+    for (side, other) in [(&a, &b), (&b, &a)] {
+        for (before, x, y) in threes(side) {
+            let so_there = at(other, &y).zip(at(other, &x)).is_some_and(|(y, x)| y < x);
+            if !so_there && out_threes.contains(&(before, y, x)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn sound(lines: &[Line]) {
     assert!(!lines.is_empty());
     let every: HashSet<LineId> = lines.iter().map(|l| l.id).collect();
@@ -1172,6 +1229,8 @@ fn check(base: &[Line], local: &[Line], site: &[Line], out: &[Line], moves: bool
             ids.into_iter().filter(there).collect()
         };
         let as_before = |side| left(of(base, side)) == left(of(side, base));
+        let ids = |lines: &[Line]| lines.iter().map(|l| l.id).collect::<Vec<_>>();
+        assert!(!askew(&ids(out), [&ids(local), &ids(site)]), "askew");
         let agree = left(of(local, site)) == left(of(site, local));
         if agree || (!base.is_empty() && as_before(local) && as_before(site)) {
             assert_eq!(of(out, side), of(side, out), "the order of a side");
@@ -1508,6 +1567,23 @@ fn random_rivals_are_the_same_from_both_sides() {
             for (still, side) in [(&a, &b), (&b, &a)] {
                 if as_before(still) {
                     assert_eq!(order(side, side), order(&one, side), "seed {seed}: moved");
+                }
+            }
+            let ids = |lines: &[Line]| lines.iter().map(|l| l.id).collect::<Vec<_>>();
+            assert!(
+                !askew(&ids(&one), [&ids(&a), &ids(&b)]),
+                "seed {seed}: askew"
+            );
+            // Two lines that stand the same way on both sides do so now.
+            let both = order(&one, &a)
+                .into_iter()
+                .filter(|id| find(&b, *id).is_some());
+            let both: Vec<LineId> = both.collect();
+            let at = |lines: &[Line], id| lines.iter().position(|l| l.id == id);
+            for (n, y) in both.iter().enumerate() {
+                for x in &both[..n] {
+                    let turned = |side: &[Line]| at(side, *y) < at(side, *x);
+                    assert!(!(turned(&a) && turned(&b)), "seed {seed}: both had them so");
                 }
             }
             let on_both = |group| {
