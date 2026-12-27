@@ -23,12 +23,12 @@ pub(super) fn launcher_at(a: &App, p: ft_launcher_core::placement::Placement, he
     a.monitors.infos.get(p.monitor).zip(height).map_or(p, |(m, h)| centred_under(&p, strip::room(p.dpi, h), m))
 }
 
-/// Where the window goes for the launcher's placement `p`: its own place, larger around it while it shows a large panel, or lower at the
-/// top of a monitor while a plug-in's strip stands over it.
+/// Where the window goes for the launcher's placement `p`: its own place, larger around it while it shows a large panel, over which no
+/// strip stands, or lower at the top of a monitor while a plug-in's strip stands over it.
 pub(super) fn shown_at(a: &App, p: ft_launcher_core::placement::Placement, now: Option<u32>) -> ft_launcher_core::placement::Placement {
     let Some(m) = a.monitors.infos.get(p.monitor) else { return p };
     if panel_shows(a) && a.plugins.is_large() {
-        enlarged(&launcher_at(a, p, a.strip_at_summon), LARGE_PANEL_SURFACE, m)
+        enlarged(&p, LARGE_PANEL_SURFACE, m)
     } else {
         below_strip(p, m, a.strip_at_summon, now)
     }
@@ -54,16 +54,17 @@ pub(super) fn large_room(a: &App, p: &ft_launcher_core::placement::Placement) ->
     a.plugins.is_large().then(|| p.max_height as f32 * 96.0 / p.dpi.0 as f32 - (INPUT_HEIGHT_DIP + FOOTER_HEIGHT_DIP) as f32)
 }
 
-/// Where the launcher's left edge is when the window was let go on `monitor` with its own at `left`: there, unless it shows a
-/// large panel.
-pub(super) fn dragged_left(a: &App, monitor: usize, left: i32) -> i32 {
+/// Where the launcher's top left corner is when the window was let go on `monitor` with its own at `at`: there, unless it shows a
+/// large panel or was as low as a strip had put it.
+pub(super) fn dragged_corner(a: &App, monitor: usize, at: PointPx) -> PointPx {
     let large = panel_shows(a) && a.plugins.is_large();
-    let (Some(p), Some(m), true) = (a.session.placement(), a.monitors.infos.get(monitor), large) else { return left };
-    launcher_left(left, p.x, p.surface, LARGE_PANEL_SURFACE, m)
+    match (a.session.placement(), a.monitors.infos.get(monitor), large) {
+        (Some(p), Some(m), true) => launcher_corner(at, PointPx { x: p.x, y: p.y }, p.surface, LARGE_PANEL_SURFACE, m),
+        _ => PointPx { x: at.x, y: dragged_top(a, monitor, at.y) },
+    }
 }
 
-/// And its top: where the launcher's is when it was let go as low as a strip had put it.
-pub(super) fn dragged_top(a: &App, monitor: usize, top: i32) -> i32 {
+fn dragged_top(a: &App, monitor: usize, top: i32) -> i32 {
     let p = a.session.placement().filter(|p| p.monitor == monitor && !a.plugins.is_large());
     p.zip(a.monitors.infos.get(monitor)).map_or(top, |(p, m)| released_top(*p, m, a.strip_at_summon, a.strip_at_place, top))
 }
