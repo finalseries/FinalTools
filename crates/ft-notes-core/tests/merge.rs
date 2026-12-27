@@ -267,6 +267,24 @@ fn k_1132_chosen_differently_on_two_computers() {
     let three = ["!丁版", "!丙版", "!甲版", "x", "y"];
     assert_eq!(texts(&merged(&both, &first, &later(&second))), three);
     assert_eq!(texts(&merged(&both, &later(&second), &first)), three);
+    // Both chose the same, and it got a new rival afterwards: that one is still to be chosen from.
+    for (local, site) in [(&first, &later(&first)), (&later(&first), &first)] {
+        let again = texts(&merged(&both, local, site));
+        assert_eq!(again, ["!丁版", "!丙版", "x", "y"]);
+    }
+    // Each side gave another one of the two the same new text: there is nothing to choose between.
+    let same = |at: usize| {
+        let mut lines = both.clone();
+        let rival = lines[at].rival;
+        lines[at] = Line {
+            rival,
+            ..line(lines[at].id, "丙版")
+        };
+        lines
+    };
+    for (local, site) in [(same(1), same(2)), (same(2), same(1))] {
+        assert_eq!(shown(&merged(&both, &local, &site)), ["x", "丙版", "y"]);
+    }
     // The same choice twice is a choice.
     assert_eq!(shown(&merged(&both, &first, &first)), ["x", "甲版", "y"]);
     let mut elsewhere = first.clone();
@@ -322,7 +340,10 @@ fn req_1143_without_a_common_version_nothing_is_lost_or_doubled() {
     for text in ["甲版", "乙版"] {
         let one = note(&[(1, "a"), (2, text)]);
         assert!(every(&one, &two) == two);
-        assert_eq!(shown(&every(&two, &one)).len(), 3, "{text}");
+        // Nothing tells whether the site's was chosen: both are there to choose from.
+        let (mark, both) = (|l: &Line| l.rival, every(&two, &one));
+        assert_eq!(both.len(), 3, "{text}");
+        assert!(mark(&both[1]).is_some() && mark(&both[1]) == mark(&both[2]));
     }
     assert!(every(&turned, &two) == two);
 }
@@ -781,6 +802,10 @@ fn sound(lines: &[Line]) {
     assert!(!lines.is_empty());
     let every: HashSet<LineId> = lines.iter().map(|l| l.id).collect();
     assert_eq!(every.len(), lines.len(), "every id once");
+    for (at, line) in lines.iter().enumerate().filter(|(_, l)| l.rival.is_some()) {
+        let double = |l: &Line| l.rival == line.rival && l.body == line.body;
+        assert!(!lines[at + 1..].iter().any(double), "a text twice");
+    }
     for words in lines.iter().filter_map(Line::words) {
         assert!(!words.mark.done || words.mark.style == Style::Todo);
     }
@@ -905,7 +930,7 @@ fn random_choices_on_two_computers() {
         // What a side did: the lines, and those it chose, if it did.
         let mut side = |n: u128| {
             let mut lines = base.clone();
-            let mut chosen = Vec::new();
+            let (mut chosen, mut pair) = (Vec::new(), None);
             if rng.below(3) > 0 {
                 let mut of: Vec<usize> = (0..count).filter(|_| rng.below(2) == 0).collect();
                 if of.is_empty() {
@@ -925,16 +950,25 @@ fn random_choices_on_two_computers() {
                     rival,
                     ..line(LineId((n * 100).to_be_bytes()), &format!("新{n}"))
                 };
+                pair = Some((lines[at].id, new.id));
                 lines.insert(at + 1, new);
             }
-            (lines, chosen)
+            (lines, chosen, pair)
         };
-        let ((local, here), (site, there)) = (side(1), side(2));
+        let ((local, here, one), (site, there, other)) = (side(1), side(2));
         let out = merged(&base, &local, &site);
         sound(&out);
         let find = |id: LineId| out.iter().find(|l| l.id == id);
         for id in here.iter().chain(&there) {
             assert!(find(*id).is_some(), "seed {seed}: a choice was dropped");
+        }
+        for (line, new) in [one, other].into_iter().flatten() {
+            let mark = |id| find(id).map(|l: &Line| l.rival);
+            let new = mark(new).expect("a new text is there");
+            assert!(
+                mark(line).is_none_or(|mark| mark.is_some() && mark == new),
+                "seed {seed}"
+            );
         }
         for new in [100u128, 200] {
             let was = |l: &Line| l.id == LineId(new.to_be_bytes());

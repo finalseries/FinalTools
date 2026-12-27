@@ -132,7 +132,8 @@ fn chosen_differently(base: &[Line], local: &[Line], site: &[Line]) -> HashMap<L
         });
         // Of those the group had: one that is left can have new rivals by now, and was chosen all the same.
         let open = |kept: &[LineId], side: &HashMap<LineId, Option<LineId>>| {
-            kept.len() > 1 && kept.iter().all(|id| side[id] == Some(group))
+            let mark = kept.first().and_then(|id| side[id]);
+            kept.len() > 1 && mark.is_some() && kept.iter().all(|id| side[id] == mark)
         };
         let within = |a: &[LineId], b: &[LineId]| a.iter().all(|id| b.contains(id));
         let agreed = l == s
@@ -145,35 +146,84 @@ fn chosen_differently(base: &[Line], local: &[Line], site: &[Line]) -> HashMap<L
     again
 }
 
-/// A choice between a text and the same text is none: of the lines that belong together, one that only this computer has (`own`)
-/// goes when its words are there already (REQ-1143).
-fn without_doubles(lines: Vec<Line>, own: &HashSet<LineId>) -> Vec<Line> {
+/// The marks of the lines that have rivals: which of them are new since `base`, and which mean the same.
+struct Marks {
+    before: HashSet<LineId>,
+    /// Of this computer and of the site, those with a line that had no rival in `base`: nobody can have chosen there yet.
+    fresh: [HashSet<LineId>; 2],
+    joined: HashMap<LineId, LineId>,
+}
+
+impl Marks {
+    fn new(base: &[Line], local: &[Line], site: &[Line]) -> Marks {
+        let before: HashSet<LineId> = rivals(base).into_values().flatten().collect();
+        let fresh = [local, site].map(|side| {
+            let groups = rivals(side).into_iter();
+            let fresh = groups.filter(|(_, lines)| lines.iter().any(|id| !before.contains(id)));
+            fresh.map(|(group, _)| group).collect()
+        });
+        let joined = HashMap::new();
+        Marks {
+            before,
+            fresh,
+            joined,
+        }
+    }
+
+    /// The mark of a line that both have. Taking it away is a choice, but only between the lines that were known.
+    fn of(&mut self, local: &Line, site: &Line) -> Option<LineId> {
+        let (mark, fresh) = match (local.rival, site.rival) {
+            (Some(l), Some(s)) => {
+                self.join(l, s);
+                return Some(s);
+            }
+            (Some(l), None) => (l, &self.fresh[0]),
+            (None, Some(s)) => (s, &self.fresh[1]),
+            (None, None) => return None,
+        };
+        (!self.before.contains(&local.id) || fresh.contains(&mark)).then_some(mark)
+    }
+
+    /// From now on `other` means the same as `one`.
+    fn join(&mut self, other: LineId, one: LineId) {
+        let (other, one) = (self.meaning(other), self.meaning(one));
+        if other != one {
+            self.joined.insert(other, one);
+        }
+    }
+
+    fn meaning(&self, mut mark: LineId) -> LineId {
+        while let Some(one) = self.joined.get(&mark) {
+            mark = *one;
+        }
+        mark
+    }
+}
+
+/// A choice between a text and the same text is none: of the lines that belong together one with each text stays (REQ-1143),
+/// one that the `site` has when there is one.
+fn without_doubles(lines: &mut Vec<Line>, site: &HashMap<LineId, &Line>) {
     fn same(a: &Body, b: &Body) -> bool {
         match (a, b) {
             (Body::Words(a), Body::Words(b)) => a.text == b.text,
             (a, b) => a == b,
         }
     }
-    let mut there: HashMap<LineId, Vec<Body>> = HashMap::new();
-    for line in lines.iter().filter(|l| !own.contains(&l.id)) {
-        if let Some(group) = line.rival {
-            there.entry(group).or_default().push(line.body.clone());
+    let (first, rest): (Vec<&Line>, Vec<&Line>) = lines
+        .iter()
+        .filter(|l| l.rival.is_some())
+        .partition(|l| site.contains_key(&l.id));
+    let mut there: HashMap<Option<LineId>, Vec<&Body>> = HashMap::new();
+    let mut doubles: HashSet<LineId> = HashSet::new();
+    for line in first.into_iter().chain(rest) {
+        let there = there.entry(line.rival).or_default();
+        if there.iter().any(|body| same(body, &line.body)) {
+            doubles.insert(line.id);
+        } else {
+            there.push(&line.body);
         }
     }
-    let new = |line: &Line| {
-        let Some(group) = line.rival.filter(|_| own.contains(&line.id)) else {
-            return true;
-        };
-        let there = there.entry(group).or_default();
-        let new = !there.iter().any(|body| same(body, &line.body));
-        if new {
-            there.push(line.body.clone());
-        }
-        new
-    };
-    let mut lines = lines;
-    lines.retain(new);
-    lines
+    lines.retain(|l| !doubles.contains(&l.id));
 }
 
 fn merge_lines(
@@ -208,33 +258,35 @@ fn merge_lines(
     let ids = |lines: &[Line]| lines.iter().map(|l| l.id).collect::<Vec<_>>();
     let order = merge_order(&ids(base), &ids(local), &ids(site), &kept);
 
+    let mut marks = Marks::new(base, local, site);
     // What came to belong to one of them since belongs to all of them.
-    let mut groups: HashMap<LineId, LineId> = HashMap::new();
     for line in local.iter().chain(site) {
         if let (Some(rival), Some(group)) = (line.rival, again.get(&line.id)) {
-            groups.insert(rival, *group);
+            marks.join(rival, *group);
         }
     }
 
     let mut out = Vec::with_capacity(order.len());
-    let mut own = HashSet::new();
     for id in order {
         let (line, other) = match (l.get(&id), s.get(&id)) {
-            (Some(local), Some(site)) => merge_line(b.get(&id).copied(), local, site, new_id),
-            (Some(line), None) | (None, Some(line)) => ((*line).clone(), None),
+            (Some(local), Some(site)) => {
+                let rival = again.get(&id).copied().or(marks.of(local, site));
+                merge_line(b.get(&id).copied(), local, site, rival, new_id)
+            }
+            (Some(line), None) | (None, Some(line)) => {
+                let rival = again.get(&id).copied().or(line.rival);
+                let body = line.body.clone();
+                (Line { id, body, rival }, None)
+            }
             (None, None) => unreachable!("every id is of a side"),
         };
-        if !s.contains_key(&id) && !b.contains_key(&id) {
-            own.insert(id);
-        }
-        own.extend(other.as_ref().map(|other| other.id));
-        for mut line in [line].into_iter().chain(other) {
-            let group = line.rival.map(|r| groups.get(&r).copied().unwrap_or(r));
-            line.rival = again.get(&id).copied().or(group);
-            out.push(line);
-        }
+        out.push(line);
+        out.extend(other);
     }
-    let mut out = without_doubles(out, &own);
+    for line in &mut out {
+        line.rival = line.rival.map(|mark| marks.meaning(mark));
+    }
+    without_doubles(&mut out, &s);
     if out.is_empty() {
         // Each side deleted what the other had left. A note has a line.
         out.push(Line::new(LineId(new_id()), Mark::BODY, ""));
@@ -248,10 +300,10 @@ fn merge_line(
     base: Option<&Line>,
     local: &Line,
     site: &Line,
+    rival: Option<LineId>,
     new_id: &mut dyn FnMut() -> [u8; 16],
 ) -> (Line, Option<Line>) {
     let id = site.id;
-    let rival = pick(base.map(|b| b.rival), local.rival, site.rival);
     let one = |body: Body| (Line { id, body, rival }, None);
     let mut both = |site: Body, local: Body| {
         let rival = Some(rival.unwrap_or(id));
