@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use ft_actions_core::registry::{Builtin, Named, NAMED};
+use ft_common::lang::{with, Lang};
 use ft_launcher_core::catalog::{CatalogBuilder, EntryKey, ScanOutcome, SOURCES};
 use ft_launcher_core::persist::{decode_user_data, encode_user_data};
 use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, PointPx, RectPx};
@@ -210,6 +211,22 @@ fn a_row_keeps_the_name_it_was_found_by() {
     h.type_text("cq");
     let a = &h.s.view().actions[0];
     assert_eq!((a.action.clone(), a.matched.as_deref(), a.highlights.clone()), (Action::Named(Named::Restart), None, vec![0, 1]));
+}
+
+/// 04's REQ-442: the row shows the name of the language in use, and the other one still finds it.
+#[test]
+fn a_row_shows_the_name_of_the_language_in_use() {
+    for (lang, shown, other) in [(Lang::En, "Restart", "重启"), (Lang::Zh, "重启", "Restart")] {
+        with(lang, || {
+            let mut h = H::new(UserData::default(), &[]);
+            assert_eq!(h.s.named_display(Named::Restart), shown);
+            for (typed, matched) in [(shown, None), (other, Some(other))] {
+                h.type_text(typed);
+                let a = &h.s.view().actions[0];
+                assert_eq!((a.action.clone(), a.matched.as_deref()), (Action::Named(Named::Restart), matched), "{lang:?} {typed}");
+            }
+        });
+    }
 }
 
 /// 03's 1.3 ③: entries and named actions share 01's order: the level, the shorter name, and above both what was

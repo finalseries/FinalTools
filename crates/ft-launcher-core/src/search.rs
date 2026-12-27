@@ -187,7 +187,7 @@ pub struct NamedItem<T = Named> {
 
 impl NamedItem {
     pub fn new(action: Named) -> NamedItem {
-        NamedItem { action, key: EntryKey::for_named(action), names: action.row().names.iter().map(|n| IndexedName::new(n)).collect() }
+        NamedItem { action, key: EntryKey::for_named(action), names: action.row().lookup().map(IndexedName::new).collect() }
     }
 }
 

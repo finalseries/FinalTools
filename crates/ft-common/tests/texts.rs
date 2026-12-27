@@ -51,8 +51,15 @@ struct Literal {
     /// The code just before it and just after it, without white space.
     before: String,
     after: String,
-    /// How many `(` are open around it.
-    depth: usize,
+    /// The `(` that are open around it, each by its number in the file.
+    within: Vec<usize>,
+}
+
+impl Literal {
+    /// The call whose argument in parentheses it is a part of: `trf!(` of the texts in `trf!(zh: (..), en: (..))`.
+    fn call(&self) -> Option<usize> {
+        self.within.iter().rev().nth(1).copied()
+    }
 }
 
 /// Where the text of a string that starts at `i` starts, and how many `#` a raw one has. A name can end with `r` too.
@@ -95,7 +102,8 @@ fn read(written: &str) -> String {
 /// The string literals outside comments and modules of tests.
 fn literals(source: &str) -> Vec<Literal> {
     let s: Vec<char> = source.chars().collect();
-    let (mut i, mut line, mut code, mut found, mut depth) = (0, 1, String::new(), Vec::<Literal>::new(), 0usize);
+    let (mut i, mut line, mut code, mut found) = (0, 1, String::new(), Vec::<Literal>::new());
+    let (mut within, mut parens) = (Vec::new(), 0usize);
     // How many `{` are open, and at how many the module of tests we are in began.
     let (mut braces, mut tests) = (0usize, None::<usize>);
     while i < s.len() {
@@ -149,14 +157,17 @@ fn literals(source: &str) -> Vec<Literal> {
                     last.after = std::mem::take(&mut code);
                 }
                 let before = found.last().map_or_else(|| std::mem::take(&mut code), |l| l.after.clone());
-                found.push(Literal { text: if raw { written } else { read(&written) }, line: at, before, after: String::new(), depth });
+                found.push(Literal { text: if raw { written } else { read(&written) }, line: at, before, after: String::new(), within: within.clone() });
                 continue;
             }
             c => {
                 line += usize::from(c == '\n');
                 match c {
-                    '(' => depth += 1,
-                    ')' => depth = depth.saturating_sub(1),
+                    '(' => {
+                        within.push(parens);
+                        parens += 1;
+                    }
+                    ')' => _ = within.pop(),
                     '{' => {
                         if tests.is_none() && starts_tests(&code) {
                             tests = Some(braces);
@@ -212,8 +223,9 @@ fn one_sided(source: &str, alone: bool) -> Vec<(usize, String)> {
         let (text, english) = if PAIRS.iter().any(|p| l.before.ends_with(p)) {
             (true, next)
         } else if l.before.ends_with("trf!(zh:(") {
-            let en = (i + 1..all.len()).find(|n| all[*n].depth == l.depth && all[*n].before.ends_with("en:("));
-            values = en.unwrap_or(values);
+            let en = (i + 1..all.len()).find(|n| all[*n].call() == l.call() && all[*n].before.ends_with("en:("));
+            // One within the Chinese of another ends before that does.
+            values = values.max(en.unwrap_or(0));
             (true, en.map(|n| &all[n]))
         } else {
             let row = next.filter(|e| l.before.ends_with(',') && e.after.starts_with(';'));
@@ -282,6 +294,9 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("#[cfg(test)]\npub(crate) mod a_tests {\nif x { \"一\" } else { '}' }\n} // mod tests\n\"二\";\nfn b() {}"), [5], "their end has a comment");
     assert_eq!(lines("trf!(zh: (\"{}个\", if one { \"一\" } else { \"两\" }), en: (\"{}\", if one { \"One\" } else { \"Two\" })); a(\"三\")"), [1], "values of the Chinese");
     assert_eq!(lines("trf!(zh: (\"一{}\", trf!(zh: (\"二\"), en: (\"two\"))), en: (\"\"))"), [1], "the English of a text within");
+    assert_eq!(lines("trf!(zh: (\"{}{}\", trf!(zh: (\"一\"), en: (\"one\")), \"二\"), en: (\"one two\"))"), [0; 0], "a value after a text within");
+    let unread = "trf!(zh: (\"一\"), en: (concat!(\"one\")));\nlet label = \"二\";\ntrf!(zh: (\"三\"), en: (\"three\"))";
+    assert_eq!(lines(unread), [1, 2], "the English of another text is not taken");
 }
 
 #[test]

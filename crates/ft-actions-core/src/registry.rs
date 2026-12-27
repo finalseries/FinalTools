@@ -39,8 +39,8 @@ pub struct NamedRow {
     pub id: &'static str,
     /// The first Chinese and the first English name the spec gives.
     pub display: Text,
-    /// Every lookup name, the display name first: the spec's Simplified Chinese and English names, then
-    /// Traditional Chinese ones.
+    /// Every lookup name: the spec's Simplified Chinese and English names, then Traditional Chinese ones.
+    /// [`NamedRow::lookup`] has them with the display name first.
     pub names: &'static [&'static str],
     /// REQ-311: a confirm step comes before it runs, from every place it can be run (SAFE-301).
     pub confirm: bool,
@@ -193,7 +193,7 @@ pub struct ContentRow {
     pub id: &'static str,
     /// For web search, the switch's label; each engine's action shows as 用〈名称〉搜索.
     pub display: Text,
-    /// Lookup names, the display name first. A web search action is also found by its engine's name and its
+    /// Lookup names; [`crate::offer::ContentAction::names`] has them with the display name first. A web search action is also found by its engine's name and its
     /// template's lookup name.
     pub names: &'static [&'static str],
     /// The action appears when any one holds.
@@ -299,6 +299,12 @@ impl Named {
 }
 
 impl NamedRow {
+    /// Every lookup name, first the display name in the language it shows in now (REQ-442).
+    pub fn lookup(&self) -> impl Iterator<Item = &'static str> + use<> {
+        let display = self.display.s();
+        std::iter::once(display).chain(self.names.iter().copied().filter(move |n| *n != display))
+    }
+
     /// Its first English lookup name.
     pub fn english(&self) -> &'static str {
         self.names.iter().copied().find(|n| n.is_ascii()).expect("every named action has an English name (REQ-308)")

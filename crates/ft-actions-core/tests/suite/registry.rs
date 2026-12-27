@@ -1,6 +1,7 @@
 //! The action table: names (REQ-308), confirm steps (REQ-311) and stable ids (REQ-305).
 
 use ft_actions_core::registry::{Builtin, ContentKind, Named, CONTENT, NAMED};
+use ft_common::lang::{with, Lang};
 
 type Words = &'static [&'static str];
 
@@ -31,8 +32,12 @@ fn req_308_every_named_action_has_simplified_english_and_traditional_names() {
         let row = action.row();
         assert_eq!(row.action, action);
         assert_eq!(row.display, display, "{action:?}");
-        assert_eq!(row.names[0], display, "{action:?}: the display name is a lookup name");
-        assert!(row.names.contains(&row.display.en), "{action:?}: and so is the English one");
+        for (lang, shown) in [(Lang::Zh, display), (Lang::En, row.display.en)] {
+            let names: Vec<_> = with(lang, || row.lookup().collect());
+            assert_eq!(names[0], shown, "{action:?}: the display name is the first lookup name");
+            assert_eq!(names.len(), row.names.len(), "{action:?}: the others stay");
+            assert!(row.names.iter().all(|n| names.contains(n)), "{action:?}");
+        }
         for groups in [simplified, english, traditional] {
             assert!(!groups.is_empty());
             for name in groups {
