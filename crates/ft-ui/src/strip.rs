@@ -151,12 +151,12 @@ impl<V: Render> Handle<V> {
 
     /// Draws the window again. Safe from anywhere on the main thread, as `InputHandle::refresh` is.
     pub fn refresh(&self) {
-        self.change(|_, cx| cx.notify());
+        self.change(|_, _, cx| cx.notify());
     }
 
-    fn change(&self, update: fn(&mut V, &mut Context<V>)) {
+    fn change(&self, update: fn(&mut V, &mut Window, &mut Context<V>)) {
         let window = self.window;
-        let apply = move |cx: &mut AsyncApp| window.update(cx, |view, _, cx| update(view, cx)).is_ok();
+        let apply = move |cx: &mut AsyncApp| window.update(cx, update).is_ok();
         let mut cx = self.cx.clone();
         if !apply(&mut cx) {
             self.cx
@@ -169,11 +169,11 @@ impl<V: Render> Handle<V> {
 }
 
 impl Handle<StripWindow> {
-    /// Cancel the clock even when a hidden native window receives no more frames.
+    /// Cancel the clock and release the atlas entries even if there are no more frames.
     pub fn hidden(&self) {
-        self.change(|view, _| {
+        self.change(|view, window, _| {
             if !view.host.visible() {
-                view.suspend();
+                view.suspend(window);
             }
         });
     }
@@ -280,9 +280,21 @@ impl StripWindow {
         }
     }
 
-    fn suspend(&mut self) {
+    fn finish_frame(&mut self, window: &mut Window) {
+        self.local.finish_frame(|p| {
+            let _ = window.drop_image(p.0);
+        });
+    }
+
+    fn suspend(&mut self, window: &mut Window) {
         self.over = None;
         self.due = None;
+        self.reset_layout(window);
+    }
+
+    fn reset_layout(&mut self, window: &mut Window) {
+        // An empty frame retires every image of the previous one.
+        self.finish_frame(window);
         self.slides.keep(|_| false);
         self.local = Local::default();
         self.received = Default::default();
@@ -354,17 +366,15 @@ impl Render for StripWindow {
         self.backdrop.follow(&t, window);
         let root = div().relative().size_full().font_family(UI_FONT).text_color(t.text).child(glass::ground(&t));
         let Some(shown) = self.host.shown().filter(|_| self.host.visible()) else {
-            self.suspend();
+            self.suspend(window);
             return root;
         };
         self.slides.drawn_anew();
         let about = about(&shown);
         if self.about != about {
-            self.slides.keep(|_| false);
-            self.local = Local::default();
+            self.reset_layout(window);
             self.about = about.clone();
             self.sought = None;
-            self.received = Default::default();
         }
         let strip = &shown.strip;
         let legacy = strip.layout.is_none();
@@ -467,6 +477,7 @@ impl Render for StripWindow {
                 .map(|l| Duration::from_millis((l.at - at).into()));
             next = next.into_iter().chain(line).chain(scene.bar_visible.then_some(TICK)).min();
         }
+        self.finish_frame(window);
         if let Some(after) = next {
             self.tick(after, cx);
         } else {

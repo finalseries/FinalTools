@@ -73,7 +73,10 @@ pub(crate) struct Local {
     open: HashSet<String>,
     pub scroll: HashMap<String, ScrollHandle>,
     pub values: HashMap<String, u16>,
-    masks: HashMap<usize, (Picture, Rgba, Picture)>,
+    masks: HashMap<(usize, [u32; 4]), (Picture, Picture)>,
+    // Keep the actual images submitted to GPUI, including any resized copies.
+    drawn: HashMap<gpui::ImageId, Picture>,
+    drawing: HashMap<gpui::ImageId, Picture>,
 }
 
 impl Local {
@@ -130,10 +133,27 @@ impl Local {
         after
     }
 
+    fn image(&mut self, p: Picture) -> Picture {
+        self.drawing.entry(p.0.id).or_insert_with(|| p.clone());
+        p
+    }
+
+    /// Release an image only after all the nodes in the new frame have had a chance to reuse it.
+    pub fn finish_frame(&mut self, mut release: impl FnMut(Picture)) {
+        std::mem::swap(&mut self.drawing, &mut self.drawn);
+        self.masks.retain(|_, (_, p)| self.drawn.contains_key(&p.0.id));
+        for (id, p) in self.drawing.drain() {
+            if !self.drawn.contains_key(&id) {
+                release(p);
+            }
+        }
+    }
+
     fn mask(&mut self, index: usize, p: &Picture, colour: Rgba) -> Option<Picture> {
-        if let Some((was, c, made)) = self.masks.get(&index) {
-            if was == p && *c == colour {
-                return Some(made.clone());
+        let key = (index, [colour.r, colour.g, colour.b, colour.a].map(f32::to_bits));
+        if let Some((was, made)) = self.masks.get(&key) {
+            if was == p {
+                return Some(self.image(made.clone()));
             }
         }
         let (w, h) = p.size();
@@ -146,8 +166,8 @@ impl Local {
             b[..3].copy_from_slice(&[colour.b, colour.g, colour.r].map(|c| (c * a).round() as u8));
         }
         let made = Picture::from_premultiplied_bgra(w, h, &bytes)?;
-        self.masks.insert(index, (p.clone(), colour, made.clone()));
-        Some(made)
+        self.masks.insert(key, (p.clone(), made.clone()));
+        Some(self.image(made))
     }
 }
 
@@ -385,7 +405,7 @@ impl Scene<'_> {
                     } else {
                         p.clone()
                     };
-                    img(ImageSource::Render(p.0)).size_full().object_fit(ObjectFit::Cover).rounded(radius)
+                    img(ImageSource::Render(self.local.image(p).0)).size_full().object_fit(ObjectFit::Cover).rounded(radius)
                 }))
             }
             Kind::Text { text, style } => {
@@ -512,6 +532,48 @@ impl Scene<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_mask_keeps_both_colours_across_frames() {
+        let mut local = Local::default();
+        let mask = Picture::from_premultiplied_bgra(1, 1, &[255; 4]).unwrap();
+        let colours = [gpui::white().into(), gpui::black().into()];
+        let icons = colours.map(|colour| local.mask(0, &mask, colour).unwrap());
+        assert_ne!(icons[0], icons[1]);
+        local.finish_frame(|_| panic!("nothing retired"));
+        assert_eq!(icons, colours.map(|colour| local.mask(0, &mask, colour).unwrap()));
+        local.finish_frame(|_| panic!("both colours are reused"));
+
+        let replacement = Picture::from_premultiplied_bgra(1, 1, &[0; 4]).unwrap();
+        let new = local.mask(0, &replacement, colours[0]).unwrap();
+        let mut retired = vec![];
+        local.finish_frame(|p| retired.push(p));
+        assert_eq!(retired.len(), 2);
+        assert!(icons.iter().all(|icon| retired.contains(icon)));
+        assert_eq!(local.masks.len(), 1);
+        retired.clear();
+        local.finish_frame(|p| retired.push(p));
+        assert_eq!(retired, [new]);
+        assert!(local.masks.is_empty());
+    }
+
+    #[test]
+    fn only_images_that_leave_the_frame_are_retired_once() {
+        let mut local = Local::default();
+        let cover = Picture::from_premultiplied_bgra(32, 32, &[255; 32 * 32 * 4]).unwrap();
+        let small = cover.drawn_at(8);
+        assert_ne!(cover, small);
+        local.image(cover.clone());
+        local.image(small.clone());
+        local.image(small.clone());
+        let mut retired = vec![];
+        local.finish_frame(|p| retired.push(p));
+        local.image(cover.clone());
+        local.finish_frame(|p| retired.push(p));
+        assert_eq!(retired, std::slice::from_ref(&small));
+        local.finish_frame(|p| retired.push(p));
+        assert_eq!(retired, [small, cover]);
+    }
 
     #[test]
     fn an_icon_uses_only_the_alpha_of_the_supplied_pixels() {

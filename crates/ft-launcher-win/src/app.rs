@@ -313,6 +313,8 @@ struct App {
     /// A plug-in had a strip when the launcher was summoned: a centred window leaves room for it until the next summon, so the
     /// input row stays where it is when the strip comes or goes.
     strip_at_summon: Option<u32>,
+    /// The strip used the last time we set the input window's top, even during a drag.
+    strip_at_place: Option<u32>,
     /// What the command hotkey being dispatched acts on (04's REQ-418, rule C1): set by [`command_press`] around the
     /// dispatch of its own event only, and taken by the tool that event runs. No later effect can see it.
     press: Option<Press>,
@@ -759,6 +761,7 @@ pub fn run(opts: Options) -> i32 {
         brought_age: None,
         hidden_origin: None,
         strip_at_summon: None,
+        strip_at_place: None,
         press: None,
         running: HashMap::new(),
         showings: 0,
@@ -5721,16 +5724,28 @@ fn launcher_at(a: &App, p: ft_launcher_core::placement::Placement, height: Optio
 
 /// Where the window goes for the launcher's placement `p`: its own place, larger around it while it shows a large panel, or lower at the
 /// top of a monitor while a plug-in's strip stands over it.
-fn shown_at(a: &App, p: ft_launcher_core::placement::Placement) -> ft_launcher_core::placement::Placement {
+fn shown_at(a: &App, p: ft_launcher_core::placement::Placement, now: Option<u32>) -> ft_launcher_core::placement::Placement {
     let Some(m) = a.monitors.infos.get(p.monitor) else { return p };
     if panel_shows(a) && a.plugins.is_large() {
         enlarged(&launcher_at(a, p, a.strip_at_summon), LARGE_PANEL_SURFACE, m)
     } else {
-        // A centred input row stays put until the next summon, even across a resize.
-        let now = strip::wanted(a).map(|s| s.strip.height());
-        let height = if p.centred { a.strip_at_summon } else { now };
-        height.map_or(p, |h| under_strip(&p, strip::room(p.dpi, h), a.strip_at_summon.is_some(), now.is_some(), m))
+        below_strip(p, m, a.strip_at_summon, now)
     }
+}
+
+fn below_strip(
+    p: ft_launcher_core::placement::Placement,
+    m: &ft_launcher_core::placement::MonitorInfo,
+    at_summon: Option<u32>,
+    now: Option<u32>,
+) -> ft_launcher_core::placement::Placement {
+    // A centred input row stays put until the next summon, even across a resize.
+    let height = if p.centred { at_summon } else { now };
+    height.map_or(p, |h| under_strip(&p, strip::room(p.dpi, h), at_summon.is_some(), now.is_some(), m))
+}
+
+fn strip_height(a: &App) -> Option<u32> {
+    strip::wanted(a).map(|s| s.strip.height())
 }
 
 /// How high a large panel may be under the input row of the window placed as `p`, in logical units. `None` for any other panel.
@@ -5749,11 +5764,29 @@ fn dragged_left(a: &App, monitor: usize, left: i32) -> i32 {
 /// And its top: where the launcher's is when it was let go as low as a strip had put it.
 fn dragged_top(a: &App, monitor: usize, top: i32) -> i32 {
     let p = a.session.placement().filter(|p| p.monitor == monitor && !a.plugins.is_large());
-    p.map_or(top, |p| if shown_at(a, *p).y == top { launcher_at(a, *p, a.strip_at_summon).y } else { top })
+    p.zip(a.monitors.infos.get(monitor)).map_or(top, |(p, m)| released_top(*p, m, a.strip_at_summon, a.strip_at_place, top))
+}
+
+fn released_top(
+    p: ft_launcher_core::placement::Placement,
+    m: &ft_launcher_core::placement::MonitorInfo,
+    at_summon: Option<u32>,
+    at_place: Option<u32>,
+    top: i32,
+) -> i32 {
+    if below_strip(p, m, at_summon, at_place).y == top {
+        at_summon.map_or(p.y, |h| centred_under(&p, strip::room(p.dpi, h), m).y)
+    } else {
+        top
+    }
 }
 
 fn place(p: ft_launcher_core::placement::Placement) {
-    let p = with(|a| shown_at(a, p)).unwrap_or(p);
+    let p = with(|a| {
+        a.strip_at_place = strip_height(a);
+        shown_at(a, p, a.strip_at_place)
+    })
+    .unwrap_or(p);
     let h = with(|a| height_for(a, &p)).unwrap_or_else(|| window_height(&p, 1));
     gui::place_at(p.x, p.y, p.width, h);
 }
@@ -5763,13 +5796,18 @@ fn resize(p: ft_launcher_core::placement::Placement) {
     if with(|a| glide::holds(a)).unwrap_or(false) {
         return;
     }
-    let at = with(|a| shown_at(a, p)).unwrap_or(p);
+    let (at, height) = with(|a| {
+        let height = strip_height(a);
+        (shown_at(a, p, height), height)
+    })
+    .unwrap_or((p, None));
     let h = with(|a| height_for(a, &at)).unwrap_or_else(|| window_height(&at, 1));
     let is = glide::rests();
     let to = if is.right - is.left == at.width {
         RECT { bottom: is.top + h, ..is }
     } else {
         // A large panel came or went.
+        with(|a| a.strip_at_place = height);
         RECT { left: at.x, top: at.y, right: at.x + at.width, bottom: at.y + h }
     };
     glide::go(to);
@@ -5966,7 +6004,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
             return held;
         }
         let shown = Shown { step: None, front: None, showing: None };
-        let room = a.session.placement().and_then(|p| large_room(a, &shown_at(a, *p)));
+        let room = a.session.placement().and_then(|p| large_room(a, &shown_at(a, *p, strip_height(a))));
         let footer = plugin_footer(a);
         return match a.plugins.panel_scene() {
             Some(panel) => Scene { chip, chip_close: true, shown, footer, takes_lines: a.plugins.takes_lines(), panel: Some(ft_ui::plugin_panel::PanelScene { room, ..panel }), ..Scene::default() },

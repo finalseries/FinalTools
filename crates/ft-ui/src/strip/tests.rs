@@ -462,6 +462,6 @@ fn cues_seek_locally_and_a_hidden_layout_has_no_timer(cx: &mut TestAppContext) {
     cx.simulate_click(next, Modifiers::none());
     assert_eq!(host.acts(), [Act::Sought { at: 2000 }]);
     assert_eq!(v.read_with(cx, |v, _| v.due.as_ref().unwrap().0) - cx.executor().now(), Duration::from_secs(1));
-    v.update(cx, |v, _| v.suspend());
+    cx.update(|window, cx| v.update(cx, |v, _| v.suspend(window)));
     assert!(v.read_with(cx, |v, _| v.due.is_none()));
 }

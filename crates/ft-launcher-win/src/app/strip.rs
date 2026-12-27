@@ -263,10 +263,27 @@ pub(super) fn room(dpi: ft_launcher_core::placement::Dpi, height: u32) -> i32 {
     dpi.px(height) + dpi.px(ui::GAP as u32)
 }
 
+fn needs_room(p: &ft_launcher_core::placement::Placement, placed: Option<u32>, now: Option<u32>) -> bool {
+    !p.centred && now.is_some() && placed != now
+}
+
 /// Something of what is shown may have changed: the strip shows it, or goes. Nothing while the app's state is in use: the
 /// change that is made then is drawn after it.
 pub(super) fn settle() {
-    let Some(wanted) = APP.with(|a| a.try_borrow().ok().map(|a| a.as_ref().and_then(wanted))) else { return };
+    let Some((wanted, move_to)) = APP.with(|cell| {
+        let state = cell.try_borrow_mut().ok()?;
+        let a = state.as_ref()?;
+        let shown = wanted(a);
+        let height = shown.as_ref().map(|s| s.strip.height());
+        let move_to = a
+            .session
+            .placement()
+            .copied()
+            .filter(|p| a.surface.shown() == Some(Mode::Launcher) && needs_room(p, a.strip_at_place, height) && !gui::moving());
+        Some((shown, move_to))
+    }) else {
+        return;
+    };
     let changed = SHOWN.with(|s| {
         let mut s = s.borrow_mut();
         let changed = *s != wanted;
@@ -276,6 +293,10 @@ pub(super) fn settle() {
         *s = wanted;
         changed
     });
+    // SetWindowPos can call follow synchronously. Publish the new strip and release both borrows first.
+    if let Some(p) = move_to {
+        place(p);
+    }
     follow();
     if changed {
         refresh();
@@ -577,6 +598,37 @@ pub(super) fn state() -> String {
 mod tests {
     use super::*;
     use ft_launcher_core::placement::Dpi;
+
+    #[test]
+    fn a_dragged_row_follows_the_height_but_remembers_its_own_top() {
+        use ft_launcher_core::placement::{dragged, MonitorInfo, RectPx};
+        let bounds = RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let m = MonitorInfo { primary: true, bounds, work: bounds, dpi: Dpi(96) };
+        let monitors = [m];
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let mut p = dragged(PointPx { x: 200, y: 60 }, 0, &monitors);
+        let mut placed = Some(72);
+        for (next, expected) in [(96, 104), (72, 80)] {
+            assert!(needs_room(&p, placed, Some(next)));
+            // The next update can arrive while the previous height is still on screen.
+            let was = below_strip(p, &monitors[0], Some(72), placed);
+            assert_eq!(released_top(p, &monitors[0], Some(72), placed, was.y), 60);
+            let at = below_strip(p, &monitors[0], Some(72), Some(next));
+            assert_eq!(at.y, expected);
+            let input = RECT { left: at.x, top: at.y, right: at.x + at.width, bottom: at.y + 80 };
+            assert_eq!(places(input, work, p.dpi, next, None).unwrap().0.top, 0);
+            placed = Some(next);
+            let y = released_top(p, &monitors[0], Some(72), placed, at.y);
+            p = dragged(PointPx { x: at.x + 10, y }, 0, &monitors);
+            assert_eq!(p.y, 60);
+            assert_eq!(released_top(p, &monitors[0], Some(72), placed, 215), 215);
+            assert!(!needs_room(&p, placed, placed));
+        }
+        p.centred = true;
+        assert!(!needs_room(&p, Some(72), Some(96)));
+        let top = |h| below_strip(p, &monitors[0], Some(72), Some(h)).y;
+        assert_eq!(top(72), top(96));
+    }
 
     #[test]
     fn the_strip_stands_over_the_input_window_and_only_where_it_has_room() {

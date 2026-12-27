@@ -96,7 +96,7 @@ struct Entry {
 impl Plugin for Echo {
     fn started(&mut self, host: &mut Host) {
         if let Ok(command) = std::fs::read_to_string(host.data_dir().join("on-start.txt")) {
-            self.command(&command, host);
+            self.command(command.trim_end(), host);
         }
     }
 
@@ -142,7 +142,7 @@ impl Plugin for Echo {
                     Some(other) => self.typed = format!("record: {other:?}"),
                 }
                 if let Ok(command) = std::fs::read_to_string(host.data_dir().join("on-open.txt")) {
-                    if !self.command(&command, host) {
+                    if !self.command(command.trim_end(), host) {
                         return;
                     }
                 }

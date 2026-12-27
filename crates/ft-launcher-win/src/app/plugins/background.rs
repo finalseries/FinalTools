@@ -685,7 +685,7 @@ mod tests {
         let press = |b: &str| Act::Pressed { button: b.into() };
         let data = echo("background-strip", r#","background":true,"strip":true"#);
         std::fs::create_dir_all(folder_in(&data)).unwrap();
-        std::fs::write(folder_in(&data).join("on-start.txt"), "strip 歌").unwrap();
+        std::fs::write(folder_in(&data).join("on-start.txt"), "strip 歌\r\n").unwrap();
         let mut p = begun(&data, Limits::default());
         wait(&mut p, "");
         let shown = p.strip().unwrap();
@@ -698,7 +698,10 @@ mod tests {
         p.strip_did("echo", Act::ItemPressed { item: "two".into(), button: "go".into() });
         wait(&mut p, "two go");
         // With its panel open too, and not once the person switched it off.
+        std::fs::write(folder_in(&data).join("on-open.txt"), "strip 另一首  \n").unwrap();
         open(&mut p, "echo");
+        wait(&mut p, "");
+        assert_eq!(p.strip().unwrap().strip.title, "另一首");
         p.strip_did("echo", Act::Sought { at: 7 });
         wait(&mut p, "at 7");
         p.close();
