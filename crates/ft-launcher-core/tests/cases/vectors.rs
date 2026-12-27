@@ -553,6 +553,7 @@ macro_rules! vectors {
             $( pub fn $name() $body )*
         }
         $( #[test] fn $name() { run::$name() } )*
+        const TESTED: &[&str] = &[$( stringify!($name) ),*];
         /// Every vector above in one run.
         #[test]
         fn all_spec_vectors_in_one_run() { $( run::$name(); )* }
@@ -1496,7 +1497,10 @@ fn every_match_and_highlight_row_has_a_test() {
 #[test]
 fn every_placement_row_has_a_test() {
     let ids: Vec<&str> = section("### 4.8 ").lines().filter_map(|l| l.strip_prefix("| ")?.split(' ').next()).filter(|id| id.starts_with("D-")).collect();
-    assert_eq!(ids, (1..=15).map(|i| format!("D-{i:02}")).collect::<Vec<_>>());
+    assert!(!ids.is_empty());
+    let mut tested: Vec<String> = TESTED.iter().filter_map(|n| n.strip_prefix("d_")).map(|n| format!("D-{n}")).collect();
+    tested.sort();
+    assert_eq!(ids, tested);
 }
 
 /// Every id in the 4.12 tables has a test above.

@@ -78,9 +78,14 @@ pub(super) fn grabbed(hwnd: HWND) {
     GRABBED_AT.with(|h| h.set(known.then_some((r.left, r.top))));
 }
 
-/// And let go of it at `now`: whether that is another place.
-pub(super) fn let_go_elsewhere(now: &RECT) -> bool {
-    GRABBED_AT.with(|h| h.take()).is_some_and(|at| at != (now.left, now.top))
+/// And let go of it: where the window is now, and whether that is another place. `None` when the system does not say
+/// where it is, which is no drag.
+pub(super) fn let_go(hwnd: HWND) -> Option<(RECT, bool)> {
+    let from = GRABBED_AT.with(|h| h.take());
+    let mut r = RECT::default();
+    // SAFETY: plain query into a local.
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+    Some((r, from.is_some_and(|at| at != (r.left, r.top))))
 }
 
 struct Host;
@@ -1180,19 +1185,16 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_EXITSIZEMOVE => {
             let r = gpui_proc(hwnd, msg, wp, lp);
-            let mut rc = RECT::default();
-            // SAFETY: plain query.
-            unsafe {
-                let _ = GetWindowRect(hwnd, &mut rc);
-            }
+            let let_go = let_go(hwnd);
             refresh_monitors();
+            let Some((rc, moved)) = let_go else { return Some(r) };
             let at = with(|a| {
                 let monitor = a.monitors.of_window(hwnd);
                 (monitor, PointPx { x: dragged_left(a, monitor, rc.left), y: dragged_top(a, monitor, rc.top) })
             });
             if let Some((monitor, top_left)) = at {
                 // The place that is remembered is the launcher's, also when a large panel or a strip had moved it.
-                dispatch(Event::DragEnded { top_left, monitor, moved: let_go_elsewhere(&rc) });
+                dispatch(Event::DragEnded { top_left, monitor, moved });
             }
             Some(r)
         }

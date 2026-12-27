@@ -305,13 +305,9 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_EXITSIZEMOVE => {
             let r = gpui_proc(hwnd, msg, wp, lp);
-            let mut rc = RECT::default();
-            // SAFETY: plain query.
-            unsafe {
-                let _ = GetWindowRect(hwnd, &mut rc);
-            }
-            let moved = gui::let_go_elsewhere(&rc);
+            let let_go = gui::let_go(hwnd);
             refresh_monitors();
+            let Some((rc, moved)) = let_go else { return Some(r) };
             if let Some(monitor) = with(|a| a.monitors.of_window(hwnd)) {
                 if history_shown() {
                     history_dispatch(clip::Event::DragEnded { top_left: PointPx { x: rc.left, y: rc.top }, monitor, moved });
