@@ -9,8 +9,9 @@ use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 /// counts text the same way (REQ-238).
 pub const TEXT_LIMIT: usize = 1_048_576;
 
-fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+fn hex_pair(byte: u8) -> [u8; 2] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    [DIGITS[(byte >> 4) as usize], DIGITS[(byte & 15) as usize]]
 }
 
 /// Lower case only, so that one id has one file name.
@@ -45,7 +46,8 @@ macro_rules! hex_type {
 
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&to_hex(&self.0))
+                let hex = self.0.map(hex_pair);
+                f.write_str(str::from_utf8(hex.as_flattened()).expect("hex digits are ASCII"))
             }
         }
 
