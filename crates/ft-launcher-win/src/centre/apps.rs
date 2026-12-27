@@ -206,7 +206,7 @@ enum Over {
     Row(String),
     SignOut,
     /// Composio could not be told; with the reason.
-    Forget(String),
+    Forget(Why),
 }
 
 /// How it must stand for what was said of it to be true still.
@@ -564,7 +564,7 @@ fn sheet(l: &Live, now: &PluginsNow) -> Option<Sheet> {
     let close = kit::button(ids::CLOSE, text::CLOSE.s());
     match l.over.as_ref()? {
         Over::SignOut => of_composio(tr!("登出 Composio？", "Sign out of Composio?").into(), String::new(), vec![kit::text(&text::sign_out_about(&names(l, now, l.apps.connected())))], vec![cancel, kit::strong_if(ids::CONFIRM_SIGN_OUT, text::CONFIRM_SIGN_OUT.s(), free)]),
-        Over::Forget(why) => of_composio(tr!("没有完全登出", "Not fully signed out").into(), String::new(), vec![kit::warn(why), kit::text(&text::forget_about(&names(l, now, l.apps.connected())))], vec![cancel, kit::strong_if(ids::FORGET, text::FORGET.s(), free)]),
+        Over::Forget(why) => of_composio(tr!("没有完全登出", "Not fully signed out").into(), String::new(), vec![kit::warn(&Step::SignOut.failed(*why).unwrap_or_default()), kit::text(&text::forget_about(&names(l, now, l.apps.connected())))], vec![cancel, kit::strong_if(ids::FORGET, text::FORGET.s(), free)]),
         Over::Row(id) if id == COMPOSIO => {
             if l.apps.signed_in() {
                 let note = text::signed_in(l.apps.project().as_deref());
@@ -689,6 +689,11 @@ fn signed_out(forgotten: bool, unsure: &[String]) -> Said {
     let text = if forgotten { text::SIGNED_OUT } else { text::NOT_FORGOTTEN }.to_string();
     let more = (!unsure.is_empty()).then(|| text::unsure(unsure));
     Said { of: COMPOSIO.into(), text, ok: forgotten, more, holds: Some(Holds::SignedIn(false)) }
+}
+
+/// What was said is in the language from before: it goes.
+pub fn language_changed() {
+    with(|l| l.said = None);
 }
 
 /// 接入 or 登录 on what lies over the page: what is missing, in turn.
@@ -855,7 +860,7 @@ pub fn arrived() -> bool {
                 News::Failed(step, why) => {
                     let said = step.failed(why);
                     if step == Step::SignOut {
-                        l.over = said.clone().map(Over::Forget);
+                        l.over = said.is_some().then_some(Over::Forget(why));
                         asks = true;
                     }
                     fail(l, said);

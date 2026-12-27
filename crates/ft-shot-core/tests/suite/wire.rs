@@ -98,7 +98,11 @@ fn reject_unknown_messages_wrong_direction_and_free_form_content() {
         br#"{"type":"notice","code":"ocr_no_text","args":"secret"}"#,
         br#"{"type":"notice","code":"copy_failed","text":"secret"}"#,
     ] {
-        assert_eq!(FromHelper::decode(&frame(body)), Err(Error::InvalidMessage), "{body:?}");
+        assert_eq!(
+            FromHelper::decode(&frame(body)),
+            Err(Error::InvalidMessage),
+            "{body:?}"
+        );
     }
 }
 
@@ -178,30 +182,32 @@ fn a_copy_that_cleared_the_clipboard_has_its_own_notice() {
 fn language_messages_round_trip_within_their_limits() {
     let ask = ToHelper::Languages {};
     assert_eq!(ToHelper::decode(&ask.encode().unwrap()), Ok(ask));
-    let list = |n: usize, tag: &str, name: &str| {
-        let one = serde_json::json!({ "tag": tag, "name": name });
+    let list = |n: usize, tag: &str, name: &str, english: &str| {
+        let one = serde_json::json!({ "tag": tag, "name": name, "english": english });
         frame(
             &serde_json::to_vec(&serde_json::json!({ "type": "languages", "list": vec![one; n] }))
                 .unwrap(),
         )
     };
     for bytes in [
-        list(0, "ja", "日语"),
-        list(64, "ja", "日语"),
-        list(1, &"a".repeat(128), &"b".repeat(512)),
+        list(0, "ja", "日语", "Japanese"),
+        list(64, "ja", "日语", "Japanese"),
+        list(1, &"a".repeat(128), &"b".repeat(512), &"c".repeat(512)),
         FromHelper::Languages { list: None }.encode().unwrap(),
     ] {
         let decoded = FromHelper::decode(&bytes).unwrap();
         assert_eq!(FromHelper::decode(&decoded.encode().unwrap()), Ok(decoded));
     }
     for bytes in [
-        list(65, "ja", "日语"),
-        list(1, "", "日语"),
-        list(1, "ja", ""),
-        list(1, &"a".repeat(129), "日语"),
-        list(1, "ja", &"b".repeat(513)),
-        list(1, "ja", "a\nb"),
-        frame(br#"{"type":"languages","list":[{"tag":"ja","name":"a","text":"secret"}]}"#),
+        list(65, "ja", "日语", "Japanese"),
+        list(1, "", "日语", "Japanese"),
+        list(1, "ja", "", "Japanese"),
+        list(1, "ja", "日语", ""),
+        list(1, &"a".repeat(129), "日语", "Japanese"),
+        list(1, "ja", &"b".repeat(513), "Japanese"),
+        list(1, "ja", "日语", &"c".repeat(513)),
+        list(1, "ja", "a\nb", "Japanese"),
+        frame(br#"{"type":"languages","list":[{"tag":"ja","name":"a","english":"a","text":"secret"}]}"#),
     ] {
         assert_eq!(FromHelper::decode(&bytes), Err(Error::InvalidMessage));
     }

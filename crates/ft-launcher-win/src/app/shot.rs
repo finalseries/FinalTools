@@ -183,7 +183,7 @@ fn invocation(run: &ToHelper) -> Event {
 }
 
 /// Runs kept for a helper that is not ready. They are sent in one go, together
-/// with up to three other messages, and the writer holds eight.
+/// with up to four other messages, and the writer holds nine.
 const PENDING: usize = 5;
 
 struct Supervisor<C> {
@@ -222,7 +222,7 @@ impl<C: Child> Supervisor<C> {
         // Before a Ready in the pipe, which passes these settings on and then
         // the pending Run.
         let command = match command {
-            Some(Command::Control(event @ Event::Recognition(_))) => {
+            Some(Command::Control(event @ (Event::Recognition(_) | Event::Interface(_)))) => {
                 self.handle(now, event, None);
                 None
             }
@@ -664,6 +664,11 @@ pub(super) fn update_save_options(settings: &ft_shot_core::settings::Settings) {
 /// Not part of `update_save_options`: the helper cannot ask for these.
 pub(super) fn update_recognition(settings: &ft_shot_core::settings::Settings) {
     submit(Command::Control(Event::Recognition(settings.recognition())));
+}
+
+/// The language of the interface, for the helper's windows (04's REQ-442).
+pub(super) fn update_language(language: ft_common::lang::Lang) {
+    submit(Command::Control(Event::Interface(language)));
 }
 
 pub(super) fn stop() {

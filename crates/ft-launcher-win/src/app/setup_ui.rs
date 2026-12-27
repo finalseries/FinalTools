@@ -16,7 +16,7 @@
 //! ```
 //!
 //! The files themselves are put in place by that same installer, run silently as an update runs it; it tells how far
-//! it is in a file of its own ([`Told`]). Then the combinations are looked at, which FinalTools, closed by then, no
+//! it is in a file of its own ([`Told`]), in the language the person has here. Then the combinations are looked at, which FinalTools, closed by then, no
 //! longer holds, and what was chosen is written for its next start ([`super::setup`]).
 //!
 //! Exit code 0: the person is done here, whatever they chose. Any other: the window could not be shown, and Setup shows
@@ -28,21 +28,24 @@ use std::process::{Child, Command};
 use std::rc::Rc;
 use std::time::Duration;
 
+use ft_common::lang::{self, Lang};
 use ft_common::summon::Hotkey;
 use ft_prefs_core::groups::{Group, Value};
 use ft_prefs_core::palette::{Look, Palette, Shade};
-use ft_prefs_core::prefs::Prefs;
+use ft_prefs_core::prefs::{Prefs, UiLanguage};
 use ft_prefs_core::table::{HotkeyId, Registrar};
 use ft_ui::picture::Picture;
 use ft_ui::setup_window::{self as ui, Card, Control, Event, Scene, SetupHandle, SetupHost, Tone};
+use windows::core::HSTRING;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::WindowsAndMessaging::{PostQuitMessage, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE};
+use windows::Win32::UI::WindowsAndMessaging::{PostQuitMessage, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow, ShowWindowAsync, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE};
 
 use super::setup::{self, Choices, Keys};
 use crate::base64::{decode, decoded_len};
+use crate::centre::general;
 use crate::centre::guide::{CHOSEN, PLUGINS};
 use crate::snip::{self, Standing};
 
@@ -252,6 +255,8 @@ enum Step {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Do {
     Nothing,
+    /// The window goes over to the language chosen now.
+    Speak(Lang),
     Install,
     /// The combinations or Windows' choice are to be looked at now.
     Look,
@@ -264,8 +269,14 @@ enum Do {
     End(bool),
 }
 
+/// The languages, by their own names as on the settings' page.
+const LANGUAGES: [(Lang, &str); 2] = [(Lang::Zh, general::text::CHINESE), (Lang::En, general::text::ENGLISH)];
+
 struct State {
     request: Request,
+    /// The language in use, and the one the window came up in.
+    language: Lang,
+    language_was: Lang,
     updating: bool,
     step: Step,
     plugins: [Plugin; PLUGINS.len()],
@@ -297,7 +308,7 @@ fn caps(name: &str) -> Vec<String> {
 }
 
 impl State {
-    fn new(request: Request) -> State {
+    fn new(request: Request, language: Lang) -> State {
         let waits = setup::plugins(&request.data);
         // A broken one can be chosen, and is installed anew.
         let whole = super::plugins::whole(&request.data);
@@ -314,6 +325,8 @@ impl State {
         State {
             updating: request.app.join("finaltools.exe").is_file(),
             request,
+            language,
+            language_was: language,
             step: Step::Welcome,
             plugins,
             told: Told::default(),
@@ -356,7 +369,9 @@ impl State {
     /// What is written. Of two that are the same neither is: what is in force stays.
     fn choices(&self) -> Choices {
         let changed = |row: &Row| row.changed().filter(|_| !self.clash());
-        Choices { summon: changed(&self.summon), capture: changed(&self.capture), take_back: self.take_back, pins: self.keys.waits.pins || self.first(), plugins: self.wanted(), starts: 0 }
+        // Whoever left the language alone, or came back to it, changes no setting.
+        let language = if self.language == self.language_was { self.keys.waits.language } else { Some(UiLanguage::always(self.language)) };
+        Choices { language, summon: changed(&self.summon), capture: changed(&self.capture), take_back: self.take_back, pins: self.keys.waits.pins || self.first(), plugins: self.wanted(), starts: 0 }
     }
 
     /// The two rows as they stand: `wanted` chosen, and nothing offered that something else of FinalTools has.
@@ -411,6 +426,13 @@ impl State {
                 }
                 Do::Nothing
             }
+            (Step::Welcome, Event::Language(i)) => match LANGUAGES.get(i) {
+                Some(&(to, _)) if to != self.language => {
+                    self.language = to;
+                    Do::Speak(to)
+                }
+                _ => Do::Nothing,
+            },
             (Step::Welcome, Event::Button(1)) | (Step::Failed(_), Event::Button(1)) => {
                 self.step = Step::Installing;
                 // Kept over a second try: FinalTools was closed by the first.
@@ -478,7 +500,16 @@ impl State {
                     ..Card::default()
                 });
                 let (heading, says, go) = if self.updating { (text::UPDATING, text::UPDATING_TEXT, text::UPDATE) } else { (text::WELCOME, text::WELCOME_TEXT, text::INSTALL) };
-                Scene { heading: heading.into(), text: says.into(), cards: cards.collect(), note: text::PLUGINS_NOTE.into(), buttons: words(&[text::CANCEL.s(), go.s()]), ..base }
+                Scene {
+                    heading: heading.into(),
+                    languages: words(&LANGUAGES.map(|(_, name)| name)),
+                    language: LANGUAGES.iter().position(|(l, _)| *l == self.language).unwrap_or(0),
+                    text: says.into(),
+                    cards: cards.collect(),
+                    note: text::PLUGINS_NOTE.into(),
+                    buttons: words(&[text::CANCEL.s(), go.s()]),
+                    ..base
+                }
             }
             Step::Installing => {
                 let percent = self.told.percent.unwrap_or(0);
@@ -563,6 +594,13 @@ impl SetupHost for Host {
         let then = self.state.borrow_mut().event(event);
         match then {
             Do::Nothing => {}
+            Do::Speak(language) => {
+                lang::set(language);
+                if let Some(window) = &*self.window.borrow() {
+                    // SAFETY: this process's own window, on its thread.
+                    let _ = unsafe { SetWindowTextW(HWND(window.hwnd() as *mut _), &HSTRING::from(text::TITLE.s())) };
+                }
+            }
             Do::Install => self.install(),
             Do::Look => self.look(),
             Do::OpenSettings => {
@@ -593,6 +631,8 @@ impl Host {
         let mut state = self.state.borrow_mut();
         let mut setup = Command::new(&state.request.setup);
         setup.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOSTART=1"]);
+        // By its name in the script's [Languages].
+        setup.arg(format!("/LANG={}", match state.language { Lang::Zh => "zh_cn", Lang::En => "en" }));
         setup.arg(format!("/PLUGINS={}", state.wanted().join(",")));
         setup.arg(format!("/TOLD={}", self.told.display())).arg(format!("/LOG={}", self.log.display()));
         if let Some(dir) = &state.request.dir {
@@ -714,6 +754,16 @@ fn place(hwnd: HWND) {
     }
 }
 
+/// The language to come up in: the one FinalTools has, or will have at its next start; the rule of 跟随系统 where it has
+/// no settings yet.
+fn language(data: &Path) -> Lang {
+    let set = match setup::group(data, Group::Preferences) {
+        Value::Preferences(p) => p.language,
+        _ => UiLanguage::default(),
+    };
+    setup::language_waits(data).unwrap_or(set).lang(crate::language::system())
+}
+
 /// Shows the installer's window until the person is done with it. Returns the process exit code.
 pub fn setup_ui(request: &Path) -> i32 {
     let Some(parsed) = std::fs::read(request).ok().and_then(|b| Request::parse(&String::from_utf8_lossy(&b))) else { return BAD_REQUEST };
@@ -722,8 +772,10 @@ pub fn setup_ui(request: &Path) -> i32 {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let _apartment = super::Apartment::enter();
+    let language = language(&parsed.data);
+    lang::set(language);
     let host = Rc::new(Host {
-        state: RefCell::new(State::new(parsed)),
+        state: RefCell::new(State::new(parsed, language)),
         child: RefCell::default(),
         window: RefCell::default(),
         told: request.with_file_name("told.txt"),
@@ -792,7 +844,7 @@ mod tests {
 
     fn state(asked: bool) -> State {
         let nowhere = std::env::temp_dir().join("ft-setup-ui-nowhere");
-        State::new(Request { setup: r"C:\t\setup.exe".into(), data: nowhere.join("data"), app: nowhere.join("app"), version: "1.2.3".into(), asked, ..Request::default() })
+        State::new(Request { setup: r"C:\t\setup.exe".into(), data: nowhere.join("data"), app: nowhere.join("app"), version: "1.2.3".into(), asked, ..Request::default() }, Lang::Zh)
     }
 
     fn installed(s: State) -> State {
@@ -839,6 +891,42 @@ mod tests {
         assert_eq!(s.wanted(), ["imagegen"]);
         s.event(Event::Control(4));
         assert!(s.wanted().is_empty());
+    }
+
+    #[test]
+    fn only_a_language_the_person_changed_to_is_written() {
+        assert_eq!(installed(state(false)).choices().language, None);
+        let mut s = state(false);
+        assert_eq!((s.scene().languages, s.scene().language), (vec!["简体中文".to_string(), "English".to_string()], 0));
+        assert_eq!(s.event(Event::Language(0)), Do::Nothing, "in use already");
+        assert_eq!(s.event(Event::Language(1)), Do::Speak(Lang::En));
+        let shown = lang::with(Lang::En, || s.scene());
+        assert_eq!((shown.heading.as_str(), shown.language), ("Welcome to FinalTools", 1));
+        let mut s = installed(s);
+        assert!(s.scene().languages.is_empty(), "on the first page only");
+        assert_eq!(s.choices().language, Some(UiLanguage::English));
+        assert_eq!(s.event(Event::Language(0)), Do::Nothing);
+
+        // Back to the one it came up in: nothing was changed, and what an earlier install left is still to come.
+        let mut s = state(false);
+        s.event(Event::Language(1));
+        assert_eq!(s.event(Event::Language(0)), Do::Speak(Lang::Zh));
+        let waits = Choices { language: Some(UiLanguage::Chinese), ..Choices::default() };
+        assert_eq!(installed_with(s, Vec::new(), waits).choices().language, Some(UiLanguage::Chinese));
+    }
+
+    #[test]
+    fn the_window_comes_up_in_the_language_of_the_settings() {
+        let data = std::env::temp_dir().join(format!("ft-setup-ui-language-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        assert_eq!(language(&data), crate::language::system(), "nothing is set");
+        for (set, waits, is) in [("en", "", Lang::En), ("zh-CN", "", Lang::Zh), ("en", "language\tzh-CN\n", Lang::Zh)] {
+            std::fs::write(data.join(Group::Preferences.file()), format!(r#"{{"v":1,"data":{{"language":"{set}"}}}}"#)).unwrap();
+            std::fs::write(data.join(setup::FILE), waits).unwrap();
+            assert_eq!(language(&data), is, "{set} {waits:?}");
+        }
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]
@@ -933,7 +1021,7 @@ mod tests {
     fn setups_own_parameters_hold_in_the_window() {
         let given = |plugins: &str| {
             let r = Request { plugins: Some(plugins.split(',').map(str::to_string).collect()), no_start: true, ..state(false).request };
-            State::new(r)
+            State::new(r, Lang::Zh)
         };
         assert!(given("").wanted().is_empty());
         let mut s = given("imagegen");
@@ -1028,13 +1116,13 @@ mod tests {
         let folder = data.join("plugins").join("tinyimg");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("plugin.json"), "{").unwrap();
-        let s = State::new(Request { data: data.clone(), ..state(false).request });
+        let s = State::new(Request { data: data.clone(), ..state(false).request }, Lang::Zh);
         assert!(!s.plugins[3].here && s.wanted() == FIRST);
         let manifest = r#"{"api":2,"id":"tinyimg","name":"TinyImg","version":"1.0.0","author":"B","keywords":["tiny"],"entry":"p.exe"}"#;
         std::fs::write(folder.join("plugin.json"), manifest).unwrap();
-        assert!(!State::new(s.request.clone()).plugins[3].here, "its program is missing");
+        assert!(!State::new(s.request.clone(), Lang::Zh).plugins[3].here, "its program is missing");
         std::fs::write(folder.join("p.exe"), b"").unwrap();
-        assert!(State::new(s.request.clone()).plugins[3].here);
+        assert!(State::new(s.request.clone(), Lang::Zh).plugins[3].here);
         let _ = std::fs::remove_dir_all(&data);
     }
 

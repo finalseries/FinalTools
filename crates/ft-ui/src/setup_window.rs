@@ -80,6 +80,9 @@ pub struct Scene {
     /// The step in hand.
     pub at: usize,
     pub heading: String,
+    /// The languages to choose from, at the end of the heading's line, and the one in use.
+    pub languages: Vec<String>,
+    pub language: usize,
     pub text: String,
     pub cards: Vec<Card>,
     /// How far the work is, in hundredths; its line says what is being done.
@@ -103,6 +106,7 @@ pub enum Event {
     Choose(usize, usize),
     /// The switch at a card's foot.
     Extra(usize),
+    Language(usize),
     /// The × or Esc.
     Close,
 }
@@ -328,20 +332,24 @@ impl Setup {
             // With no control there, how it stands is at the title line's end.
             Control::None => div().flex().items_start().gap(px(16.0)).child(words).children(status.take()).into_any_element(),
         };
-        let options = (!card.options.is_empty()).then(|| {
-            div().flex().flex_wrap().gap(px(6.0)).children(card.options.iter().enumerate().map(|(o, label)| {
-                let (id, event) = (("option", i << 8 | o), Event::Choose(i, o));
-                if o == card.chosen {
-                    self.filled(id, t, event).h(px(PILL)).px(px(13.0)).flex().items_center().rounded_full().text_size(px(NOTE)).child(shared(label))
-                } else {
-                    Self::pill(self.pressable(id, t, event), t).child(shared(label))
-                }
-            }))
-        });
+        let options = (!card.options.is_empty())
+            .then(|| self.options(&card.options, card.chosen, t, |o| (("option", i << 8 | o), Event::Choose(i, o))).flex_wrap());
         let extra = card.extra.as_ref().map(|(label, on)| {
             self.switch(("extra", i), t, Event::Extra(i), true).text_size(px(NOTE)).child(div().flex_1().min_w_0().child(shared(label))).child(Self::track(*on, true, t))
         });
         div().raised(t).rounded(px(glass::CARD_RADIUS)).p(px(CARD_PAD)).flex().flex_col().gap(px(10.0)).child(top).children(options).children(status).children(extra)
+    }
+
+    /// Capsules in a row, the chosen one filled; `each` says a capsule's name and what a click on it is.
+    fn options(&self, labels: &[String], chosen: usize, t: &Theme, each: impl Fn(usize) -> ((&'static str, usize), Event)) -> Div {
+        div().flex().gap(px(6.0)).children(labels.iter().enumerate().map(|(o, label)| {
+            let (id, event) = each(o);
+            if o == chosen {
+                self.filled(id, t, event).h(px(PILL)).px(px(13.0)).flex().items_center().rounded_full().text_size(px(NOTE)).child(shared(label))
+            } else {
+                Self::pill(self.pressable(id, t, event), t).child(shared(label))
+            }
+        }))
     }
 
     /// A dot and a line: how the card's subject stands.
@@ -441,7 +449,16 @@ impl Setup {
             .px(px(PAD))
             .pt(px(40.0))
             .pb(px(PAD - 4.0))
-            .child(div().text_size(px(24.0)).line_height(px(34.0)).font_weight(FontWeight::SEMIBOLD).child(shared(&scene.heading)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(16.0))
+                    .child(div().flex_1().min_w_0().text_size(px(24.0)).line_height(px(34.0)).font_weight(FontWeight::SEMIBOLD).child(shared(&scene.heading)))
+                    .when(!scene.languages.is_empty(), |d| {
+                        d.child(self.options(&scene.languages, scene.language, t, |o| (("language", o), Event::Language(o))).flex_none())
+                    }),
+            )
             .when(!scene.text.is_empty(), |d| d.child(div().mt(px(4.0)).text_color(t.secondary).child(shared(&scene.text))))
             .when(!scene.keys.is_empty(), |d| d.child(Self::keycaps(&scene.keys, t)))
             .children(scene.progress.as_ref().map(|(percent, says)| Self::progress(*percent, says, t)))
@@ -583,6 +600,7 @@ mod tests {
                 card(Control::Button("打开".into()), &["Alt+Space", "Ctrl+Alt+Space"], Some(("抢回".into(), false))),
             ],
             buttons: vec!["关闭".into(), "安装".into()],
+            languages: vec!["简体中文".into(), "English".into()],
             closes: true,
             ..Scene::default()
         }
@@ -608,6 +626,7 @@ mod tests {
             ("ft-setup-control-2", Event::Control(2)),
             ("ft-setup-option-513", Event::Choose(2, 1)),
             ("ft-setup-extra-2", Event::Extra(2)),
+            ("ft-setup-language-1", Event::Language(1)),
             ("ft-setup-button-0", Event::Button(0)),
             ("ft-setup-button-1", Event::Button(1)),
             ("ft-setup-close-0", Event::Close),

@@ -1002,7 +1002,8 @@ mod tests {
 
     #[test]
     fn the_notices_list_packages_and_hold_their_texts() {
-        assert!(NOTICES.starts_with("第三方组件许可声明"), "{}", &NOTICES[..NOTICES.len().min(200)]);
-        assert!(NOTICES.contains("windows "), "the windows crate is listed");
+        let list: Vec<&str> = NOTICES.lines().take_while(|l| !l.is_empty()).collect();
+        assert!(list.iter().any(|l| l.starts_with("windows 0.") && l.ends_with(": MIT OR Apache-2.0")), "{list:?}");
+        assert!(list.iter().all(|l| l.is_ascii()), "what this program writes itself has no language");
     }
 }

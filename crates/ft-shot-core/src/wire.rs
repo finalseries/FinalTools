@@ -12,9 +12,10 @@ use crate::{
     ocr::{Languages, Recognition},
     settings::{valid_folder, Format, SaveMode, Settings},
 };
+use ft_common::lang::Lang;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 pub const MAX_JSON: usize = 1 << 20;
 
 /// One successful parent directory, only for the lifetime of the host.
@@ -141,6 +142,11 @@ pub enum ToHelper {
     /// change: the menu of a pin starts recognitions without a Run
     /// (SC-REQ-825).
     Recognition(Recognition),
+    /// The language of the interface. Sent after Ready, before anything that
+    /// shows a text, and at every change.
+    Interface {
+        language: Lang,
+    },
     SaveContext {
         id: u64,
         previous: Option<SaveFolder>,

@@ -231,6 +231,18 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     // Hotkeys of an install after which FinalTools was not started yet stay as the plug-ins are replaced.
     std::fs::write(&choices, "plugin\timagegen\r\nstarts\t2\r\nsummon\t196640\r\ncapture\t393281\r\ntake_back\r\n").unwrap();
     let hotkeys = ["summon\t196640", "capture\t393281", "take_back"];
+    // So does a language, whatever that silent run speaks itself.
+    let waiting = format!("{}language\ten\r\n", std::fs::read_to_string(&choices).unwrap());
+    install_with(&setup_next, &app, &tmp.join("setup-language.log"), &["/PLUGINS=tinyimg", "/LANG=zh_cn"]);
+    assert_eq!(chosen().unwrap(), [&["plugin\ttinyimg"][..], &hotkeys].concat(), "none was chosen");
+    std::fs::write(&choices, &waiting).unwrap();
+    install_with(&setup_next, &app, &tmp.join("setup-language-waits.log"), &["/PLUGINS=tinyimg", "/LANG=zh_cn"]);
+    assert_eq!(chosen().unwrap(), [&["plugin\ttinyimg", "language\ten"][..], &hotkeys].concat());
+    // FinalTools takes a file with a byte order mark too.
+    std::fs::write(&choices, "\u{feff}language\ten\r\nplugin\timagegen\r\n").unwrap();
+    install_with(&setup_next, &app, &tmp.join("setup-language-mark.log"), &["/PLUGINS=tinyimg", "/LANG=zh_cn"]);
+    assert_eq!(chosen().unwrap(), ["plugin\ttinyimg", "language\ten"], "behind the mark");
+    std::fs::write(&choices, waiting.replace("language\ten\r\n", "")).unwrap();
     let told = tmp.join("told 安装.txt");
     let told_arg = format!("/TOLD={}", told.display());
     install_with(&setup_next, &app, &tmp.join("setup-told.log"), &["/PLUGINS=tinyimg,imagegen", &told_arg]);
@@ -257,16 +269,24 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     };
     read_only(true);
     std::fs::remove_file(&told).unwrap();
-    let log = tmp.join("setup-unwritten.log");
-    let status = Command::new(&setup_next)
-        .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/PLUGINS=", &told_arg, &format!("/DIR={}", app.display()), &format!("/LOG={}", log.display())])
-        .status()
-        .expect("setup runs");
-    wait_log_closed(&log);
+    // It is said in the language asked for, else in the one of FinalTools' settings (04's REQ-442).
+    let set = data.join("launcher").join("preferences.json");
+    std::fs::write(&set, "{\r\n\t\"v\": 1,\r\n\t\"data\": { \"x\": [{ \"language\": \"en\" }], \"l\\u0061nguage\" :\r\n\t\t\"zh\\u002DCN\", \"language \": \"en\", \"y\": \"笔\\\"\" }, \"language\": \"en\" }").unwrap();
+    for (n, language, says) in [(1, Some("/LANG=en"), "The files are installed"), (2, None, "文件已装好")] {
+        let log = tmp.join(format!("setup-unwritten-{n}.log"));
+        let status = Command::new(&setup_next)
+            .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/PLUGINS=", &told_arg, &format!("/DIR={}", app.display()), &format!("/LOG={}", log.display())])
+            .args(language)
+            .status()
+            .expect("setup runs");
+        wait_log_closed(&log);
+        assert_eq!(status.code(), Some(10));
+        let said = std::fs::read_to_string(&told).unwrap();
+        assert!(said.lines().any(|l| l.starts_with(&format!("failed\t{says}"))) && said.lines().any(|l| l.starts_with("app\t")), "{said}");
+        std::fs::remove_file(&told).unwrap();
+    }
+    std::fs::remove_file(&set).unwrap();
     read_only(false);
-    assert_eq!(status.code(), Some(10));
-    let said = std::fs::read_to_string(&told).unwrap();
-    assert!(said.lines().any(|l| l.starts_with("failed\t")) && said.lines().any(|l| l.starts_with("app\t")), "{said}");
     assert_eq!(std::fs::read_to_string(&choices).unwrap(), before);
 
     // Uninstall 1: a Run value that starts another copy is kept; without /DELETEDATA the data stays untouched.

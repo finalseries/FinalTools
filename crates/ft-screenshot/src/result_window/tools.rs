@@ -192,7 +192,7 @@ impl State {
                 out.extend(self.installed.borrow().iter().map(|l| {
                     let chosen = wanted.is_some() && l.tag.eq_ignore_ascii_case(&used);
                     let act = Act::Language(Some(l.tag.clone()));
-                    marked(l.name.replace('&', "&&"), act, chosen)
+                    marked(l.shown().replace('&', "&&"), act, chosen)
                 }));
                 out.push(Entry::Line);
                 out.push(Entry::Note(

@@ -37,6 +37,26 @@ fn a_stored_language_is_used_only_while_its_exact_tag_is_installed() {
     }
 }
 
+/// 04's REQ-442, on a Windows that is in neither language of the interface.
+#[test]
+fn a_recognition_language_has_a_name_in_both_languages() {
+    use ft_common::lang::{with, Lang};
+    let chinese = |tag| ft_shot_core::ocr::chinese_name(tag);
+    assert_eq!(chinese("en-US").unwrap(), "英语(美国)");
+    assert_eq!(chinese("ja").unwrap(), "日语");
+    assert_eq!(chinese("en-AU").unwrap(), "英语(en-AU)");
+    assert_eq!(chinese("ZH-hans-CN").unwrap(), "简体中文(ZH-hans-CN)");
+    assert_eq!(chinese("jam"), None);
+    assert_eq!(chinese("e"), None);
+    let german = ft_shot_core::ocr::Language {
+        tag: "de".into(),
+        name: chinese("de").unwrap(),
+        english: "German".into(),
+    };
+    assert_eq!(german.shown(), "德语");
+    assert_eq!(with(Lang::En, || german.shown().to_owned()), "German");
+}
+
 #[test]
 fn same_as_system_takes_the_first_preferred_language_that_resolves() {
     let used = |preferred: &[Option<usize>]| choose(None, INSTALLED, preferred);

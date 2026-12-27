@@ -16,6 +16,7 @@ pub mod hotkeys;
 pub mod history;
 pub mod icons;
 pub mod indexer;
+mod language;
 pub mod info;
 pub mod instance;
 pub mod launch;

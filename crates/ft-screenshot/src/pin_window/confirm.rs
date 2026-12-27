@@ -1,6 +1,7 @@
 //! A modeless prompt. The window procedure records a choice only. The
 //! board consumes it after dispatch, before the next queued message.
 use super::{monitor_work_at_cursor, Class, Notice, Window};
+use crate::labels::keep;
 use ft_common::{tr, trf, wtr};
 use ft_shot_core::watch::Choice;
 use windows::{
@@ -65,6 +66,7 @@ impl Confirm {
             )
             .map_err(oom)?;
             let window = Window(h);
+            keep(h, || tr!("关闭所有贴图", "Close all pins").to_owned());
             let dpi = GetDpiForWindow(h);
             if dpi == 0 {
                 return Err(Notice::OutOfMemory);
@@ -109,13 +111,13 @@ impl Confirm {
             let font = Owned::new(font);
             let child = |id: usize,
                          class: PCWSTR,
-                         label: &HSTRING,
+                         label: Box<dyn Fn() -> String>,
                          style: WINDOW_STYLE,
                          [x, y, w, hgt]: [i32; 4]| {
                 let control = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     class,
-                    label,
+                    &HSTRING::from(label()),
                     WS_VISIBLE | WS_CHILD | style,
                     px(x),
                     px(y),
@@ -127,14 +129,15 @@ impl Confirm {
                     None,
                 )
                 .map_err(oom)?;
+                keep(control, label);
                 SendMessageW(control, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
                 Ok::<_, Notice>(control)
             };
             child(
                 100,
                 w!("STATIC"),
-                &HSTRING::from(
-                    trf!(zh: ("确定要关闭全部 {count} 张贴图吗？"), en: ("Close {}?", ft_common::lang::count(count, "pin", "pins"))),
+                Box::new(
+                    move || trf!(zh: ("确定要关闭全部 {count} 张贴图吗？"), en: ("Close {}?", ft_common::lang::count(count, "pin", "pins"))),
                 ),
                 WINDOW_STYLE::default(),
                 [18, 20, 324, 42],
@@ -142,14 +145,14 @@ impl Confirm {
             child(
                 CLOSE_ALL,
                 w!("BUTTON"),
-                &HSTRING::from(tr!("关闭全部", "Close all")),
+                Box::new(|| tr!("关闭全部", "Close all").to_owned()),
                 WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 [132, 70, 100, 34],
             )?;
             let cancel = child(
                 CANCEL,
                 w!("BUTTON"),
-                &HSTRING::from(tr!("取消", "Cancel")),
+                Box::new(|| tr!("取消", "Cancel").to_owned()),
                 WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
                 [244, 70, 100, 34],
             )?;

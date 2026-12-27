@@ -291,6 +291,16 @@ fn close() {
     FIND.with(|f| f.borrow_mut().show(""));
 }
 
+/// What was said is in the language from before: it goes. The commands to choose from have their names in the new one.
+pub fn language_changed() {
+    say("");
+    if CHOOSING.with(|c| c.get()).is_some() {
+        let marked = MARKED.with(|m| m.get());
+        refresh_picks();
+        MARKED.with(|m| m.set(marked.min(PICKS.with(|p| p.borrow().len()).saturating_sub(1))));
+    }
+}
+
 /// Why something was not done, on the page or beside the command's hotkeys on 指令.
 pub fn say(t: &str) {
     STATUS.with(|s| *s.borrow_mut() = t.to_string());

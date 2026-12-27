@@ -5,6 +5,7 @@ use super::{
     theme::{colour, Theme},
     Class, Notice,
 };
+use crate::labels::keep;
 use crate::platform::draw_pixels;
 use ft_common::{tr, wtr};
 use ft_screenshot::{
@@ -295,6 +296,7 @@ impl Picture {
                 None,
             )
             .map_err(|_| Notice::OutOfMemory)?;
+            keep(h, || tr!("识别的画面", "Recognized picture").to_owned());
             Class::double_clicks(h);
             let data = std::ptr::from_ref(self) as isize;
             SetWindowLongPtrW(h, GWLP_USERDATA, data);

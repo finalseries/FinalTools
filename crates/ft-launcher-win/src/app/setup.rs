@@ -4,6 +4,7 @@
 //! its parts; a combination is the number [`crate::takeback::pack`] makes:
 //!
 //! ```text
+//! language <zh-CN|en>        the language the person changed the installer to (04's REQ-442)
 //! summon   <combination>     the summon hotkey
 //! capture  <combination>     the capture's hotkey
 //! take_back                  抢回呼出快捷键 on
@@ -13,8 +14,8 @@
 //! starts   <n>               written by this module: the starts at which the plug-ins could not be had
 //! ```
 //!
-//! The hotkeys are saved as an edit on their pages would be, before the first registration, so a start with a choice
-//! says nothing about the combination it replaced; one that could not be saved stays in the file, and one that something
+//! The language and the hotkeys are saved as an edit on their pages would be, before the first text and the first
+//! registration, so a start with a choice says nothing about the combination it replaced; one that could not be saved stays in the file, and one that something
 //! else of FinalTools has is dropped. The plug-ins go through the store's own checked path
 //! ([`super::plugins`]); one that could not be had stays in the file for the next start, at most [`STARTS`] times.
 
@@ -28,7 +29,7 @@ use ft_launcher_core::session::{PIN_PLACE, PLUGIN_PREFIX};
 use ft_launcher_core::settings::Settings;
 use ft_launcher_core::user::UserData;
 use ft_prefs_core::groups::{self, Group, Value};
-use ft_prefs_core::prefs::Prefs;
+use ft_prefs_core::prefs::{Prefs, UiLanguage};
 
 use super::shot_settings;
 use crate::centre::guide;
@@ -45,8 +46,13 @@ const WRITTEN_WITHIN: Duration = Duration::from_secs(2);
 const MAX_BYTES: u64 = 4096;
 const MAX_PLUGINS: usize = 16;
 
+/// The languages by their names in the file, which are those of the setting.
+const LANGUAGES: [(&str, UiLanguage); 2] = [("zh-CN", UiLanguage::Chinese), ("en", UiLanguage::English)];
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Choices {
+    /// Never 跟随系统: whoever left the installer's language alone chose none.
+    pub(super) language: Option<UiLanguage>,
     pub(super) summon: Option<Hotkey>,
     pub(super) capture: Option<Hotkey>,
     pub(super) take_back: bool,
@@ -62,6 +68,7 @@ impl Choices {
         let hotkey = |v: &str| v.parse().ok().map(unpack).filter(|hk| ft_prefs_core::hotkey::form(*hk).is_ok());
         for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
             match line.split_once('\t').unwrap_or((line, "")) {
+                ("language", v) => c.language = LANGUAGES.iter().find(|(name, _)| *name == v).map(|(_, l)| *l).or(c.language),
                 ("summon", v) => c.summon = hotkey(v),
                 ("capture", v) => c.capture = hotkey(v),
                 ("take_back", _) => c.take_back = true,
@@ -78,7 +85,8 @@ impl Choices {
 
     fn text(&self) -> String {
         let hotkey = |name: &str, hk: Option<Hotkey>| hk.map(|hk| format!("{name}\t{}\n", pack(hk))).unwrap_or_default();
-        let mut text = hotkey("summon", self.summon) + &hotkey("capture", self.capture);
+        let language = LANGUAGES.iter().find(|(_, l)| Some(*l) == self.language).map(|(name, _)| format!("language\t{name}\n"));
+        let mut text = language.unwrap_or_default() + &hotkey("summon", self.summon) + &hotkey("capture", self.capture);
         if self.take_back {
             text.push_str("take_back\n");
         }
@@ -127,11 +135,12 @@ fn write(dir: &Path, c: &Choices) -> bool {
     saved.is_ok()
 }
 
-/// The hotkeys the person chose, saved, and in `settings` and `prefs` as this start uses them. Before the hotkeys are
-/// registered and screenshot.json is read. What could not be saved is tried again at the next start.
-pub(super) fn take_hotkeys(store: &Store, settings: &mut Settings, prefs: &mut Prefs) {
+/// The language and the hotkeys the person chose, saved, and in `settings` and `prefs` as this start uses them. Before
+/// the first text is made, the hotkeys are registered and screenshot.json is read. What could not be saved is tried
+/// again at the next start.
+pub(super) fn take_settings(store: &Store, settings: &mut Settings, prefs: &mut Prefs) {
     let Some(chosen) = read(store.dir()) else { return };
-    if chosen.summon.is_none() && chosen.capture.is_none() && !chosen.take_back {
+    if chosen.language.is_none() && chosen.summon.is_none() && chosen.capture.is_none() && !chosen.take_back {
         return;
     }
     let others = others(store.dir());
@@ -152,8 +161,8 @@ pub(super) fn take_hotkeys(store: &Store, settings: &mut Settings, prefs: &mut P
             *settings = next;
         }
     }
-    if chosen.take_back {
-        let next = Prefs { take_back_summon: true, ..prefs.clone() };
+    if chosen.take_back || chosen.language.is_some() {
+        let next = Prefs { take_back_summon: chosen.take_back || prefs.take_back_summon, language: chosen.language.unwrap_or(prefs.language), ..prefs.clone() };
         if store.save(Value::Preferences(next.clone())).is_ok() {
             *prefs = next;
         }
@@ -162,6 +171,7 @@ pub(super) fn take_hotkeys(store: &Store, settings: &mut Settings, prefs: &mut P
     if store.flush(WRITTEN_WITHIN) {
         left.summon = left.summon.filter(|hk| *hk != settings.hotkey);
         left.take_back = left.take_back && !prefs.take_back_summon;
+        left.language = left.language.filter(|l| *l != prefs.language);
     }
     // Each gets the other's, and only the capture's is on disk: both would have one combination there. The capture's goes
     // back, and both wait.
@@ -178,8 +188,8 @@ pub(super) fn take_hotkeys(store: &Store, settings: &mut Settings, prefs: &mut P
     if left.summon.is_none_or(|hk| hk == settings.hotkey) && left.capture.is_some_and(|hk| shot_settings::choose_capture(store, hk)) {
         left.capture = None;
     }
-    let waits = left.summon.is_some() || left.capture.is_some() || left.take_back;
-    log(if waits { "setup: hotkeys chosen in the installer could not all be saved; they wait for the next start" } else { "setup: the hotkeys chosen in the installer are taken over" });
+    let waits = left.language.is_some() || left.summon.is_some() || left.capture.is_some() || left.take_back;
+    log(if waits { "setup: settings chosen in the installer could not all be saved; they wait for the next start" } else { "setup: the settings chosen in the installer are taken over" });
     write(store.dir(), &left);
 }
 
@@ -273,6 +283,11 @@ pub(super) fn settled(dir: &Path, failed: &[String]) -> Left {
     let gone = left.is_empty();
     write(dir, &Choices { plugins: left, starts: if gone { 0 } else { starts }, ..was });
     if gone { Left::GivenUp } else { Left::Waits { told: starts > 1 } }
+}
+
+/// The language chosen at an earlier install and not taken over yet.
+pub(super) fn language_waits(dir: &Path) -> Option<UiLanguage> {
+    read(dir)?.language
 }
 
 /// The combinations in force, as the settings files say; one that is not set is `None`.
@@ -448,6 +463,25 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_language_is_saved_once() {
+        let dir = folder("language");
+        let file = dir.join(FILE);
+        for (name, chosen) in LANGUAGES {
+            std::fs::write(&file, format!("language\t{name}\nplugin\ttinyimg\n")).unwrap();
+            assert_eq!(language_waits(&dir), Some(chosen));
+            let store = Store::open(&dir).unwrap();
+            let (mut settings, mut prefs) = (Settings::default(), Prefs { take_back_summon: true, ..Prefs::default() });
+            take_settings(&store, &mut settings, &mut prefs);
+            assert_eq!(prefs, Prefs { take_back_summon: true, language: chosen, ..Prefs::default() });
+            assert_eq!(group(&dir, Group::Preferences), Value::Preferences(prefs), "on disk");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "plugin\ttinyimg\n");
+        }
+        assert_eq!(Choices::parse("language\tsystem\nlanguage\n"), Choices::default());
+        assert_eq!(Choices::parse("language\ten\nlanguage\tsystem\n").language, Some(UiLanguage::English));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn chosen_hotkeys_are_saved_once_and_the_plugins_stay() {
         let dir = folder("hotkeys");
         std::fs::write(dir.join(FILE), format!("summon\t{}\ncapture\t{}\ntake_back\nplugin\ttinyimg\n", pack(K), pack(SHOT))).unwrap();
@@ -456,7 +490,7 @@ mod tests {
         let (mut settings, mut prefs) = (Settings::default(), Prefs::default());
         {
             let store = Store::open(&dir).unwrap();
-            take_hotkeys(&store, &mut settings, &mut prefs);
+            take_settings(&store, &mut settings, &mut prefs);
         }
         assert!(settings.hotkey == K && prefs.take_back_summon);
         assert_eq!(shot_settings::capture_of(&dir, false), Some(SHOT));
@@ -472,7 +506,7 @@ mod tests {
         for (summon, capture) in [(history(), history()), (THIRD, THIRD), (history(), K)] {
             std::fs::write(dir.join(FILE), format!("summon\t{}\ncapture\t{}\n", pack(summon), pack(capture))).unwrap();
             let before = settings.clone();
-            take_hotkeys(&store, &mut settings, &mut prefs);
+            take_settings(&store, &mut settings, &mut prefs);
             assert_eq!(settings, before);
             assert!(!dir.join(FILE).exists());
         }
@@ -502,7 +536,7 @@ mod tests {
         std::fs::write(dir.join(FILE), &text).unwrap();
         let (mut settings, mut prefs) = (Settings::default(), Prefs::default());
         let store = Store::open(&dir).unwrap();
-        take_hotkeys(&store, &mut settings, &mut prefs);
+        take_settings(&store, &mut settings, &mut prefs);
         assert_eq!(settings.hotkey, K);
         assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), text);
         assert_eq!(begin(&dir), ["tinyimg"]);
@@ -512,11 +546,11 @@ mod tests {
 
         // Only what is saved goes.
         unblock(&dir.join(Group::Launcher.file()));
-        take_hotkeys(&store, &mut settings, &mut prefs);
+        take_settings(&store, &mut settings, &mut prefs);
         assert_eq!(read(&dir), Some(Choices { capture: Some(SHOT), ..Choices::default() }));
         assert!(matches!(group(&dir, Group::Launcher), Value::Launcher(s) if s.hotkey == K));
         unblock(&dir.join("screenshot.json"));
-        take_hotkeys(&store, &mut settings, &mut prefs);
+        take_settings(&store, &mut settings, &mut prefs);
         assert!(!dir.join(FILE).exists() && keys(&dir).take_back);
         assert_eq!(shot_settings::capture_of(&dir, false), Some(SHOT));
         drop(store);
@@ -582,12 +616,12 @@ mod tests {
         let text = format!("summon\t{}\ncapture\t{}\n", pack(K), pack(own));
         std::fs::write(dir.join(FILE), &text).unwrap();
         let (mut settings, mut prefs) = (Settings::default(), Prefs::default());
-        take_hotkeys(&store, &mut settings, &mut prefs);
+        take_settings(&store, &mut settings, &mut prefs);
         assert_eq!((settings.hotkey, shot_settings::capture_of(&dir, false)), (own, Some(K)));
         assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), text);
 
         unblock(&blocked);
-        take_hotkeys(&store, &mut settings, &mut prefs);
+        take_settings(&store, &mut settings, &mut prefs);
         assert_eq!((settings.hotkey, shot_settings::capture_of(&dir, false)), (K, Some(own)));
         assert!(!dir.join(FILE).exists());
         drop(store);
@@ -606,12 +640,12 @@ mod tests {
         let text = format!("summon\t{}\ncapture\t{}\n", pack(K), pack(SHOT));
         std::fs::write(dir.join(FILE), &text).unwrap();
         let (mut settings, mut prefs) = (Settings::default(), Prefs::default());
-        take_hotkeys(&store, &mut settings, &mut prefs);
+        take_settings(&store, &mut settings, &mut prefs);
         assert_eq!(settings, Settings::default());
         assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), text);
 
         unblock(&blocked);
-        take_hotkeys(&store, &mut settings, &mut prefs);
+        take_settings(&store, &mut settings, &mut prefs);
         assert!(settings.hotkey == K && !dir.join(FILE).exists());
         assert_eq!(shot_settings::capture_of(&dir, false), Some(SHOT));
         drop(store);

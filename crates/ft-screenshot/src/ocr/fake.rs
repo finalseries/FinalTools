@@ -97,6 +97,7 @@ impl Engine for Fake {
         let languages = self.tags?.iter().map(|tag| Language {
             tag: (*tag).into(),
             name: (*tag).into(),
+            english: (*tag).into(),
         });
         Some(Installed {
             languages: languages.collect::<Vec<_>>().try_into().ok()?,

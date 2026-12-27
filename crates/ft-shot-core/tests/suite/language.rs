@@ -79,3 +79,23 @@ fn a_change_in_a_result_window_is_stored_and_not_echoed() {
     host.handle(5, said(Some("ko")));
     assert_eq!(host.handle(6, change(Some("ja"))), [told(Some("ja"))]);
 }
+
+/// 04's REQ-442.
+#[test]
+fn every_helper_learns_the_language_of_the_interface_before_anything_else() {
+    use ft_common::lang::Lang;
+    let told = |language| Effect::Send(ToHelper::Interface { language });
+    let message = ToHelper::Interface { language: Lang::En };
+    assert_eq!(ToHelper::decode(&message.encode().unwrap()), Ok(message));
+    let mut host = Monitor::new(true);
+    assert!(host.handle(0, Event::Interface(Lang::Zh)).is_empty());
+    host.handle(1, Event::Started);
+    assert!(host.handle(2, Event::Interface(Lang::En)).is_empty());
+    host.handle(3, change(None));
+    assert_eq!(
+        ready(&mut host, 4),
+        [told(Lang::En), Effect::Send(ToHelper::Recognition(prefs(None))), Effect::Ready]
+    );
+    assert!(host.handle(5, Event::Interface(Lang::En)).is_empty());
+    assert_eq!(host.handle(6, Event::Interface(Lang::Zh)), [told(Lang::Zh)]);
+}

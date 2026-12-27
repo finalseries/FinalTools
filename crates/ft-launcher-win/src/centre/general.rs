@@ -1,4 +1,5 @@
-//! The 常规 page (04-preferences' REQ-403, REQ-410, REQ-411): two switches, 开机启动 with a line under it and 托盘图标.
+//! The 常规 page (04-preferences' REQ-403, REQ-410, REQ-411, REQ-442): two switches, 开机启动 with a line under it and
+//! 托盘图标, and the language of the interface.
 //! The page holds no value of its own: what it shows comes from the app through [`GeneralHooks`], and a click goes
 //! back through them and is answered with the values as they stand after it.
 //!
@@ -12,6 +13,7 @@
 use ft_common::tr;
 use std::cell::{Cell, RefCell};
 
+use ft_prefs_core::prefs::UiLanguage;
 use ft_prefs_core::startup::{Approval, StartupState};
 use ft_update_core::record::Switches;
 use ft_update_core::text as update_text;
@@ -27,12 +29,14 @@ pub const ID_AUTO_INSTALL: Id = 124;
 /// The plug-in store's two switches.
 pub const ID_STORE: Id = 125;
 pub const ID_PLUGIN_UPDATE: Id = 126;
+pub const ID_LANGUAGE: Id = 127;
 
 
-/// What the page shows: 托盘图标 as the preferences hold it, and the startup entry as the system holds it.
+/// What the page shows: 托盘图标 and the language as the preferences hold them, and the startup entry as the system holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneralNow {
     pub tray: bool,
+    pub language: UiLanguage,
     pub startup: Result<StartupState, StartupError>,
 }
 
@@ -40,6 +44,7 @@ pub struct GeneralNow {
 pub enum GeneralEdit {
     Autostart(bool),
     Tray(bool),
+    Language(UiLanguage),
 }
 
 /// How the app answered a click.
@@ -145,6 +150,11 @@ pub mod text {
     use ft_common::lang::Text;
     use ft_common::trf;
 
+    /// Both languages in either, for who cannot read the one in use.
+    pub const LANGUAGE: Text = Text::new("界面语言 / Language", "Language / 界面语言");
+    /// Each in its own.
+    pub const CHINESE: &str = "简体中文";
+    pub const ENGLISH: &str = "English";
     pub const DISABLED: Text = Text::new("已被系统禁用。请在任务管理器的「启动应用」中启用。", "Turned off by Windows. Turn it on under “Startup apps” in Task Manager.");
     pub const OTHER_PATH: Text = Text::new("开机启动的是另一个位置的 FinalTools。", "A FinalTools in another location starts with Windows.");
     pub const DISABLED_OTHER_PATH: Text = Text::new("已被系统禁用。开机启动的是另一个位置的 FinalTools。", "Turned off by Windows. A FinalTools in another location was to start with Windows.");
@@ -205,6 +215,16 @@ pub fn refresh() {
     });
 }
 
+/// What was said is in the language from before: it goes.
+pub fn language_changed() {
+    refresh();
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.update_line.clear();
+        s.store_line.clear();
+    });
+}
+
 /// The line says why a click did nothing, over the note of the state.
 pub fn say(text: &str) {
     STATE.with(|s| s.borrow_mut().line = Some(text.to_string()));
@@ -221,6 +241,7 @@ pub fn clicked(event: &Event, now: &GeneralNow) -> Option<GeneralEdit> {
     match event {
         Event::Click(ID_AUTOSTART) => Some(GeneralEdit::Autostart(!note(now).0)),
         Event::Click(ID_TRAY) => Some(GeneralEdit::Tray(!now.tray)),
+        Event::Choose(ID_LANGUAGE, i) => UiLanguage::ALL.get(*i).filter(|l| **l != now.language).map(|l| GeneralEdit::Language(*l)),
         Event::Click(id @ (ID_AUTO_CHECK | ID_AUTO_INSTALL)) => {
             if let Some(switches) = STATE.with(|s| s.borrow().switches) {
                 update_click(if *id == ID_AUTO_CHECK { UpdateEdit::AutoCheck(!switches.auto_check) } else { UpdateEdit::InstallOnExit(!switches.install_on_exit) });
@@ -281,6 +302,12 @@ pub fn items(now: &GeneralNow, out: &mut Vec<Item>) {
     out.push(kit::switch(ID_AUTOSTART, tr!("开机启动", "Start with Windows"), note(now).0));
     out.push(kit::warn(&line(now)));
     out.push(kit::switch(ID_TRAY, tr!("托盘图标", "Tray icon"), now.tray));
+    let options = UiLanguage::ALL.map(|l| match l {
+        UiLanguage::System => tr!("跟随系统", "Same as Windows"),
+        UiLanguage::Chinese => text::CHINESE,
+        UiLanguage::English => text::ENGLISH,
+    });
+    out.push(kit::choice(ID_LANGUAGE, text::LANGUAGE.s(), &options, UiLanguage::ALL.iter().position(|l| *l == now.language)));
     STATE.with(|s| {
         let s = s.borrow();
         if let Some(switches) = s.switches {
@@ -310,7 +337,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn with(entry: Option<Entry>) -> GeneralNow {
-        GeneralNow { tray: true, startup: Ok(StartupState { entry }) }
+        GeneralNow { tray: true, language: UiLanguage::System, startup: Ok(StartupState { entry }) }
     }
 
     fn entry(matches_this: bool, approval: Approval) -> Option<Entry> {
@@ -351,6 +378,29 @@ mod tests {
     }
 
     #[test]
+    fn the_language_is_named_in_both_and_each_in_its_own_script() {
+        use ft_common::lang::{with as speaking, Lang};
+        let row = |now: &GeneralNow| {
+            let mut out = Vec::new();
+            items(now, &mut out);
+            out.into_iter().find(|i| matches!(i, Item::Choice { id: ID_LANGUAGE, .. })).expect("the row")
+        };
+        let mut now = with(None);
+        for (lang, title, first) in [(Lang::Zh, "界面语言 / Language", "跟随系统"), (Lang::En, "Language / 界面语言", "Same as Windows")] {
+            let shown = format!("{:?}", speaking(lang, || row(&now)));
+            for word in [title, first, "简体中文", "English"] {
+                assert!(shown.contains(word), "{word} in {shown}");
+            }
+        }
+        for (i, to) in UiLanguage::ALL.into_iter().enumerate() {
+            let edit = clicked(&Event::Choose(ID_LANGUAGE, i), &now);
+            assert_eq!(edit, (to != now.language).then_some(GeneralEdit::Language(to)), "the one in use changes nothing");
+            now.language = to;
+        }
+        assert_eq!(clicked(&Event::Choose(ID_LANGUAGE, 9), &now), None);
+    }
+
+    #[test]
     fn note_follows_the_state_table() {
         assert_eq!(note(&with(None)), (false, ""));
         assert_eq!(note(&with(entry(true, Approval::Absent))), (true, ""));
@@ -361,9 +411,9 @@ mod tests {
         assert_eq!(note(&with(entry(false, Approval::Disabled))), (false, text::DISABLED_OTHER_PATH.s()));
         assert_eq!(note(&with(entry(true, Approval::Unknown(vec![2])))), (true, text::UNKNOWN.s()));
         assert_eq!(note(&with(entry(false, Approval::Unknown(vec![2])))), (true, text::UNKNOWN.s()));
-        assert_eq!(note(&GeneralNow { tray: false, startup: Err(StartupError::Unavailable) }), (false, text::READ_FAILED.s()));
-        assert_eq!(note(&GeneralNow { tray: false, startup: Err(StartupError::Refused(5)) }), (false, text::READ_FAILED.s()));
-        assert_eq!(note(&GeneralNow { tray: false, startup: Err(StartupError::NotProvided) }), (false, text::NOT_PROVIDED.s()));
+        assert_eq!(note(&GeneralNow { tray: false, language: UiLanguage::System, startup: Err(StartupError::Unavailable) }), (false, text::READ_FAILED.s()));
+        assert_eq!(note(&GeneralNow { tray: false, language: UiLanguage::System, startup: Err(StartupError::Refused(5)) }), (false, text::READ_FAILED.s()));
+        assert_eq!(note(&GeneralNow { tray: false, language: UiLanguage::System, startup: Err(StartupError::NotProvided) }), (false, text::NOT_PROVIDED.s()));
         assert!(system_disabled(&with(entry(true, Approval::Disabled))));
         assert!(system_disabled(&with(entry(false, Approval::Disabled))));
         assert!(!system_disabled(&with(entry(true, Approval::Unknown(vec![3])))));
