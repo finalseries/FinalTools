@@ -204,13 +204,15 @@ chooses the plug-in and a toggle is local. Keep each control's identity stable a
 | `image`, `text` | An `index` cropped to cover the box. Single-line `text` with ellipsis and `style` of `title`, `strong`, `body`, `secondary`, `quiet`, `small` or `badge`. |
 | `icon`, `capsule` | An `icon` as above, also `mute`, `volume`, `minus`, `down`, `expand`, with optional `strong`, `disabled` and `mask` (picture index, only alpha is used). A capsule takes `text`. |
 | `slider` | `id`, `value` in 0–1000, optional `neutral`, `muted` and `wheel` (step, 0 disables). Sends `item_set` with that id as `item` and `done` on release. |
-| `progress`, `lines` | A bar with optional `remaining` or `times` (elapsed and total). One cue or, with `three`, the neighbouring cues too. `fallback` is a node for an empty interval. A seekable clock sends `sought` on release or a cue click. |
-| `hover`, `view` | Two alternative nodes. The first chooses `idle` or `over` for the whole surface. A view has a `key`, `closed`, `open` and `reset_ms` after leaving. Put sizing on the alternatives. |
+| `progress`, `lines` | A bar with optional `remaining` or `times` (elapsed and total). One cue or, with `three`, the neighbouring cues too. `fallback` is a node for an empty interval. A seekable clock sends `sought` on release or a cue click. A change to `of` cancels a seek in progress and leaves other controls alone. |
+| `hover`, `view` | Two alternative nodes. The first chooses `idle` or `over` for the whole surface. A view has a `key`, `closed`, `open` and `reset_ms` after leaving. A `down` icon in a toggle points right while its view is open. Put sizing on the alternatives. |
 
 The host clamps height to 40–128. Limits are 1,024 nodes including alternate branches, depth 16 counting the root,
 200 characters per single-line string without control characters, 1,000 ordered cues, 86,400,000 ms, 640 units of fixed width,
-128 of height, gap or padding, and 16 encoded pictures totalling 1 MiB, each at most 256 pixels on a side (masks 64 pixels and 64 KiB).
+128 of height, gap or padding, and 16 encoded pictures totalling 1 MiB (64 KiB per mask).
 Slider and scroll ids and view keys are distinct across the tree. Ids use the panel id rules. Overruns are strip protocol errors.
+As with the original fields, an unreadable picture or one larger than 1,024 pixels on either side leaves just its box blank.
+An unreadable mask or one larger than 64 pixels on either side falls back to the built-in icon. The plug-in keeps running.
 An unknown kind occupies no space. There are no coordinates, negative margins, stacking, arbitrary colours, filters,
 animation controls, scripts, expressions or menus. **Add a block only when at least two kinds of plug-in need it.**
 

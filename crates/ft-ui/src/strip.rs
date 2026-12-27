@@ -399,6 +399,7 @@ impl Render for StripWindow {
             }
         });
         let view = cx.entity().downgrade();
+        let progress_of = tree.progress.map(|p| p.of);
         let send = Rc::new(move |event: Event, cx: &mut App| {
             let now = cx.background_executor().now();
             let _ = view.update(cx, |this, cx| {
@@ -421,7 +422,8 @@ impl Render for StripWindow {
                     Event::Click(Click::Open) => this.host.event(StripEvent::Opened(current.plugin)),
                     Event::Click(Click::Press(button)) => tell(Act::Pressed { button }),
                     Event::Seek(at, done) => {
-                        if done && current.strip.offers(&Act::Sought { at }) {
+                        // The host can receive a different clock before we draw its first frame.
+                        if done && current.strip.clock().map(|p| p.of) == progress_of && current.strip.offers(&Act::Sought { at }) {
                             this.sought = Some((current.came, at, now));
                             tell(Act::Sought { at });
                         }
@@ -453,7 +455,7 @@ impl Render for StripWindow {
             bar_visible: false,
             lines_visible: false,
         };
-        let content = scene.node(&tree.root, false);
+        let content = scene.node(&tree.root, false, false);
         let edge = scene.edge();
         let mut next = reset;
         if let Some(p) = tree.progress.filter(|p| p.moves && (p.of == 0 || at < p.of) && self.slides.held("").is_none()) {

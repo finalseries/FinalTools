@@ -393,6 +393,47 @@ fn local_views_hold_hover_and_keep_drag_and_scroll_across_updates(cx: &mut TestA
 }
 
 #[gpui::test]
+fn block_duration_changes_cancel_only_the_seek(cx: &mut TestAppContext) {
+    use ft_plugin_core::blocks::*;
+    let make = |of| {
+        let toggle = Node::text("show", Style::Body).click(Click::Toggle("more".into()));
+        let bar = Node::new(Kind::Progress { times: false, remaining: true }).fill();
+        let gain = Node::new(Kind::Slider { id: "gain".into(), value: 100, neutral: false, muted: false, wheel: 0 }).fill();
+        let list = Node::new(Kind::Scroll { id: "list".into(), children: vec![gain, Node::text("row", Style::Body).high(100)] })
+            .fixed(180)
+            .high(50);
+        let mut tree = Layout::new(72, Node::row(10, vec![toggle, bar, Node::view("more", 500, Node::default(), list)]));
+        tree.progress = Some(Progress { at: 0, of, moves: false, seeks: true });
+        Strip { layout: Some(Box::new(tree)), ..Strip::default() }
+    };
+    let host = host(cx, make(10000));
+    let (v, cx) = strip_window(cx, &host, 640.);
+    let toggle = cx.debug_bounds("toggle-more").unwrap().center();
+    cx.simulate_click(toggle, Modifiers::none());
+    let bar = cx.debug_bounds("ft-strip-progress").unwrap().center();
+    cx.simulate_mouse_down(bar, MouseButton::Left, Modifiers::none());
+    show(&host, &v, cx, make(10000));
+    assert!(v.read_with(cx, |v, _| v.slides.held("").is_some()));
+    v.read_with(cx, |v, _| v.local.scroll["list"].set_offset(point(px(0.), px(-5.))));
+    show(&host, &v, cx, make(20000));
+    assert!(v.read_with(cx, |v, _| v.slides.held("").is_none()));
+    cx.simulate_mouse_up(bar, MouseButton::Left, Modifiers::none());
+    assert_eq!(host.acts(), []);
+    assert_eq!(v.read_with(cx, |v, _| v.local.scroll["list"].offset().y), px(-5.));
+    let gain = cx.debug_bounds("slider-gain").unwrap().center();
+    cx.simulate_mouse_down(gain, MouseButton::Left, Modifiers::none());
+    show(&host, &v, cx, make(30000));
+    cx.simulate_mouse_up(gain, MouseButton::Left, Modifiers::none());
+    assert!(matches!(host.acts().last(), Some(Act::ItemSet { done: true, .. })));
+
+    // A release can arrive before the new snapshot has been drawn.
+    cx.simulate_mouse_down(bar, MouseButton::Left, Modifiers::none());
+    host.shown.borrow_mut().as_mut().unwrap().strip = Arc::new(make(40000));
+    cx.simulate_mouse_up(bar, MouseButton::Left, Modifiers::none());
+    assert_eq!(host.acts(), []);
+}
+
+#[gpui::test]
 fn cues_seek_locally_and_a_hidden_layout_has_no_timer(cx: &mut TestAppContext) {
     use ft_actions_core::tools::Rgb;
     use ft_plugin_core::blocks::{Kind, Layout, Node};

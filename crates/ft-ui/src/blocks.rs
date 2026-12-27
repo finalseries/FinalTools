@@ -49,9 +49,26 @@ pub(crate) fn one_line(text: impl Into<SharedString>) -> Div {
     div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(text.into())
 }
 
+// Extend only the painted highlight, keeping the content and its hit box in place.
+const LIGHT_PAD: f32 = 4.;
+
+fn lights_up(d: Div, t: &Theme) -> Div {
+    let t = *t;
+    let light = div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(-LIGHT_PAD))
+        .right(px(-LIGHT_PAD))
+        .rounded(px(5.))
+        .group_hover("block-link", move |s| glass::lit(s, &t, t.hover));
+    d.relative().group("block-link").child(light)
+}
+
 #[derive(Default)]
 pub(crate) struct Local {
     inside: bool,
+    progress_of: Option<u32>,
     left: Option<Instant>,
     open: HashSet<String>,
     pub scroll: HashMap<String, ScrollHandle>,
@@ -91,7 +108,9 @@ impl Local {
         });
         self.scroll = scroll;
         self.open = open;
-        slides.keep(|id| if id.is_empty() { tree.progress.is_some_and(|p| p.seeks) } else { tree.has_slider(id) });
+        let of = tree.progress.filter(|p| p.seeks).map(|p| p.of);
+        slides.keep(|id| if id.is_empty() { of.is_some() && self.progress_of == of } else { tree.has_slider(id) });
+        self.progress_of = of;
     }
     pub fn expire(&mut self, tree: &Layout, now: Instant, dragging: bool) -> Option<Duration> {
         let left = self.left.filter(|_| !dragging && !self.open.is_empty())?;
@@ -182,7 +201,7 @@ impl Scene<'_> {
             .when(remaining, |d| d.child(label(format!("-{}", clock(p.of.saturating_sub(self.at))))))
     }
 
-    fn lines(&mut self, three: bool, fallback: &Node) -> Div {
+    fn lines(&mut self, three: bool, fallback: &Node, toggled: bool) -> Div {
         self.lines_visible = true;
         if let Some(second) = self.second.take() {
             return div().flex().child(second);
@@ -190,7 +209,7 @@ impl Scene<'_> {
         let lines = &self.tree.lines;
         let k = lines.partition_point(|l| l.at <= self.at);
         if k == 0 || lines[k - 1].text.trim().is_empty() {
-            return div().flex().flex_col().justify_center().child(self.node(fallback, false));
+            return div().flex().flex_col().justify_center().child(self.node(fallback, false, toggled));
         }
         let t = self.theme;
         let mut d = div().flex().flex_col().justify_center().overflow_hidden();
@@ -243,7 +262,7 @@ impl Scene<'_> {
         })
     }
 
-    fn icon(&mut self, icon: Icon, mask: Option<usize>, strong: bool, disabled: bool) -> Div {
+    fn icon(&mut self, icon: Icon, mask: Option<usize>, strong: bool, disabled: bool, toggled: bool) -> Div {
         let t = self.theme;
         let fg = if disabled && (t.high_contrast || !self.legacy) {
             t.disabled
@@ -278,6 +297,10 @@ impl Scene<'_> {
         }
         if let Some(p) = mask.and_then(|index| self.local.mask(index, self.images.get(index)?.as_ref()?, fg)) {
             d = d.child(img(ImageSource::Render(p.0)).size(px(14.)).object_fit(ObjectFit::Contain));
+        } else if icon == Icon::Down && toggled {
+            d = d.child("\u{E76C}");
+        } else if icon == Icon::Stop && strong {
+            d = d.child(div().size(px(9.)).rounded(px(1.)).bg(fg));
         } else if icon == Icon::Pause {
             let bar = || div().w(px(if self.legacy { 3.5 } else { 2.5 })).h(px(if self.legacy { 12. } else { 10. })).rounded(px(1.)).bg(fg);
             d = d.gap(px(3.)).child(bar()).child(bar());
@@ -287,16 +310,28 @@ impl Scene<'_> {
         d
     }
 
-    pub fn node(&mut self, n: &Node, in_row: bool) -> AnyElement {
+    pub fn node(&mut self, n: &Node, in_row: bool, toggled: bool) -> AnyElement {
+        let toggled = match &n.click {
+            Some(Click::Toggle(key)) => self.local.open.contains(key),
+            Some(_) => false,
+            None => toggled,
+        };
+        let link = !self.legacy && n.click.is_some() && matches!(n.kind, Kind::Text { .. } | Kind::Row(_));
         self.serial += 1;
         let serial = self.serial;
         let t = self.theme;
         let mut name = format!("block-{serial}");
         let mut d = match &n.kind {
             Kind::Hover { idle, over } => {
-                return self.node(if self.local.inside || !self.local.open.is_empty() || self.slides.dragging() { over } else { idle }, in_row)
+                return self.node(
+                    if self.local.inside || !self.local.open.is_empty() || self.slides.dragging() { over } else { idle },
+                    in_row,
+                    toggled,
+                )
             }
-            Kind::View { key, open, closed, .. } => return self.node(if self.local.open.contains(key) { open } else { closed }, in_row),
+            Kind::View { key, open, closed, .. } => {
+                return self.node(if self.local.open.contains(key) { open } else { closed }, in_row, toggled)
+            }
             Kind::Empty => return div().size_0().into_any_element(),
             Kind::Row(s) | Kind::Column(s) => {
                 let row = matches!(n.kind, Kind::Row(_));
@@ -318,19 +353,25 @@ impl Scene<'_> {
                     name = "ft-strip-meta".into();
                     group = group.mx(px(-4.)).px(px(4.)).rounded(px(8.));
                 }
-                group.children(s.children.iter().map(|child| self.node(child, row)))
+                group.when(link, |d| lights_up(d, t)).children(s.children.iter().map(|child| self.node(child, row, toggled)))
             }
             Kind::Scroll { id, children } => {
                 let scroll = self.local.scroll.entry(id.clone()).or_default().clone();
                 let list = div()
                     .id(SharedString::from(format!("scroll-{id}")))
-                    .size_full()
+                    // The bar is drawn inside the tracked bounds. Leave it a gutter there.
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .ml(px(-LIGHT_PAD))
+                    .pl(px(LIGHT_PAD))
+                    .pr(px(9.))
                     .overflow_y_scroll()
                     .track_scroll(&scroll)
                     .flex()
                     .flex_col()
-                    .children(children.iter().map(|c| self.node(c, false)));
-                div().relative().pr(px(7.)).min_h_0().child(list).child(crate::listing::bar_of_scroll(scroll, t))
+                    .children(children.iter().map(|c| self.node(c, false, toggled)));
+                div().relative().flex().min_h_0().child(list).child(crate::listing::bar_of_scroll(scroll, t))
             }
             Kind::Divider { horizontal } => {
                 div().bg(t.line).when(*horizontal, |d| d.h(px(1.)).w_full()).when(!horizontal, |d| d.w(px(1.)).h_full())
@@ -348,7 +389,8 @@ impl Scene<'_> {
                 }))
             }
             Kind::Text { text, style } => {
-                let mut text = one_line(text.clone());
+                let content = one_line(text.clone());
+                let mut text = if link { lights_up(div().min_w_0(), t).child(content) } else { content };
                 let (font, h) = match style {
                     Style::Title => (16., 22.),
                     Style::Strong => (13., 20.),
@@ -381,7 +423,7 @@ impl Scene<'_> {
             }
             Kind::Icon { icon, mask, strong, disabled } => {
                 let side = if let Width::Fixed(w) = n.width { f32::from(w) } else { 24. };
-                self.icon(*icon, *mask, *strong, *disabled).size(px(side))
+                self.icon(*icon, *mask, *strong, *disabled, toggled).size(px(side))
             }
             Kind::Capsule { text } => {
                 let old = n.click == Some(Click::List);
@@ -406,7 +448,7 @@ impl Scene<'_> {
             }
             Kind::Slider { id, value, muted, neutral, wheel } => self.slider(id, *value, *muted, *neutral, *wheel),
             Kind::Progress { remaining, times } => self.progress(*times, *remaining),
-            Kind::Lines { three, fallback } => self.lines(*three, fallback),
+            Kind::Lines { three, fallback } => self.lines(*three, fallback, toggled),
         };
         d = match n.width {
             Width::Fill if in_row => d.flex_1().min_w_0(),
@@ -439,7 +481,9 @@ impl Scene<'_> {
                     cx.stop_propagation();
                     send(Event::Click(click.clone()), cx)
                 });
-                d = if matches!(n.kind, Kind::Icon { strong: true, .. } | Kind::Image { .. }) {
+                d = if link {
+                    d
+                } else if matches!(n.kind, Kind::Icon { strong: true, .. } | Kind::Image { .. }) {
                     d.hover(|s| s.opacity(0.88))
                 } else {
                     d.hover(|s| glass::lit(s, t, t.hover))
@@ -477,5 +521,7 @@ mod tests {
         let icon = local.mask(0, &mask, tint).unwrap();
         assert_eq!(icon.0.as_bytes(0).unwrap(), &[0, 255, 0, 128, 0, 0, 0, 0]);
         assert_eq!(local.mask(0, &mask, tint).unwrap(), icon);
+        let large = Picture::from_premultiplied_bgra(65, 1, &[255; 65 * 4]).unwrap();
+        assert!(local.mask(0, &large, tint).is_none());
     }
 }

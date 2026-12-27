@@ -646,6 +646,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn block_images_fail_individually_and_the_plugin_can_replace_them() {
+        use super::super::mock::gradient_bmp;
+
+        let data = echo("background-block-images", r#","background":true,"strip":true"#);
+        let mut p = begun(&data, Limits::default());
+        open(&mut p, "echo");
+        for (bytes, expected) in
+            [(b"not a picture".to_vec(), None), (gradient_bmp(MAX_STRIP_SIDE + 1, 1), None), (gradient_bmp(360, 360), Some((360, 360)))]
+        {
+            std::fs::write(folder_in(&data).join("strip.png"), bytes).unwrap();
+            p.input("!blocks normal");
+            p.settle();
+            p.poll();
+            let shown = p.strip().expect("the layout stays up even without a picture");
+            assert!(shown.strip.layout.is_some());
+            assert_eq!(shown.images[0].as_ref().map(Picture::size), expected);
+            assert!(p.is_open());
+        }
+        p.end_all();
+        gone(&data);
+    }
+
     /// So does its strip, which is told what is done on it, as long as it still offers that.
     #[test]
     fn a_strip_stands_while_its_plugin_runs_and_tells_what_was_done_on_it() {
