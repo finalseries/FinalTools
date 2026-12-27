@@ -462,6 +462,7 @@ fn languages(tags: &[&str]) -> ft_shot_core::ocr::Languages {
     let list = tags.iter().map(|tag| ft_shot_core::ocr::Language {
         tag: (*tag).into(),
         name: (*tag).into(),
+        english: (*tag).into(),
     });
     list.collect::<Vec<_>>().try_into().unwrap()
 }

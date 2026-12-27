@@ -10,6 +10,18 @@ pub struct Language {
     pub tag: String,
     /// The system's display name for the user.
     pub name: String,
+    /// The system's English name.
+    pub english: String,
+}
+
+impl Language {
+    /// Its name for an interface in the language in use.
+    pub fn shown(&self) -> &str {
+        match ft_common::lang::current() {
+            ft_common::lang::Lang::Zh => &self.name,
+            ft_common::lang::Lang::En => &self.english,
+        }
+    }
 }
 
 /// The installed recognition languages in the system's order.
@@ -31,7 +43,7 @@ impl TryFrom<Vec<Language>> for Languages {
         if list.len() <= 64
             && list
                 .iter()
-                .all(|l| short(&l.tag, 128) && short(&l.name, 512))
+                .all(|l| short(&l.tag, 128) && short(&l.name, 512) && short(&l.english, 512))
         {
             Ok(Self(list))
         } else {

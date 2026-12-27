@@ -155,7 +155,7 @@ fn language_row(stored: Option<&str>, languages: &Languages) -> (Vec<String>, us
     let mut options = vec![tr!("同系统语言", "Same as Windows").to_owned()];
     let mut selected = 0;
     if let Languages::Listed(list) = languages {
-        options.extend(list.iter().map(|l| l.name.clone()));
+        options.extend(list.iter().map(|l| l.shown().to_owned()));
         let at = stored.and_then(|tag| list.iter().position(|l| l.tag.eq_ignore_ascii_case(tag)));
         selected = at.map_or(0, |i| i + 1);
     }
@@ -618,6 +618,7 @@ mod tests {
             .map(|(tag, name)| ft_shot_core::ocr::Language {
                 tag: (*tag).into(),
                 name: (*name).into(),
+                english: (*name).into(),
             });
         Languages::Listed(list.collect::<Vec<_>>().try_into().unwrap())
     }

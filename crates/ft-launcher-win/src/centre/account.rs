@@ -26,7 +26,7 @@ pub mod text {
     use ft_common::lang::Text;
 
     pub const SIGNED_OUT: Text = Text::new("未登录", "Not signed in");
-    pub const LOCAL: Text = Text::new("本机使用", "On this computer");
+    pub const LOCAL: Text = Text::new("本机使用", "On this PC");
     pub const NOTE: Text = Text::new("用 yohaneowo.com 的账号登录，这里会显示你的名称和头像。不登录也可以使用 FinalTools 的全部功能。", "Sign in with a yohaneowo.com account to show your name and picture here. Everything in FinalTools also works without signing in.");
     pub const SIGN_IN: Text = Text::new("用浏览器登录", "Sign in with browser");
     pub const IN_BROWSER: Text = Text::new("请在浏览器里继续", "Continue in your browser");

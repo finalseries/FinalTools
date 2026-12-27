@@ -38,11 +38,15 @@ fn native() -> MutexGuard<'static, ()> {
 
 /// As if this text had been read, one of its words after another.
 fn read(text: &str) -> Read {
-    let language = |tag: &str, name: &str| Language {
+    let language = |tag: &str, name: &str, english: &str| Language {
         tag: tag.into(),
         name: name.into(),
+        english: english.into(),
     };
-    let installed = vec![language("en-US", "英语"), language("zh-Hans-CN", "中文")];
+    let installed = vec![
+        language("en-US", "英语", "English"),
+        language("zh-Hans-CN", "中文", "Chinese"),
+    ];
     Read {
         page: page(text),
         wanted: None,
@@ -1321,7 +1325,7 @@ fn an_open_window_and_its_prompt_change_their_language() {
             seen(),
             ["Recognized text", "Copy", "Recognized text", "Discard"]
         );
-        assert_eq!(status(&desk), "7 characters · 2 lines · 中文");
+        assert_eq!(status(&desk), "7 characters · 2 lines · Chinese");
         assert!(text(edit) == "xAB CD\r\nEF");
     });
     crate::labels::renew();

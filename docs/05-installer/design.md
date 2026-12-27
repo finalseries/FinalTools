@@ -72,7 +72,8 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
   choosing the other language starts the wizard anew in it, with the plug-ins as they were checked. It
   is started anew in the same way where Setup came up in another language than the rule says. The one it replaces waits out
   of sight and ends with its exit code. The start goes through `CreateProcess`: the script's `Exec` refuses to start the
-  Setup it is called from. With `/LOG=x.log` the new one writes `x-again.log`, because the first still has its own open.
+  Setup it is called from. With `/LOG=x.log` the new one writes `x-2.log`, or the next number no file has, because the first still
+  has its own open.
 - **The uninstaller** keeps the texts of the language FinalTools was installed in. Where the one set since is another, it
   asks its first question with the script's own texts and then runs itself once more with `/SILENT /ASKED=1`: Inno Setup asks
   nothing then, and what is still to be asked and said comes from the script, in that language. The second run takes the

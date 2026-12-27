@@ -156,7 +156,7 @@ impl PageId {
             PageId::Commands => ft_prefs_core::commands::text::TITLE.s(),
             PageId::Quiet => quiet::text::TITLE.s(),
             PageId::Clipboard => tr!("剪贴板历史", "Clipboard history"),
-            PageId::Actions => tr!("动作与搜索引擎", "Actions and search engines"),
+            PageId::Actions => tr!("动作与搜索引擎", "Actions and search"),
             PageId::ActionSettings => tr!("动作", "Actions"),
             PageId::CommandHotkeys => command_hotkeys::text::TITLE.s(),
             PageId::Account => tr!("账号", "Account"),

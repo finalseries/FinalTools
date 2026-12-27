@@ -146,7 +146,7 @@ zh_cn.WelcomeLabel1=欢迎使用 FinalTools
 zh_cn.FinishedHeadingLabel=FinalTools 已安装好
 
 [CustomMessages]
-en.WelcomeText=One shortcut to open apps, find what you copied, take screenshots and recognize text.%nInstalls for the current user only; no administrator rights are needed.
+en.WelcomeText=One shortcut for apps, copied items, screenshots and text recognition.%nInstalls for the current user only; no administrator rights are needed.
 en.UpdateHeading=Update FinalTools
 en.UpdateText=This updates FinalTools to {#AppVersion}. Your settings, notes, clipboard history and plug-ins are kept.%n%nIf FinalTools is running, it quits normally first and opens again after the update.
 en.InstallButton=&Install
@@ -161,7 +161,7 @@ en.TinyImgName=TinyImg
 en.ImageGenName=AI images
 en.VolumeText=Sets the volume of playback devices and of each app
 en.DisplayText=Sets the brightness, refresh rate and HDR of your displays
-en.LocalSendText=Sends files to and from phones, tablets and computers in the same local network
+en.LocalSendText=Sends files to and from other devices in the same local network
 en.TinyImgText=Compresses images on this computer, without uploading them
 en.ImageGenText=Makes images from text. Needs a ChatGPT account or an OpenAI API key; prompts are sent to OpenAI
 en.KeysCaption=Shortcuts and default screenshot app
@@ -346,6 +346,7 @@ const
   ENGLISH_SET = 'en';
   CHINESE_SET = 'zh-CN';
   LANG_CHINESE = $04;
+  MAX_CHOICES_BYTES = 4096;
 
 var
   LanguageInUse, LanguageFound: String;
@@ -410,12 +411,24 @@ begin
   end;
 end;
 
+{ The lines of a setup-choices.txt; none of one longer than FinalTools reads (MAX_BYTES in app\setup.rs). False where it
+  cannot be read. }
+function ChoiceLines(const Name: String; var Lines: TArrayOfString): Boolean;
+var
+  Size: Integer;
+begin
+  Result := FileSize(Name, Size);
+  SetArrayLength(Lines, 0);
+  if Result and (Size <= MAX_CHOICES_BYTES) then
+    Result := LoadStringsFromFile(Name, Lines);
+end;
+
 { The language FinalTools has, or will have at its next start (04's REQ-442): chosen at an earlier install and not taken
   over yet, or set in its settings, where the text stands as it is written there; else, as for 跟随系统, Chinese on a
   Windows shown in Chinese of either script, and English on any other. }
 function LanguageSet: String;
 var
-  Folder: String;
+  Folder, Named: String;
   Read: AnsiString;
   Lines: TArrayOfString;
   I: Integer;
@@ -428,7 +441,7 @@ begin
   else
     Folder := DataRootFor(AppFolder);
   Folder := AddBackslash(Folder) + 'launcher\';
-  if LoadStringsFromFile(Folder + 'setup-choices.txt', Lines) then
+  if ChoiceLines(Folder + 'setup-choices.txt', Lines) then
     for I := 0 to GetArrayLength(Lines) - 1 do
       if Trim(Lines[I]) = 'language' + #9 + ENGLISH_SET then
         Result := ENGLISH
@@ -436,9 +449,10 @@ begin
         Result := CHINESE;
   if (Result = '') and LoadStringFromFile(Folder + 'preferences.json', Read) then
   begin
-    if LanguageIn(Read) = ENGLISH_SET then
+    Named := LanguageIn(Read);
+    if Named = ENGLISH_SET then
       Result := ENGLISH
-    else if LanguageIn(Read) = CHINESE_SET then
+    else if Named = CHINESE_SET then
       Result := CHINESE;
   end;
   if Result = '' then
@@ -483,11 +497,11 @@ end;
   This one waits for it out of sight and ends as it did: whoever started this one learns when it is over, and how. Comes
   back only where the other could not be started. LetGo is a file of this one that the other needs for itself, or 0.
   Setup's own Exec refuses to start the Setup it is called from. This one still has the file of its /LOG= open, and a Setup
-  that cannot write its log ends: the other gets a file beside it. }
+  that cannot write its log ends: the other gets a new file beside it. }
 procedure GoOnAs(const Exe, LeaveOut, More: String; LetGo: THandle);
 var
   Params, Param, LogFile: String;
-  I: Integer;
+  I, Again: Integer;
   Code: DWORD;
   Startup: TStartupInfo;
   Made: TProcessInfo;
@@ -499,7 +513,10 @@ begin
     if Pos('/log=', Lowercase(Param)) = 1 then
     begin
       LogFile := Copy(Param, 6, Length(Param));
-      Param := '/LOG=' + ChangeFileExt(LogFile, '') + '-again' + ExtractFileExt(LogFile);
+      Again := 2;
+      while FileExists(ChangeFileExt(LogFile, '') + '-' + IntToStr(Again) + ExtractFileExt(LogFile)) do
+        Again := Again + 1;
+      Param := '/LOG=' + ChangeFileExt(LogFile, '') + '-' + IntToStr(Again) + ExtractFileExt(LogFile);
     end;
     if Pos(Lowercase(Copy(Param, 1, Pos('=', Param))), LeaveOut) = 0 then
       Params := Params + AddQuotes(Param) + ' ';
@@ -902,7 +919,7 @@ var
   I: Integer;
 begin
   Result := False;
-  if LoadStringsFromFile(ChoicesFile, Lines) then
+  if ChoiceLines(ChoicesFile, Lines) then
     for I := 0 to GetArrayLength(Lines) - 1 do
       Result := Result or (Trim(Lines[I]) = Choice);
 end;
@@ -1397,7 +1414,7 @@ var
   Was: TArrayOfString;
   I: Integer;
 begin
-  Result := not FileExists(ChoicesFile) or LoadStringsFromFile(ChoicesFile, Was);
+  Result := not FileExists(ChoicesFile) or ChoiceLines(ChoicesFile, Was);
   for I := 0 to GetArrayLength(Was) - 1 do
   begin
     Was[I] := Trim(Was[I]);

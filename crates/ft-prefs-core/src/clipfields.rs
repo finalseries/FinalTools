@@ -92,6 +92,16 @@ impl ClipField {
         if self.is_size() { size_text(n) } else { n.to_string() }
     }
 
+    /// What the field allows, as a line of its own.
+    pub fn hint(self) -> String {
+        let mut line = self.allowed();
+        // The first letter alone: where it is Chinese this does nothing.
+        if let Some(first) = line.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        line
+    }
+
     /// What the field allows, as the reason line says it.
     pub fn allowed(self) -> String {
         let r = self.range();
@@ -316,5 +326,7 @@ mod tests {
         let said = || refusal_text(ClipField::MaxItems, "x", BadNumber::NotNumber);
         assert_eq!(said(), "「x」不是整数，请填 1～10000 的整数");
         assert_eq!(with(Lang::En, said), "“x” is not a whole number; enter a whole number from 1 to 10000");
+        assert_eq!(with(Lang::En, || ClipField::MaxItems.hint()), "Enter a whole number from 1 to 10000");
+        assert_eq!(ClipField::MaxItems.hint(), "请填 1～10000 的整数");
     }
 }

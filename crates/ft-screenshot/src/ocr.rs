@@ -25,9 +25,11 @@ use ft_shot_core::{
 };
 use std::sync::Mutex;
 use windows::{
+    core::HSTRING,
     Media::Ocr::OcrEngine,
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
+        Globalization::{GetLocaleInfoEx, LOCALE_SENGLISHDISPLAYNAME},
         System::{
             Com::CoIncrementMTAUsage,
             WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
@@ -71,12 +73,25 @@ fn installed() -> Option<Languages> {
     for index in 0..installed.Size().ok()? {
         let language = installed.GetAt(index).ok()?;
         list.try_reserve(1).ok()?;
+        let tag = language.LanguageTag().ok()?;
+        let name = text(&language.DisplayName().ok()?)?;
         list.push(Language {
-            tag: text(&language.LanguageTag().ok()?)?,
-            name: text(&language.DisplayName().ok()?)?,
+            english: english_name(&tag).unwrap_or_else(|| name.clone()),
+            tag: text(&tag)?,
+            name,
         });
     }
     list.try_into().ok()
+}
+
+/// None if the system knows none for this tag.
+/// https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getlocaleinfoex
+fn english_name(tag: &HSTRING) -> Option<String> {
+    let mut name = [0; 256];
+    // The length includes the null.
+    let length = unsafe { GetLocaleInfoEx(tag, LOCALE_SENGLISHDISPLAYNAME, Some(&mut name)) };
+    let length = usize::try_from(length).ok()?.checked_sub(1)?;
+    text(&name[..length]).filter(|name| !name.is_empty())
 }
 
 /// None if there is no memory for it.

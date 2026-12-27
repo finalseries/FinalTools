@@ -174,6 +174,16 @@ pub enum Folder {
     Log,
 }
 
+/// The notices `build.rs` wrote, a line for each package first, under what says how to read them.
+fn notices_text(notices: &str) -> String {
+    let packages = notices.lines().take_while(|l| !l.is_empty()).count();
+    let head = trf!(
+        "本程序包含以下 {packages} 个第三方组件，各按其许可证使用。许可证全文在列表之后，每份之前写明适用的组件。",
+        "FinalTools contains these {packages} third-party components, each under its own license. The full license texts follow the list, each after the components it applies to."
+    );
+    format!("{head}\n\n{notices}")
+}
+
 /// What the 关于 page shows.
 #[derive(Clone, Copy, Debug)]
 pub struct AboutNow {
@@ -916,7 +926,7 @@ pub fn items(out: &mut Vec<Item>) {
                 out.push(Item::Gap);
                 for f in ClipField::ALL {
                     let id = clip_field_id(f);
-                    out.push(field(id).hinted(id, f.label(), &f.allowed()));
+                    out.push(field(id).hinted(id, f.label(), &f.hint()));
                     out.push(line(id + 1));
                 }
                 out.push(Item::Gap);
@@ -1001,7 +1011,7 @@ pub fn items(out: &mut Vec<Item>) {
                 out.push(line(ids::ABOUT_LINE));
                 out.push(Item::Gap);
                 out.push(kit::heading(text::NOTICES.s()));
-                out.push(Item::Box { text: about.notices.to_string(), rows: 12 });
+                out.push(Item::Box { text: notices_text(about.notices), rows: 12 });
             }
         }
     });

@@ -604,7 +604,7 @@ impl State {
         let used = self.used.borrow();
         let installed = self.installed.borrow();
         let known = installed.iter().find(|l| l.tag == *used);
-        known.map_or_else(|| used.clone(), |l| l.name.clone())
+        known.map_or_else(|| used.clone(), |l| l.shown().to_owned())
     }
 
     /// Says how much text there is, in which language, or what is going on.
