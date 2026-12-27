@@ -68,7 +68,7 @@ impl Choices {
         let hotkey = |v: &str| v.parse().ok().map(unpack).filter(|hk| ft_prefs_core::hotkey::form(*hk).is_ok());
         for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
             match line.split_once('\t').unwrap_or((line, "")) {
-                ("language", v) => c.language = LANGUAGES.iter().find(|(name, _)| *name == v).map(|(_, l)| *l),
+                ("language", v) => c.language = LANGUAGES.iter().find(|(name, _)| *name == v).map(|(_, l)| *l).or(c.language),
                 ("summon", v) => c.summon = hotkey(v),
                 ("capture", v) => c.capture = hotkey(v),
                 ("take_back", _) => c.take_back = true,
@@ -477,6 +477,7 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "plugin\ttinyimg\n");
         }
         assert_eq!(Choices::parse("language\tsystem\nlanguage\n"), Choices::default());
+        assert_eq!(Choices::parse("language\ten\nlanguage\tsystem\n").language, Some(UiLanguage::English));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

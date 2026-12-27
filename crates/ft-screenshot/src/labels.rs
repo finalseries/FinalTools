@@ -1,16 +1,17 @@
 //! The texts Windows keeps for the open windows: titles and controls. They are
 //! written anew when the language of the interface changes (04's REQ-442).
 //! What the windows draw themselves is in the new language with the next frame.
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use windows::{
-    core::{w, HSTRING, PCWSTR},
+    core::HSTRING,
     Win32::{
-        Foundation::{HANDLE, HWND, LPARAM, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Gdi::{RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE},
-        System::Threading::GetCurrentThreadId,
-        UI::WindowsAndMessaging::{
-            GetAncestor, GetPropW, GetWindowThreadProcessId, SendMessageW, SetPropW,
-            SetWindowTextW, GA_ROOT, WM_APP,
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{
+                GetAncestor, SendMessageW, SetWindowTextW, GA_ROOT, WM_APP, WM_NCDESTROY,
+            },
         },
     },
 };
@@ -19,41 +20,50 @@ use windows::{
 /// from the language, or lays out around the texts, is out of date.
 pub const RENEWED: u32 = WM_APP + 0x3f0;
 
-/// On a window kept here: the number it was kept under. It goes with the window,
-/// so another one that gets the same handle later has none.
-const MARK: PCWSTR = w!("FinalTools.Label");
-
 struct Label {
     window: HWND,
-    mark: usize,
     says: Box<dyn Fn() -> String>,
 }
 
 thread_local! {
     static KEPT: RefCell<Vec<Label>> = const { RefCell::new(Vec::new()) };
-    static LAST_MARK: Cell<usize> = const { Cell::new(0) };
 }
 
-/// The window that was kept, not one that got the handle of a window long gone.
-fn there(l: &Label) -> bool {
-    unsafe {
-        GetWindowThreadProcessId(l.window, None) == GetCurrentThreadId()
-            && GetPropW(l.window, MARK).0 as usize == l.mark
+/// The subclass of this file on a window.
+const SUBCLASS: usize = 0x4c61_6265;
+
+/// Takes a kept window out as it goes: Windows gives its handle again.
+unsafe extern "system" fn until_gone(
+    window: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if message == WM_NCDESTROY {
+        // What was kept is dropped after the borrow, and not at all as the
+        // thread ends.
+        let _gone = KEPT.try_with(|kept| {
+            let mut kept = kept.try_borrow_mut().ok()?;
+            let at = kept.iter().position(|l| l.window == window)?;
+            Some(kept.swap_remove(at))
+        });
+        let _ = RemoveWindowSubclass(window, Some(until_gone), SUBCLASS);
     }
+    DefSubclassProc(window, message, wp, lp)
 }
 
 /// `window`, made with the text `says` gives now, goes along with the language.
 pub fn keep(window: HWND, says: impl Fn() -> String + 'static) {
-    let mark = LAST_MARK.get() + 1;
-    LAST_MARK.set(mark);
-    unsafe {
-        let _ = SetPropW(window, MARK, Some(HANDLE(mark as *mut _)));
+    // One that cannot be watched keeps the text it has.
+    if !unsafe { SetWindowSubclass(window, Some(until_gone), SUBCLASS, 0) }.as_bool() {
+        return;
     }
     KEPT.with_borrow_mut(|kept| {
-        kept.retain(|l| l.window != window && there(l));
+        kept.retain(|l| l.window != window);
         kept.push(Label {
             window,
-            mark,
             says: Box::new(says),
         });
     });
@@ -61,10 +71,8 @@ pub fn keep(window: HWND, says: impl Fn() -> String + 'static) {
 
 /// After a change of the language. UI thread only.
 pub fn renew() {
-    let texts: Vec<(HWND, String)> = KEPT.with_borrow_mut(|kept| {
-        kept.retain(there);
-        kept.iter().map(|l| (l.window, (l.says)())).collect()
-    });
+    let texts: Vec<(HWND, String)> =
+        KEPT.with_borrow(|kept| kept.iter().map(|l| (l.window, (l.says)())).collect());
     let mut frames = Vec::new();
     for (window, text) in texts {
         // No borrow is held here: the window procedures are called.
@@ -88,8 +96,9 @@ pub fn renew() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::core::w;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, GetWindowTextW, RemovePropW, HWND_MESSAGE,
+        CreateWindowExW, DestroyWindow, GetWindowTextW, HWND_MESSAGE,
     };
 
     fn text(window: HWND) -> String {
@@ -98,10 +107,10 @@ mod tests {
         String::from_utf16_lossy(&text[..n as usize])
     }
 
-    /// Windows gives handles again: a window that has the handle of one that
-    /// was kept, but was not kept itself, is left alone.
+    /// Windows gives handles again: a new window with the handle of one that was
+    /// kept is left alone.
     #[test]
-    fn only_the_window_that_was_kept_is_written_anew() {
+    fn a_window_is_kept_until_it_is_gone() {
         let _guard = crate::pin_window::NATIVE_TEST
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -126,13 +135,13 @@ mod tests {
         let (kept, other) = (make(), make());
         keep(kept, || "new".into());
         keep(other, || "new".into());
-        // As a new window with the same handle is.
-        unsafe { RemovePropW(other, MARK).unwrap() };
+        keep(other, || "newer".into());
         renew();
-        assert_eq!([text(kept), text(other)], ["new", "was"]);
-        unsafe {
-            DestroyWindow(kept).unwrap();
-            DestroyWindow(other).unwrap();
-        }
+        assert_eq!([text(kept), text(other)], ["new", "newer"]);
+        let there = || KEPT.with_borrow(|k| k.iter().map(|l| l.window).collect::<Vec<_>>());
+        unsafe { DestroyWindow(kept).unwrap() };
+        assert_eq!(there(), [other]);
+        unsafe { DestroyWindow(other).unwrap() };
+        assert!(there().is_empty());
     }
 }

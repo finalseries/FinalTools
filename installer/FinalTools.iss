@@ -350,33 +350,61 @@ const
 var
   LanguageInUse, LanguageFound: String;
 
-{ The JSON text without the white space between its parts, and with the letters and hyphens that are written as \u and four
-  digits as themselves; the names and values looked for here have no others. }
-function PlainJson(const Json: String): String;
+{ The text of `language` in `data`, as FinalTools reads preferences.json; '' where there is none. It goes through the
+  bytes: what this looks for has only ASCII letters, however they are written, and every quotation mark is one byte. }
+function LanguageIn(const Json: AnsiString): String;
 var
-  At, Code: Integer;
+  At, Last, Depth: Integer;
+  Name, Word: String;
+  InData: Boolean;
 begin
-  Result := Json;
-  StringChangeEx(Result, ' ', '', True);
-  StringChangeEx(Result, #9, '', True);
-  StringChangeEx(Result, #13, '', True);
-  StringChangeEx(Result, #10, '', True);
   At := 1;
-  while At < Length(Result) do
+  Last := Length(Json);
+  while At <= Last do
   begin
-    if Result[At] = '\' then
-    begin
-      Code := 0;
-      if Result[At + 1] = 'u' then
-        Code := StrToIntDef('$' + Copy(Result, At + 2, 4), 0);
-      if (Code = $2D) or ((Code >= $41) and (Code <= $5A)) or ((Code >= $61) and (Code <= $7A)) then
-      begin
-        Delete(Result, At, 6);
-        Insert(Chr(Code), Result, At);
-      end
-      else
-        { What this one stands before belongs to it, a second one too. }
-        At := At + 1;
+    case Json[At] of
+      '{', '[':
+        begin
+          Depth := Depth + 1;
+          if Depth = 2 then
+            InData := (Json[At] = '{') and (Name = 'data');
+        end;
+      '}', ']':
+        begin
+          if Depth = 2 then
+            InData := False;
+          Depth := Depth - 1;
+        end;
+      '"':
+        begin
+          Word := '';
+          At := At + 1;
+          while (At <= Last) and (Json[At] <> '"') do
+          begin
+            if Json[At] <> '\' then
+              Word := Word + Chr(Ord(Json[At]))
+            else
+            begin
+              At := At + 1;
+              if (At + 4 <= Last) and (Json[At] = 'u') then
+              begin
+                Word := Word + Chr(StrToIntDef('$' + String(Copy(Json, At + 1, 4)), 0));
+                At := At + 4;
+              end
+              else
+                { None of the others stands for a letter. }
+                Word := Word + '\';
+            end;
+            At := At + 1;
+          end;
+          { A name has a colon after it, a text has none. }
+          while (At < Last) and (Ord(Json[At + 1]) <= 32) do
+            At := At + 1;
+          if (At < Last) and (Json[At + 1] = ':') then
+            Name := Word
+          else if InData and (Depth = 2) and (Name = 'language') then
+            Result := Word;
+        end;
     end;
     At := At + 1;
   end;
@@ -387,7 +415,7 @@ end;
   Windows shown in Chinese of either script, and English on any other. }
 function LanguageSet: String;
 var
-  Folder, Text: String;
+  Folder: String;
   Read: AnsiString;
   Lines: TArrayOfString;
   I: Integer;
@@ -408,10 +436,9 @@ begin
         Result := CHINESE;
   if (Result = '') and LoadStringFromFile(Folder + 'preferences.json', Read) then
   begin
-    Text := PlainJson(String(Read));
-    if Pos('"language":"' + ENGLISH_SET + '"', Text) > 0 then
+    if LanguageIn(Read) = ENGLISH_SET then
       Result := ENGLISH
-    else if Pos('"language":"' + CHINESE_SET + '"', Text) > 0 then
+    else if LanguageIn(Read) = CHINESE_SET then
       Result := CHINESE;
   end;
   if Result = '' then
@@ -1724,13 +1751,17 @@ begin
   UninstallProgressForm.CancelButton.Caption := Said('UninstallCancel');
 end;
 
-{ Whether a file Setup put in place is still there. }
+{ Whether a file or the shortcut Setup put in place is still there. }
 function FilesLeft: Boolean;
 var
   App: String;
 begin
   App := ExpandConstant('{app}\');
-  Result := FileExists(App + 'finaltools.exe') or FileExists(App + 'ft-screenshot.exe') or FileExists(App + 'LICENSE-APACHE') or FileExists(App + 'NOTICE');
+  Result := FileExists(App + 'finaltools.exe') or FileExists(App + 'ft-screenshot.exe') or FileExists(App + 'LICENSE-APACHE') or FileExists(App + 'NOTICE')
+#ifndef TEST
+    or FileExists(ExpandConstant('{userprograms}\FinalTools.lnk'))
+#endif
+    ;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
