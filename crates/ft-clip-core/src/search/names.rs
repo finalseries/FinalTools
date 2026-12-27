@@ -46,10 +46,18 @@ fn is_shown_break(c: char) -> bool {
 
 /// REQ-267: the text with white space trimmed from both ends, each run of CRs, LFs and tabs one space.
 pub fn text_name(units: &[u16]) -> String {
-    let s = shown(units);
-    let mut out = String::with_capacity(s.len());
+    // All whitespace is in the BMP. Surrogates, paired or not, always survive trimming.
+    let visible = |&u: &u16| !char::from_u32(u.into()).is_some_and(char::is_whitespace);
+    let Some(start) = units.iter().position(visible) else {
+        return String::new();
+    };
+    let end = units.iter().rposition(visible).unwrap() + 1;
+    let units = &units[start..end];
+
+    let mut out = String::with_capacity(units.len());
     let mut in_run = false;
-    for c in s.trim().chars() {
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        let c = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
         if is_name_break(c) {
             if !in_run {
                 out.push(' ');
@@ -60,6 +68,8 @@ pub fn text_name(units: &[u16]) -> String {
             in_run = false;
         }
     }
+    // Release spare capacity if UTF-8 expansion grew the buffer. ASCII needs no reallocation.
+    out.shrink_to(units.len());
     out
 }
 

@@ -45,6 +45,17 @@ fn a_text_is_searched_trimmed_with_each_break_run_one_space() {
 }
 
 #[test]
+fn text_name_matches_decoding_before_trimming_for_every_edge_unit() {
+    for edge in 0..=u16::MAX {
+        // A pair, a mixed break run, a literal space and two unpaired surrogates.
+        let units = [edge, 0xD83C, 0xDF89, 13, 9, 10, 32, 0xDC00, 0xD800, 9, edge];
+        let decoded = String::from_utf16_lossy(&units);
+        let parts: Vec<_> = decoded.trim().split(['\r', '\n', '\t']).filter(|s| !s.is_empty()).collect();
+        assert_eq!(text_name(&units), parts.join(" "), "edge {edge:04X}");
+    }
+}
+
+#[test]
 fn the_summary_starts_at_the_first_visible_character_and_keeps_96_units() {
     let r = text_row(&u("\n\n  ab\r\ncd\te"), &[]);
     assert_eq!(r.text, "ab cd e");
