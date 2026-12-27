@@ -715,7 +715,7 @@ fn menu_and_keyboard_share_copy_gate_recovery_and_extension_availability() {
         save_as_recovery: true,
         extensions: &[MenuExtension {
             id: 0x2000,
-            label: "识别文字",
+            label: ft_common::lang::Text::same("识别文字"),
             enabled: true,
         }],
     };

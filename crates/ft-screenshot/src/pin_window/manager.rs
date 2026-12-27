@@ -3,6 +3,7 @@
 //! the board acts on it after dispatch and hands back what there is now.
 use super::{confirm, monitor_work_at_cursor, Class, Notice, Window};
 use crate::{annotate_win::gdi_text, platform::draw_pixels};
+use ft_common::{tr, trf, wtr};
 use ft_screenshot::{
     annotate::GlyphMask,
     glass::{Canvas, Rect, Rgb, ACCENT, WHITE},
@@ -320,7 +321,7 @@ impl Manager {
             let h = CreateWindowExW(
                 WS_EX_APPWINDOW | WS_EX_TOPMOST,
                 CLASS,
-                w!("贴图管理"),
+                wtr!("贴图管理", "Manage pins"),
                 WS_OVERLAPPEDWINDOW,
                 work.left.midpoint(work.right),
                 work.top.midpoint(work.bottom),
@@ -458,15 +459,24 @@ impl Drop for Manager {
     }
 }
 
-fn label(act: Act, view: &PinView) -> &'static str {
+/// The buttons for all pins.
+fn heads() -> [(Target, &'static str); 3] {
+    [
+        (Target::ShowAll, tr!("全部显示", "Show all")),
+        (Target::HideAll, tr!("全部隐藏", "Hide all")),
+        (Target::CloseAll, tr!("全部关闭", "Close all")),
+    ]
+}
+
+fn label(act: Act, hidden: bool) -> &'static str {
     match act {
-        Act::Visible if view.user_hidden => "显示",
-        Act::Visible => "隐藏",
-        Act::Locate => "定位",
-        Act::Topmost => "置顶",
-        Act::Copy => "复制",
-        Act::Save => "保存",
-        Act::Close => "关闭",
+        Act::Visible if hidden => tr!("显示", "Show"),
+        Act::Visible => tr!("隐藏", "Hide"),
+        Act::Locate => tr!("定位", "Locate"),
+        Act::Topmost => tr!("置顶", "On top"),
+        Act::Copy => tr!("复制", "Copy"),
+        Act::Save => tr!("保存", "Save"),
+        Act::Close => tr!("关闭", "Close"),
     }
 }
 
@@ -622,9 +632,12 @@ impl State {
         if rows.is_empty() {
             let mut at = list;
             at.bottom -= l.px(28);
-            brush.text(at, "还没有贴图", 17., true, 1., true)?;
+            brush.text(at, tr!("还没有贴图", "No pins yet"), 17., true, 1., true)?;
             at.top += l.px(56);
-            let hint = "截图后点工具栏上的图钉，贴图就会列在这里";
+            let hint = tr!(
+                "截图后点工具栏上的图钉，贴图就会列在这里",
+                "After a screenshot, click the pin on the toolbar and it is listed here"
+            );
             brush.text(at, hint, 13., false, 0.75, true)?;
         }
         if let Some(thumb) = l.thumb() {
@@ -638,22 +651,27 @@ impl State {
         brush.fill(foot, 0., GROUND, 1.);
         let hidden = rows.iter().filter(|r| r.view.user_hidden).count();
         let count = match (rows.len(), hidden) {
-            (0, _) => "贴图".to_owned(),
-            (n, 0) => format!("{n} 张贴图"),
-            (n, _) if l.narrow() => format!("{n} 张贴图"),
-            (n, hidden) => format!("{n} 张贴图，{hidden} 张已隐藏"),
+            (0, _) => tr!("贴图", "Pins").to_owned(),
+            (n, 0) => {
+                trf!(zh: ("{n} 张贴图"), en: ("{}", ft_common::lang::count(n, "pin", "pins")))
+            }
+            (n, _) if l.narrow() => {
+                trf!(zh: ("{n} 张贴图"), en: ("{}", ft_common::lang::count(n, "pin", "pins")))
+            }
+            (n, hidden) => {
+                trf!(zh: ("{n} 张贴图，{hidden} 张已隐藏"), en: ("{}, {hidden} hidden", ft_common::lang::count(n, "pin", "pins")))
+            }
         };
         let title = rect(l.px(SIDE), 0, l.width, list.top);
         brush.text(title, &count, 16., true, 1., false)?;
         if !rows.is_empty() {
-            for (target, text) in [
-                (Target::ShowAll, "全部显示"),
-                (Target::HideAll, "全部隐藏"),
-                (Target::CloseAll, "全部关闭"),
-            ] {
+            for (target, text) in heads() {
                 self.button(&mut brush, l.head(target), target, text, false)?;
             }
-            let keys = "↑↓ 选择    Enter 定位    空格 显示或隐藏    T 置顶    Delete 关闭";
+            let keys = tr!(
+                "↑↓ 选择    Enter 定位    空格 显示或隐藏    T 置顶    Delete 关闭",
+                "↑↓ Select    Enter Locate    Space Show or hide    T Keep on top    Delete Close"
+            );
             let foot = RECT {
                 left: l.px(SIDE),
                 ..foot
@@ -692,21 +710,36 @@ impl State {
             rect(left, top, l.width, l.px(height))
         };
         let state = if view.user_hidden {
-            "（已隐藏）"
+            tr!("（已隐藏）", " (hidden)")
         } else {
             ""
         };
-        let title = format!("贴图 {}{state}", view.id.0);
+        let title = trf!("贴图 {}{state}", "Pin {}{state}", view.id.0);
         brush.text(line(11, 22), &title, 15., true, 1., false)?;
-        let size = format!("{} × {} 像素", view.image_width, view.image_height);
+        let size = trf!(
+            "{} × {} 像素",
+            "{} × {} pixels",
+            view.image_width,
+            view.image_height
+        );
         brush.text(line(34, 18), &size, 12.5, false, 0.78, false)?;
         let percent = (view.scale * 100.).round();
-        let look = format!("缩放 {percent}%  不透明度 {}%", view.opacity_percent);
+        let look = trf!(
+            "缩放 {percent}%  不透明度 {}%",
+            "{percent}%  Opacity {}%",
+            view.opacity_percent
+        );
         brush.text(line(53, 18), &look, 12.5, false, 0.78, false)?;
         for act in ACTS {
             let on = act == Act::Topmost && view.topmost;
             let target = Target::Act(i, act);
-            self.button(brush, l.act(i, act), target, label(act, view), on)?;
+            self.button(
+                brush,
+                l.act(i, act),
+                target,
+                label(act, view.user_hidden),
+                on,
+            )?;
         }
         Ok(())
     }
@@ -957,6 +990,40 @@ mod tests {
         POINT {
             x: (r.left + r.right) / 2,
             y: (r.top + r.bottom) / 2,
+        }
+    }
+
+    #[test]
+    fn every_button_has_room_for_its_text() {
+        // It makes fonts, which another test counts.
+        let _guard = crate::pin_window::NATIVE_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use ft_common::lang::{with, Lang};
+        let room = |r: RECT, text: &str, dpi: i32| {
+            let mask = gdi_text::label(text, (13 * dpi / 96) as u32, false).unwrap();
+            assert!(mask.width as i32 + 4 <= r.right - r.left, "{text} at {dpi}");
+        };
+        for (lang, dpi) in [Lang::Zh, Lang::En]
+            .into_iter()
+            .flat_map(|l| [96, 120, 144, 192].map(|dpi| (l, dpi)))
+        {
+            let l = Layout {
+                dpi,
+                width: LEAST.0 * dpi / 96,
+                height: LEAST.1 * dpi / 96,
+                ..layout(1, 0)
+            };
+            with(lang, || {
+                for hidden in [false, true] {
+                    for act in ACTS {
+                        room(l.act(0, act), label(act, hidden), dpi);
+                    }
+                }
+                for (target, text) in heads() {
+                    room(l.head(target), text, dpi);
+                }
+            });
         }
     }
 

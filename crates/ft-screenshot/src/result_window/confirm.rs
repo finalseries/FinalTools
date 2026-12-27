@@ -1,6 +1,7 @@
 //! A modeless prompt that locks its own result window and nothing else. The
 //! window procedure records a choice only, and the result reads it after dispatch.
 use super::{window::work_area, Class, Notice, Window};
+use ft_common::wtr;
 use ft_shot_core::{region::DesktopRect, watch::Choice};
 use windows::{
     core::{w, Owned, PCWSTR},
@@ -57,7 +58,7 @@ impl Confirm {
             let h = CreateWindowExW(
                 ex,
                 CLASS,
-                w!("文字识别结果"),
+                wtr!("文字识别结果", "Recognized text"),
                 style,
                 x,
                 y,
@@ -110,21 +111,24 @@ impl Confirm {
             child(
                 100,
                 w!("STATIC"),
-                w!("舍弃未复制的修改？"),
+                wtr!(
+                    "舍弃未复制的修改？",
+                    "Discard the changes you have not copied?"
+                ),
                 WINDOW_STYLE::default(),
                 [18, 20, 284, 36],
             )?;
             child(
                 DISCARD,
                 w!("BUTTON"),
-                w!("舍弃"),
+                wtr!("舍弃", "Discard"),
                 button(BS_PUSHBUTTON),
                 [106, 68, 92, 32],
             )?;
             let cancel = child(
                 CANCEL,
                 w!("BUTTON"),
-                w!("取消"),
+                wtr!("取消", "Cancel"),
                 button(BS_DEFPUSHBUTTON),
                 [210, 68, 92, 32],
             )?;

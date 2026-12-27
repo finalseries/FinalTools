@@ -5,6 +5,7 @@
 //! row adjusts the tool or the layer at hand, and is there only for one. The
 //! palette opens from the one colour button in it.
 use super::*;
+use ft_common::tr;
 use ft_shot_core::{
     annotate::{Color, Thickness, Tool},
     region::Item,
@@ -64,33 +65,35 @@ impl Button {
 
     fn name(self, mask: bool) -> &'static str {
         match self {
-            Button::Pointer => "选择与移动",
+            Button::Pointer => tr!("选择与移动", "Select and move"),
             Button::Tool(tool) => match tool {
-                Tool::Rect => "矩形",
-                Tool::Ellipse => "椭圆",
-                Tool::Arrow => "箭头",
-                Tool::Line => "直线",
-                Tool::Freehand => "画笔",
-                Tool::Text => "文字",
-                Tool::Number => "编号",
-                Tool::Mosaic => "马赛克",
-                Tool::Blur => "模糊",
+                Tool::Rect => tr!("矩形", "Rectangle"),
+                Tool::Ellipse => tr!("椭圆", "Ellipse"),
+                Tool::Arrow => tr!("箭头", "Arrow"),
+                Tool::Line => tr!("直线", "Line"),
+                Tool::Freehand => tr!("画笔", "Pen"),
+                Tool::Text => tr!("文字", "Text"),
+                Tool::Number => tr!("编号", "Number"),
+                Tool::Mosaic => tr!("马赛克", "Mosaic"),
+                Tool::Blur => tr!("模糊", "Blur"),
             },
-            Button::Undo => "撤销 Ctrl+Z",
-            Button::Redo => "重做 Ctrl+Y",
-            Button::Scroll => "长截图",
-            Button::Recognize => "识别文字",
-            Button::Output(Selection::Copy) => "复制到剪贴板 Enter",
-            Button::Output(Selection::Pin) => "贴图",
-            Button::Output(_) => "保存",
-            Button::SaveAs => "另存为…",
-            Button::Cancel => "放弃截图 Esc",
-            Button::Size if mask => "强度",
-            Button::Size => "粗细",
-            Button::Color => "颜色",
-            Button::LayerUp => "上移一层",
-            Button::LayerDown => "下移一层",
-            Button::LayerDelete => "删除图层 Delete",
+            Button::Undo => tr!("撤销 Ctrl+Z", "Undo (Ctrl+Z)"),
+            Button::Redo => tr!("重做 Ctrl+Y", "Redo (Ctrl+Y)"),
+            Button::Scroll => tr!("长截图", "Scrolling screenshot"),
+            Button::Recognize => tr!("识别文字", "Recognize text"),
+            Button::Output(Selection::Copy) => {
+                tr!("复制到剪贴板 Enter", "Copy to clipboard (Enter)")
+            }
+            Button::Output(Selection::Pin) => tr!("贴图", "Pin"),
+            Button::Output(_) => tr!("保存", "Save"),
+            Button::SaveAs => tr!("另存为…", "Save as…"),
+            Button::Cancel => tr!("放弃截图 Esc", "Discard screenshot (Esc)"),
+            Button::Size if mask => tr!("强度", "Strength"),
+            Button::Size => tr!("粗细", "Thickness"),
+            Button::Color => tr!("颜色", "Color"),
+            Button::LayerUp => tr!("上移一层", "Move layer up"),
+            Button::LayerDown => tr!("下移一层", "Move layer down"),
+            Button::LayerDelete => tr!("删除图层 Delete", "Delete layer (Delete)"),
             Button::Shade | Button::Hue | Button::Swatch(_) | Button::More => "",
         }
     }

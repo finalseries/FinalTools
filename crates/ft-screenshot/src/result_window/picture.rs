@@ -6,6 +6,7 @@ use super::{
     Class, Notice,
 };
 use crate::platform::draw_pixels;
+use ft_common::{tr, wtr};
 use ft_screenshot::{
     glass::{Canvas, Rect},
     pin::{render_viewport, PinImage},
@@ -282,7 +283,7 @@ impl Picture {
             let h = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 CLASS,
-                w!("识别的画面"),
+                wtr!("识别的画面", "Recognized picture"),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 0,
                 0,
@@ -482,8 +483,8 @@ impl Picture {
                 Control::Out => "－".to_owned(),
                 Control::Percent => format!("{}%", view.percent()),
                 Control::In => "＋".to_owned(),
-                Control::Fit => "适应窗口".to_owned(),
-                Control::Real => "原始大小".to_owned(),
+                Control::Fit => tr!("适应窗口", "Fit window").to_owned(),
+                Control::Real => tr!("原始大小", "Actual size").to_owned(),
             };
             let mut text: Vec<u16> = text.encode_utf16().collect();
             DrawTextW(
