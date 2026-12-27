@@ -517,9 +517,11 @@ fn put(which: Which, at: Option<RECT>) -> bool {
         return false;
     }
     set_native(which, |n| n.placing = Some(r));
+    // The input window keeps its own place among the others: raised with this one it would place the strip and the list
+    // again, and where another program's window comes between each time, without an end.
     // SAFETY: placing and showing our own window, without activating it; no borrow is held.
     unsafe {
-        let _ = SetWindowPos(n.hwnd, Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+        let _ = SetWindowPos(n.hwnd, Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         if !was {
             let _ = ShowWindow(n.hwnd, SW_SHOWNA);
             // It may have been drawn long ago.
