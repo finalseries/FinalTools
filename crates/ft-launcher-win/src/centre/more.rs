@@ -698,8 +698,8 @@ fn command(id: Id, did: Did) -> bool {
             // A name left as it was shown stays the stored one, in whatever language it was shown (04's REQ-442). A new
             // engine has the name that was read in the field.
             let kept_name = || {
-                let (name, typed) = with_live(|l| l.fields.get(&ids::ENGINE_NAME).map(|f| (f.text().to_string(), f.is_typed()))).flatten().unwrap_or_default();
-                row.and_then(|r| base.engines.get(r)).filter(|e| !typed || e.shown_name() == name).map_or(name, |e| e.name().to_string())
+                let (name, changed) = with_live(|l| l.fields.get(&ids::ENGINE_NAME).map(|f| (f.text().to_string(), f.is_changed()))).flatten().unwrap_or_default();
+                row.and_then(|r| base.engines.get(r)).filter(|_| !changed).map_or(name, |e| e.name().to_string())
             };
             let template = || field_text(ids::ENGINE_TEMPLATE);
             let edit = match id {
@@ -1103,16 +1103,22 @@ mod tests {
             set_field(ids::ENGINE_TEMPLATE, "https://example.com/?q={q}");
             assert!(event(&Event::Click(ids::ADD)));
             assert_eq!(names().last().unwrap(), "Bing");
-            // Shown in one language and saved in the other.
-            assert!(event(&Event::Select(ids::ENGINES, at)));
-            with(Lang::Zh, || assert!(event(&Event::Click(ids::SAVE))));
-            assert_eq!(names()[at], "必应");
-            for (typed, saved) in [("Bing", "必应"), ("Mine", "Mine")] {
-                assert!(event(&Event::Typed(ids::ENGINE_NAME, typed.into())));
-                assert!(event(&Event::Click(ids::SAVE)));
-                assert_eq!(names()[at], saved);
-            }
         });
+        // Shown in one language and saved in that one or the other: only what was typed in the field is a new name.
+        for (from, to) in [(Lang::Zh, Lang::Zh), (Lang::Zh, Lang::En), (Lang::En, Lang::Zh), (Lang::En, Lang::En)] {
+            let shown = with(from, || ft_common::tr!("必应", "Bing"));
+            for typed in [None, Some("必应"), Some("Bing"), Some("Mine")] {
+                STORED.with(|s| s.borrow_mut().engines = ft_actions_core::search::default_engines());
+                let at = names().iter().position(|n| n == "必应").unwrap();
+                with(from, || {
+                    assert!(create(PageId::Actions) && event(&Event::Select(ids::ENGINES, at)));
+                    assert_eq!(field_text(ids::ENGINE_NAME), shown);
+                    assert!(typed.is_none_or(|t| event(&Event::Typed(ids::ENGINE_NAME, t.into()))));
+                });
+                with(to, || assert!(event(&Event::Click(ids::SAVE))));
+                assert_eq!(names()[at], typed.filter(|t| *t != shown).unwrap_or("必应"), "{from:?} {to:?} {typed:?}");
+            }
+        }
     }
 
     /// A row dragged to another place on the 动作 page: the list is sortable, the edit goes through the hub and the
