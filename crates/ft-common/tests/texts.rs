@@ -226,6 +226,20 @@ fn only_tests(attribute: &[Piece]) -> bool {
     }
 }
 
+/// How many pieces the types in `::<..>` at the start of `at` are, with their brackets; none is 0.
+fn types(at: &[Piece]) -> usize {
+    if !matches!(at, [a, b, c, ..] if a.is(':') && b.is(':') && c.is('<')) {
+        return 0;
+    }
+    let (mut i, mut open) = (3, 1);
+    while i < at.len() && open > 0 {
+        // The arrow of a function's type closes nothing.
+        open += if at[i].is('<') { 1 } else if at[i].is('>') && !at[i - 1].is('-') { -1 } else { 0 };
+        i += 1;
+    }
+    i
+}
+
 /// How many pieces at the start of `at` only the tests have: the attribute, what else is said of the thing it is on, and
 /// that to its end, whatever it is. `#![cfg(test)]` stands in what it is about, so all that follows is that.
 fn tests(at: &[Piece]) -> Option<usize> {
@@ -258,9 +272,10 @@ fn tests(at: &[Piece]) -> Option<usize> {
     if let Some(arrow) = arm.filter(|n| !at[i..i + n].iter().any(|p| p.is(';') || p.is(','))) {
         i += arrow + 2;
     }
-    while let Some(end) = at[i..].iter().position(ends) {
-        i += end + 1;
-        if !(matches!(at[i - 1], Piece::Group(..)) && at.get(i).is_some_and(|p| p.named("else") || p.is('.') || p.is('?') || p.is(','))) {
+    while i < at.len() {
+        // A comma between types ends nothing.
+        i += types(&at[i..]).max(1);
+        if ends(&at[i - 1]) && !(matches!(at[i - 1], Piece::Group(..)) && at.get(i).is_some_and(|p| p.named("else") || p.is('.') || p.is('?') || p.is(','))) {
             return Some(i);
         }
     }
@@ -315,6 +330,11 @@ impl Scan {
             }
             match &of[i..] {
                 [Piece::Text { says, .. }, ..] if IN_BOTH.contains(&says.as_str()) => {}
+                // By another name it would not be known here.
+                [text, renamed, Piece::Word(name), ..] if text.named("Text") && renamed.named("as") => self.wrong.push((0, format!("Text as {name}"))),
+                [kind, Piece::Word(name), is, text, end, ..] if kind.named("type") && is.is('=') && text.named("Text") && end.is(';') => {
+                    self.wrong.push((0, format!("type {name} = Text")));
+                }
                 // A macro that makes a table takes the two at the end of its row.
                 [before, zh @ Piece::Text { .. }, comma, en @ Piece::Text { .. }, end, ..] if before.is(',') && comma.is(',') && end.is(';') => {
                     self.both(std::slice::from_ref(zh), std::slice::from_ref(en));
@@ -341,12 +361,17 @@ fn one_sided(source: &str, alone: bool) -> Vec<(usize, String)> {
     scan.wrong
 }
 
+/// A file of tests, `tests.rs` or `.._tests.rs`, is no source.
+fn of_tests(path: &Path) -> bool {
+    path.file_stem().is_some_and(|n| n == "tests" || n.to_string_lossy().ends_with("_tests"))
+}
+
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
         let path = entry.unwrap().path();
         if path.is_dir() {
             sources(&path, out);
-        } else if path.extension().is_some_and(|x| x == "rs") && !path.file_stem().is_some_and(|n| n.to_string_lossy().ends_with("tests")) {
+        } else if path.extension().is_some_and(|x| x == "rs") && !of_tests(&path) {
             out.push(path);
         }
     }
@@ -367,6 +392,12 @@ fn every_text_is_in_both_languages() {
         }
     }
     assert!(wrong.is_empty(), "write these with tr!, trf! or Text::new, in both languages:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn only_a_file_of_tests_is_left_out() {
+    let left = |name: &str| of_tests(Path::new(name));
+    assert!(left("a/tests.rs") && left("a/panel_tests.rs") && !left("a/contests.rs") && !left("tests/a.rs"));
 }
 
 #[test]
@@ -403,6 +434,7 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("#[cfg(test)]\na!(\"一\");\n#[cfg(test)]\nb::a! { \"二\" }\nc!(\"三\");\nd {\n#[cfg(test)]\ne: \"四\",\nf: \"五\"\n}"), [5, 9], "a call of a macro, and a field");
     assert_eq!(lines("match a {\n#[cfg(test)]\nA::B { .. } if c => \"一\",\n#[cfg(test)]\nA::C { .. } => { \"二\" }\nA::D { .. } => \"三\",\n#[cfg(test)]\nA::E => {}\n_ => \"四\",\n}"), [6, 9], "an arm");
     assert_eq!(lines("match a {\n#[cfg(test)]\nA => if b { \"一\" } else if c { \"二\" } else { \"三\" },\nB => \"四\",\n#[cfg(test)]\nC => match b { _ => \"五\" }\nD => \"六\",\n#[cfg(test)]\nE => A { b: \"七\" }.c(\"八\"),\nF => \"九\",\n}"), [4, 7, 10], "an arm with more than one pair of brackets");
+    assert_eq!(lines("match a {\n#[cfg(test)]\nA => B::<&str, fn(u8) -> C<u8, ()>>::Ok(\"一\"),\nB if c < d => \"二\",\n}"), [4], "an arm with types");
 }
 
 #[test]
@@ -416,6 +448,7 @@ fn what_the_english_reads_is_told_from_what_the_chinese_does() {
     assert_eq!(lines("trf!(\"一{}\", \"one{}\", '。');\ntrf!(\"一{}\", \"one{}\", '\\u{4e00}');\ntrf!(zh: (\"一{}\", '。'), en: (\"one{}\", '\\''));\n('一', '\\u{9fff}')"), [1, 2], "a character");
     assert_eq!(lines("tr!(\"吉\", \"\u{20bb7}\");\ntr!(\"吉\", \"\\u{20bb7}\");\na(\"\u{20bb7}\");\na(\"\u{f900}\")"), [1, 2, 3, 4], "rare Han");
     assert_eq!(lines("Text::new(NAME, \"one\");\nText::same(concat!(\"one\"));\nText::new($zh, $en);\nText::same($name)"), [0, 0], "a text is written out");
+    assert_eq!(lines("use a::{lang::Text as Label, Text};\ntype Name = Text;\ntype Other = Texts;"), [0, 0], "a text keeps its name");
     assert_eq!(lines("trf!(\"保存{}\", \"\", a);\ntrf!(zh: (\"保存\"), en: (\" \"));\ntrf!(zh: (\"\"), en: (\"{}\", a));\nwtr!(\"保存\", \"\");\ntrf!(\"{}项\", \"{}\", a)"), [1, 2, 3, 4], "a language that is left out");
     let spoken = "trf!(zh: (\"一\"), en: (ONE));\nlet label = \"二\";\ntrf!(zh: (\"三\"), en: (\"three\"))";
     assert_eq!(lines(spoken), [2], "the English of another text is not taken");
