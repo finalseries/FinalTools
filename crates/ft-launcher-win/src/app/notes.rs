@@ -319,7 +319,8 @@ impl State {
     }
 
     /// A folder made earlier may have the name a fixed place has in the other language, and is shown by it, unchanged:
-    /// 04's REQ-442, 「切换前已有的同名文件夹保持原样」. New names are checked against both languages.
+    /// 04's REQ-442, 「切换前已有的同名文件夹保持原样」. Its icon tells the two
+    /// apart (`place_glyph` of the notes window). New names are checked against both languages.
     fn folders(&self) -> Vec<FolderRow> {
         let library = self.desk.library();
         let all = library.list(Place::All);

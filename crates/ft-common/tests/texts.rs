@@ -53,8 +53,8 @@ enum Piece {
     Char { says: String, line: usize },
     Word(String),
     Sign(char),
-    /// What stands between two brackets, of any of the three kinds.
-    Group(Vec<Piece>),
+    /// What stands between two brackets, with the first of them.
+    Group(char, Vec<Piece>),
 }
 
 impl Piece {
@@ -98,7 +98,8 @@ fn read(written: &str) -> String {
 fn pieces(source: &str) -> Vec<Piece> {
     let s: Vec<char> = source.chars().collect();
     let (mut i, mut line) = (0, 1);
-    let mut open = vec![Vec::new()];
+    // What is read of each bracket that is still open; the source itself stands in none.
+    let mut open = vec![(' ', Vec::new())];
     while i < s.len() {
         let from = i;
         let next = s.get(i + 1).copied();
@@ -154,26 +155,26 @@ fn pieces(source: &str) -> Vec<Piece> {
                 i += 1;
                 match c {
                     '(' | '[' | '{' => {
-                        open.push(Vec::new());
+                        open.push((c, Vec::new()));
                         None
                     }
-                    ')' | ']' | '}' if open.len() > 1 => open.pop().map(Piece::Group),
+                    ')' | ']' | '}' if open.len() > 1 => open.pop().map(|(c, inner)| Piece::Group(c, inner)),
                     c => (!c.is_whitespace()).then_some(Piece::Sign(c)),
                 }
             }
         };
         i = i.min(s.len());
         line += s[from..i].iter().filter(|c| **c == '\n').count();
-        if let Some(last) = open.last_mut() {
+        if let Some((_, last)) = open.last_mut() {
             last.extend(piece);
         }
     }
     // Every bracket of a source that compiles is closed; what is not is read all the same.
     while open.len() > 1 {
-        let inner = open.pop().map(Piece::Group);
-        open.last_mut().unwrap().extend(inner);
+        let inner = open.pop().map(|(c, inner)| Piece::Group(c, inner));
+        open.last_mut().unwrap().1.extend(inner);
     }
-    open.remove(0)
+    open.remove(0).1
 }
 
 /// Who reads what is written at a place.
@@ -200,43 +201,79 @@ fn arguments(of: &[Piece]) -> Vec<&[Piece]> {
 /// What turns a literal into the type asked for, and says nothing.
 const ADDS_NOTHING: &[&str] = &["String", "as_str", "from", "into", "to_owned", "to_string"];
 
-/// What the literals of an argument say together, with the line of the first; `None` where a value has a part in it, or
-/// there is none.
+/// `String::new()` or `Default::default()` at the start of `of`: nothing, written without a literal.
+fn nothing(of: &[Piece]) -> bool {
+    matches!(of, [of_type, a, b, make, Piece::Group('(', inner), ..]
+        if a.is(':') && b.is(':') && inner.is_empty()
+            && (of_type.named("String") && (make.named("new") || make.named("default")) || of_type.named("Default") && make.named("default")))
+}
+
+/// What the literals of an argument say together, with the line of the first (0 where nothing is written as one);
+/// `None` where a value has a part in it, or there is none.
 fn says(of: &[Piece]) -> Option<(String, usize)> {
     let mut all = None::<(String, usize)>;
-    for piece in of {
-        let part = match piece {
+    let mut i = 0;
+    while i < of.len() {
+        let part = match &of[i] {
+            _ if nothing(&of[i..]) => {
+                i += 4;
+                Some((String::new(), 0))
+            }
             Piece::Text { says, line } | Piece::Char { says, line } => Some((says.clone(), *line)),
             Piece::Sign(_) => None,
-            Piece::Group(inner) if inner.is_empty() => None,
-            Piece::Group(inner) => Some(says(inner)?),
+            Piece::Group(_, inner) if inner.is_empty() => None,
+            Piece::Group(_, inner) => Some(says(inner)?),
             Piece::Word(word) if ADDS_NOTHING.contains(&word.as_str()) => None,
             Piece::Word(_) => return None,
         };
         if let Some((said, line)) = part {
-            all.get_or_insert_with(|| (String::new(), line)).0.push_str(&said);
+            let all = all.get_or_insert_with(|| (String::new(), line));
+            all.0.push_str(&said);
+            all.1 = if all.1 == 0 { line } else { all.1 };
         }
+        i += 1;
     }
     all
 }
 
-/// The same of a format and its values, together: `{}`, the place of one, says nothing itself, and `{name}` is a value.
+/// The same of a format with its values in their places: `{}`, `{0}` and `{name}` with a `name = ..` among the values.
+/// Any other `{name}` is a value that is not known here.
 fn says_formatted(format: &[Piece], values: &[&[Piece]]) -> Option<(String, usize)> {
     let (written, line) = says(format)?;
-    let mut all = written.replace("{}", "");
-    if all.contains('{') {
-        return None;
-    }
-    for value in values {
+    let (mut all, mut rest, mut next) = (String::new(), written.as_str(), 0);
+    while let Some(at) = rest.find(['{', '}']) {
+        all.push_str(&rest[..at]);
+        let (sign, after) = rest[at..].split_at(1);
+        if let Some(after) = after.strip_prefix(sign) {
+            // A bracket that is written twice is one that is shown.
+            all.push_str(sign);
+            rest = after;
+            continue;
+        }
+        let (place, after) = after.split_once('}')?;
+        let name = place.split(':').next().unwrap_or_default().trim();
+        let value = if name.is_empty() {
+            next += 1;
+            *values.get(next - 1)?
+        } else if let Ok(n) = name.parse::<usize>() {
+            *values.get(n)?
+        } else {
+            values.iter().find_map(|v| match v {
+                [word, equals, value @ ..] if word.named(name) && equals.is('=') => Some(value),
+                _ => None,
+            })?
+        };
         all.push_str(&says(value)?.0);
+        rest = after;
     }
+    all.push_str(rest);
     Some((all, line))
 }
 
 /// `zh: (..)` or `en: (..)`: what is in its brackets.
 fn of_language<'a>(argument: &'a [Piece], name: &str) -> Option<&'a [Piece]> {
     match argument {
-        [word, colon, Piece::Group(inner)] if word.named(name) && colon.is(':') => Some(inner),
+        [word, colon, Piece::Group(_, inner)] if word.named(name) && colon.is(':') => Some(inner),
         _ => None,
     }
 }
@@ -245,29 +282,46 @@ fn of_language<'a>(argument: &'a [Piece], name: &str) -> Option<&'a [Piece]> {
 fn line_of(of: &[Piece]) -> Option<usize> {
     of.iter().find_map(|p| match p {
         Piece::Text { line, .. } | Piece::Char { line, .. } => Some(*line),
-        Piece::Group(inner) => line_of(inner),
+        Piece::Group(_, inner) => line_of(inner),
         _ => None,
     })
 }
 
 /// Whether a literal is put together in there. A text is written out, so that what it says can be read here.
 fn puts_together(of: &[Piece]) -> bool {
-    of.windows(3).any(|w| w[0].named("concat") && w[1].is('!')) || of.iter().any(|p| matches!(p, Piece::Group(inner) if puts_together(inner)))
+    of.windows(3).any(|w| w[0].named("concat") && w[1].is('!')) || of.iter().any(|p| matches!(p, Piece::Group(_, inner) if puts_together(inner)))
 }
 
-/// How many pieces at the start of `at` are a module of tests.
+/// How many pieces at the start of `at` are an item that only the tests have: `#[cfg(test)]`, what else is said of it, and
+/// the item to its end. What is no item, a field say, is read like the rest.
 fn tests(at: &[Piece]) -> Option<usize> {
-    let [hash, Piece::Group(attribute), rest @ ..] = at else { return None };
-    let [cfg, Piece::Group(when)] = &attribute[..] else { return None };
+    let [hash, Piece::Group('[', attribute), ..] = at else { return None };
+    let [cfg, Piece::Group('(', when)] = &attribute[..] else { return None };
     if !(hash.is('#') && cfg.named("cfg") && matches!(&when[..], [only] if only.named("test"))) {
         return None;
     }
-    let public = match rest {
-        [word, Piece::Group(_), ..] if word.named("pub") => 2,
-        [word, ..] if word.named("pub") => 1,
-        _ => 0,
-    };
-    matches!(&rest[public..], [word, Piece::Word(_), Piece::Group(_), ..] if word.named("mod")).then_some(2 + public + 3)
+    let mut i = 2;
+    while let [hash, Piece::Group('[', _), ..] = &at[i..] {
+        if !hash.is('#') {
+            break;
+        }
+        i += 2;
+    }
+    if at.get(i)?.named("pub") {
+        i += if matches!(at.get(i + 1), Some(Piece::Group('(', _))) { 2 } else { 1 };
+    }
+    // `const fn`, `unsafe impl`, `extern "C" fn`: the item is said by a later word.
+    let first = i;
+    while matches!(at.get(i), Some(Piece::Text { .. })) || ["const", "async", "unsafe", "extern"].iter().any(|w| at.get(i).is_some_and(|p| p.named(w))) {
+        i += 1;
+    }
+    let braced = ["mod", "fn", "impl", "struct", "enum", "trait"].iter().any(|w| at.get(i).is_some_and(|p| p.named(w)));
+    let ended = ["const", "static", "use", "type"].iter().any(|w| at[first].named(w));
+    if !braced && !ended {
+        return None;
+    }
+    let end = at[i..].iter().position(|p| p.is(';') || braced && matches!(p, Piece::Group('{', _)))?;
+    Some(i + end + 1)
 }
 
 impl Scan {
@@ -283,7 +337,9 @@ impl Scan {
         // What stands between two texts, a comma say, may be nothing in Chinese.
         let blank = |s: &str| s.trim().is_empty();
         match (zh, en) {
-            (Some((zh, line)), Some((en, _))) if if blank(&zh) { en.chars().any(char::is_alphanumeric) } else { blank(&en) } => self.wrong.push((line, zh)),
+            (Some((zh, line)), Some((en, other))) if if blank(&zh) { en.chars().any(char::is_alphanumeric) } else { blank(&en) } => {
+                self.wrong.push((if line == 0 { other } else { line }, zh));
+            }
             // A value on one side says something: beside it nothing is no text.
             (None, Some((nothing, line))) | (Some((nothing, line)), None) if blank(&nothing) => self.wrong.push((line, nothing)),
             _ => {}
@@ -296,8 +352,8 @@ impl Scan {
     /// it does not know. `Text` has private fields, so there is no other way to make one.
     fn call(&mut self, at: &[Piece]) -> Option<usize> {
         let (name, inner, length) = match at {
-            [Piece::Word(name), bang, Piece::Group(inner), ..] if bang.is('!') => (name.as_str(), inner, 3),
-            [text, a, b, Piece::Word(name), Piece::Group(inner), ..] if text.named("Text") && a.is(':') && b.is(':') => (name.as_str(), inner, 5),
+            [Piece::Word(name), bang, Piece::Group(_, inner), ..] if bang.is('!') => (name.as_str(), inner, 3),
+            [text, a, b, Piece::Word(name), Piece::Group(_, inner), ..] if text.named("Text") && a.is(':') && b.is(':') => (name.as_str(), inner, 5),
             _ => return None,
         };
         let arguments = arguments(inner);
@@ -344,7 +400,7 @@ impl Scan {
                 }
                 // On its own a character is what code compares with, and no text.
                 [Piece::Char { says, line }, ..] if reader == Reader::English && chinese(says) => self.wrong.push((*line, says.clone())),
-                [Piece::Group(inner), ..] => self.read(inner, reader),
+                [Piece::Group(_, inner), ..] => self.read(inner, reader),
                 _ => {}
             }
             i += 1;
@@ -407,6 +463,11 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("x(\"one\");\n#[cfg(test)]\nmod tests {\n\"一\";\n}\n\"二\""), [6], "after the tests");
     assert_eq!(lines("#[cfg(test)]\nmod tests {\n\"一\";\n}\n\"二\""), [5], "tests at the start");
     assert_eq!(lines("#[cfg(test)]\npub(crate) mod a_tests {\nif x { \"一\" } else { '}' }\n} // mod tests\n\"二\";\nfn b() {}"), [5], "their end has a comment");
+    assert_eq!(lines("#[cfg(test)]\n#[test]\nfn a() -> [u8; 2] {\n\"一\";\n}\n\"二\";"), [6], "after a test on its own");
+    assert_eq!(lines("#[cfg(test)]\n#[allow(dead_code)]\npub(super) const fn a(b: &str) -> &str {\n\"一\"\n}\nfn b() {\n\"二\"\n}"), [7], "after a function for the tests");
+    assert_eq!(lines("#[cfg(test)]\nimpl A {\nconst B: &str = \"一\";\n}\n#[cfg(test)]\nconst C: &[&str] = &[\"一\"];\n#[cfg(test)]\nmod d;\na(\"二\")"), [9], "after the other items");
+    assert_eq!(lines("#[cfg(test)]\na: B,\nc: \"一\",\nd: { \"二\" }"), [3, 4], "after a field");
+    assert_eq!(lines("#[cfg(not(test))]\nfn a() {\n\"一\"\n}\n#[test]\nfn b() { \"二\" }"), [3, 6], "what is not for the tests alone");
 }
 
 #[test]
@@ -425,6 +486,8 @@ fn what_the_english_reads_is_told_from_what_the_chinese_does() {
     assert_eq!(lines("tr!(\"保存\".to_owned(), \"\".to_owned());\ntr!(String::from(\"保存\"), String::from(\" \"));\ntr!(\"保存\".to_owned(), \"Save\".to_owned())"), [1, 2], "nothing, as another type");
     assert_eq!(lines("trf!(zh: (\"保存\"), en: (\"{}\", \"\"));\ntrf!(zh: (\"{}\", ' '), en: (\"Save\"));\ntrf!(zh: (\"{}\", \"保存\"), en: (\"{}\", \"Save\"));\ntrf!(zh: (\"第{}\", n), en: (\"{}\", n));\ntrf!(\"第{n}\", \"{n}\")"), [1, 2], "nothing, as a value");
     assert_eq!(lines("trf!(\"保存{}\", \"{}\", \"\");\ntrf!(\"保存{}\", \"{}\", \"FinalTools\");\nText::new(\"空对象\", \"{}\");\ntr!(\"空对象\", \"{name}\");\ntrf!(\"保存\", \"{}\", ' ')"), [1, 5], "nothing, as a value of both");
+    assert_eq!(lines("trf!(\"保存{0}\", \"{0}\", \"\");\ntrf!(\"保存{0}{0}\", \"{0:>2}{0}\", ' ');\ntrf!(\"保存{a}\", \"{a}\", a = \"\");\ntrf!(zh: (\"保存\"), en: (\"{1}{0}\", \"\", \" \"));\ntrf!(\"保存{1}\", \"{1}{0}\", \"\", \"FinalTools\");\ntrf!(\"保存{0}\", \"{0}\", n);\ntrf!(\"保存{{}}\", \"{{}}\")"), [1, 2, 3, 4], "in a place with a number or a name");
+    assert_eq!(lines("tr!(\"保存\".to_string(), String::new());\ntr!(String::new(), \"Save\".to_string());\ntr!(\"保存\".into(), Default::default());\ntrf!(\"保存{}\", \"{}\", String::new());\ntr!(name, String::new());\ntr!(\"保存\".into(), a.new())"), [1, 2, 3, 4, 0], "nothing, without a literal");
     let spoken = "trf!(zh: (\"一\"), en: (ONE));\nlet label = \"二\";\ntrf!(zh: (\"三\"), en: (\"three\"))";
     assert_eq!(lines(spoken), [2], "the English of another text is not taken");
     assert_eq!(lines("tr![\"一\", \"one\"]; tr! { \"一\", \"one\" }; trf![\"一\", \"one\"]; trf! { zh: (\"一\"), en: (\"one\"), }"), [0; 0], "any brackets");
