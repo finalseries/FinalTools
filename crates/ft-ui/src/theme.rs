@@ -228,10 +228,28 @@ mod tests {
     /// text, over black, white and what is between.
     #[test]
     fn the_light_never_takes_a_text_under_4_5() {
+        reads(None);
+    }
+
+    /// REQ-446: nor does it under a theme, whatever the background and the texts of it are.
+    #[test]
+    fn a_theme_never_takes_a_text_under_4_5() {
+        use ft_prefs_core::skin::{Colours, Skin};
+        for background in accents().into_iter().chain([0x6A, 0x74, 0x78, 0x80, 0x90].map(|v| Accent::Custom(Rgb(v, v, v)))) {
+            let Accent::Custom(c) = background else { unreachable!() };
+            // Texts of the background's own colour are the worst a theme can ask for.
+            let colours = Colours { background: Some(c), text: Some(c), secondary: Some(c), accent: None, border: None, warning: Some(c) };
+            reads(Some(&Skin { light: Some(colours), dark: None }));
+        }
+    }
+
+    fn reads(skin: Option<&ft_prefs_core::skin::Skin>) {
+        // Under a theme the grounds are what differs, not the accents.
+        let accents = if skin.is_some() { [Rgb(0, 0, 0), Rgb(255, 255, 255), Rgb(170, 85, 85)].map(Accent::Custom).to_vec() } else { accents() };
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             for transparency in [true, false] {
-                for accent in accents() {
-                    let t = Theme::from(Palette::resolve(mode, accent, System { dark: false, high_contrast: None, transparency }));
+                for &accent in &accents {
+                    let t = Theme::from(Palette::resolve_in(mode, accent, System { dark: false, high_contrast: None, transparency }, skin));
                     assert_eq!(t.glass, transparency);
                     for lit in [t.accent.0, t.accent.1] {
                         let c = contrast(t.selected_text, lit);
