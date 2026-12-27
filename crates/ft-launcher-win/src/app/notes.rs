@@ -1472,16 +1472,13 @@ fn dragged(note: NoteId) -> Vec<NoteId> {
 }
 
 /// The chosen notes are all pinned: then the button takes the pins away.
-fn all_pinned() -> bool {
-    on(|n| {
-        let library = n.desk.library();
-        n.desk.chosen().iter().all(|id| library.head(*id).is_some_and(|h| h.pinned))
-    })
-    .unwrap_or(false)
+fn all_pinned(ids: &[NoteId]) -> bool {
+    on(|n| n.desk.library().all_pinned(ids)).unwrap_or(false)
 }
 
 fn pin() {
-    let (ids, pinned) = (chosen(), !all_pinned());
+    let ids = chosen();
+    let pinned = !all_pinned(&ids);
     if !in_trash() {
         desk(|d, now| d.pin(&ids, pinned, now));
     }
@@ -1645,7 +1642,7 @@ fn note_menu(owner: HWND, note: NoteId, at: (i32, i32)) {
     let entries = match in_trash() {
         true => vec![(tr!("恢复", "Restore"), Do::Restore), (tr!("永久删除", "Delete permanently"), Do::DeleteForGood)],
         false => vec![
-            (if all_pinned() { tr!("取消置顶", "Unpin") } else { tr!("置顶", "Pin") }, Do::Pin),
+            (if all_pinned(&chosen()) { tr!("取消置顶", "Unpin") } else { tr!("置顶", "Pin") }, Do::Pin),
             (tr!("移动到…", "Move to…"), Do::Move),
             (tr!("导出…", "Export…"), Do::Export),
             (tr!("删除", "Delete"), Do::Delete),
