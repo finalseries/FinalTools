@@ -705,7 +705,7 @@ pub mod text {
     /// restore ([`super::taken_by_globals`]). It stays in the list, unregistered, and its row shows it unavailable;
     /// `index` counts from 0, `target` is its command's name.
     pub fn restore_clash(index: usize, hotkey: &str, target: &str, of_history: bool) -> String {
-        let other = if of_history { tr!("剪贴板历史快捷键", "the clipboard history shortcut") } else { tr!("呼出快捷键", "the summon shortcut") };
+        let other = if of_history { Text::new("剪贴板历史快捷键", "the clipboard history shortcut") } else { Text::new("呼出快捷键", "the summon shortcut") };
         trf!("第 {} 个指令快捷键 {hotkey}（{}）与恢复默认后的{other}相同，现在不可用；请在管理中心的「指令快捷键」页更换。", "Command shortcut {}, {hotkey} (“{}”), is the same as {other} after the restore and does not work now. Change it on the “Command shortcuts” page of the management center.", index + 1, short(target))
     }
 
@@ -833,6 +833,7 @@ pub mod text {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ft_common::lang::{with, Lang};
     use crate::prefs::{CommandHotkey, CommandHotkeys, CommandTarget, ThemeMode};
     use ft_launcher_core::user::{History, QueryUse};
 
@@ -1463,5 +1464,13 @@ mod tests {
         let f = FakeEntry::holding(None, None);
         assert_eq!(apply_startup(&f, None, true, &mut |_| {}), Err(StartupNotApplied::Failed));
         assert_eq!((*f.reads.borrow(), f.written.borrow().len()), (0, 0));
+    }
+
+    #[test]
+    fn a_clash_and_the_shortcut_in_it_are_in_one_language() {
+        let said = |of_history| text::restore_clash(0, "Ctrl+K", "A", of_history);
+        assert!(said(true).contains("恢复默认后的剪贴板历史快捷键相同"));
+        assert!(with(Lang::En, || said(true)).contains("is the same as the clipboard history shortcut after"));
+        assert!(with(Lang::En, || said(false)).contains("is the same as the summon shortcut after"));
     }
 }

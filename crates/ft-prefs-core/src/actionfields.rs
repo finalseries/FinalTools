@@ -129,7 +129,7 @@ pub fn command_text(e: CommandError) -> String {
         CommandError::NoPlaceholder => tr!("命令的参数里要有 {path}，代表起始目录。", "The command's arguments need a {path}, which stands for the starting folder.").into(),
         CommandError::PlaceholderInProgram => tr!("{path} 不能放在程序名里。", "{path} can't be in the program name.").into(),
         CommandError::PathGivenToShell { preset } => {
-            let name = TERMINALS.iter().find(|(t, _)| *t == preset).map_or(tr!("对应的终端", "the matching terminal"), |(_, n)| n.s());
+            let name = TERMINALS.iter().find(|(t, _)| *t == preset).map_or(Text::new("对应的终端", "the matching terminal"), |(_, n)| *n);
             trf!("这样写，文件夹路径可能被当作命令执行；要用这个程序，请直接选「{name}」。", "Written this way, a folder's path could be run as a command. To use this program, choose “{name}” instead.")
         }
     }
@@ -201,6 +201,7 @@ pub fn engine_row(e: &Engine) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ft_common::lang::{with, Lang};
     use ft_actions_core::registry::ContentKind;
 
     #[test]
@@ -322,5 +323,12 @@ mod tests {
         let done = apply(&s, &ActionsEdit::Custom(r#""C:\T\t.exe" -d {path}"#.into())).unwrap();
         assert_eq!(done.terminal.choice(), Terminal::Custom);
         assert_eq!(done.terminal.custom_command(), r#""C:\T\t.exe" -d {path}"#);
+    }
+
+    #[test]
+    fn a_reason_and_the_terminal_in_it_are_in_one_language() {
+        let e = CommandError::PathGivenToShell { preset: Terminal::SystemDefault };
+        assert!(command_text(e).ends_with("请直接选「系统默认」。"));
+        assert!(with(Lang::En, || command_text(e)).ends_with("choose “System default” instead."));
     }
 }

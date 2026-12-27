@@ -180,9 +180,7 @@ impl ContentAction {
     /// its engine's name, its template's lookup name (so `bing` finds 用必应搜索) and the names of web search
     /// itself.
     pub fn names(&self) -> Vec<Cow<'_, str>> {
-        // The language is read once: it may change on another thread meanwhile.
-        let (lang, other) = if current() == Lang::Zh { (Lang::Zh, Lang::En) } else { (Lang::En, Lang::Zh) };
-        let mut names = vec![with(lang, || self.display())];
+        let mut names = vec![self.display()];
         if let ContentAction::WebSearch(search) = self {
             names.push(Cow::Borrowed(search.engine.as_str()));
             if !search.lookup.is_empty() {
@@ -191,7 +189,7 @@ impl ContentAction {
         }
         names.extend(self.kind().row().names.iter().map(|n| Cow::Borrowed(*n)));
         // REQ-442: what finds it does not depend on the language it shows in.
-        names.push(with(other, || self.display()));
+        names.push(with(if current() == Lang::Zh { Lang::En } else { Lang::Zh }, || self.display()));
         for at in (1..names.len()).rev() {
             if names[..at].contains(&names[at]) {
                 names.remove(at);

@@ -8397,7 +8397,7 @@ mod tests {
     #[test]
     fn a_renamed_action_marks_the_matched_name_in_its_shown_label() {
         let (mut s, _) = shown_session();
-        s.replace_extensions([], Some(ft_common::lang::Text::same("Windows' screenshot tool")));
+        s.replace_extensions([], Some(ft_common::lang::Text::new("系统截图工具", "Windows' screenshot tool")));
         let original = Named::Screenshot.row().display.s();
         let count = original.chars().count() as u32;
         let row = ActionRow { action: Action::Named(Named::Screenshot), section: Section::Results, matched: Some(original.into()), highlights: (0..count).collect() };

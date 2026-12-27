@@ -324,4 +324,12 @@ mod tests {
         assert_eq!([day("2026-12-04"), day(""), day("soon")], ["2026 年 12 月 4 日", "", ""]);
         assert_eq!(["2026-02-29", "2026-13-01", "2026-12-4", "2026-12-04-1"].map(day), [""; 4]);
     }
+
+    #[test]
+    fn several_updates_are_listed_in_the_language_of_the_sentence() {
+        let v = Version { major: 0, minor: 1, patch: 0 };
+        let said = || auto_updated(&[("A".into(), v), ("B".into(), v)]);
+        assert_eq!(said(), "已自动更新：「A」0.1.0、「B」0.1.0。");
+        assert_eq!(ft_common::lang::with(ft_common::lang::Lang::En, said), "Updated automatically: “A” 0.1.0, “B” 0.1.0.");
+    }
 }

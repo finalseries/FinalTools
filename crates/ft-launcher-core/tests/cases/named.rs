@@ -245,6 +245,10 @@ fn a_change_of_the_language_reaches_the_actions_of_a_session() {
         assert_eq!(h.s.view().actions[0].matched, None, "its name now");
         h.type_text("重启");
         assert_eq!(h.s.view().actions[0].matched.as_deref(), Some("重启"));
+        for name in ["系统截图工具", "Windows' screenshot tool"] {
+            h.type_text(name);
+            assert_eq!(h.named(), [(Named::Screenshot, Section::Results)], "{name}");
+        }
     });
     h.ev(Event::NotesChanged);
     assert_eq!(shown(&h).0, "重启");

@@ -228,6 +228,10 @@ fn one_sided(source: &str, alone: bool) -> Vec<(usize, String)> {
         }
         // A macro that makes a table takes the two at the end of its row.
         let (text, english) = if PAIRS.iter().any(|p| l.before.ends_with(p)) {
+            // What follows the two is in the English as well.
+            if l.before.ends_with("trf!(") {
+                english_in.extend(l.within.last());
+            }
             (true, next)
         } else if l.before.ends_with("trf!(zh:(") {
             let en = (i + 1..all.len()).find(|n| all[*n].call() == l.call() && all[*n].before.ends_with("en:("));
@@ -316,6 +320,7 @@ fn a_name_may_stand_alone_but_a_text_beside_it_may_not() {
     assert_eq!(lines("names: &[\"一\", \"二\"],\ndisplay: Text::new(\"一\", \"one\"),"), [0; 0]);
     assert_eq!(lines("names: &[\"一\"],\ndisplay: Text::new(\"一\", \"二\"),"), [2]);
     assert_eq!(lines("names: &[\"一\"],\ntrf!(zh: (\"{}\", \"一\"), en: (\"{}\", \"二\")),\n\"三\""), [2], "a value in the English");
+    assert_eq!(lines("names: &[\"一\"],\ntrf!(\"{}\", \"{}\", \"一\"),\n\"二\""), [2], "a value in both");
     assert_eq!(lines("names: &[\"一\"],\ntr![\"一\", \"二\"],\ntr! { \"一\", \"二\" }"), [2, 3]);
     assert_eq!(lines("names: &[\"一\"],\ndisplay: Text::same(\"一\"),\ndisplay: Text::same(\"TinyImg\"),"), [2]);
 }

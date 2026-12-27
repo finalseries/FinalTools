@@ -1131,7 +1131,8 @@ impl Session {
         self.named = named_items(lang).to_vec();
         if let Some(name) = self.screenshot_name {
             if let Some(item) = self.named.iter_mut().find(|i| matches!(i.action, Source::Builtin(Named::Screenshot))) {
-                Arc::make_mut(item).names.insert(0, with(lang, || IndexedName::new(name.s())));
+                let (first, other) = if lang == Lang::Zh { (name.zh, name.en) } else { (name.en, name.zh) };
+                Arc::make_mut(item).names.splice(0..0, [first, other].map(IndexedName::new));
             }
         }
     }

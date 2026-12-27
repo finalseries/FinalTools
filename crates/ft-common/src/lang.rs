@@ -2,7 +2,8 @@
 //!
 //! A text is written once, in Simplified Chinese and in English side by side: [`Text`] for a constant, [`tr!`] where
 //! it is used, [`trf!`] with values in it. Leaving one language out does not compile. The language is one for the
-//! process; a text is picked each time it is read, so what is drawn after a change is in the new language.
+//! process; a text is picked each time it is read, so what is drawn after a change is in the new language. The thread of
+//! the windows makes the change, between two messages.
 //!
 //! What a user finds things by, what is stored and what the log says do not depend on it.
 
@@ -23,17 +24,30 @@ pub enum Lang {
 static ENGLISH: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
+    /// The language of this thread, from its first text on.
     static HERE: Cell<Option<Lang>> = const { Cell::new(None) };
 }
 
-/// The language texts are in now.
+/// The language texts are in now. A thread keeps the one of its first text until it calls [`set`] or [`follow`] itself,
+/// so what it puts together, however many texts are in it, is in one language whatever another thread sets meanwhile.
 pub fn current() -> Lang {
-    HERE.with(Cell::get).unwrap_or(if ENGLISH.load(Ordering::Relaxed) { Lang::En } else { Lang::Zh })
+    HERE.with(|here| {
+        let lang = here.get().unwrap_or(if ENGLISH.load(Ordering::Relaxed) { Lang::En } else { Lang::Zh });
+        here.set(Some(lang));
+        lang
+    })
 }
 
-/// Sets the language of the whole process.
+/// Sets the language of the process: of this thread now, of every new one, and of the others when they [`follow`].
 pub fn set(lang: Lang) {
     ENGLISH.store(lang == Lang::En, Ordering::Relaxed);
+    HERE.with(|here| here.set(Some(lang)));
+}
+
+/// This thread goes over to the process's language. A thread that lives on calls it between two pieces of work, never
+/// within one, and never inside [`with`].
+pub fn follow() {
+    HERE.with(|here| here.set(None));
 }
 
 /// Runs `f` with this thread in `lang`, whatever the process is in: for a text needed in a language that is not in use,
@@ -118,9 +132,7 @@ impl From<Text> for String {
 
 impl PartialEq for Text {
     fn eq(&self, other: &Text) -> bool {
-        // The language is read once: it may change on another thread meanwhile.
-        let lang = current();
-        self.of(lang) == other.of(lang)
+        self.s() == other.s()
     }
 }
 
@@ -179,18 +191,14 @@ macro_rules! tr {
 }
 
 /// `tr!` for a text with values in it: `trf!("第 {n} 项", "Item {n}")`. Values after the two texts go to both; where
-/// the languages need different ones, `trf!(zh: ("{n} 项"), en: ("{}", count(n, "item", "items")))`. The values are read in
-/// the language of the text too, whatever another thread sets meanwhile.
+/// the languages need different ones, `trf!(zh: ("{n} 项"), en: ("{}", count(n, "item", "items")))`.
 #[macro_export]
 macro_rules! trf {
     (zh: ($($zh:tt)*), en: ($($en:tt)*) $(,)?) => {
-        match $crate::lang::current() {
-            $crate::lang::Lang::Zh => $crate::lang::with($crate::lang::Lang::Zh, || format!($($zh)*)),
-            $crate::lang::Lang::En => $crate::lang::with($crate::lang::Lang::En, || format!($($en)*)),
-        }
+        $crate::tr!(format!($($zh)*), format!($($en)*))
     };
     ($zh:literal, $en:literal $(, $($arg:tt)*)?) => {
-        $crate::trf!(zh: ($zh $(, $($arg)*)?), en: ($en $(, $($arg)*)?))
+        $crate::tr!(format!($zh $(, $($arg)*)?), format!($en $(, $($arg)*)?))
     };
 }
 
@@ -209,15 +217,6 @@ mod tests {
         assert_eq!(with(Lang::En, all), ("Hello", "Hello".into(), "one", "“x” 2".into()));
         assert_eq!(current(), Lang::Zh, "`with` ends with its closure");
         assert_eq!((gap(), with(Lang::En, gap)), ("", " "));
-    }
-
-    #[test]
-    fn a_text_and_the_values_in_it_are_in_one_language() {
-        // Fixed for this thread while the values are read, so a `set` on another one does not reach them.
-        let fixed = || HERE.with(Cell::get);
-        assert_eq!(fixed(), None);
-        assert_eq!(trf!("{:?}", "{:?}", fixed()), "Some(Zh)");
-        assert_eq!(with(Lang::En, || trf!(zh: ("{:?}", fixed()), en: ("{:?}", fixed()))), "Some(En)");
     }
 
     #[test]

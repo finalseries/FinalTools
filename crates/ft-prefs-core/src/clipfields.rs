@@ -229,6 +229,7 @@ pub const TAKE_MODES: [(TakeMode, Text); 2] =
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ft_common::lang::{with, Lang};
 
     #[test]
     fn counts_read_as_the_launcher_page_reads_them() {
@@ -308,5 +309,12 @@ mod tests {
         assert_eq!(readout_size(1536), "1.5 KB");
         assert_eq!(readout_size(12 * MB + MB / 2), "12.5 MB");
         assert_eq!(readout_size(3 * GB), "3.0 GB");
+    }
+
+    #[test]
+    fn a_refusal_and_what_is_allowed_are_in_one_language() {
+        let said = || refusal_text(ClipField::MaxItems, "x", BadNumber::NotNumber);
+        assert_eq!(said(), "「x」不是整数，请填 1～10000 的整数");
+        assert_eq!(with(Lang::En, said), "“x” is not a whole number; enter a whole number from 1 to 10000");
     }
 }
