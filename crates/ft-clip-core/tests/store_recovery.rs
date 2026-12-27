@@ -16,7 +16,7 @@ use ft_clip_core::settings::ClipSettings;
 use ft_clip_core::store::blob::{image_from_file, text_from_blob, BlobKind, BlobName, Listed};
 use ft_clip_core::store::compact::{compact, CompactError};
 use ft_clip_core::store::frame::{LogHead, Sync};
-use ft_clip_core::store::ledger::{change_steps, Kill, Ledger, Step, Where};
+use ft_clip_core::store::ledger::{change_steps, record_frame, Kill, Ledger, Step, Where};
 use ft_clip_core::store::load::{compaction_due, load, record_at, Loaded};
 use ft_clip_core::store::record::{Cause, Record};
 
@@ -741,6 +741,30 @@ fn req_290_kills_run_in_intent_order() {
         row(6, &[], &[], 0, 0).gone(&["A", "B"]),
     ];
     table(s, setup, op, &["append", "zero", "overwrite", "append", "zero", "overwrite"], &rows);
+}
+
+#[test]
+fn req_290_intents_kill_only_their_own_blobs_in_order() {
+    let mut d = Sim::new(unlimited()).e.disk;
+    let intent = Record::Remove { cause: Cause::Clear, ids: vec![ItemId(10), ItemId(2), ItemId(1), ItemId(10)] };
+    d.log.extend(record_frame(Sync::new(SYNC).unwrap(), &intent).unwrap());
+    for name in ["10.th.tmp", "1.px.tmp", "10.px", "10.txt.tmp", "10.th", "10.txt", "10.px.tmp", "100.px", "010.th", "1.px.tmp.tmp"] {
+        d.blobs.insert(name.to_string(), vec![]);
+    }
+    let mut listing = d.listing();
+    listing.push(Listed { name: "10.th".into(), len: 1 });
+    let loaded = load(&d.log, &listing).unwrap();
+    assert_eq!(loaded.kills.iter().map(|k| k.id).collect::<Vec<_>>(), [ItemId(10), ItemId(1)]);
+    assert_eq!(loaded.kills[0].blobs, ["10.txt", "10.txt.tmp", "10.px", "10.px.tmp", "10.th", "10.th.tmp"]);
+    assert_eq!(loaded.kills[1].blobs, ["1.px.tmp"]);
+    assert_eq!(loaded.sweep, ["100.px"]);
+    assert_eq!(loaded.next_id, ItemId(101));
+
+    recover(&mut d, Some(Crash { after: 5, cut: None }));
+    assert_eq!(d.load().kills[0].blobs, ["10.th.tmp"]);
+    recover(&mut d, None);
+    assert_eq!(recover(&mut d, None), 0);
+    assert_eq!(d.blobs.into_keys().collect::<Vec<_>>(), ["010.th", "1.px.tmp.tmp"]);
 }
 
 // REQ-234, plan 1.3: kills can lag behind new records. A refresh with paths that also names an expired item is
