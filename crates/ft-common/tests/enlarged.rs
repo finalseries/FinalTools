@@ -30,6 +30,10 @@ fn it_stays_in_the_work_area_and_is_never_smaller() {
             assert!(large.x >= m_i.work.left && large.x + large.width <= m_i.work.right, "{i} {at:?} {large:?}");
             assert!(large.y == p.y && large.y + large.max_height <= m_i.work.bottom, "{i} {at:?} {large:?}");
             assert!(large.width >= p.width && large.max_height >= p.max_height, "{i} {at:?} {large:?}");
+            // As many lines as its height has room for, and not one more.
+            let high = |lines| m_i.dpi.px(LARGE_PANEL_SURFACE.height_dip(lines));
+            assert!(high(large.max_lines) <= large.max_height, "{i} {at:?} {large:?}");
+            assert!(large.max_lines == LARGE_PANEL_SURFACE.max_lines || high(large.max_lines + 1) > large.max_height, "{i} {at:?} {large:?}");
             // It covers the launcher's place, which is where it comes from and goes back to.
             assert!(large.x <= p.x && large.x + large.width >= p.x + p.width, "{i} {at:?} {large:?}");
         }

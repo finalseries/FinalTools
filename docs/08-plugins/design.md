@@ -211,7 +211,7 @@ The host clamps height to 40–128. Limits are 1,024 nodes including alternate b
 200 characters per single-line string without control characters, 1,000 ordered cues, 86,400,000 ms, 640 units of fixed width,
 128 of height, gap or padding, and 16 encoded pictures totalling 1 MiB (64 KiB per mask).
 Slider and scroll ids and view keys are distinct across the tree. Ids use the panel id rules. Overruns are strip protocol errors.
-As with the original fields, an unreadable picture or one larger than 1,024 pixels on either side leaves just its box blank.
+As with the original fields, a picture of no bytes, an unreadable one or one larger than 1,024 pixels on either side leaves just its box blank.
 An unreadable mask or one larger than 64 pixels on either side falls back to the built-in icon. The plug-in keeps running.
 An unknown kind occupies no space. There are no coordinates, negative margins, stacking, arbitrary colours, filters,
 animation controls, scripts, expressions or menus. **Add a block only when at least two kinds of plug-in need it.**
