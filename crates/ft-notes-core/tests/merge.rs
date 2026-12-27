@@ -176,6 +176,12 @@ fn req_1154_what_each_side_did_to_the_lines() {
     let near = [(1, "a"), (3, "c"), (2, "b"), (4, "d")];
     assert_eq!(case(&base, &first, &near), ["a", "c", "b", "d"]);
     assert_eq!(case(&base, &near, &first), ["c", "a", "b", "d"]);
+    // What both turned the same way is no reason to lose what only one of them turned.
+    let base_5 = [(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")];
+    let more = [(4, "d"), (5, "e"), (1, "a"), (3, "c"), (2, "b")];
+    let less = [(4, "d"), (5, "e"), (1, "a"), (2, "b"), (3, "c")];
+    assert_eq!(case(&base_5, &more, &less), ["d", "e", "a", "c", "b"]);
+    assert_eq!(case(&base_5, &less, &more), ["d", "e", "a", "c", "b"]);
     // Two lines, each moved to the front on one side: both are.
     let other = [(4, "d"), (1, "a"), (2, "b"), (3, "c")];
     assert_eq!(case(&base, &first, &other), ["d", "c", "a", "b"]);
@@ -902,6 +908,18 @@ fn folders_that_are_one_stay_one_whichever_side_knows_it() {
         &[with(4, "a", &[7]), folder(9, "b")],
     );
     assert_eq!(names(&out), [(9, "b", vec![]), (4, "a", vec![7])]);
+    // A new folder of one name on both sides stands where the site has it.
+    let had = [folder(1, "a")];
+    let first = [folder(7, "x"), folder(1, "a")];
+    let last = [folder(1, "a"), folder(8, "x")];
+    assert_eq!(
+        names(&merge_folders(&had, &first, &last)),
+        [(1, "a", vec![]), (8, "x", vec![7])]
+    );
+    assert_eq!(
+        names(&merge_folders(&had, &last, &first)),
+        [(7, "x", vec![8]), (1, "a", vec![])]
+    );
     // One that is gone for both, and a chain of three.
     assert_eq!(
         one(&[with(5, "b", &[9])], &[with(4, "a", &[9])]),
@@ -1565,7 +1583,7 @@ fn random_rivals_are_the_same_from_both_sides() {
         for round in [0, 1] {
             let (a, b) = (side(&base, 10 * round + 1), side(&base, 10 * round + 2));
             let (one, other) = (merged(&base, &a, &b), merged(&base, &b, &a));
-            sound(&one);
+            sound(&other);
             assert_eq!(seen(&one), seen(&other), "seed {seed}");
             for out in [&one, &merged(&base, &base, &b), &merged(&base, &a, &base)] {
                 sound(out);
@@ -1708,7 +1726,7 @@ fn random_rivals_are_the_same_from_both_sides() {
                     there.unwrap(),
                 )
             };
-            // The order that has all that was turned on a side, if there is one, and each was turned on one side only.
+            // The order that has all that was turned on a side, if there is one, and no line was moved to two places.
             let wanted = |x: LineId, y: LineId| {
                 let (was, here, there) = ways(x, y);
                 if here == there {
@@ -1721,12 +1739,24 @@ fn random_rivals_are_the_same_from_both_sides() {
             let mut places: Vec<usize> = both.iter().map(|x| count(*x)).collect();
             places.sort();
             let can_be = places.iter().enumerate().all(|(n, place)| n == *place);
-            let once = both.iter().all(|x| {
-                let turned = |y: &&LineId| {
-                    let (was, here, there) = ways(*x, **y);
-                    **y != *x && here == there && here != was
-                };
-                !both.iter().any(|y| turned(&y))
+            // How many lines can stay as they were on a side, without one of them.
+            let stay = |side: &[Line], without: Option<LineId>| {
+                let ids = order(side, &base).into_iter();
+                let ids = ids.filter(|id| both.contains(id) && Some(*id) != without);
+                let mut runs: Vec<(LineId, usize)> = Vec::new();
+                for y in ids {
+                    let before = runs
+                        .iter()
+                        .filter(|(x, _)| before(&base, *x, y) == Some(true));
+                    let run = before.map(|(_, run)| *run).max().unwrap_or(0) + 1;
+                    runs.push((y, run));
+                }
+                runs.into_iter().map(|(_, run)| run).max().unwrap_or(0)
+            };
+            let moved = |side: &[Line], id| stay(side, Some(id)) == stay(side, None);
+            let once = !both.iter().any(|x| {
+                let differs = |y: &LineId| y != x && ways(*x, *y).1 != ways(*x, *y).2;
+                both.iter().any(differs) && moved(&a, *x) && moved(&b, *x)
             });
             for (n, y) in both.iter().enumerate() {
                 for x in &both[..n] {

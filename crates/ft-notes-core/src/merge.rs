@@ -670,6 +670,7 @@ fn shared_order<I: Copy + Eq + Hash>(base: &[I], local: &[I], site: &[I]) -> Vec
     let was = fill(old, gaps);
 
     // By their places there from here on.
+    let new: HashSet<usize> = (0..was.len()).filter(|n| !had.contains(&was[*n])).collect();
     let place = places(&was);
     let by_place = |ids: &[I]| {
         ids.iter()
@@ -685,7 +686,8 @@ fn shared_order<I: Copy + Eq + Hash>(base: &[I], local: &[I], site: &[I]) -> Vec
         if last == at {
             let part =
                 |side: &[usize]| side[from..=at].iter().map(|n| n - from).collect::<Vec<_>>();
-            let order = part_order(&part(&local), &part(&site));
+            let new = (from..=at).filter(|n| new.contains(n)).map(|n| n - from);
+            let order = part_order(&part(&local), &part(&site), &new.collect());
             out.extend(order.into_iter().map(|n| was[from + n]));
             from = at + 1;
         }
@@ -693,12 +695,12 @@ fn shared_order<I: Copy + Eq + Hash>(base: &[I], local: &[I], site: &[I]) -> Vec
     out
 }
 
-/// The same for the numbers from 0 on, which stood in their order.
-fn part_order(local: &[usize], site: &[usize]) -> Vec<usize> {
+/// The same for the numbers from 0 on, which stood in their order, but for the `new` ones.
+fn part_order(local: &[usize], site: &[usize], new: &HashSet<usize>) -> Vec<usize> {
     if local.is_sorted() || local == site {
         return site.to_vec();
     }
-    if site.is_sorted() {
+    if site.is_sorted() && new.is_empty() {
         return local.to_vec();
     }
     let at = |side: &[usize]| {
@@ -707,19 +709,70 @@ fn part_order(local: &[usize], site: &[usize]) -> Vec<usize> {
         at
     };
     let (here, there) = (at(local), at(site));
-    both_turned(&here, &there).unwrap_or_else(|| site_first(local, site, &here, &there))
+    // Which can have been moved on both sides. These stand as on the site.
+    let old = |side: &[usize]| {
+        let old = side.iter().filter(|id| !new.contains(id));
+        can_be_moved(&old.copied().collect::<Vec<_>>())
+    };
+    let (moved_here, moved_there) = (old(local), old(site));
+    let mut fixed: Vec<bool> = vec![false; site.len()];
+    for id in 0..site.len() {
+        let twice = moved_here.contains(&id) && moved_there.contains(&id);
+        let differs = |other: usize| (here[id] < here[other]) != (there[id] < there[other]);
+        fixed[id] = new.contains(&id) || (twice && (0..site.len()).any(differs));
+    }
+    both_turned(&here, &there, &fixed).unwrap_or_else(|| {
+        let not = moved_there.union(new).copied().collect();
+        site_first(local, site, &here, &there, &fixed, &not)
+    })
 }
 
-/// The order in which exactly those are turned that one side turned. `None` when there is none, or when both turned the same.
-fn both_turned(here: &[usize], there: &[usize]) -> Option<Vec<usize>> {
+/// Those of the numbers that could be the ones that were moved, when as few as possible were.
+fn can_be_moved(side: &[usize]) -> HashSet<usize> {
+    // How long a run of growing numbers can be that ends with each, and that starts with it.
+    let mut ends: Vec<usize> = Vec::new();
+    let mut run = |n: usize| {
+        let at = ends.partition_point(|end| *end < n);
+        match ends.get_mut(at) {
+            Some(end) => *end = n,
+            None => ends.push(n),
+        }
+        at + 1
+    };
+    let until: Vec<usize> = side.iter().map(|n| run(*n)).collect();
+    let longest = ends.len();
+    let mut ends: Vec<usize> = Vec::new();
+    let mut run = |n: usize| {
+        let at = ends.partition_point(|end| *end > n);
+        match ends.get_mut(at) {
+            Some(end) => *end = n,
+            None => ends.push(n),
+        }
+        at + 1
+    };
+    let mut from: Vec<usize> = side.iter().rev().map(|n| run(*n)).collect();
+    from.reverse();
+    // One that is in every longest run is alone at its place in it.
+    let in_one = |at: &usize| until[*at] + from[*at] == longest + 1;
+    let mut alone = vec![0; longest + 1];
+    (0..side.len())
+        .filter(in_one)
+        .for_each(|at| alone[until[at]] += 1);
+    let moved = (0..side.len()).filter(|at| !in_one(at) || alone[until[*at]] > 1);
+    moved.map(|at| side[at]).collect()
+}
+
+/// The order in which those are turned that a side turned, and the `fixed` ones stand as on the site. `None` when there is none.
+fn both_turned(here: &[usize], there: &[usize], fixed: &[bool]) -> Option<Vec<usize>> {
     // How many are before each. If no two have as many, that is the order.
     let mut before = vec![0; here.len()];
     for y in 0..here.len() {
         for x in 0..y {
-            match (here[x] > here[y], there[x] > there[y]) {
-                (true, true) => return None,
-                (false, false) => before[y] += 1,
-                _ => before[x] += 1,
+            let only_site = fixed[x] || fixed[y];
+            if there[x] > there[y] || (here[x] > here[y] && !only_site) {
+                before[x] += 1;
+            } else {
+                before[y] += 1;
             }
         }
     }
@@ -733,26 +786,18 @@ fn both_turned(here: &[usize], there: &[usize]) -> Option<Vec<usize>> {
 }
 
 /// The site's order, with those that only this computer moved at their places here, as far as nothing is turned by it that stands
-/// the same way on both sides.
-fn site_first(local: &[usize], site: &[usize], here: &[usize], there: &[usize]) -> Vec<usize> {
+/// the same way on both sides. Those in `not` can have been moved there too.
+fn site_first(
+    local: &[usize],
+    site: &[usize],
+    here: &[usize],
+    there: &[usize],
+    fixed: &[bool],
+    not: &HashSet<usize>,
+) -> Vec<usize> {
     let was: Vec<usize> = (0..site.len()).collect();
-    let moved_there = moved(&was, site);
-    let others = local.iter().filter(|id| !moved_there.contains(id));
+    let others = local.iter().filter(|id| !not.contains(id));
     let mut taken = moved(&was, &others.copied().collect::<Vec<_>>());
-    // One that the site turned with any other can be the one that was moved there too.
-    let (mut last, mut next) = (0, usize::MAX);
-    for id in site {
-        last = last.max(*id);
-        if last > *id {
-            taken.remove(id);
-        }
-    }
-    for id in site.iter().rev() {
-        next = next.min(*id);
-        if next < *id {
-            taken.remove(id);
-        }
-    }
     // Those for which there is no place here. They stand as on the site.
     let mut back: HashSet<usize> = HashSet::new();
     loop {
@@ -761,7 +806,10 @@ fn site_first(local: &[usize], site: &[usize], here: &[usize], there: &[usize]) 
         // Whether `a` has to be before `b`, a moved one. `None` if it does not matter.
         let before = |a: usize, b: usize| {
             let (h, t) = (here[a] < here[b], there[a] < there[b]);
-            (h == t || !back.contains(&a)).then_some(h)
+            if h == t || t != (a < b) || fixed[a] {
+                return Some(t);
+            }
+            (!back.contains(&a)).then_some(h)
         };
         let index = places(&stay);
         let mut gaps: Vec<Vec<usize>> = vec![Vec::new(); stay.len() + 1];
