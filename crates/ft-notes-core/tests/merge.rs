@@ -166,6 +166,19 @@ fn req_1154_what_each_side_did_to_the_lines() {
         ),
         ["a", "b", "p", "y", "s", "l", "c"]
     );
+    // One line moved to two places, whichever other line could be the moved one: the site's.
+    let base = [(1, "a"), (2, "b"), (3, "c"), (4, "d")];
+    let first = [(3, "c"), (1, "a"), (2, "b"), (4, "d")];
+    let last = [(1, "a"), (2, "b"), (4, "d"), (3, "c")];
+    assert_eq!(case(&base, &first, &last), ["a", "b", "d", "c"]);
+    assert_eq!(case(&base, &last, &first), ["c", "a", "b", "d"]);
+    // Also when both moved it the same way, but not as far.
+    let near = [(1, "a"), (3, "c"), (2, "b"), (4, "d")];
+    assert_eq!(case(&base, &first, &near), ["a", "c", "b", "d"]);
+    assert_eq!(case(&base, &near, &first), ["c", "a", "b", "d"]);
+    // Two lines, each moved to the front on one side: both are.
+    let other = [(4, "d"), (1, "a"), (2, "b"), (3, "c")];
+    assert_eq!(case(&base, &first, &other), ["d", "c", "a", "b"]);
     // Two that were moved together take along what the site has added between them.
     assert_eq!(
         case(
@@ -624,6 +637,14 @@ fn heads() {
         "moved on one side only"
     );
     assert_eq!(merge(&base, &elsewhere).folder, folder(2));
+    // Both moved it into the folder that was then deleted.
+    let went = Head {
+        folder: folder(2),
+        ..with_folder
+    };
+    for got in [merge(&elsewhere, &went), merge(&went, &elsewhere)] {
+        assert_eq!((got.trashed, got.with_folder), (Some(7), true));
+    }
     assert_eq!(merge(&base, &had).folder, folder(1));
     assert_eq!(merge(&had, &base).folder, folder(1));
     // Restored on one side; deleted twice.
@@ -1671,16 +1692,52 @@ fn random_rivals_are_the_same_from_both_sides() {
                     }
                 }
             }
-            // Two lines that stand the same way on both sides do so now.
+            // Two lines that only the site turned are turned, and two that only this computer turned are when that can be. Two
+            // that stand the same way on both sides do so now.
             let both = order(&one, &a)
                 .into_iter()
                 .filter(|id| find(&b, *id).is_some());
             let both: Vec<LineId> = both.collect();
             let at = |lines: &[Line], id| lines.iter().position(|l| l.id == id);
+            let before = |lines: &[Line], x, y| Some(at(lines, x)? < at(lines, y)?);
+            let ways = |x, y| {
+                let [was, here, there] = [&base, &a, &b].map(|side| before(side, x, y));
+                (
+                    was.unwrap_or(!there.unwrap()),
+                    here.unwrap(),
+                    there.unwrap(),
+                )
+            };
+            // The order that has all that was turned on a side, if there is one, and each was turned on one side only.
+            let wanted = |x: LineId, y: LineId| {
+                let (was, here, there) = ways(x, y);
+                if here == there {
+                    here
+                } else {
+                    !was
+                }
+            };
+            let count = |x: LineId| both.iter().filter(|y| **y != x && wanted(**y, x)).count();
+            let mut places: Vec<usize> = both.iter().map(|x| count(*x)).collect();
+            places.sort();
+            let can_be = places.iter().enumerate().all(|(n, place)| n == *place);
+            let once = both.iter().all(|x| {
+                let turned = |y: &&LineId| {
+                    let (was, here, there) = ways(*x, **y);
+                    **y != *x && here == there && here != was
+                };
+                !both.iter().any(|y| turned(&y))
+            });
             for (n, y) in both.iter().enumerate() {
                 for x in &both[..n] {
-                    let turned = |side: &[Line]| at(side, *y) < at(side, *x);
-                    assert!(!(turned(&a) && turned(&b)), "seed {seed}: both had them so");
+                    let (was, here, there) = ways(*x, *y);
+                    assert!(
+                        there || (here && there == was),
+                        "seed {seed}: the site's way"
+                    );
+                    if can_be && once {
+                        assert!(wanted(*x, *y), "seed {seed}: both ways");
+                    }
                 }
             }
             let on_both = |group| {
