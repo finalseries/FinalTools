@@ -102,6 +102,16 @@ impl SearchSet {
         self.by_key.get(key).map(|&i| &self.items[i])
     }
 
+    pub(crate) fn set_user_broken(&mut self, catalog: &CatalogSnapshot, key: &EntryKey, broken: bool) {
+        let Some(&i) = self.by_key.get(key) else { return };
+        let entry = &mut self.items[i].entry;
+        // A catalog entry can hide this path. Its original position is i or later if duplicates
+        // were skipped. For ordinary user items the catalog iterator is already empty at i.
+        if !catalog.entries.iter().skip(i).any(|e| Arc::ptr_eq(e, entry)) {
+            Arc::make_mut(entry).broken = broken;
+        }
+    }
+
     /// An imported alias may still belong to an entry that is gone (REQ-427).
     pub(crate) fn refresh_aliases(&mut self, user: &UserData, key: &EntryKey) {
         if let Some(&i) = self.by_key.get(key) {

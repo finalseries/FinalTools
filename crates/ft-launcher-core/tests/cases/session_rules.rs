@@ -147,6 +147,79 @@ fn unchanged_path_checks_reuse_entries_but_still_refresh_the_selection() {
 }
 
 #[test]
+fn changed_path_checks_keep_old_rows_and_reuse_unaffected_entries() {
+    let mut h = with_items(&[A, B]);
+    let [a, b] = [A, B].map(EntryKey::for_user_item);
+    for key in [&a, &b] {
+        h.ev(Event::Command(Command::AddAlias { key: key.clone(), alias: "weekly".into() }));
+    }
+    h.type_text("weekly");
+    h.key(Key::Down);
+    assert_eq!(h.s.view().selected, Some(1));
+    let old = h.s.entries().clone();
+    assert_eq!(h.ev(Event::UserItemsChecked(vec![(a.clone(), false), (b.clone(), true)])), [Effect::Redraw]);
+    assert_eq!(h.s.view().selected, Some(0));
+    let row = h.s.view().rows.iter().find(|r| r.entry.key == a).unwrap();
+    assert_eq!(row.alias.as_deref(), Some("weekly"));
+    assert!(row.entry.broken);
+    assert!(!old.get(&a).unwrap().entry.broken);
+    assert!(Arc::ptr_eq(&old.get(&b).unwrap().entry, &h.s.entries().get(&b).unwrap().entry));
+    let missing = row.entry.clone();
+    h.ev(Event::UserItemsChecked(vec![(a.clone(), true)]));
+    assert!(missing.broken);
+    assert!(!h.s.entries().get(&a).unwrap().entry.broken);
+}
+
+#[test]
+fn path_checks_match_a_full_index_with_duplicate_shadowed_and_unknown_paths() {
+    use ft_launcher_core::catalog::{user_entry, CatalogSnapshot};
+    use ft_launcher_core::search::SearchSet;
+
+    let later = "D:/later";
+    let [a, b, c] = [A, B, later].map(EntryKey::for_user_item);
+    let mut user = UserData::default();
+    for path in [A, B, A] {
+        user.user_items.push(UserItem { path: path.into(), is_dir: false });
+    }
+    user.add_alias(&b, "weekly");
+    let mut catalog = CatalogSnapshot::default();
+    for path in ["D:/other", "D:/other", A] {
+        let entry = user_entry(path, true, true);
+        catalog.by_key.entry(entry.key.clone()).or_insert(catalog.entries.len());
+        catalog.entries.push(Arc::new(entry));
+    }
+    let mut h = Harness::new(vec![], Arc::new(catalog), Settings::default(), user, one_monitor());
+    let mut missing = std::collections::HashSet::new();
+    for list in [
+        vec![(a.clone(), false), (b.clone(), false), (c.clone(), false)],
+        vec![(b.clone(), true), (b.clone(), false), (b.clone(), true)],
+    ] {
+        for (key, exists) in &list {
+            if *exists {
+                missing.remove(key);
+            } else {
+                missing.insert(key.clone());
+            }
+        }
+        assert!(h.ev(Event::UserItemsChecked(list)).is_empty());
+        let expected = SearchSet::new(&h.catalog, h.s.user(), &missing);
+        assert_eq!(h.s.entries().items.len(), expected.items.len());
+        for (got, want) in h.s.entries().items.iter().zip(expected.items) {
+            assert_eq!(got.entry, want.entry);
+            assert!(std::ptr::eq(got, h.s.entries().get(&want.entry.key).unwrap()));
+            assert!(got.aliases.iter().map(|a| &a.name).eq(want.aliases.iter().map(|a| &a.name)));
+        }
+    }
+    h.ev(Event::CatalogReady(Arc::default()));
+    assert!(h.s.entries().get(&a).unwrap().entry.broken);
+    h.ev(Event::Command(Command::AddUserItem { path: later.into(), is_dir: false }));
+    assert!(h.s.entries().get(&c).unwrap().entry.broken);
+    h.ev(Event::Command(Command::RemoveUserItem(c.clone())));
+    h.ev(Event::Command(Command::AddUserItem { path: later.into(), is_dir: true }));
+    assert!(!h.s.entries().get(&c).unwrap().entry.broken);
+}
+
+#[test]
 fn path_checks_apply_every_report_in_order_and_leave_unchecked_items_alone() {
     let mut h = with_items(&[A, B]);
     let [a, b] = [A, B].map(EntryKey::for_user_item);
