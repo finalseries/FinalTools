@@ -151,7 +151,7 @@ impl PageId {
             PageId::Launcher => "输入窗",
             PageId::Appearance => "外观",
             PageId::Hotkeys => "快捷键",
-            PageId::Commands => ft_prefs_core::commands::text::TITLE,
+            PageId::Commands => ft_prefs_core::commands::text::TITLE.s(),
             PageId::Quiet => quiet::text::TITLE,
             PageId::Clipboard => "剪贴板历史",
             PageId::Actions => "动作与搜索引擎",
@@ -163,9 +163,9 @@ impl PageId {
             PageId::Screenshot => "截图与贴图",
             PageId::Guide => guide::text::TITLE,
             PageId::Apps => apps::text::TITLE,
-            PageId::PluginStore => ft_plugin_store::text::STORE,
-            PageId::PluginPage => ft_plugin_store::text::STORE_TITLE,
-            PageId::PluginsInstalled => ft_plugin_store::text::INSTALLED,
+            PageId::PluginStore => ft_plugin_store::text::STORE.s(),
+            PageId::PluginPage => ft_plugin_store::text::STORE_TITLE.s(),
+            PageId::PluginsInstalled => ft_plugin_store::text::INSTALLED.s(),
         }
     }
 
@@ -207,7 +207,7 @@ impl PageId {
     /// What is set on the page, in the words the page uses: what the search finds it by, besides its title.
     fn words(self) -> Vec<&'static str> {
         match self {
-            PageId::General => vec!["开机启动", "托盘图标", ft_update_core::text::AUTO_CHECK, ft_update_core::text::INSTALL_ON_EXIT, ft_plugin_store::text::SWITCH],
+            PageId::General => vec!["开机启动", "托盘图标", ft_update_core::text::AUTO_CHECK.s(), ft_update_core::text::INSTALL_ON_EXIT.s(), ft_plugin_store::text::SWITCH.s()],
             PageId::Launcher => super::launcher::LABELS.to_vec(),
             PageId::Appearance => vec![appearance::text::THEME, appearance::text::ACCENT, appearance::text::CUSTOM, appearance::text::PINS, "深色", "浅色"],
             PageId::Hotkeys => vec![hotkeys::text::SUMMON, hotkeys::text::HISTORY, hotkeys::text::TAKE_BACK],
@@ -222,9 +222,9 @@ impl PageId {
             PageId::Clipboard => vec![more::text::RECORD, "最大条数", "保留时间", more::text::TAKE],
             PageId::Screenshot => ["默认截图程序", plugins::SHOT_SWITCH].into_iter().chain(ft_shot_core::settings::Key::ALL.iter().map(|k| k.label())).collect(),
             PageId::Apps => vec![apps::text::JOIN, apps::text::COMPOSIO, apps::text::PART],
-            PageId::PluginStore => vec!["安装插件", ft_plugin_store::text::STORE_TITLE],
+            PageId::PluginStore => vec!["安装插件", ft_plugin_store::text::STORE_TITLE.s()],
             PageId::Guide => vec![hotkeys::text::SUMMON, guide::text::DEFAULT, guide::text::PLUGINS, "引导"],
-            PageId::PluginsInstalled => vec![ft_plugin_store::text::CHECK_UPDATES, ft_plugin_store::text::KEYWORDS],
+            PageId::PluginsInstalled => vec![ft_plugin_store::text::CHECK_UPDATES.s(), ft_plugin_store::text::KEYWORDS.s()],
         }
     }
 

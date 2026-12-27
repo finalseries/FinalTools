@@ -1,4 +1,5 @@
 //! Save planning only. The helper supplies local time and commits the file.
+use ft_common::trf;
 use crate::{
     notice::SaveError,
     settings::{valid_component, Format},
@@ -39,8 +40,9 @@ impl SaveName {
             Format::Jpeg => "jpg",
         };
         let stem = match source {
-            NameSource::Default(t) => format!(
+            NameSource::Default(t) => trf!(
                 "截圖 {:04}{:02}{:02}-{:02}{:02}{:02}",
+                "Screenshot {:04}{:02}{:02}-{:02}{:02}{:02}",
                 t.year, t.month, t.day, t.hour, t.minute, t.second
             ),
             NameSource::Explicit(name) => {

@@ -468,7 +468,7 @@ fn under(now: &PluginsNow, none: bool, items: &mut Vec<Item>) {
     if let Some((said, warns)) = plugins::store_status(now) {
         items.push(if warns { kit::warn(&said) } else { kit::note(&said) });
         if warns && plugins::can_connect(now) {
-            items.push(kit::buttons([kit::button(ids::REFRESH, store::RETRY)]));
+            items.push(kit::buttons([kit::button(ids::REFRESH, store::RETRY.s())]));
         }
     } else if none {
         items.push(kit::note(text::NONE_YET));
@@ -570,7 +570,7 @@ fn sheet(l: &Live, now: &PluginsNow) -> Option<Sheet> {
             if joined(l, &t) {
                 let mut buttons = vec![kit::button_if(ids::PART, text::PART, free), close];
                 if t.keyword().is_some() {
-                    buttons.push(kit::strong_if(ids::OPEN, store::OPEN, true));
+                    buttons.push(kit::strong_if(ids::OPEN, store::OPEN.s(), true));
                 }
                 return ask(t.picture.clone(), t.name.clone(), text::joined(t.keyword()), vec![kit::text(&t.line), kit::note(text::PART_ABOUT)], buttons);
             }
@@ -581,8 +581,8 @@ fn sheet(l: &Live, now: &PluginsNow) -> Option<Sheet> {
                 texts.extend([kit::note(text::SCOPE), kit::note(text::KEPT_THERE)]);
             }
             if let Some(e) = &t.missing {
-                texts.extend(e.background.then(|| kit::text(store::BACKGROUND)));
-                texts.extend([kit::note(store::TRUST), kit::note(store::SOURCE)]);
+                texts.extend(e.background.then(|| kit::text(store::BACKGROUND.s())));
+                texts.extend([kit::note(store::TRUST.s()), kit::note(store::SOURCE.s())]);
             }
             let hindered = hindered(l, now, &t);
             texts.extend(hindered.iter().map(|why| kit::warn(why)));

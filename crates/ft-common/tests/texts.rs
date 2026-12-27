@@ -1,0 +1,181 @@
+//! 04's REQ-442: no text of the interface is in one language only. The sources are read, so a new text without its
+//! English stops here, and so does an English one with Chinese left in it.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// The crates whose texts are in both languages.
+const CRATES: &[&str] = &[
+    "ft-actions-core",
+    "ft-actions-win",
+    "ft-clip-core",
+    "ft-clip-win",
+    "ft-common",
+    "ft-launcher-core",
+    "ft-notes-core",
+    "ft-notes-win",
+    "ft-plugin-core",
+    "ft-plugin-host",
+    "ft-plugin-store",
+    "ft-prefs-core",
+    "ft-shot-core",
+    "ft-update-core",
+    "ft-update-win",
+    "ft-win-common",
+];
+
+/// Chinese that is no text of the interface: names things are found by, tables, and words to measure with.
+const NOT_SHOWN: &[&str] = &[
+    "ft-actions-core/src/registry.rs",
+    "ft-actions-core/src/search.rs",
+    "ft-clip-core/src/search/bench.rs",
+    "ft-common/src/concepts.rs",
+    "ft-common/src/reading.rs",
+    "ft-launcher-core/src/bench.rs",
+    "ft-launcher-core/src/system_names.rs",
+];
+
+fn han(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '\u{3400}'..='\u{9fff}'))
+}
+
+/// Han, or punctuation that only stands in Chinese text.
+fn chinese(s: &str) -> bool {
+    han(s) || s.chars().any(|c| matches!(c, '\u{3000}'..='\u{303f}' | '\u{ff00}'..='\u{ffef}'))
+}
+
+struct Literal {
+    text: String,
+    line: usize,
+    /// The code just before it and just after it, without white space.
+    before: String,
+    after: String,
+}
+
+/// The string literals outside comments. Raw strings are left out: no text is written as one.
+fn literals(source: &str) -> Vec<Literal> {
+    let s: Vec<char> = source.chars().collect();
+    let (mut i, mut line, mut code, mut found) = (0, 1, String::new(), Vec::<Literal>::new());
+    while i < s.len() {
+        let next = s.get(i + 1).copied();
+        match s[i] {
+            '/' if next == Some('/') => {
+                while i < s.len() && s[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            // A character: 'x', '\n', '\''. A lifetime has no closing quote there.
+            '\'' if next == Some('\\') => {
+                i += 3;
+                while i < s.len() && s[i] != '\'' {
+                    i += 1;
+                }
+            }
+            '\'' if s.get(i + 2) == Some(&'\'') => i += 2,
+            'r' if next == Some('#') && s.get(i + 2) == Some(&'"') => {
+                i += 3;
+                while i < s.len() && !(s[i] == '"' && s.get(i + 1) == Some(&'#')) {
+                    line += usize::from(s[i] == '\n');
+                    i += 1;
+                }
+                i += 1;
+            }
+            // A raw one ends at the next quote.
+            'r' if next == Some('"') && !i.checked_sub(1).is_some_and(|b| s[b].is_alphanumeric() || s[b] == '_') => {
+                i += 2;
+                while i < s.len() && s[i] != '"' {
+                    line += usize::from(s[i] == '\n');
+                    i += 1;
+                }
+            }
+            '"' => {
+                let (at, mut text) = (line, String::new());
+                i += 1;
+                while i < s.len() && s[i] != '"' {
+                    if s[i] == '\\' {
+                        text.push(s[i]);
+                        i += 1;
+                    }
+                    text.push(s[i]);
+                    line += usize::from(s[i] == '\n');
+                    i += 1;
+                }
+                if let Some(last) = found.last_mut() {
+                    last.after = std::mem::take(&mut code);
+                }
+                let before = found.last().map_or_else(|| std::mem::take(&mut code), |l| l.after.clone());
+                found.push(Literal { text, line: at, before, after: String::new() });
+            }
+            c => {
+                line += usize::from(c == '\n');
+                if !c.is_whitespace() {
+                    code.push(c);
+                }
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// The texts of one file that miss a language, with their lines.
+fn one_sided(source: &str) -> Vec<(usize, String)> {
+    // Tests stand at the end of a file.
+    let tests = source.match_indices("\n#[cfg(test)]\n").find(|(i, mark)| {
+        let head = source[i + mark.len()..].lines().next().unwrap_or_default();
+        head.contains("mod ") && head.ends_with('{')
+    });
+    let source = &source[..tests.map_or(source.len(), |(i, _)| i)];
+    let all = literals(source);
+    let mut out = Vec::new();
+    for (i, l) in all.iter().enumerate().filter(|(_, l)| han(&l.text)) {
+        let english = if l.before.ends_with("zh:(") { all[i + 1..].iter().find(|n| n.before.ends_with("en:(")) } else { all.get(i + 1).filter(|_| l.after == ",") };
+        if english.is_none_or(|e| chinese(&e.text)) {
+            out.push((l.line, l.text.clone()));
+        }
+    }
+    out
+}
+
+fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            sources(&path, out);
+        } else if path.extension().is_some_and(|x| x == "rs") && !path.file_stem().is_some_and(|n| n.to_string_lossy().ends_with("tests")) {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn every_text_is_in_both_languages() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut wrong = Vec::new();
+    for name in CRATES {
+        let mut files = Vec::new();
+        sources(&crates.join(name).join("src"), &mut files);
+        assert!(!files.is_empty(), "{name} has sources");
+        for file in files {
+            let shown = file.strip_prefix(crates).unwrap().to_string_lossy().replace('\\', "/");
+            if NOT_SHOWN.contains(&shown.as_str()) {
+                continue;
+            }
+            let source = fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
+            wrong.extend(one_sided(&source).into_iter().map(|(line, text)| format!("{shown}:{line}: {text}")));
+        }
+    }
+    assert!(wrong.is_empty(), "write these with tr!, trf! or Text::new, in both languages:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_text_without_its_english_is_found() {
+    let lines = |s: &str| one_sided(s).into_iter().map(|(line, _)| line).collect::<Vec<_>>();
+    assert_eq!(lines("// 注释 \"注释\"\nlet a = tr!(\"一\", \"one\");\nlet q = '\"';\nlet b = \"二\";"), [4]);
+    assert_eq!(lines("trf!(zh: (\"{n} 项\"), en: (\"{}\", count(n, \"item\", \"items\")))"), [0; 0]);
+    assert_eq!(lines("tr!(\"一\", \"一\")"), [1, 1], "the English is Chinese");
+    assert_eq!(lines("tr!(\"打开「设置」\", \"Open 「Settings」\")"), [1], "and so is its punctuation");
+    assert_eq!(lines("a(r\"\\\", \"一\")"), [1], "after a raw string");
+    assert_eq!(lines("x(\"one\");\n#[cfg(test)]\nmod tests {\n\"一\" }"), [0; 0]);
+}

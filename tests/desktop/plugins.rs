@@ -289,7 +289,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     assert!(server.paths().is_empty(), "nothing fetched at start: {:?}", server.paths());
 
     // 商店 opened: the index and its signature, once; the shell plug-in listed.
-    open_page(&l, &setup, text::STORE);
+    open_page(&l, &setup, text::STORE.s());
     let s = wait_store(&l, &setup, "the index fetched", |s| s.index == "ready:1" && s.job == "idle");
     assert_eq!(s.plugins.len(), 0);
     assert_eq!(server.paths(), vec![INDEX_PATH.to_string(), SIG_PATH.to_string()]);
@@ -301,7 +301,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     capture(&l, "store-page");
     click(&l, ids::GET);
     let m = query(&l, &setup, "what asks first", |m| says(m, text::TRUST));
-    assert!(headed(&m, &text::ask(text::INSTALL, "空壳插件")), "{m:?}");
+    assert!(headed(&m, &text::ask(text::INSTALL.s(), "空壳插件")), "{m:?}");
     assert_eq!(server.paths().len(), 2, "nothing more fetched yet");
     assert!(!says(&m, text::BACKGROUND), "{m:?}");
     capture(&l, "store-ask");
@@ -319,7 +319,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     capture(&l, "store-installed");
 
     // 已安装: the row; 停用 then 启用; the keywords.
-    show_page(&l, &setup, text::INSTALLED);
+    show_page(&l, &setup, text::INSTALLED.s());
     choose(&l, ids::INSTALLED_LIST, 0);
     let m = query(&l, &setup, "the installed details", |m| says(m, "0.1.0 · FinalTools"));
     assert!(headed(&m, "空壳插件"), "{m:?}");
@@ -364,9 +364,9 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     query(&l, &setup, "刷新失败 shown", |m| says(m, text::refresh_failed(&text::http(404))));
     // 商店 then 已安装 again: a new visit of the page, which starts scrolled to the top, so the status line with
     // 刷新失败 is in view for the picture.
-    show_page(&l, &setup, text::STORE);
+    show_page(&l, &setup, text::STORE.s());
     query(&l, &setup, "刷新失败 shown on 商店 too", |m| says(m, text::refresh_failed(&text::http(404))));
-    show_page(&l, &setup, text::INSTALLED);
+    show_page(&l, &setup, text::INSTALLED.s());
     query(&l, &setup, "刷新失败 shown on the page shown again", |m| says(m, text::refresh_failed(&text::http(404))));
     capture(&l, "refresh-failed");
     choose(&l, ids::INSTALLED_LIST, 0);
@@ -408,7 +408,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     click(&l, ID_STORE);
     wait_store(&l, &setup, "the switch off", |s| s.switch == "off");
     assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| !r.store_allowed)), "plugins.json says off");
-    show_page(&l, &setup, text::STORE);
+    show_page(&l, &setup, text::STORE.s());
     query(&l, &setup, "the page says the store is off", |m| says(m, text::STORE_OFF));
     capture(&l, "store-off");
     click(&l, ids::REFRESH);
@@ -425,7 +425,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     std::fs::create_dir_all(&disabled).unwrap();
     let l = setup.start_test_build();
     wait_store(&l, &setup, "the state unknown at start", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "unknown"));
-    open_page(&l, &setup, text::INSTALLED);
+    open_page(&l, &setup, text::INSTALLED.s());
     choose(&l, ids::INSTALLED_LIST, 0);
     // The row's mark (状态未知) is in the picture; the state line above says `unknown`, and the page says why. It says
     // so before a row is chosen too, so the row's details are waited for.
@@ -589,7 +589,7 @@ fn p02_the_input_window_follows_the_store_without_a_restart() {
     hidden(&l);
 
     // 安装 on 商店.
-    open_page(&l, &setup, text::STORE);
+    open_page(&l, &setup, text::STORE.s());
     wait_store(&l, &setup, "the index fetched", |s| s.index == "ready:1" && s.job == "idle");
     choose(&l, ids::STORE_LIST, 0);
     query(&l, &setup, "its page", |m| headed(m, "空壳插件"));
@@ -605,7 +605,7 @@ fn p02_the_input_window_follows_the_store_without_a_restart() {
     hidden(&l);
 
     // 停用 on 已安装: the row goes; 启用: it comes back.
-    show_page(&l, &setup, text::INSTALLED);
+    show_page(&l, &setup, text::INSTALLED.s());
     let shell_row = store_lines(&setup).unwrap().plugins.iter().position(|p| p[0] == "shell").unwrap();
     choose(&l, ids::INSTALLED_LIST, shell_row);
     query(&l, &setup, "the shell plug-in's details", |m| headed(m, "空壳插件"));
@@ -616,7 +616,7 @@ fn p02_the_input_window_follows_the_store_without_a_restart() {
     wait_panel(&setup, "no row once disabled", |p| p.rows == 0);
     capture_input(&l, "shell-no-row-after-disable");
     hidden(&l);
-    show_page(&l, &setup, text::INSTALLED);
+    show_page(&l, &setup, text::INSTALLED.s());
     choose(&l, ids::INSTALLED_LIST, shell_row);
     query(&l, &setup, "the shell plug-in's details again", |m| headed(m, "空壳插件"));
     click(&l, ids::ENABLE);
@@ -626,7 +626,7 @@ fn p02_the_input_window_follows_the_store_without_a_restart() {
     hidden(&l);
 
     // 移除: the row goes.
-    show_page(&l, &setup, text::INSTALLED);
+    show_page(&l, &setup, text::INSTALLED.s());
     choose(&l, ids::INSTALLED_LIST, shell_row);
     query(&l, &setup, "the shell plug-in's details for 移除", |m| headed(m, "空壳插件"));
     click(&l, ids::REMOVE);
@@ -642,7 +642,7 @@ fn p02_the_input_window_follows_the_store_without_a_restart() {
     match working_id {
         None => eprintln!("p02: FT_WALK_PLUGIN not set; the open panel's part left out"),
         Some((id, keyword, name)) => {
-            show_page(&l, &setup, text::INSTALLED);
+            show_page(&l, &setup, text::INSTALLED.s());
             let row = store_lines(&setup).unwrap().plugins.iter().position(|p| p[0] == id).expect("the working plug-in listed");
             choose(&l, ids::INSTALLED_LIST, row);
             query(&l, &setup, "the working plug-in's details", |m| headed(m, &name));
@@ -785,7 +785,7 @@ fn p07_a_plug_in_is_pinned_by_its_menu_and_opened_from_its_pin() {
 
     // 停用 while its panel is open: the panel closes and its pin goes with it, but is kept; 启用 brings it back.
     let has_pin = |s: &State| s.actions.iter().any(|a| a.kind == format!("plugin|{id}"));
-    open_page(&l, &setup, text::INSTALLED);
+    open_page(&l, &setup, text::INSTALLED.s());
     wait_store(&l, &setup, "it is listed", |s| s.plugins.iter().any(|p| p[0] == id && p[2] == "on"));
     choose(&l, ids::INSTALLED_LIST, 0);
     query(&l, &setup, "its details", |m| headed(m, &name));
@@ -1240,7 +1240,7 @@ fn p03_a_plug_in_is_updated_while_the_person_is_away() {
     let lines = format!("url\t{}\nkey\t{}\n", server.releases(), hex::encode(&pair.public().unwrap()));
     std::fs::write(setup.data.join(STORE_TEST_FILE), &lines).unwrap();
     let l = setup.start_test_build();
-    open_page(&l, &setup, text::STORE);
+    open_page(&l, &setup, text::STORE.s());
     wait_store(&l, &setup, "the index fetched", |s| s.index == "ready:1" && s.job == "idle");
     choose(&l, ids::STORE_LIST, 0);
     query(&l, &setup, "its page", |m| headed(m, "空壳插件"));
@@ -1272,7 +1272,7 @@ fn p03_a_plug_in_is_updated_while_the_person_is_away() {
     std::fs::write(setup.data.join(STORE_TEST_FILE), format!("{lines}auto\n")).unwrap();
     let before = server.paths().len();
     let l = setup.start_test_build();
-    open_page(&l, &setup, text::INSTALLED);
+    open_page(&l, &setup, text::INSTALLED.s());
     query(&l, &setup, "0.1.0 before", |m| m.values().any(|v| v.contains("空壳插件")));
     assert_eq!(server.paths().len(), before, "nothing fetched for the page");
     capture(&l, "before");
@@ -1320,7 +1320,7 @@ fn p05_all_the_updates_go_in_on_one_press() {
     server.set(routes);
 
     let l = setup.start_test_build();
-    open_page(&l, &setup, text::INSTALLED);
+    open_page(&l, &setup, text::INSTALLED.s());
     click(&l, ids::CHECK_UPDATES);
     wait_store(&l, &setup, "the index fetched", |s| s.index == "ready:3" && s.job == "idle" && s.plugins.len() == 3);
     query(&l, &setup, "an update waits", |m| m.values().any(|v| v.contains("0.1.0 → 0.2.0")));

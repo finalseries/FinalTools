@@ -32,6 +32,7 @@ fn req_308_every_named_action_has_simplified_english_and_traditional_names() {
         assert_eq!(row.action, action);
         assert_eq!(row.display, display, "{action:?}");
         assert_eq!(row.names[0], display, "{action:?}: the display name is a lookup name");
+        assert!(row.names.contains(&row.display.en), "{action:?}: and so is the English one");
         for groups in [simplified, english, traditional] {
             assert!(!groups.is_empty());
             for name in groups {

@@ -156,7 +156,7 @@ fn req_1125_folder_names() {
             Err(FolderError::EmptyName)
         );
     }
-    for name in ["工作", " HOME ", "全部笔记", "未分类", "最近删除"] {
+    for name in ["工作", " HOME ", "全部笔记", "未分类", "最近删除", "All notes", "uncategorized", "Recently Deleted"] {
         assert_eq!(
             l.create_folder(folder(3), name),
             Err(FolderError::NameTaken),

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use ft_common::lang::Text;
 use serde::{Deserialize, Serialize};
 
 use ft_actions_core::registry::Named;
@@ -96,12 +97,12 @@ pub struct Entry {
 }
 
 /// What stands after the name of an entry whose target is gone.
-pub const BROKEN: &str = "（已失效）";
+pub const BROKEN: Text = Text::new("（已失效）", " (missing)");
 
 impl Entry {
     /// The name as it shows where there is one text for all of it, with the mark of a target that is gone.
     pub fn shown_name(&self) -> String {
-        format!("{}{}", self.name.display, if self.broken { BROKEN } else { "" })
+        format!("{}{}", self.name.display, if self.broken { BROKEN.s() } else { "" })
     }
 
     pub fn is_system(&self) -> bool {

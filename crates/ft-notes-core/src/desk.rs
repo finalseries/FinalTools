@@ -624,7 +624,7 @@ impl Desk {
                 .folders()
                 .iter()
                 .map(|f| (Some(f.id), f.name.as_str()));
-            return std::iter::once((None, UNFILED))
+            return std::iter::once((None, UNFILED.s()))
                 .chain(own)
                 .filter_map(|(folder, name)| {
                     let notes = self.sheets(groups.get(&folder)?);
@@ -635,7 +635,7 @@ impl Desk {
 
         let own = library.folders().iter();
         let own = own.map(|f| (Place::Folder(f.id), f.name.as_str()));
-        std::iter::once((Place::Unfiled, UNFILED))
+        std::iter::once((Place::Unfiled, UNFILED.s()))
             .chain(own)
             .map(|(place, name)| {
                 let ids: Vec<NoteId> = library.list(place).iter().map(|h| h.id).collect();

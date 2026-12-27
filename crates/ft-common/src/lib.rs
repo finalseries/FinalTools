@@ -3,6 +3,7 @@
 
 pub mod concepts;
 pub mod han;
+pub mod lang;
 pub mod matcher;
 pub mod name;
 pub mod pathkey;

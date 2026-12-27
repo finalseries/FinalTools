@@ -1,5 +1,6 @@
 //! What the 整理 and 提取 menus of a result do to a text. Text with a broken
 //! surrogate pair is left alone.
+use ft_common::tr;
 use super::text::wide;
 use std::ops::Range;
 
@@ -16,12 +17,12 @@ pub enum Tidy {
 impl Tidy {
     pub fn label(self) -> &'static str {
         match self {
-            Self::BlankLines => "删除空行",
-            Self::Spaces => "删除多余空格",
-            Self::HalfWidth => "全角字母和数字转半角",
-            Self::ChineseMarks => "英文标点转中文标点",
-            Self::Upper => "转成大写",
-            Self::Lower => "转成小写",
+            Self::BlankLines => tr!("删除空行", "Remove blank lines"),
+            Self::Spaces => tr!("删除多余空格", "Remove extra spaces"),
+            Self::HalfWidth => tr!("全角字母和数字转半角", "Full-width letters and digits to half-width"),
+            Self::ChineseMarks => tr!("英文标点转中文标点", "English punctuation to Chinese"),
+            Self::Upper => tr!("转成大写", "To upper case"),
+            Self::Lower => tr!("转成小写", "To lower case"),
         }
     }
 
@@ -239,9 +240,9 @@ impl Find {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Link => "网址",
-            Self::Mail => "邮箱",
-            Self::Phone => "电话",
+            Self::Link => tr!("网址", "Web address"),
+            Self::Mail => tr!("邮箱", "Email"),
+            Self::Phone => tr!("电话", "Phone"),
         }
     }
 

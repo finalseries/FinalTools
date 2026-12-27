@@ -659,7 +659,7 @@ fn all_sheets_matches_individual_exports() {
             .folders()
             .iter()
             .map(|f| (Place::Folder(f.id), f.name.as_str()));
-        for (place, name) in std::iter::once((Place::Unfiled, UNFILED)).chain(folders) {
+        for (place, name) in std::iter::once((Place::Unfiled, UNFILED.s())).chain(folders) {
             let ids: Vec<_> = library.list(place).iter().map(|h| h.id).collect();
             let sheets = desk.sheets(&ids);
             if !sheets.is_empty() {

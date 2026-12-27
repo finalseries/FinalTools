@@ -919,10 +919,10 @@ fn build_scene() -> Scene {
             items = std::mem::take(&mut drawn.items);
         }
     }
-    let store = ft_plugin_store::text::STORE_TITLE;
+    let store = ft_plugin_store::text::STORE_TITLE.s();
     let from_store = TRAIL.with(|t| t.borrow().last().is_some_and(|(p, _)| *p == PageId::PluginStore));
     let (chip, search) = match page {
-        PageId::PluginStore => (store, ft_plugin_store::text::SEARCH),
+        PageId::PluginStore => (store, ft_plugin_store::text::SEARCH.s()),
         PageId::PluginPage => (if from_store { store } else { side.title() }, ""),
         _ => (side.title(), side.search()),
     };

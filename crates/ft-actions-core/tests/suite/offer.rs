@@ -7,6 +7,7 @@ use ft_actions_core::recognize::PathForm;
 use ft_actions_core::registry::{ContentKind, Named, NOTE_TEXT_LIMIT};
 use ft_actions_core::search::{Engine, SEARCH_TEXT_LIMIT};
 use ft_actions_core::settings::ActionSettings;
+use ft_common::lang::{with, Lang};
 
 /// A content action as its accessors read it.
 #[derive(Clone, Debug, PartialEq)]
@@ -247,8 +248,13 @@ fn k12_attached_text_is_searched_and_found_by_engine_name() {
     let names: Vec<String> = searched[1].names().into_iter().map(|n| n.into_owned()).collect();
     assert_eq!(searched[1].display(), "用必应搜索");
     assert_eq!(names[0], "用必应搜索");
-    for name in ["必应", "bing", "网页搜索", "Web Search", "網頁搜尋"] {
-        assert!(names.contains(&name.to_owned()), "{name}: {names:?}");
+    // REQ-442: the same names in either language; only the one shown differs.
+    let names_in = |lang| with(lang, || searched[1].names().into_iter().map(|n| n.into_owned()).collect::<Vec<_>>());
+    assert_eq!(names_in(Lang::En)[0], "Search with Bing");
+    for names in [names, names_in(Lang::En)] {
+        for name in ["必应", "bing", "网页搜索", "Web Search", "網頁搜尋", "用必应搜索", "Search with Bing"] {
+            assert!(names.contains(&name.to_owned()), "{name}: {names:?}");
+        }
     }
 }
 

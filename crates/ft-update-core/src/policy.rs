@@ -630,11 +630,11 @@ impl Updater {
             Phase::Found(r) => {
                 let mut s = text::found(&r.version);
                 if !installed {
-                    s.push_str(text::NOT_INSTALLED);
+                    s.push_str(text::NOT_INSTALLED.s());
                 } else if self.automatic() {
-                    s.push_str(text::AUTO_SOON);
+                    s.push_str(text::AUTO_SOON.s());
                 } else {
-                    s.push_str(text::CLICK_TO_INSTALL);
+                    s.push_str(text::CLICK_TO_INSTALL.s());
                 }
                 s
             }
@@ -875,7 +875,7 @@ mod tests {
         assert_eq!(s.line, "上次检查发现新版本 0.1.1。点击「检查更新」确认后可安装。");
         assert!(s.can_check && !s.can_install, "not until this run has verified it");
         assert_eq!(s.page, Some(Some(v("0.1.1"))));
-        assert!(!s.line.contains(text::INSTALL), "no button is named that is not there");
+        assert!(!s.line.contains(text::INSTALL.s()), "no button is named that is not there");
         // A downloaded file waiting: the person may check again; the file comes back unless something newer is found.
         let mut u = ready_waiting();
         assert!(u.status(T0 + 10).can_check);
@@ -1210,7 +1210,7 @@ mod tests {
         u.tick(T0, 0);
         u.checked(T0 + 1, CheckOutcome::Found(release("0.1.1")));
         u.downloaded(T0 + 10, Err(DownloadFailure::Fetch));
-        assert!(u.status(T0 + 10).line.starts_with(text::DOWNLOAD_FAILED));
+        assert!(u.status(T0 + 10).line.starts_with(text::DOWNLOAD_FAILED.s()));
         u.tick(T0 + 10 + HOUR, 4000);
         u.downloaded(T0 + 4000, Ok(file()));
         assert_eq!(u.status(T0 + 4000).line, text::ready(&v("0.1.1"), true));
@@ -1498,7 +1498,7 @@ mod tests {
                 } else {
                     let under_way = matches!(u.phase(), Phase::Checking { .. } | Phase::Downloading { .. } | Phase::Installing { .. });
                     assert!(s.can_check || under_way, "rule 4: no check from {:?}: {}", u.phase(), ctx(place));
-                    assert!(!s.line.contains(text::INSTALL) || s.can_install, "rule 4: {} named but not shown: {s:?}: {}", text::INSTALL, ctx(place));
+                    assert!(!s.line.contains(text::INSTALL.s()) || s.can_install, "rule 4: {} named but not shown: {s:?}: {}", text::INSTALL, ctx(place));
                     assert!(!s.can_install || (place == Place::Installed && matches!(u.phase(), Phase::Found(_) | Phase::Ready { .. })), "the button shown with nothing to install: {s:?}: {}", ctx(place));
                     assert!(!s.line.contains("发现新版本") || s.page.is_some(), "rule 4: a version named without its page: {s:?}: {}", ctx(place));
                     for stale in &not_newer {

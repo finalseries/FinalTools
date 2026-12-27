@@ -23,6 +23,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use ft_common::lang::Text;
 use ft_plugin_core::process::{self, FromProcess, ToProcess, MAX_FRAME};
 use ft_plugin_core::protocol::{self, AppState, FileId, FileOutcome, HttpOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
 use ft_plugin_core::strip::Act;
@@ -51,7 +52,7 @@ const LAST_READ: Duration = Duration::from_secs(1);
 const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// What the person is told when something they typed or dropped is longer than a frame holds.
-pub const TOO_LONG: &str = "内容过长，插件没有收到，请减少后再试";
+pub const TOO_LONG: Text = Text::new("内容过长，插件没有收到，请减少后再试", "The text is too long and did not reach the plug-in. Shorten it and try again");
 
 /// What to start.
 #[derive(Clone, Debug, PartialEq, Eq)]

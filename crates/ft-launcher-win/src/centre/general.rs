@@ -281,18 +281,18 @@ pub fn items(now: &GeneralNow, out: &mut Vec<Item>) {
         let s = s.borrow();
         if let Some(switches) = s.switches {
             out.push(Item::Gap);
-            out.push(kit::switch(ID_AUTO_CHECK, update_text::AUTO_CHECK, switches.auto_check));
-            out.push(kit::switch(ID_AUTO_INSTALL, update_text::INSTALL_ON_EXIT, switches.install_on_exit));
-            out.push(kit::note(update_text::SWITCHES_NOTE));
+            out.push(kit::switch(ID_AUTO_CHECK, update_text::AUTO_CHECK.s(), switches.auto_check));
+            out.push(kit::switch(ID_AUTO_INSTALL, update_text::INSTALL_ON_EXIT.s(), switches.install_on_exit));
+            out.push(kit::note(update_text::SWITCHES_NOTE.s()));
             out.push(kit::warn(&s.update_line));
         }
         if let Some(switches) = s.store {
             out.push(Item::Gap);
-            out.push(kit::switch(ID_STORE, ft_plugin_store::text::SWITCH, switches.allowed));
-            out.push(kit::note(ft_plugin_store::text::SWITCH_NOTE));
+            out.push(kit::switch(ID_STORE, ft_plugin_store::text::SWITCH.s(), switches.allowed));
+            out.push(kit::note(ft_plugin_store::text::SWITCH_NOTE.s()));
             if switches.allowed {
-                out.push(kit::switch(ID_PLUGIN_UPDATE, ft_plugin_store::text::AUTO_UPDATE, switches.auto_update));
-                out.push(kit::note(ft_plugin_store::text::AUTO_UPDATE_NOTE));
+                out.push(kit::switch(ID_PLUGIN_UPDATE, ft_plugin_store::text::AUTO_UPDATE.s(), switches.auto_update));
+                out.push(kit::note(ft_plugin_store::text::AUTO_UPDATE_NOTE.s()));
             }
             out.push(kit::warn(&s.store_line));
         }

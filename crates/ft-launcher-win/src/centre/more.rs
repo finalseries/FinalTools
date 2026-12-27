@@ -906,16 +906,16 @@ pub fn items(out: &mut Vec<Item>) {
                     out.push(line(id + 1));
                 }
                 out.push(Item::Gap);
-                let rows: Vec<&str> = TAKE_MODES.iter().map(|(_, n)| *n).collect();
+                let rows: Vec<&str> = TAKE_MODES.iter().map(|(_, n)| n.s()).collect();
                 out.push(kit::choice(ids::TAKE, text::TAKE, &rows, TAKE_MODES.iter().position(|(t, _)| *t == now.stored.default_take)));
                 out.push(line(ids::CLIP_LINE));
             }
             Shown::Actions(a) if l.id == PageId::ActionSettings => {
-                let rows: Vec<&str> = BRING_IN.iter().map(|(_, n)| *n).collect();
+                let rows: Vec<&str> = BRING_IN.iter().map(|(_, n)| n.s()).collect();
                 out.push(kit::choice(ids::BRING_IN, text::BRING_IN, &rows, BRING_IN.iter().position(|(b, _)| *b == a.bring_in)));
                 out.push(Item::Gap);
                 let choice = if l.custom_pending { Terminal::Custom } else { a.terminal.choice() };
-                let rows: Vec<&str> = TERMINALS.iter().map(|(_, n)| *n).collect();
+                let rows: Vec<&str> = TERMINALS.iter().map(|(_, n)| n.s()).collect();
                 out.push(kit::choice(ids::TERMINAL, text::TERMINAL, &rows, TERMINALS.iter().position(|(t, _)| *t == choice)));
                 if choice == Terminal::Custom {
                     out.push(field(ids::COMMAND).wide(ids::COMMAND, text::COMMAND, ""));
@@ -971,7 +971,7 @@ pub fn items(out: &mut Vec<Item>) {
                 out.push(kit::heading(text::PRODUCT));
                 out.push(kit::note(&format!("版本 {}", about.version)));
                 out.push(kit::note(&format!("许可证：{}", about.licence)));
-                out.push(kit::note(ft_update_core::text::ABOUT_NOTE));
+                out.push(kit::note(ft_update_core::text::ABOUT_NOTE.s()));
                 out.push(Item::Gap);
                 out.push(kit::text(&update.line));
                 let wanted = [

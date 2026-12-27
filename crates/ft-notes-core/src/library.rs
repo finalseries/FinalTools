@@ -6,6 +6,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+use ft_common::lang::Text;
 use crate::note::{FolderId, Head, NoteId};
 
 /// REQ-1133.
@@ -13,9 +14,9 @@ pub const TRASH_DAYS: u64 = 30;
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
 /// REQ-1124: the entries that are always there, whose names no folder can have.
-pub const ALL: &str = "全部笔记";
-pub const UNFILED: &str = "未分类";
-pub const TRASH: &str = "最近删除";
+pub const ALL: Text = Text::new("全部笔记", "All notes");
+pub const UNFILED: Text = Text::new("未分类", "Uncategorized");
+pub const TRASH: Text = Text::new("最近删除", "Recently deleted");
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Folder {
@@ -315,8 +316,10 @@ impl Library {
             .filter(|f| Some(f.id) != own)
             .map(|f| f.name.as_str());
         let wanted = name.to_lowercase();
+        // REQ-442: neither name of a fixed place, whichever the language shows.
         if [ALL, UNFILED, TRASH]
             .into_iter()
+            .flat_map(|t| [t.zh, t.en])
             .chain(others)
             .any(|n| n.to_lowercase() == wanted)
         {

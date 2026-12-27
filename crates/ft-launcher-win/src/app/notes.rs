@@ -328,10 +328,10 @@ impl State {
         let count = |of: Option<FolderId>| counts.get(&of).copied().unwrap_or(0);
         let row = |place, name: &str, count| FolderRow { place, name: name.into(), count };
         let own = library.folders().iter().map(|f| row(Place::Folder(f.id), &f.name, count(Some(f.id))));
-        [row(Place::All, library::ALL, all.len()), row(Place::Unfiled, library::UNFILED, count(None))]
+        [row(Place::All, library::ALL.s(), all.len()), row(Place::Unfiled, library::UNFILED.s(), count(None))]
             .into_iter()
             .chain(own)
-            .chain([row(Place::Trash, library::TRASH, library.list(Place::Trash).len())])
+            .chain([row(Place::Trash, library::TRASH.s(), library.list(Place::Trash).len())])
             .collect()
     }
 
@@ -1700,7 +1700,7 @@ impl State {
             Export::Chosen => (None, vec![part(None, desk.sheets(&desk.chosen()))]),
             Export::Folder(place) => {
                 let library = desk.library();
-                let name = library.folders().iter().find(|f| Place::Folder(f.id) == place).map_or(library::UNFILED, |f| &f.name);
+                let name = library.folders().iter().find(|f| Place::Folder(f.id) == place).map_or(library::UNFILED.s(), |f| &f.name);
                 let ids: Vec<NoteId> = library.list(place).iter().map(|h| h.id).collect();
                 (None, vec![part(Some(name.to_owned()), desk.sheets(&ids))])
             }

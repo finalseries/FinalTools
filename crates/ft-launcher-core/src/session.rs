@@ -1167,7 +1167,7 @@ impl Session {
 
     pub fn named_display(&self, n: Named) -> &str {
         self.named.iter().find(|i| matches!(i.action, Source::Builtin(b) if b == n))
-            .map_or(n.row().display, |i| &i.names[0].display)
+            .map_or(n.row().display.s(), |i| &i.names[0].display)
     }
 
     fn extension(&self, key: &EntryKey) -> Option<&Extension> {

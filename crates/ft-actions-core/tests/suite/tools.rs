@@ -34,7 +34,8 @@ fn what_was_not_read_shows_one_placeholder() {
     }
     let partial = WindowFacts { title: Some(String::new()), frame: None, program: None, ..read() };
     let values: Vec<String> = partial.lines().into_iter().map(|(_, v)| v).collect();
-    assert_eq!(values, [PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, PLACEHOLDER, "4242", PLACEHOLDER, PLACEHOLDER]);
+    let gone = PLACEHOLDER.s();
+    assert_eq!(values, [gone, gone, gone, gone, "4242", gone, gone]);
 }
 
 /// A title, a path or a screen pixel is the user's: the facts' `Debug` says only which were read, and a colour's

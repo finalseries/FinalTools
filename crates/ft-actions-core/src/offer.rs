@@ -3,9 +3,13 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use ft_common::lang::{with, Lang};
+use ft_common::trf;
+
 use crate::content::{Context, Facts, FileRef, FrontWindow, ItemKind, Selected, Unread, WindowKind};
 use crate::recognize::PathForm;
 use crate::registry::{ContentKind, NamedRow, CONTENT, NAMED};
+use crate::search::shown_name;
 use crate::settings::{ActionSettings, TerminalSetting};
 use crate::terminal::start_folder;
 
@@ -167,8 +171,8 @@ impl ContentAction {
     /// The name shown in the result list; a web search shows as 用〈名称〉搜索 (REQ-323).
     pub fn display(&self) -> Cow<'static, str> {
         match self {
-            ContentAction::WebSearch(s) => Cow::Owned(format!("用{}搜索", s.engine)),
-            _ => Cow::Borrowed(self.kind().row().display),
+            ContentAction::WebSearch(s) => Cow::Owned(trf!("用{}搜索", "Search with {}", shown_name(&s.engine, &s.lookup))),
+            _ => Cow::Borrowed(self.kind().row().display.s()),
         }
     }
 
@@ -185,6 +189,13 @@ impl ContentAction {
             names.push(Cow::Borrowed(search.lookup.as_str()));
         }
         names.extend(row_names);
+        // REQ-442: what finds it does not depend on the language it shows in.
+        for lang in [Lang::Zh, Lang::En] {
+            let other = with(lang, || self.display());
+            if other != names[0] {
+                names.push(other);
+            }
+        }
         names
     }
 }

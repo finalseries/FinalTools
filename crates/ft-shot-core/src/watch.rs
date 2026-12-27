@@ -1,5 +1,6 @@
 //! Deterministic supervision. Times are monotonic milliseconds from the caller.
 //! Each monitor belongs to one host session. Route events only from its current process.
+use ft_common::tr;
 use crate::{
     annotate::AnnotatePrefs,
     notice::{HostNotice, Notice},
@@ -42,10 +43,10 @@ pub enum Status {
 impl Status {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Disabled => "插件已停用",
-            Self::Enabled => "已启用",
-            Self::Paused => "已暂停，点此重新启用",
-            Self::Exiting => "正在退出",
+            Self::Disabled => tr!("插件已停用", "Plug-in disabled"),
+            Self::Enabled => tr!("已启用", "Enabled"),
+            Self::Paused => tr!("已暂停，点此重新启用", "Paused; click to enable again"),
+            Self::Exiting => tr!("正在退出", "Exiting"),
         }
     }
 

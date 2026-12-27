@@ -563,8 +563,8 @@ fn shown_entry(l: &Live) -> Option<&Entry> {
 /// Why this build cannot install an entry that stands so.
 pub(super) fn cannot(standing: &Standing) -> &'static str {
     match standing {
-        Standing::NeedsNewerHost => text::NEEDS_NEWER,
-        Standing::NotUpdated => text::NOT_UPDATED,
+        Standing::NeedsNewerHost => text::NEEDS_NEWER.s(),
+        Standing::NotUpdated => text::NOT_UPDATED.s(),
         _ => "",
     }
 }
@@ -572,10 +572,10 @@ pub(super) fn cannot(standing: &Standing) -> &'static str {
 /// What installing an entry that stands so is: the word for it.
 fn verb(standing: &Standing, broken: Option<&BrokenNow>) -> Option<&'static str> {
     match standing {
-        Standing::Available => Some(text::INSTALL),
-        Standing::Updatable { .. } => Some(text::UPDATE),
-        Standing::Broken if broken.is_some_and(|b| b.outdated) => Some(text::UPDATE),
-        Standing::Broken => Some(text::REINSTALL),
+        Standing::Available => Some(text::INSTALL.s()),
+        Standing::Updatable { .. } => Some(text::UPDATE.s()),
+        Standing::Broken if broken.is_some_and(|b| b.outdated) => Some(text::UPDATE.s()),
+        Standing::Broken => Some(text::REINSTALL.s()),
         Standing::Installed(_) | Standing::NeedsNewerHost | Standing::NotUpdated => None,
     }
 }
@@ -590,7 +590,7 @@ fn verb_of(l: &Live, e: &Entry) -> Option<&'static str> {
 }
 
 fn broken_mark(b: &BrokenNow) -> &'static str {
-    if b.outdated { text::OUTDATED_MARK } else { text::BROKEN_MARK }
+    if b.outdated { text::OUTDATED_MARK.s() } else { text::BROKEN_MARK.s() }
 }
 
 /// Why a folder does not load.
@@ -943,7 +943,7 @@ fn no_list(now: &PluginsNow) -> Vec<Item> {
     let status = store_status(now).unwrap_or_default();
     let mut out = vec![line(&status)];
     if matches!(now.index, IndexNow::Failed(_) | IndexNow::NotFetched) && can_connect(now) {
-        out.push(kit::buttons([kit::strong_if(ids::RETRY, if status.1 { text::RETRY } else { text::REFRESH }, true)]));
+        out.push(kit::buttons([kit::strong_if(ids::RETRY, if status.1 { text::RETRY.s() } else { text::REFRESH.s() }, true)]));
     }
     out
 }
@@ -998,11 +998,11 @@ fn store_items(l: &Live) -> Vec<Item> {
         }));
         out.extend(status.filter(|(_, warns)| *warns).as_ref().map(line));
         if l.entries.is_empty() {
-            empty.push(kit::note(text::EMPTY_STORE));
+            empty.push(kit::note(text::EMPTY_STORE.s()));
         } else if !l.query.trim().is_empty() {
-            empty.extend([kit::note(text::NO_MATCH), kit::buttons([kit::button(ids::CLEAR_SEARCH, text::CLEAR_SEARCH)])]);
+            empty.extend([kit::note(text::NO_MATCH.s()), kit::buttons([kit::button(ids::CLEAR_SEARCH, text::CLEAR_SEARCH.s())])]);
         } else {
-            empty.push(kit::note(text::ALL_HERE));
+            empty.push(kit::note(text::ALL_HERE.s()));
         }
     }
     let shown = |id: &Option<String>| id.as_ref().is_some_and(|id| rows.iter().any(|(e, _)| &e.id == id));
@@ -1016,7 +1016,7 @@ fn store_items(l: &Live) -> Vec<Item> {
     let some = !rows.is_empty();
     out.push(Item::Shelf { id: ids::STORE_LIST, rows: rows.iter().map(|(e, s)| ware(l, e, s)).collect(), empty });
     if some {
-        out.push(kit::note(text::SOURCE));
+        out.push(kit::note(text::SOURCE.s()));
     }
     out
 }
@@ -1059,7 +1059,7 @@ fn page_items(l: &Live) -> Vec<Item> {
     let now = &l.now;
     let mut out: Vec<Item> = now.alerts.iter().map(|a| kit::warn(a)).collect();
     let Some(e) = shown_entry(l) else {
-        out.extend(if l.entries.is_empty() && !matches!(now.index, IndexNow::Ready { .. }) { no_list(now) } else { vec![kit::note(text::NOT_LISTED)] });
+        out.extend(if l.entries.is_empty() && !matches!(now.index, IndexNow::Ready { .. }) { no_list(now) } else { vec![kit::note(text::NOT_LISTED.s())] });
         return out;
     };
     let standing = standing(now, e);
@@ -1067,13 +1067,13 @@ fn page_items(l: &Live) -> Vec<Item> {
     let fetching = now.busy_plugin.as_ref() == Some(&e.id);
     let mut buttons: Vec<Button> = Vec::new();
     if let Some(label) = verb(&standing, broken) {
-        let (label, sign) = if fetching { (text::FETCHING, Sign::Busy) } else { (label, sign(label)) };
+        let (label, sign) = if fetching { (text::FETCHING.s(), Sign::Busy) } else { (label, sign(label)) };
         buttons.push(Button { sign: Some(sign), ..kit::strong_if(ids::GET, label, can_connect(now)) });
     } else if installed.is_some_and(InstalledNow::opens) {
-        buttons.push(kit::strong_if(ids::OPEN, text::OPEN, true));
+        buttons.push(kit::strong_if(ids::OPEN, text::OPEN.s(), true));
     }
     if installed.is_some() || broken.is_some() {
-        buttons.push(kit::button(ids::MANAGE, text::MANAGE));
+        buttons.push(kit::button(ids::MANAGE, text::MANAGE.s()));
     }
     let version = match &standing {
         Standing::Updatable { installed } => text::from_to(installed, &e.version),
@@ -1157,19 +1157,19 @@ fn asks(l: &Live) -> Option<Sheet> {
     if starts_to_stay(&l.now, e) {
         texts.push(kit::warn(&text::starts_to_stay(&e.name, &e.version)));
     } else if e.background {
-        texts.push(kit::text(text::BACKGROUND));
+        texts.push(kit::text(text::BACKGROUND.s()));
     }
     if asks_for_more(&l.now, e) {
         texts.push(kit::warn(&text::asks_for_more(&e.name, &e.version)));
     }
-    texts.extend([kit::text(text::TRUST), kit::note(text::SOURCE)]);
+    texts.extend([kit::text(text::TRUST.s()), kit::note(text::SOURCE.s())]);
     Some(Sheet::Ask {
         icon: None,
         picture: icon(l, id),
         title: text::ask(label, &e.name),
         note: format!("{version} · {} · {}", text::size(e.size), e.author),
         texts,
-        buttons: vec![kit::button(ids::CLOSE, text::CANCEL), kit::strong_if(ids::INSTALL, label, can_connect(&l.now))],
+        buttons: vec![kit::button(ids::CLOSE, text::CANCEL.s()), kit::strong_if(ids::INSTALL, label, can_connect(&l.now))],
     })
 }
 
@@ -1198,7 +1198,7 @@ fn mate(l: &Live, id: &str) -> Mate {
 /// brings in others than those that are seen.
 fn update_all(l: &Live) -> Option<Button> {
     let (searched, only_new) = if l.page == PageId::PluginStore { (l.query.as_str(), l.only_new) } else { (l.find.text(), false) };
-    (l.now.together > 0 && searched.trim().is_empty() && !only_new).then(|| kit::button_if(ids::UPDATE_ALL, text::UPDATE_ALL, can_connect(&l.now)))
+    (l.now.together > 0 && searched.trim().is_empty() && !only_new).then(|| kit::button_if(ids::UPDATE_ALL, text::UPDATE_ALL.s(), can_connect(&l.now)))
 }
 
 fn installed_drawn(l: &Live) -> Drawn {
@@ -1207,7 +1207,7 @@ fn installed_drawn(l: &Live) -> Drawn {
     let said = now.busy.clone().map(|b| kit::note(&b)).or_else(|| now.outcome.as_ref().map(|o| line(&(o.text.clone(), !o.ok))));
     if now.installed.is_empty() && now.broken.is_empty() {
         items.extend(said);
-        items.push(Item::Shelf { id: ids::INSTALLED_LIST, rows: Vec::new(), empty: vec![kit::text(text::EMPTY_INSTALLED), kit::buttons([kit::strong_if(ids::TO_STORE, text::GO_TO_STORE, true)])] });
+        items.push(Item::Shelf { id: ids::INSTALLED_LIST, rows: Vec::new(), empty: vec![kit::text(text::EMPTY_INSTALLED.s()), kit::buttons([kit::strong_if(ids::TO_STORE, text::GO_TO_STORE.s(), true)])] });
         return Drawn { items, ..Drawn::default() };
     }
     let (first, rest) = groups(l);
@@ -1215,7 +1215,7 @@ fn installed_drawn(l: &Live) -> Drawn {
     let mut under = Vec::new();
     if first.is_empty() && rest.is_empty() {
         let looked_for = l.find.text().trim();
-        under = vec![kit::note(text::NO_MATCH), kit::buttons([kit::button(ids::FIND_IN_STORE, &text::find_in_store(looked_for))])];
+        under = vec![kit::note(text::NO_MATCH.s()), kit::buttons([kit::button(ids::FIND_IN_STORE, &text::find_in_store(looked_for))])];
     }
     if let Some(status) = store_status(now).filter(|(_, warns)| *warns || now.index == IndexNow::Fetching) {
         under.push(line(&status));
@@ -1223,15 +1223,15 @@ fn installed_drawn(l: &Live) -> Drawn {
     let group = |name: &str, ids: &[String]| (!ids.is_empty()).then(|| (name.to_string(), ids.iter().map(|id| mate(l, id)).collect()));
     let aside = Aside {
         id: ids::INSTALLED_LIST,
-        field: Some(l.find.wide(ids::FIND, "", text::FIND)),
+        field: Some(l.find.wide(ids::FIND, "", text::FIND.s())),
         // Refresh.
         button: Some(kit::button_if(ids::CHECK_UPDATES, "\u{E72C}", can_connect(now))),
         lead: update_all(l),
-        groups: [group(text::WITH_UPDATE, &first), group(text::INSTALLED, &rest)].into_iter().flatten().collect(),
+        groups: [group(text::WITH_UPDATE.s(), &first), group(text::INSTALLED.s(), &rest)].into_iter().flatten().collect(),
         selected,
         under,
         // Shop.
-        foot: Some(('\u{E719}', kit::button(ids::TO_STORE, text::GO_TO_STORE))),
+        foot: Some(('\u{E719}', kit::button(ids::TO_STORE, text::GO_TO_STORE.s()))),
     };
     let mut foot = Vec::new();
     if let Some(p) = loaded(l) {
@@ -1247,25 +1247,25 @@ fn installed_drawn(l: &Live) -> Drawn {
 fn remove_items(l: &Live, id: &str, name: &str, items: &mut Vec<Item>) {
     let confirming = l.confirm_remove.as_deref() == Some(id);
     items.push(Item::Gap);
-    items.push(kit::buttons([kit::button_if(ids::REMOVE, text::REMOVE, l.now.busy.is_none() && !confirming)]));
+    items.push(kit::buttons([kit::button_if(ids::REMOVE, text::REMOVE.s(), l.now.busy.is_none() && !confirming)]));
     if confirming {
         items.push(kit::warn(&text::confirm_remove(name)));
-        items.push(kit::buttons([kit::button(ids::CONFIRM_REMOVE, text::CONFIRM_REMOVE), kit::button(ids::CANCEL_REMOVE, text::CANCEL)]));
+        items.push(kit::buttons([kit::button(ids::CONFIRM_REMOVE, text::CONFIRM_REMOVE.s()), kit::button(ids::CANCEL_REMOVE, text::CANCEL.s())]));
     }
 }
 
 /// The head of the one chosen, with the way to its page in the store.
 fn head(l: &Live, id: &str, name: &str, note: String, tags: Vec<String>) -> Item {
     let listed = l.entries.iter().any(|e| e.id == id);
-    Item::Hero(Hero { picture: icon(l, id), name: name.into(), note, tags, buttons: if listed { vec![kit::button(ids::VIEW, text::VIEW)] } else { Vec::new() }, ..Hero::default() })
+    Item::Hero(Hero { picture: icon(l, id), name: name.into(), note, tags, buttons: if listed { vec![kit::button(ids::VIEW, text::VIEW.s())] } else { Vec::new() }, ..Hero::default() })
 }
 
 /// What stands beside 更新 and 重新安装: whether it runs all the time, what a plug-in can do, where it comes from.
 fn before_install(entry: &Entry, foot: &mut Vec<Item>) {
     if entry.background {
-        foot.push(kit::text(text::BACKGROUND));
+        foot.push(kit::text(text::BACKGROUND.s()));
     }
-    foot.extend([kit::note(text::TRUST), kit::note(text::SOURCE)]);
+    foot.extend([kit::note(text::TRUST.s()), kit::note(text::SOURCE.s())]);
 }
 
 fn installed_items(l: &Live, p: &InstalledNow, items: &mut Vec<Item>, foot: &mut Vec<Item>) {
@@ -1279,41 +1279,41 @@ fn installed_items(l: &Live, p: &InstalledNow, items: &mut Vec<Item>, foot: &mut
         items.push(kit::text(about));
     }
     if p.hand_made {
-        items.push(kit::note(text::HAND_MADE));
+        items.push(kit::note(text::HAND_MADE.s()));
     }
     if !p.may_run {
-        items.push(kit::warn(text::TRUST));
-        items.push(kit::buttons([kit::button_if(ids::ALLOW, text::ALLOW, free)]));
+        items.push(kit::warn(text::TRUST.s()));
+        items.push(kit::buttons([kit::button_if(ids::ALLOW, text::ALLOW.s(), free)]));
     }
     items.push(Item::Gap);
     if let Some(on) = p.enabled {
-        items.push(kit::switch_if(ids::ENABLE, text::ENABLE, on, free));
+        items.push(kit::switch_if(ids::ENABLE, text::ENABLE.s(), on, free));
     }
     if p.background {
-        items.push(kit::switch(ids::STAYS, text::STAYS, p.stays));
+        items.push(kit::switch(ids::STAYS, text::STAYS.s(), p.stays));
     }
     if let Some(on) = p.in_row {
         // With 在后台运行 off there is nothing to show.
-        items.push(kit::switch_if(ids::IN_ROW, text::IN_INPUT_ROW, on, p.background && p.stays));
+        items.push(kit::switch_if(ids::IN_ROW, text::IN_INPUT_ROW.s(), on, p.background && p.stays));
     }
     if p.running {
         items.push(kit::text(&text::running(p.memory)));
-        items.push(kit::buttons([kit::button(ids::END, text::END)]));
+        items.push(kit::buttons([kit::button(ids::END, text::END.s())]));
     } else if p.background && p.stays && p.may_run && p.enabled == Some(true) {
-        items.push(kit::note(text::NOT_RUNNING));
+        items.push(kit::note(text::NOT_RUNNING.s()));
     }
-    items.push(l.keywords.wide(ids::KEYWORDS, text::KEYWORDS, ""));
-    items.push(kit::buttons([kit::button_if(ids::SAVE_KEYWORDS, text::SAVE_KEYWORDS, free), kit::button_if(ids::DEFAULT_KEYWORDS, text::DEFAULT_KEYWORDS, free && p.custom_keywords)]));
+    items.push(l.keywords.wide(ids::KEYWORDS, text::KEYWORDS.s(), ""));
+    items.push(kit::buttons([kit::button_if(ids::SAVE_KEYWORDS, text::SAVE_KEYWORDS.s(), free), kit::button_if(ids::DEFAULT_KEYWORDS, text::DEFAULT_KEYWORDS.s(), free && p.custom_keywords)]));
     items.push(kit::warn(&l.keywords_line));
     remove_items(l, &p.id, &p.name, items);
     let mut buttons = Vec::new();
     if p.opens() {
-        buttons.push(kit::strong_if(ids::OPEN, text::OPEN, true));
+        buttons.push(kit::strong_if(ids::OPEN, text::OPEN.s(), true));
     }
     if let Some(e) = &p.update {
         before_install(e, foot);
         buttons.iter_mut().for_each(|b| b.strong = false);
-        buttons.push(kit::strong_if(ids::UPDATE, if now.busy_plugin.as_ref() == Some(&p.id) { text::FETCHING } else { text::UPDATE }, can_connect(now)));
+        buttons.push(kit::strong_if(ids::UPDATE, if now.busy_plugin.as_ref() == Some(&p.id) { text::FETCHING.s() } else { text::UPDATE.s() }, can_connect(now)));
     }
     if !buttons.is_empty() {
         foot.push(kit::buttons(buttons));
@@ -1330,11 +1330,11 @@ fn broken_items(l: &Live, b: &BrokenNow, items: &mut Vec<Item>, foot: &mut Vec<I
         (_, Some(e)) => {
             items.push(kit::text(&if b.outdated { text::update_line(&e.version) } else { text::reinstall_line(&e.version) }));
             before_install(e, foot);
-            foot.push(kit::buttons([kit::strong_if(ids::REINSTALL, if b.outdated { text::UPDATE } else { text::REINSTALL }, can_connect(now) && l.confirm_remove.is_none())]));
+            foot.push(kit::buttons([kit::strong_if(ids::REINSTALL, if b.outdated { text::UPDATE.s() } else { text::REINSTALL.s() }, can_connect(now) && l.confirm_remove.is_none())]));
         }
         (Some(e), None) => items.push(kit::warn(cannot(&catalog::standing(e, None, true)))),
-        (None, None) if matches!(now.index, IndexNow::Ready { .. }) => items.push(kit::note(text::NOT_IN_STORE)),
-        (None, None) => items.push(kit::note(text::REINSTALL_NEEDS_LIST)),
+        (None, None) if matches!(now.index, IndexNow::Ready { .. }) => items.push(kit::note(text::NOT_IN_STORE.s())),
+        (None, None) => items.push(kit::note(text::REINSTALL_NEEDS_LIST.s())),
     }
     remove_items(l, &b.id, broken_name(b), items);
 }
@@ -1687,7 +1687,7 @@ pub(crate) mod tests {
             assert_eq!(asked(), [PluginsAct::Renew], "the page opened: the index is fetched");
             assert_eq!(*LOOKED.lock().unwrap(), [None], "and the icons are asked for");
             let rows = wares();
-            assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.line.as_str(), r.end.clone())).collect::<Vec<_>>(), [("echo tool", "A test plug-in.", act_of(text::INSTALL, true)), ("unit tool", "A test plug-in.", act_of(text::INSTALL, true))]);
+            assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.line.as_str(), r.end.clone())).collect::<Vec<_>>(), [("echo tool", "A test plug-in.", act_of(text::INSTALL.s(), true)), ("unit tool", "A test plug-in.", act_of(text::INSTALL.s(), true))]);
             assert_eq!(says(&text::listed(2, 0)), 1);
             // Opened again with the index just fetched: no second fetch.
             forget();
@@ -1696,7 +1696,7 @@ pub(crate) mod tests {
             did(Event::Search("UNIT".into()));
             assert_eq!((names(), says(&text::listed(1, 0))), (vec!["unit".to_string()], 1));
             did(Event::Search("zzz".into()));
-            assert!(names().is_empty() && says(text::NO_MATCH) == 1);
+            assert!(names().is_empty() && says(text::NO_MATCH.s()) == 1);
             click(ids::CLEAR_SEARCH);
             assert_eq!((names().len(), query().as_str()), (2, ""));
             // It clears the search alone.
@@ -1709,7 +1709,7 @@ pub(crate) mod tests {
             did(Event::Press(ids::STORE_LIST, 0));
             assert_eq!((asked(), asking()), (vec![], Some("安装「echo tool」？".into())));
             let Some(Sheet::Ask { note, texts, .. }) = drawn().sheet else { panic!("nothing asks") };
-            assert_eq!((note.as_str(), texts), ("0.2.0 · 1 KB · FinalTools", vec![kit::text(text::TRUST), kit::note(text::SOURCE)]));
+            assert_eq!((note.as_str(), texts), ("0.2.0 · 1 KB · FinalTools", vec![kit::text(text::TRUST.s()), kit::note(text::SOURCE.s())]));
             for no in [Event::Click(ids::CLOSE), Event::Escape(SHEET)] {
                 did(no);
                 assert_eq!((asked(), asking()), (vec![], None));
@@ -1719,7 +1719,7 @@ pub(crate) mod tests {
             assert_eq!((asked(), asking()), (vec![install_of("echo", "0.2.0")], None));
             // Its row says what came of it and how to open it, until another is asked for.
             let row = wares().remove(0);
-            assert_eq!((row.line.as_str(), row.end), ("installed echo在输入窗输入「echo」就能用。", other(text::OPEN)));
+            assert_eq!((row.line.as_str(), row.end), ("installed echo在输入窗输入「echo」就能用。", other(text::OPEN.s())));
             click(ids::INSTALL);
             assert_eq!(asked(), [], "there is nothing to install");
             did(Event::Press(ids::STORE_LIST, 1));
@@ -1795,7 +1795,7 @@ pub(crate) mod tests {
             refresh();
             assert_eq!((hero().picture, shots().unwrap()[1].picture.clone()), (Some(picture.clone()), Some(picture.clone())));
             let (blocks, facts) = about();
-            assert_eq!(blocks.iter().map(|b| (b.title.as_str(), b.note.as_str(), b.lines.len())).collect::<Vec<_>>(), [(text::DOES, "", 2), (text::NEWS, "0.2.0 · 2026 年 12 月 4 日", 1)]);
+            assert_eq!(blocks.iter().map(|b| (b.title.as_str(), b.note.as_str(), b.lines.len())).collect::<Vec<_>>(), [(text::DOES.s(), "", 2), (text::NEWS.s(), "0.2.0 · 2026 年 12 月 4 日", 1)]);
             assert_eq!(facts.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["开发者", "版本", "大小", "打开方式", "需要", "联网", "源代码"], "no fact without a word");
             assert_eq!(facts[3].keys, ["echo"]);
             click(ids::SOURCE);
@@ -1815,9 +1815,9 @@ pub(crate) mod tests {
             set(PluginsNow { installed: vec![InstalledNow { keywords: vec!["回声".into()], update: Some(paged()), ..installed_now("echo", "0.1.0") }], ..n.clone() });
             refresh();
             let (blocks, facts) = about();
-            assert_eq!((blocks[1].title.as_str(), facts[3].keys.as_slice()), (text::THIS_UPDATE, ["回声".to_string()].as_slice()));
+            assert_eq!((blocks[1].title.as_str(), facts[3].keys.as_slice()), (text::THIS_UPDATE.s(), ["回声".to_string()].as_slice()));
             assert_eq!(hero().note, "FinalTools · 0.1.0 → 0.2.0 · 已安装");
-            assert_eq!(hero().buttons.iter().map(|b| (b.id, b.label.as_str())).collect::<Vec<_>>(), [(ids::GET, text::UPDATE), (ids::MANAGE, text::MANAGE)]);
+            assert_eq!(hero().buttons.iter().map(|b| (b.id, b.label.as_str())).collect::<Vec<_>>(), [(ids::GET, text::UPDATE.s()), (ids::MANAGE, text::MANAGE.s())]);
             click(ids::GET);
             assert_eq!((asked(), asking()), (vec![], Some("更新「echo tool」？".into())));
             click(ids::INSTALL);
@@ -1839,16 +1839,16 @@ pub(crate) mod tests {
             refresh();
             assert!(says("echo tool") == 1 && !enabled(ids::GET));
             assert!(create(PageId::PluginStore, true));
-            assert!(names() == ["echo"] && says(text::LOADING) == 1 && !enabled(ids::REFRESH));
+            assert!(names() == ["echo"] && says(text::LOADING.s()) == 1 && !enabled(ids::REFRESH));
             enter_of("echo");
             set(PluginsNow { index: ready(vec![entry("unit", "1.0.0")]), ..n.clone() });
             refresh();
-            assert!(says(text::NOT_LISTED) == 1 && button(ids::GET).is_none());
+            assert!(says(text::NOT_LISTED.s()) == 1 && button(ids::GET).is_none());
             click(ids::GET);
             assert_eq!((asked(), asking()), (vec![], None));
             set(PluginsNow { index: IndexNow::Failed(text::UNREACHABLE.into()), ..n });
             refresh();
-            assert_eq!(says(text::UNREACHABLE), 1);
+            assert_eq!(says(text::UNREACHABLE.s()), 1);
             click(ids::RETRY);
             assert_eq!(asked(), [PluginsAct::Refresh]);
         });
@@ -1867,21 +1867,21 @@ pub(crate) mod tests {
             refresh();
             assert_eq!(asking(), None, "no confirm while a step runs");
             let rows = wares();
-            assert_eq!((&rows[0].end, &rows[1].end), (&Some(Act { label: text::FETCHING.into(), sign: Some(Sign::Busy), ..Act::default() }), &act_of(text::INSTALL, false)));
+            assert_eq!((&rows[0].end, &rows[1].end), (&Some(Act { label: text::FETCHING.into(), sign: Some(Sign::Busy), ..Act::default() }), &act_of(text::INSTALL.s(), false)));
             assert_eq!((rows[0].line.as_str(), says(&text::downloading("echo tool"))), (text::downloading("echo tool").as_str(), 0));
-            assert_eq!(drawn().items[0], kit::warn(text::STATE_UNKNOWN));
+            assert_eq!(drawn().items[0], kit::warn(text::STATE_UNKNOWN.s()));
             did(Event::Press(ids::STORE_LIST, 1));
             assert_eq!((asked(), asking()), (vec![], None));
             did(Event::Search("unit".into()));
             assert_eq!(says(&text::downloading("echo tool")), 1, "its row not shown: over the rows");
-            set(PluginsNow { outcome: Some(came("echo", false, text::DOWNLOAD_FAILED)), ..n.clone() });
+            set(PluginsNow { outcome: Some(came("echo", false, text::DOWNLOAD_FAILED.s())), ..n.clone() });
             refresh();
-            assert_eq!(says(text::DOWNLOAD_FAILED), 1);
+            assert_eq!(says(text::DOWNLOAD_FAILED.s()), 1);
             did(Event::Search(String::new()));
             let row = wares().remove(0);
-            assert_eq!((says(text::DOWNLOAD_FAILED), row.line.as_str(), row.tone, row.end), (0, text::DOWNLOAD_FAILED, Tone::Warning, act_of(text::INSTALL, true)), "to be tried again");
+            assert_eq!((says(text::DOWNLOAD_FAILED.s()), row.line.as_str(), row.tone, row.end), (0, text::DOWNLOAD_FAILED.s(), Tone::Warning, act_of(text::INSTALL.s(), true)), "to be tried again");
             enter_of("echo");
-            assert_eq!(says(text::DOWNLOAD_FAILED), 1, "and on its page");
+            assert_eq!(says(text::DOWNLOAD_FAILED.s()), 1, "and on its page");
             // Opened again it is still said if it failed, and no more if it was done.
             for (ok, line) in [(false, "came"), (true, "A test plug-in.")] {
                 set(PluginsNow { outcome: Some(came("echo", ok, "came")), ..n.clone() });
@@ -1891,7 +1891,7 @@ pub(crate) mod tests {
             }
             set(PluginsNow { outcome: Some(LastStep { plugin: None, ok: false, text: text::NOT_SAVED.into() }), ..n });
             refresh();
-            assert_eq!(says(text::NOT_SAVED), 1);
+            assert_eq!(says(text::NOT_SAVED.s()), 1);
         });
     }
 
@@ -1900,36 +1900,36 @@ pub(crate) mod tests {
         with_fake(PluginsNow { store_allowed: false, ..now() }, || {
             enter(PageId::PluginStore);
             assert!(asked().is_empty() && LOOKED.lock().unwrap().is_empty(), "the switch is off: no fetch");
-            assert!(says(text::STORE_OFF) == 1 && button(ids::RETRY).is_none());
+            assert!(says(text::STORE_OFF.s()) == 1 && button(ids::RETRY).is_none());
             click(ids::REFRESH);
             assert_eq!(asked(), []);
         });
         // Turned off with a list in hand: the list stays, and offers nothing.
         with_fake(PluginsNow { store_allowed: false, index: ready(vec![entry("echo", "0.2.0")]), ..now() }, || {
             enter(PageId::PluginStore);
-            assert!(says(text::STORE_OFF) == 1 && !enabled(ids::REFRESH));
-            assert_eq!(wares()[0].end, act_of(text::INSTALL, false));
+            assert!(says(text::STORE_OFF.s()) == 1 && !enabled(ids::REFRESH));
+            assert_eq!(wares()[0].end, act_of(text::INSTALL.s(), false));
             did(Event::Press(ids::STORE_LIST, 0));
             assert_eq!((asked(), asking()), (vec![], None));
             enter_of("echo");
-            assert!(says(text::STORE_OFF) == 1 && !enabled(ids::GET));
+            assert!(says(text::STORE_OFF.s()) == 1 && !enabled(ids::GET));
             click(ids::GET);
             assert!(asked().is_empty() && asking().is_none() && LOOKED.lock().unwrap().is_empty());
         });
         with_fake(PluginsNow { offline: Some(text::DEV_BUILD.into()), ..now() }, || {
             enter(PageId::PluginStore);
-            assert_eq!((asked(), says(text::DEV_BUILD)), (vec![], 1));
+            assert_eq!((asked(), says(text::DEV_BUILD.s())), (vec![], 1));
         });
         with_fake(PluginsNow { index: IndexNow::Fetching, busy: Some(text::LOADING.into()), ..now() }, || {
             enter(PageId::PluginStore);
-            assert_eq!((asked(), says(text::LOADING)), (vec![], 1), "a fetch under way: not a second one");
+            assert_eq!((asked(), says(text::LOADING.s())), (vec![], 1), "a fetch under way: not a second one");
         });
         with_fake(now(), || {
             enter(PageId::PluginStore);
             asked();
             set(PluginsNow { index: IndexNow::Failed(text::UNREACHABLE.into()), ..now() });
             refresh();
-            assert_eq!((asked(), says(text::UNREACHABLE)), (vec![], 1), "a failed fetch is not retried on its own");
+            assert_eq!((asked(), says(text::UNREACHABLE.s())), (vec![], 1), "a failed fetch is not retried on its own");
             assert_eq!(button(ids::RETRY).unwrap().label, text::RETRY);
             click(ids::RETRY);
             assert_eq!(asked(), [PluginsAct::Refresh], "but on the button");
@@ -1946,7 +1946,7 @@ pub(crate) mod tests {
             for (row, id, why) in [(0, "future", text::NEEDS_NEWER), (1, "past", text::NOT_UPDATED)] {
                 did(Event::Press(ids::STORE_LIST, row));
                 enter_of(id);
-                assert!(says(why) == 1 && button(ids::GET).is_none());
+                assert!(says(why.s()) == 1 && button(ids::GET).is_none());
                 click(ids::GET);
                 assert!(create(PageId::PluginStore, true));
             }
@@ -1987,7 +1987,7 @@ pub(crate) mod tests {
         with_fake(n, || {
             enter(PageId::PluginsInstalled);
             assert_eq!(asked(), [], "the installed page opened: no fetch");
-            assert_eq!(column(), (vec![group(text::WITH_UPDATE, &[("unit tool", "1.0.0 → 1.1.0")]), group(text::INSTALLED, &[("echo tool", "0.1.0")])], Some(0)));
+            assert_eq!(column(), (vec![group(text::WITH_UPDATE.s(), &[("unit tool", "1.0.0 → 1.1.0")]), group(text::INSTALLED.s(), &[("echo tool", "0.1.0")])], Some(0)));
             assert_eq!(current().unwrap().updates(), 1);
             did(Event::Select(ids::INSTALLED_LIST, 1));
             assert_eq!((column().1, switch(ids::ENABLE), button(ids::UPDATE)), (Some(1), Some(true), None));
@@ -1997,15 +1997,15 @@ pub(crate) mod tests {
             click(ids::ENABLE);
             assert_eq!(asked(), [PluginsAct::Enable("echo".into(), false)]);
             assert_eq!((switch(ids::ENABLE), button(ids::OPEN)), (Some(false), None));
-            assert_eq!(column().0[1], group(text::INSTALLED, &[("echo tool", text::DISABLED_MARK)]));
+            assert_eq!(column().0[1], group(text::INSTALLED.s(), &[("echo tool", text::DISABLED_MARK.s())]));
             // A plug-in whose state is unknown (the list of plug-ins turned off not read): 状态未知, never shown on,
             // and 启用 not offered.
             with_live(|l| l.now.installed[0].enabled = None);
-            assert_eq!((column().0[1].clone(), switch(ids::ENABLE)), (group(text::INSTALLED, &[("echo tool", text::STATE_UNKNOWN_MARK)]), None));
+            assert_eq!((column().0[1].clone(), switch(ids::ENABLE)), (group(text::INSTALLED.s(), &[("echo tool", text::STATE_UNKNOWN_MARK.s())]), None));
             click(ids::ENABLE);
             assert_eq!(asked(), [], "nothing to turn on or off");
             did(Event::Select(ids::INSTALLED_LIST, 0));
-            assert!(says(text::SOURCE) == 1 && says(text::TRUST) == 1 && enabled(ids::UPDATE));
+            assert!(says(text::SOURCE.s()) == 1 && says(text::TRUST.s()) == 1 && enabled(ids::UPDATE));
             click(ids::UPDATE);
             assert_eq!(asked(), [install_of("unit", "1.1.0")], "what it does stood beside it: no second question");
             // 移除… asks first; 取消 takes it back; 移除 does it, and the first of the others is chosen.
@@ -2028,7 +2028,7 @@ pub(crate) mod tests {
             // The last one gone: the way to the store.
             click(ids::REMOVE);
             click(ids::CONFIRM_REMOVE);
-            assert!(drawn().aside.is_none() && says(text::EMPTY_INSTALLED) == 1 && enabled(ids::TO_STORE));
+            assert!(drawn().aside.is_none() && says(text::EMPTY_INSTALLED.s()) == 1 && enabled(ids::TO_STORE));
         });
     }
 
@@ -2039,10 +2039,10 @@ pub(crate) mod tests {
         with_fake(n, || {
             enter(PageId::PluginsInstalled);
             did(Event::Typed(ids::FIND, "yl".into()));
-            assert_eq!(column(), (vec![group(text::INSTALLED, &[("unit tool", "1.0.0")])], Some(0)), "by a keyword's initials");
+            assert_eq!(column(), (vec![group(text::INSTALLED.s(), &[("unit tool", "1.0.0")])], Some(0)), "by a keyword's initials");
             assert_eq!(says("unit tool"), 1);
             did(Event::Typed(ids::FIND, "zzz".into()));
-            assert_eq!((column(), says(text::NO_MATCH), says("unit tool")), ((vec![], None), 1, 1));
+            assert_eq!((column(), says(text::NO_MATCH.s()), says("unit tool")), ((vec![], None), 1, 1));
             did(Event::Escape(ids::FIND));
             assert_eq!(column().1, Some(1));
             assert!(!event(&Event::Escape(ids::FIND)), "none left: the window's");
@@ -2052,7 +2052,7 @@ pub(crate) mod tests {
             did(Event::Typed(ids::FIND, "unit".into()));
             set(PluginsNow { installed: vec![installed_now("echo", "0.1.0"), InstalledNow { keywords: vec!["unit".into()], ..installed_now("other", "1.0.0") }], ..current().unwrap() });
             refresh();
-            assert_eq!((column(), says("other tool")), ((vec![group(text::INSTALLED, &[("other tool", "1.0.0")])], Some(0)), 1));
+            assert_eq!((column(), says("other tool")), ((vec![group(text::INSTALLED.s(), &[("other tool", "1.0.0")])], Some(0)), 1));
             // The one shown goes while nothing is found: with the search gone too, the first is shown.
             did(Event::Typed(ids::FIND, "zzz".into()));
             set(PluginsNow { installed: vec![installed_now("echo", "0.1.0")], ..current().unwrap() });
@@ -2085,11 +2085,11 @@ pub(crate) mod tests {
             assert!(!enabled(ids::DEFAULT_KEYWORDS), "the manifest's keywords: nothing to put back");
             did(Event::Typed(ids::KEYWORDS, "e 回声, e".into()));
             did(Event::Enter(ids::KEYWORDS));
-            assert_eq!((asked(), says(text::KEYWORDS_REFUSED)), (vec![], 1), "a repeat is refused before the app hears of it");
+            assert_eq!((asked(), says(text::KEYWORDS_REFUSED.s())), (vec![], 1), "a repeat is refused before the app hears of it");
             did(Event::Typed(ids::KEYWORDS, "e 回声".into()));
             click(ids::SAVE_KEYWORDS);
             assert_eq!(asked(), [PluginsAct::Keywords("echo".into(), Some(vec!["e".into(), "回声".into()]))]);
-            assert_eq!((says(text::KEYWORDS_REFUSED), field_value(ids::KEYWORDS).as_deref()), (0, Some("e 回声")));
+            assert_eq!((says(text::KEYWORDS_REFUSED.s()), field_value(ids::KEYWORDS).as_deref()), (0, Some("e 回声")));
             assert!(enabled(ids::DEFAULT_KEYWORDS));
             click(ids::DEFAULT_KEYWORDS);
             assert_eq!(asked(), [PluginsAct::Keywords("echo".into(), None)]);
@@ -2116,7 +2116,7 @@ pub(crate) mod tests {
                 assert!(!enabled(id), "{id}");
                 click(id);
             }
-            assert!(all().contains(&kit::switch_if(ids::ENABLE, text::ENABLE, true, false)));
+            assert!(all().contains(&kit::switch_if(ids::ENABLE, text::ENABLE.s(), true, false)));
             click(ids::ENABLE);
             assert_eq!((asked(), button(ids::CONFIRM_REMOVE)), (vec![], None));
             assert_eq!((says(&text::downloading("echo tool")), column().1), (1, Some(1)));
@@ -2139,7 +2139,7 @@ pub(crate) mod tests {
             let (said, first) = (said.clone(), n.clone());
             with_fake(n, move || {
                 enter(PageId::PluginsInstalled);
-                assert!(says(text::BACKGROUND) == 1 && says(text::TRUST) == 1);
+                assert!(says(text::BACKGROUND.s()) == 1 && says(text::TRUST.s()) == 1);
                 click(get);
                 assert_eq!((asked(), asking(), says(&said)), (vec![], Some("更新「echo tool」？".into()), 1));
                 click(ids::CLOSE);
@@ -2154,7 +2154,7 @@ pub(crate) mod tests {
                 forget();
                 enter(PageId::PluginStore);
                 did(Event::Press(ids::STORE_LIST, 0));
-                assert_eq!((asked(), says(&said), says(text::BACKGROUND)), (vec![], 1, 0), "once");
+                assert_eq!((asked(), says(&said), says(text::BACKGROUND.s())), (vec![], 1, 0), "once");
                 // The list changed under it (a newer version listed): it goes, and installs nothing.
                 set(PluginsNow { index: ready(vec![entry_with("echo", "0.3.0", true)]), ..first });
                 refresh();
@@ -2192,7 +2192,7 @@ pub(crate) mod tests {
             let n = PluginsNow { index: ready(vec![newer.clone()]), installed: vec![InstalledNow { background: true, update: Some(newer), ..installed_now("echo", "0.1.0") }], ..now() };
             with_fake(n, move || {
                 enter(PageId::PluginsInstalled);
-                assert_eq!(says(text::BACKGROUND), times);
+                assert_eq!(says(text::BACKGROUND.s()), times);
                 click(ids::UPDATE);
                 assert_eq!((asked(), asking()), (vec![install_of("echo", "0.2.0")], None), "nothing new to agree to");
             });
@@ -2209,12 +2209,12 @@ pub(crate) mod tests {
             assert_eq!(asked(), [PluginsAct::Renew], "a list a minute old is fetched again");
             set(n);
             refresh();
-            let failed = text::refresh_failed(text::UNREACHABLE);
+            let failed = text::refresh_failed(text::UNREACHABLE.s());
             assert!(says(&failed) == 1 && names() == ["echo"] && enabled(ids::REFRESH));
             enter(PageId::PluginsInstalled);
             assert_eq!(says(&failed), 1, "检查插件更新 failing says so too");
             did(Event::Typed(ids::FIND, "zzz".into()));
-            assert_eq!((says(text::NO_MATCH), says(&failed)), (1, 1), "and with nothing found");
+            assert_eq!((says(text::NO_MATCH.s()), says(&failed)), (1, 1), "and with nothing found");
         });
     }
 
@@ -2245,9 +2245,9 @@ pub(crate) mod tests {
         let first = n.clone();
         with_fake(n, move || {
             enter(PageId::PluginsInstalled);
-            assert_eq!(column().0, [group(text::INSTALLED, &[("unit tool", "1.0.0"), ("echo tool", text::BROKEN_MARK)])], "after the ones that load");
+            assert_eq!(column().0, [group(text::INSTALLED.s(), &[("unit tool", "1.0.0"), ("echo tool", text::BROKEN_MARK.s())])], "after the ones that load");
             choose_installed("echo");
-            for line in [text::broken_line("plugin.json: no").as_str(), &text::reinstall_line(&listed.version), text::BACKGROUND, text::SOURCE, text::TRUST] {
+            for line in [text::broken_line("plugin.json: no").as_str(), &text::reinstall_line(&listed.version), text::BACKGROUND.s(), text::SOURCE.s(), text::TRUST.s()] {
                 assert_eq!(says(line), 1, "{line}");
             }
             assert_eq!((switch(ids::ENABLE), button(ids::UPDATE), field_value(ids::KEYWORDS)), (None, None, None), "nothing to enable, update or name");
@@ -2266,15 +2266,15 @@ pub(crate) mod tests {
             assert!(says(&text::confirm_remove("echo tool")) == 1 && !enabled(ids::REINSTALL), "not under the confirm");
             click(ids::CONFIRM_REMOVE);
             assert_eq!(asked(), [PluginsAct::Remove("echo".into())]);
-            assert_eq!(column(), (vec![group(text::INSTALLED, &[("unit tool", "1.0.0")])], Some(0)));
+            assert_eq!(column(), (vec![group(text::INSTALLED.s(), &[("unit tool", "1.0.0")])], Some(0)));
             // The store: a reinstall, never an update.
             set(first.clone());
             forget();
             enter(PageId::PluginStore);
             let row = wares().remove(0);
-            assert_eq!((row.line, row.tone, row.end), (text::broken_line("plugin.json: no"), Tone::Warning, act_of(text::REINSTALL, true)));
+            assert_eq!((row.line, row.tone, row.end), (text::broken_line("plugin.json: no"), Tone::Warning, act_of(text::REINSTALL.s(), true)));
             did(Event::Press(ids::STORE_LIST, 0));
-            assert_eq!((asking(), says(text::BACKGROUND)), (Some("重新安装「echo tool」？".into()), 1));
+            assert_eq!((asking(), says(text::BACKGROUND.s())), (Some("重新安装「echo tool」？".into()), 1));
             click(ids::INSTALL);
             assert_eq!(asked(), [install_of("echo", "0.2.0")]);
         });
@@ -2289,7 +2289,7 @@ pub(crate) mod tests {
         for (index, listed, line) in cases {
             with_fake(PluginsNow { index, broken: vec![broken_now("echo", listed)], ..now() }, move || {
                 enter(PageId::PluginsInstalled);
-                assert_eq!((says(line), button(ids::REINSTALL), enabled(ids::REMOVE)), (1, None, true), "{line}");
+                assert_eq!((says(line.s()), button(ids::REINSTALL), enabled(ids::REMOVE)), (1, None, true), "{line}");
                 click(ids::REINSTALL);
                 assert_eq!(asked(), []);
             });
@@ -2304,10 +2304,10 @@ pub(crate) mod tests {
         with_fake(n, || {
             assert_eq!(current().unwrap().updates(), 1);
             enter(PageId::PluginStore);
-            assert_eq!((wares()[0].line.as_str(), wares()[0].end.clone()), (text::OUTDATED, act_of(text::UPDATE, true)));
+            assert_eq!((wares()[0].line.as_str(), wares()[0].end.clone()), (text::OUTDATED.s(), act_of(text::UPDATE.s(), true)));
             enter(PageId::PluginsInstalled);
-            assert_eq!(column().0, [group(text::WITH_UPDATE, &[("echo tool", text::OUTDATED_MARK)])]);
-            assert!(says(text::OUTDATED) == 1 && says(&text::update_line(&Version::parse("0.2.0").unwrap())) == 1);
+            assert_eq!(column().0, [group(text::WITH_UPDATE.s(), &[("echo tool", text::OUTDATED_MARK.s())])]);
+            assert!(says(text::OUTDATED.s()) == 1 && says(&text::update_line(&Version::parse("0.2.0").unwrap())) == 1);
             assert_eq!(button(ids::REINSTALL).unwrap().label, text::UPDATE);
             click(ids::REINSTALL);
             assert_eq!(asked(), [install_of("echo", "0.2.0")]);
@@ -2395,14 +2395,14 @@ pub(crate) mod tests {
         with_fake(n, || {
             enter(PageId::PluginsInstalled);
             assert_eq!((says("正在运行，占用内存 1.5 MB。"), switch(ids::STAYS)), (1, Some(true)));
-            assert_eq!(says(text::BACKGROUND), 0, "of the one installed the switch says it");
+            assert_eq!(says(text::BACKGROUND.s()), 0, "of the one installed the switch says it");
             click(ids::END);
             assert_eq!(asked(), [PluginsAct::End("echo".into())]);
-            assert!(says(text::NOT_RUNNING) == 1 && button(ids::END).is_none());
+            assert!(says(text::NOT_RUNNING.s()) == 1 && button(ids::END).is_none());
             click(ids::END);
             assert_eq!(asked(), [], "there is nothing to end");
             click(ids::STAYS);
-            assert_eq!((asked(), says(text::NOT_RUNNING)), (vec![PluginsAct::Background("echo".into(), false)], 0));
+            assert_eq!((asked(), says(text::NOT_RUNNING.s())), (vec![PluginsAct::Background("echo".into(), false)], 0));
             // One that has a panel alone has neither.
             did(Event::Select(ids::INSTALLED_LIST, 1));
             click(ids::STAYS);
@@ -2446,11 +2446,11 @@ pub(crate) mod tests {
         n.installed = vec![InstalledNow { hand_made: true, may_run: false, ..installed_now("echo", "0.1.0") }];
         with_fake(n, || {
             enter(PageId::PluginsInstalled);
-            assert_eq!(column().0, [group(text::INSTALLED, &[("echo tool", text::HAND_MADE_MARK)])]);
-            assert!(says(text::HAND_MADE) == 1 && says(text::TRUST) == 1 && button(ids::OPEN).is_none());
+            assert_eq!(column().0, [group(text::INSTALLED.s(), &[("echo tool", text::HAND_MADE_MARK.s())])]);
+            assert!(says(text::HAND_MADE.s()) == 1 && says(text::TRUST.s()) == 1 && button(ids::OPEN).is_none());
             click(ids::ALLOW);
             assert_eq!(asked(), [PluginsAct::Allow { id: "echo".into(), place: "1".into() }]);
-            assert_eq!((button(ids::ALLOW), says(text::HAND_MADE), enabled(ids::OPEN)), (None, 1, true), "it still says where it came from");
+            assert_eq!((button(ids::ALLOW), says(text::HAND_MADE.s()), enabled(ids::OPEN)), (None, 1, true), "it still says where it came from");
             click(ids::ALLOW);
             assert_eq!(asked(), []);
         });

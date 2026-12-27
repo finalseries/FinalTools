@@ -1,5 +1,6 @@
 //! The chip's label (03's REQ-329): a short summary of what is attached, on one line.
 
+use ft_common::trf;
 use crate::session::Attachment;
 
 /// How many characters of text the chip shows.
@@ -20,7 +21,7 @@ pub fn label(a: &Attachment) -> String {
             let first = paths.first().map(|p| cut(&one_line(name_of(p)), NAME_CHARS)).unwrap_or_default();
             match paths.len() {
                 0 | 1 => first,
-                n => format!("{first} 等 {n} 项"),
+                n => trf!(zh: ("{first} 等 {n} 项"), en: ("{first} and {} more", n - 1)),
             }
         }
     }

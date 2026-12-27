@@ -8,6 +8,7 @@ publish = false
 description = "The notes on real files: reading, saving without ever leaving half a file, the pictures' copies, and the thread that does it."
 
 [dependencies]
+ft-common = { path = "../ft-common", version = "0.0.0" }
 # Reads a bitmap from the clipboard, as the clipboard history does.
 ft-clip-core = { path = "../ft-clip-core", version = "0.0.0" }
 ft-notes-core = { path = "../ft-notes-core", version = "0.0.0" }

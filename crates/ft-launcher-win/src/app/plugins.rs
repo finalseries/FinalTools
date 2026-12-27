@@ -4934,7 +4934,7 @@ mod panel_tests {
         use std::os::windows::fs::OpenOptionsExt;
         let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(data.join(record::FILE)).unwrap();
         act(PluginsAct::Background("spin".into(), true));
-        assert!(!stays() && current().unwrap().line().contains(text::NOT_SAVED));
+        assert!(!stays() && current().unwrap().line().contains(text::NOT_SAVED.s()));
         drop(held);
         act(PluginsAct::Background("spin".into(), true));
         assert!(stays() && listed() && current().unwrap().line().is_empty());
@@ -4974,9 +4974,9 @@ mod panel_tests {
         let version = || with_live(|l| l.found[0].plugin.as_ref().unwrap().version.to_string()).unwrap();
         let _seen = window_withdraws(&p, String::new);
         install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
-        assert_eq!((line(), version()), (text::install_failed(text::STILL_RUNS), "0.1.0".into()));
+        assert_eq!((line(), version()), (text::install_failed(text::STILL_RUNS.s()), "0.1.0".into()));
         act(PluginsAct::Remove("spin".into()));
-        assert_eq!((line(), version()), (text::remove_failed(text::STILL_RUNS), "0.1.0".into()));
+        assert_eq!((line(), version()), (text::remove_failed(text::STILL_RUNS.s()), "0.1.0".into()));
         act(PluginsAct::Enable("spin".into(), false));
         assert_eq!(line(), text::OFF_STILL_RUNS);
         assert_eq!(read_switched_off(&data.join("plugins")), Ok(BTreeSet::from(["spin".to_string()])), "off all the same");
@@ -4992,12 +4992,12 @@ mod panel_tests {
         let held = std::fs::File::open(folder.join("db")).unwrap();
         act(PluginsAct::Remove("spin".into()));
         install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
-        assert_eq!(line(), text::install_failed(text::DATA_HELD));
+        assert_eq!(line(), text::install_failed(text::DATA_HELD.s()));
         assert!(!data.join("plugins").join("spin").exists());
         // Nor over a folder that was put there by hand meanwhile.
         install_program(&data, "spin", &silent_program());
         install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
-        assert_eq!((line(), version()), (text::install_failed(text::DATA_HELD), "0.1.0".into()));
+        assert_eq!((line(), version()), (text::install_failed(text::DATA_HELD.s()), "0.1.0".into()));
         drop(held);
         install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
         assert!(version() == "0.2.0" && !folder.exists());
@@ -6305,7 +6305,7 @@ mod panel_tests {
         });
         assert!(record::encode(&with_live(|l| l.record.clone()).unwrap()).len() > record::MAX_FILE);
         assert!(!save_record());
-        assert!(current().unwrap().line().contains(text::RECORD_NOT_SAVED));
+        assert!(current().unwrap().line().contains(text::RECORD_NOT_SAVED.s()));
         assert_eq!(std::fs::read(&file).unwrap(), kept, "plugins.json as it was");
         LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&data);
@@ -8308,16 +8308,16 @@ fn new_stop(l: &mut Live) -> Arc<AtomicBool> {
 /// Whether a network step may start: the switch on, an address and a key, no step under way. Else why not.
 fn may_connect(l: &Live) -> Result<(), &'static str> {
     if l.job.is_some() {
-        return Err(text::BUSY);
+        return Err(text::BUSY.s());
     }
     if !l.record.store_allowed {
-        return Err(text::STORE_OFF);
+        return Err(text::STORE_OFF.s());
     }
     if l.releases.is_none() {
-        return Err(text::DEV_BUILD);
+        return Err(text::DEV_BUILD.s());
     }
     if l.key.is_none() {
-        return Err(text::NO_KEY);
+        return Err(text::NO_KEY.s());
     }
     Ok(())
 }
@@ -8415,7 +8415,7 @@ fn start_install(id: &str, version: Version) {
 fn remove(id: &str) {
     if with_live(|l| l.job.is_none()).unwrap_or(false) && !withdraw(id) {
         log(&format!("plugins: {id} not removed: its process is still there"));
-        with_live(|l| l.say_of(id, false, text::remove_failed(text::STILL_RUNS)));
+        with_live(|l| l.say_of(id, false, text::remove_failed(text::STILL_RUNS.s())));
         rescan();
         return installed_changed();
     }
@@ -9322,7 +9322,7 @@ mod tests {
         wait_and_drain();
         assert!(has() && current().unwrap().wanted.is_empty());
         let said = SAID.with(|s| s.borrow().clone());
-        assert!(said.len() == 1 && said[0].contains("「echo」") && said[0].contains("「ghost」") && said[0].contains(text::NOT_LISTED), "{said:?}");
+        assert!(said.len() == 1 && said[0].contains("「echo」") && said[0].contains("「ghost」") && said[0].contains(text::NOT_LISTED.s()), "{said:?}");
         assert_eq!(super::super::setup::plugins(&dir), ["ghost"]);
 
         // The store switched off: nothing is asked, and the choice waits, however many starts that lasts.
@@ -9350,7 +9350,7 @@ mod tests {
         let said = SAID.with(|s| s.borrow().clone());
         let not_listed = format!("插件「ghost」「wraith」还没有装上：{}", text::NOT_LISTED);
         assert!(said.len() == 1 && said[0].starts_with("插件「echo」还没有装上：") && said[0].contains(&not_listed), "{said:?}");
-        assert_eq!(said[0].matches(text::NOT_LISTED).count(), 1);
+        assert_eq!(said[0].matches(text::NOT_LISTED.s()).count(), 1);
 
         // From the page.
         begin("");
@@ -9435,7 +9435,7 @@ mod tests {
         rescan();
         let now = act(PluginsAct::Refresh);
         assert_eq!(now.installed[0].enabled, None);
-        assert!(now.line().contains(text::STATE_UNKNOWN), "{:?}", now.line());
+        assert!(now.line().contains(text::STATE_UNKNOWN.s()), "{:?}", now.line());
         assert_eq!(act(PluginsAct::Enable("echo".into(), true)).line(), format!("{} {}", text::STATE_UNKNOWN, text::NOT_SAVED));
         assert!(list.is_dir());
         std::fs::remove_dir(&list).unwrap();
@@ -9451,7 +9451,7 @@ mod tests {
         assert!(file.is_dir(), "nothing written over it");
         assert_eq!(store_switch_apply(true), Err(text::NOT_SAVED.to_string()));
         assert_eq!(store_switch_current(), Some(false));
-        assert!(act(PluginsAct::Refresh).line().starts_with(text::RECORD_UNKNOWN));
+        assert!(act(PluginsAct::Refresh).line().starts_with(text::RECORD_UNKNOWN.s()));
         std::fs::remove_dir(&file).unwrap();
         // None is the defaults, known.
         assert_eq!(read_record(&file), (Record::default(), true));
@@ -9481,7 +9481,7 @@ mod tests {
             assert_eq!(std::fs::read(&file).unwrap(), bad, "{shown}: byte for byte after the start");
             assert_eq!(store_switch_current(), Some(false), "{shown}: the store stays off");
             let now = act(PluginsAct::Keywords("echo".into(), Some(vec!["mine".into()])));
-            assert!(now.line().starts_with(text::RECORD_UNKNOWN), "{shown}: {:?}", now.line());
+            assert!(now.line().starts_with(text::RECORD_UNKNOWN.s()), "{shown}: {:?}", now.line());
             assert_eq!(now.installed[0].keywords, manifest().keywords, "{shown}: nothing set");
             assert_eq!(store_switch_apply(true), Err(text::NOT_SAVED.to_string()));
             act(PluginsAct::Enable("echo".into(), false));
