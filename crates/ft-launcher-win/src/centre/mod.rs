@@ -1870,7 +1870,7 @@ pub fn hotkeys_edited(now: &HotkeysNow) {
     if command_hotkeys::pending().is_some() {
         command_hotkeys::set_pending(None);
         hotkeys_say(Slot::Command(Binding::NEW), None);
-        command_say(general::text::FILE_CHANGED);
+        command_say(general::text::FILE_CHANGED.s());
     }
     hotkeys_changed(now);
 }

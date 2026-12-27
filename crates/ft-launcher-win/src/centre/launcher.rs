@@ -1,6 +1,7 @@
 //! The 输入窗 page: 01's settings (REQ-409). Two choices, two switches and two number fields, each number field with
 //! a line under it for the reason a value was refused.
 
+use ft_common::lang::Text;
 use std::cell::RefCell;
 
 use ft_launcher_core::settings::Settings;
@@ -149,27 +150,35 @@ pub fn picked(id: Id, option: Option<usize>, now: &Settings) -> Option<Change> {
 }
 
 /// The names of the page's settings, in its order.
-pub const LABELS: [&str; 7] = ["呼出位置", "输入保留时间", "搜索本机应用", "显示最近区", "在输入窗显示笔记", "固定区显示数量", "最近区显示数量"];
+pub const LABELS: [Text; 7] = [
+    Text::new("呼出位置", "Where the launcher appears"),
+    Text::new("输入保留时间", "Keep typed text for"),
+    Text::new("搜索本机应用", "Search apps on this computer"),
+    Text::new("显示最近区", "Show Recent"),
+    Text::new("在输入窗显示笔记", "Show notes in the launcher"),
+    Text::new("固定区显示数量", "Number of pinned items shown"),
+    Text::new("最近区显示数量", "Number of recent items shown"),
+];
 
 /// 04's REQ-439: said where the notes' setting is.
-const NOTES_ARE_FILES: &str = "笔记以普通文件保存在本机的数据目录，没有另外加密：能以这个 Windows 用户身份读取文件的程序，包括已安装的插件，都能读到。";
+const NOTES_ARE_FILES: Text = Text::new("笔记以普通文件保存在本机的数据目录，没有另外加密：能以这个 Windows 用户身份读取文件的程序，包括已安装的插件，都能读到。", "Notes are kept as ordinary files in the data folder on this computer and are not encrypted separately: programs that can read files as this Windows user, including installed plug-ins, can read them.");
 
 pub fn items(now: &Settings, out: &mut Vec<Item>) {
     let positions: Vec<&str> = POSITIONS.iter().map(|p| position_label(*p)).collect();
     let retentions: Vec<&str> = RETENTION.iter().map(|r| retention_label(*r)).collect();
-    out.push(kit::choice(ID_POSITION, LABELS[0], &positions, Some(position_index(now.summon_position))));
-    out.push(kit::choice(ID_RETENTION, LABELS[1], &retentions, retention_index(now.input_retention)));
+    out.push(kit::choice(ID_POSITION, LABELS[0].s(), &positions, Some(position_index(now.summon_position))));
+    out.push(kit::choice(ID_RETENTION, LABELS[1].s(), &retentions, retention_index(now.input_retention)));
     out.push(Item::Gap);
-    out.push(kit::switch(ID_SEARCH, LABELS[2], now.search_local_apps));
-    out.push(kit::switch(ID_RECENTS, LABELS[3], now.show_recents));
-    out.push(kit::switch(ID_NOTES, LABELS[4], now.show_notes));
-    out.push(kit::note(NOTES_ARE_FILES));
+    out.push(kit::switch(ID_SEARCH, LABELS[2].s(), now.search_local_apps));
+    out.push(kit::switch(ID_RECENTS, LABELS[3].s(), now.show_recents));
+    out.push(kit::switch(ID_NOTES, LABELS[4].s(), now.show_notes));
+    out.push(kit::note(NOTES_ARE_FILES.s()));
     out.push(Item::Gap);
     STATE.with(|s| {
         let s = s.borrow();
-        out.push(s.pinned.hinted(ID_PINNED, LABELS[5], &hint_text(LimitField::Pinned)));
+        out.push(s.pinned.hinted(ID_PINNED, LABELS[5].s(), &hint_text(LimitField::Pinned)));
         out.push(kit::warn(&s.reasons[0]));
-        out.push(s.recents.hinted(ID_RECENTS_LIMIT, LABELS[6], &hint_text(LimitField::Recents)));
+        out.push(s.recents.hinted(ID_RECENTS_LIMIT, LABELS[6].s(), &hint_text(LimitField::Recents)));
         out.push(kit::warn(&s.reasons[1]));
     });
 }

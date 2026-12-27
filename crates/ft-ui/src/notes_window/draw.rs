@@ -1,6 +1,7 @@
 //! How the notes' window looks: the row at the top, the folders, the list, the note with its tool bar, and the lines at
 //! the foot.
 
+use ft_common::{tr, trf};
 use std::rc::Rc;
 
 use ft_notes_core::desk::Choice;
@@ -219,7 +220,7 @@ impl NotesView {
         let (narrow, wide) = ("\u{E923}", "\u{E922}");
         bar::row(0.0)
             .child(glass::hairline(t, 0.0).bottom_0())
-            .child(bar::chip(t, "笔记", None::<fn()>))
+            .child(bar::chip(t, tr!("笔记", "Notes"), None::<fn()>))
             .child(
                 bar::field(t, &self.search, 1, None, cx)
                     .debug_selector(|| "ft-notes-search".into())
@@ -228,7 +229,7 @@ impl NotesView {
                     }),
             )
             .child(
-                pill("ft-notes-new", "新建笔记", t, self.tell(Event::Create))
+                pill("ft-notes-new", tr!("新建笔记", "New note"), t, self.tell(Event::Create))
                     .occlude()
                     .mx(px(bar::GAP)),
             )
@@ -315,7 +316,7 @@ impl NotesView {
                     .text_color(t.secondary)
                     .hover(move |s| glass::lit(s, &t, t.hover))
                     .child(glyph(ADD, 10.0))
-                    .child("新建文件夹");
+                    .child(tr!("新建文件夹", "New folder"));
                 div().flex_none().p(px(8.0)).flex().child(new)
             }))
     }
@@ -471,7 +472,7 @@ impl NotesView {
         let name = name.map_or("", |f| f.name.as_str());
         let says = match scene.several {
             0 | 1 => shared(name),
-            n => format!("已选 {n} 条").into(),
+            n => trf!("已选 {n} 条", "{n} selected").into(),
         };
         let searches = !scene.searched.0.trim().is_empty();
         let both = searches && !matches!(scene.place, Place::All | Place::Trash);
@@ -492,11 +493,11 @@ impl NotesView {
             .when(both, |d| {
                 let (here, all) = (Event::Everywhere(false), Event::Everywhere(true));
                 let on = scene.everywhere;
-                d.child(choice("ft-search-here", "这里", !on, t, self.tell(here)))
-                    .child(choice("ft-search-all", "全部", on, t, self.tell(all)))
+                d.child(choice("ft-search-here", tr!("这里", "Here"), !on, t, self.tell(here)))
+                    .child(choice("ft-search-all", tr!("全部", "All"), on, t, self.tell(all)))
             })
             .when(scene.place == Place::Trash && count > 0, |d| {
-                d.child(pill("ft-notes-empty", "清空", t, self.tell(Event::Empty)))
+                d.child(pill("ft-notes-empty", tr!("清空", "Empty"), t, self.tell(Event::Empty)))
             });
         let (host, notes, look) = (self.host.clone(), scene.notes.clone(), *t);
         let (view, scale, several) = (cx.entity(), window.scale_factor(), scene.several);
@@ -555,8 +556,8 @@ impl NotesView {
         let pane = div().flex_1().min_w_0().h_full().flex().flex_col();
         if scene.shown.is_none() {
             // REQ-1101.
-            let nothing = div().text_color(t.secondary).child("还没有打开笔记");
-            let new = pill("ft-notes-first", "新建笔记", t, self.tell(Event::Create));
+            let nothing = div().text_color(t.secondary).child(tr!("还没有打开笔记", "No note is open"));
+            let new = pill("ft-notes-first", tr!("新建笔记", "New note"), t, self.tell(Event::Create));
             return pane
                 .items_center()
                 .justify_center()
@@ -601,10 +602,10 @@ impl NotesView {
     ) -> impl IntoElement {
         let now = self.style_shown();
         let styles = [
-            ("ft-style-body", "正文", Style::Body),
-            ("ft-style-heading", "标题", Style::Heading),
-            ("ft-style-item", "项目", Style::Item),
-            ("ft-style-todo", "待办", Style::Todo),
+            ("ft-style-body", tr!("正文", "Body"), Style::Body),
+            ("ft-style-heading", tr!("标题", "Heading"), Style::Heading),
+            ("ft-style-item", tr!("项目", "List"), Style::Item),
+            ("ft-style-todo", tr!("待办", "To-do"), Style::Todo),
         ];
         let styles = styles.map(|(id, label, style)| {
             let view = cx.entity();
@@ -646,7 +647,7 @@ impl NotesView {
             )
             .child(choice(
                 "ft-note-picture",
-                "图片",
+                tr!("图片", "Picture"),
                 false,
                 t,
                 self.tell(Event::AddPictures),
@@ -660,7 +661,7 @@ impl NotesView {
     fn trash_tools(&self, scene: &Scene, t: &Theme) -> impl IntoElement {
         let left = scene.shown.and_then(|id| self.host.row(id));
         let left = left.map_or(String::new(), |row| {
-            format!("{}，到期永久删除；不能编辑", row.time)
+            trf!("{}，到期永久删除；不能编辑", "{}, then permanently deleted; can't be edited", row.time)
         });
         div()
             .flex_none()
@@ -673,13 +674,13 @@ impl NotesView {
             .child(one_line(left).flex_1().text_color(t.secondary))
             .child(pill(
                 "ft-note-restore",
-                "恢复",
+                tr!("恢复", "Restore"),
                 t,
                 self.tell(Event::Restore),
             ))
             .child(pill(
                 "ft-note-gone",
-                "永久删除",
+                tr!("永久删除", "Delete permanently"),
                 t,
                 self.tell(Event::DeleteForGood),
             ))
@@ -770,7 +771,7 @@ fn note_row(
     };
     let (press, menu) = (view.clone(), view.clone());
     let says = match row.chosen && several > 1 {
-        true => format!("{several} 条笔记").into(),
+        true => trf!("{several} 条笔记", "{several} notes").into(),
         false => shared(&row.name),
     };
     let shape = div()

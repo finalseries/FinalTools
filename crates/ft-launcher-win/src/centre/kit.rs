@@ -40,6 +40,11 @@ impl FieldText {
         self.typed.is_some()
     }
 
+    /// Whether it holds something else than it was last shown with.
+    pub fn is_changed(&self) -> bool {
+        self.typed.as_ref().is_some_and(|t| *t != self.shown)
+    }
+
     /// The typed text, taken: the field then counts as holding what it shows, which is that text until the next
     /// [`FieldText::show`].
     pub fn take_typed(&mut self) -> Option<String> {
@@ -140,7 +145,10 @@ mod tests {
         let mut f = FieldText::new();
         f.show("7");
         let Item::Field { epoch: first, .. } = f.item(1, "") else { panic!() };
+        f.typed("7".into());
+        assert!(f.is_typed() && !f.is_changed(), "typed back");
         f.typed("12".into());
+        assert!(f.is_changed());
         f.show_unless_typed("9");
         assert_eq!(f.text(), "12", "a refresh leaves typed text alone");
         let Item::Field { epoch, value, .. } = f.item(1, "") else { panic!() };

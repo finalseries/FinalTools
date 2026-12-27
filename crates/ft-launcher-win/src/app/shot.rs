@@ -1,6 +1,7 @@
 //! Screenshot supervision. Only the worker owns the process and the monitor.
 //! The UI sends commands and handles posted replies, including the decision to
 //! resume WM_CLOSE after the child has gone.
+use ft_common::tr;
 use ft_shot_core::{
     notice::{HostNotice, Notice},
     ocr::Languages,
@@ -746,13 +747,13 @@ pub(super) fn on_reply() {
                 let (dpi, font) =
                     super::with(|a| (a.font_dpi, a.font)).unwrap_or((96, Default::default()));
                 let (title, ok) = match source {
-                    EventSource::Disable => ("停用截图与贴图", "停用"),
-                    EventSource::HostExit => ("退出 FinalTools", "退出"),
+                    EventSource::Disable => (tr!("停用截图与贴图", "Disable screenshots and pins"), tr!("停用", "Disable")),
+                    EventSource::HostExit => (tr!("退出 FinalTools", "Quit FinalTools"), tr!("退出", "Quit")),
                 };
                 let body = if hung {
-                    "截图插件没有响应，继续可能会丢失贴图和未保存的修改。确定继续吗？"
+                    tr!("截图插件没有响应，继续可能会丢失贴图和未保存的修改。确定继续吗？", "The screenshot plug-in does not respond. If you continue, pins and unsaved changes may be lost. Continue?")
                 } else {
-                    "继续会关闭所有贴图，丢失未输出的标注和未复制的修改。确定继续吗？"
+                    tr!("继续会关闭所有贴图，丢失未输出的标注和未复制的修改。确定继续吗？", "If you continue, all pins are closed, and annotations you have not exported and changes you have not copied are lost. Continue?")
                 };
                 #[cfg(feature = "desktop-tests")]
                 {

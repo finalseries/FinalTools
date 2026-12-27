@@ -2,6 +2,7 @@
 //! that is pasted stands under them as a card, by itself and out of the way of what the person writes about it. A press puts
 //! it in the box, to be read and changed; its × takes it away. The plug-in is told all of it as one text.
 
+use ft_common::{tr, trf};
 use gpui::{Div, ScrollHandle, Stateful};
 
 use super::*;
@@ -24,6 +25,12 @@ pub(super) struct Cards {
     /// More did not fit: what is said of it.
     refused: Option<&'static str>,
     scroll: ScrollHandle,
+}
+
+/// What a card with `text` says.
+fn label(text: &str) -> String {
+    let n = text.chars().filter(|c| !c.is_whitespace()).count();
+    trf!(zh: ("粘贴的文字 · {} 字", counted(n)), en: ("Pasted text · {} {}", counted(n), if n == 1 { "character" } else { "characters" }))
 }
 
 /// `12,345`.
@@ -59,7 +66,7 @@ impl Cards {
     /// Keeps `text`, unless that is too much with what is `typed`.
     pub(super) fn add(&mut self, text: String, typed: &str) {
         if !self.hold(vec![text], typed) {
-            self.refused = Some("太长了，没有放进来。");
+            self.refused = Some(tr!("太长了，没有放进来。", "Too long, so it was not added."));
         }
     }
 
@@ -72,7 +79,7 @@ impl Cards {
         }
         let long = self.all.iter().chain(&texts).map(String::len).sum::<usize>() + typed.len();
         if long > MOST || self.all.len() + texts.len() > CARDS {
-            self.refused = Some("太长了，收不成卡片，留在输入框里。");
+            self.refused = Some(tr!("太长了，收不成卡片，留在输入框里。", "Too long for a card, so it stays in the input box."));
             return false;
         }
         self.all.extend(texts);
@@ -215,7 +222,7 @@ impl InputWindow {
     /// The row of cards.
     pub(super) fn cards(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let card = |(i, text): (usize, &String)| -> Stateful<Div> {
-            let label = format!("粘贴的文字 · {} 字", counted(text.chars().filter(|c| !c.is_whitespace()).count()));
+            let label = label(text);
             let theme = *t;
             let open = cx.listener(move |this, _: &gpui::ClickEvent, window, cx| this.open_card(i, window, cx));
             let close = cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
@@ -296,6 +303,15 @@ mod tests {
         let mut none = Cards::default();
         assert!(!none.hold(vec!["x".into(); CARDS + 1], "") && none.shows(), "said where there is no card too");
         assert_eq!([0, 999, 1_240, 1_234_567].map(counted), ["0", "999", "1,240", "1,234,567"]);
+    }
+
+    #[test]
+    fn a_card_says_how_much_it_holds() {
+        let long = "字 ".repeat(1_240);
+        assert_eq!((label("\n一"), label(&long)), ("粘贴的文字 · 1 字".into(), "粘贴的文字 · 1,240 字".into()));
+        ft_common::lang::with(ft_common::lang::Lang::En, || {
+            assert_eq!((label("\na"), label(&long)), ("Pasted text · 1 character".into(), "Pasted text · 1,240 characters".into()));
+        });
     }
 
     #[test]

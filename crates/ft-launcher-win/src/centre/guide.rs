@@ -6,6 +6,8 @@
 //! While the page shows, the app is asked to look again every [`EVERY_MS`]: a combination another program let go of and
 //! a default chosen in Windows appear without a click.
 
+use ft_common::lang::Text;
+use ft_common::{tr, trf};
 use ft_prefs_core::table::{Status, Why};
 
 use super::hotkeys::{self, HotkeysNow, ID_TAKE_BACK};
@@ -24,12 +26,16 @@ const ID_STORE: Id = 8503;
 const ID_PLUGIN: Id = 8510;
 
 /// The plug-ins offered here and in the installer, which names them the same: the store's id, the name, what it does.
-pub const PLUGINS: [(&str, &str, &str); 5] = [
-    ("volume", "音量", "分别调整播放设备和每个应用的音量"),
-    ("display", "显示器亮度", "调整显示器的亮度、刷新率和 HDR"),
-    ("localsend", "LocalSend 互传", "和同一个局域网里的手机、平板、电脑互传文件"),
-    ("tinyimg", "TinyImg", "在本机压缩图片，不上传"),
-    ("imagegen", "AI 生图", "用文字生成图片，需要 ChatGPT 账号或 OpenAI API 密钥，提示词会发送给 OpenAI"),
+pub const PLUGINS: [(&str, Text, Text); 5] = [
+    ("volume", Text::new("音量", "Volume"), Text::new("分别调整播放设备和每个应用的音量", "Sets the volume of playback devices and of each app")),
+    ("display", Text::new("显示器亮度", "Display brightness"), Text::new("调整显示器的亮度、刷新率和 HDR", "Sets the brightness, refresh rate and HDR of your displays")),
+    ("localsend", Text::new("LocalSend 互传", "LocalSend transfer"), Text::new("和同一个局域网里的手机、平板、电脑互传文件", "Sends files to and from phones, tablets and computers in the same local network")),
+    ("tinyimg", Text::same("TinyImg"), Text::new("在本机压缩图片，不上传", "Compresses images on this computer, without uploading them")),
+    (
+        "imagegen",
+        Text::new("AI 生图", "AI images"),
+        Text::new("用文字生成图片，需要 ChatGPT 账号或 OpenAI API 密钥，提示词会发送给 OpenAI", "Makes images from text. Needs a ChatGPT account or an OpenAI API key; prompts are sent to OpenAI"),
+    ),
 ];
 
 /// How many of them, from the first on, are chosen at a first install.
@@ -39,24 +45,27 @@ pub const CHOSEN: usize = 4;
 pub const PINNED: usize = 3;
 
 pub mod text {
-    pub const TITLE: &str = "快速设置";
-    pub const NOTE: &str = "常用的几项是否设好，都在这里。每一项都可以不设；状态会自动更新。";
-    pub const DEFAULT: &str = "Windows 默认截图程序";
-    pub const PLUGINS: &str = "推荐插件";
-    pub const CHANGE: &str = "更改快捷键…";
-    pub const CHOOSE: &str = "在 Windows 设置中选择…";
-    pub const STORE: &str = "打开插件商店";
-    pub const DEFAULT_YES: &str = "已设好：FinalTools。";
-    pub const DEFAULT_NO: &str = "未设置：现在由其他程序截图。设好后，系统的截图按键和按钮会打开 FinalTools。";
-    pub const NOT_REGISTERED: &str = "这份 FinalTools 不是用安装程序安装的，Windows 的列表里没有它。";
-    pub const SHOT_OFF: &str = "截图与贴图已停用，启用后才有截图快捷键。";
-    pub const NO_CAPTURE: &str = "未设置：现在没有截图快捷键。";
-    pub const ALL_SET: &str = "全部设好了。";
+    use ft_common::lang::Text;
+    use ft_common::trf;
+
+    pub const TITLE: Text = Text::new("快速设置", "Quick setup");
+    pub const NOTE: Text = Text::new("常用的几项是否设好，都在这里。每一项都可以不设；状态会自动更新。", "See here whether the common things are set up. You can leave any of them unset; the status updates by itself.");
+    pub const DEFAULT: Text = Text::new("Windows 默认截图程序", "Default screenshot app in Windows");
+    pub const PLUGINS: Text = Text::new("推荐插件", "Recommended plug-ins");
+    pub const CHANGE: Text = Text::new("更改快捷键…", "Change shortcut…");
+    pub const CHOOSE: Text = Text::new("在 Windows 设置中选择…", "Choose in Windows Settings…");
+    pub const STORE: Text = Text::new("打开插件商店", "Open the plug-in store");
+    pub const DEFAULT_YES: Text = Text::new("已设好：FinalTools。", "Set up: FinalTools.");
+    pub const DEFAULT_NO: Text = Text::new("未设置：现在由其他程序截图。设好后，系统的截图按键和按钮会打开 FinalTools。", "Not set: another program takes screenshots now. Once set, Windows' screenshot keys and buttons open FinalTools.");
+    pub const NOT_REGISTERED: Text = Text::new("这份 FinalTools 不是用安装程序安装的，Windows 的列表里没有它。", "This FinalTools was not installed with the installer, so it is not in Windows' list.");
+    pub const SHOT_OFF: Text = Text::new("截图与贴图已停用，启用后才有截图快捷键。", "Screenshots and pins are disabled. The screenshot shortcut works once they are enabled.");
+    pub const NO_CAPTURE: Text = Text::new("未设置：现在没有截图快捷键。", "Not set: there is no screenshot shortcut now.");
+    pub const ALL_SET: Text = Text::new("全部设好了。", "Everything is set up.");
     pub fn set(hotkey: &str) -> String {
-        format!("已设好：{hotkey}。")
+        trf!("已设好：{hotkey}。", "Set up: {hotkey}.")
     }
     pub fn open(n: usize) -> String {
-        format!("还有 {n} 项可以设置。")
+        trf!(zh: ("还有 {n} 项可以设置。"), en: ("{} left to set up.", ft_common::lang::count(n, "thing", "things")))
     }
 }
 
@@ -115,7 +124,7 @@ fn default(view: &View) -> State {
 }
 
 pub fn plugin_name(id: &str) -> &str {
-    PLUGINS.iter().find(|(p, ..)| *p == id).map_or(id, |(_, name, _)| name)
+    PLUGINS.iter().find(|(p, ..)| *p == id).map_or(id, |(_, name, _)| name.s())
 }
 
 fn has(now: &PluginsNow, id: &str) -> bool {
@@ -155,7 +164,7 @@ pub fn said(event: &Event) -> GuideSaid {
 
 /// `said` is why 抢回 could not be switched.
 pub fn items(now: Option<&HotkeysNow>, view: Option<&View>, plugins: Option<&PluginsNow>, said: Option<&str>, out: &mut Vec<Item>) {
-    out.push(kit::note(text::NOTE));
+    out.push(kit::note(text::NOTE.s()));
     let first = out.len();
     let mut open = 0;
     let mut state = |s: State, out: &mut Vec<Item>| {
@@ -163,35 +172,35 @@ pub fn items(now: Option<&HotkeysNow>, view: Option<&View>, plugins: Option<&Plu
         out.push(s.item());
     };
     if let Some(now) = now {
-        out.push(kit::heading(hotkeys::text::SUMMON));
+        out.push(kit::heading(hotkeys::text::SUMMON.s()));
         state(summon(now), out);
         if now.take_back || matches!(now.summon.status, Status::Unavailable(Why::Taken | Why::Lost)) {
-            out.push(kit::switch(ID_TAKE_BACK, hotkeys::text::TAKE_BACK, now.take_back));
-            out.push(kit::warn(said.unwrap_or(if now.take_back && now.failed { hotkeys::text::TAKE_BACK_FAILED } else { "" })));
+            out.push(kit::switch(ID_TAKE_BACK, hotkeys::text::TAKE_BACK.s(), now.take_back));
+            out.push(kit::warn(said.unwrap_or(if now.take_back && now.failed { hotkeys::text::TAKE_BACK_FAILED.s() } else { "" })));
         }
-        out.push(kit::buttons([kit::button(ID_SUMMON, text::CHANGE)]));
+        out.push(kit::buttons([kit::button(ID_SUMMON, text::CHANGE.s())]));
     }
     if let Some(view) = view {
         out.push(kit::heading(screenshot::label(0)));
         state(capture(view), out);
-        out.push(kit::buttons([kit::button(ID_CAPTURE, text::CHANGE)]));
-        out.push(kit::heading(text::DEFAULT));
+        out.push(kit::buttons([kit::button(ID_CAPTURE, text::CHANGE.s())]));
+        out.push(kit::heading(text::DEFAULT.s()));
         state(default(view), out);
         if screenshot::default_failed() {
-            out.push(kit::warn(screenshot::default_text::FAILED));
+            out.push(kit::warn(screenshot::default_text::FAILED.s()));
         } else if view.standing.registered && !view.standing.chosen {
-            out.push(kit::note(screenshot::default_text::HOW));
+            out.push(kit::note(screenshot::default_text::HOW.s()));
         }
-        out.push(kit::buttons([kit::button(ID_DEFAULT, text::CHOOSE)]));
+        out.push(kit::buttons([kit::button(ID_DEFAULT, text::CHOOSE.s())]));
     }
     if let Some(now) = plugins {
-        out.push(kit::heading(text::PLUGINS));
+        out.push(kit::heading(text::PLUGINS.s()));
         for (i, (id, name, what)) in PLUGINS.iter().enumerate() {
-            out.push(kit::text(&format!("{name}：{what}。")));
+            out.push(kit::text(&trf!("{name}：{what}。", "{name}: {what}.")));
             let (label, can) = if has(now, id) {
                 (ft_plugin_store::text::INSTALLED_MARK.s(), false)
             } else if now.wanted.iter().any(|w| w == id) {
-                ("正在安装…", false)
+                (tr!("正在安装…", "Installing…"), false)
             } else {
                 (ft_plugin_store::text::INSTALL.s(), now.store_allowed && now.offline.is_none())
             };
@@ -200,7 +209,7 @@ pub fn items(now: Option<&HotkeysNow>, view: Option<&View>, plugins: Option<&Plu
         let line = now.line();
         let why = if !now.store_allowed { ft_plugin_store::text::STORE_OFF.s() } else { now.offline.as_deref().unwrap_or(&line) };
         out.push(kit::note(why));
-        out.push(kit::buttons([kit::button(ID_STORE, text::STORE)]));
+        out.push(kit::buttons([kit::button(ID_STORE, text::STORE.s())]));
     }
     out.insert(first, kit::text(&if open == 0 { text::ALL_SET.to_string() } else { text::open(open) }));
 }
@@ -245,14 +254,14 @@ mod tests {
     #[test]
     fn the_page_counts_what_is_not_set_and_says_how_each_stands() {
         let all = shown(&hot(held(), false), &view(true, Some(held())));
-        assert_eq!(all[1], kit::text(text::ALL_SET));
-        assert!(all.contains(&kit::text(text::DEFAULT_YES)) && all.contains(&kit::text("已设好：Ctrl+1。")));
+        assert_eq!(all[1], kit::text(text::ALL_SET.s()));
+        assert!(all.contains(&kit::text(text::DEFAULT_YES.s())) && all.contains(&kit::text("已设好：Ctrl+1。")));
         assert!(!all.iter().any(|i| matches!(i, Item::Switch { .. })), "nothing to take back");
 
         let none = shown(&hot(Status::Unavailable(Why::Taken), false), &view(false, None));
         assert_eq!(none[1], kit::text(&text::open(3)));
         assert!(none.iter().any(|i| matches!(i, Item::Switch { id: ID_TAKE_BACK, on: false, .. })));
-        assert!(none.contains(&kit::note(text::DEFAULT_NO)) && none.contains(&kit::note(text::NO_CAPTURE)));
+        assert!(none.contains(&kit::note(text::DEFAULT_NO.s())) && none.contains(&kit::note(text::NO_CAPTURE.s())));
 
         // Taken back counts as set.
         assert!(matches!(summon(&hot(Status::Unavailable(Why::Taken), true)), State::Set(_)));
@@ -274,7 +283,7 @@ mod tests {
     fn the_installer_offers_the_same_plugins() {
         let script = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../installer/FinalTools.iss")).expect("the installer script");
         for (id, name, _) in PLUGINS {
-            assert!(script.contains(&format!("'{id}'")) && script.contains(name), "{id}");
+            assert!(script.contains(&format!("'{id}'")) && script.contains(name.both()[0]), "{id}");
         }
         let at = |id: &str| script.find(&format!("'{id}'")).unwrap();
         assert!(PLUGINS.windows(2).all(|two| at(two[0].0) < at(two[1].0)));
