@@ -1,6 +1,6 @@
 //! 08-plugins, a large panel and a strip: where the input window goes for one, from the launcher's own place.
 
-use ft_common::placement::{centred_under, dragged, enlarged, launcher_left, lowered, place, Dpi, MonitorInfo, PlaceInput, PointPx, RectPx, LARGE_PANEL_SURFACE, LAUNCHER_SURFACE};
+use ft_common::placement::{centred_under, dragged, enlarged, launcher_left, lowered, place, under_strip, Dpi, MonitorInfo, PlaceInput, PointPx, RectPx, LARGE_PANEL_SURFACE, LAUNCHER_SURFACE};
 use ft_common::summon::SummonPosition;
 
 fn monitor(left: i32, width: i32, height: i32, dpi: u32) -> MonitorInfo {
@@ -61,6 +61,20 @@ fn it_is_in_the_middle_and_so_is_it_with_a_strip() {
     let low = [monitor(0, 1366, 540, 96)];
     let p = place(LAUNCHER_SURFACE, SummonPosition::PointerMonitor, at, None, &low);
     assert_eq!(centred_under(&p, 80, &low[0]), p);
+}
+
+/// A work area with room for a strip, but not for one over a window that is in the middle alone.
+#[test]
+fn a_strip_that_comes_later_does_not_move_the_row() {
+    let m = [monitor(0, 1366, 448 + 120 + 48, 96)];
+    let at = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
+    let p = place(LAUNCHER_SURFACE, SummonPosition::PointerMonitor, at, None, &m);
+    assert_eq!((p.y, p.max_height), (60, 448));
+    let y = |p: &_, at_summon, now| under_strip(p, 80, at_summon, now, &m[0]).y;
+    assert_eq!((y(&p, false, false), y(&p, false, true)), (60, 60), "it came later");
+    assert_eq!((y(&p, true, true), y(&p, true, false)), (100, 100), "it was there, and went");
+    let put = dragged(LAUNCHER_SURFACE, PointPx { x: p.x, y: p.y }, 0, &m);
+    assert_eq!((y(&put, false, false), y(&put, false, true), y(&put, true, true)), (60, 80, 80), "where the person put it");
 }
 
 #[test]

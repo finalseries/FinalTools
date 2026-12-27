@@ -184,6 +184,14 @@ pub fn lowered(p: &Placement, room: i32, m: &MonitorInfo) -> Placement {
     if y + p.max_height <= m.work.bottom { Placement { y, ..*p } } else { *p }
 }
 
+/// The window placed as `p`, on `m`, with a strip that needs `room` over it: one that was there `at_summon`, and one that is there
+/// `now`. One in the middle makes way only for a strip it was summoned with: for one that comes later it stays, and where that
+/// has no room there is none until the next summon.
+pub fn under_strip(p: &Placement, room: i32, at_summon: bool, now: bool, m: &MonitorInfo) -> Placement {
+    let at = if at_summon { centred_under(p, room, m) } else { *p };
+    if now && (at_summon || !p.centred) { lowered(&at, room, m) } else { at }
+}
+
 /// The left edge of the launcher's place on `m` when the window, enlarged from `from` to `to`, was let go with its own at `left`:
 /// the place [`enlarged`] comes to `left` from. At an edge of the work area several do; then it is the one next to `was`, where
 /// the launcher was before, so a window that was not moved leaves it there.

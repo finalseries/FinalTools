@@ -25,7 +25,7 @@ use ft_clip_win::paste::Delivered;
 use ft_clip_win::tap::{self, Brought, Tap};
 use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::chip;
-use ft_common::placement::{centred_under, enlarged, launcher_left, lowered, LARGE_PANEL_SURFACE, PIN_CELL_DIP};
+use ft_common::placement::{centred_under, enlarged, launcher_left, under_strip, LARGE_PANEL_SURFACE, PIN_CELL_DIP};
 use ft_launcher_core::placement::{pins_left, slot_rect, window_height, PlaceInput, PointPx, FOOTER_HEIGHT_DIP, INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::PIN_PLACE;
@@ -5714,13 +5714,10 @@ fn launcher_at(a: &App, p: ft_launcher_core::placement::Placement, strip: bool) 
 /// top of a monitor while a plug-in's strip stands over it.
 fn shown_at(a: &App, p: ft_launcher_core::placement::Placement) -> ft_launcher_core::placement::Placement {
     let Some(m) = a.monitors.infos.get(p.monitor) else { return p };
-    let p = launcher_at(a, p, a.strip_at_summon);
     if panel_shows(a) && a.plugins.is_large() {
-        enlarged(&p, LARGE_PANEL_SURFACE, m)
-    } else if strip::wanted(a).is_some() {
-        lowered(&p, strip::room(p.dpi), m)
+        enlarged(&launcher_at(a, p, a.strip_at_summon), LARGE_PANEL_SURFACE, m)
     } else {
-        p
+        under_strip(&p, strip::room(p.dpi), a.strip_at_summon, strip::wanted(a).is_some(), m)
     }
 }
 
