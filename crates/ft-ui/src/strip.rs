@@ -510,6 +510,10 @@ impl Render for StripWindow {
             .flex_col()
             .on_hover(cx.listener(|this, on: &bool, _, cx| {
                 this.local.pointer(*on, cx.background_executor().now());
+                if !on {
+                    // A button that goes with the pointer does not tell that it was left.
+                    this.over = None;
+                }
                 cx.notify();
             }))
             .child(content)

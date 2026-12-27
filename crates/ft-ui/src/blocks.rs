@@ -352,7 +352,7 @@ impl Scene<'_> {
         let mut d = match &n.kind {
             Kind::Hover { idle, over } => {
                 return self.node(
-                    if self.local.inside || !self.local.open.is_empty() || self.slides.dragging() { over } else { idle },
+                    if self.local.inside || !self.local.open.is_empty() || self.list_open || self.slides.dragging() { over } else { idle },
                     in_row,
                     toggled,
                 )

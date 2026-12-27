@@ -10,6 +10,7 @@ struct Fake {
     events: RefCell<Vec<StripEvent>>,
     says: RefCell<Option<Says>>,
     folds: Cell<Option<f32>>,
+    list: Cell<bool>,
 }
 
 impl StripHost for Fake {
@@ -23,7 +24,7 @@ impl StripHost for Fake {
         self.shown.borrow().clone()
     }
     fn list_open(&self) -> bool {
-        false
+        self.list.get()
     }
     fn still(&self) -> bool {
         true
@@ -64,7 +65,7 @@ fn song() -> Strip {
 
 fn host(cx: &TestAppContext, strip: Strip) -> Rc<Fake> {
     let came = cx.executor().now();
-    Rc::new(Fake { shown: RefCell::new(Some(Shown { plugin: "roon".into(), picture: None, images:Arc::default(), tint: None, strip: Arc::new(strip), came })), events: RefCell::default(), says: RefCell::default(), folds: Cell::default() })
+    Rc::new(Fake { shown: RefCell::new(Some(Shown { plugin: "roon".into(), picture: None, images:Arc::default(), tint: None, strip: Arc::new(strip), came })), events: RefCell::default(), says: RefCell::default(), folds: Cell::default(), list: Cell::default() })
 }
 
 fn strip_window<'a>(cx: &'a mut TestAppContext, host: &Rc<Fake>, width: f32) -> (gpui::Entity<StripWindow>, &'a mut VisualTestContext) {
@@ -464,6 +465,32 @@ fn cues_seek_locally_and_a_hidden_layout_has_no_timer(cx: &mut TestAppContext) {
     assert_eq!(v.read_with(cx, |v, _| v.due.as_ref().unwrap().0) - cx.executor().now(), Duration::from_secs(1));
     cx.update(|window, cx| v.update(cx, |v, _| v.suspend(window)));
     assert!(v.read_with(cx, |v, _| v.due.is_none()));
+}
+
+/// The buttons of a quiet strip of the old fields come with the pointer and go with it, but for the list they opened.
+#[gpui::test]
+fn a_quiet_strip_shows_its_buttons_under_the_pointer(cx: &mut TestAppContext) {
+    let host = host(cx, Strip { quiet: true, ..song() });
+    let (v, cx) = strip_window(cx, &host, 640.);
+    let there = |cx: &mut VisualTestContext| cx.debug_bounds("ft-strip-play").is_some();
+    let to = |x: f32, y: f32, cx: &mut VisualTestContext| {
+        cx.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
+        cx.run_until_parked();
+    };
+    to(15., 200., cx);
+    assert!(!there(cx));
+    to(150., 35., cx);
+    assert!(there(cx));
+    // Over a button the second line is its name, and the words are back once the pointer left.
+    let play = cx.debug_bounds("ft-strip-play").unwrap().center();
+    cx.simulate_mouse_move(play, None, Modifiers::none());
+    assert!(v.read_with(cx, |v, _| v.over.is_some()));
+    to(15., 200., cx);
+    assert!(!there(cx) && v.read_with(cx, |v, _| v.over.is_none()));
+    host.list.set(true);
+    v.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(there(cx), "what opened the list stays with it");
 }
 
 /// GPUI tells only that the pointer came or went. A song that changes under it, or a strip that was hidden under it and is
