@@ -195,12 +195,14 @@ fn mark_size(line: f32) -> (f32, f32) {
 /// What is drawn from the beginning as far as `to`: all of it, but for `gap` on both sides of the mark. `round`: the end meets
 /// the beginning.
 fn beside(to: f32, mark: Option<f32>, gap: f32, round: bool) -> Vec<(f32, f32)> {
+    if to <= 0.0 {
+        return Vec::new();
+    }
     let mut pieces = vec![(0.0, to)];
     for turn in [-1.0, 0.0, 1.0].into_iter().filter(|turn| round || *turn == 0.0) {
         let Some(mark) = mark.map(|m| m + turn) else { break };
         pieces = pieces.into_iter().flat_map(|(from, to): (f32, f32)| [(from, to.min(mark - gap)), (from.max(mark + gap), to)]).filter(|(from, to)| to > from).collect();
     }
-    pieces.retain(|(from, to)| to > from);
     pieces
 }
 

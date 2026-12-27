@@ -197,8 +197,14 @@ impl Confirm {
                 pictures,
                 texts: RefCell::default(),
             });
+            // From here on the window goes first, also when something below fails.
+            let dialog = Self {
+                window,
+                state,
+                trigger,
+            };
             // SAFETY: UI thread only. The allocation outlives the window.
-            let data = Rc::as_ptr(&state) as isize;
+            let data = Rc::as_ptr(&dialog.state) as isize;
             SetWindowLongPtrW(h, GWLP_USERDATA, data);
             if GetWindowLongPtrW(h, GWLP_USERDATA) != data {
                 return Err(Notice::OutOfMemory);
@@ -281,11 +287,6 @@ impl Confirm {
                 SIDE + half + BUTTON_GAP,
             )?;
 
-            let dialog = Self {
-                window,
-                state,
-                trigger,
-            };
             let _ = ShowWindow(h, SW_SHOW);
             dialog.raise();
             let _ = SetFocus(Some(cancel));
