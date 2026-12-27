@@ -71,9 +71,22 @@ fn clipped_mosaic_averages_every_edge_block_and_black_gap() {
 
 #[test]
 fn blur_matches_clamped_convolution_and_preserves_exterior() {
-    for (w, h) in [(1, 1), (5, 5), (43, 39)] {
+    for (w, h, size) in [
+        (1, 1, Thickness::MIN),
+        (5, 5, Thickness::MEDIUM),
+        (43, 39, Thickness::MEDIUM),
+        (1, 151, Thickness::MAX),
+        (513, 1, Thickness::THICK),
+        (519, 7, Thickness::MAX),
+    ] {
+        let radius = size.blur_px() as usize;
+        let n = 2 * radius + 1;
         let pitch = w + 6;
-        let base = pattern(pitch, h + 4);
+        let mut base = pattern(pitch, h + 4);
+        for pixel in base.as_chunks_mut::<4>().0 {
+            pixel[1] = 255 - pixel[1];
+            pixel[3] = pixel[2];
+        }
         let mut expected = base.clone();
         let mut output = base.clone();
         let bounds = rect(3, 2, (w + 3) as i32, (h + 2) as i32);
@@ -81,10 +94,7 @@ fn blur_matches_clamped_convolution_and_preserves_exterior() {
             pitch as u32,
             (h + 4) as u32,
             &mut output,
-            &Mark::Blur {
-                bounds,
-                size: Thickness::MEDIUM,
-            },
+            &Mark::Blur { bounds, size },
             &Font,
         )
         .unwrap();
@@ -93,11 +103,11 @@ fn blur_matches_clamped_convolution_and_preserves_exterior() {
             for y in 2..h + 2 {
                 for x in 3..w + 3 {
                     let mut sums = [0u32; 3];
-                    for i in 0..37 {
+                    for i in 0..n {
                         let (sx, sy) = if horizontal {
-                            ((x + i).saturating_sub(18).clamp(3, w + 2), y)
+                            ((x + i).saturating_sub(radius).clamp(3, w + 2), y)
                         } else {
-                            (x, (y + i).saturating_sub(18).clamp(2, h + 1))
+                            (x, (y + i).saturating_sub(radius).clamp(2, h + 1))
                         };
                         let pixel = at(&src, pitch, sx, sy);
                         for c in 0..3 {
@@ -106,7 +116,8 @@ fn blur_matches_clamped_convolution_and_preserves_exterior() {
                     }
                     let offset = 4 * (y * pitch + x);
                     expected[offset..offset + 3]
-                        .copy_from_slice(&sums.map(|s| ((s + 18) / 37) as u8));
+                        .copy_from_slice(&sums.map(|s| ((s as usize + radius) / n) as u8));
+                    expected[offset + 3] = 255;
                 }
             }
         }
