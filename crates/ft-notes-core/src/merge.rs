@@ -311,7 +311,10 @@ fn merge_order<I: Copy + Eq + Hash>(
         if let Some(above) = above.filter(|a| !of_local.contains(a) && !moved_here.contains(id)) {
             behind.insert(*id, above);
         }
-        above = Some(*id);
+        // One that the site moved stands somewhere else now, and takes nothing along.
+        if !moved_there.contains(id) {
+            above = Some(*id);
+        }
     }
     let mut own = moved_here;
     own.retain(|id| !moved_there.contains(id));
@@ -359,13 +362,28 @@ pub fn merge_folders(base: &[Folder], local: &[Folder], site: &[Folder]) -> Vec<
         folders.iter().find(|f| f.id == id)
     }
     let ids = |folders: &[Folder]| folders.iter().map(|f| f.id).collect::<Vec<_>>();
-    let has = |folders: &[Folder], id: &FolderId| find(folders, *id).is_some();
-    let kept: HashSet<FolderId> = local
-        .iter()
-        .chain(site)
+    // One that became a part of another is not deleted.
+    let has = |folders: &[Folder], id: &FolderId| {
+        let mut folders = folders.iter();
+        folders.any(|f| f.id == *id || f.also.contains(id))
+    };
+    let both = || site.iter().chain(local);
+    let mut kept: HashSet<FolderId> = both()
         .map(|f| f.id)
         .filter(|id| !has(base, id) || (has(local, id) && has(site, id)))
         .collect();
+    // One that both sides still have, but each in a folder that the other deleted: a folder of it stays.
+    let mut held: HashSet<FolderId> = both()
+        .filter(|f| kept.contains(&f.id))
+        .flat_map(|f| f.also.iter().copied().chain([f.id]))
+        .collect();
+    for folder in both().filter(|f| !f.also.is_empty()) {
+        let lost = |id: &FolderId| has(local, id) && has(site, id) && !held.contains(id);
+        if folder.also.iter().any(lost) {
+            kept.insert(folder.id);
+            held.extend(&folder.also);
+        }
+    }
     let order = merge_order(&ids(base), &ids(local), &ids(site), &kept);
 
     let mut out: Vec<Folder> = Vec::with_capacity(order.len());

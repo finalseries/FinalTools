@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use common::{ids, line, lines, picture, show};
 use ft_notes_core::edit::{Editor, Pos, Selection};
 use ft_notes_core::file::{read_folders, read_note, write_folders, write_note};
-use ft_notes_core::library::{Folder, Library, Place};
+use ft_notes_core::library::{Folder, FolderError, Library, Place};
 use ft_notes_core::merge::{merge_folders, merge_note, outlives, Version};
 use ft_notes_core::note::{Body, FolderId, Head, Line, LineId, Mark, NoteId, Style};
 
@@ -113,6 +113,17 @@ fn req_1154_what_each_side_did_to_the_lines() {
     assert_eq!(
         case(&[(1, "[ ] a")], &[(1, "[x] a")], &[(1, "- a")]),
         ["- a"]
+    );
+    // Two lines next to each other, each kept by one side: as they stood, but not when the site moved the first one.
+    let base = [(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")];
+    let local = [(1, "a"), (3, "cc"), (4, "d"), (5, "e")];
+    assert_eq!(
+        case(&base, &local, &[(1, "a"), (2, "bb"), (4, "d"), (5, "e")]),
+        ["a", "bb", "cc", "d", "e"]
+    );
+    assert_eq!(
+        case(&base, &local, &[(1, "a"), (4, "d"), (5, "e"), (2, "bb")]),
+        ["a", "cc", "d", "e", "bb"]
     );
     // Pictures go the same way.
     assert_eq!(
@@ -461,6 +472,13 @@ fn k_1123_two_folders_of_one_name_are_one() {
     assert!(!library.head(two).unwrap().with_folder);
     assert_eq!(count(&library, Place::Unfiled), 2);
 
+    // No other folder can have the id of the one that is gone, or its notes would go there.
+    let mut library = Library::new(one.clone(), vec![note(2, 7)]);
+    let taken = library.create_folder(FolderId([7; 16]), "别的");
+    assert_eq!(taken, Err(FolderError::IdTaken));
+    assert_eq!(library.folder_of(&note(2, 7)), Some(id));
+    assert!(read_folders(&write_folders(library.folders())) == Ok(one.clone()));
+
     // Nothing more happens when both have it.
     assert!(merge_folders(&one, &one, &one) == one);
     // The computer that did not know renamed the one that is gone, or has no common version any more.
@@ -501,6 +519,13 @@ fn folders_that_are_one_stay_one_whichever_side_knows_it() {
     let mut turned = one(&[folder(7, "办公")], &[four, two]);
     turned.reverse();
     assert_eq!(turned, expected);
+    // Each side made them one, but another one of them.
+    let had = [folder(4, "工作"), folder(7, "办公")];
+    let out = merge_folders(&had, &[with(4, "工作", &[7])], &[with(7, "办公", &[4])]);
+    assert_eq!(names(&out), [(7, "办公", vec![4])]);
+    // Made one here, and one of the two deleted there: the other one is still there.
+    let out = merge_folders(&had, &[with(4, "工作", &[7])], &[folder(7, "办公")]);
+    assert_eq!(names(&out), [(7, "办公", vec![])]);
     // One that is gone for both, and a chain of three.
     assert_eq!(
         one(&[with(5, "b", &[9])], &[with(4, "a", &[9])]),
@@ -537,7 +562,36 @@ fn random_folders() {
             }
             out
         };
-        let (local, site) = (side(), side());
+        let (local, site, base) = (side(), side(), side());
+        let holds = |folders: &[Folder], id: &FolderId| {
+            folders
+                .iter()
+                .filter(|f| f.id == *id || f.also.contains(id))
+                .count()
+        };
+        // With a version that both had: what both still have is there, and what one side deleted is only there as a part.
+        let out = merge_folders(&base, &local, &site);
+        assert!(
+            read_folders(&write_folders(&out)) == Ok(out.clone()),
+            "seed {seed}"
+        );
+        for id in (1..=7).map(|n| FolderId([n; 16])) {
+            let (b, l, s) = (holds(&base, &id), holds(&local, &id), holds(&site, &id));
+            match (b, l + s) {
+                (_, 2) => assert_eq!(holds(&out, &id), 1, "seed {seed}: one that both have"),
+                (_, 0) => assert_eq!(holds(&out, &id), 0, "seed {seed}"),
+                // Unless it was the last place of another one, which both still have.
+                (1, _) => {
+                    let of = |f: &&Folder| f.id == id && f.also.is_empty();
+                    let deleted = local.iter().chain(&site).any(|f| of(&f));
+                    assert!(
+                        !deleted || out.iter().all(|f| f.id != id),
+                        "seed {seed}: deleted"
+                    );
+                }
+                _ => {}
+            }
+        }
         let out = merge_folders(&[], &local, &site);
         assert!(
             read_folders(&write_folders(&out)) == Ok(out.clone()),

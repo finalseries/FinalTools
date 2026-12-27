@@ -291,7 +291,8 @@ impl Library {
     /// REQ-1125: a new folder, after the others.
     pub fn create_folder(&mut self, id: FolderId, name: &str) -> Result<(), FolderError> {
         let name = self.check_name(name, None)?;
-        if self.index(id).is_some() {
+        let taken = |f: &Folder| f.id == id || f.also.contains(&id);
+        if self.folders.iter().any(taken) {
             return Err(FolderError::IdTaken);
         }
         let also = Vec::new();
