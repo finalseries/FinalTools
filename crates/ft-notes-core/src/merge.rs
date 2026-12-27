@@ -593,12 +593,6 @@ fn with_site<I: Copy + Eq + Hash>(shared: &[I], site: &[I]) -> Vec<I> {
     let there = places(site);
     let of_both: HashSet<I> = shared.iter().copied().collect();
     let taken = moved(site, shared);
-    // What the site has between two lines that were moved together goes with them.
-    let runs = shared.chunk_by(|a, b| taken.contains(a) && taken.contains(b));
-    let runs = runs
-        .enumerate()
-        .flat_map(|(n, run)| run.iter().map(move |id| (*id, n)));
-    let run: HashMap<I, usize> = runs.collect();
     let order = places(shared);
     let mut carried: HashMap<I, Vec<I>> = HashMap::new();
     let mut stay: Vec<I> = Vec::with_capacity(site.len());
@@ -609,7 +603,9 @@ fn with_site<I: Copy + Eq + Hash>(shared: &[I], site: &[I]) -> Vec<I> {
             between.push(*id);
             continue;
         }
-        match last.filter(|last| run[last] == run[id] && order[last] < order[id]) {
+        // What the site has between two lines stays between them, also when both were moved, unless they were turned.
+        let both_taken = |last: &I| taken.contains(last) && taken.contains(id);
+        match last.filter(|last| both_taken(last) && order[last] < order[id]) {
             Some(last) => drop(carried.insert(last, std::mem::take(&mut between))),
             None => stay.append(&mut between),
         }
@@ -930,28 +926,27 @@ fn folder_name(folder: &Folder, base: &[Folder], local: &[Folder], site: &[Folde
         let was = ids.find_map(|id| find(base, id));
         was.map(|was| was.name != f.name)
     };
-    // The folder that a side has for it: the one with its id, else the one that has it, else any part, a renamed one first. One
-    // that is deleted by now does not bring its name along, unless there is no other.
-    let of = |side: &[Folder], deleted: bool| {
-        let parts = side.iter().filter(|f| match deleted {
-            false => holds(folder, f.id),
-            true => f.also.iter().any(|id| holds(folder, *id)),
-        });
-        parts
-            .min_by_key(|f| {
-                (
-                    f.id != folder.id,
-                    !holds(f, folder.id),
-                    renamed(f) != Some(true),
-                )
-            })
-            .cloned()
+    // A folder that is deleted by now does not bring its name along, unless it got that name since.
+    let deleted = |f: &Folder| !holds(folder, f.id) && renamed(f) != Some(true);
+    // The folder that a side has for it: the one with its id, else the one that has it, else any part, a renamed one first.
+    let of = |side: &[Folder]| {
+        let part = |f: &&Folder| holds(folder, f.id) || f.also.iter().any(|id| holds(folder, *id));
+        let best = |f: &&Folder| {
+            let other = f.id != folder.id;
+            (
+                other,
+                deleted(f),
+                !holds(f, folder.id),
+                renamed(f) != Some(true),
+            )
+        };
+        side.iter().filter(part).min_by_key(best).cloned()
     };
-    let both = |deleted| match (of(local, deleted), of(site, deleted)) {
+    let one = match (of(local), of(site)) {
         (Some(l), Some(s)) if renamed(&l) == Some(true) && renamed(&s) == Some(false) => Some(l),
+        (Some(l), Some(s)) if deleted(&s) && !deleted(&l) => Some(l),
         (l, s) => s.or(l),
     };
-    let one = both(false).or_else(|| both(true));
     one.map(|f| f.name).unwrap_or_default()
 }
 
