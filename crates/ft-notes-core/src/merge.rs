@@ -709,18 +709,18 @@ fn part_order(local: &[usize], site: &[usize], new: &HashSet<usize>) -> Vec<usiz
         at
     };
     let (here, there) = (at(local), at(site));
-    // Which can have been moved on both sides. These stand as on the site.
+    // Which can have been moved on both sides, and to two places. These stand as on the site.
     let old = |side: &[usize]| {
         let old = side.iter().filter(|id| !new.contains(id));
         can_be_moved(&old.copied().collect::<Vec<_>>())
     };
     let (moved_here, moved_there) = (old(local), old(site));
-    let mut fixed: Vec<bool> = vec![false; site.len()];
-    for id in 0..site.len() {
-        let twice = moved_here.contains(&id) && moved_there.contains(&id);
-        let differs = |other: usize| (here[id] < here[other]) != (there[id] < there[other]);
-        fixed[id] = new.contains(&id) || (twice && (0..site.len()).any(differs));
-    }
+    let apart = can_be_moved(&local.iter().map(|id| there[*id]).collect::<Vec<_>>());
+    let apart: HashSet<usize> = apart.into_iter().map(|at| site[at]).collect();
+    let twice =
+        |id: &usize| moved_here.contains(id) && moved_there.contains(id) && apart.contains(id);
+    let fixed = (0..site.len()).map(|id| new.contains(&id) || twice(&id));
+    let fixed: Vec<bool> = fixed.collect();
     both_turned(&here, &there, &fixed).unwrap_or_else(|| {
         let not = moved_there.union(new).copied().collect();
         site_first(local, site, &here, &there, &fixed, &not)
@@ -876,26 +876,21 @@ pub fn merge_folders(base: &[Folder], local: &[Folder], site: &[Folder]) -> Vec<
     let mut out: Vec<Folder> = Vec::with_capacity(here.len() + there.len());
     for id in there.iter().chain(only_here).copied() {
         let parts = [find(&left_there, id), find(&left_here, id)];
-        let name = match (find(local, id), find(site, id)) {
-            (Some(l), Some(s)) => pick(find(base, id).map(|b| b.name), l.name, s.name),
-            (Some(one), None) | (None, Some(one)) => one.name,
-            // Both sides had made it a part of a folder that is deleted.
-            (None, None) => parts
-                .iter()
-                .flatten()
-                .next()
-                .map_or_else(String::new, |f| f.name.clone()),
-        };
         let also = parts.into_iter().flatten().flat_map(|f| f.also).collect();
+        let name = String::new();
         out.push(Folder { id, name, also });
     }
     // An id that only stands for a deleted folder gives way to a folder's own.
     let own = |folders: &[Folder], id| folders.iter().any(|f| f.id == id);
-    let mut out = join(out, |id| match (own(site, id), own(local, id)) {
+    let mut out = join_ids(out, |id| match (own(site, id), own(local, id)) {
         (true, _) => 0,
         (_, true) => 1,
         _ => 2,
     });
+    for folder in &mut out {
+        folder.name = folder_name(folder, base, local, site);
+    }
+    let mut out = join_names(out);
     // As with the lines, the order is that of those that are left. One that became a part of another says where that one is.
     let whole = out
         .iter()
@@ -919,12 +914,52 @@ pub fn merge_folders(base: &[Folder], local: &[Folder], site: &[Folder]) -> Vec<
     out
 }
 
-/// Makes one of the folders that one side made one already, and then of those that have one name. What each folder is comes
-/// first: a name can be another folder's by now. The one with the lowest `rank` is the one that stays.
-fn join(folders: Vec<Folder>, rank: impl Fn(FolderId) -> u8) -> Vec<Folder> {
+/// The name of a folder with all its ids: the one that a side gave it, the site's when both did.
+fn folder_name(folder: &Folder, base: &[Folder], local: &[Folder], site: &[Folder]) -> String {
+    let holds = |f: &Folder, id: FolderId| f.id == id || f.also.contains(&id);
+    let find = |folders: &[Folder], id: FolderId| {
+        let own = folders.iter().find(|f| f.id == id);
+        own.or(folders.iter().find(|f| holds(f, id))).cloned()
+    };
+    // Whether the side renamed it. `None` when it was not there before. A new one that others were made parts of was called what
+    // they were: folders become one by their name.
+    let renamed = |f: &Folder| {
+        let (parts, deleted): (Vec<FolderId>, Vec<FolderId>) =
+            f.also.iter().partition(|id| holds(folder, **id));
+        let mut ids = [f.id].into_iter().chain(parts).chain(deleted);
+        let was = ids.find_map(|id| find(base, id));
+        was.map(|was| was.name != f.name)
+    };
+    // The folder that a side has for it: the one with its id, else the one that has it, else any part, a renamed one first. One
+    // that is deleted by now does not bring its name along, unless there is no other.
+    let of = |side: &[Folder], deleted: bool| {
+        let parts = side.iter().filter(|f| match deleted {
+            false => holds(folder, f.id),
+            true => f.also.iter().any(|id| holds(folder, *id)),
+        });
+        parts
+            .min_by_key(|f| {
+                (
+                    f.id != folder.id,
+                    !holds(f, folder.id),
+                    renamed(f) != Some(true),
+                )
+            })
+            .cloned()
+    };
+    let both = |deleted| match (of(local, deleted), of(site, deleted)) {
+        (Some(l), Some(s)) if renamed(&l) == Some(true) && renamed(&s) == Some(false) => Some(l),
+        (l, s) => s.or(l),
+    };
+    let one = both(false).or_else(|| both(true));
+    one.map(|f| f.name).unwrap_or_default()
+}
+
+/// Makes one of the folders that one side made one already. The one with the lowest `rank` is the one that stays.
+fn join_ids(folders: Vec<Folder>, rank: impl Fn(FolderId) -> u8) -> Vec<Folder> {
     let places = folders.iter().enumerate().map(|(at, f)| (f.id, at));
     let places: HashMap<FolderId, usize> = places.collect();
-    // By rank, each in its order: the first of those that become one keeps its id and its name.
+    // By rank, each in its order: the first of those that become one keeps its id.
     let mut folders = folders;
     let first = |f: &Folder| (rank(f.id), places[&f.id]);
     folders.sort_by_key(first);
@@ -945,9 +980,14 @@ fn join(folders: Vec<Folder>, rank: impl Fn(FolderId) -> u8) -> Vec<Folder> {
         out.push(folder);
     }
     out.sort_by_key(first);
+    out
+}
 
-    let mut named: Vec<Folder> = Vec::with_capacity(out.len());
-    for folder in out {
+/// Makes one of the folders that have one name: the first of them. That comes after what each folder is, as a name can be another
+/// folder's by now.
+fn join_names(folders: Vec<Folder>) -> Vec<Folder> {
+    let mut named: Vec<Folder> = Vec::with_capacity(folders.len());
+    for folder in folders {
         let name = folder.name.to_lowercase();
         match named.iter_mut().find(|f| f.name.to_lowercase() == name) {
             Some(one) => absorb(one, folder),

@@ -182,6 +182,11 @@ fn req_1154_what_each_side_did_to_the_lines() {
     let less = [(4, "d"), (5, "e"), (1, "a"), (2, "b"), (3, "c")];
     assert_eq!(case(&base_5, &more, &less), ["d", "e", "a", "c", "b"]);
     assert_eq!(case(&base_5, &less, &more), ["d", "e", "a", "c", "b"]);
+    let base_4 = [(1, "a"), (2, "b"), (3, "c"), (4, "d")];
+    let more = [(4, "d"), (2, "b"), (1, "a"), (3, "c")];
+    let less = [(2, "b"), (1, "a"), (3, "c"), (4, "d")];
+    assert_eq!(case(&base_4, &more, &less), ["d", "b", "a", "c"]);
+    assert_eq!(case(&base_4, &less, &more), ["d", "b", "a", "c"]);
     // Two lines, each moved to the front on one side: both are.
     let other = [(4, "d"), (1, "a"), (2, "b"), (3, "c")];
     assert_eq!(case(&base, &first, &other), ["d", "c", "a", "b"]);
@@ -829,7 +834,12 @@ fn k_1123_two_folders_of_one_name_are_one() {
     // The computer that did not know renamed the one that is gone, or has no common version any more.
     let mine = [folder(7, "办公")];
     let had = [folder(7, "工作")];
-    assert_eq!(names(&merge_folders(&had, &mine, &one)), names(&one));
+    let renamed = [(4, "办公", vec![7])];
+    assert_eq!(names(&merge_folders(&had, &mine, &one)), renamed);
+    assert_eq!(
+        names(&merge_folders(&had, &one, &mine)),
+        [(7, "办公", vec![4])]
+    );
     assert_eq!(names(&merge_folders(&[], &had, &one)), names(&one));
     assert_eq!(names(&merge_folders(&[], &mine, &one)), names(&one));
 }
@@ -898,7 +908,7 @@ fn folders_that_are_one_stay_one_whichever_side_knows_it() {
     let site = [with(1, "甲", &[8]), with(4, "丁", &[2, 9]), folder(6, "乙")];
     assert_eq!(
         names(&merge_folders(&had, &local, &site)),
-        [(1, "甲", vec![2, 3, 5, 8, 9]), (6, "乙", vec![])]
+        [(1, "戊", vec![2, 3, 5, 8, 9]), (6, "乙", vec![])]
     );
     // One that was moved here and made a part of another there: that one is moved.
     let had = [folder(7, "a"), folder(9, "b")];
@@ -908,6 +918,18 @@ fn folders_that_are_one_stay_one_whichever_side_knows_it() {
         &[with(4, "a", &[7]), folder(9, "b")],
     );
     assert_eq!(names(&out), [(9, "b", vec![]), (4, "a", vec![7])]);
+    // Renamed here, and made a part of another there: that one has the new name, and a new folder with the old name is another.
+    let had = [folder(1, "工作")];
+    let here = [folder(1, "专案"), folder(3, "工作")];
+    let there = [with(2, "工作", &[1])];
+    for (local, site, id) in [(&here[..], &there[..], 2), (&there[..], &here[..], 1)] {
+        let out = merge_folders(&had, local, site);
+        let mut out = names(&out);
+        out.sort();
+        let mut expected = [(id, "专案", vec![3 - id]), (3, "工作", vec![])];
+        expected.sort();
+        assert_eq!(out, expected);
+    }
     // A new folder of one name on both sides stands where the site has it.
     let had = [folder(1, "a")];
     let first = [folder(7, "x"), folder(1, "a")];
@@ -1018,6 +1040,7 @@ fn random_folders() {
 /// computer's and before what a deleted one left, and nothing else becomes one but what has one name.
 #[test]
 fn random_folders_by_the_rule() {
+    let mut renamed = 0;
     for seed in 1..=40_000u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut side = || {
@@ -1066,16 +1089,11 @@ fn random_folders_by_the_rule() {
             (_, true) => 1,
             _ => 2,
         };
-        // The names that the folder of a group can have: those of its best ids.
+        // The names that the folder of a group can have: those its parts have on a side.
         let names = |group: &[FolderId]| -> HashSet<String> {
-            let best = group.iter().map(rank).min().unwrap();
-            let ids = group.iter().filter(|id| rank(id) == best);
-            let both = || site.iter().chain(&local);
-            ids.flat_map(|id| {
-                both().filter(move |f| if best < 2 { f.id == *id } else { holds(f, id) })
-            })
-            .map(|f| f.name.clone())
-            .collect()
+            let parts = site.iter().chain(&local);
+            let parts = parts.filter(|f| group.iter().any(|id| holds(f, id)));
+            parts.map(|f| f.name.clone()).collect()
         };
         let out = merge_folders(&base, &local, &site);
         let mut count = 0;
@@ -1088,6 +1106,27 @@ fn random_folders_by_the_rule() {
             assert!(ids == of_f, "seed {seed}: whole groups only");
             let best = ids.iter().map(rank).min();
             assert_eq!(best, Some(rank(&f.id)), "seed {seed}: which one stays");
+            // One folder on each side and before: it has the name that one side gave it, the site's when both did.
+            let one = |folders: &[Folder]| {
+                let of = folders.iter().filter(|x| ids.iter().any(|id| holds(x, id)));
+                let of: Vec<Folder> = of.cloned().collect();
+                (of.len() == 1).then(|| of[0].clone())
+            };
+            let same = |x: &Folder| ids.contains(&x.id);
+            if let (1, Some(was), Some(here), Some(there)) =
+                (parts.len(), one(&base), one(&local), one(&site))
+            {
+                // A new id, or one that was that folder's: not one that was another folder's.
+                let known = |x: &Folder| holds(&was, &x.id) || !has(&base, &x.id);
+                if same(&here) && same(&there) && known(&here) && known(&there) {
+                    let name = match there.name == was.name {
+                        true => &here.name,
+                        false => &there.name,
+                    };
+                    assert_eq!(&f.name, name, "seed {seed}: the new name");
+                    renamed += usize::from(there.name == was.name && f.name != was.name);
+                }
+            }
             for part in parts {
                 assert!(
                     names(part).contains(&f.name),
@@ -1132,6 +1171,7 @@ fn random_folders_by_the_rule() {
         }
         assert_eq!(count, groups.len(), "seed {seed}: every group once");
     }
+    assert!(renamed > 500, "{renamed} were renamed here only");
 }
 
 // ---- The files ----
@@ -1307,6 +1347,8 @@ fn check(base: &[Line], local: &[Line], site: &[Line], out: &[Line], moves: bool
     if !moves {
         assert_eq!(of(out, base), of(base, out), "the order there was");
     }
+    let ids = |lines: &[Line]| lines.iter().map(|l| l.id).collect::<Vec<_>>();
+    assert!(!askew(&ids(out), [&ids(local), &ids(site)]), "askew");
     for (side, other) in [(local, site), (site, local)] {
         for line in side {
             let old = find(base, line.id);
@@ -1344,8 +1386,6 @@ fn check(base: &[Line], local: &[Line], site: &[Line], out: &[Line], moves: bool
             ids.into_iter().filter(there).collect()
         };
         let as_before = |side| left(of(base, side)) == left(of(side, base));
-        let ids = |lines: &[Line]| lines.iter().map(|l| l.id).collect::<Vec<_>>();
-        assert!(!askew(&ids(out), [&ids(local), &ids(site)]), "askew");
         let agree = left(of(local, site)) == left(of(site, local));
         if agree || (!base.is_empty() && as_before(local) && as_before(site)) {
             assert_eq!(of(out, side), of(side, out), "the order of a side");
@@ -1401,7 +1441,8 @@ fn random(seed: u64) {
     let one = both(&base, &b, &a);
     check(&base, &b, &a, &one, moves);
     // The same without a version that both had: nothing is known to be deleted.
-    let every = both(&[], &b, &a);
+    let of = |lines| Version::new(&h, lines);
+    let every = merge_note(None, of(&b), of(&a), &[], &mut ids(20_000_000)).1;
     check(&[], &b, &a, &every, moves);
     // Then a third computer comes, that has seen neither, and the first one goes on meanwhile.
     let c = edited(&base, &mut rng, 3, moves);
@@ -1740,24 +1781,24 @@ fn random_rivals_are_the_same_from_both_sides() {
             places.sort();
             let can_be = places.iter().enumerate().all(|(n, place)| n == *place);
             // How many lines can stay as they were on a side, without one of them.
-            let stay = |side: &[Line], without: Option<LineId>| {
-                let ids = order(side, &base).into_iter();
+            let stay = |base: &[Line], side: &[Line], without: Option<LineId>| {
+                let ids = order(side, base).into_iter();
                 let ids = ids.filter(|id| both.contains(id) && Some(*id) != without);
                 let mut runs: Vec<(LineId, usize)> = Vec::new();
                 for y in ids {
                     let before = runs
                         .iter()
-                        .filter(|(x, _)| before(&base, *x, y) == Some(true));
+                        .filter(|(x, _)| before(base, *x, y) == Some(true));
                     let run = before.map(|(_, run)| *run).max().unwrap_or(0) + 1;
                     runs.push((y, run));
                 }
                 runs.into_iter().map(|(_, run)| run).max().unwrap_or(0)
             };
-            let moved = |side: &[Line], id| stay(side, Some(id)) == stay(side, None);
-            let once = !both.iter().any(|x| {
-                let differs = |y: &LineId| y != x && ways(*x, *y).1 != ways(*x, *y).2;
-                both.iter().any(differs) && moved(&a, *x) && moved(&b, *x)
-            });
+            let moved = |base: &[Line], side: &[Line], id| {
+                stay(base, side, Some(id)) == stay(base, side, None)
+            };
+            let twice = |x| moved(&base, &a, x) && moved(&base, &b, x) && moved(&b, &a, x);
+            let once = !both.iter().any(|x| twice(*x));
             for (n, y) in both.iter().enumerate() {
                 for x in &both[..n] {
                     let (was, here, there) = ways(*x, *y);

@@ -38,6 +38,7 @@ changed in different ways is the site's, but words are never dropped for it.
 | 最近删除 | a note whose lines were changed on the other side does not go there. One that went with its folder (`with_folder`) does not either when the other side had moved it (REQ-1157). To another id of the same folder (`also`) is no move |
 | Deleted for good | `outlives` says whether the other version stays |
 | Folders of one name | one folder: the site's. It keeps the ids of the others in `also`, because a computer that was away may still write notes with them |
+| A folder that one side renamed and the other made a part of another one of the old name | one folder with the new name. When both renamed it: the site's name |
 | A folder that was joined on one side and deleted on the other | each id is looked at alone. Those that were not deleted stay one folder |
 
 `merge` gives the same result for the same three versions, but for the ids of new lines. So the result is kept on the disk
