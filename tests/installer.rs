@@ -238,6 +238,10 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     std::fs::write(&choices, &waiting).unwrap();
     install_with(&setup_next, &app, &tmp.join("setup-language-waits.log"), &["/PLUGINS=tinyimg", "/LANG=zh_cn"]);
     assert_eq!(chosen().unwrap(), [&["plugin\ttinyimg", "language\ten"][..], &hotkeys].concat());
+    // FinalTools takes a file with a byte order mark too.
+    std::fs::write(&choices, "\u{feff}language\ten\r\nplugin\timagegen\r\n").unwrap();
+    install_with(&setup_next, &app, &tmp.join("setup-language-mark.log"), &["/PLUGINS=tinyimg", "/LANG=zh_cn"]);
+    assert_eq!(chosen().unwrap(), ["plugin\ttinyimg", "language\ten"], "behind the mark");
     std::fs::write(&choices, waiting.replace("language\ten\r\n", "")).unwrap();
     let told = tmp.join("told 安装.txt");
     let told_arg = format!("/TOLD={}", told.display());

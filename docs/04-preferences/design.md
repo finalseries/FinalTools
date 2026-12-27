@@ -1391,7 +1391,7 @@ behaves*? Then it is a setting.
 | --- | --- | --- |
 | The texts | `ft_common::lang` | `Text::new(zh, en)` for a text with a name, `tr!` and `trf!` where it is used. Both languages stand side by side in the source; there is no file of translations |
 | The setting | `ft_prefs_core::prefs::UiLanguage` | `language` in `preferences.json`: `system` (the default), `zh-CN` or `en` |
-| What Windows shows | `ft-launcher-win/src/language.rs` | `GetUserPreferredUILanguages`, read once: a Windows that changes its language signs the person out |
+| What Windows shows | `ft-launcher-win/src/language.rs` | `GetUserDefaultUILanguage`, which Setup asks too, read once: a Windows that changes its language signs the person out |
 | The change | `language_sync` in `ft-launcher-win/src/app.rs` | Called where the settings are applied, so an import and 恢复默认 change it as the row on 常规 does |
 | The check | `crates/ft-common/tests/texts.rs` | Reads the sources: a text in one language only, or Chinese left in the English, fails |
 

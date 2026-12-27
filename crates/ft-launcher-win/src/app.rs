@@ -1071,9 +1071,11 @@ fn apply_prefs(p: Prefs) {
     });
     let (verbose, look) = (p.verbose_log, p.pin_look);
     with(|a| a.prefs = p);
-    language_sync();
+    // A change of the language brings the look along.
+    if !language_sync() {
+        dispatch(Event::PinLookChanged(look));
+    }
     pr9::prefs_changed(verbose);
-    dispatch(Event::PinLookChanged(look));
     // 04's REQ-425: the disabled entries as the file now holds them.
     if with(|a| *a.session.disabled_entries() != disabled).unwrap_or(false) {
         dispatch(Event::DisabledEntries(disabled));
@@ -1111,11 +1113,11 @@ fn apply_prefs(p: Prefs) {
 
 /// The interface goes over to the language the settings ask for (04's REQ-442), every window that is open too. This
 /// thread is the one that makes the change, so nothing it has put together before is half in either; what a window
-/// keeps of it is written again here, or goes.
-fn language_sync() {
-    let Some((wanted, look)) = with(|a| (a.prefs.language, a.prefs.pin_look)) else { return };
+/// keeps of it is written again here, or goes. False when it is in that language already.
+fn language_sync() -> bool {
+    let Some((wanted, look)) = with(|a| (a.prefs.language, a.prefs.pin_look)) else { return false };
     if !crate::language::apply(wanted) {
-        return;
+        return false;
     }
     let now = lang::current();
     log(&format!("language: {now:?}"));
@@ -1132,6 +1134,7 @@ fn language_sync() {
     gui::refresh();
     hgui::refresh();
     write_test_state();
+    true
 }
 
 /// 04's 停用的条目 as the session takes them.

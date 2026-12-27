@@ -24,10 +24,11 @@ pub enum Lang {
 }
 
 impl Lang {
-    /// The one 跟随系统 gives where Windows shows itself in `tag`, a language name as `zh-TW` or `en-US`: Simplified
-    /// Chinese for any Chinese, English for every other.
-    pub fn of_windows(tag: &str) -> Lang {
-        if tag.split(['-', '_']).next().is_some_and(|l| l.eq_ignore_ascii_case("zh")) { Lang::Zh } else { Lang::En }
+    /// The one 跟随系统 gives where Windows shows itself in `language`, a language identifier: Simplified Chinese for any
+    /// Chinese, English for every other.
+    pub fn of_windows(language: u16) -> Lang {
+        // Its low ten bits are the language, the rest say where it is spoken: LANG_CHINESE.
+        if language & 0x3ff == 0x04 { Lang::Zh } else { Lang::En }
     }
 }
 
@@ -316,8 +317,9 @@ mod tests {
     /// 04's K-442.
     #[test]
     fn any_chinese_windows_gives_simplified_chinese_and_every_other_english() {
-        for (tag, lang) in [("en-US", Lang::En), ("zh-CN", Lang::Zh), ("zh-TW", Lang::Zh), ("zh-Hant-HK", Lang::Zh), ("ZH", Lang::Zh), ("ja-JP", Lang::En), ("zha", Lang::En), ("", Lang::En)] {
-            assert_eq!(Lang::of_windows(tag), lang, "{tag}");
+        // English, Simplified Chinese, Singapore's, Taiwan's, Hong Kong's and Macao's, Japanese; one without a number of its own.
+        for (id, lang) in [(0x0409, Lang::En), (0x0804, Lang::Zh), (0x1004, Lang::Zh), (0x0404, Lang::Zh), (0x0c04, Lang::Zh), (0x1404, Lang::Zh), (0x0411, Lang::En), (0x0c00, Lang::En)] {
+            assert_eq!(Lang::of_windows(id), lang, "{id:04x}");
         }
     }
 

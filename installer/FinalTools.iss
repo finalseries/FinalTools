@@ -325,6 +325,8 @@ function LanguageSet: String;
 var
   Folder, Text: String;
   Read: AnsiString;
+  Lines: TArrayOfString;
+  I: Integer;
 begin
   Result := LanguageFound;
   if Result <> '' then
@@ -334,14 +336,12 @@ begin
   else
     Folder := DataRootFor(AppFolder);
   Folder := AddBackslash(Folder) + 'launcher\';
-  if LoadStringFromFile(Folder + 'setup-choices.txt', Read) then
-  begin
-    Text := #10 + String(Read);
-    if Pos(#10 + 'language' + #9 + ENGLISH_SET, Text) > 0 then
-      Result := ENGLISH
-    else if Pos(#10 + 'language' + #9 + CHINESE_SET, Text) > 0 then
-      Result := CHINESE;
-  end;
+  if LoadStringsFromFile(Folder + 'setup-choices.txt', Lines) then
+    for I := 0 to GetArrayLength(Lines) - 1 do
+      if Lines[I] = 'language' + #9 + ENGLISH_SET then
+        Result := ENGLISH
+      else if Lines[I] = 'language' + #9 + CHINESE_SET then
+        Result := CHINESE;
   if (Result = '') and LoadStringFromFile(Folder + 'preferences.json', Read) then
   begin
     Text := String(Read);
@@ -1578,12 +1578,13 @@ begin
     Result := MsgBox(Said('DeleteData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
 end;
 
+{ Where the second run cannot be started, this one goes on, in the language it was installed in. }
 function InitializeUninstall: Boolean;
 begin
   Result := UninstallSilent or (Language = ActiveLanguage);
   if not Result then
     if SayInOther('ConfirmUninstall', MB_YESNO or MB_ICONQUESTION or MB_DEFBUTTON2) = IDYES then
-      StartAgain(ExpandConstant('{uninstallexe}'), '/secondphase=/firstphasewnd=/initprocwnd=/asked=', '/SILENT /ASKED=1');
+      Result := not StartAgain(ExpandConstant('{uninstallexe}'), '/secondphase=/firstphasewnd=/initprocwnd=/asked=', '/SILENT /ASKED=1');
 end;
 
 procedure InitializeUninstallProgressForm;
@@ -1595,6 +1596,15 @@ begin
   UninstallProgressForm.PageDescriptionLabel.Caption := '';
   UninstallProgressForm.StatusLabel.Caption := Said('Uninstalling');
   UninstallProgressForm.CancelButton.Caption := Said('UninstallCancel');
+end;
+
+{ Whether a file Setup put in place is still there. }
+function FilesLeft: Boolean;
+var
+  App: String;
+begin
+  App := ExpandConstant('{app}\');
+  Result := FileExists(App + 'finaltools.exe') or FileExists(App + 'ft-screenshot.exe') or FileExists(App + 'LICENSE-APACHE') or FileExists(App + 'NOTICE');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -1610,7 +1620,7 @@ begin
       end;
     usDone:
       if AskedInOther then
-        if FileExists(ExpandConstant('{app}\finaltools.exe')) then
+        if FilesLeft then
           SayInOther('UninstalledMost', MB_OK or MB_ICONINFORMATION)
         else
           SayInOther('Uninstalled', MB_OK or MB_ICONINFORMATION);
