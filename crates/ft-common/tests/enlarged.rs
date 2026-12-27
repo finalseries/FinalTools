@@ -1,6 +1,6 @@
 //! 08-plugins, a large panel and a strip: where the input window goes for one, from the launcher's own place.
 
-use ft_common::placement::{centred_under, dragged, enlarged, launcher_left, lowered, place, under_strip, Dpi, MonitorInfo, PlaceInput, PointPx, RectPx, LARGE_PANEL_SURFACE, LAUNCHER_SURFACE};
+use ft_common::placement::{centred_under, dragged, enlarged, launcher_corner, lowered, place, under_strip, Dpi, MonitorInfo, PlaceInput, PointPx, RectPx, LARGE_PANEL_SURFACE, LAUNCHER_SURFACE};
 use ft_common::summon::SummonPosition;
 
 fn monitor(left: i32, width: i32, height: i32, dpi: u32) -> MonitorInfo {
@@ -9,13 +9,14 @@ fn monitor(left: i32, width: i32, height: i32, dpi: u32) -> MonitorInfo {
 }
 
 #[test]
-fn it_grows_around_the_launcher_and_down() {
+fn it_grows_around_the_launcher_and_stays_in_the_middle() {
     for (width, height, dpi) in [(1920, 1080, 96), (2560, 1440, 144), (3840, 2160, 192)] {
         let m = [monitor(0, width, height, dpi)];
         let p = place(LAUNCHER_SURFACE, SummonPosition::PrimaryMonitor, PlaceInput { pointer_monitor: 0, foreground_monitor: 0 }, None, &m);
         let large = enlarged(&p, LARGE_PANEL_SURFACE, &m[0]);
         assert_eq!((large.width, large.max_height), (Dpi(dpi).px(980), Dpi(dpi).px(640)), "{width}");
-        assert_eq!(large.y, p.y, "the input row stays where the person types");
+        let (over, under) = (large.y - m[0].work.top, m[0].work.bottom - large.y - large.max_height);
+        assert!((over - under).abs() <= 1, "{over} over it, {under} under it");
         assert_eq!(large.x + large.width / 2, p.x + p.width / 2);
     }
 }
@@ -28,7 +29,7 @@ fn it_stays_in_the_work_area_and_is_never_smaller() {
             let p = dragged(LAUNCHER_SURFACE, PointPx { x: at.0, y: at.1 }, i, &m);
             let large = enlarged(&p, LARGE_PANEL_SURFACE, m_i);
             assert!(large.x >= m_i.work.left && large.x + large.width <= m_i.work.right, "{i} {at:?} {large:?}");
-            assert!(large.y == p.y && large.y + large.max_height <= m_i.work.bottom, "{i} {at:?} {large:?}");
+            assert!(large.y >= m_i.work.top && large.y + large.max_height <= m_i.work.bottom, "{i} {at:?} {large:?}");
             assert!(large.width >= p.width && large.max_height >= p.max_height, "{i} {at:?} {large:?}");
             // As many lines as its height has room for, and not one more.
             let high = |lines| m_i.dpi.px(LARGE_PANEL_SURFACE.height_dip(lines));
@@ -36,6 +37,7 @@ fn it_stays_in_the_work_area_and_is_never_smaller() {
             assert!(large.max_lines == LARGE_PANEL_SURFACE.max_lines || high(large.max_lines + 1) > large.max_height, "{i} {at:?} {large:?}");
             // It covers the launcher's place, which is where it comes from and goes back to.
             assert!(large.x <= p.x && large.x + large.width >= p.x + p.width, "{i} {at:?} {large:?}");
+            assert!(large.y <= p.y && large.y + large.max_height >= p.y + p.max_height, "{i} {at:?} {large:?}");
         }
     }
 }
@@ -94,20 +96,32 @@ fn it_goes_down_for_a_strip_only_at_the_top_and_keeps_its_height() {
 
 #[test]
 fn dragged_it_stays_where_it_was_let_go() {
-    let m = [monitor(0, 1920, 1080, 96), monitor(1920, 1366, 768, 144), monitor(3286, 700, 460, 96)];
-    let back = |x: i32, i: usize| enlarged(&dragged(LAUNCHER_SURFACE, PointPx { x, y: 100 }, i, &m), LARGE_PANEL_SURFACE, &m[i]);
+    let m = [monitor(0, 1920, 1080, 96), monitor(1920, 1366, 768, 144), monitor(3286, 700, 460, 96), monitor(3986, 1366, 768, 96)];
+    let small = |x: i32, y: i32, i: usize| dragged(LAUNCHER_SURFACE, PointPx { x, y }, i, &m);
+    let back = |at: PointPx, i: usize| enlarged(&small(at.x, at.y, i), LARGE_PANEL_SURFACE, &m[i]);
+    let corner = |at, was, i: usize| launcher_corner(at, was, LAUNCHER_SURFACE, LARGE_PANEL_SURFACE, &m[i]);
     for (i, m_i) in m.iter().enumerate() {
-        let last = m_i.work.right - back(m_i.work.left, i).width;
-        // The launcher was at the left edge, in the middle, at the right edge or on another monitor.
-        for was in [m_i.work.left, (m_i.work.left + m_i.work.right) / 2, m_i.work.right - 640, -5000, 9000] {
-            for left in (m_i.work.left - 50..m_i.work.right).step_by(7).chain([last - 1, last, last + 1]) {
-                let x = launcher_left(left, was, LAUNCHER_SURFACE, LARGE_PANEL_SURFACE, m_i);
-                assert_eq!(back(x, i).x, left.clamp(m_i.work.left, last), "{i} {was} {left}");
+        let (work, large) = (m_i.work, back(PointPx { x: 0, y: 0 }, i));
+        let last = PointPx { x: work.right - large.width, y: work.bottom - large.max_height };
+        // The launcher was at an edge, in the middle or on another monitor.
+        for (x, y) in [(work.left, work.top), ((work.left + work.right) / 2, work.bottom / 2), (work.right - 640, work.bottom - 448), (-5000, -5000), (9000, 9000)] {
+            let was = PointPx { x, y };
+            for x in (work.left - 50..work.right).step_by(7).chain([last.x - 1, last.x, last.x + 1]) {
+                let at = back(corner(PointPx { x, y: last.y }, was, i), i);
+                assert_eq!((at.x, at.y), (x.clamp(work.left, last.x), last.y), "{i} {was:?} {x}");
+            }
+            for y in (work.top - 50..work.bottom).step_by(7).chain([last.y - 1, last.y, last.y + 1]) {
+                let at = back(corner(PointPx { x: last.x, y }, was, i), i);
+                assert_eq!((at.x, at.y), (last.x, y.clamp(work.top, last.y)), "{i} {was:?} {y}");
             }
         }
-        // Not moved, or only up and down: the launcher stays in its own place, at an edge too.
-        for x in m_i.work.left..=m_i.work.right - dragged(LAUNCHER_SURFACE, PointPx { x: 0, y: 0 }, i, &m).width {
-            assert_eq!(launcher_left(back(x, i).x, x, LAUNCHER_SURFACE, LARGE_PANEL_SURFACE, m_i), x);
+        // Not moved: the launcher stays in its own place, at an edge too.
+        let p = small(0, 0, i);
+        for x in (work.left..=work.right - p.width).step_by(3).chain([work.right - p.width]) {
+            for y in (work.top..=work.bottom - p.max_height).step_by(11).chain([work.bottom - p.max_height]) {
+                let (was, at) = (PointPx { x, y }, back(PointPx { x, y }, i));
+                assert_eq!(corner(PointPx { x: at.x, y: at.y }, was, i), was, "{i}");
+            }
         }
     }
 }

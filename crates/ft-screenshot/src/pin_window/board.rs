@@ -480,6 +480,16 @@ impl PinBoard {
             .update(*self.pins.get(id).unwrap(), self.layout.as_ref().unwrap())
     }
 
+    fn ask_to_close(&self, count: u32, trigger: u64) -> Result<Confirm, Notice> {
+        let mut ids: Vec<_> = self.entries.keys().copied().collect();
+        // The newest first, as they are listed.
+        ids.sort_unstable_by_key(|&id| std::cmp::Reverse(id));
+        let images = ids.iter().map(|id| self.entries[id].window.image());
+        let manager = self.manager.as_ref().map(Manager::hwnd);
+        let over = manager.filter(|h| h.0 as u64 == trigger);
+        Confirm::open(count, images, over, trigger)
+    }
+
     pub fn handle_run(&mut self, action: Action, trigger_window: u64, overlay_active: bool) {
         let effect = match action {
             Action::ManagePins if !overlay_active => return self.open_manager(trigger_window),
@@ -491,7 +501,7 @@ impl PinBoard {
             PinEffect::Hide(ids) => self.hide(&ids),
             PinEffect::Show(ids) => self.show(ids, PinWindow::show),
             PinEffect::Notify(n) => self.notify(n),
-            PinEffect::ConfirmClose { count, .. } => match Confirm::open(count, trigger_window) {
+            PinEffect::ConfirmClose { count, .. } => match self.ask_to_close(count, trigger_window) {
                 Ok(dialog) => {
                     self.confirm = Some(dialog);
                     for pin in self.entries.values() {

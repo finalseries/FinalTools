@@ -167,11 +167,11 @@ impl Panel {
         // One alone in a high panel has larger rings.
         let side = if count == 1 { (high - 2.0 * AROUND - ROOMY).clamp(side(count), LARGE) } else { side(count) };
         let line = side * 0.07;
-        let parts: Vec<(f32, Hsla)> = dial.rings.iter().enumerate().map(|(k, r)| (self.turned(ring_of(id, &dial.id, k), r.value, look.still, animate), gauge::colour(r.level, t))).collect();
+        let parts: Vec<gauge::Part> = dial.rings.iter().enumerate().map(|(k, r)| gauge::Part { value: self.turned(ring_of(id, &dial.id, k), r.value, look.still, animate), ..gauge::Part::of(r, t) }).collect();
         let sign = side * if parts.len() > 1 { 0.3 } else { 0.36 };
         let found = dial.icon.and_then(|k| scene.pictures.iter().find(|(x, _)| *x == k)).map(|(_, p)| p.drawn_at((sign * window.scale_factor()).round() as u32));
         let nothing = parts.is_empty();
-        let drawn = if nothing { vec![(0.0, secondary)] } else { parts };
+        let drawn = if nothing { vec![gauge::Part { value: 0.0, mark: None, colour: secondary }] } else { parts };
         let rings = div()
             .relative()
             .flex_none()

@@ -1198,7 +1198,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 with(|a| {
                     let monitor = a.monitors.of_window(hwnd);
                     // The place that is remembered is the launcher's, also when a large panel or a strip had moved it.
-                    let top_left = PointPx { x: dragged_left(a, monitor, rc.left), y: dragged_top(a, monitor, rc.top) };
+                    let top_left = dragged_corner(a, monitor, PointPx { x: rc.left, y: rc.top });
                     Event::DragEnded { top_left, monitor, moved }
                 })
             });
