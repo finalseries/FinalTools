@@ -51,6 +51,8 @@ struct Literal {
     /// The code just before it and just after it, without white space.
     before: String,
     after: String,
+    /// How many `(` are open around it.
+    depth: usize,
 }
 
 /// Where the text of a string that starts at `i` starts, and how many `#` a raw one has. A name can end with `r` too.
@@ -93,7 +95,7 @@ fn read(written: &str) -> String {
 /// The string literals outside comments.
 fn literals(source: &str) -> Vec<Literal> {
     let s: Vec<char> = source.chars().collect();
-    let (mut i, mut line, mut code, mut found) = (0, 1, String::new(), Vec::<Literal>::new());
+    let (mut i, mut line, mut code, mut found, mut depth) = (0, 1, String::new(), Vec::<Literal>::new(), 0usize);
     while i < s.len() {
         let next = s.get(i + 1).copied();
         match s[i] {
@@ -141,11 +143,16 @@ fn literals(source: &str) -> Vec<Literal> {
                 let before = found.last().map_or_else(|| std::mem::take(&mut code), |l| l.after.clone());
                 let at = line;
                 line += written.matches('\n').count();
-                found.push(Literal { text: if raw { written } else { read(&written) }, line: at, before, after: String::new() });
+                found.push(Literal { text: if raw { written } else { read(&written) }, line: at, before, after: String::new(), depth });
                 i = to + hashes;
             }
             c => {
                 line += usize::from(c == '\n');
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
                 if !c.is_whitespace() {
                     code.push(c);
                 }
@@ -162,7 +169,7 @@ fn literals(source: &str) -> Vec<Literal> {
 /// The source with every module of tests blank, its lines kept. Such a module ends at the first `}` that starts a line.
 fn without_tests(source: &str) -> String {
     let (mut out, mut rest) = (String::new(), source);
-    while let Some(at) = rest.match_indices("\n#[cfg(test)]\n").map(|(i, mark)| i + mark.len()).find(|&i| {
+    while let Some(at) = rest.match_indices("#[cfg(test)]\n").filter(|(i, _)| *i == 0 || rest[..*i].ends_with('\n')).map(|(i, mark)| i + mark.len()).find(|&i| {
         let head = rest[i..].lines().next().unwrap_or_default();
         head.contains("mod ") && head.ends_with('{')
     }) {
@@ -183,11 +190,18 @@ fn one_sided(source: &str, alone: bool) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     for (i, l) in all.iter().enumerate() {
         let next = all.get(i + 1).filter(|_| l.after == ",");
+        // The same in both languages, so it is the English too.
+        if l.before.ends_with("Text::same(") {
+            if chinese(&l.text) {
+                out.push((l.line, l.text.clone()));
+            }
+            continue;
+        }
         // A macro that makes a table takes the two at the end of its row.
         let (text, english) = if PAIRS.iter().any(|p| l.before.ends_with(p)) {
             (true, next)
         } else if l.before.ends_with("trf!(zh:(") {
-            (true, all[i + 1..].iter().find(|n| n.before.ends_with("en:(")))
+            (true, all[i + 1..].iter().find(|n| n.depth == l.depth && n.before.ends_with("en:(")))
         } else {
             let row = next.filter(|e| l.before.ends_with(',') && e.after.starts_with(';'));
             (row.is_some() || !alone, row)
@@ -251,6 +265,8 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines(r#"Text::new("一", "\x20"); a("\u{4e_00}")"#), [1, 1], "and the rare ones");
     assert_eq!(lines("Text::new(\"\", \"Save\"); tr!(\" \", \"Save\"); tr!(\"\", \" \")"), [1, 1], "the Chinese is empty");
     assert_eq!(lines("x(\"one\");\n#[cfg(test)]\nmod tests {\n\"一\";\n}\n\"二\""), [6], "after the tests");
+    assert_eq!(lines("#[cfg(test)]\nmod tests {\n\"一\";\n}\n\"二\""), [5], "tests at the start");
+    assert_eq!(lines("trf!(zh: (\"一{}\", trf!(zh: (\"二\"), en: (\"two\"))), en: (\"\"))"), [1], "the English of a text within");
 }
 
 #[test]
@@ -258,4 +274,5 @@ fn a_name_may_stand_alone_but_a_text_beside_it_may_not() {
     let lines = |s: &str| one_sided(s, true).into_iter().map(|(line, _)| line).collect::<Vec<_>>();
     assert_eq!(lines("names: &[\"一\", \"二\"],\ndisplay: Text::new(\"一\", \"one\"),"), [0; 0]);
     assert_eq!(lines("names: &[\"一\"],\ndisplay: Text::new(\"一\", \"二\"),"), [2]);
+    assert_eq!(lines("names: &[\"一\"],\ndisplay: Text::same(\"一\"),\ndisplay: Text::same(\"TinyImg\"),"), [2]);
 }
