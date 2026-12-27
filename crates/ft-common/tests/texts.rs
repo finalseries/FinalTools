@@ -268,9 +268,13 @@ fn tests(at: &[Piece]) -> Option<usize> {
         |p| p.is(';') || p.is(',') || matches!(p, Piece::Group('{', _))
     };
     // What an arm matches may have brackets of its own.
-    let arm = at[i..].windows(2).position(|w| w[0].is('=') && w[1].is('>'));
-    if let Some(arrow) = arm.filter(|n| !at[i..i + n].iter().any(|p| p.is(';') || p.is(','))) {
-        i += arrow + 2;
+    let mut arrow = i;
+    while arrow + 1 < at.len() && !at[arrow].is(';') && !at[arrow].is(',') {
+        if at[arrow].is('=') && at[arrow + 1].is('>') {
+            i = arrow + 2;
+            break;
+        }
+        arrow += types(&at[arrow..]).max(1);
     }
     while i < at.len() {
         // A comma between types ends nothing.
@@ -332,7 +336,7 @@ impl Scan {
                 [Piece::Text { says, .. }, ..] if IN_BOTH.contains(&says.as_str()) => {}
                 // By another name it would not be known here.
                 [text, renamed, Piece::Word(name), ..] if text.named("Text") && renamed.named("as") => self.wrong.push((0, format!("Text as {name}"))),
-                [kind, Piece::Word(name), is, text, end, ..] if kind.named("type") && is.is('=') && text.named("Text") && end.is(';') => {
+                [kind, Piece::Word(name), rest @ ..] if kind.named("type") && rest.split(|p| p.is(';')).next().and_then(|of| of.last()).is_some_and(|p| p.named("Text")) => {
                     self.wrong.push((0, format!("type {name} = Text")));
                 }
                 // A macro that makes a table takes the two at the end of its row.
@@ -435,6 +439,7 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("match a {\n#[cfg(test)]\nA::B { .. } if c => \"一\",\n#[cfg(test)]\nA::C { .. } => { \"二\" }\nA::D { .. } => \"三\",\n#[cfg(test)]\nA::E => {}\n_ => \"四\",\n}"), [6, 9], "an arm");
     assert_eq!(lines("match a {\n#[cfg(test)]\nA => if b { \"一\" } else if c { \"二\" } else { \"三\" },\nB => \"四\",\n#[cfg(test)]\nC => match b { _ => \"五\" }\nD => \"六\",\n#[cfg(test)]\nE => A { b: \"七\" }.c(\"八\"),\nF => \"九\",\n}"), [4, 7, 10], "an arm with more than one pair of brackets");
     assert_eq!(lines("match a {\n#[cfg(test)]\nA => B::<&str, fn(u8) -> C<u8, ()>>::Ok(\"一\"),\nB if c < d => \"二\",\n}"), [4], "an arm with types");
+    assert_eq!(lines("match a {\n#[cfg(test)]\nA { .. } if b::<u8, u16>() => \"一\",\nB { .. } if b::<u8, u16>() => \"二\",\n}"), [4], "a condition with types");
 }
 
 #[test]
@@ -448,7 +453,7 @@ fn what_the_english_reads_is_told_from_what_the_chinese_does() {
     assert_eq!(lines("trf!(\"一{}\", \"one{}\", '。');\ntrf!(\"一{}\", \"one{}\", '\\u{4e00}');\ntrf!(zh: (\"一{}\", '。'), en: (\"one{}\", '\\''));\n('一', '\\u{9fff}')"), [1, 2], "a character");
     assert_eq!(lines("tr!(\"吉\", \"\u{20bb7}\");\ntr!(\"吉\", \"\\u{20bb7}\");\na(\"\u{20bb7}\");\na(\"\u{f900}\")"), [1, 2, 3, 4], "rare Han");
     assert_eq!(lines("Text::new(NAME, \"one\");\nText::same(concat!(\"one\"));\nText::new($zh, $en);\nText::same($name)"), [0, 0], "a text is written out");
-    assert_eq!(lines("use a::{lang::Text as Label, Text};\ntype Name = Text;\ntype Other = Texts;"), [0, 0], "a text keeps its name");
+    assert_eq!(lines("use a::{lang::Text as Label, Text};\ntype Name = Text;\ntype Full = a::lang::Text;\ntype Other = Texts;"), [0, 0, 0], "a text keeps its name");
     assert_eq!(lines("trf!(\"保存{}\", \"\", a);\ntrf!(zh: (\"保存\"), en: (\" \"));\ntrf!(zh: (\"\"), en: (\"{}\", a));\nwtr!(\"保存\", \"\");\ntrf!(\"{}项\", \"{}\", a)"), [1, 2, 3, 4], "a language that is left out");
     let spoken = "trf!(zh: (\"一\"), en: (ONE));\nlet label = \"二\";\ntrf!(zh: (\"三\"), en: (\"three\"))";
     assert_eq!(lines(spoken), [2], "the English of another text is not taken");
