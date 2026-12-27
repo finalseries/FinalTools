@@ -501,7 +501,7 @@ fn remembered_mode_before_any_drag_centres_on_the_primary_monitor() {
     assert_eq!(h.s.user().remembered_position, None);
 
     // The first drag release writes the first remembered position.
-    let fx = h.ev(Event::DragEnded { top_left: PointPx { x: now.x + 30, y: now.y + 20 }, monitor: primary });
+    let fx = h.ev(Event::DragEnded { top_left: PointPx { x: now.x + 30, y: now.y + 20 }, monitor: primary, moved: true });
     assert!(fx.contains(&Effect::SaveUserData), "{fx:?}");
     assert_eq!(h.s.user().remembered_position, Some(PointPx { x: now.x + 30, y: now.y + 20 }));
 }

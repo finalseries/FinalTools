@@ -840,7 +840,8 @@ pub enum Event {
     WindowMenuChosen(WindowItem),
     /// The window lost activation (REQ-03).
     Deactivated,
-    DragEnded { top_left: PointPx, monitor: usize },
+    /// The window was let go. `moved`: it is not where it was when it was taken hold of; a press alone is no drag (REQ-11).
+    DragEnded { top_left: PointPx, monitor: usize, moved: bool },
     CatalogReady(Arc<CatalogSnapshot>),
     /// Whether each user item's path exists (REQ-32).
     UserItemsChecked(Vec<(EntryKey, bool)>),
@@ -902,6 +903,10 @@ pub enum Effect {
     RegisterHotkey(Hotkey),
     SaveSettings,
     SaveUserData,
+    /// The person dragged the window: 呼出位置, which the input window and the history have in common, is to be the
+    /// remembered one from now on (REQ-11). Asked for by every drag: a change of it made just before may still wait
+    /// outside this session.
+    RememberFromNow,
     /// Ask the program to end (04-preferences' REQ-407). The last effect of its step.
     Quit,
 }
@@ -1726,13 +1731,15 @@ impl Session {
                     self.hide(now_ms, hand_back, &mut out);
                 }
             }
-            Event::DragEnded { top_left, monitor } => {
+            Event::DragEnded { moved: false, .. } => {}
+            Event::DragEnded { top_left, monitor, moved: true } => {
                 let p = dragged(top_left, monitor, &self.monitors);
                 self.user.remembered_position = Some(PointPx { x: p.x, y: p.y });
                 self.placement = Some(p);
                 self.lay_pins_again();
                 out.push(Effect::Move(p));
                 out.push(Effect::SaveUserData);
+                out.push(Effect::RememberFromNow);
             }
             Event::CatalogReady(snapshot) => {
                 self.catalog = snapshot;
@@ -1833,9 +1840,13 @@ impl Session {
                 if settings.hotkey != self.settings.hotkey {
                     out.push(Effect::RegisterHotkey(settings.hotkey));
                 }
+                // Where the next summon goes is nothing that shows: a drag, which changes it, leaves the selection.
+                let shows = Settings { summon_position: self.settings.summon_position, ..settings.clone() } != self.settings;
                 self.settings = settings;
                 out.push(Effect::SaveSettings);
-                self.refresh(&mut out);
+                if shows {
+                    self.refresh(&mut out);
+                }
             }
             Event::MonitorsChanged(monitors) => {
                 if !monitors.is_empty() {

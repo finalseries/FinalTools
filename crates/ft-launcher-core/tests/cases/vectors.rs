@@ -110,6 +110,28 @@ fn layout_session(mode: SummonPosition) -> Harness {
     h
 }
 
+/// D-12 up to its restart: dragged on M1 with 呼出位置 at the pointer's monitor, then summoned with the pointer on M2.
+fn dragged_on_m1() -> (Harness, PointPx) {
+    let mut h = layout_session(SummonPosition::PointerMonitor);
+    let was = shown(&h.summon());
+    let drop = PointPx { x: was.x + 100, y: was.y - 60 };
+    h.ev(Event::TextChanged("e".into()));
+    h.key(Key::Down);
+    let selected = h.s.view().selected;
+    assert_ne!(selected, Some(0));
+    let fx = h.ev(Event::DragEnded { top_left: drop, monitor: 0, moved: true });
+    assert_eq!(h.s.view().selected, selected, "the selection is left");
+    assert_eq!(fx.iter().filter(|e| **e == Effect::RememberFromNow).count(), 1, "{fx:?}");
+    h.ev(Event::Deactivated);
+    h.at = at(1);
+    let p = shown(&h.summon());
+    assert_eq!((p.monitor, p.x, p.y), (0, drop.x, drop.y));
+    // Every drag asks for it: a change made on the page just before may not have reached the session yet.
+    let fx = h.ev(Event::DragEnded { top_left: drop, monitor: 0, moved: true });
+    assert_eq!(fx.iter().filter(|e| **e == Effect::RememberFromNow).count(), 1, "{fx:?}");
+    (h, drop)
+}
+
 fn shown(effects: &[Effect]) -> Placement {
     effects
         .iter()
@@ -131,6 +153,8 @@ fn assert_placed(p: &Placement, m: &MonitorInfo, centred: bool) {
     if centred {
         let (wc, rc) = (m.work.left + m.work.right, r.left + r.right);
         assert!((wc - rc).abs() <= 2, "centre {rc}/2 vs {wc}/2");
+        let (wc, rc) = (m.work.top + m.work.bottom, r.top + r.bottom);
+        assert!((wc - rc).abs() <= 2, "centre down {rc}/2 vs {wc}/2");
     }
 }
 
@@ -529,6 +553,7 @@ macro_rules! vectors {
             $( pub fn $name() $body )*
         }
         $( #[test] fn $name() { run::$name() } )*
+        const TESTED: &[&str] = &[$( stringify!($name) ),*];
         /// Every vector above in one run.
         #[test]
         fn all_spec_vectors_in_one_run() { $( run::$name(); )* }
@@ -913,7 +938,7 @@ vectors! {
         h.summon();
         h.set(|s| s.summon_position = SummonPosition::Remembered);
         let drop = PointPx { x: 2000, y: 100 };
-        h.ev(Event::DragEnded { top_left: drop, monitor: 1 });
+        h.ev(Event::DragEnded { top_left: drop, monitor: 1, moved: true });
         h.ev(Event::Deactivated);
         let p = shown(&h.summon());
         assert_eq!((p.monitor, p.x, p.y), (1, drop.x, drop.y));
@@ -923,7 +948,7 @@ vectors! {
         let mut h = layout_session(SummonPosition::PointerMonitor);
         h.summon();
         h.set(|s| s.summon_position = SummonPosition::Remembered);
-        h.ev(Event::DragEnded { top_left: PointPx { x: 2000, y: 100 }, monitor: 1 });
+        h.ev(Event::DragEnded { top_left: PointPx { x: 2000, y: 100 }, monitor: 1, moved: true });
         h.ev(Event::Deactivated);
         let all = monitors_of(&h);
         h.ev(Event::MonitorsChanged(vec![all[0], all[2]]));
@@ -971,7 +996,7 @@ vectors! {
     d_11 {
         let mut h = layout_session(SummonPosition::PointerMonitor);
         h.summon();
-        let fx = h.ev(Event::DragEnded { top_left: PointPx { x: 2100, y: 300 }, monitor: 1 });
+        let fx = h.ev(Event::DragEnded { top_left: PointPx { x: 2100, y: 300 }, monitor: 1, moved: true });
         let p = fx
             .iter()
             .find_map(|e| match e {
@@ -981,6 +1006,44 @@ vectors! {
             .expect("moved");
         assert_eq!((p.monitor, p.dpi, p.width), (1, Dpi(144), scaled(144)));
         assert_placed(&p, &monitors_of(&h)[1], false);
+    }
+    d_12 {
+        let (h, drop) = dragged_on_m1();
+        assert_eq!(h.s.settings().summon_position, SummonPosition::Remembered);
+        let mut h = restarted(&h, monitors_of(&h));
+        let p = shown(&h.summon());
+        assert_eq!((p.monitor, p.x, p.y), (0, drop.x, drop.y), "after a restart");
+    }
+    d_13 {
+        let (mut h, _) = dragged_on_m1();
+        h.set(|s| s.summon_position = SummonPosition::PointerMonitor);
+        h.ev(Event::Deactivated);
+        let p = shown(&h.summon());
+        assert_eq!(p.monitor, 1);
+        assert_placed(&p, &monitors_of(&h)[1], true);
+        assert_eq!(h.s.settings().summon_position, SummonPosition::PointerMonitor);
+    }
+    d_14 {
+        let mut h = layout_session(SummonPosition::PointerMonitor);
+        let p = shown(&h.summon());
+        let fx = h.ev(Event::DragEnded { top_left: PointPx { x: p.x, y: p.y }, monitor: 0, moved: false });
+        assert!(fx.is_empty(), "{fx:?}");
+        assert_eq!(h.s.user().remembered_position, None);
+        h.ev(Event::Deactivated);
+        h.at = at(1);
+        let p = shown(&h.summon());
+        assert_eq!(p.monitor, 1);
+        assert_placed(&p, &monitors_of(&h)[1], true);
+        assert_eq!(h.s.settings().summon_position, SummonPosition::PointerMonitor);
+    }
+    d_15 {
+        let mut h = layout_session(SummonPosition::PointerMonitor);
+        let p = shown(&h.summon());
+        for text in ["zzzz", "e", ""] {
+            let fx = h.ev(Event::TextChanged(text.into()));
+            assert!(!fx.iter().any(|e| matches!(e, Effect::Move(_))), "{text}: {fx:?}");
+            assert_eq!(h.s.placement(), Some(&p), "{text}");
+        }
     }
 
     // 4.9, the requests the core makes and what it does with the outcome.
@@ -1352,7 +1415,7 @@ vectors! {
         // Step 5: drag to a spot of M1's work area that shows the window whole and is not centred.
         let drop = PointPx { x: m[0].work.left + 100, y: m[0].work.top + 80 };
         assert_ne!((drop.x, drop.y), (p1.x, p1.y));
-        h.ev(Event::DragEnded { top_left: drop, monitor: 0 });
+        h.ev(Event::DragEnded { top_left: drop, monitor: 0, moved: true });
         h.ev(Event::Deactivated);
         let p5 = shown(&h.summon());
         assert_eq!((p5.monitor, p5.x, p5.y), (0, drop.x, drop.y), "N-04 step 5");
@@ -1428,6 +1491,16 @@ fn every_match_and_highlight_row_has_a_test() {
     let h: Vec<String> = h_rows().into_iter().map(|r| r.id).collect();
     assert_eq!(m, (1..=tested_m).map(|i| format!("M-{i:02}")).collect::<Vec<_>>());
     assert_eq!(h, (1..=tested_h).map(|i| format!("H-{i:02}")).collect::<Vec<_>>());
+}
+
+/// Every id in 4.8's table has a test above.
+#[test]
+fn every_placement_row_has_a_test() {
+    let ids: Vec<&str> = section("### 4.8 ").lines().filter_map(|l| l.strip_prefix("| ")?.split(' ').next()).filter(|id| id.starts_with("D-")).collect();
+    assert!(!ids.is_empty());
+    let mut tested: Vec<String> = TESTED.iter().filter_map(|n| n.strip_prefix("d_")).map(|n| format!("D-{n}")).collect();
+    tested.sort();
+    assert_eq!(ids, tested);
 }
 
 /// Every id in the 4.12 tables has a test above.

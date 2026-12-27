@@ -334,7 +334,7 @@ vectors! {
         w.summon();
         let m = monitors(&layout_1());
         let drop = PointPx { x: -1000, y: 200 };
-        let fx = w.ev(Event::DragEnded { top_left: drop, monitor: 2 });
+        let fx = w.ev(Event::DragEnded { top_left: drop, monitor: 2, moved: true });
         assert!(fx.contains(&Effect::SaveRemembered(drop)));
         w.ev(Event::Deactivated);
         // The input window is summoned and hidden meanwhile: it has its own remembered position, and nothing of it
@@ -350,7 +350,7 @@ vectors! {
         let mut w = on_layout(SummonPosition::PointerMonitor);
         w.summon();
         let before = w.s.layout().unwrap();
-        let fx = w.ev(Event::DragEnded { top_left: PointPx { x: 2100, y: 200 }, monitor: 1 });
+        let fx = w.ev(Event::DragEnded { top_left: PointPx { x: 2100, y: 200 }, monitor: 1, moved: true });
         let after = match fx.iter().find(|e| matches!(e, Effect::Move { .. })).unwrap() {
             Effect::Move { layout, .. } => *layout,
             _ => unreachable!(),
@@ -386,6 +386,23 @@ vectors! {
         assert_eq!(w.rows(), vec!["test"]);
         let fx = w.key(Key::Enter);
         assert_eq!(takes(&fx).len(), 1);
+    }
+    cm_06 {
+        let mut w = on_layout(SummonPosition::PointerMonitor);
+        w.at = PlaceInput { pointer_monitor: 1, foreground_monitor: 1 };
+        let was = shown(&w.summon()).unwrap();
+        let drop = PointPx { x: was.x + 90, y: was.y - 60 };
+        w.ev(Event::DragEnded { top_left: drop, monitor: 1, moved: true });
+        w.ev(Event::Deactivated);
+        let p = shown(&w.summon()).unwrap();
+        assert_eq!((p.monitor, p.x, p.y), (1, drop.x, drop.y));
+        // The input window has the same setting and no place of its own: where 主屏幕 puts it.
+        let position = w.s.settings().position;
+        assert_eq!(position, SummonPosition::Remembered);
+        let m = monitors(&layout_1());
+        let input = shared::place(LAUNCHER_SURFACE, position, w.at, None, &m);
+        assert_eq!(input, shared::place(LAUNCHER_SURFACE, SummonPosition::PrimaryMonitor, w.at, None, &m));
+        assert_eq!(input.monitor, 0);
     }
 
     // ---- 01's 4.8 for the history window -----------------------------------------------------------------------
@@ -432,7 +449,7 @@ vectors! {
         let mut w = on_layout(SummonPosition::Remembered);
         w.summon();
         let drop = PointPx { x: 2000, y: 100 };
-        w.ev(Event::DragEnded { top_left: drop, monitor: 1 });
+        w.ev(Event::DragEnded { top_left: drop, monitor: 1, moved: true });
         w.ev(Event::Deactivated);
         let p = shown(&w.summon()).unwrap();
         assert_eq!((p.monitor, p.x, p.y), (1, drop.x, drop.y));
@@ -441,7 +458,7 @@ vectors! {
     d_07 {
         let mut w = on_layout(SummonPosition::Remembered);
         w.summon();
-        w.ev(Event::DragEnded { top_left: PointPx { x: 2000, y: 100 }, monitor: 1 });
+        w.ev(Event::DragEnded { top_left: PointPx { x: 2000, y: 100 }, monitor: 1, moved: true });
         w.ev(Event::Deactivated);
         let all = monitors(&layout_1());
         w.ev(Event::MonitorsChanged(vec![all[0], all[2]]));
@@ -494,7 +511,7 @@ vectors! {
     d_11 {
         let mut w = on_layout(SummonPosition::PointerMonitor);
         w.summon();
-        let fx = w.ev(Event::DragEnded { top_left: PointPx { x: 2100, y: 300 }, monitor: 1 });
+        let fx = w.ev(Event::DragEnded { top_left: PointPx { x: 2100, y: 300 }, monitor: 1, moved: true });
         let p = moved(&fx);
         assert_eq!((p.monitor, p.dpi, p.width), (1, Dpi(144), scaled(144)));
         assert_placed(&p, &monitors(&layout_1())[1], false);
@@ -502,9 +519,66 @@ vectors! {
         assert_eq!(l.window.width(), scaled(144));
         assert_eq!(l.preview.unwrap().right, l.window.right);
     }
+    d_12 {
+        let (w, drop) = dragged_on_m1();
+        // A restart: the setting and the place are what is kept.
+        let mut n = on_layout(w.s.settings().position);
+        n.s = ft_clip_core::session::Session::new(*w.s.settings(), monitors(&layout_1()), w.s.remembered(), Box::new(Allow(true)));
+        n.at = w.at;
+        let p = shown(&n.summon()).unwrap();
+        assert_eq!((p.monitor, p.x, p.y), (0, drop.x, drop.y));
+    }
+    d_13 {
+        let (mut w, _) = dragged_on_m1();
+        w.ev(Event::SettingsChanged(ft_clip_core::session::Settings { position: SummonPosition::PointerMonitor, ..*w.s.settings() }));
+        w.ev(Event::Deactivated);
+        let p = shown(&w.summon()).unwrap();
+        assert_eq!(p.monitor, 1);
+        assert_placed(&p, &monitors(&layout_1())[1], true);
+        assert_eq!(w.s.settings().position, SummonPosition::PointerMonitor);
+    }
+    d_14 {
+        let mut w = on_layout(SummonPosition::PointerMonitor);
+        let p = shown(&w.summon()).unwrap();
+        let fx = w.ev(Event::DragEnded { top_left: PointPx { x: p.x, y: p.y }, monitor: 0, moved: false });
+        assert!(fx.is_empty(), "{fx:?}");
+        assert_eq!(w.s.remembered(), None);
+        w.ev(Event::Deactivated);
+        w.at = PlaceInput { pointer_monitor: 1, foreground_monitor: 1 };
+        let p = shown(&w.summon()).unwrap();
+        assert_eq!(p.monitor, 1);
+        assert_placed(&p, &monitors(&layout_1())[1], true);
+        assert_eq!(w.s.settings().position, SummonPosition::PointerMonitor);
+    }
+    d_15 {
+        let mut w = on_layout(SummonPosition::PointerMonitor);
+        let p = shown(&w.summon()).unwrap();
+        for text in ["zzzz", "test", ""] {
+            let fx = w.type_text(text);
+            assert!(!fx.iter().any(|e| matches!(e, Effect::Move { .. })), "{text}: {fx:?}");
+            assert_eq!(w.s.placement(), Some(&p), "{text}");
+        }
+    }
 }
 
-/// Every id of CN, CW and CM, and D-01 to D-11, has a test above, except CW-07: whether the window has a taskbar
+/// D-12 up to its restart: dragged on M1 with 呼出位置 at the pointer's monitor, then summoned with the pointer on M2.
+fn dragged_on_m1() -> (W, PointPx) {
+    let mut w = on_layout(SummonPosition::PointerMonitor);
+    let was = shown(&w.summon()).unwrap();
+    let drop = PointPx { x: was.x + 100, y: was.y - 60 };
+    let fx = w.ev(Event::DragEnded { top_left: drop, monitor: 0, moved: true });
+    assert_eq!(fx.iter().filter(|e| **e == Effect::RememberFromNow).count(), 1, "{fx:?}");
+    w.ev(Event::Deactivated);
+    w.at = PlaceInput { pointer_monitor: 1, foreground_monitor: 1 };
+    let p = shown(&w.summon()).unwrap();
+    assert_eq!((p.monitor, p.x, p.y), (0, drop.x, drop.y));
+    // Every drag asks for it: a change made on the page just before may not have reached the session yet.
+    let fx = w.ev(Event::DragEnded { top_left: drop, monitor: 0, moved: true });
+    assert_eq!(fx.iter().filter(|e| **e == Effect::RememberFromNow).count(), 1, "{fx:?}");
+    (w, drop)
+}
+
+/// Every id of CN, CW and CM, and D-01 to D-15, has a test above, except CW-07: whether the window has a taskbar
 /// button or an `Alt+Tab` entry is a property of the one top-level window, which the core does not make; the
 /// desktop test checks it.
 #[test]
@@ -520,9 +594,9 @@ fn every_vector_of_the_window_groups_has_a_test() {
         assert_eq!(ours, spec, "{group}");
     }
     let d: Vec<&String> = tested.iter().filter(|t| t.starts_with("D-")).collect();
-    let want: Vec<String> = (1..=11).map(|i| format!("D-{i:02}")).collect();
+    let want: Vec<String> = (1..=15).map(|i| format!("D-{i:02}")).collect();
     assert_eq!(d, want.iter().collect::<Vec<_>>());
-    // 02's 4.12 reads 01's D-01 to D-11 for the history window.
-    assert!(common::SPEC.contains("把 01 的 D-01 ～ D-11 中的「输入窗」换成「历史窗」"));
-    assert_eq!(tested.len(), 11 + 10 + 5 + 11);
+    // 02's 4.12 reads 01's D-01 to D-15 for the history window.
+    assert!(common::SPEC.contains("把 01 的 D-01 ～ D-15 中的「输入窗」换成「历史窗」"));
+    assert_eq!(tested.len(), 11 + 10 + 6 + 15);
 }

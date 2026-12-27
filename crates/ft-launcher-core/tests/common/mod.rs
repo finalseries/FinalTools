@@ -455,7 +455,12 @@ impl Harness {
 
     pub fn ev(&mut self, e: Event) -> Vec<Effect> {
         self.now += 1;
-        self.s.handle(self.now, e)
+        let fx = self.s.handle(self.now, e);
+        // As the app does.
+        if fx.contains(&Effect::RememberFromNow) {
+            self.set(|s| s.summon_position = ft_launcher_core::settings::SummonPosition::Remembered);
+        }
+        fx
     }
 
     pub fn advance(&mut self, ms: u64) {
