@@ -8,22 +8,25 @@
 //! closed only when they were opened by the test and show one of its own folders, matched by full path.
 
 use std::collections::BTreeMap;
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ft_launcher_core::persist::{encode_settings, SETTINGS_FILE};
 use ft_launcher_core::settings::{Hotkey, Settings};
 use ft_launcher_win::windows::core::{w, HSTRING, PCWSTR, PWSTR};
-use ft_launcher_win::windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use ft_launcher_win::windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WAIT_TIMEOUT, WPARAM};
 use ft_launcher_win::windows::Win32::Graphics::Gdi::ClientToScreen;
 use ft_launcher_win::windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use ft_launcher_win::windows::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
-use ft_launcher_win::windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use ft_launcher_win::windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use ft_launcher_win::windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::*;
 use ft_launcher_win::windows::Win32::UI::Shell::{AppVisibility, IAppVisibility};
@@ -38,9 +41,20 @@ pub const GPUI_CLASS: &str = "Zed::Window";
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
+pub struct Serial {
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl Drop for Serial {
+    fn drop(&mut self) {
+        // Helpers launched indirectly have no ChildGuard. Retire them before releasing the desktop.
+        allowed().clear();
+    }
+}
+
 /// Desktop tests share one keyboard, pointer and foreground: they run one at a time. The test process sees
 /// physical pixels, as the launcher does.
-pub fn serial() -> MutexGuard<'static, ()> {
+pub fn serial() -> Serial {
     static AWARE: std::sync::Once = std::sync::Once::new();
     AWARE.call_once(|| {
         // SAFETY: set once for the test process, before it creates any window.
@@ -51,7 +65,7 @@ pub fn serial() -> MutexGuard<'static, ()> {
     com();
     let guard = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
     REFUSED.store(false, Ordering::SeqCst);
-    guard
+    Serial { _lock: guard }
 }
 
 pub struct Temp(pub PathBuf);
@@ -108,7 +122,8 @@ pub struct ChildGuard(pub Child);
 impl ChildGuard {
     pub fn spawn(cmd: &mut Command) -> ChildGuard {
         let g = ChildGuard(cmd.spawn().unwrap());
-        allow_process(g.0.id());
+        let handle = g.0.as_handle().try_clone_to_owned().expect("retain the test child");
+        allowed().insert(g.0.id(), handle);
         g
     }
 
@@ -129,6 +144,7 @@ impl ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
+        allowed().remove(&self.0.id());
         if self.0.try_wait().ok().flatten().is_none() {
             let _ = self.0.kill();
             let _ = self.0.wait();
@@ -138,7 +154,8 @@ impl Drop for ChildGuard {
 
 // ------------------------------------------------------------------------------------------ input guard
 
-static ALLOWED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+// Retain the process object so its PID cannot be recycled while registered.
+static ALLOWED: Mutex<BTreeMap<u32, OwnedHandle>> = Mutex::new(BTreeMap::new());
 /// Single windows of another process this test drives: a file manager window it opened on its own folder.
 static ALLOWED_WINDOWS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 /// Set when a check failed: no more input is injected in this test.
@@ -153,9 +170,26 @@ pub fn probe_copy(path: &Path) {
     std::fs::copy(env!("CARGO_BIN_EXE_ft-probe"), path).unwrap();
 }
 
-/// A process this test drives.
+fn allowed() -> MutexGuard<'static, BTreeMap<u32, OwnedHandle>> {
+    ALLOWED.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// A helper started by the launcher.
 pub fn allow_process(pid: u32) {
-    ALLOWED.lock().unwrap_or_else(|p| p.into_inner()).push(pid);
+    // SAFETY: transfer the newly opened handle to its sole owner.
+    let handle = unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).expect("open the test helper");
+        OwnedHandle::from_raw_handle(process.0)
+    };
+    allowed().insert(pid, handle);
+}
+
+/// Only an unregistered process can fall back to the probe image check.
+fn registered_process_alive(pid: u32) -> Option<bool> {
+    allowed().get(&pid).map(|handle| {
+        // SAFETY: the map lock keeps the handle open. Exit and wait errors both deny input.
+        unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) == WAIT_TIMEOUT }
+    })
 }
 
 pub fn pid_of(h: HWND) -> u32 {
@@ -274,8 +308,8 @@ pub fn driven(h: HWND) -> bool {
     let root = unsafe { GetAncestor(h, GA_ROOT) };
     let root = if root.is_invalid() { h } else { root };
     let pid = pid_of(root);
-    if ALLOWED.lock().unwrap_or_else(|p| p.into_inner()).contains(&pid) {
-        return true;
+    if let Some(alive) = registered_process_alive(pid) {
+        return alive;
     }
     if ALLOWED_WINDOWS.lock().unwrap_or_else(|p| p.into_inner()).contains(&(root.0 as isize)) {
         return true;
@@ -527,27 +561,150 @@ unsafe extern "system" fn on_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     unsafe { CallNextHookEx(None, code, wp, lp) }
 }
 
-/// Starts the recording thread once for the test process.
+type WatchReady = SyncSender<Result<(), String>>;
+
+fn confirm_watch(
+    tx: WatchReady,
+    keyboard: &ft_launcher_win::windows::core::Result<HHOOK>,
+    mouse: &ft_launcher_win::windows::core::Result<HHOOK>,
+) -> bool {
+    let status = match (keyboard, mouse) {
+        (Err(e), _) => Err(format!("keyboard hook: {e}")),
+        (_, Err(e)) => Err(format!("mouse hook: {e}")),
+        (Ok(_), Ok(_)) => Ok(()),
+    };
+    let installed = status.is_ok();
+    tx.send(status).is_ok() && installed
+}
+
+fn watch(tx: WatchReady) {
+    // SAFETY: this thread owns the hooks and removes them even after a partial or late start.
+    unsafe {
+        let foreground = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
+        let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), None, 0);
+        let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), None, 0);
+        if confirm_watch(tx, &keyboard, &mouse) {
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if !foreground.is_invalid() {
+            let _ = UnhookWinEvent(foreground);
+        }
+        if let Ok(hook) = mouse {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+        if let Ok(hook) = keyboard {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+    }
+}
+
+fn launch_watch(within: Duration, run: impl FnOnce(WatchReady) + Send + 'static) -> Result<JoinHandle<()>, String> {
+    // A late sender must see the receiver disappear instead of starting an unattended message loop.
+    let (tx, rx) = sync_channel(0);
+    let thread = std::thread::spawn(move || run(tx));
+    rx.recv_timeout(within).map_err(|e| format!("startup: {e}"))??;
+    Ok(thread)
+}
+
+fn watch_status(worker: &Result<JoinHandle<()>, String>) -> Result<(), &str> {
+    match worker {
+        Ok(thread) if !thread.is_finished() => Ok(()),
+        Ok(_) => Err("thread exited"),
+        Err(e) => Err(e),
+    }
+}
+
+/// A failed start stays failed across tests, even when serial() resets REFUSED.
 fn start_watch() {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            // SAFETY: hooks owned by this thread, which pumps messages for them until the process ends.
-            unsafe {
-                let _ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(on_foreground), 0, 0, WINEVENT_OUTOFCONTEXT);
-                let _ = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), None, 0);
-                let _ = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), None, 0);
-                let _ = tx.send(());
-                let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+    static WATCH: OnceLock<Result<JoinHandle<()>, String>> = OnceLock::new();
+    if let Err(reason) = watch_status(WATCH.get_or_init(|| launch_watch(Duration::from_secs(2), watch))) {
+        REFUSED.store(true, Ordering::SeqCst);
+        panic!("desktop input monitor unavailable ({reason}); refusing input");
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use ft_launcher_win::windows::Win32::Foundation::E_FAIL;
+    use ft_launcher_win::windows::Win32::System::Threading::CREATE_NO_WINDOW;
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+
+    #[test]
+    fn child_exit_denies_input_before_the_guard_drops() {
+        let _one = serial();
+        let mut child = ChildGuard::spawn(
+            Command::new("cmd").args(["/d", "/c", "set /p x="]).creation_flags(CREATE_NO_WINDOW.0).stdin(Stdio::piped()),
+        );
+        let pid = child.0.id();
+        assert_eq!(registered_process_alive(pid), Some(true));
+        drop(child.0.stdin.take());
+        assert!(child.wait_for(WAIT).is_some());
+        assert_eq!(registered_process_alive(pid), Some(false));
+        drop(child);
+        assert_eq!(registered_process_alive(pid), None);
+    }
+
+    #[test]
+    fn helper_permission_ends_with_the_case_even_if_the_process_lives() {
+        let pid = std::process::id();
+        {
+            let _one = serial();
+            allow_process(pid);
+            assert_eq!(registered_process_alive(pid), Some(true));
+        }
+        let _next = serial();
+        assert_eq!(registered_process_alive(pid), None);
+    }
+
+    #[test]
+    fn either_missing_hook_prevents_startup() {
+        for missing in ["keyboard", "mouse"] {
+            let worker = launch_watch(WAIT, move |tx| {
+                let failed = Err(ft_launcher_win::windows::core::Error::from_hresult(E_FAIL));
+                let installed = Ok(HHOOK::default());
+                if missing == "keyboard" {
+                    confirm_watch(tx, &failed, &installed);
+                } else {
+                    confirm_watch(tx, &installed, &failed);
                 }
+            });
+            assert!(watch_status(&worker).unwrap_err().contains(missing));
+        }
+    }
+
+    #[test]
+    fn timeout_rejects_a_late_start() {
+        let (release, wait) = sync_channel(0);
+        let (result, late) = sync_channel(0);
+        let worker = launch_watch(Duration::ZERO, move |tx| {
+            wait.recv().unwrap();
+            result.send(confirm_watch(tx, &Ok(HHOOK::default()), &Ok(HHOOK::default()))).unwrap();
+        });
+        assert!(worker.is_err());
+        release.send(()).unwrap();
+        assert!(!late.recv_timeout(WAIT).unwrap());
+    }
+
+    #[test]
+    fn only_a_ready_and_running_monitor_can_pass() {
+        assert!(launch_watch(WAIT, drop).is_err());
+        let (stop, wait) = sync_channel(0);
+        let worker = launch_watch(WAIT, move |tx| {
+            if confirm_watch(tx, &Ok(HHOOK::default()), &Ok(HHOOK::default())) {
+                wait.recv().unwrap();
             }
         });
-        let _ = rx.recv_timeout(Duration::from_secs(2));
-    });
+        assert_eq!(watch_status(&worker), Ok(()));
+        stop.send(()).unwrap();
+        assert!(wait_until(WAIT, || watch_status(&worker).is_err()));
+        worker.unwrap().join().unwrap();
+    }
 }
 
 /// The key [`Rival`] keeps, 0 while there is none, and the presses it kept.
@@ -680,6 +837,7 @@ pub fn unicode_input(u: u16, up: bool) -> INPUT {
 
 /// Injects `inputs`; returns how many events Windows accepted.
 fn send_raw(inputs: &[INPUT]) -> u32 {
+    start_watch();
     // SAFETY: injecting input structures built here.
     let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
     if n as usize != inputs.len() {
@@ -1034,7 +1192,7 @@ impl Drop for Desk {
         unsafe {
             let _ = ClientToScreen(self.editor, &mut p);
         }
-        if !REFUSED.load(Ordering::SeqCst) && driven(window_at(p.x, p.y)) {
+        if !std::thread::panicking() && !REFUSED.load(Ordering::SeqCst) && driven(window_at(p.x, p.y)) {
             // SAFETY: moving the pointer and clicking the editor.
             unsafe {
                 let _ = SetCursorPos(p.x, p.y);
