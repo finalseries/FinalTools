@@ -226,22 +226,10 @@ fn only_tests(attribute: &[Piece]) -> bool {
     }
 }
 
-/// How many pieces the types in `::<..>` at the start of `at` are, with their brackets; none is 0.
-fn types(at: &[Piece]) -> usize {
-    if !matches!(at, [a, b, c, ..] if a.is(':') && b.is(':') && c.is('<')) {
-        return 0;
-    }
-    let (mut i, mut open) = (3, 1);
-    while i < at.len() && open > 0 {
-        // The arrow of a function's type closes nothing.
-        open += if at[i].is('<') { 1 } else if at[i].is('>') && !at[i - 1].is('-') { -1 } else { 0 };
-        i += 1;
-    }
-    i
-}
-
-/// How many pieces at the start of `at` only the tests have: the attribute, what else is said of the thing it is on, and
-/// that to its end, whatever it is. `#![cfg(test)]` stands in what it is about, so all that follows is that.
+/// How many pieces at the start of `at` are an item that only the tests have: the attribute, what else is said of the
+/// item, and the item to its end. `#![cfg(test)]` stands in what it is about, so all that follows is that. Only an item
+/// is left out. On anything less, a field or an arm, the words are read as the program's: those of a test belong in an
+/// item of its own.
 fn tests(at: &[Piece]) -> Option<usize> {
     match at {
         [hash, bang, Piece::Group('[', attribute), ..] if hash.is('#') && bang.is('!') && only_tests(attribute) => return Some(at.len()),
@@ -252,38 +240,23 @@ fn tests(at: &[Piece]) -> Option<usize> {
     while matches!(&at[i..], [hash, Piece::Group('[', _), ..] if hash.is('#')) {
         i += 2;
     }
-    if at.get(i).is_some_and(|p| p.named("pub")) {
+    if at.get(i)?.named("pub") {
         i += if matches!(at.get(i + 1), Some(Piece::Group('(', _))) { 2 } else { 1 };
     }
     let named = |p: &Piece, words: &[&str]| words.iter().any(|w| p.named(w));
     // `const fn`, `unsafe impl`, `extern "C" fn`: a later word says what it is.
-    let kind = at[i..].iter().find(|p| !matches!(p, Piece::Text { .. }) && !named(p, &["const", "async", "unsafe", "extern"]));
-    // Brackets end it, unless what they are part of goes on.
-    let ends: fn(&Piece) -> bool = if kind.is_some_and(|p| named(p, &["mod", "fn", "impl", "struct", "enum", "trait"])) {
+    let kind = at[i..].iter().find(|p| !matches!(p, Piece::Text { .. }) && !named(p, &["const", "async", "unsafe", "extern"]))?;
+    let call = at[i..].iter().find(|p| !matches!(p, Piece::Word(_)) && !p.is(':'))?.is('!');
+    let ends: fn(&Piece) -> bool = if named(kind, &["mod", "fn", "impl", "struct", "enum", "trait"]) {
         |p| p.is(';') || matches!(p, Piece::Group('{', _))
-    } else if at.get(i).is_some_and(|p| named(p, &["const", "static", "use", "type", "let"])) {
+    } else if named(at.get(i)?, &["const", "static", "use", "type"]) {
         |p| p.is(';')
+    } else if call {
+        |p| matches!(p, Piece::Group(..))
     } else {
-        // A field, an arm, a call of a macro.
-        |p| p.is(';') || p.is(',') || matches!(p, Piece::Group('{', _))
+        return None;
     };
-    // What an arm matches may have brackets of its own.
-    let mut arrow = i;
-    while arrow + 1 < at.len() && !at[arrow].is(';') && !at[arrow].is(',') {
-        if at[arrow].is('=') && at[arrow + 1].is('>') {
-            i = arrow + 2;
-            break;
-        }
-        arrow += types(&at[arrow..]).max(1);
-    }
-    while i < at.len() {
-        // A comma between types ends nothing.
-        i += types(&at[i..]).max(1);
-        if ends(&at[i - 1]) && !(matches!(at[i - 1], Piece::Group(..)) && at.get(i).is_some_and(|p| p.named("else") || p.is('.') || p.is('?') || p.is(','))) {
-            return Some(i);
-        }
-    }
-    Some(at.len())
+    Some(i + at[i..].iter().position(ends)? + 1)
 }
 
 impl Scan {
@@ -304,22 +277,31 @@ impl Scan {
     fn call(&mut self, at: &[Piece]) -> Option<usize> {
         let (name, inner, length) = match at {
             [Piece::Word(name), bang, Piece::Group(_, inner), ..] if bang.is('!') => (name.as_str(), inner, 3),
-            [text, a, b, Piece::Word(name), Piece::Group(_, inner), ..] if text.named("Text") && a.is(':') && b.is(':') => (name.as_str(), inner, 5),
+            // `Text::new(..)`, and `<Text>::new(..)`.
+            [text, close, of @ ..] if text.named("Text") => match if close.is('>') { of } else { &at[1..] } {
+                [a, b, Piece::Word(name), rest @ ..] if a.is(':') && b.is(':') && ["new", "same"].contains(&name.as_str()) => {
+                    let Some(Piece::Group('(', inner)) = rest.first() else {
+                        self.wrong.push((0, format!("Text::{name} is called where it is named")));
+                        return None;
+                    };
+                    (name.as_str(), inner, at.len() - rest.len() + 1)
+                }
+                _ => return None,
+            },
             _ => return None,
         };
-        match (name, length, &arguments(inner)[..]) {
-            ("trf", 3, [zh, en]) if of_language(zh, "zh").is_some() => self.both(of_language(zh, "zh")?, of_language(en, "en")?),
+        match (name, &arguments(inner)[..]) {
+            ("trf", [zh, en]) if of_language(zh, "zh").is_some() => self.both(of_language(zh, "zh")?, of_language(en, "en")?),
             // What follows the two is in the English as well.
-            ("trf", 3, [zh, en, values @ ..]) => {
+            ("trf", [zh, en, values @ ..]) => {
                 self.both(zh, en);
                 values.iter().for_each(|v| self.read(v, Reader::English));
             }
-            ("tr" | "wtr", 3, [zh, en]) => self.both(zh, en),
-            ("new", 5, [zh @ [Piece::Text { .. }], en @ [Piece::Text { .. }]]) => self.both(zh, en),
+            ("tr" | "wtr", [zh, en]) => self.both(zh, en),
+            ("new", [zh @ [Piece::Text { .. }], en @ [Piece::Text { .. }]]) => self.both(zh, en),
             // The same in both languages, so it is the English too.
-            ("same", 5, [s @ [Piece::Text { .. }]]) => self.read(s, Reader::English),
-            // A row of a table, `$zh`, is read where it is written.
-            ("new" | "same", 5, of) if !of.iter().all(|a| a[0].is('$')) => self.wrong.push((0, format!("Text::{name} takes literals: {of:?}"))),
+            ("same", [s @ [Piece::Text { .. }]]) => self.read(s, Reader::English),
+            ("new" | "same", of) => self.wrong.push((0, format!("Text::{name} takes literals: {of:?}"))),
             _ => return None,
         }
         Some(length)
@@ -435,11 +417,8 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("mod a {\n#![allow(dead_code)]\n#![cfg(all(test, windows))]\n\"一\"\n}\n\"二\";\nmod b {\n#![cfg(windows)]\n\"三\"\n}"), [6, 9], "a module that says so itself");
     assert_eq!(lines("#[cfg(test)]\nmacro_rules! a { () => { \"一\" } }\n\"二\";\n#[cfg(test)]\nmacro_rules! b ( () => { \"三\" } );\n\"四\""), [3, 6], "a macro for the tests");
     assert_eq!(lines("#[cfg(test,)]\nfn a() { \"一\" }\n#[cfg(all(windows, test,),)]\nfn b() { \"二\" }\n\"三\""), [5], "a comma at the end");
-    assert_eq!(lines("#[cfg(test)]\na!(\"一\");\n#[cfg(test)]\nb::a! { \"二\" }\nc!(\"三\");\nd {\n#[cfg(test)]\ne: \"四\",\nf: \"五\"\n}"), [5, 9], "a call of a macro, and a field");
-    assert_eq!(lines("match a {\n#[cfg(test)]\nA::B { .. } if c => \"一\",\n#[cfg(test)]\nA::C { .. } => { \"二\" }\nA::D { .. } => \"三\",\n#[cfg(test)]\nA::E => {}\n_ => \"四\",\n}"), [6, 9], "an arm");
-    assert_eq!(lines("match a {\n#[cfg(test)]\nA => if b { \"一\" } else if c { \"二\" } else { \"三\" },\nB => \"四\",\n#[cfg(test)]\nC => match b { _ => \"五\" }\nD => \"六\",\n#[cfg(test)]\nE => A { b: \"七\" }.c(\"八\"),\nF => \"九\",\n}"), [4, 7, 10], "an arm with more than one pair of brackets");
-    assert_eq!(lines("match a {\n#[cfg(test)]\nA => B::<&str, fn(u8) -> C<u8, ()>>::Ok(\"一\"),\nB if c < d => \"二\",\n}"), [4], "an arm with types");
-    assert_eq!(lines("match a {\n#[cfg(test)]\nA { .. } if b::<u8, u16>() => \"一\",\nB { .. } if b::<u8, u16>() => \"二\",\n}"), [4], "a condition with types");
+    assert_eq!(lines("#[cfg(test)]\na!(\"一\");\n#[cfg(test)]\nb::a! { \"二\" }\nc!(\"三\");"), [5], "a call of a macro");
+    assert_eq!(lines("match a {\n#[cfg(test)]\nA => \"一\",\nB => \"二\",\n}"), [3, 4], "an arm is no item");
 }
 
 #[test]
@@ -452,7 +431,8 @@ fn what_the_english_reads_is_told_from_what_the_chinese_does() {
     assert_eq!(lines("trf!(\"保存{}\", \"Save{}\", \"。\");\ntrf!(zh: (\"一{}\", \"。\"), en: (\"one{}\", \"。\"));\na(\"。\")"), [1, 2], "punctuation in the English");
     assert_eq!(lines("trf!(\"一{}\", \"one{}\", '。');\ntrf!(\"一{}\", \"one{}\", '\\u{4e00}');\ntrf!(zh: (\"一{}\", '。'), en: (\"one{}\", '\\''));\n('一', '\\u{9fff}')"), [1, 2], "a character");
     assert_eq!(lines("tr!(\"吉\", \"\u{20bb7}\");\ntr!(\"吉\", \"\\u{20bb7}\");\na(\"\u{20bb7}\");\na(\"\u{f900}\")"), [1, 2, 3, 4], "rare Han");
-    assert_eq!(lines("Text::new(NAME, \"one\");\nText::same(concat!(\"one\"));\nText::new($zh, $en);\nText::same($name)"), [0, 0], "a text is written out");
+    assert_eq!(lines("Text::new(NAME, \"one\");\nText::same(concat!(\"one\"));\nText::new($zh, $en);\nText::same($name)"), [0, 0, 0, 0], "a text is written out");
+    assert_eq!(lines("<Text>::new(\"\", \"Save\");\n<a::lang::Text>::new(\"保存\", \"保存\");\nlang::Text::new(\"\", \"Save\");\na.map(Text::new);\n<Text>::new(\"保存\", \"Save\")"), [1, 2, 3, 0], "in every form");
     assert_eq!(lines("use a::{lang::Text as Label, Text};\ntype Name = Text;\ntype Full = a::lang::Text;\ntype Other = Texts;"), [0, 0, 0], "a text keeps its name");
     assert_eq!(lines("trf!(\"保存{}\", \"\", a);\ntrf!(zh: (\"保存\"), en: (\" \"));\ntrf!(zh: (\"\"), en: (\"{}\", a));\nwtr!(\"保存\", \"\");\ntrf!(\"{}项\", \"{}\", a)"), [1, 2, 3, 4], "a language that is left out");
     let spoken = "trf!(zh: (\"一\"), en: (ONE));\nlet label = \"二\";\ntrf!(zh: (\"三\"), en: (\"three\"))";
