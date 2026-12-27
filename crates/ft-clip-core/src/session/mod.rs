@@ -222,7 +222,8 @@ pub enum Event {
     ClearAnswered(Option<Clear>),
     /// The window lost activation (REQ-252).
     Deactivated,
-    DragEnded { top_left: PointPx, monitor: usize },
+    /// The window was let go. `moved`: it is not where it was when it was taken hold of; a press alone is no drag (01's REQ-11).
+    DragEnded { top_left: PointPx, monitor: usize, moved: bool },
     MonitorsChanged(Vec<MonitorInfo>),
     SettingsChanged(Settings),
     /// The history as it now is (REQ-258), in zone order.
@@ -271,6 +272,10 @@ pub enum Effect {
     Notify(Notice),
     /// Keep this as the history window's remembered position (REQ-257).
     SaveRemembered(PointPx),
+    /// The person dragged the window: 呼出位置, which the input window and the history have in common, is to be the
+    /// remembered one from now on (REQ-257). Asked for by every drag: a change of it made just before may still wait
+    /// outside this session.
+    RememberFromNow,
 }
 
 /// Why the list is rebuilt: a new query or filter highlights the first row (REQ-273); a change of the history
@@ -465,8 +470,8 @@ impl Session {
                     self.hide(false, &mut out);
                 }
             }
-            Event::DragEnded { top_left, monitor } => {
-                if self.visible {
+            Event::DragEnded { top_left, monitor, moved } => {
+                if self.visible && moved {
                     let p = dragged(top_left, monitor, &self.monitors);
                     let at = PointPx { x: p.x, y: p.y };
                     self.remembered = Some(at);
@@ -475,6 +480,7 @@ impl Session {
                     self.view.reveal(l.rows as usize);
                     out.push(Effect::Move { placement: p, layout: l });
                     out.push(Effect::SaveRemembered(at));
+                    out.push(Effect::RememberFromNow);
                 }
             }
             Event::MonitorsChanged(monitors) => {

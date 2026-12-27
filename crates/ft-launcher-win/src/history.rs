@@ -960,7 +960,7 @@ mod tests {
         assert!(matches!(drawn(&mut h), Some(PreviewBody::Picture(_, w, he)) if (w, he) == (20.0, 14.0)), "30 x 21 pixels at 150%");
 
         // Dragged to the monitor at 100%.
-        h.session.handle(Event::DragEnded { top_left: PointPx { x: 2000, y: 100 }, monitor: 1 });
+        h.session.handle(Event::DragEnded { top_left: PointPx { x: 2000, y: 100 }, monitor: 1, moved: true });
         let at_100 = pane(&h);
         assert_ne!(at_100, at_150);
         assert!(matches!(drawn(&mut h), Some(PreviewBody::Waiting)), "the picture scaled for 150% is not drawn at 100%");
