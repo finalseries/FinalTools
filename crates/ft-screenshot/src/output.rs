@@ -57,6 +57,9 @@ pub trait Disk: Sync {
     /// Gives the open file another name on its disk. Fails with
     /// `AlreadyExists` instead of replacing anything.
     fn rename_new(&self, file: &File, to: &Path) -> io::Result<()>;
+    /// Removes a file that takes no mark. Something else that got its path
+    /// in the meantime stays.
+    fn discard(&self, file: File, path: &Path);
 }
 
 pub struct Save<'a> {
@@ -191,8 +194,7 @@ impl Save<'_> {
             moved
         });
         if unmarked {
-            drop(file);
-            let _ = fs::remove_file(&temp);
+            self.disk.discard(file, &temp);
         }
         result
     }
@@ -204,7 +206,7 @@ impl Save<'_> {
     ) -> Result<(PathBuf, File), Error> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
         // The OS owns cleanup from creation, including process termination.
-        // No directory scan, and no deletion by name unless a disk refuses.
+        // No directory scan, and no deletion by name.
         loop {
             cancel.check()?;
             let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -221,8 +223,7 @@ impl Save<'_> {
                 Ok(file) => {
                     if matches!(cleanup, Cleanup::ByMark) {
                         if let Err(e) = self.disk.mark_deleted(&file, true) {
-                            drop(file);
-                            let _ = fs::remove_file(&path);
+                            self.disk.discard(file, &path);
                             return Err(write_error(e));
                         }
                     }

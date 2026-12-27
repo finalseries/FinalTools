@@ -46,6 +46,9 @@ impl Disk for Linked {
     fn rename_new(&self, _: &File, _: &Path) -> io::Result<()> {
         panic!("not needed")
     }
+    fn discard(&self, _: File, _: &Path) {
+        panic!("not needed")
+    }
 }
 
 /// Only keeps the mark, for the tests to look at. What Windows makes of it is
@@ -78,6 +81,10 @@ impl Disk for Unlinked {
         assert!(!self.marked.load(Ordering::SeqCst));
         self.moves.fetch_add(1, Ordering::SeqCst);
         File::create_new(to).map(drop)
+    }
+    fn discard(&self, file: File, path: &Path) {
+        drop(file);
+        fs::remove_file(path).unwrap();
     }
 }
 

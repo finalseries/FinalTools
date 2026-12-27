@@ -1,3 +1,4 @@
+use super::disk::pictures;
 use ft_screenshot::output::{
     dialog::{Choice, Prompt},
     Cancellation,
@@ -5,7 +6,7 @@ use ft_screenshot::output::{
 use ft_shot_core::{notice::SaveError, settings::Format};
 use std::{
     cell::RefCell,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -263,8 +264,13 @@ fn show(owner: HWND, prompt: &Prompt<'_>, cancel: &Arc<Cancellation>) -> Result<
         dialog.SetOptions(options(dialog.GetOptions()?))?;
         if let Some(folder) = prompt.folder {
             // It can go away until here. The dialog opens all the same.
-            let _ = SHCreateItemFromParsingName(&HSTRING::from(folder.as_os_str()), None)
-                .and_then(|folder: IShellItem| dialog.SetFolder(&folder));
+            let go = |folder: &Path| {
+                SHCreateItemFromParsingName(&HSTRING::from(folder.as_os_str()), None)
+                    .and_then(|folder: IShellItem| dialog.SetFolder(&folder))
+            };
+            if go(folder).is_err() {
+                let _ = pictures().map(|folder| go(&folder));
+            }
         }
         dialog.SetFileTypes(&filters)?;
         dialog.SetFileTypeIndex(index(prompt.format))?;

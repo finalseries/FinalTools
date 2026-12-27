@@ -1,16 +1,22 @@
 //! What a save needs of Windows beyond the standard library.
 use ft_screenshot::output::Disk;
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io,
-    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle},
+    },
     path::{Path, PathBuf},
 };
 use windows::Win32::{
     Foundation::HANDLE,
     Storage::FileSystem::{
-        FileDispositionInfo, FileRenameInfo, GetVolumeInformationByHandleW,
-        SetFileInformationByHandle, FILE_DISPOSITION_INFO, FILE_RENAME_INFO,
+        FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle,
+        GetVolumeInformationByHandleW, ReOpenFile, SetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_DELETE_ON_CLOSE,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE,
     },
     System::{Com::CoTaskMemFree, SystemServices::FILE_SUPPORTS_HARD_LINKS},
     UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY},
@@ -68,6 +74,50 @@ impl Disk for System {
         }
         .map_err(|_| io::Error::last_os_error())
     }
+
+    // https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-reopenfile
+    fn discard(&self, file: File, path: &Path) {
+        let ours = identity(&file);
+        // Its handle shares nothing, so a second one has to wait for its end.
+        drop(file);
+        let again = OpenOptions::new()
+            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path);
+        let Ok(again) = again else { return };
+        if ours.is_none() || ours != identity(&again) {
+            return;
+        }
+        // Without a mark this is the other way to delete by handle, not by path.
+        // SAFETY: the file owns the handle and outlives the call. The new handle
+        // belongs to nobody else, and closing it removes the file.
+        unsafe {
+            if let Ok(last) = ReOpenFile(
+                HANDLE(again.as_raw_handle()),
+                DELETE.0,
+                FILE_SHARE_DELETE,
+                FILE_FLAG_DELETE_ON_CLOSE,
+            ) {
+                drop(File::from_raw_handle(last.0));
+            }
+        }
+    }
+}
+
+/// What tells a file from all others on this computer: its disk, its number
+/// there, and when it was made, as a number can be given again.
+fn identity(file: &File) -> Option<[u32; 5]> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file owns the handle and outlives the call.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.ok()?;
+    Some([
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+        info.ftCreationTime.dwHighDateTime,
+        info.ftCreationTime.dwLowDateTime,
+    ])
 }
 
 /// The user's folder for pictures, wherever it was moved to.
@@ -94,10 +144,9 @@ mod tests {
     use std::{
         fs,
         io::Write,
-        os::windows::fs::OpenOptionsExt,
         sync::atomic::{AtomicU32, Ordering},
     };
-    use windows::Win32::{Foundation::GENERIC_WRITE, Storage::FileSystem::DELETE};
+    use windows::Win32::Foundation::GENERIC_WRITE;
 
     /// The real calls, on a disk that says it has no links. NTFS stands in for
     /// those that have none.
@@ -112,6 +161,9 @@ mod tests {
         }
         fn rename_new(&self, file: &File, to: &Path) -> io::Result<()> {
             System.rename_new(file, to)
+        }
+        fn discard(&self, file: File, path: &Path) {
+            System.discard(file, path);
         }
     }
 
@@ -212,6 +264,21 @@ mod tests {
         drop(file);
         assert_eq!(fs::read(&to).unwrap(), b"all");
         assert_eq!(dir.count(), 1);
+    }
+
+    #[test]
+    fn a_file_without_a_mark_is_discarded_but_not_one_that_took_its_path() {
+        let dir = Sandbox::new();
+        let (path, moved) = (dir.0.join("part"), dir.0.join("moved"));
+        System.discard(open(&path), &path);
+        assert_eq!(dir.count(), 0);
+
+        let file = open(&path);
+        System.rename_new(&file, &moved).unwrap();
+        fs::write(&path, b"other").unwrap();
+        System.discard(file, &path);
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+        assert_eq!(dir.count(), 2);
     }
 
     #[test]
