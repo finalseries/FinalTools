@@ -524,7 +524,9 @@ impl From<&Prefs> for Raw {
 
 impl Default for Raw {
     fn default() -> Raw {
-        Raw { own_accent: None, ..Raw::from(&Prefs::default()) }
+        let mut raw = Raw::from(&Prefs::default());
+        raw.own_accent = None;
+        raw
     }
 }
 
