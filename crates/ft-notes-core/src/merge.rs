@@ -57,7 +57,17 @@ pub fn merge_note(
 /// there since `base`. When it does, it stays as it is.
 pub fn outlives(base: Version<'_>, other: Version<'_>) -> bool {
     let restored = base.head.trashed.is_some();
-    other.head.trashed.is_none() && (restored || other.lines != base.lines)
+    other.head.trashed.is_none() && (restored || changed(base.lines, other.lines))
+}
+
+/// Whether the content is another one. A mark that means nothing makes no difference.
+fn changed(base: &[Line], other: &[Line]) -> bool {
+    let plain = |lines: &[Line]| {
+        let mut lines = lines.to_vec();
+        unmark_single(&mut lines);
+        lines
+    };
+    base != other && plain(base) != plain(other)
 }
 
 fn merge_head(base: Option<Version<'_>>, local: Version<'_>, site: Version<'_>) -> Head {
@@ -93,7 +103,7 @@ fn merge_trashed(
     // REQ-1157: a note that was moved out of the folder, or into another one, was not what the other side deleted.
     let moved = deleted.head.with_folder && other.head.folder != base.head.folder;
     let restored = base.head.trashed.is_some();
-    if restored || moved || other.lines != base.lines {
+    if restored || moved || changed(base.lines, other.lines) {
         (None, false)
     } else {
         of(deleted)
@@ -253,6 +263,7 @@ fn merge_lines(
     if let Some(only) = only {
         let mut out = only.to_vec();
         without_doubles(&mut out, &by_id(site));
+        unmark_single(&mut out);
         return out;
     }
     let mut sides = [local.to_vec(), site.to_vec()];
@@ -513,21 +524,27 @@ pub fn merge_folders(base: &[Folder], local: &[Folder], site: &[Folder]) -> Vec<
         let also = parts.into_iter().flatten().flat_map(|f| f.also).collect();
         out.push(Folder { id, name, also });
     }
-    join(out, &there)
+    // An id that only stands for a deleted folder gives way to a folder's own.
+    let own = |folders: &[Folder], id| folders.iter().any(|f| f.id == id);
+    join(out, |id| match (own(site, id), own(local, id)) {
+        (true, _) => 0,
+        (_, true) => 1,
+        _ => 2,
+    })
 }
 
 /// Makes one of the folders that one side made one already, and then of those that have one name. What each folder is comes
-/// first: a name can be another folder's by now.
-fn join(folders: Vec<Folder>, site: &[FolderId]) -> Vec<Folder> {
-    let there: HashSet<FolderId> = site.iter().copied().collect();
+/// first: a name can be another folder's by now. The one with the lowest `rank` is the one that stays.
+fn join(folders: Vec<Folder>, rank: impl Fn(FolderId) -> u8) -> Vec<Folder> {
     let places = folders.iter().enumerate().map(|(at, f)| (f.id, at));
     let places: HashMap<FolderId, usize> = places.collect();
-    // The site's first, each part in its order: the first of those that become one keeps its id and its name.
-    let (first, rest): (Vec<_>, Vec<_>) = folders.into_iter().partition(|f| there.contains(&f.id));
+    // By rank, each in its order: the first of those that become one keeps its id and its name.
+    let mut folders = folders;
+    folders.sort_by_key(|f| rank(f.id));
 
     // Which folders share an id, directly or by a third one.
     let mut out: Vec<Folder> = Vec::with_capacity(places.len());
-    for mut folder in first.into_iter().chain(rest) {
+    for mut folder in folders {
         let ids: HashSet<FolderId> = folder.also.iter().copied().chain([folder.id]).collect();
         let shares = |f: &Folder| ids.contains(&f.id) || f.also.iter().any(|id| ids.contains(id));
         let (same, others): (Vec<_>, Vec<_>) = out.into_iter().partition(shares);
@@ -539,7 +556,7 @@ fn join(folders: Vec<Folder>, site: &[FolderId]) -> Vec<Folder> {
         }
         out.push(folder);
     }
-    out.sort_by_key(|f| (!there.contains(&f.id), places[&f.id]));
+    out.sort_by_key(|f| (rank(f.id), places[&f.id]));
 
     let mut named: Vec<Folder> = Vec::with_capacity(out.len());
     for folder in out {

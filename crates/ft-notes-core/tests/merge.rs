@@ -469,6 +469,40 @@ fn heads() {
 
 // ---- Folders ----
 
+/// A line that has the mark of a conflict which is over is the same line without it.
+#[test]
+fn a_mark_alone_is_no_change() {
+    let plain = note(&[(1, "甲"), (2, "x")]);
+    let mut marked = plain.clone();
+    marked[0].rival = Some(LineId([7; 16]));
+    let (here, gone) = (
+        head(),
+        Head {
+            trashed: Some(5),
+            ..head()
+        },
+    );
+    for (base, other) in [(&plain, &marked), (&marked, &plain)] {
+        let (had, now) = (Version::new(&here, base), Version::new(&here, other));
+        assert!(!outlives(had, now));
+        let deleted = Version::new(&gone, base);
+        for (local, site) in [(deleted, now), (now, deleted)] {
+            let (head, _) = merge_note(Some(had), local, site, &mut ids(5000));
+            assert_eq!(head.trashed, Some(5));
+        }
+    }
+    let changed = note(&[(1, "甲"), (2, "y")]);
+    assert!(outlives(
+        Version::new(&here, &marked),
+        Version::new(&here, &changed)
+    ));
+    // Merging leaves none behind.
+    for (local, site) in [(&plain, &marked), (&marked, &plain), (&marked, &marked)] {
+        assert!(merged(&plain, local, site) == plain);
+        assert!(merged(&marked, local, site) == plain);
+    }
+}
+
 fn folder(n: u8, name: &str) -> Folder {
     Folder {
         id: FolderId([n; 16]),
@@ -634,6 +668,18 @@ fn folders_that_are_one_stay_one_whichever_side_knows_it() {
     assert_eq!(names(&out), [(7, "b", vec![8])]);
     let out = merge_folders(&had, &site, &[with(4, "a", &[7, 8])]);
     assert_eq!(names(&out), [(7, "b", vec![8])]);
+    // An id that is left of a deleted folder does not bring its name along, nor what else has that name.
+    let had = [folder(1, "甲"), folder(2, "乙"), folder(3, "丙")];
+    let (local, site) = (
+        [with(3, "丙", &[2]), folder(4, "甲")],
+        [with(1, "甲", &[2]), folder(3, "丙")],
+    );
+    for (local, site) in [(&local, &site), (&site, &local)] {
+        let out = merge_folders(&had, local, site);
+        let mut out = names(&out);
+        out.sort();
+        assert_eq!(out, [(3, "丙", vec![2]), (4, "甲", vec![])]);
+    }
     // One that is gone for both, and a chain of three.
     assert_eq!(
         one(&[with(5, "b", &[9])], &[with(4, "a", &[9])]),
@@ -691,6 +737,14 @@ fn random_folders() {
                 (1, _) => assert_eq!(holds(&out, &id), 0, "seed {seed}: deleted"),
                 _ => assert_eq!(holds(&out, &id), 1, "seed {seed}: new"),
             }
+        }
+        // One that is a folder of its own on the site stays one before any that is not.
+        let own = |id: &FolderId| site.iter().any(|f| f.id == *id);
+        for folder in out.iter().filter(|f| !own(&f.id)) {
+            assert!(
+                !folder.also.iter().any(own),
+                "seed {seed}: the site's stays"
+            );
         }
         // Those that a side made one are one, as far as they are still there.
         for folder in local.iter().chain(&site) {
@@ -1094,6 +1148,10 @@ fn random_rivals_are_the_same_from_both_sides() {
         let (one, other) = (merged(&base, &a, &b), merged(&base, &b, &a));
         sound(&one);
         assert_eq!(seen(&one), seen(&other), "seed {seed}");
+        for out in [&one, &merged(&base, &base, &b), &merged(&base, &a, &base)] {
+            sound(out);
+            assert!(unmarked(out) == *out, "seed {seed}: a mark was left alone");
+        }
         let plain = merged(&base, &unmarked(&a), &unmarked(&b));
         assert_eq!(seen(&one), seen(&plain), "seed {seed}: a mark alone");
         // What was written is there.
