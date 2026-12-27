@@ -2,7 +2,9 @@
 //! English stops here, and so does an English one with Chinese left in it.
 //!
 //! This keeps a translation from being forgotten. It knows the ways the sources of this repository are written in, not all
-//! of Rust. What it does not know is read as a text of the program and reported, and is then written plainly.
+//! of Rust: Chinese in a place it does not know is reported, and is then written plainly. That a language is not left
+//! empty is asked by `lang::check`, wherever a text is made; here it is only told sooner, for `Text::new(..)` as it is
+//! written everywhere. Other ways to reach it, `<Text>::new` or the function as a value, are not looked for.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -267,7 +269,13 @@ fn tests(at: &[Piece]) -> Option<usize> {
     let named = |p: &Piece, words: &[&str]| words.iter().any(|w| p.named(w));
     // `const fn`, `unsafe impl`, `extern "C" fn`: a later word says what it is.
     let kind = at[i..].iter().find(|p| !matches!(p, Piece::Text { .. }) && !named(p, &["const", "async", "unsafe", "extern"]))?;
-    let call = at[i..].iter().find(|p| !matches!(p, Piece::Word(_)) && !p.is(':'))?.is('!');
+    // `a!(..)`, `a::b!(..)` and `macro_rules! a {..}`.
+    let mut name = i;
+    while matches!(&at[name..], [Piece::Word(_), a, b, Piece::Word(_), ..] if a.is(':') && b.is(':')) {
+        name += 3;
+    }
+    let call = matches!(&at[name..], [Piece::Word(_), bang, Piece::Group(..), ..] if bang.is('!'))
+        || matches!(&at[name..], [rules, bang, Piece::Word(_), Piece::Group(..), ..] if rules.named("macro_rules") && bang.is('!'));
     let braced = named(kind, &["mod", "fn", "impl", "struct", "enum", "trait"]);
     let ends: fn(&Piece) -> bool = if braced {
         |p| p.is(';') || matches!(p, Piece::Group('{', _))
@@ -300,12 +308,6 @@ impl Scan {
     /// The call at the start of `at`, when it makes a text, and how many pieces it is.
     fn call(&mut self, at: &[Piece]) -> Option<usize> {
         if at[0].named("Text") {
-            // `<Text>::new(..)` is not known here. A list of texts is made with nothing in the brackets.
-            if let [_, close, _, _, Piece::Word(name), Piece::Group('(', inner), ..] = at {
-                if close.is('>') && (name == "new" || name == "same") && !inner.is_empty() {
-                    self.wrong.push((0, format!("Text::{name} is written so")));
-                }
-            }
             return self.made(&at[1..]).map(|length| 1 + length);
         }
         let [Piece::Word(name), bang, Piece::Group(_, inner), ..] = at else { return None };
@@ -331,10 +333,7 @@ impl Scan {
         if !(a.is(':') && b.is(':') && (name == "new" || name == "same")) {
             return None;
         }
-        let Some(Piece::Group('(', inner)) = rest.first() else {
-            self.wrong.push((0, format!("Text::{name} is called where it is named")));
-            return None;
-        };
+        let Some(Piece::Group('(', inner)) = rest.first() else { return None };
         match (name.as_str(), &arguments(inner)[..]) {
             ("new", [zh @ [Piece::Text { .. }], en @ [Piece::Text { .. }]]) => self.both(zh, en),
             // The same in both languages, so it is the English too.
@@ -459,6 +458,7 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("[#[cfg(test)] a!{\"a\"}, a!(\"一\")];\n#[cfg(all(windows, all(test, b)))]\nfn c() { \"二\" }\n#[cfg(any(test, all(test, b)))]\nfn d() { \"三\" }\n#[cfg(all(windows, any(test, b)))]\nfn e() { \"四\" }"), [1, 7], "conditions within conditions");
     assert_eq!(lines("#[cfg(not(any(windows, not(test))))]\nfn a() { \"一\" }\n#[cfg(not(all(windows, test)))]\nfn b() { \"二\" }\n#[cfg(not(windows))]\nfn c() { \"三\" }"), [4, 6], "and what they are not");
     assert_eq!(lines("match a {\n#[cfg(test)]\nA => \"一\",\nB => \"二\",\n}"), [3, 4], "an arm is no item");
+    assert_eq!(lines("A { #[cfg(test)] b: !c, d: \"一\".to_owned() };\nA { #[cfg(test)]\nb: c!(), d: \"二\" }"), [1, 3], "nor is a field with a `!`");
 }
 
 #[test]
@@ -472,8 +472,8 @@ fn what_the_english_reads_is_told_from_what_the_chinese_does() {
     assert_eq!(lines("trf!(\"一{}\", \"one{}\", '。');\ntrf!(\"一{}\", \"one{}\", '\\u{4e00}');\ntrf!(zh: (\"一{}\", '。'), en: (\"one{}\", '\\''));\n('一', '\\u{9fff}')"), [1, 2], "a character");
     assert_eq!(lines("tr!(\"吉\", \"\u{20bb7}\");\ntr!(\"吉\", \"\\u{20bb7}\");\na(\"\u{20bb7}\");\na(\"\u{f900}\")"), [1, 2, 3, 4], "rare Han");
     assert_eq!(lines("Text::new(NAME, \"one\");\nText::same(concat!(\"one\"));\nText::new($zh, $en);\nText::same($name)"), [0, 0, 0, 0], "a text is written out");
-    assert_eq!(lines("<Text>::new(\"\", \"Save\");\n<a::lang::Text>::new(\"保存\", \"保存\");\nlang::Text::new(\"\", \"Save\");\na.map(Text::new)"), [0, 0, 2, 2, 3, 0], "in every form");
-    assert_eq!(lines("let a = Vec::<Text>::new();\nlet b: Vec<Text> = Vec::new();\nlet c = if a.len() < Text::new(\"\", \"Save\").len() { 1 };\nA { b: <Text>::new(\"\", \"Save\") };\nlet d = a < b; let e = \"一\"; let f = Text::new(\"保存\", \"Save\");"), [3, 0, 5], "but not where a type is told");
+    assert_eq!(lines("lang::Text::new(\"\", \"Save\");\na::lang::Text::same(\"一\")"), [1, 2], "by its path too");
+    assert_eq!(lines("let a = Vec::<Text>::new();\nlet b: Vec<Text> = Vec::new(); Box::<Text>::new(Text::new(\"保存\", \"Save\"));\nlet c = if a.len() < Text::new(\"\", \"Save\").len() { 1 };\nA { b: Text::new(\"\", \"Save\") };\nlet d = a < b; let e = \"一\"; let f = Text::new(\"保存\", \"Save\");"), [3, 4, 5], "but not where a type is told");
     assert_eq!(lines("Text::r#new(\"\", \"Save\");\nr#tr!(\"保存\", \"保存\");\na(r#\"一\"#);\nnew!(42);\nsame!(b)"), [1, 2, 3], "a raw name, and a macro that only sounds like one");
     assert_eq!(lines("use a::{lang::Text as Label, Text};\ntype Name = Text;\ntype Full = a::lang::Text;\ntype Other = Texts;"), [0, 0, 0], "a text keeps its name");
     assert_eq!(lines("use a::Text as Label;\n<Text as AsRef<str>>::as_ref(&a);\n<Text as Deref>::deref(&a)"), [0], "a trait is no name");
