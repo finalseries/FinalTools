@@ -73,7 +73,11 @@ impl Text {
     }
 
     pub fn s(self) -> &'static str {
-        match current() {
+        self.of(current())
+    }
+
+    fn of(self, lang: Lang) -> &'static str {
+        match lang {
             Lang::Zh => self.zh,
             Lang::En => self.en,
         }
@@ -114,7 +118,9 @@ impl From<Text> for String {
 
 impl PartialEq for Text {
     fn eq(&self, other: &Text) -> bool {
-        self.s() == other.s()
+        // The language is read once: it may change on another thread meanwhile.
+        let lang = current();
+        self.of(lang) == other.of(lang)
     }
 }
 
