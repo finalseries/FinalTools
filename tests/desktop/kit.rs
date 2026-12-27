@@ -19,13 +19,14 @@ use ft_launcher_core::settings::{Hotkey, Settings};
 use ft_launcher_win::windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use ft_launcher_win::windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use ft_launcher_win::windows::Win32::Graphics::Gdi::ClientToScreen;
-use ft_launcher_win::windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use ft_launcher_win::windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use ft_launcher_win::windows::Win32::System::Threading::{
     GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use ft_launcher_win::windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use ft_launcher_win::windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::*;
+use ft_launcher_win::windows::Win32::UI::Shell::{AppVisibility, IAppVisibility};
 use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const HOTKEY: Hotkey = Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: 0x78 };
@@ -575,21 +576,7 @@ impl Rival {
     pub fn start(vk: VIRTUAL_KEY) -> Rival {
         RIVAL_KEPT.store(0, Ordering::SeqCst);
         RIVAL_KEY.store(u64::from(vk.0), Ordering::SeqCst);
-        // Handed over from hand to hand: with nobody there to take it, and to end it later, the hook does not stay.
-        let (tx, rx) = std::sync::mpsc::sync_channel(0);
-        std::thread::spawn(move || {
-            // SAFETY: a hook owned by this thread, which pumps messages for it until it is told to end.
-            unsafe {
-                let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_rival_key), None, 0).expect("the other hook");
-                let mut msg = MSG::default();
-                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-                if tx.send(GetCurrentThreadId()).is_ok() {
-                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
-                }
-                let _ = UnhookWindowsHookEx(hook);
-            }
-        });
-        Rival { thread: rx.recv_timeout(Duration::from_secs(2)).expect("the other hook is in") }
+        Rival { thread: hook_until_told(on_rival_key) }
     }
 
     /// The key's events it kept.
@@ -604,6 +591,67 @@ impl Drop for Rival {
         // SAFETY: a message with no pointers to a thread this value started.
         let _ = unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
     }
+}
+
+/// The events that came to [`WinKeysToSystem`], by virtual key and whether it is a release, for failure messages.
+static WIN_KEYS_SEEN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+
+/// The Win keys the test puts in go to the system past the hooks that were in before this one: another program of the desk may use
+/// the Win key itself, and Start would then stay closed whatever the launcher does. A launcher started after it is asked first,
+/// as at any desk. A person's own keys go the way they always did.
+pub struct WinKeysToSystem {
+    thread: u32,
+}
+
+unsafe extern "system" fn on_win_key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 {
+        // SAFETY: the system passes a KBDLLHOOKSTRUCT for this hook.
+        let k = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
+        if k.flags.contains(LLKHF_INJECTED) && k.vkCode == 0xFF && k.dwExtraInfo == 0 {
+            // Neither the test's nor the launcher's: another program that goes before this hook meanwhile puts it in while Win is
+            // down, and keeps Start closed with it.
+            return LRESULT(1);
+        }
+        if k.flags.contains(LLKHF_INJECTED) && [VK_LWIN.0, VK_RWIN.0, ft_launcher_win::wintap::MASK].map(u32::from).contains(&k.vkCode) {
+            // Not handed on to the next hook, and not kept from the system.
+            WIN_KEYS_SEEN.lock().unwrap_or_else(|p| p.into_inner()).push((k.vkCode, k.flags.contains(LLKHF_UP)));
+            return LRESULT(0);
+        }
+    }
+    // SAFETY: passing the event on unchanged.
+    unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+impl WinKeysToSystem {
+    pub fn start() -> WinKeysToSystem {
+        WinKeysToSystem { thread: hook_until_told(on_win_key) }
+    }
+}
+
+impl Drop for WinKeysToSystem {
+    fn drop(&mut self) {
+        // SAFETY: a message with no pointers to a thread this value started.
+        let _ = unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// A keyboard hook on a thread of its own, in until that thread gets WM_QUIT.
+fn hook_until_told(on_key: unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT) -> u32 {
+    // Handed over from hand to hand: with nobody there to take it, and to end it later, the hook does not stay.
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    std::thread::spawn(move || {
+        // SAFETY: a hook owned by this thread, which pumps messages for it until it is told to end.
+        unsafe {
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), None, 0).expect("the test's hook");
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            if tx.send(GetCurrentThreadId()).is_ok() {
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+            }
+            let _ = UnhookWindowsHookEx(hook);
+        }
+    });
+    rx.recv_timeout(Duration::from_secs(2)).expect("the test's hook is in")
 }
 
 // ------------------------------------------------------------------------------------------------ input
@@ -693,6 +741,46 @@ pub fn hotkey_with(vk: VIRTUAL_KEY) {
 pub fn press(vk: VIRTUAL_KEY) {
     tap(vk);
     std::thread::sleep(Duration::from_millis(30));
+}
+
+/// A Win key pressed and let go, paced like a person does it.
+pub fn win_tap(vk: VIRTUAL_KEY) {
+    send_keys(&[key_input(vk, false)]);
+    std::thread::sleep(Duration::from_millis(30));
+    send_keys(&[key_input(vk, true)]);
+    std::thread::sleep(Duration::from_millis(30));
+}
+
+/// The Start menu is open.
+pub fn start_open() -> bool {
+    com();
+    // SAFETY: a system object asked one question; COM is initialised on this thread.
+    let open = unsafe { CoCreateInstance::<_, IAppVisibility>(&AppVisibility, None, CLSCTX_INPROC_SERVER).and_then(|v| v.IsLauncherVisible()) };
+    open.expect("whether Start is open").as_bool()
+}
+
+/// Start opened, and Esc closes it again: `h`, a window of this test's, is in front once more. Esc goes in only while Start is open
+/// with the foreground.
+pub fn start_opened(what: &str, h: HWND) {
+    let in_front = || image_of(pid_of(foreground())).and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase())).is_some_and(|n| n == "searchhost.exe" || n == "startmenuexperiencehost.exe");
+    assert!(wait_until(WAIT, || start_open() && in_front()), "{what}: Start opens; {}; the Win keys that came to the test's hook: {:x?}", desk_report(), WIN_KEYS_SEEN.lock().unwrap_or_else(|p| p.into_inner()));
+    // Its window stays over the desk while it fades.
+    let mut p = POINT { x: 200, y: 100 };
+    // SAFETY: plain conversion.
+    let _ = unsafe { ClientToScreen(h, &mut p) };
+    // Once more where the first came too early in its opening for it to take.
+    let closed = (0..3).any(|_| {
+        if start_open() && in_front() {
+            send_raw(&[key_input(VK_ESCAPE, false), key_input(VK_ESCAPE, true)]);
+        }
+        wait_until(Duration::from_millis(1500), || !start_open() && foreground() == h && driven(window_at(p.x, p.y)))
+    });
+    assert!(closed, "Start closed again; {}", desk_report());
+}
+
+/// Start does not open: watched for as long as it may take to come up.
+pub fn start_stays_closed(what: &str) {
+    assert!(!wait_until(Duration::from_millis(1200), start_open), "{what}: Start stays closed; {}", desk_report());
 }
 
 /// One key, returning as soon as it is injected.

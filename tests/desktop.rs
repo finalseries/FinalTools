@@ -1,7 +1,7 @@
 //! Desktop tests that drive the real binary without working a window of ours by hand: a second start that cannot
 //! hand over, the hotkey registered before the window can be found, a taken hotkey, the segment heap, a command
 //! hotkey with the input window hidden (`command_hotkeys`), 04's K-412 and K-416 over programs the test starts
-//! itself (`quiet`), a hand edit of `preferences.json` while running (`preferences`), K-427's refused backups
+//! itself and K-435 to K-439, the tap of the Win key (`quiet`), a hand edit of `preferences.json` while running (`preferences`), K-427's refused backups
 //! through the test command (`backup`), two checks of the notice capture with no window (`notice`), and the brand
 //! icon (`desktop/brand.rs`). The update (`desktop/update.rs`), signing in (`desktop/account.rs`) and the settings window grown from the input window are
 //! the exceptions: they summon the GPUI input window by its hotkey, type the pinyin of 设置 and press Enter, then drive the management centre through its test
@@ -448,7 +448,7 @@ mod quiet {
     use ft_launcher_core::persist::{encode_user_data, USER_DATA_FILE};
     use ft_launcher_core::user::UserData;
     use ft_launcher_win::windows::Win32::Foundation::HWND;
-    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
+    use ft_launcher_win::windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_WIN, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_F13, VK_F23, VK_LWIN, VK_RWIN};
     use ft_launcher_win::windows::Win32::UI::WindowsAndMessaging::{IsWindow, WM_APP};
     use ft_prefs_core::groups::Group;
     use std::collections::BTreeMap;
@@ -744,6 +744,278 @@ mod quiet {
         tray_click(&l);
         state(&l, &setup, "hidden by the second tray click", |m| is(m, "visible", "0"));
         assert!(wait_until(WAIT, || !l.shown()), "the input window hidden");
+        l.quit_clean();
+    }
+
+    /// A hotkey of this test's thread, as another program has it; its message is read by nobody.
+    struct Registered;
+
+    impl Registered {
+        fn start(mods: HOT_KEY_MODIFIERS, vk: VIRTUAL_KEY) -> Registered {
+            // SAFETY: a hotkey of this thread, given back below.
+            unsafe { RegisterHotKey(None, 1, mods, u32::from(vk.0)) }.expect("the other program's hotkey");
+            Registered
+        }
+    }
+
+    impl Drop for Registered {
+        fn drop(&mut self) {
+            // SAFETY: the hotkey registered above, on the same thread.
+            let _ = unsafe { UnregisterHotKey(None, 1) };
+        }
+    }
+
+    /// A key that no keyboard has and that no program has registered with Win: pressed with Win, it does nothing to the desk.
+    fn unused_with_win() -> VIRTUAL_KEY {
+        // SAFETY: a hotkey of this thread, given back at once.
+        let free = |vk: &u16| unsafe { RegisterHotKey(None, 2, MOD_WIN, u32::from(*vk)).and_then(|()| UnregisterHotKey(None, 2)) }.is_ok();
+        VIRTUAL_KEY((VK_F13.0..=VK_F23.0).find(free).expect("a key from F13 to F23 that is free with Win"))
+    }
+
+    const TAP_ON: &str = r#"{"win_tap_summon":true}"#;
+    const TAP_ON_NOTHING: &str = r#"{"win_tap_summon":true,"fullscreen_win_tap":"nothing"}"#;
+
+    /// A launcher on `preferences.json` with this `data`, its summon registered.
+    fn on(setup: &Setup, data: &str) -> Launcher {
+        prefs_file(setup, data);
+        let l = setup.start_test_build();
+        state(&l, setup, "the summon registered", |m| m.get("hotkey summon").is_some_and(|v| v.contains("registered")));
+        l
+    }
+
+    fn shows(l: &Launcher, setup: &Setup) -> u64 {
+        count(&state(l, setup, "the shows so far", |m| m.contains_key("shows")), "shows")
+    }
+
+    /// The input window shows with the foreground, which only its own window can have.
+    fn shown_in_front(l: &Launcher, what: &str) {
+        l.wait_shown(what, |_| true);
+        assert!(wait_until(WAIT, || l.input_window().is_some_and(|h| foreground() == h)), "{what}: the input window in front; {}", desk_report());
+    }
+
+    fn hidden(l: &Launcher, what: &str) {
+        assert!(wait_until(WAIT, || !l.shown()), "{what}: the input window hidden; {}", desk_report());
+    }
+
+    /// K-435: a tap of either Win key shows the input window, the next hides it, Start opens at neither, and the summon
+    /// hotkey does what it did.
+    #[test]
+    fn k435_a_tap_of_the_win_key_shows_and_hides_the_input_window() {
+        let _one = serial();
+        let _desk = Desk::new();
+        let _plain = WinKeysToSystem::start();
+        let setup = Setup::new("k435");
+        let l = on(&setup, TAP_ON);
+        front_editor_if_needed();
+        for vk in [VK_LWIN, VK_RWIN] {
+            win_tap(vk);
+            shown_in_front(&l, "K-435: the first tap");
+            start_stays_closed("K-435: the first tap");
+            assert!(l.shown(), "K-435: it stays shown");
+            win_tap(vk);
+            hidden(&l, "K-435: the second tap");
+            start_stays_closed("K-435: the second tap");
+        }
+        front_editor_if_needed();
+        hotkey();
+        shown_in_front(&l, "K-435: the summon hotkey");
+        hotkey();
+        hidden(&l, "K-435: the summon hotkey again");
+        l.quit_clean();
+    }
+
+    /// K-436, with keys that do nothing to the desk: Win with another key ([`unused_with_win`]) and Win with Ctrl held
+    /// before are no tap; the tap after them is one. Win+E and Win+L are for a person to try.
+    #[test]
+    fn k436_win_with_another_key_is_no_tap() {
+        let _one = serial();
+        let desk = Desk::new();
+        let _plain = WinKeysToSystem::start();
+        let setup = Setup::new("k436");
+        let l = on(&setup, TAP_ON);
+        front_editor_if_needed();
+        let before = shows(&l, &setup);
+        for (first, second) in [(VK_LWIN, unused_with_win()), (VK_CONTROL, VK_LWIN)] {
+            send_keys(&[key_input(first, false)]);
+            std::thread::sleep(Duration::from_millis(30));
+            press(second);
+            send_keys(&[key_input(first, true)]);
+            let opened = wait_until(Duration::from_millis(1200), start_open);
+            assert_eq!(shows(&l, &setup), before, "K-436: {first:?} with {second:?} shows nothing");
+            assert!(!l.shown());
+            if opened {
+                // Ctrl with Win is the system's, whatever it does with it.
+                assert_eq!(first, VK_CONTROL, "Win with another key opens no Start");
+                start_opened("closing it", desk.editor);
+            }
+        }
+        win_tap(VK_LWIN);
+        shown_in_front(&l, "K-436: the tap after them");
+        start_stays_closed("K-436: the tap after them");
+        l.quit_clean();
+    }
+
+    /// K-437: a full-screen program in front and 全屏时单按 Win 键 as it is by default: Start opens and no window of ours shows. The
+    /// do-not-summon list alone leaves the key to the system too (REQ-440).
+    #[test]
+    fn k437_over_a_program_we_do_not_summon_over_the_tap_opens_start() {
+        let _one = serial();
+        let desk = Desk::new();
+        let _plain = WinKeysToSystem::start();
+        let setup = Setup::new("k437");
+        let l = on(&setup, &format!(r#"{{"win_tap_summon":true,"fullscreen_win_tap":"nothing","no_summon":["{LISTED}"]}}"#));
+        let listed = Fixture::listed(&setup);
+        front(&desk, &listed);
+        state(&l, &setup, "the rows yielded to the listed program", |m| rows(m, "yielded"));
+        let before = shows(&l, &setup);
+        win_tap(VK_LWIN);
+        start_opened("REQ-440: over a listed program", listed.hwnd);
+        assert_eq!(shows(&l, &setup), before, "REQ-440: nothing shown over a listed program");
+        l.quit_clean();
+        drop(listed);
+
+        let setup = Setup::new("k437-full");
+        let l = on(&setup, TAP_ON);
+        let full = Fixture::full(&setup);
+        front(&desk, &full);
+        state(&l, &setup, "the rows yielded to the full-screen program", |m| rows(m, "yielded"));
+        let before = shows(&l, &setup);
+        win_tap(VK_LWIN);
+        start_opened("K-437", full.hwnd);
+        assert_eq!(shows(&l, &setup), before, "K-437: no window of ours");
+        assert!(!l.shown());
+        l.quit_clean();
+    }
+
+    /// K-437, with no time for the guard to have looked: the program opens full screen, and the tap comes at once.
+    #[test]
+    fn k437_a_tap_right_after_the_program_opened_full_screen_opens_start() {
+        let _one = serial();
+        let desk = Desk::new();
+        let _plain = WinKeysToSystem::start();
+        let setup = Setup::new("k437-new");
+        let l = on(&setup, TAP_ON);
+        let before = shows(&l, &setup);
+        for _ in 0..3 {
+            desk.focus_editor();
+            let full = Fixture::full(&setup);
+            if !wait_until(Duration::from_secs(1), || foreground() == full.hwnd) {
+                give(&desk, full.hwnd);
+            }
+            win_tap(VK_LWIN);
+            start_opened("K-437", full.hwnd);
+        }
+        assert_eq!(shows(&l, &setup), before, "K-437: no window of ours");
+        l.quit_clean();
+    }
+
+    /// K-438: switched off on the page, a tap opens Start again; so it does once the program has quit with the switch on.
+    #[test]
+    fn k438_off_or_quit_the_tap_opens_start() {
+        use super::desktop::update::{click, close_settings, open_page, query};
+        use ft_launcher_win::centre::hotkeys::ID_WIN_TAP;
+        let _one = serial();
+        let desk = Desk::new();
+        let _plain = WinKeysToSystem::start();
+        let setup = Setup::new("k438");
+        let l = on(&setup, TAP_ON);
+        front_editor_if_needed();
+        let line = format!("switch_{ID_WIN_TAP}");
+        open_page(&l, &setup, "快捷键");
+        for (to, was) in [("0", "1"), ("1", "0")] {
+            query(&l, &setup, "the switch as it was", |m| is(m, &line, was));
+            click(&l, ID_WIN_TAP);
+            query(&l, &setup, "the switch clicked", |m| is(m, &line, to));
+            desk.focus_editor();
+            win_tap(VK_LWIN);
+            if to == "0" {
+                start_opened("K-438: switched off", desk.editor);
+                assert!(!l.shown(), "K-438: no window of ours");
+            } else {
+                shown_in_front(&l, "switched on again");
+                win_tap(VK_LWIN);
+                hidden(&l, "switched on again");
+            }
+        }
+        close_settings(&l);
+        l.quit_clean();
+        desk.focus_editor();
+        win_tap(VK_LWIN);
+        start_opened("K-438: the program has quit", desk.editor);
+    }
+
+    /// K-439: 不起作用: over a full-screen program a tap does nothing and the program keeps its focus; once it is no longer full
+    /// screen, a tap shows the input window.
+    #[test]
+    fn k439_nothing_over_a_full_screen_program() {
+        let _one = serial();
+        let desk = Desk::new();
+        let _plain = WinKeysToSystem::start();
+        let setup = Setup::new("k439");
+        let l = on(&setup, TAP_ON_NOTHING);
+        let full = Fixture::full(&setup);
+        front(&desk, &full);
+        state(&l, &setup, "the rows yielded to the full-screen program", |m| rows(m, "yielded"));
+        let before = shows(&l, &setup);
+        let from = full.mark();
+        win_tap(VK_LWIN);
+        start_stays_closed("K-439");
+        assert_eq!(shows(&l, &setup), before, "K-439: no window of ours");
+        assert!(!l.shown());
+        assert_eq!(foreground(), full.hwnd, "K-439: the program still in front; {}", desk_report());
+        assert!(!full.lost_focus_in(&full.tail(from)), "K-439: the program kept its focus");
+        // At once: the tap is judged by what is in front then, not by the last evaluation.
+        full.shape(FRAMED);
+        win_tap(VK_LWIN);
+        shown_in_front(&l, "K-439: no longer full screen");
+        start_stays_closed("K-439: no longer full screen");
+        l.quit_clean();
+    }
+
+    /// REQ-414: Win alone in the summon's field names the switch, the field goes on recording, and Start stays closed, with the
+    /// switch off.
+    #[test]
+    fn win_alone_in_the_summons_field_names_the_switch() {
+        use super::desktop::update::{arrived, click, close_settings, open_page, query, says};
+        use ft_launcher_win::centre::hotkeys::{text, ID_SUMMON};
+        let _one = serial();
+        let desk = Desk::new();
+        let _plain = WinKeysToSystem::start();
+        let setup = Setup::new("win-alone");
+        let l = on(&setup, "{}");
+        front_editor_if_needed();
+        let settings = open_page(&l, &setup, "快捷键");
+        // The window takes the focus as it comes up, and that ends a recording begun before.
+        arrived(&l, &setup);
+        click(&l, ID_SUMMON);
+        query(&l, &setup, "the field records", |m| is(m, "recording", "1"));
+        // It goes in a moment after; a press begun before it is not a tap it could know.
+        assert!(wait_until(WAIT, || l.log_text().contains("the keyboard hook is in")), "the hook is in while the field records");
+        win_tap(VK_LWIN);
+        query(&l, &setup, "the switch named", |m| says(m, text::WIN_ALONE) && is(m, "recording", "1"));
+        start_stays_closed("REQ-414");
+        // A main key that another program registered does not reach the field, which sees Win alone; the hook knows better.
+        // Each press by itself: the tap comes right after such a combination.
+        for _ in 0..2 {
+            {
+                let main = unused_with_win();
+                let _other = Registered::start(MOD_WIN, main);
+                send_keys(&[key_input(VK_LWIN, false)]);
+                std::thread::sleep(Duration::from_millis(30));
+                press(main);
+                send_keys(&[key_input(VK_LWIN, true)]);
+                query(&l, &setup, "a main key that is taken", |m| says(m, text::MODIFIERS_ONLY) && !says(m, text::WIN_ALONE) && is(m, "recording", "1"));
+            }
+            win_tap(VK_LWIN);
+            query(&l, &setup, "the switch named again", |m| says(m, text::WIN_ALONE));
+        }
+        assert_eq!(foreground(), settings, "the settings window in front; {}", desk_report());
+        press(VK_ESCAPE);
+        query(&l, &setup, "the recording ended", |m| is(m, "recording", "0"));
+        close_settings(&l);
+        desk.focus_editor();
+        win_tap(VK_LWIN);
+        start_opened("the switch is off", desk.editor);
         l.quit_clean();
     }
 }

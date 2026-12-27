@@ -31,6 +31,7 @@ pub mod sources;
 pub mod startup;
 pub mod storage;
 pub mod takeback;
+pub mod wintap;
 pub mod theme;
 pub mod tool;
 pub mod tray;

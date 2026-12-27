@@ -61,7 +61,7 @@ pub use appearance::{AppearanceDone, AppearanceEdit, AppearanceHooks, Appearance
 pub use commands::{CommandsDone, CommandsEdit, CommandsHooks, CommandsNow, UserItemsNow};
 pub use fields::{Change, Done};
 pub use general::{GeneralDone, GeneralEdit, GeneralHooks, GeneralNow};
-pub use hotkeys::{HotkeysDone, HotkeysEdit, HotkeysHooks, HotkeysNow};
+pub use hotkeys::{HotkeysDone, HotkeysEdit, HotkeysHooks, HotkeysNow, HotkeysSwitch};
 pub use page::{Current, PageId, Section, Side};
 pub use quiet::{QuietDone, QuietEdit, QuietHooks, QuietNow};
 
@@ -689,7 +689,9 @@ fn page_event(page: PageId, event: &Event) {
                 hotkeys::HotkeysSaid::Nothing => {}
                 hotkeys::HotkeysSaid::Arm(slot) => hotkeys_arm(slot),
                 hotkeys::HotkeysSaid::Default(slot) => hotkeys_apply(HotkeysEdit::Default(slot)),
-                hotkeys::HotkeysSaid::TakeBack => hotkeys_take_back(),
+                hotkeys::HotkeysSaid::TakeBack => hotkeys_switch(|now| HotkeysSwitch::TakeBack(!now.take_back)),
+                hotkeys::HotkeysSaid::WinTap => hotkeys_switch(|now| HotkeysSwitch::WinTap(!now.win_tap)),
+                hotkeys::HotkeysSaid::FullscreenWinTap(to) => hotkeys_switch(|_| HotkeysSwitch::FullscreenWinTap(to)),
                 hotkeys::HotkeysSaid::ToCommands => switch_to(PageId::CommandHotkeys),
             }
         }
@@ -724,7 +726,7 @@ fn page_event(page: PageId, event: &Event) {
         PageId::Guide => match guide::said(event) {
             guide::GuideSaid::Nothing => {}
             guide::GuideSaid::Page(id) => switch_to(id),
-            guide::GuideSaid::TakeBack => hotkeys_take_back(),
+            guide::GuideSaid::TakeBack => hotkeys_switch(|now| HotkeysSwitch::TakeBack(!now.take_back)),
             guide::GuideSaid::Done => dirty(),
         },
         PageId::Apps => match apps::event(event) {
@@ -1906,6 +1908,11 @@ pub fn hotkey_pressed(hk: ft_common::summon::Hotkey) -> bool {
     true
 }
 
+thread_local! {
+    /// REQ-414: the keys the field got last are a tap of the Win key ([`hotkeys::win_alone`]).
+    static WIN_ALONE: Cell<bool> = const { Cell::new(false) };
+}
+
 /// One input to the recorder of the field being recorded, and what its step means for the page: `Some(true)`
 /// swallowed, `Some(false)` the recording ended and the key is an ordinary one again (Tab), `None` passed on as if
 /// the recorder were not there.
@@ -1939,7 +1946,7 @@ fn recorder_step(input: ft_prefs_core::recorder::Input) -> Option<bool> {
             Some(true)
         }
         Step::Refused(r) => {
-            let text = hotkeys::refused_text(r);
+            let text = hotkeys::refused_text(slot, r, WIN_ALONE.with(|w| w.get()));
             log(&format!("settings: recording refused: {text}"));
             hotkeys_say(slot, Some(text));
             Some(true)
@@ -1966,6 +1973,7 @@ fn hotkeys_arm(slot: Slot) {
     let mut recorder = ft_prefs_core::recorder::Recorder::OFF;
     let _ = recorder.step(ft_prefs_core::recorder::Input::Arm);
     RECORDING.with(|r| r.set(hotkeys::Recording { slot: Some(slot), recorder }));
+    WIN_ALONE.with(|w| w.set(false));
     hotkeys_say(slot, None);
     if let Some(ask) = OWN_LOOP.with(|o| o.get()) {
         ask();
@@ -1984,13 +1992,19 @@ pub fn pre_translate(msg: &MSG) -> bool {
     if !swallowing() {
         return false;
     }
+    let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+    WIN_ALONE.with(|w| w.set(hotkeys::win_alone(w.get(), msg.wParam.0, down)));
+    if msg.wParam.0 == usize::from(crate::wintap::MASK) {
+        // Ours, to keep Start closed: no key of the person's.
+        return true;
+    }
     let holds_now = |hk| hotkeys_now().is_some_and(|n| n.holds(hk));
     let Some(input) = crate::hotkeys::recorder_input(msg, holds_now) else { return false };
     let answer = recorder_step(input);
     dirty();
     match answer {
         Some(true) => true,
-        _ if !swallowing() && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) => {
+        _ if !swallowing() && down => {
             // SAFETY: posting to our own window the message it was sent.
             let _ = unsafe { PostMessageW(Some(msg.hwnd), msg.message, msg.wParam, msg.lParam) };
             true
@@ -2172,10 +2186,10 @@ fn hotkeys_apply(edit: HotkeysEdit) {
     hotkeys_changed(now);
 }
 
-/// 抢回呼出快捷键 clicked: a refusal goes on the summon's line.
-fn hotkeys_take_back() {
+/// One of the page's switches: what it is to be, from what the page shows. A refusal goes on the summon's line.
+fn hotkeys_switch(to: impl FnOnce(&HotkeysNow) -> HotkeysSwitch) {
     let (Some(hooks), Some(shown)) = (HOTKEYS.with(|h| h.get()), SHOWN_HOTKEYS.with(|s| s.get())) else { return };
-    match (hooks.take_back)(!shown.take_back) {
+    match (hooks.switch)(to(&shown)) {
         Ok(now) => {
             hotkeys_say(Slot::Summon, None);
             hotkeys_changed(&now);
@@ -2968,7 +2982,7 @@ mod tests {
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((Slot::Summon, "x".to_string())));
         // Fix 2, S6: the rows shown are set too, so the test fails when their reset is removed.
         let row = ft_prefs_core::table::Row { stored: ft_common::summon::Hotkey::DEFAULT, status: ft_prefs_core::table::Status::Unavailable(ft_prefs_core::table::Why::Taken) };
-        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: row, history: row, take_back: false, taking: false, failed: false })));
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow::plain(row, row))));
         assert!(recording() && swallowing());
         assert!(end_hotkeys_page(), "the recording ended");
         assert!(!recording() && !swallowing(), "nothing records or swallows after the window is gone");
@@ -2987,18 +3001,18 @@ mod tests {
         let k = ft_common::summon::Hotkey::DEFAULT;
         let held = Row { stored: k, status: Status::Registered(HotkeyId::from_message(1).expect("an id")) };
         let lost = Row { stored: k, status: Status::Unavailable(Why::Lost) };
-        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held, take_back: false, taking: false, failed: false })));
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow::plain(held, held))));
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((Slot::Summon, "older refusal".to_string())));
-        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held, take_back: false, taking: false, failed: false });
+        hotkeys_changed(&hotkeys::HotkeysNow::plain(lost, held));
         assert!(HOTKEY_SAID.with(|s| s.borrow().is_none()), "the summon's older refusal is dropped");
         // A row that was already Lost keeps a line said since.
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((Slot::Summon, "said since".to_string())));
-        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held, take_back: false, taking: false, failed: false });
+        hotkeys_changed(&hotkeys::HotkeysNow::plain(lost, held));
         assert!(HOTKEY_SAID.with(|s| s.borrow().as_ref().is_some_and(|(_, t)| t == "said since")));
         // The history's refusal is not the summon's.
         HOTKEY_SAID.with(|s| *s.borrow_mut() = Some((Slot::History, "history's".to_string())));
-        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow { summon: held, history: held, take_back: false, taking: false, failed: false })));
-        hotkeys_changed(&hotkeys::HotkeysNow { summon: lost, history: held, take_back: false, taking: false, failed: false });
+        SHOWN_HOTKEYS.with(|s| s.set(Some(hotkeys::HotkeysNow::plain(held, held))));
+        hotkeys_changed(&hotkeys::HotkeysNow::plain(lost, held));
         assert!(HOTKEY_SAID.with(|s| s.borrow().as_ref().is_some_and(|(slot, _)| *slot == Slot::History)));
         SHOWN_HOTKEYS.with(|s| s.set(None));
         HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
@@ -3283,7 +3297,7 @@ mod tests {
     fn an_entry_lands_on_its_page() {
         std::thread::spawn(|| {
             plugins_hooks_for_tests();
-            install_hotkeys(HotkeysHooks { current: || None, apply: |_, _| unreachable!(), retry: || None, take_back: |_| unreachable!() });
+            install_hotkeys(HotkeysHooks { current: || None, apply: |_, _| unreachable!(), retry: || None, switch: |_| unreachable!() });
             assert_eq!(landing(None, None), Some(PageId::Hotkeys), "closed: the first page of 设置 listed");
             assert_eq!(landing(None, Some(PageId::Hotkeys)), Some(PageId::Hotkeys));
             assert_eq!(landing(None, Some(PageId::Commands)), Some(PageId::Hotkeys), "指令 is not listed without its hooks");

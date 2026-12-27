@@ -441,7 +441,7 @@ pub fn items(now: &AppearanceNow, last_custom: Option<ft_actions_core::tools::Rg
             swatch: swatch(row, now, last_custom).map(|c| (c.0, c.1, c.2)),
         })
         .collect();
-    out.push(Item::Choice { id: ID_ACCENT, label: text::ACCENT.to_string(), options: accents, selected: Some(accent_row(now.accent)) });
+    out.push(Item::Choice { id: ID_ACCENT, label: text::ACCENT.to_string(), options: accents, selected: Some(accent_row(now.accent)), enabled: true });
     STATE.with(|s| {
         let s = s.borrow();
         out.push(s.custom.limited(ID_CUSTOM, text::CUSTOM, CUSTOM_UNITS));

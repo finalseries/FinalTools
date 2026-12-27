@@ -98,7 +98,11 @@ pub fn switch_if(id: Id, label: &str, on: bool, enabled: bool) -> Item {
 }
 
 pub fn choice(id: Id, label: &str, options: &[&str], selected: Option<usize>) -> Item {
-    Item::Choice { id, label: label.to_string(), options: options.iter().map(|o| Opt::plain(*o)).collect(), selected }
+    choice_if(id, label, options, selected, true)
+}
+
+pub fn choice_if(id: Id, label: &str, options: &[&str], selected: Option<usize>, enabled: bool) -> Item {
+    Item::Choice { id, label: label.to_string(), options: options.iter().map(|o| Opt::plain(*o)).collect(), selected, enabled }
 }
 
 pub fn button(id: Id, label: &str) -> Button {
