@@ -69,8 +69,10 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
   before its first text (`setup::take_settings`). The silent Setup inside gets it as `/LANG=`, for its messages in `/TOLD=`.
 - **A silent run** writes no language and keeps one that waits.
 - **The wizard** has the choice in the line of its buttons, on the first page. Inno Setup reads its own texts once, so
-  choosing the other language starts the wizard anew in it, with the plug-ins as they were checked, and closes this one. It
-  is started anew in the same way where Setup came up in another language than the rule says.
+  choosing the other language starts the wizard anew in it, with the plug-ins as they were checked. It
+  is started anew in the same way where Setup came up in another language than the rule says. The one it replaces waits out
+  of sight and ends with its exit code. The start goes through `CreateProcess`: the script's `Exec` refuses to start the
+  Setup it is called from.
 - **The uninstaller** keeps the texts of the language FinalTools was installed in. Where the one set since is another, it
   asks its first question with the script's own texts and then runs itself once more with `/SILENT /ASKED=1`: Inno Setup asks
   nothing then, and what is still to be asked and said comes from the script, in that language.

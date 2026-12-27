@@ -276,6 +276,17 @@ const
   CLOSE_WAIT_MS = 10000;
   { At most this many launcher windows are closed; each data folder has one. }
   MAX_LAUNCHERS = 20;
+  { STARTUPINFO in 64 bits. }
+  STARTUP_INFO_BYTES = 104;
+  INFINITE_WAIT = $FFFFFFFF;
+  QS_ALLINPUT = $04FF;
+  PM_REMOVE = 1;
+
+type
+  { STARTUPINFO, PROCESS_INFORMATION and MSG in 64 bits, as the numbers of eight bytes they are made of. }
+  TStartupInfo = array [0..12] of NativeUInt;
+  TProcessInfo = array [0..2] of NativeUInt;
+  TWaitingMessage = array [0..5] of NativeUInt;
 
 function GetWindowThreadProcessId(Wnd: HWND; var ProcessId: DWORD): DWORD;
   external 'GetWindowThreadProcessId@user32.dll stdcall';
@@ -285,6 +296,19 @@ function WaitForSingleObject(Handle: THandle; Milliseconds: DWORD): DWORD;
   external 'WaitForSingleObject@kernel32.dll stdcall';
 function CloseHandle(Handle: THandle): Integer;
   external 'CloseHandle@kernel32.dll stdcall';
+procedure ExitProcess(Code: UINT);
+  external 'ExitProcess@kernel32.dll stdcall';
+function GetExitCodeProcess(Handle: THandle; var Code: DWORD): BOOL;
+  external 'GetExitCodeProcess@kernel32.dll stdcall';
+function CreateProcess(Exe, CommandLine: String; ProcessSecurity, ThreadSecurity: NativeUInt; InheritHandles: BOOL; Flags: DWORD;
+  Environment, Folder: NativeUInt; var Startup: TStartupInfo; var Made: TProcessInfo): BOOL;
+  external 'CreateProcessW@kernel32.dll stdcall';
+function MsgWaitForMultipleObjects(Count: DWORD; var Handle: NativeUInt; All: BOOL; Milliseconds, Mask: DWORD): DWORD;
+  external 'MsgWaitForMultipleObjects@user32.dll stdcall';
+function PeekMessage(var Message: TWaitingMessage; Wnd: HWND; First, Last, Remove: UINT): BOOL;
+  external 'PeekMessageW@user32.dll stdcall';
+function DispatchMessage(var Message: TWaitingMessage): NativeInt;
+  external 'DispatchMessageW@user32.dll stdcall';
 function MessageBox(Wnd: HWND; Text, Caption: String; Flags: UINT): Integer;
   external 'MessageBoxW@user32.dll stdcall';
 
@@ -345,7 +369,11 @@ begin
   if (Result = '') and LoadStringFromFile(Folder + 'preferences.json', Read) then
   begin
     Text := String(Read);
+    { The white space JSON has between its parts. }
     StringChangeEx(Text, ' ', '', True);
+    StringChangeEx(Text, #9, '', True);
+    StringChangeEx(Text, #13, '', True);
+    StringChangeEx(Text, #10, '', True);
     if Pos('"language":"' + ENGLISH_SET + '"', Text) > 0 then
       Result := ENGLISH
     else if Pos('"language":"' + CHINESE_SET + '"', Text) > 0 then
@@ -389,18 +417,37 @@ begin
     Result := DataRootFor(WizardDirValue);
 end;
 
-{ This Setup or uninstaller started once more, without what it was given in LeaveOut and with More. }
-function StartAgain(const Exe, LeaveOut, More: String): Boolean;
+{ This Setup or uninstaller started once more, without what it was given in LeaveOut and with More. Code is what it ends
+  with, where that is waited for. Setup's own Exec refuses to start the Setup it is called from. }
+function StartAgain(const Exe, LeaveOut, More: String; Wait: Boolean; var Code: DWORD): Boolean;
 var
   Params: String;
-  I, Code: Integer;
+  I: Integer;
+  Startup: TStartupInfo;
+  Made: TProcessInfo;
+  Message: TWaitingMessage;
 begin
   for I := 1 to ParamCount do
     if Pos(Lowercase(Copy(ParamStr(I), 1, Pos('=', ParamStr(I)))), LeaveOut) = 0 then
       Params := Params + AddQuotes(ParamStr(I)) + ' ';
-  Result := Exec(Exe, Params + More, '', SW_SHOWNORMAL, ewNoWait, Code);
+  Startup[0] := STARTUP_INFO_BYTES;
+  Result := CreateProcess(Exe, AddQuotes(Exe) + ' ' + Params + More, 0, 0, False, 0, 0, 0, Startup, Made);
   if not Result then
-    Log('could not be started once more: ' + SysErrorMessage(Code));
+  begin
+    Log('could not be started once more: ' + SysErrorMessage(DLLGetLastError));
+    Exit;
+  end;
+  CloseHandle(Made[1]);
+  if Wait then
+  begin
+    { Windows are kept answering meanwhile. }
+    while MsgWaitForMultipleObjects(1, Made[0], False, INFINITE_WAIT, QS_ALLINPUT) = 1 do
+      while PeekMessage(Message, 0, 0, 0, PM_REMOVE) do
+        DispatchMessage(Message);
+    if not GetExitCodeProcess(Made[0], Code) then
+      Code := 1;
+  end;
+  CloseHandle(Made[0]);
 end;
 
 { The uninstaller keeps the language FinalTools was installed in. Where the one set since is another, it asks here, and
@@ -578,10 +625,9 @@ type
 var
   { This version goes over an installed one. }
   Updating: Boolean;
-  { The first page's choice of language, and the wizard goes for one in the other. }
+  { The first page's choice of language. }
   LanguageText: TNewStaticText;
   LanguageBox: TNewComboBox;
-  Leaving: Boolean;
   { The person was asked about the plug-ins here before: what is not there now they do not want. }
   AskedBefore: Boolean;
   PluginBoxes: array of TNewCheckBox;
@@ -824,10 +870,19 @@ begin
     SetPreviousData(PreviousDataKey, 'PluginsAsked', '1');
 end;
 
-{ The wizard in this language. What Setup's loader adds for the Setup it starts is not passed on. }
-function StartInClassic(const Language, More: String): Boolean;
+{ The wizard in this language in place of this Setup, which waits for it out of sight and ends as it did: whoever started
+  this one learns when it is over, and how. Comes back only where it could not be started. What Setup's loader adds for the
+  Setup it starts is not passed on. }
+procedure GoOnInClassic(const Language, More: String);
+var
+  Code: DWORD;
 begin
-  Result := StartAgain(ExpandConstant('{srcexe}'), '/sl5=/lang=/classic=/plugins=', '/CLASSIC=1 /LANG=' + Language + ' ' + More);
+  if StartAgain(ExpandConstant('{srcexe}'), '/sl5=/lang=/classic=/plugins=', '/CLASSIC=1 /LANG=' + Language + ' ' + More, True, Code) then
+  begin
+    { Setup itself has no way to end with a code before it installed anything. Its loader takes the rest away. }
+    DelTree(ExpandConstant('{tmp}'), True, True, True);
+    ExitProcess(Code);
+  end;
 end;
 
 function NewText(Parent: TWinControl; const Caption: String; Left, Top, Width: Integer): TNewStaticText;
@@ -873,15 +928,15 @@ var
   I: Integer;
 begin
   if LanguageBox.ItemIndex = 0 then Wanted := CHINESE else Wanted := ENGLISH;
-  if Leaving or (Wanted = Language) then
+  if Wanted = Language then
     Exit;
   for I := 0 to PLUGINS - 1 do
     if PluginBoxes[I].Checked and PluginBoxes[I].Enabled then
       Ids := Ids + ',' + PluginId(I);
-  Leaving := StartInClassic(Wanted, '/PLUGINS=' + Copy(Ids, 2, Length(Ids)));
-  if Leaving then
-    WizardForm.Close
-  else if Language = CHINESE then
+  WizardForm.Hide;
+  GoOnInClassic(Wanted, '/PLUGINS=' + Copy(Ids, 2, Length(Ids)));
+  WizardForm.Show;
+  if Language = CHINESE then
     LanguageBox.ItemIndex := 0
   else
     LanguageBox.ItemIndex := 1;
@@ -903,12 +958,6 @@ begin
   LanguageBox.Items.Add('English');
   if Language = CHINESE then LanguageBox.ItemIndex := 0 else LanguageBox.ItemIndex := 1;
   LanguageBox.OnChange := @LanguageChosen;
-end;
-
-procedure CancelButtonClick(CurPageID: Integer; var Cancel, Confirm: Boolean);
-begin
-  if Leaving then
-    Confirm := False;
 end;
 
 procedure MakeWelcome;
@@ -1448,7 +1497,7 @@ begin
   Preparing.Free;
 end;
 
-{ Setup ends here once the window did everything, or the wizard was started in the language in use. }
+{ Setup ends here once the window did everything, or the wizard in the language in use did. }
 function InitializeSetup: Boolean;
 var
   Given: String;
@@ -1460,7 +1509,7 @@ begin
   begin
     if PluginsGiven then
       Given := AddQuotes('/PLUGINS=' + ExpandConstant('{param:PLUGINS|}'));
-    Result := not StartInClassic(Language, Given);
+    GoOnInClassic(Language, Given);
   end;
 end;
 
@@ -1578,13 +1627,16 @@ begin
     Result := MsgBox(Said('DeleteData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
 end;
 
-{ Where the second run cannot be started, this one goes on, in the language it was installed in. }
+{ The second run deletes the file this one was started from, so it is not waited for. Where it cannot be started, this one
+  goes on, in the language it was installed in. }
 function InitializeUninstall: Boolean;
+var
+  Code: DWORD;
 begin
   Result := UninstallSilent or (Language = ActiveLanguage);
   if not Result then
     if SayInOther('ConfirmUninstall', MB_YESNO or MB_ICONQUESTION or MB_DEFBUTTON2) = IDYES then
-      Result := not StartAgain(ExpandConstant('{uninstallexe}'), '/secondphase=/firstphasewnd=/initprocwnd=/asked=', '/SILENT /ASKED=1');
+      Result := not StartAgain(ExpandConstant('{uninstallexe}'), '/secondphase=/firstphasewnd=/initprocwnd=/asked=', '/SILENT /ASKED=1', False, Code);
 end;
 
 procedure InitializeUninstallProgressForm;
