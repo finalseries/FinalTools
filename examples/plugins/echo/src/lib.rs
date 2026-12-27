@@ -30,6 +30,7 @@
 //! `!window` makes its panel a window of its own ([`window`]), and says each key told and each press in a notice; once `keys` is typed there, every key is told until Esc. The command in `on-open.txt` in its folder is carried out at each `Open`,
 //! also where nothing is typed, and the one in `on-start.txt` when the process starts.
 
+mod blocks;
 #[cfg(windows)]
 pub mod window;
 
@@ -77,6 +78,7 @@ pub struct Echo {
     strip: Option<(String, String)>,
     /// How loud the strip's first item is.
     loud: u16,
+    player: Option<blocks::Player>,
     /// `!window`: its handle.
     window: Option<u64>,
 }
@@ -94,7 +96,7 @@ struct Entry {
 impl Plugin for Echo {
     fn started(&mut self, host: &mut Host) {
         if let Ok(command) = std::fs::read_to_string(host.data_dir().join("on-start.txt")) {
-            self.command(&command, host);
+            self.command(command.trim_end(), host);
         }
     }
 
@@ -104,6 +106,10 @@ impl Plugin for Echo {
     }
 
     fn strip(&mut self, act: Act, host: &mut Host) {
+        if let Some(player) = &mut self.player {
+            player.act(act);
+            return player.show(host);
+        }
         let Some((_, did)) = &mut self.strip else { return };
         *did = match act {
             Act::Pressed { button } => button,
@@ -136,7 +142,7 @@ impl Plugin for Echo {
                     Some(other) => self.typed = format!("record: {other:?}"),
                 }
                 if let Ok(command) = std::fs::read_to_string(host.data_dir().join("on-open.txt")) {
-                    if !self.command(&command, host) {
+                    if !self.command(command.trim_end(), host) {
                         return;
                     }
                 }
@@ -379,7 +385,15 @@ impl Echo {
                 self.gauge = arg.parse().ok();
                 self.show_gauge(host);
             }
-            "strip" => {
+            "blocks" if host.takes_blocks() && !arg.is_empty() => {
+                let player = blocks::Player::new(arg);
+                player.show(host);
+                self.player = Some(player);
+                self.strip = None;
+            }
+            "strip" | "blocks" => {
+                self.player = None;
+                let arg = if verb == "blocks" && !arg.is_empty() { "月光码头" } else { arg };
                 self.strip = (!arg.is_empty()).then(|| (arg.to_string(), String::new()));
                 self.show_strip(host);
             }

@@ -8,7 +8,7 @@ use std::time::Instant;
 use ft_plugin_core::strip::{Act, Choice, Item, STEPS};
 use gpui::{div, prelude::*, px, App, Context, Div, FontWeight, Hsla, Render, ScrollHandle, SharedString, Window};
 
-use super::slide::Slides;
+use crate::slide::Slides;
 use super::{glyph, one_line, StripEvent, StripHost};
 use crate::glass::{self, Backdrop, Glassy};
 use crate::listing;

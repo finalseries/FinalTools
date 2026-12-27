@@ -297,7 +297,7 @@ after keystrokes.
   a plug-in for them while the window comes up: the last ones sent are drawn, and `shown` follows the first frame.
   A `badge` stands at the upper left, outside the rings.
 - **The strip** (the owner's wish of 2026-12-26: the music that plays, over the box and not in it). What a background plug-in sends as
-  `strip` (`design.md`, section 3) stands 8 units over the input window, as wide as that and 72 high, in a window of its own
+  `strip` (`design.md`, section 3) stands 8 units over the input window, as wide as that and 72 high for the original fields, 40 to 128 high for a layout, in a window of its own
   (`ft_ui::strip`, `app/strip.rs`): the input window keeps its size, place and height, and every plug-in can have one with no
   drawing of its own. There is one strip: with several, that of the first in the list of plug-ins.
   - It follows the input window: shown after its first frame, moved and hidden with it. While a panel or a confirm step has the
@@ -309,12 +309,25 @@ after keystrokes.
   - When a panel comes, or it has nothing more to show, it goes down into the input window's top in 120 milliseconds, and comes out of it
     in 190 when the panel goes. It is there at once with the input window itself, and with the system's animation off.
   - Neither it nor its list is ever activated or has the keyboard: the box goes on taking what is typed, with the strip over the results too.
-  - The picture, the title and 展开 open the plug-in as choosing it does. The capsule opens the list under it, 324 wide, which scrolls
+  - The original fields become a block tree before drawing. In that form the picture, the title and 展开 open the plug-in as choosing it does. The capsule opens the list under it, 324 wide, which scrolls
     from 340 high on; typing, another key or a press in the input window takes the list away, and Esc the list alone.
   - Its bars, and a breath of its ground, have the colour there is most of in the picture the plug-in sent; a grey picture, or none,
     leaves them as they are, and so does high contrast.
   - What a button does is said in the second line while the pointer is on it. The second line changes by going up, at once with
     the system's animation off. Nothing is drawn while it is hidden, and else only when a line is due or every half second for the bar.
+  - In a layout the host owns the frame, clipping, tint and motion. It uses the actual height plus the gap at summon, and
+    remembers that height for centring until the next summon. At the top edge a dragged window makes room for the current
+    height without writing a different remembered position. Folding clips the contents from above.
+  - Moving over the surface switches all hover blocks together. A local toggle keeps them open until the view is closed
+    or its leave delay expires. Returning cancels the deadline. A drag keeps its value over a replacement tree, and
+    scroll offsets and open views survive by id, including in the inactive branches. No toggle, hover or scroll waits
+    for a process round trip. The input row keeps Space and the rest of the keyboard.
+  - To try the example, install a development copy of Echo with `background` and `strip` true. Put `blocks normal` in
+    its data folder's `on-start.txt` with an optional `strip.png` beside it. Or enter `!blocks normal` in its panel
+    and leave the panel. Try `muted`, `steps`, `long`, `empty` and `group` in place of `normal`, or `!strip Title`
+    for the original fields. The 96-high example uses a 316-wide row with a 72-square picture and a column of title,
+    hover controls and remaining time. A divider separates a three-line view from that row. Toggle the room name
+    to replace those lines with the scrolling list for as long as the pointer is there and another 500 ms.
 - **A window of the plug-in's own** (the owner's wish of 2026-12-26: a plug-in that draws what the components cannot is in the panel
   all the same, with no second window). The tree is a `window` alone (`design.md`, section 4), and that window stands over the place
   under the input row, with a notice's strip left free under it (`app/hosted.rs`).
