@@ -90,6 +90,26 @@ pub(super) fn place_notice(text: &str) {
     place_entry(text, false);
 }
 
+/// The height of the notice window at `width` for all of `text`. Both count the window's border, which the text and
+/// its margins ([`on_notice`]'s paint) do not get.
+fn notice_height(hwnd: HWND, font: HFONT, text: &str, dpi: u32, width: i32) -> i32 {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: plain queries and measuring on our own window, with a font the app owns.
+    unsafe {
+        let (mut outer, mut client) = (RECT::default(), RECT::default());
+        let _ = GetWindowRect(hwnd, &mut outer);
+        let _ = GetClientRect(hwnd, &mut client);
+        let border = (outer.right - outer.left - client.right, outer.bottom - outer.top - client.bottom);
+        let mut rc = RECT { left: 0, top: 0, right: width - border.0 - 2 * px(dpi, 16), bottom: 0 };
+        let hdc = windows::Win32::Graphics::Gdi::GetDC(Some(hwnd));
+        let old = SelectObject(hdc, font.into());
+        DrawTextW(hdc, &mut wide, &mut rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(hdc, old);
+        windows::Win32::Graphics::Gdi::ReleaseDC(Some(hwnd), hdc);
+        rc.bottom + 2 * px(dpi, 12) + border.1
+    }
+}
+
 /// Shows a notice, `linked` if a click on it opens 快捷键. Text and flag are published in one borrow, before the test
 /// state is written (S4).
 fn place_entry(text: &str, linked: bool) {
@@ -107,17 +127,9 @@ fn place_entry(text: &str, linked: bool) {
     let Some(m) = mons.infos.get(at.pointer_monitor).or(mons.infos.first()) else { return };
     let dpi = m.dpi.0;
     let width = px(dpi, 480).min(m.work.width());
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    let mut rc = RECT { left: 0, top: 0, right: width - 2 * px(dpi, 16), bottom: 0 };
-    // SAFETY: measuring and showing our own notice window.
+    let height = notice_height(h.notice, font, text, dpi, width);
+    // SAFETY: showing our own notice window.
     unsafe {
-        let hdc = windows::Win32::Graphics::Gdi::GetDC(Some(h.notice));
-        let old = SelectObject(hdc, font.into());
-        let mut buf = wide.clone();
-        DrawTextW(hdc, &mut buf, &mut rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-        SelectObject(hdc, old);
-        windows::Win32::Graphics::Gdi::ReleaseDC(Some(h.notice), hdc);
-        let height = rc.bottom + 2 * px(dpi, 12);
         let x = m.work.left + (m.work.width() - width) / 2;
         let y = m.work.bottom - height - px(dpi, 24);
         // During a pick the notice goes right under the overlay: it never covers it or takes its clicks (03).
@@ -307,6 +319,36 @@ mod tests {
         assert_eq!(joined_notice(None, "", true, reminder), None);
         assert_eq!(joined_notice(Some(start), "已导出备份。", true, reminder), None, "replaced meanwhile");
         assert_eq!(joined_notice(Some(start), start, false, reminder), None, "no longer on screen");
+    }
+
+    /// The room the paint gives the text holds all its lines, tails of letters included, at every length.
+    #[test]
+    fn a_notice_is_high_enough_for_its_text() {
+        for dpi in [96, 144, 192] {
+            // SAFETY: a hidden window with the notice's style and a font, both destroyed below.
+            unsafe {
+                let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP | WS_BORDER, 0, 0, 100, 40, None, None, None, None).unwrap();
+                let font = CreateFontW(-px(dpi, 20), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, crate::tool::FONT);
+                let width = px(dpi, 480);
+                for n in 1..90 {
+                    let text = "g ".repeat(n);
+                    let height = notice_height(hwnd, font, &text, dpi, width);
+                    SetWindowPos(hwnd, None, 0, 0, width, height, SWP_NOACTIVATE | SWP_NOZORDER).unwrap();
+                    let mut client = RECT::default();
+                    GetClientRect(hwnd, &mut client).unwrap();
+                    let mut needs = RECT { right: client.right - 2 * px(dpi, 16), ..Default::default() };
+                    let hdc = windows::Win32::Graphics::Gdi::GetDC(Some(hwnd));
+                    let old = SelectObject(hdc, font.into());
+                    let mut wide: Vec<u16> = text.encode_utf16().collect();
+                    DrawTextW(hdc, &mut wide, &mut needs, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+                    SelectObject(hdc, old);
+                    windows::Win32::Graphics::Gdi::ReleaseDC(Some(hwnd), hdc);
+                    assert_eq!(client.bottom - 2 * px(dpi, 12), needs.bottom, "{n} letters at {dpi} dpi");
+                }
+                DestroyWindow(hwnd).unwrap();
+                let _ = DeleteObject(font.into());
+            }
+        }
     }
 
     /// N1 (b): a click on a notice with the entry opens 快捷键 unless a nested loop of ours runs or the colour dialog
