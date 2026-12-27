@@ -122,6 +122,8 @@ pub struct Placement {
     pub max_height: i32,
     /// Lines that fit in this work area (at most the surface's `max_lines`).
     pub max_lines: u32,
+    /// In the middle of the work area because its mode says so, not where the person put it.
+    pub centred: bool,
     /// Set when the remembered position could not be used and this one replaces it (WIN-07).
     pub new_remembered: Option<PointPx>,
 }
@@ -148,16 +150,13 @@ fn size_on(s: SurfaceSpec, m: &MonitorInfo) -> (i32, i32, u32) {
     (width, height.min(m.work.height()), lines)
 }
 
-/// Centred horizontally in the work area; the top edge a fifth of the way down, moved up if the window would
-/// otherwise reach past the bottom.
+/// In the middle of the work area, across and down. Down it is the window at its full height that is in the middle: the input
+/// row stays where it is while the lines under it come and go.
 fn centred(s: SurfaceSpec, index: usize, m: &MonitorInfo) -> Placement {
     let (width, max_height, max_lines) = size_on(s, m);
     let x = m.work.left + (m.work.width() - width) / 2;
-    let mut y = m.work.top + m.work.height() / 5;
-    if y + max_height > m.work.bottom {
-        y = m.work.bottom - max_height;
-    }
-    Placement { surface: s, monitor: index, dpi: m.dpi, x, y, width, max_height, max_lines, new_remembered: None }
+    let y = m.work.top + (m.work.height() - max_height) / 2;
+    Placement { surface: s, monitor: index, dpi: m.dpi, x, y, width, max_height, max_lines, centred: true, new_remembered: None }
 }
 
 /// The window placed as `p`, on `m`, as large as `to` while it shows something that needs the room. The input row the person
@@ -171,11 +170,26 @@ pub fn enlarged(p: &Placement, to: SurfaceSpec, m: &MonitorInfo) -> Placement {
     Placement { surface: to, x, width, max_height, max_lines, ..*p }
 }
 
+/// The window placed as `p`, on `m`, with `room` pixels over it that belong to it: one in the middle goes down until the two
+/// together are there. One the person put somewhere stays, and so does one that would leave the work area.
+pub fn centred_under(p: &Placement, room: i32, m: &MonitorInfo) -> Placement {
+    let over = m.work.height() - room - p.max_height;
+    if p.centred && over >= 0 { Placement { y: m.work.top + over / 2 + room, ..*p } } else { *p }
+}
+
 /// The window placed as `p`, on `m`, as much lower as it takes for `room` pixels over it. Where that leaves it less than all of
 /// its height it stays, and has none.
 pub fn lowered(p: &Placement, room: i32, m: &MonitorInfo) -> Placement {
     let y = p.y.max(m.work.top + room);
     if y + p.max_height <= m.work.bottom { Placement { y, ..*p } } else { *p }
+}
+
+/// The window placed as `p`, on `m`, with a strip that needs `room` over it: one that was there `at_summon`, and one that is there
+/// `now`. One in the middle makes way only for a strip it was summoned with: for one that comes later it stays, and where that
+/// has no room there is none until the next summon.
+pub fn under_strip(p: &Placement, room: i32, at_summon: bool, now: bool, m: &MonitorInfo) -> Placement {
+    let at = if at_summon { centred_under(p, room, m) } else { *p };
+    if now && (at_summon || !p.centred) { lowered(&at, room, m) } else { at }
 }
 
 /// The left edge of the launcher's place on `m` when the window, enlarged from `from` to `to`, was let go with its own at `left`:
@@ -227,7 +241,7 @@ pub fn place(s: SurfaceSpec, mode: SummonPosition, input: PlaceInput, remembered
                     && x + i64::from(width) <= i64::from(w.right)
                     && y + i64::from(max_height) <= i64::from(w.bottom);
                 if inside {
-                    return Placement { surface: s, monitor: i, dpi: m.dpi, x: at.x, y: at.y, width, max_height, max_lines, new_remembered: None };
+                    return Placement { surface: s, monitor: i, dpi: m.dpi, x: at.x, y: at.y, width, max_height, max_lines, centred: false, new_remembered: None };
                 }
             }
             // WIN-07: the remembered place is no longer fully visible.
@@ -240,6 +254,7 @@ pub fn place(s: SurfaceSpec, mode: SummonPosition, input: PlaceInput, remembered
 fn primary_fallback(s: SurfaceSpec, monitors: &[MonitorInfo]) -> Placement {
     let p = primary_index(monitors);
     let mut placed = centred(s, p, &monitors[p]);
+    placed.centred = false;
     placed.new_remembered = Some(PointPx { x: placed.x, y: placed.y });
     placed
 }
@@ -261,7 +276,7 @@ pub fn dragged(s: SurfaceSpec, top_left: PointPx, monitor: usize, monitors: &[Mo
     let m = &monitors[index];
     let at = clamp_drag(s, top_left, index, monitors);
     let (width, max_height, max_lines) = size_on(s, m);
-    Placement { surface: s, monitor: index, dpi: m.dpi, x: at.x, y: at.y, width, max_height, max_lines, new_remembered: None }
+    Placement { surface: s, monitor: index, dpi: m.dpi, x: at.x, y: at.y, width, max_height, max_lines, centred: false, new_remembered: None }
 }
 
 /// The height of a window at this placement that shows `lines` result lines: at least one line, so a status
