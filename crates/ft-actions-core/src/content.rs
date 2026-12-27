@@ -160,6 +160,16 @@ fn non_empty(text: &str) -> Option<&str> {
     (!text.is_empty()).then_some(text)
 }
 
+fn chars_in_range(text: &str, range: &RangeInclusive<usize>) -> bool {
+    // Each Unicode scalar occupies one to four UTF-8 bytes.
+    let min = text.len().div_ceil(4);
+    let max = text.len();
+    if min > *range.end() || max < *range.start() {
+        return false;
+    }
+    (range.contains(&min) && range.contains(&max)) || range.contains(&text.chars().count())
+}
+
 impl Rule {
     /// Whether this rule holds for what the user has in front of them.
     pub fn holds(&self, cx: &Context) -> bool {
@@ -169,7 +179,7 @@ impl Rule {
     pub(crate) fn select<'a>(&self, facts: &Facts<'a>) -> Option<Selected<'a>> {
         match self {
             Rule::Text { chars, form } => {
-                let text = facts.text.filter(|t| chars.contains(&t.chars().count()))?;
+                let text = facts.text.filter(|t| chars_in_range(t, chars))?;
                 match form {
                     TextForm::Any => Some(Selected::Text(text)),
                     TextForm::Url => recognize_url(text).map(Selected::Url),
@@ -179,8 +189,10 @@ impl Rule {
             Rule::Whole { bytes } => {
                 facts.text?;
                 let text = facts.whole?;
-                let size = text.len() - text.matches("\r\n").count();
-                (size <= *bytes).then_some(Selected::Whole(text))
+                // Each CRLF saves one byte, so the counted size is at least half the raw length.
+                let fits = text.len() <= *bytes
+                    || (text.len().div_ceil(2) <= *bytes && text.len() - text.matches("\r\n").count() <= *bytes);
+                fits.then_some(Selected::Whole(text))
             }
             Rule::Files { count, kind, extensions } => {
                 let files = facts.files.filter(|fs| count.contains(&fs.len()))?;
