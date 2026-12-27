@@ -184,26 +184,59 @@ pub fn count(n: impl TryInto<u64> + fmt::Display + Copy, one: &str, many: &str) 
     format!("{n} {}", if n.try_into().is_ok_and(|n| n == 1) { one } else { many })
 }
 
-/// `tr!("中文", "English")`: the text of the language in use.
+const fn blank(s: &str) -> bool {
+    s.as_bytes().trim_ascii().is_empty()
+}
+
+/// Whether neither language of a text is left out. Only what stands between two texts, a space say, may be nothing in
+/// Chinese.
+pub const fn in_both(zh: &str, en: &str) -> bool {
+    if blank(en) {
+        return blank(zh);
+    }
+    let (en, mut i, mut speaks) = (en.as_bytes(), 0, false);
+    while i < en.len() {
+        speaks |= en[i].is_ascii_alphanumeric() || en[i] == b'{';
+        i += 1;
+    }
+    !(blank(zh) && speaks)
+}
+
+/// What the macros below ask as they are compiled.
+#[doc(hidden)]
+pub const fn check(zh: &str, en: &str) {
+    assert!(in_both(zh, en), "a text without its Chinese or its English");
+}
+
+/// `tr!("中文", "English")`: the text of the language in use. Both are written out, and one that is empty does not compile.
+///
+/// ```compile_fail
+/// ft_common::tr!("保存", "");
+/// ```
 #[macro_export]
 macro_rules! tr {
-    ($zh:expr, $en:expr $(,)?) => {
+    ($zh:literal, $en:literal $(,)?) => {{
+        const { $crate::lang::check($zh, $en) };
         match $crate::lang::current() {
             $crate::lang::Lang::Zh => $zh,
             $crate::lang::Lang::En => $en,
         }
-    };
+    }};
 }
 
 /// `tr!` for a text with values in it: `trf!("第 {n} 项", "Item {n}")`. Values after the two texts go to both; where
 /// the languages need different ones, `trf!(zh: ("{n} 项"), en: ("{}", count(n, "item", "items")))`.
 #[macro_export]
 macro_rules! trf {
-    (zh: ($($zh:tt)*), en: ($($en:tt)*) $(,)?) => {
-        $crate::tr!(format!($($zh)*), format!($($en)*))
-    };
+    (zh: ($zh:literal $(, $($of_zh:tt)*)?), en: ($en:literal $(, $($of_en:tt)*)?) $(,)?) => {{
+        const { $crate::lang::check($zh, $en) };
+        match $crate::lang::current() {
+            $crate::lang::Lang::Zh => format!($zh $(, $($of_zh)*)?),
+            $crate::lang::Lang::En => format!($en $(, $($of_en)*)?),
+        }
+    }};
     ($zh:literal, $en:literal $(, $($arg:tt)*)?) => {
-        $crate::tr!(format!($zh $(, $($arg)*)?), format!($en $(, $($arg)*)?))
+        $crate::trf!(zh: ($zh $(, $($arg)*)?), en: ($en $(, $($arg)*)?))
     };
 }
 
@@ -222,6 +255,16 @@ mod tests {
         assert_eq!(with(Lang::En, all), ("Hello", "Hello".into(), "one", "“x” 2".into()));
         assert_eq!(current(), Lang::Zh, "`with` ends with its closure");
         assert_eq!((gap(), with(Lang::En, gap)), ("", " "));
+    }
+
+    #[test]
+    fn a_text_with_a_language_left_out_is_none() {
+        for (zh, en) in [("保存", ""), ("保存", " \n"), ("", "Save"), (" ", "{}")] {
+            assert!(!in_both(zh, en), "{zh:?} {en:?}");
+        }
+        for (zh, en) in [("保存", "Save"), ("", " "), ("", ", "), ("", ""), ("{}", "{}")] {
+            assert!(in_both(zh, en), "{zh:?} {en:?}");
+        }
     }
 
     #[test]

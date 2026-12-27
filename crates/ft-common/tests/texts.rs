@@ -4,6 +4,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use ft_common::lang::in_both;
+
 /// The crates whose texts are in both languages.
 const CRATES: &[&str] = &[
     "ft-actions-core",
@@ -198,121 +200,12 @@ fn arguments(of: &[Piece]) -> Vec<&[Piece]> {
     of.split(|p| p.is(',')).filter(|a| !a.is_empty()).collect()
 }
 
-/// What turns a literal into the type asked for, and says nothing.
-const ADDS_NOTHING: &[&str] = &["String", "as_str", "from", "into", "to_owned", "to_string"];
-
-/// `String::new()` or `Default::default()` at the start of `of`: nothing, written without a literal.
-fn nothing(of: &[Piece]) -> bool {
-    matches!(of, [of_type, a, b, make, Piece::Group('(', inner), ..]
-        if a.is(':') && b.is(':') && inner.is_empty()
-            && (of_type.named("String") && (make.named("new") || make.named("default")) || of_type.named("Default") && make.named("default")))
-}
-
-/// What the literals of an argument say together, with the line of the first (0 where nothing is written as one);
-/// `None` where a value has a part in it, or there is none.
-fn says(of: &[Piece]) -> Option<(String, usize)> {
-    let mut all = None::<(String, usize)>;
-    let mut i = 0;
-    while i < of.len() {
-        let part = match &of[i] {
-            _ if nothing(&of[i..]) => {
-                i += 4;
-                Some((String::new(), 0))
-            }
-            Piece::Text { says, line } | Piece::Char { says, line } => Some((says.clone(), *line)),
-            Piece::Sign(_) => None,
-            Piece::Group(_, inner) if inner.is_empty() => None,
-            Piece::Group(_, inner) => Some(says(inner)?),
-            Piece::Word(word) if ADDS_NOTHING.contains(&word.as_str()) => None,
-            Piece::Word(_) => return None,
-        };
-        if let Some((said, line)) = part {
-            let all = all.get_or_insert_with(|| (String::new(), line));
-            all.0.push_str(&said);
-            all.1 = if all.1 == 0 { line } else { all.1 };
-        }
-        i += 1;
-    }
-    all
-}
-
-/// A value of a format without the `name =` it may have.
-fn unnamed(value: &[Piece]) -> &[Piece] {
-    match value {
-        [Piece::Word(_), equals, value @ ..] if equals.is('=') => value,
-        _ => value,
-    }
-}
-
-/// The same of a format with its values in their places: `{}`, `{0}` and `{name}` with a `name = ..` among the values,
-/// cut and written as the place says. Any other `{name}` is a value that is not known here, and so is a precision that is
-/// no number.
-fn says_formatted(format: &[Piece], values: &[&[Piece]]) -> Option<(String, usize)> {
-    let (written, line) = says(format)?;
-    let named = |name: &str| values.iter().find(|v| v[0].named(name) && v.len() > 1 && v[1].is('=')).copied();
-    let at = |place: &str| place.parse::<usize>().map_or_else(|_| named(place), |n| values.get(n).copied());
-    let (mut all, mut rest, mut next) = (String::new(), written.as_str(), 0);
-    while let Some(from) = rest.find(['{', '}']) {
-        all.push_str(&rest[..from]);
-        let (sign, after) = rest[from..].split_at(1);
-        if let Some(after) = after.strip_prefix(sign) {
-            // A bracket that is written twice is one that is shown.
-            all.push_str(sign);
-            rest = after;
-            continue;
-        }
-        let (place, after) = after.split_once('}')?;
-        rest = after;
-        let (name, spec) = place.split_once(':').unwrap_or((place, ""));
-        let (name, spec) = (name.trim(), spec.trim());
-        let mut in_turn = || {
-            next += 1;
-            values.get(next - 1).copied()
-        };
-        // What fills a width comes first, and may be a dot.
-        let fills = spec.chars().nth(1).is_some_and(|c| "<^>".contains(c));
-        let cut = spec.chars().skip(if fills { 2 } else { 0 }).collect::<String>().split_once('.').map(|(_, cut)| cut.trim_end_matches('?').to_owned());
-        // `.*` takes the precision from the values, before the value itself.
-        let number = |of: &[Piece]| if let [Piece::Word(n)] = unnamed(of) { n.parse::<usize>().ok() } else { None };
-        let kept = match cut.as_deref() {
-            None => Some(usize::MAX),
-            Some("*") => in_turn().and_then(number),
-            Some(cut) => cut.strip_suffix('$').map_or_else(|| cut.parse().ok(), |of| at(of).and_then(number)),
-        };
-        let value = if name.is_empty() { in_turn() } else { at(name) };
-        let said: String = says(unnamed(value?))?.0.chars().take(kept?).collect();
-        match (spec.ends_with('?'), fills && !spec.starts_with(' ')) {
-            (true, _) => all.push_str(&format!("{said:?}")),
-            // Filled up with a sign, even nothing shows something.
-            (_, true) => return None,
-            _ => all.push_str(&said),
-        }
-    }
-    all.push_str(rest);
-    Some((all, line))
-}
-
 /// `zh: (..)` or `en: (..)`: what is in its brackets.
 fn of_language<'a>(argument: &'a [Piece], name: &str) -> Option<&'a [Piece]> {
     match argument {
         [word, colon, Piece::Group(_, inner)] if word.named(name) && colon.is(':') => Some(inner),
         _ => None,
     }
-}
-
-/// The line of the first literal in there.
-fn line_of(of: &[Piece]) -> Option<usize> {
-    of.iter().find_map(|p| match p {
-        Piece::Text { line, .. } | Piece::Char { line, .. } => Some(*line),
-        Piece::Group(_, inner) => line_of(inner),
-        _ => None,
-    })
-}
-
-/// Whether a literal is put together in there. A text is written out, so that what it says can be read here; `trf!` is
-/// what formats one.
-fn puts_together(of: &[Piece]) -> bool {
-    of.windows(3).any(|w| (w[0].named("concat") || w[0].named("format")) && w[1].is('!')) || of.iter().any(|p| matches!(p, Piece::Group(_, inner) if puts_together(inner)))
 }
 
 /// Whether an attribute leaves what it is on to the tests: `cfg(test)`, `cfg(all(test, ..))` or `test`.
@@ -352,7 +245,7 @@ fn tests(at: &[Piece]) -> Option<usize> {
     while matches!(at.get(i), Some(Piece::Text { .. })) || ["const", "async", "unsafe", "extern"].iter().any(|w| at.get(i).is_some_and(|p| p.named(w))) {
         i += 1;
     }
-    let braced = ["mod", "fn", "impl", "struct", "enum", "trait"].iter().any(|w| at.get(i).is_some_and(|p| p.named(w)));
+    let braced = ["mod", "fn", "impl", "struct", "enum", "trait", "macro_rules"].iter().any(|w| at.get(i).is_some_and(|p| p.named(w)));
     let ended = ["const", "static", "use", "type"].iter().any(|w| at[first].named(w));
     if !braced && !ended {
         return None;
@@ -362,63 +255,39 @@ fn tests(at: &[Piece]) -> Option<usize> {
 }
 
 impl Scan {
-    /// A text in both languages, each written as its argument is.
+    /// A text in both languages: neither is left out, and each is read as what it is. The macros take nothing but
+    /// literals and refuse an empty one themselves, so only `Text::new` has more to be told. What a value of `trf!` turns
+    /// out to be is not asked.
     fn both(&mut self, zh: &[Piece], en: &[Piece]) {
+        if let ([Piece::Text { says: zh, line }, ..], [Piece::Text { says: en, .. }, ..]) = (zh, en) {
+            if !in_both(zh, en) {
+                self.wrong.push((*line, format!("{zh:?}, {en:?}")));
+            }
+        }
         self.read(zh, Reader::Chinese);
         self.read(en, Reader::English);
-        self.blank(says(zh), says(en));
     }
 
-    /// What the two say, as far as it is known here: neither is nothing.
-    fn blank(&mut self, zh: Option<(String, usize)>, en: Option<(String, usize)>) {
-        // What stands between two texts, a comma say, may be nothing in Chinese.
-        let blank = |s: &str| s.trim().is_empty();
-        match (zh, en) {
-            (Some((zh, line)), Some((en, other))) if if blank(&zh) { en.chars().any(char::is_alphanumeric) } else { blank(&en) } => {
-                self.wrong.push((if line == 0 { other } else { line }, zh));
-            }
-            // A value on one side says something: beside it nothing is no text.
-            (None, Some((nothing, line))) | (Some((nothing, line)), None) if blank(&nothing) => self.wrong.push((line, nothing)),
-            _ => {}
-        }
-    }
-
-    /// The same of two formats, each with its values.
-    fn formatted(&mut self, zh: (&[Piece], &[&[Piece]]), en: (&[Piece], &[&[Piece]])) {
-        self.blank(says_formatted(zh.0, zh.1), says_formatted(en.0, en.1));
-    }
-
-    /// The call at the start of `at`, when it makes a text, and how many pieces it is. Only what is written plainly is
-    /// one: the two languages with one comma between them, and no `concat!` or `format!`. Anything else is reported as it is, and is
-    /// written plainly by giving a value a name first. So this has no need to know all of Rust, and nothing hides in what
-    /// it does not know. `Text` has private fields, so there is no other way to make one.
+    /// The call at the start of `at`, when it makes a text, and how many pieces it is.
     fn call(&mut self, at: &[Piece]) -> Option<usize> {
         let (name, inner, length) = match at {
             [Piece::Word(name), bang, Piece::Group(_, inner), ..] if bang.is('!') => (name.as_str(), inner, 3),
             [text, a, b, Piece::Word(name), Piece::Group(_, inner), ..] if text.named("Text") && a.is(':') && b.is(':') => (name.as_str(), inner, 5),
             _ => return None,
         };
-        let arguments = arguments(inner);
-        match (name, length, &arguments[..]) {
-            ("tr" | "wtr" | "trf", 3, _) | ("new" | "same", 5, _) if puts_together(inner) => self.wrong.push((line_of(inner).unwrap_or(0), "concat! or format!".into())),
-            ("trf", 3, [zh, en]) if of_language(zh, "zh").is_some() => {
-                let (zh, en) = (of_language(zh, "zh")?, of_language(en, "en")?);
-                self.read(zh, Reader::Chinese);
-                self.read(en, Reader::English);
-                let (zh, en) = (self::arguments(zh), self::arguments(en));
-                let ([zh, zh_values @ ..], [en, en_values @ ..]) = (&zh[..], &en[..]) else { return Some(length) };
-                self.formatted((zh, zh_values), (en, en_values));
-            }
-            ("tr" | "wtr", 3, [zh, en]) | ("new", 5, [zh, en]) => self.both(zh, en),
-            ("tr" | "wtr", 3, _) | ("new", 5, _) => self.wrong.push((line_of(inner).unwrap_or(0), "more than two sides".into())),
+        match (name, length, &arguments(inner)[..]) {
+            ("trf", 3, [zh, en]) if of_language(zh, "zh").is_some() => self.both(of_language(zh, "zh")?, of_language(en, "en")?),
             // What follows the two is in the English as well.
             ("trf", 3, [zh, en, values @ ..]) => {
-                self.read(zh, Reader::Chinese);
-                values.iter().chain([en]).for_each(|v| self.read(v, Reader::English));
-                self.formatted((zh, values), (en, values));
+                self.both(zh, en);
+                values.iter().for_each(|v| self.read(v, Reader::English));
             }
+            ("tr" | "wtr", 3, [zh, en]) => self.both(zh, en),
+            ("new", 5, [zh @ [Piece::Text { .. }], en @ [Piece::Text { .. }]]) => self.both(zh, en),
             // The same in both languages, so it is the English too.
-            ("same", 5, _) => self.read(inner, Reader::English),
+            ("same", 5, [s @ [Piece::Text { .. }]]) => self.read(s, Reader::English),
+            // A row of a table, `$zh`, is read where it is written.
+            ("new" | "same", 5, of) if !of.iter().all(|a| a[0].is('$')) => self.wrong.push((0, format!("Text::{name} takes literals: {of:?}"))),
             _ => return None,
         }
         Some(length)
@@ -432,11 +301,6 @@ impl Scan {
                 continue;
             }
             match &of[i..] {
-                // What the macros of the texts are made of is no text.
-                [rules, bang, name, Piece::Group(..), ..] if rules.named("macro_rules") && bang.is('!') && ["tr", "trf", "wtr"].iter().any(|n| name.named(n)) => {
-                    i += 4;
-                    continue;
-                }
                 // A macro that makes a table takes the two at the end of its row.
                 [before, zh @ Piece::Text { .. }, comma, en @ Piece::Text { .. }, end, ..] if before.is(',') && comma.is(',') && end.is(';') => {
                     self.both(std::slice::from_ref(zh), std::slice::from_ref(en));
@@ -520,6 +384,7 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("#[cfg(all(test, windows))]\nmod a {\n\"一\"\n}\n\"二\";\n#[cfg(all(windows, test))]\nfn b() { \"三\" }\n#[cfg(any(test, windows))]\nfn c() { \"四\" }\n#[cfg(all(windows, not(test)))]\nfn d() { \"五\" }"), [5, 9, 11], "tests on one system");
     assert_eq!(lines("#![cfg(test)]\nconst A: &str = \"一\";"), [0; 0], "a file for the tests");
     assert_eq!(lines("mod a {\n#![allow(dead_code)]\n#![cfg(all(test, windows))]\n\"一\"\n}\n\"二\";\nmod b {\n#![cfg(windows)]\n\"三\"\n}"), [6, 9], "a module that says so itself");
+    assert_eq!(lines("#[cfg(test)]\nmacro_rules! a { () => { \"一\" } }\n\"二\";\n#[cfg(test)]\nmacro_rules! b ( () => { \"三\" } );\n\"四\""), [3, 6], "a macro for the tests");
 }
 
 #[test]
@@ -531,18 +396,9 @@ fn what_the_english_reads_is_told_from_what_the_chinese_does() {
     assert_eq!(lines("trf!(\"{}\", \"{}\", trf!(zh: (\"{}\", \"一\"), en: (\"one\")))"), [0; 0], "a value of the Chinese in a value of both");
     assert_eq!(lines("trf!(\"保存{}\", \"Save{}\", \"。\");\ntrf!(zh: (\"一{}\", \"。\"), en: (\"one{}\", \"。\"));\na(\"。\")"), [1, 2], "punctuation in the English");
     assert_eq!(lines("trf!(\"一{}\", \"one{}\", '。');\ntrf!(\"一{}\", \"one{}\", '\\u{4e00}');\ntrf!(zh: (\"一{}\", '。'), en: (\"one{}\", '\\''));\n('一', '\\u{9fff}')"), [1, 2], "a character");
-    assert_eq!(lines("tr!(name, \"。\");\ntr!(a.name(1, 2), if b { \"one\" } else { \"二\" });\ntr!(\"一\", ONE);\nText::new(NAME, \"二\")"), [1, 2, 4], "one of the two is no string");
-    assert_eq!(lines("tr!(\"保存\", (\"\"));\ntr!((\"保存\"), {\" \"});\ntr!((\"\"), \"Save\");\ntr!(name, \"\");\ntr!((\"一\"), (\"one\"))"), [1, 2, 3, 4], "nothing, in brackets");
     assert_eq!(lines("tr!(\"吉\", \"\u{20bb7}\");\ntr!(\"吉\", \"\\u{20bb7}\");\na(\"\u{20bb7}\");\na(\"\u{f900}\")"), [1, 2, 3, 4], "rare Han");
-    assert_eq!(lines("tr!(a::<u8, u8>(), \"one\");\ntr!(\"一\", concat!(\"\"));\ntrf!(\"一{}\", \"one{}\", f(concat!('一')));\nText::new(\"一\", \"one\", \"二\")"), [1, 2, 3, 4], "not written plainly");
-    assert_eq!(lines("tr!(\"保存\".to_owned(), \"\".to_owned());\ntr!(String::from(\"保存\"), String::from(\" \"));\ntr!(\"保存\".to_owned(), \"Save\".to_owned())"), [1, 2], "nothing, as another type");
-    assert_eq!(lines("trf!(zh: (\"保存\"), en: (\"{}\", \"\"));\ntrf!(zh: (\"{}\", ' '), en: (\"Save\"));\ntrf!(zh: (\"{}\", \"保存\"), en: (\"{}\", \"Save\"));\ntrf!(zh: (\"第{}\", n), en: (\"{}\", n));\ntrf!(\"第{n}\", \"{n}\")"), [1, 2], "nothing, as a value");
-    assert_eq!(lines("trf!(\"保存{}\", \"{}\", \"\");\ntrf!(\"保存{}\", \"{}\", \"FinalTools\");\nText::new(\"空对象\", \"{}\");\ntr!(\"空对象\", \"{name}\");\ntrf!(\"保存\", \"{}\", ' ')"), [1, 5], "nothing, as a value of both");
-    assert_eq!(lines("trf!(\"保存{0}\", \"{0}\", \"\");\ntrf!(\"保存{0}{0}\", \"{0} {0}\", ' ');\ntrf!(\"保存{a}\", \"{a}\", a = \"\");\ntrf!(zh: (\"保存\"), en: (\"{1}{0}\", \"\", \" \"));\ntrf!(\"保存{1}\", \"{1}{0}\", \"\", \"FinalTools\");\ntrf!(\"保存{0}\", \"{0}\", n);\ntrf!(\"保存{{}}\", \"{{}}\")"), [1, 2, 3, 4], "in a place with a number or a name");
-    assert_eq!(lines("trf!(\"保存{0}\", \"{0:.0}\", \"Save\");\ntrf!(\"保存{}\", \"{:.1}\", \" Save\");\ntrf!(zh: (\"保存\"), en: (\"{:.*}\", 0, \"Save\"));\ntrf!(zh: (\"保存\"), en: (\"{a:.1$}\", 4, 0, a = \"Save\"));\ntrf!(zh: (\"保存\"), en: (\"{:.n$}\", \"Save\", n = 0));\ntrf!(zh: (\"保存\"), en: (\"{:>4}\", \"\"))"), [1, 2, 3, 4, 5, 6], "a value that is cut to nothing");
-    assert_eq!(lines("trf!(\"保存{0}\", \"{0:.4}\", \"Save\");\ntrf!(zh: (\"保存\"), en: (\"{:.*}\", 4, \"Save\"));\ntrf!(zh: (\"保存\"), en: (\"{:.n$}\", \"Save\", n = 1));\ntrf!(zh: (\"保存\"), en: (\"{:.*}\", n, \"Save\"));\ntrf!(\"大小 {:.1} {}\", \"Size {:.1} {}\", n, \"MB\");\ntrf!(\"保存{}\", \"{:.>9}\", \"Save\");\ntrf!(\"保存{}\", \"{:->4}\", \"\");\ntrf!(\"保存{}\", \"{:?}\", \"\")"), [0; 0], "a value that is not");
-    assert_eq!(lines("tr!(\"保存\".to_string(), format!(\"\"));\ntrf!(\"保存{}\", \"{}\", format!(\"\"));\nlet a = format!(\"{b}\");\ntrf!(\"保存{a}\", \"Save {a}\")"), [1, 2], "trf! is what formats a text");
-    assert_eq!(lines("tr!(\"保存\".to_string(), String::new());\ntr!(String::new(), \"Save\".to_string());\ntr!(\"保存\".into(), Default::default());\ntrf!(\"保存{}\", \"{}\", String::new());\ntr!(name, String::new());\ntr!(\"保存\".into(), a.new())"), [1, 2, 3, 4, 0], "nothing, without a literal");
+    assert_eq!(lines("Text::new(NAME, \"one\");\nText::same(concat!(\"one\"));\nText::new($zh, $en);\nText::same($name)"), [0, 0], "a text is written out");
+    assert_eq!(lines("trf!(\"保存{}\", \"\", a);\ntrf!(zh: (\"保存\"), en: (\" \"));\ntrf!(zh: (\"\"), en: (\"{}\", a));\nwtr!(\"保存\", \"\");\ntrf!(\"{}项\", \"{}\", a)"), [1, 2, 3, 4], "a language that is left out");
     let spoken = "trf!(zh: (\"一\"), en: (ONE));\nlet label = \"二\";\ntrf!(zh: (\"三\"), en: (\"three\"))";
     assert_eq!(lines(spoken), [2], "the English of another text is not taken");
     assert_eq!(lines("tr![\"一\", \"one\"]; tr! { \"一\", \"one\" }; trf![\"一\", \"one\"]; trf! { zh: (\"一\"), en: (\"one\"), }"), [0; 0], "any brackets");
