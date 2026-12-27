@@ -2,8 +2,8 @@
 //! is shown in.
 
 /// The Chinese name of a language Windows can recognize, for a Windows that is
-/// not shown in Chinese and has names in its own language only. A variant that
-/// is not listed goes with its tag, so two of them can be told apart.
+/// not shown in simplified Chinese and has names in its own language only. A
+/// variant that is not listed goes with its tag, so two of them can be told apart.
 pub fn chinese_name(tag: &str) -> Option<String> {
     let known = |(listed, _): &&(&str, &str)| {
         let start = tag.get(..listed.len());
