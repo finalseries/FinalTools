@@ -22,30 +22,32 @@ pub const ID_SIGN_OUT: Id = 173;
 pub const ID_SITE_SETTINGS: Id = 174;
 
 pub mod text {
-    pub const SIGNED_OUT: &str = "未登录";
-    pub const LOCAL: &str = "本机使用";
-    pub const NOTE: &str = "用 yohaneowo.com 的账号登录，这里会显示你的名称和头像。不登录也可以使用 FinalTools 的全部功能。";
-    pub const SIGN_IN: &str = "用浏览器登录";
-    pub const IN_BROWSER: &str = "请在浏览器里继续";
-    pub const WAITING: &str = "等待允许";
-    pub const COMES_BACK: &str = "在打开的网页上按「允许登录」，登录结果会自动回到这里。";
-    pub const PAGE_AGAIN: &str = "重新打开网页";
-    pub const CANCEL: &str = "取消";
-    pub const SIGNED_IN: &str = "已登录";
-    pub const SCOPE: &str = "已用 yohaneowo.com 账号登录。这个版本只读取你的名称和头像；设置、剪贴板记录和插件都留在这台电脑。";
-    pub const SITE_SETTINGS: &str = "管理账号";
-    pub const SIGN_OUT: &str = "退出登录";
-    pub const OFFLINE: &str = "连接不到 yohaneowo.com，请检查网络后再试。";
-    pub const SITE_FAILED: &str = "yohaneowo.com 暂时无法登录，请稍后再试。";
-    pub const DENIED: &str = "你在浏览器里选择了不允许，没有登录。";
-    pub const EXPIRED: &str = "这次登录已过期，请重新登录。";
-    pub const NO_PORT: &str = "无法在本机等待浏览器的结果，请稍后再试。";
-    pub const NO_BROWSER: &str = "无法打开浏览器。";
-    pub const NOT_KEPT: &str = "登录信息没有保存成功，下次启动 FinalTools 需要重新登录。";
-    pub const SIGNED_OUT_THERE: &str = "这台电脑的登录已失效，请重新登录。";
-    pub const NOT_TOLD: &str = "这台电脑已退出登录，但没有通知到网站。可以在网站的账号设置里登出这台电脑。";
-    pub const NOT_FORGOTTEN: &str = "已退出登录，但这台电脑上的登录信息没有删除成功。";
-    pub const NEITHER: &str = "已退出登录，但这台电脑上的登录信息没有删除成功，也没有通知到网站。可以在网站的账号设置里登出这台电脑。";
+    use ft_common::lang::Text;
+
+    pub const SIGNED_OUT: Text = Text::new("未登录", "Not signed in");
+    pub const LOCAL: Text = Text::new("本机使用", "On this computer");
+    pub const NOTE: Text = Text::new("用 yohaneowo.com 的账号登录，这里会显示你的名称和头像。不登录也可以使用 FinalTools 的全部功能。", "Sign in with a yohaneowo.com account to show your name and picture here. Everything in FinalTools also works without signing in.");
+    pub const SIGN_IN: Text = Text::new("用浏览器登录", "Sign in with browser");
+    pub const IN_BROWSER: Text = Text::new("请在浏览器里继续", "Continue in your browser");
+    pub const WAITING: Text = Text::new("等待允许", "Waiting for approval");
+    pub const COMES_BACK: Text = Text::new("在打开的网页上按「允许登录」，登录结果会自动回到这里。", "Allow the sign-in on the page that opened. The result comes back here by itself.");
+    pub const PAGE_AGAIN: Text = Text::new("重新打开网页", "Open the page again");
+    pub const CANCEL: Text = Text::new("取消", "Cancel");
+    pub const SIGNED_IN: Text = Text::new("已登录", "Signed in");
+    pub const SCOPE: Text = Text::new("已用 yohaneowo.com 账号登录。这个版本只读取你的名称和头像；设置、剪贴板记录和插件都留在这台电脑。", "Signed in with a yohaneowo.com account. This version only reads your name and picture; settings, clipboard history and plug-ins stay on this computer.");
+    pub const SITE_SETTINGS: Text = Text::new("管理账号", "Manage account");
+    pub const SIGN_OUT: Text = Text::new("退出登录", "Sign out");
+    pub const OFFLINE: Text = Text::new("连接不到 yohaneowo.com，请检查网络后再试。", "Could not connect to yohaneowo.com. Check your network and try again.");
+    pub const SITE_FAILED: Text = Text::new("yohaneowo.com 暂时无法登录，请稍后再试。", "Signing in to yohaneowo.com is not possible right now. Try again later.");
+    pub const DENIED: Text = Text::new("你在浏览器里选择了不允许，没有登录。", "You chose not to allow it in the browser, so you are not signed in.");
+    pub const EXPIRED: Text = Text::new("这次登录已过期，请重新登录。", "This sign-in has expired. Sign in again.");
+    pub const NO_PORT: Text = Text::new("无法在本机等待浏览器的结果，请稍后再试。", "Could not wait for the browser's result on this computer. Try again later.");
+    pub const NO_BROWSER: Text = Text::new("无法打开浏览器。", "Could not open the browser.");
+    pub const NOT_KEPT: Text = Text::new("登录信息没有保存成功，下次启动 FinalTools 需要重新登录。", "The sign-in could not be saved. You will have to sign in again the next time FinalTools starts.");
+    pub const SIGNED_OUT_THERE: Text = Text::new("这台电脑的登录已失效，请重新登录。", "This computer's sign-in is no longer valid. Sign in again.");
+    pub const NOT_TOLD: Text = Text::new("这台电脑已退出登录，但没有通知到网站。可以在网站的账号设置里登出这台电脑。", "This computer is signed out, but the website could not be told. You can sign this computer out in the website's account settings.");
+    pub const NOT_FORGOTTEN: Text = Text::new("已退出登录，但这台电脑上的登录信息没有删除成功。", "Signed out, but the sign-in information on this computer could not be deleted.");
+    pub const NEITHER: Text = Text::new("已退出登录，但这台电脑上的登录信息没有删除成功，也没有通知到网站。可以在网站的账号设置里登出这台电脑。", "Signed out, but the sign-in information on this computer could not be deleted and the website could not be told. You can sign this computer out in the website's account settings.");
 }
 
 /// A name or picture changed on the site, or a sign-out there, shows after this long at the latest when the window
@@ -89,7 +91,7 @@ impl Account {
 
     /// The site was not told of the sign-out; a file that could not be deleted is still said.
     fn not_told(&mut self) {
-        self.said = Some(if self.said == Some(text::NOT_FORGOTTEN) { text::NEITHER } else { text::NOT_TOLD });
+        self.said = Some(if self.said == Some(text::NOT_FORGOTTEN.s()) { text::NEITHER.s() } else { text::NOT_TOLD.s() });
     }
 
     fn tries_the_browser(&mut self) -> u32 {
@@ -260,10 +262,10 @@ pub fn arrived() -> bool {
                     a.tries += 1;
                     a.state = State::Out;
                     a.said = match why {
-                        Why::Offline => Some(text::OFFLINE),
-                        Why::Site => Some(text::SITE_FAILED),
-                        Why::Denied => Some(text::DENIED),
-                        Why::Expired => Some(text::EXPIRED),
+                        Why::Offline => Some(text::OFFLINE.s()),
+                        Why::Site => Some(text::SITE_FAILED.s()),
+                        Why::Denied => Some(text::DENIED.s()),
+                        Why::Expired => Some(text::EXPIRED.s()),
                         Why::Cancelled => None,
                     };
                 }
@@ -273,11 +275,11 @@ pub fn arrived() -> bool {
                 }
                 News::Gone => {
                     log("account: the site no longer knows this sign-in");
-                    a.said = Some(forget(&a.store).unwrap_or(text::SIGNED_OUT_THERE));
+                    a.said = Some(forget(&a.store).unwrap_or(text::SIGNED_OUT_THERE.s()));
                     a.state = State::Out;
                 }
                 News::NotTold => a.not_told(),
-                News::NoBrowser(n) if n == a.tries => a.said = Some(text::NO_BROWSER),
+                News::NoBrowser(n) if n == a.tries => a.said = Some(text::NO_BROWSER.s()),
                 News::NoBrowser(_) => {}
             }
         }
@@ -296,14 +298,14 @@ pub fn arrived() -> bool {
 fn keep(store: &Store, kept: &Kept) -> Option<&'static str> {
     store.save(kept).err().map(|e| {
         log(&format!("account: the sign-in was not saved ({e})"));
-        text::NOT_KEPT
+        text::NOT_KEPT.s()
     })
 }
 
 fn forget(store: &Store) -> Option<&'static str> {
     store.forget().err().map(|e| {
         log(&format!("account: the kept sign-in was not deleted ({e})"));
-        text::NOT_FORGOTTEN
+        text::NOT_FORGOTTEN.s()
     })
 }
 
@@ -316,37 +318,37 @@ fn browse(turn: u32, address: String) {
         }
     });
     if !started {
-        with(|a| a.said = Some(text::NO_BROWSER));
+        with(|a| a.said = Some(text::NO_BROWSER.s()));
     }
 }
 
 pub fn person(selected: bool) -> Person {
     let at = |name: &str, note: &str, picture: Option<Picture>| Person { name: name.to_string(), note: note.to_string(), picture, selected };
     with(|a| match &a.state {
-        State::Out => at(text::SIGNED_OUT, text::LOCAL, None),
-        State::Waiting(..) => at(text::SIGNED_OUT, text::WAITING, None),
-        State::In(kept, picture) => at(&kept.profile.name, text::SIGNED_IN, picture.clone()),
+        State::Out => at(text::SIGNED_OUT.s(), text::LOCAL.s(), None),
+        State::Waiting(..) => at(text::SIGNED_OUT.s(), text::WAITING.s(), None),
+        State::In(kept, picture) => at(&kept.profile.name, text::SIGNED_IN.s(), picture.clone()),
     })
-    .unwrap_or_else(|| at(text::SIGNED_OUT, text::LOCAL, None))
+    .unwrap_or_else(|| at(text::SIGNED_OUT.s(), text::LOCAL.s(), None))
 }
 
 pub fn items(out: &mut Vec<Item>) {
     with(|a| {
         match &a.state {
             State::Out => {
-                out.push(kit::heading(text::SIGNED_OUT));
-                out.push(kit::note(text::NOTE));
-                out.push(kit::buttons([kit::button_if(ID_SIGN_IN, text::SIGN_IN, a.can_sign_in())]));
+                out.push(kit::heading(text::SIGNED_OUT.s()));
+                out.push(kit::note(text::NOTE.s()));
+                out.push(kit::buttons([kit::button_if(ID_SIGN_IN, text::SIGN_IN.s(), a.can_sign_in())]));
             }
             State::Waiting(..) => {
-                out.push(kit::heading(text::IN_BROWSER));
-                out.push(kit::note(text::COMES_BACK));
-                out.push(kit::buttons([kit::button(ID_PAGE_AGAIN, text::PAGE_AGAIN), kit::button(ID_CANCEL, text::CANCEL)]));
+                out.push(kit::heading(text::IN_BROWSER.s()));
+                out.push(kit::note(text::COMES_BACK.s()));
+                out.push(kit::buttons([kit::button(ID_PAGE_AGAIN, text::PAGE_AGAIN.s()), kit::button(ID_CANCEL, text::CANCEL.s())]));
             }
             State::In(kept, _) => {
                 out.push(kit::heading(&kept.profile.name));
-                out.push(kit::note(text::SCOPE));
-                out.push(kit::buttons([kit::button(ID_SITE_SETTINGS, text::SITE_SETTINGS), kit::button(ID_SIGN_OUT, text::SIGN_OUT)]));
+                out.push(kit::note(text::SCOPE.s()));
+                out.push(kit::buttons([kit::button(ID_SITE_SETTINGS, text::SITE_SETTINGS.s()), kit::button(ID_SIGN_OUT, text::SIGN_OUT.s())]));
             }
         }
         out.push(kit::warn(a.said.unwrap_or_default()));
@@ -397,7 +399,7 @@ fn sign_in() {
             Ok(door) => door,
             Err(e) => {
                 log(&format!("account: no port to wait at ({e})"));
-                a.said = Some(text::NO_PORT);
+                a.said = Some(text::NO_PORT.s());
                 return None;
             }
         };
@@ -420,7 +422,7 @@ fn sign_in() {
         } else {
             with(|a| {
                 a.state = State::Out;
-                a.said = Some(text::NO_PORT);
+                a.said = Some(text::NO_PORT.s());
             });
         }
     }
@@ -494,15 +496,15 @@ mod tests {
         alone(|| {
             assert_eq!(person(false).name, text::SIGNED_OUT);
             waiting();
-            assert!(shown().contains(&kit::heading(text::IN_BROWSER)));
+            assert!(shown().contains(&kit::heading(text::IN_BROWSER.s())));
             assert_eq!(person(false).note, text::WAITING);
             hear(1, News::SignedIn(account::kept_for_tests("夜羽"), None));
-            assert_eq!((person(false).name.as_str(), person(false).note.as_str()), ("夜羽", text::SIGNED_IN));
+            assert_eq!((person(false).name.as_str(), person(false).note.as_str()), ("夜羽", text::SIGNED_IN.s()));
             // The folder is not there, so nothing could be saved, and that is said.
-            assert!(shown().contains(&kit::warn(text::NOT_KEPT)));
+            assert!(shown().contains(&kit::warn(text::NOT_KEPT.s())));
             hear(1, News::Gone);
             assert_eq!(person(false).name, text::SIGNED_OUT);
-            assert!(shown().contains(&kit::warn(text::SIGNED_OUT_THERE)));
+            assert!(shown().contains(&kit::warn(text::SIGNED_OUT_THERE.s())));
         });
     }
 
@@ -515,7 +517,7 @@ mod tests {
             hear(1, News::SignedIn(account::kept_for_tests("夜羽"), None));
             hear(1, News::Failed(Why::Denied));
             assert_eq!(person(false).name, text::SIGNED_OUT);
-            assert!(!shown().contains(&kit::warn(text::DENIED)));
+            assert!(!shown().contains(&kit::warn(text::DENIED.s())));
         });
     }
 
@@ -539,10 +541,10 @@ mod tests {
                 a.site = Site::for_tests();
                 a.reading = true;
             });
-            let button = |on| kit::buttons([kit::button_if(ID_SIGN_IN, text::SIGN_IN, on)]);
+            let button = |on| kit::buttons([kit::button_if(ID_SIGN_IN, text::SIGN_IN.s(), on)]);
             assert!(shown().contains(&button(false)));
             event(&Event::Click(ID_SIGN_IN));
-            assert_eq!((person(false).note.as_str(), with(|a| a.turn)), (text::LOCAL, Some(0)));
+            assert_eq!((person(false).note.as_str(), with(|a| a.turn)), (text::LOCAL.s(), Some(0)));
             opened();
             enter();
             assert_eq!(with(|a| (a.look, a.asked.is_some())), Some((Some(LOOKED), false)));
@@ -559,8 +561,8 @@ mod tests {
             waiting();
             hear(1, News::Failed(Why::Offline));
             let all = shown();
-            assert!(all.contains(&kit::warn(text::OFFLINE)), "{all:?}");
-            assert!(all.contains(&kit::buttons([kit::button_if(ID_SIGN_IN, text::SIGN_IN, false)])), "off without a site: {all:?}");
+            assert!(all.contains(&kit::warn(text::OFFLINE.s())), "{all:?}");
+            assert!(all.contains(&kit::buttons([kit::button_if(ID_SIGN_IN, text::SIGN_IN.s(), false)])), "off without a site: {all:?}");
         });
     }
 
@@ -568,7 +570,7 @@ mod tests {
     fn another_try_at_the_browser_takes_back_that_it_did_not_open() {
         alone(|| {
             waiting();
-            let no_browser = || shown().contains(&kit::warn(text::NO_BROWSER));
+            let no_browser = || shown().contains(&kit::warn(text::NO_BROWSER.s()));
             let first = with(Account::tries_the_browser).unwrap();
             hear(1, News::NoBrowser(first));
             assert!(no_browser());
@@ -579,7 +581,7 @@ mod tests {
             // Nor does it hide what the sign-in said of itself.
             hear(1, News::SignedIn(account::kept_for_tests("夜羽"), None));
             hear(1, News::NoBrowser(second));
-            assert!(shown().contains(&kit::warn(text::NOT_KEPT)));
+            assert!(shown().contains(&kit::warn(text::NOT_KEPT.s())));
         });
     }
 
@@ -588,10 +590,10 @@ mod tests {
     fn a_file_that_stays_is_said_though_the_site_was_not_told_either() {
         alone(|| {
             hear(0, News::NotTold);
-            assert!(shown().contains(&kit::warn(text::NOT_TOLD)));
-            with(|a| a.said = Some(text::NOT_FORGOTTEN));
+            assert!(shown().contains(&kit::warn(text::NOT_TOLD.s())));
+            with(|a| a.said = Some(text::NOT_FORGOTTEN.s()));
             hear(0, News::NotTold);
-            assert!(shown().contains(&kit::warn(text::NEITHER)));
+            assert!(shown().contains(&kit::warn(text::NEITHER.s())));
         });
     }
 

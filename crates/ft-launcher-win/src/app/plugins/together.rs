@@ -55,7 +55,7 @@ pub(super) fn start() {
         let apart: Vec<String> = waiting.filter(|e| !left.contains(e)).map(|e| e.name).collect();
         if left.is_empty() {
             // The page showed one, whose folder has gone or changed since.
-            return l.say(format!("{}{}", text::CHANGED_MEANWHILE, text::updated_all(&[], &[], &apart)));
+            return l.say(ft_common::lang::sentences([text::CHANGED_MEANWHILE.s(), &text::updated_all(&[], &[], &apart)]));
         }
         l.outcome = None;
         l.together = Together { of: left.len(), left, apart, ..Together::default() };

@@ -1,6 +1,7 @@
 //! What the launcher window opens over itself: popup menus, the alias prompt and the system file dialogs. Each
 //! runs a modal loop; the caller holds no borrow of the app state across these calls.
 
+use ft_common::{tr, trf};
 use std::cell::{Cell, RefCell};
 
 use windows::core::{w, HSTRING, PCWSTR};
@@ -218,7 +219,7 @@ pub fn track_menu_entries(owner: HWND, entries: &[MenuEntry], at: POINT) -> Menu
 
 /// The system file or folder dialog, owned by the launcher window.
 pub fn pick_path(owner: HWND, folder: bool) -> Option<String> {
-    pick(owner, folder, if folder { "添加文件夹" } else { "添加文件" })
+    pick(owner, folder, if folder { tr!("添加文件夹", "Add a folder") } else { tr!("添加文件", "Add files") })
 }
 
 /// [`pick_path`] for a folder that something goes to; `title` says what.
@@ -309,7 +310,7 @@ pub fn pick_files(owner: HWND, title: &str, shows: Option<(&str, &str)>) -> Pick
             let _ = d.SetTitle(&HSTRING::from(title));
             if let Some((name, patterns)) = shows {
                 let (name, patterns) = (HSTRING::from(name), HSTRING::from(patterns));
-                let all = COMDLG_FILTERSPEC { pszName: w!("所有文件"), pszSpec: w!("*.*") };
+                let all = COMDLG_FILTERSPEC { pszName: ft_common::wtr!("所有文件", "All files"), pszSpec: w!("*.*") };
                 let _ = d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(patterns.as_ptr()) }, all]);
             }
             d.Show(Some(owner)).ok()?;
@@ -419,7 +420,7 @@ pub fn ask_alias(owner: HWND, name: &str, dpi: u32, font: HFONT, detach_input_me
         let prompt = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             &HSTRING::from(PROMPT_CLASS),
-            w!("添加别名"),
+            ft_common::wtr!("添加别名", "Add alias"),
             WS_POPUP | WS_BORDER,
             owner_rect.left,
             owner_rect.top + px(56),
@@ -434,7 +435,7 @@ pub fn ask_alias(owner: HWND, name: &str, dpi: u32, font: HFONT, detach_input_me
         // Destroys the prompt and its children on every way out, early ones included.
         let _prompt_guard = DestroyOnDrop(prompt);
         let _open = OpenPrompt::set(prompt);
-        let label = HSTRING::from(format!("为「{name}」添加别名（Enter 确认，Esc 取消）"));
+        let label = HSTRING::from(trf!("为「{name}」添加别名（Enter 确认，Esc 取消）", "Add an alias for “{name}” (Enter to confirm, Esc to cancel)"));
         let label_w = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), &label, WS_CHILD | WS_VISIBLE, px(12), px(10), w - px(24), px(28), Some(prompt), None, Some(instance), None).ok();
         let edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -499,8 +500,8 @@ const ID_PINNED_TOO: usize = 3;
 /// cleared. `Some(pinned_too)` when confirmed.
 pub fn ask_clear(owner: HWND, scope: &str, dpi: u32, font: HFONT) -> Option<bool> {
     // 400 wide, so the sentence (18 characters of the 20 DIP font, 360 DIP) stands on the label's one line.
-    let label = format!("{scope}？置顶的条目默认保留。");
-    ask("清空剪贴板历史", &label, Some("同时移除置顶项"), "清空", owner, dpi, font)
+    let label = trf!("{scope}？置顶的条目默认保留。", "{scope}? Pinned items are kept unless you choose otherwise.");
+    ask(tr!("清空剪贴板历史", "Clear clipboard history"), &label, Some(tr!("同时移除置顶项", "Also remove pinned items")), tr!("清空", "Clear"), owner, dpi, font)
 }
 
 /// 04-preferences' confirm step (SAFE-404, REQ-429, REQ-432): `text`, then `ok` and 取消, 取消 the default and
@@ -561,7 +562,7 @@ fn ask(title: &str, label: &str, check: Option<&str>, ok: &str, owner: HWND, dpi
             None => None,
         };
         let ok_w = child(w!("BUTTON"), &HSTRING::from(ok), WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32), w - px(196), h - px(52), px(88), px(32), ID_OK);
-        let cancel = child(w!("BUTTON"), &HSTRING::from("取消"), WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), w - px(100), h - px(52), px(88), px(32), ID_CANCEL)?;
+        let cancel = child(w!("BUTTON"), &HSTRING::from(tr!("取消", "Cancel")), WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), w - px(100), h - px(52), px(88), px(32), ID_CANCEL)?;
         for c in [label_w, check_w, ok_w, Some(cancel)].into_iter().flatten() {
             SendMessageW(c, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         }

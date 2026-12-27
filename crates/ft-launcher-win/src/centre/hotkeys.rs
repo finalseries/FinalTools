@@ -3,6 +3,7 @@
 //! their own ([`super::command_hotkeys`]).
 
 
+use ft_common::trf;
 use ft_common::summon::Hotkey;
 use ft_prefs_core::hotkey::FormError;
 use ft_prefs_core::prefs::{FullscreenWinTap, Prefs};
@@ -148,38 +149,41 @@ pub enum HotkeysSaid {
 
 /// The page's texts (section 15).
 pub mod text {
-    pub const HINT: &str = "点击快捷键栏或按 Enter 开始录制，按下组合键后松开即录入；按 Esc 取消。";
-    pub const SUMMON: &str = "呼出快捷键";
-    pub const HISTORY: &str = "剪贴板历史快捷键";
-    pub const COMMANDS: &str = "给应用、文件和动作绑定的快捷键在管理中心。";
-    pub const TO_COMMANDS: &str = "指令快捷键";
-    pub const DEFAULT: &str = "恢复默认";
-    pub const TAKE_BACK: &str = "被其他程序占用时抢回呼出快捷键";
-    pub const TAKE_BACK_NOTE: &str = "开启后，即使其他程序也在用这个快捷键，FinalTools 也会先收到它。开启期间会使用系统的键盘钩子，只比对这一个组合，不记录任何按键。前台是以管理员身份运行的程序时可能无效。";
-    pub const TAKE_BACK_FAILED: &str = "无法启用抢回功能，呼出快捷键仍按原来的方式工作。";
-    pub const WIN_TAP: &str = "单按 Win 键呼出";
-    pub const WIN_TAP_NOTE: &str = "开启后，单按一下 Win 键就呼出输入窗，不再打开开始菜单；Win+E 等组合照旧，上面的快捷键也照常可用。开始菜单仍可从任务栏的开始按钮打开。前台是以管理员身份运行的程序时可能无效，Win 键照常打开开始菜单。开启期间会使用系统的键盘钩子，只判断是不是单按 Win 键，不记录任何按键。";
-    pub const WIN_TAP_FAILED: &str = "无法启用，Win 键仍打开开始菜单。";
-    pub const FULLSCREEN_WIN_TAP: &str = "全屏时单按 Win 键";
+    use ft_common::lang::Text;
+    use ft_common::trf;
+
+    pub const HINT: Text = Text::new("点击快捷键栏或按 Enter 开始录制，按下组合键后松开即录入；按 Esc 取消。", "Click a shortcut or press Enter to start recording. Press the keys and let go to set them; Esc cancels.");
+    pub const SUMMON: Text = Text::new("呼出快捷键", "Summon shortcut");
+    pub const HISTORY: Text = Text::new("剪贴板历史快捷键", "Clipboard history shortcut");
+    pub const COMMANDS: Text = Text::new("给应用、文件和动作绑定的快捷键在管理中心。", "Shortcuts for apps, files and actions are in the management center.");
+    pub const TO_COMMANDS: Text = Text::new("指令快捷键", "Command shortcuts");
+    pub const DEFAULT: Text = Text::new("恢复默认", "Restore default");
+    pub const TAKE_BACK: Text = Text::new("被其他程序占用时抢回呼出快捷键", "Take the summon shortcut back from other programs");
+    pub const TAKE_BACK_NOTE: Text = Text::new("开启后，即使其他程序也在用这个快捷键，FinalTools 也会先收到它。开启期间会使用系统的键盘钩子，只比对这一个组合，不记录任何按键。前台是以管理员身份运行的程序时可能无效。", "When on, FinalTools gets this shortcut first even if another program uses it too. While on, it uses a Windows keyboard hook that only looks for this one combination and records no keys. It may not work while a program running as administrator is in front.");
+    pub const TAKE_BACK_FAILED: Text = Text::new("无法启用抢回功能，呼出快捷键仍按原来的方式工作。", "Taking back the shortcut could not be turned on. The summon shortcut works as before.");
+    pub const WIN_TAP: Text = Text::new("单按 Win 键呼出", "Summon with the Win key alone");
+    pub const WIN_TAP_NOTE: Text = Text::new("开启后，单按一下 Win 键就呼出输入窗，不再打开开始菜单；Win+E 等组合照旧，上面的快捷键也照常可用。开始菜单仍可从任务栏的开始按钮打开。前台是以管理员身份运行的程序时可能无效，Win 键照常打开开始菜单。开启期间会使用系统的键盘钩子，只判断是不是单按 Win 键，不记录任何按键。", "When on, pressing and releasing Win alone summons the launcher instead of opening the Start menu. Combinations such as Win+E work as usual, and so does the shortcut above. The Start menu can still be opened from its button on the taskbar. It may not work while a program running as administrator is in front; Win then opens the Start menu as usual. While on, it uses a Windows keyboard hook that only tells whether Win was pressed alone and records no keys.");
+    pub const WIN_TAP_FAILED: Text = Text::new("无法启用，Win 键仍打开开始菜单。", "Could not turn it on. Win still opens the Start menu.");
+    pub const FULLSCREEN_WIN_TAP: Text = Text::new("全屏时单按 Win 键", "Win key alone in full screen");
     /// In the order of [`super::FULLSCREEN_WIN_TAPS`].
-    pub const FULLSCREEN_WIN_TAPS: [&str; 2] = ["打开开始菜单", "不起作用"];
-    pub const FULLSCREEN_WIN_TAP_NOTE: &str = "前台是全屏程序时，全屏免打扰不让 Win 键呼出输入窗，这里决定那时怎样。「单按 Win 键呼出」和「全屏免打扰」都开启时才能修改。全屏程序以管理员身份运行时，选「不起作用」也可能打开开始菜单。";
+    pub const FULLSCREEN_WIN_TAPS: [Text; 2] = [Text::new("打开开始菜单", "Opens the Start menu"), Text::new("不起作用", "Does nothing")];
+    pub const FULLSCREEN_WIN_TAP_NOTE: Text = Text::new("前台是全屏程序时，全屏免打扰不让 Win 键呼出输入窗，这里决定那时怎样。「单按 Win 键呼出」和「全屏免打扰」都开启时才能修改。全屏程序以管理员身份运行时，选「不起作用」也可能打开开始菜单。", "While a full-screen program is in front, “Do not disturb in full screen” keeps Win from summoning the launcher. Choose here what Win does then. You can change this only while “Summon with the Win key alone” and “Do not disturb in full screen” are both on. If the full-screen program runs as administrator, Win may open the Start menu even with “Does nothing”.");
     /// REQ-414: the summon's field, with Win alone pressed.
-    pub const WIN_ALONE: &str = "只按了 Win 键，它不能录制为快捷键。想单按 Win 键呼出，请开启下面的「单按 Win 键呼出」。";
+    pub const WIN_ALONE: Text = Text::new("只按了 Win 键，它不能录制为快捷键。想单按 Win 键呼出，请开启下面的「单按 Win 键呼出」。", "Only Win was pressed, and it can't be recorded as a shortcut. To summon with Win alone, turn on “Summon with the Win key alone” below.");
     /// The summon's line while another program holds it and the hook takes it back.
     pub fn taken_back(hotkey: &str) -> String {
-        format!("{hotkey} 已被其他程序占用，现由 FinalTools 抢回使用。")
+        trf!("{hotkey} 已被其他程序占用，现由 FinalTools 抢回使用。", "{hotkey} is taken by another program and is now taken back by FinalTools.")
     }
-    pub const RECORDING: &str = "请按下新的快捷键…";
-    pub const MODIFIERS_ONLY: &str = "只按了修饰键。请再按一个主键，例如 Ctrl+Alt+K。若已按了主键仍看到这句，该组合可能已被系统或其他程序占用。";
-    pub const F12_ALONE: &str = "F12 保留给调试器，不能单独使用。";
-    pub const NOT_A_KEY: &str = "这个按键不能用作快捷键。";
+    pub const RECORDING: Text = Text::new("请按下新的快捷键…", "Press the new shortcut…");
+    pub const MODIFIERS_ONLY: Text = Text::new("只按了修饰键。请再按一个主键，例如 Ctrl+Alt+K。若已按了主键仍看到这句，该组合可能已被系统或其他程序占用。", "Only modifier keys were pressed. Press another key with them, for example Ctrl+Alt+K. If you did and still see this, Windows or another program may be using the combination.");
+    pub const F12_ALONE: Text = Text::new("F12 保留给调试器，不能单独使用。", "F12 is reserved for debuggers and can't be used on its own.");
+    pub const NOT_A_KEY: Text = Text::new("这个按键不能用作快捷键。", "This key can't be used as a shortcut.");
     /// Q8 (a): a second main key went down before any key-up.
-    pub const TWO_MAIN_KEYS: &str = "只能有一个主键。";
+    pub const TWO_MAIN_KEYS: Text = Text::new("只能有一个主键。", "Only one key besides the modifiers is possible.");
 
     /// `「K」需要配合 Ctrl、Alt、Shift 或 Win 使用；只有 F1～F24（F12 除外）可以单独使用。`
     pub fn no_modifier(key: &str) -> String {
-        format!("「{key}」需要配合 Ctrl、Alt、Shift 或 Win 使用；只有 F1～F24（F12 除外）可以单独使用。")
+        trf!("「{key}」需要配合 Ctrl、Alt、Shift 或 Win 使用；只有 F1～F24（F12 除外）可以单独使用。", "“{key}” needs Ctrl, Alt, Shift or Win with it; only F1 to F24 (except F12) can be used alone.")
     }
 
     /// The label of a slot, as the other texts name it: a command row is 指令快捷键「target」 (PR 8).
@@ -193,20 +197,20 @@ pub mod text {
     }
     /// `X 已被呼出快捷键占用。` and the history's.
     pub fn same_as(hotkey: &str, other: ft_prefs_core::table::Slot) -> String {
-        format!("{hotkey} 已被{}占用。", label(other))
+        trf!("{hotkey} 已被{}占用。", "{hotkey} is already in use: {}.", label(other))
     }
     /// `X 已被系统或其他程序占用，未更改。`
     pub fn taken(hotkey: &str) -> String {
-        format!("{hotkey} 已被系统或其他程序占用，未更改。")
+        trf!("{hotkey} 已被系统或其他程序占用，未更改。", "{hotkey} is already used by Windows or another program. Nothing was changed.")
     }
     /// The row's line when its stored hotkey is not held (REQ-416 ③).
     pub fn unavailable(hotkey: &str, why: ft_prefs_core::table::Why) -> String {
         use ft_prefs_core::table::Why;
         match why {
-            Why::Taken => format!("{hotkey} 已被系统或其他程序占用，现在不可用。请录制另一个快捷键。"),
-            Why::Form(_) => format!("{hotkey} 不是可用的组合，现在不可用。请录制新的快捷键。"),
-            Why::SameAs(other) => format!("与{}相同，现在不可用。请录制另一个快捷键。", label(other)),
-            Why::Lost => format!("{hotkey} 暂时无法重新启用。打开快捷键页时会重试，也可以录制其他快捷键。"),
+            Why::Taken => trf!("{hotkey} 已被系统或其他程序占用，现在不可用。请录制另一个快捷键。", "{hotkey} is already used by Windows or another program and does not work now. Record another shortcut."),
+            Why::Form(_) => trf!("{hotkey} 不是可用的组合，现在不可用。请录制新的快捷键。", "{hotkey} is not a usable combination and does not work now. Record a new shortcut."),
+            Why::SameAs(other) => trf!("与{}相同，现在不可用。请录制另一个快捷键。", "Already in use ({}), so it does not work now. Record another shortcut.", label(other)),
+            Why::Lost => trf!("{hotkey} 暂时无法重新启用。打开快捷键页时会重试，也可以录制其他快捷键。", "{hotkey} can't be turned on again for now. It is retried when the Shortcuts page opens, or you can record another shortcut."),
         }
     }
 }
@@ -289,10 +293,10 @@ pub fn refusal_text(r: Refusal, hotkey_name: &str) -> String {
 /// `呼出快捷键：请按下新的快捷键…<reason>`.
 pub fn field_text(label: &str, row: Row, recording: bool, said: Option<&str>, name: &str) -> String {
     if recording {
-        return format!("{label}：{}{}", text::RECORDING, said.unwrap_or(""));
+        return trf!("{label}：{}{}", "{label}: {}{}", text::RECORDING, said.unwrap_or(""));
     }
     let line = line_for(row, said, name);
-    if line.is_empty() { format!("{label}：{name}") } else { format!("{label}：{name}。{line}") }
+    if line.is_empty() { trf!("{label}：{name}", "{label}: {name}") } else { trf!("{label}：{name}。{line}", "{label}: {name}. {line}") }
 }
 
 /// What the field draws: the prompt while recording, else the stored name. The window text adds the label and the
@@ -338,36 +342,36 @@ pub fn said(event: &Event) -> HotkeysSaid {
 
 /// The page as `now`, with the recording prompt in `recording`'s field and `said` on its slot's line.
 pub fn items(now: &HotkeysNow, recording: Option<Slot>, said: Option<(Slot, &str)>, out: &mut Vec<Item>) {
-    out.push(kit::note(text::HINT));
+    out.push(kit::note(text::HINT.s()));
     for (slot, field, default) in [(Slot::Summon, ID_SUMMON, ID_SUMMON_DEFAULT), (Slot::History, ID_HISTORY, ID_HISTORY_DEFAULT)] {
         let row = now.row(slot);
         let name = crate::hotkeys::text(row.stored);
         let said = said.filter(|(s, _)| *s == slot).map(|(_, t)| t);
         let records = recording == Some(slot);
         out.push(Item::Hotkey { id: field, label: text::label(slot), text: field_part(row, records, &name), recording: records });
-        out.push(kit::buttons([kit::button(default, text::DEFAULT)]));
+        out.push(kit::buttons([kit::button(default, text::DEFAULT.s())]));
         let taken = matches!(row.status, Status::Unavailable(Why::Taken | Why::Lost));
         let taken_back = slot == Slot::Summon && now.taking && said.is_none() && taken;
         out.push(if taken_back { kit::note(&text::taken_back(&name)) } else { kit::warn(&line_for(row, said, &name)) });
         if slot == Slot::Summon {
-            out.push(kit::switch(ID_TAKE_BACK, text::TAKE_BACK, now.take_back));
-            out.push(kit::note(text::TAKE_BACK_NOTE));
+            out.push(kit::switch(ID_TAKE_BACK, text::TAKE_BACK.s(), now.take_back));
+            out.push(kit::note(text::TAKE_BACK_NOTE.s()));
             if now.take_back && now.failed {
-                out.push(kit::warn(text::TAKE_BACK_FAILED));
+                out.push(kit::warn(text::TAKE_BACK_FAILED.s()));
             }
-            out.push(kit::switch(ID_WIN_TAP, text::WIN_TAP, now.win_tap));
-            out.push(kit::note(text::WIN_TAP_NOTE));
+            out.push(kit::switch(ID_WIN_TAP, text::WIN_TAP.s(), now.win_tap));
+            out.push(kit::note(text::WIN_TAP_NOTE.s()));
             if now.win_tap && now.failed {
-                out.push(kit::warn(text::WIN_TAP_FAILED));
+                out.push(kit::warn(text::WIN_TAP_FAILED.s()));
             }
             let chosen = FULLSCREEN_WIN_TAPS.iter().position(|t| *t == now.fullscreen_win_tap);
-            out.push(kit::choice_if(ID_FULLSCREEN_WIN_TAP, text::FULLSCREEN_WIN_TAP, &text::FULLSCREEN_WIN_TAPS, chosen, now.asks_fullscreen_win_tap()));
-            out.push(kit::note(text::FULLSCREEN_WIN_TAP_NOTE));
+            out.push(kit::choice_if(ID_FULLSCREEN_WIN_TAP, text::FULLSCREEN_WIN_TAP.s(), &text::FULLSCREEN_WIN_TAPS.map(|t| t.s()), chosen, now.asks_fullscreen_win_tap()));
+            out.push(kit::note(text::FULLSCREEN_WIN_TAP_NOTE.s()));
         }
     }
     out.push(Item::Gap);
-    out.push(kit::note(text::COMMANDS));
-    out.push(kit::buttons([kit::button(ID_COMMANDS, text::TO_COMMANDS)]));
+    out.push(kit::note(text::COMMANDS.s()));
+    out.push(kit::buttons([kit::button(ID_COMMANDS, text::TO_COMMANDS.s())]));
 }
 
 #[cfg(test)]
@@ -389,7 +393,7 @@ mod tests {
     #[test]
     fn the_page_texts_are_section_15s() {
         assert_eq!(text::HINT, "点击快捷键栏或按 Enter 开始录制，按下组合键后松开即录入；按 Esc 取消。");
-        assert_eq!((text::SUMMON, text::HISTORY, text::DEFAULT), ("呼出快捷键", "剪贴板历史快捷键", "恢复默认"));
+        assert_eq!((text::SUMMON.s(), text::HISTORY.s(), text::DEFAULT.s()), ("呼出快捷键", "剪贴板历史快捷键", "恢复默认"));
         assert_eq!(text::RECORDING, "请按下新的快捷键…");
         assert_eq!(text::same_as("Ctrl+Alt+K", Slot::Summon), "Ctrl+Alt+K 已被呼出快捷键占用。");
         assert_eq!(text::same_as("Ctrl+Alt+K", Slot::History), "Ctrl+Alt+K 已被剪贴板历史快捷键占用。");
@@ -440,18 +444,18 @@ mod tests {
     #[test]
     fn the_field_has_section_15s_four_window_texts() {
         let name = "Ctrl+Alt+K";
-        assert_eq!(field_text(text::SUMMON, held(), false, None, name), "呼出快捷键：Ctrl+Alt+K");
+        assert_eq!(field_text(text::SUMMON.s(), held(), false, None, name), "呼出快捷键：Ctrl+Alt+K");
         assert_eq!(
-            field_text(text::SUMMON, unavailable(Why::Taken), false, None, name),
+            field_text(text::SUMMON.s(), unavailable(Why::Taken), false, None, name),
             "呼出快捷键：Ctrl+Alt+K。Ctrl+Alt+K 已被系统或其他程序占用，现在不可用。请录制另一个快捷键。"
         );
-        assert_eq!(field_text(text::SUMMON, held(), true, None, name), "呼出快捷键：请按下新的快捷键…");
+        assert_eq!(field_text(text::SUMMON.s(), held(), true, None, name), "呼出快捷键：请按下新的快捷键…");
         assert_eq!(
-            field_text(text::SUMMON, held(), true, Some(text::MODIFIERS_ONLY), name),
+            field_text(text::SUMMON.s(), held(), true, Some(text::MODIFIERS_ONLY.s()), name),
             format!("呼出快捷键：请按下新的快捷键…{}", text::MODIFIERS_ONLY)
         );
         // A refused 恢复默认's reason, said on an idle field, goes after the name.
-        assert_eq!(field_text(text::HISTORY, held(), false, Some("Ctrl+Alt+Shift+F17 已被系统或其他程序占用，未更改。"), name), "剪贴板历史快捷键：Ctrl+Alt+K。Ctrl+Alt+Shift+F17 已被系统或其他程序占用，未更改。");
+        assert_eq!(field_text(text::HISTORY.s(), held(), false, Some("Ctrl+Alt+Shift+F17 已被系统或其他程序占用，未更改。"), name), "剪贴板历史快捷键：Ctrl+Alt+K。Ctrl+Alt+Shift+F17 已被系统或其他程序占用，未更改。");
         assert_eq!(field_part(held(), false, name), name);
         assert_eq!(field_part(unavailable(Why::Taken), false, name), name, "the line is not drawn in the field");
         assert_eq!(field_part(held(), true, name), text::RECORDING);
@@ -463,7 +467,7 @@ mod tests {
         let text = "Ctrl+Alt+K 暂时无法重新启用。打开快捷键页时会重试，也可以录制其他快捷键。";
         assert_eq!(text::unavailable("Ctrl+Alt+K", Why::Lost), text);
         assert_eq!(line_for(unavailable(Why::Lost), None, "Ctrl+Alt+K"), text);
-        assert_eq!(field_text(text::SUMMON, unavailable(Why::Lost), false, None, "Ctrl+Alt+K"), format!("呼出快捷键：Ctrl+Alt+K。{text}"));
+        assert_eq!(field_text(text::SUMMON.s(), unavailable(Why::Lost), false, None, "Ctrl+Alt+K"), format!("呼出快捷键：Ctrl+Alt+K。{text}"));
         assert_eq!(line_for(Row { stored: K, status: Status::Yielded }, None, "Ctrl+Alt+K"), "", "handed to the program in front: shown as held");
     }
 
@@ -487,13 +491,13 @@ mod tests {
         let name = crate::hotkeys::text(K);
         let taken = kit::warn(&text::unavailable(&name, Why::Taken));
         let back = kit::note(&text::taken_back(&name));
-        let failed = kit::warn(text::TAKE_BACK_FAILED);
+        let failed = kit::warn(text::TAKE_BACK_FAILED.s());
         // The third: refused for a cause other than another program, so no hook was tried.
         for (take_back, taking, line, has_failed) in
             [(false, false, &taken, false), (true, true, &back, false), (true, false, &taken, false), (true, false, &taken, true)]
         {
             let out = page(take_back, taking, has_failed, None);
-            assert!(out.contains(line) && out.contains(&kit::switch(ID_TAKE_BACK, text::TAKE_BACK, take_back)));
+            assert!(out.contains(line) && out.contains(&kit::switch(ID_TAKE_BACK, text::TAKE_BACK.s(), take_back)));
             assert_eq!(out.contains(&failed), has_failed);
         }
         assert!(page(true, true, false, Some((Slot::Summon, "x"))).contains(&kit::warn("x")), "a refusal said now comes first");
@@ -504,7 +508,7 @@ mod tests {
     #[test]
     fn win_alone_names_the_switch_on_the_summons_field_only() {
         assert_eq!(refused_text(Slot::Summon, Refused::ModifiersOnly, true), text::WIN_ALONE);
-        assert!(text::WIN_ALONE.contains(text::WIN_TAP));
+        assert!(text::WIN_ALONE.contains(text::WIN_TAP.s()));
         assert_eq!(refused_text(Slot::History, Refused::ModifiersOnly, true), text::MODIFIERS_ONLY);
         assert_eq!(refused_text(Slot::Summon, Refused::TwoMainKeys, true), text::TWO_MAIN_KEYS);
     }
@@ -537,10 +541,10 @@ mod tests {
         for (win_tap, fullscreen_dnd, failed) in [(false, false, false), (false, true, true), (true, false, false), (true, true, true)] {
             for (at, to) in FULLSCREEN_WIN_TAPS.into_iter().enumerate() {
                 let out = page(HotkeysNow { win_tap, fullscreen_dnd, failed, fullscreen_win_tap: to, ..HotkeysNow::plain(held(), held()) });
-                assert!(out.contains(&kit::switch(ID_WIN_TAP, text::WIN_TAP, win_tap)));
-                assert!(out.contains(&kit::choice_if(ID_FULLSCREEN_WIN_TAP, text::FULLSCREEN_WIN_TAP, &text::FULLSCREEN_WIN_TAPS, Some(at), win_tap && fullscreen_dnd)));
-                assert_eq!(out.contains(&kit::warn(text::WIN_TAP_FAILED)), win_tap && failed);
-                assert!(!out.contains(&kit::warn(text::TAKE_BACK_FAILED)), "the other switch is off");
+                assert!(out.contains(&kit::switch(ID_WIN_TAP, text::WIN_TAP.s(), win_tap)));
+                assert!(out.contains(&kit::choice_if(ID_FULLSCREEN_WIN_TAP, text::FULLSCREEN_WIN_TAP.s(), &text::FULLSCREEN_WIN_TAPS.map(|t| t.s()), Some(at), win_tap && fullscreen_dnd)));
+                assert_eq!(out.contains(&kit::warn(text::WIN_TAP_FAILED.s())), win_tap && failed);
+                assert!(!out.contains(&kit::warn(text::TAKE_BACK_FAILED.s())), "the other switch is off");
                 assert_eq!(said(&Event::Choose(ID_FULLSCREEN_WIN_TAP, at)), HotkeysSaid::FullscreenWinTap(to));
             }
         }

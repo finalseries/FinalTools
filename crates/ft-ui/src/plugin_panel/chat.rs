@@ -7,6 +7,7 @@
 //! panel, and the keys are theirs as they are there. A tree that is no talk, a panel that is not large and an older program
 //! draw them as they are.
 
+use ft_common::tr;
 use std::time::Duration;
 
 use ft_plugin_core::ui::{Chat, ChatFace};
@@ -535,7 +536,7 @@ impl Panel {
                     }
                     cx.notify();
                 }))
-                .child(if whole { "收起" } else { "展开" })
+                .child(if whole { tr!("收起", "Show less") } else { tr!("展开", "Show more") })
         });
         let bubble = div()
             .relative()

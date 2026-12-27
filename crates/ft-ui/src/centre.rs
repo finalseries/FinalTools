@@ -7,6 +7,7 @@
 //! ([`parts`]). Each frame asks the host for the [`Scene`]; what the person does goes back as an [`Event`]. The host
 //! places, shows and hides the native window; the window is made hidden once and kept for the life of the program.
 
+use ft_common::lang::Text;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -84,7 +85,7 @@ pub type Id = u32;
 pub const SEARCH: Id = Id::MAX;
 
 /// What the column says when the box's text finds no page.
-const NOTHING_FOUND: &str = "没有匹配的设置";
+const NOTHING_FOUND: Text = Text::new("没有匹配的设置", "No matching settings");
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tone {
@@ -1172,7 +1173,7 @@ impl Centre {
             let name = (!g.name.is_empty()).then(|| div().h(px(NAV_NAME)).flex_none().flex().items_end().pb(px(4.0)).px(px(10.0)).text_size(px(SMALL)).line_height(px(16.0)).text_color(t.secondary).child(shared(&g.name)));
             div().flex_none().flex().flex_col().gap(px(2.0)).children(name).children(rows)
         });
-        let nothing = scene.nav.iter().all(|g| g.pages.is_empty()).then(|| div().p(px(10.0)).text_color(t.secondary).child(NOTHING_FOUND));
+        let nothing = scene.nav.iter().all(|g| g.pages.is_empty()).then(|| div().p(px(10.0)).text_color(t.secondary).child(NOTHING_FOUND.s()));
         let host = self.host.clone();
         let home = scene.home.as_ref().map(|name| {
             div().flex_none().p(px(8.0)).pb(px(0.0)).child(

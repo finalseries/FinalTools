@@ -19,6 +19,7 @@ const CRATES: &[&str] = &[
     "ft-clip-win",
     "ft-common",
     "ft-launcher-core",
+    "ft-launcher-win",
     "ft-notes-core",
     "ft-notes-win",
     "ft-plugin-core",
@@ -26,6 +27,7 @@ const CRATES: &[&str] = &[
     "ft-plugin-store",
     "ft-prefs-core",
     "ft-shot-core",
+    "ft-ui",
     "ft-update-core",
     "ft-update-win",
     "ft-win-common",
@@ -43,10 +45,13 @@ const NOT_SHOWN: &[&str] = &[
     "ft-launcher-core/src/bench.rs",
     "ft-launcher-core/src/system_names.rs",
     "ft-notes-win/src/export.rs",
+    "ft-launcher-win/src/app/plugins/amount.rs",
+    "ft-launcher-win/src/app/plugins/mock.rs",
+    "ft-launcher-win/src/app/shot/launcher.rs",
 ];
 
-/// 04's REQ-442 has these the same in both languages: the name of a file.
-const IN_BOTH: &[&str] = &["截圖 {:04}{:02}{:02}-{:02}{:02}{:02}"];
+/// 04's REQ-442 has these the same in both languages: the names of files.
+const IN_BOTH: &[&str] = &["截圖 {:04}{:02}{:02}-{:02}{:02}{:02}", "FinalTools 笔记", "图片.{extension}"];
 
 fn han(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}'))
@@ -358,6 +363,11 @@ impl Scan {
                 [kind, Piece::Word(name), rest @ ..] if kind.named("type") && rest.split(|p| p.is(';')).next().and_then(|of| of.last()).is_some_and(|p| p.named("Text")) => {
                     self.wrong.push((0, format!("type {name} = Text")));
                 }
+                // What the log says stays as it is.
+                [log, Piece::Group(_, inner), ..] if log.named("log") && reader == Reader::Anyone => {
+                    self.read(inner, Reader::Nobody);
+                    i += 1;
+                }
                 // A macro that makes a table takes the two at the end of its row.
                 [before, zh @ Piece::Text { .. }, comma, en @ Piece::Text { .. }, end, ..] if before.is(',') && comma.is(',') && end.is(';') => {
                     self.both(std::slice::from_ref(zh), std::slice::from_ref(en));
@@ -433,6 +443,7 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("/* \"一\" /* \" */\n\"二\" */ a(\"三\")"), [2], "after a block comment");
     assert_eq!(lines("tr!(\"打开「设置」\", \"Open 「Settings」\")"), [1], "and so is its punctuation");
     assert_eq!(lines("format!(\"打开 {}\", \"FinalTools\")"), [1], "a value is no translation");
+    assert_eq!(lines("log(\"一\"); super::log(&format!(\"二 {}\", 1));\nlog(tr!(\"一\", \"二\"));\nlogged(\"一\")"), [2, 3], "the log");
     assert_eq!(lines("a: b = c, \"一\", \"one\";\nd: e = f, \"一\", \"二\";"), [2], "a row of a table");
     assert_eq!(lines("a(r\"\\\", \"一\")"), [1], "after a raw string");
     assert_eq!(lines("a(r\"一\");\nText::new(\"一\", r\"one\");\nb(r##\"\"#二\"##);\nvar(\"三\")"), [1, 3, 4], "a raw one is read");

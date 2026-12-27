@@ -8,6 +8,7 @@
 //! whatever ends it takes the picker out of its slot first ([`finish`], [`take_for_summon`], [`deactivated`]), so
 //! the ticket is completed at most once and no input acts after the ending.
 
+use ft_common::tr;
 use std::cell::{Cell, RefCell};
 
 use ft_actions_core::action::Failure;
@@ -312,7 +313,7 @@ pub fn start(ticket: u64, origin: Option<HWND>, launcher: HWND, guard_until: u32
         let made = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             &HSTRING::from(CLASS),
-            &HSTRING::from("取色"),
+            &HSTRING::from(tr!("取色", "Color picker")),
             WS_POPUP,
             -32000,
             -32000,

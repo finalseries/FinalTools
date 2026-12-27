@@ -4,6 +4,8 @@
 //! moving, menus, dialogs). A panic while handling one action is caught here, logged, and costs that one
 //! action, not the process.
 
+use ft_common::lang::Text;
+use ft_common::{lang, tr, trf};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -172,9 +174,9 @@ pub const WM_TEST_TRAY: u32 = WM_APP + 0x37;
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_BACKUP: u32 = WM_APP + 0x50;
 /// The sentence of a hotkey notice whose click opens the 快捷键 page (REQ-401 ③).
-const HOTKEY_LINK: &str = "点击此提示，打开设置";
+const HOTKEY_LINK: Text = Text::new("点击此提示，打开设置", "Click this notice to open Settings");
 /// How a notice about a command hotkey begins ([`notice_page`]).
-const COMMAND_NOTICE: &str = "FinalTools：指令快捷键";
+const COMMAND_NOTICE: Text = Text::new("FinalTools：指令快捷键", "FinalTools: command shortcut");
 const NOTICE_CLASS: &str = "FinalTools.Notice";
 const NOTICE_TIMER: usize = 1;
 /// On the launcher window: paint a confirm step again that no frame has shown yet.
@@ -592,7 +594,7 @@ pub fn run(opts: Options) -> i32 {
     }
     let fresh = shot::launcher::fresh(&opts.data_dir);
     let Ok(store) = Store::open(&opts.data_dir) else {
-        refuse(&format!("无法使用数据文件夹 {}。", opts.data_dir.display()));
+        refuse(&trf!("无法使用数据文件夹 {}。", "The data folder {} can't be used.", opts.data_dir.display()));
         return 2;
     };
     open_log(&opts.data_dir);
@@ -883,7 +885,7 @@ pub fn run(opts: Options) -> i32 {
     // GPUI's loop, and inside it this program's own (see `gui`): both end with the quit message.
     if !gui::run() {
         log("GPUI could not start; the program ends");
-        refuse("FinalTools 无法启动图形界面。");
+        refuse(tr!("FinalTools 无法启动图形界面。", "FinalTools could not start its interface."));
     }
     // 03's tools end with the loop, giving nothing back; a pick's ticket ends with the session.
     guarded("tools at exit", || {
@@ -1898,7 +1900,7 @@ impl LimitsStep {
     fn apply_with(self, host: &mut impl LimitsHost, ask: &mut dyn FnMut(&str) -> bool) -> String {
         use ft_prefs_core::backup::text;
         use ft_prefs_core::cliphold::Limits;
-        let not_saved = || format!("{}{}", pr9::text::NOT_SAVED, text::LIMITS_KEPT);
+        let not_saved = || lang::sentences([pr9::text::NOT_SAVED.s(), text::LIMITS_KEPT.s()]);
         if self.asked == LimitsAsked::Unknown {
             let Some(base) = host.clip() else { return not_saved() };
             if Limits::of(&base) == self.wanted {
@@ -1954,14 +1956,14 @@ impl LimitsStep {
                 }
                 pr9::Agreed::NotDone(why) => {
                     log(&format!("settings replace: the clipboard limits not applied: {why}"));
-                    return format!("{why}{}", text::LIMITS_KEPT);
+                    return lang::sentences([why, text::LIMITS_KEPT.s()]);
                 }
             }
         }
         if host.clip().is_some_and(|c| Limits::of(&c) == self.wanted) {
             return String::new();
         }
-        format!("{}{}", pr9::text::BUSY, text::LIMITS_KEPT)
+        lang::sentences([pr9::text::BUSY.s(), text::LIMITS_KEPT.s()])
     }
 }
 
@@ -2009,7 +2011,7 @@ fn replace_settings(
     let mut lines = String::new();
     if order == HotkeyOrder::Swapped {
         log("settings replace: the summon and history hotkeys are exchanged; both keep the values in effect");
-        lines.push_str(&backup::text::swapped(&hotkey_text(summon_new), &hotkey_text(history_new)));
+        lines = lang::sentences([lines, backup::text::swapped(&hotkey_text(summon_new), &hotkey_text(history_new))]);
         for v in &mut values {
             match v {
                 Value::Launcher(s) => s.hotkey = summon_now,
@@ -2078,7 +2080,7 @@ fn replace_settings(
         settings::general_changed(&now);
     }
     if let (Some(on), Some(false)) = (autostart, result.autostart) {
-        lines.push_str(&backup::text::autostart_not_applied(on, why == Some(backup::StartupNotApplied::Disabled)));
+        lines = lang::sentences([lines, backup::text::autostart_not_applied(on, why == Some(backup::StartupNotApplied::Disabled))]);
     }
     Ok(lines)
 }
@@ -2193,9 +2195,9 @@ fn backup_ui_open(ask: BackupAsk, owner: HWND, confirm: fn(&str, &str, &str) -> 
         BackupAsk::Restore => None,
     };
     let r = with_notices_held(|| match (ask, &path) {
-        (BackupAsk::Export, Some(p)) => export_backup(p, confirm("导出备份", text::EXPORT_ANYWAY.s())),
-        (BackupAsk::Import, Some(p)) => import_backup(p, confirm("导入备份", text::IMPORT_YES.s())),
-        _ => restore_defaults(confirm("恢复默认设置", text::RESTORE_YES.s())),
+        (BackupAsk::Export, Some(p)) => export_backup(p, confirm(tr!("导出备份", "Export backup"), text::EXPORT_ANYWAY.s())),
+        (BackupAsk::Import, Some(p)) => import_backup(p, confirm(tr!("导入备份", "Import backup"), text::IMPORT_YES.s())),
+        _ => restore_defaults(confirm(tr!("恢复默认设置", "Restore default settings"), text::RESTORE_YES.s())),
     });
     let line = match r {
         Ok(t) | Err(t) => t,
@@ -2280,7 +2282,7 @@ fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) 
     let screenshot = section.as_deref().map(|s| shot_settings::validate_import(&b, s)).transpose().map_err(refused)?;
     let Some(limits) = LimitsStep::of(&b.clipboard) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
     let base = if limits.removes() { backup::text::IMPORT_ASK_REMOVING } else { backup::text::IMPORT_ASK };
-    if !confirm(&format!("{base}{}", limits.ask_line())) {
+    if !confirm(&lang::sentences([base.s(), &limits.ask_line()])) {
         return Err(String::new());
     }
     let Some(live) = with(|a| a.session.user().clone()) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
@@ -2292,7 +2294,7 @@ fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) 
         .map_err(|t| if t == backup::text::STALE { backup::text::IMPORT_STALE.to_string() } else { t })?;
     let kept = limits.apply(&mut confirm);
     log("backup: imported");
-    Ok(format!("{}{lines}{kept}", backup::text::IMPORTED))
+    Ok(lang::sentences([backup::text::IMPORTED.s(), &lines, &kept]))
 }
 
 /// 恢复默认设置 (REQ-435): every setting to its default and the startup entry off (D2); kept: the disabled set,
@@ -2310,7 +2312,7 @@ fn restore_defaults(mut confirm: impl FnMut(&str) -> bool) -> Result<String, Str
     let defaults = backup::restore_defaults(&actions, &prefs, settings::hotkeys::default_of(HotkeySlot::Summon), settings::hotkeys::default_of(HotkeySlot::History));
     let Some(limits) = LimitsStep::of(&defaults.clipboard) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
     let base = if limits.removes() { backup::text::RESTORE_ASK_REMOVING } else { backup::text::RESTORE_ASK };
-    if !confirm(&format!("{base}{}", limits.ask_line())) {
+    if !confirm(&lang::sentences([base.s(), &limits.ask_line()])) {
         return Err(String::new());
     }
     for attempt in 0..2 {
@@ -2341,7 +2343,7 @@ fn restore_defaults(mut confirm: impl FnMut(&str) -> bool) -> Result<String, Str
                 .collect();
                 let kept = limits.apply(&mut confirm);
                 log(&format!("restore defaults: done; {} command hotkeys clash", clashes.len()));
-                return Ok(format!("{}{lines}{}{kept}", backup::text::RESTORED, clashes.concat()));
+                return Ok(lang::sentences([backup::text::RESTORED.s(), &lines, &lang::sentences(&clashes), &kept]));
             }
         }
     }
@@ -2726,7 +2728,7 @@ fn dispatch_counted(event: Event) -> Option<usize> {
         cmd_hotkeys_publish();
     }
     if commands {
-        let _ = guarded("指令 page", settings::commands_changed);
+        let _ = guarded("commands page", settings::commands_changed);
     }
     write_test_state();
     changed
@@ -3149,7 +3151,7 @@ fn apply(effect: Effect) {
         Effect::OpenPlugin(key) => {
             if let Some(id) = plugins::id_of(&key) {
                 match key.as_str().strip_prefix(PIN_PLACE) {
-                    Some("") => hold_or_show(plugins::HOW_TO_PIN),
+                    Some("") => hold_or_show(plugins::HOW_TO_PIN.s()),
                     Some(waits) => plugins::fetch(waits),
                     None => gui::open_plugin(id),
                 }
@@ -3223,7 +3225,7 @@ fn apply(effect: Effect) {
         Effect::OpenNote { note, text } => open_note(note, &text),
         Effect::ShowNoteMenu { note } => {
             let at = menu_point();
-            let open = show_menu(vec![()], |()| (0, '\u{E8E5}', "打开".into()), at);
+            let open = show_menu(vec![()], |()| (0, '\u{E8E5}', tr!("打开", "Open").into()), at);
             // The menu's owner is another window of ours, and a note opens only from the input window in front.
             after_modal();
             if open.is_some() {
@@ -4467,21 +4469,24 @@ fn win_tapped(at: Instant) {
 
 /// PR 6: a row that could not be registered again when the foreground let it go (`Why::Lost`).
 fn lost_text(hk: Hotkey) -> String {
-    format!("FinalTools：快捷键 {} 暂时无法重新启用。打开快捷键页时会重试，也可以在那里录制其他快捷键。{HOTKEY_LINK}。", hotkey_text(hk))
+    trf!("FinalTools：快捷键 {} 暂时无法重新启用。打开快捷键页时会重试，也可以在那里录制其他快捷键。{HOTKEY_LINK}。", "FinalTools: {} can't be turned on again for now. It is retried when the Shortcuts page opens, and you can record another shortcut there. {HOTKEY_LINK}.", hotkey_text(hk))
 }
 
 /// PR 6: 加入不呼出名单's two success notices; its failures go through [`tool_failed_text`] (03's REQ-307).
 pub mod no_summon_text {
+    use ft_common::lang::Text;
+    use ft_common::trf;
+
     /// `已把 X 加入不呼出名单。`
     pub fn added(name: &str) -> String {
-        format!("已把 {name} 加入不呼出名单。")
+        trf!("已把 {name} 加入不呼出名单。", "Added {name} to the do-not-summon list.")
     }
     /// `X 已在不呼出名单中。`
     pub fn already(name: &str) -> String {
-        format!("{name} 已在不呼出名单中。")
+        trf!("{name} 已在不呼出名单中。", "{name} is already in the do-not-summon list.")
     }
     /// Another copy of FinalTools in front (the origin is never a window of this process).
-    pub const OURS: &str = "不能把 FinalTools 加入不呼出名单。";
+    pub const OURS: Text = Text::new("不能把 FinalTools 加入不呼出名单。", "FinalTools can't be added to the do-not-summon list.");
 }
 
 /// PR 6 (REQ-422 way ①): the origin window's program on the list. A closed origin is `NoWindow`; a live one whose
@@ -4503,7 +4508,7 @@ fn no_summon_add(origin: Option<HWND>) -> ActionOutcome {
     let name = match ProgramName::new(&file_name) {
         Ok(n) => n,
         Err(NameError::Ours) => {
-            show_notice(no_summon_text::OURS);
+            show_notice(no_summon_text::OURS.s());
             return ActionOutcome::Cancelled;
         }
         Err(_) => return ActionOutcome::Failed(Failure::Refused),
@@ -4754,25 +4759,26 @@ fn open_settings_at(entry: fn(HWND) -> settings::Entry, page: Option<settings::P
 /// The history's hotkey equal to the summon's at start: the summon keeps it, the history's is not registered (the
 /// code owner's ruling of 2026-12-06); a click on the notice opens 快捷键 (REQ-401 ③).
 fn equal_at_start_text(hk: Hotkey) -> String {
-    format!("FinalTools：剪贴板历史的快捷键 {} 与输入窗的呼出快捷键相同，暂时无法用它呼出剪贴板历史。{HOTKEY_LINK}把它换成另一个快捷键。", hotkey_text(hk))
+    trf!("FinalTools：剪贴板历史的快捷键 {} 与输入窗的呼出快捷键相同，暂时无法用它呼出剪贴板历史。{HOTKEY_LINK}把它换成另一个快捷键。", "FinalTools: the clipboard history shortcut {} is the same as the summon shortcut, so it can't open the clipboard history for now. {HOTKEY_LINK} and choose another shortcut.", hotkey_text(hk))
 }
 
 /// A stored launcher hotkey of a form that is not a hotkey (REQ-416 ③).
 fn launcher_bad_form_text(hk: Hotkey) -> String {
-    format!(
+    trf!(
         "FinalTools：保存的呼出快捷键 {} 不是可用的组合，没有启用。{HOTKEY_LINK}更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。",
+        "FinalTools: the saved summon shortcut {} is not a usable combination and is not in use. {HOTKEY_LINK} and change the shortcut. Until then, start FinalTools again to open the launcher.",
         hotkey_text(hk)
     )
 }
 
 /// A stored history hotkey of a form that is not a hotkey (REQ-416 ③).
 fn history_bad_form_text(hk: Hotkey) -> String {
-    format!("FinalTools：保存的剪贴板历史快捷键 {} 不是可用的组合，没有启用。{HOTKEY_LINK}更换剪贴板历史的快捷键。", hotkey_text(hk))
+    trf!("FinalTools：保存的剪贴板历史快捷键 {} 不是可用的组合，没有启用。{HOTKEY_LINK}更换剪贴板历史的快捷键。", "FinalTools: the saved clipboard history shortcut {} is not a usable combination and is not in use. {HOTKEY_LINK} and change the clipboard history shortcut.", hotkey_text(hk))
 }
 
 fn equal_hotkeys_text(hk: Hotkey, of_history: bool) -> String {
-    let (mine, other) = if of_history { ("剪贴板历史", "输入窗的呼出") } else { ("输入窗的呼出", "剪贴板历史") };
-    format!("FinalTools：快捷键 {} 已用作{other}快捷键，{mine}快捷键的这次更改没有生效，仍使用原来的快捷键。", hotkey_text(hk))
+    let (mine, other) = if of_history { (tr!("剪贴板历史", "clipboard history"), tr!("输入窗的呼出", "summon")) } else { (tr!("输入窗的呼出", "summon"), tr!("剪贴板历史", "clipboard history")) };
+    trf!("FinalTools：快捷键 {} 已用作{other}快捷键，{mine}快捷键的这次更改没有生效，仍使用原来的快捷键。", "FinalTools: {} is already the {other} shortcut, so this change to the {mine} shortcut did not take effect. The earlier shortcut is still used.", hotkey_text(hk))
 }
 
 /// New clipboard history settings, from the link or `clipboard.json`, applied without a restart (REQ-297). A
@@ -4983,11 +4989,11 @@ fn after_history_modal() {
 /// An item menu entry with the key that does the same beside it (REQ-276, REQ-277).
 fn history_item_look(item: &clip::MenuItem) -> (u8, char, String) {
     let (group, glyph, name) = match item {
-        clip::MenuItem::Paste => (0, '\u{E77F}', "粘贴"),
-        clip::MenuItem::CopyOnly => (0, '\u{E8C8}', "仅复制"),
-        clip::MenuItem::Pin => (1, '\u{E718}', "置顶"),
-        clip::MenuItem::Unpin => (1, '\u{E77A}', "取消置顶"),
-        clip::MenuItem::Delete => (1, '\u{E74D}', "删除"),
+        clip::MenuItem::Paste => (0, '\u{E77F}', tr!("粘贴", "Paste")),
+        clip::MenuItem::CopyOnly => (0, '\u{E8C8}', tr!("仅复制", "Copy only")),
+        clip::MenuItem::Pin => (1, '\u{E718}', tr!("置顶", "Pin")),
+        clip::MenuItem::Unpin => (1, '\u{E77A}', tr!("取消置顶", "Unpin")),
+        clip::MenuItem::Delete => (1, '\u{E74D}', tr!("删除", "Delete")),
     };
     (group, glyph, format!("{name}\t{}", item.key_label()))
 }
@@ -4995,20 +5001,20 @@ fn history_item_look(item: &clip::MenuItem) -> (u8, char, String) {
 /// The window menu's clear commands (REQ-292).
 fn clear_label(scope: Option<Kind>) -> &'static str {
     match scope {
-        None => "清空全部",
-        Some(Kind::Text) => "清空文本",
-        Some(Kind::Image) => "清空图片",
-        Some(Kind::Files) => "清空文件",
+        None => tr!("清空全部", "Clear all"),
+        Some(Kind::Text) => tr!("清空文本", "Clear text"),
+        Some(Kind::Image) => tr!("清空图片", "Clear images"),
+        Some(Kind::Files) => tr!("清空文件", "Clear files"),
     }
 }
 
 /// What the clear dialog asks (REQ-292, REQ-293).
 fn clear_question(scope: Option<Kind>) -> &'static str {
     match scope {
-        None => "清空全部历史项",
-        Some(Kind::Text) => "清空全部文本项",
-        Some(Kind::Image) => "清空全部图片项",
-        Some(Kind::Files) => "清空全部文件项",
+        None => tr!("清空全部历史项", "Clear all history items"),
+        Some(Kind::Text) => tr!("清空全部文本项", "Clear all text items"),
+        Some(Kind::Image) => tr!("清空全部图片项", "Clear all image items"),
+        Some(Kind::Files) => tr!("清空全部文件项", "Clear all file items"),
     }
 }
 
@@ -5043,13 +5049,14 @@ fn history_menu_point() -> POINT {
 
 fn history_notice_text(n: &clip::Notice) -> String {
     match n {
-        clip::Notice::HotkeyUnavailable(hk) => format!(
+        clip::Notice::HotkeyUnavailable(hk) => trf!(
             "FinalTools：快捷键 {} 已被其他程序占用，暂时无法用它呼出剪贴板历史。{HOTKEY_LINK}更换剪贴板历史的快捷键。",
+            "FinalTools: {} is taken by another program, so it can't open the clipboard history for now. {HOTKEY_LINK} and change the clipboard history shortcut.",
             hotkey_text(*hk)
         ),
         clip::Notice::Refused(r) => refusal_text(r),
-        clip::Notice::SkippedPaths(n) => format!("FinalTools：已复制，略过了 {n} 项已不存在的路径。"),
-        clip::Notice::PasteByHand => "FinalTools：内容已复制到剪贴板，但没能自动粘贴，请手动粘贴（Ctrl+V）。".to_owned(),
+        clip::Notice::SkippedPaths(n) => trf!(zh: ("FinalTools：已复制，略过了 {n} 项已不存在的路径。"), en: ("FinalTools: copied, leaving out {}.", lang::count(*n, "path that no longer exists", "paths that no longer exist"))),
+        clip::Notice::PasteByHand => tr!("FinalTools：内容已复制到剪贴板，但没能自动粘贴，请手动粘贴（Ctrl+V）。", "FinalTools: the content is on the clipboard but could not be pasted automatically. Paste it yourself (Ctrl+V).").to_owned(),
     }
 }
 
@@ -5057,17 +5064,17 @@ fn history_notice_text(n: &clip::Notice) -> String {
 /// implementation's choice; each says what failed and what was left unchanged.
 fn refusal_text(r: &Refusal) -> String {
     let text = match r {
-        Refusal::Gone => "这一条已不在历史里。",
-        Refusal::PinnedFull => "置顶的条目已达上限，请先取消一些置顶。",
-        Refusal::ImageUnavailable => "这张图片不可用，没有复制。可以删除这一条。",
-        Refusal::TextDamaged => "这一条的内容已损坏，无法使用，已从历史里移除。",
-        Refusal::AllPathsGone => "这一条里的文件都已不存在，没有复制。可以删除这一条。",
-        Refusal::ClipboardBusy => "剪贴板正被其他程序占用，没有复制。请稍后再试。",
-        Refusal::ClipboardEmptied => "写入剪贴板失败：剪贴板已被清空，这一条没能写入。请再试一次。",
-        Refusal::OutOfRange(_) => "设置的值超出了允许的范围。",
-        Refusal::StoreFailed => "没能保存这次更改，请稍后再试。",
+        Refusal::Gone => tr!("这一条已不在历史里。", "This item is no longer in the history."),
+        Refusal::PinnedFull => tr!("置顶的条目已达上限，请先取消一些置顶。", "The limit of pinned items is reached. Unpin some first."),
+        Refusal::ImageUnavailable => tr!("这张图片不可用，没有复制。可以删除这一条。", "This image is not available and was not copied. You can delete this item."),
+        Refusal::TextDamaged => tr!("这一条的内容已损坏，无法使用，已从历史里移除。", "This item's content is damaged and can't be used. It was removed from the history."),
+        Refusal::AllPathsGone => tr!("这一条里的文件都已不存在，没有复制。可以删除这一条。", "None of the files in this item exist any more, so nothing was copied. You can delete this item."),
+        Refusal::ClipboardBusy => tr!("剪贴板正被其他程序占用，没有复制。请稍后再试。", "Another program is using the clipboard, so nothing was copied. Try again later."),
+        Refusal::ClipboardEmptied => tr!("写入剪贴板失败：剪贴板已被清空，这一条没能写入。请再试一次。", "Could not write to the clipboard: it was emptied, and this item was not written. Try again."),
+        Refusal::OutOfRange(_) => tr!("设置的值超出了允许的范围。", "The value is outside the allowed range."),
+        Refusal::StoreFailed => tr!("没能保存这次更改，请稍后再试。", "This change could not be saved. Try again later."),
     };
-    format!("FinalTools：{text}")
+    trf!("FinalTools：{text}", "FinalTools: {text}")
 }
 
 /// Moves the history window to its placement at its full size. The font of the dialogs it owns follows its scale.
@@ -5224,22 +5231,24 @@ pub fn hotkey_text(hk: Hotkey) -> String {
 
 fn notice_text(n: &Notice) -> String {
     match n {
-        Notice::HotkeyUnavailable(hk) => format!(
+        Notice::HotkeyUnavailable(hk) => trf!(
             "FinalTools：快捷键 {} 已被其他程序占用，暂时无法用它呼出输入窗。{HOTKEY_LINK}更换快捷键；在此之前，再次启动 FinalTools 即可呼出输入窗。",
+            "FinalTools: {} is taken by another program, so it can't open the launcher for now. {HOTKEY_LINK} and change the shortcut. Until then, start FinalTools again to open the launcher.",
             hotkey_text(*hk)
         ),
-        Notice::LaunchFailed { name } => format!("无法打开「{name}」：目标不存在、没有权限，或系统拒绝了启动。"),
+        Notice::LaunchFailed { name } => trf!("无法打开「{name}」：目标不存在、没有权限，或系统拒绝了启动。", "Could not open “{name}”: it does not exist, there is no permission, or Windows refused to start it."),
         Notice::ActionFailed { action, failure } => action_failed_text(action, *failure),
-        Notice::NoRoomToConfirm(n) => format!(
+        Notice::NoRoomToConfirm(n) => trf!(
             "没有执行「{}」：这里放不下它的确认步骤。请把输入窗移到更高的屏幕上，或缩小显示比例，再试一次。",
+            "“{}” was not run: there is no room here for its confirmation. Move the launcher to a taller screen or lower the display scale, then try again.",
             n.row().display
         ),
         Notice::AttachedFailed { kind, engine, failure } => attached_failed_text(*kind, engine.as_deref(), *failure),
-        Notice::ColorCopied(c) => format!("已复制颜色值 {}", c.hex()),
-        Notice::NoteSaved => "已存为笔记。".into(),
+        Notice::ColorCopied(c) => trf!("已复制颜色值 {}", "Copied the color {}", c.hex()),
+        Notice::NoteSaved => tr!("已存为笔记。", "Saved as a note.").into(),
         Notice::CommandTarget { hotkey, name, why } => command_target_text(*hotkey, name, *why),
         Notice::PinnedPastLimit { name, limit } => {
-            format!("已固定「{name}」，但固定区最多显示 {limit} 个，所以暂时看不到它。可以在设置中心「输入窗」页调大「固定区显示数量」，或取消固定其他项目。")
+            trf!("已固定「{name}」，但固定区最多显示 {limit} 个，所以暂时看不到它。可以在设置中心「输入窗」页调大「固定区显示数量」，或取消固定其他项目。", "“{name}” is pinned, but the pinned area shows at most {limit}, so you can't see it for now. Raise “Number of pinned items shown” on the “Launcher” page of Settings, or unpin something else.")
         }
     }
 }
@@ -5247,25 +5256,25 @@ fn notice_text(n: &Notice) -> String {
 /// 04's REQ-419: a command hotkey whose target is gone or disabled, named by its hotkey; a click opens 快捷键.
 fn command_target_text(hk: Hotkey, name: &str, why: TargetState) -> String {
     let state = match why {
-        TargetState::Disabled => "已停用",
-        TargetState::Gone | TargetState::Ready => "已不存在",
+        TargetState::Disabled => tr!("已停用", "is disabled"),
+        TargetState::Gone | TargetState::Ready => tr!("已不存在", "no longer exists"),
     };
-    format!("{COMMAND_NOTICE} {} 的目标「{name}」{state}。{HOTKEY_LINK}修改或删除它。", hotkey_text(hk))
+    trf!("{COMMAND_NOTICE} {} 的目标「{name}」{state}。{HOTKEY_LINK}修改或删除它。", "{COMMAND_NOTICE} {} is for “{name}”, which {state}. {HOTKEY_LINK} and change or delete it.", hotkey_text(hk))
 }
 
 /// 03's REQ-307 for an action run on what was attached: the kind, the engine, and why; never the attached text,
 /// address or path, which the session no longer holds.
 fn attached_failed_text(kind: ContentKind, engine: Option<&str>, failure: Failure) -> String {
-    const NO_BROWSER: &str = "系统没有可用的默认浏览器，或拒绝了打开。";
+    const NO_BROWSER: Text = Text::new("系统没有可用的默认浏览器，或拒绝了打开。", "Windows has no usable default browser, or refused to open it.");
     match (kind, failure) {
-        (ContentKind::WebSearch, _) => format!("无法用{}搜索附带的文字：{NO_BROWSER}", engine.unwrap_or("网页")),
-        (ContentKind::OpenUrl, _) => format!("无法打开附带的网址：{NO_BROWSER}"),
-        (ContentKind::GoToPath, Failure::Missing) => "无法前往附带的路径：路径不存在，或没有访问权限。".to_string(),
-        (ContentKind::GoToPath, _) => "无法前往附带的路径：系统拒绝了打开这个位置。".to_string(),
+        (ContentKind::WebSearch, _) => trf!("无法用{}搜索附带的文字：{NO_BROWSER}", "Could not search for the attached text with {}. {NO_BROWSER}", engine.unwrap_or(tr!("网页", "a search engine"))),
+        (ContentKind::OpenUrl, _) => trf!("无法打开附带的网址：{NO_BROWSER}", "Could not open the attached address. {NO_BROWSER}"),
+        (ContentKind::GoToPath, Failure::Missing) => tr!("无法前往附带的路径：路径不存在，或没有访问权限。", "Could not go to the attached path: it does not exist, or there is no permission.").to_string(),
+        (ContentKind::GoToPath, _) => tr!("无法前往附带的路径：系统拒绝了打开这个位置。", "Could not go to the attached path: Windows refused to open this place.").to_string(),
         (ContentKind::CopyPath | ContentKind::OpenInTerminal, _) => file_failed_text(kind, failure),
         // The note is there and is tried again: nothing is lost while the program runs (11's REQ-1136).
-        (ContentKind::SaveAsNote, Failure::Unsaved) => "「存为笔记」还没有写进磁盘：文字在笔记窗里，会自动重试。请检查磁盘空间，以及数据文件夹能不能写入。".to_string(),
-        (ContentKind::SaveAsNote, _) => "没有存为笔记：这段文字放不进一条笔记，或者笔记现在不能用。".to_string(),
+        (ContentKind::SaveAsNote, Failure::Unsaved) => tr!("「存为笔记」还没有写进磁盘：文字在笔记窗里，会自动重试。请检查磁盘空间，以及数据文件夹能不能写入。", "“Save as Note” has not reached the disk yet: the text is in the notes window and is tried again automatically. Check the disk space and whether the data folder can be written to.").to_string(),
+        (ContentKind::SaveAsNote, _) => tr!("没有存为笔记：这段文字放不进一条笔记，或者笔记现在不能用。", "Not saved as a note: this text does not fit in one note, or notes can't be used now.").to_string(),
     }
 }
 
@@ -5273,23 +5282,23 @@ fn attached_failed_text(kind: ContentKind, engine: Option<&str>, failure: Failur
 fn file_failed_text(kind: ContentKind, failure: Failure) -> String {
     let name = kind.row().display;
     match failure {
-        Failure::NoFolder => format!("无法{name}：这个文件资源管理器窗口显示的位置没有文件夹路径。"),
-        Failure::SeveralTabs => format!("无法{name}：这个文件资源管理器窗口打开了多个标签页，无法识别当前是哪一个。"),
-        Failure::NoAnswer => format!("无法{name}：文件资源管理器没有及时响应。"),
-        Failure::Gone => format!("无法{name}：文件资源管理器窗口已关闭。"),
-        Failure::Missing => format!("无法{name}：文件或文件夹不存在，或没有访问权限。"),
-        Failure::NotInstalled => "无法在终端打开：所选的终端没有安装。".to_string(),
-        Failure::CommandRefused => "没有执行自定义终端命令：它在运行时被拒绝（命令无效，或程序、{path} 的位置不安全）。请在设置中检查这条命令。".to_string(),
-        Failure::TooLong => "无法在终端打开：文件夹路径太长。".to_string(),
-        Failure::Semicolon => "文件夹名含有「;」，Windows Terminal 无法在此打开。".to_string(),
-        Failure::Unsupported => "无法在终端打开：不在网络文件夹中打开终端。".to_string(),
-        Failure::ClipboardBusy => "剪贴板被其他程序占用，没有复制。".to_string(),
-        Failure::ClipboardEmptied => "复制路径没有完成，剪贴板已被清空。".to_string(),
-        Failure::ClipboardLate => "复制路径没有及时完成，剪贴板可能稍后改变。".to_string(),
-        Failure::TooLate => format!("没有执行「{name}」：已超时或已重新呼出。"),
+        Failure::NoFolder => trf!("无法{name}：这个文件资源管理器窗口显示的位置没有文件夹路径。", "“{name}” failed: this File Explorer window shows a place that has no folder path."),
+        Failure::SeveralTabs => trf!("无法{name}：这个文件资源管理器窗口打开了多个标签页，无法识别当前是哪一个。", "“{name}” failed: this File Explorer window has several tabs open, and it can't be told which one is current."),
+        Failure::NoAnswer => trf!("无法{name}：文件资源管理器没有及时响应。", "“{name}” failed: File Explorer did not answer in time."),
+        Failure::Gone => trf!("无法{name}：文件资源管理器窗口已关闭。", "“{name}” failed: the File Explorer window was closed."),
+        Failure::Missing => trf!("无法{name}：文件或文件夹不存在，或没有访问权限。", "“{name}” failed: the file or folder does not exist, or there is no permission."),
+        Failure::NotInstalled => tr!("无法在终端打开：所选的终端没有安装。", "Could not open in terminal: the chosen terminal is not installed.").to_string(),
+        Failure::CommandRefused => tr!("没有执行自定义终端命令：它在运行时被拒绝（命令无效，或程序、{path} 的位置不安全）。请在设置中检查这条命令。", "The custom terminal command was not run: it was refused (the command is not valid, or the program or the place of {path} is not safe). Check the command in Settings.").to_string(),
+        Failure::TooLong => tr!("无法在终端打开：文件夹路径太长。", "Could not open in terminal: the folder path is too long.").to_string(),
+        Failure::Semicolon => tr!("文件夹名含有「;」，Windows Terminal 无法在此打开。", "The folder name contains “;”, so Windows Terminal can't open it here.").to_string(),
+        Failure::Unsupported => tr!("无法在终端打开：不在网络文件夹中打开终端。", "Could not open in terminal: terminals are not opened in network folders.").to_string(),
+        Failure::ClipboardBusy => tr!("剪贴板被其他程序占用，没有复制。", "Another program is using the clipboard, so nothing was copied.").to_string(),
+        Failure::ClipboardEmptied => tr!("复制路径没有完成，剪贴板已被清空。", "The path was not copied, and the clipboard was emptied.").to_string(),
+        Failure::ClipboardLate => tr!("复制路径没有及时完成，剪贴板可能稍后改变。", "The path was not copied in time. The clipboard may still change later.").to_string(),
+        Failure::TooLate => trf!("没有执行「{name}」：已超时或已重新呼出。", "“{name}” was not run: it took too long, or the launcher was summoned again."),
         // The last three belong to the tools; a file action never fails with them.
-        Failure::Refused | Failure::NoWindow | Failure::Disabled | Failure::NoFocus => format!("无法{name}：系统拒绝了这个操作。"),
-        Failure::Unsaved | Failure::DevelopmentBuild => format!("无法执行「{name}」。"),
+        Failure::Refused | Failure::NoWindow | Failure::Disabled | Failure::NoFocus => trf!("无法{name}：系统拒绝了这个操作。", "“{name}” failed: Windows refused."),
+        Failure::Unsaved | Failure::DevelopmentBuild => trf!("无法执行「{name}」。", "Could not run “{name}”."),
     }
 }
 
@@ -5297,10 +5306,10 @@ fn file_failed_text(kind: ContentKind, failure: Failure) -> String {
 fn file_target(target: Result<&str, Unread>) -> String {
     match target {
         Ok(path) => path.to_owned(),
-        Err(Unread::NoPath) => "此位置没有文件夹路径".to_string(),
-        Err(Unread::SeveralTabs) => "打开了多个标签页".to_string(),
-        Err(Unread::NoAnswer) => "文件资源管理器没有响应".to_string(),
-        Err(Unread::Gone) => "窗口已关闭".to_string(),
+        Err(Unread::NoPath) => tr!("此位置没有文件夹路径", "This place has no folder path").to_string(),
+        Err(Unread::SeveralTabs) => tr!("打开了多个标签页", "Several tabs are open").to_string(),
+        Err(Unread::NoAnswer) => tr!("文件资源管理器没有响应", "File Explorer does not respond").to_string(),
+        Err(Unread::Gone) => tr!("窗口已关闭", "The window was closed").to_string(),
     }
 }
 
@@ -5310,12 +5319,12 @@ fn action_failed_text(action: &Action, failure: Failure) -> String {
         Action::Content(c) => c,
         Action::Named(n) => return named_failed_text(*n, failure),
     };
-    const NO_BROWSER: &str = "系统没有可用的默认浏览器，或拒绝了打开。";
+    const NO_BROWSER: Text = Text::new("系统没有可用的默认浏览器，或拒绝了打开。", "Windows has no usable default browser, or refused to open it.");
     match (c, failure) {
-        (ContentAction::GoToPath(p), Failure::Missing) => format!("无法前往「{}」：路径不存在，或没有访问权限。", clipped(p.text())),
-        (ContentAction::GoToPath(p), _) => format!("无法前往「{}」：系统拒绝了打开这个位置。", clipped(p.text())),
-        (ContentAction::OpenUrl(u), _) => format!("无法打开「{}」：{NO_BROWSER}", clipped(u.address())),
-        (ContentAction::WebSearch(_), _) => format!("无法打开「{}」：{NO_BROWSER}", clipped(&c.display())),
+        (ContentAction::GoToPath(p), Failure::Missing) => trf!("无法前往「{}」：路径不存在，或没有访问权限。", "Could not go to “{}”: the path does not exist, or there is no permission.", clipped(p.text())),
+        (ContentAction::GoToPath(p), _) => trf!("无法前往「{}」：系统拒绝了打开这个位置。", "Could not go to “{}”: Windows refused to open this place.", clipped(p.text())),
+        (ContentAction::OpenUrl(u), _) => trf!("无法打开「{}」：{NO_BROWSER}", "Could not open “{}”. {NO_BROWSER}", clipped(u.address())),
+        (ContentAction::WebSearch(_), _) => trf!("无法打开「{}」：{NO_BROWSER}", "Could not open “{}”. {NO_BROWSER}", clipped(&c.display())),
         (ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_), _) => file_failed_text(c.kind(), failure),
         // The session keeps none of the text, so this is not asked for: [`Notice::AttachedFailed`] is.
         (ContentAction::SaveAsNote(_), _) => attached_failed_text(c.kind(), None, failure),
@@ -5329,10 +5338,10 @@ fn named_failed_text(n: Named, failure: Failure) -> String {
         return text;
     }
     match failure {
-        Failure::Unsupported => format!("无法{name}：这台电脑不支持{name}。"),
-        Failure::Unsaved => format!("FinalTools 的数据没能及时保存到磁盘，所以没有执行「{name}」。请稍后再试，或从开始菜单操作。"),
+        Failure::Unsupported => trf!("无法{name}：这台电脑不支持{name}。", "Could not run “{name}”: this computer does not support it."),
+        Failure::Unsaved => trf!("FinalTools 的数据没能及时保存到磁盘，所以没有执行「{name}」。请稍后再试，或从开始菜单操作。", "FinalTools could not save its data to the disk in time, so “{name}” was not run. Try again later, or use the Start menu."),
         Failure::DevelopmentBuild => {
-            format!("这份 FinalTools 是开发版本（在构建文件夹中，或由 cargo 启动），不执行「{name}」等电源操作。请使用复制到单独文件夹或安装的版本。")
+            trf!("这份 FinalTools 是开发版本（在构建文件夹中，或由 cargo 启动），不执行「{name}」等电源操作。请使用复制到单独文件夹或安装的版本。", "This FinalTools is a development version (in a build folder, or started by cargo) and does not run “{name}” and other power actions. Use a version that is installed or copied to its own folder.")
         }
         // The others belong to the file actions; a named action never fails with them.
         Failure::Missing
@@ -5351,7 +5360,7 @@ fn named_failed_text(n: Named, failure: Failure) -> String {
         | Failure::TooLate
         | Failure::NoWindow
         | Failure::Disabled
-        | Failure::NoFocus => format!("无法执行「{name}」：系统拒绝了这个操作。"),
+        | Failure::NoFocus => trf!("无法执行「{name}」：系统拒绝了这个操作。", "Could not run “{name}”: Windows refused."),
     }
 }
 
@@ -5360,21 +5369,21 @@ fn named_failed_text(n: Named, failure: Failure) -> String {
 fn tool_failed_text(n: Named, failure: Failure) -> Option<String> {
     let name = n.row().display;
     Some(match (n, failure) {
-        (Named::Screenshot, Failure::NotInstalled) => "无法截图：系统截图工具不可用。".to_string(),
-        (Named::Screenshot, Failure::Disabled) => "无法截图：系统截图工具已被策略禁用。".to_string(),
-        (Named::WindowInfo, Failure::NoWindow) => "无法显示窗口信息：呼出输入窗之前没有窗口在前台，或那个窗口已关闭。".to_string(),
-        (Named::ColorPicker, Failure::Unsupported) => "无法取色：无法确定屏幕的实际像素位置。".to_string(),
-        (Named::ColorPicker, Failure::ClipboardBusy) => "剪贴板被其他程序占用，没有复制颜色值。".to_string(),
-        (Named::ColorPicker, Failure::ClipboardEmptied) => "复制颜色值没有完成，剪贴板已被清空。".to_string(),
-        (Named::ColorPicker, Failure::ClipboardLate) => "复制颜色值没有及时完成，剪贴板可能稍后改变。".to_string(),
-        (Named::ColorPicker, Failure::TooLate) => "没有复制颜色值：已超时或已重新呼出。".to_string(),
-        (Named::NoSummonAdd, Failure::NoWindow) => "无法加入不呼出名单：呼出输入窗之前没有其他程序的窗口在前台，或那个窗口已关闭。".to_string(),
+        (Named::Screenshot, Failure::NotInstalled) => tr!("无法截图：系统截图工具不可用。", "Could not take a screenshot: Windows' screenshot tool is not available.").to_string(),
+        (Named::Screenshot, Failure::Disabled) => tr!("无法截图：系统截图工具已被策略禁用。", "Could not take a screenshot: Windows' screenshot tool is disabled by policy.").to_string(),
+        (Named::WindowInfo, Failure::NoWindow) => tr!("无法显示窗口信息：呼出输入窗之前没有窗口在前台，或那个窗口已关闭。", "Could not show window info: no window was in front before the launcher was summoned, or that window was closed.").to_string(),
+        (Named::ColorPicker, Failure::Unsupported) => tr!("无法取色：无法确定屏幕的实际像素位置。", "Could not pick a color: the actual pixel positions of the screen can't be determined.").to_string(),
+        (Named::ColorPicker, Failure::ClipboardBusy) => tr!("剪贴板被其他程序占用，没有复制颜色值。", "Another program is using the clipboard, so the color was not copied.").to_string(),
+        (Named::ColorPicker, Failure::ClipboardEmptied) => tr!("复制颜色值没有完成，剪贴板已被清空。", "The color was not copied, and the clipboard was emptied.").to_string(),
+        (Named::ColorPicker, Failure::ClipboardLate) => tr!("复制颜色值没有及时完成，剪贴板可能稍后改变。", "The color was not copied in time. The clipboard may still change later.").to_string(),
+        (Named::ColorPicker, Failure::TooLate) => tr!("没有复制颜色值：已超时或已重新呼出。", "The color was not copied: it took too long, or the launcher was summoned again.").to_string(),
+        (Named::NoSummonAdd, Failure::NoWindow) => tr!("无法加入不呼出名单：呼出输入窗之前没有其他程序的窗口在前台，或那个窗口已关闭。", "Could not add to the do-not-summon list: no other program's window was in front before the launcher was summoned, or that window was closed.").to_string(),
         // `Missing` reads as `Refused`, as for every named action (`every_named_failure_has_a_notice`).
-        (Named::NoSummonAdd, Failure::Refused | Failure::Missing) => "无法加入不呼出名单：读不到这个窗口属于哪个程序。".to_string(),
-        (Named::NoSummonAdd, Failure::Unsupported) => "无法加入不呼出名单：认不出这个应用的程序。".to_string(),
-        (Named::NoSummonAdd, Failure::Unsaved) => "无法加入不呼出名单：设置没能保存。请稍后再试，或在设置的「免打扰」页加入。".to_string(),
+        (Named::NoSummonAdd, Failure::Refused | Failure::Missing) => tr!("无法加入不呼出名单：读不到这个窗口属于哪个程序。", "Could not add to the do-not-summon list: it can't be read which program this window belongs to.").to_string(),
+        (Named::NoSummonAdd, Failure::Unsupported) => tr!("无法加入不呼出名单：认不出这个应用的程序。", "Could not add to the do-not-summon list: this app's program can't be identified.").to_string(),
+        (Named::NoSummonAdd, Failure::Unsaved) => tr!("无法加入不呼出名单：设置没能保存。请稍后再试，或在设置的「免打扰」页加入。", "Could not add to the do-not-summon list: the setting could not be saved. Try again later, or add it on the “Do not disturb” page of Settings.").to_string(),
         (Named::WindowInfo | Named::ColorPicker | Named::Settings | Named::Notes | Named::NewNote, Failure::NoFocus) => {
-            format!("无法打开「{name}」：它的窗口没能取得键盘焦点。请再试一次。")
+            trf!("无法打开「{name}」：它的窗口没能取得键盘焦点。请再试一次。", "Could not open “{name}”: its window could not get the keyboard focus. Try again.")
         }
         _ => return None,
     })
@@ -5462,23 +5471,23 @@ pub(crate) fn named_glyph(n: Named) -> char {
 
 fn item_look(item: &MenuItem) -> (u8, char, String) {
     let (group, glyph, label) = match item {
-        MenuItem::OpenLocation => (0, '\u{E838}', "打开所在位置"),
-        MenuItem::RunAsAdmin => (0, '\u{E7EF}', "以管理员身份运行"),
-        MenuItem::Pin => (1, '\u{E718}', "固定"),
-        MenuItem::Unpin => (1, '\u{E77A}', "取消固定"),
-        MenuItem::AddAlias => (1, '\u{E8EC}', "添加别名…"),
-        MenuItem::RemoveAlias(a) => return (1, '\u{E711}', format!("移除别名「{a}」")),
-        MenuItem::RemoveFromRecents => (2, '\u{E738}', "从最近区移除"),
-        MenuItem::RemoveUserItem => (2, '\u{E74D}', "移除条目"),
+        MenuItem::OpenLocation => (0, '\u{E838}', tr!("打开所在位置", "Open file location")),
+        MenuItem::RunAsAdmin => (0, '\u{E7EF}', tr!("以管理员身份运行", "Run as administrator")),
+        MenuItem::Pin => (1, '\u{E718}', tr!("固定", "Pin")),
+        MenuItem::Unpin => (1, '\u{E77A}', tr!("取消固定", "Unpin")),
+        MenuItem::AddAlias => (1, '\u{E8EC}', tr!("添加别名…", "Add alias…")),
+        MenuItem::RemoveAlias(a) => return (1, '\u{E711}', trf!("移除别名「{a}」", "Remove alias “{a}”")),
+        MenuItem::RemoveFromRecents => (2, '\u{E738}', tr!("从最近区移除", "Remove from Recent")),
+        MenuItem::RemoveUserItem => (2, '\u{E74D}', tr!("移除条目", "Remove item")),
     };
     (group, glyph, label.into())
 }
 
 fn window_look(item: &WindowItem) -> (u8, char, String) {
     let (group, glyph, label) = match item {
-        WindowItem::AddFile => (0, '\u{E8E5}', "添加文件…"),
-        WindowItem::AddFolder => (0, '\u{E8F4}', "添加文件夹…"),
-        WindowItem::ClearHistory => (1, '\u{E74D}', "清空使用历史"),
+        WindowItem::AddFile => (0, '\u{E8E5}', tr!("添加文件…", "Add files…")),
+        WindowItem::AddFolder => (0, '\u{E8F4}', tr!("添加文件夹…", "Add folder…")),
+        WindowItem::ClearHistory => (1, '\u{E74D}', tr!("清空使用历史", "Clear usage history")),
     };
     (group, glyph, label.into())
 }
@@ -5837,10 +5846,10 @@ use ft_launcher_core::session::confirm::{CANCEL_LINE, LINES as CONFIRM_LINES, PR
 /// What the confirm step says will happen.
 fn confirm_prompt(n: Named) -> &'static str {
     match n {
-        Named::SignOut => "注销：关闭所有程序并注销当前用户。确定吗？",
-        Named::Restart => "重启：关闭所有程序并重新启动电脑。确定吗？",
-        Named::ShutDown => "关机：关闭所有程序并关闭电脑。确定吗？",
-        Named::ClearUsageHistory => "清空使用历史：清除最近使用和学到的排序，固定的条目保留。确定吗？",
+        Named::SignOut => tr!("注销：关闭所有程序并注销当前用户。确定吗？", "Sign Out: closes all programs and signs out the current user. Continue?"),
+        Named::Restart => tr!("重启：关闭所有程序并重新启动电脑。确定吗？", "Restart: closes all programs and restarts the computer. Continue?"),
+        Named::ShutDown => tr!("关机：关闭所有程序并关闭电脑。确定吗？", "Shutdown: closes all programs and turns off the computer. Continue?"),
+        Named::ClearUsageHistory => tr!("清空使用历史：清除最近使用和学到的排序，固定的条目保留。确定吗？", "Clear History: clears Recent and the order learned from your use. Pinned items are kept. Continue?"),
         Named::Lock
         | Named::Sleep
         | Named::WindowInfo
@@ -5851,7 +5860,7 @@ fn confirm_prompt(n: Named) -> &'static str {
         | Named::Notes
         | Named::NewNote
         | Named::Quit
-        | Named::Settings => "确定吗？",
+        | Named::Settings => tr!("确定吗？", "Continue?"),
     }
 }
 
@@ -5859,7 +5868,7 @@ fn confirm_scene(c: Confirm) -> Vec<SceneLine> {
     let line = |text: &str, glyph: char, selected: bool| SceneLine::Action { selected, name: Marked::plain(text), second: None, glyph, pinned: false };
     vec![
         SceneLine::Status(confirm_prompt(c.action).to_string()),
-        line("取消", '\u{E711}', c.choice == Choice::Cancel),
+        line(tr!("取消", "Cancel"), '\u{E711}', c.choice == Choice::Cancel),
         line(c.action.row().display.s(), named_glyph(c.action), c.choice == Choice::Proceed),
     ]
 }
@@ -5921,11 +5930,11 @@ fn esc_closes(panel: Option<&ft_ui::plugin_panel::PanelScene>) -> bool {
 fn launcher_footer(a: &App) -> Footer {
     let v = a.session.view();
     let (enter, more) = match v.selected.and_then(|n| v.pick(n)) {
-        _ if plugin_selected(a).is_some() => ("打开", true),
+        _ if plugin_selected(a).is_some() => (tr!("打开", "Open"), true),
         None => return Footer::default(),
-        Some(Pick::Entry(_) | Pick::Extension(_) | Pick::Note(_)) => ("打开", true),
+        Some(Pick::Entry(_) | Pick::Extension(_) | Pick::Note(_)) => (tr!("打开", "Open"), true),
         Some(Pick::Action(row)) => match &row.action {
-            Action::Named(_) => ("执行", true),
+            Action::Named(_) => (tr!("执行", "Run"), true),
             // It has no menu (03).
             Action::Content(c) => (content_verb(c.kind()), false),
         },
@@ -5935,10 +5944,10 @@ fn launcher_footer(a: &App) -> Footer {
 
 fn content_verb(kind: ContentKind) -> &'static str {
     match kind {
-        ContentKind::OpenUrl | ContentKind::GoToPath | ContentKind::OpenInTerminal => "打开",
-        ContentKind::WebSearch => "搜索",
-        ContentKind::CopyPath => "复制",
-        ContentKind::SaveAsNote => "保存",
+        ContentKind::OpenUrl | ContentKind::GoToPath | ContentKind::OpenInTerminal => tr!("打开", "Open"),
+        ContentKind::WebSearch => tr!("搜索", "Search"),
+        ContentKind::CopyPath => tr!("复制", "Copy"),
+        ContentKind::SaveAsNote => tr!("保存", "Save"),
     }
 }
 
@@ -5958,7 +5967,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
         let footer = plugin_footer(a);
         return match a.plugins.panel_scene() {
             Some(panel) => Scene { chip, chip_close: true, shown, footer, takes_lines: a.plugins.takes_lines(), panel: Some(ft_ui::plugin_panel::PanelScene { room, ..panel }), ..Scene::default() },
-            None => Scene { lines: vec![SceneLine::Status("插件正在打开……".into())], chip, chip_close: true, shown, footer, takes_lines: a.plugins.takes_lines(), ..Scene::default() },
+            None => Scene { lines: vec![SceneLine::Status(tr!("插件正在打开……", "Opening plug-in…").into())], chip, chip_close: true, shown, footer, takes_lines: a.plugins.takes_lines(), ..Scene::default() },
         };
     }
     let chip = chip_label(a);
@@ -6036,7 +6045,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                 }
             }
             Line::PinName => SceneLine::PinName,
-            Line::Header(Section::Recent) => SceneLine::Header("最近".into()),
+            Line::Header(Section::Recent) => SceneLine::Header(tr!("最近", "Recent").into()),
             Line::Header(
                 Section::Pinned | Section::Results | Section::Recognized | Section::Notes | Section::WebSearch | Section::SaveNote | Section::Front,
             ) => SceneLine::Header(String::new()),
@@ -6048,7 +6057,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                     Marked { text: alias.to_string(), marks: row.highlights.clone() }
                 } else {
                     name.marks.clone_from(&row.highlights);
-                    Marked::plain("截图与贴图")
+                    Marked::plain(tr!("截图与贴图", "Screenshots and pins"))
                 };
                 SceneLine::Action { selected, name, second: Some(second), glyph: row.extension.glyph, pinned: pinned(row.section, &row.extension.key) }
             }
@@ -6067,7 +6076,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
             Line::Note(j) => {
                 let row = &v.notes[*j];
                 let second = match row.text.is_empty() {
-                    true => Marked::plain("笔记"),
+                    true => Marked::plain(tr!("笔记", "Notes")),
                     false => Marked { text: row.text.clone(), marks: row.text_marks.clone() },
                 };
                 let name = Marked { text: row.name.clone(), marks: row.name_marks.clone() };
@@ -6079,7 +6088,7 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                 let detail = e.detail.clone();
                 let (name, second) = match row.alias.as_ref().or(row.matched.as_ref()) {
                     Some(term) => {
-                        let prefix = if row.alias.is_some() { "别名：" } else { "" };
+                        let prefix = if row.alias.is_some() { tr!("别名：", "Alias: ") } else { "" };
                         let mut text = format!("{prefix}{term}");
                         let shift = prefix.chars().count() as u32;
                         if let Some(d) = &detail {
@@ -6115,11 +6124,11 @@ fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
 }
 
 pub fn status_text(s: Status) -> String {
-    let loading = |l: bool| if l { "（部分条目仍在加载）" } else { "" };
+    let loading = |l: bool| if l { tr!("（部分条目仍在加载）", " (some items are still loading)") } else { "" };
     match s {
-        Status::NoMatch { loading: l } => format!("没有匹配的条目{}", loading(l)),
-        Status::Guide { loading: l } => format!("输入名称、拼音或首字母来搜索{}", loading(l)),
-        Status::NoActions => "没有适用于附带内容的动作；输入名称可照常搜索".to_string(),
+        Status::NoMatch { loading: l } => trf!("没有匹配的条目{}", "No matching items{}", loading(l)),
+        Status::Guide { loading: l } => trf!("输入名称、拼音或首字母来搜索{}", "Type a name, pinyin or initials to search{}", loading(l)),
+        Status::NoActions => tr!("没有适用于附带内容的动作；输入名称可照常搜索", "No actions for the attached content. Type a name to search as usual").to_string(),
     }
 }
 
@@ -6910,7 +6919,7 @@ fn joined_notice(start: Option<&str>, current: &str, shown: bool, reminder: &str
     if start.ends_with(reminder) {
         return Some(start.to_string());
     }
-    Some(format!("{start}{reminder}"))
+    Some(lang::sentences([start, reminder]))
 }
 
 /// Shows a notice without logging it.
@@ -7036,7 +7045,7 @@ fn hide_notice(hwnd: HWND) {
 
 /// The page a notice with the entry opens: where the hotkey it names is changed.
 fn notice_page(text: &str) -> settings::PageId {
-    if text.starts_with(COMMAND_NOTICE) {
+    if text.starts_with(COMMAND_NOTICE.s()) {
         settings::PageId::CommandHotkeys
     } else {
         settings::PageId::Hotkeys
@@ -7311,7 +7320,7 @@ fn write_test_state() {
                 }
                 Line::Extension(j) => {
                     let row = &v.extensions[*j];
-                    out.push_str(&format!("action\t{:?}\t{}\t{}\t截图与贴图\n", row.section, row.extension.display, row.extension.key.as_str()));
+                    out.push_str(&trf!("action\t{:?}\t{}\t{}\t截图与贴图\n", "action\t{:?}\t{}\t{}\tScreenshots and pins\n", row.section, row.extension.display, row.extension.key.as_str()));
                 }
                 Line::Note(j) => out.push_str(&format!("note\tNotes\t{}\t{}\n", v.notes[*j].name, v.notes[*j].text)),
                 // 03: one line per action, the second line it shows as its target.
@@ -7650,7 +7659,7 @@ mod tests {
         let (_, asked, line) = run(items(50), &mut host, true);
         assert_eq!(asked.len(), LIMITS_ROUNDS);
         assert!(host.applied.is_empty());
-        assert_eq!(line, format!("{}{}", pr9::text::BUSY, text::LIMITS_KEPT));
+        assert_eq!(line, lang::sentences([pr9::text::BUSY.s(), text::LIMITS_KEPT.s()]));
     }
 
     /// Fix round 4, M2: the question said the count is unknown (no engine yet), and the engine attaches while it is
@@ -7679,7 +7688,7 @@ mod tests {
         let (_, asked, line) = run(items(50), &mut host, true);
         assert_eq!(host.applied.len(), LIMITS_ROUNDS);
         assert_eq!(asked, vec![pr9::text::remove(6), pr9::text::remove(7), pr9::text::remove(8)], "each question has its attempt");
-        assert_eq!(line, format!("{}{}", pr9::text::BUSY, text::LIMITS_KEPT));
+        assert_eq!(line, lang::sentences([pr9::text::BUSY.s(), text::LIMITS_KEPT.s()]));
     }
 
     /// G2 2: PR 9's Waiting (the new limits stayed stored, held) is said in PR 9's own words alone; another reason
@@ -7688,12 +7697,12 @@ mod tests {
     #[test]
     fn g2_2_the_texts_follow_what_happened() {
         use ft_prefs_core::backup::text;
-        let mut host = FakeLimits::new(vec![items(100)], vec![Some(5)], vec![pr9::Agreed::NotDone(pr9::text::WAITING)]);
+        let mut host = FakeLimits::new(vec![items(100)], vec![Some(5)], vec![pr9::Agreed::NotDone(pr9::text::WAITING.s())]);
         let (_, _, line) = run(items(50), &mut host, true);
         assert_eq!(line, pr9::text::WAITING);
-        let mut host = FakeLimits::new(vec![items(100)], vec![Some(5)], vec![pr9::Agreed::NotDone(pr9::text::BUSY)]);
+        let mut host = FakeLimits::new(vec![items(100)], vec![Some(5)], vec![pr9::Agreed::NotDone(pr9::text::BUSY.s())]);
         let (_, _, line) = run(items(50), &mut host, true);
-        assert_eq!(line, format!("{}{}", pr9::text::BUSY, text::LIMITS_KEPT));
+        assert_eq!(line, lang::sentences([pr9::text::BUSY.s(), text::LIMITS_KEPT.s()]));
         assert!(!text::IMPORT_ASK_REMOVING.contains("剪贴板历史") && text::IMPORT_ASK_REMOVING.ends_with("使用历史不受影响。"));
         assert!(!text::RESTORE_ASK_REMOVING.contains("剪贴板历史") && text::RESTORE_ASK_REMOVING.ends_with("使用历史不受影响。"));
     }
@@ -7719,8 +7728,8 @@ mod tests {
     #[test]
     fn l5_a_reminder_goes_after_the_start_report_on_screen() {
         let (start, reminder) = ("FinalTools：设置无法读取。", "暂未生效。");
-        assert_eq!(joined_notice(Some(start), start, true, reminder), Some(format!("{start}{reminder}")));
-        let joined = format!("{start}{reminder}");
+        assert_eq!(joined_notice(Some(start), start, true, reminder), Some(lang::sentences([start, reminder])));
+        let joined = lang::sentences([start, reminder]);
         assert_eq!(joined_notice(Some(&joined), &joined, true, reminder), Some(joined.clone()), "not twice");
         assert_eq!(joined_notice(None, "", true, reminder), None);
         assert_eq!(joined_notice(Some(start), "已导出备份。", true, reminder), None, "replaced meanwhile");

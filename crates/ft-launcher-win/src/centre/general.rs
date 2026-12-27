@@ -9,6 +9,7 @@
 //! same way, through [`StoreHooks`].
 
 
+use ft_common::tr;
 use std::cell::{Cell, RefCell};
 
 use ft_prefs_core::startup::{Approval, StartupState};
@@ -141,34 +142,37 @@ pub fn test_update_line() -> Option<String> {
 
 /// The texts of the sketch's 5.5.
 pub mod text {
-    pub const DISABLED: &str = "已被系统禁用。请在任务管理器的「启动应用」中启用。";
-    pub const OTHER_PATH: &str = "开机启动的是另一个位置的 FinalTools。";
-    pub const DISABLED_OTHER_PATH: &str = "已被系统禁用。开机启动的是另一个位置的 FinalTools。";
-    pub const UNKNOWN: &str = "无法识别系统的启动开关状态，按已启用显示。";
-    pub const READ_FAILED: &str = "无法读取开机启动状态。";
-    pub const NOT_PROVIDED: &str = "此版本不提供开机启动。";
-    pub const DEVELOPMENT_BUILD: &str = "开发版本不能设置开机启动。";
-    pub const TOO_LONG: &str = "程序路径太长，无法设置开机启动。";
-    pub const NOT_SAVED: &str = "设置未保存。";
-    pub const FILE_CHANGED: &str = "设置已被文件更改，请重试。";
+    use ft_common::lang::Text;
+    use ft_common::trf;
+
+    pub const DISABLED: Text = Text::new("已被系统禁用。请在任务管理器的「启动应用」中启用。", "Turned off by Windows. Turn it on under “Startup apps” in Task Manager.");
+    pub const OTHER_PATH: Text = Text::new("开机启动的是另一个位置的 FinalTools。", "A FinalTools in another location starts with Windows.");
+    pub const DISABLED_OTHER_PATH: Text = Text::new("已被系统禁用。开机启动的是另一个位置的 FinalTools。", "Turned off by Windows. A FinalTools in another location was to start with Windows.");
+    pub const UNKNOWN: Text = Text::new("无法识别系统的启动开关状态，按已启用显示。", "The state of Windows' startup switch is not known. It is shown as on.");
+    pub const READ_FAILED: Text = Text::new("无法读取开机启动状态。", "Could not read whether FinalTools starts with Windows.");
+    pub const NOT_PROVIDED: Text = Text::new("此版本不提供开机启动。", "This version can't start with Windows.");
+    pub const DEVELOPMENT_BUILD: Text = Text::new("开发版本不能设置开机启动。", "Development versions can't be set to start with Windows.");
+    pub const TOO_LONG: Text = Text::new("程序路径太长，无法设置开机启动。", "The program's path is too long to start it with Windows.");
+    pub const NOT_SAVED: Text = Text::new("设置未保存。", "The setting was not saved.");
+    pub const FILE_CHANGED: Text = Text::new("设置已被文件更改，请重试。", "The settings were changed by a file. Try again.");
     /// `设置开机启动失败（错误 n）。`
     pub fn write_refused(code: u32) -> String {
-        format!("设置开机启动失败（错误 {code}）。")
+        trf!("设置开机启动失败（错误 {code}）。", "Could not set starting with Windows (error {code}).")
     }
 }
 
 /// The state table (the sketch's 5.3): the switch and the line under it for what the system holds.
 pub fn note(now: &GeneralNow) -> (bool, &'static str) {
     match &now.startup {
-        Err(StartupError::NotProvided) => (false, text::NOT_PROVIDED),
-        Err(_) => (false, text::READ_FAILED),
+        Err(StartupError::NotProvided) => (false, text::NOT_PROVIDED.s()),
+        Err(_) => (false, text::READ_FAILED.s()),
         Ok(StartupState { entry: None }) => (false, ""),
         Ok(StartupState { entry: Some(e) }) => match (&e.approval, e.matches_this) {
             (Approval::Absent | Approval::Enabled, true) => (true, ""),
-            (Approval::Absent | Approval::Enabled, false) => (true, text::OTHER_PATH),
-            (Approval::Disabled, true) => (false, text::DISABLED),
-            (Approval::Disabled, false) => (false, text::DISABLED_OTHER_PATH),
-            (Approval::Unknown(_), _) => (true, text::UNKNOWN),
+            (Approval::Absent | Approval::Enabled, false) => (true, text::OTHER_PATH.s()),
+            (Approval::Disabled, true) => (false, text::DISABLED.s()),
+            (Approval::Disabled, false) => (false, text::DISABLED_OTHER_PATH.s()),
+            (Approval::Unknown(_), _) => (true, text::UNKNOWN.s()),
         },
     }
 }
@@ -274,9 +278,9 @@ fn update_click(edit: UpdateEdit) {
 }
 
 pub fn items(now: &GeneralNow, out: &mut Vec<Item>) {
-    out.push(kit::switch(ID_AUTOSTART, "开机启动", note(now).0));
+    out.push(kit::switch(ID_AUTOSTART, tr!("开机启动", "Start with Windows"), note(now).0));
     out.push(kit::warn(&line(now)));
-    out.push(kit::switch(ID_TRAY, "托盘图标", now.tray));
+    out.push(kit::switch(ID_TRAY, tr!("托盘图标", "Tray icon"), now.tray));
     STATE.with(|s| {
         let s = s.borrow();
         if let Some(switches) = s.switches {
@@ -351,15 +355,15 @@ mod tests {
         assert_eq!(note(&with(None)), (false, ""));
         assert_eq!(note(&with(entry(true, Approval::Absent))), (true, ""));
         assert_eq!(note(&with(entry(true, Approval::Enabled))), (true, ""));
-        assert_eq!(note(&with(entry(true, Approval::Disabled))), (false, text::DISABLED));
-        assert_eq!(note(&with(entry(false, Approval::Absent))), (true, text::OTHER_PATH));
-        assert_eq!(note(&with(entry(false, Approval::Enabled))), (true, text::OTHER_PATH));
-        assert_eq!(note(&with(entry(false, Approval::Disabled))), (false, text::DISABLED_OTHER_PATH));
-        assert_eq!(note(&with(entry(true, Approval::Unknown(vec![2])))), (true, text::UNKNOWN));
-        assert_eq!(note(&with(entry(false, Approval::Unknown(vec![2])))), (true, text::UNKNOWN));
-        assert_eq!(note(&GeneralNow { tray: false, startup: Err(StartupError::Unavailable) }), (false, text::READ_FAILED));
-        assert_eq!(note(&GeneralNow { tray: false, startup: Err(StartupError::Refused(5)) }), (false, text::READ_FAILED));
-        assert_eq!(note(&GeneralNow { tray: false, startup: Err(StartupError::NotProvided) }), (false, text::NOT_PROVIDED));
+        assert_eq!(note(&with(entry(true, Approval::Disabled))), (false, text::DISABLED.s()));
+        assert_eq!(note(&with(entry(false, Approval::Absent))), (true, text::OTHER_PATH.s()));
+        assert_eq!(note(&with(entry(false, Approval::Enabled))), (true, text::OTHER_PATH.s()));
+        assert_eq!(note(&with(entry(false, Approval::Disabled))), (false, text::DISABLED_OTHER_PATH.s()));
+        assert_eq!(note(&with(entry(true, Approval::Unknown(vec![2])))), (true, text::UNKNOWN.s()));
+        assert_eq!(note(&with(entry(false, Approval::Unknown(vec![2])))), (true, text::UNKNOWN.s()));
+        assert_eq!(note(&GeneralNow { tray: false, startup: Err(StartupError::Unavailable) }), (false, text::READ_FAILED.s()));
+        assert_eq!(note(&GeneralNow { tray: false, startup: Err(StartupError::Refused(5)) }), (false, text::READ_FAILED.s()));
+        assert_eq!(note(&GeneralNow { tray: false, startup: Err(StartupError::NotProvided) }), (false, text::NOT_PROVIDED.s()));
         assert!(system_disabled(&with(entry(true, Approval::Disabled))));
         assert!(system_disabled(&with(entry(false, Approval::Disabled))));
         assert!(!system_disabled(&with(entry(true, Approval::Unknown(vec![3])))));

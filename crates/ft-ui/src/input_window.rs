@@ -6,6 +6,8 @@
 //! the person does is told to the host as an [`InputEvent`]. The host owns the session, places and sizes the native
 //! window, and shows and hides it; the window is made hidden once and kept for the life of the program.
 
+use ft_common::lang::Text;
+use ft_common::tr;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
@@ -74,7 +76,7 @@ const NAME_FONT: f32 = 14.0;
 const SMALL_FONT: f32 = 12.0;
 const GLYPH_SIZE: f32 = 17.0;
 /// What the empty box says while it is the launcher's own; an open plug-in's box says nothing.
-const PLACEHOLDER: &str = "搜索应用和动作";
+const PLACEHOLDER: Text = Text::new("搜索应用和动作", "Search apps and actions");
 
 /// A text and the characters to mark in it (01's REQ-51), by character index.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -682,7 +684,7 @@ impl InputWindow {
     }
 
     fn new(host: Rc<dyn InputHost>, shared: Rc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> InputWindow {
-        let field = cx.new(|cx| TextField::new(PLACEHOLDER, px(FIELD_FONT), cx));
+        let field = cx.new(|cx| TextField::new(PLACEHOLDER.s(), px(FIELD_FONT), cx));
         window.focus(&field.focus_handle(cx), cx);
         let changes = cx.subscribe(&field, |this: &mut InputWindow, field, event: &TextFieldEvent, cx| {
             if let TextFieldEvent::Pasted(text) = event {
@@ -1227,14 +1229,14 @@ impl Render for InputWindow {
         self.chip = scene.chip.is_some();
         self.take_lines(scene.takes_lines, cx);
         let says = match chat {
-            Some(_) if self.cards.is_empty() => "问点什么",
-            Some(_) => "接着写你的问题",
+            Some(_) if self.cards.is_empty() => tr!("问点什么", "Ask something"),
+            Some(_) => tr!("接着写你的问题", "Continue with your question"),
             None if scene.chip_close || scene.covered => "",
-            None => PLACEHOLDER,
+            None => PLACEHOLDER.s(),
         };
         if let Some(chat) = chat.filter(|c| c.begins) {
             let several = chat.faces.len() > 1;
-            scene.footer.says = several.then(|| ("← →".into(), "换一家".into()));
+            scene.footer.says = several.then(|| ("← →".into(), tr!("换一家", "Switch provider").into()));
         }
         let line_count = if scene.takes_lines { self.field.update(cx, |f, _| f.rows(window)).min(cards::MOST_LINES) } else { 1 };
         let more = (line_count - 1) as f32 * cards::LINE + if self.cards.shows() { cards::ROW } else { 0.0 };
@@ -1562,8 +1564,8 @@ impl Render for InputWindow {
         let right = actions.map(|a| vec![a]).unwrap_or_else(|| {
             let f = &scene.footer;
             let main = f.enter.as_ref().map(|label| footer::part("ft-footer-enter", label, "Enter", t.text.into(), &t, does(InputEvent::FooterEnter)).debug_selector(|| "ft-footer-enter".into()));
-            let more = f.more.then(|| footer::part("ft-footer-more", "操作", "Ctrl+K", t.secondary.into(), &t, does(InputEvent::MoreMenu)).flex_none().debug_selector(|| "ft-footer-more".into()));
-            let back = f.back.then(|| footer::part("ft-footer-back", "返回", "Esc", t.text.into(), &t, does(InputEvent::ChipClosed)).flex_none().debug_selector(|| "ft-footer-back".into()));
+            let more = f.more.then(|| footer::part("ft-footer-more", tr!("操作", "Actions"), "Ctrl+K", t.secondary.into(), &t, does(InputEvent::MoreMenu)).flex_none().debug_selector(|| "ft-footer-more".into()));
+            let back = f.back.then(|| footer::part("ft-footer-back", tr!("返回", "Back"), "Esc", t.text.into(), &t, does(InputEvent::ChipClosed)).flex_none().debug_selector(|| "ft-footer-back".into()));
             let between = (main.is_some() && more.is_some()).then(|| footer::between(&t));
             [main.map(IntoElement::into_any_element), between.map(IntoElement::into_any_element), more.map(IntoElement::into_any_element), back.map(IntoElement::into_any_element)].into_iter().flatten().collect()
         });

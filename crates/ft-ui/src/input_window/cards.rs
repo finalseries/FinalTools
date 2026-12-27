@@ -2,6 +2,7 @@
 //! that is pasted stands under them as a card, by itself and out of the way of what the person writes about it. A press puts
 //! it in the box, to be read and changed; its × takes it away. The plug-in is told all of it as one text.
 
+use ft_common::{tr, trf};
 use gpui::{Div, ScrollHandle, Stateful};
 
 use super::*;
@@ -59,7 +60,7 @@ impl Cards {
     /// Keeps `text`, unless that is too much with what is `typed`.
     pub(super) fn add(&mut self, text: String, typed: &str) {
         if !self.hold(vec![text], typed) {
-            self.refused = Some("太长了，没有放进来。");
+            self.refused = Some(tr!("太长了，没有放进来。", "Too long, so it was not added."));
         }
     }
 
@@ -72,7 +73,7 @@ impl Cards {
         }
         let long = self.all.iter().chain(&texts).map(String::len).sum::<usize>() + typed.len();
         if long > MOST || self.all.len() + texts.len() > CARDS {
-            self.refused = Some("太长了，收不成卡片，留在输入框里。");
+            self.refused = Some(tr!("太长了，收不成卡片，留在输入框里。", "Too long for a card, so it stays in the input box."));
             return false;
         }
         self.all.extend(texts);
@@ -215,7 +216,7 @@ impl InputWindow {
     /// The row of cards.
     pub(super) fn cards(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
         let card = |(i, text): (usize, &String)| -> Stateful<Div> {
-            let label = format!("粘贴的文字 · {} 字", counted(text.chars().filter(|c| !c.is_whitespace()).count()));
+            let label = trf!("粘贴的文字 · {} 字", "Pasted text · {} characters", counted(text.chars().filter(|c| !c.is_whitespace()).count()));
             let theme = *t;
             let open = cx.listener(move |this, _: &gpui::ClickEvent, window, cx| this.open_card(i, window, cx));
             let close = cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {

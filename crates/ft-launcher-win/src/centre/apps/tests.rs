@@ -114,7 +114,7 @@ fn one_press_installs_signs_in_and_connects() {
         event(&Event::Press(ids::LIST, 1));
         let (title, said, buttons) = over_it().unwrap();
         assert_eq!((title, buttons), (text::ask("mail tool"), vec![ids::CLOSE, ids::JOIN]));
-        assert!(said.contains(&text::steps(&["安装插件", "打开浏览器登录 Composio", "在网页上同意授权"])) && said.contains(text::SCOPE) && said.contains(store::TRUST.s()), "{said}");
+        assert!(said.contains(&text::steps(&["安装插件", "打开浏览器登录 Composio", "在网页上同意授权"])) && said.contains(text::SCOPE.s()) && said.contains(store::TRUST.s()), "{said}");
         click(ids::JOIN);
         assert_eq!(over_it(), None);
         assert_eq!(rows()[1], ("mail tool".into(), text::INSTALLING.into(), text::DOING.into()));
@@ -140,10 +140,10 @@ fn the_page_says_which_project_to_choose() {
         event(&Event::Press(ids::LIST, 0));
         assert!(matches!(page().sheet, Some(Sheet::Ask { picture: Some(_), .. })), "Composio's own");
         click(ids::SIGN_IN);
-        until(|| texts().contains(text::COMES_BACK));
+        until(|| texts().contains(text::COMES_BACK.s()));
         assert!(texts().contains("选第一个就好") && texts().contains("AB12"), "{}", texts());
         click(ids::CANCEL);
-        assert!(!doing() && !texts().contains(text::COMES_BACK));
+        assert!(!doing() && !texts().contains(text::COMES_BACK.s()));
         assert_eq!(rows()[0].1, text::COMPOSIO_LINE, "a sign-in taken back is not said to have failed");
     });
     assert!(text::sign_in_there(Some("mine")).contains("选「mine」，上次用的是它"));
@@ -186,7 +186,7 @@ fn signing_out_disconnects_first_or_says_that_it_could_not() {
         assert!(said.contains("mail tool") && buttons == [ids::CLOSE, ids::FORGET], "{said}");
         assert_eq!(rows()[0].2, text::SIGNED_IN);
         click(ids::FORGET);
-        assert_eq!((over_it(), rows()[0].2.as_str(), rows()[1].2.as_str()), (None, text::SIGN_IN, text::JOIN));
+        assert_eq!((over_it(), rows()[0].2.as_str(), rows()[1].2.as_str()), (None, text::SIGN_IN.s(), text::JOIN.s()));
     });
     assert_eq!(asked.join().unwrap().len(), 1);
 }
@@ -216,7 +216,7 @@ fn a_service_without_its_plugin_can_be_disconnected() {
         event(&Event::Press(ids::LIST, 1));
         let (_, said, buttons) = over_it().unwrap();
         assert_eq!(buttons, [ids::PART, ids::CLOSE, ids::JOIN]);
-        assert!(said.contains(&text::steps(&["安装插件"])) && !said.contains(text::SCOPE));
+        assert!(said.contains(&text::steps(&["安装插件"])) && !said.contains(text::SCOPE.s()));
     });
 }
 
@@ -231,7 +231,7 @@ fn a_service_no_plugin_uses_can_be_disconnected() {
         assert_eq!(over_it().unwrap().2, [ids::PART, ids::CLOSE]);
         click(ids::PART);
         until(|| !doing());
-        assert!(rows().len() == 1 && texts().contains(text::PARTED));
+        assert!(rows().len() == 1 && texts().contains(text::PARTED.s()));
     });
     asked.join().unwrap();
 }
@@ -267,7 +267,7 @@ fn what_is_not_true_any_more_is_not_said() {
         until(|| !doing());
         assert_eq!(rows()[1].1, format!("{}。", text::joined(Some("mail"))));
         calls.call(&gmail(), "GMAIL_FETCH_EMAILS", "{}", &|_| true, &|| false);
-        assert!(!rows()[1].1.contains(text::JOINED) && rows()[1].2 == text::JOIN, "{:?}", rows());
+        assert!(!rows()[1].1.contains(text::JOINED.s()) && rows()[1].2 == text::JOIN, "{:?}", rows());
     });
     asked.join().unwrap();
 }
@@ -284,7 +284,7 @@ fn a_sign_out_says_what_may_still_be_connected() {
         click(ids::CONFIRM_SIGN_OUT);
         until(|| !doing());
         assert!(page().sheet.is_none());
-        assert_eq!((rows()[0].1.as_str(), rows()[0].2.as_str()), (text::SIGNED_OUT, text::SIGN_IN));
+        assert_eq!((rows()[0].1.as_str(), rows()[0].2.as_str()), (text::SIGNED_OUT.s(), text::SIGN_IN.s()));
         assert!(texts().contains(&text::unsure(&["other tool（gmail）".into()])), "{}", texts());
     });
     asked.join().unwrap();

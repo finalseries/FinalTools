@@ -99,47 +99,49 @@ pub enum CommandSaid {
 
 /// The page's texts.
 pub mod text {
+    use ft_common::lang::Text;
+    use ft_common::{tr, trf};
     use ft_launcher_core::session::TargetKind;
 
-    pub const TITLE: &str = "指令快捷键";
-    pub const NOTE: &str = "在任何窗口按下，直接打开或执行。";
-    pub const ADD: &str = "添加…";
-    pub const PRESS: &str = "按下快捷键，Esc 取消";
-    pub const PICK_NEW: &str = "给哪个指令添加快捷键？";
-    pub const PICK_OTHER: &str = "换成哪个指令？";
-    pub const CANCEL: &str = "取消";
-    pub const FIND: &str = "查找指令";
-    pub const EMPTY: &str = "还没有快捷键";
-    pub const NO_MATCH: &str = "没有匹配的指令";
-    pub const MENU_RETARGET: &str = "更换指令…";
-    pub const MENU_REMOVE: &str = "删除快捷键";
-    pub const GONE: &str = "已经不存在，按下时只会提示失败。可以更换指令，或删除这个快捷键。";
-    pub const DISABLED: &str = "已停用，按下时只会提示失败。";
+    pub const TITLE: Text = Text::new("指令快捷键", "Command shortcuts");
+    pub const NOTE: Text = Text::new("在任何窗口按下，直接打开或执行。", "Press it in any window to open or run its command.");
+    pub const ADD: Text = Text::new("添加…", "Add…");
+    pub const PRESS: Text = Text::new("按下快捷键，Esc 取消", "Press a shortcut, or Esc to cancel");
+    pub const PICK_NEW: Text = Text::new("给哪个指令添加快捷键？", "Which command gets the shortcut?");
+    pub const PICK_OTHER: Text = Text::new("换成哪个指令？", "Change to which command?");
+    pub const CANCEL: Text = Text::new("取消", "Cancel");
+    pub const FIND: Text = Text::new("查找指令", "Find a command");
+    pub const EMPTY: Text = Text::new("还没有快捷键", "No shortcuts yet");
+    pub const NO_MATCH: Text = Text::new("没有匹配的指令", "No matching commands");
+    pub const MENU_RETARGET: Text = Text::new("更换指令…", "Change command…");
+    pub const MENU_REMOVE: Text = Text::new("删除快捷键", "Delete shortcut");
+    pub const GONE: Text = Text::new("已经不存在，按下时只会提示失败。可以更换指令，或删除这个快捷键。", "This is gone, so pressing it only shows an error. You can change the command or delete this shortcut.");
+    pub const DISABLED: Text = Text::new("已停用，按下时只会提示失败。", "This is disabled, so pressing it only shows an error.");
 
     /// The kind a match is, after its name in the picker.
     pub fn kind(k: TargetKind) -> &'static str {
         match k {
-            TargetKind::System => "应用",
-            TargetKind::UserItem => "我添加的",
-            TargetKind::Named => "动作",
+            TargetKind::System => tr!("应用", "Apps"),
+            TargetKind::UserItem => tr!("我添加的", "Added by me"),
+            TargetKind::Named => tr!("动作", "Actions"),
         }
     }
     /// A command row as the other texts name it (REQ-416 ①'s refusal, REQ-416 ③'s line).
     pub fn label(target: &str) -> String {
-        format!("指令快捷键「{target}」")
+        trf!("指令快捷键「{target}」", "Command shortcut for “{target}”")
     }
     /// `指令快捷键最多 100 个。`
     pub fn full() -> String {
-        format!("指令快捷键最多 {} 个。", ft_prefs_core::prefs::COMMAND_HOTKEY_CAP)
+        trf!("指令快捷键最多 {} 个。", "There can be at most {} command shortcuts.", ft_prefs_core::prefs::COMMAND_HOTKEY_CAP)
     }
     pub fn added(target: &str, hotkey: &str) -> String {
-        format!("已为「{target}」添加 {hotkey}。")
+        trf!("已为「{target}」添加 {hotkey}。", "Added {hotkey} for “{target}”.")
     }
     pub fn removed(hotkey: &str) -> String {
-        format!("已删除 {hotkey}。")
+        trf!("已删除 {hotkey}。", "Deleted {hotkey}.")
     }
     pub fn retargeted(hotkey: &str, target: &str) -> String {
-        format!("{hotkey} 现在对应「{target}」。")
+        trf!("{hotkey} 现在对应「{target}」。", "{hotkey} now goes to “{target}”.")
     }
 }
 
@@ -253,8 +255,8 @@ pub fn hotkey_line(c: &CommandLine) -> String {
 /// That the target is gone or disabled (REQ-419), or nothing.
 fn target_line(c: &CommandLine) -> &'static str {
     match c.state {
-        TargetState::Gone => text::GONE,
-        TargetState::Disabled => text::DISABLED,
+        TargetState::Gone => text::GONE.s(),
+        TargetState::Disabled => text::DISABLED.s(),
         TargetState::Ready => "",
     }
 }
@@ -356,7 +358,7 @@ pub fn said(event: &Event) -> Option<CommandSaid> {
 
 /// 添加…, at the end of the page's title.
 pub fn lead() -> kit::Button {
-    kit::strong_if(ID_ADD, text::ADD, true)
+    kit::strong_if(ID_ADD, text::ADD.s(), true)
 }
 
 /// The page: the hotkeys, the one being recorded in its place. `recording`: the slot whose keys are waited for; `said`: why
@@ -374,7 +376,7 @@ pub fn items(recording: Option<Slot>, said: Option<(Slot, &str)>, out: &mut Vec<
         KeyRow { icon: Some(row_icons::of(&c.target_key)), name: c.target.clone(), warns: !note.is_empty(), note, keys: keycaps(&crate::hotkeys::text(c.row.stored)), recording: waits(c.binding) }
     };
     let rows = new.into_iter().chain(SHOWN.with(|s| s.borrow().iter().map(row).collect::<Vec<_>>())).collect();
-    out.push(kit::note(text::NOTE));
+    out.push(kit::note(text::NOTE.s()));
     out.push(kit::warn(&status_text()));
     out.push(Item::Keys { id: ID_LIST, rows, empty: text::EMPTY.to_string() });
 }
@@ -386,12 +388,12 @@ pub fn sheet() -> Option<Sheet> {
     Some(Sheet::Pick {
         id: ID_PICKS,
         title: (if choosing == Choosing::New { text::PICK_NEW } else { text::PICK_OTHER }).to_string(),
-        field: Some(FIND.with(|f| f.borrow().wide(ID_FIND, "", text::FIND))),
+        field: Some(FIND.with(|f| f.borrow().wide(ID_FIND, "", text::FIND.s()))),
         selected: (!rows.is_empty()).then(|| MARKED.with(|m| m.get())),
         rows: std::rc::Rc::new(rows),
         empty: text::NO_MATCH.to_string(),
         said: String::new(),
-        buttons: vec![kit::button(ID_CANCEL, text::CANCEL)],
+        buttons: vec![kit::button(ID_CANCEL, text::CANCEL.s())],
     })
 }
 

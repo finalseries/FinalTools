@@ -1,4 +1,5 @@
 //! Screenshot page. All values and registration states come from the launcher.
+use ft_common::{tr, trf};
 use super::{
     hotkeys,
     kit::{self, Event, FieldText, Id, Item},
@@ -80,25 +81,30 @@ const CLEAR: Id = 8200;
 const PICK: Id = 8300;
 const DEFAULT: Id = 8400;
 
+/// A shortcut's line when it works.
+const REGISTERED: ft_common::lang::Text = ft_common::lang::Text::new("已注册", "Registered");
+
 /// The block at the top of the page: which program Windows takes screenshots with.
 pub(super) mod default_text {
-    pub const YES: &str = "Windows 的默认截图程序：FinalTools";
-    pub const NO: &str = "Windows 的默认截图程序：不是 FinalTools";
-    pub const CHOOSE: &str = "在 Windows 设置中选择…";
-    pub const HOW: &str = "Windows 只允许由你本人更改默认程序：在打开的页面里找到 MS-SCREENCLIP，把它改为 FinalTools，再回到这里。";
-    pub const NOT_LISTED: &str = "这份 FinalTools 不是用安装程序安装的，Windows 的列表里没有它。请先用安装程序安装。";
-    pub const FAILED: &str = "无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。";
-    pub const KEY: &str = "未自行设置截图快捷键时：FinalTools 是默认截图程序则用 Alt+Shift+S，否则用 Ctrl+1。";
+    use ft_common::lang::Text;
+
+    pub const YES: Text = Text::new("Windows 的默认截图程序：FinalTools", "Default screenshot app in Windows: FinalTools");
+    pub const NO: Text = Text::new("Windows 的默认截图程序：不是 FinalTools", "Default screenshot app in Windows: not FinalTools");
+    pub const CHOOSE: Text = Text::new("在 Windows 设置中选择…", "Choose in Windows Settings…");
+    pub const HOW: Text = Text::new("Windows 只允许由你本人更改默认程序：在打开的页面里找到 MS-SCREENCLIP，把它改为 FinalTools，再回到这里。", "Windows only lets you change default apps yourself: on the page that opens, find MS-SCREENCLIP, change it to FinalTools and come back here.");
+    pub const NOT_LISTED: Text = Text::new("这份 FinalTools 不是用安装程序安装的，Windows 的列表里没有它。请先用安装程序安装。", "This FinalTools was not installed with the installer, so it is not in Windows' list. Install it with the installer first.");
+    pub const FAILED: Text = Text::new("无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。", "Could not open Windows Settings. Open “Settings → Apps → Default apps” yourself.");
+    pub const KEY: Text = Text::new("未自行设置截图快捷键时：FinalTools 是默认截图程序则用 Alt+Shift+S，否则用 Ctrl+1。", "Until you set a screenshot shortcut yourself, it is Alt+Shift+S while FinalTools is the default screenshot app, and Ctrl+1 otherwise.");
 }
 
 /// The capture's combination is the system's own, and another program takes Windows' screenshots.
 pub(super) fn held_by_system(hotkey: &str) -> String {
-    format!("{hotkey} {}。", crate::snip::KEY_HELD)
+    trf!("{hotkey} {}。", "{hotkey}: {}.", crate::snip::KEY_HELD)
 }
 
 /// The capture's own combination is one the person gave to action `i`.
 pub fn suspended(hotkey: &str, i: u8) -> String {
-    format!("默认的 {hotkey} 已用于{0}，截图现在没有快捷键。请录制另一个，或更改{0}。", label(i))
+    trf!("默认的 {hotkey} 已用于{0}，截图现在没有快捷键。请录制另一个，或更改{0}。", "The default {hotkey} is already used for {0}, so screenshots have no shortcut now. Record another one, or change {0}.", label(i))
 }
 
 pub fn install(current: fn() -> Option<View>, apply: fn(Edit) -> Result<(), String>) {
@@ -146,7 +152,7 @@ pub fn answer_languages(list: Option<Installed>) {
 
 /// The options, the selected one, and what to say below them.
 fn language_row(stored: Option<&str>, languages: &Languages) -> (Vec<String>, usize, Option<Item>) {
-    let mut options = vec!["同系统语言".to_owned()];
+    let mut options = vec![tr!("同系统语言", "Same as Windows").to_owned()];
     let mut selected = 0;
     if let Languages::Listed(list) = languages {
         options.extend(list.iter().map(|l| l.name.clone()));
@@ -158,20 +164,20 @@ fn language_row(stored: Option<&str>, languages: &Languages) -> (Vec<String>, us
     if let Some(tag) = missing {
         selected = options.len();
         options.push(if listed {
-            format!("{tag}（不可用）")
+            trf!("{tag}（不可用）", "{tag} (not available)")
         } else {
             tag.to_owned()
         });
     }
     let line = match languages {
         Languages::Unknown => None,
-        Languages::Paused => Some(kit::note("重新启用插件后可读取语言")),
-        Languages::Reading => Some(kit::note("正在读取可用语言…")),
-        Languages::Failed => Some(kit::warn("无法读取可用语言")),
+        Languages::Paused => Some(kit::note(tr!("重新启用插件后可读取语言", "The languages can be read once the plug-in is enabled again"))),
+        Languages::Reading => Some(kit::note(tr!("正在读取可用语言…", "Reading the available languages…"))),
+        Languages::Failed => Some(kit::warn(tr!("无法读取可用语言", "Could not read the available languages"))),
         Languages::Listed(list) if list.iter().len() == 0 => {
-            Some(kit::warn("没有可用的识别语言，请在 Windows 设置中安装"))
+            Some(kit::warn(tr!("没有可用的识别语言，请在 Windows 设置中安装", "No recognition language is available. Install one in Windows Settings")))
         }
-        Languages::Listed(_) => missing.map(|_| kit::warn("所选语言不可用，将使用系统语言")),
+        Languages::Listed(_) => missing.map(|_| kit::warn(tr!("所选语言不可用，将使用系统语言", "The chosen language is not available. The Windows language is used"))),
     };
     (options, selected, line)
 }
@@ -204,7 +210,7 @@ pub fn row(i: u8) -> Option<Row> {
 }
 
 pub fn label(i: u8) -> &'static str {
-    ACTIONS.get(i as usize).map_or("截图与贴图", |(k, _)| k.label())
+    ACTIONS.get(i as usize).map_or(tr!("截图与贴图", "screenshots and pins"), |(k, _)| k.label())
 }
 
 pub fn holds(hk: Hotkey) -> bool {
@@ -271,7 +277,7 @@ pub fn commit() -> bool {
         return true;
     };
     let Some(n) = text.trim().parse::<u8>().ok().filter(|n| (1..=100).contains(n)) else {
-        WARNING.with(|w| w.replace(Some((Key::Quality, "请输入 1 到 100 之间的整数。".into()))));
+        WARNING.with(|w| w.replace(Some((Key::Quality, tr!("请输入 1 到 100 之间的整数。", "Enter a whole number from 1 to 100.").into()))));
         super::dirty();
         return false;
     };
@@ -389,28 +395,28 @@ pub fn items(out: &mut Vec<Item>) {
     let enabled = view.enabled;
     super::plugins::shot_items(out);
     #[cfg(feature = "shot-test-actions")]
-    out.push(kit::warn("验收版本：含测试动作"));
+    out.push(kit::warn(tr!("验收版本：含测试动作", "Acceptance build: contains test actions")));
     if !enabled {
-        out.push(kit::note("启用后才能更改下面的设置。"));
+        out.push(kit::note(tr!("启用后才能更改下面的设置。", "Enable it to change the settings below.")));
     }
     let Standing { registered, chosen } = view.standing;
-    out.push(kit::note(if chosen { default_text::YES } else { default_text::NO }));
-    out.push(kit::buttons([kit::button(DEFAULT, default_text::CHOOSE)]));
+    out.push(kit::note(if chosen { default_text::YES.s() } else { default_text::NO.s() }));
+    out.push(kit::buttons([kit::button(DEFAULT, default_text::CHOOSE.s())]));
     if DEFAULT_FAILED.with(Cell::get) {
-        out.push(kit::warn(default_text::FAILED));
+        out.push(kit::warn(default_text::FAILED.s()));
     } else if !registered {
-        out.push(kit::note(default_text::NOT_LISTED));
+        out.push(kit::note(default_text::NOT_LISTED.s()));
     } else if !chosen {
-        out.push(kit::note(default_text::HOW));
+        out.push(kit::note(default_text::HOW.s()));
     }
-    out.push(kit::note(default_text::KEY));
+    out.push(kit::note(default_text::KEY.s()));
     out.push(Item::Gap);
     let rec = super::RECORDING.with(Cell::get);
     let said = super::HOTKEY_SAID.with(|s| s.borrow().clone());
     for (i, &k) in Key::ALL.iter().enumerate() {
         let id = CONTROL + i as Id;
         let name = k.label();
-        let readout = |value: &str| kit::note(&format!("{name}：{value}"));
+        let readout = |value: &str| kit::note(&trf!("{name}：{value}", "{name}: {value}"));
         let choice = |opts: &[&str], n: usize| {
             if enabled {
                 kit::choice(id, name, opts, Some(n))
@@ -422,18 +428,18 @@ pub fn items(out: &mut Vec<Item>) {
             if enabled {
                 kit::switch(id, name, value)
             } else {
-                readout(if value { "开" } else { "关" })
+                readout(if value { tr!("开", "On") } else { tr!("关", "Off") })
             }
         };
         let mut buttons = Vec::new();
         let mut line = String::new();
         let mut said_below = None;
         let item = match k {
-            Key::Selection => choice(&["显示工具栏", "复制", "保存", "贴图"], s.selection as usize),
+            Key::Selection => choice(&[tr!("显示工具栏", "Show the toolbar"), tr!("复制", "Copy"), tr!("保存", "Save"), tr!("贴图", "Pin")], s.selection as usize),
             Key::HidePins => switch(s.hide_pins),
-            Key::SaveMode => choice(&["每次选择位置", "自动保存到文件夹"], s.save_mode as usize),
+            Key::SaveMode => choice(&[tr!("每次选择位置", "Ask where to save every time"), tr!("自动保存到文件夹", "Save to the folder automatically")], s.save_mode as usize),
             Key::Folder => {
-                buttons.push(kit::button_if(PICK, "选择…", enabled));
+                buttons.push(kit::button_if(PICK, tr!("选择…", "Choose…"), enabled));
                 readout(&s.folder)
             }
             Key::Format => choice(&["PNG", "JPEG"], s.format as usize),
@@ -448,7 +454,7 @@ pub fn items(out: &mut Vec<Item>) {
             }),
             Key::Topmost => switch(s.topmost),
             Key::Loupe => switch(s.loupe),
-            Key::ColorFormat => choice(&["十六进制", "RGB", "纯数字"], s.color_format as usize),
+            Key::ColorFormat => choice(&[tr!("十六进制", "Hexadecimal"), "RGB", tr!("纯数字", "Numbers only")], s.color_format as usize),
             Key::DetectWindows => switch(s.detect_windows),
             Key::OcrLayout => choice(&Layout::ALL.map(Layout::label), s.ocr_layout as usize),
             Key::OcrCopy => switch(s.ocr_copy),
@@ -465,7 +471,7 @@ pub fn items(out: &mut Vec<Item>) {
                 )
             }
             _ => {
-                buttons.push(kit::button_if(CLEAR + i as Id, "清除", enabled));
+                buttons.push(kit::button_if(CLEAR + i as Id, tr!("清除", "Clear"), enabled));
                 let slot = Slot::Plugin(i as u8);
                 let recording = rec.slot == Some(slot) && rec.recorder.recording();
                 let text = view.names[i].clone();
@@ -473,7 +479,7 @@ pub fn items(out: &mut Vec<Item>) {
                     line.clone_from(reason);
                 } else if let Some(row) = view.rows[i] {
                     line = match row.status {
-                        Status::Registered(_) | Status::Yielded => "已注册".into(),
+                        Status::Registered(_) | Status::Yielded => REGISTERED.to_string(),
                         Status::Unavailable(Why::Taken) if i == 0 && crate::snip::frees(row.stored, view.standing) => held_by_system(&text),
                         Status::Unavailable(why) => hotkeys::text::unavailable(&text, why),
                     };
@@ -493,12 +499,12 @@ pub fn items(out: &mut Vec<Item>) {
             }
         };
         out.push(item);
-        buttons.push(kit::button_if(RESET + i as Id, "恢复默认", enabled));
+        buttons.push(kit::button_if(RESET + i as Id, tr!("恢复默认", "Restore default"), enabled));
         out.push(kit::buttons(buttons));
         if let Some((_, msg)) = WARNING.with(|w| w.borrow().clone()).filter(|(key, _)| *key == k) {
             out.push(kit::warn(&msg));
         } else if !line.is_empty() {
-            out.push(if line == "已注册" { kit::note(&line) } else { kit::warn(&line) });
+            out.push(if line == REGISTERED { kit::note(&line) } else { kit::warn(&line) });
         }
         out.extend(said_below);
     }
@@ -590,11 +596,11 @@ mod tests {
             ] {
                 let out = shown(standing);
                 assert!(has.iter().all(|t| out.contains(&kit::note(t))), "{standing:?}");
-                assert!(!out.contains(&kit::note(hasnt)), "{standing:?}");
+                assert!(!out.contains(&kit::note(hasnt.s())), "{standing:?}");
             }
             install_default(|| {}, || false);
             event(&Event::Click(DEFAULT));
-            assert!(shown(Standing { registered: true, chosen: false }).contains(&kit::warn(default_text::FAILED)));
+            assert!(shown(Standing { registered: true, chosen: false }).contains(&kit::warn(default_text::FAILED.s())));
         })
         .join()
         .unwrap();

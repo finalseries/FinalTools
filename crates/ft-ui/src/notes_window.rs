@@ -4,6 +4,8 @@
 //! that are in sight, and is told what the person does as an [`Event`]. What is typed in the note goes to it through
 //! [`NoteHost`]. The window is made hidden once and kept for the life of the program.
 
+use ft_common::lang::Text;
+use ft_common::tr;
 use std::rc::Rc;
 
 use ft_notes_core::desk::Choice;
@@ -30,9 +32,9 @@ mod tests;
 pub const DEFAULT_SIZE: (f32, f32) = (960.0, 640.0);
 pub const MIN_SIZE: (f32, f32) = (700.0, 420.0);
 
-const PLACEHOLDER: &str = "写点什么";
-const MISSING: &str = "图片不见了，或者已经损坏";
-const SEARCH: &str = "搜索笔记";
+const PLACEHOLDER: Text = Text::new("写点什么", "Write something");
+const MISSING: Text = Text::new("图片不见了，或者已经损坏", "The picture is missing or damaged");
+const SEARCH: Text = Text::new("搜索笔记", "Search notes");
 /// The most UTF-16 units of a folder's name.
 const NAME_LIMIT: usize = 60;
 const BODY_SIZE: f32 = 14.0;
@@ -232,13 +234,13 @@ pub struct NotesView {
 impl NotesView {
     pub fn new(host: Rc<dyn NotesHost>, window: &mut Window, cx: &mut Context<Self>) -> NotesView {
         let texts = NoteTexts {
-            placeholder: PLACEHOLDER.into(),
-            missing: MISSING.into(),
+            placeholder: PLACEHOLDER.s().into(),
+            missing: MISSING.s().into(),
         };
         let editor = cx.new(|cx| NoteEditor::new(host.note(), texts, px(BODY_SIZE), cx));
-        let search = cx.new(|cx| TextField::new(SEARCH, px(crate::bar::FIELD_FONT), cx).tab_stop());
+        let search = cx.new(|cx| TextField::new(SEARCH.s(), px(crate::bar::FIELD_FONT), cx).tab_stop());
         let name = cx.new(|cx| {
-            TextField::new("文件夹的名称", px(draw::FONT), cx)
+            TextField::new(tr!("文件夹的名称", "Folder name"), px(draw::FONT), cx)
                 .tab_stop()
                 .limit(NAME_LIMIT)
         });
@@ -303,7 +305,7 @@ impl NotesView {
 
     fn look_at(&mut self, picture: Picture, window: &mut Window, cx: &mut Context<Self>) {
         let loader = self.host.note().pictures();
-        let view = cx.new(|cx| PictureView::new(picture, loader, MISSING, cx));
+        let view = cx.new(|cx| PictureView::new(picture, loader, MISSING.s(), cx));
         window.focus(&view.focus_handle(cx), cx);
         let closed = cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
             PictureViewEvent::Close => this.focus(Part::Note, window, cx),

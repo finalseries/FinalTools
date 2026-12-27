@@ -6,6 +6,7 @@
 //! A destructive edit (移除, 全部移除) asks first, in a sheet over the window with the keyboard on 取消, its default
 //! (SAFE-404); no nested message loop is entered for it.
 
+use ft_common::tr;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::mpsc;
@@ -635,7 +636,7 @@ fn add_menu(at: (i32, i32)) {
         }
         return;
     }
-    let picked = crate::dialogs::pick_files(owner, "添加文件", None);
+    let picked = crate::dialogs::pick_files(owner, tr!("添加文件", "Add files"), None);
     if picked.unreadable > 0 {
         log(&format!("settings: {} picked items had no file system path; left out", picked.unreadable));
     }
@@ -648,7 +649,7 @@ fn add_menu(at: (i32, i32)) {
         add(picked.paths.into_iter().map(|path| (path, false)).collect());
     }
     if picked.unreadable > 0 {
-        with_state(|st| st.status.push_str(&text::unreadable(picked.unreadable)));
+        with_state(|st| st.status = ft_common::lang::sentences([&*st.status, &text::unreadable(picked.unreadable)]));
     }
 }
 

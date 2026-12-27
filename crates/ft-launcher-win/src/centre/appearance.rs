@@ -250,30 +250,36 @@ pub struct AppearanceHooks {
 
 /// The texts of the sketch's section 15.
 pub mod text {
-    pub const THEME: &str = "主题模式";
-    pub const THEME_ROWS: [&str; 3] = ["跟随系统", "浅色", "深色"];
-    pub const ACCENT: &str = "主题色";
-    pub const CUSTOM_ROW: &str = "自定义";
-    pub const CUSTOM: &str = "自定义颜色";
-    pub const PICK: &str = "选择颜色…";
-    pub const PINS: &str = "固定区样式";
+    use ft_common::lang::Text;
+    use ft_common::tr;
+
+    pub const THEME: Text = Text::new("主题模式", "Theme");
+    pub const THEME_ROWS: [Text; 3] = [Text::new("跟随系统", "Same as Windows"), Text::new("浅色", "Light"), Text::new("深色", "Dark")];
+    pub const ACCENT: Text = Text::new("主题色", "Accent color");
+    pub const CUSTOM_ROW: Text = Text::new("自定义", "Custom");
+    pub const CUSTOM: Text = Text::new("自定义颜色", "Custom color");
+    pub const PICK: Text = Text::new("选择颜色…", "Choose color…");
+    pub const PINS: Text = Text::new("固定区样式", "Pinned area style");
     /// In the order of `PinLook::ALL`.
-    pub const PIN_ROWS: [&str; 3] = ["托盘", "简洁", "焦点"];
-    pub const PIN_NOTES: [&str; 3] =
-        ["图标放在一块浅色托盘上，名称显示在输入行右端。", "没有底色，最近使用的条目分成两栏。", "选中的图标放大，名称显示在它下面。"];
-    pub const HIGH_CONTRAST: &str = "系统已开启高对比度，主题模式与主题色暂不生效；关闭高对比度后恢复。";
+    pub const PIN_ROWS: [Text; 3] = [Text::new("托盘", "Tray"), Text::new("简洁", "Simple"), Text::new("焦点", "Focus")];
+    pub const PIN_NOTES: [Text; 3] = [
+        Text::new("图标放在一块浅色托盘上，名称显示在输入行右端。", "The icons lie on a light tray, and the name shows at the right end of the input row."),
+        Text::new("没有底色，最近使用的条目分成两栏。", "No background, and recent items in two columns."),
+        Text::new("选中的图标放大，名称显示在它下面。", "The selected icon is larger, with its name below it."),
+    ];
+    pub const HIGH_CONTRAST: Text = Text::new("系统已开启高对比度，主题模式与主题色暂不生效；关闭高对比度后恢复。", "High contrast is on in Windows, so the theme and the accent color don't apply for now. They come back when high contrast is turned off.");
 
     pub fn preset_label(p: ft_prefs_core::prefs::Preset) -> &'static str {
         use ft_prefs_core::prefs::Preset;
         match p {
-            Preset::Blue => "蓝色",
-            Preset::Teal => "青色",
-            Preset::Green => "绿色",
-            Preset::Purple => "紫色",
-            Preset::Pink => "粉色",
-            Preset::Red => "红色",
-            Preset::Orange => "橙色",
-            Preset::Graphite => "石墨",
+            Preset::Blue => tr!("蓝色", "Blue"),
+            Preset::Teal => tr!("青色", "Teal"),
+            Preset::Green => tr!("绿色", "Green"),
+            Preset::Purple => tr!("紫色", "Purple"),
+            Preset::Pink => tr!("粉色", "Pink"),
+            Preset::Red => tr!("红色", "Red"),
+            Preset::Orange => tr!("橙色", "Orange"),
+            Preset::Graphite => tr!("石墨", "Graphite"),
         }
     }
 }
@@ -434,25 +440,25 @@ pub fn reason_text() -> String {
 }
 
 pub fn items(now: &AppearanceNow, last_custom: Option<ft_actions_core::tools::Rgb>, out: &mut Vec<Item>) {
-    out.push(kit::choice(ID_THEME, text::THEME, &text::THEME_ROWS, Some(theme_row(now.theme))));
+    out.push(kit::choice(ID_THEME, text::THEME.s(), &text::THEME_ROWS.map(|t| t.s()), Some(theme_row(now.theme))));
     let accents = (0..=CUSTOM_ROW)
         .map(|row| Opt {
-            label: Preset::ALL.get(row).map_or(text::CUSTOM_ROW, |p| text::preset_label(*p)).to_string(),
+            label: Preset::ALL.get(row).map_or(text::CUSTOM_ROW.s(), |p| text::preset_label(*p)).to_string(),
             swatch: swatch(row, now, last_custom).map(|c| (c.0, c.1, c.2)),
         })
         .collect();
     out.push(Item::Choice { id: ID_ACCENT, label: text::ACCENT.to_string(), options: accents, selected: Some(accent_row(now.accent)), enabled: true });
     STATE.with(|s| {
         let s = s.borrow();
-        out.push(s.custom.limited(ID_CUSTOM, text::CUSTOM, CUSTOM_UNITS));
-        out.push(kit::buttons([kit::button(ID_PICK, text::PICK)]));
+        out.push(s.custom.limited(ID_CUSTOM, text::CUSTOM.s(), CUSTOM_UNITS));
+        out.push(kit::buttons([kit::button(ID_PICK, text::PICK.s())]));
         out.push(kit::warn(&s.reason));
     });
     out.push(kit::note(&note_text(now)));
-    out.push(kit::note(if now.high_contrast { text::HIGH_CONTRAST } else { "" }));
+    out.push(kit::note(if now.high_contrast { text::HIGH_CONTRAST.s() } else { "" }));
     let look = pins_row(now.pins);
-    out.push(kit::choice(ID_PINS, text::PINS, &text::PIN_ROWS, Some(look)));
-    out.push(kit::note(text::PIN_NOTES[look]));
+    out.push(kit::choice(ID_PINS, text::PINS.s(), &text::PIN_ROWS.map(|t| t.s()), Some(look)));
+    out.push(kit::note(text::PIN_NOTES[look].s()));
 }
 
 #[cfg(test)]
