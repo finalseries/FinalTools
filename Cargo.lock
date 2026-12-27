@@ -1031,6 +1031,7 @@ dependencies = [
 name = "ft-screenshot"
 version = "0.0.0"
 dependencies = [
+ "ft-common",
  "ft-shot-core",
  "image",
  "windows 0.101.0",

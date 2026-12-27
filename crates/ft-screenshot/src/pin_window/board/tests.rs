@@ -107,9 +107,10 @@ fn extension_and_copy_use_original_alpha_and_retry_clock() {
     struct Extra(Rc<Cell<Option<(PinId, u32)>>>);
     impl MenuProvider for Extra {
         fn items(&self, _: PinId) -> &'static [MenuExtension] {
+            const OCR: ft_common::lang::Text = ft_common::lang::Text::same("识别文字");
             &[MenuExtension {
                 id: 8192,
-                label: "识别文字",
+                label: OCR,
                 enabled: true,
             }]
         }

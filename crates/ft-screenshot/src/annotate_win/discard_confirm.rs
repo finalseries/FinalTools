@@ -1,6 +1,7 @@
 //! A modeless prompt. The window procedure records a choice only. The
 //! overlay consumes it after dispatch, before the next queued message.
 use super::{gdi_text, Class, Notice, Window};
+use ft_common::wtr;
 use ft_shot_core::{region::DesktopRect, watch::Choice};
 use windows::{
     core::{w, Owned, PCWSTR},
@@ -42,7 +43,7 @@ impl DiscardConfirm {
             let h = CreateWindowExW(
                 ex,
                 CLASS,
-                w!("放弃标注"),
+                wtr!("放弃标注", "Discard annotations"),
                 style,
                 cx,
                 cy,
@@ -108,21 +109,21 @@ impl DiscardConfirm {
             child(
                 100,
                 w!("STATIC"),
-                w!("当前有未输出的标注，确定要放弃并关闭截图吗？"),
+                wtr!("当前有未输出的标注，确定要放弃并关闭截图吗？", "There are annotations you have not exported. Discard them and close the screenshot?"),
                 WINDOW_STYLE::default(),
                 [18, 20, 404, 42],
             )?;
             child(
                 DISCARD,
                 w!("BUTTON"),
-                w!("放弃"),
+                wtr!("放弃", "Discard"),
                 WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 [212, 70, 100, 34],
             )?;
             let cancel = child(
                 CANCEL,
                 w!("BUTTON"),
-                w!("取消"),
+                wtr!("取消", "Cancel"),
                 WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
                 [324, 70, 100, 34],
             )?;

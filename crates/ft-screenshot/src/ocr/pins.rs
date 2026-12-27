@@ -9,6 +9,7 @@ use crate::{
     pin_window::{MenuProvider, Original, PinBoard},
     result_window::{Commit, Origin, Results},
 };
+use ft_common::lang::Text;
 use ft_screenshot::pin::PinImage;
 use ft_shot_core::{
     notice::Notice,
@@ -42,7 +43,7 @@ impl MenuProvider for Rc<Menu> {
         const fn item(enabled: bool) -> [MenuExtension; 1] {
             [MenuExtension {
                 id: 1,
-                label: "识别文字",
+                label: Text::new("识别文字", "Recognize text"),
                 enabled,
             }]
         }

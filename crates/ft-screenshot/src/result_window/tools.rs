@@ -5,6 +5,7 @@ use super::{
     window::{terminated, Event, State},
     Notice,
 };
+use ft_common::{tr, trf};
 use ft_shot_core::ocr::{Copy, Find, Layout, Page, TextSize, Tidy};
 use std::ops::Range;
 use windows::{
@@ -41,11 +42,11 @@ impl Tool {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Language => "语言 ▾",
-            Self::Layout => "版面 ▾",
-            Self::Tidy => "整理 ▾",
-            Self::Find => "提取 ▾",
-            Self::Settings => "设置 ▾",
+            Self::Language => tr!("语言 ▾", "Language ▾"),
+            Self::Layout => tr!("版面 ▾", "Layout ▾"),
+            Self::Tidy => tr!("整理 ▾", "Tidy ▾"),
+            Self::Find => tr!("提取 ▾", "Extract ▾"),
+            Self::Settings => tr!("设置 ▾", "Settings ▾"),
         }
     }
 }
@@ -183,14 +184,24 @@ impl State {
         match tool {
             Tool::Language => {
                 let (wanted, used) = (self.wanted.borrow(), self.used.borrow());
-                let mut out = vec![marked("同系统语言", Act::Language(None), wanted.is_none())];
+                let mut out = vec![marked(
+                    tr!("同系统语言", "Same as Windows"),
+                    Act::Language(None),
+                    wanted.is_none(),
+                )];
                 out.extend(self.installed.borrow().iter().map(|l| {
                     let chosen = wanted.is_some() && l.tag.eq_ignore_ascii_case(&used);
                     let act = Act::Language(Some(l.tag.clone()));
                     marked(l.name.replace('&', "&&"), act, chosen)
                 }));
                 out.push(Entry::Line);
-                out.push(Entry::Note("选择后会重新识别这张图".into()));
+                out.push(Entry::Note(
+                    tr!(
+                        "选择后会重新识别这张图",
+                        "This picture is recognized again after you choose"
+                    )
+                    .into(),
+                ));
                 out
             }
             Tool::Layout => {
@@ -205,9 +216,9 @@ impl State {
                 vec![
                     Entry::Note(
                         if part {
-                            "整理选中的文字"
+                            tr!("整理选中的文字", "Tidy selected text")
                         } else {
-                            "整理全部文字"
+                            tr!("整理全部文字", "Tidy all text")
                         }
                         .into(),
                     ),
@@ -217,13 +228,19 @@ impl State {
                     Entry::Line,
                     tidy(Tidy::ChineseMarks),
                     tidy(Tidy::HalfWidth),
-                    item("繁体转简体", Act::Script(false)),
-                    item("简体转繁体", Act::Script(true)),
+                    item(
+                        tr!("繁体转简体", "Traditional to Simplified Chinese"),
+                        Act::Script(false),
+                    ),
+                    item(
+                        tr!("简体转繁体", "Simplified to Traditional Chinese"),
+                        Act::Script(true),
+                    ),
                     tidy(Tidy::Upper),
                     tidy(Tidy::Lower),
                     Entry::Line,
                     Entry::Item {
-                        label: "撤销\tCtrl+Z".into(),
+                        label: tr!("撤销\tCtrl+Z", "Undo\tCtrl+Z").into(),
                         act: Act::Undo,
                         checked: false,
                         enabled: undo,
@@ -237,23 +254,45 @@ impl State {
                 let size = |s: TextSize| marked(s.label(), Act::Size(s), s == used);
                 let (layout, wanted) = (self.layout_used.get(), self.wanted.borrow());
                 let language = match &*wanted {
-                    None => "同系统语言".to_owned(),
+                    None => tr!("同系统语言", "the same as Windows").to_owned(),
                     Some(_) => self.language_name().replace('&', "&&"),
                 };
                 vec![
-                    marked("识别后自动复制", Act::AutoCopy, prefs.copy),
-                    marked("显示原图", Act::Picture, self.pictured.get()),
-                    marked("在原图上标出文字", Act::Marks, self.marks()),
-                    Entry::Sub("文字大小".into(), TextSize::ALL.map(size).into()),
+                    marked(
+                        tr!("识别后自动复制", "Copy automatically after recognition"),
+                        Act::AutoCopy,
+                        prefs.copy,
+                    ),
+                    marked(
+                        tr!("显示原图", "Show original picture"),
+                        Act::Picture,
+                        self.pictured.get(),
+                    ),
+                    marked(
+                        tr!("在原图上标出文字", "Mark the text on the picture"),
+                        Act::Marks,
+                        self.marks(),
+                    ),
+                    Entry::Sub(
+                        tr!("文字大小", "Text size").into(),
+                        TextSize::ALL.map(size).into(),
+                    ),
                     Entry::Line,
                     Entry::Item {
-                        label: format!("以后都用这个版面：{}", layout.label()),
+                        label: trf!(
+                            "以后都用这个版面：{}",
+                            "Always use this layout: {}",
+                            layout.label()
+                        ),
                         act: Act::KeepLayout,
                         checked: layout == prefs.layout,
                         enabled: layout != prefs.layout,
                     },
                     Entry::Item {
-                        label: format!("以后都用这个语言：{language}"),
+                        label: trf!(
+                            "以后都用这个语言：{language}",
+                            "Always use this language: {language}"
+                        ),
                         act: Act::KeepLanguage,
                         checked: *wanted == prefs.language,
                         enabled: *wanted != prefs.language,
@@ -276,16 +315,28 @@ impl State {
                 out.push(Entry::Line);
             }
             let (count, name) = (all.len(), kind.label());
-            out.push(Entry::Note(format!("{name}（{count}），点一下就复制")));
+            out.push(Entry::Note(trf!(
+                "{name}（{count}），点一下就复制",
+                "{name} ({count}). Click to copy"
+            )));
             for range in all.into_iter().take(LISTED) {
                 out.push(item(literal(&text[range.clone()]), Act::Take(range)));
             }
             if count > 1 {
-                out.push(item(format!("复制全部{name}"), Act::TakeAll(kind)));
+                out.push(item(
+                    trf!("复制全部{name}", "Copy all: {name}"),
+                    Act::TakeAll(kind),
+                ));
             }
         }
         if out.is_empty() {
-            out.push(Entry::Note("没有找到网址、邮箱或电话".into()));
+            out.push(Entry::Note(
+                tr!(
+                    "没有找到网址、邮箱或电话",
+                    "No web addresses, email addresses or phone numbers found"
+                )
+                .into(),
+            ));
         }
         out
     }
