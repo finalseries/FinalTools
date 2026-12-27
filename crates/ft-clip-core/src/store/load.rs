@@ -197,9 +197,19 @@ pub fn load(log: &[u8], listing: &[Listed]) -> Result<Loaded, Unreadable> {
     for id in named_order {
         let mut records = named_records.remove(&id).unwrap_or_default();
         records.retain(|s| s.at < clean_end);
-        let mut names: Vec<BlobName> = blobs.keys().filter(|n| n.id == id).copied().collect();
-        names.sort();
-        let kill = Kill { id, records, blobs: names.iter().map(BlobName::file_name).collect() };
+        // Probe only this id's possible names in BlobName order, even when its records are already dead.
+        let mut names = Vec::new();
+        if !blobs.is_empty() {
+            for kind in BlobKind::ALL {
+                let name = BlobName::new(id, kind);
+                for candidate in [name, name.temp()] {
+                    if blobs.contains_key(&candidate) {
+                        names.push(candidate.file_name());
+                    }
+                }
+            }
+        }
+        let kill = Kill { id, records, blobs: names };
         if !kill.is_empty() {
             out.kills.push(kill);
         }
