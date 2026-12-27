@@ -20,14 +20,16 @@ pub use hint::Place;
 
 use crate::platform::report;
 use ft_shot_core::{
-    ocr::{Language, Languages},
+    ocr::{chinese_name, Language, Languages},
     wire::FromHelper,
 };
 use std::sync::Mutex;
 use windows::{
+    core::HSTRING,
     Media::Ocr::OcrEngine,
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
+        Globalization::{GetLocaleInfoEx, GetUserDefaultUILanguage, LOCALE_SENGLISHDISPLAYNAME},
         System::{
             Com::CoIncrementMTAUsage,
             WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
@@ -65,18 +67,46 @@ fn languages() -> Option<Languages> {
 /// Call with the runtime entered.
 fn installed() -> Option<Languages> {
     let installed = OcrEngine::AvailableRecognizerLanguages().ok()?;
+    let own_is_simplified = is_simplified_chinese(unsafe { GetUserDefaultUILanguage() });
     let mut list = Vec::new();
     // By index: the view's iterator ends at an element it could not read, and
     // a list cut short would pass for one with languages missing.
     for index in 0..installed.Size().ok()? {
         let language = installed.GetAt(index).ok()?;
         list.try_reserve(1).ok()?;
+        let tag = language.LanguageTag().ok()?;
+        let own = text(&language.DisplayName().ok()?)?;
+        let english = english_name(&tag).unwrap_or_else(|| own.clone());
+        let tag = text(&tag)?;
         list.push(Language {
-            tag: text(&language.LanguageTag().ok()?)?,
-            name: text(&language.DisplayName().ok()?)?,
+            name: if own_is_simplified {
+                own
+            } else {
+                chinese_name(&tag).unwrap_or_else(|| english.clone())
+            },
+            tag,
+            english,
         });
     }
     list.try_into().ok()
+}
+
+/// Whether `DisplayName` is in simplified Chinese, given the language Windows is
+/// in, which is the one it uses.
+/// https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getuserdefaultuilanguage
+fn is_simplified_chinese(windows: u16) -> bool {
+    // zh-Hans, zh-CN and zh-SG. The others are in traditional characters.
+    matches!(windows, 0x0004 | 0x0804 | 0x1004)
+}
+
+/// None if the system knows none for this tag.
+/// https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getlocaleinfoex
+fn english_name(tag: &HSTRING) -> Option<String> {
+    let mut name = [0; 256];
+    // The length includes the null.
+    let length = unsafe { GetLocaleInfoEx(tag, LOCALE_SENGLISHDISPLAYNAME, Some(&mut name)) };
+    let length = usize::try_from(length).ok()?.checked_sub(1)?;
+    text(&name[..length]).filter(|name| !name.is_empty())
 }
 
 /// None if there is no memory for it.
@@ -121,7 +151,18 @@ impl Drop for Runtime {
 
 #[cfg(test)]
 mod tests {
-    use super::{languages, text};
+    use super::{is_simplified_chinese, languages, text};
+
+    #[test]
+    fn names_from_a_windows_in_traditional_chinese_are_not_taken_as_simplified() {
+        for simplified in [0x0004, 0x0804, 0x1004] {
+            assert!(is_simplified_chinese(simplified), "{simplified:#x}");
+        }
+        // Traditional as such, Taiwan, Hong Kong, Macao, then German and English.
+        for other in [0x7c04, 0x0404, 0x0c04, 0x1404, 0x0407, 0x0409] {
+            assert!(!is_simplified_chinese(other), "{other:#x}");
+        }
+    }
 
     /// Whatever is installed. Each call used to unload what the next one needed.
     #[test]

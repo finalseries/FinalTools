@@ -118,11 +118,10 @@ enum Over {
     Entries,
 }
 
-/// A question: what is asked, what its confirming button says, and of what.
-struct Question {
-    title: String,
-    ok: &'static str,
-    of: Option<EntryKey>,
+/// A question: what is to be removed.
+enum Question {
+    One { key: EntryKey, name: String },
+    Broken(usize),
 }
 
 #[derive(Default)]
@@ -317,6 +316,16 @@ pub fn changed() {
     take(now);
     recording_stays();
     flow_step(|f, w| f.refresh(w));
+}
+
+/// What was said is in the language from before: it goes. The rows have their names in the new one.
+pub fn language_changed() {
+    with_state(|st| {
+        for said in [&mut st.status, &mut st.refused, &mut st.alias_refused, &mut st.over_said] {
+            said.clear();
+        }
+    });
+    changed();
 }
 
 /// A hotkey is recorded for the command shown and for no other: what was chosen may have gone, and its neighbour have its
@@ -813,8 +822,8 @@ impl World for PageWorld {
     /// The question the flow asks, or none, 取消 first (SAFE-404).
     fn show(&mut self, row: Option<&Confirm>) {
         let question = row.map(|c| match c {
-            Confirm::Remove { key, name, .. } => Question { title: text::confirm_remove(name), ok: text::CONFIRM_REMOVE.s(), of: Some(key.clone()) },
-            Confirm::Broken { keys, .. } => Question { title: text::confirm_remove_broken(keys.len()), ok: text::REMOVE_ALL.s(), of: None },
+            Confirm::Remove { key, name, .. } => Question::One { key: key.clone(), name: name.clone() },
+            Confirm::Broken { keys, .. } => Question::Broken(keys.len()),
         });
         let shows = question.is_some();
         with_state(|st| st.question = question);
@@ -960,13 +969,17 @@ fn detail(st: &State, row: &Row, recording: Option<Slot>, said: Option<&str>, ou
 
 fn sheet(st: &State) -> Option<Sheet> {
     if let Some(q) = &st.question {
+        let (icon, title, ok) = match q {
+            Question::One { key, name } => (row_icons::of(key), text::confirm_remove(name), text::CONFIRM_REMOVE),
+            Question::Broken(n) => (ft_ui::centre::RowIcon::Glyph('\u{E74D}'), text::confirm_remove_broken(*n), text::REMOVE_ALL),
+        };
         return Some(Sheet::Ask {
             picture: None,
-            icon: Some(q.of.as_ref().map_or(ft_ui::centre::RowIcon::Glyph('\u{E74D}'), row_icons::of)),
-            title: q.title.clone(),
+            icon: Some(icon),
+            title,
             note: String::new(),
             texts: vec![kit::text(text::REMOVE_NOTE.s()), kit::warn(&st.status)],
-            buttons: vec![kit::button(ID_CONFIRM_CANCEL, text::CANCEL.s()), kit::strong_if(ID_CONFIRM_OK, q.ok, true)],
+            buttons: vec![kit::button(ID_CONFIRM_CANCEL, text::CANCEL.s()), kit::strong_if(ID_CONFIRM_OK, ok.s(), true)],
         });
     }
     let pick = |id, title: &str, field, rows: Vec<PickRow>, selected, empty: &str, buttons| {

@@ -126,6 +126,11 @@ pub(crate) fn init(session: &mut Session, dir: &Path, fresh: bool) {
     install(session, on);
 }
 
+/// Its rows have their names in the language now.
+pub(crate) fn language_changed(session: &mut Session) {
+    install(session, status().actions_and_hotkeys());
+}
+
 // Only the monitor decides whether a requested disable took effect. A cancelled
 // confirmation never reaches this function. Pausing is scoped to this process.
 pub(super) fn changed(status: Status) {

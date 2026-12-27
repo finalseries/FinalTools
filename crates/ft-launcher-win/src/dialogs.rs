@@ -671,17 +671,27 @@ pub fn palette_changed(p: Palette, disabled: Rgb, high_contrast: bool) {
         }
     }
     // R6: a menu tracked now was opened in the old palette; it ends, and the next one opens in the new one.
-    if MENU_LOOK.with(|l| l.get()).is_some() {
-        // SAFETY: ends this thread's active menu, the one tracked by `track_menu` or `track_menu_entries`.
-        let ended = unsafe { EndMenu() }.is_ok();
-        log(&format!("menu: ended by a change of the look ({})", if ended { "done" } else { "refused" }));
-    }
+    end_menu("look");
     let prompt = OPEN_PROMPT.with(|o| o.get());
     if !prompt.is_invalid() {
         // SAFETY: repainting our own open prompt and its children.
         unsafe {
             let _ = RedrawWindow(Some(prompt), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
         }
+    }
+}
+
+/// The language of the interface changed (04's REQ-442): a tracked menu of ours is ended, as by a change of the palette. A
+/// prompt that is open asks what it was opened to ask, in the words it began with.
+pub fn language_changed() {
+    end_menu("language");
+}
+
+fn end_menu(changed: &str) {
+    if MENU_LOOK.with(|l| l.get()).is_some() {
+        // SAFETY: ends this thread's active menu, the one tracked by `track_menu` or `track_menu_entries`.
+        let ended = unsafe { EndMenu() }.is_ok();
+        log(&format!("menu: ended by a change of the {changed} ({})", if ended { "done" } else { "refused" }));
     }
 }
 

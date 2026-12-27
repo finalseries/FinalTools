@@ -328,6 +328,7 @@ impl HistoryWindow {
             self.field.update(cx, |f, cx| f.set_text(&text, cx));
             self.shared.composing.set(false);
         }
+        self.field.update(cx, |f, cx| f.set_placeholder(PLACEHOLDER.s(), cx));
         window.focus(&self.field.focus_handle(cx), cx);
         cx.notify();
     }

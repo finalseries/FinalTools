@@ -1,10 +1,11 @@
 //! A modeless prompt. The window procedure records a choice only. The
 //! overlay consumes it after dispatch, before the next queued message.
 use super::{gdi_text, Class, Notice, Window};
-use ft_common::wtr;
+use crate::labels::keep;
+use ft_common::{tr, wtr};
 use ft_shot_core::{region::DesktopRect, watch::Choice};
 use windows::{
-    core::{w, Owned, PCWSTR},
+    core::{w, Owned, HSTRING, PCWSTR},
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::*,
@@ -57,6 +58,7 @@ impl DiscardConfirm {
             .map_err(oom)?;
             let font;
             let window = Window(h);
+            keep(h, || tr!("放弃标注", "Discard annotations").to_owned());
             // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getdpiforwindow
             // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-adjustwindowrectexfordpi
             let dpi = GetDpiForWindow(h);
@@ -85,13 +87,13 @@ impl DiscardConfirm {
             font = gdi_text::font(px(16) as u32)?;
             let child = |id: usize,
                          class: PCWSTR,
-                         label: PCWSTR,
+                         label: fn() -> String,
                          style: WINDOW_STYLE,
                          [x, y, w, hgt]: [i32; 4]| {
                 let control = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     class,
-                    label,
+                    &HSTRING::from(label()),
                     WS_VISIBLE | WS_CHILD | style,
                     px(x),
                     px(y),
@@ -103,27 +105,30 @@ impl DiscardConfirm {
                     None,
                 )
                 .map_err(oom)?;
+                keep(control, label);
                 SendMessageW(control, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
                 Ok::<_, Notice>(control)
             };
             child(
                 100,
                 w!("STATIC"),
-                wtr!("当前有未输出的标注，确定要放弃并关闭截图吗？", "There are annotations you have not exported. Discard them and close the screenshot?"),
+                || {
+                    tr!("当前有未输出的标注，确定要放弃并关闭截图吗？", "There are annotations you have not exported. Discard them and close the screenshot?").to_owned()
+                },
                 WINDOW_STYLE::default(),
                 [18, 20, 404, 42],
             )?;
             child(
                 DISCARD,
                 w!("BUTTON"),
-                wtr!("放弃", "Discard"),
+                || tr!("放弃", "Discard").to_owned(),
                 WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 [212, 70, 100, 34],
             )?;
             let cancel = child(
                 CANCEL,
                 w!("BUTTON"),
-                wtr!("取消", "Cancel"),
+                || tr!("取消", "Cancel").to_owned(),
                 WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
                 [324, 70, 100, 34],
             )?;

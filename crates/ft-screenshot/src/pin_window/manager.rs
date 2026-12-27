@@ -2,7 +2,7 @@
 //! lost behind something. Like the pins it only records what the user wants;
 //! the board acts on it after dispatch and hands back what there is now.
 use super::{confirm, monitor_work_at_cursor, Class, Notice, Window};
-use crate::{annotate_win::gdi_text, platform::draw_pixels};
+use crate::{annotate_win::gdi_text, labels::keep, platform::draw_pixels};
 use ft_common::{tr, trf, wtr};
 use ft_screenshot::{
     annotate::GlyphMask,
@@ -334,6 +334,7 @@ impl Manager {
             )
             .map_err(oom)?;
             let window = Window(h);
+            keep(h, || tr!("贴图管理", "Manage pins").to_owned());
             crate::platform::set_icon(h);
             // Not on every Windows 10. The bar is light there.
             // https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute
@@ -652,10 +653,7 @@ impl State {
         let hidden = rows.iter().filter(|r| r.view.user_hidden).count();
         let count = match (rows.len(), hidden) {
             (0, _) => tr!("贴图", "Pins").to_owned(),
-            (n, 0) => {
-                trf!(zh: ("{n} 张贴图"), en: ("{}", ft_common::lang::count(n, "pin", "pins")))
-            }
-            (n, _) if l.narrow() => {
+            (n, hidden) if hidden == 0 || l.narrow() => {
                 trf!(zh: ("{n} 张贴图"), en: ("{}", ft_common::lang::count(n, "pin", "pins")))
             }
             (n, hidden) => {

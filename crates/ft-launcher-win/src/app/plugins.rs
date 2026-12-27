@@ -1435,7 +1435,10 @@ impl Runner {
             Runner::Threads => {
                 let thread = move || {
                     let _apartment = com.then(crate::util::Apartment::enter);
-                    while turn(true) != Turn::Ended {}
+                    // Each turn is in one language; the one it starts in may be another than the last one's.
+                    while turn(true) != Turn::Ended {
+                        ft_common::lang::follow();
+                    }
                 };
                 let started = std::thread::Builder::new().name(name.clone()).spawn(thread);
                 if let Err(e) = &started {
@@ -7897,6 +7900,13 @@ fn save_record() -> bool {
     }
     with_live(|l| l.record_unsaved = !ok);
     ok
+}
+
+/// What was said is in the language from before: it goes, and why a plug-in cannot be used is read again.
+pub(super) fn language_changed() {
+    with_live(|l| l.outcome = None);
+    rescan();
+    crate::centre::plugins_changed();
 }
 
 /// The plug-ins and the list of plug-ins turned off read again; what cannot be read keeps what was read before.

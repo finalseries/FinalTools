@@ -94,6 +94,11 @@ impl PictureView {
         }
     }
 
+    pub fn set_missing(&mut self, missing: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.missing = missing.into();
+        cx.notify();
+    }
+
     fn dots(&self) -> Dots {
         match self.own_size {
             true => gpui::size(self.picture.width.max(1), self.picture.height.max(1)),
