@@ -81,9 +81,10 @@ is the plug-in's from the moment that is opened, and stays at the window's lower
 
 **Large panels.** A plug-in whose manifest says `large` gets a window as large as the management centre opens, 980 by 640 units with the
 input row and the bar at the bottom (`LARGE_PANEL_SURFACE`), from the moment it opens until its panel closes or a confirm step covers it. It has that size whatever is on
-the panel, and is lower or narrower only where the work area has no room for it. The window grows to both sides of the
-launcher's place and down, within the work area, so the input row stays at its height on the screen (`placement::enlarged`); the place that is
-remembered is always the launcher's, for a dragged one the place it comes to where it was let go from (`placement::launcher_left`). When the tree has one list, the list shows as many rows as everything else leaves room
+the panel, and is lower or narrower only where the work area has no room for it. The window grows around the middle of the
+launcher's own place, across and down, within the work area (`placement::enlarged`): one that stands in the middle of the screen has its panel
+there too, whether a strip stood over it or not (the owner's wish of 2026-12-28; before, the input row kept its height and the panel hung low). The place that is
+remembered is always the launcher's, for a dragged one the place it comes to where it was let go from (`placement::launcher_corner`). When the tree has one list, the list shows as many rows as everything else leaves room
 for where the window is, at least six. When the tree is a `row` of just a `list` and a `column`, the list stands at the side, 248
 units wide and as high as the panel, and stays there while the column beside it scrolls: for one thing out of many, as the
 talks of a chat. A column with another id is another of them and is shown from its top. A click on a row

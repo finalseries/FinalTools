@@ -27,7 +27,7 @@ use ft_clip_win::paste::Delivered;
 use ft_clip_win::tap::{self, Brought, Tap};
 use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::chip;
-use ft_common::placement::{centred_under, enlarged, launcher_left, under_strip, LARGE_PANEL_SURFACE, PIN_CELL_DIP};
+use ft_common::placement::{centred_under, enlarged, launcher_corner, under_strip, LARGE_PANEL_SURFACE, PIN_CELL_DIP};
 use ft_launcher_core::placement::{pins_left, slot_rect, window_height, PlaceInput, PointPx, FOOTER_HEIGHT_DIP, INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::PIN_PLACE;
