@@ -303,6 +303,9 @@ after keystrokes.
   - It follows the input window: shown after its first frame, moved and hidden with it. While a panel or a confirm step has the
     window it is not there, nor over the clipboard history. At the top of a monitor the input window goes down for it, and the place that is
     remembered stays the launcher's; where that would cost the window its height, there is no strip.
+  - The launcher stands in the middle of the work area, across and down, at its full height (`centred`). With a strip at the summon the two
+    are in the middle together (`centred_under`), and the window keeps that place until the next summon: a strip that comes or goes
+    in between does not move the row being typed in. Where the person has dragged the window to, it stays.
   - When a panel comes, or it has nothing more to show, it goes down into the input window's top in 120 milliseconds, and comes out of it
     in 190 when the panel goes. It is there at once with the input window itself, and with the system's animation off.
   - Neither it nor its list is ever activated or has the keyboard: the box goes on taking what is typed, with the strip over the results too.
