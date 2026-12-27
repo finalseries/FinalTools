@@ -51,7 +51,7 @@ struct Literal {
     /// The code just before it and just after it, without white space.
     before: String,
     after: String,
-    /// The `(` that are open around it, each by its number in the file.
+    /// The brackets that are open around it, each by its number in the file.
     within: Vec<usize>,
 }
 
@@ -103,7 +103,7 @@ fn read(written: &str) -> String {
 fn literals(source: &str) -> Vec<Literal> {
     let s: Vec<char> = source.chars().collect();
     let (mut i, mut line, mut code, mut found) = (0, 1, String::new(), Vec::<Literal>::new());
-    let (mut within, mut parens) = (Vec::new(), 0usize);
+    let (mut within, mut brackets) = (Vec::new(), 0usize);
     // How many `{` are open, and at how many the module of tests we are in began.
     let (mut braces, mut tests) = (0usize, None::<usize>);
     while i < s.len() {
@@ -163,11 +163,14 @@ fn literals(source: &str) -> Vec<Literal> {
             c => {
                 line += usize::from(c == '\n');
                 match c {
-                    '(' => {
-                        within.push(parens);
-                        parens += 1;
+                    '(' | '[' | '{' => {
+                        within.push(brackets);
+                        brackets += 1;
                     }
-                    ')' => _ = within.pop(),
+                    ')' | ']' | '}' => _ = within.pop(),
+                    _ => {}
+                }
+                match c {
                     '{' => {
                         if tests.is_none() && starts_tests(&code) {
                             tests = Some(braces);
@@ -181,7 +184,9 @@ fn literals(source: &str) -> Vec<Literal> {
                     _ => {}
                 }
                 if !c.is_whitespace() {
-                    code.push(c);
+                    // A macro can be called with any of the three.
+                    let call = matches!(c, '[' | '{') && ["tr!", "trf!"].iter().any(|m| code.ends_with(m));
+                    code.push(if call { '(' } else { c });
                 }
             }
         }
@@ -297,6 +302,8 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("trf!(zh: (\"{}{}\", trf!(zh: (\"一\"), en: (\"one\")), \"二\"), en: (\"one two\"))"), [0; 0], "a value after a text within");
     let unread = "trf!(zh: (\"一\"), en: (concat!(\"one\")));\nlet label = \"二\";\ntrf!(zh: (\"三\"), en: (\"three\"))";
     assert_eq!(lines(unread), [1, 2], "the English of another text is not taken");
+    assert_eq!(lines("tr![\"一\", \"one\"]; tr! { \"一\", \"one\" }; trf![\"一\", \"one\"]; trf! { zh: (\"一\"), en: (\"one\") }"), [0; 0], "any brackets");
+    assert_eq!(lines("tr![\"一\", \"二\"];\ntr! { \"一\", \"二\" };\ntrf! { zh: (\"一\"), en: (\"二\") }"), [1, 1, 2, 2, 3, 3], "and their English is read");
 }
 
 #[test]
@@ -304,5 +311,6 @@ fn a_name_may_stand_alone_but_a_text_beside_it_may_not() {
     let lines = |s: &str| one_sided(s, true).into_iter().map(|(line, _)| line).collect::<Vec<_>>();
     assert_eq!(lines("names: &[\"一\", \"二\"],\ndisplay: Text::new(\"一\", \"one\"),"), [0; 0]);
     assert_eq!(lines("names: &[\"一\"],\ndisplay: Text::new(\"一\", \"二\"),"), [2]);
+    assert_eq!(lines("names: &[\"一\"],\ntr![\"一\", \"二\"],\ntr! { \"一\", \"二\" }"), [2, 3]);
     assert_eq!(lines("names: &[\"一\"],\ndisplay: Text::same(\"一\"),\ndisplay: Text::same(\"TinyImg\"),"), [2]);
 }

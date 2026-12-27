@@ -1,6 +1,6 @@
 //! Every text the store shows, in the project's interface language and its house style (「」 around names).
 
-use ft_common::lang::Text;
+use ft_common::lang::{gap, Text};
 use ft_common::{tr, trf};
 use ft_plugin_core::version::Version;
 
@@ -216,7 +216,10 @@ fn each_with_version(updates: &[(String, Version)]) -> String {
 /// After 全部更新: what was updated, what was not and why (those with the same reason together), and those whose update
 /// is confirmed on its own.
 pub fn updated_all(done: &[(String, Version)], failed: &[(String, String)], apart: &[String]) -> String {
-    let mut out = if done.is_empty() { String::new() } else { trf!("已更新：{}。", "Updated: {}. ", each_with_version(done)) };
+    let mut out = Vec::new();
+    if !done.is_empty() {
+        out.push(trf!("已更新：{}。", "Updated: {}.", each_with_version(done)));
+    }
     let mut reasons: Vec<(&str, String)> = Vec::new();
     for (name, why) in failed {
         match reasons.iter_mut().find(|(r, _)| r == why) {
@@ -225,13 +228,13 @@ pub fn updated_all(done: &[(String, Version)], failed: &[(String, String)], apar
         }
     }
     for (why, names) in reasons {
-        out.push_str(&trf!("{names}没有更新：{}。", "Not updated: {names} ({}). ", why.trim_end_matches(['。', '.'])));
+        out.push(trf!("{names}没有更新：{}。", "Not updated: {names} ({}).", why.trim_end_matches(['。', '.'])));
     }
     if !apart.is_empty() {
         let names: Vec<String> = apart.iter().map(|name| trf!("「{name}」", "“{name}”")).collect();
-        out.push_str(&trf!(zh: ("{}需要选中后单独更新。", names.concat()), en: ("To update separately, select: {}.", names.join(", "))));
+        out.push(trf!(zh: ("{}需要选中后单独更新。", names.concat()), en: ("To update separately, select: {}.", names.join(", "))));
     }
-    out.trim_end().to_string()
+    out.join(gap())
 }
 
 pub fn removed(name: &str) -> String {

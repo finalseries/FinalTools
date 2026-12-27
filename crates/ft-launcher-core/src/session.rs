@@ -24,7 +24,7 @@ use crate::name::IndexedName;
 use crate::placement::{dragged, pins_across, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES, WIDTH_DIP};
 use crate::search::{ranked, search, search_content, search_named, ContentItem, NamedItem, Ranked, SearchSet};
 use crate::settings::{Hotkey, InputRetention, PinLook, Settings};
-use ft_common::lang::{current, Lang};
+use ft_common::lang::{current, with, Lang};
 use ft_common::summon::SummonPosition;
 use crate::text::Query;
 use crate::user::{UserData, UserItem};
@@ -1047,10 +1047,12 @@ enum PickId {
 /// show in: they never change.
 fn named_items() -> &'static [Arc<NamedItem<Source>>] {
     static ITEMS: [OnceLock<Vec<Arc<NamedItem<Source>>>>; 2] = [const { OnceLock::new() }; 2];
-    ITEMS[usize::from(current() == Lang::En)].get_or_init(|| NAMED.iter().filter(|r| route(r.action).is_some()).map(|r| {
+    // The language is read once: it may change on another thread meanwhile.
+    let lang = current();
+    ITEMS[usize::from(lang == Lang::En)].get_or_init(|| with(lang, || NAMED.iter().filter(|r| route(r.action).is_some()).map(|r| {
         let NamedItem { action, key, names } = NamedItem::new(r.action);
         Arc::new(NamedItem { action: Source::Builtin(action), key, names })
-    }).collect())
+    }).collect()))
 }
 
 impl Session {
