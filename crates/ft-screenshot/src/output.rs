@@ -164,7 +164,9 @@ impl Save<'_> {
     /// go away with its handle cannot be kept, so this one is only marked for
     /// deletion, and only the move itself runs without the mark. A process
     /// that ends right then leaves it under its temporary name (SC-EDGE-309).
-    /// The handle keeps all others away from the file until it is closed.
+    /// The move goes through the open handle ([`Disk::rename_new`]), not by
+    /// path, so the file is never closed, and open to others, before it has
+    /// its final name.
     fn stage_by_move(
         &self,
         cancel: &Cancellation,
