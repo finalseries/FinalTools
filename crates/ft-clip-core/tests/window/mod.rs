@@ -97,6 +97,10 @@ impl W {
 
     fn carry(&mut self, f: Effect) {
         match f {
+            // As the app does.
+            Effect::RememberFromNow => {
+                self.ev(Event::SettingsChanged(Settings { position: SummonPosition::Remembered, ..*self.s.settings() }));
+            }
             Effect::Search(req) => {
                 if self.answer {
                     let found = self.search(&req);
@@ -344,6 +348,8 @@ pub fn assert_placed(p: &ft_common::placement::Placement, m: &MonitorInfo, centr
     if centred {
         let (wc, rc) = (m.work.left + m.work.right, r.left + r.right);
         assert!((wc - rc).abs() <= 2, "centre {rc}/2 vs {wc}/2");
+        let (wc, rc) = (m.work.top + m.work.bottom, r.top + r.bottom);
+        assert!((wc - rc).abs() <= 2, "centre down {rc}/2 vs {wc}/2");
     }
 }
 

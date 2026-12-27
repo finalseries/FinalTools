@@ -263,6 +263,7 @@ fn a_narrower_window_lays_the_pins_out_again() {
     h.ev(Event::DragEnded {
         top_left: PointPx { x: 1920, y: 100 },
         monitor: 1,
+        moved: true,
     });
     assert_eq!(h.s.placement().unwrap().width, 400);
     assert_eq!(
@@ -510,6 +511,7 @@ fn pins_have_numbers_in_a_narrow_window() {
     h.ev(Event::DragEnded {
         top_left: PointPx { x: 500, y: 100 },
         monitor: 1,
+        moved: true,
     });
     assert_eq!(told(&h), vec![None; 18]);
 }

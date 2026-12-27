@@ -52,6 +52,8 @@ thread_local! {
     /// The own loop runs; one was asked for and its message is still queued.
     static OWN_LOOP: Cell<bool> = const { Cell::new(false) };
     static OWN_LOOP_ASKED: Cell<bool> = const { Cell::new(false) };
+    /// Where the window being moved by its row was when that began: this one or the history's, one at a time.
+    static GRABBED_AT: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// While the app itself places the window: the rectangle it asked for, which a DPI change then takes instead of
     /// the system's suggestion.
     static PLACING: Cell<Option<RECT>> = const { Cell::new(None) };
@@ -68,6 +70,24 @@ thread_local! {
     static HELD: RefCell<Vec<Held>> = const { RefCell::new(Vec::new()) };
     /// While a held summon is handled: its own time and pointer, in place of those of the message being handled.
     static REPLAYED: Cell<Option<(u32, POINT)>> = const { Cell::new(None) };
+}
+
+/// The person took hold of the window's row.
+pub(super) fn grabbed(hwnd: HWND) {
+    let mut r = RECT::default();
+    // SAFETY: plain query into a local.
+    let known = unsafe { GetWindowRect(hwnd, &mut r) }.is_ok();
+    GRABBED_AT.with(|h| h.set(known.then_some((r.left, r.top))));
+}
+
+/// And let go of it: where the window is now, and whether that is another place. `None` when the system does not say
+/// where it is, which is no drag.
+pub(super) fn let_go(hwnd: HWND) -> Option<(RECT, bool)> {
+    let from = GRABBED_AT.with(|h| h.take());
+    let mut r = RECT::default();
+    // SAFETY: plain query into a local.
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+    Some((r, from.is_some_and(|at| at != (r.left, r.top))))
 }
 
 struct Host;
@@ -1167,24 +1187,26 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_ENTERSIZEMOVE => {
             DRAGGING.with(|d| d.set(true));
             glide::arrive();
+            grabbed(hwnd);
             None
         }
         WM_EXITSIZEMOVE => {
             let r = gpui_proc(hwnd, msg, wp, lp);
-            let mut rc = RECT::default();
-            // SAFETY: plain query.
-            unsafe {
-                let _ = GetWindowRect(hwnd, &mut rc);
-            }
+            let let_go = let_go(hwnd);
             refresh_monitors();
-            let at = with(|a| {
-                let monitor = a.monitors.of_window(hwnd);
-                (monitor, PointPx { x: dragged_left(a, monitor, rc.left), y: dragged_top(a, monitor, rc.top) })
+            let ended = let_go.and_then(|(rc, moved)| {
+                with(|a| {
+                    let monitor = a.monitors.of_window(hwnd);
+                    // The place that is remembered is the launcher's, also when a large panel or a strip had moved it.
+                    let top_left = PointPx { x: dragged_left(a, monitor, rc.left), y: dragged_top(a, monitor, rc.top) };
+                    Event::DragEnded { top_left, monitor, moved }
+                })
             });
             DRAGGING.with(|d| d.set(false));
-            if let Some((monitor, top_left)) = at {
-                // The place that is remembered is the launcher's, also when a large panel or a strip had moved it.
-                dispatch(Event::DragEnded { top_left, monitor });
+            match ended {
+                Some(e) => dispatch(e),
+                // The room a strip asked for meanwhile is made now, as a dispatch does.
+                None => refresh(),
             }
             Some(r)
         }

@@ -461,7 +461,7 @@ fn typing_menus_and_a_drag_cancel() {
         (Event::WindowMenu, false),
         (Event::WindowMenuChosen(ft_launcher_core::session::WindowItem::ClearHistory), false),
         (Event::MenuChosen { key: key(Named::ShutDown), item: MenuItem::Unpin }, false),
-        (Event::DragEnded { top_left: PointPx { x: 10, y: 10 }, monitor: 0 }, true),
+        (Event::DragEnded { top_left: PointPx { x: 10, y: 10 }, monitor: 0, moved: true }, true),
     ];
     for (e, goes_on) in cases {
         let mut h = H::new(pinned(&[Named::ShutDown]), &[]);
