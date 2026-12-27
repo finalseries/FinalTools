@@ -251,8 +251,11 @@ fn says_formatted(format: &[Piece], values: &[&[Piece]]) -> Option<(String, usiz
             continue;
         }
         let (place, after) = after.split_once('}')?;
-        let name = place.split(':').next().unwrap_or_default().trim();
+        let (name, spec) = place.split_once(':').unwrap_or((place, ""));
+        let name = name.trim();
         let value = if name.is_empty() {
+            // `.*` takes the precision from the values, before the value itself.
+            next += usize::from(spec.contains(".*"));
             next += 1;
             *values.get(next - 1)?
         } else if let Ok(n) = name.parse::<usize>() {
@@ -263,7 +266,16 @@ fn says_formatted(format: &[Piece], values: &[&[Piece]]) -> Option<(String, usiz
                 _ => None,
             })?
         };
-        all.push_str(&says(value)?.0);
+        let said = says(value)?.0;
+        match spec.rsplit_once('.') {
+            // A precision cuts a text. One that is no number here leaves nothing that is known to be said.
+            Some((_, cut)) if !cut.starts_with(['<', '^', '>']) => {
+                let digits: String = cut.chars().take_while(char::is_ascii_digit).collect();
+                let kept = if cut.contains('$') { 0 } else { digits.parse().unwrap_or(0) };
+                all.extend(said.chars().take(kept));
+            }
+            _ => all.push_str(&said),
+        }
         rest = after;
     }
     all.push_str(rest);
@@ -292,12 +304,16 @@ fn puts_together(of: &[Piece]) -> bool {
     of.windows(3).any(|w| w[0].named("concat") && w[1].is('!')) || of.iter().any(|p| matches!(p, Piece::Group(_, inner) if puts_together(inner)))
 }
 
-/// How many pieces at the start of `at` are an item that only the tests have: `#[cfg(test)]`, what else is said of it, and
+/// How many pieces at the start of `at` are an item that only the tests have: `#[cfg(test)]` or `#[test]`, what else is said of it, and
 /// the item to its end. What is no item, a field say, is read like the rest.
 fn tests(at: &[Piece]) -> Option<usize> {
     let [hash, Piece::Group('[', attribute), ..] = at else { return None };
-    let [cfg, Piece::Group('(', when)] = &attribute[..] else { return None };
-    if !(hash.is('#') && cfg.named("cfg") && matches!(&when[..], [only] if only.named("test"))) {
+    let only_tests = match &attribute[..] {
+        [test] => test.named("test"),
+        [cfg, Piece::Group('(', when)] => cfg.named("cfg") && matches!(&when[..], [only] if only.named("test")),
+        _ => false,
+    };
+    if !(hash.is('#') && only_tests) {
         return None;
     }
     let mut i = 2;
@@ -467,7 +483,8 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("#[cfg(test)]\n#[allow(dead_code)]\npub(super) const fn a(b: &str) -> &str {\n\"一\"\n}\nfn b() {\n\"二\"\n}"), [7], "after a function for the tests");
     assert_eq!(lines("#[cfg(test)]\nimpl A {\nconst B: &str = \"一\";\n}\n#[cfg(test)]\nconst C: &[&str] = &[\"一\"];\n#[cfg(test)]\nmod d;\na(\"二\")"), [9], "after the other items");
     assert_eq!(lines("#[cfg(test)]\na: B,\nc: \"一\",\nd: { \"二\" }"), [3, 4], "after a field");
-    assert_eq!(lines("#[cfg(not(test))]\nfn a() {\n\"一\"\n}\n#[test]\nfn b() { \"二\" }"), [3, 6], "what is not for the tests alone");
+    assert_eq!(lines("#[cfg(not(test))]\nfn a() {\n\"一\"\n}\n#[derive(Debug)]\nstruct B;\nfn b() { \"二\" }"), [3, 7], "what is not for the tests alone");
+    assert_eq!(lines("#[test]\nfn a() {\nassert_eq!(b(), \"一\");\n}\nfn b() { \"二\" }\n#[test]\n#[ignore]\nfn c() { \"三\" }\n\"四\""), [5, 9], "a test needs no cfg");
 }
 
 #[test]
@@ -487,6 +504,7 @@ fn what_the_english_reads_is_told_from_what_the_chinese_does() {
     assert_eq!(lines("trf!(zh: (\"保存\"), en: (\"{}\", \"\"));\ntrf!(zh: (\"{}\", ' '), en: (\"Save\"));\ntrf!(zh: (\"{}\", \"保存\"), en: (\"{}\", \"Save\"));\ntrf!(zh: (\"第{}\", n), en: (\"{}\", n));\ntrf!(\"第{n}\", \"{n}\")"), [1, 2], "nothing, as a value");
     assert_eq!(lines("trf!(\"保存{}\", \"{}\", \"\");\ntrf!(\"保存{}\", \"{}\", \"FinalTools\");\nText::new(\"空对象\", \"{}\");\ntr!(\"空对象\", \"{name}\");\ntrf!(\"保存\", \"{}\", ' ')"), [1, 5], "nothing, as a value of both");
     assert_eq!(lines("trf!(\"保存{0}\", \"{0}\", \"\");\ntrf!(\"保存{0}{0}\", \"{0:>2}{0}\", ' ');\ntrf!(\"保存{a}\", \"{a}\", a = \"\");\ntrf!(zh: (\"保存\"), en: (\"{1}{0}\", \"\", \" \"));\ntrf!(\"保存{1}\", \"{1}{0}\", \"\", \"FinalTools\");\ntrf!(\"保存{0}\", \"{0}\", n);\ntrf!(\"保存{{}}\", \"{{}}\")"), [1, 2, 3, 4], "in a place with a number or a name");
+    assert_eq!(lines("trf!(\"保存{0}\", \"{0:.0}\", \"Save\");\ntrf!(\"保存{}\", \"{:.1}\", \" Save\");\ntrf!(zh: (\"保存\"), en: (\"{:.*}\", 0, \"Save\"));\ntrf!(zh: (\"保存\"), en: (\"{:.n$}\", \"Save\"));\ntrf!(\"保存{0}\", \"{0:.4}\", \"Save\");\ntrf!(\"保存{0}\", \"{0:.>9}\", \"Save\");\ntrf!(\"保存{0}\", \"{0:.1}\", n)"), [1, 2, 3, 4], "a value that is cut to nothing");
     assert_eq!(lines("tr!(\"保存\".to_string(), String::new());\ntr!(String::new(), \"Save\".to_string());\ntr!(\"保存\".into(), Default::default());\ntrf!(\"保存{}\", \"{}\", String::new());\ntr!(name, String::new());\ntr!(\"保存\".into(), a.new())"), [1, 2, 3, 4, 0], "nothing, without a literal");
     let spoken = "trf!(zh: (\"一\"), en: (ONE));\nlet label = \"二\";\ntrf!(zh: (\"三\"), en: (\"three\"))";
     assert_eq!(lines(spoken), [2], "the English of another text is not taken");

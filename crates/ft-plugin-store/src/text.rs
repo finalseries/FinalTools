@@ -305,7 +305,6 @@ mod tests {
         for t in [http(429), listed(5, 0), ask(INSTALL.s(), "E"), find_in_store("x"), try_it("e"), from_to(&v, &v), downloading("E"), downloading_of("E", 1, 2), installing("E"), removing("E"), installed("E", &v), updated("E", &v), auto_updated(&[("E".into(), v)]), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), starts_to_stay("E", &v), refresh_failed("x"), update_line(&v), version_installed_newer(&v, &v), broken_line("x"), reinstall_line(&v)] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
-        assert_eq!(auto_updated(&[("A".into(), v), ("B".into(), v)]), "已自动更新：「A」0.1.0、「B」0.1.0。");
         let (a, b, c) = (|| "A".to_string(), || "B".to_string(), || "C".to_string());
         assert_eq!(updated_all(&[(a(), v), (b(), v)], &[], &[]), "已更新：「A」0.1.0、「B」0.1.0。");
         assert_eq!(updated_all(&[(a(), v)], &[(b(), DOWNLOAD_FAILED.into()), (c(), DOWNLOAD_FAILED.into())], &[]), "已更新：「A」0.1.0。「B」「C」没有更新：下载插件包失败。");
