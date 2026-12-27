@@ -228,8 +228,9 @@ pub fn updated_all(done: &[(String, Version)], failed: &[(String, String)], apar
         }
     }
     for (why, names) in reasons {
-        // The sentence ends after it. A “..” at its end is what it is about.
-        let why = tr!(why.trim_end_matches('。'), why.strip_suffix('.').filter(|w| !w.ends_with('.')).unwrap_or(why));
+        // The sentence ends after it. A “.” after no word is what it is about, as the end of a path.
+        let word = |w: &&str| w.ends_with(|c: char| c.is_alphanumeric() || matches!(c, ')' | '”' | '’'));
+        let why = tr!(why.trim_end_matches('。'), why.strip_suffix('.').filter(word).unwrap_or(why));
         out.push(trf!("{names}没有更新：{why}。", "Not updated: {names} ({why})."));
     }
     if !apart.is_empty() {
@@ -318,7 +319,9 @@ mod tests {
                 updated_all(&[(a(), v)], &[(b(), DOWNLOAD_FAILED.into()), (c(), DOWNLOAD_FAILED.into())], &["D".into(), "E".into()]),
                 "Updated: “A” 0.1.0. Not updated: “B”, “C” (The plug-in package could not be downloaded). To update separately, select: “D”, “E”."
             );
-            assert_eq!(updated_all(&[], &[(a(), "The path cannot be ..".into())], &[]), "Not updated: “A” (The path cannot be ..).");
+            for path in [".", "..", r"a\."] {
+                assert_eq!(updated_all(&[], &[(a(), format!("The path cannot be {path}"))], &[]), format!("Not updated: “A” (The path cannot be {path})."));
+            }
             assert_eq!(updated_all(&[], &[], &["D".into()]), "To update separately, select: “D”.");
             assert_eq!((updated_all(&[(a(), v)], &[], &[]), listed(1, 180)), ("Updated: “A” 0.1.0.".into(), "1 plug-in · updated 3 min ago".into()));
             assert_eq!(day("2026-12-04"), "2026-12-04");

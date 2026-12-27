@@ -192,24 +192,50 @@ struct Scan {
     wrong: Vec<(usize, String)>,
 }
 
-/// The arguments of a call.
+/// The arguments of a call. A comma in `::<A, B>` parts none.
 fn arguments(of: &[Piece]) -> Vec<&[Piece]> {
-    of.split(|p| p.is(',')).filter(|a| !a.is_empty()).collect()
+    let (mut out, mut from, mut types) = (Vec::new(), 0, 0usize);
+    for (i, p) in of.iter().enumerate() {
+        let after = |sign: char| i > 0 && of[i - 1].is(sign);
+        if p.is('<') && (types > 0 || after(':')) {
+            types += 1;
+        } else if p.is('>') && !after('-') {
+            types = types.saturating_sub(1);
+        } else if p.is(',') && types == 0 {
+            out.push(&of[from..i]);
+            from = i + 1;
+        }
+    }
+    out.push(&of[from..]);
+    out.retain(|a| !a.is_empty());
+    out
 }
 
-/// What a literal says that stands alone, in brackets of its own or not.
-fn alone(of: &[Piece]) -> Option<(&str, usize)> {
+/// What a value says that is one literal, or `concat!` of some, in brackets or not.
+fn alone(of: &[Piece]) -> Option<(String, usize)> {
     match of {
-        [Piece::Text { says, line }] => Some((says, *line)),
+        [Piece::Text { says, line }] => Some((says.clone(), *line)),
         [Piece::Group(inner)] => alone(inner),
+        [word, bang, Piece::Group(inner)] if word.named("concat") && bang.is('!') => {
+            let parts: Vec<_> = arguments(inner).into_iter().map(alone).collect::<Option<_>>()?;
+            Some((parts.iter().map(|(says, _)| says.as_str()).collect(), parts.first()?.1))
+        }
+        _ => None,
+    }
+}
+
+/// `zh: ..` or `en: ..`: what is after the colon.
+fn field<'a>(argument: &'a [Piece], name: &str) -> Option<&'a [Piece]> {
+    match argument {
+        [word, colon, value @ ..] if word.named(name) && colon.is(':') => Some(value),
         _ => None,
     }
 }
 
 /// `zh: (..)` or `en: (..)`: what is in its brackets.
 fn of_language<'a>(argument: &'a [Piece], name: &str) -> Option<&'a [Piece]> {
-    match argument {
-        [word, colon, Piece::Group(inner)] if word.named(name) && colon.is(':') => Some(inner),
+    match field(argument, name)? {
+        [Piece::Group(inner)] => Some(inner),
         _ => None,
     }
 }
@@ -237,9 +263,9 @@ impl Scan {
         // What stands between two texts, a comma say, may be nothing in Chinese.
         let blank = |s: &str| s.trim().is_empty();
         match (alone(zh), alone(en)) {
-            (Some((zh, line)), Some((en, _))) if if blank(zh) { en.chars().any(char::is_alphanumeric) } else { blank(en) } => self.wrong.push((line, zh.to_string())),
+            (Some((zh, line)), Some((en, _))) if if blank(&zh) { en.chars().any(char::is_alphanumeric) } else { blank(&en) } => self.wrong.push((line, zh)),
             // A value on one side says something: beside it nothing is no text.
-            (None, Some((nothing, line))) | (Some((nothing, line)), None) if blank(nothing) => self.wrong.push((line, nothing.to_string())),
+            (None, Some((nothing, line))) | (Some((nothing, line)), None) if blank(&nothing) => self.wrong.push((line, nothing)),
             _ => {}
         }
     }
@@ -247,6 +273,12 @@ impl Scan {
     /// The call at the start of `at`, when it makes a text, and how many pieces it is.
     fn call(&mut self, at: &[Piece]) -> Option<usize> {
         let (name, inner, length) = match at {
+            [text, Piece::Group(inner), ..] if text.named("Text") => {
+                let arguments = arguments(inner);
+                let of = |name| arguments.iter().find_map(|a| field(a, name));
+                self.both(of("zh")?, of("en")?);
+                return Some(2);
+            }
             [Piece::Word(name), bang, Piece::Group(inner), ..] if bang.is('!') => (name.as_str(), inner, 3),
             [text, a, b, Piece::Word(name), Piece::Group(inner), ..] if text.named("Text") && a.is(':') && b.is(':') => (name.as_str(), inner, 5),
             _ => return None,
@@ -260,12 +292,9 @@ impl Scan {
                 self.read(&zh[first(zh).len()..], Reader::Chinese);
                 self.read(&en[first(en).len()..], Reader::English);
             }
-            // There are two; more, where one has a comma outside of brackets, as in `::<A, B>`. Which of them it is in is
-            // not looked for: what is between counts as English, so no Chinese hides there.
-            ("tr", 3, [zh, between @ .., en]) | ("new", 5, [zh, between @ .., en]) => {
-                self.both(zh, en);
-                between.iter().for_each(|b| self.read(b, Reader::English));
-            }
+            ("tr", 3, [zh, en]) | ("new", 5, [zh, en]) => self.both(zh, en),
+            // It has two. Read as more, all of it counts as English, so that nothing hides.
+            ("tr", 3, _) => self.read(inner, Reader::English),
             // What follows the two is in the English as well.
             ("trf", 3, [zh, en, values @ ..]) => {
                 self.both(zh, en);
@@ -372,7 +401,10 @@ fn what_the_english_reads_is_told_from_what_the_chinese_does() {
     assert_eq!(lines("trf!(\"保存{}\", \"Save{}\", \"。\");\ntrf!(zh: (\"一{}\", \"。\"), en: (\"one{}\", \"。\"));\na(\"。\")"), [1, 2], "punctuation in the English");
     assert_eq!(lines("trf!(\"一{}\", \"one{}\", '。');\ntrf!(\"一{}\", \"one{}\", '\\u{4e00}');\ntrf!(zh: (\"一{}\", '。'), en: (\"one{}\", '\\''));\n('一', '\\u{9fff}')"), [1, 2], "a character");
     assert_eq!(lines("tr!(name, \"。\");\ntr!(a.name(1, 2), if b { \"one\" } else { \"二\" });\ntr!(\"一\", ONE);\nText::new(NAME, \"二\")"), [1, 2, 4], "one of the two is no string");
-    assert_eq!(lines("tr!(a::<B<u8, u8>>(), \"。\");\ntr!(\"一\", a::<u8, u8>(\"二\"));\ntr!(a::<u8, u8>(), \"one\")"), [1, 2], "a comma outside of brackets");
+    assert_eq!(lines("tr!(a::<B<u8, u8>>(), \"。\");\ntr!(\"一\", a::<u8, u8>(\"二\"));\ntr!(a::<&str, B<()>>::Ok(\"保存\"), \"Save\")"), [1, 2], "a comma between types");
+    assert_eq!(lines("tr!(a < b, \"一\");\ntr!(|a: fn() -> u8, b| 1, \"二\")"), [1, 2], "no types");
+    assert_eq!(lines("tr!(\"保存\", concat!(\"\"));\ntr!(concat!(\" \", \"\"), \"Save\");\ntr!(concat!(\"保\", \"存\"), concat!(\"\", \"Save\"))"), [1, 2], "put together");
+    assert_eq!(lines("Text { zh: \"保存\", en: \"保存\" };\nText { zh: \"保存\", en: \"\" };\nText { en: \"Save\", zh: \"保存\" };\nimpl Text { fn a() { \"一\" } }"), [1, 2, 4], "made of its fields");
     assert_eq!(lines("tr!(\"保存\", (\"\"));\ntr!((\"保存\"), {\" \"});\ntr!((\"\"), \"Save\");\ntr!(name, \"\");\ntr!((\"一\"), (\"one\"))"), [1, 2, 3, 4], "nothing, in brackets");
     assert_eq!(lines("tr!(\"吉\", \"\u{20bb7}\");\ntr!(\"吉\", \"\\u{20bb7}\");\na(\"\u{20bb7}\");\na(\"\u{f900}\")"), [1, 2, 3, 4], "rare Han");
     let spoken = "trf!(zh: (\"一\"), en: (concat!(\"one\")));\nlet label = \"二\";\ntrf!(zh: (\"三\"), en: (\"three\"))";
@@ -388,6 +420,6 @@ fn a_name_may_stand_alone_but_a_text_beside_it_may_not() {
     assert_eq!(lines("names: &[\"一\"],\ndisplay: Text::new(\"一\", \"二\"),"), [2]);
     assert_eq!(lines("names: &[\"一\"],\ntrf!(zh: (\"{}\", \"一\"), en: (\"{}\", \"二\")),\n\"三\""), [2], "a value in the English");
     assert_eq!(lines("names: &[\"一\"],\ntrf!(\"{}\", \"{}\", \"一\"),\n\"二\""), [2], "a value in both");
-    assert_eq!(lines("names: &[\"一\"],\ntr![\"一\", \"二\"],\ntr! { \"一\", \"二\" },\ntr!(name, \"必应\")"), [2, 3, 4]);
+    assert_eq!(lines("names: &[\"一\"],\ntr![\"一\", \"二\"],\ntr! { \"一\", \"二\" },\ntr!(name, \"必应\"),\nText { zh: \"一\", en: \"二\" }"), [2, 3, 4, 5]);
     assert_eq!(lines("names: &[\"一\"],\ndisplay: Text::same(\"一\"),\ndisplay: Text::same(\"TinyImg\"),"), [2]);
 }
