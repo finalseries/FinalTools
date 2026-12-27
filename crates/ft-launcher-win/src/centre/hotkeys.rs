@@ -5,6 +5,7 @@
 
 use ft_common::summon::Hotkey;
 use ft_prefs_core::hotkey::FormError;
+use ft_prefs_core::prefs::{FullscreenWinTap, Prefs};
 use ft_prefs_core::recorder::{Recorder, Refused};
 use ft_prefs_core::table::{Refusal, Row, SaveRefused, Slot, Status, Why};
 
@@ -18,6 +19,8 @@ pub const ID_TAKE_BACK: Id = 164;
 pub const ID_HISTORY: Id = 166;
 pub const ID_HISTORY_DEFAULT: Id = 167;
 pub const ID_COMMANDS: Id = 168;
+pub const ID_WIN_TAP: Id = 169;
+pub const ID_FULLSCREEN_WIN_TAP: Id = 165;
 
 
 /// What the page shows: each slot's row from the table.
@@ -29,11 +32,50 @@ pub struct HotkeysNow {
     pub take_back: bool,
     /// The hook behind it is in: the summon works although its row says another program holds it.
     pub taking: bool,
-    /// The hook was to go in and could not.
+    /// The keyboard hook was to go in and could not.
     pub failed: bool,
+    /// 单按 Win 键呼出 (REQ-440), as the preferences have it.
+    pub win_tap: bool,
+    /// 全屏时单按 Win 键 (REQ-441).
+    pub fullscreen_win_tap: FullscreenWinTap,
+    /// 全屏免打扰: without it 全屏时单按 Win 键 has nothing to say.
+    pub fullscreen_dnd: bool,
+}
+
+/// One setting of the page that is no hotkey, and what it is to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotkeysSwitch {
+    TakeBack(bool),
+    WinTap(bool),
+    FullscreenWinTap(FullscreenWinTap),
+}
+
+impl HotkeysSwitch {
+    /// `prefs` with it changed. The full-screen choice stays as it is unless `prefs` has both of its switches on (REQ-441): one may
+    /// have gone off after the page was drawn.
+    pub fn on(self, prefs: &Prefs) -> Prefs {
+        let mut p = prefs.clone();
+        match self {
+            HotkeysSwitch::TakeBack(on) => p.take_back_summon = on,
+            HotkeysSwitch::WinTap(on) => p.win_tap_summon = on,
+            HotkeysSwitch::FullscreenWinTap(to) if p.win_tap_summon && p.fullscreen_dnd => p.fullscreen_win_tap = to,
+            HotkeysSwitch::FullscreenWinTap(_) => {}
+        }
+        p
+    }
 }
 
 impl HotkeysNow {
+    /// These rows, and every switch as it is at first.
+    pub fn plain(summon: Row, history: Row) -> HotkeysNow {
+        HotkeysNow { summon, history, take_back: false, taking: false, failed: false, win_tap: false, fullscreen_win_tap: FullscreenWinTap::StartMenu, fullscreen_dnd: true }
+    }
+
+    /// Whether 全屏时单按 Win 键 can be changed now (REQ-441).
+    pub fn asks_fullscreen_win_tap(&self) -> bool {
+        self.win_tap && self.fullscreen_dnd
+    }
+
     /// A slot's row; a command row's as the app published it last, and the 新增 row (which has none) as nothing held.
     pub fn row(&self, slot: Slot) -> Row {
         match slot {
@@ -86,8 +128,8 @@ pub struct HotkeysHooks {
     pub apply: fn(HotkeysEdit, Hotkey) -> HotkeysDone,
     /// Page entry, or the window active again on the page: rows the system refused are tried again.
     pub retry: fn() -> Option<HotkeysNow>,
-    /// The 抢回呼出快捷键 switch: saved and in force, or why it is not.
-    pub take_back: fn(bool) -> Result<HotkeysNow, String>,
+    /// A switch of the page: saved and in force, or why it is not.
+    pub switch: fn(HotkeysSwitch) -> Result<HotkeysNow, String>,
 }
 
 /// What a notification on the page means.
@@ -98,6 +140,8 @@ pub enum HotkeysSaid {
     Arm(Slot),
     Default(Slot),
     TakeBack,
+    WinTap,
+    FullscreenWinTap(FullscreenWinTap),
     /// To the 指令快捷键 page.
     ToCommands,
 }
@@ -113,6 +157,15 @@ pub mod text {
     pub const TAKE_BACK: &str = "被其他程序占用时抢回呼出快捷键";
     pub const TAKE_BACK_NOTE: &str = "开启后，即使其他程序也在用这个快捷键，FinalTools 也会先收到它。开启期间会使用系统的键盘钩子，只比对这一个组合，不记录任何按键。前台是以管理员身份运行的程序时可能无效。";
     pub const TAKE_BACK_FAILED: &str = "无法启用抢回功能，呼出快捷键仍按原来的方式工作。";
+    pub const WIN_TAP: &str = "单按 Win 键呼出";
+    pub const WIN_TAP_NOTE: &str = "开启后，单按一下 Win 键就呼出输入窗，不再打开开始菜单；Win+E 等组合照旧，上面的快捷键也照常可用。开始菜单仍可从任务栏的开始按钮打开。前台是以管理员身份运行的程序时可能无效，Win 键照常打开开始菜单。开启期间会使用系统的键盘钩子，只判断是不是单按 Win 键，不记录任何按键。";
+    pub const WIN_TAP_FAILED: &str = "无法启用，Win 键仍打开开始菜单。";
+    pub const FULLSCREEN_WIN_TAP: &str = "全屏时单按 Win 键";
+    /// In the order of [`super::FULLSCREEN_WIN_TAPS`].
+    pub const FULLSCREEN_WIN_TAPS: [&str; 2] = ["打开开始菜单", "不起作用"];
+    pub const FULLSCREEN_WIN_TAP_NOTE: &str = "前台是全屏程序时，全屏免打扰不让 Win 键呼出输入窗，这里决定那时怎样。「单按 Win 键呼出」和「全屏免打扰」都开启时才能修改。全屏程序以管理员身份运行时，选「不起作用」也可能打开开始菜单。";
+    /// REQ-414: the summon's field, with Win alone pressed.
+    pub const WIN_ALONE: &str = "只按了 Win 键，它不能录制为快捷键。想单按 Win 键呼出，请开启下面的「单按 Win 键呼出」。";
     /// The summon's line while another program holds it and the hook takes it back.
     pub fn taken_back(hotkey: &str) -> String {
         format!("{hotkey} 已被其他程序占用，现由 FinalTools 抢回使用。")
@@ -179,10 +232,26 @@ pub fn default_of(slot: Slot) -> Hotkey {
     Hotkey { ctrl: true, alt: true, shift: true, win: false, virtual_key: key }
 }
 
-/// What the recorder's refusal says on the slot's line: modifiers only, a form refusal (which carries the combination
-/// as pressed, so the text names the key the person pressed), or two main keys. Nothing else is refused (S1).
-pub fn refused_text(r: Refused) -> String {
+/// The options of 全屏时单按 Win 键, as they stand.
+pub const FULLSCREEN_WIN_TAPS: [FullscreenWinTap; 2] = [FullscreenWinTap::StartMenu, FullscreenWinTap::Nothing];
+
+/// Whether the keys a recording field got are a tap of the Win key, after one more key message: `vk` went down or up. The hook, which
+/// sees also a main key that another program registered and that never comes here, puts [`crate::wintap::MASK`] in before the
+/// release of a tap, and of nothing else; so it comes here before that release, and any key-down after it is of another press.
+pub fn win_alone(before: bool, vk: usize, down: bool) -> bool {
+    if down {
+        vk == usize::from(crate::wintap::MASK)
+    } else {
+        before
+    }
+}
+
+/// What the recorder's refusal says on the slot's line: modifiers only (`win_alone`, for the summon: that has a switch of its own,
+/// REQ-414), a form refusal (which carries the combination as pressed, so the text names the key the person pressed), or two main
+/// keys. Nothing else is refused (S1).
+pub fn refused_text(slot: Slot, r: Refused, win_alone: bool) -> String {
     match r {
+        Refused::ModifiersOnly if win_alone && slot == Slot::Summon => text::WIN_ALONE.to_string(),
         Refused::ModifiersOnly => text::MODIFIERS_ONLY.to_string(),
         Refused::Form { error, pressed } => form_text(error, pressed),
         Refused::TwoMainKeys => text::TWO_MAIN_KEYS.to_string(),
@@ -259,6 +328,8 @@ pub fn said(event: &Event) -> HotkeysSaid {
         Event::Click(ID_HISTORY) => HotkeysSaid::Arm(Slot::History),
         Event::Click(ID_SUMMON_DEFAULT) => HotkeysSaid::Default(Slot::Summon),
         Event::Click(ID_TAKE_BACK) => HotkeysSaid::TakeBack,
+        Event::Click(ID_WIN_TAP) => HotkeysSaid::WinTap,
+        Event::Choose(ID_FULLSCREEN_WIN_TAP, at) => FULLSCREEN_WIN_TAPS.get(*at).map_or(HotkeysSaid::Nothing, |to| HotkeysSaid::FullscreenWinTap(*to)),
         Event::Click(ID_COMMANDS) => HotkeysSaid::ToCommands,
         Event::Click(ID_HISTORY_DEFAULT) => HotkeysSaid::Default(Slot::History),
         _ => HotkeysSaid::Nothing,
@@ -284,6 +355,14 @@ pub fn items(now: &HotkeysNow, recording: Option<Slot>, said: Option<(Slot, &str
             if now.take_back && now.failed {
                 out.push(kit::warn(text::TAKE_BACK_FAILED));
             }
+            out.push(kit::switch(ID_WIN_TAP, text::WIN_TAP, now.win_tap));
+            out.push(kit::note(text::WIN_TAP_NOTE));
+            if now.win_tap && now.failed {
+                out.push(kit::warn(text::WIN_TAP_FAILED));
+            }
+            let chosen = FULLSCREEN_WIN_TAPS.iter().position(|t| *t == now.fullscreen_win_tap);
+            out.push(kit::choice_if(ID_FULLSCREEN_WIN_TAP, text::FULLSCREEN_WIN_TAP, &text::FULLSCREEN_WIN_TAPS, chosen, now.asks_fullscreen_win_tap()));
+            out.push(kit::note(text::FULLSCREEN_WIN_TAP_NOTE));
         }
     }
     out.push(Item::Gap);
@@ -328,19 +407,19 @@ mod tests {
     #[test]
     fn refused_text_says_each_recorder_refusal() {
         assert_eq!(
-            refused_text(Refused::ModifiersOnly),
+            refused_text(Slot::Summon, Refused::ModifiersOnly, false),
             "只按了修饰键。请再按一个主键，例如 Ctrl+Alt+K。若已按了主键仍看到这句，该组合可能已被系统或其他程序占用。"
         );
-        assert_eq!(refused_text(Refused::TwoMainKeys), "只能有一个主键。");
+        assert_eq!(refused_text(Slot::Summon, Refused::TwoMainKeys, false), "只能有一个主键。");
         let bare_k = Hotkey { ctrl: false, alt: false, shift: false, win: false, virtual_key: 0x4B };
         assert_eq!(
-            refused_text(Refused::Form { error: FormError::NoModifier, pressed: bare_k }),
+            refused_text(Slot::Summon, Refused::Form { error: FormError::NoModifier, pressed: bare_k }, false),
             "「K」需要配合 Ctrl、Alt、Shift 或 Win 使用；只有 F1～F24（F12 除外）可以单独使用。"
         );
         let f12 = Hotkey { virtual_key: 0x7B, ..bare_k };
-        assert_eq!(refused_text(Refused::Form { error: FormError::F12Alone, pressed: f12 }), "F12 保留给调试器，不能单独使用。");
+        assert_eq!(refused_text(Slot::Summon, Refused::Form { error: FormError::F12Alone, pressed: f12 }, false), "F12 保留给调试器，不能单独使用。");
         for e in [FormError::NotAKey, FormError::ModifierAsMainKey] {
-            assert_eq!(refused_text(Refused::Form { error: e, pressed: bare_k }), "这个按键不能用作快捷键。");
+            assert_eq!(refused_text(Slot::Summon, Refused::Form { error: e, pressed: bare_k }, false), "这个按键不能用作快捷键。");
         }
     }
 
@@ -402,7 +481,7 @@ mod tests {
     fn a_summon_taken_back_is_said_on_its_line() {
         let page = |take_back, taking, failed, said: Option<(Slot, &str)>| {
             let mut out = Vec::new();
-            items(&HotkeysNow { summon: unavailable(Why::Taken), history: held(), take_back, taking, failed }, None, said, &mut out);
+            items(&HotkeysNow { take_back, taking, failed, ..HotkeysNow::plain(unavailable(Why::Taken), held()) }, None, said, &mut out);
             out
         };
         let name = crate::hotkeys::text(K);
@@ -419,6 +498,67 @@ mod tests {
         }
         assert!(page(true, true, false, Some((Slot::Summon, "x"))).contains(&kit::warn("x")), "a refusal said now comes first");
         assert_eq!(said(&Event::Click(ID_TAKE_BACK)), HotkeysSaid::TakeBack);
+    }
+
+    /// REQ-414: only the summon's field names the switch for Win alone.
+    #[test]
+    fn win_alone_names_the_switch_on_the_summons_field_only() {
+        assert_eq!(refused_text(Slot::Summon, Refused::ModifiersOnly, true), text::WIN_ALONE);
+        assert!(text::WIN_ALONE.contains(text::WIN_TAP));
+        assert_eq!(refused_text(Slot::History, Refused::ModifiersOnly, true), text::MODIFIERS_ONLY);
+        assert_eq!(refused_text(Slot::Summon, Refused::TwoMainKeys, true), text::TWO_MAIN_KEYS);
+    }
+
+    /// Each press is judged by its own keys: a combination whose main key another program holds (only Win comes here), a tap right
+    /// after it, and the combination once more.
+    #[test]
+    fn win_alone_is_told_by_the_key_the_hook_put_in() {
+        let (win, mask) = (0x5B, usize::from(crate::wintap::MASK));
+        let taken = [(win, true), (win, false)];
+        let tap = [(win, true), (mask, true), (mask, false), (win, false)];
+        let mut alone = false;
+        for (keys, is) in [(&taken[..], false), (&tap[..], true), (&taken[..], false), (&tap[..], true), (&tap[..], true)] {
+            for &(vk, down) in keys {
+                alone = win_alone(alone, vk, down);
+            }
+            assert_eq!(alone, is, "{keys:?}");
+        }
+    }
+
+    /// REQ-440, REQ-441: the switch, what is said when the hook is not in, and the choice, which can be changed only while
+    /// both switches are on and shows its value all the same.
+    #[test]
+    fn the_win_key_has_a_switch_and_a_choice_for_full_screen() {
+        let page = |now: HotkeysNow| {
+            let mut out = Vec::new();
+            items(&now, None, None, &mut out);
+            out
+        };
+        for (win_tap, fullscreen_dnd, failed) in [(false, false, false), (false, true, true), (true, false, false), (true, true, true)] {
+            for (at, to) in FULLSCREEN_WIN_TAPS.into_iter().enumerate() {
+                let out = page(HotkeysNow { win_tap, fullscreen_dnd, failed, fullscreen_win_tap: to, ..HotkeysNow::plain(held(), held()) });
+                assert!(out.contains(&kit::switch(ID_WIN_TAP, text::WIN_TAP, win_tap)));
+                assert!(out.contains(&kit::choice_if(ID_FULLSCREEN_WIN_TAP, text::FULLSCREEN_WIN_TAP, &text::FULLSCREEN_WIN_TAPS, Some(at), win_tap && fullscreen_dnd)));
+                assert_eq!(out.contains(&kit::warn(text::WIN_TAP_FAILED)), win_tap && failed);
+                assert!(!out.contains(&kit::warn(text::TAKE_BACK_FAILED)), "the other switch is off");
+                assert_eq!(said(&Event::Choose(ID_FULLSCREEN_WIN_TAP, at)), HotkeysSaid::FullscreenWinTap(to));
+            }
+        }
+        assert_eq!(said(&Event::Click(ID_WIN_TAP)), HotkeysSaid::WinTap);
+        assert_eq!(said(&Event::Choose(ID_FULLSCREEN_WIN_TAP, 2)), HotkeysSaid::Nothing);
+    }
+
+    /// Each switch changes its own setting alone.
+    #[test]
+    fn a_switch_changes_one_setting() {
+        let d = Prefs::default();
+        assert_eq!(HotkeysSwitch::TakeBack(true).on(&d), Prefs { take_back_summon: true, ..d.clone() });
+        assert_eq!(HotkeysSwitch::WinTap(true).on(&d), Prefs { win_tap_summon: true, ..d.clone() });
+        for (win_tap_summon, fullscreen_dnd) in [(false, false), (false, true), (true, false), (true, true)] {
+            let p = Prefs { win_tap_summon, fullscreen_dnd, ..d.clone() };
+            let to = if win_tap_summon && fullscreen_dnd { FullscreenWinTap::Nothing } else { p.fullscreen_win_tap };
+            assert_eq!(HotkeysSwitch::FullscreenWinTap(FullscreenWinTap::Nothing).on(&p), Prefs { fullscreen_win_tap: to, ..p });
+        }
     }
 
     /// The release build's 恢复默认 targets are Alt+Space and Alt+Shift+V (R13). Listed (`--list`), not run, by `release-proof-pr5.ps1`.

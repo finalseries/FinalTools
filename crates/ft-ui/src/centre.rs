@@ -164,7 +164,7 @@ pub enum Item {
     Gap,
     Switch { id: Id, label: String, on: bool, enabled: bool },
     /// One of a few options, all shown.
-    Choice { id: Id, label: String, options: Vec<Opt>, selected: Option<usize> },
+    Choice { id: Id, label: String, options: Vec<Opt>, selected: Option<usize>, enabled: bool },
     /// A one-line text field. The window puts `value` in it when it is made and whenever `epoch` changes; what the
     /// person types in between stays (the host hears it as [`Event::Typed`]). `hint` stands beside it. `limit` is
     /// the field's length in UTF-16 units: an insertion past it is refused whole and told as [`Event::Cut`].
@@ -1399,12 +1399,14 @@ impl Centre {
     }
 
     /// The options of a choice, on a card.
-    fn options(&self, id: Id, options: &[Opt], selected: Option<usize>, together: bool, look: &Look) -> AnyElement {
+    fn options(&self, id: Id, options: &[Opt], selected: Option<usize>, enabled: bool, together: bool, look: &Look) -> AnyElement {
         let t = look.t;
         let pills = options.iter().enumerate().map(|(i, o)| {
             let host = self.host.clone();
             let chosen = selected == Some(i);
-            option(("ft-choice", (id as usize) << 8 | i), look, chosen, move |_| host.event(Event::Choose(id, i)))
+            let named = ("ft-choice", (id as usize) << 8 | i);
+            if enabled { option(named, look, chosen, move |_| host.event(Event::Choose(id, i))) } else { div().id(named).opacity(0.5) }
+                .debug_selector(move || format!("ft-option-{id}-{i}"))
                 .h(px(if together { CONTROL - 6.0 } else { CONTROL }))
                 .flex_none()
                 .flex()
@@ -1417,7 +1419,7 @@ impl Centre {
                 .border_1()
                 .border_color(if together { gpui::transparent_black() } else { t.edge })
                 .when(chosen, |d| d.accented(&t).text_color(look.on_accent))
-                .when(!chosen, |d| d.text_color(t.text).hover(|s| glass::lit(s, &t, look.hover)))
+                .when(!chosen, |d| d.text_color(t.text).when(enabled, |d| d.hover(|s| glass::lit(s, &t, look.hover))))
                 .children(o.swatch.map(|(r, g, b)| {
                     // The chosen one lies on a pill of its own colour: a ring with a dot in it.
                     div()
@@ -1514,9 +1516,10 @@ impl Centre {
                     flat(div()).child(name(label)).children(buttons).child(track).into_any_element()
                 })
             }
-            Some(Item::Choice { id, label, options, selected }) => {
+            Some(Item::Choice { id, label, options, selected, enabled }) => {
                 let together = in_one_capsule(options);
-                let made = self.options(*id, options, *selected, together, look);
+                let made = self.options(*id, options, *selected, *enabled, together, look);
+                let name = |label: &str| name(label).when(!enabled, |d| d.text_color(t.disabled));
                 Some(if together {
                     flat(div()).when(!label.is_empty(), |d| d.child(name(label))).when(label.is_empty(), |d| d.justify_start()).children(buttons).child(made).into_any_element()
                 } else {
@@ -2055,8 +2058,10 @@ mod tests {
         visit: Cell<u32>,
         found: Cell<bool>,
         on: Cell<bool>,
-        /// The switch cannot be switched now.
+        /// The switch cannot be switched, and nothing chosen, now.
         fixed: Cell<bool>,
+        /// The card has a choice as well.
+        asks: Cell<bool>,
         focus: Cell<Option<(Id, u32)>>,
         /// More pages, and more settings on the card, than any window shows.
         long: Cell<bool>,
@@ -2069,6 +2074,7 @@ mod tests {
     const FIELD: Id = 8;
     const CANCEL: Id = 9;
     const OK: Id = 10;
+    const ASK: Id = 11;
 
     impl CentreHost for Pages {
         fn scene(&self) -> Rc<Scene> {
@@ -2091,6 +2097,9 @@ mod tests {
                 Item::Buttons(vec![Button::new(CANCEL, "取消"), Button { strong: self.strong.get(), ..Button::new(OK, "移除") }]),
             ];
             items.splice(1..1, more);
+            if self.asks.get() {
+                items.insert(1, Item::Choice { id: ASK, label: "选择".to_string(), options: ["甲", "乙"].map(Opt::plain).to_vec(), selected: Some(1), enabled: !self.fixed.get() });
+            }
             Rc::new(Scene { chip: "设置".to_string(), search: "搜索".to_string(), home: Some("管理中心".to_string()), in_settings: true, nav, page: self.visit.get(), title: "页".to_string(), items, focus: self.focus.get(), ..Scene::default() })
         }
 
@@ -2194,6 +2203,23 @@ mod tests {
         redraw(&view, &mut cx);
         click(&mut cx, "ft-item-7");
         enter(&mut cx);
+        assert_eq!(host.told(), []);
+    }
+
+    /// The same for a choice, whichever of its options is chosen.
+    #[gpui::test]
+    fn a_choice_that_is_not_enabled_does_nothing(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = shown(cx);
+        host.asks.set(true);
+        redraw(&view, &mut cx);
+        click(&mut cx, "ft-option-11-0");
+        assert_eq!(host.told(), [Event::Choose(ASK, 0)]);
+        host.fixed.set(true);
+        redraw(&view, &mut cx);
+        for option in ["ft-option-11-0", "ft-option-11-1"] {
+            click(&mut cx, option);
+            enter(&mut cx);
+        }
         assert_eq!(host.told(), []);
     }
 

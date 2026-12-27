@@ -277,8 +277,8 @@ struct App {
     engine_start: Option<EngineStart>,
     store: Store,
     screenshot: shot_settings::FileSettings,
-    /// 抢回呼出快捷键: the keyboard hook, while the switch is on.
-    take_back: Option<crate::takeback::TakeBack>,
+    /// 抢回呼出快捷键 and 单按 Win 键呼出: the keyboard hook, while one of them is on or a hotkey field records.
+    key_hook: Option<crate::takeback::KeyHook>,
     monitors: Monitors,
     gate: Box<dyn SummonGate>,
     settings_link: SettingsLink,
@@ -387,7 +387,9 @@ thread_local! {
     /// The rows as last read, for the hub's answer while the app state is in use.
     static LAST_HOTKEYS: Cell<Option<settings::HotkeysNow>> = const { Cell::new(None) };
     /// The take-back hook was wanted and could not be put in.
-    static TAKE_BACK_FAILED: Cell<bool> = const { Cell::new(false) };
+    static KEY_HOOK_FAILED: Cell<bool> = const { Cell::new(false) };
+    /// A hotkey field records, as [`key_hook_recording`] heard last.
+    static RECORDS: Cell<bool> = const { Cell::new(false) };
     /// The launcher's window is gone: this thread's message loop is to end.
     static ENDS: Cell<bool> = const { Cell::new(false) };
     /// Approval bytes off the observed rule that were logged already, so one value is logged once, not at every read.
@@ -729,7 +731,7 @@ pub fn run(opts: Options) -> i32 {
         clip: clip_settings,
         engine_start: None,
         screenshot: shot_settings::FileSettings::load(store.dir()),
-        take_back: None,
+        key_hook: None,
         store,
         monitors,
         gate: opts.gate,
@@ -809,7 +811,7 @@ pub fn run(opts: Options) -> i32 {
     crate::tray_icon::make_now();
     settings::install_general(settings::GeneralHooks { current: general_current, apply: general_apply });
     settings::install_appearance(settings::AppearanceHooks { current: appearance_current, apply: appearance_apply });
-    settings::install_hotkeys(settings::HotkeysHooks { current: hotkeys_current, apply: hotkeys_apply, retry: hotkeys_retry, take_back: take_back_apply });
+    settings::install_hotkeys(settings::HotkeysHooks { current: hotkeys_current, apply: hotkeys_apply, retry: hotkeys_retry, switch: hotkeys_switch });
     settings::install_commands(settings::CommandsHooks { current: commands_current, apply: commands_apply, live: commands_live });
     settings::install_row_icons(icon_source);
     // PR 6: the 免打扰 page (REQ-420 to REQ-422); its menu's candidates come from the windows open now.
@@ -1629,7 +1631,7 @@ fn finish_close() {
     // before the windows. WM_DESTROY closes it again, which does nothing more.
     crate::guard::close();
     // The keyboard hook goes with it.
-    drop(with(|a| a.take_back.take()));
+    drop(with(|a| a.key_hook.take()));
     with(|a| a.plugins.end_all());
     // PR B: the person's 退出 installs a downloaded update as FinalTools exits (decision 20); then a download under
     // way is stopped and its partial file removed before the windows go.
@@ -3663,9 +3665,9 @@ fn announce(slot: HotkeySlot, row: table::Row) {
             // The summon always wins an equal pair, so its row is held or taken.
             let ok = matches!(status, RowStatus::Registered(_));
             log(&format!("hotkey {name} registered: {ok}"));
-            take_back_follow();
+            key_hook_follow();
             // Taken back from the program that holds it: it works, so nothing is said.
-            dispatch(Event::HotkeyRegistered { ok: ok || with(|a| a.take_back.is_some()).unwrap_or(false) });
+            dispatch(Event::HotkeyRegistered { ok: ok || with(|a| taking(a)).unwrap_or(false) });
         }
         (HotkeySlot::History, RowStatus::Unavailable(Why::Form(e))) => {
             log(&format!("history hotkey {name} cannot be registered ({e:?}); not registered"));
@@ -3765,8 +3767,11 @@ fn hotkeys_current() -> Option<settings::HotkeysNow> {
         summon: a.table.row(HotkeySlot::Summon),
         history: a.table.row(HotkeySlot::History),
         take_back: a.prefs.take_back_summon,
-        taking: a.take_back.is_some(),
-        failed: TAKE_BACK_FAILED.get(),
+        taking: taking(a),
+        failed: KEY_HOOK_FAILED.get(),
+        win_tap: a.prefs.win_tap_summon,
+        fullscreen_win_tap: a.prefs.fullscreen_win_tap,
+        fullscreen_dnd: a.prefs.fullscreen_dnd,
     })?;
     LAST_HOTKEYS.with(|l| l.set(Some(now)));
     Some(now)
@@ -3777,7 +3782,7 @@ fn hotkeys_current() -> Option<settings::HotkeysNow> {
 fn hotkeys_or_last(base: Hotkey) -> settings::HotkeysNow {
     hotkeys_current().or_else(|| LAST_HOTKEYS.with(|l| l.get())).unwrap_or_else(|| {
         let row = table::Row { stored: base, status: RowStatus::Unavailable(Why::Taken) };
-        settings::HotkeysNow { summon: row, history: row, take_back: false, taking: false, failed: false }
+        settings::HotkeysNow::plain(row, row)
     })
 }
 
@@ -4191,13 +4196,13 @@ fn without_save(effects: Vec<Effect>) -> impl Iterator<Item = Effect> {
 }
 
 /// PR 6: one evaluation after a change of the table or of the two settings (not posted).
-fn guard_evaluate(why: &str) {
-    guard_run(why);
+fn guard_evaluate(why: &str) -> Option<ft_prefs_core::dnd::Block> {
+    guard_run(why)
 }
 
 /// PR 6: one evaluation, its log line, and one notice for each row lost while it was handed over: a posted WM_GUARD,
-/// or the evaluation that follows a change.
-fn guard_run(why: &str) {
+/// or the evaluation that follows a change. What the program in front asks for; `None`: that could not be told.
+fn guard_run(why: &str) -> Option<ft_prefs_core::dnd::Block> {
     let h = handles();
     let Some(done) = with(|a| crate::guard::evaluate(&a.prefs, &mut a.table, &mut crate::hotkeys::System { hwnd: h.hwnd })).flatten() else {
         // The app state or the guard is in use (this runs inside a nested loop of a `with`): nothing was evaluated.
@@ -4205,21 +4210,23 @@ fn guard_run(why: &str) {
         // here: it would run in the same loop (R4).
         crate::guard::not_evaluated();
         log(&format!("guard: {why}: not evaluated (state in use)"));
-        return;
+        return None;
     };
     // Test builds only (finding 15): every evaluation that ran counts, changed or not, so a desktop test sees a
     // trigger even when no row changed (no log line is written then).
     #[cfg(feature = "desktop-tests")]
     GUARD_RUNS.with(|c| c.set(c.get() + 1));
+    let mut blocks = None;
     if let ft_prefs_core::dnd::Evaluated::Done { block, reconciled } = &done {
+        blocks = Some(*block);
         // Every change of the summon's row is followed by an evaluation.
-        take_back_follow();
-        take_back_aim(*block);
+        key_hook_follow();
+        key_hook_aim(*block);
         for (slot, e) in &reconciled.lost {
             log(&format!("hotkeys: {} lost on return ({why}): error {}", slot_name(*slot), e.code));
             // Cause-neutral (B12): the refusal says nothing about who holds the combination. Not through
             // `announce`, whose HotkeyRegistered notices say another program took it.
-            let back = *slot == HotkeySlot::Summon && with(|a| a.take_back.is_some()).unwrap_or(false);
+            let back = *slot == HotkeySlot::Summon && with(|a| taking(a)).unwrap_or(false);
             if let Some(row) = with(|a| a.table.row(*slot)).filter(|_| !back) {
                 hold_or_show_linked(&lost_text(row.stored));
             }
@@ -4231,7 +4238,7 @@ fn guard_run(why: &str) {
             && reconciled.yield_failed.is_empty();
         if quiet {
             // Cost: an evaluation that changed nothing writes nothing (no log line while typing or dragging).
-            return;
+            return blocks;
         }
         if let Some(now) = hotkeys_current() {
             settings::hotkeys_changed(&now);
@@ -4239,65 +4246,104 @@ fn guard_run(why: &str) {
     }
     log(&format!("guard: {why}: {done:?}"));
     write_test_state();
+    blocks
+}
+
+/// The hook takes the summon's combination back now: it works although another program holds it.
+fn taking(a: &App) -> bool {
+    a.key_hook.as_ref().is_some_and(|h| h.takes)
 }
 
 /// 抢回呼出快捷键: the hook takes the summon's combination while the program in front leaves it to us (REQ-420, REQ-422);
 /// while it does not, the key is that program's, as for a yielded row.
-fn take_back_aim(block: ft_prefs_core::dnd::Block) {
+fn key_hook_aim(block: ft_prefs_core::dnd::Block) {
     with(|a| {
         let hk = a.table.row(HotkeySlot::Summon).stored;
-        if let Some(t) = &mut a.take_back {
-            t.want(Some(hk).filter(|hk| !block.blocks(HotkeySlot::Summon.class()) && ft_prefs_core::hotkey::form(*hk).is_ok()));
+        if let Some(h) = &mut a.key_hook {
+            h.want(Some(hk).filter(|hk| h.takes && !block.blocks(HotkeySlot::Summon.class()) && ft_prefs_core::hotkey::form(*hk).is_ok()));
         }
     });
 }
 
-/// The hook in or out: in while the switch is on and the summon's combination is ours or another program's. Ours too: a
-/// program that takes it by a hook of its own leaves the registration here as it is. Which combination it takes is the next
-/// evaluation's to say.
-fn take_back_follow() {
-    let Some((on, has)) = with(|a| {
-        // Refused for any other cause, the row keeps its notice and the hook stays out.
+/// The hook in or out. It takes the summon back while that switch is on and the summon's combination is ours or another
+/// program's. Ours too: a program that takes it by a hook of its own leaves the registration here as it is. It is in for the Win
+/// key as well, while that switch is on or a hotkey field records. When it is to take the combination is the next evaluation's
+/// to say, that it is not to any more is settled here at once; a tap of the Win key is kept over every program, and [`win_tapped`] asks which it is, so that is settled here as well.
+fn key_hook_follow() {
+    key_hook_in_or_out();
+    with(|a| {
+        if let Some(h) = &mut a.key_hook {
+            if !h.takes {
+                // In for the Win key alone: the combination is its holder's again.
+                h.want(None);
+            }
+            h.keep_taps(crate::takeback::Taps::when(RECORDS.get(), a.prefs.win_tap_summon));
+        }
+    });
+}
+
+fn key_hook_in_or_out() {
+    let Some((takes, on, has)) = with(|a| {
+        // Refused for any other cause, the row keeps its notice and is not taken back.
         let taken = a.table.refusal(HotkeySlot::Summon).is_some_and(|e| e.code == windows::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED.0);
         let ours = matches!(a.table.row(HotkeySlot::Summon).status, RowStatus::Registered(_));
-        (a.prefs.take_back_summon && (ours || taken), a.take_back.is_some())
+        let takes = a.prefs.take_back_summon && (ours || taken);
+        if let Some(h) = &mut a.key_hook {
+            h.takes = takes;
+        }
+        (takes, takes || a.prefs.win_tap_summon || RECORDS.get(), a.key_hook.is_some())
     }) else {
         return;
     };
     if !on {
-        TAKE_BACK_FAILED.set(false);
+        KEY_HOOK_FAILED.set(false);
     }
     // One that could not be put in is not tried at every evaluation.
-    if on == has || TAKE_BACK_FAILED.get() {
+    if on == has || KEY_HOOK_FAILED.get() {
         return;
     }
     let hook = if on {
-        match crate::takeback::TakeBack::start(handles().hwnd) {
-            Ok(t) => Some(t),
+        match crate::takeback::KeyHook::start(handles().hwnd) {
+            Ok(mut h) => {
+                h.takes = takes;
+                Some(h)
+            }
             Err(e) => {
-                log(&format!("hotkeys: the take-back hook could not be put in ({e})"));
-                TAKE_BACK_FAILED.set(true);
+                log(&format!("hotkeys: the keyboard hook could not be put in ({e})"));
+                KEY_HOOK_FAILED.set(true);
                 return;
             }
         }
     } else {
         None
     };
-    log(&format!("hotkeys: take back the summon hotkey {}", if on { "on" } else { "off" }));
+    log(&format!("hotkeys: the keyboard hook is {}", if on { "in" } else { "out" }));
     // The old hook's thread ends outside the borrow.
-    let old = with(|a| std::mem::replace(&mut a.take_back, hook));
+    let old = with(|a| std::mem::replace(&mut a.key_hook, hook));
     drop(old);
 }
 
-/// The switch on the 快捷键 page: saved on the preferences as accepted, once more on newer ones after a stale save, as
+/// A hotkey field begins to record, or is done, its last key-ups included: meanwhile a tap of Win does not open Start, which
+/// would take the foreground and end the recording before the field could answer (REQ-414).
+fn key_hook_recording(on: bool) {
+    if RECORDS.replace(on) == on {
+        return;
+    }
+    key_hook_follow();
+    if !on {
+        guard_evaluate("recording ended");
+    }
+}
+
+/// A switch or choice of the 快捷键 page: saved on the preferences as accepted, once more on newer ones after a stale save, as
 /// 详细日志 is; then the hook follows.
-fn take_back_apply(on: bool) -> Result<settings::HotkeysNow, String> {
+fn hotkeys_switch(edit: settings::HotkeysSwitch) -> Result<settings::HotkeysNow, String> {
     let not_saved = || settings::general::text::NOT_SAVED.to_string();
     let mut seen = with(|a| a.store.accepted(Group::Preferences)).ok_or_else(not_saved)?;
     drain_mailboxes();
     for attempt in 0..2 {
         let saved = with(|a| {
-            let p = Prefs { take_back_summon: on, ..a.prefs.clone() };
+            let p = edit.on(&a.prefs);
             a.store.save_unless_accepted_since(ft_prefs_core::groups::Value::Preferences(p.clone()), seen).map(|()| a.prefs = p)
         })
         .ok_or_else(not_saved)?;
@@ -4317,16 +4363,23 @@ fn take_back_apply(on: bool) -> Result<settings::HotkeysNow, String> {
             }
         }
     }
-    guard_evaluate("take back changed");
+    // The person asks again: a hook that could not be put in is tried once more.
+    KEY_HOOK_FAILED.set(false);
+    // At once, also when the program in front cannot be told now.
+    key_hook_follow();
+    guard_evaluate("hotkey switch changed");
     write_test_state();
     hotkeys_current().ok_or_else(not_saved)
 }
 
 /// [`crate::takeback::WM_TAKEN`]: the hook kept a press. A key of ours goes round through the system first, so that the
-/// window may take the foreground (`takeback.rs`).
-fn relay_taken() {
+/// window may take the foreground (`takeback.rs`). `tap`: it was a tap of the Win key, kept then.
+fn relay_taken(tap: Option<Instant>) {
     use crate::takeback::{press, Relay};
-    match with(|a| a.take_back.as_mut().map_or(Relay::None, |t| t.relay())) {
+    let relay = with(|a| {
+        a.key_hook.as_mut().map_or(Relay::None, |t| t.relay(tap))
+    });
+    match relay {
         // Outside the borrow: the system asks the hooks before this returns.
         Some(Relay::Press(vk)) if !press(vk) => relayed(),
         Some(Relay::None) => on_taken(),
@@ -4336,25 +4389,44 @@ fn relay_taken() {
 
 /// The key came round, or did not: the modifiers were up already, or the time ran out.
 fn relayed() {
-    if with(|a| a.take_back.as_mut().is_some_and(|t| t.relayed())) == Some(true) {
+    if with(|a| a.key_hook.as_mut().is_some_and(|t| t.relayed())) == Some(true) {
         on_taken();
     }
 }
 
-/// The take-back hook kept a press of the summon's combination from the program in front. From here it is what the summon's WM_HOTKEY is: the same refusals, the
-/// recorder first, then the summon.
+/// The hook kept a press of the summon's combination from the program in front, or a tap of the Win key from the system. From here
+/// it is what the summon's WM_HOTKEY is: the same refusals, the recorder first, then the summon.
 fn on_taken() {
     if summon_refused_by_dialog("the summon hotkey") {
         return;
     }
+    let Some((kept, wanted)) = with(|a| {
+        let kept = a.key_hook.as_mut().map(|h| h.take_kept()).unwrap_or_default();
+        (kept, kept.wanted(taking(a), a.prefs.win_tap_summon))
+    }) else {
+        return;
+    };
+    // The hook may still be in though the switch a press was kept for went off on the way. A tap goes back to the system, before
+    // the combination that came after it.
+    if let Some(at) = kept.tap.filter(|_| wanted.tap.is_none()) {
+        win_tapped(at);
+    }
+    if wanted == crate::wintap::Kept::default() {
+        log("hotkeys: a kept press dropped: switched off on its way");
+        return;
+    }
     let Some((pressed, checked)) = with(|a| {
-        let checked = a.take_back.is_some().then(|| crate::guard::taken(&a.prefs, HotkeySlot::Summon));
+        let checked = a.key_hook.is_some().then(|| crate::guard::taken(&a.prefs, HotkeySlot::Summon));
         (a.table.row(HotkeySlot::Summon).stored, checked)
     }) else {
         return;
     };
     if !matches!(checked, Some(ft_prefs_core::dnd::Press::Deliver(_))) {
-        log(&format!("hotkeys: taken back {} dropped ({checked:?})", hotkey_text(pressed)));
+        log(&format!("hotkeys: {} dropped ({checked:?})", if wanted.tap.is_some() { "a tap of the Win key".to_string() } else { format!("taken back {}", hotkey_text(pressed)) }));
+        if let Some(at) = wanted.tap.filter(|_| checked == Some(ft_prefs_core::dnd::Press::Blocked)) {
+            // Another program came to the front on the way.
+            win_tapped(at);
+        }
         return;
     }
     let to = press_goes_to(settings::recording(), nested_loop_running(handles().hwnd));
@@ -4362,6 +4434,28 @@ fn on_taken() {
         return;
     }
     summon_by(HotkeySlot::Summon);
+}
+
+/// The hook kept a tap of the Win key from the system. What becomes of it is asked now, not taken from the last evaluation: a
+/// program may have come to the front, or changed its size, with none since (REQ-440, REQ-441). `at`: when the hook kept it.
+fn win_tapped(at: Instant) {
+    use crate::wintap::Tap;
+    if settings::swallowing() {
+        // The field's (REQ-414), which knows a tap by the keys it gets.
+        return;
+    }
+    let Some(block) = guard_evaluate("a tap of the Win key") else {
+        log("hotkeys: a tap of the Win key dropped: the program in front could not be told");
+        return;
+    };
+    // Switched off, or on its way out, since the hook kept it: the system's again. `KeyHook` may be gone by now, but its thread
+    // keeps the hook in for longer than a tap may be given back, and so still minds the Win key the person may hold.
+    let tap = with(|a| crate::wintap::becomes(a.prefs.win_tap_summon && a.key_hook.is_some(), a.prefs.fullscreen_win_tap, block));
+    match tap {
+        Some(Tap::Start) => crate::takeback::give_tap(at),
+        Some(Tap::Summon) => relay_taken(Some(at)),
+        Some(Tap::Nothing) | None => {}
+    }
 }
 
 /// PR 6: a row that could not be registered again when the foreground let it go (`Why::Lost`).
@@ -6452,8 +6546,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             gui::message_taken();
             if wp.0 == crate::takeback::STRAYED {
                 relayed();
+            } else if wp.0 == crate::takeback::TAPPED {
+                win_tapped(crate::takeback::tapped_at(lp));
             } else {
-                relay_taken();
+                relay_taken(None);
             }
             Some(LRESULT(0))
         }
@@ -6751,7 +6847,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             shot::stop();
             shot_settings::stop();
             crate::guard::close();
-            drop(with(|a| a.take_back.take()));
+            drop(with(|a| a.key_hook.take()));
             update::stop();
             plugins::stop();
             ENDS.with(|e| e.set(true));
