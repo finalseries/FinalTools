@@ -154,9 +154,13 @@ fn chosen_differently(base: &[Line], local: &[Line], site: &[Line]) -> HashMap<L
             kept.len() > 1 && mark.is_some() && kept.iter().all(|id| side[id] == mark)
         };
         let within = |a: &[LineId], b: &[LineId]| a.iter().all(|id| b.contains(id));
-        let agreed = l == s
-            || (within(&l, &s) && open(&s, &sides[1]))
-            || (within(&s, &l) && open(&l, &sides[0]));
+        let agreed = match (open(&l, &sides[0]), open(&s, &sides[1])) {
+            // Neither chose yet: what one deleted goes, as other lines do. But not all of them, one side's by the other.
+            (true, true) => l.iter().any(|id| s.contains(id)),
+            (true, false) => within(&s, &l),
+            (false, true) => within(&l, &s),
+            (false, false) => l == s,
+        };
         if !agreed {
             again.extend(l.into_iter().chain(s).map(|id| (id, group)));
         }
@@ -333,14 +337,11 @@ fn merge_lines(
         Some(old) => old.body != line.body || again.contains_key(&line.id),
         None => true,
     };
-    let kept: HashSet<LineId> = local
-        .iter()
-        .chain(site)
-        .filter(|line| (l.contains_key(&line.id) && s.contains_key(&line.id)) || stays(line))
-        .map(|line| line.id)
-        .collect();
-    let ids = |lines: &[Line]| lines.iter().map(|l| l.id).collect::<Vec<_>>();
-    let order = merge_order(&ids(base), &ids(local), &ids(site), &kept);
+    // Their order comes last, when it is known which of them are left.
+    let only_here = local.iter().filter(|line| !s.contains_key(&line.id));
+    let every = site.iter().chain(only_here);
+    let kept =
+        every.filter(|line| (l.contains_key(&line.id) && s.contains_key(&line.id)) || stays(line));
 
     let mut marks = Marks::new(base, local, site);
     // What came to belong to one of them since belongs to all of them.
@@ -350,9 +351,9 @@ fn merge_lines(
         }
     }
 
-    let mut out = Vec::with_capacity(order.len());
+    let mut out = Vec::with_capacity(local.len().max(site.len()));
     let mut parted = HashMap::new();
-    for id in order {
+    for id in kept.map(|line| line.id) {
         let (line, other) = match (l.get(&id), s.get(&id)) {
             (Some(local), Some(site)) => {
                 let rival = again.get(&id).copied().or(marks.of(local, site));
@@ -374,6 +375,25 @@ fn merge_lines(
     }
     without_doubles(&marks, &mut out, &parted, &b, &l, &s);
     unmark_single(&mut out);
+
+    // A text that got a line of its own goes under the line it is of. When only that text is left, it is the line.
+    let mut texts: HashMap<LineId, Vec<Line>> = HashMap::with_capacity(out.len());
+    for mut line in out {
+        let of = parted.get(&line.id).copied().unwrap_or(line.id);
+        let texts = texts.entry(of).or_default();
+        if texts.is_empty() {
+            line.id = of;
+        }
+        texts.push(line);
+    }
+    let ids = |lines: &[Line]| lines.iter().map(|l| l.id).collect::<Vec<_>>();
+    let left: HashSet<LineId> = texts.keys().copied().collect();
+    let order = merge_order(&ids(base), &ids(local), &ids(site), &left);
+    let mut out: Vec<Line> = order
+        .iter()
+        .filter_map(|id| texts.remove(id))
+        .flatten()
+        .collect();
     if out.is_empty() {
         // Each side deleted what the other had left. A note has a line.
         out.push(Line::new(LineId(new_id()), Mark::BODY, ""));
@@ -568,11 +588,10 @@ pub fn merge_folders(base: &[Folder], local: &[Folder], site: &[Folder]) -> Vec<
     let (left_here, left_there) = (left(local), left(site));
     let ids = |folders: &[Folder]| folders.iter().map(|f| f.id).collect::<Vec<_>>();
     let (here, there) = (ids(&left_here), ids(&left_there));
-    let kept: HashSet<FolderId> = here.iter().chain(&there).copied().collect();
-    let order = merge_order(&ids(&left(base)), &here, &there, &kept);
+    let only_here = here.iter().filter(|id| !there.contains(id));
 
-    let mut out: Vec<Folder> = Vec::with_capacity(order.len());
-    for id in order {
+    let mut out: Vec<Folder> = Vec::with_capacity(here.len() + there.len());
+    for id in there.iter().chain(only_here).copied() {
         let parts = [find(&left_there, id), find(&left_here, id)];
         let name = match (find(local, id), find(site, id)) {
             (Some(l), Some(s)) => pick(find(base, id).map(|b| b.name), l.name, s.name),
@@ -589,11 +608,21 @@ pub fn merge_folders(base: &[Folder], local: &[Folder], site: &[Folder]) -> Vec<
     }
     // An id that only stands for a deleted folder gives way to a folder's own.
     let own = |folders: &[Folder], id| folders.iter().any(|f| f.id == id);
-    join(out, |id| match (own(site, id), own(local, id)) {
+    let mut out = join(out, |id| match (own(site, id), own(local, id)) {
         (true, _) => 0,
         (_, true) => 1,
         _ => 2,
-    })
+    });
+    // As with the lines, the order is that of those that are left.
+    let order = merge_order(
+        &ids(&left(base)),
+        &here,
+        &there,
+        &out.iter().map(|f| f.id).collect(),
+    );
+    let places: HashMap<FolderId, usize> = order.into_iter().zip(0..).collect();
+    out.sort_by_key(|f| places.get(&f.id).copied());
+    out
 }
 
 /// Makes one of the folders that one side made one already, and then of those that have one name. What each folder is comes
@@ -631,7 +660,6 @@ fn join(folders: Vec<Folder>, rank: impl Fn(FolderId) -> u8) -> Vec<Folder> {
             None => named.push(folder),
         }
     }
-    named.sort_by_key(|f| places[&f.id]);
     for folder in &mut named {
         let own = folder.id;
         folder.also.retain(|id| *id != own);

@@ -148,6 +148,19 @@ fn req_1154_what_each_side_did_to_the_lines() {
         ),
         ["c", "s", "l", "d"]
     );
+    // Nor does one that goes because its text is there already.
+    let of = |entries: &[(u128, &str)], marks: usize| {
+        let mut lines = note(entries);
+        let marked = lines.iter_mut().filter(|l| [1, 2].contains(&l.id.0[15]));
+        marked
+            .take(marks)
+            .for_each(|l| l.rival = Some(LineId([1; 16])));
+        lines
+    };
+    let had = of(&[(1, "甲"), (2, "乙"), (4, "d")], 2);
+    let here = of(&[(2, "乙"), (10, "l"), (1, "乙"), (4, "d")], 2);
+    let there = of(&[(2, "乙"), (20, "s"), (4, "d")], 0);
+    assert_eq!(shown(&merged(&had, &here, &there)), ["乙", "s", "l", "d"]);
     // With a new line before the two.
     assert_eq!(
         case(
@@ -386,6 +399,18 @@ fn k_1132_chosen_differently_on_two_computers() {
     let other = note(&[(2, "[x] 丙")]);
     assert_eq!(shown(&merged(&had, &one, &other)), ["[x] 丙"]);
     assert_eq!(shown(&merged(&had, &other, &one)), ["[ ] 丙"]);
+    // Of three, one was deleted on each side, which is no choice yet: the one that is left on both stays.
+    let mut had = note(&[(1, "甲"), (2, "乙"), (3, "丙")]);
+    had.iter_mut().for_each(|l| l.rival = mark);
+    let out = merged(&had, &had[..2], &had[1..]);
+    assert_eq!(shown(&out), ["乙"]);
+    // Not when nothing would be left.
+    let mut had = note(&[(1, "甲"), (2, "乙"), (3, "丙"), (4, "丁")]);
+    had.iter_mut().for_each(|l| l.rival = mark);
+    assert_eq!(
+        texts(&merged(&had, &had[..2], &had[2..])),
+        ["!丁", "!丙", "!乙", "!甲"]
+    );
     // The same choice twice is a choice.
     assert_eq!(shown(&merged(&both, &first, &first)), ["x", "甲版", "y"]);
     let mut elsewhere = first.clone();
@@ -940,6 +965,26 @@ fn random_folders_by_the_rule() {
                 );
             }
         }
+        // The order, as with the lines: by what stands for each folder there was.
+        let stand = |folders: &[Folder]| -> Vec<FolderId> {
+            let all = |f: &Folder| [f.id].into_iter().chain(f.also.clone()).collect::<Vec<_>>();
+            let first = folders
+                .iter()
+                .filter_map(|f| all(f).into_iter().find(|id| left.contains(id)));
+            first.filter(|id| own(&out, id)).collect()
+        };
+        let within = |ids: &[FolderId], of: &[FolderId]| -> Vec<FolderId> {
+            ids.iter().filter(|id| of.contains(id)).copied().collect()
+        };
+        let [b, l, s, o] = [&base, &local, &site, &out].map(|folders| stand(folders));
+        if within(&b, &l) == within(&l, &b) && within(&b, &s) == within(&s, &b) {
+            for side in [&l, &s] {
+                let new = side
+                    .iter()
+                    .all(|id| b.contains(id) || !(l.contains(id) && s.contains(id)));
+                assert!(!new || within(&o, side) == *side, "seed {seed}: the order");
+            }
+        }
         assert_eq!(count, groups.len(), "seed {seed}: every group once");
     }
 }
@@ -1073,7 +1118,6 @@ fn check(base: &[Line], local: &[Line], site: &[Line], out: &[Line], moves: bool
         let empty = l.words().is_some_and(|w| w.text.is_empty());
         empty && l.rival.is_some() && find(out, l.id).is_none()
     };
-    let doubles = local.iter().chain(site).any(double);
     if !moves {
         assert_eq!(of(out, base), of(base, out), "the order there was");
     }
@@ -1114,7 +1158,7 @@ fn check(base: &[Line], local: &[Line], site: &[Line], out: &[Line], moves: bool
             ids.into_iter().filter(there).collect()
         };
         let as_before = |side| left(of(base, side)) == left(of(side, base));
-        if !base.is_empty() && !doubles && as_before(local) && as_before(site) {
+        if !base.is_empty() && as_before(local) && as_before(site) {
             assert_eq!(of(out, side), of(side, out), "the order of a side");
         }
         if !moves {
@@ -1426,6 +1470,47 @@ fn random_rivals_are_the_same_from_both_sides() {
                             assert_eq!(x.rival, y.rival, "seed {seed}: two choices");
                         }
                     }
+                }
+            }
+            // Where neither side moved a line that is left, each finds its own order again. And what one side deleted and
+            // the other left as it was is gone, when one of the others was there on both.
+            let order = |lines: &[Line], within: &[Line]| -> Vec<LineId> {
+                let ids = lines.iter().map(|l| l.id);
+                ids.filter(|id| find(within, *id).is_some() && find(&one, *id).is_some())
+                    .collect()
+            };
+            if [&a, &b].map(|side| order(side, &base) == order(&base, side)) == [true, true] {
+                for side in [&a, &b] {
+                    assert_eq!(
+                        order(side, side),
+                        order(&one, side),
+                        "seed {seed}: the order"
+                    );
+                }
+            }
+            let on_both = |group| {
+                let of = base.iter().filter(|l| l.rival == Some(group));
+                of.clone()
+                    .any(|l| find(&a, l.id).is_some() && find(&b, l.id).is_some())
+            };
+            let open = |side: &[Line], group| {
+                let of = base.iter().filter(|l| l.rival == Some(group));
+                let left: Vec<_> = of.filter_map(|l| find(side, l.id)).collect();
+                left.len() > 1 && left.iter().all(|l| l.rival == Some(group))
+            };
+            for l in &base {
+                let Some(group) = l.rival else { continue };
+                let (x, y) = (find(&a, l.id), find(&b, l.id));
+                let left = x
+                    .clone()
+                    .or(y.clone())
+                    .filter(|_| x.is_some() != y.is_some());
+                if left.is_some_and(|left| left.body == l.body)
+                    && open(&a, group)
+                    && open(&b, group)
+                    && on_both(group)
+                {
+                    assert!(find(&one, l.id).is_none(), "seed {seed}: came back");
                 }
             }
             // What was written is there.
