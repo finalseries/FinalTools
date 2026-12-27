@@ -108,7 +108,7 @@ mod tests {
         let v = Version { major: 0, minor: 1, patch: 1 };
         for t in [AUTO_CHECK, INSTALL_ON_EXIT, SWITCHES_NOTE, ABOUT_NOTE, CHECK, INSTALL, OPEN_PAGE, NEVER, CHECKING, UNREACHABLE, UNVERIFIABLE, NO_KEY, HASH_FAILED, DOWNLOAD_FAILED, DOWNLOAD_GAVE_UP, INSTALL_FAILED, NOT_INSTALLED, AUTO_SOON, CLICK_TO_INSTALL, RESTART_OR_EXIT, RESTART_ONLY, DEV_BUILD, RECORD_NOT_SAVED, OPENED, OPEN_FAILED] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
-            assert_eq!(t.en, t.en.trim(), "`gap` stands between sentences");
+            assert_eq!(t.both()[1], t.both()[1].trim(), "`gap` stands between sentences");
         }
         for t in [found(&v), found_before(&v), downloading(&v), ready(&v, true), ready(&v, false), installing(&v), notice(&v), notice_ready(&v), failed_http(429)] {
             assert!(!t.contains('\n') && t.contains("0.1.1") || t.contains("429"), "{t:?}");

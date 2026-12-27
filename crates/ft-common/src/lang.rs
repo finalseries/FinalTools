@@ -72,8 +72,8 @@ pub fn gap() -> &'static str {
 /// the same there, a text or a string.
 #[derive(Clone, Copy, Debug)]
 pub struct Text {
-    pub zh: &'static str,
-    pub en: &'static str,
+    zh: &'static str,
+    en: &'static str,
 }
 
 impl Text {
@@ -88,6 +88,11 @@ impl Text {
 
     pub fn s(self) -> &'static str {
         self.of(current())
+    }
+
+    /// The Chinese and the English.
+    pub const fn both(self) -> [&'static str; 2] {
+        [self.zh, self.en]
     }
 
     fn of(self, lang: Lang) -> &'static str {

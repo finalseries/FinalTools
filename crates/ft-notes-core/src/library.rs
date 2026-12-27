@@ -319,7 +319,7 @@ impl Library {
         // REQ-442: neither name of a fixed place, whichever the language shows.
         if [ALL, UNFILED, TRASH]
             .into_iter()
-            .flat_map(|t| [t.zh, t.en])
+            .flat_map(|t| -> [&str; 2] { t.both() })
             .chain(others)
             .any(|n| n.to_lowercase() == wanted)
         {

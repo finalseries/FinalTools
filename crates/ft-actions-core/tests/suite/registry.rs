@@ -32,7 +32,7 @@ fn req_308_every_named_action_has_simplified_english_and_traditional_names() {
         let row = action.row();
         assert_eq!(row.action, action);
         assert_eq!(row.display, display, "{action:?}");
-        for (lang, shown) in [(Lang::Zh, display), (Lang::En, row.display.en)] {
+        for (lang, shown) in [(Lang::Zh, display), (Lang::En, row.display.both()[1])] {
             let names: Vec<_> = with(lang, || row.lookup().collect());
             assert_eq!(names[0], shown, "{action:?}: the display name is the first lookup name");
             assert_eq!(names.len(), row.names.len(), "{action:?}: the others stay");
