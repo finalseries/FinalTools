@@ -62,7 +62,7 @@
 |---|---|---|---|
 | SC-EDGE-801 | 辨識完成但一個字都沒有 | 不開結果視窗；通知使用者圖中找不到可辨識的文字。入口 A 的截圖畫面關閉、焦點依 01 規格歸還；入口 B 的貼圖不變；入口 C 照 SC-REQ-826 回到截圖畫面。剪貼簿不變。 | 產品決定 |
 | SC-EDGE-802 | 辨識圖片的寬或高超過系統辨識能力回報的最大影像邊長 | 不縮小、不裁切、不分塊辨識，也不開始辨識；通知使用者圖片超過辨識上限，並顯示上限的像素數。入口 A 的截圖畫面維持開啟、回到尚無選區的狀態，可以重新框選較小的範圍；入口 B 的貼圖不變；入口 C 照 SC-REQ-826 回到截圖畫面。 | https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrengine.maximagedimension |
-| SC-EDGE-803 | 寬或高剛好等於最大影像邊長 | 照常辨識。 | https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrengine.maximagedimension |
+| SC-EDGE-803 | 寬與高都不超過最大影像邊長，且至少一邊剛好等於它 | 照常辨識。 | https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrengine.maximagedimension |
 | SC-EDGE-804 | 辨識超過 20 秒還沒有結果 | 取消辨識並通知逾時，不開結果視窗，剪貼簿不變。入口 A 的截圖畫面維持開啟、回到尚無選區的狀態；入口 B 的貼圖不變；入口 C 照 SC-REQ-826 回到截圖畫面。 | 產品決定 |
 | SC-EDGE-805 | 辨識失敗（系統辨識能力回報錯誤） | 通知辨識失敗，處理方式同 SC-EDGE-804；通知中不含辨識圖片或任何辨識出的文字。 | 產品決定 |
 | SC-EDGE-806 | 設定為某一種語言，但那種語言已從系統移除 | 照 01 規格 SC-REQ-124：以「同系統語言」生效；第一次辨識時通知，同一種語言在宿主重新啟動前只通知一次；之後照 SC-REQ-803、804。 | 產品決定 |
