@@ -540,14 +540,16 @@ fn join(folders: Vec<Folder>, rank: impl Fn(FolderId) -> u8) -> Vec<Folder> {
     let places: HashMap<FolderId, usize> = places.collect();
     // By rank, each in its order: the first of those that become one keeps its id and its name.
     let mut folders = folders;
-    folders.sort_by_key(|f| rank(f.id));
+    let first = |f: &Folder| (rank(f.id), places[&f.id]);
+    folders.sort_by_key(first);
 
     // Which folders share an id, directly or by a third one.
     let mut out: Vec<Folder> = Vec::with_capacity(places.len());
     for mut folder in folders {
         let ids: HashSet<FolderId> = folder.also.iter().copied().chain([folder.id]).collect();
         let shares = |f: &Folder| ids.contains(&f.id) || f.also.iter().any(|id| ids.contains(id));
-        let (same, others): (Vec<_>, Vec<_>) = out.into_iter().partition(shares);
+        let (mut same, others): (Vec<_>, Vec<_>) = out.into_iter().partition(shares);
+        same.sort_by_key(first);
         out = others;
         let mut same = same.into_iter();
         if let Some(mut one) = same.next() {
@@ -556,7 +558,7 @@ fn join(folders: Vec<Folder>, rank: impl Fn(FolderId) -> u8) -> Vec<Folder> {
         }
         out.push(folder);
     }
-    out.sort_by_key(|f| (rank(f.id), places[&f.id]));
+    out.sort_by_key(first);
 
     let mut named: Vec<Folder> = Vec::with_capacity(out.len());
     for folder in out {

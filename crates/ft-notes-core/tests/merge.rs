@@ -680,6 +680,16 @@ fn folders_that_are_one_stay_one_whichever_side_knows_it() {
         out.sort();
         assert_eq!(out, [(3, "丙", vec![2]), (4, "甲", vec![])]);
     }
+    // Two that a third one makes one, when the first of them had taken another in before.
+    let had: Vec<Folder> = [(1, "甲"), (2, "二"), (4, "丁"), (8, "x"), (9, "y")]
+        .map(|(n, name)| folder(n, name))
+        .to_vec();
+    let local = [folder(2, "乙"), with(3, "丙", &[8]), with(5, "戊", &[1, 9])];
+    let site = [with(1, "甲", &[8]), with(4, "丁", &[2, 9]), folder(6, "乙")];
+    assert_eq!(
+        names(&merge_folders(&had, &local, &site)),
+        [(1, "甲", vec![2, 3, 5, 8, 9]), (6, "乙", vec![])]
+    );
     // One that is gone for both, and a chain of three.
     assert_eq!(
         one(&[with(5, "b", &[9])], &[with(4, "a", &[9])]),
@@ -771,6 +781,91 @@ fn random_folders() {
             merge_folders(&[], &out, &out) == out,
             "seed {seed}: nothing more to do"
         );
+    }
+}
+
+/// The rule said in another way: ids that a side has in one folder belong together, the site's folder stays before this
+/// computer's and before what a deleted one left, and nothing else becomes one but what has one name.
+#[test]
+fn random_folders_by_the_rule() {
+    for seed in 1..=40_000u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut side = || {
+            let mut ids: Vec<u8> = (1..=9).collect();
+            let mut names = vec!["a", "b", "c", "d", "e", "f"];
+            let mut out = Vec::new();
+            while ids.len() > 3 && rng.below(6) > 0 {
+                let id = ids.remove(rng.below(ids.len()));
+                let also = (0..rng.below(3)).map(|_| ids.remove(rng.below(ids.len())));
+                let also = also.map(|n| FolderId([n; 16])).collect();
+                let name = names.remove(rng.below(names.len()));
+                out.push(Folder {
+                    also,
+                    ..folder(id, name)
+                });
+                if names.is_empty() || ids.len() < 3 {
+                    break;
+                }
+            }
+            out
+        };
+        let (base, local, site) = (side(), side(), side());
+        let holds = |f: &Folder, id: &FolderId| f.id == *id || f.also.contains(id);
+        let has = |folders: &[Folder], id: &FolderId| folders.iter().any(|f| holds(f, id));
+        let every = (1..=9).map(|n| FolderId([n; 16]));
+        let left: Vec<FolderId> = every
+            .filter(|id| match has(&base, id) {
+                true => has(&local, id) && has(&site, id),
+                false => has(&local, id) || has(&site, id),
+            })
+            .collect();
+        // The groups, put together until none shares a folder with another.
+        let mut groups: Vec<Vec<FolderId>> = left.iter().map(|id| vec![*id]).collect();
+        for f in local.iter().chain(&site) {
+            let (one, mut rest): (Vec<_>, Vec<_>) = groups
+                .into_iter()
+                .partition(|group| group.iter().any(|id| holds(f, id)));
+            rest.push(one.concat());
+            groups = rest;
+        }
+        groups.retain(|group| !group.is_empty());
+
+        let own = |folders: &[Folder], id: &FolderId| folders.iter().any(|f| f.id == *id);
+        let rank = |id: &FolderId| match (own(&site, id), own(&local, id)) {
+            (true, _) => 0,
+            (_, true) => 1,
+            _ => 2,
+        };
+        // The names that the folder of a group can have: those of its best ids.
+        let names = |group: &[FolderId]| -> HashSet<String> {
+            let best = group.iter().map(rank).min().unwrap();
+            let ids = group.iter().filter(|id| rank(id) == best);
+            let both = || site.iter().chain(&local);
+            ids.flat_map(|id| {
+                both().filter(move |f| if best < 2 { f.id == *id } else { holds(f, id) })
+            })
+            .map(|f| f.name.clone())
+            .collect()
+        };
+        let out = merge_folders(&base, &local, &site);
+        let mut count = 0;
+        for f in &out {
+            let parts: Vec<_> = groups.iter().filter(|g| holds(f, &g[0])).collect();
+            count += parts.len();
+            let ids: HashSet<FolderId> = parts.iter().flat_map(|g| g.iter().copied()).collect();
+            let of_f: HashSet<FolderId> = f.also.iter().copied().chain([f.id]).collect();
+            assert_eq!(ids.len(), of_f.len(), "seed {seed}");
+            assert!(ids == of_f, "seed {seed}: whole groups only");
+            let best = ids.iter().map(rank).min();
+            assert_eq!(best, Some(rank(&f.id)), "seed {seed}: which one stays");
+            for part in parts {
+                assert!(
+                    names(part).contains(&f.name),
+                    "seed {seed}: one by its name only"
+                );
+            }
+        }
+        assert_eq!(count, groups.len(), "seed {seed}: every group once");
     }
 }
 
