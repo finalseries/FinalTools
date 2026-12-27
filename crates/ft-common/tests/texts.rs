@@ -279,7 +279,8 @@ fn tests(at: &[Piece]) -> Option<usize> {
     let braced = named(kind, &["mod", "fn", "impl", "struct", "enum", "trait"]);
     let ends: fn(&Piece) -> bool = if braced {
         |p| p.is(';') || matches!(p, Piece::Group('{', _))
-    } else if named(at.get(i)?, &["const", "static", "use", "type"]) {
+    } else if named(at.get(i)?, &["const", "static", "type"]) && matches!(at.get(i + 1), Some(Piece::Word(_))) || at[i].named("use") {
+        // One with a name: `const { .. }` is a block.
         |p| p.is(';')
     } else if call {
         |p| matches!(p, Piece::Group(..))
@@ -459,6 +460,7 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("#[cfg(not(any(windows, not(test))))]\nfn a() { \"一\" }\n#[cfg(not(all(windows, test)))]\nfn b() { \"二\" }\n#[cfg(not(windows))]\nfn c() { \"三\" }"), [4, 6], "and what they are not");
     assert_eq!(lines("match a {\n#[cfg(test)]\nA => \"一\",\nB => \"二\",\n}"), [3, 4], "an arm is no item");
     assert_eq!(lines("A { #[cfg(test)] b: !c, d: \"一\".to_owned() };\nA { #[cfg(test)]\nb: c!(), d: \"二\" }"), [1, 3], "nor is a field with a `!`");
+    assert_eq!(lines("fn a() -> &str {\n#[cfg(test)]\nconst { assert!(true); }\nreturn \"一\";\n}\n#[cfg(test)]\nstatic mut A: &str = \"二\";"), [4], "nor a block");
 }
 
 #[test]
