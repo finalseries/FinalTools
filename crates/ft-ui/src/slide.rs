@@ -1,10 +1,13 @@
-//! The bars of the strip and of its list that the person drags along.
+//! Bars that follow the pointer, keyed by their stable id.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use gpui::{canvas, div, prelude::*, px, relative, App, Bounds, DispatchPhase, Div, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels};
+use gpui::{
+    canvas, div, prelude::*, px, relative, App, Bounds, DispatchPhase, Div, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels,
+};
 
 use crate::glass;
 use crate::theme::Theme;
@@ -41,9 +44,12 @@ impl Slides {
         self.frames.borrow().keys().cloned().collect()
     }
 
-    /// Lets go of bar `name` where it is, and tells nobody.
-    pub(super) fn forget(&self, name: &str) {
-        self.held.borrow_mut().take_if(|h| h.of == name);
+    pub(crate) fn dragging(&self) -> bool {
+        self.held.borrow().is_some()
+    }
+
+    pub(crate) fn keep(&self, valid: impl Fn(&str) -> bool) {
+        self.held.borrow_mut().take_if(|h| !valid(&h.of));
     }
 
     /// The window's bars are about to be drawn: those of before that do not come again are forgotten.
@@ -70,7 +76,8 @@ impl Slides {
             // The bar's track is the blank colour, which high contrast has as an outline alone.
             .when(t.high_contrast, |d| d.border_1().border_color(t.edge))
             .child(div().h_full().w(relative(part)).rounded_full().bg(colour));
-        let knob = moves.then(|| glass::knob(KNOB, t.text.into(), t).absolute().top(px((BOX - KNOB) / 2.0)).left(relative(part)).ml(px(-KNOB / 2.0)));
+        let knob =
+            moves.then(|| glass::knob(KNOB, t.text.into(), t).absolute().top(px((BOX - KNOB) / 2.0)).left(relative(part)).ml(px(-KNOB / 2.0)));
         let bar = div()
             .relative()
             .flex_1()
@@ -85,7 +92,9 @@ impl Slides {
             return bar;
         }
         let (slides, of, told) = (self.clone(), name.to_string(), Rc::new(told) as Told);
-        bar.cursor_pointer().occlude().on_mouse_down(MouseButton::Left, move |e, _, cx| {
+        // An occluding hit box would tell the enclosing hover view that the pointer left it.
+        bar.cursor_pointer().on_mouse_down(MouseButton::Left, move |e, _, cx| {
+            cx.stop_propagation();
             let Some(part) = slides.part(&of, e.position.x) else { return };
             *slides.held.borrow_mut() = Some(Held { of: of.clone(), part, told: told.clone() });
             told(part, false, cx);

@@ -100,6 +100,12 @@ impl Fold {
 struct Host;
 
 impl StripHost for Host {
+    fn visible(&self) -> bool {
+        let hwnd = native(Which::Strip).hwnd;
+        // SAFETY: plain query of our own window.
+        !hwnd.is_invalid() && unsafe { IsWindowVisible(hwnd).as_bool() }
+    }
+
     fn shown(&self) -> Option<Shown> {
         SHOWN.with(|s| s.borrow().clone()).or_else(|| FOLD.with(|f| f.get()).and_then(|_| LAST.with(|l| l.borrow().clone())))
     }
@@ -253,14 +259,31 @@ fn free(a: &App) -> bool {
 }
 
 /// The room over the input window that the strip needs, in pixels.
-pub(super) fn room(dpi: ft_launcher_core::placement::Dpi) -> i32 {
-    dpi.px((ui::HEIGHT + ui::GAP) as u32)
+pub(super) fn room(dpi: ft_launcher_core::placement::Dpi, height: u32) -> i32 {
+    dpi.px(height) + dpi.px(ui::GAP as u32)
+}
+
+fn needs_room(p: &ft_launcher_core::placement::Placement, placed: Option<u32>, now: Option<u32>) -> bool {
+    !p.centred && now.is_some() && placed != now
 }
 
 /// Something of what is shown may have changed: the strip shows it, or goes. Nothing while the app's state is in use: the
 /// change that is made then is drawn after it.
 pub(super) fn settle() {
-    let Some(wanted) = APP.with(|a| a.try_borrow().ok().map(|a| a.as_ref().and_then(wanted))) else { return };
+    let Some((wanted, move_to)) = APP.with(|cell| {
+        let state = cell.try_borrow_mut().ok()?;
+        let a = state.as_ref()?;
+        let shown = wanted(a);
+        let height = shown.as_ref().map(|s| s.strip.height());
+        let move_to = a
+            .session
+            .placement()
+            .copied()
+            .filter(|p| a.surface.shown() == Some(Mode::Launcher) && needs_room(p, a.strip_at_place, height) && !gui::moving());
+        Some((shown, move_to))
+    }) else {
+        return;
+    };
     let changed = SHOWN.with(|s| {
         let mut s = s.borrow_mut();
         let changed = *s != wanted;
@@ -270,6 +293,10 @@ pub(super) fn settle() {
         *s = wanted;
         changed
     });
+    // SetWindowPos can call follow synchronously. Publish the new strip and release both borrows first.
+    if let Some(p) = move_to {
+        place(p);
+    }
     follow();
     if changed {
         refresh();
@@ -362,12 +389,12 @@ fn refresh() {
 
 /// Where the two windows go for the input window at `input` in the work area `work`, both in pixels: none for the strip when
 /// it has no room there, and for the list, `list` high, as much of it as there is room for.
-fn places(input: RECT, work: RECT, dpi: ft_launcher_core::placement::Dpi, list: Option<f32>) -> Option<(RECT, Option<RECT>)> {
-    let top = input.top - room(dpi);
+fn places(input: RECT, work: RECT, dpi: ft_launcher_core::placement::Dpi, height: u32, list: Option<f32>) -> Option<(RECT, Option<RECT>)> {
+    let top = input.top - room(dpi, height);
     if top < work.top {
         return None;
     }
-    let strip = RECT { left: input.left, top, right: input.right, bottom: top + dpi.px(ui::HEIGHT as u32) };
+    let strip = RECT { left: input.left, top, right: input.right, bottom: top + dpi.px(height) };
     let list = list.map(|high| {
         let (top, right) = (strip.top + dpi.px(ui::LIST_TOP as u32), strip.right - dpi.px(ui::LIST_RIGHT as u32));
         RECT { left: (right - dpi.px(ui::LIST_WIDTH as u32)).max(strip.left), top, right, bottom: (top + dpi.px(high.ceil() as u32)).min(work.bottom) }
@@ -398,7 +425,7 @@ pub(super) fn follow() {
         LIST_OPEN.with(|l| l.set(false));
     }
     let list = shown.strip.choice.as_ref().filter(|_| LIST_OPEN.with(|l| l.get())).map(ui::list_height);
-    let Some((strip, list)) = places(rect, work, dpi, list) else { return hide(false) };
+    let Some((strip, list)) = places(rect, work, dpi, shown.strip.height(), list) else { return hide(false) };
     if put_strip(Some(strip), true) | put(Which::List, list) {
         write_test_state();
     }
@@ -476,6 +503,11 @@ fn put(which: Which, at: Option<RECT>) -> bool {
             // SAFETY: hiding our own window.
             unsafe {
                 let _ = ShowWindow(n.hwnd, SW_HIDE);
+            }
+            if which == Which::Strip {
+                if let Some(handle) = STRIP.with(|s| s.borrow().clone()) {
+                    handle.hidden();
+                }
             }
         }
         return was;
@@ -568,16 +600,55 @@ mod tests {
     use ft_launcher_core::placement::Dpi;
 
     #[test]
+    fn a_dragged_row_follows_the_height_but_remembers_its_own_top() {
+        use ft_launcher_core::placement::{dragged, MonitorInfo, RectPx};
+        let bounds = RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let m = MonitorInfo { primary: true, bounds, work: bounds, dpi: Dpi(96) };
+        let monitors = [m];
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let mut p = dragged(PointPx { x: 200, y: 60 }, 0, &monitors);
+        let mut placed = Some(72);
+        for (next, expected) in [(96, 104), (72, 80)] {
+            assert!(needs_room(&p, placed, Some(next)));
+            // The next update can arrive while the previous height is still on screen.
+            let was = below_strip(p, &monitors[0], Some(72), placed);
+            assert_eq!(released_top(p, &monitors[0], Some(72), placed, was.y), 60);
+            let at = below_strip(p, &monitors[0], Some(72), Some(next));
+            assert_eq!(at.y, expected);
+            let input = RECT { left: at.x, top: at.y, right: at.x + at.width, bottom: at.y + 80 };
+            assert_eq!(places(input, work, p.dpi, next, None).unwrap().0.top, 0);
+            placed = Some(next);
+            let y = released_top(p, &monitors[0], Some(72), placed, at.y);
+            p = dragged(PointPx { x: at.x + 10, y }, 0, &monitors);
+            assert_eq!(p.y, 60);
+            assert_eq!(released_top(p, &monitors[0], Some(72), placed, 215), 215);
+            assert!(!needs_room(&p, placed, placed));
+        }
+        p.centred = true;
+        assert!(!needs_room(&p, Some(72), Some(96)));
+        let top = |h| below_strip(p, &monitors[0], Some(72), Some(h)).y;
+        assert_eq!(top(72), top(96));
+    }
+
+    #[test]
     fn the_strip_stands_over_the_input_window_and_only_where_it_has_room() {
         let work = RECT { left: 0, top: 0, right: 2560, bottom: 1400 };
         let input = |top| RECT { left: 800, top, right: 1760, bottom: top + 132 };
-        let (strip, list) = places(input(280), work, Dpi(144), Some(200.0)).unwrap();
+        for dpi in [Dpi(96), Dpi(120), Dpi(144)] {
+            for h in [40, 71, 96, 127, 128] {
+                let top = dpi.px(h) + dpi.px(8);
+                let (r, _) = places(input(top), work, dpi, h, None).unwrap();
+                assert_eq!((r.top, r.bottom), (0, dpi.px(h)));
+                assert!(places(input(top - 1), work, dpi, h, None).is_none());
+            }
+        }
+        let (strip, list) = places(input(280), work, Dpi(144), 72, Some(200.0)).unwrap();
         assert_eq!((strip.left, strip.top, strip.right, strip.bottom), (800, 160, 1760, 268), "72 high, 8 over the window");
         let list = list.unwrap();
         assert_eq!((list.right, list.top, list.bottom - list.top), (1760 - 18, 160 + 72, 300));
-        assert!(places(input(120), work, Dpi(144), None).is_some_and(|(s, l)| s.top == 0 && l.is_none()));
-        assert!(places(input(119), work, Dpi(144), None).is_none());
-        let (_, list) = places(input(1200), work, Dpi(144), Some(340.0)).unwrap();
+        assert!(places(input(120), work, Dpi(144), 72, None).is_some_and(|(s, l)| s.top == 0 && l.is_none()));
+        assert!(places(input(119), work, Dpi(144), 72, None).is_none());
+        let (_, list) = places(input(1200), work, Dpi(144), 72, Some(340.0)).unwrap();
         assert_eq!(list.unwrap().bottom, 1400, "no further than the work area");
     }
 
