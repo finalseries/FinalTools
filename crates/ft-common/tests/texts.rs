@@ -213,11 +213,13 @@ const PAIRS: &[&str] = &["tr!(", "trf!(", "Text::new("];
 fn one_sided(source: &str, alone: bool) -> Vec<(usize, String)> {
     let all = literals(source);
     let mut out = Vec::new();
-    // Up to here the literals are values of a Chinese text, whose English has its own.
-    let mut values = 0;
-    // The brackets of the English of such texts: every value in them is a part of it.
-    let mut english_in = Vec::new();
+    // The brackets of what only the Chinese reads, `zh: (..)`, and of what the English does.
+    let (mut chinese_in, mut english_in) = (Vec::new(), Vec::new());
     for (i, l) in all.iter().enumerate() {
+        let inside = |of: &[usize]| l.within.iter().any(|b| of.contains(b));
+        // Whatever holds the call that the Chinese is of, the English never reads that.
+        let only_chinese = inside(&chinese_in);
+        let in_english = !only_chinese && inside(&english_in);
         let next = all.get(i + 1).filter(|_| l.after == ",");
         // The same in both languages, so it is the English too.
         if l.before.ends_with("Text::same(") {
@@ -235,14 +237,12 @@ fn one_sided(source: &str, alone: bool) -> Vec<(usize, String)> {
             (true, next)
         } else if l.before.ends_with("trf!(zh:(") {
             let en = (i + 1..all.len()).find(|n| all[*n].call() == l.call() && all[*n].before.ends_with("en:("));
-            // One within the Chinese of another ends before that does.
-            values = values.max(en.unwrap_or(0));
+            chinese_in.extend(l.within.last());
             english_in.extend(en.and_then(|n| all[n].within.last()));
             (true, en.map(|n| &all[n]))
         } else {
             let row = next.filter(|e| l.before.ends_with(',') && e.after.starts_with(';'));
-            let in_english = l.within.iter().any(|b| english_in.contains(b));
-            (row.is_some() || in_english || !(alone || i < values), row)
+            (row.is_some() || in_english || !(alone || only_chinese), row)
         };
         let blank = |s: &str| s.trim().is_empty();
         let whole = match english {
@@ -251,7 +251,7 @@ fn one_sided(source: &str, alone: bool) -> Vec<(usize, String)> {
             None => false,
         };
         // Outside of a text only Chinese is one; `tr!` can pick among values that are no literals too.
-        if text && !whole && (han(&l.text) || english.is_some()) {
+        if text && !whole && (han(&l.text) || english.is_some() || in_english && chinese(&l.text)) {
             out.push((l.line, l.text.clone()));
         }
     }
@@ -308,6 +308,8 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("trf!(zh: (\"{}个\", if one { \"一\" } else { \"两\" }), en: (\"{}\", if one { \"One\" } else { \"Two\" })); a(\"三\")"), [1], "values of the Chinese");
     assert_eq!(lines("trf!(zh: (\"一{}\", trf!(zh: (\"二\"), en: (\"two\"))), en: (\"\"))"), [1], "the English of a text within");
     assert_eq!(lines("trf!(zh: (\"{}{}\", trf!(zh: (\"一\"), en: (\"one\")), \"二\"), en: (\"one two\"))"), [0; 0], "a value after a text within");
+    assert_eq!(lines("trf!(\"{}\", \"{}\", trf!(zh: (\"{}\", \"一\"), en: (\"one\")))"), [0; 0], "a value of the Chinese in a value of both");
+    assert_eq!(lines("trf!(\"保存{}\", \"Save{}\", \"。\");\ntrf!(zh: (\"一{}\", \"。\"), en: (\"one{}\", \"。\"));\na(\"。\")"), [1, 2], "punctuation in the English");
     let unread = "trf!(zh: (\"一\"), en: (concat!(\"one\")));\nlet label = \"二\";\ntrf!(zh: (\"三\"), en: (\"three\"))";
     assert_eq!(lines(unread), [1, 2], "the English of another text is not taken");
     assert_eq!(lines("tr![\"一\", \"one\"]; tr! { \"一\", \"one\" }; trf![\"一\", \"one\"]; trf! { zh: (\"一\"), en: (\"one\") }"), [0; 0], "any brackets");
