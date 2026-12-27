@@ -274,12 +274,28 @@ fn excerpt(text: &str, marks: &[Range<usize>], follow: bool) -> Excerpt {
     out
 }
 
+/// Use the same folding for the search key and for counting its bytes in the source scan.
+fn fold_for_match(c: char, name: bool, push: &mut impl FnMut(char)) {
+    if !name {
+        fold(c, push);
+    } else if !c.is_whitespace() {
+        if c.is_ascii() {
+            push(c.to_ascii_lowercase());
+        } else {
+            text::full_width_to_ascii(c).to_lowercase().for_each(push);
+        }
+    }
+}
+
 /// Emit every content match, or just the first literal name match (ignoring white space).
 fn find(text: &str, needle: &str, name: bool, mut emit: impl FnMut(Range<usize>)) {
     if needle.is_empty() {
         return;
     }
-    let key = if name { flat(text) } else { folded(text) };
+    let mut key = String::with_capacity(text.len());
+    for c in text.chars() {
+        fold_for_match(c, name, &mut |f| key.push(f));
+    }
     let hits = key.match_indices(needle);
     // ASCII content folds byte for byte, including CR and LF. Names can lose spaces.
     if !name && text.is_ascii() {
@@ -298,12 +314,7 @@ fn find(text: &str, needle: &str, name: bool, mut emit: impl FnMut(Range<usize>)
         while end <= byte {
             let (at, c) = chars.next().expect("byte in folded text");
             range = at..at + c.len_utf8();
-            let mut count = |f: char| end += f.len_utf8();
-            if !name {
-                fold(c, &mut count);
-            } else if !c.is_whitespace() {
-                text::full_width_to_ascii(c).to_lowercase().for_each(count);
-            }
+            fold_for_match(c, name, &mut |f| end += f.len_utf8());
         }
         range.clone()
     };
