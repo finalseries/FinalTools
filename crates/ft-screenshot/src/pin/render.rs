@@ -40,10 +40,6 @@ struct Sampler<'a> {
 }
 
 impl Sampler<'_> {
-    fn pixel(&self, x: usize, y: usize) -> Pixel {
-        premultiply(self.pixels[y * self.width + x])
-    }
-
     fn axis(p: i32, step: f64, n: usize) -> (usize, usize, f64) {
         let t = ((f64::from(p) + 0.5) * step - 0.5).clamp(0.0, (n - 1) as f64);
         let first = t as i32;
@@ -83,19 +79,33 @@ impl Sampler<'_> {
     }
 
     fn area(&self, x: i32, y: i32) -> Pixel {
-        // Weight edge texels by their fractional overlap with the footprint.
-        let span = |p: i32, step: f64, n: usize| {
-            let start = f64::from(p) * step;
-            let end = f64::from(p + 1) * step;
-            (start as usize..(end.ceil() as usize).min(n))
-                .map(move |i| (i, end.min((i + 1) as f64) - start.max(i as f64)))
-        };
+        // Only the first and last columns can have fractional coverage.
+        // A narrow footprint can start and end in the same column.
+        let left = f64::from(x) * self.dx;
+        let right = f64::from(x + 1) * self.dx;
+        let first = left as usize;
+        let end = (right.ceil() as usize).min(self.width);
+        let first_weight = right.min((first + 1) as f64) - left;
+        let last_weight = right.min(end as f64) - (end - 1) as f64;
+        let top = f64::from(y) * self.dy;
+        let bottom = f64::from(y + 1) * self.dy;
         let mut sum = [0.; 4];
-        for (sy, h) in span(y, self.dy, self.height) {
-            for (sx, w) in span(x, self.dx, self.width) {
-                for (s, c) in sum.iter_mut().zip(self.pixel(sx, sy)) {
+        for sy in top as usize..(bottom.ceil() as usize).min(self.height) {
+            let h = bottom.min((sy + 1) as f64) - top.max(sy as f64);
+            // Keep row-major accumulation and the order of both multiplies.
+            // Reassociating them can change rounding at half-channel values.
+            let mut add = |pixel, w: f64| {
+                for (s, c) in sum.iter_mut().zip(premultiply(pixel)) {
                     *s += f64::from(c) * w * h;
                 }
+            };
+            let row = &self.pixels[sy * self.width..][first..end];
+            add(row[0], first_weight);
+            if let Some((&last, middle)) = row[1..].split_last() {
+                for &pixel in middle {
+                    add(pixel, 1.);
+                }
+                add(last, last_weight);
             }
         }
         sum.map(|s| (s / (self.dx * self.dy)).round() as u8)
@@ -214,6 +224,29 @@ fn render(
         height,
         pixels,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn area_preserves_fractional_edges_and_accumulation_order() {
+    let mut pixels = [[0, 0, 0, 255]; 32 * 3];
+    for row in pixels.as_chunks_mut::<32>().0 {
+        row[7] = [80, 0, 0, 128];
+        row[10] = [80, 0, 0, 128];
+    }
+    let mut sampler = Sampler {
+        pixels: &pixels,
+        width: 32,
+        height: 3,
+        dx: 32. / 9.,
+        dy: 3.,
+    };
+    // The two fractional edges give blue just below 17.5 in scan order.
+    assert_eq!(sampler.area(2, 0), [17, 0, 0, 199]);
+
+    // Vertical downsampling alone can select area filtering.
+    sampler.dx = 0.5;
+    assert_eq!(sampler.area(14, 0), [40, 0, 0, 128]);
 }
 
 #[cfg(test)]
