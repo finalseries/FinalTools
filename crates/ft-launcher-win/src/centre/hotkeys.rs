@@ -293,7 +293,7 @@ pub fn refusal_text(r: Refusal, hotkey_name: &str) -> String {
 /// `呼出快捷键：请按下新的快捷键…<reason>`.
 pub fn field_text(label: &str, row: Row, recording: bool, said: Option<&str>, name: &str) -> String {
     if recording {
-        return trf!("{label}：{}{}", "{label}: {}{}", text::RECORDING, said.unwrap_or(""));
+        return trf!("{label}：{}", "{label}: {}", ft_common::lang::sentences([text::RECORDING.s(), said.unwrap_or("")]));
     }
     let line = line_for(row, said, name);
     if line.is_empty() { trf!("{label}：{name}", "{label}: {name}") } else { trf!("{label}：{name}。{line}", "{label}: {name}. {line}") }
@@ -454,6 +454,10 @@ mod tests {
             field_text(text::SUMMON.s(), held(), true, Some(text::MODIFIERS_ONLY.s()), name),
             format!("呼出快捷键：请按下新的快捷键…{}", text::MODIFIERS_ONLY)
         );
+        ft_common::lang::with(ft_common::lang::Lang::En, || {
+            let said = field_text(text::SUMMON.s(), held(), true, Some(text::MODIFIERS_ONLY.s()), name);
+            assert!(said.contains(": Press the new shortcut… Only modifier keys were pressed."), "{said}");
+        });
         // A refused 恢复默认's reason, said on an idle field, goes after the name.
         assert_eq!(field_text(text::HISTORY.s(), held(), false, Some("Ctrl+Alt+Shift+F17 已被系统或其他程序占用，未更改。"), name), "剪贴板历史快捷键：Ctrl+Alt+K。Ctrl+Alt+Shift+F17 已被系统或其他程序占用，未更改。");
         assert_eq!(field_part(held(), false, name), name);

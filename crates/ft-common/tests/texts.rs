@@ -364,7 +364,7 @@ impl Scan {
                     self.wrong.push((0, format!("type {name} = Text")));
                 }
                 // What the log says stays as it is.
-                [log, Piece::Group(_, inner), ..] if log.named("log") && reader == Reader::Anyone => {
+                [log, Piece::Group('(', inner), ..] if log.named("log") && reader == Reader::Anyone => {
                     self.read(inner, Reader::Nobody);
                     i += 1;
                 }
@@ -444,6 +444,7 @@ fn a_text_without_its_english_is_found() {
     assert_eq!(lines("tr!(\"打开「设置」\", \"Open 「Settings」\")"), [1], "and so is its punctuation");
     assert_eq!(lines("format!(\"打开 {}\", \"FinalTools\")"), [1], "a value is no translation");
     assert_eq!(lines("log(\"一\"); super::log(&format!(\"二 {}\", 1));\nlog(tr!(\"一\", \"二\"));\nlogged(\"一\")"), [2, 3], "the log");
+    assert_eq!(lines("if log { show(\"一\"); }"), [1], "a block after a value named log");
     assert_eq!(lines("a: b = c, \"一\", \"one\";\nd: e = f, \"一\", \"二\";"), [2], "a row of a table");
     assert_eq!(lines("a(r\"\\\", \"一\")"), [1], "after a raw string");
     assert_eq!(lines("a(r\"一\");\nText::new(\"一\", r\"one\");\nb(r##\"\"#二\"##);\nvar(\"三\")"), [1, 3, 4], "a raw one is read");

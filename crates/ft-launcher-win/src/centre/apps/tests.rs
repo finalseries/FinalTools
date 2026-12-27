@@ -305,3 +305,10 @@ fn a_plugin_that_is_turned_off_is_turned_on() {
     });
     assert_eq!(asked.join().unwrap().len(), 4);
 }
+
+#[test]
+fn steps_read_as_a_sentence_in_either_language() {
+    use ft_common::lang::{with, Lang};
+    assert_eq!(text::steps(&["安装插件", "同意授权"]), "接下来会安装插件，然后同意授权。");
+    assert_eq!(with(Lang::En, || text::steps(&["install the plug-in", "open the browser"])), "Next steps: install the plug-in, then open the browser.");
+}

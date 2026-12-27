@@ -695,8 +695,9 @@ fn command(id: Id, did: Did) -> bool {
             }
             let Some(Shown::Actions(base)) = self::shown() else { return true };
             let row = with_live(|l| l.engine_row).flatten();
-            // A name left as it was shown stays the stored one, whatever the language (04's REQ-442).
-            let name = || {
+            // A name left as it was shown stays the stored one, whatever the language (04's REQ-442). A new engine has
+            // the name that was read in the field.
+            let kept_name = || {
                 let typed = field_text(ids::ENGINE_NAME);
                 row.and_then(|r| base.engines.get(r)).filter(|e| e.shown_name() == typed).map_or(typed, |e| e.name().to_string())
             };
@@ -744,7 +745,7 @@ fn command(id: Id, did: Did) -> bool {
                     }
                     None
                 }
-                ids::ADD if clicked => Some(ActionsEdit::AddEngine { name: name(), template: template() }),
+                ids::ADD if clicked => Some(ActionsEdit::AddEngine { name: field_text(ids::ENGINE_NAME), template: template() }),
                 // G1-4: 保存修改 replaces the row the draft came from, and only while the selection is that row.
                 ids::SAVE if clicked && !draft_is_selected(&base, row) => {
                     say(ids::ENGINE_REASON, text::NO_ROW.s());
@@ -758,7 +759,7 @@ fn command(id: Id, did: Did) -> bool {
                     Some(index) => {
                         // S3: the edit carries the row it was built from; the hub refuses it as stale otherwise.
                         let op = match id {
-                            ids::SAVE => RowOp::Save { name: name(), template: template() },
+                            ids::SAVE => RowOp::Save { name: kept_name(), template: template() },
                             ids::REMOVE => RowOp::Remove,
                             ids::UP => RowOp::Up,
                             ids::DOWN => RowOp::Down,
@@ -1098,6 +1099,11 @@ mod tests {
             assert_eq!(field_text(ids::ENGINE_NAME), "Bing");
             assert!(event(&Event::Click(ids::SAVE)));
             assert_eq!(names()[at], "必应");
+            // Another engine made from it is called what the field said.
+            set_field(ids::ENGINE_TEMPLATE, "https://example.com/?q={q}");
+            assert!(event(&Event::Click(ids::ADD)));
+            assert_eq!(names().last().unwrap(), "Bing");
+            assert!(event(&Event::Select(ids::ENGINES, at)));
             set_field(ids::ENGINE_NAME, "Mine");
             assert!(event(&Event::Click(ids::SAVE)));
             assert_eq!(names()[at], "Mine");

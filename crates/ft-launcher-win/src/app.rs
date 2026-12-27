@@ -2011,7 +2011,7 @@ fn replace_settings(
     let mut lines = String::new();
     if order == HotkeyOrder::Swapped {
         log("settings replace: the summon and history hotkeys are exchanged; both keep the values in effect");
-        lines = lang::sentences([lines, backup::text::swapped(&hotkey_text(summon_new), &hotkey_text(history_new))]);
+        lines = backup::text::swapped(&hotkey_text(summon_new), &hotkey_text(history_new));
         for v in &mut values {
             match v {
                 Value::Launcher(s) => s.hotkey = summon_now,

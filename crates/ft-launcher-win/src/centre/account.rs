@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ft_actions_win::Outcome;
+use ft_common::lang::Text;
 use ft_ui::centre::Person;
 use ft_ui::picture::Picture;
 
@@ -72,7 +73,7 @@ struct Account {
     /// Counts the sign-ins and sign-outs: news of an earlier one is dropped.
     turn: u32,
     /// Said under the buttons until the next press.
-    said: Option<&'static str>,
+    said: Option<Text>,
     asked: Option<Instant>,
     /// What an earlier run kept is being read: until then it is not known whether the person is signed in.
     reading: bool,
@@ -91,12 +92,12 @@ impl Account {
 
     /// The site was not told of the sign-out; a file that could not be deleted is still said.
     fn not_told(&mut self) {
-        self.said = Some(if self.said == Some(text::NOT_FORGOTTEN.s()) { text::NEITHER.s() } else { text::NOT_TOLD.s() });
+        self.said = Some(if self.said == Some(text::NOT_FORGOTTEN) { text::NEITHER } else { text::NOT_TOLD });
     }
 
     fn tries_the_browser(&mut self) -> u32 {
         self.tries += 1;
-        self.said = self.said.filter(|s| *s != text::NO_BROWSER);
+        self.said = self.said.filter(|t| *t != text::NO_BROWSER);
         self.tries
     }
 
@@ -262,10 +263,10 @@ pub fn arrived() -> bool {
                     a.tries += 1;
                     a.state = State::Out;
                     a.said = match why {
-                        Why::Offline => Some(text::OFFLINE.s()),
-                        Why::Site => Some(text::SITE_FAILED.s()),
-                        Why::Denied => Some(text::DENIED.s()),
-                        Why::Expired => Some(text::EXPIRED.s()),
+                        Why::Offline => Some(text::OFFLINE),
+                        Why::Site => Some(text::SITE_FAILED),
+                        Why::Denied => Some(text::DENIED),
+                        Why::Expired => Some(text::EXPIRED),
                         Why::Cancelled => None,
                     };
                 }
@@ -275,11 +276,11 @@ pub fn arrived() -> bool {
                 }
                 News::Gone => {
                     log("account: the site no longer knows this sign-in");
-                    a.said = Some(forget(&a.store).unwrap_or(text::SIGNED_OUT_THERE.s()));
+                    a.said = Some(forget(&a.store).unwrap_or(text::SIGNED_OUT_THERE));
                     a.state = State::Out;
                 }
                 News::NotTold => a.not_told(),
-                News::NoBrowser(n) if n == a.tries => a.said = Some(text::NO_BROWSER.s()),
+                News::NoBrowser(n) if n == a.tries => a.said = Some(text::NO_BROWSER),
                 News::NoBrowser(_) => {}
             }
         }
@@ -295,17 +296,17 @@ pub fn arrived() -> bool {
     any
 }
 
-fn keep(store: &Store, kept: &Kept) -> Option<&'static str> {
+fn keep(store: &Store, kept: &Kept) -> Option<Text> {
     store.save(kept).err().map(|e| {
         log(&format!("account: the sign-in was not saved ({e})"));
-        text::NOT_KEPT.s()
+        text::NOT_KEPT
     })
 }
 
-fn forget(store: &Store) -> Option<&'static str> {
+fn forget(store: &Store) -> Option<Text> {
     store.forget().err().map(|e| {
         log(&format!("account: the kept sign-in was not deleted ({e})"));
-        text::NOT_FORGOTTEN.s()
+        text::NOT_FORGOTTEN
     })
 }
 
@@ -318,7 +319,7 @@ fn browse(turn: u32, address: String) {
         }
     });
     if !started {
-        with(|a| a.said = Some(text::NO_BROWSER.s()));
+        with(|a| a.said = Some(text::NO_BROWSER));
     }
 }
 
@@ -351,7 +352,7 @@ pub fn items(out: &mut Vec<Item>) {
                 out.push(kit::buttons([kit::button(ID_SITE_SETTINGS, text::SITE_SETTINGS.s()), kit::button(ID_SIGN_OUT, text::SIGN_OUT.s())]));
             }
         }
-        out.push(kit::warn(a.said.unwrap_or_default()));
+        out.push(kit::warn(a.said.map_or("", |t| t.s())));
     });
 }
 
@@ -399,7 +400,7 @@ fn sign_in() {
             Ok(door) => door,
             Err(e) => {
                 log(&format!("account: no port to wait at ({e})"));
-                a.said = Some(text::NO_PORT.s());
+                a.said = Some(text::NO_PORT);
                 return None;
             }
         };
@@ -422,7 +423,7 @@ fn sign_in() {
         } else {
             with(|a| {
                 a.state = State::Out;
-                a.said = Some(text::NO_PORT.s());
+                a.said = Some(text::NO_PORT);
             });
         }
     }
@@ -591,8 +592,12 @@ mod tests {
         alone(|| {
             hear(0, News::NotTold);
             assert!(shown().contains(&kit::warn(text::NOT_TOLD.s())));
-            with(|a| a.said = Some(text::NOT_FORGOTTEN.s()));
-            hear(0, News::NotTold);
+            with(|a| a.said = Some(text::NOT_FORGOTTEN));
+            // Whatever the language is by then: it is shown in that one.
+            ft_common::lang::with(ft_common::lang::Lang::En, || {
+                assert!(shown().contains(&kit::warn(text::NOT_FORGOTTEN.both()[1])));
+                hear(0, News::NotTold);
+            });
             assert!(shown().contains(&kit::warn(text::NEITHER.s())));
         });
     }

@@ -110,7 +110,7 @@ pub mod text {
     }
 
     pub fn steps(steps: &[&str]) -> String {
-        trf!("接下来会{}。", "Next steps: {}.", steps.join(tr!("，然后", ", then")))
+        trf!("接下来会{}。", "Next steps: {}.", steps.join(tr!("，然后", ", then ")))
     }
 
     pub fn signed_in(project: Option<&str>) -> String {
