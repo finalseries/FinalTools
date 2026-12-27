@@ -66,6 +66,32 @@ fn req_1128_pinned_first_then_the_last_changed() {
 }
 
 #[test]
+fn req_1129_all_pinned_uses_the_first_head_for_each_id() {
+    let mut heads: Vec<_> = (1..=159).map(|n| head(n, None, 1)).collect();
+    for h in &mut heads {
+        h.pinned = h.id != note(159);
+    }
+    heads.push(head(2, None, 2)); // The first head for 2 is pinned.
+    let l = Library::new(vec![], heads);
+
+    assert!(l.all_pinned(&[]));
+    assert!(l.all_pinned(&[note(2)]));
+    assert!(!l.all_pinned(&[note(200)]));
+    for count in [3, 63, 64, 128, 160] {
+        let mut ids: Vec<_> = (1..=158).map(note).cycle().take(count).collect();
+        assert!(l.all_pinned(&ids));
+        for at in [0, count / 2, count - 1] {
+            let original = ids[at];
+            ids[at] = note(159);
+            assert!(!l.all_pinned(&ids));
+            ids[at] = note(200);
+            assert!(!l.all_pinned(&ids));
+            ids[at] = original;
+        }
+    }
+}
+
+#[test]
 fn bulk_changes_visit_selected_heads_once_in_library_order() {
     let mut l = Library::new(vec![], (1..=160).map(|n| head(n, None, 1)).collect());
     l.trash(&[note(2), note(159)], 10);
