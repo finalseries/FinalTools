@@ -2,6 +2,8 @@
 //! by name, what each row allows, and the list of aliases. Pure: the page draws what this gives and sends the edits
 //! back to the app, which applies them through 01's session, `preferences.json` and 03's `actions.json`.
 
+use std::collections::HashSet;
+
 use ft_common::tr;
 use ft_actions_core::registry::{Builtin, ContentKind, Named, CONTENT, NAMED};
 use ft_actions_core::settings::ActionSettings;
@@ -181,6 +183,13 @@ pub struct Inputs<'a> {
 /// Every command: the system entries, then the user items, each by name; then the named and the content actions in
 /// their tables' order.
 pub fn rows(i: &Inputs<'_>) -> Vec<Row> {
+    // The launcher limits how many pins it shows, not how many it stores. Keep short lists allocation-free.
+    let pins = &i.user.pinned;
+    let pin_index = (pins.len() > 64).then(|| pins.iter().collect::<HashSet<_>>());
+    let is_pinned = |key: &EntryKey| match &pin_index {
+        Some(index) => index.contains(key),
+        None => pins.contains(key),
+    };
     let hotkeys_of = |key: &EntryKey| -> Vec<String> {
         i.prefs.command_hotkeys.iter().filter(|c| c.target.key() == key).map(|c| (i.hotkey_name)(c.hotkey)).collect()
     };
@@ -205,7 +214,7 @@ pub fn rows(i: &Inputs<'_>) -> Vec<Row> {
                 packaged: e.location.is_none() && matches!(e.launch_target(), LaunchTarget::Packaged { .. }),
                 aliases: item.aliases.iter().map(|a| a.text.to_string()).collect(),
                 hotkeys: hotkeys_of(&e.key),
-                pinned: i.user.pinned.contains(&e.key),
+                pinned: is_pinned(&e.key),
                 disabled: i.prefs.disabled_entries.contains(&e.key),
                 broken: e.broken,
                 names,
@@ -223,7 +232,7 @@ pub fn rows(i: &Inputs<'_>) -> Vec<Row> {
             packaged: false,
             aliases: Vec::new(),
             hotkeys: hotkeys_of(&key),
-            pinned: i.user.pinned.contains(&key),
+            pinned: is_pinned(&key),
             disabled: r.action != Named::Settings && !i.actions.enabled(r.action),
             broken: false,
             names: r.names.iter().map(|n| IndexedName::new(n)).collect(),
@@ -463,7 +472,6 @@ mod tests {
     use super::*;
     use crate::prefs::{CommandHotkey, CommandHotkeys, CommandTarget, DisabledEntries};
     use ft_launcher_core::catalog::{CatalogBuilder, RawItem, RawTarget, ScanOutcome, SourceId, SOURCES};
-    use std::collections::HashSet;
 
     fn app(name: &str) -> RawItem {
         RawItem {
@@ -558,6 +566,20 @@ mod tests {
         assert_eq!(by_name(&rows, "gone.txt").note(), r"找不到文件 · C:\gone.txt");
         assert_eq!(by_name(&rows, "关机").note(), "已停用");
         assert_eq!(broken_items(&rows), vec![EntryKey::for_user_item(r"C:\gone.txt")]);
+    }
+
+    #[test]
+    fn req_424_long_pin_lists_preserve_row_order_and_membership() {
+        let mut w = World::new(&["Bravo", "Alpha"], &[r"C:\Docs\note.txt"], &[]);
+        let alpha = w.key_of("Alpha");
+        w.user.pinned = vec![EntryKey::for_named(Named::Settings), alpha.clone(), alpha];
+        let flags = |w: &World| w.rows().into_iter().map(|r| (r.id, r.pinned)).collect::<Vec<_>>();
+        let expected = flags(&w);
+        assert_eq!(expected.iter().filter(|(_, pinned)| *pinned).count(), 2);
+
+        let missing = (0..100).map(|n| EntryKey::new(format!("missing-{n}")));
+        w.user.pinned.splice(..0, missing);
+        assert_eq!(flags(&w), expected);
     }
 
     /// What needs care stands first and only there; the others by category; a group with nothing in it is not named.
