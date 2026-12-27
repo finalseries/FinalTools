@@ -36,7 +36,7 @@ fn context_id(rx: &Receiver<FromHelper>) -> u64 {
 }
 
 #[test]
-fn fresh_save_settings_recovery_and_original_png() {
+fn fresh_save_settings_and_original_png() {
     let (_guard, mut b, rx) = setup();
     let path = std::env::temp_dir().join(format!("ft-board-{}-{}", std::process::id(), now()));
     fs::create_dir(&path).unwrap();
@@ -79,12 +79,11 @@ fn fresh_save_settings_recovery_and_original_png() {
             assert!(start.elapsed() < Duration::from_secs(5));
             b.tick(now());
         }
-        let options = b.entries[&id].window.menu_options();
-        assert_eq!(options.enabled(Command::SaveAs), fails);
-        assert!(!b.entries[&other]
-            .window
-            .menu_options()
-            .enabled(Command::SaveAs));
+        // Whether the save worked or not (SC-REQ-412).
+        for pin in [id, other] {
+            let options = b.entries[&pin].window.menu_options();
+            assert!(options.enabled(Command::SaveAs));
+        }
         assert_eq!(b.pins.get(id), Some(&before));
     }
     let path = fs::read_dir(&dir.0)
@@ -433,6 +432,7 @@ fn toggle_capture_and_modeless_confirmation() {
     let original = *b.pins.get(a).unwrap();
     save::with_dialog(|| {
         b.handle_run(Action::TogglePins, 0, false);
+        assert_eq!(receive(&rx), FromHelper::Notice(Notice::DialogOpen));
         assert!(b.merge_state(State::default()).dialog);
         assert!(b.pins.get(a).unwrap().visible());
     });
@@ -465,7 +465,9 @@ fn toggle_capture_and_modeless_confirmation() {
         "确定要关闭全部 2 张贴图吗？"
     );
     b.handle_run(Action::ClosePins, 0, false);
+    assert!(rx.try_recv().is_err());
     b.handle_run(Action::TogglePins, 0, false);
+    assert_eq!(receive(&rx), FromHelper::Notice(Notice::DialogOpen));
     command(&mut b, c, Command::Close);
     assert!(b.create_centered(image(1, 1), true).is_err());
     assert!(rx.try_recv().is_err());

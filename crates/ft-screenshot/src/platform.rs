@@ -3,7 +3,10 @@ use ft_shot_core::wire::FromHelper;
 use std::{
     fs::File,
     os::windows::io::{AsRawHandle, FromRawHandle},
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Mutex, OnceLock,
+    },
 };
 use windows::core::PCWSTR;
 use windows::Win32::{
@@ -16,6 +19,7 @@ use windows::Win32::{
             SetErrorMode, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, SEM_NOGPFAULTERRORBOX,
         },
         LibraryLoader::GetModuleHandleW,
+        Pipes::GetNamedPipeServerProcessId,
         Threading::{ExitProcess, GetCurrentProcess, TerminateProcess},
         WindowsProgramming::QueryUnbiasedInterruptTime,
     },
@@ -27,6 +31,8 @@ use windows::Win32::{
 
 static OUTPUT: OnceLock<File> = OnceLock::new();
 static WRITE: Mutex<()> = Mutex::new(());
+/// The process that made the pipes, 0 if unknown.
+static HOST: AtomicU32 = AtomicU32::new(0);
 
 pub fn install() -> Option<(File, &'static File)> {
     // https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-seterrormode
@@ -40,6 +46,12 @@ pub fn install() -> Option<(File, &'static File)> {
         {
             return None;
         }
+        // An anonymous pipe is a named one underneath.
+        // https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeserverprocessid
+        let mut host = 0;
+        if GetNamedPipeServerProcessId(input, &mut host).is_ok() {
+            HOST.store(host, Ordering::Relaxed);
+        }
         // The host transfers two distinct synchronous pipe ends. Only these Files own them.
         let input = File::from_raw_handle(input.0);
         OUTPUT.set(File::from_raw_handle(output.0)).ok()?;
@@ -48,6 +60,13 @@ pub fn install() -> Option<(File, &'static File)> {
         std::panic::set_hook(Box::new(|_| crash()));
         Some((input, OUTPUT.get()?))
     }
+}
+
+/// Whether the user is in a window of the host.
+pub fn host_in_front() -> bool {
+    let mut process = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process)) };
+    process != 0 && process == HOST.load(Ordering::Relaxed)
 }
 
 pub fn now() -> u64 {

@@ -59,7 +59,7 @@ around it. The search runs once for each monitor, after the first frame is up.
 
 15 by 9 pixels of the screen, each a block of 16 logical pixels with a line between it and the next. The row and the
 column of the cursor are tinted, and the pixel itself has a black and white frame that shows on every colour. Blocks
-beyond the edge of the desktop are grey.
+beyond the edge of the desktop are black, without the tint.
 
 ## 6. Recognition on the bar
 

@@ -40,6 +40,7 @@ its own, so it takes as long for a picture of 30 000 rows as for a short one.
 - **It sends no input.** Scrolling for the user would need simulated input, which the screenshot helper may not send.
 - **It hooks nothing.** `Esc` is a hot key of the bar's window (`RegisterHotKey`), only while the bar is there. If another
   program holds that key, the button is the way out and does not name it. Other programs do not get `Esc` for that time.
+  FinalTools itself does: while one of its windows is in front, such as the question before it quits, the key is let go.
 - **It asks other programs nothing.** It sees pixels and no scroll bars or documents.
 - Pictures stay in the memory of the helper, as all captures do.
 

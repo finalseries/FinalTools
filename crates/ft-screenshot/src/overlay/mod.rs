@@ -48,13 +48,7 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
         Graphics::{Dwm::DwmFlush, Gdi::*},
-        System::{
-            LibraryLoader::GetModuleHandleW,
-            RemoteDesktop::{
-                WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
-                NOTIFY_FOR_THIS_SESSION,
-            },
-        },
+        System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
 };
@@ -265,9 +259,6 @@ impl Overlay {
             }
         }
         let primary = primary.unwrap_or(panes[0].window.0);
-        // https://learn.microsoft.com/windows/win32/api/wtsapi32/nf-wtsapi32-wtsregistersessionnotification
-        unsafe { WTSRegisterSessionNotification(primary, NOTIFY_FOR_THIS_SESSION) }
-            .map_err(|_| Notice::CaptureFailed)?;
         let loupe = loupe::Loupe::new(settings, &layout)?;
         let mut overlay = Self::new(layout, purpose, frozen, primary, settings, prefs);
         overlay.loupe = loupe;
@@ -871,7 +862,6 @@ impl<F> Drop for Overlay<F> {
         self.editor.get_mut().take();
         // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setforegroundwindow
         unsafe {
-            let _ = WTSUnRegisterSessionNotification(self.primary);
             let foreground = GetForegroundWindow();
             if self.panes.iter().any(|p| p.window.0 == foreground)
                 && IsWindow(Some(self.trigger)).as_bool()
@@ -1143,7 +1133,6 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             GetKeyState(VK_SHIFT.0 as i32) < 0,
         ),
         WM_CLOSE => overlay.cancel(),
-        WM_WTSSESSION_CHANGE if w.0 as u32 == WTS_SESSION_LOCK => overlay.close.set(true),
         // Also sent when nothing moved or scaled, such as for a new refresh
         // rate. The frozen image still fits then, so compare before closing.
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => overlay.check_layout.set(true),

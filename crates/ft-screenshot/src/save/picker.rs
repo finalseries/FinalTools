@@ -261,9 +261,11 @@ fn show(owner: HWND, prompt: &Prompt<'_>, cancel: &Arc<Cancellation>) -> Result<
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(options(dialog.GetOptions()?))?;
-        let folder: IShellItem =
-            SHCreateItemFromParsingName(&HSTRING::from(prompt.folder.as_os_str()), None)?;
-        dialog.SetFolder(&folder)?;
+        if let Some(folder) = prompt.folder {
+            // It can go away until here. The dialog opens all the same.
+            let _ = SHCreateItemFromParsingName(&HSTRING::from(folder.as_os_str()), None)
+                .and_then(|folder: IShellItem| dialog.SetFolder(&folder));
+        }
         dialog.SetFileTypes(&filters)?;
         dialog.SetFileTypeIndex(index(prompt.format))?;
         // Leave SetDefaultExtension unset. SaveName resolves the final leaf.

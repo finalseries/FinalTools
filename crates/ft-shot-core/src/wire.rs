@@ -15,7 +15,7 @@ use crate::{
 use ft_common::lang::Lang;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 pub const MAX_JSON: usize = 1 << 20;
 
 /// One successful parent directory, only for the lifetime of the host.
@@ -40,11 +40,7 @@ impl TryFrom<String> for SaveFolder {
     type Error = &'static str;
 
     fn try_from(path: String) -> Result<Self, Self::Error> {
-        let drive = path.strip_prefix(r"\\?\").unwrap_or(&path);
-        if drive.as_bytes().get(1) == Some(&b':')
-            && path.encode_utf16().count() < 32_768
-            && valid_folder(&path)
-        {
+        if path.encode_utf16().count() < 32_768 && valid_folder(&path) {
             Ok(Self(path))
         } else {
             Err("invalid save directory")

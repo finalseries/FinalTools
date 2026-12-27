@@ -34,11 +34,10 @@ pub enum MenuItem {
 }
 
 /// Supplied per pin by the output controller. Copy stays disabled until
-/// the controller has a clipboard committer. Save As is a recovery action.
+/// the controller has a clipboard committer.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MenuOptions<'a> {
     pub copy_available: bool,
-    pub save_as_recovery: bool,
     pub extensions: &'a [MenuExtension],
 }
 
@@ -46,7 +45,6 @@ impl MenuOptions<'_> {
     pub fn enabled(self, command: Command) -> bool {
         match command {
             Command::Copy => self.copy_available,
-            Command::SaveAs => self.save_as_recovery,
             Command::Extension(id) => self.extensions.iter().any(|e| e.id == id && e.enabled),
             _ => true,
         }
@@ -63,10 +61,8 @@ pub fn menu_items(topmost: bool, options: MenuOptions<'_>) -> Vec<MenuItem> {
     let mut menu = vec![
         item(Command::Copy, tr!("复制 (Ctrl+C)", "Copy (Ctrl+C)")),
         item(Command::Save, tr!("保存 (Ctrl+S)", "Save (Ctrl+S)")),
+        item(Command::SaveAs, tr!("另存为…", "Save as…")),
     ];
-    if options.save_as_recovery {
-        menu.push(item(Command::SaveAs, tr!("另存为…", "Save as…")));
-    }
     menu.extend(
         options
             .extensions
