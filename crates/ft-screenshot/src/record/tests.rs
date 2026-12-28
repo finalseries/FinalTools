@@ -341,12 +341,17 @@ fn loud(sound: &(u64, Vec<[i16; 2]>)) -> Vec<u64> {
 #[test]
 fn the_playback_device_is_heard_or_the_reason_known() {
     let ear = Ear::new(Source::System, true).unwrap();
-    let until = now() + 20 * SECOND;
-    while ear.state() == Hearing::Opening {
-        assert!(now() < until);
-        sleep(Duration::from_millis(5));
+    for _ in 0..3 {
+        let until = now() + 20 * SECOND;
+        while ear.state() == Hearing::Opening {
+            assert!(now() < until);
+            sleep(Duration::from_millis(5));
+        }
+        assert!(ear.wanted());
+        // Faster than its thread looks.
+        ear.want(false);
+        ear.want(true);
     }
-    assert!(ear.wanted());
     ear.want(false);
     assert_eq!((ear.state(), ear.end()), (Hearing::Off, None));
 }

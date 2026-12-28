@@ -3,10 +3,10 @@
 `specs/screenshot/11-screen-recording/SPEC.md` says what it does. This document says how, and what was measured. It comes in
 four steps:
 
-1. **Recording and saving** (this one): the region, the bar, the film without sound, and what is left after a crash.
-2. System sound and microphone.
+1. **Recording and saving**: the region, the bar, the film without sound, and what is left after a crash.
+2. **System sound and microphone** (this one): a switch for each on the bar and in the settings, and one sound track.
 3. Keys and pointer shown in the film, and annotation while it records.
-4. The switches on the bar, a shortcut, and the README.
+4. The other switches, a shortcut, and the README.
 
 Until step 3 **录屏** on the capture bar is off while there are marks, for they could not be taken along.
 
@@ -19,7 +19,9 @@ Until step 3 **录屏** on the capture bar is off while there are marks, for the
 | `ft-screenshot/src/record/bar.rs` | How the bar looks and where it goes |
 | `ft-screenshot/src/record/job.rs` | One recording, on a thread of its own |
 | `ft-screenshot/src/record/grab.rs` | The picture of the screen, with the pointer |
-| `ft-screenshot/src/record/encode.rs` | H.264 in MP4, by Media Foundation |
+| `ft_shot_core::record::sound` | The line of time of a source, the parts of it that are in the film, and the mixing. Pure as well |
+| `ft-screenshot/src/record/hear.rs` | What the playback device plays and what the microphone hears, by WASAPI |
+| `ft-screenshot/src/record/encode.rs` | H.264 and AAC in MP4, by Media Foundation |
 | `ft-screenshot/src/record/files.rs` | The folder, the names and what is left in it |
 
 The helper records, not the host, as for all pictures. The film goes from the thread to the disk, and never over the pipe.
@@ -43,6 +45,16 @@ The helper records, not the host, as for all pictures. The film goes from the th
 - **When the program closes** there are 850 milliseconds to end the film, for the host ends the helper after one second.
 - The bar, the border and the countdown are left out of what is read (`WDA_EXCLUDEFROMCAPTURE`). Where Windows can not do that
   the bar has to have room beside the region.
+- **Each source has a line of time.** A device tells when each piece of sound was heard, so a piece goes to its place on the
+  line. Where there is nothing, as while no program plays, is silence. The film takes from the lines what belongs to each of its
+  parts, so a pause is left out of the sound as it is of the picture, and the sound is as long as the film to the sample.
+- **The clock of a sound device runs a little differently** from that of the system. When it is 10 ms off, the sound is made
+  longer or shorter by a 500th until it is right again. That is 3 hundredths of a semitone. The rest of the time the samples are
+  as they came.
+- **A source that is late is waited for** for 0.3 seconds. After that it was silent. A device that is gone is looked for twice in
+  a second, and so is a new default.
+- **The microphone is open only while its switch is on**, before the recording for its level, and it is let go of as soon as the
+  last sound is written. A microphone that can not be used turns its switch off and says why, and a countdown goes back.
 - **It sends no input and hooks nothing.** `Esc` is a hot key of the bar, only before the recording begins.
 
 ## 3. Measured

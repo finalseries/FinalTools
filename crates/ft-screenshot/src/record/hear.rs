@@ -140,7 +140,6 @@ fn work(ear: &Weak<Shared>) {
             next = now() + AGAIN;
             match Device::open(ear.source()) {
                 Ok(device) => {
-                    ear.found(State::Hears);
                     drop(ear);
                     device.listen(&there);
                     // At once, for the default can be another one now.
@@ -241,6 +240,8 @@ impl Device {
                 ear.found(State::Opening);
                 return;
             }
+            // Each time, for it can have been turned off and on in between.
+            ear.found(State::Hears);
             if now() > looked + AGAIN {
                 looked = now();
                 if default(&self.all, self.flow).map_or(true, |(_, id)| id != self.id) {
