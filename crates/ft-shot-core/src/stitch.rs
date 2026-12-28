@@ -169,6 +169,14 @@ struct Join {
     open: [usize; STRIPS],
 }
 
+/// While this frame waits, the picture it was matched against cannot change.
+/// The next step takes it before comparing a new frame.
+struct Pending {
+    near: Near,
+    frame: Vec<u8>,
+    analysis: Option<(Vec<Row>, Profile)>,
+}
+
 pub struct Stitcher {
     width: usize,
     height: usize,
@@ -188,8 +196,7 @@ pub struct Stitcher {
     max_bytes: usize,
     /// Of the last frame.
     profile: Profile,
-    /// The frame before and how far it went, if it was only near.
-    near: Option<(isize, Vec<u8>)>,
+    near: Option<Pending>,
     /// Earlier frames, by the row of the picture where they begin.
     past: Vec<(usize, Profile)>,
     /// Which of them is looked at next, from the last one on.
@@ -1399,11 +1406,33 @@ impl Stitcher {
     /// comes: it is added now if it was only near. If it was lost, the next one
     /// of the earlier frames is looked at. None if nothing was left to do.
     pub fn rest(&mut self) -> Option<Result<Step, Error>> {
-        if let Some((_, frame)) = self.near.take() {
-            return Some(self.step(&frame, true));
+        if let Some(pending) = self.near.take() {
+            return Some(self.add_pending(pending));
         }
         let (profile, left) = self.lost.take()?;
         Some(self.look_back(profile, left))
+    }
+
+    fn add_pending(&mut self, pending: Pending) -> Result<Step, Error> {
+        let Pending {
+            near,
+            frame,
+            analysis,
+        } = pending;
+        let (new, profile) = match analysis {
+            Some(saved) => saved,
+            None => (
+                rows(self.width, self.height, &frame)?,
+                Profile::new(self.width, self.height, &frame)?,
+            ),
+        };
+        let join = self.join_near(&near)?;
+        self.add(
+            &frame,
+            new,
+            profile,
+            (near.up.unsigned_abs(), join, near.over),
+        )
     }
 
     fn step(&mut self, bgra: &[u8], end: bool) -> Result<Step, Error> {
@@ -1431,7 +1460,7 @@ impl Stitcher {
                 let Some(near) = near::find(&self.profile, &profile)? else {
                     // The one before is the way to this one.
                     return match before {
-                        Some((_, before)) => match self.step(&before, true)? {
+                        Some(pending) => match self.add_pending(pending)? {
                             Step::Added(some) => Ok(match self.step(bgra, end)? {
                                 Step::Added(more) => Step::Added(some + more),
                                 other => other,
@@ -1450,14 +1479,21 @@ impl Stitcher {
                 let up = near.up.unsigned_abs();
                 // What is drawn between two pixels while it scrolls is sharp again
                 // when it rests. Not if there is soon too little in common.
-                let rests = before.is_some_and(|before| before.0 == near.up);
+                let rests = before.is_some_and(|before| before.near.up == near.up);
                 if !end && !rests && up * 3 < self.height {
                     let mut frame = Vec::new();
                     frame
                         .try_reserve_exact(bgra.len())
                         .map_err(|_| Error::OutOfMemory)?;
                     frame.extend_from_slice(bgra);
-                    self.near = Some((near.up, frame));
+                    // Keep at most 4096 rows of analysis (448 bytes each on
+                    // x64). A tall narrow frame can be much smaller than that.
+                    let analysis = (self.height <= 4096).then_some((new, profile));
+                    self.near = Some(Pending {
+                        near,
+                        frame,
+                        analysis,
+                    });
                     return Ok(Step::Near);
                 }
                 (up, self.join_near(&near)?, near.over)

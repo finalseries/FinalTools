@@ -560,9 +560,11 @@ impl Desk {
     fn search_more(&mut self) {
         let found = std::mem::take(&mut self.search.hits);
         self.search_again();
-        let library = self.notes.library();
-        let there = found.into_iter().filter(|id| library.head(*id).is_some());
-        self.search.hits.extend(there);
+        let ids = found.iter().copied();
+        let head = self.notes.library().lookup_needed(ids.len(), ids.clone());
+        self.search
+            .hits
+            .extend(ids.filter(|id| head(*id).is_some()));
     }
 
     /// The places to mark in the note shown.
@@ -800,6 +802,36 @@ mod tests {
             },
             None,
         )
+    }
+
+    #[test]
+    fn undo_keeps_edited_search_hits_and_drops_deleted_ones() {
+        let now = Now { date: 1, tick: 0 };
+        let mut desk = empty_desk();
+        for _ in 0..80 {
+            desk.add_text("meeting", now).unwrap();
+        }
+        for _ in 0..2 {
+            desk.add_text("other", now).unwrap();
+        }
+        desk.open();
+        desk.search("meeting");
+        desk.edit(now, |e| {
+            e.select_all();
+            e.type_text("changed").unwrap();
+        })
+        .unwrap();
+        let mut expected = desk.list();
+        assert_eq!(expected.len(), 80);
+        let gone = expected.remove(10);
+        desk.trash(&[gone], now);
+        desk.delete(&[gone], now);
+        let restored = expected[20];
+        desk.trash(&[restored], now);
+        desk.take_back(now);
+        assert_eq!(desk.list(), expected);
+        assert_eq!(desk.shown(), Some(restored));
+        assert!(!desk.search.hits.contains(&gone));
     }
 
     #[test]
