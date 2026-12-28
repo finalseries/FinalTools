@@ -517,6 +517,14 @@ fn words_are_followed_until_the_last_is_sung(cx: &mut TestAppContext) {
         let _ = (after(2_000, cx), after(0, cx));
         let before = after(0, cx);
         assert_eq!(after(50, cx), before);
+        // Its end is before its last word is sung.
+        let mut s = host.shown.borrow().as_ref().unwrap().strip.as_ref().clone();
+        s.lines[0].sung = vec![(0, 0), (90_000, 3)];
+        s.progress = Some(Progress { at: 2_900, of: 3_000, moves: true, seeks: true });
+        show(&host, &view, cx, s);
+        let _ = (after(200, cx), after(0, cx));
+        let before = after(0, cx);
+        assert_eq!(after(50, cx), before);
     }
 }
 

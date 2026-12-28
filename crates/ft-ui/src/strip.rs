@@ -440,7 +440,8 @@ impl Render for StripWindow {
         let glide = sung.checked_sub(1).map(|k| {
             let to = tree.lines.get(sung).map_or(tree.progress.map_or(0, |p| p.of), |l| l.at);
             let held = self.slides.held("").is_some();
-            let moves = !held && tree.progress.is_some_and(|p| p.moves);
+            // At the end nothing goes on, whatever the line has still to come.
+            let moves = !held && tree.progress.is_some_and(|p| p.moves && (p.of == 0 || at < p.of));
             self.follows.glide((tree.lines[k].at, to), at, held, moves, still, now).with(&tree.lines[k].sung)
         });
         let (mut quiet, mut words) = (None, None);
@@ -451,7 +452,7 @@ impl Render for StripWindow {
                 window.request_animation_frame();
             }
             let due = strip.lines.partition_point(|l| l.at <= at);
-            let says = |k: Option<usize>| k.and_then(|k| strip.lines.get(k)).map_or("", |l| l.text.trim()).to_string();
+            let says = |k: Option<usize>| k.and_then(|k| strip.lines.get(k)).map(|l| l.text.as_str()).filter(|t| !t.trim().is_empty()).unwrap_or_default().to_string();
             let turn = self.line.0;
             self.turn_line(says(due.checked_sub(1)).into(), glide);
             if self.line.0 != turn {
