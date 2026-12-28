@@ -1217,7 +1217,7 @@ fn loupe_paints_unshaded_blocks_only_on_the_monitor_under_the_cursor() {
                 continue;
             }
             for (i, at) in ft_shot_core::loupe::samples(target).enumerate() {
-                let [b, g, r2, _] = o.frozen.pixel(at).unwrap_or([96, 96, 96, 255]);
+                let [b, g, r2, _] = o.frozen.pixel(at).unwrap_or([0, 0, 0, 255]);
                 let (column, row) = (i as i32 % 15, i as i32 / 15);
                 if (column == 7) != (row == 4) {
                     continue;

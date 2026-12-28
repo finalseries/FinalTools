@@ -582,7 +582,9 @@ fn save_dialog_blocks_toggle_but_confirmation_locks_all_user_interactions() {
     let mut p = PinCollection::default();
     let a = add(&mut p);
     assert_eq!(p.stats(true), (1, 0, true));
-    assert_eq!(p.toggle_all(false, true), Ignored);
+    assert_eq!(p.toggle_all(false, true), Notify(Notice::DialogOpen));
+    assert_eq!(p.toggle_all(true, true), Ignored);
+    assert!(p.get(a).unwrap().visible());
     // A background write without a dialog does not block or cancel on hide.
     assert_eq!(p.toggle_all(false, false), Hide(vec![a]));
     let b = add(&mut p);
@@ -596,7 +598,8 @@ fn save_dialog_blocks_toggle_but_confirmation_locks_all_user_interactions() {
     assert_eq!(p.stats(false), (2, 1, true));
     assert_eq!(p.request_close_all(false), RaiseConfirmation);
     assert_eq!(p.create(1, 1, at(0, 0), false), Err(CreateError::Locked));
-    assert_eq!(p.toggle_all(false, false), Ignored);
+    assert_eq!(p.toggle_all(false, false), Notify(Notice::DialogOpen));
+    assert_eq!(p.stats(false), (2, 1, true));
     assert!(p.hide_visible_for_capture().is_empty());
     for command in [Command::Close, Command::ToggleTopmost, Command::Save] {
         assert_eq!(cmd(&mut p, b, command), Ignored);
@@ -656,7 +659,7 @@ fn fifty_plus_one_pins_can_move_zoom_and_close_independently() {
 }
 
 #[test]
-fn menu_and_keyboard_share_copy_gate_recovery_and_extension_availability() {
+fn menu_and_keyboard_share_copy_gate_and_extension_availability() {
     use Command::*;
     use MenuItem::{Action, Separator};
     let mut p = PinCollection::default();
@@ -675,6 +678,12 @@ fn menu_and_keyboard_share_copy_gate_recovery_and_extension_availability() {
             Action {
                 command: Save,
                 label: "保存 (Ctrl+S)",
+                enabled: true,
+                checked: false
+            },
+            Action {
+                command: SaveAs,
+                label: "另存为…",
                 enabled: true,
                 checked: false
             },
@@ -706,13 +715,14 @@ fn menu_and_keyboard_share_copy_gate_recovery_and_extension_availability() {
             },
         ]
     );
-    for command in [Copy, SaveAs, Extension(0x2000)] {
+    for command in [Copy, Extension(0x2000)] {
         assert_eq!(cmd(&mut p, id, command), Ignored);
     }
-    assert_eq!(cmd(&mut p, id, Save), Dispatch(id, Save));
+    for command in [Save, SaveAs] {
+        assert_eq!(cmd(&mut p, id, command), Dispatch(id, command));
+    }
     let enabled = MenuOptions {
         copy_available: true,
-        save_as_recovery: true,
         extensions: &[MenuExtension {
             id: 0x2000,
             label: ft_common::lang::Text::same("识别文字"),

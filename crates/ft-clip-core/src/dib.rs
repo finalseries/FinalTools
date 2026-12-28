@@ -220,9 +220,8 @@ pub fn read(dib: &[u8], limit: u64) -> Result<ImageBody, DibError> {
         let row = &dib[info.rows_at + src * info.stride..][..info.stride];
         match info.bits_per_pixel {
             32 if standard && (!declared || a == (Field { shift: 24, bits: 8 })) => {
-                for px in row[..w * 4].chunks_exact(4) {
-                    out.extend_from_slice(&[px[0], px[1], px[2], if declared { px[3] } else { 0xFF }]);
-                }
+                // At 32 bpp the stride is exactly width * 4. ImageBody::new makes padding opaque.
+                out.extend_from_slice(row);
             }
             32 | 16 => {
                 let bytes = usize::from(info.bits_per_pixel / 8);
@@ -301,4 +300,38 @@ pub fn write(image: &ImageBody, form: Form) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard_rows_match_equivalent_swapped_bitfields() {
+        let pixels = (0..60).map(|i| (i * 17) as u8).collect();
+        let image = ImageBody::new(5, 3, pixels, Alpha::Declared).unwrap();
+        for height in [3i32, -3] {
+            for alpha in [0u32, 0xFF00_0000] {
+                let mut standard = write(&image, Form::V5).unwrap();
+                standard[8..12].copy_from_slice(&height.to_le_bytes());
+                standard[52..56].copy_from_slice(&alpha.to_le_bytes());
+                // A colour table before the rows and trailing data must both be skipped.
+                standard[32..36].copy_from_slice(&1u32.to_le_bytes());
+                standard.splice(V5..V5, [7; 4]);
+                let end = standard.len();
+                standard.extend_from_slice(&[9; 4]);
+
+                // Force the general decoder by exchanging the red and blue masks and samples.
+                let mut swapped = standard.clone();
+                swapped[40..44].copy_from_slice(&0xFFu32.to_le_bytes());
+                swapped[48..52].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+                for pixel in swapped[V5 + 4..end].chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+                assert_eq!(read(&standard, 60).unwrap().pixels(), read(&swapped, 60).unwrap().pixels());
+                assert_eq!(read(&standard, 59).err(), Some(DibError::TooLarge));
+                assert_eq!(read(&standard[..end - 1], 59).err(), Some(DibError::Truncated));
+            }
+        }
+    }
 }

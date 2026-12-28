@@ -272,11 +272,15 @@ pub(super) fn measure(release: bool) {
                 assert_eq!(read(h, 10), count);
             }
             let change = !release && !first;
+            if release && !first {
+                // Locking the computer ends nothing (SC-EDGE-109).
+                let lock = WTS_SESSION_LOCK as usize;
+                send(h, WM_WTSSESSION_CHANGE, lock, 0);
+                assert!(unsafe { IsWindow(Some(h)) }.as_bool());
+            }
             let end = Instant::now();
             let (message, key) = if change {
                 (WM_APP + 42, 0)
-            } else if release && !first {
-                (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize)
             } else {
                 (WM_KEYDOWN, VK_ESCAPE.0 as usize)
             };

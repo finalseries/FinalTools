@@ -394,7 +394,7 @@ fn faults(user: HWND) {
     }
     for (args, language, notices) in [
         (&["--ocr=none"][..], None, &[Notice::OcrNoLanguage][..]),
-        (&["--ocr=broken"], None, &[Notice::OcrNoLanguage]),
+        (&["--ocr=broken"], None, &[Notice::OcrUnavailable]),
         (
             &["--ocr=none"],
             Some("ja"),

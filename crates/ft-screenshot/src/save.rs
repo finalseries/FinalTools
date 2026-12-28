@@ -1,4 +1,5 @@
 //! Save operations for the overlay and pin window entry points.
+mod disk;
 mod picker;
 
 use crate::platform::report;
@@ -107,7 +108,7 @@ pub struct Request<P = Arc<[u8]>> {
 /// Ok(()) completes an overlay. Pins and failed or cancelled edits stay put.
 pub struct Job {
     cancel: Arc<Cancellation>,
-    done: Receiver<(Result<(), Error>, bool)>,
+    done: Receiver<Result<(), Error>>,
 }
 
 impl Job {
@@ -116,13 +117,6 @@ impl Job {
     }
 
     pub fn try_finish(&self) -> Result<Result<(), Error>, mpsc::TryRecvError> {
-        self.try_finish_with_mode().map(|(result, _)| result)
-    }
-
-    // Only an actual automatic attempt can enable recovery on this pin.
-    pub(crate) fn try_finish_with_mode(
-        &self,
-    ) -> Result<(Result<(), Error>, bool), mpsc::TryRecvError> {
         self.done.try_recv()
     }
 }
@@ -186,8 +180,7 @@ impl<P: AsRef<[u8]> + Send + 'static> Request<P> {
         std::thread::Builder::new()
             .name("shot-save".into())
             .spawn(move || {
-                let mut automatic = false;
-                let result = self.run(HWND(owner as *mut _), time, worker, &report, &mut automatic);
+                let result = self.run(HWND(owner as *mut _), time, worker, &report);
                 match &result {
                     Ok(Saved { folder, file_name }) => report(FromHelper::Saved {
                         folder: folder.clone(),
@@ -199,7 +192,7 @@ impl<P: AsRef<[u8]> + Send + 'static> Request<P> {
                         }
                     }
                 }
-                let _ = tx.send((result.map(|_| ()), automatic));
+                let _ = tx.send(result.map(|_| ()));
             })?;
         Ok(Job { cancel, done })
     }
@@ -210,19 +203,23 @@ impl<P: AsRef<[u8]> + Send + 'static> Request<P> {
         time: LocalTime,
         cancel: Arc<Cancellation>,
         report: impl FnOnce(FromHelper),
-        automatic: &mut bool,
     ) -> Result<Saved, Error> {
         let timeout = Duration::from_millis(ft_shot_core::watch::STARTUP_TIMEOUT);
         let (previous, latest) = context(&cancel, timeout, report)?;
         let options = self.source.options(latest)?;
-        *automatic = self.action == Action::Save
-            && options.save_mode == ft_shot_core::settings::SaveMode::Automatic;
-        let dest = Destination::choose(&options, previous.as_ref(), self.action, time, |prompt| {
-            if cancel.is_cancelled() {
-                return Ok(None);
-            }
-            with_dialog(|| picker::pick(owner, prompt, Arc::clone(&cancel)))
-        })?;
+        let dest = Destination::choose(
+            &options,
+            previous.as_ref(),
+            self.action,
+            time,
+            disk::pictures,
+            |prompt| {
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                with_dialog(|| picker::pick(owner, prompt, Arc::clone(&cancel)))
+            },
+        )?;
         dest.write(
             Image {
                 width: self.width,
@@ -230,6 +227,7 @@ impl<P: AsRef<[u8]> + Send + 'static> Request<P> {
                 bgra: self.bgra.as_ref(),
             },
             &cancel,
+            &disk::System,
         )
     }
 }

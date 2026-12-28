@@ -64,6 +64,8 @@ pub enum Notice {
     SaveFailed { reason: SaveError },
     OcrNoText,
     OcrNoLanguage,
+    /// The installed languages could not be read, or not in time.
+    OcrUnavailable,
     OcrLanguageInvalid,
     OcrTooLarge { max: u32 },
     OcrTimeout,
@@ -74,6 +76,8 @@ pub enum Notice {
     CaptureFailed,
     PinFailed { reason: PinError },
     PinReducedDepth,
+    /// The action waits for no one: a dialog of the plug-in is in its way.
+    DialogOpen,
 }
 
 impl Notice {
@@ -97,6 +101,7 @@ impl Notice {
             },
             Self::OcrNoText => tr!("图中找不到可识别的文字", "No text was found in the picture"),
             Self::OcrNoLanguage => tr!("没有可用的识别语言，请在 Windows 设置中安装或在设置中心选择已安装的语言", "No language is available for text recognition. Install one in Windows Settings, or choose an installed one in Settings"),
+            Self::OcrUnavailable => tr!("文字识别暂时无法使用，请稍后再试", "Text recognition is not available right now. Try again in a moment"),
             Self::OcrLanguageInvalid => tr!("所选识别语言不可用，已改用系统语言", "The chosen recognition language is not available. The system language is used instead"),
             Self::OcrTooLarge { max } => return trf!("图片超过识别上限（最大边长 {max} 像素）", "The picture is too large for text recognition (longest side: {max} pixels)"),
             Self::OcrTimeout => tr!("识别超时，请重试", "Text recognition took too long. Try again"),
@@ -122,6 +127,7 @@ impl Notice {
                 PinError::WebAddress => tr!("不支持从网址打开图片", "Pictures can't be opened from a web address"),
             },
             Self::PinReducedDepth => tr!("贴图已创建，图片已转换为每通道 8 位", "The pin was created. The picture was converted to 8 bits per channel"),
+            Self::DialogOpen => tr!("请先处理已打开的对话框", "Answer the open dialog first"),
         }
         .to_owned()
     }

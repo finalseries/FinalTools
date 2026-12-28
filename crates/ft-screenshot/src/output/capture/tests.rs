@@ -66,7 +66,14 @@ struct Work {
 
 impl Work {
     fn write(&self) -> Result<(), Error> {
-        let dest = Destination::choose(&self.options, None, self.action, TIME, |_| panic!())?;
+        let dest = Destination::choose(
+            &self.options,
+            None,
+            self.action,
+            TIME,
+            || None,
+            |_| panic!(),
+        )?;
         dest.write(
             Image {
                 width: self.rect.width() as u32,
@@ -74,6 +81,7 @@ impl Work {
                 bgra: &self.bgra,
             },
             &self.cancel,
+            &crate::output::tests::Linked,
         )
         .map(|_| ())
     }

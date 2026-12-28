@@ -15,7 +15,7 @@ use crate::{
 use ft_common::lang::Lang;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 pub const MAX_JSON: usize = 1 << 20;
 
 /// One successful parent directory, only for the lifetime of the host.
@@ -39,12 +39,12 @@ impl std::fmt::Debug for SaveFolder {
 impl TryFrom<String> for SaveFolder {
     type Error = &'static str;
 
-    fn try_from(path: String) -> Result<Self, Self::Error> {
-        let drive = path.strip_prefix(r"\\?\").unwrap_or(&path);
-        if drive.as_bytes().get(1) == Some(&b':')
-            && path.encode_utf16().count() < 32_768
-            && valid_folder(&path)
-        {
+    fn try_from(mut path: String) -> Result<Self, Self::Error> {
+        if path.encode_utf16().count() < 32_768 && valid_folder(&path) {
+            // Windows takes `unc` in any case, the paths of Rust do not.
+            if path.get(..8).is_some_and(|start| start.eq_ignore_ascii_case(r"\\?\UNC\")) {
+                path.replace_range(4..7, "UNC");
+            }
             Ok(Self(path))
         } else {
             Err("invalid save directory")

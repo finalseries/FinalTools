@@ -22,6 +22,7 @@ fn req_316_317_urls_and_the_address_each_opens() {
         ("localhost", "https://localhost"),
         ("LocalHost:3000/", "https://LocalHost:3000/"),
         ("192.168.1.1", "https://192.168.1.1"),
+        ("001.002.003.255", "https://001.002.003.255"),
         ("10.0.0.1:65535/x", "https://10.0.0.1:65535/x"),
         ("0.0.0.0", "https://0.0.0.0"),
     ];
@@ -60,6 +61,7 @@ fn req_316_texts_that_are_not_urls() {
         "example.com:65536",
         "example.com:123456",
         "256.1.1.1",
+        "0000.1.2.3",
         "1.2.3",
         "1.2.3.4.5",
         "+1.2.3.4",
@@ -68,11 +70,21 @@ fn req_316_texts_that_are_not_urls() {
         "第一章.笔记",
         "例子.com",
         "example.com\n/x",
+        "example.com:80/a\u{a0}b",
+        "http://a\tb",
         "localhost.",
     ];
     for text in cases {
         assert_eq!(recognize_url(text), None, "{text:?}");
     }
+}
+
+#[test]
+fn req_316_many_labels_still_require_a_valid_host() {
+    let labels = "a.".repeat(4096);
+    assert_eq!(recognize_url(&format!("{labels}co")), Some(format!("https://{labels}co")));
+    assert_eq!(recognize_url(&format!("{labels}.co")), None);
+    assert_eq!(recognize_url(&"192.168.1.1,".repeat(4096)), None);
 }
 
 #[test]
@@ -193,11 +205,12 @@ fn req_320_open_url_shows_before_go_to_path() {
 #[test]
 fn req_316_318_a_line_break_of_any_kind_is_not_one_line() {
     for brk in ['\n', '\u{b}', '\u{c}', '\r', '\u{85}', '\u{2028}', '\u{2029}'] {
-        for text in ["D:/a{}b", r"\h\s{}x", "~/a{}b", "%A%{}b"] {
+        for text in ["D:/a{}b", r"\\h\s{}x", "~/a{}b", "%A%{}b"] {
             let text = text.replace("{}", &brk.to_string());
             assert_eq!(recognize_path(&text), None, "{text:?}");
         }
-        let url = format!("example.com/a{brk}b");
-        assert_eq!(recognize_url(&url), None, "{url:?}");
+        for url in [format!("example.com/a{brk}b"), format!("https://a{brk}b")] {
+            assert_eq!(recognize_url(&url), None, "{url:?}");
+        }
     }
 }

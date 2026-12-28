@@ -403,8 +403,11 @@ impl PinCollection {
     }
 
     pub fn toggle_all(&mut self, overlay_active: bool, save_dialog_open: bool) -> PinEffect {
-        if self.confirming || overlay_active || save_dialog_open {
+        if overlay_active {
             return PinEffect::Ignored;
+        }
+        if self.confirming || save_dialog_open {
+            return PinEffect::Notify(Notice::DialogOpen);
         }
         if self.pins.is_empty() {
             return PinEffect::Notify(Notice::NoPins);
