@@ -493,6 +493,17 @@ fn fold_on() {
     glide::draw_now(native(Which::Strip).hwnd);
 }
 
+/// Puts one of the windows at `r`, over the input window it belongs to. That stays where it is among the windows: brought up
+/// along, it would cover a menu that is open over it, and it would place the strip and the list again: without an end where
+/// another program's window comes between each time. One that stood there (`was`) is over it already.
+fn stand(hwnd: HWND, r: RECT, was: bool) {
+    let order = if was { SWP_NOZORDER } else { SWP_NOOWNERZORDER };
+    // SAFETY: placing our own window, without activating it.
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | order);
+    }
+}
+
 /// Shows the window at `at`, or hides it; whether that made it come or go.
 fn put(which: Which, at: Option<RECT>) -> bool {
     let n = native(which);
@@ -517,11 +528,9 @@ fn put(which: Which, at: Option<RECT>) -> bool {
         return false;
     }
     set_native(which, |n| n.placing = Some(r));
-    // The input window keeps its own place among the others: raised with this one it would place the strip and the list
-    // again, and where another program's window comes between each time, without an end.
     // SAFETY: placing and showing our own window, without activating it; no borrow is held.
     unsafe {
-        let _ = SetWindowPos(n.hwnd, Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        stand(n.hwnd, r, was);
         if !was {
             let _ = ShowWindow(n.hwnd, SW_SHOWNA);
             // It may have been drawn long ago.
@@ -600,6 +609,45 @@ pub(super) fn state() -> String {
 mod tests {
     use super::*;
     use ft_launcher_core::placement::Dpi;
+
+    /// Every change of what the strip shows places it again, also while a menu is open over the input window.
+    #[test]
+    fn placing_a_window_of_the_input_window_leaves_a_menu_over_that() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetWindow, GW_HWNDPREV, WS_EX_TOPMOST, WS_POPUP};
+        let make = |owner, shown| {
+            // SAFETY: a class of Windows' own, and a window that is destroyed below, on this thread. Never active, and far off
+            // every screen.
+            unsafe {
+                let ex = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+                let made = CreateWindowExW(ex, w!("STATIC"), None, WS_POPUP, -30_000, 0, 10, 10, owner, None, None, None).unwrap();
+                if shown {
+                    let _ = SetWindowPos(made, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+                made
+            }
+        };
+        // SAFETY: plain queries; a window that is gone meanwhile ends the walk.
+        let above = |w: &HWND| unsafe { GetWindow(*w, GW_HWNDPREV) }.ok().filter(|w| !w.is_invalid());
+        let is_over = |upper: HWND, lower: HWND| std::iter::successors(above(&lower), above).take(1_000).any(|w| w == upper);
+        let to = RECT { left: -30_000, top: 20, right: -29_980, bottom: 30 };
+        for was in [true, false] {
+            let input = make(None, true);
+            let strip = make(Some(input), was);
+            let menu = make(None, true);
+            assert!(is_over(menu, input));
+            stand(strip, to, was);
+            let mut r = RECT::default();
+            // SAFETY: a plain query of our own window.
+            unsafe { GetWindowRect(strip, &mut r) }.unwrap();
+            assert_eq!(r, to);
+            assert!(is_over(menu, input), "it stood there: {was}");
+            assert!(is_over(strip, input), "it stood there: {was}");
+            for w in [menu, strip, input] {
+                // SAFETY: made above.
+                unsafe { DestroyWindow(w) }.unwrap();
+            }
+        }
+    }
 
     #[test]
     fn a_dragged_row_follows_the_height_but_remembers_its_own_top() {
