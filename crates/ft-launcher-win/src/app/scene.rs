@@ -1,19 +1,24 @@
 use super::*;
 
-/// The plug-in rows over the session's lines for the typed text: at most [`plugins::MAX_ROWS`], a line always left
+/// The plug-in rows over the session's lines for the typed text ([`plugins::Plugins::rows`]), a line always left
 /// for the session's own (the session keeps its selection inside the rest, [`Session::set_reserved_lines`]); none
 /// in a confirm step or while a panel is open.
-pub(super) fn plugin_lines(a: &App) -> usize {
+pub(super) fn plugin_rows(a: &App) -> plugins::Rows {
     if a.session.confirm().is_some() || a.plugins.is_open() {
-        return 0;
+        return plugins::Rows::default();
     }
     let max = a.session.placement().map_or(1, |p| p.max_lines as usize);
-    plugins::rows_shown(a.plugins.matches(a.session.text()).len(), max)
+    a.plugins.rows(a.session.text(), max)
 }
 
-/// The selected plug-in row, if it is one of the rows shown.
+/// How many of them the window shows.
+pub(super) fn plugin_lines(a: &App) -> usize {
+    plugin_rows(a).shown
+}
+
+/// The selected plug-in row, if it is one the arrow keys reach.
 pub(super) fn plugin_selected(a: &App) -> Option<usize> {
-    a.plugins.selected(a.session.view().first_is_settled).filter(|s| *s < plugin_lines(a))
+    a.plugins.selected(a.session.view().first_is_settled).filter(|s| *s < plugin_rows(a).reach)
 }
 
 /// Result lines shown now: the plug-in rows, then the session's from its first visible one, as many as the
@@ -156,7 +161,8 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
         };
     }
     let chip = chip_label(a);
-    let plugin_rows = plugin_lines(a);
+    let rows = plugin_rows(a);
+    let plugin_rows = rows.shown;
     let shown = Shown {
         step: a.session.confirm_unshown(),
         front: a.session.front_unshown(lines_inside(height_px, dpi, shown_lines(a)).saturating_sub(plugin_rows)),
@@ -299,7 +305,12 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
             }
         });
     }
-    let extent = Extent { top: v.top, shown: n, total: v.lines.len() };
+    // Plug-in rows that scroll are one list with the session's lines.
+    let extent = if rows.scroll() {
+        Extent { top: rows.top + v.top, shown: rows.shown + n, total: rows.reach + v.lines.len() }
+    } else {
+        Extent { top: v.top, shown: n, total: v.lines.len() }
+    };
     let hint = a.ask_offered().map(|p| ("Ctrl+Enter", p.name.clone()));
     // Typing or something attached needs the room.
     let room = a.session.text().is_empty() && chip.is_none();

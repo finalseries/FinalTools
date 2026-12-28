@@ -9,7 +9,8 @@
 //!
 //! **Rows.** Keywords, names, ids and bilingual terms can find a plug-in. Exact matches select the
 //! first row. A first-word match passes the rest to the plug-in, while a whole-name match consumes the line.
-//! At most [`MAX_ROWS`] show, and the session gives them its lines ([`rows_shown`]). The rows and the
+//! At most [`MAX_ROWS`] show, and the session gives them its lines ([`rows_shown`]). A name of 我的插件, such as `插件` or
+//! `extension`, lists every plug-in instead, scrolling where they are many ([`Plugins::rows`]). The rows and the
 //! session's picks make one column for the arrow keys ([`move_selection`]).
 //!
 //! **Panel.** While a panel is open the input box is the plug-in's (the chip shows the plug-in's name, every change
@@ -64,7 +65,7 @@ use ft_common::{tr, trf};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -722,6 +723,8 @@ pub enum MatchOn {
     Amount,
     Name,
     Alias,
+    /// None of its own terms: the text asks for all of them ([`asks_for_all`]).
+    All,
 }
 
 /// A plug-in's row for the typed text.
@@ -836,6 +839,36 @@ pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
     found.into_iter().map(|(_, m)| m).collect()
 }
 
+/// Whether the text is a name of 我的插件, as it is written or in full pinyin: the rows are all the plug-ins then.
+fn asks_for_all(text: &str) -> bool {
+    static NAMES: LazyLock<Vec<IndexedName>> = LazyLock::new(|| ft_actions_core::registry::Named::MyPlugins.row().names.iter().map(|n| IndexedName::new(n)).collect());
+    Query::parse(text).is_some_and(|q| NAMES.iter().any(|n| n.folded == q.trimmed || spelt_out(&q.chars, n)))
+}
+
+/// Whether `typed` is the pinyin of the whole name, down to the last letter.
+fn spelt_out(typed: &[char], name: &IndexedName) -> bool {
+    let mut at = vec![0];
+    for c in name.chars.iter() {
+        let Some(r) = c.readings() else { return false };
+        at = at.iter().flat_map(|&i: &usize| r.syllables.iter().filter(move |s| s.chars().eq(typed[i..].iter().copied().take(s.len()))).map(move |s| i + s.len())).collect();
+    }
+    at.contains(&typed.len())
+}
+
+/// All of them for such a text: first those with that very keyword or name, then the others in their own order.
+fn all_of(plugins: &[Plugin], text: &str) -> Vec<Match> {
+    let one_word = text.split_whitespace().nth(1).is_none();
+    let mut found = matches(plugins, text);
+    found.retain(|m| m.exact && (one_word || !m.pass_rest));
+    for (index, p) in plugins.iter().enumerate() {
+        if !found.iter().any(|m| m.index == index) {
+            let keyword = p.keywords.first().unwrap_or(&p.id).clone();
+            found.push(Match { index, on: MatchOn::All, pass_rest: false, keyword, exact: false, begins: true, marks: Vec::new() });
+        }
+    }
+    found
+}
+
 /// What the place of plug-in `id` is kept as until it is here.
 pub(super) fn place_key(id: &str) -> EntryKey {
     EntryKey::new(format!("{PIN_PLACE}{id}"))
@@ -874,6 +907,22 @@ fn first_icon(id: &str) -> Option<Picture> {
 /// The plug-in a pin stands for, if it is one's.
 pub fn id_of(key: &EntryKey) -> Option<&str> {
     key.as_str().strip_prefix(PLUGIN_PREFIX)
+}
+
+/// The plug-in rows for the typed text, as the window shows them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rows {
+    /// The first one shown; only a list of all the plug-ins scrolls.
+    pub top: usize,
+    pub shown: usize,
+    /// How many the arrow keys reach.
+    pub reach: usize,
+}
+
+impl Rows {
+    pub fn scroll(self) -> bool {
+        self.reach > self.shown
+    }
 }
 
 /// How many plug-in rows show above the session's lines when `found` match and the placement has `max_lines`: at
@@ -2332,6 +2381,8 @@ pub struct Plugins {
     selected: Option<usize>,
     /// Whether that one was selected for a beginning only, and so gives way ([`Plugins::selected`]).
     yields: bool,
+    /// The first row shown of a list of all the plug-ins ([`Plugins::rows`]).
+    top: usize,
     icons: HashMap<String, Option<Picture>>,
     wake: Wake,
     system: System,
@@ -2396,6 +2447,7 @@ impl Plugins {
             open: None,
             selected: None,
             yields: false,
+            top: 0,
             icons,
             wake,
             system,
@@ -2474,7 +2526,47 @@ impl Plugins {
             return Vec::new();
         }
         let plugins = self.runtime.plugins();
-        matches(plugins, text).into_iter().filter(|m| plugins.get(m.index).is_some_and(|p| !self.is_withheld(&p.id))).collect()
+        let found = if asks_for_all(text) { all_of(plugins, text) } else { matches(plugins, text) };
+        found.into_iter().filter(|m| plugins.get(m.index).is_some_and(|p| !self.is_withheld(&p.id))).collect()
+    }
+
+    /// The rows for the typed text where the placement has `max_lines`: at most [`MAX_ROWS`], or, where the text asks for
+    /// all the plug-ins, as many as leave the session a line, and the others by scrolling.
+    pub fn rows(&self, text: &str, max_lines: usize) -> Rows {
+        let found = self.matches(text).len();
+        if !asks_for_all(text) {
+            let shown = rows_shown(found, max_lines);
+            return Rows { top: 0, shown, reach: shown };
+        }
+        let shown = found.min(max_lines.saturating_sub(1));
+        if shown == 0 {
+            return Rows::default();
+        }
+        Rows { top: self.top.min(found - shown), shown, reach: found }
+    }
+
+    /// An arrow key brought the selection to this row; it is one of the `shown` then.
+    pub fn move_to(&mut self, selected: Option<usize>, shown: usize) {
+        self.set_selected(selected);
+        if let Some(s) = selected {
+            self.top = self.top.clamp((s + 1).saturating_sub(shown.max(1)), s);
+        }
+    }
+
+    /// The wheel over `rows`, `lines` down. The session's own lines, scrolled to `own`, come after them: whether the rows
+    /// moved, or the turn is the session's. The selection stays among the rows in sight.
+    pub fn scroll(&mut self, rows: Rows, lines: i32, own: usize) -> bool {
+        if rows.shown == 0 || !rows.scroll() {
+            return false;
+        }
+        let end = rows.reach - rows.shown;
+        let top = rows.top.saturating_add_signed(lines as isize).min(end);
+        if top == rows.top || lines < 0 && own > 0 {
+            return false;
+        }
+        self.top = top;
+        self.selected = self.selected.map(|s| s.clamp(top, top + rows.shown - 1));
+        true
     }
 
     fn is_withheld(&self, id: &str) -> bool {
@@ -2534,6 +2626,7 @@ impl Plugins {
     /// keyword or a name, selects its plug-in's row (the first, as those come first); anything else leaves the
     /// session's selection.
     pub fn text_changed(&mut self, text: &str) {
+        self.top = 0;
         let first = self.matches(text).into_iter().next().filter(|m| m.begins);
         self.selected = first.as_ref().map(|_| 0);
         self.yields = first.is_some_and(|m| !m.exact);
@@ -2582,11 +2675,12 @@ impl Plugins {
         self.icons.get(id).cloned().flatten()
     }
 
-    /// The first `rows` plug-in rows as the window draws them, `selected` being the one [`Plugins::selected`] gives.
+    /// The `rows` plug-in rows in sight as the window draws them, `selected` being the one [`Plugins::selected`] gives.
     pub fn lines(&self, text: &str, rows: usize, selected: Option<usize>, pinned: &[EntryKey]) -> Vec<SceneLine> {
         let found = self.matches(text);
         let mut out = Vec::with_capacity(found.len().min(rows));
-        for (j, m) in found.into_iter().take(rows).enumerate() {
+        let top = self.top.min(found.len().saturating_sub(rows));
+        for (j, m) in found.into_iter().enumerate().skip(top).take(rows) {
             let Some(p) = self.runtime.plugins().get(m.index) else { continue };
             let (id, name) = (p.id.clone(), p.name.clone());
             let icon = self.icon(&id);
@@ -4099,6 +4193,72 @@ mod panel_tests {
         let many: Vec<Plugin> = (0..6).map(|i| plugin(&format!("p{i}"), &[&format!("kw{i}")])).collect();
         let h = scripted_among(many, Box::new(|_, _| Ok(Vec::new())));
         assert_eq!(h.p.lines("kw", rows_shown(6, 8), None, &[]).len(), MAX_ROWS);
+    }
+
+    /// A name of 我的插件, however it is written, lists every plug-in; a part of one, or one with more behind it, does not.
+    #[test]
+    fn a_word_for_plugins_lists_them_all() {
+        let named = |id: &str, name: &str, keywords: &[&str]| Plugin { name: name.into(), ..plugin(id, keywords) };
+        let mut h = scripted_among(vec![named("volume", "音量", &["vol", "yl"]), named("ask", "问答", &["?", "ext"]), named("img", "图片", &["img"])], Box::new(|_, _| Ok(vec![])));
+        for text in ["插件", "我的插件", "chajian", "扩展", "外掛", "擴充功能", "plugin", "Plugins", "plug-in", "my plug-ins", "EXTENSION", " extensions ", "add-on", "addon"] {
+            let ids: Vec<usize> = h.p.matches(text).iter().map(|m| m.index).collect();
+            assert_eq!(ids, [0, 1, 2], "{text}");
+            h.p.text_changed(text);
+            assert_eq!(h.p.selected(false), Some(0), "{text}");
+            assert_eq!(h.p.selected(true), None, "{text}: a result learned for it stays selected");
+        }
+        for text in ["", "插", "cj", "chajia", "chajianx", "plug", "exten", "插件 音量", "extension vol", "plugin manager"] {
+            assert!(!h.p.matches(text).iter().any(|m| m.on == MatchOn::All), "{text}");
+        }
+        let SceneLine::Row { name, second: Some(second), .. } = &h.p.lines("插件", 3, None, &[])[0] else { panic!() };
+        assert_eq!((name.text.as_str(), second.text.as_str(), second.marks.len()), ("音量", "插件 · vol", 0));
+        assert_eq!(h.p.open_row(2, "插件").as_deref(), Some(""), "nothing typed for the plug-in");
+        h.p.settle();
+        assert_eq!(*h.seen.lock().unwrap(), [Got::Open]);
+    }
+
+    /// The one that has the very word as its keyword is what Enter opens, as without the list.
+    #[test]
+    fn a_keyword_comes_before_the_others_of_the_list() {
+        let mut h = scripted_among(vec![plugin("a", &["a"]), plugin("shop", &["extension"]), plugin("my", &["my"])], Box::new(|_, _| Ok(vec![])));
+        h.p.text_changed("extension");
+        assert_eq!(h.p.matches("extension").iter().map(|m| m.index).collect::<Vec<_>>(), [1, 0, 2]);
+        assert_eq!(h.p.selected(true), Some(0));
+        assert_eq!(h.p.matches("my plugins").iter().map(|m| (m.index, m.on)).collect::<Vec<_>>(), [(0, MatchOn::All), (1, MatchOn::All), (2, MatchOn::All)]);
+    }
+
+    /// More plug-ins than lines: the arrows and the wheel bring the others in, and the session keeps its line.
+    #[test]
+    fn the_list_of_all_scrolls() {
+        let many: Vec<Plugin> = (0..12).map(|i| plugin(&format!("p{i}"), &[&format!("kw{i}")])).collect();
+        let mut h = scripted_among(many, Box::new(|_, _| Ok(Vec::new())));
+        let rows = |h: &Harness| h.p.rows("插件", 8);
+        let first = |h: &Harness| h.p.key_of_row(rows(h).top, "插件").and_then(|k| id_of(&k).map(str::to_string));
+        h.p.text_changed("插件");
+        assert_eq!(rows(&h), Rows { top: 0, shown: 7, reach: 12 });
+        assert_eq!(h.p.rows("插件", 1), Rows::default(), "no room beside the session's line");
+        assert_eq!(h.p.rows("kw", 8), Rows { top: 0, shown: MAX_ROWS, reach: MAX_ROWS });
+        for (to, top) in [(6, 0), (7, 1), (11, 5), (5, 5), (4, 4), (0, 0), (11, 5)] {
+            h.p.move_to(Some(to), 7);
+            assert_eq!(rows(&h).top, top, "row {to}");
+            assert_eq!(h.p.lines("插件", 7, Some(to), &[]).iter().position(|l| matches!(l, SceneLine::Row { selected: true, .. })), Some(to - top));
+        }
+        assert_eq!(first(&h).as_deref(), Some("p5"));
+        assert!(!h.p.scroll(rows(&h), 3, 0), "at the end the turn is the session's");
+        assert!(!h.p.scroll(rows(&h), -3, 1), "the session's lines go back first");
+        assert!(h.p.scroll(rows(&h), -3, 0));
+        assert_eq!((rows(&h).top, h.p.selected(false)), (2, Some(8)), "the selection stays in sight");
+        assert!(h.p.scroll(rows(&h), 9, 0));
+        assert_eq!((rows(&h).top, h.p.selected(false)), (5, Some(8)));
+        for room in [0, 1] {
+            let none = h.p.rows("插件", room);
+            assert_eq!(none, Rows::default(), "scrolled, and then no room beside the session's line");
+            assert!(!h.p.scroll(none, 1, 0) && !h.p.scroll(none, -1, 0));
+            assert_eq!((rows(&h).top, h.p.selected(false)), (5, Some(8)), "it is where it was once there is room again");
+        }
+        h.p.text_changed("插件");
+        assert_eq!((rows(&h).top, h.p.selected(false)), (0, Some(0)));
+        assert!(!h.p.scroll(h.p.rows("kw", 8), 1, 0));
     }
 
     /// Fix round 1, item 4: the program putting a text in the box (Esc clearing it) forgets a row selected for the

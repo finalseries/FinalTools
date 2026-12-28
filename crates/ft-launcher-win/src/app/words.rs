@@ -206,7 +206,7 @@ fn tool_failed_text(n: Named, failure: Failure) -> Option<String> {
         (Named::NoSummonAdd, Failure::Refused | Failure::Missing) => tr!("无法加入不呼出名单：读不到这个窗口属于哪个程序。", "Could not add to the do-not-summon list: it can't be read which program this window belongs to.").to_string(),
         (Named::NoSummonAdd, Failure::Unsupported) => tr!("无法加入不呼出名单：认不出这个应用的程序。", "Could not add to the do-not-summon list: this app's program can't be identified.").to_string(),
         (Named::NoSummonAdd, Failure::Unsaved) => tr!("无法加入不呼出名单：设置没能保存。请稍后再试，或在设置的「免打扰」页加入。", "Could not add to the do-not-summon list: the setting could not be saved. Try again later, or add it on the “Do not disturb” page of Settings.").to_string(),
-        (Named::WindowInfo | Named::ColorPicker | Named::Settings | Named::Notes | Named::NewNote, Failure::NoFocus) => {
+        (Named::WindowInfo | Named::ColorPicker | Named::Settings | Named::Notes | Named::NewNote | Named::MyPlugins, Failure::NoFocus) => {
             trf!("无法打开「{name}」：它的窗口没能取得键盘焦点。请再试一次。", "Could not open “{name}”: its window could not get the keyboard focus. Try again.")
         }
         _ => return None,
@@ -288,6 +288,7 @@ pub(crate) fn named_glyph(n: Named) -> char {
         Named::NoSummonAdd => '\u{E8F8}',
         Named::Notes => '\u{E70B}',
         Named::NewNote => '\u{E710}',
+        Named::MyPlugins => '\u{EA86}',
         Named::Quit => '\u{E8BB}',
         Named::Settings => '\u{E713}',
     }
@@ -332,6 +333,7 @@ pub(super) fn confirm_prompt(n: Named) -> &'static str {
         | Named::NoSummonAdd
         | Named::Notes
         | Named::NewNote
+        | Named::MyPlugins
         | Named::Quit
         | Named::Settings => tr!("确定吗？", "Continue?"),
     }
@@ -424,6 +426,7 @@ mod tests {
             (Named::WindowInfo, Failure::NoFocus),
             (Named::Notes, Failure::NoFocus),
             (Named::NewNote, Failure::NoFocus),
+            (Named::MyPlugins, Failure::NoFocus),
             (Named::ColorPicker, Failure::Unsupported),
             (Named::ColorPicker, Failure::NoFocus),
             (Named::ColorPicker, Failure::ClipboardBusy),

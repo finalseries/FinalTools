@@ -220,6 +220,13 @@ after keystrokes.
   (`View::first_is_settled`, asked again at every drawing and key, so an entry found late counts too): then that one
   stays selected, as it does for every other match. At most three
   rows show (`plugins::MAX_ROWS`), and always one line fewer than the placement has, so the session keeps a line.
+- **A word for plug-ins lists them all** (the owner's wish of 2026-12-28). The names of the named action 我的插件
+  (`Named::MyPlugins`: `插件`, `扩展`, `外掛`, `plugin`, `extension`, `add-on` and the like), typed whole or in full pinyin, bring up
+  a row for every plug-in that can be opened, one with that very keyword first, then in the plug-ins' own order. The first is
+  selected, unless a result is learned for the text. The rows take all lines but one here, and the arrow keys and the wheel
+  scroll the others in (`plugins::Rows`); the session's lines come after them, 我的插件 itself among them. It opens the
+  我的插件 page of the settings window, where those switched off are too; it can be pinned and given a shortcut like any named
+  action.
 - **One visible range.** The rows take their lines from the session's: the app tells the session after every event
   how many lines the rows reserve (`Session::set_reserved_lines`, in `ft-launcher-core`), the session's own lines
   are the placement's less those, and it scrolls its selection inside them. A pick Enter opens is therefore always

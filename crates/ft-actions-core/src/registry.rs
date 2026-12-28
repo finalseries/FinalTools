@@ -27,6 +27,8 @@ pub enum Named {
     Notes,
     /// 11-notes' 新建笔记 (its REQ-1102): its window, with an empty note to type in.
     NewNote,
+    /// 08-plugins' 我的插件: the page of the installed plug-ins. Its names, typed whole, also list them in the input window.
+    MyPlugins,
     /// 04-preferences' 退出 (its REQ-407): the one close path of the program.
     Quit,
     /// 04-preferences' 设置 (its REQ-401 way 1): opens the settings window. Never switched off (its SAFE-401).
@@ -47,7 +49,7 @@ pub struct NamedRow {
 }
 
 /// In the order of [`Named`].
-pub static NAMED: [NamedRow; 15] = [
+pub static NAMED: [NamedRow; 16] = [
     NamedRow {
         action: Named::Lock,
         id: "lock",
@@ -137,6 +139,48 @@ pub static NAMED: [NamedRow; 15] = [
         id: "new-note",
         display: Text::new("新建笔记", "New Note"),
         names: &["新建笔记", "New Note", "新增筆記", "新建筆記"],
+        confirm: false,
+    },
+    NamedRow {
+        action: Named::MyPlugins,
+        id: "my-plugins",
+        display: Text::new("我的插件", "My Plug-ins"),
+        names: &[
+            "我的插件",
+            "My Plug-ins",
+            "插件",
+            "已安装的插件",
+            "扩展",
+            "我的扩展",
+            "扩展程序",
+            "扩展功能",
+            "附加组件",
+            "加载项",
+            "Plug-ins",
+            "Plug-in",
+            "Plugins",
+            "Plugin",
+            "My Plugins",
+            "Extensions",
+            "Extension",
+            "My Extensions",
+            "Add-ons",
+            "Add-on",
+            "Addons",
+            "Addon",
+            "Add-ins",
+            "已安裝的插件",
+            "外掛",
+            "我的外掛",
+            "外掛程式",
+            "擴充",
+            "擴充功能",
+            "我的擴充功能",
+            "擴充程式",
+            "擴展",
+            "附加元件",
+            "增益集",
+        ],
         confirm: false,
     },
     NamedRow {
@@ -292,6 +336,7 @@ impl Named {
             | Named::NoSummonAdd
             | Named::Notes
             | Named::NewNote
+            | Named::MyPlugins
             | Named::Quit
             | Named::Settings => None,
         }
