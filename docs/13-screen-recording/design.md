@@ -3,10 +3,10 @@
 `specs/screenshot/11-screen-recording/SPEC.md` says what it does. This document says how, and what was measured. It comes in
 four steps:
 
-1. **Recording and saving** (this one): the region, the bar, the film without sound, and what is left after a crash.
-2. System sound and microphone.
+1. **Recording and saving**: the region, the bar, the film without sound, and what is left after a crash.
+2. **System sound and microphone** (this one): a switch for each on the bar and in the settings, and one sound track.
 3. Keys and pointer shown in the film, and annotation while it records.
-4. The switches on the bar, a shortcut, and the README.
+4. The other switches, a shortcut, and the README.
 
 Until step 3 **录屏** on the capture bar is off while there are marks, for they could not be taken along.
 
@@ -19,7 +19,9 @@ Until step 3 **录屏** on the capture bar is off while there are marks, for the
 | `ft-screenshot/src/record/bar.rs` | How the bar looks and where it goes |
 | `ft-screenshot/src/record/job.rs` | One recording, on a thread of its own |
 | `ft-screenshot/src/record/grab.rs` | The picture of the screen, with the pointer |
-| `ft-screenshot/src/record/encode.rs` | H.264 in MP4, by Media Foundation |
+| `ft_shot_core::record::sound` | The line of time of a source, the parts of it that are in the film, and the mixing. Pure as well |
+| `ft-screenshot/src/record/hear.rs` | What the playback device plays and what the microphone hears, by WASAPI |
+| `ft-screenshot/src/record/encode.rs` | H.264 and AAC in MP4, by Media Foundation |
 | `ft-screenshot/src/record/files.rs` | The folder, the names and what is left in it |
 
 The helper records, not the host, as for all pictures. The film goes from the thread to the disk, and never over the pipe.
@@ -34,6 +36,10 @@ The helper records, not the host, as for all pictures. The film goes from the th
 - **The file is made of fragments** while it records. A usual MP4 has its table at the end, and without that nothing plays it.
   At the end the pictures are copied into a usual MP4, without encoding them again, for that is what other programs like best.
   If there is no room or no time for it, the first file is kept under the last name.
+- **The recording keeps the time of each picture itself**, and gives it to the usual MP4. A fragment only says how long each
+  picture lasts, and the sink can end one before it knows that of the last picture in it. It then takes one thirtieth or sixtieth
+  of a second. That was seen with an encoder that was seconds behind: 5.2 seconds became 0.1, and the sound would have been late
+  from there on. A film that never ended does not have these times.
 - **The writer gets a name, not an open file.** With a byte stream it took every picture and failed at the end. So the name is
   taken first by making an empty file, which fails if there is one.
 - **Media Foundation is loaded by name**, and only from the folder of Windows. The N editions do not have it. Named in the
@@ -43,6 +49,16 @@ The helper records, not the host, as for all pictures. The film goes from the th
 - **When the program closes** there are 850 milliseconds to end the film, for the host ends the helper after one second.
 - The bar, the border and the countdown are left out of what is read (`WDA_EXCLUDEFROMCAPTURE`). Where Windows can not do that
   the bar has to have room beside the region.
+- **Each source has a line of time.** A device tells when each piece of sound was heard, so a piece goes to its place on the
+  line. Where there is nothing, as while no program plays, is silence. The film takes from the lines what belongs to each of its
+  parts, so a pause is left out of the sound as it is of the picture, and the sound is as long as the film to the sample.
+- **The clock of a sound device runs a little differently** from that of the system. When it is 10 ms off, the sound is made
+  longer or shorter by a 500th until it is right again. That is 3 hundredths of a semitone. The rest of the time the samples are
+  as they came.
+- **A source that is late is waited for** for 0.3 seconds. After that it was silent. A device that is gone is looked for twice in
+  a second, and so is a new default.
+- **The microphone is open only while its switch is on**, before the recording for its level, and it is let go of as soon as the
+  last sound is written. A microphone that can not be used turns its switch off and says why, and a countdown goes back.
 - **It sends no input and hooks nothing.** `Esc` is a hot key of the bar, only before the recording begins.
 
 ## 3. Measured
@@ -60,8 +76,23 @@ one picture, from reading it to handing it to the encoder. The screen was mostly
 A film that was cut off after 60 seconds by ending the process could be played, with 1796 of 1800 pictures. Putting a film of 60
 seconds in order took 0.22 seconds.
 
+Sound against picture, on 2026-12-29. A test or a window flashes and beeps by the same clock, and the film is read again.
+
+| Film | Sound against picture | Length of the film and of its sound |
+| --- | --- | --- |
+| 20 seconds with a pause, 320 × 240, sound of the system | 13 ms at most | 20.03 and 20.05 s |
+| 30 minutes with a pause, the same | 12 ms, once 34 ms, all 2572 beeps there | 1800.03 and 1800.04 s |
+| 19 seconds with a pause, recorded with the bar from a window | 13 to 51 ms early | 19.03 and 19.05 s |
+
+One picture lasts 33 ms, and a flash is seen in the first picture after it. A window draws its flash late as well. Putting the 30
+minutes in order took 2.6 seconds. A microphone was open after 31 to 69 ms, a headset
+after 633 ms.
+
 ## 4. Limits
 
 - One monitor, and at least 64 × 64 pixels.
+- While a program uses the microphone of a Bluetooth headset, Windows gives silence for what is played on that headset, and for
+  some seconds after. That was seen with one that is the default playback device, also with a capture that was opened anew. The
+  sound of the system is then missing in the film. With another microphone it is there.
 - What a program keeps from being captured is black or missing in the film.
 - A film of a screen that shows HDR has the colours Windows gives for a usual screen.

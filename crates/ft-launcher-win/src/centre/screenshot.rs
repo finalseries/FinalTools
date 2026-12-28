@@ -359,6 +359,8 @@ pub fn event(event: &Event) {
                 Key::OcrCopy => &mut next.ocr_copy,
                 Key::OcrPicture => &mut next.ocr_picture,
                 Key::OcrMarks => &mut next.ocr_marks,
+                Key::RecordSystem => &mut next.record_system,
+                Key::RecordMicrophone => &mut next.record_microphone,
                 _ => return,
             };
             *b = !*b;
@@ -475,6 +477,8 @@ pub fn items(out: &mut Vec<Item>) {
             Key::OcrCopy => switch(s.ocr_copy),
             Key::OcrPicture => switch(s.ocr_picture),
             Key::OcrMarks => switch(s.ocr_marks),
+            Key::RecordSystem => switch(s.record_system),
+            Key::RecordMicrophone => switch(s.record_microphone),
             Key::OcrSize => choice(&TextSize::ALL.map(TextSize::label), s.ocr_size as usize),
             Key::Language => {
                 let (options, selected, below) =

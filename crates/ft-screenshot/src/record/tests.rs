@@ -1,21 +1,22 @@
 use super::{
-    bar::{fits_beside, place, Button, Look as Bar, Plan as Bars},
-    encode::{decoded, pictures, probe, put_in_order, there, Error, Film, Writer},
+    bar::{fits_beside, place, rough, Button, Look as Bar, Plan as Bars, Switch},
+    encode::{decoded, heard, pictures, probe, put_in_order, there, Error, Film, Writer},
     files,
     grab::{Look, Screen},
+    hear::{Ear, State as Hearing},
     job::{now, Job, Order, Plan, Stage, View},
 };
 use crate::pin_window::NATIVE_TEST;
 use ft_shot_core::{
     notice::Notice,
-    record::{nv12, Ended, Rate, Refusal, SECOND},
+    record::{nv12, sample, silent, Deaf, Ended, Rate, Refusal, Source, HEARD, SECOND},
     region::{DesktopRect, Layout, Monitor, Point},
 };
 use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, MutexGuard, PoisonError,
     },
     thread::sleep,
@@ -59,6 +60,8 @@ struct Grey {
     slow: u64,
     /// After so many looks it can not be read any more.
     lasts: u64,
+    /// It is white from time to time, as [`flashes`] says.
+    flashing: bool,
     picture: Vec<u8>,
 }
 
@@ -70,6 +73,7 @@ impl Grey {
             looks: Arc::default(),
             slow: 0,
             lasts: u64::MAX,
+            flashing: false,
             picture: Vec::new(),
         }
     }
@@ -81,7 +85,10 @@ impl Screen for Grey {
         if self.looks.fetch_add(1, Ordering::Relaxed) >= self.lasts {
             return Err(Notice::CaptureFailed);
         }
-        let grey = self.grey.load(Ordering::Relaxed);
+        let grey = match self.flashing && flashes(now()) {
+            true => 235,
+            false => self.grey.load(Ordering::Relaxed),
+        };
         let count = self.size.0 as usize * self.size.1 as usize;
         self.picture = [grey, grey, grey, 255].repeat(count);
         Ok(Look::New)
@@ -96,6 +103,7 @@ const SMALL: Film = Film {
     width: 320,
     height: 240,
     rate: Rate::Thirty,
+    sound: false,
 };
 
 /// Whether the encoder of the graphics card takes it. None only where Windows
@@ -112,10 +120,18 @@ fn ready(film: Film) -> Option<bool> {
 }
 
 fn start(folder: &Folder, film: Film, hardware: bool, screen: &Grey) -> Job {
+    start_with(folder, film, hardware, screen, &[])
+}
+
+fn start_with(folder: &Folder, film: Film, hardware: bool, screen: &Grey, ears: &[Ear]) -> Job {
     let plan = Plan {
         folder: folder.0.clone(),
-        film,
+        film: Film {
+            sound: !ears.is_empty(),
+            ..film
+        },
         hardware,
+        ears: ears.to_vec(),
     };
     let screen = screen.clone();
     Job::start(plan, move || screen).unwrap()
@@ -209,6 +225,7 @@ fn every_even_size_is_kept_as_it_is() {
             width,
             height,
             rate: Rate::Sixty,
+            sound: false,
         };
         let Some(hardware) = ready(film) else { return };
         let folder = Folder::new("size");
@@ -262,6 +279,168 @@ fn a_film_is_whole_when_the_program_closes() {
     assert_eq!(ended, Ended::Finished);
     assert_eq!(folder.names(), [files::leaf(&file)]);
     assert!(length(&file) >= SECOND);
+}
+
+/// For 0.2 of every 0.7 seconds of the clock.
+fn flashes(at: u64) -> bool {
+    at % (SECOND / 10 * 7) < SECOND / 5
+}
+
+/// A device that gives a tone with each flash, on a thread of its own until it
+/// is dropped.
+struct Beeps(Arc<AtomicBool>);
+
+impl Beeps {
+    fn new(ear: &Ear) -> Self {
+        let (over, ear) = (Arc::new(AtomicBool::new(false)), ear.clone());
+        let ends = over.clone();
+        std::thread::spawn(move || {
+            let mut from = sample(now());
+            while !ends.load(Ordering::Relaxed) {
+                sleep(Duration::from_millis(10));
+                let to = sample(now());
+                let tone = |n: u64| {
+                    let loud = if flashes(n * 625 / 3) { 0.5 } else { 0. };
+                    let turn = (n % 48) as f32 / 48. * std::f32::consts::TAU;
+                    [turn.sin() * loud; 2]
+                };
+                let frames: Vec<_> = (from..to).map(tone).collect();
+                ear.hear(from * 625 / 3, &frames, false);
+                from = to;
+            }
+        });
+        Self(over)
+    }
+}
+
+impl Drop for Beeps {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// When each stretch that is loud begins.
+fn loud(sound: &(u64, Vec<[i16; 2]>)) -> Vec<u64> {
+    let (begins, frames) = sound;
+    let mut quiet = usize::MAX / 2;
+    let mut all = Vec::new();
+    for (n, frame) in frames.iter().enumerate() {
+        if frame[0].unsigned_abs() > 4000 {
+            if quiet > HEARD as usize / 20 {
+                all.push(begins + n as u64 * 625 / 3);
+            }
+            quiet = 0;
+        } else {
+            quiet += 1;
+        }
+    }
+    all
+}
+
+/// Without a playback device, as on some servers, it says so and goes on trying.
+#[test]
+fn the_playback_device_is_heard_or_the_reason_known() {
+    let ear = Ear::new(Source::System, true).unwrap();
+    for _ in 0..3 {
+        let until = now() + 20 * SECOND;
+        while ear.state() == Hearing::Opening {
+            assert!(now() < until);
+            sleep(Duration::from_millis(5));
+        }
+        assert!(ear.wanted());
+        // Faster than its thread looks.
+        ear.want(false);
+        ear.want(true);
+    }
+    ear.want(false);
+    assert_eq!((ear.state(), ear.end()), (Hearing::Off, None));
+}
+
+/// SC-REQ-1105, 1117, 1118. One source beeps, the other one gives nothing, as
+/// the system does while no program plays.
+#[test]
+fn sound_and_picture_stay_together_over_a_pause() {
+    let Some(hardware) = ready(SMALL) else { return };
+    let folder = Folder::new("sync");
+    let mut screen = Grey::new((SMALL.width, SMALL.height));
+    screen.flashing = true;
+    let ears = [Source::Microphone, Source::System].map(Ear::of_test);
+    let _beeps = Beeps::new(&ears[0]);
+    let job = start_with(&folder, SMALL, hardware, &screen, &ears);
+    film(&job, 25);
+    job.order(Order::Pause);
+    wait(&job, |view| view.stage == Stage::Paused);
+    sleep(Duration::from_millis(1250));
+    job.order(Order::Resume);
+    film(&job, 50);
+    job.order(Order::Finish(Ended::Finished));
+    let (file, ended) = saved(&job);
+    assert_eq!(ended, Ended::Finished);
+    // The device is free again.
+    assert!(ears.iter().all(|ear| !ear.wanted()));
+    let long = length(&file);
+    let sound = heard(&file).unwrap().expect("a sound track");
+    let heard_long = sound.0 + sound.1.len() as u64 * 625 / 3;
+    assert!(
+        heard_long.abs_diff(long) < SECOND / 15,
+        "{heard_long} {long}"
+    );
+    let (times, shown) = (pictures(&file).unwrap(), decoded(&file).unwrap().1);
+    assert_eq!(times.len(), shown.len());
+    let white = |n: usize| shown[n][0] > 140;
+    let begins = |n: &usize| white(*n) && !white(*n - 1);
+    let flashes: Vec<_> = (1..shown.len())
+        .filter(begins)
+        .map(|n| times[n].0)
+        .collect();
+    let beeps = loud(&sound);
+    assert!(flashes.len() >= 5, "{flashes:?}");
+    for flash in &flashes {
+        let near = beeps.iter().map(|beep| beep.abs_diff(*flash)).min();
+        assert!(near < Some(SECOND / 10), "{flashes:?} {beeps:?}");
+    }
+}
+
+/// SC-REQ-1117: a source that is turned off is silent, and no source is no track.
+#[test]
+fn a_source_that_is_off_takes_no_time_away() {
+    let Some(hardware) = ready(SMALL) else { return };
+    let folder = Folder::new("off");
+    let mut screen = Grey::new((SMALL.width, SMALL.height));
+    screen.flashing = true;
+    let ear = Ear::of_test(Source::Microphone);
+    let beeps = Beeps::new(&ear);
+    let job = start_with(
+        &folder,
+        SMALL,
+        hardware,
+        &screen,
+        std::slice::from_ref(&ear),
+    );
+    film(&job, 15);
+    ear.want(false);
+    drop(beeps);
+    film(&job, 35);
+    job.order(Order::Finish(Ended::Finished));
+    let (file, _) = saved(&job);
+    let sound = heard(&file).unwrap().expect("a sound track");
+    let long = sound.0 + sound.1.len() as u64 * 625 / 3;
+    let whole = length(&file);
+    let last = pictures(&file).unwrap().last().copied();
+    assert!(
+        long.abs_diff(whole) < SECOND / 15,
+        "{} {long} {whole} {last:?}",
+        sound.0
+    );
+    let beeps = loud(&sound);
+    assert!(
+        !beeps.is_empty() && beeps.iter().all(|at| *at < 2 * SECOND),
+        "{beeps:?}"
+    );
+    let job = start(&folder, SMALL, hardware, &screen);
+    film(&job, 3);
+    job.order(Order::Finish(Ended::Finished));
+    assert_eq!(heard(&saved(&job).0).unwrap(), None);
 }
 
 /// SC-REQ-1107, SC-EDGE-1115.
@@ -338,16 +517,30 @@ fn a_film_that_never_ended_can_be_played_and_is_told_once() {
     let Some(hardware) = ready(SMALL) else { return };
     let folder = Folder::new("crash");
     let path = folder.0.join("錄屏 20261228-101112（未完成，錄製中）.mp4");
-    let writer = Writer::create(&path, SMALL, hardware).unwrap();
+    let film = Film {
+        sound: true,
+        ..SMALL
+    };
+    let writer = Writer::create(&path, film, hardware).unwrap();
     let mut picture = Vec::new();
     let (each, seconds) = (SECOND / 30, 20);
     for n in 0..30 * seconds {
         let grey = [(n % 200) as u8, 90, 90, 255];
         nv12(&grey.repeat(320 * 240), 320, 240, &mut picture);
         writer.write(&picture, n * each, each).unwrap();
+        let sound = vec![9; HEARD as usize / 30 * 4];
+        writer.hear(&sound, n * each, each).unwrap();
     }
-    // The encoder works on for a moment.
-    sleep(Duration::from_millis(500));
+    // It got them much faster than a recording gives them, so the encoder works
+    // on until the file does not grow any more.
+    let (mut size, mut still) = (0, 0);
+    let until = now() + 30 * SECOND;
+    while still < 10 {
+        assert!(now() < until, "{size}");
+        sleep(Duration::from_millis(100));
+        let grown = std::mem::replace(&mut size, writer.size()) != size;
+        still = if grown || size == 0 { 0 } else { still + 1 };
+    }
     // While it is written it is nobody's to tell of.
     assert!(files::left(folder.0.to_str().unwrap()).is_empty());
     let copy = folder.0.join("錄屏 20261228-101113（未完成，錄製中）.mp4");
@@ -363,6 +556,8 @@ fn a_film_that_never_ended_can_be_played_and_is_told_once() {
     assert!(files::left(folder.0.to_str().unwrap()).is_empty());
     let long = length(&told[0]);
     assert!(long >= (seconds - 5) * SECOND, "{long}");
+    let (_, sound) = heard(&told[0]).unwrap().expect("a sound track");
+    assert!(sound.len() as u64 >= (seconds - 5) * u64::from(HEARD));
 }
 
 /// It stops soon when the program closes, and the first file is still there.
@@ -379,9 +574,12 @@ fn putting_in_order_can_be_stopped() {
             .unwrap();
     }
     writer.finish().unwrap();
-    assert_eq!(put_in_order(&from, &to, || true), Err(Error::Cancelled));
+    assert_eq!(
+        put_in_order(&from, &to, &[], || true),
+        Err(Error::Cancelled)
+    );
     assert_eq!(folder.names(), ["a.mp4"]);
-    put_in_order(&from, &to, || false).unwrap();
+    put_in_order(&from, &to, &[], || false).unwrap();
     assert_eq!(pictures(&to).unwrap().len(), 30);
     length(&from);
 }
@@ -431,14 +629,28 @@ fn gdi() -> MutexGuard<'static, ()> {
     NATIVE_TEST.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn sounds(on: bool) -> [(Source, Switch); 2] {
+    let switch = Switch { on, level: 5 };
+    [(Source::System, switch), (Source::Microphone, switch)]
+}
+
 fn all() -> Vec<Bar> {
+    let both = &sounds(true);
+    let denied = Source::Microphone.why(Deaf::Denied);
+    let gone = silent(&[Source::Microphone]);
+    let refused = |why: Refusal, escape| {
+        Bar::ready((64, 64), &sounds(false), false, Some(why.text()), escape)
+    };
     vec![
-        Bar::ready((1920, 1080), None, true),
-        Bar::ready((64, 64), Some(Refusal::SeveralMonitors), false),
-        Bar::ready((64, 64), Some(Refusal::NoRoom), true),
-        Bar::counting(3, true),
-        Bar::running(0, false, true),
-        Bar::running(0, true, false),
+        Bar::ready((1920, 1080), both, true, None, true),
+        Bar::ready((1920, 1080), both, true, Some(denied), true),
+        refused(Refusal::SeveralMonitors, false),
+        refused(Refusal::NoRoom, true),
+        Bar::counting(3, false, true),
+        Bar::counting(3, true, true),
+        Bar::running(0, &[], false, Some(rough())),
+        Bar::running(0, both, false, gone),
+        Bar::running(0, both, true, None),
         Bar::saving(),
         Bar::told(Ended::Finished.text("錄屏 20261228-101112.mp4")),
         Bar::told(Ended::DiskLow.text("錄屏 20261228-101112（未完成）.mp4")),
@@ -475,14 +687,24 @@ fn every_button_is_on_the_bar_and_takes_its_click() {
 #[test]
 fn the_buttons_stay_while_it_records() {
     let _guard = gdi();
-    for button in [Button::Finish, Button::Abandon] {
-        let at =
-            |film, paused, rough| Bars::of(&Bar::running(film, paused, rough), 96).slot(button);
+    let microphone = Button::Sound(Source::Microphone);
+    for button in [microphone, Button::Finish, Button::Abandon] {
+        let at = |film, on, paused, note| {
+            Bars::of(&Bar::running(film, &sounds(on), paused, note), 96).slot(button)
+        };
+        let usual = at(0, true, false, None);
         for film in [59 * 60 * SECOND, 3 * 3600 * SECOND] {
-            assert_eq!(at(0, false, false), at(film, false, false));
+            assert_eq!(usual, at(film, true, false, None));
         }
-        assert_eq!(at(0, false, false), at(0, true, false));
-        assert_eq!(at(0, false, false), at(0, false, true));
+        assert_eq!(usual, at(0, false, false, None));
+        assert_eq!(usual, at(0, true, true, None));
+        assert_eq!(usual, at(0, true, false, Some(rough())));
+    }
+    for button in [microphone, Button::Start] {
+        let at = |on, note| {
+            Bars::of(&Bar::ready((800, 600), &sounds(on), true, note, true), 96).slot(button)
+        };
+        assert_eq!(at(true, None), at(false, silent(&[Source::System])));
     }
 }
 
@@ -512,4 +734,51 @@ fn the_bar_is_beside_the_region_or_on_a_small_screen_in_it() {
     }
     assert!(fits_beside(&layout, part));
     assert!(!fits_beside(&layout, whole));
+}
+
+/// SC-REQ-1118, 1119. With the encoder far behind, the file it wrote does not
+/// know how long some of the pictures were there.
+#[test]
+fn a_film_in_order_has_the_times_that_were_recorded() {
+    let Some(hardware) = ready(SMALL) else { return };
+    let folder = Folder::new("times");
+    let from = folder.0.join("from.mp4");
+    let film = Film {
+        sound: true,
+        ..SMALL
+    };
+    let writer = Writer::create(&from, film, hardware).unwrap();
+    let each = SECOND / 30;
+    for n in 0..6 {
+        let picture = vec![90; 320 * 240 * 3 / 2];
+        writer.write(&picture, n * each, each).unwrap();
+        let sound = vec![9; HEARD as usize / 30 * 4];
+        writer.hear(&sound, n * each, each).unwrap();
+    }
+    writer.finish().unwrap();
+    let begins = |file: &Path| -> Vec<u64> {
+        let all = pictures(file).unwrap();
+        let end = all.last().map(|last| last.0 + last.1);
+        all.iter().map(|one| one.0).chain(end).collect()
+    };
+    let near = |a: &[u64], b: &[u64]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) < SECOND / 500)
+    };
+    let whole = begins(&from);
+    // The third one was there for four seconds.
+    let real = [0, 1, 2, 122, 123, 125, 126].map(|n| n * each);
+    let to = folder.0.join("to.mp4");
+    put_in_order(&from, &to, &real, || false).unwrap();
+    assert!(near(&begins(&to), &real), "{:?}", begins(&to));
+    let long = |file| heard(file).unwrap().unwrap().1.len();
+    assert_eq!(long(&to), long(&from));
+    // Times that are not those of this file.
+    for (n, times) in [&real[..6], &[&real[..], &[SECOND * 9]].concat()]
+        .into_iter()
+        .enumerate()
+    {
+        let to = folder.0.join(format!("other{n}.mp4"));
+        put_in_order(&from, &to, times, || false).unwrap();
+        assert!(near(&begins(&to), &whole), "{:?}", begins(&to));
+    }
 }

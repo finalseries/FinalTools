@@ -1,4 +1,4 @@
-//! H.264 in an MP4 file, with the encoder of Windows. While a recording goes
+//! H.264 and AAC in an MP4 file, with the encoders of Windows. While a recording goes
 //! on the file is made of short parts that are whole by themselves, so that it
 //! can be played after a crash. At the end they are put in order, without
 //! encoding anything again.
@@ -11,9 +11,10 @@
 use super::files;
 use ft_shot_core::{
     notice::SaveError,
-    record::{bitrate, Rate, Refusal, SECOND},
+    record::{bitrate, Rate, Refusal, HEARD, SECOND},
 };
 use std::{
+    cell::Cell,
     ffi::c_void,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -142,6 +143,8 @@ pub struct Film {
     pub width: u32,
     pub height: u32,
     pub rate: Rate,
+    /// Whether it has a sound track (SC-REQ-1117).
+    pub sound: bool,
 }
 
 impl Film {
@@ -173,6 +176,38 @@ impl Film {
             }
             Ok(media)
         }
+    }
+}
+
+/// Bytes in one sample of both sides, before it is encoded.
+const FRAME: u32 = 4;
+
+/// The sound as it is encoded, or as the encoder gets it.
+// https://learn.microsoft.com/windows/win32/medfound/aac-encoder
+fn sound(calls: &Calls, coded: bool) -> Result<IMFMediaType> {
+    // 192 000 bits per second, the most the encoder does for two sides.
+    let (kind, bytes) = if coded {
+        (&MFAudioFormat_AAC, 24_000)
+    } else {
+        (&MFAudioFormat_PCM, HEARD * FRAME)
+    };
+    // SAFETY: plain values in an object of our own.
+    unsafe {
+        let media: IMFMediaType = made(|out| (calls.media_type)(out))?;
+        media.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        media.SetGUID(&MF_MT_SUBTYPE, kind)?;
+        for (key, value) in [
+            (&MF_MT_AUDIO_SAMPLES_PER_SECOND, HEARD),
+            (&MF_MT_AUDIO_NUM_CHANNELS, 2),
+            (&MF_MT_AUDIO_BITS_PER_SAMPLE, 16),
+            (&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes),
+        ] {
+            media.SetUINT32(key, value)?;
+        }
+        if !coded {
+            media.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, FRAME)?;
+        }
+        Ok(media)
     }
 }
 
@@ -220,13 +255,16 @@ pub struct Writer {
     writer: IMFSinkWriter,
     path: PathBuf,
     film: Film,
+    pictures: u32,
+    /// None in a film without sound.
+    sound: Option<u32>,
 }
 
 impl Writer {
     pub fn create(path: &Path, film: Film, hardware: bool) -> Result<Self> {
         let calls = library()?;
         take(path)?;
-        let start = || -> Result<IMFSinkWriter> {
+        let start = || -> Result<(IMFSinkWriter, u32, Option<u32>)> {
             let writer = sink(calls, path, &MFTranscodeContainerType_FMPEG4, hardware)?;
             // SAFETY: calls on objects of our own.
             unsafe {
@@ -239,16 +277,24 @@ impl Writer {
                 let stream = writer.AddStream(&coded)?;
                 let plain = film.media(calls, &MFVideoFormat_NV12)?;
                 writer.SetInputMediaType(stream, &plain, None)?;
+                let mut heard = None;
+                if film.sound {
+                    let stream = writer.AddStream(&sound(calls, true)?)?;
+                    writer.SetInputMediaType(stream, &sound(calls, false)?, None)?;
+                    heard = Some(stream);
+                }
                 writer.BeginWriting()?;
+                Ok((writer, stream, heard))
             }
-            Ok(writer)
         };
         match start() {
-            Ok(writer) => Ok(Self {
+            Ok((writer, pictures, sound)) => Ok(Self {
                 calls,
                 writer,
                 path: path.to_owned(),
                 film,
+                pictures,
+                sound,
             }),
             Err(e) => {
                 // It is new and has nothing in it.
@@ -261,20 +307,30 @@ impl Writer {
     /// The time in the film and how long the picture is there.
     pub fn write(&self, nv12: &[u8], at: u64, lasts: u64) -> Result<()> {
         assert_eq!(nv12.len(), self.film.picture());
-        let len = nv12.len() as u32;
+        self.sample(self.pictures, nv12, at, lasts)
+    }
+
+    /// Sound as `ft_shot_core::record::pcm` makes it. All of it, one after the other.
+    pub fn hear(&self, pcm: &[u8], at: u64, lasts: u64) -> Result<()> {
+        let stream = self.sound.ok_or(Error::Other)?;
+        self.sample(stream, pcm, at, lasts)
+    }
+
+    fn sample(&self, stream: u32, data: &[u8], at: u64, lasts: u64) -> Result<()> {
+        let len = data.len() as u32;
         // SAFETY: Lock gives room for as many bytes as were asked for, until Unlock.
         unsafe {
             let buffer: IMFMediaBuffer = made(|out| (self.calls.buffer)(len, out))?;
             let mut bytes = std::ptr::null_mut();
             buffer.Lock(&mut bytes, None, None)?;
-            bytes.copy_from_nonoverlapping(nv12.as_ptr(), nv12.len());
+            bytes.copy_from_nonoverlapping(data.as_ptr(), data.len());
             buffer.Unlock()?;
             buffer.SetCurrentLength(len)?;
             let sample: IMFSample = made(|out| (self.calls.sample)(out))?;
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(at as i64)?;
             sample.SetSampleDuration(lasts as i64)?;
-            Ok(self.writer.WriteSample(0, &sample)?)
+            Ok(self.writer.WriteSample(stream, &sample)?)
         }
     }
 
@@ -295,7 +351,7 @@ impl Writer {
     pub fn abandon(self) {}
 }
 
-/// Makes a film of one picture among the temporary files. Whether the encoder
+/// Makes a film of one picture and its sound among the temporary files. Whether the encoder
 /// of the graphics card did it, which not every one does at every size.
 pub fn probe(film: Film) -> std::result::Result<bool, Refusal> {
     calls().ok_or(Refusal::NoEncoder)?;
@@ -307,6 +363,10 @@ pub fn probe(film: Film) -> std::result::Result<bool, Refusal> {
         let path = std::env::temp_dir().join(leaf);
         let done = Writer::create(&path, film, hardware).and_then(|writer| {
             writer.write(&vec![128; film.picture()], 0, SECOND / 30)?;
+            if film.sound {
+                let silence = vec![0; (HEARD / 30 * FRAME) as usize];
+                writer.hear(&silence, 0, SECOND / 30)?;
+            }
             writer.finish()
         });
         files::remove(&path);
@@ -335,8 +395,9 @@ pub fn there() -> bool {
 }
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 
-/// Reads the coded pictures of a file, one after the other.
+/// Reads the pictures and the sound of a file, each one after the other.
 struct Reader {
     reader: IMFSourceReader,
     from: IMFByteStream,
@@ -375,13 +436,19 @@ impl Reader {
         }
     }
 
-    fn next(&self) -> Result<Option<IMFSample>> {
+    /// Whether the file has a sound track.
+    fn sound(&self) -> bool {
+        // SAFETY: a query on an object of our own.
+        unsafe { self.reader.GetNativeMediaType(AUDIO, 0) }.is_ok()
+    }
+
+    fn next(&self, stream: u32) -> Result<Option<IMFSample>> {
         loop {
             let (mut flags, mut sample) = (0, None);
             // SAFETY: valid places for what is asked for.
             unsafe {
                 self.reader.ReadSample(
-                    VIDEO,
+                    stream,
                     0,
                     None,
                     Some(&mut flags),
@@ -400,33 +467,114 @@ impl Reader {
             }
         }
     }
+
+    /// With the time it is for.
+    fn stamped(&self, stream: u32) -> Result<Option<(i64, IMFSample)>> {
+        let Some(sample) = self.next(stream)? else {
+            return Ok(None);
+        };
+        // SAFETY: a query on a sample of our own.
+        let at = unsafe { sample.GetSampleTime()? };
+        Ok(Some((at, sample)))
+    }
 }
 
-/// The same pictures in a new file with one table for all of them, as other
+/// A stream of the old file, the one of the new, and what comes next in it.
+type Next = (u32, u32, Option<(i64, IMFSample)>);
+
+/// The same pictures and sound in a new file with one table for all of them, as other
 /// programs like it best. On an error there is no new file.
-pub fn put_in_order(from: &Path, to: &Path, cancelled: impl Fn() -> bool) -> Result<()> {
+///
+/// `times` says when each picture begins, and at last when the film ends. A file
+/// of short parts only knows how long each picture lasts. While the encoder is
+/// behind, the sink ends a part before it knows that of the last one in it, and
+/// takes one thirtieth or sixtieth of a second. The sound would be late from
+/// there on. Where they do not fit the pictures, those of the file are taken.
+pub fn put_in_order(
+    from: &Path,
+    to: &Path,
+    times: &[u64],
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
+    if !times.is_empty() && copy_with(from, to, times, &cancelled)? {
+        return Ok(());
+    }
+    copy_with(from, to, &[], &cancelled).map(|_| ())
+}
+
+/// Whether the times fit. If not, there is no new file either.
+fn copy_with(from: &Path, to: &Path, times: &[u64], cancelled: impl Fn() -> bool) -> Result<bool> {
     let reader = Reader::open(from)?;
     let calls = library()?;
     take(to)?;
-    let copy = || -> Result<()> {
+    let copy = || -> Result<bool> {
         // SAFETY: calls on objects of our own.
         unsafe {
             let writer = sink(calls, to, &MFTranscodeContainerType_MPEG4, false)?;
-            let media = reader.reader.GetNativeMediaType(VIDEO, 0)?;
-            let video = writer.AddStream(&media)?;
-            writer.SetInputMediaType(video, &media, None)?;
+            let from: &[u32] = if reader.sound() {
+                &[VIDEO, AUDIO]
+            } else {
+                &[VIDEO]
+            };
+            // The next one of each stream, with the stream it goes to.
+            let mut next = Vec::new();
+            for &from in from {
+                let media = reader.reader.GetNativeMediaType(from, 0)?;
+                let to = writer.AddStream(&media)?;
+                writer.SetInputMediaType(to, &media, None)?;
+                next.push((from, to, None));
+            }
             writer.BeginWriting()?;
-            while let Some(sample) = reader.next()? {
+            let mut real = times.windows(2);
+            let (fit, mut before) = (Cell::new(true), -1);
+            let mut read = |from| -> Result<_> {
+                let mut read = reader.stamped(from)?;
+                if from != VIDEO || times.is_empty() {
+                    return Ok(read);
+                }
+                match (&mut read, real.next()) {
+                    // In the order they are shown in.
+                    (Some((at, sample)), Some(time)) if *at > before => {
+                        before = *at;
+                        *at = time[0] as i64;
+                        sample.SetSampleTime(*at)?;
+                        sample.SetSampleDuration((time[1] - time[0]) as i64)?;
+                    }
+                    (None, None) => (),
+                    _ => fit.set(false),
+                }
+                Ok(read)
+            };
+            for (from, _, sample) in &mut next {
+                *sample = read(*from)?;
+            }
+            // By their time, so that a player finds both close to each other.
+            let earliest = |next: &[Next]| {
+                let there = next.iter().enumerate();
+                let times = there.filter_map(|(n, (.., sample))| Some((sample.as_ref()?.0, n)));
+                times.min().map(|(_, n)| n)
+            };
+            while let Some(n) = earliest(&next) {
                 if cancelled() {
                     return Err(Error::Cancelled);
                 }
-                writer.WriteSample(video, &sample)?;
+                if !fit.get() {
+                    return Ok(false);
+                }
+                let (from, to, sample) = &mut next[n];
+                if let Some((_, sample)) = sample.take() {
+                    writer.WriteSample(*to, &sample)?;
+                }
+                *sample = read(*from)?;
             }
-            Ok(writer.Finalize()?)
+            if fit.get() {
+                writer.Finalize()?;
+            }
+            Ok(fit.get())
         }
     };
     let done = copy();
-    if done.is_err() {
+    if !matches!(done, Ok(true)) {
         let _ = std::fs::remove_file(to);
     }
     done
@@ -437,7 +585,7 @@ pub fn put_in_order(from: &Path, to: &Path, cancelled: impl Fn() -> bool) -> Res
 pub fn pictures(path: &Path) -> Result<Vec<(u64, u64)>> {
     let reader = Reader::open(path)?;
     let mut all = Vec::new();
-    while let Some(sample) = reader.next()? {
+    while let Some(sample) = reader.next(VIDEO)? {
         // SAFETY: queries on a sample of our own.
         let at = unsafe { (sample.GetSampleTime()?, sample.GetSampleDuration()?) };
         all.push((at.0 as u64, at.1 as u64));
@@ -464,7 +612,7 @@ pub fn decoded(path: &Path) -> Result<((u32, u32), Vec<Nv12>)> {
         plain.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         plain.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
         reader.reader.SetCurrentMediaType(VIDEO, None, &plain)?;
-        while let Some(sample) = reader.next()? {
+        while let Some(sample) = reader.next(VIDEO)? {
             let buffer = sample.ConvertToContiguousBuffer()?;
             let (mut bytes, mut len) = (std::ptr::null_mut(), 0);
             buffer.Lock(&mut bytes, None, Some(&mut len))?;
@@ -473,4 +621,36 @@ pub fn decoded(path: &Path) -> Result<((u32, u32), Vec<Nv12>)> {
         }
         Ok((((size >> 32) as u32, size as u32), all))
     }
+}
+
+/// The sound as 16 bits, left and right in turn, and when it begins. None in a
+/// film without a sound track.
+#[cfg(test)]
+pub fn heard(path: &Path) -> Result<Option<(u64, Vec<[i16; 2]>)>> {
+    let reader = Reader::open(path)?;
+    if !reader.sound() {
+        return Ok(None);
+    }
+    let (mut all, mut begins) = (Vec::new(), None);
+    // SAFETY: calls on objects of our own. Lock gives as many bytes as it says.
+    unsafe {
+        let plain = sound(library()?, false)?;
+        reader.reader.SetCurrentMediaType(AUDIO, None, &plain)?;
+        while let Some((at, sample)) = reader.stamped(AUDIO)? {
+            begins.get_or_insert(at.max(0) as u64);
+            let buffer = sample.ConvertToContiguousBuffer()?;
+            let (mut bytes, mut len) = (std::ptr::null_mut(), 0);
+            buffer.Lock(&mut bytes, None, Some(&mut len))?;
+            let bytes = std::slice::from_raw_parts(bytes, len as usize);
+            let frames = bytes.as_chunks::<4>().0.iter();
+            all.extend(frames.map(|b| {
+                [
+                    i16::from_le_bytes([b[0], b[1]]),
+                    i16::from_le_bytes([b[2], b[3]]),
+                ]
+            }));
+            buffer.Unlock()?;
+        }
+    }
+    Ok(Some((begins.unwrap_or(0), all)))
 }

@@ -8,7 +8,7 @@ use ft_common::{tr, trf};
 use ft_screenshot::glass::{Canvas, Rect, Rgb, ACCENT, WHITE};
 use ft_shot_core::{
     notice::Notice,
-    record::{clock_text, Refusal},
+    record::{clock_text, silent, Source, LEVELS},
     region::{DesktopRect, Layout, Monitor, Point},
 };
 
@@ -23,6 +23,8 @@ pub enum Button {
     Play,
     Folder,
     Close,
+    /// The switch of a source.
+    Sound(Source),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +34,15 @@ pub struct Item {
     /// What it can also say, in the same place.
     or: &'static str,
     pub enabled: bool,
+    /// Only for a switch.
+    pub switch: Option<Switch>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Switch {
+    pub on: bool,
+    /// How loud it is, up to [`LEVELS`].
+    pub level: u8,
 }
 
 /// All that is on the bar.
@@ -51,6 +62,7 @@ pub struct Look {
 
 const RED: Rgb = [232, 62, 58];
 const AMBER: Rgb = [255, 196, 92];
+const GREEN: Rgb = [74, 214, 120];
 
 // Logical pixels.
 const HEIGHT: i32 = 48;
@@ -60,6 +72,8 @@ const PAD: i32 = 8;
 const SIDE: i32 = 16;
 const DOT: i32 = 10;
 const FONT: i32 = 14;
+/// The switch before its label.
+const TRACK: (i32, i32) = (28, 16);
 
 fn item(button: Button, label: &'static str) -> Item {
     Item {
@@ -67,7 +81,26 @@ fn item(button: Button, label: &'static str) -> Item {
         label,
         or: label,
         enabled: true,
+        switch: None,
     }
+}
+
+/// The switches of these sources.
+fn switches(sounds: &[(Source, Switch)]) -> impl Iterator<Item = Item> + '_ {
+    sounds.iter().map(|&(source, switch)| {
+        let label = match source {
+            Source::System => tr!("系统声音", "System sound"),
+            Source::Microphone => tr!("麦克风", "Microphone"),
+        };
+        Item {
+            switch: Some(switch),
+            ..item(Button::Sound(source), label)
+        }
+    })
+}
+
+pub fn rough() -> &'static str {
+    tr!("画面可能不流畅", "May not be smooth")
 }
 
 fn cancel(escape: bool) -> Item {
@@ -91,23 +124,43 @@ impl Look {
         }
     }
 
-    pub fn ready((width, height): (i32, i32), why: Option<Refusal>, escape: bool) -> Self {
+    /// `start` is whether it can.
+    pub fn ready(
+        (width, height): (i32, i32),
+        sounds: &[(Source, Switch)],
+        start: bool,
+        note: Option<&'static str>,
+        escape: bool,
+    ) -> Self {
         let start = Item {
-            enabled: why.is_none(),
+            enabled: start,
             ..item(Button::Start, tr!("开始", "Start"))
         };
+        let items = switches(sounds).chain([start, cancel(escape)]);
         Self {
-            note: why.map(Refusal::text),
-            ..Self::plain(format!("{width} × {height}"), vec![start, cancel(escape)])
+            note,
+            // The note comes with a click on a switch.
+            steady: true,
+            ..Self::plain(format!("{width} × {height}"), items.collect())
         }
     }
 
-    pub fn counting(seconds: u64, escape: bool) -> Self {
+    /// `microphone` is whether it will hear the user: that is always said (SC-REQ-1116).
+    pub fn counting(seconds: u64, microphone: bool, escape: bool) -> Self {
         let text = trf!("{seconds} 秒后开始", "Starts in {seconds} sec");
-        Self::plain(text, vec![cancel(escape)])
+        Self {
+            note: microphone.then(|| tr!("麦克风已打开", "The microphone is on")),
+            ..Self::plain(text, vec![cancel(escape)])
+        }
     }
 
-    pub fn running(film: u64, paused: bool, rough: bool) -> Self {
+    /// `note` is what is wrong, if something is.
+    pub fn running(
+        film: u64,
+        sounds: &[(Source, Switch)],
+        paused: bool,
+        note: Option<&'static str>,
+    ) -> Self {
         let (pause, resume) = (tr!("暂停", "Pause"), tr!("继续", "Resume"));
         let change = if paused {
             Item {
@@ -123,19 +176,20 @@ impl Look {
         let note = if paused {
             Some(tr!("已暂停", "Paused"))
         } else {
-            rough.then(|| tr!("画面可能不流畅", "May not be smooth"))
+            note
         };
+        let buttons = [
+            change,
+            item(Button::Finish, tr!("完成", "Done")),
+            item(Button::Abandon, tr!("放弃", "Discard")),
+        ];
         Self {
             dot: Some(if paused { AMBER } else { RED }),
             text: clock_text(film),
             room: "00:00:00",
             note,
             steady: true,
-            items: vec![
-                change,
-                item(Button::Finish, tr!("完成", "Done")),
-                item(Button::Abandon, tr!("放弃", "Discard")),
-            ],
+            items: switches(sounds).chain(buttons).collect(),
         }
     }
 
@@ -178,7 +232,8 @@ impl Plan {
         let slots = look.items.iter().map(|&item| {
             // The strong one is wider than it was measured.
             let label = wide(item.label).max(wide(item.or));
-            let w = (label * 11 / 10 + at(24)).max(at(LEAST));
+            let track = item.switch.map_or(0, |_| at(TRACK.0 + PAD));
+            let w = (label * 11 / 10 + track + at(24)).max(at(LEAST));
             let r = sized(x, top, (w, at(BUTTON)));
             x += w + at(PAD);
             (item, r)
@@ -246,8 +301,14 @@ impl Plan {
                 (_, false) => canvas.fill(at, corner, WHITE, 0.06),
             }
             let label = gdi_text::label(item.label, font, strong)?;
+            let mut left = r.left + (r.width() - label.width as i32) / 2;
+            if let Some(switch) = item.switch {
+                let start = (left - px(self.dpi, TRACK.0 + PAD) / 2) as f32;
+                left += px(self.dpi, TRACK.0 + PAD) / 2;
+                self.switch(&mut canvas, switch, (start, h as f32 / 2.), at);
+            }
             canvas.text(
-                r.left + (r.width() - label.width as i32) / 2,
+                left,
                 middle(label.height),
                 &label,
                 WHITE,
@@ -256,6 +317,27 @@ impl Plan {
         }
         rounded(&mut pixels, (w, h), radius)?;
         Ok(pixels)
+    }
+
+    /// A track with a knob, which is on the right and blue while it is on. The
+    /// level is along the bottom of the `button`.
+    fn switch(&self, canvas: &mut Canvas, on: Switch, (left, middle): (f32, f32), button: Rect) {
+        let scale = self.dpi as f32 / 96.;
+        let (w, h) = (TRACK.0 as f32 * scale, TRACK.1 as f32 * scale);
+        let track = Rect::new(left, middle - h / 2., w, h);
+        let (color, alpha) = if on.on { (ACCENT, 1.) } else { (WHITE, 0.25) };
+        canvas.fill(track, h / 2., color, alpha);
+        let knob = h - 4. * scale;
+        let from = left + if on.on { w - h } else { 0. } + 2. * scale;
+        let at = Rect::new(from, middle - knob / 2., knob, knob);
+        canvas.fill(at, knob / 2., WHITE, if on.on { 1. } else { 0.7 });
+        if on.on && on.level > 0 {
+            let whole = button.w - 20. * scale;
+            let long = whole * f32::from(on.level) / f32::from(LEVELS);
+            let (left, top) = (button.x + 10. * scale, button.y + button.h - 5. * scale);
+            let loud = Rect::new(left, top, long, 2.5 * scale);
+            canvas.fill(loud, 1.2 * scale, GREEN, 1.);
+        }
     }
 }
 
@@ -282,11 +364,20 @@ pub fn fits_beside(layout: &Layout, region: DesktopRect) -> bool {
     let Some(monitor) = bar::monitor(layout, region) else {
         return false;
     };
-    let looks = [
-        Look::ready((region.width(), region.height()), None, true),
-        Look::running(0, true, false),
-        Look::running(0, false, true),
-    ];
+    let on = Switch { on: true, level: 0 };
+    let sounds = [(Source::System, on), (Source::Microphone, on)];
+    let mut looks = vec![Look::running(0, &sounds, true, None)];
+    let notes = sounds.map(|(source, _)| silent(&[source]));
+    for note in notes.into_iter().flatten().chain([rough()]) {
+        looks.push(Look::ready(
+            (region.width(), region.height()),
+            &sounds,
+            true,
+            Some(note),
+            true,
+        ));
+        looks.push(Look::running(0, &sounds, false, Some(note)));
+    }
     looks.iter().all(|look| !place(look, monitor, region).2)
 }
 

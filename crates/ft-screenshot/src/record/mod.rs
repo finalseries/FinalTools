@@ -5,6 +5,7 @@ mod bar;
 mod encode;
 mod files;
 mod grab;
+mod hear;
 mod job;
 #[cfg(test)]
 mod tests;
@@ -22,17 +23,21 @@ use crate::{
         can_leave_out, show,
     },
 };
-use bar::{Button, Look, Plan};
+use bar::{Button, Look, Plan, Switch};
 use encode::Film;
 use ft_common::tr;
 use ft_shot_core::{
     notice::Notice,
-    record::{filmed, left_text, refusal, Ended, Refusal, COUNTDOWN, LEAST_FREE, SECOND},
+    record::{
+        filmed, left_text, level, refusal, silent, Deaf, Ended, Refusal, Sound, Source, COUNTDOWN,
+        LEAST_FREE, SECOND,
+    },
     region::{DesktopRect, Layout, Monitor, Point},
     settings::Settings,
     watch::Choice,
     wire::State,
 };
+use hear::{Ear, State as Hearing};
 use job::{now, Job, Order, Stage};
 use std::{
     cell::{Cell, RefCell},
@@ -137,7 +142,12 @@ impl Strip {
             .is_some_and(|old| old.steady && look.steady);
         let kept = stays.then_some(self.at);
         if let Some(moved) = NOTES.with(|n| n.moved.get()).or(kept) {
-            at = within(moved, plan.size, self.monitor.rect);
+            let there = within(moved, plan.size, self.monitor.rect);
+            // Grown into the region it would be in the film, if Windows can not
+            // leave it out.
+            if NOTES.with(|n| n.movable.get()) || there.intersection(self.region).is_none() {
+                at = there;
+            }
         }
         let pixels = plan.paint(&look)?;
         show(&self.window, at, &pixels)?;
@@ -197,7 +207,117 @@ enum Phase {
         asking: Option<(DiscardConfirm, bool)>,
         /// It was told to end.
         ending: bool,
+        /// The sources in its sound track. The others can not be added.
+        heard: Vec<Source>,
     },
+}
+
+/// The sources of the sound, and what the user wants of them.
+struct Ears {
+    system: Ear,
+    microphone: Ear,
+    /// As the settings have it. Only a click changes them, and a microphone
+    /// that can not be used does not.
+    stored: Sound,
+    /// The user turned the microphone on, and it is not known yet whether it can.
+    asked: bool,
+    /// Why the microphone is off.
+    deaf: Option<Deaf>,
+    /// How loud the microphone is.
+    peak: f32,
+}
+
+impl Ears {
+    fn new(stored: Sound) -> Result<Self, Notice> {
+        let ear = |source, on| Ear::new(source, on).map_err(|_| Notice::OutOfMemory);
+        Ok(Self {
+            system: ear(Source::System, stored.system)?,
+            microphone: ear(Source::Microphone, stored.microphone)?,
+            stored,
+            asked: false,
+            deaf: None,
+            peak: 0.,
+        })
+    }
+
+    fn both(&self) -> [&Ear; 2] {
+        [&self.system, &self.microphone]
+    }
+
+    fn store(&mut self, change: impl FnOnce(&mut Sound)) {
+        let before = self.stored;
+        change(&mut self.stored);
+        if self.stored != before {
+            crate::report(crate::FromHelper::RecordSound(self.stored));
+        }
+    }
+
+    /// A click on a switch before it records (SC-REQ-1102).
+    fn turn(&mut self, source: Source) {
+        match source {
+            Source::System => {
+                let on = !self.system.wanted();
+                self.system.want(on);
+                self.store(|sound| sound.system = on);
+            }
+            Source::Microphone => {
+                let on = !self.microphone.wanted();
+                self.microphone.want(on);
+                (self.asked, self.deaf) = (on, None);
+                if !on {
+                    self.store(|sound| sound.microphone = false);
+                }
+            }
+        }
+    }
+
+    /// Before it records. False if the microphone was on and can not be used:
+    /// it is off then, so that nobody records silence unknowingly (SC-EDGE-1102).
+    fn look(&mut self) -> bool {
+        match self.microphone.state() {
+            Hearing::Deaf(why) => {
+                self.microphone.want(false);
+                (self.asked, self.deaf) = (false, Some(why));
+                return false;
+            }
+            Hearing::Hears if std::mem::take(&mut self.asked) => {
+                self.store(|sound| sound.microphone = true);
+            }
+            _ => (),
+        }
+        true
+    }
+
+    fn opening(&self) -> bool {
+        self.both()
+            .iter()
+            .any(|ear| ear.state() == Hearing::Opening)
+    }
+
+    fn note(&self) -> Option<&'static str> {
+        if let Some(why) = self.deaf {
+            return Some(Source::Microphone.why(why));
+        }
+        match self.system.state() {
+            Hearing::Deaf(why) => Some(Source::System.why(why)),
+            _ => None,
+        }
+    }
+
+    /// The switches of those that `shown` takes.
+    fn switches(&self, shown: impl Fn(Source) -> bool) -> Vec<(Source, Switch)> {
+        let ears = self.both().into_iter().filter(|ear| shown(ear.source()));
+        let switch = |ear: &Ear| {
+            let loud = match ear.source() {
+                Source::Microphone => level(self.peak),
+                Source::System => 0,
+            };
+            let on = ear.wanted();
+            let level = if on { loud } else { 0 };
+            (ear.source(), Switch { on, level })
+        };
+        ears.map(switch).collect()
+    }
 }
 
 /// What comes of a recording.
@@ -239,6 +359,7 @@ pub struct Recording {
     /// Whether the encoder takes it, as soon as that is known.
     probe: Receiver<Result<bool, Refusal>>,
     hardware: Option<bool>,
+    ears: Ears,
     phase: Phase,
 }
 
@@ -256,6 +377,8 @@ impl Recording {
             width: region.width() as u32,
             height: region.height() as u32,
             rate: settings.record_rate,
+            // Whether it has one is known when it begins.
+            sound: true,
         };
         let (found, probe) = channel();
         if refusal.is_none() {
@@ -289,6 +412,7 @@ impl Recording {
             looked: 0,
             probe,
             hardware: None,
+            ears: Ears::new(settings.sound())?,
             phase: Phase::Ready,
         };
         this.color_border(false)?;
@@ -359,6 +483,7 @@ impl Recording {
             job,
             asking,
             ending,
+            ..
         } = &mut self.phase
         {
             if !std::mem::replace(ending, true) {
@@ -385,10 +510,15 @@ impl Recording {
                 Err(why) => self.refusal = Some(why),
             }
         }
+        if tick {
+            self.ears.peak = self.ears.microphone.peak().max(self.ears.peak * 0.7);
+        }
+        let hears = matches!(self.phase, Phase::Running { .. }) || self.ears.look();
         match &self.phase {
             Phase::Ready => match choice {
+                Some(Button::Sound(source)) => self.ears.turn(source),
                 Some(Button::Cancel) => return Ok(Some(Outcome::Over)),
-                Some(Button::Start) if self.why_not().is_none() => {
+                Some(Button::Start) if self.why_not().is_none() && hears => {
                     if let Err(n) = self.count() {
                         crate::report(crate::FromHelper::Notice(n));
                     }
@@ -397,7 +527,7 @@ impl Recording {
                 _ => (),
             },
             Phase::Counting { .. } => {
-                if choice == Some(Button::Cancel) || locked || self.refusal.is_some() {
+                if choice == Some(Button::Cancel) || locked || self.refusal.is_some() || !hears {
                     self.phase = Phase::Ready;
                 } else {
                     self.count_down()?;
@@ -441,7 +571,7 @@ impl Recording {
             return Ok(());
         };
         let left = until.saturating_sub(now()).div_ceil(SECOND).max(1);
-        if now() < *until || self.hardware.is_none() {
+        if now() < *until || self.hardware.is_none() || self.ears.opening() {
             if left != *shown {
                 *shown = left;
                 let (size, pixels) = bar::number(left, self.strip.monitor.dpi)?;
@@ -453,10 +583,22 @@ impl Recording {
             }
             return Ok(());
         }
+        // It can have failed since the last look, or be there only now.
+        if !self.ears.look() {
+            self.phase = Phase::Ready;
+            return Ok(());
+        }
+        let ears = self.ears.both().into_iter().filter(|ear| ear.wanted());
+        let ears: Vec<_> = ears.cloned().collect();
+        let heard = ears.iter().map(Ear::source).collect();
         let plan = job::Plan {
             folder: std::mem::take(folder),
-            film: self.film,
+            film: Film {
+                sound: !ears.is_empty(),
+                ..self.film
+            },
             hardware: self.hardware == Some(true),
+            ears,
         };
         // The number goes with this, and one frame later it is off the screen.
         self.phase = Phase::Ready;
@@ -467,6 +609,7 @@ impl Recording {
             job: Job::start(plan, move || grab::Monitor::new(region))?,
             asking: None,
             ending: false,
+            heard,
         };
         Ok(())
     }
@@ -476,6 +619,7 @@ impl Recording {
             job,
             asking,
             ending,
+            ..
         } = &mut self.phase
         else {
             return Ok(None);
@@ -526,6 +670,15 @@ impl Recording {
         match choice {
             Some(Button::Pause) if running => job.order(Order::Pause),
             Some(Button::Resume) if !running => job.order(Order::Resume),
+            // Silence for as long as it is off (SC-REQ-1117). It is for this film,
+            // so the setting stays.
+            Some(Button::Sound(source)) => {
+                for ear in self.ears.both() {
+                    if ear.source() == source {
+                        ear.want(!ear.wanted());
+                    }
+                }
+            }
             Some(Button::Finish) => self.end(Ended::Finished),
             Some(Button::Abandon) => {
                 job.order(Order::Pause);
@@ -551,15 +704,30 @@ impl Recording {
         let look = match &self.phase {
             Phase::Ready => {
                 let size = (self.region.width(), self.region.height());
-                Look::ready(size, self.why_not(), self.escape.held())
+                let why = self.why_not();
+                let note = why.map(Refusal::text).or(self.ears.note());
+                let sounds = self.ears.switches(|_| true);
+                Look::ready(size, &sounds, why.is_none(), note, self.escape.held())
             }
-            Phase::Counting { shown, .. } => Look::counting(*shown, self.escape.held()),
-            Phase::Running { job, ending, .. } => {
+            Phase::Counting { shown, .. } => {
+                Look::counting(*shown, self.ears.microphone.wanted(), self.escape.held())
+            }
+            Phase::Running {
+                job, ending, heard, ..
+            } => {
                 let view = job.view();
                 if *ending || view.stage == Stage::Saving || view.stage.over() {
                     Look::saving()
                 } else {
-                    Look::running(view.film, view.stage == Stage::Paused, view.rough)
+                    let sounds = self.ears.switches(|source| heard.contains(&source));
+                    let ears = self.ears.both().into_iter();
+                    let deaf = ears
+                        .filter(|ear| heard.contains(&ear.source()))
+                        .filter(|ear| matches!(ear.state(), Hearing::Deaf(_)))
+                        .map(Ear::source);
+                    let note = silent(&deaf.collect::<Vec<_>>());
+                    let note = note.or(view.rough.then(bar::rough));
+                    Look::running(view.film, &sounds, view.stage == Stage::Paused, note)
                 }
             }
         };
