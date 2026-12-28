@@ -1295,8 +1295,9 @@ it looks like and where it comes from:
 - **One row at the top of both.** The logo, a chip and the box are drawn by the same code (`ft-ui`, `bar.rs`). In the
   centre the chip says which side is open (section 16) with a × and the box searches it. There is no title bar; the row moves the window,
   its borders size it, and a double click on the row maximises it.
-- **It opens over the input window**: the same top edge, about the same middle, kept inside the work area (`placed`). It
-  keeps the size the person gave it until the program ends.
+- **It opens around the middle of the launcher's place**, across and down, kept inside the work area (`placed`): in the middle
+  of the screen unless the person moved the launcher, also when a strip has moved the input window down, and where a
+  large panel is (the owner's wish, 2026-12-28; before, it had the input window's top edge). It keeps the size the person gave it until the program ends.
 - **Back and closed are two things.** The × of the chip, and Esc that no field, recording or drag took, lead one step
   back; from the page the person came in by, the centre goes and the input window comes up, if that is where they came
   from. The × at the right end, Alt+F4 and the system menu close it and nothing comes

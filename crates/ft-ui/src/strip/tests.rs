@@ -10,6 +10,8 @@ struct Fake {
     events: RefCell<Vec<StripEvent>>,
     says: RefCell<Option<Says>>,
     folds: Cell<Option<f32>>,
+    list: Cell<bool>,
+    moves: Cell<bool>,
 }
 
 impl StripHost for Fake {
@@ -23,10 +25,10 @@ impl StripHost for Fake {
         self.shown.borrow().clone()
     }
     fn list_open(&self) -> bool {
-        false
+        self.list.get()
     }
     fn still(&self) -> bool {
-        true
+        !self.moves.get()
     }
     fn event(&self, event: StripEvent) {
         self.events.borrow_mut().push(event);
@@ -64,7 +66,7 @@ fn song() -> Strip {
 
 fn host(cx: &TestAppContext, strip: Strip) -> Rc<Fake> {
     let came = cx.executor().now();
-    Rc::new(Fake { shown: RefCell::new(Some(Shown { plugin: "roon".into(), picture: None, images:Arc::default(), tint: None, strip: Arc::new(strip), came })), events: RefCell::default(), says: RefCell::default(), folds: Cell::default() })
+    Rc::new(Fake { shown: RefCell::new(Some(Shown { plugin: "roon".into(), picture: None, images:Arc::default(), tint: None, strip: Arc::new(strip), came })), events: RefCell::default(), says: RefCell::default(), folds: Cell::default(), list: Cell::default(), moves: Cell::default() })
 }
 
 fn strip_window<'a>(cx: &'a mut TestAppContext, host: &Rc<Fake>, width: f32) -> (gpui::Entity<StripWindow>, &'a mut VisualTestContext) {
@@ -464,6 +466,111 @@ fn cues_seek_locally_and_a_hidden_layout_has_no_timer(cx: &mut TestAppContext) {
     assert_eq!(v.read_with(cx, |v, _| v.due.as_ref().unwrap().0) - cx.executor().now(), Duration::from_secs(1));
     cx.update(|window, cx| v.update(cx, |v, _| v.suspend(window)));
     assert!(v.read_with(cx, |v, _| v.due.is_none()));
+}
+
+/// The buttons of a quiet strip of the old fields come with the pointer and go with it, but for the list they opened.
+#[gpui::test]
+fn a_quiet_strip_shows_its_buttons_under_the_pointer(cx: &mut TestAppContext) {
+    let host = host(cx, Strip { quiet: true, ..song() });
+    let (v, cx) = strip_window(cx, &host, 640.);
+    let there = |cx: &mut VisualTestContext| cx.debug_bounds("ft-strip-play").is_some();
+    let to = |x: f32, y: f32, cx: &mut VisualTestContext| {
+        cx.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
+        cx.run_until_parked();
+    };
+    to(15., 200., cx);
+    assert!(!there(cx));
+    to(150., 35., cx);
+    assert!(there(cx));
+    // Over a button the second line is its name, and the words are back once the pointer left.
+    let play = cx.debug_bounds("ft-strip-play").unwrap().center();
+    cx.simulate_mouse_move(play, None, Modifiers::none());
+    assert!(v.read_with(cx, |v, _| v.over.is_some()));
+    to(15., 200., cx);
+    assert!(!there(cx) && v.read_with(cx, |v, _| v.over.is_none()));
+    host.list.set(true);
+    v.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(there(cx), "what opened the list stays with it");
+}
+
+/// At rest the line that is due and the next one stand on the right. Under the pointer the line is under the title, clear
+/// of the buttons, and how loud it is can be set at once.
+#[gpui::test]
+fn a_quiet_strip_has_the_words_on_the_right_until_the_pointer_comes(cx: &mut TestAppContext) {
+    let mut s = Strip { quiet: true, ..song() };
+    s.progress = Some(Progress { at: 2_500, moves: false, ..s.progress.unwrap() });
+    s.lines[0].text = "很长的一句歌词".repeat(12);
+    let host = host(cx, s.clone());
+    let (v, cx) = strip_window(cx, &host, 640.);
+    let to = |x: f32, y: f32, cx: &mut VisualTestContext| {
+        cx.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    };
+    let at = |name: &'static str, cx: &mut VisualTestContext| cx.debug_bounds(name).unwrap_or_else(|| panic!("{name}"));
+    to(15., 200., cx);
+    let (cue, next, title) = (at("ft-strip-cue", cx), at("ft-strip-cue-next", cx), at("ft-strip-title", cx));
+    assert_eq!((cue.right(), next.right()), (px(628.), px(628.)));
+    assert!(cue.bottom() <= next.top() && next.bottom() <= at("ft-strip-progress", cx).top(), "{cue:?} {next:?}");
+    assert!(title.right() <= cue.left(), "{title:?} {cue:?}");
+    to(150., 35., cx);
+    let (cue, title, back) = (at("ft-strip-cue", cx), at("ft-strip-title", cx), at("ft-strip-back", cx));
+    assert!(cue.left() == title.left() && cue.top() >= title.bottom() && cue.right() <= back.left(), "{cue:?} {title:?} {back:?}");
+    assert!(cx.debug_bounds("ft-strip-cue-next").is_none());
+    let slider = at("slider-a", cx);
+    cx.simulate_click(slider.center(), Modifiers::none());
+    assert!(matches!(&host.acts()[..], [.., Act::ItemSet { item, value: 480..=520, done: true }] if item == "a"));
+    let picture = at("ft-strip-picture", cx);
+    cx.simulate_click(picture.center(), Modifiers::none());
+    assert!(host.events.borrow().contains(&StripEvent::Opened("roon".into())));
+    // Before the first line there is only the next one, and with no words at all nothing.
+    to(15., 200., cx);
+    s.progress = Some(Progress { at: 0, ..s.progress.unwrap() });
+    show(&host, &v, cx, s.clone());
+    assert!(cx.debug_bounds("ft-strip-cue").is_none() && cx.debug_bounds("ft-strip-cue-next").is_some());
+    s.lines.clear();
+    show(&host, &v, cx, s);
+    assert!(cx.debug_bounds("ft-strip-cue").is_none() && cx.debug_bounds("ft-strip-cue-next").is_none());
+}
+
+/// A long line that goes keeps the title out of its place until it is gone.
+#[gpui::test]
+fn a_line_that_goes_keeps_its_room(cx: &mut TestAppContext) {
+    let mut s = Strip { quiet: true, title: "很长的歌名".repeat(20), ..song() };
+    s.lines = vec![Line { at: 0, text: "很长的一句歌词在这里".into() }, Line { at: 1_000, text: "短".into() }];
+    let host = host(cx, s);
+    let (view, cx) = strip_window(cx, &host, 640.);
+    cx.simulate_mouse_move(point(px(15.), px(200.)), None, Modifiers::none());
+    cx.run_until_parked();
+    host.moves.set(true);
+    let title = |cx: &mut VisualTestContext| cx.debug_bounds("ft-strip-title").unwrap().right();
+    let before = title(cx);
+    cx.executor().advance_clock(Duration::from_millis(1_000));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.line.1.clone()), "短");
+    assert_eq!(title(cx), before);
+    assert!(before <= cx.debug_bounds("ft-strip-cue").unwrap().left());
+    cx.executor().advance_clock(CHANGE);
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(title(cx) > before);
+}
+
+#[test]
+fn the_line_goes_back_from_where_it_is() {
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    let mut cue = cue::Cue::default();
+    assert_eq!(cue.turn(false, false, start), (0., false));
+    assert_eq!(cue.turn(true, false, start), (0., true));
+    let (there, _) = cue.turn(true, false, after(90));
+    assert!(there > 0.5 && there < 1. && cue.others(0.5) == 0.);
+    assert_eq!(cue.turn(false, false, after(90)), (there, true));
+    assert!(cue.turn(false, false, after(200)).0 < there);
+    assert_eq!(cue.turn(false, false, after(390)), (0., false));
+    assert_eq!((cue.turn(true, true, after(400)), cue.others(1.)), ((1., false), 1.), "with no animation it is there");
 }
 
 /// GPUI tells only that the pointer came or went. A song that changes under it, or a strip that was hidden under it and is
