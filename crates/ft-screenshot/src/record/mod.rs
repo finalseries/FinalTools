@@ -583,6 +583,11 @@ impl Recording {
             }
             return Ok(());
         }
+        // It can have failed since the last look, or be there only now.
+        if !self.ears.look() {
+            self.phase = Phase::Ready;
+            return Ok(());
+        }
         let ears = self.ears.both().into_iter().filter(|ear| ear.wanted());
         let ears: Vec<_> = ears.cloned().collect();
         let heard = ears.iter().map(Ear::source).collect();

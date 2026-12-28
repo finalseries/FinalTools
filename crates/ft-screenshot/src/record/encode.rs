@@ -483,11 +483,30 @@ type Next = (u32, u32, Option<(i64, IMFSample)>);
 
 /// The same pictures and sound in a new file with one table for all of them, as other
 /// programs like it best. On an error there is no new file.
-pub fn put_in_order(from: &Path, to: &Path, cancelled: impl Fn() -> bool) -> Result<()> {
+///
+/// `times` says when each picture begins, and at last when the film ends. A file
+/// of short parts only knows how long each picture lasts. While the encoder is
+/// behind, the sink ends a part before it knows that of the last one in it, and
+/// takes one thirtieth or sixtieth of a second. The sound would be late from
+/// there on. Where they do not fit the pictures, those of the file are taken.
+pub fn put_in_order(
+    from: &Path,
+    to: &Path,
+    times: &[u64],
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
+    if !times.is_empty() && copy_with(from, to, times, &cancelled)? {
+        return Ok(());
+    }
+    copy_with(from, to, &[], &cancelled).map(|_| ())
+}
+
+/// Whether the times fit. If not, there is no new file either.
+fn copy_with(from: &Path, to: &Path, times: &[u64], cancelled: impl Fn() -> bool) -> Result<bool> {
     let reader = Reader::open(from)?;
     let calls = library()?;
     take(to)?;
-    let copy = || -> Result<()> {
+    let copy = || -> Result<bool> {
         // SAFETY: calls on objects of our own.
         unsafe {
             let writer = sink(calls, to, &MFTranscodeContainerType_MPEG4, false)?;
@@ -505,8 +524,28 @@ pub fn put_in_order(from: &Path, to: &Path, cancelled: impl Fn() -> bool) -> Res
                 next.push((from, to, None));
             }
             writer.BeginWriting()?;
+            let mut real = times.windows(2);
+            let (mut fit, mut before) = (true, -1);
+            let mut read = |from| -> Result<_> {
+                let mut read = reader.stamped(from)?;
+                if from != VIDEO || times.is_empty() {
+                    return Ok(read);
+                }
+                match (&mut read, real.next()) {
+                    // In the order they are shown in.
+                    (Some((at, sample)), Some(time)) if *at > before => {
+                        before = *at;
+                        *at = time[0] as i64;
+                        sample.SetSampleTime(*at)?;
+                        sample.SetSampleDuration((time[1] - time[0]) as i64)?;
+                    }
+                    (None, None) => (),
+                    _ => fit = false,
+                }
+                Ok(read)
+            };
             for (from, _, sample) in &mut next {
-                *sample = reader.stamped(*from)?;
+                *sample = read(*from)?;
             }
             // By their time, so that a player finds both close to each other.
             let earliest = |next: &[Next]| {
@@ -522,13 +561,14 @@ pub fn put_in_order(from: &Path, to: &Path, cancelled: impl Fn() -> bool) -> Res
                 if let Some((_, sample)) = sample.take() {
                     writer.WriteSample(*to, &sample)?;
                 }
-                *sample = reader.stamped(*from)?;
+                *sample = read(*from)?;
             }
-            Ok(writer.Finalize()?)
+            writer.Finalize()?;
+            Ok(fit)
         }
     };
     let done = copy();
-    if done.is_err() {
+    if !matches!(done, Ok(true)) {
         let _ = std::fs::remove_file(to);
     }
     done

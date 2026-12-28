@@ -425,7 +425,13 @@ fn a_source_that_is_off_takes_no_time_away() {
     let (file, _) = saved(&job);
     let sound = heard(&file).unwrap().expect("a sound track");
     let long = sound.0 + sound.1.len() as u64 * 625 / 3;
-    assert!(long.abs_diff(length(&file)) < SECOND / 15);
+    let whole = length(&file);
+    let last = pictures(&file).unwrap().last().copied();
+    assert!(
+        long.abs_diff(whole) < SECOND / 15,
+        "{} {long} {whole} {last:?}",
+        sound.0
+    );
     let beeps = loud(&sound);
     assert!(
         !beeps.is_empty() && beeps.iter().all(|at| *at < 2 * SECOND),
@@ -525,8 +531,14 @@ fn a_film_that_never_ended_can_be_played_and_is_told_once() {
         let sound = vec![9; HEARD as usize / 30 * 4];
         writer.hear(&sound, n * each, each).unwrap();
     }
-    // The encoder works on for a moment.
-    sleep(Duration::from_millis(500));
+    // It got them much faster than a recording gives them, so the encoder works
+    // on until the file does not grow any more.
+    let (mut size, mut still) = (0, 0);
+    while still < 10 {
+        sleep(Duration::from_millis(100));
+        let grown = std::mem::replace(&mut size, writer.size()) != size;
+        still = if grown || size == 0 { 0 } else { still + 1 };
+    }
     // While it is written it is nobody's to tell of.
     assert!(files::left(folder.0.to_str().unwrap()).is_empty());
     let copy = folder.0.join("錄屏 20261228-101113（未完成，錄製中）.mp4");
@@ -560,9 +572,12 @@ fn putting_in_order_can_be_stopped() {
             .unwrap();
     }
     writer.finish().unwrap();
-    assert_eq!(put_in_order(&from, &to, || true), Err(Error::Cancelled));
+    assert_eq!(
+        put_in_order(&from, &to, &[], || true),
+        Err(Error::Cancelled)
+    );
     assert_eq!(folder.names(), ["a.mp4"]);
-    put_in_order(&from, &to, || false).unwrap();
+    put_in_order(&from, &to, &[], || false).unwrap();
     assert_eq!(pictures(&to).unwrap().len(), 30);
     length(&from);
 }
@@ -717,4 +732,51 @@ fn the_bar_is_beside_the_region_or_on_a_small_screen_in_it() {
     }
     assert!(fits_beside(&layout, part));
     assert!(!fits_beside(&layout, whole));
+}
+
+/// SC-REQ-1118, 1119. With the encoder far behind, the file it wrote does not
+/// know how long some of the pictures were there.
+#[test]
+fn a_film_in_order_has_the_times_that_were_recorded() {
+    let Some(hardware) = ready(SMALL) else { return };
+    let folder = Folder::new("times");
+    let from = folder.0.join("from.mp4");
+    let film = Film {
+        sound: true,
+        ..SMALL
+    };
+    let writer = Writer::create(&from, film, hardware).unwrap();
+    let each = SECOND / 30;
+    for n in 0..6 {
+        let picture = vec![90; 320 * 240 * 3 / 2];
+        writer.write(&picture, n * each, each).unwrap();
+        let sound = vec![9; HEARD as usize / 30 * 4];
+        writer.hear(&sound, n * each, each).unwrap();
+    }
+    writer.finish().unwrap();
+    let begins = |file: &Path| -> Vec<u64> {
+        let all = pictures(file).unwrap();
+        let end = all.last().map(|last| last.0 + last.1);
+        all.iter().map(|one| one.0).chain(end).collect()
+    };
+    let near = |a: &[u64], b: &[u64]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) < SECOND / 500)
+    };
+    let whole = begins(&from);
+    // The third one was there for four seconds.
+    let real = [0, 1, 2, 122, 123, 125, 126].map(|n| n * each);
+    let to = folder.0.join("to.mp4");
+    put_in_order(&from, &to, &real, || false).unwrap();
+    assert!(near(&begins(&to), &real), "{:?}", begins(&to));
+    let long = |file| heard(file).unwrap().unwrap().1.len();
+    assert_eq!(long(&to), long(&from));
+    // Times that are not those of this file.
+    for (n, times) in [&real[..6], &[&real[..], &[SECOND * 9]].concat()]
+        .into_iter()
+        .enumerate()
+    {
+        let to = folder.0.join(format!("other{n}.mp4"));
+        put_in_order(&from, &to, times, || false).unwrap();
+        assert!(near(&begins(&to), &whole), "{:?}", begins(&to));
+    }
 }

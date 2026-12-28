@@ -309,7 +309,9 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     let mut pixels = Vec::new();
     nv12(screen.picture(), size.0, size.1, &mut pixels);
     let (mut clock, mut pace) = (Clock::default(), Pace::new(plan.film.rate));
-    let (mut running, mut written, mut looked) = (true, 0_u64, 0);
+    let (mut running, mut looked) = (true, 0);
+    // When each written picture begins, for the file does not always keep it.
+    let mut times = Vec::new();
     // Since when the last picture is there. It is written once it is known for
     // how long, for a player adds up how long each one lasts.
     let mut since = None;
@@ -377,7 +379,7 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
         let at = pace.time(n);
         if let Some(since) = since.replace(at) {
             match writer.write(&pixels, since, at - since) {
-                Ok(()) => written += 1,
+                Ok(()) => times.push(since),
                 Err(e) => {
                     broken = Some(e);
                     break Some(Ended::Write);
@@ -424,17 +426,18 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     }
     let closed = writer.finish();
     let failed = last.and(closed).err();
-    if let Some(e) = failed.filter(|_| written == 0) {
+    if let Some(e) = failed.filter(|_| times.is_empty()) {
         files::remove(&path);
         let reason = SaveError::from(e);
         return Stage::Failed(Notice::RecordFolder { reason });
     }
+    times.extend([since, since + lasts]);
     let whole = failed.is_none();
     let ended = reason(ended, failed);
     let leaving = || shared.leaving.load(Ordering::Acquire);
     let calm = matches!(ended, Ended::Finished | Ended::Displays | Ended::Capture);
     let file = (whole && calm && !leaving())
-        .then(|| in_order(plan, &name, &path, leaving))
+        .then(|| in_order(plan, &name, &path, &times, leaving))
         .flatten()
         .or_else(|| files::give_name(&path, &plan.folder, name.finished()));
     Stage::Saved {
@@ -474,6 +477,7 @@ fn in_order(
     plan: &Plan,
     name: &FilmName,
     path: &Path,
+    times: &[u64],
     leaving: impl Fn() -> bool,
 ) -> Option<PathBuf> {
     let size = std::fs::metadata(path).ok()?.len();
@@ -482,7 +486,7 @@ fn in_order(
     }
     for leaf in name.scratch().take(files::NAMES) {
         let copy = plan.folder.join(leaf);
-        match encode::put_in_order(path, &copy, &leaving) {
+        match encode::put_in_order(path, &copy, times, &leaving) {
             Err(Error::Exists) => continue,
             Err(_) => return None,
             Ok(()) => {
