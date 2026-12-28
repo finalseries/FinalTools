@@ -603,3 +603,21 @@ fn pins_of_one_name_are_told_apart() {
     }
     assert_eq!(told.len(), 4);
 }
+
+/// The pointer and the keys go among the pinned icons together: what it is on is selected, and the arrows go on from there.
+/// It takes nothing from another area, and one that is no more there is none.
+#[test]
+fn the_pointer_selects_a_pinned_icon() {
+    let mut h = with(&["A01", "A02", "A03"], &["A04"]);
+    assert_eq!(on(&h), "A01");
+    let key = h.key_of("A02");
+    assert_eq!(h.ev(Event::PinPointed(key.clone())), [Effect::Redraw]);
+    assert_eq!(on(&h), "A02");
+    assert_eq!(h.ev(Event::PinPointed(key.clone())), []);
+    assert_eq!(press(&mut h, &[Key::Right]), "A03");
+    let other = h.key_of("A04");
+    assert_eq!(h.ev(Event::PinPointed(other)), []);
+    assert_eq!(press(&mut h, &[Key::Down]), "A04");
+    assert_eq!(h.ev(Event::PinPointed(key)), []);
+    assert_eq!(on(&h), "A04");
+}

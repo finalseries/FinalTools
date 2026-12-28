@@ -22,7 +22,7 @@ pub enum PinLook {
     Tray,
     /// 简洁: no tray, and the recent area in two columns.
     Plain,
-    /// 焦点: the selected icon is larger, with its name under it.
+    /// 焦点: the icon the pointer is on or the keys went to is larger, with its name under it.
     Focus,
 }
 

@@ -62,6 +62,11 @@ DefaultDirName={userpf}\FinalTools
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
+; "Child processes started by Setup or Uninstall inherit the RedirectionGuard mitigation", with PrivilegesRequired=lowest also
+; those of [Run] (the RedirectionGuard help topic): FinalTools and all it starts could not go through a junction the person
+; made, as Scoop's folders are, until the next sign-in. It guards an elevated Setup; this one never is, and writes only where
+; the person can.
+RedirectionGuard=no
 SetupArchitecture=x64
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0

@@ -92,8 +92,8 @@ fn close(t: &Theme, clicked: impl Fn() + 'static) -> Stateful<Div> {
         )
 }
 
-/// The capsule that says what is open or attached; `closed` puts the × in it.
-pub(crate) fn chip(t: &Theme, label: &str, closed: Option<impl Fn() + 'static>) -> Div {
+/// The capsule that says what is open or attached; `closed` puts the × in it. `leaves`: the next Backspace takes it away.
+pub(crate) fn chip(t: &Theme, label: &str, leaves: bool, closed: Option<impl Fn() + 'static>) -> Div {
     let close = closed.map(|act| close(t, act));
     div()
         .flex_none()
@@ -109,6 +109,7 @@ pub(crate) fn chip(t: &Theme, label: &str, closed: Option<impl Fn() + 'static>) 
         .raised(t)
         .text_size(px(CHIP_FONT))
         .text_color(t.text)
+        .when(leaves, |d| d.debug_selector(|| "ft-chip-leaves".into()).bg(t.selected_background).text_color(t.selected_text))
         .whitespace_nowrap()
         .overflow_hidden()
         .child(div().min_w_0().overflow_hidden().child(SharedString::from(label.to_string())))
