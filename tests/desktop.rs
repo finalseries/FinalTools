@@ -921,7 +921,7 @@ mod quiet {
         let l = on(&setup, TAP_ON);
         front_editor_if_needed();
         let line = format!("switch_{ID_WIN_TAP}");
-        open_page(&l, &setup, "快捷键");
+        let centre = open_page(&l, &setup, "快捷键");
         for (to, was) in [("0", "1"), ("1", "0")] {
             query(&l, &setup, "the switch as it was", |m| is(m, &line, was));
             click(&l, ID_WIN_TAP);
@@ -932,6 +932,9 @@ mod quiet {
                 start_opened("K-438: switched off", desk.editor);
                 assert!(!l.shown(), "K-438: no window of ours");
             } else {
+                // The window that was open comes back first, then the input window over it.
+                assert!(wait_until(WAIT, || foreground() == centre), "K-438: 管理中心 again; {}", desk_report());
+                win_tap(VK_LWIN);
                 shown_in_front(&l, "switched on again");
                 win_tap(VK_LWIN);
                 hidden(&l, "switched on again");

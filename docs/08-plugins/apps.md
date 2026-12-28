@@ -55,7 +55,7 @@ knows is opened again once, by the program, and the call repeated only if it nev
 
 ## 4. The page
 
-应用 stands in 管理中心, in the group 插件, before 已安装.
+应用 stands in 管理中心, in the group 插件, before 我的插件.
 
 - **The list.** Composio (with its own icon, the one its site gives for a home screen, unchanged: `assets/plugins/composio-180.png.b64`), then the index's entries with `app`, then the installed plug-ins with one that the index does not
   list. A service no plug-in uses is not shown: there would be nothing to open after connecting it. One that is connected

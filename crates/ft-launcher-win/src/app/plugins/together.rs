@@ -1,4 +1,4 @@
-//! 全部更新 on 已安装 (`docs/08-plugins/store.md`, section 5): the updates that need no answer of the person's own, one
+//! 全部更新 on 我的插件 (`docs/08-plugins/store.md`, section 5): the updates that need no answer of the person's own, one
 //! after another through the store's own checked path. One that fails holds up no other, and what came of them all is
 //! said once, at the end.
 

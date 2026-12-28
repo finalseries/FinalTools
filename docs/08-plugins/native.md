@@ -175,7 +175,7 @@ installer could not be started, the background ones are started again, but for t
   folder on it; the one FinalTools makes is on the system's drive, which is never FAT. Marks, manifest and answer are looked at once
   more right before a start, with the program held open so that neither it nor its folder is replaced until it runs. A
   `plugins.json` that cannot be read starts nothing.
-- **已安装** shows for each running plug-in its private memory and 结束, and for a background one the switch 在后台运行. The memory
+- **我的插件** shows for each running plug-in its private memory and 结束, and for a background one the switch 在后台运行. The memory
   is read every two seconds, and only while the page is open. One ended with 结束 starts again when the person opens it, or with
   FinalTools. Switched off, 在后台运行 ends the plug-in, or lets it go on until its open panel closes; from then on it runs as if
   its manifest did not say `background`. The answer is kept in `plugins.json` (`background`) for that installation, through its
@@ -229,7 +229,7 @@ Review also covers dependencies: a crate runs with the same rights as the plug-i
 | 1. Process code | Out of `shot.rs` into `ft-win-common`. The screenshot process behaves as before |
 | 2. The host and the SDK | Frames over pipes, `hello`, `done`, unasked frames, the job, the close; the echo plug-in as a program. Not yet used by the app |
 | 3. The switch | API 2, the manifest, the package check, the store's words, folders put there by hand. `wasmi` and the WebAssembly ABI go |
-| 4. Background and own windows | `panel`, `background`, restarts, the plug-in's folder, 已安装's memory and switches, `busy` |
+| 4. Background and own windows | `panel`, `background`, restarts, the plug-in's folder, 我的插件's memory and switches, `busy` |
 | Plug-in repository | CI on Windows, TinyImg and AI 生图 at API 2, READMEs |
 
 The release comes after all of them, since API 2 promises all of it. PR 3 takes `wasmi` and the crates only it uses out of
@@ -240,7 +240,7 @@ The release comes after all of them, since API 2 promises all of it. PR 3 takes 
 | Person has | Sees |
 | --- | --- |
 | Old FinalTools, plug-ins installed | They go on working. The store says 需要更新 FinalTools for their new versions |
-| New FinalTools, old plug-ins | They do not load. 已安装 marks them 需要更新插件 with 更新, not 无法加载. Nothing is fetched until it is pressed |
+| New FinalTools, old plug-ins | They do not load. 我的插件 marks them 需要更新插件 with 更新, not 无法加载. Nothing is fetched until it is pressed |
 
 **Nothing saved is lost on the way.** The start deletes records only of plug-ins whose folder is gone. A folder whose manifest no
 longer loads is still listed by `scan`, so its record stays. The update keeps the folder's mark, and with it the record and
@@ -291,7 +291,7 @@ left two seconds after its panel closed.
 - **The first new plug-in is volume.** It needs no background, and from the host only the slider. The rest of the volume
   design (its permission, `watch`, the host's audio thread) belongs in the plug-in. The counter of keys and mouse comes
   second and proves the background.
-- **Background plug-ins do not count toward PERF-07's 30 MB.** They are counted apart, each shown in 已安装.
+- **Background plug-ins do not count toward PERF-07's 30 MB.** They are counted apart, each shown in 我的插件.
 - **在后台运行 is on after installing**, since 安装 has just said that it runs in the background.
 
 ## 12. Set aside

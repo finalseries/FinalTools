@@ -15,7 +15,7 @@ documents' matter.
 | Pure logic | `ft-plugin-store` | `index` (the signed list), `zip` (the archive, read with limits), `package` (the archive against `plugin.json` and the index entry), `install` (staged, whole or not at all, over an `Fs` trait), `record` (`plugins.json`), `catalog` (what the store page lists), `page` (what a plug-in's own page shows), `auto` (when plug-ins are updated unasked, and which), `text` |
 | Network and crypto | `ft-update-win` | `http::get_guarded` (WinHTTP, added for the store: redirects checked hop by hop), `crypto::sha256` and `crypto::verify_p256` (CNG); `http::get` and `get_to_file`, the update's, are unchanged |
 | Service | `ft-launcher-win/src/app/plugins.rs` | The state, the short-lived threads (the index, a package, the pictures), `WM_PLUGINS`, the pages' hooks, the 常规 switches' hooks; `plugins/auto.rs` runs `auto`'s steps |
-| Screens | `ft-launcher-win/src/centre/plugins.rs` | 商店, a plug-in's page and 已安装 as items of the centre window, drawn by `ft-ui` (`centre/shop.rs`) |
+| Screens | `ft-launcher-win/src/centre/plugins.rs` | 商店, a plug-in's page and 我的插件 as items of the centre window, drawn by `ft-ui` (`centre/shop.rs`) |
 
 `ft-plugin-store` depends on `ft-plugin-core`, `ft-update-core` (the hex, base64 and the key), `serde`,
 `serde_json` and `miniz_oxide 0.8` (the inflate of a package's entries, with a size limit; the same version GPUI's
@@ -221,9 +221,9 @@ nothing if it cannot (`Failure::List`); a start takes off the ids whose folder i
 
 ## 5. When it connects
 
-Only when 商店 or 已安装 is opened (the owner's wish of 2026-12-26, so that a new plug-in shows without a press; not when the list in hand
+Only when 商店 or 我的插件 is opened (the owner's wish of 2026-12-26, so that a new plug-in shows without a press; not when the list in hand
 is less than ten seconds old, a step is under way, or the person comes back from a plug-in's page), when 刷新 or 检查插件更新 is pressed, when 安装 or
-更新 is pressed in the question that asks first, or 更新 or 全部更新 on 已安装 (and 安装 on 快速设置, which fetches the index first), or at a start while plug-ins the person chose in the
+更新 is pressed in the question that asks first, or 更新 or 全部更新 on 我的插件 (and 安装 on 快速设置, which fetches the index first), or at a start while plug-ins the person chose in the
 installer are still to come (`setup-choices.txt`, `docs/05-installer`): the choice was the press. Such a plug-in goes
 the store's own checked path; one that could not be had is tried at the next starts, five in all, each counted in the file before anything is fetched (where it cannot be,
 nothing is), and said once, each with its own reason; a start with 允许连接插件商店 off is not one of them; and for 自动更新插件, below. Never while 允许连接插件商店 is off (the page says so and points at 设置 › 常规),
@@ -241,7 +241,7 @@ step brings is dropped, even whole: nothing is installed, and the page says 已�
 on the page and not retried on its own before the page is opened again. The rows there were stay on both pages while the next list is on its way. When a list is already in hand, a failed 刷新 or 检查插件更新 keeps it on
 the page under 刷新失败 and the reason; it is never shown as freshly fetched.
 
-**全部更新** (2026-12-25, the owner's; `plugins/together.rs`). One press on 已安装, or over the rows of 商店, brings in what 自动更新插件 would
+**全部更新** (2026-12-25, the owner's; `plugins/together.rs`). One press on 我的插件, or over the rows of 商店, brings in what 自动更新插件 would
 (`auto::update_of`), now and whichever way that switch is, one after another through the same fetch, checks and
 `install_recorded` as 更新. As with 更新, a plug-in in use is ended for it. What the person confirms one by one stays under 有更新:
 a version that starts to run all the time, and a folder put there by hand. One that fails holds up no other. Leaving the pages does
@@ -260,7 +260,7 @@ keywords, 停用 and 在后台运行 stay.
 
 - A version that starts to run all the time, or that does more with a service of the person's (`apps.md`, section 2), waits for them.
 - Only a folder the store made (`Found::from_store`) is updated. One put there by hand is the person's own work, even one they allowed.
-- A version that runs all the time where the installed one does not is left under 有更新 on 已安装, where the person confirms it.
+- A version that runs all the time where the installed one does not is left on 我的插件, where the person confirms it.
 - One made for an earlier host API is brought over, since it does not run before that: to the same version or a newer one,
   never an older one, and not when its version cannot be read.
 - A failure is logged and not shown. The next step waits an hour, also after a 刷新 that failed, and a version is tried three times in a run. What was
@@ -271,7 +271,7 @@ keywords, 停用 and 在后台运行 stay.
 ## 6. The pages
 
 Three pages (2026-12-24, the owner's design): the store and a plug-in's page have the whole window, without the column of
-pages (`PageId::PluginStore`, `PageId::PluginPage`); 已安装 is a page of 管理中心.
+pages (`PageId::PluginStore`, `PageId::PluginPage`); 我的插件 is a page of 管理中心.
 
 **商店.** The window's own box searches it (live, on id, name, author, description, keywords and the page's texts). Over the
 rows: 全部 or 还没装的, how many there are and how long ago the list was fetched (or that a refresh failed), and a button that
@@ -289,7 +289,7 @@ made large by a press, with the arrows to the next; what it does; what the liste
 facts: who made it, version, size, what to type (the person's own keywords once installed), what it needs, what it connects to,
 whether it runs all the time, what it costs, and its source code, which opens in the browser. A fact nobody gave is left out.
 A plug-in without a page of its own shows its manifest's words. Back leads to the store as it was left: the search, the place
-and the row; or to 已安装, whichever it was opened from.
+and the row; or to 我的插件, whichever it was opened from.
 
 **What asks first.** 安装 and 更新 on either page open a question over the window: the version, the size, who made it,
 此插件会在后台持续运行 where it does (or, for an update that starts to, that the installed version does not), and
@@ -307,11 +307,15 @@ the top of the page, apart from it.
 The arrows walk the rows, Enter opens one, Tab reaches its button. Esc takes one step back at a time: the question or the picture
 closes, then the search empties, then the window goes back.
 
-**已安装.** Beside the pages of 管理中心 a column of the installed ones: a search of its own (it also finds keywords), 检查插件更新,
-those an update waits for under 有更新, the others under 已安装, each with its icon and its version or a mark (尚未允许 / 状态未知 /
-已停用 / 无法加载 / 需要更新插件), and the way to the store. Beside 有更新 stands 全部更新 (section 5) while there is one it would bring in and nothing is searched for; no question comes first, since these are the updates that come unasked while 自动更新插件 is on. How many updates wait stands beside 已安装 among the pages. One is always
-chosen: the one the person came for, else the first. A search that finds none offers to look in the store, and with no plug-in at all
-the page leads there. For the one chosen: its name, version and 在商店查看, 启用, the switch 在后台运行 for one made
+**我的插件** (已安装 until 2026-12-28). The installed ones are listed under the page's own row in the column of 管理中心 (`NavPage::fold`,
+`plugins::fold`), so the page beside it is all about the one chosen (the owner's wish; before that they had a column of their own
+between the two). Those an update waits for come first, and those that do not load last, each with its icon, its name and a second line only
+where there is something to know: the version it can go to, or a mark (尚未允许 / 状态未知 / 已停用 / 无法加载 / 需要更新插件).
+The list is open while the page shows; a second press on 我的插件 closes and opens it. It is one Tab stop, and the arrows walk it.
+The box at the top finds plug-ins too, from any page (name, id, keywords): the list is then open on those found, and Enter or a press goes to
+one. Beside the page's title stand 检查插件更新, which says so while the list is fetched, and before it
+全部更新 (section 5) while there is one it would bring in; no question comes first, since these are the updates that come unasked while 自动更新插件 is on. How many updates wait stands beside 我的插件 among the pages. One is always
+chosen: the one the person came for, else the first. With no plug-in at all nothing is listed and the page leads to the store. For the one chosen: its name, version and 在商店查看, 启用, the switch 在后台运行 for one made
 to run all the time and 在输入栏显示 for one that shows something there or over it, its memory and 结束 while it runs (`native.md`, section 5), the keywords field
 with 保存关键字 (Enter saves too; a refusal shows under the
 field, Esc puts the saved text back) and 恢复默认关键字, then 移除…, which asks inline (确定移除…,
@@ -371,10 +375,10 @@ install the app cannot start says why (the list changed, 商店列表里没有�
   with 请稍后再试 while it cannot be read; a picture taken only when it is the file the index names, and which are wanted in what order; the switch turned off while a package comes from a loopback server (no request
   after it, nothing installed, a whole package or index that came before it dropped too); an install of what the
   list does not have saying so; the pages:
-  opening 商店 or 已安装 fetches unless the list is fresh, search, the filter, what asks before an install, where each press leads and what is as it was left on the way back, a
+  opening 商店 or 我的插件 fetches unless the list is fresh, search, the filter, what asks before an install, where each press leads and what is as it was left on the way back, a
   plug-in's page with its pictures, facts and screenshots, the pages keeping their list while another is fetched,
   a step told on its own row once, why the page does not connect and that it offers
-  nothing then, a later and an earlier host said, 已安装's groups, search, enable, update, remove after its confirm, the
+  nothing then, a later and an earlier host said, 我的插件's order, search, enable, update, remove after its confirm, the
   keywords saved on Enter and checked first, a step under way disabling the buttons, an update that starts to run all
   the time asking first on either page, one made for an earlier FinalTools offering 更新, a folder made by hand allowed, 刷新失败 over the old list, leaving the pages telling the app once, the keywords field
   following an update unless typed in, a plug-in whose state is unknown marked 状态未知 with nothing to turn on or
@@ -388,4 +392,4 @@ install the app cannot start says why (the list changed, 商店列表里没有�
 plug-in (a program that does not answer) and its package into `<folder>` and serves them on a loopback port; its output
 names the lines for `store-test.txt`. A release build with the test feature (the only build whose key can be the
 test's) started with `--data-dir` on a folder holding that file: 管理中心 › 插件 › 商店 lists the plug-in, 安装 and then 安装 in the question put it
-under `plugins/<id>/`, 已安装 shows it, 启用 off and on moves the mark, 移除… asks and removes the folder and the entry.
+under `plugins/<id>/`, 我的插件 shows it, 启用 off and on moves the mark, 移除… asks and removes the folder and the entry.

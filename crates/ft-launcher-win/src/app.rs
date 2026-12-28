@@ -136,6 +136,7 @@ pub use setup_ui::setup_ui;
 mod shot;
 mod shot_settings;
 pub(crate) mod hosted;
+mod away;
 mod glide;
 mod strip;
 pub(crate) use shot::is_shot_process;
@@ -222,6 +223,8 @@ const FRONT_READ_TIMER: usize = 3;
 /// The input window's way to another size takes too long, and a plug-in that was opened has nothing to show yet ([`glide`]).
 const GLIDE_TIMER: usize = 10;
 const HOLD_TIMER: usize = 11;
+/// Another window has the activation, and a plug-in's panel is open ([`away`]).
+const AWAY_TIMER: usize = 12;
 
 pub struct Options {
     pub data_dir: PathBuf,
@@ -513,26 +516,19 @@ fn deactivated(mode: Mode) {
     }
 }
 
-/// Whether the launcher's window hides when it loses the activation to another program's window (01's rule): not
-/// while a plug-in's panel is open (08-plugins: the person drags files into the panel from File Explorer, whose
-/// press takes the activation). Esc, the hotkey, a launch, the tray and the panel's close hide or close as before. A
-/// confirm step over the panel goes with the activation, as every confirm step does (03's SAFE-301).
-fn deactivation_hides(panel_open: bool) -> bool {
-    !panel_open
-}
-
-/// The launcher's window lost the activation to another program's window: the session hides it, unless a plug-in's
-/// panel is open.
+/// The launcher's window lost the activation to another program's window: the session hides it (01's rule). With a plug-in's
+/// panel open that waits until it is known that the person did go elsewhere ([`away`]); the panel is there again the next
+/// time. A confirm step over the panel goes with the activation, as every confirm step does (03's SAFE-301).
 fn launcher_deactivated() {
-    if deactivation_hides(with(|a| panel_shows(a)).unwrap_or(false)) {
-        dispatch(Event::Deactivated);
+    if with(|a| panel_shows(a)).unwrap_or(false) {
+        away::begin();
     } else {
-        trace(|| "deactivated with a plug-in's panel open: the window stays".to_string());
+        dispatch(Event::Deactivated);
     }
 }
 
 /// When a panel closes, whether the window then hides: it is shown and another program's window has the activation
-/// (it stayed for the panel only), so it does what that deactivation would have done.
+/// (it waited for the panel only), so it does what that deactivation would have done.
 fn hides_after_panel(visible: bool, ours_in_front: bool) -> bool {
     visible && !ours_in_front
 }
@@ -2857,6 +2853,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(LRESULT(0))
         }
+        WM_TIMER if wp.0 == AWAY_TIMER => {
+            away::look();
+            Some(LRESULT(0))
+        }
         WM_TIMER if wp.0 == FRONT_READ_TIMER => {
             front_read_late();
             Some(LRESULT(0))
@@ -3397,17 +3397,10 @@ mod tests {
         assert_eq!(after_drag(None, &Settings::default()), now);
     }
 
-    /// Fix round 1 (the coordinator's ruling A): with a panel open, losing the activation to another program's
-    /// window (File Explorer, for a drag) does not hide the window; once the panel is closed it hides again, and a
-    /// panel that closes while another window has the activation hides it then.
+    /// A panel that closes while another program's window has the activation hides the window then, as the deactivation it
+    /// waited through would have ([`away`]).
     #[test]
-    fn a_panel_keeps_the_window_through_a_deactivation() {
-        let mut p = plugins::Plugins::new(Box::new(plugins::mock::MockRuntime::new()), Arc::new(|| {}));
-        assert!(deactivation_hides(p.is_open()), "no panel: the window hides as before");
-        assert!(p.open_row(0, "mock").is_some());
-        assert!(!deactivation_hides(p.is_open()), "a panel open: it stays");
-        p.close();
-        assert!(deactivation_hides(p.is_open()), "the panel closed: it hides again");
+    fn a_panel_that_closes_behind_another_window_hides_the_window() {
         assert!(hides_after_panel(true, false), "closed while Explorer has the activation");
         assert!(!hides_after_panel(true, true), "closed while the window is active");
         assert!(!hides_after_panel(false, false), "closed while the window is hidden");

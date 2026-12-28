@@ -238,7 +238,7 @@ pub const DISABLED_FILE: &str = "disabled.txt";
 /// The plug-ins installed in the data folder, as the store finds them (`ft_plugin_store::install::scan`, so a folder
 /// the 插件 pages show as one that does not load is no row here): `plugins/<id>/plugin.json` beside its program, each
 /// manifest read and checked, its id the folder's name, its program there; allowed to run ([`Found::may_run`]); not on
-/// the list of the ones switched off ([`LastRead`]); with the keywords the person chose on the 已安装 page
+/// the list of the ones switched off ([`LastRead`]); with the keywords the person chose on the 我的插件 page
 /// (`plugins.json`) when they belong to this installation. Read at the start and on each rescan.
 pub struct Installed {
     limits: Limits,
@@ -328,7 +328,7 @@ impl Installed {
     }
 }
 
-/// The keywords the person chose for plug-in `id` on the 已安装 page, when its settings belong to the installation
+/// The keywords the person chose for plug-in `id` on the 我的插件 page, when its settings belong to the installation
 /// on disk (they name its mark, `install`) and pass the store's check of keywords again; none when they are the
 /// manifest's or another installation's, or do not pass.
 fn chosen_keywords(record: &Record, id: &str, mark: Option<&str>) -> Option<Vec<String>> {
@@ -2442,6 +2442,11 @@ impl Plugins {
             || self.background.works(id)
     }
 
+    /// What the open panel shows, once the plug-in has shown something.
+    pub fn open_tree(&self) -> Option<&Tree> {
+        self.open.as_ref()?.tree.as_deref()
+    }
+
     /// The open plug-in's manifest.
     pub fn open_plugin(&self) -> Option<&Plugin> {
         self.open.as_ref().and_then(|o| self.runtime.plugins().get(o.index))
@@ -3375,7 +3380,7 @@ fn still_there((_, stop): &(String, Stop)) -> bool {
 }
 
 /// Whether `now` is the plug-in `was` read again, not another version of it: the same manifest, whatever its keywords
-/// and whether it is kept running or shows in and over the input row (the person's choice on the 已安装 page changes them, not the
+/// and whether it is kept running or shows in and over the input row (the person's choice on the 我的插件 page changes them, not the
 /// plug-in).
 fn same_installation(was: &Plugin, now: &Plugin) -> bool {
     Plugin { keywords: now.keywords.clone(), background: now.background, gauges: now.gauges, strip: now.strip, ..was.clone() } == *now
@@ -5992,7 +5997,7 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// #60 wiring: 停用 on the 已安装 page takes the row away and, the plug-in's panel being open, closes it with the
+    /// #60 wiring: 停用 on the 我的插件 page takes the row away and, the plug-in's panel being open, closes it with the
     /// plug-in (spinning in the host) stopped at once; 启用 brings the row back; 移除 while its panel is open does the
     /// same as 停用, and the row stays gone.
     #[test]
@@ -6056,7 +6061,7 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// #60 wiring: a folder the 已安装 page shows as one that does not load (`BrokenNow`: here its program is missing)
+    /// #60 wiring: a folder the 我的插件 page shows as one that does not load (`BrokenNow`: here its program is missing)
     /// has no row; the others do.
     #[test]
     fn a_folder_the_store_shows_as_broken_has_no_row() {
@@ -6076,7 +6081,7 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// #60 wiring: keywords saved on the 已安装 page are the row's keywords; the plug-in's open panel stays through
+    /// #60 wiring: keywords saved on the 我的插件 page are the row's keywords; the plug-in's open panel stays through
     /// the change (it is the same plug-in); 恢复默认关键字 brings the manifest's back.
     #[test]
     fn keywords_saved_on_the_installed_page_are_the_rows_keywords() {

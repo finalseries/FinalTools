@@ -1,0 +1,216 @@
+//! The input window with a plug-in's panel open, once another window has the activation (`docs/08-plugins/panel.md`, section 5):
+//! it goes, as without a panel, and the panel is there again the next time the window is. Two things are not the person going
+//! elsewhere, and are looked at from when the activation left until it is settled: the plug-in's own windows (its panel can
+//! be one, and it can ask for a file), and files taken from another window with the button held down, on their way to a panel
+//! that takes them.
+
+use std::path::{Path, PathBuf};
+
+use ft_plugin_core::ui::{Kind, Node};
+use ft_plugin_store::install;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::SM_SWAPBUTTON;
+
+use super::*;
+
+/// The first look is as soon as the activation has arrived somewhere, the others while it is not settled.
+const FIRST_MS: u32 = 10;
+const NEXT_MS: u32 = 30;
+
+/// Whose window is in front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Front {
+    /// Nobody's yet: the activation is on its way.
+    Nobody,
+    Ours,
+    /// The open plug-in's own.
+    Plugin,
+    Other(isize),
+}
+
+/// What one look finds.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    front: Front,
+    /// The main button is down.
+    held: bool,
+    /// The pointer is over the input window.
+    over: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    /// The window has the activation again: nothing to look for.
+    Settled,
+    Look,
+    Hide,
+}
+
+/// What the looks before this one found of files on their way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Drag {
+    held: bool,
+    /// The button was let go over the window while this other window was in front: the panel has the files, and the person
+    /// may bring more.
+    dropped: Option<isize>,
+}
+
+/// `takes_files`: the panel takes files dropped on it.
+fn next(drag: &mut Drag, takes_files: bool, seen: Seen) -> Next {
+    match seen.front {
+        Front::Ours => Next::Settled,
+        Front::Nobody | Front::Plugin => Next::Look,
+        Front::Other(_) if !takes_files => Next::Hide,
+        Front::Other(_) if seen.held => {
+            drag.held = true;
+            Next::Look
+        }
+        Front::Other(front) => {
+            if std::mem::take(&mut drag.held) {
+                drag.dropped = seen.over.then_some(front);
+            }
+            if drag.dropped == Some(front) { Next::Look } else { Next::Hide }
+        }
+    }
+}
+
+struct Watch {
+    drag: Drag,
+    /// The folder of the open plug-in's program.
+    folder: Option<PathBuf>,
+}
+
+thread_local! {
+    static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+}
+
+fn timer(every: Option<u32>) {
+    // SAFETY: our own timer.
+    unsafe {
+        match every {
+            Some(ms) => drop(SetTimer(Some(handles().hwnd), AWAY_TIMER, ms, None)),
+            None => drop(KillTimer(Some(handles().hwnd), AWAY_TIMER)),
+        }
+    }
+}
+
+/// The input window, with a panel open, lost the activation.
+pub(super) fn begin() {
+    let folder = with(|a| Some(install::plugin_dir(&install::folder(a.store.dir()), &a.plugins.open_plugin()?.id))).flatten();
+    WATCH.with(|w| *w.borrow_mut() = Some(Watch { drag: Drag::default(), folder: folder.and_then(|f| f.canonicalize().ok()) }));
+    timer(Some(FIRST_MS));
+}
+
+fn end() {
+    WATCH.with(|w| *w.borrow_mut() = None);
+    timer(None);
+}
+
+/// One look.
+pub(super) fn look() {
+    let Some((mut drag, folder)) = WATCH.with(|w| w.borrow().as_ref().map(|w| (w.drag, w.folder.clone()))) else { return timer(None) };
+    // The window went, its panel closed ([`leave_panel`] looks for itself then), or a menu or dialog of ours is up
+    // ([`after_modal`] does).
+    let here = with(|a| (a.surface.shown() == Some(Mode::Launcher) && panel_shows(a)).then(|| a.plugins.window().is_some() || a.plugins.open_tree().is_some_and(|t| takes_files(&t.root)))).flatten();
+    let Some(takes_files) = here.filter(|_| !modal_open()) else { return end() };
+    // SAFETY: plain queries.
+    let (fg, active) = unsafe { (GetForegroundWindow(), GetActiveWindow()) };
+    let front = if counts_as_ours(fg) || active == handles().input {
+        Front::Ours
+    } else if fg.is_invalid() {
+        Front::Nobody
+    } else if folder.is_some_and(|f| runs_from(hosted::process_of(fg), &f)) {
+        Front::Plugin
+    } else {
+        Front::Other(fg.0 as isize)
+    };
+    let next = next(&mut drag, takes_files, Seen { front, held: button_held(), over: over_input() });
+    match next {
+        Next::Look => {
+            WATCH.with(|w| {
+                if let Some(w) = w.borrow_mut().as_mut() {
+                    w.drag = drag;
+                }
+            });
+            timer(Some(NEXT_MS));
+        }
+        Next::Settled => end(),
+        Next::Hide => {
+            end();
+            trace(|| format!("deactivated with a plug-in's panel open: the window goes, the panel stays open; foreground {}", describe(fg)));
+            dispatch(Event::Deactivated);
+        }
+    }
+}
+
+fn takes_files(node: &Node) -> bool {
+    match &node.kind {
+        Kind::Column { children } | Kind::Row { children } => children.iter().any(takes_files),
+        Kind::DropZone { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether process `pid` runs a program of this folder.
+fn runs_from(pid: u32, folder: &Path) -> bool {
+    pid != 0 && crate::front::program_of(pid).and_then(|p| Path::new(&p).canonicalize().ok()).is_some_and(|p| p.starts_with(folder))
+}
+
+fn button_held() -> bool {
+    // SAFETY: plain queries. The state is the physical button's, whichever of them is the main one.
+    unsafe {
+        let main = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        GetAsyncKeyState(i32::from(main.0)) < 0
+    }
+}
+
+fn over_input() -> bool {
+    let (mut r, at) = (RECT::default(), pointer());
+    // SAFETY: a plain query of our own window.
+    unsafe { GetWindowRect(handles().input, &mut r) }.is_ok() && (r.left..r.right).contains(&at.x) && (r.top..r.bottom).contains(&at.y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Looks one after another, of which none but the last settles anything.
+    fn after(takes_files: bool, looks: &[(Front, bool, bool)]) -> Next {
+        let mut drag = Drag::default();
+        let mut found = Next::Look;
+        for (at, &(front, held, over)) in looks.iter().enumerate() {
+            assert_eq!(found, Next::Look, "settled before look {at}");
+            found = next(&mut drag, takes_files, Seen { front, held, over });
+        }
+        found
+    }
+
+    const EXPLORER: Front = Front::Other(1);
+
+    #[test]
+    fn another_programs_window_in_front_hides_the_window() {
+        assert_eq!(after(false, &[(EXPLORER, true, false)]), Next::Hide, "at the press");
+        assert_eq!(after(false, &[(Front::Nobody, false, false), (EXPLORER, false, true)]), Next::Hide, "once it is there");
+        assert_eq!(after(false, &[(Front::Nobody, false, false), (Front::Ours, false, false)]), Next::Settled);
+    }
+
+    #[test]
+    fn the_plug_ins_own_window_does_not() {
+        assert_eq!(after(true, &[(Front::Plugin, true, false), (Front::Plugin, false, false)]), Next::Look);
+        assert_eq!(after(false, &[(Front::Plugin, false, false), (Front::Ours, false, false)]), Next::Settled);
+        assert_eq!(after(false, &[(Front::Plugin, false, false), (EXPLORER, false, false)]), Next::Hide, "from there elsewhere");
+    }
+
+    /// A press on another window may be files on their way to a panel that takes them: where it ends says so.
+    #[test]
+    fn files_can_be_dragged_into_a_panel_that_takes_them() {
+        let (down, dropped) = ((EXPLORER, true, false), (EXPLORER, false, true));
+        assert_eq!(after(true, &[down, (EXPLORER, true, true), dropped, dropped]), Next::Look, "dropped: it stays");
+        assert_eq!(after(true, &[down, dropped, down, dropped]), Next::Look, "and more of them");
+        assert_eq!(after(true, &[down, (EXPLORER, false, false)]), Next::Hide, "a click");
+        assert_eq!(after(true, &[(EXPLORER, false, true)]), Next::Hide, "no press: Alt+Tab with the pointer over the window");
+        assert_eq!(after(true, &[down, dropped, down, (EXPLORER, false, false)]), Next::Hide, "a click after a drop");
+        assert_eq!(after(true, &[down, dropped, (Front::Other(2), false, true)]), Next::Hide, "another window after a drop");
+        assert_eq!(after(true, &[down, dropped, (Front::Ours, false, true)]), Next::Settled);
+    }
+}

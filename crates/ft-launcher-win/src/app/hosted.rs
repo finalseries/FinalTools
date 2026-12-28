@@ -48,7 +48,7 @@ thread_local! {
     static STANDS: Cell<Option<(Window, RECT)>> = const { Cell::new(None) };
 }
 
-fn process_of(hwnd: HWND) -> u32 {
+pub(super) fn process_of(hwnd: HWND) -> u32 {
     let mut pid = 0;
     // SAFETY: a plain query; 0 for a handle that is no window.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };

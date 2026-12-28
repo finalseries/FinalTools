@@ -265,7 +265,7 @@ fn read_record(setup: &Setup) -> Option<record::Record> {
 
 /// The store through the pages: nothing fetched at start; 商店 opened fetches the index and its signature once and
 /// lists the shell plug-in; its row leads to its page, whose 安装 asks first and says what a plug-in can do; 安装 there fetches the package
-/// and puts it under `plugins/shell/`; 已安装 lists it, 停用 and 启用 put it on and take it off `plugins/disabled.txt`; 检查插件更新 finds 0.2.0,
+/// and puts it under `plugins/shell/`; 我的插件 lists it, 停用 and 启用 put it on and take it off `plugins/disabled.txt`; 检查插件更新 finds 0.2.0,
 /// which starts to run all the time: that, the source and what a plug-in can do are shown, 更新 asks again
 /// and fetches nothing until 更新 there; a 检查插件更新 that fails keeps the list under 刷新失败; 移除… asks, 移除 removes
 /// the folder and the entry; a folder that does not load (found by the rescan after the removal) stands apart with
@@ -318,7 +318,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     query(&l, &setup, "the page says it is installed, and how to open it", |m| says(m, &came));
     capture(&l, "store-installed");
 
-    // 已安装: the row; 停用 then 启用; the keywords.
+    // 我的插件: the row; 停用 then 启用; the keywords.
     show_page(&l, &setup, text::INSTALLED.s());
     choose(&l, ids::INSTALLED_LIST, 0);
     let m = query(&l, &setup, "the installed details", |m| says(m, "0.1.0 · FinalTools"));
@@ -362,7 +362,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     click(&l, ids::CHECK_UPDATES);
     wait_store(&l, &setup, "the refresh failed", |s| s.index == "stale:1" && s.job == "idle");
     query(&l, &setup, "刷新失败 shown", |m| says(m, text::refresh_failed(&text::http(404))));
-    // 商店 then 已安装 again: a new visit of the page, which starts scrolled to the top, so the status line with
+    // 商店 then 我的插件 again: a new visit of the page, which starts scrolled to the top, so the status line with
     // 刷新失败 is in view for the picture.
     show_page(&l, &setup, text::STORE.s());
     query(&l, &setup, "刷新失败 shown on 商店 too", |m| says(m, text::refresh_failed(&text::http(404))));
@@ -604,7 +604,7 @@ fn p02_the_input_window_follows_the_store_without_a_restart() {
     capture_input(&l, "shell-row-after-install");
     hidden(&l);
 
-    // 停用 on 已安装: the row goes; 启用: it comes back.
+    // 停用 on 我的插件: the row goes; 启用: it comes back.
     show_page(&l, &setup, text::INSTALLED.s());
     let shell_row = store_lines(&setup).unwrap().plugins.iter().position(|p| p[0] == "shell").unwrap();
     choose(&l, ids::INSTALLED_LIST, shell_row);
@@ -1008,7 +1008,7 @@ fn p09_a_strip_stands_over_the_input_window_and_leaves_it_the_keyboard() {
 
 /// A plug-in's own window as its panel: it stands right under the input row, over a notice, moves and hides with the input
 /// window, and never has the keyboard. What is typed is in the box, and the plug-in is told the keys the box has no use for; Esc
-/// is its while it says so, and then closes the panel. Pressed behind another program, it brings the input window back.
+/// is its while it says so, and then closes the panel. Behind another program both are gone, and both come back.
 #[test]
 fn p10_a_plug_in_s_own_window_is_its_panel() {
     let _one = serial();
@@ -1077,7 +1077,7 @@ fn p10_a_plug_in_s_own_window_is_its_panel() {
     press(VK_F5);
     says("key f5");
 
-    // Pressed, it leaves the keyboard where it is; behind another program, it brings it back.
+    // Pressed, it leaves the keyboard where it is.
     let on_it = || {
         let r = stands().expect("it stands");
         click_at(r[0] + r[2] / 2, r[1] + r[3] / 2, false);
@@ -1086,17 +1086,72 @@ fn p10_a_plug_in_s_own_window_is_its_panel() {
     says("pressed");
     assert!(in_front(), "still\n{}", desk_report());
     desk.focus_editor();
-    wait("another program in front", &|| !in_front());
-    assert!(stands().is_some(), "the panel stays");
-    on_it();
-    wait("the input window in front again", &in_front);
-    wait("and the window on it", &|| under_the_row(true));
+    wait("gone with the input window, another program in front", &|| !l.shown() && told().is_none() && panels().into_iter().all(|h| !is_shown(h)));
+    l.summon();
+    wait("the window under the row again", &|| under_the_row(true));
+    assert!(boxed("abkeys"), "and what was typed");
 
     // Esc is its while something is typed, and closes the panel after.
     press(VK_ESCAPE);
     says("key escape");
     hidden(&l);
     wait("gone with the input window", &|| told().is_none() && panels().into_iter().all(|h| !is_shown(h)));
+    l.quit_clean();
+}
+
+/// A press on another program takes the window away, whatever it shows, and the hotkey brings back what was there: the input
+/// window with the plug-in's panel, or 管理中心 on the page it was on. With 管理中心 in front the hotkey is the input window's.
+#[test]
+fn p12_what_was_open_comes_back_with_the_hotkey() {
+    let _one = serial();
+    let desk = Desk::new();
+    let setup = Setup::new("plugins-p12");
+    let from = setup.root.dir("backwalk");
+    let m = Manifest { id: "backwalk".into(), name: "回来走查".into(), keywords: vec!["backwalk".into()], entry: "echo.exe".into(), ..shell_manifest() };
+    std::fs::write(from.join(manifest::FILE), manifest::encode(&m)).unwrap();
+    std::fs::write(from.join("echo.exe"), echo_program()).unwrap();
+    placed(&setup, &from);
+    let l = setup.start_test_build();
+    let boxed = |text: &str| std::fs::read_to_string(setup.state_file()).is_ok_and(|t| t.lines().any(|l| l == format!("box\t{text}")));
+
+    typed(&l, "backwalk");
+    wait_panel(&setup, "its row", |p| p.rows == 1);
+    press(VK_RETURN);
+    wait_panel(&setup, "its panel", |p| p.panel.as_deref() == Some("backwalk"));
+    type_text("ab");
+    assert!(wait_until(WAIT, || boxed("ab")), "typed in the panel's box\n{}", desk_report());
+    capture_input(&l, "panel-before");
+    for _ in 0..2 {
+        desk.focus_editor();
+        assert!(wait_until(WAIT, || !l.shown()), "the window goes with a panel open\n{}", desk_report());
+        wait_panel(&setup, "the panel is not closed", |p| p.panel.as_deref() == Some("backwalk"));
+        l.summon();
+        wait_panel(&setup, "the panel again", |p| p.panel.as_deref() == Some("backwalk"));
+        assert!(wait_until(WAIT, || boxed("ab")), "as it was\n{}", desk_report());
+    }
+    capture_input(&l, "panel-again");
+    hidden(&l);
+
+    let centre = open_page(&l, &setup, text::INSTALLED.s());
+    capture(&l, "my-plug-ins");
+    for _ in 0..2 {
+        desk.focus_editor();
+        hotkey();
+        assert!(wait_until(WAIT, || foreground() == centre), "管理中心 is there again\n{}", desk_report());
+        assert!(!l.shown(), "and the input window is not over it");
+        query(&l, &setup, "on its page", |m| m.get("page").map(String::as_str) == Some(text::INSTALLED.s()));
+    }
+    capture(&l, "my-plug-ins-again");
+    hotkey();
+    l.wait_shown("the input window over it", |_| true);
+    // It was used last: from now on it is what comes.
+    desk.focus_editor();
+    assert!(wait_until(WAIT, || !l.shown()), "{}", desk_report());
+    l.summon();
+    hidden(&l);
+    close_settings(&l);
+    l.summon();
+    hidden(&l);
     l.quit_clean();
 }
 
@@ -1224,7 +1279,7 @@ fn p11_the_window_glides_to_a_panel_and_a_ring_shows_its_card() {
 
 /// 自动更新插件 in the real program: 0.1.0 put in from 商店; the switch on 常规 turned off and on, and kept in
 /// `plugins.json`; started again with the server listing 0.2.0, the program fetches the list by itself, and installs 0.2.0
-/// once nobody has touched the keyboard or mouse for a minute, which 已安装 says. The test touches nothing meanwhile; a person
+/// once nobody has touched the keyboard or mouse for a minute, which 我的插件 says. The test touches nothing meanwhile; a person
 /// who does makes it wait, for [`AWAY_WAIT`] at most.
 #[test]
 fn p03_a_plug_in_is_updated_while_the_person_is_away() {
@@ -1290,7 +1345,7 @@ fn p03_a_plug_in_is_updated_while_the_person_is_away() {
     l.quit();
 }
 
-/// 全部更新 on 已安装 in the real program: of three plug-ins an update waits for, the two that need no answer go in one after
+/// 全部更新 on 我的插件 in the real program: of three plug-ins an update waits for, the two that need no answer go in one after
 /// the other on one press, each fetched once; the one that starts to run all the time stays under 有更新 and is named.
 #[test]
 fn p05_all_the_updates_go_in_on_one_press() {

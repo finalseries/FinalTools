@@ -583,7 +583,7 @@ fn plugin_results() {
     }
 }
 
-/// 结束 on the 已安装 page ([`plugins::Plugins::end_plugin`]).
+/// 结束 on the 我的插件 page ([`plugins::Plugins::end_plugin`]).
 #[cfg_attr(test, allow(dead_code))]
 pub(super) fn end_plugin(id: &str) {
     if let Some(out) = with(|a| a.plugins.end_plugin(id)) {
@@ -718,7 +718,7 @@ fn leave_panel() {
     dispatch(Event::TextChanged(String::new()));
     plugin_resize();
     glide::settled();
-    // The window stayed through a deactivation for the panel only: closed while another program's window has the
+    // The window waited through a deactivation for the panel only ([`away`]): closed while another program's window has the
     // activation, it hides now as that deactivation would have hidden it.
     // SAFETY: plain queries.
     let (fg, active) = unsafe { (GetForegroundWindow(), GetActiveWindow()) };
@@ -1156,13 +1156,13 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 if crate::dialogs::works_like_another(other) {
                     defer_deactivation(Mode::Launcher);
                 } else {
-                    // 08-plugins: not while a plug-in's panel is open.
                     launcher_deactivated();
                 }
             }
             if !inactive {
                 // The input window is active again: a deactivation waiting to be settled has nothing left to do.
                 SETTLING.with(|s| s.set(None));
+                settings::input_used();
             }
             None
         }

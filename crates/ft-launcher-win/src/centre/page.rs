@@ -135,9 +135,9 @@ pub enum PageId {
     Apps,
     /// 插件商店, which has the window to itself: from the column it is a step deeper, as 设置 is.
     PluginStore,
-    /// The store's page of one plug-in, reached from the store or from 已安装; no column lists it.
+    /// The store's page of one plug-in, reached from the store or from 我的插件; no column lists it.
     PluginPage,
-    /// 插件 › 已安装: the installed plug-ins.
+    /// 插件 › 我的插件: the installed plug-ins.
     PluginsInstalled,
     Screenshot,
     /// 快速设置: what the installer's last step sets, to look at again.
@@ -299,7 +299,7 @@ mod tests {
     #[test]
     fn every_page_is_on_one_side_under_one_group() {
         let titles = |side: Side| side.sections().map(|s| (s.title(), s.pages().iter().map(|p| p.title()).collect())).collect::<Vec<(_, Vec<_>)>>();
-        assert_eq!(titles(Side::Manage), [("指令", vec!["指令", "指令快捷键", "动作与搜索引擎"]), ("插件", vec!["应用", "已安装", "商店"])]);
+        assert_eq!(titles(Side::Manage), [("指令", vec!["指令", "指令快捷键", "动作与搜索引擎"]), ("插件", vec!["应用", "我的插件", "商店"])]);
         assert_eq!(
             titles(Side::Settings),
             [("系统", vec!["常规", "快速设置", "外观", "快捷键", "免打扰"]), ("功能", vec!["输入窗", "动作", "剪贴板历史", "截图与贴图"]), ("维护", vec!["数据", "关于"])]

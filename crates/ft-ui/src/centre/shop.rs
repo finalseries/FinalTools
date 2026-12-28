@@ -1,6 +1,6 @@
 //! What the plug-ins' pages are made of besides the settings' cards: the store's rows, a plug-in's own page (its head,
-//! its screenshots, what it does and the facts about it), the column of the installed ones, and what lies over the
-//! whole window: a question, or a screenshot made large.
+//! its screenshots, what it does and the facts about it), and what lies over the whole window: a question, or a
+//! screenshot made large.
 
 use gpui::{img, ImageSource, ObjectFit};
 
@@ -22,12 +22,7 @@ const SHOT: (f32, f32) = (296.0, 185.0);
 /// The facts beside what a plug-in does, and how wide the window is at the least for the two to lie side by side.
 const FACTS: f32 = 292.0;
 const FACT_NAME: f32 = 62.0;
-pub(super) const BESIDE: f32 = 800.0;
-/// The column of the installed plug-ins, and in a window too narrow for it.
-const ASIDE: f32 = 256.0;
-const ASIDE_NARROW: f32 = 196.0;
-const MATE: f32 = 44.0;
-const MATE_ICON: f32 = 28.0;
+const BESIDE: f32 = 800.0;
 const ASK: f32 = 400.0;
 
 /// What lies over the window, as the host hears of it: [`Event::Escape`] and [`Event::Choose`] carry it. No page's
@@ -112,33 +107,6 @@ pub struct Fact {
     pub link: Option<Id>,
 }
 
-/// A column between the pages and the page shown: things of one kind, of which the page shows the one chosen.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Aside {
-    /// A row pressed, or gone to with the arrows, is [`Event::Select`] with its place among all rows.
-    pub id: Id,
-    /// The [`Item::Field`] it is searched with.
-    pub field: Option<Item>,
-    /// Beside the field; its label is a glyph.
-    pub button: Option<Button>,
-    /// Beside the first group's name.
-    pub lead: Option<Button>,
-    /// The rows, in groups by name.
-    pub groups: Vec<(String, Vec<Mate>)>,
-    pub selected: Option<usize>,
-    /// Under the rows, or in their place.
-    pub under: Vec<Item>,
-    /// At the column's foot: a glyph, and what it leads to.
-    pub foot: Option<(char, Button)>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Mate {
-    pub picture: Option<Picture>,
-    pub name: String,
-    pub note: String,
-}
-
 /// What lies over the window: nothing under it can be pressed or gone to until it is answered. Esc, and a press beside
 /// it, are [`Event::Escape`] of [`SHEET`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,7 +120,7 @@ pub enum Sheet {
 }
 
 /// A picture `side` units wide, or a figure in its place while there is none.
-fn tile(picture: Option<&Picture>, side: f32, look: &Look, scale: f32) -> AnyElement {
+pub(super) fn tile(picture: Option<&Picture>, side: f32, look: &Look, scale: f32) -> AnyElement {
     match picture {
         Some(p) => img(ImageSource::Render(p.drawn_at((side * scale).round() as u32).0)).size(px(side)).flex_none().rounded(px(side * TILE_ROUND)).into_any_element(),
         // Puzzle.
@@ -179,7 +147,7 @@ pub(super) fn glyph_tile(glyph: char, side: f32, t: &Theme) -> AnyElement {
 }
 
 /// A line that ends where its box does.
-fn cut(text: &str) -> Div {
+pub(super) fn cut(text: &str) -> Div {
     div().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(shared(text))
 }
 
@@ -490,150 +458,6 @@ impl Centre {
                     .line_height(px(NOTE_LINE))
                     .children(facts),
             )
-            .into_any_element()
-    }
-
-    /// The column of the installed plug-ins.
-    pub(super) fn aside(&mut self, aside: &Aside, look: &Look, wide: f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let t = look.t;
-        let scale = window.scale_factor();
-        let id = aside.id;
-        let field = match &aside.field {
-            Some(Item::Field { id, .. }) => self.field_box(*id, true, false, look, window, cx),
-            _ => None,
-        };
-        let count = aside.groups.iter().map(|(_, mates)| mates.len()).sum::<usize>();
-        let moved = self.aside_shown != aside.selected;
-        self.aside_shown = aside.selected;
-        let mut at = 0;
-        let mut rows: Vec<AnyElement> = Vec::new();
-        let mut lead = aside.lead.as_ref().map(|b| self.buttons_as(std::slice::from_ref(b), Kind::Small, look, window, cx));
-        for (name, mates) in &aside.groups {
-            let lead = lead.take();
-            let high = if lead.is_some() { NAV_NAME + 6.0 } else { NAV_NAME };
-            rows.push(
-                div()
-                    .h(px(high))
-                    .flex_none()
-                    .flex()
-                    .items_end()
-                    .pb(px(4.0))
-                    .px(px(9.0))
-                    .text_size(px(SMALL))
-                    .line_height(px(16.0))
-                    .text_color(t.secondary)
-                    .child(div().flex_1().min_w_0().when(lead.is_some(), |d| d.pb(px(5.0))).child(shared(name)))
-                    .children(lead.into_iter().flatten())
-                    .into_any_element(),
-            );
-            for mate in mates {
-                let r = at;
-                at += 1;
-                let (host, chosen) = (self.host.clone(), aside.selected == Some(r));
-                let (first, second): (Hsla, Hsla) = if chosen { (look.on_accent, look.on_accent) } else { (t.text.into(), t.secondary.into()) };
-                rows.push(
-                    div()
-                        .id(("ft-mate", r))
-                        .debug_selector(move || format!("ft-mate-{id}-{r}"))
-                        .relative()
-                        .children((chosen && moved).then(|| into_sight(&self.aside_scroll)))
-                        .cursor_pointer()
-                        .on_click(move |_, _, _| host.event(Event::Select(id, r)))
-                        .h(px(MATE))
-                        .flex_none()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(9.0))
-                        .px(px(8.0))
-                        .rounded(px(glass::ROW_RADIUS))
-                        .border_1()
-                        .border_color(gpui::transparent_black())
-                        .when(chosen, |d| d.accented(&t))
-                        .when(!chosen, |d| d.hover(|s| glass::lit(s, &t, look.hover)))
-                        .child(tile(mate.picture.as_ref(), MATE_ICON, look, scale))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(cut(&mate.name).line_height(px(17.0)).text_color(first))
-                                .child(cut(&mate.note).text_size(px(SMALL)).line_height(px(16.0)).text_color(second)),
-                        )
-                        .into_any_element(),
-                );
-            }
-        }
-        let under: Vec<AnyElement> = aside
-            .under
-            .iter()
-            .map(|item| match item {
-                Item::Buttons(_) => div().px(px(9.0)).flex().flex_row().flex_wrap().gap(px(8.0)).children(self.buttons(item, false, look, window, cx)).into_any_element(),
-                item => div().px(px(9.0)).children(Self::text(item, look)).into_any_element(),
-            })
-            .collect();
-        let (host, selected) = (self.host.clone(), aside.selected);
-        // One Tab stop: the arrows go from row to row.
-        let list = div()
-            .id("ft-aside-list")
-            .debug_selector(move || format!("ft-item-{id}"))
-            .when(count > 0, |d| d.tab_index(0))
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.aside_scroll)
-            .rounded(px(glass::ROW_RADIUS))
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .focus_visible(|s| s.border_color(look.accent))
-            .on_key_down(move |event: &KeyDownEvent, _, cx| {
-                if count == 0 || event.keystroke.modifiers.modified() {
-                    return;
-                }
-                let to = match (event.keystroke.key.as_str(), selected) {
-                    ("home", _) | ("down", None) => 0,
-                    ("down", Some(s)) => (s + 1).min(count - 1),
-                    ("up", Some(s)) => s.saturating_sub(1),
-                    ("end", _) => count - 1,
-                    _ => return,
-                };
-                cx.stop_propagation();
-                if selected != Some(to) {
-                    host.event(Event::Select(id, to));
-                }
-            })
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .children(rows)
-            .children((!under.is_empty()).then(|| div().flex_none().pt(px(8.0)).flex().flex_col().gap(px(8.0)).children(under)));
-        let foot = aside.foot.as_ref().map(|(glyph, b)| {
-            let (host, id) = (self.host.clone(), b.id);
-            let name = ("ft-button", id as usize);
-            let made = if b.enabled { Self::place(pressable(name, look, move |_| host.event(Event::Click(id))), false, look) } else { div().id(name).flex().items_center().text_color(t.disabled) };
-            div().relative().flex_none().h(px(FOOT)).flex().items_center().child(glass::hairline(&t, 0.0).top_0()).child(
-                made
-                    .debug_selector(move || format!("ft-item-{id}"))
-                    .w_full()
-                    .h(px(NAV_ROW))
-                    .gap(px(9.0))
-                    .px(px(9.0))
-                    .child(div().flex_none().font_family(GLYPH_FONT).text_size(px(14.0)).line_height(px(20.0)).child(SharedString::from(glyph.to_string())))
-                    .child(div().flex_1().child(shared(&b.label)))
-                    .child(Self::glyph("\u{E76C}", 10.0).text_color(if b.enabled { t.secondary } else { t.disabled })),
-            )
-        });
-        div()
-            .relative()
-            .flex_none()
-            .w(px(if wide >= BESIDE { ASIDE } else { ASIDE_NARROW }))
-            .h_full()
-            .flex()
-            .flex_col()
-            .px(px(12.0))
-            .pt(px(12.0))
-            .child(div().flex_none().pb(px(4.0)).flex().flex_row().items_center().gap(px(6.0)).children(field.map(|f| div().flex_1().min_w_0().child(f))).children(aside.button.as_ref().map(|b| self.glyph_button(b, look))))
-            .child(div().relative().flex_1().min_h_0().child(list).child(listing::bar_of_scroll(self.aside_scroll.clone(), &t)))
-            .children(foot)
-            .child(div().absolute().top_0().bottom_0().right_0().w(px(1.0)).bg(t.line))
             .into_any_element()
     }
 

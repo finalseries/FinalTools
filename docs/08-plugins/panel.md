@@ -61,7 +61,7 @@ recorded as the frame is laid out (the headless tests click components by id thr
 
 **The bar at the bottom** is the input window's own (`ft_ui::footer`, 40 units high, `docs/01-launcher/design.md`, section 4), so every
 plug-in has it and none can take it away. At its left end stand the plug-in's icon and name; a click opens a menu of the program's,
-not of the plug-in's: 插件设置 (its page in 已安装), 应用连接 (its row in 应用, for one that works with a service), 固定到输入窗 or 取消固定,
+not of the plug-in's: 插件设置 (its page in 我的插件), 应用连接 (its row in 应用, for one that works with a service), 固定到输入窗 or 取消固定,
 设置, and 关闭插件. At its right end stand the panel's `actions`; where it has none, 返回 `Esc`, but not where the plug-in's own window has
 that key for itself. A plug-in's own window (`native.md`) stands over the bar, never on it.
 
@@ -268,13 +268,18 @@ after keystrokes.
   install (`Plugins::busy`): a restart would close the panel. The install at 退出 and at the next start is as before,
   and ending the program ends the plug-in. A plug-in kept in the background goes on when its panel closes (`native.md`,
   section 4).
-- **The window stays while a panel is open** (a change of 01's hide on deactivation, the coordinator's ruling of
-  2026-12-19): the person opens the panel and then drags a picture in from File Explorer, whose press takes the
-  activation. So while a panel is open, losing the activation to another program's window does not hide the input
-  window (it stays topmost over Explorer); Esc, the hotkey, a launch, the tray and the panel's close hide or close
-  as before. Once the panel is closed the next deactivation hides again, and a panel that closes while another
-  window has the activation (the plug-in's own `close`, a fault) hides the window then, as that deactivation would
-  have.
+- **A press elsewhere hides the window, and the panel is kept** (the owner's wish of 2026-12-28, in place of the
+  coordinator's ruling of 2026-12-19 that the window stays while a panel is open). Losing the activation to another
+  program's window hides the input window as it does without a panel (01's REQ-02), and what is above holds for that hide: the
+  panel is there again at the next summon. A panel that closes meanwhile (the plug-in's own `close`, a fault) hides the window
+  too. Two things are not the person going elsewhere, so the window looks at what is in front, first after 10 ms and then
+  every 30 ms until it is settled (`app/away.rs`), instead of hiding inside the deactivation:
+  - *The plug-in's own window* in front: any window of a program that runs from the plug-in's folder, its panel (section 5) or a
+    file dialog it opened. From there to another program's window the input window goes.
+  - *Files on their way in.* Where the panel takes files (it has a `drop_zone`, or it is the plug-in's own window) and the
+    main button is down, the press may be the beginning of a drag from File Explorer. Let go over the input window it was, and
+    the window stays for more of them, until the next press ends elsewhere or yet another window is in front. Let go anywhere
+    else it hides. So files are dragged in from a window that shows beside the panel.
 - **A confirm step comes first.** A command hotkey whose action asks first can be pressed while a panel is open, the
   window shown or hidden. The step is drawn and takes the keys, the presses and the typing as it does over the result
   lines, and the box shows empty (D8). The panel stays open under it (`cover_with_step`), and what the person typed and
@@ -364,14 +369,14 @@ after keystrokes.
 **Installed plug-ins.** When the program starts it reads the data folder's `plugins/<id>/` folders
 (`plugins::Installed::scan`) through the store's own scan (`ft_plugin_store::install::scan`): each folder named like
 an id, its `plugin.json` within the manifest's limit (64 KiB, read at most one byte past it, never whole) and checked
-by `manifest::decode`, its id the folder's name, its program there. A folder that fails any of these is one the 已安装 page shows as not loading (`BrokenNow`), and it
-has no row. A plug-in whose id is on the list in `plugins/disabled.txt` (one id a line, which the 已安装 page's
-停用 writes) is left out too, each with a line in the log. The keywords the person saved on the 已安装 page
+by `manifest::decode`, its id the folder's name, its program there. A folder that fails any of these is one the 我的插件 page shows as not loading (`BrokenNow`), and it
+has no row. A plug-in whose id is on the list in `plugins/disabled.txt` (one id a line, which the 我的插件 page's
+停用 writes) is left out too, each with a line in the log. The keywords the person saved on the 我的插件 page
 (`plugins.json`, written by the store) are the row's keywords in place of the manifest's, when they belong to this
 installation (the settings name the folder's mark, `.install`) and pass the store's check of keywords again
 (`record::check_keywords`); otherwise, or when `plugins.json` cannot be read (or is longer than 1 MiB), the
 manifest's. A plug-in put into `plugins/` by hand has no mark of the store's: it is left out until the person
-allows it on the 已安装 page (`store.md`, section 6), and keywords saved for it there are not used by the input window.
+allows it on the 我的插件 page (`store.md`, section 6), and keywords saved for it there are not used by the input window.
 A `disabled.txt` that is there but cannot be read, or is longer than 64 KiB, leaves the last list read in force
 (`plugins::Disabled`), with the reason in the log, rather than switching every plug-in on; before any list was read
 that is none switched off, and a file that is not there is none switched off.
@@ -383,7 +388,7 @@ end of each step that changes them, whether the step succeeded or not (`plugins:
 - a package installed or updated (`install_package`);
 - a plug-in removed (`remove`);
 - 停用 or 启用 (`set_enabled`);
-- keywords saved on the 已安装 page.
+- keywords saved on the 我的插件 page.
 
 It is also called once after the store's start, which may have put back or cleared what an unfinished step left
 after the input window first read the folder.
@@ -587,8 +592,8 @@ all of them at once); a piece past it is refused as one past its own limit is.
   the store's state over a temporary data folder, its completion points counted): a package installed getting its
   row; 停用 closing the plug-in's open panel with it stopped at once (it spins in the host) and taking its row, 启用
   bringing it back, 移除 while its panel is open doing the same as 停用; an update closing the open panel with the
-  old one stopped, the row and the next open the new version's; a folder the 已安装 page shows as not loading (its
-  program missing) having no row; keywords saved on the 已安装 page being the row's keywords with the open panel
+  old one stopped, the row and the next open the new version's; a folder the 我的插件 page shows as not loading (its
+  program missing) having no row; keywords saved on the 我的插件 page being the row's keywords with the open panel
   staying, and 恢复默认关键字 bringing the manifest's back. Before the store's change (review of #61 on #60): an update
   of the plug-in whose panel is open has the panel closed and the plug-in stopped while the files on disk are still
   the old version's; between the change and the new list the row is neither shown nor opened, by Enter or by its
@@ -604,7 +609,7 @@ all of them at once); a piece past it is refused as one past its own limit is.
   rows' cap, a text put in by the program forgetting the selection, a stale event or drop dropped against the new
   tree, a drop's folders out before the one file, reads bounded while on their way, two hundred dropped pictures
   decoded off the thread a few at a time within the limit and let go with the tree, a confirm step over an open
-  panel keeping it (`app.rs`, with the real session), a deactivation hiding the window only while no panel is open, Alt+F4 closing a panel (`gui.rs`), a plug-in pinned by its row; and in
+  panel keeping it (`app.rs`, with the real session), a press elsewhere told from files on their way in (`app/away.rs`), Alt+F4 closing a panel (`gui.rs`), a plug-in pinned by its row; and in
   `ft-launcher-core`, reserved lines keeping the session's selection inside the lines left. Fix round 2: two clicks
   queued with no settle between them, only the first reaching the plug-in, and every stale event and drop behind it
   dropped by the plug-in's thread; a drop filtered on the I/O thread before the one file is taken (a gone or

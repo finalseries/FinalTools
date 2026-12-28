@@ -81,7 +81,7 @@ const WM_CENTRE_CHECKED: u32 = WM_APP + 30;
 const WM_CENTRE_MORE: u32 = WM_APP + 31;
 /// The window's timer while 快速设置 shows.
 const GUIDE_TIMER: usize = 0x4654_4755;
-/// The timer that has the 已安装 page of the plug-ins look again at what runs, on while it shows.
+/// The timer that has the 我的插件 page of the plug-ins look again at what runs, on while it shows.
 const RUNNING_TIMER: usize = 0x4654_5055;
 const RUNNING_EVERY_MS: u32 = 2000;
 
@@ -215,6 +215,10 @@ thread_local! {
     static PALETTE: Cell<Option<Palette>> = const { Cell::new(None) };
     /// The committed text of the box in the top row.
     static SEARCHED: RefCell<String> = const { RefCell::new(String::new()) };
+    /// Of this window and the input window, this one was in use last ([`come_back`]).
+    static RETURNS: Cell<bool> = const { Cell::new(false) };
+    /// The person closed the list under 我的插件. It is open again on the next page, and for another text in the box.
+    static FOLDED: Cell<bool> = const { Cell::new(false) };
     /// Counts the times this module put a text in the box: the store's box and the other pages' hold their own.
     static BOXED: Cell<u32> = const { Cell::new(0) };
     /// The plug-in to bring up in the input window once that is there ([`leads_to`]).
@@ -514,6 +518,7 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 }
                 dirty();
             } else if is_open() && (wp.0 >> 16) & 0xFFFF == 0 {
+                RETURNS.with(|r| r.set(true));
                 // Back from elsewhere (Task Manager, say): the 常规 page is read again (REQ-410).
                 if let Some(now) = general_now() {
                     general_changed(&now);
@@ -602,9 +607,16 @@ fn on_told(told: Told) {
             }
         }
         Told::Ui(Event::Account) => switch_to(PageId::Account),
+        // 我的插件 pressed while it shows closes the list under it, and opens it again.
+        Told::Ui(Event::Page(key)) if page == PageId::PluginsInstalled && key == page.key() => FOLDED.with(|f| f.set(!f.get())),
         Told::Ui(Event::Page(key)) => {
             if let Some(id) = pages_shown().into_iter().find(|p| p.key() == key) {
-                switch_to(id);
+                go_to(id);
+            }
+        }
+        Told::Ui(Event::Select(plugins::ids::INSTALLED_LIST, row)) if !page.is_store() => {
+            if let Some(id) = SEARCHED.with(|s| plugins::on_row(&s.borrow(), row)) {
+                leads_to(plugins::Way::Manage(id));
             }
         }
         // The store's own box.
@@ -618,16 +630,28 @@ fn on_told(told: Told) {
                 None => found.len().checked_sub(1),
             };
             if let Some(id) = to.and_then(|at| found.get(at)) {
-                switch_to(*id);
+                go_to(*id);
             }
         }
-        Told::Ui(Event::Search(text)) => SEARCHED.with(|s| *s.borrow_mut() = text),
+        Told::Ui(Event::Search(text)) => {
+            SEARCHED.with(|s| *s.borrow_mut() = text);
+            FOLDED.with(|f| f.set(false));
+        }
         Told::Ui(Event::Enter(SEARCH)) => {
             if let Some((id, _)) = found().first().filter(|_| SEARCHED.with(|s| !s.borrow().trim().is_empty())) {
-                switch_to(*id);
+                go_to(*id);
             }
         }
         Told::Ui(event) => page_event(page, &event),
+    }
+}
+
+/// The page the person went to in the column; 我的插件 shows the first plug-in the box's text found, if it found any.
+fn go_to(id: PageId) {
+    let first = SEARCHED.with(|s| plugins::found(&s.borrow())).into_iter().next().filter(|_| id == PageId::PluginsInstalled);
+    match first {
+        Some(plugin) => leads_to(plugins::Way::Manage(plugin)),
+        None => switch_to(id),
     }
 }
 
@@ -856,6 +880,7 @@ fn build_scene() -> Scene {
                 note: (*note).to_string(),
                 count: if *p == PageId::PluginsInstalled { updates } else { 0 },
                 leads: p.is_store(),
+                fold: if *p == PageId::PluginsInstalled { SEARCHED.with(|s| plugins::fold(app.as_ref(), &s.borrow(), FOLDED.with(|f| f.get()))) } else { None },
                 selected: *p == page,
             })
             .collect();
@@ -864,7 +889,7 @@ fn build_scene() -> Scene {
     let nav = side.sections().filter_map(|s| group(s.title(), &|p| s.pages().contains(&p))).chain(group(side.other().elsewhere(), &|p| p.side() == Some(side.other()))).collect();
     let mut items: Vec<Item> = Vec::new();
     let mut drawn = plugins::Drawn::default();
-    let (mut roster, mut lead) = (None, None);
+    let mut roster = None;
     // The hotkey being recorded, and what was said of the last one.
     let rec = RECORDING.with(|r| r.get());
     let recording = rec.slot.filter(|_| rec.recorder.recording());
@@ -894,7 +919,7 @@ fn build_scene() -> Scene {
         }
         PageId::CommandHotkeys => {
             command_hotkeys::items(recording, said, &mut items);
-            lead = Some(command_hotkeys::lead());
+            drawn.lead = vec![command_hotkeys::lead()];
             drawn.sheet = command_hotkeys::sheet();
         }
         PageId::Quiet => {
@@ -930,16 +955,15 @@ fn build_scene() -> Scene {
     };
     let text = if page == PageId::PluginStore { plugins::query() } else { SEARCHED.with(|s| s.borrow().clone()) };
     // These say themselves what they are about.
-    let named = !plugins::is_plugins(page) && page != PageId::Commands;
+    let named = !page.is_store() && page != PageId::Commands;
     Scene {
         chip: chip.to_string(),
         back: page == PageId::PluginPage,
         search: search.to_string(),
         typed: (text, BOXED.with(|b| b.get())),
         wide: page.is_store(),
-        aside: drawn.aside,
         roster,
-        lead,
+        lead: drawn.lead,
         foot: drawn.foot,
         sheet: drawn.sheet,
         nav,
@@ -1026,7 +1050,9 @@ fn found() -> Vec<(PageId, &'static str)> {
     MATCHER.with(|m| {
         let mut m = m.borrow_mut();
         let m = m.get_or_insert_with(Matcher::new);
-        pages.filter_map(|p| p.found(&q, m).map(|note| (p, note))).collect()
+        // 我的插件 is found by what is listed under it, too.
+        let plugins = !plugins::found(&text).is_empty();
+        pages.filter_map(|p| p.found(&q, m).or((plugins && p == PageId::PluginsInstalled).then_some("")).map(|note| (p, note))).collect()
     })
 }
 
@@ -1451,6 +1477,7 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         })))
     });
     FOCUS.with(|f| f.set(None));
+    FOLDED.with(|f| f.set(false));
     SHOWN.with(|s| *s.borrow_mut() = Some(now.clone()));
     SHOWN_GENERAL.with(|s| *s.borrow_mut() = general);
     SHOWN_APPEARANCE.with(|s| s.set(appearance));
@@ -1612,6 +1639,19 @@ pub fn post_more_refresh() {
     }
 }
 
+/// The input window is in use: it is what the hotkey brings up from now on, though this window is still open.
+pub fn input_used() {
+    RETURNS.with(|r| r.set(false));
+}
+
+/// The hotkey was pressed with another program in front: the window is there again as it was left, if it was in use last
+/// and is only covered. One that was closed or minimised was put away. Whether it is in front now.
+pub fn come_back() -> bool {
+    let Some(hwnd) = window().filter(|_| RETURNS.with(|r| r.get()) && WAY.with(|w| w.get()).is_none()) else { return false };
+    // SAFETY: activating our own window, and a plain query.
+    takes_front(hwnd) && unsafe { SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd }
+}
+
 /// The window, while it shows.
 pub fn holds(hwnd: HWND) -> bool {
     !hwnd.is_invalid() && window() == Some(hwnd)
@@ -1707,7 +1747,7 @@ pub fn show_app(id: &str) {
     }
 }
 
-/// 已安装, if it is shown, has plug-in `id` chosen.
+/// 我的插件, if it is shown, has plug-in `id` chosen.
 pub fn show_installed(id: &str) {
     if shows(PageId::PluginsInstalled) {
         plugins::choose_installed(id);
@@ -1746,7 +1786,7 @@ pub fn commands_changed() {
     }
 }
 
-/// Installs the 插件 pages' hooks; from then on the window lists 商店 and 已安装. Called once, before the message loop.
+/// Installs the 插件 pages' hooks; from then on the window lists 商店 and 我的插件. Called once, before the message loop.
 pub fn install_plugins(hooks: plugins::PluginsHooks) {
     plugins::install(hooks);
 }
@@ -2792,10 +2832,8 @@ pub fn test_lines() -> String {
     // What the store and the installed plug-ins are shown with, as the texts they hold.
     let mut items = Vec::new();
     let scene = build_scene();
-    if let Some(aside) = scene.aside {
-        let rows = aside.groups.iter().map(|(_, mates)| mates.len()).sum::<usize>();
-        out.push_str(&format!("settings_list_{}\t{}\t{rows}\n", aside.id, aside.selected.map_or(-1, |r| r as i64)));
-        items.extend(aside.field.into_iter().chain(aside.under));
+    for fold in scene.nav.iter().flat_map(|g| &g.pages).filter_map(|p| p.fold.as_ref()) {
+        out.push_str(&format!("settings_list_{}\t{}\t{}\n", fold.id, fold.selected.map_or(-1, |r| r as i64), fold.rows.len()));
     }
     for item in scene.items.into_iter().chain(scene.foot) {
         match item {
@@ -2913,7 +2951,9 @@ pub fn test_command(c: TestCommand) -> isize {
 /// ([`Event::Press`]). Posted by the tests, since a confirm step may open.
 #[cfg(feature = "desktop-tests")]
 pub fn test_act(id: kit::Id, action: u8, row: usize, text: &str) -> bool {
-    let Some(page) = shown_page() else { return false };
+    if !is_open() {
+        return false;
+    }
     let events = match action {
         0 => vec![Event::Click(id)],
         1 => vec![Event::Typed(id, text.to_string()), Event::Enter(id)],
@@ -2922,8 +2962,8 @@ pub fn test_act(id: kit::Id, action: u8, row: usize, text: &str) -> bool {
         4 => vec![Event::Press(id, row)],
         _ => return false,
     };
-    for event in &events {
-        page_event(page, event);
+    for event in events {
+        on_told(Told::Ui(event));
     }
     dirty();
     true
@@ -3097,7 +3137,7 @@ mod tests {
     }
 
     /// With only the 插件 pages' hooks installed, the window lists what needs no other hooks: 输入窗 in 设置, and 商店
-    /// and 已安装 in 管理中心. The column shows the side of the page shown; a group with no page is not in it.
+    /// and 我的插件 in 管理中心. The column shows the side of the page shown; a group with no page is not in it.
     #[test]
     fn the_column_lists_the_pages_in_their_groups() {
         std::thread::spawn(|| {
@@ -3111,7 +3151,7 @@ mod tests {
             go(PageId::PluginsInstalled);
             let scene = build_scene();
             assert_eq!(shown_page(), Some(PageId::PluginsInstalled));
-            assert_eq!(column(&scene), (vec![("插件".to_string(), vec!["已安装".to_string(), "商店".to_string()])], vec!["已安装".to_string()]));
+            assert_eq!(column(&scene), (vec![("插件".to_string(), vec!["我的插件".to_string(), "商店".to_string()])], vec!["我的插件".to_string()]));
             assert_eq!((scene.chip.as_str(), scene.home.as_deref(), scene.in_settings), ("管理中心", None, false));
             assert_ne!(scene.page, before, "a new visit begins");
             // A page that is not listed here keeps the page shown.
@@ -3152,7 +3192,7 @@ mod tests {
             let scene = build_scene();
             assert_eq!((shown_page(), scene.typed.0.as_str(), scene.wide), (Some(PageId::PluginsInstalled), "", false));
             assert_ne!(scene.page, store.page, "from the store it is a new visit");
-            // From 已安装 the page of a plug-in leads back there.
+            // From 我的插件 the page of a plug-in leads back there.
             leads_to(plugins::Way::Page("echo".into()));
             assert_eq!(build_scene().chip, "管理中心");
             told(Event::Leave);
@@ -3218,6 +3258,60 @@ mod tests {
             go(PageId::PluginsInstalled);
             told(Event::Step(-1));
             assert_eq!(shown_page(), Some(PageId::PluginsInstalled), "the first page is the end");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Under 我的插件 the installed ones are listed while its page shows; a second press closes the list and opens it again. The
+    /// box over the column finds them too, from any page, and one chosen there is the one its page shows.
+    #[test]
+    fn my_plug_ins_are_listed_under_their_page_and_found_from_the_others() {
+        std::thread::spawn(|| {
+            shown_on(PageId::Launcher);
+            let current = || {
+                let word = |id: &str, k: &str| plugins::InstalledNow { keywords: vec![k.to_string()], ..plugins::tests::installed_now(id, "1.0.0") };
+                Some(plugins::PluginsNow { store_allowed: false, installed: vec![word("echo", "回声"), word("sound", "音量"), word("unit", "单位")], ..plugins::tests::now() })
+            };
+            install_plugins(plugins::PluginsHooks { current, act: |_| unreachable!(), leave: || {} });
+            // Whether the list is open, its rows, the one chosen, and the plug-in the page is about.
+            let list = || {
+                let scene = build_scene();
+                let fold = scene.nav.iter().flat_map(|g| &g.pages).find(|p| p.key == PageId::PluginsInstalled.key()).and_then(|p| p.fold.clone())?;
+                let about = scene.items.iter().find_map(|i| if let Item::Hero(h) = i { Some(h.name.clone()) } else { None }).unwrap_or_default();
+                Some((fold.open, fold.rows.into_iter().map(|r| r.name).collect::<Vec<_>>().join(", "), fold.selected, about))
+            };
+            let row = |r| Event::Select(plugins::ids::INSTALLED_LIST, r);
+            let all = "echo tool, sound tool, unit tool".to_string();
+            assert_eq!(list(), None, "on the other side");
+            go(PageId::PluginsInstalled);
+            assert_eq!(list(), Some((true, all.clone(), Some(0), "echo tool".into())));
+            assert_eq!(build_scene().title, "我的插件");
+            told(row(2));
+            assert_eq!(list(), Some((true, all.clone(), Some(2), "unit tool".into())));
+            go(PageId::PluginsInstalled);
+            assert_eq!(list(), Some((false, String::new(), None, "unit tool".into())), "closed, and the page stays");
+            go(PageId::PluginsInstalled);
+            assert_eq!(list(), Some((true, all.clone(), Some(2), "unit tool".into())));
+            // The box finds one by a keyword's initials; the page stays until it is gone to.
+            told(Event::Search("yl".into()));
+            assert_eq!(list(), Some((true, "sound tool".into(), None, "unit tool".into())));
+            told(row(0));
+            assert_eq!(list(), Some((true, "sound tool".into(), Some(0), "sound tool".into())));
+            told(Event::Search(String::new()));
+            assert_eq!(list(), Some((true, all.clone(), Some(1), "sound tool".into())));
+            // From a page of the settings, by Enter and by a press.
+            for how in [Event::Enter(SEARCH), row(0), Event::Step(1), Event::Page(PageId::PluginsInstalled.key())] {
+                told(Event::Settings);
+                told(Event::Search("danwei".into()));
+                assert_eq!((shown_page(), list()), (Some(PageId::Launcher), Some((true, "unit tool".into(), None, String::new()))));
+                told(how.clone());
+                assert_eq!((shown_page(), list()), (Some(PageId::PluginsInstalled), Some((true, "unit tool".into(), Some(0), "unit tool".into()))), "{how:?}");
+                told(Event::Search(String::new()));
+            }
+            // The page's own name brings all of them.
+            told(Event::Search("我的插件".into()));
+            assert_eq!(list(), Some((true, all, Some(2), "unit tool".into())));
         })
         .join()
         .unwrap();

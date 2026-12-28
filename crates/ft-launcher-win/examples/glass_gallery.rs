@@ -8,7 +8,7 @@
 //! theirs than the tray. `gauges` is the empty input row with what plug-ins show at its end; `pictures=<folder>` gives their icons (`<n>.png`, from 0),
 //! `glow` lets the last three say, each louder than the one before, that something is over soon; `glow=<look>` in another look
 //! than stripes: `crumble`, `dust`, `count` or `fuse`.
-//! `store` is the program's own pages of the plug-ins over a made-up store, to be clicked, 已安装 first; `small` gives them
+//! `store` is the program's own pages of the plug-ins over a made-up store, to be clicked, 我的插件 first; `small` gives them
 //! the smallest window, `pictures=<folder>` their pictures (`<id>.png`, `<id>-1.png`) and texts (`<id>.json`), and `shop`, `open=<plug-in>`,
 //! `choose=<plug-in>`, `press=<row>`, `shot=<n>`, `search=<text>`, `done=<plug-in>`, `failed=<plug-in>` or
 //! `busy=<plug-in>` how they start; a plug-in is told by its id or its place in the list, from 0.
@@ -762,6 +762,7 @@ impl centre::CentreHost for Centre {
             note: String::new(),
             count: 0,
             leads: false,
+            fold: None,
             selected: key == 1,
         };
         let group = |name: &str, pages: Vec<NavPage>| NavGroup {
@@ -867,7 +868,7 @@ impl centre::CentreHost for Centre {
                     group(
                         "插件",
                         vec![
-                            page(PageId::PluginsInstalled.key(), '\u{EA86}', "已安装"),
+                            page(PageId::PluginsInstalled.key(), '\u{EA86}', "我的插件"),
                             page(PageId::PluginStore.key(), '\u{E719}', "商店"),
                         ],
                     ),
@@ -1277,6 +1278,11 @@ mod store {
         }
         match event {
             Event::Leave => back(),
+            Event::Select(plugins::ids::INSTALLED_LIST, row) => {
+                if let Some(id) = plugins::on_row("", *row) {
+                    plugins::choose_installed(&id);
+                }
+            }
             Event::Page(key) if *key == PageId::PluginStore.key() => leads_to(Way::Store(String::new())),
             _ => {}
         }
@@ -1292,6 +1298,7 @@ mod store {
                 p.selected = p.key == PageId::PluginsInstalled.key();
                 p.count = if p.selected { with(|n| n.updates()) } else { 0 };
                 p.leads = p.key == PageId::PluginStore.key();
+                p.fold = if p.selected { plugins::fold(None, "", false) } else { None };
             }
             let from_store = TRAIL.with(|t| t.borrow().iter().rev().nth(1).is_some_and(|(p, _)| *p == PageId::PluginStore));
             match page {
@@ -1305,13 +1312,13 @@ mod store {
                 _ => {}
             }
             let drawn = plugins::drawn();
-            scene.title.clear();
+            scene.title = if page.is_store() { "" } else { page.title() }.into();
             scene.back = page == PageId::PluginPage;
             scene.wide = page.is_store();
             if page == PageId::PluginStore {
                 scene.typed.0 = plugins::query();
             }
-            (scene.items, scene.aside, scene.foot, scene.sheet) = (drawn.items, drawn.aside, drawn.foot, drawn.sheet);
+            (scene.items, scene.lead, scene.foot, scene.sheet) = (drawn.items, drawn.lead, drawn.foot, drawn.sheet);
             scene.page = TRAIL.with(|t| t.borrow().last().expect("a page").1);
             scene.typed.1 = scene.page;
             Rc::new(scene)
