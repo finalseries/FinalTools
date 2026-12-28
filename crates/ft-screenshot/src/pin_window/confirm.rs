@@ -105,7 +105,7 @@ fn title(count: u32) -> String {
 fn detail() -> String {
     tr!(
         "关闭后不能恢复，没有保存的修改会丢失",
-        "You can’t reopen closed pins, and unsaved changes will be lost."
+        "This can’t be undone. Unsaved changes are lost."
     )
     .to_owned()
 }
@@ -488,4 +488,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         _ => return crate::session_message(h, m, w, l),
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::annotate_win::gdi_text;
+    use ft_common::lang::{with, Lang};
+
+    #[test]
+    fn the_question_has_room_on_its_line() {
+        for lang in [Lang::Zh, Lang::En] {
+            let texts = with(lang, || [(title(99), 17, true), (detail(), 13, false)]);
+            for (text, size, bold) in texts {
+                // Three times the size, so rounding does not count.
+                let mask = gdi_text::label(&text, 3 * size, bold).unwrap();
+                let room = 3 * (SIZE.0 - 2 * SIDE);
+                assert!(mask.width as i32 <= room, "{text}: {}", mask.width);
+            }
+        }
+    }
 }
