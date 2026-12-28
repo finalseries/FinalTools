@@ -560,7 +560,9 @@ fn is_here(now: &PluginsNow, id: &str) -> bool {
 
 /// The store's rows for the search as typed, in the index's order.
 fn store_rows(l: &Live) -> Vec<(Entry, Standing)> {
-    l.entries.iter().filter(|e| catalog::found(e, &l.query) && !(l.only_new && is_here(&l.now, &e.id))).map(|e| (e.clone(), standing(&l.now, e))).collect()
+    if l.entries.is_empty() { return Vec::new(); }
+    let matches = catalog::prepare_search(&l.query);
+    l.entries.iter().filter(|e| matches(e) && !(l.only_new && is_here(&l.now, &e.id))).map(|e| (e.clone(), standing(&l.now, e))).collect()
 }
 
 /// The entry of the plug-in whose page it is.
