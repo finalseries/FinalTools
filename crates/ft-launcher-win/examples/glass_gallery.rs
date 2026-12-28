@@ -8,6 +8,8 @@
 //! theirs than the tray. `gauges` is the empty input row with what plug-ins show at its end; `pictures=<folder>` gives their icons (`<n>.png`, from 0),
 //! `glow` lets the last three say, each louder than the one before, that something is over soon; `glow=<look>` in another look
 //! than stripes: `crumble`, `dust`, `count` or `fuse`.
+//! `renewal` is the input window while an update goes in: the offer, how far it is, and what says that it is in, one after
+//! the other (`RENEWAL` tells when); `renewal=plugins` is the same for plug-ins alone.
 //! `store` is the program's own pages of the plug-ins over a made-up store, to be clicked, 我的插件 first; `small` gives them
 //! the smallest window, `pictures=<folder>` their pictures (`<id>.png`, `<id>-1.png`) and texts (`<id>.json`), and `shop`, `open=<plug-in>`,
 //! `choose=<plug-in>`, `press=<row>`, `shot=<n>`, `search=<text>`, `done=<plug-in>`, `failed=<plug-in>` or
@@ -292,6 +294,51 @@ impl input::InputHost for Input {
     fn logo(&self, side_px: u32) -> Option<Picture> {
         let (pixels, side) = ft_launcher_win::logo::for_side(side_px);
         Picture::from_premultiplied_bgra(side, side, pixels)
+    }
+}
+
+thread_local! {
+    static TICKED: std::cell::RefCell<Option<input::InputHandle>> = const { std::cell::RefCell::new(None) };
+}
+
+/// When each part of `renewal` begins, in seconds: the plug-ins, the program's file, the restart, the end, and a failure.
+const RENEWAL: [f32; 5] = [2.5, 4.0, 6.0, 7.2, 15.0];
+
+/// The input window while an update goes in: of the program and of plug-ins, or of plug-ins alone.
+struct Renewed(Input, std::time::Instant, bool);
+
+impl input::InputHost for Renewed {
+    fn scene(&self, a: i32, b: i32, c: f32) -> input::Scene {
+        use footer::Renewal::*;
+        use ft_update_core::text;
+        let at = self.1.elapsed().as_secs_f32();
+        let [plugins, file, restart, end, fails] = if self.2 { [RENEWAL[0], RENEWAL[1], RENEWAL[1], RENEWAL[1], RENEWAL[4]] } else { RENEWAL };
+        let mut scene = self.0.scene(a, b, c);
+        scene.footer.renewal = Some(if at < plugins {
+            let (verb, what) = if self.2 { (text::UPDATE, "2 个插件") } else { (text::UPDATE_RESTARTS, "0.14.0 + 2 个插件") };
+            Offer { verb: verb.to_string(), what: what.into(), restarts: !self.2 }
+        } else if at < restart {
+            let part = Some((at - plugins) / (restart - plugins));
+            Under { says: if at < file { "更新 2 个插件".into() } else { text::FETCHING.to_string() }, part }
+        } else if at < end {
+            Under { says: text::RESTARTING.to_string(), part: None }
+        } else if at < fails {
+            scene.fresh = Some(at - end).filter(|at| *at < footer::TELLS);
+            Done { says: if self.2 { "已更新 2 个插件".into() } else { text::updated_to("0.14.0") }, at: at - end }
+        } else {
+            Failed { says: text::FAILED.to_string(), verb: text::AGAIN.to_string(), why: "下载失败，请检查网络后重试。".into() }
+        });
+        scene
+    }
+
+    fn event(&self, _: input::InputEvent) {}
+
+    fn clipboard_offers_files(&self) -> bool {
+        false
+    }
+
+    fn logo(&self, side_px: u32) -> Option<Picture> {
+        self.0.logo(side_px)
     }
 }
 
@@ -1498,6 +1545,22 @@ fn main() {
                     h.set_rounded(true);
                     show(h.hwnd(), 640.0, input::INPUT_HEIGHT + input::LINE_HEIGHT + footer::HEIGHT, &palette);
                 })
+            }
+            "renewal" | "renewal=plugins" => {
+                let host = Renewed(Input { panel: None, chip: String::new(), icon: None, lines: false }, std::time::Instant::now(), surface != "renewal");
+                input::open(cx, Rc::new(host), move |h| {
+                    let h = h.expect("the window");
+                    h.set_rounded(true);
+                    h.set_text("记");
+                    show(h.hwnd(), 640.0, input::INPUT_HEIGHT + 7.0 * input::LINE_HEIGHT + footer::HEIGHT, &palette);
+                    // Nothing else tells the window that the next part has begun.
+                    TICKED.with(|w| *w.borrow_mut() = Some(h));
+                });
+                cx.spawn(async move |cx| loop {
+                    cx.background_executor().timer(Duration::from_millis(50)).await;
+                    cx.update(|_| TICKED.with(|w| w.borrow().iter().for_each(|h| h.refresh())));
+                })
+                .detach();
             }
             "pins" => {
                 let host = Pins(match args.iter().find(|a| ["plain", "focus"].contains(&a.as_str())).map(String::as_str) {

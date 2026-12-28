@@ -242,10 +242,10 @@ on the page and not retried on its own before the page is opened again. The rows
 the page under 刷新失败 and the reason; it is never shown as freshly fetched.
 
 **全部更新** (2026-12-25, the owner's; `plugins/together.rs`). One press on 我的插件, or over the rows of 商店, brings in what 自动更新插件 would
-(`auto::update_of`), now and whichever way that switch is, one after another through the same fetch, checks and
-`install_recorded` as 更新. As with 更新, a plug-in in use is ended for it. What the person confirms one by one stays under 有更新:
+(`auto::update_of`), now and whichever way that switch is, through the same fetch, checks and `install_recorded` as 更新. The packages are fetched and
+checked side by side, up to four at a time (2026-12-28, the owner's), and wait in memory; they are put in place one after another, the smallest first. As with 更新, a plug-in in use is ended for it. What the person confirms one by one stays under 有更新:
 a version that starts to run all the time, and a folder put there by hand. One that fails holds up no other. Leaving the pages does
-not stop them; turning 允许连接插件商店 off stops the one under way and all after it. The folders are read again before each: one that is gone or
+not stop them; turning 允许连接插件商店 off stops those on their way and all after them. The folders are read again before each: one that is gone or
 another by then is left alone. What came of them is said once, at the end:
 what was updated, what was not and why (every one that was stopped or left alone among them), and what is left to be updated on its own.
 立即更新 in the input window (2026-12-28, `docs/06-update/design.md`, "In the input window") is the same press from there: it shows while the list in hand has such an update. It fetches no list itself.
@@ -338,7 +338,7 @@ install the app cannot start says why (the list changed, 商店列表里没有�
 - 自动更新插件: the rules in `ft-plugin-store` (`auto`: when the list is fetched, which folders and versions go in, the waits
   and the tries), and the steps in `ft-launcher-win` (`plugins/auto.rs`) against a loopback server: found at once and installed only
   once the person is away, a package that waits, one let go, a failure that is not shown, 刷新 taking a check over, the switch.
-- 全部更新: the steps in `ft-launcher-win` (`plugins/together.rs`) against the same server: one after another, one that fails,
+- 全部更新: the steps in `ft-launcher-win` (`plugins/together.rs`) against the same server: fetched side by side, put in place one after another, one that fails,
   those left to the person, the store turned off meanwhile, a press during another step.
 - `ft-plugin-store`: the zip reader's every refusal (device names, local headers that differ from the
   directory, a data descriptor's zeros among them, a zip64 end record or locator behind a classic record that fits), each its own test (names, case-only repeats, counts and

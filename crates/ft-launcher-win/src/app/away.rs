@@ -165,7 +165,7 @@ fn button_held() -> bool {
     }
 }
 
-fn over_input() -> bool {
+pub(super) fn over_input() -> bool {
     let (mut r, at) = (RECT::default(), pointer());
     // SAFETY: a plain query of our own window.
     unsafe { GetWindowRect(handles().input, &mut r) }.is_ok() && (r.left..r.right).contains(&at.x) && (r.top..r.bottom).contains(&at.y)

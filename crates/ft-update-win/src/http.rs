@@ -243,6 +243,11 @@ fn resolve(base: &str, location: &str) -> Option<String> {
 /// the request with [`FetchError::Redirect`]. `cancel` is looked at before every hop is sent, as soon as each answer
 /// comes, and before every chunk: set, the request stops with [`FetchError::Cancelled`], and no further hop is sent.
 pub fn get_guarded(url: &str, user_agent: &str, limit: usize, redirects: &Redirects<'_>, cancel: &AtomicBool) -> Result<Response, FetchError> {
+    get_counted(url, user_agent, limit, redirects, cancel, &|_| ())
+}
+
+/// [`get_guarded`], with `came` told how many bytes of the body each piece adds. They are not checked yet.
+pub fn get_counted(url: &str, user_agent: &str, limit: usize, redirects: &Redirects<'_>, cancel: &AtomicBool, came: &dyn Fn(usize)) -> Result<Response, FetchError> {
     let mut url = url.to_string();
     let mut hops = 0u32;
     loop {
@@ -278,6 +283,7 @@ pub fn get_guarded(url: &str, user_agent: &str, limit: usize, redirects: &Redire
                 return Err(FetchError::TooLarge);
             }
             body.extend_from_slice(chunk);
+            came(chunk.len());
             Ok(())
         })?;
         return Ok(Response { status, body });
@@ -455,6 +461,10 @@ mod tests {
         // A status that is not a redirect is returned as it is; the limit holds on the last hop.
         assert_eq!(get_guarded(&format!("{base}/nothing"), agent, 10, &local, &no).unwrap().status, 404);
         assert_eq!(get_guarded(&format!("{base}/a"), agent, 3, &local, &no).err(), Some(FetchError::TooLarge));
+        // The bytes are told as they come, those of the answer and not of a hop.
+        let count = std::cell::Cell::new(0);
+        let r = get_counted(&format!("{base}/a"), agent, 10, &local, &no, &|n| count.set(count.get() + n)).unwrap();
+        assert!(count.get() > 0 && count.get() == r.body.len());
         // Cancelled first: no request at all.
         asked.lock().unwrap().clear();
         assert_eq!(get_guarded(&format!("{base}/a"), agent, 10, &local, &AtomicBool::new(true)).err(), Some(FetchError::Cancelled));

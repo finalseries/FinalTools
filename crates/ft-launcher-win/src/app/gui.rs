@@ -322,8 +322,24 @@ pub(super) fn put(to: RECT) {
     PLACING.with(|p| p.set(None));
 }
 
-/// Shows the window and gives it the foreground and the keyboard: the summon's own step (REQ-01). The time from the
-/// summon's message to the first frame on screen is logged.
+thread_local! {
+    static QUIET: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Does `summon` so that the window it shows leaves the foreground and the keyboard where they are: it comes up by itself,
+/// and the person may be typing elsewhere.
+pub(super) fn quietly(summon: impl FnOnce()) {
+    QUIET.with(|q| q.set(true));
+    summon();
+    QUIET.with(|q| q.set(false));
+}
+
+pub(super) fn is_quiet() -> bool {
+    QUIET.with(Cell::get)
+}
+
+/// Shows the window and gives it the foreground and the keyboard: the summon's own step (REQ-01), unless it comes up
+/// [`quietly`]. The time from the summon's message to the first frame on screen is logged.
 pub(super) fn show() {
     let h = handles();
     let n = SUMMONS.with(|c| {
@@ -337,8 +353,8 @@ pub(super) fn show() {
     }
     // SAFETY: showing and activating our own window; no borrow is held.
     unsafe {
-        let _ = ShowWindow(h.input, SW_SHOW);
-        let front = SetForegroundWindow(h.input).as_bool();
+        let _ = ShowWindow(h.input, if is_quiet() { SW_SHOWNOACTIVATE } else { SW_SHOW });
+        let front = !is_quiet() && SetForegroundWindow(h.input).as_bool();
         // The history's window, when this is the other half of a switch (REQ-255).
         if IsWindowVisible(h.history).as_bool() {
             let _ = ShowWindow(h.history, SW_HIDE);

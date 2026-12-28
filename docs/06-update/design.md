@@ -124,23 +124,35 @@ publishes. `specs/` is unchanged.
 立即更新 (2026-12-28, the owner's; `app/renew.rs`, drawn by `ft-ui`'s `footer.rs`) stands in the bar at the bottom of the
 input window, right of the mark, while there is an update that a press can bring in: a release the policy has found, is
 fetching unasked or holds ready in an installed copy (`Updater::bar`), or plug-ins that 全部更新 would update
-(`docs/08-plugins/store.md`, section 5). Beside the words it says what: the version, how many plug-ins, or both. It is not
-there while a check or a step of the store is under way, in a confirm step or under a plug-in's panel. A plug-in whose update the
-person confirms on its own (one that starts to run all the time or does more with a service, or a folder put there by hand) does not bring it up.
+(`docs/08-plugins/store.md`, section 5). It says 更新 for plug-ins alone and 更新并重启 where the program is among it, and beside
+that what there is: the version, how many plug-ins, or both. It is not there while a check or a step of the store is under way,
+in a confirm step, under a plug-in's panel, or while the bar has something else to say. A plug-in whose update the person
+confirms on its own (one that starts to run all the time or does more with a service, or a folder put there by hand) does not
+bring it up.
 
 One press brings in all of it. The plug-ins go first, as with 全部更新, and need no restart. Then the program, as with
-重新启动以更新: fetched if it is not here, checked, installed, and started again. A release that was on its way unasked is not fetched
-twice: the person's press takes it over (`Updater::install_asked`), and it is installed as soon as it is here; if it is cut it still
-counts as one of the three tries on their own (rule 4). Meanwhile the bar says 正在更新插件 1/2, 正在下载更新 40% (the size of the
-`.part` file, read four times a second while the window is up) or 正在重新启动…. What comes to nothing is said in a notice, and the
-button is there again. The rules above hold: the button is one more place to give the answer rule 1 asks for.
+重新启动以更新: fetched if it is not here, checked, installed, and started again. A release that was on its way unasked is not
+fetched twice: the person's press takes it over (`Updater::install_asked`), and it is installed as soon as it is here; if it is
+cut it still counts as one of the three tries on their own (rule 4). The rules above hold: the button is one more place to give
+the answer rule 1 asks for.
+
+The look (the owner's choice of the same day) is one outline, like that of a key in the bar, which stays while what is in it
+changes: a sign, then a ring, then a check. One ring fills over all that the press brings in, by bytes: the packages as they
+come and the program's `.part` file. It goes only forwards and takes a third of a second at least. While the program restarts it
+turns. What comes to nothing is said there too, for six seconds, 更新失败 with why under a resting pointer, and a press tries
+again; where the window is not up, or something goes on or did come in, a notice says it.
 
 Once it is in, the input window says so: 已更新到 0.14.0, or the plug-in's name and version, or how many, for seven seconds from the
-first frame that shows it, with light over the window, its edge in the accent and sparks from the bar, once, for 2.4
-seconds (`input_window/fresh.rs`). Where Windows is told not to animate, and under high contrast, only the edge shines. For the program that
-is the window the new version shows at its start (step 9 above), so also after 重新启动以更新. After plug-ins the window comes up if it is
-hidden, unless a summon would be refused (a full-screen program), or the history or a question of ours is up; then the next showing within ten minutes
-tells it. An update that came in on its own, or 全部更新 pressed on the pages, shows none of this.
+first frame that shows it. The check is drawn, a light runs along the bar's edge and the window's edge shines in the accent, once,
+for a second and a half, over no text (`input_window/fresh.rs`). Where Windows is told not to animate, and under high contrast,
+only the edge shines. For the program that is the window the new version shows at its start (step 9 above), so also after
+重新启动以更新. After plug-ins the window comes up if it is hidden.
+
+A window that comes up by itself does not take the foreground or the keyboard, for the person may be typing elsewhere, and takes
+in nothing that was copied. It goes again when its words are gone, unless the person has clicked it, called it or moved the pointer
+onto it. It does not come up where a summon would be refused (a full-screen program), or while the history or a question of ours
+is up; then the next showing within ten minutes tells it. An update that came in on its own, or 全部更新 pressed on the pages, shows
+none of this.
 
 ## The signature
 

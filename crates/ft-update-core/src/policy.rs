@@ -185,8 +185,8 @@ pub struct Status {
 /// What the input window's bar has of the update (立即更新).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bar<'a> {
-    /// 立即更新 installs this one, once it is here.
-    Offer(&'a Release),
+    /// 立即更新 installs this one, at once where its file is `here`, else after its download.
+    Offer { release: &'a Release, here: bool },
     /// The person asked for it, and it is on its way.
     Fetching(&'a Release),
     /// The installer closes FinalTools and starts it again.
@@ -638,7 +638,8 @@ impl Updater {
     pub fn bar(&self) -> Option<Bar<'_>> {
         match &self.phase {
             _ if self.place != Place::Installed => None,
-            Phase::Found(r) | Phase::Ready { release: r, .. } | Phase::Downloading { release: r, manual: false } => Some(Bar::Offer(r)),
+            Phase::Found(r) | Phase::Downloading { release: r, manual: false } => Some(Bar::Offer { release: r, here: false }),
+            Phase::Ready { release: r, .. } => Some(Bar::Offer { release: r, here: true }),
             Phase::Downloading { release: r, manual: true } => Some(Bar::Fetching(r)),
             Phase::Installing { .. } => Some(Bar::Restarting),
             Phase::Idle | Phase::Checking { .. } => None,
@@ -1189,13 +1190,13 @@ mod tests {
         u.tick(T0, 0);
         assert_eq!(u.bar(), None, "nothing is known yet");
         u.checked(T0 + 1, CheckOutcome::Found(release("0.1.1")));
-        assert_eq!(u.bar(), Some(Bar::Offer(&release("0.1.1"))));
+        assert_eq!(u.bar(), Some(Bar::Offer { release: &release("0.1.1"), here: false }));
         assert_eq!(u.install_asked(T0 + 2), vec![Step::Refresh], "not fetched twice");
         assert_eq!(u.bar(), Some(Bar::Fetching(&release("0.1.1"))));
         assert_eq!(u.downloaded(T0 + 3, Ok(file())), vec![Step::Save, Step::Install(release("0.1.1"), file()), Step::Refresh]);
         assert_eq!((u.bar(), u.failed()), (Some(Bar::Restarting), false));
         u.install_started(T0 + 4, false);
-        assert_eq!((u.bar(), u.failed()), (Some(Bar::Offer(&release("0.1.1"))), true), "it can be tried again");
+        assert_eq!((u.bar(), u.failed()), (Some(Bar::Offer { release: &release("0.1.1"), here: true }), true), "it can be tried again");
     }
 
     #[test]
@@ -1211,7 +1212,7 @@ mod tests {
             let again = u.auto_download(Some(now));
             assert_eq!(!again.is_empty(), n < MAX_DOWNLOAD_ATTEMPTS, "after {n}");
         }
-        assert_eq!(u.bar(), Some(Bar::Offer(&release("0.1.1"))), "the button stays");
+        assert_eq!(u.bar(), Some(Bar::Offer { release: &release("0.1.1"), here: false }), "the button stays");
         assert!(u.status(now).line.contains(text::INSTALL.s()), "and nothing is said to come on its own");
     }
 

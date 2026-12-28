@@ -1,75 +1,89 @@
-//! What the input window does once an update the person asked for is in, so that it is seen at a glance: light goes over the
-//! window, its edge shines in the accent and fades, and sparks fly up from the bar, where the words are
-//! ([`crate::footer::Renewal::Done`]). It goes by once. Where the system animates nothing the edge alone shines, for as long.
+//! What the input window does once an update the person asked for is in, so that it is seen at a glance: a light runs along
+//! the edge of the bar, from the words for it ([`crate::footer::Renewal::Done`]) to the other end, and the window's own edge
+//! shines in the accent and fades. It goes by once and lies over no text. Where the system animates nothing the edge alone
+//! shines, for as long.
 
-use std::f32::consts::TAU;
 use std::time::Duration;
 
-use gpui::{canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, size, AnyElement, Bounds, BoxShadow, Div, Hsla, Pixels, Window};
+use gpui::{canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, size, AnyElement, Bounds, BoxShadow, Div, Hsla};
 
 use crate::footer;
 use crate::theme::Theme;
 
 /// How long all of it takes, in seconds since the window showed it first.
-const LASTS: f32 = 2.4;
-/// When the light goes over the window, and how much of the window's width it is wide.
-const SWEEP: (f32, f32) = (0.10, 1.05);
-const BAND: f32 = 0.45;
-/// When the edge is at its brightest, and how far in it shines.
-const PEAK: f32 = 0.30;
-const DEEP: f32 = 34.0;
-const SPARKS: usize = 34;
-/// Where they come from in the bar: its middle from the window's left edge.
-const FROM: f32 = 96.0;
-/// What a spark is slowed by, in units a second for each second.
-const FALL: f32 = 420.0;
+const LASTS: f32 = 1.5;
+/// When the edge is at its brightest, how bright that is, and how bright it is where nothing moves.
+const PEAK: f32 = 0.24;
+const BRIGHT: f32 = 0.85;
+const STILL: f32 = 0.65;
+/// How far in it shines, and how much, on a light window and on a dark one.
+const DEEP: f32 = 8.0;
+const INSIDE: (f32, f32) = (0.18, 0.26);
+/// When the light runs, how long and how high it is.
+const RUNS: (f32, f32) = (0.12, 0.95);
+const LONG: f32 = 120.0;
+const HIGH: f32 = 1.5;
 const LOOK_AGAIN: Duration = Duration::from_millis(400);
 
-/// Until the next picture: at once while something moves, else now and then, so that the words go when their time is over.
+/// Until the next picture: at once while something moves, else now and then.
 pub(super) fn pace(at: f32, still: bool) -> Duration {
-    if at < LASTS && !still { Duration::ZERO } else { LOOK_AGAIN }
+    let goes = footer::TELLS - footer::FADES;
+    if (at < LASTS && !still) || at >= goes {
+        return Duration::ZERO;
+    }
+    // In time for the words to go.
+    Duration::from_secs_f32(goes - at).min(LOOK_AGAIN).max(Duration::from_millis(1))
 }
 
 /// How bright the edge is.
 fn shine(at: f32, still: bool) -> f32 {
     match at {
         _ if !(0.0..LASTS).contains(&at) => 0.0,
-        _ if still => 1.0,
-        _ if at < PEAK => at / PEAK,
-        _ => (1.0 - (at - PEAK) / (LASTS - PEAK)).powi(2),
+        _ if still => STILL,
+        _ if at < PEAK => BRIGHT * at / PEAK,
+        _ => BRIGHT * (1.0 - (at - PEAK) / (LASTS - PEAK)).powi(2),
     }
 }
 
-/// Where the middle of the light is, from 0 at the left edge to 1 at the right one, while it goes over the window.
-fn sweep(at: f32) -> Option<f32> {
-    let k = (at - SWEEP.0) / (SWEEP.1 - SWEEP.0);
-    // It comes from outside and goes out again, slower at its end.
-    (0.0..1.0).contains(&k).then(|| (1.0 - (1.0 - k) * (1.0 - k)) * (1.0 + BAND) - BAND / 2.0)
+/// Where the middle of the light is, from 0 at the left end of its way to 1 at the right one, while it runs.
+fn runs(at: f32) -> Option<f32> {
+    let k = (at - RUNS.0) / (RUNS.1 - RUNS.0);
+    (0.0..1.0).contains(&k).then_some(1.0 - (1.0 - k) * (1.0 - k))
 }
 
 fn whole() -> Div {
     div().absolute().top_0().left_0().size_full()
 }
 
-/// The light, which lies on the window's ground and under everything that is read.
+/// What the edge throws on the window's ground, under everything that is read.
 pub(super) fn under(at: f32, still: bool, t: &Theme, radius: f32) -> Option<AnyElement> {
     let bright = shine(at, still);
     if t.high_contrast || bright <= 0.0 {
         return None;
     }
+    let much = if t.dark { INSIDE.1 } else { INSIDE.0 };
+    let glow = BoxShadow::new(px(0.0), px(0.0), Hsla::from(t.selected_background).opacity(much * bright / BRIGHT)).blur_radius(px(DEEP)).inset();
+    Some(whole().rounded(px(radius)).shadow(vec![glow]).into_any_element())
+}
+
+/// The window's edge and the light, over everything else. Nothing in it takes the pointer.
+pub(super) fn over(at: f32, still: bool, t: &Theme, radius: f32) -> Option<AnyElement> {
+    let bright = shine(at, still);
+    if bright <= 0.0 {
+        return None;
+    }
     let accent = Hsla::from(t.selected_background);
-    let edge = whole().rounded(px(radius)).shadow(vec![BoxShadow::new(px(0.0), px(0.0), accent.opacity(0.75 * bright)).blur_radius(px(DEEP)).inset()]);
-    let light = sweep(at).filter(|_| !still).map(|middle| {
+    let edge = whole().rounded(px(radius)).border(px(HIGH)).border_color(accent.opacity(if t.high_contrast { 1.0 } else { bright }));
+    let light = runs(at).filter(|_| !still && !t.high_contrast).map(|along| {
         canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                let wide = bounds.size.width * (BAND / 2.0);
-                let middle = bounds.left() + bounds.size.width * middle;
-                let (none, full) = (accent.opacity(0.0), accent.opacity(0.42));
-                for (left, from, to) in [(middle - wide, none, full), (middle, full, none)] {
-                    let half = Bounds::new(point(left, bounds.top()), size(wide, bounds.size.height));
-                    // Its colours are those of the whole half, also where that is outside the window.
-                    window.paint_quad(fill(half, linear_gradient(90.0, linear_color_stop(from, 0.0), linear_color_stop(to, 1.0))));
+                let half = px(LONG / 2.0);
+                let middle = bounds.left() + half + (bounds.size.width - half * 2.0) * along;
+                let top = bounds.bottom() - px(footer::HEIGHT);
+                for (left, from, to) in [(middle - half, 0.0, 1.0), (middle, 1.0, 0.0)] {
+                    let piece = Bounds::new(point(left, top), size(half, px(HIGH)));
+                    window.paint_quad(fill(piece, linear_gradient(90.0, linear_color_stop(accent.opacity(from), 0.0), linear_color_stop(accent.opacity(to), 1.0))));
                 }
             },
         )
@@ -81,78 +95,35 @@ pub(super) fn under(at: f32, still: bool, t: &Theme, radius: f32) -> Option<AnyE
     Some(whole().child(edge).children(light).into_any_element())
 }
 
-/// One spark: where it is from where it began, how large, and how bright. `None` before it begins and after it is gone.
-fn spark(n: usize, at: f32) -> Option<(f32, f32, f32, f32)> {
-    let chance = |k: usize| (((n * 7 + k) as f32 * 127.1 + 3.7).sin() * 43_758.547).rem_euclid(1.0);
-    let (began, lives) = (0.05 + 0.35 * chance(0), 0.8 + 0.8 * chance(1));
-    let age = at - began;
-    if !(0.0..lives).contains(&age) {
-        return None;
-    }
-    // Up, and to the right more than to the left, where the window ends.
-    let (across, up) = (-90.0 + 420.0 * chance(2), 190.0 + 260.0 * chance(3));
-    let sway = 5.0 * (age * 5.0 + TAU * chance(4)).sin();
-    let faded = 1.0 - (age / lives).powi(2);
-    Some((across * age + sway, -up * age + FALL * age * age / 2.0, 2.0 + 3.5 * chance(5), faded))
-}
-
-/// The window's edge and the sparks, over everything else. Nothing in it takes the pointer.
-pub(super) fn over(at: f32, still: bool, t: &Theme, radius: f32) -> Option<AnyElement> {
-    let bright = shine(at, still);
-    if bright <= 0.0 {
-        return None;
-    }
-    let accent = Hsla::from(t.selected_background);
-    let edge = whole().rounded(px(radius)).border(px(1.5)).border_color(accent.opacity(if t.high_contrast { 1.0 } else { bright }));
-    let colours: [Hsla; 4] = [accent, gpui::rgb(0xffc53d).into(), gpui::rgb(0x3ddc97).into(), gpui::rgb(0xff6b9d).into()];
-    let sparks = (!still && !t.high_contrast).then(|| {
-        let paint = move |bounds: Bounds<Pixels>, window: &mut Window| {
-            let from = point(bounds.left() + px(FROM), bounds.bottom() - px(footer::HEIGHT / 2.0));
-            for n in 0..SPARKS {
-                let Some((x, y, side, seen)) = spark(n, at) else { continue };
-                let place = Bounds::centered_at(point(from.x + px(x), from.y + px(y)), size(px(side), px(side)));
-                window.paint_quad(fill(place, colours[n % colours.len()].opacity(seen)).corner_radii(px(side / 2.0)));
-            }
-        };
-        canvas(|_, _, _| (), move |bounds, _, window, _| paint(bounds, window)).absolute().top_0().left_0().size_full()
-    });
-    Some(whole().child(edge).children(sparks).into_any_element())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn it_goes_by_once_and_leaves_nothing() {
-        let times = || (0..400).map(|k| k as f32 / 100.0);
-        assert!(times().any(|at| shine(at, false) > 0.99) && times().any(|at| sweep(at).is_some()));
-        for at in times().filter(|at| *at >= LASTS) {
-            assert_eq!((shine(at, false), shine(at, true), sweep(at)), (0.0, 0.0, None), "{at}");
-            assert!((0..SPARKS).all(|n| spark(n, at).is_none()), "{at}");
-            assert!(!pace(at, false).is_zero(), "no picture after another once nothing moves");
-        }
-        assert!(pace(0.5, false).is_zero());
+    fn it_goes_by_once_and_then_the_words_are_looked_after() {
+        assert_eq!(pace(0.0, false), Duration::ZERO);
+        assert_eq!(pace(LASTS, false), LOOK_AGAIN);
+        assert_eq!(pace(0.0, true), LOOK_AGAIN, "nothing moves");
+        let goes = footer::TELLS - footer::FADES;
+        assert!(pace(goes - 0.1, false) <= Duration::from_millis(101), "in time for the words to go");
+        assert_eq!(pace(goes, false), Duration::ZERO);
+        assert_eq!((shine(LASTS, false), shine(LASTS, true), shine(-1.0, false)), (0.0, 0.0, 0.0));
     }
 
     #[test]
-    fn where_nothing_is_animated_nothing_moves() {
-        assert!((0..24).all(|k| shine(k as f32 / 10.0, true) == 1.0));
-        assert!(!pace(0.5, true).is_zero());
+    fn the_edge_comes_fast_and_goes_slowly() {
+        assert_eq!(shine(PEAK, false), BRIGHT);
+        assert!(shine(PEAK / 2.0, false) < BRIGHT);
+        let after: Vec<f32> = (0..10).map(|k| shine(PEAK + k as f32 * 0.12, false)).collect();
+        assert!(after.windows(2).all(|w| w[1] < w[0]), "{after:?}");
+        assert_eq!(shine(1.0, true), STILL);
     }
 
     #[test]
-    fn the_light_goes_all_the_way_over() {
-        let way: Vec<f32> = (0..200).filter_map(|k| sweep(k as f32 / 100.0)).collect();
-        assert!(way.is_sorted());
-        assert!(way[0] < -0.1 && way[way.len() - 1] > 1.1, "from outside to outside: {way:?}");
-    }
-
-    #[test]
-    fn the_sparks_go_up_first() {
-        for n in 0..SPARKS {
-            let first = (0..100).find_map(|k| spark(n, k as f32 / 50.0).filter(|s| s.1 < -1.0));
-            assert!(first.is_some_and(|(_, _, side, seen)| (2.0..=5.5).contains(&side) && (0.0..=1.0).contains(&seen)), "{n}");
-        }
+    fn the_light_runs_one_way_and_within_the_time() {
+        let way: Vec<f32> = (0..=100).filter_map(|k| runs(k as f32 * 0.01)).collect();
+        assert!(way.len() > 70 && way.windows(2).all(|w| w[1] > w[0]));
+        assert!(way.iter().all(|k| (0.0..=1.0).contains(k)));
+        assert_eq!((runs(0.0), runs(LASTS)), (None, None));
     }
 }

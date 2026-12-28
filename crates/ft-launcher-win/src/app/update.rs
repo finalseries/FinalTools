@@ -809,12 +809,12 @@ pub(super) fn bar() -> Option<Program> {
         let state = l.try_borrow().ok()?;
         let live = state.as_ref()?;
         Some(match live.updater.bar()? {
-            Bar::Offer(r) => Program::Offer(r.version.to_string()),
+            Bar::Offer { release, here } => Program::Offer { version: release.version.to_string(), size: if here { 0 } else { release.size } },
             Bar::Fetching(r) => {
                 // As much as is in the file so far; the whole is not here before it is checked.
                 let part = installer::folder(&live.data_dir).join(format!("{}{}", r.file, installer::PART));
                 let here = std::fs::metadata(part).map_or(0, |m| m.len());
-                Program::Fetching((here.saturating_mul(100) / r.size.max(1)).min(99) as u8)
+                Program::Fetching { here: here.min(r.size), all: r.size }
             }
             Bar::Restarting => Program::Restarting,
         })

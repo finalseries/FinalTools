@@ -227,6 +227,8 @@ const GLIDE_TIMER: usize = 10;
 const HOLD_TIMER: usize = 11;
 /// Another window has the activation, and a plug-in's panel is open ([`away`]).
 const AWAY_TIMER: usize = 12;
+/// The input window came up by itself to say that an update is in, and goes again if nobody takes it ([`renew`]).
+const TOLD_TIMER: usize = 13;
 
 pub struct Options {
     pub data_dir: PathBuf,
@@ -889,7 +891,7 @@ pub fn run(opts: Options) -> i32 {
     if shows {
         renew::came(ft_update_core::text::updated_to(opts.update.version));
     }
-    for (what, wanted) in [(instance::FOR_CAPTURE, opts.capture), (instance::FOR_SUMMON, shows && !opts.capture)] {
+    for (what, wanted) in [(instance::FOR_CAPTURE, opts.capture), (instance::FOR_UPDATED, shows && !opts.capture)] {
         // SAFETY: posting a number to our own window.
         if wanted && unsafe { PostMessageW(Some(h.hwnd), WM_SECOND_INSTANCE, WPARAM(what), LPARAM(0)) }.is_err() {
             log("start: the request could not be posted");
@@ -1716,7 +1718,8 @@ fn apply_surface(effect: surface::Effect<HWND>, at: Option<PlaceInput>, extensio
 /// `WM_SECOND_INSTANCE`, both posted), on the clock the copy's update message carries.
 fn bring_in_then(event: Event) {
     let summons = matches!(event, Event::Hotkey { .. } | Event::SecondInstance { .. });
-    let tap = with(|a| (summons && a.session.may_bring_in()).then(|| a.tap.clone())).flatten();
+    // The window that comes up by itself takes nothing that was copied: that is for a summon of the person's.
+    let tap = with(|a| (summons && !gui::is_quiet() && a.session.may_bring_in()).then(|| a.tap.clone())).flatten();
     let summon = gui::message_time();
     if let Some(offered) = tap.and_then(|t| t.take(summon)) {
         let content = match offered.content {
@@ -2791,6 +2794,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             shot_settings::asked_by_system();
             Some(LRESULT(0))
         }
+        WM_SECOND_INSTANCE if wp.0 == instance::FOR_UPDATED => {
+            renew::come_up();
+            Some(LRESULT(0))
+        }
         WM_SECOND_INSTANCE => {
             if summon_refused_by_dialog("a second start") {
                 return Some(LRESULT(0));
@@ -2860,6 +2867,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_TIMER if wp.0 == AWAY_TIMER => {
             away::look();
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == TOLD_TIMER => {
+            renew::look();
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == FRONT_READ_TIMER => {

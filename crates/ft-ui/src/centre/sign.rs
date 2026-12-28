@@ -23,8 +23,8 @@ pub enum Sign {
 }
 
 /// The signs are drawn on a square of this side, with a line this wide.
-const GRID: f32 = 16.0;
-const WEIGHT: f32 = 1.6;
+pub(crate) const GRID: f32 = 16.0;
+pub(crate) const WEIGHT: f32 = 1.6;
 /// The radius of [`Sign::Renew`]'s circle, how far each of its arrows goes round, and how long an arrow's barbs are.
 const ROUND: f32 = 5.6;
 const SWEEP: f32 = 132.0;
@@ -32,7 +32,7 @@ const BARB: f32 = 3.1;
 /// The ring's radius, how much of it goes round, and how long once round takes.
 const RING: f32 = 6.2;
 const PART: f32 = 100.0;
-const TURN: Duration = Duration::from_millis(900);
+pub(crate) const TURN: Duration = Duration::from_millis(900);
 /// How long the pointer rests before the label comes up, and how long that takes.
 const RESTS: Duration = Duration::from_millis(350);
 const COMES: Duration = Duration::from_millis(140);
@@ -42,7 +42,7 @@ const OVER: f32 = 4.0;
 const ASIDE: f32 = 8.0;
 
 /// Lines drawn together, each through its points.
-type Lines = Vec<Vec<(f32, f32)>>;
+pub(crate) type Lines = Vec<Vec<(f32, f32)>>;
 
 /// The place `degrees` round the grid's middle, clockwise from its right.
 fn on_circle(radius: f32, degrees: f32) -> (f32, f32) {
@@ -51,13 +51,13 @@ fn on_circle(radius: f32, degrees: f32) -> (f32, f32) {
 }
 
 /// A part of a circle, in lines too short to be seen as such.
-fn arc(radius: f32, from: f32, sweep: f32) -> Vec<(f32, f32)> {
+pub(crate) fn arc(radius: f32, from: f32, sweep: f32) -> Vec<(f32, f32)> {
     let steps = (sweep / 6.0).ceil() as usize;
     (0..=steps).map(|k| on_circle(radius, from + sweep * k as f32 / steps as f32)).collect()
 }
 
 /// One arrow of [`Sign::Renew`], `turned` degrees round.
-fn arrow_round(turned: f32) -> Lines {
+pub(crate) fn arrow_round(turned: f32) -> Lines {
     let from = 204.0 + turned;
     let end = from + SWEEP;
     let tip = on_circle(ROUND, end);
@@ -69,10 +69,10 @@ fn arrow_round(turned: f32) -> Lines {
     vec![arc(ROUND, from, SWEEP), vec![barb(-50.0), tip, barb(38.0)]]
 }
 
-/// Draws `lines` of the grid on the square of `side` units at `origin`.
-fn stroke(lines: Lines, origin: Point<Pixels>, side: f32, colour: Hsla, window: &mut Window) {
+/// Draws `lines` of the grid, `weight` wide on it, on the square of `side` units at `origin`.
+pub(crate) fn stroke(lines: Lines, weight: f32, origin: Point<Pixels>, side: f32, colour: Hsla, window: &mut Window) {
     let scale = side / GRID;
-    let style = StrokeOptions { line_width: WEIGHT * scale, line_cap: LineCap::Round, line_join: LineJoin::Round, ..StrokeOptions::default() };
+    let style = StrokeOptions { line_width: weight * scale, line_cap: LineCap::Round, line_join: LineJoin::Round, ..StrokeOptions::default() };
     let mut path = PathBuilder::default().with_style(PathStyle::Stroke(style));
     for line in lines {
         for (k, (x, y)) in line.into_iter().enumerate() {
@@ -91,9 +91,9 @@ impl Sign {
         let track = t.blank;
         let ring = move |gone: f32| {
             canvas(|_, _, _| (), move |bounds, _, window, _| {
-                stroke(vec![arc(RING, 0.0, 360.0)], bounds.origin, side, track, window);
+                stroke(vec![arc(RING, 0.0, 360.0)], WEIGHT, bounds.origin, side, track, window);
                 let colour = window.text_style().color;
-                stroke(vec![arc(RING, gone * 360.0 - 90.0, PART)], bounds.origin, side, colour, window);
+                stroke(vec![arc(RING, gone * 360.0 - 90.0, PART)], WEIGHT, bounds.origin, side, colour, window);
             })
             .size(px(side))
         };
@@ -104,7 +104,7 @@ impl Sign {
         };
         canvas(|_, _, _| (), move |bounds, _, window, _| {
             let colour = window.text_style().color;
-            stroke(lines, bounds.origin, side, colour, window);
+            stroke(lines, WEIGHT, bounds.origin, side, colour, window);
         })
         .size(px(side))
         .into_any_element()
@@ -144,7 +144,7 @@ impl Render for Tip {
 /// Says what the button it lies in does once the pointer rests on it. It goes by its label, so one that does another thing
 /// from now on does not keep the label it had.
 #[derive(IntoElement)]
-struct Told(SharedString);
+pub(crate) struct Told(pub(crate) SharedString);
 
 impl RenderOnce for Told {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {

@@ -1,14 +1,83 @@
-//! 全部更新 on 我的插件 (`docs/08-plugins/store.md`, section 5): the updates that need no answer of the person's own, one
-//! after another through the store's own checked path. One that fails holds up no other, and what came of them all is
-//! said once, at the end.
+//! 全部更新 on 我的插件 (`docs/08-plugins/store.md`, section 5): the updates that need no answer of the person's own. Their
+//! packages are fetched and checked side by side ([`Ahead`]); they are put in place one after another through the store's
+//! own path, the smallest first. One that fails holds up no other, and what came of them all is said once, at the end.
 
 use ft_plugin_store::auto::update_of;
 
 use super::*;
+use crate::app::renew;
+
+/// How many packages come at once: the step's own, and those fetched ahead of it.
+const AT_ONCE: usize = 4;
+
+type Fetched = Result<Box<Package>, String>;
+
+/// The packages of all of them, fetched side by side, each until the step that installs it takes it.
+pub(super) struct Ahead {
+    releases: String,
+    agent: String,
+    /// What no thread has begun, and what is here.
+    state: Mutex<(VecDeque<Entry>, HashMap<String, Fetched>)>,
+    came: Condvar,
+    /// Bytes: of the packages that are here, and of those on their way.
+    here: AtomicU64,
+    all: u64,
+    stop: AtomicBool,
+}
+
+impl Ahead {
+    fn state(&self) -> std::sync::MutexGuard<'_, (VecDeque<Entry>, HashMap<String, Fetched>)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn fetch(&self, entry: &Entry) -> Fetched {
+        let mine = AtomicU64::new(0);
+        let count = |n: usize| {
+            mine.fetch_add(n as u64, Ordering::SeqCst);
+            self.here.fetch_add(n as u64, Ordering::SeqCst);
+        };
+        let get = |url: &str, limit: usize| counted_get(url, &self.agent, limit, &self.releases, &self.stop, &count);
+        let result = fetch_package(&get, entry).map(Box::new);
+        // One that did not come is over too.
+        self.here.fetch_add(entry.size.saturating_sub(mine.load(Ordering::SeqCst)), Ordering::SeqCst);
+        result
+    }
+
+    /// One of the threads: the next that nobody has begun, until there is none.
+    fn work(&self) {
+        loop {
+            let Some(entry) = self.state().0.pop_front() else { return };
+            let result = self.fetch(&entry);
+            self.state().1.insert(entry.id, result);
+            self.came.notify_all();
+        }
+    }
+
+    /// The package of `entry`, on the thread of the step that installs it: fetched here if no other thread has begun it.
+    pub(super) fn take(&self, entry: &Entry) -> Fetched {
+        let mut state = self.state();
+        if let Some(at) = state.0.iter().position(|e| e.id == entry.id) {
+            state.0.remove(at);
+            drop(state);
+            return self.fetch(entry);
+        }
+        loop {
+            if let Some(result) = state.1.remove(&entry.id) {
+                return result;
+            }
+            if self.stop.load(Ordering::SeqCst) {
+                return Err(text::DOWNLOAD_FAILED.to_string());
+            }
+            state = self.came.wait_timeout(state, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Together {
-    /// Still to be fetched, as the list had them when the button was pressed.
+    ahead: Option<Arc<Ahead>>,
+    threads: Vec<JoinHandle<()>>,
+    /// Still to be put in place, as the list had them when the button was pressed.
     left: VecDeque<Entry>,
     now: Option<Entry>,
     /// 允许连接插件商店 was turned off: none after the one under way.
@@ -26,6 +95,8 @@ pub(super) struct Together {
 
 struct Ended {
     done: Vec<(String, Version)>,
+    /// Of all their packages.
+    bytes: u64,
     /// What is said of those that failed.
     failed: Option<String>,
 }
@@ -37,13 +108,54 @@ impl Together {
     }
 
     /// The one under way: the how-manieth of how many.
-    pub(super) fn at(&self) -> Option<(usize, usize)> {
+    fn at(&self) -> Option<(usize, usize)> {
         (self.of > 0).then(|| (self.of - self.left.len(), self.of))
     }
 
-    /// 允许连接插件商店 was turned off.
+    /// How many they are, and how much of all their packages is here.
+    pub(super) fn under_way(&self) -> Option<renew::Plugins> {
+        let ahead = self.ahead.as_ref().filter(|_| self.of > 0)?;
+        Some(renew::Plugins { count: self.of, here: ahead.here.load(Ordering::SeqCst).min(ahead.all), all: ahead.all })
+    }
+
+    /// Where the package of `entry` comes from, when it is the one of them whose turn it is.
+    pub(super) fn ahead(&self, entry: &Entry) -> Option<Arc<Ahead>> {
+        self.ahead.clone().filter(|_| self.now.as_ref() == Some(entry))
+    }
+
+    /// 允许连接插件商店 was turned off, or the program ends.
     pub(super) fn stop(&mut self) {
         self.stopped = true;
+        if let Some(ahead) = &self.ahead {
+            ahead.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The threads, for the exit to wait for.
+    pub(super) fn workers(&mut self) -> Vec<JoinHandle<()>> {
+        std::mem::take(&mut self.threads)
+    }
+
+    /// Has the packages of `left` fetched.
+    fn fetch_all(&mut self, releases: String, agent: String) {
+        let ahead = Arc::new(Ahead {
+            releases,
+            agent,
+            state: Mutex::new((self.left.clone(), HashMap::new())),
+            came: Condvar::new(),
+            here: AtomicU64::new(0),
+            all: self.left.iter().map(|e| e.size).sum(),
+            stop: AtomicBool::new(false),
+        });
+        // The step's own thread fetches too; where one of these cannot start, it fetches what is left.
+        for _ in 1..self.left.len().min(AT_ONCE) {
+            let of = ahead.clone();
+            match std::thread::Builder::new().name("ft-plugins-ahead".into()).spawn(move || of.work()) {
+                Ok(thread) => self.threads.push(thread),
+                Err(e) => log(&format!("plugins: a thread for packages could not start ({e})")),
+            }
+        }
+        self.ahead = Some(ahead);
     }
 }
 
@@ -62,7 +174,10 @@ pub(super) fn start() {
         if let Err(why) = may_connect(l) {
             return l.say(why);
         }
-        let left: VecDeque<Entry> = updates(l).into_iter().cloned().collect();
+        let mut left: Vec<Entry> = updates(l).into_iter().cloned().collect();
+        // Most often in the order they come, so that none waits here for a larger one.
+        left.sort_by_key(|e| e.size);
+        let left = VecDeque::from(left);
         let (loaded, broken) = installed_now(l);
         let waiting = loaded.into_iter().filter_map(|p| p.update).chain(broken.into_iter().filter(|b| b.outdated).filter_map(|b| b.entry).filter(Entry::runnable));
         let apart: Vec<String> = waiting.filter(|e| !left.contains(e)).map(|e| e.name).collect();
@@ -72,6 +187,9 @@ pub(super) fn start() {
         }
         l.outcome = None;
         l.together = Together { of: left.len(), left, apart, ..Together::default() };
+        if let Some(releases) = l.releases.clone() {
+            l.together.fetch_all(releases, l.user_agent.clone());
+        }
     });
     go_on();
 }
@@ -92,7 +210,7 @@ pub(super) fn go_on() {
         start_install(&id, version);
     }
     if let Some(all) = with_live(|l| l.together.ended.take()).flatten() {
-        crate::app::renew::plugins_came(&all.done, all.failed.as_deref());
+        renew::plugins_came(&all.done, all.bytes, all.failed.as_deref());
     }
 }
 
@@ -124,7 +242,7 @@ fn next(l: &mut Live) -> Option<(String, Version)> {
     let all = std::mem::take(&mut l.together);
     l.outcome = Some(LastStep { plugin: None, ok: all.failed.is_empty(), text: text::updated_all(&all.done, &all.failed, &all.apart) });
     let failed = (!all.failed.is_empty()).then(|| text::updated_all(&[], &all.failed, &[]));
-    l.together.ended = Some(Ended { done: all.done, failed });
+    l.together.ended = Some(Ended { done: all.done, bytes: all.ahead.as_ref().map_or(0, |a| a.all), failed });
     None
 }
 
@@ -172,7 +290,6 @@ mod tests {
 
     #[test]
     fn a_press_in_the_input_windows_bar_is_told_there_once_they_are_in() {
-        use crate::app::renew;
         let (data, asked) = begin("together-bar");
         act(PluginsAct::Refresh);
         assert_eq!(offered(), 0, "not while a step is under way");
@@ -180,11 +297,54 @@ mod tests {
         assert_eq!((offered(), under_way()), (1, None));
         renew::pressed();
         renew::pressed();
-        assert_eq!((offered(), under_way()), (0, Some((1, 1))));
+        assert_eq!((offered(), under_way().map(|p| p.count)), (0, Some(1)));
         assert_eq!(renew::told(true, Instant::now()), None, "not before it is in");
         wait_and_drain();
         assert_eq!((version_of("echo").as_str(), offered(), under_way(), asked().len()), ("0.2.0", 0, None, 3));
         assert_eq!(renew::told(true, Instant::now()).map(|(says, _)| says).as_deref(), Some("「Echo」已更新到 0.2.0"));
+        assert_eq!(renew::told(true, Instant::now() + Duration::from_secs(60)), None, "and not for long: nothing of it is left to the next test on this thread");
+        over(&data);
+    }
+
+    /// The server answers none before all four are asked for: one after another they would never come.
+    #[test]
+    fn the_packages_are_fetched_side_by_side() {
+        use std::io::{BufRead, BufReader, Write};
+        let (data, _) = begin("together-ahead");
+        act(PluginsAct::Refresh);
+        wait_and_drain();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let releases = format!("http://127.0.0.1:{}/r", server.local_addr().unwrap().port());
+        let one = with_live(|l| l.index.as_ref().unwrap().plugins[0].clone()).unwrap();
+        let left: VecDeque<Entry> = (0..AT_ONCE).map(|n| Entry { id: format!("p{n}"), url: format!("{releases}/p{n}"), size: 4, ..one.clone() }).collect();
+        let answers = std::thread::spawn(move || {
+            let all: Vec<_> = (0..AT_ONCE)
+                .map(|_| {
+                    let mut stream = BufReader::new(server.accept().unwrap().0);
+                    let mut line = String::new();
+                    while stream.read_line(&mut line).unwrap() > 2 {
+                        line.clear();
+                    }
+                    stream.into_inner()
+                })
+                .collect();
+            for mut stream in all {
+                stream.write_all(b"HTTP/1.1 200 X\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope").unwrap();
+            }
+        });
+        let mut all = Together { of: left.len(), left: left.clone(), ..Together::default() };
+        all.fetch_all(releases, "FinalTools/0.0.0-test".into());
+        assert_eq!(all.under_way().map(|p| (p.count, p.all)), Some((4, 16)));
+        for entry in &left {
+            all.now = Some(entry.clone());
+            // Checked as ever: these are not the files the index names.
+            assert_eq!(all.ahead(entry).unwrap().take(entry).err().as_deref(), Some(text::HASH_FAILED.s()));
+            assert!(all.ahead(&Entry { size: 5, ..entry.clone() }).is_none(), "only the one whose turn it is");
+        }
+        answers.join().unwrap();
+        assert_eq!(all.under_way().map(|p| p.here), Some(16));
+        all.stop();
+        all.workers().into_iter().for_each(|w| w.join().unwrap());
         over(&data);
     }
 
@@ -196,7 +356,7 @@ mod tests {
         act(PluginsAct::UpdateAll);
         wait_and_drain();
         assert_eq!(version_of("echo"), "0.2.0");
-        assert_eq!(crate::app::renew::told(true, Instant::now()), None);
+        assert_eq!(renew::told(true, Instant::now()), None);
         over(&data);
     }
 
@@ -235,7 +395,7 @@ mod tests {
         install_package(&package::read(&package(&Manifest { id: "before".into(), version: "0.2.0".into(), ..manifest() })).unwrap(), "Before");
         wait_and_drain();
         assert_eq!((version_of("before").as_str(), version_of("echo").as_str(), at_work()), ("0.2.0", "0.1.0", false));
-        assert!(asked().len() <= 1);
+        assert!(asked().len() <= 2, "both may have been on their way");
         assert_eq!(line(), text::updated_all(&[], &[("Before".into(), text::DOWNLOAD_STOPPED.into()), ("Echo".into(), text::DOWNLOAD_STOPPED.into())], &[]));
         assert!(!current().unwrap().outcome.unwrap().ok);
         over(&data);

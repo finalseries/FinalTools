@@ -75,8 +75,6 @@ const LOGO_MIN_FIELD: f32 = 10.0 * FIELD_FONT;
 const NAME_FONT: f32 = 14.0;
 const SMALL_FONT: f32 = 12.0;
 const GLYPH_SIZE: f32 = 17.0;
-/// How often the bar looks how much of an update is here.
-const RENEWAL_PACE: std::time::Duration = std::time::Duration::from_millis(250);
 /// What the empty box says while it is the launcher's own; an open plug-in's box says nothing.
 const PLACEHOLDER: Text = Text::new("搜索应用和动作", "Search apps and actions");
 
@@ -1409,7 +1407,7 @@ impl Render for InputWindow {
             (None, None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref(), widest.min(spare).max(0.0))),
         };
         let moving = gauges.iter().filter_map(|g| glow::pace(g.glow, scene.still)).chain(scene.panel.as_ref().and_then(|p| glows(&p.tree.root, scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.sound_pace(scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.talk_pace(scene.still)));
-        let moving = moving.chain(scene.fresh.map(|at| fresh::pace(at, scene.still))).chain(matches!(scene.footer.renewal, Some(footer::Renewal::Under { .. })).then_some(RENEWAL_PACE)).min();
+        let moving = moving.chain(scene.fresh.map(|at| fresh::pace(at, scene.still))).chain(scene.footer.renewal.as_ref().and_then(footer::pace)).min();
         if moving == Some(std::time::Duration::ZERO) {
             window.request_animation_frame();
         } else if let Some(after) = moving {
@@ -1580,7 +1578,7 @@ impl Render for InputWindow {
         let footer_host = self.host.clone();
         let radius = glass::window_radius(self.shared.rounded.get());
         let renew_host = self.host.clone();
-        let bottom = footer::draw(&scene.footer, right, &t, scale, radius, move || footer_host.event(InputEvent::FooterMenu), move || renew_host.event(InputEvent::RenewClicked))
+        let bottom = footer::draw(&scene.footer, right, &t, scale, radius, scene.still, (move || footer_host.event(InputEvent::FooterMenu), move || renew_host.event(InputEvent::RenewClicked)))
             // A press on the bar beside the panel's open menu closes that and does nothing else.
             .children(menu_open.then(|| self.panel.beside_menu(cx)).flatten());
 
@@ -4728,9 +4726,11 @@ mod tests {
         let mark = |cx: &mut TestAppContext, id: &'static str| gpui::VisualTestContext::from_window(window, cx).debug_bounds(id);
         assert!(mark(cx, "ft-footer-renewal").is_none());
         for (renewal, told) in [
-            (footer::Renewal::Offer { what: "0.14.0".into() }, vec![InputEvent::RenewClicked]),
-            (footer::Renewal::Under { says: "正在下载更新 40%".into(), part: 40 }, vec![]),
-            (footer::Renewal::Done { says: "已更新到 0.14.0".into() }, vec![]),
+            (footer::Renewal::Offer { verb: "更新并重启".into(), what: "0.14.0 + 2 个插件".into(), restarts: true }, vec![InputEvent::RenewClicked]),
+            (footer::Renewal::Failed { says: "更新失败".into(), verb: "重试".into(), why: "下载失败".into() }, vec![InputEvent::RenewClicked]),
+            (footer::Renewal::Under { says: "正在重启…".into(), part: None }, vec![]),
+            (footer::Renewal::Under { says: "下载更新".into(), part: Some(0.4) }, vec![]),
+            (footer::Renewal::Done { says: "已更新到 0.14.0".into(), at: 0.2 }, vec![]),
         ] {
             host.0.borrow_mut().footer.renewal = Some(renewal);
             redraw(cx, &view, window);

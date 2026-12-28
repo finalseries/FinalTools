@@ -27,7 +27,7 @@ use crate::theme::{Theme, GLYPH_FONT, UI_FONT};
 
 mod roster;
 mod shop;
-mod sign;
+pub(crate) mod sign;
 
 pub use roster::{Entering, KeyRow, Member, PickRow, Roster, RosterLine, Token};
 pub use shop::{Act, Block, Fact, Hero, Sheet, Shot, Strip, Ware, SHEET};
