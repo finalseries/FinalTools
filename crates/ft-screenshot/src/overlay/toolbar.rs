@@ -283,6 +283,8 @@ pub(crate) struct Bar {
     row: Row,
     /// The second row is above the main one.
     above: bool,
+    /// The bar of the recording, which nothing of this may cover.
+    pub avoid: Option<DesktopRect>,
     pub sub: Option<Sub>,
     pub palette: bool,
     pub hover: Option<Button>,
@@ -326,21 +328,30 @@ impl Bar {
         self
     }
 
-    /// A pane beside `of`, on the side that is asked for if it fits there.
+    /// A pane beside `of`, on the side that is asked for if it fits there. If it
+    /// fits on neither, it goes to the other side of what is to be avoided.
     fn beside(self, of: DesktopRect, left: i32, (w, h): (i32, i32), above: bool) -> DesktopRect {
         let screen = self.monitor.rect;
         let gap = self.px(GAP);
         let (over, under) = (of.top - gap - h, of.bottom + gap);
-        let fits = |top: i32| top >= screen.top && top + h <= screen.bottom;
-        let order = if above { [over, under] } else { [under, over] };
-        let top = order.into_iter().find(|&t| fits(t)).unwrap_or(order[0]);
-        let r = DesktopRect {
-            left,
-            top,
-            right: left + w,
-            bottom: top + h,
+        let placed = |top: i32| {
+            let r = DesktopRect {
+                left,
+                top,
+                right: left + w,
+                bottom: top + h,
+            };
+            inside(r, screen)
         };
-        inside(r, screen)
+        let fits = |top: &i32| {
+            let r = placed(*top);
+            let mut taken = self.avoid.into_iter().chain([of]);
+            r.top == *top && taken.all(|taken| r.intersection(taken).is_none())
+        };
+        let order = if above { [over, under] } else { [under, over] };
+        let past = self.avoid.map(|r| [r.top - gap - h, r.bottom + gap]);
+        let mut tops = order.into_iter().chain(past.into_iter().flatten());
+        placed(tops.find(fits).unwrap_or(order[0]))
     }
 
     fn sub_rect(self) -> Option<DesktopRect> {
@@ -350,7 +361,7 @@ impl Bar {
     }
 
     /// Both rows together.
-    fn rows(self) -> DesktopRect {
+    pub fn rows(self) -> DesktopRect {
         self.sub_rect().map_or(self.rect, |s| DesktopRect {
             left: self.rect.left.min(s.left),
             top: self.rect.top.min(s.top),
@@ -401,6 +412,12 @@ impl Bar {
         [self.palette_rect(), self.sub_rect(), Some(self.rect)]
             .into_iter()
             .flatten()
+    }
+
+    /// The panes and the name of a button.
+    #[cfg(test)]
+    pub fn plates_at(self) -> Vec<DesktopRect> {
+        self.panes().chain(self.tip().map(|(_, r)| r)).collect()
     }
 
     /// Everything that is painted, with the shadows.
@@ -543,8 +560,16 @@ fn fitting(monitor: Monitor, row: Row) -> u32 {
         .max(1)
 }
 
-/// The bar beside a region that is filmed, clear of the bar that is there
-/// already. In the region only if there is no room beside it (SC-REQ-1111).
+/// What the bar needs next to the one of the recording, with the second row and
+/// the gaps before both.
+pub(crate) fn room_for_film(monitor: Monitor) -> i32 {
+    let dpi = fitting(monitor, Row::Film);
+    at(dpi, GAP) + at(dpi, MAIN) + at(dpi, GAP) + at(dpi, SUB)
+}
+
+/// The bar for a region that is filmed, next to the bar of the recording,
+/// `other`. In the region only if there is no room beside it (SC-REQ-1111), or
+/// if the user has put the other one there.
 pub(crate) fn for_film(monitor: Monitor, region: DesktopRect, other: DesktopRect) -> Bar {
     let row = Row::Film;
     let dpi = fitting(monitor, row);
@@ -552,7 +577,7 @@ pub(crate) fn for_film(monitor: Monitor, region: DesktopRect, other: DesktopRect
     let (w, main) = (at(dpi, width(main_row(row))), at(dpi, MAIN));
     // With the second row, which can be on either side.
     let h = main + gap + at(dpi, SUB);
-    let left = region.left.midpoint(region.right) - w / 2;
+    let left = other.left.midpoint(other.right) - w / 2;
     let left = left.min(screen.right - w).max(screen.left);
     let placed = |top: i32| DesktopRect {
         left,
@@ -560,27 +585,33 @@ pub(crate) fn for_film(monitor: Monitor, region: DesktopRect, other: DesktopRect
         right: left + w,
         bottom: top + h,
     };
-    let below = region.bottom.max(other.bottom);
-    let over = region.top.min(other.top);
     let edge = 2 * gap;
-    let tops = [
-        // The nearer ones first.
-        region.bottom + gap,
-        region.top - gap - h,
-        below + gap,
-        over - gap - h,
-        region.top + edge,
-        other.top - gap - h,
-        other.bottom + gap,
-        region.bottom - edge - h,
-    ];
+    let (over, under) = (other.top - gap - h, other.bottom + gap);
+    let middle = |r: DesktopRect| r.top.midpoint(r.bottom);
+    let apart = other.intersection(region).is_none();
+    // Away from the region, or to its middle if the other one is in it.
+    let next = if (middle(other) < middle(region)) == apart {
+        [over, under]
+    } else {
+        [under, over]
+    };
+    let clear = |r: &DesktopRect| !apart || r.intersection(region).is_none();
     let fits = |r: &DesktopRect| {
         r.intersection(screen) == Some(*r) && r.intersection(grown(other, gap / 2)).is_none()
     };
-    let r = tops.map(placed).into_iter().find(fits);
+    let beside = [next[0], next[1], region.bottom + gap, region.top - gap - h];
+    let within = [
+        next[0],
+        next[1],
+        region.top + edge,
+        region.bottom - edge - h,
+    ];
+    let mut all = beside.map(placed).into_iter().filter(clear);
+    let r = all.find(fits);
+    let r = r.or_else(|| within.map(placed).into_iter().find(fits));
     let r = r.unwrap_or(placed(screen.top));
-    // The second row is on the far side of the region.
-    let above = r.bottom <= region.top;
+    // The second row is on the far side of the other bar.
+    let above = r.bottom <= other.top;
     let top = if above { r.bottom - main } else { r.top };
     Bar {
         rect: DesktopRect {
@@ -592,6 +623,7 @@ pub(crate) fn for_film(monitor: Monitor, region: DesktopRect, other: DesktopRect
         dpi,
         row,
         above,
+        avoid: Some(other),
         sub: None,
         palette: false,
         hover: None,
@@ -718,6 +750,7 @@ pub(super) fn for_purpose(
         dpi,
         row,
         above,
+        avoid: None,
         sub: None,
         palette: false,
         hover: None,

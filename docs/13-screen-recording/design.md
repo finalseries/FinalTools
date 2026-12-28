@@ -83,6 +83,9 @@ The helper records, not the host, as for all pictures. The film goes from the th
 - **The keyboard** stays with the program in front. Only the box for a text takes it, and gives it back.
 - **The marks of a screenshot go along with everything that was done to them**, so that can still be undone. Where Windows can
   not leave a window out of what is read there is no annotating, and with marks **录屏** on the capture bar is off.
+- **The two bars are together.** The tools are next to the bar of the recording, on the side away from the region. If there is
+  room for both only above the region, the bar of the recording is there from the start. When the user moves it, the tools go
+  along, until they are put elsewhere by themselves. The palette and the names of the buttons keep clear of the other bar.
 - **What types a character is not shown** unless all keys are. Whether Ctrl and Alt, or AltGr, type one is asked of the keyboard
   layout of the program in front, and the numbers of the keypad with Alt count as typing as well. A key with Shift alone is
   neither a shortcut nor a single key, so `Shift + Tab` is not shown (SC-REQ-1130).

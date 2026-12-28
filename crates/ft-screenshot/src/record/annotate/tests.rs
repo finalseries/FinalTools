@@ -304,6 +304,11 @@ fn the_bar_leaves_the_other_one_free() {
         (screen(1280, 720, 96), screen(1280, 720, 96).rect),
         (screen(1920, 1080, 192), screen(1920, 1080, 192).rect),
     ] {
+        // Below or above it, next to the other one if there is room for both.
+        let near = |bar: Bar, other: DesktopRect| {
+            let apart = (bar.rect.top - other.bottom).max(other.top - bar.rect.bottom);
+            apart == 8 * on.dpi as i32 / 96
+        };
         let below = strip(600, region.bottom + 8);
         let above = strip(600, region.top - 56);
         let inside = strip(300, region.bottom - 56);
@@ -313,7 +318,10 @@ fn the_bar_leaves_the_other_one_free() {
             .filter(|r| r.intersection(on.rect) == Some(*r))
         {
             let mut bar = toolbar::for_film(on, region, other);
-            let room = region != on.rect;
+            // In the region only next to one that the user has put there.
+            let room = region != on.rect && other.intersection(region).is_none();
+            // The dots per inch are fewer where the bar would be too wide.
+            assert!(on.dpi != 96 || near(bar, other), "{bar:?} {other:?}");
             for sub in [
                 None,
                 Some(Sub {
@@ -544,4 +552,112 @@ fn a_question_lets_go_of_what_is_held() {
     go(&mut this, &[Heard::Move(On::Tools, away, false)]);
     assert_eq!(this.bar.unwrap().rect, before);
     this.leave();
+}
+
+/// Both bars are together, and go together.
+#[test]
+fn the_bars_stay_together() {
+    let _guard = gdi();
+    let Some((mut this, _)) = annotate(AnnotateSession::default()) else {
+        return;
+    };
+    let gap = |this: &Annotate, strip: DesktopRect| {
+        let bar = this.bar.unwrap().rect;
+        (bar.top - strip.bottom).max(strip.top - bar.bottom)
+    };
+    let to = |left: i32, top: i32| DesktopRect {
+        left,
+        top,
+        right: left + STRIP.width(),
+        bottom: top + STRIP.height(),
+    };
+    this.open(STRIP).unwrap();
+    this.follow(STRIP, None);
+    let first = this.bar.unwrap().rect;
+    assert_eq!(gap(&this, STRIP), 8);
+    assert!(first.top > STRIP.bottom);
+    // A note makes the other one wider. Nothing jumps.
+    let wide = DesktopRect {
+        right: STRIP.right + 90,
+        ..STRIP
+    };
+    this.follow(wide, None);
+    assert_eq!(this.bar.unwrap().rect, first);
+    // The user moves it.
+    let there = to(STRIP.left - 60, STRIP.top + 20);
+    this.follow(STRIP, None);
+    let dragged = |r: DesktopRect| {
+        Some(Point {
+            x: r.left,
+            y: r.top,
+        })
+    };
+    this.follow(there, dragged(there));
+    let along = this.bar.unwrap().rect;
+    assert_eq!((along.left, along.top), (first.left - 60, first.top + 20));
+    // There is no room below any more.
+    let low = to(there.left, ON.rect.bottom - STRIP.height());
+    this.follow(low, dragged(low));
+    assert_eq!(gap(&this, low), 8);
+    assert!(this.bar.unwrap().rect.bottom < low.top);
+    // One that the user has put elsewhere stays there.
+    let grip = this.bar.unwrap().grip();
+    let away = Point {
+        x: grip.x + 30,
+        y: grip.y - 90,
+    };
+    go(
+        &mut this,
+        &[
+            Heard::Down(On::Tools, grip, false),
+            Heard::Move(On::Tools, away, false),
+            Heard::Up(On::Tools, away, false),
+        ],
+    );
+    let own = this.bar.unwrap().rect;
+    this.follow(STRIP, dragged(STRIP));
+    assert_eq!(this.bar.unwrap().rect, own);
+    this.leave();
+}
+
+/// The palette and the names have the other bar right beside them.
+#[test]
+fn nothing_of_it_is_under_the_other_bar() {
+    for (on, height) in [(ON, 1080), (screen(1920, 1080, 144), 1080)] {
+        for bottom in (300..height).step_by(60) {
+            let region = DesktopRect {
+                left: on.rect.left + 500,
+                top: on.rect.top + 200,
+                right: on.rect.left + 1300,
+                bottom: on.rect.top + bottom,
+            };
+            let size = (700 * on.dpi as i32 / 96, 48 * on.dpi as i32 / 96);
+            let Some((strip, _)) = crate::scroll::bar::beside(on, region, size) else {
+                panic!("no room")
+            };
+            let room = toolbar::room_for_film(on);
+            let strip = super::super::bar::with_tools(strip, on, region, room);
+            let mut bar = toolbar::for_film(on, region, strip);
+            for sub in [
+                None,
+                Some(Sub {
+                    mask: false,
+                    layer: true,
+                }),
+            ] {
+                (bar.sub, bar.palette, bar.hover) = (sub, false, None);
+                for (button, _) in toolbar::slots(bar) {
+                    (bar.palette, bar.hover) = (false, Some(button));
+                    for r in bar.plates_at() {
+                        assert_eq!(r.intersection(strip), None, "{button:?} {region:?}");
+                        assert_eq!(r.intersection(on.rect), Some(r), "{button:?} {region:?}");
+                    }
+                }
+                bar.palette = sub.is_some();
+                for r in bar.plates_at() {
+                    assert_eq!(r.intersection(strip), None, "{region:?} {bar:?}");
+                }
+            }
+        }
+    }
 }

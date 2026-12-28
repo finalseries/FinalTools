@@ -432,6 +432,23 @@ pub fn place(look: &Look, monitor: Monitor, region: DesktopRect) -> (Plan, Deskt
     }
 }
 
+/// The same bar on the other side of the region, if there is room for the tools
+/// next to it only there: both are to be together.
+pub fn with_tools(
+    bar: DesktopRect,
+    monitor: Monitor,
+    region: DesktopRect,
+    tools: i32,
+) -> DesktopRect {
+    let gap = bar.top - region.bottom;
+    let top = region.top - gap - bar.height();
+    let below = gap >= 0 && bar.bottom + tools > monitor.rect.bottom;
+    if below && top - tools >= monitor.rect.top {
+        return sized(bar.left, top, (bar.width(), bar.height()));
+    }
+    bar
+}
+
 /// Whether every bar there will be has room beside the region.
 pub fn fits_beside(layout: &Layout, region: DesktopRect, shown: Shown) -> bool {
     let Some(monitor) = bar::monitor(layout, region) else {

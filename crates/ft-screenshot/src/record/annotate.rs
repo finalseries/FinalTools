@@ -124,6 +124,8 @@ pub struct Annotate {
     bar: Option<Bar>,
     /// Where the user has put it.
     origin: Option<Point>,
+    /// Where the user has put the bar of the recording.
+    dragged: Option<Point>,
     cache: Cache,
     palette: bool,
     /// Keeps the hue while a colour has none.
@@ -212,6 +214,7 @@ impl Annotate {
             strip,
             bar: None,
             origin: None,
+            dragged: None,
             cache: Cache::default(),
             palette: false,
             hsv: Hsv::default(),
@@ -250,6 +253,36 @@ impl Annotate {
     /// Where the bar is, with everything that belongs to it.
     pub fn rect(&self) -> Option<DesktopRect> {
         self.bar.map(Bar::area)
+    }
+
+    /// `strip` is where the bar of the recording is, and `dragged` where the user
+    /// has put it. This one goes along, unless it has been put elsewhere.
+    pub fn follow(&mut self, strip: DesktopRect, dragged: Option<Point>) {
+        let moved = std::mem::replace(&mut self.dragged, dragged) != dragged;
+        let Some(bar) = &mut self.bar else { return };
+        let Some(before) = bar.avoid.replace(strip).filter(|before| *before != strip) else {
+            return;
+        };
+        self.worn = true;
+        if self.origin.is_some() {
+            return;
+        }
+        let along = match moved {
+            true => bar.at(Point {
+                x: bar.rect.left + strip.left - before.left,
+                y: bar.rect.top + strip.top - before.top,
+            }),
+            false => *bar,
+        };
+        // At the edge of the screen it has to go to another side.
+        *bar = match along.rows().intersection(strip) {
+            None => along,
+            Some(_) => {
+                let mut new = toolbar::for_film(self.monitor, self.region, strip);
+                (new.sub, new.palette, new.hover) = (bar.sub, bar.palette, bar.hover);
+                new
+            }
+        };
     }
 
     /// `strip` is where the bar of the recording is.

@@ -19,7 +19,7 @@ use crate::{
     annotate_win::discard_confirm::{DiscardConfirm, Words},
     capture,
     escape::{self, Escape},
-    overlay::snapshot,
+    overlay::{snapshot, toolbar::room_for_film},
     pin_window::{monitor_work_at_cursor, Class, Window},
     scroll::{
         bar::{border, monitor, sized},
@@ -105,6 +105,8 @@ struct Strip {
     window: Window,
     monitor: Monitor,
     region: DesktopRect,
+    /// What the tools for marks need next to it, if there are any.
+    tools: Option<i32>,
     look: Option<Look>,
     at: Point,
 }
@@ -136,6 +138,7 @@ impl Strip {
             window,
             monitor,
             region,
+            tools: None,
             look: None,
             at: Point { x: 0, y: 0 },
         })
@@ -146,6 +149,9 @@ impl Strip {
             return Ok(());
         }
         let (plan, mut at, _) = bar::place(&look, self.monitor, self.region);
+        if let Some(tools) = self.tools {
+            at = bar::with_tools(at, self.monitor, self.region, tools);
+        }
         let stays = self
             .look
             .as_ref()
@@ -435,7 +441,7 @@ impl Recording {
             });
             spawned.map_err(|_| Notice::OutOfMemory)?;
         }
-        let strip = Strip::new(on, selected)?;
+        let mut strip = Strip::new(on, selected)?;
         let locks = Locks::of(strip.window.hwnd());
         let mut edges = Vec::new();
         for r in border(selected, on.dpi) {
@@ -448,6 +454,7 @@ impl Recording {
         let annotate = can_leave_out()
             .then(|| Annotate::new(region, on, marks, over.clone(), bar))
             .transpose()?;
+        strip.tools = annotate.as_ref().map(|_| room_for_film(on));
         let mut this = Self {
             escape: Escape::new(strip.window.hwnd()),
             _locks: locks,
@@ -614,6 +621,9 @@ impl Recording {
         }
         let hears = matches!(self.phase, Phase::Running { .. }) || self.ears.look();
         let busy = self.confirm_hwnd().is_some();
+        if let Some((annotate, strip)) = self.annotate.as_mut().zip(self.strip.rect()) {
+            annotate.follow(strip, NOTES.with(|n| n.moved.get()));
+        }
         if let Some(annotate) = &mut self.annotate {
             // The film goes on without the last change.
             if let Err(n) = annotate.poll(busy, colors) {
