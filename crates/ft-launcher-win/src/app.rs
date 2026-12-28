@@ -2092,14 +2092,16 @@ fn run_tool(ticket: u64, tool: Tool) {
         // 04-preferences' REQ-401 way 1: the window opens, or the open one comes forward; the start's answer
         // completes the ticket, as window info's does. A command hotkey pressed with another window in front opens it
         // through the entry with no foreground precondition, the tray's (C2).
-        Tool::Settings => {
+        // 08-plugins' 我的插件 is a page of it.
+        Tool::Settings | Tool::MyPlugins => {
+            let page = (tool == Tool::MyPlugins).then_some(settings::PageId::PluginsInstalled);
             retry_unavailable("settings opened");
             let entry = if front == h.input { settings::Entry::Action { launcher: h.input } } else { settings::Entry::Tray { launcher: h.input } };
             let started = match settings_look() {
                 None => Started::Failed(Failure::Refused),
                 Some(look) => settings::open(
                     entry,
-                    None,
+                    page,
                     look,
                     SETTINGS_HOOKS,
                     || tool_opened(showing, false),
@@ -2427,7 +2429,7 @@ fn menu_point() -> MenuPlace {
         };
         // The plug-in rows come before the session's lines.
         let (slot, left) = match plugin_selected(a) {
-            Some(row) => (Some(row), 60),
+            Some(row) => (Some(row.saturating_sub(plugin_rows(a).top)), 60),
             None => (line.map(|l| l.saturating_sub(v.top) + plugin_lines(a)), left),
         };
         (a.menu_at, slot, left, a.session.placement().copied())

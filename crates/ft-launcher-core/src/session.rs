@@ -796,6 +796,8 @@ pub enum Tool {
     Notes,
     /// The same window, with an empty note to type in (its REQ-1102).
     NewNote,
+    /// 08-plugins' page of the installed plug-ins, in the settings window.
+    MyPlugins,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3006,6 +3008,7 @@ fn route(n: Named) -> Option<Route> {
         Named::NoSummonAdd => Some(Route::Tool(Tool::NoSummon)),
         Named::Notes => Some(Route::Tool(Tool::Notes)),
         Named::NewNote => Some(Route::Tool(Tool::NewNote)),
+        Named::MyPlugins => Some(Route::Tool(Tool::MyPlugins)),
         Named::Quit => Some(Route::Quit),
         Named::Settings => Some(Route::Tool(Tool::Settings)),
     }

@@ -106,6 +106,7 @@ fn only_the_five_have_power() {
         (Named::ColorPicker, None),
         (Named::Notes, None),
         (Named::NewNote, None),
+        (Named::MyPlugins, None),
     ];
     for (n, p) in expected {
         assert_eq!(n.power(), p, "{n:?}");

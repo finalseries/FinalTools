@@ -522,10 +522,20 @@ fn pick_on((line, pin): At) -> Option<usize> {
 }
 
 /// The wheel over the results. What a button still held was pressed on has moved away: letting it go clicks nothing.
-/// The plug-in rows stay where they are; a selected one keeps the selection until the session's own had to move to stay
+/// A list of all the plug-ins goes first on the way down and last on the way up. Other plug-in rows stay where they are; a selected one keeps the selection until the session's own had to move to stay
 /// in sight, which is then the one that shows (08-plugins: one line is selected in all).
 fn scrolled(lines: i32) {
     if with(|a| a.session.confirm().is_some() || a.plugins.is_open()).unwrap_or(true) {
+        return;
+    }
+    let turned = with(|a| {
+        let (rows, own) = (plugin_rows(a), a.session.view().top);
+        a.plugins.scroll(rows, lines, own)
+    });
+    if turned == Some(true) {
+        PRESSED.with(|p| p.set(None));
+        gui::refresh();
+        write_test_state();
         return;
     }
     let at = || with(|a| (a.session.view().top, a.session.view().selected)).unwrap_or_default();
@@ -545,7 +555,11 @@ fn scrolled(lines: i32) {
 
 /// The plug-in row drawn on the `line`-th result line, if that line is one.
 fn plugin_row_on(line: usize) -> Option<usize> {
-    with(|a| (line < plugin_lines(a)).then_some(line)).flatten()
+    with(|a| {
+        let rows = plugin_rows(a);
+        (line < rows.shown).then_some(rows.top + line)
+    })
+    .flatten()
 }
 
 /// What Alt+F4, or a close asked of the window, does (D10: it acts as Esc).
@@ -778,7 +792,7 @@ fn plugin_step(step: impl FnOnce(&mut App) -> plugins::Outcome) {
 fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
     let Some((open, rows, selected, picks, session_selected, confirm)) = with(|a| {
         let v = a.session.view();
-        (a.plugins.is_open(), plugin_lines(a), plugin_selected(a), v.pick_count(), v.selected, a.session.confirm().is_some())
+        (a.plugins.is_open(), plugin_rows(a), plugin_selected(a), v.pick_count(), v.selected, a.session.confirm().is_some())
     }) else {
         return false;
     };
@@ -809,21 +823,21 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
         }
         return true;
     }
-    if rows == 0 {
+    if rows.reach == 0 {
         return false;
     }
     match key {
         ui::Key::Up | ui::Key::Down => {
             let arrow = if key == ui::Key::Up { plugins::Arrow::Up } else { plugins::Arrow::Down };
-            match plugins::move_selection(arrow, selected, rows, picks, session_selected) {
+            match plugins::move_selection(arrow, selected, rows.reach, picks, session_selected) {
                 plugins::Move::Session => return false,
                 plugins::Move::Select(s) => {
-                    with(|a| a.plugins.set_selected(s));
+                    with(|a| a.plugins.move_to(s, rows.shown));
                 }
                 plugins::Move::SessionThen(s) => {
                     let k = if key == ui::Key::Up { Key::Up } else { Key::Down };
                     dispatch(Event::KeyMade { key: k, composing, held, made: at });
-                    with(|a| a.plugins.set_selected(s));
+                    with(|a| a.plugins.move_to(s, rows.shown));
                 }
             }
             gui::refresh();

@@ -7,7 +7,7 @@ type Words = &'static [&'static str];
 
 /// Each named action with its display name, then names it must be found by: the spec's Simplified Chinese
 /// and English names, then Traditional Chinese ones.
-const NAMES: [(Named, &str, Words, Words, Words); 15] = [
+const NAMES: [(Named, &str, Words, Words, Words); 16] = [
     (Named::Lock, "锁屏", &["锁屏", "锁定屏幕"], &["Lock Screen"], &["鎖屏", "鎖定螢幕"]),
     (Named::Sleep, "睡眠", &["睡眠"], &["Sleep"], &["睡眠"]),
     (Named::SignOut, "注销", &["注销", "退出登录"], &["Sign Out", "Log Off", "Log Out", "Logout"], &["登出", "退出登入"]),
@@ -21,6 +21,7 @@ const NAMES: [(Named, &str, Words, Words, Words); 15] = [
     (Named::NoSummonAdd, "加入不呼出名单", &["加入不呼出名单"], &["Add to Do-Not-Summon List"], &["加入不呼出名單"]),
     (Named::Notes, "笔记", &["笔记", "备忘录"], &["Notes"], &["筆記", "備忘錄"]),
     (Named::NewNote, "新建笔记", &["新建笔记"], &["New Note"], &["新增筆記"]),
+    (Named::MyPlugins, "我的插件", &["我的插件", "插件", "扩展"], &["My Plug-ins", "Plugin", "Extension", "Add-on"], &["外掛", "擴充功能"]),
     (Named::Quit, "退出 FinalTools", &["退出", "退出 FinalTools"], &["Quit", "Exit"], &["退出"]),
     (Named::Settings, "FinalTools 设置", &["设置", "偏好设置"], &["Settings", "Preferences"], &["設定", "偏好設定", "設置", "偏好設置"]),
 ];
@@ -68,6 +69,7 @@ fn req_305_ids_are_stable_and_name_one_action_each() {
         (Named::ColorPicker, "color-picker"),
         (Named::Notes, "notes"),
         (Named::NewNote, "new-note"),
+        (Named::MyPlugins, "my-plugins"),
     ];
     for (action, id) in named_ids {
         assert_eq!(action.row().id, id);
