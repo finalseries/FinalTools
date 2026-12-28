@@ -47,8 +47,8 @@ publishes. `specs/` is unchanged.
    included (the check holds the file and comes back to it unless a newer release is found). At start, a stored
    result, held-back version, notice or waiting installer that is not newer than the running version is dropped; a
    newer stored result is shown as "上次检查发现新版本 …，点击「检查更新」确认" with the page, never with a button that
-   is not there. Retries on their own are bounded: a cut download is tried again after an hour, at most 3 times per
-   version and run, then the version is held back until 检查更新 (关于 says 多次下载更新失败); a start begins by
+   is not there. Retries on their own are bounded: a cut download is tried again after an hour (a check on its own meanwhile does
+   not shorten that), at most 3 times per version and run, then the version is held back until 检查更新 (关于 says 多次下载更新失败); a start begins by
    installing the waiting file at most 2 times, then the file returns to Ready. An installer that
    did not close FinalTools is said and not started again on its own. A manifest naming a version no newer than the
    running one is "up to date"; one that did not verify is remembered and not downloaded again on its own. Tests:
@@ -79,7 +79,8 @@ publishes. `specs/` is unchanged.
    `%LOCALAPPDATA%\Programs\FinalTools\finaltools.exe` and no `--data-dir` was given), a waiting file that is still
    whole makes the run Ready again (otherwise the record forgets it), the timer starts and one tick runs now.
 3. Every tick the policy gets the time and the uptime. A check is due with 自动检查更新 on at start and then when
-   the last check is 6 hours old or there was none. Off means no step that reaches the network, ever.
+   the last check is an hour old or there was none (the owner's, 2026-12-29; six hours before). The minimum version is in
+   the same manifest, so it is as fresh. Off means no step that reaches the network, ever.
 4. A check is one `GET` of the manifest on a thread of its own (`WinHttpOpen` with `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`;
    a loopback host, which only tests use, gets `WINHTTP_ACCESS_TYPE_NO_PROXY`: `localhost` or a literal loopback
    address, `127.0.0.0/8` or `::1`, compared as an address, so a name such as `127.example.com` goes through the
@@ -190,7 +191,7 @@ function (or the boolean expression) returns True, the entry is processed otherw
 
 - `ft-update-core`: versions, hex and base64, the manifest's shape (and a release back into its manifest), the
   record's file, the texts, the key, the command lines, and the policy (36 tests in the crate): the check at start
-  and every 6 hours, the background download, the install on the button, at exit and at the next start, a version
+  and every hour, the background download, the install on the button, at exit and at the next start, a version
   that did not verify or hash is not retried on its own, a cut download waits an hour, the install timeout, 检查更新 as
   a retry, a restart that does not announce again, a retry that clears the old failure; the five rules as named tests
   (listed above) and `rules_1_to_5_hold_over_random_event_sequences`: 2000 random sequences of 60 events each (ticks,

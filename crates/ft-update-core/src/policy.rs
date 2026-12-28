@@ -42,8 +42,8 @@ use crate::version::Version;
 
 /// How long after start the first check waits: none, the check is part of starting (decision 20).
 pub const FIRST_CHECK_AFTER_SECS: u64 = 0;
-/// Then every six hours (decision 20).
-pub const CHECK_EVERY_SECS: u64 = 6 * 60 * 60;
+/// Then every hour (the owner's, 2026-12-29; six hours in decision 20).
+pub const CHECK_EVERY_SECS: u64 = 60 * 60;
 /// A download that was cut is tried again after this.
 pub const RETRY_DOWNLOAD_AFTER_SECS: u64 = 60 * 60;
 /// An installer that has not closed FinalTools by then did not run.
@@ -228,8 +228,8 @@ pub struct Updater {
     phase: Phase,
     idle: Option<Schedule>,
     trouble: Option<Trouble>,
-    /// No download of the found release before this time (a cut download).
-    retry_download_at: Option<u64>,
+    /// No download of this version before this time (a cut download). A check on its own does not shorten the wait.
+    retry_download_at: Option<(Version, u64)>,
     tries: Option<Tries>,
     /// The last [`Step::Save`] failed; the page says so until one succeeds.
     unsaved: bool,
@@ -375,8 +375,8 @@ impl Updater {
         if !self.automatic() || self.downloads_of(r.version) >= MAX_DOWNLOAD_ATTEMPTS {
             return Vec::new();
         }
-        if let (Some(at), Some(now)) = (self.retry_download_at, now) {
-            if now < at {
+        if let (Some((version, at)), Some(now)) = (self.retry_download_at, now) {
+            if version == r.version && now < at {
                 return Vec::new();
             }
         }
@@ -442,6 +442,7 @@ impl Updater {
         let forgiven = self.record.failed_version.take().is_some();
         self.trouble = None;
         self.tries = None;
+        self.retry_download_at = None;
         self.start_check(true);
         let mut steps = vec![Step::Check, Step::Refresh];
         if forgiven {
@@ -542,7 +543,6 @@ impl Updater {
                     back = None;
                     self.trouble = None;
                     self.phase = Phase::Found(r.clone());
-                    self.retry_download_at = None;
                     let downloading = self.auto_download(Some(now));
                     let told = self.record.notified.as_deref() == Some(r.version.to_string().as_str());
                     if downloading.is_empty() && !manual && !told && self.place != Place::Installed {
@@ -613,8 +613,8 @@ impl Updater {
                         return vec![Step::Save, Step::Refresh];
                     }
                 }
+                self.retry_download_at = Some((release.version, now.saturating_add(self.timing.retry_download)));
                 self.phase = Phase::Found(release);
-                self.retry_download_at = Some(now.saturating_add(self.timing.retry_download));
                 self.trouble = Some(Trouble::Download);
                 vec![Step::Refresh]
             }
@@ -725,7 +725,7 @@ mod tests {
     use ft_common::lang::{with, Lang};
     use crate::{base64, hex};
 
-    const SIX_HOURS: u64 = CHECK_EVERY_SECS;
+    const EVERY: u64 = CHECK_EVERY_SECS;
     const HOUR: u64 = RETRY_DOWNLOAD_AFTER_SECS;
     const T0: u64 = 1_766_000_000;
 
@@ -789,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_check_is_at_start_then_every_six_hours() {
+    fn the_first_check_is_at_start_then_every_hour() {
         let mut u = fresh(Place::Installed);
         assert_eq!(u.tick(T0, 0), vec![Step::Check], "at start");
         assert_eq!(u.phase(), &Phase::Checking { manual: false, held: None });
@@ -798,44 +798,44 @@ mod tests {
         assert_eq!(u.record().last_check, Some(T0 + 10));
         assert_eq!(u.record().last_result, Some(LastResult::UpToDate));
         assert_eq!(u.status(T0 + 70).line, "已是最新版本（1 分钟前检查）。");
-        let steps = run(&mut u, 120, 10 + SIX_HOURS - 60);
+        let steps = run(&mut u, 120, 10 + EVERY - 60);
         assert!(steps.is_empty(), "{steps:?}");
-        assert_eq!(u.tick(T0 + 10 + SIX_HOURS, 10 + SIX_HOURS), vec![Step::Check]);
+        assert_eq!(u.tick(T0 + 10 + EVERY, 10 + EVERY), vec![Step::Check]);
     }
 
     #[test]
-    fn a_recent_check_from_an_earlier_run_waits_for_its_six_hours() {
-        let record = Record { last_check: Some(T0 - 3600), ..Record::default() };
+    fn a_recent_check_from_an_earlier_run_waits_for_its_hour() {
+        let record = Record { last_check: Some(T0 - 1200), ..Record::default() };
         let mut u = Updater::new(v("0.1.0"), record, Place::Installed);
-        assert!(u.tick(T0, 0).is_empty(), "checked an hour ago: not at this start");
-        assert!(run(&mut u, 60, SIX_HOURS - 3660).is_empty());
-        assert_eq!(u.tick(T0 + SIX_HOURS - 3600, SIX_HOURS), vec![Step::Check]);
+        assert!(u.tick(T0, 0).is_empty(), "checked twenty minutes ago: not at this start");
+        assert!(run(&mut u, 60, EVERY - 1260).is_empty());
+        assert_eq!(u.tick(T0 + EVERY - 1200, EVERY - 1200), vec![Step::Check]);
         // A clock set back: the stored time lies in the future, which counts as long ago.
-        let mut u = Updater::new(v("0.1.0"), Record { last_check: Some(T0 + 10 * SIX_HOURS), ..Record::default() }, Place::Installed);
+        let mut u = Updater::new(v("0.1.0"), Record { last_check: Some(T0 + 10 * EVERY), ..Record::default() }, Place::Installed);
         assert_eq!(u.tick(T0, 0), vec![Step::Check]);
     }
 
     #[test]
     fn rule_1_with_the_switch_off_no_step_reaches_the_network() {
         let mut u = Updater::new(v("0.1.0"), Record { switches: on(false, true), ..Record::default() }, Place::Installed);
-        assert!(run(&mut u, 0, 3 * SIX_HOURS).is_empty());
+        assert!(run(&mut u, 0, 3 * EVERY).is_empty());
         assert_eq!(u.status(T0).line, text::NEVER);
         // Switched on: the next tick checks.
         assert_eq!(u.set_switches(on(true, true)), vec![Step::Refresh]);
-        assert_eq!(u.tick(T0 + 3 * SIX_HOURS, 3 * SIX_HOURS), vec![Step::Check]);
+        assert_eq!(u.tick(T0 + 3 * EVERY, 3 * EVERY), vec![Step::Check]);
         // Switched off during the check: the result is recorded and shown, and nothing follows it: no download, no
         // retry, no second check.
         assert_eq!(u.set_switches(on(false, true)), vec![Step::Refresh]);
-        assert_eq!(u.checked(T0 + 3 * SIX_HOURS + 1, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Refresh], "not downloaded, and no notice: the page offers the button");
+        assert_eq!(u.checked(T0 + 3 * EVERY + 1, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Refresh], "not downloaded, and no notice: the page offers the button");
         assert_eq!(u.phase(), &Phase::Found(release("0.1.1")));
-        assert_eq!(u.status(T0 + 3 * SIX_HOURS + 1).line, format!("{}{}", text::found(&v("0.1.1")), text::CLICK_TO_INSTALL));
-        assert!(run(&mut u, 3 * SIX_HOURS + 60, 5 * SIX_HOURS).is_empty(), "no download and no check while off");
+        assert_eq!(u.status(T0 + 3 * EVERY + 1).line, format!("{}{}", text::found(&v("0.1.1")), text::CLICK_TO_INSTALL));
+        assert!(run(&mut u, 3 * EVERY + 60, 5 * EVERY).is_empty(), "no download and no check while off");
         // The button is the person's: it downloads; a cut download is not retried on its own while off.
-        assert_eq!(u.install_asked(T0 + 5 * SIX_HOURS), vec![Step::Download(release("0.1.1")), Step::Refresh]);
-        assert_eq!(u.downloaded(T0 + 5 * SIX_HOURS, Err(DownloadFailure::Fetch)), vec![Step::Refresh]);
-        assert!(run(&mut u, 5 * SIX_HOURS + 60, 7 * SIX_HOURS).is_empty());
-        assert_eq!(u.install_asked(T0 + 7 * SIX_HOURS), vec![Step::Download(release("0.1.1")), Step::Refresh]);
-        assert_eq!(u.downloaded(T0 + 7 * SIX_HOURS, Ok(file())), vec![Step::Save, Step::Install(release("0.1.1"), file()), Step::Refresh], "asked by hand: installed as soon as it is here");
+        assert_eq!(u.install_asked(T0 + 5 * EVERY), vec![Step::Download(release("0.1.1")), Step::Refresh]);
+        assert_eq!(u.downloaded(T0 + 5 * EVERY, Err(DownloadFailure::Fetch)), vec![Step::Refresh]);
+        assert!(run(&mut u, 5 * EVERY + 60, 7 * EVERY).is_empty());
+        assert_eq!(u.install_asked(T0 + 7 * EVERY), vec![Step::Download(release("0.1.1")), Step::Refresh]);
+        assert_eq!(u.downloaded(T0 + 7 * EVERY, Ok(file())), vec![Step::Save, Step::Install(release("0.1.1"), file()), Step::Refresh], "asked by hand: installed as soon as it is here");
         assert!(matches!(u.phase(), Phase::Installing { .. }));
     }
 
@@ -854,10 +854,10 @@ mod tests {
         let mut u = Updater::new(v("0.1.0"), Record { switches: on(true, true), last_result: Some(LastResult::Found { version: "0.1.1".into() }), last_check: Some(T0), pending: Some(release("0.1.1").to_manifest()), ..Record::default() }, Place::Development);
         assert!(u.pending_to_install().is_none(), "nothing is installed at start either");
         assert_eq!(u.resume(Some(file())), vec![Step::Save, Step::Refresh], "a waiting file is forgotten, not resumed");
-        assert!(run(&mut u, 0, 3 * SIX_HOURS).is_empty());
+        assert!(run(&mut u, 0, 3 * EVERY).is_empty());
         assert!(u.check_asked().is_empty() && u.install_asked(T0).is_empty() && u.at_exit().is_empty());
         assert_eq!(u.set_switches(on(true, false)), vec![Step::Refresh]);
-        let s = u.status(T0 + 3 * SIX_HOURS);
+        let s = u.status(T0 + 3 * EVERY);
         assert_eq!(s.line, text::DEV_BUILD);
         assert!(!s.can_check && !s.can_install);
         assert_eq!(s.page, Some(None), "the latest release's page is offered");
@@ -938,9 +938,9 @@ mod tests {
         assert_eq!(u.checked(T0 + 30, CheckOutcome::Unreachable), vec![Step::Save, Step::Refresh]);
         assert_eq!(u.phase(), &Phase::Ready { release: release("0.1.1"), file: file() }, "a failed check: the file waits on");
         assert_eq!(u.status(T0 + 30).line, text::ready(&v("0.1.1"), true));
-        // The six-hourly check runs from Ready too, and a newer release replaces the waiting file.
-        assert_eq!(u.tick(T0 + 30 + SIX_HOURS, SIX_HOURS), vec![Step::Check]);
-        assert_eq!(u.checked(T0 + 31 + SIX_HOURS, CheckOutcome::Found(release("0.1.2"))), vec![Step::Save, Step::Download(release("0.1.2")), Step::Refresh]);
+        // The hourly check runs from Ready too, and a newer release replaces the waiting file.
+        assert_eq!(u.tick(T0 + 30 + EVERY, EVERY), vec![Step::Check]);
+        assert_eq!(u.checked(T0 + 31 + EVERY, CheckOutcome::Found(release("0.1.2"))), vec![Step::Save, Step::Download(release("0.1.2")), Step::Refresh]);
         // The same from Found in every place that checks at all.
         for place in [Place::Installed, Place::Elsewhere] {
             let mut u = Updater::new(v("0.1.0"), Record { switches: on(false, true), ..Record::default() }, place);
@@ -963,7 +963,14 @@ mod tests {
             assert_eq!(u.downloaded(T0 + t, Err(DownloadFailure::Fetch)), vec![Step::Refresh], "attempt {attempt}");
             assert_eq!(u.status(T0 + t).line, format!("{}发现新版本 0.1.1。将在后台自动下载。", text::DOWNLOAD_FAILED));
             assert_eq!(with(Lang::En, || u.status(T0 + t).line), "The update couldn’t be downloaded. Version 0.1.1 is available. It will be downloaded in the background.");
-            assert!(run(&mut u, t + 60, t + HOUR - 60).is_empty(), "attempt {attempt}: no download for an hour");
+            for at in (t + 60..t + HOUR).step_by(60) {
+                // The checks go on meanwhile, and find the same release.
+                let steps = u.tick(T0 + at, at);
+                if !steps.is_empty() {
+                    assert_eq!(steps, vec![Step::Check], "attempt {attempt}: no download for an hour");
+                    assert_eq!(u.checked(T0 + at, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Refresh], "attempt {attempt}: nor for a check");
+                }
+            }
             t += HOUR;
             assert_eq!(u.tick(T0 + t, t), vec![Step::Download(release("0.1.1"))], "attempt {attempt}");
         }
@@ -974,14 +981,14 @@ mod tests {
         assert_eq!(s.line, text::DOWNLOAD_GAVE_UP);
         assert!(s.can_check && !s.can_install);
         assert_eq!(s.page, Some(Some(v("0.1.1"))));
-        assert!(run(&mut u, t + 60, t + 3 * SIX_HOURS).into_iter().all(|(_, s)| s == Step::Check), "only the six-hourly checks");
+        assert!(run(&mut u, t + 60, t + 3 * EVERY).into_iter().all(|(_, s)| s == Step::Check), "only the hourly checks");
         // The next check finds it again: held back, no download.
-        assert_eq!(u.checked(T0 + t + 3 * SIX_HOURS, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Refresh]);
+        assert_eq!(u.checked(T0 + t + 3 * EVERY, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Refresh]);
         assert_eq!(u.phase(), &Phase::Idle);
         // 检查更新 forgives (and writes that) and counts afresh.
         assert_eq!(u.check_asked(), vec![Step::Save, Step::Check, Step::Refresh]);
-        assert_eq!(u.checked(T0 + t + 3 * SIX_HOURS + 1, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Download(release("0.1.1")), Step::Refresh]);
-        assert_eq!(u.downloaded(T0 + t + 3 * SIX_HOURS + 2, Err(DownloadFailure::Fetch)), vec![Step::Refresh], "counted from one again");
+        assert_eq!(u.checked(T0 + t + 3 * EVERY + 1, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Download(release("0.1.1")), Step::Refresh]);
+        assert_eq!(u.downloaded(T0 + t + 3 * EVERY + 2, Err(DownloadFailure::Fetch)), vec![Step::Refresh], "counted from one again");
 
         // Starts that begin by installing the waiting file: twice, then it waits for the button or the exit.
         let saved = ready_waiting().record().clone();
@@ -1062,7 +1069,7 @@ mod tests {
     fn rule_5_without_an_idle_signal_only_the_button_or_exit_installs() {
         let mut u = ready_waiting();
         // Hours pass: the file waits; nothing starts on its own.
-        assert!(run(&mut u, 60, SIX_HOURS - 60).is_empty());
+        assert!(run(&mut u, 60, EVERY - 60).is_empty());
         let s = u.status(T0 + 100);
         assert_eq!(s.line, "0.1.1 已下载。等待闲置或退出时自动安装。点击「重新启动以更新」立即安装。");
         assert!(s.can_check && s.can_install);
@@ -1145,13 +1152,13 @@ mod tests {
         assert_eq!(s.page, Some(Some(v("0.1.1"))));
         assert!(u.install_asked(T0).is_empty());
         // Found stays; nothing is downloaded; the next check tells nobody twice.
-        assert!(run(&mut u, 60, SIX_HOURS - 60).is_empty());
-        assert_eq!(u.tick(T0 + 1 + SIX_HOURS, 1 + SIX_HOURS), vec![Step::Check]);
-        assert_eq!(u.checked(T0 + 2 + SIX_HOURS, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Refresh]);
+        assert!(run(&mut u, 60, EVERY - 60).is_empty());
+        assert_eq!(u.tick(T0 + 1 + EVERY, 1 + EVERY), vec![Step::Check]);
+        assert_eq!(u.checked(T0 + 2 + EVERY, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Refresh]);
         assert_eq!(u.phase(), &Phase::Found(release("0.1.1")));
         // A newer one still: told again.
-        u.tick(T0 + 2 + 2 * SIX_HOURS, 2 + 2 * SIX_HOURS);
-        assert_eq!(u.checked(T0 + 3 + 2 * SIX_HOURS, CheckOutcome::Found(release("0.1.2")))[1], Step::Notify(text::notice(&v("0.1.2"))));
+        u.tick(T0 + 2 + 2 * EVERY, 2 + 2 * EVERY);
+        assert_eq!(u.checked(T0 + 3 + 2 * EVERY, CheckOutcome::Found(release("0.1.2")))[1], Step::Notify(text::notice(&v("0.1.2"))));
         // A manual check that finds it tells nothing: the person is looking at the page.
         let mut u = fresh(Place::Elsewhere);
         assert_eq!(u.check_asked(), vec![Step::Check, Step::Refresh]);
@@ -1166,19 +1173,19 @@ mod tests {
         // downloads it again (the file on disk is taken as it is by the app) and says nothing.
         let saved = ready_waiting().record().clone();
         let mut u = Updater::new(v("0.1.0"), Record { pending: None, ..saved.clone() }, Place::Installed);
-        assert_eq!(u.tick(T0 + 10 + SIX_HOURS, 0), vec![Step::Check]);
-        assert_eq!(u.checked(T0 + 11 + SIX_HOURS, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Download(release("0.1.1")), Step::Refresh]);
-        assert_eq!(u.downloaded(T0 + 12 + SIX_HOURS, Ok(file())), vec![Step::Save, Step::Refresh], "no second notice");
+        assert_eq!(u.tick(T0 + 10 + EVERY, 0), vec![Step::Check]);
+        assert_eq!(u.checked(T0 + 11 + EVERY, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Download(release("0.1.1")), Step::Refresh]);
+        assert_eq!(u.downloaded(T0 + 12 + EVERY, Ok(file())), vec![Step::Save, Step::Refresh], "no second notice");
         // A loose copy: told at Found, once across runs.
         let mut u = fresh(Place::Elsewhere);
         u.tick(T0, 0);
         u.checked(T0 + 1, CheckOutcome::Found(release("0.1.1")));
         let mut u = Updater::new(v("0.1.0"), u.record().clone(), Place::Elsewhere);
-        assert_eq!(u.tick(T0 + 1 + SIX_HOURS, 0), vec![Step::Check]);
-        assert_eq!(u.checked(T0 + 2 + SIX_HOURS, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Refresh]);
+        assert_eq!(u.tick(T0 + 1 + EVERY, 0), vec![Step::Check]);
+        assert_eq!(u.checked(T0 + 2 + EVERY, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Refresh]);
         assert_eq!(u.checked(T0, CheckOutcome::None), vec![], "not checking: ignored");
-        u.tick(T0 + 2 + 2 * SIX_HOURS, SIX_HOURS);
-        assert_eq!(u.checked(T0 + 3 + 2 * SIX_HOURS, CheckOutcome::Found(release("0.1.2")))[1], Step::Notify(text::notice(&v("0.1.2"))), "0.1.2 is new to it");
+        u.tick(T0 + 2 + 2 * EVERY, EVERY);
+        assert_eq!(u.checked(T0 + 3 + 2 * EVERY, CheckOutcome::Found(release("0.1.2")))[1], Step::Notify(text::notice(&v("0.1.2"))), "0.1.2 is new to it");
     }
 
     #[test]
@@ -1252,13 +1259,13 @@ mod tests {
         assert_eq!(s.page, Some(Some(v("0.1.1"))));
         assert!(!s.can_install);
         // The next check brings a verified 0.1.1 (the owner fixed the manifest): still held back, it failed once.
-        u.tick(T0 + 1 + SIX_HOURS, 1 + SIX_HOURS);
-        assert_eq!(u.checked(T0 + 2 + SIX_HOURS, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Refresh]);
+        u.tick(T0 + 1 + EVERY, 1 + EVERY);
+        assert_eq!(u.checked(T0 + 2 + EVERY, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Refresh]);
         assert_eq!(u.phase(), &Phase::Idle);
         assert_eq!(u.record().last_result, Some(LastResult::Unverifiable));
         // A newer version is not held back by it.
-        u.tick(T0 + 2 + 2 * SIX_HOURS, 2 + 2 * SIX_HOURS);
-        assert_eq!(u.checked(T0 + 3 + 2 * SIX_HOURS, CheckOutcome::Found(release("0.1.2"))), vec![Step::Save, Step::Download(release("0.1.2")), Step::Refresh]);
+        u.tick(T0 + 2 + 2 * EVERY, 2 + 2 * EVERY);
+        assert_eq!(u.checked(T0 + 3 + 2 * EVERY, CheckOutcome::Found(release("0.1.2"))), vec![Step::Save, Step::Download(release("0.1.2")), Step::Refresh]);
         // 检查更新 forgives: the person asked.
         let mut u = fresh(Place::Installed);
         u.tick(T0, 0);
@@ -1291,12 +1298,34 @@ mod tests {
         assert_eq!(s.line, text::HASH_FAILED);
         assert_eq!(s.page, Some(Some(v("0.1.1"))));
         assert!(s.can_check && !s.can_install);
-        assert!(run(&mut u, 4000, 1 + SIX_HOURS - 60).is_empty(), "no download on its own");
-        // The next check finds the same version: held back, no download.
-        assert_eq!(u.tick(T0 + 1 + SIX_HOURS, 1 + SIX_HOURS), vec![Step::Check]);
-        assert_eq!(u.checked(T0 + 2 + SIX_HOURS, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Refresh]);
+        // The next check, due by now, finds the same version: held back, no download.
+        assert_eq!(u.tick(T0 + 4060, 4060), vec![Step::Check]);
+        assert_eq!(u.checked(T0 + 4061, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Refresh]);
         assert_eq!(u.phase(), &Phase::Idle);
-        assert_eq!(u.status(T0 + 2 + SIX_HOURS).line, text::HASH_FAILED, "what went wrong stays on the page until the person acts");
+        assert!(run(&mut u, 4120, 4061 + EVERY - 60).is_empty(), "no download on its own");
+        assert_eq!(u.status(T0 + 4061 + EVERY).line, text::HASH_FAILED, "what went wrong stays on the page until the person acts");
+    }
+
+    #[test]
+    fn a_check_on_its_own_does_not_shorten_the_wait_after_a_cut_download() {
+        let cut = || {
+            let mut u = fresh(Place::Installed);
+            u.tick(T0, 0);
+            u.checked(T0, CheckOutcome::Found(release("0.1.1")));
+            assert_eq!(u.downloaded(T0 + 1800, Err(DownloadFailure::Fetch)), vec![Step::Refresh], "cut half an hour in");
+            assert_eq!(u.tick(T0 + EVERY, EVERY), vec![Step::Check]);
+            u
+        };
+        let mut u = cut();
+        assert_eq!(u.checked(T0 + EVERY + 1, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Refresh], "the same release waits on");
+        assert!(run(&mut u, EVERY + 60, 1800 + HOUR - 60).is_empty());
+        assert_eq!(u.tick(T0 + 1800 + HOUR, 1800 + HOUR), vec![Step::Download(release("0.1.1"))]);
+        // Another release does not wait for it, and neither does the person.
+        assert_eq!(cut().checked(T0 + EVERY + 1, CheckOutcome::Found(release("0.1.2"))), vec![Step::Save, Step::Download(release("0.1.2")), Step::Refresh]);
+        let mut u = cut();
+        u.checked(T0 + EVERY + 1, CheckOutcome::Found(release("0.1.1")));
+        u.check_asked();
+        assert_eq!(u.checked(T0 + EVERY + 2, CheckOutcome::Found(release("0.1.1"))), vec![Step::Save, Step::Download(release("0.1.1")), Step::Refresh]);
     }
 
     #[test]
@@ -1576,7 +1605,7 @@ mod tests {
                             seen.last_cut = Some((release.version, now));
                         }
                     }
-                    Event::Checked(_) | Event::Switches { .. } | Event::InstallAsked => seen.last_cut = None,
+                    Event::Switches { .. } | Event::InstallAsked => seen.last_cut = None,
                     Event::CheckAsked if !steps.is_empty() => seen = Seen::default(),
                     _ => {}
                 }
