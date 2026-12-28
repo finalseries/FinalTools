@@ -700,7 +700,7 @@ pub mod text {
 
     /// The summon and history hotkeys of a backup or of the defaults exchange the two in effect: both stay.
     pub fn swapped(summon_new: &str, history_new: &str) -> String {
-        trf!("呼出快捷键 {summon_new} 与剪贴板历史快捷键 {history_new} 正好与现在的互换，两者都没有更改，仍使用原来的快捷键。", "In this backup, the launcher shortcut {summon_new} and the clipboard history shortcut {history_new} are swapped compared with your current ones. Neither was changed, and your current shortcuts still work.")
+        trf!("呼出快捷键 {summon_new} 与剪贴板历史快捷键 {history_new} 正好与现在的互换，两者都没有更改，仍使用原来的快捷键。", "The launcher shortcut {summon_new} and the clipboard history shortcut {history_new} are your current two swapped. Neither was changed, and your current shortcuts still work.")
     }
 
     /// D11: a kept command hotkey equal to the restored summon or history hotkey, as the table holds it after the
