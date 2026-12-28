@@ -279,7 +279,8 @@ after keystrokes.
   - *Files on their way in.* Where the panel takes files (it has a `drop_zone`, or it is the plug-in's own window) and the
     main button is down, the press may be the beginning of a drag from File Explorer. Let go over the input window it was, and
     the window stays for more of them, until the next press ends elsewhere or yet another window is in front. Let go anywhere
-    else it hides. So files are dragged in from a window that shows beside the panel.
+    else it hides. What was dropped counts though the panel then shows its work and no `drop_zone`; a press elsewhere hides
+    the window at once from then on. So files are dragged in from a window that shows beside the panel.
 - **A confirm step comes first.** A command hotkey whose action asks first can be pressed while a panel is open, the
   window shown or hidden. The step is drawn and takes the keys, the presses and the typing as it does over the result
   lines, and the box shows empty (D8). The panel stays open under it (`cover_with_step`), and what the person typed and

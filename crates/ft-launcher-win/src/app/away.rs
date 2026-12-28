@@ -55,12 +55,13 @@ struct Drag {
     dropped: Option<isize>,
 }
 
-/// `takes_files`: the panel takes files dropped on it.
+/// `takes_files`: the panel takes files dropped on it, now. Once it has them it may show something else, so what was dropped
+/// counts without it.
 fn next(drag: &mut Drag, takes_files: bool, seen: Seen) -> Next {
     match seen.front {
         Front::Ours => Next::Settled,
         Front::Nobody | Front::Plugin => Next::Look,
-        Front::Other(_) if !takes_files => Next::Hide,
+        Front::Other(_) if seen.held && !takes_files => Next::Hide,
         Front::Other(_) if seen.held => {
             drag.held = true;
             Next::Look
@@ -212,5 +213,20 @@ mod tests {
         assert_eq!(after(true, &[down, dropped, down, (EXPLORER, false, false)]), Next::Hide, "a click after a drop");
         assert_eq!(after(true, &[down, dropped, (Front::Other(2), false, true)]), Next::Hide, "another window after a drop");
         assert_eq!(after(true, &[down, dropped, (Front::Ours, false, true)]), Next::Settled);
+    }
+
+    /// The panel shows what it does with the files, and no place for more, as soon as it has them.
+    #[test]
+    fn a_panel_that_took_the_files_stays_though_it_takes_no_more() {
+        let seen = |held, over| Seen { front: EXPLORER, held, over };
+        // Changed after the look that found the drop, and before it.
+        for at_the_drop in [true, false] {
+            let mut drag = Drag::default();
+            assert_eq!(next(&mut drag, true, seen(true, false)), Next::Look);
+            assert_eq!(next(&mut drag, at_the_drop, seen(false, true)), Next::Look, "dropped");
+            assert_eq!(next(&mut drag, false, seen(false, true)), Next::Look, "no place for more: it stays");
+            assert_eq!(next(&mut drag, false, seen(false, false)), Next::Look, "wherever the pointer goes");
+            assert_eq!(next(&mut drag, false, seen(true, false)), Next::Hide, "a press elsewhere is no drag to it");
+        }
     }
 }
