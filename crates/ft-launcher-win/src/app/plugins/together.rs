@@ -315,8 +315,9 @@ mod tests {
         assert_eq!((offered().len(), stepping()), (0, true), "not while a step is under way");
         wait_and_drain();
         assert_eq!((offered().len(), under_way(), stepping()), (1, None, false));
-        renew::pressed();
-        renew::pressed();
+        let asks = renew::asks();
+        renew::pressed(asks);
+        renew::pressed(asks);
         assert_eq!((offered().len(), under_way().map(|p| p.count)), (0, Some(1)));
         assert_eq!(renew::told(true, Instant::now()), None, "not before it is in");
         wait_and_drain();

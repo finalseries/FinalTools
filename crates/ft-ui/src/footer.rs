@@ -95,6 +95,8 @@ pub struct Footer {
     pub says: Option<(String, String)>,
     /// What there is of an update.
     pub renewal: Option<Renewal>,
+    /// What a press on it asks for, in the host's own terms: the press brings it back, so that the host does what was drawn.
+    pub asks: u64,
 }
 
 /// `keys` as caps, `Ctrl+Enter` as two.

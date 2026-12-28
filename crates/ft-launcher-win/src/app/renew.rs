@@ -46,9 +46,27 @@ enum Asked {
 
 /// What the button named when it was pressed: the program's version, and the plug-ins by id. Nothing else is brought in for
 /// that press, nor what was found since, nor when it is tried again.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Agreed {
     program: Option<String>,
     plugins: Vec<(String, Version)>,
+}
+
+impl Agreed {
+    /// The number a press brings back for it.
+    fn asks(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        self.program.hash(&mut h);
+        for (id, version) in &self.plugins {
+            (id, version.to_string()).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn if_any(self) -> Option<Agreed> {
+        (self.program.is_some() || !self.plugins.is_empty()).then_some(self)
+    }
 }
 
 /// An update that is in, and not told for long enough yet.
@@ -150,6 +168,25 @@ fn ready() -> bool {
     ASKED.get().is_none() && !plugins::stepping() && bar() != Some(Program::Checking)
 }
 
+/// What a press on the offer asks for now: all there is.
+fn offered() -> Option<Agreed> {
+    let program = match bar() {
+        Some(Program::Offer { version, .. }) => Some(version),
+        _ => None,
+    };
+    ready().then(|| Agreed { program, plugins: plugins::offered() })?.if_any()
+}
+
+/// What 重试 asks for: what the last press named, as far as that can still be brought in.
+fn again() -> Option<Agreed> {
+    let now = offered()?;
+    AGREED.with(|a| {
+        let named = a.borrow();
+        let plugins = now.plugins.into_iter().filter(|p| named.plugins.contains(p)).collect();
+        Agreed { program: now.program.filter(|v| named.program.as_ref() == Some(v)), plugins }.if_any()
+    })
+}
+
 /// The next ring begins empty.
 pub(super) fn ring_gone() {
     RING.with(|r| *r.borrow_mut() = None);
@@ -174,7 +211,24 @@ pub(super) fn draw(a: &App, scene: &mut ft_ui::input_window::Scene) {
         scene.footer.renewal = Some(Renewal::Done { says, at });
     } else {
         scene.footer.renewal = shows(!a.plugins.is_open() && a.session.confirm().is_none(), now);
+        scene.footer.asks = asks_of(scene.footer.renewal.as_ref());
     }
+}
+
+/// The number for what a press on this asks for.
+fn asks_of(shown: Option<&Renewal>) -> u64 {
+    let asks = match shown {
+        Some(Renewal::Offer { .. }) => offered(),
+        Some(Renewal::Failed { .. }) => again(),
+        _ => None,
+    };
+    asks.map_or(0, |a| a.asks())
+}
+
+/// As a frame drawn now would have it.
+#[cfg(test)]
+pub(super) fn asks() -> u64 {
+    asks_of(shows(true, Instant::now()).as_ref())
 }
 
 /// What failed, what is under way or what there is, where the bar is `free` for it.
@@ -241,7 +295,7 @@ fn failed(now: Instant) -> Option<Renewal> {
     FAILURE.with(|f| {
         let mut f = f.borrow_mut();
         f.take_if(|(_, since)| now.saturating_duration_since(*since) >= FAILED);
-        f.as_ref().map(|(why, _)| Renewal::Failed { says: text::FAILED.to_string(), verb: ready().then(|| text::AGAIN.to_string()), why: why.clone() })
+        f.as_ref().map(|(why, _)| Renewal::Failed { says: text::FAILED.to_string(), verb: again().map(|_| text::AGAIN.to_string()), why: why.clone() })
     })
 }
 
@@ -256,22 +310,15 @@ fn fail(why: &str) {
     gui::refresh();
 }
 
-/// 立即更新 pressed, or 重试 on one that failed.
-pub(super) fn pressed() {
-    if !ready() {
-        return;
-    }
-    let mut plugins = plugins::offered();
-    // 重试 is for what the first press named, and no more.
-    if FAILURE.with(|f| f.borrow_mut().take()).is_none() {
-        let program = match bar() {
-            Some(Program::Offer { version, .. }) => Some(version),
-            _ => None,
-        };
-        AGREED.with(|a| *a.borrow_mut() = Agreed { program, plugins: plugins.clone() });
-    } else {
-        AGREED.with(|a| plugins.retain(|p| a.borrow().plugins.contains(p)));
-    }
+/// 立即更新 pressed, or 重试 on one that failed: `asks` is what the frame under the press named.
+pub(super) fn pressed(asks: u64) {
+    let Some(named) = [again(), offered()].into_iter().flatten().find(|a| a.asks() == asks) else {
+        // Something else is there by now: the next frame names it, for a press of its own.
+        return gui::refresh();
+    };
+    let plugins = named.plugins.clone();
+    AGREED.with(|a| *a.borrow_mut() = named);
+    FAILURE.with(|f| *f.borrow_mut() = None);
     ring_gone();
     BEFORE.set(0);
     CAME_IN.with(|c| c.borrow_mut().clear());
@@ -280,7 +327,6 @@ pub(super) fn pressed() {
         if let After::Failed(why) = program() {
             fail(&why);
         }
-        // Nothing of it was there any more, or the press was on one that failed.
         return gui::refresh();
     }
     ASKED.set(Some(Asked::Plugins));
@@ -590,10 +636,17 @@ mod tests {
         play(Some(Played { now: program(9), then: Some(Program::Restarting), ..Played::default() }));
         names(None, &echo());
         FAILURE.with(|f| *f.borrow_mut() = Some(("下载插件包失败。".into(), Instant::now())));
-        pressed();
-        assert_eq!((play(None).unwrap().installs, ASKED.get()), (0, None), "the plug-ins failed, and no restart was asked for");
+        assert!(matches!(shows(true, Instant::now()), Some(Renewal::Failed { verb: None, .. })), "the plug-ins failed, and are not there any more");
+        pressed(asks());
+        assert_eq!((play(None).unwrap().installs, ASKED.get()), (0, None), "no restart was asked for");
+        FAILURE.with(|f| *f.borrow_mut() = None);
         play(Some(Played { now: program(9), then: Some(Program::Restarting), ..Played::default() }));
-        pressed();
+        let drawn = asks();
+        play(Some(Played { now: Some(Program::Offer { version: "0.14.1".into(), size: 9 }), then: Some(Program::Restarting), ..Played::default() }));
+        pressed(drawn);
+        assert_eq!((play(None).unwrap().installs, ASKED.get()), (0, None), "another version by the time the press is heard");
+        play(Some(Played { now: program(9), then: Some(Program::Restarting), ..Played::default() }));
+        pressed(drawn);
         assert_eq!((play(None).unwrap().installs, ASKED.take()), (1, Some(Asked::Program)), "a press on what the bar offers");
     }
 
@@ -619,6 +672,8 @@ mod tests {
     fn one_that_failed_is_tried_again_only_while_something_can_begin() {
         let now = Instant::now();
         FAILURE.with(|f| *f.borrow_mut() = Some(("下载失败".into(), now)));
+        names(Some("0.14.0"), &[]);
+        play(Some(Played { now: program(9), ..Played::default() }));
         let verb = |now| match failed(now) {
             Some(Renewal::Failed { verb, .. }) => verb,
             other => panic!("{other:?}"),
@@ -626,7 +681,7 @@ mod tests {
         assert_eq!(verb(now).as_deref(), Some("重试"));
         play(Some(Played { now: Some(Program::Checking), ..Played::default() }));
         assert_eq!(verb(now), None, "a check is under way");
-        pressed();
+        pressed(asks());
         assert!(failed(now).is_some(), "and why stays");
         play(None);
         assert_eq!(failed(now + FAILED), None);

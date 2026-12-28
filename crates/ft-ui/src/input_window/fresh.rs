@@ -68,13 +68,14 @@ pub(super) fn under(at: f32, still: bool, t: &Theme, radius: f32) -> Option<AnyE
 
 /// The window's edge and the light, over everything else. Nothing in it takes the pointer.
 pub(super) fn over(at: f32, still: bool, t: &Theme, radius: f32) -> Option<AnyElement> {
+    let still = still || t.high_contrast;
     let bright = shine(at, still);
     if bright <= 0.0 {
         return None;
     }
     let accent = Hsla::from(t.selected_background);
     let edge = whole().rounded(px(radius)).border(px(HIGH)).border_color(accent.opacity(if t.high_contrast { 1.0 } else { bright }));
-    let light = runs(at).filter(|_| !still && !t.high_contrast).map(|along| {
+    let light = runs(at).filter(|_| !still).map(|along| {
         canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {

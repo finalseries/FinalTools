@@ -260,7 +260,8 @@ pub enum InputEvent {
     /// A click on the left end of the bar at the bottom: the window's menu, or the open plug-in's.
     FooterMenu,
     /// A click on 立即更新, in that bar.
-    RenewClicked,
+    /// With [`Footer::asks`] as it was drawn.
+    RenewClicked(u64),
     /// A click on what Enter does, in that bar.
     FooterEnter,
     /// Ctrl+K with no panel drawn, or a click on what says so in the bar: the selected line's menu.
@@ -1578,7 +1579,8 @@ impl Render for InputWindow {
         let footer_host = self.host.clone();
         let radius = glass::window_radius(self.shared.rounded.get());
         let renew_host = self.host.clone();
-        let bottom = footer::draw(&scene.footer, right, &t, scale, radius, scene.still, (move || footer_host.event(InputEvent::FooterMenu), move || renew_host.event(InputEvent::RenewClicked)))
+        let asks = scene.footer.asks;
+        let bottom = footer::draw(&scene.footer, right, &t, scale, radius, scene.still, (move || footer_host.event(InputEvent::FooterMenu), move || renew_host.event(InputEvent::RenewClicked(asks))))
             // A press on the bar beside the panel's open menu closes that and does nothing else.
             .children(menu_open.then(|| self.panel.beside_menu(cx)).flatten());
 
@@ -4726,14 +4728,15 @@ mod tests {
         let mark = |cx: &mut TestAppContext, id: &'static str| gpui::VisualTestContext::from_window(window, cx).debug_bounds(id);
         assert!(mark(cx, "ft-footer-renewal").is_none());
         for (renewal, told) in [
-            (footer::Renewal::Offer { verb: "更新并重启".into(), what: "0.14.0 + 2 个插件".into(), restarts: true }, vec![InputEvent::RenewClicked]),
-            (footer::Renewal::Failed { says: "更新失败".into(), verb: Some("重试".into()), why: "下载失败".into() }, vec![InputEvent::RenewClicked]),
+            (footer::Renewal::Offer { verb: "更新并重启".into(), what: "0.14.0 + 2 个插件".into(), restarts: true }, vec![InputEvent::RenewClicked(7)]),
+            (footer::Renewal::Failed { says: "更新失败".into(), verb: Some("重试".into()), why: "下载失败".into() }, vec![InputEvent::RenewClicked(7)]),
             (footer::Renewal::Failed { says: "更新失败".into(), verb: None, why: "下载失败".into() }, vec![]),
             (footer::Renewal::Under { says: "正在重启…".into(), part: None }, vec![]),
             (footer::Renewal::Under { says: "下载更新".into(), part: Some(0.4) }, vec![]),
             (footer::Renewal::Done { says: "已更新到 0.14.0".into(), at: 0.2 }, vec![]),
         ] {
             host.0.borrow_mut().footer.renewal = Some(renewal);
+            host.0.borrow_mut().footer.asks = 7;
             redraw(cx, &view, window);
             let (menu, at) = (mark(cx, "ft-footer-menu").unwrap(), mark(cx, "ft-footer-renewal").unwrap());
             assert!(at.left() >= menu.right() && at.right() <= mark(cx, "ft-footer-enter").unwrap().left(), "{menu:?} {at:?}");

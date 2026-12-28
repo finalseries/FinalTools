@@ -913,7 +913,7 @@ fn on_event(event: InputEvent, at: u32) {
             }
         }
         InputEvent::FooterMenu => footer_menu(),
-        InputEvent::RenewClicked => renew::pressed(),
+        InputEvent::RenewClicked(asks) => renew::pressed(asks),
         // As Enter would, on what is selected now.
         InputEvent::FooterEnter => {
             if !panel_open {
