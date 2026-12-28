@@ -15,7 +15,8 @@ use ft_prefs_core::{
 };
 use ft_shot_core::{
     ocr::Recognition,
-    settings::{Context, Document, Error, Settings},
+    record::Sound,
+    settings::{Context, Document, Error, Key, Settings},
 };
 use crate::{
     snip::{self, Standing},
@@ -515,13 +516,22 @@ pub(super) fn choose_capture(store: &crate::storage::Store, hk: Hotkey) -> bool 
 
 /// What a result window changed. The helper hears what is stored then, which is something else if it could not be.
 pub(super) fn from_result(prefs: Recognition) {
+    from_helper(&Settings::RECOGNITION, |next| next.set_recognition(prefs));
+}
+
+/// The switches on the bar of a recording (SC-REQ-1102).
+pub(super) fn from_bar(sound: Sound) {
+    from_helper(&Settings::SOUND, |next| next.set_sound(sound));
+}
+
+fn from_helper(keys: &[Key], change: impl FnOnce(&mut Settings)) {
     let stored = with(|a| {
         let file = &mut a.screenshot;
         let mut next = file.values.clone();
-        next.set_recognition(prefs);
+        change(&mut next);
         let result = read(a.store.dir())
             .map_err(|_| UNREADABLE)
-            .and_then(|source| with_recognition(source.as_deref(), &file.values, &next, &context(&file.folders)).map_err(|_| UNREADABLE))
+            .and_then(|source| with_changes(source.as_deref(), keys, &file.values, &next, &context(&file.folders)).map_err(|_| UNREADABLE))
             .and_then(|text| text.map_or(Ok(()), |text| a.store.save_shot(&text)).map_err(|_| centre::general::text::NOT_SAVED));
         if result.is_ok() {
             file.values = next;
@@ -536,12 +546,12 @@ pub(super) fn from_result(prefs: Recognition) {
     centre::screenshot::standing_changed();
 }
 
-/// The file with the settings for recognitions that differ, each on its own as an edit on the page would write it;
-/// `None` when none does.
-fn with_recognition(source: Option<&str>, old: &Settings, next: &Settings, ctx: &Context<'_>) -> Result<Option<String>, Error> {
+/// The file with those of `keys` that differ, each on its own as an edit on the page would write it; `None` when none
+/// does.
+fn with_changes(source: Option<&str>, keys: &[Key], old: &Settings, next: &Settings, ctx: &Context<'_>) -> Result<Option<String>, Error> {
     Document::read(source)?;
     let mut text: Option<String> = None;
-    for key in Settings::RECOGNITION {
+    for &key in keys {
         let mut one = old.clone();
         one.copy_from(key, next);
         if one != *old {
@@ -605,7 +615,6 @@ pub(super) fn test_command(id: usize) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_shot_core::settings::Key;
     use ft_shot_core::settings::Format;
 
     fn home() -> Folders {
@@ -636,12 +645,27 @@ mod tests {
         let ctx = context(&home);
         let old = Document::read(Some(source)).unwrap().effective(&ctx).0;
         let mut next = old.clone();
-        assert_eq!(with_recognition(Some(source), &old, &next, &ctx).unwrap(), None);
+        let keys = &Settings::RECOGNITION;
+        assert_eq!(with_changes(Some(source), keys, &old, &next, &ctx).unwrap(), None);
         next.set_recognition(Recognition { language: Some("ja".into()), ..Default::default() });
-        let text = with_recognition(Some(source), &old, &next, &ctx).unwrap().unwrap();
+        let text = with_changes(Some(source), keys, &old, &next, &ctx).unwrap().unwrap();
         assert_eq!(text, r#"{"v":1,"data":{"quality":88, "ocr_copy":false, "extra":[  1 ],"language":"ja"}}"#);
         assert_eq!(Document::read(Some(&text)).unwrap().effective(&ctx), (next.clone(), vec![]));
-        assert!(with_recognition(Some("{"), &old, &next, &ctx).is_err());
+        assert!(with_changes(Some("{"), keys, &old, &next, &ctx).is_err());
+    }
+
+    /// SC-REQ-1102. A switch that was not touched is not written, so it follows its default.
+    #[test]
+    fn the_switches_of_a_recording_are_stored_one_by_one() {
+        let source = r#"{"v":1,"data":{"quality":88}}"#;
+        let home = home();
+        let ctx = context(&home);
+        let old = Document::read(Some(source)).unwrap().effective(&ctx).0;
+        assert_eq!(old.sound(), Sound { system: true, microphone: false });
+        let mut next = old.clone();
+        next.set_sound(Sound { system: true, microphone: true });
+        let text = with_changes(Some(source), &Settings::SOUND, &old, &next, &ctx).unwrap().unwrap();
+        assert_eq!(text, r#"{"v":1,"data":{"quality":88,"record_microphone":true}}"#);
     }
 
     #[test]
@@ -670,7 +694,7 @@ mod tests {
         );
         assert!(validate_import(&b, &text.replace("\"ocr_key\":null,", ""), &home).is_err());
         // Older than recordings: they go to the folder for videos here.
-        let older = text.replace(r#","record_rate":"thirty","record_folder":"C:\\Videos""#, "");
+        let older = text.replace(r#","record_system":true,"record_microphone":false,"record_rate":"thirty","record_folder":"C:\\Videos""#, "");
         assert!(older.len() < text.len(), "{text}");
         assert_eq!(validate_import(&b, &older, &home).unwrap(), values);
         assert!(validate_import(&b, &text.replace("\"quality\":85", "\"quality\":0"), &home).is_err());

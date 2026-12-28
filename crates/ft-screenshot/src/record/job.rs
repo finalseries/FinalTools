@@ -5,10 +5,14 @@ use super::{
     encode::{self, Error, Film, Writer},
     files,
     grab::{Look, Screen},
+    hear::{known, Ear},
 };
 use ft_shot_core::{
     notice::{Notice, SaveError},
-    record::{nv12, Clock, Ended, FilmName, Pace, LEAST_FREE, SECOND},
+    record::{
+        nv12, pcm, sample_time, Clock, Ended, FilmName, Frame, Pace, Piece, Track, HEARD, LATE,
+        LEAST_FREE, SECOND,
+    },
 };
 use std::{
     path::{Path, PathBuf},
@@ -30,6 +34,8 @@ const FIRST: u64 = 3 * SECOND;
 /// For everything there is to do when the program closes. The host gives it a
 /// second before it ends it.
 const LEAVE: Duration = Duration::from_millis(850);
+/// How long the end waits for the last of the sound, which comes a little late.
+const TAIL: u64 = SECOND / 10;
 
 /// In units of 100 nanoseconds. It stands still while the computer sleeps.
 // https://learn.microsoft.com/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryunbiasedinterrupttimeprecise
@@ -85,7 +91,7 @@ struct Shared {
     leaving: AtomicBool,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -117,6 +123,8 @@ pub struct Plan {
     pub film: Film,
     /// As [`encode::probe`] found.
     pub hardware: bool,
+    /// The sources of the sound. None for a film without a sound track.
+    pub ears: Vec<Ear>,
 }
 
 /// The one recording there can be, for [`leave`].
@@ -228,6 +236,61 @@ fn create(plan: &Plan, name: &FilmName) -> Result<(PathBuf, Writer), Error> {
     Err(Error::Exists)
 }
 
+/// The sound track, from what the sources hear.
+struct Voice<'a> {
+    ears: &'a [Ear],
+    track: Track,
+    mixed: Vec<Frame>,
+    pcm: Vec<u8>,
+}
+
+/// Samples that are written at once.
+const PIECE: usize = HEARD as usize / 10;
+
+impl Voice<'_> {
+    fn write(&mut self, writer: &Writer, piece: Piece, heard: bool) -> Result<(), Error> {
+        self.mixed.clear();
+        self.mixed.resize(piece.count, [0.; 2]);
+        if heard {
+            for ear in self.ears {
+                ear.take(piece.heard, &mut self.mixed);
+            }
+        }
+        pcm(&self.mixed, self.ears.len() > 1, &mut self.pcm);
+        let at = sample_time(piece.film);
+        let end = sample_time(piece.film + piece.count as u64);
+        writer.hear(&self.pcm, at, end - at)
+    }
+
+    /// What was heard before `until`, as far as it is in the film.
+    fn follow(&mut self, writer: &Writer, until: u64) -> Result<(), Error> {
+        while let Some(piece) = self.track.next(until, PIECE) {
+            self.write(writer, piece, true)?;
+        }
+        Ok(())
+    }
+
+    /// As far as all sources are now, or silence for one that is late.
+    fn catch_up(&mut self, writer: &Writer) -> Result<(), Error> {
+        self.follow(writer, sample_time(known(self.ears, LATE)))
+    }
+
+    /// Up to the end of the film, and no further.
+    fn finish(&mut self, writer: &Writer, film: u64, patient: bool) -> Result<(), Error> {
+        self.track.pause(film);
+        let until = now() + TAIL;
+        while patient && !self.track.over() && now() < until {
+            self.follow(writer, sample_time(known(self.ears, TAIL + SECOND)))?;
+            sleep(Duration::from_millis(5));
+        }
+        self.follow(writer, now() + SECOND)?;
+        while let Some(piece) = self.track.rest(film, PIECE) {
+            self.write(writer, piece, false)?;
+        }
+        Ok(())
+    }
+}
+
 fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &Shared) -> Stage {
     let mut held = Vec::new();
     if let Err(stage) = first(&mut screen, orders, &mut held) {
@@ -252,10 +315,24 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     let mut since = None;
     // Nothing is written after a picture that could not be.
     let mut broken = None;
-    clock.run(now());
+    let mut voice = Voice {
+        ears: &plan.ears,
+        track: Track::default(),
+        mixed: Vec::new(),
+        pcm: Vec::new(),
+    };
+    let start = now();
+    clock.run(start);
+    if plan.film.sound {
+        voice.track.run(start, 0);
+    }
     shared.show(|view| view.stage = Stage::Running);
     held.reverse();
     let ended = loop {
+        if let Err(e) = voice.catch_up(&writer) {
+            broken = Some(e);
+            break Some(Ended::Write);
+        }
         let order = match held.pop() {
             Some(order) => Some(order),
             None if running => match orders.try_recv() {
@@ -274,12 +351,18 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
                 running = false;
                 clock.pause(now());
                 let film = clock.film(now());
+                voice.track.pause(film);
                 shared.show(|view| (view.stage, view.film) = (Stage::Paused, film));
                 continue;
             }
             Some(Order::Resume) => {
-                running = true;
-                clock.run(now());
+                if !std::mem::replace(&mut running, true) {
+                    let now = now();
+                    clock.run(now);
+                    if plan.film.sound {
+                        voice.track.run(now, clock.film(now));
+                    }
+                }
                 shared.show(|view| view.stage = Stage::Running);
             }
             Some(Order::Finish(ended)) => break Some(ended),
@@ -327,8 +410,18 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     let lasts = clock.film(now()).saturating_sub(since).max(least);
     let last = match broken {
         Some(e) => Err(e),
-        None => writer.write(&pixels, since, lasts),
+        None => writer.write(&pixels, since, lasts).and_then(|()| {
+            let patient = !shared.leaving.load(Ordering::Acquire);
+            match plan.film.sound {
+                true => voice.finish(&writer, since + lasts, patient),
+                false => Ok(()),
+            }
+        }),
     };
+    // The film is put in order without the microphone.
+    for ear in &plan.ears {
+        ear.want(false);
+    }
     let closed = writer.finish();
     let failed = last.and(closed).err();
     if let Some(e) = failed.filter(|_| written == 0) {
