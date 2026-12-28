@@ -36,6 +36,8 @@ fn every_setting_has_an_independent_default_validation_and_reset() {
         (Key::OcrPicture, json!(true), json!(false), json!(1)),
         (Key::OcrMarks, json!(false), json!(true), json!("yes")),
         (Key::OcrSize, json!("normal"), json!("huge"), json!(120)),
+        (Key::RecordSystem, json!(true), json!(false), json!(null)),
+        (Key::RecordMicrophone, json!(false), json!(true), json!("on")),
         (Key::RecordRate, json!("thirty"), json!("sixty"), json!(30)),
         (Key::RecordFolder, json!(CTX.videos), json!(r"Z:\不存在"), json!("")),
     ] {
@@ -214,7 +216,7 @@ fn a_backup_from_before_the_result_settings_still_imports() {
     }
     assert_eq!(Settings::from_backup(&data.to_string(), &ctx), Ok(Settings::defaults(&ctx)));
     // Then the recordings came.
-    for key in [Key::RecordRate, Key::RecordFolder] {
+    for key in [Key::RecordRate, Key::RecordFolder, Key::RecordSystem, Key::RecordMicrophone] {
         data.as_object_mut().unwrap().remove(key.name());
     }
     assert_eq!(Settings::from_backup(&data.to_string(), &ctx), Ok(Settings::defaults(&ctx)));

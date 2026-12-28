@@ -10,12 +10,13 @@ use crate::{
     annotate::AnnotatePrefs,
     notice::{FileName, Notice},
     ocr::{Languages, Recognition},
+    record::Sound,
     settings::{valid_folder, Format, SaveMode, Settings},
 };
 use ft_common::lang::Lang;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
 pub const MAX_JSON: usize = 1 << 20;
 
 /// One successful parent directory, only for the lifetime of the host.
@@ -209,6 +210,9 @@ pub enum FromHelper {
     AnnotatePrefs(AnnotatePrefs),
     /// A result window changed them. The host stores what is new.
     Recognition(Recognition),
+    /// The switches on the bar of a recording changed. The host stores what is
+    /// new (SC-REQ-1102).
+    RecordSound(Sound),
     RequestSaveContext {
         id: u64,
     },

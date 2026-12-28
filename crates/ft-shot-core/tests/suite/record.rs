@@ -224,3 +224,149 @@ fn a_part_of_a_turned_screen_comes_out_upright() {
         assert_eq!(sides, if card.0 == 5 { (3, 2) } else { (2, 3) }, "{turn:?}");
     }
 }
+
+/// A tone of so many samples from a place on, which tells where each one belongs.
+fn tone(from: u64, count: usize) -> Vec<Frame> {
+    let one = |n: u64| ((n % 480) as f32 / 480. * std::f32::consts::TAU).sin() * 0.5;
+    (from..from + count as u64).map(|n| [one(n), -one(n)]).collect()
+}
+
+fn taken(line: &mut Line, from: u64, count: usize) -> Vec<Frame> {
+    let mut out = vec![[0.; 2]; count];
+    line.take(from, &mut out);
+    out
+}
+
+#[test]
+fn what_is_heard_is_kept_as_it_is_and_silence_where_there_was_none() {
+    let mut line = Line::default();
+    for n in 0..20 {
+        line.hear(sample_time(48_000 + n * 480), &tone(48_000 + n * 480, 480), false);
+    }
+    assert_eq!(line.end(), 48_000 + 9600);
+    // Two samples late, which is a 24 000th of a second.
+    assert_eq!(taken(&mut line, 48_002, 4800), tone(48_000, 4800));
+    // What was taken is gone, and what is not there yet is silent.
+    assert_eq!(taken(&mut line, 48_000, 4000), vec![[0.; 2]; 4000]);
+    let rest = taken(&mut line, 57_000, 1200);
+    assert_eq!(rest[..600], tone(56_998, 600));
+    assert_eq!(rest[600..], [[0.; 2]; 600]);
+    // Nothing played for 5 seconds. Then it goes on in its place.
+    let later = 57_600 + 5 * 48_000;
+    line.hear(sample_time(later), &tone(later, 4800), false);
+    assert_eq!(taken(&mut line, later - 480, 480), vec![[0.; 2]; 480]);
+    assert_eq!(taken(&mut line, later + 2, 4000), tone(later, 4000));
+    // After a long one as well, without keeping all the silence.
+    let later = later + 3600 * 48_000;
+    line.hear(sample_time(later), &tone(later, 4800), false);
+    assert_eq!(taken(&mut line, later + 2, 4000), tone(later, 4000));
+}
+
+/// A device that starts again can give what it gave already.
+#[test]
+fn nothing_is_heard_twice() {
+    let mut line = Line::default();
+    line.hear(sample_time(48_000), &tone(48_000, 9600), false);
+    line.hear(sample_time(52_800), &tone(52_800, 9600), false);
+    assert_eq!(line.end(), 62_400);
+    let all = taken(&mut line, 48_002, 14_398);
+    assert_eq!(all[..9596], tone(48_000, 9596));
+    assert_eq!(all[9600..], tone(57_600, 4798));
+}
+
+/// SC-REQ-1118: devices of which the clock is wrong by 200 in a million, for half an hour.
+#[test]
+fn a_clock_that_runs_differently_does_not_move_the_sound() {
+    for rate in [48_010_u64, 47_990] {
+        let mut line = Line::default();
+        let (mut place, mut worst, mut last) = (0_u64, 0, 0_f32);
+        for n in 0..30 * 60 * 100_u64 {
+            // Two of the system's packets are a little early or late.
+            let jitter = (n * 7919 % 11) * SECOND / 5000;
+            let at = SECOND + n * 480 * SECOND / rate + jitter;
+            // A slow tone: each step of it is small, unless something is missing.
+            let one = |k: u64| (((n * 480 + k) % 4800) as f32 / 4800. * std::f32::consts::TAU).sin();
+            let frames: Vec<_> = (0..480).map(|k| [one(k); 2]).collect();
+            line.hear(at, &frames, false);
+            let true_end = sample(SECOND + (n + 1) * 480 * SECOND / rate);
+            worst = worst.max(line.end().abs_diff(true_end));
+            let start = if n == 0 { line.end() - 480 } else { place };
+            let count = (line.end() - start) as usize;
+            let got = taken(&mut line, start, count);
+            for [x, _] in got {
+                assert!((x - last).abs() < 0.004, "{n}: {last} {x}");
+                last = x;
+            }
+            place = line.end();
+        }
+        // 20 of the 100 milliseconds there are.
+        assert!(worst < 960, "{worst}");
+    }
+}
+
+/// SC-REQ-1105.
+#[test]
+fn a_pause_is_not_in_the_sound_and_the_length_is_that_of_the_film() {
+    let mut track = Track::default();
+    let mut clock = Clock::default();
+    let (mut pieces, mut now) = (Vec::new(), 77 * SECOND);
+    // An odd time for each, so that rounding could add up.
+    for _ in 0..300 {
+        clock.run(now);
+        track.run(now, clock.film(now));
+        now += SECOND / 7 + 3;
+        pieces.extend(std::iter::from_fn(|| track.next(now - LATE.min(SECOND / 20), 1000)));
+        assert!(!track.over());
+        clock.pause(now);
+        track.pause(clock.film(now));
+        now += SECOND + 11;
+        pieces.extend(std::iter::from_fn(|| track.next(now, 1000)));
+        assert!(track.over());
+    }
+    let film = clock.film(now);
+    let mut done = 0;
+    for piece in &pieces {
+        assert!(piece.count > 0 && piece.count <= 1000);
+        assert_eq!(piece.film, done);
+        done += piece.count as u64;
+        // From the time of the film to that of the clock and back.
+        let turn = film / 300 + SECOND + 11;
+        let since = sample_time(piece.heard) + SECOND / 1000 - 77 * SECOND;
+        let of_film = since / turn * (film / 300) + since % turn;
+        assert!(sample(of_film).abs_diff(piece.film + 48) < 4, "{piece:?}");
+    }
+    assert_eq!(done, sample(film));
+    assert_eq!(track.rest(film, 1000), None);
+    let rest = track.rest(film + SECOND / 30, 1000).unwrap();
+    assert_eq!((rest.film, rest.count), (done, 1000));
+    assert_eq!(track.rest(film + SECOND / 30, 1000).unwrap().count, 600);
+}
+
+/// SC-REQ-1117.
+#[test]
+fn two_sources_are_added_and_never_cut_off() {
+    let of = |frames: &[Frame], several| {
+        let mut bytes = Vec::new();
+        pcm(frames, several, &mut bytes);
+        bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect::<Vec<_>>()
+    };
+    assert_eq!(of(&[[1., -1.], [0., 0.5], [2., -2.]], false), [32767, -32767, 0, 16384, 32767, -32767]);
+    assert_eq!(of(&[[0.5, -0.8]], true), [16384, -26214]);
+    let loud: Vec<_> = (0..200).map(|n| [n as f32 / 100., -(n as f32) / 100.]).collect();
+    let soft = of(&loud, true);
+    for pair in soft.as_chunks::<2>().0.windows(2) {
+        assert!(pair[1][0] > pair[0][0] && pair[1][0] < 32767 && pair[1][1] == -pair[1][0]);
+    }
+    let mut line = [Line::default(), Line::default()];
+    let mut out = vec![[0.; 2]; 100];
+    for line in &mut line {
+        line.hear(SECOND, &[[0.25, 0.]; 200], false);
+        line.take(48_050, &mut out);
+    }
+    assert_eq!(out, vec![[0.5, 0.]; 100]);
+}
+
+#[test]
+fn the_level_has_a_step_for_each_time_it_is_twice_as_loud() {
+    assert_eq!([0., 0.001, 0.0079, 0.03, 0.5, 0.51, 1., 3.].map(level), [0, 0, 2, 3, 7, 8, 8, 8]);
+}

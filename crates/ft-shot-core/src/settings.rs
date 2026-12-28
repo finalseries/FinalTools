@@ -1,7 +1,7 @@
 //! SC-REQ-123/124. A snapshot never doubles as the file to write back.
 use crate::{
     ocr::{Layout, Recognition, TextSize},
-    record::Rate,
+    record::{Rate, Sound},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
@@ -109,6 +109,8 @@ settings! {
     OcrPicture ocr_picture: bool = true, "识别结果旁显示原图", "Show the picture beside the text";
     OcrMarks ocr_marks: bool = false, "在原图上标出识别到的文字", "Mark recognized text on the picture";
     OcrSize ocr_size: TextSize = TextSize::Normal, "识别结果的文字大小", "Size of recognized text";
+    RecordSystem record_system: bool = true, "录制系统声音", "Record system sound";
+    RecordMicrophone record_microphone: bool = false, "录制麦克风", "Record the microphone";
     RecordRate record_rate: Rate = Rate::Thirty, "影片流畅度", "Video smoothness";
     RecordFolder record_folder: String = ctx.videos.to_owned(), "录屏文件夹", "Recording folder";
 }
@@ -116,7 +118,7 @@ settings! {
 impl Key {
     /// Newer than the first backups, which cannot name it.
     fn newer(self) -> bool {
-        matches!(self, Self::OcrLayout | Self::OcrCopy | Self::OcrPicture | Self::OcrMarks | Self::OcrSize | Self::RecordRate | Self::RecordFolder)
+        matches!(self, Self::OcrLayout | Self::OcrCopy | Self::OcrPicture | Self::OcrMarks | Self::OcrSize | Self::RecordSystem | Self::RecordMicrophone | Self::RecordRate | Self::RecordFolder)
     }
 
     fn in_range(self, value: &Value, ctx: &Context<'_>) -> bool {
@@ -281,6 +283,17 @@ impl Settings {
         self.ocr_picture = r.picture;
         self.ocr_marks = r.marks;
         self.ocr_size = r.size;
+    }
+
+    /// The keys a [`Sound`] holds.
+    pub const SOUND: [Key; 2] = [Key::RecordSystem, Key::RecordMicrophone];
+
+    pub fn set_sound(&mut self, sound: Sound) {
+        (self.record_system, self.record_microphone) = (sound.system, sound.microphone);
+    }
+
+    pub fn sound(&self) -> Sound {
+        Sound { system: self.record_system, microphone: self.record_microphone }
     }
 
     pub fn recognition(&self) -> Recognition {

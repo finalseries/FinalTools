@@ -2,8 +2,10 @@
 //! encoder or a disk. Times are in units of 100 nanoseconds.
 mod color;
 mod pointer;
+mod sound;
 pub use color::nv12;
 pub use pointer::{Kind, Shape};
+pub use sound::*;
 
 use crate::{
     output::{numbered, LocalTime},
