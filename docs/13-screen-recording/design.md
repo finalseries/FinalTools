@@ -76,19 +76,23 @@ one picture, from reading it to handing it to the encoder. The screen was mostly
 A film that was cut off after 60 seconds by ending the process could be played, with 1796 of 1800 pictures. Putting a film of 60
 seconds in order took 0.22 seconds.
 
-Sound against picture, on 2026-12-29. A page or a test flashes and beeps by the same clock, and the film is read again.
+Sound against picture, on 2026-12-29. A test or a window flashes and beeps by the same clock, and the film is read again.
 
 | Film | Sound against picture | Length of the film and of its sound |
 | --- | --- | --- |
 | 20 seconds with a pause, 320 × 240, sound of the system | 13 ms at most | 20.03 and 20.05 s |
-| 30 minutes with a pause, the same | 28 ms at most, 12 ms at the end | 1800.03 and 1800.04 s |
-| 16 seconds with a pause, recorded with the bar from a web page | 7 to 42 ms early | 15.83 s |
+| 30 minutes with a pause, the same | 12 ms, once 34 ms, all 2572 beeps there | 1800.03 and 1800.04 s |
+| 19 seconds with a pause, recorded with the bar from a window | 13 to 51 ms early | 19.03 and 19.05 s |
 
-One picture lasts 33 ms, and a flash is seen in the first picture after it. A microphone was open after 31 to 69 ms, a headset
+One picture lasts 33 ms, and a flash is seen in the first picture after it. A window draws its flash late as well. Putting the 30
+minutes in order took 2.6 seconds. A microphone was open after 31 to 69 ms, a headset
 after 633 ms.
 
 ## 4. Limits
 
 - One monitor, and at least 64 × 64 pixels.
+- While a program uses the microphone of a Bluetooth headset, Windows gives silence for what is played on that headset, and for
+  some seconds after. That was seen with one that is the default playback device, also with a capture that was opened anew. The
+  sound of the system is then missing in the film. With another microphone it is there.
 - What a program keeps from being captured is black or missing in the film.
 - A film of a screen that shows HDR has the colours Windows gives for a usual screen.
