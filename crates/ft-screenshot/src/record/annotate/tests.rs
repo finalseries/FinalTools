@@ -419,3 +419,61 @@ fn a_look_is_kept_for_what_comes_next() {
     this.open(STRIP).unwrap();
     assert_eq!(this.bar.unwrap().rect, moved);
 }
+
+/// The messages Windows has for these windows, as the outer loop hands them on.
+fn pump(this: &mut Annotate) {
+    unsafe {
+        let mut m = MSG::default();
+        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+    go(this, &[]);
+}
+
+/// SC-REQ-1124: the press that ends a text is also one on the bar.
+#[test]
+fn the_first_press_after_a_text_counts() {
+    let _guard = gdi();
+    let Some((mut this, over)) = annotate(AnnotateSession::default()) else {
+        return;
+    };
+    this.open(STRIP).unwrap();
+    click(&mut this, Button::Tool(Tool::Text));
+    drag(&mut this, (30, 40), (30, 40));
+    pump(&mut this);
+    let Some(editor) = this.editor.as_ref().map(TextEdit::hwnd) else {
+        eprintln!("NOT RUN: another program came to the front");
+        return;
+    };
+    unsafe {
+        let edit = GetWindow(editor, GW_CHILD).unwrap();
+        SendMessageW(edit, WM_CHAR, Some(WPARAM('字' as usize)), Some(LPARAM(1)));
+    }
+    pump(&mut this);
+    if unsafe { GetForegroundWindow() } != editor {
+        eprintln!("NOT RUN: the box may not come to the front here");
+    }
+    let bar = this.bar.unwrap();
+    let slots = toolbar::slots(bar);
+    let pen = Button::Tool(Tool::Freehand);
+    let r = slots.into_iter().find(|(b, _)| *b == pen).unwrap().1;
+    let (x, y) = (
+        r.left.midpoint(r.right) - bar.area().left,
+        r.top.midpoint(r.bottom) - bar.area().top,
+    );
+    let at = LPARAM((y << 16 | x) as isize);
+    let tools = this.tools.hwnd();
+    unsafe { SendMessageW(tools, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(at)) };
+    go(&mut this, &[]);
+    assert!(this.editor.is_none() && this.pressed == Some(pen));
+    pump(&mut this);
+    // Another program in front would have taken the mouse by now.
+    assert_eq!(this.pressed, Some(pen));
+    unsafe { SendMessageW(tools, WM_LBUTTONUP, None, Some(at)) };
+    go(&mut this, &[]);
+    assert!(!this.owed && this.session.selected_tool() == Some(Tool::Freehand));
+    assert!(matches!(&over.marks()[..], [Mark::Text { text, .. }] if text == "字"));
+    this.leave();
+}

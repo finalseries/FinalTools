@@ -113,6 +113,8 @@ pub struct Annotate {
     picker: Option<ColorPickerJob>,
     /// In front before one of these was.
     back: HWND,
+    /// It gets the keyboard back when the button of the mouse is up.
+    owed: bool,
     marks: Window,
     catcher: Window,
     tools: Window,
@@ -201,6 +203,7 @@ impl Annotate {
             editor: None,
             picker: None,
             back: HWND::default(),
+            owed: false,
             marks,
             catcher,
             tools,
@@ -268,6 +271,7 @@ impl Annotate {
 
     /// The marks stay, and the mouse is for the program below again.
     pub fn close(&mut self) {
+        self.settle();
         self.finish_text(false);
         self.picker = None;
         self.session.cancel_drag();
@@ -295,7 +299,7 @@ impl Annotate {
         };
         let text = editor.finish_and_read();
         // Before it goes, or Windows chooses who is next.
-        if unsafe { GetForegroundWindow() } == editor.hwnd() {
+        if unsafe { GetForegroundWindow() } == editor.hwnd() && !self.owed {
             self.give_back();
         }
         drop(editor);
@@ -305,6 +309,14 @@ impl Annotate {
             self.session.select_last();
         }
         (self.stale, self.worn) = (true, true);
+    }
+
+    /// The button is up, or what it was pressed for is over.
+    fn settle(&mut self) {
+        // The user can have gone on elsewhere already.
+        if std::mem::take(&mut self.owed) && in_front() {
+            self.give_back();
+        }
     }
 
     fn give_back(&self) {
@@ -371,6 +383,7 @@ impl Annotate {
             Heard::Down(On::Tools, at, _) => self.press(at),
             Heard::Move(On::Tools, at, _) => self.move_on_bar(at),
             Heard::Up(On::Tools, at, _) => {
+                self.settle();
                 self.held = None;
                 if let Some(button) = self.pressed.take() {
                     self.worn = true;
@@ -391,6 +404,7 @@ impl Annotate {
                 }
             }
             Heard::Lost => {
+                self.settle();
                 self.session.end_change();
                 self.held = None;
                 self.worn |= self.pressed.take().is_some();
@@ -426,6 +440,12 @@ impl Annotate {
 
     fn press(&mut self, at: Point) {
         let button = self.button(at).filter(|b| self.enabled(*b));
+        // With another program in front, Windows would take the mouse from the
+        // bar, and the release would never come.
+        self.owed = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.hwnd() == unsafe { GetForegroundWindow() });
         self.finish_text(button.is_some_and(Button::styles));
         self.pressed = button;
         self.worn = true;
