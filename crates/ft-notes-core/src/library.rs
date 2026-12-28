@@ -21,6 +21,14 @@ pub const UNFILED: Text = Text::new("未分类", "Uncategorized");
 pub const UNFILED_EXPORTED: &str = UNFILED.both()[0];
 pub const TRASH: Text = Text::new("最近删除", "Recently deleted");
 
+/// REQ-442: neither name of a fixed place, whichever the language shows.
+pub(crate) fn reserved_folder_names() -> impl Iterator<Item = String> {
+    [ALL, UNFILED, TRASH]
+        .into_iter()
+        .flat_map(Text::both)
+        .map(str::to_lowercase)
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Folder {
     pub id: FolderId,
@@ -363,15 +371,9 @@ impl Library {
             .folders
             .iter()
             .filter(|f| Some(f.id) != own)
-            .map(|f| f.name.as_str());
+            .map(|f| f.name.to_lowercase());
         let wanted = name.to_lowercase();
-        // REQ-442: neither name of a fixed place, whichever the language shows.
-        if [ALL, UNFILED, TRASH]
-            .into_iter()
-            .flat_map(|t| -> [&str; 2] { t.both() })
-            .chain(others)
-            .any(|n| n.to_lowercase() == wanted)
-        {
+        if reserved_folder_names().chain(others).any(|n| n == wanted) {
             return Err(FolderError::NameTaken);
         }
         Ok(name.to_owned())

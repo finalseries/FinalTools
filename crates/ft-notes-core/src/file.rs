@@ -11,7 +11,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::library::{Folder, Library};
+use crate::library::{reserved_folder_names, Folder};
 use crate::note::{Body, FolderId, Head, Line, LineId, Mark, NoteId, Picture, Style, Words};
 
 pub const VERSION: u32 = 2;
@@ -190,11 +190,16 @@ pub fn write_folders(folders: &[Folder]) -> String {
 /// allowed (REQ-1125). An id of a folder that became one with another counts too.
 pub fn read_folders(text: &str) -> Result<Vec<Folder>, ReadError> {
     let (v, stored): (u32, Vec<StoredFolder>) = read(text)?;
-    let mut library = Library::default();
+    // Check each name once, keeping the original spelling and order in the result.
+    let mut names = HashSet::with_capacity(stored.len());
+    names.extend(reserved_folder_names());
     let mut folders = Vec::with_capacity(stored.len());
     for StoredFolder { id, name, also } in stored {
-        let made = library.create_folder(id, &name);
-        if made.is_err() || name.trim() != name || also.as_ref().is_some_and(Vec::is_empty) {
+        if name.is_empty()
+            || name.trim() != name
+            || !names.insert(name.to_lowercase())
+            || also.as_ref().is_some_and(Vec::is_empty)
+        {
             return Err(ReadError::Damaged);
         }
         let also = also.unwrap_or_default();
