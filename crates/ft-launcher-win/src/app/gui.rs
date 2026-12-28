@@ -98,7 +98,12 @@ impl InputHost for Host {
         // SAFETY: a plain query on our window.
         let dpi = unsafe { GetDpiForWindow(input) }.max(96);
         let timed = SUMMON.with(|s| s.get()).map(|(n, _, _)| n);
-        match with(|a| input_scene(a, height_px, dpi)) {
+        let drawn = |a: &mut App| {
+            let mut scene = input_scene(a, height_px, dpi);
+            renew::draw(a, &mut scene);
+            scene
+        };
+        match with(drawn) {
             Some(mut scene) => {
                 scene.shown.showing = timed;
                 // Here for every scene, a plug-in's panel too: the person's own switch, 动画效果 in Windows' settings.
@@ -889,6 +894,7 @@ fn on_event(event: InputEvent, at: u32) {
             }
         }
         InputEvent::FooterMenu => footer_menu(),
+        InputEvent::RenewClicked => renew::pressed(),
         // As Enter would, on what is selected now.
         InputEvent::FooterEnter => {
             if !panel_open {

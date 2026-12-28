@@ -223,7 +223,7 @@ nothing if it cannot (`Failure::List`); a start takes off the ids whose folder i
 
 Only when 商店 or 我的插件 is opened (the owner's wish of 2026-12-26, so that a new plug-in shows without a press; not when the list in hand
 is less than ten seconds old, a step is under way, or the person comes back from a plug-in's page), when 刷新 or 检查插件更新 is pressed, when 安装 or
-更新 is pressed in the question that asks first, or 更新 or 全部更新 on 我的插件 (and 安装 on 快速设置, which fetches the index first), or at a start while plug-ins the person chose in the
+更新 is pressed in the question that asks first, or 更新 or 全部更新 on 我的插件, or 立即更新 in the input window (and 安装 on 快速设置, which fetches the index first), or at a start while plug-ins the person chose in the
 installer are still to come (`setup-choices.txt`, `docs/05-installer`): the choice was the press. Such a plug-in goes
 the store's own checked path; one that could not be had is tried at the next starts, five in all, each counted in the file before anything is fetched (where it cannot be,
 nothing is), and said once, each with its own reason; a start with 允许连接插件商店 off is not one of them; and for 自动更新插件, below. Never while 允许连接插件商店 is off (the page says so and points at 设置 › 常规),
@@ -248,6 +248,7 @@ a version that starts to run all the time, and a folder put there by hand. One t
 not stop them; turning 允许连接插件商店 off stops the one under way and all after it. The folders are read again before each: one that is gone or
 another by then is left alone. What came of them is said once, at the end:
 what was updated, what was not and why (every one that was stopped or left alone among them), and what is left to be updated on its own.
+立即更新 in the input window (2026-12-28, `docs/06-update/design.md`, "In the input window") is the same press from there: it shows while the list in hand has such an update. It fetches no list itself.
 
 **自动更新插件** (2026-12-24, the owner's; it replaces "never on a clock"). While it is on, with 允许连接插件商店 on and at least one
 plug-in here that the store installed, the index is fetched when none was in this run, or when the one in hand is six

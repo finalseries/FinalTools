@@ -147,6 +147,8 @@ pub use shot::WM_TEST_SHOT;
 pub use ft_shot_core::wire::TEST_PIN_BUTTON;
 /// PR B: the update (the owner's decisions of 2026-12-18), its clock, threads and the pages' hooks.
 mod update;
+/// 立即更新 in the input window's bar.
+mod renew;
 pub use update::UpdateOptions;
 #[cfg(feature = "desktop-tests")]
 pub use update::TEST_FILE as UPDATE_TEST_FILE;
@@ -884,6 +886,9 @@ pub fn run(opts: Options) -> i32 {
     with(|a| a.store.announce_to(h.hwnd, WM_STORE));
     // What this start was made for goes the way a second start's request does: it waits for the windows.
     let shows = update::show_after_update(opts.update.version, &opts.data_dir);
+    if shows {
+        renew::came(ft_update_core::text::updated_to(opts.update.version));
+    }
     for (what, wanted) in [(instance::FOR_CAPTURE, opts.capture), (instance::FOR_SUMMON, shows && !opts.capture)] {
         // SAFETY: posting a number to our own window.
         if wanted && unsafe { PostMessageW(Some(h.hwnd), WM_SECOND_INSTANCE, WPARAM(what), LPARAM(0)) }.is_err() {

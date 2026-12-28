@@ -20,12 +20,25 @@ pub(super) struct Together {
     failed: Vec<(String, String)>,
     /// The names of those an update waits for that is confirmed on its own.
     apart: Vec<String>,
+    /// All of them have been, and [`super::super::renew`] is still to hear what came of it.
+    ended: Option<Ended>,
+}
+
+struct Ended {
+    done: Vec<(String, Version)>,
+    /// What is said of those that failed.
+    failed: Option<String>,
 }
 
 impl Together {
     /// Where plug-in `id`, being fetched, stands among them: the how-manieth of how many.
     pub(super) fn place(&self, id: &str) -> Option<(usize, usize)> {
-        self.now.as_ref().filter(|e| e.id == id).map(|_| (self.of - self.left.len(), self.of))
+        self.now.as_ref().filter(|e| e.id == id).and_then(|_| self.at())
+    }
+
+    /// The one under way: the how-manieth of how many.
+    pub(super) fn at(&self) -> Option<(usize, usize)> {
+        (self.of > 0).then(|| (self.of - self.left.len(), self.of))
     }
 
     /// 允许连接插件商店 was turned off.
@@ -78,6 +91,9 @@ pub(super) fn go_on() {
     while let Some((id, version)) = with_live(next).flatten() {
         start_install(&id, version);
     }
+    if let Some(all) = with_live(|l| l.together.ended.take()).flatten() {
+        crate::app::renew::plugins_came(&all.done, all.failed.as_deref());
+    }
 }
 
 fn next(l: &mut Live) -> Option<(String, Version)> {
@@ -107,6 +123,8 @@ fn next(l: &mut Live) -> Option<(String, Version)> {
     }
     let all = std::mem::take(&mut l.together);
     l.outcome = Some(LastStep { plugin: None, ok: all.failed.is_empty(), text: text::updated_all(&all.done, &all.failed, &all.apart) });
+    let failed = (!all.failed.is_empty()).then(|| text::updated_all(&[], &all.failed, &[]));
+    l.together.ended = Some(Ended { done: all.done, failed });
     None
 }
 
@@ -149,6 +167,36 @@ mod tests {
         let said = now.outcome.unwrap();
         assert!(!said.ok && said.plugin.is_none() && said.text.starts_with("已更新：「Echo」0.2.0。「Echo」没有更新："), "{}", said.text);
         assert_eq!(now.together, 1, "the one that failed may be tried again");
+        over(&data);
+    }
+
+    #[test]
+    fn a_press_in_the_input_windows_bar_is_told_there_once_they_are_in() {
+        use crate::app::renew;
+        let (data, asked) = begin("together-bar");
+        act(PluginsAct::Refresh);
+        assert_eq!(offered(), 0, "not while a step is under way");
+        wait_and_drain();
+        assert_eq!((offered(), under_way()), (1, None));
+        renew::pressed();
+        renew::pressed();
+        assert_eq!((offered(), under_way()), (0, Some((1, 1))));
+        assert_eq!(renew::told(true, Instant::now()), None, "not before it is in");
+        wait_and_drain();
+        assert_eq!((version_of("echo").as_str(), offered(), under_way(), asked().len()), ("0.2.0", 0, None, 3));
+        assert_eq!(renew::told(true, Instant::now()).map(|(says, _)| says).as_deref(), Some("「Echo」已更新到 0.2.0"));
+        over(&data);
+    }
+
+    #[test]
+    fn a_press_on_the_page_is_not_told_in_the_input_window() {
+        let (data, _) = begin("together-page");
+        act(PluginsAct::Refresh);
+        wait_and_drain();
+        act(PluginsAct::UpdateAll);
+        wait_and_drain();
+        assert_eq!(version_of("echo"), "0.2.0");
+        assert_eq!(crate::app::renew::told(true, Instant::now()), None);
         over(&data);
     }
 

@@ -31,7 +31,7 @@ use ft_update_core::key::PUBLIC_KEY;
 use ft_update_core::manifest::{self, Manifest, Release};
 #[cfg(feature = "desktop-tests")]
 use ft_update_core::policy::Phase;
-use ft_update_core::policy::{self, CheckOutcome, DownloadFailure, Place, Step, Timing, Updater};
+use ft_update_core::policy::{self, Bar, CheckOutcome, DownloadFailure, Place, Step, Timing, Updater};
 use ft_update_core::record::{self, Record, Switches};
 use ft_update_core::text;
 use ft_update_core::version::Version;
@@ -45,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, FindWindowW, Is
 use crate::centre as settings;
 use crate::centre::general::UpdateEdit;
 use crate::centre::more::{UpdateAct, UpdateNow};
+use super::renew::Program;
 use crate::instance;
 use crate::util::log;
 
@@ -505,9 +506,11 @@ fn activity() -> Activity {
     }
 }
 
-/// The pages follow the state, and a test build writes it.
+/// The pages and the input window's bar follow the state, and a test build writes it.
 fn refresh() {
     settings::more::refresh();
+    super::gui::refresh();
+    super::renew::program_moved();
     super::write_test_state();
 }
 
@@ -670,6 +673,9 @@ fn install(version: &Version, file: &Path, asked: bool) {
     // nobody asked for, and the person decides about one they did.
     if !(if asked { super::notes::may_update() } else { super::notes::flush(super::FLUSH_WITHIN) }) {
         log(&format!("update: installer {version} not started: a note is not saved"));
+        if asked {
+            super::renew::called_off();
+        }
         run(drive(|u, now| u.install_started(now, false)));
         return;
     }
@@ -794,6 +800,31 @@ fn status_now() -> Option<UpdateNow> {
             UpdateNow { line: s.line, can_check: s.can_check, can_install: s.can_install, can_open: s.page.is_some() }
         })
     })
+}
+
+/// What the input window's bar shows of it (`renew`). Asked for with every frame, also with one drawn while the state is in
+/// use: that one does without.
+pub(super) fn bar() -> Option<Program> {
+    LIVE.with(|l| {
+        let state = l.try_borrow().ok()?;
+        let live = state.as_ref()?;
+        Some(match live.updater.bar()? {
+            Bar::Offer(r) => Program::Offer(r.version.to_string()),
+            Bar::Fetching(r) => {
+                // As much as is in the file so far; the whole is not here before it is checked.
+                let part = installer::folder(&live.data_dir).join(format!("{}{}", r.file, installer::PART));
+                let here = std::fs::metadata(part).map_or(0, |m| m.len());
+                Program::Fetching((here.saturating_mul(100) / r.size.max(1)).min(99) as u8)
+            }
+            Bar::Restarting => Program::Restarting,
+        })
+    })
+}
+
+/// Why the last download or install came to nothing.
+pub(super) fn failure() -> Option<String> {
+    let now = now_secs();
+    LIVE.with(|l| l.borrow().as_ref().filter(|live| live.updater.failed()).map(|live| live.updater.status(now).line))
 }
 
 /// The 关于 page: one of its buttons pressed.

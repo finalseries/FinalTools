@@ -46,8 +46,8 @@
 //! plug-in repository's releases alone ([`ft_plugin_store::RELEASES`]; a test build may be pointed at a loopback
 //! server of the test's own).
 //!
-//! When it connects: only when the store page is opened, 刷新 or 检查插件更新 is pressed, or 安装 or 更新 is pressed, and
-//! only while 允许连接插件商店 is on. A development build (03's gate, as the update module places it) and a build
+//! When it connects: only when the store page is opened, 刷新 or 检查插件更新 is pressed, or 安装 or 更新 is pressed
+//! (立即更新 in the input window among them), and only while 允许连接插件商店 is on. A development build (03's gate, as the update module places it) and a build
 //! without the public key never connect and say so. Nothing is fetched on a clock. Leaving the 插件 pages stops an
 //! index fetch under way; turning 允许连接插件商店 off stops any step under way, the index or a package. Either way no
 //! request (and no further hop of a redirect) is sent after the stop, and what the step brought is dropped: nothing
@@ -8400,9 +8400,11 @@ fn withdraw(id: &str) -> bool {
     gone
 }
 
-/// The pages follow the state, and a test build writes it.
+/// The pages and the input window's bar follow the state, and a test build writes it.
 fn changed() {
     settings::plugins_changed();
+    #[cfg(not(test))]
+    super::gui::refresh();
     super::write_test_state();
 }
 
@@ -8785,6 +8787,22 @@ pub(super) fn current() -> Option<PluginsNow> {
         }
     }
     Some(now)
+}
+
+/// How many updates 立即更新 in the input window's bar brings in: those of 全部更新, while a step can begin. Asked for with
+/// every frame, also with one drawn while the state is in use: that one does without.
+pub(super) fn offered() -> usize {
+    LIVE.with(|l| l.try_borrow().ok()?.as_ref().filter(|l| !l.wanted.busy() && may_connect(l).is_ok()).map(|l| together::updates(l).len())).unwrap_or(0)
+}
+
+/// How far 全部更新 is.
+pub(super) fn under_way() -> Option<super::renew::Place> {
+    LIVE.with(|l| l.try_borrow().ok()?.as_ref()?.together.at())
+}
+
+/// The last step's own words.
+pub(super) fn said() -> String {
+    with_live(|l| l.said()).unwrap_or_default()
 }
 
 /// The pages: one act. The answer is the values after it; a step that goes to the network reports later.

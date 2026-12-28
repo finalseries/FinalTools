@@ -66,6 +66,19 @@ pub fn installing(v: &Version) -> String {
     trf!("正在安装 {v}，FinalTools 将重新启动。", "Installing {v}. FinalTools will restart.")
 }
 
+/// The input window's bar, once the new version is handed over.
+pub const RESTARTING: Text = Text::new("正在重新启动…", "Restarting…");
+
+/// Under way after 立即更新, with how much of it is here, in hundredths.
+pub fn fetching(part: u8) -> String {
+    trf!("正在下载更新 {part}%", "Downloading update {part}%")
+}
+
+/// Said in the bar once the new version runs, when the person asked for it.
+pub fn updated_to(v: &str) -> String {
+    trf!("已更新到 {v}", "Updated to {v}")
+}
+
 /// The tray notice when a new version is found and only told about (a copy that cannot install it).
 pub fn notice(v: &Version) -> String {
     trf!("FinalTools 有新版本 {v}，可在设置的「关于」页查看。", "FinalTools {v} is available. See the “About” page of Settings.")
