@@ -201,6 +201,7 @@ pub(super) fn start() {
             return l.say(ft_common::lang::sentences([text::CHANGED_MEANWHILE.s(), &text::updated_all(&[], &[], &apart)]));
         }
         l.outcome = None;
+        renew::ring_gone();
         l.together = Together { of: left.len(), left, apart, threads: l.together.still_run(), ..Together::default() };
         if let Some(releases) = l.releases.clone() {
             l.together.fetch_all(releases, l.user_agent.clone());
@@ -310,9 +311,9 @@ mod tests {
     fn a_press_in_the_input_windows_bar_is_told_there_once_they_are_in() {
         let (data, asked) = begin("together-bar");
         act(PluginsAct::Refresh);
-        assert_eq!(offered(), 0, "not while a step is under way");
+        assert_eq!((offered(), stepping()), (0, true), "not while a step is under way");
         wait_and_drain();
-        assert_eq!((offered(), under_way()), (1, None));
+        assert_eq!((offered(), under_way(), stepping()), (1, None, false));
         renew::pressed();
         renew::pressed();
         assert_eq!((offered(), under_way().map(|p| p.count)), (0, Some(1)));

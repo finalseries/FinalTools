@@ -17,6 +17,15 @@ use ft_ui::footer::{Renewal, TELLS};
 use ft_update_core::text;
 
 use super::*;
+#[cfg(test)]
+use tests::stand_in::{bar, failure, install};
+#[cfg(not(test))]
+use update::{bar, failure};
+
+#[cfg(not(test))]
+fn install() {
+    update::act(settings::more::UpdateAct::Install);
+}
 
 /// Where the window could not come up for it, the next one within this time still tells.
 const WAITS: Duration = Duration::from_secs(10 * 60);
@@ -52,6 +61,10 @@ struct Ring {
 
 thread_local! {
     static ASKED: Cell<Option<Asked>> = const { Cell::new(None) };
+    /// The program's version that the press named, if it named one: no other is installed for it, nor one found since.
+    static AGREED: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The program's part begins just now: [`program`] itself says what comes of that.
+    static BEGINS: Cell<bool> = const { Cell::new(false) };
     static FRESH: RefCell<Option<Fresh>> = const { RefCell::new(None) };
     static FAILURE: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) };
     static RING: RefCell<Option<Ring>> = const { RefCell::new(None) };
@@ -64,6 +77,8 @@ thread_local! {
 /// The program's own update, for the bar. Sizes are bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Program {
+    /// A check is under way.
+    Checking,
     /// `size` is what is still to be fetched.
     Offer { version: String, size: u64 },
     Fetching { here: u64, all: u64 },
@@ -103,13 +118,28 @@ fn mark_of(program: Option<Program>, plugins: usize, under: Option<Plugins>, bot
             let what = if plugins > 0 { format!("{version} + {}", count(plugins)) } else { version };
             Renewal::Offer { verb: text::UPDATE_RESTARTS.to_string(), what, restarts: true }
         }
+        // What it finds may be the program's, so nothing is offered before that.
+        (Some(Program::Checking), _) => return None,
         (None, _) if plugins > 0 => Renewal::Offer { verb: text::UPDATE.to_string(), what: count(plugins), restarts: false },
         (None, _) => return None,
     })
 }
 
 fn mark() -> Option<Renewal> {
-    mark_of(update::bar(), plugins::offered(), plugins::under_way(), ASKED.get() == Some(Asked::Plugins), BEFORE.get())
+    let program = bar();
+    let both = ASKED.get() == Some(Asked::Plugins) && agreed(program.as_ref());
+    let mark = mark_of(program, plugins::offered(), plugins::under_way(), both, BEFORE.get());
+    mark.filter(|m| !(matches!(m, Renewal::Offer { .. }) && plugins::stepping()))
+}
+
+/// Whether the press named this very release.
+fn agreed(program: Option<&Program>) -> bool {
+    matches!(program, Some(Program::Offer { version, .. }) if AGREED.with(|a| a.borrow().as_ref() == Some(version)))
+}
+
+/// The next ring begins empty.
+pub(super) fn ring_gone() {
+    RING.with(|r| *r.borrow_mut() = None);
 }
 
 /// How much of the ring is filled `now`, on its way to `part`.
@@ -129,26 +159,28 @@ pub(super) fn draw(a: &App, scene: &mut ft_ui::input_window::Scene) {
     } else if let Some((says, at)) = told(shown, now) {
         scene.fresh = Some(at);
         scene.footer.renewal = Some(Renewal::Done { says, at });
-    } else if !a.plugins.is_open() && a.session.confirm().is_none() {
-        scene.footer.renewal = failed(now).or_else(|| mark().map(|m| filled(m, now)));
+    } else {
+        scene.footer.renewal = shows(!a.plugins.is_open() && a.session.confirm().is_none(), now);
     }
+}
+
+/// What failed, what is under way or what there is, where the bar is `free` for it.
+fn shows(free: bool, now: Instant) -> Option<Renewal> {
+    let shown = if free { failed(now).or_else(|| mark().map(|m| filled(m, now))) } else { None };
+    if !matches!(shown, Some(Renewal::Under { part: Some(_), .. })) {
+        ring_gone();
+    }
+    shown
 }
 
 /// `mark` with its ring as far as it is.
 fn filled(mark: Renewal, now: Instant) -> Renewal {
+    let Renewal::Under { says, part: Some(part) } = mark else { return mark };
     RING.with(|r| {
         let mut r = r.borrow_mut();
-        match mark {
-            Renewal::Under { says, part: Some(part) } => {
-                let ring = r.get_or_insert_with(|| Ring { says: String::new(), part: 0.0, at: now });
-                ring.says.clone_from(&says);
-                Renewal::Under { says, part: Some(fills(ring, part, now)) }
-            }
-            other => {
-                *r = None;
-                other
-            }
-        }
+        let ring = r.get_or_insert_with(|| Ring { says: String::new(), part: 0.0, at: now });
+        ring.says.clone_from(&says);
+        Renewal::Under { says, part: Some(fills(ring, part, now)) }
     })
 }
 
@@ -211,18 +243,27 @@ fn fail(why: &str) {
     gui::refresh();
 }
 
-/// 立即更新 pressed.
+/// 立即更新 pressed, or 重试 on one that failed.
 pub(super) fn pressed() {
-    if ASKED.get().is_some() {
+    if ASKED.get().is_some() || plugins::stepping() {
         return;
     }
-    FAILURE.with(|f| *f.borrow_mut() = None);
-    RING.with(|r| *r.borrow_mut() = None);
+    // 重试 is for what the first press named, and no more.
+    if FAILURE.with(|f| f.borrow_mut().take()).is_none() {
+        let named = match bar() {
+            Some(Program::Offer { version, .. }) => Some(version),
+            _ => None,
+        };
+        AGREED.with(|a| *a.borrow_mut() = named);
+    }
+    ring_gone();
     BEFORE.set(0);
     let plugins = plugins::offered();
     log(&format!("update: 立即更新 clicked ({plugins} plug-in(s))"));
     if plugins == 0 {
-        program();
+        if let After::Failed(why) = program() {
+            fail(&why);
+        }
         // Nothing of it was there any more, or the press was on one that failed.
         return gui::refresh();
     }
@@ -231,23 +272,45 @@ pub(super) fn pressed() {
     // Not begun after all: the folders were read again, or another step came first.
     if ASKED.get() == Some(Asked::Plugins) && plugins::under_way().is_none() {
         ASKED.set(None);
-        if program() {
-            show_notice(&plugins::said());
-        } else {
-            fail(&plugins::said());
+        let said = plugins::said();
+        match program() {
+            After::GoesOn => show_notice(&said),
+            After::Nothing => fail(&said),
+            After::Failed(why) => fail(&ft_common::lang::sentences([said.as_str(), &why])),
         }
     }
 }
 
-/// The program's part of the press, if there is one: whether it goes on.
-fn program() -> bool {
-    if !matches!(update::bar(), Some(Program::Offer { .. })) {
-        return false;
+/// What came of the program's part of a press.
+enum After {
+    /// The press named none, it is not there any more, or the person chose not to now.
+    Nothing,
+    GoesOn,
+    /// At once, with why.
+    Failed(String),
+}
+
+/// The program's part of the press, if there is one.
+fn program() -> After {
+    if !agreed(bar().as_ref()) {
+        return After::Nothing;
     }
     ASKED.set(Some(Asked::Program));
-    update::act(settings::more::UpdateAct::Install);
-    program_moved();
-    ASKED.get() == Some(Asked::Program)
+    BEGINS.set(true);
+    install();
+    BEGINS.set(false);
+    if ASKED.get() != Some(Asked::Program) {
+        return After::Nothing;
+    }
+    if on_its_way() {
+        return After::GoesOn;
+    }
+    over();
+    failure().map_or(After::Nothing, After::Failed)
+}
+
+fn on_its_way() -> bool {
+    matches!(bar(), Some(Program::Fetching { .. } | Program::Restarting))
 }
 
 /// 全部更新 has ended, whoever pressed it: what went in with `bytes` of packages, and what is said of those that did not.
@@ -258,10 +321,16 @@ pub(super) fn plugins_came(done: &[(String, Version)], bytes: u64, failed: Optio
     ASKED.set(None);
     BEFORE.set(bytes);
     // The new version's own window tells of the end.
-    let goes_on = program();
-    if let Some(why) = failed {
+    let after = program();
+    let goes_on = matches!(after, After::GoesOn);
+    let why = match (failed, after) {
+        (Some(one), After::Failed(two)) => Some(ft_common::lang::sentences([one, &two])),
+        (None, After::Failed(why)) => Some(why),
+        (one, _) => one.map(str::to_string),
+    };
+    if let Some(why) = why {
         // The bar has something else to say.
-        if goes_on || !done.is_empty() { show_notice(why) } else { fail(why) }
+        if goes_on || !done.is_empty() { show_notice(&why) } else { fail(&why) }
     }
     if goes_on {
         return;
@@ -289,11 +358,18 @@ fn over() {
 
 /// The program's update went on, or did not: one the person asked for that came to nothing is said.
 pub(super) fn program_moved() {
-    if ASKED.get() != Some(Asked::Program) || matches!(update::bar(), Some(Program::Fetching { .. } | Program::Restarting)) {
+    if BEGINS.get() || on_its_way() {
+        return;
+    }
+    if ASKED.get().is_none() && plugins::under_way().is_none() {
+        // One pressed on the pages has ended.
+        ring_gone();
+    }
+    if ASKED.get() != Some(Asked::Program) {
         return;
     }
     over();
-    if let Some(why) = update::failure() {
+    if let Some(why) = failure() {
         fail(&why);
     }
 }
@@ -397,6 +473,44 @@ pub(super) fn test_line() -> String {
 mod tests {
     use super::*;
 
+    /// The program's update, played: what the bar has of it, and what a start of the install makes of that.
+    pub(in super::super) mod stand_in {
+        use super::*;
+
+        #[derive(Default)]
+        pub(in super::super::super) struct Played {
+            pub now: Option<Program>,
+            pub then: Option<Program>,
+            pub why: Option<String>,
+            pub installs: u32,
+        }
+
+        thread_local!(static PLAYED: RefCell<Option<Played>> = const { RefCell::new(None) });
+
+        pub(in super::super::super) fn play(p: Option<Played>) -> Option<Played> {
+            PLAYED.with(|l| std::mem::replace(&mut *l.borrow_mut(), p))
+        }
+
+        pub(in super::super) fn bar() -> Option<Program> {
+            PLAYED.with(|l| l.borrow().as_ref().map(|p| p.now.clone())).unwrap_or_else(update::bar)
+        }
+
+        pub(in super::super) fn failure() -> Option<String> {
+            PLAYED.with(|l| l.borrow().as_ref().map(|p| p.why.clone())).unwrap_or_else(update::failure)
+        }
+
+        pub(in super::super) fn install() {
+            let played = PLAYED.with(|l| l.borrow_mut().as_mut().map(|p| (p.now, p.installs) = (p.then.clone(), p.installs + 1)));
+            if played.is_none() {
+                update::act(settings::more::UpdateAct::Install);
+            }
+            // As `update.rs` does with every step.
+            program_moved();
+        }
+    }
+
+    use stand_in::{play, Played};
+
     fn offer(verb: &str, what: &str) -> Option<Renewal> {
         Some(Renewal::Offer { verb: verb.into(), what: what.into(), restarts: verb != "更新" })
     }
@@ -415,6 +529,62 @@ mod tests {
         assert_eq!(mark_of(program(9), 0, None, false, 0), offer("更新并重启", "0.14.0"));
         assert_eq!(mark_of(None, 2, None, false, 0), offer("更新", "2 个插件"));
         assert_eq!(mark_of(program(9), 1, None, false, 0), offer("更新并重启", "0.14.0 + 1 个插件"));
+        assert_eq!(mark_of(Some(Program::Checking), 2, None, false, 0), None, "it may find one of the program");
+        let half = Some(Plugins { count: 2, here: 1, all: 2 });
+        assert_eq!(mark_of(Some(Program::Checking), 0, half, true, 0), under("更新 2 个插件", Some(0.5)), "what is under way stays");
+    }
+
+    fn echo() -> Vec<(String, Version)> {
+        vec![("Echo".into(), Version::parse("0.2.0").unwrap())]
+    }
+
+    /// A press that named `named` of the program, at the end of its plug-ins; the program has `now`, and its install comes to `then`.
+    fn after_plugins(named: Option<&str>, now: Option<Program>, then: Option<Program>, why: Option<&str>) -> (u32, Option<Asked>, Option<String>) {
+        AGREED.with(|a| *a.borrow_mut() = named.map(Into::into));
+        ASKED.set(Some(Asked::Plugins));
+        play(Some(Played { now, then, why: why.map(Into::into), installs: 0 }));
+        plugins_came(&echo(), 7, None);
+        let says = told(true, Instant::now()).map(|t| t.0);
+        FRESH.with(|f| *f.borrow_mut() = None);
+        (play(None).unwrap().installs, ASKED.take(), says)
+    }
+
+    #[test]
+    fn the_program_follows_only_where_the_press_named_that_version() {
+        let echo = Some("「Echo」已更新到 0.2.0".to_string());
+        assert_eq!(after_plugins(Some("0.14.0"), program(9), Some(Program::Restarting), None), (1, Some(Asked::Program), None));
+        assert_eq!(after_plugins(None, program(9), Some(Program::Restarting), None), (0, None, echo.clone()), "found since the press: no restart was asked for");
+        assert_eq!(after_plugins(Some("0.13.9"), program(9), Some(Program::Restarting), None), (0, None, echo.clone()));
+        assert_eq!(BEFORE.get(), 0);
+        // It does not start: the plug-ins are told all the same, and why is not left to a bar that says something else.
+        assert_eq!(after_plugins(Some("0.14.0"), program(9), program(0), Some("安装程序没有启动")), (1, None, echo));
+        assert!(FAILURE.with(|f| f.borrow().is_none()));
+    }
+
+    #[test]
+    fn trying_again_is_for_what_the_first_press_named() {
+        play(Some(Played { now: program(9), then: Some(Program::Restarting), ..Played::default() }));
+        AGREED.with(|a| *a.borrow_mut() = None);
+        FAILURE.with(|f| *f.borrow_mut() = Some(("下载插件包失败。".into(), Instant::now())));
+        pressed();
+        assert_eq!((play(None).unwrap().installs, ASKED.get()), (0, None), "the plug-ins failed, and no restart was asked for");
+        play(Some(Played { now: program(9), then: Some(Program::Restarting), ..Played::default() }));
+        pressed();
+        assert_eq!((play(None).unwrap().installs, ASKED.take()), (1, Some(Asked::Program)), "a press on what the bar offers");
+    }
+
+    #[test]
+    fn a_ring_that_is_gone_from_the_bar_leaves_nothing_to_the_next() {
+        let start = Instant::now();
+        let whole = |ms| filled(under("更新 2 个插件", Some(1.0)).unwrap(), start + Duration::from_millis(ms));
+        whole(0);
+        assert_eq!(whole(500), under("更新 2 个插件", Some(1.0)).unwrap());
+        assert_eq!(shows(true, start + Duration::from_millis(510)), None);
+        assert_eq!(whole(520), under("更新 2 个插件", Some(0.0)).unwrap());
+        assert_eq!(whole(900), under("更新 2 个插件", Some(1.0)).unwrap());
+        program_moved();
+        assert_eq!(whole(910), under("更新 2 个插件", Some(0.0)).unwrap(), "also where the window was not up when it ended");
+        ring_gone();
     }
 
     #[test]

@@ -809,6 +809,7 @@ pub(super) fn bar() -> Option<Program> {
         let state = l.try_borrow().ok()?;
         let live = state.as_ref()?;
         Some(match live.updater.bar()? {
+            Bar::Checking => Program::Checking,
             Bar::Offer { release, here } => Program::Offer { version: release.version.to_string(), size: if here { 0 } else { release.size } },
             Bar::Fetching(r) => {
                 // As much as is in the file so far; the whole is not here before it is checked.

@@ -133,7 +133,8 @@ bring it up.
 One press brings in all of it. The plug-ins go first, as with 全部更新, and need no restart. Then the program, as with
 重新启动以更新: fetched if it is not here, checked, installed, and started again. A release that was on its way unasked is not
 fetched twice: the person's press takes it over (`Updater::install_asked`), and it is installed as soon as it is here; if it is
-cut it still counts as one of the three tries on their own (rule 4). The rules above hold: the button is one more place to give
+cut it still counts as one of the three tries on their own (rule 4). The program is updated only where the button named that very
+version: one found while the plug-ins come is offered afterwards, and 重试 asks for no more than the first press did. The rules above hold: the button is one more place to give
 the answer rule 1 asks for.
 
 The look (the owner's choice of the same day) is one outline, like that of a key in the bar, which stays while what is in it

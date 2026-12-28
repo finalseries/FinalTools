@@ -8808,6 +8808,11 @@ pub(super) fn offered() -> usize {
     LIVE.with(|l| l.try_borrow().ok()?.as_ref().filter(|l| !l.wanted.busy() && may_connect(l).is_ok()).map(|l| together::updates(l).len())).unwrap_or(0)
 }
 
+/// Whether a step of the store is under way, or those chosen in the installer are still to come.
+pub(super) fn stepping() -> bool {
+    LIVE.with(|l| l.try_borrow().is_ok_and(|l| l.as_ref().is_some_and(|l| l.job.is_some() || l.wanted.busy())))
+}
+
 /// How far 全部更新 is.
 pub(super) fn under_way() -> Option<super::renew::Plugins> {
     LIVE.with(|l| l.try_borrow().ok()?.as_ref()?.together.under_way())

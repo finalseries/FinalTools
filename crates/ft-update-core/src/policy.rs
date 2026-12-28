@@ -185,6 +185,8 @@ pub struct Status {
 /// What the input window's bar has of the update (立即更新).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bar<'a> {
+    /// A check is under way: nothing is offered meanwhile.
+    Checking,
     /// 立即更新 installs this one, at once where its file is `here`, else after its download.
     Offer { release: &'a Release, here: bool },
     /// The person asked for it, and it is on its way.
@@ -637,12 +639,13 @@ impl Updater {
     /// What the input window's bar shows of it: a release that can be installed here, and what became of a press on it.
     pub fn bar(&self) -> Option<Bar<'_>> {
         match &self.phase {
+            Phase::Checking { .. } => Some(Bar::Checking),
             _ if self.place != Place::Installed => None,
             Phase::Found(r) | Phase::Downloading { release: r, manual: false } => Some(Bar::Offer { release: r, here: false }),
             Phase::Ready { release: r, .. } => Some(Bar::Offer { release: r, here: true }),
             Phase::Downloading { release: r, manual: true } => Some(Bar::Fetching(r)),
             Phase::Installing { .. } => Some(Bar::Restarting),
-            Phase::Idle | Phase::Checking { .. } => None,
+            Phase::Idle => None,
         }
     }
 
@@ -1187,8 +1190,9 @@ mod tests {
     #[test]
     fn a_press_while_it_is_fetched_unasked_makes_it_the_persons() {
         let mut u = fresh(Place::Installed);
-        u.tick(T0, 0);
         assert_eq!(u.bar(), None, "nothing is known yet");
+        u.tick(T0, 0);
+        assert_eq!(u.bar(), Some(Bar::Checking));
         u.checked(T0 + 1, CheckOutcome::Found(release("0.1.1")));
         assert_eq!(u.bar(), Some(Bar::Offer { release: &release("0.1.1"), here: false }));
         assert_eq!(u.install_asked(T0 + 2), vec![Step::Refresh], "not fetched twice");
