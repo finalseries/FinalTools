@@ -3168,7 +3168,7 @@ mod tests {
             thread_local!(static ENTRIES: RefCell<Vec<ft_plugin_store::index::Entry>> = const { RefCell::new(Vec::new()) });
             ENTRIES.with(|e| *e.borrow_mut() = entries);
             shown_on(PageId::Launcher);
-            let current = || Some(plugins::PluginsNow { store_allowed: false, index: plugins::IndexNow::Ready { entries: ENTRIES.with(|e| e.borrow().clone()), age_secs: 1, refresh_failed: None }, ..plugins::tests::now() });
+            let current = || Some(plugins::PluginsNow { store_allowed: false, index: plugins::IndexNow::Ready { entries: ENTRIES.with(|e| e.borrow().clone()).into(), age_secs: 1, refresh_failed: None }, ..plugins::tests::now() });
             install_plugins(plugins::PluginsHooks { current, act: |_| unreachable!(), leave: || {} });
             begin(test_current().expect("values"), PageId::PluginsInstalled);
             told(Event::Search("商店".into()));

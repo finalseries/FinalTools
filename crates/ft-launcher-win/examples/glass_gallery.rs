@@ -1167,7 +1167,7 @@ mod store {
                 store_allowed: true,
                 offline: None,
                 index: IndexNow::Ready {
-                    entries,
+                    entries: entries.into(),
                     age_secs: 0,
                     refresh_failed: None,
                 },

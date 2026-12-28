@@ -48,7 +48,7 @@ fn advance() {
     }
     let next = || {
         with_live(|l| {
-            let index = l.index.as_ref().map(|(i, at)| (i.plugins.as_slice(), *at));
+            let index = l.index.as_ref().map(|i| (i.plugins.as_slice(), i.at));
             l.auto.rules.next(now(), &l.record, &l.found, index, &|e| l.auto.ready.iter().any(|(of, _)| of == e), &in_use)
         })
         .flatten()
@@ -79,7 +79,7 @@ fn advance() {
 /// Drops the waiting packages that are no update any more.
 fn let_go() {
     with_live(|l| {
-        let entries = l.index.as_ref().map_or(&[][..], |(i, _)| &i.plugins);
+        let entries = l.index.as_ref().map_or(&[][..], |i| &i.plugins);
         let wanted = |of: &Entry| l.found.iter().any(|f| f.id == of.id && auto::update_of(f, &l.record, entries) == Some(of));
         l.auto.ready.retain(|(of, _)| wanted(of));
     });
@@ -111,7 +111,7 @@ pub(super) fn fetched(id: &str, result: Result<Box<Package>, String>, stopped: b
     with_live(|l| {
         l.job = None;
         // The list is the one it was fetched from: one step at a time.
-        let Some(entry) = l.index.as_ref().and_then(|(i, _)| i.plugins.iter().find(|e| e.id == id)).cloned() else { return };
+        let Some(entry) = l.index.as_ref().and_then(|i| i.plugins.iter().find(|e| e.id == id)).cloned() else { return };
         match result {
             _ if stopped => log(&format!("plugins: the update of {id} was stopped; nothing installed")),
             Ok(package) => l.auto.ready.push((entry, package)),
@@ -452,7 +452,7 @@ pub(super) mod tests {
     #[test]
     fn a_waiting_update_the_list_has_another_package_for_is_fetched_again() {
         let (data, asked) = waiting("auto-other-package");
-        with_live(|l| l.index.as_mut().unwrap().0.plugins[0].sha256[0] ^= 1);
+        with_live(|l| Arc::make_mut(&mut l.index.as_mut().unwrap().plugins)[0].sha256[0] ^= 1);
         AWAY.with(|a| a.set(true));
         tick();
         assert!(at_work());
@@ -497,7 +497,7 @@ pub(super) mod tests {
     pub(in super::super) fn another(id: &str) {
         install_package(&package::read(&package(&Manifest { id: id.into(), version: "0.1.0".into(), ..manifest() })).unwrap(), id);
         with_live(|l| {
-            let list = &mut l.index.as_mut().unwrap().0.plugins;
+            let list = Arc::make_mut(&mut l.index.as_mut().unwrap().plugins);
             let entry = Entry { id: id.into(), ..list[0].clone() };
             list.push(entry);
         });
@@ -521,7 +521,7 @@ pub(super) mod tests {
         let (data, asked) = waiting("auto-by-turns");
         another("before");
         with_live(|l| {
-            let entry = l.index.as_ref().unwrap().0.plugins[1].clone();
+            let entry = l.index.as_ref().unwrap().plugins[1].clone();
             let new = Manifest { id: "before".into(), version: "0.2.0".into(), ..manifest() };
             l.auto.ready.push((entry, Box::new(package::read(&package(&new)).unwrap())));
         });

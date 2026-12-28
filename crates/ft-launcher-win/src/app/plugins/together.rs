@@ -37,7 +37,7 @@ impl Together {
 /// What 全部更新 brings in: what 自动更新插件 would, so not a folder put there by hand, nor a version that starts to run
 /// all the time.
 pub(super) fn updates(l: &Live) -> Vec<&Entry> {
-    let entries = l.index.as_ref().map_or(&[][..], |(i, _)| &i.plugins);
+    let entries = l.index.as_ref().map_or(&[][..], |i| &i.plugins);
     l.found.iter().filter_map(|f| update_of(f, &l.record, entries)).collect()
 }
 
@@ -156,13 +156,13 @@ mod tests {
     fn one_that_starts_to_run_all_the_time_and_one_made_by_hand_are_left_and_said() {
         let (data, asked) = two("together-apart");
         with_live(|l| {
-            let list = &mut l.index.as_mut().unwrap().0.plugins;
+            let list = Arc::make_mut(&mut l.index.as_mut().unwrap().plugins);
             list.iter_mut().find(|e| e.id == "before").unwrap().background = true;
         });
         another("hand");
         with_live(|l| {
             l.record.plugins.get_mut("hand").unwrap().placed = None;
-            l.index.as_mut().unwrap().0.plugins.iter_mut().find(|e| e.id == "hand").unwrap().name = "Hand".into();
+            Arc::make_mut(&mut l.index.as_mut().unwrap().plugins).iter_mut().find(|e| e.id == "hand").unwrap().name = "Hand".into();
         });
         assert_eq!((current().unwrap().updates(), current().unwrap().together), (3, 1));
         act(PluginsAct::UpdateAll);
@@ -176,7 +176,7 @@ mod tests {
     #[test]
     fn the_store_turned_off_stops_the_rest() {
         let (data, asked) = two("together-off");
-        with_live(|l| l.index.as_mut().unwrap().0.plugins.iter_mut().find(|e| e.id == "before").unwrap().name = "Before".into());
+        with_live(|l| Arc::make_mut(&mut l.index.as_mut().unwrap().plugins).iter_mut().find(|e| e.id == "before").unwrap().name = "Before".into());
         act(PluginsAct::UpdateAll);
         let set = |allowed| switches_apply(settings::general::StoreSwitches { allowed, auto_update: true }).unwrap();
         set(false);
@@ -242,7 +242,7 @@ mod tests {
     #[test]
     fn with_nothing_left_to_bring_in_it_says_so() {
         let (data, asked) = two("together-none");
-        with_live(|l| l.index.as_mut().unwrap().0.plugins.iter_mut().find(|e| e.id == "before").unwrap().background = true);
+        with_live(|l| Arc::make_mut(&mut l.index.as_mut().unwrap().plugins).iter_mut().find(|e| e.id == "before").unwrap().background = true);
         assert_eq!(current().unwrap().together, 1);
         std::fs::remove_dir_all(data.join("plugins").join("echo")).unwrap();
         act(PluginsAct::UpdateAll);

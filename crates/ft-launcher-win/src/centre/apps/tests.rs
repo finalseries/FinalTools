@@ -45,7 +45,7 @@ fn alone(apps: Apps, test: impl FnOnce() + Send + 'static) {
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     NEWS.lock().unwrap_or_else(PoisonError::into_inner).clear();
     std::thread::spawn(move || {
-        let index = IndexNow::Ready { entries: vec![entry("echo", "1.0.0"), app_entry("mail", "1.0.0", &["GMAIL_FETCH_EMAILS"])], age_secs: 1, refresh_failed: None };
+        let index = IndexNow::Ready { entries: vec![entry("echo", "1.0.0"), app_entry("mail", "1.0.0", &["GMAIL_FETCH_EMAILS"])].into(), age_secs: 1, refresh_failed: None };
         NOW.with(|n| *n.borrow_mut() = Some(PluginsNow { index, ..now() }));
         plugins::install(PluginsHooks { current: || NOW.with(|n| n.borrow().clone()), act, leave: || {} });
         install(apps);

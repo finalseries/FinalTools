@@ -28,6 +28,7 @@ use ft_common::lang::Text;
 use ft_common::tr;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use ft_common::matcher::Matcher;
 use ft_common::name::IndexedName;
@@ -96,7 +97,7 @@ pub enum IndexNow {
     NotFetched,
     Fetching,
     /// The list in hand; `refresh_failed` is the line of the last fetch when it failed after this list came.
-    Ready { entries: Vec<Entry>, age_secs: u64, refresh_failed: Option<String> },
+    Ready { entries: Arc<Vec<Entry>>, age_secs: u64, refresh_failed: Option<String> },
     /// The line that says why.
     Failed(String),
 }
@@ -269,7 +270,7 @@ struct Live {
     page: PageId,
     now: PluginsNow,
     /// The last list there was: what the pages show while another is fetched.
-    entries: Vec<Entry>,
+    entries: Arc<Vec<Entry>>,
     /// The store's box, and whether it lists only what is not installed.
     query: String,
     only_new: bool,
@@ -401,7 +402,7 @@ fn take(l: &mut Live, now: PluginsNow) {
     match &now.index {
         IndexNow::Ready { entries, .. } => l.entries.clone_from(entries),
         IndexNow::Fetching => {}
-        IndexNow::NotFetched | IndexNow::Failed(_) => l.entries.clear(),
+        IndexNow::NotFetched | IndexNow::Failed(_) => l.entries = Arc::default(),
     }
     l.now = now;
 }
@@ -1482,7 +1483,7 @@ pub(crate) mod tests {
                 use ft_shot_core::watch::Status;
                 n.shot = if on { Status::Enabled } else { Status::Disabled };
             }
-            PluginsAct::Refresh | PluginsAct::Renew => n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0"), entry("unit", "1.0.0")], age_secs: 0, refresh_failed: None },
+            PluginsAct::Refresh | PluginsAct::Renew => n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0"), entry("unit", "1.0.0")].into(), age_secs: 0, refresh_failed: None },
             PluginsAct::Install { id, version } => {
                 n.installed.retain(|p| p.id != id);
                 n.broken.retain(|b| b.id != id);
@@ -1553,7 +1554,7 @@ pub(crate) mod tests {
     }
 
     fn ready(entries: Vec<Entry>) -> IndexNow {
-        IndexNow::Ready { entries, age_secs: 1, refresh_failed: None }
+        IndexNow::Ready { entries: entries.into(), age_secs: 1, refresh_failed: None }
     }
 
     /// Page `id` entered from the column. The installed ones are left with the list that was given: that both lists are
@@ -1810,6 +1811,40 @@ pub(crate) mod tests {
             // One whose entry has no page shows its manifest's words, and no screenshots.
             enter_of("unit");
             assert_eq!((shots(), about().0[0].lines.as_slice()), (None, ["A test plug-in.".to_string()].as_slice()));
+        });
+    }
+
+    #[test]
+    fn the_pages_share_the_ready_list_until_it_is_replaced_or_cleared() {
+        let entries = Arc::new(vec![paged()]);
+        let index = IndexNow::Ready { entries: entries.clone(), age_secs: 1, refresh_failed: None };
+        with_fake(PluginsNow { index, ..now() }, move || {
+            enter(PageId::PluginStore);
+            let held = || with_live(|l| l.entries.clone()).unwrap();
+            assert!(Arc::ptr_eq(&entries, &held()));
+            set(PluginsNow { index: IndexNow::Fetching, ..now() });
+            refresh();
+            assert!(Arc::ptr_eq(&entries, &held()));
+
+            let picture = Picture::from_premultiplied_bgra(1, 1, &[255; 4]).unwrap();
+            let index = IndexNow::Ready { entries: entries.clone(), age_secs: 12, refresh_failed: Some(text::UNREACHABLE.into()) };
+            set(PluginsNow { index, pictures: [("a".repeat(64), picture.clone())].into(), ..now() });
+            refresh();
+            assert!(Arc::ptr_eq(&entries, &held()));
+            assert_eq!(wares()[0].picture, Some(picture));
+
+            set(PluginsNow { index: ready(vec![entry("echo", "0.2.0")]), ..now() });
+            refresh();
+            assert!(held()[0].page.is_none() && entries[0].page.is_some());
+            assert_eq!(wares()[0].picture, None);
+            for index in [IndexNow::NotFetched, IndexNow::Failed(text::UNREACHABLE.into())] {
+                set(PluginsNow { index, ..now() });
+                refresh();
+                assert!(held().is_empty());
+                set(PluginsNow { index: ready(vec![paged()]), ..now() });
+                refresh();
+                assert!(!held().is_empty());
+            }
         });
     }
 
@@ -2184,7 +2219,7 @@ pub(crate) mod tests {
     fn a_failed_refresh_keeps_the_list_and_says_it_failed() {
         let mut n = now();
         n.installed = vec![installed_now("echo", "0.2.0")];
-        n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0")], age_secs: 60, refresh_failed: Some(text::UNREACHABLE.into()) };
+        n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0")].into(), age_secs: 60, refresh_failed: Some(text::UNREACHABLE.into()) };
         with_fake(n.clone(), move || {
             enter(PageId::PluginStore);
             assert_eq!(asked(), [PluginsAct::Renew], "a list a minute old is fetched again");
@@ -2315,7 +2350,7 @@ pub(crate) mod tests {
 
     #[test]
     fn both_lists_are_fetched_again_each_time_they_are_opened() {
-        let aged = |age_secs| IndexNow::Ready { entries: vec![entry("echo", "0.2.0")], age_secs, refresh_failed: None };
+        let aged = |age_secs| IndexNow::Ready { entries: vec![entry("echo", "0.2.0")].into(), age_secs, refresh_failed: None };
         let failed = || IndexNow::Failed(text::UNREACHABLE.into());
         let of = |index, busy: Option<&str>| PluginsNow { index, busy: busy.map(str::to_string), ..now() };
         for page in [PageId::PluginStore, PageId::PluginsInstalled] {

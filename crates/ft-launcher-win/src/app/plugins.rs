@@ -7582,7 +7582,7 @@ struct Round {
 impl StorePictures {
     /// What `index` names for the page that shows and is not here, that plug-in's own first; each with whether it is a
     /// screenshot. What the index no longer names is let go.
-    fn missing(&mut self, index: &Index) -> VecDeque<(Image, bool)> {
+    fn missing(&mut self, index: &StoreIndex) -> VecDeque<(Image, bool)> {
         let Some(of) = &self.looking else { return VecDeque::new() };
         let page = |e: &Entry| e.page.clone().unwrap_or_default();
         let shown = index.plugins.iter().find(|e| Some(&e.id) == of.as_ref()).map(page).unwrap_or_default();
@@ -7600,10 +7600,10 @@ impl StorePictures {
     }
 
     /// The store was left: its icons stay, for the next time.
-    fn leave(&mut self, index: Option<&Index>) {
+    fn leave(&mut self, index: Option<&StoreIndex>) {
         self.stop();
         self.looking = None;
-        let icons = || index.into_iter().flat_map(|i| &i.plugins).filter_map(|e| e.page.as_ref()?.icon.as_ref());
+        let icons = || index.into_iter().flat_map(|i| i.plugins.iter()).filter_map(|e| e.page.as_ref()?.icon.as_ref());
         self.have.retain(|sha256, _| icons().any(|i| i.sha256 == *sha256));
     }
 
@@ -7661,7 +7661,7 @@ fn fetch_pictures() {
             return None;
         }
         let releases = l.releases.clone()?;
-        let waiting = l.pictures.missing(&l.index.as_ref()?.0);
+        let waiting = l.pictures.missing(l.index.as_ref()?);
         let threads = l.pictures.begin(waiting);
         Some((threads, l.pictures.round.clone(), releases, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), l.hwnd))
     })
@@ -7709,6 +7709,19 @@ enum Job {
     Install { id: String, name: String },
 }
 
+/// A successful fetch replaces the whole list. Share it with the pages so each picture
+/// can refresh the snapshot without copying every entry.
+struct StoreIndex {
+    plugins: Arc<Vec<Entry>>,
+    at: Instant,
+}
+
+impl StoreIndex {
+    fn new(index: Index, at: Instant) -> Self {
+        Self { plugins: Arc::new(index.plugins), at }
+    }
+}
+
 struct Live {
     /// The releases address; `None` for a build that reaches nothing.
     releases: Option<String>,
@@ -7728,7 +7741,7 @@ struct Live {
     /// last read; a read that fails keeps what was read before, and `None` until one succeeds (each plug-in is shown
     /// 状态未知, never on).
     disabled: Option<Vec<String>>,
-    index: Option<(Index, Instant)>,
+    index: Option<StoreIndex>,
     /// The last fetch failed; with an index in hand, the page shows that index under a 刷新失败 line.
     index_failed: Option<FetchFailure>,
     job: Option<Job>,
@@ -8200,7 +8213,7 @@ fn go_on() {
                 return Some(Next::Again);
             }
             let Some(id) = l.wanted.ids.first().cloned() else { return Some(Next::Done(std::mem::take(&mut l.wanted))) };
-            let listed = l.index.as_ref().and_then(|(i, _)| i.plugins.iter().find(|e| e.id == id)).map(|e| e.version);
+            let listed = l.index.as_ref().and_then(|i| i.plugins.iter().find(|e| e.id == id)).map(|e| e.version);
             if !here(&id) && listed.is_none() && !l.wanted.asked {
                 l.wanted.asked = true;
                 return Some(Next::Index);
@@ -8291,10 +8304,10 @@ fn say(text: &str) {
 
 /// A fetch's result into the state: a verified index replaces the one in hand and clears the failure; a failure is
 /// kept beside the index in hand (which stays shown); a stopped fetch changes nothing.
-fn take_index(index: &mut Option<(Index, Instant)>, failed: &mut Option<FetchFailure>, result: Result<Index, FetchFailure>, now: Instant) {
+fn take_index(index: &mut Option<StoreIndex>, failed: &mut Option<FetchFailure>, result: Result<Index, FetchFailure>, now: Instant) {
     match result {
         Ok(i) => {
-            *index = Some((i, now));
+            *index = Some(StoreIndex::new(i, now));
             *failed = None;
         }
         Err(FetchFailure::Cancelled) => {}
@@ -8303,10 +8316,10 @@ fn take_index(index: &mut Option<(Index, Instant)>, failed: &mut Option<FetchFai
 }
 
 /// The index as the pages show it.
-fn index_now(fetching: bool, index: &Option<(Index, Instant)>, failed: &Option<FetchFailure>, now: Instant) -> IndexNow {
+fn index_now(fetching: bool, index: &Option<StoreIndex>, failed: &Option<FetchFailure>, now: Instant) -> IndexNow {
     match (fetching, index, failed) {
         (true, _, _) => IndexNow::Fetching,
-        (_, Some((i, at)), failed) => IndexNow::Ready { entries: i.plugins.clone(), age_secs: now.saturating_duration_since(*at).as_secs(), refresh_failed: failed.as_ref().map(FetchFailure::line) },
+        (_, Some(i), failed) => IndexNow::Ready { entries: i.plugins.clone(), age_secs: now.saturating_duration_since(i.at).as_secs(), refresh_failed: failed.as_ref().map(FetchFailure::line) },
         (_, None, Some(f)) => IndexNow::Failed(f.line()),
         (_, None, None) => IndexNow::NotFetched,
     }
@@ -8486,7 +8499,7 @@ fn start_install(id: &str, version: Version) {
             l.say_of(id, false, why);
             return None;
         }
-        let Some(entry) = l.index.as_ref().and_then(|(i, _)| i.plugins.iter().find(|e| e.id == id)).cloned() else {
+        let Some(entry) = l.index.as_ref().and_then(|i| i.plugins.iter().find(|e| e.id == id)).cloned() else {
             l.say_of(id, false, text::NOT_LISTED);
             return None;
         };
@@ -8644,7 +8657,7 @@ pub(super) fn leave() {
             l.auto.again = false;
             log("plugins: the pages were left; the index fetch stops");
         }
-        l.pictures.leave(l.index.as_ref().map(|(i, _)| i));
+        l.pictures.leave(l.index.as_ref());
     });
 }
 
@@ -8678,7 +8691,7 @@ const STOP_WITHIN: Duration = Duration::from_secs(2);
 /// The installed plug-ins as the pages show them: the ones that load, and apart from them the folders that do not
 /// (no version, nothing to enable; each with the index's entry under its id, what 重新安装 would install).
 fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
-    let index = l.index.as_ref().map(|(i, _)| i.plugins.as_slice()).unwrap_or(&[]);
+    let index = l.index.as_ref().map(|i| i.plugins.as_slice()).unwrap_or(&[]);
     let (mut loaded, mut broken) = (Vec::new(), Vec::new());
     for f in &l.found {
         match &f.plugin {
@@ -8854,7 +8867,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
 
 /// The source of the plug-in the index lists under `id`, in the person's browser.
 fn show_source(id: &str) {
-    if !with_live(|l| l.index.as_ref().is_some_and(|(i, _)| i.plugins.iter().any(|e| e.id == id))).unwrap_or(false) {
+    if !with_live(|l| l.index.as_ref().is_some_and(|i| i.plugins.iter().any(|e| e.id == id))).unwrap_or(false) {
         return;
     }
     let address = format!("{}/{id}", ft_plugin_store::SOURCE);
@@ -9047,7 +9060,7 @@ mod tests {
     /// The plug-in looked at comes first, its screenshots only on its own page; leaving keeps the icons.
     #[test]
     fn the_pictures_wanted_are_those_of_the_page_that_shows() {
-        let index = Index { generated: 7, plugins: vec![shown_entry("a", "ia", &["a1", "a2"]), shown_entry("b", "ib", &["b1"]), shown_entry("c", "ia", &[])] };
+        let index = StoreIndex { at: Instant::now(), plugins: vec![shown_entry("a", "ia", &["a1", "a2"]), shown_entry("b", "ib", &["b1"]), shown_entry("c", "ia", &[])].into() };
         let mut p = StorePictures::default();
         let names = |p: &mut StorePictures| p.missing(&index).into_iter().map(|(i, shot)| (i.url.rsplit('/').next().unwrap().trim_end_matches(".png").to_string(), shot)).collect::<Vec<_>>();
         let of = |list: &[(&str, bool)]| list.iter().map(|(n, s)| (n.to_string(), *s)).collect::<Vec<_>>();
@@ -9205,7 +9218,7 @@ mod tests {
         let pair = KeyPair::generate().unwrap();
         let m = manifest();
         let text = index::encode(&index::File { v: 1, generated: 7, plugins: vec![entry_of(&m, &package(&m))] });
-        let got = fetch_index(&server(signed(&pair, &text)), R, &pair.public().unwrap()).unwrap();
+        let mut got = fetch_index(&server(signed(&pair, &text)), R, &pair.public().unwrap()).unwrap();
         let (mut index, mut failed) = (None, None);
         assert_eq!(index_now(false, &index, &failed, at(100)), IndexNow::NotFetched);
         // The first fetch fails: nothing in hand, the failure shown alone.
@@ -9213,17 +9226,23 @@ mod tests {
         assert_eq!(index_now(false, &index, &failed, at(100)), IndexNow::Failed(text::UNREACHABLE.into()));
         // One succeeds.
         take_index(&mut index, &mut failed, Ok(got.clone()), at(100));
-        assert_eq!(index_now(false, &index, &failed, at(130)), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 30, refresh_failed: None });
+        let entries = index.as_ref().unwrap().plugins.clone();
+        assert_eq!(entries.as_slice(), got.plugins.as_slice());
+        assert!(matches!(index_now(false, &index, &failed, at(130)), IndexNow::Ready { entries: held, age_secs: 30, refresh_failed: None } if Arc::ptr_eq(&held, &entries)));
         // A refresh fails: the list stays, with the failure beside it; it is not a plain Ready.
         take_index(&mut index, &mut failed, Err(FetchFailure::Http(503)), at(200));
-        assert_eq!(index_now(false, &index, &failed, at(200)), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 100, refresh_failed: Some(text::http(503)) });
+        let stale = index_now(false, &index, &failed, at(200));
+        assert_eq!(stale, IndexNow::Ready { entries: entries.clone(), age_secs: 100, refresh_failed: Some(text::http(503)) });
+        assert!(matches!(&stale, IndexNow::Ready { entries: held, .. } if Arc::ptr_eq(held, &entries)));
         // A stopped fetch changes nothing; a fetch under way shows as such.
         take_index(&mut index, &mut failed, Err(FetchFailure::Cancelled), at(300));
-        assert_eq!(index_now(false, &index, &failed, at(200)), IndexNow::Ready { entries: got.plugins.clone(), age_secs: 100, refresh_failed: Some(text::http(503)) });
+        assert_eq!(index_now(false, &index, &failed, at(200)), stale);
         assert_eq!(index_now(true, &index, &failed, at(200)), IndexNow::Fetching);
-        // The next good fetch clears the failure.
+        // The next good fetch clears the failure and replaces even a listing with the same name and version.
+        got.plugins[0].description.push_str(" Updated.");
         take_index(&mut index, &mut failed, Ok(got.clone()), at(400));
-        assert_eq!(index_now(false, &index, &failed, at(400)), IndexNow::Ready { entries: got.plugins, age_secs: 0, refresh_failed: None });
+        assert_eq!(index_now(false, &index, &failed, at(400)), IndexNow::Ready { entries: got.plugins.into(), age_secs: 0, refresh_failed: None });
+        assert_eq!(entries[0].description, m.description);
     }
 
     #[test]
@@ -9262,7 +9281,7 @@ mod tests {
             record_unsaved: false,
             found: Vec::new(),
             disabled: Some(Vec::new()),
-            index: Some((index, Instant::now())),
+            index: Some(StoreIndex::new(index, Instant::now())),
             index_failed: None,
             job: None,
             outcome: None,
@@ -9367,7 +9386,7 @@ mod tests {
         assert_eq!(store_switch_apply(false), Ok(false));
         with_live(|l| l.mailbox.lock().unwrap().push(Arrived::Index(Ok(empty))));
         drain();
-        assert_eq!(with_live(|l| (l.job.clone(), l.index.as_ref().map(|(i, _)| i.plugins.len()))).unwrap(), (None, Some(1)));
+        assert_eq!(with_live(|l| (l.job.clone(), l.index.as_ref().map(|i| i.plugins.len()))).unwrap(), (None, Some(1)));
 
         LIVE.with(|l| *l.borrow_mut() = None);
         drop(go_tx);
@@ -9447,7 +9466,7 @@ mod tests {
         with_live(|l| {
             let mut e = entry_of(&manifest(), b"another package");
             e.package.url = e.package.url.replace(R, &releases);
-            l.index = Some((index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![e] }), &releases).unwrap(), Instant::now()));
+            l.index = Some(StoreIndex::new(index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![e] }), &releases).unwrap(), Instant::now()));
             l.wanted.asked = true;
         });
         take_setup(&dir);

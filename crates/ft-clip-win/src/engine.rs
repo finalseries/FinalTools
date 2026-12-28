@@ -17,6 +17,7 @@
 //!   a delayed format is removed, the clipboard thread renders it, so removing the item does not change the
 //!   clipboard.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -471,13 +472,14 @@ impl Store for Kept<'_> {
 }
 
 /// A copy the clipboard thread admitted, as the history's capture pipeline reads it. It carries no exclusion
-/// format: the clipboard thread let it through stage ② already.
-struct Admitted<'a> {
-    content: &'a Content,
+/// format: the clipboard thread let it through stage ② already. Each instance serves one History::collect
+/// call. Screening borrows the shape, then reads at most once, so it can take the original buffer.
+struct Admitted {
+    content: RefCell<Option<Content>>,
     source: SourceId,
 }
 
-impl Clipboard for Admitted<'_> {
+impl Clipboard for Admitted {
     fn has(&self, _: &str) -> bool {
         false
     }
@@ -485,14 +487,16 @@ impl Clipboard for Admitted<'_> {
         None
     }
     fn shape(&self) -> Shape {
-        match self.content {
+        let content = self.content.borrow();
+        let Some(content) = content.as_ref() else { return Shape::default() };
+        match content {
             Content::Text(t) => Shape { text: Some(TextShape::of(t.units())), ..Shape::default() },
             Content::Image(i) => Shape { bitmap: Some((i.width(), i.height())), ..Shape::default() },
             Content::Files(f) => Shape { file_paths: f.paths().len() as u32, ..Shape::default() },
         }
     }
     fn read(&self, kind: Kind) -> Option<Content> {
-        (self.content.kind() == kind).then(|| self.content.clone())
+        self.content.borrow_mut().take_if(|content| content.kind() == kind)
     }
     fn source(&self) -> SourceId {
         self.source
@@ -683,7 +687,7 @@ impl Core {
             Origin::Foreground(None) => SourceId::UNKNOWN,
             Origin::FinalTools => self.intern(FINALTOOLS),
         };
-        let admitted = Admitted { content: &content, source };
+        let admitted = Admitted { content: RefCell::new(Some(content)), source };
         self.with_store(|h, s, now| h.collect(&admitted, now, s))
     }
 
@@ -769,4 +773,43 @@ impl Core {
 #[doc(hidden)]
 pub fn source_of_process(pid: u32) -> Option<String> {
     Names::default().of(pid).or_else(|| source::image_path(pid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ft_clip_core::capture::Skip;
+    use ft_clip_core::content::Alpha;
+
+    #[test]
+    fn admitted_moves_the_original_pixels_only_on_a_matching_read() {
+        let image = ImageBody::new(2, 1, vec![255; 8], Alpha::Declared).unwrap();
+        let pixels = image.pixels().as_ptr();
+        let clip = Admitted { content: RefCell::new(Some(Content::Image(image))), source: SourceId(7) };
+        assert_eq!(clip.shape().bitmap, Some((2, 1)));
+        assert!(clip.read(Kind::Text).is_none());
+        let Some(Content::Image(image)) = clip.read(Kind::Image) else { panic!("expected image") };
+        assert_eq!(image.pixels().as_ptr(), pixels);
+        assert_eq!(clip.source(), SourceId(7));
+        assert!(clip.read(Kind::Image).is_none());
+    }
+
+    #[test]
+    fn screening_leaves_rejected_content_unread() {
+        struct NoWrites;
+        impl Store for NoWrites {
+            fn holds(&self, _: ItemId, _: &Content) -> bool {
+                unreachable!()
+            }
+            fn record(&mut self, _: &Change, _: Option<&Content>) -> Result<(), StoreFailed> {
+                unreachable!()
+            }
+        }
+
+        let image = ImageBody::new(2, 1, vec![255; 8], Alpha::Declared).unwrap();
+        let clip = Admitted { content: RefCell::new(Some(Content::Image(image))), source: SourceId::UNKNOWN };
+        let mut history = History::new(ClipSettings { image_limit: 4, ..Default::default() });
+        assert_eq!(history.collect(&clip, Time(1), &mut NoWrites), Decision::Skipped(Skip::TooLarge));
+        assert!(clip.read(Kind::Image).is_some());
+    }
 }

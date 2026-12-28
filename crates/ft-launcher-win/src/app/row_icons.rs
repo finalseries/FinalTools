@@ -24,10 +24,10 @@ pub(super) fn ask_icons() {
     });
 }
 
-/// Which entries keep their icons after a catalog replacement: the catalog's entries and the user items. The
-/// user items' keys are made once here, so each cached icon is one lookup; this runs on the UI thread.
-pub fn icon_keep<'a>(catalog: &'a CatalogSnapshot, user_items: &[UserItem]) -> impl Fn(&EntryKey) -> bool + 'a {
-    let users: HashSet<EntryKey> = user_items.iter().map(|u| EntryKey::for_user_item(&u.path)).collect();
+/// Keep catalog entries and user items. On the UI thread, build the user keys only on the first
+/// catalog miss and share them across cached icons and outstanding requests.
+pub fn icon_keep<'a>(catalog: &'a CatalogSnapshot, user_items: &'a [UserItem]) -> impl Fn(&EntryKey) -> bool + 'a {
+    let users = std::sync::LazyLock::new(move || user_items.iter().map(|u| EntryKey::for_user_item(&u.path)).collect::<HashSet<_>>());
     move |k: &EntryKey| catalog.get(k).is_some() || users.contains(k)
 }
 
@@ -47,4 +47,52 @@ pub(super) fn drain_icons() {
         }
     });
     gui::refresh();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ft_launcher_core::catalog::{CatalogBuilder, RawItem, RawTarget, ScanOutcome, SourceId};
+
+    #[test]
+    fn pruning_matches_eager_membership_for_cached_and_pending_icons() {
+        let mut builder = CatalogBuilder::new();
+        let app = RawItem {
+            source: SourceId::PackagedApps,
+            file: None,
+            display_name: "Editor".into(),
+            target: RawTarget::Packaged { app_id: "Example!Editor".into() },
+        };
+        builder.apply(app.source, ScanOutcome::Ok(vec![app]));
+        let catalog = builder.build();
+        let items = [UserItem { path: r"C:\Projects".into(), is_dir: true }, UserItem { path: r"C:\missing.txt".into(), is_dir: false }];
+        let keys = [
+            catalog.entries[0].key.clone(),
+            EntryKey::for_user_item("c:/projects"),
+            EntryKey::for_user_item(&items[1].path),
+            EntryKey::for_user_item(r"C:\removed.txt"),
+            EntryKey::new("invalid"),
+        ];
+
+        for users in [&items[..], &[]] {
+            let eager: HashSet<_> = users.iter().map(|u| EntryKey::for_user_item(&u.path)).collect();
+            for cached in [false, true] {
+                let mut icons = HashMap::new();
+                let mut asked = HashSet::new();
+                for key in &keys {
+                    asked.insert((key.clone(), 32));
+                    if cached {
+                        icons.insert((key.clone(), 32), Some(1));
+                        icons.insert((key.clone(), 48), None);
+                        asked.insert((key.clone(), 48));
+                        asked.insert((key.clone(), 64));
+                    }
+                }
+                let mut expected = (icons.clone(), asked.clone());
+                prune_icons(&mut expected.0, &mut expected.1, |k| catalog.get(k).is_some() || eager.contains(k));
+                prune_icons(&mut icons, &mut asked, icon_keep(&catalog, users));
+                assert_eq!((icons, asked), expected);
+            }
+        }
+    }
 }
