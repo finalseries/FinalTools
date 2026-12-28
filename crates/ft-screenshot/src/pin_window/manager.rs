@@ -474,7 +474,7 @@ fn label(act: Act, hidden: bool) -> &'static str {
         Act::Visible if hidden => tr!("显示", "Show"),
         Act::Visible => tr!("隐藏", "Hide"),
         Act::Locate => tr!("定位", "Locate"),
-        Act::Topmost => tr!("置顶", "Keep on Top"),
+        Act::Topmost => tr!("置顶", "On Top"),
         Act::Copy => tr!("复制", "Copy"),
         Act::Save => tr!("保存", "Save"),
         Act::Close => tr!("关闭", "Close"),

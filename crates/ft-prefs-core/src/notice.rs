@@ -260,8 +260,8 @@ mod tests {
         let english = |found: &[(Holder, Report)]| ft_common::lang::with(ft_common::lang::Lang::En, || report_notice(found)).unwrap();
         assert_eq!(
             english(&[(A, d("actions.json.unreadable-1")), (P, d("preferences.json.unreadable-1")), (U, d("userdata.json"))]),
-            "FinalTools: The settings of “Actions”, “Personalization” could not be read and use their defaults now; other settings are not affected; \
-             “Items added, aliases, pins and usage history” could not be read and are empty now. The original contents are still in the data folder: \
+            "FinalTools: The settings of “Actions”, “Personalization” couldn’t be read, so their defaults are in use. Other settings aren’t affected; \
+             “Items added, aliases, pins, and usage history” couldn’t be read, so they’re empty for now. The original contents are still in the data folder: \
              actions.json.unreadable-1, preferences.json.unreadable-1, userdata.json."
         );
         let both = report_notice(&[(L, Report::Recovered("settings.json.unreadable-1".into())), (C, d("clipboard.json.unreadable-1"))]).unwrap();

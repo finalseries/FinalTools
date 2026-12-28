@@ -196,7 +196,7 @@ mod tests {
         let says = refused(&many).unwrap();
         assert!(says.contains("「2.txt」") && !says.contains("「3.txt」") && says.contains("另外 2 个"), "{says}");
         let ends = |n: usize| lang::with(lang::Lang::En, || refused(&many[..n]).unwrap());
-        assert!(ends(4).ends_with("; 1 more was not added either.") && ends(5).ends_with("; 2 more were not added either."), "{}", ends(4));
+        assert!(ends(4).ends_with("; 1 more was also not added.") && ends(5).ends_with("; 2 more were also not added."), "{}", ends(4));
     }
 
     #[test]

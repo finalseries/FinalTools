@@ -32,8 +32,8 @@ impl Status {
             Self::Start => tr!("向下滚动页面", "Scroll the page down"),
             Self::Size(width, height) => return format!("{width} × {height}"),
             Self::Behind => tr!("请继续向下滚动", "Keep scrolling down"),
-            Self::Lost => tr!("接不上，请往回滚一点", "Can’t match the page. Scroll back a little"),
-            Self::Covered => tr!("内容可能不全，可再按完成", "Some content may be missing. Click Done"),
+            Self::Lost => tr!("接不上，请往回滚一点", "Lost track. Scroll back a little"),
+            Self::Covered => tr!("内容可能不全，可再按完成", "May be incomplete. Click Done"),
             Self::Full => tr!("已到长度上限，请完成", "Length limit reached. Click Done"),
         }
         .to_owned()
