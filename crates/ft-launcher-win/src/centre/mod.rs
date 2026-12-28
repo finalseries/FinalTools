@@ -123,8 +123,7 @@ pub struct Look {
     pub palette: Palette,
     pub work: RECT,
     pub dpi: u32,
-    /// The middle of the input window's top edge, which the window grows from; `None` before the input window has a
-    /// place.
+    /// The middle of the launcher's place at its full height, which the window is around; `None` before it has a place.
     pub over: Option<POINT>,
     /// The input window's rectangle, when it shows now: the window opens on it and grows.
     pub from: Option<RECT>,
@@ -1087,17 +1086,16 @@ pub(crate) fn set_frame(hwnd: HWND) {
     }
 }
 
-/// Where the window's picture goes: grown from the input window's top edge about its middle, at `size` (logical
-/// units), kept whole inside the work area; with no input window to grow from, where the input window would be, a fifth
-/// of the way down the middle.
+/// Where the window's picture goes: around the middle of the launcher's place, as a large panel, at `size` (logical units),
+/// kept whole inside the work area; with no such place, in the middle of that.
 fn placed(look: &Look, size: (f32, f32)) -> RECT {
     let scale = |v: f32| (v * look.dpi as f32 / 96.0).round() as i32;
     let work = look.work;
     let (work_w, work_h) = (work.right - work.left, work.bottom - work.top);
     let (w, h) = (scale(size.0).min(work_w), scale(size.1).min(work_h));
-    let over = look.over.unwrap_or(POINT { x: work.left + work_w / 2, y: work.top + work_h / 5 });
+    let over = look.over.unwrap_or(POINT { x: work.left + work_w / 2, y: work.top + work_h / 2 });
     let x = (over.x - w / 2).clamp(work.left, work.right - w);
-    let y = over.y.clamp(work.top, work.bottom - h);
+    let y = (over.y - h / 2).clamp(work.top, work.bottom - h);
     RECT { left: x, top: y, right: x + w, bottom: y + h }
 }
 
@@ -3287,10 +3285,10 @@ mod tests {
         .unwrap();
     }
 
-    /// The window grows from the input window: its top edge, about its middle; whole inside the work area, and never
+    /// The window is around the middle of the launcher's place, across and down; whole inside the work area, and never
     /// larger than it.
     #[test]
-    fn the_window_grows_from_the_input_window() {
+    fn the_window_is_around_the_middle_of_the_launchers_place() {
         let p = Palette::from(crate::theme::current(
             ft_prefs_core::prefs::ThemeMode::Dark,
             ft_prefs_core::prefs::Accent::Preset(ft_prefs_core::prefs::Preset::Blue),
@@ -3302,10 +3300,11 @@ mod tests {
             let r = placed(&l, size);
             (r.left, r.top, r.right - r.left, r.bottom - r.top)
         };
-        assert_eq!(at(look(96, Some((960, 208))), (980.0, 640.0)), (470, 208, 980, 640));
-        assert_eq!(at(look(96, None), (980.0, 640.0)), (470, 208, 980, 640), "where the input window would be");
+        assert_eq!(at(look(96, Some((960, 520))), (980.0, 640.0)), (470, 200, 980, 640), "in the middle of the screen");
+        assert_eq!(at(look(96, None), (980.0, 640.0)), (470, 200, 980, 640), "there too before the launcher has a place");
+        assert_eq!(at(look(96, Some((700, 420))), (980.0, 640.0)), (210, 100, 980, 640), "with a launcher that was moved");
         assert_eq!(at(look(96, Some((100, 900))), (980.0, 640.0)), (0, 400, 980, 640), "moved in from the edges");
-        assert_eq!(at(look(192, Some((960, 208))), (1000.0, 660.0)), (0, 0, 1920, 1040), "no larger than the work area");
+        assert_eq!(at(look(192, Some((960, 520))), (1000.0, 660.0)), (0, 0, 1920, 1040), "no larger than the work area");
     }
 
     /// REQ-401's entries: the tray's 设置 and the 设置 action name no page and mean 设置; a notice names

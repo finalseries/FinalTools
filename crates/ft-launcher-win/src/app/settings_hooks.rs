@@ -14,9 +14,10 @@ fn settings_current() -> Option<settings::Current> {
     with(|a| settings::Current { launcher: a.session.settings().clone() })
 }
 
-/// How the management centre looks and where it goes: over the launcher's place.
+/// How the management centre looks and where it goes: around the middle of the launcher's place, as a large panel. A strip that
+/// moved the launcher down does not move it.
 pub(super) fn settings_look() -> Option<settings::Look> {
-    let (palette, over) = with(|a| (a.palette, a.session.placement().map(|p| launcher_at(a, *p, a.strip_at_summon)).map(|p| POINT { x: p.x + p.width / 2, y: p.y })))?;
+    let (palette, over) = with(|a| (a.palette, a.session.placement().map(|p| POINT { x: p.x + p.width / 2, y: p.y + p.max_height / 2 })))?;
     settings::Look::at(handles().input, palette, over)
 }
 

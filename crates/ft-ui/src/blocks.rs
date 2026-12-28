@@ -84,6 +84,10 @@ impl Local {
         self.inside = inside;
         self.left = (!inside).then_some(now);
     }
+    /// Whether what belongs to the pointer is to be there.
+    pub fn over(&self, slides: &Slides, list_open: bool) -> bool {
+        self.inside || !self.open.is_empty() || list_open || slides.dragging()
+    }
     /// Everything begins anew but where the pointer is: that is only told as it changes.
     pub fn renew(&mut self) {
         *self = Local { inside: self.inside, left: self.left, ..Local::default() };
@@ -187,6 +191,16 @@ pub(crate) enum Event {
 }
 pub(crate) type SendEvent = Rc<dyn Fn(Event, &mut App)>;
 
+/// Of a quiet strip: how it stands between rest and the pointer.
+pub(crate) struct Quiet {
+    pub over: bool,
+    /// How much is to be seen of what is there only now.
+    pub seen: f32,
+    /// The room of the words at rest, and where they go under the pointer.
+    pub room: f32,
+    pub slot: Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+}
+
 pub(crate) struct Scene<'a> {
     pub tree: &'a Layout,
     pub local: &'a mut Local,
@@ -200,6 +214,9 @@ pub(crate) struct Scene<'a> {
     pub list_open: bool,
     pub second: Option<AnyElement>,
     pub legacy: bool,
+    pub quiet: Option<Quiet>,
+    /// For the node that is drawn next.
+    pub fade: Option<f32>,
     pub serial: usize,
     pub bar_visible: bool,
     pub lines_visible: bool,
@@ -210,6 +227,10 @@ impl Scene<'_> {
         let Some(p) = self.tree.progress.filter(|p| p.of > 0) else { return div() };
         self.bar_visible = true;
         let t = self.theme;
+        if self.quiet.as_ref().is_some_and(|q| !q.over) {
+            let bar = self.slides.bar("", self.at as f32 / p.of as f32, false, self.accent, t, |_, _, _| ());
+            return div().flex().items_center().child(bar.debug_selector(|| "ft-strip-progress".into()));
+        }
         let send = self.send.clone();
         let bar = self
             .slides
@@ -345,17 +366,15 @@ impl Scene<'_> {
             None => toggled,
         };
         let link = !self.legacy && n.click.is_some() && matches!(n.kind, Kind::Text { .. } | Kind::Row(_));
+        let fade = self.fade.take();
         self.serial += 1;
         let serial = self.serial;
         let t = self.theme;
         let mut name = format!("block-{serial}");
         let mut d = match &n.kind {
             Kind::Hover { idle, over } => {
-                return self.node(
-                    if self.local.inside || !self.local.open.is_empty() || self.slides.dragging() { over } else { idle },
-                    in_row,
-                    toggled,
-                )
+                self.fade = self.quiet.as_ref().map(|q| q.seen);
+                return self.node(if self.local.over(self.slides, self.list_open) { over } else { idle }, in_row, toggled);
             }
             Kind::View { key, open, closed, .. } => {
                 return self.node(if self.local.open.contains(key) { open } else { closed }, in_row, toggled)
@@ -407,13 +426,19 @@ impl Scene<'_> {
             Kind::Image { index } => {
                 name = "ft-strip-picture".into();
                 let radius = px(glass::ROW_RADIUS);
-                div().rounded(radius).overflow_hidden().bg(t.blank).children(self.images.get(*index).and_then(Option::as_ref).map(|p| {
+                div().relative().rounded(radius).overflow_hidden().bg(t.blank).children(self.images.get(*index).and_then(Option::as_ref).map(|p| {
                     let p = if let Width::Fixed(w) = n.width {
                         p.drawn_at((f32::from(w.max(n.high)) * self.scale).round() as u32)
                     } else {
                         p.clone()
                     };
                     img(ImageSource::Render(self.local.image(p).0)).size_full().object_fit(ObjectFit::Cover).rounded(radius)
+                }))
+                // It is the way to the panel, and there is no button for that.
+                .children(self.quiet.as_ref().filter(|q| q.over).map(|q| {
+                    let glyph = div().font_family(GLYPH_FONT).text_size(px(14.)).text_color(gpui::white()).child(glyph(Icon::Expand));
+                    let dim = div().absolute().inset_0().rounded(radius).bg(gpui::black().opacity(0.42)).opacity(q.seen);
+                    dim.flex().items_center().justify_center().debug_selector(|| "ft-strip-expands".into()).child(glyph)
                 }))
             }
             Kind::Text { text, style } => {
@@ -476,6 +501,15 @@ impl Scene<'_> {
             }
             Kind::Slider { id, value, muted, neutral, wheel } => self.slider(id, *value, *muted, *neutral, *wheel),
             Kind::Progress { remaining, times } => self.progress(*times, *remaining),
+            Kind::Cue { rest } => {
+                self.lines_visible = true;
+                let q = self.quiet.as_ref().expect("only of a quiet strip");
+                if *rest {
+                    div().w(px(q.room)).h_full()
+                } else {
+                    div().relative().flex().h(px(18.)).child(crate::strip::finds(q.slot.clone())).children(self.second.take())
+                }
+            }
             Kind::Lines { three, fallback } => self.lines(*three, fallback, toggled),
         };
         d = match n.width {
@@ -490,6 +524,9 @@ impl Scene<'_> {
         }
         if n.high != 0 {
             d = d.h(px(n.high.into()));
+        }
+        if let Some(seen) = fade {
+            d = d.opacity(seen);
         }
         let mut d = d.id(("part", serial));
         if let Some(click) = n.click.clone() {
@@ -509,7 +546,7 @@ impl Scene<'_> {
                     cx.stop_propagation();
                     send(Event::Click(click.clone()), cx)
                 });
-                d = if link {
+                d = if link || self.quiet.is_some() && matches!(n.kind, Kind::Row(_) | Kind::Column(_)) {
                     d
                 } else if matches!(n.kind, Kind::Icon { strong: true, .. } | Kind::Image { .. }) {
                     d.hover(|s| s.opacity(0.88))
