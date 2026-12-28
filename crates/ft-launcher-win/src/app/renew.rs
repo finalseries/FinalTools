@@ -105,8 +105,8 @@ thread_local! {
 pub(super) enum Program {
     /// A check is under way.
     Checking,
-    /// `size` is what is still to be fetched.
-    Offer { version: String, size: u64 },
+    /// `all` is what there is to fetch, and `here` what has come of it unasked.
+    Offer { version: String, here: u64, all: u64 },
     Fetching { here: u64, all: u64 },
     Restarting,
 }
@@ -134,11 +134,11 @@ fn mark_of(program: Option<Program>, plugins: usize, under: Option<Plugins>, bot
         (Some(Program::Restarting), _) => Renewal::Under { says: text::RESTARTING.to_string(), part: None },
         (Some(Program::Fetching { here, all }), _) => Renewal::Under { says: text::FETCHING.to_string(), part: share(before + here, before + all) },
         (program, Some(p)) => {
-            let after = match program {
-                Some(Program::Offer { size, .. }) if both => size,
-                _ => 0,
+            let (here, all) = match program {
+                Some(Program::Offer { here, all, .. }) if both => (here, all),
+                _ => (0, 0),
             };
-            Renewal::Under { says: trf!("更新 {}", "Updating {}", count(p.count)), part: share(p.here, p.all + after) }
+            Renewal::Under { says: trf!("更新 {}", "Updating {}", count(p.count)), part: share(p.here + here, p.all + all) }
         }
         (Some(Program::Offer { version, .. }), _) => {
             let what = if plugins > 0 { format!("{version} + {}", count(plugins)) } else { version };
@@ -151,40 +151,51 @@ fn mark_of(program: Option<Program>, plugins: usize, under: Option<Plugins>, bot
     })
 }
 
-fn mark() -> Option<Renewal> {
-    let program = bar();
-    let both = ASKED.get() == Some(Asked::Plugins) && agreed(program.as_ref());
-    let mark = mark_of(program, plugins::offered().len(), plugins::under_way(), both, BEFORE.get());
-    mark.filter(|m| !(matches!(m, Renewal::Offer { .. }) && plugins::stepping()))
+/// What there is, read once for a frame or a press.
+struct Now {
+    program: Option<Program>,
+    plugins: Vec<(String, Version)>,
+    /// A step of the store is under way.
+    stepping: bool,
+}
+
+impl Now {
+    fn read() -> Now {
+        Now { program: bar(), plugins: plugins::offered(), stepping: plugins::stepping() }
+    }
+
+    fn mark(&self) -> Option<Renewal> {
+        let both = ASKED.get() == Some(Asked::Plugins) && agreed(self.program.as_ref());
+        let mark = mark_of(self.program.clone(), self.plugins.len(), plugins::under_way(), both, BEFORE.get());
+        mark.filter(|m| !(matches!(m, Renewal::Offer { .. }) && self.stepping))
+    }
+
+    /// What a press on the offer asks for: all there is, while a press can begin something.
+    fn offered(&self) -> Option<Agreed> {
+        if ASKED.get().is_some() || self.stepping || self.program == Some(Program::Checking) {
+            return None;
+        }
+        let program = match &self.program {
+            Some(Program::Offer { version, .. }) => Some(version.clone()),
+            _ => None,
+        };
+        Agreed { program, plugins: self.plugins.clone() }.if_any()
+    }
+
+    /// What 重试 asks for: what the last press named, as far as that can still be brought in.
+    fn again(&self) -> Option<Agreed> {
+        let now = self.offered()?;
+        AGREED.with(|a| {
+            let named = a.borrow();
+            let plugins = now.plugins.into_iter().filter(|p| named.plugins.contains(p)).collect();
+            Agreed { program: now.program.filter(|v| named.program.as_ref() == Some(v)), plugins }.if_any()
+        })
+    }
 }
 
 /// Whether the press named this very release.
 fn agreed(program: Option<&Program>) -> bool {
     matches!(program, Some(Program::Offer { version, .. }) if AGREED.with(|a| a.borrow().program.as_ref() == Some(version)))
-}
-
-/// Whether a press can begin something now.
-fn ready() -> bool {
-    ASKED.get().is_none() && !plugins::stepping() && bar() != Some(Program::Checking)
-}
-
-/// What a press on the offer asks for now: all there is.
-fn offered() -> Option<Agreed> {
-    let program = match bar() {
-        Some(Program::Offer { version, .. }) => Some(version),
-        _ => None,
-    };
-    ready().then(|| Agreed { program, plugins: plugins::offered() })?.if_any()
-}
-
-/// What 重试 asks for: what the last press named, as far as that can still be brought in.
-fn again() -> Option<Agreed> {
-    let now = offered()?;
-    AGREED.with(|a| {
-        let named = a.borrow();
-        let plugins = now.plugins.into_iter().filter(|p| named.plugins.contains(p)).collect();
-        Agreed { program: now.program.filter(|v| named.program.as_ref() == Some(v)), plugins }.if_any()
-    })
 }
 
 /// The next ring begins empty.
@@ -210,34 +221,35 @@ pub(super) fn draw(a: &App, scene: &mut ft_ui::input_window::Scene) {
         scene.fresh = Some(at);
         scene.footer.renewal = Some(Renewal::Done { says, at });
     } else {
-        scene.footer.renewal = shows(!a.plugins.is_open() && a.session.confirm().is_none(), now);
-        scene.footer.asks = asks_of(scene.footer.renewal.as_ref());
+        (scene.footer.renewal, scene.footer.asks) = shows(!a.plugins.is_open() && a.session.confirm().is_none(), now);
     }
-}
-
-/// The number for what a press on this asks for.
-fn asks_of(shown: Option<&Renewal>) -> u64 {
-    let asks = match shown {
-        Some(Renewal::Offer { .. }) => offered(),
-        Some(Renewal::Failed { .. }) => again(),
-        _ => None,
-    };
-    asks.map_or(0, |a| a.asks())
 }
 
 /// As a frame drawn now would have it.
 #[cfg(test)]
 pub(super) fn asks() -> u64 {
-    asks_of(shows(true, Instant::now()).as_ref())
+    shows(true, Instant::now()).1
 }
 
-/// What failed, what is under way or what there is, where the bar is `free` for it.
-fn shows(free: bool, now: Instant) -> Option<Renewal> {
-    let shown = if free { failed(now).or_else(|| mark().map(|m| filled(m, now))) } else { None };
+/// What failed, what is under way or what there is, where the bar is `free` for it; and the number for what a press on that
+/// asks for.
+fn shows(free: bool, at: Instant) -> (Option<Renewal>, u64) {
+    let (shown, asks) = if free {
+        let now = Now::read();
+        let shown = failed(at, &now).or_else(|| now.mark().map(|m| filled(m, at)));
+        let asks = match shown {
+            Some(Renewal::Offer { .. }) => now.offered(),
+            Some(Renewal::Failed { .. }) => now.again(),
+            _ => None,
+        };
+        (shown, asks.map_or(0, |a| a.asks()))
+    } else {
+        (None, 0)
+    };
     if !matches!(shown, Some(Renewal::Under { part: Some(_), .. })) {
         ring_gone();
     }
-    shown
+    (shown, asks)
 }
 
 /// `mark` with its ring as far as it is.
@@ -291,11 +303,11 @@ pub(super) fn told(shown: bool, now: Instant) -> Option<(String, f32)> {
 }
 
 /// One that failed, while the bar says so.
-fn failed(now: Instant) -> Option<Renewal> {
+fn failed(at: Instant, now: &Now) -> Option<Renewal> {
     FAILURE.with(|f| {
         let mut f = f.borrow_mut();
-        f.take_if(|(_, since)| now.saturating_duration_since(*since) >= FAILED);
-        f.as_ref().map(|(why, _)| Renewal::Failed { says: text::FAILED.to_string(), verb: again().map(|_| text::AGAIN.to_string()), why: why.clone() })
+        f.take_if(|(_, since)| at.saturating_duration_since(*since) >= FAILED);
+        f.as_ref().map(|(why, _)| Renewal::Failed { says: text::FAILED.to_string(), verb: now.again().map(|_| text::AGAIN.to_string()), why: why.clone() })
     })
 }
 
@@ -312,7 +324,8 @@ fn fail(why: &str) {
 
 /// 立即更新 pressed, or 重试 on one that failed: `asks` is what the frame under the press named.
 pub(super) fn pressed(asks: u64) {
-    let Some(named) = [again(), offered()].into_iter().flatten().find(|a| a.asks() == asks) else {
+    let now = Now::read();
+    let Some(named) = [now.again(), now.offered()].into_iter().flatten().find(|a| a.asks() == asks) else {
         // Something else is there by now: the next frame names it, for a press of its own.
         return gui::refresh();
     };
@@ -525,7 +538,8 @@ pub(super) fn look() {
 #[cfg(feature = "desktop-tests")]
 pub(super) fn test_line() -> String {
     let fresh = FRESH.with(|f| f.borrow().as_ref().map(|f| f.says.clone()));
-    let (kind, says) = match fresh.map(|says| Renewal::Done { says, at: 0.0 }).or_else(|| failed(Instant::now())).or_else(mark) {
+    let now = Now::read();
+    let (kind, says) = match fresh.map(|says| Renewal::Done { says, at: 0.0 }).or_else(|| failed(Instant::now(), &now)).or_else(|| now.mark()) {
         None => ("none", String::new()),
         Some(Renewal::Offer { verb, what, .. }) => ("offer", format!("{verb} {what}")),
         Some(Renewal::Under { says, .. }) => ("under", says),
@@ -582,7 +596,7 @@ mod tests {
     }
 
     fn program(size: u64) -> Option<Program> {
-        Some(Program::Offer { version: "0.14.0".into(), size })
+        Some(Program::Offer { version: "0.14.0".into(), here: 0, all: size })
     }
 
     fn under(says: &str, part: Option<f32>) -> Option<Renewal> {
@@ -636,13 +650,13 @@ mod tests {
         play(Some(Played { now: program(9), then: Some(Program::Restarting), ..Played::default() }));
         names(None, &echo());
         FAILURE.with(|f| *f.borrow_mut() = Some(("下载插件包失败。".into(), Instant::now())));
-        assert!(matches!(shows(true, Instant::now()), Some(Renewal::Failed { verb: None, .. })), "the plug-ins failed, and are not there any more");
+        assert!(matches!(shows(true, Instant::now()), (Some(Renewal::Failed { verb: None, .. }), 0)), "the plug-ins failed, and are not there any more");
         pressed(asks());
         assert_eq!((play(None).unwrap().installs, ASKED.get()), (0, None), "no restart was asked for");
         FAILURE.with(|f| *f.borrow_mut() = None);
         play(Some(Played { now: program(9), then: Some(Program::Restarting), ..Played::default() }));
         let drawn = asks();
-        play(Some(Played { now: Some(Program::Offer { version: "0.14.1".into(), size: 9 }), then: Some(Program::Restarting), ..Played::default() }));
+        play(Some(Played { now: Some(Program::Offer { version: "0.14.1".into(), here: 0, all: 9 }), then: Some(Program::Restarting), ..Played::default() }));
         pressed(drawn);
         assert_eq!((play(None).unwrap().installs, ASKED.get()), (0, None), "another version by the time the press is heard");
         play(Some(Played { now: program(9), then: Some(Program::Restarting), ..Played::default() }));
@@ -674,7 +688,8 @@ mod tests {
         FAILURE.with(|f| *f.borrow_mut() = Some(("下载失败".into(), now)));
         names(Some("0.14.0"), &[]);
         play(Some(Played { now: program(9), ..Played::default() }));
-        let verb = |now| match failed(now) {
+        let failed = |at| super::failed(at, &Now::read());
+        let verb = |at| match failed(at) {
             Some(Renewal::Failed { verb, .. }) => verb,
             other => panic!("{other:?}"),
         };
@@ -693,7 +708,7 @@ mod tests {
         let whole = |ms| filled(under("更新 2 个插件", Some(1.0)).unwrap(), start + Duration::from_millis(ms));
         whole(0);
         assert_eq!(whole(500), under("更新 2 个插件", Some(1.0)).unwrap());
-        assert_eq!(shows(true, start + Duration::from_millis(510)), None);
+        assert_eq!(shows(true, start + Duration::from_millis(510)), (None, 0));
         assert_eq!(whole(520), under("更新 2 个插件", Some(0.0)).unwrap());
         assert_eq!(whole(900), under("更新 2 个插件", Some(1.0)).unwrap());
         program_moved();
@@ -707,6 +722,8 @@ mod tests {
         assert_eq!(mark_of(None, 0, half, true, 0), under("更新 2 个插件", Some(0.5)));
         assert_eq!(mark_of(program(300), 0, half, true, 0), under("更新 2 个插件", Some(0.125)), "the program is still to come");
         assert_eq!(mark_of(program(0), 0, half, true, 0), under("更新 2 个插件", Some(0.5)), "its file is here already");
+        let comes = Some(Program::Offer { version: "0.14.0".into(), here: 250, all: 300 });
+        assert_eq!(mark_of(comes, 0, half, true, 0), under("更新 2 个插件", Some(0.75)), "as much of it as has come unasked");
         assert_eq!(mark_of(program(300), 0, half, false, 0), under("更新 2 个插件", Some(0.5)), "pressed on the page: the program does not follow");
         let fetching = |here| Some(Program::Fetching { here, all: 300 });
         assert_eq!(mark_of(fetching(0), 1, None, false, 100), under("下载更新", Some(0.25)), "it goes on from there");
@@ -767,6 +784,7 @@ mod tests {
     fn a_failure_is_said_for_a_while() {
         let now = Instant::now();
         FAILURE.with(|f| *f.borrow_mut() = Some(("下载失败".into(), now)));
+        let failed = |at| super::failed(at, &Now::read());
         assert!(matches!(failed(now), Some(Renewal::Failed { why, .. }) if why == "下载失败"));
         assert_eq!(failed(now + FAILED), None);
         assert_eq!(failed(now), None, "and not again");

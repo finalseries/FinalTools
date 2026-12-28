@@ -201,9 +201,13 @@ pub(super) fn start(only: Option<&[(String, Version)]>) {
             // The page showed one, whose folder has gone or changed since.
             return l.say(ft_common::lang::sentences([text::CHANGED_MEANWHILE.s(), &text::updated_all(&[], &[], &apart)]));
         }
+        // Named by the button, and gone or changed since: said at the end, as with one that goes later.
+        let gone = only.unwrap_or_default().iter().filter(|(id, v)| !left.iter().any(|e| e.id == *id && e.version == *v));
+        let name = |id: &str| l.index.as_ref().and_then(|i| i.plugins.iter().find(|e| e.id == id)).map_or_else(|| id.to_string(), |e| e.name.clone());
+        let failed = gone.map(|(id, _)| (name(id), text::CHANGED_MEANWHILE.into())).collect();
         l.outcome = None;
         renew::ring_gone();
-        l.together = Together { of: left.len(), left, apart, threads: l.together.still_run(), ..Together::default() };
+        l.together = Together { of: left.len(), left, apart, failed, threads: l.together.still_run(), ..Together::default() };
         if let Some(releases) = l.releases.clone() {
             l.together.fetch_all(releases, l.user_agent.clone());
         }
@@ -413,7 +417,8 @@ mod tests {
         update_these(&[("echo".into(), v("0.2.0")), ("before".into(), v("0.0.9"))]);
         wait_and_drain();
         assert_eq!((version_of("echo").as_str(), version_of("before").as_str(), at_work(), asked().len()), ("0.2.0", "0.1.0", false, 1));
-        assert_eq!(line(), text::updated_all(&[("Echo".into(), v("0.2.0"))], &[], &[]), "the other needs no question of its own");
+        let changed = [("Echo".into(), text::CHANGED_MEANWHILE.into())];
+        assert_eq!(line(), text::updated_all(&[("Echo".into(), v("0.2.0"))], &changed, &[]), "the version of the other that was named is not there");
         over(&data);
     }
 

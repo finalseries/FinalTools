@@ -31,7 +31,7 @@ use ft_update_core::key::PUBLIC_KEY;
 use ft_update_core::manifest::{self, Manifest, Release};
 #[cfg(feature = "desktop-tests")]
 use ft_update_core::policy::Phase;
-use ft_update_core::policy::{self, Bar, CheckOutcome, DownloadFailure, Place, Step, Timing, Updater};
+use ft_update_core::policy::{self, Bar, CheckOutcome, DownloadFailure, Has, Place, Step, Timing, Updater};
 use ft_update_core::record::{self, Record, Switches};
 use ft_update_core::text;
 use ft_update_core::version::Version;
@@ -808,15 +808,22 @@ pub(super) fn bar() -> Option<Program> {
     LIVE.with(|l| {
         let state = l.try_borrow().ok()?;
         let live = state.as_ref()?;
+        // As much as is in the file so far; the whole is not here before it is checked.
+        let so_far = |r: &Release| {
+            let part = installer::folder(&live.data_dir).join(format!("{}{}", r.file, installer::PART));
+            std::fs::metadata(part).map_or(0, |m| m.len()).min(r.size)
+        };
         Some(match live.updater.bar()? {
             Bar::Checking => Program::Checking,
-            Bar::Offer { release, here } => Program::Offer { version: release.version.to_string(), size: if here { 0 } else { release.size } },
-            Bar::Fetching(r) => {
-                // As much as is in the file so far; the whole is not here before it is checked.
-                let part = installer::folder(&live.data_dir).join(format!("{}{}", r.file, installer::PART));
-                let here = std::fs::metadata(part).map_or(0, |m| m.len());
-                Program::Fetching { here: here.min(r.size), all: r.size }
+            Bar::Offer { release: r, file } => {
+                let (here, all) = match file {
+                    Has::Nothing => (0, r.size),
+                    Has::Part => (so_far(r), r.size),
+                    Has::All => (0, 0),
+                };
+                Program::Offer { version: r.version.to_string(), here, all }
             }
+            Bar::Fetching(r) => Program::Fetching { here: so_far(r), all: r.size },
             Bar::Restarting => Program::Restarting,
         })
     })
