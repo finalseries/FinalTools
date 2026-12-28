@@ -43,7 +43,7 @@ impl Fake {
 
 fn song() -> Strip {
     let button = |id: &str, icon, strong| Button { id: id.into(), icon, label: format!("按{id}"), strong, enabled: true };
-    let line = |at, text: &str| Line { at, text: text.into() };
+    let line = |at, text: &str| Line { at, text: text.into(), ..Line::default() };
     let item = |id: &str, on: bool| Item {
         id: id.into(),
         title: format!("音箱{id}"),
@@ -161,7 +161,7 @@ fn show<V: Render>(host: &Rc<Fake>, view: &gpui::Entity<V>, cx: &mut VisualTestC
 
 #[gpui::test]
 fn a_song_that_changes_sooner_does_not_wait_for_the_one_before(cx: &mut TestAppContext) {
-    let far = Strip { lines: vec![Line { at: 60_000, text: "很久以后".into() }], progress: Some(Progress { moves: true, ..Progress::default() }), ..song() };
+    let far = Strip { lines: vec![Line { at: 60_000, text: "很久以后".into(), ..Line::default() }], progress: Some(Progress { moves: true, ..Progress::default() }), ..song() };
     let host = host(cx, far);
     let (view, cx) = strip_window(cx, &host, 640.0);
     show(&host, &view, cx, song());
@@ -172,7 +172,7 @@ fn a_song_that_changes_sooner_does_not_wait_for_the_one_before(cx: &mut TestAppC
 
 #[gpui::test]
 fn nothing_is_drawn_any_more_once_it_is_at_its_end(cx: &mut TestAppContext) {
-    let late = Strip { lines: vec![Line { at: 3_001, text: "太晚".into() }], progress: Some(Progress { of: 3_000, moves: true, ..Progress::default() }), ..song() };
+    let late = Strip { lines: vec![Line { at: 3_001, text: "太晚".into(), ..Line::default() }], progress: Some(Progress { of: 3_000, moves: true, ..Progress::default() }), ..song() };
     let host = host(cx, late);
     let (view, cx) = strip_window(cx, &host, 640.0);
     for _ in 0..10 {
@@ -443,7 +443,7 @@ fn cues_seek_locally_and_a_hidden_layout_has_no_timer(cx: &mut TestAppContext) {
     use ft_prefs_core::prefs::{Accent, ThemeMode};
     let mut tree = Layout::new(72, Node::new(Kind::Lines { three: true, fallback: Box::default() }));
     tree.progress = Some(Progress { at: 1000, of: 5000, moves: true, seeks: true });
-    tree.lines = (0..4).map(|i| Line { at: i * 1000, text: format!("第{i}行 line") }).collect();
+    tree.lines = (0..4).map(|i| Line { at: i * 1000, text: format!("第{i}行 line"), ..Line::default() }).collect();
     let host = host(cx, Strip { layout: Some(Box::new(tree)), ..Strip::default() });
     let (v, cx) = strip_window(cx, &host, 640.);
     let c = SystemColours {
@@ -466,6 +466,66 @@ fn cues_seek_locally_and_a_hidden_layout_has_no_timer(cx: &mut TestAppContext) {
     assert_eq!(v.read_with(cx, |v, _| v.due.as_ref().unwrap().0) - cx.executor().now(), Duration::from_secs(1));
     cx.update(|window, cx| v.update(cx, |v, _| v.suspend(window)));
     assert!(v.read_with(cx, |v, _| v.due.is_none()));
+}
+
+/// What a line means stands under it, and the next one under that. A line without it has the next two.
+#[gpui::test]
+fn a_translated_line_has_what_it_means_under_it(cx: &mut TestAppContext) {
+    use ft_plugin_core::blocks::{Kind, Layout, Node};
+    let mut tree = Layout::new(96, Node::new(Kind::Lines { three: true, fallback: Box::default() }));
+    tree.progress = Some(Progress { at: 0, of: 9_000, moves: false, seeks: true });
+    tree.lines = (0..4).map(|i| Line { at: i * 1_000, text: format!("line {i}"), under: if i == 1 { String::new() } else { format!("第{i}行") }, ..Line::default() }).collect();
+    let host = host(cx, Strip { layout: Some(Box::new(tree.clone())), ..Strip::default() });
+    let (v, cx) = strip_window(cx, &host, 640.);
+    let rows = |cx: &mut VisualTestContext| {
+        let mut all: Vec<_> = ["cue--1", "cue-0", "cue-under", "cue-1", "cue-2"].into_iter().filter_map(|n| Some((cx.debug_bounds(n)?.top(), n))).collect();
+        all.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        all.into_iter().map(|r| r.1).collect::<Vec<_>>()
+    };
+    assert_eq!(rows(cx), ["cue-0", "cue-under", "cue-1"]);
+    let under = cx.debug_bounds("cue-under").unwrap().center();
+    cx.simulate_click(under, Modifiers::none());
+    assert_eq!(host.acts(), [Act::Sought { at: 0 }]);
+    let at = |tree: &mut Layout, at, cx: &mut VisualTestContext| {
+        tree.progress.as_mut().unwrap().at = at;
+        // It was sought before this came.
+        cx.executor().advance_clock(Duration::from_millis(1));
+        show(&host, &v, cx, Strip { layout: Some(Box::new(tree.clone())), ..Strip::default() });
+        rows(cx)
+    };
+    assert_eq!(at(&mut tree, 1_500, cx), ["cue-0", "cue-1", "cue-2"]);
+    tree.lines.iter_mut().for_each(|l| l.under.clear());
+    assert_eq!(at(&mut tree, 1_600, cx), ["cue--1", "cue-0", "cue-1"]);
+}
+
+/// A line whose words have their times is drawn again and again until the last is sung.
+#[gpui::test]
+fn words_are_followed_until_the_last_is_sung(cx: &mut TestAppContext) {
+    for quiet in [false, true] {
+        let line = Line { at: 0, text: "一 二".into(), sung: vec![(0, 0), (400, 1), (1_000, 1), (2_000, 3)], under: "one two".into() };
+        let host = host(cx, Strip { quiet, lines: vec![line, Line { at: 60_000, text: "三".into(), ..Line::default() }], ..song() });
+        host.moves.set(true);
+        let (view, cx) = strip_window(cx, &host, 640.);
+        let after = |ms, cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_millis(ms));
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| v.follows.gone.round())
+        };
+        after(0, cx);
+        assert_eq!([after(130, cx), after(50, cx)], [130., 180.]);
+        let _ = (after(2_000, cx), after(0, cx));
+        let before = after(0, cx);
+        assert_eq!(after(50, cx), before);
+        // Its end is before its last word is sung.
+        let mut s = host.shown.borrow().as_ref().unwrap().strip.as_ref().clone();
+        s.lines[0].sung = vec![(0, 0), (90_000, 3)];
+        s.progress = Some(Progress { at: 2_900, of: 3_000, moves: true, seeks: true });
+        show(&host, &view, cx, s);
+        let _ = (after(200, cx), after(0, cx));
+        let before = after(0, cx);
+        assert_eq!(after(50, cx), before);
+    }
 }
 
 /// The buttons of a quiet strip of the old fields come with the pointer and go with it, but for the list they opened.
@@ -539,7 +599,7 @@ fn a_quiet_strip_has_the_words_on_the_right_until_the_pointer_comes(cx: &mut Tes
 #[gpui::test]
 fn a_line_that_goes_keeps_its_room(cx: &mut TestAppContext) {
     let mut s = Strip { quiet: true, title: "很长的歌名".repeat(20), ..song() };
-    s.lines = vec![Line { at: 0, text: "很长的一句歌词在这里".into() }, Line { at: 1_000, text: "短".into() }];
+    s.lines = vec![Line { at: 0, text: "很长的一句歌词在这里".into(), ..Line::default() }, Line { at: 1_000, text: "短".into(), ..Line::default() }];
     let host = host(cx, s);
     let (view, cx) = strip_window(cx, &host, 640.);
     cx.simulate_mouse_move(point(px(15.), px(200.)), None, Modifiers::none());
@@ -563,7 +623,7 @@ fn a_line_that_goes_keeps_its_room(cx: &mut TestAppContext) {
 fn a_line_longer_than_its_place_goes_along_it(cx: &mut TestAppContext) {
     for (text, quiet, goes) in [("短", false, false), ("很长的一句歌词", false, true), ("很长的一句歌词", true, true)] {
         let text = if goes { text.repeat(12) } else { text.into() };
-        let s = Strip { quiet, lines: vec![Line { at: 0, text }, Line { at: 10_000, text: "下一句".into() }], ..song() };
+        let s = Strip { quiet, lines: vec![Line { at: 0, text, ..Line::default() }, Line { at: 10_000, text: "下一句".into(), ..Line::default() }], ..song() };
         let host = host(cx, s);
         host.moves.set(true);
         let (view, cx) = strip_window(cx, &host, 640.);

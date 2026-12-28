@@ -32,6 +32,16 @@ use crate::blocks::{glyph, one_line, Event, Local, Quiet, Scene};
 use crate::slide::Slides;
 pub(crate) use cue::finds;
 pub(crate) use glide::{glides, Glide};
+
+/// The colour of words that are not sung yet.
+pub(crate) fn unsung(t: &Theme) -> Hsla {
+    if t.high_contrast {
+        t.secondary.into()
+    } else {
+        Hsla::from(t.text).opacity(0.36)
+    }
+}
+
 pub use card::{card_height, Says, CARD_WIDTH};
 use ft_plugin_core::blocks::{Click, STEPS};
 pub use list::{list_height, LIST_WIDTH};
@@ -369,7 +379,7 @@ impl StripWindow {
         let went = self.glides[1];
         let line = |text: &SharedString, glide| {
             let line = match glide {
-                Some(glide) => div().child(glides(text.clone(), glide)),
+                Some(glide) => div().child(glides(text.clone(), glide, unsung(t))),
                 None => one_line(text.clone()),
             };
             line.absolute().left_0().w_full().h(px(LINE)).line_height(px(LINE)).text_size(px(12.5)).text_color(t.text)
@@ -430,9 +440,11 @@ impl Render for StripWindow {
         let glide = sung.checked_sub(1).map(|k| {
             let to = tree.lines.get(sung).map_or(tree.progress.map_or(0, |p| p.of), |l| l.at);
             let held = self.slides.held("").is_some();
-            let moves = !held && tree.progress.is_some_and(|p| p.moves);
-            self.follows.glide((tree.lines[k].at, to), at, held, moves, still, now)
+            // At the end nothing goes on, whatever the line has still to come.
+            let moves = !held && tree.progress.is_some_and(|p| p.moves && (p.of == 0 || at < p.of));
+            self.follows.glide((tree.lines[k].at, to), at, held, moves, still, now).with(&tree.lines[k].sung)
         });
+        let wakes = sung.checked_sub(1).and_then(|k| glide?.wakes(&tree.lines[k].sung));
         let (mut quiet, mut words) = (None, None);
         if legacy && strip.quiet {
             let over = self.local.over(&self.slides, self.host.list_open());
@@ -441,7 +453,9 @@ impl Render for StripWindow {
                 window.request_animation_frame();
             }
             let due = strip.lines.partition_point(|l| l.at <= at);
-            let says = |k: Option<usize>| k.and_then(|k| strip.lines.get(k)).map_or("", |l| l.text.trim()).to_string();
+            // Its letters are counted where it is known when each is sung.
+            let own = |l: &ft_plugin_core::blocks::Line| if l.sung.is_empty() || l.text.trim().is_empty() { l.text.trim().to_string() } else { l.text.clone() };
+            let says = |k: Option<usize>| k.and_then(|k| strip.lines.get(k)).map(own).unwrap_or_default();
             let turn = self.line.0;
             self.turn_line(says(due.checked_sub(1)).into(), glide);
             if self.line.0 != turn {
@@ -449,7 +463,10 @@ impl Render for StripWindow {
             }
             let goes = !still && self.turned.is_some_and(|then| now.saturating_duration_since(then) < CHANGE);
             let (n, now, was) = self.line.clone();
-            let all = cue::Words { n, now, was, goes, next: says(Some(due)).into(), glide: glide.unwrap_or_default(), went: self.glides[1].unwrap_or_default() };
+            // What this line means is more use than the one after it.
+            let under = due.checked_sub(1).map(|k| strip.lines[k].under.trim()).filter(|u| !u.is_empty());
+            let next = under.map_or_else(|| says(Some(due)).trim().to_string(), String::from).into();
+            let all = cue::Words { n, now, was, goes, next, glide: glide.unwrap_or_default(), went: self.glides[1].unwrap_or_default() };
             quiet = Some(Quiet { over, seen: self.cue.others(k), room: all.room(window), slot: self.cue.slot.clone() });
             words = Some((all, k));
         }
@@ -544,7 +561,7 @@ impl Render for StripWindow {
                 .get(tree.lines.partition_point(|l| l.at <= at))
                 .filter(|l| scene.lines_visible && (p.of == 0 || l.at <= p.of))
                 .map(|l| Duration::from_millis((l.at - at).into()));
-            next = next.into_iter().chain(line).chain(scene.bar_visible.then_some(TICK)).min();
+            next = next.into_iter().chain(line).chain(wakes).chain(scene.bar_visible.then_some(TICK)).min();
         }
         self.finish_frame(window);
         if let Some(after) = next {
