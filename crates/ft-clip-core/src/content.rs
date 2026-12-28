@@ -31,13 +31,21 @@ pub struct TextShape {
 
 impl TextShape {
     pub fn of(units: &[u16]) -> TextShape {
+        // OR lets the compiler check many units at once. If only the low seven bits are set,
+        // each unit takes one byte and we only need to check the leading white space.
+        if units.iter().fold(0, |bits, &u| bits | u) < 0x80 {
+            // Unicode White_Space includes vertical tab (U+000B) unlike is_ascii_whitespace.
+            let blank = units.iter().all(|&u| matches!(u, 0x09..=0x0D | 0x20));
+            return TextShape { utf8_bytes: units.len() as u64, blank };
+        }
+
         let mut utf8_bytes = 0u64;
         let mut blank = true;
         for unit in char::decode_utf16(units.iter().copied()) {
             match unit {
                 Ok(c) => {
                     utf8_bytes += c.len_utf8() as u64;
-                    blank &= c.is_whitespace();
+                    blank = blank && c.is_whitespace();
                 }
                 Err(_) => {
                     utf8_bytes += 3;
@@ -269,5 +277,38 @@ impl Hasher {
         h ^= h >> 31;
         h = h.wrapping_mul(MUL);
         h ^ (h >> 29)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TextShape;
+
+    fn check_shape(units: &[u16]) {
+        // U+FFFD has exactly the size and blankness REQ-238 and REQ-219 assign to an unpaired surrogate.
+        let decoded = String::from_utf16_lossy(units);
+        let expected = TextShape { utf8_bytes: decoded.len() as u64, blank: decoded.trim().is_empty() };
+        assert_eq!(TextShape::of(units), expected);
+    }
+
+    #[test]
+    fn text_shape_matches_decoding_for_every_code_unit() {
+        for unit in 0..=u16::MAX {
+            check_shape(&[unit]);
+        }
+    }
+
+    #[test]
+    fn text_shape_handles_ascii_runs_and_mixed_tails() {
+        for len in [0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 65, 4096, 1 << 20] {
+            let mut units = vec![0x0B; len];
+            check_shape(&units);
+            units.push(0x41);
+            check_shape(&units);
+            units[len] = 0x3000;
+            check_shape(&units);
+            units.extend([0xD800, 0xD83D, 0xDE00, 0xDC00, 0x3000]);
+            check_shape(&units);
+        }
     }
 }

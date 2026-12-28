@@ -405,6 +405,39 @@ fn folders_that_could_not_have_been_made_are_refused() {
 }
 
 #[test]
+fn stored_names_follow_folder_creation_without_trimming_or_reordering() {
+    for name in [
+        "İ",
+        "i\u{307}",
+        "i",
+        "工作",
+        "工作\u{3000}",
+        "全部笔记",
+        "未分类",
+        "最近删除",
+        "ALL notes",
+        "Uncategorized",
+        "Recently DELETED",
+    ] {
+        let mut l = Library::default();
+        l.create_folder(folder(3), "İ").unwrap();
+        l.create_folder(folder(1), "Home").unwrap();
+        let mut stored = l.folders().to_vec();
+        stored.push(Folder {
+            id: folder(2),
+            name: name.into(),
+            also: vec![],
+        });
+        let expected = if l.create_folder(folder(2), name).is_ok() && name.trim() == name {
+            Ok(l.folders())
+        } else {
+            Err(&ReadError::Damaged)
+        };
+        assert_eq!(read_folders(&write_folders(&stored)).as_deref(), expected);
+    }
+}
+
+#[test]
 fn safe_1105_debug_output_has_no_folder_name() {
     assert!(!format!("{:?}", library().folders()).contains("工作"));
 }

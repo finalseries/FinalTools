@@ -13,6 +13,7 @@ use crate::{
     capture,
     overlay::snapshot,
     pin_window::{upload, Class, PinBoard, Window},
+    platform::{escape_to_host, host_in_front},
 };
 use bar::{Button, Place};
 use ft_shot_core::{
@@ -94,8 +95,11 @@ pub struct Scrolling {
     place: Place,
     bar: Window,
     _border: Vec<Window>,
-    /// Esc comes here and not to the program with the keyboard.
+    /// Esc comes here and not to the program with the keyboard, unless that is
+    /// the host: its prompt about this very screenshot takes Esc for itself.
     escape: bool,
+    /// Whether it was last asked for. False while the host is in front.
+    wanted: bool,
     shown: Option<Status>,
     /// What was missing when 完成 was last pressed and refused. The bar can
     /// have failed to show it, and the second press counts all the same.
@@ -112,12 +116,8 @@ pub struct Scrolling {
 impl Drop for Scrolling {
     fn drop(&mut self) {
         PLACE.set(None);
-        if self.escape {
-            // It was registered for the window that goes next.
-            unsafe {
-                let _ = UnregisterHotKey(Some(self.bar.hwnd()), ESCAPE);
-            }
-        }
+        // It was registered for the window that goes next.
+        self.leave_escape();
     }
 }
 
@@ -173,6 +173,7 @@ impl Scrolling {
             bar,
             _border: border,
             escape: false,
+            wanted: false,
             shown: None,
             asked: None,
             reader: Reader::new(region)?,
@@ -180,27 +181,48 @@ impl Scrolling {
             previewed: None,
             next: 0,
         };
-        unsafe {
-            // The program below has the keyboard, so Esc comes this way while
-            // it lasts. Another program can hold it already: then there is
-            // only the button, and it does not name the key.
-            // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-registerhotkey
-            this.escape = RegisterHotKey(
-                Some(this.bar.hwnd()),
-                ESCAPE,
-                MOD_NOREPEAT,
-                VK_ESCAPE.0.into(),
-            )
-            .is_ok();
-            if SetTimer(Some(this.bar.hwnd()), TIMER, USER_TIMER_MINIMUM, None) == 0 {
-                return Err(Notice::OutOfMemory);
-            }
+        this.follow_escape();
+        if unsafe { SetTimer(Some(this.bar.hwnd()), TIMER, USER_TIMER_MINIMUM, None) } == 0 {
+            return Err(Notice::OutOfMemory);
         }
         this.show_status()?;
         Ok(this)
     }
 
+    /// The program below has the keyboard, so Esc comes this way while it
+    /// lasts. Another program can hold it already: then there is only the
+    /// button, and it does not name the key.
+    // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-registerhotkey
+    fn follow_escape(&mut self) {
+        let wanted = !host_in_front();
+        if wanted == self.wanted {
+            return;
+        }
+        self.wanted = wanted;
+        let before = self.escape;
+        if wanted {
+            let (bar, key) = (Some(self.bar.hwnd()), VK_ESCAPE.0.into());
+            self.escape = unsafe { RegisterHotKey(bar, ESCAPE, MOD_NOREPEAT, key) }.is_ok();
+        } else {
+            self.leave_escape();
+        }
+        if self.escape != before {
+            // The bar names the key only while it works.
+            self.shown = None;
+        }
+    }
+
+    fn leave_escape(&mut self) {
+        if std::mem::take(&mut self.escape) {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.bar.hwnd()), ESCAPE);
+            }
+        }
+    }
+
     pub fn merge_state(&self, mut state: State) -> State {
+        // The host asks before it ends one (SC-REQ-1014).
+        state.unexported_marks = true;
         state.overlay = true;
         state.overlay_window = Some(self.bar.hwnd().0 as u64);
         state
@@ -211,7 +233,9 @@ impl Scrolling {
         if CHOICE.get() == Some(Button::Cancel) {
             return Ok(true);
         }
-        if tick {
+        // The lock screen can have other screens. What counts is what is there
+        // when the user is back (SC-EDGE-109).
+        if tick && capture::input_desktop() {
             // Enumeration can straddle a change. The next tick looks again.
             if snapshot().is_ok_and(|latest| latest != self.layout) {
                 return Err(Notice::DisplayChanged {
@@ -246,6 +270,7 @@ impl Scrolling {
         } else if self.asked.as_ref() != Some(self.progress.status()) {
             self.asked = None;
         }
+        self.follow_escape();
         // The picture is worth more than what the bar says. It tries again.
         let _ = self.show_status();
         let _ = self.show_preview();
@@ -349,7 +374,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
         }
         WM_CAPTURECHANGED => DOWN.set(None),
-        WM_HOTKEY if w.0 == ESCAPE as usize => CHOICE.set(Some(Button::Cancel)),
+        WM_HOTKEY if w.0 == ESCAPE as usize => {
+            // The host can have come to the front since the last look. With its
+            // window in front, Esc is for that and does not end this
+            // (SC-REQ-1009). The user has just called it up to quit, so there
+            // it only means 取消, and nothing is lost.
+            if host_in_front() {
+                escape_to_host();
+            } else {
+                CHOICE.set(Some(Button::Cancel));
+            }
+        }
         WM_CLOSE => CHOICE.set(Some(Button::Cancel)),
         // It only wakes the outer loop.
         WM_TIMER => (),

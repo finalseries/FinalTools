@@ -19,6 +19,7 @@ mod session;
 mod source;
 
 use ft_shot_core::annotate::AnnotatePrefs;
+use ft_shot_core::notice::Notice;
 use ft_shot_core::pin::glow::FRAME_MS;
 use ft_shot_core::region::Purpose;
 use ft_shot_core::wire::{Action, FromHelper, State, ToHelper};
@@ -219,8 +220,12 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     action,
                     Action::TogglePins | Action::ClosePins | Action::ManagePins
                 ) {
+                    // A press that changes nothing needs an answer as well.
+                    unanswered = true;
                     board.handle_run(action, trigger_window, false);
                 } else if board.dialog_open() {
+                    unanswered = true;
+                    report(FromHelper::Notice(Notice::DialogOpen));
                     continue;
                 } else if let Some(purpose) = purpose {
                     unanswered = true;

@@ -72,7 +72,7 @@ fn session_directory_outlives_the_helper_but_never_the_host() {
 
 #[test]
 fn v3_save_context_is_typed_bounded_and_redacted() {
-    assert_eq!(VERSION, 14);
+    assert_eq!(VERSION, 15);
     assert_eq!(handshake(2), FromHelper::Mismatch {});
     let mut options = SaveOptions::from(&Settings::defaults(&CTX));
     let msg = ToHelper::SaveContext {
@@ -86,11 +86,23 @@ fn v3_save_context_is_typed_bounded_and_redacted() {
         "",
         "relative",
         r"C:\..\secret",
-        r"\\server\share",
+        r"\\server",
+        r"\\server\share\..\secret",
         r"C:\x:stream",
     ] {
         assert!(SaveFolder::try_from(path.to_owned()).is_err());
     }
+    // Also a folder on the network (SC-REQ-309).
+    for path in [
+        r"\\server\share",
+        r"\\server\share\a\b",
+        r"\\?\UNC\server\share\a",
+        r"\\?\D:\a",
+    ] {
+        assert_eq!(SaveFolder::try_from(path.to_owned()).unwrap().path(), path);
+    }
+    let lower = SaveFolder::try_from(r"\\?\unc\Server\unc\a".to_owned()).unwrap();
+    assert_eq!(lower.path(), r"\\?\UNC\Server\unc\a");
     assert!(SaveFolder::try_from(format!("C:\\{}", "x".repeat(32_768))).is_err());
     options.quality = 0;
     let invalid = ToHelper::SaveContext {

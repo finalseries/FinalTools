@@ -294,9 +294,11 @@ pub(super) fn place_at(x: i32, y: i32, width: i32, height: i32) {
     glide::stop();
     let input = handles().input;
     PLACING.with(|p| p.set(Some(RECT { left: x, top: y, right: x + width, bottom: y + height })));
+    // Under a menu or a dialog of ours that is open: a strip that comes meanwhile moves the window, and it would cover that.
+    let order = if modal_open() { SWP_NOZORDER } else { SET_WINDOW_POS_FLAGS(0) };
     // SAFETY: moving our own window; no borrow is held.
     unsafe {
-        let _ = SetWindowPos(input, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE);
+        let _ = SetWindowPos(input, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE | order);
     }
     PLACING.with(|p| p.set(None));
 }

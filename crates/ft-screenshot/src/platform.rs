@@ -3,7 +3,10 @@ use ft_shot_core::wire::FromHelper;
 use std::{
     fs::File,
     os::windows::io::{AsRawHandle, FromRawHandle},
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Mutex, OnceLock,
+    },
 };
 use windows::core::PCWSTR;
 use windows::Win32::{
@@ -16,17 +19,21 @@ use windows::Win32::{
             SetErrorMode, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, SEM_NOGPFAULTERRORBOX,
         },
         LibraryLoader::GetModuleHandleW,
+        Pipes::GetNamedPipeServerProcessId,
         Threading::{ExitProcess, GetCurrentProcess, TerminateProcess},
         WindowsProgramming::QueryUnbiasedInterruptTime,
     },
     UI::{
         HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+        Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC, VK_ESCAPE},
         WindowsAndMessaging::*,
     },
 };
 
 static OUTPUT: OnceLock<File> = OnceLock::new();
 static WRITE: Mutex<()> = Mutex::new(());
+/// The process that made the pipes, 0 if unknown.
+static HOST: AtomicU32 = AtomicU32::new(0);
 
 pub fn install() -> Option<(File, &'static File)> {
     // https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-seterrormode
@@ -40,6 +47,12 @@ pub fn install() -> Option<(File, &'static File)> {
         {
             return None;
         }
+        // An anonymous pipe is a named one underneath.
+        // https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeserverprocessid
+        let mut host = 0;
+        if GetNamedPipeServerProcessId(input, &mut host).is_ok() {
+            HOST.store(host, Ordering::Relaxed);
+        }
         // The host transfers two distinct synchronous pipe ends. Only these Files own them.
         let input = File::from_raw_handle(input.0);
         OUTPUT.set(File::from_raw_handle(output.0)).ok()?;
@@ -47,6 +60,44 @@ pub fn install() -> Option<(File, &'static File)> {
         SetUnhandledExceptionFilter(Some(exception));
         std::panic::set_hook(Box::new(|_| crash()));
         Some((input, OUTPUT.get()?))
+    }
+}
+
+/// Whether the user is in a window of the host.
+pub fn host_in_front() -> bool {
+    let mut process = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process)) };
+    process != 0 && process == HOST.load(Ordering::Relaxed)
+}
+
+/// Hands the host an Esc that came here although it is in front.
+// https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-keydown
+pub fn escape_to_host() {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let front = GetForegroundWindow();
+        let mut process = 0;
+        let thread = GetWindowThreadProcessId(front, Some(&mut process));
+        if process == 0
+            || process != HOST.load(Ordering::Relaxed)
+            || GetGUIThreadInfo(thread, &mut info).is_err()
+        {
+            return;
+        }
+        let focus = if info.hwndFocus.is_invalid() {
+            front
+        } else {
+            info.hwndFocus
+        };
+        let key = VK_ESCAPE.0;
+        let press = MapVirtualKeyW(key.into(), MAPVK_VK_TO_VSC) << 16 | 1;
+        for (message, bits) in [(WM_KEYDOWN, press), (WM_KEYUP, press | 0xc000_0000)] {
+            let bits = LPARAM(bits as isize);
+            let _ = PostMessageW(Some(focus), message, WPARAM(key.into()), bits);
+        }
     }
 }
 

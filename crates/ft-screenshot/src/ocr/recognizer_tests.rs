@@ -99,30 +99,61 @@ fn a_language_is_settled_before_anything_starts() {
     // No other installed language stands in for the system's own.
     assert!(matches!(gone.prepare(None), (None, n) if n == [Notice::OcrNoLanguage]));
 
-    for tags in [None, Some(&[][..])] {
+    // A list without any language is not the same as no list.
+    for (tags, notice) in [
+        (None, Notice::OcrUnavailable),
+        (Some(&[][..]), Notice::OcrNoLanguage),
+    ] {
         let rig = Rig::new(Fake {
             tags,
             preferred: None,
             ..Fake::default()
         });
-        assert!(matches!(rig.prepare(None), (None, n) if n == [Notice::OcrNoLanguage]));
+        assert!(matches!(rig.prepare(None), (None, n) if n == [notice]));
         assert_eq!(rig.calls(), 0);
     }
 }
 
 #[test]
-fn a_slow_lookup_counts_as_no_language_and_is_not_repeated_meanwhile() {
+fn a_slow_lookup_goes_on_and_the_next_press_waits_for_it() {
     let mut rig = Rig::new(Fake {
         lookup: Duration::from_millis(1_500),
         ..Fake::default()
     });
     rig.recognizer.lookup = LOOKUP;
+    let lookups = |rig: &Rig| rig.engine.lookups.load(Ordering::Relaxed);
     let start = Instant::now();
-    assert!(matches!(rig.prepare(None), (None, n) if n == [Notice::OcrNoLanguage]));
-    assert!(start.elapsed() >= Duration::from_millis(300));
-    let again = Instant::now();
-    assert!(rig.prepare(None).0.is_none());
-    assert!(again.elapsed() < Duration::from_millis(300));
+    assert!(matches!(rig.prepare(None), (None, n) if n == [Notice::OcrUnavailable]));
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert!(matches!(rig.prepare(None), (Some(_), n) if n.is_empty()));
+    assert_eq!(lookups(&rig), 1);
+    // The answer counts once. Languages can be installed at any time.
+    rig.recognizer.lookup = PATIENCE;
+    assert!(rig.prepare(None).0.is_some());
+    assert_eq!(lookups(&rig), 2);
+}
+
+#[test]
+fn a_lookup_that_fails_late_is_repeated_and_a_late_answer_is_used() {
+    for (tags, again) in [(None, 2), (Some(&["en-US"][..]), 1)] {
+        let mut rig = Rig::new(Fake {
+            tags,
+            preferred: Some(0),
+            lookup: Duration::from_millis(200),
+            ..Fake::default()
+        });
+        rig.recognizer.lookup = Duration::from_millis(1);
+        assert!(rig.prepare(None).0.is_none());
+        std::thread::sleep(Duration::from_millis(1_000));
+        assert_eq!(rig.prepare(None).0.is_some(), tags.is_some());
+        // The new one may only just have started.
+        let start = Instant::now();
+        while rig.engine.lookups.load(Ordering::Relaxed) < again {
+            assert!(start.elapsed() < PATIENCE);
+            std::thread::yield_now();
+        }
+        assert_eq!(rig.engine.lookups.load(Ordering::Relaxed), again);
+    }
 }
 
 #[test]

@@ -39,7 +39,8 @@ const LONG_LINES: usize = 10;
 const LONG_CHARS: usize = 1_000;
 
 pub(crate) fn is_long(text: &str) -> bool {
-    text.split('\n').count() >= LONG_LINES || text.chars().nth(LONG_CHARS - 1).is_some()
+    // Count lines only when the whole text is shorter than LONG_CHARS.
+    (text.len() >= LONG_CHARS && text.chars().nth(LONG_CHARS - 1).is_some()) || text.split('\n').count() >= LONG_LINES
 }
 
 /// Steps of the undo history: at most this many are kept.
@@ -1449,6 +1450,22 @@ mod tests {
 
     fn scrolled(cx: &TestAppContext, field: &Entity<TextField>) -> (f32, usize) {
         field.read_with(cx, |f, _| (f32::from(f.scrolled().0), f.scrolled().1))
+    }
+
+    #[test]
+    fn a_paste_keeps_only_line_breaks_of_the_control_characters() {
+        assert_eq!(area::many_lines(" ~\n\n"), " ~\n\n");
+        assert_eq!(area::many_lines("\r\r\n\r\0\n\t微\u{7f}\u{80}\u{9f}\u{a0}😀\r"), "\n\n\n\n    微\u{a0}😀\n");
+    }
+
+    #[test]
+    fn a_long_paste_counts_empty_lines_and_unicode_characters() {
+        assert!(!is_long(&"\n".repeat(8)));
+        assert!(is_long(&"\n".repeat(9)));
+        assert!(!is_long(&"😀".repeat(999)));
+        assert!(is_long(&"😀".repeat(1_000)));
+        assert!(!is_long(&area::many_lines(&"\r\n".repeat(8))));
+        assert!(is_long(&area::many_lines(&"\t".repeat(250))));
     }
 
     /// Enter is a break in the text, as `\n` alone, and so are the breaks of what is pasted; each is undone as a step.

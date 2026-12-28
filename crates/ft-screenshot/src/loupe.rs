@@ -9,8 +9,6 @@ type Pixel = [u8; 4];
 
 const BLACK: Pixel = [0, 0, 0, 255];
 const WHITE: Pixel = [255; 4];
-/// Where there is no desktop. Black could be a colour on it.
-pub const NOWHERE: Pixel = [96, 96, 96, 255];
 const BAND: Pixel = [255, 170, 60, 255];
 
 /// `over` on top, with this many parts of 256.
@@ -38,7 +36,8 @@ fn line(p: Pixel) -> Pixel {
 ///
 /// The row and the column of the target are tinted. The target itself keeps
 /// its colour, inside a frame of black and white: one of the two contrasts
-/// with any colour around or below it.
+/// with any colour around or below it. Where there is no desktop, `pixel` is
+/// None and the block is pure black, without a tint (SC-REQ-608).
 ///
 /// The buffer must hold all of it. `side` is at least 16, as given by
 /// `ft_shot_core::loupe::block_side` from 96 DPI up.
@@ -54,10 +53,11 @@ pub fn draw(
     let thin = side / 16;
     for (i, at) in samples(target).enumerate() {
         let (column, row) = (i % columns, i / columns);
-        let mut color = pixel(at).unwrap_or(NOWHERE);
-        if (column == columns / 2) != (row == rows / 2) {
-            color = mix(color, BAND, 88);
-        }
+        let color = match pixel(at) {
+            Some(color) if (column == columns / 2) != (row == rows / 2) => mix(color, BAND, 88),
+            Some(color) => color,
+            None => BLACK,
+        };
         let grid = line(color);
         let first = row * side * stride + column * side;
         for y in 0..side {
@@ -115,19 +115,18 @@ mod tests {
             let source = pixel(Point {
                 x: target.x - 7 + column as i32,
                 y: target.y - 4 + row as i32,
-            })
-            .unwrap_or(NOWHERE);
+            });
             let (dx, dy) = (x % side, y % side);
             let edge = dx.min(dy).min(side - 1 - dx).min(side - 1 - dy);
             let expected = match (column == 7, row == 4) {
                 (true, true) if edge < thin => BLACK,
                 (true, true) if edge < 3 * thin => WHITE,
-                (true, true) => source,
+                (true, true) => source.unwrap(),
                 (a, b) => {
-                    let cell = if a || b {
-                        mix(source, BAND, 88)
-                    } else {
-                        source
+                    let cell = match source {
+                        Some(source) if a || b => mix(source, BAND, 88),
+                        Some(source) => source,
+                        None => BLACK,
                     };
                     if dx < thin || dy < thin {
                         assert_ne!(line(cell), cell);
@@ -156,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn gaps_and_desktop_edges_are_gray_without_moving_the_target() {
+    fn gaps_and_desktop_edges_are_black_without_moving_the_target() {
         let monitor = |left, top, dpi| Monitor {
             rect: DesktopRect {
                 left,
