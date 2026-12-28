@@ -17,6 +17,7 @@ fn capture(host: &mut Host, selection: Selection, hide_pins: bool) -> HWND {
 fn capture_with(host: &mut Host, selection: Selection, hide_pins: bool, topmost: bool) -> HWND {
     let mut settings = Settings::defaults(&Context {
         pictures: r"C:\Pictures",
+        videos: r"C:\Videos",
         installed: &|_| false,
     });
     settings.detect_windows = false;

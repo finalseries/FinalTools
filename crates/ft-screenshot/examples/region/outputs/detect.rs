@@ -84,6 +84,7 @@ impl Stage {
     fn capture(&self, host: &mut Host, selection: Selection, detect: bool, hide: bool) -> HWND {
         let mut settings = Settings::defaults(&Context {
             pictures: r"C:\Pictures",
+            videos: r"C:\Videos",
             installed: &|_| false,
         });
         settings.selection = selection;

@@ -1,12 +1,16 @@
 //! SC-REQ-123/124. A snapshot never doubles as the file to write back.
-use crate::ocr::{Layout, Recognition, TextSize};
+use crate::{
+    ocr::{Layout, Recognition, TextSize},
+    record::Rate,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
 use std::collections::BTreeMap;
 
-/// The host resolves Pictures. The helper supplies the installed languages (SC-EDGE-806).
+/// The host resolves Pictures and Videos. The helper supplies the installed languages (SC-EDGE-806).
 pub struct Context<'a> {
     pub pictures: &'a str,
+    pub videos: &'a str,
     pub installed: &'a dyn Fn(&str) -> bool,
 }
 
@@ -105,20 +109,22 @@ settings! {
     OcrPicture ocr_picture: bool = true, "识别结果旁显示原图", "Show the picture beside the text";
     OcrMarks ocr_marks: bool = false, "在原图上标出识别到的文字", "Mark recognized text on the picture";
     OcrSize ocr_size: TextSize = TextSize::Normal, "识别结果的文字大小", "Size of recognized text";
+    RecordRate record_rate: Rate = Rate::Thirty, "影片流畅度", "Video smoothness";
+    RecordFolder record_folder: String = ctx.videos.to_owned(), "录屏文件夹", "Recording folder";
 }
 
 impl Key {
     /// Newer than the first backups, which cannot name it.
     fn newer(self) -> bool {
-        matches!(self, Self::OcrLayout | Self::OcrCopy | Self::OcrPicture | Self::OcrMarks | Self::OcrSize)
+        matches!(self, Self::OcrLayout | Self::OcrCopy | Self::OcrPicture | Self::OcrMarks | Self::OcrSize | Self::RecordRate | Self::RecordFolder)
     }
 
     fn in_range(self, value: &Value, ctx: &Context<'_>) -> bool {
         match self {
-            Self::Folder => value.as_str().is_some_and(valid_folder),
+            Self::Folder | Self::RecordFolder => value.as_str().is_some_and(valid_folder),
             Self::Quality => value.as_u64().is_some_and(|n| (1..=100).contains(&n)),
             Self::Language => value.is_null() || value.as_str().is_some_and(ctx.installed),
-            Self::Selection | Self::SaveMode | Self::Format | Self::ColorFormat | Self::OcrLayout | Self::OcrSize => value.is_string(),
+            Self::Selection | Self::SaveMode | Self::Format | Self::ColorFormat | Self::OcrLayout | Self::OcrSize | Self::RecordRate => value.is_string(),
             _ => true, // Checked by the field type. Hotkey registration belongs to the host.
         }
     }

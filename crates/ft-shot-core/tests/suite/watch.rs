@@ -306,6 +306,10 @@ fn manual_exit_and_disable_confirm_only_for_data_or_hangs() {
                 dirty_results: 1,
                 ..empty
             },
+            State {
+                recording: true,
+                ..empty
+            },
             empty,
         ] {
             let mut m = live();

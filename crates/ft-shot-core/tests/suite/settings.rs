@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 
 const CTX: Context<'static> = Context {
     pictures: r"C:\图片",
+    videos: r"C:\Videos",
     installed: &|s| s == "zh-Hans",
 };
 
@@ -35,6 +36,8 @@ fn every_setting_has_an_independent_default_validation_and_reset() {
         (Key::OcrPicture, json!(true), json!(false), json!(1)),
         (Key::OcrMarks, json!(false), json!(true), json!("yes")),
         (Key::OcrSize, json!("normal"), json!("huge"), json!(120)),
+        (Key::RecordRate, json!("thirty"), json!("sixty"), json!(30)),
+        (Key::RecordFolder, json!(CTX.videos), json!(r"Z:\不存在"), json!("")),
     ] {
         seen.push(key);
         let name = key.name();
@@ -179,7 +182,7 @@ fn random_edits_preserve_unrelated_bytes() {
 
 #[test]
 fn import_replaces_known_fields_preserving_local_extensions() {
-    let ctx = Context { pictures: r"C:\Pictures", installed: &|_| true };
+    let ctx = Context { pictures: r"C:\Pictures", videos: r"C:\Videos", installed: &|_| true };
     let mut next = Settings::defaults(&ctx);
     next.quality = 71;
     next.language = Some("zh-Hans".into());
@@ -197,7 +200,7 @@ fn import_replaces_known_fields_preserving_local_extensions() {
 
 #[test]
 fn a_backup_from_before_the_result_settings_still_imports() {
-    let ctx = Context { pictures: r"C:\Pictures", installed: &|_| true };
+    let ctx = Context { pictures: r"C:\Pictures", videos: r"C:\Videos", installed: &|_| true };
     let mut stored = Settings::defaults(&ctx);
     stored.set_recognition(ft_shot_core::ocr::Recognition {
         layout: ft_shot_core::ocr::Layout::Table,
@@ -207,6 +210,11 @@ fn a_backup_from_before_the_result_settings_still_imports() {
     let mut data = serde_json::to_value(&stored).unwrap();
     assert_eq!(Settings::from_backup(&data.to_string(), &ctx).unwrap(), stored);
     for key in Settings::RECOGNITION.into_iter().filter(|key| *key != Key::Language) {
+        data.as_object_mut().unwrap().remove(key.name());
+    }
+    assert_eq!(Settings::from_backup(&data.to_string(), &ctx), Ok(Settings::defaults(&ctx)));
+    // Then the recordings came.
+    for key in [Key::RecordRate, Key::RecordFolder] {
         data.as_object_mut().unwrap().remove(key.name());
     }
     assert_eq!(Settings::from_backup(&data.to_string(), &ctx), Ok(Settings::defaults(&ctx)));

@@ -1,0 +1,344 @@
+//! One recording, on a thread of its own: it takes the pictures when they are
+//! due, writes them, and puts the file in order at the end. It needs nobody for
+//! that, so that it can also end well while the program is being closed.
+use super::{
+    encode::{self, Error, Film, Writer},
+    files,
+    grab::{Look, Screen},
+};
+use ft_shot_core::{
+    notice::{Notice, SaveError},
+    record::{nv12, Clock, Ended, FilmName, Pace, LEAST_FREE, SECOND},
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError},
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+    },
+    thread::{sleep, Builder},
+    time::Duration,
+};
+use windows::Win32::System::{
+    Com::{CoInitializeEx, COINIT_MULTITHREADED},
+    WindowsProgramming::QueryUnbiasedInterruptTimePrecise,
+};
+
+/// How long there may be nothing of the screen at the start.
+const FIRST: u64 = 3 * SECOND;
+/// For everything there is to do when the program closes. The host gives it a
+/// second before it ends it.
+const LEAVE: Duration = Duration::from_millis(850);
+
+/// In units of 100 nanoseconds. It stands still while the computer sleeps.
+// https://learn.microsoft.com/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryunbiasedinterrupttimeprecise
+pub fn now() -> u64 {
+    // SAFETY: it only reads the clock.
+    unsafe { QueryUnbiasedInterruptTimePrecise() }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    Pause,
+    Resume,
+    Finish(Ended),
+    /// Leave no film behind.
+    Discard,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Starting,
+    Running,
+    Paused,
+    /// All pictures are there. The file is put in order.
+    Saving,
+    Saved {
+        file: PathBuf,
+        ended: Ended,
+    },
+    /// There is no film, as the user wants it or because nothing was recorded.
+    Nothing,
+    Failed(Notice),
+}
+
+impl Stage {
+    pub fn over(&self) -> bool {
+        matches!(self, Self::Saved { .. } | Self::Nothing | Self::Failed(_))
+    }
+}
+
+/// What the bar shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct View {
+    pub stage: Stage,
+    pub film: u64,
+    pub rough: bool,
+}
+
+struct Shared {
+    view: Mutex<View>,
+    over: Condvar,
+    orders: Mutex<Sender<Order>>,
+    /// The program closes: only what cannot wait.
+    leaving: AtomicBool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Shared {
+    fn order(&self, order: Order) {
+        let _ = lock(&self.orders).send(order);
+    }
+
+    fn show(&self, change: impl FnOnce(&mut View)) {
+        let mut view = lock(&self.view);
+        change(&mut view);
+        if view.stage.over() {
+            self.over.notify_all();
+        }
+    }
+}
+
+pub struct Plan {
+    pub folder: PathBuf,
+    pub film: Film,
+    /// As [`encode::probe`] found.
+    pub hardware: bool,
+}
+
+/// The one recording there can be, for [`leave`].
+static CURRENT: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
+
+pub struct Job(Arc<Shared>);
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // Nobody can end it any more. What there is of it stays.
+        self.0.order(Order::Finish(Ended::Finished));
+    }
+}
+
+impl Job {
+    /// `screen` is made on the thread that uses it.
+    pub fn start<S: Screen>(
+        plan: Plan,
+        screen: impl FnOnce() -> S + Send + 'static,
+    ) -> Result<Self, Notice> {
+        let (orders, waiting) = channel();
+        let shared = Arc::new(Shared {
+            view: Mutex::new(View {
+                stage: Stage::Starting,
+                film: 0,
+                rough: false,
+            }),
+            over: Condvar::new(),
+            orders: Mutex::new(orders),
+            leaving: AtomicBool::new(false),
+        });
+        let mine = shared.clone();
+        Builder::new()
+            .name("shot-record".into())
+            .spawn(move || {
+                // SAFETY: once for this thread, which ends with the process or
+                // after the last object it made.
+                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                let stage = run(&plan, screen(), &waiting, &mine);
+                mine.show(|view| view.stage = stage);
+            })
+            .map_err(|_| Notice::OutOfMemory)?;
+        *lock(&CURRENT) = Some(shared.clone());
+        Ok(Self(shared))
+    }
+
+    pub fn order(&self, order: Order) {
+        self.0.order(order);
+    }
+
+    pub fn view(&self) -> View {
+        lock(&self.0.view).clone()
+    }
+}
+
+/// Before the process ends. What was recorded is a whole file after this, if
+/// there is time enough. If not, it is still one that can be played.
+pub fn leave() {
+    let Some(shared) = lock(&CURRENT).take() else {
+        return;
+    };
+    shared.leaving.store(true, Ordering::Release);
+    shared.order(Order::Finish(Ended::Finished));
+    let view = lock(&shared.view);
+    let _ = shared
+        .over
+        .wait_timeout_while(view, LEAVE, |view| !view.stage.over());
+}
+
+/// Waits for the first picture. Pauses that are asked for in that time count.
+fn first(
+    screen: &mut impl Screen,
+    orders: &Receiver<Order>,
+    held: &mut Vec<Order>,
+) -> Result<(), Stage> {
+    let mut until = now() + FIRST;
+    loop {
+        match screen.look() {
+            Ok(Look::New) => return Ok(()),
+            Ok(Look::Away) => until = now() + FIRST,
+            Ok(Look::Same) => (),
+            Err(_) => return Err(Stage::Failed(Notice::RecordFailed)),
+        }
+        for order in orders.try_iter() {
+            if matches!(order, Order::Finish(_) | Order::Discard) {
+                return Err(Stage::Nothing);
+            }
+            held.push(order);
+        }
+        if now() > until {
+            return Err(Stage::Failed(Notice::RecordFailed));
+        }
+        sleep(Duration::from_millis(5));
+    }
+}
+
+fn create(plan: &Plan, name: &FilmName) -> Result<(PathBuf, Writer), Error> {
+    for leaf in name.working().take(files::NAMES) {
+        let path = plan.folder.join(leaf);
+        match Writer::create(&path, plan.film, plan.hardware) {
+            Err(Error::Exists) => continue,
+            Err(e) => return Err(e),
+            Ok(writer) => return Ok((path, writer)),
+        }
+    }
+    Err(Error::Exists)
+}
+
+fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &Shared) -> Stage {
+    let mut held = Vec::new();
+    if let Err(stage) = first(&mut screen, orders, &mut held) {
+        return stage;
+    }
+    let name = FilmName::new(files::local_time());
+    let (path, writer) = match create(plan, &name) {
+        Ok(made) => made,
+        Err(e) => {
+            let reason = SaveError::from(e);
+            return Stage::Failed(Notice::RecordFolder { reason });
+        }
+    };
+    let size = (plan.film.width as usize, plan.film.height as usize);
+    let most = files::largest(&plan.folder);
+    let mut pixels = Vec::new();
+    nv12(screen.picture(), size.0, size.1, &mut pixels);
+    let (mut clock, mut pace) = (Clock::default(), Pace::new(plan.film.rate));
+    let (mut running, mut written, mut looked) = (true, 0_u64, 0);
+    clock.run(now());
+    shared.show(|view| view.stage = Stage::Running);
+    held.reverse();
+    let ended = loop {
+        let order = match held.pop() {
+            Some(order) => Some(order),
+            None if running => match orders.try_recv() {
+                Ok(order) => Some(order),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => break Some(Ended::Finished),
+            },
+            None => match orders.recv_timeout(Duration::from_millis(200)) {
+                Ok(order) => Some(order),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break Some(Ended::Finished),
+            },
+        };
+        match order {
+            Some(Order::Pause) => {
+                running = false;
+                clock.pause(now());
+                let film = clock.film(now());
+                shared.show(|view| (view.stage, view.film) = (Stage::Paused, film));
+                continue;
+            }
+            Some(Order::Resume) => {
+                running = true;
+                clock.run(now());
+                shared.show(|view| view.stage = Stage::Running);
+            }
+            Some(Order::Finish(ended)) => break Some(ended),
+            Some(Order::Discard) => break None,
+            None => (),
+        }
+        let film = clock.film(now());
+        let Some(n) = pace.due(film) else {
+            sleep(Duration::from_nanos(pace.wait(film) * 100).min(Duration::from_millis(40)));
+            continue;
+        };
+        match screen.look() {
+            Ok(Look::New) => nv12(screen.picture(), size.0, size.1, &mut pixels),
+            Ok(_) => (),
+            Err(_) => break Some(Ended::Capture),
+        }
+        let at = pace.time(n);
+        match writer.write(&pixels, at, pace.time(n + 1) - at) {
+            Ok(()) => written += 1,
+            Err(Error::DiskFull) => break Some(Ended::DiskLow),
+            Err(_) => break Some(Ended::Write),
+        }
+        shared.show(|view| (view.film, view.rough) = (film, pace.rough()));
+        if film / SECOND != looked {
+            looked = film / SECOND;
+            if files::free(&plan.folder).is_some_and(|free| free < LEAST_FREE) {
+                break Some(Ended::DiskLow);
+            }
+            if most.is_some_and(|most| writer.size() > most) {
+                break Some(Ended::FileFull);
+            }
+        }
+    };
+    let Some(ended) = ended.filter(|_| written != 0) else {
+        writer.abandon();
+        files::remove(&path);
+        return Stage::Nothing;
+    };
+    shared.show(|view| view.stage = Stage::Saving);
+    let whole = writer.finish().is_ok();
+    let leaving = || shared.leaving.load(Ordering::Acquire);
+    let calm = matches!(ended, Ended::Finished | Ended::Displays | Ended::Capture);
+    let file = (whole && calm && !leaving())
+        .then(|| in_order(plan, &name, &path, leaving))
+        .flatten()
+        .or_else(|| files::give_name(&path, &plan.folder, name.finished()));
+    Stage::Saved {
+        // It keeps the name of an unfinished one if there is no other.
+        file: file.unwrap_or(path),
+        ended,
+    }
+}
+
+/// The film under its last name, put in order. None leaves the file as it is.
+fn in_order(
+    plan: &Plan,
+    name: &FilmName,
+    path: &Path,
+    leaving: impl Fn() -> bool,
+) -> Option<PathBuf> {
+    let size = std::fs::metadata(path).ok()?.len();
+    if files::free(&plan.folder)? < size + LEAST_FREE {
+        return None;
+    }
+    for leaf in name.scratch().take(files::NAMES) {
+        let copy = plan.folder.join(leaf);
+        match encode::put_in_order(path, &copy, &leaving) {
+            Err(Error::Exists) => continue,
+            Err(_) => return None,
+            Ok(()) => {
+                let file = files::give_name(&copy, &plan.folder, name.finished());
+                // One of the two goes, never both.
+                files::remove(if file.is_some() { path } else { &copy });
+                return file;
+            }
+        }
+    }
+    None
+}

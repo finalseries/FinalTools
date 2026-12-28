@@ -295,6 +295,7 @@ fn rows_share_hit_targets_and_stay_on_screen_at_each_dpi() {
                 Button::Undo,
                 Button::Redo,
                 Button::Scroll,
+                Button::Record,
                 Button::Recognize,
                 Button::Output(Selection::Pin),
                 Button::Output(Selection::Save),
@@ -430,6 +431,7 @@ impl Background for Solid {
 fn fixture(purpose: Purpose) -> Overlay<Solid> {
     let settings = Settings::defaults(&ft_shot_core::settings::Context {
         pictures: r"C:\Pictures",
+        videos: r"C:\Videos",
         installed: &|_| false,
     });
     let layout = Layout::new(vec![monitor(0, 0, 96)]).unwrap();
@@ -1115,6 +1117,7 @@ impl Background for Pattern {
 fn settings() -> Settings {
     Settings::defaults(&ft_shot_core::settings::Context {
         pictures: r"C:\Pictures",
+        videos: r"C:\Videos",
         installed: &|_| false,
     })
 }

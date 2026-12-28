@@ -73,9 +73,7 @@ impl SaveName {
 
     /// SC-REQ-310. Advance only when a non-replacing commit reports a collision.
     pub fn candidates(&self) -> impl Iterator<Item = String> + '_ {
-        let (stem, ext) = self.leaf.rsplit_once('.').expect("resolved extension");
-        std::iter::once(self.leaf.clone())
-            .chain((2..=u64::MAX).map(move |n| format!("{stem} ({n}).{ext}")))
+        numbered(self.leaf.clone())
     }
 
     /// SC-REQ-314. Check the actual encoder before creating a file.
@@ -85,6 +83,13 @@ impl SaveName {
         }
         Ok(())
     }
+}
+
+/// A name with an extension, then the same with ` (2)`, ` (3)` and so on.
+pub(crate) fn numbered(leaf: String) -> impl Iterator<Item = String> {
+    let (stem, ext) = leaf.rsplit_once('.').expect("resolved extension");
+    let (stem, ext) = (stem.to_owned(), ext.to_owned());
+    std::iter::once(leaf).chain((2..=u64::MAX).map(move |n| format!("{stem} ({n}).{ext}")))
 }
 
 fn explicit_format(name: &str) -> Option<Format> {

@@ -78,6 +78,11 @@ pub enum Notice {
     PinReducedDepth,
     /// The action waits for no one: a dialog of the plug-in is in its way.
     DialogOpen,
+    /// There is no recording: its folder can not be used (SC-EDGE-1105).
+    RecordFolder { reason: SaveError },
+    /// Before it began (SC-EDGE-1108).
+    RecordDisplayChanged,
+    RecordFailed,
 }
 
 impl Notice {
@@ -128,6 +133,15 @@ impl Notice {
             },
             Self::PinReducedDepth => tr!("贴图已创建，图片已转换为每通道 8 位", "The pin was created. The picture was converted to 8 bits per channel"),
             Self::DialogOpen => tr!("请先处理已打开的对话框", "Answer the open dialog first"),
+            Self::RecordFolder { reason } => match reason {
+                SaveError::CreateFolder => tr!("无法开始录屏，录屏文件夹无法创建", "Can't start recording: the recording folder could not be created"),
+                SaveError::Permission => tr!("无法开始录屏，录屏文件夹没有写入权限", "Can't start recording: no permission to write to the recording folder"),
+                SaveError::DiskFull => tr!("无法开始录屏，磁盘空间不足", "Can't start recording: the disk is full"),
+                SaveError::PathTooLong => tr!("无法开始录屏，录屏文件夹的路径过长", "Can't start recording: the path of the recording folder is too long"),
+                SaveError::Write | SaveError::JpegSize => tr!("无法开始录屏，录屏文件夹无法使用", "Can't start recording: the recording folder can't be used"),
+            },
+            Self::RecordDisplayChanged => tr!("屏幕设置已改变，录屏已取消", "The screen settings changed. The recording was canceled"),
+            Self::RecordFailed => tr!("无法录屏，请重试", "Could not record. Try again"),
         }
         .to_owned()
     }

@@ -2,7 +2,7 @@
 //! overlay consumes it after dispatch, before the next queued message.
 use super::{gdi_text, Class, Notice, Window};
 use crate::labels::keep;
-use ft_common::{tr, wtr};
+use ft_common::tr;
 use ft_shot_core::{region::DesktopRect, watch::Choice};
 use windows::{
     core::{w, Owned, HSTRING, PCWSTR},
@@ -22,15 +22,40 @@ const CLASS: PCWSTR = w!("FinalTools.Screenshot.DiscardConfirm");
 const CANCEL: usize = 2; // IDCANCEL, also sent for Escape
 pub(super) const DISCARD: usize = 101;
 
+/// What it asks.
+#[derive(Clone, Copy)]
+pub struct Words {
+    pub title: fn() -> String,
+    pub body: fn() -> String,
+    pub discard: fn() -> String,
+}
+
+const MARKS: Words = Words {
+    title: || tr!("放弃标注", "Discard annotations").to_owned(),
+    body: || {
+        tr!(
+            "当前有未输出的标注，确定要放弃并关闭截图吗？",
+            "There are annotations you have not exported. Discard them and close the screenshot?"
+        )
+        .to_owned()
+    },
+    discard: || tr!("放弃", "Discard").to_owned(),
+};
+
 pub struct DiscardConfirm {
     // Destroy the controls before freeing the font they borrow.
     window: Window,
     _font: Owned<HFONT>,
-    owner: HWND,
+    /// In front again when this goes.
+    back: HWND,
 }
 
 impl DiscardConfirm {
     pub fn open(owner: HWND, work: DesktopRect) -> Result<Self, Notice> {
+        Self::ask(owner, owner, work, MARKS)
+    }
+
+    pub fn ask(owner: HWND, back: HWND, work: DesktopRect, words: Words) -> Result<Self, Notice> {
         static REGISTERED: Class = Class(std::sync::Mutex::new(false));
         REGISTERED.register(CLASS, Some(proc))?;
 
@@ -44,7 +69,7 @@ impl DiscardConfirm {
             let h = CreateWindowExW(
                 ex,
                 CLASS,
-                wtr!("放弃标注", "Discard annotations"),
+                &HSTRING::from((words.title)()),
                 style,
                 cx,
                 cy,
@@ -58,7 +83,7 @@ impl DiscardConfirm {
             .map_err(oom)?;
             let font;
             let window = Window(h);
-            keep(h, || tr!("放弃标注", "Discard annotations").to_owned());
+            keep(h, words.title);
             // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getdpiforwindow
             // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-adjustwindowrectexfordpi
             let dpi = GetDpiForWindow(h);
@@ -112,16 +137,14 @@ impl DiscardConfirm {
             child(
                 100,
                 w!("STATIC"),
-                || {
-                    tr!("当前有未输出的标注，确定要放弃并关闭截图吗？", "There are annotations you have not exported. Discard them and close the screenshot?").to_owned()
-                },
+                words.body,
                 WINDOW_STYLE::default(),
                 [18, 20, 404, 42],
             )?;
             child(
                 DISCARD,
                 w!("BUTTON"),
-                || tr!("放弃", "Discard").to_owned(),
+                words.discard,
                 WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 [212, 70, 100, 34],
             )?;
@@ -135,7 +158,7 @@ impl DiscardConfirm {
             let dialog = Self {
                 window,
                 _font: font,
-                owner,
+                back,
             };
             let _ = ShowWindow(h, SW_SHOW);
             dialog.raise();
@@ -167,8 +190,8 @@ impl Drop for DiscardConfirm {
     fn drop(&mut self) {
         if unsafe { GetForegroundWindow() } == self.hwnd() {
             unsafe {
-                if IsWindow(Some(self.owner)).as_bool() {
-                    let _ = SetForegroundWindow(self.owner);
+                if IsWindow(Some(self.back)).as_bool() {
+                    let _ = SetForegroundWindow(self.back);
                 }
             }
         }

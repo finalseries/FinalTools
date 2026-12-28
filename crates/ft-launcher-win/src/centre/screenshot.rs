@@ -8,6 +8,7 @@ use ft_common::summon::Hotkey;
 use ft_prefs_core::table::{Row, Slot, Status, Why};
 use ft_shot_core::{
     ocr::{Languages as Installed, Layout, TextSize},
+    record::Rate,
     settings::{ColorFormat, Format, Key, SaveMode, Selection, Settings},
     wire::Action,
 };
@@ -79,6 +80,7 @@ const CONTROL: Id = 8000;
 const RESET: Id = 8100;
 const CLEAR: Id = 8200;
 const PICK: Id = 8300;
+const PICK_RECORDINGS: Id = 8301;
 const DEFAULT: Id = 8400;
 
 /// A shortcut's line when it works.
@@ -334,12 +336,13 @@ pub fn event(event: &Event) {
             apply(ACTIONS[i as usize].0, Edit::Clear(i));
             return;
         }
-        Event::Click(PICK) => {
+        Event::Click(id @ (PICK | PICK_RECORDINGS)) => {
             let Some(path) = super::open_window().and_then(|w| crate::dialogs::pick_path(w, true)) else {
                 return;
             };
-            next.folder = path;
-            Key::Folder
+            let (key, folder) = if id == PICK { (Key::Folder, &mut next.folder) } else { (Key::RecordFolder, &mut next.record_folder) };
+            *folder = path;
+            key
         }
         Event::Click(id) if (CONTROL..CONTROL + 6).contains(&id) => {
             WARNING.with(|w| w.take());
@@ -370,6 +373,7 @@ pub fn event(event: &Event) {
                 Key::ColorFormat if n < 3 => next.color_format = [ColorFormat::Hex, ColorFormat::Rgb, ColorFormat::Numbers][n],
                 Key::OcrLayout if n < Layout::ALL.len() => next.ocr_layout = Layout::ALL[n],
                 Key::OcrSize if n < TextSize::ALL.len() => next.ocr_size = TextSize::ALL[n],
+                Key::RecordRate if n < Rate::ALL.len() => next.record_rate = Rate::ALL[n],
                 Key::Language => match LANGUAGES.with(|l| chosen_language(n, &l.borrow())) {
                     Some(language) => next.language = language,
                     None => return,
@@ -448,6 +452,11 @@ pub fn items(out: &mut Vec<Item>) {
                 buttons.push(kit::button_if(PICK, tr!("选择…", "Choose…"), enabled));
                 readout(&s.folder)
             }
+            Key::RecordFolder => {
+                buttons.push(kit::button_if(PICK_RECORDINGS, tr!("选择…", "Choose…"), enabled));
+                readout(&s.record_folder)
+            }
+            Key::RecordRate => choice(&Rate::ALL.map(Rate::label), s.record_rate as usize),
             Key::Format => choice(&["PNG", "JPEG"], s.format as usize),
             Key::Quality => QUALITY.with(|q| {
                 let mut q = q.borrow_mut();
@@ -524,6 +533,7 @@ mod tests {
     fn view(enabled: bool) -> View {
         let mut values = Settings::defaults(&Context {
             pictures: r"C:\Pictures",
+            videos: r"C:\Videos",
             installed: &|_| false,
         });
         values.language = Some("zh-Hans".into());
