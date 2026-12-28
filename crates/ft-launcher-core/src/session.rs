@@ -70,6 +70,7 @@ pub enum Section {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Row {
     pub entry: Arc<Entry>,
     pub section: Section,
@@ -97,6 +98,7 @@ pub fn plugin_key(id: &str) -> EntryKey {
 /// Host-provided names are indexed just like built-ins. Keys stay stable across replacements. The host's plug-ins
 /// ([`Session::replace_plugins`]) are only to be pinned.
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Extension {
     pub key: EntryKey,
     pub display: Cow<'static, str>,
@@ -115,6 +117,7 @@ impl Extension {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct ExtensionRow {
     pub extension: Extension,
     pub section: Section,
@@ -161,6 +164,7 @@ enum Source {
 /// An action shown in the result area (03's REQ-304). Only a named action can be pinned, recent or learned
 /// (03's REQ-305): [`EntryKey::for_named`] takes a [`Named`], and no content action converts to one.
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct ActionRow {
     pub action: Action,
     pub section: Section,
@@ -250,6 +254,7 @@ pub enum Line {
 /// A pick is a selectable line, a row or an action, or one icon of a line of pinned ones; picks are counted in display
 /// order.
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct View {
     pub rows: Vec<Row>,
     pub actions: Vec<ActionRow>,
@@ -396,6 +401,11 @@ fn telling_part(n: usize, path: &str, small: &str, others: &[&str]) -> String {
 }
 
 impl View {
+    fn reset_selection(&mut self) {
+        self.selected = (self.pick_count() > 0).then_some(0);
+        self.top = 0;
+    }
+
     fn push_extension(&mut self, extension: Extension, section: Section, highlights: Vec<u32>, matched: Option<Box<str>>) {
         self.lines.push(Line::Extension(self.extensions.len()));
         self.extensions.push(ExtensionRow { extension, section, highlights, matched });
@@ -2485,6 +2495,7 @@ impl Session {
     /// The in-process commands; a settings module calls the same ones. A command about an entry that is not
     /// there does nothing.
     fn command(&mut self, c: Command, out: &mut Vec<Effect>) {
+        let pin_change = matches!(c, Command::Pin(_) | Command::Unpin(_));
         let mut set_changed = false;
         let exists = |s: &Self, k: &EntryKey| s.set.get(k).is_some();
         match c {
@@ -2578,7 +2589,22 @@ impl Session {
             self.rebuild_set();
         }
         out.push(Effect::SaveUserData);
-        self.refresh(out);
+        if pin_change && self.can_reuse_query() {
+            // The scene reads badges from user.pinned. Reset just as a rebuild would, before
+            // pin_by_hand reselects the key and reveals it from the top.
+            self.view.reset_selection();
+            self.view.named = false; // A resize can set this pin layout flag even without pins.
+            out.push(Effect::Redraw);
+        } else {
+            self.refresh(out);
+        }
+    }
+
+    fn can_reuse_query(&self) -> bool {
+        // Hidden sessions can skip refreshes, and a confirm-only showing can cover such a view.
+        // NotesChanged invalidates the answer but leaves the old rows until the next rebuild.
+        self.visible && self.confirm_only.is_none() && !self.text.trim().is_empty()
+            && (self.notes.is_some() || self.view.notes.is_empty())
     }
 
     fn rebuild_set(&mut self) {
@@ -2600,9 +2626,8 @@ impl Session {
     /// Results for the current text, or the pinned and recent areas when it is empty. The first row is
     /// selected (REQ-67).
     fn rebuild_view(&mut self) {
-        let mut view = self.build_view();
-        view.selected = if view.pick_count() == 0 { None } else { Some(0) };
-        self.view = view;
+        self.view = self.build_view();
+        self.view.reset_selection();
     }
 
     fn build_view(&mut self) -> View {
@@ -3002,6 +3027,110 @@ mod tests {
         let monitor = MonitorInfo { primary: true, bounds, work: bounds, dpi: Dpi(96) };
         let user_items = paths.iter().map(|&path| UserItem { path: path.into(), is_dir: false }).collect();
         Session::new(Settings::default(), UserData { user_items, ..UserData::default() }, vec![monitor])
+    }
+
+    const AT: PlaceInput = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
+
+    // Compare the complete view with the old refresh, including the second selection for a hand pin.
+    fn check_pin(s: &mut Session, event: Event) {
+        let was = s.view.selected;
+        let hand = match &event {
+            Event::PinToggled => Some(s.pin_key(was.unwrap()).unwrap()),
+            Event::MenuChosen { key, .. } | Event::PluginPinToggled(key) => Some(key.clone()),
+            Event::Command(Command::Pin(_) | Command::Unpin(_)) => None,
+            _ => panic!("expected a pin change"),
+        };
+        let stamp = s.pins_stamp();
+        assert_eq!(s.handle(1, event), [Effect::SaveUserData, Effect::Redraw]);
+        assert_eq!(s.pins_stamp(), stamp + 1);
+        let actual = std::mem::take(&mut s.view);
+        s.rebuild_view();
+        if let Some(key) = hand {
+            s.select_key(&key, was);
+        }
+        assert_eq!(actual, s.view);
+        s.view = actual;
+    }
+
+    #[test]
+    fn query_pins_match_rebuilding_after_scroll_and_note_changes() {
+        let mut s = catalog_session(&[r"C:\one.xlsx", r"C:\two.xlsx", r"C:\three.xlsx", r"C:\four.xlsx", r"C:\five.xlsx"]);
+        let disabled = EntryKey::for_user_item(r"C:\two.xlsx");
+        s.user.pinned.push(EntryKey::new(PIN_PLACE));
+        s.handle(0, Event::Hotkey { focused: false, at: AT });
+        s.handle(1, Event::TextChanged(" xlsx ".into()));
+        s.handle(1, Event::DisabledEntries(BTreeSet::from([disabled.clone()])));
+        assert_eq!(s.view.rows.len(), 4);
+        s.set_reserved_lines(s.session_lines() - 2);
+        s.handle(1, Event::Scrolled(2));
+        assert_eq!(s.view.top, 2);
+        check_pin(&mut s, Event::PinToggled);
+        assert_eq!(s.view.top, 1);
+        assert!(!s.user.pinned.contains(&EntryKey::new(PIN_PLACE)));
+
+        let note = NoteRow { note: [1; 16], name: "xlsx".into(), text: String::new(), name_marks: vec![0], text_marks: vec![] };
+        let found = Event::NotesFound { text: s.text.clone(), notes: vec![note] };
+        s.handle(1, found.clone());
+        check_pin(&mut s, Event::PinToggled);
+        s.handle(1, Event::NotesChanged);
+        assert_eq!(s.view.notes.len(), 1);
+        check_pin(&mut s, Event::PinToggled);
+        assert!(s.view.notes.is_empty());
+        assert_eq!(s.notes_wanted(), Some(" xlsx "));
+        s.handle(1, found);
+        s.handle(1, Event::NotesChanged);
+        check_pin(&mut s, Event::Command(Command::Pin(disabled.clone())));
+        assert_eq!((s.view.selected, s.view.top), (Some(0), 0));
+        s.handle(1, Event::Scrolled(2));
+        check_pin(&mut s, Event::Command(Command::Unpin(disabled)));
+        s.handle(1, Event::TextChanged(" \t\u{3000}".into()));
+        check_pin(&mut s, Event::PinToggled);
+        assert!(s.view.pins.is_empty());
+    }
+
+    #[test]
+    fn plugin_pin_matches_rebuilding_when_only_a_note_matches() {
+        let mut s = catalog_session(&[]);
+        let key = plugin_key("test");
+        s.replace_plugins(vec![Extension { key: key.clone(), display: "Test".into(), aliases: &[], glyph: 'T', leads: &[] }]);
+        s.handle(0, Event::Hotkey { focused: false, at: AT });
+        s.handle(1, Event::TextChanged("xlsx".into()));
+        check_pin(&mut s, Event::PluginPinToggled(key.clone()));
+        assert_eq!(s.view.selected, None);
+        let note = NoteRow { note: [2; 16], name: "xlsx".into(), text: String::new(), name_marks: vec![], text_marks: vec![] };
+        s.handle(1, Event::NotesFound { text: s.text.clone(), notes: vec![note] });
+        assert_eq!(s.view.selected, Some(0));
+        assert!(s.handle(1, Event::PinToggled).is_empty());
+        s.handle(1, Event::NotesChanged);
+        check_pin(&mut s, Event::PluginPinToggled(key));
+        assert_eq!(s.view.selected, None);
+    }
+
+    #[test]
+    fn query_pins_match_rebuilding_for_actions_and_hidden_changes() {
+        let mut s = catalog_session(&[r"C:\one.xlsx"]);
+        s.handle(0, Event::ActionSettingsChanged(ActionSettings::default()));
+        s.handle(0, Event::Hotkey { focused: false, at: AT });
+        s.handle(1, Event::TextChanged(s.named_display(Named::Settings).into()));
+        let key = EntryKey::for_named(Named::Settings);
+        let n = s.view.picks().position(|(_, p)| p.pin_key().as_ref() == Some(&key)).unwrap();
+        s.handle(1, Event::RowMenu(n));
+        check_pin(&mut s, Event::MenuChosen { key: key.clone(), item: MenuItem::Pin });
+        s.handle(1, Event::PinLookChanged(PinLook::Focus));
+        s.handle(1, Event::MonitorsChanged(s.monitors.clone()));
+        check_pin(&mut s, Event::Command(Command::Unpin(key.clone())));
+
+        s.handle(1, Event::Deactivated);
+        let hidden = s.view.clone();
+        s.handle(1, Event::TextChanged("xlsx".into()));
+        assert!(s.handle(1, Event::PinToggled).is_empty());
+        assert_eq!(s.handle(1, Event::Command(Command::Pin(key.clone()))), [Effect::SaveUserData]);
+        assert_eq!(s.view, hidden);
+        let clear = EntryKey::for_named(Named::ClearUsageHistory);
+        s.handle(1, Event::CommandHotkey { key: clear, hotkey: s.settings.hotkey, at: AT });
+        assert!(s.confirm_only());
+        check_pin(&mut s, Event::Command(Command::Unpin(key)));
+        assert_eq!(s.view.rows.len(), 1);
     }
 
     #[test]
