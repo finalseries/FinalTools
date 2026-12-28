@@ -95,6 +95,12 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
   request is forced to shut down within 30 seconds", RmShutdown), since the launcher answers `WM_ENDSESSION` by
   flushing, not by exiting. `RestartApplications=no`: the restart is the `[Run]` entry (`postinstall nowait`, no
   `skipifsilent`), so the new version starts after a silent update too; the wizard shows it as a checked box. The glass window passes `/NOSTART=1` and starts it itself.
+- `RedirectionGuard=no` (2026-12-28). Inno Setup 7 turns this Windows protection on by default, and its help says that child
+  processes inherit it, with `PrivilegesRequired=lowest` those of `[Run]` too. FinalTools started by its installer, so after every
+  update, could then not go through a junction the person made, nor could anything it starts: seen as `WinError 448` from a
+  plug-in's yt-dlp, at a folder of Scoop's in `PATH`, until the next sign-in. The protection is for a Setup that runs elevated and
+  could be led to write elsewhere; this one never does. An update that a FinalTools with the protection starts still has it from
+  there, so the first one with this setting ends it only at the next sign-in.
 - The startup entry (04's REQ-410) is never written by the installer. On uninstall the Run value `FinalTools` is
   deleted only when its command's executable is `{app}\finaltools.exe` (the same reading as `startup::exe_of`);
   an entry that starts another copy is kept and 04's page keeps saying 开机启动的是另一个位置的 FinalTools。
