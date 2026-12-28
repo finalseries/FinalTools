@@ -8,7 +8,7 @@ use ft_common::{
 use ft_screenshot::glass::{Canvas, Rect, ACCENT, WHITE};
 use ft_shot_core::{
     notice::Notice,
-    region::{DesktopRect, Layout, Point},
+    region::{DesktopRect, Layout, Monitor, Point},
 };
 
 // Logical pixels.
@@ -80,18 +80,41 @@ pub fn rounded(pixels: &mut [u8], (w, h): (usize, usize), radius: f32) -> Result
     Ok(())
 }
 
-/// On the monitor that shows most of the region: below it, above it or at a
-/// side, and in it only if none of these is free. None if it fits nowhere.
-pub fn place(layout: &Layout, region: DesktopRect) -> Option<Place> {
+/// The monitor that shows most of the region.
+pub fn monitor(layout: &Layout, region: DesktopRect) -> Option<Monitor> {
     let shown = layout.monitors().iter().filter_map(|m| {
         let seen = m.rect.intersection(region)?;
         Some((*m, seen))
     });
-    let (monitor, seen) =
-        shown.max_by_key(|(_, r)| i64::from(r.width()) * i64::from(r.height()))?;
-    let (screen, dpi) = (monitor.rect, monitor.dpi);
+    shown
+        .max_by_key(|(_, r)| i64::from(r.width()) * i64::from(r.height()))
+        .map(|(m, _)| m)
+}
+
+/// On the monitor that shows most of the region: below it, above it or at a
+/// side, and in it only if none of these is free. None if it fits nowhere.
+pub fn place(layout: &Layout, region: DesktopRect) -> Option<Place> {
+    let monitor = monitor(layout, region)?;
+    let dpi = monitor.dpi;
     let (width, button) = widths();
-    let size = (px(dpi, width), px(dpi, HEIGHT));
+    let (rect, inside) = beside(monitor, region, (px(dpi, width), px(dpi, HEIGHT)))?;
+    Some(Place {
+        rect,
+        dpi,
+        button,
+        inside,
+    })
+}
+
+/// The same for a bar of this size in physical pixels, and whether it is in
+/// the region.
+pub fn beside(
+    monitor: Monitor,
+    region: DesktopRect,
+    size: (i32, i32),
+) -> Option<(DesktopRect, bool)> {
+    let (screen, dpi) = (monitor.rect, monitor.dpi);
+    let seen = screen.intersection(region)?;
     if size.0 > screen.width() || size.1 > screen.height() {
         return None;
     }
@@ -108,12 +131,8 @@ pub fn place(layout: &Layout, region: DesktopRect) -> Option<Place> {
     .into_iter()
     .find(|r| r.intersection(screen) == Some(*r) && r.intersection(region).is_none());
     let within = (seen.bottom - gap - size.1).max(screen.top);
-    Some(Place {
-        rect: beside.unwrap_or(sized(x, within, size)),
-        dpi,
-        button,
-        inside: beside.is_none(),
-    })
+    let rect = beside.unwrap_or(sized(x, within, size));
+    Some((rect, beside.is_none()))
 }
 
 /// Four strips around the region, none of them over it.

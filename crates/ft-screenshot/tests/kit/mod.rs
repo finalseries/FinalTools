@@ -190,6 +190,7 @@ impl Helper {
             trigger_window: 0,
             settings: Box::new(Settings::defaults(&Context {
                 pictures: r"C:\Pictures",
+                videos: r"C:\Videos",
                 installed: &|_| false,
             })),
         });

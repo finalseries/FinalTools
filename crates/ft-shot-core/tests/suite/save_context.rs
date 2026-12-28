@@ -7,6 +7,7 @@ use ft_shot_core::{
 
 const CTX: Context<'static> = Context {
     pictures: r"C:\Pictures",
+    videos: r"C:\Videos",
     installed: &|_| false,
 };
 
@@ -72,7 +73,7 @@ fn session_directory_outlives_the_helper_but_never_the_host() {
 
 #[test]
 fn v3_save_context_is_typed_bounded_and_redacted() {
-    assert_eq!(VERSION, 15);
+    assert_eq!(VERSION, 16);
     assert_eq!(handshake(2), FromHelper::Mismatch {});
     let mut options = SaveOptions::from(&Settings::defaults(&CTX));
     let msg = ToHelper::SaveContext {

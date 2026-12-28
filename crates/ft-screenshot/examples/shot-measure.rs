@@ -95,6 +95,7 @@ impl Host {
     fn run(&mut self, action: Action) -> Instant {
         let mut settings = Settings::defaults(&Context {
             pictures: r"C:\Pictures",
+            videos: r"C:\Videos",
             installed: &|_| false,
         });
         // Exact coordinates must not depend on other windows. The windows

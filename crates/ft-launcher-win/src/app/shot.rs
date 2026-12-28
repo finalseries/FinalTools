@@ -758,7 +758,7 @@ pub(super) fn on_reply() {
                 let body = if hung {
                     tr!("截图插件没有响应，继续可能会丢失贴图和未保存的修改。确定继续吗？", "The screenshot plug-in does not respond. If you continue, pins and unsaved changes may be lost. Continue?")
                 } else {
-                    tr!("继续会关闭所有贴图，丢失未输出的标注、未完成的长截图和未复制的修改。确定继续吗？", "If you continue, all pins are closed, and annotations you have not exported, a scrolling screenshot in progress and changes you have not copied are lost. Continue?")
+                    tr!("继续会关闭所有贴图，丢失未输出的标注、未完成的长截图和未复制的修改。正在进行的录屏会停止，已录的部分会保留。确定继续吗？", "If you continue, all pins are closed, and annotations you have not exported, a scrolling screenshot in progress and changes you have not copied are lost. A screen recording in progress stops, and what was recorded is kept. Continue?")
                 };
                 #[cfg(feature = "desktop-tests")]
                 {
@@ -822,6 +822,7 @@ pub(super) fn test_action(id: usize, value: isize) -> isize {
             let folder = std::env::temp_dir();
             let settings = Settings::defaults(&Context {
                 pictures: &folder.to_string_lossy(),
+                videos: r"C:\Videos",
                 installed: &|_| false,
             });
             // SAFETY: query only, the foreground window need not survive this call.
@@ -986,6 +987,7 @@ mod tests {
             trigger_window: window,
             settings: Box::new(Settings::defaults(&Context {
                 pictures: r"C:\Pictures",
+                videos: r"C:\Videos",
                 installed: &|_| false,
             })),
         }

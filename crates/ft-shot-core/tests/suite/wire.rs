@@ -13,6 +13,7 @@ fn frame(json: &[u8]) -> Vec<u8> {
 fn settings() -> Settings {
     Settings::defaults(&Context {
         pictures: r"C:\Pictures",
+        videos: r"C:\Videos",
         installed: &|_| false,
     })
 }

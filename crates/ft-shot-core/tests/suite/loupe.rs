@@ -235,6 +235,7 @@ fn debug_output_never_carries_a_color() {
 fn an_invalid_stored_format_falls_back_to_hex() {
     let ctx = Context {
         pictures: r"C:\Pictures",
+        videos: r"C:\Videos",
         installed: &|_| false,
     };
     assert!(Settings::defaults(&ctx).loupe);
