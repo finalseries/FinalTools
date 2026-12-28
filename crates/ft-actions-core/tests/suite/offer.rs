@@ -214,6 +214,21 @@ fn spec_2_2_file_and_window_conditions() {
 }
 
 #[test]
+fn text_rules_count_trimmed_scalars_and_whole_text_bytes_separately() {
+    let two = Rule::Text { chars: 2..=2, form: TextForm::Any };
+    assert!(two.holds(&cx(None, " 😀😀 ", None)));
+    assert!(!two.holds(&cx(None, "😀", None)));
+    assert!(!two.holds(&cx(None, "😀😀x", None)));
+
+    let three = Rule::Whole { bytes: 3 };
+    assert!(three.holds(&cx(None, "\r\nx\r\n", None)));
+    assert!(!three.holds(&cx(None, "\r\nxx\r\n", None)));
+    assert!(!three.holds(&cx(None, "\r\nx\r\n\r\n", None)));
+    assert!(!three.holds(&cx(None, "x\u{2028}", None)));
+    assert!(!three.holds(&cx(None, " \r\n", None)));
+}
+
+#[test]
 fn k06_k07_k08_recognition_in_section_two_before_web_search() {
     let settings = all_on();
     assert_eq!(view(&after("github.com/rust-lang", &settings)[0]), A::OpenUrl("https://github.com/rust-lang".into()));

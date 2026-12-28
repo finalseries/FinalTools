@@ -174,11 +174,19 @@ pub fn file_name(name: &str, fallback: &str) -> String {
 
 /// `name`, or `name (2)` and so on: the first one that is not taken (REQ-1137: no file is replaced).
 pub fn free_name(name: &str, mut taken: impl FnMut(&str) -> bool) -> String {
-    if !taken(name) {
+    free_name_from(name, 1, |_, n| taken(n))
+}
+
+/// Like [`free_name`], starting at the first candidate not already known to be taken.
+/// Number 1 is the name itself, and each later number is its suffix.
+pub fn free_name_from(name: &str, first: u64, mut taken: impl FnMut(u64, &str) -> bool) -> String {
+    if first <= 1 && !taken(1, name) {
         return name.to_owned();
     }
-    let mut numbered = (2u64..).map(|n| format!("{name} ({n})"));
-    numbered
-        .find(|n| !taken(n))
+    (first.max(2)..)
+        .find_map(|number| {
+            let candidate = format!("{name} ({number})");
+            (!taken(number, &candidate)).then_some(candidate)
+        })
         .expect("the numbers do not run out")
 }

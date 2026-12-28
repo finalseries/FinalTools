@@ -315,6 +315,7 @@ after keystrokes.
   - When a panel comes, or it has nothing more to show, it goes down into the input window's top in 120 milliseconds, and comes out of it
     in 190 when the panel goes. It is there at once with the input window itself, and with the system's animation off.
   - Neither it nor its list is ever activated or has the keyboard: the box goes on taking what is typed, with the strip over the results too.
+  - An update places it again without bringing the input window up along with it, so a menu that is open over that stays in sight.
   - The original fields become a block tree before drawing. In that form the picture, the title and 展开 open the plug-in as choosing it does. The capsule opens the list under it, 324 wide, which scrolls
     from 340 high on; typing, another key or a press in the input window takes the list away, and Esc the list alone.
   - Its bars, and a breath of its ground, have the colour there is most of in the picture the plug-in sent; a grey picture, or none,

@@ -1,12 +1,12 @@
 //! Notes as Markdown files in a folder that the user chose (REQ-1137). Nothing that is there is written over: every file and
 //! folder is made new, under a name that is free.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use ft_notes_core::export::{file_name, free_name, markdown};
+use ft_notes_core::export::{file_name, free_name_from, markdown};
 use ft_notes_core::note::{title, Line, Title};
 
 use crate::files::read_picture;
@@ -91,6 +91,8 @@ struct Folder {
     /// The names that are taken, in lower case: those that were there, and those given since. A folder can tell `a` from `A`,
     /// and whoever copies it to another one cannot.
     taken: HashSet<String>,
+    /// For each repeated base, in its original case, every earlier bare name is in `taken`.
+    next: HashMap<String, u64>,
 }
 
 impl Folder {
@@ -99,17 +101,38 @@ impl Folder {
         let there = fs::read_dir(&path).into_iter().flatten().flatten();
         let names = there.map(|e| e.file_name().to_string_lossy().to_lowercase());
         let taken = names.collect();
-        Folder { path, taken }
+        Folder {
+            path,
+            taken,
+            next: HashMap::new(),
+        }
     }
 
     /// A name of which there is neither a file `<name>.md` nor anything called `<name>`. It is given once.
     fn free(&mut self, name: &str) -> String {
         let there = |name: &str| fs::symlink_metadata(self.path.join(name)).is_ok();
-        let taken = |name: &str| self.taken.contains(&name.to_lowercase()) || there(name);
-        let name = free_name(name, |n| taken(n) || taken(&format!("{n}.md")));
-        self.taken.insert(name.to_lowercase());
-        self.taken.insert(format!("{name}.md").to_lowercase());
-        name
+        let reserved = |n: &str| self.taken.contains(&n.to_lowercase());
+        let first = self.next.get(name).copied().unwrap_or(1);
+        let mut next = first;
+        let chosen = free_name_from(name, first, |number, n| {
+            let bare = reserved(n);
+            let occupied = bare || there(n) || {
+                let file = format!("{n}.md");
+                reserved(&file) || there(&file)
+            };
+            // A disk entry can disappear. Even when only the .md is reserved, probe the bare name again.
+            if number == next && (bare || !occupied) {
+                next += 1;
+            }
+            occupied
+        });
+        self.taken.insert(chosen.to_lowercase());
+        self.taken.insert(format!("{chosen}.md").to_lowercase());
+        // A single use of a free base needs no cache entry.
+        if next > 2 && next != first {
+            self.next.insert(name.to_owned(), next);
+        }
+        chosen
     }
 
     /// Makes a new folder in this one.
@@ -192,4 +215,93 @@ fn write_new(path: PathBuf, bytes: &[u8], made: &mut Vec<PathBuf>) -> io::Result
         .open(&path)?;
     made.push(path);
     file.write_all(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ft_notes_core::export::free_name;
+
+    fn empty_folder(case: &str) -> Folder {
+        let path = std::env::temp_dir().join(format!("ft-names-{case}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Folder::new(path)
+    }
+
+    #[test]
+    fn matches_a_fresh_search_for_each_title() {
+        let mut folder = empty_folder("titles");
+        folder
+            .taken
+            .extend(["plan (3)".into(), "plan (5).md".into()]);
+        let mut taken = folder.taken.clone();
+        let titles = [
+            "Plan", "Plan", "PLAN", "Plan (2)", "plan.md", "İ", "i\u{307}", "会议", "会议",
+        ];
+        for base in titles.into_iter().cycle().take(500) {
+            let expected = free_name(base, |n| {
+                taken.contains(&n.to_lowercase())
+                    || taken.contains(&format!("{n}.md").to_lowercase())
+            });
+            assert_eq!(folder.free(base), expected);
+            taken.insert(expected.to_lowercase());
+            taken.insert(format!("{expected}.md").to_lowercase());
+        }
+        assert_eq!(folder.taken, taken);
+        assert_eq!(folder.next["Plan"], 5);
+        fs::remove_dir(folder.path).unwrap();
+    }
+
+    #[test]
+    fn entries_seen_only_on_disk_can_disappear() {
+        let mut folder = empty_folder("changes");
+        assert_eq!(folder.free("A"), "A");
+        assert_eq!(folder.free("A"), "A (2)");
+        let bare = folder.path.join("A (3)");
+        let file = folder.path.join("A (4).md");
+        fs::create_dir(&bare).unwrap();
+        fs::write(&file, "other").unwrap();
+        assert_eq!(folder.free("A"), "A (5)");
+        fs::remove_file(&file).unwrap();
+        assert_eq!(folder.free("A"), "A (4)");
+        fs::remove_dir(&bare).unwrap();
+        assert_eq!(folder.free("A"), "A (3)");
+        assert_eq!(folder.free("A"), "A (6)");
+        fs::remove_dir(folder.path).unwrap();
+    }
+
+    #[test]
+    fn a_competing_create_keeps_its_file_and_retries_are_bounded() {
+        let mut folder = empty_folder("race");
+        let result = folder.new_one("A", |folder, name| {
+            let file = folder.path.join(format!("{name}.md"));
+            if name == "A" {
+                fs::write(&file, "other")?;
+            }
+            write_new(file, b"ours", &mut Vec::new())?;
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(fs::read(folder.path.join("A.md")).unwrap(), b"other");
+        assert_eq!(fs::read(folder.path.join("A (2).md")).unwrap(), b"ours");
+        let attempts = std::cell::Cell::new(0);
+        for (kind, left, count) in [
+            (io::ErrorKind::AlreadyExists, false, TRIES),
+            (io::ErrorKind::AlreadyExists, true, 1),
+            (io::ErrorKind::PermissionDenied, false, 1),
+        ] {
+            attempts.set(0);
+            let failed = folder
+                .new_one::<()>("A", |_, _| {
+                    attempts.set(attempts.get() + 1);
+                    Err(Failed { kind, left })
+                })
+                .unwrap_err();
+            assert_eq!(
+                (failed.kind, failed.left, attempts.get()),
+                (kind, left, count)
+            );
+        }
+        fs::remove_dir_all(folder.path).unwrap();
+    }
 }

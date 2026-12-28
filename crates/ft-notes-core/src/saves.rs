@@ -53,6 +53,10 @@ impl State {
 #[derive(Default)]
 pub struct Saves {
     files: BTreeMap<File, State>,
+    /// Counts in `files`. The window asks what is due and what failed after each individual write.
+    /// A retry in progress counts in both.
+    writing: usize,
+    failed: usize,
     /// The folders are not written before these are.
     before_folders: BTreeSet<File>,
 }
@@ -106,6 +110,9 @@ impl Saves {
 
     /// The files to write now. Each stays out of here until [`Saves::done`].
     pub fn take(&mut self, now: u64) -> Vec<File> {
+        if self.writing == self.files.len() {
+            return Vec::new();
+        }
         let is_due = |file, state| self.due(file, state).is_some_and(|t| t <= now);
         let files = self.files.iter().filter(|(file, s)| is_due(**file, s));
         let files: Vec<File> = files.map(|(file, _)| *file).collect();
@@ -113,6 +120,7 @@ impl Saves {
             if let Some(state) = self.files.get_mut(file) {
                 state.change = None;
                 state.writing = true;
+                self.writing += 1;
             }
         }
         files
@@ -120,6 +128,9 @@ impl Saves {
 
     /// When [`Saves::take`] has something next.
     pub fn next(&self) -> Option<u64> {
+        if self.writing == self.files.len() {
+            return None;
+        }
         self.files.iter().filter_map(|(f, s)| self.due(*f, s)).min()
     }
 
@@ -128,21 +139,26 @@ impl Saves {
         let Some(state) = self.files.get_mut(&file) else {
             return;
         };
+        if written && state.change.is_none() {
+            self.forget(file);
+            return;
+        }
+        self.writing -= usize::from(state.writing);
         state.writing = false;
         if written {
-            state.failed = None;
-            if state.change.is_none() {
-                self.forget(file);
-            }
+            self.failed -= usize::from(state.failed.take().is_some());
         } else {
-            state.failed = Some(now);
+            self.failed += usize::from(state.failed.replace(now).is_none());
             self.changed(file, now);
         }
     }
 
     /// Nothing is to be written of the file: it is right, or is not to exist and never did.
     pub fn forget(&mut self, file: File) {
-        self.files.remove(&file);
+        if let Some(state) = self.files.remove(&file) {
+            self.writing -= usize::from(state.writing);
+            self.failed -= usize::from(state.failed.is_some());
+        }
         self.before_folders.remove(&file);
     }
 
@@ -158,6 +174,92 @@ impl Saves {
 
     /// REQ-1136: something could not be written, and no try has succeeded since.
     pub fn failing(&self) -> bool {
-        self.files.values().any(|s| s.failed.is_some())
+        self.failed != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Compare the window's queries with full scans, including the order of files handed out.
+    fn pump(saves: &mut Saves, now: u64) {
+        let states = saves.files.values();
+        assert_eq!(saves.writing, states.clone().filter(|s| s.writing).count());
+        assert_eq!(saves.failed, states.filter(|s| s.failed.is_some()).count());
+        assert_eq!(
+            saves.failing(),
+            saves.files.values().any(|s| s.failed.is_some())
+        );
+
+        let mut due = Vec::new();
+        let mut next = None;
+        for (&file, state) in &saves.files {
+            if let Some(at) = saves.due(file, state) {
+                if at <= now {
+                    due.push(file);
+                } else {
+                    next = Some(next.unwrap_or(at).min(at));
+                }
+            }
+        }
+        assert_eq!(saves.take(now), due);
+        assert_eq!(saves.next(), next);
+    }
+
+    #[test]
+    fn completions_match_full_scans_through_retries_and_edits() {
+        let mut saves = Saves::default();
+        let a = File::Note(NoteId([1; 16]));
+        let b = File::Note(NoteId([2; 16]));
+        saves.changed_at_once(b, 0);
+        saves.changed_at_once(a, 0);
+        pump(&mut saves, 0);
+        saves.changed(a, 1);
+        pump(&mut saves, 1);
+        saves.done(a, true, 2);
+        pump(&mut saves, 2);
+        saves.done(b, false, 3);
+        pump(&mut saves, 3);
+        saves.done(b, false, 4); // A stale answer while waiting to retry.
+        pump(&mut saves, 4);
+        pump(&mut saves, 1 + PAUSE);
+        saves.done(a, false, 2 + PAUSE);
+        pump(&mut saves, 4 + RETRY);
+        saves.done(b, false, 5 + RETRY);
+        saves.hurry_all();
+        pump(&mut saves, 6 + RETRY);
+        saves.changed_at_once(a, 7 + RETRY);
+        saves.done(a, true, 8 + RETRY);
+        pump(&mut saves, 8 + RETRY);
+        saves.forget(b); // Both failing and being written.
+        saves.done(b, false, 9 + RETRY);
+        pump(&mut saves, 9 + RETRY);
+        saves.done(a, true, 10 + RETRY);
+        pump(&mut saves, 10 + RETRY);
+        assert!(saves.all_saved());
+    }
+
+    #[test]
+    fn folders_wait_for_the_last_retry_or_forget() {
+        let mut saves = Saves::default();
+        let ids = [NoteId([1; 16]), NoteId([2; 16])];
+        for id in ids {
+            saves.changed_at_once(File::Note(id), 0);
+        }
+        saves.changed_at_once(File::Folders, 0);
+        saves.folders_after(&ids);
+        pump(&mut saves, 0);
+        saves.done(File::Note(ids[0]), false, 1);
+        saves.forget(File::Note(ids[1]));
+        pump(&mut saves, 1);
+        assert_eq!(saves.next(), Some(1 + RETRY));
+        pump(&mut saves, 1 + RETRY);
+        saves.done(File::Note(ids[0]), true, 2 + RETRY);
+        assert_eq!(saves.next(), Some(0));
+        pump(&mut saves, 2 + RETRY);
+        saves.done(File::Folders, true, 3 + RETRY);
+        pump(&mut saves, 3 + RETRY);
+        assert!(saves.all_saved());
     }
 }

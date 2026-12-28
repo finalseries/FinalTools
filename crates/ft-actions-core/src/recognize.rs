@@ -6,20 +6,18 @@ use crate::is_one_line;
 /// with `http://` or `https://` (any case), otherwise the text after `https://`.
 pub fn recognize_url(text: &str) -> Option<String> {
     let text = text.trim();
-    if !is_one_line(text) || text.chars().any(char::is_whitespace) {
-        return None;
-    }
+    // Every line break is whitespace. A bare host and port already exclude both.
     for scheme in ["http://", "https://"] {
         if text.get(..scheme.len()).is_some_and(|p| p.eq_ignore_ascii_case(scheme)) {
-            return (text.len() > scheme.len()).then(|| text.to_owned());
+            return (text.len() > scheme.len() && !text.contains(char::is_whitespace)).then(|| text.to_owned());
         }
     }
-    let authority = text.split('/').next().unwrap_or_default();
+    let (authority, path) = text.split_once('/').unwrap_or((text, ""));
     let (host, port) = match authority.split_once(':') {
         Some((host, port)) => (host, Some(port)),
         None => (authority, None),
     };
-    (is_host(host) && port.is_none_or(is_port)).then(|| format!("https://{text}"))
+    (is_host(host) && port.is_none_or(is_port) && !path.contains(char::is_whitespace)).then(|| format!("https://{text}"))
 }
 
 /// Host names are ASCII: a label of Han or other non-ASCII letters is not one.
@@ -28,17 +26,19 @@ fn is_host(host: &str) -> bool {
 }
 
 fn is_domain(host: &str) -> bool {
-    let labels: Vec<&str> = host.split('.').collect();
-    let label_ok =
-        |l: &&str| !l.is_empty() && !l.starts_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    let top_ok = |l: &&str| l.len() >= 2 && l.bytes().all(|b| b.is_ascii_alphabetic());
-    labels.len() >= 2 && labels.iter().all(label_ok) && labels.last().is_some_and(top_ok)
+    let Some((rest, top)) = host.rsplit_once('.') else { return false };
+    top.len() >= 2 && top.bytes().all(|b| b.is_ascii_alphabetic()) && rest.split('.').all(|label| {
+        !label.is_empty() && !label.starts_with('-') && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 /// Four parts of one to three digits, each at most 255.
 pub(crate) fn is_ipv4(host: &str) -> bool {
-    let parts: Vec<&str> = host.split('.').collect();
-    parts.len() == 4 && parts.iter().all(|p| is_number(p, 3) && p.parse::<u8>().is_ok())
+    if host.len() > 15 {
+        return false;
+    }
+    let mut parts = host.split('.');
+    (0..4).all(|_| parts.next().is_some_and(|p| is_number(p, 3) && p.parse::<u8>().is_ok())) && parts.next().is_none()
 }
 
 /// One to five digits, at most 65535.
@@ -65,9 +65,11 @@ pub enum PathForm {
 
 pub fn recognize_path(text: &str) -> Option<PathForm> {
     let text = text.trim();
-    if !is_one_line(text) {
-        return None;
-    }
+    let form = path_form(text)?;
+    is_one_line(text).then_some(form)
+}
+
+fn path_form(text: &str) -> Option<PathForm> {
     let b = text.as_bytes();
     if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/') {
         return Some(PathForm::Drive);
