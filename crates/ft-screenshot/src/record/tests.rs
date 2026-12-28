@@ -240,6 +240,29 @@ fn a_slow_screen_gives_fewer_pictures_and_the_same_length() {
     assert!(pictures(&file).unwrap().len() < 45);
 }
 
+/// SC-EDGE-1110: the host asks it to end, and Windows can do so at the same
+/// time. Nobody goes before the film is there.
+#[test]
+fn a_film_is_whole_when_the_program_closes() {
+    let Some(hardware) = ready(SMALL) else { return };
+    let folder = Folder::new("leave");
+    let screen = Grey::new((SMALL.width, SMALL.height));
+    let job = start(&folder, SMALL, hardware, &screen);
+    film(&job, 10);
+    std::thread::scope(|threads| {
+        for _ in 0..2 {
+            threads.spawn(|| {
+                job.leave();
+                assert!(job.view().stage.over());
+            });
+        }
+    });
+    let (file, ended) = saved(&job);
+    assert_eq!(ended, Ended::Finished);
+    assert_eq!(folder.names(), [files::leaf(&file)]);
+    assert!(length(&file) >= SECOND);
+}
+
 /// SC-REQ-1107, SC-EDGE-1115.
 #[test]
 fn nothing_is_left_of_a_film_that_was_given_up() {

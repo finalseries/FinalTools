@@ -282,8 +282,8 @@ impl Left {
         }
         let ends = |mark: &str, end: &str| {
             let number = rest.strip_prefix(mark)?.strip_suffix(end)?;
-            let number = number.strip_prefix(" (").and_then(|n| n.strip_suffix(')')).unwrap_or(number);
-            digits(number).then_some(())
+            let counted = || number.strip_prefix(" (")?.strip_suffix(')').filter(|n| !n.is_empty() && digits(n));
+            (number.is_empty() || counted().is_some()).then_some(())
         };
         if ends(WORKING, ".mp4").is_some() {
             Some(Self::Film(FilmName(format!("{PREFIX}{time}{LEFT}"))))

@@ -101,6 +101,15 @@ impl Shared {
             self.over.notify_all();
         }
     }
+
+    fn leave(&self) {
+        self.leaving.store(true, Ordering::Release);
+        self.order(Order::Finish(Ended::Finished));
+        let view = lock(&self.view);
+        let _ = self
+            .over
+            .wait_timeout_while(view, LEAVE, |view| !view.stage.over());
+    }
 }
 
 pub struct Plan {
@@ -161,20 +170,23 @@ impl Job {
     pub fn view(&self) -> View {
         lock(&self.0.view).clone()
     }
+
+    /// [`leave`] for this one.
+    #[cfg(test)]
+    pub fn leave(&self) {
+        self.0.leave();
+    }
 }
 
 /// Before the process ends. What was recorded is a whole file after this, if
 /// there is time enough. If not, it is still one that can be played.
 pub fn leave() {
-    let Some(shared) = lock(&CURRENT).take() else {
-        return;
-    };
-    shared.leaving.store(true, Ordering::Release);
-    shared.order(Order::Finish(Ended::Finished));
-    let view = lock(&shared.view);
-    let _ = shared
-        .over
-        .wait_timeout_while(view, LEAVE, |view| !view.stage.over());
+    // Two threads can come here at once. Both wait, for the first to return
+    // ends the process.
+    let current = lock(&CURRENT).clone();
+    if let Some(shared) = current {
+        shared.leave();
+    }
 }
 
 /// Waits for the first picture. Pauses that are asked for in that time count.
@@ -234,7 +246,7 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     let mut pixels = Vec::new();
     nv12(screen.picture(), size.0, size.1, &mut pixels);
     let (mut clock, mut pace) = (Clock::default(), Pace::new(plan.film.rate));
-    let (mut running, mut looked) = (true, 0);
+    let (mut running, mut written, mut looked) = (true, 0_u64, 0);
     // Since when the last picture is there. It is written once it is known for
     // how long, for a player adds up how long each one lasts.
     let mut since = None;
@@ -280,7 +292,7 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
         let at = pace.time(n);
         if let Some(since) = since.replace(at) {
             match writer.write(&pixels, since, at - since) {
-                Ok(()) => (),
+                Ok(()) => written += 1,
                 Err(Error::DiskFull) => break Some(Ended::DiskLow),
                 Err(_) => break Some(Ended::Write),
             }
@@ -310,7 +322,15 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     let least = SECOND / u64::from(plan.film.rate.per_second());
     let lasts = clock.film(now()).saturating_sub(since).max(least);
     let last = writer.write(&pixels, since, lasts);
-    let whole = writer.finish().is_ok() && last.is_ok();
+    let closed = writer.finish();
+    let failed = last.and(closed).err();
+    if let Some(e) = failed.filter(|_| written == 0) {
+        files::remove(&path);
+        let reason = SaveError::from(e);
+        return Stage::Failed(Notice::RecordFolder { reason });
+    }
+    let whole = failed.is_none();
+    let ended = reason(ended, failed);
     let leaving = || shared.leaving.load(Ordering::Acquire);
     let calm = matches!(ended, Ended::Finished | Ended::Displays | Ended::Capture);
     let file = (whole && calm && !leaving())
@@ -322,6 +342,26 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
         file: file.unwrap_or(path),
         ended,
     }
+}
+
+/// What to tell. What stopped it is told, and not what came of that.
+fn reason(ended: Ended, failed: Option<Error>) -> Ended {
+    match (failed, ended) {
+        (None, _) | (_, Ended::DiskLow | Ended::FileFull | Ended::Write) => ended,
+        (Some(Error::DiskFull), _) => Ended::DiskLow,
+        (Some(_), _) => Ended::Write,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_film_that_could_not_be_closed_is_not_told_as_saved() {
+    for ended in [Ended::Finished, Ended::Displays, Ended::Capture] {
+        assert_eq!(reason(ended, None), ended);
+        assert_eq!(reason(ended, Some(Error::DiskFull)), Ended::DiskLow);
+        assert_eq!(reason(ended, Some(Error::Other)), Ended::Write);
+    }
+    assert_eq!(reason(Ended::FileFull, Some(Error::Other)), Ended::FileFull);
 }
 
 /// The film under its last name, put in order. None leaves the file as it is.

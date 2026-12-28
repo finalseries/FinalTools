@@ -46,7 +46,10 @@ use windows::{
         Graphics::Dwm::DwmFlush,
         System::{
             Com::{CoInitializeEx, COINIT_MULTITHREADED},
-            RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION},
+            RemoteDesktop::{
+                WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+                NOTIFY_FOR_THIS_SESSION,
+            },
         },
         UI::{
             Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
@@ -128,7 +131,10 @@ impl Strip {
             return Ok(());
         }
         let (plan, mut at, _) = bar::place(&look, self.monitor, self.region);
-        let stays = self.look.as_ref().is_some_and(|old| old.steady && look.steady);
+        let stays = self
+            .look
+            .as_ref()
+            .is_some_and(|old| old.steady && look.steady);
         let kept = stays.then_some(self.at);
         if let Some(moved) = NOTES.with(|n| n.moved.get()).or(kept) {
             at = within(moved, plan.size, self.monitor.rect);
@@ -154,6 +160,27 @@ fn within(at: Point, size: (i32, i32), screen: DesktopRect) -> DesktopRect {
 // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity
 fn left_out(window: &Window) -> bool {
     unsafe { SetWindowDisplayAffinity(window.hwnd(), WDA_EXCLUDEFROMCAPTURE) }.is_ok()
+}
+
+/// Has a window told when Windows is locked. Without it, the change of the
+/// desktop still keeps the lock screen out of the film.
+// https://learn.microsoft.com/windows/win32/api/wtsapi32/nf-wtsapi32-wtsregistersessionnotification
+struct Locks(Option<HWND>);
+
+impl Locks {
+    /// Drop it before the window.
+    fn of(window: HWND) -> Self {
+        let told = unsafe { WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) };
+        Self(told.is_ok().then_some(window))
+    }
+}
+
+impl Drop for Locks {
+    fn drop(&mut self) {
+        if let Some(window) = self.0 {
+            let _ = unsafe { WTSUnRegisterSessionNotification(window) };
+        }
+    }
 }
 
 enum Phase {
@@ -197,6 +224,7 @@ impl Saved {
 pub struct Recording {
     /// Before the bar, whose key it is.
     escape: Escape,
+    _locks: Locks,
     strip: Strip,
     border: Vec<(Window, DesktopRect)>,
     film: Film,
@@ -240,11 +268,7 @@ impl Recording {
             spawned.map_err(|_| Notice::OutOfMemory)?;
         }
         let strip = Strip::new(on, selected)?;
-        // A lock is told to one window. Without it, the change of the desktop
-        // still keeps the lock screen out of the film.
-        // https://learn.microsoft.com/windows/win32/api/wtsapi32/nf-wtsapi32-wtsregistersessionnotification
-        let _ =
-            unsafe { WTSRegisterSessionNotification(strip.window.hwnd(), NOTIFY_FOR_THIS_SESSION) };
+        let locks = Locks::of(strip.window.hwnd());
         let mut edges = Vec::new();
         for r in border(selected, on.dpi) {
             let window = Window::new(CLASS, WS_EX_TOPMOST | WS_EX_TRANSPARENT)?;
@@ -253,6 +277,7 @@ impl Recording {
         }
         let mut this = Self {
             escape: Escape::new(strip.window.hwnd()),
+            _locks: locks,
             strip,
             border: edges,
             film,

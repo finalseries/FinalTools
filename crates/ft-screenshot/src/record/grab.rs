@@ -165,6 +165,8 @@ struct Handed {
     source: D3D11_BOX,
     turn: Turn,
     origin: (i32, i32),
+    /// The first picture has no time, but what was there before is old.
+    copied: bool,
 }
 
 /// Lets the system go on, also after an error.
@@ -288,12 +290,13 @@ impl Handed {
             },
             turn,
             origin: (region.left - screen.left, region.top - screen.top),
+            copied: false,
         }))
     }
 
     /// Whether anything is new since the last call. It never waits.
     fn next(
-        &self,
+        &mut self,
         region: DesktopRect,
         clean: &mut Vec<u8>,
         pointer: &mut Pointer,
@@ -318,7 +321,7 @@ impl Handed {
             if info.PointerShapeBufferSize != 0 {
                 pointer.shape = self.shape(info.PointerShapeBufferSize)?;
             }
-            let drawn = info.LastPresentTime != 0 || clean.is_empty();
+            let drawn = info.LastPresentTime != 0 || !self.copied;
             if let Some(resource) = resource.filter(|_| drawn) {
                 let screen: ID3D11Texture2D = resource.cast()?;
                 self.context.CopySubresourceRegion(
@@ -343,6 +346,7 @@ impl Handed {
                 let size = (region.width() as usize, region.height() as usize);
                 self.turn.upright(bytes, pitch, size, clean);
                 self.context.Unmap(&self.part, 0);
+                self.copied = true;
             }
             Ok(drawn || moved)
         }
