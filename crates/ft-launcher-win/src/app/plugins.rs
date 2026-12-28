@@ -2539,20 +2539,26 @@ impl Plugins {
             return Rows { top: 0, shown, reach: shown };
         }
         let shown = found.min(max_lines.saturating_sub(1));
-        Rows { top: self.top.min(found - shown), shown, reach: if shown == 0 { 0 } else { found } }
+        if shown == 0 {
+            return Rows::default();
+        }
+        Rows { top: self.top.min(found - shown), shown, reach: found }
     }
 
     /// An arrow key brought the selection to this row; it is one of the `shown` then.
     pub fn move_to(&mut self, selected: Option<usize>, shown: usize) {
         self.set_selected(selected);
         if let Some(s) = selected {
-            self.top = self.top.clamp((s + 1).saturating_sub(shown), s);
+            self.top = self.top.clamp((s + 1).saturating_sub(shown.max(1)), s);
         }
     }
 
     /// The wheel over `rows`, `lines` down. The session's own lines, scrolled to `own`, come after them: whether the rows
     /// moved, or the turn is the session's. The selection stays among the rows in sight.
     pub fn scroll(&mut self, rows: Rows, lines: i32, own: usize) -> bool {
+        if rows.shown == 0 || !rows.scroll() {
+            return false;
+        }
         let end = rows.reach - rows.shown;
         let top = rows.top.saturating_add_signed(lines as isize).min(end);
         if top == rows.top || lines < 0 && own > 0 {
@@ -4244,6 +4250,12 @@ mod panel_tests {
         assert_eq!((rows(&h).top, h.p.selected(false)), (2, Some(8)), "the selection stays in sight");
         assert!(h.p.scroll(rows(&h), 9, 0));
         assert_eq!((rows(&h).top, h.p.selected(false)), (5, Some(8)));
+        for room in [0, 1] {
+            let none = h.p.rows("插件", room);
+            assert_eq!(none, Rows::default(), "scrolled, and then no room beside the session's line");
+            assert!(!h.p.scroll(none, 1, 0) && !h.p.scroll(none, -1, 0));
+            assert_eq!((rows(&h).top, h.p.selected(false)), (5, Some(8)), "it is where it was once there is room again");
+        }
         h.p.text_changed("插件");
         assert_eq!((rows(&h).top, h.p.selected(false)), (0, Some(0)));
         assert!(!h.p.scroll(h.p.rows("kw", 8), 1, 0));
