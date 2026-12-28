@@ -284,7 +284,7 @@ impl Picture {
             let h = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 CLASS,
-                wtr!("识别的画面", "Recognized picture"),
+                wtr!("识别的画面", "Recognized image"),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 0,
                 0,
@@ -296,7 +296,7 @@ impl Picture {
                 None,
             )
             .map_err(|_| Notice::OutOfMemory)?;
-            keep(h, || tr!("识别的画面", "Recognized picture").to_owned());
+            keep(h, || tr!("识别的画面", "Recognized image").to_owned());
             Class::double_clicks(h);
             let data = std::ptr::from_ref(self) as isize;
             SetWindowLongPtrW(h, GWLP_USERDATA, data);
@@ -488,13 +488,7 @@ impl Picture {
                 theme.fill(dc, &r, theme.accent);
             }
             SetTextColor(dc, colour(if hot { theme.on_accent } else { theme.text }));
-            let text = match control {
-                Control::Out => "－".to_owned(),
-                Control::Percent => format!("{}%", view.percent()),
-                Control::In => "＋".to_owned(),
-                Control::Fit => tr!("适应窗口", "Fit window").to_owned(),
-                Control::Real => tr!("原始大小", "Actual size").to_owned(),
-            };
+            let text = label(control, view.percent());
             let mut text: Vec<u16> = text.encode_utf16().collect();
             DrawTextW(
                 dc,
@@ -512,6 +506,16 @@ impl Picture {
         if !old.is_invalid() {
             SelectObject(dc, old);
         }
+    }
+}
+
+fn label(control: Control, percent: i32) -> String {
+    match control {
+        Control::Out => "－".to_owned(),
+        Control::Percent => format!("{percent}%"),
+        Control::In => "＋".to_owned(),
+        Control::Fit => tr!("适应窗口", "Zoom to Fit").to_owned(),
+        Control::Real => tr!("原始大小", "Actual Size").to_owned(),
     }
 }
 
@@ -645,6 +649,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
 #[cfg(test)]
 mod tests {
     use super::{super::theme::DARK, *};
+    use crate::annotate_win::gdi_text;
+    use ft_common::lang::{with, Lang};
 
     #[test]
     fn a_picture_is_whole_at_first_and_follows_the_pane() {
@@ -681,6 +687,18 @@ mod tests {
         assert!((1..=100).contains(&v.percent()));
         v.fit();
         assert_eq!(v.percent(), 15);
+    }
+
+    #[test]
+    fn every_control_has_room_for_its_text() {
+        for lang in [Lang::Zh, Lang::En] {
+            for (control, width) in CONTROLS {
+                let text = with(lang, || label(control, 1600));
+                // Three times the size of a message, so rounding does not count.
+                let mask = gdi_text::label(&text, 36, false).unwrap();
+                assert!(mask.width as i32 <= 3 * width, "{text}: {}", mask.width);
+            }
+        }
     }
 
     /// Half of an upright screen of 1080 pixels at 300 percent, and less.

@@ -78,42 +78,42 @@ pub mod text {
     use ft_common::lang::Text;
 
     pub const RECORD: Text = Text::new("记录剪贴板历史", "Record clipboard history");
-    pub const HELD: Text = Text::new("保存的设置会移除已有的剪贴板历史，尚未生效：为免未经确认就移除，最大条数、保留天数与图片总量上限暂按原来的值运行，确认整理后才按保存的设置移除。", "The saved settings would remove existing clipboard history and are not in effect yet. So that nothing is removed without your confirmation, the maximum number of items, the days to keep and the total image limit stay at their earlier values until you confirm the cleanup.");
-    pub const TIDY: Text = Text::new("按当前设置整理历史…", "Clean up history to match the settings…");
-    pub const TAKE: Text = Text::new("默认取用动作", "Default action when choosing an item");
-    pub const BRING_IN: Text = Text::new("带入时限", "Attach what was just copied");
-    pub const SWITCHES: Text = Text::new("内置动作（关闭的动作不出现在结果里）", "Built-in actions (those turned off don't show in results)");
+    pub const HELD: Text = Text::new("保存的设置会移除已有的剪贴板历史，尚未生效：为免未经确认就移除，最大条数、保留天数与图片总量上限暂按原来的值运行，确认整理后才按保存的设置移除。", "Your saved settings would remove some clipboard history, so they aren’t in effect yet. The maximum number of items, days to keep, and total image limit keep their previous values until you confirm the cleanup.");
+    pub const TIDY: Text = Text::new("按当前设置整理历史…", "Clean Up History to Match Settings…");
+    pub const TAKE: Text = Text::new("默认取用动作", "When you choose an item");
+    pub const BRING_IN: Text = Text::new("带入时限", "Attach content copied within");
+    pub const SWITCHES: Text = Text::new("内置动作（关闭的动作不出现在结果里）", "Built-in actions (turned-off actions don’t appear in results)");
     pub const ENGINES: Text = Text::new("搜索引擎", "Search engines");
     pub const ENGINE_NAME: Text = Text::new("名称", "Name");
-    pub const ENGINE_TEMPLATE: Text = Text::new("地址模板（{q} 代表搜索的文字）", "Address template ({q} stands for the text to search for)");
+    pub const ENGINE_TEMPLATE: Text = Text::new("地址模板（{q} 代表搜索的文字）", "Address template (use {q} for the search text)");
     pub const ADD: Text = Text::new("新增", "Add");
-    pub const SAVE: Text = Text::new("保存修改", "Save changes");
+    pub const SAVE: Text = Text::new("保存修改", "Save Changes");
     pub const REMOVE: Text = Text::new("删除", "Delete");
-    pub const UP: Text = Text::new("上移", "Move up");
-    pub const DOWN: Text = Text::new("下移", "Move down");
-    pub const TOGGLE: Text = Text::new("启用/停用", "Enable/disable");
-    pub const DEFAULTS: Text = Text::new("恢复默认列表…", "Restore default list…");
-    pub const NO_ROW: Text = Text::new("请先在列表里选一个搜索引擎。", "Select a search engine in the list first.");
-    pub const DRAFT_LOST: Text = Text::new("搜索引擎列表已在别处更改，无法确定刚才选中的是哪一项，请重新选择。", "The list of search engines was changed elsewhere, so it is not certain which one was selected. Select it again.");
+    pub const UP: Text = Text::new("上移", "Move Up");
+    pub const DOWN: Text = Text::new("下移", "Move Down");
+    pub const TOGGLE: Text = Text::new("启用/停用", "Turn On/Off");
+    pub const DEFAULTS: Text = Text::new("恢复默认列表…", "Restore Default List…");
+    pub const NO_ROW: Text = Text::new("请先在列表里选一个搜索引擎。", "Select a search engine from the list first.");
+    pub const DRAFT_LOST: Text = Text::new("搜索引擎列表已在别处更改，无法确定刚才选中的是哪一项，请重新选择。", "The list of search engines was changed elsewhere, so your selection may be out of date. Select a search engine again.");
     pub const TERMINAL: Text = Text::new("终端", "Terminal");
-    pub const COMMAND: Text = Text::new("自定义终端命令（{path} 代表起始目录）", "Custom terminal command ({path} stands for the starting folder)");
+    pub const COMMAND: Text = Text::new("自定义终端命令（{path} 代表起始目录）", "Custom terminal command (use {path} for the starting folder)");
     pub const DIR: Text = Text::new("数据目录", "Data folder");
-    pub const OPEN_DIR: Text = Text::new("打开数据目录", "Open data folder");
-    pub const CLEAR_USAGE: Text = Text::new("清空使用历史…", "Clear usage history…");
-    pub const CLEAR_CLIPBOARD: Text = Text::new("清空剪贴板历史…", "Clear clipboard history…");
-    pub const CLEAR_LOG: Text = Text::new("清空日志…", "Clear logs…");
-    pub const EXPORT: Text = Text::new("导出备份…", "Export backup…");
-    pub const IMPORT: Text = Text::new("导入备份…", "Import backup…");
-    pub const RESTORE: Text = Text::new("恢复默认设置…", "Restore default settings…");
-    pub const EXPORT_NOTES: Text = Text::new("导出全部笔记…", "Export all notes…");
-    pub const EXPORTING_NOTES: Text = Text::new("正在导出笔记…", "Exporting notes…");
+    pub const OPEN_DIR: Text = Text::new("打开数据目录", "Open Data Folder");
+    pub const CLEAR_USAGE: Text = Text::new("清空使用历史…", "Clear Usage History…");
+    pub const CLEAR_CLIPBOARD: Text = Text::new("清空剪贴板历史…", "Clear Clipboard History…");
+    pub const CLEAR_LOG: Text = Text::new("清空日志…", "Clear Logs…");
+    pub const EXPORT: Text = Text::new("导出备份…", "Export Backup…");
+    pub const IMPORT: Text = Text::new("导入备份…", "Import Backup…");
+    pub const RESTORE: Text = Text::new("恢复默认设置…", "Restore Default Settings…");
+    pub const EXPORT_NOTES: Text = Text::new("导出全部笔记…", "Export All Notes…");
+    pub const EXPORTING_NOTES: Text = Text::new("正在导出笔记…", "Exporting Notes…");
     pub const VERBOSE: Text = Text::new("详细日志", "Detailed log");
     pub const PRODUCT: &str = "FinalTools";
-    pub const NOTICES: Text = Text::new("第三方组件许可声明", "Third-party license notices");
-    pub const COPY_DIAGNOSTICS: Text = Text::new("复制诊断信息", "Copy diagnostics");
-    pub const OPEN_LOG: Text = Text::new("打开日志文件夹", "Open log folder");
-    pub const FILE_CHANGED: Text = Text::new("设置已被文件更改，请重试。", "The settings were changed by a file. Try again.");
-    pub const NOT_SAVED: Text = Text::new("设置未保存。", "The setting was not saved.");
+    pub const NOTICES: Text = Text::new("第三方组件许可声明", "Third-Party License Notices");
+    pub const COPY_DIAGNOSTICS: Text = Text::new("复制诊断信息", "Copy Diagnostics");
+    pub const OPEN_LOG: Text = Text::new("打开日志文件夹", "Open Log Folder");
+    pub const FILE_CHANGED: Text = Text::new("设置已被文件更改，请重试。", "The settings file was changed elsewhere. Try again.");
+    pub const NOT_SAVED: Text = Text::new("设置未保存。", "Your change wasn’t saved.");
 }
 
 /// What the 剪贴板历史 page shows: the stored settings, and whether their removals are held (04's PR 9 hold).
@@ -179,7 +179,7 @@ fn notices_text(notices: &str) -> String {
     let packages = notices.lines().take_while(|l| !l.is_empty()).count();
     let head = trf!(
         "本程序包含以下 {packages} 个第三方组件，各按其许可证使用。许可证全文在列表之后，每份之前写明适用的组件。",
-        "FinalTools contains these {packages} third-party components, each under its own license. The full license texts follow the list, each after the components it applies to."
+        "FinalTools includes these {packages} third-party components, each under its own license. The full license texts follow the list, each after the components it applies to."
     );
     format!("{head}\n\n{notices}")
 }

@@ -21,7 +21,7 @@ pub const POSITIONS: [SummonPosition; 4] =
     [SummonPosition::PointerMonitor, SummonPosition::PrimaryMonitor, SummonPosition::ForegroundWindowMonitor, SummonPosition::Remembered];
 
 /// What the store's own check refused, which the fields' checks make unreachable (5.1 step 3).
-pub const NOT_SAVED: Text = Text::new("没能保存：这个值不合要求", "Not saved: this value is not allowed");
+pub const NOT_SAVED: Text = Text::new("没能保存：这个值不合要求", "Not saved. This value isn’t allowed");
 
 /// One of 01's settings on the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +90,7 @@ pub fn retention_index(r: InputRetention) -> Option<usize> {
 /// 输入保留时间's rows, in the store's order.
 pub fn retention_label(r: InputRetention) -> &'static str {
     match r {
-        InputRetention::Immediately => tr!("立即清空", "Clear right away"),
+        InputRetention::Immediately => tr!("立即清空", "Clear immediately"),
         InputRetention::After { seconds: 30 } => tr!("30 秒", "30 seconds"),
         InputRetention::After { seconds: 60 } => tr!("1 分钟", "1 minute"),
         InputRetention::After { seconds: 300 } => tr!("5 分钟", "5 minutes"),
@@ -103,10 +103,10 @@ pub fn retention_label(r: InputRetention) -> &'static str {
 /// 呼出位置's rows (01's REQ-10).
 pub fn position_label(p: SummonPosition) -> &'static str {
     match p {
-        SummonPosition::PointerMonitor => tr!("鼠标指针所在屏幕", "Screen with the mouse pointer"),
-        SummonPosition::PrimaryMonitor => tr!("主屏幕", "Primary screen"),
-        SummonPosition::ForegroundWindowMonitor => tr!("呼出前前台窗口所在屏幕", "Screen of the window in front"),
-        SummonPosition::Remembered => tr!("上次拖放的位置", "Where it was last dragged"),
+        SummonPosition::PointerMonitor => tr!("鼠标指针所在屏幕", "Display with the pointer"),
+        SummonPosition::PrimaryMonitor => tr!("主屏幕", "Main display"),
+        SummonPosition::ForegroundWindowMonitor => tr!("呼出前前台窗口所在屏幕", "Display with the active window"),
+        SummonPosition::Remembered => tr!("上次拖放的位置", "Last position"),
     }
 }
 
@@ -212,8 +212,8 @@ pub(crate) fn quoted(text: &str) -> String {
 pub fn refusal_text(text: &str, why: BadLimit, range: &RangeInclusive<u16>) -> String {
     let allowed = trf!("请填 {}～{} 的整数", "enter a whole number from {} to {}", range.start(), range.end());
     match why {
-        BadLimit::Empty => trf!("不能为空，{allowed}", "This can't be empty; {allowed}"),
-        BadLimit::NotInteger => trf!("「{}」不是整数，{allowed}", "“{}” is not a whole number; {allowed}", quoted(text)),
+        BadLimit::Empty => trf!("不能为空，{allowed}", "Enter a value: {allowed}"),
+        BadLimit::NotInteger => trf!("「{}」不是整数，{allowed}", "“{}” isn’t a whole number; {allowed}", quoted(text)),
         BadLimit::OutOfRange => trf!("「{}」超出范围，{allowed}", "“{}” is out of range; {allowed}", quoted(text)),
     }
 }

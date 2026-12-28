@@ -248,7 +248,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                     Marked { text: alias.to_string(), marks: row.highlights.clone() }
                 } else {
                     name.marks.clone_from(&row.highlights);
-                    Marked::plain(tr!("截图与贴图", "Screenshots and pins"))
+                    Marked::plain(tr!("截图与贴图", "Screenshots & Pins"))
                 };
                 SceneLine::Action { selected, name, second: Some(second), glyph: row.extension.glyph, pinned: pinned(row.section, &row.extension.key) }
             }
@@ -360,7 +360,7 @@ mod tests {
     #[test]
     fn a_renamed_action_marks_the_matched_name_in_its_shown_label() {
         let (mut s, _) = shown_session();
-        s.replace_extensions([], Some(ft_common::lang::Text::new("系统截图工具", "Windows' screenshot tool")));
+        s.replace_extensions([], Some(ft_common::lang::Text::new("系统截图工具", "Windows screenshot tool")));
         let original = Named::Screenshot.row().display.s();
         let count = original.chars().count() as u32;
         let row = ActionRow { action: Action::Named(Named::Screenshot), section: Section::Results, matched: Some(original.into()), highlights: (0..count).collect() };

@@ -195,7 +195,7 @@ pub(super) fn write_test_state() {
                 }
                 Line::Extension(j) => {
                     let row = &v.extensions[*j];
-                    out.push_str(&trf!("action\t{:?}\t{}\t{}\t截图与贴图\n", "action\t{:?}\t{}\t{}\tScreenshots and pins\n", row.section, row.extension.display, row.extension.key.as_str()));
+                    out.push_str(&trf!("action\t{:?}\t{}\t{}\t截图与贴图\n", "action\t{:?}\t{}\t{}\tScreenshots & Pins\n", row.section, row.extension.display, row.extension.key.as_str()));
                 }
                 Line::Note(j) => out.push_str(&format!("note\tNotes\t{}\t{}\n", v.notes[*j].name, v.notes[*j].text)),
                 // 03: one line per action, the second line it shows as its target.

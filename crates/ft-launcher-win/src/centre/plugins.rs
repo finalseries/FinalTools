@@ -46,7 +46,7 @@ use super::kit::{self, Button, Event, FieldText, Id, Item, Tone};
 use super::page::PageId;
 
 /// The switch of the built-in screenshot helper, on 截图与贴图.
-pub const SHOT_SWITCH: Text = Text::new("启用截图与贴图", "Enable screenshots and pins");
+pub const SHOT_SWITCH: Text = Text::new("启用截图与贴图", "Turn on Screenshots & Pins");
 
 /// The controls' ids.
 pub mod ids {
@@ -1134,13 +1134,13 @@ fn page_items(l: &Live) -> Vec<Item> {
         fact(tr!("开发者", "Developer"), e.author.clone()),
         fact(tr!("版本", "Version"), e.version.to_string()),
         fact(tr!("大小", "Size"), text::size(e.size)),
-        installed.map_or(e.panel, |p| p.panel).then(|| Fact { name: tr!("打开方式", "How to open").into(), text: text::TYPE_IT.into(), keys, ..Fact::default() }),
-        fact(tr!("需要", "Needs"), page.needs),
+        installed.map_or(e.panel, |p| p.panel).then(|| Fact { name: tr!("打开方式", "Opens with").into(), text: text::TYPE_IT.into(), keys, ..Fact::default() }),
+        fact(tr!("需要", "Requires"), page.needs),
         fact(tr!("联网", "Network"), page.network),
         fact(tr!("后台", "Background"), running),
-        fact(tr!("费用", "Cost"), page.cost),
+        fact(tr!("费用", "Price"), page.cost),
         fact(tr!("说明", "Notes"), page.note),
-        Some(Fact { name: tr!("源代码", "Source code").into(), text: text::ON_GITHUB.into(), link: Some(ids::SOURCE), ..Fact::default() }),
+        Some(Fact { name: tr!("源代码", "Source Code").into(), text: text::ON_GITHUB.into(), link: Some(ids::SOURCE), ..Fact::default() }),
     ];
     out.push(Item::About { blocks, facts: facts.into_iter().flatten().collect() });
     out

@@ -233,19 +233,19 @@ fn a_row_shows_the_name_of_the_language_in_use() {
 #[test]
 fn a_change_of_the_language_reaches_the_actions_of_a_session() {
     let mut h = H::new(UserData::default(), &[]);
-    h.s.replace_extensions([], Some(Text::new("系统截图工具", "Windows' screenshot tool")));
+    h.s.replace_extensions([], Some(Text::new("系统截图工具", "Windows screenshot tool")));
     h.type_text("reboot");
     let shown = |h: &H| (h.s.named_display(Named::Restart).to_string(), h.s.named_display(Named::Screenshot).to_string());
     assert_eq!(shown(&h), ("重启".into(), "系统截图工具".into()));
     with(Lang::En, || {
         h.ev(Event::NotesChanged);
-        assert_eq!(shown(&h), ("Restart".into(), "Windows' screenshot tool".into()));
+        assert_eq!(shown(&h), ("Restart".into(), "Windows screenshot tool".into()));
         assert_eq!(h.named(), [(Named::Restart, Section::Results)], "the text and its results stay");
         h.type_text("restart");
         assert_eq!(h.s.view().actions[0].matched, None, "its name now");
         h.type_text("重启");
         assert_eq!(h.s.view().actions[0].matched.as_deref(), Some("重启"));
-        for name in ["系统截图工具", "Windows' screenshot tool"] {
+        for name in ["系统截图工具", "Windows screenshot tool"] {
             h.type_text(name);
             assert_eq!(h.named(), [(Named::Screenshot, Section::Results)], "{name}");
         }

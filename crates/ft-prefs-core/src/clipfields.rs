@@ -34,8 +34,8 @@ impl ClipField {
         match self {
             ClipField::MaxItems => tr!("最大条数", "Maximum items"),
             ClipField::RetentionDays => tr!("保留天数", "Days to keep"),
-            ClipField::TextLimit => tr!("单条文本上限", "Limit for one text"),
-            ClipField::ImageLimit => tr!("单张图片上限", "Limit for one image"),
+            ClipField::TextLimit => tr!("单条文本上限", "Size limit for a single text item"),
+            ClipField::ImageLimit => tr!("单张图片上限", "Size limit for a single image"),
             ClipField::ImageTotal => tr!("图片总量上限", "Total image limit"),
             ClipField::FileListLimit => tr!("文件列表项数上限", "Limit for items in a file list"),
         }
@@ -108,7 +108,7 @@ impl ClipField {
         match self {
             ClipField::MaxItems | ClipField::FileListLimit => trf!("请填 {}～{} 的整数", "enter a whole number from {} to {}", r.start(), r.end()),
             ClipField::RetentionDays => trf!("请填 {}～{} 的整数（天）", "enter a whole number of days from {} to {}", r.start(), r.end()),
-            _ => trf!("请填 {}～{}，可带单位 B、KB、MB、GB，不带单位按 MB", "enter {} to {}; B, KB, MB and GB are understood, and a number alone is in MB", size_text(*r.start()), size_text(*r.end())),
+            _ => trf!("请填 {}～{}，可带单位 B、KB、MB、GB，不带单位按 MB", "enter {} to {}; you can use B, KB, MB, or GB, and a number alone is in MB", size_text(*r.start()), size_text(*r.end())),
         }
     }
 }
@@ -197,9 +197,9 @@ pub fn parse(field: ClipField, text: &str) -> Result<u64, BadNumber> {
 pub fn refusal_text(field: ClipField, text: &str, why: BadNumber) -> String {
     let allowed = field.allowed();
     match why {
-        BadNumber::Empty => trf!("不能为空，{allowed}", "This can't be empty; {allowed}"),
-        BadNumber::NotNumber if field.is_size() => trf!("「{}」不是有效的大小，{allowed}", "“{}” is not a valid size; {allowed}", quoted(text)),
-        BadNumber::NotNumber => trf!("「{}」不是整数，{allowed}", "“{}” is not a whole number; {allowed}", quoted(text)),
+        BadNumber::Empty => trf!("不能为空，{allowed}", "This can’t be empty; {allowed}"),
+        BadNumber::NotNumber if field.is_size() => trf!("「{}」不是有效的大小，{allowed}", "“{}” isn’t a valid size; {allowed}", quoted(text)),
+        BadNumber::NotNumber => trf!("「{}」不是整数，{allowed}", "“{}” isn’t a whole number; {allowed}", quoted(text)),
         BadNumber::OutOfRange => trf!("「{}」超出范围，{allowed}", "“{}” is out of range; {allowed}", quoted(text)),
     }
 }
@@ -234,7 +234,7 @@ pub fn held(s: &ClipSettings) -> ClipSettings {
 
 /// The 默认取用动作 rows, in order.
 pub const TAKE_MODES: [(TakeMode, Text); 2] =
-    [(TakeMode::Paste, Text::new("粘贴", "Paste")), (TakeMode::CopyOnly, Text::new("仅复制", "Copy only"))];
+    [(TakeMode::Paste, Text::new("粘贴", "Paste")), (TakeMode::CopyOnly, Text::new("仅复制", "Copy Only"))];
 
 #[cfg(test)]
 mod tests {
@@ -325,7 +325,7 @@ mod tests {
     fn a_refusal_and_what_is_allowed_are_in_one_language() {
         let said = || refusal_text(ClipField::MaxItems, "x", BadNumber::NotNumber);
         assert_eq!(said(), "「x」不是整数，请填 1～10000 的整数");
-        assert_eq!(with(Lang::En, said), "“x” is not a whole number; enter a whole number from 1 to 10000");
+        assert_eq!(with(Lang::En, said), "“x” isn’t a whole number; enter a whole number from 1 to 10000");
         assert_eq!(with(Lang::En, || ClipField::MaxItems.hint()), "Enter a whole number from 1 to 10000");
         assert_eq!(ClipField::MaxItems.hint(), "请填 1～10000 的整数");
     }

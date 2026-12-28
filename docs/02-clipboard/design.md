@@ -418,7 +418,7 @@ Neutral key 0xE8, which Windows leaves unassigned. Raw files: `s5-editor-retry.t
 | Enter, editor / richedit | 20 / 20 | 20 / 20 (no paste) | 20 / 20 | 0 / 0 of 20 | 20 / 20 (no paste) | 20 / 20 |
 | Ctrl+Enter | 20 / 20 | 20 / 20 | 20 / 20 | — | 20 / 20 | — |
 | Menu "Paste" | 20 / 20 | 20 / 20 | 20 / 20 | 20 / 20 | 20 / 20 | 20 / 20 |
-| Menu "Copy only" (no paste) | 20 / 20 | 20 / 20 | 20 / 20 | 20 / 20 | 20 / 20 | 20 / 20 |
+| Menu "Copy Only" (no paste) | 20 / 20 | 20 / 20 | 20 / 20 | 20 / 20 | 20 / 20 | 20 / 20 |
 
 - Enter with Win held never reached the stand-in: no take was reported in any of the 40 runs. Windows 11 does not
   deliver Enter to a window while Win is down, so no take happens. This is the system's behaviour, not a failed
@@ -430,7 +430,7 @@ Neutral key 0xE8, which Windows leaves unassigned. Raw files: `s5-editor-retry.t
 
 Control without the neutral key:
 - Alt or Alt+Shift held, all triggers: 80 of 80 right for each target.
-- Win held, menu "Paste" and "Copy only", editor: 0 of 10 right. Each time the origin was in front 6.4 to 9.7 ms after
+- Win held, menu "Paste" and "Copy Only", editor: 0 of 10 right. Each time the origin was in front 6.4 to 9.7 ms after
   the take; then releasing Win opened the Start menu, which took the foreground, and the paste was lost.
 
 **Result.** Pass: every take that reached the window gave exactly one paste or none as expected, 840 of 840 runs over

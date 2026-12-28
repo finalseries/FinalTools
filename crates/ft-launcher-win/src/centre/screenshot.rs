@@ -52,11 +52,11 @@ struct Hooks {
 
 const READS_KEYS: Text = Text::new(
     "录屏时会读取你在其他程序里按下的键，只用来在画面上显示，不会保存或传送。",
-    "While recording, this reads the keys you press in other programs. They are only shown on the display, and never stored or sent.",
+    "While recording, this reads the keys you press in other apps. They only appear in the video and on your display, and are never stored or sent.",
 );
 const SHOWS_PASSWORDS: Text = Text::new(
     "选择“全部按键”时，输入的密码也会被录进视频。",
-    "With “All keys”, the passwords you type are in the video as well.",
+    "With “All keys” selected, passwords you type also appear in the video.",
 );
 
 /// What the page knows about the installed recognition languages.
@@ -99,13 +99,13 @@ const REGISTERED: ft_common::lang::Text = ft_common::lang::Text::new("已注册"
 pub(super) mod default_text {
     use ft_common::lang::Text;
 
-    pub const YES: Text = Text::new("Windows 的默认截图程序：FinalTools", "Default screenshot app in Windows: FinalTools");
-    pub const NO: Text = Text::new("Windows 的默认截图程序：不是 FinalTools", "Default screenshot app in Windows: not FinalTools");
+    pub const YES: Text = Text::new("Windows 的默认截图程序：FinalTools", "The default screenshot app in Windows is FinalTools");
+    pub const NO: Text = Text::new("Windows 的默认截图程序：不是 FinalTools", "The default screenshot app in Windows isn’t FinalTools");
     pub const CHOOSE: Text = Text::new("在 Windows 设置中选择…", "Choose in Windows Settings…");
-    pub const HOW: Text = Text::new("Windows 只允许由你本人更改默认程序：在打开的页面里找到 MS-SCREENCLIP，把它改为 FinalTools，再回到这里。", "Windows only lets you change default apps yourself: on the page that opens, find MS-SCREENCLIP, change it to FinalTools and come back here.");
-    pub const NOT_LISTED: Text = Text::new("这份 FinalTools 不是用安装程序安装的，Windows 的列表里没有它。请先用安装程序安装。", "This FinalTools was not installed with the installer, so it is not in Windows' list. Install it with the installer first.");
-    pub const FAILED: Text = Text::new("无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。", "Could not open Windows Settings. Open “Settings → Apps → Default apps” yourself.");
-    pub const KEY: Text = Text::new("未自行设置截图快捷键时：FinalTools 是默认截图程序则用 Alt+Shift+S，否则用 Ctrl+1。", "Until you set a screenshot shortcut yourself, it is Alt+Shift+S while FinalTools is the default screenshot app, and Ctrl+1 otherwise.");
+    pub const HOW: Text = Text::new("Windows 只允许由你本人更改默认程序：在打开的页面里找到 MS-SCREENCLIP，把它改为 FinalTools，再回到这里。", "Windows requires you to change default apps yourself. On the page that opens, find MS-SCREENCLIP, change it to FinalTools, then come back here.");
+    pub const NOT_LISTED: Text = Text::new("这份 FinalTools 不是用安装程序安装的，Windows 的列表里没有它。请先用安装程序安装。", "This copy of FinalTools wasn’t installed with the installer, so it isn’t in the Windows list. Install FinalTools with the installer first.");
+    pub const FAILED: Text = Text::new("无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。", "Windows Settings couldn’t be opened. Go to Settings › Apps › Default apps.");
+    pub const KEY: Text = Text::new("未自行设置截图快捷键时：FinalTools 是默认截图程序则用 Alt+Shift+S，否则用 Ctrl+1。", "If you haven’t set a screenshot shortcut, it’s Alt+Shift+S when FinalTools is the default screenshot app, and Ctrl+1 otherwise.");
 }
 
 /// The capture's combination is the system's own, and another program takes Windows' screenshots.
@@ -115,7 +115,7 @@ pub(super) fn held_by_system(hotkey: &str) -> String {
 
 /// The capture's own combination is one the person gave to action `i`.
 pub fn suspended(hotkey: &str, i: u8) -> String {
-    trf!("默认的 {hotkey} 已用于{0}，截图现在没有快捷键。请录制另一个，或更改{0}。", "The default {hotkey} is already used for {0}, so screenshots have no shortcut now. Record another one, or change {0}.", label(i))
+    trf!("默认的 {hotkey} 已用于{0}，截图现在没有快捷键。请录制另一个，或更改{0}。", "The default shortcut {hotkey} is already used for {0}, so there’s no screenshot shortcut right now. Record another one, or change the shortcut for {0}.", label(i))
 }
 
 pub fn install(current: fn() -> Option<View>, apply: fn(Edit) -> Result<(), String>) {
@@ -175,20 +175,20 @@ fn language_row(stored: Option<&str>, languages: &Languages) -> (Vec<String>, us
     if let Some(tag) = missing {
         selected = options.len();
         options.push(if listed {
-            trf!("{tag}（不可用）", "{tag} (not available)")
+            trf!("{tag}（不可用）", "{tag} (unavailable)")
         } else {
             tag.to_owned()
         });
     }
     let line = match languages {
         Languages::Unknown => None,
-        Languages::Paused => Some(kit::note(tr!("重新启用插件后可读取语言", "The languages can be read once the plug-in is enabled again"))),
-        Languages::Reading => Some(kit::note(tr!("正在读取可用语言…", "Reading the available languages…"))),
-        Languages::Failed => Some(kit::warn(tr!("无法读取可用语言", "Could not read the available languages"))),
+        Languages::Paused => Some(kit::note(tr!("重新启用插件后可读取语言", "To see the available languages, turn on the plug-in"))),
+        Languages::Reading => Some(kit::note(tr!("正在读取可用语言…", "Loading available languages…"))),
+        Languages::Failed => Some(kit::warn(tr!("无法读取可用语言", "The available languages couldn’t be loaded"))),
         Languages::Listed(list) if list.iter().len() == 0 => {
-            Some(kit::warn(tr!("没有可用的识别语言，请在 Windows 设置中安装", "No recognition language is available. Install one in Windows Settings")))
+            Some(kit::warn(tr!("没有可用的识别语言，请在 Windows 设置中安装", "No recognition languages are available. Install one in Windows Settings")))
         }
-        Languages::Listed(_) => missing.map(|_| kit::warn(tr!("所选语言不可用，将使用系统语言", "The chosen language is not available. The Windows language is used"))),
+        Languages::Listed(_) => missing.map(|_| kit::warn(tr!("所选语言不可用，将使用系统语言", "The selected language isn’t available, so the Windows language is used"))),
     };
     (options, selected, line)
 }
@@ -221,7 +221,7 @@ pub fn row(i: u8) -> Option<Row> {
 }
 
 pub fn label(i: u8) -> &'static str {
-    ACTIONS.get(i as usize).map_or(tr!("截图与贴图", "screenshots and pins"), |(k, _)| k.label())
+    ACTIONS.get(i as usize).map_or(tr!("截图与贴图", "Screenshots & Pins"), |(k, _)| k.label())
 }
 
 pub fn holds(hk: Hotkey) -> bool {
@@ -419,9 +419,9 @@ pub fn items(out: &mut Vec<Item>) {
     let enabled = view.enabled;
     super::plugins::shot_items(out);
     #[cfg(feature = "shot-test-actions")]
-    out.push(kit::warn(tr!("验收版本：含测试动作", "Acceptance build: contains test actions")));
+    out.push(kit::warn(tr!("验收版本：含测试动作", "Acceptance build: includes test actions")));
     if !enabled {
-        out.push(kit::note(tr!("启用后才能更改下面的设置。", "Enable it to change the settings below.")));
+        out.push(kit::note(tr!("启用后才能更改下面的设置。", "Turn this on to change the settings below.")));
     }
     let Standing { registered, chosen } = view.standing;
     out.push(kit::note(if chosen { default_text::YES.s() } else { default_text::NO.s() }));
@@ -459,9 +459,9 @@ pub fn items(out: &mut Vec<Item>) {
         let mut line = String::new();
         let mut said_below = None;
         let item = match k {
-            Key::Selection => choice(&[tr!("显示工具栏", "Show the toolbar"), tr!("复制", "Copy"), tr!("保存", "Save"), tr!("贴图", "Pin")], s.selection as usize),
+            Key::Selection => choice(&[tr!("显示工具栏", "Show toolbar"), tr!("复制", "Copy"), tr!("保存", "Save"), tr!("贴图", "Pin")], s.selection as usize),
             Key::HidePins => switch(s.hide_pins),
-            Key::SaveMode => choice(&[tr!("每次选择位置", "Ask where to save every time"), tr!("自动保存到文件夹", "Save to the folder automatically")], s.save_mode as usize),
+            Key::SaveMode => choice(&[tr!("每次选择位置", "Ask where to save each time"), tr!("自动保存到文件夹", "Automatically save to folder")], s.save_mode as usize),
             Key::Folder => {
                 buttons.push(kit::button_if(PICK, tr!("选择…", "Choose…"), enabled));
                 readout(&s.folder)
@@ -539,7 +539,7 @@ pub fn items(out: &mut Vec<Item>) {
             }
         };
         out.push(item);
-        buttons.push(kit::button_if(RESET + i as Id, tr!("恢复默认", "Restore default"), enabled));
+        buttons.push(kit::button_if(RESET + i as Id, tr!("恢复默认", "Restore Default"), enabled));
         out.push(kit::buttons(buttons));
         if let Some((_, msg)) = WARNING.with(|w| w.borrow().clone()).filter(|(key, _)| *key == k) {
             out.push(kit::warn(&msg));

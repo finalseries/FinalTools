@@ -100,12 +100,12 @@ pub enum Refusal {
 impl Refusal {
     pub fn text(self) -> &'static str {
         match self {
-            Self::TooSmall => tr!("范围太小，宽和高都至少要 64 像素", "Too small: at least 64 pixels wide and high"),
-            Self::SeveralMonitors => tr!("范围不能跨越两台屏幕", "The area can't span two screens"),
-            Self::TooLarge => tr!("范围太大，系统无法编码", "Too large for the encoder in Windows"),
-            Self::NoRoom => tr!("范围外放不下控制栏", "No room for this bar outside the area"),
-            Self::NoEncoder => tr!("这个 Windows 缺少媒体功能，无法录屏", "This Windows lacks the media features to record"),
-            Self::DiskLow => tr!("磁盘可用空间少于 500 MB", "Less than 500 MB free on the disk"),
+            Self::TooSmall => tr!("范围太小，宽和高都至少要 64 像素", "Select at least 64 × 64 pixels"),
+            Self::SeveralMonitors => tr!("范围不能跨越两台屏幕", "The area can’t span two displays"),
+            Self::TooLarge => tr!("范围太大，系统无法编码", "This area is too large to record"),
+            Self::NoRoom => tr!("范围外放不下控制栏", "Leave room outside the area for this bar"),
+            Self::NoEncoder => tr!("这个 Windows 缺少媒体功能，无法录屏", "Windows media features needed to record are missing"),
+            Self::DiskLow => tr!("磁盘可用空间少于 500 MB", "Less than 500 MB of disk space is available"),
         }
     }
 }
@@ -139,13 +139,13 @@ impl Ended {
     pub fn text(self, file: &str) -> String {
         let why = match self {
             Self::Finished => return trf!("已保存 {file}", "Saved {file}"),
-            Self::DiskLow => tr!("磁盘空间不足，录屏已停止", "Recording stopped: the disk is nearly full"),
-            Self::FileFull => tr!("文件已达磁盘格式的上限，录屏已停止", "Recording stopped: the file is as large as this disk allows"),
-            Self::Write => tr!("无法继续写入文件，录屏已停止", "Recording stopped: the file could not be written any further"),
-            Self::Displays => tr!("屏幕设置已改变，录屏已停止", "Recording stopped: the screen settings changed"),
-            Self::Capture => tr!("无法继续读取屏幕，录屏已停止", "Recording stopped: the screen could not be read any further"),
+            Self::DiskLow => tr!("磁盘空间不足，录屏已停止", "Recording stopped because the disk is almost full"),
+            Self::FileFull => tr!("文件已达磁盘格式的上限，录屏已停止", "Recording stopped because the file reached this disk’s size limit"),
+            Self::Write => tr!("无法继续写入文件，录屏已停止", "Recording stopped because the file couldn’t be written"),
+            Self::Displays => tr!("屏幕设置已改变，录屏已停止", "Recording stopped because the display settings changed"),
+            Self::Capture => tr!("无法继续读取屏幕，录屏已停止", "Recording stopped because the screen couldn’t be captured"),
         };
-        trf!("{why}。已录的部分：{file}", "{why}. Kept so far: {file}")
+        trf!("{why}。已录的部分：{file}", "{why}. The video so far is in {file}")
     }
 }
 
@@ -153,9 +153,9 @@ impl Ended {
 /// the last of them.
 pub fn left_text(file: &str, count: usize) -> String {
     if count > 1 {
-        return trf!("有 {count} 次录屏没有正常结束，已录的部分都在，最近的是 {file}", "{count} recordings did not end normally. What was recorded is kept, last {file}");
+        return trf!("有 {count} 次录屏没有正常结束，已录的部分都在，最近的是 {file}", "{count} recordings ended unexpectedly. What was recorded is kept. The latest is {file}");
     }
-    trf!("上次录屏没有正常结束，已录的部分：{file}", "The last recording did not end normally. Kept so far: {file}")
+    trf!("上次录屏没有正常结束，已录的部分：{file}", "The last recording ended unexpectedly. The video so far is in {file}")
 }
 
 /// The time of the film: that of the clock, without the pauses.

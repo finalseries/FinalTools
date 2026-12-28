@@ -12,7 +12,7 @@ const RESTART_AFTER: [Duration; 3] = [Duration::from_secs(1), Duration::from_sec
 /// One that ran this long before a crash starts the count anew.
 const RAN_WELL: Duration = Duration::from_secs(10 * 60);
 /// It crashed once more than that.
-pub const LEFT_STOPPED: Text = Text::new("多次意外退出，已停止运行。再次打开它会重新启动", "It quit unexpectedly several times and was stopped. Opening it again restarts it");
+pub const LEFT_STOPPED: Text = Text::new("多次意外退出，已停止运行。再次打开它会重新启动", "It quit unexpectedly several times and was stopped. Open it to start it again");
 
 pub(super) struct Background {
     list: Vec<Resident>,

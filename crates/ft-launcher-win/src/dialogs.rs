@@ -219,7 +219,7 @@ pub fn track_menu_entries(owner: HWND, entries: &[MenuEntry], at: POINT) -> Menu
 
 /// The system file or folder dialog, owned by the launcher window.
 pub fn pick_path(owner: HWND, folder: bool) -> Option<String> {
-    pick(owner, folder, if folder { tr!("添加文件夹", "Add a folder") } else { tr!("添加文件", "Add files") })
+    pick(owner, folder, if folder { tr!("添加文件夹", "Add Folder") } else { tr!("添加文件", "Add Files") })
 }
 
 /// [`pick_path`] for a folder that something goes to; `title` says what.
@@ -310,7 +310,7 @@ pub fn pick_files(owner: HWND, title: &str, shows: Option<(&str, &str)>) -> Pick
             let _ = d.SetTitle(&HSTRING::from(title));
             if let Some((name, patterns)) = shows {
                 let (name, patterns) = (HSTRING::from(name), HSTRING::from(patterns));
-                let all = COMDLG_FILTERSPEC { pszName: ft_common::wtr!("所有文件", "All files"), pszSpec: w!("*.*") };
+                let all = COMDLG_FILTERSPEC { pszName: ft_common::wtr!("所有文件", "All Files"), pszSpec: w!("*.*") };
                 let _ = d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(patterns.as_ptr()) }, all]);
             }
             d.Show(Some(owner)).ok()?;
@@ -420,7 +420,7 @@ pub fn ask_alias(owner: HWND, name: &str, dpi: u32, font: HFONT, detach_input_me
         let prompt = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             &HSTRING::from(PROMPT_CLASS),
-            ft_common::wtr!("添加别名", "Add alias"),
+            ft_common::wtr!("添加别名", "Add Alias"),
             WS_POPUP | WS_BORDER,
             owner_rect.left,
             owner_rect.top + px(56),
@@ -435,7 +435,7 @@ pub fn ask_alias(owner: HWND, name: &str, dpi: u32, font: HFONT, detach_input_me
         // Destroys the prompt and its children on every way out, early ones included.
         let _prompt_guard = DestroyOnDrop(prompt);
         let _open = OpenPrompt::set(prompt);
-        let label = HSTRING::from(trf!("为「{name}」添加别名（Enter 确认，Esc 取消）", "Add an alias for “{name}” (Enter to confirm, Esc to cancel)"));
+        let label = HSTRING::from(trf!("为「{name}」添加别名（Enter 确认，Esc 取消）", "Add an alias for “{name}”. Press Enter to add it, or Esc to cancel."));
         let label_w = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), &label, WS_CHILD | WS_VISIBLE, px(12), px(10), w - px(24), px(28), Some(prompt), None, Some(instance), None).ok();
         let edit = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -500,8 +500,8 @@ const ID_PINNED_TOO: usize = 3;
 /// cleared. `Some(pinned_too)` when confirmed.
 pub fn ask_clear(owner: HWND, scope: &str, dpi: u32, font: HFONT) -> Option<bool> {
     // 400 wide, so the Chinese sentence (18 characters of the 20 DIP font, 360 DIP) stands on the label's one line.
-    let label = trf!("{scope}？置顶的条目默认保留。", "{scope}? Pinned items are kept unless you choose otherwise.");
-    ask(tr!("清空剪贴板历史", "Clear clipboard history"), &label, Some(tr!("同时移除置顶项", "Also remove pinned items")), tr!("清空", "Clear"), owner, dpi, font)
+    let label = trf!("{scope}？置顶的条目默认保留。", "{scope}? Pinned items are kept unless you choose to remove them.");
+    ask(tr!("清空剪贴板历史", "Clear Clipboard History"), &label, Some(tr!("同时移除置顶项", "Also remove pinned items")), tr!("清空", "Clear"), owner, dpi, font)
 }
 
 /// 04-preferences' confirm step (SAFE-404, REQ-429, REQ-432): `text`, then `ok` and 取消, 取消 the default and
@@ -1155,8 +1155,8 @@ mod ask_tests {
             let of = |label: &str, check: bool, ok: &str| places(label, check, ok, px(400), dpi, font);
             let short = of("Clear?", true, "Clear");
             assert_eq!((short.label_h, short.check_y, short.ok_w, short.h), (px(28), px(48), px(88), px(156)));
-            let long = "Clear all of the clipboard history? Pinned items are kept unless you choose otherwise.";
-            let wrapped = of(long, true, "Delete permanently");
+            let long = "Clear all of the clipboard history? Pinned items are kept unless you choose to remove them.";
+            let wrapped = of(long, true, "Delete Permanently");
             assert!(wrapped.label_h >= label_height(long, px(376), font) && wrapped.label_h > px(28));
             assert!(wrapped.check_y >= px(12) + wrapped.label_h && wrapped.check_y + px(28) <= wrapped.h - px(52), "the check box is between the label and the buttons");
             assert!(wrapped.ok_w > px(150) && px(108) + wrapped.ok_w <= px(400), "{}", wrapped.ok_w);

@@ -36,7 +36,7 @@ fn replacing_results_retains_builtin_identity_and_aliases() {
     let mut s = session();
     let key = EntryKey::for_named(Named::Screenshot);
     s.handle(3, Event::TextChanged("截图".into()));
-    s.replace_extensions([capture()], Some(Text::new("系统截图工具", "Windows' screenshot tool")));
+    s.replace_extensions([capture()], Some(Text::new("系统截图工具", "Windows screenshot tool")));
     assert_eq!(s.named_display(Named::Screenshot), "系统截图工具");
     assert_eq!(s.target_label(&key).unwrap().0, "系统截图工具");
     assert_eq!(s.view().extensions[0].extension.display, "FinalTools 截图");
