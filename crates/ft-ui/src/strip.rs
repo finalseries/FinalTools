@@ -32,6 +32,16 @@ use crate::blocks::{glyph, one_line, Event, Local, Quiet, Scene};
 use crate::slide::Slides;
 pub(crate) use cue::finds;
 pub(crate) use glide::{glides, Glide};
+
+/// The colour of words that are not sung yet.
+pub(crate) fn unsung(t: &Theme) -> Hsla {
+    if t.high_contrast {
+        t.secondary.into()
+    } else {
+        Hsla::from(t.text).opacity(0.36)
+    }
+}
+
 pub use card::{card_height, Says, CARD_WIDTH};
 use ft_plugin_core::blocks::{Click, STEPS};
 pub use list::{list_height, LIST_WIDTH};
@@ -369,7 +379,7 @@ impl StripWindow {
         let went = self.glides[1];
         let line = |text: &SharedString, glide| {
             let line = match glide {
-                Some(glide) => div().child(glides(text.clone(), glide)),
+                Some(glide) => div().child(glides(text.clone(), glide, unsung(t))),
                 None => one_line(text.clone()),
             };
             line.absolute().left_0().w_full().h(px(LINE)).line_height(px(LINE)).text_size(px(12.5)).text_color(t.text)
@@ -431,7 +441,7 @@ impl Render for StripWindow {
             let to = tree.lines.get(sung).map_or(tree.progress.map_or(0, |p| p.of), |l| l.at);
             let held = self.slides.held("").is_some();
             let moves = !held && tree.progress.is_some_and(|p| p.moves);
-            self.follows.glide((tree.lines[k].at, to), at, held, moves, still, now)
+            self.follows.glide((tree.lines[k].at, to), at, held, moves, still, now).with(&tree.lines[k].sung)
         });
         let (mut quiet, mut words) = (None, None);
         if legacy && strip.quiet {
@@ -449,7 +459,10 @@ impl Render for StripWindow {
             }
             let goes = !still && self.turned.is_some_and(|then| now.saturating_duration_since(then) < CHANGE);
             let (n, now, was) = self.line.clone();
-            let all = cue::Words { n, now, was, goes, next: says(Some(due)).into(), glide: glide.unwrap_or_default(), went: self.glides[1].unwrap_or_default() };
+            // What this line means is more use than the one after it.
+            let under = due.checked_sub(1).map(|k| strip.lines[k].under.trim()).filter(|u| !u.is_empty());
+            let next = under.map_or_else(|| says(Some(due)), String::from).into();
+            let all = cue::Words { n, now, was, goes, next, glide: glide.unwrap_or_default(), went: self.glides[1].unwrap_or_default() };
             quiet = Some(Quiet { over, seen: self.cue.others(k), room: all.room(window), slot: self.cue.slot.clone() });
             words = Some((all, k));
         }

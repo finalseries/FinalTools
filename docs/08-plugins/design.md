@@ -178,12 +178,15 @@ characters on one line. Where they stand: `panel.md`, section 5.
 `detail` beside it; `text`, the second line, with `note`, a word before it. `progress`, `{ at, of, moves, seeks }` in milliseconds: the
 host counts on from `at` by its own clock while it `moves`, draws a bar when there is an end (`of`), and lets the person move it when it
 `seeks`. `lines`, up to 1,000 of `{ at, text }`, take the place of `text` from their moment of the progress on, so the words of a song are
-sent once and not line by line; an empty one gives the place back. `buttons`, up to 5 of `{ id, icon, label, strong, enabled }`; `icon` is one of
+sent once and not line by line; an empty one gives the place back. A line may also have `sung`, `[[ms, letters], …]`: so many of its
+characters are sung so many milliseconds after its `at`, evenly from one mark to the next, both rising, up to 20,000 marks in all; and
+`under`, what it means in the person's language. The part that is sung then has the full colour and the rest is faint. An older host
+ignores both. `buttons`, up to 5 of `{ id, icon, label, strong, enabled }`; `icon` is one of
 the host's (`play`, `pause`, `stop`, `previous`, `next`, `close`, `check`, `add`; another is a dot). `choice`,
 `{ label, title, items }`: a capsule that opens a list of up to 64 of `{ id, title, detail, on, amount, buttons }`, where `amount` is
 `{ value, text }` in 1,000 steps and there are up to 2 buttons `{ id, label }`. With `quiet: true` the buttons and the capsule are there
 only while the pointer is on the strip, with the amount of the item that is `on` where that is one alone. Until then the label stands
-beside `detail`, and on the right the line that is due, large, over the next one; it slides under the title as the pointer comes, and
+beside `detail`, and on the right the line that is due, large, over what it means (`under`) or else the next one; it slides under the title as the pointer comes, and
 goes back from wherever it is. The picture opens the panel. An older host draws the plain strip, buttons and all. A text has up to 200 characters on one line, a label or note 32. What
 the person did comes back as `strip` (`native.md`, section 3): `pressed { button }`, `sought { at }`, `item_pressed { item, button }`,
 `item_set { item, value, done }`, which is told while the amount is dragged too. Only what the last strip offers is told, and an older
@@ -208,7 +211,7 @@ chooses the plug-in and a toggle is local. Keep each control's identity stable a
 | `image`, `text` | An `index` cropped to cover the box. Single-line `text` with ellipsis and `style` of `title`, `strong`, `body`, `secondary`, `quiet`, `small` or `badge`. |
 | `icon`, `capsule` | An `icon` as above, also `mute`, `volume`, `minus`, `down`, `expand`, with optional `strong`, `disabled` and `mask` (picture index, only alpha is used). A capsule takes `text`. |
 | `slider` | `id`, `value` in 0–1000, optional `neutral`, `muted` and `wheel` (step, 0 disables). Sends `item_set` with that id as `item` and `done` on release. |
-| `progress`, `lines` | A bar with optional `remaining` or `times` (elapsed and total). One cue or, with `three`, the neighbouring cues too. The cue that is due, where it is longer than its place, goes along it in the time until the next one and fades at the edges that hide some of it; the host does that by itself. `fallback` is a node for an empty interval. A seekable clock sends `sought` on release or a cue click. A change to `of` cancels a seek in progress and leaves other controls alone. |
+| `progress`, `lines` | A bar with optional `remaining` or `times` (elapsed and total). One cue or, with `three`, the neighbouring cues too. The cue that is due, where it is longer than its place, goes along it in the time until the next one and fades at the edges that hide some of it; the host does that by itself. With `sung` it follows the words in place of the time. With `three` and lines that have an `under`, the cue that is due is on top, what it means under it, and the next cue under that. `fallback` is a node for an empty interval. A seekable clock sends `sought` on release or a cue click. A change to `of` cancels a seek in progress and leaves other controls alone. |
 | `hover`, `view` | Two alternative nodes. The first chooses `idle` or `over` for the whole surface. A view has a `key`, `closed`, `open` and `reset_ms` after leaving. A `down` icon in a toggle points right while its view is open. Put sizing on the alternatives. |
 
 The host clamps height to 40–128. Limits are 1,024 nodes including alternate branches, depth 16 counting the root,

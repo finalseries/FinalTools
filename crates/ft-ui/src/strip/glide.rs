@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use gpui::{canvas, point, prelude::*, px, ContentMask, Hsla, Pixels, SharedString, TextAlign, TextRun, Window};
+use gpui::{canvas, Bounds, point, prelude::*, px, ContentMask, Hsla, Pixels, SharedString, TextAlign, TextRun, Window};
 
 /// The parts of the time it is sung in at which it sets off, and at which its end is there.
 const STARTS: f32 = 0.2;
@@ -23,6 +23,19 @@ pub(crate) struct Glide {
     moves: bool,
     /// Windows shows no animations: it goes by pieces, one after another.
     still: bool,
+    /// How many of its letters are sung, where that is known, and whether more will be.
+    sung: Option<(f32, bool)>,
+}
+
+/// How many letters are sung after `gone` milliseconds, and whether that is all: evenly from mark to mark, or without
+/// animations a word at a time, as it begins.
+fn sung(marks: &[(u32, u16)], gone: f32, still: bool) -> Option<(f32, bool)> {
+    let last = marks.last()?;
+    let next = marks.partition_point(|m| m.0 as f32 <= gone);
+    let Some(to) = marks.get(next) else { return Some((last.1.into(), true)) };
+    let Some(from) = next.checked_sub(1).map(|n| marks[n]) else { return Some((0., false)) };
+    let part = if still { 1. } else { (gone - from.0 as f32) / (to.0 - from.0) as f32 };
+    Some((f32::from(from.1) + f32::from(to.1 - from.1) * part, false))
 }
 
 impl Glide {
@@ -31,8 +44,17 @@ impl Glide {
         Glide { moves: false, ..self }
     }
 
-    /// How far a line of so many ems, `over` wider than its place of `room`, has gone.
-    fn shift(self, ems: f32, over: f32, room: f32) -> f32 {
+    /// With what is known of when its words are sung.
+    pub fn with(self, marks: &[(u32, u16)]) -> Glide {
+        Glide { sung: sung(marks, self.gone, self.still), ..self }
+    }
+
+    /// How far a line of so many ems, `over` wider than its place of `room`, has gone. What is sung is in the middle of it, where
+    /// that is known (`till`).
+    fn shift(self, ems: f32, over: f32, room: f32, till: Option<f32>) -> f32 {
+        if let Some(till) = till {
+            return (till - room / 2.).clamp(0., over);
+        }
         let part = self.gone / self.lasts.min(ems * EM).max(1.);
         if self.still {
             // What fades at one edge is clear in the next piece.
@@ -67,7 +89,7 @@ impl Follows {
         let goes_on = self.seen.is_some() && self.from == from && !sought && (gone - told).abs() < SLACK;
         self.gone = if goes_on { gone } else { told };
         (self.from, self.told, self.seen, self.moves) = (from, told, Some(now), moves);
-        Glide { gone: self.gone, lasts: to.saturating_sub(from) as f32, moves, still }
+        Glide { gone: self.gone, lasts: to.saturating_sub(from) as f32, moves, still, sung: None }
     }
 }
 
@@ -77,8 +99,16 @@ fn seen(x: f32, room: f32, before: f32, after: f32) -> f32 {
     edge(x, before) * edge(room - x, after)
 }
 
-/// The line in the font around it, as wide and high as its parent.
-pub(crate) fn glides(text: SharedString, glide: Glide) -> impl IntoElement {
+/// Where so many letters of a line end.
+fn end_of(text: &str, letters: f32, x: impl Fn(usize) -> Pixels) -> f32 {
+    let at = |n: usize| f32::from(x(text.char_indices().nth(n).map_or(text.len(), |c| c.0)));
+    let whole = letters as usize;
+    let from = at(whole);
+    from + (at(whole + 1) - from) * letters.fract()
+}
+
+/// The line in the font around it, as wide and high as its parent. What of it is not sung yet has the colour `rest`.
+pub(crate) fn glides(text: SharedString, glide: Glide, rest: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |b, _, window, cx| {
@@ -86,31 +116,43 @@ pub(crate) fn glides(text: SharedString, glide: Glide) -> impl IntoElement {
             let font = style.font_size.to_pixels(window.rem_size());
             let run = style.to_run(text.len());
             let shape = |runs: &[TextRun], window: &Window| window.text_system().shape_line(text.clone(), font, runs, None);
-            let mut line = shape(std::slice::from_ref(&run), window);
+            let line = shape(std::slice::from_ref(&run), window);
             let (wide, room) = (f32::from(line.width()), f32::from(b.size.width));
             let over = wide - room;
-            let mut gone = 0.;
-            if over > 0.5 {
-                gone = glide.shift(wide / f32::from(font), over, room);
-                if glide.moves && gone < over {
-                    window.request_animation_frame();
+            let till = glide.sung.map(|(letters, _)| end_of(&text, letters, |i| line.x_for_index(i)));
+            let long = over > 0.5;
+            let gone = if long { glide.shift(wide / f32::from(font), over, room, till) } else { 0. };
+            let more = glide.sung.map_or(long && gone < over, |(_, all)| !all);
+            if glide.moves && more {
+                window.request_animation_frame();
+            }
+            let coloured = |full: Hsla, window: &Window| {
+                if !long {
+                    return shape(&[TextRun { color: full, ..run.clone() }], window);
                 }
                 let mut runs: Vec<TextRun> = Vec::new();
                 for (i, c) in text.char_indices() {
                     let end = i + c.len_utf8();
                     let middle = f32::from(line.x_for_index(i) + line.x_for_index(end)) / 2.;
-                    let color: Hsla = run.color.opacity(seen(middle - gone, room, gone, over - gone));
+                    let color = full.opacity(seen(middle - gone, room, gone, over - gone));
                     match runs.last_mut().filter(|r| r.color == color) {
                         Some(same) => same.len += c.len_utf8(),
                         None => runs.push(TextRun { len: c.len_utf8(), color, ..run.clone() }),
                     }
                 }
-                line = shape(&runs, window);
+                shape(&runs, window)
+            };
+            let at = point(b.left() - px(gone), b.top());
+            // To where it is sung in the one colour, from there on in the other.
+            let edge = till.map_or(b.right(), |till| (at.x + px(till)).clamp(b.left(), b.right()));
+            for (bounds, colour) in [(Bounds::from_corners(b.origin, point(edge, b.bottom())), run.color), (Bounds::from_corners(point(edge, b.top()), b.bottom_right()), rest)] {
+                if bounds.size.width > px(0.) {
+                    let line = coloured(colour, window);
+                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        let _ = line.paint(at, b.size.height, TextAlign::Left, None::<Pixels>, window, cx);
+                    });
+                }
             }
-            window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
-                let at = point(b.left() - px(gone), b.top());
-                let _ = line.paint(at, b.size.height, TextAlign::Left, None::<Pixels>, window, cx);
-            });
         },
     )
     .size_full()
@@ -124,7 +166,7 @@ mod tests {
 
     #[test]
     fn a_line_goes_along_while_it_is_sung() {
-        let shift = |gone, lasts| Glide { gone, lasts, moves: true, still: false }.shift(20., 100., 200.);
+        let shift = |gone, lasts| Glide { gone, lasts, moves: true, still: false, sung: None }.shift(20., 100., 200., None);
         assert_eq!([0., 800., 2_000., 3_200., 4_000.].map(|gone| shift(gone, 4_000.)), [0., 0., 50., 100., 100.]);
         // A rest of half a minute follows it: 20 ems are sung in 5 seconds.
         assert_eq!((shift(4_000., 30_000.), shift(0., 0.)), (100., 0.));
@@ -133,7 +175,7 @@ mod tests {
     /// Of 900 in a place of 300 the middle is seen too.
     #[test]
     fn without_animations_it_goes_by_pieces_that_leave_nothing_out() {
-        let mut at: Vec<f32> = (0..=100).map(|k| Glide { gone: k as f32 * 40., lasts: 4_000., moves: true, still: true }.shift(60., 600., 300.)).collect();
+        let mut at: Vec<f32> = (0..=100).map(|k| Glide { gone: k as f32 * 40., lasts: 4_000., moves: true, still: true, sung: None }.shift(60., 600., 300., None)).collect();
         at.dedup();
         assert!(at.len() == 4 && at[0] == 0. && at[3] == 600., "{at:?}");
         assert!(at.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] <= 300. - 2. * FADE), "{at:?}");
@@ -154,6 +196,21 @@ mod tests {
         assert_eq!(gone(line, 4_000, true, 9_100), 3_000., "a seek");
         assert_eq!(gone((5_000, 9_000), 5_020, true, 10_100), 20., "the next line");
         assert_eq!(follows.glide((5_000, 9_000), 5_300, true, false, false, start + Duration::from_millis(10_150)).gone, 300., "held");
+    }
+
+    #[test]
+    fn the_words_are_sung_from_mark_to_mark() {
+        let marks = [(100, 0), (300, 4), (500, 4), (900, 6)];
+        let at = |gone, still| sung(&marks, gone, still).unwrap();
+        assert_eq!([0., 100., 200., 400., 700., 900., 5_000.].map(|gone| at(gone, false)), [(0., false), (0., false), (2., false), (4., false), (5., false), (6., true), (6., true)]);
+        assert_eq!([50., 100., 600.].map(|gone| at(gone, true).0), [0., 4., 6.]);
+        assert_eq!(sung(&[(300, 1), (300, 2)], 300., false), Some((2., true)));
+        assert_eq!(sung(&[], 5., false), None);
+        // Two letters and a half, of which the third is twice as wide.
+        let x = |i: usize| px([0., 10., 10., 10., 20., 40.][i]);
+        assert_eq!([0., 2.5, 3., 9.].map(|n| end_of("a一c", n, x)), [0., 30., 40., 40.]);
+        let line = Glide::default().with(&marks);
+        assert_eq!([50., 250., 900.].map(|till| line.shift(9., 300., 200., Some(till))), [0., 150., 300.]);
     }
 
     #[test]
