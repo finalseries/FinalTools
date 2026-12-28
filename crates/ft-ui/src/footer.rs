@@ -2,13 +2,16 @@
 //! launcher's mark, or the open plug-in's icon and name. At its right end what Enter does, and what opens the menu of all
 //! that can be done, each with its keys. The same bar is under the results and under every plug-in's panel.
 
+use std::time::Duration;
+
 use ft_common::placement::LAUNCHER_SURFACE;
 use gpui::{
-    div, img, prelude::*, px, AnyElement, App, ClickEvent, Div, ElementId, Hsla, ImageSource,
-    SharedString, Stateful, Window,
+    canvas, div, img, prelude::*, px, Animation, AnimationExt, AnyElement, App, ClickEvent, Div,
+    ElementId, FontWeight, Hsla, ImageSource, SharedString, Stateful, Window,
 };
 
 use crate::bar::MARGIN;
+use crate::centre::sign::{self, Lines, Told};
 use crate::glass;
 use crate::picture::Picture;
 use crate::theme::Theme;
@@ -33,6 +36,49 @@ const ICON: f32 = 18.0;
 const MARK: (f32, f32) = (15.0, 9.0);
 const MARK_LINE: f32 = 2.0;
 const MARK_GAP: f32 = 4.0;
+/// What there is of an update, after the mark: an outline like a key's, which stays while what is in it changes.
+const RENEWAL: f32 = 24.0;
+const RENEWAL_WIDEST: f32 = 300.0;
+const RENEWAL_FONT: f32 = 12.0;
+/// How far it is from the mark.
+const RENEWAL_OFF: f32 = 2.0;
+/// The sign in it, and the weight of its ring on the signs' grid.
+const SIGN: f32 = 14.0;
+const RING: f32 = 6.4;
+const RING_WEIGHT: f32 = 2.2;
+/// How much of the ring goes round while nobody knows how long it takes, in degrees.
+const TURNS: f32 = 90.0;
+/// How long the words that it is in stay, in seconds, and how long they take to go.
+pub const TELLS: f32 = 7.0;
+pub(crate) const FADES: f32 = 0.24;
+/// When the check is drawn, from its beginning to its end; how long the ring around it goes out, and how far.
+const CHECKS: (f32, f32) = (0.14, 0.38);
+const GOES_OUT: f32 = 0.65;
+const OUT: f32 = 6.0;
+
+/// What the bar says of an update of the program or of its plug-ins.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Renewal {
+    /// There is one, and a press brings it in: `verb` is what the press does, `what` is what there is.
+    Offer { verb: String, what: String, restarts: bool },
+    /// It is being brought in. `part` is how much is done, from 0 to 1; `None` while nobody knows.
+    Under { says: String, part: Option<f32> },
+    /// The one the person asked for is in, and the window says so for this many seconds already.
+    Done { says: String, at: f32 },
+    /// The one the person asked for did not come in; a press tries it again, while there is a `verb` for that. `why` comes up under a
+    /// resting pointer.
+    Failed { says: String, verb: Option<String>, why: String },
+}
+
+/// How soon the bar looks again: how much is here, for a ring that fills without steps, and whether a failure was said for
+/// long enough. The rest is told when it changes ([`Renewal::Done`] goes with the window's own effect).
+pub(crate) fn pace(r: &Renewal) -> Option<Duration> {
+    match r {
+        Renewal::Under { part: Some(_), .. } => Some(Duration::from_millis(40)),
+        Renewal::Under { part: None, .. } | Renewal::Failed { .. } => Some(Duration::from_millis(400)),
+        Renewal::Offer { .. } | Renewal::Done { .. } => None,
+    }
+}
 
 /// What the bar shows.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -47,6 +93,10 @@ pub struct Footer {
     pub back: bool,
     /// Keys and what they do, after what the window is showing.
     pub says: Option<(String, String)>,
+    /// What there is of an update.
+    pub renewal: Option<Renewal>,
+    /// What a press on it asks for, in the host's own terms: the press brings it back, so that the host does what was drawn.
+    pub asks: u64,
 }
 
 /// `keys` as caps, `Ctrl+Enter` as two.
@@ -187,6 +237,150 @@ fn mark(footer: &Footer, t: &Theme, scale: f32, clicked: impl Fn() + 'static) ->
         )
 }
 
+/// Lines of the signs' grid, on a square of [`SIGN`] units.
+fn lines(all: Vec<(Lines, f32, Hsla)>) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            for (lines, weight, colour) in all {
+                sign::stroke(lines, weight, bounds.origin, SIGN, colour, window);
+            }
+        },
+    )
+    .flex_none()
+    .size(px(SIGN))
+}
+
+/// The ring, of which `part` is filled from its top.
+fn ring(part: f32, t: &Theme) -> impl IntoElement {
+    let track = (vec![sign::arc(RING, 0.0, 360.0)], RING_WEIGHT, t.blank);
+    let here = 360.0 * part.clamp(0.0, 1.0);
+    let filled = (here > 0.0).then(|| (vec![sign::arc(RING, -90.0, here)], RING_WEIGHT, t.selected_background.into()));
+    lines(std::iter::once(track).chain(filled).collect())
+}
+
+/// A part of the ring that goes round, or all of it where the system animates nothing.
+fn turning(t: &Theme, still: bool) -> AnyElement {
+    if still {
+        return div().flex_none().opacity(0.55).child(ring(1.0, t)).into_any_element();
+    }
+    let t = *t;
+    div()
+        .flex_none()
+        .with_animation("ft-renewal-turns", Animation::new(sign::TURN).repeat().with_max_fps(60.0), move |d, gone| {
+            let part = (vec![sign::arc(RING, gone * 360.0 - 90.0, TURNS)], RING_WEIGHT, t.selected_background.into());
+            d.child(lines(vec![(vec![sign::arc(RING, 0.0, 360.0)], RING_WEIGHT, t.blank), part]))
+        })
+        .into_any_element()
+}
+
+/// The first `part` of a check mark's length.
+fn check(part: f32) -> Lines {
+    let [a, b, c] = [(4.7f32, 8.3f32), (7.1, 10.7), (11.5, 5.7)];
+    let (short, long) = ((b.0 - a.0).hypot(b.1 - a.1), (c.0 - b.0).hypot(c.1 - b.1));
+    let gone = part.clamp(0.0, 1.0) * (short + long);
+    let on = |from: (f32, f32), to: (f32, f32), k: f32| (from.0 + (to.0 - from.0) * k, from.1 + (to.1 - from.1) * k);
+    if gone <= 0.0 {
+        vec![]
+    } else if gone < short {
+        vec![vec![a, on(a, b, gone / short)]]
+    } else {
+        vec![vec![a, b, on(b, c, (gone - short) / long)]]
+    }
+}
+
+/// What there is of an update. Only an offer, and one that failed, takes a press.
+fn renewal(r: &Renewal, t: &Theme, still: bool, clicked: impl Fn() + 'static) -> Stateful<Div> {
+    // Nothing moves under high contrast either.
+    let still = still || t.high_contrast;
+    let accent = Hsla::from(t.selected_background);
+    let mark = Hsla::from(t.mark);
+    let words = |s: &str| {
+        div()
+            .min_w_0()
+            .overflow_hidden()
+            .text_ellipsis()
+            .child(SharedString::from(s.to_string()))
+    };
+    let strong = |s: &str| {
+        div()
+            .flex_none()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(mark)
+            .child(SharedString::from(s.to_string()))
+    };
+    let edge = |much: f32| if t.high_contrast { t.edge } else { accent.opacity(much) };
+    let theme = *t;
+    let shape = div()
+        .id("ft-footer-renewal")
+        .debug_selector(|| "ft-footer-renewal".into())
+        .relative()
+        .min_w_0()
+        .max_w(px(RENEWAL_WIDEST))
+        .h(px(RENEWAL))
+        .pl(px(6.0))
+        .pr(px(10.0))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .rounded_full()
+        .border_1()
+        .border_color(t.line)
+        .text_size(px(RENEWAL_FONT))
+        .text_color(t.text)
+        .whitespace_nowrap();
+    let pressed = move |d: Stateful<Div>| {
+        d.cursor_pointer()
+            .hover(move |s| {
+                let s = glass::lit(s, &theme, theme.hover);
+                if theme.high_contrast { s } else { s.border_color(accent.opacity(0.75)) }
+            })
+            .active(|s| s.opacity(0.78))
+            .on_click(move |_, _, _| clicked())
+    };
+    match r {
+        Renewal::Offer { verb, what, restarts } => {
+            let sign = if *restarts {
+                [0.0, 180.0].into_iter().flat_map(sign::arrow_round).collect()
+            } else {
+                vec![sign::arc(RING, 0.0, 360.0), vec![(8.0, 4.9), (8.0, 10.9)], vec![(5.6, 8.7), (8.0, 11.1), (10.4, 8.7)]]
+            };
+            pressed(shape)
+                .border_color(edge(0.45))
+                .child(lines(vec![(sign, sign::WEIGHT, mark)]))
+                .child(strong(verb))
+                .child(words(what).text_color(t.secondary))
+        }
+        Renewal::Under { says, part } => shape
+            .child(part.map_or_else(|| turning(t, still), |part| ring(part, t).into_any_element()))
+            .child(words(says))
+            .children(part.map(|part| div().flex_none().text_color(t.secondary).child(format!("{}%", (part.clamp(0.0, 1.0) * 100.0) as u8)))),
+        Renewal::Done { says, at } => {
+            let drawn = if still { 1.0 } else { (at - CHECKS.0) / (CHECKS.1 - CHECKS.0) };
+            let out = (at / GOES_OUT).clamp(0.0, 1.0);
+            let far = OUT * (1.0 - (1.0 - out).powi(3)) + 1.0;
+            let around = (out < 1.0 && !still).then(|| {
+                div().absolute().left(px(-far)).right(px(-far)).top(px(-far)).bottom(px(-far)).rounded_full().border(px(1.5)).border_color(accent.opacity(0.55 * (1.0 - out)))
+            });
+            shape
+                .border_color(edge(0.55))
+                .opacity(if still { 1.0 } else { ((TELLS - at) / FADES).clamp(0.0, 1.0) })
+                .child(div().flex_none().size(px(SIGN)).rounded_full().bg(accent).child(lines(vec![(check(drawn), 1.9, t.selected_text.into())])))
+                .child(words(says).font_weight(FontWeight::MEDIUM))
+                .children(around)
+        }
+        Renewal::Failed { says, verb, why } => {
+            let sign = vec![sign::arc(RING, 0.0, 360.0), vec![(8.0, 4.7), (8.0, 8.7)], vec![(8.0, 11.2), (8.0, 11.3)]];
+            (if verb.is_some() { pressed(shape) } else { shape })
+                .border_color(t.warning)
+                .child(Told(SharedString::from(why.clone())))
+                .child(lines(vec![(sign, sign::WEIGHT, t.warning.into())]))
+                .child(words(says))
+                .children(verb.as_deref().map(strong))
+        }
+    }
+}
+
 /// The bar, `right` at its right end. `radius`: of the window's corners.
 pub(crate) fn draw(
     footer: &Footer,
@@ -194,7 +388,8 @@ pub(crate) fn draw(
     t: &Theme,
     scale: f32,
     radius: f32,
-    menu: impl Fn() + 'static,
+    still: bool,
+    (menu, renew): (impl Fn() + 'static, impl Fn() + 'static),
 ) -> Div {
     div()
         .debug_selector(|| "ft-footer".into())
@@ -209,7 +404,16 @@ pub(crate) fn draw(
         .rounded_b(px(radius))
         .when(!t.high_contrast, |d| d.bg(t.raised))
         .child(glass::hairline(t, 0.0).top_0())
-        .child(mark(footer, t, scale, menu))
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(RENEWAL_OFF))
+                .child(mark(footer, t, scale, menu))
+                // An offer leaves the room to what the window has to say.
+                .children(footer.renewal.as_ref().filter(|r| footer.says.is_none() || !matches!(r, Renewal::Offer { .. })).map(|r| renewal(r, t, still, renew))),
+        )
         .children(footer.says.as_ref().map(|(keys, does)| part("ft-footer-says", does, keys, t.secondary.into(), t, None::<fn(&ClickEvent, &mut Window, &mut App)>)))
         .child(div().flex_1())
         .child(

@@ -92,6 +92,8 @@ pub enum Handover {
 pub const FOR_SUMMON: usize = 0;
 /// Take a capture.
 pub const FOR_CAPTURE: usize = 1;
+/// Say that the update the person asked for is in: this start's own, never a second one's.
+pub const FOR_UPDATED: usize = 2;
 
 /// The mutex by its name: ours, or `None` when another process has it.
 fn claim(name: &HSTRING) -> windows::core::Result<Option<Instance>> {

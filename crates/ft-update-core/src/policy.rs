@@ -182,6 +182,28 @@ pub struct Status {
     pub page: Option<Option<Version>>,
 }
 
+/// What the input window's bar has of the update (立即更新).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bar<'a> {
+    /// A check is under way: nothing is offered meanwhile.
+    Checking,
+    /// 立即更新 installs this one, at once where its file is here, else after its download.
+    Offer { release: &'a Release, file: Has },
+    /// The person asked for it, and it is on its way.
+    Fetching(&'a Release),
+    /// The installer closes FinalTools and starts it again.
+    Restarting,
+}
+
+/// How much there is of the file of a release that is offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Has {
+    Nothing,
+    /// It is being fetched unasked.
+    Part,
+    All,
+}
+
 /// The last failure of a download or an install, shown until the next step forward.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trouble {
@@ -429,7 +451,8 @@ impl Updater {
         steps
     }
 
-    /// 重新启动以更新: the downloaded file is installed now; a found release is downloaded and then installed.
+    /// 重新启动以更新, or 立即更新: the downloaded file is installed now; a found release is downloaded and then installed, and
+    /// one that is on its way unasked is the person's from here on.
     pub fn install_asked(&mut self, now: u64) -> Vec<Step> {
         if self.place != Place::Installed {
             return Vec::new();
@@ -439,6 +462,12 @@ impl Updater {
                 self.trouble = None;
                 self.phase = Phase::Downloading { release: r.clone(), manual: true };
                 vec![Step::Download(r), Step::Refresh]
+            }
+            Phase::Downloading { release, manual: false } => {
+                // It began on its own, and is counted as such should it be cut (rule 4).
+                self.tries_for(release.version).downloads += 1;
+                self.phase = Phase::Downloading { release, manual: true };
+                vec![Step::Refresh]
             }
             Phase::Ready { release, file } => {
                 self.trouble = None;
@@ -616,6 +645,25 @@ impl Updater {
         }
     }
 
+    /// What the input window's bar shows of it: a release that can be installed here, and what became of a press on it.
+    pub fn bar(&self) -> Option<Bar<'_>> {
+        match &self.phase {
+            _ if self.place != Place::Installed => None,
+            Phase::Checking { .. } => Some(Bar::Checking),
+            Phase::Found(r) => Some(Bar::Offer { release: r, file: Has::Nothing }),
+            Phase::Downloading { release: r, manual: false } => Some(Bar::Offer { release: r, file: Has::Part }),
+            Phase::Ready { release: r, .. } => Some(Bar::Offer { release: r, file: Has::All }),
+            Phase::Downloading { release: r, manual: true } => Some(Bar::Fetching(r)),
+            Phase::Installing { .. } => Some(Bar::Restarting),
+            Phase::Idle => None,
+        }
+    }
+
+    /// The last download or install did not come to anything; [`Updater::status`] says why.
+    pub fn failed(&self) -> bool {
+        self.trouble.is_some()
+    }
+
     /// What the 关于 page shows now.
     pub fn status(&self, now: u64) -> Status {
         if self.place == Place::Development {
@@ -632,7 +680,7 @@ impl Updater {
                 let mut s = text::found(&r.version) + gap();
                 if !installed {
                     s.push_str(text::NOT_INSTALLED.s());
-                } else if self.automatic() {
+                } else if self.automatic() && self.downloads_of(r.version) < MAX_DOWNLOAD_ATTEMPTS {
                     s.push_str(text::AUTO_SOON.s());
                 } else {
                     s.push_str(text::CLICK_TO_INSTALL.s());
@@ -1147,6 +1195,50 @@ mod tests {
         assert_eq!(u.status(T0 + 5).line, "正在安装 0.1.1，FinalTools 将重新启动。");
         assert_eq!(u.install_started(T0 + 6, true), vec![Step::Refresh]);
         assert_eq!(u.phase(), &Phase::Installing { release: release("0.1.1"), file: file(), since: T0 + 6 });
+    }
+
+    #[test]
+    fn a_press_while_it_is_fetched_unasked_makes_it_the_persons() {
+        let mut u = fresh(Place::Installed);
+        assert_eq!(u.bar(), None, "nothing is known yet");
+        u.tick(T0, 0);
+        assert_eq!(u.bar(), Some(Bar::Checking));
+        u.checked(T0 + 1, CheckOutcome::Found(release("0.1.1")));
+        assert_eq!(u.bar(), Some(Bar::Offer { release: &release("0.1.1"), file: Has::Part }));
+        assert_eq!(u.install_asked(T0 + 2), vec![Step::Refresh], "not fetched twice");
+        assert_eq!(u.bar(), Some(Bar::Fetching(&release("0.1.1"))));
+        assert_eq!(u.downloaded(T0 + 3, Ok(file())), vec![Step::Save, Step::Install(release("0.1.1"), file()), Step::Refresh]);
+        assert_eq!((u.bar(), u.failed()), (Some(Bar::Restarting), false));
+        u.install_started(T0 + 4, false);
+        assert_eq!((u.bar(), u.failed()), (Some(Bar::Offer { release: &release("0.1.1"), file: Has::All }), true), "it can be tried again");
+    }
+
+    #[test]
+    fn one_that_was_taken_over_and_cut_still_counts_as_one_of_its_own() {
+        let mut u = fresh(Place::Installed);
+        u.tick(T0, 0);
+        u.checked(T0, CheckOutcome::Found(release("0.1.1")));
+        let mut now = T0;
+        for n in 1..=MAX_DOWNLOAD_ATTEMPTS {
+            u.install_asked(now);
+            assert_eq!(u.downloaded(now, Err(DownloadFailure::Fetch)), vec![Step::Refresh]);
+            now += HOUR;
+            let again = u.auto_download(Some(now));
+            assert_eq!(!again.is_empty(), n < MAX_DOWNLOAD_ATTEMPTS, "after {n}");
+        }
+        assert_eq!(u.bar(), Some(Bar::Offer { release: &release("0.1.1"), file: Has::Nothing }), "the button stays");
+        assert!(u.status(now).line.contains(text::INSTALL.s()), "and nothing is said to come on its own");
+    }
+
+    #[test]
+    fn the_bar_offers_nothing_to_a_copy_that_cannot_install_it() {
+        for place in [Place::Elsewhere, Place::Development] {
+            let mut u = fresh(place);
+            u.tick(T0, 0);
+            assert_eq!(u.bar(), None, "{place:?}: plug-ins need not wait for its check");
+            u.checked(T0, CheckOutcome::Found(release("0.1.1")));
+            assert_eq!(u.bar(), None, "{place:?}");
+        }
     }
 
     #[test]

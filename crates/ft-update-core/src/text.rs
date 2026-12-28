@@ -66,6 +66,20 @@ pub fn installing(v: &Version) -> String {
     trf!("正在安装 {v}，FinalTools 将重新启动。", "Installing {v}. FinalTools will restart.")
 }
 
+/// The input window's bar: what a press does, for plug-ins alone and with a new version, and after one that failed.
+pub const UPDATE: Text = Text::new("更新", "Update");
+pub const UPDATE_RESTARTS: Text = Text::new("更新并重启", "Update and restart");
+pub const AGAIN: Text = Text::new("重试", "Try again");
+/// The same bar while it goes on, and when it did not.
+pub const FETCHING: Text = Text::new("下载更新", "Downloading update");
+pub const RESTARTING: Text = Text::new("正在重启…", "Restarting…");
+pub const FAILED: Text = Text::new("更新失败", "Update failed");
+
+/// Said in the bar once the new version runs, when the person asked for it.
+pub fn updated_to(v: &str) -> String {
+    trf!("已更新到 {v}", "Updated to {v}")
+}
+
 /// The tray notice when a new version is found and only told about (a copy that cannot install it).
 pub fn notice(v: &Version) -> String {
     trf!("FinalTools 有新版本 {v}，可在设置的「关于」页查看。", "FinalTools {v} is available. See the “About” page of Settings.")

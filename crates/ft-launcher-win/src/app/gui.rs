@@ -98,7 +98,12 @@ impl InputHost for Host {
         // SAFETY: a plain query on our window.
         let dpi = unsafe { GetDpiForWindow(input) }.max(96);
         let timed = SUMMON.with(|s| s.get()).map(|(n, _, _)| n);
-        match with(|a| input_scene(a, height_px, dpi)) {
+        let drawn = |a: &mut App| {
+            let mut scene = input_scene(a, height_px, dpi);
+            renew::draw(a, &mut scene);
+            scene
+        };
+        match with(drawn) {
             Some(mut scene) => {
                 scene.shown.showing = timed;
                 // Here for every scene, a plug-in's panel too: the person's own switch, 动画效果 in Windows' settings.
@@ -317,8 +322,24 @@ pub(super) fn put(to: RECT) {
     PLACING.with(|p| p.set(None));
 }
 
-/// Shows the window and gives it the foreground and the keyboard: the summon's own step (REQ-01). The time from the
-/// summon's message to the first frame on screen is logged.
+thread_local! {
+    static QUIET: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Does `summon` so that the window it shows leaves the foreground and the keyboard where they are: it comes up by itself,
+/// and the person may be typing elsewhere.
+pub(super) fn quietly(summon: impl FnOnce()) {
+    QUIET.with(|q| q.set(true));
+    summon();
+    QUIET.with(|q| q.set(false));
+}
+
+pub(super) fn is_quiet() -> bool {
+    QUIET.with(Cell::get)
+}
+
+/// Shows the window and gives it the foreground and the keyboard: the summon's own step (REQ-01), unless it comes up
+/// [`quietly`]. The time from the summon's message to the first frame on screen is logged.
 pub(super) fn show() {
     let h = handles();
     let n = SUMMONS.with(|c| {
@@ -327,13 +348,16 @@ pub(super) fn show() {
     });
     let taken = TAKEN.with(|t| t.take()).unwrap_or_else(Instant::now);
     SUMMON.with(|s| s.set(Some((n, message_time(), taken))));
+    if !is_quiet() {
+        renew::called();
+    }
     if let Some(i) = input() {
         i.comes_up();
     }
     // SAFETY: showing and activating our own window; no borrow is held.
     unsafe {
-        let _ = ShowWindow(h.input, SW_SHOW);
-        let front = SetForegroundWindow(h.input).as_bool();
+        let _ = ShowWindow(h.input, if is_quiet() { SW_SHOWNOACTIVATE } else { SW_SHOW });
+        let front = !is_quiet() && SetForegroundWindow(h.input).as_bool();
         // The history's window, when this is the other half of a switch (REQ-255).
         if IsWindowVisible(h.history).as_bool() {
             let _ = ShowWindow(h.history, SW_HIDE);
@@ -889,6 +913,7 @@ fn on_event(event: InputEvent, at: u32) {
             }
         }
         InputEvent::FooterMenu => footer_menu(),
+        InputEvent::RenewClicked(asks) => renew::pressed(asks),
         // As Enter would, on what is selected now.
         InputEvent::FooterEnter => {
             if !panel_open {

@@ -158,6 +158,7 @@ impl Shown {
 pub use crate::centre::Travel;
 
 mod cards;
+mod fresh;
 
 /// Everything one frame draws below and beside the input box.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -193,6 +194,8 @@ pub struct Scene {
     pub covered: bool,
     /// The window is on its way to another size: what is under the row is drawn at the size it ends with, and comes up.
     pub travel: Option<Travel>,
+    /// An update the person asked for is in: how long ago the window first showed that, in seconds.
+    pub fresh: Option<f32>,
 }
 
 /// A key the window hands to the host instead of the input box.
@@ -257,6 +260,9 @@ pub enum InputEvent {
     LogoClicked,
     /// A click on the left end of the bar at the bottom: the window's menu, or the open plug-in's.
     FooterMenu,
+    /// A click on 立即更新, in that bar.
+    /// With [`Footer::asks`] as it was drawn.
+    RenewClicked(u64),
     /// A click on what Enter does, in that bar.
     FooterEnter,
     /// Ctrl+K with no panel drawn, or a click on what says so in the bar: the selected line's menu.
@@ -1431,7 +1437,8 @@ impl Render for InputWindow {
             (None, Some(says), _) => Some(bar::hint(&t, "", &says, None, spare.max(0.0))),
             (None, None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref(), widest.min(spare).max(0.0))),
         };
-        let moving = gauges.iter().filter_map(|g| glow::pace(g.glow, scene.still)).chain(scene.panel.as_ref().and_then(|p| glows(&p.tree.root, scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.sound_pace(scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.talk_pace(scene.still))).min();
+        let moving = gauges.iter().filter_map(|g| glow::pace(g.glow, scene.still)).chain(scene.panel.as_ref().and_then(|p| glows(&p.tree.root, scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.sound_pace(scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.talk_pace(scene.still)));
+        let moving = moving.chain(scene.fresh.map(|at| fresh::pace(at, scene.still || t.high_contrast))).chain(scene.footer.renewal.as_ref().and_then(footer::pace)).min();
         if moving == Some(std::time::Duration::ZERO) {
             window.request_animation_frame();
         } else if let Some(after) = moving {
@@ -1604,7 +1611,9 @@ impl Render for InputWindow {
         });
         let footer_host = self.host.clone();
         let radius = glass::window_radius(self.shared.rounded.get());
-        let bottom = footer::draw(&scene.footer, right, &t, scale, radius, move || footer_host.event(InputEvent::FooterMenu))
+        let renew_host = self.host.clone();
+        let asks = scene.footer.asks;
+        let bottom = footer::draw(&scene.footer, right, &t, scale, radius, scene.still, (move || footer_host.event(InputEvent::FooterMenu), move || renew_host.event(InputEvent::RenewClicked(asks))))
             // A press on the bar beside the panel's open menu closes that and does nothing else.
             .children(menu_open.then(|| self.panel.beside_menu(cx)).flatten());
 
@@ -1623,6 +1632,7 @@ impl Render for InputWindow {
                 this.panel.touch();
             }))
             .child(glass::ground(&ground))
+            .children(scene.fresh.and_then(|at| fresh::under(at, scene.still, &ground, radius)))
             .children(sky.map(|sky| div().absolute().top_0().left_0().size_full().opacity(comes).child(sky)))
             .child(mouse)
             .child(input_row)
@@ -1658,6 +1668,7 @@ impl Render for InputWindow {
             // The window's edge is drawn over the picture and takes no room: the input row and the lines are where
             // 01's placement puts them, whole.
             .child(glass::rim(&t, radius))
+            .children(scene.fresh.and_then(|at| fresh::over(at, scene.still, &ground, radius)))
     }
 }
 
@@ -2602,6 +2613,7 @@ mod tests {
                 pin_look: PinLook::default(),
                 footer: Footer { plugin: Some(("插件".into(), None)), back: true, ..Footer::default() },
                 travel: self.travel.get(),
+                fresh: None,
             }
         }
 
@@ -4747,6 +4759,27 @@ mod tests {
         host.1.borrow_mut().clear();
         cx.simulate_keystrokes(window, "ctrl-k");
         assert_eq!(*host.1.borrow(), [InputEvent::MoreMenu]);
+        // An update stands beside the mark, and takes a press only while it is offered.
+        let mark = |cx: &mut TestAppContext, id: &'static str| gpui::VisualTestContext::from_window(window, cx).debug_bounds(id);
+        assert!(mark(cx, "ft-footer-renewal").is_none());
+        for (renewal, told) in [
+            (footer::Renewal::Offer { verb: "更新并重启".into(), what: "0.14.0 + 2 个插件".into(), restarts: true }, vec![InputEvent::RenewClicked(7)]),
+            (footer::Renewal::Failed { says: "更新失败".into(), verb: Some("重试".into()), why: "下载失败".into() }, vec![InputEvent::RenewClicked(7)]),
+            (footer::Renewal::Failed { says: "更新失败".into(), verb: None, why: "下载失败".into() }, vec![]),
+            (footer::Renewal::Under { says: "正在重启…".into(), part: None }, vec![]),
+            (footer::Renewal::Under { says: "下载更新".into(), part: Some(0.4) }, vec![]),
+            (footer::Renewal::Done { says: "已更新到 0.14.0".into(), at: 0.2 }, vec![]),
+        ] {
+            host.0.borrow_mut().footer.renewal = Some(renewal);
+            host.0.borrow_mut().footer.asks = 7;
+            redraw(cx, &view, window);
+            let (menu, at) = (mark(cx, "ft-footer-menu").unwrap(), mark(cx, "ft-footer-renewal").unwrap());
+            assert!(at.left() >= menu.right() && at.right() <= mark(cx, "ft-footer-enter").unwrap().left(), "{menu:?} {at:?}");
+            host.1.borrow_mut().clear();
+            gpui::VisualTestContext::from_window(window, cx).simulate_click(at.center(), Modifiers::none());
+            let heard: Vec<_> = host.1.borrow().iter().filter(|e| !matches!(e, InputEvent::LeftDown { .. } | InputEvent::LeftUp { .. })).cloned().collect();
+            assert_eq!(heard, told);
+        }
         host.0.borrow_mut().footer = Footer { plugin: Some(("插件".into(), None)), back: true, ..Footer::default() };
         redraw(cx, &view, window);
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);

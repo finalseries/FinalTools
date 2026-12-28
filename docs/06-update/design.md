@@ -99,7 +99,7 @@ publishes. `specs/` is unchanged.
    (新版本 … 已下载) and 关于 says 等待闲置或退出时自动安装。点击「重新启动以更新」立即安装。 With automatic installation off,
    only the button installs. At exit a transfer under way is stopped (a flag the thread reads before every chunk, two
    seconds' grace) and the partial file removed.
-7. The install. 重新启动以更新: the installer starts with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+7. The install. 重新启动以更新, or 立即更新 in the input window: the installer starts with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
    /LOG=<data>\updates\install.log`; it closes FinalTools itself (its `[Code]` posts `WM_CLOSE`) and starts the new
    version at its end (decision 15). An installer that has not closed the program within 3 minutes counts as failed,
    关于 says so, and the file waits. 退出 (the tray) with automatic installation on uses the same command line plus
@@ -113,11 +113,48 @@ publishes. `specs/` is unchanged.
    installer is started once either message was seen: the file stays in `update.json` as `pending` and the next
    start installs it before anything else (step 1), then the new version starts. No Run or RunOnce value is written
    for that; `src/gate.rs`'s tripwire still allows startup writes in `autostart.rs` alone.
-9. The window after it. When the person started the install (重新启动以更新), `update-show.txt`
+9. The window after it. When the person started the install (重新启动以更新, 立即更新), `update-show.txt`
    in the data folder names the version and the time before the installer starts. The new version removes the file at its
    start, whatever it says, and shows the input window if it names this version and is at most 15 minutes old. An install
    on its own (idle, at exit, at the next start) writes no file, and nothing comes up.
 10. Every change of the record is written to `update.json` whole (a temporary file renamed over it).
+
+## In the input window
+
+立即更新 (2026-12-28, the owner's; `app/renew.rs`, drawn by `ft-ui`'s `footer.rs`) stands in the bar at the bottom of the
+input window, right of the mark, while there is an update that a press can bring in: a release the policy has found, is
+fetching unasked or holds ready in an installed copy (`Updater::bar`), or plug-ins that 全部更新 would update
+(`docs/08-plugins/store.md`, section 5). It says 更新 for plug-ins alone and 更新并重启 where the program is among it, and beside
+that what there is: the version, how many plug-ins, or both. It is not there while a check (in an installed copy) or a step of the store is under way,
+in a confirm step, under a plug-in's panel, or while the bar has something else to say. A plug-in whose update the person
+confirms on its own (one that starts to run all the time or does more with a service, or a folder put there by hand) does not
+bring it up.
+
+One press brings in all of it. The plug-ins go first, as with 全部更新, and need no restart. Then the program, as with
+重新启动以更新: fetched if it is not here, checked, installed, and started again. A release that was on its way unasked is not
+fetched twice: the person's press takes it over (`Updater::install_asked`), and it is installed as soon as it is here; if it is
+cut it still counts as one of the three tries on their own (rule 4). The program is updated only where the button named that very
+version, and the same goes for each plug-in: what is found meanwhile is offered afterwards, and 重试 asks for no more than the first
+press did. The rules above hold: the button is one more place to give
+the answer rule 1 asks for.
+
+The look (the owner's choice of the same day) is one outline, like that of a key in the bar, which stays while what is in it
+changes: a sign, then a ring, then a check. One ring fills over all that the press brings in, by bytes: the packages as they
+come and the program's `.part` file. It goes only forwards and takes a third of a second at least. While the program restarts it
+turns. What comes to nothing is said there too, for six seconds, 更新失败 with why under a resting pointer, and a press tries
+again, except while a check or a step of the store is under way; where the window is not up, or something goes on or did come in, a notice says it.
+
+Once it is in, the input window says so: 已更新到 0.14.0, or the plug-in's name and version, or how many, for seven seconds from the
+first frame that shows it. The check is drawn, a light runs along the bar's edge and the window's edge shines in the accent, once,
+for a second and a half, over no text (`input_window/fresh.rs`). Where Windows is told not to animate, and under high contrast,
+only the edge shines. For the program that is the window the new version shows at its start (step 9 above), so also after
+重新启动以更新. After plug-ins the window comes up if it is hidden.
+
+A window that comes up by itself does not take the foreground or the keyboard, for the person may be typing elsewhere, and takes
+in nothing that was copied. It goes again when its words are gone, unless the person has clicked it, called it or moved the pointer
+onto it. It does not come up where a summon would be refused (a full-screen program), or while the history or a question of ours
+is up; then the next showing within ten minutes tells it. An update that came in on its own, or 全部更新 pressed on the pages, shows
+none of this.
 
 ## The signature
 

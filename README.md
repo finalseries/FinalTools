@@ -85,7 +85,7 @@ If you choose to sign in, FinalTools also connects to yohaneowo.com. You sign in
 A plug-in you install is a program of its own and can connect wherever it wants. One made to run in the background starts with FinalTools; you can turn that off, or end it, under Plug-ins → Installed.
 
 An installed copy downloads a new version in the background and verifies it against a signed manifest. It installs when the computer has been idle for five minutes with no FinalTools window open, or when you exit.
-To decide yourself, turn off "Install updates automatically (when idle or on exit)" and use "Restart to update" under Settings → About. The full rules are in the [update design][update-design] and the [store design][store-design].
+To decide yourself, turn off "Install updates automatically (when idle or on exit)" and use "Restart to update" under Settings → About, or the update button at the bottom left of the search window. That button also updates your plug-ins. The full rules are in the [update design][update-design] and the [store design][store-design].
 
 ## Build from source
 

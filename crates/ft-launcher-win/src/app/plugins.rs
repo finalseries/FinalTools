@@ -46,8 +46,8 @@
 //! plug-in repository's releases alone ([`ft_plugin_store::RELEASES`]; a test build may be pointed at a loopback
 //! server of the test's own).
 //!
-//! When it connects: only when the store page is opened, 刷新 or 检查插件更新 is pressed, or 安装 or 更新 is pressed, and
-//! only while 允许连接插件商店 is on. A development build (03's gate, as the update module places it) and a build
+//! When it connects: only when the store page is opened, 刷新 or 检查插件更新 is pressed, or 安装 or 更新 is pressed
+//! (立即更新 in the input window among them), and only while 允许连接插件商店 is on. A development build (03's gate, as the update module places it) and a build
 //! without the public key never connect and say so. Nothing is fetched on a clock. Leaving the 插件 pages stops an
 //! index fetch under way; turning 允许连接插件商店 off stops any step under way, the index or a package. Either way no
 //! request (and no further hop of a redirect) is sent after the stop, and what the step brought is dropped: nothing
@@ -64,7 +64,7 @@ use ft_common::{tr, trf};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -7539,8 +7539,13 @@ fn may_follow(target: &str, releases: &str) -> bool {
 
 /// One `GET` of the store through the update module's WinHTTP, redirects checked hop by hop, stopped by `stop`.
 fn guarded_get(url: &str, agent: &str, limit: usize, releases: &str, stop: &AtomicBool) -> Result<Response, FetchError> {
+    counted_get(url, agent, limit, releases, stop, &|_| ())
+}
+
+/// [`guarded_get`], with `came` told how many bytes each piece adds.
+fn counted_get(url: &str, agent: &str, limit: usize, releases: &str, stop: &AtomicBool, came: &dyn Fn(usize)) -> Result<Response, FetchError> {
     let allow = |u: &str| may_follow(u, releases);
-    http::get_guarded(url, agent, limit, &http::Redirects { allow: &allow, max: index::MAX_REDIRECTS }, stop)
+    http::get_counted(url, agent, limit, &http::Redirects { allow: &allow, max: index::MAX_REDIRECTS }, stop, came)
 }
 
 /// The picture `image` fetched, its size and SHA-256 the index's, and decoded: a screenshot, or an icon.
@@ -8400,9 +8405,11 @@ fn withdraw(id: &str) -> bool {
     gone
 }
 
-/// The pages follow the state, and a test build writes it.
+/// The pages and the input window's bar follow the state, and a test build writes it.
 fn changed() {
     settings::plugins_changed();
+    #[cfg(not(test))]
+    super::gui::refresh();
     super::write_test_state();
 }
 
@@ -8494,7 +8501,7 @@ fn start_index() {
 /// The package of the index entry `id` at `version` (the one the page showed and the person agreed to) on a thread of
 /// its own; installed when it comes back verified. An index that lists another version now is not installed from.
 fn start_install(id: &str, version: Version) {
-    let Some((entry, releases, agent, mailbox, cancel, stop, hwnd)) = with_live(|l| {
+    let Some((entry, ahead, releases, agent, mailbox, cancel, stop, hwnd)) = with_live(|l| {
         if let Err(why) = may_connect(l) {
             l.say_of(id, false, why);
             return None;
@@ -8514,15 +8521,21 @@ fn start_install(id: &str, version: Version) {
         let releases = l.releases.clone()?;
         l.job = Some(Job::Install { id: entry.id.clone(), name: entry.name.clone() });
         l.outcome = None;
-        Some((entry, releases, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), new_stop(l), l.hwnd))
+        let ahead = l.together.ahead(&entry);
+        Some((entry, ahead, releases, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), new_stop(l), l.hwnd))
     })
     .flatten() else {
         return;
     };
     log(&format!("plugins: fetching {} {} ({} bytes)", entry.id, entry.version, entry.size));
     spawn("ft-plugins-package", move || {
-        let get = |url: &str, limit: usize| guarded_get(url, &agent, limit, &releases, &stop);
-        let result = fetch_package(&get, &entry).map(Box::new);
+        let result = match ahead {
+            Some(ahead) => ahead.take(&entry),
+            None => {
+                let get = |url: &str, limit: usize| guarded_get(url, &agent, limit, &releases, &stop);
+                fetch_package(&get, &entry).map(Box::new)
+            }
+        };
         deliver(&mailbox, &cancel, hwnd, Arrived::Package(entry.id.clone(), result));
     });
 }
@@ -8665,7 +8678,9 @@ pub(super) fn leave() {
 pub(super) fn stop() {
     let Some((cancel, job_stop, workers)) = with_live(|l| {
         l.pictures.stop();
-        (l.cancel.clone(), l.job_stop.clone(), l.worker.take().into_iter().chain(l.pictures.workers.drain(..)).collect::<Vec<_>>())
+        l.together.stop();
+        let workers = l.worker.take().into_iter().chain(l.pictures.workers.drain(..)).chain(l.together.workers()).collect::<Vec<_>>();
+        (l.cancel.clone(), l.job_stop.clone(), workers)
     }) else {
         return;
     };
@@ -8787,6 +8802,37 @@ pub(super) fn current() -> Option<PluginsNow> {
     Some(now)
 }
 
+/// The updates 立即更新 in the input window's bar brings in, by id: those of 全部更新, while a step can begin. Asked for with
+/// every frame, also with one drawn while the state is in use: that one does without.
+pub(super) fn offered() -> Vec<(String, Version)> {
+    LIVE.with(|l| {
+        let l = l.try_borrow().ok()?;
+        let l = l.as_ref().filter(|l| !l.wanted.busy() && may_connect(l).is_ok())?;
+        Some(together::updates(l).into_iter().map(|e| (e.id.clone(), e.version)).collect())
+    })
+    .unwrap_or_default()
+}
+
+/// 全部更新 for these alone.
+pub(super) fn update_these(these: &[(String, Version)]) {
+    together::start(Some(these));
+}
+
+/// Whether a step of the store is under way, or those chosen in the installer are still to come.
+pub(super) fn stepping() -> bool {
+    LIVE.with(|l| l.try_borrow().is_ok_and(|l| l.as_ref().is_some_and(|l| l.job.is_some() || l.wanted.busy())))
+}
+
+/// How far 全部更新 is.
+pub(super) fn under_way() -> Option<super::renew::Plugins> {
+    LIVE.with(|l| l.try_borrow().ok()?.as_ref()?.together.under_way())
+}
+
+/// The last step's own words.
+pub(super) fn said() -> String {
+    with_live(|l| l.said()).unwrap_or_default()
+}
+
 /// The pages: one act. The answer is the values after it; a step that goes to the network reports later.
 pub(super) fn act(a: PluginsAct) -> PluginsNow {
     match a {
@@ -8805,7 +8851,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
         PluginsAct::Source(id) => show_source(&id),
         PluginsAct::Install { id, version } => start_install(&id, version),
-        PluginsAct::UpdateAll => together::start(),
+        PluginsAct::UpdateAll => together::start(None),
         PluginsAct::Want(id) => {
             with_live(|l| {
                 if !l.wanted.busy() {
