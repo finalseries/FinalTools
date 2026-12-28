@@ -4,6 +4,7 @@
 
 mod card;
 mod cue;
+mod glide;
 mod list;
 
 use ft_common::tr;
@@ -30,6 +31,7 @@ use crate::blocks::clock;
 use crate::blocks::{glyph, one_line, Event, Local, Quiet, Scene};
 use crate::slide::Slides;
 pub(crate) use cue::finds;
+pub(crate) use glide::{glides, Glide};
 pub use card::{card_height, Says, CARD_WIDTH};
 use ft_plugin_core::blocks::{Click, STEPS};
 pub use list::{list_height, LIST_WIDTH};
@@ -251,6 +253,10 @@ pub struct StripWindow {
     turned: Option<Instant>,
     /// Where the line that is due stands on a quiet strip.
     cue: cue::Cue,
+    /// How far that line has gone along its place.
+    follows: glide::Follows,
+    /// How that line was drawn last, and the one before it.
+    glides: [Option<Glide>; 2],
     /// The button under the pointer: what it does is said as it is called now.
     over: Option<SharedString>,
     /// When it is drawn next by itself, and the timer until then. A sooner one takes its place, and that ends it.
@@ -281,6 +287,8 @@ impl StripWindow {
             line: Default::default(),
             turned: None,
             cue: Default::default(),
+            follows: Default::default(),
+            glides: Default::default(),
             over: None,
             due: None,
             about: Default::default(),
@@ -311,12 +319,14 @@ impl StripWindow {
     }
 
     /// Another line has come to where this one was.
-    fn turn_line(&mut self, text: SharedString) {
+    fn turn_line(&mut self, text: SharedString, glide: Option<Glide>) {
         if self.line.1 != text {
             let was = std::mem::replace(&mut self.line.1, text);
             self.line.0 += 1;
             self.line.2 = Some(was).filter(|w| !w.is_empty());
+            self.glides[1] = self.glides[0].map(Glide::stopped);
         }
+        self.glides[0] = glide;
     }
 
     /// Draws once more in a moment. A hidden window is not drawn, so nothing goes on there.
@@ -354,22 +364,27 @@ impl StripWindow {
     }
 
     /// The second line, which changes by going up.
-    fn second(&mut self, text: SharedString, still: bool, t: &Theme) -> AnyElement {
-        self.turn_line(text);
-        let line = |text: &SharedString| {
-            one_line(text.clone()).absolute().left_0().w_full().h(px(LINE)).line_height(px(LINE)).text_size(px(12.5)).text_color(t.text)
+    fn second(&mut self, text: SharedString, glide: Option<Glide>, still: bool, t: &Theme) -> AnyElement {
+        self.turn_line(text, glide);
+        let went = self.glides[1];
+        let line = |text: &SharedString, glide| {
+            let line = match glide {
+                Some(glide) => div().child(glides(text.clone(), glide)),
+                None => one_line(text.clone()),
+            };
+            line.absolute().left_0().w_full().h(px(LINE)).line_height(px(LINE)).text_size(px(12.5)).text_color(t.text)
         };
         let (n, now, was) = &self.line;
         let all = div().debug_selector(|| "ft-strip-line".into()).relative().flex_1().min_w_0().h(px(LINE)).overflow_hidden();
         if still || *n <= 1 {
-            return all.child(line(now).top_0()).into_any_element();
+            return all.child(line(now, glide).top_0()).into_any_element();
         }
         let change = || Animation::new(CHANGE).with_easing(ease_out_quint());
         let goes = was
             .as_ref()
-            .map(|was| line(was).with_animation(("ft-strip-goes", *n), change(), |d, k| d.top(px(-COMES_FROM * k)).opacity(1.0 - k)));
+            .map(|was| line(was, went).with_animation(("ft-strip-goes", *n), change(), |d, k| d.top(px(-COMES_FROM * k)).opacity(1.0 - k)));
         all.children(goes)
-            .child(line(now).with_animation(("ft-strip-comes", *n), change(), |d, k| d.top(px(COMES_FROM * (1.0 - k))).opacity(k)))
+            .child(line(now, glide).with_animation(("ft-strip-comes", *n), change(), |d, k| d.top(px(COMES_FROM * (1.0 - k))).opacity(k)))
             .into_any_element()
     }
 }
@@ -391,6 +406,7 @@ impl Render for StripWindow {
             self.reset_layout(window);
             self.about = about.clone();
             self.sought = None;
+            self.follows = Default::default();
         }
         let strip = &shown.strip;
         let legacy = strip.layout.is_none();
@@ -410,6 +426,13 @@ impl Render for StripWindow {
         let at = self.at(&shown, now);
         let reset = self.local.expire(tree, now, self.slides.dragging());
         let still = self.host.still();
+        let sung = tree.lines.partition_point(|l| l.at <= at);
+        let glide = sung.checked_sub(1).map(|k| {
+            let to = tree.lines.get(sung).map_or(tree.progress.map_or(0, |p| p.of), |l| l.at);
+            let held = self.slides.held("").is_some();
+            let moves = !held && tree.progress.is_some_and(|p| p.moves);
+            self.follows.glide((tree.lines[k].at, to), at, held, moves, still, now)
+        });
         let (mut quiet, mut words) = (None, None);
         if legacy && strip.quiet {
             let over = self.local.over(&self.slides, self.host.list_open());
@@ -420,13 +443,13 @@ impl Render for StripWindow {
             let due = strip.lines.partition_point(|l| l.at <= at);
             let says = |k: Option<usize>| k.and_then(|k| strip.lines.get(k)).map_or("", |l| l.text.trim()).to_string();
             let turn = self.line.0;
-            self.turn_line(says(due.checked_sub(1)).into());
+            self.turn_line(says(due.checked_sub(1)).into(), glide);
             if self.line.0 != turn {
                 self.turned = Some(now);
             }
             let goes = !still && self.turned.is_some_and(|then| now.saturating_duration_since(then) < CHANGE);
             let (n, now, was) = self.line.clone();
-            let all = cue::Words { n, now, was, goes, next: says(Some(due)).into() };
+            let all = cue::Words { n, now, was, goes, next: says(Some(due)).into(), glide: glide.unwrap_or_default(), went: self.glides[1].unwrap_or_default() };
             quiet = Some(Quiet { over, seen: self.cue.others(k), room: all.room(window), slot: self.cue.slot.clone() });
             words = Some((all, k));
         }
@@ -448,7 +471,7 @@ impl Render for StripWindow {
                 one_line(text).flex_1().h(px(LINE)).line_height(px(LINE)).text_size(px(12.5)).into_any_element()
             } else {
                 self.over = None;
-                self.second(strip.line_at(at).1.to_string().into(), self.host.still(), &t)
+                self.second(strip.line_at(at).1.to_string().into(), glide, still, &t)
             }
         });
         let view = cx.entity().downgrade();
@@ -478,6 +501,7 @@ impl Render for StripWindow {
                         // The host can receive a different clock before we draw its first frame.
                         if done && current.strip.clock().map(|p| p.of) == progress_of && current.strip.offers(&Act::Sought { at }) {
                             this.sought = Some((current.came, at, now));
+                            this.follows = Default::default();
                             tell(Act::Sought { at });
                         }
                     }
@@ -505,6 +529,7 @@ impl Render for StripWindow {
             second: second.take(),
             legacy,
             quiet,
+            glide: glide.unwrap_or_default(),
             fade: None,
             serial: 0,
             bar_visible: false,
