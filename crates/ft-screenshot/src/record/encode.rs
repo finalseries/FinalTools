@@ -14,6 +14,7 @@ use ft_shot_core::{
     record::{bitrate, Rate, Refusal, HEARD, SECOND},
 };
 use std::{
+    cell::Cell,
     ffi::c_void,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -525,7 +526,7 @@ fn copy_with(from: &Path, to: &Path, times: &[u64], cancelled: impl Fn() -> bool
             }
             writer.BeginWriting()?;
             let mut real = times.windows(2);
-            let (mut fit, mut before) = (true, -1);
+            let (fit, mut before) = (Cell::new(true), -1);
             let mut read = |from| -> Result<_> {
                 let mut read = reader.stamped(from)?;
                 if from != VIDEO || times.is_empty() {
@@ -540,7 +541,7 @@ fn copy_with(from: &Path, to: &Path, times: &[u64], cancelled: impl Fn() -> bool
                         sample.SetSampleDuration((time[1] - time[0]) as i64)?;
                     }
                     (None, None) => (),
-                    _ => fit = false,
+                    _ => fit.set(false),
                 }
                 Ok(read)
             };
@@ -557,14 +558,19 @@ fn copy_with(from: &Path, to: &Path, times: &[u64], cancelled: impl Fn() -> bool
                 if cancelled() {
                     return Err(Error::Cancelled);
                 }
+                if !fit.get() {
+                    return Ok(false);
+                }
                 let (from, to, sample) = &mut next[n];
                 if let Some((_, sample)) = sample.take() {
                     writer.WriteSample(*to, &sample)?;
                 }
                 *sample = read(*from)?;
             }
-            writer.Finalize()?;
-            Ok(fit)
+            if fit.get() {
+                writer.Finalize()?;
+            }
+            Ok(fit.get())
         }
     };
     let done = copy();

@@ -534,7 +534,9 @@ fn a_film_that_never_ended_can_be_played_and_is_told_once() {
     // It got them much faster than a recording gives them, so the encoder works
     // on until the file does not grow any more.
     let (mut size, mut still) = (0, 0);
+    let until = now() + 30 * SECOND;
     while still < 10 {
+        assert!(now() < until, "{size}");
         sleep(Duration::from_millis(100));
         let grown = std::mem::replace(&mut size, writer.size()) != size;
         still = if grown || size == 0 { 0 } else { still + 1 };
