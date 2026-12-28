@@ -260,29 +260,20 @@ impl Annotate {
     pub fn follow(&mut self, strip: DesktopRect, dragged: Option<Point>) {
         let moved = std::mem::replace(&mut self.dragged, dragged) != dragged;
         let Some(bar) = &mut self.bar else { return };
-        let Some(before) = bar.avoid.replace(strip).filter(|before| *before != strip) else {
+        if bar.avoid.replace(strip) == Some(strip) {
             return;
-        };
+        }
         self.worn = true;
         if self.origin.is_some() {
             return;
         }
-        let along = match moved {
-            true => bar.at(Point {
-                x: bar.rect.left + strip.left - before.left,
-                y: bar.rect.top + strip.top - before.top,
-            }),
-            false => *bar,
-        };
-        // At the edge of the screen it has to go to another side.
-        *bar = match along.rows().intersection(strip) {
-            None => along,
-            Some(_) => {
-                let mut new = toolbar::for_film(self.monitor, self.region, strip);
-                (new.sub, new.palette, new.hover) = (bar.sub, bar.palette, bar.hover);
-                new
-            }
-        };
+        // Another width of it alone does not move this one from the pointer.
+        // Dragged, it can be on another side of the region.
+        if moved || bar.rows().intersection(strip).is_some() {
+            let mut new = toolbar::for_film(self.monitor, self.region, strip);
+            (new.sub, new.palette, new.hover) = (bar.sub, bar.palette, bar.hover);
+            *bar = new;
+        }
     }
 
     /// `strip` is where the bar of the recording is.

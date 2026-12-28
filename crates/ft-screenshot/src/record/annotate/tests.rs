@@ -600,6 +600,14 @@ fn the_bars_stay_together() {
     this.follow(low, dragged(low));
     assert_eq!(gap(&this, low), 8);
     assert!(this.bar.unwrap().rect.bottom < low.top);
+    // Above the region they are the other way round, and neither is in it.
+    let high = to(STRIP.left, REGION.top - 12 - STRIP.height());
+    this.follow(high, dragged(high));
+    assert_eq!(gap(&this, high), 8);
+    let bar = this.bar.unwrap();
+    assert!(bar.rect.bottom < high.top);
+    assert_eq!(bar.rows().intersection(REGION), None);
+    this.follow(low, dragged(low));
     // One that the user has put elsewhere stays there.
     let grip = this.bar.unwrap().grip();
     let away = Point {
