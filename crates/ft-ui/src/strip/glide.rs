@@ -141,7 +141,7 @@ fn from_right(c: char) -> bool {
 
 /// Whether a line is read from its right end: its first letter says so, whatever numbers and signs are before it.
 fn begins_right(text: &str) -> bool {
-    text.chars().find(|c| from_right(*c) || c.is_alphabetic()).is_some_and(from_right)
+    text.chars().find(|c| c.is_alphabetic()).is_some_and(from_right)
 }
 
 /// Some letters that are drawn as one, and where that is.
@@ -364,7 +364,7 @@ mod tests {
         assert_eq!([0., 1., 1.5, 3.].map(|n| end_of(&line, n)), [30., 20., 15., 0.]);
         assert_eq!(halves(&line, 1.), [(0., 20., false), (20., 30., true)]);
         let right = ["אבג", "(1) אב cd", "١٢٣٤٥٦٧٨٩٠ حب", "1234567890 אב"].map(begins_right);
-        assert_eq!((right, ["ab אב", "一 אב", "123", ""].map(begins_right)), ([true; 4], [false; 4]));
+        assert_eq!((right, ["ab אב", "، Hello אב", "123", ""].map(begins_right)), ([true; 4], [false; 4]));
         // But its numbers are not.
         let line = drawn("١٢", &[(0, 0.), (2, 10.)], 20.);
         assert_eq!((end_of(&line, 0.5), halves(&line, 1.)), (5., vec![(0., 10., true), (10., 20., false)]));
