@@ -770,7 +770,7 @@ dependencies = [
 
 [[package]]
 name = "finaltools"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "ft-launcher-core",
  "ft-launcher-win",
