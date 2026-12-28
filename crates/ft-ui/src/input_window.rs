@@ -752,7 +752,9 @@ impl InputWindow {
         self.panel.touch();
         let m = event.keystroke.modifiers;
         let held = event.is_held;
-        if event.keystroke.key != "backspace" && self.shared.leaves.replace(false) {
+        // Only the same key once more, in the box, is the second.
+        let once_more = event.keystroke.key == "backspace" && !m.control && !m.alt && self.field.read(cx).focus_handle(cx).is_focused(window);
+        if !once_more && self.shared.leaves.replace(false) {
             cx.notify();
         }
         if self.pins && self.panel_tree.is_none() && !composing && matches!(event.keystroke.key.as_str(), "left" | "right" | "up" | "down") && !self.shared.keyed.replace(true) {
@@ -1419,7 +1421,7 @@ impl Render for InputWindow {
         let gauge_says = gauge_says.filter(|_| !below).map(|(_, says)| says);
         // Beside the gauges a hint has what the box can spare.
         let spare = if gauge_count == 0 { f32::MAX } else { width - 2.0 * MARGIN - (LOGO + GAP) - 2.0 * GAP - gauge::width(gauge_count) - LOGO_MIN_FIELD };
-        if scene.panel.is_none() {
+        if scene.panel.is_none() || !self.field.read(cx).focus_handle(cx).is_focused(window) {
             self.shared.leaves.set(false);
         }
         let leaves = self.shared.leaves.get();
@@ -4865,11 +4867,21 @@ mod tests {
         assert_eq!(press(cx, "backspace"), (true, false));
         assert_eq!(press(cx, "backspace"), (false, true));
         // Whatever comes between begins it anew.
-        for between in ["left", "a backspace"] {
+        for between in ["left", "a backspace", "ctrl-backspace", "alt-backspace"] {
             assert_eq!(press(cx, "backspace"), (true, false));
             assert_eq!(press(cx, between), (false, false), "{between}");
             assert_eq!(press(cx, "backspace"), (true, false));
             press(cx, "escape");
         }
+        // So does a press on something in the panel, which has the keys then.
+        let focus = |cx: &mut TestAppContext, on: &gpui::FocusHandle| {
+            cx.update_window(window, |_, window, cx| window.focus(on, cx)).expect("the window");
+            redraw(cx, &view, window);
+        };
+        let (own, other) = view.update(cx, |v, cx| (v.field.read(cx).focus_handle(cx), cx.focus_handle()));
+        assert_eq!(press(cx, "backspace"), (true, false));
+        focus(cx, &other);
+        focus(cx, &own);
+        assert_eq!(press(cx, "backspace"), (true, false));
     }
 }
