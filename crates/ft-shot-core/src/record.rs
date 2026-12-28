@@ -1,9 +1,13 @@
 //! 錄屏 (specs/screenshot/11): all that can be decided without a screen, an
 //! encoder or a disk. Times are in units of 100 nanoseconds.
 mod color;
+mod keys;
+mod marks;
 mod pointer;
 mod sound;
 pub use color::nv12;
+pub use keys::*;
+pub use marks::*;
 pub use pointer::{Kind, Shape};
 pub use sound::*;
 
@@ -46,6 +50,16 @@ impl Rate {
             Self::Sixty => tr!("每秒 60 帧", "60 frames per second"),
         }
     }
+}
+
+/// The switches on the bar, each of them a setting (SC-REQ-1102).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Switches {
+    pub system: bool,
+    pub microphone: bool,
+    pub keys: bool,
+    pub pointer: bool,
 }
 
 /// What of a region is in the film. H.264 takes even sides only, so an odd one

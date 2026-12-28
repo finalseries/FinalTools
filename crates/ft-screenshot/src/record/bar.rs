@@ -8,9 +8,10 @@ use ft_common::{tr, trf};
 use ft_screenshot::glass::{Canvas, Rect, Rgb, ACCENT, WHITE};
 use ft_shot_core::{
     notice::Notice,
-    record::{clock_text, silent, Source, LEVELS},
+    record::{clock_text, silent, Shown, Source, LEVELS},
     region::{DesktopRect, Layout, Monitor, Point},
 };
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
@@ -25,6 +26,9 @@ pub enum Button {
     Close,
     /// The switch of a source.
     Sound(Source),
+    /// Those of what is shown of the keys and the mouse.
+    Keys,
+    Pointer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +47,14 @@ pub struct Switch {
     pub on: bool,
     /// How loud it is, up to [`LEVELS`].
     pub level: u8,
+}
+
+/// The switches of the keys and the mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Drawn {
+    pub keys: bool,
+    pub shown: Shown,
+    pub pointer: bool,
 }
 
 /// All that is on the bar.
@@ -85,9 +97,25 @@ fn item(button: Button, label: &'static str) -> Item {
     }
 }
 
-/// The switches of these sources.
-fn switches(sounds: &[(Source, Switch)]) -> impl Iterator<Item = Item> + '_ {
-    sounds.iter().map(|&(source, switch)| {
+/// The switches of these sources, and of what is shown.
+fn switches(sounds: &[(Source, Switch)], drawn: Drawn) -> impl Iterator<Item = Item> + '_ {
+    let flip = |on| Some(Switch { on, level: 0 });
+    let plain = tr!("按键", "Keys");
+    // For as long as it is so, and beside any other note (SC-REQ-1131).
+    let all = match drawn.shown {
+        Shown::Shortcuts => plain,
+        Shown::All => tr!("按键（密码也会录进去）", "Keys (records passwords too)"),
+    };
+    let keys = Item {
+        switch: flip(drawn.keys),
+        or: all,
+        ..item(Button::Keys, if drawn.keys { all } else { plain })
+    };
+    let pointer = Item {
+        switch: flip(drawn.pointer),
+        ..item(Button::Pointer, tr!("鼠标", "Mouse"))
+    };
+    let sounds = sounds.iter().map(|&(source, switch)| {
         let label = match source {
             Source::System => tr!("系统声音", "System sound"),
             Source::Microphone => tr!("麦克风", "Microphone"),
@@ -96,11 +124,17 @@ fn switches(sounds: &[(Source, Switch)]) -> impl Iterator<Item = Item> + '_ {
             switch: Some(switch),
             ..item(Button::Sound(source), label)
         }
-    })
+    });
+    sounds.chain([keys, pointer])
 }
 
 pub fn rough() -> &'static str {
     tr!("画面可能不流畅", "May not look smooth")
+}
+
+/// Neither the keys nor the mouse can be read.
+pub fn unseen() -> &'static str {
+    tr!("无法显示按键与鼠标", "Keys and mouse can’t be shown")
 }
 
 fn cancel(escape: bool) -> Item {
@@ -128,6 +162,7 @@ impl Look {
     pub fn ready(
         (width, height): (i32, i32),
         sounds: &[(Source, Switch)],
+        drawn: Drawn,
         start: bool,
         note: Option<&'static str>,
         escape: bool,
@@ -136,7 +171,7 @@ impl Look {
             enabled: start,
             ..item(Button::Start, tr!("开始", "Start"))
         };
-        let items = switches(sounds).chain([start, cancel(escape)]);
+        let items = switches(sounds, drawn).chain([start, cancel(escape)]);
         Self {
             note,
             // The note comes with a click on a switch.
@@ -158,6 +193,7 @@ impl Look {
     pub fn running(
         film: u64,
         sounds: &[(Source, Switch)],
+        drawn: Drawn,
         paused: bool,
         note: Option<&'static str>,
     ) -> Self {
@@ -189,7 +225,7 @@ impl Look {
             room: "00:00:00",
             note,
             steady: true,
-            items: switches(sounds).chain(buttons).collect(),
+            items: switches(sounds, drawn).chain(buttons).collect(),
         }
     }
 
@@ -360,23 +396,29 @@ pub fn place(look: &Look, monitor: Monitor, region: DesktopRect) -> (Plan, Deskt
 }
 
 /// Whether every bar there will be has room beside the region.
-pub fn fits_beside(layout: &Layout, region: DesktopRect) -> bool {
+pub fn fits_beside(layout: &Layout, region: DesktopRect, shown: Shown) -> bool {
     let Some(monitor) = bar::monitor(layout, region) else {
         return false;
     };
     let on = Switch { on: true, level: 0 };
     let sounds = [(Source::System, on), (Source::Microphone, on)];
-    let mut looks = vec![Look::running(0, &sounds, true, None)];
+    let drawn = Drawn {
+        keys: true,
+        shown,
+        pointer: true,
+    };
+    let mut looks = vec![Look::running(0, &sounds, drawn, true, None)];
     let notes = sounds.map(|(source, _)| silent(&[source]));
-    for note in notes.into_iter().flatten().chain([rough()]) {
+    for note in notes.into_iter().flatten().chain([rough(), unseen()]) {
         looks.push(Look::ready(
             (region.width(), region.height()),
             &sounds,
+            drawn,
             true,
             Some(note),
             true,
         ));
-        looks.push(Look::running(0, &sounds, false, Some(note)));
+        looks.push(Look::running(0, &sounds, drawn, false, Some(note)));
     }
     looks.iter().all(|look| !place(look, monitor, region).2)
 }
@@ -397,4 +439,112 @@ pub fn number(seconds: u64, dpi: u32) -> Result<((i32, i32), Vec<u8>), Notice> {
     );
     rounded(&mut pixels, (n, n), side as f32 / 2.)?;
     Ok(((side, side), pixels))
+}
+
+/// 按鍵提示: the keys side by side, as premultiplied BGRA.
+pub struct Hint {
+    pub names: Vec<String>,
+    pub times: u32,
+    pub size: (i32, i32),
+    pub pixels: Vec<u8>,
+}
+
+// Logical pixels.
+const HINT: i32 = 56;
+const CAP: i32 = 38;
+const LETTERS: i32 = 20;
+/// Beside the letters of a key, and between the keys and what is between them.
+const INSIDE: i32 = 12;
+const BETWEEN: i32 = 7;
+/// From the hint to the edge of the region or to the bar.
+const AWAY: i32 = 28;
+
+impl Hint {
+    /// Smaller than usual only if it would not fit into the region.
+    pub fn new(
+        names: &[String],
+        times: u32,
+        region: DesktopRect,
+        dpi: u32,
+    ) -> Result<Self, Notice> {
+        let mut dpi = dpi;
+        loop {
+            let hint = Self::sized(names, times, dpi)?;
+            let fits = hint.size.0 <= region.width() && hint.size.1 <= region.height();
+            if fits || dpi <= 24 {
+                return Ok(hint);
+            }
+            dpi = (dpi * 9 / 10).max(24);
+        }
+    }
+
+    fn sized(names: &[String], times: u32, dpi: u32) -> Result<Self, Notice> {
+        let at = |n| px(dpi, n);
+        let label = |text: &str, bold| gdi_text::label(text, at(LETTERS) as u32, bold);
+        let plus = Rc::new(label("+", false)?);
+        let caps: Result<Vec<_>, _> = names.iter().map(|name| label(name, true)).collect();
+        let count = (times > 1).then(|| label(&format!("×{times}"), true));
+        let count = count.transpose()?;
+        // The text of each part, its colour, where it begins, and the key it is on.
+        let mut parts = Vec::new();
+        let mut x = at((HINT - CAP) / 2);
+        for (n, cap) in caps?.into_iter().enumerate() {
+            if n > 0 {
+                x += at(BETWEEN);
+                parts.push((plus.clone(), WHITE, x, None));
+                x += plus.width as i32 + at(BETWEEN);
+            }
+            let width = (cap.width as i32 + at(2 * INSIDE)).max(at(CAP));
+            let left = x + (width - cap.width as i32) / 2;
+            parts.push((Rc::new(cap), WHITE, left, Some((x, width))));
+            x += width;
+        }
+        if let Some(count) = count {
+            x += at(INSIDE);
+            let width = count.width as i32;
+            parts.push((Rc::new(count), AMBER, x, None));
+            x += width + at(BETWEEN);
+        }
+        let size = (x + at((HINT - CAP) / 2), at(HINT));
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        let scale = dpi as f32 / 96.;
+        let mut pixels = filled([38, 27, 22, 255], w * h)?;
+        let mut canvas = Canvas::new(w, h, &mut pixels).ok_or(Notice::CaptureFailed)?;
+        let (whole, radius) = (Rect::new(0., 0., w as f32, h as f32), 14. * scale);
+        canvas.outline(whole, radius, 1.2 * scale, WHITE, 0.3);
+        for (text, color, left, cap) in &parts {
+            if let Some((x, width)) = cap {
+                let (top, high) = ((size.1 - at(CAP)) / 2, at(CAP));
+                let r = Rect::new(*x as f32, top as f32, *width as f32, high as f32);
+                canvas.fill(r, 8. * scale, WHITE, 0.16);
+                canvas.outline(r, 8. * scale, scale, WHITE, 0.35);
+            }
+            let top = (size.1 - text.height as i32) / 2;
+            canvas.text(*left, top, text, *color, 1.);
+        }
+        rounded(&mut pixels, (w, h), radius)?;
+        Ok(Self {
+            names: names.to_vec(),
+            times,
+            size,
+            pixels,
+        })
+    }
+
+    /// In the middle at the bottom of the region (SC-REQ-1129), above the bar if
+    /// that is there.
+    pub fn place(&self, region: DesktopRect, bar: Option<DesktopRect>, dpi: u32) -> Point {
+        let away = px(dpi, AWAY);
+        let x = region.left.midpoint(region.right) - self.size.0 / 2;
+        let above = |bottom: i32| Point {
+            x: x.max(region.left),
+            y: (bottom - away - self.size.1).max(region.top),
+        };
+        let usual = above(region.bottom);
+        let there = sized(usual.x, usual.y, self.size);
+        match bar.filter(|bar| bar.intersection(there).is_some()) {
+            Some(bar) => above(bar.top),
+            None => usual,
+        }
+    }
 }

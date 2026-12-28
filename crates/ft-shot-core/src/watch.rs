@@ -5,7 +5,7 @@ use crate::{
     annotate::AnnotatePrefs,
     notice::{HostNotice, Notice},
     ocr::{Languages, Recognition},
-    record::Sound,
+    record::Switches,
     wire::{Error, FromHelper, QuitReason, SaveFolder, State, ToHelper, VERSION},
 };
 
@@ -134,7 +134,7 @@ pub enum Effect {
     Recognition(Recognition),
     /// Changed on the bar of a recording. Store it. Nothing is answered, for
     /// every Run brings the settings with it.
-    RecordSound(Sound),
+    RecordSwitches(Switches),
     Ready,
     Allow,
     Confirm {
@@ -491,7 +491,7 @@ impl Monitor {
                 self.recognition = Some(prefs.clone());
                 out.push(Effect::Recognition(prefs));
             }
-            Ok(FromHelper::RecordSound(sound)) if live.ready => out.push(Effect::RecordSound(sound)),
+            Ok(FromHelper::RecordSwitches(switches)) if live.ready => out.push(Effect::RecordSwitches(switches)),
             Ok(FromHelper::Mismatch {}) if !live.ready => {
                 self.process = Process::Quitting {
                     since: now,

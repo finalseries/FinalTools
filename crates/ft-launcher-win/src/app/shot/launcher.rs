@@ -1,5 +1,5 @@
 //! Runtime launcher registrations and the per-data-folder switch.
-use ft_common::lang::Text;
+use ft_common::{lang::Text, summon::Hotkey};
 use ft_common::trf;
 use super::{submit, Command, Event, EventSource, Status, ToHelper};
 use ft_launcher_core::{
@@ -153,11 +153,18 @@ pub(super) fn changed(status: Status) {
     crate::centre::plugins_changed();
 }
 
+/// The shortcuts of the row that starts a recording and ends it.
+pub(crate) fn ends(app: &mut super::super::App) -> Vec<Hotkey> {
+    let list = app.table.command_list();
+    let record = list.iter().filter(|c| ROWS.iter().any(|r| r.action == Some(Action::Record) && r.id == c.target.key().as_str()));
+    record.map(|c| c.hotkey).collect()
+}
+
 pub(crate) fn invoke(ticket: u64, key: &EntryKey, trigger_window: u64) -> bool {
     let Some(row) = ROWS.iter().find(|r| r.id == key.as_str()) else { return false };
     let run = if let Some(action) = row.action {
-        let Some(settings) = super::super::with(|a| a.screenshot.values.clone()) else { return false };
-        Some(ToHelper::Run { action, trigger_window, settings: Box::new(settings) })
+        let Some((settings, ends)) = super::super::with(|a| (a.screenshot.values.clone(), ends(a))) else { return false };
+        Some(ToHelper::Run { action, trigger_window, settings: Box::new(settings), ends })
     } else {
         None
     };

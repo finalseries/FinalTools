@@ -130,6 +130,7 @@ impl Host {
             action,
             trigger_window: trigger.0 as u64,
             settings: Box::new(settings),
+            ends: Vec::new(),
         });
         start
     }

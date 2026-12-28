@@ -37,6 +37,7 @@ fn test_actions_require_the_acceptance_feature() {
             action: Action::Capture,
             trigger_window: 0,
             settings: Box::new(settings()),
+            ends: Vec::new(),
         })
         .unwrap();
         run["action"] = name.into();
@@ -58,6 +59,7 @@ fn length_limits_apply_in_both_directions() {
         action: Action::Capture,
         trigger_window: 9,
         settings: Box::new(settings()),
+        ends: Vec::new(),
     };
     let room = MAX_JSON + 4 - run.encode().unwrap().len();
     if let ToHelper::Run { settings, .. } = &mut run {
@@ -148,6 +150,7 @@ fn runs_own_their_settings_snapshots() {
         action: Action::Ocr,
         trigger_window: 3,
         settings: Box::new(current.clone()),
+        ends: Vec::new(),
     };
     current.quality = 3;
     let ToHelper::Run { settings, .. } = ToHelper::decode(&first.encode().unwrap()).unwrap() else {
@@ -165,6 +168,7 @@ fn reject_invalid_settings_on_the_wire() {
         action: Action::Capture,
         trigger_window: 1,
         settings: Box::new(snapshot),
+        ends: Vec::new(),
     };
     assert_eq!(run.encode(), Err(Error::InvalidMessage));
     let bytes = frame(&serde_json::to_vec(&run).unwrap());

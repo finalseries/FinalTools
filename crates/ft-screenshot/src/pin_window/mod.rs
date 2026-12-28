@@ -89,7 +89,7 @@ impl Window {
         }
     }
 
-    fn hide(&self) {
+    pub fn hide(&self) {
         unsafe {
             let _ = ShowWindow(self.0, SW_HIDE);
         }

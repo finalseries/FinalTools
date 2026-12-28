@@ -1,5 +1,5 @@
 //! Screenshot page. All values and registration states come from the launcher.
-use ft_common::{tr, trf};
+use ft_common::{lang::Text, tr, trf};
 use super::{
     hotkeys,
     kit::{self, Event, FieldText, Id, Item},
@@ -8,7 +8,7 @@ use ft_common::summon::Hotkey;
 use ft_prefs_core::table::{Row, Slot, Status, Why};
 use ft_shot_core::{
     ocr::{Languages as Installed, Layout, TextSize},
-    record::Rate,
+    record::{Rate, Shown},
     settings::{ColorFormat, Format, Key, SaveMode, Selection, Settings},
     wire::Action,
 };
@@ -49,6 +49,15 @@ struct Hooks {
     current: fn() -> Option<View>,
     apply: fn(Edit) -> Result<(), String>,
 }
+
+const READS_KEYS: Text = Text::new(
+    "录屏时会读取你在其他程序里按下的键，只用来在画面上显示，不会保存或传送。",
+    "While recording, this reads the keys you press in other programs. They are only shown on the display, and never stored or sent.",
+);
+const SHOWS_PASSWORDS: Text = Text::new(
+    "选择“全部按键”时，输入的密码也会被录进视频。",
+    "With “All keys”, the passwords you type are in the video as well.",
+);
 
 /// What the page knows about the installed recognition languages.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -361,6 +370,8 @@ pub fn event(event: &Event) {
                 Key::OcrMarks => &mut next.ocr_marks,
                 Key::RecordSystem => &mut next.record_system,
                 Key::RecordMicrophone => &mut next.record_microphone,
+                Key::RecordKeys => &mut next.record_keys,
+                Key::RecordPointer => &mut next.record_pointer,
                 _ => return,
             };
             *b = !*b;
@@ -375,6 +386,7 @@ pub fn event(event: &Event) {
                 Key::ColorFormat if n < 3 => next.color_format = [ColorFormat::Hex, ColorFormat::Rgb, ColorFormat::Numbers][n],
                 Key::OcrLayout if n < Layout::ALL.len() => next.ocr_layout = Layout::ALL[n],
                 Key::OcrSize if n < TextSize::ALL.len() => next.ocr_size = TextSize::ALL[n],
+                Key::RecordShown if n < Shown::ALL.len() => next.record_shown = Shown::ALL[n],
                 Key::RecordRate if n < Rate::ALL.len() => next.record_rate = Rate::ALL[n],
                 Key::Language => match LANGUAGES.with(|l| chosen_language(n, &l.borrow())) {
                     Some(language) => next.language = language,
@@ -479,6 +491,15 @@ pub fn items(out: &mut Vec<Item>) {
             Key::OcrMarks => switch(s.ocr_marks),
             Key::RecordSystem => switch(s.record_system),
             Key::RecordMicrophone => switch(s.record_microphone),
+            Key::RecordKeys => {
+                said_below = Some(kit::note(READS_KEYS.s()));
+                switch(s.record_keys)
+            }
+            Key::RecordShown => {
+                said_below = Some(kit::note(SHOWS_PASSWORDS.s()));
+                choice(&Shown::ALL.map(Shown::label), s.record_shown as usize)
+            }
+            Key::RecordPointer => switch(s.record_pointer),
             Key::OcrSize => choice(&TextSize::ALL.map(TextSize::label), s.ocr_size as usize),
             Key::Language => {
                 let (options, selected, below) =
