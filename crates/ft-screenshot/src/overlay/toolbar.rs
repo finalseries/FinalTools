@@ -83,10 +83,7 @@ impl Button {
     fn name(self, mask: bool) -> &'static str {
         match self {
             Button::Clear => tr!("全部清除", "Clear All"),
-            Button::End => tr!(
-                "结束标注，标注会留着",
-                "Finish and Keep Annotations"
-            ),
+            Button::End => tr!("结束标注，标注会留着", "Finish and Keep Annotations"),
             Button::Pointer => tr!("选择与移动", "Select and Move"),
             Button::Tool(tool) => match tool {
                 Tool::Rect => tr!("矩形", "Rectangle"),
