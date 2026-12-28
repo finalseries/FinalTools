@@ -884,6 +884,8 @@ pub enum Event {
     /// The person dragged the pinned pick of this key to the place of the one of the key `to` (REQ-63), on pins of this
     /// stamp ([`Session::pins_stamp`]): once others are pinned it moves nothing.
     PinDragged { key: EntryKey, to: EntryKey, stamp: u64 },
+    /// The pointer went to the pinned icon of this key: it is the selected one from here on, if one of them is.
+    PinPointed(EntryKey),
     WindowMenu,
     WindowMenuChosen(WindowItem),
     /// The window lost activation (REQ-03).
@@ -1751,6 +1753,14 @@ impl Session {
                 let places = self.view.pinned_pick(&key).zip(self.view.pinned_pick(&to));
                 if let Some((from, to)) = places.filter(|_| self.visible && stamp == self.pins_stamp) {
                     self.move_pin(from, to, &mut out);
+                }
+            }
+            Event::PinPointed(key) => {
+                let on_pins = self.view.selected.is_some_and(|s| s < self.view.pins.len());
+                let to = self.view.pinned_pick(&key).filter(|n| self.visible && on_pins && self.view.selected != Some(*n));
+                if to.is_some() {
+                    self.view.selected = to;
+                    out.push(Effect::Redraw);
                 }
             }
             Event::WindowMenu => {
@@ -3049,7 +3059,7 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::DragEnded { .. } => {
             ToConfirm::Cancels { swallowed: false }
         }
-        Event::PinToggled | Event::PluginPinToggled(_) | Event::PinShifted { .. } | Event::PinDragged { .. } => ToConfirm::Acts,
+        Event::PinToggled | Event::PluginPinToggled(_) | Event::PinShifted { .. } | Event::PinDragged { .. } | Event::PinPointed(_) => ToConfirm::Acts,
         Event::RowClicked(_)
         | Event::ExtensionAsked(_)
         | Event::RowMenu(_)
