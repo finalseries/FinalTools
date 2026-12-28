@@ -1,6 +1,8 @@
 //! The index and the installed plug-ins put together: what the store page lists for a search, what each row's
 //! mark says, and which installed plug-in the index has a newer version of.
 
+use ft_common::han::simplify;
+use ft_common::text::Query;
 use ft_plugin_core::manifest::{App, Plugin};
 use ft_plugin_core::version::Version;
 
@@ -30,26 +32,34 @@ pub struct Listing<'a> {
     pub standing: Standing,
 }
 
-/// Short names and inferred terms use launcher matching. Keep prose searches linear.
+/// Whether a single entry matches. For a whole index, use [`prepare_search`] once.
 pub fn found(entry: &Entry, query: &str) -> bool {
+    prepare_search(query)(entry)
+}
+
+/// Normalize and parse the search once for all entries. An empty query matches every entry.
+pub fn prepare_search(query: &str) -> impl Fn(&Entry) -> bool {
+    let needle = simplify(query.trim()).to_lowercase();
+    let parsed = Query::parse(&needle);
+    move |entry| parsed.as_ref().is_none_or(|q| matches(entry, q, &needle))
+}
+
+/// Short names and inferred terms use launcher matching. Keep prose searches linear.
+fn matches(entry: &Entry, q: &Query, needle: &str) -> bool {
     use ft_common::{
         concepts::{plugin_phrases, plugin_synonyms},
-        han::simplify,
         matcher::Matcher,
         name::IndexedName,
-        text::Query,
     };
 
-    let needle = simplify(query.trim()).to_lowercase();
-    let Some(q) = Query::parse(&needle) else { return true };
     let mut matcher = Matcher::new();
-    let mut hit = |s: &str| matcher.match_name(&q, &IndexedName::new(&simplify(s))).is_some();
+    let mut hit = |s: &str| matcher.match_name(q, &IndexedName::new(&simplify(s))).is_some();
     if hit(&entry.id)
         || hit(&entry.name)
         || entry.keywords.iter().any(|k| hit(k))
-        || simplify(&entry.author).to_lowercase().contains(&needle)
-        || simplify(&entry.description).to_lowercase().contains(&needle)
-        || entry.page.as_ref().is_some_and(|p| std::iter::once(&p.summary).chain(&p.features).any(|l| simplify(l).to_lowercase().contains(&needle)))
+        || simplify(&entry.author).to_lowercase().contains(needle)
+        || simplify(&entry.description).to_lowercase().contains(needle)
+        || entry.page.as_ref().is_some_and(|p| std::iter::once(&p.summary).chain(&p.features).any(|l| simplify(l).to_lowercase().contains(needle)))
     {
         return true;
     }
@@ -71,8 +81,10 @@ pub fn standing(entry: &Entry, installed: Option<Version>, broken: bool) -> Stan
 /// The index's plug-ins found by `query`, in the index's order, each with its standing against the installed
 /// plug-ins that load and the ids of folders that do not.
 pub fn listings<'a>(index: &'a [Entry], installed: &[Plugin], broken: &[&str], query: &str) -> Vec<Listing<'a>> {
+    if index.is_empty() { return Vec::new(); }
+    let matches = prepare_search(query);
     let version = |e: &Entry| installed.iter().find(|p| p.id == e.id).map(|p| p.version);
-    index.iter().filter(|e| found(e, query)).map(|e| Listing { entry: e, standing: standing(e, version(e), broken.contains(&e.id.as_str())) }).collect()
+    index.iter().filter(|e| matches(e)).map(|e| Listing { entry: e, standing: standing(e, version(e), broken.contains(&e.id.as_str())) }).collect()
 }
 
 /// Whether updating to `entry` leaves the person with a plug-in that runs all the time where they had one that did not:
@@ -121,6 +133,17 @@ mod tests {
         for q in ["壓縮", "compress", "yasuo", "ys", "tpys", "圖片", "圖片壓縮", "nyim", "image compress"] {
             assert!(found(&e, q), "{q}");
         }
+    }
+
+    #[test]
+    fn a_search_keeps_spaces_in_prose_and_matches_names_across_entries() {
+        let mut idx = entries(&[("first", "1.0.0", 2), ("second", "1.0.0", 2), ("third", "1.0.0", 2)]);
+        idx[0].name = "图片Tool".into();
+        idx[1].description = "图片 tool".into();
+        idx[2].page = Some(crate::page::Page { features: vec!["图片  Tool".into()], ..Default::default() });
+
+        let rows = listings(&idx, &[], &[], "  圖片  TOOL  ");
+        assert_eq!(rows.iter().map(|row| row.entry.id.as_str()).collect::<Vec<_>>(), ["first", "third"]);
     }
 
     #[test]
