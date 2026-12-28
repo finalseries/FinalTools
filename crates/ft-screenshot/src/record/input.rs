@@ -1,11 +1,14 @@
 //! 按鍵提示 and 滑鼠標示 (SC-REQ-1129 to 1136). While it records and a switch is
 //! on, the input of all programs is read by Raw Input, which can neither hold
 //! nor change it. It goes into what is drawn here and nowhere else. The windows
-//! are in the film like any other, and take no input. All of it is on a thread
-//! of its own, so that it stays smooth whatever the bar does.
+//! take no input. The film gets the same from [`Over`], or from the screen where
+//! Windows can not leave a window out. All of it is on a thread of its own, so
+//! that it stays smooth whatever the bar does.
 use super::{
     bar::Hint,
     job::{lock, now},
+    left_out,
+    over::{Of, Over, Sheet},
 };
 use crate::{
     pin_window::{upload, Class, Window},
@@ -45,8 +48,9 @@ const QUIET: u64 = SECOND / 2;
 pub struct Wanted {
     pub keys: Option<Shown>,
     pub pointer: bool,
-    /// Where the bar is. What is done on it is not shown (SC-REQ-1135).
-    pub bar: Option<DesktopRect>,
+    /// Where the bars are, the main one first. What is done on them is not
+    /// shown (SC-REQ-1135).
+    pub bars: [Option<DesktopRect>; 2],
 }
 
 #[derive(Default)]
@@ -67,12 +71,18 @@ pub struct Input {
 }
 
 impl Input {
-    /// `ends` are the shortcuts that end the recording.
-    pub fn new(region: DesktopRect, on: Monitor, ends: Vec<Hotkey>) -> Result<Self, Notice> {
+    /// `ends` are the shortcuts that end the recording. Without `over` the film
+    /// has the windows themselves in it.
+    pub fn new(
+        region: DesktopRect,
+        on: Monitor,
+        ends: Vec<Hotkey>,
+        over: Option<Arc<Over>>,
+    ) -> Result<Self, Notice> {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (mine, (made, there)) = (shared.clone(), std::sync::mpsc::channel());
         let thread = Builder::new().name("shot-input".into()).spawn(move || {
-            let painter = Painter::new(region, on, ends);
+            let painter = Painter::new(region, on, ends, over);
             let _ = made.send(painter.as_ref().map(|p| p.hint.hwnd().0 as isize).ok());
             if let Ok(mut painter) = painter {
                 painter.run(&mine);
@@ -141,7 +151,8 @@ struct Painter {
     region: DesktopRect,
     on: Monitor,
     ends: Vec<Hotkey>,
-    bar: Option<DesktopRect>,
+    over: Option<Arc<Over>>,
+    bars: [Option<DesktopRect>; 2],
     keys: Option<Keys>,
     marks: Option<Marks>,
     /// Hears the input as well.
@@ -158,19 +169,30 @@ struct Painter {
 }
 
 impl Painter {
-    fn new(region: DesktopRect, on: Monitor, ends: Vec<Hotkey>) -> Result<Self, Notice> {
+    fn new(
+        region: DesktopRect,
+        on: Monitor,
+        ends: Vec<Hotkey>,
+        over: Option<Arc<Over>>,
+    ) -> Result<Self, Notice> {
         static REGISTERED: Class = Class::new();
         REGISTERED.register(CLASS, Some(proc))?;
         let window = || Window::new(CLASS, WS_EX_TOPMOST | WS_EX_TRANSPARENT);
+        let (hint, trail) = (window()?, window()?);
+        // Never twice in the film, and never missing.
+        if over.is_some() && !(left_out(&hint) && left_out(&trail)) {
+            return Err(Notice::RecordFailed);
+        }
         Ok(Self {
             region,
             on,
             ends,
-            bar: None,
+            over,
+            bars: [None; 2],
             keys: None,
             marks: None,
-            hint: window()?,
-            trail: window()?,
+            hint,
+            trail,
             shown: None,
             trailing: false,
             typed: 0,
@@ -244,7 +266,7 @@ impl Painter {
     }
 
     fn follow(&mut self, before: Wanted, wanted: Wanted) {
-        self.bar = wanted.bar;
+        self.bars = wanted.bars;
         if wanted.keys != before.keys {
             self.keys = wanted.keys.map(|shown| Keys::new(shown, self.ends.clone()));
             self.deaf[0] = !listen(KEYBOARD, wanted.keys.map(|_| self.hint.hwnd()));
@@ -342,7 +364,7 @@ impl Painter {
             return;
         }
         let at = Point { x: at.x, y: at.y };
-        let own = self.bar.is_some_and(|bar| bar.contains(at));
+        let own = self.bars.iter().flatten().any(|bar| bar.contains(at));
         let (first, second) = if swapped() {
             (Press::Right, Press::Left)
         } else {
@@ -374,11 +396,18 @@ impl Painter {
         marks.turned(way[usize::from(turn > 0)], at, own, self.moved);
     }
 
+    fn film(&self, of: Of, sheet: impl FnOnce() -> Option<Sheet>) {
+        if let Some(over) = &self.over {
+            over.lay(of, sheet());
+        }
+    }
+
     fn show_hint(&mut self, now: u64) -> Result<(), Notice> {
         let seen = self.keys.as_ref().and_then(|keys| keys.seen(now));
         let Some(seen) = seen else {
             if self.shown.take().is_some() {
                 self.hint.hide();
+                self.film(Of::Keys, || None);
             }
             return Ok(());
         };
@@ -390,12 +419,15 @@ impl Painter {
             if *shown != strength {
                 hint.upload(self.hint.hwnd(), *at, strength)?;
                 *shown = strength;
+                let sheet = hint.sheet(*at, strength);
+                self.film(Of::Keys, || Some(sheet));
             }
             return Ok(());
         }
         let hint = Hint::new(seen.names, seen.times, self.region, self.on.dpi)?;
-        let at = hint.place(self.region, self.bar, self.on.dpi);
+        let at = hint.place(self.region, self.bars, self.on.dpi);
         hint.upload(self.hint.hwnd(), at, strength)?;
+        self.film(Of::Keys, || Some(hint.sheet(at, strength)));
         self.shown = Some((hint, at, strength));
         if hidden {
             self.hint.show(true)?;
@@ -408,6 +440,7 @@ impl Painter {
         let Some((area, marks)) = area.zip(self.marks.as_ref()) else {
             if std::mem::take(&mut self.trailing) {
                 self.trail.hide();
+                self.film(Of::Pointer, || None);
             }
             return Ok(());
         };
@@ -421,6 +454,13 @@ impl Painter {
         if !std::mem::replace(&mut self.trailing, true) {
             self.trail.show(true)?;
         }
+        self.film(Of::Pointer, || {
+            Some(Sheet {
+                at: area,
+                pixels,
+                strength: 255,
+            })
+        });
         Ok(())
     }
 }
@@ -433,6 +473,14 @@ impl Hint {
             y: r.top,
         };
         upload(window, self.size, &self.pixels, origin, strength)
+    }
+
+    fn sheet(&self, at: Point, strength: u8) -> Sheet {
+        Sheet {
+            at: sized(at.x, at.y, self.size),
+            pixels: self.pixels.clone(),
+            strength,
+        }
     }
 }
 
@@ -525,7 +573,7 @@ mod tests {
     /// SC-REQ-1136.
     #[test]
     fn nothing_is_read_unless_it_is_wanted() {
-        let input = Input::new(REGION, ON, Vec::new()).unwrap();
+        let input = Input::new(REGION, ON, Vec::new(), None).unwrap();
         let after = |wanted: Wanted, usages: &[u16]| {
             input.want(wanted);
             let end = now() + 5 * SECOND;
@@ -553,7 +601,7 @@ mod tests {
         assert!(listening().is_empty());
         // However soon after the last word it has to end.
         for n in 0..200 {
-            let input = Input::new(REGION, ON, Vec::new()).unwrap();
+            let input = Input::new(REGION, ON, Vec::new(), None).unwrap();
             for turn in 0..n % 4 {
                 input.want(if turn % 2 == 0 { both } else { keys });
             }
@@ -563,7 +611,7 @@ mod tests {
 
     #[test]
     fn keys_are_told_apart_as_the_keyboard_sends_them() {
-        let mut painter = Painter::new(REGION, ON, Vec::new()).unwrap();
+        let mut painter = Painter::new(REGION, ON, Vec::new(), None).unwrap();
         painter.keys = Some(Keys::new(Shown::All, Vec::new()));
         painter.typed = SECOND;
         let mut press = |code: VIRTUAL_KEY, make: u16, flags: u32| {
@@ -590,5 +638,40 @@ mod tests {
         assert_eq!(press(VK_LEFT, 0x4B, RI_KEY_E0), "\u{2190}");
         assert_eq!(press(VK_SHIFT, 0x36, 0), "\u{2190}");
         assert_eq!(press(VK_A, 0x1E, 0), "Shift + A");
+    }
+
+    /// SC-REQ-1129, 1134: for as long as it is on the screen.
+    #[test]
+    fn the_film_gets_the_hint_that_is_shown() {
+        if !crate::scroll::can_leave_out() {
+            eprintln!("NOT RUN: Windows can not leave a window out here");
+            return;
+        }
+        let away = |r: DesktopRect| DesktopRect {
+            left: r.left - 20_000,
+            top: r.top - 20_000,
+            right: r.right - 20_000,
+            bottom: r.bottom - 20_000,
+        };
+        let (region, over) = (away(REGION), Arc::new(Over::default()));
+        let on = Monitor { rect: region, ..ON };
+        let mut painter = Painter::new(region, on, Vec::new(), Some(over.clone())).unwrap();
+        painter.keys = Some(Keys::new(Shown::Shortcuts, Vec::new()));
+        painter.typed = SECOND;
+        let f5 = |flags: u32| RAWKEYBOARD {
+            MakeCode: 0x3F,
+            Flags: flags as u16,
+            VKey: VK_F5.0,
+            ..Default::default()
+        };
+        painter.key(&f5(0));
+        painter.key(&f5(RI_KEY_BREAK));
+        painter.show_hint(SECOND).unwrap();
+        let sheet = over.sheet(Of::Keys).unwrap();
+        assert_eq!(sheet.at.intersection(region), Some(sheet.at));
+        assert_eq!(sheet.strength, 255);
+        painter.show_hint(4 * SECOND).unwrap();
+        assert!(over.sheet(Of::Keys).is_none());
+        assert!(over.sheet(Of::Pointer).is_none());
     }
 }

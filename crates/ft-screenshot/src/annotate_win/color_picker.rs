@@ -60,6 +60,8 @@ unsafe extern "system" fn hook(h: HWND, m: u32, _: WPARAM, _: LPARAM) -> usize {
         match m {
             WM_INITDIALOG => {
                 dialog.hwnd.store(h.0 as usize, SeqCst);
+                // It can be opened while a film is made.
+                let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
                 let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                 if dialog.cancelled.load(SeqCst) {
                     dismiss(h);

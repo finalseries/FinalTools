@@ -1,6 +1,7 @@
 //! 錄屏: the region becomes a film. The screen stays live and the program the
 //! user works in keeps the focus, so the border and the bar are windows of
 //! their own, which the film leaves out. It sends no input and hooks nothing.
+mod annotate;
 mod bar;
 mod encode;
 mod files;
@@ -8,6 +9,7 @@ mod grab;
 mod hear;
 mod input;
 mod job;
+mod over;
 #[cfg(test)]
 mod tests;
 
@@ -24,10 +26,12 @@ use crate::{
         can_leave_out, show,
     },
 };
-use bar::{Button, Drawn, Look, Plan, Switch};
+use annotate::Annotate;
+use bar::{Button, Drawn, Look, Plan, Switch, Tools};
 use encode::Film;
 use ft_common::{summon::Hotkey, tr};
 use ft_shot_core::{
+    annotate::{AnnotatePrefs, AnnotateSession},
     notice::Notice,
     record::{
         filmed, left_text, level, refusal, silent, Deaf, Ended, Refusal, Source, Switches,
@@ -41,10 +45,14 @@ use ft_shot_core::{
 use hear::{Ear, State as Hearing};
 use input::{Input, Wanted};
 use job::{now, Job, Order, Stage};
+use over::{Layers, Over};
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
-    sync::mpsc::{channel, Receiver},
+    sync::{
+        mpsc::{channel, Receiver},
+        Arc,
+    },
 };
 use windows::{
     core::{w, PCWSTR},
@@ -383,13 +391,23 @@ pub struct Recording {
     drawn: Drawn,
     /// The shortcuts that end it.
     ends: Vec<Hotkey>,
+    /// What the film gets over the screen.
+    over: Arc<Over>,
+    /// None where Windows can not leave a window out of the film.
+    annotate: Option<Annotate>,
+    /// As the user had them, if there is no annotating.
+    prefs: AnnotatePrefs,
+    /// The question before the marks are given up (SC-REQ-1108).
+    leaving: Option<DiscardConfirm>,
     phase: Phase,
 }
 
 impl Recording {
-    /// Call when the capture screen is gone and the pins are back.
+    /// Call when the capture screen is gone and the pins are back. `marks` are
+    /// those that were on it.
     pub fn open(
         selected: DesktopRect,
+        marks: AnnotateSession,
         settings: &Settings,
         ends: Vec<Hotkey>,
     ) -> Result<Self, Notice> {
@@ -425,6 +443,11 @@ impl Recording {
             left_out(&window);
             edges.push((window, r));
         }
+        let (over, prefs) = (Arc::new(Over::default()), marks.prefs());
+        let bar = strip.window.hwnd();
+        let annotate = can_leave_out()
+            .then(|| Annotate::new(region, on, marks, over.clone(), bar))
+            .transpose()?;
         let mut this = Self {
             escape: Escape::new(strip.window.hwnd()),
             _locks: locks,
@@ -446,6 +469,10 @@ impl Recording {
                 pointer: settings.record_pointer,
             },
             ends,
+            over,
+            annotate,
+            prefs,
+            leaving: None,
             phase: Phase::Ready,
         };
         this.color_border(false)?;
@@ -485,6 +512,8 @@ impl Recording {
             // As a capture screen: nothing is lost, and no action runs.
             state.overlay = true;
             state.overlay_window = Some(self.strip.window.hwnd().0 as u64);
+            // They are lost if the program closes, and nothing else is.
+            state.unexported_marks = self.annotate.as_ref().is_some_and(Annotate::unexported);
         } else {
             // The same action has to come through, to end it.
             state.recording = true;
@@ -498,8 +527,13 @@ impl Recording {
                 asking: Some((dialog, _)),
                 ..
             } => Some(dialog.hwnd()),
-            _ => None,
+            _ => self.leaving.as_ref().map(DiscardConfirm::hwnd),
         }
+    }
+
+    /// The colour and the size, which screenshots have in common with this.
+    pub fn prefs(&self) -> AnnotatePrefs {
+        self.annotate.as_ref().map_or(self.prefs, Annotate::prefs)
     }
 
     /// 錄屏 was run again (SC-REQ-1106).
@@ -522,12 +556,44 @@ impl Recording {
             if !std::mem::replace(ending, true) {
                 asking.take();
                 job.order(Order::Finish(ended));
+                if let Some(annotate) = &mut self.annotate {
+                    annotate.leave();
+                }
             }
         }
     }
 
+    /// 標注 (SC-REQ-1120, 1122).
+    fn turn_tools(&mut self) {
+        if let Some((annotate, strip)) = self.annotate.as_mut().zip(self.strip.rect()) {
+            if annotate.is_open() {
+                annotate.close();
+            } else if let Err(n) = annotate.open(strip) {
+                annotate.close();
+                crate::report(crate::FromHelper::Notice(n));
+            }
+        }
+    }
+
+    /// 取消 before it records. True if it can go at once.
+    fn cancel(&mut self) -> bool {
+        let Some(annotate) = &mut self.annotate else {
+            return true;
+        };
+        annotate.finish_text(false);
+        if !annotate.unexported() {
+            return true;
+        }
+        let (bar, back) = (self.strip.window.hwnd(), unsafe { GetForegroundWindow() });
+        match DiscardConfirm::ask(bar, back, self.strip.monitor.rect, GIVE_UP) {
+            Ok(dialog) => self.leaving = Some(dialog),
+            Err(n) => crate::report(crate::FromHelper::Notice(n)),
+        }
+        false
+    }
+
     /// An error ends it as well. A film that was begun is kept in every case.
-    pub fn poll(&mut self, tick: bool) -> Result<Option<Outcome>, Notice> {
+    pub fn poll(&mut self, tick: bool, colors: &mut [u32; 16]) -> Result<Option<Outcome>, Notice> {
         let (choice, locked) = NOTES.with(|n| (n.choice.take(), n.locked.take()));
         // The lock screen can have other screens. What counts is what is there
         // when the user is back (SC-EDGE-1108).
@@ -547,7 +613,21 @@ impl Recording {
             self.ears.peak = self.ears.microphone.peak().max(self.ears.peak * 0.7);
         }
         let hears = matches!(self.phase, Phase::Running { .. }) || self.ears.look();
+        let busy = self.confirm_hwnd().is_some();
+        if let Some(annotate) = &mut self.annotate {
+            // The film goes on without the last change.
+            if let Err(n) = annotate.poll(busy, colors) {
+                crate::report(crate::FromHelper::Notice(n));
+            }
+        }
         match &self.phase {
+            Phase::Ready if self.leaving.is_some() => {
+                match self.leaving.as_ref().and_then(DiscardConfirm::choice) {
+                    Some(Choice::Confirm) => return Ok(Some(Outcome::Over)),
+                    Some(Choice::Cancel) => self.leaving = None,
+                    None => (),
+                }
+            }
             Phase::Ready => match choice {
                 Some(Button::Sound(source)) => self.ears.turn(source),
                 Some(Button::Keys) => {
@@ -559,7 +639,12 @@ impl Recording {
                     let on = self.drawn.pointer;
                     self.ears.store(|switches| switches.pointer = on);
                 }
-                Some(Button::Cancel) => return Ok(Some(Outcome::Over)),
+                Some(Button::Annotate) => self.turn_tools(),
+                Some(Button::Cancel) => {
+                    if self.cancel() {
+                        return Ok(Some(Outcome::Over));
+                    }
+                }
                 Some(Button::Start) if self.why_not().is_none() && hears => {
                     if let Err(n) = self.count() {
                         crate::report(crate::FromHelper::Notice(n));
@@ -583,7 +668,9 @@ impl Recording {
         }
         self.show_input();
         let before = !matches!(self.phase, Phase::Running { .. });
-        self.escape.follow(before);
+        // A box or a dialog of this program has it for itself (SC-REQ-1109).
+        let own = self.leaving.is_some() || self.annotate.as_ref().is_some_and(Annotate::types);
+        self.escape.follow(before && !own);
         // The film is worth more than what the bar says. It tries again.
         let _ = self.show();
         Ok(None)
@@ -648,9 +735,13 @@ impl Recording {
         self.color_border(true)?;
         unsafe { DwmFlush() }.map_err(|_| Notice::RecordFailed)?;
         let region = self.region;
-        let input = Input::new(region, self.strip.monitor, self.ends.clone()).ok();
+        // The marks are there before the first picture is (SC-REQ-1126).
+        let over = can_leave_out().then(|| self.over.clone());
+        let input = Input::new(region, self.strip.monitor, self.ends.clone(), over).ok();
+        let over = self.over.clone();
+        let screen = move || grab::Monitor::new(region, Layers::new(over, region));
         self.phase = Phase::Running {
-            job: Job::start(plan, move || grab::Monitor::new(region))?,
+            job: Job::start(plan, screen)?,
             asking: None,
             ending: false,
             heard,
@@ -684,6 +775,9 @@ impl Recording {
             }
             Stage::Saving => {
                 asking.take();
+                if let Some(annotate) = &mut self.annotate {
+                    annotate.leave();
+                }
                 return Ok(None);
             }
             Stage::Starting | Stage::Running | Stage::Paused => (),
@@ -727,6 +821,7 @@ impl Recording {
             // As with the sound, for this film.
             Some(Button::Keys) => self.drawn.keys = !self.drawn.keys,
             Some(Button::Pointer) => self.drawn.pointer = !self.drawn.pointer,
+            Some(Button::Annotate) => self.turn_tools(),
             Some(Button::Finish) => self.end(Ended::Finished),
             Some(Button::Abandon) => {
                 job.order(Order::Pause);
@@ -761,29 +856,40 @@ impl Recording {
             return;
         };
         let off = *ending || asking.is_some() || job.view().stage != Stage::Running;
+        // What is done with the marks is not shown (SC-REQ-1135).
+        let annotate = self.annotate.as_ref();
+        let types = annotate.is_some_and(Annotate::types);
+        let marks = annotate.is_some_and(Annotate::is_open);
         let wanted = if off {
             Wanted::default()
         } else {
             Wanted {
-                keys: self.drawn.keys.then_some(self.drawn.shown),
-                pointer: self.drawn.pointer,
-                bar: self.strip.rect(),
+                keys: (self.drawn.keys && !types).then_some(self.drawn.shown),
+                pointer: self.drawn.pointer && !marks,
+                bars: [self.strip.rect(), annotate.and_then(Annotate::rect)],
             }
         };
         input.want(wanted);
     }
 
     fn show(&mut self) -> Result<(), Notice> {
+        let tools = match &self.annotate {
+            None => Tools::Never,
+            Some(annotate) if annotate.is_open() => Tools::Open,
+            Some(_) => Tools::Closed,
+        };
+        let unmarked = (tools == Tools::Never).then(bar::unmarked);
         let look = match &self.phase {
             Phase::Ready => {
                 let size = (self.region.width(), self.region.height());
                 let why = self.why_not();
-                let note = why.map(Refusal::text).or(self.ears.note());
+                let note = why.map(Refusal::text).or(self.ears.note()).or(unmarked);
                 let sounds = self.ears.switches(|_| true);
                 Look::ready(
                     size,
                     &sounds,
                     self.drawn,
+                    tools,
                     why.is_none(),
                     note,
                     self.escape.held(),
@@ -812,11 +918,12 @@ impl Recording {
                     let note = silent(&deaf.collect::<Vec<_>>());
                     let note = note.or(view.rough.then(bar::rough));
                     let deaf = input.as_ref().is_none_or(Input::deaf);
-                    let note = note.or(deaf.then(bar::unseen));
+                    let note = note.or(deaf.then(bar::unseen)).or(unmarked);
                     Look::running(
                         view.film,
                         &sounds,
                         self.drawn,
+                        tools,
                         view.stage == Stage::Paused,
                         note,
                     )
@@ -826,6 +933,18 @@ impl Recording {
         self.strip.show(look)
     }
 }
+
+const GIVE_UP: Words = Words {
+    title: || tr!("放弃标注", "Discard annotations").to_owned(),
+    body: || {
+        tr!(
+            "取消录屏会一起放弃已画的标注，确定要取消吗？",
+            "Canceling the recording also discards your annotations. Cancel it anyway?"
+        )
+        .to_owned()
+    },
+    discard: || tr!("放弃", "Discard").to_owned(),
+};
 
 const DISCARD: Words = Words {
     title: || tr!("放弃录屏", "Discard recording").to_owned(),

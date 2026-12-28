@@ -29,6 +29,17 @@ pub enum Button {
     /// Those of what is shown of the keys and the mouse.
     Keys,
     Pointer,
+    /// 標注: opens and closes the bar with the tools.
+    Annotate,
+}
+
+/// 標注 on the bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tools {
+    /// Windows can not keep them out of the film (SC-EDGE-1113).
+    Never,
+    Closed,
+    Open,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +51,8 @@ pub struct Item {
     pub enabled: bool,
     /// Only for a switch.
     pub switch: Option<Switch>,
+    /// What it opens is there.
+    pub open: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +107,7 @@ fn item(button: Button, label: &'static str) -> Item {
         or: label,
         enabled: true,
         switch: None,
+        open: false,
     }
 }
 
@@ -137,6 +151,22 @@ pub fn unseen() -> &'static str {
     tr!("无法显示按键与鼠标", "Keys and mouse can’t be shown")
 }
 
+/// Why there is no annotating (SC-EDGE-1113).
+pub fn unmarked() -> &'static str {
+    tr!(
+        "标注需要 Windows 10 2004 或更高版本",
+        "Annotating needs Windows 10 version 2004 or later"
+    )
+}
+
+fn annotate(tools: Tools) -> Item {
+    Item {
+        enabled: tools != Tools::Never,
+        open: tools == Tools::Open,
+        ..item(Button::Annotate, tr!("标注", "Annotate"))
+    }
+}
+
 fn cancel(escape: bool) -> Item {
     let label = if escape {
         tr!("取消 Esc", "Cancel Esc")
@@ -163,6 +193,7 @@ impl Look {
         (width, height): (i32, i32),
         sounds: &[(Source, Switch)],
         drawn: Drawn,
+        tools: Tools,
         start: bool,
         note: Option<&'static str>,
         escape: bool,
@@ -171,7 +202,7 @@ impl Look {
             enabled: start,
             ..item(Button::Start, tr!("开始", "Start"))
         };
-        let items = switches(sounds, drawn).chain([start, cancel(escape)]);
+        let items = switches(sounds, drawn).chain([annotate(tools), start, cancel(escape)]);
         Self {
             note,
             // The note comes with a click on a switch.
@@ -194,6 +225,7 @@ impl Look {
         film: u64,
         sounds: &[(Source, Switch)],
         drawn: Drawn,
+        tools: Tools,
         paused: bool,
         note: Option<&'static str>,
     ) -> Self {
@@ -215,6 +247,7 @@ impl Look {
             note
         };
         let buttons = [
+            annotate(tools),
             change,
             item(Button::Finish, tr!("完成", "Done")),
             item(Button::Abandon, tr!("放弃", "Discard")),
@@ -336,6 +369,10 @@ impl Plan {
                 (_, true) => canvas.fill(at, corner, WHITE, 0.14),
                 (_, false) => canvas.fill(at, corner, WHITE, 0.06),
             }
+            if item.open {
+                canvas.fill(at, corner, ACCENT, 0.55);
+                canvas.outline(at, corner, 1.2 * scale, WHITE, 0.55);
+            }
             let label = gdi_text::label(item.label, font, strong)?;
             let mut left = r.left + (r.width() - label.width as i32) / 2;
             if let Some(switch) = item.switch {
@@ -407,18 +444,22 @@ pub fn fits_beside(layout: &Layout, region: DesktopRect, shown: Shown) -> bool {
         shown,
         pointer: true,
     };
-    let mut looks = vec![Look::running(0, &sounds, drawn, true, None)];
+    // It is asked where there is no annotating.
+    let tools = Tools::Never;
+    let mut looks = vec![Look::running(0, &sounds, drawn, tools, true, None)];
     let notes = sounds.map(|(source, _)| silent(&[source]));
-    for note in notes.into_iter().flatten().chain([rough(), unseen()]) {
+    let others = [rough(), unseen(), unmarked()];
+    for note in notes.into_iter().flatten().chain(others) {
         looks.push(Look::ready(
             (region.width(), region.height()),
             &sounds,
             drawn,
+            tools,
             true,
             Some(note),
             true,
         ));
-        looks.push(Look::running(0, &sounds, drawn, false, Some(note)));
+        looks.push(Look::running(0, &sounds, drawn, tools, false, Some(note)));
     }
     looks.iter().all(|look| !place(look, monitor, region).2)
 }
@@ -531,20 +572,24 @@ impl Hint {
         })
     }
 
-    /// In the middle at the bottom of the region (SC-REQ-1129), above the bar if
-    /// that is there.
-    pub fn place(&self, region: DesktopRect, bar: Option<DesktopRect>, dpi: u32) -> Point {
+    /// In the middle at the bottom of the region (SC-REQ-1129), above the bars if
+    /// they are there.
+    pub fn place(&self, region: DesktopRect, bars: [Option<DesktopRect>; 2], dpi: u32) -> Point {
         let away = px(dpi, AWAY);
         let x = region.left.midpoint(region.right) - self.size.0 / 2;
         let above = |bottom: i32| Point {
             x: x.max(region.left),
             y: (bottom - away - self.size.1).max(region.top),
         };
-        let usual = above(region.bottom);
-        let there = sized(usual.x, usual.y, self.size);
-        match bar.filter(|bar| bar.intersection(there).is_some()) {
-            Some(bar) => above(bar.top),
-            None => usual,
+        let mut at = above(region.bottom);
+        // Above one of them it can be on the other.
+        for _ in bars {
+            let there = sized(at.x, at.y, self.size);
+            let mut covered = bars.iter().flatten();
+            if let Some(bar) = covered.find(|bar| bar.intersection(there).is_some()) {
+                at = above(bar.top);
+            }
         }
+        at
     }
 }

@@ -27,6 +27,16 @@ impl LocalRect {
         (self.left < self.right && self.top < self.bottom).then_some(self)
     }
 
+    /// The least rectangle that holds both.
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
     pub fn clip(self, width: u32, height: u32) -> Option<Self> {
         Self {
             left: self.left.max(0),

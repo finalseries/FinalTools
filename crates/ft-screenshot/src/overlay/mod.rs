@@ -3,13 +3,13 @@
 //! last strong reference and consumes cancellation after dispatch.
 mod canvas;
 mod detect;
-mod frame;
+pub(crate) mod frame;
 mod interaction;
 mod loupe;
 mod output;
 pub(crate) mod pick;
 mod recognize;
-mod toolbar;
+pub(crate) mod toolbar;
 use ft_screenshot::{glass::Hsv, output::capture::Capture};
 use ft_shot_core::{settings::Settings, wire::SaveOptions};
 pub(super) use output::Output;
@@ -402,6 +402,13 @@ impl<F: Background> Overlay<F> {
     pub fn record(&self) -> Option<DesktopRect> {
         let rect = self.region.borrow().rect()?;
         self.record.get().then_some(rect)
+    }
+
+    /// The marks on it, with all that was done to them. They go on in the film.
+    pub fn take_marks(&self) -> AnnotateSession {
+        let mut session = self.annotate.take();
+        session.set_tool(None);
+        session
     }
 
     pub fn merge_state(&self, mut state: State) -> State {
@@ -890,7 +897,7 @@ fn cursor() -> Option<Point> {
 
 /// What to show of the layer at hand: a mark on its way always has a border,
 /// also a redaction, whose own edge can be hard to see.
-fn focus(selection: DesktopRect, session: &AnnotateSession) -> Option<Focus> {
+pub(crate) fn focus(selection: DesktopRect, session: &AnnotateSession) -> Option<Focus> {
     let at = |p: LocalPoint| {
         let LocalPoint { x, y } = p;
         selection.desktop(Point { x, y })
@@ -937,7 +944,7 @@ fn focus(selection: DesktopRect, session: &AnnotateSession) -> Option<Focus> {
     })
 }
 
-fn layer_shape(grip: Grip) -> PCWSTR {
+pub(crate) fn layer_shape(grip: Grip) -> PCWSTR {
     match grip {
         Grip::Move => IDC_SIZEALL,
         Grip::Start | Grip::End => IDC_CROSS,

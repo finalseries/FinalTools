@@ -1,7 +1,8 @@
-//! The toolbar as glass over the frozen picture. Everything is painted into
-//! one private buffer, so no half-painted state reaches the screen.
+//! The toolbar as glass over the frozen picture, or as plates over the live
+//! screen. Everything is painted into one private buffer, so no half-painted
+//! state reaches the screen.
 use super::*;
-use crate::annotate_win::gdi_text;
+use crate::{annotate_win::gdi_text, scroll::bar::rounded};
 use ft_common::{tr, trf};
 use ft_screenshot::{
     annotate::GlyphMask,
@@ -12,7 +13,7 @@ const DANGER: Rgb = [214, 48, 49];
 
 /// What does not change between two frames.
 #[derive(Default)]
-pub(in crate::overlay) struct Cache {
+pub(crate) struct Cache {
     /// The picture behind the panes, and the two rows of glass over it.
     behind: Vec<u8>,
     glass: Vec<u8>,
@@ -104,7 +105,7 @@ fn icon_of(button: Button) -> Option<Icon> {
         Button::Output(Selection::Pin) => Icon::Pin,
         Button::Output(_) => Icon::Save,
         Button::SaveAs => Icon::SaveAs,
-        Button::Cancel | Button::LayerDelete => Icon::Trash,
+        Button::Cancel | Button::LayerDelete | Button::Clear => Icon::Trash,
         Button::LayerUp => Icon::Up,
         Button::LayerDown => Icon::Down,
         _ => return None,
@@ -122,7 +123,7 @@ impl Bar {
         cache: &mut Cache,
         area: DesktopRect,
         behind: impl FnOnce(&mut Vec<u8>) -> Result<(), Notice>,
-        overlay: &Overlay<impl Background>,
+        shown: &Shown,
     ) -> Result<(), Notice> {
         let (w, h) = (area.width() as usize, area.height() as usize);
         let scale = self.dpi as f32 / 96.;
@@ -164,9 +165,9 @@ impl Bar {
             scale,
         };
         for (piece, r) in self.main_pieces().chain(self.sub_pieces()) {
-            self.piece(&mut brush, piece, r, overlay)?;
+            self.piece(&mut brush, piece, r, shown)?;
         }
-        self.palette(&mut brush, overlay)?;
+        self.palette(&mut brush, shown)?;
         if let Some((text, r)) = self.tip() {
             let r = brush.rect(r);
             brush.canvas.pane(r, 9. * scale, scale);
@@ -180,7 +181,7 @@ impl Bar {
         brush: &mut Brush,
         piece: Piece,
         r: DesktopRect,
-        overlay: &Overlay<impl Background>,
+        shown: &Shown,
     ) -> Result<(), Notice> {
         let s = brush.scale;
         match piece {
@@ -201,13 +202,13 @@ impl Bar {
                 }
             }
             Piece::Layer => {
-                let session = overlay.annotate.borrow();
+                let session = shown.session;
                 let at = session.selected().map_or(0, |at| at + 1);
                 let text = trf!("图层 {at}/{}", "Layer {at}/{}", session.active_count());
                 let r = brush.rect(r);
                 brush.text(r, &text, 13., false, 0.85)?;
             }
-            Piece::Button(button) => self.button(brush, button, r, overlay)?,
+            Piece::Button(button) => self.button(brush, button, r, shown)?,
         }
         Ok(())
     }
@@ -217,14 +218,14 @@ impl Bar {
         brush: &mut Brush,
         button: Button,
         r: DesktopRect,
-        overlay: &Overlay<impl Background>,
+        shown: &Shown,
     ) -> Result<(), Notice> {
         let s = brush.scale;
-        let enabled = overlay.enabled(button);
-        let down = overlay.pressed.get() == Some(button);
+        let enabled = (shown.enabled)(button);
+        let down = shown.pressed == Some(button);
         let hover = enabled && (down || self.hover == Some(button));
-        let session = overlay.annotate.borrow();
-        if button == Button::Output(Selection::Copy) {
+        let session = shown.session;
+        if matches!(button, Button::Output(Selection::Copy) | Button::End) {
             let side = brush.rect(r);
             let pill = Rect::new(side.x, side.y + (side.h - 36. * s) / 2., side.w, 36. * s);
             let radius = pill.h / 2.;
@@ -235,6 +236,9 @@ impl Bar {
                 brush.canvas.outline(pill, radius, 1.6 * s, WHITE, 0.75);
             }
             let alpha = if enabled { 1. } else { 0.5 };
+            if button == Button::End {
+                return brush.text(pill, tr!("结束标注", "Done"), 14., true, alpha);
+            }
             let camera = Rect::new(pill.x + 12. * s, pill.y + 8. * s, 20. * s, 20. * s);
             icon(&mut brush.canvas, Icon::Camera, camera, WHITE, alpha);
             let text = Rect::new(pill.x + 34. * s, pill.y, pill.w - 46. * s, pill.h);
@@ -268,7 +272,7 @@ impl Bar {
             let pill = Rect::new(r.x + 2. * s, r.y + 7. * s, r.w - 4. * s, r.h - 14. * s);
             let fill = if hover || self.palette { 0.24 } else { 0.1 };
             brush.canvas.fill(pill, pill.h / 2., WHITE, fill);
-            let color = overlay.color_now();
+            let color = shown.color();
             let at = (pill.x + pill.h / 2., pill.center().1);
             brush.canvas.knob(at, 10. * s, Some(rgb(color)), s);
             let side = 14. * s;
@@ -286,7 +290,7 @@ impl Bar {
             _ => false,
         };
         let back = brush.square(r, 34.);
-        let danger = matches!(button, Button::Cancel | Button::LayerDelete);
+        let danger = matches!(button, Button::Cancel | Button::LayerDelete | Button::Clear);
         if selected {
             brush.canvas.button(back, 10. * s, ACCENT, s);
         }
@@ -310,15 +314,15 @@ impl Bar {
         Ok(())
     }
 
-    fn palette(self, brush: &mut Brush, overlay: &Overlay<impl Background>) -> Result<(), Notice> {
+    fn palette(self, brush: &mut Brush, shown: &Shown) -> Result<(), Notice> {
         let Some(pane) = self.palette_rect() else {
             return Ok(());
         };
         let s = brush.scale;
         let pane = brush.rect(pane);
         brush.canvas.pane(pane, 18. * s, s);
-        let hsv = overlay.hsv_now();
-        let color = overlay.color_now();
+        let hsv = shown.hsv;
+        let color = shown.color();
         for (button, slot) in self.palette_slots() {
             let r = brush.rect(slot);
             match button {
@@ -363,6 +367,53 @@ impl Bar {
     }
 }
 
+/// What lies behind the plates: not the screen, for that changes.
+const BEHIND: [u8; 4] = [38, 27, 22, 255];
+
+/// The bar over a live screen, as premultiplied pixels of a window. Nothing of
+/// it is outside of the plates.
+pub(crate) fn plates(
+    cache: &mut Cache,
+    bar: Bar,
+    shown: &Shown,
+) -> Result<(DesktopRect, Vec<u8>), Notice> {
+    let area = bar.area();
+    let (w, h) = (area.width() as usize, area.height() as usize);
+    let behind = |out: &mut Vec<u8>| {
+        out.try_reserve_exact(w * h * 4)
+            .map_err(|_| Notice::OutOfMemory)?;
+        out.extend(std::iter::repeat_n(BEHIND, w * h).flatten());
+        Ok(())
+    };
+    bar.draw(cache, area, behind, shown)?;
+    let mut out = vec![0; w * h * 4];
+    let tip = bar.tip().map(|(_, r)| r);
+    let half = |r: DesktopRect| r.height() as f32 / 2.;
+    let panes = [
+        (Some(bar.rect), half(bar.rect)),
+        (bar.sub_rect(), bar.sub_rect().map_or(0., half)),
+        (bar.palette_rect(), 18. * bar.dpi as f32 / 96.),
+        (tip, 9. * bar.dpi as f32 / 96.),
+    ];
+    for (pane, radius) in panes {
+        let Some(pane) = pane.and_then(|r| r.intersection(area)) else {
+            continue;
+        };
+        let wide = pane.width() as usize * 4;
+        let row = |y: i32| ((y - area.top) as usize * w + (pane.left - area.left) as usize) * 4;
+        let mut plate = Vec::new();
+        for y in pane.top..pane.bottom {
+            plate.extend_from_slice(&cache.out[row(y)..][..wide]);
+        }
+        let size = (pane.width() as usize, pane.height() as usize);
+        rounded(&mut plate, size, radius)?;
+        for (y, from) in (pane.top..).zip(plate.chunks(wide)) {
+            out[row(y)..][..wide].copy_from_slice(from);
+        }
+    }
+    Ok((area, out))
+}
+
 /// Paint before the frozen picture, then keep that off this area.
 // https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-setdibitstodevice
 pub(in crate::overlay) fn paint(
@@ -374,8 +425,15 @@ pub(in crate::overlay) fn paint(
     let area = bar.area();
     let mut cache = overlay.glass.borrow_mut();
     let cache = &mut *cache;
+    let session = overlay.annotate.borrow();
+    let shown = Shown {
+        session: &session,
+        pressed: overlay.pressed.get(),
+        enabled: &|button| overlay.enabled(button),
+        hsv: overlay.hsv_now(),
+    };
     if bar
-        .draw(cache, area, |out| frame.copy(area, out), overlay)
+        .draw(cache, area, |out| frame.copy(area, out), &shown)
         .is_err()
     {
         return false;

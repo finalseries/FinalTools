@@ -494,6 +494,33 @@ fn a_long_picture_takes_the_region_and_only_without_marks() {
     assert!(!o.enabled(Button::Scroll));
 }
 
+/// SC-REQ-1101 of the recording, SC-EDGE-1113.
+#[test]
+fn a_recording_takes_the_region_and_the_marks_along() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let o = ready();
+    click(&o, Button::Tool(Tool::Rect));
+    o.input(Input::Down(Point { x: 120, y: 120 }));
+    o.input(Input::Up(Point { x: 200, y: 180 }));
+    assert_eq!(o.record(), None);
+    if !crate::scroll::can_leave_out() {
+        assert!(!o.enabled(Button::Record));
+        return;
+    }
+    let marks = o.annotate.borrow().active_marks().to_vec();
+    assert_eq!(marks.len(), 1);
+    click(&o, Button::Record);
+    let rect = o.region.borrow().rect().unwrap();
+    assert_eq!((o.record(), o.close.get()), (Some(rect), true));
+    let mut taken = o.take_marks();
+    assert!(taken.active_marks() == marks);
+    // Nothing is at hand, and what was done can still be undone.
+    assert_eq!((taken.selected_tool(), taken.selected()), (None, None));
+    assert!(taken.undo() && taken.active_count() == 0);
+}
+
 #[test]
 fn full_screen_grip_frees_the_covered_canvas_and_stays_on_screen() {
     let _guard = crate::pin_window::NATIVE_TEST
