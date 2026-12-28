@@ -139,6 +139,11 @@ fn from_right(c: char) -> bool {
     !number && matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}' | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
 }
 
+/// Whether a line is read from its right end: its first letter says so, whatever numbers and signs are before it.
+fn begins_right(text: &str) -> bool {
+    text.chars().find(|c| from_right(*c) || c.is_alphabetic()).is_some_and(from_right)
+}
+
 /// Some letters that are drawn as one, and where that is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Drawn {
@@ -220,9 +225,7 @@ pub(crate) fn glides(text: SharedString, glide: Glide, rest: Hsla) -> impl IntoE
             let (wide, room) = (f32::from(line.width()), f32::from(b.size.width));
             let over = wide - room;
             let mixed = text.chars().any(from_right);
-            let all = if mixed || glide.sung.is_some() { drawn(&text, &glyphs(&line), wide) } else { vec![] };
-            // Its first letter is on the right.
-            let backwards = mixed && end_of(&all, 0.) > wide / 2.;
+            let all = glide.sung.map_or_else(Vec::new, |_| drawn(&text, &glyphs(&line), wide));
             let till = glide.sung.map(|s| end_of(&all, s.letters));
             let long = over > 0.5;
             let shift = |till| if long { glide.shift(wide / f32::from(font), over, room, till) } else { 0. };
@@ -231,7 +234,7 @@ pub(crate) fn glides(text: SharedString, glide: Glide, rest: Hsla) -> impl IntoE
             if glide.goes_on(more) {
                 window.request_animation_frame();
             }
-            if backwards && till.is_none() && long {
+            if till.is_none() && long && begins_right(&text) {
                 gone = over - gone;
             }
             let coloured = |full: Hsla, window: &Window| {
@@ -360,6 +363,8 @@ mod tests {
         let line = drawn("אבג", &[(4, 0.), (2, 10.), (0, 20.)], 30.);
         assert_eq!([0., 1., 1.5, 3.].map(|n| end_of(&line, n)), [30., 20., 15., 0.]);
         assert_eq!(halves(&line, 1.), [(0., 20., false), (20., 30., true)]);
+        let right = ["אבג", "(1) אב cd", "١٢٣٤٥٦٧٨٩٠ حب", "1234567890 אב"].map(begins_right);
+        assert_eq!((right, ["ab אב", "一 אב", "123", ""].map(begins_right)), ([true; 4], [false; 4]));
         // But its numbers are not.
         let line = drawn("١٢", &[(0, 0.), (2, 10.)], 20.);
         assert_eq!((end_of(&line, 0.5), halves(&line, 1.)), (5., vec![(0., 10., true), (10., 20., false)]));
