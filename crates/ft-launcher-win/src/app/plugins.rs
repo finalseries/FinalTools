@@ -8802,10 +8802,20 @@ pub(super) fn current() -> Option<PluginsNow> {
     Some(now)
 }
 
-/// How many updates 立即更新 in the input window's bar brings in: those of 全部更新, while a step can begin. Asked for with
+/// The updates 立即更新 in the input window's bar brings in, by id: those of 全部更新, while a step can begin. Asked for with
 /// every frame, also with one drawn while the state is in use: that one does without.
-pub(super) fn offered() -> usize {
-    LIVE.with(|l| l.try_borrow().ok()?.as_ref().filter(|l| !l.wanted.busy() && may_connect(l).is_ok()).map(|l| together::updates(l).len())).unwrap_or(0)
+pub(super) fn offered() -> Vec<(String, Version)> {
+    LIVE.with(|l| {
+        let l = l.try_borrow().ok()?;
+        let l = l.as_ref().filter(|l| !l.wanted.busy() && may_connect(l).is_ok())?;
+        Some(together::updates(l).into_iter().map(|e| (e.id.clone(), e.version)).collect())
+    })
+    .unwrap_or_default()
+}
+
+/// 全部更新 for these alone.
+pub(super) fn update_these(these: &[(String, Version)]) {
+    together::start(Some(these));
 }
 
 /// Whether a step of the store is under way, or those chosen in the installer are still to come.
@@ -8841,7 +8851,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
         PluginsAct::Source(id) => show_source(&id),
         PluginsAct::Install { id, version } => start_install(&id, version),
-        PluginsAct::UpdateAll => together::start(),
+        PluginsAct::UpdateAll => together::start(None),
         PluginsAct::Want(id) => {
             with_live(|l| {
                 if !l.wanted.busy() {

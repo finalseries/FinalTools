@@ -134,14 +134,15 @@ One press brings in all of it. The plug-ins go first, as with 全部更新, and 
 重新启动以更新: fetched if it is not here, checked, installed, and started again. A release that was on its way unasked is not
 fetched twice: the person's press takes it over (`Updater::install_asked`), and it is installed as soon as it is here; if it is
 cut it still counts as one of the three tries on their own (rule 4). The program is updated only where the button named that very
-version: one found while the plug-ins come is offered afterwards, and 重试 asks for no more than the first press did. The rules above hold: the button is one more place to give
+version, and the same goes for each plug-in: what is found meanwhile is offered afterwards, and 重试 asks for no more than the first
+press did. The rules above hold: the button is one more place to give
 the answer rule 1 asks for.
 
 The look (the owner's choice of the same day) is one outline, like that of a key in the bar, which stays while what is in it
 changes: a sign, then a ring, then a check. One ring fills over all that the press brings in, by bytes: the packages as they
 come and the program's `.part` file. It goes only forwards and takes a third of a second at least. While the program restarts it
 turns. What comes to nothing is said there too, for six seconds, 更新失败 with why under a resting pointer, and a press tries
-again; where the window is not up, or something goes on or did come in, a notice says it.
+again, except while a check or a step of the store is under way; where the window is not up, or something goes on or did come in, a notice says it.
 
 Once it is in, the input window says so: 已更新到 0.14.0, or the plug-in's name and version, or how many, for seven seconds from the
 first frame that shows it. The check is drawn, a light runs along the bar's edge and the window's edge shines in the accent, once,

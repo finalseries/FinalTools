@@ -181,21 +181,22 @@ pub(super) fn updates(l: &Live) -> Vec<&Entry> {
     l.found.iter().filter_map(|f| update_of(f, &l.record, entries)).collect()
 }
 
-/// 全部更新 pressed.
-pub(super) fn start() {
+/// 全部更新 pressed; or a button that named `only` these.
+pub(super) fn start(only: Option<&[(String, Version)]>) {
     // As the folders are now.
     rescan();
     with_live(|l| {
         if let Err(why) = may_connect(l) {
             return l.say(why);
         }
-        let mut left: Vec<Entry> = updates(l).into_iter().cloned().collect();
+        let all: Vec<Entry> = updates(l).into_iter().cloned().collect();
+        let mut left: Vec<Entry> = all.iter().filter(|e| only.is_none_or(|o| o.iter().any(|(id, v)| *id == e.id && *v == e.version))).cloned().collect();
         // Most often in the order they come, so that none waits here for a larger one.
         left.sort_by_key(|e| e.size);
         let left = VecDeque::from(left);
         let (loaded, broken) = installed_now(l);
         let waiting = loaded.into_iter().filter_map(|p| p.update).chain(broken.into_iter().filter(|b| b.outdated).filter_map(|b| b.entry).filter(Entry::runnable));
-        let apart: Vec<String> = waiting.filter(|e| !left.contains(e)).map(|e| e.name).collect();
+        let apart: Vec<String> = waiting.filter(|e| !all.contains(e)).map(|e| e.name).collect();
         if left.is_empty() {
             // The page showed one, whose folder has gone or changed since.
             return l.say(ft_common::lang::sentences([text::CHANGED_MEANWHILE.s(), &text::updated_all(&[], &[], &apart)]));
@@ -311,15 +312,15 @@ mod tests {
     fn a_press_in_the_input_windows_bar_is_told_there_once_they_are_in() {
         let (data, asked) = begin("together-bar");
         act(PluginsAct::Refresh);
-        assert_eq!((offered(), stepping()), (0, true), "not while a step is under way");
+        assert_eq!((offered().len(), stepping()), (0, true), "not while a step is under way");
         wait_and_drain();
-        assert_eq!((offered(), under_way(), stepping()), (1, None, false));
+        assert_eq!((offered().len(), under_way(), stepping()), (1, None, false));
         renew::pressed();
         renew::pressed();
-        assert_eq!((offered(), under_way().map(|p| p.count)), (0, Some(1)));
+        assert_eq!((offered().len(), under_way().map(|p| p.count)), (0, Some(1)));
         assert_eq!(renew::told(true, Instant::now()), None, "not before it is in");
         wait_and_drain();
-        assert_eq!((version_of("echo").as_str(), offered(), under_way(), asked().len()), ("0.2.0", 0, None, 3));
+        assert_eq!((version_of("echo").as_str(), offered().len(), under_way(), asked().len()), ("0.2.0", 0, None, 3));
         assert_eq!(renew::told(true, Instant::now()).map(|(says, _)| says).as_deref(), Some("「Echo」已更新到 0.2.0"));
         assert_eq!(renew::told(true, Instant::now() + Duration::from_secs(60)), None, "and not for long: nothing of it is left to the next test on this thread");
         over(&data);
@@ -400,6 +401,18 @@ mod tests {
         drop(held);
         threads.into_iter().for_each(|w| w.join().unwrap());
         assert_eq!(ahead.state().0.len(), 2, "those nobody had begun are left");
+        over(&data);
+    }
+
+    #[test]
+    fn those_that_were_named_go_in_and_no_other() {
+        let (data, asked) = two("together-named");
+        let all = offered();
+        assert_eq!(all.len(), 2);
+        update_these(&[("echo".into(), v("0.2.0")), ("before".into(), v("0.0.9"))]);
+        wait_and_drain();
+        assert_eq!((version_of("echo").as_str(), version_of("before").as_str(), at_work(), asked().len()), ("0.2.0", "0.1.0", false, 1));
+        assert_eq!(line(), text::updated_all(&[("Echo".into(), v("0.2.0"))], &[], &[]), "the other needs no question of its own");
         over(&data);
     }
 

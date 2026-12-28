@@ -1407,7 +1407,7 @@ impl Render for InputWindow {
             (None, None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref(), widest.min(spare).max(0.0))),
         };
         let moving = gauges.iter().filter_map(|g| glow::pace(g.glow, scene.still)).chain(scene.panel.as_ref().and_then(|p| glows(&p.tree.root, scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.sound_pace(scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.talk_pace(scene.still)));
-        let moving = moving.chain(scene.fresh.map(|at| fresh::pace(at, scene.still))).chain(scene.footer.renewal.as_ref().and_then(footer::pace)).min();
+        let moving = moving.chain(scene.fresh.map(|at| fresh::pace(at, scene.still || t.high_contrast))).chain(scene.footer.renewal.as_ref().and_then(footer::pace)).min();
         if moving == Some(std::time::Duration::ZERO) {
             window.request_animation_frame();
         } else if let Some(after) = moving {
@@ -4727,7 +4727,8 @@ mod tests {
         assert!(mark(cx, "ft-footer-renewal").is_none());
         for (renewal, told) in [
             (footer::Renewal::Offer { verb: "更新并重启".into(), what: "0.14.0 + 2 个插件".into(), restarts: true }, vec![InputEvent::RenewClicked]),
-            (footer::Renewal::Failed { says: "更新失败".into(), verb: "重试".into(), why: "下载失败".into() }, vec![InputEvent::RenewClicked]),
+            (footer::Renewal::Failed { says: "更新失败".into(), verb: Some("重试".into()), why: "下载失败".into() }, vec![InputEvent::RenewClicked]),
+            (footer::Renewal::Failed { says: "更新失败".into(), verb: None, why: "下载失败".into() }, vec![]),
             (footer::Renewal::Under { says: "正在重启…".into(), part: None }, vec![]),
             (footer::Renewal::Under { says: "下载更新".into(), part: Some(0.4) }, vec![]),
             (footer::Renewal::Done { says: "已更新到 0.14.0".into(), at: 0.2 }, vec![]),

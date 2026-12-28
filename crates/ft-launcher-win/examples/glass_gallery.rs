@@ -326,7 +326,7 @@ impl input::InputHost for Renewed {
             scene.fresh = Some(at - end).filter(|at| *at < footer::TELLS);
             Done { says: if self.2 { "已更新 2 个插件".into() } else { text::updated_to("0.14.0") }, at: at - end }
         } else {
-            Failed { says: text::FAILED.to_string(), verb: text::AGAIN.to_string(), why: "下载失败，请检查网络后重试。".into() }
+            Failed { says: text::FAILED.to_string(), verb: Some(text::AGAIN.to_string()), why: "下载失败，请检查网络后重试。".into() }
         });
         scene
     }

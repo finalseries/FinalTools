@@ -27,7 +27,7 @@ const LOOK_AGAIN: Duration = Duration::from_millis(400);
 
 /// Until the next picture: at once while something moves, else now and then.
 pub(super) fn pace(at: f32, still: bool) -> Duration {
-    let goes = footer::TELLS - footer::FADES;
+    let goes = if still { footer::TELLS } else { footer::TELLS - footer::FADES };
     if (at < LASTS && !still) || at >= goes {
         return Duration::ZERO;
     }
@@ -107,6 +107,7 @@ mod tests {
         let goes = footer::TELLS - footer::FADES;
         assert!(pace(goes - 0.1, false) <= Duration::from_millis(101), "in time for the words to go");
         assert_eq!(pace(goes, false), Duration::ZERO);
+        assert!(pace(goes, true) > Duration::from_millis(200), "they go at once where nothing moves");
         assert_eq!((shine(LASTS, false), shine(LASTS, true), shine(-1.0, false)), (0.0, 0.0, 0.0));
     }
 

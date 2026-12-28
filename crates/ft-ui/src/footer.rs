@@ -65,8 +65,9 @@ pub enum Renewal {
     Under { says: String, part: Option<f32> },
     /// The one the person asked for is in, and the window says so for this many seconds already.
     Done { says: String, at: f32 },
-    /// The one the person asked for did not come in; a press tries it again. `why` comes up under a resting pointer.
-    Failed { says: String, verb: String, why: String },
+    /// The one the person asked for did not come in; a press tries it again, while there is a `verb` for that. `why` comes up under a
+    /// resting pointer.
+    Failed { says: String, verb: Option<String>, why: String },
 }
 
 /// How soon the bar looks again: how much is here, for a ring that fills without steps, and whether a failure was said for
@@ -288,6 +289,8 @@ fn check(part: f32) -> Lines {
 
 /// What there is of an update. Only an offer, and one that failed, takes a press.
 fn renewal(r: &Renewal, t: &Theme, still: bool, clicked: impl Fn() + 'static) -> Stateful<Div> {
+    // Nothing moves under high contrast either.
+    let still = still || t.high_contrast;
     let accent = Hsla::from(t.selected_background);
     let mark = Hsla::from(t.mark);
     let words = |s: &str| {
@@ -354,24 +357,24 @@ fn renewal(r: &Renewal, t: &Theme, still: bool, clicked: impl Fn() + 'static) ->
             let drawn = if still { 1.0 } else { (at - CHECKS.0) / (CHECKS.1 - CHECKS.0) };
             let out = (at / GOES_OUT).clamp(0.0, 1.0);
             let far = OUT * (1.0 - (1.0 - out).powi(3)) + 1.0;
-            let around = (out < 1.0 && !still && !t.high_contrast).then(|| {
+            let around = (out < 1.0 && !still).then(|| {
                 div().absolute().left(px(-far)).right(px(-far)).top(px(-far)).bottom(px(-far)).rounded_full().border(px(1.5)).border_color(accent.opacity(0.55 * (1.0 - out)))
             });
             shape
                 .border_color(edge(0.55))
-                .opacity(((TELLS - at) / FADES).clamp(0.0, 1.0))
+                .opacity(if still { 1.0 } else { ((TELLS - at) / FADES).clamp(0.0, 1.0) })
                 .child(div().flex_none().size(px(SIGN)).rounded_full().bg(accent).child(lines(vec![(check(drawn), 1.9, t.selected_text.into())])))
                 .child(words(says).font_weight(FontWeight::MEDIUM))
                 .children(around)
         }
         Renewal::Failed { says, verb, why } => {
             let sign = vec![sign::arc(RING, 0.0, 360.0), vec![(8.0, 4.7), (8.0, 8.7)], vec![(8.0, 11.2), (8.0, 11.3)]];
-            pressed(shape)
+            (if verb.is_some() { pressed(shape) } else { shape })
                 .border_color(t.warning)
                 .child(Told(SharedString::from(why.clone())))
                 .child(lines(vec![(sign, sign::WEIGHT, t.warning.into())]))
                 .child(words(says))
-                .child(strong(verb))
+                .children(verb.as_deref().map(strong))
         }
     }
 }
