@@ -1,6 +1,6 @@
 use super::{
     bar::{fits_beside, place, Button, Look as Bar, Plan as Bars},
-    encode::{decoded, pictures, probe, put_in_order, Error, Film, Writer},
+    encode::{decoded, pictures, probe, put_in_order, there, Error, Film, Writer},
     files,
     grab::{Look, Screen},
     job::{now, Job, Order, Plan, Stage, View},
@@ -97,19 +97,17 @@ const SMALL: Film = Film {
     rate: Rate::Thirty,
 };
 
-/// Whether the encoder of the graphics card takes it. None where Windows has
-/// no encoder at all: a server without its media features.
+/// Whether the encoder of the graphics card takes it. None only where Windows
+/// has no media features at all, as some servers do not. An encoder that is
+/// there and does not work is an error.
 fn ready(film: Film) -> Option<bool> {
     // SAFETY: once for the thread of a test.
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    match probe(film) {
-        Ok(hardware) => Some(hardware),
-        Err(Refusal::NoEncoder) => {
-            eprintln!("NOT RUN: Windows has no H.264 encoder here");
-            None
-        }
-        Err(why) => panic!("{why:?}"),
+    if !there() {
+        eprintln!("NOT RUN: Windows has no media features here");
+        return None;
     }
+    Some(probe(film).expect("an encoder for this film"))
 }
 
 fn start(folder: &Folder, film: Film, hardware: bool, screen: &Grey) -> Job {
@@ -446,9 +444,8 @@ fn every_button_is_on_the_bar_and_takes_its_click() {
 #[test]
 fn the_buttons_stay_while_it_records() {
     for button in [Button::Finish, Button::Abandon] {
-        let at = |film, paused, rough| {
-            Bars::of(&Bar::running(film, paused, rough), 96).slot(button)
-        };
+        let at =
+            |film, paused, rough| Bars::of(&Bar::running(film, paused, rough), 96).slot(button);
         for film in [59 * 60 * SECOND, 3 * 3600 * SECOND] {
             assert_eq!(at(0, false, false), at(film, false, false));
         }

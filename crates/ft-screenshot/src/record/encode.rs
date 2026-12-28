@@ -8,20 +8,26 @@
 //! away as well. So they are loaded here.
 // https://learn.microsoft.com/windows/win32/medfound/sink-writer
 // https://learn.microsoft.com/windows/win32/medfound/mpeg-4-file-sink
+use super::files;
 use ft_shot_core::{
     notice::SaveError,
     record::{bitrate, Rate, Refusal, SECOND},
 };
-use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::Path, sync::OnceLock};
+use std::{
+    ffi::c_void,
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        OnceLock,
+    },
+};
 use windows::{
     core::{s, w, Interface, GUID, HRESULT, PCWSTR},
     Win32::{
         Foundation::*,
         Media::MediaFoundation::*,
-        System::{
-            Com::StructuredStorage::CreateStreamOnHGlobal,
-            LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
-        },
+        System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
     },
 };
 
@@ -40,7 +46,6 @@ struct Calls {
         PCWSTR,
         Out,
     ) -> HRESULT,
-    stream: unsafe extern "system" fn(*mut c_void, Out) -> HRESULT,
     writer: unsafe extern "system" fn(PCWSTR, *mut c_void, *mut c_void, Out) -> HRESULT,
     reader: unsafe extern "system" fn(*mut c_void, *mut c_void, Out) -> HRESULT,
 }
@@ -69,7 +74,6 @@ fn calls() -> Option<&'static Calls> {
                 sample: find!(plat, "MFCreateSample"),
                 buffer: find!(plat, "MFCreateMemoryBuffer"),
                 file: find!(plat, "MFCreateFile"),
-                stream: find!(plat, "MFCreateMFByteStreamOnStream"),
                 writer: find!(rw, "MFCreateSinkWriterFromURL"),
                 reader: find!(rw, "MFCreateSourceReaderFromByteStream"),
             };
@@ -173,36 +177,40 @@ impl Film {
 }
 
 fn wide(path: &Path) -> Vec<u16> {
+    let path = files::any_length(path);
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-/// A new file. One that is there already stays as it is.
-fn create(calls: &Calls, path: &Path) -> Result<IMFByteStream> {
-    let path = wide(path);
-    // SAFETY: the name ends with a null and outlives the call.
-    made(|out| unsafe {
-        (calls.file)(
-            MF_ACCESSMODE_READWRITE,
-            MF_OPENMODE_FAIL_IF_EXIST,
-            MF_FILEFLAGS_NONE,
-            PCWSTR(path.as_ptr()),
-            out,
-        )
-    })
+/// Takes the name, unless there is a file already. The writer then opens the
+/// empty file again, for it can not be handed a file that is open: with a byte
+/// stream it takes every picture and fails at the end.
+fn take(path: &Path) -> Result<()> {
+    let new = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path);
+    match new {
+        Ok(_) => Ok(()),
+        Err(e) => Err(windows::core::Error::from(e).into()),
+    }
 }
 
-fn sink(
-    calls: &Calls,
-    to: &IMFByteStream,
-    container: &GUID,
-    hardware: bool,
-) -> Result<IMFSinkWriter> {
-    // SAFETY: every object outlives the calls, and the writer keeps the stream.
+/// Into a file of this name, which is lost.
+fn sink(calls: &Calls, to: &Path, container: &GUID, hardware: bool) -> Result<IMFSinkWriter> {
+    let to = wide(to);
+    // SAFETY: the name ends with a null, and all of it outlives the calls.
     unsafe {
         let options: IMFAttributes = made(|out| (calls.attributes)(out, 2))?;
         options.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, container)?;
         options.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hardware.into())?;
-        made(|out| (calls.writer)(PCWSTR::null(), to.as_raw(), options.as_raw(), out))
+        made(|out| {
+            (calls.writer)(
+                PCWSTR(to.as_ptr()),
+                std::ptr::null_mut(),
+                options.as_raw(),
+                out,
+            )
+        })
     }
 }
 
@@ -210,23 +218,16 @@ fn sink(
 pub struct Writer {
     calls: &'static Calls,
     writer: IMFSinkWriter,
-    to: IMFByteStream,
+    path: PathBuf,
     film: Film,
 }
 
 impl Writer {
     pub fn create(path: &Path, film: Film, hardware: bool) -> Result<Self> {
         let calls = library()?;
-        let to = create(calls, path)?;
-        Self::over(calls, to, film, hardware).inspect_err(|_| {
-            // It is new and has nothing in it.
-            let _ = std::fs::remove_file(path);
-        })
-    }
-
-    fn over(calls: &'static Calls, to: IMFByteStream, film: Film, hardware: bool) -> Result<Self> {
-        let writer = sink(calls, &to, &MFTranscodeContainerType_FMPEG4, hardware);
-        let start = |writer: &IMFSinkWriter| -> Result<()> {
+        take(path)?;
+        let start = || -> Result<IMFSinkWriter> {
+            let writer = sink(calls, path, &MFTranscodeContainerType_FMPEG4, hardware)?;
             // SAFETY: calls on objects of our own.
             unsafe {
                 let coded = film.media(calls, &MFVideoFormat_H264)?;
@@ -239,19 +240,19 @@ impl Writer {
                 let plain = film.media(calls, &MFVideoFormat_NV12)?;
                 writer.SetInputMediaType(stream, &plain, None)?;
                 writer.BeginWriting()?;
-                Ok(())
             }
+            Ok(writer)
         };
-        match writer.and_then(|writer| start(&writer).map(|()| writer)) {
+        match start() {
             Ok(writer) => Ok(Self {
                 calls,
                 writer,
-                to,
+                path: path.to_owned(),
                 film,
             }),
             Err(e) => {
-                // SAFETY: nothing uses it any more. The file has to be free.
-                let _ = unsafe { to.Close() };
+                // It is new and has nothing in it.
+                let _ = std::fs::remove_file(path);
                 Err(e)
             }
         }
@@ -279,45 +280,37 @@ impl Writer {
 
     /// Bytes in the file so far.
     pub fn size(&self) -> u64 {
-        // SAFETY: a query on an object of our own.
-        unsafe { self.to.GetLength() }.unwrap_or(0)
+        // The folder does not know it before the file is closed.
+        let file = std::fs::File::open(&self.path).and_then(|file| file.metadata());
+        file.map_or(0, |file| file.len())
     }
 
     /// The file is closed after this, also if it fails.
     pub fn finish(self) -> Result<()> {
-        // SAFETY: the last calls on objects of our own.
-        unsafe {
-            let done = self.writer.Finalize();
-            drop(self.writer);
-            let closed = self.to.Close();
-            done?;
-            Ok(closed?)
-        }
+        // SAFETY: the last call on an object of our own.
+        Ok(unsafe { self.writer.Finalize() }?)
     }
 
     /// Without what the encoder still has. The file is closed after this.
-    pub fn abandon(self) {
-        // SAFETY: as above.
-        unsafe {
-            drop(self.writer);
-            let _ = self.to.Close();
-        }
-    }
+    pub fn abandon(self) {}
 }
 
-/// Makes a film of one picture in memory. Whether the encoder of the graphics
-/// card did it, which not every one does at every size.
+/// Makes a film of one picture among the temporary files. Whether the encoder
+/// of the graphics card did it, which not every one does at every size.
 pub fn probe(film: Film) -> std::result::Result<bool, Refusal> {
-    let calls = calls().ok_or(Refusal::NoEncoder)?;
+    calls().ok_or(Refusal::NoEncoder)?;
+    // Each has its own, for a file that was just closed can still be held.
+    static MADE: AtomicU32 = AtomicU32::new(0);
     let attempt = |film: Film, hardware| -> Result<()> {
-        // SAFETY: a stream of our own in memory, which goes with its last user.
-        let to = unsafe {
-            let memory = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
-            made(|out| (calls.stream)(memory.as_raw(), out))?
-        };
-        let writer = Writer::over(calls, to, film, hardware)?;
-        writer.write(&vec![128; film.picture()], 0, SECOND / 30)?;
-        writer.finish()
+        let n = MADE.fetch_add(1, Ordering::Relaxed);
+        let leaf = format!("~ft-probe-{}-{n}.mp4", std::process::id());
+        let path = std::env::temp_dir().join(leaf);
+        let done = Writer::create(&path, film, hardware).and_then(|writer| {
+            writer.write(&vec![128; film.picture()], 0, SECOND / 30)?;
+            writer.finish()
+        });
+        files::remove(&path);
+        done
     };
     let small = Film {
         width: 640,
@@ -333,6 +326,12 @@ pub fn probe(film: Film) -> std::result::Result<bool, Refusal> {
     } else {
         Err(Refusal::NoEncoder)
     }
+}
+
+/// Whether Windows has its media features at all.
+#[cfg(test)]
+pub fn there() -> bool {
+    calls().is_some()
 }
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -408,11 +407,11 @@ impl Reader {
 pub fn put_in_order(from: &Path, to: &Path, cancelled: impl Fn() -> bool) -> Result<()> {
     let reader = Reader::open(from)?;
     let calls = library()?;
-    let stream = create(calls, to)?;
+    take(to)?;
     let copy = || -> Result<()> {
         // SAFETY: calls on objects of our own.
         unsafe {
-            let writer = sink(calls, &stream, &MFTranscodeContainerType_MPEG4, false)?;
+            let writer = sink(calls, to, &MFTranscodeContainerType_MPEG4, false)?;
             let media = reader.reader.GetNativeMediaType(VIDEO, 0)?;
             let video = writer.AddStream(&media)?;
             writer.SetInputMediaType(video, &media, None)?;
@@ -426,10 +425,7 @@ pub fn put_in_order(from: &Path, to: &Path, cancelled: impl Fn() -> bool) -> Res
             Ok(writer.Finalize()?)
         }
     };
-    let copied = copy();
-    // SAFETY: the writer is gone. The file has to be free.
-    let closed = unsafe { stream.Close() };
-    let done = copied.and(closed.map_err(Error::from));
+    let done = copy();
     if done.is_err() {
         let _ = std::fs::remove_file(to);
     }

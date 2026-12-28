@@ -234,7 +234,10 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     let mut pixels = Vec::new();
     nv12(screen.picture(), size.0, size.1, &mut pixels);
     let (mut clock, mut pace) = (Clock::default(), Pace::new(plan.film.rate));
-    let (mut running, mut written, mut looked) = (true, 0_u64, 0);
+    let (mut running, mut looked) = (true, 0);
+    // Since when the last picture is there. It is written once it is known for
+    // how long, for a player adds up how long each one lasts.
+    let mut since = None;
     clock.run(now());
     shared.show(|view| view.stage = Stage::Running);
     held.reverse();
@@ -274,16 +277,18 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
             sleep(Duration::from_nanos(pace.wait(film) * 100).min(Duration::from_millis(40)));
             continue;
         };
+        let at = pace.time(n);
+        if let Some(since) = since.replace(at) {
+            match writer.write(&pixels, since, at - since) {
+                Ok(()) => (),
+                Err(Error::DiskFull) => break Some(Ended::DiskLow),
+                Err(_) => break Some(Ended::Write),
+            }
+        }
         match screen.look() {
             Ok(Look::New) => nv12(screen.picture(), size.0, size.1, &mut pixels),
             Ok(_) => (),
             Err(_) => break Some(Ended::Capture),
-        }
-        let at = pace.time(n);
-        match writer.write(&pixels, at, pace.time(n + 1) - at) {
-            Ok(()) => written += 1,
-            Err(Error::DiskFull) => break Some(Ended::DiskLow),
-            Err(_) => break Some(Ended::Write),
         }
         shared.show(|view| (view.film, view.rough) = (film, pace.rough()));
         if film / SECOND != looked {
@@ -296,13 +301,16 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
             }
         }
     };
-    let Some(ended) = ended.filter(|_| written != 0) else {
+    let Some((ended, since)) = ended.zip(since) else {
         writer.abandon();
         files::remove(&path);
         return Stage::Nothing;
     };
     shared.show(|view| view.stage = Stage::Saving);
-    let whole = writer.finish().is_ok();
+    let least = SECOND / u64::from(plan.film.rate.per_second());
+    let lasts = clock.film(now()).saturating_sub(since).max(least);
+    let last = writer.write(&pixels, since, lasts);
+    let whole = writer.finish().is_ok() && last.is_ok();
     let leaving = || shared.leaving.load(Ordering::Acquire);
     let calm = matches!(ended, Ended::Finished | Ended::Displays | Ended::Capture);
     let file = (whole && calm && !leaving())

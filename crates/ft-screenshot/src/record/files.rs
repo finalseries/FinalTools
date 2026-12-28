@@ -7,6 +7,7 @@ use ft_shot_core::{
     settings::valid_folder,
 };
 use std::{
+    borrow::Cow,
     fs::{self, OpenOptions},
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
@@ -44,6 +45,26 @@ pub fn local_time() -> LocalTime {
     }
 }
 
+/// The path for functions that take 260 characters otherwise.
+// https://learn.microsoft.com/windows/win32/fileio/maximum-file-path-limitation
+pub fn any_length(path: &Path) -> Cow<'_, Path> {
+    let long = path.as_os_str().len() >= 240;
+    match path.to_str().filter(|_| long) {
+        Some(path) if !path.starts_with(r"\\?\") => {
+            let path = path.replace('/', r"\");
+            Cow::Owned(PathBuf::from(match path.strip_prefix(r"\\") {
+                Some(share) => format!(r"\\?\UNC\{share}"),
+                None => format!(r"\\?\{path}"),
+            }))
+        }
+        _ => Cow::Borrowed(path),
+    }
+}
+
+fn name(path: &Path) -> HSTRING {
+    HSTRING::from(&*any_length(path))
+}
+
 /// Makes the folder if there is none, and sees whether files can be made in it.
 pub fn prepare(folder: &str) -> Result<PathBuf, SaveError> {
     let reason = |e: &std::io::Error, fallback| match failure(e, fallback) {
@@ -74,7 +95,7 @@ pub fn free(folder: &Path) -> Option<u64> {
     let mut free = 0;
     // SAFETY: a valid path and a place for the number.
     unsafe {
-        GetDiskFreeSpaceExW(&HSTRING::from(there), Some(&mut free), None, None).ok()?;
+        GetDiskFreeSpaceExW(&name(there), Some(&mut free), None, None).ok()?;
     }
     Some(free)
 }
@@ -86,7 +107,7 @@ pub fn largest(folder: &Path) -> Option<u64> {
     let (mut root, mut kind) = ([0_u16; 1024], [0_u16; 32]);
     // SAFETY: valid places with their lengths.
     unsafe {
-        GetVolumePathNameW(&HSTRING::from(folder), &mut root).ok()?;
+        GetVolumePathNameW(&name(folder), &mut root).ok()?;
         let root = PCWSTR(root.as_ptr());
         GetVolumeInformationW(root, None, None, None, None, Some(&mut kind)).ok()?;
     }
@@ -110,13 +131,7 @@ pub fn give_name(
     for leaf in names.take(NAMES) {
         let to = folder.join(leaf);
         // SAFETY: two valid paths.
-        let moved = unsafe {
-            MoveFileExW(
-                &HSTRING::from(file),
-                &HSTRING::from(&*to),
-                MOVE_FILE_FLAGS(0),
-            )
-        };
+        let moved = unsafe { MoveFileExW(&name(file), &name(&to), MOVE_FILE_FLAGS(0)) };
         match moved {
             Ok(()) => return Some(to),
             Err(e)
@@ -141,6 +156,12 @@ pub fn remove(file: &Path) {
     }
 }
 
+/// Whether a program has the file open, as the recording does that writes it.
+fn in_use(file: &Path) -> bool {
+    let alone = OpenOptions::new().read(true).share_mode(0).open(file);
+    alone.is_err()
+}
+
 /// What recordings that did not end have left in the folder. The new name says
 /// that the user was told, so that it is only told once. A file that is still
 /// being written keeps its name.
@@ -157,6 +178,7 @@ pub fn left(folder: &str) -> Vec<PathBuf> {
         let leaf = entry.file_name();
         let file = entry.file_type().is_ok_and(|kind| kind.is_file());
         match leaf.to_str().filter(|_| file).and_then(Left::of) {
+            Some(_) if in_use(&entry.path()) => (),
             Some(Left::Film(name)) => {
                 films.extend(give_name(&entry.path(), folder, name.finished()));
             }
@@ -222,6 +244,21 @@ pub fn show_in_folder(file: &Path) {
 /// How the end is told.
 pub fn said(file: &Path, ended: Ended) -> String {
     ended.text(&leaf(file))
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_long_path_is_written_the_long_way() {
+    let long = "x".repeat(240);
+    let of = |path: String| any_length(Path::new(&path)).to_str().unwrap().to_owned();
+    assert_eq!(of(r"C:\a.mp4".into()), r"C:\a.mp4");
+    assert_eq!(of(format!(r"C:\{long}/a")), format!(r"\\?\C:\{long}\a"));
+    assert_eq!(
+        of(format!(r"\\pc\d\{long}")),
+        format!(r"\\?\UNC\pc\d\{long}")
+    );
+    let already = format!(r"\\?\C:\{long}");
+    assert_eq!(of(already.clone()), already);
 }
 
 #[cfg(test)]
