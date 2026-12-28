@@ -9,7 +9,7 @@ use gpui::{
     canvas, div, ease_out_quint, prelude::*, px, Animation, AnimationExt, Bounds, Div, FontWeight, Hsla, Pixels, SharedString, TextRun, Window,
 };
 
-use super::{CHANGE, COMES_FROM};
+use super::{glides, Glide, CHANGE, COMES_FROM};
 use crate::blocks::one_line;
 use crate::theme::Theme;
 
@@ -67,6 +67,7 @@ pub(super) struct Words {
     /// The one before still goes, and keeps its room.
     pub goes: bool,
     pub next: SharedString,
+    pub glide: Glide,
 }
 
 fn width(text: &SharedString, font: f32, weight: FontWeight, window: &Window) -> f32 {
@@ -94,9 +95,10 @@ impl Words {
         let to = |a: f32, b: f32| a + (b - a) * k;
         let alone = |high: f32| TOP + (ROW - high) / 2.;
         let top = if self.next.is_empty() { alone(LARGE.1) } else { TOP };
-        let line = |text: &SharedString| {
+        let line = |text: &SharedString, glide| {
             let wide = self.wide(text, window).min(most);
-            one_line(text.clone())
+            div()
+                .child(glides(text.clone(), glide))
                 .absolute()
                 .left(px(to(right - wide, small.0)))
                 .top(px(to(top, TOP + 20.)))
@@ -124,14 +126,14 @@ impl Words {
         let all = div().absolute().size_full();
         if still || self.n <= 1 {
             return all
-                .when(!self.now.is_empty(), |d| d.child(line(&self.now).debug_selector(|| "ft-strip-cue".into())))
+                .when(!self.now.is_empty(), |d| d.child(line(&self.now, self.glide).debug_selector(|| "ft-strip-cue".into())))
                 .when(seen > 0. && !self.next.is_empty(), |d| d.child(next(&self.next).opacity(seen).debug_selector(|| "ft-strip-cue-next".into())));
         }
         let change = || Animation::new(CHANGE).with_easing(ease_out_quint());
         let goes = self.was.as_ref().filter(|w| !w.is_empty());
-        all.children(goes.map(|w| line(w).with_animation(("cue-goes", self.n), change(), |d, k| d.mt(px(-COMES_FROM * k)).opacity(1. - k))))
+        all.children(goes.map(|w| line(w, Glide::SUNG).with_animation(("cue-goes", self.n), change(), |d, k| d.mt(px(-COMES_FROM * k)).opacity(1. - k))))
             .when(!self.now.is_empty(), |d| {
-                let now = line(&self.now).debug_selector(|| "ft-strip-cue".into());
+                let now = line(&self.now, self.glide).debug_selector(|| "ft-strip-cue".into());
                 d.child(now.with_animation(("cue-comes", self.n), change(), |d, k| d.mt(px(COMES_FROM * (1. - k))).opacity(k)))
             })
             .when(seen > 0. && !self.next.is_empty(), |d| {

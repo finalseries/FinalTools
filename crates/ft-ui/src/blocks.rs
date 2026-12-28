@@ -12,6 +12,7 @@ use gpui::{
 use crate::glass::{self, Glassy};
 use crate::picture::Picture;
 use crate::slide::Slides;
+use crate::strip::{glides, Glide};
 use crate::theme::{Theme, GLYPH_FONT};
 
 /// `m:ss`, or `h:mm:ss`.
@@ -215,6 +216,8 @@ pub(crate) struct Scene<'a> {
     pub second: Option<AnyElement>,
     pub legacy: bool,
     pub quiet: Option<Quiet>,
+    /// Of the line that is due.
+    pub glide: Glide,
     /// For the node that is drawn next.
     pub fade: Option<f32>,
     pub serial: usize,
@@ -264,7 +267,8 @@ impl Scene<'_> {
         let mut d = div().flex().flex_col().justify_center().overflow_hidden();
         for i in if three { -1..=1 } else { 0..=0 } {
             let line = (k - 1).checked_add_signed(i).and_then(|k| lines.get(k));
-            let mut row = one_line(line.map_or(String::new(), |l| l.text.clone()))
+            let text = SharedString::from(line.map_or(String::new(), |l| l.text.clone()));
+            let mut row = if i == 0 { div().child(glides(text, self.glide)) } else { one_line(text) }
                 .id(("cue", self.serial * 3 + (i + 1) as usize))
                 .debug_selector(move || format!("cue-{i}"))
                 .h(px(22.))

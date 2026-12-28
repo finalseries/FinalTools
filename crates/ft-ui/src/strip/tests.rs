@@ -558,6 +558,31 @@ fn a_line_that_goes_keeps_its_room(cx: &mut TestAppContext) {
     assert!(title(cx) > before);
 }
 
+/// Only a line that is cut off is drawn again and again, and that until its end is there.
+#[gpui::test]
+fn a_line_longer_than_its_place_goes_along_it(cx: &mut TestAppContext) {
+    for (text, quiet, goes) in [("短", false, false), ("很长的一句歌词", false, true), ("很长的一句歌词", true, true)] {
+        let text = if goes { text.repeat(12) } else { text.into() };
+        let s = Strip { quiet, lines: vec![Line { at: 0, text }, Line { at: 10_000, text: "下一句".into() }], ..song() };
+        let host = host(cx, s);
+        host.moves.set(true);
+        let (view, cx) = strip_window(cx, &host, 640.);
+        let after = |ms, cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_millis(ms));
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| v.follows.gone.round())
+        };
+        after(0, cx);
+        let before = after(300, cx);
+        assert_eq!(after(100, cx) - before, if goes { 100. } else { 0. });
+        // Its end is there: it is drawn with the bar only.
+        let _ = (after(8_600, cx), after(0, cx));
+        let before = after(0, cx);
+        assert_eq!(after(100, cx), before);
+    }
+}
+
 #[test]
 fn the_line_goes_back_from_where_it_is() {
     let start = Instant::now();
