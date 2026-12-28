@@ -534,9 +534,21 @@ impl View {
         self.lines.splice(at + 1..at + 1, rows);
     }
 
+    /// Without icon grids, each line has at most one pick. Equal counts then rule out headings and other unselectable lines.
+    fn one_per_line(&self) -> bool {
+        self.pins.is_empty() && self.recents.is_empty() && self.lines.len() == self.pick_count()
+    }
+
     /// Where an arrow takes the selection from pick `s` (REQ-68): up and down go to the line above or below, round the
     /// ends, to the pick in the same place or the line's last; left and right go along the line, round its ends.
     fn beside(&self, s: usize, key: Key) -> usize {
+        if self.one_per_line() {
+            return match key {
+                Key::Up => if s > 0 { s - 1 } else { self.lines.len() - 1 },
+                Key::Down => if s + 1 < self.lines.len() { s + 1 } else { 0 },
+                Key::Left | Key::Right | Key::Enter | Key::Escape | Key::Backspace => s,
+            };
+        }
         let at: Vec<usize> = self.picks().map(|(l, _)| l).collect();
         // The picks on the line of pick `n`: the first, and one past the last.
         let line = |n: usize| (at.partition_point(|l| *l < at[n]), at.partition_point(|l| *l <= at[n]));
@@ -555,7 +567,7 @@ impl View {
     fn reveal(&mut self, visible: usize) {
         let Some(s) = self.selected else { return };
         let visible = visible.max(1);
-        let l = self.line_of_pick(s).unwrap_or(0);
+        let l = if self.one_per_line() { s } else { self.line_of_pick(s).unwrap_or(0) };
         let first = if l > 0 && matches!(self.lines[l - 1], Line::Header(_)) { l - 1 } else { l };
         if first < self.top {
             self.top = first;
@@ -581,6 +593,10 @@ impl View {
         }
         let down = top > self.top;
         self.top = top;
+        if self.one_per_line() {
+            self.selected = Some(s.clamp(top, top + visible - 1));
+            return;
+        }
         let at: Vec<usize> = self.picks().map(|(l, _)| l).collect();
         let shown = top..top + visible;
         if at.get(s).is_some_and(|l| shown.contains(l)) {
@@ -3030,6 +3046,74 @@ mod tests {
     }
 
     const AT: PlaceInput = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
+
+    // A single pinned icon in place of the first line keeps every pick in place but uses grid navigation.
+    fn compare_navigation(mut list: View) {
+        let mut grid = list.clone();
+        grid.pins.push(grid.lines.remove(0));
+        grid.lay_pins(1, false);
+        assert!(list.one_per_line());
+        assert!(!grid.one_per_line());
+        let position = |v: &View| (v.selected, v.top);
+        for visible in [0, 1, 2, 3, 12] {
+            for s in 0..list.pick_count() {
+                for key in [Key::Up, Key::Down, Key::Left, Key::Right] {
+                    for v in [&mut list, &mut grid] {
+                        v.top = 0;
+                        v.selected = Some(s);
+                        v.reveal(visible);
+                        v.selected = Some(v.beside(s, key));
+                        v.reveal(visible);
+                    }
+                    assert_eq!(position(&list), position(&grid), "{s} {key:?} {visible}");
+                    for delta in [0, 1, -1, i32::MAX, -2, i32::MIN] {
+                        list.scroll(delta, visible);
+                        grid.scroll(delta, visible);
+                        assert_eq!(position(&list), position(&grid), "{s} {key:?} {visible} {delta}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_and_mixed_lists_navigate_like_a_single_column_grid() {
+        let mut s = catalog_session(&[r"C:\one.xlsx", r"C:\two.xlsx"]);
+        s.handle(0, Event::ActionSettingsChanged(ActionSettings::default()));
+        s.replace_extensions([Extension { key: EntryKey::new("test"), display: "xlsx".into(), aliases: &[], glyph: 'T', leads: &[] }], None);
+        s.handle(0, Event::Hotkey { focused: false, at: AT });
+        s.handle(1, Event::TextChanged("xlsx".into()));
+        let note = NoteRow { note: [1; 16], name: "xlsx".into(), text: String::new(), name_marks: vec![], text_marks: vec![] };
+        s.handle(1, Event::NotesFound { text: s.text.clone(), notes: vec![note] });
+        let view = s.view;
+        assert_eq!((view.rows.len(), view.extensions.len(), view.notes.len()), (2, 1, 1));
+        assert!(!view.actions.is_empty());
+        for n in 1..=2 {
+            compare_navigation(View { rows: view.rows[..n].to_vec(), lines: (0..n).map(Line::Row).collect(), ..View::default() });
+        }
+        compare_navigation(view);
+    }
+
+    #[test]
+    fn a_heading_or_pin_name_can_balance_an_extra_icon_on_a_line() {
+        let mut s = catalog_session(&[r"C:\one.xlsx", r"C:\two.xlsx"]);
+        s.handle(0, Event::Hotkey { focused: false, at: AT });
+        s.handle(1, Event::TextChanged("xlsx".into()));
+        let mut v = View { rows: s.view.rows, pins: vec![Line::Row(0), Line::Row(1)], ..View::default() };
+        v.lay_pins(2, true);
+        assert_eq!(v.lines.len(), v.pick_count());
+        assert_eq!(v.beside(0, Key::Right), 1);
+        v.recents = std::mem::take(&mut v.pins);
+        v.lines = vec![Line::Header(Section::Recent)];
+        v.lay_recents(2);
+        assert_eq!(v.lines.len(), v.pick_count());
+        assert_eq!(v.beside(1, Key::Down), 1);
+        v.selected = Some(0);
+        v.reveal(1);
+        assert_eq!(v.top, 1);
+        v.scroll(-1, 1);
+        assert_eq!((v.top, v.selected), (1, Some(0)));
+    }
 
     // Compare the complete view with the old refresh, including the second selection for a hand pin.
     fn check_pin(s: &mut Session, event: Event) {
