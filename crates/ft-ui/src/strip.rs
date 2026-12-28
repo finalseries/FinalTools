@@ -3,6 +3,7 @@
 //! asked of the host, and what the person does is told to it.
 
 mod card;
+mod cue;
 mod list;
 
 use ft_common::tr;
@@ -26,8 +27,9 @@ use crate::theme::{Theme, UI_FONT};
 
 #[cfg(test)]
 use crate::blocks::clock;
-use crate::blocks::{glyph, one_line, Event, Local, Scene};
+use crate::blocks::{glyph, one_line, Event, Local, Quiet, Scene};
 use crate::slide::Slides;
+pub(crate) use cue::finds;
 pub use card::{card_height, Says, CARD_WIDTH};
 use ft_plugin_core::blocks::{Click, STEPS};
 pub use list::{list_height, LIST_WIDTH};
@@ -245,6 +247,10 @@ pub struct StripWindow {
     sought: Option<(Instant, u32, Instant)>,
     /// The second line, and the one it took the place of. The number tells a change of them from the next.
     line: (usize, SharedString, Option<SharedString>),
+    /// When that was, on a quiet strip.
+    turned: Option<Instant>,
+    /// Where the line that is due stands on a quiet strip.
+    cue: cue::Cue,
     /// The button under the pointer: what it does is said as it is called now.
     over: Option<SharedString>,
     /// When it is drawn next by itself, and the timer until then. A sooner one takes its place, and that ends it.
@@ -273,6 +279,8 @@ impl StripWindow {
             translated: None,
             sought: None,
             line: Default::default(),
+            turned: None,
+            cue: Default::default(),
             over: None,
             due: None,
             about: Default::default(),
@@ -289,6 +297,7 @@ impl StripWindow {
     fn suspend(&mut self, window: &mut Window) {
         self.over = None;
         self.due = None;
+        self.cue = Default::default();
         self.reset_layout(window);
     }
 
@@ -299,6 +308,15 @@ impl StripWindow {
         self.local.renew();
         self.received = Default::default();
         self.translated = None;
+    }
+
+    /// Another line has come to where this one was.
+    fn turn_line(&mut self, text: SharedString) {
+        if self.line.1 != text {
+            let was = std::mem::replace(&mut self.line.1, text);
+            self.line.0 += 1;
+            self.line.2 = Some(was).filter(|w| !w.is_empty());
+        }
     }
 
     /// Draws once more in a moment. A hidden window is not drawn, so nothing goes on there.
@@ -337,11 +355,7 @@ impl StripWindow {
 
     /// The second line, which changes by going up.
     fn second(&mut self, text: SharedString, still: bool, t: &Theme) -> AnyElement {
-        if self.line.1 != text {
-            let was = std::mem::replace(&mut self.line.1, text);
-            self.line.0 += 1;
-            self.line.2 = Some(was).filter(|w| !w.is_empty());
-        }
+        self.turn_line(text);
         let line = |text: &SharedString| {
             one_line(text.clone()).absolute().left_0().w_full().h(px(LINE)).line_height(px(LINE)).text_size(px(12.5)).text_color(t.text)
         };
@@ -395,7 +409,28 @@ impl Render for StripWindow {
         let now = cx.background_executor().now();
         let at = self.at(&shown, now);
         let reset = self.local.expire(tree, now, self.slides.dragging());
-        let second = legacy.then(|| {
+        let still = self.host.still();
+        let (mut quiet, mut words) = (None, None);
+        if legacy && strip.quiet {
+            let over = self.local.over(&self.slides, self.host.list_open());
+            let (k, goes_on) = self.cue.turn(over, still, now);
+            if goes_on {
+                window.request_animation_frame();
+            }
+            let due = strip.lines.partition_point(|l| l.at <= at);
+            let says = |k: Option<usize>| k.and_then(|k| strip.lines.get(k)).map_or("", |l| l.text.trim()).to_string();
+            let turn = self.line.0;
+            self.turn_line(says(due.checked_sub(1)).into());
+            if self.line.0 != turn {
+                self.turned = Some(now);
+            }
+            let goes = !still && self.turned.is_some_and(|then| now.saturating_duration_since(then) < CHANGE);
+            let (n, now, was) = self.line.clone();
+            let all = cue::Words { n, now, was, goes, next: says(Some(due)).into() };
+            quiet = Some(Quiet { over, seen: self.cue.others(k), room: all.room(window), slot: self.cue.slot.clone() });
+            words = Some((all, k));
+        }
+        let mut second = legacy.then(|| {
             let says = self.over.as_ref().and_then(|over| {
                 let button = strip
                     .buttons
@@ -405,7 +440,12 @@ impl Render for StripWindow {
                 button.or_else(|| (over == EXPAND_ID).then(|| tr!("展开", "Show more").into()))
             });
             if let Some(says) = says {
+                words = None;
                 one_line(says).flex_1().h(px(LINE)).line_height(px(LINE)).text_size(px(SMALL)).text_color(t.secondary).into_any_element()
+            } else if quiet.is_some() {
+                self.over = None;
+                let text = if self.line.1.is_empty() { strip.text.clone() } else { String::new() };
+                one_line(text).flex_1().h(px(LINE)).line_height(px(LINE)).text_size(px(12.5)).into_any_element()
             } else {
                 self.over = None;
                 self.second(strip.line_at(at).1.to_string().into(), self.host.still(), &t)
@@ -462,8 +502,10 @@ impl Render for StripWindow {
             at,
             send,
             list_open: self.host.list_open(),
-            second,
+            second: second.take(),
             legacy,
+            quiet,
+            fade: None,
             serial: 0,
             bar_visible: false,
             lines_visible: false,
@@ -510,9 +552,14 @@ impl Render for StripWindow {
             .flex_col()
             .on_hover(cx.listener(|this, on: &bool, _, cx| {
                 this.local.pointer(*on, cx.background_executor().now());
+                if !on {
+                    // A button that goes with the pointer does not tell that it was left.
+                    this.over = None;
+                }
                 cx.notify();
             }))
             .child(content)
+            .children(words.map(|(words, k)| words.draw(k, &self.cue.slot, still, accent, &t, window)))
             .children(edge);
         root.overflow_hidden()
             .children(wash)
