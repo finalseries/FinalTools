@@ -86,11 +86,21 @@ impl Name {
         }
     }
 
+    /// Called after ruling out a literal match anywhere in the full name.
     /// Readings and initials start at the beginning of a name and use one unit at most for each character of the
     /// query. So the head gives the whole name's answer when it has more units than that.
     fn match_start(&self, q: &text::Query, m: &mut Matcher) -> Option<Match> {
         match &self.long {
-            Some(name) if self.units <= q.chars.len() => m.match_name(q, &IndexedName::new(name)),
+            Some(name) if self.units <= q.chars.len() => {
+                // REQ-82: only Han or a word can start a match. Both word initials and
+                // mixed matches must consume the word's first folded character (REQ-43, REQ-46).
+                let first = self.head.chars.first()?;
+                if !first.is_han() && (!first.is_word() || first.folded.first() != q.chars.first())
+                {
+                    return None;
+                }
+                m.match_name(q, &IndexedName::new(name))
+            }
             _ => m.match_name(q, &self.head),
         }
     }
@@ -347,8 +357,58 @@ fn char_ranges(text: &str, indices: &[u32]) -> Vec<Range<usize>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{excerpt, excerpts, find, flat, folded, marks, Index, Matcher, Query, EXCERPT};
+    use super::{
+        excerpt, excerpts, find, flat, folded, marks, Index, IndexedName, Matcher, Name, Query,
+        EXCERPT, HEAD,
+    };
     use crate::note::{Line, LineId, Mark};
+
+    /// REQ-1130: after a literal miss, compare the complete match, including highlights
+    /// beyond the indexed head, with indexing the whole title unconditionally.
+    #[test]
+    fn long_title_starts_agree_with_full_index() {
+        let gap = "，".repeat(HEAD);
+        let mut matcher = Matcher::new();
+        for title in [
+            format!("B{} Milk", "u".repeat(HEAD - 1)),
+            format!("Ｂ{gap}Milk Tea"),
+            format!("７{gap}Pack"),
+            format!("买{gap}牛奶"),
+            format!("Ａ{gap}牛奶"),
+            format!("牛{gap}Ａ"),
+            format!("🙂{gap}Buy Milk"),
+            format!("K{gap}Milk"),
+            format!("İ{gap}Milk"),
+        ] {
+            let name = Name::new(&title);
+            let full = IndexedName::new(&title);
+            for raw in [
+                "z",
+                "bz",
+                "bm",
+                "Ｂ ＭＴ",
+                "7p",
+                "mnn",
+                "mainiu",
+                "ann",
+                "ａ niunai",
+                "anx",
+                "na",
+                "niuＡ",
+                "km",
+                "i\u{307}m",
+                "牛m",
+            ] {
+                let q = Query::parse(raw).unwrap().name;
+                assert!(!name.flat.contains(&*q.key), "{title:?} {raw:?}");
+                assert_eq!(
+                    name.match_start(&q, &mut matcher),
+                    matcher.match_name(&q, &full),
+                    "{title:?} {raw:?}"
+                );
+            }
+        }
+    }
 
     /// REQ-1130: compare the forward scan with a source range for every folded byte.
     #[test]
