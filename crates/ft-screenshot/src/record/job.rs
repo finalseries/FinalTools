@@ -250,6 +250,8 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     // Since when the last picture is there. It is written once it is known for
     // how long, for a player adds up how long each one lasts.
     let mut since = None;
+    // Nothing is written after a picture that could not be.
+    let mut broken = None;
     clock.run(now());
     shared.show(|view| view.stage = Stage::Running);
     held.reverse();
@@ -293,8 +295,10 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
         if let Some(since) = since.replace(at) {
             match writer.write(&pixels, since, at - since) {
                 Ok(()) => written += 1,
-                Err(Error::DiskFull) => break Some(Ended::DiskLow),
-                Err(_) => break Some(Ended::Write),
+                Err(e) => {
+                    broken = Some(e);
+                    break Some(Ended::Write);
+                }
             }
         }
         match screen.look() {
@@ -321,7 +325,10 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     shared.show(|view| view.stage = Stage::Saving);
     let least = SECOND / u64::from(plan.film.rate.per_second());
     let lasts = clock.film(now()).saturating_sub(since).max(least);
-    let last = writer.write(&pixels, since, lasts);
+    let last = match broken {
+        Some(e) => Err(e),
+        None => writer.write(&pixels, since, lasts),
+    };
     let closed = writer.finish();
     let failed = last.and(closed).err();
     if let Some(e) = failed.filter(|_| written == 0) {
@@ -347,7 +354,7 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
 /// What to tell. What stopped it is told, and not what came of that.
 fn reason(ended: Ended, failed: Option<Error>) -> Ended {
     match (failed, ended) {
-        (None, _) | (_, Ended::DiskLow | Ended::FileFull | Ended::Write) => ended,
+        (None, _) | (_, Ended::DiskLow | Ended::FileFull) => ended,
         (Some(Error::DiskFull), _) => Ended::DiskLow,
         (Some(_), _) => Ended::Write,
     }
@@ -356,7 +363,12 @@ fn reason(ended: Ended, failed: Option<Error>) -> Ended {
 #[cfg(test)]
 #[test]
 fn a_film_that_could_not_be_closed_is_not_told_as_saved() {
-    for ended in [Ended::Finished, Ended::Displays, Ended::Capture] {
+    for ended in [
+        Ended::Finished,
+        Ended::Displays,
+        Ended::Capture,
+        Ended::Write,
+    ] {
         assert_eq!(reason(ended, None), ended);
         assert_eq!(reason(ended, Some(Error::DiskFull)), Ended::DiskLow);
         assert_eq!(reason(ended, Some(Error::Other)), Ended::Write);
