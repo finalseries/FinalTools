@@ -1184,7 +1184,11 @@ impl Centre {
                 .border_color(gpui::transparent_black())
                 .when(chosen, |d| d.accented(&t))
                 .when(!chosen, |d| d.hover(|s| glass::lit(s, &t, look.hover)))
-                .child(shop::tile(leaf.picture.as_ref(), LEAF_ICON, look, scale))
+                .child(match &leaf.picture {
+                    Some(_) => shop::tile(leaf.picture.as_ref(), LEAF_ICON, look, scale),
+                    // Puzzle, with no tile round it: that is not seen on the accent.
+                    None => div().w(px(LEAF_ICON)).flex_none().flex().justify_center().child(Self::glyph("\u{EA86}", 14.0).text_color(second)).into_any_element(),
+                })
                 .child(
                     div()
                         .flex_1()
