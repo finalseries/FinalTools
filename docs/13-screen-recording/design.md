@@ -36,6 +36,10 @@ The helper records, not the host, as for all pictures. The film goes from the th
 - **The file is made of fragments** while it records. A usual MP4 has its table at the end, and without that nothing plays it.
   At the end the pictures are copied into a usual MP4, without encoding them again, for that is what other programs like best.
   If there is no room or no time for it, the first file is kept under the last name.
+- **The recording keeps the time of each picture itself**, and gives it to the usual MP4. A fragment only says how long each
+  picture lasts, and the sink can end one before it knows that of the last picture in it. It then takes one thirtieth or sixtieth
+  of a second. That was seen with an encoder that was seconds behind: 5.2 seconds became 0.1, and the sound would have been late
+  from there on. A film that never ended does not have these times.
 - **The writer gets a name, not an open file.** With a byte stream it took every picture and failed at the end. So the name is
   taken first by making an empty file, which fails if there is one.
 - **Media Foundation is loaded by name**, and only from the folder of Windows. The N editions do not have it. Named in the
@@ -71,6 +75,17 @@ one picture, from reading it to handing it to the encoder. The screen was mostly
 
 A film that was cut off after 60 seconds by ending the process could be played, with 1796 of 1800 pictures. Putting a film of 60
 seconds in order took 0.22 seconds.
+
+Sound against picture, on 2026-12-29. A page or a test flashes and beeps by the same clock, and the film is read again.
+
+| Film | Sound against picture | Length of the film and of its sound |
+| --- | --- | --- |
+| 20 seconds with a pause, 320 × 240, sound of the system | 13 ms at most | 20.03 and 20.05 s |
+| 30 minutes with a pause, the same | 28 ms at most, 12 ms at the end | 1800.03 and 1800.04 s |
+| 16 seconds with a pause, recorded with the bar from a web page | 7 to 42 ms early | 15.83 s |
+
+One picture lasts 33 ms, and a flash is seen in the first picture after it. A microphone was open after 31 to 69 ms, a headset
+after 633 ms.
 
 ## 4. Limits
 
