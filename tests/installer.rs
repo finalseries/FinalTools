@@ -272,7 +272,7 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     // It is said in the language asked for, else in the one of FinalTools' settings (04's REQ-442).
     let set = data.join("launcher").join("preferences.json");
     std::fs::write(&set, "{\r\n\t\"v\": 1,\r\n\t\"data\": { \"x\": [{ \"language\": \"en\" }], \"l\\u0061nguage\" :\r\n\t\t\"zh\\u002DCN\", \"language \": \"en\", \"y\": \"笔\\\"\" }, \"language\": \"en\" }").unwrap();
-    for (n, language, says) in [(1, Some("/LANG=en"), "The files are installed"), (2, None, "文件已装好")] {
+    for (n, language, says) in [(1, Some("/LANG=en"), "FinalTools is installed, but your choices"), (2, None, "文件已装好")] {
         let log = tmp.join(format!("setup-unwritten-{n}.log"));
         let status = Command::new(&setup_next)
             .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/PLUGINS=", &told_arg, &format!("/DIR={}", app.display()), &format!("/LOG={}", log.display())])
