@@ -1,5 +1,5 @@
 use super::{
-    bar::{fits_beside, place, rough, Button, Look as Bar, Plan as Bars, Switch},
+    bar::{fits_beside, place, rough, Button, Drawn, Hint, Look as Bar, Plan as Bars, Switch},
     encode::{decoded, heard, pictures, probe, put_in_order, there, Error, Film, Writer},
     files,
     grab::{Look, Screen},
@@ -9,7 +9,7 @@ use super::{
 use crate::pin_window::NATIVE_TEST;
 use ft_shot_core::{
     notice::Notice,
-    record::{nv12, sample, silent, Deaf, Ended, Rate, Refusal, Source, HEARD, SECOND},
+    record::{nv12, sample, silent, Deaf, Ended, Rate, Refusal, Shown, Source, HEARD, SECOND},
     region::{DesktopRect, Layout, Monitor, Point},
 };
 use std::{
@@ -634,23 +634,39 @@ fn sounds(on: bool) -> [(Source, Switch); 2] {
     [(Source::System, switch), (Source::Microphone, switch)]
 }
 
+fn drawn(shown: Shown) -> Drawn {
+    Drawn {
+        keys: true,
+        shown,
+        pointer: true,
+    }
+}
+
 fn all() -> Vec<Bar> {
+    let (usual, passwords) = (drawn(Shown::Shortcuts), drawn(Shown::All));
     let both = &sounds(true);
     let denied = Source::Microphone.why(Deaf::Denied);
     let gone = silent(&[Source::Microphone]);
     let refused = |why: Refusal, escape| {
-        Bar::ready((64, 64), &sounds(false), false, Some(why.text()), escape)
+        Bar::ready(
+            (64, 64),
+            &sounds(false),
+            usual,
+            false,
+            Some(why.text()),
+            escape,
+        )
     };
     vec![
-        Bar::ready((1920, 1080), both, true, None, true),
-        Bar::ready((1920, 1080), both, true, Some(denied), true),
+        Bar::ready((1920, 1080), both, usual, true, None, true),
+        Bar::ready((1920, 1080), both, passwords, true, Some(denied), true),
         refused(Refusal::SeveralMonitors, false),
         refused(Refusal::NoRoom, true),
         Bar::counting(3, false, true),
         Bar::counting(3, true, true),
-        Bar::running(0, &[], false, Some(rough())),
-        Bar::running(0, both, false, gone),
-        Bar::running(0, both, true, None),
+        Bar::running(0, &[], usual, false, Some(rough())),
+        Bar::running(0, both, passwords, false, gone),
+        Bar::running(0, both, usual, true, None),
         Bar::saving(),
         Bar::told(Ended::Finished.text("錄屏 20261228-101112.mp4")),
         Bar::told(Ended::DiskLow.text("錄屏 20261228-101112（未完成）.mp4")),
@@ -688,9 +704,13 @@ fn every_button_is_on_the_bar_and_takes_its_click() {
 fn the_buttons_stay_while_it_records() {
     let _guard = gdi();
     let microphone = Button::Sound(Source::Microphone);
-    for button in [microphone, Button::Finish, Button::Abandon] {
+    let keys = |on| Drawn {
+        keys: on,
+        ..drawn(Shown::All)
+    };
+    for button in [microphone, Button::Pointer, Button::Finish, Button::Abandon] {
         let at = |film, on, paused, note| {
-            Bars::of(&Bar::running(film, &sounds(on), paused, note), 96).slot(button)
+            Bars::of(&Bar::running(film, &sounds(on), keys(on), paused, note), 96).slot(button)
         };
         let usual = at(0, true, false, None);
         for film in [59 * 60 * SECOND, 3 * 3600 * SECOND] {
@@ -700,9 +720,13 @@ fn the_buttons_stay_while_it_records() {
         assert_eq!(usual, at(0, true, true, None));
         assert_eq!(usual, at(0, true, false, Some(rough())));
     }
-    for button in [microphone, Button::Start] {
+    for button in [microphone, Button::Pointer, Button::Start] {
         let at = |on, note| {
-            Bars::of(&Bar::ready((800, 600), &sounds(on), true, note, true), 96).slot(button)
+            Bars::of(
+                &Bar::ready((800, 600), &sounds(on), keys(on), true, note, true),
+                96,
+            )
+            .slot(button)
         };
         assert_eq!(at(true, None), at(false, silent(&[Source::System])));
     }
@@ -732,8 +756,56 @@ fn the_bar_is_beside_the_region_or_on_a_small_screen_in_it() {
             assert_eq!((r.width(), r.height()), plan.size);
         }
     }
-    assert!(fits_beside(&layout, part));
-    assert!(!fits_beside(&layout, whole));
+    for shown in Shown::ALL {
+        assert!(fits_beside(&layout, part, shown));
+        assert!(!fits_beside(&layout, whole, shown));
+    }
+}
+
+/// SC-REQ-1129.
+#[test]
+fn a_hint_is_at_the_bottom_of_the_region_and_never_wider() {
+    let _guard = gdi();
+    let names = ["Ctrl", "Alt", "Shift", "Page Down"].map(str::to_owned);
+    let region = screen(1920, 1080, 96).rect;
+    let hint = |count: usize, times, region, dpi| {
+        let hint = Hint::new(&names[..count], times, region, dpi).unwrap();
+        assert_eq!(hint.pixels.len() as i32, hint.size.0 * hint.size.1 * 4);
+        hint
+    };
+    let one = hint(1, 1, region, 96);
+    assert!(hint(1, 3, region, 96).size.0 > one.size.0);
+    assert!(hint(2, 1, region, 96).size.0 > one.size.0);
+    let sized = |at: Point| DesktopRect {
+        left: at.x,
+        top: at.y,
+        right: at.x + one.size.0,
+        bottom: at.y + one.size.1,
+    };
+    let usual = sized(one.place(region, None, 96));
+    assert!((usual.left + usual.right).abs_diff(1920) <= 1);
+    assert!(usual.bottom < 1080 && usual.top > 900);
+    // The bar is there if the whole screen is recorded.
+    let bar = DesktopRect {
+        left: 500,
+        top: 1010,
+        right: 1400,
+        bottom: 1058,
+    };
+    let above = sized(one.place(region, Some(bar), 96));
+    assert!(above.bottom < bar.top && above.top > 800);
+    let beside = DesktopRect {
+        left: 0,
+        right: 300,
+        ..bar
+    };
+    assert_eq!(sized(one.place(region, Some(beside), 96)), usual);
+    for dpi in [96, 192] {
+        let small = screen(64, 64, dpi).rect;
+        let hint = hint(4, 12, small, dpi);
+        assert!(hint.size.0 <= 64 || hint.size.1 < 20, "{:?}", hint.size);
+        assert!(hint.place(small, None, dpi).y >= 0);
+    }
 }
 
 /// SC-REQ-1118, 1119. With the encoder far behind, the file it wrote does not

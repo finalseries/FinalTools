@@ -190,7 +190,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         let mut unanswered = false;
         if NESTED_RUN.replace(false) || run {
             while let Ok(command) = rx.try_recv() {
-                let (action, trigger_window, settings) = match command {
+                let (action, trigger_window, settings, ends) = match command {
                     ToHelper::AnnotatePrefs(prefs) => {
                         annotate_prefs = prefs;
                         continue;
@@ -209,7 +209,8 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         action,
                         trigger_window,
                         settings,
-                    } => (action, trigger_window, settings),
+                        ends,
+                    } => (action, trigger_window, settings, ends),
                     _ => continue,
                 };
                 // Also when nothing comes of it, or not yet.
@@ -291,7 +292,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     for n in notices {
                         report(FromHelper::Notice(n));
                     }
-                    chosen = Some(settings);
+                    chosen = Some((settings, ends));
                     if capture.is_none() {
                         recognition.end_capture();
                         if let Some(ids) = hidden.take() {
@@ -346,12 +347,12 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         Err(notice) => result = Err(notice),
                     }
                 }
-                if let Some((region, settings)) = film.zip(chosen.take()) {
+                if let Some((region, (settings, ends))) = film.zip(chosen.take()) {
                     // The film has the pins in it that are not hidden.
                     if let Some(ids) = hidden.take() {
                         board.restore_after_capture(&ids);
                     }
-                    match record::Recording::open(region, &settings) {
+                    match record::Recording::open(region, &settings, ends) {
                         Ok(opened) => recording = Some(opened),
                         Err(notice) => result = Err(notice),
                     }

@@ -4,11 +4,11 @@
 four steps:
 
 1. **Recording and saving**: the region, the bar, the film without sound, and what is left after a crash.
-2. **System sound and microphone** (this one): a switch for each on the bar and in the settings, and one sound track.
-3. Keys and pointer shown in the film, and annotation while it records.
+2. **System sound and microphone**: a switch for each on the bar and in the settings, and one sound track.
+3. **Keys and mouse shown in the film** (this one), and then annotation while it records.
 4. The other switches, a shortcut, and the README.
 
-Until step 3 **录屏** on the capture bar is off while there are marks, for they could not be taken along.
+Until there is annotation **录屏** on the capture bar is off while there are marks, for they could not be taken along.
 
 ## 1. The parts
 
@@ -21,6 +21,9 @@ Until step 3 **录屏** on the capture bar is off while there are marks, for the
 | `ft-screenshot/src/record/grab.rs` | The picture of the screen, with the pointer |
 | `ft_shot_core::record::sound` | The line of time of a source, the parts of it that are in the film, and the mixing. Pure as well |
 | `ft-screenshot/src/record/hear.rs` | What the playback device plays and what the microphone hears, by WASAPI |
+| `ft_shot_core::record::keys` | Which keys are shown, their names, and how long a hint stays. Pure as well |
+| `ft_shot_core::record::marks` | The rings, the trail and the sign of the wheel: when they are there, and their pixels. Pure as well |
+| `ft-screenshot/src/record/input.rs` | Reads the keys and the mouse by Raw Input, and shows the hint and the marks |
 | `ft-screenshot/src/record/encode.rs` | H.264 and AAC in MP4, by Media Foundation |
 | `ft-screenshot/src/record/files.rs` | The folder, the names and what is left in it |
 
@@ -59,6 +62,19 @@ The helper records, not the host, as for all pictures. The film goes from the th
   a second, and so is a new default.
 - **The microphone is open only while its switch is on**, before the recording for its level, and it is let go of as soon as the
   last sound is written. A microphone that can not be used turns its switch off and says why, and a countdown goes back.
+- **Keys and mouse come by Raw Input**, which Windows gives as a copy. It can neither hold nor change them. The process is
+  registered for a device only while the film runs and the switch of that device is on, and a test looks at what is registered.
+  What is read goes into what is drawn and nowhere else: not to the host, not into a log.
+- **A thread of its own reads and draws them.** The bar is looked at ten times in a second, which is too slow for a trail. The
+  hint and the marks are two windows that let clicks through and never take the focus. They are in the film because they are on
+  the screen. The one of the marks is only as large as they are, and is made anew for each of their pictures.
+- **What types a character is not shown** unless all keys are. Whether Ctrl and Alt, or AltGr, type one is asked of the keyboard
+  layout of the program in front, and the numbers of the keypad with Alt count as typing as well. A key with Shift alone is
+  neither a shortcut nor a single key, so `Shift + Tab` is not shown (SC-REQ-1130).
+- **A key can go up unseen**, in a program with more rights. After half a second without input the keys and buttons that are held
+  are compared with what Windows says of them.
+- **The shortcut that ends the recording** is known to the host only. It comes with each action that starts something, and is left
+  out of the hints.
 - **It sends no input and hooks nothing.** `Esc` is a hot key of the bar, only before the recording begins.
 
 ## 3. Measured
@@ -88,6 +104,9 @@ One picture lasts 33 ms, and a flash is seen in the first picture after it. A wi
 minutes in order took 2.6 seconds. A microphone was open after 31 to 69 ms, a headset
 after 633 ms.
 
+The marks, on 2026-12-29: a picture of them takes 15 ms on a screen of 2560 × 1440 if the pointer goes around the whole screen in
+half a second. That is the most there is, and the film does not wait for it.
+
 ## 4. Limits
 
 - One monitor, and at least 64 × 64 pixels.
@@ -96,3 +115,5 @@ after 633 ms.
   sound of the system is then missing in the film. With another microphone it is there.
 - What a program keeps from being captured is black or missing in the film.
 - A film of a screen that shows HDR has the colours Windows gives for a usual screen.
+- In a program that runs as administrator no key and no click is shown, for Windows does not give them.
+- A finger or a pen on the screen was not tried. Only what comes as a mouse has marks.

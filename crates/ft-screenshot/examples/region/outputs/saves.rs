@@ -45,6 +45,7 @@ fn start(
         action: Action::Capture,
         trigger_window: (pattern.1).0 as u64,
         settings: Box::new(settings),
+        ends: Vec::new(),
     });
     let h = host.overlay();
     mouse(h, WM_LBUTTONDOWN, 300, 100);

@@ -15,7 +15,7 @@ use ft_prefs_core::{
 };
 use ft_shot_core::{
     ocr::Recognition,
-    record::Sound,
+    record::Switches,
     settings::{Context, Document, Error, Key, Settings},
 };
 use crate::{
@@ -520,8 +520,8 @@ pub(super) fn from_result(prefs: Recognition) {
 }
 
 /// The switches on the bar of a recording (SC-REQ-1102).
-pub(super) fn from_bar(sound: Sound) {
-    from_helper(&Settings::SOUND, |next| next.set_sound(sound));
+pub(super) fn from_bar(switches: Switches) {
+    from_helper(&Settings::SWITCHES, |next| next.set_switches(switches));
 }
 
 fn from_helper(keys: &[Key], change: impl FnOnce(&mut Settings)) {
@@ -661,11 +661,12 @@ mod tests {
         let home = home();
         let ctx = context(&home);
         let old = Document::read(Some(source)).unwrap().effective(&ctx).0;
-        assert_eq!(old.sound(), Sound { system: true, microphone: false });
+        let defaults = Switches { system: true, microphone: false, keys: true, pointer: true };
+        assert_eq!(old.switches(), defaults);
         let mut next = old.clone();
-        next.set_sound(Sound { system: true, microphone: true });
-        let text = with_changes(Some(source), &Settings::SOUND, &old, &next, &ctx).unwrap().unwrap();
-        assert_eq!(text, r#"{"v":1,"data":{"quality":88,"record_microphone":true}}"#);
+        next.set_switches(Switches { microphone: true, pointer: false, ..defaults });
+        let text = with_changes(Some(source), &Settings::SWITCHES, &old, &next, &ctx).unwrap().unwrap();
+        assert_eq!(text, r#"{"v":1,"data":{"quality":88,"record_microphone":true,"record_pointer":false}}"#);
     }
 
     #[test]
@@ -694,7 +695,7 @@ mod tests {
         );
         assert!(validate_import(&b, &text.replace("\"ocr_key\":null,", ""), &home).is_err());
         // Older than recordings: they go to the folder for videos here.
-        let older = text.replace(r#","record_system":true,"record_microphone":false,"record_rate":"thirty","record_folder":"C:\\Videos""#, "");
+        let older = text.replace(r#","record_system":true,"record_microphone":false,"record_keys":true,"record_shown":"shortcuts","record_pointer":true,"record_rate":"thirty","record_folder":"C:\\Videos""#, "");
         assert!(older.len() < text.len(), "{text}");
         assert_eq!(validate_import(&b, &older, &home).unwrap(), values);
         assert!(validate_import(&b, &text.replace("\"quality\":85", "\"quality\":0"), &home).is_err());

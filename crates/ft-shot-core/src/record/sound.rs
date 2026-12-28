@@ -3,21 +3,12 @@
 //! A place on the line or in the film is a count of samples.
 use super::SECOND;
 use ft_common::tr;
-use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 /// Samples in a second, for each of the two sides.
 pub const HEARD: u32 = 48_000;
 /// Left and right, from -1 to 1.
 pub type Frame = [f32; 2];
-
-/// Which sources are to be recorded.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Sound {
-    pub system: bool,
-    pub microphone: bool,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {

@@ -75,7 +75,7 @@ enum Reply {
     /// Changed in a result window.
     Recognition(ft_shot_core::ocr::Recognition),
     /// Changed on the bar of a recording.
-    RecordSound(ft_shot_core::record::Sound),
+    RecordSwitches(ft_shot_core::record::Switches),
     Confirm(EventSource, bool),
     Close,
     #[cfg(feature = "shot-test-actions")]
@@ -388,7 +388,7 @@ impl<C: Child> Supervisor<C> {
                 }),
                 Effect::Languages(list) => (self.reply)(Reply::Languages(list)),
                 Effect::Recognition(prefs) => (self.reply)(Reply::Recognition(prefs)),
-                Effect::RecordSound(sound) => (self.reply)(Reply::RecordSound(sound)),
+                Effect::RecordSwitches(switches) => (self.reply)(Reply::RecordSwitches(switches)),
                 Effect::Notify(notice) => (self.reply)(Reply::Notice(notice)),
                 Effect::Confirm {
                     source,
@@ -695,6 +695,7 @@ pub(super) fn invoke(
         action,
         trigger_window,
         settings: Box::new(settings),
+        ends: super::with(launcher::ends).unwrap_or_default(),
     }));
 }
 
@@ -726,7 +727,7 @@ pub(super) fn on_reply() {
             Reply::Pins(all, hidden) => launcher::pins_changed((all, hidden)),
             Reply::Languages(list) => crate::centre::screenshot::answer_languages(list),
             Reply::Recognition(prefs) => super::shot_settings::from_result(prefs),
-            Reply::RecordSound(sound) => super::shot_settings::from_bar(sound),
+            Reply::RecordSwitches(switches) => super::shot_settings::from_bar(switches),
             Reply::Dispatched(ticket, accepted) => {
                 use ft_launcher_core::session::ActionOutcome;
                 super::action_finished(
@@ -835,6 +836,7 @@ pub(super) fn test_action(id: usize, value: isize) -> isize {
                 action,
                 trigger_window,
                 settings: Box::new(settings),
+                ends: Vec::new(),
             })
         }
     };
@@ -994,6 +996,7 @@ mod tests {
                 videos: r"C:\Videos",
                 installed: &|_| false,
             })),
+            ends: Vec::new(),
         }
     }
 
@@ -1054,10 +1057,10 @@ mod tests {
     fn the_switches_on_the_bar_of_a_recording_reach_the_settings() {
         let (mut s, replies) = host();
         s.ready(0);
-        let sound = ft_shot_core::record::Sound { system: false, microphone: true };
-        s.peer().say(FromHelper::RecordSound(sound));
+        let switches = ft_shot_core::record::Switches { microphone: true, keys: true, ..Default::default() };
+        s.peer().say(FromHelper::RecordSwitches(switches));
         s.step(1, None);
-        assert_eq!(replies.try_recv(), Ok(Reply::RecordSound(sound)));
+        assert_eq!(replies.try_recv(), Ok(Reply::RecordSwitches(switches)));
     }
 
     #[test]

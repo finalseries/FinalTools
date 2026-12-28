@@ -1,7 +1,7 @@
 //! SC-REQ-123/124. A snapshot never doubles as the file to write back.
 use crate::{
     ocr::{Layout, Recognition, TextSize},
-    record::{Rate, Sound},
+    record::{Rate, Shown, Switches},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
@@ -111,6 +111,9 @@ settings! {
     OcrSize ocr_size: TextSize = TextSize::Normal, "识别结果的文字大小", "Recognized text size";
     RecordSystem record_system: bool = true, "录制系统声音", "Record system sound";
     RecordMicrophone record_microphone: bool = false, "录制麦克风", "Record microphone";
+    RecordKeys record_keys: bool = true, "显示按键", "Show keys";
+    RecordShown record_shown: Shown = Shown::Shortcuts, "显示哪些按键", "Keys to show";
+    RecordPointer record_pointer: bool = true, "显示鼠标点击与轨迹", "Show mouse clicks and trail";
     RecordRate record_rate: Rate = Rate::Thirty, "影片流畅度", "Frame rate";
     RecordFolder record_folder: String = ctx.videos.to_owned(), "录屏文件夹", "Save recordings to";
 }
@@ -118,7 +121,7 @@ settings! {
 impl Key {
     /// Newer than the first backups, which cannot name it.
     fn newer(self) -> bool {
-        matches!(self, Self::OcrLayout | Self::OcrCopy | Self::OcrPicture | Self::OcrMarks | Self::OcrSize | Self::RecordSystem | Self::RecordMicrophone | Self::RecordRate | Self::RecordFolder)
+        matches!(self, Self::OcrLayout | Self::OcrCopy | Self::OcrPicture | Self::OcrMarks | Self::OcrSize | Self::RecordSystem | Self::RecordMicrophone | Self::RecordKeys | Self::RecordShown | Self::RecordPointer | Self::RecordRate | Self::RecordFolder)
     }
 
     fn in_range(self, value: &Value, ctx: &Context<'_>) -> bool {
@@ -126,7 +129,7 @@ impl Key {
             Self::Folder | Self::RecordFolder => value.as_str().is_some_and(valid_folder),
             Self::Quality => value.as_u64().is_some_and(|n| (1..=100).contains(&n)),
             Self::Language => value.is_null() || value.as_str().is_some_and(ctx.installed),
-            Self::Selection | Self::SaveMode | Self::Format | Self::ColorFormat | Self::OcrLayout | Self::OcrSize | Self::RecordRate => value.is_string(),
+            Self::Selection | Self::SaveMode | Self::Format | Self::ColorFormat | Self::OcrLayout | Self::OcrSize | Self::RecordShown | Self::RecordRate => value.is_string(),
             _ => true, // Checked by the field type. Hotkey registration belongs to the host.
         }
     }
@@ -285,15 +288,16 @@ impl Settings {
         self.ocr_size = r.size;
     }
 
-    /// The keys a [`Sound`] holds.
-    pub const SOUND: [Key; 2] = [Key::RecordSystem, Key::RecordMicrophone];
+    /// The keys that [`Switches`] hold.
+    pub const SWITCHES: [Key; 4] = [Key::RecordSystem, Key::RecordMicrophone, Key::RecordKeys, Key::RecordPointer];
 
-    pub fn set_sound(&mut self, sound: Sound) {
-        (self.record_system, self.record_microphone) = (sound.system, sound.microphone);
+    pub fn set_switches(&mut self, to: Switches) {
+        (self.record_system, self.record_microphone) = (to.system, to.microphone);
+        (self.record_keys, self.record_pointer) = (to.keys, to.pointer);
     }
 
-    pub fn sound(&self) -> Sound {
-        Sound { system: self.record_system, microphone: self.record_microphone }
+    pub fn switches(&self) -> Switches {
+        Switches { system: self.record_system, microphone: self.record_microphone, keys: self.record_keys, pointer: self.record_pointer }
     }
 
     pub fn recognition(&self) -> Recognition {

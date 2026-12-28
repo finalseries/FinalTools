@@ -193,6 +193,7 @@ impl Helper {
                 videos: r"C:\Videos",
                 installed: &|_| false,
             })),
+            ends: Vec::new(),
         });
     }
 

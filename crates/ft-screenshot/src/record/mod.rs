@@ -6,6 +6,7 @@ mod encode;
 mod files;
 mod grab;
 mod hear;
+mod input;
 mod job;
 #[cfg(test)]
 mod tests;
@@ -23,14 +24,14 @@ use crate::{
         can_leave_out, show,
     },
 };
-use bar::{Button, Look, Plan, Switch};
+use bar::{Button, Drawn, Look, Plan, Switch};
 use encode::Film;
-use ft_common::tr;
+use ft_common::{summon::Hotkey, tr};
 use ft_shot_core::{
     notice::Notice,
     record::{
-        filmed, left_text, level, refusal, silent, Deaf, Ended, Refusal, Sound, Source, COUNTDOWN,
-        LEAST_FREE, SECOND,
+        filmed, left_text, level, refusal, silent, Deaf, Ended, Refusal, Source, Switches,
+        COUNTDOWN, LEAST_FREE, SECOND,
     },
     region::{DesktopRect, Layout, Monitor, Point},
     settings::Settings,
@@ -38,6 +39,7 @@ use ft_shot_core::{
     wire::State,
 };
 use hear::{Ear, State as Hearing};
+use input::{Input, Wanted};
 use job::{now, Job, Order, Stage};
 use std::{
     cell::{Cell, RefCell},
@@ -47,7 +49,7 @@ use std::{
 use windows::{
     core::{w, PCWSTR},
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Dwm::DwmFlush,
         System::{
             Com::{CoInitializeEx, COINIT_MULTITHREADED},
@@ -161,6 +163,20 @@ impl Strip {
     }
 }
 
+impl Strip {
+    /// Where it is now, also while it is dragged.
+    fn rect(&self) -> Option<DesktopRect> {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(self.window.hwnd(), &mut r) }.ok()?;
+        Some(DesktopRect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        })
+    }
+}
+
 fn within(at: Point, size: (i32, i32), screen: DesktopRect) -> DesktopRect {
     let left = at.x.min(screen.right - size.0).max(screen.left);
     let top = at.y.min(screen.bottom - size.1).max(screen.top);
@@ -209,16 +225,19 @@ enum Phase {
         ending: bool,
         /// The sources in its sound track. The others can not be added.
         heard: Vec<Source>,
+        /// None if there is no memory for it. The film is there all the same.
+        input: Option<Input>,
     },
 }
 
-/// The sources of the sound, and what the user wants of them.
+/// The sources of the sound, and what the user wants of them. It keeps what is
+/// stored of the other switches as well.
 struct Ears {
     system: Ear,
     microphone: Ear,
     /// As the settings have it. Only a click changes them, and a microphone
     /// that can not be used does not.
-    stored: Sound,
+    stored: Switches,
     /// The user turned the microphone on, and it is not known yet whether it can.
     asked: bool,
     /// Why the microphone is off.
@@ -228,7 +247,7 @@ struct Ears {
 }
 
 impl Ears {
-    fn new(stored: Sound) -> Result<Self, Notice> {
+    fn new(stored: Switches) -> Result<Self, Notice> {
         let ear = |source, on| Ear::new(source, on).map_err(|_| Notice::OutOfMemory);
         Ok(Self {
             system: ear(Source::System, stored.system)?,
@@ -244,11 +263,11 @@ impl Ears {
         [&self.system, &self.microphone]
     }
 
-    fn store(&mut self, change: impl FnOnce(&mut Sound)) {
+    fn store(&mut self, change: impl FnOnce(&mut Switches)) {
         let before = self.stored;
         change(&mut self.stored);
         if self.stored != before {
-            crate::report(crate::FromHelper::RecordSound(self.stored));
+            crate::report(crate::FromHelper::RecordSwitches(self.stored));
         }
     }
 
@@ -258,14 +277,14 @@ impl Ears {
             Source::System => {
                 let on = !self.system.wanted();
                 self.system.want(on);
-                self.store(|sound| sound.system = on);
+                self.store(|switches| switches.system = on);
             }
             Source::Microphone => {
                 let on = !self.microphone.wanted();
                 self.microphone.want(on);
                 (self.asked, self.deaf) = (on, None);
                 if !on {
-                    self.store(|sound| sound.microphone = false);
+                    self.store(|switches| switches.microphone = false);
                 }
             }
         }
@@ -281,7 +300,7 @@ impl Ears {
                 return false;
             }
             Hearing::Hears if std::mem::take(&mut self.asked) => {
-                self.store(|sound| sound.microphone = true);
+                self.store(|switches| switches.microphone = true);
             }
             _ => (),
         }
@@ -360,17 +379,25 @@ pub struct Recording {
     probe: Receiver<Result<bool, Refusal>>,
     hardware: Option<bool>,
     ears: Ears,
+    /// What is shown, for this film.
+    drawn: Drawn,
+    /// The shortcuts that end it.
+    ends: Vec<Hotkey>,
     phase: Phase,
 }
 
 impl Recording {
     /// Call when the capture screen is gone and the pins are back.
-    pub fn open(selected: DesktopRect, settings: &Settings) -> Result<Self, Notice> {
+    pub fn open(
+        selected: DesktopRect,
+        settings: &Settings,
+        ends: Vec<Hotkey>,
+    ) -> Result<Self, Notice> {
         let layout = snapshot()?;
         let region = filmed(selected);
         let on = monitor(&layout, selected).ok_or(Notice::RecordFailed)?;
         let mut refusal = refusal(&layout, selected);
-        if !can_leave_out() && !bar::fits_beside(&layout, selected) {
+        if !can_leave_out() && !bar::fits_beside(&layout, selected, settings.record_shown) {
             refusal = refusal.or(Some(Refusal::NoRoom));
         }
         let film = Film {
@@ -412,7 +439,13 @@ impl Recording {
             looked: 0,
             probe,
             hardware: None,
-            ears: Ears::new(settings.sound())?,
+            ears: Ears::new(settings.switches())?,
+            drawn: Drawn {
+                keys: settings.record_keys,
+                shown: settings.record_shown,
+                pointer: settings.record_pointer,
+            },
+            ends,
             phase: Phase::Ready,
         };
         this.color_border(false)?;
@@ -517,6 +550,15 @@ impl Recording {
         match &self.phase {
             Phase::Ready => match choice {
                 Some(Button::Sound(source)) => self.ears.turn(source),
+                Some(Button::Keys) => {
+                    self.drawn.keys = !self.drawn.keys;
+                    self.ears.store(|switches| switches.keys = self.drawn.keys);
+                }
+                Some(Button::Pointer) => {
+                    self.drawn.pointer = !self.drawn.pointer;
+                    let on = self.drawn.pointer;
+                    self.ears.store(|switches| switches.pointer = on);
+                }
                 Some(Button::Cancel) => return Ok(Some(Outcome::Over)),
                 Some(Button::Start) if self.why_not().is_none() && hears => {
                     if let Err(n) = self.count() {
@@ -539,6 +581,7 @@ impl Recording {
                 }
             }
         }
+        self.show_input();
         let before = !matches!(self.phase, Phase::Running { .. });
         self.escape.follow(before);
         // The film is worth more than what the bar says. It tries again.
@@ -605,11 +648,13 @@ impl Recording {
         self.color_border(true)?;
         unsafe { DwmFlush() }.map_err(|_| Notice::RecordFailed)?;
         let region = self.region;
+        let input = Input::new(region, self.strip.monitor, self.ends.clone()).ok();
         self.phase = Phase::Running {
             job: Job::start(plan, move || grab::Monitor::new(region))?,
             asking: None,
             ending: false,
             heard,
+            input,
         };
         Ok(())
     }
@@ -679,6 +724,9 @@ impl Recording {
                     }
                 }
             }
+            // As with the sound, for this film.
+            Some(Button::Keys) => self.drawn.keys = !self.drawn.keys,
+            Some(Button::Pointer) => self.drawn.pointer = !self.drawn.pointer,
             Some(Button::Finish) => self.end(Ended::Finished),
             Some(Button::Abandon) => {
                 job.order(Order::Pause);
@@ -700,6 +748,31 @@ impl Recording {
         Ok(None)
     }
 
+    /// Only while it records is anything read or shown (SC-REQ-1134, 1136).
+    fn show_input(&self) {
+        let Phase::Running {
+            job,
+            asking,
+            ending,
+            input: Some(input),
+            ..
+        } = &self.phase
+        else {
+            return;
+        };
+        let off = *ending || asking.is_some() || job.view().stage != Stage::Running;
+        let wanted = if off {
+            Wanted::default()
+        } else {
+            Wanted {
+                keys: self.drawn.keys.then_some(self.drawn.shown),
+                pointer: self.drawn.pointer,
+                bar: self.strip.rect(),
+            }
+        };
+        input.want(wanted);
+    }
+
     fn show(&mut self) -> Result<(), Notice> {
         let look = match &self.phase {
             Phase::Ready => {
@@ -707,13 +780,24 @@ impl Recording {
                 let why = self.why_not();
                 let note = why.map(Refusal::text).or(self.ears.note());
                 let sounds = self.ears.switches(|_| true);
-                Look::ready(size, &sounds, why.is_none(), note, self.escape.held())
+                Look::ready(
+                    size,
+                    &sounds,
+                    self.drawn,
+                    why.is_none(),
+                    note,
+                    self.escape.held(),
+                )
             }
             Phase::Counting { shown, .. } => {
                 Look::counting(*shown, self.ears.microphone.wanted(), self.escape.held())
             }
             Phase::Running {
-                job, ending, heard, ..
+                job,
+                ending,
+                heard,
+                input,
+                ..
             } => {
                 let view = job.view();
                 if *ending || view.stage == Stage::Saving || view.stage.over() {
@@ -727,7 +811,15 @@ impl Recording {
                         .map(Ear::source);
                     let note = silent(&deaf.collect::<Vec<_>>());
                     let note = note.or(view.rough.then(bar::rough));
-                    Look::running(view.film, &sounds, view.stage == Stage::Paused, note)
+                    let deaf = input.as_ref().is_none_or(Input::deaf);
+                    let note = note.or(deaf.then(bar::unseen));
+                    Look::running(
+                        view.film,
+                        &sounds,
+                        self.drawn,
+                        view.stage == Stage::Paused,
+                        note,
+                    )
                 }
             }
         };

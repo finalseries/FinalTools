@@ -10,13 +10,13 @@ use crate::{
     annotate::AnnotatePrefs,
     notice::{FileName, Notice},
     ocr::{Languages, Recognition},
-    record::Sound,
+    record::Switches,
     settings::{valid_folder, Format, SaveMode, Settings},
 };
-use ft_common::lang::Lang;
+use ft_common::{lang::Lang, summon::Hotkey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 18;
 pub const MAX_JSON: usize = 1 << 20;
 
 /// One successful parent directory, only for the lifetime of the host.
@@ -139,6 +139,9 @@ pub enum ToHelper {
         action: Action,
         trigger_window: u64,
         settings: Box<Settings>,
+        /// The shortcuts that run 錄屏, and so end it as well. They are not to
+        /// be in the film (SC-REQ-1135).
+        ends: Vec<Hotkey>,
     },
     AnnotatePrefs(AnnotatePrefs),
     /// The stored settings for recognitions. Sent after Ready and at every
@@ -212,7 +215,7 @@ pub enum FromHelper {
     Recognition(Recognition),
     /// The switches on the bar of a recording changed. The host stores what is
     /// new (SC-REQ-1102).
-    RecordSound(Sound),
+    RecordSwitches(Switches),
     RequestSaveContext {
         id: u64,
     },
