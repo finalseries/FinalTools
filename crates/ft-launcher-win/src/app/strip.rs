@@ -494,7 +494,8 @@ fn fold_on() {
 }
 
 /// Puts one of the windows at `r`, over the input window it belongs to. That stays where it is among the windows: brought up
-/// along, it would cover a menu that is open over it. One that stood there (`was`) is over it already.
+/// along, it would cover a menu that is open over it, and it would place the strip and the list again: without an end where
+/// another program's window comes between each time. One that stood there (`was`) is over it already.
 fn stand(hwnd: HWND, r: RECT, was: bool) {
     let order = if was { SWP_NOZORDER } else { SWP_NOOWNERZORDER };
     // SAFETY: placing our own window, without activating it.

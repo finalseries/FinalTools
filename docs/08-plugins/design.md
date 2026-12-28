@@ -181,7 +181,10 @@ host counts on from `at` by its own clock while it `moves`, draws a bar when the
 sent once and not line by line; an empty one gives the place back. `buttons`, up to 5 of `{ id, icon, label, strong, enabled }`; `icon` is one of
 the host's (`play`, `pause`, `stop`, `previous`, `next`, `close`, `check`, `add`; another is a dot). `choice`,
 `{ label, title, items }`: a capsule that opens a list of up to 64 of `{ id, title, detail, on, amount, buttons }`, where `amount` is
-`{ value, text }` in 1,000 steps and there are up to 2 buttons `{ id, label }`. A text has up to 200 characters on one line, a label or note 32. What
+`{ value, text }` in 1,000 steps and there are up to 2 buttons `{ id, label }`. With `quiet: true` the buttons and the capsule are there
+only while the pointer is on the strip, with the amount of the item that is `on` where that is one alone. Until then the label stands
+beside `detail`, and on the right the line that is due, large, over the next one; it slides under the title as the pointer comes, and
+goes back from wherever it is. The picture opens the panel. An older host draws the plain strip, buttons and all. A text has up to 200 characters on one line, a label or note 32. What
 the person did comes back as `strip` (`native.md`, section 3): `pressed { button }`, `sought { at }`, `item_pressed { item, button }`,
 `item_set { item, value, done }`, which is told while the amount is dragged too. Only what the last strip offers is told, and an older
 place of what is dragged gives way to a newer one. Where it stands: `panel.md`, section 5.

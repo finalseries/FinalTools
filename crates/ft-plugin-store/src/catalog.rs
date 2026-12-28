@@ -54,7 +54,7 @@ pub fn found(entry: &Entry, query: &str) -> bool {
         return true;
     }
     let terms = plugin_synonyms(&entry.id, &entry.name, &entry.keywords, &entry.description);
-    terms.iter().chain(plugin_phrases(&terms)).any(|term| hit(term))
+    terms.iter().chain(&plugin_phrases(&terms)).any(|term| hit(term))
 }
 
 /// Where `entry` stands: against the version installed, if any, and whether its folder is there and does not load.

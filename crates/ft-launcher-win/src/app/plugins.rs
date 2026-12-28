@@ -780,6 +780,7 @@ pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
     let whole = (!rest.is_empty()).then(|| Query::parse(&simplify(text.trim()))).flatten();
     let mut matcher = Matcher::new();
     let infer_first = first.chars.len() >= 2 || !first.key.is_ascii();
+    let said = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let mut found = Vec::new();
     for (index, p) in plugins.iter().enumerate() {
         let mut best = None;
@@ -796,15 +797,21 @@ pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
                 best = Some((rank, Match { index, on, pass_rest, keyword, exact, begins, marks: m.highlights }));
             }
         };
-        for kw in &p.keywords {
+        let terms = if infer_first || whole.is_some() { plugin_synonyms(&p.id, &p.name, &p.keywords, &p.description) } else { Vec::new() };
+        let phrases = plugin_phrases(&terms);
+        let phrase = phrases.iter().find(|phrase| **phrase == said).and_then(|phrase| Some((phrase, Query::parse(&said)?)));
+        if let Some((phrase, q)) = &phrase {
+            consider(MatchOn::Alias, phrase, q, false);
+        }
+        // Of a phrase that is all that was typed no word is left for the plug-in, though the first may be its keyword.
+        for kw in p.keywords.iter().filter(|_| phrase.is_none()) {
             consider(MatchOn::Keyword, kw, &first, true);
         }
         consider(MatchOn::Name, &p.name, whole.as_ref().unwrap_or(&first), rest.is_empty());
         consider(MatchOn::Alias, &p.id, &first, true);
         if infer_first || whole.is_some() {
-            let terms = plugin_synonyms(&p.id, &p.name, &p.keywords, &p.description);
             if let Some(q) = &whole {
-                for term in plugin_phrases(&terms).iter().chain(&terms) {
+                for term in phrases.iter().chain(&terms) {
                     consider(MatchOn::Alias, term, q, false);
                 }
             }
@@ -3778,6 +3785,20 @@ mod panel_tests {
         assert_eq!(h.p.open_row(0, "image compress").as_deref(), Some(""));
         h.p.settle();
         assert_eq!(*h.seen.lock().unwrap(), [Got::Open]);
+    }
+
+    #[test]
+    fn a_phrase_for_a_plugin_is_not_its_keyword_and_a_text() {
+        let music = Plugin { name: "音乐".into(), ..plugin("roon", &["音乐", "音乐播放器", "听歌", "music", "player", "roon"]) };
+        let plugins = [music];
+        let given = |q: &str| if matches(&plugins, q)[0].pass_rest { rest_of(&plugins, q) } else { String::new() };
+        for q in ["音乐", "音樂", "播放器", "音乐播放器", "听歌", "聽歌", "music", "player", "Music Player", "music  player", "roon", "yinyue", "tingge"] {
+            assert_eq!(matches(&plugins, q).len(), 1, "{q}");
+            assert_eq!(given(q), "", "{q}");
+        }
+        for (q, rest) in [("music 林夜", "林夜"), ("music players", "players"), ("音乐 player", "player")] {
+            assert_eq!(given(q), rest, "{q}");
+        }
     }
 
     #[test]

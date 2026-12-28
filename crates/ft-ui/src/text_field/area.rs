@@ -94,7 +94,30 @@ impl Area {
 
 /// A pasted text as a field of many lines takes it: breaks as `\n`, a tab as blanks, no other control character.
 pub(super) fn many_lines(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ").chars().filter(|c| *c == '\n' || !c.is_control()).collect()
+    // Check printable ASCII and line feeds in bulk. A fold lets the compiler check several bytes at once.
+    let plain = text.bytes().fold(true, |plain, b| plain & (b == b'\n' || (b' '..=b'~').contains(&b)));
+    if plain {
+        return text.to_owned();
+    }
+
+    // Only tabs grow. Copy the stretches between controls straight from the original text.
+    let tabs = text.bytes().filter(|&b| b == b'\t').count();
+    let mut out = String::with_capacity(text.len() + 3 * tabs);
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        if c == '\n' || !c.is_control() {
+            continue;
+        }
+        out.push_str(&text[start..i]);
+        start = i + c.len_utf8();
+        match c {
+            '\r' if !text[start..].starts_with('\n') => out.push('\n'),
+            '\t' => out.push_str("    "),
+            _ => {}
+        }
+    }
+    out.push_str(&text[start..]);
+    out
 }
 
 impl TextField {
