@@ -19,6 +19,8 @@ pub enum Icon {
     Redo,
     /// A page with an arrow down it.
     Scroll,
+    /// A camera for films.
+    Record,
     Recognize,
     Pin,
     Save,
@@ -117,6 +119,10 @@ fn parts(icon: Icon) -> &'static [Part] {
             Frame(5., 2.8, 14., 18.4, 2.4),
             Path(&[(12., 7.), (12., 16.6)]),
             Path(&[(8.4, 13.2), (12., 16.8), (15.6, 13.2)]),
+        ],
+        Icon::Record => &[
+            Frame(2.6, 6., 13., 12., 2.6),
+            Path(&[(15.6, 10.8), (21.2, 7.4), (21.2, 16.6), (15.6, 13.2)]),
         ],
         Icon::Recognize => &[
             Path(&[(3.6, 8.), (3.6, 3.6), (8., 3.6)]),

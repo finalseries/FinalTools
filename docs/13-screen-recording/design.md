@@ -1,0 +1,67 @@
+# 13-screen-recording: a film of a part of the screen (2026-12-28)
+
+`specs/screenshot/11-screen-recording/SPEC.md` says what it does. This document says how, and what was measured. It comes in
+four steps:
+
+1. **Recording and saving** (this one): the region, the bar, the film without sound, and what is left after a crash.
+2. System sound and microphone.
+3. Keys and pointer shown in the film, and annotation while it records.
+4. The switches on the bar, a shortcut, and the README.
+
+Until step 3 **录屏** on the capture bar is off while there are marks, for they could not be taken along.
+
+## 1. The parts
+
+| Where | What |
+| --- | --- |
+| `ft_shot_core::record` | Time, names, reasons, the pointer in the picture and the colours. Pure, and tested without a screen |
+| `ft-screenshot/src/record/mod.rs` | The windows, the buttons and what follows what |
+| `ft-screenshot/src/record/bar.rs` | How the bar looks and where it goes |
+| `ft-screenshot/src/record/job.rs` | One recording, on a thread of its own |
+| `ft-screenshot/src/record/grab.rs` | The picture of the screen, with the pointer |
+| `ft-screenshot/src/record/encode.rs` | H.264 in MP4, by Media Foundation |
+| `ft-screenshot/src/record/files.rs` | The folder, the names and what is left in it |
+
+The helper records, not the host, as for all pictures. The film goes from the thread to the disk, and never over the pipe.
+
+## 2. Why it is made this way
+
+- **The picture** comes from desktop duplication. It draws no border around the screen, and says when nothing changed. After
+  ten failed tries, or where it does not exist, the region is read as a screenshot is.
+- **The clock** is that of the system without its sleep. Each picture has the time it is for. If the computer is late, pictures
+  are left out, and the film stays as long as the recording was. A pause takes no time in it. A picture is written when the
+  next one comes, for only then it is known how long it lasts, and in this kind of file that is what a player adds up.
+- **The file is made of fragments** while it records. A usual MP4 has its table at the end, and without that nothing plays it.
+  At the end the pictures are copied into a usual MP4, without encoding them again, for that is what other programs like best.
+  If there is no room or no time for it, the first file is kept under the last name.
+- **The writer gets a name, not an open file.** With a byte stream it took every picture and failed at the end. So the name is
+  taken first by making an empty file, which fails if there is one.
+- **Media Foundation is loaded by name**, and only from the folder of Windows. The N editions do not have it. Named in the
+  import table it would keep the helper from starting there, and take screenshots away as well.
+- **The names** tell the state: `錄屏 20261228-101112（未完成，錄製中）.mp4` while it records, `錄屏 20261228-101112.mp4` at the
+  end, `（未完成）` for one that was found later and told once. No name replaces a file.
+- **When the program closes** there are 850 milliseconds to end the film, for the host ends the helper after one second.
+- The bar, the border and the countdown are left out of what is read (`WDA_EXCLUDEFROMCAPTURE`). Where Windows can not do that
+  the bar has to have room beside the region.
+- **It sends no input and hooks nothing.** `Esc` is a hot key of the bar, only before the recording begins.
+
+## 3. Measured
+
+On 2026-12-28, on a screen of 2560 × 1440 at 144 Hz with the encoder of the graphics card, 10 seconds each. The time is that for
+one picture, from reading it to handing it to the encoder. The screen was mostly still.
+
+| Film | Longest | There is | Late |
+| --- | --- | --- | --- |
+| 1280 × 720, 30 per second | 4.0 ms | 33.3 ms | 0 |
+| 1920 × 1080, 30 per second | 4.7 ms | 33.3 ms | 0 |
+| 1920 × 1080, 60 per second | 4.3 ms | 16.7 ms | 0 |
+| 2560 × 1440, 60 per second | 11.4 ms | 16.7 ms | 0 |
+
+A film that was cut off after 60 seconds by ending the process could be played, with 1796 of 1800 pictures. Putting a film of 60
+seconds in order took 0.22 seconds.
+
+## 4. Limits
+
+- One monitor, and at least 64 × 64 pixels.
+- What a program keeps from being captured is black or missing in the film.
+- A film of a screen that shows HDR has the colours Windows gives for a usual screen.

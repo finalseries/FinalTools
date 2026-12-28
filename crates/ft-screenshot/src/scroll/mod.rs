@@ -2,7 +2,7 @@
 //! the frames together. It sends no input, hooks nothing and asks no other
 //! program anything. The screen stays live, so the border and the bar are
 //! windows of their own beside the region, which never take the focus.
-mod bar;
+pub(crate) mod bar;
 mod preview;
 mod progress;
 mod reader;
@@ -11,9 +11,9 @@ mod tests;
 
 use crate::{
     capture,
+    escape::{self, Escape},
     overlay::snapshot,
     pin_window::{upload, Class, PinBoard, Window},
-    platform::{escape_to_host, host_in_front},
 };
 use bar::{Button, Place};
 use ft_shot_core::{
@@ -34,13 +34,15 @@ use windows::{
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
             SystemInformation::OSVERSIONINFOW,
         },
-        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{
+            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            WindowsAndMessaging::*,
+        },
     },
 };
 
 const CLASS: PCWSTR = w!("FinalTools.Screenshot.Scroll");
 const TIMER: usize = 1;
-const ESCAPE: i32 = 1;
 /// Between two pictures of the preview, in milliseconds.
 const PREVIEW: u64 = 80;
 /// Of a side of the region. Less leaves too little to compare.
@@ -56,7 +58,7 @@ thread_local! {
 /// Whether a window can be left out of what is read from the screen. Before
 /// Windows 10 version 2004 there would be a black area instead.
 // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity
-fn can_leave_out() -> bool {
+pub(crate) fn can_leave_out() -> bool {
     static BUILD: OnceLock<u32> = OnceLock::new();
     // https://learn.microsoft.com/windows/win32/devnotes/rtlgetversion
     let build = BUILD.get_or_init(|| unsafe {
@@ -88,6 +90,8 @@ pub fn possible(layout: &Layout, region: DesktopRect) -> bool {
 }
 
 pub struct Scrolling {
+    /// Before the bar, whose key it is.
+    escape: Escape,
     region: DesktopRect,
     layout: Layout,
     topmost: bool,
@@ -95,11 +99,6 @@ pub struct Scrolling {
     place: Place,
     bar: Window,
     _border: Vec<Window>,
-    /// Esc comes here and not to the program with the keyboard, unless that is
-    /// the host: its prompt about this very screenshot takes Esc for itself.
-    escape: bool,
-    /// Whether it was last asked for. False while the host is in front.
-    wanted: bool,
     shown: Option<Status>,
     /// What was missing when 完成 was last pressed and refused. The bar can
     /// have failed to show it, and the second press counts all the same.
@@ -116,8 +115,6 @@ pub struct Scrolling {
 impl Drop for Scrolling {
     fn drop(&mut self) {
         PLACE.set(None);
-        // It was registered for the window that goes next.
-        self.leave_escape();
     }
 }
 
@@ -165,6 +162,7 @@ impl Scrolling {
             progress.frame(pixels.as_ref(), crate::now())?;
         }
         let mut this = Self {
+            escape: Escape::new(bar.hwnd()),
             region,
             layout,
             topmost,
@@ -172,8 +170,6 @@ impl Scrolling {
             place,
             bar,
             _border: border,
-            escape: false,
-            wanted: false,
             shown: None,
             asked: None,
             reader: Reader::new(region)?,
@@ -189,34 +185,10 @@ impl Scrolling {
         Ok(this)
     }
 
-    /// The program below has the keyboard, so Esc comes this way while it
-    /// lasts. Another program can hold it already: then there is only the
-    /// button, and it does not name the key.
-    // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-registerhotkey
+    /// The bar names the key only while it works.
     fn follow_escape(&mut self) {
-        let wanted = !host_in_front();
-        if wanted == self.wanted {
-            return;
-        }
-        self.wanted = wanted;
-        let before = self.escape;
-        if wanted {
-            let (bar, key) = (Some(self.bar.hwnd()), VK_ESCAPE.0.into());
-            self.escape = unsafe { RegisterHotKey(bar, ESCAPE, MOD_NOREPEAT, key) }.is_ok();
-        } else {
-            self.leave_escape();
-        }
-        if self.escape != before {
-            // The bar names the key only while it works.
+        if self.escape.follow(true) {
             self.shown = None;
-        }
-    }
-
-    fn leave_escape(&mut self) {
-        if std::mem::take(&mut self.escape) {
-            unsafe {
-                let _ = UnregisterHotKey(Some(self.bar.hwnd()), ESCAPE);
-            }
         }
     }
 
@@ -297,7 +269,7 @@ impl Scrolling {
     fn show_status(&mut self) -> Result<(), Notice> {
         let status = self.progress.status();
         if self.shown.as_ref() != Some(status) {
-            let pixels = self.place.paint(&status.text(), self.escape)?;
+            let pixels = self.place.paint(&status.text(), self.escape.held())?;
             show(&self.bar, self.place.rect, &pixels)?;
             self.shown = Some(status.clone());
         }
@@ -340,7 +312,7 @@ fn follow(progress: &mut Progress, frame: Frame, last: bool) -> Result<(), Notic
     Ok(())
 }
 
-fn show(window: &Window, r: DesktopRect, bgra: &[u8]) -> Result<(), Notice> {
+pub(crate) fn show(window: &Window, r: DesktopRect, bgra: &[u8]) -> Result<(), Notice> {
     let origin = POINT {
         x: r.left,
         y: r.top,
@@ -374,17 +346,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
         }
         WM_CAPTURECHANGED => DOWN.set(None),
-        WM_HOTKEY if w.0 == ESCAPE as usize => {
-            // The host can have come to the front since the last look. With its
-            // window in front, Esc is for that and does not end this
-            // (SC-REQ-1009). The user has just called it up to quit, so there
-            // it only means 取消, and nothing is lost.
-            if host_in_front() {
-                escape_to_host();
-            } else {
-                CHOICE.set(Some(Button::Cancel));
-            }
-        }
+        // The user has just called the host up to quit, so there it only means
+        // 取消, and nothing is lost.
+        WM_HOTKEY if escape::pressed(w) => CHOICE.set(Some(Button::Cancel)),
+        WM_HOTKEY => (),
         WM_CLOSE => CHOICE.set(Some(Button::Cancel)),
         // It only wakes the outer loop.
         WM_TIMER => (),

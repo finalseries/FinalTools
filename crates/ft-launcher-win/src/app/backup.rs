@@ -379,7 +379,7 @@ fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) 
         .and_then(|f| f.take(backup::SIZE_CAP + 1).read_to_end(&mut bytes))
         .map_err(|e| refused(ImportError::Unread(e.to_string())))?;
     let (b, section) = backup::decode_with_screenshot(&bytes).map_err(refused)?;
-    let screenshot = section.as_deref().map(|s| shot_settings::validate_import(&b, s)).transpose().map_err(refused)?;
+    let screenshot = section.as_deref().map(|s| shot_settings::validate_import(&b, s, &shot_settings::Folders::known())).transpose().map_err(refused)?;
     let Some(limits) = LimitsStep::of(&b.clipboard) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
     let base = if limits.removes() { backup::text::IMPORT_ASK_REMOVING } else { backup::text::IMPORT_ASK };
     if !confirm(&lang::sentences([base.s(), &limits.ask_line()])) {

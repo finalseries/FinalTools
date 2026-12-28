@@ -126,6 +126,7 @@ pub(crate) struct Overlay<F = Frozen> {
     pending: Cell<Option<Button>>,
     recognition: Cell<Recognition>,
     scroll: Cell<bool>,
+    record: Cell<bool>,
     paused: Cell<bool>,
     #[cfg(test)]
     away: Cell<bool>,
@@ -364,6 +365,7 @@ impl<F: Background> Overlay<F> {
             pending: Cell::new(None),
             recognition: Cell::default(),
             scroll: Cell::default(),
+            record: Cell::default(),
             paused: Cell::default(),
             #[cfg(test)]
             away: Cell::default(),
@@ -394,6 +396,12 @@ impl<F: Background> Overlay<F> {
     pub fn scroll(&self) -> Option<(DesktopRect, bool)> {
         let rect = self.region.borrow().rect()?;
         self.scroll.get().then_some((rect, self.topmost))
+    }
+
+    /// The region to record, once this has finished.
+    pub fn record(&self) -> Option<DesktopRect> {
+        let rect = self.region.borrow().rect()?;
+        self.record.get().then_some(rect)
     }
 
     pub fn merge_state(&self, mut state: State) -> State {
@@ -606,7 +614,9 @@ impl<F: Background> Overlay<F> {
             self.release();
             return;
         }
-        if effect == Effect::Close {
+        if matches!(effect, Effect::Close | Effect::Record) {
+            self.record.set(effect == Effect::Record);
+            self.release();
             self.close.set(true);
             return;
         }

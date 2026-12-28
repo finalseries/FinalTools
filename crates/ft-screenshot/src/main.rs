@@ -4,6 +4,7 @@
 mod acceptance;
 pub mod annotate_win;
 pub mod capture;
+mod escape;
 #[cfg(not(feature = "shot-test-actions"))]
 mod image_clipboard;
 mod labels;
@@ -12,6 +13,7 @@ mod overlay;
 pub mod pin_window;
 mod platform;
 mod protocol;
+mod record;
 mod result_window;
 pub mod save;
 mod scroll;
@@ -112,6 +114,7 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
             ToHelper::Quit { .. } | ToHelper::Hello { .. } => break,
         }
     }
+    record::leave();
     // EOF also has to work while the overlay thread cannot pump messages.
     unsafe { ExitProcess(0) }
 }
@@ -133,6 +136,11 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let mut recognition_prefs = recognition.prefs();
     let mut capture: Option<std::rc::Rc<overlay::Overlay>> = None;
     let mut scrolling: Option<scroll::Scrolling> = None;
+    let mut recording: Option<record::Recording> = None;
+    let mut told: Option<record::Told> = None;
+    let mut leftovers = record::Leftovers::default();
+    // Of the capture that is open, for a recording that comes of it.
+    let mut chosen = None;
     let mut annotate_prefs = AnnotatePrefs::default();
     let mut custom_colors = [0u32; 16];
     let mut hidden = None;
@@ -163,6 +171,10 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             && !capture
                 .as_ref()
                 .and_then(|o| o.confirm_hwnd())
+                .is_some_and(|h| unsafe { IsDialogMessageW(h, &msg).as_bool() })
+            && !recording
+                .as_ref()
+                .and_then(|r| r.confirm_hwnd())
                 .is_some_and(|h| unsafe { IsDialogMessageW(h, &msg).as_bool() })
             && !board
                 .confirm_hwnd()
@@ -206,12 +218,22 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 let testing = screen.state().overlay;
                 #[cfg(not(feature = "shot-test-actions"))]
                 let testing = false;
+                leftovers.look(&settings.record_folder);
+                if let Some(active) = &mut recording {
+                    if action == Action::Record {
+                        active.again();
+                    }
+                    // The host waits for an answer, or the next press is lost.
+                    unanswered = true;
+                    continue;
+                }
                 if capture.is_some() || scrolling.is_some() || testing {
                     continue;
                 }
                 let purpose = match action {
                     Action::Capture => Some(Purpose::Capture(settings.selection)),
                     Action::Ocr => Some(Purpose::Ocr),
+                    Action::Record => Some(Purpose::Record),
                     _ => None,
                 };
                 #[cfg(feature = "shot-test-actions")]
@@ -242,6 +264,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         }
                         continue;
                     }
+                    told = None;
                     output.reset();
                     board.put_out_glows();
                     if settings.hide_pins {
@@ -268,6 +291,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     for n in notices {
                         report(FromHelper::Notice(n));
                     }
+                    chosen = Some(settings);
                     if capture.is_none() {
                         recognition.end_capture();
                         if let Some(ids) = hidden.take() {
@@ -310,6 +334,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             }
             if result != Ok(false) {
                 let long = active.scroll().filter(|_| result == Ok(true));
+                let film = active.record().filter(|_| result == Ok(true));
                 capture = None;
                 recognition.end_capture();
                 if let Some((region, topmost)) = long {
@@ -318,6 +343,16 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     recognition.follow(&board);
                     match scroll::Scrolling::open(region, topmost) {
                         Ok(opened) => scrolling = Some(opened),
+                        Err(notice) => result = Err(notice),
+                    }
+                }
+                if let Some((region, settings)) = film.zip(chosen.take()) {
+                    // The film has the pins in it that are not hidden.
+                    if let Some(ids) = hidden.take() {
+                        board.restore_after_capture(&ids);
+                    }
+                    match record::Recording::open(region, &settings) {
+                        Ok(opened) => recording = Some(opened),
                         Err(notice) => result = Err(notice),
                     }
                 }
@@ -335,6 +370,30 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     report(FromHelper::Notice(notice));
                 }
             }
+        } else if let Some(active) = &mut recording {
+            match active.poll(tick) {
+                Ok(None) => (),
+                Ok(Some(outcome)) => {
+                    // First, for there is one bar at a time.
+                    recording = None;
+                    if let record::Outcome::Saved(film) = outcome {
+                        match film.tell() {
+                            Ok(shown) => told = Some(shown),
+                            Err(notice) => report(FromHelper::Notice(notice)),
+                        }
+                    }
+                }
+                Err(notice) => {
+                    recording = None;
+                    report(FromHelper::Notice(notice));
+                }
+            }
+        } else if let Some(shown) = &mut told {
+            if shown.poll() {
+                told = None;
+            }
+        } else {
+            told = leftovers.poll();
         }
         if ended {
             if let Some(ids) = hidden.take() {
@@ -348,7 +407,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         if unanswered {
             desk.poll_again();
         } else {
-            let busy = capture.is_some() || scrolling.is_some();
+            let busy = capture.is_some() || scrolling.is_some() || recording.is_some();
             desk.poll(&mut board, busy, time, &mut notify);
         }
         let copying = board.poll_copies(time);
@@ -383,6 +442,9 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             .as_ref()
             .map_or(state, |active| active.merge_state(state));
         let state = scrolling
+            .as_ref()
+            .map_or(state, |active| active.merge_state(state));
+        let state = recording
             .as_ref()
             .map_or(state, |active| active.merge_state(state));
         let state = output.merge_state(board.merge_state(state));
@@ -442,7 +504,10 @@ fn control_window() -> windows::core::Result<HWND> {
 
 unsafe extern "system" fn control_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
-        WM_CLOSE => ExitProcess(0),
+        WM_CLOSE => {
+            record::leave();
+            ExitProcess(0)
+        }
         WM_DISPLAYCHANGE => {
             DISPLAY_CHANGED.set(true);
             // Do not wait for a popup on the removed display to be dismissed.
@@ -468,7 +533,10 @@ unsafe extern "system" fn control_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
 unsafe fn session_message(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_QUERYENDSESSION => LRESULT(1),
-        WM_ENDSESSION if w.0 != 0 => ExitProcess(0),
+        WM_ENDSESSION if w.0 != 0 => {
+            record::leave();
+            ExitProcess(0)
+        }
         _ => DefWindowProcW(h, m, w, l),
     }
 }

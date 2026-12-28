@@ -15,7 +15,7 @@ use crate::{
 use ft_common::lang::Lang;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 pub const MAX_JSON: usize = 1 << 20;
 
 /// One successful parent directory, only for the lifetime of the host.
@@ -89,6 +89,8 @@ pub enum Action {
     ClosePins,
     /// The window that lists every pin.
     ManagePins,
+    /// Records a part of the screen. While it does, the same action ends it.
+    Record,
     #[cfg(feature = "shot-test-actions")]
     TestOverlay,
     #[cfg(feature = "shot-test-actions")]
@@ -177,11 +179,14 @@ pub struct State {
     pub loading: bool,
     /// The window that lists the pins is open, even over none.
     pub manager: bool,
+    /// From the countdown until the film is saved. What there is of it is kept
+    /// when the helper ends, but the user decides (SC-REQ-120).
+    pub recording: bool,
 }
 
 impl State {
     pub fn needs_confirmation(self) -> bool {
-        self.unexported_marks || self.pins != 0 || self.hidden_pins != 0 || self.dirty_results != 0
+        self.unexported_marks || self.pins != 0 || self.hidden_pins != 0 || self.dirty_results != 0 || self.recording
     }
     pub fn idle(self) -> bool {
         !self.needs_confirmation()
@@ -267,6 +272,11 @@ fn decode<T: DeserializeOwned>(frame: &[u8]) -> Result<T, Error> {
     serde_json::from_slice(body).map_err(|_| Error::InvalidMessage)
 }
 
+/// Without a folder for videos there are still screenshots.
+fn usable(folder: &str) -> bool {
+    folder.is_empty() || valid_folder(folder)
+}
+
 impl ToHelper {
     fn validate(&self) -> Result<(), Error> {
         if let Self::SaveContext {
@@ -278,7 +288,7 @@ impl ToHelper {
             }
         }
         if let Self::Run { settings, .. } = self {
-            if !(1..=100).contains(&settings.quality) || !valid_folder(&settings.folder) {
+            if !(1..=100).contains(&settings.quality) || !valid_folder(&settings.folder) || !usable(&settings.record_folder) {
                 return Err(Error::InvalidMessage);
             }
         }

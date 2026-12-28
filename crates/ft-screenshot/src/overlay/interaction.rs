@@ -42,6 +42,10 @@ impl<F: Background> Overlay<F> {
                 let fits = |r| crate::scroll::possible(region.layout(), r);
                 !editing && session.active_count() == 0 && region.rect().is_some_and(fits)
             }
+            // It shows the live screen, where there are no marks yet.
+            Button::Record => {
+                !editing && session.active_count() == 0 && self.region.borrow().rect().is_some()
+            }
             Button::LayerUp => session.can_reorder(true),
             Button::LayerDown => session.can_reorder(false),
             _ => true,
@@ -442,7 +446,11 @@ impl<F: Background> Overlay<F> {
                     self.scroll.set(true);
                     self.close.set(true);
                 }
-                Button::Scroll => (),
+                Button::Record if self.enabled(button) => {
+                    self.record.set(true);
+                    self.close.set(true);
+                }
+                Button::Scroll | Button::Record => (),
                 Button::Recognize if self.annotate.borrow().marks().unexported => {
                     // The result takes the place of the capture.
                     self.confirm_recognition.set(true);

@@ -173,7 +173,7 @@ fn a_button_acts_on_a_whole_click_and_escape_cancels() {
     send(WM_LBUTTONUP, finish);
     assert_eq!(CHOICE.take(), None);
     assert_eq!(send(WM_MOUSEACTIVATE, 0), MA_NOACTIVATE as isize);
-    let key = Some(WPARAM(ESCAPE as usize));
+    let key = Some(WPARAM(crate::escape::ID as usize));
     unsafe { SendMessageW(window.hwnd(), WM_HOTKEY, key, None) };
     assert_eq!(CHOICE.take(), Some(Button::Cancel));
     PLACE.set(None);

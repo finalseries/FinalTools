@@ -26,25 +26,39 @@ use std::{io, path::Path};
 const OFF: Text = Text::new("截图与贴图已停用。在「设置 › 截图与贴图」启用后即可截图。", "Screenshots & Pins is turned off. To take screenshots, turn it on in Settings › Screenshots & Pins.");
 const UNREADABLE: Text = Text::new("无法读取 screenshot.json，已使用默认值。请修复文件后再修改设置。", "The file screenshot.json couldn’t be read, so the default settings are in use. Repair the file before you change any settings.");
 
-fn pictures() -> Option<String> {
-    use windows::Win32::{
-        System::Com::CoTaskMemFree,
-        UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY},
-    };
-    // SAFETY: the shell allocates the returned string with the COM allocator.
-    unsafe {
-        let p = SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DONT_VERIFY, None).ok()?;
-        let result = p.to_string().ok();
-        CoTaskMemFree(Some(p.0 as *const _));
-        result
+/// Where pictures and films go while the person has chosen no folder.
+#[derive(Clone, Default)]
+pub(super) struct Folders {
+    pictures: String,
+    videos: String,
+}
+
+impl Folders {
+    pub(super) fn known() -> Self {
+        use windows::{
+            core::GUID,
+            Win32::{
+                System::Com::CoTaskMemFree,
+                UI::Shell::{FOLDERID_Pictures, FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY},
+            },
+        };
+        // SAFETY: the shell allocates the returned string with the COM allocator.
+        let path = |id: &GUID| unsafe {
+            let p = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None).ok()?;
+            let result = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as *const _));
+            result
+        };
+        Self { pictures: path(&FOLDERID_Pictures).unwrap_or_default(), videos: path(&FOLDERID_Videos).unwrap_or_default() }
     }
 }
 
-fn context(pictures: &str) -> Context<'_> {
+fn context(folders: &Folders) -> Context<'_> {
     // Only the helper knows what is installed. It checks the language when a
     // recognition starts, so the host never launches it just to validate this.
     Context {
-        pictures,
+        pictures: &folders.pictures,
+        videos: &folders.videos,
         installed: &|code| !code.is_empty(),
     }
 }
@@ -169,7 +183,7 @@ fn set_key(s: &mut Settings, i: u8, hk: Option<Hotkey>) {
 }
 
 pub(super) struct FileSettings {
-    pictures: String,
+    folders: Folders,
     pub(super) values: Settings,
     enabled: bool,
     /// FinalTools as the system's screenshot program, as last read.
@@ -182,11 +196,11 @@ pub(super) struct FileSettings {
 impl FileSettings {
     pub(super) fn load(dir: &Path) -> Self {
         let standing = snip::standing(dir, Standing::default());
-        Self { standing, ..Self::from_file(read(dir), pictures().unwrap_or_default()) }
+        Self { standing, ..Self::from_file(read(dir), Folders::known()) }
     }
 
-    fn from_file(source: io::Result<Option<String>>, pictures: String) -> Self {
-        let ctx = context(&pictures);
+    fn from_file(source: io::Result<Option<String>>, folders: Folders) -> Self {
+        let ctx = context(&folders);
         let (values, notice) = match source.as_ref().ok().and_then(|text| Document::read(text.as_deref()).ok()) {
             None => (Settings::defaults(&ctx), Some(UNREADABLE.into())),
             Some(doc) => {
@@ -208,7 +222,7 @@ impl FileSettings {
             }
         };
         Self {
-            pictures,
+            folders,
             values,
             enabled: super::shot::launcher::status().actions_and_hotkeys(),
             standing: Standing::default(),
@@ -219,18 +233,19 @@ impl FileSettings {
 
     pub(super) fn merge(&self, dir: &Path, next: &Settings) -> io::Result<String> {
         let local = read(dir).unwrap_or_default();
-        next.merge_into(local.as_deref(), &context(&self.pictures))
+        next.merge_into(local.as_deref(), &context(&self.folders))
             .map_err(|_| io::Error::other("invalid screenshot settings"))
     }
 }
 
-/// Only the keys the file names have to be free: the capture's own gives way to them ([`Keys::suspended`]).
-pub(super) fn validate_import(b: &Backup, text: &str) -> Result<Settings, ImportError> {
+/// Only the keys the file names have to be free: the capture's own gives way to them ([`Keys::suspended`]). A backup
+/// from before there were recordings names no folder for them, and gets the one of `folders`.
+pub(super) fn validate_import(b: &Backup, text: &str, folders: &Folders) -> Result<Settings, ImportError> {
     let invalid = |name: &str, why| ImportError::Invalid {
         item: Item::Member(name.into()),
         why,
     };
-    let next = Settings::from_backup(text, &context("")).map_err(|e| match e {
+    let next = Settings::from_backup(text, &context(folders)).map_err(|e| match e {
         Error::Invalid(key) => invalid(key.label(), Why::Malformed),
         Error::Document => invalid("screenshot", Why::Malformed),
     })?;
@@ -415,7 +430,7 @@ fn apply(edit: Edit) -> Result<(), String> {
         if !file.enabled {
             return Err(tr!("插件已停用", "The plug-in is turned off").into());
         }
-        let ctx = context(&file.pictures);
+        let ctx = context(&file.folders);
         let source = read(a.store.dir()).map_err(|_| UNREADABLE)?;
         let doc = Document::read(source.as_deref()).map_err(|_| UNREADABLE)?;
         let (key, next) = match edit {
@@ -474,19 +489,20 @@ fn apply(edit: Edit) -> Result<(), String> {
 
 /// The capture's combination as the settings in `dir` have it, by whether FinalTools is the system's screenshot program.
 pub(super) fn capture_of(dir: &Path, chosen: bool) -> Option<Hotkey> {
-    let file = FileSettings::from_file(read(dir), String::new());
+    let file = FileSettings::from_file(read(dir), Folders::default());
     Keys::of(&file.values, chosen).hotkeys[0]
 }
 
 /// The combinations of the other actions, as the settings in `dir` have them.
 pub(super) fn others_of(dir: &Path) -> Vec<Hotkey> {
-    stored(&FileSettings::from_file(read(dir), String::new()).values).into_iter().skip(1).flatten().collect()
+    stored(&FileSettings::from_file(read(dir), Folders::default()).values).into_iter().skip(1).flatten().collect()
 }
 
 /// The capture's combination as chosen in the installer, written before [`FileSettings::load`]. False, logged, when it
 /// could not be.
 pub(super) fn choose_capture(store: &crate::storage::Store, hk: Hotkey) -> bool {
-    let ctx = context("");
+    let folders = Folders::default();
+    let ctx = context(&folders);
     let mut next = Settings::defaults(&ctx);
     set_key(&mut next, 0, Some(hk));
     let saved = read(store.dir()).ok().and_then(|source| Document::read(source.as_deref()).ok()?.set(ACTIONS[0].0, &next, &ctx).ok());
@@ -505,7 +521,7 @@ pub(super) fn from_result(prefs: Recognition) {
         next.set_recognition(prefs);
         let result = read(a.store.dir())
             .map_err(|_| UNREADABLE)
-            .and_then(|source| with_recognition(source.as_deref(), &file.values, &next, &context(&file.pictures)).map_err(|_| UNREADABLE))
+            .and_then(|source| with_recognition(source.as_deref(), &file.values, &next, &context(&file.folders)).map_err(|_| UNREADABLE))
             .and_then(|text| text.map_or(Ok(()), |text| a.store.save_shot(&text)).map_err(|_| centre::general::text::NOT_SAVED));
         if result.is_ok() {
             file.values = next;
@@ -592,27 +608,32 @@ mod tests {
     use ft_shot_core::settings::Key;
     use ft_shot_core::settings::Format;
 
+    fn home() -> Folders {
+        Folders { pictures: r"C:\Pictures".into(), videos: r"C:\Videos".into() }
+    }
+
     #[test]
     fn one_invalid_value_does_not_rewrite_or_hide_the_other_settings() {
         let source = r#"{"v":1,"data":{"format":"gif", "language":"zh-Hans", "capture_key":"bad", "quality":88, "extra":[  1 ]}}"#;
-        let file = FileSettings::from_file(Ok(Some(source.into())), r"C:\Pictures".into());
+        let file = FileSettings::from_file(Ok(Some(source.into())), home());
         let notice = file.notice.unwrap();
         assert!(notice.contains(Key::Format.label()) && notice.contains(Key::CaptureKey.label()));
         assert_eq!(file.values.format, Format::Png);
         assert_eq!(file.values.language.as_deref(), Some("zh-Hans"));
         assert_eq!(file.values.quality, 88);
         assert!(file.values.capture_key.is_none());
-        let ctx = context(&file.pictures);
+        let ctx = context(&file.folders);
         let fixed = Document::read(Some(source)).unwrap().reset(Key::Format, &ctx).unwrap();
         assert_eq!(fixed, source.replace("gif", "png"));
         let fixed = Document::read(Some(&fixed)).unwrap().reset(Key::CaptureKey, &ctx).unwrap();
-        assert!(FileSettings::from_file(Ok(Some(fixed)), file.pictures).notice.is_none());
+        assert!(FileSettings::from_file(Ok(Some(fixed)), file.folders).notice.is_none());
     }
 
     #[test]
     fn a_change_in_a_result_window_writes_only_what_it_changed() {
         let source = r#"{"v":1,"data":{"quality":88, "ocr_copy":true, "extra":[  1 ]}}"#;
-        let ctx = context(r"C:\Pictures");
+        let home = home();
+        let ctx = context(&home);
         let old = Document::read(Some(source)).unwrap().effective(&ctx).0;
         let mut next = old.clone();
         assert_eq!(with_recognition(Some(source), &old, &next, &ctx).unwrap(), None);
@@ -633,32 +654,37 @@ mod tests {
             commands: Default::default(),
             autostart: false,
         };
-        let ctx = context(r"C:\Pictures");
+        let home = home();
+        let ctx = context(&home);
         let mut values = Settings::defaults(&ctx);
         values.capture_key = Some("Ctrl+Alt+Shift+F9".into());
         let text = values.backup().unwrap();
         let exported = ft_prefs_core::backup::export_with_screenshot(&b, &text).unwrap();
         let (host, section) = ft_prefs_core::backup::decode_with_screenshot(exported.as_bytes()).unwrap();
-        assert_eq!(validate_import(&host, &section.unwrap()).unwrap(), values);
+        assert_eq!(validate_import(&host, &section.unwrap(), &home).unwrap(), values);
         assert_eq!(
             ft_prefs_core::backup::decode_with_screenshot(ft_prefs_core::backup::encode(&b).as_bytes())
                 .unwrap()
                 .1,
             None
         );
-        assert!(validate_import(&b, &text.replace("\"ocr_key\":null,", "")).is_err());
-        assert!(validate_import(&b, &text.replace("\"quality\":85", "\"quality\":0")).is_err());
+        assert!(validate_import(&b, &text.replace("\"ocr_key\":null,", ""), &home).is_err());
+        // Older than recordings: they go to the folder for videos here.
+        let older = text.replace(r#","record_rate":"thirty","record_folder":"C:\\Videos""#, "");
+        assert!(older.len() < text.len(), "{text}");
+        assert_eq!(validate_import(&b, &older, &home).unwrap(), values);
+        assert!(validate_import(&b, &text.replace("\"quality\":85", "\"quality\":0"), &home).is_err());
         // The capture's own combination is not a value of the file: it gives way, and the file is taken.
         values.capture_key = None;
         for key in ["Ctrl+1", "Alt+Shift+S"] {
             values.ocr_key = Some(key.into());
-            assert_eq!(validate_import(&b, &values.backup().unwrap()).unwrap(), values);
+            assert_eq!(validate_import(&b, &values.backup().unwrap(), &home).unwrap(), values);
         }
         values.capture_key = Some("Ctrl+Alt+Shift+F9".into());
         values.ocr_key.clone_from(&values.capture_key);
-        assert!(validate_import(&b, &values.backup().unwrap()).is_err());
+        assert!(validate_import(&b, &values.backup().unwrap(), &home).is_err());
         values.ocr_key = Some(keyname::text(b.launcher.hotkey, &OemNames::NONE));
-        assert!(validate_import(&b, &values.backup().unwrap()).is_err());
+        assert!(validate_import(&b, &values.backup().unwrap(), &home).is_err());
     }
 
     #[test]
@@ -680,7 +706,7 @@ mod tests {
     /// Not set, cleared and set are three things: only the first follows the system's choice, and clearing lasts.
     #[test]
     fn a_capture_key_not_set_follows_the_system_and_a_cleared_one_does_not() {
-        let file = |data: &str| FileSettings::from_file(Ok(Some(format!(r#"{{"v":1,"data":{data}}}"#))), r"C:\Pictures".into());
+        let file = |data: &str| FileSettings::from_file(Ok(Some(format!(r#"{{"v":1,"data":{data}}}"#))), home());
         let name = |f: &FileSettings, chosen| Keys::of(&f.values, chosen).hotkeys[0].map(|hk| keyname::text(hk, &OemNames::NONE));
         let unset = if cfg!(feature = "desktop-tests") { [None, None] } else { [Some("Ctrl+1".to_string()), Some("Alt+Shift+S".to_string())] };
         for data in ["{}", r#"{"capture_key":null}"#] {
@@ -701,7 +727,7 @@ mod tests {
     #[cfg(not(feature = "desktop-tests"))]
     #[test]
     fn the_captures_own_key_gives_way_to_one_the_person_set() {
-        let file = |data: &str| FileSettings::from_file(Ok(Some(format!(r#"{{"v":1,"data":{data}}}"#))), r"C:\Pictures".into()).values;
+        let file = |data: &str| FileSettings::from_file(Ok(Some(format!(r#"{{"v":1,"data":{data}}}"#))), home()).values;
         let ctrl_1 = parse("Ctrl+1");
         let ocr = file(r#"{"ocr_key":"Ctrl+1"}"#);
         assert_eq!(Keys::of(&ocr, false).hotkeys, [None, ctrl_1, None, None, None, None]);
@@ -738,7 +764,7 @@ mod tests {
         }
         for (chosen, own) in [(false, "Ctrl+1"), (true, "Alt+Shift+S")] {
             let own = parse(own).unwrap();
-            let before = Settings::defaults(&context(""));
+            let before = Settings::defaults(&context(&Folders::default()));
             let mut after = before.clone();
             set_key(&mut after, 1, Some(own));
             let keys = (&Keys::of(&before, chosen), &Keys::of(&after, chosen));

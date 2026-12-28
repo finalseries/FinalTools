@@ -6,6 +6,7 @@ pub mod notice;
 pub mod ocr;
 pub mod output;
 pub mod pin;
+pub mod record;
 pub mod region;
 pub mod settings;
 pub mod source;

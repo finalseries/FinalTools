@@ -12,6 +12,7 @@ mod ocr;
 mod ocr_page;
 mod output;
 mod pin;
+mod record;
 mod region;
 mod save_context;
 mod settings;

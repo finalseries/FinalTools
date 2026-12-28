@@ -9,6 +9,8 @@ use std::collections::TryReserveError;
 pub enum Purpose {
     Capture(Selection),
     Ocr,
+    /// 錄屏: nothing is taken from the frozen picture but the region.
+    Record,
 }
 
 /// Inputs owned by the annotation and text tools.
@@ -49,6 +51,7 @@ pub enum Effect {
     None,
     Selected(Selection),
     Recognize,
+    Record,
     ConfirmDiscard,
     Close,
 }
@@ -338,6 +341,10 @@ impl Region {
             Purpose::Ocr => {
                 self.lock();
                 Effect::Recognize
+            }
+            Purpose::Record => {
+                self.lock();
+                Effect::Record
             }
         }
     }

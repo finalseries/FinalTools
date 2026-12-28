@@ -57,7 +57,7 @@ const NOT_SHOWN: &[&str] = &[
 
 /// 04's REQ-442 has these the same in both languages: the names of files, the name of the setting, and that of Chinese in
 /// its own script.
-const IN_BOTH: &[&str] = &["截圖 {:04}{:02}{:02}-{:02}{:02}{:02}", "FinalTools 笔记", "图片.{extension}", "Language / 界面语言", "简体中文"];
+const IN_BOTH: &[&str] = &["截圖 {:04}{:02}{:02}-{:02}{:02}{:02}", "錄屏 ", "（未完成，錄製中）", "（未完成）", "（整理中）", "FinalTools 笔记", "图片.{extension}", "Language / 界面语言", "简体中文"];
 
 fn han(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}'))

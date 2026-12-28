@@ -297,7 +297,7 @@ fn write_error(e: io::Error) -> Error {
     failure(&e, SaveError::Write)
 }
 
-fn failure(e: &io::Error, fallback: SaveError) -> Error {
+pub fn failure(e: &io::Error, fallback: SaveError) -> Error {
     use io::ErrorKind;
     let reason = match e.kind() {
         ErrorKind::OutOfMemory => return Error::OutOfMemory,

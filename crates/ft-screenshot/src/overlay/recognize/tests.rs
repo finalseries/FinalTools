@@ -104,6 +104,7 @@ impl Desk {
     fn capture(&mut self) -> DesktopRect {
         let settings = Settings::defaults(&Context {
             pictures: r"C:\Pictures",
+            videos: r"C:\Videos",
             installed: &|_| true,
         });
         self.overlay = Some(Overlay::new(
@@ -122,6 +123,7 @@ impl Desk {
     fn open(&mut self, selection: Selection) -> bool {
         let mut settings = Settings::defaults(&Context {
             pictures: r"C:\Pictures",
+            videos: r"C:\Videos",
             installed: &|_| true,
         });
         settings.selection = selection;

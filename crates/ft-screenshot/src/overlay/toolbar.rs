@@ -24,6 +24,8 @@ pub(super) enum Button {
     /// 长截图. Goes on over the live screen, while the user scrolls. The spec
     /// 03-actions leaves it to this plug-in.
     Scroll,
+    /// 錄屏. Goes on over the live screen as well.
+    Record,
     Recognize,
     Output(Selection),
     SaveAs,
@@ -80,6 +82,7 @@ impl Button {
             Button::Undo => tr!("撤销 Ctrl+Z", "Undo (Ctrl+Z)"),
             Button::Redo => tr!("重做 Ctrl+Y", "Redo (Ctrl+Y)"),
             Button::Scroll => tr!("长截图", "Scrolling Screenshot"),
+            Button::Record => tr!("录屏", "Record Screen"),
             Button::Recognize => tr!("识别文字", "Recognize Text"),
             Button::Output(Selection::Copy) => {
                 tr!("复制到剪贴板 Enter", "Copy to Clipboard (Enter)")
@@ -155,6 +158,7 @@ fn main_row(recovery: bool) -> impl Iterator<Item = (Piece, i32)> {
     .chain(
         [
             Button::Scroll,
+            Button::Record,
             Button::Recognize,
             Button::Output(Selection::Pin),
             Button::Output(Selection::Save),
@@ -487,7 +491,7 @@ pub(super) fn for_purpose(
     recovery: bool,
     purpose: Purpose,
 ) -> Option<Bar> {
-    if purpose == Purpose::Ocr {
+    if !matches!(purpose, Purpose::Capture(_)) {
         return None;
     }
     // Measure on the monitor chosen by Layout, including when the anchor is in a gap.

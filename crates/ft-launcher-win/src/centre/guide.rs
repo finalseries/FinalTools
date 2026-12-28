@@ -236,7 +236,7 @@ mod tests {
 
     fn view(chosen: bool, status: Option<Status>) -> View {
         View {
-            values: Settings::defaults(&Context { pictures: "", installed: &|_| true }),
+            values: Settings::defaults(&Context { pictures: "", videos: "", installed: &|_| true }),
             names: std::array::from_fn(|_| "Ctrl+1".to_string()),
             enabled: true,
             rows: std::array::from_fn(|i| status.filter(|_| i == 0).map(row)),

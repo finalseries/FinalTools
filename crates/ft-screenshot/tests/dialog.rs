@@ -55,6 +55,7 @@ const NOTHING: State = State {
     dialog: false,
     loading: false,
     manager: false,
+    recording: false,
 };
 
 on_private_stations! {

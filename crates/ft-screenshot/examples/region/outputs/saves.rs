@@ -28,6 +28,7 @@ fn start(
 ) -> (HWND, u64) {
     let mut settings = Settings::defaults(&Context {
         pictures: folder.to_str().unwrap(),
+        videos: r"C:\Videos",
         installed: &|_| false,
     });
     settings.detect_windows = false;
