@@ -156,9 +156,9 @@ pub fn picked(id: Id, option: Option<usize>, now: &Settings) -> Option<Change> {
 
 /// The names of the page's settings, in its order.
 pub const LABELS: [Text; 7] = [
-    Text::new("呼出位置", "Where the launcher appears"),
+    Text::new("呼出位置", "Show the launcher on"),
     Text::new("输入保留时间", "Keep typed text for"),
-    Text::new("搜索本机应用", "Search apps on this computer"),
+    Text::new("搜索本机应用", "Search apps on this PC"),
     Text::new("显示最近区", "Show Recent"),
     Text::new("在输入窗显示笔记", "Show notes in the launcher"),
     Text::new("固定区显示数量", "Number of pinned items shown"),
@@ -166,7 +166,7 @@ pub const LABELS: [Text; 7] = [
 ];
 
 /// 04's REQ-439: said where the notes' setting is.
-const NOTES_ARE_FILES: Text = Text::new("笔记以普通文件保存在本机的数据目录，没有另外加密：能以这个 Windows 用户身份读取文件的程序，包括已安装的插件，都能读到。", "Notes are kept as ordinary files in the data folder on this computer and are not encrypted separately: programs that can read files as this Windows user, including installed plug-ins, can read them.");
+const NOTES_ARE_FILES: Text = Text::new("笔记以普通文件保存在本机的数据目录，没有另外加密：能以这个 Windows 用户身份读取文件的程序，包括已安装的插件，都能读到。", "Notes are stored as regular files in the data folder on this PC and aren’t encrypted separately. Any app that can read files as this Windows user, including installed plug-ins, can read them.");
 
 pub fn items(now: &Settings, out: &mut Vec<Item>) {
     let positions: Vec<&str> = POSITIONS.iter().map(|p| position_label(*p)).collect();

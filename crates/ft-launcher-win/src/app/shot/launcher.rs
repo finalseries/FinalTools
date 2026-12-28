@@ -30,11 +30,11 @@ const ROWS: &[Row] = &[
     Row { id: "shot|ocr", display: Text::new("文字识别", "Recognize Text"), aliases: &["文字识别", "Recognize Text", "识别文字", "OCR", "文字辨識", "辨識文字"], glyph: '\u{E8D2}', action: Some(Action::Ocr) },
     Row { id: "shot|clipboard", display: Text::new("从剪贴板贴图", "Pin from Clipboard"), aliases: &["从剪贴板贴图", "贴图", "Pin from Clipboard", "從剪貼簿貼圖"], glyph: '\u{E77F}', action: Some(Action::PinClipboard) },
     Row { id: "shot|file", display: Text::new("从文件贴图", "Pin from File"), aliases: &["从文件贴图", "打开图片贴图", "Pin from File", "從檔案貼圖"], glyph: '\u{E8E5}', action: Some(Action::PinFile) },
-    Row { id: "shot|toggle", display: Text::new("收起或显示所有贴图", "Toggle Pins"), aliases: &["收起或显示所有贴图", "隐藏贴图", "显示贴图", "Toggle Pins", "收起貼圖"], glyph: '\u{E7B3}', action: Some(Action::TogglePins) },
+    Row { id: "shot|toggle", display: Text::new("收起或显示所有贴图", "Show or Hide All Pins"), aliases: &["收起或显示所有贴图", "Show or Hide All Pins", "隐藏贴图", "显示贴图", "Toggle Pins", "收起貼圖"], glyph: '\u{E7B3}', action: Some(Action::TogglePins) },
     Row { id: "shot|close", display: Text::new("关闭所有贴图", "Close All Pins"), aliases: &["关闭所有贴图", "清除贴图", "Close All Pins", "關閉所有貼圖"], glyph: '\u{E894}', action: Some(Action::ClosePins) },
     Row { id: MANAGE, display: Text::new("贴图管理", "Manage Pins"), aliases: &["贴图管理", "管理贴图", "Manage Pins", "貼圖管理", "管理貼圖"], glyph: '\u{E8A9}', action: Some(Action::ManagePins) },
     Row { id: "shot|record", display: Text::new("录屏", "Record Screen"), aliases: &["录屏", "屏幕录制", "录制屏幕", "Record Screen", "Screen Recording", "錄屏", "螢幕錄影"], glyph: '\u{E714}', action: Some(Action::Record) },
-    Row { id: "shot|end", display: Text::new("结束截图插件", "Kill Screenshot Plug-in"), aliases: &["结束截图插件", "强制结束截图", "Kill Screenshot Plug-in", "結束截圖插件"], glyph: '\u{E71A}', action: None },
+    Row { id: "shot|end", display: Text::new("结束截图插件", "Force Quit Screenshot Plug-in"), aliases: &["结束截图插件", "Force Quit Screenshot Plug-in", "强制结束截图", "Kill Screenshot Plug-in", "結束截圖插件"], glyph: '\u{E71A}', action: None },
     #[cfg(feature = "shot-test-actions")]
     Row { id: "shot|overlay", display: Text::new("测试：画面", "Test: overlay"), aliases: &["测试：画面", "Test: overlay"], glyph: '\u{E722}', action: Some(Action::TestOverlay) },
     #[cfg(feature = "shot-test-actions")]
@@ -84,7 +84,7 @@ fn install(session: &mut Session, on: bool) {
         glyph: r.glyph,
         leads: if r.id == "shot|capture" { &["截图", "screenshot"] } else { &[] },
     });
-    session.replace_extensions(rows, on.then_some(Text::new("系统截图工具", "Windows' screenshot tool")));
+    session.replace_extensions(rows, on.then_some(Text::new("系统截图工具", "Windows screenshot tool")));
 }
 
 const MARKER: &str = "screenshot-enabled";

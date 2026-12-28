@@ -67,13 +67,13 @@ mod text {
     use ft_common::trf;
 
     pub const TITLE: Text = Text::new("安装 FinalTools", "Install FinalTools");
-    pub const STEPS: [Text; 4] = [Text::new("欢迎", "Welcome"), Text::new("安装", "Install"), Text::new("快捷键与截图", "Shortcuts and screenshots"), Text::new("完成", "Done")];
+    pub const STEPS: [Text; 4] = [Text::new("欢迎", "Welcome"), Text::new("安装", "Install"), Text::new("快捷键与截图", "Shortcuts & Screenshots"), Text::new("完成", "Done")];
     pub const UPDATE: Text = Text::new("更新", "Update");
     pub const WELCOME: Text = Text::new("欢迎使用 FinalTools", "Welcome to FinalTools");
-    pub const WELCOME_TEXT: Text = Text::new("一个快捷键，打开应用、查剪贴板、截图和识别文字。选择要一起安装的插件：", "One shortcut to open apps, find what you copied, take screenshots and recognize text. Choose the plug-ins to install with it:");
+    pub const WELCOME_TEXT: Text = Text::new("一个快捷键，打开应用、查剪贴板、截图和识别文字。选择要一起安装的插件：", "Open apps, find what you copied, take screenshots, and recognize text, all with one shortcut. Choose the plug-ins you want to install:");
     pub const UPDATING: Text = Text::new("更新 FinalTools", "Update FinalTools");
-    pub const UPDATING_TEXT: Text = Text::new("设置、笔记、剪贴板历史和插件都会保留。FinalTools 如果正在运行，会先正常退出，更新后再打开。", "Settings, notes, clipboard history and plug-ins are kept. If FinalTools is running, it quits normally first and opens again after the update.");
-    pub const PLUGINS_NOTE: Text = Text::new("只为当前用户安装，不需要管理员权限。插件在 FinalTools 启动后从 GitHub 下载并校验签名。", "Installs for the current user only; no administrator rights are needed. Plug-ins are downloaded from GitHub after FinalTools starts, and their signatures are checked.");
+    pub const UPDATING_TEXT: Text = Text::new("设置、笔记、剪贴板历史和插件都会保留。FinalTools 如果正在运行，会先正常退出，更新后再打开。", "Your settings, notes, clipboard history, and plug-ins are kept. If FinalTools is open, it quits first and reopens after the update.");
+    pub const PLUGINS_NOTE: Text = Text::new("只为当前用户安装，不需要管理员权限。插件在 FinalTools 启动后从 GitHub 下载并校验签名。", "Installs for the current user only, with no administrator rights needed. After FinalTools opens, plug-ins are downloaded from GitHub and their signatures are verified.");
     pub const HERE: Text = Text::new("已安装", "Installed");
     pub const CANCEL: Text = Text::new("取消", "Cancel");
     pub const INSTALL: Text = Text::new("安装", "Install");
@@ -81,49 +81,49 @@ mod text {
     pub const PREPARING: Text = Text::new("正在准备…", "Preparing…");
     pub const COPYING: Text = Text::new("正在写入文件…", "Writing files…");
     pub const FINISHING: Text = Text::new("正在完成…", "Finishing…");
-    pub const FAILED: Text = Text::new("安装没有完成", "The installation was not completed");
-    pub const NOT_STARTED: Text = Text::new("安装程序无法启动。", "The installer could not start.");
-    pub const RETRY: Text = Text::new("重试", "Try again");
+    pub const FAILED: Text = Text::new("安装没有完成", "The installation couldn’t be completed");
+    pub const NOT_STARTED: Text = Text::new("安装程序无法启动。", "The installer couldn’t start.");
+    pub const RETRY: Text = Text::new("重试", "Try Again");
     pub const CLOSE: Text = Text::new("关闭", "Close");
-    pub const KEYS: Text = Text::new("快捷键与默认截图程序", "Shortcuts and default screenshot app");
-    pub const KEYS_TEXT: Text = Text::new("看看这几项是否可用，状态会自动更新。都可以跳过。", "See whether these work. The status updates by itself. You can skip all of them.");
-    pub const KEYS_NOTE: Text = Text::new("以后可以在「设置 › 快速设置」里再改。", "You can change them later in “Settings › Quick setup”.");
-    pub const SUMMON: Text = Text::new("呼出快捷键", "Summon shortcut");
+    pub const KEYS: Text = Text::new("快捷键与默认截图程序", "Shortcuts & Default Screenshot App");
+    pub const KEYS_TEXT: Text = Text::new("看看这几项是否可用，状态会自动更新。都可以跳过。", "Check whether these are ready to use. Their status updates automatically, and you can skip any of them.");
+    pub const KEYS_NOTE: Text = Text::new("以后可以在「设置 › 快速设置」里再改。", "You can change these later in Settings › Quick Setup.");
+    pub const SUMMON: Text = Text::new("呼出快捷键", "Launcher shortcut");
     pub const SUMMON_TEXT: Text = Text::new("打开 FinalTools 的输入窗", "Opens the FinalTools launcher");
     pub const CAPTURE: Text = Text::new("截图快捷键", "Screenshot shortcut");
-    pub const CAPTURE_TEXT: Text = Text::new("框选屏幕并截图", "Selects a part of the screen and takes a screenshot");
+    pub const CAPTURE_TEXT: Text = Text::new("框选屏幕并截图", "Captures a selected part of the screen");
     pub const NO_KEY: Text = Text::new("不设置", "None");
-    pub const FREE: Text = Text::new("已设好，可以使用", "Set up and ready to use");
-    pub const TAKEN: Text = Text::new("已被其他程序占用，请换一个", "Taken by another program. Choose another one");
-    pub const SAME: Text = Text::new("与另一个快捷键相同，请换一个", "Same as the other shortcut. Choose another one");
-    pub const OWN: Text = Text::new("FinalTools 的其他功能也在用，请换一个", "Also used by another feature of FinalTools. Choose another one");
-    pub const TAKEN_BACK: Text = Text::new("已被其他程序占用，将由 FinalTools 抢回使用", "Taken by another program. FinalTools will take it back");
+    pub const FREE: Text = Text::new("已设好，可以使用", "Ready to use");
+    pub const TAKEN: Text = Text::new("已被其他程序占用，请换一个", "Another app is using this shortcut. Choose another one");
+    pub const SAME: Text = Text::new("与另一个快捷键相同，请换一个", "Both shortcuts are the same. Choose another one");
+    pub const OWN: Text = Text::new("FinalTools 的其他功能也在用，请换一个", "Another FinalTools feature is using this shortcut. Choose another one");
+    pub const TAKEN_BACK: Text = Text::new("已被其他程序占用，将由 FinalTools 抢回使用", "Another app is using this shortcut. FinalTools will take priority");
     pub const NOT_SET: Text = Text::new("未设置", "Not set");
-    pub const TAKE_BACK: Text = Text::new("抢回：让 FinalTools 先收到这个快捷键", "Take back: FinalTools gets this shortcut first");
+    pub const TAKE_BACK: Text = Text::new("抢回：让 FinalTools 先收到这个快捷键", "Give FinalTools priority for this shortcut");
     pub const SNIP: Text = Text::new("Windows 默认截图程序", "Default screenshot app in Windows");
-    pub const SNIP_TEXT: Text = Text::new("Windows 只允许由你本人更改：在打开的页面里找到 MS-SCREENCLIP，改为 FinalTools。", "Windows only lets you change this yourself: on the page that opens, find MS-SCREENCLIP and change it to FinalTools.");
+    pub const SNIP_TEXT: Text = Text::new("Windows 只允许由你本人更改：在打开的页面里找到 MS-SCREENCLIP，改为 FinalTools。", "Windows requires you to make this change yourself. On the page that opens, find MS-SCREENCLIP and change it to FinalTools.");
     pub const SNIP_OPEN: Text = Text::new("打开 Windows 设置", "Open Windows Settings");
-    pub const SNIP_YES: Text = Text::new("已设好：FinalTools", "Set up: FinalTools");
-    pub const SNIP_NO: Text = Text::new("未设置：现在由其他程序截图", "Not set: another program takes screenshots now");
-    pub const SNIP_FAILED: Text = Text::new("无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。", "Could not open Windows Settings. Open “Settings → Apps → Default apps” yourself.");
+    pub const SNIP_YES: Text = Text::new("已设好：FinalTools", "FinalTools is the default");
+    pub const SNIP_NO: Text = Text::new("未设置：现在由其他程序截图", "Another app is the default");
+    pub const SNIP_FAILED: Text = Text::new("无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。", "Windows Settings couldn’t be opened. Go to Settings › Apps › Default apps.");
     pub const NEXT: Text = Text::new("下一步", "Next");
     pub const SKIP: Text = Text::new("跳过", "Skip");
-    pub const DONE: Text = Text::new("FinalTools 已安装好", "FinalTools is installed");
-    pub const DONE_TEXT: Text = Text::new("随时按下这个快捷键，打开 FinalTools：", "Press this shortcut at any time to open FinalTools:");
-    pub const DONE_PLUGINS: Text = Text::new("选择的插件会在启动后自动下载并装好。", "The plug-ins you chose are downloaded and installed after it starts.");
+    pub const DONE: Text = Text::new("FinalTools 已安装好", "FinalTools Is Installed");
+    pub const DONE_TEXT: Text = Text::new("随时按下这个快捷键，打开 FinalTools：", "To open FinalTools at any time, press this shortcut:");
+    pub const DONE_PLUGINS: Text = Text::new("选择的插件会在启动后自动下载并装好。", "The plug-ins you chose will be downloaded and installed after FinalTools opens.");
     pub const OPEN: Text = Text::new("打开 FinalTools", "Open FinalTools");
     pub fn not_saved(why: &str) -> String {
-        trf!("选择没有保存：{why} 可以重试，或跳过，以后在设置里再改。", "Your choices were not saved: {why} Try again, or skip and change them later in Settings.")
+        trf!("选择没有保存：{why} 可以重试，或跳过，以后在设置里再改。", "Your choices couldn’t be saved: {why} Try again, or skip this and change them later in Settings.")
     }
     pub fn not_opened(why: &str) -> String {
-        trf!("FinalTools 没有打开：{why} 可以重试，或关闭后从开始菜单打开。", "FinalTools did not open: {why} Try again, or close this and open it from the Start menu.")
+        trf!("FinalTools 没有打开：{why} 可以重试，或关闭后从开始菜单打开。", "FinalTools couldn’t be opened: {why} Try again, or close this window and open FinalTools from the Start menu.")
     }
     pub fn version(v: &str) -> String {
         trf!("版本 {v}", "Version {v}")
     }
     pub fn stopped(code: Option<i32>, log: &std::path::Path) -> String {
         let code = code.map(|c| trf!("（代码 {c}）", " (code {c})")).unwrap_or_default();
-        trf!("安装程序中途停止{code}。详细记录：{}", "The installer stopped halfway{code}. Details: {}", log.display())
+        trf!("安装程序中途停止{code}。详细记录：{}", "The installer stopped before it finished{code}. Details: {}", log.display())
     }
 }
 

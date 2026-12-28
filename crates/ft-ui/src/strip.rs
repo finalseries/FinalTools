@@ -477,7 +477,7 @@ impl Render for StripWindow {
                     .iter()
                     .find(|b| over.strip_prefix("ft-strip-") == Some(b.id.as_str()))
                     .map(|b| SharedString::from(b.label.clone()));
-                button.or_else(|| (over == EXPAND_ID).then(|| tr!("展开", "Show more").into()))
+                button.or_else(|| (over == EXPAND_ID).then(|| tr!("展开", "Show More").into()))
             });
             if let Some(says) = says {
                 words = None;

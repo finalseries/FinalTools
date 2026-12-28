@@ -31,11 +31,11 @@ pub struct Words {
 }
 
 const MARKS: Words = Words {
-    title: || tr!("放弃标注", "Discard annotations").to_owned(),
+    title: || tr!("放弃标注", "Discard Annotations").to_owned(),
     body: || {
         tr!(
             "当前有未输出的标注，确定要放弃并关闭截图吗？",
-            "There are annotations you have not exported. Discard them and close the screenshot?"
+            "Some annotations haven’t been exported. Discard them and close the screenshot?"
         )
         .to_owned()
     },

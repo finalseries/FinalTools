@@ -65,26 +65,26 @@ pub mod text {
     use ft_common::lang::Text;
     use ft_common::trf;
 
-    pub const TITLE: Text = Text::new("免打扰", "Do not disturb");
-    pub const FULLSCREEN: Text = Text::new("全屏免打扰", "Do not disturb in full screen");
-    pub const FULLSCREEN_NOTE: Text = Text::new("开启后，前台是全屏程序时，全局快捷键不生效，按键交给那个程序。刚切换窗口或刚离开全屏时可能例外。", "When on, global shortcuts don't work while a full-screen program is in front; the keys go to that program. There can be exceptions right after switching windows or leaving full screen.");
-    pub const LIST: Text = Text::new("不呼出名单", "Do-not-summon list");
-    pub const LIST_NOTE: Text = Text::new("前台是名单里的程序时，呼出快捷键和剪贴板历史快捷键不生效，按键交给那个程序。刚切换窗口时可能例外。按程序文件名判断，不区分大小写。", "While a program in this list is in front, the summon shortcut and the clipboard history shortcut don't work; the keys go to that program. There can be exceptions right after switching windows. Programs are told apart by file name, ignoring case.");
-    pub const EMPTY: Text = Text::new("名单是空的。", "The list is empty.");
+    pub const TITLE: Text = Text::new("免打扰", "Do Not Disturb");
+    pub const FULLSCREEN: Text = Text::new("全屏免打扰", "Do Not Disturb in full screen");
+    pub const FULLSCREEN_NOTE: Text = Text::new("开启后，前台是全屏程序时，全局快捷键不生效，按键交给那个程序。刚切换窗口或刚离开全屏时可能例外。", "When this is on, global shortcuts don’t work while a full-screen app is in front, and the keys go to that app. There may be exceptions right after you switch windows or leave full screen.");
+    pub const LIST: Text = Text::new("不呼出名单", "Do-Not-Summon List");
+    pub const LIST_NOTE: Text = Text::new("前台是名单里的程序时，呼出快捷键和剪贴板历史快捷键不生效，按键交给那个程序。刚切换窗口时可能例外。按程序文件名判断，不区分大小写。", "When an app in this list is in front, the launcher and clipboard history shortcuts don’t work, and the keys go to that app. There may be exceptions right after you switch windows. Apps are identified by file name, and capitalization doesn’t matter.");
+    pub const EMPTY: Text = Text::new("名单是空的。", "No Apps");
     pub const REMOVE: Text = Text::new("移除", "Remove");
-    pub const NAME_LABEL: Text = Text::new("程序文件名", "Program file name");
-    pub const NAME_CUE: Text = Text::new("例如 game.exe", "For example game.exe");
+    pub const NAME_LABEL: Text = Text::new("程序文件名", "App file name");
+    pub const NAME_CUE: Text = Text::new("例如 game.exe", "For example, game.exe");
     pub const ADD: Text = Text::new("加入", "Add");
-    pub const PICK: Text = Text::new("从当前有窗口的程序中选择…", "Choose from programs with open windows…");
-    pub const PICK_NONE: Text = Text::new("没有可加入的程序。", "There are no programs to add.");
-    pub const EMPTY_NAME: Text = Text::new("请输入程序文件名。", "Enter a program's file name.");
+    pub const PICK: Text = Text::new("从当前有窗口的程序中选择…", "Choose from Open Apps…");
+    pub const PICK_NONE: Text = Text::new("没有可加入的程序。", "There are no apps to add.");
+    pub const EMPTY_NAME: Text = Text::new("请输入程序文件名。", "Enter an app’s file name.");
     pub const NOT_A_FILE_NAME: Text = Text::new("只能输入文件名，不能含路径或 \\ / : * ? \" < > | 这些字符。", "Enter only a file name, without a path or any of these characters: \\ / : * ? \" < > |");
-    pub const DOTS: Text = Text::new("「.」和「..」不是文件名。", "“.” and “..” are not file names.");
-    pub const CONTROL: Text = Text::new("文件名不能含控制字符。", "A file name can't contain control characters.");
-    pub const TOO_LONG: Text = Text::new("文件名不能超过 255 个 UTF-16 代码单元。", "A file name can't be longer than 255 UTF-16 code units.");
-    pub const OURS: Text = Text::new("不能把 FinalTools 加入不呼出名单。", "FinalTools itself can't be added to the do-not-summon list.");
-    pub const NOT_SAVED: Text = Text::new("设置未保存。", "The setting was not saved.");
-    pub const FILE_CHANGED: Text = Text::new("设置已被文件更改，请重试。", "The settings were changed by a file. Try again.");
+    pub const DOTS: Text = Text::new("「.」和「..」不是文件名。", "“.” and “..” can’t be used as file names.");
+    pub const CONTROL: Text = Text::new("文件名不能含控制字符。", "A file name can’t contain control characters.");
+    pub const TOO_LONG: Text = Text::new("文件名不能超过 255 个 UTF-16 代码单元。", "A file name can’t be longer than 255 UTF-16 code units.");
+    pub const OURS: Text = Text::new("不能把 FinalTools 加入不呼出名单。", "FinalTools can’t be added to the Do-Not-Summon List.");
+    pub const NOT_SAVED: Text = Text::new("设置未保存。", "Your change wasn’t saved.");
+    pub const FILE_CHANGED: Text = Text::new("设置已被文件更改，请重试。", "The settings file was changed elsewhere. Try again.");
     /// `已加入 X。`
     pub fn added(name: &str) -> String {
         trf!("已加入 {name}。", "Added {name}.")

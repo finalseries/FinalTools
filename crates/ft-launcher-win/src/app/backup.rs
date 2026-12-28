@@ -295,9 +295,9 @@ fn backup_ui_open(ask: BackupAsk, owner: HWND, confirm: fn(&str, &str, &str) -> 
         BackupAsk::Restore => None,
     };
     let r = with_notices_held(|| match (ask, &path) {
-        (BackupAsk::Export, Some(p)) => export_backup(p, confirm(tr!("导出备份", "Export backup"), text::EXPORT_ANYWAY.s())),
-        (BackupAsk::Import, Some(p)) => import_backup(p, confirm(tr!("导入备份", "Import backup"), text::IMPORT_YES.s())),
-        _ => restore_defaults(confirm(tr!("恢复默认设置", "Restore default settings"), text::RESTORE_YES.s())),
+        (BackupAsk::Export, Some(p)) => export_backup(p, confirm(tr!("导出备份", "Export Backup"), text::EXPORT_ANYWAY.s())),
+        (BackupAsk::Import, Some(p)) => import_backup(p, confirm(tr!("导入备份", "Import Backup"), text::IMPORT_YES.s())),
+        _ => restore_defaults(confirm(tr!("恢复默认设置", "Restore Default Settings"), text::RESTORE_YES.s())),
     });
     let line = match r {
         Ok(t) | Err(t) => t,

@@ -313,7 +313,7 @@ pub fn start(ticket: u64, origin: Option<HWND>, launcher: HWND, guard_until: u32
         let made = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             &HSTRING::from(CLASS),
-            &HSTRING::from(tr!("取色", "Color picker")),
+            &HSTRING::from(tr!("取色", "Color Picker")),
             WS_POPUP,
             -32000,
             -32000,

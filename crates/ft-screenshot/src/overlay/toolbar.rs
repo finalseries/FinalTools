@@ -85,9 +85,9 @@ impl Button {
             Button::Clear => tr!("全部清除", "Clear All"),
             Button::End => tr!(
                 "结束标注，标注会留着",
-                "Finish annotating and keep the annotations"
+                "Finish and Keep Annotations"
             ),
-            Button::Pointer => tr!("选择与移动", "Select and move"),
+            Button::Pointer => tr!("选择与移动", "Select and Move"),
             Button::Tool(tool) => match tool {
                 Tool::Rect => tr!("矩形", "Rectangle"),
                 Tool::Ellipse => tr!("椭圆", "Ellipse"),
@@ -101,22 +101,22 @@ impl Button {
             },
             Button::Undo => tr!("撤销 Ctrl+Z", "Undo (Ctrl+Z)"),
             Button::Redo => tr!("重做 Ctrl+Y", "Redo (Ctrl+Y)"),
-            Button::Scroll => tr!("长截图", "Scrolling screenshot"),
-            Button::Record => tr!("录屏", "Record screen"),
-            Button::Recognize => tr!("识别文字", "Recognize text"),
+            Button::Scroll => tr!("长截图", "Scrolling Screenshot"),
+            Button::Record => tr!("录屏", "Record Screen"),
+            Button::Recognize => tr!("识别文字", "Recognize Text"),
             Button::Output(Selection::Copy) => {
-                tr!("复制到剪贴板 Enter", "Copy to clipboard (Enter)")
+                tr!("复制到剪贴板 Enter", "Copy to Clipboard (Enter)")
             }
             Button::Output(Selection::Pin) => tr!("贴图", "Pin"),
             Button::Output(_) => tr!("保存", "Save"),
-            Button::SaveAs => tr!("另存为…", "Save as…"),
-            Button::Cancel => tr!("放弃截图 Esc", "Discard screenshot (Esc)"),
+            Button::SaveAs => tr!("另存为…", "Save As…"),
+            Button::Cancel => tr!("放弃截图 Esc", "Discard Screenshot (Esc)"),
             Button::Size if mask => tr!("强度", "Strength"),
             Button::Size => tr!("粗细", "Thickness"),
             Button::Color => tr!("颜色", "Color"),
-            Button::LayerUp => tr!("上移一层", "Move layer up"),
-            Button::LayerDown => tr!("下移一层", "Move layer down"),
-            Button::LayerDelete => tr!("删除图层 Delete", "Delete layer (Delete)"),
+            Button::LayerUp => tr!("上移一层", "Move Layer Up"),
+            Button::LayerDown => tr!("下移一层", "Move Layer Down"),
+            Button::LayerDelete => tr!("删除图层 Delete", "Delete Layer (Delete)"),
             Button::Shade | Button::Hue | Button::Swatch(_) | Button::More => "",
         }
     }

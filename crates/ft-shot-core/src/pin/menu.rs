@@ -61,7 +61,7 @@ pub fn menu_items(topmost: bool, options: MenuOptions<'_>) -> Vec<MenuItem> {
     let mut menu = vec![
         item(Command::Copy, tr!("复制 (Ctrl+C)", "Copy (Ctrl+C)")),
         item(Command::Save, tr!("保存 (Ctrl+S)", "Save (Ctrl+S)")),
-        item(Command::SaveAs, tr!("另存为…", "Save as…")),
+        item(Command::SaveAs, tr!("另存为…", "Save As…")),
     ];
     menu.extend(
         options
@@ -72,9 +72,9 @@ pub fn menu_items(topmost: bool, options: MenuOptions<'_>) -> Vec<MenuItem> {
     menu.extend([
         MenuItem::Separator,
         item(Command::ResetZoom, tr!("恢复 100% (Ctrl+0)", "Reset to 100% (Ctrl+0)")),
-        item(Command::ToggleTopmost, tr!("保持在最上层", "Keep on top")),
+        item(Command::ToggleTopmost, tr!("保持在最上层", "Keep on Top")),
         MenuItem::Separator,
-        item(Command::Manage, tr!("管理贴图…", "Manage pins…")),
+        item(Command::Manage, tr!("管理贴图…", "Manage Pins…")),
         item(Command::Close, tr!("关闭 (Esc)", "Close (Esc)")),
     ]);
     menu

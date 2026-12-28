@@ -17,12 +17,12 @@ pub enum Tidy {
 impl Tidy {
     pub fn label(self) -> &'static str {
         match self {
-            Self::BlankLines => tr!("删除空行", "Remove blank lines"),
-            Self::Spaces => tr!("删除多余空格", "Remove extra spaces"),
-            Self::HalfWidth => tr!("全角字母和数字转半角", "Full-width letters and digits to half-width"),
-            Self::ChineseMarks => tr!("英文标点转中文标点", "English punctuation to Chinese"),
-            Self::Upper => tr!("转成大写", "To upper case"),
-            Self::Lower => tr!("转成小写", "To lower case"),
+            Self::BlankLines => tr!("删除空行", "Remove Blank Lines"),
+            Self::Spaces => tr!("删除多余空格", "Remove Extra Spaces"),
+            Self::HalfWidth => tr!("全角字母和数字转半角", "Convert Full-Width Letters and Digits to Half-Width"),
+            Self::ChineseMarks => tr!("英文标点转中文标点", "Convert English Punctuation to Chinese"),
+            Self::Upper => tr!("转成大写", "Make Uppercase"),
+            Self::Lower => tr!("转成小写", "Make Lowercase"),
         }
     }
 

@@ -103,26 +103,26 @@ pub mod text {
     use ft_common::{tr, trf};
     use ft_launcher_core::session::TargetKind;
 
-    pub const TITLE: Text = Text::new("指令快捷键", "Command shortcuts");
-    pub const NOTE: Text = Text::new("在任何窗口按下，直接打开或执行。", "Press it in any window to open or run its command.");
+    pub const TITLE: Text = Text::new("指令快捷键", "Command Shortcuts");
+    pub const NOTE: Text = Text::new("在任何窗口按下，直接打开或执行。", "Press the shortcut in any window to open or run its command.");
     pub const ADD: Text = Text::new("添加…", "Add…");
     pub const PRESS: Text = Text::new("按下快捷键，Esc 取消", "Press a shortcut, or Esc to cancel");
-    pub const PICK_NEW: Text = Text::new("给哪个指令添加快捷键？", "Which command gets the shortcut?");
-    pub const PICK_OTHER: Text = Text::new("换成哪个指令？", "Change to which command?");
+    pub const PICK_NEW: Text = Text::new("给哪个指令添加快捷键？", "Choose a command for the shortcut");
+    pub const PICK_OTHER: Text = Text::new("换成哪个指令？", "Choose another command");
     pub const CANCEL: Text = Text::new("取消", "Cancel");
-    pub const FIND: Text = Text::new("查找指令", "Find a command");
-    pub const EMPTY: Text = Text::new("还没有快捷键", "No shortcuts yet");
+    pub const FIND: Text = Text::new("查找指令", "Search commands");
+    pub const EMPTY: Text = Text::new("还没有快捷键", "No Shortcuts");
     pub const NO_MATCH: Text = Text::new("没有匹配的指令", "No matching commands");
-    pub const MENU_RETARGET: Text = Text::new("更换指令…", "Change command…");
-    pub const MENU_REMOVE: Text = Text::new("删除快捷键", "Delete shortcut");
-    pub const GONE: Text = Text::new("已经不存在，按下时只会提示失败。可以更换指令，或删除这个快捷键。", "This is gone, so pressing it only shows an error. You can change the command or delete this shortcut.");
-    pub const DISABLED: Text = Text::new("已停用，按下时只会提示失败。", "This is disabled, so pressing it only shows an error.");
+    pub const MENU_RETARGET: Text = Text::new("更换指令…", "Change Command…");
+    pub const MENU_REMOVE: Text = Text::new("删除快捷键", "Delete Shortcut");
+    pub const GONE: Text = Text::new("已经不存在，按下时只会提示失败。可以更换指令，或删除这个快捷键。", "This item no longer exists, so its shortcut only shows an error. Change the command or delete the shortcut.");
+    pub const DISABLED: Text = Text::new("已停用，按下时只会提示失败。", "This item is turned off, so its shortcut only shows an error.");
 
     /// The kind a match is, after its name in the picker.
     pub fn kind(k: TargetKind) -> &'static str {
         match k {
             TargetKind::System => tr!("应用", "Apps"),
-            TargetKind::UserItem => tr!("我添加的", "Added by me"),
+            TargetKind::UserItem => tr!("我添加的", "Added by Me"),
             TargetKind::Named => tr!("动作", "Actions"),
         }
     }
@@ -132,7 +132,7 @@ pub mod text {
     }
     /// `指令快捷键最多 100 个。`
     pub fn full() -> String {
-        trf!("指令快捷键最多 {} 个。", "There can be at most {} command shortcuts.", ft_prefs_core::prefs::COMMAND_HOTKEY_CAP)
+        trf!("指令快捷键最多 {} 个。", "You can have up to {} command shortcuts.", ft_prefs_core::prefs::COMMAND_HOTKEY_CAP)
     }
     pub fn added(target: &str, hotkey: &str) -> String {
         trf!("已为「{target}」添加 {hotkey}。", "Added {hotkey} for “{target}”.")
@@ -141,7 +141,7 @@ pub mod text {
         trf!("已删除 {hotkey}。", "Deleted {hotkey}.")
     }
     pub fn retargeted(hotkey: &str, target: &str) -> String {
-        trf!("{hotkey} 现在对应「{target}」。", "{hotkey} now goes to “{target}”.")
+        trf!("{hotkey} 现在对应「{target}」。", "{hotkey} is now assigned to “{target}”.")
     }
 }
 

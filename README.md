@@ -43,9 +43,9 @@
 | Clipboard history | Keeps copied text, pictures and files, with search, pinning and a preview; skips what an app marks as private | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> |
 | Screenshots | Captures a region, a window or a detected box, with arrows, text, mosaic, blur and editable layers; or a long picture of a page while you scroll it | <kbd>Ctrl</kbd>+<kbd>1</kbd>, or type `Screenshot` in the launcher |
 | Pins and text recognition | Pins a picture on top of the screen, and reads text with the recognition built into Windows | From the screenshot toolbar |
-| Plug-ins | Adds small tools from a reviewed, signed store. A plug-in is a program that runs as you and can reach your files, your network and your other programs, so install only the ones you trust | Plug-ins → Store in the management center |
+| Plug-ins | Adds small tools from a reviewed, signed store. A plug-in is a program that runs as you and can reach your files, your network and your other programs, so install only the ones you trust | Plug-ins → Store in the Management Center |
 
-Click the logo in the launcher to open the management center; the gear at its bottom left opens the settings. Every shortcut can be changed there: the summon ones under Settings → Shortcuts, the screenshot one under Settings → Screenshots and pins, and those of single commands in the management center under Command shortcuts. It is <kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> instead of <kbd>Ctrl</kbd>+<kbd>1</kbd> while FinalTools is the default screenshot app in Windows.
+Click the logo in the launcher to open the Management Center; the gear at its bottom left opens the settings. Every shortcut can be changed there: the launcher and clipboard history ones under Settings → Shortcuts, the screenshot one under Settings → Screenshots & Pins, and those of single commands in the Management Center under Command Shortcuts. It is <kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> instead of <kbd>Ctrl</kbd>+<kbd>1</kbd> while FinalTools is the default screenshot app in Windows.
 The interface is in English and Simplified Chinese. It follows the language of Windows; you can choose another in the installer or under Settings → General. Menu names in this README are those of the English interface.
 The windows follow the system's light, dark and high-contrast themes.
 
@@ -77,15 +77,15 @@ FinalTools works in full without an account. By itself it goes online in two pla
 
 | Connection | When | Switch (on by default) |
 | --- | --- | --- |
-| Updates, from this repository's releases | At start and every six hours | Check for updates automatically |
-| Plug-in store, from [FinalTools-plugins][plugins] | Only when you open the store, refresh it, or check for, install or update a plug-in; and at a start, for plug-ins you chose in the installer | Allow connecting to the plug-in store |
+| Updates, from this repository's releases | At start and every six hours | Automatically check for updates |
+| Plug-in store, from [FinalTools-plugins][plugins] | Only when you open the store, refresh it, or check for, install or update a plug-in; and at a start, for plug-ins you chose in the installer | Allow connections to the Plug-in Store |
 
 If you choose to sign in, FinalTools also connects to yohaneowo.com. You sign in and allow it in your browser; the program never sees a password. It sends this computer's name, so you can tell which sign-in you are allowing, and reads your name and picture, again now and then when you open the window. In this version your settings, history and plug-ins stay on this computer. The sign-in is kept encrypted for your Windows account until you sign out, here or in the site's account settings.
 
 A plug-in you install is a program of its own and can connect wherever it wants. One made to run in the background starts with FinalTools; you can turn that off, or end it, under Plug-ins → Installed.
 
 An installed copy downloads a new version in the background and verifies it against a signed manifest. It installs when the computer has been idle for five minutes with no FinalTools window open, or when you exit.
-To decide yourself, turn off "Install updates automatically (when idle or on exit)" and use "Restart to update" under Settings → About, or the update button at the bottom left of the search window. That button also updates your plug-ins. The full rules are in the [update design][update-design] and the [store design][store-design].
+To decide yourself, turn off "Automatically install updates (when idle or when you quit)" and use "Restart to Update" under Settings → About, or the update button at the bottom left of the search window. That button also updates your plug-ins. The full rules are in the [update design][update-design] and the [store design][store-design].
 
 ## Build from source
 

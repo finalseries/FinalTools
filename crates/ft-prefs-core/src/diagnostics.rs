@@ -127,11 +127,11 @@ pub fn text(f: &Facts) -> String {
         v.push_str(&trf!("（{}）", " ({})", os.display));
     }
     out.push_str(&trf!("操作系统：{v}\n", "Operating system: {v}\n"));
-    out.push_str(&trf!("屏幕：{} 块\n", "Screens: {}\n", f.monitors.len()));
+    out.push_str(&trf!("屏幕：{} 块\n", "Displays: {}\n", f.monitors.len()));
     for (i, m) in f.monitors.iter().enumerate() {
         let primary = if m.primary { tr!("（主屏）", " (primary)") } else { "" };
         let scale = (u64::from(m.dpi) * 100 + 48) / 96;
-        out.push_str(&trf!("  屏幕 {}{primary}：{} × {}，DPI {}（{scale}%）\n", "  Screen {}{primary}: {} × {}, {} DPI ({scale}%)\n", i + 1, m.width, m.height, m.dpi));
+        out.push_str(&trf!("  屏幕 {}{primary}：{} × {}，DPI {}（{scale}%）\n", "  Display {}{primary}: {} × {}, {} DPI ({scale}%)\n", i + 1, m.width, m.height, m.dpi));
     }
     let c = &f.counts;
     out.push_str(tr!("数量：\n", "Counts:\n"));
@@ -141,21 +141,21 @@ pub fn text(f: &Facts) -> String {
         (tr!("固定", "Pinned"), c.pinned),
         (tr!("最近区", "Recent"), c.recents),
         (tr!("学习记录", "Learning records"), c.learned),
-        (tr!("停用的条目", "Disabled items"), c.disabled_entries),
-        (tr!("停用的动作", "Disabled actions"), c.disabled_actions),
-        (tr!("指令快捷键", "Command shortcuts"), c.command_hotkeys),
-        (tr!("不呼出名单", "Do-not-summon list"), c.no_summon),
+        (tr!("停用的条目", "Turned-off items"), c.disabled_entries),
+        (tr!("停用的动作", "Turned-off actions"), c.disabled_actions),
+        (tr!("指令快捷键", "Command Shortcuts"), c.command_hotkeys),
+        (tr!("不呼出名单", "Do-Not-Summon List"), c.no_summon),
     ] {
         out.push_str(&trf!("  {label}：{n}\n", "  {label}: {n}\n"));
     }
     out.push_str(&trf!("  搜索引擎：{}（启用 {}）\n", "  Search engines: {} ({} on)\n", c.engines, c.engines_enabled));
     match c.clipboard {
         Some(k) => out.push_str(&format!("  {}\n", clip_counts(k))),
-        None => out.push_str(tr!("  剪贴板历史：不可用\n", "  Clipboard history: not available\n")),
+        None => out.push_str(tr!("  剪贴板历史：不可用\n", "  Clipboard history: unavailable\n")),
     }
     match c.notes {
         Some(n) => out.push_str(&trf!("  笔记：{} 条，最近删除 {} 条\n", "  Notes: {}, recently deleted: {}\n", n.kept, n.trashed)),
-        None => out.push_str(tr!("  笔记：还没有读完\n", "  Notes: not read yet\n")),
+        None => out.push_str(tr!("  笔记：还没有读完\n", "  Notes: still loading\n")),
     }
     out.push_str(&trf!("详细日志：{}\n", "Detailed log: {}\n", if f.verbose_log { tr!("开", "on") } else { tr!("关", "off") }));
     out
@@ -183,7 +183,7 @@ pub mod readout {
                 c.user_items, c.aliases, c.pinned, c.disabled_entries, c.disabled_actions, c.command_hotkeys
             ),
             en: (
-                "Settings and command data: {} added, {}, {} pinned, {} disabled, {} disabled, {}; about {size}",
+                "Settings and command data: {} added, {}, {} pinned, {} off, {} off, {}; about {size}",
                 count(c.user_items, "item", "items"),
                 count(c.aliases, "alias", "aliases"),
                 c.pinned,
@@ -209,16 +209,16 @@ pub mod readout {
             Some((k, image, disk)) => {
                 trf!("{}；图片 {}，磁盘占用 {}", "{}; images {}, on disk {}", super::clip_counts(k), readout_size(image), readout_size(disk))
             }
-            None => tr!("剪贴板历史：不可用", "Clipboard history: not available").to_string(),
+            None => tr!("剪贴板历史：不可用", "Clipboard history: unavailable").to_string(),
         }
     }
 
     /// 笔记 (11's REQ-1138): how many, and the space all their files take, those of 最近删除 included. `bytes` is `None` until it
     /// was counted.
     pub fn notes(n: Option<NoteCounts>, bytes: Option<u64>) -> String {
-        let Some(n) = n else { return tr!("笔记：正在读取", "Notes: reading").to_string() };
+        let Some(n) = n else { return tr!("笔记：正在读取", "Notes: loading").to_string() };
         let trashed = if n.trashed > 0 { trf!("，最近删除 {} 条", ", {} recently deleted", n.trashed) } else { String::new() };
-        let size = bytes.map_or(tr!("正在计算占用空间", "working out the space used").to_string(), |b| trf!("磁盘占用 {}", "{} on disk", readout_size(b)));
+        let size = bytes.map_or(tr!("正在计算占用空间", "calculating space used").to_string(), |b| trf!("磁盘占用 {}", "{} on disk", readout_size(b)));
         trf!("笔记：{} 条{trashed}；{size}", "Notes: {}{trashed}; {size}", n.kept)
     }
 

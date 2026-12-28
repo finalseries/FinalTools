@@ -1075,18 +1075,18 @@ fn plugin_items(app: bool, pinned: bool, esc: bool) -> Vec<FooterItem> {
 
 fn footer_look(item: &FooterItem) -> (u8, char, String) {
     let (group, glyph, label) = match item {
-        FooterItem::PluginSettings => (0, '\u{E713}', tr!("插件设置", "Plug-in settings")),
-        FooterItem::PluginApp => (0, '\u{E71B}', tr!("应用连接", "App connection")),
-        FooterItem::PluginPin { pinned: false } => (0, '\u{E718}', tr!("固定到输入窗", "Pin to the launcher")),
+        FooterItem::PluginSettings => (0, '\u{E713}', tr!("插件设置", "Plug-in Settings")),
+        FooterItem::PluginApp => (0, '\u{E71B}', tr!("应用连接", "App Connection")),
+        FooterItem::PluginPin { pinned: false } => (0, '\u{E718}', tr!("固定到输入窗", "Pin to Launcher")),
         FooterItem::PluginPin { pinned: true } => (0, '\u{E77A}', tr!("取消固定", "Unpin")),
         FooterItem::Settings => (1, '\u{E713}', tr!("设置", "Settings")),
-        FooterItem::Plugins => (1, '\u{EA86}', tr!("管理插件", "Manage plug-ins")),
+        FooterItem::Plugins => (1, '\u{EA86}', tr!("管理插件", "Manage Plug-ins")),
         FooterItem::Window(item) => {
             let (group, glyph, label) = window_look(item);
             return (group + 2, glyph, label);
         }
-        FooterItem::PluginClose { esc: true } => (4, '\u{E711}', tr!("关闭插件\tEsc", "Close plug-in\tEsc")),
-        FooterItem::PluginClose { esc: false } => (4, '\u{E711}', tr!("关闭插件", "Close plug-in")),
+        FooterItem::PluginClose { esc: true } => (4, '\u{E711}', tr!("关闭插件\tEsc", "Close Plug-in\tEsc")),
+        FooterItem::PluginClose { esc: false } => (4, '\u{E711}', tr!("关闭插件", "Close Plug-in")),
         FooterItem::Quit => (4, '\u{E7E8}', tr!("退出 FinalTools", "Quit FinalTools")),
     };
     (group, glyph, label.into())

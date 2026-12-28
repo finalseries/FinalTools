@@ -41,7 +41,7 @@ pub fn asks(arg: &str) -> bool {
 pub const KEY: Hotkey = Hotkey { ctrl: false, alt: true, shift: true, win: false, virtual_key: b'S' as u16 };
 
 /// What to say of [`KEY`] while it cannot be had for that reason: another combination is not the only way out.
-pub const KEY_HELD: Text = Text::new("现在由系统截图占用，把 Windows 默认截图程序改为 FinalTools 就能用", "Used by Windows' screenshot tool now. Change the default screenshot app in Windows to FinalTools to use it");
+pub const KEY_HELD: Text = Text::new("现在由系统截图占用，把 Windows 默认截图程序改为 FinalTools 就能用", "The Windows screenshot tool is using this shortcut. To use it here, make FinalTools the default screenshot app in Windows");
 
 /// Whether `hk`, which another program holds, comes free by making FinalTools the system's screenshot program, which
 /// Windows offers only for one the installer registered.

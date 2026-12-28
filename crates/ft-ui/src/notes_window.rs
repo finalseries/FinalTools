@@ -31,9 +31,9 @@ mod tests;
 pub const DEFAULT_SIZE: (f32, f32) = (960.0, 640.0);
 pub const MIN_SIZE: (f32, f32) = (700.0, 420.0);
 
-const PLACEHOLDER: Text = Text::new("写点什么", "Write something");
+const PLACEHOLDER: Text = Text::new("写点什么", "Start writing");
 const FOLDER: Text = Text::new("文件夹的名称", "Folder name");
-const MISSING: Text = Text::new("图片不见了，或者已经损坏", "The picture is missing or damaged");
+const MISSING: Text = Text::new("图片不见了，或者已经损坏", "This image is missing or damaged");
 const SEARCH: Text = Text::new("搜索笔记", "Search notes");
 /// The most UTF-16 units of a folder's name.
 const NAME_LIMIT: usize = 60;

@@ -945,11 +945,11 @@ impl Recording {
 }
 
 const GIVE_UP: Words = Words {
-    title: || tr!("放弃标注", "Discard annotations").to_owned(),
+    title: || tr!("放弃标注", "Discard Annotations").to_owned(),
     body: || {
         tr!(
             "取消录屏会一起放弃已画的标注，确定要取消吗？",
-            "Canceling the recording also discards your annotations. Cancel it anyway?"
+            "Cancel the recording? Your annotations will be discarded too. You can’t undo this."
         )
         .to_owned()
     },
@@ -957,11 +957,11 @@ const GIVE_UP: Words = Words {
 };
 
 const DISCARD: Words = Words {
-    title: || tr!("放弃录屏", "Discard recording").to_owned(),
+    title: || tr!("放弃录屏", "Discard Recording").to_owned(),
     body: || {
         tr!(
             "确定要放弃这次录屏吗？已录的部分会被删除，不能恢复。",
-            "Discard this recording? What has been recorded is deleted and can't be brought back."
+            "Discard this recording? What was recorded will be deleted. You can’t undo this."
         )
         .to_owned()
     },

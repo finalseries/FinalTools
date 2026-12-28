@@ -119,7 +119,7 @@ pub fn acquire(data_dir: &Path, handover: Handover) -> Acquired {
         match claim(&name) {
             Ok(Some(instance)) => return Acquired::First(instance),
             Ok(None) => {}
-            Err(e) => return Acquired::Failed(trf!("无法确认是否已有 FinalTools 在运行（{e}）。", "Could not tell whether FinalTools is already running ({e}).")),
+            Err(e) => return Acquired::Failed(trf!("无法确认是否已有 FinalTools 在运行（{e}）。", "FinalTools couldn’t tell whether it’s already running ({e}).")),
         }
         if handover == Handover::Silent {
             return Acquired::HandedOver;
@@ -132,12 +132,12 @@ pub fn acquire(data_dir: &Path, handover: Handover) -> Acquired {
                 let _ = AllowSetForegroundWindow(pid);
                 return match PostMessageW(Some(hwnd), WM_SECOND_INSTANCE, WPARAM(what), LPARAM(0)) {
                     Ok(()) => Acquired::HandedOver,
-                    Err(e) => Acquired::Failed(trf!("FinalTools 已在运行，但无法把输入窗叫到前台（{e}）。", "FinalTools is already running, but its launcher could not be brought to the front ({e}).")),
+                    Err(e) => Acquired::Failed(trf!("FinalTools 已在运行，但无法把输入窗叫到前台（{e}）。", "FinalTools is already running, but its launcher couldn’t be brought to the front ({e}).")),
                 };
             }
         }
         if std::time::Instant::now() >= end {
-            return Acquired::Failed(tr!("FinalTools 已在运行，但它的窗口没有响应，无法把输入窗叫到前台。", "FinalTools is already running, but its window does not respond, so the launcher could not be brought to the front.").into());
+            return Acquired::Failed(tr!("FinalTools 已在运行，但它的窗口没有响应，无法把输入窗叫到前台。", "FinalTools is already running, but it isn’t responding, so its launcher couldn’t be brought to the front.").into());
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }

@@ -27,7 +27,7 @@ impl Side {
     /// What the chip in the top row says is open.
     pub fn title(self) -> &'static str {
         match self {
-            Side::Manage => tr!("管理中心", "Management center"),
+            Side::Manage => tr!("管理中心", "Management Center"),
             Side::Settings => tr!("设置", "Settings"),
         }
     }
@@ -35,7 +35,7 @@ impl Side {
     /// What the empty box says.
     pub fn search(self) -> &'static str {
         match self {
-            Side::Manage => tr!("搜索管理中心", "Search the management center"),
+            Side::Manage => tr!("搜索管理中心", "Search Management Center"),
             Side::Settings => tr!("搜索设置", "Search settings"),
         }
     }
@@ -43,7 +43,7 @@ impl Side {
     /// The name of its pages in a search made on the other side.
     pub fn elsewhere(self) -> &'static str {
         match self {
-            Side::Manage => tr!("在管理中心中", "In the management center"),
+            Side::Manage => tr!("在管理中心中", "In the Management Center"),
             Side::Settings => tr!("在设置中", "In Settings"),
         }
     }
@@ -155,14 +155,14 @@ impl PageId {
             PageId::Hotkeys => tr!("快捷键", "Shortcuts"),
             PageId::Commands => ft_prefs_core::commands::text::TITLE.s(),
             PageId::Quiet => quiet::text::TITLE.s(),
-            PageId::Clipboard => tr!("剪贴板历史", "Clipboard history"),
-            PageId::Actions => tr!("动作与搜索引擎", "Actions and search"),
+            PageId::Clipboard => tr!("剪贴板历史", "Clipboard History"),
+            PageId::Actions => tr!("动作与搜索引擎", "Actions & Search"),
             PageId::ActionSettings => tr!("动作", "Actions"),
             PageId::CommandHotkeys => command_hotkeys::text::TITLE.s(),
             PageId::Account => tr!("账号", "Account"),
             PageId::Data => tr!("数据", "Data"),
             PageId::About => tr!("关于", "About"),
-            PageId::Screenshot => tr!("截图与贴图", "Screenshots and pins"),
+            PageId::Screenshot => tr!("截图与贴图", "Screenshots & Pins"),
             PageId::Guide => guide::text::TITLE.s(),
             PageId::Apps => apps::text::TITLE.s(),
             PageId::PluginStore => ft_plugin_store::text::STORE.s(),
@@ -213,18 +213,18 @@ impl PageId {
             PageId::Launcher => super::launcher::LABELS.map(Text::s).to_vec(),
             PageId::Appearance => vec![appearance::text::THEME.s(), appearance::text::ACCENT.s(), appearance::text::CUSTOM.s(), appearance::text::PINS.s(), tr!("深色", "Dark"), tr!("浅色", "Light")],
             PageId::Hotkeys => vec![hotkeys::text::SUMMON.s(), hotkeys::text::HISTORY.s(), hotkeys::text::TAKE_BACK.s()],
-            PageId::CommandHotkeys => vec![tr!("绑定快捷键", "Bind a shortcut")],
+            PageId::CommandHotkeys => vec![tr!("绑定快捷键", "Assign a Shortcut")],
             PageId::Quiet => vec![quiet::text::FULLSCREEN.s(), quiet::text::LIST.s()],
             PageId::Data => vec![more::text::DIR.s(), more::text::EXPORT.s(), more::text::IMPORT.s(), more::text::RESTORE.s(), more::text::CLEAR_USAGE.s(), more::text::CLEAR_CLIPBOARD.s(), more::text::EXPORT_NOTES.s(), more::text::CLEAR_LOG.s(), more::text::VERBOSE.s()],
-            PageId::About => vec![tr!("版本", "Version"), tr!("检查更新", "Check for updates"), tr!("许可证", "License"), more::text::NOTICES.s(), more::text::COPY_DIAGNOSTICS.s(), more::text::OPEN_LOG.s()],
-            PageId::Commands => vec![tr!("别名", "Alias"), tr!("停用指令", "Disable a command"), tr!("固定指令", "Pin a command")],
+            PageId::About => vec![tr!("版本", "Version"), tr!("检查更新", "Check for Updates"), tr!("许可证", "License"), more::text::NOTICES.s(), more::text::COPY_DIAGNOSTICS.s(), more::text::OPEN_LOG.s()],
+            PageId::Commands => vec![tr!("别名", "Alias"), tr!("停用指令", "Turn Off a Command"), tr!("固定指令", "Pin a Command")],
             PageId::Actions => vec![tr!("内置动作", "Built-in actions"), more::text::ENGINES.s()],
             PageId::ActionSettings => vec![more::text::BRING_IN.s(), more::text::TERMINAL.s()],
             PageId::Account | PageId::PluginPage => vec![],
             PageId::Clipboard => vec![more::text::RECORD.s(), tr!("最大条数", "Maximum items"), tr!("保留时间", "Days to keep"), more::text::TAKE.s()],
             PageId::Screenshot => [tr!("默认截图程序", "Default screenshot app"), plugins::SHOT_SWITCH.s()].into_iter().chain(ft_shot_core::settings::Key::ALL.iter().map(|k| k.label())).collect(),
             PageId::Apps => vec![apps::text::JOIN.s(), apps::text::COMPOSIO, apps::text::PART.s()],
-            PageId::PluginStore => vec![tr!("安装插件", "Install plug-ins"), ft_plugin_store::text::STORE_TITLE.s()],
+            PageId::PluginStore => vec![tr!("安装插件", "Install Plug-ins"), ft_plugin_store::text::STORE_TITLE.s()],
             PageId::Guide => vec![hotkeys::text::SUMMON.s(), guide::text::DEFAULT.s(), guide::text::PLUGINS.s(), tr!("引导", "Guide")],
             PageId::PluginsInstalled => vec![ft_plugin_store::text::CHECK_UPDATES.s(), ft_plugin_store::text::KEYWORDS.s()],
         }

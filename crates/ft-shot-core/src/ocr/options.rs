@@ -29,11 +29,11 @@ impl Layout {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Lines => tr!("按原图换行", "Line breaks as in the picture"),
-            Self::Paragraphs => tr!("合并成段落", "Join into paragraphs"),
-            Self::OneLine => tr!("合并成一行", "Join into one line"),
-            Self::Table => tr!("表格（可贴进 Excel）", "Table (pastes into Excel)"),
-            Self::Spaces => tr!("保留缩进和间距", "Keep indents and spacing"),
+            Self::Lines => tr!("按原图换行", "Keep Line Breaks from Image"),
+            Self::Paragraphs => tr!("合并成段落", "Join into Paragraphs"),
+            Self::OneLine => tr!("合并成一行", "Join into One Line"),
+            Self::Table => tr!("表格（可贴进 Excel）", "Table (Can Be Pasted into Excel)"),
+            Self::Spaces => tr!("保留缩进和间距", "Keep Indents and Spacing"),
         }
     }
 }
@@ -56,7 +56,7 @@ impl TextSize {
             Self::Small => tr!("小", "Small"),
             Self::Normal => tr!("标准", "Normal"),
             Self::Large => tr!("大", "Large"),
-            Self::Huge => tr!("特大", "Extra large"),
+            Self::Huge => tr!("特大", "Extra Large"),
         }
     }
 
