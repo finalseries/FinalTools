@@ -41,7 +41,7 @@ impl Source {
     pub fn why(self, deaf: Deaf) -> &'static str {
         match (self, deaf) {
             (Self::Microphone, Deaf::NoDevice) => tr!("没有找到麦克风", "No microphone was found"),
-            (Self::Microphone, Deaf::Denied) => tr!("Windows 的隐私设置不允许使用麦克风", "Windows privacy settings don’t allow using the microphone"),
+            (Self::Microphone, Deaf::Denied) => tr!("Windows 的隐私设置不允许使用麦克风", "Microphone access is turned off in Windows privacy settings"),
             (Self::Microphone, Deaf::Other) => tr!("无法使用麦克风", "The microphone can’t be used"),
             (Self::System, Deaf::NoDevice) => tr!("没有播放设备，录不到系统声音", "Without a playback device, there’s no system sound"),
             (Self::System, _) => tr!("录不到系统声音", "System sound can’t be recorded"),

@@ -50,59 +50,59 @@ pub mod text {
     use ft_common::{tr, trf};
 
     pub const TITLE: Text = Text::new("应用", "Apps");
-    pub const ABOUT: Text = Text::new("接入你在用的服务，然后从输入窗使用它。", "Connect the services you use, then use them from the launcher.");
+    pub const ABOUT: Text = Text::new("接入你在用的服务，然后从输入窗使用它。", "Connect the services you use, then use them right from the launcher.");
     pub const COMPOSIO: &str = "Composio";
-    pub const COMPOSIO_LINE: Text = Text::new("FinalTools 通过它连接各个应用，只需要登录一次", "FinalTools connects to apps through it. You only sign in once");
+    pub const COMPOSIO_LINE: Text = Text::new("FinalTools 通过它连接各个应用，只需要登录一次", "FinalTools uses it to connect to apps. You only need to sign in once");
     pub const JOIN: Text = Text::new("接入", "Connect");
     pub const JOINED: Text = Text::new("已接入", "Connected");
-    pub const DOING: Text = Text::new("进行中…", "In progress…");
-    pub const SIGN_IN: Text = Text::new("登录", "Sign in");
-    pub const SIGNED_IN: Text = Text::new("已登录", "Signed in");
-    pub const SIGN_OUT: Text = Text::new("登出…", "Sign out…");
-    pub const CONFIRM_SIGN_OUT: Text = Text::new("登出", "Sign out");
+    pub const DOING: Text = Text::new("进行中…", "In Progress…");
+    pub const SIGN_IN: Text = Text::new("登录", "Sign In");
+    pub const SIGNED_IN: Text = Text::new("已登录", "Signed In");
+    pub const SIGN_OUT: Text = Text::new("登出…", "Sign Out…");
+    pub const CONFIRM_SIGN_OUT: Text = Text::new("登出", "Sign Out");
     pub const PART: Text = Text::new("断开", "Disconnect");
     pub const CLOSE: Text = Text::new("关闭", "Close");
     pub const CANCEL: Text = Text::new("取消", "Cancel");
-    pub const PAGE_AGAIN: Text = Text::new("重新打开网页", "Open the page again");
-    pub const FORGET: Text = Text::new("只在这台电脑登出", "Sign out on this computer only");
-    pub const NONE_YET: Text = Text::new("商店里还没有可以接入的应用。", "There are no apps to connect in the store yet.");
+    pub const PAGE_AGAIN: Text = Text::new("重新打开网页", "Reopen Page");
+    pub const FORGET: Text = Text::new("只在这台电脑登出", "Sign Out on This PC Only");
+    pub const NONE_YET: Text = Text::new("商店里还没有可以接入的应用。", "There are no apps to connect to in the store yet.");
 
-    pub const INSTALLING: Text = Text::new("正在安装插件…", "Installing the plug-in…");
+    pub const INSTALLING: Text = Text::new("正在安装插件…", "Installing plug-in…");
     pub const SIGNING_IN: Text = Text::new("正在登录 Composio…", "Signing in to Composio…");
     pub const JOINING: Text = Text::new("正在接入…", "Connecting…");
     pub const PARTING: Text = Text::new("正在断开…", "Disconnecting…");
     pub const SIGNING_OUT: Text = Text::new("正在断开应用并登出…", "Disconnecting apps and signing out…");
 
-    pub const IN_BROWSER: Text = Text::new("请在浏览器里继续", "Continue in your browser");
-    pub const COMES_BACK: Text = Text::new("完成后会自动回到这里。", "It comes back here by itself when done.");
-    pub const NO_BROWSER: Text = Text::new("无法打开浏览器。", "Could not open the browser.");
+    pub const IN_BROWSER: Text = Text::new("请在浏览器里继续", "Continue in Your Browser");
+    pub const COMES_BACK: Text = Text::new("完成后会自动回到这里。", "FinalTools continues automatically when this is done.");
+    pub const NO_BROWSER: Text = Text::new("无法打开浏览器。", "Your browser couldn’t be opened.");
 
-    pub const SIGN_IN_ABOUT: Text = Text::new("会打开浏览器，用你的 Composio 账号登录；没有账号可以在那个网页上注册。FinalTools 看不到你的密码。", "This opens your browser to sign in with your Composio account; you can create one on that page. FinalTools can't see your password.");
+    pub const SIGN_IN_ABOUT: Text = Text::new("会打开浏览器，用你的 Composio 账号登录；没有账号可以在那个网页上注册。FinalTools 看不到你的密码。", "This opens your browser so you can sign in with your Composio account, or create one. FinalTools can’t see your password.");
     /// Before anything is connected.
-    pub const SCOPE: Text = Text::new("授权由 Composio 申请，权限可能比这个插件用到的更大。例如 Gmail 会是整个邮箱。", "The permissions are requested by Composio and may be wider than what this plug-in uses. For Gmail, for example, they cover the whole mailbox.");
-    pub const KEPT_THERE: Text = Text::new("经过 Composio 的内容，Composio 可能会保留最多一年。", "Composio may keep what passes through it for up to a year.");
-    pub const PART_ABOUT: Text = Text::new("断开后，Composio 不能再访问这个服务。你其他电脑上的 FinalTools 也会一起断开。", "After disconnecting, Composio can no longer access this service. FinalTools on your other computers is disconnected too.");
-    pub const NOT_KEPT: Text = Text::new("没有保存成功，下次启动 FinalTools 后可能要重新登录、重新接入。", "This could not be saved. You may have to sign in and connect again the next time FinalTools starts.");
-    pub const NOT_FORGOTTEN: Text = Text::new("已登出，但这台电脑上的登录信息没有删除成功。", "Signed out, but the sign-in information on this computer could not be deleted.");
+    pub const SCOPE: Text = Text::new("授权由 Composio 申请，权限可能比这个插件用到的更大。例如 Gmail 会是整个邮箱。", "Composio requests the permissions, which may be broader than this plug-in needs. For example, access to Gmail covers your entire mailbox.");
+    pub const KEPT_THERE: Text = Text::new("经过 Composio 的内容，Composio 可能会保留最多一年。", "Composio may keep data that passes through it for up to a year.");
+    pub const PART_ABOUT: Text = Text::new("断开后，Composio 不能再访问这个服务。你其他电脑上的 FinalTools 也会一起断开。", "After you disconnect, Composio can no longer access this service. FinalTools is also disconnected on your other computers.");
+    pub const NOT_KEPT: Text = Text::new("没有保存成功，下次启动 FinalTools 后可能要重新登录、重新接入。", "This couldn’t be saved. You may need to sign in and connect again the next time FinalTools opens.");
+    pub const NOT_FORGOTTEN: Text = Text::new("已登出，但这台电脑上的登录信息没有删除成功。", "You’re signed out, but the sign-in information on this PC couldn’t be deleted.");
     pub const SIGNED_OUT: Text = Text::new("已登出。", "Signed out.");
     pub const PARTED: Text = Text::new("已断开。", "Disconnected.");
     /// A service whose plug-in is gone, here and from the store.
-    pub const NO_PLUGIN: Text = Text::new("目前没有插件在用这个服务。", "No plug-in uses this service right now.");
-    pub const NOT_INSTALLED: Text = Text::new("插件没有安装成功。", "The plug-in could not be installed.");
+    pub const NO_PLUGIN: Text = Text::new("目前没有插件在用这个服务。", "No plug-ins are using this service.");
+    pub const NOT_INSTALLED: Text = Text::new("插件没有安装成功。", "The plug-in couldn’t be installed.");
 
     /// Composio's page may ask for a project and does not say what for; the person is told which to take, not what to
     /// weigh.
     pub fn sign_in_there(project: Option<&str>) -> String {
-        let which = project.map_or_else(|| tr!("选第一个就好", "choose the first one").to_string(), |name| trf!("选「{name}」，上次用的是它", "choose “{name}”, which was used last time"));
-        trf!("在打开的网页上登录 Composio。如果网页要你选项目（Project），{which}。", "Sign in to Composio on the page that opened. If the page asks you to choose a project, {which}.")
+        let which = project.map_or_else(|| tr!("选第一个就好", "choose the first one").to_string(), |name| trf!("选「{name}」，上次用的是它", "choose “{name}”, the one you used last time"));
+        trf!("在打开的网页上登录 Composio。如果网页要你选项目（Project），{which}。", "Sign in to Composio on the page that opened. If you’re asked to choose a project, {which}.")
     }
 
     pub fn code(code: &str) -> String {
-        trf!("网页上显示的代码应该是 {code}。", "The code on the page should be {code}.")
+        trf!("网页上显示的代码应该是 {code}。", "Make sure the page shows the code {code}.")
     }
 
     pub fn allow_there(name: &str) -> String {
-        trf!("在打开的网页上选择要接入「{name}」的账号，并同意授权。", "On the page that opened, choose the account to connect to “{name}” and agree to give access.")
+        trf!("在打开的网页上选择要接入「{name}」的账号，并同意授权。", "On the page that opened, choose the account to connect to “{name}” and allow access.")
     }
 
     pub fn ask(name: &str) -> String {
@@ -110,7 +110,7 @@ pub mod text {
     }
 
     pub fn steps(steps: &[&str]) -> String {
-        trf!("接下来会{}。", "Next steps: {}.", steps.join(tr!("，然后", ", then ")))
+        trf!("接下来会{}。", "You’ll {}.", steps.join(tr!("，然后", ", then ")))
     }
 
     pub fn signed_in(project: Option<&str>) -> String {
@@ -127,17 +127,17 @@ pub mod text {
 
     pub fn sign_out_about(names: &[String]) -> String {
         if names.is_empty() {
-            return tr!("登出后，应用要重新登录才能使用。", "After signing out, apps need a new sign-in before you can use them.").into();
+            return tr!("登出后，应用要重新登录才能使用。", "After you sign out, you’ll need to sign in again to use these apps.").into();
         }
-        trf!("会先断开已接入的应用：{}。之后要重新登录、重新授权才能使用。", "The connected apps are disconnected first: {}. You then have to sign in and give access again to use them.", list(names))
+        trf!("会先断开已接入的应用：{}。之后要重新登录、重新授权才能使用。", "These connected apps will be disconnected first: {}. To use them again, you’ll need to sign in and allow access.", list(names))
     }
 
     pub fn unsure(names: &[String]) -> String {
-        trf!("Composio 的登录已经失效，没能确认断开 {}。请到 Composio 的网站上检查并断开。", "The Composio sign-in is no longer valid, so FinalTools could not confirm disconnecting {}. Check on Composio's website and disconnect there.", list(names))
+        trf!("Composio 的登录已经失效，没能确认断开 {}。请到 Composio 的网站上检查并断开。", "Your Composio sign-in has expired, so FinalTools couldn’t confirm that these were disconnected: {}. Check and disconnect them on the Composio website.", list(names))
     }
 
     pub fn forget_about(names: &[String]) -> String {
-        trf!("可以只在这台电脑登出。{}在 Composio 那边仍然保持授权，要到 Composio 的网站上断开。", "You can sign out on this computer only. {} would stay connected at Composio and must be disconnected on Composio's website.", list(names))
+        trf!("可以只在这台电脑登出。{}在 Composio 那边仍然保持授权，要到 Composio 的网站上断开。", "You can sign out on this PC only. {} will stay connected in Composio until you disconnect on the Composio website.", list(names))
     }
 }
 
@@ -168,19 +168,19 @@ impl Step {
     /// What the person is told when it came to nothing; nothing after their own 取消.
     fn failed(self, why: Why) -> Option<String> {
         let step = match self {
-            Step::Install => tr!("没有装好插件", "The plug-in was not installed"),
-            Step::SignIn => tr!("没有完成登录", "The sign-in was not completed"),
-            Step::Join => tr!("没有完成接入", "The connection was not completed"),
-            Step::Part => tr!("没有断开", "Not disconnected"),
-            Step::SignOut => tr!("没有登出", "Not signed out"),
+            Step::Install => tr!("没有装好插件", "The Plug-in Wasn’t Installed"),
+            Step::SignIn => tr!("没有完成登录", "The Sign-In Wasn’t Completed"),
+            Step::Join => tr!("没有完成接入", "The Connection Wasn’t Completed"),
+            Step::Part => tr!("没有断开", "Not Disconnected"),
+            Step::SignOut => tr!("没有登出", "Not Signed Out"),
         };
         let why = match why {
-            Why::Offline => tr!("连接不到 Composio，请检查网络后再试。", "Could not connect to Composio. Check your network and try again."),
-            Why::Site => tr!("Composio 暂时无法完成这一步，请稍后再试。", "Composio can't complete this step right now. Try again later."),
-            Why::Busy => tr!("Composio 请求太多或本月用量已满，请稍后再试。", "Too many requests to Composio, or this month's usage is used up. Try again later."),
-            Why::Out => tr!("Composio 的登录已失效，请重新登录。", "The Composio sign-in is no longer valid. Sign in again."),
-            Why::Denied => tr!("网页上没有同意授权。", "Access was not given on the page."),
-            Why::Expired => tr!("网页上的步骤没有在时间内完成，请再试一次。", "The steps on the page were not completed in time. Try again."),
+            Why::Offline => tr!("连接不到 Composio，请检查网络后再试。", "Couldn’t connect to Composio. Check your network connection and try again."),
+            Why::Site => tr!("Composio 暂时无法完成这一步，请稍后再试。", "Composio can’t complete this step right now. Try again later."),
+            Why::Busy => tr!("Composio 请求太多或本月用量已满，请稍后再试。", "You’ve sent too many requests to Composio, or reached this month’s limit. Try again later."),
+            Why::Out => tr!("Composio 的登录已失效，请重新登录。", "Your Composio sign-in has expired. Sign in again."),
+            Why::Denied => tr!("网页上没有同意授权。", "Access wasn’t allowed on the page."),
+            Why::Expired => tr!("网页上的步骤没有在时间内完成，请再试一次。", "The steps on the page weren’t completed in time. Try again."),
             Why::Cancelled => return None,
         };
         Some(trf!("{step}：{why}", "{step}: {why}"))
@@ -564,7 +564,7 @@ fn sheet(l: &Live, now: &PluginsNow) -> Option<Sheet> {
     let close = kit::button(ids::CLOSE, text::CLOSE.s());
     match l.over.as_ref()? {
         Over::SignOut => of_composio(tr!("登出 Composio？", "Sign out of Composio?").into(), String::new(), vec![kit::text(&text::sign_out_about(&names(l, now, l.apps.connected())))], vec![cancel, kit::strong_if(ids::CONFIRM_SIGN_OUT, text::CONFIRM_SIGN_OUT.s(), free)]),
-        Over::Forget(why) => of_composio(tr!("没有完全登出", "Not fully signed out").into(), String::new(), vec![kit::warn(&Step::SignOut.failed(*why).unwrap_or_default()), kit::text(&text::forget_about(&names(l, now, l.apps.connected())))], vec![cancel, kit::strong_if(ids::FORGET, text::FORGET.s(), free)]),
+        Over::Forget(why) => of_composio(tr!("没有完全登出", "Not Fully Signed Out").into(), String::new(), vec![kit::warn(&Step::SignOut.failed(*why).unwrap_or_default()), kit::text(&text::forget_about(&names(l, now, l.apps.connected())))], vec![cancel, kit::strong_if(ids::FORGET, text::FORGET.s(), free)]),
         Over::Row(id) if id == COMPOSIO => {
             if l.apps.signed_in() {
                 let note = text::signed_in(l.apps.project().as_deref());
@@ -582,7 +582,7 @@ fn sheet(l: &Live, now: &PluginsNow) -> Option<Sheet> {
                 }
                 return ask(t.picture.clone(), t.name.clone(), text::joined(t.keyword()), vec![kit::text(&t.line), kit::note(text::PART_ABOUT.s())], buttons);
             }
-            let steps = [(t.missing.is_some(), tr!("安装插件", "install the plug-in")), (!l.apps.signed_in(), tr!("打开浏览器登录 Composio", "open the browser to sign in to Composio")), (!connected, tr!("在网页上同意授权", "agree to give access on the page"))];
+            let steps = [(t.missing.is_some(), tr!("安装插件", "install the plug-in")), (!l.apps.signed_in(), tr!("打开浏览器登录 Composio", "open your browser to sign in to Composio")), (!connected, tr!("在网页上同意授权", "allow access on the page"))];
             let steps: Vec<&str> = steps.into_iter().filter(|(due, _)| *due).map(|(_, step)| step).collect();
             let mut texts = vec![kit::text(&t.line), kit::text(&text::steps(&steps))];
             if !connected {

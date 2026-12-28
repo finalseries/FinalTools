@@ -1323,7 +1323,7 @@ fn an_open_window_and_its_prompt_change_their_language() {
         crate::labels::renew();
         assert_eq!(
             seen(),
-            ["Recognized text", "Copy", "Recognized text", "Discard"]
+            ["Recognized Text", "Copy", "Recognized Text", "Discard"]
         );
         assert_eq!(status(&desk), "7 characters · 2 lines · Chinese");
         assert!(text(edit) == "xAB CD\r\nEF");

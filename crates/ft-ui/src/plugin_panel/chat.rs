@@ -536,7 +536,7 @@ impl Panel {
                     }
                     cx.notify();
                 }))
-                .child(if whole { tr!("收起", "Show less") } else { tr!("展开", "Show more") })
+                .child(if whole { tr!("收起", "Show Less") } else { tr!("展开", "Show More") })
         });
         let bubble = div()
             .relative()

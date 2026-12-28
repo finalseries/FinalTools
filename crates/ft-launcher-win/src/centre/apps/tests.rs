@@ -312,9 +312,9 @@ fn steps_and_names_read_as_a_sentence_in_either_language() {
     let names = ["Gmail".to_string(), "Slack".to_string()];
     assert!(text::unsure(&names).contains("断开 Gmail、Slack。"));
     with(Lang::En, || {
-        assert!(text::unsure(&names).contains(" disconnecting Gmail, Slack. "));
-        assert!(text::sign_out_about(&names).contains(": Gmail, Slack. ") && text::forget_about(&names).contains(" Gmail, Slack would "));
+        assert!(text::unsure(&names).contains(" disconnected: Gmail, Slack. "));
+        assert!(text::sign_out_about(&names).contains(": Gmail, Slack. ") && text::forget_about(&names).contains(" Gmail, Slack will "));
     });
     assert_eq!(text::steps(&["安装插件", "同意授权"]), "接下来会安装插件，然后同意授权。");
-    assert_eq!(with(Lang::En, || text::steps(&["install the plug-in", "open the browser"])), "Next steps: install the plug-in, then open the browser.");
+    assert_eq!(with(Lang::En, || text::steps(&["install the plug-in", "open the browser"])), "You’ll install the plug-in, then open the browser.");
 }

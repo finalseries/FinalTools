@@ -43,7 +43,7 @@ impl MenuProvider for Rc<Menu> {
         const fn item(enabled: bool) -> [MenuExtension; 1] {
             [MenuExtension {
                 id: 1,
-                label: Text::new("识别文字", "Recognize text"),
+                label: Text::new("识别文字", "Recognize Text"),
                 enabled,
             }]
         }

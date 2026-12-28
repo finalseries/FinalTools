@@ -756,13 +756,13 @@ pub(super) fn on_reply() {
                 let (dpi, font) =
                     super::with(|a| (a.font_dpi, a.font)).unwrap_or((96, Default::default()));
                 let (title, ok) = match source {
-                    EventSource::Disable => (tr!("停用截图与贴图", "Disable screenshots and pins"), tr!("停用", "Disable")),
+                    EventSource::Disable => (tr!("停用截图与贴图", "Turn Off Screenshots & Pins"), tr!("停用", "Turn Off")),
                     EventSource::HostExit => (tr!("退出 FinalTools", "Quit FinalTools"), tr!("退出", "Quit")),
                 };
                 let body = if hung {
-                    tr!("截图插件没有响应，继续可能会丢失贴图和未保存的修改。确定继续吗？", "The screenshot plug-in does not respond. If you continue, pins and unsaved changes may be lost. Continue?")
+                    tr!("截图插件没有响应，继续可能会丢失贴图和未保存的修改。确定继续吗？", "The screenshot plug-in isn’t responding. If you continue, pins and unsaved changes may be lost. Continue?")
                 } else {
-                    tr!("继续会关闭所有贴图，丢失未输出的标注、未完成的长截图和未复制的修改。正在进行的录屏会停止，已录的部分会保留。确定继续吗？", "If you continue, all pins are closed, and annotations you have not exported, a scrolling screenshot in progress and changes you have not copied are lost. A screen recording in progress stops, and what was recorded is kept. Continue?")
+                    tr!("继续会关闭所有贴图，丢失未输出的标注、未完成的长截图和未复制的修改。正在进行的录屏会停止，已录的部分会保留。确定继续吗？", "If you continue, all pins will be closed. Annotations you haven’t exported, any scrolling screenshot in progress, and changes you haven’t copied will be lost. A screen recording in progress will stop, and what was recorded is kept. Continue?")
                 };
                 #[cfg(feature = "desktop-tests")]
                 {

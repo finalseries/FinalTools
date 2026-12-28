@@ -1253,14 +1253,14 @@ impl Render for InputWindow {
         self.chip = scene.chip.is_some();
         self.take_lines(scene.takes_lines, cx);
         let says = match chat {
-            Some(_) if self.cards.is_empty() => tr!("问点什么", "Ask something"),
+            Some(_) if self.cards.is_empty() => tr!("问点什么", "Ask anything"),
             Some(_) => tr!("接着写你的问题", "Continue with your question"),
             None if scene.chip_close || scene.covered => "",
             None => PLACEHOLDER.s(),
         };
         if let Some(chat) = chat.filter(|c| c.begins) {
             let several = chat.faces.len() > 1;
-            scene.footer.says = several.then(|| ("← →".into(), tr!("换一家", "Switch provider").into()));
+            scene.footer.says = several.then(|| ("← →".into(), tr!("换一家", "Switch Provider").into()));
         }
         let line_count = if scene.takes_lines { self.field.update(cx, |f, _| f.rows(window)).min(cards::MOST_LINES) } else { 1 };
         let more = (line_count - 1) as f32 * cards::LINE + if self.cards.shows() { cards::ROW } else { 0.0 };

@@ -256,7 +256,7 @@ impl HistoryMode {
     /// Source, time of last use, and size (REQ-263).
     fn info(&mut self, id: ItemId) -> String {
         let Some(e) = self.entries.get(&id).cloned() else { return String::new() };
-        let source = self.source_name(e.source()).unwrap_or_else(|| tr!("未知来源", "Unknown source").into());
+        let source = self.source_name(e.source()).unwrap_or_else(|| tr!("未知来源", "Unknown Source").into());
         let size = match e.measure() {
             Measure::Text { .. } => String::new(),
             Measure::Image { width, height } => format!("{width} × {height}"),
@@ -294,7 +294,7 @@ impl HistoryMode {
             }
             Preview::Image { shown, .. } => match Picture::from_straight_bgra(shown.width(), shown.height(), shown.pixels()) {
                 Some(picture) => Doc::Picture { info, picture, width: shown.width(), height: shown.height() },
-                None => Doc::Unavailable { info, text: tr!("图片不可用", "Image not available") },
+                None => Doc::Unavailable { info, text: tr!("图片不可用", "Image unavailable") },
             },
             Preview::Files(paths) => {
                 let mut body = String::new();
@@ -317,7 +317,7 @@ impl HistoryMode {
             Preview::Unavailable => {
                 // The row read again: an image found damaged here shows 图片不可用 in its row too (REQ-243).
                 self.summaries.remove(&id);
-                Doc::Unavailable { info, text: if kind == Some(Kind::Image) { tr!("图片不可用", "Image not available") } else { tr!("内容不可用", "Content not available") } }
+                Doc::Unavailable { info, text: if kind == Some(Kind::Image) { tr!("图片不可用", "Image unavailable") } else { tr!("内容不可用", "Content unavailable") } }
             }
             // Handled above.
             Preview::Damaged => return true,
@@ -353,7 +353,7 @@ impl HistoryMode {
         for &k in &on_screen {
             let row = &view.rows[k];
             let Some(entry) = self.entries.get(&row.id).cloned() else { continue };
-            let source = self.source_name(entry.source()).unwrap_or_else(|| tr!("未知来源", "Unknown source").into());
+            let source = self.source_name(entry.source()).unwrap_or_else(|| tr!("未知来源", "Unknown Source").into());
             let (text, thumb) = row_text(row.text.as_ref(), self.summaries.get(&row.id), &entry, &layout, dpi);
             rows.push(Row {
                 id: row.id.0,
@@ -420,7 +420,7 @@ impl HistoryMode {
             let Some(entry) = self.entries.get(&row.id).cloned() else { continue };
             let (text, thumb) = row_text(row.text.as_ref(), self.summaries.get(&row.id), &entry, &layout, dpi);
             let marks: Vec<String> = text.marks.iter().map(|m| m.to_string()).collect();
-            let source = self.source_name(entry.source()).unwrap_or_else(|| tr!("未知来源", "Unknown source").into());
+            let source = self.source_name(entry.source()).unwrap_or_else(|| tr!("未知来源", "Unknown Source").into());
             out.push_str(&format!(
                 "hrow\t{}\t{:?}\t{}\t{}\t{}\t{}\n",
                 kind_mark(row.kind),
@@ -493,8 +493,8 @@ fn row_text(hit: Option<&RowText>, summary: Option<&Summary>, entry: &Entry, lay
             m.text.push_str(&suffix);
             (m, None)
         }
-        (Some(Summary::Unavailable), Measure::Image { .. }) => (Marked { text: tr!("图片不可用", "Image not available").into(), marks: Vec::new() }, None),
-        (Some(Summary::Unavailable), _) => (Marked { text: tr!("内容不可用", "Content not available").into(), marks: Vec::new() }, None),
+        (Some(Summary::Unavailable), Measure::Image { .. }) => (Marked { text: tr!("图片不可用", "Image unavailable").into(), marks: Vec::new() }, None),
+        (Some(Summary::Unavailable), _) => (Marked { text: tr!("内容不可用", "Content unavailable").into(), marks: Vec::new() }, None),
         _ => (Marked::default(), None),
     }
 }
@@ -546,7 +546,7 @@ pub fn ago(now: Time, then: Time) -> String {
     match minutes {
         0 => tr!("刚刚", "just now").into(),
         1..=59 => trf!("{minutes} 分钟前", "{minutes} min ago"),
-        60..=1_439 => trf!("{} 小时前", "{} h ago", minutes / 60),
+        60..=1_439 => trf!("{} 小时前", "{} hr ago", minutes / 60),
         _ => trf!(zh: ("{} 天前", minutes / 1_440), en: ("{} ago", lang::count(minutes / 1_440, "day", "days"))),
     }
 }
@@ -605,8 +605,8 @@ pub fn filter_label(f: Filter) -> &'static str {
 /// What the list area says without a row (REQ-256, REQ-271).
 pub fn status_text(s: Status) -> &'static str {
     match s {
-        Status::Empty => tr!("剪贴板历史为空", "The clipboard history is empty"),
-        Status::NoMatch => tr!("没有匹配的历史项", "No matching history items"),
+        Status::Empty => tr!("剪贴板历史为空", "No Clipboard History"),
+        Status::NoMatch => tr!("没有匹配的历史项", "No Results"),
     }
 }
 
@@ -626,8 +626,8 @@ fn hints(take: TakeMode, zone: Option<Zone>, empty: bool) -> Vec<(&'static str, 
     let mut hints = Vec::new();
     if let Some(zone) = zone {
         hints.extend(match take {
-            TakeMode::Paste => [("Enter", tr!("粘贴", "Paste")), (MenuItem::CopyOnly.key_label(), tr!("仅复制", "Copy only"))],
-            TakeMode::CopyOnly => [("Enter", tr!("仅复制", "Copy only")), (MenuItem::Paste.key_label(), tr!("粘贴", "Paste"))],
+            TakeMode::Paste => [("Enter", tr!("粘贴", "Paste")), (MenuItem::CopyOnly.key_label(), tr!("仅复制", "Copy Only"))],
+            TakeMode::CopyOnly => [("Enter", tr!("仅复制", "Copy Only")), (MenuItem::Paste.key_label(), tr!("粘贴", "Paste"))],
         });
         hints.push(match zone {
             Zone::Pinned => (MenuItem::Unpin.key_label(), tr!("取消置顶", "Unpin")),
@@ -636,7 +636,7 @@ fn hints(take: TakeMode, zone: Option<Zone>, empty: bool) -> Vec<(&'static str, 
         hints.push((MenuItem::Delete.key_label(), tr!("删除", "Delete")));
     }
     if !empty {
-        hints.push(("Tab", tr!("切换类型", "Switch type")));
+        hints.push(("Tab", tr!("切换类型", "Switch Type")));
     }
     hints
 }

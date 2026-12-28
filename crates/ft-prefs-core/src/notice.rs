@@ -37,22 +37,22 @@ pub enum Report {
 /// The start notice's sentence for [`Report::ImportPending`], once whatever the holders.
 pub const IMPORT_PENDING: Text = Text::new(
     "FinalTools：上次的导入或恢复默认设置还没有完成，设置文件暂时无法替换。本次运行使用默认设置，不保存任何更改；下次启动时会再完成。",
-    "FinalTools: the last import or restore of default settings has not finished, and the settings files can't be replaced for now. This session runs on default settings and saves no changes; it is finished at the next start.",
+    "FinalTools: The last import or restore of default settings isn’t finished, and the settings files can’t be replaced right now. FinalTools is using default settings and won’t save changes this time. It will finish the next time it starts.",
 );
 
 /// The start notice's sentence for [`Report::ImportRefused`], once whatever the holders.
-pub const IMPORT_REFUSED: Text = Text::new("FinalTools：数据文件夹中的 import.pending 不是本版本能处理的导入记录，已原样保留，设置文件没有被替换。本次运行使用默认设置，不保存任何更改；只要 import.pending 还在，以后启动也会这样。", "FinalTools: import.pending in the data folder is not an import record this version can handle. It was left as it is, and the settings files were not replaced. This session runs on default settings and saves no changes, and so will later ones as long as import.pending is there.");
+pub const IMPORT_REFUSED: Text = Text::new("FinalTools：数据文件夹中的 import.pending 不是本版本能处理的导入记录，已原样保留，设置文件没有被替换。本次运行使用默认设置，不保存任何更改；只要 import.pending 还在，以后启动也会这样。", "FinalTools: The file import.pending in the data folder isn’t an import record this version can use, so it was left unchanged and the settings files weren’t replaced. As long as import.pending is there, FinalTools uses default settings and doesn’t save changes.");
 
 /// The start notice's sentence for [`Report::LimitsNotApplied`]: fixed, since a start cannot tell whether the limits
 /// differed.
 pub const LIMITS_NOT_APPLIED: Text = Text::new(
     "FinalTools：上次导入备份或恢复默认设置时，剪贴板历史的最大条数、保留天数和图片总量上限如果与现在不同，就没有应用，请在设置的「剪贴板历史」页确认。",
-    "FinalTools: if the maximum number of items, the days to keep or the total image limit of clipboard history in the last import or restore differed from the current ones, they were not applied. Check them on the “Clipboard history” page of Settings.",
+    "FinalTools: If the last import or restore changed the maximum number of items, days to keep, or total image limit for the clipboard history, those changes weren’t applied. Check them in Settings › Clipboard History.",
 );
 
 /// The start notice's sentence for [`Report::StartupNotApplied`].
 pub fn startup_not_applied(on: bool) -> String {
-    trf!("FinalTools：上次导入备份或恢复默认设置时的开机启动（{}）可能没有应用，请在设置的「常规」页确认。", "FinalTools: at the last import or restore, starting with Windows ({}) may not have been applied. Check it on the “General” page of Settings.", if on { tr!("开启", "on") } else { tr!("关闭", "off") })
+    trf!("FinalTools：上次导入备份或恢复默认设置时的开机启动（{}）可能没有应用，请在设置的「常规」页确认。", "FinalTools: “Start with Windows” ({}) may not have been applied during the last import or restore. Check it in Settings › General.", if on { tr!("开启", "on") } else { tr!("关闭", "off") })
 }
 
 /// The holder's name in notices.
@@ -62,7 +62,7 @@ pub fn label(h: Holder) -> &'static str {
         Holder::Group(Group::Clipboard) => tr!("剪贴板历史", "Clipboard history"),
         Holder::Group(Group::Actions) => tr!("动作", "Actions"),
         Holder::Group(Group::Preferences) => tr!("个性化", "Personalization"),
-        Holder::UserData => tr!("自添条目、别名、固定与使用历史", "Items added, aliases, pins and usage history"),
+        Holder::UserData => tr!("自添条目、别名、固定与使用历史", "Items added, aliases, pins, and usage history"),
     }
 }
 
@@ -100,10 +100,10 @@ pub fn report_notice(found: &[(Holder, Report)]) -> Option<String> {
         let user = defaults.iter().any(|(h, _)| **h == Holder::UserData);
         let mut clauses = Vec::new();
         if !groups.is_empty() {
-            clauses.push(trf!("{}设置无法读取，已改用默认值，其他设置不受影响", "The settings of {} could not be read and use their defaults now; other settings are not affected", quoted(groups.into_iter())));
+            clauses.push(trf!("{}设置无法读取，已改用默认值，其他设置不受影响", "The settings of {} couldn’t be read, so their defaults are in use. Other settings aren’t affected", quoted(groups.into_iter())));
         }
         if user {
-            clauses.push(trf!("{}无法读取，现在是空的", "{} could not be read and are empty now", quoted([Holder::UserData].iter())));
+            clauses.push(trf!("{}无法读取，现在是空的", "{} couldn’t be read, so they’re empty for now", quoted([Holder::UserData].iter())));
         }
         let names: Vec<&str> = defaults.iter().map(|(_, n)| *n).collect();
         parts.push(trf!("FinalTools：{}。原来的内容仍在数据文件夹中：{}。", "FinalTools: {}. The original contents are still in the data folder: {}.", clauses.join(tr!("；", "; ")), names.join(tr!("、", ", "))));
@@ -117,13 +117,13 @@ pub fn report_notice(found: &[(Holder, Report)]) -> Option<String> {
     let kept: Vec<(&Holder, &str)> = found.iter().filter_map(|(h, r)| if let Report::KeptByImport(name) = r { Some((h, name.as_str())) } else { None }).collect();
     if !kept.is_empty() {
         let names: Vec<&str> = kept.iter().map(|(_, n)| *n).collect();
-        parts.push(trf!("FinalTools：上次导入备份或恢复默认设置时，{}的文件已改名保留为 {}，换上了导入或恢复的内容。", "FinalTools: at the last import or restore, the files of {} were kept as {} and replaced with the imported or restored contents.", quoted(kept.iter().map(|(h, _)| *h)), names.join(tr!("、", ", "))));
+        parts.push(trf!("FinalTools：上次导入备份或恢复默认设置时，{}的文件已改名保留为 {}，换上了导入或恢复的内容。", "FinalTools: During the last import or restore, the files of {} were kept as {} and replaced with the imported or restored contents.", quoted(kept.iter().map(|(h, _)| *h)), names.join(tr!("、", ", "))));
     }
     if !recovered.is_empty() {
         let names: Vec<&str> = recovered.iter().map(|(_, n)| *n).collect();
         parts.push(trf!(
             "FinalTools：{}设置文件启动时无法读取，原来的内容已改名保留为 {}；随后保存的新设置文件已读取并生效。",
-            "FinalTools: the settings files of {} could not be read at start and were kept as {}; the new settings files saved since were read and are in effect.",
+            "FinalTools: The settings files of {} couldn’t be read when FinalTools started, so they were kept as {}. The new settings files saved since then are in effect.",
             quoted(recovered.iter().map(|(h, _)| *h)),
             names.join(tr!("、", ", "))
         ));
@@ -138,13 +138,13 @@ pub fn kept_notice(h: Holder, kept: &str, unread: bool, saved: bool) -> String {
     let l = label(h);
     match h {
         Holder::UserData => {
-            let tail = if saved { tr!("，并保存了当前数据。", " The current data was saved.") } else { tr!("。当前数据暂时没能保存，程序会再试。", " The current data could not be saved for now; FinalTools will try again.") };
-            trf!("FinalTools：「{l}」的文件启动时无法使用，已改名保留为 {kept}{tail}", "FinalTools: the file of “{l}” could not be used at start and was kept as {kept}.{tail}")
+            let tail = if saved { tr!("，并保存了当前数据。", " The current data was saved.") } else { tr!("。当前数据暂时没能保存，程序会再试。", " The current data couldn’t be saved yet. FinalTools will try again.") };
+            trf!("FinalTools：「{l}」的文件启动时无法使用，已改名保留为 {kept}{tail}", "FinalTools: The file of “{l}” couldn’t be used when FinalTools started, so it was kept as {kept}.{tail}")
         }
         Holder::Group(_) => {
-            let why = if unread { tr!("启动时无法读取", "could not be read at start") } else { tr!("的内容无法使用", "can't be used") };
-            let tail = if saved { tr!("，并保存了当前设置。", " The current settings were saved.") } else { tr!("。当前设置暂时没能保存，程序会再试。", " The current settings could not be saved for now; FinalTools will try again.") };
-            trf!("FinalTools：「{l}」设置文件{why}，已改名保留为 {kept}{tail}", "FinalTools: the settings file of “{l}” {why} and was kept as {kept}.{tail}")
+            let why = if unread { tr!("启动时无法读取", "couldn’t be read when FinalTools started") } else { tr!("的内容无法使用", "can’t be used") };
+            let tail = if saved { tr!("，并保存了当前设置。", " The current settings were saved.") } else { tr!("。当前设置暂时没能保存，程序会再试。", " The current settings couldn’t be saved yet. FinalTools will try again.") };
+            trf!("FinalTools：「{l}」设置文件{why}，已改名保留为 {kept}{tail}", "FinalTools: The settings file of “{l}” {why}, so it was kept as {kept}.{tail}")
         }
     }
 }
@@ -260,8 +260,8 @@ mod tests {
         let english = |found: &[(Holder, Report)]| ft_common::lang::with(ft_common::lang::Lang::En, || report_notice(found)).unwrap();
         assert_eq!(
             english(&[(A, d("actions.json.unreadable-1")), (P, d("preferences.json.unreadable-1")), (U, d("userdata.json"))]),
-            "FinalTools: The settings of “Actions”, “Personalization” could not be read and use their defaults now; other settings are not affected; \
-             “Items added, aliases, pins and usage history” could not be read and are empty now. The original contents are still in the data folder: \
+            "FinalTools: The settings of “Actions”, “Personalization” couldn’t be read, so their defaults are in use. Other settings aren’t affected; \
+             “Items added, aliases, pins, and usage history” couldn’t be read, so they’re empty for now. The original contents are still in the data folder: \
              actions.json.unreadable-1, preferences.json.unreadable-1, userdata.json."
         );
         let both = report_notice(&[(L, Report::Recovered("settings.json.unreadable-1".into())), (C, d("clipboard.json.unreadable-1"))]).unwrap();

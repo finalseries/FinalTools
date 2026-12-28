@@ -883,7 +883,7 @@ mod tests {
         u.checked(T0, CheckOutcome::None);
         u.saved(false);
         assert_eq!(u.status(T0).line, format!("{}{}", text::RECORD_NOT_SAVED, text::up_to_date(0)));
-        assert_eq!(with(Lang::En, || u.status(T0).line), "The update status could not be written to a file. You have the latest version (checked just now).");
+        assert_eq!(with(Lang::En, || u.status(T0).line), "The update status couldn’t be saved. FinalTools is up to date (checked just now).");
         u.saved(true);
         assert_eq!(u.status(T0).line, text::up_to_date(0));
     }
@@ -962,7 +962,7 @@ mod tests {
         for attempt in 1..MAX_DOWNLOAD_ATTEMPTS {
             assert_eq!(u.downloaded(T0 + t, Err(DownloadFailure::Fetch)), vec![Step::Refresh], "attempt {attempt}");
             assert_eq!(u.status(T0 + t).line, format!("{}发现新版本 0.1.1。将在后台自动下载。", text::DOWNLOAD_FAILED));
-            assert_eq!(with(Lang::En, || u.status(T0 + t).line), "The update could not be downloaded. Version 0.1.1 is available. It will be downloaded in the background.");
+            assert_eq!(with(Lang::En, || u.status(T0 + t).line), "The update couldn’t be downloaded. Version 0.1.1 is available. It will be downloaded in the background.");
             assert!(run(&mut u, t + 60, t + HOUR - 60).is_empty(), "attempt {attempt}: no download for an hour");
             t += HOUR;
             assert_eq!(u.tick(T0 + t, t), vec![Step::Download(release("0.1.1"))], "attempt {attempt}");

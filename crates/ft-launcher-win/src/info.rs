@@ -251,7 +251,7 @@ fn create(facts: &WindowFacts, origin: Option<HWND>, look: Look) -> Option<(HWND
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT,
             &HSTRING::from(CLASS),
-            ft_common::wtr!("窗口信息", "Window info"),
+            ft_common::wtr!("窗口信息", "Window Info"),
             WS_POPUP | WS_BORDER | WS_CLIPCHILDREN,
             look.x,
             y,

@@ -372,7 +372,7 @@ impl Panel {
 
 /// What the component of a later host has in its place.
 pub(super) fn unknown(look: &Look) -> AnyElement {
-    div().text_size(px(SMALL_FONT)).line_height(px(SMALL_LINE)).text_color(look.t.secondary).child(SharedString::from(tr!("这一部分要用更新版本的 FinalTools 才能显示", "This part needs a newer version of FinalTools to be shown"))).into_any_element()
+    div().text_size(px(SMALL_FONT)).line_height(px(SMALL_LINE)).text_color(look.t.secondary).child(SharedString::from(tr!("这一部分要用更新版本的 FinalTools 才能显示", "To see this part, update FinalTools"))).into_any_element()
 }
 
 /// Spans as one text; a press on a link is told with its address. `fades`: from which byte on only so much is seen.

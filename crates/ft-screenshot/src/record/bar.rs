@@ -100,7 +100,7 @@ fn switches(sounds: &[(Source, Switch)]) -> impl Iterator<Item = Item> + '_ {
 }
 
 pub fn rough() -> &'static str {
-    tr!("画面可能不流畅", "May not look smooth")
+    tr!("画面可能不流畅", "May not be smooth")
 }
 
 fn cancel(escape: bool) -> Item {
@@ -147,7 +147,7 @@ impl Look {
 
     /// `microphone` is whether it will hear the user: that is always said (SC-REQ-1116).
     pub fn counting(seconds: u64, microphone: bool, escape: bool) -> Self {
-        let text = trf!("{seconds} 秒后开始", "Starts in {seconds} s");
+        let text = trf!("{seconds} 秒后开始", "Starts in {seconds} sec");
         Self {
             note: microphone.then(|| tr!("麦克风已打开", "The microphone is on")),
             ..Self::plain(text, vec![cancel(escape)])
@@ -199,8 +199,8 @@ impl Look {
 
     pub fn told(text: String) -> Self {
         let items = vec![
-            item(Button::Play, tr!("打开视频", "Open video")),
-            item(Button::Folder, tr!("在文件夹中显示", "Show in folder")),
+            item(Button::Play, tr!("打开视频", "Open Video")),
+            item(Button::Folder, tr!("在文件夹中显示", "Show in Folder")),
             item(Button::Close, tr!("关闭", "Close")),
         ];
         Self::plain(text, items)

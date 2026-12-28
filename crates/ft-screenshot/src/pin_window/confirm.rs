@@ -105,7 +105,7 @@ fn title(count: u32) -> String {
 fn detail() -> String {
     tr!(
         "关闭后不能恢复，没有保存的修改会丢失",
-        "They cannot be brought back. Unsaved changes are lost."
+        "This can’t be undone. Unsaved changes are lost."
     )
     .to_owned()
 }
@@ -113,7 +113,7 @@ fn detail() -> String {
 fn yes(count: u32) -> String {
     match count {
         1 => tr!("关闭", "Close"),
-        _ => tr!("全部关闭", "Close all"),
+        _ => tr!("全部关闭", "Close All"),
     }
     .to_owned()
 }
@@ -144,7 +144,7 @@ impl Confirm {
             let h = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 CLASS,
-                wtr!("关闭所有贴图", "Close all pins"),
+                wtr!("关闭所有贴图", "Close All Pins"),
                 WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN,
                 middle.0,
                 middle.1,
@@ -157,7 +157,7 @@ impl Confirm {
             )
             .map_err(oom)?;
             let window = Window(h);
-            keep(h, || tr!("关闭所有贴图", "Close all pins").to_owned());
+            keep(h, || tr!("关闭所有贴图", "Close All Pins").to_owned());
             // Not before Windows 11, where it is a plain rectangle.
             // https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute
             let (dark, round) = (BOOL::from(true), DWMWCP_ROUND);
@@ -488,4 +488,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         _ => return crate::session_message(h, m, w, l),
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::annotate_win::gdi_text;
+    use ft_common::lang::{with, Lang};
+
+    #[test]
+    fn the_question_has_room_on_its_line() {
+        for lang in [Lang::Zh, Lang::En] {
+            let texts = with(lang, || [(title(99), 17, true), (detail(), 13, false)]);
+            for (text, size, bold) in texts {
+                // Three times the size, so rounding does not count.
+                let mask = gdi_text::label(&text, 3 * size, bold).unwrap();
+                let room = 3 * (SIZE.0 - 2 * SIDE);
+                assert!(mask.width as i32 <= room, "{text}: {}", mask.width);
+            }
+        }
+    }
 }

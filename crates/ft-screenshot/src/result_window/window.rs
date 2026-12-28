@@ -253,7 +253,7 @@ impl ResultWindow {
             let frame = CreateWindowExW(
                 WS_EX_APPWINDOW,
                 CLASS,
-                wtr!("文字识别结果", "Recognized text"),
+                wtr!("文字识别结果", "Recognized Text"),
                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 at.left,
                 at.top,
@@ -266,7 +266,7 @@ impl ResultWindow {
             )
             .map_err(oom)?;
             let window = Window(frame);
-            keep(frame, || tr!("文字识别结果", "Recognized text").to_owned());
+            keep(frame, || tr!("文字识别结果", "Recognized Text").to_owned());
             Class::double_clicks(frame);
             crate::platform::set_icon(frame);
             let child = |ex, class, label, style: WINDOW_STYLE, id: usize| {
@@ -292,11 +292,11 @@ impl ResultWindow {
             let label = child(
                 plain,
                 w!("STATIC"),
-                wtr!("识别出的文字", "Recognized text"),
+                wtr!("识别出的文字", "Recognized Text"),
                 Default::default(),
                 0,
             )?;
-            keep(label, || tr!("识别出的文字", "Recognized text").to_owned());
+            keep(label, || tr!("识别出的文字", "Recognized Text").to_owned());
             let style = WS_VSCROLL
                 | WS_TABSTOP
                 | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32);
@@ -848,7 +848,7 @@ impl State {
             (wtr!("粘贴(&P)\tCtrl+V", "&Paste\tCtrl+V"), paste),
             (wtr!("删除(&D)\tDel", "&Delete\tDel"), selected),
             (PCWSTR::null(), false),
-            (wtr!("全选(&A)\tCtrl+A", "Select &all\tCtrl+A"), text),
+            (wtr!("全选(&A)\tCtrl+A", "Select &All\tCtrl+A"), text),
         ];
         let mut at = POINT {
             x: l.0 as i16 as i32,

@@ -229,7 +229,7 @@ impl NotesView {
                     }),
             )
             .child(
-                pill("ft-notes-new", tr!("新建笔记", "New note"), t, self.tell(Event::Create))
+                pill("ft-notes-new", tr!("新建笔记", "New Note"), t, self.tell(Event::Create))
                     .occlude()
                     .mx(px(bar::GAP)),
             )
@@ -316,7 +316,7 @@ impl NotesView {
                     .text_color(t.secondary)
                     .hover(move |s| glass::lit(s, &t, t.hover))
                     .child(glyph(ADD, 10.0))
-                    .child(tr!("新建文件夹", "New folder"));
+                    .child(tr!("新建文件夹", "New Folder"));
                 div().flex_none().p(px(8.0)).flex().child(new)
             }))
     }
@@ -556,8 +556,8 @@ impl NotesView {
         let pane = div().flex_1().min_w_0().h_full().flex().flex_col();
         if scene.shown.is_none() {
             // REQ-1101.
-            let nothing = div().text_color(t.secondary).child(tr!("还没有打开笔记", "No note is open"));
-            let new = pill("ft-notes-first", tr!("新建笔记", "New note"), t, self.tell(Event::Create));
+            let nothing = div().text_color(t.secondary).child(tr!("还没有打开笔记", "No Note Selected"));
+            let new = pill("ft-notes-first", tr!("新建笔记", "New Note"), t, self.tell(Event::Create));
             return pane
                 .items_center()
                 .justify_center()
@@ -647,7 +647,7 @@ impl NotesView {
             )
             .child(choice(
                 "ft-note-picture",
-                tr!("图片", "Picture"),
+                tr!("图片", "Image"),
                 false,
                 t,
                 self.tell(Event::AddPictures),
@@ -661,7 +661,7 @@ impl NotesView {
     fn trash_tools(&self, scene: &Scene, t: &Theme) -> impl IntoElement {
         let left = scene.shown.and_then(|id| self.host.row(id));
         let left = left.map_or(String::new(), |row| {
-            trf!("{}，到期永久删除；不能编辑", "{}, then permanently deleted; can't be edited", row.time)
+            trf!("{}，到期永久删除；不能编辑", "{}, then permanently deleted. You can’t edit it here", row.time)
         });
         div()
             .flex_none()
@@ -680,7 +680,7 @@ impl NotesView {
             ))
             .child(pill(
                 "ft-note-gone",
-                tr!("永久删除", "Delete permanently"),
+                tr!("永久删除", "Delete Permanently"),
                 t,
                 self.tell(Event::DeleteForGood),
             ))

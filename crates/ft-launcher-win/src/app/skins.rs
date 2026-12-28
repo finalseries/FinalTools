@@ -61,10 +61,10 @@ impl Why {
     fn text(&self, id: &SkinId) -> String {
         let id = id.as_str();
         match self {
-            Why::Gone => trf!("找不到外观主题「{}」，已改用默认外观。", "The appearance theme “{}” wasn't found, so the default one is used.", id),
-            Why::Newer => trf!("外观主题「{}」需要更新的 FinalTools，已改用默认外观。", "The appearance theme “{}” needs a newer FinalTools, so the default one is used.", id),
-            Why::Broken(_) => trf!("外观主题「{}」已损坏，已改用默认外观。", "The appearance theme “{}” is damaged, so the default one is used.", id),
-            Why::Unread(_) => trf!("外观主题「{}」暂时无法读取，先使用默认外观。", "The appearance theme “{}” can't be read right now, so the default one is used for now.", id),
+            Why::Gone => trf!("找不到外观主题「{}」，已改用默认外观。", "The theme “{}” couldn’t be found, so the default theme is in use.", id),
+            Why::Newer => trf!("外观主题「{}」需要更新的 FinalTools，已改用默认外观。", "The theme “{}” requires a newer version of FinalTools, so the default theme is in use.", id),
+            Why::Broken(_) => trf!("外观主题「{}」已损坏，已改用默认外观。", "The theme “{}” is damaged, so the default theme is in use.", id),
+            Why::Unread(_) => trf!("外观主题「{}」暂时无法读取，先使用默认外观。", "The theme “{}” can’t be read right now, so the default theme is in use for now.", id),
         }
     }
 }
