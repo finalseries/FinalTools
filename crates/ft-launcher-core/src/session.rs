@@ -155,6 +155,12 @@ struct NotesFound {
     notes: Vec<NoteRow>,
 }
 
+impl NotesFound {
+    fn rows(&self) -> Vec<NoteRow> {
+        self.notes.iter().take(MAX_NOTES).cloned().collect()
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Source {
     Builtin(Named),
@@ -414,6 +420,22 @@ impl View {
     fn push_notes(&mut self, notes: Vec<NoteRow>) {
         self.lines.extend((0..notes.len()).map(|n| Line::Note(self.notes.len() + n)));
         self.notes.extend(notes);
+    }
+
+    /// REQ-301 puts only web searches and Save as Note after the notes. Walk back over
+    /// those actions so the number of ranked results doesn't affect this update.
+    fn replace_notes(&mut self, notes: Vec<NoteRow>) {
+        let mut end = self.lines.len();
+        while let Some(Line::Action(i)) = self.lines[..end].last() {
+            if !matches!(self.actions[*i].section, Section::WebSearch | Section::SaveNote) {
+                break;
+            }
+            end -= 1;
+        }
+        self.lines.splice(end - self.notes.len()..end, (0..notes.len()).map(Line::Note));
+        self.notes = notes;
+        self.named = false; // A resize can set this pin layout flag even without pins.
+        self.reset_selection();
     }
 
     /// Every pick in display order, with its line.
@@ -1563,11 +1585,21 @@ impl Session {
             }
             Event::NotesFound { text, notes } => {
                 let shown = !notes.is_empty() || !self.view.notes.is_empty();
-                self.notes = Some(NotesFound { text, notes });
+                let found = NotesFound { text, notes };
+                // Check before caching the reply. A wanted query is visible and rebuilt on
+                // summon or edits. NotesChanged leaves only the note section out of date.
+                // With an entry present, changing notes cannot add or remove NoMatch.
+                let entries = !self.view.rows.is_empty() && self.view.one_per_line();
+                let update = (shown && entries && self.notes_wanted() == Some(&found.text)).then(|| found.rows());
+                self.notes = Some(found);
                 if self.visible && shown {
                     // The first pick stays the selected one (REQ-67), whichever it is now; one that the person went to stays.
                     let kept = self.view.selected.filter(|n| *n > 0).and_then(|n| self.pick_id(n));
-                    self.rebuild_view();
+                    if let Some(notes) = update {
+                        self.view.replace_notes(notes);
+                    } else {
+                        self.rebuild_view();
+                    }
                     if let Some(n) = kept.and_then(|id| self.find_pick(&id)) {
                         self.view.selected = Some(n);
                     }
@@ -2729,7 +2761,7 @@ impl Session {
                 }
                 // 03's REQ-301: the recognized actions, the notes, the web searches and save as note, on the typed text.
                 let mut notes = match &self.notes {
-                    Some(found) if found.text == self.text && self.shows_notes() => found.notes.iter().take(MAX_NOTES).cloned().collect(),
+                    Some(found) if found.text == self.text && self.shows_notes() => found.rows(),
                     _ => Vec::new(),
                 };
                 for c in after {
@@ -3125,6 +3157,103 @@ mod tests {
         assert_eq!(v.top, 1);
         v.scroll(-1, 1);
         assert_eq!((v.top, v.selected), (1, Some(0)));
+    }
+
+    // Compare the entire view and effects with receiving the same answer by rebuilding.
+    fn check_notes(s: &mut Session, text: &str, ids: &[u8]) {
+        let notes = ids.iter().map(|&id| NoteRow {
+            note: [id; 16], name: text.into(), text: id.to_string(), name_marks: vec![0], text_marks: vec![],
+        }).collect();
+        let before = s.view.clone();
+        let kept = before.selected.filter(|n| *n > 0).and_then(|n| s.pick_id(n));
+        let effects = s.handle(1, Event::NotesFound { text: text.into(), notes });
+        if !s.visible || (ids.is_empty() && before.notes.is_empty()) {
+            assert!(effects.is_empty());
+            assert_eq!(s.view, before);
+            return;
+        }
+        assert_eq!(effects, [Effect::Redraw]);
+        let actual = std::mem::take(&mut s.view);
+        s.rebuild_view();
+        if let Some(n) = kept.and_then(|id| s.find_pick(&id)) {
+            s.view.selected = Some(n);
+        }
+        s.view.reveal(s.visible_lines());
+        assert_eq!(actual, s.view);
+        s.view = actual;
+    }
+
+    #[test]
+    fn notes_match_rebuilding_between_actions_and_keep_the_selected_pick() {
+        let mut s = catalog_session(&[r"C:\one.xlsx"]);
+        const URL: &str = "https://example.invalid";
+        let key = EntryKey::for_user_item(r"C:\one.xlsx");
+        s.handle(0, Event::Command(Command::SetAliases(key, vec![URL.into()])));
+        s.handle(0, Event::ActionSettingsChanged(ActionSettings::default()));
+        s.replace_extensions([Extension { key: plugin_key("lead"), display: URL.into(), aliases: &[], glyph: 'T', leads: &[URL] }], None);
+        s.handle(0, Event::Hotkey { focused: false, at: AT });
+        s.handle(1, Event::TextChanged(URL.into()));
+        assert_eq!(s.view.rows.len(), 1);
+        assert!(s.view.first_is_settled);
+        for section in [Section::Recognized, Section::WebSearch, Section::SaveNote] {
+            assert!(s.view.actions.iter().any(|a| a.section == section));
+        }
+        s.handle(1, Event::PinLookChanged(PinLook::Focus));
+        s.handle(1, Event::MonitorsChanged(s.monitors.clone()));
+        s.set_reserved_lines(s.session_lines() - 2);
+        s.handle(1, Event::Key { key: Key::Up, composing: false });
+        check_notes(&mut s, URL, &[1, 2, 3, 4]);
+        assert_eq!(s.view.notes.len(), MAX_NOTES);
+        assert_eq!(s.view.selected, Some(s.view.pick_count() - 1));
+        let at = s.find_pick(&PickId::Note([2; 16])).unwrap();
+        s.handle(1, Event::RowMenu(at));
+        s.handle(1, Event::NotesChanged);
+        check_notes(&mut s, URL, &[2, 1]);
+        assert_eq!(s.view.selected, Some(at - 1));
+        s.handle(1, Event::NotesChanged);
+        check_notes(&mut s, URL, &[]);
+        assert_eq!((s.view.selected, s.view.top), (Some(0), 0));
+    }
+
+    #[test]
+    fn notes_match_rebuilding_across_stale_hidden_and_empty_results() {
+        let mut s = catalog_session(&[r"C:\one.xlsx", r"C:\two.xlsx"]);
+        s.handle(0, Event::Hotkey { focused: false, at: AT });
+        s.handle(1, Event::TextChanged("xlsx".into()));
+        check_notes(&mut s, "xlsx", &[1]);
+        check_notes(&mut s, "old", &[2]);
+        assert_eq!(s.notes_wanted(), Some("xlsx"));
+        check_notes(&mut s, "xlsx", &[3]);
+        s.handle(1, Event::Deactivated);
+        s.handle(1, Event::TextChanged("one".into()));
+        check_notes(&mut s, "one", &[4]);
+        s.handle(1, Event::Hotkey { focused: false, at: AT });
+        assert_eq!(s.view.rows.len(), 1);
+        s.handle(1, Event::NotesChanged);
+        check_notes(&mut s, "one", &[5]);
+        s.handle(1, Event::TextChanged("absent".into()));
+        check_notes(&mut s, "absent", &[6]);
+        s.handle(1, Event::NotesChanged);
+        check_notes(&mut s, "absent", &[]);
+        assert_eq!(s.view.selected, None);
+        check_notes(&mut s, "absent", &[]);
+    }
+
+    #[test]
+    fn notes_do_not_reuse_hidden_results_under_a_confirmation() {
+        let mut s = catalog_session(&[r"C:\one.xlsx", r"C:\two.xlsx"]);
+        s.handle(0, Event::ActionSettingsChanged(ActionSettings::default()));
+        s.handle(0, Event::Hotkey { focused: false, at: AT });
+        s.handle(1, Event::TextChanged("xlsx".into()));
+        s.handle(1, Event::Deactivated);
+        s.handle(1, Event::TextChanged("two".into()));
+        let key = EntryKey::for_named(Named::ClearUsageHistory);
+        s.handle(1, Event::CommandHotkey { key, hotkey: s.settings.hotkey, at: AT });
+        assert!(s.confirm_only());
+        assert_eq!(s.view.rows.len(), 2);
+        check_notes(&mut s, "two", &[1]);
+        assert_eq!(s.view.rows.len(), 1);
+        assert!(s.view.notes.is_empty());
     }
 
     // Compare the complete view with the old refresh, including the second selection for a hand pin.
