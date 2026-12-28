@@ -819,7 +819,7 @@ pub(super) fn bar() -> Option<Program> {
                 let (here, all) = match file {
                     Has::Nothing => (0, r.size),
                     Has::Part => (so_far(r), r.size),
-                    Has::All => (0, 0),
+                    Has::All => (r.size, r.size),
                 };
                 Program::Offer { version: r.version.to_string(), here, all }
             }

@@ -96,6 +96,8 @@ thread_local! {
     static RING: RefCell<Option<Ring>> = const { RefCell::new(None) };
     /// The bytes of the plug-ins this press has brought in: the ring goes on from there with the program's.
     static BEFORE: Cell<u64> = const { Cell::new(0) };
+    /// The program's file was still to come, at least in part, when the button was pressed: then the ring counts it.
+    static COUNTS: Cell<bool> = const { Cell::new(false) };
     /// Where the pointer was when the window came up by itself.
     static CAME_UP: Cell<Option<POINT>> = const { Cell::new(None) };
 }
@@ -105,7 +107,7 @@ thread_local! {
 pub(super) enum Program {
     /// A check is under way.
     Checking,
-    /// `all` is what there is to fetch, and `here` what has come of it unasked.
+    /// `all` is the size of its file, and `here` what has come of it unasked.
     Offer { version: String, here: u64, all: u64 },
     Fetching { here: u64, all: u64 },
     Restarting,
@@ -127,7 +129,7 @@ fn share(here: u64, all: u64) -> Option<f32> {
     Some(here as f32 / all.max(1) as f32)
 }
 
-/// What the bar shows of these. `both`: the program comes after the plug-ins that are under way; `before`: the bytes that
+/// What the bar shows of these. `both`: the program's file counts with the plug-ins that are under way; `before`: the bytes that
 /// came before the program's.
 fn mark_of(program: Option<Program>, plugins: usize, under: Option<Plugins>, both: bool, before: u64) -> Option<Renewal> {
     Some(match (program, under) {
@@ -165,7 +167,7 @@ impl Now {
     }
 
     fn mark(&self) -> Option<Renewal> {
-        let both = ASKED.get() == Some(Asked::Plugins) && agreed(self.program.as_ref());
+        let both = ASKED.get() == Some(Asked::Plugins) && COUNTS.get() && agreed(self.program.as_ref());
         let mark = mark_of(self.program.clone(), self.plugins.len(), plugins::under_way(), both, BEFORE.get());
         mark.filter(|m| !(matches!(m, Renewal::Offer { .. }) && self.stepping))
     }
@@ -330,6 +332,7 @@ pub(super) fn pressed(asks: u64) {
         return gui::refresh();
     };
     let plugins = named.plugins.clone();
+    COUNTS.set(matches!(now.program, Some(Program::Offer { here, all, .. }) if here < all));
     AGREED.with(|a| *a.borrow_mut() = named);
     FAILURE.with(|f| *f.borrow_mut() = None);
     ring_gone();
@@ -662,6 +665,10 @@ mod tests {
         play(Some(Played { now: program(9), then: Some(Program::Restarting), ..Played::default() }));
         pressed(drawn);
         assert_eq!((play(None).unwrap().installs, ASKED.take()), (1, Some(Asked::Program)), "a press on what the bar offers");
+        assert!(COUNTS.get(), "its file is still to come");
+        play(Some(Played { now: Some(Program::Offer { version: "0.14.0".into(), here: 9, all: 9 }), then: Some(Program::Restarting), ..Played::default() }));
+        pressed(drawn);
+        assert_eq!((play(None).unwrap().installs, ASKED.take(), COUNTS.get()), (1, Some(Asked::Program), false));
     }
 
     #[test]
@@ -721,10 +728,11 @@ mod tests {
         let half = Some(Plugins { count: 2, here: 50, all: 100 });
         assert_eq!(mark_of(None, 0, half, true, 0), under("更新 2 个插件", Some(0.5)));
         assert_eq!(mark_of(program(300), 0, half, true, 0), under("更新 2 个插件", Some(0.125)), "the program is still to come");
-        assert_eq!(mark_of(program(0), 0, half, true, 0), under("更新 2 个插件", Some(0.5)), "its file is here already");
+        let whole = Some(Program::Offer { version: "0.14.0".into(), here: 300, all: 300 });
+        assert_eq!(mark_of(whole, 0, half, true, 0), under("更新 2 个插件", Some(0.875)), "it came while the plug-ins do");
         let comes = Some(Program::Offer { version: "0.14.0".into(), here: 250, all: 300 });
         assert_eq!(mark_of(comes, 0, half, true, 0), under("更新 2 个插件", Some(0.75)), "as much of it as has come unasked");
-        assert_eq!(mark_of(program(300), 0, half, false, 0), under("更新 2 个插件", Some(0.5)), "pressed on the page: the program does not follow");
+        assert_eq!(mark_of(program(300), 0, half, false, 0), under("更新 2 个插件", Some(0.5)), "pressed on the page, or its file was here before: it does not count");
         let fetching = |here| Some(Program::Fetching { here, all: 300 });
         assert_eq!(mark_of(fetching(0), 1, None, false, 100), under("下载更新", Some(0.25)), "it goes on from there");
         assert_eq!(mark_of(fetching(300), 1, None, false, 100), under("下载更新", Some(1.0)));

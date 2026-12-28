@@ -19,9 +19,9 @@ pub(super) struct Ahead {
     /// What no thread has begun, and what is here.
     state: Mutex<(VecDeque<Entry>, HashMap<String, Fetched>)>,
     came: Condvar,
-    /// Bytes: of the packages that are here, and of those on their way.
+    /// The bytes that have come, and those of all packages: of one that failed, only what had come of it.
     here: AtomicU64,
-    all: u64,
+    all: AtomicU64,
     stop: AtomicBool,
     /// No thread could start: each step fetches its own.
     alone: AtomicBool,
@@ -40,8 +40,8 @@ impl Ahead {
         };
         let get = |url: &str, limit: usize| counted_get(url, &self.agent, limit, &self.releases, &self.stop, &count);
         let result = fetch_package(&get, entry).map(Box::new);
-        // One that did not come is over too.
-        self.here.fetch_add(entry.size.saturating_sub(mine.load(Ordering::SeqCst)), Ordering::SeqCst);
+        // The rest of one that failed is not waited for any more.
+        self.all.fetch_sub(entry.size.saturating_sub(mine.load(Ordering::SeqCst)), Ordering::SeqCst);
         result
     }
 
@@ -116,7 +116,8 @@ impl Together {
     /// How many they are, and how much of all their packages is here.
     pub(super) fn under_way(&self) -> Option<renew::Plugins> {
         let ahead = self.ahead.as_ref().filter(|_| self.of > 0)?;
-        Some(renew::Plugins { count: self.of, here: ahead.here.load(Ordering::SeqCst).min(ahead.all), all: ahead.all })
+        let all = ahead.all.load(Ordering::SeqCst);
+        Some(renew::Plugins { count: self.of, here: ahead.here.load(Ordering::SeqCst).min(all), all })
     }
 
     /// Where the package of `entry` comes from, when it is the one of them whose turn it is.
@@ -154,7 +155,7 @@ impl Together {
             state: Mutex::new((self.left.clone(), HashMap::new())),
             came: Condvar::new(),
             here: AtomicU64::new(0),
-            all: self.left.iter().map(|e| e.size).sum(),
+            all: AtomicU64::new(self.left.iter().map(|e| e.size).sum()),
             stop: AtomicBool::new(false),
             alone: AtomicBool::new(false),
         });
@@ -266,7 +267,7 @@ fn next(l: &mut Live) -> Option<(String, Version)> {
     l.together.threads = all.still_run();
     l.outcome = Some(LastStep { plugin: None, ok: all.failed.is_empty(), text: text::updated_all(&all.done, &all.failed, &all.apart) });
     let failed = (!all.failed.is_empty()).then(|| text::updated_all(&[], &all.failed, &[]));
-    l.together.ended = Some(Ended { done: all.done, bytes: all.ahead.as_ref().map_or(0, |a| a.all), failed });
+    l.together.ended = Some(Ended { done: all.done, bytes: all.ahead.as_ref().map_or(0, |a| a.all.load(Ordering::SeqCst)), failed });
     None
 }
 
@@ -406,6 +407,7 @@ mod tests {
         drop(held);
         threads.into_iter().for_each(|w| w.join().unwrap());
         assert_eq!(ahead.state().0.len(), 2, "those nobody had begun are left");
+        assert_eq!((ahead.here.load(Ordering::SeqCst), ahead.all.load(Ordering::SeqCst)), (0, 8), "one that failed counts with what had come of it: nothing");
         over(&data);
     }
 
