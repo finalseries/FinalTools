@@ -429,8 +429,9 @@ impl Render for StripWindow {
         let sung = tree.lines.partition_point(|l| l.at <= at);
         let glide = sung.checked_sub(1).map(|k| {
             let to = tree.lines.get(sung).map_or(tree.progress.map_or(0, |p| p.of), |l| l.at);
-            let moves = tree.progress.is_some_and(|p| p.moves) && self.slides.held("").is_none();
-            self.follows.glide((tree.lines[k].at, to), at, moves, still, now)
+            let held = self.slides.held("").is_some();
+            let moves = !held && tree.progress.is_some_and(|p| p.moves);
+            self.follows.glide((tree.lines[k].at, to), at, held, moves, still, now)
         });
         let (mut quiet, mut words) = (None, None);
         if legacy && strip.quiet {

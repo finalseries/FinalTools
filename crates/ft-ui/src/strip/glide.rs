@@ -49,19 +49,24 @@ impl Glide {
 pub(super) struct Follows {
     from: u32,
     pub gone: f32,
+    /// How long it was there by the plug-in's clock.
+    told: f32,
     seen: Option<Instant>,
     /// It went on since then.
     moves: bool,
 }
 
 impl Follows {
-    /// The line is there from `from` until `to`, and it is `at`.
-    pub fn glide(&mut self, (from, to): (u32, u32), at: u32, moves: bool, still: bool, now: Instant) -> Glide {
+    /// The line is there from `from` until `to`, and it is `at`, where the person may hold it.
+    pub fn glide(&mut self, (from, to): (u32, u32), at: u32, held: bool, moves: bool, still: bool, now: Instant) -> Glide {
         let told = at.saturating_sub(from) as f32;
         let since = self.seen.filter(|_| self.moves).map_or(0., |then| now.saturating_duration_since(then).as_secs_f32() * 1_000.);
         let gone = self.gone + since;
-        self.gone = if self.seen.is_some() && self.from == from && moves && (gone - told).abs() < SLACK { gone } else { told };
-        (self.from, self.seen, self.moves) = (from, Some(now), moves);
+        // With a pause it stays where it is, and what comes after that is a seek.
+        let sought = held || !moves && !self.moves && told != self.told;
+        let goes_on = self.seen.is_some() && self.from == from && !sought && (gone - told).abs() < SLACK;
+        self.gone = if goes_on { gone } else { told };
+        (self.from, self.told, self.seen, self.moves) = (from, told, Some(now), moves);
         Glide { gone: self.gone, lasts: to.saturating_sub(from) as f32, moves, still }
     }
 }
@@ -138,15 +143,17 @@ mod tests {
     fn it_does_not_jump_with_the_clock_but_follows_a_seek() {
         let start = Instant::now();
         let mut follows = Follows::default();
-        let mut gone = |line, at, moves, ms| follows.glide(line, at, moves, false, start + Duration::from_millis(ms)).gone.round();
+        let mut gone = |line, at, moves, ms| follows.glide(line, at, false, moves, false, start + Duration::from_millis(ms)).gone.round();
         let line = (1_000, 5_000);
         assert_eq!(gone(line, 1_000, true, 0), 0.);
         assert_eq!(gone(line, 1_700, true, 1_000), 1_000., "the plug-in is a little behind");
-        assert_eq!(gone(line, 2_300, false, 1_500), 1_300., "a pause");
-        assert_eq!(gone(line, 2_700, false, 1_600), 1_700., "it is dragged a little");
+        assert_eq!(gone(line, 2_200, false, 1_500), 1_500., "a pause does not take it back");
+        assert_eq!(gone(line, 2_200, false, 1_550), 1_500., "nor does another frame");
+        assert_eq!(gone(line, 2_700, false, 1_600), 1_700., "a short seek with the pause");
         assert_eq!(gone(line, 2_700, true, 9_000), 1_700., "it was not sung meanwhile");
         assert_eq!(gone(line, 4_000, true, 9_100), 3_000., "a seek");
         assert_eq!(gone((5_000, 9_000), 5_020, true, 10_100), 20., "the next line");
+        assert_eq!(follows.glide((5_000, 9_000), 5_300, true, false, false, start + Duration::from_millis(10_150)).gone, 300., "held");
     }
 
     #[test]
