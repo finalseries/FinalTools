@@ -714,6 +714,56 @@ impl AnnotateSession {
         true
     }
 
+    /// All layers go in one step, which can be undone. False without any.
+    pub fn clear(&mut self) -> bool {
+        self.commit_text_edit();
+        self.cancel_drag();
+        self.deselect();
+        if self.layers.is_empty() {
+            return false;
+        }
+        self.apply(Edit::Clear(self.layers.clone()));
+        true
+    }
+
+    /// What can be seen at the moment, in paint order: also the mark or the
+    /// layer that follows the pointer, and the text that is being typed.
+    pub fn seen(&self) -> Vec<Mark> {
+        let mut marks = self.layers.clone();
+        if let Some((at, mark)) = self.adjusting() {
+            marks[at] = mark.clone();
+        }
+        if let Some(Draft::Shape(mark)) = self.draft() {
+            marks.push(mark.clone());
+        }
+        if let Some(edit) = self.text_editor().filter(|e| e.has_nonempty_text()) {
+            marks.push(Mark::Text {
+                origin: edit.origin,
+                text: edit.text().to_owned(),
+                color: edit.color,
+                font_px: edit.font_px,
+            });
+        }
+        marks
+    }
+
+    /// The wheel over the picture: that many sizes up, or down. False where
+    /// there is nothing with a size.
+    pub fn turn_size(&mut self, steps: i32) -> bool {
+        let still = !self.dragging() && self.text_editor.is_none();
+        let Some(style) = self.style().filter(|_| still) else {
+            return false;
+        };
+        let least = if style.mask {
+            Thickness::MEDIUM
+        } else {
+            Thickness::MIN
+        };
+        let size = Thickness::clamped(i32::from(u8::from(style.size)) + steps);
+        self.set_size(size.max(least));
+        true
+    }
+
     pub fn can_reorder(&self, up: bool) -> bool {
         self.selected.is_some_and(|at| {
             if up {

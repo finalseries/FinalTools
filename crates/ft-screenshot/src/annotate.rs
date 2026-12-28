@@ -6,6 +6,7 @@ use ft_shot_core::{
 use std::fmt;
 
 mod glyph;
+pub mod live;
 mod mask;
 mod shapes;
 #[cfg(test)]

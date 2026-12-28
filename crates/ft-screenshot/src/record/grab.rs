@@ -1,7 +1,8 @@
-//! What is on the screen now, with the pointer in it. The system hands over
-//! each new picture of a monitor, without a border around it. Where it does
-//! not, the region is read as a screenshot is.
+//! What is on the screen now, with what goes over it and the pointer in it. The
+//! system hands over each new picture of a monitor, without a border around it.
+//! Where it does not, the region is read as a screenshot is.
 // https://learn.microsoft.com/windows/win32/direct3ddxgi/desktop-dup-api
+use super::over::Layers;
 use crate::{capture, platform};
 use ft_shot_core::{
     notice::Notice,
@@ -45,10 +46,13 @@ const ATTEMPTS: u32 = 10;
 pub struct Monitor {
     region: DesktopRect,
     way: Way,
-    /// Without the pointer.
+    layers: Layers,
+    /// Without the pointer and what goes over it.
     clean: Vec<u8>,
     picture: Vec<u8>,
     pointer: Pointer,
+    /// Something is not in the picture yet.
+    fresh: bool,
 }
 
 enum Way {
@@ -69,9 +73,10 @@ struct Pointer {
 }
 
 impl Monitor {
-    pub fn new(region: DesktopRect) -> Self {
+    pub fn new(region: DesktopRect, layers: Layers) -> Self {
         Self {
             region,
+            layers,
             way: Way::Lost {
                 next: 0,
                 attempts: 0,
@@ -79,6 +84,7 @@ impl Monitor {
             clean: Vec::new(),
             picture: Vec::new(),
             pointer: Pointer::default(),
+            fresh: false,
         }
     }
 
@@ -86,12 +92,18 @@ impl Monitor {
         (self.region.width() as usize, self.region.height() as usize)
     }
 
+    /// The picture is not to be used if it is the same: a redaction can be
+    /// missing in it. There will be one more try.
     fn compose(&mut self) -> Look {
         if self.clean.is_empty() {
             return Look::Same;
         }
         let size = self.size();
         self.picture.clone_from(&self.clean);
+        self.fresh = self.layers.paint(&mut self.picture).is_err();
+        if self.fresh {
+            return Look::Same;
+        }
         if let (Some(shape), Some(at)) = (&self.pointer.shape, self.pointer.at) {
             shape.draw(&mut self.picture, size, at);
         }
@@ -105,16 +117,15 @@ impl Monitor {
         self.clean.clear();
         self.clean.extend_from_slice(pixels.as_ref());
         self.pointer = cursor(self.region).unwrap_or_default();
-        Ok(self.compose())
+        Ok(Look::New)
     }
-}
 
-impl Screen for Monitor {
-    fn look(&mut self) -> std::result::Result<Look, Notice> {
+    /// The screen alone.
+    fn below(&mut self) -> std::result::Result<Look, Notice> {
         match &mut self.way {
             Way::Handed(handed) => {
                 match handed.next(self.region, &mut self.clean, &mut self.pointer) {
-                    Ok(true) => return Ok(self.compose()),
+                    Ok(true) => return Ok(Look::New),
                     Ok(false) => return Ok(Look::Same),
                     // It ends with every change of the desktop or its mode.
                     Err(_) => {
@@ -149,6 +160,22 @@ impl Screen for Monitor {
             }
         }
         Ok(Look::Same)
+    }
+}
+
+impl Screen for Monitor {
+    fn look(&mut self) -> std::result::Result<Look, Notice> {
+        let look = self.below()?;
+        self.fresh |= look == Look::New;
+        // The last picture stays for as long as what goes over it is not known.
+        let Ok(changed) = self.layers.follow() else {
+            return Ok(Look::Same);
+        };
+        self.fresh |= changed;
+        if look == Look::Away || !self.fresh {
+            return Ok(look);
+        }
+        Ok(self.compose())
     }
 
     fn picture(&self) -> &[u8] {

@@ -5,7 +5,6 @@ use crate::annotate_win::{
     color_picker::ColorPickerResult,
     text_edit::{Event, FinishReason},
 };
-use ft_screenshot::glass::{to_hsv, to_rgb};
 use ft_shot_core::{
     annotate::{Color, Thickness},
     watch::Choice,
@@ -42,9 +41,10 @@ impl<F: Background> Overlay<F> {
                 let fits = |r| crate::scroll::possible(region.layout(), r);
                 !editing && session.active_count() == 0 && region.rect().is_some_and(fits)
             }
-            // It shows the live screen, where there are no marks yet.
+            // The marks go along, if they can (SC-REQ-1101, SC-EDGE-1113).
             Button::Record => {
-                !editing && session.active_count() == 0 && self.region.borrow().rect().is_some()
+                let none = !editing && session.active_count() == 0;
+                (none || crate::scroll::can_leave_out()) && self.region.borrow().rect().is_some()
             }
             Button::LayerUp => session.can_reorder(true),
             Button::LayerDown => session.can_reorder(false),
@@ -109,19 +109,11 @@ impl<F: Background> Overlay<F> {
     }
 
     pub(super) fn color_now(&self) -> Color {
-        let style = self.annotate.borrow().style().and_then(|s| s.color);
-        style.unwrap_or(self.prefs().color)
+        toolbar::color_now(&self.annotate.borrow())
     }
 
-    /// As on the palette. More than one of these can stand for a colour.
     pub(super) fn hsv_now(&self) -> Hsv {
-        let Color { r, g, b } = self.color_now();
-        let hsv = self.hsv.get();
-        if to_rgb(hsv) == [r, g, b] {
-            hsv
-        } else {
-            to_hsv([r, g, b])
-        }
+        toolbar::hsv_now(&self.annotate.borrow(), self.hsv.get())
     }
 
     /// One of the controls that follow the pointer.
@@ -129,20 +121,13 @@ impl<F: Background> Overlay<F> {
         let Some(bar) = self.toolbar.get() else {
             return;
         };
-        if button == Button::Size {
-            if let Some(size) = bar.size_at(at.x) {
-                self.set_size(size);
+        match toolbar::slide(bar, button, at, self.hsv_now()) {
+            Some(toolbar::Slid::Size(size)) => self.set_size(size),
+            Some(toolbar::Slid::Color(hsv, color)) => {
+                self.hsv.set(hsv);
+                self.set_color(color);
             }
-        } else if let Some((x, y)) = bar.place_in(button, at) {
-            let [h, s, v] = self.hsv_now();
-            let hsv = match button {
-                // The last one would be red again.
-                Button::Hue => [x.min(0.999), s, v],
-                _ => [h, x, 1. - y],
-            };
-            self.hsv.set(hsv);
-            let [r, g, b] = to_rgb(hsv);
-            self.set_color(Color { r, g, b });
+            None => (),
         }
     }
 
@@ -186,20 +171,9 @@ impl<F: Background> Overlay<F> {
             }
             return;
         }
-        let style = {
-            let session = self.annotate.borrow();
-            let still = !session.dragging() && session.text_editor().is_none();
-            session.style().filter(|_| still)
-        };
-        if let Some(style) = style {
-            let least = if style.mask {
-                Thickness::MEDIUM
-            } else {
-                Thickness::MIN
-            };
-            let size = Thickness::clamped(i32::from(u8::from(style.size)) + steps);
-            self.set_size(size.max(least));
-        }
+        self.restyle(|session| {
+            session.turn_size(steps);
+        });
     }
 
     /// Arrows and Delete belong to the selected layer.
@@ -480,6 +454,8 @@ impl<F: Background> Overlay<F> {
                 }
                 // These act while they are held down.
                 Button::Size | Button::Shade | Button::Hue => (),
+                // Not on this bar.
+                Button::Clear | Button::End => (),
             }
             self.sync_bar();
             self.repaint_bar(self.toolbar.get());

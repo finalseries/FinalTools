@@ -5,10 +5,8 @@ four steps:
 
 1. **Recording and saving**: the region, the bar, the film without sound, and what is left after a crash.
 2. **System sound and microphone**: a switch for each on the bar and in the settings, and one sound track.
-3. **Keys and mouse shown in the film** (this one), and then annotation while it records.
+3. **Keys and mouse shown in the film**, and then **annotation while it records** (this one).
 4. The other switches, a shortcut, and the README.
-
-Until there is annotation **录屏** on the capture bar is off while there are marks, for they could not be taken along.
 
 ## 1. The parts
 
@@ -24,6 +22,9 @@ Until there is annotation **录屏** on the capture bar is off while there are m
 | `ft_shot_core::record::keys` | Which keys are shown, their names, and how long a hint stays. Pure as well |
 | `ft_shot_core::record::marks` | The rings, the trail and the sign of the wheel: when they are there, and their pixels. Pure as well |
 | `ft-screenshot/src/record/input.rs` | Reads the keys and the mouse by Raw Input, and shows the hint and the marks |
+| `ft-screenshot/src/record/annotate.rs` | 标注: the window with the marks, the one that takes the mouse, and the bar with the tools |
+| `ft-screenshot/src/record/over.rs` | What the film gets over the screen: marks, trail and hint |
+| `ft-screenshot/src/annotate/live.rs` | Marks laid over a picture that keeps changing. Pixels only |
 | `ft-screenshot/src/record/encode.rs` | H.264 and AAC in MP4, by Media Foundation |
 | `ft-screenshot/src/record/files.rs` | The folder, the names and what is left in it |
 
@@ -66,8 +67,25 @@ The helper records, not the host, as for all pictures. The film goes from the th
   registered for a device only while the film runs and the switch of that device is on, and a test looks at what is registered.
   What is read goes into what is drawn and nowhere else: not to the host, not into a log.
 - **A thread of its own reads and draws them.** The bar is looked at ten times in a second, which is too slow for a trail. The
-  hint and the marks are two windows that let clicks through and never take the focus. They are in the film because they are on
-  the screen. The one of the marks is only as large as they are, and is made anew for each of their pictures.
+  hint and the marks are two windows that let clicks through and never take the focus. The one of the marks is only as large as
+  they are, and is made anew for each of their pictures.
+- **What lies over the screen is put into the film by the program**, and none of its windows is read from the screen. A
+  redaction has to be made of every new picture, below the marks and hints that are above it, and that can only be done with the
+  screen as it is without them. So the thread that takes the pictures gets the marks, the trail and the hint, in this order,
+  and then the pointer. If a redaction can not be made, for want of memory, the film stays at the picture before.
+- **The marks are drawn once, and laid over each picture.** A mark is drawn on black and on white, and what differs between the
+  two is how much shows through. Only the pixels that are not empty are kept. A redaction is made with the code screenshots use.
+- **On the screen a redaction follows more slowly.** What is below it is read 15 times in a second, or less often if that takes
+  long. The film does not wait for it.
+- **The mouse** is taken by a window over the region that is all but clear, and only while the tools are there. The wheel comes
+  to it if Windows scrolls the window under the pointer, as it does by default. If that is turned off, the wheel goes to the
+  program in front.
+- **The keyboard** stays with the program in front. Only the box for a text takes it, and gives it back.
+- **The marks of a screenshot go along with everything that was done to them**, so that can still be undone. Where Windows can
+  not leave a window out of what is read there is no annotating, and with marks **录屏** on the capture bar is off.
+- **The two bars are together.** The tools are next to the bar of the recording, on the side away from the region. If there is
+  room for both only above the region, the bar of the recording is there from the start. When the user moves it, the tools go
+  along, until they are put elsewhere by themselves. The palette and the names of the buttons keep clear of the other bar.
 - **What types a character is not shown** unless all keys are. Whether Ctrl and Alt, or AltGr, type one is asked of the keyboard
   layout of the program in front, and the numbers of the keypad with Alt count as typing as well. A key with Shift alone is
   neither a shortcut nor a single key, so `Shift + Tab` is not shown (SC-REQ-1130).
@@ -106,6 +124,17 @@ after 633 ms.
 
 The marks, on 2026-12-29: a picture of them takes 15 ms on a screen of 2560 × 1440 if the pointer goes around the whole screen in
 half a second. That is the most there is, and the film does not wait for it.
+
+What lies over the screen, on the same day, for each picture of 2560 × 1440:
+
+| On it | Time for one picture |
+| --- | --- |
+| 20 boxes, nearly as large as the screen | 0.5 ms |
+| A mosaic of 640 × 360, and of the whole screen | 0.2 and 2.4 ms |
+| A blur of 640 × 360, and of the whole screen | 2.4 and 44 ms |
+
+To draw a mark for the first time takes 6 ms if it is as large as the screen. With a blur over all of such a screen the film has
+fewer pictures than it should, and the bar says so. None of them shows what is below.
 
 ## 4. Limits
 

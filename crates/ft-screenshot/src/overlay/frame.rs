@@ -15,7 +15,7 @@ use windows::{
     },
 };
 
-pub(super) fn px(dpi: u32, n: i32) -> i32 {
+pub(crate) fn px(dpi: u32, n: i32) -> i32 {
     ((dpi as i32 * n + 48) / 96).max(1)
 }
 
@@ -210,7 +210,7 @@ fn corners(r: Rect) -> impl Iterator<Item = Point> {
 /// The layer at hand: a border while a mark is drawn or changed, and what a
 /// press can take hold of. Only on screen, never in a result.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Focus {
+pub(crate) struct Focus {
     /// None for lines, which are their own border.
     pub bounds: Option<Rect>,
     pub handles: Vec<Point>,
@@ -297,6 +297,38 @@ impl Paint<'_> {
         let radius = 7. * self.scale;
         self.canvas.fill(r, radius, [22, 27, 38], 0.86);
         self.canvas.outline(r, radius, self.scale, WHITE, 0.22);
+    }
+}
+
+impl Focus {
+    /// Everything it touches.
+    pub fn area(&self, dpi: u32) -> Option<Rect> {
+        let pad = px(dpi, REACH);
+        let points = self.handles.iter().map(|p| Rect {
+            left: p.x,
+            top: p.y,
+            right: p.x + 1,
+            bottom: p.y + 1,
+        });
+        let all = points.chain(self.bounds).reduce(union)?;
+        Some(Rect {
+            left: all.left - pad,
+            top: all.top - pad,
+            right: all.right + pad,
+            bottom: all.bottom + pad,
+        })
+    }
+
+    /// On an opaque picture of this area.
+    pub fn paint(&self, bgra: &mut [u8], area: Rect, selection: Rect, dpi: u32) -> Option<()> {
+        let (w, h) = (area.width() as usize, area.height() as usize);
+        let mut paint = Paint {
+            canvas: Canvas::new(w, h, bgra)?,
+            screen: area,
+            scale: dpi as f32 / 96.,
+        };
+        paint.focus(self, selection);
+        Some(())
     }
 }
 

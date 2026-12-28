@@ -97,6 +97,28 @@ impl TextEdit {
         color: Color,
         font_px: u32,
     ) -> Result<Self, Notice> {
+        Self::make(owner, selection, origin, color, font_px, false)
+    }
+
+    /// The same over a screen that is filmed, where the box may not be seen.
+    pub fn left_out(
+        owner: HWND,
+        selection: DesktopRect,
+        origin: LocalPoint,
+        color: Color,
+        font_px: u32,
+    ) -> Result<Self, Notice> {
+        Self::make(owner, selection, origin, color, font_px, true)
+    }
+
+    fn make(
+        owner: HWND,
+        selection: DesktopRect,
+        origin: LocalPoint,
+        color: Color,
+        font_px: u32,
+        left_out: bool,
+    ) -> Result<Self, Notice> {
         static REGISTERED: Class = Class(std::sync::Mutex::new(false));
         REGISTERED.register(CLASS, Some(popup_proc))?;
         let x = selection
@@ -134,6 +156,11 @@ impl TextEdit {
             )
             .map_err(oom)?;
             let window = Window(popup);
+            if left_out {
+                // Before it is shown for the first time.
+                SetWindowDisplayAffinity(popup, WDA_EXCLUDEFROMCAPTURE)
+                    .map_err(|_| Notice::RecordFailed)?;
+            }
             let style = WS_CHILD
                 | WS_VISIBLE
                 | WINDOW_STYLE((ES_MULTILINE | ES_AUTOHSCROLL | ES_AUTOVSCROLL | ES_LEFT) as u32);

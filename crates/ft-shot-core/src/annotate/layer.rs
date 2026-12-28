@@ -38,6 +38,9 @@ pub(super) enum Edit {
     Replace(usize, Mark, Mark),
     /// Swaps this layer and the one above it.
     Swap(usize),
+    /// All of them at once, and the way back.
+    Clear(Vec<Mark>),
+    Fill(Vec<Mark>),
 }
 
 impl Edit {
@@ -47,6 +50,8 @@ impl Edit {
             Self::Remove(at, mark) => Self::Insert(*at, mark.clone()),
             Self::Replace(at, old, new) => Self::Replace(*at, new.clone(), old.clone()),
             Self::Swap(at) => Self::Swap(*at),
+            Self::Clear(all) => Self::Fill(all.clone()),
+            Self::Fill(all) => Self::Clear(all.clone()),
         }
     }
 
@@ -62,6 +67,8 @@ impl Edit {
                 return Some(*at);
             }
             Self::Swap(at) => layers.swap(*at, at + 1),
+            Self::Clear(_) => layers.clear(),
+            Self::Fill(all) => layers.clone_from(all),
         }
         None
     }
@@ -264,7 +271,7 @@ impl Mark {
         }
     }
 
-    pub(super) fn moved(&self, dx: i32, dy: i32) -> Self {
+    pub fn moved(&self, dx: i32, dy: i32) -> Self {
         let mut mark = self.clone();
         match &mut mark {
             Self::Rect { bounds, .. }

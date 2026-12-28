@@ -683,3 +683,80 @@ fn toolbar_commits_before_output_or_cancel() {
     );
     assert!(matches!(s.active_marks(), [Mark::Text { text, .. }] if text == "XY"));
 }
+
+/// SC-REQ-1127.
+#[test]
+fn clearing_all_is_one_step() {
+    let mut s = selected(Tool::Rect);
+    assert!(!s.clear() && !s.can_undo());
+    drag(&mut s, p(150, 150), false);
+    s.set_tool(Some(Tool::Number));
+    s.pointer_down(p(20, 20), SIZE, false);
+    let before = s.active_marks().to_vec();
+    assert_eq!(before.len(), 2);
+    assert!(s.clear());
+    assert_eq!((s.active_count(), s.selected()), (0, None));
+    assert_eq!(s.selected_tool(), Some(Tool::Number));
+    assert!(s.undo());
+    assert!(s.active_marks() == before);
+    assert!(s.redo());
+    assert_eq!(s.active_count(), 0);
+    assert!(s.undo() && s.undo());
+    assert_eq!(s.active_count(), 1);
+    // What is being typed goes with the others, and comes back with them.
+    let mut s = editing();
+    s.insert_text("AB");
+    assert!(s.clear());
+    assert!(s.text_editor().is_none() && s.active_count() == 0);
+    assert!(s.undo());
+    assert!(matches!(s.active_marks(), [Mark::Text { text, .. }] if text == "AB"));
+}
+
+/// SC-REQ-1124, 1125.
+#[test]
+fn a_mark_is_seen_while_it_is_made_and_moved() {
+    let mut s = selected(Tool::Mosaic);
+    assert!(s.seen().is_empty());
+    s.pointer_down(p(10, 10), SIZE, false);
+    assert!(s.seen().is_empty());
+    s.pointer_move(p(40, 50), false);
+    let bounds = |s: &AnnotateSession| match s.seen()[..] {
+        [Mark::Mosaic { bounds, .. }] => bounds,
+        _ => panic!("{:?}", s.seen()),
+    };
+    assert_eq!((bounds(&s).right, bounds(&s).bottom), (40, 50));
+    s.pointer_up(p(60, 70), false);
+    assert!(s.seen() == s.active_marks());
+    s.set_tool(None);
+    s.pointer_down(p(30, 30), SIZE, false);
+    s.pointer_move(p(35, 30), false);
+    assert_eq!((bounds(&s).left, bounds(&s).right), (15, 65));
+    assert_eq!(s.active_count(), 1);
+    s.cancel_drag();
+    assert_eq!(bounds(&s).left, 10);
+    let mut s = editing();
+    assert!(s.seen().is_empty());
+    s.insert_text(" ");
+    assert!(s.seen().is_empty());
+    s.insert_text("A");
+    assert!(matches!(&s.seen()[..], [Mark::Text { text, .. }] if text == " A"));
+    let typed = s.seen();
+    s.commit_text_edit();
+    assert!(s.seen() == typed);
+}
+
+#[test]
+fn the_wheel_changes_the_size_of_what_is_at_hand() {
+    let mut s = AnnotateSession::default();
+    assert!(!s.turn_size(1));
+    s.set_tool(Some(Tool::Mosaic));
+    assert!(s.turn_size(-3));
+    assert_eq!(s.prefs().mask, Thickness::MEDIUM);
+    assert!(s.turn_size(2));
+    assert_eq!(u8::from(s.prefs().mask), 8);
+    s.set_tool(Some(Tool::Rect));
+    assert!(s.turn_size(-100));
+    assert_eq!(s.prefs().thickness, Thickness::MIN);
+    s.pointer_down(p(10, 10), SIZE, false);
+    assert!(!s.turn_size(1));
+}

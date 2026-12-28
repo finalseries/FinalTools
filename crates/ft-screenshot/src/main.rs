@@ -336,6 +336,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             if result != Ok(false) {
                 let long = active.scroll().filter(|_| result == Ok(true));
                 let film = active.record().filter(|_| result == Ok(true));
+                let film = film.map(|region| (region, active.take_marks()));
                 capture = None;
                 recognition.end_capture();
                 if let Some((region, topmost)) = long {
@@ -347,12 +348,12 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         Err(notice) => result = Err(notice),
                     }
                 }
-                if let Some((region, (settings, ends))) = film.zip(chosen.take()) {
+                if let Some(((region, marks), (settings, ends))) = film.zip(chosen.take()) {
                     // The film has the pins in it that are not hidden.
                     if let Some(ids) = hidden.take() {
                         board.restore_after_capture(&ids);
                     }
-                    match record::Recording::open(region, &settings, ends) {
+                    match record::Recording::open(region, marks, &settings, ends) {
                         Ok(opened) => recording = Some(opened),
                         Err(notice) => result = Err(notice),
                     }
@@ -372,7 +373,13 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 }
             }
         } else if let Some(active) = &mut recording {
-            match active.poll(tick) {
+            let result = active.poll(tick, &mut custom_colors);
+            let prefs = active.prefs();
+            if prefs != annotate_prefs {
+                annotate_prefs = prefs;
+                report(FromHelper::AnnotatePrefs(prefs));
+            }
+            match result {
                 Ok(None) => (),
                 Ok(Some(outcome)) => {
                     // First, for there is one bar at a time.
