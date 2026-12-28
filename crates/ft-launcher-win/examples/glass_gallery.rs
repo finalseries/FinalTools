@@ -368,10 +368,12 @@ impl input::InputHost for Gauges {
             &[(38, Level::Warning)],
             &[(14, Level::Error)],
         ];
+        // Where they would be if all was used evenly, near the top for some.
+        let marks = [Some(98), Some(52), Some(3), Some(100), None];
         let gauges = rings.iter().zip(&self.0).enumerate().map(|(k, (rings, icon))| Gauge {
             plugin: "made-up".into(),
             icon: icon.clone(),
-            rings: rings.iter().map(|&(value, level)| Ring { value, level, mark: None }).collect(),
+            rings: rings.iter().map(|&(value, level)| Ring { value, level, mark: marks[k] }).collect(),
             text: "本周剩 76%".into(),
             badge: ["Y", "N"].get(k).filter(|_| self.1.is_some()).map_or(String::new(), |b| (*b).into()),
             glow: self.1.filter(|_| k >= 2).map(|look| Glow { step: k as u8 - 1, left: [65, 41, 19][k - 2], of: 72, look }),

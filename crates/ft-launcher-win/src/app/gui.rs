@@ -967,6 +967,11 @@ fn on_event(event: InputEvent, at: u32) {
                 dispatch(Event::PinDragged { key: EntryKey::new(key), to: EntryKey::new(to), stamp });
             }
         }
+        InputEvent::PinPointed(key) => {
+            if !open && with(|a| plugin_selected(a).is_none()).unwrap_or(false) {
+                dispatch(Event::PinPointed(EntryKey::new(key)));
+            }
+        }
         InputEvent::Scrolled(lines) => scrolled(lines),
         InputEvent::LogoClicked => logo_clicked(),
         // 08-plugins: what a plug-in shows in the row leads to its panel.

@@ -220,7 +220,7 @@ impl NotesView {
         let (narrow, wide) = ("\u{E923}", "\u{E922}");
         bar::row(0.0)
             .child(glass::hairline(t, 0.0).bottom_0())
-            .child(bar::chip(t, tr!("笔记", "Notes"), None::<fn()>))
+            .child(bar::chip(t, tr!("笔记", "Notes"), false, None::<fn()>))
             .child(
                 bar::field(t, &self.search, 1, None, cx)
                     .debug_selector(|| "ft-notes-search".into())

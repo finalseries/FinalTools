@@ -1116,7 +1116,7 @@ impl Centre {
             .child(div().flex_none().when(seen < 1.0, |d| d.max_w(px(bar::CHIP_MAX * seen)).overflow_hidden().opacity(seen)).child(if scene.back {
                 bar::back_chip(&t, &scene.chip, move || for_chip.event(Event::Leave)).into_any_element()
             } else {
-                bar::chip(&t, &scene.chip, Some(move || for_chip.event(Event::Leave))).into_any_element()
+                bar::chip(&t, &scene.chip, false, Some(move || for_chip.event(Event::Leave))).into_any_element()
             }))
             .child(if scene.search.is_empty() {
                 div().flex_1()

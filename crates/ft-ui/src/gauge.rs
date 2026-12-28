@@ -192,6 +192,26 @@ fn mark_size(line: f32) -> (f32, f32) {
     ((line * 0.4).max(1.4), (line * 0.35).max(0.9))
 }
 
+/// What is filled of a ring, from the top as far as `to`, but for `gap` on both sides of the mark. All rings begin at the very
+/// top, one with a mark just there too: that lies on it then. Each end is round and reaches `cap` further than its line, which
+/// is left off here, so that what is seen begins at the top and ends at `to`.
+fn filled(to: f32, mark: Option<f32>, gap: f32, cap: f32) -> Vec<(f32, f32)> {
+    if to <= 0.0 {
+        return Vec::new();
+    }
+    if to >= 1.0 && mark.is_none() {
+        return vec![(0.0, 1.0)];
+    }
+    let mark = mark.filter(|m| *m - gap >= 2.0 * cap);
+    let pieces = match mark {
+        Some(mark) => vec![(0.0, to.min(mark - gap)), (mark + gap, to)],
+        None => vec![(0.0, to)],
+    };
+    // A piece as short as its two ends is a dot. After the mark there is one only where it has the room.
+    let dot = |(from, to): (f32, f32)| (from + cap, (to - cap).max(from + cap));
+    pieces.into_iter().filter(|(from, to)| *from == 0.0 || to - from >= 2.0 * cap).map(dot).collect()
+}
+
 /// What is drawn from the beginning as far as `to`: all of it, but for `gap` on both sides of the mark. `round`: the end meets
 /// the beginning.
 fn beside(to: f32, mark: Option<f32>, gap: f32, round: bool) -> Vec<(f32, f32)> {
@@ -223,11 +243,11 @@ pub(crate) fn rings(parts: Vec<Part>, side: f32, line: f32, step: f32, t: &Theme
             for (k, part) in parts.iter().enumerate() {
                 let radius = side / 2.0 - line / 2.0 - k as f32 * step;
                 // The ends are round, and reach half a line further.
-                let gap = |line: f32| (wide / 2.0 + off + line / 2.0) / (TAU * radius);
-                for piece in beside(1.0, part.mark, gap(thin), true) {
+                let way = TAU * radius;
+                for piece in beside(1.0, part.mark, (wide / 2.0 + off + thin / 2.0) / way, true) {
                     arc(bounds, radius, thin, piece, track, window);
                 }
-                for piece in beside(part.value, part.mark, gap(line), true) {
+                for piece in filled(part.value, part.mark, (wide / 2.0 + off) / way, line / 2.0 / way) {
                     arc(bounds, radius, line, piece, part.colour, window);
                 }
                 if let Some(mark) = part.mark {
@@ -282,9 +302,11 @@ fn on_circle(bounds: Bounds<Pixels>, radius: f32, part: f32) -> Point<Pixels> {
 
 /// A circle around the middle of `bounds`, from one part of it to another.
 fn arc(bounds: Bounds<Pixels>, radius: f32, line: f32, (from, to): (f32, f32), colour: Hsla, window: &mut Window) {
-    if to <= from {
+    if to < from {
         return;
     }
+    // One that ends where it begins is a dot, which needs some length to be drawn.
+    let to = to.max(from + 1e-3);
     let round = StrokeOptions { line_width: line, line_cap: LineCap::Round, ..StrokeOptions::default() };
     let mut path = PathBuilder::default().with_style(PathStyle::Stroke(round));
     path.move_to(on_circle(bounds, radius, from));
@@ -304,6 +326,24 @@ fn arc(bounds: Bounds<Pixels>, radius: f32, line: f32, (from, to): (f32, f32), c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Wherever the mark is, and however little there is.
+    #[test]
+    fn what_is_filled_begins_at_the_top() {
+        let (gap, cap) = (0.03, 0.01);
+        for mark in [None, Some(0.0), Some(0.02), Some(0.05), Some(0.5), Some(0.98), Some(1.0)] {
+            for value in [0.01, 0.03, 0.3, 0.52, 0.99, 1.0] {
+                let pieces = filled(value, mark, gap, cap);
+                let whole = value == 1.0 && mark.is_none();
+                assert_eq!(pieces[0].0, if whole { 0.0 } else { cap }, "{value} {mark:?}");
+                let last = pieces.last().expect("a piece").1;
+                assert!(whole || last + cap <= value.max(2.0 * cap) + 1e-6, "{value} {mark:?}: {pieces:?}");
+            }
+        }
+        assert_eq!(filled(0.0, Some(0.5), gap, cap), []);
+        assert_eq!(filled(0.9, Some(0.5), gap, cap).len(), 2);
+        assert_eq!(filled(0.5, Some(0.5), gap, cap).len(), 1);
+    }
 
     #[test]
     fn a_mark_has_room_on_both_sides_also_where_a_ring_begins() {

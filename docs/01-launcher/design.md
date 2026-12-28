@@ -327,9 +327,14 @@ same area with the same keys, order and menus; it shows at once.
 
 | Look | The pinned icons | The recent area |
 | --- | --- | --- |
-| 托盘 (as before, the first choice) | on a light tray, the name at the end of the input row | one column, name and path |
-| 简洁 | no tray, the name at the end of the input row | two columns of an icon and a name (`Line::Recents`), one in a window under 400 units wide; the arrows move in it as in a grid |
-| 焦点 | no tray; the highlighted icon is larger and the others are fainter | one column; over it a free line (`Line::PinName`), where the name stands under its icon and not in the input row |
+| 托盘 (as before, the first choice) | on a light tray; the marked icon has a light and a dot, its name is at the end of the input row | one column, name and path |
+| 简洁 | no tray, else the same | two columns of an icon and a name (`Line::Recents`), one in a window under 400 units wide; the arrows move in it as in a grid |
+| 焦点 | no tray; the marked icon is larger | one column; over it a free line (`Line::PinName`), where the name stands under the marked icon and not in the input row |
+
+**The mark goes with the pointer and the keys (2026-12-28).** In every look the icons are all alike, and of one size, until the
+pointer is on one or an arrow key was pressed; that one has the mark. Off the icons the pointer leaves none, until the next arrow
+key. The icon the pointer goes to is the highlighted one from then on (`Event::PinPointed`), so Enter opens it and the arrows go on
+from it; a highlighted result line is left alone. With no mark, the end of the input row still names what Enter opens.
 
 **The bar at the bottom (2026-12-26).** The input window ends with a bar 40 units high (`SurfaceSpec.footer_height_dip`,
 `ft_ui::footer`), under the result lines and under a plug-in's panel alike, whatever they are. It is no result line: the count of

@@ -249,8 +249,9 @@ after keystrokes.
   is left as it was (it still holds the typed line, hidden under the panel).
 - **Closing.** Only what the person does to the panel, or the plug-in itself, closes it: the × beside the plug-in's
   name in the box's row (`InputEvent::ChipClosed`; the chip of an attachment has none), Backspace on the empty box
-  (REQ-330's gesture, on the chip), Esc, the plug-in's own `close`, a fault of its, and the store changing, removing or
-  switching off the plug-in. A plug-in at work then (a call on its thread not answered
+  twice (REQ-330's gesture, on the chip: the first is easily one too many after the text, so it lights the chip and says
+  what the next one does; any other key takes that back), Esc, the plug-in's own `close`, a fault of its, and the store
+  changing, removing or switching off the plug-in. A plug-in at work then (a call on its thread not answered
   yet) is stopped at once with its session's `Stop`; an idle one is told `close`, and stopped if it has not finished
   in two seconds (`plugins::CLOSE_GRACE`). Either way its process ends, everything it started with it, and then its
   thread; the window never waits for it. Opened again before that, it starts once the one before is gone, for they share a
