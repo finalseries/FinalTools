@@ -266,6 +266,7 @@ pub(super) fn plugins_came(done: &[(String, Version)], bytes: u64, failed: Optio
     if goes_on {
         return;
     }
+    over();
     if let Some(says) = plugins_say(done) {
         came(says);
         come_up();
@@ -280,12 +281,18 @@ fn plugins_say(done: &[(String, Version)]) -> Option<String> {
     })
 }
 
+/// Nothing is waited for any more: a download that begins elsewhere fills a ring of its own.
+fn over() {
+    ASKED.set(None);
+    BEFORE.set(0);
+}
+
 /// The program's update went on, or did not: one the person asked for that came to nothing is said.
 pub(super) fn program_moved() {
     if ASKED.get() != Some(Asked::Program) || matches!(update::bar(), Some(Program::Fetching { .. } | Program::Restarting)) {
         return;
     }
-    ASKED.set(None);
+    over();
     if let Some(why) = update::failure() {
         fail(&why);
     }
@@ -294,7 +301,7 @@ pub(super) fn program_moved() {
 /// The person was asked about a note that is not saved, and chose not to update now.
 pub(super) fn called_off() {
     if ASKED.get() == Some(Asked::Program) {
-        ASKED.set(None);
+        over();
     }
 }
 
@@ -343,6 +350,13 @@ fn next(shown: bool, front: bool, busy: bool, on: bool) -> Next {
         (false, _) => Next::Settled,
         (true, true) => Next::Look,
         (true, false) => Next::Hide,
+    }
+}
+
+/// The person called the window: one that came up by itself is theirs now, also where Windows left the foreground elsewhere.
+pub(super) fn called() {
+    if CAME_UP.take().is_some() {
+        look_after(None);
     }
 }
 

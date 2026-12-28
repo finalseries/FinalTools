@@ -348,6 +348,9 @@ pub(super) fn show() {
     });
     let taken = TAKEN.with(|t| t.take()).unwrap_or_else(Instant::now);
     SUMMON.with(|s| s.set(Some((n, message_time(), taken))));
+    if !is_quiet() {
+        renew::called();
+    }
     if let Some(i) = input() {
         i.comes_up();
     }

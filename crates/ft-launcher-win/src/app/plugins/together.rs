@@ -7,7 +7,7 @@ use ft_plugin_store::auto::update_of;
 use super::*;
 use crate::app::renew;
 
-/// How many packages come at once: the step's own, and those fetched ahead of it.
+/// How many packages come at once, each on a thread of its own; the step that installs one only waits for it.
 const AT_ONCE: usize = 4;
 
 type Fetched = Result<Box<Package>, String>;
@@ -23,6 +23,8 @@ pub(super) struct Ahead {
     here: AtomicU64,
     all: u64,
     stop: AtomicBool,
+    /// No thread could start: each step fetches its own.
+    alone: AtomicBool,
 }
 
 impl Ahead {
@@ -43,9 +45,9 @@ impl Ahead {
         result
     }
 
-    /// One of the threads: the next that nobody has begun, until there is none.
+    /// One of the threads: the next that nobody has begun, until there is none or they are stopped.
     fn work(&self) {
-        loop {
+        while !self.stop.load(Ordering::SeqCst) {
             let Some(entry) = self.state().0.pop_front() else { return };
             let result = self.fetch(&entry);
             self.state().1.insert(entry.id, result);
@@ -53,14 +55,12 @@ impl Ahead {
         }
     }
 
-    /// The package of `entry`, on the thread of the step that installs it: fetched here if no other thread has begun it.
+    /// The package of `entry`, on the thread of the step that installs it, once it is here.
     pub(super) fn take(&self, entry: &Entry) -> Fetched {
-        let mut state = self.state();
-        if let Some(at) = state.0.iter().position(|e| e.id == entry.id) {
-            state.0.remove(at);
-            drop(state);
+        if self.alone.load(Ordering::SeqCst) {
             return self.fetch(entry);
         }
+        let mut state = self.state();
         loop {
             if let Some(result) = state.1.remove(&entry.id) {
                 return result;
@@ -76,6 +76,7 @@ impl Ahead {
 #[derive(Default)]
 pub(super) struct Together {
     ahead: Option<Arc<Ahead>>,
+    /// Those of the batches before too, until they have ended.
     threads: Vec<JoinHandle<()>>,
     /// Still to be put in place, as the list had them when the button was pressed.
     left: VecDeque<Entry>,
@@ -126,9 +127,18 @@ impl Together {
     /// 允许连接插件商店 was turned off, or the program ends.
     pub(super) fn stop(&mut self) {
         self.stopped = true;
+        self.fetch_no_more();
+    }
+
+    fn fetch_no_more(&self) {
         if let Some(ahead) = &self.ahead {
             ahead.stop.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// The threads that have not ended, for what comes after this batch to keep.
+    fn still_run(&mut self) -> Vec<JoinHandle<()>> {
+        self.workers().into_iter().filter(|w| !w.is_finished()).collect()
     }
 
     /// The threads, for the exit to wait for.
@@ -146,15 +156,20 @@ impl Together {
             here: AtomicU64::new(0),
             all: self.left.iter().map(|e| e.size).sum(),
             stop: AtomicBool::new(false),
+            alone: AtomicBool::new(false),
         });
-        // The step's own thread fetches too; where one of these cannot start, it fetches what is left.
-        for _ in 1..self.left.len().min(AT_ONCE) {
+        let mut started = 0;
+        for _ in 0..self.left.len().min(AT_ONCE) {
             let of = ahead.clone();
             match std::thread::Builder::new().name("ft-plugins-ahead".into()).spawn(move || of.work()) {
-                Ok(thread) => self.threads.push(thread),
+                Ok(thread) => {
+                    started += 1;
+                    self.threads.push(thread);
+                }
                 Err(e) => log(&format!("plugins: a thread for packages could not start ({e})")),
             }
         }
+        ahead.alone.store(started == 0, Ordering::SeqCst);
         self.ahead = Some(ahead);
     }
 }
@@ -186,7 +201,7 @@ pub(super) fn start() {
             return l.say(ft_common::lang::sentences([text::CHANGED_MEANWHILE.s(), &text::updated_all(&[], &[], &apart)]));
         }
         l.outcome = None;
-        l.together = Together { of: left.len(), left, apart, ..Together::default() };
+        l.together = Together { of: left.len(), left, apart, threads: l.together.still_run(), ..Together::default() };
         if let Some(releases) = l.releases.clone() {
             l.together.fetch_all(releases, l.user_agent.clone());
         }
@@ -239,7 +254,10 @@ fn next(l: &mut Live) -> Option<(String, Version)> {
         };
         l.together.failed.push((e.name, why.into()));
     }
-    let all = std::mem::take(&mut l.together);
+    let mut all = std::mem::take(&mut l.together);
+    // Packages may still be on their way for those that were passed over: nobody waits for them now.
+    all.fetch_no_more();
+    l.together.threads = all.still_run();
     l.outcome = Some(LastStep { plugin: None, ok: all.failed.is_empty(), text: text::updated_all(&all.done, &all.failed, &all.apart) });
     let failed = (!all.failed.is_empty()).then(|| text::updated_all(&[], &all.failed, &[]));
     l.together.ended = Some(Ended { done: all.done, bytes: all.ahead.as_ref().map_or(0, |a| a.all), failed });
@@ -306,9 +324,16 @@ mod tests {
         over(&data);
     }
 
-    /// The server answers none before all four are asked for: one after another they would never come.
+    /// The server answers none before all are asked for, and no step has asked for its own by then: one after another they
+    /// would never come. Two are the least that can come together.
     #[test]
     fn the_packages_are_fetched_side_by_side() {
+        for many in [2, AT_ONCE] {
+            side_by_side(many);
+        }
+    }
+
+    fn side_by_side(many: usize) {
         use std::io::{BufRead, BufReader, Write};
         let (data, _) = begin("together-ahead");
         act(PluginsAct::Refresh);
@@ -316,9 +341,10 @@ mod tests {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let releases = format!("http://127.0.0.1:{}/r", server.local_addr().unwrap().port());
         let one = with_live(|l| l.index.as_ref().unwrap().plugins[0].clone()).unwrap();
-        let left: VecDeque<Entry> = (0..AT_ONCE).map(|n| Entry { id: format!("p{n}"), url: format!("{releases}/p{n}"), size: 4, ..one.clone() }).collect();
+        let left: VecDeque<Entry> = (0..many).map(|n| Entry { id: format!("p{n}"), url: format!("{releases}/p{n}"), size: 4, ..one.clone() }).collect();
+        let (tell, all_asked) = std::sync::mpsc::channel();
         let answers = std::thread::spawn(move || {
-            let all: Vec<_> = (0..AT_ONCE)
+            let all: Vec<_> = (0..many)
                 .map(|_| {
                     let mut stream = BufReader::new(server.accept().unwrap().0);
                     let mut line = String::new();
@@ -328,13 +354,15 @@ mod tests {
                     stream.into_inner()
                 })
                 .collect();
+            tell.send(()).unwrap();
             for mut stream in all {
                 stream.write_all(b"HTTP/1.1 200 X\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope").unwrap();
             }
         });
         let mut all = Together { of: left.len(), left: left.clone(), ..Together::default() };
         all.fetch_all(releases, "FinalTools/0.0.0-test".into());
-        assert_eq!(all.under_way().map(|p| (p.count, p.all)), Some((4, 16)));
+        assert_eq!(all.under_way().map(|p| (p.count, p.all)), Some((many, 4 * many as u64)));
+        all_asked.recv_timeout(Duration::from_secs(20)).expect("all of them are on their way together");
         for entry in &left {
             all.now = Some(entry.clone());
             // Checked as ever: these are not the files the index names.
@@ -342,9 +370,35 @@ mod tests {
             assert!(all.ahead(&Entry { size: 5, ..entry.clone() }).is_none(), "only the one whose turn it is");
         }
         answers.join().unwrap();
-        assert_eq!(all.under_way().map(|p| p.here), Some(16));
+        assert_eq!(all.under_way().map(|p| p.here), Some(4 * many as u64));
         all.stop();
         all.workers().into_iter().for_each(|w| w.join().unwrap());
+        over(&data);
+    }
+
+    /// Their folders are gone, so none is put in place: what is on its way then stops, and the rest is not asked for.
+    #[test]
+    fn nothing_is_fetched_once_they_are_over() {
+        let (data, _) = begin("together-over");
+        act(PluginsAct::Refresh);
+        wait_and_drain();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let releases = format!("http://127.0.0.1:{}/r", server.local_addr().unwrap().port());
+        let one = with_live(|l| l.index.as_ref().unwrap().plugins[0].clone()).unwrap();
+        let left: VecDeque<Entry> = (0..AT_ONCE + 2).map(|n| Entry { id: format!("p{n}"), url: format!("{releases}/p{n}"), size: 4, ..one.clone() }).collect();
+        let mut all = Together { of: left.len(), left, ..Together::default() };
+        all.fetch_all(releases, "FinalTools/0.0.0-test".into());
+        // Each of the threads waits for an answer that does not come.
+        let held: Vec<_> = (0..AT_ONCE).map(|_| server.accept().unwrap().0).collect();
+        let ahead = all.ahead.clone().unwrap();
+        with_live(|l| l.together = all);
+        go_on();
+        assert!(!at_work() && under_way().is_none() && ahead.stop.load(Ordering::SeqCst));
+        let threads = with_live(|l| l.together.workers()).unwrap();
+        assert_eq!(threads.len(), AT_ONCE, "the exit still waits for them");
+        drop(held);
+        threads.into_iter().for_each(|w| w.join().unwrap());
+        assert_eq!(ahead.state().0.len(), 2, "those nobody had begun are left");
         over(&data);
     }
 
@@ -407,7 +461,8 @@ mod tests {
         act(PluginsAct::UpdateAll);
         std::fs::remove_dir_all(data.join("plugins").join("echo")).unwrap();
         wait_and_drain();
-        assert_eq!((at_work(), asked().len()), (false, 1), "nothing fetched for it");
+        assert!(!at_work());
+        assert!(asked().len() <= 2, "its package may have been on its way, and is not put in place");
         assert!(!data.join("plugins").join("echo").exists());
         let said = current().unwrap().outcome.unwrap();
         assert!(!said.ok && said.text.ends_with(&text::updated_all(&[], &[("Echo".into(), text::CHANGED_MEANWHILE.into())], &[])), "{}", said.text);
