@@ -648,8 +648,8 @@ impl Updater {
     /// What the input window's bar shows of it: a release that can be installed here, and what became of a press on it.
     pub fn bar(&self) -> Option<Bar<'_>> {
         match &self.phase {
-            Phase::Checking { .. } => Some(Bar::Checking),
             _ if self.place != Place::Installed => None,
+            Phase::Checking { .. } => Some(Bar::Checking),
             Phase::Found(r) => Some(Bar::Offer { release: r, file: Has::Nothing }),
             Phase::Downloading { release: r, manual: false } => Some(Bar::Offer { release: r, file: Has::Part }),
             Phase::Ready { release: r, .. } => Some(Bar::Offer { release: r, file: Has::All }),
@@ -1235,6 +1235,7 @@ mod tests {
         for place in [Place::Elsewhere, Place::Development] {
             let mut u = fresh(place);
             u.tick(T0, 0);
+            assert_eq!(u.bar(), None, "{place:?}: plug-ins need not wait for its check");
             u.checked(T0, CheckOutcome::Found(release("0.1.1")));
             assert_eq!(u.bar(), None, "{place:?}");
         }

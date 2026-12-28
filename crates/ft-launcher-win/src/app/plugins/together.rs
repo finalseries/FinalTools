@@ -32,6 +32,12 @@ impl Ahead {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// How many bytes have come, of how many.
+    fn bytes(&self) -> (u64, u64) {
+        let all = self.all.load(Ordering::SeqCst);
+        (self.here.load(Ordering::SeqCst).min(all), all)
+    }
+
     fn fetch(&self, entry: &Entry) -> Fetched {
         let mine = AtomicU64::new(0);
         let count = |n: usize| {
@@ -96,7 +102,7 @@ pub(super) struct Together {
 
 struct Ended {
     done: Vec<(String, Version)>,
-    /// Of all their packages.
+    /// How many have come, of all their packages: not those of one that was passed over before it was fetched.
     bytes: u64,
     /// What is said of those that failed.
     failed: Option<String>,
@@ -116,8 +122,8 @@ impl Together {
     /// How many they are, and how much of all their packages is here.
     pub(super) fn under_way(&self) -> Option<renew::Plugins> {
         let ahead = self.ahead.as_ref().filter(|_| self.of > 0)?;
-        let all = ahead.all.load(Ordering::SeqCst);
-        Some(renew::Plugins { count: self.of, here: ahead.here.load(Ordering::SeqCst).min(all), all })
+        let (here, all) = ahead.bytes();
+        Some(renew::Plugins { count: self.of, here, all })
     }
 
     /// Where the package of `entry` comes from, when it is the one of them whose turn it is.
@@ -267,7 +273,7 @@ fn next(l: &mut Live) -> Option<(String, Version)> {
     l.together.threads = all.still_run();
     l.outcome = Some(LastStep { plugin: None, ok: all.failed.is_empty(), text: text::updated_all(&all.done, &all.failed, &all.apart) });
     let failed = (!all.failed.is_empty()).then(|| text::updated_all(&[], &all.failed, &[]));
-    l.together.ended = Some(Ended { done: all.done, bytes: all.ahead.as_ref().map_or(0, |a| a.all.load(Ordering::SeqCst)), failed });
+    l.together.ended = Some(Ended { done: all.done, bytes: all.ahead.as_ref().map_or(0, |a| a.bytes().0), failed });
     None
 }
 
@@ -399,7 +405,11 @@ mod tests {
         // Each of the threads waits for an answer that does not come.
         let held: Vec<_> = (0..AT_ONCE).map(|_| server.accept().unwrap().0).collect();
         let ahead = all.ahead.clone().unwrap();
-        with_live(|l| l.together = all);
+        with_live(|l| {
+            l.together = all;
+            assert!(next(l).is_none());
+            assert_eq!(l.together.ended.as_ref().map(|e| e.bytes), Some(0), "nothing came, whatever was still to come");
+        });
         go_on();
         assert!(!at_work() && under_way().is_none() && ahead.stop.load(Ordering::SeqCst));
         let threads = with_live(|l| l.together.workers()).unwrap();
@@ -407,7 +417,7 @@ mod tests {
         drop(held);
         threads.into_iter().for_each(|w| w.join().unwrap());
         assert_eq!(ahead.state().0.len(), 2, "those nobody had begun are left");
-        assert_eq!((ahead.here.load(Ordering::SeqCst), ahead.all.load(Ordering::SeqCst)), (0, 8), "one that failed counts with what had come of it: nothing");
+        assert_eq!(ahead.bytes(), (0, 8), "one that failed counts with what had come of it: nothing");
         over(&data);
     }
 

@@ -125,7 +125,7 @@ publishes. `specs/` is unchanged.
 input window, right of the mark, while there is an update that a press can bring in: a release the policy has found, is
 fetching unasked or holds ready in an installed copy (`Updater::bar`), or plug-ins that 全部更新 would update
 (`docs/08-plugins/store.md`, section 5). It says 更新 for plug-ins alone and 更新并重启 where the program is among it, and beside
-that what there is: the version, how many plug-ins, or both. It is not there while a check or a step of the store is under way,
+that what there is: the version, how many plug-ins, or both. It is not there while a check (in an installed copy) or a step of the store is under way,
 in a confirm step, under a plug-in's panel, or while the bar has something else to say. A plug-in whose update the person
 confirms on its own (one that starts to run all the time or does more with a service, or a folder put there by hand) does not
 bring it up.
