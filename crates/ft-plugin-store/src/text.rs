@@ -47,7 +47,7 @@ pub const CLEAR_SEARCH: Text = Text::new("清空搜索", "Clear Search");
 pub const RETRY: Text = Text::new("重试", "Try Again");
 /// In place of 安装 on the row of the plug-in being fetched.
 pub const FETCHING: Text = Text::new("下载中…", "Downloading…");
-pub const ENABLE: Text = Text::new("启用", "Turn On");
+pub const ENABLE: Text = Text::new("启用", "Use this plug-in");
 pub const KEYWORDS: Text = Text::new("触发关键字（用空格分隔）", "Keywords (separated by spaces)");
 pub const SAVE_KEYWORDS: Text = Text::new("保存关键字", "Save Keywords");
 pub const DEFAULT_KEYWORDS: Text = Text::new("恢复默认关键字", "Restore Default Keywords");

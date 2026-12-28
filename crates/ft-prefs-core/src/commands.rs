@@ -384,6 +384,8 @@ pub mod text {
     pub const PIN: Text = Text::new("固定", "Pin");
     pub const PIN_NOTE: Text = Text::new("一打开输入窗就能看到。", "Appears as soon as you open the launcher.");
     pub const ENABLE: Text = Text::new("启用", "Turn On");
+    /// The switch: it names what is on or off, and [`ENABLE`] is the menu's verb.
+    pub const ENABLED: Text = Text::new("启用", "Use this command");
     pub const ENABLE_NOTE: Text = Text::new("关闭后搜索不到，快捷键也不会执行它；其他设置都会保留。", "When this is off, it doesn’t appear in search and its shortcut doesn’t work. Its other settings are kept.");
     pub const LOCATION: Text = Text::new("位置", "Location");
     pub const REMOVE: Text = Text::new("移除…", "Remove…");

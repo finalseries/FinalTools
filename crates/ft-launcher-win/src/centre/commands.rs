@@ -956,7 +956,7 @@ fn detail(st: &State, row: &Row, recording: Option<Slot>, said: Option<&str>, ou
         out.extend([kit::switch(ID_PIN, text::PIN.s(), row.pinned), kit::note(text::PIN_NOTE.s())]);
     }
     let disables = row.allows(Op::Disable);
-    out.push(kit::switch_if(ID_DISABLE, text::ENABLE.s(), !row.disabled, disables));
+    out.push(kit::switch_if(ID_DISABLE, text::ENABLED.s(), !row.disabled, disables));
     out.push(kit::warn(&st.refused));
     out.push(kit::note(if disables { text::ENABLE_NOTE.s() } else { text::NO_DISABLE_SETTINGS.s() }));
     if let Some(location) = &row.location {

@@ -157,7 +157,7 @@ pub mod text {
     pub const HISTORY: Text = Text::new("剪贴板历史快捷键", "Clipboard history shortcut");
     pub const COMMANDS: Text = Text::new("给应用、文件和动作绑定的快捷键在管理中心。", "To set shortcuts for apps, files, and actions, open the Management Center.");
     pub const TO_COMMANDS: Text = Text::new("指令快捷键", "Command Shortcuts");
-    pub const DEFAULT: Text = Text::new("恢复默认", "Restore Defaults");
+    pub const DEFAULT: Text = Text::new("恢复默认", "Restore Default");
     pub const TAKE_BACK: Text = Text::new("被其他程序占用时抢回呼出快捷键", "Give FinalTools priority for the launcher shortcut");
     pub const TAKE_BACK_NOTE: Text = Text::new("开启后，即使其他程序也在用这个快捷键，FinalTools 也会先收到它。开启期间会使用系统的键盘钩子，只比对这一个组合，不记录任何按键。前台是以管理员身份运行的程序时可能无效。", "When this is on, FinalTools responds to this shortcut even if another app uses it too. It uses a Windows keyboard hook that only looks for this combination and doesn’t record any keys. It may not work when an app running as administrator is in front.");
     pub const TAKE_BACK_FAILED: Text = Text::new("无法启用抢回功能，呼出快捷键仍按原来的方式工作。", "This couldn’t be turned on. The launcher shortcut still works as before.");

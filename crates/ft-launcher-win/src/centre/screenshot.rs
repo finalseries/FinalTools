@@ -505,7 +505,7 @@ pub fn items(out: &mut Vec<Item>) {
             }
         };
         out.push(item);
-        buttons.push(kit::button_if(RESET + i as Id, tr!("恢复默认", "Restore Defaults"), enabled));
+        buttons.push(kit::button_if(RESET + i as Id, tr!("恢复默认", "Restore Default"), enabled));
         out.push(kit::buttons(buttons));
         if let Some((_, msg)) = WARNING.with(|w| w.borrow().clone()).filter(|(key, _)| *key == k) {
             out.push(kit::warn(&msg));
