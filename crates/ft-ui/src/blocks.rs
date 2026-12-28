@@ -12,7 +12,7 @@ use gpui::{
 use crate::glass::{self, Glassy};
 use crate::picture::Picture;
 use crate::slide::Slides;
-use crate::strip::{glides, Glide};
+use crate::strip::{glides, unsung, Glide};
 use crate::theme::{Theme, GLYPH_FONT};
 
 /// `m:ss`, or `h:mm:ss`.
@@ -265,19 +265,30 @@ impl Scene<'_> {
         }
         let t = self.theme;
         let mut d = div().flex().flex_col().justify_center().overflow_hidden();
-        for i in if three { -1..=1 } else { 0..=0 } {
+        // Where the words are translated, what the line means stands under it, and the one before it is not there. A line that
+        // has no translation among them has the next two under it.
+        let rows: &[(isize, bool)] = match three {
+            false => &[(0, false)],
+            true if !lines[k - 1].under.trim().is_empty() => &[(0, false), (0, true), (1, false)],
+            true if lines.iter().any(|l| !l.under.trim().is_empty()) => &[(0, false), (1, false), (2, false)],
+            true => &[(-1, false), (0, false), (1, false)],
+        };
+        for (n, &(i, under)) in rows.iter().enumerate() {
             let line = (k - 1).checked_add_signed(i).and_then(|k| lines.get(k));
-            let text = SharedString::from(line.map_or(String::new(), |l| l.text.clone()));
-            let mut row = if i == 0 { div().child(glides(text, self.glide)) } else { one_line(text) }
-                .id(("cue", self.serial * 3 + (i + 1) as usize))
-                .debug_selector(move || format!("cue-{i}"))
+            let text = SharedString::from(line.map_or(String::new(), |l| if under { l.under.clone() } else { l.text.clone() }));
+            let sung = i == 0 && !under;
+            let far = !under && matches!(i, -1 | 2);
+            let mut row = if sung { div().child(glides(text, self.glide, unsung(t))) } else { one_line(text) }
+                .id(("cue", self.serial * 3 + n))
+                .debug_selector(move || if under { "cue-under".into() } else { format!("cue-{i}") })
                 .h(px(22.))
                 .line_height(px(22.))
                 .flex_none()
                 .rounded(px(4.))
-                .text_size(px(if i == 0 { 13. } else { 12. }))
-                .when(i == 0, |d| d.font_weight(FontWeight::SEMIBOLD))
-                .when(i != 0, |d| d.text_color(t.secondary).when(i < 0 && !t.high_contrast, |d| d.opacity(0.74)));
+                .text_size(px(if sung { 13. } else { 12. }))
+                .when(sung, |d| d.font_weight(FontWeight::SEMIBOLD))
+                .when(under && !t.high_contrast, |d| d.opacity(0.8))
+                .when(!sung && !under, |d| d.text_color(t.secondary).when(far && !t.high_contrast, |d| d.opacity(0.74)));
             if let Some(at) = line.map(|l| l.at).filter(|at| self.tree.progress.is_some_and(|p| p.seeks && *at <= p.of)) {
                 let send = self.send.clone();
                 row = row.cursor_pointer().hover(|s| glass::lit(s, t, t.hover)).on_click(move |_, _, cx| send(Event::Seek(at, true), cx));

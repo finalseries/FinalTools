@@ -9,7 +9,7 @@ use gpui::{
     canvas, div, ease_out_quint, prelude::*, px, Animation, AnimationExt, Bounds, Div, FontWeight, Hsla, Pixels, SharedString, TextRun, Window,
 };
 
-use super::{glides, Glide, CHANGE, COMES_FROM};
+use super::{glides, unsung, Glide, CHANGE, COMES_FROM};
 use crate::blocks::one_line;
 use crate::theme::Theme;
 
@@ -66,6 +66,7 @@ pub(super) struct Words {
     pub was: Option<SharedString>,
     /// The one before still goes, and keeps its room.
     pub goes: bool,
+    /// The next one, or what this one means.
     pub next: SharedString,
     pub glide: Glide,
     /// Of the one before.
@@ -100,7 +101,7 @@ impl Words {
         let line = |text: &SharedString, glide| {
             let wide = self.wide(text, window).min(most);
             div()
-                .child(glides(text.clone(), glide))
+                .child(glides(text.clone(), glide, unsung(t)))
                 .absolute()
                 .left(px(to(right - wide, small.0)))
                 .top(px(to(top, TOP + 20.)))
