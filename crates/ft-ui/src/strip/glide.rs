@@ -21,23 +21,26 @@ pub(crate) struct Glide {
     gone: f32,
     lasts: f32,
     moves: bool,
-    /// Windows shows no animations: first its beginning is there, then its end.
+    /// Windows shows no animations: it goes by pieces, one after another.
     still: bool,
 }
 
 impl Glide {
-    /// Of a line that was sung.
-    pub const SUNG: Glide = Glide { gone: 1., lasts: 1., moves: false, still: false };
+    /// Of a line that goes, as another has come: it stays where it was.
+    pub fn stopped(self) -> Glide {
+        Glide { moves: false, ..self }
+    }
 
-    /// The part of the way that a line of so many ems has gone.
-    fn part(self, ems: f32) -> f32 {
-        let lasts = self.lasts.min(ems * EM).max(1.);
-        let part = ((self.gone / lasts - STARTS) / (ENDS - STARTS)).clamp(0., 1.);
+    /// How far a line of so many ems, `over` wider than its place of `room`, has gone.
+    fn shift(self, ems: f32, over: f32, room: f32) -> f32 {
+        let part = self.gone / self.lasts.min(ems * EM).max(1.);
         if self.still {
-            part.round()
-        } else {
-            part
+            // What fades at one edge is clear in the next piece.
+            let step = (room - 2. * FADE).max(room / 2.).max(1.);
+            let pieces = 1. + (over / step).ceil();
+            return ((part * pieces).floor() * step).clamp(0., over);
         }
+        over * ((part - STARTS) / (ENDS - STARTS)).clamp(0., 1.)
     }
 }
 
@@ -57,7 +60,7 @@ impl Follows {
         let told = at.saturating_sub(from) as f32;
         let since = self.seen.filter(|_| self.moves).map_or(0., |then| now.saturating_duration_since(then).as_secs_f32() * 1_000.);
         let gone = self.gone + since;
-        self.gone = if self.seen.is_some() && self.from == from && (gone - told).abs() < SLACK { gone } else { told };
+        self.gone = if self.seen.is_some() && self.from == from && moves && (gone - told).abs() < SLACK { gone } else { told };
         (self.from, self.seen, self.moves) = (from, Some(now), moves);
         Glide { gone: self.gone, lasts: to.saturating_sub(from) as f32, moves, still }
     }
@@ -83,9 +86,8 @@ pub(crate) fn glides(text: SharedString, glide: Glide) -> impl IntoElement {
             let over = wide - room;
             let mut gone = 0.;
             if over > 0.5 {
-                let part = glide.part(wide / f32::from(font));
-                gone = over * part;
-                if glide.moves && part < 1. {
+                gone = glide.shift(wide / f32::from(font), over, room);
+                if glide.moves && gone < over {
                     window.request_animation_frame();
                 }
                 let mut runs: Vec<TextRun> = Vec::new();
@@ -117,12 +119,19 @@ mod tests {
 
     #[test]
     fn a_line_goes_along_while_it_is_sung() {
-        let part = |gone, lasts, still| Glide { gone, lasts, moves: true, still }.part(20.);
-        assert_eq!([0., 800., 2_000., 3_200., 4_000.].map(|gone| part(gone, 4_000., false)), [0., 0., 0.5, 1., 1.]);
-        assert_eq!([1_900., 2_100.].map(|gone| part(gone, 4_000., true)), [0., 1.]);
+        let shift = |gone, lasts| Glide { gone, lasts, moves: true, still: false }.shift(20., 100., 200.);
+        assert_eq!([0., 800., 2_000., 3_200., 4_000.].map(|gone| shift(gone, 4_000.)), [0., 0., 50., 100., 100.]);
         // A rest of half a minute follows it: 20 ems are sung in 5 seconds.
-        assert_eq!(part(4_000., 30_000., false), 1.);
-        assert_eq!((Glide::SUNG.part(20.), part(0., 0., false)), (1., 0.));
+        assert_eq!((shift(4_000., 30_000.), shift(0., 0.)), (100., 0.));
+    }
+
+    /// Of 900 in a place of 300 the middle is seen too.
+    #[test]
+    fn without_animations_it_goes_by_pieces_that_leave_nothing_out() {
+        let mut at: Vec<f32> = (0..=100).map(|k| Glide { gone: k as f32 * 40., lasts: 4_000., moves: true, still: true }.shift(60., 600., 300.)).collect();
+        at.dedup();
+        assert!(at.len() == 4 && at[0] == 0. && at[3] == 600., "{at:?}");
+        assert!(at.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] <= 300. - 2. * FADE), "{at:?}");
     }
 
     #[test]
@@ -133,8 +142,9 @@ mod tests {
         let line = (1_000, 5_000);
         assert_eq!(gone(line, 1_000, true, 0), 0.);
         assert_eq!(gone(line, 1_700, true, 1_000), 1_000., "the plug-in is a little behind");
-        assert_eq!(gone(line, 2_300, false, 1_500), 1_500., "a pause");
-        assert_eq!(gone(line, 2_300, true, 9_000), 1_500., "it was not sung meanwhile");
+        assert_eq!(gone(line, 2_300, false, 1_500), 1_300., "a pause");
+        assert_eq!(gone(line, 2_700, false, 1_600), 1_700., "it is dragged a little");
+        assert_eq!(gone(line, 2_700, true, 9_000), 1_700., "it was not sung meanwhile");
         assert_eq!(gone(line, 4_000, true, 9_100), 3_000., "a seek");
         assert_eq!(gone((5_000, 9_000), 5_020, true, 10_100), 20., "the next line");
     }

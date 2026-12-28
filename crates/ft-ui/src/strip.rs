@@ -255,6 +255,8 @@ pub struct StripWindow {
     cue: cue::Cue,
     /// How far that line has gone along its place.
     follows: glide::Follows,
+    /// How that line was drawn last, and the one before it.
+    glides: [Option<Glide>; 2],
     /// The button under the pointer: what it does is said as it is called now.
     over: Option<SharedString>,
     /// When it is drawn next by itself, and the timer until then. A sooner one takes its place, and that ends it.
@@ -286,6 +288,7 @@ impl StripWindow {
             turned: None,
             cue: Default::default(),
             follows: Default::default(),
+            glides: Default::default(),
             over: None,
             due: None,
             about: Default::default(),
@@ -316,12 +319,14 @@ impl StripWindow {
     }
 
     /// Another line has come to where this one was.
-    fn turn_line(&mut self, text: SharedString) {
+    fn turn_line(&mut self, text: SharedString, glide: Option<Glide>) {
         if self.line.1 != text {
             let was = std::mem::replace(&mut self.line.1, text);
             self.line.0 += 1;
             self.line.2 = Some(was).filter(|w| !w.is_empty());
+            self.glides[1] = self.glides[0].map(Glide::stopped);
         }
+        self.glides[0] = glide;
     }
 
     /// Draws once more in a moment. A hidden window is not drawn, so nothing goes on there.
@@ -360,7 +365,8 @@ impl StripWindow {
 
     /// The second line, which changes by going up.
     fn second(&mut self, text: SharedString, glide: Option<Glide>, still: bool, t: &Theme) -> AnyElement {
-        self.turn_line(text);
+        self.turn_line(text, glide);
+        let went = self.glides[1];
         let line = |text: &SharedString, glide| {
             let line = match glide {
                 Some(glide) => div().child(glides(text.clone(), glide)),
@@ -376,7 +382,7 @@ impl StripWindow {
         let change = || Animation::new(CHANGE).with_easing(ease_out_quint());
         let goes = was
             .as_ref()
-            .map(|was| line(was, glide.map(|_| Glide::SUNG)).with_animation(("ft-strip-goes", *n), change(), |d, k| d.top(px(-COMES_FROM * k)).opacity(1.0 - k)));
+            .map(|was| line(was, went).with_animation(("ft-strip-goes", *n), change(), |d, k| d.top(px(-COMES_FROM * k)).opacity(1.0 - k)));
         all.children(goes)
             .child(line(now, glide).with_animation(("ft-strip-comes", *n), change(), |d, k| d.top(px(COMES_FROM * (1.0 - k))).opacity(k)))
             .into_any_element()
@@ -400,6 +406,7 @@ impl Render for StripWindow {
             self.reset_layout(window);
             self.about = about.clone();
             self.sought = None;
+            self.follows = Default::default();
         }
         let strip = &shown.strip;
         let legacy = strip.layout.is_none();
@@ -435,13 +442,13 @@ impl Render for StripWindow {
             let due = strip.lines.partition_point(|l| l.at <= at);
             let says = |k: Option<usize>| k.and_then(|k| strip.lines.get(k)).map_or("", |l| l.text.trim()).to_string();
             let turn = self.line.0;
-            self.turn_line(says(due.checked_sub(1)).into());
+            self.turn_line(says(due.checked_sub(1)).into(), glide);
             if self.line.0 != turn {
                 self.turned = Some(now);
             }
             let goes = !still && self.turned.is_some_and(|then| now.saturating_duration_since(then) < CHANGE);
             let (n, now, was) = self.line.clone();
-            let all = cue::Words { n, now, was, goes, next: says(Some(due)).into(), glide: glide.unwrap_or_default() };
+            let all = cue::Words { n, now, was, goes, next: says(Some(due)).into(), glide: glide.unwrap_or_default(), went: self.glides[1].unwrap_or_default() };
             quiet = Some(Quiet { over, seen: self.cue.others(k), room: all.room(window), slot: self.cue.slot.clone() });
             words = Some((all, k));
         }
@@ -493,6 +500,7 @@ impl Render for StripWindow {
                         // The host can receive a different clock before we draw its first frame.
                         if done && current.strip.clock().map(|p| p.of) == progress_of && current.strip.offers(&Act::Sought { at }) {
                             this.sought = Some((current.came, at, now));
+                            this.follows = Default::default();
                             tell(Act::Sought { at });
                         }
                     }

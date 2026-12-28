@@ -68,6 +68,8 @@ pub(super) struct Words {
     pub goes: bool,
     pub next: SharedString,
     pub glide: Glide,
+    /// Of the one before.
+    pub went: Glide,
 }
 
 fn width(text: &SharedString, font: f32, weight: FontWeight, window: &Window) -> f32 {
@@ -131,7 +133,7 @@ impl Words {
         }
         let change = || Animation::new(CHANGE).with_easing(ease_out_quint());
         let goes = self.was.as_ref().filter(|w| !w.is_empty());
-        all.children(goes.map(|w| line(w, Glide::SUNG).with_animation(("cue-goes", self.n), change(), |d, k| d.mt(px(-COMES_FROM * k)).opacity(1. - k))))
+        all.children(goes.map(|w| line(w, self.went).with_animation(("cue-goes", self.n), change(), |d, k| d.mt(px(-COMES_FROM * k)).opacity(1. - k))))
             .when(!self.now.is_empty(), |d| {
                 let now = line(&self.now, self.glide).debug_selector(|| "ft-strip-cue".into());
                 d.child(now.with_animation(("cue-comes", self.n), change(), |d, k| d.mt(px(COMES_FROM * (1. - k))).opacity(k)))

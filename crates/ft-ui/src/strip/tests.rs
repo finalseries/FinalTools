@@ -576,6 +576,15 @@ fn a_line_longer_than_its_place_goes_along_it(cx: &mut TestAppContext) {
         after(0, cx);
         let before = after(300, cx);
         assert_eq!(after(100, cx) - before, if goes { 100. } else { 0. });
+        let shown = host.shown.borrow().as_ref().unwrap().strip.as_ref().clone();
+        let part = view.read_with(cx, |v, _| v.glides[0]).unwrap();
+        if quiet {
+            // Another line comes before this one is through: it goes from where it is.
+            let sought = Progress { at: 10_000, ..shown.progress.unwrap() };
+            show(&host, &view, cx, Strip { progress: Some(sought), ..shown });
+            assert_eq!(view.read_with(cx, |v, _| v.glides[1]), Some(part.stopped()));
+            continue;
+        }
         // Its end is there: it is drawn with the bar only.
         let _ = (after(8_600, cx), after(0, cx));
         let before = after(0, cx);
