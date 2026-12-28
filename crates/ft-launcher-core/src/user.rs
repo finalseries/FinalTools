@@ -1,5 +1,6 @@
 //! User data: user items, aliases, pinned and recent lists, usage history, remembered position.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -83,22 +84,23 @@ impl UserData {
     /// Removes a user item from the catalog, the pinned and the recent areas (REQ-31), and deletes its
     /// aliases and its usage history (the code owner's answer of 2026-12-04).
     pub fn remove_user_item(&mut self, key: &EntryKey) {
-        self.remove_user_items(&HashSet::from([key.clone()]));
+        self.remove_user_items(&HashSet::from([key.clone()]), std::iter::empty());
     }
 
     /// REQ-426: walk the paths and history once for the whole selection. Only an actual user item can
     /// take its records with it: a stale key may still have e.g. aliases from an import (REQ-427).
-    pub(crate) fn remove_user_items(&mut self, keys: &HashSet<EntryKey>) -> HashSet<EntryKey> {
+    /// Supply the indexed keys in stored path order, or an empty iterator to derive them here.
+    pub(crate) fn remove_user_items<'a>(&mut self, keys: &HashSet<EntryKey>, mut indexed: impl Iterator<Item = &'a EntryKey>) -> HashSet<EntryKey> {
         let mut removed = HashSet::new();
         if keys.is_empty() {
             return removed;
         }
         self.user_items.retain(|u| {
-            let key = EntryKey::for_user_item(&u.path);
-            if !keys.contains(&key) {
+            let key = indexed.next().map(Cow::Borrowed).unwrap_or_else(|| Cow::Owned(EntryKey::for_user_item(&u.path)));
+            if !keys.contains(key.as_ref()) {
                 return true;
             }
-            removed.insert(key);
+            removed.insert(key.into_owned());
             false
         });
         if !removed.is_empty() {

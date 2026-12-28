@@ -330,6 +330,27 @@ fn item_lookup<'a>(items: &'a [ItemInfo], count: usize) -> impl FnMut(ItemId) ->
     }
 }
 
+fn kept_selection(old: &[Row], selected: usize, rows: &[Row]) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    let mut candidates = old[selected..].iter().chain(old[..selected].iter().rev());
+    // Keep ordinary refreshes and short deletions allocation-free. A long run of removed
+    // items would otherwise scan the entire new list once per missing ID.
+    const SCANS: usize = 64;
+    let found = candidates.by_ref().take(SCANS).find_map(|item| rows.iter().position(|r| r.id == item.id));
+    if found.is_some() || old.len() <= SCANS {
+        return found;
+    }
+
+    let mut positions = HashMap::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        // Match position() even when there are multiple hits for the same item.
+        positions.entry(row.id).or_insert(i);
+    }
+    candidates.find_map(|item| positions.get(&item.id).copied())
+}
+
 impl Session {
     /// `monitors` must not be empty. `remembered` is the history window's own remembered position.
     pub fn new(settings: Settings, monitors: Vec<MonitorInfo>, remembered: Option<PointPx>, gate: Box<dyn SummonGate>) -> Session {
@@ -609,11 +630,7 @@ impl Session {
         let old = std::mem::take(&mut self.view.rows);
         let selected = match (reason, self.view.selected) {
             (Reason::Keep, Some(s)) if s < old.len() => {
-                let find = |id: ItemId| rows.iter().position(|r| r.id == id);
-                find(old[s].id)
-                    .or_else(|| old[s + 1..].iter().find_map(|r| find(r.id)))
-                    .or_else(|| old[..s].iter().rev().find_map(|r| find(r.id)))
-                    .or((!rows.is_empty()).then_some(0))
+                kept_selection(&old, s, &rows).or((!rows.is_empty()).then_some(0))
             }
             _ => {
                 self.view.top = 0;
@@ -711,5 +728,20 @@ impl Session {
             self.taking = Some(mode);
             out.push(Effect::Take { id, mode });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn after_bulk_removal_use_old_order_and_first_matching_position() {
+        let row = |id| Row { id: ItemId(id), kind: Kind::Text, zone: Zone::Normal, text: None };
+        let old: Vec<_> = (0..200).map(row).collect();
+        let rows = [row(1), row(199), row(150), row(150)];
+        assert_eq!(kept_selection(&old, 150, &rows), Some(2));
+        assert_eq!(kept_selection(&old, 2, &rows), Some(2));
+        assert_eq!(kept_selection(&old, 2, &[row(0), row(1), row(1)]), Some(1));
     }
 }
