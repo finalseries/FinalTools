@@ -669,3 +669,36 @@ fn nothing_of_it_is_under_the_other_bar() {
         }
     }
 }
+
+/// The number of the layer, and what can be undone, are of the last mark.
+#[test]
+fn the_bar_is_drawn_again_with_every_mark() {
+    let _guard = gdi();
+    let Some((mut this, _)) = annotate(AnnotateSession::default()) else {
+        return;
+    };
+    this.open(STRIP).unwrap();
+    click(&mut this, Button::Tool(Tool::Rect));
+    drag(&mut this, (20, 30), (80, 90));
+    let sub = this.bar.unwrap().sub;
+    // The same tool and again a layer, so the rows stay as they are.
+    for heard in [
+        Heard::Down(On::Region, at(120, 30), false),
+        Heard::Up(On::Region, at(180, 90), false),
+    ] {
+        this.draw().unwrap();
+        assert!(!this.worn);
+        this.hear(heard, [0; 16]).unwrap();
+        assert!(this.worn, "{heard:?}");
+        let to = Heard::Move(On::Region, at(180, 90), false);
+        this.hear(to, [0; 16]).unwrap();
+    }
+    this.poll(false, &mut [0; 16]).unwrap();
+    assert_eq!((this.over.marks().len(), this.bar.unwrap().sub), (2, sub));
+    // Letting go of one that is not finished takes it away.
+    let from = Heard::Down(On::Region, at(220, 30), false);
+    this.hear(from, [0; 16]).unwrap();
+    this.draw().unwrap();
+    this.hear(Heard::Lost, [0; 16]).unwrap();
+    assert!(this.worn);
+}

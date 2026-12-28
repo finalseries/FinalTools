@@ -400,7 +400,8 @@ impl Annotate {
                 }
                 let size = (self.region.width() as u32, self.region.height() as u32);
                 self.session.pointer_down(self.local(at), size, shift);
-                self.stale = true;
+                // The bar says which layer it is, and what can be undone.
+                (self.stale, self.worn) = (true, true);
                 self.open_text()?;
             }
             Heard::Move(On::Region, at, shift) => {
@@ -419,7 +420,7 @@ impl Annotate {
             Heard::Up(On::Region, at, shift) => {
                 if self.session.dragging() {
                     self.session.pointer_up(self.local(at), shift);
-                    self.stale = true;
+                    (self.stale, self.worn) = (true, true);
                 }
             }
             Heard::Down(On::Tools, at, _) => self.press(at),
@@ -461,7 +462,7 @@ impl Annotate {
         self.worn |= self.pressed.take().is_some();
         if self.session.dragging() {
             self.session.cancel_drag();
-            self.stale = true;
+            (self.stale, self.worn) = (true, true);
         }
     }
 
