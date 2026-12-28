@@ -6,14 +6,14 @@ use ft_plugin_core::version::Version;
 
 /// The two pages under 插件.
 pub const STORE: Text = Text::new("商店", "Store");
-pub const INSTALLED: Text = Text::new("已安装", "Installed");
+pub const INSTALLED: Text = Text::new("我的插件", "My plug-ins");
 
 /// The store switch on 常规 and the line under it.
 pub const SWITCH: Text = Text::new("允许连接插件商店", "Allow connecting to the plug-in store");
 pub const SWITCH_NOTE: Text = Text::new("打开商店、应用或插件的页面、点击「刷新」、检查插件更新、安装插件、自动更新插件，或启动时补装安装程序里选的插件，会连接 GitHub 获取插件列表、图标、截图与插件包，不上报任何使用情况。关闭后不会连接插件商店。", "Opening the store or the page of an app or plug-in, clicking “Refresh”, checking for plug-in updates, installing plug-ins, updating them automatically, or installing at startup the plug-ins chosen in the installer connects to GitHub for the plug-in list, icons, screenshots and packages. No usage is reported. When off, the plug-in store is never connected to.");
 /// The switch under it, and its line.
 pub const AUTO_UPDATE: Text = Text::new("自动更新插件", "Update plug-ins automatically");
-pub const AUTO_UPDATE_NOTE: Text = Text::new("启动后和之后每 6 小时检查一次，在你离开键盘鼠标、插件没在使用时更新从商店安装的插件。新版本要改为在后台持续运行，或要在你接入的服务里做更多事时，仍由你在「已安装」确认。", "Checks after startup and every 6 hours, and updates plug-ins installed from the store while you are away from the keyboard and mouse and the plug-in is not in use. A new version that starts to run in the background, or that does more in the services you connected, still waits for you to confirm it under “Installed”.");
+pub const AUTO_UPDATE_NOTE: Text = Text::new("启动后和之后每 6 小时检查一次，在你离开键盘鼠标、插件没在使用时更新从商店安装的插件。新版本要改为在后台持续运行，或要在你接入的服务里做更多事时，仍由你在「我的插件」确认。", "Checks after startup and every 6 hours, and updates plug-ins installed from the store while you are away from the keyboard and mouse and the plug-in is not in use. A new version that starts to run in the background, or that does more in the services you connected, still waits for you to confirm it under “My plug-ins”.");
 pub const STORE_OFF: Text = Text::new("已关闭「允许连接插件商店」，不会连接商店。可在「设置 › 常规」开启。", "“Allow connecting to the plug-in store” is off, so the store is not connected to. Turn it on under “Settings › General”.");
 
 /// The store as the window's top row names it, and what its empty box says.
@@ -24,9 +24,6 @@ pub const REFRESH: Text = Text::new("刷新", "Refresh");
 pub const ALL: Text = Text::new("全部", "All");
 pub const NOT_HERE: Text = Text::new("还没装的", "Not installed");
 pub const ALL_HERE: Text = Text::new("商店里的插件都已安装。", "All plug-ins in the store are installed.");
-/// The search over the installed plug-ins, and the names over their rows.
-pub const FIND: Text = Text::new("搜索已安装", "Search installed");
-pub const WITH_UPDATE: Text = Text::new("有更新", "Updates available");
 pub const GO_TO_STORE: Text = Text::new("逛商店", "Browse the store");
 /// To a plug-in's own page.
 pub const VIEW: Text = Text::new("在商店查看", "View in store");
@@ -44,7 +41,7 @@ pub const UPDATE_ALL: Text = Text::new("全部更新", "Update all");
 pub const REMOVE: Text = Text::new("移除…", "Remove…");
 pub const CONFIRM_REMOVE: Text = Text::new("移除", "Remove");
 pub const CANCEL: Text = Text::new("取消", "Cancel");
-/// To a plug-in's row on 已安装.
+/// To a plug-in on 我的插件.
 pub const MANAGE: Text = Text::new("管理", "Manage");
 pub const CLEAR_SEARCH: Text = Text::new("清空搜索", "Clear search");
 pub const RETRY: Text = Text::new("重试", "Retry");
@@ -144,11 +141,6 @@ pub fn ask(verb: &str, name: &str) -> String {
 /// Before an update of an app to a version with more of the service's tools.
 pub fn asks_for_more(name: &str, version: &Version) -> String {
     trf!("「{name}」{version} 会在你接入的服务里做更多事，更新后才能用到。", "“{name}” {version} does more in the services you connected. Update it to use that.")
-}
-
-/// Looking in the store for what is not installed.
-pub fn find_in_store(what: &str) -> String {
-    trf!("到商店找「{what}」", "Look for “{what}” in the store")
 }
 
 /// `YYYY-MM-DD` as a day is written; empty for anything else, and for a day there is not in the calendar.
@@ -299,10 +291,10 @@ mod tests {
     #[test]
     fn no_text_holds_a_line_break() {
         let v = Version { major: 0, minor: 1, patch: 0 };
-        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, AUTO_UPDATE, AUTO_UPDATE_NOTE, STORE_OFF, STORE_TITLE, SEARCH, REFRESH, ALL, NOT_HERE, ALL_HERE, FIND, WITH_UPDATE, GO_TO_STORE, VIEW, OPEN, DOES, NEWS, THIS_UPDATE, TYPE_IT, ON_GITHUB, INSTALL, UPDATE, UPDATE_ALL, REMOVE, CONFIRM_REMOVE, CANCEL, ENABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, TRUST, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, MANAGE, CLEAR_SEARCH, RETRY, FETCHING, BACKGROUND_TAG, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, STILL_RUNS, OFF_STILL_RUNS, DATA_HELD, FOLDER_CHANGED, CHANGED_MEANWHILE, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, BACKGROUND, NOT_UPDATED, OUTDATED_MARK, OUTDATED, HAND_MADE_MARK, HAND_MADE, ALLOW, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
+        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, AUTO_UPDATE, AUTO_UPDATE_NOTE, STORE_OFF, STORE_TITLE, SEARCH, REFRESH, ALL, NOT_HERE, ALL_HERE, GO_TO_STORE, VIEW, OPEN, DOES, NEWS, THIS_UPDATE, TYPE_IT, ON_GITHUB, INSTALL, UPDATE, UPDATE_ALL, REMOVE, CONFIRM_REMOVE, CANCEL, ENABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, TRUST, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, MANAGE, CLEAR_SEARCH, RETRY, FETCHING, BACKGROUND_TAG, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, STILL_RUNS, OFF_STILL_RUNS, DATA_HELD, FOLDER_CHANGED, CHANGED_MEANWHILE, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, BACKGROUND, NOT_UPDATED, OUTDATED_MARK, OUTDATED, HAND_MADE_MARK, HAND_MADE, ALLOW, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
-        for t in [http(429), listed(5, 0), ask(INSTALL.s(), "E"), find_in_store("x"), try_it("e"), from_to(&v, &v), downloading("E"), downloading_of("E", 1, 2), installing("E"), removing("E"), installed("E", &v), updated("E", &v), auto_updated(&[("E".into(), v)]), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), starts_to_stay("E", &v), refresh_failed("x"), update_line(&v), version_installed_newer(&v, &v), broken_line("x"), reinstall_line(&v)] {
+        for t in [http(429), listed(5, 0), ask(INSTALL.s(), "E"), try_it("e"), from_to(&v, &v), downloading("E"), downloading_of("E", 1, 2), installing("E"), removing("E"), installed("E", &v), updated("E", &v), auto_updated(&[("E".into(), v)]), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), starts_to_stay("E", &v), refresh_failed("x"), update_line(&v), version_installed_newer(&v, &v), broken_line("x"), reinstall_line(&v)] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
         let (a, b, c) = (|| "A".to_string(), || "B".to_string(), || "C".to_string());

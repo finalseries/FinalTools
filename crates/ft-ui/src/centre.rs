@@ -30,7 +30,7 @@ mod shop;
 mod sign;
 
 pub use roster::{Entering, KeyRow, Member, PickRow, Roster, RosterLine, Token};
-pub use shop::{Act, Aside, Block, Fact, Hero, Mate, Sheet, Shot, Strip, Ware, SHEET};
+pub use shop::{Act, Block, Fact, Hero, Sheet, Shot, Strip, Ware, SHEET};
 pub use sign::Sign;
 
 /// The column of pages: its width, a row's height (a row with a second line is higher) and a group's name's.
@@ -38,6 +38,9 @@ pub const NAV: f32 = 196.0;
 const NAV_ROW: f32 = 30.0;
 const NAV_ROW_TWO: f32 = 42.0;
 const NAV_NAME: f32 = 28.0;
+/// What a page lists under its row: where the icons begin, and their side.
+const LEAF_IN: f32 = 18.0;
+const LEAF_ICON: f32 = 20.0;
 /// The column's foot, as high as the top row; the person's picture and the gear in it.
 const FOOT: f32 = bar::HEIGHT;
 const PERSON: f32 = 40.0;
@@ -228,7 +231,36 @@ pub struct NavPage {
     pub count: usize,
     /// The page takes the whole window, this column with it: a mark at the row's end says so.
     pub leads: bool,
+    /// What the page is about, one at a time: listed under its row.
+    pub fold: Option<Fold>,
     pub selected: bool,
+}
+
+/// The things a page shows one of, under the page's row in the column. A mark at the end of that row says whether they are
+/// listed; a press on it is the page's own ([`Event::Page`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fold {
+    /// A row pressed, or gone to with the arrows, is [`Event::Select`] with its place.
+    pub id: Id,
+    pub open: bool,
+    pub rows: Vec<Leaf>,
+    /// The one the page shows: it is marked in the page's place.
+    pub selected: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Leaf {
+    pub picture: Option<Picture>,
+    pub name: String,
+    /// A second line; empty when there is nothing to say.
+    pub note: String,
+}
+
+impl NavPage {
+    /// The row that is marked under its own while its things are listed.
+    fn leaf(&self) -> Option<usize> {
+        self.fold.as_ref().filter(|f| f.open).and_then(|f| f.selected.filter(|&r| r < f.rows.len()))
+    }
 }
 
 /// Pages of one kind under the name of it.
@@ -262,9 +294,7 @@ pub struct Scene {
     pub typed: (String, u32),
     /// The page has the window to itself: no column of pages, no foot.
     pub wide: bool,
-    /// Between the column of pages and the page.
-    pub aside: Option<Aside>,
-    /// The same, for things of many kinds.
+    /// Between the column of pages and the page: things of many kinds, of which the page shows the one chosen.
     pub roster: Option<Roster>,
     /// The name of the side that is home, on a row above the pages of the other.
     pub home: Option<String>,
@@ -278,7 +308,7 @@ pub struct Scene {
     pub page: u32,
     pub title: String,
     /// At the end of the title's line.
-    pub lead: Option<Button>,
+    pub lead: Vec<Button>,
     pub items: Vec<Item>,
     /// Under the page, not scrolled with it: texts, and buttons beside them.
     pub foot: Vec<Item>,
@@ -299,8 +329,7 @@ impl Scene {
             Some(Sheet::Pick { field, .. }) => field.as_ref(),
             _ => None,
         };
-        let columns = self.aside.iter().filter_map(|a| a.field.as_ref()).chain(self.roster.iter().filter_map(|r| r.field.as_ref()));
-        self.items.iter().chain(columns).chain(entered).chain(over).filter(|i| matches!(i, Item::Field { .. }))
+        self.items.iter().chain(self.roster.iter().filter_map(|r| r.field.as_ref())).chain(entered).chain(over).filter(|i| matches!(i, Item::Field { .. }))
     }
 
     /// Whether shelf `id` has a row with this key.
@@ -316,9 +345,8 @@ impl Scene {
             Some(Sheet::Ask { buttons, .. } | Sheet::Pick { buttons, .. }) => buttons.iter().any(there),
             Some(Sheet::Look { .. }) => false,
             None => {
-                let under = self.aside.iter().flat_map(|a| &a.under);
                 let own = self.lead.iter().chain(self.roster.iter().flat_map(Roster::all_buttons));
-                self.items.iter().chain(&self.foot).chain(under).flat_map(Item::all_buttons).chain(own).any(there)
+                self.items.iter().chain(&self.foot).flat_map(Item::all_buttons).chain(own).any(there)
             }
         }
     }
@@ -361,7 +389,7 @@ pub enum Event {
     Click(Id),
     /// Option `usize` of a choice, or one of a row of screenshots.
     Choose(Id, usize),
-    /// Row `usize` of a list, a shelf or the column beside the page.
+    /// Row `usize` of a list, a shelf, the column beside the page, or of what a page of the column lists under it.
     Select(Id, usize),
     /// The button at the end of row `usize` of a shelf, the cross of a token, the keys of a [`Item::Keys`] row; Delete on
     /// a row of a [`Roster`].
@@ -527,6 +555,9 @@ enum Kind {
     Sheet,
 }
 
+/// A page of the column as it was drawn: its key, whether it is the one shown, how many rows it lists, and which is marked.
+type Shown = (u32, bool, usize, Option<usize>);
+
 pub struct Centre {
     host: Rc<dyn CentreHost>,
     page: u32,
@@ -547,8 +578,6 @@ pub struct Centre {
     typed: u32,
     /// The keyboard's place on a page with nothing else for it.
     ground: FocusHandle,
-    aside_scroll: ScrollHandle,
-    aside_shown: Option<usize>,
     /// The same of a [`Roster`], the keyboard's place on its rows, and whether the page shows in its place.
     roster_scroll: ScrollHandle,
     roster_shown: Option<usize>,
@@ -561,7 +590,7 @@ pub struct Centre {
     look_end: Option<usize>,
     nav_scroll: ScrollHandle,
     /// The page the column last showed as selected, and every page it showed.
-    nav_shown: (Option<u32>, Vec<u32>),
+    nav_shown: Vec<Shown>,
     /// The button to bring into sight in the frame being made.
     reveal: Option<Id>,
     logo: Option<(u32, Picture)>,
@@ -904,8 +933,6 @@ impl Centre {
             left: Vec::new(),
             typed: 0,
             ground: cx.focus_handle(),
-            aside_scroll: ScrollHandle::new(),
-            aside_shown: None,
             roster_scroll: ScrollHandle::new(),
             roster_shown: None,
             roster_focus: button_focus(cx),
@@ -914,7 +941,7 @@ impl Centre {
             under_sheet: None,
             look_end: None,
             nav_scroll: ScrollHandle::new(),
-            nav_shown: (None, Vec::new()),
+            nav_shown: Vec::new(),
             reveal: None,
             logo: None,
             icons: Rc::default(),
@@ -1130,23 +1157,98 @@ impl Centre {
             )
     }
 
+    /// What a page of the column lists under its row.
+    fn leaves(&self, fold: &Fold, reveal: bool, look: &Look, scale: f32) -> AnyElement {
+        let t = look.t;
+        let id = fold.id;
+        let rows = fold.rows.iter().enumerate().map(|(r, leaf)| {
+            let (host, chosen) = (self.host.clone(), fold.selected == Some(r));
+            let (first, second): (Hsla, Hsla) = if chosen { (look.on_accent, look.on_accent) } else { (t.text.into(), t.secondary.into()) };
+            div()
+                .id(("ft-leaf", r))
+                .debug_selector(move || format!("ft-leaf-{id}-{r}"))
+                .relative()
+                .children((chosen && reveal).then(|| into_sight(&self.nav_scroll)))
+                .cursor_pointer()
+                .on_click(move |_, _, _| host.event(Event::Select(id, r)))
+                .h(px(if leaf.note.is_empty() { NAV_ROW } else { NAV_ROW_TWO }))
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .pl(px(LEAF_IN))
+                .pr(px(8.0))
+                .rounded(px(glass::ROW_RADIUS))
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .when(chosen, |d| d.accented(&t))
+                .when(!chosen, |d| d.hover(|s| glass::lit(s, &t, look.hover)))
+                .child(match &leaf.picture {
+                    Some(_) => shop::tile(leaf.picture.as_ref(), LEAF_ICON, look, scale),
+                    // Puzzle, with no tile round it: that is not seen on the accent.
+                    None => div().w(px(LEAF_ICON)).flex_none().flex().justify_center().child(Self::glyph("\u{EA86}", 14.0).text_color(second)).into_any_element(),
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(shop::cut(&leaf.name).line_height(px(18.0)).text_color(first))
+                        .children((!leaf.note.is_empty()).then(|| shop::cut(&leaf.note).text_size(px(SMALL)).line_height(px(16.0)).text_color(second))),
+                )
+        });
+        let (host, selected, count) = (self.host.clone(), fold.selected, fold.rows.len());
+        // One Tab stop: the arrows go from row to row.
+        div()
+            .id(("ft-leaves", id as usize))
+            .debug_selector(move || format!("ft-item-{id}"))
+            .tab_index(0)
+            .flex_none()
+            .rounded(px(glass::ROW_RADIUS))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .focus_visible(|s| s.border_color(look.accent))
+            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let to = match (event.keystroke.key.as_str(), selected) {
+                    ("home", _) | ("down", None) => 0,
+                    ("down", Some(s)) => (s + 1).min(count - 1),
+                    ("up", Some(s)) => s.saturating_sub(1),
+                    ("end", _) => count - 1,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                if selected != Some(to) {
+                    host.event(Event::Select(id, to));
+                }
+            })
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .children(rows)
+            .into_any_element()
+    }
+
     /// The column of pages.
-    fn nav(&mut self, scene: &Scene, look: &Look) -> impl IntoElement {
+    fn nav(&mut self, scene: &Scene, look: &Look, scale: f32) -> impl IntoElement {
         let t = look.t;
         // A page newly selected is brought into sight, and so is the selected one when a search or its end leaves other
         // pages around it. Else the column stays where the person scrolled it.
-        let pages = || scene.nav.iter().flat_map(|g| &g.pages);
-        let shown = (pages().find(|p| p.selected).map(|p| p.key), pages().map(|p| p.key).collect());
+        let shown: Vec<Shown> = scene.nav.iter().flat_map(|g| &g.pages).map(|p| (p.key, p.selected, p.fold.as_ref().map_or(0, |f| if f.open { f.rows.len() } else { 0 }), p.leaf())).collect();
         let reveal = self.nav_shown != shown;
         self.nav_shown = shown;
         let groups = scene.nav.iter().map(|g| {
-            let rows = g.pages.iter().map(|p| {
+            let rows = g.pages.iter().flat_map(|p| {
                 let (host, key) = (self.host.clone(), p.key);
-                let (first, second): (Hsla, Hsla) = if p.selected { (look.on_accent, look.on_accent) } else { (t.text.into(), t.secondary.into()) };
-                option(("ft-nav", key as usize), look, p.selected, move |_| host.event(Event::Page(key)))
+                // With the one it shows marked under it, the page's own row is not.
+                let marked = p.selected && p.leaf().is_none();
+                let (first, second): (Hsla, Hsla) = if marked { (look.on_accent, look.on_accent) } else { (t.text.into(), t.secondary.into()) };
+                let row = option(("ft-nav", key as usize), look, marked, move |_| host.event(Event::Page(key)))
                     .debug_selector(move || format!("ft-nav-{key}"))
                     .relative()
-                    .children((p.selected && reveal).then(|| into_sight(&self.nav_scroll)))
+                    .children((marked && reveal).then(|| into_sight(&self.nav_scroll)))
                     .h(px(if p.note.is_empty() { NAV_ROW } else { NAV_ROW_TWO }))
                     .flex_none()
                     .flex()
@@ -1157,8 +1259,8 @@ impl Centre {
                     .rounded(px(glass::ROW_RADIUS))
                     .border_1()
                     .border_color(gpui::transparent_black())
-                    .when(p.selected, |d| d.accented(&t))
-                    .when(!p.selected, |d| d.hover(|s| glass::lit(s, &t, look.hover)))
+                    .when(marked, |d| d.accented(&t))
+                    .when(!marked, |d| d.hover(|s| glass::lit(s, &t, look.hover)))
                     .child(div().flex_none().font_family(GLYPH_FONT).text_size(px(16.0)).line_height(px(20.0)).text_color(second).child(SharedString::from(p.glyph.to_string())))
                     .child(
                         div()
@@ -1168,8 +1270,12 @@ impl Centre {
                             .child(div().overflow_hidden().text_ellipsis().line_height(px(18.0)).text_color(first).child(shared(&p.label)))
                             .children((!p.note.is_empty()).then(|| div().overflow_hidden().text_ellipsis().text_size(px(SMALL)).line_height(px(16.0)).text_color(second).child(shared(&p.note)))),
                     )
-                    .children((p.count > 0).then(|| div().flex_none().text_size(px(SMALL)).line_height(px(16.0)).text_color(if p.selected { look.on_accent } else { t.accent.0 }).child(shared(&p.count.to_string()))))
+                    .children((p.count > 0).then(|| div().flex_none().text_size(px(SMALL)).line_height(px(16.0)).text_color(if marked { look.on_accent } else { t.accent.0 }).child(shared(&p.count.to_string()))))
                     .children(p.leads.then(|| Self::glyph("\u{E76C}", 10.0).text_color(second)))
+                    // ChevronUp and ChevronDown.
+                    .children(p.fold.as_ref().map(|f| Self::glyph(if f.open { "\u{E70E}" } else { "\u{E70D}" }, 10.0).text_color(second)));
+                let leaves = p.fold.as_ref().filter(|f| f.open && !f.rows.is_empty()).map(|f| self.leaves(f, reveal, look, scale));
+                std::iter::once(row.into_any_element()).chain(leaves)
             });
             let name = (!g.name.is_empty()).then(|| div().h(px(NAV_NAME)).flex_none().flex().items_end().pb(px(4.0)).px(px(10.0)).text_size(px(SMALL)).line_height(px(16.0)).text_color(t.secondary).child(shared(&g.name)));
             div().flex_none().flex().flex_col().gap(px(2.0)).children(name).children(rows)
@@ -1799,8 +1905,6 @@ impl Centre {
         }
         self.page = scene.page;
         self.scroll = ScrollHandle::new();
-        self.aside_scroll = ScrollHandle::new();
-        self.aside_shown = None;
         self.roster_scroll = ScrollHandle::new();
         self.roster_shown = None;
         self.roster_open = false;
@@ -1824,16 +1928,14 @@ impl Centre {
         }
     }
 
-    /// What stands under the page and does not scroll with it: the buttons beside the texts, or under them where a column
-    /// leaves the page of a small window little room.
-    fn page_foot(&mut self, items: &[Item], beside: bool, look: &Look, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// What stands under the page and does not scroll with it: the buttons beside the texts.
+    fn page_foot(&mut self, items: &[Item], look: &Look, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if items.is_empty() {
             return None;
         }
         let texts: Vec<AnyElement> = items.iter().filter_map(|item| Self::text(item, look)).collect();
         let buttons: Vec<AnyElement> = items.iter().flat_map(|item| self.buttons(item, false, look, window, cx)).collect();
-        let under = beside && f32::from(window.viewport_size().width) < shop::BESIDE;
-        let texts = (!texts.is_empty()).then(|| div().min_w_0().when(!under, |d| d.flex_1()).flex().flex_col().gap(px(2.0)).children(texts));
+        let texts = (!texts.is_empty()).then(|| div().min_w_0().flex_1().flex().flex_col().gap(px(2.0)).children(texts));
         Some(
             div()
                 .relative()
@@ -1842,7 +1944,10 @@ impl Centre {
                 .px(px(PAGE_PAD))
                 .py(px(12.0))
                 .flex()
-                .map(|d| if under { d.flex_col().gap(px(8.0)) } else { d.flex_row().items_center().justify_end().gap(px(14.0)) })
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(14.0))
                 .child(glass::hairline(&look.t, PAGE_PAD).top_0())
                 .children(texts)
                 .child(div().flex_none().flex().flex_row().justify_end().gap(px(14.0)).children(buttons))
@@ -1890,7 +1995,7 @@ impl Render for Centre {
             window.on_next_frame(move |_, _| host.event(Event::Frame));
         }
         let top = self.top(&scene, &look, travel.map_or(1.0, |t| t.seen), scale, cx);
-        let nav = (!scene.wide).then(|| self.nav(&scene, &look).into_any_element());
+        let nav = (!scene.wide).then(|| self.nav(&scene, &look, scale).into_any_element());
         let turned = self.turn(scene.roster.as_ref(), window, cx);
         self.follow_sheet(scene.sheet.as_ref(), window, cx);
         // A button the host names for the first time gets the keyboard before the items are made, so that it draws
@@ -1910,7 +2015,7 @@ impl Render for Centre {
         }
         self.reveal = scene.focus.filter(|_| asked).map(|(id, _)| id);
         // The page's children, top to bottom: the title, then each part that draws something.
-        let lead = self.buttons_as(scene.lead.as_slice(), Kind::Ground, &look, window, cx);
+        let lead = self.buttons_as(&scene.lead, Kind::Ground, &look, window, cx);
         let title = (!scene.title.is_empty()).then(|| {
             let name = div().flex_1().min_w_0().text_size(px(17.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(shared(&scene.title));
             div().px(px(2.0)).pb(px(4.0)).flex().flex_row().items_center().gap(px(8.0)).child(name).children(lead).into_any_element()
@@ -1927,10 +2032,8 @@ impl Render for Centre {
         // Rows bring their own space beside them.
         let rows = scene.items.iter().any(|i| matches!(i, Item::Shelf { .. }));
         let (pad, pad_top) = if rows { (bar::MARGIN, 12.0) } else { (PAGE_PAD, PAGE_PAD) };
-        let whole = scene.wide || scene.aside.is_some();
-        let foot = self.page_foot(&scene.foot, scene.aside.is_some(), &look, window, cx);
+        let foot = self.page_foot(&scene.foot, &look, window, cx);
         let wide = f32::from(window.viewport_size().width);
-        let aside = scene.aside.as_ref().map(|a| self.aside(a, &look, wide, window, cx));
         let roster = scene.roster.as_ref().filter(|_| !turned).map(|r| self.roster(r, &look, window, cx));
         // The column has the page's place where there is no room for both.
         let covered = roster.is_some() && Roster::alone(wide);
@@ -1970,7 +2073,7 @@ impl Render for Centre {
             .px(px(pad))
             .pt(px(pad_top))
             .pb(px(PAGE_PAD))
-            .children(children.into_iter().map(|child| div().w_full().when(!whole, |d| d.max_w(px(PAGE_WIDE))).flex_none().child(child)));
+            .children(children.into_iter().map(|child| div().w_full().when(!scene.wide, |d| d.max_w(px(PAGE_WIDE))).flex_none().child(child)));
         div()
             .id("ft-centre")
             .key_context("FtCentre")
@@ -2026,7 +2129,6 @@ impl Render for Centre {
                     .flex()
                     .flex_row()
                     .children(nav)
-                    .children(aside)
                     .children(roster)
                     .children((!covered).then(|| {
                         div()
@@ -2069,9 +2171,14 @@ mod tests {
         long: Cell<bool>,
         /// 移除 is the button the page is there for.
         strong: Cell<bool>,
+        /// So many things under 外观, listed or not, and the one its page shows.
+        leaves: Cell<usize>,
+        unfolded: Cell<bool>,
+        leaf: Cell<usize>,
         told: RefCell<Vec<Event>>,
     }
 
+    const LEAVES: Id = 12;
     const SWITCH: Id = 7;
     const FIELD: Id = 8;
     const CANCEL: Id = 9;
@@ -2080,11 +2187,15 @@ mod tests {
 
     impl CentreHost for Pages {
         fn scene(&self) -> Rc<Scene> {
-            let page = |key: u32, label: &str| NavPage { key, glyph: '\u{E713}', label: label.to_string(), note: String::new(), count: 0, leads: false, selected: key == self.shown.get() };
+            let page = |key: u32, label: &str| NavPage { key, glyph: '\u{E713}', label: label.to_string(), note: String::new(), count: 0, leads: false, fold: None, selected: key == self.shown.get() };
             let mut nav = vec![
                 NavGroup { name: "设置".to_string(), pages: vec![page(0, "常规"), page(1, "外观")] },
                 NavGroup { name: "插件".to_string(), pages: vec![page(2, "商店")] },
             ];
+            if self.leaves.get() > 0 {
+                let rows = (0..self.leaves.get()).map(|r| Leaf { name: format!("插件{r}"), ..Leaf::default() }).collect();
+                nav[0].pages[1].fold = Some(Fold { id: LEAVES, open: self.unfolded.get(), rows, selected: (self.shown.get() == 1).then(|| self.leaf.get()) });
+            }
             if self.long.get() {
                 nav[1].pages.extend((3..90).map(|key| page(key, "更多")));
             }
@@ -2112,6 +2223,7 @@ mod tests {
                     self.visit.set(self.visit.get() + 1);
                 }
                 Event::Search(text) => self.found.set(!text.is_empty()),
+                Event::Select(LEAVES, r) => self.leaf.set(*r),
                 Event::Click(SWITCH) => self.on.set(!self.on.get()),
                 _ => {}
             }
@@ -2157,6 +2269,33 @@ mod tests {
         assert_eq!(host.told(), [Event::Leave]);
         click(&mut cx, "ft-close");
         assert_eq!(host.told(), [Event::Close]);
+    }
+
+    /// What a page lists under its row: there while it is unfolded, one Tab stop whose arrows go from row to row, and the one
+    /// the page shows is brought into sight.
+    #[gpui::test]
+    fn a_page_lists_what_it_is_about_under_its_row(cx: &mut TestAppContext) {
+        let (host, view, mut cx) = shown(cx);
+        host.leaves.set(40);
+        host.shown.set(1);
+        redraw(&view, &mut cx);
+        assert!(cx.debug_bounds("ft-leaf-12-0").is_none(), "folded");
+        host.unfolded.set(true);
+        redraw(&view, &mut cx);
+        let (page, first, second) = (cx.debug_bounds("ft-nav-1").unwrap(), cx.debug_bounds("ft-leaf-12-0").unwrap(), cx.debug_bounds("ft-leaf-12-1").unwrap());
+        assert!(page.bottom() <= first.top() && first.bottom() <= second.top() && first.right() <= px(NAV), "{page:?} {first:?} {second:?}");
+        click(&mut cx, "ft-leaf-12-2");
+        redraw(&view, &mut cx);
+        cx.simulate_keystrokes("down");
+        redraw(&view, &mut cx);
+        assert_eq!(host.told(), [Event::Select(LEAVES, 2), Event::Select(LEAVES, 3)]);
+        cx.simulate_keystrokes("end");
+        redraw(&view, &mut cx);
+        redraw(&view, &mut cx);
+        cx.simulate_keystrokes("down");
+        assert_eq!(host.told(), [Event::Select(LEAVES, 39)], "there is none under the last");
+        assert!(in_sight(&mut cx, "ft-leaf-12-39"));
+        assert!(!in_sight(&mut cx, "ft-leaf-12-0"), "the column went to the one chosen");
     }
 
     /// The column's frame: the row to the side that is home, the person and the gear each reach the host, and stay in
@@ -2416,14 +2555,12 @@ mod tests {
         assert_eq!(host.told(), [Event::Typed(FIELD, "abc".to_string()), Event::Cut(FIELD)]);
     }
 
-    /// A store of so many rows, each with a page of its own, and the column of the installed ones.
+    /// A store of so many rows, each with a page of its own.
     #[derive(Default)]
     struct Shop {
         rows: Cell<usize>,
         /// The row whose page is shown.
         page: Cell<Option<usize>>,
-        /// The page shown has the installed ones beside it.
-        beside: Cell<bool>,
         ask: Cell<bool>,
         /// What asks has much to say: its name, and the rest, this many times over.
         wordy: Cell<(usize, usize)>,
@@ -2432,8 +2569,6 @@ mod tests {
         shot: Cell<Option<(u32, u32)>>,
         /// A button of the page the host names.
         named: Cell<Option<(Id, u32)>>,
-        /// The way to the store under the column cannot be pressed.
-        shut: Cell<bool>,
         /// The rows' buttons, and the page's, are signs.
         sign: Cell<Option<Sign>>,
         told: RefCell<Vec<Event>>,
@@ -2443,10 +2578,7 @@ mod tests {
     const YES: Id = 21;
     const NO: Id = 22;
     const SHOTS: Id = 23;
-    const MATES: Id = 24;
-    const LEAD: Id = 27;
     const LINK: Id = 25;
-    const STORE: Id = 26;
 
     impl CentreHost for Shop {
         fn scene(&self) -> Rc<Scene> {
@@ -2474,7 +2606,6 @@ mod tests {
                 Some(r) => Scene {
                     back: true,
                     page: 1 + r as u32,
-                    aside: self.beside.get().then(|| Aside { id: MATES, lead: Some(Button::new(LEAD, "全部")), groups: vec![("甲".to_string(), vec![Mate::default(); 2]), ("乙".to_string(), vec![Mate::default()])], selected: Some(1), foot: Some(('S', Button { enabled: !self.shut.get(), ..Button::new(STORE, "商店") })), ..Aside::default() }),
                     items: vec![
                         Item::Hero(Hero { name: "名".to_string(), large: true, buttons: vec![Button { sign: self.sign.get(), ..Button::new(YES, "安装") }], ..Hero::default() }),
                         Item::Shots { id: SHOTS, shots: vec![Shot::default(), Shot::default()] },
@@ -3085,31 +3216,6 @@ mod tests {
         redraw(&view, &mut cx);
         assert!(cx.debug_bounds("ft-sheet").is_none());
         assert!(cx.debug_bounds("ft-item-25").is_some(), "the facts, under the rest in a narrow window");
-    }
-
-    /// The rows beside the page are numbered through their groups; a press and the arrows choose one.
-    #[gpui::test]
-    fn the_column_beside_the_page_tells_which_row_is_chosen(cx: &mut TestAppContext) {
-        let (host, view, mut cx) = shop(cx, 3);
-        host.page.set(Some(0));
-        host.beside.set(true);
-        redraw(&view, &mut cx);
-        click(&mut cx, "ft-mate-24-2");
-        cx.simulate_keystrokes("up down home");
-        assert_eq!(host.told(), [Event::Select(MATES, 2), Event::Select(MATES, 0), Event::Select(MATES, 2), Event::Select(MATES, 0)]);
-        click(&mut cx, "ft-item-27");
-        assert_eq!(host.told(), [Event::Click(LEAD)]);
-        click(&mut cx, "ft-item-26");
-        host.shut.set(true);
-        redraw(&view, &mut cx);
-        click(&mut cx, "ft-item-26");
-        assert_eq!(host.told(), [Event::Click(STORE)], "once: it cannot be pressed now");
-        // Another page with the same row chosen brings that row into sight again.
-        assert_eq!(view.read_with(&cx, |this, _| this.aside_shown), Some(1));
-        host.beside.set(false);
-        host.page.set(Some(1));
-        redraw(&view, &mut cx);
-        assert_eq!(view.read_with(&cx, |this, _| this.aside_shown), None);
     }
 
     /// A host with one long list whose rows have icons; it has the picture of the first row only.

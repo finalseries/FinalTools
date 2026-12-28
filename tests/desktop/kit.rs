@@ -1863,7 +1863,7 @@ timeline:
     /// unseen.
     pub fn quit_clean(mut self) {
         let code = self.stop_within(Duration::from_secs(15));
-        assert_eq!(code, Some(0), "the launcher exits 0 after WM_CLOSE");
+        assert_eq!(code, Some(0), "the launcher exits 0 after WM_CLOSE; launcher log:\n{}", launcher_log(&self.log));
     }
 
     /// Sends a test command to this test's own launcher (04-preferences' 10.2). Refuses a handle that is gone or

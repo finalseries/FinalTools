@@ -861,6 +861,12 @@ pub(super) fn summon_by(slot: HotkeySlot) {
     }
     // 03: an allowed summon ends a tool; its window goes once the launcher or the history took the foreground.
     let ending = if allowed { (picker::take_for_summon(), info::take_for_summon()) } else { (None, None) };
+    // 管理中心 went under another program's window and was the last of the two in use: it is what comes back, not the input
+    // window over it. The next press, with it in front, is the input window's.
+    if mode == Mode::Launcher && allowed && !visible && !counts_as_ours(fg) && !settings::holds(fg) && settings::come_back() {
+        trace(|| "hotkey: the management centre comes back".to_string());
+        return;
+    }
     surface_step(surface::Event::Hotkey { mode, focused, allowed }, Some(at));
     surface_step(surface::Event::StepEnded, Some(at));
     drop(ending);

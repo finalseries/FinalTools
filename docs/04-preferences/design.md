@@ -1354,7 +1354,7 @@ behaves*? Then it is a setting.
 | Side | Group | Pages |
 |---|---|---|
 | 管理中心 | 指令 | 指令, 指令快捷键, 动作与搜索引擎 |
-| 管理中心 | 插件 | 已安装, 商店 |
+| 管理中心 | 插件 | 我的插件, 商店 |
 | 设置 | 系统 | 常规, 快速设置, 外观, 快捷键, 免打扰 |
 | 设置 | 功能 | 输入窗, 动作, 剪贴板历史, 截图与贴图 |
 | 设置 | 维护 | 数据, 关于 |
@@ -1365,8 +1365,16 @@ behaves*? Then it is a setting.
 - **管理中心 is home.** The logo leads there: from the input window, and from anywhere in the centre. In 设置 a row at the top
   of the column does the same.
 - **The store has the window to itself** (2026-12-24): 商店 and a plug-in's page show no column, the chip names the store, and its box
-  searches the plug-ins (`docs/08-plugins/store.md`, section 6). They lie one and two steps deeper than 已安装, so back leads through them in order.
+  searches the plug-ins (`docs/08-plugins/store.md`, section 6). They lie one and two steps deeper than 我的插件, so back leads through them in order.
   How a page was left comes back with it: `TRAIL` keeps each page's visit, by which its place and search are found again.
+- **我的插件 lists the installed plug-ins under its row** (2026-12-28, the owner's wish; the page was 已安装, with a column of its own beside
+  the pages). The page has the room to the right for the plug-in chosen (`docs/08-plugins/store.md`, section 6). 指令 keeps its column: its
+  rows are hundreds, of many kinds.
+- **What was open comes back** (2026-12-28, the owner's wish). A press on another program covers 管理中心, which stays open as REQ-402 has
+  it. The summon hotkey, or a tap of the Win key, then brings it to the front again, on its page and as it was left, instead of the input window
+  over it (`centre::come_back`), if it was in use after the input window was. With it in front, the hotkey is the input window's as before, and from then on
+  the input window is what comes. Closed (×, Esc, Alt+F4) or minimised, it was put away; it does not come back by the hotkey. The tray's 显示输入窗 and a
+  second start mean the input window, always.
 - **The foot of the column** does not scroll: the person, and the gear, lit while the settings are open.
 - **Back goes up, never sideways** (`TRAIL`). 管理中心, 设置, the account are three depths. Going deeper remembers the page
   left; moving on one level or up forgets what is below. So at most three steps back lead out.
