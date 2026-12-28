@@ -32,8 +32,8 @@ struct Sung {
     letters: f32,
     /// As many as have the colour: the same, or without animations all of the word that is sung.
     lit: f32,
-    /// No more will be.
-    all: bool,
+    /// As many as will be.
+    all: f32,
 }
 
 /// What is sung after `gone` milliseconds, evenly from mark to mark.
@@ -47,9 +47,8 @@ fn sung(marks: &[(u32, u16)], gone: f32, still: bool) -> Option<Sung> {
     };
     let part = (gone - from.0 as f32) / to.0.saturating_sub(from.0).max(1) as f32;
     let letters = f32::from(from.1) + f32::from(to.1 - from.1) * part;
-    // Marks may follow at which nothing more is sung.
     let lit = if still { to.1.into() } else { letters };
-    Some(Sung { letters, lit, all: lit >= last.1.into() && letters >= last.1.into() })
+    Some(Sung { letters, lit, all: last.1.into() })
 }
 
 impl Glide {
@@ -135,10 +134,13 @@ pub(crate) fn glides(text: SharedString, glide: Glide, rest: Hsla) -> impl IntoE
             let (wide, room) = (f32::from(line.width()), f32::from(b.size.width));
             let over = wide - room;
             let end = |letters| end_of(&text, letters, |i| line.x_for_index(i));
-            let (till, lit) = (glide.sung.map(|s| end(s.letters)), glide.sung.map(|s| end(s.lit)));
+            let till = glide.sung.map(|s| end(s.letters));
+            let lit = glide.sung.and_then(|s| if s.lit == s.letters { till } else { Some(end(s.lit)) });
             let long = over > 0.5;
-            let gone = if long { glide.shift(wide / f32::from(font), over, room, till) } else { 0. };
-            let more = glide.sung.map_or(long && gone < over, |s| !s.all);
+            let shift = |till| if long { glide.shift(wide / f32::from(font), over, room, till) } else { 0. };
+            let gone = shift(till);
+            // Once all of it has its colour and is where it stays, marks may follow at which nothing more is sung.
+            let more = glide.sung.map_or(long && gone < over, |s| s.lit < s.all || s.letters < s.all && gone < shift(Some(end(s.all))));
             if glide.moves && more {
                 window.request_animation_frame();
             }
@@ -220,15 +222,15 @@ mod tests {
     #[test]
     fn the_words_are_sung_from_mark_to_mark() {
         let marks = [(100, 0), (300, 4), (500, 4), (900, 6)];
-        let at = |gone, still| sung(&marks, gone, still).map(|s| (s.letters, s.lit, s.all)).unwrap();
+        let at = |gone, still| sung(&marks, gone, still).map(|s| (s.letters, s.lit)).unwrap();
         let of = [0., 100., 200., 400., 700., 900., 5_000.].map(|gone| at(gone, false));
         assert_eq!(of.map(|s| s.0), [0., 0., 2., 4., 5., 6., 6.]);
-        assert!(of.iter().all(|s| s.0 == s.1 && s.2 == (s.0 == 6.)));
-        assert_eq!([50., 100., 600., 900.].map(|gone| at(gone, true)), [(0., 0., false), (0., 4., false), (4.5, 6., false), (6., 6., true)]);
+        assert!(of.iter().all(|s| s.0 == s.1));
+        assert_eq!([50., 100., 600., 900.].map(|gone| at(gone, true)), [(0., 0.), (0., 4.), (4.5, 6.), (6., 6.)]);
         let all = |marks: &[(u32, u16)], gone| sung(marks, gone, false).map(|s| (s.letters, s.all));
-        assert_eq!(all(&[(300, 1), (300, 2)], 300.), Some((2., true)));
-        assert_eq!((all(&[], 5.), all(&[(0, 0), (9, 0)], 5.)), (None, Some((0., true))));
-        assert_eq!(all(&[(0, 0), (100, 1), (60_000, 1)], 100.), Some((1., true)), "nothing more is sung");
+        assert_eq!(all(&[(300, 1), (300, 2)], 300.), Some((2., 2.)));
+        assert_eq!((all(&[], 5.), all(&[(0, 0), (9, 0)], 5.)), (None, Some((0., 0.))));
+        assert_eq!(all(&[(0, 0), (100, 1), (60_000, 1)], 100.), Some((1., 1.)), "nothing more is sung");
         // Two letters and a half, of which the third is twice as wide.
         let x = |i: usize| px([0., 10., 10., 10., 20., 40.][i]);
         assert_eq!([0., 2.5, 3., 9.].map(|n| end_of("a一c", n, x)), [0., 30., 40., 40.]);
