@@ -188,9 +188,32 @@ fn keys_that_went_up_unseen_are_let_go_of() {
     board.now += 2 * SECOND;
     board.stroke(&[0x41]);
     assert_eq!(board.text(), None);
-    board.keys.sync(board.now, |code| code == CTRL);
+    board.keys.sync(board.now, |code| code == 0xA2);
     board.stroke(&[0x41]);
     assert_eq!(board.text().unwrap(), "Ctrl + A");
+}
+
+/// It was down before the recording began. Were it still held after that, what
+/// is typed would be shown as shortcuts.
+#[test]
+fn a_modifier_on_either_side_goes_up_again() {
+    for (side, code, second) in [(0xA2, CTRL, false), (0xA3, CTRL, true), (0xA4, ALT, false), (0xA5, ALT, true), (0xA1, SHIFT, true), (WIN, WIN, true), (0x5C, 0x5C, true)] {
+        for shown in Shown::ALL {
+            let mut board = Board::new(shown);
+            board.keys.sync(board.now, |asked| asked == side);
+            board.keys.release(Key::new(code, second), board.now);
+            assert_eq!(board.text(), None, "it was not pressed in the film");
+            board.stroke(&[0x50]);
+            let typed = (shown == Shown::All).then(|| "P".to_owned());
+            assert_eq!(board.text(), typed, "{side:x}");
+        }
+    }
+    // Gone unseen, and then its end comes all the same.
+    let mut board = Board::new(Shown::All);
+    board.down(CTRL);
+    board.keys.sync(board.now, |_| false);
+    board.up(CTRL);
+    assert_eq!(board.text(), None);
 }
 
 const REGION: DesktopRect = DesktopRect { left: -300, top: 100, right: 500, bottom: 700 };

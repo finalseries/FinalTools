@@ -150,7 +150,11 @@ struct Painter {
     /// The hint that is on the screen, and how strong.
     shown: Option<(Hint, Point, u8)>,
     trailing: bool,
-    heard: u64,
+    /// When there was something of the keys and of the mouse.
+    typed: u64,
+    moved: u64,
+    /// The devices Windows does not let it read.
+    deaf: [bool; 2],
 }
 
 impl Painter {
@@ -169,7 +173,9 @@ impl Painter {
             trail: window()?,
             shown: None,
             trailing: false,
-            heard: 0,
+            typed: 0,
+            moved: 0,
+            deaf: [false; 2],
         })
     }
 
@@ -185,8 +191,8 @@ impl Painter {
                 break;
             }
             if now_wanted != wanted {
-                let hears = self.follow(wanted, now_wanted);
-                lock(shared).deaf = !hears;
+                self.follow(wanted, now_wanted);
+                lock(shared).deaf = self.deaf.contains(&true);
                 wanted = now_wanted;
             }
             let mut msg = MSG::default();
@@ -201,14 +207,27 @@ impl Painter {
             }
             let time = now();
             let listens = self.keys.is_some() || self.marks.is_some();
-            if listens && time.saturating_sub(self.heard) > QUIET {
-                self.sync(time);
+            if time.saturating_sub(self.typed) > QUIET {
+                self.sync_keys(time);
+            }
+            if time.saturating_sub(self.moved) > QUIET {
+                self.sync_marks(time);
             }
             if time >= next {
-                next = time + FRAME;
                 // The film is worth more than a mark. The next one is tried again.
                 let _ = self.show_hint(time);
                 let _ = self.show_marks(time);
+                // What comes while nothing is shown is not to wait for its turn.
+                let shows = self.shown.is_some() || self.trailing;
+                next = if shows { time + FRAME } else { 0 };
+            }
+            {
+                // The message that said so can be among those above. One that
+                // comes after this look ends the wait.
+                let shared = lock(shared);
+                if shared.over || shared.wanted != wanted {
+                    continue;
+                }
             }
             let wait = if self.shown.is_some() || self.trailing {
                 (next.saturating_sub(now()) / 10_000).max(1) as u32
@@ -224,30 +243,31 @@ impl Painter {
         self.follow(wanted, Wanted::default());
     }
 
-    /// False if Windows does not let it read what is wanted.
-    fn follow(&mut self, before: Wanted, wanted: Wanted) -> bool {
-        let mut hears = true;
+    fn follow(&mut self, before: Wanted, wanted: Wanted) {
         self.bar = wanted.bar;
         if wanted.keys != before.keys {
             self.keys = wanted.keys.map(|shown| Keys::new(shown, self.ends.clone()));
-            hears &= listen(KEYBOARD, wanted.keys.map(|_| self.hint.hwnd()));
+            self.deaf[0] = !listen(KEYBOARD, wanted.keys.map(|_| self.hint.hwnd()));
+            // What is held already belongs to what comes next.
+            self.sync_keys(now());
         }
         if wanted.pointer != before.pointer {
             let marks = || Marks::new(self.region, self.on.dpi);
             self.marks = wanted.pointer.then(marks);
-            hears &= listen(MOUSE, wanted.pointer.then_some(self.hint.hwnd()));
+            self.deaf[1] = !listen(MOUSE, wanted.pointer.then_some(self.hint.hwnd()));
+            self.sync_marks(now());
         }
-        // What is held already belongs to what comes next.
-        self.sync(now());
-        hears
     }
 
-    fn sync(&mut self, now: u64) {
-        self.heard = now;
-        let down = |code: u16| unsafe { GetAsyncKeyState(code.into()) } < 0;
+    fn sync_keys(&mut self, now: u64) {
+        self.typed = now;
         if let Some(keys) = &mut self.keys {
             keys.sync(now, down);
         }
+    }
+
+    fn sync_marks(&mut self, now: u64) {
+        self.moved = now;
         if let Some(marks) = &mut self.marks {
             // These are the buttons of the device, whichever way they are used.
             let swapped = swapped();
@@ -274,10 +294,12 @@ impl Painter {
             if read == 0 || read == u32::MAX {
                 return;
             }
-            self.heard = now();
+            let time = now();
             if input.header.dwType == RIM_TYPEKEYBOARD.0 {
+                self.typed = time;
                 self.key(&input.data.keyboard);
             } else if input.header.dwType == RIM_TYPEMOUSE.0 {
+                self.moved = time;
                 let mouse = &input.data.mouse;
                 let buttons = mouse.Anonymous.Anonymous;
                 self.pointer(
@@ -307,9 +329,9 @@ impl Painter {
             },
         );
         if flags & RI_KEY_BREAK != 0 {
-            keys.release(key, self.heard);
+            keys.release(key, self.typed);
         } else {
-            keys.press(key, self.heard, &keyboard());
+            keys.press(key, self.typed, &keyboard());
         }
     }
 
@@ -326,7 +348,7 @@ impl Painter {
         } else {
             (Press::Left, Press::Right)
         };
-        marks.moved(at, self.heard);
+        marks.moved(at, self.moved);
         for (press, down, up) in [
             (first, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP),
             (second, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP),
@@ -337,10 +359,10 @@ impl Painter {
             ),
         ] {
             if flags & down != 0 {
-                marks.press(press, at, own, self.heard);
+                marks.press(press, at, own, self.moved);
             }
             if flags & up != 0 {
-                marks.release(press, self.heard);
+                marks.release(press, self.moved);
             }
         }
         let way = match turn {
@@ -349,7 +371,7 @@ impl Painter {
             _ if flags & RI_MOUSE_HWHEEL != 0 => [Way::Left, Way::Right],
             _ => return,
         };
-        marks.turned(way[usize::from(turn > 0)], at, own, self.heard);
+        marks.turned(way[usize::from(turn > 0)], at, own, self.moved);
     }
 
     fn show_hint(&mut self, now: u64) -> Result<(), Notice> {
@@ -412,6 +434,10 @@ impl Hint {
         };
         upload(window, self.size, &self.pixels, origin, strength)
     }
+}
+
+fn down(code: u16) -> bool {
+    unsafe { GetAsyncKeyState(code.into()) < 0 }
 }
 
 /// The left button is on the right.
@@ -525,13 +551,21 @@ mod tests {
         after(both, &[MOUSE, KEYBOARD]);
         drop(input);
         assert!(listening().is_empty());
+        // However soon after the last word it has to end.
+        for n in 0..200 {
+            let input = Input::new(REGION, ON, Vec::new()).unwrap();
+            for turn in 0..n % 4 {
+                input.want(if turn % 2 == 0 { both } else { keys });
+            }
+        }
+        assert!(listening().is_empty());
     }
 
     #[test]
     fn keys_are_told_apart_as_the_keyboard_sends_them() {
         let mut painter = Painter::new(REGION, ON, Vec::new()).unwrap();
         painter.keys = Some(Keys::new(Shown::All, Vec::new()));
-        painter.heard = SECOND;
+        painter.typed = SECOND;
         let mut press = |code: VIRTUAL_KEY, make: u16, flags: u32| {
             painter.key(&RAWKEYBOARD {
                 MakeCode: make,

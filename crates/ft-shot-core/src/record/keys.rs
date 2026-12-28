@@ -53,6 +53,16 @@ impl Key {
         Self { code, second }
     }
 
+    /// The code Windows has for this one alone.
+    fn own_code(self) -> u16 {
+        match self.code {
+            SHIFT => 0xA0 + u16::from(self.second),
+            CTRL => 0xA2 + u16::from(self.second),
+            ALT => 0xA4 + u16::from(self.second),
+            code => code,
+        }
+    }
+
     fn modifier(self) -> bool {
         matches!(self.code, SHIFT | CTRL | ALT) || WIN.contains(&self.code)
     }
@@ -148,7 +158,8 @@ impl Keys {
 
     pub fn release(&mut self, key: Key, now: u64) {
         // Alone it is no combination, and it types nothing.
-        if key.modifier() && std::mem::take(&mut self.only) && self.shown == Shown::All {
+        let held = self.down.contains(&key);
+        if held && key.modifier() && std::mem::take(&mut self.only) && self.shown == Shown::All {
             self.show(key, self.combination(0), None, now);
         }
         self.down.retain(|other| *other != key);
@@ -193,14 +204,22 @@ impl Keys {
     }
 
     /// A key can go up or down unseen, as in a program with more rights. Call it
-    /// when nothing came for a while, with what the system says of a code.
+    /// when nothing came for a while, with what the system says of a code. The
+    /// two sides of a modifier are asked for on their own: one that stayed behind
+    /// would make shortcuts of all that is typed.
     pub fn sync(&mut self, now: u64, is_down: impl Fn(u16) -> bool) {
-        self.down.retain(|key| is_down(key.code));
-        for code in [CTRL, ALT, SHIFT, WIN[0], WIN[1]] {
-            if !self.holds(&[code]) && is_down(code) {
-                self.down.push(Key { code, second: false });
+        let before = self.down.len();
+        self.down.retain(|key| is_down(key.own_code()));
+        let mut changed = self.down.len() != before;
+        let sides = [CTRL, ALT, SHIFT].into_iter().flat_map(|code| [false, true].map(|second| Key { code, second }));
+        // As they come from the keyboard, both Windows keys are the second of two.
+        for key in sides.chain(WIN.map(|code| Key { code, second: true })) {
+            if is_down(key.own_code()) && !self.down.iter().any(|held| held.own_code() == key.own_code()) {
+                self.down.push(key);
+                changed = true;
             }
         }
+        self.only &= !changed;
         self.let_go(now);
     }
 
