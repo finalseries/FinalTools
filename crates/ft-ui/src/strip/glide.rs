@@ -65,6 +65,17 @@ impl Glide {
         Glide { sung: sung(marks, self.gone, self.still), ..self }
     }
 
+    /// Whether the next frame is another one, for a line that has `more` to go. While nothing is sung it stays as it is, and is
+    /// drawn again with the next word ([`Glide::wakes`]). Marks may also follow at which nothing more is sung.
+    fn goes_on(&self, more: bool) -> bool {
+        self.moves
+            && self.sung.map_or(more, |s| {
+                let sings = s.rests.is_none() && s.letters < s.all;
+                // Without animations a word has its colour at once, and only the piece that is seen changes meanwhile.
+                sings && (!self.still || more)
+            })
+    }
+
     /// When another word begins: until then it may not be drawn at all.
     pub fn wakes(&self, marks: &[(u32, u16)]) -> Option<Duration> {
         let next = marks.get(marks.partition_point(|m| m.0 as f32 <= self.gone)).filter(|_| self.moves)?;
@@ -122,9 +133,10 @@ fn seen(x: f32, room: f32, before: f32, after: f32) -> f32 {
     edge(x, before) * edge(room - x, after)
 }
 
-/// Written from right to left: Hebrew, Arabic and what is written like it.
+/// Written from right to left: Hebrew, Arabic and what is written like it, but not the numbers in that.
 fn from_right(c: char) -> bool {
-    matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}' | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
+    let number = matches!(c, '\u{600}'..='\u{605}' | '\u{660}'..='\u{669}' | '\u{66b}' | '\u{66c}' | '\u{6dd}' | '\u{6f0}'..='\u{6f9}' | '\u{890}' | '\u{891}' | '\u{8e2}' | '\u{10d30}'..='\u{10d39}' | '\u{10e60}'..='\u{10e7e}');
+    !number && matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}' | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
 }
 
 /// Some letters that are drawn as one, and where that is.
@@ -154,11 +166,8 @@ fn drawn(text: &str, glyphs: &[(usize, f32)], wide: f32) -> Vec<Drawn> {
     begins.sort_unstable();
     begins.dedup();
     // Of each byte at which one begins, how many letters are before it.
-    let counts: Vec<f32> = text.char_indices().map(|c| c.0).chain([text.len()]).scan(0, |k, at| {
-        let from = *k;
-        *k += usize::from(begins.binary_search(&at).is_ok());
-        Some((from, *k))
-    }).enumerate().filter(|(_, (from, k))| k > from).map(|(n, _)| n as f32).collect();
+    let begin = |(n, (at, _)): (usize, (usize, char))| begins.binary_search(&at).is_ok().then_some(n as f32);
+    let counts: Vec<f32> = text.char_indices().enumerate().filter_map(begin).collect();
     let all = text.chars().count() as f32;
     let one = |(n, (at, x)): (usize, &(usize, f32))| {
         let k = begins.binary_search(at).ok()?;
@@ -210,18 +219,16 @@ pub(crate) fn glides(text: SharedString, glide: Glide, rest: Hsla) -> impl IntoE
             let line = shape(std::slice::from_ref(&run), window);
             let (wide, room) = (f32::from(line.width()), f32::from(b.size.width));
             let over = wide - room;
-            let backwards = text.chars().any(from_right);
-            let all = glide.sung.map_or_else(Vec::new, |_| drawn(&text, &glyphs(&line), wide));
+            let mixed = text.chars().any(from_right);
+            let all = if mixed || glide.sung.is_some() { drawn(&text, &glyphs(&line), wide) } else { vec![] };
+            // Its first letter is on the right.
+            let backwards = mixed && end_of(&all, 0.) > wide / 2.;
             let till = glide.sung.map(|s| end_of(&all, s.letters));
             let long = over > 0.5;
             let shift = |till| if long { glide.shift(wide / f32::from(font), over, room, till) } else { 0. };
             let mut gone = shift(till);
-            // While nothing is sung it stays as it is, and is drawn again with the next word. Once all of it has its colour and
-            // is where it stays, marks may follow at which nothing more is sung.
-            let more = glide.sung.map_or(long && gone < over, |s| {
-                s.rests.is_none() && if glide.still { long && s.letters < s.all && gone != shift(Some(end_of(&all, s.all))) } else { s.lit < s.all }
-            });
-            if glide.moves && more {
+            let more = long && gone != glide.sung.map_or(over, |s| shift(Some(end_of(&all, s.all))));
+            if glide.goes_on(more) {
                 window.request_animation_frame();
             }
             if backwards && till.is_none() && long {
@@ -232,7 +239,7 @@ pub(crate) fn glides(text: SharedString, glide: Glide, rest: Hsla) -> impl IntoE
                     return line.clone();
                 }
                 // The colours of a line go with its letters from left to right.
-                if !long || backwards {
+                if !long || mixed {
                     return shape(&[TextRun { color: full, ..run.clone() }], window);
                 }
                 let mut runs: Vec<TextRun> = Vec::new();
@@ -324,6 +331,12 @@ mod tests {
         let wakes = |gone| Glide { gone, moves: true, ..Glide::default() }.wakes(&marks);
         assert_eq!([350., 950.].map(wakes), [Some(Duration::from_millis(150)), None]);
         assert_eq!(Glide::default().wakes(&marks), None, "a pause");
+        let marks = [(0, 0), (400, 1), (60_400, 1), (61_000, 2), (90_000, 2)];
+        let goes_on = |still, more| [200., 400., 30_000., 60_500., 61_000., 70_000.].map(|gone| Glide { gone, still, moves: true, ..Glide::default() }.with(&marks).goes_on(more));
+        assert_eq!(goes_on(false, false), [true, false, false, true, false, false]);
+        assert_eq!((goes_on(true, false), goes_on(true, true)), ([false; 6], [true, false, false, true, false, false]));
+        let plain = Glide { moves: true, ..Glide::default() };
+        assert!(plain.goes_on(true) && !plain.goes_on(false) && !plain.stopped().goes_on(true));
         let line = Glide::default().with(&marks);
         assert_eq!([50., 250., 900.].map(|till| line.shift(9., 300., 200., Some(till))), [0., 150., 300.]);
         // Without animations what is sung is always in the piece that is there.
@@ -347,6 +360,9 @@ mod tests {
         let line = drawn("אבג", &[(4, 0.), (2, 10.), (0, 20.)], 30.);
         assert_eq!([0., 1., 1.5, 3.].map(|n| end_of(&line, n)), [30., 20., 15., 0.]);
         assert_eq!(halves(&line, 1.), [(0., 20., false), (20., 30., true)]);
+        // But its numbers are not.
+        let line = drawn("١٢", &[(0, 0.), (2, 10.)], 20.);
+        assert_eq!((end_of(&line, 0.5), halves(&line, 1.)), (5., vec![(0., 10., true), (10., 20., false)]));
         // In a line that begins from the left.
         let line = drawn("ab אב", &[(0, 0.), (1, 10.), (2, 20.), (5, 30.), (3, 40.)], 50.);
         assert_eq!(halves(&line, 4.), [(0., 30., true), (30., 40., false), (40., 50., true)]);
