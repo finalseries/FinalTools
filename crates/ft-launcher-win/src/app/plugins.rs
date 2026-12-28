@@ -798,7 +798,8 @@ pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
             }
         };
         let terms = if infer_first || whole.is_some() { plugin_synonyms(&p.id, &p.name, &p.keywords, &p.description) } else { Vec::new() };
-        let phrase = plugin_phrases(&terms).iter().find(|phrase| **phrase == said).zip(Query::parse(&said));
+        let phrases = plugin_phrases(&terms);
+        let phrase = phrases.iter().find(|phrase| **phrase == said).and_then(|phrase| Some((phrase, Query::parse(&said)?)));
         if let Some((phrase, q)) = &phrase {
             consider(MatchOn::Alias, phrase, q, false);
         }
@@ -810,7 +811,7 @@ pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
         consider(MatchOn::Alias, &p.id, &first, true);
         if infer_first || whole.is_some() {
             if let Some(q) = &whole {
-                for term in plugin_phrases(&terms).iter().chain(&terms) {
+                for term in phrases.iter().chain(&terms) {
                     consider(MatchOn::Alias, term, q, false);
                 }
             }

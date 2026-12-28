@@ -11,6 +11,7 @@ struct Fake {
     says: RefCell<Option<Says>>,
     folds: Cell<Option<f32>>,
     list: Cell<bool>,
+    moves: Cell<bool>,
 }
 
 impl StripHost for Fake {
@@ -27,7 +28,7 @@ impl StripHost for Fake {
         self.list.get()
     }
     fn still(&self) -> bool {
-        true
+        !self.moves.get()
     }
     fn event(&self, event: StripEvent) {
         self.events.borrow_mut().push(event);
@@ -65,7 +66,7 @@ fn song() -> Strip {
 
 fn host(cx: &TestAppContext, strip: Strip) -> Rc<Fake> {
     let came = cx.executor().now();
-    Rc::new(Fake { shown: RefCell::new(Some(Shown { plugin: "roon".into(), picture: None, images:Arc::default(), tint: None, strip: Arc::new(strip), came })), events: RefCell::default(), says: RefCell::default(), folds: Cell::default(), list: Cell::default() })
+    Rc::new(Fake { shown: RefCell::new(Some(Shown { plugin: "roon".into(), picture: None, images:Arc::default(), tint: None, strip: Arc::new(strip), came })), events: RefCell::default(), says: RefCell::default(), folds: Cell::default(), list: Cell::default(), moves: Cell::default() })
 }
 
 fn strip_window<'a>(cx: &'a mut TestAppContext, host: &Rc<Fake>, width: f32) -> (gpui::Entity<StripWindow>, &'a mut VisualTestContext) {
@@ -532,6 +533,29 @@ fn a_quiet_strip_has_the_words_on_the_right_until_the_pointer_comes(cx: &mut Tes
     s.lines.clear();
     show(&host, &v, cx, s);
     assert!(cx.debug_bounds("ft-strip-cue").is_none() && cx.debug_bounds("ft-strip-cue-next").is_none());
+}
+
+/// A long line that goes keeps the title out of its place until it is gone.
+#[gpui::test]
+fn a_line_that_goes_keeps_its_room(cx: &mut TestAppContext) {
+    let mut s = Strip { quiet: true, title: "很长的歌名".repeat(20), ..song() };
+    s.lines = vec![Line { at: 0, text: "很长的一句歌词在这里".into() }, Line { at: 1_000, text: "短".into() }];
+    let host = host(cx, s);
+    let (view, cx) = strip_window(cx, &host, 640.);
+    cx.simulate_mouse_move(point(px(15.), px(200.)), None, Modifiers::none());
+    cx.run_until_parked();
+    host.moves.set(true);
+    let title = |cx: &mut VisualTestContext| cx.debug_bounds("ft-strip-title").unwrap().right();
+    let before = title(cx);
+    cx.executor().advance_clock(Duration::from_millis(1_000));
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, _| v.line.1.clone()), "短");
+    assert_eq!(title(cx), before);
+    assert!(before <= cx.debug_bounds("ft-strip-cue").unwrap().left());
+    cx.executor().advance_clock(CHANGE);
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(title(cx) > before);
 }
 
 #[test]

@@ -247,6 +247,8 @@ pub struct StripWindow {
     sought: Option<(Instant, u32, Instant)>,
     /// The second line, and the one it took the place of. The number tells a change of them from the next.
     line: (usize, SharedString, Option<SharedString>),
+    /// When that was, on a quiet strip.
+    turned: Option<Instant>,
     /// Where the line that is due stands on a quiet strip.
     cue: cue::Cue,
     /// The button under the pointer: what it does is said as it is called now.
@@ -277,6 +279,7 @@ impl StripWindow {
             translated: None,
             sought: None,
             line: Default::default(),
+            turned: None,
             cue: Default::default(),
             over: None,
             due: None,
@@ -416,9 +419,14 @@ impl Render for StripWindow {
             }
             let due = strip.lines.partition_point(|l| l.at <= at);
             let says = |k: Option<usize>| k.and_then(|k| strip.lines.get(k)).map_or("", |l| l.text.trim()).to_string();
+            let turn = self.line.0;
             self.turn_line(says(due.checked_sub(1)).into());
+            if self.line.0 != turn {
+                self.turned = Some(now);
+            }
+            let goes = !still && self.turned.is_some_and(|then| now.saturating_duration_since(then) < CHANGE);
             let (n, now, was) = self.line.clone();
-            let all = cue::Words { n, now, was, next: says(Some(due)).into() };
+            let all = cue::Words { n, now, was, goes, next: says(Some(due)).into() };
             quiet = Some(Quiet { over, seen: self.cue.others(k), room: all.room(window), slot: self.cue.slot.clone() });
             words = Some((all, k));
         }

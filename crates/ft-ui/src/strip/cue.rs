@@ -64,6 +64,8 @@ pub(super) struct Words {
     pub n: usize,
     pub now: SharedString,
     pub was: Option<SharedString>,
+    /// The one before still goes, and keeps its room.
+    pub goes: bool,
     pub next: SharedString,
 }
 
@@ -77,7 +79,8 @@ impl Words {
     /// The room they take at rest.
     pub fn room(&self, window: &Window) -> f32 {
         let most = f32::from(window.viewport_size().width) * MOST;
-        self.wide(&self.now, window).max(width(&self.next, NEXT.0, FontWeight::NORMAL, window)).min(most)
+        let was = self.was.as_ref().filter(|_| self.goes).map_or(0., |was| self.wide(was, window));
+        self.wide(&self.now, window).max(width(&self.next, NEXT.0, FontWeight::NORMAL, window)).max(was).min(most)
     }
 
     fn wide(&self, text: &SharedString, window: &Window) -> f32 {
