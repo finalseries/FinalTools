@@ -5,6 +5,7 @@ use super::{
     grab::{Look, Screen},
     job::{now, Job, Order, Plan, Stage, View},
 };
+use crate::pin_window::NATIVE_TEST;
 use ft_shot_core::{
     notice::Notice,
     record::{nv12, Ended, Rate, Refusal, SECOND},
@@ -15,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, AtomicU8, Ordering},
-        Arc,
+        Arc, MutexGuard, PoisonError,
     },
     thread::sleep,
     time::Duration,
@@ -424,6 +425,12 @@ fn screen(right: i32, bottom: i32, dpi: u32) -> Monitor {
     Monitor { rect, dpi }
 }
 
+/// The bar is measured and painted with GDI, and other tests count the objects
+/// of the whole process.
+fn gdi() -> MutexGuard<'static, ()> {
+    NATIVE_TEST.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn all() -> Vec<Bar> {
     vec![
         Bar::ready((1920, 1080), None, true),
@@ -440,6 +447,7 @@ fn all() -> Vec<Bar> {
 
 #[test]
 fn every_button_is_on_the_bar_and_takes_its_click() {
+    let _guard = gdi();
     for dpi in [96, 144, 192] {
         for look in all() {
             let plan = Bars::of(&look, dpi);
@@ -466,6 +474,7 @@ fn every_button_is_on_the_bar_and_takes_its_click() {
 /// The user aims at 完成 while the time goes on.
 #[test]
 fn the_buttons_stay_while_it_records() {
+    let _guard = gdi();
     for button in [Button::Finish, Button::Abandon] {
         let at =
             |film, paused, rough| Bars::of(&Bar::running(film, paused, rough), 96).slot(button);
@@ -480,6 +489,7 @@ fn the_buttons_stay_while_it_records() {
 /// SC-REQ-1111.
 #[test]
 fn the_bar_is_beside_the_region_or_on_a_small_screen_in_it() {
+    let _guard = gdi();
     let on = screen(1920, 1080, 96);
     let layout = Layout::new(vec![on]).unwrap();
     let whole = on.rect;
