@@ -29,18 +29,23 @@ pub enum Button {
 pub struct Item {
     pub button: Button,
     pub label: &'static str,
+    /// What it can also say, in the same place.
+    or: &'static str,
     pub enabled: bool,
 }
 
 /// All that is on the bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Look {
-    /// A dot before the text while it records.
-    pub red: bool,
+    /// A dot before the text: red while it records.
+    dot: Option<Rgb>,
     pub text: String,
     /// Room for this instead, so that the buttons stay while the time goes on.
     room: &'static str,
     pub note: Option<&'static str>,
+    /// It comes and goes while the user aims at a button, so it is after them,
+    /// and the bar stays where it is.
+    pub steady: bool,
     pub items: Vec<Item>,
 }
 
@@ -60,6 +65,7 @@ fn item(button: Button, label: &'static str) -> Item {
     Item {
         button,
         label,
+        or: label,
         enabled: true,
     }
 }
@@ -76,10 +82,11 @@ fn cancel(escape: bool) -> Item {
 impl Look {
     fn plain(text: String, items: Vec<Item>) -> Self {
         Self {
-            red: false,
+            dot: None,
             text,
             room: "",
             note: None,
+            steady: false,
             items,
         }
     }
@@ -101,10 +108,17 @@ impl Look {
     }
 
     pub fn running(film: u64, paused: bool, rough: bool) -> Self {
+        let (pause, resume) = (tr!("暂停", "Pause"), tr!("继续", "Resume"));
         let change = if paused {
-            item(Button::Resume, tr!("继续", "Resume"))
+            Item {
+                or: pause,
+                ..item(Button::Resume, resume)
+            }
         } else {
-            item(Button::Pause, tr!("暂停", "Pause"))
+            Item {
+                or: resume,
+                ..item(Button::Pause, pause)
+            }
         };
         let note = if paused {
             Some(tr!("已暂停", "Paused"))
@@ -112,10 +126,11 @@ impl Look {
             rough.then(|| tr!("画面可能不流畅", "May not look smooth"))
         };
         Self {
-            red: !paused,
+            dot: Some(if paused { AMBER } else { RED }),
             text: clock_text(film),
             room: "00:00:00",
             note,
+            steady: true,
             items: vec![
                 change,
                 item(Button::Finish, tr!("完成", "Done")),
@@ -153,22 +168,26 @@ impl Plan {
     pub fn of(look: &Look, dpi: u32) -> Self {
         let at = |n| px(dpi, n);
         let wide = |text: &str| gdi_text::extent(text, at(FONT) as u32).0 as i32;
-        let text = at(SIDE) + if look.red { at(DOT + PAD) } else { 0 };
+        let text = at(SIDE) + look.dot.map_or(0, |_| at(DOT + PAD));
         let mut x = text + wide(&look.text).max(wide(look.room));
-        let note = x + at(SIDE);
-        if let Some(said) = look.note {
-            x = note + wide(said);
-        }
         x += at(SIDE);
+        let mut note = x;
+        let before = look.note.filter(|_| !look.steady);
+        x += before.map_or(0, |said| wide(said) + at(SIDE));
         let top = (at(HEIGHT) - at(BUTTON)) / 2;
         let slots = look.items.iter().map(|&item| {
             // The strong one is wider than it was measured.
-            let w = (wide(item.label) * 11 / 10 + at(24)).max(at(LEAST));
+            let label = wide(item.label).max(wide(item.or));
+            let w = (label * 11 / 10 + at(24)).max(at(LEAST));
             let r = sized(x, top, (w, at(BUTTON)));
             x += w + at(PAD);
             (item, r)
         });
         let slots = slots.collect();
+        if let Some(said) = look.note.filter(|_| look.steady) {
+            note = x + at(PAD);
+            x = note + wide(said) + at(SIDE);
+        }
         Self {
             size: (x, at(HEIGHT)),
             dpi,
@@ -201,10 +220,10 @@ impl Plan {
         canvas.outline(whole, radius, 1.2 * scale, WHITE, 0.3);
         let font = px(self.dpi, FONT) as u32;
         let middle = |height: u32| (h as i32 - height as i32) / 2;
-        if look.red {
+        if let Some(color) = look.dot {
             let dot = px(self.dpi, DOT) as f32;
             let at = Rect::new(px(self.dpi, SIDE) as f32, (h as f32 - dot) / 2., dot, dot);
-            canvas.fill(at, dot / 2., RED, 1.);
+            canvas.fill(at, dot / 2., color, 1.);
         }
         let text = gdi_text::label(&look.text, font, false)?;
         canvas.text(self.text, middle(text.height), &text, WHITE, 1.);

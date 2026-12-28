@@ -445,9 +445,16 @@ fn every_button_is_on_the_bar_and_takes_its_click() {
 /// The user aims at 完成 while the time goes on.
 #[test]
 fn the_buttons_stay_while_it_records() {
-    let at = |film| Bars::of(&Bar::running(film, false, false), 96).slot(Button::Finish);
-    assert_eq!(at(0), at(59 * 60 * SECOND));
-    assert_eq!(at(0), at(3 * 3600 * SECOND));
+    for button in [Button::Finish, Button::Abandon] {
+        let at = |film, paused, rough| {
+            Bars::of(&Bar::running(film, paused, rough), 96).slot(button)
+        };
+        for film in [59 * 60 * SECOND, 3 * 3600 * SECOND] {
+            assert_eq!(at(0, false, false), at(film, false, false));
+        }
+        assert_eq!(at(0, false, false), at(0, true, false));
+        assert_eq!(at(0, false, false), at(0, false, true));
+    }
 }
 
 /// SC-REQ-1111.

@@ -88,6 +88,7 @@ struct Strip {
     monitor: Monitor,
     region: DesktopRect,
     look: Option<Look>,
+    at: Point,
 }
 
 impl Drop for Strip {
@@ -118,6 +119,7 @@ impl Strip {
             monitor,
             region,
             look: None,
+            at: Point { x: 0, y: 0 },
         })
     }
 
@@ -126,11 +128,17 @@ impl Strip {
             return Ok(());
         }
         let (plan, mut at, _) = bar::place(&look, self.monitor, self.region);
-        if let Some(moved) = NOTES.with(|n| n.moved.get()) {
+        let stays = self.look.as_ref().is_some_and(|old| old.steady && look.steady);
+        let kept = stays.then_some(self.at);
+        if let Some(moved) = NOTES.with(|n| n.moved.get()).or(kept) {
             at = within(moved, plan.size, self.monitor.rect);
         }
         let pixels = plan.paint(&look)?;
         show(&self.window, at, &pixels)?;
+        self.at = Point {
+            x: at.left,
+            y: at.top,
+        };
         NOTES.with(|n| n.plan.replace(Some(plan)));
         self.look = Some(look);
         Ok(())
