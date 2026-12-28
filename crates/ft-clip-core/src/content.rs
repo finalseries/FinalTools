@@ -200,7 +200,13 @@ impl Content {
         match (self, other) {
             (Content::Text(a), Content::Text(b)) => a.0 == b.0,
             (Content::Image(a), Content::Image(b)) => a.width == b.width && a.height == b.height && a.pixels == b.pixels,
-            (Content::Files(a), Content::Files(b)) => covers(a, b, paths) && covers(b, a, paths),
+            (Content::Files(a), Content::Files(b)) => {
+                // Identical spellings in copy order already prove coverage both ways, regardless of path kind.
+                if a.0.len() == b.0.len() && a.0.iter().zip(&b.0).all(|(p, q)| p.path == q.path) {
+                    return true;
+                }
+                covers(a, b, paths) && covers(b, a, paths)
+            }
             _ => false,
         }
     }
@@ -282,7 +288,26 @@ impl Hasher {
 
 #[cfg(test)]
 mod tests {
-    use super::TextShape;
+    use super::{Content, FilePath, FilesBody, Lexical, PathKind, TextShape};
+
+    #[test]
+    fn file_equality_uses_the_whole_path_set() {
+        let files = |paths: &[&str], kind| {
+            let entry = |p: &str| FilePath {
+                path: p.into(),
+                kind,
+            };
+            Content::Files(FilesBody::new(paths.iter().copied().map(entry).collect()))
+        };
+        let a = r"D:\a";
+        let b = r"D:\b";
+        let pair = files(&[a, b], PathKind::File);
+        assert!(pair.same_as(&files(&[a, b], PathKind::Folder), &Lexical));
+        assert!(pair.same_as(&files(&[b, a, a], PathKind::Unknown), &Lexical));
+        assert!(pair.same_as(&files(&[a, "d:/B"], PathKind::File), &Lexical));
+        assert!(!pair.same_as(&files(&[a], PathKind::File), &Lexical));
+        assert!(!pair.same_as(&files(&[a, a], PathKind::File), &Lexical));
+    }
 
     fn check_shape(units: &[u16]) {
         // U+FFFD has exactly the size and blankness REQ-238 and REQ-219 assign to an unpaired surrogate.
