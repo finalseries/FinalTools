@@ -373,6 +373,11 @@ fn sound_and_picture_stay_together_over_a_pause() {
     job.order(Order::Pause);
     wait(&job, |view| view.stage == Stage::Paused);
     sleep(Duration::from_millis(1250));
+    // Long before the next flash, or its tone would touch the one before the
+    // pause, and the two would count as one.
+    while !(SECOND / 10 * 3..SECOND / 10 * 4).contains(&(now() % (SECOND / 10 * 7))) {
+        sleep(Duration::from_millis(5));
+    }
     job.order(Order::Resume);
     film(&job, 50);
     job.order(Order::Finish(Ended::Finished));

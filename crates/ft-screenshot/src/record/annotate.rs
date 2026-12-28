@@ -139,6 +139,8 @@ pub struct Annotate {
     /// The same for the bar.
     worn: bool,
     shown: bool,
+    /// The recording is over, and nothing is shown any more.
+    left: bool,
     /// When a redaction is to be looked at again.
     next: u64,
 }
@@ -220,6 +222,7 @@ impl Annotate {
             stale: true,
             worn: false,
             shown: false,
+            left: false,
             next: 0,
         };
         this.draw()?;
@@ -251,7 +254,7 @@ impl Annotate {
 
     /// `strip` is where the bar of the recording is.
     pub fn open(&mut self, strip: DesktopRect) -> Result<(), Notice> {
-        if self.is_open() {
+        if self.is_open() || self.left {
             return Ok(());
         }
         let bar = toolbar::for_film(self.monitor, self.region, strip);
@@ -288,7 +291,10 @@ impl Annotate {
     pub fn leave(&mut self) {
         self.close();
         self.marks.hide();
-        self.shown = false;
+        (self.shown, self.left) = (false, true);
+        unsafe {
+            let _ = KillTimer(Some(self.marks.hwnd()), TIMER);
+        }
     }
 
     /// Commits the text that is being typed. `styled`: the press that ended it
@@ -328,14 +334,26 @@ impl Annotate {
     }
 
     /// `busy` is while something else is asked. What the mouse does counts for
-    /// nothing then.
+    /// nothing then, but what it held is let go.
     pub fn poll(&mut self, busy: bool, colors: &mut [u32; 16]) -> Result<(), Notice> {
         let heard = NOTES.with(|n| n.heard.take());
+        if self.left {
+            return Ok(());
+        }
         self.follow_picker(colors);
         let mut result = Ok(());
         for heard in heard {
-            if self.is_open() && !busy && self.picker.is_none() {
+            if !self.is_open() {
+                continue;
+            }
+            if !busy && self.picker.is_none() {
                 result = result.and(self.hear(heard, *colors));
+            } else if matches!(heard, Heard::Lost) {
+                // The keyboard is for what is asked.
+                self.owed = false;
+                self.let_go();
+            } else if matches!(heard, Heard::Left) {
+                self.hover(None);
             }
         }
         self.follow_text();
@@ -405,17 +423,22 @@ impl Annotate {
             }
             Heard::Lost => {
                 self.settle();
-                self.session.end_change();
-                self.held = None;
-                self.worn |= self.pressed.take().is_some();
-                if self.session.dragging() {
-                    self.session.cancel_drag();
-                    self.stale = true;
-                }
+                self.let_go();
             }
             Heard::Left => self.hover(None),
         }
         Ok(())
+    }
+
+    /// Nothing is held any more.
+    fn let_go(&mut self) {
+        self.session.end_change();
+        self.held = None;
+        self.worn |= self.pressed.take().is_some();
+        if self.session.dragging() {
+            self.session.cancel_drag();
+            self.stale = true;
+        }
     }
 
     fn button(&self, at: Point) -> Option<Button> {

@@ -477,3 +477,71 @@ fn the_first_press_after_a_text_counts() {
     assert!(matches!(&over.marks()[..], [Mark::Text { text, .. }] if text == "字"));
     this.leave();
 }
+
+/// While the film is saved nothing comes back, not even over a redaction.
+#[test]
+fn nothing_is_shown_after_the_end() {
+    let _guard = gdi();
+    let Some((mut this, over)) = annotate(AnnotateSession::default()) else {
+        return;
+    };
+    this.open(STRIP).unwrap();
+    click(&mut this, Button::Tool(Tool::Mosaic));
+    drag(&mut this, (20, 20), (120, 90));
+    click(&mut this, Button::Tool(Tool::Rect));
+    // It ends in the middle of one more.
+    go(
+        &mut this,
+        &[
+            Heard::Down(On::Region, at(150, 100), false),
+            Heard::Move(On::Region, at(200, 160), false),
+        ],
+    );
+    let marks = over.marks();
+    assert_eq!(marks.len(), 2);
+    this.leave();
+    this.next = 0;
+    go(&mut this, &[Heard::Lost]);
+    this.open(STRIP).unwrap();
+    go(&mut this, &[]);
+    for window in [&this.marks, &this.catcher, &this.tools] {
+        assert!(!visible(window));
+    }
+    assert!(over.marks() == marks);
+}
+
+/// A question takes the mouse, and no release comes after it.
+#[test]
+fn a_question_lets_go_of_what_is_held() {
+    let _guard = gdi();
+    let Some((mut this, over)) = annotate(AnnotateSession::default()) else {
+        return;
+    };
+    this.open(STRIP).unwrap();
+    let ask = |this: &mut Annotate| {
+        note(Heard::Lost);
+        this.poll(true, &mut [0; 16]).unwrap();
+    };
+    click(&mut this, Button::Tool(Tool::Rect));
+    go(
+        &mut this,
+        &[
+            Heard::Down(On::Region, at(20, 20), false),
+            Heard::Move(On::Region, at(60, 60), false),
+        ],
+    );
+    assert_eq!(over.marks().len(), 1);
+    ask(&mut this);
+    go(&mut this, &[Heard::Move(On::Region, at(90, 90), false)]);
+    assert!(over.marks().is_empty());
+    let (before, grip) = (this.bar.unwrap().rect, this.bar.unwrap().grip());
+    go(&mut this, &[Heard::Down(On::Tools, grip, false)]);
+    ask(&mut this);
+    let away = Point {
+        x: grip.x + 40,
+        ..grip
+    };
+    go(&mut this, &[Heard::Move(On::Tools, away, false)]);
+    assert_eq!(this.bar.unwrap().rect, before);
+    this.leave();
+}
