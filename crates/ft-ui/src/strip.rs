@@ -444,6 +444,7 @@ impl Render for StripWindow {
             let moves = !held && tree.progress.is_some_and(|p| p.moves && (p.of == 0 || at < p.of));
             self.follows.glide((tree.lines[k].at, to), at, held, moves, still, now).with(&tree.lines[k].sung)
         });
+        let wakes = sung.checked_sub(1).and_then(|k| glide?.wakes(&tree.lines[k].sung));
         let (mut quiet, mut words) = (None, None);
         if legacy && strip.quiet {
             let over = self.local.over(&self.slides, self.host.list_open());
@@ -452,7 +453,9 @@ impl Render for StripWindow {
                 window.request_animation_frame();
             }
             let due = strip.lines.partition_point(|l| l.at <= at);
-            let says = |k: Option<usize>| k.and_then(|k| strip.lines.get(k)).map(|l| l.text.as_str()).filter(|t| !t.trim().is_empty()).unwrap_or_default().to_string();
+            // Its letters are counted where it is known when each is sung.
+            let own = |l: &ft_plugin_core::blocks::Line| if l.sung.is_empty() || l.text.trim().is_empty() { l.text.trim().to_string() } else { l.text.clone() };
+            let says = |k: Option<usize>| k.and_then(|k| strip.lines.get(k)).map(own).unwrap_or_default();
             let turn = self.line.0;
             self.turn_line(says(due.checked_sub(1)).into(), glide);
             if self.line.0 != turn {
@@ -462,7 +465,7 @@ impl Render for StripWindow {
             let (n, now, was) = self.line.clone();
             // What this line means is more use than the one after it.
             let under = due.checked_sub(1).map(|k| strip.lines[k].under.trim()).filter(|u| !u.is_empty());
-            let next = under.map_or_else(|| says(Some(due)), String::from).into();
+            let next = under.map_or_else(|| says(Some(due)).trim().to_string(), String::from).into();
             let all = cue::Words { n, now, was, goes, next, glide: glide.unwrap_or_default(), went: self.glides[1].unwrap_or_default() };
             quiet = Some(Quiet { over, seen: self.cue.others(k), room: all.room(window), slot: self.cue.slot.clone() });
             words = Some((all, k));
@@ -558,7 +561,7 @@ impl Render for StripWindow {
                 .get(tree.lines.partition_point(|l| l.at <= at))
                 .filter(|l| scene.lines_visible && (p.of == 0 || l.at <= p.of))
                 .map(|l| Duration::from_millis((l.at - at).into()));
-            next = next.into_iter().chain(line).chain(scene.bar_visible.then_some(TICK)).min();
+            next = next.into_iter().chain(line).chain(wakes).chain(scene.bar_visible.then_some(TICK)).min();
         }
         self.finish_frame(window);
         if let Some(after) = next {

@@ -1,9 +1,9 @@
 //! A line of the words that is longer than its place: it goes along while it is sung, so that all of it is seen. When each
 //! word is sung is not known, only when the line begins and when the next one does.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use gpui::{canvas, Bounds, point, prelude::*, px, ContentMask, Hsla, Pixels, SharedString, TextAlign, TextRun, Window};
+use gpui::{canvas, point, Bounds, prelude::*, px, ContentMask, Hsla, LineLayout, Pixels, SharedString, TextAlign, TextRun, Window};
 
 /// The parts of the time it is sung in at which it sets off, and at which its end is there.
 const STARTS: f32 = 0.2;
@@ -34,6 +34,8 @@ struct Sung {
     lit: f32,
     /// As many as will be.
     all: f32,
+    /// None is meanwhile, for so many milliseconds.
+    rests: Option<f32>,
 }
 
 /// What is sung after `gone` milliseconds, evenly from mark to mark.
@@ -42,13 +44,14 @@ fn sung(marks: &[(u32, u16)], gone: f32, still: bool) -> Option<Sung> {
     let next = marks.partition_point(|m| m.0 as f32 <= gone);
     let (from, to) = match (next.checked_sub(1).map(|n| marks[n]), marks.get(next)) {
         (_, None) => (*last, last),
-        (None, Some(_)) => ((0, 0), &(1, 0)),
+        (None, Some(first)) => ((0, 0), &(first.0, 0)),
         (Some(from), Some(to)) => (from, to),
     };
     let part = (gone - from.0 as f32) / to.0.saturating_sub(from.0).max(1) as f32;
     let letters = f32::from(from.1) + f32::from(to.1 - from.1) * part;
     let lit = if still { to.1.into() } else { letters };
-    Some(Sung { letters, lit, all: last.1.into() })
+    let rests = marks.get(next).filter(|to| to.1 == from.1).map(|to| to.0 as f32 - gone);
+    Some(Sung { letters, lit, all: last.1.into(), rests })
 }
 
 impl Glide {
@@ -60,6 +63,12 @@ impl Glide {
     /// With what is known of when its words are sung.
     pub fn with(self, marks: &[(u32, u16)]) -> Glide {
         Glide { sung: sung(marks, self.gone, self.still), ..self }
+    }
+
+    /// When another word begins: until then it may not be drawn at all.
+    pub fn wakes(&self, marks: &[(u32, u16)]) -> Option<Duration> {
+        let next = marks.get(marks.partition_point(|m| m.0 as f32 <= self.gone)).filter(|_| self.moves)?;
+        Some(Duration::from_millis((next.0 as f32 - self.gone).ceil() as u64))
     }
 
     /// How far a line of so many ems, `over` wider than its place of `room`, has gone. What is sung is in the middle of it, where
@@ -113,12 +122,80 @@ fn seen(x: f32, room: f32, before: f32, after: f32) -> f32 {
     edge(x, before) * edge(room - x, after)
 }
 
+/// Written from right to left: Hebrew, Arabic and what is written like it.
+fn from_right(c: char) -> bool {
+    matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}' | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
+}
+
+/// Some letters that are drawn as one, and where that is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Drawn {
+    letters: (f32, f32),
+    x: (f32, f32),
+    from_right: bool,
+}
+
+impl Drawn {
+    /// How much of it is sung with so many letters of the line.
+    fn part(&self, letters: f32) -> f32 {
+        ((letters - self.letters.0) / (self.letters.1 - self.letters.0).max(1.)).clamp(0., 1.)
+    }
+
+    /// Where what is sung of it ends.
+    fn edge(&self, letters: f32) -> f32 {
+        let part = (self.x.1 - self.x.0) * self.part(letters);
+        if self.from_right { self.x.1 - part } else { self.x.0 + part }
+    }
+}
+
+/// All of a line from left to right, of glyphs that are each at a byte of `text` and an `x`.
+fn drawn(text: &str, glyphs: &[(usize, f32)], wide: f32) -> Vec<Drawn> {
+    let mut begins: Vec<usize> = glyphs.iter().map(|g| g.0).collect();
+    begins.sort_unstable();
+    begins.dedup();
+    // Of each byte at which one begins, how many letters are before it.
+    let counts: Vec<f32> = text.char_indices().map(|c| c.0).chain([text.len()]).scan(0, |k, at| {
+        let from = *k;
+        *k += usize::from(begins.binary_search(&at).is_ok());
+        Some((from, *k))
+    }).enumerate().filter(|(_, (from, k))| k > from).map(|(n, _)| n as f32).collect();
+    let all = text.chars().count() as f32;
+    let one = |(n, (at, x)): (usize, &(usize, f32))| {
+        let k = begins.binary_search(at).ok()?;
+        let letters = (*counts.get(k)?, counts.get(k + 1).copied().unwrap_or(all));
+        let from_right = text.get(*at..)?.chars().next().is_some_and(from_right);
+        Some(Drawn { letters, x: (*x, glyphs.get(n + 1).map_or(wide, |g| g.1)), from_right })
+    };
+    glyphs.iter().enumerate().filter_map(one).collect()
+}
+
 /// Where so many letters of a line end.
-fn end_of(text: &str, letters: f32, x: impl Fn(usize) -> Pixels) -> f32 {
-    let at = |n: usize| f32::from(x(text.char_indices().nth(n).map_or(text.len(), |c| c.0)));
-    let whole = letters as usize;
-    let from = at(whole);
-    from + (at(whole + 1) - from) * letters.fract()
+fn end_of(all: &[Drawn], letters: f32) -> f32 {
+    let own = |d: &&Drawn| d.letters.0 <= letters && letters < d.letters.1;
+    let last = || all.iter().max_by(|a, b| a.letters.1.total_cmp(&b.letters.1));
+    all.iter().find(own).or_else(last).map_or(0., |d| d.edge(letters))
+}
+
+/// The line from left to right in as few parts as it takes, each with whether it is sung.
+fn halves(all: &[Drawn], letters: f32) -> Vec<(f32, f32, bool)> {
+    let mut parts: Vec<(f32, f32, bool)> = Vec::new();
+    for d in all {
+        let edge = d.edge(letters);
+        for (from, to, lit) in [(d.x.0, edge, !d.from_right), (edge, d.x.1, d.from_right)] {
+            if to <= from {
+                continue;
+            }
+            match parts.last_mut().filter(|p| p.2 == lit) {
+                Some(same) => same.1 = to,
+                None => parts.push((from, to, lit)),
+            }
+        }
+    }
+    parts
+}
+
+fn glyphs(line: &LineLayout) -> Vec<(usize, f32)> {
+    line.runs.iter().flat_map(|run| run.glyphs.iter()).map(|g| (g.index, g.position.x.into())).collect()
 }
 
 /// The line in the font around it, as wide and high as its parent. What of it is not sung yet has the colour `rest`.
@@ -133,22 +210,29 @@ pub(crate) fn glides(text: SharedString, glide: Glide, rest: Hsla) -> impl IntoE
             let line = shape(std::slice::from_ref(&run), window);
             let (wide, room) = (f32::from(line.width()), f32::from(b.size.width));
             let over = wide - room;
-            let end = |letters| end_of(&text, letters, |i| line.x_for_index(i));
-            let till = glide.sung.map(|s| end(s.letters));
-            let lit = glide.sung.and_then(|s| if s.lit == s.letters { till } else { Some(end(s.lit)) });
+            let backwards = text.chars().any(from_right);
+            let all = glide.sung.map_or_else(Vec::new, |_| drawn(&text, &glyphs(&line), wide));
+            let till = glide.sung.map(|s| end_of(&all, s.letters));
             let long = over > 0.5;
             let shift = |till| if long { glide.shift(wide / f32::from(font), over, room, till) } else { 0. };
-            let gone = shift(till);
-            // Once all of it has its colour and is where it stays, marks may follow at which nothing more is sung.
-            let more = glide.sung.map_or(long && gone < over, |s| s.lit < s.all || s.letters < s.all && gone < shift(Some(end(s.all))));
+            let mut gone = shift(till);
+            // While nothing is sung it stays as it is, and is drawn again with the next word. Once all of it has its colour and
+            // is where it stays, marks may follow at which nothing more is sung.
+            let more = glide.sung.map_or(long && gone < over, |s| {
+                s.rests.is_none() && if glide.still { long && s.letters < s.all && gone != shift(Some(end_of(&all, s.all))) } else { s.lit < s.all }
+            });
             if glide.moves && more {
                 window.request_animation_frame();
+            }
+            if backwards && till.is_none() && long {
+                gone = over - gone;
             }
             let coloured = |full: Hsla, window: &Window| {
                 if !long && full == run.color {
                     return line.clone();
                 }
-                if !long {
+                // The colours of a line go with its letters from left to right.
+                if !long || backwards {
                     return shape(&[TextRun { color: full, ..run.clone() }], window);
                 }
                 let mut runs: Vec<TextRun> = Vec::new();
@@ -164,11 +248,16 @@ pub(crate) fn glides(text: SharedString, glide: Glide, rest: Hsla) -> impl IntoE
                 shape(&runs, window)
             };
             let at = point(b.left() - px(gone), b.top());
-            // To where it is sung in the one colour, from there on in the other.
-            let edge = lit.map_or(b.right(), |lit| (at.x + px(lit)).clamp(b.left(), b.right()));
-            for (bounds, colour) in [(Bounds::from_corners(b.origin, point(edge, b.bottom())), run.color), (Bounds::from_corners(point(edge, b.top()), b.bottom_right()), rest)] {
-                if bounds.size.width > px(0.) {
-                    let line = coloured(colour, window);
+            let parts = glide.sung.map_or_else(|| vec![(0., wide, true)], |s| halves(&all, s.lit));
+            let (first, last) = (0, parts.len().saturating_sub(1));
+            let mut lines = [None, None];
+            for (n, (from, to, lit)) in parts.into_iter().enumerate() {
+                // Letters lean over what is theirs, and at the ends nothing is beside them.
+                let from = if n == first { b.left() } else { (at.x + px(from)).clamp(b.left(), b.right()) };
+                let to = if n == last { b.right() } else { (at.x + px(to)).clamp(b.left(), b.right()) };
+                if to > from {
+                    let bounds = Bounds::from_corners(point(from, b.top()), point(to, b.bottom()));
+                    let line = lines[usize::from(lit)].get_or_insert_with(|| coloured(if lit { run.color } else { rest }, window));
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         let _ = line.paint(at, b.size.height, TextAlign::Left, None::<Pixels>, window, cx);
                     });
@@ -181,8 +270,6 @@ pub(crate) fn glides(text: SharedString, glide: Glide, rest: Hsla) -> impl IntoE
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     #[test]
@@ -231,9 +318,12 @@ mod tests {
         assert_eq!(all(&[(300, 1), (300, 2)], 300.), Some((2., 2.)));
         assert_eq!((all(&[], 5.), all(&[(0, 0), (9, 0)], 5.)), (None, Some((0., 0.))));
         assert_eq!(all(&[(0, 0), (100, 1), (60_000, 1)], 100.), Some((1., 1.)), "nothing more is sung");
-        // Two letters and a half, of which the third is twice as wide.
-        let x = |i: usize| px([0., 10., 10., 10., 20., 40.][i]);
-        assert_eq!([0., 2.5, 3., 9.].map(|n| end_of("a一c", n, x)), [0., 30., 40., 40.]);
+        // It is still for as long as nothing is sung, and drawn with the next word.
+        let rests = |gone| sung(&marks, gone, false).unwrap().rests;
+        assert_eq!([50., 150., 350., 600., 950.].map(rests), [Some(50.), None, Some(150.), None, None]);
+        let wakes = |gone| Glide { gone, moves: true, ..Glide::default() }.wakes(&marks);
+        assert_eq!([350., 950.].map(wakes), [Some(Duration::from_millis(150)), None]);
+        assert_eq!(Glide::default().wakes(&marks), None, "a pause");
         let line = Glide::default().with(&marks);
         assert_eq!([50., 250., 900.].map(|till| line.shift(9., 300., 200., Some(till))), [0., 150., 300.]);
         // Without animations what is sung is always in the piece that is there.
@@ -242,6 +332,25 @@ mod tests {
             let gone = line.shift(9., 600., 300., Some(till));
             assert!((gone..=gone + 300.).contains(&till), "{till} {gone}");
         }
+    }
+
+    #[test]
+    fn letters_are_sung_in_the_direction_they_are_written() {
+        // Of three the last is twice as wide.
+        let line = drawn("a一c", &[(0, 0.), (1, 10.), (4, 20.)], 40.);
+        assert_eq!([0., 2.5, 3., 9.].map(|n| end_of(&line, n)), [0., 30., 40., 40.]);
+        assert_eq!((halves(&line, 0.), halves(&line, 2.5)), (vec![(0., 40., false)], vec![(0., 30., true), (30., 40., false)]));
+        // Two that are drawn as one.
+        let line = drawn("fio", &[(0, 0.), (2, 10.)], 15.);
+        assert_eq!([1., 2., 2.5].map(|n| end_of(&line, n)), [5., 10., 12.5]);
+        // The first is the one on the right.
+        let line = drawn("אבג", &[(4, 0.), (2, 10.), (0, 20.)], 30.);
+        assert_eq!([0., 1., 1.5, 3.].map(|n| end_of(&line, n)), [30., 20., 15., 0.]);
+        assert_eq!(halves(&line, 1.), [(0., 20., false), (20., 30., true)]);
+        // In a line that begins from the left.
+        let line = drawn("ab אב", &[(0, 0.), (1, 10.), (2, 20.), (5, 30.), (3, 40.)], 50.);
+        assert_eq!(halves(&line, 4.), [(0., 30., true), (30., 40., false), (40., 50., true)]);
+        assert_eq!((drawn("", &[], 0.), end_of(&[], 1.)), (vec![], 0.));
     }
 
     #[test]

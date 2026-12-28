@@ -228,7 +228,7 @@ impl Player {
                 "再沿着潮声走回家",
             ];
             tree.lines =
-                words.into_iter().zip([0, 60_000, 90_000, 120_000, 150_000, 200_000]).map(|(s, at)| Line { at, text: s.into() }).collect();
+                words.into_iter().zip([0, 60_000, 90_000, 120_000, 150_000, 200_000]).map(|(s, at)| Line { at, text: s.into(), ..Line::default() }).collect();
         }
         tree
     }
