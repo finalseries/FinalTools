@@ -2501,6 +2501,8 @@ impl Session {
         match c {
             Command::AddUserItem { path, is_dir } => set_changed = self.user.add_user_item(&path, is_dir),
             Command::AddUserItems(items) => {
+                let start = self.user.user_items.len();
+                let complete = self.set.indexed_user_items(&self.catalog, &self.user).is_some();
                 // The search set already indexes every stored path, even disabled and missing ones.
                 // Keep the first spelling and kind within this pick, just as for successive adds.
                 let mut added = HashSet::new();
@@ -2513,10 +2515,16 @@ impl Session {
                 if added.is_empty() {
                     return;
                 }
-                set_changed = true;
+                if complete {
+                    self.set.append_user_items(&self.user, start, &self.missing);
+                } else {
+                    set_changed = true;
+                }
             }
             Command::RemoveUserItems(keys) => {
-                let removed = self.user.remove_user_items(&keys);
+                let indexed = self.set.indexed_user_items(&self.catalog, &self.user);
+                let paths = indexed.unwrap_or_default().iter().map(|item| &item.entry.key);
+                let removed = self.user.remove_user_items(&keys, paths);
                 if removed.is_empty() {
                     return;
                 }
@@ -2524,7 +2532,11 @@ impl Session {
                 for p in self.pending.values_mut().filter(|p| removed.contains(&p.key)) {
                     p.learns = false;
                 }
-                set_changed = true;
+                if indexed.is_some() {
+                    self.set.remove_user_items(&removed);
+                } else {
+                    set_changed = true;
+                }
             }
             Command::RemoveUserItem(key) => {
                 self.user.remove_user_item(&key);
@@ -3168,9 +3180,14 @@ mod tests {
             catalog.by_key.entry(entry.key.clone()).or_insert(catalog.entries.len());
             catalog.entries.push(Arc::new(entry.clone()));
         }
-        let expected = SearchSet::new(&catalog, &s.user, &s.missing);
-        let effects = s.handle(0, Event::CatalogReady(Arc::new(catalog)));
+        let catalog = Arc::new(catalog);
+        let effects = s.handle(0, Event::CatalogReady(catalog.clone()));
         assert_eq!(effects.contains(&Effect::Redraw), s.visible());
+        check_index(s, &catalog);
+    }
+
+    fn check_index(s: &Session, catalog: &CatalogSnapshot) {
+        let expected = SearchSet::new(catalog, &s.user, &s.missing);
         assert_eq!(s.entries().items.len(), expected.items.len());
         for (item, want) in s.entries().items.iter().zip(&expected.items) {
             assert_eq!(item.entry, want.entry);
@@ -3179,6 +3196,91 @@ mod tests {
             for (alias, expected) in item.aliases.iter().zip(&want.aliases) {
                 assert_eq!(alias.text, expected.text);
                 assert_eq!(alias.name, expected.name);
+            }
+        }
+    }
+
+    #[test]
+    fn settings_edits_match_rebuilding_and_reuse_survivors() {
+        let mut s = catalog_session(&[r"C:\first", r"C:\keep", r"C:\last"]);
+        let [first, keep, last, new] = [r"C:\first", r"C:\keep", r"C:\last", r"C:\folder"].map(EntryKey::for_user_item);
+        let catalog = user_entry(r"C:\other", false, true);
+        check_refresh(&mut s, std::slice::from_ref(&catalog));
+        // A previous import and a late path check can both refer to a path outside the current set.
+        s.user.add_alias(&new, "lookup");
+        s.handle(0, Event::UserItemsChecked(vec![(new.clone(), false), (keep.clone(), false)]));
+        s.handle(0, Event::DisabledEntries([keep.clone()].into()));
+        s.handle(0, Event::Command(Command::AddAlias { key: keep.clone(), alias: "lookup".into() }));
+        let survivor = s.entries().get(&keep).unwrap().entry.clone();
+        s.handle(0, Event::Hotkey { focused: false, at: AT });
+        s.handle(0, Event::TextChanged("lookup".into()));
+        let add = Command::AddUserItems(vec![
+            UserItem { path: r"C:\OTHER".into(), is_dir: true },
+            UserItem { path: r"C:\folder".into(), is_dir: true },
+            UserItem { path: r"C:\FOLDER".into(), is_dir: false },
+        ]);
+        let remove = Command::RemoveUserItems([first.clone(), last.clone(), catalog.key.clone()].into());
+        for command in [add, remove] {
+            assert_eq!(s.handle(1, Event::Command(command)), [Effect::SaveUserData, Effect::Redraw]);
+            check_index(&s, &s.catalog);
+            assert!(Arc::ptr_eq(&survivor, &s.entries().get(&keep).unwrap().entry));
+            assert_eq!(s.view.rows.len(), 1);
+            assert_eq!(s.view.rows[0].entry.key, new);
+            assert!(s.view.rows[0].entry.broken);
+            let view = std::mem::take(&mut s.view);
+            s.rebuild_view();
+            assert_eq!(view, s.view);
+        }
+        assert!(s.entries().get(&first).is_none());
+        assert!(s.entries().get(&last).is_none());
+        assert_eq!(s.user.user_items.len(), 2);
+        assert!(s.user.user_items[1].is_dir);
+    }
+
+    #[test]
+    fn settings_edits_preserve_catalog_winners_and_clear_their_removed_aliases() {
+        let mut s = catalog_session(&[r"C:\one", r"C:\ONE", r"C:\two"]);
+        let shadow = user_entry(r"C:\One", true, true);
+        check_refresh(&mut s, std::slice::from_ref(&shadow));
+        s.handle(0, Event::Command(Command::AddAlias { key: shadow.key.clone(), alias: "shared".into() }));
+        let add = Command::AddUserItems(vec![UserItem { path: r"C:\three".into(), is_dir: false }]);
+        assert_eq!(s.handle(1, Event::Command(add)), [Effect::SaveUserData]);
+        check_index(&s, &s.catalog);
+        let remove = Command::RemoveUserItems([shadow.key.clone()].into());
+        assert_eq!(s.handle(2, Event::Command(remove)), [Effect::SaveUserData]);
+        check_index(&s, &s.catalog);
+        let winner = s.entries().get(&shadow.key).unwrap();
+        assert_eq!(*winner.entry, shadow);
+        assert!(winner.aliases.is_empty());
+        check_refresh(&mut s, &[]);
+        assert!(s.entries().get(&shadow.key).is_none());
+    }
+
+    #[test]
+    fn settings_removal_matches_path_based_removal_with_and_without_hidden_keys() {
+        for n in [8, 2048] {
+            let item = |i| UserItem { path: format!(r"C:\folder\file{i}.txt"), is_dir: false };
+            let mut s = catalog_session(&[]);
+            let add = Command::AddUserItems((0..n).map(item).collect());
+            assert_eq!(s.handle(0, Event::Command(add)), [Effect::SaveUserData]);
+            check_index(&s, &s.catalog);
+            for hidden in [false, true] {
+                if hidden {
+                    let mut user_items = s.user.user_items.clone();
+                    user_items.insert(0, user_items.last().unwrap().clone());
+                    s.handle(0, Event::Command(Command::ReplaceCommandData {
+                        user_items, aliases: BTreeMap::new(), pinned: Vec::new(),
+                    }));
+                }
+                let keys: HashSet<_> = (0..n).filter(|i| i % 2 == i32::from(hidden))
+                    .map(|i| EntryKey::for_user_item(&item(i).path)).collect();
+                let mut expected = s.user.clone();
+                expected.remove_user_items(&keys, std::iter::empty());
+                let remove = Event::Command(Command::RemoveUserItems(keys));
+                assert_eq!(s.handle(1, remove.clone()), [Effect::SaveUserData]);
+                assert_eq!(s.user, expected);
+                check_index(&s, &s.catalog);
+                assert!(s.handle(2, remove).is_empty());
             }
         }
     }

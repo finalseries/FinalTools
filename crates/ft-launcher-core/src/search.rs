@@ -49,30 +49,59 @@ pub struct SearchSet {
 impl SearchSet {
     /// `missing` holds the user items whose path was found gone (REQ-32).
     pub fn new(catalog: &CatalogSnapshot, user: &UserData, missing: &HashSet<EntryKey>) -> SearchSet {
-        let mut entries: Vec<Arc<Entry>> = catalog.entries.clone();
-        for u in &user.user_items {
+        let count = catalog.entries.len() + user.user_items.len();
+        let mut set = SearchSet { items: Vec::with_capacity(count), by_key: HashMap::with_capacity(count) };
+        for entry in &catalog.entries {
+            set.insert(entry.clone(), user);
+        }
+        set.append_user_items(user, 0, missing);
+        set
+    }
+
+    fn insert(&mut self, entry: Arc<Entry>, user: &UserData) {
+        if self.by_key.contains_key(&entry.key) {
+            return;
+        }
+        let aliases = indexed_aliases(user, &entry.key);
+        self.by_key.insert(entry.key.clone(), self.items.len());
+        self.items.push(SearchItem { entry, aliases });
+    }
+
+    pub(crate) fn append_user_items(&mut self, user: &UserData, start: usize, missing: &HashSet<EntryKey>) {
+        for u in &user.user_items[start..] {
             let mut entry = user_entry(&u.path, u.is_dir, true);
             entry.broken = missing.contains(&entry.key);
-            entries.push(Arc::new(entry));
+            self.insert(Arc::new(entry), user);
         }
-        let mut items = Vec::with_capacity(entries.len());
-        let mut by_key = HashMap::with_capacity(entries.len());
-        for entry in entries {
-            if by_key.contains_key(&entry.key) {
-                continue;
-            }
-            let aliases = indexed_aliases(user, &entry.key);
-            by_key.insert(entry.key.clone(), items.len());
-            items.push(SearchItem { entry, aliases });
+    }
+
+    /// Only when no key was hidden. A collision could leave a catalog item whose aliases changed.
+    pub(crate) fn remove_user_items(&mut self, removed: &HashSet<EntryKey>) {
+        for key in removed {
+            self.by_key.remove(key);
         }
-        SearchSet { items, by_key }
+        // Retain in input order and fix each surviving lookup as its item moves.
+        let mut next = 0;
+        self.items.retain(|item| {
+            let Some(index) = self.by_key.get_mut(&item.entry.key) else { return false };
+            *index = next;
+            next += 1;
+            true
+        });
+    }
+
+    /// Catalog entries come first. Only when no duplicate was skipped does the suffix
+    /// correspond one-for-one, in order, to the stored paths.
+    pub(crate) fn indexed_user_items(&self, catalog: &CatalogSnapshot, user: &UserData) -> Option<&[SearchItem]> {
+        let start = catalog.entries.len();
+        (self.items.len() == start + user.user_items.len()).then(|| &self.items[start..])
     }
 
     /// Only the catalog changed. The session keeps the user items, missing flags and aliases up to date
     /// as they change. Reuse that entire suffix only if no input was hidden by a duplicate key.
     pub(crate) fn replace_catalog(&mut self, previous: &CatalogSnapshot, catalog: &CatalogSnapshot, user: &UserData, missing: &HashSet<EntryKey>) {
         let old = previous.entries.len();
-        if user.user_items.is_empty() || self.items.len() != old + user.user_items.len() {
+        if user.user_items.is_empty() || self.indexed_user_items(previous, user).is_none() {
             *self = Self::new(catalog, user, missing);
             return;
         }
