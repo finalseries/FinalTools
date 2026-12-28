@@ -351,7 +351,7 @@ impl Bar {
                     let hover = self.hover == Some(button);
                     let fill = if hover { 0.24 } else { 0.12 };
                     brush.canvas.fill(r, r.h / 2., WHITE, fill);
-                    brush.text(r, tr!("更多颜色…", "More colors…"), 13., false, 1.)?;
+                    brush.text(r, tr!("更多颜色…", "More Colors…"), 13., false, 1.)?;
                 }
                 _ => (),
             }

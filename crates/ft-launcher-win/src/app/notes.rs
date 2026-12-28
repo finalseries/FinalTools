@@ -343,11 +343,11 @@ impl State {
 
     fn empty(&self) -> &'static str {
         if !self.desk.is_loaded() {
-            tr!("正在读取笔记…", "Reading notes…")
+            tr!("正在读取笔记…", "Loading notes…")
         } else if !self.desk.searched().trim().is_empty() {
-            tr!("没有找到", "Nothing found")
+            tr!("没有找到", "No Results")
         } else {
-            tr!("没有笔记", "No notes")
+            tr!("没有笔记", "No Notes")
         }
     }
 
@@ -378,8 +378,8 @@ impl State {
         Some(NoteRow {
             name: match note::title(lines) {
                 Title::Words(name) => words::clipped(name, ROW_TEXT),
-                Title::Picture => tr!("图片", "Picture").into(),
-                Title::Empty => tr!("新笔记", "New note").into(),
+                Title::Picture => tr!("图片", "Image").into(),
+                Title::Empty => tr!("新笔记", "New Note").into(),
             },
             preview: note::preview(lines).map_or(String::new(), |text| words::clipped(text, ROW_TEXT)),
             time: time.unwrap_or_else(|| {
@@ -952,7 +952,7 @@ pub(super) fn may_close() -> bool {
 
 /// [`may_close`], for the installer that the person has asked for.
 pub(super) fn may_update() -> bool {
-    may_leave(words::UPDATE_TITLE.s(), tr!("更新会关闭 FinalTools", "When FinalTools closes for the update"), words::UPDATE.s())
+    may_leave(words::UPDATE_TITLE.s(), tr!("更新会关闭 FinalTools", "If you update now"), words::UPDATE.s())
 }
 
 fn may_leave(title: &str, when: &str, ok: &str) -> bool {
@@ -1022,7 +1022,7 @@ const _: () = assert!(ft_actions_core::registry::NOTE_TEXT_LIMIT == note::TEXT_L
 pub(super) fn find(text: &str) -> Vec<FoundNote> {
     let hits = on(|n| n.desk.find(text, MAX_NOTES)).unwrap_or_default();
     let row = |hit: Hit| {
-        let name = hit.name.unwrap_or_else(|| Excerpt { text: tr!("图片", "Picture").into(), marks: Vec::new() });
+        let name = hit.name.unwrap_or_else(|| Excerpt { text: tr!("图片", "Image").into(), marks: Vec::new() });
         FoundNote { note: hit.id.0, name: name.text, name_marks: name.marks, text: hit.text.text, text_marks: hit.text.marks }
     };
     hits.into_iter().map(row).collect()
@@ -1640,10 +1640,10 @@ fn note_menu(owner: HWND, note: NoteId, at: (i32, i32)) {
         desk(|d, _| d.choose(note, Choice::Only));
     }
     let entries = match in_trash() {
-        true => vec![(tr!("恢复", "Restore"), Do::Restore), (tr!("永久删除", "Delete permanently"), Do::DeleteForGood)],
+        true => vec![(tr!("恢复", "Restore"), Do::Restore), (tr!("永久删除", "Delete Permanently"), Do::DeleteForGood)],
         false => vec![
             (if all_pinned(&chosen()) { tr!("取消置顶", "Unpin") } else { tr!("置顶", "Pin") }, Do::Pin),
-            (tr!("移动到…", "Move to…"), Do::Move),
+            (tr!("移动到…", "Move To…"), Do::Move),
             (tr!("导出…", "Export…"), Do::Export),
             (tr!("删除", "Delete"), Do::Delete),
         ],
@@ -1685,13 +1685,13 @@ fn folder_menu(owner: HWND, place: Place, at: (i32, i32)) {
         let Some((index, count, change)) = found.flatten() else { return };
         if change {
             entries.push((tr!("改名", "Rename"), Do::Rename(id)));
-            entries.extend(index.checked_sub(1).map(|to| (tr!("上移", "Move up"), Do::Move(id, to))));
-            entries.extend((index + 1 < count).then_some((tr!("下移", "Move down"), Do::Move(id, index + 1))));
+            entries.extend(index.checked_sub(1).map(|to| (tr!("上移", "Move Up"), Do::Move(id, to))));
+            entries.extend((index + 1 < count).then_some((tr!("下移", "Move Down"), Do::Move(id, index + 1))));
         }
         entries.push((tr!("导出…", "Export…"), Do::Export));
         entries.extend(change.then_some((tr!("删除", "Delete"), Do::Delete(id))));
     } else {
-        entries.push((if place == Place::All { tr!("导出全部…", "Export all…") } else { tr!("导出…", "Export…") }, Do::Export));
+        entries.push((if place == Place::All { tr!("导出全部…", "Export All…") } else { tr!("导出…", "Export…") }, Do::Export));
     }
     match choose(owner, at, entries.into_iter().map(|(label, act)| (label.to_string(), act)).collect()) {
         Some(Do::Rename(id)) => name_folder(Some(id)),
@@ -1751,7 +1751,7 @@ fn begin_export(owner: HWND, what: Export, here: bool) -> Option<&'static str> {
     if why_not.is_some() {
         return why_not;
     }
-    let to = PathBuf::from(crate::dialogs::pick_folder(owner, tr!("选择导出到哪个文件夹", "Choose the folder to export to"))?);
+    let to = PathBuf::from(crate::dialogs::pick_folder(owner, tr!("选择导出到哪个文件夹", "Choose a folder to export to"))?);
     export_to(to, what, here).err()
 }
 
@@ -1817,7 +1817,7 @@ fn picture_menu(owner: HWND, at: (i32, i32)) {
     .flatten() else {
         return;
     };
-    let mut entries = vec![(tr!("复制", "Copy").to_string(), Do::Copy), (tr!("另存为…", "Save as…").to_string(), Do::SaveAs)];
+    let mut entries = vec![(tr!("复制", "Copy").to_string(), Do::Copy), (tr!("另存为…", "Save As…").to_string(), Do::SaveAs)];
     if editable {
         entries.push((tr!("删除", "Delete").to_string(), Do::Delete));
     }
@@ -1839,7 +1839,7 @@ fn picture_menu(owner: HWND, at: (i32, i32)) {
 
 fn save_as(owner: HWND, picture: Picture) {
     let extension = picture.format.extension();
-    let Some(to) = crate::dialogs::save_file(owner, tr!("图片另存为", "Save picture as"), &format!("图片.{extension}"), tr!("图片", "Pictures"), extension) else { return };
+    let Some(to) = crate::dialogs::save_file(owner, tr!("图片另存为", "Save Image As"), &format!("图片.{extension}"), tr!("图片", "Images"), extension) else { return };
     on(|n| {
         let (dir, mailbox, hwnd) = (n.dir.clone(), n.mailbox.clone(), handles().hwnd.0 as isize);
         let number = n.next_number();
@@ -1862,8 +1862,8 @@ fn save_as(owner: HWND, picture: Picture) {
 
 /// REQ-1116: files are chosen for the note shown.
 fn add_pictures(owner: HWND) {
-    let shows = (tr!("图片", "Pictures"), "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp");
-    let picked = crate::dialogs::pick_files(owner, tr!("放入图片", "Add pictures"), Some(shows));
+    let shows = (tr!("图片", "Images"), "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp");
+    let picked = crate::dialogs::pick_files(owner, tr!("放入图片", "Add Images"), Some(shows));
     if picked.unreadable > 0 {
         let text = words::left_out(picked.unreadable);
         say(&text);

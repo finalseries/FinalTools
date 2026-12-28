@@ -645,7 +645,7 @@ fn add_menu(at: (i32, i32)) {
         }
         return;
     }
-    let picked = crate::dialogs::pick_files(owner, tr!("添加文件", "Add files"), None);
+    let picked = crate::dialogs::pick_files(owner, tr!("添加文件", "Add Files"), None);
     if picked.unreadable > 0 {
         log(&format!("settings: {} picked items had no file system path; left out", picked.unreadable));
     }

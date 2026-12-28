@@ -3,7 +3,7 @@
 use super::*;
 
 /// How a notice about a command hotkey begins ([`notice_page`]).
-pub(super) const COMMAND_NOTICE: Text = Text::new("FinalTools：指令快捷键", "FinalTools: command shortcut");
+pub(super) const COMMAND_NOTICE: Text = Text::new("FinalTools：指令快捷键", "FinalTools: Command shortcut");
 pub(super) const NOTICE_CLASS: &str = "FinalTools.Notice";
 const NOTICE_TIMER: usize = 1;
 

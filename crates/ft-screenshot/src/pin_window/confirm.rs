@@ -105,7 +105,7 @@ fn title(count: u32) -> String {
 fn detail() -> String {
     tr!(
         "关闭后不能恢复，没有保存的修改会丢失",
-        "They cannot be brought back. Unsaved changes are lost."
+        "You can’t reopen closed pins, and unsaved changes will be lost."
     )
     .to_owned()
 }
@@ -113,7 +113,7 @@ fn detail() -> String {
 fn yes(count: u32) -> String {
     match count {
         1 => tr!("关闭", "Close"),
-        _ => tr!("全部关闭", "Close all"),
+        _ => tr!("全部关闭", "Close All"),
     }
     .to_owned()
 }
@@ -144,7 +144,7 @@ impl Confirm {
             let h = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 CLASS,
-                wtr!("关闭所有贴图", "Close all pins"),
+                wtr!("关闭所有贴图", "Close All Pins"),
                 WS_POPUP | WS_SYSMENU | WS_CLIPCHILDREN,
                 middle.0,
                 middle.1,
@@ -157,7 +157,7 @@ impl Confirm {
             )
             .map_err(oom)?;
             let window = Window(h);
-            keep(h, || tr!("关闭所有贴图", "Close all pins").to_owned());
+            keep(h, || tr!("关闭所有贴图", "Close All Pins").to_owned());
             // Not before Windows 11, where it is a plain rectangle.
             // https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute
             let (dark, round) = (BOOL::from(true), DWMWCP_ROUND);

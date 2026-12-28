@@ -198,7 +198,7 @@ impl State {
                 out.push(Entry::Note(
                     tr!(
                         "选择后会重新识别这张图",
-                        "This picture is recognized again after you choose"
+                        "Changing this recognizes the text in this image again"
                     )
                     .into(),
                 ));
@@ -216,9 +216,9 @@ impl State {
                 vec![
                     Entry::Note(
                         if part {
-                            tr!("整理选中的文字", "Tidy selected text")
+                            tr!("整理选中的文字", "Tidy Selected Text")
                         } else {
-                            tr!("整理全部文字", "Tidy all text")
+                            tr!("整理全部文字", "Tidy All Text")
                         }
                         .into(),
                     ),
@@ -229,11 +229,11 @@ impl State {
                     tidy(Tidy::ChineseMarks),
                     tidy(Tidy::HalfWidth),
                     item(
-                        tr!("繁体转简体", "Traditional to Simplified Chinese"),
+                        tr!("繁体转简体", "Convert Traditional Chinese to Simplified"),
                         Act::Script(false),
                     ),
                     item(
-                        tr!("简体转繁体", "Simplified to Traditional Chinese"),
+                        tr!("简体转繁体", "Convert Simplified Chinese to Traditional"),
                         Act::Script(true),
                     ),
                     tidy(Tidy::Upper),
@@ -254,34 +254,34 @@ impl State {
                 let size = |s: TextSize| marked(s.label(), Act::Size(s), s == used);
                 let (layout, wanted) = (self.layout_used.get(), self.wanted.borrow());
                 let language = match &*wanted {
-                    None => tr!("同系统语言", "the same as Windows").to_owned(),
+                    None => tr!("同系统语言", "Same as Windows").to_owned(),
                     Some(_) => self.language_name().replace('&', "&&"),
                 };
                 vec![
                     marked(
-                        tr!("识别后自动复制", "Copy automatically after recognition"),
+                        tr!("识别后自动复制", "Copy Automatically After Recognition"),
                         Act::AutoCopy,
                         prefs.copy,
                     ),
                     marked(
-                        tr!("显示原图", "Show original picture"),
+                        tr!("显示原图", "Show Original Image"),
                         Act::Picture,
                         self.pictured.get(),
                     ),
                     marked(
-                        tr!("在原图上标出文字", "Mark the text on the picture"),
+                        tr!("在原图上标出文字", "Highlight Text on Image"),
                         Act::Marks,
                         self.marks(),
                     ),
                     Entry::Sub(
-                        tr!("文字大小", "Text size").into(),
+                        tr!("文字大小", "Text Size").into(),
                         TextSize::ALL.map(size).into(),
                     ),
                     Entry::Line,
                     Entry::Item {
                         label: trf!(
                             "以后都用这个版面：{}",
-                            "Always use this layout: {}",
+                            "Always Use This Layout: {}",
                             layout.label()
                         ),
                         act: Act::KeepLayout,
@@ -291,7 +291,7 @@ impl State {
                     Entry::Item {
                         label: trf!(
                             "以后都用这个语言：{language}",
-                            "Always use this language: {language}"
+                            "Always Use This Language: {language}"
                         ),
                         act: Act::KeepLanguage,
                         checked: *wanted == prefs.language,
@@ -324,7 +324,7 @@ impl State {
             }
             if count > 1 {
                 out.push(item(
-                    trf!("复制全部{name}", "Copy all: {name}"),
+                    trf!("复制全部{name}", "Copy All: {name}"),
                     Act::TakeAll(kind),
                 ));
             }
@@ -333,7 +333,7 @@ impl State {
             out.push(Entry::Note(
                 tr!(
                     "没有找到网址、邮箱或电话",
-                    "No web addresses, email addresses or phone numbers found"
+                    "No web addresses, email addresses, or phone numbers found"
                 )
                 .into(),
             ));

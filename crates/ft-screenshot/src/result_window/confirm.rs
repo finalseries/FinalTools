@@ -59,7 +59,7 @@ impl Confirm {
             let h = CreateWindowExW(
                 ex,
                 CLASS,
-                wtr!("文字识别结果", "Recognized text"),
+                wtr!("文字识别结果", "Recognized Text"),
                 style,
                 x,
                 y,
@@ -73,7 +73,7 @@ impl Confirm {
             .map_err(oom)?;
             let font;
             let window = Window(h);
-            keep(h, || tr!("文字识别结果", "Recognized text").to_owned());
+            keep(h, || tr!("文字识别结果", "Recognized Text").to_owned());
             let dpi = GetDpiForWindow(h);
             if dpi == 0 {
                 return Err(Notice::OutOfMemory);
@@ -121,7 +121,7 @@ impl Confirm {
                 || {
                     tr!(
                         "舍弃未复制的修改？",
-                        "Discard the changes you have not copied?"
+                        "Discard the changes you haven’t copied?"
                     )
                     .to_owned()
                 },

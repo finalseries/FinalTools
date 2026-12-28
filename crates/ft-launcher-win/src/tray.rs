@@ -646,8 +646,8 @@ pub fn on_select(mark: Option<ClickMark>, keyboard: bool, shown_now: Option<Mode
 /// The menu: 显示输入窗 (default), 剪贴板历史, a separator, 设置, 退出.
 pub fn menu_items() -> Vec<MenuEntry> {
     vec![
-        MenuEntry::Item { label: tr!("显示输入窗", "Show launcher").to_string(), glyph: None, default: true },
-        MenuEntry::plain(tr!("剪贴板历史", "Clipboard history")),
+        MenuEntry::Item { label: tr!("显示输入窗", "Show Launcher").to_string(), glyph: None, default: true },
+        MenuEntry::plain(tr!("剪贴板历史", "Clipboard History")),
         MenuEntry::Separator,
         MenuEntry::plain(tr!("设置", "Settings")),
         MenuEntry::plain(tr!("退出", "Quit")),

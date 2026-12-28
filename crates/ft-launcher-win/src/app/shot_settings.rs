@@ -23,8 +23,8 @@ use crate::{
 };
 use std::{io, path::Path};
 
-const OFF: Text = Text::new("截图与贴图已停用。在「设置 › 截图与贴图」启用后即可截图。", "Screenshots and pins are disabled. Enable them in “Settings › Screenshots and pins” to take screenshots.");
-const UNREADABLE: Text = Text::new("无法读取 screenshot.json，已使用默认值。请修复文件后再修改设置。", "screenshot.json could not be read, so the defaults are used. Repair the file before you change the settings.");
+const OFF: Text = Text::new("截图与贴图已停用。在「设置 › 截图与贴图」启用后即可截图。", "Screenshots & Pins is turned off. To take screenshots, turn it on in Settings › Screenshots & Pins.");
+const UNREADABLE: Text = Text::new("无法读取 screenshot.json，已使用默认值。请修复文件后再修改设置。", "The file screenshot.json couldn’t be read, so the default settings are in use. Repair the file before you change any settings.");
 
 fn pictures() -> Option<String> {
     use windows::Win32::{
@@ -200,7 +200,7 @@ impl FileSettings {
                 let notice = (!invalid.is_empty()).then(|| {
                     trf!(
                         "以下截图设置无效，已使用默认值：{}",
-                        "These screenshot settings are not valid, so the defaults are used: {}",
+                        "These screenshot settings aren’t valid, so their defaults are in use: {}",
                         invalid.iter().map(|k| k.label()).collect::<Vec<_>>().join(tr!("、", ", "))
                     )
                 });
@@ -413,7 +413,7 @@ fn apply(edit: Edit) -> Result<(), String> {
         let file = &mut a.screenshot;
         let not_saved = centre::general::text::NOT_SAVED;
         if !file.enabled {
-            return Err(tr!("插件已停用", "The plug-in is disabled").into());
+            return Err(tr!("插件已停用", "The plug-in is turned off").into());
         }
         let ctx = context(&file.pictures);
         let source = read(a.store.dir()).map_err(|_| UNREADABLE)?;

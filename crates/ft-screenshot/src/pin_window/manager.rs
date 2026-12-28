@@ -321,7 +321,7 @@ impl Manager {
             let h = CreateWindowExW(
                 WS_EX_APPWINDOW | WS_EX_TOPMOST,
                 CLASS,
-                wtr!("贴图管理", "Manage pins"),
+                wtr!("贴图管理", "Manage Pins"),
                 WS_OVERLAPPEDWINDOW,
                 work.left.midpoint(work.right),
                 work.top.midpoint(work.bottom),
@@ -334,7 +334,7 @@ impl Manager {
             )
             .map_err(oom)?;
             let window = Window(h);
-            keep(h, || tr!("贴图管理", "Manage pins").to_owned());
+            keep(h, || tr!("贴图管理", "Manage Pins").to_owned());
             crate::platform::set_icon(h);
             // Not on every Windows 10. The bar is light there.
             // https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute
@@ -463,9 +463,9 @@ impl Drop for Manager {
 /// The buttons for all pins.
 fn heads() -> [(Target, &'static str); 3] {
     [
-        (Target::ShowAll, tr!("全部显示", "Show all")),
-        (Target::HideAll, tr!("全部隐藏", "Hide all")),
-        (Target::CloseAll, tr!("全部关闭", "Close all")),
+        (Target::ShowAll, tr!("全部显示", "Show All")),
+        (Target::HideAll, tr!("全部隐藏", "Hide All")),
+        (Target::CloseAll, tr!("全部关闭", "Close All")),
     ]
 }
 
@@ -474,7 +474,7 @@ fn label(act: Act, hidden: bool) -> &'static str {
         Act::Visible if hidden => tr!("显示", "Show"),
         Act::Visible => tr!("隐藏", "Hide"),
         Act::Locate => tr!("定位", "Locate"),
-        Act::Topmost => tr!("置顶", "On top"),
+        Act::Topmost => tr!("置顶", "Keep on Top"),
         Act::Copy => tr!("复制", "Copy"),
         Act::Save => tr!("保存", "Save"),
         Act::Close => tr!("关闭", "Close"),
@@ -633,11 +633,11 @@ impl State {
         if rows.is_empty() {
             let mut at = list;
             at.bottom -= l.px(28);
-            brush.text(at, tr!("还没有贴图", "No pins yet"), 17., true, 1., true)?;
+            brush.text(at, tr!("还没有贴图", "No Pins"), 17., true, 1., true)?;
             at.top += l.px(56);
             let hint = tr!(
                 "截图后点工具栏上的图钉，贴图就会列在这里",
-                "After a screenshot, click the pin on the toolbar and it is listed here"
+                "To pin a screenshot, click the pin in the toolbar after you take it"
             );
             brush.text(at, hint, 13., false, 0.75, true)?;
         }
@@ -668,7 +668,7 @@ impl State {
             }
             let keys = tr!(
                 "↑↓ 选择    Enter 定位    空格 显示或隐藏    T 置顶    Delete 关闭",
-                "↑↓ Select    Enter Locate    Space Show or hide    T Keep on top    Delete Close"
+                "↑↓ Select    Enter Locate    Space Show or Hide    T Keep on Top    Delete Close"
             );
             let foot = RECT {
                 left: l.px(SIDE),

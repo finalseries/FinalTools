@@ -435,7 +435,7 @@ fn show(
             pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.gif"),
         },
         COMDLG_FILTERSPEC {
-            pszName: wtr!("所有文件", "All files"),
+            pszName: wtr!("所有文件", "All Files"),
             pszSpec: w!("*.*"),
         },
     ];

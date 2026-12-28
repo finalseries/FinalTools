@@ -216,7 +216,7 @@ pub const WM_TEST_TRAY: u32 = WM_APP + 0x37;
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_BACKUP: u32 = WM_APP + 0x50;
 /// The sentence of a hotkey notice whose click opens the 快捷键 page (REQ-401 ③).
-const HOTKEY_LINK: Text = Text::new("点击此提示，打开设置", "Click this notice to open Settings");
+const HOTKEY_LINK: Text = Text::new("点击此提示，打开设置", "Click this notification to open Settings");
 /// On the launcher window: paint a confirm step again that no frame has shown yet.
 const STEP_PAINT_TIMER: usize = 2;
 const STEP_PAINT_MS: u32 = 100;
@@ -613,7 +613,7 @@ pub fn run(opts: Options) -> i32 {
     }
     let fresh = shot::launcher::fresh(&opts.data_dir);
     let Ok(store) = Store::open(&opts.data_dir) else {
-        refuse(&trf!("无法使用数据文件夹 {}。", "The data folder {} can't be used.", opts.data_dir.display()));
+        refuse(&trf!("无法使用数据文件夹 {}。", "The data folder {} can’t be used.", opts.data_dir.display()));
         return 2;
     };
     open_log(&opts.data_dir);
@@ -919,7 +919,7 @@ pub fn run(opts: Options) -> i32 {
     // GPUI's loop, and inside it this program's own (see `gui`): both end with the quit message.
     if !gui::run() {
         log("GPUI could not start; the program ends");
-        refuse(tr!("FinalTools 无法启动图形界面。", "FinalTools could not start its interface."));
+        refuse(tr!("FinalTools 无法启动图形界面。", "FinalTools couldn’t start its interface."));
     }
     // 03's tools end with the loop, giving nothing back; a pick's ticket ends with the session.
     guarded("tools at exit", || {

@@ -1562,7 +1562,7 @@ impl Panel {
                         .raised(t)
                         .text_size(px(SMALL_FONT))
                         .text_color(t.secondary)
-                        .child(SharedString::from(tr!("图片", "Picture")))
+                        .child(SharedString::from(tr!("图片", "Image")))
                         .into_any_element(),
                 };
                 // In a column, as without spots: in a block a wide picture takes its height from its width.

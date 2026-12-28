@@ -335,7 +335,7 @@ fn after_history_modal() {
 fn history_item_look(item: &clip::MenuItem) -> (u8, char, String) {
     let (group, glyph, name) = match item {
         clip::MenuItem::Paste => (0, '\u{E77F}', tr!("粘贴", "Paste")),
-        clip::MenuItem::CopyOnly => (0, '\u{E8C8}', tr!("仅复制", "Copy only")),
+        clip::MenuItem::CopyOnly => (0, '\u{E8C8}', tr!("仅复制", "Copy Only")),
         clip::MenuItem::Pin => (1, '\u{E718}', tr!("置顶", "Pin")),
         clip::MenuItem::Unpin => (1, '\u{E77A}', tr!("取消置顶", "Unpin")),
         clip::MenuItem::Delete => (1, '\u{E74D}', tr!("删除", "Delete")),
@@ -346,10 +346,10 @@ fn history_item_look(item: &clip::MenuItem) -> (u8, char, String) {
 /// The window menu's clear commands (REQ-292).
 fn clear_label(scope: Option<Kind>) -> &'static str {
     match scope {
-        None => tr!("清空全部", "Clear all"),
-        Some(Kind::Text) => tr!("清空文本", "Clear text"),
-        Some(Kind::Image) => tr!("清空图片", "Clear images"),
-        Some(Kind::Files) => tr!("清空文件", "Clear files"),
+        None => tr!("清空全部", "Clear All"),
+        Some(Kind::Text) => tr!("清空文本", "Clear Text"),
+        Some(Kind::Image) => tr!("清空图片", "Clear Images"),
+        Some(Kind::Files) => tr!("清空文件", "Clear Files"),
     }
 }
 
@@ -396,12 +396,12 @@ fn history_notice_text(n: &clip::Notice) -> String {
     match n {
         clip::Notice::HotkeyUnavailable(hk) => trf!(
             "FinalTools：快捷键 {} 已被其他程序占用，暂时无法用它呼出剪贴板历史。{HOTKEY_LINK}更换剪贴板历史的快捷键。",
-            "FinalTools: {} is taken by another program, so it can't open the clipboard history for now. {HOTKEY_LINK} and change the clipboard history shortcut.",
+            "FinalTools: Another app is using {}, so it can’t open the clipboard history for now. {HOTKEY_LINK} and change the clipboard history shortcut.",
             hotkey_text(*hk)
         ),
         clip::Notice::Refused(r) => refusal_text(r),
-        clip::Notice::SkippedPaths(n) => trf!(zh: ("FinalTools：已复制，略过了 {n} 项已不存在的路径。"), en: ("FinalTools: copied, leaving out {}.", lang::count(*n, "path that no longer exists", "paths that no longer exist"))),
-        clip::Notice::PasteByHand => tr!("FinalTools：内容已复制到剪贴板，但没能自动粘贴，请手动粘贴（Ctrl+V）。", "FinalTools: the content is on the clipboard but could not be pasted automatically. Paste it yourself (Ctrl+V).").to_owned(),
+        clip::Notice::SkippedPaths(n) => trf!(zh: ("FinalTools：已复制，略过了 {n} 项已不存在的路径。"), en: ("FinalTools: Copied, except for {}.", lang::count(*n, "path that no longer exists", "paths that no longer exist"))),
+        clip::Notice::PasteByHand => tr!("FinalTools：内容已复制到剪贴板，但没能自动粘贴，请手动粘贴（Ctrl+V）。", "FinalTools: The content was copied, but couldn’t be pasted automatically. Press Ctrl+V to paste it.").to_owned(),
     }
 }
 
@@ -410,14 +410,14 @@ fn history_notice_text(n: &clip::Notice) -> String {
 fn refusal_text(r: &Refusal) -> String {
     let text = match r {
         Refusal::Gone => tr!("这一条已不在历史里。", "This item is no longer in the history."),
-        Refusal::PinnedFull => tr!("置顶的条目已达上限，请先取消一些置顶。", "The limit of pinned items is reached. Unpin some first."),
-        Refusal::ImageUnavailable => tr!("这张图片不可用，没有复制。可以删除这一条。", "This image is not available and was not copied. You can delete this item."),
-        Refusal::TextDamaged => tr!("这一条的内容已损坏，无法使用，已从历史里移除。", "This item's content is damaged and can't be used. It was removed from the history."),
-        Refusal::AllPathsGone => tr!("这一条里的文件都已不存在，没有复制。可以删除这一条。", "None of the files in this item exist any more, so nothing was copied. You can delete this item."),
-        Refusal::ClipboardBusy => tr!("剪贴板正被其他程序占用，没有复制。请稍后再试。", "Another program is using the clipboard, so nothing was copied. Try again later."),
-        Refusal::ClipboardEmptied => tr!("写入剪贴板失败：剪贴板已被清空，这一条没能写入。请再试一次。", "Could not write to the clipboard: it was emptied, and this item was not written. Try again."),
-        Refusal::OutOfRange(_) => tr!("设置的值超出了允许的范围。", "The value is outside the allowed range."),
-        Refusal::StoreFailed => tr!("没能保存这次更改，请稍后再试。", "This change could not be saved. Try again later."),
+        Refusal::PinnedFull => tr!("置顶的条目已达上限，请先取消一些置顶。", "You’ve reached the limit for pinned items. Unpin some first."),
+        Refusal::ImageUnavailable => tr!("这张图片不可用，没有复制。可以删除这一条。", "This image isn’t available, so nothing was copied. You can delete this item."),
+        Refusal::TextDamaged => tr!("这一条的内容已损坏，无法使用，已从历史里移除。", "This item was damaged and couldn’t be used, so it was removed from the history."),
+        Refusal::AllPathsGone => tr!("这一条里的文件都已不存在，没有复制。可以删除这一条。", "The files in this item no longer exist, so nothing was copied. You can delete this item."),
+        Refusal::ClipboardBusy => tr!("剪贴板正被其他程序占用，没有复制。请稍后再试。", "Another app is using the clipboard, so nothing was copied. Try again later."),
+        Refusal::ClipboardEmptied => tr!("写入剪贴板失败：剪贴板已被清空，这一条没能写入。请再试一次。", "This item couldn’t be copied, and the clipboard is now empty. Try again."),
+        Refusal::OutOfRange(_) => tr!("设置的值超出了允许的范围。", "This value is outside the allowed range."),
+        Refusal::StoreFailed => tr!("没能保存这次更改，请稍后再试。", "This change couldn’t be saved. Try again later."),
     };
     trf!("FinalTools：{text}", "FinalTools: {text}")
 }

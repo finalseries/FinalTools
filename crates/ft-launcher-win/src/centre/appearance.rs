@@ -262,16 +262,16 @@ pub mod text {
     pub const ACCENT: Text = Text::new("主题色", "Accent color");
     pub const CUSTOM_ROW: Text = Text::new("自定义", "Custom");
     pub const CUSTOM: Text = Text::new("自定义颜色", "Custom color");
-    pub const PICK: Text = Text::new("选择颜色…", "Choose color…");
+    pub const PICK: Text = Text::new("选择颜色…", "Choose Color…");
     pub const PINS: Text = Text::new("固定区样式", "Pinned area style");
     /// In the order of `PinLook::ALL`.
     pub const PIN_ROWS: [Text; 3] = [Text::new("托盘", "Tray"), Text::new("简洁", "Simple"), Text::new("焦点", "Focus")];
     pub const PIN_NOTES: [Text; 3] = [
-        Text::new("图标放在一块浅色托盘上，名称显示在输入行右端。", "The icons lie on a light tray, and the name shows at the right end of the input row."),
-        Text::new("没有底色，最近使用的条目分成两栏。", "No background, and recent items in two columns."),
-        Text::new("选中的图标放大，名称显示在它下面。", "The selected icon is larger, with its name below it."),
+        Text::new("图标放在一块浅色托盘上，名称显示在输入行右端。", "Icons sit on a light tray, with the name at the end of the input row."),
+        Text::new("没有底色，最近使用的条目分成两栏。", "No background, with recent items in two columns."),
+        Text::new("选中的图标放大，名称显示在它下面。", "The selected icon is larger, with its name below."),
     ];
-    pub const HIGH_CONTRAST: Text = Text::new("系统已开启高对比度，主题模式与主题色暂不生效；关闭高对比度后恢复。", "High contrast is on in Windows, so the theme and the accent color don't apply for now. They come back when high contrast is turned off.");
+    pub const HIGH_CONTRAST: Text = Text::new("系统已开启高对比度，主题模式与主题色暂不生效；关闭高对比度后恢复。", "High contrast is turned on in Windows, so the theme and accent color aren’t in use. They return when you turn off high contrast.");
 
     pub fn preset_label(p: ft_prefs_core::prefs::Preset) -> &'static str {
         use ft_prefs_core::prefs::Preset;

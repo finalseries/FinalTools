@@ -83,51 +83,51 @@ pub enum Notice {
 impl Notice {
     pub fn text(&self) -> String {
         match self {
-            Self::NoPins => tr!("目前没有贴图", "There are no pins"),
+            Self::NoPins => tr!("目前没有贴图", "No Pins"),
             Self::Copied => tr!("已复制", "Copied"),
-            Self::CopyFailed => tr!("复制失败，请重试", "Could not copy. Try again"),
-            Self::CopyFailedCleared => tr!("复制失败，剪贴板原内容可能已清空", "Could not copy; the clipboard may have been emptied"),
+            Self::CopyFailed => tr!("复制失败，请重试", "Couldn’t copy. Try again"),
+            Self::CopyFailedCleared => tr!("复制失败，剪贴板原内容可能已清空", "Couldn’t copy. The clipboard may now be empty"),
             Self::ColorCopied { color } => return trf!("已复制 {}", "Copied {}", color.text()),
-            Self::ColorFailed => tr!("取色失败，请重试", "Could not pick the color. Try again"),
-            Self::ColorFailedCleared => tr!("取色失败，剪贴板原内容可能已清空", "Could not pick the color; the clipboard may have been emptied"),
+            Self::ColorFailed => tr!("取色失败，请重试", "Couldn’t pick the color. Try again"),
+            Self::ColorFailedCleared => tr!("取色失败，剪贴板原内容可能已清空", "Couldn’t copy the color. The clipboard may now be empty"),
             Self::Saved { file_name } => return trf!("已保存 {}", "Saved {}", file_name.0),
             Self::SaveFailed { reason } => match reason {
-                SaveError::CreateFolder => tr!("保存失败，无法创建文件夹", "Not saved: the folder could not be created"),
-                SaveError::Permission => tr!("保存失败，没有写入权限", "Not saved: no permission to write"),
-                SaveError::DiskFull => tr!("保存失败，磁盘空间不足", "Not saved: the disk is full"),
-                SaveError::PathTooLong => tr!("保存失败，路径过长", "Not saved: the path is too long"),
-                SaveError::Write => tr!("保存失败，无法写入文件", "Not saved: the file could not be written"),
-                SaveError::JpegSize => tr!("图片尺寸超出 JPEG 限制，请改用 PNG", "The image is too large for JPEG. Use PNG instead"),
+                SaveError::CreateFolder => tr!("保存失败，无法创建文件夹", "Couldn’t save because the folder couldn’t be created"),
+                SaveError::Permission => tr!("保存失败，没有写入权限", "Couldn’t save because you don’t have permission to write to this location"),
+                SaveError::DiskFull => tr!("保存失败，磁盘空间不足", "Couldn’t save because the disk is full"),
+                SaveError::PathTooLong => tr!("保存失败，路径过长", "Couldn’t save because the path is too long"),
+                SaveError::Write => tr!("保存失败，无法写入文件", "Couldn’t save because the file couldn’t be written"),
+                SaveError::JpegSize => tr!("图片尺寸超出 JPEG 限制，请改用 PNG", "This image is too large for JPEG. Use PNG instead"),
             },
-            Self::OcrNoText => tr!("图中找不到可识别的文字", "No text was found in the picture"),
-            Self::OcrNoLanguage => tr!("没有可用的识别语言，请在 Windows 设置中安装或在设置中心选择已安装的语言", "No language is available for text recognition. Install one in Windows Settings, or choose an installed one in Settings"),
-            Self::OcrUnavailable => tr!("文字识别暂时无法使用，请稍后再试", "Text recognition is not available right now. Try again in a moment"),
-            Self::OcrLanguageInvalid => tr!("所选识别语言不可用，已改用系统语言", "The chosen recognition language is not available. The system language is used instead"),
-            Self::OcrTooLarge { max } => return trf!("图片超过识别上限（最大边长 {max} 像素）", "The picture is too large for text recognition (longest side: {max} pixels)"),
+            Self::OcrNoText => tr!("图中找不到可识别的文字", "No text was found in the image"),
+            Self::OcrNoLanguage => tr!("没有可用的识别语言，请在 Windows 设置中安装或在设置中心选择已安装的语言", "No text recognition languages are available. Install one in Windows Settings, or choose an installed one in Settings"),
+            Self::OcrUnavailable => tr!("文字识别暂时无法使用，请稍后再试", "Text recognition isn’t available right now. Try again in a moment"),
+            Self::OcrLanguageInvalid => tr!("所选识别语言不可用，已改用系统语言", "The selected recognition language isn’t available, so the system language is used"),
+            Self::OcrTooLarge { max } => return trf!("图片超过识别上限（最大边长 {max} 像素）", "This image is too large for text recognition (longest side: {max} pixels)"),
             Self::OcrTimeout => tr!("识别超时，请重试", "Text recognition took too long. Try again"),
             Self::OcrFailed => tr!("识别失败，请重试", "Text recognition failed. Try again"),
-            Self::OcrNothingToCopy => tr!("没有可复制的文字", "There is no text to copy"),
-            Self::OutOfMemory => tr!("内存不足，无法完成截图或创建贴图", "Not enough memory to take the screenshot or create the pin"),
+            Self::OcrNothingToCopy => tr!("没有可复制的文字", "There’s no text to copy"),
+            Self::OutOfMemory => tr!("内存不足，无法完成截图或创建贴图", "There isn’t enough memory to take the screenshot or create the pin"),
             Self::DisplayChanged { discarded_marks } => {
                 if *discarded_marks {
-                    tr!("屏幕设置已改变，截图已取消，标注已舍弃", "The screen settings changed. The screenshot was canceled and its annotations were discarded")
+                    tr!("屏幕设置已改变，截图已取消，标注已舍弃", "The display settings changed, so the screenshot was canceled and its annotations were discarded")
                 } else {
-                    tr!("屏幕设置已改变，截图已取消", "The screen settings changed. The screenshot was canceled")
+                    tr!("屏幕设置已改变，截图已取消", "The display settings changed, so the screenshot was canceled")
                 }
             }
-            Self::CaptureFailed => tr!("无法截图", "Can't take a screenshot"),
+            Self::CaptureFailed => tr!("无法截图", "Couldn’t take a screenshot"),
             Self::PinFailed { reason } => match reason {
-                PinError::NoImage => tr!("剪贴板中没有可用的图片", "There is no usable picture on the clipboard"),
-                PinError::ClipboardUnreadable => tr!("无法读取剪贴板，请重试", "The clipboard can't be read. Try again"),
-                PinError::Unsupported => tr!("不支持此图片格式", "This picture format is not supported"),
-                PinError::Damaged => tr!("图片文件已损坏", "The picture file is damaged"),
-                PinError::NotFound => tr!("找不到图片文件", "The picture file can't be found"),
-                PinError::Unreadable => tr!("无法读取图片文件", "The picture file can't be read"),
-                PinError::PathTooLong => tr!("无法打开图片，路径过长", "The picture can't be opened: the path is too long"),
-                PinError::WebAddress => tr!("不支持从网址打开图片", "Pictures can't be opened from a web address"),
+                PinError::NoImage => tr!("剪贴板中没有可用的图片", "There’s no image on the clipboard that can be pinned"),
+                PinError::ClipboardUnreadable => tr!("无法读取剪贴板，请重试", "Couldn’t read the clipboard. Try again"),
+                PinError::Unsupported => tr!("不支持此图片格式", "This image format isn’t supported"),
+                PinError::Damaged => tr!("图片文件已损坏", "This image file is damaged"),
+                PinError::NotFound => tr!("找不到图片文件", "The image file couldn’t be found"),
+                PinError::Unreadable => tr!("无法读取图片文件", "The image file couldn’t be read"),
+                PinError::PathTooLong => tr!("无法打开图片，路径过长", "The image couldn’t be opened because its path is too long"),
+                PinError::WebAddress => tr!("不支持从网址打开图片", "Images can’t be opened from a web address"),
             },
-            Self::PinReducedDepth => tr!("贴图已创建，图片已转换为每通道 8 位", "The pin was created. The picture was converted to 8 bits per channel"),
-            Self::DialogOpen => tr!("请先处理已打开的对话框", "Answer the open dialog first"),
+            Self::PinReducedDepth => tr!("贴图已创建，图片已转换为每通道 8 位", "The pin was created. Its image was converted to 8 bits per channel"),
+            Self::DialogOpen => tr!("请先处理已打开的对话框", "Respond to the open dialog first"),
         }
         .to_owned()
     }
@@ -154,17 +154,17 @@ impl HostNotice {
     pub fn text(&self) -> String {
         match self {
             Self::Helper(n) => return n.text(),
-            Self::Invalid(key) => return trf!("“{}”设置无效，已使用默认值", "The setting “{}” is not valid. The default is used", key.label()),
-            Self::HotkeyFailed(key) => return trf!("{}注册失败", "Could not register: {}", key.label()),
-            Self::Mismatch => tr!("截图插件版本不符，请重新安装 FinalTools", "The screenshot plug-in's version doesn't match. Reinstall FinalTools"),
-            Self::ProtocolError => tr!("截图插件通信错误，已请求结束插件", "The screenshot plug-in sent something unexpected and was asked to end"),
-            Self::StartupFailed => tr!("截图插件启动失败", "The screenshot plug-in could not be started"),
+            Self::Invalid(key) => return trf!("“{}”设置无效，已使用默认值", "The setting “{}” isn’t valid, so its default is used", key.label()),
+            Self::HotkeyFailed(key) => return trf!("{}注册失败", "Couldn’t register {}", key.label()),
+            Self::Mismatch => tr!("截图插件版本不符，请重新安装 FinalTools", "The screenshot plug-in doesn’t match this version of FinalTools. Reinstall FinalTools"),
+            Self::ProtocolError => tr!("截图插件通信错误，已请求结束插件", "The screenshot plug-in sent an unexpected response and was asked to quit"),
+            Self::StartupFailed => tr!("截图插件启动失败", "The screenshot plug-in couldn’t be started"),
             Self::Crashed => tr!("截图插件已停止", "The screenshot plug-in has stopped"),
-            Self::Ended => tr!("已结束截图插件", "The screenshot plug-in was ended"),
-            Self::Hung => tr!("截图插件没有响应，已自动结束", "The screenshot plug-in was not responding and was ended"),
+            Self::Ended => tr!("已结束截图插件", "The screenshot plug-in was force quit"),
+            Self::Hung => tr!("截图插件没有响应，已自动结束", "The screenshot plug-in wasn’t responding, so it was force quit"),
             Self::Paused => tr!("截图插件已暂停", "The screenshot plug-in is paused"),
-            Self::NotRunning => tr!("截图插件未在运行", "The screenshot plug-in is not running"),
-            Self::ExitTimeout => tr!("等待截图插件退出超时", "Waiting for the screenshot plug-in to exit took too long"),
+            Self::NotRunning => tr!("截图插件未在运行", "The screenshot plug-in isn’t running"),
+            Self::ExitTimeout => tr!("等待截图插件退出超时", "The screenshot plug-in took too long to quit"),
         }
         .to_owned()
     }

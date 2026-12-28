@@ -155,19 +155,19 @@ pub mod text {
     /// Each in its own.
     pub const CHINESE: &str = "简体中文";
     pub const ENGLISH: &str = "English";
-    pub const DISABLED: Text = Text::new("已被系统禁用。请在任务管理器的「启动应用」中启用。", "Turned off by Windows. Turn it on under “Startup apps” in Task Manager.");
-    pub const OTHER_PATH: Text = Text::new("开机启动的是另一个位置的 FinalTools。", "A FinalTools in another location starts with Windows.");
-    pub const DISABLED_OTHER_PATH: Text = Text::new("已被系统禁用。开机启动的是另一个位置的 FinalTools。", "Turned off by Windows. A FinalTools in another location was to start with Windows.");
-    pub const UNKNOWN: Text = Text::new("无法识别系统的启动开关状态，按已启用显示。", "The state of Windows' startup switch is not known. It is shown as on.");
-    pub const READ_FAILED: Text = Text::new("无法读取开机启动状态。", "Could not read whether FinalTools starts with Windows.");
-    pub const NOT_PROVIDED: Text = Text::new("此版本不提供开机启动。", "This version can't start with Windows.");
-    pub const DEVELOPMENT_BUILD: Text = Text::new("开发版本不能设置开机启动。", "Development versions can't be set to start with Windows.");
-    pub const TOO_LONG: Text = Text::new("程序路径太长，无法设置开机启动。", "The program's path is too long to start it with Windows.");
-    pub const NOT_SAVED: Text = Text::new("设置未保存。", "The setting was not saved.");
-    pub const FILE_CHANGED: Text = Text::new("设置已被文件更改，请重试。", "The settings were changed by a file. Try again.");
+    pub const DISABLED: Text = Text::new("已被系统禁用。请在任务管理器的「启动应用」中启用。", "Turned off by Windows. To turn it on, go to Startup apps in Task Manager.");
+    pub const OTHER_PATH: Text = Text::new("开机启动的是另一个位置的 FinalTools。", "A copy of FinalTools in another location starts with Windows.");
+    pub const DISABLED_OTHER_PATH: Text = Text::new("已被系统禁用。开机启动的是另一个位置的 FinalTools。", "Turned off by Windows. The copy of FinalTools set to start with Windows is in another location.");
+    pub const UNKNOWN: Text = Text::new("无法识别系统的启动开关状态，按已启用显示。", "FinalTools can’t tell whether this is turned on in Windows, so it’s shown as on.");
+    pub const READ_FAILED: Text = Text::new("无法读取开机启动状态。", "FinalTools can’t tell whether it starts with Windows.");
+    pub const NOT_PROVIDED: Text = Text::new("此版本不提供开机启动。", "This version can’t start with Windows.");
+    pub const DEVELOPMENT_BUILD: Text = Text::new("开发版本不能设置开机启动。", "Development versions can’t start with Windows.");
+    pub const TOO_LONG: Text = Text::new("程序路径太长，无法设置开机启动。", "The path to FinalTools is too long for it to start with Windows.");
+    pub const NOT_SAVED: Text = Text::new("设置未保存。", "Your change wasn’t saved.");
+    pub const FILE_CHANGED: Text = Text::new("设置已被文件更改，请重试。", "The settings file was changed elsewhere. Try again.");
     /// `设置开机启动失败（错误 n）。`
     pub fn write_refused(code: u32) -> String {
-        trf!("设置开机启动失败（错误 {code}）。", "Could not set starting with Windows (error {code}).")
+        trf!("设置开机启动失败（错误 {code}）。", "Couldn’t change whether FinalTools starts with Windows (error {code}).")
     }
 }
 

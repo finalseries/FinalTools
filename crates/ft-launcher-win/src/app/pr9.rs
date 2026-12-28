@@ -64,38 +64,38 @@ pub(super) mod text {
 
     pub use crate::centre::more::text::{FILE_CHANGED, NOT_SAVED};
     pub const NOT_READY: Text = Text::new("剪贴板历史还在启动，请稍后再试。", "The clipboard history is still starting. Try again later.");
-    pub const REMOVE_TITLE: Text = Text::new("移除剪贴板历史", "Remove clipboard history");
+    pub const REMOVE_TITLE: Text = Text::new("移除剪贴板历史", "Remove Clipboard History");
     pub const REMOVE_OK: Text = Text::new("移除", "Remove");
     pub fn remove(n: usize) -> String {
-        trf!(zh: ("按新的设置，将移除 {n} 条剪贴板历史，移除后无法恢复。"), en: ("With the new settings, {} will be removed from the clipboard history. This can't be undone.", lang::count(n, "item", "items")))
+        trf!(zh: ("按新的设置，将移除 {n} 条剪贴板历史，移除后无法恢复。"), en: ("With the new settings, {} will be removed from the clipboard history. You can’t undo this action.", lang::count(n, "item", "items")))
     }
-    pub const UNKNOWN: Text = Text::new("剪贴板历史没有在运行，无法得知会移除多少条，这项更改没有进行。", "The clipboard history is not running, so it is not known how many items would be removed. This change was not made.");
-    pub const ENGINE_REFUSED: Text = Text::new("剪贴板历史没有接受这项更改，设置保持原样。", "The clipboard history did not accept this change. The settings stay as they were.");
-    pub const BUSY: Text = Text::new("剪贴板历史一直在变化，这项更改没有进行，请稍后再试。", "The clipboard history keeps changing, so this change was not made. Try again later.");
-    pub const NOT_RECORDED: Text = Text::new("没能写入 clipboard-hold.json，这项更改没有进行，请稍后再试。", "clipboard-hold.json could not be written, so this change was not made. Try again later.");
-    pub const WAITING: Text = Text::new("新的设置已保存，但会移除历史的部分暂未生效：确认“按当前设置整理历史”后才会移除。", "The new settings were saved, but the part that removes history is not in effect yet. It is removed only after you confirm “Clean up history to match the settings”.");
+    pub const UNKNOWN: Text = Text::new("剪贴板历史没有在运行，无法得知会移除多少条，这项更改没有进行。", "The clipboard history isn’t running, so FinalTools can’t tell how many items would be removed. No changes were made.");
+    pub const ENGINE_REFUSED: Text = Text::new("剪贴板历史没有接受这项更改，设置保持原样。", "The clipboard history couldn’t accept this change. Your settings weren’t changed.");
+    pub const BUSY: Text = Text::new("剪贴板历史一直在变化，这项更改没有进行，请稍后再试。", "The clipboard history is changing too often to apply this now. No changes were made. Try again later.");
+    pub const NOT_RECORDED: Text = Text::new("没能写入 clipboard-hold.json，这项更改没有进行，请稍后再试。", "The file clipboard-hold.json couldn’t be written, so no changes were made. Try again later.");
+    pub const WAITING: Text = Text::new("新的设置已保存，但会移除历史的部分暂未生效：确认“按当前设置整理历史”后才会移除。", "Your new settings were saved, but no history has been removed yet. To remove it, choose “Clean Up History to Match Settings” and confirm.");
     pub fn held(n: usize) -> String {
-        trf!(zh: ("FinalTools：剪贴板历史的新设置会移除 {n} 条已有历史，暂未生效。到 设置 › 剪贴板历史 确认整理后才会移除。"), en: ("FinalTools: the new clipboard history settings would remove {} and are not in effect yet. To remove, confirm the cleanup in Settings › Clipboard history.", lang::count(n, "existing item", "existing items")))
+        trf!(zh: ("FinalTools：剪贴板历史的新设置会移除 {n} 条已有历史，暂未生效。到 设置 › 剪贴板历史 确认整理后才会移除。"), en: ("FinalTools: With the new clipboard history settings, {} would be removed, so they aren’t in effect yet. To apply them, confirm the cleanup in Settings › Clipboard History.", lang::count(n, "existing item", "existing items")))
     }
-    pub const DEFAULTS_TITLE: Text = Text::new("恢复默认搜索引擎", "Restore default search engines");
-    pub const DEFAULTS: Text = Text::new("搜索引擎列表将恢复为默认的几项，你添加或修改过的搜索引擎都会删除。", "The list of search engines goes back to the default ones. All search engines you added or changed will be deleted.");
-    pub const DEFAULTS_OK: Text = Text::new("恢复默认", "Restore default");
-    pub const USAGE_TITLE: Text = Text::new("清空使用历史", "Clear usage history");
-    pub const USAGE: Text = Text::new("将清空最近区和学习记录。自添条目、别名、固定的条目和各项设置都会保留。", "This clears Recent and what was learned from your use. Items you added, aliases, pinned items and all settings are kept.");
-    pub const LOG_TITLE: Text = Text::new("清空日志", "Clear logs");
-    pub const LOG: Text = Text::new("将清空日志文件 launcher.log，并删除较早的 launcher.log.1。设置和数据都不受影响。", "This clears the log file launcher.log and deletes the older launcher.log.1. Settings and data are not affected.");
+    pub const DEFAULTS_TITLE: Text = Text::new("恢复默认搜索引擎", "Restore Default Search Engines");
+    pub const DEFAULTS: Text = Text::new("搜索引擎列表将恢复为默认的几项，你添加或修改过的搜索引擎都会删除。", "The list will be restored to the default search engines. Any search engines you added or changed will be deleted.");
+    pub const DEFAULTS_OK: Text = Text::new("恢复默认", "Restore Defaults");
+    pub const USAGE_TITLE: Text = Text::new("清空使用历史", "Clear Usage History");
+    pub const USAGE: Text = Text::new("将清空最近区和学习记录。自添条目、别名、固定的条目和各项设置都会保留。", "This clears Recent and everything FinalTools has learned from how you use it. Items you added, aliases, pinned items, and settings are kept.");
+    pub const LOG_TITLE: Text = Text::new("清空日志", "Clear Logs");
+    pub const LOG: Text = Text::new("将清空日志文件 launcher.log，并删除较早的 launcher.log.1。设置和数据都不受影响。", "This clears the log file launcher.log and deletes the older launcher.log.1. Your settings and data aren’t affected.");
     pub const CLEAR_OK: Text = Text::new("清空", "Clear");
-    pub const USAGE_DONE: Text = Text::new("已清空使用历史。", "The usage history was cleared.");
+    pub const USAGE_DONE: Text = Text::new("已清空使用历史。", "Usage history cleared.");
     pub fn clipboard_done(n: usize) -> String {
         trf!(zh: ("已移除 {n} 条剪贴板历史。"), en: ("Removed {} from the clipboard history.", lang::count(n, "item", "items")))
     }
-    pub const CLIPBOARD_NONE: Text = Text::new("剪贴板历史不可用，没有清空。", "The clipboard history is not available. Nothing was cleared.");
-    pub const CLIPBOARD_FAILED: Text = Text::new("剪贴板历史没能清空，请重试。", "The clipboard history could not be cleared. Try again.");
-    pub const LOG_DONE: Text = Text::new("已清空日志。", "The logs were cleared.");
-    pub const LOG_FAILED: Text = Text::new("日志没能全部清空，请稍后重试。", "Not all logs could be cleared. Try again later.");
-    pub const OPEN_FAILED: Text = Text::new("无法打开文件夹。", "Could not open the folder.");
-    pub const COPIED: Text = Text::new("已复制诊断信息。", "The diagnostics were copied.");
-    pub const COPY_FAILED: Text = Text::new("诊断信息没能复制，请重试。", "The diagnostics could not be copied. Try again.");
+    pub const CLIPBOARD_NONE: Text = Text::new("剪贴板历史不可用，没有清空。", "The clipboard history isn’t available. Nothing was cleared.");
+    pub const CLIPBOARD_FAILED: Text = Text::new("剪贴板历史没能清空，请重试。", "The clipboard history couldn’t be cleared. Try again.");
+    pub const LOG_DONE: Text = Text::new("已清空日志。", "Logs cleared.");
+    pub const LOG_FAILED: Text = Text::new("日志没能全部清空，请稍后重试。", "Some logs couldn’t be cleared. Try again later.");
+    pub const OPEN_FAILED: Text = Text::new("无法打开文件夹。", "The folder couldn’t be opened.");
+    pub const COPIED: Text = Text::new("已复制诊断信息。", "Diagnostics copied.");
+    pub const COPY_FAILED: Text = Text::new("诊断信息没能复制，请重试。", "The diagnostics couldn’t be copied. Try again.");
     pub const LICENCE: &str = env!("CARGO_PKG_LICENSE");
 }
 
@@ -651,7 +651,7 @@ fn clear(what: Clearing) -> (String, bool) {
             let (owner, dpi, font) = dialog_parts();
             #[cfg(feature = "desktop-tests")]
             {
-                super::with(|a| a.dialog_open = Some(ft_common::tr!("清空剪贴板历史", "Clear clipboard history").to_string()));
+                super::with(|a| a.dialog_open = Some(ft_common::tr!("清空剪贴板历史", "Clear Clipboard History").to_string()));
                 super::write_test_state();
             }
             // 02's own dialog: pinned items stay unless 同时移除置顶项 is ticked.

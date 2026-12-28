@@ -25,30 +25,30 @@ pub const ID_SITE_SETTINGS: Id = 174;
 pub mod text {
     use ft_common::lang::Text;
 
-    pub const SIGNED_OUT: Text = Text::new("未登录", "Not signed in");
-    pub const LOCAL: Text = Text::new("本机使用", "On this PC");
-    pub const NOTE: Text = Text::new("用 yohaneowo.com 的账号登录，这里会显示你的名称和头像。不登录也可以使用 FinalTools 的全部功能。", "Sign in with a yohaneowo.com account to show your name and picture here. Everything in FinalTools also works without signing in.");
-    pub const SIGN_IN: Text = Text::new("用浏览器登录", "Sign in with browser");
-    pub const IN_BROWSER: Text = Text::new("请在浏览器里继续", "Continue in your browser");
-    pub const WAITING: Text = Text::new("等待允许", "Waiting for approval");
-    pub const COMES_BACK: Text = Text::new("在打开的网页上按「允许登录」，登录结果会自动回到这里。", "Allow the sign-in on the page that opened. The result comes back here by itself.");
-    pub const PAGE_AGAIN: Text = Text::new("重新打开网页", "Open the page again");
+    pub const SIGNED_OUT: Text = Text::new("未登录", "Not Signed In");
+    pub const LOCAL: Text = Text::new("本机使用", "On This PC");
+    pub const NOTE: Text = Text::new("用 yohaneowo.com 的账号登录，这里会显示你的名称和头像。不登录也可以使用 FinalTools 的全部功能。", "Sign in with a yohaneowo.com account to show your name and picture here. You can use everything in FinalTools without signing in.");
+    pub const SIGN_IN: Text = Text::new("用浏览器登录", "Sign In with Browser");
+    pub const IN_BROWSER: Text = Text::new("请在浏览器里继续", "Continue in Your Browser");
+    pub const WAITING: Text = Text::new("等待允许", "Waiting for Approval");
+    pub const COMES_BACK: Text = Text::new("在打开的网页上按「允许登录」，登录结果会自动回到这里。", "Allow the sign-in on the page that opened. FinalTools continues automatically.");
+    pub const PAGE_AGAIN: Text = Text::new("重新打开网页", "Reopen Page");
     pub const CANCEL: Text = Text::new("取消", "Cancel");
-    pub const SIGNED_IN: Text = Text::new("已登录", "Signed in");
-    pub const SCOPE: Text = Text::new("已用 yohaneowo.com 账号登录。这个版本只读取你的名称和头像；设置、剪贴板记录和插件都留在这台电脑。", "Signed in with a yohaneowo.com account. This version only reads your name and picture; settings, clipboard history and plug-ins stay on this computer.");
-    pub const SITE_SETTINGS: Text = Text::new("管理账号", "Manage account");
-    pub const SIGN_OUT: Text = Text::new("退出登录", "Sign out");
-    pub const OFFLINE: Text = Text::new("连接不到 yohaneowo.com，请检查网络后再试。", "Could not connect to yohaneowo.com. Check your network and try again.");
-    pub const SITE_FAILED: Text = Text::new("yohaneowo.com 暂时无法登录，请稍后再试。", "Signing in to yohaneowo.com is not possible right now. Try again later.");
-    pub const DENIED: Text = Text::new("你在浏览器里选择了不允许，没有登录。", "You chose not to allow it in the browser, so you are not signed in.");
+    pub const SIGNED_IN: Text = Text::new("已登录", "Signed In");
+    pub const SCOPE: Text = Text::new("已用 yohaneowo.com 账号登录。这个版本只读取你的名称和头像；设置、剪贴板记录和插件都留在这台电脑。", "Signed in with your yohaneowo.com account. This version only reads your name and picture. Your settings, clipboard history, and plug-ins stay on this PC.");
+    pub const SITE_SETTINGS: Text = Text::new("管理账号", "Manage Account");
+    pub const SIGN_OUT: Text = Text::new("退出登录", "Sign Out");
+    pub const OFFLINE: Text = Text::new("连接不到 yohaneowo.com，请检查网络后再试。", "Couldn’t connect to yohaneowo.com. Check your network connection and try again.");
+    pub const SITE_FAILED: Text = Text::new("yohaneowo.com 暂时无法登录，请稍后再试。", "You can’t sign in to yohaneowo.com right now. Try again later.");
+    pub const DENIED: Text = Text::new("你在浏览器里选择了不允许，没有登录。", "You didn’t allow the sign-in in your browser, so you’re not signed in.");
     pub const EXPIRED: Text = Text::new("这次登录已过期，请重新登录。", "This sign-in has expired. Sign in again.");
-    pub const NO_PORT: Text = Text::new("无法在本机等待浏览器的结果，请稍后再试。", "Could not wait for the browser's result on this computer. Try again later.");
-    pub const NO_BROWSER: Text = Text::new("无法打开浏览器。", "Could not open the browser.");
-    pub const NOT_KEPT: Text = Text::new("登录信息没有保存成功，下次启动 FinalTools 需要重新登录。", "The sign-in could not be saved. You will have to sign in again the next time FinalTools starts.");
-    pub const SIGNED_OUT_THERE: Text = Text::new("这台电脑的登录已失效，请重新登录。", "This computer's sign-in is no longer valid. Sign in again.");
-    pub const NOT_TOLD: Text = Text::new("这台电脑已退出登录，但没有通知到网站。可以在网站的账号设置里登出这台电脑。", "This computer is signed out, but the website could not be told. You can sign this computer out in the website's account settings.");
-    pub const NOT_FORGOTTEN: Text = Text::new("已退出登录，但这台电脑上的登录信息没有删除成功。", "Signed out, but the sign-in information on this computer could not be deleted.");
-    pub const NEITHER: Text = Text::new("已退出登录，但这台电脑上的登录信息没有删除成功，也没有通知到网站。可以在网站的账号设置里登出这台电脑。", "Signed out, but the sign-in information on this computer could not be deleted and the website could not be told. You can sign this computer out in the website's account settings.");
+    pub const NO_PORT: Text = Text::new("无法在本机等待浏览器的结果，请稍后再试。", "FinalTools couldn’t receive the result from your browser. Try again later.");
+    pub const NO_BROWSER: Text = Text::new("无法打开浏览器。", "Your browser couldn’t be opened.");
+    pub const NOT_KEPT: Text = Text::new("登录信息没有保存成功，下次启动 FinalTools 需要重新登录。", "Your sign-in couldn’t be saved. You’ll need to sign in again the next time FinalTools opens.");
+    pub const SIGNED_OUT_THERE: Text = Text::new("这台电脑的登录已失效，请重新登录。", "You’re no longer signed in on this PC. Sign in again.");
+    pub const NOT_TOLD: Text = Text::new("这台电脑已退出登录，但没有通知到网站。可以在网站的账号设置里登出这台电脑。", "You’re signed out on this PC, but the website couldn’t be notified. To finish, sign out this PC in your account settings on the website.");
+    pub const NOT_FORGOTTEN: Text = Text::new("已退出登录，但这台电脑上的登录信息没有删除成功。", "You’re signed out, but the sign-in information on this PC couldn’t be deleted.");
+    pub const NEITHER: Text = Text::new("已退出登录，但这台电脑上的登录信息没有删除成功，也没有通知到网站。可以在网站的账号设置里登出这台电脑。", "You’re signed out, but the sign-in information on this PC couldn’t be deleted and the website couldn’t be notified. To finish, sign out this PC in your account settings on the website.");
 }
 
 /// A name or picture changed on the site, or a sign-out there, shows after this long at the latest when the window

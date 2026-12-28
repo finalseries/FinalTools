@@ -284,7 +284,7 @@ impl Picture {
             let h = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 CLASS,
-                wtr!("识别的画面", "Recognized picture"),
+                wtr!("识别的画面", "Recognized image"),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                 0,
                 0,
@@ -296,7 +296,7 @@ impl Picture {
                 None,
             )
             .map_err(|_| Notice::OutOfMemory)?;
-            keep(h, || tr!("识别的画面", "Recognized picture").to_owned());
+            keep(h, || tr!("识别的画面", "Recognized image").to_owned());
             Class::double_clicks(h);
             let data = std::ptr::from_ref(self) as isize;
             SetWindowLongPtrW(h, GWLP_USERDATA, data);
@@ -492,8 +492,8 @@ impl Picture {
                 Control::Out => "－".to_owned(),
                 Control::Percent => format!("{}%", view.percent()),
                 Control::In => "＋".to_owned(),
-                Control::Fit => tr!("适应窗口", "Fit window").to_owned(),
-                Control::Real => tr!("原始大小", "Actual size").to_owned(),
+                Control::Fit => tr!("适应窗口", "Fit to Window").to_owned(),
+                Control::Real => tr!("原始大小", "Actual Size").to_owned(),
             };
             let mut text: Vec<u16> = text.encode_utf16().collect();
             DrawTextW(

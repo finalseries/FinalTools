@@ -43,10 +43,10 @@ pub enum Status {
 impl Status {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Disabled => tr!("插件已停用", "Plug-in disabled"),
-            Self::Enabled => tr!("已启用", "Enabled"),
-            Self::Paused => tr!("已暂停，点此重新启用", "Paused; click to enable again"),
-            Self::Exiting => tr!("正在退出", "Exiting"),
+            Self::Disabled => tr!("插件已停用", "The plug-in is turned off"),
+            Self::Enabled => tr!("已启用", "On"),
+            Self::Paused => tr!("已暂停，点此重新启用", "Paused. Click to turn on again"),
+            Self::Exiting => tr!("正在退出", "Quitting"),
         }
     }
 

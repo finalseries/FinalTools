@@ -44,7 +44,7 @@ impl DiscardConfirm {
             let h = CreateWindowExW(
                 ex,
                 CLASS,
-                wtr!("放弃标注", "Discard annotations"),
+                wtr!("放弃标注", "Discard Annotations"),
                 style,
                 cx,
                 cy,
@@ -58,7 +58,7 @@ impl DiscardConfirm {
             .map_err(oom)?;
             let font;
             let window = Window(h);
-            keep(h, || tr!("放弃标注", "Discard annotations").to_owned());
+            keep(h, || tr!("放弃标注", "Discard Annotations").to_owned());
             // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getdpiforwindow
             // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-adjustwindowrectexfordpi
             let dpi = GetDpiForWindow(h);
@@ -113,7 +113,7 @@ impl DiscardConfirm {
                 100,
                 w!("STATIC"),
                 || {
-                    tr!("当前有未输出的标注，确定要放弃并关闭截图吗？", "There are annotations you have not exported. Discard them and close the screenshot?").to_owned()
+                    tr!("当前有未输出的标注，确定要放弃并关闭截图吗？", "Some annotations haven’t been exported. Discard them and close the screenshot?").to_owned()
                 },
                 WINDOW_STYLE::default(),
                 [18, 20, 404, 42],

@@ -27,14 +27,14 @@ const ID_PLUGIN: Id = 8510;
 
 /// The plug-ins offered here and in the installer, which names them the same: the store's id, the name, what it does.
 pub const PLUGINS: [(&str, Text, Text); 5] = [
-    ("volume", Text::new("音量", "Volume"), Text::new("分别调整播放设备和每个应用的音量", "Sets the volume of playback devices and of each app")),
-    ("display", Text::new("显示器亮度", "Display brightness"), Text::new("调整显示器的亮度、刷新率和 HDR", "Sets the brightness, refresh rate and HDR of your displays")),
-    ("localsend", Text::new("LocalSend 互传", "LocalSend transfer"), Text::new("和同一个局域网里的手机、平板、电脑互传文件", "Sends files to and from phones, tablets and computers in the same local network")),
-    ("tinyimg", Text::same("TinyImg"), Text::new("在本机压缩图片，不上传", "Compresses images on this computer, without uploading them")),
+    ("volume", Text::new("音量", "Volume"), Text::new("分别调整播放设备和每个应用的音量", "Adjust the volume of playback devices and individual apps")),
+    ("display", Text::new("显示器亮度", "Display Brightness"), Text::new("调整显示器的亮度、刷新率和 HDR", "Adjust the brightness, refresh rate, and HDR of your displays")),
+    ("localsend", Text::new("LocalSend 互传", "LocalSend Transfer"), Text::new("和同一个局域网里的手机、平板、电脑互传文件", "Send files to and receive files from phones, tablets, and computers on the same local network")),
+    ("tinyimg", Text::same("TinyImg"), Text::new("在本机压缩图片，不上传", "Compress images on this PC, without uploading them")),
     (
         "imagegen",
-        Text::new("AI 生图", "AI images"),
-        Text::new("用文字生成图片，需要 ChatGPT 账号或 OpenAI API 密钥，提示词会发送给 OpenAI", "Makes images from text. Needs a ChatGPT account or an OpenAI API key; prompts are sent to OpenAI"),
+        Text::new("AI 生图", "AI Images"),
+        Text::new("用文字生成图片，需要 ChatGPT 账号或 OpenAI API 密钥，提示词会发送给 OpenAI", "Create images from text. Requires a ChatGPT account or an OpenAI API key; prompts are sent to OpenAI"),
     ),
 ];
 
@@ -48,24 +48,24 @@ pub mod text {
     use ft_common::lang::Text;
     use ft_common::trf;
 
-    pub const TITLE: Text = Text::new("快速设置", "Quick setup");
-    pub const NOTE: Text = Text::new("常用的几项是否设好，都在这里。每一项都可以不设；状态会自动更新。", "See here whether the common things are set up. You can leave any of them unset; the status updates by itself.");
+    pub const TITLE: Text = Text::new("快速设置", "Quick Setup");
+    pub const NOTE: Text = Text::new("常用的几项是否设好，都在这里。每一项都可以不设；状态会自动更新。", "Check that the essentials are set up. You can leave any of them for later, and their status updates automatically.");
     pub const DEFAULT: Text = Text::new("Windows 默认截图程序", "Default screenshot app in Windows");
-    pub const PLUGINS: Text = Text::new("推荐插件", "Recommended plug-ins");
-    pub const CHANGE: Text = Text::new("更改快捷键…", "Change shortcut…");
+    pub const PLUGINS: Text = Text::new("推荐插件", "Recommended Plug-ins");
+    pub const CHANGE: Text = Text::new("更改快捷键…", "Change Shortcut…");
     pub const CHOOSE: Text = Text::new("在 Windows 设置中选择…", "Choose in Windows Settings…");
-    pub const STORE: Text = Text::new("打开插件商店", "Open the plug-in store");
-    pub const DEFAULT_YES: Text = Text::new("已设好：FinalTools。", "Set up: FinalTools.");
-    pub const DEFAULT_NO: Text = Text::new("未设置：现在由其他程序截图。设好后，系统的截图按键和按钮会打开 FinalTools。", "Not set: another program takes screenshots now. Once set, Windows' screenshot keys and buttons open FinalTools.");
-    pub const NOT_REGISTERED: Text = Text::new("这份 FinalTools 不是用安装程序安装的，Windows 的列表里没有它。", "This FinalTools was not installed with the installer, so it is not in Windows' list.");
-    pub const SHOT_OFF: Text = Text::new("截图与贴图已停用，启用后才有截图快捷键。", "Screenshots and pins are disabled. The screenshot shortcut works once they are enabled.");
-    pub const NO_CAPTURE: Text = Text::new("未设置：现在没有截图快捷键。", "Not set: there is no screenshot shortcut now.");
+    pub const STORE: Text = Text::new("打开插件商店", "Open Plug-in Store");
+    pub const DEFAULT_YES: Text = Text::new("已设好：FinalTools。", "FinalTools is the default.");
+    pub const DEFAULT_NO: Text = Text::new("未设置：现在由其他程序截图。设好后，系统的截图按键和按钮会打开 FinalTools。", "Another app is the default. If you choose FinalTools, the Windows screenshot keys and buttons open it.");
+    pub const NOT_REGISTERED: Text = Text::new("这份 FinalTools 不是用安装程序安装的，Windows 的列表里没有它。", "This copy of FinalTools wasn’t installed with the installer, so it isn’t in the Windows list.");
+    pub const SHOT_OFF: Text = Text::new("截图与贴图已停用，启用后才有截图快捷键。", "Screenshots & Pins is turned off. Turn it on to use the screenshot shortcut.");
+    pub const NO_CAPTURE: Text = Text::new("未设置：现在没有截图快捷键。", "No screenshot shortcut is set.");
     pub const ALL_SET: Text = Text::new("全部设好了。", "Everything is set up.");
     pub fn set(hotkey: &str) -> String {
         trf!("已设好：{hotkey}。", "Set up: {hotkey}.")
     }
     pub fn open(n: usize) -> String {
-        trf!(zh: ("还有 {n} 项可以设置。"), en: ("{} left to set up.", ft_common::lang::count(n, "thing", "things")))
+        trf!(zh: ("还有 {n} 项可以设置。"), en: ("{} left to set up.", ft_common::lang::count(n, "item", "items")))
     }
 }
 

@@ -190,7 +190,7 @@ fn req_1125_folder_names() {
         "全部笔记",
         "未分类",
         "最近删除",
-        "All notes",
+        "All Notes",
         "uncategorized",
         "Recently Deleted",
     ] {
@@ -448,15 +448,15 @@ fn a_folder_that_already_has_a_fixed_places_name_keeps_it() {
     let mut l = Library::new(
         vec![Folder {
             id: folder(1),
-            name: "All notes".into(),
+            name: "All Notes".into(),
             also: vec![],
         }],
         Vec::new(),
     );
-    assert_eq!(l.folders()[0].name, "All notes");
+    assert_eq!(l.folders()[0].name, "All Notes");
     assert_eq!(l.rename_folder(folder(1), "工作"), Ok(()));
     assert_eq!(
-        l.rename_folder(folder(1), "All notes"),
+        l.rename_folder(folder(1), "All Notes"),
         Err(FolderError::NameTaken)
     );
 }

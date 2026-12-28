@@ -66,7 +66,7 @@ impl Cards {
     /// Keeps `text`, unless that is too much with what is `typed`.
     pub(super) fn add(&mut self, text: String, typed: &str) {
         if !self.hold(vec![text], typed) {
-            self.refused = Some(tr!("太长了，没有放进来。", "Too long, so it was not added."));
+            self.refused = Some(tr!("太长了，没有放进来。", "This text is too long, so it wasn’t added."));
         }
     }
 
@@ -79,7 +79,7 @@ impl Cards {
         }
         let long = self.all.iter().chain(&texts).map(String::len).sum::<usize>() + typed.len();
         if long > MOST || self.all.len() + texts.len() > CARDS {
-            self.refused = Some(tr!("太长了，收不成卡片，留在输入框里。", "Too long for a card, so it stays in the input box."));
+            self.refused = Some(tr!("太长了，收不成卡片，留在输入框里。", "This text is too long for a card, so it stays in the input box."));
             return false;
         }
         self.all.extend(texts);

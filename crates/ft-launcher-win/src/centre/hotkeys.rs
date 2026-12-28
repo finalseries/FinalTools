@@ -152,38 +152,38 @@ pub mod text {
     use ft_common::lang::Text;
     use ft_common::trf;
 
-    pub const HINT: Text = Text::new("点击快捷键栏或按 Enter 开始录制，按下组合键后松开即录入；按 Esc 取消。", "Click a shortcut or press Enter to start recording. Press the keys and let go to set them; Esc cancels.");
-    pub const SUMMON: Text = Text::new("呼出快捷键", "Summon shortcut");
+    pub const HINT: Text = Text::new("点击快捷键栏或按 Enter 开始录制，按下组合键后松开即录入；按 Esc 取消。", "To record a shortcut, click a shortcut field or press Enter, then press the keys and release them. To cancel, press Esc.");
+    pub const SUMMON: Text = Text::new("呼出快捷键", "Launcher shortcut");
     pub const HISTORY: Text = Text::new("剪贴板历史快捷键", "Clipboard history shortcut");
-    pub const COMMANDS: Text = Text::new("给应用、文件和动作绑定的快捷键在管理中心。", "Shortcuts for apps, files and actions are in the management center.");
-    pub const TO_COMMANDS: Text = Text::new("指令快捷键", "Command shortcuts");
-    pub const DEFAULT: Text = Text::new("恢复默认", "Restore default");
-    pub const TAKE_BACK: Text = Text::new("被其他程序占用时抢回呼出快捷键", "Take the summon shortcut back from other programs");
-    pub const TAKE_BACK_NOTE: Text = Text::new("开启后，即使其他程序也在用这个快捷键，FinalTools 也会先收到它。开启期间会使用系统的键盘钩子，只比对这一个组合，不记录任何按键。前台是以管理员身份运行的程序时可能无效。", "When on, FinalTools gets this shortcut first even if another program uses it too. While on, it uses a Windows keyboard hook that only looks for this one combination and records no keys. It may not work while a program running as administrator is in front.");
-    pub const TAKE_BACK_FAILED: Text = Text::new("无法启用抢回功能，呼出快捷键仍按原来的方式工作。", "Taking back the shortcut could not be turned on. The summon shortcut works as before.");
-    pub const WIN_TAP: Text = Text::new("单按 Win 键呼出", "Summon with the Win key alone");
-    pub const WIN_TAP_NOTE: Text = Text::new("开启后，单按一下 Win 键就呼出输入窗，不再打开开始菜单；Win+E 等组合照旧，上面的快捷键也照常可用。开始菜单仍可从任务栏的开始按钮打开。前台是以管理员身份运行的程序时可能无效，Win 键照常打开开始菜单。开启期间会使用系统的键盘钩子，只判断是不是单按 Win 键，不记录任何按键。", "When on, pressing and releasing Win alone summons the launcher instead of opening the Start menu. Combinations such as Win+E work as usual, and so does the shortcut above. The Start menu can still be opened from its button on the taskbar. It may not work while a program running as administrator is in front; Win then opens the Start menu as usual. While on, it uses a Windows keyboard hook that only tells whether Win was pressed alone and records no keys.");
-    pub const WIN_TAP_FAILED: Text = Text::new("无法启用，Win 键仍打开开始菜单。", "Could not turn it on. Win still opens the Start menu.");
-    pub const FULLSCREEN_WIN_TAP: Text = Text::new("全屏时单按 Win 键", "Win key alone in full screen");
+    pub const COMMANDS: Text = Text::new("给应用、文件和动作绑定的快捷键在管理中心。", "To set shortcuts for apps, files, and actions, open the Management Center.");
+    pub const TO_COMMANDS: Text = Text::new("指令快捷键", "Command Shortcuts");
+    pub const DEFAULT: Text = Text::new("恢复默认", "Restore Defaults");
+    pub const TAKE_BACK: Text = Text::new("被其他程序占用时抢回呼出快捷键", "Give FinalTools priority for the launcher shortcut");
+    pub const TAKE_BACK_NOTE: Text = Text::new("开启后，即使其他程序也在用这个快捷键，FinalTools 也会先收到它。开启期间会使用系统的键盘钩子，只比对这一个组合，不记录任何按键。前台是以管理员身份运行的程序时可能无效。", "When this is on, FinalTools responds to this shortcut even if another app uses it too. It uses a Windows keyboard hook that only looks for this combination and doesn’t record any keys. It may not work when an app running as administrator is in front.");
+    pub const TAKE_BACK_FAILED: Text = Text::new("无法启用抢回功能，呼出快捷键仍按原来的方式工作。", "This couldn’t be turned on. The launcher shortcut still works as before.");
+    pub const WIN_TAP: Text = Text::new("单按 Win 键呼出", "Press Win alone to open the launcher");
+    pub const WIN_TAP_NOTE: Text = Text::new("开启后，单按一下 Win 键就呼出输入窗，不再打开开始菜单；Win+E 等组合照旧，上面的快捷键也照常可用。开始菜单仍可从任务栏的开始按钮打开。前台是以管理员身份运行的程序时可能无效，Win 键照常打开开始菜单。开启期间会使用系统的键盘钩子，只判断是不是单按 Win 键，不记录任何按键。", "When this is on, pressing and releasing Win alone opens the launcher instead of the Start menu. Combinations such as Win+E and the shortcut above still work, and you can open the Start menu from the taskbar. When an app running as administrator is in front, this may not work, and Win opens the Start menu as usual. FinalTools uses a Windows keyboard hook that only detects whether Win was pressed alone and doesn’t record any keys.");
+    pub const WIN_TAP_FAILED: Text = Text::new("无法启用，Win 键仍打开开始菜单。", "This couldn’t be turned on. Win still opens the Start menu.");
+    pub const FULLSCREEN_WIN_TAP: Text = Text::new("全屏时单按 Win 键", "Pressing Win alone in full screen");
     /// In the order of [`super::FULLSCREEN_WIN_TAPS`].
     pub const FULLSCREEN_WIN_TAPS: [Text; 2] = [Text::new("打开开始菜单", "Opens the Start menu"), Text::new("不起作用", "Does nothing")];
-    pub const FULLSCREEN_WIN_TAP_NOTE: Text = Text::new("前台是全屏程序时，全屏免打扰不让 Win 键呼出输入窗，这里决定那时怎样。「单按 Win 键呼出」和「全屏免打扰」都开启时才能修改。全屏程序以管理员身份运行时，选「不起作用」也可能打开开始菜单。", "While a full-screen program is in front, “Do not disturb in full screen” keeps Win from summoning the launcher. Choose here what Win does then. You can change this only while “Summon with the Win key alone” and “Do not disturb in full screen” are both on. If the full-screen program runs as administrator, Win may open the Start menu even with “Does nothing”.");
+    pub const FULLSCREEN_WIN_TAP_NOTE: Text = Text::new("前台是全屏程序时，全屏免打扰不让 Win 键呼出输入窗，这里决定那时怎样。「单按 Win 键呼出」和「全屏免打扰」都开启时才能修改。全屏程序以管理员身份运行时，选「不起作用」也可能打开开始菜单。", "When a full-screen app is in front, “Do Not Disturb in full screen” prevents Win from opening the launcher. Choose what Win does instead. This is available only when both “Press Win alone to open the launcher” and “Do Not Disturb in full screen” are on. If the full-screen app is running as administrator, Win may open the Start menu even if you choose “Does nothing”.");
     /// REQ-414: the summon's field, with Win alone pressed.
-    pub const WIN_ALONE: Text = Text::new("只按了 Win 键，它不能录制为快捷键。想单按 Win 键呼出，请开启下面的「单按 Win 键呼出」。", "Only Win was pressed, and it can't be recorded as a shortcut. To summon with Win alone, turn on “Summon with the Win key alone” below.");
+    pub const WIN_ALONE: Text = Text::new("只按了 Win 键，它不能录制为快捷键。想单按 Win 键呼出，请开启下面的「单按 Win 键呼出」。", "Win can’t be recorded as a shortcut by itself. To open the launcher with Win, turn on “Press Win alone to open the launcher” below.");
     /// The summon's line while another program holds it and the hook takes it back.
     pub fn taken_back(hotkey: &str) -> String {
-        trf!("{hotkey} 已被其他程序占用，现由 FinalTools 抢回使用。", "{hotkey} is taken by another program and is now taken back by FinalTools.")
+        trf!("{hotkey} 已被其他程序占用，现由 FinalTools 抢回使用。", "Another app is also using {hotkey}. FinalTools has priority.")
     }
     pub const RECORDING: Text = Text::new("请按下新的快捷键…", "Press the new shortcut…");
-    pub const MODIFIERS_ONLY: Text = Text::new("只按了修饰键。请再按一个主键，例如 Ctrl+Alt+K。若已按了主键仍看到这句，该组合可能已被系统或其他程序占用。", "Only modifier keys were pressed. Press another key with them, for example Ctrl+Alt+K. If you did and still see this, Windows or another program may be using the combination.");
-    pub const F12_ALONE: Text = Text::new("F12 保留给调试器，不能单独使用。", "F12 is reserved for debuggers and can't be used on its own.");
-    pub const NOT_A_KEY: Text = Text::new("这个按键不能用作快捷键。", "This key can't be used as a shortcut.");
+    pub const MODIFIERS_ONLY: Text = Text::new("只按了修饰键。请再按一个主键，例如 Ctrl+Alt+K。若已按了主键仍看到这句，该组合可能已被系统或其他程序占用。", "Only modifier keys were pressed. Press another key with them, such as Ctrl+Alt+K. If you did, Windows or another app may be using this combination.");
+    pub const F12_ALONE: Text = Text::new("F12 保留给调试器，不能单独使用。", "F12 is reserved for debuggers and can’t be used by itself.");
+    pub const NOT_A_KEY: Text = Text::new("这个按键不能用作快捷键。", "This key can’t be used in a shortcut.");
     /// Q8 (a): a second main key went down before any key-up.
-    pub const TWO_MAIN_KEYS: Text = Text::new("只能有一个主键。", "Only one key besides the modifiers is possible.");
+    pub const TWO_MAIN_KEYS: Text = Text::new("只能有一个主键。", "Use only one key in addition to the modifier keys.");
 
     /// `「K」需要配合 Ctrl、Alt、Shift 或 Win 使用；只有 F1～F24（F12 除外）可以单独使用。`
     pub fn no_modifier(key: &str) -> String {
-        trf!("「{key}」需要配合 Ctrl、Alt、Shift 或 Win 使用；只有 F1～F24（F12 除外）可以单独使用。", "“{key}” needs Ctrl, Alt, Shift or Win with it; only F1 to F24 (except F12) can be used alone.")
+        trf!("「{key}」需要配合 Ctrl、Alt、Shift 或 Win 使用；只有 F1～F24（F12 除外）可以单独使用。", "Use “{key}” with Ctrl, Alt, Shift, or Win. Only F1 to F24 (except F12) can be used alone.")
     }
 
     /// The label of a slot, as the other texts name it: a command row is 指令快捷键「target」 (PR 8).
@@ -201,16 +201,16 @@ pub mod text {
     }
     /// `X 已被系统或其他程序占用，未更改。`
     pub fn taken(hotkey: &str) -> String {
-        trf!("{hotkey} 已被系统或其他程序占用，未更改。", "{hotkey} is already used by Windows or another program. Nothing was changed.")
+        trf!("{hotkey} 已被系统或其他程序占用，未更改。", "Windows or another app is already using {hotkey}. No changes were made.")
     }
     /// The row's line when its stored hotkey is not held (REQ-416 ③).
     pub fn unavailable(hotkey: &str, why: ft_prefs_core::table::Why) -> String {
         use ft_prefs_core::table::Why;
         match why {
-            Why::Taken => trf!("{hotkey} 已被系统或其他程序占用，现在不可用。请录制另一个快捷键。", "{hotkey} is already used by Windows or another program and does not work now. Record another shortcut."),
-            Why::Form(_) => trf!("{hotkey} 不是可用的组合，现在不可用。请录制新的快捷键。", "{hotkey} is not a usable combination and does not work now. Record a new shortcut."),
-            Why::SameAs(other) => trf!("与{}相同，现在不可用。请录制另一个快捷键。", "Already in use ({}), so it does not work now. Record another shortcut.", label(other)),
-            Why::Lost => trf!("{hotkey} 暂时无法重新启用。打开快捷键页时会重试，也可以录制其他快捷键。", "{hotkey} can't be turned on again for now. It is retried when the Shortcuts page opens, or you can record another shortcut."),
+            Why::Taken => trf!("{hotkey} 已被系统或其他程序占用，现在不可用。请录制另一个快捷键。", "{hotkey} doesn’t work right now because Windows or another app is using it. Record another shortcut."),
+            Why::Form(_) => trf!("{hotkey} 不是可用的组合，现在不可用。请录制新的快捷键。", "{hotkey} can’t be used as a shortcut. Record another one."),
+            Why::SameAs(other) => trf!("与{}相同，现在不可用。请录制另一个快捷键。", "This shortcut doesn’t work right now because it’s already in use ({}). Record another one.", label(other)),
+            Why::Lost => trf!("{hotkey} 暂时无法重新启用。打开快捷键页时会重试，也可以录制其他快捷键。", "{hotkey} can’t be turned on again right now. FinalTools will try again when you open the Shortcuts page, or you can record another shortcut."),
         }
     }
 }

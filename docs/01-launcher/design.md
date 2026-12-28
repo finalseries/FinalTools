@@ -554,7 +554,7 @@ loading until every source has been scanned once (REQ-28). On each summon the in
 worker test that user items still exist; a missing one is shown as broken. A check that hangs on a slow or
 disconnected drive holds up neither the indexer nor the scans.
 
-**Elevation.** "Run as administrator" is offered for an entry whose launch target is an executable file: a
+**Elevation.** "Run as Administrator" is offered for an entry whose launch target is an executable file: a
 shortcut to one, or a user-added one. Executable means `.exe`, `.com`, `.bat` or `.cmd`, extension compared
 without case (the code owner's answer of 2026-12-03 for the last three). Not for packaged apps, protocol
 entries, documents or folders.

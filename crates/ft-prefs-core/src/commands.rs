@@ -36,9 +36,9 @@ impl Category {
     pub fn title(self) -> &'static str {
         match self {
             Category::System => tr!("应用", "Apps"),
-            Category::UserItem => tr!("我添加的", "Added by me"),
+            Category::UserItem => tr!("我添加的", "Added by Me"),
             Category::Named => tr!("动作", "Actions"),
-            Category::Content => tr!("识别内容的动作", "Content actions"),
+            Category::Content => tr!("识别内容的动作", "Content Actions"),
         }
     }
 }
@@ -359,73 +359,73 @@ pub mod text {
     use ft_common::trf;
 
     pub const TITLE: Text = Text::new("指令", "Commands");
-    pub const QUERY: Text = Text::new("查找指令", "Find a command");
+    pub const QUERY: Text = Text::new("查找指令", "Search commands");
     pub const NO_MATCH: Text = Text::new("没有匹配的指令", "No matching commands");
-    pub const NO_ITEMS: Text = Text::new("还没有添加。点「+」添加文件或文件夹，也可以把它们拖到这里。", "Nothing added yet. Click “+” to add a file or folder, or drag them here.");
-    pub const BROKEN_TITLE: Text = Text::new("需要处理", "Needs attention");
-    pub const REMOVE_BROKEN: Text = Text::new("全部移除…", "Remove all…");
-    pub const ADD_FILE: Text = Text::new("添加文件…", "Add file…");
-    pub const ADD_FOLDER: Text = Text::new("添加文件夹…", "Add folder…");
-    pub const DISABLED: Text = Text::new("已停用", "Disabled");
+    pub const NO_ITEMS: Text = Text::new("还没有添加。点「+」添加文件或文件夹，也可以把它们拖到这里。", "Nothing here yet. Click “+” to add a file or folder, or drag it here.");
+    pub const BROKEN_TITLE: Text = Text::new("需要处理", "Needs Attention");
+    pub const REMOVE_BROKEN: Text = Text::new("全部移除…", "Remove All…");
+    pub const ADD_FILE: Text = Text::new("添加文件…", "Add File…");
+    pub const ADD_FOLDER: Text = Text::new("添加文件夹…", "Add Folder…");
+    pub const DISABLED: Text = Text::new("已停用", "Off");
     pub const MISSING: Text = Text::new("找不到文件", "File not found");
-    pub const PACKAGED: Text = Text::new("Windows 应用", "Windows app");
+    pub const PACKAGED: Text = Text::new("Windows 应用", "Windows App");
     pub const ALIASES: Text = Text::new("别名 ", "Aliases ");
     pub const JOIN: &str = " · ";
 
-    pub const MISSING_FILE: Text = Text::new("找不到这个文件", "This file can't be found");
-    pub const MISSING_NOTE: Text = Text::new("它可能被移动、改名或删除了。文件回到原来的位置后就能再用。", "It may have been moved, renamed or deleted. It works again once the file is back where it was.");
+    pub const MISSING_FILE: Text = Text::new("找不到这个文件", "This File Can’t Be Found");
+    pub const MISSING_NOTE: Text = Text::new("它可能被移动、改名或删除了。文件回到原来的位置后就能再用。", "It may have been moved, renamed, or deleted. If you put it back, this item works again.");
     pub const HOTKEY: Text = Text::new("快捷键", "Shortcut");
-    pub const HOTKEY_NOTE: Text = Text::new("在任何窗口按下，直接打开或执行。", "Press it in any window to open or run this.");
+    pub const HOTKEY_NOTE: Text = Text::new("在任何窗口按下，直接打开或执行。", "Press the shortcut in any window to open or run this.");
     pub const RECORD: Text = Text::new("录制…", "Record…");
-    pub const RECORD_MORE: Text = Text::new("再加一个…", "Add another…");
+    pub const RECORD_MORE: Text = Text::new("再加一个…", "Add Another…");
     pub const ALIAS: Text = Text::new("别名", "Alias");
-    pub const ALIAS_NOTE: Text = Text::new("在输入窗里输入别名也能找到它。", "Typing an alias in the launcher also finds it.");
+    pub const ALIAS_NOTE: Text = Text::new("在输入窗里输入别名也能找到它。", "You can also type an alias in the launcher to find this.");
     pub const ADD_ALIAS: Text = Text::new("添加…", "Add…");
     pub const PIN: Text = Text::new("固定", "Pin");
-    pub const PIN_NOTE: Text = Text::new("一打开输入窗就能看到。", "Shows as soon as the launcher opens.");
-    pub const ENABLE: Text = Text::new("启用", "Enable");
-    pub const ENABLE_NOTE: Text = Text::new("关闭后搜索不到，快捷键也不会执行它；其他设置都会保留。", "When off, search doesn't find it and its shortcut doesn't run it. Its other settings are kept.");
+    pub const PIN_NOTE: Text = Text::new("一打开输入窗就能看到。", "Appears as soon as you open the launcher.");
+    pub const ENABLE: Text = Text::new("启用", "Turn On");
+    pub const ENABLE_NOTE: Text = Text::new("关闭后搜索不到，快捷键也不会执行它；其他设置都会保留。", "When this is off, it doesn’t appear in search and its shortcut doesn’t work. Its other settings are kept.");
     pub const LOCATION: Text = Text::new("位置", "Location");
     pub const REMOVE: Text = Text::new("移除…", "Remove…");
 
     pub const MENU_UNPIN: Text = Text::new("取消固定", "Unpin");
-    pub const MENU_DISABLE: Text = Text::new("停用", "Disable");
-    pub const MENU_RECORD: Text = Text::new("录制快捷键…", "Record shortcut…");
-    pub const MENU_ALIAS: Text = Text::new("添加别名…", "Add alias…");
+    pub const MENU_DISABLE: Text = Text::new("停用", "Turn Off");
+    pub const MENU_RECORD: Text = Text::new("录制快捷键…", "Record Shortcut…");
+    pub const MENU_ALIAS: Text = Text::new("添加别名…", "Add Alias…");
 
-    pub const ALIASES_TITLE: Text = Text::new("全部别名", "All aliases");
-    pub const NO_ALIASES: Text = Text::new("还没有别名", "No aliases yet");
-    pub const NEW_ALIAS: Text = Text::new("添加别名…", "Add alias…");
-    pub const PICK_ENTRY: Text = Text::new("给哪个指令添加别名？", "Which command gets the alias?");
+    pub const ALIASES_TITLE: Text = Text::new("全部别名", "All Aliases");
+    pub const NO_ALIASES: Text = Text::new("还没有别名", "No Aliases");
+    pub const NEW_ALIAS: Text = Text::new("添加别名…", "Add Alias…");
+    pub const PICK_ENTRY: Text = Text::new("给哪个指令添加别名？", "Choose a command for the alias");
     pub const DONE: Text = Text::new("完成", "Done");
-    pub const LOST: Text = Text::new("条目已经不在了", "This item is gone");
+    pub const LOST: Text = Text::new("条目已经不在了", "This item no longer exists");
     /// The entry of an alias while the catalog is still being read.
-    pub const UNKNOWN_OWNER: Text = Text::new("正在读取条目…", "Reading items…");
-    pub const NO_SUCH_ALIAS: Text = Text::new("这个别名已经不在了。", "This alias is gone.");
+    pub const UNKNOWN_OWNER: Text = Text::new("正在读取条目…", "Loading items…");
+    pub const NO_SUCH_ALIAS: Text = Text::new("这个别名已经不在了。", "This alias no longer exists.");
 
     pub const CANCEL: Text = Text::new("取消", "Cancel");
     pub const CONFIRM_REMOVE: Text = Text::new("移除", "Remove");
-    pub const REMOVE_ALL: Text = Text::new("全部移除", "Remove all");
-    pub const NO_DISABLE_SETTINGS: Text = Text::new("「FinalTools 设置」不能停用。", "“FinalTools Settings” can't be disabled.");
-    pub const NO_BROKEN: Text = Text::new("没有找不到文件的条目。", "No items with missing files.");
+    pub const REMOVE_ALL: Text = Text::new("全部移除", "Remove All");
+    pub const NO_DISABLE_SETTINGS: Text = Text::new("「FinalTools 设置」不能停用。", "“FinalTools Settings” can’t be turned off.");
+    pub const NO_BROKEN: Text = Text::new("没有找不到文件的条目。", "No items have missing files.");
     /// While 全部移除 checks the items again before it removes them.
-    pub const CHECKING: Text = Text::new("正在确认这些条目是否仍然失效…", "Checking whether these items are still missing…");
+    pub const CHECKING: Text = Text::new("正在确认这些条目是否仍然失效…", "Checking whether these files are still missing…");
     /// The failed items are no longer the ones the confirm row named: it asks again with the new count.
-    pub const BROKEN_CHANGED: Text = Text::new("找不到文件的条目有变化，请重新确认。", "The items with missing files have changed. Confirm again.");
+    pub const BROKEN_CHANGED: Text = Text::new("找不到文件的条目有变化，请重新确认。", "The list of items with missing files has changed. Confirm again.");
     /// 全部移除 while its last check is still pending. It does not promise that waiting helps: a check that
     /// never returns stays pending until the page goes, so it says what lets the user try again.
-    pub const CHECK_PENDING: Text = Text::new("上一次的确认还没有结束，不能再次确认。切换到其他页面再回来，或重新打开设置，即可重新开始。", "The last check has not finished, so it can't be started again. Go to another page and back, or reopen Settings, to start over.");
+    pub const CHECK_PENDING: Text = Text::new("上一次的确认还没有结束，不能再次确认。切换到其他页面再回来，或重新打开设置，即可重新开始。", "The last check is still in progress, so another one can’t start. To start over, go to another page and back, or reopen Settings.");
     /// The check could not start, or ended without an answer.
-    pub const CHECK_LOST: Text = Text::new("确认没有完成，未移除任何条目。", "The check did not finish. No items were removed.");
+    pub const CHECK_LOST: Text = Text::new("确认没有完成，未移除任何条目。", "The check couldn’t be completed. No items were removed.");
     /// A 移除 question whose item changed since it was shown: the click removed nothing and the row is shown again.
     pub const ITEM_CHANGED: Text = Text::new("这个条目有变化，请重新确认。", "This item has changed. Confirm again.");
     /// A check's answer came while another confirm row is open: nothing was removed, and that row stays.
     pub const CHANGED_DURING_CHECK: Text = Text::new("确认期间条目有变化，未移除任何条目。", "Items changed during the check. No items were removed.");
-    pub const ALIAS_EMPTY: Text = Text::new("别名不能为空。", "An alias can't be empty.");
-    pub const GONE: Text = Text::new("这个指令已经不在了。", "This command is gone.");
+    pub const ALIAS_EMPTY: Text = Text::new("别名不能为空。", "Enter an alias.");
+    pub const GONE: Text = Text::new("这个指令已经不在了。", "This command no longer exists.");
 
     pub fn exists(name: &str) -> String {
-        trf!("「{name}」已经添加过了。", "“{name}” has already been added.")
+        trf!("「{name}」已经添加过了。", "“{name}” is already added.")
     }
 
     /// After adding: `added` new items, `existing` already there.
@@ -433,7 +433,7 @@ pub mod text {
         if existing == 0 {
             trf!(zh: ("已添加 {added} 个条目。"), en: ("Added {}.", count(added, "item", "items")))
         } else {
-            trf!(zh: ("已添加 {added} 个条目，{existing} 个已经存在。"), en: ("Added {}; {existing} already there.", count(added, "item", "items")))
+            trf!(zh: ("已添加 {added} 个条目，{existing} 个已经存在。"), en: ("Added {}. {existing} already there.", count(added, "item", "items")))
         }
     }
 
@@ -446,7 +446,7 @@ pub mod text {
     }
 
     /// What goes with a removal, and what does not.
-    pub const REMOVE_NOTE: Text = Text::new("别名、固定和使用记录会一并删除。磁盘上的文件不会被删除。", "Aliases, pins and usage records are removed with it. Files on disk are not deleted.");
+    pub const REMOVE_NOTE: Text = Text::new("别名、固定和使用记录会一并删除。磁盘上的文件不会被删除。", "Its aliases, pin, and usage history will also be removed. Files on your disk won’t be deleted.");
 
     pub fn removed(n: usize) -> String {
         trf!(zh: ("已移除 {n} 个条目。"), en: ("Removed {}.", count(n, "item", "items")))
@@ -454,16 +454,16 @@ pub mod text {
 
     /// Items the check could not say were gone: nothing is removed.
     pub fn unknown_paths(n: usize) -> String {
-        trf!(zh: ("有 {n} 个条目无法确认文件是否还在，未移除任何条目。"), en: ("Could not tell whether the files of {} still exist. No items were removed.", count(n, "item", "items")))
+        trf!(zh: ("有 {n} 个条目无法确认文件是否还在，未移除任何条目。"), en: ("FinalTools can’t tell whether the files of {} still exist. No items were removed.", count(n, "item", "items")))
     }
 
     /// Picked items the system gave no file system path for, left out.
     pub fn unreadable(n: usize) -> String {
-        trf!(zh: ("{n} 个所选项目没有文件路径，未添加。"), en: ("Not added, because there is no file path: {}.", count(n, "selected item", "selected items")))
+        trf!(zh: ("{n} 个所选项目没有文件路径，未添加。"), en: ("Not added because they have no file path: {}.", count(n, "selected item", "selected items")))
     }
 
     pub fn alias_same(old: &str) -> String {
-        trf!("与这个条目已有的别名「{old}」相同。", "Same as this item's existing alias “{old}”.")
+        trf!("与这个条目已有的别名「{old}」相同。", "This is the same as the existing alias “{old}”.")
     }
 }
 
