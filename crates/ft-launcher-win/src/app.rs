@@ -677,6 +677,7 @@ pub fn run(opts: Options) -> i32 {
     });
     let Start { mut settings, clip: clip_settings, actions: action_settings, mut prefs, report } = store.cutoff();
     setup::take_settings(&store, &mut settings, &mut prefs);
+    setup::keep_language(&store, &mut prefs, fresh);
     crate::language::apply(prefs.language);
     setup::take_pins(&store, &mut user, settings.pinned_limit, fresh);
     pr9::start_log(&opts.data_dir, prefs.verbose_log);

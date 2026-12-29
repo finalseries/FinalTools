@@ -167,6 +167,16 @@ fn uninstall(app: &Path, log: &Path, extra: &[&str]) {
     wait_gone(&app.join("finaltools.exe"));
 }
 
+/// The folder as one made before FinalTools had a language to choose.
+fn make_older(dir: &Path) {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS, which opens a folder.
+    let folder = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(dir).unwrap();
+    // 2026-12-20 00:00 UTC.
+    let then = std::time::UNIX_EPOCH + Duration::from_secs(1_797_724_800);
+    folder.set_times(std::fs::FileTimes::new().set_created(then)).unwrap();
+}
+
 /// The names in a folder, sorted.
 fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
@@ -272,19 +282,50 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     // It is said in the language asked for, else in the one of FinalTools' settings (04's REQ-442).
     let set = data.join("launcher").join("preferences.json");
     std::fs::write(&set, "{\r\n\t\"v\": 1,\r\n\t\"data\": { \"x\": [{ \"language\": \"en\" }], \"l\\u0061nguage\" :\r\n\t\t\"zh\\u002DCN\", \"language \": \"en\", \"y\": \"笔\\\"\" }, \"language\": \"en\" }").unwrap();
-    for (n, language, says) in [(1, Some("/LANG=en"), "FinalTools is installed, but your choices"), (2, None, "文件已装好")] {
+    // On an English Windows, whatever this one is.
+    let failed_on = |windows: u16, n: &str, language: Option<&str>| {
         let log = tmp.join(format!("setup-unwritten-{n}.log"));
         let status = Command::new(&setup_next)
             .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/PLUGINS=", &told_arg, &format!("/DIR={}", app.display()), &format!("/LOG={}", log.display())])
+            .arg(format!("/WINDOWS={windows}"))
             .args(language)
             .status()
             .expect("setup runs");
         wait_log_closed(&log);
         assert_eq!(status.code(), Some(10));
         let said = std::fs::read_to_string(&told).unwrap();
-        assert!(said.lines().any(|l| l.starts_with(&format!("failed\t{says}"))) && said.lines().any(|l| l.starts_with("app\t")), "{said}");
+        assert!(said.lines().any(|l| l.starts_with("app\t")), "{said}");
         std::fs::remove_file(&told).unwrap();
-    }
+        said.lines().find_map(|l| l.strip_prefix("failed\t").map(str::to_string)).expect("it is said")
+    };
+    let failed = |n: &str, language: Option<&str>| failed_on(0x0409, n, language);
+    let (english, chinese) = ("FinalTools is installed, but your choices", "文件已装好");
+    let says = failed("asked", Some("/LANG=en"));
+    assert!(says.starts_with(english), "{says}");
+    let says = failed("set", None);
+    assert!(says.starts_with(chinese), "{says}");
+    // Whoever had a version with only Chinese keeps it, until FinalTools has seen to that itself; else as Windows.
+    std::fs::write(&set, r#"{"v":1,"data":{"language":"system"}}"#).unwrap();
+    let says = failed("windows", None);
+    assert!(says.starts_with(english), "{says}");
+    let says = failed_on(0x0404, "windows-chinese", None);
+    assert!(says.starts_with(chinese), "{says}");
+    let old_log = data.join("launcher").join("launcher.log.1");
+    std::fs::write(&old_log, "1.0 update: version 0.11.0, an installed copy\n2.0 update: version 0.16.0, an installed copy\n").unwrap();
+    let says = failed("before", None);
+    assert!(says.starts_with(chinese), "{says}");
+    let kept = data.join("launcher").join("language-kept");
+    std::fs::write(&kept, "1").unwrap();
+    let says = failed("kept", None);
+    assert!(says.starts_with(english), "{says}");
+    std::fs::remove_file(&kept).unwrap();
+    std::fs::write(&old_log, "2.0 update: version 0.16.0, an installed copy\n").unwrap();
+    let says = failed("later", None);
+    assert!(says.starts_with(english), "{says}");
+    std::fs::remove_file(&old_log).unwrap();
+    make_older(&data.join("launcher"));
+    let says = failed("older", None);
+    assert!(says.starts_with(chinese), "{says}");
     std::fs::remove_file(&set).unwrap();
     read_only(false);
     assert_eq!(std::fs::read_to_string(&choices).unwrap(), before);

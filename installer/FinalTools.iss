@@ -74,6 +74,8 @@ OutputBaseFilename=FinalTools-{#AppVersion}-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern dark
+; Higher than the 120,120 of this style: the first page has the languages, the plug-ins and what is said of them.
+WizardSizePercent=120,145
 DisableWelcomePage=no
 DisableReadyPage=yes
 #ifdef SideImages
@@ -244,6 +246,12 @@ zh_cn.FinishedLater=快捷键、默认截图程序和扩展，以后都可以在
 zh_cn.Language=语言：
 
 ; What Said reads: in both languages, whichever is Setup's own.
+LanguageAfter_en=Interface language after setup: %1
+LanguageAfter_zh_cn=装好后的界面语言：%1
+LanguageAsWindows_en=Interface language after setup: %1 (same as Windows)
+LanguageAsWindows_zh_cn=装好后的界面语言：%1（跟随 Windows 的显示语言）
+ChineseName_en=Simplified Chinese
+ChineseName_zh_cn=简体中文
 Preparing_en=Preparing to install FinalTools…
 Preparing_zh_cn=正在准备安装 FinalTools…
 NotChosen_en=FinalTools is installed, but your choices couldn’t be saved. FinalTools may not be able to write to the data folder.
@@ -358,9 +366,16 @@ const
   CHINESE_SET = 'zh-CN';
   LANG_CHINESE = $04;
   MAX_CHOICES_BYTES = 4096;
+  { Three of app\setup.rs: the file that is there once FinalTools has looked for a version with only Chinese, the first
+    version with more, and the upper half of the FILETIME just before that one was published. }
+  LANGUAGE_KEPT = 'language-kept';
+  FIRST_WITH_LANGUAGES = 12;
+  LANGUAGES_SINCE = 31299126;
 
 var
   LanguageInUse, LanguageFound: String;
+  { LanguageFound is only what Windows shows. }
+  LanguageOfWindows: Boolean;
 
 { The text of `language` in `data`, as FinalTools reads preferences.json; '' where there is none. It goes through the
   bytes: what this looks for has only ASCII letters, however they are written, and every quotation mark is one byte. }
@@ -434,9 +449,47 @@ begin
     Result := LoadStringsFromFile(Name, Lines);
 end;
 
+{ The language Windows shows itself in; to the test variant /WINDOWS= says which. }
+function WindowsLanguage: Integer;
+begin
+  Result := GetUILanguage;
+#ifdef TEST
+  Result := StrToIntDef(ExpandConstant('{param:WINDOWS|}'), Result);
+#endif
+end;
+
+{ Whether that log names a version of FinalTools that had only Chinese. FinalTools may have it open. }
+function LogOfOnlyChinese(const Name: String): Boolean;
+var
+  Read: AnsiString;
+  Minor: Integer;
+begin
+  Result := False;
+  if FileExists(Name) and LoadStringFromLockedFile(Name, Read) then
+    for Minor := 0 to FIRST_WITH_LANGUAGES - 1 do
+      Result := Result or (Pos('update: version 0.' + IntToStr(Minor) + '.', Read) > 0);
+end;
+
+{ Whether FinalTools is still to keep the Chinese of such a version, as only_chinese_before in app\setup.rs finds it: the
+  data folder is older than the first version with more, or a log names an earlier one. }
+function OnlyChineseBefore(const Folder: String): Boolean;
+var
+  Found: TFindRec;
+begin
+  Result := False;
+  if FileExists(Folder + LANGUAGE_KEPT) then
+    Exit;
+  if FindFirst(RemoveBackslash(Folder), Found) then
+  begin
+    Result := Found.CreationTime.dwHighDateTime < LANGUAGES_SINCE;
+    FindClose(Found);
+  end;
+  Result := Result or LogOfOnlyChinese(Folder + 'launcher.log') or LogOfOnlyChinese(Folder + 'launcher.log.1');
+end;
+
 { The language FinalTools has, or will have at its next start (04's REQ-442): chosen at an earlier install and not taken
-  over yet, or set in its settings, where the text stands as it is written there; else, as for 跟随系统, Chinese on a
-  Windows shown in Chinese of either script, and English on any other. }
+  over yet, or set in its settings, where the text stands as it is written there, or kept from a version that had only
+  Chinese; else, as for 跟随系统, Chinese on a Windows shown in Chinese of either script, and English on any other. }
 function LanguageSet: String;
 var
   Folder, Named: String;
@@ -466,8 +519,13 @@ begin
     else if Named = CHINESE_SET then
       Result := CHINESE;
   end;
+  if (Result = '') and OnlyChineseBefore(Folder) then
+    Result := CHINESE;
   if Result = '' then
-    if GetUILanguage and $3FF = LANG_CHINESE then Result := CHINESE else Result := ENGLISH;
+  begin
+    LanguageOfWindows := True;
+    if WindowsLanguage and $3FF = LANG_CHINESE then Result := CHINESE else Result := ENGLISH;
+  end;
   LanguageFound := Result;
 end;
 
@@ -1064,6 +1122,21 @@ begin
   LanguageBox.OnChange := @LanguageChosen;
 end;
 
+{ Which language FinalTools will have, in that one of the two: the one changed to here, else what it has left alone. }
+function LanguageAfter(const Speaks: String): String;
+var
+  Name, After: String;
+begin
+  Name := 'LanguageAfter_';
+  After := LanguageSet;
+  if Language <> LanguageShown then
+    After := Language
+  else if LanguageOfWindows then
+    Name := 'LanguageAsWindows_';
+  if After = ENGLISH then After := 'English' else After := CustomMessage('ChineseName_' + Speaks);
+  Result := FmtMessage(CustomMessage(Name + Speaks), [After]);
+end;
+
 procedure MakeWelcome;
 var
   Page: TWinControl;
@@ -1084,7 +1157,9 @@ begin
   WizardForm.WelcomeLabel1.AdjustHeight;
   WizardForm.WelcomeLabel2.Top := Below(WizardForm.WelcomeLabel1, 0);
   WizardForm.WelcomeLabel2.AdjustHeight;
-  Heading := NewText(Page, CustomMessage('PluginsHeading'), Left, Below(WizardForm.WelcomeLabel2, 12), Width);
+  Text := NewText(Page, LanguageAfter(CHINESE) + #13#10 + LanguageAfter(ENGLISH), Left, Below(WizardForm.WelcomeLabel2, 6), Width);
+  Tint(Text, 2);
+  Heading := NewText(Page, CustomMessage('PluginsHeading'), Left, Below(Text, 8), Width);
   Heading.Font.Style := [fsBold];
   Heading.AdjustHeight;
   Y := Below(Heading, 4);

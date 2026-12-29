@@ -19,6 +19,7 @@
 //! else of FinalTools has is dropped. The plug-ins go through the store's own checked path
 //! ([`super::plugins`]); one that could not be had stays in the file for the next start, at most [`STARTS`] times.
 
+use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -45,6 +46,13 @@ const WRITTEN_WITHIN: Duration = Duration::from_secs(2);
 /// Far above what the installer writes.
 const MAX_BYTES: u64 = 4096;
 const MAX_PLUGINS: usize = 16;
+/// There once a start has looked whether FinalTools had only Chinese here before: what the person chooses since holds.
+/// The script knows this name and the two numbers below as well.
+const LANGUAGE_KEPT: &str = "language-kept";
+/// 0.12 was the first to have a language to choose.
+const FIRST_WITH_LANGUAGES: u32 = 12;
+/// The upper half of a FILETIME, in steps of seven minutes: 2026-12-27 19:10 UTC, just before 0.12.0 was published.
+const LANGUAGES_SINCE: u64 = 31_299_126;
 
 /// The languages by their names in the file, which are those of the setting.
 const LANGUAGES: [(&str, UiLanguage); 2] = [("zh-CN", UiLanguage::Chinese), ("en", UiLanguage::English)];
@@ -193,6 +201,56 @@ pub(super) fn take_settings(store: &Store, settings: &mut Settings, prefs: &mut 
     write(store.dir(), &left);
 }
 
+/// Once, for whoever had a FinalTools that spoke only Chinese (04's REQ-442): it goes on in Chinese, also where an update
+/// has turned it English since. A language the person chose, here or in the installer, is left as it is. What could not
+/// be saved is tried again at the next start. `fresh`: a data folder nothing was in.
+pub(super) fn keep_language(store: &Store, prefs: &mut Prefs, fresh: bool) {
+    let dir = store.dir();
+    // One that waits could not be saved just now; it decides at the next start.
+    if dir.join(LANGUAGE_KEPT).exists() || language_waits(dir).is_some() {
+        return;
+    }
+    if !fresh && prefs.language == UiLanguage::System && only_chinese_before(dir) {
+        let next = Prefs { language: UiLanguage::Chinese, ..prefs.clone() };
+        if store.save(Value::Preferences(next.clone())).is_err() {
+            log("setup: the language of an earlier version could not be kept; tried again at the next start");
+            return;
+        }
+        *prefs = next;
+        log("setup: an earlier version had only Chinese here; the interface stays Chinese");
+        if !store.flush(WRITTEN_WITHIN) {
+            return;
+        }
+    }
+    if let Err(e) = ft_win_common::files::write_replace(&dir.join(LANGUAGE_KEPT), "1") {
+        log(&format!("setup: {LANGUAGE_KEPT} could not be written ({e})"));
+    }
+}
+
+/// Whether a version before 0.12 ran on this data folder: the folder is older than 0.12.0, or the log names one. False
+/// where neither can be told.
+fn only_chinese_before(dir: &Path) -> bool {
+    let named = |log: &str| {
+        let text = std::fs::read(dir.join(log)).unwrap_or_default();
+        let text = String::from_utf8_lossy(&text);
+        (0..FIRST_WITH_LANGUAGES).any(|minor| text.contains(&format!("update: version 0.{minor}.")))
+    };
+    std::fs::metadata(dir).is_ok_and(|m| m.creation_time() >> 32 < LANGUAGES_SINCE) || named("launcher.log") || named("launcher.log.1")
+}
+
+/// The language as the next start will have it: chosen at an earlier install, set, or kept from a version that had only
+/// Chinese.
+pub(super) fn language_to_come(dir: &Path) -> UiLanguage {
+    let set = match group(dir, Group::Preferences) {
+        Value::Preferences(p) => p.language,
+        _ => UiLanguage::default(),
+    };
+    match language_waits(dir).unwrap_or(set) {
+        UiLanguage::System if !dir.join(LANGUAGE_KEPT).exists() && only_chinese_before(dir) => UiLanguage::Chinese,
+        language => language,
+    }
+}
+
 /// The pins of a first install, in `user` and saved; [`offer_pins`] where the person's own data is there already, from an
 /// install before it. `fresh`: a data folder nothing was in. One the installer did not make gets none.
 pub(super) fn take_pins(store: &Store, user: &mut UserData, limit: u16, fresh: bool) {
@@ -286,7 +344,7 @@ pub(super) fn settled(dir: &Path, failed: &[String]) -> Left {
 }
 
 /// The language chosen at an earlier install and not taken over yet.
-pub(super) fn language_waits(dir: &Path) -> Option<UiLanguage> {
+fn language_waits(dir: &Path) -> Option<UiLanguage> {
     read(dir)?.language
 }
 
@@ -478,6 +536,100 @@ mod tests {
         }
         assert_eq!(Choices::parse("language\tsystem\nlanguage\n"), Choices::default());
         assert_eq!(Choices::parse("language\ten\nlanguage\tsystem\n").language, Some(UiLanguage::English));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The folder as one made at that FILETIME.
+    fn made_at(dir: &Path, filetime: u64) {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+        // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS, which opens a folder.
+        let folder = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(dir).unwrap();
+        let since_1601 = Duration::from_nanos(100) * u32::try_from(filetime >> 32).unwrap();
+        let time = std::time::UNIX_EPOCH - Duration::from_secs(11_644_473_600) + since_1601 * 0x1_0000 * 0x1_0000 + Duration::from_nanos((filetime & 0xffff_ffff) * 100);
+        folder.set_times(std::fs::FileTimes::new().set_created(time)).unwrap();
+        assert_eq!(std::fs::metadata(dir).unwrap().creation_time(), filetime);
+    }
+
+    /// One start of the program on `dir`: the language it has then.
+    fn started(dir: &Path, fresh: bool) -> UiLanguage {
+        let store = Store::open(dir).unwrap();
+        let Value::Preferences(mut prefs) = group(dir, Group::Preferences) else { unreachable!() };
+        take_settings(&store, &mut Settings::default(), &mut prefs);
+        keep_language(&store, &mut prefs, fresh);
+        prefs.language
+    }
+
+    fn set_language(dir: &Path, language: UiLanguage) {
+        std::fs::write(dir.join(Group::Preferences.file()), ft_prefs_core::prefs::encode(&Prefs { language, ..Prefs::default() })).unwrap();
+    }
+
+    #[test]
+    fn a_version_with_only_chinese_is_known_by_the_folders_age_or_by_the_log() {
+        let dir = folder("before");
+        assert!(!only_chinese_before(&dir), "a new folder without a log");
+        for (log, line, before) in [
+            ("launcher.log", "1.0 update: version 0.11.0, an installed copy", true),
+            ("launcher.log.1", "1.0 x\n1.0 update: version 0.1.0, an installed copy\n2.0 update: version 0.16.0, an installed copy", true),
+            ("launcher.log", "1.0 update: version 0.12.0, an installed copy\n2.0 update: version 1.1.0, an installed copy", false),
+        ] {
+            std::fs::write(dir.join(log), line).unwrap();
+            assert_eq!((only_chinese_before(&dir), language_to_come(&dir) == UiLanguage::Chinese), (before, before), "{line}");
+            std::fs::remove_file(dir.join(log)).unwrap();
+        }
+        made_at(&dir, LANGUAGES_SINCE << 32);
+        assert!(!only_chinese_before(&dir));
+        made_at(&dir, (LANGUAGES_SINCE << 32) - 1);
+        assert!(only_chinese_before(&dir));
+        assert!(!only_chinese_before(&dir.join("none")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whoever_had_only_chinese_keeps_it_once() {
+        const OLD: &str = "1.0 update: version 0.11.0, an installed copy\n";
+        let dir = folder("kept");
+        std::fs::write(dir.join("launcher.log"), OLD).unwrap();
+        // From 0.11, which had no such setting, and on what 0.12 to 0.16 made of it.
+        for already in [false, true] {
+            let _ = std::fs::remove_file(dir.join(LANGUAGE_KEPT));
+            let _ = std::fs::remove_file(dir.join(Group::Preferences.file()));
+            if already {
+                set_language(&dir, UiLanguage::System);
+            }
+            assert_eq!(language_to_come(&dir), UiLanguage::Chinese);
+            assert_eq!(started(&dir, false), UiLanguage::Chinese);
+            assert!(matches!(group(&dir, Group::Preferences), Value::Preferences(p) if p.language == UiLanguage::Chinese), "on disk");
+            // 跟随系统 chosen since holds, the log as it was.
+            set_language(&dir, UiLanguage::System);
+            assert_eq!((language_to_come(&dir), started(&dir, false)), (UiLanguage::System, UiLanguage::System));
+        }
+
+        // English chosen before is left, and so is what is chosen after it.
+        std::fs::remove_file(dir.join(LANGUAGE_KEPT)).unwrap();
+        set_language(&dir, UiLanguage::English);
+        assert_eq!((language_to_come(&dir), started(&dir, false)), (UiLanguage::English, UiLanguage::English));
+        set_language(&dir, UiLanguage::System);
+        assert_eq!(started(&dir, false), UiLanguage::System);
+
+        // So is one chosen in the installer.
+        std::fs::remove_file(dir.join(LANGUAGE_KEPT)).unwrap();
+        std::fs::write(dir.join(FILE), "language\ten\n").unwrap();
+        assert_eq!((language_to_come(&dir), started(&dir, false)), (UiLanguage::English, UiLanguage::English));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whoever_never_had_only_chinese_goes_on_as_windows() {
+        let dir = folder("never");
+        assert_eq!(started(&dir, true), UiLanguage::System);
+        assert!(dir.join(LANGUAGE_KEPT).exists() && !dir.join(Group::Preferences.file()).exists());
+        std::fs::remove_file(dir.join(LANGUAGE_KEPT)).unwrap();
+        std::fs::write(dir.join("launcher.log"), "1.0 update: version 0.16.0, an installed copy\n").unwrap();
+        assert_eq!((language_to_come(&dir), started(&dir, false)), (UiLanguage::System, UiLanguage::System));
+        // A clock that is years behind makes no first install an old one.
+        std::fs::remove_file(dir.join(LANGUAGE_KEPT)).unwrap();
+        made_at(&dir, 1 << 32);
+        assert_eq!(started(&dir, true), UiLanguage::System);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

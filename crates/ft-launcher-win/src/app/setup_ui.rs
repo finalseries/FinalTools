@@ -63,7 +63,7 @@ const NO_WINDOW: i32 = 3;
 const BAD_REQUEST: i32 = 5;
 
 mod text {
-    use ft_common::lang::Text;
+    use ft_common::lang::{Lang, Text};
     use ft_common::trf;
 
     pub const TITLE: Text = Text::new("安装 FinalTools", "Install FinalTools");
@@ -73,6 +73,20 @@ mod text {
     pub const WELCOME_TEXT: Text = Text::new("一个快捷键，打开应用、查剪贴板、截图和识别文字。选择要一起安装的扩展：", "Open apps, find what you copied, take screenshots, and recognize text, all with one shortcut. Choose the extensions you want to install:");
     pub const UPDATING: Text = Text::new("更新 FinalTools", "Update FinalTools");
     pub const UPDATING_TEXT: Text = Text::new("设置、笔记、剪贴板历史和扩展都会保留。FinalTools 如果正在运行，会先正常退出，更新后再打开。", "Your settings, notes, clipboard history, and extensions are kept. If FinalTools is open, it quits first and reopens after the update.");
+    const LANGUAGE_AFTER: Text = Text::new("装好后的界面语言：", "Interface language after setup: ");
+    const CHINESE: Text = Text::new("简体中文", "Simplified Chinese");
+    const ENGLISH: Text = Text::same("English");
+    const AS_WINDOWS: Text = Text::new("（跟随 Windows 的显示语言）", " (same as Windows)");
+
+    /// Which language FinalTools will have, in Chinese and in English: whoever reads only one of them learns it too.
+    pub fn language_after(language: Lang, follows: bool) -> [String; 2] {
+        let name = match language {
+            Lang::Zh => CHINESE,
+            Lang::En => ENGLISH,
+        };
+        [0, 1].map(|i| format!("{}{}{}", LANGUAGE_AFTER.both()[i], name.both()[i], if follows { AS_WINDOWS.both()[i] } else { "" }))
+    }
+
     pub const PLUGINS_NOTE: Text = Text::new("只为当前用户安装，不需要管理员权限。扩展在 FinalTools 启动后从 GitHub 下载并校验签名。", "Installs for the current user only, with no administrator rights needed. After FinalTools opens, extensions are downloaded from GitHub and their signatures are verified.");
     pub const HERE: Text = Text::new("已安装", "Installed");
     pub const CANCEL: Text = Text::new("取消", "Cancel");
@@ -277,6 +291,8 @@ struct State {
     /// The language in use, and the one the window came up in.
     language: Lang,
     language_was: Lang,
+    /// Left alone, the language is the one of Windows.
+    follows: bool,
     updating: bool,
     step: Step,
     plugins: [Plugin; PLUGINS.len()],
@@ -308,7 +324,9 @@ fn caps(name: &str) -> Vec<String> {
 }
 
 impl State {
-    fn new(request: Request, language: Lang) -> State {
+    /// `set`: the language as FinalTools will have it, left alone.
+    fn new(request: Request, set: UiLanguage) -> State {
+        let language = set.lang(crate::language::system());
         let waits = setup::plugins(&request.data);
         // A broken one can be chosen, and is installed anew.
         let whole = super::plugins::whole(&request.data);
@@ -327,6 +345,7 @@ impl State {
             request,
             language,
             language_was: language,
+            follows: set == UiLanguage::System,
             step: Step::Welcome,
             plugins,
             told: Told::default(),
@@ -503,6 +522,7 @@ impl State {
                 Scene {
                     heading: heading.into(),
                     languages: words(&LANGUAGES.map(|(_, name)| name)),
+                    language_after: text::language_after(self.language, self.follows && self.language == self.language_was).to_vec(),
                     language: LANGUAGES.iter().position(|(l, _)| *l == self.language).unwrap_or(0),
                     text: says.into(),
                     cards: cards.collect(),
@@ -754,16 +774,6 @@ fn place(hwnd: HWND) {
     }
 }
 
-/// The language to come up in: the one FinalTools has, or will have at its next start; the rule of 跟随系统 where it has
-/// no settings yet.
-fn language(data: &Path) -> Lang {
-    let set = match setup::group(data, Group::Preferences) {
-        Value::Preferences(p) => p.language,
-        _ => UiLanguage::default(),
-    };
-    setup::language_waits(data).unwrap_or(set).lang(crate::language::system())
-}
-
 /// Shows the installer's window until the person is done with it. Returns the process exit code.
 pub fn setup_ui(request: &Path) -> i32 {
     let Some(parsed) = std::fs::read(request).ok().and_then(|b| Request::parse(&String::from_utf8_lossy(&b))) else { return BAD_REQUEST };
@@ -772,10 +782,12 @@ pub fn setup_ui(request: &Path) -> i32 {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let _apartment = super::Apartment::enter();
-    let language = language(&parsed.data);
-    lang::set(language);
+    // It comes up in the language FinalTools has, or will have at its next start.
+    let set = setup::language_to_come(&parsed.data);
+    let state = State::new(parsed, set);
+    lang::set(state.language);
     let host = Rc::new(Host {
-        state: RefCell::new(State::new(parsed, language)),
+        state: RefCell::new(state),
         child: RefCell::default(),
         window: RefCell::default(),
         told: request.with_file_name("told.txt"),
@@ -844,7 +856,7 @@ mod tests {
 
     fn state(asked: bool) -> State {
         let nowhere = std::env::temp_dir().join("ft-setup-ui-nowhere");
-        State::new(Request { setup: r"C:\t\setup.exe".into(), data: nowhere.join("data"), app: nowhere.join("app"), version: "1.2.3".into(), asked, ..Request::default() }, Lang::Zh)
+        State::new(Request { setup: r"C:\t\setup.exe".into(), data: nowhere.join("data"), app: nowhere.join("app"), version: "1.2.3".into(), asked, ..Request::default() }, UiLanguage::Chinese)
     }
 
     fn installed(s: State) -> State {
@@ -916,15 +928,35 @@ mod tests {
     }
 
     #[test]
+    fn the_first_page_says_the_language_in_both() {
+        let mut s = state(false);
+        (s.language, s.language_was, s.follows) = (Lang::En, Lang::En, true);
+        let windows = ["装好后的界面语言：English（跟随 Windows 的显示语言）", "Interface language after setup: English (same as Windows)"];
+        assert_eq!(s.scene().language_after, windows);
+        s.event(Event::Language(0));
+        assert_eq!(s.scene().language_after, ["装好后的界面语言：简体中文", "Interface language after setup: Simplified Chinese"]);
+        s.event(Event::Language(1));
+        assert_eq!(s.scene().language_after, windows, "left alone after all");
+        assert!(installed(s).scene().language_after.is_empty(), "on the first page only");
+    }
+
+    #[test]
     fn the_window_comes_up_in_the_language_of_the_settings() {
         let data = std::env::temp_dir().join(format!("ft-setup-ui-language-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        assert_eq!(language(&data), crate::language::system(), "nothing is set");
+        let come_up = || State::new(Request { data: data.clone(), ..Request::default() }, setup::language_to_come(&data));
+        let said = |s: &State| s.scene().language_after;
+        let first = come_up();
+        assert_eq!((first.language, first.follows), (crate::language::system(), true), "nothing is set");
+        assert_eq!(said(&first), text::language_after(crate::language::system(), true));
+        std::fs::write(data.join("launcher.log"), "1.0 update: version 0.11.0, an installed copy\n").unwrap();
+        let old = come_up();
+        assert_eq!((old.language, said(&old)), (Lang::Zh, vec!["装好后的界面语言：简体中文".to_string(), "Interface language after setup: Simplified Chinese".to_string()]));
         for (set, waits, is) in [("en", "", Lang::En), ("zh-CN", "", Lang::Zh), ("en", "language\tzh-CN\n", Lang::Zh)] {
             std::fs::write(data.join(Group::Preferences.file()), format!(r#"{{"v":1,"data":{{"language":"{set}"}}}}"#)).unwrap();
             std::fs::write(data.join(setup::FILE), waits).unwrap();
-            assert_eq!(language(&data), is, "{set} {waits:?}");
+            assert_eq!((come_up().language, come_up().follows), (is, false), "{set} {waits:?}");
         }
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1021,7 +1053,7 @@ mod tests {
     fn setups_own_parameters_hold_in_the_window() {
         let given = |plugins: &str| {
             let r = Request { plugins: Some(plugins.split(',').map(str::to_string).collect()), no_start: true, ..state(false).request };
-            State::new(r, Lang::Zh)
+            State::new(r, UiLanguage::Chinese)
         };
         assert!(given("").wanted().is_empty());
         let mut s = given("imagegen");
@@ -1116,13 +1148,13 @@ mod tests {
         let folder = data.join("plugins").join("tinyimg");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("plugin.json"), "{").unwrap();
-        let s = State::new(Request { data: data.clone(), ..state(false).request }, Lang::Zh);
+        let s = State::new(Request { data: data.clone(), ..state(false).request }, UiLanguage::Chinese);
         assert!(!s.plugins[3].here && s.wanted() == FIRST);
         let manifest = r#"{"api":2,"id":"tinyimg","name":"TinyImg","version":"1.0.0","author":"B","keywords":["tiny"],"entry":"p.exe"}"#;
         std::fs::write(folder.join("plugin.json"), manifest).unwrap();
-        assert!(!State::new(s.request.clone(), Lang::Zh).plugins[3].here, "its program is missing");
+        assert!(!State::new(s.request.clone(), UiLanguage::Chinese).plugins[3].here, "its program is missing");
         std::fs::write(folder.join("p.exe"), b"").unwrap();
-        assert!(State::new(s.request.clone(), Lang::Zh).plugins[3].here);
+        assert!(State::new(s.request.clone(), UiLanguage::Chinese).plugins[3].here);
         let _ = std::fs::remove_dir_all(&data);
     }
 
