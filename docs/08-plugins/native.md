@@ -46,6 +46,11 @@ section 4 reuses.
 
 | `account` | | Absent by default. `send`: the plug-in sends files with the person's FinalTools account (section 3, 2026-12-29). A host that does not know the value lends nothing |
 
+| `close_first` | | `false` by default. `true`: an update never ends it. While it runs, the person is asked to close it first (2026-12-30) |
+| `removal` | | Absent by default. A text of 1 to 512 characters: the plug-in's own program is asked before it is removed (`removing` below), and this is what the person is told where it cannot be. While it runs, the person closes it first (2026-12-30) |
+
+A host from before the last two passes them over: it ends the plug-in for an update and removes it without a word.
+
 The other fields and their rules are unchanged.
 
 **The index keeps format 1.** Old hosts ignore the two new fields, and `check_entry` already lists an entry of another API
@@ -79,12 +84,14 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 | `strip { act }` | What the person did on the plug-in's strip (`design.md`, section 3) |
 | `shown` | The input window came up with the plug-in's gauges in it or its strip over it, after its first frame: the time to see whether they are still right. Told once however often it came up while the plug-in was at work |
 | `theme { dark }` | The person changed the theme |
+| `removing` | The person is about to remove the plug-in, whose manifest has a `removal`. The process was started for this alone, and no panel opens. The plug-in puts up a window of its own on a thread of its own and is `done` with the message; the answer is `removal` |
 | `quit` | End now. Follows `close` when the panel was open. A plug-in still at work gets it at once and alone: nothing but `quit` comes before its `done` |
 
 | Plug-in to host, new | |
 | --- | --- |
 | `ready { api }` | Answer to `hello`. Another number ends it |
 | `done` | The last host message is handled. Sent by the SDK |
+| `removal { go }` | The answer to `removing`, whenever the person gave theirs: whether the plug-in is to be removed. It is the last thing: what was to be deleted is, and the person was told what could not be. The host then sends `quit`. Passed over where nothing was asked |
 
 | Changed | |
 | --- | --- |
@@ -212,6 +219,7 @@ installer could not be started, the background ones are started again, but for t
   its manifest did not say `background`. The answer is kept in `plugins.json` (`background`) for that installation, through its
   updates. One made to show something in the input row or over it has the switch 在输入栏显示 too, one for both, kept the same way (`gauges`); it can be
   moved only while 在后台运行 is on. Switched off, what the plug-in sends is kept unseen, so switching it on shows it at once.
+- **One with `close_first` or a `removal`** is not ended by the store for an update or a removal: the person closes it, for its removal in either case with a `removal` (`store.md`, section 4). 停用 and 结束 still end it, since that is what they are for.
 - **Before the store changes a background plug-in**, it gets `quit` and its two seconds, so that it can write what it gathered;
   a panel one is ended at once.
 

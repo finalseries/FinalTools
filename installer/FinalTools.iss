@@ -366,6 +366,8 @@ const
   CHINESE_SET = 'zh-CN';
   LANG_CHINESE = $04;
   MAX_CHOICES_BYTES = 4096;
+  { app\setup.rs's STARTUP_SET: the file that is there once 开机启动 has been switched on by itself. }
+  STARTUP_SET = 'startup-set';
   { Three of app\setup.rs: the file that is there once FinalTools has looked for a version with only Chinese, the first
     version with more, and the upper half of the FILETIME just before that one was published. }
   LANGUAGE_KEPT = 'language-kept';
@@ -698,6 +700,32 @@ begin
   Abort;
 end;
 
+{ The plug-ins with something to say before they go say it while everything is still there (finaltools.exe
+  --before-uninstall): one that runs is closed by the person, one that asks has its own window. Where the person would rather
+  stay, nothing is uninstalled. A silent run asks nobody, and what the plug-ins keep stays. A FinalTools that cannot be started
+  for this is no reason not to uninstall it. }
+procedure HearPluginsOrStop;
+var
+  Code: Integer;
+  Asks: Boolean;
+begin
+  Asks := AskedInOther or not UninstallSilent;
+#ifdef TEST
+  Asks := Asks or (ExpandConstant('{param:HEARPLUGINS|0}') = '1');
+#endif
+  if not Asks then
+    Exit;
+  if not Exec(ExpandConstant('{app}\finaltools.exe'), '--before-uninstall --data-dir ' + AddQuotes(AddBackslash(DataRoot) + 'launcher'), '', SW_SHOWNORMAL, ewWaitUntilTerminated, Code) then
+    Log('the plug-ins could not be heard: ' + SysErrorMessage(Code))
+  else if Code = 1 then
+  begin
+    Log('a plug-in is to stay; nothing is uninstalled');
+    Abort;
+  end
+  else
+    Log('the plug-ins were heard: ' + IntToStr(Code));
+end;
+
 { The executable a Run value's command names: the quoted first token, or the first token up to a space (the same
   reading as ft-prefs-core's startup::exe_of). }
 function ExeOfCommand(const Command: String): String;
@@ -722,7 +750,9 @@ begin
   Result := S;
 end;
 
-{ 04's 开机启动 entry is removed only when it starts the copy being uninstalled; one that names another copy is kept. }
+{ 04's 开机启动 entry is removed only when it starts the copy being uninstalled; one that names another copy is kept. With
+  it goes the mark that it was switched on once, so a later install on data that was kept switches it on again; where the
+  person had switched it off there is no entry, the mark stays, and so does off. }
 procedure RemoveOwnStartupEntry;
 var
   Command: String;
@@ -732,7 +762,10 @@ begin
     if SameText(ExeOfCommand(Command), ExpandConstant('{app}\finaltools.exe')) then
     begin
       if RegDeleteValue(HKEY_CURRENT_USER, '{#RunKey}', 'FinalTools') then
-        Log('startup entry removed')
+      begin
+        Log('startup entry removed');
+        DeleteFile(DataRoot + '\launcher\' + STARTUP_SET);
+      end
       else
         Log('startup entry could not be removed');
     end
@@ -1892,7 +1925,10 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   case CurUninstallStep of
     usUninstall:
-      CloseLaunchersOrStop;
+      begin
+        HearPluginsOrStop;
+        CloseLaunchersOrStop;
+      end;
     usPostUninstall:
       begin
         RemoveOwnStartupEntry;

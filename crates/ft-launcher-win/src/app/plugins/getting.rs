@@ -37,8 +37,16 @@ impl Live {
 /// The person asked for the plug-in `id` at `version`, the one the page showed. It is said why it cannot be had; one that
 /// is on its way already stays so.
 pub(super) fn get(id: &str, version: Version) {
+    // Before its package is fetched for nothing. It is looked at again when that is here.
+    if farewell::is_kept_by_running(id, false) {
+        with_live(|l| {
+            let name = l.name_of(id);
+            l.say_of(id, false, text::close_to_update(&name));
+        });
+        return;
+    }
     with_live(|l| {
-        if l.is_getting(id) {
+        if l.is_getting(id) || l.farewell.as_ref().is_some_and(|f| f.is_of(id)) {
             return;
         }
         let entry = if l.job == Some(Job::Index) || l.in_hand(id) { Err(text::BUSY.s()) } else { may_reach(l).and_then(|()| listed(l, id, version)) };

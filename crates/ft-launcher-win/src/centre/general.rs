@@ -157,7 +157,7 @@ pub mod text {
     pub const ENGLISH: &str = "English";
     pub const DISABLED: Text = Text::new("已被系统禁用。请在任务管理器的「启动应用」中启用。", "Turned off by Windows. To turn it on, go to Startup apps in Task Manager.");
     pub const OTHER_PATH: Text = Text::new("开机启动的是另一个位置的 FinalTools。", "A copy of FinalTools in another location starts with Windows.");
-    pub const DISABLED_OTHER_PATH: Text = Text::new("已被系统禁用。开机启动的是另一个位置的 FinalTools。", "Turned off by Windows. The copy of FinalTools set to start with Windows is in another location.");
+    pub const DISABLED_OTHER_PATH: Text = Text::new("已被系统禁用，请在任务管理器的「启动应用」中启用。开机启动的是另一个位置的 FinalTools。", "Turned off by Windows. To turn it on, go to Startup apps in Task Manager. The copy of FinalTools set to start with Windows is in another location.");
     pub const UNKNOWN: Text = Text::new("无法识别系统的启动开关状态，按已启用显示。", "FinalTools can’t tell whether this is turned on in Windows, so it’s shown as on.");
     pub const READ_FAILED: Text = Text::new("无法读取开机启动状态。", "FinalTools can’t tell whether it starts with Windows.");
     pub const NOT_PROVIDED: Text = Text::new("此版本不提供开机启动。", "This version can’t start with Windows.");

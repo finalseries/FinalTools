@@ -219,6 +219,26 @@ leaves the list as it was and the page says 设置未保存。. A removal takes 
 installation (no folder and no backup of the id) takes a leftover id off before anything is placed, and installs
 nothing if it cannot (`Failure::List`); a start takes off the ids whose folder is gone. An update keeps the id.
 
+**One that asks before it goes** (2026-12-30, the owner's; `plugins/farewell.rs`). A plug-in may leave something behind that FinalTools does
+not know of: data in a folder of its own, or a change to Windows that the person made with it. With a `removal` in its manifest
+(`native.md`, section 2) it says so itself:
+
+1. While it runs, 移除… only says that it is to be closed first. It is not ended, in the background or not.
+2. 移除… then asks nothing on the page. FinalTools starts the plug-in's program with `removing` and waits, however long the person
+   takes. The page says where the question is. 取消 there ends the program and the removal; 不再等待 ends the program and goes on as
+   without an answer (4), for one that never says anything. Everything else on 我的扩展 goes on; one plug-in is asked at a time, and it is
+   not updated meanwhile, by itself or otherwise.
+3. It answers whether it goes. Keeping or deleting its own data is between the person and the plug-in, which does it before it answers. If it goes, the removal is the one above, once no other step is under way, which the page says; there is no 取消 then, since the data may be gone. If
+   it was opened again meanwhile, it stays and the person is told to close it.
+4. Without an answer (it does not load, may not run, does not start, hangs over the message or ends) the page says that, with the manifest's text, which
+   is read even where the rest of the manifest is refused, and asks: 移除 or 取消. So a broken plug-in can always be removed.
+
+The uninstaller does the same for each of them before it takes any file away (`docs/05-installer/design.md`): all are closed first, then each is asked, and the
+first that is to stay ends the uninstall. What one before it deleted by then is gone. A silent uninstall asks nobody.
+
+**One that is closed first** (`close_first`, 2026-12-30). 更新, 全部更新 and 立即更新 do not end it: they say that it runs, that the version there can
+be used on, and to close it. For 更新 that is said before the package is fetched, and looked at again when it is here. 自动更新扩展 waits for as long as it runs, idle or not.
+
 ## 5. When it connects
 
 Only when 商店, on which 管理中心 opens, or 我的扩展 is opened (the owner's wish of 2026-12-26, so that a new plug-in shows without a press; not when the list in hand
@@ -252,7 +272,7 @@ the page under 刷新失败 and the reason; it is never shown as freshly fetched
 
 **全部更新** (2026-12-25, the owner's; `plugins/together.rs`). One press on 我的扩展, or over the rows of 商店, brings in what 自动更新扩展 would
 (`auto::update_of`), now and whichever way that switch is, through the same fetch, checks and `install_recorded` as 更新. The packages are fetched and
-checked side by side, up to four at a time (2026-12-28, the owner's), and wait in memory; they are put in place one after another, the smallest first. As with 更新, a plug-in in use is ended for it. What the person confirms one by one stays under 有更新:
+checked side by side, up to four at a time (2026-12-28, the owner's), and wait in memory; they are put in place one after another, the smallest first. As with 更新, a plug-in in use is ended for it, unless it is one that is closed first (section 4). What the person confirms one by one stays under 有更新:
 a version that starts to run all the time, and a folder put there by hand. One that fails holds up no other. Leaving the pages does
 not stop them; turning 允许连接扩展商店 off stops those on their way and all after them. The folders are read again before each: one that is gone or
 another by then is left alone. What came of them is said once, at the end:
@@ -329,7 +349,7 @@ chosen: the one the person came for, else the first. With no plug-in at all noth
 to run all the time and 在输入栏显示 for one that shows something there or over it, its memory and 结束 while it runs (`native.md`, section 5), the keywords field
 with 保存关键字 (Enter saves too; a refusal shows under the
 field, Esc puts the saved text back) and 恢复默认关键字, then 移除…, which asks inline (确定移除…,
-移除 and 取消, the keyboard on 取消). Under it, where it does not scroll away: 打开, and 更新 beside whether the new version runs all the
+移除 and 取消, the keyboard on 取消), unless the plug-in asks itself (section 4). Under it, where it does not scroll away: 打开, and 更新 beside whether the new version runs all the
 time, what a plug-in can do and the source. An update whose new version runs
 all the time, as the installed one does not, asks as the store does; any other installs on the press, since what it does stood beside it.
 A folder that does not load stands

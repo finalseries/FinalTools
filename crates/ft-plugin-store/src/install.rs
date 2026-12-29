@@ -822,6 +822,8 @@ pub struct Found {
     pub id: String,
     /// The checked manifest, or why the folder is not a plug-in that can be loaded.
     pub plugin: Result<Plugin, String>,
+    /// What its manifest has to be told before its removal, also where the rest of it is refused ([`manifest::removal_in`]).
+    pub removal: Option<String>,
     /// It does not load because it was built for an earlier host API: it wants an update, and is not damaged.
     pub outdated: bool,
     /// The version of an outdated one, if its manifest says one that can be read.
@@ -873,13 +875,14 @@ fn found_in(fs: &dyn Fs, plugins: &Path, names: Vec<String>) -> (Vec<Found>, Vec
         .filter(|n| is_id(n))
         .map(|id| {
             let dir = plugin_dir(plugins, &id);
-            let (mut outdated, mut outdated_version) = (false, None);
+            let (mut outdated, mut outdated_version, mut removal) = (false, None, None);
             let plugin = (|| {
                 let bytes = fs.read(&dir.join(manifest::FILE), manifest::MAX_MANIFEST).map_err(|e| format!("{} not read ({e})", manifest::FILE))?;
                 if bytes.len() > manifest::MAX_MANIFEST {
                     return Err(manifest::Refusal::TooLong.to_string());
                 }
                 let text = std::str::from_utf8(&bytes).map_err(|_| format!("{} is not UTF-8", manifest::FILE))?;
+                removal = manifest::removal_in(text);
                 let not_its = |other: &str| format!("the manifest's id {other:?} is not the folder's");
                 let p = manifest::decode(text).map_err(|r| {
                     if matches!(r, manifest::Refusal::Api(api) if api < ft_plugin_core::API) {
@@ -908,7 +911,7 @@ fn found_in(fs: &dyn Fs, plugins: &Path, names: Vec<String>) -> (Vec<Found>, Vec
             };
             let kept = read_if_there(fs, &dir.join(KEPT), MAX_MARK).ok().flatten().filter(|k| k.len() <= MAX_MARK).and_then(|k| String::from_utf8(k).ok());
             let place = fs.place(&dir).ok();
-            (Found { id, plugin, outdated, outdated_version, mark, kept, place }, known)
+            (Found { id, plugin, removal, outdated, outdated_version, mark, kept, place }, known)
         })
         .unzip()
 }

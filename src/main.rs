@@ -2,7 +2,8 @@
 //! is `%LOCALAPPDATA%\FinalTools\launcher`. `--autostart` marks a start from the system's startup entry
 //! (04-preferences' REQ-410): a second start then hands over silently. An `ms-screenclip:` address, which the system
 //! passes when FinalTools is its screenshot program, takes a capture. `--setup-keys <file>` writes the hotkeys in force
-//! to a file for the installer and ends; `--setup-ui <file>` is the installer's window.
+//! to a file for the installer and ends; `--setup-ui <file>` is the installer's window. `--before-uninstall` has the plug-ins
+//! say what they have to before the uninstaller takes anything away, and ends with 1 when FinalTools is to stay.
 #![windows_subsystem = "windows"]
 
 use std::path::PathBuf;
@@ -92,6 +93,9 @@ fn main() {
     // The installer's own window, drawn by the copy Setup unpacked for it: no launcher is started here.
     if let Some(i) = args.iter().position(|a| a == "--setup-ui") {
         std::process::exit(args.get(i + 1).filter(|v| !v.is_empty()).map_or(5, |request| ft_launcher_win::app::setup_ui(request.as_ref())));
+    }
+    if args.iter().any(|a| a == "--before-uninstall") {
+        std::process::exit(if ft_launcher_win::app::before_uninstall(&data_dir) { 0 } else { 1 });
     }
     let autostart = args.iter().any(|a| a == ft_launcher_win::startup::ARG);
     let capture = args.iter().any(|a| ft_launcher_win::snip::asks(a));

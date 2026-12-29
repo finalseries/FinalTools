@@ -518,6 +518,22 @@ mod tests {
         }
     }
 
+    /// One that the person closes first counts as in use for as long as it runs, idle or not.
+    #[test]
+    fn one_to_be_closed_first_is_in_use_while_it_runs() {
+        for (kind, held) in [(KEPT.to_string(), false), (format!(r#"{KEPT},"close_first":true"#), true)] {
+            let data = echo(&format!("background-close-first-{held}"), &kind);
+            let mut p = begun(&data, Limits::default());
+            soon("it is ready", || the(&p).1);
+            assert_eq!((p.runs("echo"), p.runs("other"), p.in_use("echo"), p.busy()), (true, false, held, false));
+            let _ = p.end_plugin("echo");
+            soon("it has ended", || !p.runs("echo"));
+            assert!(!p.in_use("echo"));
+            drop(p);
+            gone(&data);
+        }
+    }
+
     /// It runs from the start on, each panel opens in that process and leaves it running, and what it is asked to keep is
     /// there for the next. Nothing of it holds up an update but an open panel or work.
     #[test]
