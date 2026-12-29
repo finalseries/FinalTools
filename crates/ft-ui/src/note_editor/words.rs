@@ -81,11 +81,34 @@ fn run<'a>(characters: impl Iterator<Item = &'a str>, wanted: Kind) -> usize {
         .sum()
 }
 
+/// Between two ASCII word bytes there is always a grapheme boundary. Leave the
+/// last byte to the grapheme iterator: a combining mark may follow it on the
+/// right, or a Unicode Prepend character may precede it on the left.
+fn ascii_letters(bytes: impl Iterator<Item = u8>, wanted: Kind) -> usize {
+    if wanted != Kind::Letters {
+        return 0;
+    }
+    bytes
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count()
+        .saturating_sub(1)
+}
+
+fn run_left(text: &str, wanted: Kind) -> usize {
+    let skip = ascii_letters(text.bytes().rev(), wanted);
+    skip + run(text[..text.len() - skip].graphemes(true).rev(), wanted)
+}
+
+fn run_right(text: &str, wanted: Kind) -> usize {
+    let skip = ascii_letters(text.bytes(), wanted);
+    skip + run(text[skip..].graphemes(true), wanted)
+}
+
 /// The beginning of the word before `at`: back over blanks, then over the word.
 pub(super) fn word_before(text: &str, at: usize) -> usize {
     let at = at - run(text[..at].graphemes(true).rev(), Kind::Blank);
     match text[..at].graphemes(true).next_back() {
-        Some(last) => at - run(text[..at].graphemes(true).rev(), kind(last)),
+        Some(last) => at - run_left(&text[..at], kind(last)),
         None => 0,
     }
 }
@@ -95,7 +118,7 @@ pub(super) fn word_after(text: &str, at: usize) -> usize {
     let Some(first) = text[at..].graphemes(true).next() else {
         return text.len();
     };
-    let end = at + run(text[at..].graphemes(true), kind(first));
+    let end = at + run_right(&text[at..], kind(first));
     end + run(text[end..].graphemes(true), Kind::Blank)
 }
 
@@ -109,7 +132,7 @@ pub(super) fn word_at(text: &str, at: usize) -> std::ops::Range<usize> {
         return 0..0;
     };
     let wanted = kind(here);
-    at - run(text[..at].graphemes(true).rev(), wanted)..at + run(text[at..].graphemes(true), wanted)
+    at - run_left(&text[..at], wanted)..at + run_right(&text[at..], wanted)
 }
 
 /// The text as it can be drawn on one row, every byte where it was: characters that break a line or have no picture
@@ -226,6 +249,35 @@ mod tests {
             assert_eq!(word_before(text, text.len()), last, "{text}");
             assert_eq!(word_at(text, last), last..text.len());
             assert_eq!(word_at(text, 0), 0..mark);
+        }
+    }
+
+    #[test]
+    fn ascii_runs_match_graphemes_in_both_directions() {
+        let check = |text: &str| {
+            let letters = Kind::Letters;
+            assert_eq!(
+                run_left(text, letters),
+                run(text.graphemes(true).rev(), letters),
+                "{text:?}"
+            );
+            assert_eq!(
+                run_right(text, letters),
+                run(text.graphemes(true), letters),
+                "{text:?}"
+            );
+        };
+        for a in 0..=127u8 {
+            for b in 0..=127u8 {
+                check(std::str::from_utf8(&[a, b]).unwrap());
+            }
+        }
+        for middle in ["", "\u{600}", "\u{301}", "é", "字", "👩‍💻", "\r\n", ".", " "] {
+            let text = format!("ab_1{middle}2_CD");
+            for (at, _) in text.char_indices() {
+                check(&text[..at]);
+                check(&text[at..]);
+            }
         }
     }
 
