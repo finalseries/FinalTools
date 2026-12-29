@@ -5,7 +5,7 @@
 //!   under a temporary name and renamed (an image's thumbnail too), then the record appended. A step that fails
 //!   undoes the change: a partial append is cut back to the length the log had and the blob files the change
 //!   made are deleted, so the history and the files are as before and the outcome is `StoreFailed` (REQ-246).
-//!   After the append, the kills the record calls for run first in, first out, each step flushed.
+//!   After the append, kills run first in, first out. A fresh inline clear can share its two flushes.
 //! - **At start** ([`FileStore::open`]), before the store is handed out: one read of the log and one listing
 //!   of `blobs\`; the log cut back to its clean end; the kills still owed; the sweep; thumbnails rebuilt where
 //!   missing; a compaction when due. A new log gets a random sync mark. A log whose head cannot be read is set
@@ -39,7 +39,7 @@ use ft_clip_core::store::compact::compact;
 use ft_clip_core::store::frame::{LogHead, Sync, LOG_HEAD_LEN};
 use ft_clip_core::store::ledger::{change_steps, record_frame, Kill, Ledger, Span, Step, Where};
 use ft_clip_core::store::load::{compaction_due, load, record_at, Damage, Loaded};
-use ft_clip_core::store::record::{Body, Cause, Record, TextSummary};
+use ft_clip_core::store::record::{Body, Cause, Record, RecordKind, TextSummary};
 use ft_common::placement::PointPx;
 use ft_win_common::files::set_aside;
 
@@ -342,8 +342,26 @@ impl FileStore {
     }
 
     /// After a change: the kills it called for, then a compaction when due.
-    fn settle(&mut self) {
-        self.drain();
+    fn settle(&mut self, sync: Sync, record: &Record, kills: Vec<Kill>) {
+        // An Add can itself carry the only intent for an earlier eviction. Never zero it ahead of that debt.
+        // With an empty queue, the durable Clear names every target and the ledger gives distinct whole Adds.
+        if self.queue.is_empty()
+            && matches!(record, Record::Remove { cause: Cause::Clear, ids } if ids.len() == kills.len())
+            && kills.len() > 1
+            && kills.iter().all(|k| {
+                k.blobs.is_empty()
+                    && matches!(k.records.as_slice(), [s] if s.header.kind == RecordKind::Add && *s == Span::whole(s.at, s.header))
+            })
+        {
+            let adds = kills.iter().map(|k| k.records[0]);
+            if self.disk.clear_inline(sync, adds).is_err() {
+                // Either phase may have reached any subset of the file. Retry all of it in FIFO order later.
+                self.queue.extend(kills);
+            }
+        } else {
+            self.queue.extend(kills);
+            self.drain();
+        }
         if self.queue.is_empty() && compaction_due(self.disk.log_len(), self.ledger.live_bytes(), false) {
             let _ = self.compact();
         }
@@ -635,8 +653,7 @@ impl Store for FileStore {
         for id in record.removed() {
             self.unavailable.remove(id);
         }
-        self.queue.extend(kills);
-        self.settle();
+        self.settle(head.sync, &record, kills);
         Ok(())
     }
 

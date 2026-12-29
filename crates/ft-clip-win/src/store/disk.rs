@@ -1,6 +1,6 @@
 //! The store's files and the one place they are changed. Every change is a durable step: it is written, then
 //! flushed to the disk, and only then is the next one begun (plan 1.3). The steps are the core's
-//! [`Step`]s, plus writing a new log under a temporary name and renaming it into place.
+//! [`Step`]s, the two phases of a fresh inline clear, and writing and renaming a new log.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -9,7 +9,8 @@ use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use ft_clip_core::store::blob::Listed;
-use ft_clip_core::store::ledger::Step;
+use ft_clip_core::store::frame::{Sync, HEADER_LEN};
+use ft_clip_core::store::ledger::{Span, Step};
 
 use crate::store::{Fault, Options, Probe};
 use crate::sys;
@@ -196,13 +197,7 @@ impl Disk {
             Step::Zero { from, to } => {
                 self.refuse(label::ZERO)?;
                 let f = self.log.as_ref().ok_or_else(no_log)?;
-                let zeros = vec![0u8; ZERO_CHUNK.min(to.saturating_sub(*from) as usize)];
-                let mut at = *from;
-                while at < *to {
-                    let n = (*to - at).min(zeros.len() as u64) as usize;
-                    write_all_at(f, &zeros[..n], at, &mut None)?;
-                    at += n as u64;
-                }
+                zero_at(f, *from, *to, &mut None)?;
                 self.sync_log()?;
                 self.durable(label::ZERO);
             }
@@ -232,6 +227,34 @@ impl Disk {
                 self.durable(label::CUT);
             }
         }
+        Ok(())
+    }
+
+    /// Flush all payloads before changing any header. A torn header can then hide only zeroed content.
+    pub(super) fn clear_inline(&mut self, sync: Sync, adds: impl Iterator<Item = Span> + Clone) -> io::Result<()> {
+        self.phase(label::ZERO, |f, budget| {
+            for s in adds.clone() {
+                zero_at(f, s.at + HEADER_LEN as u64, s.zero_end, budget)?;
+            }
+            Ok(())
+        })?;
+        self.phase(label::OVERWRITE, |f, budget| {
+            for s in adds {
+                write_all_at(f, &s.header.dead().encode(sync), s.at, budget)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// One durable step, with one fault budget across all its disjoint writes.
+    fn phase(&mut self, label: &'static str, write: impl FnOnce(&File, &mut Option<usize>) -> io::Result<()>) -> io::Result<()> {
+        let mut budget = self.fault(label).map(Fault::budget);
+        write(self.log.as_ref().ok_or_else(no_log)?, &mut budget)?;
+        if budget.is_some() {
+            return Err(injected());
+        }
+        self.sync_log()?;
+        self.durable(label);
         Ok(())
     }
 
@@ -308,6 +331,16 @@ impl Fault {
             Fault::Partial(n) => n,
         }
     }
+}
+
+fn zero_at(f: &File, mut at: u64, to: u64, budget: &mut Option<usize>) -> io::Result<()> {
+    static ZEROS: [u8; ZERO_CHUNK] = [0; ZERO_CHUNK];
+    while at < to {
+        let n = (to - at).min(ZERO_CHUNK as u64) as usize;
+        write_all_at(f, &ZEROS[..n], at, budget)?;
+        at += n as u64;
+    }
+    Ok(())
 }
 
 /// Writes `bytes` at `at`. With a budget set (an injected fault), only the first `budget` bytes are written and
