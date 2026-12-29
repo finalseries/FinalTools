@@ -205,8 +205,10 @@ between it and the session. Nothing on the window's thread waits for it.
   added and excluded folders and the secondary places; the range is `unasked` until the person chooses. A backup from
   before leaves the choice as it is.
 - **When it ends by itself**, it is started again after 1 second, then 2, 4 and so on up to 5 minutes, and asked again
-  what has no answer yet (SAFE-1405). After three ends in a row within a minute each, the index is removed first,
-  because it may be the reason.
+  what has no answer yet (SAFE-1405). What shows already is asked for once more, and a file that was gone is told of
+  again. After three ends in a row within a minute each, the index is removed first, because it may be the reason:
+  nothing is started with it even if it cannot be removed yet. A program that is missing or of another version does not
+  count.
 - **不搜索文件** ends it without saving. The three files of the index are removed, at the next start too if they are still
   there then. Nothing else in the folder is touched.
 - **At the end** of FinalTools its input is closed. It has 5 seconds to save and is ended after that. It is in a job, so it

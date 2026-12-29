@@ -274,7 +274,8 @@ impl Engine {
             later,
             scanning: HashSet::new(),
             told: None,
-            looking: None,
+            looking: Vec::new(),
+            looked: Looked::Told,
             used: [0; 2],
         };
         engine.keeper = Some(run("keep", Box::new(move || keeper.run(rx)))?);
@@ -617,10 +618,20 @@ struct Keeper {
     scanning: HashSet<u8>,
     /// What was told last, and [`Shared::changes`] at that time.
     told: Option<(Status, u64)>,
-    /// Since when a folder is read that a gone file was in.
-    looking: Option<Instant>,
+    /// Folders that gone files were in, until they are read.
+    looking: Vec<u32>,
+    /// Such a folder was read, or there is none. What was in a folder that went with it goes when all is read.
+    looked: Looked,
     /// [`Shared::used`] when it was looked at last, and when the memory was given back last.
     used: [u64; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Looked {
+    ToTell,
+    /// To be told once more when all is read.
+    ToldEarly,
+    Told,
 }
 
 /// Tells one [`Top`] from another: the drive's serial number, the path, the folder's number.
@@ -968,7 +979,8 @@ impl Keeper {
 
     /// Reads the folder this gone file was in, or the nearest one above that is still there.
     fn look_at(&mut self, path: &[u16]) {
-        self.looking = Some(Instant::now());
+        // Told also when nothing comes of it.
+        self.looked = Looked::ToTell;
         let mut path = path;
         while let Some(end) = path.iter().rposition(|c| *c == u16::from(b'\\')) {
             path = &path[..end];
@@ -978,6 +990,9 @@ impl Keeper {
             let drive = self.shared.read().drives.iter().position(known);
             if let Some(drive) = drive {
                 self.read_soon(vec![(drive as u8, top.number)], Instant::now());
+                if let Some(id) = self.shared.read().folder(drive as u8, top.number) {
+                    self.looking.push(id);
+                }
             }
             return;
         }
@@ -1081,13 +1096,23 @@ impl Keeper {
         let late = answered
             .as_ref()
             .is_some_and(|a| a.changes != changes && a.at.elapsed() >= self.times.look.max(a.took * 10));
-        let read = |since: &mut Instant| {
-            since.elapsed() > Duration::from_secs(5) || {
-                let w = self.shared.work();
-                w.soon.is_empty() && w.reading.is_empty()
-            }
+        let w = self.shared.work();
+        let before = self.looking.len();
+        self.looking.retain(|id| w.soon.contains(id) || w.reading.contains(id));
+        if self.looking.len() < before {
+            self.looked = Looked::ToTell;
+        }
+        let looked = match self.looked {
+            Looked::ToTell if !self.looking.is_empty() => false,
+            Looked::ToTell => true,
+            Looked::ToldEarly => w.settled,
+            Looked::Told => false,
         };
-        if self.looking.take_if(read).is_some() || late {
+        if looked {
+            self.looked = if w.settled { Looked::Told } else { Looked::ToldEarly };
+        }
+        drop(w);
+        if looked || late {
             *answered = None;
             drop(answered);
             self.shared.tell(FromFiles::Changed {});

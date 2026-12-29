@@ -100,10 +100,13 @@ impl Files {
             running: None,
             runs: 0,
             failures: 0,
+            ends: 0,
+            suspect: false,
             again: None,
             clear: None,
             asked: None,
             waiting: Vec::new(),
+            gone: Vec::new(),
             health: Health::Off,
         };
         let thread = std::thread::Builder::new().name("files".into()).spawn(move || keeper.run(&rx))?;
@@ -163,8 +166,12 @@ struct Keeper {
     running: Option<Running>,
     /// How many were started: what an earlier one still says does not count.
     runs: u32,
-    /// How many ended in a row, none of which ran for long.
+    /// How many failed in a row, none of which ran for long: how long the next one waits.
     failures: u32,
+    /// How many of these ended by themselves in a row.
+    ends: u32,
+    /// The index may be what makes it end: it is removed before the next start.
+    suspect: bool,
     /// When it is started again.
     again: Option<Instant>,
     /// When the index is to be removed.
@@ -173,6 +180,8 @@ struct Keeper {
     asked: Option<(u64, String, u32)>,
     /// What could not be sent yet, in this order.
     waiting: Vec<ToFiles>,
+    /// Files that are gone, until it says that something changed: the next program is told of them too.
+    gone: Vec<Vec<u16>>,
     health: Health,
 }
 
@@ -182,6 +191,8 @@ const KILL: Duration = Duration::from_secs(2);
 /// One that ran this long did not fail at its start.
 const STEADY: Duration = Duration::from_secs(60);
 const LONGEST: Duration = Duration::from_secs(300);
+/// When a file that another program has open is tried again.
+const LOCKED: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
 /// How long to wait after so many failures in a row.
 fn pause(failures: u32) -> Duration {
@@ -218,6 +229,7 @@ impl Keeper {
             Order::Choose(None) => {
                 self.wanted = None;
                 self.asked = None;
+                self.gone.clear();
                 self.stop();
                 self.clear = Some(Instant::now());
                 self.is(Health::Off);
@@ -227,7 +239,9 @@ impl Keeper {
                     return;
                 }
                 self.wanted = Some(settings.clone());
-                self.clear = None;
+                if !self.suspect {
+                    self.clear = None;
+                }
                 if self.running.is_some() {
                     self.waiting.retain(|m| !matches!(m, ToFiles::Settings { .. }));
                     // Before a search that waits: it is for what is searched now.
@@ -243,7 +257,16 @@ impl Keeper {
                     self.ask();
                 }
             }
-            Order::Gone(path) => self.wait(ToFiles::Look { path }),
+            Order::Gone(path) => {
+                if self.wanted.is_some() {
+                    self.gone.push(path.clone());
+                    self.wait(ToFiles::Look { path });
+                }
+            }
+            Order::Rebuild if self.wanted.is_some() && self.running.is_none() => {
+                (self.suspect, self.failures) = (true, 0);
+                self.start();
+            }
             Order::Rebuild => self.wait(ToFiles::Rebuild {}),
             Order::Heard(run, said) if run == self.runs && self.running.is_some() => self.heard(said),
             Order::Heard(..) | Order::End => {}
@@ -252,7 +275,12 @@ impl Keeper {
 
     fn heard(&mut self, said: Option<FromFiles>) {
         match said {
-            Some(FromFiles::Ready { version: wire::VERSION }) => {}
+            Some(FromFiles::Ready { version: wire::VERSION }) => {
+                // What shows is the answer of the one before, which can say no more about it.
+                if self.asked.is_none() {
+                    (self.tell)(News::Changed);
+                }
+            }
             Some(FromFiles::Ready { .. }) => self.failed(Why::Version),
             Some(FromFiles::Status(s)) if s.state == State::NoFolder => self.failed(Why::NoFolder),
             Some(FromFiles::Status(s)) => self.is(Health::Running(s)),
@@ -260,7 +288,10 @@ impl Keeper {
                 self.asked.take_if(|a| a.0 == id);
                 (self.tell)(News::Found { id, total, files: hits.into_iter().map(row).collect() });
             }
-            Some(FromFiles::Changed {}) => (self.tell)(News::Changed),
+            Some(FromFiles::Changed {}) => {
+                self.gone.clear();
+                (self.tell)(News::Changed);
+            }
             None => self.failed(Why::Ended),
         }
     }
@@ -281,6 +312,14 @@ impl Keeper {
     fn start(&mut self) {
         self.again = None;
         let Some(settings) = self.wanted.clone() else { return };
+        if self.suspect {
+            self.clear();
+            if self.suspect {
+                // Not with that index.
+                self.again = self.clear;
+                return;
+            }
+        }
         self.runs += 1;
         let start = self.folder.to_str().map(|f| ToFiles::Start { version: wire::VERSION, folder: f.into(), settings });
         let program = start.ok_or(io::Error::from(io::ErrorKind::InvalidInput)).and_then(|start| {
@@ -292,6 +331,7 @@ impl Keeper {
             Ok(program) => {
                 self.running = Some(Running { program, since: Instant::now() });
                 self.is(Health::Starting);
+                self.waiting.extend(self.gone.iter().map(|path| ToFiles::Look { path: path.clone() }));
                 self.ask();
             }
             Err(_) => self.failed(Why::NotStarted),
@@ -308,15 +348,17 @@ impl Keeper {
     }
 
     fn failed(&mut self, why: Why) {
-        if self.running.as_ref().is_some_and(|r| r.since.elapsed() >= STEADY) {
+        let steady = self.running.as_ref().is_some_and(|r| r.since.elapsed() >= STEADY);
+        if steady {
             self.failures = 0;
         }
         self.stop();
         self.failures += 1;
-        if why == Why::Ended && self.failures.is_multiple_of(3) {
-            // It may be the index that makes it end.
+        self.ends = if why == Why::Ended && !steady { self.ends + 1 } else { 0 };
+        if self.ends == 3 {
+            self.ends = 0;
+            self.suspect = true;
             self.clear();
-            self.clear = None;
         }
         self.again = Some(Instant::now() + pause(self.failures));
         self.is(Health::Stopped(why));
@@ -338,7 +380,7 @@ impl Keeper {
         }
     }
 
-    /// What is said to a program that does not run is of no use to the next one, which reads everything again.
+    /// The next program is started with the choice, and is told and asked what is still open.
     fn wait(&mut self, m: ToFiles) {
         if self.running.is_some() {
             self.waiting.push(m);
@@ -348,8 +390,15 @@ impl Keeper {
     fn send_waiting(&mut self) {
         let Some(r) = &self.running else { return };
         while let Some(m) = self.waiting.first() {
-            let sent = frame(m).and_then(|f| r.program.send(f));
-            match sent {
+            let Ok(frame) = frame(m) else {
+                // Longer than a message can be. It must not go on with the choice before.
+                if matches!(m, ToFiles::Settings { .. }) {
+                    return self.failed(Why::NotStarted);
+                }
+                self.waiting.remove(0);
+                continue;
+            };
+            match r.program.send(frame) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
                 // One that reads no more says so by its end.
                 _ => drop(self.waiting.remove(0)),
@@ -366,7 +415,8 @@ impl Keeper {
             log("files: the index could not be removed yet");
         }
         // A virus scanner may have it open.
-        self.clear = (left > 0).then(|| Instant::now() + Duration::from_secs(5));
+        self.clear = (left > 0).then(|| Instant::now() + LOCKED);
+        self.suspect &= left > 0;
     }
 }
 
@@ -630,6 +680,68 @@ mod tests {
         r.says(FromFiles::Ready { version: wire::VERSION + 1 });
         b.health(&Health::Stopped(Why::Version));
         assert!(r.killed.load(Relaxed));
+    }
+
+    /// What shows is not the answer of the one that runs now, and a gone file is not forgotten.
+    #[test]
+    fn the_next_one_knows_what_was_open() {
+        let b = Bench::new("open");
+        b.files.choose(Some(settings(Range::All)));
+        let mut p = b.started();
+        b.files.find(1, "a".into(), 9);
+        p.says(FromFiles::Found { id: 1, total: 0, hits: vec![] });
+        p.ends();
+        b.health(&Health::Stopped(Why::Ended));
+        b.files.gone(FilePath(vec![0x44]));
+        let q = b.started();
+        q.is_started_with(&settings(Range::All));
+        assert!(matches!(q.gets(), ToFiles::Look { path } if path == [0x44]));
+        b.health(&Health::Starting);
+        q.says(FromFiles::Ready { version: wire::VERSION });
+        assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Changed)));
+    }
+
+    #[test]
+    fn only_one_that_ends_soon_makes_the_index_suspect() {
+        let b = Bench::new("suspect");
+        b.missing.store(true, Relaxed);
+        b.files.choose(Some(settings(Range::All)));
+        b.health(&Health::Stopped(Why::NotStarted));
+        b.files.choose(Some(settings(Range::Usual)));
+        b.missing.store(false, Relaxed);
+        b.started().ends();
+        b.started().ends();
+        let mut p = b.started();
+        assert!(b.folder.join(wire::INDEX).exists(), "two ends in a row");
+        // Nobody can take it away yet: nothing is started with it.
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::File::options().read(true).share_mode(1).open(b.folder.join(wire::INDEX)).unwrap();
+        p.ends();
+        assert!(b.started.recv_timeout(pause(4) + LOCKED).is_err());
+        drop(held);
+        b.started();
+        assert!(!b.folder.exists());
+        // 重新建立索引 while nothing runs.
+        b.missing.store(true, Relaxed);
+        b.files.choose(None);
+        b.files.choose(Some(settings(Range::All)));
+        b.health(&Health::Stopped(Why::NotStarted));
+        std::fs::create_dir_all(&b.folder).unwrap();
+        std::fs::write(b.folder.join(wire::INDEX), "x").unwrap();
+        b.missing.store(false, Relaxed);
+        b.files.rebuild();
+        b.started();
+        assert!(!b.folder.exists());
+    }
+
+    #[test]
+    fn a_choice_that_cannot_be_sent_does_not_leave_the_one_before() {
+        let b = Bench::new("long");
+        b.files.choose(Some(settings(Range::All)));
+        let p = b.started();
+        b.files.choose(Some(Settings { excluded: vec!["x".repeat(33 << 20)], ..settings(Range::All) }));
+        b.health(&Health::Stopped(Why::NotStarted));
+        assert!(p.killed.load(Relaxed));
     }
 
     #[test]
