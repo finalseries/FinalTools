@@ -4,8 +4,9 @@
 four steps:
 
 1. **Recording and saving**: the region, the bar, the film without sound, and what is left after a crash.
-2. **System sound and microphone**: a switch for each on the bar and in the settings, and one sound track.
-3. **Keys and mouse shown in the film**, and then **annotation while it records** (this one).
+2. **Computer audio and microphone**: a switch for each on the bar and in the settings, and one sound track.
+3. **Keys and mouse shown in the film**, and then **annotation while it records**. After that everything
+   came on **one bar**, with a choice of the microphone, two volumes and the level of each source (this one).
 4. The other switches, a shortcut, and the README.
 
 ## 1. The parts
@@ -14,19 +15,22 @@ four steps:
 | --- | --- |
 | `ft_shot_core::record` | Time, names, reasons, the pointer in the picture and the colours. Pure, and tested without a screen |
 | `ft-screenshot/src/record/mod.rs` | The windows, the buttons and what follows what |
-| `ft-screenshot/src/record/bar.rs` | How the bar looks and where it goes |
+| `ft-screenshot/src/record/controls.rs` | The one bar with its panels and notes: what is on it, where that is, and how it looks. Pixels only |
+| `ft-screenshot/src/record/mouse.rs` | What the mouse does on the bar and over the region, in the order it happened |
+| `ft-screenshot/src/record/bar.rs` | What the notes say, the number before it starts, and the hint with the keys |
 | `ft-screenshot/src/record/job.rs` | One recording, on a thread of its own |
 | `ft-screenshot/src/record/grab.rs` | The picture of the screen, with the pointer |
-| `ft_shot_core::record::sound` | The line of time of a source, the parts of it that are in the film, and the mixing. Pure as well |
-| `ft-screenshot/src/record/hear.rs` | What the playback device plays and what the microphone hears, by WASAPI |
+| `ft_shot_core::record::sound` | The line of time of a source, the parts of it that are in the film, the mixing, the volumes and the levels. Pure as well |
+| `ft-screenshot/src/record/hear.rs` | What the playback device plays and what the microphone hears, by WASAPI, and which microphones there are |
 | `ft_shot_core::record::keys` | Which keys are shown, their names, and how long a hint stays. Pure as well |
 | `ft_shot_core::record::marks` | The rings, the trail and the sign of the wheel: when they are there, and their pixels. Pure as well |
 | `ft-screenshot/src/record/input.rs` | Reads the keys and the mouse by Raw Input, and shows the hint and the marks |
-| `ft-screenshot/src/record/annotate.rs` | 标注: the window with the marks, the one that takes the mouse, and the bar with the tools |
+| `ft-screenshot/src/record/annotate.rs` | 标注: the window with the marks and the one that takes the mouse |
 | `ft-screenshot/src/record/over.rs` | What the film gets over the screen: marks, trail and hint |
 | `ft-screenshot/src/annotate/live.rs` | Marks laid over a picture that keeps changing. Pixels only |
 | `ft-screenshot/src/record/encode.rs` | H.264 and AAC in MP4, by Media Foundation |
 | `ft-screenshot/src/record/files.rs` | The folder, the names and what is left in it |
+| `ft-launcher-win/src/app/shot/sound.rs` | Keeps the chosen microphone and the volumes in `recording-sound.json` |
 
 The helper records, not the host, as for all pictures. The film goes from the thread to the disk, and never over the pipe.
 
@@ -63,10 +67,20 @@ The helper records, not the host, as for all pictures. The film goes from the th
   a second, and so is a new default.
 - **The microphone is open only while its switch is on**, before the recording for its level, and it is let go of as soon as the
   last sound is written. A microphone that can not be used turns its switch off and says why, and a countdown goes back.
+- **Only the chosen microphone is opened**, also while the list is shown. Opening each of them for a level would take a Bluetooth
+  headset out of its good sound, and light the sign that a microphone is in use. If the chosen one is not there, the default of
+  Windows is heard and the bar says so. Twice in a second it is looked for again.
+- **The volume belongs to the film.** The samples are multiplied as they come, and nothing is changed in Windows. From one volume to
+  the next it goes over one piece of sound, for a step would click. What can be too loud then is made softer above 0.8 of the
+  whole, as with two sources.
+- **The level is that of the film**, after the volume. The note that nothing is heard is about what the device gives, before it, so
+  a volume of 0 % does not cause it.
+- **What the sound panel keeps is in a file of its own.** A microphone is known by a name that means nothing on another computer,
+  so it must not get into a backup, and all that is in `screenshot.json` does.
 - **Keys and mouse come by Raw Input**, which Windows gives as a copy. It can neither hold nor change them. The process is
   registered for a device only while the film runs and the switch of that device is on, and a test looks at what is registered.
   What is read goes into what is drawn and nowhere else: not to the host, not into a log.
-- **A thread of its own reads and draws them.** The bar is looked at ten times in a second, which is too slow for a trail. The
+- **A thread of its own reads and draws them.** The bar is looked at 20 times in a second, which is too slow for a trail. The
   hint and the marks are two windows that let clicks through and never take the focus. The one of the marks is only as large as
   they are, and is made anew for each of their pictures.
 - **What lies over the screen is put into the film by the program**, and none of its windows is read from the screen. A
@@ -83,9 +97,13 @@ The helper records, not the host, as for all pictures. The film goes from the th
 - **The keyboard** stays with the program in front. Only the box for a text takes it, and gives it back.
 - **The marks of a screenshot go along with everything that was done to them**, so that can still be undone. Where Windows can
   not leave a window out of what is read there is no annotating, and with marks **录屏** on the capture bar is off.
-- **The two bars are together.** The tools are next to the bar of the recording, on the side away from the region. If there is
-  room for both only above the region, the bar of the recording is there from the start. When the user moves it, the tools go
-  along, until they are put elsewhere by themselves. The palette and the names of the buttons keep clear of the other bar.
+- **There is one bar, and its right side stays.** The size, the time and the countdown share a place that is as wide as each of
+  them needs, 完成 is where 开始 was, and the tools unfold to the left. So the bar is put where its upper right corner belongs. The
+  notes, the panel and the names of the buttons are plates of their own beside it. All of them are drawn into one window, which is
+  clear between them, so a click there goes to what is below.
+- **The bar is laid out without a window.** `Plan::of` gets what is on it, the screen and the region, and says where everything is.
+  The tests ask it for many screens, regions and buttons at once.
+- **The level is drawn over the finished picture of the bar**, 20 times in a second. The rest is only drawn again if it changes.
 - **What types a character is not shown** unless all keys are. Whether Ctrl and Alt, or AltGr, type one is asked of the keyboard
   layout of the program in front, and the numbers of the keypad with Alt count as typing as well. A key with Shift alone is
   neither a shortcut nor a single key, so `Shift + Tab` is not shown (SC-REQ-1130).
@@ -141,7 +159,7 @@ fewer pictures than it should, and the bar says so. None of them shows what is b
 - One monitor, and at least 64 × 64 pixels.
 - While a program uses the microphone of a Bluetooth headset, Windows gives silence for what is played on that headset, and for
   some seconds after. That was seen with one that is the default playback device, also with a capture that was opened anew. The
-  sound of the system is then missing in the film. With another microphone it is there.
+  computer audio is then missing in the film. With another microphone it is there.
 - What a program keeps from being captured is black or missing in the film.
 - A film of a screen that shows HDR has the colours Windows gives for a usual screen.
 - In a program that runs as administrator no key and no click is shown, for Windows does not give them.

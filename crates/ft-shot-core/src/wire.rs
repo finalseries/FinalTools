@@ -10,13 +10,13 @@ use crate::{
     annotate::AnnotatePrefs,
     notice::{FileName, Notice},
     ocr::{Languages, Recognition},
-    record::Switches,
+    record::{Sounds, Switches},
     settings::{valid_folder, Format, SaveMode, Settings},
 };
 use ft_common::{lang::Lang, summon::Hotkey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 19;
 pub const MAX_JSON: usize = 1 << 20;
 
 /// One successful parent directory, only for the lifetime of the host.
@@ -148,6 +148,9 @@ pub enum ToHelper {
     /// change: the menu of a pin starts recognitions without a Run
     /// (SC-REQ-825).
     Recognition(Recognition),
+    /// What the sound panel of a recording keeps. Sent after Ready
+    /// (SC-REQ-1138, 1139).
+    Sounds(Sounds),
     /// The language of the interface. Sent after Ready, before anything that
     /// shows a text, and at every change.
     Interface {
@@ -216,6 +219,9 @@ pub enum FromHelper {
     /// The switches on the bar of a recording changed. The host stores what is
     /// new (SC-REQ-1102).
     RecordSwitches(Switches),
+    /// The sound panel of a recording changed them. The host stores them
+    /// (SC-REQ-1138, 1139).
+    Sounds(Sounds),
     RequestSaveContext {
         id: u64,
     },

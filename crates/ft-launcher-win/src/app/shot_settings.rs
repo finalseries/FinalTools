@@ -277,6 +277,7 @@ pub(super) fn install() {
     with(|a| {
         super::shot::update_save_options(&a.screenshot.values);
         super::shot::update_recognition(&a.screenshot.values);
+        super::shot::sound::install(a.store.dir());
     });
     centre::screenshot::install(current, apply);
     centre::screenshot::install_default(follow_system, choose_default);

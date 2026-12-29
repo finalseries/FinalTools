@@ -1,18 +1,24 @@
 use super::{
-    bar::{
-        fits_beside, place, rough, Button, Drawn, Hint, Look as Bar, Plan as Bars, Switch, Tools,
-    },
+    bar::Hint,
+    controls::{Button, Face, LISTED},
     encode::{decoded, heard, pictures, probe, put_in_order, there, Error, Film, Writer},
     files,
     grab::{Look, Screen},
-    hear::{Ear, State as Hearing},
+    hear::{unknown, Ear, Found, Microphones, Peaks, State as Hearing},
     job::{now, Job, Order, Plan, Stage, View},
+    mouse::{note, Heard, On},
+    one_of, Ears, Open, Recording, Strip, NOTE,
 };
-use crate::pin_window::NATIVE_TEST;
+use crate::{overlay::toolbar::Button as Mark, pin_window::NATIVE_TEST};
 use ft_shot_core::{
+    annotate::{AnnotateSession, Color, Mark as Shape, Tool},
     notice::Notice,
-    record::{nv12, sample, silent, Deaf, Ended, Rate, Refusal, Shown, Source, HEARD, SECOND},
+    record::{
+        nv12, sample, Ended, Microphone, Rate, Shown, Sounds, Source, Switches, Volume, HEARD,
+        SECOND,
+    },
     region::{DesktopRect, Layout, Monitor, Point},
+    settings::Settings,
 };
 use std::{
     fs,
@@ -24,7 +30,13 @@ use std::{
     thread::sleep,
     time::Duration,
 };
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::{
+    Foundation::{
+        ERROR_NOT_FOUND, E_ACCESSDENIED, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, LPARAM, WPARAM,
+    },
+    System::Com::{CoInitializeEx, COINIT_MULTITHREADED},
+    UI::WindowsAndMessaging::*,
+};
 
 struct Folder(PathBuf);
 
@@ -339,10 +351,31 @@ fn loud(sound: &(u64, Vec<[i16; 2]>)) -> Vec<u64> {
     all
 }
 
+/// SC-REQ-1139: turned down while it was off.
+#[test]
+fn nothing_is_as_loud_as_it_was_before_it_was_off() {
+    let ear = Ear::of_test(Source::Microphone);
+    let hear = |at| {
+        ear.hear(at, &[[0.5; 2]; 480], false);
+        ear.peaks().film
+    };
+    assert_eq!(hear(SECOND), 0.5);
+    ear.want(false);
+    ear.set_volume(Volume::at(0.));
+    ear.want(true);
+    assert_eq!(hear(2 * SECOND), 0.);
+    // While it goes on, a change does not click.
+    ear.set_volume(Volume::PLAIN);
+    assert!(hear(2 * SECOND + SECOND / 100) > 0.4);
+    ear.set_volume(Volume::at(0.));
+    assert!(hear(2 * SECOND + SECOND / 50) > 0.4);
+    assert_eq!(hear(2 * SECOND + SECOND / 33), 0.);
+}
+
 /// Without a playback device, as on some servers, it says so and goes on trying.
 #[test]
 fn the_playback_device_is_heard_or_the_reason_known() {
-    let ear = Ear::new(Source::System, true).unwrap();
+    let ear = Ear::new(Source::System, true, None, Volume::PLAIN).unwrap();
     for _ in 0..3 {
         let until = now() + 20 * SECOND;
         while ear.state() == Hearing::Opening {
@@ -448,6 +481,39 @@ fn a_source_that_is_off_takes_no_time_away() {
     film(&job, 3);
     job.order(Order::Finish(Ended::Finished));
     assert_eq!(heard(&saved(&job).0).unwrap(), None);
+}
+
+/// SC-REQ-1139: turned down to nothing it is silent, and the track stays.
+#[test]
+fn the_film_has_the_volume_that_was_set() {
+    let Some(hardware) = ready(SMALL) else { return };
+    let folder = Folder::new("volume");
+    let screen = Grey::new((SMALL.width, SMALL.height));
+    let ear = Ear::of_test(Source::Microphone);
+    let beeps = Beeps::new(&ear);
+    let ears = std::slice::from_ref(&ear);
+    let job = start_with(&folder, SMALL, hardware, &screen, ears);
+    film(&job, 15);
+    ear.set_volume(Volume::at(0.25));
+    film(&job, 30);
+    ear.set_volume(Volume::at(0.));
+    film(&job, 45);
+    job.order(Order::Finish(Ended::Finished));
+    drop(beeps);
+    let (begins, frames) = heard(&saved(&job).0).unwrap().expect("a sound track");
+    let loudest = |from: u64, to: u64| {
+        let all = frames.iter().zip(0..);
+        let part = all.filter(|(_, n)| {
+            let at = begins + n * 625 / 3;
+            (from * SECOND / 10..to * SECOND / 10).contains(&at)
+        });
+        let most = part.map(|(frame, _)| frame[0].unsigned_abs()).max();
+        f32::from(most.unwrap()) / 32768.
+    };
+    let (plain, half, none) = (loudest(2, 13), loudest(19, 28), loudest(34, 43));
+    assert!((plain - 0.5).abs() < 0.06, "{plain}");
+    assert!((half - 0.25).abs() < 0.04, "{half}");
+    assert!(none < 0.002, "{none}");
 }
 
 /// SC-REQ-1107, SC-EDGE-1115.
@@ -636,156 +702,546 @@ pub fn gdi() -> MutexGuard<'static, ()> {
     NATIVE_TEST.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn sounds(on: bool) -> [(Source, Switch); 2] {
-    let switch = Switch { on, level: 5 };
-    [(Source::System, switch), (Source::Microphone, switch)]
-}
-
-fn drawn(shown: Shown) -> Drawn {
-    Drawn {
-        keys: true,
-        shown,
-        pointer: true,
-    }
-}
-
-fn all() -> Vec<Bar> {
-    let (usual, passwords) = (drawn(Shown::Shortcuts), drawn(Shown::All));
-    let both = &sounds(true);
-    let denied = Source::Microphone.why(Deaf::Denied);
-    let gone = silent(&[Source::Microphone]);
-    let refused = |why: Refusal, escape| {
-        Bar::ready(
-            (64, 64),
-            &sounds(false),
-            usual,
-            Tools::Closed,
-            false,
-            Some(why.text()),
-            escape,
-        )
+fn ears(sounds: Sounds, found: Found) -> Ears {
+    let off = Switches {
+        system: false,
+        microphone: false,
+        keys: false,
+        pointer: false,
     };
-    vec![
-        Bar::ready((1920, 1080), both, usual, Tools::Open, true, None, true),
-        Bar::ready(
-            (1920, 1080),
-            both,
-            passwords,
-            Tools::Never,
-            true,
-            Some(denied),
-            true,
-        ),
-        refused(Refusal::SeveralMonitors, false),
-        refused(Refusal::NoRoom, true),
-        Bar::counting(3, false, true),
-        Bar::counting(3, true, true),
-        Bar::running(0, &[], usual, Tools::Never, false, Some(rough())),
-        Bar::running(0, both, passwords, Tools::Closed, false, gone),
-        Bar::running(0, both, usual, Tools::Open, true, None),
-        Bar::saving(),
-        Bar::told(Ended::Finished.text("錄屏 20261228-101112.mp4")),
-        Bar::told(Ended::DiskLow.text("錄屏 20261228-101112（未完成）.mp4")),
-    ]
+    let mut ears = Ears::new(off, sounds).unwrap();
+    ears.microphones = Microphones::of_test(found);
+    ears
 }
 
-#[test]
-fn every_button_is_on_the_bar_and_takes_its_click() {
-    let _guard = gdi();
-    for dpi in [96, 144, 192] {
-        for look in all() {
-            let plan = Bars::of(&look, dpi);
-            let mut end = 0;
-            for item in &look.items {
-                let r = plan.slot(item.button);
-                assert!(r.left > end && r.right < plan.size.0, "{look:?}");
-                assert!(r.top > 0 && r.bottom < plan.size.1);
-                end = r.right;
-                let at = Point {
-                    x: r.left.midpoint(r.right),
-                    y: r.top.midpoint(r.bottom),
-                };
-                assert_eq!(plan.hit(at), item.enabled.then_some(item.button));
-            }
-            let pixels = plan.paint(&look).unwrap();
-            assert_eq!(pixels.len() as i32, plan.size.0 * plan.size.1 * 4);
-            // It can be dragged by its left end.
-            assert_eq!(plan.hit(Point { x: 4, y: 20 }), None);
-        }
+fn microphone(n: usize) -> Microphone {
+    Microphone {
+        id: format!("{{{n}}}"),
+        name: format!("Microphone {n}"),
     }
 }
 
-/// The user aims at 完成 while the time goes on.
+/// SC-REQ-1138, SC-EDGE-1117.
 #[test]
-fn the_buttons_stay_while_it_records() {
-    let _guard = gdi();
-    let microphone = Button::Sound(Source::Microphone);
-    let keys = |on| Drawn {
-        keys: on,
-        ..drawn(Shown::All)
+fn every_microphone_can_be_chosen_and_stays_chosen() {
+    let of = |count: usize| Found {
+        all: (0..count).map(microphone).collect(),
+        default: Some("Microphone 0".to_owned()),
     };
-    for button in [microphone, Button::Pointer, Button::Finish, Button::Abandon] {
-        let at = |film, on, paused, note| {
-            let tools = if on { Tools::Open } else { Tools::Closed };
-            let look = Bar::running(film, &sounds(on), keys(on), tools, paused, note);
-            Bars::of(&look, 96).slot(button)
+    let mut ears = ears(Sounds::default(), of(2));
+    let (list, pages) = ears.list(&of(2), 0, true);
+    let buttons: Vec<_> = list.iter().filter_map(|one| one.button).collect();
+    let microphones = [None, Some(0), Some(1)].map(Button::Microphone);
+    assert_eq!((buttons.as_slice(), pages), (&microphones[..], 1));
+    assert_eq!(list[0].detail, "Microphone 0");
+    let chosen = |ears: &Ears, found: &Found| {
+        let list = ears.list(found, 0, true).0;
+        let chosen: Vec<_> = list.into_iter().filter(|one| one.chosen).collect();
+        let [one] = &chosen[..] else {
+            panic!("{chosen:?}")
         };
-        let usual = at(0, true, false, None);
-        for film in [59 * 60 * SECOND, 3 * 3600 * SECOND] {
-            assert_eq!(usual, at(film, true, false, None));
+        (one.name.clone(), one.button)
+    };
+    assert_eq!(chosen(&ears, &of(2)).1, Some(Button::Microphone(None)));
+    ears.choose(Some(1), &of(2));
+    assert_eq!(ears.sounds.microphone, Some(microphone(1)));
+    let (name, button) = chosen(&ears, &of(2));
+    assert_eq!(name, "Microphone 1");
+    assert_eq!(button, Some(Button::Microphone(Some(1))));
+    // It is unplugged. It stays chosen, and nothing can be done with it.
+    assert_eq!(chosen(&ears, &of(1)), ("Microphone 1".to_owned(), None));
+    // One that went since the list was drawn.
+    ears.choose(Some(7), &of(2));
+    assert_eq!(ears.sounds.microphone, Some(microphone(1)));
+    ears.choose(None, &of(2));
+    assert_eq!(ears.sounds.microphone, None);
+    // Not while a film without it is recorded.
+    let list = ears.list(&of(2), 0, false).0;
+    assert!(list.iter().all(|one| one.button.is_none()));
+    // Page after page, each of them once.
+    for count in 0..20 {
+        let found = of(count);
+        let pages = ears.list(&found, 0, true).1;
+        let mut all = Vec::new();
+        for page in 0..pages {
+            let list = ears.list(&found, page, true).0;
+            assert!(list.len() <= LISTED);
+            all.extend(list.into_iter().filter_map(|one| one.button));
         }
-        assert_eq!(usual, at(0, false, false, None));
-        assert_eq!(usual, at(0, true, true, None));
-        assert_eq!(usual, at(0, true, false, Some(rough())));
+        assert_eq!(
+            all.iter().filter(|b| **b == Button::Next).count(),
+            if pages > 1 { pages } else { 0 }
+        );
+        all.retain(|button| *button != Button::Next);
+        let every = [None].into_iter().chain((0..count).map(Some));
+        let every: Vec<_> = every.map(Button::Microphone).collect();
+        assert_eq!(all, every);
+        assert_eq!(
+            ears.list(&found, pages, true).0,
+            ears.list(&found, 0, true).0
+        );
     }
-    for button in [microphone, Button::Pointer, Button::Start] {
-        let at = |on, note| {
-            Bars::of(
-                &Bar::ready(
-                    (800, 600),
-                    &sounds(on),
-                    keys(on),
-                    Tools::Closed,
-                    true,
-                    note,
-                    true,
-                ),
-                96,
-            )
-            .slot(button)
+}
+
+/// SC-REQ-1139: in the film as loud as it was set, and never cut off.
+#[test]
+fn a_source_is_as_loud_as_it_was_set() {
+    let ear = Ear::of_test(Source::Microphone);
+    let mut at = SECOND;
+    let mut hear = |part: f32, loud: f32| {
+        ear.set_volume(Volume::at(part));
+        let mut out = [[0.; 2]; 480];
+        // The first of them goes from the last volume to this one.
+        for _ in 0..2 {
+            ear.peaks();
+            ear.hear(at, &[[loud, -loud]; 480], false);
+            out = [[0.; 2]; 480];
+            ear.take(sample(at), &mut out);
+            at += SECOND / 100;
+        }
+        let Peaks { film, raw, .. } = ear.peaks();
+        (out[240], (film, raw))
+    };
+    let near = |(frame, (film, raw)): ([f32; 2], (f32, f32)), want: f32, gave: f32| {
+        let same = |a: f32, b: f32| (a - b).abs() < 0.001;
+        assert!(same(frame[0], want) && same(frame[1], -want), "{frame:?}");
+        assert!(same(film, want) && same(raw, gave), "{film} {raw}");
+    };
+    near(hear(0.5, 0.25), 0.25, 0.25);
+    near(hear(0.25, 0.25), 0.125, 0.25);
+    // What the device gave is known all the same (SC-REQ-1141).
+    near(hear(0., 0.25), 0., 0.25);
+    assert!(!ear.louder());
+    near(hear(1., 0.25), 0.5, 0.25);
+    assert!(ear.louder() && !ear.louder());
+    near(hear(1., 0.9), 1.8, 0.9);
+}
+
+/// Far away from the screen of whoever runs this.
+const AWAY: Monitor = Monitor {
+    rect: DesktopRect {
+        left: -30_500,
+        top: -30_400,
+        right: -28_580,
+        bottom: -29_320,
+    },
+    dpi: 96,
+};
+const REGION: DesktopRect = DesktopRect {
+    left: -30_000,
+    top: -30_200,
+    right: -29_300,
+    bottom: -29_700,
+};
+
+/// A recording that has not begun, without any sound. None where Windows can
+/// not leave a window out.
+fn recording() -> Option<Recording> {
+    recording_of(REGION, Shown::Shortcuts)
+}
+
+fn recording_of(region: DesktopRect, shown: Shown) -> Option<Recording> {
+    if !crate::scroll::can_leave_out() {
+        eprintln!("NOT RUN: Windows can not leave a window out here");
+        return None;
+    }
+    let settings = Settings {
+        record_system: false,
+        record_microphone: false,
+        record_shown: shown,
+        ..Settings::defaults(&ft_shot_core::settings::Context {
+            pictures: "",
+            videos: "",
+            installed: &|_| false,
+        })
+    };
+    let layout = Layout::new(vec![AWAY]).unwrap();
+    let (marks, sounds) = (AnnotateSession::default(), Sounds::default());
+    Some(Recording::on(layout, region, marks, &settings, sounds, Vec::new()).unwrap())
+}
+
+fn poll(this: &mut Recording) {
+    assert!(this.poll(false, &mut [0; 16]).unwrap().is_none());
+}
+
+/// Windows tells the bar of the mouse.
+fn send(this: &Recording, m: u32, at: Point) {
+    let area = this.strip.plan.as_ref().unwrap().area();
+    let Point { x, y } = area.local(at);
+    let at = LPARAM(((y as isize) << 16) | (x as isize & 0xFFFF));
+    let window = this.strip.window.hwnd();
+    unsafe { SendMessageW(window, m, Some(WPARAM(1)), Some(at)) };
+}
+
+fn slot(this: &Recording, button: Button) -> DesktopRect {
+    let slots = this.strip.plan.as_ref().unwrap().slots();
+    let found = slots.iter().find(|slot| slot.button == button);
+    found.unwrap_or_else(|| panic!("{button:?}")).r
+}
+
+fn middle(r: DesktopRect) -> Point {
+    Point {
+        x: r.left.midpoint(r.right),
+        y: r.top.midpoint(r.bottom),
+    }
+}
+
+fn click(this: &mut Recording, button: Button) {
+    let at = middle(slot(this, button));
+    send(this, WM_LBUTTONDOWN, at);
+    poll(this);
+    send(this, WM_LBUTTONUP, at);
+    poll(this);
+}
+
+fn draw(this: &mut Recording, from: (i32, i32), to: (i32, i32)) {
+    let at = |(x, y)| REGION.desktop(Point { x, y });
+    note(On::Region, Heard::Down(at(from), false));
+    note(On::Region, Heard::Move(at(to), false));
+    note(On::Region, Heard::Up(at(to), false));
+    note(On::Region, Heard::Lost);
+    poll(this);
+}
+
+const ARROW: Button = Button::Mark(Mark::Tool(Tool::Arrow));
+const RECT: Button = Button::Mark(Mark::Tool(Tool::Rect));
+
+/// SC-REQ-1120, 1137, 1142.
+#[test]
+fn the_tools_and_the_panels_are_on_the_bar() {
+    let _guard = gdi();
+    let Some(mut this) = recording() else { return };
+    let start = slot(&this, Button::Start);
+    let there = |this: &Recording, button| {
+        let plan = this.strip.plan.as_ref().unwrap();
+        plan.slots().iter().any(|slot| slot.button == button)
+    };
+    assert!(!there(&this, ARROW));
+    click(&mut this, Button::Annotate);
+    assert!(there(&this, ARROW));
+    // At once, with the arrow.
+    draw(&mut this, (20, 20), (200, 120));
+    assert!(matches!(this.over.marks()[..], [Shape::Arrow { .. }]));
+    click(&mut this, RECT);
+    draw(&mut this, (30, 30), (90, 90));
+    assert_eq!(this.over.marks().len(), 2);
+    let sounds = Button::Volume(Source::System);
+    let size = Button::Mark(Mark::Size);
+    click(&mut this, Button::Style);
+    assert!(there(&this, size) && this.panel == Some(Open::Style));
+    click(&mut this, Button::Mark(Mark::Swatch(Color::BLUE)));
+    let blue = |shape: &Shape| matches!(shape, Shape::Rect { color, .. } if *color == Color::BLUE);
+    assert!(blue(&this.over.marks()[1]));
+    // One panel at a time.
+    click(&mut this, Button::Sounds);
+    assert!(there(&this, sounds) && !there(&this, size));
+    click(&mut this, Button::Sounds);
+    assert!(!there(&this, sounds) && this.panel.is_none());
+    click(&mut this, Button::Style);
+    // Drawing goes on without it.
+    draw(&mut this, (100, 100), (150, 150));
+    assert!(this.panel.is_none() && !there(&this, size));
+    click(&mut this, Button::Style);
+    click(&mut this, Button::Annotate);
+    assert!(this.panel.is_none() && !there(&this, ARROW));
+    assert_eq!(this.over.marks().len(), 3);
+    assert_eq!(slot(&this, Button::Start), start);
+    // The tool that was used last.
+    click(&mut this, Button::Annotate);
+    draw(&mut this, (200, 200), (250, 250));
+    assert!(blue(&this.over.marks()[3]));
+}
+
+/// SC-REQ-1137, 1139: told to the host once the user lets go.
+#[test]
+fn a_volume_follows_the_mouse_and_is_kept() {
+    let _guard = gdi();
+    let Some(mut this) = recording() else { return };
+    click(&mut this, Button::Sounds);
+    let volume = Button::Volume(Source::Microphone);
+    let field = this.strip.plan.as_ref().unwrap().field(volume).unwrap();
+    let to = |part: i32| Point {
+        x: field.left + field.width() * part / 100,
+        ..middle(field)
+    };
+    let now = |this: &Recording| this.ears.sounds.microphone_volume.percent();
+    send(&this, WM_LBUTTONDOWN, to(50));
+    poll(&mut this);
+    assert_eq!(now(&this), 100);
+    send(&this, WM_MOUSEMOVE, to(25));
+    poll(&mut this);
+    assert_eq!(
+        (now(&this), this.sounds().microphone_volume.percent()),
+        (50, 100)
+    );
+    // Beyond the end of it.
+    send(&this, WM_MOUSEMOVE, to(140));
+    poll(&mut this);
+    assert_eq!(now(&this), 200);
+    send(&this, WM_LBUTTONUP, to(140));
+    poll(&mut this);
+    assert_eq!(this.sounds().microphone_volume, Volume::MOST);
+    assert_eq!(this.sounds().system_volume, Volume::PLAIN);
+}
+
+/// The mouse can be further when it is let go than where it was last seen.
+#[test]
+fn what_is_dragged_ends_where_the_mouse_is_let_go() {
+    let _guard = gdi();
+    let Some(mut this) = recording() else { return };
+    this.ears.microphones = Microphones::of_test(Found::default());
+    poll(&mut this);
+    click(&mut this, Button::Sounds);
+    let slider = Button::Volume(Source::System);
+    let field = this.strip.plan.as_ref().unwrap().field(slider).unwrap();
+    let at = |x| Point {
+        x,
+        y: middle(field).y,
+    };
+    send(&this, WM_LBUTTONDOWN, middle(field));
+    send(&this, WM_MOUSEMOVE, at(field.left + field.width() / 4));
+    send(&this, WM_LBUTTONUP, at(field.left));
+    poll(&mut this);
+    assert_eq!(this.sounds().volume(Source::System).percent(), 0);
+}
+
+/// What the last one gave is not taken for a sound of the next.
+#[test]
+fn another_microphone_has_to_be_heard_itself() {
+    let mut ears = ears(Sounds::default(), Found::default());
+    ears.microphone = Ear::of_test(Source::Microphone);
+    let loud = |ears: &Ears| ears.microphone.hear(now(), &[[0.5; 2]; 480], false);
+    let heard = |ears: &mut Ears| {
+        ears.measure();
+        let mut quiet = ears.quiet;
+        !quiet.look(now(), Some(0.)) && !quiet.look(now() + 6 * SECOND, Some(0.))
+    };
+    ears.microphone.open(false);
+    assert!(!heard(&mut ears));
+    loud(&ears);
+    assert!(heard(&mut ears) && heard(&mut ears));
+    // Nobody looked while it was opened.
+    loud(&ears);
+    ears.microphone.open(true);
+    assert!(!heard(&mut ears));
+    loud(&ears);
+    assert!(heard(&mut ears));
+    // Turned on again.
+    loud(&ears);
+    ears.flip(Source::Microphone);
+    ears.flip(Source::Microphone);
+    let left = ears.microphone.peaks();
+    assert_eq!((left.film, left.raw), (0., 0.));
+}
+
+/// SC-REQ-1140: a level is that of the device that is heard now.
+#[test]
+fn another_microphone_has_a_level_of_its_own() {
+    let mut ears = ears(Sounds::default(), Found::default());
+    ears.microphone = Ear::of_test(Source::Microphone);
+    let loud = |ears: &mut Ears| {
+        ears.microphone.hear(now(), &[[0.5; 2]; 480], false);
+        ears.measure();
+        assert!(ears.levels()[1] > 0);
+    };
+    loud(&mut ears);
+    ears.microphone.open(false);
+    ears.measure();
+    assert_eq!(ears.levels()[1], 0);
+    loud(&mut ears);
+    ears.choose(None, &Found::default());
+    assert_eq!(ears.levels()[1], 0);
+}
+
+/// SC-REQ-1138: another one can be chosen while a device is opened.
+#[test]
+fn a_device_that_is_not_chosen_any_more_does_not_begin() {
+    let ear = Ear::of_test(Source::Microphone);
+    let opened = || ear.peaks().opened;
+    ear.choose(Some("a".to_owned()));
+    ear.choose(Some("b".to_owned()));
+    let before = opened();
+    let never = || -> windows::core::Result<()> { panic!("it was started") };
+    assert!(!ear.begin(Some("a"), true, never).unwrap());
+    assert!(!ear.begin(None, false, never).unwrap());
+    assert_eq!(opened(), before);
+    assert!(ear.begin(Some("b"), false, || Ok(())).unwrap());
+    assert_eq!(opened(), before + 1);
+    assert!(ear.begin(Some("b"), false, || Err(E_FAIL.into())).is_err());
+    ear.want(false);
+    assert!(!ear.begin(Some("b"), false, never).unwrap());
+    assert_eq!(opened(), before + 1);
+}
+
+/// SC-REQ-1111, 1141: where there is room for one, none hides the others.
+#[test]
+fn every_note_has_its_turn() {
+    let notes = ["a", "b", "c"];
+    let said = |at| one_of(&notes, at * NOTE + 1).unwrap();
+    assert_eq!([0, 1, 2, 3].map(said), ["a", "b", "c", "a"]);
+    assert_eq!(one_of(&notes, NOTE - 1), Some("a"));
+    assert_eq!(one_of(&[], 5 * NOTE), None);
+}
+
+/// SC-EDGE-1117: only if it is not there.
+#[test]
+fn only_an_unknown_microphone_is_replaced() {
+    let is = |code| unknown(&windows::core::Error::from_hresult(code));
+    assert!(is(ERROR_NOT_FOUND.to_hresult()) && is(E_INVALIDARG));
+    assert!(!is(E_FAIL) && !is(E_OUTOFMEMORY) && !is(E_ACCESSDENIED));
+}
+
+/// SC-REQ-1138: it can be unplugged, or another one plugged in, in between.
+#[test]
+fn a_click_chooses_the_microphone_that_was_pressed() {
+    let _guard = gdi();
+    let Some(mut this) = recording() else { return };
+    let plug = |this: &mut Recording, all: &[usize]| {
+        this.ears.microphones = Microphones::of_test(Found {
+            all: all.iter().copied().map(microphone).collect(),
+            default: None,
+        });
+        poll(this);
+    };
+    let chosen = |this: &Recording| this.sounds().microphone.clone();
+    plug(&mut this, &[1, 2]);
+    click(&mut this, Button::Sounds);
+    let first = Button::Microphone(Some(0));
+    let at = middle(slot(&this, first));
+    for (after, want) in [(&[2][..], None), (&[1, 3], Some(microphone(1)))] {
+        plug(&mut this, &[1, 2]);
+        send(&this, WM_LBUTTONDOWN, at);
+        poll(&mut this);
+        plug(&mut this, after);
+        send(&this, WM_LBUTTONUP, at);
+        poll(&mut this);
+        assert_eq!(chosen(&this), want);
+    }
+}
+
+/// SC-REQ-1111: where the bar would be in the film, a panel that pushes the
+/// notes into the region is not opened.
+#[test]
+fn a_panel_never_brings_a_note_into_the_film() {
+    let _guard = gdi();
+    let region = |below| DesktopRect {
+        top: AWAY.rect.top + 20,
+        bottom: AWAY.rect.bottom - below,
+        ..REGION
+    };
+    for (below, opens) in [(290, false), (400, true)] {
+        let Some(mut this) = recording_of(region(below), Shown::All) else {
+            return;
         };
-        assert_eq!(at(true, None), at(false, silent(&[Source::System])));
+        this.ears.microphones = Microphones::of_test(Found::default());
+        (this.strip.free, this.strip.stale) = (false, true);
+        poll(&mut this);
+        let plan = |this: &Recording| this.strip.plan.clone().unwrap();
+        assert!(!plan(&this).inside && plan(&this).notes.is_some());
+        click(&mut this, Button::Sounds);
+        assert_eq!((this.panel.is_some(), this.cramped), (opens, !opens));
+        assert!(!plan(&this).inside && plan(&this).notes.is_some());
+        let mut plates = this.strip.plates().into_iter().flatten();
+        assert!(plates.all(|r| r.intersection(region(below)).is_none()));
     }
+}
+
+/// Until the new bar is on the screen, a click is on the old one.
+#[test]
+fn a_bar_that_can_not_be_drawn_stays_as_it_was() {
+    let _guard = gdi();
+    let mut strip = Strip::new(AWAY, REGION).unwrap();
+    let (first, next) = (Face::saving(), Face::told("x".to_owned()));
+    strip.show(first.clone(), [0; 2]).unwrap();
+    let plan = strip.plan.clone();
+    assert!(strip.shows(&first));
+    unsafe { DestroyWindow(strip.window.hwnd()) }.unwrap();
+    assert!(strip.show(next, [0; 2]).is_err());
+    assert_eq!(strip.face, Some(first.clone()));
+    assert!(strip.plan == plan && !strip.shows(&first));
 }
 
 /// SC-REQ-1111.
 #[test]
-fn the_bar_is_beside_the_region_or_on_a_small_screen_in_it() {
+fn the_bar_can_be_moved_and_stays_on_the_screen() {
     let _guard = gdi();
-    let on = screen(1920, 1080, 96);
-    let layout = Layout::new(vec![on]).unwrap();
-    let whole = on.rect;
-    let part = DesktopRect {
-        left: 400,
-        top: 200,
-        right: 1200,
-        bottom: 800,
+    let Some(mut this) = recording() else { return };
+    let bar = |this: &Recording| this.strip.plan.as_ref().unwrap().bar;
+    let before = bar(&this);
+    let grip = Point {
+        x: before.left + 4,
+        y: before.top + 20,
     };
-    for look in all() {
-        let (_, r, inside) = place(&look, on, part);
-        assert!(!inside && (r.top >= part.bottom || r.bottom <= part.top));
-        let (_, r, inside) = place(&look, on, whole);
-        assert!(inside && r.left >= 0 && r.right <= 1920 && r.bottom <= 1080);
-        for narrow in [screen(700, 1000, 96), screen(1080, 1920, 192)] {
-            let (plan, r, _) = place(&look, narrow, narrow.rect);
-            assert!(r.left >= 0 && r.right <= narrow.rect.right, "{look:?}");
-            assert_eq!((r.width(), r.height()), plan.size);
+    let by = |x, y| Point {
+        x: grip.x + x,
+        y: grip.y + y,
+    };
+    send(&this, WM_LBUTTONDOWN, grip);
+    send(&this, WM_MOUSEMOVE, by(-40, 30));
+    poll(&mut this);
+    let moved = bar(&this);
+    assert_eq!((moved.left, moved.top), (before.left - 40, before.top + 30));
+    // The place on the bar is not the one on the desktop any more.
+    send(&this, WM_MOUSEMOVE, by(9000, 9000));
+    poll(&mut this);
+    let corner = bar(&this);
+    assert_eq!(
+        (corner.right, corner.bottom),
+        (AWAY.rect.right, AWAY.rect.bottom)
+    );
+    send(&this, WM_LBUTTONUP, by(9000, 9000));
+    send(&this, WM_MOUSEMOVE, by(0, 0));
+    click(&mut this, Button::Annotate);
+    assert_eq!(bar(&this).right, corner.right);
+    assert_eq!(bar(&this).top, corner.top);
+}
+
+/// SC-REQ-1124: the press that ends a text is also one on the bar.
+#[test]
+fn the_first_press_after_a_text_counts() {
+    let _guard = gdi();
+    let Some(mut this) = recording() else { return };
+    let pump = |this: &mut Recording| {
+        unsafe {
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
         }
+        poll(this);
+    };
+    click(&mut this, Button::Annotate);
+    click(&mut this, Button::Mark(Mark::Tool(Tool::Text)));
+    draw(&mut this, (30, 40), (30, 40));
+    pump(&mut this);
+    let Some(editor) = this.annotate.as_ref().unwrap().editor_hwnd() else {
+        eprintln!("NOT RUN: another program came to the front");
+        return;
+    };
+    unsafe {
+        let edit = GetWindow(editor, GW_CHILD).unwrap();
+        SendMessageW(edit, WM_CHAR, Some(WPARAM('字' as usize)), Some(LPARAM(1)));
     }
-    for shown in Shown::ALL {
-        assert!(fits_beside(&layout, part, shown));
-        assert!(!fits_beside(&layout, whole, shown));
+    pump(&mut this);
+    if unsafe { GetForegroundWindow() } != editor {
+        eprintln!("NOT RUN: the box may not come to the front here");
+        return;
     }
+    let pen = Button::Mark(Mark::Tool(Tool::Freehand));
+    let at = middle(slot(&this, pen));
+    send(&this, WM_LBUTTONDOWN, at);
+    poll(&mut this);
+    let typing = |this: &Recording| this.annotate.as_ref().unwrap().types();
+    assert!(!typing(&this) && this.strip.pressed == Some(pen));
+    pump(&mut this);
+    // Another program in front would have taken the mouse by now.
+    assert_eq!(this.strip.pressed, Some(pen));
+    send(&this, WM_LBUTTONUP, at);
+    poll(&mut this);
+    let marks = this.annotate.as_ref().unwrap().shown().unwrap();
+    assert_eq!(marks.tool, Some(Tool::Freehand));
+    assert!(matches!(&this.over.marks()[..], [Shape::Text { text, .. }] if text == "字"));
 }
 
 /// SC-REQ-1129.
@@ -808,7 +1264,7 @@ fn a_hint_is_at_the_bottom_of_the_region_and_never_wider() {
         right: at.x + one.size.0,
         bottom: at.y + one.size.1,
     };
-    let usual = sized(one.place(region, [None; 2], 96));
+    let usual = sized(one.place(region, [None; 3], 96));
     assert!((usual.left + usual.right).abs_diff(1920) <= 1);
     assert!(usual.bottom < 1080 && usual.top > 900);
     // The bar is there if the whole screen is recorded.
@@ -818,19 +1274,22 @@ fn a_hint_is_at_the_bottom_of_the_region_and_never_wider() {
         right: 1400,
         bottom: 1058,
     };
-    let above = sized(one.place(region, [Some(bar), None], 96));
+    let above = sized(one.place(region, [Some(bar), None, None], 96));
     assert!(above.bottom < bar.top && above.top > 800);
     let beside = DesktopRect {
         left: 0,
         right: 300,
         ..bar
     };
-    assert_eq!(sized(one.place(region, [None, Some(beside)], 96)), usual);
+    assert_eq!(
+        sized(one.place(region, [None, None, Some(beside)], 96)),
+        usual
+    );
     for dpi in [96, 192] {
         let small = screen(64, 64, dpi).rect;
         let hint = hint(4, 12, small, dpi);
         assert!(hint.size.0 <= 64 || hint.size.1 < 20, "{:?}", hint.size);
-        assert!(hint.place(small, [None; 2], dpi).y >= 0);
+        assert!(hint.place(small, [None; 3], dpi).y >= 0);
     }
 }
 

@@ -28,6 +28,7 @@ use windows::Win32::{
 
 pub use ft_shot_core::wire::TEST_ACTIONS;
 pub(super) mod launcher;
+pub(super) mod sound;
 
 #[derive(Default)]
 struct Options {
@@ -76,6 +77,8 @@ enum Reply {
     Recognition(ft_shot_core::ocr::Recognition),
     /// Changed on the bar of a recording.
     RecordSwitches(ft_shot_core::record::Switches),
+    /// What the recordings have now: a new helper got it, or it was changed on the sound panel.
+    Sounds(ft_shot_core::record::Sounds),
     Confirm(EventSource, bool),
     Close,
     #[cfg(feature = "shot-test-actions")]
@@ -224,7 +227,7 @@ impl<C: Child> Supervisor<C> {
         // Before a Ready in the pipe, which passes these settings on and then
         // the pending Run.
         let command = match command {
-            Some(Command::Control(event @ (Event::Recognition(_) | Event::Interface(_)))) => {
+            Some(Command::Control(event @ (Event::Recognition(_) | Event::Interface(_) | Event::Sounds(_)))) => {
                 self.handle(now, event, None);
                 None
             }
@@ -389,6 +392,7 @@ impl<C: Child> Supervisor<C> {
                 Effect::Languages(list) => (self.reply)(Reply::Languages(list)),
                 Effect::Recognition(prefs) => (self.reply)(Reply::Recognition(prefs)),
                 Effect::RecordSwitches(switches) => (self.reply)(Reply::RecordSwitches(switches)),
+                Effect::Sounds(sounds) => (self.reply)(Reply::Sounds(sounds)),
                 Effect::Notify(notice) => (self.reply)(Reply::Notice(notice)),
                 Effect::Confirm {
                     source,
@@ -728,6 +732,7 @@ pub(super) fn on_reply() {
             Reply::Languages(list) => crate::centre::screenshot::answer_languages(list),
             Reply::Recognition(prefs) => super::shot_settings::from_result(prefs),
             Reply::RecordSwitches(switches) => super::shot_settings::from_bar(switches),
+            Reply::Sounds(sounds) => sound::changed(&sounds),
             Reply::Dispatched(ticket, accepted) => {
                 use ft_launcher_core::session::ActionOutcome;
                 super::action_finished(
@@ -1061,6 +1066,25 @@ mod tests {
         s.peer().say(FromHelper::RecordSwitches(switches));
         s.step(1, None);
         assert_eq!(replies.try_recv(), Ok(Reply::RecordSwitches(switches)));
+    }
+
+    #[test]
+    fn what_the_sound_panel_kept_is_stored_and_is_there_for_the_next_helper() {
+        use ft_shot_core::record::{Sounds, Volume};
+        let (mut s, replies) = host();
+        let stored = Sounds { system_volume: Volume::MOST, ..Sounds::default() };
+        s.step(0, Some(Command::Control(Event::Sounds(stored.clone()))));
+        s.step(1, Some(Command::Run(run(1))));
+        assert_eq!(s.peer().recv(), ToHelper::Hello { version: VERSION });
+        s.peer().say(FromHelper::Ready {});
+        s.step(2, None);
+        assert_eq!(s.peer().recv(), ToHelper::Sounds(stored.clone()));
+        assert!(replies.try_iter().any(|reply| reply == Reply::Sounds(stored.clone())));
+        assert_eq!(s.peer().recv(), run(1));
+        let chosen = Sounds { microphone_volume: Volume::at(0.25), ..Sounds::default() };
+        s.peer().say(FromHelper::Sounds(chosen.clone()));
+        s.step(3, None);
+        assert!(replies.try_iter().any(|reply| reply == Reply::Sounds(chosen.clone())));
     }
 
     #[test]

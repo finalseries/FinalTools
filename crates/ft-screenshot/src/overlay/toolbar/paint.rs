@@ -1,37 +1,39 @@
-//! The toolbar as glass over the frozen picture, or as plates over the live
-//! screen. Everything is painted into one private buffer, so no half-painted
-//! state reaches the screen.
+//! The toolbar as glass over the frozen picture. Everything is painted into
+//! one private buffer, so no half-painted state reaches the screen.
 use super::*;
-use crate::{annotate_win::gdi_text, scroll::bar::rounded};
+use crate::annotate_win::gdi_text;
 use ft_common::{tr, trf};
 use ft_screenshot::{
     annotate::GlyphMask,
     glass::{icon, to_rgb, Canvas, Icon, Rect, Rgb, ACCENT, WHITE},
 };
 
-const DANGER: Rgb = [214, 48, 49];
+pub(crate) const DANGER: Rgb = [214, 48, 49];
 
 /// What does not change between two frames.
 #[derive(Default)]
-pub(crate) struct Cache {
+pub(in crate::overlay) struct Cache {
     /// The picture behind the panes, and the two rows of glass over it.
     behind: Vec<u8>,
     glass: Vec<u8>,
     of: Option<(DesktopRect, [Option<DesktopRect>; 2])>,
     out: Vec<u8>,
-    texts: Vec<(String, u32, GlyphMask)>,
+    texts: Texts,
 }
 
-struct Brush<'a> {
-    canvas: Canvas<'a>,
-    texts: &'a mut Vec<(String, u32, GlyphMask)>,
+/// Texts that were written before, with their fonts.
+pub(crate) type Texts = Vec<(String, u32, GlyphMask)>;
+
+pub(crate) struct Brush<'a> {
+    pub canvas: Canvas<'a>,
+    pub texts: &'a mut Texts,
     /// Of the buffer on the desktop.
-    origin: Point,
-    scale: f32,
+    pub origin: Point,
+    pub scale: f32,
 }
 
 impl Brush<'_> {
-    fn rect(&self, r: DesktopRect) -> Rect {
+    pub fn rect(&self, r: DesktopRect) -> Rect {
         Rect::new(
             (r.left - self.origin.x) as f32,
             (r.top - self.origin.y) as f32,
@@ -41,19 +43,44 @@ impl Brush<'_> {
     }
 
     /// A square of this many logical pixels in the middle of a slot.
-    fn square(&self, r: DesktopRect, side: f32) -> Rect {
+    pub fn square(&self, r: DesktopRect, side: f32) -> Rect {
         let ((x, y), side) = (self.rect(r).center(), side * self.scale);
         Rect::new(x - side / 2., y - side / 2., side, side)
     }
 
     /// Centred between these edges, by the line height of the font.
-    fn text(
+    pub fn text(
         &mut self,
         r: Rect,
         text: &str,
         size: f32,
         bold: bool,
         alpha: f32,
+    ) -> Result<(), Notice> {
+        let centre = |r: Rect, wide: f32| r.center().0 - wide / 2.;
+        self.write(r, centre, text, (size, bold), (WHITE, alpha))
+    }
+
+    /// The same from the left edge on.
+    pub fn text_from(
+        &mut self,
+        r: Rect,
+        text: &str,
+        size: f32,
+        bold: bool,
+        color: (Rgb, f32),
+    ) -> Result<(), Notice> {
+        self.write(r, |r, _| r.x, text, (size, bold), color)
+    }
+
+    /// `left` is where it begins, by how wide it is.
+    fn write(
+        &mut self,
+        r: Rect,
+        left: impl Fn(Rect, f32) -> f32,
+        text: &str,
+        (size, bold): (f32, bool),
+        (color, alpha): (Rgb, f32),
     ) -> Result<(), Notice> {
         let px = ((size * self.scale + 0.5) as u32).max(1);
         let key = 2 * px + u32::from(bold);
@@ -71,19 +98,119 @@ impl Brush<'_> {
             }
         };
         let mask = &self.texts[at].2;
-        let (x, y) = r.center();
         self.canvas.text(
-            (x - mask.width as f32 / 2.).round() as i32,
-            (y - mask.height as f32 / 2.).round() as i32,
+            left(r, mask.width as f32).round() as i32,
+            (r.center().1 - mask.height as f32 / 2.).round() as i32,
             mask,
-            WHITE,
+            color,
             alpha,
         );
         Ok(())
     }
+
+    pub fn grip(&mut self, r: DesktopRect) {
+        let s = self.scale;
+        let (x, y) = self.rect(r).center();
+        for dx in [-3., 3.] {
+            for dy in [-6., 0., 6.] {
+                let dot = Rect::new(x + (dx - 1.4) * s, y + (dy - 1.4) * s, 2.8 * s, 2.8 * s);
+                self.canvas.fill(dot, 9., WHITE, 0.5);
+            }
+        }
+    }
+
+    pub fn rule(&mut self, r: DesktopRect) {
+        let s = self.scale;
+        let (x, y) = self.rect(r).center();
+        let rule = Rect::new(x.floor(), y - 11. * s, s.round().max(1.), 22. * s);
+        self.canvas.fill(rule, 0., WHITE, 0.18);
+    }
+
+    /// The control for a size, whose knob is here on the desktop.
+    pub fn size(
+        &mut self,
+        r: DesktopRect,
+        knob: i32,
+        number: i32,
+        hover: bool,
+    ) -> Result<(), Notice> {
+        let s = self.scale;
+        let r = self.rect(r);
+        let y = r.center().1;
+        let x = |n: i32| r.x + (n as f32 * s).round();
+        let knob = (knob - self.origin.x) as f32;
+        let dot = |x: f32, radius: f32| Rect::new(x - radius, y - radius, 2. * radius, 2. * radius);
+        self.canvas.fill(dot(x(10), 2. * s), 99., WHITE, 0.7);
+        self.track((x(TRACK.0), x(TRACK.1)), y, knob, hover);
+        self.canvas.fill(dot(x(164), 6. * s), 99., WHITE, 0.7);
+        let text = Rect::new(x(174), y - 10. * s, 30. * s, 20. * s);
+        self.text(text, &number.to_string(), 13., true, 1.)
+    }
+
+    /// A line with a knob on it.
+    pub fn track(&mut self, (from, to): (f32, f32), y: f32, knob: f32, hover: bool) {
+        let s = self.scale;
+        let track = |x0: f32, x1: f32| Rect::new(x0, y - 2. * s, x1 - x0, 4. * s);
+        self.canvas.fill(track(from, to), 99., WHITE, 0.24);
+        self.canvas.fill(track(from, knob), 99., WHITE, 0.85);
+        let radius = if hover { 8.5 } else { 7.5 };
+        self.canvas.knob((knob, y), radius * s, None, s);
+    }
+
+    /// What `slots` has to choose a colour with, in a pane that begins at `at`.
+    pub fn colors(
+        &mut self,
+        slots: &[(Button, DesktopRect)],
+        at: (f32, f32),
+        color: Color,
+        hsv: Hsv,
+        hover: Option<Button>,
+    ) -> Result<(), Notice> {
+        let s = self.scale;
+        for &(button, slot) in slots {
+            let r = self.rect(slot);
+            match button {
+                Button::Shade => {
+                    let field = |x, y| to_rgb([hsv[0], x, 1. - y]);
+                    self.canvas.field(r, 9. * s, field);
+                    let knob = (r.x + hsv[1] * r.w, r.y + (1. - hsv[2]) * r.h);
+                    self.canvas.knob(knob, 7.5 * s, Some(rgb(color)), s);
+                }
+                Button::Hue => {
+                    let strip = r.inset(2. * s);
+                    self.canvas.field(strip, 99., |x, _| to_rgb([x, 1., 1.]));
+                    let knob = (r.x + hsv[0] * r.w, r.center().1);
+                    let hue = to_rgb([hsv[0], 1., 1.]);
+                    self.canvas.knob(knob, 8. * s, Some(hue), s);
+                }
+                Button::Swatch(swatch) => {
+                    let (x, y) = r.center();
+                    let ring =
+                        |radius: f32| Rect::new(x - radius, y - radius, 2. * radius, 2. * radius);
+                    self.canvas.fill(ring(11. * s), 99., rgb(swatch), 1.);
+                    self.canvas.outline(ring(11. * s), 99., s, WHITE, 0.45);
+                    if swatch == color || hover == Some(button) {
+                        let alpha = if swatch == color { 1. } else { 0.5 };
+                        self.canvas
+                            .outline(ring(14.5 * s), 99., 1.8 * s, WHITE, alpha);
+                    }
+                }
+                Button::More => {
+                    let hover = hover == Some(button);
+                    let fill = if hover { 0.24 } else { 0.12 };
+                    self.canvas.fill(r, r.h / 2., WHITE, fill);
+                    self.text(r, tr!("更多颜色…", "More Colors…"), 13., false, 1.)?;
+                }
+                _ => (),
+            }
+        }
+        let Color { r, g, b } = color;
+        let text = Rect::new(at.0 + 12. * s, at.1 + 218. * s, 92. * s, 30. * s);
+        self.text(text, &format!("#{r:02X}{g:02X}{b:02X}"), 14., true, 1.)
+    }
 }
 
-fn icon_of(button: Button) -> Option<Icon> {
+pub(crate) fn icon_of(button: Button) -> Option<Icon> {
     Some(match button {
         Button::Pointer => Icon::Move,
         Button::Tool(tool) => match tool {
@@ -183,24 +310,10 @@ impl Bar {
         r: DesktopRect,
         shown: &Shown,
     ) -> Result<(), Notice> {
-        let s = brush.scale;
         match piece {
             Piece::Space => (),
-            Piece::Rule => {
-                let (x, y) = brush.rect(r).center();
-                let rule = Rect::new(x.floor(), y - 11. * s, s.round().max(1.), 22. * s);
-                brush.canvas.fill(rule, 0., WHITE, 0.18);
-            }
-            Piece::Grip => {
-                let (x, y) = brush.rect(r).center();
-                for dx in [-3., 3.] {
-                    for dy in [-6., 0., 6.] {
-                        let dot =
-                            Rect::new(x + (dx - 1.4) * s, y + (dy - 1.4) * s, 2.8 * s, 2.8 * s);
-                        brush.canvas.fill(dot, 9., WHITE, 0.5);
-                    }
-                }
-            }
+            Piece::Rule => brush.rule(r),
+            Piece::Grip => brush.grip(r),
             Piece::Layer => {
                 let session = shown.session;
                 let at = session.selected().map_or(0, |at| at + 1);
@@ -225,7 +338,7 @@ impl Bar {
         let down = shown.pressed == Some(button);
         let hover = enabled && (down || self.hover == Some(button));
         let session = shown.session;
-        if matches!(button, Button::Output(Selection::Copy) | Button::End) {
+        if button == Button::Output(Selection::Copy) {
             let side = brush.rect(r);
             let pill = Rect::new(side.x, side.y + (side.h - 36. * s) / 2., side.w, 36. * s);
             let radius = pill.h / 2.;
@@ -236,9 +349,6 @@ impl Bar {
                 brush.canvas.outline(pill, radius, 1.6 * s, WHITE, 0.75);
             }
             let alpha = if enabled { 1. } else { 0.5 };
-            if button == Button::End {
-                return brush.text(pill, tr!("结束标注", "Done"), 14., true, alpha);
-            }
             let camera = Rect::new(pill.x + 12. * s, pill.y + 8. * s, 20. * s, 20. * s);
             icon(&mut brush.canvas, Icon::Camera, camera, WHITE, alpha);
             let text = Rect::new(pill.x + 34. * s, pill.y, pill.w - 46. * s, pill.h);
@@ -250,29 +360,15 @@ impl Bar {
             else {
                 return Ok(());
             };
-            let y = brush.rect(r).center().1;
-            let x = |n: i32| (r.left + self.px(n) - brush.origin.x) as f32;
-            let knob = (knob - brush.origin.x) as f32;
-            let dot =
-                |x: f32, radius: f32| Rect::new(x - radius, y - radius, 2. * radius, 2. * radius);
-            let (from, to) = (x(TRACK.0), x(TRACK.1));
-            let track = |x0: f32, x1: f32| Rect::new(x0, y - 2. * s, x1 - x0, 4. * s);
-            brush.canvas.fill(dot(x(10), 2. * s), 99., WHITE, 0.7);
-            brush.canvas.fill(track(from, to), 99., WHITE, 0.24);
-            brush.canvas.fill(track(from, knob), 99., WHITE, 0.85);
-            brush.canvas.fill(dot(x(164), 6. * s), 99., WHITE, 0.7);
-            let radius = if hover { 8.5 } else { 7.5 };
-            brush.canvas.knob((knob, y), radius * s, None, s);
-            let text = Rect::new(x(174), y - 10. * s, 30. * s, 20. * s);
-            let number = self.number(style.size).to_string();
-            return brush.text(text, &number, 13., true, 1.);
+            let number = number(self.mask(), style.size);
+            return brush.size(r, knob, number, hover);
         }
         if button == Button::Color {
             let r = brush.rect(r);
             let pill = Rect::new(r.x + 2. * s, r.y + 7. * s, r.w - 4. * s, r.h - 14. * s);
             let fill = if hover || self.palette { 0.24 } else { 0.1 };
             brush.canvas.fill(pill, pill.h / 2., WHITE, fill);
-            let color = shown.color();
+            let color = color_now(session);
             let at = (pill.x + pill.h / 2., pill.center().1);
             brush.canvas.knob(at, 10. * s, Some(rgb(color)), s);
             let side = 14. * s;
@@ -290,7 +386,7 @@ impl Bar {
             _ => false,
         };
         let back = brush.square(r, 34.);
-        let danger = matches!(button, Button::Cancel | Button::LayerDelete | Button::Clear);
+        let danger = matches!(button, Button::Cancel | Button::LayerDelete);
         if selected {
             brush.canvas.button(back, 10. * s, ACCENT, s);
         }
@@ -318,100 +414,12 @@ impl Bar {
         let Some(pane) = self.palette_rect() else {
             return Ok(());
         };
-        let s = brush.scale;
-        let pane = brush.rect(pane);
-        brush.canvas.pane(pane, 18. * s, s);
-        let hsv = shown.hsv;
-        let color = shown.color();
-        for (button, slot) in self.palette_slots() {
-            let r = brush.rect(slot);
-            match button {
-                Button::Shade => {
-                    let field = |x, y| to_rgb([hsv[0], x, 1. - y]);
-                    brush.canvas.field(r, 9. * s, field);
-                    let at = (r.x + hsv[1] * r.w, r.y + (1. - hsv[2]) * r.h);
-                    brush.canvas.knob(at, 7.5 * s, Some(rgb(color)), s);
-                }
-                Button::Hue => {
-                    let strip = r.inset(2. * s);
-                    brush.canvas.field(strip, 99., |x, _| to_rgb([x, 1., 1.]));
-                    let at = (r.x + hsv[0] * r.w, r.center().1);
-                    let hue = to_rgb([hsv[0], 1., 1.]);
-                    brush.canvas.knob(at, 8. * s, Some(hue), s);
-                }
-                Button::Swatch(swatch) => {
-                    let (x, y) = r.center();
-                    let ring =
-                        |radius: f32| Rect::new(x - radius, y - radius, 2. * radius, 2. * radius);
-                    brush.canvas.fill(ring(11. * s), 99., rgb(swatch), 1.);
-                    brush.canvas.outline(ring(11. * s), 99., s, WHITE, 0.45);
-                    if swatch == color || self.hover == Some(button) {
-                        let alpha = if swatch == color { 1. } else { 0.5 };
-                        brush
-                            .canvas
-                            .outline(ring(14.5 * s), 99., 1.8 * s, WHITE, alpha);
-                    }
-                }
-                Button::More => {
-                    let hover = self.hover == Some(button);
-                    let fill = if hover { 0.24 } else { 0.12 };
-                    brush.canvas.fill(r, r.h / 2., WHITE, fill);
-                    brush.text(r, tr!("更多颜色…", "More Colors…"), 13., false, 1.)?;
-                }
-                _ => (),
-            }
-        }
-        let Color { r, g, b } = color;
-        let text = Rect::new(pane.x + 12. * s, pane.y + 218. * s, 92. * s, 30. * s);
-        brush.text(text, &format!("#{r:02X}{g:02X}{b:02X}"), 14., true, 1.)
+        let at = brush.rect(pane);
+        brush.canvas.pane(at, 18. * brush.scale, brush.scale);
+        let color = color_now(shown.session);
+        let slots = self.palette_slots();
+        brush.colors(&slots, (at.x, at.y), color, shown.hsv, self.hover)
     }
-}
-
-/// What lies behind the plates: not the screen, for that changes.
-const BEHIND: [u8; 4] = [38, 27, 22, 255];
-
-/// The bar over a live screen, as premultiplied pixels of a window. Nothing of
-/// it is outside of the plates.
-pub(crate) fn plates(
-    cache: &mut Cache,
-    bar: Bar,
-    shown: &Shown,
-) -> Result<(DesktopRect, Vec<u8>), Notice> {
-    let area = bar.area();
-    let (w, h) = (area.width() as usize, area.height() as usize);
-    let behind = |out: &mut Vec<u8>| {
-        out.try_reserve_exact(w * h * 4)
-            .map_err(|_| Notice::OutOfMemory)?;
-        out.extend(std::iter::repeat_n(BEHIND, w * h).flatten());
-        Ok(())
-    };
-    bar.draw(cache, area, behind, shown)?;
-    let mut out = vec![0; w * h * 4];
-    let tip = bar.tip().map(|(_, r)| r);
-    let half = |r: DesktopRect| r.height() as f32 / 2.;
-    let panes = [
-        (Some(bar.rect), half(bar.rect)),
-        (bar.sub_rect(), bar.sub_rect().map_or(0., half)),
-        (bar.palette_rect(), 18. * bar.dpi as f32 / 96.),
-        (tip, 9. * bar.dpi as f32 / 96.),
-    ];
-    for (pane, radius) in panes {
-        let Some(pane) = pane.and_then(|r| r.intersection(area)) else {
-            continue;
-        };
-        let wide = pane.width() as usize * 4;
-        let row = |y: i32| ((y - area.top) as usize * w + (pane.left - area.left) as usize) * 4;
-        let mut plate = Vec::new();
-        for y in pane.top..pane.bottom {
-            plate.extend_from_slice(&cache.out[row(y)..][..wide]);
-        }
-        let size = (pane.width() as usize, pane.height() as usize);
-        rounded(&mut plate, size, radius)?;
-        for (y, from) in (pane.top..).zip(plate.chunks(wide)) {
-            out[row(y)..][..wide].copy_from_slice(from);
-        }
-    }
-    Ok((area, out))
 }
 
 /// Paint before the frozen picture, then keep that off this area.

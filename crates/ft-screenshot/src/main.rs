@@ -101,6 +101,7 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
             ToHelper::Run { .. }
             | ToHelper::AnnotatePrefs(_)
             | ToHelper::Recognition(_)
+            | ToHelper::Sounds(_)
             | ToHelper::Interface { .. } => {
                 if tx.send(message).is_err()
                     || unsafe {
@@ -142,6 +143,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     // Of the capture that is open, for a recording that comes of it.
     let mut chosen = None;
     let mut annotate_prefs = AnnotatePrefs::default();
+    let mut sounds = ft_shot_core::record::Sounds::default();
     let mut custom_colors = [0u32; 16];
     let mut hidden = None;
     let mut output = overlay::Output::default();
@@ -198,6 +200,10 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     ToHelper::Recognition(prefs) => {
                         recognition_prefs = prefs.clone();
                         recognition.set_prefs(prefs);
+                        continue;
+                    }
+                    ToHelper::Sounds(kept) => {
+                        sounds = kept;
                         continue;
                     }
                     ToHelper::Interface { language } => {
@@ -353,7 +359,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     if let Some(ids) = hidden.take() {
                         board.restore_after_capture(&ids);
                     }
-                    match record::Recording::open(region, marks, &settings, ends) {
+                    match record::Recording::open(region, marks, &settings, sounds.clone(), ends) {
                         Ok(opened) => recording = Some(opened),
                         Err(notice) => result = Err(notice),
                     }
@@ -378,6 +384,10 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             if prefs != annotate_prefs {
                 annotate_prefs = prefs;
                 report(FromHelper::AnnotatePrefs(prefs));
+            }
+            if *active.sounds() != sounds {
+                sounds.clone_from(active.sounds());
+                report(FromHelper::Sounds(sounds.clone()));
             }
             match result {
                 Ok(None) => (),
