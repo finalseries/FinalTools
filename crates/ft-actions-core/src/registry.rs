@@ -27,7 +27,7 @@ pub enum Named {
     Notes,
     /// 11-notes' 新建笔记 (its REQ-1102): its window, with an empty note to type in.
     NewNote,
-    /// 08-plugins' 我的插件: the page of the installed plug-ins. Its names, typed whole, also list them in the input window.
+    /// 08-plugins' 我的扩展: the page of the installed plug-ins. Its names, typed whole, also list them in the input window.
     MyPlugins,
     /// 04-preferences' 退出 (its REQ-407): the one close path of the program.
     Quit,
@@ -144,14 +144,15 @@ pub static NAMED: [NamedRow; 16] = [
     NamedRow {
         action: Named::MyPlugins,
         id: "my-plugins",
-        display: Text::new("我的插件", "My Plug-ins"),
+        display: Text::new("我的扩展", "My Extensions"),
         names: &[
+            "我的扩展",
+            "My Extensions",
             "我的插件",
             "My Plug-ins",
             "插件",
             "已安装的插件",
             "扩展",
-            "我的扩展",
             "扩展程序",
             "扩展功能",
             "附加组件",
@@ -163,7 +164,6 @@ pub static NAMED: [NamedRow; 16] = [
             "My Plugins",
             "Extensions",
             "Extension",
-            "My Extensions",
             "Add-ons",
             "Add-on",
             "Addons",

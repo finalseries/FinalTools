@@ -1,4 +1,4 @@
-//! Updating the installed plug-ins without being asked (自动更新插件): when the index is fetched again, which plug-ins
+//! Updating the installed plug-ins without being asked (自动更新扩展): when the index is fetched again, which plug-ins
 //! are brought up to it, and when one that failed is tried again. The app keeps the time and runs the steps
 //! (`docs/08-plugins/store.md`, section 5).
 

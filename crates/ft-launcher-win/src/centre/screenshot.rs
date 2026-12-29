@@ -182,7 +182,7 @@ fn language_row(stored: Option<&str>, languages: &Languages) -> (Vec<String>, us
     }
     let line = match languages {
         Languages::Unknown => None,
-        Languages::Paused => Some(kit::note(tr!("重新启用插件后可读取语言", "To see the available languages, turn on the plug-in"))),
+        Languages::Paused => Some(kit::note(tr!("重新启用扩展后可读取语言", "To see the available languages, turn on the extension"))),
         Languages::Reading => Some(kit::note(tr!("正在读取可用语言…", "Loading available languages…"))),
         Languages::Failed => Some(kit::warn(tr!("无法读取可用语言", "The available languages couldn’t be loaded"))),
         Languages::Listed(list) if list.iter().len() == 0 => {
@@ -693,7 +693,7 @@ mod tests {
             (Languages::Unknown, None),
             (
                 Languages::Paused,
-                Some(kit::note("重新启用插件后可读取语言")),
+                Some(kit::note("重新启用扩展后可读取语言")),
             ),
             (Languages::Reading, Some(kit::note("正在读取可用语言…"))),
             (Languages::Failed, Some(kit::warn("无法读取可用语言"))),

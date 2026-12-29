@@ -10,7 +10,7 @@ The Chinese is the source of what a text says; the English says the same thing i
 | Settings, switches, headings inside a page, descriptions, placeholders, messages | Sentence style | `Search apps on this PC` |
 | Whole sentences in messages | A full stop; the last one of a short toast goes without | `Another app is using {}.` |
 
-- A switch names what is on or off (`Use this plug-in`), not the act (`Turn On`).
+- A switch names what is on or off (`Use this extension`), not the act (`Turn On`).
 - `…` ends a command that asks for more before it acts.
 - A feature's name is written the same way in a sentence: `Settings › Quick Setup`, `Do-Not-Summon List`.
 - A message says what happened and then what to do. It does not blame, and it does not say *we*, *please* or *sorry*.
@@ -26,7 +26,7 @@ The Chinese is the source of what a text says; the English says the same thing i
 | display | screen, for a monitor |
 | automatically | by itself |
 | image | picture |
-| plug-in; Plug-in in a title | plugin, extension |
+| extension; Extension in a title | plug-in, plugin, add-on (only the code and the docs for authors say plug-in) |
 | launcher, open the launcher | input window, summon |
 
 The names of the actions in the launcher are fixed by `specs/` (REQ-442) and stay as they are there, `Shutdown` and

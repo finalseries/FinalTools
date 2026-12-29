@@ -51,10 +51,10 @@ pub mod text {
     pub const TITLE: Text = Text::new("快速设置", "Quick Setup");
     pub const NOTE: Text = Text::new("常用的几项是否设好，都在这里。每一项都可以不设；状态会自动更新。", "Check that the essentials are set up. You can leave any of them for later, and their status updates automatically.");
     pub const DEFAULT: Text = Text::new("Windows 默认截图程序", "Default screenshot app in Windows");
-    pub const PLUGINS: Text = Text::new("推荐插件", "Recommended plug-ins");
+    pub const PLUGINS: Text = Text::new("推荐扩展", "Recommended extensions");
     pub const CHANGE: Text = Text::new("更改快捷键…", "Change Shortcut…");
     pub const CHOOSE: Text = Text::new("在 Windows 设置中选择…", "Choose in Windows Settings…");
-    pub const STORE: Text = Text::new("打开插件商店", "Open Plug-in Store");
+    pub const STORE: Text = Text::new("打开扩展商店", "Open Extension Store");
     pub const DEFAULT_YES: Text = Text::new("已设好：FinalTools。", "FinalTools is the default.");
     pub const DEFAULT_NO: Text = Text::new("未设置：现在由其他程序截图。设好后，系统的截图按键和按钮会打开 FinalTools。", "Another app is the default. If you choose FinalTools, the Windows screenshot keys and buttons open it.");
     pub const NOT_REGISTERED: Text = Text::new("这份 FinalTools 不是用安装程序安装的，Windows 的列表里没有它。", "This copy of FinalTools wasn’t installed with the installer, so it isn’t in the Windows list.");

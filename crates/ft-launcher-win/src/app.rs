@@ -2095,7 +2095,7 @@ fn run_tool(ticket: u64, tool: Tool) {
         // 04-preferences' REQ-401 way 1: the window opens, or the open one comes forward; the start's answer
         // completes the ticket, as window info's does. A command hotkey pressed with another window in front opens it
         // through the entry with no foreground precondition, the tray's (C2).
-        // 08-plugins' 我的插件 is a page of it.
+        // 08-plugins' 我的扩展 is a page of it.
         Tool::Settings | Tool::MyPlugins => {
             let page = (tool == Tool::MyPlugins).then_some(settings::PageId::PluginsInstalled);
             retry_unavailable("settings opened");

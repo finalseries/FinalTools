@@ -149,7 +149,7 @@ pub(super) struct Plugins {
 }
 
 fn count(n: usize) -> String {
-    trf!(zh: ("{n} 个插件"), en: ("{}", ft_common::lang::count(n as u64, "plug-in", "plug-ins")))
+    trf!(zh: ("{n} 个扩展"), en: ("{}", ft_common::lang::count(n as u64, "extension", "extensions")))
 }
 
 fn share(here: u64, all: u64) -> Option<f32> {
@@ -469,7 +469,7 @@ fn plugins_say(done: &[(String, Version)]) -> Option<String> {
     Some(match done {
         [] => return None,
         [(name, v)] => trf!("「{name}」已更新到 {v}", "“{name}” updated to {v}"),
-        all => trf!("已更新 {} 个插件", "{} plug-ins updated", all.len()),
+        all => trf!("已更新 {} 个扩展", "{} extensions updated", all.len()),
     })
 }
 
@@ -706,11 +706,11 @@ mod tests {
     fn the_bar_offers_what_there_is_and_says_when_it_restarts() {
         assert_eq!(mark_of(None, 0, None, false, 0), None);
         assert_eq!(mark_of(program(9), 0, None, false, 0), offer("更新并重启", "0.14.0"));
-        assert_eq!(mark_of(None, 2, None, false, 0), offer("更新", "2 个插件"));
-        assert_eq!(mark_of(program(9), 1, None, false, 0), offer("更新并重启", "0.14.0 + 1 个插件"));
+        assert_eq!(mark_of(None, 2, None, false, 0), offer("更新", "2 个扩展"));
+        assert_eq!(mark_of(program(9), 1, None, false, 0), offer("更新并重启", "0.14.0 + 1 个扩展"));
         assert_eq!(mark_of(Some(Program::Checking), 2, None, false, 0), None, "it may find one of the program");
         let half = Some(Plugins { count: 2, here: 1, all: 2 });
-        assert_eq!(mark_of(Some(Program::Checking), 0, half, true, 0), under("更新 2 个插件", Some(0.5)), "what is under way stays");
+        assert_eq!(mark_of(Some(Program::Checking), 0, half, true, 0), under("更新 2 个扩展", Some(0.5)), "what is under way stays");
     }
 
     fn echo() -> Vec<(String, Version)> {
@@ -748,7 +748,7 @@ mod tests {
     fn trying_again_is_for_what_the_first_press_named() {
         play(Some(Played { now: program(9), then: Some(Program::Restarting), ..Played::default() }));
         names(None, &echo());
-        FAILURE.with(|f| *f.borrow_mut() = Some(("下载插件包失败。".into(), Instant::now())));
+        FAILURE.with(|f| *f.borrow_mut() = Some(("下载扩展包失败。".into(), Instant::now())));
         assert!(matches!(shows(true, Instant::now()), (Some(Renewal::Failed { verb: None, .. }), 0)), "the plug-ins failed, and are not there any more");
         pressed(asks());
         assert_eq!((play(None).unwrap().installs, ASKED.get()), (0, None), "no restart was asked for");
@@ -808,27 +808,27 @@ mod tests {
     #[test]
     fn a_ring_that_is_gone_from_the_bar_leaves_nothing_to_the_next() {
         let start = Instant::now();
-        let whole = |ms| filled(under("更新 2 个插件", Some(1.0)).unwrap(), start + Duration::from_millis(ms));
+        let whole = |ms| filled(under("更新 2 个扩展", Some(1.0)).unwrap(), start + Duration::from_millis(ms));
         whole(0);
-        assert_eq!(whole(500), under("更新 2 个插件", Some(1.0)).unwrap());
+        assert_eq!(whole(500), under("更新 2 个扩展", Some(1.0)).unwrap());
         assert_eq!(shows(true, start + Duration::from_millis(510)), (None, 0));
-        assert_eq!(whole(520), under("更新 2 个插件", Some(0.0)).unwrap());
-        assert_eq!(whole(900), under("更新 2 个插件", Some(1.0)).unwrap());
+        assert_eq!(whole(520), under("更新 2 个扩展", Some(0.0)).unwrap());
+        assert_eq!(whole(900), under("更新 2 个扩展", Some(1.0)).unwrap());
         program_moved();
-        assert_eq!(whole(910), under("更新 2 个插件", Some(0.0)).unwrap(), "also where the window was not up when it ended");
+        assert_eq!(whole(910), under("更新 2 个扩展", Some(0.0)).unwrap(), "also where the window was not up when it ended");
         ring_gone();
     }
 
     #[test]
     fn one_ring_fills_over_the_plug_ins_and_the_program() {
         let half = Some(Plugins { count: 2, here: 50, all: 100 });
-        assert_eq!(mark_of(None, 0, half, true, 0), under("更新 2 个插件", Some(0.5)));
-        assert_eq!(mark_of(program(300), 0, half, true, 0), under("更新 2 个插件", Some(0.125)), "the program is still to come");
+        assert_eq!(mark_of(None, 0, half, true, 0), under("更新 2 个扩展", Some(0.5)));
+        assert_eq!(mark_of(program(300), 0, half, true, 0), under("更新 2 个扩展", Some(0.125)), "the program is still to come");
         let whole = Some(Program::Offer { version: "0.14.0".into(), here: 300, all: 300 });
-        assert_eq!(mark_of(whole, 0, half, true, 0), under("更新 2 个插件", Some(0.875)), "it came while the plug-ins do");
+        assert_eq!(mark_of(whole, 0, half, true, 0), under("更新 2 个扩展", Some(0.875)), "it came while the extensions do");
         let comes = Some(Program::Offer { version: "0.14.0".into(), here: 250, all: 300 });
-        assert_eq!(mark_of(comes, 0, half, true, 0), under("更新 2 个插件", Some(0.75)), "as much of it as has come unasked");
-        assert_eq!(mark_of(program(300), 0, half, false, 0), under("更新 2 个插件", Some(0.5)), "pressed on the page, or its file was here before: it does not count");
+        assert_eq!(mark_of(comes, 0, half, true, 0), under("更新 2 个扩展", Some(0.75)), "as much of it as has come unasked");
+        assert_eq!(mark_of(program(300), 0, half, false, 0), under("更新 2 个扩展", Some(0.5)), "pressed on the page, or its file was here before: it does not count");
         let fetching = |here| Some(Program::Fetching { here, all: 300 });
         assert_eq!(mark_of(fetching(0), 1, None, false, 100), under("下载更新", Some(0.25)), "it goes on from there");
         assert_eq!(mark_of(fetching(300), 1, None, false, 100), under("下载更新", Some(1.0)));
@@ -843,11 +843,11 @@ mod tests {
             Renewal::Under { part, .. } => part.unwrap(),
             other => panic!("{other:?}"),
         };
-        let shows = |to: f32, ms| part(filled(under("更新 2 个插件", Some(to)).unwrap(), at(ms)));
+        let shows = |to: f32, ms| part(filled(under("更新 2 个扩展", Some(to)).unwrap(), at(ms)));
         assert_eq!(shows(1.0, 0), 0.0, "also where all of it is here at once");
         assert!((shows(1.0, 175) - 0.5).abs() < 0.01);
         assert!((shows(0.2, 180) - 0.5).abs() < 0.01, "not back");
-        came("已更新 2 个插件".into());
+        came("已更新 2 个扩展".into());
         assert_eq!(still_fills(false, at(200)), None, "nobody looks");
         assert!(part(still_fills(true, at(200)).unwrap()) < 1.0, "first the ring");
         assert_eq!(still_fills(true, at(900)), None);
@@ -875,7 +875,7 @@ mod tests {
         let v = |s: &str| Version::parse(s).unwrap();
         assert_eq!(plugins_say(&[]), None);
         assert_eq!(plugins_say(&[("Echo".into(), v("0.2.0"))]).as_deref(), Some("「Echo」已更新到 0.2.0"));
-        assert_eq!(plugins_say(&[("Echo".into(), v("0.2.0")), ("Unit".into(), v("1.0.0"))]).as_deref(), Some("已更新 2 个插件"));
+        assert_eq!(plugins_say(&[("Echo".into(), v("0.2.0")), ("Unit".into(), v("1.0.0"))]).as_deref(), Some("已更新 2 个扩展"));
     }
 
     #[test]
@@ -921,7 +921,7 @@ mod tests {
         plugin_came_unasked("echo", "Echo", v("0.2.0"));
         assert!(at(0).is_some() && at(900).is_some(), "gone before it was read");
         plugin_came_unasked("unit", "Unit", v("1.0.0"));
-        assert_eq!(at(60_000).as_deref(), Some("已自动更新到 0.15.0 + 2 个插件"));
+        assert_eq!(at(60_000).as_deref(), Some("已自动更新到 0.15.0 + 2 个扩展"));
         assert!((1..=5).all(|k| at(60_000 + k * 400).is_some()), "read, and gone before its time");
         plugin_came_unasked("unit", "Unit", v("1.1.0"));
         assert_eq!(at(120_000).as_deref(), Some("「Unit」已自动更新到 1.1.0"));
@@ -935,12 +935,12 @@ mod tests {
         plugin_came_unasked("echo", "Echo", v("0.3.0"));
         assert_eq!(says(|_, _| true).as_deref(), Some("「Echo」已自动更新到 0.3.0"), "the later one");
         plugin_came_unasked("unit", "Unit", v("1.0.0"));
-        assert_eq!(says(|_, _| true).as_deref(), Some("已自动更新 2 个插件"));
+        assert_eq!(says(|_, _| true).as_deref(), Some("已自动更新 2 个扩展"));
         program_came_unasked("0.15.0");
-        assert_eq!(says(|_, _| true).as_deref(), Some("已自动更新到 0.15.0 + 2 个插件"));
+        assert_eq!(says(|_, _| true).as_deref(), Some("已自动更新到 0.15.0 + 2 个扩展"));
         let en = ft_common::lang::with(ft_common::lang::Lang::En, || says(|_, _| true));
-        assert_eq!(en.as_deref(), Some("Updated automatically to 0.15.0 + 2 plug-ins"));
-        assert_eq!(says(|_, _| false).as_deref(), Some("已自动更新到 0.15.0"), "the plug-ins are gone, or were updated again by hand");
+        assert_eq!(en.as_deref(), Some("Updated automatically to 0.15.0 + 2 extensions"));
+        assert_eq!(says(|_, _| false).as_deref(), Some("已自动更新到 0.15.0"), "the extensions are gone, or were updated again by hand");
     }
 
     #[test]

@@ -166,7 +166,7 @@ pub const LABELS: [Text; 7] = [
 ];
 
 /// 04's REQ-439: said where the notes' setting is.
-const NOTES_ARE_FILES: Text = Text::new("笔记以普通文件保存在本机的数据目录，没有另外加密：能以这个 Windows 用户身份读取文件的程序，包括已安装的插件，都能读到。", "Notes are stored as regular files in the data folder on this PC and aren’t encrypted separately. Any app that can read files as this Windows user, including installed plug-ins, can read them.");
+const NOTES_ARE_FILES: Text = Text::new("笔记以普通文件保存在本机的数据目录，没有另外加密：能以这个 Windows 用户身份读取文件的程序，包括已安装的扩展，都能读到。", "Notes are stored as regular files in the data folder on this PC and aren’t encrypted separately. Any app that can read files as this Windows user, including installed extensions, can read them.");
 
 pub fn items(now: &Settings, out: &mut Vec<Item>) {
     let positions: Vec<&str> = POSITIONS.iter().map(|p| position_label(*p)).collect();

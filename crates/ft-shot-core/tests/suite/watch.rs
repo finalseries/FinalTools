@@ -59,7 +59,7 @@ fn missed_startup_deadlines_trip_the_breaker_even_if_the_host_ticks_late() {
         assert_eq!(m.handle(deadline + 1, Exited), expected);
     }
     assert_eq!(m.status(), Status::Paused);
-    assert_eq!(N::StartupFailed.text(), "截图插件启动失败");
+    assert_eq!(N::StartupFailed.text(), "截图扩展启动失败");
 }
 
 #[test]

@@ -5,7 +5,7 @@
 
 # FinalTools
 
-**A native Windows utility in Rust: app launcher, clipboard history, screenshots and plug-ins, each one shortcut or a few letters away.**
+**A native Windows utility in Rust: app launcher, clipboard history, screenshots and extensions, each one shortcut or a few letters away.**
 
 [Download][latest] · [Features][features] · [Updates and privacy][privacy] · [Report a bug][issues]
 
@@ -43,9 +43,9 @@
 | Clipboard history | Keeps copied text, pictures and files, with search, pinning and a preview; skips what an app marks as private | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> |
 | Screenshots | Captures a region, a window or a detected box, with arrows, text, mosaic, blur and editable layers; or a long picture of a page while you scroll it | <kbd>Ctrl</kbd>+<kbd>1</kbd>, or type `Screenshot` in the launcher |
 | Pins and text recognition | Pins a picture on top of the screen, and reads text with the recognition built into Windows | From the screenshot toolbar |
-| Plug-ins | Adds small tools from a reviewed, signed store. A plug-in is a program that runs as you and can reach your files, your network and your other programs, so install only the ones you trust | Plug-ins → Store in the Management Center |
+| Extensions | Adds small tools from a reviewed, signed store. An extension is a program that runs as you and can reach your files, your network and your other programs, so install only the ones you trust | Extensions → Store in the Management Center |
 
-Click the logo in the launcher to open the Management Center; the gear at its bottom left opens the settings. Every shortcut can be changed there: the launcher and clipboard history ones under Settings → Shortcuts, the screenshot one under Settings → Screenshots & Pins, and those of single commands in the Management Center under Command Shortcuts. It is <kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> instead of <kbd>Ctrl</kbd>+<kbd>1</kbd> while FinalTools is the default screenshot app in Windows.
+Click the logo in the launcher to open the Management Center; the gear at its bottom left opens the settings. Every shortcut can be changed there: the launcher and clipboard history ones under Settings → Shortcuts, the screenshot one under Settings → Screenshots & Pins, and those of single commands in the Management Center under Apps & Actions. It is <kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> instead of <kbd>Ctrl</kbd>+<kbd>1</kbd> while FinalTools is the default screenshot app in Windows.
 The interface is in English and Simplified Chinese. It follows the language of Windows; you can choose another in the installer or under Settings → General. Menu names in this README are those of the English interface.
 The windows follow the system's light, dark and high-contrast themes.
 
@@ -55,7 +55,7 @@ The windows follow the system's light, dark and high-contrast themes.
 Requires Windows 10 or 11, 64-bit (x64). No administrator rights are needed.
 
 1. Download `FinalTools-<version>-Setup.exe` from the [latest release][latest] and run it.
-2. Choose the language and the plug-ins to install with it, and check the shortcuts and the default screenshot app in Windows; you can skip all of it.
+2. Choose the language and the extensions to install with it, and check the shortcuts and the default screenshot app in Windows; you can skip all of it.
 3. Choose **Open FinalTools**. Press <kbd>Alt</kbd>+<kbd>Space</kbd> and type the name of an app.
 
 > [!WARNING]
@@ -66,7 +66,7 @@ Requires Windows 10 or 11, 64-bit (x64). No administrator rights are needed.
 
 - Silent install: `FinalTools-<version>-Setup.exe /VERYSILENT /NORESTART`
 - Program: `%LOCALAPPDATA%\Programs\FinalTools`, for the current user only
-- Settings, history and plug-ins: `%LOCALAPPDATA%\FinalTools\launcher`
+- Settings, history and extensions: `%LOCALAPPDATA%\FinalTools\launcher`
 - Uninstall from Apps & features. It asks whether to keep your data, and keeps it by default.
 
 </details>
@@ -78,14 +78,14 @@ FinalTools works in full without an account. By itself it goes online in two pla
 | Connection | When | Switch (on by default) |
 | --- | --- | --- |
 | Updates, from this repository's releases | At start and every hour | Automatically check for updates |
-| Plug-in store, from [FinalTools-plugins][plugins] | Only when you open the store, refresh it, or check for, install or update a plug-in; at a start, for plug-ins you chose in the installer; and, while a plug-in from the store is installed and Automatically update plug-ins is on, after a start and every hour | Allow connections to the Plug-in Store |
+| Extension store, from [FinalTools-plugins][plugins] | Only when you open the Management Center, which starts on the store, or go to the store or your extensions there; when you refresh the store, or check for, install or update an extension; at a start, for extensions you chose in the installer; and, while an extension from the store is installed and Automatically update extensions is on, after a start and every hour | Allow connections to the Extension Store |
 
-If you choose to sign in, FinalTools also connects to yohaneowo.com. You sign in and allow it in your browser; the program never sees a password. It sends this computer's name, so you can tell which sign-in you are allowing, and reads your name and picture, again now and then when you open the window. Your settings, history and plug-ins stay on this computer. A plug-in that sends files with your account has to ask you first: it gets a pass that ends within an hour, never your sign-in, name or picture, and you can remove its access on the Account page. The files you send with it go to yohaneowo.com. The sign-in is kept encrypted for your Windows account until you sign out, here or in the site's account settings.
+If you choose to sign in, FinalTools also connects to yohaneowo.com. You sign in and allow it in your browser; the program never sees a password. It sends this computer's name, so you can tell which sign-in you are allowing, and reads your name and picture, again now and then when you open the window. Your settings, history and extensions stay on this computer. An extension that sends files with your account has to ask you first: it gets a pass that ends within an hour, never your sign-in, name or picture, and you can remove its access on the Account page. The files you send with it go to yohaneowo.com. The sign-in is kept encrypted for your Windows account until you sign out, here or in the site's account settings.
 
-A plug-in you install is a program of its own and can connect wherever it wants. One made to run in the background starts with FinalTools; you can turn that off, or end it, under Plug-ins → Installed.
+An extension you install is a program of its own and can connect wherever it wants. One made to run in the background starts with FinalTools; you can turn that off, or end it, under Extensions → My Extensions.
 
 An installed copy downloads a new version in the background and verifies it against a signed manifest. It installs when the computer has been idle for five minutes with no FinalTools window open, or when you exit.
-To decide yourself, turn off "Automatically install updates (when idle or when you quit)" and use "Restart to Update" under Settings → About, or the update button at the bottom left of the search window. That button also updates your plug-ins. The full rules are in the [update design][update-design] and the [store design][store-design].
+To decide yourself, turn off "Automatically install updates (when idle or when you quit)" and use "Restart to Update" under Settings → About, or the update button at the bottom left of the search window. That button also updates your extensions. The full rules are in the [update design][update-design] and the [store design][store-design].
 
 ## Build from source
 

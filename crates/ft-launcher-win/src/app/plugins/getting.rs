@@ -115,7 +115,7 @@ pub(super) fn came(id: &str, result: Result<Box<Package>, String>) {
     });
 }
 
-/// 允许连接插件商店 was turned off, or the program ends: those on their way stop, and the others are not begun.
+/// 允许连接扩展商店 was turned off, or the program ends: those on their way stop, and the others are not begun.
 pub(super) fn stop(l: &mut Live) {
     l.getting.iter().for_each(|g| g.stop.store(true, Ordering::SeqCst));
     let waiting: Vec<String> = l.getting.iter().filter(|g| !g.begun).map(|g| g.entry.id.clone()).collect();
@@ -242,7 +242,7 @@ mod tests {
         over(&data);
     }
 
-    /// 允许连接插件商店 turned off: those on their way bring nothing, and those that wait are not asked for.
+    /// 允许连接扩展商店 turned off: those on their way bring nothing, and those that wait are not asked for.
     #[test]
     fn the_store_turned_off_stops_them_all() {
         let (data, server) = listing("getting-off", AT_ONCE + 1);

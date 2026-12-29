@@ -33,7 +33,7 @@ pub mod text {
 
     pub const SIGNED_OUT: Text = Text::new("未登录", "Not Signed In");
     pub const LOCAL: Text = Text::new("本机使用", "On This PC");
-    pub const NOTE: Text = Text::new("用 yohaneowo.com 的账号登录，这里会显示你的名称和头像，插件经你允许后可以用它发文件。其他功能不登录也能使用。", "Sign in with a yohaneowo.com account to show your name and picture here. With your permission, plug-ins can use it to send files. Everything else works without signing in.");
+    pub const NOTE: Text = Text::new("用 yohaneowo.com 的账号登录，这里会显示你的名称和头像，扩展经你允许后可以用它发文件。其他功能不登录也能使用。", "Sign in with a yohaneowo.com account to show your name and picture here. With your permission, extensions can use it to send files. Everything else works without signing in.");
     pub const SIGN_IN: Text = Text::new("用浏览器登录", "Sign In with Browser");
     pub const IN_BROWSER: Text = Text::new("请在浏览器里继续", "Continue in Your Browser");
     pub const WAITING: Text = Text::new("等待允许", "Waiting for Approval");
@@ -41,13 +41,13 @@ pub mod text {
     pub const PAGE_AGAIN: Text = Text::new("重新打开网页", "Reopen Page");
     pub const CANCEL: Text = Text::new("取消", "Cancel");
     pub const SIGNED_IN: Text = Text::new("已登录", "Signed In");
-    pub const SCOPE: Text = Text::new("已用 yohaneowo.com 账号登录。FinalTools 读取你的名称和头像，并让你允许的插件用这个账号发文件；设置、剪贴板记录和插件都留在这台电脑。", "Signed in with your yohaneowo.com account. FinalTools reads your name and picture, and lets the plug-ins you allow send files with this account. Your settings, clipboard history, and plug-ins stay on this PC.");
+    pub const SCOPE: Text = Text::new("已用 yohaneowo.com 账号登录。FinalTools 读取你的名称和头像，并让你允许的扩展用这个账号发文件；设置、剪贴板记录和扩展都留在这台电脑。", "Signed in with your yohaneowo.com account. FinalTools reads your name and picture, and lets the extensions you allow send files with this account. Your settings, clipboard history, and extensions stay on this PC.");
     pub const SITE_SETTINGS: Text = Text::new("管理账号", "Manage Account");
     pub const SIGN_OUT: Text = Text::new("退出登录", "Sign Out");
-    pub const ALLOWED: Text = Text::new("可以使用账号的插件", "Plug-ins That Can Use Your Account");
+    pub const ALLOWED: Text = Text::new("可以使用账号的扩展", "Extensions That Can Use Your Account");
     pub const MAY_SEND: Text = Text::new("可以用这个账号发文件，查看和删除发过的文件", "Can send files with this account, and view and delete files sent with it");
     pub const TAKE_BACK: Text = Text::new("收回", "Remove");
-    pub const ALLOWED_NOTE: Text = Text::new("收回以后，插件再用账号时会重新询问你。已经在发的文件最迟一小时后停止。", "After you remove a plug-in, it has to ask you again before it uses your account. Files it’s already sending stop within an hour.");
+    pub const ALLOWED_NOTE: Text = Text::new("收回以后，扩展再用账号时会重新询问你。已经在发的文件最迟一小时后停止。", "After you remove an extension, it has to ask you again before it uses your account. Files it’s already sending stop within an hour.");
     pub const OFFLINE: Text = Text::new("连接不到 yohaneowo.com，请检查网络后再试。", "Couldn’t connect to yohaneowo.com. Check your network connection and try again.");
     pub const SITE_FAILED: Text = Text::new("yohaneowo.com 暂时无法登录，请稍后再试。", "You can’t sign in to yohaneowo.com right now. Try again later.");
     pub const DENIED: Text = Text::new("你在浏览器里选择了不允许，没有登录。", "You didn’t allow the sign-in in your browser, so you’re not signed in.");

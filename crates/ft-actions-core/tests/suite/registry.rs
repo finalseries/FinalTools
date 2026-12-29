@@ -21,7 +21,7 @@ const NAMES: [(Named, &str, Words, Words, Words); 16] = [
     (Named::NoSummonAdd, "加入不呼出名单", &["加入不呼出名单"], &["Add to Do-Not-Summon List"], &["加入不呼出名單"]),
     (Named::Notes, "笔记", &["笔记", "备忘录"], &["Notes"], &["筆記", "備忘錄"]),
     (Named::NewNote, "新建笔记", &["新建笔记"], &["New Note"], &["新增筆記"]),
-    (Named::MyPlugins, "我的插件", &["我的插件", "插件", "扩展"], &["My Plug-ins", "Plugin", "Extension", "Add-on"], &["外掛", "擴充功能"]),
+    (Named::MyPlugins, "我的扩展", &["我的扩展", "我的插件", "插件", "扩展"], &["My Extensions", "My Plug-ins", "Plugin", "Extension", "Add-on"], &["外掛", "擴充功能"]),
     (Named::Quit, "退出 FinalTools", &["退出", "退出 FinalTools"], &["Quit", "Exit"], &["退出"]),
     (Named::Settings, "FinalTools 设置", &["设置", "偏好设置"], &["Settings", "Preferences"], &["設定", "偏好設定", "設置", "偏好設置"]),
 ];
