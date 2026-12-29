@@ -1091,7 +1091,6 @@ mod store {
             keywords: made.keywords.iter().map(|k| (*k).to_string()).collect(),
             custom_keywords: false,
             enabled: Some(true),
-            panel: true,
             background: made.id == "roon",
             stays: made.id == "roon",
             in_row: None,
