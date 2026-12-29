@@ -5690,6 +5690,22 @@ mod panel_tests {
         gone(&data);
     }
 
+    /// 打开 is offered for one that opens a window of its own as for one with a panel.
+    #[test]
+    fn one_with_its_own_window_is_opened_from_the_centre_too() {
+        let data = temp_dir("native-own-window");
+        install(&data, "own");
+        let file = data.join("plugins").join("own").join("plugin.json");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        manifest["panel"] = false.into();
+        std::fs::write(&file, manifest.to_string()).unwrap();
+        assert!(!Installed::scan(&data, Limits::default()).plugins()[0].opens_panel());
+        store_over(&data);
+        assert_eq!(with_live(|l| installed_now(l).0.iter().map(|p| (p.id.clone(), p.opens())).collect::<Vec<_>>()).unwrap(), [("own".to_string(), true)]);
+        LIVE.with(|l| *l.borrow_mut() = None);
+        gone(&data);
+    }
+
     /// A folder put there by hand is shown and not started, until the person allows it; the answer is kept.
     #[test]
     fn a_folder_put_there_by_hand_is_started_once_the_person_allows_it() {
@@ -9256,7 +9272,6 @@ fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
                     keywords: s.keywords.clone().unwrap_or_else(|| p.keywords.clone()),
                     custom_keywords: s.keywords.is_some(),
                     enabled: l.disabled.as_ref().map(|d| !d.contains(&f.id)),
-                    panel: p.opens_panel(),
                     background: p.background,
                     stays: l.record.in_background(&f.id, f.mark.as_deref()),
                     in_row: (p.gauges || p.strip).then(|| l.record.in_input_row(&f.id, f.mark.as_deref())),
