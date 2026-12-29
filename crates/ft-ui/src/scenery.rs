@@ -174,9 +174,10 @@ pub(crate) struct Around {
     pub(crate) by: f32,
 }
 
-/// A window's ground with what `of` the theme's lies on it, to be the window's first child.
+/// A window's ground with what `of` the theme's lies on it, to be the window's first child. Where the theme has no
+/// background for the window, the ground is the one it has without a theme (REQ-444).
 pub(crate) fn ground(t: &Theme, of: impl Fn(&Decor) -> Option<&Scenery>, around: Around, cx: &App) -> Div {
-    let Some(scenery) = cx.try_global::<Decor>().and_then(of).filter(|s| t.veil == Some(s.veil)).cloned() else {
+    let Some(scenery) = cx.try_global::<Decor>().and_then(of).filter(|s| t.veil == Some(s.veil) && s.pictures().next().is_some()).cloned() else {
         return glass::ground(t);
     };
     let draw = move |bounds: Bounds<Pixels>, (): (), window: &mut Window, _: &mut App| {
@@ -198,8 +199,8 @@ pub(crate) fn ground(t: &Theme, of: impl Fn(&Decor) -> Option<&Scenery>, around:
             }
         }
     };
-    let whole = || div().absolute().top_0().left_0().size_full();
-    whole().bg(t.ground).child(canvas(|_, _, _| (), draw).absolute().top_0().left_0().size_full())
+    let under = if scenery.background.is_some() { div().absolute().top_0().left_0().size_full().bg(t.ground) } else { glass::ground(t) };
+    under.child(canvas(|_, _, _| (), draw).absolute().top_0().left_0().size_full())
 }
 
 /// Where a picture of `of` pixels lies to cover `boxed`, taken as `high` high, with its proportions kept: in the middle
