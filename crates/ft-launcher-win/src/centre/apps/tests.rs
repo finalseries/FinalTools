@@ -114,7 +114,7 @@ fn one_press_installs_signs_in_and_connects() {
         event(&Event::Press(ids::LIST, 1));
         let (title, said, buttons) = over_it().unwrap();
         assert_eq!((title, buttons), (text::ask("mail tool"), vec![ids::CLOSE, ids::JOIN]));
-        assert!(said.contains(&text::steps(&["安装插件", "打开浏览器登录 Composio", "在网页上同意授权"])) && said.contains(text::SCOPE.s()) && said.contains(store::TRUST.s()), "{said}");
+        assert!(said.contains(&text::steps(&["安装扩展", "打开浏览器登录 Composio", "在网页上同意授权"])) && said.contains(text::SCOPE.s()) && said.contains(store::TRUST.s()), "{said}");
         click(ids::JOIN);
         assert_eq!(over_it(), None);
         assert_eq!(rows()[1], ("mail tool".into(), text::INSTALLING.into(), text::DOING.into()));
@@ -216,7 +216,7 @@ fn a_service_without_its_plugin_can_be_disconnected() {
         event(&Event::Press(ids::LIST, 1));
         let (_, said, buttons) = over_it().unwrap();
         assert_eq!(buttons, [ids::PART, ids::CLOSE, ids::JOIN]);
-        assert!(said.contains(&text::steps(&["安装插件"])) && !said.contains(text::SCOPE.s()));
+        assert!(said.contains(&text::steps(&["安装扩展"])) && !said.contains(text::SCOPE.s()));
     });
 }
 
@@ -315,6 +315,6 @@ fn steps_and_names_read_as_a_sentence_in_either_language() {
         assert!(text::unsure(&names).contains(" disconnected: Gmail, Slack. "));
         assert!(text::sign_out_about(&names).contains(": Gmail, Slack. ") && text::forget_about(&names).contains(" Gmail, Slack will "));
     });
-    assert_eq!(text::steps(&["安装插件", "同意授权"]), "接下来会安装插件，然后同意授权。");
+    assert_eq!(text::steps(&["安装扩展", "同意授权"]), "接下来会安装扩展，然后同意授权。");
     assert_eq!(with(Lang::En, || text::steps(&["install the plug-in", "open the browser"])), "You’ll install the plug-in, then open the browser.");
 }

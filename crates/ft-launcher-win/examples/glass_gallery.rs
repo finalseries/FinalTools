@@ -10,7 +10,7 @@
 //! than stripes: `crumble`, `dust`, `count` or `fuse`.
 //! `renewal` is the input window while an update goes in: the offer, how far it is, and what says that it is in, one after
 //! the other (`RENEWAL` tells when); `renewal=plugins` is the same for plug-ins alone.
-//! `store` is the program's own pages of the plug-ins over a made-up store, to be clicked, 我的插件 first; `small` gives them
+//! `store` is the program's own pages of the plug-ins over a made-up store, to be clicked, 我的扩展 first; `small` gives them
 //! the smallest window, `pictures=<folder>` their pictures (`<id>.png`, `<id>-1.png`) and texts (`<id>.json`), and `shop`, `open=<plug-in>`,
 //! `choose=<plug-in>`, `press=<row>`, `shot=<n>`, `search=<text>`, `done=<plug-in>`, `failed=<plug-in>` or
 //! `busy=<plug-in>` how they start; a plug-in is told by its id or its place in the list, from 0.
@@ -315,16 +315,16 @@ impl input::InputHost for Renewed {
         let [plugins, file, restart, end, fails] = if self.2 { [RENEWAL[0], RENEWAL[1], RENEWAL[1], RENEWAL[1], RENEWAL[4]] } else { RENEWAL };
         let mut scene = self.0.scene(a, b, c);
         scene.footer.renewal = Some(if at < plugins {
-            let (verb, what) = if self.2 { (text::UPDATE, "2 个插件") } else { (text::UPDATE_RESTARTS, "0.14.0 + 2 个插件") };
+            let (verb, what) = if self.2 { (text::UPDATE, "2 个扩展") } else { (text::UPDATE_RESTARTS, "0.14.0 + 2 个扩展") };
             Offer { verb: verb.to_string(), what: what.into(), restarts: !self.2 }
         } else if at < restart {
             let part = Some((at - plugins) / (restart - plugins));
-            Under { says: if at < file { "更新 2 个插件".into() } else { text::FETCHING.to_string() }, part }
+            Under { says: if at < file { "更新 2 个扩展".into() } else { text::FETCHING.to_string() }, part }
         } else if at < end {
             Under { says: text::RESTARTING.to_string(), part: None }
         } else if at < fails {
             scene.fresh = Some(at - end).filter(|at| *at < footer::TELLS);
-            Done { says: if self.2 { "已更新 2 个插件".into() } else { text::updated_to("0.14.0") }, at: at - end }
+            Done { says: if self.2 { "已更新 2 个扩展".into() } else { text::updated_to("0.14.0") }, at: at - end }
         } else {
             Failed { says: text::FAILED.to_string(), verb: Some(text::AGAIN.to_string()), why: "下载失败，请检查网络后重试。".into() }
         });
@@ -636,7 +636,7 @@ fn parts(page: bool) -> PanelScene {
             toggle("later", "以后不再提醒", false, true, true),
         ]
     };
-    let text = "# 今天的天气\n**多云**，*傍晚有雨*，出门带伞。详细的在 [天气网站](https://example.com/weather)。\n\n## 注意\n- 气温 `18 °C` 到 `24 °C`\n  - 早晚温差大，多带一件外套，尤其是要在外面待到晚上的时候\n1. 先看地铁有没有停运\n2. 再决定几点走\n\n> 数据每小时更新一次。\n\n```\ncurl https://example.com/weather?city=上海\n```\n---\n### 来源\n由插件整理。";
+    let text = "# 今天的天气\n**多云**，*傍晚有雨*，出门带伞。详细的在 [天气网站](https://example.com/weather)。\n\n## 注意\n- 气温 `18 °C` 到 `24 °C`\n  - 早晚温差大，多带一件外套，尤其是要在外面待到晚上的时候\n1. 先看地铁有没有停运\n2. 再决定几点走\n\n> 数据每小时更新一次。\n\n```\ncurl https://example.com/weather?city=上海\n```\n---\n### 来源\n由扩展整理。";
     let mut children = if page {
         vec![node("text", Kind::Document { text: text.into() })]
     } else {
@@ -907,17 +907,17 @@ impl centre::CentreHost for Centre {
             nav: if self.1 {
                 vec![
                     group(
+                        "扩展",
+                        vec![
+                            page(PageId::PluginStore.key(), '\u{E719}', "商店"),
+                            page(PageId::PluginsInstalled.key(), '\u{EA86}', "我的扩展"),
+                        ],
+                    ),
+                    group(
                         "搜索",
                         vec![
                             page(1, '\u{E71D}', "应用与动作"),
                             page(3, '\u{E774}', "搜索引擎"),
-                        ],
-                    ),
-                    group(
-                        "插件",
-                        vec![
-                            page(PageId::PluginsInstalled.key(), '\u{EA86}', "我的插件"),
-                            page(PageId::PluginStore.key(), '\u{E719}', "商店"),
                         ],
                     ),
                 ]

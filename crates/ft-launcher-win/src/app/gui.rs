@@ -623,7 +623,7 @@ fn plugin_results() {
     }
 }
 
-/// 结束 on the 我的插件 page ([`plugins::Plugins::end_plugin`]).
+/// 结束 on the 我的扩展 page ([`plugins::Plugins::end_plugin`]).
 #[cfg_attr(test, allow(dead_code))]
 pub(super) fn end_plugin(id: &str) {
     if let Some(out) = with(|a| a.plugins.end_plugin(id)) {
@@ -1075,18 +1075,18 @@ fn plugin_items(app: bool, pinned: bool, esc: bool) -> Vec<FooterItem> {
 
 fn footer_look(item: &FooterItem) -> (u8, char, String) {
     let (group, glyph, label) = match item {
-        FooterItem::PluginSettings => (0, '\u{E713}', tr!("插件设置", "Plug-in Settings")),
+        FooterItem::PluginSettings => (0, '\u{E713}', tr!("扩展设置", "Extension Settings")),
         FooterItem::PluginApp => (0, '\u{E71B}', tr!("应用连接", "App Connection")),
         FooterItem::PluginPin { pinned: false } => (0, '\u{E718}', tr!("固定到输入窗", "Pin to Launcher")),
         FooterItem::PluginPin { pinned: true } => (0, '\u{E77A}', tr!("取消固定", "Unpin")),
         FooterItem::Settings => (1, '\u{E713}', tr!("设置", "Settings")),
-        FooterItem::Plugins => (1, '\u{EA86}', tr!("管理插件", "Manage Plug-ins")),
+        FooterItem::Plugins => (1, '\u{EA86}', tr!("管理扩展", "Manage Extensions")),
         FooterItem::Window(item) => {
             let (group, glyph, label) = window_look(item);
             return (group + 2, glyph, label);
         }
-        FooterItem::PluginClose { esc: true } => (4, '\u{E711}', tr!("关闭插件\tEsc", "Close Plug-in\tEsc")),
-        FooterItem::PluginClose { esc: false } => (4, '\u{E711}', tr!("关闭插件", "Close Plug-in")),
+        FooterItem::PluginClose { esc: true } => (4, '\u{E711}', tr!("关闭扩展\tEsc", "Close Extension\tEsc")),
+        FooterItem::PluginClose { esc: false } => (4, '\u{E711}', tr!("关闭扩展", "Close Extension")),
         FooterItem::Quit => (4, '\u{E7E8}', tr!("退出 FinalTools", "Quit FinalTools")),
     };
     (group, glyph, label.into())
@@ -1135,7 +1135,7 @@ fn footer_menu() {
     }
 }
 
-/// A click on the brand logo: the input window hides and the management centre opens on 应用与动作, as a click on a
+/// A click on the brand logo: the input window hides and the management centre opens on 我的扩展, as a click on a
 /// notice's entry opens it on 快捷键. Nothing opens while a menu, prompt or dialog of ours is up.
 fn logo_clicked() {
     if nested_loop_running(handles().hwnd) || crate::dialogs::system_dialog_open() {
@@ -1143,7 +1143,7 @@ fn logo_clicked() {
         return;
     }
     log("input window: the logo clicked");
-    open_settings_at(|h| settings::Entry::Notice { launcher: h }, Some(settings::PageId::Commands));
+    open_settings_at(|h| settings::Entry::Notice { launcher: h }, Some(settings::PageId::PluginsInstalled));
 }
 
 /// A frame that drew these is on the screen. A confirm step and the front rows are reported to the session once
@@ -1292,9 +1292,9 @@ mod tests {
     #[test]
     fn the_menu_at_the_bottom_left_has_the_settings() {
         let labels = |items: Vec<FooterItem>| items.iter().map(|i| footer_look(i).2).collect::<Vec<_>>();
-        assert_eq!(labels(launcher_items()), ["设置", "管理插件", "添加文件…", "添加文件夹…", "清空使用历史", "退出 FinalTools"]);
-        assert_eq!(labels(plugin_items(true, false, true)), ["插件设置", "应用连接", "固定到输入窗", "设置", "关闭插件\tEsc"]);
-        assert_eq!(labels(plugin_items(false, true, false)), ["插件设置", "取消固定", "设置", "关闭插件"]);
+        assert_eq!(labels(launcher_items()), ["设置", "管理扩展", "添加文件…", "添加文件夹…", "清空使用历史", "退出 FinalTools"]);
+        assert_eq!(labels(plugin_items(true, false, true)), ["扩展设置", "应用连接", "固定到输入窗", "设置", "关闭扩展\tEsc"]);
+        assert_eq!(labels(plugin_items(false, true, false)), ["扩展设置", "取消固定", "设置", "关闭扩展"]);
         for items in [launcher_items(), plugin_items(true, true, true)] {
             assert!(items.iter().map(|i| footer_look(i).0).is_sorted());
         }

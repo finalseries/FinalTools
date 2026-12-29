@@ -1,4 +1,4 @@
-//! 全部更新 on 我的插件 (`docs/08-plugins/store.md`, section 5): the updates that need no answer of the person's own. Their
+//! 全部更新 on 我的扩展 (`docs/08-plugins/store.md`, section 5): the updates that need no answer of the person's own. Their
 //! packages are fetched and checked side by side ([`Ahead`]); they are put in place one after another through the store's
 //! own path, the smallest first. One that fails holds up no other, and what came of them all is said once, at the end.
 
@@ -87,7 +87,7 @@ pub(super) struct Together {
     /// Still to be put in place, as the list had them when the button was pressed.
     left: VecDeque<Entry>,
     now: Option<Entry>,
-    /// 允许连接插件商店 was turned off: none after the one under way.
+    /// 允许连接扩展商店 was turned off: none after the one under way.
     stopped: bool,
     /// How many there were.
     of: usize,
@@ -131,7 +131,7 @@ impl Together {
         self.ahead.clone().filter(|_| self.now.as_ref() == Some(entry))
     }
 
-    /// 允许连接插件商店 was turned off, or the program ends.
+    /// 允许连接扩展商店 was turned off, or the program ends.
     pub(super) fn stop(&mut self) {
         self.stopped = true;
         self.fetch_no_more();
@@ -181,7 +181,7 @@ impl Together {
     }
 }
 
-/// What 全部更新 brings in: what 自动更新插件 would, so not a folder put there by hand, nor a version that starts to run
+/// What 全部更新 brings in: what 自动更新扩展 would, so not a folder put there by hand, nor a version that starts to run
 /// all the time.
 pub(super) fn updates(l: &Live) -> Vec<&Entry> {
     let entries = l.index.as_ref().map_or(&[][..], |i| &i.plugins);

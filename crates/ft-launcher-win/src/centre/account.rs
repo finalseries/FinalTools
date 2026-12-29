@@ -35,7 +35,7 @@ pub mod text {
     pub const PAGE_AGAIN: Text = Text::new("重新打开网页", "Reopen Page");
     pub const CANCEL: Text = Text::new("取消", "Cancel");
     pub const SIGNED_IN: Text = Text::new("已登录", "Signed In");
-    pub const SCOPE: Text = Text::new("已用 yohaneowo.com 账号登录。这个版本只读取你的名称和头像；设置、剪贴板记录和插件都留在这台电脑。", "Signed in with your yohaneowo.com account. This version only reads your name and picture. Your settings, clipboard history, and plug-ins stay on this PC.");
+    pub const SCOPE: Text = Text::new("已用 yohaneowo.com 账号登录。这个版本只读取你的名称和头像；设置、剪贴板记录和扩展都留在这台电脑。", "Signed in with your yohaneowo.com account. This version only reads your name and picture. Your settings, clipboard history, and extensions stay on this PC.");
     pub const SITE_SETTINGS: Text = Text::new("管理账号", "Manage Account");
     pub const SIGN_OUT: Text = Text::new("退出登录", "Sign Out");
     pub const OFFLINE: Text = Text::new("连接不到 yohaneowo.com，请检查网络后再试。", "Couldn’t connect to yohaneowo.com. Check your network connection and try again.");

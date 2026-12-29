@@ -70,10 +70,10 @@ mod text {
     pub const STEPS: [Text; 4] = [Text::new("欢迎", "Welcome"), Text::new("安装", "Install"), Text::new("快捷键与截图", "Shortcuts & Screenshots"), Text::new("完成", "Done")];
     pub const UPDATE: Text = Text::new("更新", "Update");
     pub const WELCOME: Text = Text::new("欢迎使用 FinalTools", "Welcome to FinalTools");
-    pub const WELCOME_TEXT: Text = Text::new("一个快捷键，打开应用、查剪贴板、截图和识别文字。选择要一起安装的插件：", "Open apps, find what you copied, take screenshots, and recognize text, all with one shortcut. Choose the plug-ins you want to install:");
+    pub const WELCOME_TEXT: Text = Text::new("一个快捷键，打开应用、查剪贴板、截图和识别文字。选择要一起安装的扩展：", "Open apps, find what you copied, take screenshots, and recognize text, all with one shortcut. Choose the extensions you want to install:");
     pub const UPDATING: Text = Text::new("更新 FinalTools", "Update FinalTools");
-    pub const UPDATING_TEXT: Text = Text::new("设置、笔记、剪贴板历史和插件都会保留。FinalTools 如果正在运行，会先正常退出，更新后再打开。", "Your settings, notes, clipboard history, and plug-ins are kept. If FinalTools is open, it quits first and reopens after the update.");
-    pub const PLUGINS_NOTE: Text = Text::new("只为当前用户安装，不需要管理员权限。插件在 FinalTools 启动后从 GitHub 下载并校验签名。", "Installs for the current user only, with no administrator rights needed. After FinalTools opens, plug-ins are downloaded from GitHub and their signatures are verified.");
+    pub const UPDATING_TEXT: Text = Text::new("设置、笔记、剪贴板历史和扩展都会保留。FinalTools 如果正在运行，会先正常退出，更新后再打开。", "Your settings, notes, clipboard history, and extensions are kept. If FinalTools is open, it quits first and reopens after the update.");
+    pub const PLUGINS_NOTE: Text = Text::new("只为当前用户安装，不需要管理员权限。扩展在 FinalTools 启动后从 GitHub 下载并校验签名。", "Installs for the current user only, with no administrator rights needed. After FinalTools opens, extensions are downloaded from GitHub and their signatures are verified.");
     pub const HERE: Text = Text::new("已安装", "Installed");
     pub const CANCEL: Text = Text::new("取消", "Cancel");
     pub const INSTALL: Text = Text::new("安装", "Install");
@@ -110,7 +110,7 @@ mod text {
     pub const SKIP: Text = Text::new("跳过", "Skip");
     pub const DONE: Text = Text::new("FinalTools 已安装好", "FinalTools Is Installed");
     pub const DONE_TEXT: Text = Text::new("随时按下这个快捷键，打开 FinalTools：", "To open FinalTools at any time, press this shortcut:");
-    pub const DONE_PLUGINS: Text = Text::new("选择的插件会在启动后自动下载并装好。", "The plug-ins you chose will be downloaded and installed after FinalTools opens.");
+    pub const DONE_PLUGINS: Text = Text::new("选择的扩展会在启动后自动下载并装好。", "The extensions you chose will be downloaded and installed after FinalTools opens.");
     pub const OPEN: Text = Text::new("打开 FinalTools", "Open FinalTools");
     pub fn not_saved(why: &str) -> String {
         trf!("选择没有保存：{why} 可以重试，或跳过，以后在设置里再改。", "Your choices couldn’t be saved: {why} Try again, or skip this and change them later in Settings.")

@@ -115,7 +115,7 @@ fn a02_the_site_itself_signs_the_person_in() {
     click(&l, SIGN_IN);
     std::fs::write(std::env::var("FT_ACCOUNT_PAGE").expect("FT_ACCOUNT_PAGE"), page_opened(&l)).unwrap();
     assert!(wait_until(Duration::from_secs(60), || setup.data.join("account.bin").exists()), "allowed\n{}", l.log_text());
-    query(&l, &setup, "signed in", |m| says(m, "已用 yohaneowo.com 账号登录。这个版本只读取你的名称和头像；设置、剪贴板记录和插件都留在这台电脑。"));
+    query(&l, &setup, "signed in", |m| says(m, "已用 yohaneowo.com 账号登录。这个版本只读取你的名称和头像；设置、剪贴板记录和扩展都留在这台电脑。"));
     std::thread::sleep(Duration::from_secs(2));
     click(&l, SIGN_OUT);
     query(&l, &setup, "signed out", |m| heading(m, "未登录"));

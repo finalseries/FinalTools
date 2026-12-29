@@ -340,7 +340,7 @@ from it; a highlighted result line is left alone. With no mark, the end of the i
 `ft_ui::footer`), under the result lines and under a plug-in's panel alike, whatever they are. It is no result line: the count of
 lines (REQ-60's 9) is what it was, and the window is 40 units higher.
 
-- At its left end the launcher's mark opens a menu over the bar: 设置, 管理插件, the window menu's items (添加文件…, 添加文件夹…,
+- At its left end the launcher's mark opens a menu over the bar: 设置, 管理扩展, the window menu's items (添加文件…, 添加文件夹…,
   清空使用历史) and 退出 FinalTools. With a panel open the plug-in's icon and name stand there instead (`08-plugins/panel.md`,
   section 2). During a confirm step a click there is the window menu's: it answers the step with no.
 - At its right end stand what Enter does with the highlighted row (打开, 执行, 搜索, 复制 or 保存) with its key, and 操作 with Ctrl+K,

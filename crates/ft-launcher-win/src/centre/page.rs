@@ -63,8 +63,9 @@ impl Side {
 /// One group of the column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
-    Commands,
+    /// 扩展: what is added to the program. The code, the files and the docs for authors call one a plug-in.
     Plugins,
+    Commands,
     /// The program in the system.
     System,
     /// How each of its functions behaves.
@@ -74,7 +75,7 @@ pub enum Section {
 
 impl Section {
     /// The column's order, top to bottom.
-    pub const ALL: [Section; 5] = [Section::Commands, Section::Plugins, Section::System, Section::Functions, Section::Upkeep];
+    pub const ALL: [Section; 5] = [Section::Plugins, Section::Commands, Section::System, Section::Functions, Section::Upkeep];
 
     pub fn side(self) -> Side {
         match self {
@@ -86,7 +87,7 @@ impl Section {
     pub fn title(self) -> &'static str {
         match self {
             Section::Commands => tr!("搜索", "Search"),
-            Section::Plugins => tr!("插件", "Plug-ins"),
+            Section::Plugins => tr!("扩展", "Extensions"),
             Section::System => tr!("系统", "System"),
             Section::Functions => tr!("功能", "Features"),
             Section::Upkeep => tr!("维护", "Maintenance"),
@@ -97,7 +98,7 @@ impl Section {
     pub fn pages(self) -> &'static [PageId] {
         match self {
             Section::Commands => &[PageId::Commands, PageId::Engines],
-            Section::Plugins => &[PageId::Apps, PageId::PluginsInstalled, PageId::PluginStore],
+            Section::Plugins => &[PageId::PluginStore, PageId::PluginsInstalled, PageId::Apps],
             Section::System => &[PageId::General, PageId::Guide, PageId::Appearance, PageId::Hotkeys, PageId::Quiet],
             Section::Functions => &[PageId::Launcher, PageId::ActionSettings, PageId::Clipboard, PageId::Screenshot],
             Section::Upkeep => &[PageId::Data, PageId::About],
@@ -128,13 +129,13 @@ pub enum PageId {
     Data,
     /// 关于 (REQ-436), on [`super::more`].
     About,
-    /// 插件 › 服务: the plug-ins that work with a service of the person's, and what they reach it through.
+    /// 扩展 › 服务: the plug-ins that work with a service of the person's, and what they reach it through.
     Apps,
-    /// 插件商店, which has the window to itself: from the column it is a step deeper, as 设置 is.
+    /// 扩展商店, which has the window to itself: from the column it is a step deeper, as 设置 is.
     PluginStore,
-    /// The store's page of one plug-in, reached from the store or from 我的插件; no column lists it.
+    /// The store's page of one plug-in, reached from the store or from 我的扩展; no column lists it.
     PluginPage,
-    /// 插件 › 我的插件: the installed plug-ins.
+    /// 扩展 › 我的扩展: the installed plug-ins.
     PluginsInstalled,
     Screenshot,
     /// 快速设置: what the installer's last step sets, to look at again.
@@ -218,7 +219,7 @@ impl PageId {
             PageId::Clipboard => vec![more::text::RECORD.s(), tr!("最大条数", "Maximum items"), tr!("保留时间", "Days to keep"), more::text::TAKE.s()],
             PageId::Screenshot => [tr!("默认截图程序", "Default screenshot app"), plugins::SHOT_SWITCH.s()].into_iter().chain(ft_shot_core::settings::Key::ALL.iter().map(|k| k.label())).collect(),
             PageId::Apps => vec![apps::text::JOIN.s(), apps::text::COMPOSIO, apps::text::PART.s()],
-            PageId::PluginStore => vec![tr!("安装插件", "Install Plug-ins"), ft_plugin_store::text::STORE_TITLE.s()],
+            PageId::PluginStore => vec![tr!("安装扩展", "Install Extensions"), ft_plugin_store::text::STORE_TITLE.s()],
             PageId::Guide => vec![hotkeys::text::SUMMON.s(), guide::text::DEFAULT.s(), guide::text::PLUGINS.s(), tr!("引导", "Guide")],
             PageId::PluginsInstalled => vec![ft_plugin_store::text::CHECK_UPDATES.s(), ft_plugin_store::text::KEYWORDS.s()],
         }
@@ -293,7 +294,7 @@ mod tests {
     #[test]
     fn every_page_is_on_one_side_under_one_group() {
         let titles = |side: Side| side.sections().map(|s| (s.title(), s.pages().iter().map(|p| p.title()).collect())).collect::<Vec<(_, Vec<_>)>>();
-        assert_eq!(titles(Side::Manage), [("搜索", vec!["应用与动作", "搜索引擎"]), ("插件", vec!["服务", "我的插件", "商店"])]);
+        assert_eq!(titles(Side::Manage), [("扩展", vec!["商店", "我的扩展", "服务"]), ("搜索", vec!["应用与动作", "搜索引擎"])]);
         assert_eq!(
             titles(Side::Settings),
             [("系统", vec!["常规", "快速设置", "外观", "快捷键", "免打扰"]), ("功能", vec!["输入窗", "动作", "剪贴板历史", "截图与贴图"]), ("维护", vec!["数据", "关于"])]

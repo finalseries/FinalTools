@@ -2186,10 +2186,10 @@ mod tests {
             let page = |key: u32, label: &str| NavPage { key, glyph: '\u{E713}', label: label.to_string(), note: String::new(), count: 0, leads: false, fold: None, selected: key == self.shown.get() };
             let mut nav = vec![
                 NavGroup { name: "设置".to_string(), pages: vec![page(0, "常规"), page(1, "外观")] },
-                NavGroup { name: "插件".to_string(), pages: vec![page(2, "商店")] },
+                NavGroup { name: "扩展".to_string(), pages: vec![page(2, "商店")] },
             ];
             if self.leaves.get() > 0 {
-                let rows = (0..self.leaves.get()).map(|r| Leaf { name: format!("插件{r}"), ..Leaf::default() }).collect();
+                let rows = (0..self.leaves.get()).map(|r| Leaf { name: format!("扩展{r}"), ..Leaf::default() }).collect();
                 nav[0].pages[1].fold = Some(Fold { id: LEAVES, open: self.unfolded.get(), rows, selected: (self.shown.get() == 1).then(|| self.leaf.get()) });
             }
             if self.long.get() {

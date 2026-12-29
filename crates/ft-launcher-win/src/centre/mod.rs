@@ -81,7 +81,7 @@ const WM_CENTRE_CHECKED: u32 = WM_APP + 30;
 const WM_CENTRE_MORE: u32 = WM_APP + 31;
 /// The window's timer while 快速设置 shows.
 const GUIDE_TIMER: usize = 0x4654_4755;
-/// The timer that has the 我的插件 page of the plug-ins look again at what runs, on while it shows.
+/// The timer that has the 我的扩展 page of the plug-ins look again at what runs, on while it shows.
 const RUNNING_TIMER: usize = 0x4654_5055;
 const RUNNING_EVERY_MS: u32 = 2000;
 
@@ -216,7 +216,7 @@ thread_local! {
     static SEARCHED: RefCell<String> = const { RefCell::new(String::new()) };
     /// Of this window and the input window, this one was in use last ([`come_back`]).
     static RETURNS: Cell<bool> = const { Cell::new(false) };
-    /// The person closed the list under 我的插件. It is open again on the next page, and for another text in the box.
+    /// The person closed the list under 我的扩展. It is open again on the next page, and for another text in the box.
     static FOLDED: Cell<bool> = const { Cell::new(false) };
     /// Counts the times this module put a text in the box: the store's box and the other pages' hold their own.
     static BOXED: Cell<u32> = const { Cell::new(0) };
@@ -606,7 +606,7 @@ fn on_told(told: Told) {
             }
         }
         Told::Ui(Event::Account) => switch_to(PageId::Account),
-        // 我的插件 pressed while it shows closes the list under it, and opens it again.
+        // 我的扩展 pressed while it shows closes the list under it, and opens it again.
         Told::Ui(Event::Page(key)) if page == PageId::PluginsInstalled && key == page.key() => FOLDED.with(|f| f.set(!f.get())),
         Told::Ui(Event::Page(key)) => {
             if let Some(id) = pages_shown().into_iter().find(|p| p.key() == key) {
@@ -645,7 +645,7 @@ fn on_told(told: Told) {
     }
 }
 
-/// The page the person went to in the column; 我的插件 shows the first plug-in the box's text found, if it found any.
+/// The page the person went to in the column; 我的扩展 shows the first plug-in the box's text found, if it found any.
 fn go_to(id: PageId) {
     let first = SEARCHED.with(|s| plugins::found(&s.borrow())).into_iter().next().filter(|_| id == PageId::PluginsInstalled);
     match first {
@@ -973,9 +973,10 @@ fn side_shown() -> Side {
     page.side().or_else(|| TRAIL.with(|t| t.borrow().last().and_then(|(p, _)| p.side()))).unwrap_or(Side::Manage)
 }
 
-/// The first page of `side` the window lists.
+/// The page `side` opens on: the first the window lists, but never the store, which is gone to only by the person: it
+/// connects to GitHub.
 fn first_of(side: Side) -> PageId {
-    side.sections().flat_map(section_pages).next().unwrap_or(PageId::Launcher)
+    side.sections().flat_map(section_pages).find(|p| !p.is_store()).unwrap_or(PageId::Launcher)
 }
 
 /// The page of `side` the person came from, else its first.
@@ -1039,7 +1040,7 @@ fn found() -> Vec<(PageId, &'static str)> {
     MATCHER.with(|m| {
         let mut m = m.borrow_mut();
         let m = m.get_or_insert_with(Matcher::new);
-        // 我的插件 is found by what is listed under it, too.
+        // 我的扩展 is found by what is listed under it, too.
         let plugins = !plugins::found(&text).is_empty();
         pages.filter_map(|p| p.found(&q, m).or((plugins && p == PageId::PluginsInstalled).then_some("")).map(|note| (p, note))).collect()
     })
@@ -1734,7 +1735,7 @@ pub fn show_app(id: &str) {
     }
 }
 
-/// 我的插件, if it is shown, has plug-in `id` chosen.
+/// 我的扩展, if it is shown, has plug-in `id` chosen.
 pub fn show_installed(id: &str) {
     if shows(PageId::PluginsInstalled) {
         plugins::choose_installed(id);
@@ -1778,7 +1779,7 @@ pub fn commands_changed() {
     }
 }
 
-/// Installs the 插件 pages' hooks; from then on the window lists 商店 and 我的插件. Called once, before the message loop.
+/// Installs the 插件 pages' hooks; from then on the window lists 商店 and 我的扩展. Called once, before the message loop.
 pub fn install_plugins(hooks: plugins::PluginsHooks) {
     plugins::install(hooks);
 }
@@ -3102,7 +3103,7 @@ mod tests {
     }
 
     /// With only the 插件 pages' hooks installed, the window lists what needs no other hooks: 输入窗 in 设置, and 商店
-    /// and 我的插件 in 管理中心. The column shows the side of the page shown; a group with no page is not in it.
+    /// and 我的扩展 in 管理中心. The column shows the side of the page shown; a group with no page is not in it.
     #[test]
     fn the_column_lists_the_pages_in_their_groups() {
         std::thread::spawn(|| {
@@ -3111,14 +3112,15 @@ mod tests {
             assert_eq!(column(&scene), (vec![("功能".to_string(), vec!["输入窗".to_string()])], vec!["输入窗".to_string()]));
             assert_eq!((scene.title.as_str(), scene.chip.as_str(), scene.search.as_str()), ("输入窗", "设置", "搜索设置"));
             assert_eq!((scene.home.as_deref(), scene.in_settings), (Some("管理中心"), true));
-            assert_eq!(pages_shown(), [PageId::PluginsInstalled, PageId::PluginStore, PageId::Launcher]);
+            assert_eq!(pages_shown(), [PageId::PluginStore, PageId::PluginsInstalled, PageId::Launcher]);
             let before = scene.page;
             go(PageId::PluginsInstalled);
             let scene = build_scene();
             assert_eq!(shown_page(), Some(PageId::PluginsInstalled));
-            assert_eq!(column(&scene), (vec![("插件".to_string(), vec!["我的插件".to_string(), "商店".to_string()])], vec!["我的插件".to_string()]));
+            assert_eq!(column(&scene), (vec![("扩展".to_string(), vec!["商店".to_string(), "我的扩展".to_string()])], vec!["我的扩展".to_string()]));
             assert_eq!((scene.chip.as_str(), scene.home.as_deref(), scene.in_settings), ("管理中心", None, false));
             assert_ne!(scene.page, before, "a new visit begins");
+            assert_eq!(first_of(Side::Manage), PageId::PluginsInstalled, "the store is listed first and is never opened by itself");
             // A page that is not listed here keeps the page shown.
             go(PageId::Commands);
             assert_eq!(shown_page(), Some(PageId::PluginsInstalled));
@@ -3141,13 +3143,13 @@ mod tests {
             told(Event::Search("商店".into()));
             told(Event::Enter(SEARCH));
             let store = build_scene();
-            assert_eq!((store.chip.as_str(), store.back, store.wide, store.search.as_str(), store.typed.0.as_str()), ("插件商店", false, true, "搜索插件商店", ""));
+            assert_eq!((store.chip.as_str(), store.back, store.wide, store.search.as_str(), store.typed.0.as_str()), ("扩展商店", false, true, "搜索扩展商店", ""));
             told(Event::Search("unit".into()));
             told(Event::Step(1));
             assert_eq!(shown_page(), Some(PageId::PluginStore));
             told(Event::Select(plugins::ids::STORE_LIST, 0));
             let page = build_scene();
-            assert_eq!((shown_page(), page.chip.as_str(), page.back, page.wide, page.search.as_str()), (Some(PageId::PluginPage), "插件商店", true, true, ""));
+            assert_eq!((shown_page(), page.chip.as_str(), page.back, page.wide, page.search.as_str()), (Some(PageId::PluginPage), "扩展商店", true, true, ""));
             assert_ne!(page.page, store.page);
             told(Event::Leave);
             let back = build_scene();
@@ -3157,7 +3159,7 @@ mod tests {
             let scene = build_scene();
             assert_eq!((shown_page(), scene.typed.0.as_str(), scene.wide), (Some(PageId::PluginsInstalled), "", false));
             assert_ne!(scene.page, store.page, "from the store it is a new visit");
-            // From 我的插件 the page of a plug-in leads back there.
+            // From 我的扩展 the page of a plug-in leads back there.
             leads_to(plugins::Way::Page("echo".into()));
             assert_eq!(build_scene().chip, "管理中心");
             told(Event::Leave);
@@ -3221,14 +3223,14 @@ mod tests {
             told(Event::Step(1));
             assert_eq!(shown_page(), Some(PageId::Launcher), "the arrows stay on the side shown");
             go(PageId::PluginsInstalled);
-            told(Event::Step(-1));
-            assert_eq!(shown_page(), Some(PageId::PluginsInstalled), "the first page is the end");
+            told(Event::Step(1));
+            assert_eq!(shown_page(), Some(PageId::PluginsInstalled), "the last page is the end");
         })
         .join()
         .unwrap();
     }
 
-    /// Under 我的插件 the installed ones are listed while its page shows; a second press closes the list and opens it again. The
+    /// Under 我的扩展 the installed ones are listed while its page shows; a second press closes the list and opens it again. The
     /// box over the column finds them too, from any page, and one chosen there is the one its page shows.
     #[test]
     fn my_plug_ins_are_listed_under_their_page_and_found_from_the_others() {
@@ -3251,7 +3253,7 @@ mod tests {
             assert_eq!(list(), None, "on the other side");
             go(PageId::PluginsInstalled);
             assert_eq!(list(), Some((true, all.clone(), Some(0), "echo tool".into())));
-            assert_eq!(build_scene().title, "我的插件");
+            assert_eq!(build_scene().title, "我的扩展");
             told(row(2));
             assert_eq!(list(), Some((true, all.clone(), Some(2), "unit tool".into())));
             go(PageId::PluginsInstalled);
@@ -3275,7 +3277,7 @@ mod tests {
                 told(Event::Search(String::new()));
             }
             // The page's own name brings all of them.
-            told(Event::Search("我的插件".into()));
+            told(Event::Search("我的扩展".into()));
             assert_eq!(list(), Some((true, all, Some(2), "unit tool".into())));
         })
         .join()

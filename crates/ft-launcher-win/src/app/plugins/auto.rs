@@ -1,4 +1,4 @@
-//! 自动更新插件 (`docs/08-plugins/store.md`, section 5): the steps of [`ft_plugin_store::auto`], run on the update's
+//! 自动更新扩展 (`docs/08-plugins/store.md`, section 5): the steps of [`ft_plugin_store::auto`], run on the update's
 //! clock through the store's own checked path. A check may come at any time. A package is fetched and installed only
 //! while the person is away and the plug-in is not in use, since that ends the plug-in's process, on the window's
 //! thread. What fails is logged and never shown: nobody asked. What went in is said in the next input window
@@ -155,7 +155,7 @@ pub(super) fn switch(on: bool) -> Result<(), String> {
         with_live(|l| l.record.auto_update = was);
         return Err(text::NOT_SAVED.to_string());
     }
-    log(&format!("plugins: 自动更新插件 {}", if on { "on" } else { "off" }));
+    log(&format!("plugins: 自动更新扩展 {}", if on { "on" } else { "off" }));
     with_live(|l| {
         if !on {
             l.auto.ready.clear();

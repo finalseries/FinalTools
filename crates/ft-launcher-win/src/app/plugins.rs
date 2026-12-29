@@ -9,7 +9,7 @@
 //!
 //! **Rows.** Keywords, names, ids and bilingual terms can find a plug-in. Exact matches select the
 //! first row. A first-word match passes the rest to the plug-in, while a whole-name match consumes the line.
-//! At most [`MAX_ROWS`] show, and the session gives them its lines ([`rows_shown`]). A name of 我的插件, such as `插件` or
+//! At most [`MAX_ROWS`] show, and the session gives them its lines ([`rows_shown`]). A name of 我的扩展, such as `插件` or
 //! `extension`, lists every plug-in instead, scrolling where they are many ([`Plugins::rows`]). The rows and the
 //! session's picks make one column for the arrow keys ([`move_selection`]).
 //!
@@ -47,10 +47,10 @@
 //! plug-in repository's releases alone ([`ft_plugin_store::RELEASES`]; a test build may be pointed at a loopback
 //! server of the test's own).
 //!
-//! When it connects: only when the store page is opened, 刷新 or 检查插件更新 is pressed, or 安装 or 更新 is pressed
-//! (立即更新 in the input window among them), and only while 允许连接插件商店 is on. A development build (03's gate, as the update module places it) and a build
+//! When it connects: only when the store page is opened, 刷新 or 检查扩展更新 is pressed, or 安装 or 更新 is pressed
+//! (立即更新 in the input window among them), and only while 允许连接扩展商店 is on. A development build (03's gate, as the update module places it) and a build
 //! without the public key never connect and say so. Nothing is fetched on a clock. Leaving the 插件 pages stops an
-//! index fetch under way; turning 允许连接插件商店 off stops any step under way, the index or a package. Either way no
+//! index fetch under way; turning 允许连接扩展商店 off stops any step under way, the index or a package. Either way no
 //! request (and no further hop of a redirect) is sent after the stop, and what the step brought is dropped: nothing
 //! is installed from a download stopped by the switch. Every request goes through
 //! [`http::get_guarded`]: a redirect is followed only to GitHub's hosts over `https` ([`index::may_redirect_to`]),
@@ -239,7 +239,7 @@ pub const DISABLED_FILE: &str = "disabled.txt";
 /// The plug-ins installed in the data folder, as the store finds them (`ft_plugin_store::install::scan`, so a folder
 /// the 插件 pages show as one that does not load is no row here): `plugins/<id>/plugin.json` beside its program, each
 /// manifest read and checked, its id the folder's name, its program there; allowed to run ([`Found::may_run`]); not on
-/// the list of the ones switched off ([`LastRead`]); with the keywords the person chose on the 我的插件 page
+/// the list of the ones switched off ([`LastRead`]); with the keywords the person chose on the 我的扩展 page
 /// (`plugins.json`) when they belong to this installation. Read at the start and on each rescan.
 pub struct Installed {
     limits: Limits,
@@ -329,7 +329,7 @@ impl Installed {
     }
 }
 
-/// The keywords the person chose for plug-in `id` on the 我的插件 page, when its settings belong to the installation
+/// The keywords the person chose for plug-in `id` on the 我的扩展 page, when its settings belong to the installation
 /// on disk (they name its mark, `install`) and pass the store's check of keywords again; none when they are the
 /// manifest's or another installation's, or do not pass.
 fn chosen_keywords(record: &Record, id: &str, mark: Option<&str>) -> Option<Vec<String>> {
@@ -665,21 +665,21 @@ fn reveal_in_folder(path: &Path) {
 /// How long a plug-in told to close may take over its `Close` before it is stopped.
 pub const CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// What the panel says when its plug-in ran past the host's time for one message.
-pub const TIMED_OUT: Text = Text::new("插件处理超时，已停止", "The plug-in took too long to respond and was stopped");
+pub const TIMED_OUT: Text = Text::new("扩展处理超时，已停止", "The extension took too long to respond and was stopped");
 /// What the panel says when its plug-in was stopped by the program while the panel stayed.
-pub const CANCELLED: Text = Text::new("插件已停止", "The plug-in was stopped");
+pub const CANCELLED: Text = Text::new("扩展已停止", "The extension was stopped");
 /// What the panel says when its plug-in's program ended on its own.
-pub const EXITED: Text = Text::new("插件意外退出", "The plug-in quit unexpectedly");
+pub const EXITED: Text = Text::new("扩展意外退出", "The extension quit unexpectedly");
 /// What the panel says when its plug-in's program did not start.
-pub const NOT_STARTED: Text = Text::new("插件无法启动", "The plug-in couldn’t be opened");
+pub const NOT_STARTED: Text = Text::new("扩展无法启动", "The extension couldn’t be opened");
 /// What the panel shows while its plug-in starts and has sent no tree yet.
-const STARTING: Text = Text::new("正在打开插件…", "Opening plug-in…");
+const STARTING: Text = Text::new("正在打开扩展…", "Opening extension…");
 
 /// A dropped picture file larger than this is not decoded for a `picture` component (it can still be read by the
 /// plug-in).
 const MAX_PICTURE_FILE: u64 = 64 << 20;
 /// The second line of a plug-in's row, before the keyword.
-const ROW_PREFIX: Text = Text::new("插件 · ", "Plug-in · ");
+const ROW_PREFIX: Text = Text::new("扩展 · ", "Extension · ");
 /// The most plug-in rows the result area shows above the session's lines.
 pub const MAX_ROWS: usize = 3;
 /// The bytes of files being read for the open plug-in at once: a read that would go past it is answered `failed`
@@ -839,7 +839,7 @@ pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
     found.into_iter().map(|(_, m)| m).collect()
 }
 
-/// Whether the text is a name of 我的插件, as it is written or in full pinyin: the rows are all the plug-ins then.
+/// Whether the text is a name of 我的扩展, as it is written or in full pinyin: the rows are all the plug-ins then.
 fn asks_for_all(text: &str) -> bool {
     static NAMES: LazyLock<Vec<IndexedName>> = LazyLock::new(|| ft_actions_core::registry::Named::MyPlugins.row().names.iter().map(|n| IndexedName::new(n)).collect());
     Query::parse(text).is_some_and(|q| NAMES.iter().any(|n| n.folded == q.trimmed || spelt_out(&q.chars, n)))
@@ -877,7 +877,7 @@ pub(super) fn place_key(id: &str) -> EntryKey {
 /// A piece of a puzzle, for one without an icon.
 const PLUGIN_GLYPH: char = '\u{EA86}';
 /// What a press on the empty place among the pins says.
-pub(super) const HOW_TO_PIN: Text = Text::new("在应用、动作或插件上按右键，选「固定」，它就会出现在这里。", "To keep an app, action, or plug-in here, right-click it and choose Pin.");
+pub(super) const HOW_TO_PIN: Text = Text::new("在应用、动作或扩展上按右键，选「固定」，它就会出现在这里。", "To keep an app, action, or extension here, right-click it and choose Pin.");
 
 /// A picture that is part of the program, from its file in `assets/`.
 macro_rules! icon {
@@ -2645,7 +2645,7 @@ impl Plugins {
         for (id, name, _) in settings::guide::PLUGINS[..settings::guide::PINNED].iter().filter(|(id, ..)| self.is_missing(id)) {
             all.push(Extension { key: place_key(id), display: trf!("{name} · 按一下安装", "{name} · Click to install").into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] });
         }
-        all.push(Extension { key: EntryKey::new(PIN_PLACE), display: tr!("固定应用或插件", "Pin an app or plug-in").into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] });
+        all.push(Extension { key: EntryKey::new(PIN_PLACE), display: tr!("固定应用或扩展", "Pin an app or extension").into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] });
         all
     }
 
@@ -3481,7 +3481,7 @@ fn still_there((_, stop): &(String, Stop)) -> bool {
 }
 
 /// Whether `now` is the plug-in `was` read again, not another version of it: the same manifest, whatever its keywords
-/// and whether it is kept running or shows in and over the input row (the person's choice on the 我的插件 page changes them, not the
+/// and whether it is kept running or shows in and over the input row (the person's choice on the 我的扩展 page changes them, not the
 /// plug-in).
 fn same_installation(was: &Plugin, now: &Plugin) -> bool {
     Plugin { keywords: now.keywords.clone(), background: now.background, gauges: now.gauges, strip: now.strip, ..was.clone() } == *now
@@ -4195,7 +4195,7 @@ mod panel_tests {
         assert_eq!(h.p.lines("kw", rows_shown(6, 8), None, &[]).len(), MAX_ROWS);
     }
 
-    /// A name of 我的插件, however it is written, lists every plug-in; a part of one, or one with more behind it, does not.
+    /// A name of 我的扩展, however it is written, lists every plug-in; a part of one, or one with more behind it, does not.
     #[test]
     fn a_word_for_plugins_lists_them_all() {
         let named = |id: &str, name: &str, keywords: &[&str]| Plugin { name: name.into(), ..plugin(id, keywords) };
@@ -4211,7 +4211,7 @@ mod panel_tests {
             assert!(!h.p.matches(text).iter().any(|m| m.on == MatchOn::All), "{text}");
         }
         let SceneLine::Row { name, second: Some(second), .. } = &h.p.lines("插件", 3, None, &[])[0] else { panic!() };
-        assert_eq!((name.text.as_str(), second.text.as_str(), second.marks.len()), ("音量", "插件 · vol", 0));
+        assert_eq!((name.text.as_str(), second.text.as_str(), second.marks.len()), ("音量", "扩展 · vol", 0));
         assert_eq!(h.p.open_row(2, "插件").as_deref(), Some(""), "nothing typed for the plug-in");
         h.p.settle();
         assert_eq!(*h.seen.lock().unwrap(), [Got::Open]);
@@ -6178,7 +6178,7 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// #60 wiring: 停用 on the 我的插件 page takes the row away and, the plug-in's panel being open, closes it with the
+    /// #60 wiring: 停用 on the 我的扩展 page takes the row away and, the plug-in's panel being open, closes it with the
     /// plug-in (spinning in the host) stopped at once; 启用 brings the row back; 移除 while its panel is open does the
     /// same as 停用, and the row stays gone.
     #[test]
@@ -6242,7 +6242,7 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// #60 wiring: a folder the 我的插件 page shows as one that does not load (`BrokenNow`: here its program is missing)
+    /// #60 wiring: a folder the 我的扩展 page shows as one that does not load (`BrokenNow`: here its program is missing)
     /// has no row; the others do.
     #[test]
     fn a_folder_the_store_shows_as_broken_has_no_row() {
@@ -6262,7 +6262,7 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// #60 wiring: keywords saved on the 我的插件 page are the row's keywords; the plug-in's open panel stays through
+    /// #60 wiring: keywords saved on the 我的扩展 page are the row's keywords; the plug-in's open panel stays through
     /// the change (it is the same plug-in); 恢复默认关键字 brings the manifest's back.
     #[test]
     fn keywords_saved_on_the_installed_page_are_the_rows_keywords() {
@@ -7610,7 +7610,7 @@ pub(super) const WM_PLUGINS: u32 = WM_APP + 0x3E;
 
 /// Test builds only: a file in the data folder that points the store at a server of the test's own, one line per
 /// setting: `url\t<releases address>` (a loopback address; anything else is refused), `key\t<64 bytes of hex>` and
-/// `auto` (自动更新插件 runs, which it does not otherwise).
+/// `auto` (自动更新扩展 runs, which it does not otherwise).
 /// Read once at start; a normal build never reads it. Without the file, or without a `url` line, a test build's
 /// store reaches no network at all.
 #[cfg(feature = "desktop-tests")]
@@ -7915,14 +7915,14 @@ struct Live {
     hwnd: isize,
     mailbox: Arc<Mutex<Vec<Arrived>>>,
     worker: Option<JoinHandle<()>>,
-    /// The step under way's own stop: set when the pages are left (an index fetch), when 允许连接插件商店 is turned
+    /// The step under way's own stop: set when the pages are left (an index fetch), when 允许连接扩展商店 is turned
     /// off (any step) or at exit; its thread sends no request after it is set, and its result is dropped.
     job_stop: Arc<AtomicBool>,
     /// Set at exit: a thread's result is dropped.
     cancel: Arc<AtomicBool>,
     wanted: Wanted,
     pictures: StorePictures,
-    /// 自动更新插件.
+    /// 自动更新扩展.
     auto: auto::Unasked,
     /// 全部更新.
     together: together::Together,
@@ -8096,7 +8096,7 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         }
     }
     log(&format!(
-        "plugins: {} installed, 允许连接插件商店 {}, 自动更新插件 {}, network {}, key {}",
+        "plugins: {} installed, 允许连接扩展商店 {}, 自动更新扩展 {}, network {}, key {}",
         found.len(),
         if record.store_allowed { "on" } else { "off" },
         if record.auto_update { "on" } else { "off" },
@@ -8328,7 +8328,7 @@ pub(super) fn whole(data_dir: &Path) -> Vec<String> {
 /// in a notice.
 pub(super) fn fetch(id: &str) {
     let name = settings::guide::plugin_name(id);
-    say(&trf!("正在安装插件「{name}」，装好后就能使用。", "Installing “{name}”. You can use it as soon as it’s installed."));
+    say(&trf!("正在安装扩展「{name}」，装好后就能使用。", "Installing “{name}”. You can use it as soon as it’s installed."));
     with_live(|l| {
         if !l.wanted.setup.iter().any(|w| w == id) {
             l.wanted.setup.push(id.to_string());
@@ -8338,7 +8338,7 @@ pub(super) fn fetch(id: &str) {
 }
 
 /// The plug-ins chosen in the installer that are not here yet. Where no store is reached, in a development build or
-/// with 允许连接插件商店 off, they are left, and the start does not count as a try.
+/// with 允许连接扩展商店 off, they are left, and the start does not count as a try.
 pub(super) fn take_setup(data_dir: &Path) {
     if !with_live(|l| l.releases.is_some() && l.key.is_some() && l.record.store_allowed).unwrap_or(false) {
         return;
@@ -8443,16 +8443,16 @@ fn wanted_done(wanted: &Wanted) {
     let names = |ids: &[String]| ids.iter().map(|id| trf!("「{}」", "“{}”", settings::guide::plugin_name(id))).collect::<Vec<_>>().join(tr!("", ", "));
     let mut said = Vec::new();
     if !done.is_empty() {
-        said.push(trf!("已装好你选择的插件{}。", "Installed plug-ins: {}.", names(&done)));
+        said.push(trf!("已装好你选择的扩展{}。", "Installed extensions: {}.", names(&done)));
     }
     if !failed.is_empty() {
         use super::setup::Left;
         log(&format!("plugins: of the installer's, not installed: {why:?} {left:?}"));
-        let each = |how: &str| sentences(why.iter().map(|(why, ids)| trf!("插件{}{how}：{why}", "{how}: {}. {why}", names(ids))));
+        let each = |how: &str| sentences(why.iter().map(|(why, ids)| trf!("扩展{}{how}：{why}", "{how}: {}. {why}", names(ids))));
         match left {
             Left::Waits { told: true } => {}
-            Left::Waits { told: false } => said.push(sentences([&*each(tr!("还没有装上", "Plug-ins not installed yet")), tr!("下次启动时会再试，也可以到「设置 › 快速设置」安装。", "FinalTools will try again the next time it starts. You can also install them in Settings › Quick Setup.")])),
-            Left::GivenUp => said.push(sentences([&*each(tr!("没有装上", "Plug-ins not installed")), tr!("需要时可以到「设置 › 快速设置」安装。", "You can install them anytime in Settings › Quick Setup.")])),
+            Left::Waits { told: false } => said.push(sentences([&*each(tr!("还没有装上", "Extensions not installed yet")), tr!("下次启动时会再试，也可以到「设置 › 快速设置」安装。", "FinalTools will try again the next time it starts. You can also install them in Settings › Quick Setup.")])),
+            Left::GivenUp => said.push(sentences([&*each(tr!("没有装上", "Extensions not installed")), tr!("需要时可以到「设置 › 快速设置」安装。", "You can install them anytime in Settings › Quick Setup.")])),
         }
     }
     if !said.is_empty() {
@@ -8821,7 +8821,7 @@ fn allow(id: &str, place: &str) {
 
 /// The 插件 pages were left (another page, or the window closed): an index fetch under way sends no further request
 /// and its result is dropped. A package being fetched for an install the person confirmed goes on (turning
-/// 允许连接插件商店 off stops it: [`store_switch_apply`]).
+/// 允许连接扩展商店 off stops it: [`store_switch_apply`]).
 pub(super) fn leave() {
     with_live(|l| {
         // One that goes on to an install the person asked for, or that nobody asked for, is no page's.
@@ -9093,12 +9093,12 @@ fn show_source(id: &str) {
     }
 }
 
-/// 允许连接插件商店 as stored; `None` before [`start`].
+/// 允许连接扩展商店 as stored; `None` before [`start`].
 fn store_switch_current() -> Option<bool> {
     with_live(|l| l.record.store_allowed)
 }
 
-/// 允许连接插件商店 clicked. The record is written first; a write that fails leaves the switch as it was.
+/// 允许连接扩展商店 clicked. The record is written first; a write that fails leaves the switch as it was.
 /// Turned off, it stops the step under way, the index or a package: no request after this, and its result dropped.
 fn store_switch_apply(on: bool) -> Result<bool, String> {
     let Some(was) = store_switch_current() else { return Err(text::NOT_SAVED.to_string()) };
@@ -9107,7 +9107,7 @@ fn store_switch_apply(on: bool) -> Result<bool, String> {
         with_live(|l| l.record.store_allowed = was);
         return Err(text::NOT_SAVED.to_string());
     }
-    log(&format!("plugins: 允许连接插件商店 {}", if on { "on" } else { "off" }));
+    log(&format!("plugins: 允许连接扩展商店 {}", if on { "on" } else { "off" }));
     if !on {
         with_live(|l| {
             if l.job.is_some() {
@@ -9521,7 +9521,7 @@ mod tests {
         }
     }
 
-    /// 允许连接插件商店 turned off while a package is coming (the server holds its answer until the switch is off):
+    /// 允许连接扩展商店 turned off while a package is coming (the server holds its answer until the switch is off):
     /// no request after it, nothing installed, the line says the download stopped. The same download with the switch
     /// left on installs. And a step whose result came whole before the stop is dropped all the same, a package or the
     /// index.
@@ -9683,8 +9683,8 @@ mod tests {
         take_setup(&dir);
         wait_and_drain();
         let said = SAID.with(|s| s.borrow().clone());
-        let not_listed = format!("插件「ghost」「wraith」还没有装上：{}", text::NOT_LISTED);
-        assert!(said.len() == 1 && said[0].starts_with("插件「echo」还没有装上：") && said[0].contains(&not_listed), "{said:?}");
+        let not_listed = format!("扩展「ghost」「wraith」还没有装上：{}", text::NOT_LISTED);
+        assert!(said.len() == 1 && said[0].starts_with("扩展「echo」还没有装上：") && said[0].contains(&not_listed), "{said:?}");
         assert_eq!(said[0].matches(text::NOT_LISTED.s()).count(), 1);
 
         // From the page.

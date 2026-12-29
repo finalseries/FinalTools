@@ -761,7 +761,7 @@ pub(super) fn on_reply() {
                     EventSource::HostExit => (tr!("退出 FinalTools", "Quit FinalTools"), tr!("退出", "Quit")),
                 };
                 let body = if hung {
-                    tr!("截图插件没有响应，继续可能会丢失贴图和未保存的修改。确定继续吗？", "The screenshot plug-in isn’t responding. If you continue, pins and unsaved changes may be lost. Continue?")
+                    tr!("截图扩展没有响应，继续可能会丢失贴图和未保存的修改。确定继续吗？", "The screenshot extension isn’t responding. If you continue, pins and unsaved changes may be lost. Continue?")
                 } else {
                     tr!("继续会关闭所有贴图，丢失未输出的标注、未完成的长截图和未复制的修改。正在进行的录屏会停止，已录的部分会保留。确定继续吗？", "If you continue, all pins will be closed. Annotations you haven’t exported, any scrolling screenshot in progress, and changes you haven’t copied will be lost. A screen recording in progress will stop, and what was recorded is kept. Continue?")
                 };
@@ -1250,7 +1250,7 @@ mod tests {
             replies.try_recv(),
             Ok(Reply::Notice(HostNotice::NotRunning))
         );
-        assert_eq!(HostNotice::NotRunning.text(), "截图插件未在运行");
+        assert_eq!(HostNotice::NotRunning.text(), "截图扩展未在运行");
         assert_eq!(replies.try_recv(), Ok(Reply::Dispatched(2, false)));
         s.step(
             1,
@@ -1269,7 +1269,7 @@ mod tests {
         assert_eq!(replies.try_recv(), Ok(Reply::Dispatched(2, true)));
         s.finish(4);
         assert_eq!(replies.try_recv(), Ok(Reply::Notice(HostNotice::Ended)));
-        assert_eq!(HostNotice::Ended.text(), "已结束截图插件");
+        assert_eq!(HostNotice::Ended.text(), "已结束截图扩展");
         for now in 5..8 {
             s.ready(now);
             s.finish(now);

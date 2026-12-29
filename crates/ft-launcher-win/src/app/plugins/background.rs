@@ -346,7 +346,7 @@ impl Plugins {
         }
     }
 
-    /// 结束 on the 我的插件 page: the plug-in's process ends, with its panel if that is open. One kept in the background is
+    /// 结束 on the 我的扩展 page: the plug-in's process ends, with its panel if that is open. One kept in the background is
     /// started again when the person opens it, or with FinalTools.
     pub fn end_plugin(&mut self, id: &str) -> Outcome {
         let open = self.open_plugin().is_some_and(|p| p.id == id);

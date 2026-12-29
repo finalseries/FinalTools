@@ -1,4 +1,4 @@
-//! `plugins.json` in the data folder: the store switch (允许连接插件商店) and 自动更新插件, both on by default, and each
+//! `plugins.json` in the data folder: the store switch (允许连接扩展商店) and 自动更新扩展, both on by default, and each
 //! installed plug-in's settings (the keywords the person chose over the manifest's; whether it is turned off is the plug-ins folder's
 //! `disabled.txt`, [`crate::install::DISABLED`]). Its own file, outside `preferences.json`
 //! and outside the backup, in the same outer shape as the other settings files (`{ "v": 1, "data": { ... } }`), as

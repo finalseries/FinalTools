@@ -1337,7 +1337,7 @@ reparented; what the person sees is one surface changing its size:
 ## 15. 快速设置 (2026-12-23)
 
 The owner's request: what the installer's hotkey step has, for someone who installed long ago. The page is the second under
-系统 in 设置 (`centre/guide.rs`): 呼出快捷键, 截图快捷键, Windows 默认截图程序 and 推荐插件, each with how it stands and the button
+系统 in 设置 (`centre/guide.rs`): 呼出快捷键, 截图快捷键, Windows 默认截图程序 and 推荐扩展, each with how it stands and the button
 that leads to where it is set; its first line says how many are open. Nothing on it has to be set. While it shows, the
 registrations that failed are tried again and Windows' choice is read every two seconds, so a combination another program
 let go of appears without a click. The plug-ins and their words are the installer's (`guide::PLUGINS`; a test compares
@@ -1353,8 +1353,8 @@ behaves*? Then it is a setting.
 
 | Side | Group | Pages |
 |---|---|---|
+| 管理中心 | 扩展 | 商店, 我的扩展, 服务 |
 | 管理中心 | 搜索 | 应用与动作, 搜索引擎 |
-| 管理中心 | 插件 | 服务, 我的插件, 商店 |
 | 设置 | 系统 | 常规, 快速设置, 外观, 快捷键, 免打扰 |
 | 设置 | 功能 | 输入窗, 动作, 剪贴板历史, 截图与贴图 |
 | 设置 | 维护 | 数据, 关于 |
@@ -1367,12 +1367,15 @@ behaves*? Then it is a setting.
   row there too, under 需要处理 (REQ-419): it can be recorded over, given to another command or deleted. A hotkey's own menu gives it to
   another command. The page 应用 of the plug-ins became 服务, so that 应用 means one thing. 指令 stays the word of the spec and
   the code.
+- **扩展 comes first, and is the word** (2026-12-29, the owner's wish). What a person adds to the program is an 扩展 (Extension) in every
+  text of the interface. 插件 stays the word of the spec, the code, the files and the docs for authors, and is still found when
+  typed. 商店 stands first in the column but is never opened by itself, for it connects to GitHub: 管理中心 opens on 我的扩展.
 - **管理中心 is home.** The logo leads there: from the input window, and from anywhere in the centre. In 设置 a row at the top
   of the column does the same.
 - **The store has the window to itself** (2026-12-24): 商店 and a plug-in's page show no column, the chip names the store, and its box
-  searches the plug-ins (`docs/08-plugins/store.md`, section 6). They lie one and two steps deeper than 我的插件, so back leads through them in order.
+  searches the plug-ins (`docs/08-plugins/store.md`, section 6). They lie one and two steps deeper than 我的扩展, so back leads through them in order.
   How a page was left comes back with it: `TRAIL` keeps each page's visit, by which its place and search are found again.
-- **我的插件 lists the installed plug-ins under its row** (2026-12-28, the owner's wish; the page was 已安装, with a column of its own beside
+- **我的扩展 lists the installed plug-ins under its row** (2026-12-28, the owner's wish; the page was 已安装, with a column of its own beside
   the pages). The page has the room to the right for the plug-in chosen (`docs/08-plugins/store.md`, section 6). 应用与动作 keeps its column: its
   rows are hundreds, of many kinds.
 - **What was open comes back** (2026-12-28, the owner's wish). A press on another program covers 管理中心, which stays open as REQ-402 has
