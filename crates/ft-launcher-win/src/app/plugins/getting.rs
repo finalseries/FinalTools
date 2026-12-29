@@ -190,6 +190,16 @@ mod tests {
         current().unwrap().getting.into_iter().map(|g| (g.id, g.waits)).collect()
     }
 
+    /// Takes what arrives until `done`. Not [`wait_and_drain`], which waits for the threads of the others too.
+    fn wait_for(done: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < until, "it waits for the others");
+            std::thread::sleep(Duration::from_millis(10));
+            drain();
+        }
+    }
+
     /// None is answered before all there is room for are asked for: one after another they would never come. The one over
     /// begins as soon as another is in, and each keeps what came of it.
     #[test]
@@ -296,19 +306,39 @@ mod tests {
         assert_eq!(ways(), [("echo".to_string(), false), ("p0".into(), false)]);
         let mut held: HashMap<usize, TcpStream> = [asked(&server), asked(&server)].into();
         answer(held.remove(&0).unwrap(), &package_of(0));
-        // Not `wait_and_drain`, which waits for the thread of the update too.
-        let until = Instant::now() + Duration::from_secs(10);
-        while !here("p0") {
-            assert!(Instant::now() < until, "it waits for the update");
-            std::thread::sleep(Duration::from_millis(10));
-            drain();
-        }
+        wait_for(|| here("p0"));
         assert!(version_of("echo") == "0.1.0");
         answer(held.remove(&9).unwrap(), &package(&Manifest { version: "0.2.0".into(), ..manifest() }));
         wait_and_drain();
         assert_eq!(version_of("echo"), "0.2.0");
         let said: Vec<String> = current().unwrap().outcomes.into_iter().map(|o| o.text).collect();
         assert_eq!(said, [text::installed("P0", &v("0.1.0")), text::updated_all(&[("Echo".into(), v("0.2.0"))], &[], &[])]);
+        over(&data);
+    }
+
+    /// The other way round: 全部更新 is over first, and what failed in it is still said when the others are in.
+    #[test]
+    fn what_came_of_all_updates_stays_while_others_come() {
+        let (data, server) = listing("getting-after-together", 2);
+        with_live(|l| {
+            let url = format!("{}/p9", l.releases.as_ref().unwrap());
+            Arc::make_mut(&mut l.index.as_mut().unwrap().plugins)[0].url = url;
+        });
+        act(PluginsAct::UpdateAll);
+        install(0);
+        install(1);
+        let mut held: HashMap<usize, TcpStream> = (0..3).map(|_| asked(&server)).collect();
+        answer(held.remove(&9).unwrap(), b"nope");
+        wait_for(|| with_live(|l| l.together.under_way().is_none()).unwrap());
+        let updates = text::updated_all(&[], &[("Echo".into(), text::HASH_FAILED.into())], &[]);
+        let said = || current().unwrap().outcomes.into_iter().map(|o| (o.ok, o.text)).collect::<Vec<_>>();
+        assert_eq!(said(), [(false, updates.clone())]);
+        // One goes in and one fails.
+        answer(held.remove(&0).unwrap(), &package_of(0));
+        wait_for(|| here("p0"));
+        answer(held.remove(&1).unwrap(), b"nope");
+        wait_and_drain();
+        assert_eq!(said(), [(false, updates), (true, text::installed("P0", &v("0.1.0"))), (false, text::HASH_FAILED.into())]);
         over(&data);
     }
 

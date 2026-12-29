@@ -7952,11 +7952,11 @@ impl Live {
         self.outcomes.push(step);
     }
 
-    /// What was said of plug-in `id`, and of none, holds no more; nor what was said of any other, unless several are under
-    /// way: then each keeps its own.
+    /// What was said of plug-in `id` (`None`: of no one plug-in, as of 全部更新) holds no more; nor what was said of any
+    /// other, unless several are under way: then each keeps its own.
     fn unsaid(&mut self, id: Option<&str>) {
         let several = !self.getting.is_empty() || self.together.under_way().is_some();
-        self.outcomes.retain(|o| several && o.plugin.is_some() && o.plugin.as_deref() != id);
+        self.outcomes.retain(|o| several && o.plugin.as_deref() != id);
     }
 
     /// The last step's own words.
