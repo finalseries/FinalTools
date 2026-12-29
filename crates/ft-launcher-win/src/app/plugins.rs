@@ -2298,7 +2298,8 @@ const ALLOW: &str = "account/allow";
 const READ_FIRST: Duration = Duration::from_millis(600);
 
 /// What the site gave for plug-in `id` got with `leave`, as it is handed on: no pass once the person took that back or signed
-/// out while it was on its way.
+/// out while the site was asked. From here on it counts as given, though the plug-in may be at work and take it up later: REQ-451
+/// lets a pass that was given last out its time, an hour at most, and the site takes none once it hears of a sign-out.
 fn still_lent(id: &str, leave: settings::AccountLeave, outcome: PassOutcome, pass: Vec<u8>) -> (PassOutcome, Vec<u8>) {
     if !matches!(outcome, PassOutcome::Granted { .. }) || settings::account_lends(id, leave) {
         return (outcome, pass);
