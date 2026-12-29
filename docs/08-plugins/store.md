@@ -225,9 +225,10 @@ not know of: data in a folder of its own, or a change to Windows that the person
 
 1. While it runs, 移除… only says that it is to be closed first. It is not ended, in the background or not.
 2. 移除… then asks nothing on the page. FinalTools starts the plug-in's program with `removing` and waits, however long the person
-   takes. The page says where the question is, and 取消 there ends the program and the removal. Everything else on 我的扩展 goes on;
-   one plug-in is asked at a time.
-3. It answers whether it goes. Keeping or deleting its own data is between the person and the plug-in, which does it before it answers. If it goes, the removal is the one above, once no other step is under way. If
+   takes. The page says where the question is. 取消 there ends the program and the removal; 不再等待 ends the program and goes on as
+   without an answer (4), for one that never says anything. Everything else on 我的扩展 goes on; one plug-in is asked at a time, and it is
+   not updated meanwhile, by itself or otherwise.
+3. It answers whether it goes. Keeping or deleting its own data is between the person and the plug-in, which does it before it answers. If it goes, the removal is the one above, once no other step is under way, which the page says; there is no 取消 then, since the data may be gone. If
    it was opened again meanwhile, it stays and the person is told to close it.
 4. Without an answer (it does not load, may not run, does not start, hangs over the message or ends) the page says that, with the manifest's text, which
    is read even where the rest of the manifest is refused, and asks: 移除 or 取消. So a broken plug-in can always be removed.

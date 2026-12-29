@@ -261,6 +261,14 @@ pub fn asked_there(name: &str) -> String {
     trf!("请在「{name}」打开的窗口里确认。", "Continue in the window that “{name}” opened.")
 }
 
+/// To go on without it, when there is no such window, say.
+pub const WAIT_NO_LONGER: Text = Text::new("不再等待", "Stop Waiting");
+
+/// It is to go, and another step is under way.
+pub fn goes_next(name: &str) -> String {
+    trf!("其他操作完成后移除「{name}」。", "“{name}” will be removed when the other tasks are done.")
+}
+
 /// It could not say it; `told` is what its manifest has for that.
 pub fn unheard(name: &str, told: &str) -> String {
     sentences([&*trf!("「{name}」没有回应，无法由它自己说明移除后会留下什么。", "“{name}” didn’t respond, so it can’t explain what stays behind after it’s removed."), told, &*trf!("仍要移除「{name}」？它的文件和设置都会删除。", "Remove “{name}” anyway? Its files and settings will be deleted.")])

@@ -8214,7 +8214,7 @@ enum Arrived {
     /// The same, for one of those the person asked for ([`getting`]).
     Got(String, Result<Box<Package>, String>),
     /// What this plug-in said to its removal.
-    Farewell(String, farewell::Said),
+    Farewell(farewell::Asking, farewell::Said),
 }
 
 /// The step under way: one at a time, beside those in [`getting`].
@@ -8696,7 +8696,7 @@ pub(super) fn drain() {
                 together::go_on();
             }
             Arrived::Got(id, result) => getting::came(&id, result),
-            Arrived::Farewell(id, said) => farewell::came(&id, said),
+            Arrived::Farewell(asking, said) => farewell::came(asking, said),
         }
         go_on();
         farewell::go_on();
@@ -8895,6 +8895,12 @@ fn index_now(fetching: bool, index: &Option<StoreIndex>, failed: &Option<FetchFa
 /// another installation does not take over the settings of one removed: [`install::install_recorded`]), the pages
 /// told.
 fn install_package(package: &Package, name: &str) {
+    // What the person decides about the one there is not to befall another.
+    if with_live(|l| l.farewell.as_ref().is_some_and(|f| f.is_of(&package.plugin.id))).unwrap_or(false) {
+        log(&format!("plugins: {} not installed: it is asked before its removal", package.plugin.id));
+        with_live(|l| l.say_of(&package.plugin.id, false, text::BUSY));
+        return;
+    }
     if farewell::is_kept_by_running(&package.plugin.id, false) {
         log(&format!("plugins: {} not installed: it runs, and the person closes it first", package.plugin.id));
         with_live(|l| l.say_of(&package.plugin.id, false, text::close_to_update(name)));
@@ -9314,11 +9320,11 @@ fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
                     may_run: !l.record_known || f.may_run(&l.record),
                     place: f.place.clone().unwrap_or_default(),
                     app: p.app.clone(),
-                    asks: farewell::asks(l, f),
+                    asks: f.removal.is_some(),
                     update: ft_plugin_store::catalog::update_for(p, index).cloned(),
                 });
             }
-            Err(why) => broken.push(BrokenNow { id: f.id.clone(), why: why.clone(), outdated: f.outdated, asks: farewell::asks(l, f), entry: index.iter().find(|e| e.id == f.id).cloned() }),
+            Err(why) => broken.push(BrokenNow { id: f.id.clone(), why: why.clone(), outdated: f.outdated, asks: f.removal.is_some(), entry: index.iter().find(|e| e.id == f.id).cloned() }),
         }
     }
     (loaded, broken)
@@ -9451,7 +9457,9 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
             });
             go_on();
         }
-        PluginsAct::Remove(id) => farewell::begin(&id),
+        PluginsAct::Remove(id) => farewell::begin(&id, true),
+        PluginsAct::AskToLeave(id) => farewell::begin(&id, false),
+        PluginsAct::WaitNoLonger(id) => farewell::wait_no_longer(&id),
         PluginsAct::Leave(id, go) => farewell::decide(&id, go),
         PluginsAct::Enable(id, on) => set_enabled(&StdFs, &id, on),
         PluginsAct::Background(id, on) => set_background(&id, on),

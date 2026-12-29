@@ -45,7 +45,7 @@ pub(in crate::app) fn tick() {
 }
 
 fn advance() {
-    if !with_live(|l| l.auto.on && l.record.store_allowed && l.record.auto_update && l.releases.is_some() && l.key.is_some() && l.job.is_none() && l.getting.is_empty() && !l.wanted.busy()).unwrap_or(false) {
+    if !with_live(|l| l.auto.on && l.record.store_allowed && l.record.auto_update && l.releases.is_some() && l.key.is_some() && l.job.is_none() && l.getting.is_empty() && l.farewell.is_none() && !l.wanted.busy()).unwrap_or(false) {
         return;
     }
     let next = || {

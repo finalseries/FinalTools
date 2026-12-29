@@ -115,7 +115,8 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
   Abort help topic); the message is suppressed in silent runs, the log says why.
 - The plug-ins are heard first (2026-12-30; `docs/08-plugins/store.md`, section 4, "One that asks before it goes"). At `usUninstall`, before FinalTools
   is closed and before anything is taken away, the uninstaller runs `finaltools.exe --before-uninstall`. A plug-in that says so in
-  its manifest is closed by the person and asks what it has to in its own window. It ends with 1 where the person would rather
+  its manifest is closed by the person and asks what it has to in its own window. Beside that stands a box with 不再等待 and 取消, gone with the answer, so
+  that one that never says anything holds up nothing. The run ends with 1 where the person would rather
   stay, and then `Abort` leaves everything as it was. Any other end, a crash among them, holds up nothing. A silent run asks
   no plug-in and shows no window, and what the plug-ins keep outside FinalTools' own folder stays. The test variant takes `/HEARPLUGINS=1` to run it silently.
 - The default screenshot program (2026-12-23). Setup registers FinalTools with Windows as a program that can open
