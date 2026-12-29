@@ -1051,7 +1051,7 @@ mod store {
 
     use centre::Event;
     use ft_launcher_win::centre::plugins::{
-        self, ids, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsHooks, PluginsNow, Way,
+        self, ids, GettingNow, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsHooks, PluginsNow, Way,
     };
     use ft_launcher_win::centre::PageId;
     use ft_plugin_store::index::{self, EntryFile, File, PackageFile};
@@ -1112,8 +1112,12 @@ mod store {
     fn begun(id: &str) {
         let name = MADE.iter().find(|m| m.id == id).expect("a plug-in").name;
         with(|n| {
-            (n.busy, n.busy_plugin, n.outcome) =
-                (Some(text::downloading(name)), Some(id.into()), None);
+            n.outcomes.retain(|o| o.plugin.as_deref() != Some(id));
+            n.getting.push(GettingNow {
+                id: id.into(),
+                line: text::downloading(name),
+                waits: false,
+            });
         });
     }
 
@@ -1121,13 +1125,13 @@ mod store {
         let made = MADE.iter().find(|m| m.id == id).expect("a plug-in");
         let new = installed(made, made.version);
         with(|n| {
-            (n.busy, n.busy_plugin) = (None, None);
+            n.getting.retain(|g| g.id != id);
             let said = if ok {
                 text::installed(made.name, &new.version)
             } else {
                 text::DOWNLOAD_FAILED.into()
             };
-            n.outcome = Some(LastStep {
+            n.outcomes.push(LastStep {
                 plugin: Some(id.into()),
                 ok,
                 text: said,
@@ -1224,9 +1228,9 @@ mod store {
                 together: 2,
                 wanted: Vec::new(),
                 busy: None,
-                busy_plugin: None,
+                getting: Vec::new(),
                 alerts: Vec::new(),
-                outcome: None,
+                outcomes: Vec::new(),
                 icons,
                 pictures: have,
             });
@@ -1382,9 +1386,9 @@ mod store {
         }
     }
 
-    /// The install under way, if any, comes to its end.
+    /// The first of the installs under way, if any, comes to its end.
     pub fn go_on() {
-        let Some(id) = with(|n| n.busy_plugin.clone()) else {
+        let Some(id) = with(|n| n.getting.first().map(|g| g.id.clone())) else {
             return;
         };
         came(&id, id != "imagegen");
