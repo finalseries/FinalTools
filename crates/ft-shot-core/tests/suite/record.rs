@@ -406,4 +406,8 @@ fn a_microphone_that_gives_nothing_is_told_until_it_was_heard_once() {
     assert!(!quiet.look(at(901), Some(0.)) && quiet.look(at(951), Some(0.)));
     // It was gone for a while, and gets its time again.
     assert!(!quiet.look(at(960), None) && !quiet.look(at(961), Some(0.)));
+    // What was heard before it was gone says nothing of what is there now.
+    assert!(!quiet.look(at(962), Some(0.5)) && !quiet.look(at(1100), Some(0.)));
+    assert!(!quiet.look(at(1101), None) && !quiet.look(at(1102), Some(0.)));
+    assert!(!quiet.look(at(1151), Some(0.)) && quiet.look(at(1152), Some(0.)));
 }

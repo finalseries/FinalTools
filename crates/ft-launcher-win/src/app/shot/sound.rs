@@ -35,9 +35,12 @@ struct Kept {
     told: Sounds,
     /// The file has something that is not known yet, and must not be lost.
     unread: bool,
-    /// The last write failed: the next change writes this one too.
-    unwritten: bool,
+    /// What the person changed that is not in the file yet, for it could not be read or written: the microphone, and
+    /// the volumes of [`SOURCES`]. `told` has the last of each.
+    new: [bool; 3],
 }
+
+const SOURCES: [Source; 2] = [Source::System, Source::Microphone];
 
 impl Kept {
     fn load(dir: &Path) -> Self {
@@ -47,31 +50,33 @@ impl Kept {
             super::super::log("shot.sound_unreadable");
         }
         let sounds = read.unwrap_or_default();
-        Self { told: sounds.clone(), sounds, unread, unwritten: false }
+        Self { told: sounds.clone(), sounds, unread, new: [false; 3] }
     }
 
     /// Only what the person changed gets into the file.
     fn change(&mut self, dir: &Path, to: &Sounds) -> io::Result<()> {
+        let [microphone, volumes @ ..] = &mut self.new;
+        *microphone |= to.microphone != self.told.microphone;
+        for (new, source) in volumes.iter_mut().zip(SOURCES) {
+            *new |= to.volume(source) != self.told.volume(source);
+        }
+        self.told.clone_from(to);
         if self.unread {
             self.sounds = read(dir)?;
             self.unread = false;
         }
-        let before = self.sounds.clone();
-        if to.microphone != self.told.microphone {
+        let [microphone, volumes @ ..] = self.new;
+        if microphone {
             self.sounds.microphone.clone_from(&to.microphone);
         }
-        for source in [Source::System, Source::Microphone] {
-            if to.volume(source) != self.told.volume(source) {
-                self.sounds.set_volume(source, to.volume(source));
-            }
+        for (_, source) in volumes.into_iter().zip(SOURCES).filter(|(new, _)| *new) {
+            self.sounds.set_volume(source, to.volume(source));
         }
-        self.told.clone_from(to);
-        if self.sounds == before && !self.unwritten {
+        if self.new == [false; 3] {
             return Ok(());
         }
-        self.unwritten = true;
         ft_win_common::files::write_replace(&dir.join(FILE), &serde_json::to_string(&self.sounds)?)?;
-        self.unwritten = false;
+        self.new = [false; 3];
         Ok(())
     }
 }
@@ -165,9 +170,10 @@ mod tests {
         assert!(kept.change(dir, &half).is_err());
         drop(held);
         assert_eq!(Kept::load(dir).sounds, chosen());
-        let more = Sounds { system_volume: Volume::at(0.3), ..Sounds::default() };
+        // Also if that is what the recordings had at first.
+        let more = Sounds::default();
         kept.change(dir, &more).unwrap();
-        let want = Sounds { system_volume: Volume::at(0.3), ..chosen() };
+        let want = Sounds { system_volume: Volume::PLAIN, ..chosen() };
         assert_eq!(Kept::load(dir).sounds, want);
         // The next helper gets all of it, says so, and then the person changes the other volume.
         kept.change(dir, &want).unwrap();

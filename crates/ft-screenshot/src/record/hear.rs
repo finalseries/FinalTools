@@ -17,7 +17,7 @@ use std::{
 use windows::{
     core::{GUID, HSTRING, PWSTR},
     Win32::{
-        Foundation::{ERROR_NOT_FOUND, E_ACCESSDENIED, PROPERTYKEY},
+        Foundation::{ERROR_NOT_FOUND, E_ACCESSDENIED, E_INVALIDARG, PROPERTYKEY},
         Media::Audio::*,
         System::{
             Com::{
@@ -63,6 +63,8 @@ struct Shared {
     used: Mutex<f32>,
     /// The next sound does not go on from that one.
     anew: AtomicBool,
+    /// How many times a device was opened.
+    opened: AtomicU32,
     /// Something was made louder than it is since that was last asked for.
     louder: AtomicBool,
     /// The device it should be. None for the default of Windows.
@@ -91,6 +93,7 @@ impl Ear {
             gain: AtomicU32::new(1f32.to_bits()),
             used: Mutex::new(1.),
             anew: AtomicBool::new(true),
+            opened: AtomicU32::new(0),
             louder: AtomicBool::new(false),
             device: Mutex::default(),
             changed: AtomicBool::new(false),
@@ -179,6 +182,19 @@ impl Ear {
         (take(&self.0.peak), take(&self.0.raw))
     }
 
+    /// Which of the devices it had one after the other this is.
+    pub fn opened(&self) -> u32 {
+        self.0.opened.load(Ordering::Acquire)
+    }
+
+    /// Nothing of what was heard before is of this device.
+    pub fn open(&self, instead: bool) {
+        self.0.instead.store(instead, Ordering::Relaxed);
+        self.0.anew.store(true, Ordering::Release);
+        self.peaks();
+        self.0.opened.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// The place up to which all is there. None while there is nothing to wait for.
     pub fn end(&self) -> Option<u64> {
         (self.state() == State::Hears).then(|| lock(&self.0.line).end())
@@ -261,8 +277,7 @@ fn work(ear: &Weak<Shared>) {
             let chosen = lock(&ear.0.device).clone();
             match Device::open(ear.source(), chosen.as_deref()) {
                 Ok((device, instead)) => {
-                    ear.0.instead.store(instead, Ordering::Relaxed);
-                    ear.0.anew.store(true, Ordering::Release);
+                    ear.open(instead);
                     drop(ear);
                     device.listen(&there);
                     // At once, for it can be another one now.
@@ -317,8 +332,14 @@ fn id_of(device: &IMMDevice) -> windows::core::Result<String> {
     Ok(text(unsafe { device.GetId()? }))
 }
 
+/// Windows knows of no such device. Any other error says nothing of it.
+pub fn unknown(e: &windows::core::Error) -> bool {
+    [ERROR_NOT_FOUND.to_hresult(), E_INVALIDARG].contains(&e.code())
+}
+
 /// The chosen one if it is there, or else the default, and whether that is not
-/// what was asked for.
+/// what was asked for. An error if it is not known whether it is there: another
+/// microphone is not to be heard then.
 // https://learn.microsoft.com/windows/win32/api/mmdeviceapi/nf-mmdeviceapi-immdeviceenumerator-getdevice
 fn find(
     all: &IMMDeviceEnumerator,
@@ -328,10 +349,12 @@ fn find(
     // SAFETY: calls on objects of our own.
     unsafe {
         if let Some(id) = chosen {
-            if let Ok(device) = all.GetDevice(&HSTRING::from(id)) {
-                if device.GetState() == Ok(DEVICE_STATE_ACTIVE) {
+            match all.GetDevice(&HSTRING::from(id)) {
+                Ok(device) if device.GetState()? == DEVICE_STATE_ACTIVE => {
                     return Ok((device, id.to_owned(), false));
                 }
+                Err(e) if !unknown(&e) => return Err(e),
+                _ => (),
             }
         }
         let device = all.GetDefaultAudioEndpoint(flow, eConsole)?;
@@ -404,7 +427,8 @@ impl Device {
                         ear.0.instead.store(*instead, Ordering::Relaxed);
                     }
                 }
-                if found.map_or(true, |(_, id, _)| id != self.id) {
+                // If that is not known, the one that is heard goes on until it ends.
+                if found.map_or(changed, |(_, id, _)| id != self.id) {
                     ear.found(State::Opening);
                     return;
                 }

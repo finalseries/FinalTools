@@ -277,13 +277,19 @@ impl Strip {
                 self.set_hover(slot.map(|slot| slot.button));
                 Vec::new()
             }
-            Heard::Up(at, _) => {
+            Heard::Up(at, shift) => {
                 let hit = plan.hit(at);
-                self.held = None;
                 let pressed = self.pressed;
+                // It can be further than the last move.
+                let mut acts = if self.held.is_some() || pressed.is_some_and(Button::slides) {
+                    self.hear(Heard::Move(at, shift))
+                } else {
+                    Vec::new()
+                };
+                self.held = None;
                 self.set_pressed(None);
                 let click = pressed.filter(|button| !button.slides() && hit == Some(*button));
-                let mut acts = vec![Act::Release];
+                acts.push(Act::Release);
                 acts.extend(click.map(Act::Click));
                 acts
             }
@@ -368,6 +374,8 @@ struct Ears {
     /// How loud each is in the film.
     peaks: [f32; 2],
     quiet: Quiet,
+    /// Which device of the microphone that is about.
+    opened: u32,
     /// The microphone is on, and nothing was heard of it (SC-REQ-1141).
     unheard: bool,
 }
@@ -389,6 +397,7 @@ impl Ears {
             deaf: None,
             peaks: [0.; 2],
             quiet: Quiet::default(),
+            opened: 0,
             unheard: false,
         })
     }
@@ -438,6 +447,7 @@ impl Ears {
     }
 
     fn listen_anew(&mut self) {
+        self.microphone.peaks();
         (self.quiet, self.unheard) = (Quiet::default(), false);
     }
 
@@ -466,6 +476,11 @@ impl Ears {
     /// With each tick, how loud it was since the last one.
     fn measure(&mut self) {
         let (system, _) = self.system.peaks();
+        // First, for what is heard after it is of this device or a later one.
+        let opened = self.microphone.opened();
+        if std::mem::replace(&mut self.opened, opened) != opened {
+            self.quiet = Quiet::default();
+        }
         let (microphone, raw) = self.microphone.peaks();
         for (kept, new) in self.peaks.iter_mut().zip([system, microphone]) {
             *kept = new.max(*kept * FALL);

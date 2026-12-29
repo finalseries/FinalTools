@@ -75,9 +75,21 @@ pub fn forget() {
     });
 }
 
-/// What the pointer looks like from now on.
+/// What the pointer looks like from now on, also if it does not move again.
 pub fn point(shape: PCWSTR) {
-    NOTES.with(|n| n.shape.set(Some(shape)));
+    if NOTES.with(|n| n.shape.replace(Some(shape))) != Some(shape) {
+        wear(shape);
+    }
+}
+
+// https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setcursor
+fn wear(shape: PCWSTR) {
+    // SAFETY: the shapes are those of Windows, which nobody has to free.
+    unsafe {
+        if let Ok(shape) = LoadCursorW(None, shape) {
+            SetCursor(Some(shape));
+        }
+    }
 }
 
 /// For the procedure of a window. None if the message is not about the mouse.
@@ -127,12 +139,7 @@ pub fn hear(on: On, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         // https://learn.microsoft.com/windows/win32/inputdev/wm-mousewheel
         WM_MOUSEWHEEL => note(on, Heard::Wheel((w.0 >> 16) as i16 as i32)),
         WM_SETCURSOR => {
-            let shape = NOTES.with(|n| n.shape.get()).unwrap_or(IDC_ARROW);
-            unsafe {
-                if let Ok(shape) = LoadCursorW(None, shape) {
-                    SetCursor(Some(shape));
-                }
-            }
+            wear(NOTES.with(|n| n.shape.get()).unwrap_or(IDC_ARROW));
             return Some(LRESULT(1));
         }
         _ => return None,

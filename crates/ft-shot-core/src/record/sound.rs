@@ -357,7 +357,7 @@ pub fn level(peak: f32) -> u8 {
 /// How long a microphone may give nothing before that is said (SC-REQ-1141).
 const PATIENCE: u64 = 5 * SECOND;
 
-/// Whether a microphone that was turned on, or changed, has given anything yet.
+/// Whether a microphone has given anything since it was opened.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Quiet {
     since: Option<u64>,
@@ -369,7 +369,7 @@ impl Quiet {
     /// the microphone is not open. True if there was nothing for too long.
     pub fn look(&mut self, now: u64, peak: Option<f32>) -> bool {
         let Some(peak) = peak else {
-            self.since = None;
+            *self = Self::default();
             return false;
         };
         self.heard |= peak >= SILENT;

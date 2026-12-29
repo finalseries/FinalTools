@@ -116,6 +116,11 @@ fn faces() -> Vec<Face> {
     ]
 }
 
+const PART_LOW: DesktopRect = DesktopRect {
+    top: 100,
+    bottom: 400,
+    ..PART
+};
 const PART: DesktopRect = DesktopRect {
     left: 400,
     top: 200,
@@ -398,7 +403,9 @@ fn nothing_is_over_the_region_without_need() {
                 }
                 assert_eq!(
                     filmed.cramped,
-                    face.panel.is_some() && filmed.panel.is_none()
+                    face.panel.is_some()
+                        && (filmed.panel.is_none()
+                            || (filmed.notes.is_none() && !face.notes.is_empty()))
                 );
             }
         }
@@ -415,6 +422,30 @@ fn nothing_is_over_the_region_without_need() {
         assert!(fits_beside(&layout, PART, shown));
         assert!(!fits_beside(&layout, on.rect, shown));
     }
+}
+
+/// Why it can not start is said in any case, and a panel can be closed.
+#[test]
+fn a_note_goes_before_the_panel() {
+    const LONG: &str =
+        "It is long enough to be above or below the panel, and not beside it, wherever the bar is.";
+    let _guard = gdi();
+    let on = screen(1280, 432, 96);
+    let mut face = Face::ready(SIZE, &common(true, Tools::Never), false, true);
+    let mut cramped = 0;
+    for x in [700, 1000, 1280] {
+        let plan = |face: &Face| Plan::of(face, on, PART_LOW, Some(Point { x, y: 0 }), true, None);
+        for lines in 1..=16 {
+            (face.notes, face.panel) = (vec![LONG; lines], None);
+            let alone = plan(&face);
+            assert!(alone.notes.is_some() && !alone.cramped);
+            face.panel = Some(sound_panel(LISTED));
+            let both = plan(&face);
+            assert_eq!(both.cramped, both.notes.is_none() || both.panel.is_none());
+            cramped += usize::from(both.cramped);
+        }
+    }
+    assert!(cramped > 0);
 }
 
 /// SC-REQ-1140: only of a source that is on, and only on its plate.

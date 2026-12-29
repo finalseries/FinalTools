@@ -925,6 +925,8 @@ impl Plan {
                 room.apart = None;
                 room.find(&taken, left, size)
             });
+            // The panel can be closed, and what is said there not.
+            this.cramped |= r.is_none() && this.panel.is_some();
             this.inside |= r.is_some_and(over);
             this.notes = r;
             taken.extend(r);

@@ -4,7 +4,7 @@ use super::{
     encode::{decoded, heard, pictures, probe, put_in_order, there, Error, Film, Writer},
     files,
     grab::{Look, Screen},
-    hear::{Ear, Found, Microphones, State as Hearing},
+    hear::{unknown, Ear, Found, Microphones, State as Hearing},
     job::{now, Job, Order, Plan, Stage, View},
     mouse::{note, Heard, On},
     Ears, Open, Recording, Strip,
@@ -31,7 +31,9 @@ use std::{
     time::Duration,
 };
 use windows::Win32::{
-    Foundation::{LPARAM, WPARAM},
+    Foundation::{
+        ERROR_NOT_FOUND, E_ACCESSDENIED, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, LPARAM, WPARAM,
+    },
     System::Com::{CoInitializeEx, COINIT_MULTITHREADED},
     UI::WindowsAndMessaging::*,
 };
@@ -979,6 +981,63 @@ fn a_volume_follows_the_mouse_and_is_kept() {
     poll(&mut this);
     assert_eq!(this.sounds().microphone_volume, Volume::MOST);
     assert_eq!(this.sounds().system_volume, Volume::PLAIN);
+}
+
+/// The mouse can be further when it is let go than where it was last seen.
+#[test]
+fn what_is_dragged_ends_where_the_mouse_is_let_go() {
+    let _guard = gdi();
+    let Some(mut this) = recording() else { return };
+    this.ears.microphones = Microphones::of_test(Found::default());
+    poll(&mut this);
+    click(&mut this, Button::Sounds);
+    let slider = Button::Volume(Source::System);
+    let field = this.strip.plan.as_ref().unwrap().field(slider).unwrap();
+    let at = |x| Point {
+        x,
+        y: middle(field).y,
+    };
+    send(&this, WM_LBUTTONDOWN, middle(field));
+    send(&this, WM_MOUSEMOVE, at(field.left + field.width() / 4));
+    send(&this, WM_LBUTTONUP, at(field.left));
+    poll(&mut this);
+    assert_eq!(this.sounds().volume(Source::System).percent(), 0);
+}
+
+/// What the last one gave is not taken for a sound of the next.
+#[test]
+fn another_microphone_has_to_be_heard_itself() {
+    let mut ears = ears(Sounds::default(), Found::default());
+    ears.microphone = Ear::of_test(Source::Microphone);
+    let loud = |ears: &Ears| ears.microphone.hear(now(), &[[0.5; 2]; 480], false);
+    let heard = |ears: &mut Ears| {
+        ears.measure();
+        let mut quiet = ears.quiet;
+        !quiet.look(now(), Some(0.)) && !quiet.look(now() + 6 * SECOND, Some(0.))
+    };
+    ears.microphone.open(false);
+    assert!(!heard(&mut ears));
+    loud(&ears);
+    assert!(heard(&mut ears) && heard(&mut ears));
+    // Nobody looked while it was opened.
+    loud(&ears);
+    ears.microphone.open(true);
+    assert!(!heard(&mut ears));
+    loud(&ears);
+    assert!(heard(&mut ears));
+    // Turned on again.
+    loud(&ears);
+    ears.flip(Source::Microphone);
+    ears.flip(Source::Microphone);
+    assert_eq!(ears.microphone.peaks(), (0., 0.));
+}
+
+/// SC-EDGE-1117: only if it is not there.
+#[test]
+fn only_an_unknown_microphone_is_replaced() {
+    let is = |code| unknown(&windows::core::Error::from_hresult(code));
+    assert!(is(ERROR_NOT_FOUND.to_hresult()) && is(E_INVALIDARG));
+    assert!(!is(E_FAIL) && !is(E_OUTOFMEMORY) && !is(E_ACCESSDENIED));
 }
 
 /// SC-REQ-1138: it can be unplugged, or another one plugged in, in between.
