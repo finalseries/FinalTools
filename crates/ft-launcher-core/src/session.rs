@@ -1680,16 +1680,27 @@ impl Session {
             self.view.selected = Some(to);
             return;
         };
-        // The same pick is selected in what showed since, where it still is.
-        let id = self.pick_id_in(seen, to);
-        let find = |v: &View| id.as_ref().and_then(|id| self.find_pick_in(v, id));
-        let later: Vec<_> = self.files.late[i + 1..].iter().map(|l| find(&l.view)).collect();
-        let now = find(&self.view);
+        // The same pick is selected now, where it still is. What showed in between showed as it was.
+        let now = self.pick_id_in(seen, to).and_then(|id| self.find_pick(&id));
         self.files.late[i].view.selected = Some(to);
-        for (late, n) in self.files.late[i + 1..].iter_mut().zip(later) {
-            late.view.selected = n.or(late.view.selected);
+        if now.is_some() && now != self.view.selected {
+            if self.files.late[i].shown_at.is_some() {
+                self.keep_seen(self.view.clone());
+            }
+            self.view.selected = now;
         }
-        self.view.selected = now.or(self.view.selected);
+    }
+
+    /// The next frame differs from `seen` by more than what the person did on it: keys made before it are for `seen`. Of
+    /// several changes before that frame, the first found what is on the screen.
+    fn keep_seen(&mut self, seen: View) {
+        self.files.generation += 1;
+        if self.files.late.last().is_none_or(|l| l.shown_at.is_some()) {
+            self.files.late.push(Late { view: seen, shown_at: None });
+        }
+        if self.files.late.len() > MAX_LATE {
+            self.files.late.remove(0);
+        }
     }
 
     /// Other files are to show, after everything else may be on the screen: what stands above them stays where it is, and so
@@ -1717,14 +1728,7 @@ impl Session {
             self.view.reveal(self.visible_lines());
         }
         if before.files != self.view.files || before.lines != self.view.lines {
-            self.files.generation += 1;
-            // Of several answers before the next frame, the first found what is on the screen.
-            if self.files.late.last().is_none_or(|l| l.shown_at.is_some()) {
-                self.files.late.push(Late { view: before, shown_at: None });
-            }
-            if self.files.late.len() > MAX_LATE {
-                self.files.late.remove(0);
-            }
+            self.keep_seen(before);
         }
         out.push(Effect::Redraw);
     }

@@ -515,6 +515,19 @@ fn keys_from_before_earlier_frames() {
     let mut h = twice();
     h.key(Key::Down, 105);
     assert_eq!(h.selected(), SEARCH, "from the only file that showed");
+
+    // An arrow that waited while a frame showed: what that frame showed stays what `Enter` was for.
+    let mut h = twice();
+    h.key(Key::Down, 90);
+    assert_eq!(launched(&h.key(Key::Enter, 105)), Some(&opened("报告 1.docx")));
+    for (made, opens) in [(105, true), (121, false)] {
+        let mut h = H::new(&[]);
+        h.type_with("报告", &["报告 1.docx"]);
+        h.key(Key::Down, 0);
+        assert_eq!(h.selected(), SAVE);
+        h.drawn(120);
+        assert_eq!(launched(&h.key(Key::Enter, made)).is_some(), opens, "{made}");
+    }
 }
 
 /// An arrow that led nowhere is no choice of the person.
