@@ -155,17 +155,21 @@ with `Event::FilesFound`.
 
 **Asking.** Once for each text, while files are switched on, the window shows and nothing is attached. The first question
 is for 16: 8 show, and the others stand in for those that show as entries already (REQ-1420). 显示更多文件 asks again, for
-200. After a change on the drives the session asks again and keeps what it has until the answer comes.
+200. After a change on the drives the session asks again and keeps what it has until the answer comes. Every question has
+its own number, and an answer never replaces that of a later question. One to an earlier question for the same text still
+shows, so that drives where something changes all the time do not keep the files away.
 
 **Late answers (REQ-1418).** Lines above the files stay where they are, and so does the selection when there are any or
 when the person has moved it. Otherwise the first file is selected. `Enter` made before the frame with the files was on
-the screen is for what was selected before them. A click made before it does nothing from the first file on, because
-another line was there. The window reports that frame with `Event::FilesShown`, as it does for a confirm step.
+the screen is for what was selected before them, also when that file is not among those that show now. A click made
+before it does nothing from the first file on, because another line was there. The window reports that frame with `Event::FilesShown`, as it does for a confirm step.
 
 **Another text.** The files of the text before go at once.
 
 **Opening.** The path is passed on in UTF-16 as Windows gave it. The window has hidden by then and forgets the files, so
-one that is gone does not stay (REQ-1424); the notice for it is not written to the log (SAFE-1404).
+one that is gone does not stay. The window may show again before that is known: the file is then taken out, stays out until
+others are found, and `Effect::FileGone` tells the search about it (REQ-1424). The notice is not written to the log
+(SAFE-1404).
 
 **Not an entry.** A file has no key, so it cannot be pinned, be recent or be learned (REQ-1423).
 

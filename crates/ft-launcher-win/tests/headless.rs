@@ -207,7 +207,7 @@ fn launching_what_is_gone_fails() {
         // One of them has a name that is no text.
         for name in [vec![], vec![0xD800]] {
             let path = FilePath(gone.encode_utf16().chain(name).collect());
-            assert_eq!(launch(&LaunchRequest::File { path, how }), LaunchOutcome::Failed);
+            assert_eq!(launch(&LaunchRequest::File { path, how }), LaunchOutcome::Gone);
         }
     }
     let path = FilePath(lnk.as_os_str().encode_wide().collect());

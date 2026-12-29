@@ -2,6 +2,7 @@
 //! already hidden and allowed any process to take the foreground.
 
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 
@@ -34,6 +35,10 @@ pub fn launch(request: &LaunchRequest) -> LaunchOutcome {
 fn open_found(path: &FilePath, how: FileUse) -> LaunchOutcome {
     let path = OsString::from_wide(&path.0);
     let path = Path::new(&path);
+    // A link whose target is gone is still there itself.
+    if path.symlink_metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+        return LaunchOutcome::Gone;
+    }
     if how == FileUse::OpenLocation {
         return open_location(path);
     }

@@ -2006,7 +2006,7 @@ fn apply(effect: Effect) {
             }
         }
         // The files are looked for by a program of their own, which nothing starts yet.
-        Effect::FindFiles { .. } => {}
+        Effect::FindFiles { .. } | Effect::FileGone { .. } => {}
         Effect::ShowFileMenu { path, items } => {
             if let Some(item) = show_menu(items, file_look, menu_point()) {
                 dispatch(Event::FileMenuChosen { path, item });

@@ -21,6 +21,8 @@ const MORE: &str = "more";
 struct H {
     s: Session,
     now: u64,
+    /// The questions so far: their ids, texts, and whether for all.
+    questions: Vec<(u64, String, bool)>,
 }
 
 fn path(name: &str) -> FilePath {
@@ -33,14 +35,14 @@ fn row(name: &str) -> FileRow {
 
 /// The question among the effects: the text, whether for all, how many.
 fn asked(fx: &[Effect]) -> Option<(String, bool, usize)> {
-    fx.iter().find_map(|e| if let Effect::FindFiles { text, all, limit } = e { Some((text.clone(), *all, *limit)) } else { None })
+    fx.iter().find_map(|e| if let Effect::FindFiles { text, limit, .. } = e { Some((text.clone(), *limit == MAX_FILES, *limit)) } else { None })
 }
 
 impl H {
     fn new(items: &[&str]) -> H {
         let b = RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
         let monitors = vec![MonitorInfo { primary: true, bounds: b, work: RectPx { bottom: 1032, ..b }, dpi: Dpi(96) }];
-        let mut h = H { s: Session::with_actions(Settings::default(), UserData::default(), monitors, ActionSettings::default()), now: 0 };
+        let mut h = H { s: Session::with_actions(Settings::default(), UserData::default(), monitors, ActionSettings::default()), now: 0, questions: Vec::new() };
         let mut b = CatalogBuilder::new();
         for src in SOURCES {
             b.apply(src, ScanOutcome::Ok(Vec::new()));
@@ -56,7 +58,12 @@ impl H {
 
     fn ev(&mut self, e: Event) -> Vec<Effect> {
         self.now += 1;
-        self.s.handle(self.now, e)
+        let fx = self.s.handle(self.now, e);
+        self.questions.extend(fx.iter().filter_map(|e| match e {
+            Effect::FindFiles { id, text, limit } => Some((*id, text.clone(), *limit == MAX_FILES)),
+            _ => None,
+        }));
+        fx
     }
 
     fn type_text(&mut self, text: &str) -> Vec<Effect> {
@@ -67,8 +74,14 @@ impl H {
         fx
     }
 
+    /// The answer to the last question of this kind.
     fn found(&mut self, text: &str, all: bool, total: u64, names: &[&str]) -> Vec<Effect> {
-        self.ev(Event::FilesFound { text: text.into(), all, total, files: names.iter().map(|n| row(n)).collect() })
+        let id = self.questions.iter().rev().find(|q| q.1 == text && q.2 == all).map_or(0, |q| q.0);
+        self.answer(id, total, names)
+    }
+
+    fn answer(&mut self, id: u64, total: u64, names: &[&str]) -> Vec<Effect> {
+        self.ev(Event::FilesFound { id, total, files: names.iter().map(|n| row(n)).collect() })
     }
 
     /// Types `text`, and gives the files the way the host does.
@@ -202,8 +215,10 @@ fn files_that_come_late_leave_the_selection() {
     let mut h = H::new(&[]);
     h.type_with("报告", &["报告 1.docx", "报告 2.docx"]);
     h.key(Key::Down, 5);
+    h.ev(Event::FilesChanged);
     h.found("报告", false, 3, &["报告 0.docx", "报告 1.docx", "报告 2.docx"]);
     assert_eq!(h.selected(), "报告 2.docx");
+    h.ev(Event::FilesChanged);
     h.found("报告", false, 1, &["报告 0.docx"]);
     assert_eq!(h.selected(), SAVE, "gone: what stands in its place now");
 }
@@ -350,6 +365,109 @@ fn the_menu_of_a_file() {
         h.type_with("setup", &["setup.exe"]);
         assert_eq!(launched(&choose(&mut h, "setup.exe", item)), Some(&LaunchRequest::File { path: path("setup.exe"), how }));
     }
+}
+
+/// REQ-1424: the window may show again before it is known that the file is gone.
+#[test]
+fn a_file_that_is_gone_goes() {
+    let mut h = H::new(&[]);
+    h.type_with("报告", &["报告 1.docx", "报告 2.docx"]);
+    let fx = h.key(Key::Enter, 9);
+    let Some(Effect::Launch { ticket, .. }) = fx.iter().find(|e| matches!(e, Effect::Launch { .. })) else { panic!() };
+    h.ev(Event::Hotkey { focused: false, at: AT });
+    h.found("报告", false, 2, &["报告 1.docx", "报告 2.docx"]);
+    let fx = h.ev(Event::LaunchFinished { ticket: *ticket, outcome: LaunchOutcome::Gone });
+    assert!(fx.contains(&Effect::Notify(Notice::FileFailed { name: "报告 1.docx".into() })));
+    assert!(fx.contains(&Effect::FileGone { path: path("报告 1.docx") }));
+    assert_eq!((h.picks(), h.s.view().files_total), (vec!["报告 2.docx".into(), SEARCH.into(), SAVE.into()], 1));
+    // Not in the next showing either, until others are found.
+    h.ev(Event::Deactivated);
+    h.ev(Event::Hotkey { focused: false, at: AT });
+    h.found("报告", false, 2, &["报告 1.docx", "报告 2.docx"]);
+    assert_eq!(h.picks(), ["报告 2.docx", SEARCH, SAVE]);
+    h.ev(Event::FilesChanged);
+    h.found("报告", false, 2, &["报告 1.docx", "报告 2.docx"]);
+    assert_eq!(h.picks().len(), 4, "it was put back");
+}
+
+/// An answer never replaces a later one, and is shown even when it is asked again in the meantime.
+#[test]
+fn answers_out_of_order() {
+    let mut h = H::new(&[]);
+    h.type_text("报告");
+    h.ev(Event::FilesChanged);
+    h.ev(Event::FilesChanged);
+    let ids: Vec<u64> = h.questions.iter().map(|q| q.0).collect();
+    assert_eq!(ids.len(), 3);
+    h.answer(ids[0], 1, &["报告 0.docx"]);
+    assert_eq!(h.selected(), "报告 0.docx");
+    h.answer(ids[2], 1, &["报告 2.docx"]);
+    h.answer(ids[1], 1, &["报告 1.docx"]);
+    assert_eq!(h.selected(), "报告 2.docx");
+    // The same text again is another question.
+    h.type_text("报");
+    h.type_text("报告");
+    h.answer(ids[2], 1, &["报告 2.docx"]);
+    assert_eq!(h.picks(), [SEARCH, SAVE]);
+}
+
+/// REQ-1418: notes that are looked for again stay while files come.
+#[test]
+fn files_do_not_take_the_notes_away() {
+    let mut h = H::new(&[]);
+    h.type_text("报告");
+    let note = NoteRow { note: [1; 16], name: "笔记".into(), name_marks: vec![], text: String::new(), text_marks: vec![] };
+    h.ev(Event::NotesChanged);
+    h.ev(Event::NotesFound { text: "报告".into(), notes: vec![note] });
+    h.ev(Event::NotesChanged);
+    h.found("报告", false, 1, &["报告 1.docx"]);
+    assert_eq!(h.picks(), ["笔记", "报告 1.docx", SEARCH, SAVE]);
+    assert_eq!((h.selected().as_str(), h.s.notes_wanted()), ("笔记", Some("报告")));
+}
+
+/// REQ-1418: `Enter` before the frame opens the file that was selected, wherever it is now, and nothing that took its place.
+#[test]
+fn enter_before_the_frame_of_a_second_answer() {
+    let mut h = H::new(&[]);
+    let all = names(9);
+    h.type_text("报告");
+    h.found("报告", false, 8, &refs(&all[1..]));
+    h.drawn(100);
+    (0..7).for_each(|_| drop(h.key(Key::Down, 101)));
+    assert_eq!(h.selected(), all[8]);
+    h.ev(Event::FilesChanged);
+    h.found("报告", false, 9, &refs(&all));
+    assert!(!h.picks().contains(&all[8]));
+    assert_eq!(launched(&h.key(Key::Enter, 102)), Some(&opened(&all[8])));
+
+    // 显示更多文件 went, and a web search stands there.
+    let mut h = H::new(&[]);
+    h.type_text("报告");
+    h.found("报告", false, 9, &refs(&all));
+    h.drawn(100);
+    (0..8).for_each(|_| drop(h.key(Key::Down, 101)));
+    assert_eq!(h.selected(), MORE);
+    h.ev(Event::FilesChanged);
+    h.found("报告", false, 8, &refs(&all[..8]));
+    assert_eq!(h.selected(), SEARCH);
+    assert!(h.key(Key::Enter, 102).is_empty());
+    h.drawn(110);
+    assert!(!h.key(Key::Enter, 111).is_empty());
+}
+
+/// REQ-1417: all of the first ones show as entries, and there are more.
+#[test]
+fn more_files_when_the_first_ones_are_entries() {
+    let all = names(17);
+    let items: Vec<String> = all[..16].iter().map(|n| format!(r"D:\文件\{n}")).collect();
+    let mut h = H::new(&refs(&items));
+    h.type_text("报告");
+    h.found("报告", false, 17, &refs(&all[..16]));
+    let at = h.picks().iter().position(|p| p == MORE).expect("there is another");
+    assert!(h.s.view().files.is_empty());
+    h.ev(Event::RowClicked(at));
+    h.found("报告", true, 17, &refs(&all));
+    assert_eq!((h.s.view().files.len(), h.selected()), (1, all[16].clone()));
 }
 
 /// SAFE-1404: what may be written into a log says nothing about the files.

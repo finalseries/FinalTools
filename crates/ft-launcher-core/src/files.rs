@@ -82,10 +82,9 @@ pub enum FileUse {
     OpenLocation,
 }
 
-/// The files that were found for a text of the box.
+/// The files that were found for the text in the box.
 #[derive(Clone, Debug)]
 pub(crate) struct FilesFound {
-    pub text: String,
     /// They were asked for after 显示更多文件.
     pub all: bool,
     pub total: u64,
@@ -102,8 +101,8 @@ pub(crate) struct FilesShown {
 }
 
 impl FilesFound {
-    /// Those that no entry shows already.
-    pub fn beside(&self, entries: &[Row]) -> FilesShown {
+    /// Those that no entry shows already, without those that turned out to be gone.
+    pub fn beside(&self, entries: &[Row], gone: &[FilePath]) -> FilesShown {
         let mut known = HashSet::new();
         for e in entries.iter().map(|r| &r.entry) {
             known.extend(e.location.as_deref().map(PathKey::from_windows_path));
@@ -111,7 +110,9 @@ impl FilesFound {
                 known.insert(PathKey::from_windows_path(file));
             }
         }
-        let is_new = |f: &&FileRow| known.is_empty() || !known.contains(&PathKey::from_windows_path(&f.path.text()));
+        let is_new = |f: &&FileRow| {
+            !gone.contains(&f.path) && (known.is_empty() || !known.contains(&PathKey::from_windows_path(&f.path.text())))
+        };
         let mut files: Vec<FileRow> = self.files.iter().filter(is_new).cloned().collect();
         let total = self.total.saturating_sub((self.files.len() - files.len()) as u64).max(files.len() as u64);
         files.truncate(if self.all { MAX_FILES } else { FEW_FILES });

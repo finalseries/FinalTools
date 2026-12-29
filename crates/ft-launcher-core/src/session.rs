@@ -435,7 +435,10 @@ impl View {
     }
 
     fn push_files(&mut self, found: FilesShown, all: bool) {
-        if all && !found.files.is_empty() {
+        if found.files.is_empty() && !found.more {
+            return;
+        }
+        if all {
             self.lines.push(Line::Header(Section::Files));
         }
         self.lines.extend((0..found.files.len()).map(Line::File));
@@ -710,6 +713,8 @@ pub enum LaunchRequest {
 pub enum LaunchOutcome {
     Started,
     Failed,
+    /// The file or folder of a [`LaunchRequest::File`] is not there any more.
+    Gone,
     /// The user said no to the elevation prompt (REQ-75).
     Cancelled,
 }
@@ -881,8 +886,8 @@ pub enum Event {
     NotesChanged,
     /// Whether files are looked for (14's REQ-1401).
     FilesOn(bool),
-    /// What [`Effect::FindFiles`] asked for: the first files, and how many there are.
-    FilesFound { text: String, all: bool, total: u64, files: Vec<FileRow> },
+    /// The answer to the [`Effect::FindFiles`] with this `id`: the first files, and how many there are.
+    FilesFound { id: u64, total: u64, files: Vec<FileRow> },
     /// Other files than before may be found: they are asked for again. Those found before stay until then.
     FilesChanged,
     /// A frame drew the files of `generation` ([`Session::files_unshown`]) at `at`, on the message clock.
@@ -995,7 +1000,9 @@ pub enum Effect {
     ShowNoteMenu { note: [u8; 16] },
     /// Look for files by `text`, `limit` of them at most. The answer comes back as [`Event::FilesFound`]; one for an
     /// earlier text is of no use any more.
-    FindFiles { text: String, all: bool, limit: usize },
+    FindFiles { id: u64, text: String, limit: usize },
+    /// This file turned out to be gone, which whoever finds the files does not know yet.
+    FileGone { path: FilePath },
     /// Show the menu of this file, at the selected row.
     ShowFileMenu { path: FilePath, items: Vec<FileItem> },
     /// Show the item menu of this entry, at the selected row.
@@ -1079,8 +1086,8 @@ pub struct Session {
     placement: Option<Placement>,
     view: View,
     pending: BTreeMap<u64, Pending>,
-    /// Files being opened, by ticket: their names, for the notice when it fails.
-    opening: BTreeMap<u64, String>,
+    /// Files being opened, by ticket.
+    opening: BTreeMap<u64, FilePath>,
     /// Actions run and not finished, by ticket.
     running: BTreeMap<u64, Running>,
     next_ticket: u64,
@@ -1160,6 +1167,12 @@ struct Files {
     found: Option<FilesFound>,
     /// What was asked for last: the text, and whether all of them.
     asked: Option<(String, bool)>,
+    /// The `id` of the last question, and the first one whose answer still counts. Files that change all the time do not
+    /// keep an answer from being shown, but an older one never replaces a newer one.
+    last: u64,
+    counts_from: u64,
+    /// Files that were found, and were gone when they were opened: left out until others are found.
+    gone: Vec<FilePath>,
     /// 显示更多文件 was chosen.
     all: bool,
     /// The person went to another pick than the one that was selected for the text.
@@ -1613,7 +1626,8 @@ impl Session {
             return None;
         }
         self.files.asked = Some((text.clone(), all));
-        Some(Effect::FindFiles { text: text.clone(), all, limit: wanted(all) })
+        self.files.last += 1;
+        Some(Effect::FindFiles { id: self.files.last, text: text.clone(), limit: wanted(all) })
     }
 
     fn shows_files(&self) -> bool {
@@ -1622,7 +1636,9 @@ impl Session {
 
     /// The box has another text, or shows again: nothing that was found or chosen before counts.
     fn forget_files(&mut self) {
-        self.files = Files { on: self.files.on, generation: self.files.generation, ..Files::default() };
+        let Files { on, generation, last, .. } = self.files;
+        let gone = std::mem::take(&mut self.files.gone);
+        self.files = Files { on, generation, last, counts_from: last + 1, gone, ..Files::default() };
     }
 
     /// The files whose lines no frame has shown yet. The window says so with [`Event::FilesShown`] once one has.
@@ -1631,16 +1647,23 @@ impl Session {
         (unshown && self.asking.is_none()).then_some(self.files.generation)
     }
 
-    /// Files came, after everything else may be on the screen: what stands above them stays where it is, and so does the
-    /// selection, unless nothing stands there and the person has not moved it (14's REQ-1418).
-    fn take_files(&mut self, found: FilesFound, out: &mut Vec<Effect>) {
-        if !self.visible || !self.shows_files() || found.text != self.text || found.all != self.files.all {
+    /// Other files are to show, after everything else may be on the screen: what stands above them stays where it is, and so
+    /// does the selection, unless nothing stands there and the person has not moved it (14's REQ-1418).
+    fn show_files(&mut self, out: &mut Vec<Effect>) {
+        if !self.visible || !self.shows_files() {
             return;
         }
         let was = self.view.selected.and_then(|n| self.pick_id(n));
-        let (selected, top, had) = (self.view.selected, self.view.top, self.view.files.clone());
-        self.files.found = Some(found);
+        let (selected, top, had) = (self.view.selected, self.view.top, (self.view.files.clone(), self.view.lines.clone()));
+        // Notes that are being looked for again stay until they are found.
+        let old_notes = self.notes.is_none() && !self.view.notes.is_empty();
+        if old_notes {
+            self.notes = Some(NotesFound { text: self.text.clone(), notes: self.view.notes.clone() });
+        }
         self.rebuild_view();
+        if old_notes {
+            self.notes = None;
+        }
         let stays = self.files.moved || self.view.picks_above_files() > 0;
         if stays {
             let n = was.as_ref().and_then(|id| self.find_pick(id)).or(selected);
@@ -1648,7 +1671,7 @@ impl Session {
             self.view.top = top.min(self.view.lines.len().saturating_sub(self.visible_lines()));
             self.view.reveal(self.visible_lines());
         }
-        if had != self.view.files {
+        if had.0 != self.view.files || had.1 != self.view.lines {
             // Of several answers before the next frame, the first found what is on the screen.
             let was = match self.files.late.take() {
                 Some(late) if late.shown_at.is_none() => late.was,
@@ -1664,8 +1687,7 @@ impl Session {
     fn use_file(&mut self, now: u64, path: FilePath, how: FileUse, out: &mut Vec<Effect>) {
         let ticket = self.next_ticket;
         self.next_ticket += 1;
-        let name = crate::pathkey::file_name(&path.text()).to_string();
-        self.opening.insert(ticket, name);
+        self.opening.insert(ticket, path.clone());
         self.hide(now, false, out);
         out.push(Effect::Launch { ticket, request: LaunchRequest::File { path, how } });
     }
@@ -1798,8 +1820,17 @@ impl Session {
                     self.refresh(&mut out);
                 }
             }
-            Event::FilesFound { text, all, total, files } => self.take_files(FilesFound { text, all, total, files }, &mut out),
-            Event::FilesChanged => self.files.asked = None,
+            Event::FilesFound { id, total, files } => {
+                if id >= self.files.counts_from {
+                    self.files.counts_from = id + 1;
+                    self.files.found = Some(FilesFound { all: self.files.all, total, files });
+                    self.show_files(&mut out);
+                }
+            }
+            Event::FilesChanged => {
+                self.files.asked = None;
+                self.files.gone.clear();
+            }
             Event::FilesShown { generation, at } => {
                 if let Some(late) = self.files.late.as_mut().filter(|l| generation == self.files.generation && l.shown_at.is_none()) {
                     late.shown_at = Some(at);
@@ -2039,8 +2070,15 @@ impl Session {
                 self.refresh(&mut out);
             }
             Event::LaunchFinished { ticket, outcome } => {
-                if let Some(name) = self.opening.remove(&ticket).filter(|_| outcome == LaunchOutcome::Failed) {
+                if let Some(path) = self.opening.remove(&ticket).filter(|_| matches!(outcome, LaunchOutcome::Failed | LaunchOutcome::Gone)) {
+                    let name = crate::pathkey::file_name(&path.text()).to_string();
                     out.push(Effect::Notify(Notice::FileFailed { name }));
+                    if outcome == LaunchOutcome::Gone {
+                        // The window may show again already, with this file in it (14's REQ-1424).
+                        self.files.gone.push(path.clone());
+                        self.show_files(&mut out);
+                        out.push(Effect::FileGone { path });
+                    }
                 }
                 if let Some(p) = self.pending.remove(&ticket) {
                     // An entry removed since the launch records nothing; neither does one removed and added back
@@ -2053,7 +2091,7 @@ impl Session {
                             self.refresh(&mut out);
                         }
                         LaunchOutcome::Started | LaunchOutcome::Cancelled => {}
-                        LaunchOutcome::Failed => {
+                        LaunchOutcome::Failed | LaunchOutcome::Gone => {
                             let name = self.set.get(&p.key).map_or_else(|| p.key.as_str().to_string(), |i| i.entry.name.display.to_string());
                             out.push(Effect::Notify(Notice::LaunchFailed { name }));
                         }
@@ -2344,7 +2382,14 @@ impl Session {
             }
             Key::Enter => {
                 // Files that came since did not show yet: what was selected before them is meant.
-                let late = self.files.late.as_ref().filter(|l| l.before(made)).map(|l| l.was.as_ref().and_then(|id| self.find_pick(id)));
+                let late = self.files.late.as_ref().filter(|l| l.before(made)).map(|l| l.was.as_ref());
+                if let Some(Some(PickId::File(path))) = late {
+                    // It may not be among those that show now.
+                    let path = path.clone();
+                    self.use_file(now, path, FileUse::Open, out);
+                    return;
+                }
+                let late = late.map(|was| was.and_then(|id| self.find_pick(id)));
                 if let Some(s) = late.unwrap_or(self.view.selected).filter(|&s| self.may_open(s, made)) {
                     self.open(now, s, out);
                 }
@@ -2400,7 +2445,10 @@ impl Session {
             Some(Pick::MoreFiles) => {
                 // The selection stays at this place, on the first of the files that come.
                 self.view.selected = Some(n);
-                (self.files.all, self.files.moved) = (true, true);
+                self.files.moved = true;
+                if !std::mem::replace(&mut self.files.all, true) {
+                    self.files.counts_from = self.files.last + 1;
+                }
             }
             Some(Pick::Extension(row)) if self.is_plugin(&row.extension.key) => {
                 out.push(Effect::OpenPlugin(row.extension.key.clone()));
@@ -3002,7 +3050,7 @@ impl Session {
                 }
                 // 03's REQ-301: the recognized actions, the notes, the web searches and save as note, on the typed text.
                 let mut files = match &self.files.found {
-                    Some(found) if found.text == self.text && self.shows_files() => found.beside(&view.rows),
+                    Some(found) if self.shows_files() => found.beside(&view.rows, &self.files.gone),
                     _ => FilesShown::default(),
                 };
                 let all_files = self.files.found.as_ref().is_some_and(|f| f.all);
@@ -3014,17 +3062,13 @@ impl Session {
                     let section = section_of(&c);
                     if section != Section::Recognized {
                         view.push_notes(std::mem::take(&mut notes));
-                        if !files.files.is_empty() {
-                            view.push_files(std::mem::take(&mut files), all_files);
-                        }
+                        view.push_files(std::mem::take(&mut files), all_files);
                     }
                     view.lines.push(Line::Action(view.actions.len()));
                     view.actions.push(ActionRow { section, action: Action::Content(c), highlights: Vec::new(), matched: None });
                 }
                 view.push_notes(notes);
-                if !files.files.is_empty() {
-                    view.push_files(files, all_files);
-                }
+                view.push_files(files, all_files);
                 let leader = view.lines.iter().position(|l| matches!(l, Line::Extension(e) if view.extensions[*e].extension.leads(&q)));
                 if let Some(at) = leader {
                     view.lines[..=at].rotate_right(1);
