@@ -60,14 +60,18 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
 ## The language (04's REQ-442, 2026-12-27)
 
 - **Which one.** `Language` in `[Code]` and `language` in `app/setup_ui.rs` have one rule: a choice in
-  `setup-choices.txt` that FinalTools has not taken over yet, else 界面语言 in `preferences.json`, else Chinese on a
+  `setup-choices.txt` that FinalTools has not taken over yet, else 界面语言 in `preferences.json`, else Chinese where
+  a version before 0.12 ran, which had nothing else (section 17 of `docs/04-preferences/design.md`), else Chinese on a
   Windows shown in Chinese of either script and English on any other. Inno Setup's own detection does not do: it knows
   neither the settings nor that a Windows in Traditional Chinese gets the Simplified texts ("Simplified Chinese is
   excluded from consideration in this step if the user's UI language or locale ... is Traditional Chinese").
 - **The glass window** changes at once, in place. A language other than the one it came up in is written as
   `language\t<zh-CN|en>` with the other choices; coming back to that one writes none, so 跟随系统 stays. FinalTools takes it over
   before its first text (`setup::take_settings`). The silent Setup inside gets it as `/LANG=`, for its messages in `/TOLD=`.
-- **A silent run** writes no language and keeps one that waits.
+- **What it will be** stands on the first page of either window, in Chinese and in English, so whoever reads only one of
+  them learns it: the language FinalTools will have, and that it is the one of Windows where the setting stays 跟随系统.
+- **A silent run** writes no language and keeps one that waits. The Chinese of a version before 0.12 is kept by FinalTools
+  itself at its next start, whichever way it was updated.
 - **The wizard** has the choice in the line of its buttons, on the first page. Inno Setup reads its own texts once, so
   choosing the other language starts the wizard anew in it, with the plug-ins as they were checked. It
   is started anew in the same way where Setup came up in another language than the rule says. The new one gets the

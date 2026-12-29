@@ -1408,6 +1408,13 @@ behaves*? Then it is a setting.
 | The change | `language_sync` in `ft-launcher-win/src/app.rs` | Called where the settings are applied, so an import and 恢复默认 change it as the row on 常规 does |
 | The check | `crates/ft-common/tests/texts.rs` | Reads the sources: a text in one language only, or Chinese left in the English, fails |
 
+- **An update changes no language (2026-12-29).** Versions before 0.12 had only Chinese and no setting, so 跟随系统 turned
+  them English on any other Windows. `setup::keep_language` sets 简体中文 there, before the first text of a start, where the
+  setting is still 跟随系统 and a version before 0.12 ran on this data folder: the folder is older than 0.12.0, or the
+  `update: version` line of a start in `launcher.log` or `launcher.log.1` names one. Where neither says so, nothing is
+  changed. It looks once: `language-kept` in the data folder is written after it, on a first install too, and what the
+  person chooses from then on holds. The installer finds the same (`only_chinese_before`, `OnlyChineseBefore` in the
+  script), so it comes up in the language that will be used.
 - **One thread, one language.** A thread keeps the language of its first text until it asks again (`lang::follow`), so a
   sentence made of parts never mixes two. The window's thread changes with the setting; a worker that lives on follows
   between two jobs.

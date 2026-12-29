@@ -82,6 +82,8 @@ pub struct Scene {
     pub heading: String,
     /// The languages to choose from, at the end of the heading's line, and the one in use.
     pub languages: Vec<String>,
+    /// Which of them the program will have, a line for each language it is said in.
+    pub language_after: Vec<String>,
     pub language: usize,
     pub text: String,
     pub cards: Vec<Card>,
@@ -459,7 +461,8 @@ impl Setup {
                         d.child(self.options(&scene.languages, scene.language, t, |o| (("language", o), Event::Language(o))).flex_none())
                     }),
             )
-            .when(!scene.text.is_empty(), |d| d.child(div().mt(px(4.0)).text_color(t.secondary).child(shared(&scene.text))))
+            .children(scene.language_after.iter().map(|says| note(t, says)))
+            .when(!scene.text.is_empty(), |d| d.child(div().mt(px(if scene.language_after.is_empty() { 4.0 } else { 10.0 })).text_color(t.secondary).child(shared(&scene.text))))
             .when(!scene.keys.is_empty(), |d| d.child(Self::keycaps(&scene.keys, t)))
             .children(scene.progress.as_ref().map(|(percent, says)| Self::progress(*percent, says, t)))
             .when(scene.progress.is_none(), |d| {
