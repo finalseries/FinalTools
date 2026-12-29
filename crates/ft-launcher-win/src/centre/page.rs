@@ -131,7 +131,7 @@ pub enum PageId {
     About,
     /// 扩展 › 服务: the plug-ins that work with a service of the person's, and what they reach it through.
     Apps,
-    /// 扩展商店, which has the window to itself: from the column it is a step deeper, as 设置 is.
+    /// 扩展 › 商店, the page 管理中心 opens on.
     PluginStore,
     /// The store's page of one plug-in, reached from the store or from 我的扩展; no column lists it.
     PluginPage,
@@ -245,16 +245,15 @@ impl PageId {
         Section::ALL.into_iter().find(|s| s.pages().contains(&self)).map(Section::side)
     }
 
-    /// Whether the page has the window to itself: no column, and the box is its own or none.
+    /// Whether the box in the top row is the page's own, or there is none.
     pub fn is_store(self) -> bool {
         matches!(self, PageId::PluginStore | PageId::PluginPage)
     }
 
-    /// How deep the page lies: 设置 and the store are opened from 管理中心, the account and a plug-in's page from either. Going deeper remembers the page
-    /// it was gone from; coming back up forgets it.
+    /// How deep the page lies: 设置 is opened from 管理中心, the account and a plug-in's page from either. Going deeper remembers the page it was
+    /// gone from; coming back up forgets it.
     pub fn depth(self) -> u8 {
         match self.side() {
-            _ if self == PageId::PluginStore => 1,
             _ if self == PageId::PluginPage => 2,
             Some(Side::Manage) => 0,
             Some(Side::Settings) => 1,

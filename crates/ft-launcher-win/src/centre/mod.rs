@@ -864,6 +864,7 @@ fn build_scene() -> Scene {
     let side = side_shown();
     let app = plugins::current();
     let updates = app.as_ref().map_or(0, |n| n.updates());
+    let up = TRAIL.with(|t| t.borrow().last().map(|(p, _)| *p));
     let group = |name: &str, holds: &dyn Fn(PageId) -> bool| {
         let pages: Vec<NavPage> = searched
             .iter()
@@ -874,9 +875,9 @@ fn build_scene() -> Scene {
                 label: p.title().to_string(),
                 note: (*note).to_string(),
                 count: if *p == PageId::PluginsInstalled { updates } else { 0 },
-                leads: p.is_store(),
                 fold: if *p == PageId::PluginsInstalled { SEARCHED.with(|s| plugins::fold(app.as_ref(), &s.borrow(), FOLDED.with(|f| f.get()))) } else { None },
-                selected: *p == page,
+                // A plug-in's page is in no column: the one it was opened from stays marked.
+                selected: *p == page || (page == PageId::PluginPage && up == Some(*p)),
             })
             .collect();
         (!pages.is_empty()).then(|| NavGroup { name: name.to_string(), pages })
@@ -936,11 +937,10 @@ fn build_scene() -> Scene {
             items = std::mem::take(&mut drawn.items);
         }
     }
-    let store = ft_plugin_store::text::STORE_TITLE.s();
-    let from_store = TRAIL.with(|t| t.borrow().last().is_some_and(|(p, _)| *p == PageId::PluginStore));
     let (chip, search) = match page {
-        PageId::PluginStore => (store, ft_plugin_store::text::SEARCH.s()),
-        PageId::PluginPage => (if from_store { store } else { side.title() }, ""),
+        PageId::PluginStore => (side.title(), ft_plugin_store::text::SEARCH.s()),
+        // It leads back there.
+        PageId::PluginPage => (up.map_or(side.title(), PageId::title), ""),
         _ => (side.title(), side.search()),
     };
     let text = if page == PageId::PluginStore { plugins::query() } else { SEARCHED.with(|s| s.borrow().clone()) };
@@ -951,7 +951,6 @@ fn build_scene() -> Scene {
         back: page == PageId::PluginPage,
         search: search.to_string(),
         typed: (text, BOXED.with(|b| b.get())),
-        wide: page.is_store(),
         roster,
         lead: drawn.lead,
         foot: drawn.foot,
@@ -973,15 +972,14 @@ fn side_shown() -> Side {
     page.side().or_else(|| TRAIL.with(|t| t.borrow().last().and_then(|(p, _)| p.side()))).unwrap_or(Side::Manage)
 }
 
-/// The page `side` opens on: the first the window lists, but never the store, which is gone to only by the person: it
-/// connects to GitHub.
+/// The page `side` opens on: the first the window lists.
 fn first_of(side: Side) -> PageId {
-    side.sections().flat_map(section_pages).find(|p| !p.is_store()).unwrap_or(PageId::Launcher)
+    side.sections().flat_map(section_pages).next().unwrap_or(PageId::Launcher)
 }
 
 /// The page of `side` the person came from, else its first.
 fn last_of(side: Side) -> PageId {
-    TRAIL.with(|t| t.borrow().iter().map(|(p, _)| *p).find(|p| p.side() == Some(side) && !p.is_store())).unwrap_or_else(|| first_of(side))
+    TRAIL.with(|t| t.borrow().iter().map(|(p, _)| *p).find(|p| p.side() == Some(side))).unwrap_or_else(|| first_of(side))
 }
 
 /// The pages with hotkeys to record, on one recorder.
@@ -3120,7 +3118,10 @@ mod tests {
             assert_eq!(column(&scene), (vec![("扩展".to_string(), vec!["商店".to_string(), "我的扩展".to_string()])], vec!["我的扩展".to_string()]));
             assert_eq!((scene.chip.as_str(), scene.home.as_deref(), scene.in_settings), ("管理中心", None, false));
             assert_ne!(scene.page, before, "a new visit begins");
-            assert_eq!(first_of(Side::Manage), PageId::PluginsInstalled, "the store is listed first and is never opened by itself");
+            assert_eq!(first_of(Side::Manage), PageId::PluginStore, "what 管理中心 opens on");
+            go(PageId::PluginStore);
+            assert_eq!(column(&build_scene()).1, ["商店"]);
+            go(PageId::PluginsInstalled);
             // A page that is not listed here keeps the page shown.
             go(PageId::Commands);
             assert_eq!(shown_page(), Some(PageId::PluginsInstalled));
@@ -3129,9 +3130,10 @@ mod tests {
         .unwrap();
     }
 
-    /// The store has the window to itself, with a box of its own; a plug-in's page leads back to it as it was left.
+    /// The store has a box of its own beside the column; a plug-in's page leads back to it as it was left, and it stays marked
+    /// in the column meanwhile.
     #[test]
-    fn the_store_has_the_window_to_itself_and_is_come_back_to() {
+    fn the_store_has_its_own_box_and_is_come_back_to() {
         std::thread::spawn(|| {
             let entries = vec![plugins::tests::entry("echo", "0.2.0"), plugins::tests::entry("unit", "1.0.0")];
             thread_local!(static ENTRIES: RefCell<Vec<ft_plugin_store::index::Entry>> = const { RefCell::new(Vec::new()) });
@@ -3143,25 +3145,29 @@ mod tests {
             told(Event::Search("商店".into()));
             told(Event::Enter(SEARCH));
             let store = build_scene();
-            assert_eq!((store.chip.as_str(), store.back, store.wide, store.search.as_str(), store.typed.0.as_str()), ("扩展商店", false, true, "搜索扩展商店", ""));
+            assert_eq!((store.chip.as_str(), store.back, store.search.as_str(), store.typed.0.as_str()), ("管理中心", false, "搜索扩展商店", ""));
             told(Event::Search("unit".into()));
             told(Event::Step(1));
             assert_eq!(shown_page(), Some(PageId::PluginStore));
             told(Event::Select(plugins::ids::STORE_LIST, 0));
             let page = build_scene();
-            assert_eq!((shown_page(), page.chip.as_str(), page.back, page.wide, page.search.as_str()), (Some(PageId::PluginPage), "扩展商店", true, true, ""));
+            assert_eq!((shown_page(), page.chip.as_str(), page.back, page.search.as_str(), column(&page).1), (Some(PageId::PluginPage), "商店", true, "", vec!["商店".to_string()]));
             assert_ne!(page.page, store.page);
             told(Event::Leave);
             let back = build_scene();
             assert_eq!((back.page, back.typed.0.as_str()), (store.page, "unit"));
             assert_ne!(back.typed.1, page.typed.1, "the box is filled again");
-            told(Event::Leave);
+            // The row marked in the column leads back too.
+            told(Event::Select(plugins::ids::STORE_LIST, 0));
+            go(PageId::PluginStore);
+            assert_eq!(build_scene().page, store.page);
+            go(PageId::PluginsInstalled);
             let scene = build_scene();
-            assert_eq!((shown_page(), scene.typed.0.as_str(), scene.wide), (Some(PageId::PluginsInstalled), "", false));
+            assert_eq!((shown_page(), scene.typed.0.as_str()), (Some(PageId::PluginsInstalled), ""));
             assert_ne!(scene.page, store.page, "from the store it is a new visit");
             // From 我的扩展 the page of a plug-in leads back there.
             leads_to(plugins::Way::Page("echo".into()));
-            assert_eq!(build_scene().chip, "管理中心");
+            assert_eq!(build_scene().chip, "我的扩展");
             told(Event::Leave);
             assert_eq!((shown_page(), build_scene().page), (Some(PageId::PluginsInstalled), scene.page));
             leads_to(plugins::Way::Store("echo".into()));

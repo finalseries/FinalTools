@@ -226,8 +226,6 @@ pub struct NavPage {
     pub note: String,
     /// How much on the page waits for the person: a number at the row's end, none when it is 0.
     pub count: usize,
-    /// The page takes the whole window, this column with it: a mark at the row's end says so.
-    pub leads: bool,
     /// What the page is about, one at a time: listed under its row.
     pub fold: Option<Fold>,
     pub selected: bool,
@@ -289,8 +287,6 @@ pub struct Scene {
     pub search: String,
     /// What the host last put in the box: put there again whenever the number changes.
     pub typed: (String, u32),
-    /// The page has the window to itself: no column of pages, no foot.
-    pub wide: bool,
     /// Between the column of pages and the page: things of many kinds, of which the page shows the one chosen.
     pub roster: Option<Roster>,
     /// The name of the side that is home, on a row above the pages of the other.
@@ -1268,7 +1264,6 @@ impl Centre {
                             .children((!p.note.is_empty()).then(|| div().overflow_hidden().text_ellipsis().text_size(px(SMALL)).line_height(px(16.0)).text_color(second).child(shared(&p.note)))),
                     )
                     .children((p.count > 0).then(|| div().flex_none().text_size(px(SMALL)).line_height(px(16.0)).text_color(if marked { look.on_accent } else { t.accent.0 }).child(shared(&p.count.to_string()))))
-                    .children(p.leads.then(|| Self::glyph("\u{E76C}", 10.0).text_color(second)))
                     // ChevronUp and ChevronDown.
                     .children(p.fold.as_ref().map(|f| Self::glyph(if f.open { "\u{E70E}" } else { "\u{E70D}" }, 10.0).text_color(second)));
                 let leaves = p.fold.as_ref().filter(|f| f.open && !f.rows.is_empty()).map(|f| self.leaves(f, reveal, look, scale));
@@ -1880,7 +1875,7 @@ impl Centre {
                 Item::Strip(strip) => Some(self.strip(strip, look, window, cx)),
                 Item::Hero(hero) => Some(self.hero(hero, look, window, cx)),
                 Item::Shots { id, shots } => Some(self.shots(*id, shots, look, window.scale_factor())),
-                Item::About { blocks, facts } => Some(self.about(blocks, facts, look, f32::from(window.viewport_size().width))),
+                Item::About { blocks, facts } => Some(self.about(blocks, facts, look, f32::from(window.viewport_size().width) - NAV)),
                 _ => self.own(*at, scene, look, cx),
             },
         }
@@ -1991,7 +1986,7 @@ impl Render for Centre {
             window.on_next_frame(move |_, _| host.event(Event::Frame));
         }
         let top = self.top(&scene, &look, travel.map_or(1.0, |t| t.seen), scale, cx);
-        let nav = (!scene.wide).then(|| self.nav(&scene, &look, scale).into_any_element());
+        let nav = self.nav(&scene, &look, scale).into_any_element();
         let turned = self.turn(scene.roster.as_ref(), window, cx);
         self.follow_sheet(scene.sheet.as_ref(), window, cx);
         // A button the host names for the first time gets the keyboard before the items are made, so that it draws
@@ -2069,7 +2064,7 @@ impl Render for Centre {
             .px(px(pad))
             .pt(px(pad_top))
             .pb(px(PAGE_PAD))
-            .children(children.into_iter().map(|child| div().w_full().when(!scene.wide, |d| d.max_w(px(PAGE_WIDE))).flex_none().child(child)));
+            .children(children.into_iter().map(|child| div().w_full().max_w(px(PAGE_WIDE)).flex_none().child(child)));
         div()
             .id("ft-centre")
             .key_context("FtCentre")
@@ -2124,7 +2119,7 @@ impl Render for Centre {
                     })
                     .flex()
                     .flex_row()
-                    .children(nav)
+                    .child(nav)
                     .children(roster)
                     .children((!covered).then(|| {
                         div()
@@ -2183,7 +2178,7 @@ mod tests {
 
     impl CentreHost for Pages {
         fn scene(&self) -> Rc<Scene> {
-            let page = |key: u32, label: &str| NavPage { key, glyph: '\u{E713}', label: label.to_string(), note: String::new(), count: 0, leads: false, fold: None, selected: key == self.shown.get() };
+            let page = |key: u32, label: &str| NavPage { key, glyph: '\u{E713}', label: label.to_string(), note: String::new(), count: 0, fold: None, selected: key == self.shown.get() };
             let mut nav = vec![
                 NavGroup { name: "设置".to_string(), pages: vec![page(0, "常规"), page(1, "外观")] },
                 NavGroup { name: "扩展".to_string(), pages: vec![page(2, "商店")] },
@@ -2585,7 +2580,7 @@ mod tests {
             } else {
                 self.look.get().map(|at| Sheet::Look { shot: Shot { title: "图".to_string(), picture: self.shot.get().and_then(|(w, h)| Picture::from_premultiplied_bgra(w, h, &vec![255; (w * h * 4) as usize])) }, at, of: 2 })
             };
-            let base = Scene { chip: "商店".to_string(), wide: true, sheet, focus: self.named.get().or(self.ask.get().then_some((NO, 1))), ..Scene::default() };
+            let base = Scene { chip: "商店".to_string(), sheet, focus: self.named.get().or(self.ask.get().then_some((NO, 1))), ..Scene::default() };
             Rc::new(match self.page.get() {
                 None => Scene {
                     search: "搜索".to_string(),
@@ -2943,7 +2938,7 @@ mod tests {
     fn a_shelf_tells_its_rows_from_their_buttons(cx: &mut TestAppContext) {
         let (host, view, mut cx) = shop(cx, 3);
         assert_eq!(cx.debug_bounds("ft-item-20").unwrap().size.height, px(3.0 * 56.0));
-        assert!(cx.debug_bounds("ft-nav-0").is_none() && cx.debug_bounds("ft-gear").is_none(), "no column");
+        assert!(cx.debug_bounds("ft-gear").is_some(), "beside the column");
         click(&mut cx, "ft-strip-19-1");
         click(&mut cx, "ft-item-18");
         assert_eq!(host.told(), [Event::Choose(19, 1), Event::Click(18)]);

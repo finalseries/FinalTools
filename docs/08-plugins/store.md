@@ -221,8 +221,8 @@ nothing if it cannot (`Failure::List`); a start takes off the ids whose folder i
 
 ## 5. When it connects
 
-Only when 商店 or 我的扩展 is opened (the owner's wish of 2026-12-26, so that a new plug-in shows without a press; not when the list in hand
-is less than ten seconds old, a step is under way, or the person comes back from a plug-in's page), when 刷新 or 检查扩展更新 is pressed, when 安装 or
+Only when 商店, on which 管理中心 opens, or 我的扩展 is opened (the owner's wish of 2026-12-26, so that a new plug-in shows without a press; not when the list in hand
+is less than ten seconds old, the list or 全部更新 is on its way, or the person comes back from a plug-in's page), when 刷新 or 检查扩展更新 is pressed, when 安装 or
 更新 is pressed in the question that asks first, or 更新 or 全部更新 on 我的扩展, or 立即更新 in the input window (and 安装 on 快速设置, which fetches the index first), or at a start while plug-ins the person chose in the
 installer are still to come (`setup-choices.txt`, `docs/05-installer`): the choice was the press. Such a plug-in goes
 the store's own checked path; one that could not be had is tried at the next starts, five in all, each counted in the file before anything is fetched (where it cannot be,
@@ -230,13 +230,22 @@ nothing is), and said once, each with its own reason; a start with 允许连接�
 never in a development build as the update module places it (`policy::place`), never without the public key. The pictures the index names (section 2) are fetched while the store or a plug-in's page shows, that
 plug-in's own first, four at a time, each taken only at its announced size and SHA-256, with no cookie and no name of the person's;
 leaving the store, or turning 允许连接扩展商店 off, stops them. They are kept in memory alone (the screenshots until the store is left, the icons
-until the program ends), and one that cannot be had leaves its place empty. One
-step at a time: a second press while one runs is answered with 请等待当前操作完成. The threads deliver to a mailbox
+until the program ends), and one that cannot be had leaves its place empty.
+
+**安装 and 更新 of one plug-in** (2026-12-29, the owner's; before, one step at a time; `plugins/getting.rs`). Each press stands on its own:
+others can be asked for while the first are on their way, from the store, a plug-in's page, 我的扩展, 服务 and 快速设置. Up to four packages come side by side
+and the others wait in turn, marked 等待中…; each is put in place on the window's thread as it comes, so never two at once. One that
+fails holds up no other, and each row keeps what came of it until nothing is under way and the next step begins. While a plug-in is on its way it is not
+removed or changed; the others are. If the list was fetched anew meanwhile, only a package that it still names, by version and SHA-256, goes in.
+The index and 全部更新 stay one step at a time: neither begins while the other runs, and no install begins while the list is on its way (请等待当前操作完成).
+自动更新扩展 waits until nothing asked for is on its way, and the program does not restart on its own before that.
+
+The threads deliver to a mailbox
 and post `WM_PLUGINS`; a result after exit is dropped (`stop` sets the flag and waits up to two seconds). Each step has
 a stop of its own, looked at before every request, before every hop of a redirect is sent, as soon as each answer
 comes, and before every chunk: leaving the 插件 pages (another page, or the window closed) sets it for an index
 fetch no such chosen plug-in waits for, so the signature is not asked for once the page is gone, while a package being fetched for an install the
-person confirmed goes on; turning 允许连接扩展商店 off sets it for any step, the index or a package, and what such a
+person confirmed goes on; turning 允许连接扩展商店 off sets it for every one, the index or a package, lets those that wait go, and what such a
 step brings is dropped, even whole: nothing is installed, and the page says 已停止下载插件包。 A failed index (unreachable, a status, unverifiable) is said
 on the page and not retried on its own before the page is opened again. The rows there were stay on both pages while the next list is on its way. When a list is already in hand, a failed 刷新 or 检查扩展更新 keeps it on
 the page under 刷新失败 and the reason; it is never shown as freshly fetched.
@@ -271,8 +280,8 @@ keywords, 停用 and 在后台运行 stay.
 
 ## 6. The pages
 
-Three pages (2026-12-24, the owner's design): the store and a plug-in's page have the whole window, without the column of
-pages (`PageId::PluginStore`, `PageId::PluginPage`); 我的扩展 is a page of 管理中心.
+Three pages of 管理中心 (`PageId::PluginStore`, `PageId::PluginPage`, `PageId::PluginsInstalled`), each beside the column of pages
+(2026-12-29, the owner's wish; the first two had the whole window since 2026-12-24). 管理中心 opens on 商店.
 
 **商店.** The window's own box searches it (live, on id, name, author, description, keywords and the page's texts). Over the
 rows: 全部 or 还没装的, how many there are and how long ago the list was fetched (or that a refresh failed), and a button that
@@ -340,6 +349,8 @@ install the app cannot start says why (the list changed, 商店列表里没有�
   once the person is away, a package that waits, one let go, a failure that is not shown, 刷新 taking a check over, the switch.
 - 全部更新: the steps in `ft-launcher-win` (`plugins/together.rs`) against the same server: fetched side by side, put in place one after another, one that fails,
   those left to the person, the store turned off meanwhile, a press during another step.
+- 安装 of several: `plugins/getting.rs` against a server that answers none before all there is room for are asked for: side by side, the next once one is in,
+  one that fails, the store turned off, a list fetched anew meanwhile, beside 全部更新, from 快速设置.
 - `ft-plugin-store`: the zip reader's every refusal (device names, local headers that differ from the
   directory, a data descriptor's zeros among them, a zip64 end record or locator behind a classic record that fits), each its own test (names, case-only repeats, counts and
   sizes, the ratio, the announced size and the CRC, encryption and methods, zip64 markers and disks, headers that
@@ -391,6 +402,7 @@ install the app cannot start says why (the list changed, 商店列表里没有�
 
 `cargo run -p ft-launcher-win --example local_store -- <folder>` writes a key pair, a signed index of one shell
 plug-in (a program that does not answer) and its package into `<folder>` and serves them on a loopback port; its output
-names the lines for `store-test.txt`. A release build with the test feature (the only build whose key can be the
+names the lines for `store-test.txt`. `<folder> <port> <how many> <seconds>` makes several, each of whose packages takes that long: 安装 on one after
+another shows up to four 下载中 and the others 等待中. A release build with the test feature (the only build whose key can be the
 test's) started with `--data-dir` on a folder holding that file: 管理中心 › 扩展 › 商店 lists the plug-in, 安装 and then 安装 in the question put it
 under `plugins/<id>/`, 我的扩展 shows it, 启用 off and on moves the mark, 移除… asks and removes the folder and the entry.

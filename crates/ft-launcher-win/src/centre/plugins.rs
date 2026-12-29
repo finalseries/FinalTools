@@ -1,4 +1,4 @@
-//! The 插件 function's three pages. 扩展商店 has the window to itself: the box at the top searches it, and each plug-in
+//! The 扩展 group's three pages. 商店 has the box at the top to itself, which searches it, and each plug-in
 //! is one row with one button. A row opens the plug-in's own page: its screenshots, what it does, what is new, and the
 //! facts about it. 我的扩展 is in 管理中心: the installed ones are listed under its row in the column of pages ([`fold`]), and
 //! the page is the one chosen (enable or disable, update, remove, the trigger keywords). As every page, these hold no value of their own: what they show comes
@@ -160,6 +160,16 @@ pub struct BrokenNow {
     pub entry: Option<Entry>,
 }
 
+/// A plug-in that is being fetched and installed, or waits for that.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GettingNow {
+    pub id: String,
+    /// What is done with it.
+    pub line: String,
+    /// Others go first.
+    pub waits: bool,
+}
+
 /// What a step came to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LastStep {
@@ -185,14 +195,15 @@ pub struct PluginsNow {
     pub together: usize,
     /// The plug-ins being installed or waiting for it ([`PluginsAct::Want`]).
     pub wanted: Vec<String>,
-    /// A step under way, as a line; nothing else is started while it is.
+    /// The list being fetched, or updates being brought in without a press for each, as a line. Only plug-ins that are not
+    /// among them are installed meanwhile, and none while the list is on its way.
     pub busy: Option<String>,
-    /// The plug-in that step fetches.
-    pub busy_plugin: Option<String>,
+    /// The plug-ins being fetched, those of that step among them, and those that wait for it.
+    pub getting: Vec<GettingNow>,
     /// What is wrong whatever the plug-in, until it is put right: files of settings not read or not written.
     pub alerts: Vec<String>,
-    /// What the last step came to.
-    pub outcome: Option<LastStep>,
+    /// What the last step came to, or each of several that were under way together; the last one last.
+    pub outcomes: Vec<LastStep>,
     /// The installed plug-ins' own icons, by id.
     pub icons: HashMap<String, Picture>,
     /// The store's pictures that are there, by their SHA-256 as the index writes it.
@@ -202,7 +213,18 @@ pub struct PluginsNow {
 impl PluginsNow {
     /// The alerts and what the last step came to, on one line.
     pub fn line(&self) -> String {
-        self.alerts.iter().chain(self.outcome.as_ref().map(|o| &o.text)).map(String::as_str).collect::<Vec<_>>().join(" ")
+        self.alerts.iter().chain(self.said().map(|o| &o.text)).map(String::as_str).collect::<Vec<_>>().join(" ")
+    }
+
+    /// What there is to say where the plug-ins have no rows of their own: the last outcome, and whatever failed.
+    fn said(&self) -> impl Iterator<Item = &LastStep> {
+        let last = self.outcomes.len().saturating_sub(1);
+        self.outcomes.iter().enumerate().filter(move |(at, o)| *at == last || !o.ok).map(|(_, o)| o)
+    }
+
+    /// How far plug-in `id` is, while it is being fetched or waits for that.
+    pub fn getting(&self, id: &str) -> Option<&GettingNow> {
+        self.getting.iter().find(|g| g.id == id)
     }
 
     /// How many of the installed plug-ins an update waits for.
@@ -281,8 +303,8 @@ struct Live {
     ask: Option<(String, Version)>,
     /// The screenshot made large.
     large: Option<usize>,
-    /// What the last step came to was seen: the store says no more of it.
-    seen: bool,
+    /// What was seen of the outcomes: the store says no more of these.
+    seen: Vec<LastStep>,
     chosen: Option<String>,
     keywords: FieldText,
     /// The id whose removal waits for its confirm.
@@ -352,7 +374,7 @@ pub fn create(id: PageId, back: bool) -> bool {
             page: id,
             // A step that came to nothing is said when the page is next opened; one that did what was asked shows on the
             // row.
-            seen: now.outcome.as_ref().is_some_and(|o| o.ok),
+            seen: now.outcomes.iter().filter(|o| o.ok).cloned().collect(),
             now: now.clone(),
             entries,
             query: String::new(),
@@ -394,11 +416,9 @@ pub fn language_changed() {
     refresh();
 }
 
-/// The app's values as they stand now. A step begun, or one that came to something else, is news.
+/// The app's values as they stand now. An outcome is news again once it was gone: the next step for its plug-in begun.
 fn take(l: &mut Live, now: PluginsNow) {
-    if now.busy_plugin.is_some() || now.outcome != l.now.outcome {
-        l.seen = false;
-    }
+    l.seen.retain(|o| now.outcomes.contains(o));
     match &now.index {
         IndexNow::Ready { entries, .. } => l.entries.clone_from(entries),
         IndexNow::Fetching => {}
@@ -442,11 +462,11 @@ pub(super) fn act(a: PluginsAct) {
     settle();
 }
 
-/// A confirm does not outlive what it was for: the version it showed listed, a row, no step under way. The keywords field follows the plug-in's
+/// A confirm does not outlive what it was for: the version it showed listed, a row, nothing under way with it. The keywords field follows the plug-in's
 /// keywords (an update changes the defaults) unless the person typed in it.
 fn settle() {
     with_live(|l| {
-        let stands = |(id, version): &(String, Version)| l.now.busy.is_none() && l.entries.iter().any(|e| &e.id == id && &e.version == version && verb_of(l, e).is_some());
+        let stands = |(id, version): &(String, Version)| !is_held(&l.now, id) && l.entries.iter().any(|e| &e.id == id && &e.version == version && verb_of(l, e).is_some());
         if l.ask.as_ref().is_some_and(|a| !stands(a)) {
             l.ask = None;
         }
@@ -458,7 +478,7 @@ fn settle() {
         }
         let shown = shown_keywords(l);
         l.keywords.show_unless_typed(&shown);
-        if l.confirm_remove.is_some() && l.now.busy.is_some() {
+        if l.confirm_remove.as_ref().is_some_and(|id| !is_free(&l.now, id)) {
             l.confirm_remove = None;
         }
     });
@@ -510,6 +530,21 @@ pub(super) fn may_connect(now: &PluginsNow) -> bool {
 /// Whether a network step may start now: the switch on, a build that connects, no step under way.
 pub(super) fn can_connect(now: &PluginsNow) -> bool {
     may_connect(now) && now.busy.is_none()
+}
+
+/// Whether the list is on its way, or plug-in `id` is: it is not installed or updated now.
+fn is_held(now: &PluginsNow, id: &str) -> bool {
+    now.index == IndexNow::Fetching || now.getting(id).is_some()
+}
+
+/// Whether plug-in `id` may be installed or updated now, whatever others are on their way.
+pub(super) fn can_get(now: &PluginsNow, id: &str) -> bool {
+    may_connect(now) && !is_held(now, id)
+}
+
+/// Whether plug-in `id`, which is here, may be changed or removed now.
+fn is_free(now: &PluginsNow, id: &str) -> bool {
+    now.busy.is_none() && now.getting(id).is_none()
 }
 
 fn installed_of<'a>(now: &'a PluginsNow, id: &str) -> Option<&'a InstalledNow> {
@@ -695,9 +730,10 @@ fn loaded(l: &Live) -> Option<&InstalledNow> {
 /// 安装, 更新 or 重新安装 pressed for `id`: asked first, over the window, with 取消 under the keyboard.
 fn ask(id: &str) {
     let asks = with_live(|l| {
-        let e = l.entries.iter().find(|e| e.id == id).filter(|e| can_connect(&l.now) && verb_of(l, e).is_some())?;
+        let e = l.entries.iter().find(|e| e.id == id).filter(|e| can_get(&l.now, id) && verb_of(l, e).is_some())?;
         l.ask = Some((e.id.clone(), e.version));
-        l.seen = true;
+        // What came of it, what was said of no plug-in, and what did what was asked: one that failed is still said.
+        l.seen = l.now.outcomes.iter().filter(|o| o.ok || l.seen.contains(o) || o.plugin.as_deref().is_none_or(|of| of == id)).cloned().collect();
         Some(())
     });
     if asks.flatten().is_some() {
@@ -752,8 +788,9 @@ pub fn event(event: &Event) -> bool {
             // The version the confirm showed. The app installs it, or says why not (the list changed, the plug-in is no
             // longer listed): the click always comes to something.
             let asked = with_live(|l| {
-                l.seen = false;
-                l.ask.take().filter(|_| can_connect(&l.now))
+                let (id, version) = l.ask.take()?;
+                l.seen.retain(|o| o.plugin.as_deref().is_some_and(|of| of != id));
+                can_get(&l.now, &id).then_some((id, version))
             });
             if let Some((id, version)) = asked.flatten() {
                 act(PluginsAct::Install { id, version });
@@ -833,7 +870,7 @@ fn page_event(event: &Event) -> bool {
 
 fn installed_event(event: &Event) -> bool {
     let loaded_id = || with_live(|l| loaded(l).map(|p| p.id.clone())).flatten();
-    let free = || with_live(|l| l.now.busy.is_none()).unwrap_or(false);
+    let free = || with_live(|l| l.chosen.as_ref().is_some_and(|id| is_free(&l.now, id))).unwrap_or(false);
     match event {
         Event::Click(ids::CHECK_UPDATES) => fetch_index(),
         Event::Click(ids::UPDATE_ALL) => bring_all(),
@@ -864,9 +901,9 @@ fn installed_event(event: &Event) -> bool {
                 act(allow);
             }
         }
-        Event::Click(ids::UPDATE) => update(with_live(|l| loaded(l).filter(|_| can_connect(&l.now)).and_then(|p| p.update.clone())).flatten()),
+        Event::Click(ids::UPDATE) => update(with_live(|l| loaded(l).filter(|p| can_get(&l.now, &p.id)).and_then(|p| p.update.clone())).flatten()),
         Event::Click(ids::REINSTALL) => {
-            update(with_live(|l| l.chosen.as_deref().filter(|_| can_connect(&l.now) && l.confirm_remove.is_none()).and_then(|id| reinstall_entry(&l.now, id)).cloned()).flatten());
+            update(with_live(|l| l.chosen.as_deref().filter(|id| can_get(&l.now, id) && l.confirm_remove.is_none()).and_then(|id| reinstall_entry(&l.now, id)).cloned()).flatten());
         }
         Event::Click(ids::REMOVE) => {
             if free() && with_live(|l| l.confirm_remove.clone_from(&l.chosen)).is_some() {
@@ -1019,14 +1056,10 @@ fn store_items(l: &Live) -> Vec<Item> {
             empty.push(kit::note(text::ALL_HERE.s()));
         }
     }
-    let shown = |id: &Option<String>| id.as_ref().is_some_and(|id| rows.iter().any(|(e, _)| &e.id == id));
-    match (&now.busy, &now.outcome) {
-        // That the list is being fetched is said in its place.
-        (Some(_), _) if now.index == IndexNow::Fetching => {}
-        (Some(busy), _) if !shown(&now.busy_plugin) => out.push(kit::note(busy)),
-        (None, Some(o)) if !l.seen && !shown(&o.plugin) => out.push(line(&(o.text.clone(), !o.ok))),
-        _ => {}
-    }
+    // Of those with a row it is said there; that the list is being fetched, in the list's place.
+    let shown = |id: &str| rows.iter().any(|(e, _)| e.id == id);
+    out.extend(now.getting.iter().filter(|g| !g.waits && !shown(&g.id)).map(|g| kit::note(&g.line)));
+    out.extend(now.outcomes.iter().filter(|o| !l.seen.contains(o) && !o.plugin.as_deref().is_some_and(shown)).map(|o| line(&(o.text.clone(), !o.ok))));
     let some = !rows.is_empty();
     out.push(Item::Shelf { id: ids::STORE_LIST, rows: rows.iter().map(|(e, s)| ware(l, e, s)).collect(), empty });
     if some {
@@ -1043,23 +1076,28 @@ fn ware(l: &Live, e: &Entry, standing: &Standing) -> Ware {
         Standing::Broken => (broken_of(now, &e.id).map(why).unwrap_or_default(), Tone::Warning),
         _ => (summary(e).to_string(), Tone::Secondary),
     });
-    let end = if now.busy_plugin.as_ref() == Some(&e.id) {
-        Some(Act { label: text::FETCHING.into(), sign: Some(Sign::Busy), ..Act::default() })
+    let end = if let Some(g) = now.getting(&e.id) {
+        Some(Act { label: underway(g).into(), sign: (!g.waits).then_some(Sign::Busy), ..Act::default() })
     } else if let Some(label) = verb(standing, broken_of(now, &e.id)) {
-        Some(Act { label: label.into(), strong: false, enabled: can_connect(now), sign: Some(sign(label)) })
+        Some(Act { label: label.into(), strong: false, enabled: can_get(now, &e.id), sign: Some(sign(label)) })
     } else {
         installed_of(now, &e.id).map(|p| Act { label: if p.opens() { text::OPEN } else { text::MANAGE }.into(), strong: false, enabled: true, sign: None })
     };
     Ware { key: e.id.clone(), picture: icon(&l.now, &l.entries, &e.id), name: e.name.clone(), line, tone, end }
 }
 
+/// In place of the word on the button of one that is on its way.
+fn underway(g: &GettingNow) -> &'static str {
+    if g.waits { text::WAITING.s() } else { text::FETCHING.s() }
+}
+
 /// What a step does with a plug-in, or what the last one came to: how to open one that was installed.
 fn said_of(l: &Live, e: &Entry) -> Option<(String, Tone)> {
     let now = &l.now;
-    if now.busy_plugin.as_ref() == Some(&e.id) {
-        return now.busy.clone().map(|b| (b, Tone::Secondary));
+    if let Some(g) = now.getting(&e.id) {
+        return Some((g.line.clone(), Tone::Secondary));
     }
-    let o = now.outcome.as_ref().filter(|o| !l.seen && now.busy.is_none() && o.plugin.as_ref() == Some(&e.id))?;
+    let o = now.outcomes.iter().find(|o| !l.seen.contains(o) && o.plugin.as_ref() == Some(&e.id))?;
     let opens = installed_of(now, &e.id).filter(|p| o.ok && p.opens()).and_then(|p| p.keywords.first());
     Some((ft_common::lang::sentences([&*o.text, &opens.map(|k| text::try_it(k)).unwrap_or_default()]), if o.ok { Tone::Text } else { Tone::Warning }))
 }
@@ -1078,11 +1116,10 @@ fn page_items(l: &Live) -> Vec<Item> {
     };
     let standing = standing(now, e);
     let (broken, installed) = (broken_of(now, &e.id), installed_of(now, &e.id));
-    let fetching = now.busy_plugin.as_ref() == Some(&e.id);
     let mut buttons: Vec<Button> = Vec::new();
     if let Some(label) = verb(&standing, broken) {
-        let (label, sign) = if fetching { (text::FETCHING.s(), Sign::Busy) } else { (label, sign(label)) };
-        buttons.push(Button { sign: Some(sign), ..kit::strong_if(ids::GET, label, can_connect(now)) });
+        let (label, sign) = now.getting(&e.id).map_or_else(|| (label, Some(sign(label))), |g| (underway(g), (!g.waits).then_some(Sign::Busy)));
+        buttons.push(Button { sign, ..kit::strong_if(ids::GET, label, can_get(now, &e.id)) });
     } else if installed.is_some_and(InstalledNow::opens) {
         buttons.push(kit::strong_if(ids::OPEN, text::OPEN.s(), true));
     }
@@ -1183,7 +1220,7 @@ fn asks(l: &Live) -> Option<Sheet> {
         title: text::ask(label, &e.name),
         note: format!("{version} · {} · {}", text::size(e.size), e.author),
         texts,
-        buttons: vec![kit::button(ids::CLOSE, text::CANCEL.s()), kit::strong_if(ids::INSTALL, label, can_connect(&l.now))],
+        buttons: vec![kit::button(ids::CLOSE, text::CANCEL.s()), kit::strong_if(ids::INSTALL, label, can_get(&l.now, id))],
     })
 }
 
@@ -1218,7 +1255,8 @@ fn update_all(l: &Live) -> Option<Button> {
 fn installed_drawn(l: &Live) -> Drawn {
     let now = &l.now;
     let mut items: Vec<Item> = now.alerts.iter().map(|a| kit::warn(a)).collect();
-    let said = now.busy.clone().map(|b| kit::note(&b)).or_else(|| now.outcome.as_ref().map(|o| line(&(o.text.clone(), !o.ok))));
+    let doing = now.getting.iter().filter(|g| !g.waits).map(|g| &g.line).filter(|line| now.busy.as_ref() != Some(line));
+    let said: Vec<Item> = now.busy.iter().chain(doing).map(|b| kit::note(b)).chain(now.said().map(|o| line(&(o.text.clone(), !o.ok)))).collect();
     if now.installed.is_empty() && now.broken.is_empty() {
         items.extend(said);
         items.push(Item::Shelf { id: ids::INSTALLED_LIST, rows: Vec::new(), empty: vec![kit::text(text::EMPTY_INSTALLED.s()), kit::buttons([kit::strong_if(ids::TO_STORE, text::GO_TO_STORE.s(), true)])] });
@@ -1242,7 +1280,7 @@ fn installed_drawn(l: &Live) -> Drawn {
 fn remove_items(l: &Live, id: &str, name: &str, items: &mut Vec<Item>) {
     let confirming = l.confirm_remove.as_deref() == Some(id);
     items.push(Item::Gap);
-    items.push(kit::buttons([kit::button_if(ids::REMOVE, text::REMOVE.s(), l.now.busy.is_none() && !confirming)]));
+    items.push(kit::buttons([kit::button_if(ids::REMOVE, text::REMOVE.s(), is_free(&l.now, id) && !confirming)]));
     if confirming {
         items.push(kit::warn(&text::confirm_remove(name)));
         items.push(kit::buttons([kit::button(ids::CONFIRM_REMOVE, text::CONFIRM_REMOVE.s()), kit::button(ids::CANCEL_REMOVE, text::CANCEL.s())]));
@@ -1265,7 +1303,7 @@ fn before_install(entry: &Entry, foot: &mut Vec<Item>) {
 
 fn installed_items(l: &Live, p: &InstalledNow, items: &mut Vec<Item>, foot: &mut Vec<Item>) {
     let now = &l.now;
-    let free = now.busy.is_none();
+    let free = is_free(now, &p.id);
     let version = p.update.as_ref().map_or_else(|| p.version.to_string(), |e| text::from_to(&p.version, &e.version));
     items.push(head(l, &p.id, &p.name, format!("{version} · {}", p.author), if p.background { vec![text::BACKGROUND_TAG.into()] } else { Vec::new() }));
     // The store's line is about the version it lists, and not about a plug-in made here under the same id.
@@ -1308,7 +1346,7 @@ fn installed_items(l: &Live, p: &InstalledNow, items: &mut Vec<Item>, foot: &mut
     if let Some(e) = &p.update {
         before_install(e, foot);
         buttons.iter_mut().for_each(|b| b.strong = false);
-        buttons.push(kit::strong_if(ids::UPDATE, if now.busy_plugin.as_ref() == Some(&p.id) { text::FETCHING.s() } else { text::UPDATE.s() }, can_connect(now)));
+        buttons.push(kit::strong_if(ids::UPDATE, now.getting(&p.id).map_or(text::UPDATE.s(), underway), can_get(now, &p.id)));
     }
     if !buttons.is_empty() {
         foot.push(kit::buttons(buttons));
@@ -1325,7 +1363,7 @@ fn broken_items(l: &Live, b: &BrokenNow, items: &mut Vec<Item>, foot: &mut Vec<I
         (_, Some(e)) => {
             items.push(kit::text(&if b.outdated { text::update_line(&e.version) } else { text::reinstall_line(&e.version) }));
             before_install(e, foot);
-            foot.push(kit::buttons([kit::strong_if(ids::REINSTALL, if b.outdated { text::UPDATE.s() } else { text::REINSTALL.s() }, can_connect(now) && l.confirm_remove.is_none())]));
+            foot.push(kit::buttons([kit::strong_if(ids::REINSTALL, now.getting(&b.id).map_or(if b.outdated { text::UPDATE.s() } else { text::REINSTALL.s() }, underway), can_get(now, &b.id) && l.confirm_remove.is_none())]));
         }
         (Some(e), None) => items.push(kit::warn(cannot(&catalog::standing(e, None, true)))),
         (None, None) if matches!(now.index, IndexNow::Ready { .. }) => items.push(kit::note(text::NOT_IN_STORE.s())),
@@ -1456,11 +1494,16 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn now() -> PluginsNow {
-        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], together: 0, wanted: vec![], busy: None, busy_plugin: None, alerts: vec![], outcome: None, icons: HashMap::new(), pictures: HashMap::new() }
+        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], together: 0, wanted: vec![], busy: None, getting: vec![], alerts: vec![], outcomes: vec![], icons: HashMap::new(), pictures: HashMap::new() }
     }
 
     fn came(id: &str, ok: bool, text: &str) -> LastStep {
         LastStep { plugin: Some(id.into()), ok, text: text.into() }
+    }
+
+    fn on_its_way(id: &str, waits: bool) -> GettingNow {
+        let name = format!("{id} tool");
+        GettingNow { id: id.into(), line: if waits { text::waiting(&name) } else { text::downloading(&name) }, waits }
     }
 
     fn set(now: PluginsNow) {
@@ -1490,7 +1533,7 @@ pub(crate) mod tests {
                 n.installed.retain(|p| p.id != id);
                 n.broken.retain(|b| b.id != id);
                 n.installed.push(installed_now(&id, &version.to_string()));
-                n.outcome = Some(came(&id, true, &format!("installed {id}")));
+                n.outcomes = vec![came(&id, true, &format!("installed {id}"))];
             }
             PluginsAct::UpdateAll => n.together = 0,
             PluginsAct::Want(id) => n.wanted.push(id),
@@ -1498,7 +1541,7 @@ pub(crate) mod tests {
             PluginsAct::Remove(id) => {
                 n.installed.retain(|p| p.id != id);
                 n.broken.retain(|b| b.id != id);
-                n.outcome = Some(came(&id, true, &format!("removed {id}")));
+                n.outcomes = vec![came(&id, true, &format!("removed {id}"))];
             }
             PluginsAct::Enable(id, on) => {
                 if let Some(p) = n.installed.iter_mut().find(|p| p.id == id) {
@@ -1884,19 +1927,19 @@ pub(crate) mod tests {
         with_fake(n.clone(), move || {
             enter(PageId::PluginStore);
             did(Event::Press(ids::STORE_LIST, 0));
-            let busy = PluginsNow { busy: Some(text::downloading("echo tool")), busy_plugin: Some("echo".into()), alerts: vec![text::STATE_UNKNOWN.into()], ..n.clone() };
+            let busy = PluginsNow { getting: vec![on_its_way("echo", false)], alerts: vec![text::STATE_UNKNOWN.into()], ..n.clone() };
             set(busy);
             refresh();
-            assert_eq!(asking(), None, "no confirm while a step runs");
+            assert_eq!(asking(), None, "no confirm for one on its way");
             let rows = wares();
-            assert_eq!((&rows[0].end, &rows[1].end), (&Some(Act { label: text::FETCHING.into(), sign: Some(Sign::Busy), ..Act::default() }), &act_of(text::INSTALL.s(), false)));
+            assert_eq!((&rows[0].end, &rows[1].end), (&Some(Act { label: text::FETCHING.into(), sign: Some(Sign::Busy), ..Act::default() }), &act_of(text::INSTALL.s(), true)), "the other can be had meanwhile");
             assert_eq!((rows[0].line.as_str(), says(&text::downloading("echo tool"))), (text::downloading("echo tool").as_str(), 0));
             assert_eq!(drawn().items[0], kit::warn(text::STATE_UNKNOWN.s()));
-            did(Event::Press(ids::STORE_LIST, 1));
+            did(Event::Press(ids::STORE_LIST, 0));
             assert_eq!((asked(), asking()), (vec![], None));
             did(Event::Search("unit".into()));
             assert_eq!(says(&text::downloading("echo tool")), 1, "its row not shown: over the rows");
-            set(PluginsNow { outcome: Some(came("echo", false, text::DOWNLOAD_FAILED.s())), ..n.clone() });
+            set(PluginsNow { outcomes: vec![came("echo", false, text::DOWNLOAD_FAILED.s())], ..n.clone() });
             refresh();
             assert_eq!(says(text::DOWNLOAD_FAILED.s()), 1);
             did(Event::Search(String::new()));
@@ -1906,14 +1949,44 @@ pub(crate) mod tests {
             assert_eq!(says(text::DOWNLOAD_FAILED.s()), 1, "and on its page");
             // Opened again it is still said if it failed, and no more if it was done.
             for (ok, line) in [(false, "came"), (true, "A test plug-in.")] {
-                set(PluginsNow { outcome: Some(came("echo", ok, "came")), ..n.clone() });
+                set(PluginsNow { outcomes: vec![came("echo", ok, "came")], ..n.clone() });
                 forget();
                 enter(PageId::PluginStore);
                 assert_eq!(wares()[0].line, line);
             }
-            set(PluginsNow { outcome: Some(LastStep { plugin: None, ok: false, text: text::NOT_SAVED.into() }), ..n });
+            set(PluginsNow { outcomes: vec![LastStep { plugin: None, ok: false, text: text::NOT_SAVED.into() }], ..n });
             refresh();
             assert_eq!(says(text::NOT_SAVED.s()), 1);
+        });
+    }
+
+    /// One after another is asked for while the first are still on their way: each row tells of its own, the plug-ins that
+    /// are here can be changed, and what came of one stays while the others come.
+    #[test]
+    fn several_are_asked_for_while_others_are_on_their_way() {
+        let entries = ["echo", "unit", "wait", "free"].map(|id| entry(id, "1.0.0"));
+        let getting = vec![on_its_way("echo", false), on_its_way("wait", true)];
+        let n = PluginsNow { index: ready(entries.to_vec()), installed: vec![installed_now("free", "1.0.0")], getting, outcomes: vec![came("unit", false, "failed")], ..now() };
+        with_fake(n, || {
+            enter(PageId::PluginStore);
+            let rows = wares();
+            assert_eq!(rows.iter().map(|r| r.line.clone()).collect::<Vec<_>>(), [text::downloading("echo tool"), "failed".into(), text::waiting("wait tool"), "A test plug-in.".into()]);
+            assert_eq!(rows[2].end, Some(Act { label: text::WAITING.into(), ..Act::default() }));
+            did(Event::Press(ids::STORE_LIST, 2));
+            assert_eq!(asking(), None, "it has been asked for");
+            did(Event::Press(ids::STORE_LIST, 1));
+            click(ids::INSTALL);
+            assert_eq!(asked(), [install_of("unit", "1.0.0")]);
+            enter_of("wait");
+            assert!(button(ids::GET).unwrap().label == text::WAITING && !enabled(ids::GET));
+            enter(PageId::PluginsInstalled);
+            choose_installed("free");
+            assert_eq!((says(&text::downloading("echo tool")), says(&text::waiting("wait tool"))), (1, 0));
+            assert!(enabled(ids::REMOVE) && enabled(ids::SAVE_KEYWORDS));
+            click(ids::REMOVE);
+            set(PluginsNow { getting: vec![on_its_way("free", false)], ..current().unwrap() });
+            refresh();
+            assert!(button(ids::CONFIRM_REMOVE).is_none() && !enabled(ids::REMOVE), "not this one, which is on its way");
         });
     }
 
@@ -2138,7 +2211,7 @@ pub(crate) mod tests {
             click(ids::ENABLE);
             assert_eq!((asked(), button(ids::CONFIRM_REMOVE)), (vec![], None));
             assert_eq!((says(&text::downloading("echo tool")), column().1), (1, Some(1)));
-            set(PluginsNow { busy: None, installed: vec![installed_now("unit", "1.0.0")], outcome: Some(came("echo", true, "x")), ..current().unwrap() });
+            set(PluginsNow { busy: None, installed: vec![installed_now("unit", "1.0.0")], outcomes: vec![came("echo", true, "x")], ..current().unwrap() });
             refresh();
             assert_eq!((column().1, field_value(ids::KEYWORDS).as_deref()), (Some(0), Some("unit")), "it is gone: the first of the others");
         });

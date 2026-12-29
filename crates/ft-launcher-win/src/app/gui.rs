@@ -1135,7 +1135,7 @@ fn footer_menu() {
     }
 }
 
-/// A click on the brand logo: the input window hides and the management centre opens on 我的扩展, as a click on a
+/// A click on the brand logo: the input window hides and the management centre opens on 商店, as a click on a
 /// notice's entry opens it on 快捷键. Nothing opens while a menu, prompt or dialog of ours is up.
 fn logo_clicked() {
     if nested_loop_running(handles().hwnd) || crate::dialogs::system_dialog_open() {
@@ -1143,7 +1143,7 @@ fn logo_clicked() {
         return;
     }
     log("input window: the logo clicked");
-    open_settings_at(|h| settings::Entry::Notice { launcher: h }, Some(settings::PageId::PluginsInstalled));
+    open_settings_at(|h| settings::Entry::Notice { launcher: h }, Some(settings::PageId::PluginStore));
 }
 
 /// A frame that drew these is on the screen. A confirm step and the front rows are reported to the session once

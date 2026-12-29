@@ -78,7 +78,7 @@ FinalTools works in full without an account. By itself it goes online in two pla
 | Connection | When | Switch (on by default) |
 | --- | --- | --- |
 | Updates, from this repository's releases | At start and every hour | Automatically check for updates |
-| Extension store, from [FinalTools-plugins][plugins] | Only when you open the store, refresh it, or check for, install or update an extension; at a start, for extensions you chose in the installer; and, while an extension from the store is installed and Automatically update extensions is on, after a start and every hour | Allow connections to the Extension Store |
+| Extension store, from [FinalTools-plugins][plugins] | Only when you open the Management Center, which starts on the store, or go to the store or your extensions there; when you refresh the store, or check for, install or update an extension; at a start, for extensions you chose in the installer; and, while an extension from the store is installed and Automatically update extensions is on, after a start and every hour | Allow connections to the Extension Store |
 
 If you choose to sign in, FinalTools also connects to yohaneowo.com. You sign in and allow it in your browser; the program never sees a password. It sends this computer's name, so you can tell which sign-in you are allowing, and reads your name and picture, again now and then when you open the window. In this version your settings, history and extensions stay on this computer. The sign-in is kept encrypted for your Windows account until you sign out, here or in the site's account settings.
 

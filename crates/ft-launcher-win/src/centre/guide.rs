@@ -199,7 +199,7 @@ pub fn items(now: Option<&HotkeysNow>, view: Option<&View>, plugins: Option<&Plu
             out.push(kit::text(&trf!("{name}：{what}。", "{name}: {what}.")));
             let (label, can) = if has(now, id) {
                 (ft_plugin_store::text::INSTALLED_MARK.s(), false)
-            } else if now.wanted.iter().any(|w| w == id) {
+            } else if now.wanted.iter().any(|w| w == id) || now.getting(id).is_some() {
                 (tr!("正在安装…", "Installing…"), false)
             } else {
                 (ft_plugin_store::text::INSTALL.s(), now.store_allowed && now.offline.is_none())

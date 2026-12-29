@@ -1369,11 +1369,13 @@ behaves*? Then it is a setting.
   the code.
 - **扩展 comes first, and is the word** (2026-12-29, the owner's wish). What a person adds to the program is an 扩展 (Extension) in every
   text of the interface. 插件 stays the word of the spec, the code, the files and the docs for authors, and is still found when
-  typed. 商店 stands first in the column but is never opened by itself, for it connects to GitHub: 管理中心 opens on 我的扩展.
+  typed. 商店 stands first in the column, and 管理中心 opens on it, so opening 管理中心 fetches the list from GitHub while 允许连接扩展商店
+  is on. The switch's note and the README say so.
 - **管理中心 is home.** The logo leads there: from the input window, and from anywhere in the centre. In 设置 a row at the top
   of the column does the same.
-- **The store has the window to itself** (2026-12-24): 商店 and a plug-in's page show no column, the chip names the store, and its box
-  searches the plug-ins (`docs/08-plugins/store.md`, section 6). They lie one and two steps deeper than 我的扩展, so back leads through them in order.
+- **The store is a page beside the column** (2026-12-29, the owner's wish; since 2026-12-24 it had the window to itself). On 商店 the box
+  searches the plug-ins (`docs/08-plugins/store.md`, section 6), not the pages. A plug-in's page has no box and lies deeper: the chip says
+  the page it was opened from and leads back there, and the column keeps that page marked.
   How a page was left comes back with it: `TRAIL` keeps each page's visit, by which its place and search are found again.
 - **我的扩展 lists the installed plug-ins under its row** (2026-12-28, the owner's wish; the page was 已安装, with a column of its own beside
   the pages). The page has the room to the right for the plug-in chosen (`docs/08-plugins/store.md`, section 6). 应用与动作 keeps its column: its

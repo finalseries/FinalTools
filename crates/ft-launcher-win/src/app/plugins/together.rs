@@ -131,6 +131,16 @@ impl Together {
         self.ahead.clone().filter(|_| self.now.as_ref() == Some(entry))
     }
 
+    /// Whether plug-in `id` is one of those still to be put in place.
+    pub(super) fn has(&self, id: &str) -> bool {
+        self.now.iter().chain(&self.left).any(|e| e.id == id)
+    }
+
+    /// Those whose turn is still to come, as the pages show them.
+    pub(super) fn waiting(&self) -> impl Iterator<Item = GettingNow> + '_ {
+        self.left.iter().map(|e| GettingNow { id: e.id.clone(), line: text::waiting(&e.name), waits: true })
+    }
+
     /// 允许连接扩展商店 was turned off, or the program ends.
     pub(super) fn stop(&mut self) {
         self.stopped = true;
@@ -182,10 +192,10 @@ impl Together {
 }
 
 /// What 全部更新 brings in: what 自动更新扩展 would, so not a folder put there by hand, nor a version that starts to run
-/// all the time.
+/// all the time, nor one the person asked for by itself.
 pub(super) fn updates(l: &Live) -> Vec<&Entry> {
     let entries = l.index.as_ref().map_or(&[][..], |i| &i.plugins);
-    l.found.iter().filter_map(|f| update_of(f, &l.record, entries)).collect()
+    l.found.iter().filter(|f| !l.is_getting(&f.id)).filter_map(|f| update_of(f, &l.record, entries)).collect()
 }
 
 /// 全部更新 pressed; or a button that named `only` these.
@@ -203,7 +213,7 @@ pub(super) fn start(only: Option<&[(String, Version)]>) {
         let left = VecDeque::from(left);
         let (loaded, broken) = installed_now(l);
         let waiting = loaded.into_iter().filter_map(|p| p.update).chain(broken.into_iter().filter(|b| b.outdated).filter_map(|b| b.entry).filter(Entry::runnable));
-        let apart: Vec<String> = waiting.filter(|e| !all.contains(e)).map(|e| e.name).collect();
+        let apart: Vec<String> = waiting.filter(|e| !all.contains(e) && !l.is_getting(&e.id)).map(|e| e.name).collect();
         if left.is_empty() {
             // The page showed one, whose folder has gone or changed since.
             return l.say(ft_common::lang::sentences([text::CHANGED_MEANWHILE.s(), &text::updated_all(&[], &[], &apart)]));
@@ -212,7 +222,7 @@ pub(super) fn start(only: Option<&[(String, Version)]>) {
         let gone = only.unwrap_or_default().iter().filter(|(id, v)| !left.iter().any(|e| e.id == *id && e.version == *v));
         let name = |id: &str| l.index.as_ref().and_then(|i| i.plugins.iter().find(|e| e.id == id)).map_or_else(|| id.to_string(), |e| e.name.clone());
         let failed = gone.map(|(id, _)| (name(id), text::CHANGED_MEANWHILE.into())).collect();
-        l.outcome = None;
+        l.unsaid(None);
         renew::ring_gone();
         l.together = Together { of: left.len(), left, apart, failed, threads: l.together.still_run(), ..Together::default() };
         if let Some(releases) = l.releases.clone() {
@@ -247,12 +257,12 @@ fn next(l: &mut Live) -> Option<(String, Version)> {
         return None;
     }
     if let Some(e) = l.together.now.take() {
-        // By what its own step came to: its folder may hold that version from elsewhere.
-        if l.outcome.as_ref().is_some_and(|o| o.ok && o.plugin.as_ref() == Some(&e.id)) {
-            l.together.done.push((e.name, e.version));
-        } else {
-            let why = l.said();
-            l.together.failed.push((e.name, why));
+        // By what its own step came to: its folder may hold that version from elsewhere. It is said at the end.
+        let step = l.came_of(&e.id).cloned();
+        l.outcomes.retain(|o| Some(o) != step.as_ref());
+        match step {
+            Some(o) if o.ok => l.together.done.push((e.name, e.version)),
+            o => l.together.failed.push((e.name, o.map(|o| o.text).unwrap_or_default())),
         }
     }
     while let Some(e) = l.together.left.pop_front() {
@@ -271,7 +281,9 @@ fn next(l: &mut Live) -> Option<(String, Version)> {
     // Packages may still be on their way for those that were passed over: nobody waits for them now.
     all.fetch_no_more();
     l.together.threads = all.still_run();
-    l.outcome = Some(LastStep { plugin: None, ok: all.failed.is_empty(), text: text::updated_all(&all.done, &all.failed, &all.apart) });
+    // Beside what came of those the person asked for meanwhile.
+    l.outcomes.retain(|o| o.plugin.is_some());
+    l.outcomes.push(LastStep { plugin: None, ok: all.failed.is_empty(), text: text::updated_all(&all.done, &all.failed, &all.apart) });
     let failed = (!all.failed.is_empty()).then(|| text::updated_all(&[], &all.failed, &[]));
     l.together.ended = Some(Ended { done: all.done, bytes: all.ahead.as_ref().map_or(0, |a| a.bytes().0), failed });
     None
@@ -303,17 +315,17 @@ mod tests {
         let (data, asked) = two("together");
         assert_eq!(current().unwrap().together, 2);
         let now = act(PluginsAct::UpdateAll);
-        assert_eq!((now.busy_plugin.as_deref(), now.busy), (Some("before"), Some(text::downloading_of("Echo", 1, 2))));
+        assert_eq!((now.getting[0].id.as_str(), now.busy), ("before", Some(text::downloading_of("Echo", 1, 2))));
         // The pages left meanwhile stop nothing.
         leave();
         wait_and_drain();
         let now = current().unwrap();
-        assert_eq!((now.busy_plugin.as_deref(), now.busy), (Some("echo"), Some(text::downloading_of("Echo", 2, 2))));
-        assert_eq!(now.outcome, None, "what came of them is said at the end");
+        assert_eq!((now.getting[0].id.as_str(), now.busy), ("echo", Some(text::downloading_of("Echo", 2, 2))));
+        assert_eq!(now.outcomes, [], "what came of them is said at the end");
         wait_and_drain();
         assert_eq!((version_of("before").as_str(), version_of("echo").as_str(), at_work(), asked().len()), ("0.1.0", "0.2.0", false, 2));
         let now = current().unwrap();
-        let said = now.outcome.unwrap();
+        let said = &now.outcomes[0];
         assert!(!said.ok && said.plugin.is_none() && said.text.starts_with("已更新：「Echo」0.2.0。「Echo」没有更新："), "{}", said.text);
         assert_eq!(now.together, 1, "the one that failed may be tried again");
         over(&data);
@@ -463,7 +475,7 @@ mod tests {
         wait_and_drain();
         assert_eq!((version_of("echo").as_str(), version_of("before").as_str(), version_of("hand").as_str(), at_work(), asked().len()), ("0.2.0", "0.1.0", "0.1.0", false, 1));
         assert_eq!(line(), text::updated_all(&[("Echo".into(), v("0.2.0"))], &[], &["Echo".into(), "Hand".into()]));
-        assert!(current().unwrap().outcome.unwrap().ok);
+        assert!(current().unwrap().outcomes[0].ok);
         over(&data);
     }
 
@@ -483,7 +495,7 @@ mod tests {
         assert_eq!((version_of("before").as_str(), version_of("echo").as_str(), at_work()), ("0.2.0", "0.1.0", false));
         assert!(asked().len() <= 2, "both may have been on their way");
         assert_eq!(line(), text::updated_all(&[], &[("Before".into(), text::DOWNLOAD_STOPPED.into()), ("Echo".into(), text::DOWNLOAD_STOPPED.into())], &[]));
-        assert!(!current().unwrap().outcome.unwrap().ok);
+        assert!(!current().unwrap().outcomes[0].ok);
         over(&data);
     }
 
@@ -496,7 +508,7 @@ mod tests {
         assert!(!at_work());
         assert!(asked().len() <= 2, "its package may have been on its way, and is not put in place");
         assert!(!data.join("plugins").join("echo").exists());
-        let said = current().unwrap().outcome.unwrap();
+        let said = current().unwrap().outcomes.remove(0);
         assert!(!said.ok && said.text.ends_with(&text::updated_all(&[], &[("Echo".into(), text::CHANGED_MEANWHILE.into())], &[])), "{}", said.text);
         over(&data);
     }
@@ -507,7 +519,7 @@ mod tests {
             let (data, _) = begin(&format!("together-fetch-{change}"));
             act(PluginsAct::Refresh);
             wait_and_drain();
-            assert_eq!(act(PluginsAct::UpdateAll).busy_plugin.as_deref(), Some("echo"));
+            assert_eq!(act(PluginsAct::UpdateAll).getting[0].id, "echo");
             let dir = data.join("plugins").join("echo");
             let old = data.join("old");
             if change == "newer" {

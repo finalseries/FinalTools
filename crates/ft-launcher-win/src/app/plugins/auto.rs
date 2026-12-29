@@ -45,7 +45,7 @@ pub(in crate::app) fn tick() {
 }
 
 fn advance() {
-    if !with_live(|l| l.auto.on && l.record.store_allowed && l.record.auto_update && l.releases.is_some() && l.key.is_some() && l.job.is_none() && !l.wanted.busy()).unwrap_or(false) {
+    if !with_live(|l| l.auto.on && l.record.store_allowed && l.record.auto_update && l.releases.is_some() && l.key.is_some() && l.job.is_none() && l.getting.is_empty() && !l.wanted.busy()).unwrap_or(false) {
         return;
     }
     let next = || {
@@ -89,14 +89,14 @@ fn let_go() {
 
 /// Starts a step of the store's as one nobody asked for; what the pages say of the last one stays.
 fn step(start: impl FnOnce()) {
-    let outcome = with_live(|l| {
+    let outcomes = with_live(|l| {
         l.auto.step = true;
-        l.outcome.clone()
+        l.outcomes.clone()
     });
     start();
     with_live(|l| {
         l.auto.step = l.job.is_some();
-        l.outcome = outcome.flatten();
+        l.outcomes = outcomes.unwrap_or_default();
     });
     changed();
 }
@@ -129,7 +129,7 @@ pub(super) fn fetched(id: &str, result: Result<Box<Package>, String>, stopped: b
 /// Installs a package [`Auto::next`] has just asked for. One that fails makes the next step wait.
 fn bring_in(package: &Package) {
     let (id, name, version) = (&package.plugin.id, &package.plugin.name, package.plugin.version);
-    let outcome = with_live(|l| l.outcome.clone()).flatten();
+    let outcomes = with_live(|l| l.outcomes.clone()).unwrap_or_default();
     install_package(package, name);
     let is_in = has(id, &version);
     if is_in {
@@ -138,10 +138,10 @@ fn bring_in(package: &Package) {
     with_live(|l| {
         if is_in {
             l.auto.done.push((name.clone(), version));
-            l.outcome = Some(LastStep { plugin: None, ok: true, text: text::auto_updated(&l.auto.done) });
+            l.outcomes = vec![LastStep { plugin: None, ok: true, text: text::auto_updated(&l.auto.done) }];
         } else {
             l.auto.rules.update_failed(now(), id, version);
-            l.outcome = outcome;
+            l.outcomes = outcomes;
         }
     });
     changed();
@@ -586,7 +586,7 @@ pub(super) mod tests {
         let (data, _) = begin("auto-adopted");
         with_live(|l| l.releases = l.releases.take().map(|r| r.replace("/r", "/gone")));
         tick();
-        assert_eq!(act(PluginsAct::Refresh).outcome, None, "not told to wait");
+        assert_eq!(act(PluginsAct::Refresh).outcomes, [], "not told to wait");
         wait_and_drain();
         assert!(matches!(current().unwrap().index, IndexNow::Failed(_)), "and hear why it failed");
         tick();

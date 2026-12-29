@@ -810,7 +810,6 @@ impl centre::CentreHost for Centre {
             label: label.into(),
             note: String::new(),
             count: 0,
-            leads: false,
             fold: None,
             selected: key == 1,
         };
@@ -1050,7 +1049,7 @@ mod store {
 
     use centre::Event;
     use ft_launcher_win::centre::plugins::{
-        self, ids, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsHooks, PluginsNow, Way,
+        self, ids, GettingNow, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsHooks, PluginsNow, Way,
     };
     use ft_launcher_win::centre::PageId;
     use ft_plugin_store::index::{self, EntryFile, File, PackageFile};
@@ -1112,8 +1111,12 @@ mod store {
     fn begun(id: &str) {
         let name = MADE.iter().find(|m| m.id == id).expect("a plug-in").name;
         with(|n| {
-            (n.busy, n.busy_plugin, n.outcome) =
-                (Some(text::downloading(name)), Some(id.into()), None);
+            n.outcomes.retain(|o| o.plugin.as_deref() != Some(id));
+            n.getting.push(GettingNow {
+                id: id.into(),
+                line: text::downloading(name),
+                waits: false,
+            });
         });
     }
 
@@ -1121,13 +1124,13 @@ mod store {
         let made = MADE.iter().find(|m| m.id == id).expect("a plug-in");
         let new = installed(made, made.version);
         with(|n| {
-            (n.busy, n.busy_plugin) = (None, None);
+            n.getting.retain(|g| g.id != id);
             let said = if ok {
                 text::installed(made.name, &new.version)
             } else {
                 text::DOWNLOAD_FAILED.into()
             };
-            n.outcome = Some(LastStep {
+            n.outcomes.push(LastStep {
                 plugin: Some(id.into()),
                 ok,
                 text: said,
@@ -1224,9 +1227,9 @@ mod store {
                 together: 2,
                 wanted: Vec::new(),
                 busy: None,
-                busy_plugin: None,
+                getting: Vec::new(),
                 alerts: Vec::new(),
-                outcome: None,
+                outcomes: Vec::new(),
                 icons,
                 pictures: have,
             });
@@ -1342,27 +1345,24 @@ mod store {
         fn scene(&self) -> Rc<centre::Scene> {
             let mut scene = (*centre::CentreHost::scene(&self.0)).clone();
             let page = page();
+            let up = TRAIL.with(|t| t.borrow().iter().rev().nth(1).map_or(PageId::PluginStore, |(p, _)| *p));
             for p in scene.nav.iter_mut().flat_map(|g| &mut g.pages) {
-                p.selected = p.key == PageId::PluginsInstalled.key();
-                p.count = if p.selected { with(|n| n.updates()) } else { 0 };
-                p.leads = p.key == PageId::PluginStore.key();
-                p.fold = if p.selected { plugins::fold(None, "", false) } else { None };
+                let mine = p.key == PageId::PluginsInstalled.key();
+                p.selected = p.key == if page == PageId::PluginPage { up } else { page }.key();
+                p.count = if mine { with(|n| n.updates()) } else { 0 };
+                p.fold = if mine { plugins::fold(None, "", false) } else { None };
             }
-            let from_store = TRAIL.with(|t| t.borrow().iter().rev().nth(1).is_some_and(|(p, _)| *p == PageId::PluginStore));
             match page {
-                PageId::PluginStore => (scene.chip, scene.search) = (text::STORE_TITLE.into(), text::SEARCH.into()),
+                PageId::PluginStore => scene.search = text::SEARCH.into(),
                 PageId::PluginPage => {
                     scene.search.clear();
-                    if from_store {
-                        scene.chip = text::STORE_TITLE.into();
-                    }
+                    scene.chip = up.title().into();
                 }
                 _ => {}
             }
             let drawn = plugins::drawn();
             scene.title = if page.is_store() { "" } else { page.title() }.into();
             scene.back = page == PageId::PluginPage;
-            scene.wide = page.is_store();
             if page == PageId::PluginStore {
                 scene.typed.0 = plugins::query();
             }
@@ -1382,9 +1382,9 @@ mod store {
         }
     }
 
-    /// The install under way, if any, comes to its end.
+    /// The first of the installs under way, if any, comes to its end.
     pub fn go_on() {
-        let Some(id) = with(|n| n.busy_plugin.clone()) else {
+        let Some(id) = with(|n| n.getting.first().map(|g| g.id.clone())) else {
             return;
         };
         came(&id, id != "imagegen");

@@ -10,7 +10,7 @@ pub const INSTALLED: Text = Text::new("我的扩展", "My Extensions");
 
 /// The store switch on 常规 and the line under it.
 pub const SWITCH: Text = Text::new("允许连接扩展商店", "Allow connections to the Extension Store");
-pub const SWITCH_NOTE: Text = Text::new("打开商店、服务或扩展的页面、点击「刷新」、检查扩展更新、安装扩展、自动更新扩展，或启动时补装安装程序里选的扩展，会连接 GitHub 获取扩展列表、图标、截图与扩展包，不上报任何使用情况。关闭后不会连接扩展商店。", "FinalTools connects to GitHub to get the extension list, icons, screenshots, and packages when you open the store or the page of a service or extension, click Refresh, check for extension updates, or install an extension; when extensions update automatically; and when extensions you chose in the installer are installed at startup. No usage data is sent. When this is off, FinalTools never connects to the Extension Store.");
+pub const SWITCH_NOTE: Text = Text::new("打开管理中心（首页是商店）、打开服务或扩展的页面、点击「刷新」、检查扩展更新、安装扩展、自动更新扩展，或启动时补装安装程序里选的扩展，会连接 GitHub 获取扩展列表、图标、截图与扩展包，不上报任何使用情况。关闭后不会连接扩展商店。", "FinalTools connects to GitHub to get the extension list, icons, screenshots, and packages when you open the Management Center, which starts on the store, open the page of a service or extension, click Refresh, check for extension updates, or install an extension; when extensions update automatically; and when extensions you chose in the installer are installed at startup. No usage data is sent. When this is off, FinalTools never connects to the Extension Store.");
 /// The switch under it, and its line.
 pub const AUTO_UPDATE: Text = Text::new("自动更新扩展", "Automatically update extensions");
 pub const AUTO_UPDATE_NOTE: Text = Text::new("启动后和之后每小时检查一次，在你离开键盘鼠标、扩展没在使用时更新从商店安装的扩展。新版本要改为在后台持续运行，或要在你接入的服务里做更多事时，仍由你在「我的扩展」确认。", "FinalTools checks for updates after it starts and every hour. It updates extensions installed from the store when you’re away from the keyboard and mouse and the extension isn’t in use. If a new version starts running in the background or does more with the services you connected, it waits for your approval in My Extensions.");
@@ -47,6 +47,8 @@ pub const CLEAR_SEARCH: Text = Text::new("清空搜索", "Clear Search");
 pub const RETRY: Text = Text::new("重试", "Try Again");
 /// In place of 安装 on the row of the plug-in being fetched.
 pub const FETCHING: Text = Text::new("下载中…", "Downloading…");
+/// The same, on one that is fetched once others have come.
+pub const WAITING: Text = Text::new("等待中…", "Waiting…");
 pub const ENABLE: Text = Text::new("启用", "Use this extension");
 pub const KEYWORDS: Text = Text::new("触发关键字（用空格分隔）", "Keywords (separated by spaces)");
 pub const SAVE_KEYWORDS: Text = Text::new("保存关键字", "Save Keywords");
@@ -175,7 +177,12 @@ pub fn downloading(name: &str) -> String {
     trf!("正在下载「{name}」…", "Downloading “{name}”…")
 }
 
-/// One of several fetched one after another: the how-manieth of how many.
+/// Asked for, and fetched once others have come.
+pub fn waiting(name: &str) -> String {
+    trf!("「{name}」正在等待下载…", "“{name}” is waiting to download…")
+}
+
+/// One of several put in place one after another: the how-manieth of how many.
 pub fn downloading_of(name: &str, at: usize, of: usize) -> String {
     trf!("正在下载「{name}」（{at} / {of}）…", "Downloading “{name}” ({at} of {of})…")
 }
@@ -291,10 +298,10 @@ mod tests {
     #[test]
     fn no_text_holds_a_line_break() {
         let v = Version { major: 0, minor: 1, patch: 0 };
-        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, AUTO_UPDATE, AUTO_UPDATE_NOTE, STORE_OFF, STORE_TITLE, SEARCH, REFRESH, ALL, NOT_HERE, ALL_HERE, GO_TO_STORE, VIEW, OPEN, DOES, NEWS, THIS_UPDATE, TYPE_IT, ON_GITHUB, INSTALL, UPDATE, UPDATE_ALL, REMOVE, CONFIRM_REMOVE, CANCEL, ENABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, TRUST, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, MANAGE, CLEAR_SEARCH, RETRY, FETCHING, BACKGROUND_TAG, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, STILL_RUNS, OFF_STILL_RUNS, DATA_HELD, FOLDER_CHANGED, CHANGED_MEANWHILE, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, BACKGROUND, NOT_UPDATED, OUTDATED_MARK, OUTDATED, HAND_MADE_MARK, HAND_MADE, ALLOW, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
+        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, AUTO_UPDATE, AUTO_UPDATE_NOTE, STORE_OFF, STORE_TITLE, SEARCH, REFRESH, ALL, NOT_HERE, ALL_HERE, GO_TO_STORE, VIEW, OPEN, DOES, NEWS, THIS_UPDATE, TYPE_IT, ON_GITHUB, INSTALL, UPDATE, UPDATE_ALL, REMOVE, CONFIRM_REMOVE, CANCEL, ENABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, TRUST, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, MANAGE, CLEAR_SEARCH, RETRY, FETCHING, WAITING, BACKGROUND_TAG, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, STILL_RUNS, OFF_STILL_RUNS, DATA_HELD, FOLDER_CHANGED, CHANGED_MEANWHILE, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, BACKGROUND, NOT_UPDATED, OUTDATED_MARK, OUTDATED, HAND_MADE_MARK, HAND_MADE, ALLOW, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
-        for t in [http(429), listed(5, 0), ask(INSTALL.s(), "E"), try_it("e"), from_to(&v, &v), downloading("E"), downloading_of("E", 1, 2), installing("E"), removing("E"), installed("E", &v), updated("E", &v), auto_updated(&[("E".into(), v)]), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), starts_to_stay("E", &v), refresh_failed("x"), update_line(&v), version_installed_newer(&v, &v), broken_line("x"), reinstall_line(&v)] {
+        for t in [http(429), listed(5, 0), ask(INSTALL.s(), "E"), try_it("e"), from_to(&v, &v), downloading("E"), waiting("E"), downloading_of("E", 1, 2), installing("E"), removing("E"), installed("E", &v), updated("E", &v), auto_updated(&[("E".into(), v)]), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), starts_to_stay("E", &v), refresh_failed("x"), update_line(&v), version_installed_newer(&v, &v), broken_line("x"), reinstall_line(&v)] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
         let (a, b, c) = (|| "A".to_string(), || "B".to_string(), || "C".to_string());
