@@ -1647,7 +1647,7 @@ impl Session {
         }
         self.files.asked = Some((text.clone(), all));
         self.files.last += 1;
-        Some(Effect::FindFiles { id: self.files.last, text: text.clone(), limit: wanted(all) })
+        Some(Effect::FindFiles { id: self.files.last, text: text.clone(), limit: wanted(all, self.view.rows.len()) })
     }
 
     fn shows_files(&self) -> bool {
@@ -1670,6 +1670,16 @@ impl Session {
     /// The first frame with files that came later than `made`: its [`Late::view`] is what the person saw then.
     fn frame_after(&self, made: Option<u32>) -> Option<usize> {
         self.files.late.iter().position(|l| l.before(made))
+    }
+
+    /// Whether files that came after `made` put another pick than before where pick `n` is.
+    fn moved_since(&self, n: usize, made: Option<u32>) -> bool {
+        if n < self.view.picks_above_files() {
+            return false;
+        }
+        let place = |v: &View| (self.pick_id_in(v, n), v.line_of_pick(n), v.top);
+        let known = !self.files.dropped.is_some_and(|at| no_later(made, at));
+        !known || self.frame_after(made).is_some_and(|i| place(&self.files.late[i].view) != place(&self.view))
     }
 
     /// Up, down, left or right from what was selected on the screen when the key was pressed.
@@ -1873,6 +1883,8 @@ impl Session {
                 if on != self.files.on {
                     self.files.on = on;
                     self.forget_files();
+                    // While they are off nobody tells of changes.
+                    self.files.gone.clear();
                     self.refresh(&mut out);
                 }
             }
@@ -1952,9 +1964,7 @@ impl Session {
             Event::RowClicked(n) => {
                 // The press this release ends; any change of the rows since cleared it.
                 let made = self.last_press.take();
-                // Files came and moved the lines from there on since the press.
-                let moved = self.frame_after(made).is_some() && n >= self.view.picks_above_files();
-                if self.visible && !moved && n < self.view.pick_count() && self.may_open(n, made) {
+                if self.visible && !self.moved_since(n, made) && n < self.view.pick_count() && self.may_open(n, made) {
                     self.view.selected = Some(n);
                     self.open(now_ms, n, &mut out);
                 }
@@ -2133,7 +2143,7 @@ impl Session {
                 if let Some(path) = self.opening.remove(&ticket).filter(|_| matches!(outcome, LaunchOutcome::Failed | LaunchOutcome::Gone)) {
                     let name = crate::pathkey::file_name(&path.text()).to_string();
                     out.push(Effect::Notify(Notice::FileFailed { name }));
-                    if outcome == LaunchOutcome::Gone {
+                    if outcome == LaunchOutcome::Gone && self.files.on {
                         // The window may show again already, with this file in it (14's REQ-1424).
                         self.files.gone.push(Gone { path: path.clone(), until: None });
                         self.show_files(&mut out);
@@ -2437,8 +2447,8 @@ impl Session {
         }
         match key {
             Key::Down | Key::Up | Key::Left | Key::Right => {
+                self.move_selection(key, made);
                 if self.view.selected.is_some() {
-                    self.move_selection(key, made);
                     self.view.reveal(self.visible_lines());
                     out.push(Effect::Redraw);
                 }

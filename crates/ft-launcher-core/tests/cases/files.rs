@@ -35,7 +35,7 @@ fn row(name: &str) -> FileRow {
 
 /// The question among the effects: the text, whether for all, how many.
 fn asked(fx: &[Effect]) -> Option<(String, bool, usize)> {
-    fx.iter().find_map(|e| if let Effect::FindFiles { text, limit, .. } = e { Some((text.clone(), *limit == MAX_FILES, *limit)) } else { None })
+    fx.iter().find_map(|e| if let Effect::FindFiles { text, limit, .. } = e { Some((text.clone(), *limit >= MAX_FILES, *limit)) } else { None })
 }
 
 impl H {
@@ -60,7 +60,7 @@ impl H {
         self.now += 1;
         let fx = self.s.handle(self.now, e);
         self.questions.extend(fx.iter().filter_map(|e| match e {
-            Effect::FindFiles { id, text, limit } => Some((*id, text.clone(), *limit == MAX_FILES)),
+            Effect::FindFiles { id, text, limit } => Some((*id, text.clone(), *limit >= MAX_FILES)),
             _ => None,
         }));
         fx
@@ -145,10 +145,10 @@ fn asked_for_once_and_only_when_they_show() {
     let mut h = H::new(&[]);
     assert_eq!(asked(&h.type_text("r")), None, "one letter");
     assert_eq!(asked(&h.type_text(" r ")), None, "still one");
-    assert_eq!(asked(&h.type_text("报")), Some(("报".into(), false, 16)), "one with a reading");
-    assert_eq!(asked(&h.type_text("re")), Some(("re".into(), false, 16)));
+    assert_eq!(asked(&h.type_text("报")), Some(("报".into(), false, 9)), "one with a reading");
+    assert_eq!(asked(&h.type_text("re")), Some(("re".into(), false, 9)));
     assert_eq!(asked(&h.ev(Event::NotesChanged)), None, "once");
-    assert_eq!(asked(&h.ev(Event::FilesChanged)), Some(("re".into(), false, 16)), "others may be there now");
+    assert_eq!(asked(&h.ev(Event::FilesChanged)), Some(("re".into(), false, 9)), "others may be there now");
     assert_eq!(asked(&h.ev(Event::Pasted(ft_launcher_core::session::PastedPaths(vec![r"C:\a".into()])))), None);
     assert_eq!(asked(&h.type_text("rep")), None, "with something attached");
 
@@ -157,7 +157,7 @@ fn asked_for_once_and_only_when_they_show() {
     assert_eq!(asked(&h.type_text("report")), None, "not searched");
     h.found("report", false, 1, &["report"]);
     assert_eq!(h.picks(), [SEARCH, SAVE]);
-    assert_eq!(asked(&h.ev(Event::FilesOn(true))), Some(("report".into(), false, 16)));
+    assert_eq!(asked(&h.ev(Event::FilesOn(true))), Some(("report".into(), false, 9)));
     h.found("report", false, 1, &["report"]);
     h.ev(Event::FilesOn(false));
     assert_eq!(h.picks(), [SEARCH, SAVE], "gone at once");
@@ -527,6 +527,66 @@ fn keys_from_before_earlier_frames() {
         assert_eq!(h.selected(), SAVE);
         h.drawn(120);
         assert_eq!(launched(&h.key(Key::Enter, made)).is_some(), opens, "{made}");
+    }
+}
+
+/// REQ-1417: 显示更多文件 stands only where there is another to show.
+#[test]
+fn no_more_files_when_the_rest_are_entries() {
+    let all = names(17);
+    let items: Vec<String> = all[8..].iter().map(|n| format!(r"D:\文件\{n}")).collect();
+    let mut h = H::new(&refs(&items));
+    let limit = asked(&h.type_text("报告")).unwrap().2;
+    h.found("报告", false, 17, &refs(&all[..limit.min(17)]));
+    assert_eq!(h.s.view().files.len(), FEW_FILES);
+    assert!(!h.picks().contains(&MORE.into()));
+}
+
+/// A click on a file that did not move opens it, whatever came below.
+#[test]
+fn a_click_on_a_file_that_stayed() {
+    for (n, opens) in [(0, true), (1, false)] {
+        let mut h = H::new(&[]);
+        h.type_with("报告", &["报告 1.docx", "报告 2.docx"]);
+        h.ev(Event::Pressed { spot: ft_launcher_core::session::Spot::Elsewhere, double: false, double_click_ms: 500, made: 50 });
+        h.ev(Event::FilesChanged);
+        h.found("报告", false, 2, &["报告 1.docx", "报告 3.docx"]);
+        assert_eq!(launched(&h.ev(Event::RowClicked(n))), opens.then(|| opened("报告 1.docx")).as_ref());
+    }
+}
+
+/// An arrow is for what showed, also when nothing is there any more.
+#[test]
+fn an_arrow_before_the_frame_without_files() {
+    let mut h = H::new(&[]);
+    let mut off = ActionSettings::default();
+    for k in [ContentKind::WebSearch, ContentKind::SaveAsNote] {
+        off.disabled.insert(k.into());
+    }
+    h.ev(Event::ActionSettingsChanged(off));
+    h.type_with("报告", &["报告 1.docx", "报告 2.docx"]);
+    h.ev(Event::FilesChanged);
+    h.found("报告", false, 0, &[]);
+    assert_eq!(h.selected(), "");
+    h.key(Key::Down, 90);
+    assert_eq!(launched(&h.key(Key::Enter, 91)), Some(&opened("报告 2.docx")));
+}
+
+/// What was gone before files were switched off is no news after that.
+#[test]
+fn switched_off_nothing_is_kept_of_files_that_were_gone() {
+    for off_first in [false, true] {
+        let mut h = H::new(&[]);
+        h.type_with("报告", &["报告 1.docx"]);
+        let fx = h.key(Key::Enter, 9);
+        let Some(Effect::Launch { ticket, .. }) = fx.iter().find(|e| matches!(e, Effect::Launch { .. })) else { panic!() };
+        let gone = Event::LaunchFinished { ticket: *ticket, outcome: LaunchOutcome::Gone };
+        let events = if off_first { [Event::FilesOn(false), gone] } else { [gone, Event::FilesOn(false)] };
+        events.into_iter().for_each(|e| drop(h.ev(e)));
+        h.ev(Event::FilesOn(true));
+        h.ev(Event::Hotkey { focused: false, at: AT });
+        h.found("报告", false, 1, &["报告 1.docx"]);
+        assert_eq!(h.selected(), "报告 1.docx", "{off_first}");
     }
 }
 

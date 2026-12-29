@@ -154,18 +154,18 @@ The state has numbers only, and the letters of drives that cannot be followed.
 `Effect::FindFiles` with `Event::FilesFound`.
 
 **Asking.** Once for each text, while files are switched on, the window shows and nothing is attached. The first
-question is for 16: 8 show, and the others stand in for those that show as entries already (REQ-1420). The number
-above all of them counts those too. 显示更多文件 asks again, for 200. After a change on the drives the session asks again
-and keeps what it has until the answer comes. Every question has its own number, and an answer never replaces that of
-a later question. One to an earlier question for the same text still shows, so that drives where something changes all
-the time do not keep the files away.
+question is for 9 and one for each entry that shows: 8 show, one tells whether there are more, and the others stand in
+for those that show as entries already (REQ-1420). The number above all of them counts those too. 显示更多文件 asks again,
+for 200 and one for each entry. After a change on the drives the session asks again and keeps what it has until the
+answer comes. Every question has its own number, and an answer never replaces that of a later question. One to an
+earlier question for the same text still shows, so that drives where something changes all the time do not keep the
+files away.
 
 **Late answers (REQ-1418).** Lines above the files stay where they are, and so does the selection when there are any
 or when the person has moved it. Otherwise the first file is selected. A key pressed before the frame with the files
 was on the screen is for what showed before them, which the session keeps: `Enter` opens what was selected there, also
-a file that is not among those that show now, and an arrow moves from there. A click made before it does nothing from
-the first file on, because another line was there. The window reports that frame with `Event::FilesShown`, as it does
-for a confirm step.
+a file that is not among those that show now, and an arrow moves from there. A click made before it does nothing where
+another line stands now. The window reports that frame with `Event::FilesShown`, as it does for a confirm step.
 
 **Another text.** The files of the text before go at once.
 

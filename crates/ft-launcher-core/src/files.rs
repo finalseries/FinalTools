@@ -12,8 +12,6 @@ use crate::session::Row;
 /// How many files show before 显示更多文件 is chosen, and at most after that (14's REQ-1417).
 pub const FEW_FILES: usize = 8;
 pub const MAX_FILES: usize = 200;
-/// How many more are asked for than show at first, as some may show as entries already (14's REQ-1420).
-const SPARE: usize = 8;
 
 /// The full path of a file as Windows has it, in UTF-16: a name need not be text. `Debug` shows nothing of it (14's
 /// SAFE-1404).
@@ -122,9 +120,10 @@ impl FilesFound {
     }
 }
 
-/// How many are asked for.
-pub(crate) fn wanted(all: bool) -> usize {
-    if all { MAX_FILES } else { FEW_FILES + SPARE }
+/// How many are asked for beside this many entries, each of which may be one of the files (14's REQ-1420). Among the first
+/// there is one more than shows, so that 显示更多文件 stands only where it has something to show.
+pub(crate) fn wanted(all: bool, entries: usize) -> usize {
+    entries.min(MAX_FILES) + if all { MAX_FILES } else { FEW_FILES + 1 }
 }
 
 /// Files are looked for from two characters on, or for one with a reading (14's REQ-1413).
