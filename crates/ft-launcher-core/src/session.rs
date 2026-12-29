@@ -1998,8 +1998,9 @@ impl Session {
                 }
             }
             Event::RowMenu(n) => {
-                // Another row than the one on the screen.
-                if self.files.late.iter().find(|l| l.frame.0.is_none()).is_some_and(|l| self.differs_at(n, l)) {
+                // Another row than the one on the screen, or nobody knows which is there.
+                let unknown = self.files.dropped.is_some_and(|f| f.0.is_none());
+                if unknown || self.files.late.iter().find(|l| l.frame.0.is_none()).is_some_and(|l| self.differs_at(n, l)) {
                     return out;
                 }
                 // A content action has no item menu (the operator's decision 7.2 for 03); a named action has pin,

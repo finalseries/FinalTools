@@ -697,11 +697,12 @@ fn keys_while_no_frame_comes() {
     h.type_text("报告");
     for n in 0..9 {
         h.ev(Event::FilesChanged);
-        h.found("报告", false, 1, &[&format!("报告 {n}.docx")]);
+        // The first row stays the same: the kept views do not tell that another one is on the screen.
+        h.found("报告", false, 2, &["报告 8.docx", &format!("另一份报告 {n}.docx")]);
     }
-    assert!(h.key(Key::Enter, 90).is_empty());
+    assert!(h.key(Key::Enter, 90).is_empty() && h.ev(Event::RowMenu(0)).is_empty());
     h.drawn(100);
-    assert!(h.key(Key::Enter, 100).is_empty());
+    assert!(h.key(Key::Enter, 100).is_empty() && !h.ev(Event::RowMenu(0)).is_empty());
     assert_eq!(launched(&h.key(Key::Enter, 101)), Some(&opened("报告 8.docx")));
 }
 
