@@ -267,6 +267,7 @@ fn as_manifest(e: &EntryFile) -> Manifest {
         hosted: false,
         icon: None,
         app: e.app.clone(),
+        account: None,
     }
 }
 

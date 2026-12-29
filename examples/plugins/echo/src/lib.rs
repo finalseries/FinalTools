@@ -18,7 +18,9 @@
 //! `!forget ;` forgets it.
 //!
 //! With an `app` in its manifest it shows how the service stands and a button that asks for it to be connected, and
-//! `!tool <NAME> <JSON object> ;` calls a tool of it.
+//! `!tool <NAME> <JSON object> ;` calls a tool of it. With an `account` there it shows how the person's account stands, with
+//! a button that opens the sign-in and one that asks for a pass, as `!pass [ms]` does unasked, that
+//! much later.
 //!
 //! These are about its process: `!where` shows the file dropped last, the working folder, the plug-in's
 //! own and the theme; `!tick <n>` sends `n` notices and a tree from a thread, a few milliseconds apart; `!chatter` sends
@@ -35,7 +37,7 @@ mod blocks;
 pub mod window;
 
 use ft_plugin_guest::core::manifest::{is_tool, plugin_url};
-use ft_plugin_guest::core::protocol::{object, AppState, FileId, FileOutcome, FromPlugin, Gauge, GaugeCard, GaugeLine, GaugeOther, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, Ring, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
+use ft_plugin_guest::core::protocol::{object, AccountState, AppState, FileId, FileOutcome, FromPlugin, Gauge, GaugeCard, GaugeLine, GaugeOther, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, Ring, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
 use ft_plugin_guest::core::strip::{self, Act, Amount, Choice, Icon, Item, ItemButton, Progress, Strip, STEPS};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin};
@@ -68,6 +70,8 @@ pub struct Echo {
     armed: Option<(FileId, u32)>,
     /// How the service in the manifest's `app` stands; none without one, or on a host from before it.
     app: Option<AppState>,
+    /// How the person's account stands, with an `account` in the manifest.
+    account: Option<AccountState>,
     /// Where the file dropped last is, when the host says.
     path: Option<String>,
     /// `!greedy`: a read of file 1 (`Some("")`) or a request for this address with every message.
@@ -132,8 +136,9 @@ impl Plugin for Echo {
             }
         }
         match message {
-            ToPlugin::Open { record, app, .. } => {
+            ToPlugin::Open { record, app, account, .. } => {
                 self.app = app;
+                self.account = account;
                 self.last = Last(Some(host.data_dir().to_path_buf()).filter(|d| !d.as_os_str().is_empty()));
                 self.keeps = record.is_some();
                 match record {
@@ -177,6 +182,11 @@ impl Plugin for Echo {
                     }
                 }
                 Event::Clicked { id } if id == "connect" => host.connect(),
+                Event::Clicked { id } if id == "sign-in" => host.sign_in(),
+                Event::Clicked { id } if id == "pass" => {
+                    let request = self.request();
+                    host.pass(request);
+                }
                 Event::Clicked { id } if id == "reveal" => {
                     if let Some((file, n)) = self.armed {
                         for _ in 0..n {
@@ -220,6 +230,9 @@ impl Plugin for Echo {
             ToPlugin::Saved { request, outcome } => self.typed = format!("saved #{}: {outcome:?}", request.0),
             ToPlugin::App { app } => self.app = Some(app),
             ToPlugin::Tool { request, outcome } => self.typed = format!("tool #{}: {outcome:?} {}", request.0, String::from_utf8_lossy(payload)),
+            ToPlugin::Account { account } => self.account = Some(account),
+            // What a pass is, is shown to nobody.
+            ToPlugin::Pass { request, outcome } => self.typed = format!("pass #{}: {outcome:?}, FNV {:016x}", request.0, fnv1a(payload)),
             ToPlugin::Close => {
                 host.close();
                 return;
@@ -363,6 +376,20 @@ impl Echo {
             "save-large" => {
                 let request = self.request();
                 host.save(request, &vec![0; MAX_RECORD + 1]);
+            }
+            "pass" if self.account.is_none() => self.typed = "no account here; nothing sent".into(),
+            "pass" => {
+                let request = self.request();
+                match arg.parse() {
+                    Ok(ms) => {
+                        let remote = host.remote();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(ms));
+                            remote.pass(request);
+                        });
+                    }
+                    Err(_) => host.pass(request),
+                }
             }
             "tool" if self.app.is_none() => self.typed = "no app here; nothing sent".into(),
             "tool" => {
@@ -512,6 +539,11 @@ impl Echo {
             children.push(Node { id: "app".into(), kind: Kind::Text { text: format!("app: {app:?}"), style: TextStyle::Hint } });
             children.push(Node { id: "connect".into(), kind: Kind::Button { label: "接入".into(), enabled: app != AppState::Ready, strong: false } });
         }
+        if let Some(account) = self.account {
+            children.push(Node { id: "account".into(), kind: Kind::Text { text: format!("account: {account:?}"), style: TextStyle::Hint } });
+            children.push(Node { id: "sign-in".into(), kind: Kind::Button { label: "登录".into(), enabled: true, strong: false } });
+            children.push(Node { id: "pass".into(), kind: Kind::Button { label: "取通行证".into(), enabled: true, strong: true } });
+        }
         if !self.files.is_empty() {
             let rows = self
                 .files
@@ -582,7 +614,7 @@ mod tests {
     fn nothing_is_saved_with_a_host_that_keeps_no_records() {
         for (record, sends) in [(None, false), (Some(RecordOutcome::Empty), true)] {
             let mut echo = Echo::default();
-            deliver(&mut echo, ToPlugin::Open { api: 2, record, app: None }, &[]);
+            deliver(&mut echo, ToPlugin::Open { api: 2, record, app: None, account: None }, &[]);
             sent();
             for line in ["!save x ;", "!forget ;", "!save-large ;"] {
                 deliver(&mut echo, ToPlugin::Input { text: line.into() }, &[]);
@@ -594,7 +626,7 @@ mod tests {
     #[test]
     fn open_shows_the_panel_and_a_drop_asks_to_read_each_file() {
         let mut echo = Echo::default();
-        deliver(&mut echo, ToPlugin::Open { api: 2, record: None, app: None }, &[]);
+        deliver(&mut echo, ToPlugin::Open { api: 2, record: None, app: None, account: None }, &[]);
         let out = sent();
         assert_eq!(out.len(), 1);
         assert!(ui(&out).find("drop").is_some());

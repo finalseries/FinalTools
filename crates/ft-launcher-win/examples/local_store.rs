@@ -109,6 +109,7 @@ fn shell(n: usize, program: &[u8], releases: &str) -> (EntryFile, (String, Vec<u
         hosted: false,
         icon: None,
         app: None,
+        account: None,
     };
     let text = manifest::encode(&m);
     let package = zip::write(&[(manifest::FILE, text.as_bytes()), ("shell.exe", program), ("LICENSE", b"MIT OR Apache-2.0")], true);

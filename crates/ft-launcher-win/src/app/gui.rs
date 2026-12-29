@@ -815,8 +815,9 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
                 }
             }
             ui::Key::Enter | ui::Key::Ask => {
-                if !held {
-                    with(|a| a.plugins.entered());
+                if !held && with(|a| a.plugins.entered()) == Some(true) {
+                    plugin_resize();
+                    write_test_state();
                 }
             }
             ui::Key::Up | ui::Key::Down | ui::Key::Left | ui::Key::Right => {}
