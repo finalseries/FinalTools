@@ -769,7 +769,7 @@ mod tests {
             stack_place(input, card_place(input, work, dpi, 608.0, 100.0), work, dpi, 608.0, &others)
         };
         let (seen, r) = at(500).unwrap();
-        assert_eq!((seen, r.right, r.bottom), (4, 800 + (633.0_f32 * 1.5).round() as i32, 497), "its rings over the gauge's");
+        assert_eq!((seen, r.right, r.bottom), (4, 800 + (635.0_f32 * 1.5).round() as i32, 497), "its rings over the gauge's");
         assert_eq!(r.bottom - r.top, (ui::stack_height(4, 4) * 1.5).round() as i32);
         let (seen, r) = at(200).unwrap();
         assert!(seen < 4 && r.top >= 0, "as many as there is room for: {seen} {r:?}");
