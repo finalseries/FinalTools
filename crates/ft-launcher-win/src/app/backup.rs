@@ -397,7 +397,7 @@ fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) 
     Ok(lang::sentences([backup::text::IMPORTED.s(), &lines, &kept]))
 }
 
-/// 恢复默认设置 (REQ-435): every setting to its default and the startup entry off (D2); kept: the disabled set,
+/// 恢复默认设置 (REQ-435): every setting to its default, the startup entry on (D2); kept: the disabled set,
 /// command hotkeys, search engines and the do-not-summon list (D11). `confirm` is asked first (default 取消). The kept
 /// values are taken after it, from the values in effect, with the generations they were accepted at, and the
 /// replacement is refused if one was accepted since (finding 11): then they are taken again, once. The D11 lines come

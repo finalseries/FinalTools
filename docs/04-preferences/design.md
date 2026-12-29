@@ -245,6 +245,12 @@ option.
 - **The startup entry is read every time it is shown or acted on** (REQ-410): on entering the page, on returning to
   the window, before and after every click. Nothing is cached, so Task Manager's switch is seen on the next look; a
   click on values that changed meanwhile writes nothing and shows them as they are now.
+- **On by default, once (2026-12-30).** `setup::start_with_windows` writes the entry at the first start of a version with
+  this default, on a first install and after an update alike, also where the person had switched it off before: with no
+  entry the two cannot be told apart. `startup-set` in the data folder is written after it, and what the person chooses
+  from then on holds. An entry the system switched off is left, and so is one that starts another copy still on the disk.
+  A start with `--data-dir` and a development build do nothing. The uninstaller takes `startup-set` away together with
+  the entry, so an install on data that was kept goes on as it was: on is on again, off stays off.
 - **Three startup states beyond the switch.** `Absent` (a Run value with no approval twin) shows as enabled; `Unknown`
   (approval bytes off the observed rule) shows as enabled with 无法识别系统的启动开关状态，按已启用显示。 and logs the
   bytes in hex, once per distinct value; `NotProvided` (no entry seam handed to the program) shows the switch off with

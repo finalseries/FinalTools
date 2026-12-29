@@ -108,6 +108,8 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
 - The startup entry (04's REQ-410) is never written by the installer. On uninstall the Run value `FinalTools` is
   deleted only when its command's executable is `{app}\finaltools.exe` (the same reading as `startup::exe_of`);
   an entry that starts another copy is kept and 04's page keeps saying 开机启动的是另一个位置的 FinalTools。
+  With the entry goes the file `startup-set` in the data folder, so FinalTools switches it on again at its next first
+  start; FinalTools itself writes the entry, on by default (04's section 5.1).
 - A FinalTools that does not close within 10 s stops Setup (at `ssInstall`, before any file is replaced) and the
   uninstaller (at `usUninstall`) with 「FinalTools 仍在运行，无法继续」: `Abort` from those two events ends them (the
   Abort help topic); the message is suppressed in silent runs, the log says why.
@@ -150,7 +152,7 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
 2. The window is FinalTools' own, in the language of Windows or of the settings, and changes with the choice on its first page; with `/CLASSIC=1` the dark wizard has the same steps; the program lands in `%LOCALAPPDATA%\Programs\FinalTools`; the Start menu
    has FinalTools; 关于 shows the version; Explorer's Details tab on `finaltools.exe` shows it.
 3. Install over a running FinalTools: it closes before the files are replaced and starts again at the end.
-4. 开机启动 on, sign out and in: the installed copy starts.
+4. 开机启动 is on after the first start; sign out and in: the installed copy starts.
 5. Uninstall: asked about the data, 否 keeps `%LOCALAPPDATA%\FinalTools`; the Run value is gone when it pointed at
    the installed copy.
 6. `scripts/release.ps1` without `-Publish` ends with the `gh` command printed and nothing published.

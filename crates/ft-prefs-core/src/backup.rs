@@ -491,7 +491,7 @@ pub fn check(b: &Backup) -> Result<(), ImportError> {
     Ok(())
 }
 
-/// What restore defaults gives (REQ-435): every setting at its default, the startup entry off (D2). Kept (D11): the
+/// What restore defaults gives (REQ-435): every setting at its default, the startup entry on (D2). Kept (D11): the
 /// disabled set (disabled entries and 03's switched-off actions), command hotkeys, search engines and the
 /// do-not-summon list. The command data, recents, usage history and clipboard history are not settings and are not
 /// touched.
@@ -517,7 +517,7 @@ pub fn restore_defaults(now_actions: &ActionSettings, now_prefs: &Prefs, summon:
             disabled_entries: now_prefs.disabled_entries.clone(),
             ..Prefs::default()
         },
-        autostart: false,
+        autostart: true,
     }
 }
 
@@ -646,9 +646,9 @@ pub mod text {
     pub const IMPORT_ASK_REMOVING: Text = Text::new("导入这份备份将替换当前的全部设置项，以及应用与动作的数据（自添条目、别名、固定、停用清单、快捷键、搜索引擎、不呼出名单），不是合并。使用历史不受影响。", "Importing this backup replaces all your current settings and the data of your apps and actions (items you added, aliases, pins, turned-off items, their shortcuts, search engines, and the Do-Not-Summon List). It doesn’t merge them. Your usage history isn’t affected.");
     pub const IMPORT_YES: Text = Text::new("导入", "Import");
     /// The restore's confirm step; its default button is 取消.
-    pub const RESTORE_ASK: Text = Text::new("全部设置项将回到默认值，开机启动将关闭。自添条目、别名、固定、停用清单、应用与动作的快捷键、搜索引擎、不呼出名单、使用历史与剪贴板历史不受影响。", "All settings will be restored to their defaults, and FinalTools will no longer start with Windows. Items you added, aliases, pins, turned-off items, app and action shortcuts, search engines, the Do-Not-Summon List, usage history, and clipboard history aren’t affected.");
+    pub const RESTORE_ASK: Text = Text::new("全部设置项将回到默认值，开机启动将开启。自添条目、别名、固定、停用清单、应用与动作的快捷键、搜索引擎、不呼出名单、使用历史与剪贴板历史不受影响。", "All settings will be restored to their defaults, and FinalTools will start with Windows. Items you added, aliases, pins, turned-off items, app and action shortcuts, search engines, the Do-Not-Summon List, usage history, and clipboard history aren’t affected.");
     /// [`RESTORE_ASK`] when the confirm step also says how many items of the clipboard history go (G2 2).
-    pub const RESTORE_ASK_REMOVING: Text = Text::new("全部设置项将回到默认值，开机启动将关闭。自添条目、别名、固定、停用清单、应用与动作的快捷键、搜索引擎、不呼出名单与使用历史不受影响。", "All settings will be restored to their defaults, and FinalTools will no longer start with Windows. Items you added, aliases, pins, turned-off items, app and action shortcuts, search engines, the Do-Not-Summon List, and usage history aren’t affected.");
+    pub const RESTORE_ASK_REMOVING: Text = Text::new("全部设置项将回到默认值，开机启动将开启。自添条目、别名、固定、停用清单、应用与动作的快捷键、搜索引擎、不呼出名单与使用历史不受影响。", "All settings will be restored to their defaults, and FinalTools will start with Windows. Items you added, aliases, pins, turned-off items, app and action shortcuts, search engines, the Do-Not-Summon List, and usage history aren’t affected.");
     pub const RESTORE_YES: Text = Text::new("恢复默认", "Restore Defaults");
     pub const CANCEL: Text = Text::new("取消", "Cancel");
     /// The confirm step's added line when the clipboard limits change and the count cannot be had now, a raise too
@@ -1139,7 +1139,7 @@ mod tests {
         assert_eq!(r.prefs.disabled_entries, prefs.disabled_entries);
         let d = Prefs::default();
         assert_eq!((r.prefs.tray, r.prefs.theme, r.prefs.accent, r.prefs.fullscreen_dnd, r.prefs.verbose_log), (d.tray, d.theme, d.accent, d.fullscreen_dnd, d.verbose_log));
-        assert!(!r.autostart, "D2");
+        assert!(r.autostart, "on by default (REQ-410)");
         // Every restored group is a value its file may hold.
         for v in [Value::Launcher(r.launcher.clone()), Value::Clipboard(r.clipboard), Value::Actions(r.actions.clone()), Value::Preferences(r.prefs.clone())] {
             assert_eq!(groups::decode(v.group(), &v.encode()), Ok(v));

@@ -755,6 +755,13 @@ pub fn run(opts: Options) -> i32 {
     };
     #[cfg(not(feature = "desktop-tests"))]
     let startup = opts.startup;
+    // The entry names no data folder, so one given by hand is not what it would start; a development build writes none.
+    if let Some(startup) = startup.filter(|_| (cfg!(feature = "desktop-tests") || !opts.data_dir_given) && !opts.update.dev_build) {
+        match std::env::current_exe() {
+            Ok(exe) => setup::start_with_windows(&opts.data_dir, startup, &exe),
+            Err(e) => log(&format!("setup: the program's own path is unknown ({e})")),
+        }
+    }
     let app = App {
         session,
         plugins,

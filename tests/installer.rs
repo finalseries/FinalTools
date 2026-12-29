@@ -334,13 +334,25 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     lay_out_data(&data);
     let other = format!("\"{}\" --autostart", tmp.join("elsewhere").join("finaltools.exe").display());
     scratch.key.set(&other);
+    // The mark that 开机启动 was switched on once goes only with the entry (04's REQ-410).
+    let startup_set = data.join("launcher").join("startup-set");
+    std::fs::write(&startup_set, "1").unwrap();
     uninstall(&app, &tmp.join("unins-1.log"), &[]);
     assert!(scratch.key.value().is_some_and(|v| v.contains("elsewhere")), "the foreign Run value is kept");
     assert_eq!(names(&data), ["backup.json", "launcher"], "the data root is untouched");
     assert!(data.join("launcher").join("settings.json").is_file());
     assert!(!app.join("unins000.exe").exists() && !app.join("LICENSE-APACHE").exists() && !app.join("NOTICE").exists(), "the installed files are gone");
     assert!(app.join("stale.txt").is_file(), "a file the installer did not put there stays");
+    assert!(startup_set.is_file(), "no entry of this copy was removed, so the mark stays");
     std::fs::remove_dir_all(&app).unwrap();
+
+    // The own entry goes, the data stays: the mark goes too, so a later install switches 开机启动 on again.
+    install(&setup, &app, &tmp.join("setup-startup.log"));
+    scratch.key.set(&format!("\"{}\" --autostart", app.join("finaltools.exe").display()));
+    uninstall(&app, &tmp.join("unins-startup.log"), &[]);
+    assert!(scratch.key.value().is_none() && !startup_set.exists(), "the entry and its mark are removed");
+    assert!(data.join("launcher").join("settings.json").is_file(), "the data stays");
+    let _ = std::fs::remove_dir_all(&app);
 
     // Uninstall 2: a Run value that starts the installed copy (the path spelt in another case) is removed, and
     // /DELETEDATA=1 removes exactly the owned folder: the user's file beside it and the root stay.
