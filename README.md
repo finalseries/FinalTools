@@ -45,7 +45,7 @@
 | Pins and text recognition | Pins a picture on top of the screen, and reads text with the recognition built into Windows | From the screenshot toolbar |
 | Extensions | Adds small tools from a reviewed, signed store. An extension is a program that runs as you and can reach your files, your network and your other programs, so install only the ones you trust | Extensions → Store in the Management Center |
 
-Click the logo in the launcher to open the Management Center; the gear at its bottom left opens the settings. Every shortcut can be changed there: the launcher and clipboard history ones under Settings → Shortcuts, the screenshot one under Settings → Screenshots & Pins, and those of single commands in the Management Center under Command Shortcuts. It is <kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> instead of <kbd>Ctrl</kbd>+<kbd>1</kbd> while FinalTools is the default screenshot app in Windows.
+Click the logo in the launcher to open the Management Center; the gear at its bottom left opens the settings. Every shortcut can be changed there: the launcher and clipboard history ones under Settings → Shortcuts, the screenshot one under Settings → Screenshots & Pins, and those of single commands in the Management Center under Apps & Actions. It is <kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> instead of <kbd>Ctrl</kbd>+<kbd>1</kbd> while FinalTools is the default screenshot app in Windows.
 The interface is in English and Simplified Chinese. It follows the language of Windows; you can choose another in the installer or under Settings → General. Menu names in this README are those of the English interface.
 The windows follow the system's light, dark and high-contrast themes.
 
