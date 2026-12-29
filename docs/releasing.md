@@ -18,8 +18,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1
 ```
 
 which builds offline from the lockfile, runs the non-desktop tests, builds `target\installer\FinalTools-<version>-Setup.exe`
-and `SHA256SUMS.txt`, writes and signs `FinalTools-update.json` (the release signing key is read from the maintainer's
-1Password with one `op read`; `-SkipSign` for a dry run without it), and prints the publish command.
+and `SHA256SUMS.txt`, writes and signs `FinalTools-update.json` (the release signing key is read from
+1Password with one `op read`, by the service account in `%LOCALAPPDATA%\op-agent` where there is one, else by the
+maintainer; `-SkipSign` for a dry run without it), and prints the publish command. The service account asks nobody, so
+sign only for a release the owner has asked for.
 
 Publishing is a separate, explicit step. Before it builds anything, it checks that the `tests` workflow run of the
 tagged commit on `main` has concluded `success`, and stops otherwise (no run, a run still going, a red run, or a `gh`

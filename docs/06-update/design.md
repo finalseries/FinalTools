@@ -170,7 +170,8 @@ ECDSA P-256 over SHA-256 of the signing line. The app imports the public key as 
 `BCRYPT_ECDSA_PUBLIC_P256_MAGIC`, `cbKey` 32, then X and Y, "unsigned integers encoded in big-endian format", the
 BCRYPT_ECCKEY_BLOB page) and calls `BCryptVerifySignature` with the 64-byte r‖s signature and no padding ("When
 dwFlags is 0, this parameter must be NULL"). `base64` and `hex` are decoded strictly (canonical padding, zero pad
-bits). The script reads the PKCS#8 private key from 1Password with one `op read`, imports it with
+bits). The script reads the PKCS#8 private key from 1Password with one `op read` (by the
+read-only service account where the machine has it, since 2026-12-29, else by the owner), imports it with
 `CngKey.Import(..., Pkcs8PrivateBlob)` (a key name is not given, so the key is not persisted: "If a name is not
 provided, the key will not be persisted", CngKey.Create's page), exports its public blob and compares X‖Y with
 `PUBLIC_KEY_HEX`, stopping on any difference, then signs with `ECDsaCng.SignData` ("hashing the input data using the
@@ -226,4 +227,5 @@ function (or the boolean expression) returns True, the entry is processed otherw
    重新启动以更新 (the silent install, the new version started) or 退出 (the install behind the exit, nothing
    started) or a sign-out with the file waiting (the install at the next start, then the new version); the log in
    `%LOCALAPPDATA%\FinalTools\launcher\updates\install.log`.
-3. `scripts/release.ps1` prompts 1Password once; a key.rs that does not match stops it before anything is signed.
+3. `scripts/release.ps1` reads the key from 1Password once (the owner is asked only where there is no service
+   account); a key.rs that does not match stops it before anything is signed.
