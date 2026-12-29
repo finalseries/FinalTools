@@ -59,8 +59,8 @@ fn announce(slot: HotkeySlot, row: table::Row) {
             log(&format!("history hotkey {name} registered: {ok}"));
             history_dispatch(clip::Event::HotkeyRegistered { ok });
         }
-        // A command row has no notice of its own (REQ-416 ③ asks for the summon's and the history's); its line on the
-        // 快捷键 page says it.
+        // A command row has no notice of its own (REQ-416 ③ asks for the summon's and the history's); its row on the
+        // 应用与动作 page says it.
         (HotkeySlot::Plugin(_), status) => log(&format!("screenshot hotkey {name}: {status:?}")),
         (HotkeySlot::Command(b), status) => log(&format!("command hotkey {} {name}: {status:?}", b.get())),
     }
@@ -108,12 +108,12 @@ pub(super) fn announce_all_retried() {
 fn command_list_saved() {
     with(|a| a.prefs.command_hotkeys = a.table.command_list());
     cmd_hotkeys_publish();
-    // Each hotkey shows beside its command on the 指令 page too.
+    // Each hotkey shows beside its command on the 应用与动作 page too.
     settings::commands_changed();
 }
 
-/// The command rows the 快捷键 page shows: each row's hotkey and state, its target's name and kind, and whether the
-/// target is gone or disabled now (REQ-419). A target the session no longer knows is named from its key.
+/// The command rows the 应用与动作 page shows: each row's hotkey and state, and its target's name. A target the session no
+/// longer knows is named from its key.
 pub(super) fn cmd_hotkeys_current() -> Option<Vec<settings::command_hotkeys::CommandLine>> {
     with(|a| {
         a.table
@@ -121,11 +121,8 @@ pub(super) fn cmd_hotkeys_current() -> Option<Vec<settings::command_hotkeys::Com
             .iter()
             .map(|c| {
                 let key = c.target.key();
-                let (target, kind) = match a.session.target_label(key) {
-                    Some((name, kind)) => (name, Some(kind)),
-                    None => (ft_launcher_core::session::key_name(key), None),
-                };
-                settings::command_hotkeys::CommandLine { binding: c.binding, row: c.row, target_key: key.clone(), target, kind, state: a.session.target_state(key) }
+                let target = a.session.target_label(key).map_or_else(|| ft_launcher_core::session::key_name(key), |(name, _)| name);
+                settings::command_hotkeys::CommandLine { binding: c.binding, row: c.row, target_key: key.clone(), target }
             })
             .collect()
     })
@@ -389,7 +386,7 @@ pub(super) fn hotkeys_apply(edit: settings::HotkeysEdit, base: Hotkey) -> settin
     }
 }
 
-/// The 快捷键 page's command list edits (REQ-417): 新增, 更改目标 and 删除, each saved in `preferences.json` under the
+/// The command hotkeys' edits (REQ-417): 新增, 更改目标 and 删除, each saved in `preferences.json` under the
 /// store's generation, as [`hotkeys_apply`]: the mailboxes drain first, so a hand edit lands before; a Stale answer
 /// drains again and the edit is made once more under the fresh generation, if the row it names is still there. A
 /// 新增 recorded while a row changed by hand is dropped (V2).
@@ -407,7 +404,7 @@ pub(super) fn cmd_hotkeys_apply(edit: settings::command_hotkeys::CommandEdit) ->
     for attempt in 0..2 {
         drain_mailboxes();
         if matches!(edit, CommandEdit::Add(..)) && HOTKEY_EDITS.with(|c| c.get()) != start {
-            log("settings: a 指令快捷键 recording was dropped; a row changed by hand during it");
+            log("settings: a command hotkey recording was dropped; a row changed by hand during it");
             return CommandDone::Dropped(settings::general::text::FILE_CHANGED.to_string());
         }
         let mut refused = None;
@@ -442,7 +439,7 @@ pub(super) fn cmd_hotkeys_apply(edit: settings::command_hotkeys::CommandEdit) ->
             }
         });
         if let Some(e) = refused {
-            log(&format!("settings: 指令快捷键 not saved ({e:?})"));
+            log(&format!("settings: command hotkey not saved ({e:?})"));
         }
         let failed = with(|a| a.table.take_failed()).unwrap_or_default();
         log_failed(&failed);
@@ -464,7 +461,7 @@ pub(super) fn cmd_hotkeys_apply(edit: settings::command_hotkeys::CommandEdit) ->
                     Some(r) => settings::hotkeys::refusal_text(r, &name),
                     None => settings::general::text::NOT_SAVED.to_string(),
                 };
-                log(&format!("settings: 指令快捷键 change not made: {reason}"));
+                log(&format!("settings: command hotkey change not made: {reason}"));
                 return CommandDone::Refused(reason);
             }
             Ok(added) => {

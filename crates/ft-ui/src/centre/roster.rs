@@ -1,6 +1,7 @@
-//! What the commands' two pages are made of besides the settings' cards: the column a page's one thing is chosen from
-//! ([`Roster`]), the things given to it, each a token ([`Token`]), the hotkeys with what each is bound to
-//! ([`KeyRow`]), and a list laid over the window ([`Sheet::Pick`]).
+//! What the commands' page is made of besides the settings' cards: the column a page's one thing is chosen from
+//! ([`Roster`]), the things given to it, each a token ([`Token`]), and a list laid over the window ([`Sheet::Pick`]).
+
+use std::cell::Cell;
 
 use super::*;
 
@@ -14,7 +15,6 @@ const MEMBER_ICON: f32 = 28.0;
 const BEYOND: f32 = 90.0;
 const BAR_ROOM: f32 = 9.0;
 const TOKEN: f32 = 26.0;
-const KEY_ROW: f32 = 46.0;
 const PICK: f32 = 440.0;
 const PICK_ROW: f32 = 38.0;
 /// The most rows of a list laid over the window that show at once.
@@ -63,12 +63,15 @@ pub struct Member {
     /// It is there but not in use.
     pub dim: bool,
     pub pinned: bool,
-    /// The keys of its first hotkey, and how many more hotkeys it has.
+    /// The keys of its first hotkey, those of its second where both are asked for (it stands under the first), and how
+    /// many more hotkeys it has.
     pub keys: Vec<String>,
+    pub under: Vec<String>,
     pub more: usize,
 }
 
-/// One of the things given to a setting: a press on it is [`Event::Select`], one on its cross [`Event::Press`].
+/// One of the things given to a setting: a press on it is [`Event::Select`], one on its cross [`Event::Press`], and a
+/// right click (or the menu key) [`Event::Menu`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Token {
     Keys(Vec<String>),
@@ -82,19 +85,6 @@ pub enum Entering {
     Keys(String),
     /// The [`Item::Field`] it is typed in.
     Word(Box<Item>),
-}
-
-/// A hotkey and what it is bound to.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct KeyRow {
-    pub icon: Option<RowIcon>,
-    pub name: String,
-    /// Under the name.
-    pub note: String,
-    pub warns: bool,
-    pub keys: Vec<String>,
-    /// Its keys are waited for: what to do.
-    pub recording: Option<String>,
 }
 
 /// A row of [`Sheet::Pick`].
@@ -361,7 +351,8 @@ impl Centre {
                 let host = self.host.clone();
                 pressable(("ft-strip", i), look, move |_| host.event(Event::Choose(id, i)))
                     .debug_selector(move || format!("ft-strip-{id}-{i}"))
-                    .flex_1()
+                    // Each as wide as its name asks for, and the rest shared out.
+                    .flex_auto()
                     .h(px(24.0))
                     .flex()
                     .items_center()
@@ -458,7 +449,10 @@ impl Centre {
             )
             // Pinned.
             .children(m.pinned.then(|| Self::glyph("\u{E718}", 11.0).text_color(second)))
-            .children((!m.keys.is_empty()).then(|| keycaps(&m.keys, second, edge)))
+            .children((!m.keys.is_empty()).then(|| {
+                let two = [&m.keys, &m.under].into_iter().filter(|k| !k.is_empty());
+                div().flex_none().flex().flex_col().items_end().gap(px(3.0)).children(two.map(|k| keycaps(k, second, edge)))
+            }))
             .children((m.more > 0).then(|| div().flex_none().text_size(px(11.0)).text_color(second).child(shared(&format!("+{}", m.more)))))
             .into_any_element()
     }
@@ -525,6 +519,7 @@ impl Centre {
     /// The tokens of a setting, and the one being made or changed in its place among them.
     pub(super) fn tokens(&self, id: Id, tokens: &[Token], entering: Option<&(usize, Entering)>, look: &Look, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = look.t;
+        let scale = window.scale_factor();
         let mut made: Vec<AnyElement> = tokens
             .iter()
             .enumerate()
@@ -541,7 +536,43 @@ impl Centre {
                     .w(px(20.0))
                     .justify_center()
                     .child(Self::glyph("\u{E8BB}", 8.0).text_color(t.secondary));
-                div().flex_none().h(px(TOKEN)).flex().flex_row().items_center().rounded(px(8.0)).border_1().border_color(t.edge).child(value).child(cross).into_any_element()
+                let (for_right, for_key) = (self.host.clone(), self.host.clone());
+                // Where it lies, for the menu the keyboard asks for.
+                let lies = Rc::new(Cell::new(Bounds::default()));
+                let place = canvas({ let lies = lies.clone(); move |bounds, _, _| lies.set(bounds) }, |_, _, _, _| ()).absolute().size_full();
+                div()
+                    .id(("ft-token-whole", name))
+                    .relative()
+                    .flex_none()
+                    .h(px(TOKEN))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(t.edge)
+                    .on_aux_click(move |event, _, _| {
+                        if event.is_right_click() {
+                            for_right.event(Event::Menu { id, row: i, at: menu_at(event.position(), scale) });
+                        }
+                    })
+                    .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                        let m = event.keystroke.modifiers;
+                        let asks = match event.keystroke.key.as_str() {
+                            "f10" => m == gpui::Modifiers::shift(),
+                            "menu" => !m.modified(),
+                            _ => false,
+                        };
+                        if asks {
+                            let lies: Bounds<Pixels> = lies.get();
+                            for_key.event(Event::Menu { id, row: i, at: menu_at(point(lies.left(), lies.bottom()), scale) });
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(place)
+                    .child(value)
+                    .child(cross)
+                    .into_any_element()
             })
             .collect();
         if let Some((at, entering)) = entering {
@@ -560,81 +591,6 @@ impl Centre {
             }
         }
         made
-    }
-
-    /// The hotkeys, each a line of one card: what it is bound to, its keys, and a button for the rest.
-    pub(super) fn key_rows(&self, id: Id, rows: &[KeyRow], empty: &str, look: &Look, scale: f32) -> AnyElement {
-        let t = look.t;
-        let card = div().debug_selector(move || format!("ft-item-{id}")).w_full().rounded(px(glass::CARD_RADIUS)).raised(&t).flex().flex_col().py(px(4.0));
-        if rows.is_empty() {
-            return card.items_center().py(px(28.0)).text_color(t.secondary).child(shared(empty)).into_any_element();
-        }
-        let made = rows.iter().enumerate().map(|(r, row)| {
-            let (for_name, for_keys, for_menu, for_right) = (self.host.clone(), self.host.clone(), self.host.clone(), self.host.clone());
-            let icon = row.icon.as_ref().map(|icon| Self::row_icon(icon, ICON_TWO, t.text.into(), &t, &self.host, &self.icons, scale));
-            let note = (!row.note.is_empty()).then(|| div().text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(if row.warns { t.warning } else { t.secondary }).child(shared(&row.note)));
-            let head = pressable(("ft-key-name", r), look, move |_| for_name.event(Event::Select(id, r)))
-                .debug_selector(move || format!("ft-key-name-{id}-{r}"))
-                .flex_1()
-                .min_w_0()
-                .min_h(px(KEY_ROW - 10.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(11.0))
-                .px(px(6.0))
-                .rounded(px(glass::ROW_RADIUS))
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .hover(|s| glass::lit(s, &t, look.hover))
-                .children(icon)
-                .child(div().flex_1().min_w_0().child(cut(&row.name)).children(note));
-            let keys = match &row.recording {
-                Some(says) => prompt(says, look).into_any_element(),
-                None => pressable(("ft-key-keys", r), look, move |_| for_keys.event(Event::Press(id, r)))
-                    .debug_selector(move || format!("ft-key-keys-{id}-{r}"))
-                    .flex_none()
-                    .h(px(TOKEN))
-                    .px(px(5.0))
-                    .flex()
-                    .items_center()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(t.edge)
-                    .hover(|s| glass::lit(s, &t, look.hover))
-                    .child(keycaps(&row.keys, t.text.into(), t.edge))
-                    .into_any_element(),
-            };
-            let more = self
-                .menu_button(("ft-key-more", r), "\u{E712}", true, look, move |at| for_menu.event(Event::Menu { id, row: r, at }))
-                .debug_selector(move || format!("ft-key-more-{id}-{r}"))
-                .size(px(TOKEN))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(gpui::transparent_black());
-            div()
-                .id(("ft-key-row", r))
-                .relative()
-                .w_full()
-                .min_h(px(KEY_ROW))
-                .pl(px(CARD_PAD - 7.0))
-                .pr(px(CARD_PAD - 4.0))
-                .py(px(4.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .on_aux_click(move |event, _, _| {
-                    if event.is_right_click() {
-                        for_right.event(Event::Menu { id, row: r, at: menu_at(event.position(), scale) });
-                    }
-                })
-                .when(r > 0, |d| d.child(glass::hairline(&t, CARD_PAD).top_0()))
-                .child(head)
-                .child(keys)
-                .child(more)
-        });
-        card.children(made).into_any_element()
     }
 
     /// The list laid over the window: what is typed, the rows it finds, the buttons.

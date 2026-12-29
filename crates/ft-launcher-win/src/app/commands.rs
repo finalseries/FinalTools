@@ -1,8 +1,8 @@
-// ------------------------------------------------------------------------------------------ 04's 指令 page
+// ------------------------------------------------------------------------------------------ 04's 应用与动作 page
 
 use super::*;
 
-/// What the 指令 page shows (REQ-424, REQ-427): every command from 01's session (its entries, disabled ones included,
+/// What the 应用与动作 page shows (REQ-424, REQ-427): every command from 01's session (its entries, disabled ones included,
 /// its user data and 03's settings as it runs them) and 04's preferences, and every alias with its entry.
 pub(super) fn commands_current() -> Option<settings::CommandsNow> {
     with(|a| {
@@ -13,6 +13,7 @@ pub(super) fn commands_current() -> Option<settings::CommandsNow> {
             actions: a.session.action_settings(),
             prefs: &a.prefs,
             runs: ft_launcher_core::session::runs,
+            scanned: a.session.catalog().all_scanned(),
             hotkey_name: &name,
         };
         settings::CommandsNow {
@@ -28,12 +29,12 @@ pub(super) fn icon_source(key: &EntryKey) -> Option<String> {
 }
 
 thread_local! {
-    /// The revision of the user items and of what belongs to them, for the 指令 page's confirm rows and its check
+    /// The revision of the user items and of what belongs to them, for the 应用与动作 page's confirm rows and its check
     /// before 全部移除: advanced by [`dispatch`] in the same step as every change (`ft_prefs_core::bulk::advances`).
     static USER_REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The user items now, for the 指令 page: the revision, and each item's key, path and 已失效 mark, read live.
+/// The user items now, for the 应用与动作 page: the revision, and each item's key, path and 已失效 mark, read live.
 pub(super) fn commands_live() -> Option<settings::UserItemsNow> {
     with(|a| {
         let items = a
@@ -67,7 +68,7 @@ pub(super) fn advance_revision(marks: bool, effects: Option<&[Effect]>) {
     }
 }
 
-/// The hub of the 指令 page: one edit, through 01's session for the user data, `preferences.json` for a disabled
+/// The hub of the 应用与动作 page: one edit, through 01's session for the user data, `preferences.json` for a disabled
 /// entry and 03's `actions.json` for a disabled action (REQ-425), each under its store generation as the other pages'
 /// saves; the answer is the line to show and the values after it.
 pub(super) fn commands_apply(edit: settings::CommandsEdit) -> settings::CommandsDone {
@@ -189,7 +190,7 @@ fn disable_entries(change: impl Fn(&ft_prefs_core::prefs::DisabledEntries) -> Op
                 return None;
             }
             Some(Err(crate::storage::SaveRefusal::Stale { now })) if attempt == 0 => {
-                log("settings: preferences.json changed under the 指令 edit; merged again");
+                log("settings: preferences.json changed under the 应用与动作 edit; merged again");
                 seen = now;
                 drain_mailboxes();
             }
@@ -235,7 +236,7 @@ fn disable_action(b: ft_actions_core::registry::Builtin, off: bool) -> Option<St
                 return None;
             }
             Some(Err(crate::storage::SaveRefusal::Stale { now })) if attempt == 0 => {
-                log("settings: actions.json changed under the 指令 edit; merged again");
+                log("settings: actions.json changed under the 应用与动作 edit; merged again");
                 seen = now;
                 drain_mailboxes();
             }

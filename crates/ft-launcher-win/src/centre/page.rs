@@ -12,7 +12,7 @@ use ft_common::name::IndexedName;
 use ft_common::text::Query;
 use ft_launcher_core::settings::Settings;
 
-use super::{appearance, apps, command_hotkeys, guide, hotkeys, more, plugins, quiet};
+use super::{appearance, apps, guide, hotkeys, more, plugins, quiet};
 
 /// A side of the centre. The column shows one at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +85,7 @@ impl Section {
 
     pub fn title(self) -> &'static str {
         match self {
-            Section::Commands => tr!("指令", "Commands"),
+            Section::Commands => tr!("搜索", "Search"),
             Section::Plugins => tr!("插件", "Plug-ins"),
             Section::System => tr!("系统", "System"),
             Section::Functions => tr!("功能", "Features"),
@@ -96,7 +96,7 @@ impl Section {
     /// The group's pages, in order.
     pub fn pages(self) -> &'static [PageId] {
         match self {
-            Section::Commands => &[PageId::Commands, PageId::CommandHotkeys, PageId::Actions],
+            Section::Commands => &[PageId::Commands, PageId::Engines],
             Section::Plugins => &[PageId::Apps, PageId::PluginsInstalled, PageId::PluginStore],
             Section::System => &[PageId::General, PageId::Guide, PageId::Appearance, PageId::Hotkeys, PageId::Quiet],
             Section::Functions => &[PageId::Launcher, PageId::ActionSettings, PageId::Clipboard, PageId::Screenshot],
@@ -114,24 +114,21 @@ pub enum PageId {
     Appearance,
     /// 04's 快捷键 page (REQ-414 to REQ-416): the two hotkeys that bring a window up.
     Hotkeys,
-    /// The 指令快捷键 (REQ-417 to REQ-419), a list the person keeps.
-    CommandHotkeys,
     /// 04's 免打扰 page (REQ-420 to REQ-422).
     Quiet,
     /// 02's settings (REQ-428, REQ-429), on [`super::more`].
     Clipboard,
-    /// What 03 lets a person add and switch off (REQ-430): the built-in actions and the search engines, on
-    /// [`super::more`].
-    Actions,
+    /// 03's search engines (REQ-430), on [`super::more`]. The built-in actions are turned off on [`PageId::Commands`].
+    Engines,
     /// How 03 behaves (REQ-430): 带入时限 and 终端, on [`super::more`].
     ActionSettings,
-    /// 04's 指令 page (REQ-424 to REQ-427).
+    /// 04's 应用与动作 page (REQ-417 to REQ-419, REQ-424 to REQ-427).
     Commands,
     /// 数据 (REQ-431, REQ-432, REQ-437), on [`super::more`].
     Data,
     /// 关于 (REQ-436), on [`super::more`].
     About,
-    /// 插件 › 应用: the plug-ins that work with a service of the person's, and what they reach it through.
+    /// 插件 › 服务: the plug-ins that work with a service of the person's, and what they reach it through.
     Apps,
     /// 插件商店, which has the window to itself: from the column it is a step deeper, as 设置 is.
     PluginStore,
@@ -156,9 +153,8 @@ impl PageId {
             PageId::Commands => ft_prefs_core::commands::text::TITLE.s(),
             PageId::Quiet => quiet::text::TITLE.s(),
             PageId::Clipboard => tr!("剪贴板历史", "Clipboard History"),
-            PageId::Actions => tr!("动作与搜索引擎", "Actions & Search"),
+            PageId::Engines => tr!("搜索引擎", "Search Engines"),
             PageId::ActionSettings => tr!("动作", "Actions"),
-            PageId::CommandHotkeys => command_hotkeys::text::TITLE.s(),
             PageId::Account => tr!("账号", "Account"),
             PageId::Data => tr!("数据", "Data"),
             PageId::About => tr!("关于", "About"),
@@ -185,11 +181,10 @@ impl PageId {
             // Save, Info.
             PageId::Data => '\u{E74E}',
             PageId::About => '\u{E946}',
-            // AllApps, Globe, LightningBolt, a keyboard key, Paste, Crop.
+            // AllApps, Globe, LightningBolt, Paste, Crop.
             PageId::Commands => '\u{E71D}',
-            PageId::Actions => '\u{E774}',
+            PageId::Engines => '\u{E774}',
             PageId::ActionSettings => '\u{E945}',
-            PageId::CommandHotkeys => '\u{E92E}',
             // Contact.
             PageId::Account => '\u{E77B}',
             PageId::Clipboard => '\u{E77F}',
@@ -213,12 +208,11 @@ impl PageId {
             PageId::Launcher => super::launcher::LABELS.map(Text::s).to_vec(),
             PageId::Appearance => vec![appearance::text::THEME.s(), appearance::text::ACCENT.s(), appearance::text::CUSTOM.s(), appearance::text::PINS.s(), tr!("深色", "Dark"), tr!("浅色", "Light")],
             PageId::Hotkeys => vec![hotkeys::text::SUMMON.s(), hotkeys::text::HISTORY.s(), hotkeys::text::TAKE_BACK.s()],
-            PageId::CommandHotkeys => vec![tr!("绑定快捷键", "Assign a Shortcut")],
             PageId::Quiet => vec![quiet::text::FULLSCREEN.s(), quiet::text::LIST.s()],
             PageId::Data => vec![more::text::DIR.s(), more::text::EXPORT.s(), more::text::IMPORT.s(), more::text::RESTORE.s(), more::text::CLEAR_USAGE.s(), more::text::CLEAR_CLIPBOARD.s(), more::text::EXPORT_NOTES.s(), more::text::CLEAR_LOG.s(), more::text::VERBOSE.s()],
             PageId::About => vec![tr!("版本", "Version"), tr!("检查更新", "Check for Updates"), tr!("许可证", "License"), more::text::NOTICES.s(), more::text::COPY_DIAGNOSTICS.s(), more::text::OPEN_LOG.s()],
-            PageId::Commands => vec![tr!("别名", "Alias"), tr!("停用指令", "Turn Off a Command"), tr!("固定指令", "Pin a Command")],
-            PageId::Actions => vec![tr!("内置动作", "Built-in actions"), more::text::ENGINES.s()],
+            PageId::Commands => vec![tr!("绑定快捷键", "Assign a Shortcut"), tr!("别名", "Alias"), tr!("启用或停用", "Turn On or Off"), tr!("固定", "Pin")],
+            PageId::Engines => vec![],
             PageId::ActionSettings => vec![more::text::BRING_IN.s(), more::text::TERMINAL.s()],
             PageId::Account | PageId::PluginPage => vec![],
             PageId::Clipboard => vec![more::text::RECORD.s(), tr!("最大条数", "Maximum items"), tr!("保留时间", "Days to keep"), more::text::TAKE.s()],
@@ -299,7 +293,7 @@ mod tests {
     #[test]
     fn every_page_is_on_one_side_under_one_group() {
         let titles = |side: Side| side.sections().map(|s| (s.title(), s.pages().iter().map(|p| p.title()).collect())).collect::<Vec<(_, Vec<_>)>>();
-        assert_eq!(titles(Side::Manage), [("指令", vec!["指令", "指令快捷键", "动作与搜索引擎"]), ("插件", vec!["应用", "我的插件", "商店"])]);
+        assert_eq!(titles(Side::Manage), [("搜索", vec!["应用与动作", "搜索引擎"]), ("插件", vec!["服务", "我的插件", "商店"])]);
         assert_eq!(
             titles(Side::Settings),
             [("系统", vec!["常规", "快速设置", "外观", "快捷键", "免打扰"]), ("功能", vec!["输入窗", "动作", "剪贴板历史", "截图与贴图"]), ("维护", vec!["数据", "关于"])]

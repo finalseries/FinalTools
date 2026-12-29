@@ -1,4 +1,4 @@
-//! The 指令 page's confirm rows and 移除全部失效项's check before it removes anything (REQ-426, SAFE-404). Pure: the
+//! The 应用与动作 page's confirm rows and 移除全部失效项's check before it removes anything (REQ-426, SAFE-404). Pure: the
 //! page gives a [`World`] (the user items now, the removal, the check's thread and channel, the lines it shows) and
 //! [`Flow`] decides, in the order the page's handlers run.
 //!

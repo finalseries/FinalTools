@@ -143,7 +143,7 @@ pub fn text(f: &Facts) -> String {
         (tr!("学习记录", "Learning records"), c.learned),
         (tr!("停用的条目", "Turned-off items"), c.disabled_entries),
         (tr!("停用的动作", "Turned-off actions"), c.disabled_actions),
-        (tr!("指令快捷键", "Command Shortcuts"), c.command_hotkeys),
+        (tr!("应用与动作的快捷键", "App and action shortcuts"), c.command_hotkeys),
         (tr!("不呼出名单", "Do-Not-Summon List"), c.no_summon),
     ] {
         out.push_str(&trf!("  {label}：{n}\n", "  {label}: {n}\n"));
@@ -174,22 +174,22 @@ pub mod readout {
     use super::{ClipCounts, Counts, NoteCounts};
     use crate::clipfields::readout_size;
 
-    /// 设置与指令数据: what the settings files and the rest of `userdata.json` hold, and their size.
+    /// 设置，以及应用与动作的数据: what the settings files and the rest of `userdata.json` hold, and their size.
     pub fn settings(c: &Counts, bytes: u64) -> String {
         let size = readout_size(bytes);
         trf!(
             zh: (
-                "设置与指令数据：自添条目 {} 项，别名 {} 个，固定 {} 项，停用的条目 {} 项，停用的动作 {} 个，指令快捷键 {} 个；约 {size}",
+                "设置，以及应用与动作的数据：自添条目 {} 项，别名 {} 个，固定 {} 项，停用的条目 {} 项，停用的动作 {} 个，快捷键 {} 个；约 {size}",
                 c.user_items, c.aliases, c.pinned, c.disabled_entries, c.disabled_actions, c.command_hotkeys
             ),
             en: (
-                "Settings and command data: {} added, {}, {} pinned, {} off, {} off, {}; about {size}",
+                "Settings, apps, and actions: {} added, {}, {} pinned, {} off, {} off, {}; about {size}",
                 count(c.user_items, "item", "items"),
                 count(c.aliases, "alias", "aliases"),
                 c.pinned,
                 count(c.disabled_entries, "item", "items"),
                 count(c.disabled_actions, "action", "actions"),
-                count(c.command_hotkeys, "command shortcut", "command shortcuts")
+                count(c.command_hotkeys, "shortcut", "shortcuts")
             )
         )
     }
@@ -304,7 +304,7 @@ mod tests {
         assert_eq!(with(Lang::En, || readout::usage(&c, 100)), "Usage history: 1 recent, 1 learning record; about 100 B");
         let one = Counts { aliases: 1, command_hotkeys: 1, ..c };
         let en = with(Lang::En, || readout::settings(&one, 1));
-        assert!(en.contains(" 1 alias, ") && en.contains(" 1 command shortcut;"), "{en}");
+        assert!(en.contains(" 1 alias, ") && en.contains(" 1 shortcut;"), "{en}");
         assert_eq!(readout::clipboard(None), "剪贴板历史：不可用");
         let k = ClipCounts { total: 3, text: 2, image: 1, files: 0, pinned: 1 };
         assert_eq!(readout::clipboard(Some((k, 1024 * 1024, 0))), "剪贴板历史：共 3 条（文本 2、图片 1、文件 0），置顶 1 条；图片 1.0 MB，磁盘占用 0 B");

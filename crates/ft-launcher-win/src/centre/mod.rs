@@ -75,7 +75,7 @@ pub const CLASS: &str = "Zed::Window";
 
 /// The window told something: the events wait in this thread's queue.
 const WM_CENTRE_EVENTS: u32 = WM_APP + 29;
-/// The 指令 page's check came back.
+/// The 应用与动作 page's check came back.
 const WM_CENTRE_CHECKED: u32 = WM_APP + 30;
 /// PR 9's pages show the app's values again, once the message in hand is done.
 const WM_CENTRE_MORE: u32 = WM_APP + 31;
@@ -383,7 +383,7 @@ fn cancel_drag() {
 pub(crate) struct Waker(isize);
 
 impl Waker {
-    /// The 指令 page's check has its answer. False when the message could not be posted.
+    /// The 应用与动作 page's check has its answer. False when the message could not be posted.
     pub fn checked(&self) -> bool {
         self.post(WM_CENTRE_CHECKED)
     }
@@ -715,14 +715,10 @@ fn page_event(page: PageId, event: &Event) {
                 hotkeys::HotkeysSaid::TakeBack => hotkeys_switch(|now| HotkeysSwitch::TakeBack(!now.take_back)),
                 hotkeys::HotkeysSaid::WinTap => hotkeys_switch(|now| HotkeysSwitch::WinTap(!now.win_tap)),
                 hotkeys::HotkeysSaid::FullscreenWinTap(to) => hotkeys_switch(|_| HotkeysSwitch::FullscreenWinTap(to)),
-                hotkeys::HotkeysSaid::ToCommands => switch_to(PageId::CommandHotkeys),
-            }
-        }
-        PageId::CommandHotkeys => {
-            let said = command_hotkeys::said(event);
-            command_recording_ends(event);
-            if let Some(said) = said {
-                command_said(said);
+                hotkeys::HotkeysSaid::ToCommands => {
+                    switch_to(PageId::Commands);
+                    show_command_hotkeys();
+                }
             }
         }
         PageId::Quiet => {
@@ -742,7 +738,7 @@ fn page_event(page: PageId, event: &Event) {
                 on_told(Told::Ui(Event::Leave));
             }
         }
-        PageId::Clipboard | PageId::Actions | PageId::ActionSettings | PageId::Data | PageId::About => {
+        PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => {
             let _ = more::event(event);
         }
         PageId::Screenshot => screenshot::event(event),
@@ -916,11 +912,6 @@ fn build_scene() -> Scene {
                 hotkeys::items(&now, recording, said, &mut items);
             }
         }
-        PageId::CommandHotkeys => {
-            command_hotkeys::items(recording, said, &mut items);
-            drawn.lead = vec![command_hotkeys::lead()];
-            drawn.sheet = command_hotkeys::sheet();
-        }
         PageId::Quiet => {
             if let Some(now) = SHOWN_QUIET.with(|q| q.borrow().clone()) {
                 quiet::items(&now, &mut items);
@@ -930,7 +921,7 @@ fn build_scene() -> Scene {
             let page = commands::drawn(recording, said.filter(|(slot, _)| matches!(slot, Slot::Command(_))).map(|(_, text)| text));
             (roster, items, drawn.sheet) = (Some(page.roster), page.items, page.sheet);
         }
-        PageId::Clipboard | PageId::Actions | PageId::ActionSettings | PageId::Data | PageId::About => more::items(&mut items),
+        PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => more::items(&mut items),
         PageId::Screenshot => screenshot::items(&mut items),
         PageId::Guide => {
             let said = said.filter(|(slot, _)| *slot == Slot::Summon).map(|(_, text)| text);
@@ -997,9 +988,9 @@ fn on_hotkeys(id: PageId) -> bool {
     id == PageId::Hotkeys || shows_commands(id)
 }
 
-/// The pages that show the command hotkeys: all of them, and each with its command.
+/// The page that shows the command hotkeys, each with its command.
 fn shows_commands(id: PageId) -> bool {
-    matches!(id, PageId::CommandHotkeys | PageId::Commands)
+    id == PageId::Commands
 }
 
 /// The window gives the keyboard to button or text field `id` of the page shown and brings it into view: a question's 取消,
@@ -1021,10 +1012,9 @@ fn listed(id: PageId) -> bool {
         PageId::General => GENERAL.with(|g| g.get().is_some()),
         PageId::Appearance => APPEARANCE.with(|a| a.get().is_some()),
         PageId::Hotkeys => HOTKEYS.with(|h| h.get().is_some()),
-        PageId::CommandHotkeys => HOTKEYS.with(|h| h.get().is_some()) && command_hotkeys::hooks().is_some(),
         PageId::Commands => commands::installed(),
         PageId::Quiet => QUIET.with(|q| q.get().is_some()),
-        PageId::Clipboard | PageId::Actions | PageId::ActionSettings | PageId::Data | PageId::About => more::installed(),
+        PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => more::installed(),
     }
 }
 
@@ -1441,7 +1431,7 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
     let ready = match id {
         PageId::General => general.is_some(),
         PageId::Appearance => appearance.is_some(),
-        PageId::Hotkeys | PageId::CommandHotkeys => hotkeys.is_some(),
+        PageId::Hotkeys => hotkeys.is_some(),
         PageId::Quiet => quiet.is_some(),
         PageId::Commands => commands::installed(),
         PageId::Launcher | PageId::Account => true,
@@ -1449,13 +1439,13 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         PageId::Guide => hotkeys.is_some(),
         PageId::Apps => apps::installed() && plugins::installed(),
         PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => plugins::create(id, visit.is_some()),
-        PageId::Clipboard | PageId::Actions | PageId::ActionSettings | PageId::Data | PageId::About => more::create(id),
+        PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => more::create(id),
     };
     if !ready {
         log("settings: a page could not be shown");
         return false;
     }
-    // What the page left held goes with it: the 程序文件名 box's text (Q11 a), the 指令 page's rows and check.
+    // What the page left held goes with it: the 程序文件名 box's text (Q11 a), the 应用与动作 page's rows and check.
     if !more::is_more(id) {
         more::forget();
     }
@@ -1491,7 +1481,6 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
                 appearance::enter(&a);
             }
         }
-        PageId::CommandHotkeys => command_hotkeys::enter(),
         PageId::Screenshot | PageId::Guide => screenshot::enter(),
         PageId::Quiet => quiet::enter(),
         PageId::Commands => {
@@ -1500,7 +1489,7 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         }
         PageId::Hotkeys
         | PageId::Clipboard
-        | PageId::Actions
+        | PageId::Engines
         | PageId::ActionSettings
         | PageId::Data
         | PageId::About
@@ -1591,7 +1580,7 @@ fn hide_now() {
     }
     LAST_CUSTOM.with(|c| c.set(None));
     SHOWN.with(|s| *s.borrow_mut() = None);
-    // The 指令 page lets go of its rows, names and pending work before any later refresh could reach it.
+    // The 应用与动作 page lets go of its rows, names and pending work before any later refresh could reach it.
     commands::dispose();
     row_icons::forget();
     if let Some(h) = CENTRE.with(|c| c.borrow().clone()) {
@@ -1757,6 +1746,14 @@ pub fn show_installed(id: &str) {
     }
 }
 
+/// 应用与动作, if it is shown, lists what has a hotkey (REQ-417).
+pub fn show_command_hotkeys() {
+    if shows(PageId::Commands) {
+        commands::show_hotkeys();
+        dirty();
+    }
+}
+
 /// Installs the 常规 page's hooks; from then on the window lists 常规. Called once, before the message loop.
 pub fn install_general(hooks: GeneralHooks) {
     GENERAL.with(|g| g.set(Some(hooks)));
@@ -1766,7 +1763,7 @@ fn general_now() -> Option<GeneralNow> {
     GENERAL.with(|g| g.get()).and_then(|h| (h.current)())
 }
 
-/// Installs the 指令 page's hooks; from then on the window lists 指令. Called once, before the message loop.
+/// Installs the 应用与动作 page's hooks; from then on the window lists 应用与动作. Called once, before the message loop.
 pub fn install_commands(hooks: CommandsHooks) {
     commands::install(hooks);
 }
@@ -1776,15 +1773,12 @@ pub fn install_row_icons(source: row_icons::Source) {
     row_icons::install(source);
 }
 
-/// The app's command data changed (04's REQ-424): the 指令 page shows it, if it is shown.
+/// The app's command data changed (04's REQ-424): the 应用与动作 page shows it, if it is shown.
 pub fn commands_changed() {
     row_icons::changed();
     commands::changed();
     if shows(PageId::Commands) {
         dirty();
-    } else if shows(PageId::CommandHotkeys) {
-        // Its rows name entries too: one that is back has its icon again.
-        redraw();
     }
 }
 
@@ -2098,32 +2092,6 @@ fn command_recording_ends(event: &Event) {
     }
 }
 
-/// What the person did on the 指令快捷键 page (REQ-417).
-fn command_said(said: command_hotkeys::CommandSaid) {
-    use command_hotkeys::{CommandEdit, CommandSaid};
-    match said {
-        CommandSaid::Add if command_hotkeys::shown_count() >= ft_prefs_core::prefs::COMMAND_HOTKEY_CAP => command_say(&command_hotkeys::text::full()),
-        CommandSaid::Add => command_hotkeys::choose(None),
-        CommandSaid::Record(b) => command_record_over(b),
-        CommandSaid::Picked(pick) => command_record(pick),
-        CommandSaid::Retarget(b, key) => command_edit(CommandEdit::Retarget(b, key)),
-        CommandSaid::Open(key) => {
-            switch_to(PageId::Commands);
-            if shows(PageId::Commands) {
-                commands::show(&key);
-            }
-        }
-        CommandSaid::Menu(b, at) => {
-            let entries = [command_hotkeys::text::MENU_RETARGET, command_hotkeys::text::MENU_REMOVE].map(crate::dialogs::MenuEntry::plain);
-            match popup(&entries, at).filter(|_| shows(PageId::CommandHotkeys)) {
-                Some(0) => command_hotkeys::choose(Some(b)),
-                Some(_) => command_edit(CommandEdit::Remove(b)),
-                None => {}
-            }
-        }
-    }
-}
-
 /// A menu at `at`, in physical pixels of the window; the entry chosen. The page is drawn as it stands first.
 pub(super) fn popup(entries: &[crate::dialogs::MenuEntry], at: (i32, i32)) -> Option<usize> {
     let owner = window()?;
@@ -2146,7 +2114,7 @@ pub(super) fn command_record(pick: command_hotkeys::Pick) {
     hotkeys_arm(Slot::Command(Binding::NEW));
 }
 
-/// The 指令 page shows `chosen` now: a hotkey being recorded for another command, one that is gone, is so no longer.
+/// The 应用与动作 page shows `chosen` now: a hotkey being recorded for another command, one that is gone, is so no longer.
 pub(super) fn command_recording_stays_with(chosen: Option<&ft_launcher_core::catalog::EntryKey>) {
     let Some(Slot::Command(b)) = RECORDING.with(|r| r.get()).slot else { return };
     let of = if b == Binding::NEW { command_hotkeys::pending().map(|p| p.key) } else { command_hotkeys::shown_command(b).map(|c| c.target_key) };
@@ -2160,14 +2128,18 @@ pub(super) fn command_record_over(b: Binding) {
     hotkeys_arm(Slot::Command(b));
 }
 
-/// One edit of the command hotkeys (REQ-417). What was done shows by itself; why it was not is said.
-pub(super) fn command_edit(edit: command_hotkeys::CommandEdit) {
-    let Some(hooks) = command_hotkeys::hooks() else { return };
+/// One edit of the command hotkeys (REQ-417); whether it was made. What was done shows by itself; why it was not is said.
+pub(super) fn command_edit(edit: command_hotkeys::CommandEdit) -> bool {
+    let Some(hooks) = command_hotkeys::hooks() else { return false };
     match (hooks.apply)(edit) {
-        command_hotkeys::CommandDone::Done { said, .. } => log(&format!("settings: {said}")),
+        command_hotkeys::CommandDone::Done { said, .. } => {
+            log(&format!("settings: {said}"));
+            true
+        }
         command_hotkeys::CommandDone::Refused(reason) | command_hotkeys::CommandDone::Dropped(reason) => {
-            log(&format!("settings: 指令快捷键 change not made: {reason}"));
+            log(&format!("settings: command hotkey change not made: {reason}"));
             command_say(&reason);
+            false
         }
     }
 }
@@ -2187,12 +2159,12 @@ fn command_add(hk: ft_common::summon::Hotkey) {
         command_hotkeys::CommandDone::Dropped(reason) => {
             command_hotkeys::set_pending(None);
             hotkeys_say(slot, None);
-            log(&format!("settings: 指令快捷键 not added: {reason}"));
+            log(&format!("settings: command hotkey not added: {reason}"));
             command_say(&reason);
         }
         command_hotkeys::CommandDone::Refused(reason) => {
             rearm(slot);
-            log(&format!("settings: 指令快捷键 change not made: {reason}"));
+            log(&format!("settings: command hotkey change not made: {reason}"));
             hotkeys_say(slot, Some(reason));
         }
     }
@@ -2846,10 +2818,6 @@ pub fn test_lines() -> String {
                 }
                 items.extend(rows.iter().map(|row| kit::text(&row.line)));
             }
-            Item::Keys { ref rows, .. } => {
-                items.extend(rows.iter().map(|r| kit::text(&r.note)));
-                items.push(item);
-            }
             Item::Hero(hero) => items.extend([Item::Heading(hero.name), kit::text(&hero.line), kit::note(&hero.note)]),
             Item::Strip(strip) => items.push(kit::note(&strip.text)),
             Item::About { blocks, .. } => items.extend(blocks.iter().flat_map(|b| b.lines.iter().map(|l| kit::text(l)))),
@@ -2889,7 +2857,6 @@ pub fn test_lines() -> String {
             Item::Hotkey { id, text, .. } => out.push_str(&format!("settings_hotkey_{id}\t{}\n", esc(text))),
             Item::List { id, rows, selected, .. } => out.push_str(&format!("settings_list_{id}\t{}\t{}\n", selected.map_or(-1, |s| s as i64), rows.len())),
             Item::Tokens { id, tokens, entering, .. } => out.push_str(&format!("settings_tokens_{id}\t{}\t{}\n", tokens.len(), u8::from(entering.is_some()))),
-            Item::Keys { id, rows, .. } => out.push_str(&format!("settings_list_{id}\t-1\t{}\n", rows.len())),
             _ => {}
         }
     }
@@ -3406,7 +3373,7 @@ mod tests {
     }
 
     /// REQ-401's entries: the tray's 设置 and the 设置 action name no page and mean 设置; a notice names
-    /// 快捷键; the logo names 指令. A page the window does not list falls back to the first of 设置.
+    /// 快捷键; the logo names 应用与动作. A page the window does not list falls back to the first of 设置.
     #[test]
     fn an_entry_lands_on_its_page() {
         std::thread::spawn(|| {
@@ -3414,7 +3381,7 @@ mod tests {
             install_hotkeys(HotkeysHooks { current: || None, apply: |_, _| unreachable!(), retry: || None, switch: |_| unreachable!() });
             assert_eq!(landing(None, None), Some(PageId::Hotkeys), "closed: the first page of 设置 listed");
             assert_eq!(landing(None, Some(PageId::Hotkeys)), Some(PageId::Hotkeys));
-            assert_eq!(landing(None, Some(PageId::Commands)), Some(PageId::Hotkeys), "指令 is not listed without its hooks");
+            assert_eq!(landing(None, Some(PageId::Commands)), Some(PageId::Hotkeys), "应用与动作 is not listed without its hooks");
             assert_eq!(landing(Some(PageId::Launcher), None), None, "open on a page of 设置: it stays");
             assert_eq!(landing(Some(PageId::PluginStore), None), Some(PageId::Hotkeys), "open elsewhere: 设置 comes up");
             assert_eq!(landing(Some(PageId::Launcher), Some(PageId::Launcher)), None);
@@ -3464,7 +3431,7 @@ mod tests {
         RECORDING.with(|r| r.set(hotkeys::Recording { slot: Some(slot), recorder }));
     }
 
-    /// REQ-414: the keyboard going to a text field of the page (查找指令) ends a recording, so what is typed next is
+    /// REQ-414: the keyboard going to a text field of the page (查找应用或动作) ends a recording, so what is typed next is
     /// the field's and is never taken as a combination. A click on the field that records does not end it.
     #[test]
     fn the_keyboard_going_to_a_text_field_ends_a_recording() {
@@ -3507,37 +3474,23 @@ mod tests {
         .unwrap();
     }
 
-    /// REQ-414, REQ-417: on both pages with the command hotkeys anything done elsewhere ends the recording, what was said of
-    /// it, and the new hotkey that waited for it; and what was pressed is the row that was under the pointer, though the row
-    /// of the new one went from above it.
+    /// REQ-414, REQ-417: anything done elsewhere on the page with the command hotkeys ends the recording, what was said of it, and
+    /// the new hotkey that waited for it.
     #[test]
     fn anything_done_elsewhere_ends_a_new_command_hotkey() {
         use ft_launcher_core::catalog::EntryKey;
-        use ft_launcher_core::session::{TargetKind, TargetState};
+        use ft_launcher_core::session::TargetKind;
         std::thread::spawn(|| {
-            let line = |key: &str| command_hotkeys::CommandLine {
-                binding: Binding::NEW,
-                row: ft_prefs_core::table::Row { stored: ft_common::summon::Hotkey::DEFAULT, status: ft_prefs_core::table::Status::Yielded },
-                target_key: EntryKey::new(key),
-                target: key.to_string(),
-                kind: Some(TargetKind::Named),
-                state: TargetState::Gone,
-            };
             OPEN.with(|o| o.set(true));
-            for page in [PageId::Commands, PageId::CommandHotkeys] {
-                PAGE.with(|p| p.set(page));
-                command_hotkeys::set_shown(vec![line("a"), line("b")]);
-                for event in [Event::Select(command_hotkeys::ID_LIST, 2), Event::Click(commands::ID_BACK), Event::Focus(commands::ID_QUERY), Event::Dropped(vec![])] {
-                    command_record(command_hotkeys::Pick { key: EntryKey::new("action|lock"), name: "锁屏".to_string(), kind: TargetKind::Named });
-                    assert!(recording() && command_hotkeys::pending().is_some());
-                    hotkeys_say(Slot::Command(Binding::NEW), Some("x".to_string()));
-                    page_event(page, &event);
-                    assert!(!recording() && command_hotkeys::pending().is_none(), "{event:?}");
-                    assert!(HOTKEY_SAID.with(|s| s.borrow().is_none()));
-                }
+            PAGE.with(|p| p.set(PageId::Commands));
+            for event in [Event::Select(commands::ID_LIST, 2), Event::Click(commands::ID_BACK), Event::Focus(commands::ID_QUERY), Event::Dropped(vec![])] {
+                command_record(command_hotkeys::Pick { key: EntryKey::new("action|lock"), name: "锁屏".to_string(), kind: TargetKind::Named });
+                assert!(recording() && command_hotkeys::pending().is_some());
+                hotkeys_say(Slot::Command(Binding::NEW), Some("x".to_string()));
+                page_event(PageId::Commands, &event);
+                assert!(!recording() && command_hotkeys::pending().is_none(), "{event:?}");
+                assert!(HOTKEY_SAID.with(|s| s.borrow().is_none()));
             }
-            // Row 2 as it stood was b's, whose command is gone: another is chosen for it.
-            assert!(command_hotkeys::sheet().is_some());
         })
         .join()
         .unwrap();
