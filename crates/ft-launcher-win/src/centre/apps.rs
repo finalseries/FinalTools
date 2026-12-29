@@ -398,7 +398,7 @@ fn hindered(l: &Live, now: &PluginsNow, t: &Thing) -> Option<String> {
         if !e.runnable() {
             return Some(plugins::cannot(&plugins::standing(now, e)).to_string());
         }
-        if !plugins::can_connect(now) {
+        if !plugins::can_get(now, &e.id) {
             return Some(plugins::store_status(now).filter(|(_, warns)| *warns).map(|(text, _)| text).unwrap_or_default());
         }
     }
@@ -720,7 +720,7 @@ fn join() {
 fn installed_or_not() {
     let Some(id) = with(|l| l.doing.as_ref().map(|d| d.of.clone())).flatten() else { return };
     let Some(now) = plugins::current() else { return };
-    if now.busy_plugin.as_ref() == Some(&id) {
+    if now.getting(&id).is_some() {
         return;
     }
     match with(|l| thing(l, &now, &id)).flatten() {
@@ -734,7 +734,7 @@ fn installed_or_not() {
             go_on(Some(t.app));
         }
         _ => {
-            let why = now.outcome.filter(|o| !o.ok).map_or_else(|| text::NOT_INSTALLED.to_string(), |o| o.text);
+            let why = now.outcomes.into_iter().rfind(|o| !o.ok && o.plugin.as_ref().is_none_or(|of| *of == id)).map_or_else(|| text::NOT_INSTALLED.to_string(), |o| o.text);
             with(|l| fail(l, Some(why)));
         }
     }
