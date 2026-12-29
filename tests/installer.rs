@@ -282,10 +282,12 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     // It is said in the language asked for, else in the one of FinalTools' settings (04's REQ-442).
     let set = data.join("launcher").join("preferences.json");
     std::fs::write(&set, "{\r\n\t\"v\": 1,\r\n\t\"data\": { \"x\": [{ \"language\": \"en\" }], \"l\\u0061nguage\" :\r\n\t\t\"zh\\u002DCN\", \"language \": \"en\", \"y\": \"笔\\\"\" }, \"language\": \"en\" }").unwrap();
-    let failed = |n: &str, language: Option<&str>| {
+    // On an English Windows, whatever this one is.
+    let failed_on = |windows: u16, n: &str, language: Option<&str>| {
         let log = tmp.join(format!("setup-unwritten-{n}.log"));
         let status = Command::new(&setup_next)
             .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/PLUGINS=", &told_arg, &format!("/DIR={}", app.display()), &format!("/LOG={}", log.display())])
+            .arg(format!("/WINDOWS={windows}"))
             .args(language)
             .status()
             .expect("setup runs");
@@ -296,6 +298,7 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
         std::fs::remove_file(&told).unwrap();
         said.lines().find_map(|l| l.strip_prefix("failed\t").map(str::to_string)).expect("it is said")
     };
+    let failed = |n: &str, language: Option<&str>| failed_on(0x0409, n, language);
     let (english, chinese) = ("FinalTools is installed, but your choices", "文件已装好");
     let says = failed("asked", Some("/LANG=en"));
     assert!(says.starts_with(english), "{says}");
@@ -303,17 +306,22 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     assert!(says.starts_with(chinese), "{says}");
     // Whoever had a version with only Chinese keeps it, until FinalTools has seen to that itself; else as Windows.
     std::fs::write(&set, r#"{"v":1,"data":{"language":"system"}}"#).unwrap();
-    let as_windows = failed("windows", None);
+    let says = failed("windows", None);
+    assert!(says.starts_with(english), "{says}");
+    let says = failed_on(0x0404, "windows-chinese", None);
+    assert!(says.starts_with(chinese), "{says}");
     let old_log = data.join("launcher").join("launcher.log.1");
     std::fs::write(&old_log, "1.0 update: version 0.11.0, an installed copy\n2.0 update: version 0.16.0, an installed copy\n").unwrap();
     let says = failed("before", None);
     assert!(says.starts_with(chinese), "{says}");
     let kept = data.join("launcher").join("language-kept");
     std::fs::write(&kept, "1").unwrap();
-    assert_eq!(failed("kept", None), as_windows);
+    let says = failed("kept", None);
+    assert!(says.starts_with(english), "{says}");
     std::fs::remove_file(&kept).unwrap();
     std::fs::write(&old_log, "2.0 update: version 0.16.0, an installed copy\n").unwrap();
-    assert_eq!(failed("later", None), as_windows);
+    let says = failed("later", None);
+    assert!(says.starts_with(english), "{says}");
     std::fs::remove_file(&old_log).unwrap();
     make_older(&data.join("launcher"));
     let says = failed("older", None);

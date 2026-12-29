@@ -74,6 +74,8 @@ OutputBaseFilename=FinalTools-{#AppVersion}-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern dark
+; Higher than the 120,120 of this style: the first page has the languages, the plug-ins and what is said of them.
+WizardSizePercent=120,140
 DisableWelcomePage=no
 DisableReadyPage=yes
 #ifdef SideImages
@@ -447,6 +449,15 @@ begin
     Result := LoadStringsFromFile(Name, Lines);
 end;
 
+{ The language Windows shows itself in; to the test variant /WINDOWS= says which. }
+function WindowsLanguage: Integer;
+begin
+  Result := GetUILanguage;
+#ifdef TEST
+  Result := StrToIntDef(ExpandConstant('{param:WINDOWS|}'), Result);
+#endif
+end;
+
 { Whether that log names a version of FinalTools that had only Chinese. FinalTools may have it open. }
 function LogOfOnlyChinese(const Name: String): Boolean;
 var
@@ -513,7 +524,7 @@ begin
   if Result = '' then
   begin
     LanguageOfWindows := True;
-    if GetUILanguage and $3FF = LANG_CHINESE then Result := CHINESE else Result := ENGLISH;
+    if WindowsLanguage and $3FF = LANG_CHINESE then Result := CHINESE else Result := ENGLISH;
   end;
   LanguageFound := Result;
 end;
