@@ -1006,7 +1006,7 @@ pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
         pui::Event::Chosen { id, option } => tree.offers(id, option),
         pui::Event::TileClicked { id, tile } => tree.has_tile(id, tile),
         pui::Event::SpotClicked { id, spot } => tree.has_spot(id, spot),
-        pui::Event::RowClicked { list, row } => list_row(tree, list, row).is_some(),
+        pui::Event::RowClicked { list, row } => tree.small_dial(list, row) || list_row(tree, list, row).is_some(),
         pui::Event::RowButton { list, row, button } => tree.dial_has(list, row, button) || list_row(tree, list, row).is_some_and(|r| r.buttons.iter().any(|b| &b.id == button)),
         // Drops are numbered by the host and checked when they come in ([`Plugins::panel_event`]).
         pui::Event::Dropped { id, .. } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::DropZone { .. })),
@@ -1787,7 +1787,7 @@ impl PluginLoop {
         // They are the plug-in's, whatever panel is open. Of several the last, before any icon is decoded.
         let newest = actions.extract_if(.., |a| matches!(a, Action::Gauges(_))).last();
         if let Some(Action::Gauges(gauges)) = newest.filter(|_| self.status.run != 0 && !self.closing) {
-            let gauges = gauges.into_iter().map(|(g, icon)| Gauge { plugin: self.id.to_string(), icon: small_picture(&icon, MAX_GAUGE_SIDE), rings: g.rings, text: g.text, badge: g.badge, glow: g.glow, card: g.card }).collect();
+            let gauges = gauges.into_iter().map(|(g, icon)| Gauge { plugin: self.id.to_string(), icon: small_picture(&icon, MAX_GAUGE_SIDE), rings: g.rings, text: g.text, badge: g.badge, glow: g.glow, card: g.card, halo: g.halo, others: g.others }).collect();
             if self.status.gauges.lock().unwrap_or_else(PoisonError::into_inner).replace(gauges).is_none() {
                 (self.wake)();
             }
@@ -3501,7 +3501,7 @@ fn collect_pictures(node: &Node, f: &mut dyn FnMut(pui::Picture)) {
         Kind::Picture { picture, .. } | Kind::Icon { picture } => f(*picture),
         Kind::List { rows } => rows.iter().filter_map(|r| r.icon).for_each(&mut *f),
         Kind::Gallery { tiles, .. } => tiles.iter().filter_map(|t| t.picture).for_each(&mut *f),
-        Kind::Dials { dials, .. } => dials.iter().filter_map(|d| d.icon).for_each(&mut *f),
+        Kind::Dials { dials, rest, .. } => dials.iter().chain(rest).filter_map(|d| d.icon).for_each(&mut *f),
         Kind::Chat(chat) => chat.faces.iter().filter_map(|c| c.picture).for_each(&mut *f),
         _ => {}
     }
@@ -3995,7 +3995,7 @@ mod panel_tests {
         p.settle();
         let mut high = |bars: usize, stays| {
             let mut children: Vec<pui::Node> = (0..bars).map(|k| pui::Node { id: format!("b{k}"), kind: Kind::Progress { value: None } }).collect();
-            children.push(pui::Node { id: "d".into(), kind: Kind::Dials { dials: vec![pui::Dial { id: "a".into(), title: "x".into(), ..pui::Dial::default() }], stays } });
+            children.push(pui::Node { id: "d".into(), kind: Kind::Dials { dials: vec![pui::Dial { id: "a".into(), title: "x".into(), ..pui::Dial::default() }], rest: vec![], stays } });
             p.open.as_mut().unwrap().tree = Some(Rc::new(Tree { root: pui::Node { id: "c".into(), kind: Kind::Column { children } } }));
             p.stand();
             p.panel_height(None).unwrap()

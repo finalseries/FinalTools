@@ -1,6 +1,6 @@
 //! The strip over the input window (08-plugins: `docs/08-plugins/panel.md`, section 5) as the app sees it: a window of its
 //! own above the input window's top, and the list under its capsule; and what a gauge at the end of the input row says,
-//! which hangs under the row. None ever has the keyboard or the activation, so the box goes on taking what is typed, and
+//! which hangs under the row, with the others of its kind over it. None ever has the keyboard or the activation, so the box goes on taking what is typed, and
 //! the input window stays what it is.
 //!
 //! They are made when a plug-in first has something to show. They follow the input window: shown after its first frame,
@@ -9,10 +9,11 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use ft_plugin_core::protocol::GaugeOther;
 use ft_plugin_core::strip::Act;
 use ft_ui::gpui::AsyncApp;
 use ft_ui::input_window::GaugeAt;
-use ft_ui::strip::{self as ui, CardHandle, ListHandle, Says, Shown, StripEvent, StripHandle, StripHost};
+use ft_ui::strip::{self as ui, CardHandle, ListHandle, Says, Shown, StackHandle, StripEvent, StripHandle, StripHost};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 
 use super::*;
@@ -23,6 +24,7 @@ enum Which {
     Strip = 0,
     List = 1,
     Card = 2,
+    Stack = 3,
 }
 
 /// The input row, how far under it a card hangs and from the window's right edge at least, and half a gauge, in logical
@@ -50,7 +52,8 @@ thread_local! {
     static STRIP: RefCell<Option<StripHandle>> = const { RefCell::new(None) };
     static LIST: RefCell<Option<ListHandle>> = const { RefCell::new(None) };
     static CARD: RefCell<Option<CardHandle>> = const { RefCell::new(None) };
-    static NATIVE: [Cell<Native>; 3] = const { [const { Cell::new(Native { hwnd: HWND(std::ptr::null_mut()), proc: None, asked: false, placing: None }) }; 3] };
+    static STACK: RefCell<Option<StackHandle>> = const { RefCell::new(None) };
+    static NATIVE: [Cell<Native>; 4] = const { [const { Cell::new(Native { hwnd: HWND(std::ptr::null_mut()), proc: None, asked: false, placing: None }) }; 4] };
     /// What is on the strip, while it is to be seen.
     static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
     /// The gauge the pointer is on, how far its middle is from the input window's left edge, and since when.
@@ -183,6 +186,14 @@ fn make(which: Which) {
                 }
                 Err(e) => failed(e),
             }),
+            Which::Stack => ui::open_stack(cx, Rc::new(Host), move |made| match made {
+                Ok(h) => {
+                    h.set_rounded(ready(which, h.hwnd()));
+                    STACK.with(|s| *s.borrow_mut() = Some(h));
+                    settle();
+                }
+                Err(e) => failed(e),
+            }),
         });
     });
 }
@@ -198,6 +209,7 @@ fn ready(which: Which, hwnd: isize) -> bool {
             Which::Strip => strip_proc,
             Which::List => list_proc,
             Which::Card => card_proc,
+            Which::Stack => stack_proc,
         };
         let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ours as *const () as isize);
         set_native(which, |n| (n.hwnd, n.proc) = (hwnd, std::mem::transmute::<isize, WNDPROC>(old)));
@@ -224,13 +236,17 @@ unsafe extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     on_message(Which::Card, hwnd, msg, wp, lp)
 }
 
+unsafe extern "system" fn stack_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    on_message(Which::Stack, hwnd, msg, wp, lp)
+}
+
 fn on_message(which: Which, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let n = native(which);
     // SAFETY: the procedure the window had, called with the message as it came.
     let gpui = |lp: LPARAM| unsafe { CallWindowProcW(n.proc, hwnd, msg, wp, lp) };
     match msg {
-        // The pointer goes through it, to the line it lies on.
-        WM_NCHITTEST if which == Which::Card => LRESULT(HTTRANSPARENT as isize),
+        // The pointer goes through them, to what they lie on.
+        WM_NCHITTEST if matches!(which, Which::Card | Which::Stack) => LRESULT(HTTRANSPARENT as isize),
         // The box keeps the keyboard, and the input window the activation.
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         // All of it is its client area, as of the input window.
@@ -328,14 +344,16 @@ fn settle_card() {
     let of = |a: &App| {
         let (at, since) = over.as_ref()?;
         let gauge = a.plugins.gauges().into_iter().nth(at.which).filter(|g| g.plugin == at.plugin && g.card.is_some() && free(a) && a.session.text().is_empty())?;
-        Some((Says { gauge, since: *since }, at.middle))
+        Some((Says { gauge, since: *since, others: 0 }, at.middle))
     };
     let Some(now) = APP.with(|a| a.try_borrow().ok().map(|a| a.as_ref().and_then(of))) else { return };
     let place = now.as_ref().and_then(|(says, x)| {
         let (rect, work, dpi) = input_place()?;
-        Some(card_place(rect, work, dpi, *x, says.gauge.card.as_ref().map(ui::card_height)?))
+        let card = card_place(rect, work, dpi, *x, says.gauge.card.as_ref().map(ui::card_height)?);
+        Some((card, stack_place(rect, card, work, dpi, *x, &says.gauge.others)))
     });
-    let says = now.filter(|_| place.is_some()).map(|(says, _)| says);
+    let (place, stack) = place.map_or((None, None), |(card, stack)| (Some(card), stack));
+    let says = now.filter(|_| place.is_some()).map(|(says, _)| Says { others: stack.map_or(0, |(seen, _)| seen), ..says });
     if says.is_none() {
         OVER.with(|o| *o.borrow_mut() = None);
     }
@@ -345,8 +363,11 @@ fn settle_card() {
         if let Some(h) = CARD.with(|s| s.borrow().clone()) {
             h.refresh();
         }
+        if let Some(h) = STACK.with(|s| s.borrow().clone()) {
+            h.refresh();
+        }
     }
-    if put(Which::Card, place) {
+    if put(Which::Card, place) | put(Which::Stack, stack.map(|(_, at)| at)) {
         write_test_state();
     }
 }
@@ -360,6 +381,17 @@ fn card_place(input: RECT, work: RECT, dpi: ft_launcher_core::placement::Dpi, x:
     let under = input.top + px(ROW + CARD_OFF);
     let top = if under + high <= work.bottom { under } else { input.top - px(CARD_OFF) - high };
     RECT { left, top, right: left + wide, bottom: top + high }
+}
+
+/// Where those that stand over the gauge whose middle is `x` from the left edge of the input window at `input` go, and how many
+/// of them there is room for: over the row, and over the card at `card` where that is there. None where there is room for none.
+fn stack_place(input: RECT, card: RECT, work: RECT, dpi: ft_launcher_core::placement::Dpi, x: f32, others: &[GaugeOther]) -> Option<(usize, RECT)> {
+    let px = |v: f32| (v * dpi.0 as f32 / 96.0).round() as i32;
+    let bottom = input.top.min(card.top) - px(CARD_OFF);
+    let seen = ui::stack_fits(others.len(), (bottom - work.top) as f32 * 96.0 / dpi.0 as f32);
+    let right = input.left + px(x + ui::STACK_RIGHT);
+    let at = RECT { left: right - px(ui::stack_width(others)), top: bottom - px(ui::stack_height(seen, others.len())), right, bottom };
+    (seen > 0).then_some((seen, at))
 }
 
 /// The pointer is still on the gauge that says something: the input window does not hear of one that left it.
@@ -534,7 +566,7 @@ fn put(which: Which, at: Option<RECT>) -> bool {
         if !was {
             let _ = ShowWindow(n.hwnd, SW_SHOWNA);
             // It may have been drawn long ago.
-            if which != Which::Card {
+            if matches!(which, Which::Strip | Which::List) {
                 refresh();
             }
             let _ = UpdateWindow(n.hwnd);
@@ -602,7 +634,7 @@ pub(super) fn state() -> String {
     };
     let line = |name: &str, r: Option<RECT>| r.map_or(String::new(), |r| format!("{name}\t{}\t{}\t{}\t{}\n", r.left, r.top, r.right - r.left, r.bottom - r.top));
     let says = SHOWN.with(|s| s.borrow().as_ref().map_or(String::new(), |s| format!("strip_says\t{}\t{}\n", s.strip.title, s.strip.text)));
-    line("strip", rect(Which::Strip)) + &line("strip_list", rect(Which::List)) + &line("gauge_card", rect(Which::Card)) + &says
+    line("strip", rect(Which::Strip)) + &line("strip_list", rect(Which::List)) + &line("gauge_card", rect(Which::Card)) + &line("gauge_stack", rect(Which::Stack)) + &says
 }
 
 #[cfg(test)]
@@ -726,5 +758,22 @@ mod tests {
         assert_eq!(at(280, 612.0), (1760 - 12 - 396, 355), "not past the window's end");
         assert_eq!(at(280, 20.0).0, 800);
         assert_eq!(at(1250, 400.0).1, 1250 - 3 - 150, "over the row where there is no room under it");
+    }
+
+    #[test]
+    fn the_others_of_a_gauge_stand_over_it() {
+        let (work, dpi) = (RECT { left: 0, top: 0, right: 2560, bottom: 1400 }, Dpi(144));
+        let others = vec![GaugeOther { title: "a".into(), ..GaugeOther::default() }; 4];
+        let at = |top| {
+            let input = RECT { left: 800, top, right: 1760, bottom: top + 72 };
+            stack_place(input, card_place(input, work, dpi, 608.0, 100.0), work, dpi, 608.0, &others)
+        };
+        let (seen, r) = at(500).unwrap();
+        assert_eq!((seen, r.right, r.bottom), (4, 800 + (633.0_f32 * 1.5).round() as i32, 497), "its rings over the gauge's");
+        assert_eq!(r.bottom - r.top, (ui::stack_height(4, 4) * 1.5).round() as i32);
+        let (seen, r) = at(200).unwrap();
+        assert!(seen < 4 && r.top >= 0, "as many as there is room for: {seen} {r:?}");
+        assert_eq!(at(60), None);
+        assert_eq!(at(1250).unwrap().1.bottom, 1250 - 3 - 150 - 3, "over the card that is over the row");
     }
 }

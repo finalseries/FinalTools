@@ -12,7 +12,7 @@ use std::f32::consts::{PI, TAU};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use ft_plugin_core::protocol::{Glow, GlowLook};
+use ft_plugin_core::protocol::{Glow, GlowLook, Level};
 use gpui::{canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px, quad, transparent_black, AnyElement, Background, BorderStyle, Bounds, Canvas, Div, Hsla, LineCap, LineJoin, PathBuilder, PathStyle, Pixels, Point, StrokeOptions, Window};
 
 use crate::theme::Theme;
@@ -88,6 +88,44 @@ pub(crate) fn plate(words: Div, glow: Glow) -> Div {
     } else {
         words
     }
+}
+
+/// A halo's breath, in seconds; how wide it is in the middle of one, and how much wider and narrower.
+const BREATH: f64 = 2.4;
+const HALO: f32 = 2.5;
+const HALO_MORE: f32 = 1.0;
+
+/// As [`pace`], for a halo.
+pub(crate) fn halo_pace(halo: Option<Level>, still: bool) -> Option<Duration> {
+    halo.filter(|_| !still).map(|_| Duration::from_millis(66))
+}
+
+/// The colour of words that go with a halo.
+pub(crate) fn halo_colour(level: Level, t: &Theme) -> Hsla {
+    let of = |dark: u32, light: u32| gpui::rgb(if t.dark { dark } else { light }).into();
+    match level {
+        _ if t.high_contrast => t.text.into(),
+        Level::Info => of(0x7ab8ff, 0x0b57a4),
+        Level::Warning => of(0xff9d3c, 0x9a4a06),
+        Level::Error => of(0xff7a6e, 0xb3261e),
+    }
+}
+
+/// Light that breathes around something whose corners have this radius: it asks to be seen, and nothing is over soon. None of
+/// it falls inside.
+pub(crate) fn halo(level: Level, radius: f32, t: &Theme, still: bool) -> Canvas<()> {
+    let of = |c: u32| Hsla::from(gpui::rgb(c)).opacity(if t.dark { 0.62 } else { 0.5 });
+    let colour = match level {
+        _ if t.high_contrast => t.selected_background.into(),
+        Level::Info => of(0x3b8be0),
+        Level::Warning => of(0xd97706),
+        Level::Error => of(0xd13b2e),
+    };
+    let still = still || t.high_contrast;
+    let wide = HALO + if still { 0.0 } else { HALO_MORE * (BEGAN.elapsed().as_secs_f64() * f64::from(TAU) / BREATH).sin() as f32 };
+    over_all(move |bounds, window| {
+        window.paint_quad(quad(bounds.dilate(px(wide)), px(radius + wide), transparent_black(), px(wide), colour, BorderStyle::Solid));
+    })
 }
 
 fn over_all(paint: impl 'static + FnOnce(Bounds<Pixels>, &mut Window)) -> Canvas<()> {

@@ -3,8 +3,9 @@
 //! cards ([`crate::plugin_panel`]) are drawn here too. A mark across a ring says what it is to be compared with.
 
 use std::f32::consts::TAU;
+use std::time::Instant;
 
-use ft_plugin_core::protocol::{GaugeCard, Glow, Level, Ring};
+use ft_plugin_core::protocol::{GaugeCard, GaugeOther, Glow, Level, Ring};
 use gpui::{canvas, div, fill, img, point, prelude::*, px, size, Bounds, BoxShadow, Div, FontWeight, Hsla, ImageSource, LineCap, PathBuilder, PathStyle, Pixels, Point, SharedString, StrokeOptions, TextRun, Window};
 
 use crate::glass::{Glassy, ROW_RADIUS};
@@ -28,7 +29,7 @@ const BADGE: f32 = 12.0;
 const BADGE_OFF: f32 = 10.6;
 
 /// One gauge, with the plug-in it is of.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Gauge {
     pub plugin: String,
     /// `None` for bytes that are no picture: the rings stand alone.
@@ -39,6 +40,10 @@ pub struct Gauge {
     pub glow: Option<Glow>,
     /// What it says while the pointer is on it, one thing under another; `text` says it where there is none.
     pub card: Option<GaugeCard>,
+    /// Light around it in this colour, where there is no glow.
+    pub halo: Option<Level>,
+    /// Those that stand over it while the pointer is on it, the nearest first.
+    pub others: Vec<GaugeOther>,
 }
 
 /// The pictures the person has stuck on the screen, while there are any: a pin with their number, in a gauge's place.
@@ -151,13 +156,23 @@ fn badge(says: &str, off: f32, t: &Theme) -> Div {
         .child(SharedString::from(says.to_string()))
 }
 
-/// `still`: nothing moves.
-pub(crate) fn draw(gauge: &Gauge, t: &Theme, scale: f32, still: bool) -> Div {
-    let side = if gauge.rings.len() > 1 { ICON_IN_TWO } else { ICON };
-    let icon = gauge.icon.as_ref().map(|p| p.drawn_at((side * scale).round() as u32));
-    let parts = gauge.rings.iter().map(|r| Part::of(r, t)).collect();
-    let around = gauge.glow.map_or(Vec::new(), |g| glow::around(g, t, still));
-    let badge = (!gauge.badge.is_empty()).then(|| badge(&gauge.badge, BADGE_OFF, t));
+/// `still`: nothing moves. `badge_seen`: how much of the badge is there as it comes.
+pub(crate) fn draw(gauge: &Gauge, t: &Theme, scale: f32, still: bool, badge_seen: f32) -> Div {
+    face(gauge.icon.as_ref(), &gauge.rings, (&gauge.badge, badge_seen), (gauge.glow, gauge.halo), t, scale, still)
+}
+
+/// One that stands over `gauge`: around the same icon.
+pub(crate) fn draw_other(gauge: &Gauge, other: &GaugeOther, t: &Theme, scale: f32, still: bool) -> Div {
+    face(gauge.icon.as_ref(), &other.rings, (&other.badge, 1.0), (other.glow, other.halo), t, scale, still)
+}
+
+fn face(icon: Option<&Picture>, of: &[Ring], (says, seen): (&str, f32), (glow, halo): (Option<Glow>, Option<Level>), t: &Theme, scale: f32, still: bool) -> Div {
+    let side = if of.len() > 1 { ICON_IN_TWO } else { ICON };
+    let icon = icon.map(|p| p.drawn_at((side * scale).round() as u32));
+    let parts = of.iter().map(|r| Part::of(r, t)).collect();
+    let around = glow.map_or(Vec::new(), |g| glow::around(g, t, still));
+    let halo = halo.filter(|_| glow.is_none()).map(|level| glow::halo(level, SIDE / 2.0, t, still));
+    let badge = (!says.is_empty()).then(|| badge(says, BADGE_OFF, t).opacity(seen));
     div()
         .relative()
         .flex_none()
@@ -166,9 +181,67 @@ pub(crate) fn draw(gauge: &Gauge, t: &Theme, scale: f32, still: bool) -> Div {
         .items_center()
         .justify_center()
         .child(rings(parts, SIDE, LINE, STEP, t))
-        .children(icon.map(|p| img(ImageSource::Render(p.0)).size(px(side)).when(gauge.rings.is_empty(), |i| i.opacity(FAINT))))
+        .children(icon.map(|p| img(ImageSource::Render(p.0)).size(px(side)).when(of.is_empty(), |i| i.opacity(FAINT))))
         .children(around)
+        .children(halo)
         .children(badge)
+}
+
+/// The gauges as they were drawn last: another one in a place comes from above, and a badge that comes to one fades in. Nothing
+/// moves for what was so when the window came up.
+#[derive(Default)]
+pub(crate) struct Fronts(Vec<Front>);
+
+struct Front {
+    plugin: String,
+    /// Whose it is, as its card says.
+    whose: String,
+    badge: bool,
+    came: Option<(Came, Instant)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Came {
+    All,
+    Badge,
+}
+
+/// How long either takes, and how far from one comes.
+const COMES: f32 = 0.38;
+const COMES_FROM: f32 = 14.0;
+
+impl Fronts {
+    /// Takes the gauges that are to be drawn at `now`.
+    pub fn see(&mut self, gauges: &[Gauge], now: Instant) {
+        self.0.truncate(gauges.len());
+        for (k, g) in gauges.iter().enumerate() {
+            let whose = g.card.as_ref().map_or("", |c| c.subtitle.as_str());
+            let badge = !g.badge.is_empty();
+            let same = self.0.get(k).filter(|f| f.plugin == g.plugin);
+            let came = same.and_then(|f| match () {
+                _ if f.whose != whose && !f.whose.is_empty() && !whose.is_empty() => Some((Came::All, now)),
+                _ if badge && !f.badge => Some((Came::Badge, now)),
+                _ => f.came,
+            });
+            let front = Front { plugin: g.plugin.clone(), whose: whose.to_string(), badge, came };
+            match self.0.get_mut(k) {
+                Some(f) => *f = front,
+                None => self.0.push(front),
+            }
+        }
+    }
+
+    /// What came of the `k`th, and how far it is there at `now`, from 0 to 1; none once it is.
+    pub fn comes(&self, k: usize, now: Instant) -> Option<(Came, f32)> {
+        let (what, since) = self.0.get(k)?.came?;
+        let gone = now.saturating_duration_since(since).as_secs_f32() / COMES;
+        (gone < 1.0).then(|| (what, 1.0 - (1.0 - gone).powi(3)))
+    }
+}
+
+/// `gauge` on its way to its place.
+pub(crate) fn coming(gauge: Div, there: f32) -> Div {
+    gauge.top(px(-COMES_FROM * (1.0 - there))).opacity(there)
 }
 
 /// How far a ring or a bar is filled, and where its mark is, each a part of it.
@@ -343,6 +416,24 @@ mod tests {
         assert_eq!(filled(0.0, Some(0.5), gap, cap), []);
         assert_eq!(filled(0.9, Some(0.5), gap, cap).len(), 2);
         assert_eq!(filled(0.5, Some(0.5), gap, cap).len(), 1);
+    }
+
+    #[test]
+    fn another_gauge_in_a_place_comes_and_so_does_a_badge() {
+        let of = |whose: &str, badge: &str| Gauge { plugin: "p".into(), badge: badge.into(), card: Some(GaugeCard { subtitle: whose.into(), ..GaugeCard::default() }), ..Gauge::default() };
+        let (mut fronts, t) = (Fronts::default(), Instant::now());
+        let mut see = |g: Gauge| {
+            fronts.see(&[g], t);
+            fronts.comes(0, t).map(|(what, _)| what)
+        };
+        assert_eq!(see(of("", "")), None, "it was so when the window came up");
+        assert_eq!(see(of("a@x", "")), None, "whose it is was not known yet");
+        assert_eq!(see(of("a@x", "Ax")), Some(Came::Badge));
+        assert_eq!(see(of("b@x", "Bx")), Some(Came::All));
+        assert_eq!(see(of("b@x", "Bx")), Some(Came::All), "still on its way");
+        assert_eq!(fronts.comes(0, t + std::time::Duration::from_secs(1)), None);
+        fronts.see(&[], t);
+        assert_eq!(fronts.comes(0, t), None);
     }
 
     #[test]

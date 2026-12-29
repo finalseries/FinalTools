@@ -38,6 +38,8 @@ const LOOK: Duration = Duration::from_millis(100);
 pub struct Says {
     pub gauge: Gauge,
     pub since: Instant,
+    /// How many of [`Gauge::others`] there is room for over it.
+    pub others: usize,
 }
 
 fn head_height(c: &GaugeCard) -> f32 {
@@ -48,9 +50,8 @@ fn line_height(l: &GaugeLine) -> f32 {
     NAME + if l.ring.is_some() { OFF_BAR + BAR } else { 0.0 } + if l.note.is_empty() { 0.0 } else { 3.0 + SMALL }
 }
 
-/// How many lines there is room for in the foot, one or two. It is one only where the text is sure to fit: no letter is wider
-/// than it is counted as here.
-fn foot_lines(text: &str) -> usize {
+/// No less than `text` is wide in letters of this size.
+pub(super) fn most_wide(text: &str, font: f32) -> f32 {
     let wide = |c: char| match c {
         'm' | 'w' => 1.0,
         'a'..='z' | '0'..='9' | ' ' | ':' | '.' | ',' => 0.62,
@@ -58,7 +59,12 @@ fn foot_lines(text: &str) -> usize {
         '\u{2600}'..='\u{27BF}' | '\u{1F000}'.. => 1.5,
         _ => 1.0,
     };
-    if text.chars().map(wide).sum::<f32>() * FOOT_FONT > CARD_WIDTH - 2.0 * PAD { 2 } else { 1 }
+    text.chars().map(wide).sum::<f32>() * font
+}
+
+/// How many lines there is room for in the foot, one or two. It is one only where the text is sure to fit.
+fn foot_lines(text: &str) -> usize {
+    if most_wide(text, FOOT_FONT) > CARD_WIDTH - 2.0 * PAD { 2 } else { 1 }
 }
 
 /// How high the window is for `card`, in logical units.
@@ -142,7 +148,8 @@ fn says(g: &Gauge, c: &GaugeCard, t: &Theme, scale: f32) -> Div {
             .when(!c.subtitle.is_empty(), |d| d.child(one_line(c.subtitle.clone()).h(px(SMALL)).line_height(px(SMALL)).text_size(px(11.0)).text_color(t.secondary))),
     );
     let foot = (!c.foot.is_empty()).then(|| {
-        let level = g.glow.map(|g| if g.step > 2 { ft_plugin_core::protocol::Level::Error } else { ft_plugin_core::protocol::Level::Warning });
+        let glows = g.glow.map(|g| gauge::colour(if g.step > 2 { ft_plugin_core::protocol::Level::Error } else { ft_plugin_core::protocol::Level::Warning }, t));
+        let colour = glows.or(g.halo.map(|level| crate::glow::halo_colour(level, t))).unwrap_or(t.secondary.into());
         div()
             .debug_selector(|| "ft-gauge-foot".into())
             .mt(px(GAP))
@@ -152,7 +159,7 @@ fn says(g: &Gauge, c: &GaugeCard, t: &Theme, scale: f32) -> Div {
             .pt(px(GAP - 2.0))
             .text_size(px(FOOT_FONT))
             .line_height(px(SMALL))
-            .text_color(level.map_or(t.secondary.into(), |l| gauge::colour(l, t)))
+            .text_color(colour)
             .child(div().w_full().line_clamp(2).child(SharedString::from(c.foot.clone())))
     });
     div().size_full().p(px(PAD)).flex().flex_col().child(head).children(c.lines.iter().map(|l| line(l, t))).children(foot)
@@ -163,7 +170,7 @@ impl Render for CardWindow {
         let t = Theme::of(cx);
         self.backdrop.follow(&t, window);
         let root = div().relative().size_full().overflow_hidden().font_family(UI_FONT).text_color(t.text).child(glass::ground(&t));
-        let Some(Says { gauge, since }) = self.host.says() else { return root };
+        let Some(Says { gauge, since, .. }) = self.host.says() else { return root };
         let Some(card) = &gauge.card else { return root };
         if self.showing.1 != Some(since) {
             self.showing = (self.showing.0 + 1, Some(since));

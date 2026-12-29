@@ -325,7 +325,7 @@ fn a_gauge_s_card_is_as_high_as_what_it_says(cx: &mut TestAppContext) {
         GaugeCard { title: "x".into(), foot: "WWWW ".repeat(7), ..GaugeCard::default() },
     ];
     let host = host(cx, song());
-    let says = |card: &GaugeCard, now| Some(Says { gauge: Gauge { plugin: "p".into(), icon: None, rings: vec![], text: String::new(), badge: String::new(), glow: None, card: Some(card.clone()) }, since: now });
+    let says = |card: &GaugeCard, now| Some(Says { gauge: Gauge { plugin: "p".into(), card: Some(card.clone()), ..Gauge::default() }, since: now, others: 0 });
     cx.update(crate::theme::install);
     let of = host.clone();
     let (view, cx) = cx.add_window_view(|_, _| card::CardWindow::new(of, Rc::default()));
@@ -353,6 +353,35 @@ fn a_gauge_s_card_is_as_high_as_what_it_says(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_millis(350));
     cx.run_until_parked();
     assert_eq!(host.events.borrow().len(), 3, "nothing is said: nobody asks");
+}
+
+/// Those that stand over a gauge fill the window made for them, the nearest at its foot, and their rings are in a line.
+#[gpui::test]
+fn the_others_stand_over_a_gauge(cx: &mut TestAppContext) {
+    use crate::gauge::Gauge;
+    use ft_plugin_core::protocol::{GaugeOther, Level, Ring};
+    let other = |title: &str, halo| GaugeOther { title: title.into(), note: "9 小时后重置，还剩很多".into(), rings: vec![Ring { value: 61, ..Ring::default() }], badge: "Na".into(), glow: None, halo };
+    let others = vec![other("a", None), other(&"很长".repeat(32), Some(Level::Info)), other("c", Some(Level::Error)), other("d", None)];
+    let host = host(cx, song());
+    cx.update(crate::theme::install);
+    let of = host.clone();
+    let (view, cx) = cx.add_window_view(|_, _| stack::StackWindow::new(of, Rc::default()));
+    for seen in [4, 3] {
+        *host.says.borrow_mut() = Some(Says { gauge: Gauge { plugin: "p".into(), others: others.clone(), ..Gauge::default() }, since: Instant::now(), others: seen });
+        let (wide, high) = (stack_width(&others), stack_height(seen, 4));
+        cx.simulate_resize(size(px(wide), px(high)));
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+        let names = ["ft-gauge-other-0", "ft-gauge-other-1", "ft-gauge-other-2", "ft-gauge-other-3"];
+        let at: Vec<_> = names[..seen].iter().map(|n| cx.debug_bounds(n).expect("one of them")).collect();
+        assert!(at.windows(2).all(|two| two[1].bottom() < two[0].top() && two[1].right() == two[0].right()), "{at:?}");
+        assert!(f32::from(at[seen - 1].top()) >= if seen < 4 { 20.0 } else { 0.0 } && at[0].bottom() < px(high) && at[0].left() > px(0.0), "{at:?} in {wide} by {high}");
+    }
+    *host.says.borrow_mut() = None;
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
 }
 
 #[gpui::test]

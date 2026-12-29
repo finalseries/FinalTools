@@ -287,7 +287,7 @@ fn node_height(node: &Node, list_rows: usize) -> f32 {
             let rows = tiles.len().div_ceil(usize::from(*columns).max(1)) as f32;
             (rows * (TILE_HEIGHT + GAP) - GAP).max(0.0)
         }
-        Kind::Dials { dials, .. } => dials::height(dials),
+        Kind::Dials { dials, rest, .. } => dials::height(dials, rest),
         Kind::List { rows } => rows.len().clamp(1, list_rows) as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER,
         Kind::Progress { .. } => PROGRESS_HEIGHT,
         Kind::Window { height, .. } => *height as f32 - 2.0 * PAD,
@@ -363,7 +363,7 @@ fn collect_focusable(node: &Node, out: &mut Vec<String>) {
         Kind::Choice { enabled: true, .. } | Kind::Toggle { enabled: true, .. } | Kind::Select { enabled: true, .. } => out.push(node.id.clone()),
         Kind::List { rows } if !rows.is_empty() => out.push(node.id.clone()),
         Kind::Gallery { tiles, .. } if !tiles.is_empty() => out.push(node.id.clone()),
-        Kind::Dials { dials, .. } => out.extend(dials::buttons(&node.id, dials)),
+        Kind::Dials { dials, rest, .. } => out.extend(dials::buttons(&node.id, dials, rest)),
         Kind::Picture { spots, .. } => out.extend(spots.iter().map(|s| tile_of(&node.id, &s.id))),
         _ => {}
     }
@@ -378,11 +378,11 @@ pub(crate) fn first_slider(node: &Node) -> Option<&str> {
     }
 }
 
-/// Between two pictures of the dials' buttons that move for as long as they are there, or none.
+/// Between two pictures of what moves on the dials for as long as they are there, or none.
 pub(crate) fn glows(node: &Node, still: bool) -> Option<std::time::Duration> {
     match &node.kind {
         Kind::Column { children } | Kind::Row { children } => children.iter().filter_map(|c| glows(c, still)).min(),
-        Kind::Dials { dials, .. } => dials.iter().flat_map(|d| &d.buttons).filter(|b| b.enabled).filter_map(|b| crate::glow::pace(b.glow, still)).min(),
+        Kind::Dials { dials, rest, .. } => dials::pace(dials, rest, still),
         _ => None,
     }
 }
@@ -1149,6 +1149,8 @@ impl Panel {
                     host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Clicked { id })));
                 } else if let Some(event) = dials::pressed(&id).filter(|e| matches!(e, ui::Event::RowButton { list, row, button } if tree.dial_has(list, row, button))) {
                     host.event(InputEvent::Panel(PanelEvent::Component(event)));
+                } else if let Some((list, row)) = id.split_once('/').filter(|(of, dial)| tree.small_dial(of, dial)) {
+                    host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::RowClicked { list: list.into(), row: row.into() })));
                 } else if let Some((of, spot)) = id.split_once('/').filter(|(of, spot)| tree.has_spot(of, spot) && self.drawn.borrow().contains_key(&id)) {
                     // One that is drawn: without its picture a spot is nowhere.
                     host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::SpotClicked { id: of.into(), spot: spot.into() })));
@@ -1470,9 +1472,9 @@ impl Panel {
                 *animate |= tiles.iter().any(|t| t.state == TileState::Busy);
                 self.gallery(&node.id, tiles, *columns, chosen, scene, host, look, window, cx)
             }
-            Kind::Dials { dials, .. } => {
+            Kind::Dials { dials, rest, .. } => {
                 let more = if staying(&scene.tree.root) == Some(&node.id) { (scene.least - height_with(scene, LIST_ROWS)).max(0.0) } else { 0.0 };
-                self.dials(&node.id, dials, more, scene, host, look, window, cx, animate)
+                self.dials(&node.id, (dials, rest), more, scene, host, look, window, cx, animate)
             }
             Kind::List { rows } => self.list(&node.id, rows, scene, host, look, window, cx),
             Kind::Progress { value: None } if look.talk => {
@@ -2022,7 +2024,7 @@ fn collect(node: &Node, fields: &mut FieldSpecs, lists: &mut HashMap<String, Vec
         }
         Kind::Button { enabled: true, .. } | Kind::Choice { enabled: true, .. } | Kind::Toggle { enabled: true, .. } | Kind::Select { enabled: true, .. } => buttons.push(node.id.clone()),
         Kind::Gallery { tiles, .. } if !tiles.is_empty() => buttons.push(node.id.clone()),
-        Kind::Dials { dials, .. } => buttons.extend(dials::buttons(&node.id, dials)),
+        Kind::Dials { dials, rest, .. } => buttons.extend(dials::buttons(&node.id, dials, rest)),
         Kind::Picture { spots, .. } => buttons.extend(spots.iter().map(|s| tile_of(&node.id, &s.id))),
         _ => {}
     }
