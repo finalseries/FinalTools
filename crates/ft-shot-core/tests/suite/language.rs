@@ -101,7 +101,7 @@ fn every_helper_learns_the_language_of_the_interface_before_anything_else() {
 }
 
 /// SC-REQ-1138, 1139: what the sound panel of a recording keeps is stored by
-/// the host, and every helper starts with it.
+/// the host, and every helper starts with it. The host hears that it does.
 #[test]
 fn every_helper_learns_what_the_sound_panel_kept() {
     use ft_shot_core::record::{Microphone, Sounds, Volume};
@@ -119,11 +119,11 @@ fn every_helper_learns_what_the_sound_panel_kept() {
     let mut host = Monitor::new(true);
     assert!(host.handle(0, Event::Sounds(sounds(150))).is_empty());
     host.handle(1, Event::Started);
-    assert_eq!(ready(&mut host, 2), [told(150), Effect::Ready]);
+    assert_eq!(ready(&mut host, 2), [told(150), Effect::Sounds(sounds(150)), Effect::Ready]);
     let said = Event::Message(Ok(FromHelper::Sounds(sounds(80))));
     assert_eq!(host.handle(3, said), [Effect::Sounds(sounds(80))]);
     host.handle(4, Event::Message(Ok(FromHelper::Crashing {})));
     host.handle(5, Event::Exited);
     host.handle(6, Event::Started);
-    assert_eq!(ready(&mut host, 7), [told(80), Effect::Ready]);
+    assert_eq!(ready(&mut host, 7), [told(80), Effect::Sounds(sounds(80)), Effect::Ready]);
 }

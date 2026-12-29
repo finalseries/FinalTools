@@ -77,7 +77,7 @@ enum Reply {
     Recognition(ft_shot_core::ocr::Recognition),
     /// Changed on the bar of a recording.
     RecordSwitches(ft_shot_core::record::Switches),
-    /// Changed on its sound panel.
+    /// What the recordings have now: a new helper got it, or it was changed on the sound panel.
     Sounds(ft_shot_core::record::Sounds),
     Confirm(EventSource, bool),
     Close,
@@ -1078,7 +1078,8 @@ mod tests {
         assert_eq!(s.peer().recv(), ToHelper::Hello { version: VERSION });
         s.peer().say(FromHelper::Ready {});
         s.step(2, None);
-        assert_eq!(s.peer().recv(), ToHelper::Sounds(stored));
+        assert_eq!(s.peer().recv(), ToHelper::Sounds(stored.clone()));
+        assert!(replies.try_iter().any(|reply| reply == Reply::Sounds(stored.clone())));
         assert_eq!(s.peer().recv(), run(1));
         let chosen = Sounds { microphone_volume: Volume::at(0.25), ..Sounds::default() };
         s.peer().say(FromHelper::Sounds(chosen.clone()));

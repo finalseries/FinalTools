@@ -31,10 +31,12 @@ fn read(dir: &Path) -> io::Result<Sounds> {
 struct Kept {
     /// As it is in the file, or is to be.
     sounds: Sounds,
-    /// What the recordings had last. It is something else if the file could not be read at first.
+    /// What the helper has. It is something else if the file could not be read at first, until the next helper.
     told: Sounds,
     /// The file has something that is not known yet, and must not be lost.
     unread: bool,
+    /// The last write failed: the next change writes this one too.
+    unwritten: bool,
 }
 
 impl Kept {
@@ -45,7 +47,7 @@ impl Kept {
             super::super::log("shot.sound_unreadable");
         }
         let sounds = read.unwrap_or_default();
-        Self { told: sounds.clone(), sounds, unread }
+        Self { told: sounds.clone(), sounds, unread, unwritten: false }
     }
 
     /// Only what the person changed gets into the file.
@@ -54,6 +56,7 @@ impl Kept {
             self.sounds = read(dir)?;
             self.unread = false;
         }
+        let before = self.sounds.clone();
         if to.microphone != self.told.microphone {
             self.sounds.microphone.clone_from(&to.microphone);
         }
@@ -63,7 +66,13 @@ impl Kept {
             }
         }
         self.told.clone_from(to);
-        ft_win_common::files::write_replace(&dir.join(FILE), &serde_json::to_string(&self.sounds)?)
+        if self.sounds == before && !self.unwritten {
+            return Ok(());
+        }
+        self.unwritten = true;
+        ft_win_common::files::write_replace(&dir.join(FILE), &serde_json::to_string(&self.sounds)?)?;
+        self.unwritten = false;
+        Ok(())
     }
 }
 
@@ -79,7 +88,7 @@ fn tell(sounds: &Sounds) {
     super::submit(super::Command::Control(Event::Sounds(sounds.clone())));
 }
 
-/// Until FinalTools closes the recordings have it in any case.
+/// The helper has these now. Until FinalTools closes the recordings have them in any case.
 pub(super) fn changed(sounds: &Sounds) {
     let written = super::super::with(|a| KEPT.with_borrow_mut(|kept| kept.change(a.store.dir(), sounds)));
     if written.is_some_and(|written| written.is_err()) {
@@ -160,7 +169,9 @@ mod tests {
         kept.change(dir, &more).unwrap();
         let want = Sounds { system_volume: Volume::at(0.3), ..chosen() };
         assert_eq!(Kept::load(dir).sounds, want);
-        // The next helper has all of it, and changes the other volume.
+        // The next helper gets all of it, says so, and then the person changes the other volume.
+        kept.change(dir, &want).unwrap();
+        assert_eq!(Kept::load(dir).sounds, want);
         let last = Sounds { microphone_volume: Volume::PLAIN, ..want };
         kept.change(dir, &last).unwrap();
         assert_eq!(Kept::load(dir).sounds, last);

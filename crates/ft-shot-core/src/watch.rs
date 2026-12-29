@@ -138,7 +138,8 @@ pub enum Effect {
     /// Changed on the bar of a recording. Store it. Nothing is answered, for
     /// every Run brings the settings with it.
     RecordSwitches(Switches),
-    /// Changed on the sound panel of a recording. Store it. Nothing is answered.
+    /// What the recordings have now: a new helper got it, or it was changed on the sound panel. Store it.
+    /// Nothing is answered.
     Sounds(Sounds),
     Ready,
     Allow,
@@ -481,7 +482,8 @@ impl Monitor {
                     out.push(Effect::Send(ToHelper::Recognition(prefs)));
                 }
                 if let Some(sounds) = self.sounds.clone() {
-                    out.push(Effect::Send(ToHelper::Sounds(sounds)));
+                    out.push(Effect::Send(ToHelper::Sounds(sounds.clone())));
+                    out.push(Effect::Sounds(sounds));
                 }
                 out.push(Effect::Ready);
                 if let Some(query) = &mut self.query {
