@@ -32,7 +32,7 @@ enum Which {
 const ROW: f32 = 48.0;
 const CARD_OFF: f32 = 2.0;
 const CARD_RIGHT: f32 = 8.0;
-const HALF_GAUGE: f32 = 16.0;
+const HALF_GAUGE: f32 = 18.0;
 
 /// A window's native side.
 #[derive(Clone, Copy, Default)]

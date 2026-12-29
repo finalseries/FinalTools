@@ -7,7 +7,7 @@ use super::*;
 const OFF: f32 = 2.9;
 const HUES: [u32; 3] = [0xe88c1e, 0xec6e14, 0xe63222];
 /// Where the number of a gauge begins, right of and below the middle, its height, and the edge around it.
-const NUMBER: (f32, f32) = (9.6, 11.6);
+const NUMBER: (f32, f32) = (11.2, 12.5);
 const EDGE: f32 = 1.0;
 const HIGH: f32 = 11.0;
 

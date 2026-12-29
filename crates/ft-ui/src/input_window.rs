@@ -2246,13 +2246,13 @@ mod tests {
     #[gpui::test]
     fn gauges_stand_at_the_end_of_the_row_and_say_what_they_are(cx: &mut TestAppContext) {
         use ft_plugin_core::protocol::{Glow, GlowLook, Level, Ring};
-        const LOOKS: [GlowLook; 5] = [GlowLook::Stripes, GlowLook::Crumble, GlowLook::Dust, GlowLook::Count, GlowLook::Fuse];
+        const LOOKS: [GlowLook; 6] = [GlowLook::Stripes, GlowLook::Crumble, GlowLook::Dust, GlowLook::Count, GlowLook::Fuse, GlowLook::Stripes];
         let host = PanelHost::open(Tree { root: Node { id: "t".into(), kind: Kind::Divider } });
         let gauge = |k: usize| {
-            let rings = [100, 38, 0].map(|value| Ring { value, level: Level::Warning, mark: Some(41) })[..k.min(2)].to_vec();
+            let rings = [100, 38, 0].map(|value| Ring { value, level: Level::Warning, mark: Some(41) })[..k.min(3)].to_vec();
             Gauge { plugin: format!("p{k}"), rings, text: "每周剩 25%，周三重置".repeat(k), badge: "甲".repeat(k % 3), halo: (k == 0).then_some(Level::Info), glow: (k > 0).then(|| Glow { step: k.min(3) as u8, left: 24, of: 72, look: LOOKS[k] }), ..Gauge::default() }
         };
-        *host.gauges.borrow_mut() = (0..5).map(gauge).collect();
+        *host.gauges.borrow_mut() = (0..6).map(gauge).collect();
         let (shared, _, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         cx.simulate_resize(size(px(640.0), px(400.0)));
@@ -2262,43 +2262,43 @@ mod tests {
         *host.tree.borrow_mut() = None;
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
-        let at = ["ft-gauge-0", "ft-gauge-1", "ft-gauge-2", "ft-gauge-3", "ft-gauge-4"].map(|n| cx.debug_bounds(n).expect("a gauge"));
-        assert!(at.windows(2).all(|w| w[0].right() < w[1].left()) && at[4].right() == px(640.0 - MARGIN), "{at:?}");
-        assert!(at.iter().all(|b| b.size == size(px(32.0), px(32.0)) && b.center().y == px(INPUT_HEIGHT / 2.0)), "{at:?}");
+        let at = ["ft-gauge-0", "ft-gauge-1", "ft-gauge-2", "ft-gauge-3", "ft-gauge-4", "ft-gauge-5"].map(|n| cx.debug_bounds(n).expect("a gauge"));
+        assert!(at.windows(2).all(|w| w[0].right() < w[1].left()) && at[5].right() == px(640.0 - MARGIN), "{at:?}");
+        assert!(at.iter().all(|b| b.size == size(px(36.0), px(36.0)) && b.center().y == px(INPUT_HEIGHT / 2.0)), "{at:?}");
         assert!(cx.debug_bounds("ft-hint").is_none());
 
         // The first says nothing; the longest is cut.
         cx.simulate_mouse_move(point(px(100.0), px(200.0)), None, Modifiers::none());
         cx.simulate_mouse_move(at[0].center(), None, Modifiers::none());
         assert!(cx.debug_bounds("ft-hint").is_none());
-        for k in [1, 4] {
+        for k in [1, 5] {
             cx.simulate_mouse_move(at[k].center(), None, Modifiers::none());
             let says = cx.debug_bounds("ft-gauge-says").expect("what it says");
             assert!(says.top() > at[k].bottom() && says.bottom() < px(INPUT_HEIGHT + LINE_HEIGHT), "{says:?}");
             assert!(says.left() >= px(MARGIN) && says.right() <= px(640.0 - MARGIN) && says.left() < at[k].center().x && says.right() > at[k].center().x, "{says:?}");
             assert!(cx.debug_bounds("ft-hint").is_none());
-            assert_eq!(cx.debug_bounds("ft-gauge-4"), Some(at[4]), "they stay where they are");
+            assert_eq!(cx.debug_bounds("ft-gauge-5"), Some(at[5]), "they stay where they are");
         }
 
         // Fewer or more of them stand elsewhere: a pointer that did not move is on another one.
-        cx.simulate_mouse_move(at[4].center(), None, Modifiers::none());
-        assert_eq!(shared.gauge.get(), Some(4));
-        for n in [2, 0, 5] {
+        cx.simulate_mouse_move(at[5].center(), None, Modifiers::none());
+        assert_eq!(shared.gauge.get(), Some(5));
+        for n in [2, 0, 6] {
             *host.gauges.borrow_mut() = (0..n).map(gauge).collect();
             cx.update(|window, _| window.refresh());
             cx.run_until_parked();
             assert_eq!(shared.gauge.get(), n.checked_sub(1));
             assert_eq!(cx.debug_bounds("ft-gauge-says").is_some(), n > 0);
         }
-        cx.simulate_click(at[4].center(), Modifiers::none());
-        assert!(host.events.borrow().contains(&InputEvent::GaugeClicked("p4".into())));
+        cx.simulate_click(at[5].center(), Modifiers::none());
+        assert!(host.events.borrow().contains(&InputEvent::GaugeClicked("p5".into())));
         cx.simulate_mouse_move(point(px(100.0), px(200.0)), None, Modifiers::none());
         assert!(cx.debug_bounds("ft-gauge-says").is_none());
 
         // A window that is the row alone has no room under it: it is said in the row, and leaves the box its room.
         cx.simulate_resize(size(px(640.0), px(INPUT_HEIGHT)));
         cx.run_until_parked();
-        cx.simulate_mouse_move(at[4].center(), None, Modifiers::none());
+        cx.simulate_mouse_move(at[5].center(), None, Modifiers::none());
         assert!(cx.debug_bounds("ft-gauge-says").is_none());
         let says = cx.debug_bounds("ft-hint").expect("what it says");
         assert!(says.right() < at[0].left() && says.left() >= px(MARGIN + LOGO_MIN_FIELD), "{says:?}");

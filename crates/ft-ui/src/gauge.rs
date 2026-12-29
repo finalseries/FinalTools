@@ -1,5 +1,5 @@
 //! What plug-ins show at the end of the input row while the box is empty (`docs/08-plugins/panel.md`, section 5): an icon
-//! with up to two rings around it, each filled clockwise from the top as far as something is left. The rings of a panel's
+//! with up to three rings around it, each filled clockwise from the top as far as something is left. The rings of a panel's
 //! cards ([`crate::plugin_panel`]) are drawn here too. A mark across a ring says what it is to be compared with.
 
 use std::f32::consts::TAU;
@@ -14,19 +14,19 @@ use crate::picture::Picture;
 use crate::theme::{Theme, GLYPH_FONT, UI_FONT};
 
 /// A gauge's side, and the gap between two.
-pub(crate) const SIDE: f32 = 32.0;
+pub(crate) const SIDE: f32 = 36.0;
 pub(crate) const GAP: f32 = 12.0;
-/// The icon's side inside one ring, and inside two.
-const ICON: f32 = 15.0;
-const ICON_IN_TWO: f32 = 12.0;
+/// The icon's side inside one ring, inside two and inside three.
+const ICONS: [f32; MAX_RINGS] = [17.0, 13.5, 10.5];
 /// How thick each ring is, the outermost first: that one is what is read at a glance. And what is empty between two.
-const LINES: [f32; MAX_RINGS] = [4.2, 2.2];
+const LINES: [f32; MAX_RINGS] = [4.2, 2.2, 1.8];
 const BETWEEN: f32 = 1.0;
 /// An icon nothing is known of.
 pub(crate) const FAINT: f32 = 0.4;
-/// The badge, and how far left of and above the middle its nearest corner is: outside the rings, of which nothing is covered.
+/// The badge, and how far left of and above the middle its nearest corner is: outside the rings, of which nothing is covered,
+/// and no nearer to the row's upper edge than it has to be.
 const BADGE: f32 = 12.0;
-const BADGE_OFF: f32 = 10.6;
+const BADGE_OFF: (f32, f32) = (12.0, 10.0);
 
 /// One gauge, with the plug-in it is of.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -58,7 +58,7 @@ pub struct Stickers {
 const STICKER: f32 = 26.0;
 const STICKER_GLYPH: f32 = 14.0;
 /// As [`BADGE_OFF`]: the circle is smaller than a gauge, and the badge lies on its rim.
-const STICKER_BADGE_OFF: f32 = 5.0;
+const STICKER_BADGE_OFF: (f32, f32) = (5.0, 5.0);
 const PIN: &str = "\u{E718}";
 
 pub(crate) fn stickers(s: &Stickers, over: bool, t: &Theme) -> Div {
@@ -135,12 +135,12 @@ pub(crate) fn card(says: &str, (k, n): (usize, usize), (width, margin, top): (f3
         .child(div().min_w_0().overflow_hidden().text_ellipsis().child(says))
 }
 
-/// The badge at the top left of a gauge, `off` from its middle.
-fn badge(says: &str, off: f32, t: &Theme) -> Div {
+/// The badge at the top left of a gauge, this far from its middle.
+fn badge(says: &str, (left, up): (f32, f32), t: &Theme) -> Div {
     div()
         .absolute()
-        .right(px(SIDE / 2.0 + off))
-        .bottom(px(SIDE / 2.0 + off))
+        .right(px(SIDE / 2.0 + left))
+        .bottom(px(SIDE / 2.0 + up))
         .min_w(px(BADGE))
         .h(px(BADGE))
         .px(px(2.0))
@@ -167,7 +167,7 @@ pub(crate) fn draw_other(gauge: &Gauge, other: &GaugeOther, t: &Theme, scale: f3
 }
 
 fn face(icon: Option<&Picture>, of: &[Ring], (says, seen): (&str, f32), (glow, halo): (Option<Glow>, Option<Level>), t: &Theme, scale: f32, still: bool) -> Div {
-    let side = if of.len() > 1 { ICON_IN_TWO } else { ICON };
+    let side = ICONS[of.len().clamp(1, MAX_RINGS) - 1];
     let icon = icon.map(|p| p.drawn_at((side * scale).round() as u32));
     let parts = of.iter().map(|r| Part::of(r, t)).collect();
     let around = glow.map_or(Vec::new(), |g| glow::around(g, t, still));
@@ -431,11 +431,19 @@ mod tests {
         assert_eq!(filled(0.5, Some(0.5), gap, cap).len(), 1);
     }
 
-    /// The icon is as large as it was beside thinner rings.
+    /// The round end of a badge is what is nearest to the rings; the row is as high as the input window's.
+    #[test]
+    fn the_badge_covers_no_ring_and_is_inside_the_row() {
+        let (left, up) = BADGE_OFF;
+        let end = BADGE / 2.0;
+        assert!((left + end).hypot(up + end) - end >= SIDE / 2.0);
+        assert!(up + BADGE <= crate::bar::HEIGHT / 2.0 - 1.0);
+    }
+
     #[test]
     fn the_rings_leave_room_for_the_icon() {
         let radii = radii(SIDE, LINES, BETWEEN);
-        for (rings, icon) in [(1, ICON), (2, ICON_IN_TWO)] {
+        for (rings, icon) in (1..).zip(ICONS) {
             let inside = radii[rings - 1] - LINES[rings - 1] / 2.0;
             assert!(inside >= icon * std::f32::consts::FRAC_1_SQRT_2, "{rings}: {inside}");
         }
