@@ -3,6 +3,7 @@
 //! A place on the line or in the film is a count of samples.
 use super::SECOND;
 use ft_common::tr;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 /// Samples in a second, for each of the two sides.
@@ -15,6 +16,91 @@ pub enum Source {
     /// What the default playback device plays (SC-REQ-1115).
     System,
     Microphone,
+}
+
+/// How loud a source gets into the film, in percent (SC-REQ-1139).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u16", into = "u16")]
+pub struct Volume(u16);
+
+impl Volume {
+    /// As the source gives it.
+    pub const PLAIN: Self = Self(100);
+    pub const MOST: Self = Self(200);
+
+    /// `part` is from 0 to 1, as on a slider. Between two marks it takes the nearer one.
+    pub fn at(part: f32) -> Self {
+        const STEP: f32 = 5.;
+        let most = f32::from(Self::MOST.0);
+        Self(((part.clamp(0., 1.) * most / STEP).round() * STEP) as u16)
+    }
+
+    pub fn part(self) -> f32 {
+        f32::from(self.0) / f32::from(Self::MOST.0)
+    }
+
+    pub fn percent(self) -> u16 {
+        self.0
+    }
+
+    pub fn gain(self) -> f32 {
+        f32::from(self.0) / 100.
+    }
+}
+
+impl Default for Volume {
+    fn default() -> Self {
+        Self::PLAIN
+    }
+}
+
+impl TryFrom<u16> for Volume {
+    type Error = &'static str;
+
+    fn try_from(percent: u16) -> Result<Self, Self::Error> {
+        (percent <= Self::MOST.0).then_some(Self(percent)).ok_or("invalid volume")
+    }
+}
+
+impl From<Volume> for u16 {
+    fn from(volume: Volume) -> Self {
+        volume.0
+    }
+}
+
+/// A microphone, as Windows tells it from the others and as it calls it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Microphone {
+    pub id: String,
+    pub name: String,
+}
+
+/// What the sound panel keeps. It belongs to this computer, so it is not one of
+/// the settings and in no backup.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Sounds {
+    /// None follows the default of Windows (SC-REQ-1138).
+    pub microphone: Option<Microphone>,
+    pub system_volume: Volume,
+    pub microphone_volume: Volume,
+}
+
+impl Sounds {
+    pub fn volume(&self, source: Source) -> Volume {
+        match source {
+            Source::System => self.system_volume,
+            Source::Microphone => self.microphone_volume,
+        }
+    }
+
+    pub fn set_volume(&mut self, source: Source, to: Volume) {
+        match source {
+            Source::System => self.system_volume = to,
+            Source::Microphone => self.microphone_volume = to,
+        }
+    }
 }
 
 /// Why nothing is heard.
@@ -34,8 +120,8 @@ impl Source {
             (Self::Microphone, Deaf::NoDevice) => tr!("没有找到麦克风", "No microphone was found"),
             (Self::Microphone, Deaf::Denied) => tr!("Windows 的隐私设置不允许使用麦克风", "Microphone access is turned off in Windows privacy settings"),
             (Self::Microphone, Deaf::Other) => tr!("无法使用麦克风", "The microphone can’t be used"),
-            (Self::System, Deaf::NoDevice) => tr!("没有播放设备，录不到系统声音", "Without a playback device, there’s no system sound"),
-            (Self::System, _) => tr!("录不到系统声音", "System sound can’t be recorded"),
+            (Self::System, Deaf::NoDevice) => tr!("没有播放设备，录不到电脑声音", "Without a playback device, there’s no computer audio"),
+            (Self::System, _) => tr!("录不到电脑声音", "Computer audio can’t be recorded"),
         }
     }
 }
@@ -44,7 +130,7 @@ impl Source {
 pub fn silent(sources: &[Source]) -> Option<&'static str> {
     match sources {
         [] => None,
-        [Source::System] => Some(tr!("系统声音不可用，这段时间是静音", "No system sound for now")),
+        [Source::System] => Some(tr!("电脑声音不可用，这段时间是静音", "No computer audio for now")),
         [Source::Microphone] => Some(tr!("麦克风不可用，这段时间是静音", "No microphone sound for now")),
         _ => Some(tr!("声音设备不可用，这段时间是静音", "No sound for now")),
     }
@@ -238,16 +324,16 @@ impl Track {
     }
 }
 
-/// Two sources together can be louder than there is room for. From here on
-/// they are made softer, instead of being cut off.
+/// Two sources together, or one that was made louder, can be more than there is
+/// room for. From here on they are made softer, instead of being cut off.
 const KNEE: f32 = 0.8;
 
-/// As 16 bits, left and right in turn.
-pub fn pcm(frames: &[Frame], several: bool, out: &mut Vec<u8>) {
+/// As 16 bits, left and right in turn. `loud` is whether they can be too loud.
+pub fn pcm(frames: &[Frame], loud: bool, out: &mut Vec<u8>) {
     out.clear();
     for &x in frames.as_flattened() {
         let over = x.abs() - KNEE;
-        let x = if several && over > 0. {
+        let x = if loud && over > 0. {
             let room = 1. - KNEE;
             (KNEE + room * over / (over + room)).copysign(x)
         } else {
@@ -257,13 +343,38 @@ pub fn pcm(frames: &[Frame], several: bool, out: &mut Vec<u8>) {
     }
 }
 
-/// The steps of the level on the bar.
-pub const LEVELS: u8 = 8;
+/// The steps of the level on the bar, each of them one decibel.
+pub const LEVELS: u8 = 60;
+/// Below this nobody hears anything: -60 dBFS (SC-REQ-1141).
+const SILENT: f32 = 0.001;
 
-/// How many of them are lit. Each is 6 dB, about twice as loud as the one before.
+/// How many of them are lit. None is for what is silent.
 pub fn level(peak: f32) -> u8 {
-    let steps = f32::from(LEVELS) + peak.max(1e-6).log2();
+    let steps = f32::from(LEVELS) + 20. * peak.max(1e-6).log10();
     steps.ceil().clamp(0., f32::from(LEVELS)) as u8
+}
+
+/// How long a microphone may give nothing before that is said (SC-REQ-1141).
+const PATIENCE: u64 = 5 * SECOND;
+
+/// Whether a microphone has given anything since it was opened.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Quiet {
+    since: Option<u64>,
+    heard: bool,
+}
+
+impl Quiet {
+    /// `peak` is the loudest since the last look, before the volume. None while
+    /// the microphone is not open. True if there was nothing for too long.
+    pub fn look(&mut self, now: u64, peak: Option<f32>) -> bool {
+        let Some(peak) = peak else {
+            *self = Self::default();
+            return false;
+        };
+        self.heard |= peak >= SILENT;
+        !self.heard && now - *self.since.get_or_insert(now) >= PATIENCE
+    }
 }
 
 /// The longest a source is waited for. After that it was silent.

@@ -241,6 +241,8 @@ struct Voice<'a> {
     ears: &'a [Ear],
     track: Track,
     mixed: Vec<Frame>,
+    /// It could have been too loud since it began.
+    loud: bool,
     pcm: Vec<u8>,
 }
 
@@ -256,7 +258,11 @@ impl Voice<'_> {
                 ear.take(piece.heard, &mut self.mixed);
             }
         }
-        pcm(&self.mixed, self.ears.len() > 1, &mut self.pcm);
+        // For good, so that nothing is heard of the change.
+        for ear in self.ears {
+            self.loud |= ear.louder();
+        }
+        pcm(&self.mixed, self.loud, &mut self.pcm);
         let at = sample_time(piece.film);
         let end = sample_time(piece.film + piece.count as u64);
         writer.hear(&self.pcm, at, end - at)
@@ -321,6 +327,7 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
         ears: &plan.ears,
         track: Track::default(),
         mixed: Vec::new(),
+        loud: plan.ears.len() > 1,
         pcm: Vec::new(),
     };
     let start = now();

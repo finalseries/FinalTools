@@ -109,7 +109,7 @@ settings! {
     OcrPicture ocr_picture: bool = true, "识别结果旁显示原图", "Show original image beside text";
     OcrMarks ocr_marks: bool = false, "在原图上标出识别到的文字", "Highlight recognized text on image";
     OcrSize ocr_size: TextSize = TextSize::Normal, "识别结果的文字大小", "Recognized text size";
-    RecordSystem record_system: bool = true, "录制系统声音", "Record system sound";
+    RecordSystem record_system: bool = true, "录制电脑声音", "Record computer audio";
     RecordMicrophone record_microphone: bool = false, "录制麦克风", "Record microphone";
     RecordKeys record_keys: bool = true, "显示按键", "Show keys";
     RecordShown record_shown: Shown = Shown::Shortcuts, "显示哪些按键", "Keys to show";
