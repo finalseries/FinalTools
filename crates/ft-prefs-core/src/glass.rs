@@ -47,6 +47,44 @@ const ROUNDING: u8 = 2;
 /// The accent under selected text in a field, at its strongest.
 const SELECTION: u8 = 115;
 
+/// How much of a picture's range the window's colour takes, on light and on dark ([`Veil`]).
+const VEIL: (u8, u8) = (166, 178);
+
+/// What an 外观主题's pictures go through before a window draws them (REQ-446), in place of the tint. A tint over a
+/// picture would make all of it pale. Here only its harmful end gives way: under dark texts no channel is darker than
+/// the tint over black would be, and the lighter one is, the nearer it stays to what it was; under light texts the same
+/// with white. So every pixel, and every mix of them as the picture is scaled, is a ground the texts are readable on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Veil {
+    shade: Shade,
+    /// The window's own colour, for what a picture leaves open.
+    pub ground: Rgb,
+    /// The harmful end of each channel: the darkest on light, the lightest on dark.
+    end: Rgb,
+}
+
+impl Veil {
+    fn of(shade: Shade, tint: Layer) -> Veil {
+        Veil { shade, ground: tint.colour, end: tint.over(harmful(shade)) }
+    }
+
+    /// What each value of the red, the green and the blue channel is drawn as.
+    pub fn curves(self) -> [[u8; 256]; 3] {
+        let Rgb(r, g, b) = self.end;
+        [r, g, b].map(|end| {
+            let end = u32::from(end);
+            std::array::from_fn(|v| {
+                let v = v as u32;
+                let drawn = match self.shade {
+                    Shade::Light => end + ((255 - end) * v * v + 32_512) / 65_025,
+                    Shade::Dark => end - (end * (255 - v) * (255 - v) + 32_512) / 65_025,
+                };
+                u8::try_from(drawn).unwrap_or(u8::MAX)
+            })
+        })
+    }
+}
+
 /// Everything a window draws its ground, its controls and its text with, for a palette that is not the system's
 /// high-contrast one. Each layer is laid at most once under a text: tint, then `raised`, then `hover`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +102,8 @@ pub struct Surface {
     pub disabled: Rgb,
     /// The accent under selected text in a field, laid over the same grounds.
     pub selection: Layer,
+    /// What a picture on the ground goes through; `None` when there are none.
+    pub veil: Option<Veil>,
 }
 
 impl Surface {
@@ -88,16 +128,31 @@ impl Surface {
             (Material::Glass, _) => (tint, raised),
             (Material::Solid, _) => (Layer::new(palette.background, 255), solid_raised(shade)),
         };
-        let tint = match palette.tint {
-            // Any colour may be a theme's background: it hides as much more of what is behind as its texts need.
-            // `skin::Ground` made sure that they can be read once it hides everything.
-            Some(colour) => (tint.alpha..=255)
+        // Any colour may be a theme's background: it hides as much more of what is behind as its texts need.
+        // `skin::Ground` made sure that they can be read once it hides everything.
+        let enough = |colour: Rgb, least: u8| {
+            (least..=255)
                 .map(|alpha| Layer::new(colour, alpha))
                 .find(|&t| carries(shade, worst_ground(shade, t, raised, hover)))
-                .unwrap_or(Layer::new(colour, 255)),
+                .unwrap_or(Layer::new(colour, 255))
+        };
+        let tint = match palette.tint {
+            Some(colour) => enough(colour, tint.alpha),
             None => tint,
         };
-        let worst = worst_ground(shade, tint, raised, hover);
+        let through = palette.pictured.then(|| {
+            enough(
+                tint.colour,
+                match shade {
+                    Shade::Light => VEIL.0,
+                    Shade::Dark => VEIL.1,
+                },
+            )
+        });
+        // The windows without pictures have the same texts: they are made for the harder of the two grounds, which is
+        // the one less of the same colour lies on.
+        let thinner = through.filter(|t| t.alpha < tint.alpha).unwrap_or(tint);
+        let worst = worst_ground(shade, thinner, raised, hover);
         let read = |c: Rgb| adjust_to(c, worst, ink(shade));
         let text = read(palette.text);
         Some(Surface {
@@ -110,6 +165,7 @@ impl Surface {
             warning: read(palette.warning),
             disabled: read(palette.disabled),
             selection: selection(palette.selected_background, text, worst),
+            veil: through.map(|t| Veil::of(shade, t)),
         })
     }
 }
@@ -148,13 +204,17 @@ pub(crate) fn settled(shade: Shade, background: Rgb) -> Rgb {
     (0..=256).map(|t| blend(background, end, t)).find(|&b| carries(shade, hardest_solid(shade, b))).unwrap_or(end)
 }
 
-/// The ground a text of this shade is hardest to read on.
-fn worst_ground(shade: Shade, tint: Layer, raised: Layer, hover: Layer) -> Rgb {
-    // What is worst behind the window is also the colour of the layers that make it worse.
-    let harmful = match shade {
+/// What is worst under a text of this shade, and also the colour of the layers that make it worse.
+fn harmful(shade: Shade) -> Rgb {
+    match shade {
         Shade::Light => BLACK,
         Shade::Dark => WHITE,
-    };
+    }
+}
+
+/// The ground a text of this shade is hardest to read on.
+fn worst_ground(shade: Shade, tint: Layer, raised: Layer, hover: Layer) -> Rgb {
+    let harmful = harmful(shade);
     let ground = [raised, hover]
         .into_iter()
         .filter(|l| l.colour == harmful)
@@ -208,8 +268,14 @@ mod tests {
             "the selected row, {}",
             p.selected_background.hex()
         );
-        for &b in behind {
-            for ground in grounds(&s, b) {
+        // A picture is drawn opaque, through its veil, in the tint's place.
+        let pictures = s.veil.into_iter().flat_map(|v| {
+            let [r, g, b] = v.curves();
+            behind.iter().map(move |c| Layer::new(Rgb(r[usize::from(c.0)], g[usize::from(c.1)], b[usize::from(c.2)]), 255))
+        });
+        let under = behind.iter().map(|&b| (s.tint, b)).chain(pictures.map(|p| (p, p.colour)));
+        for (tint, b) in under {
+            for ground in grounds(&Surface { tint, ..s }, b) {
                 for (role, c) in [
                     ("text", s.text),
                     ("secondary", s.secondary),
@@ -269,7 +335,7 @@ mod tests {
         let corners = [BLACK, WHITE, Rgb(255, 0, 0), Rgb(0, 255, 0), Rgb(0, 0, 255), Rgb(0x80, 0x80, 0x80)];
         for background in backgrounds.into_iter().chain((0x60..0xB0).map(|v| Rgb(v, v, v))) {
             for text in texts {
-                let c = Colours { background: Some(background), text: Some(text), secondary: Some(text), accent: Some(text), border: None, warning: Some(text) };
+                let c = Colours { background: Some(background), text: Some(text), secondary: Some(text), accent: Some(text), border: None, warning: Some(text), pictured: true };
                 for transparency in [true, false] {
                     let system = System { dark: false, high_contrast: None, transparency };
                     let p = Palette::resolve_in(ThemeMode::Light, Accent::Custom(text), system, Some(&Skin { light: Some(c), dark: None }));
@@ -290,8 +356,8 @@ mod tests {
     #[test]
     fn a_readable_theme_is_left_alone() {
         use crate::skin::{Colours, Skin};
-        let light = Colours { background: Some(Rgb(0xFF, 0xF0, 0xF5)), text: Some(Rgb(0x33, 0x20, 0x2A)), secondary: Some(Rgb(0x55, 0x3A, 0x48)), accent: None, border: Some(Rgb(0xE3, 0xC4, 0xD1)), warning: None };
-        let dark = Colours { background: Some(Rgb(0x15, 0x12, 0x2E)), text: Some(Rgb(0xF5, 0xF1, 0xFF)), secondary: Some(Rgb(0xE0, 0xD8, 0xF4)), accent: None, border: None, warning: None };
+        let light = Colours { background: Some(Rgb(0xFF, 0xF0, 0xF5)), text: Some(Rgb(0x33, 0x20, 0x2A)), secondary: Some(Rgb(0x55, 0x3A, 0x48)), accent: None, border: Some(Rgb(0xE3, 0xC4, 0xD1)), warning: None, pictured: false };
+        let dark = Colours { background: Some(Rgb(0x15, 0x12, 0x2E)), text: Some(Rgb(0xF5, 0xF1, 0xFF)), secondary: Some(Rgb(0xE0, 0xD8, 0xF4)), accent: None, border: None, warning: None, pictured: false };
         let skin = Skin { light: Some(light), dark: Some(dark) };
         for (mode, c, own) in [(ThemeMode::Light, light, 189), (ThemeMode::Dark, dark, 204)] {
             let p = Palette::resolve_in(mode, Accent::Preset(Preset::Pink), System { dark: false, high_contrast: None, transparency: true }, Some(&skin));
@@ -300,6 +366,33 @@ mod tests {
             assert_eq!((Some(s.tint.colour), s.tint.alpha), (c.background, own));
             assert_eq!(Some(s.text), c.text);
         }
+    }
+
+    /// The program's own colours carry a picture too, and a picture stays one: what helps the texts is hardly touched, no
+    /// value changes places with another, and nothing goes beyond the veil's end.
+    #[test]
+    fn a_picture_keeps_what_the_texts_do_not_mind() {
+        use crate::skin::{Colours, Skin};
+        let side = Some(Colours { pictured: true, ..Colours::default() });
+        let skin = Skin { light: side, dark: side };
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for transparency in [true, false] {
+                for p in Preset::ALL {
+                    let system = System { dark: false, high_contrast: None, transparency };
+                    let p = Palette::resolve_in(mode, Accent::Preset(p), system, Some(&skin));
+                    check(&p, &behind());
+                    let veil = Surface::of(&p).and_then(|s| s.veil).expect("pictures");
+                    for curve in veil.curves() {
+                        assert!(curve.is_sorted());
+                        match mode {
+                            ThemeMode::Light => assert!(curve[0] >= 160 && curve[255] == 255 && curve[0] < 175, "{curve:?}"),
+                            _ => assert!(curve[0] == 0 && curve[255] >= 80 && curve[255] < 100, "{curve:?}"),
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(Surface::of(&palette(ThemeMode::Light, Accent::Preset(Preset::Blue), true)).and_then(|s| s.veil), None);
     }
 
     /// A theme that says nothing about a side's colours leaves the program's own, and high contrast goes before any.

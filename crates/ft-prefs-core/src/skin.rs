@@ -49,6 +49,8 @@ pub struct Colours {
     pub accent: Option<Rgb>,
     pub border: Option<Rgb>,
     pub warning: Option<Rgb>,
+    /// It has pictures, which lie under the texts ([`glass::Veil`]).
+    pub pictured: bool,
 }
 
 /// A theme's colours.

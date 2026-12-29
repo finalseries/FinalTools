@@ -1350,6 +1350,7 @@ pub fn open(entry: Entry, page: Option<PageId>, look: Look, hooks: Hooks, opened
     }
     set_frame(hwnd);
     OPEN.with(|o| o.set(true));
+    crate::app::pictures_again();
     // SAFETY: showing, restoring and activating our own window.
     unsafe {
         if IsIconic(hwnd).as_bool() {
@@ -1610,6 +1611,7 @@ fn hide_now() {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
+    crate::app::pictures_again();
 }
 
 /// The window while it shows (PR 9's confirms are owned by it).
