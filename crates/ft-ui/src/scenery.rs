@@ -180,6 +180,7 @@ pub(crate) fn ground(t: &Theme, of: impl Fn(&Decor) -> Option<&Scenery>, around:
     let Some(scenery) = cx.try_global::<Decor>().and_then(of).filter(|s| t.veil == Some(s.veil) && s.pictures().next().is_some()).cloned() else {
         return glass::ground(t);
     };
+    let under = if scenery.background.is_some() { div().absolute().top_0().left_0().size_full().bg(t.ground) } else { glass::ground(t) };
     let draw = move |bounds: Bounds<Pixels>, (): (), window: &mut Window, _: &mut App| {
         let drawn = |window: &mut Window, clip: Bounds<Pixels>, at: Bounds<Pixels>, p: &Picture| {
             let _ = window.paint_image(clip, at, Corners::default(), p.0.clone(), 0, false);
@@ -199,7 +200,6 @@ pub(crate) fn ground(t: &Theme, of: impl Fn(&Decor) -> Option<&Scenery>, around:
             }
         }
     };
-    let under = if scenery.background.is_some() { div().absolute().top_0().left_0().size_full().bg(t.ground) } else { glass::ground(t) };
     under.child(canvas(|_, _, _| (), draw).absolute().top_0().left_0().size_full())
 }
 
