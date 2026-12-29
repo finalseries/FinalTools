@@ -559,6 +559,39 @@ fn the_scan_lists_id_folders_only_and_says_what_is_wrong_with_each() {
     assert_eq!(scan(&Fake::default(), &plugins()).unwrap(), []);
 }
 
+#[test]
+fn the_scan_finds_removal_messages_even_when_the_manifest_is_refused() {
+    let fs = Fake::default();
+    let dir = plugins().join("echo");
+    put(&fs, &dir, "0.1.0");
+    let read = |text: &str| {
+        fs.write(&dir.join(manifest::FILE), text.as_bytes()).unwrap();
+        let found = scan(&fs, &plugins()).unwrap().remove(0);
+        assert_eq!(found.removal, manifest::removal_in(text), "{text}");
+        found
+    };
+    let mut m = package::tests::manifest();
+    assert!(read(&manifest::encode(&m)).plugin.is_ok());
+    m.removal = Some("Keep your notes.".into());
+    let text = manifest::encode(&m);
+    assert!(read(&text).plugin.is_ok());
+    assert!(read(&text.replace("removal", r"remo\u0076al")).plugin.is_ok());
+    m.api -= 1;
+    assert!(read(&manifest::encode(&m)).outdated);
+    for broken in [
+        "{",
+        r#"{"removal":"Keep your notes."}"#,
+        r#"{"\u0072emoval":"Keep your notes."}"#,
+        r#"{"nested":{"removal":"inner"}}"#,
+        r#"{"note":"removal"}"#,
+        r#"{"removal":"first","removal":"last"}"#,
+        r#"{"removal":"first","removal":null}"#,
+        r#"{"removal":"unfinished""#,
+    ] {
+        assert!(read(broken).plugin.is_err(), "{broken}");
+    }
+}
+
 /// A plug-in made for an earlier host API is told from one that is broken: an update puts it right.
 #[test]
 fn the_scan_tells_an_outdated_plug_in_from_a_broken_one() {

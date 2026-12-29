@@ -882,7 +882,10 @@ fn found_in(fs: &dyn Fs, plugins: &Path, names: Vec<String>) -> (Vec<Found>, Vec
                     return Err(manifest::Refusal::TooLong.to_string());
                 }
                 let text = std::str::from_utf8(&bytes).map_err(|_| format!("{} is not UTF-8", manifest::FILE))?;
-                removal = manifest::removal_in(text);
+                // Without escapes a JSON key must appear literally, even in a manifest that decode refuses.
+                if text.contains('\\') || text.contains("\"removal\"") {
+                    removal = manifest::removal_in(text);
+                }
                 let not_its = |other: &str| format!("the manifest's id {other:?} is not the folder's");
                 let p = manifest::decode(text).map_err(|r| {
                     if matches!(r, manifest::Refusal::Api(api) if api < ft_plugin_core::API) {
