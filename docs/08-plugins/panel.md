@@ -319,7 +319,8 @@ after keystrokes.
   what the line there shows (the owner's wish of 2026-12-25), or left of them in the row where the window is the row alone and a card would be cut off. One with a `card` says it one thing under another instead, in a small window
   of its own (`ft_ui::strip::card`): the icon, whose it is, each limit with how much is left as a bar and when it starts anew, and a last
   line in the colour of the glow (the owner's wish of 2026-12-26). It hangs under the gauge, past the input window's end where that is low, and
-  over the row where the screen ends; the pointer goes through it, and it goes when the pointer leaves the gauge. A click opens the plug-in's panel. In high contrast every
+  over the row where the screen ends; the pointer goes through it, and it goes when the pointer leaves the gauge. A click opens the plug-in's panel. The outer
+  of two rings is about twice as thick as the inner one (the owner's wish of 2026-12-29: the week is what is read at a glance). In high contrast every
   ring has the text's colour and the way left empty is a hairline. They go with the plug-in's process. Nothing is asked of
   a plug-in for them while the window comes up: the last ones sent are drawn, and `shown` follows the first frame.
   A `badge` stands at the upper left, outside the rings. A gauge with `others` (the owner's wish of 2026-12-29: one ring for each company, its other
