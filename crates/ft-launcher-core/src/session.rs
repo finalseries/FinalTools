@@ -1001,7 +1001,8 @@ pub enum Effect {
     /// Look for files by `text`, `limit` of them at most. The answer comes back as [`Event::FilesFound`]; one for an
     /// earlier text is of no use any more.
     FindFiles { id: u64, text: String, limit: usize },
-    /// This file turned out to be gone, which whoever finds the files does not know yet.
+    /// This file turned out to be gone, which whoever finds the files may not know yet: they look at its folder, and say
+    /// [`Event::FilesChanged`] when they have.
     FileGone { path: FilePath },
     /// Show the menu of this file, at the selected row.
     ShowFileMenu { path: FilePath, items: Vec<FileItem> },
@@ -1086,8 +1087,8 @@ pub struct Session {
     placement: Option<Placement>,
     view: View,
     pending: BTreeMap<u64, Pending>,
-    /// Files being opened, by ticket.
-    opening: BTreeMap<u64, FilePath>,
+    /// Files being opened, by ticket, and whether it is news when one is gone: not after files were switched off.
+    opening: BTreeMap<u64, (FilePath, bool)>,
     /// Actions run and not finished, by ticket.
     running: BTreeMap<u64, Running>,
     next_ticket: u64,
@@ -1165,8 +1166,8 @@ struct Files {
     on: bool,
     /// What was found last, until the next hide.
     found: Option<FilesFound>,
-    /// What was asked for last: the text, and whether all of them.
-    asked: Option<(String, bool)>,
+    /// What was asked for last: the text, whether all of them, and how many.
+    asked: Option<(String, bool, usize)>,
     /// The `id` of the last question, and the first one whose answer still counts. Files that change all the time do not
     /// keep an answer from being shown, but an older one never replaces a newer one.
     last: u64,
@@ -1641,13 +1642,15 @@ impl Session {
     /// The files of the text, when they show and were not asked for yet.
     fn ask_for_files(&mut self) -> Option<Effect> {
         let (text, all) = (&self.text, self.files.all);
-        let asked = self.files.asked.as_ref().is_some_and(|(t, a)| t == text && *a == all);
+        // More entries than before may leave too few of the files that were found.
+        let limit = wanted(all, self.view.rows.len());
+        let asked = self.files.asked.as_ref().is_some_and(|(t, a, n)| t == text && *a == all && *n >= limit);
         if asked || !self.visible || !self.shows_files() || !is_enough(text) {
             return None;
         }
-        self.files.asked = Some((text.clone(), all));
+        self.files.asked = Some((text.clone(), all, limit));
         self.files.last += 1;
-        Some(Effect::FindFiles { id: self.files.last, text: text.clone(), limit: wanted(all, self.view.rows.len()) })
+        Some(Effect::FindFiles { id: self.files.last, text: text.clone(), limit })
     }
 
     fn shows_files(&self) -> bool {
@@ -1672,14 +1675,15 @@ impl Session {
         self.files.late.iter().position(|l| l.before(made))
     }
 
-    /// Whether files that came after `made` put another pick than before where pick `n` is.
+    /// Whether files that came after `made` put another pick than before where pick `n` is, or scrolled it away.
     fn moved_since(&self, n: usize, made: Option<u32>) -> bool {
-        if n < self.view.picks_above_files() {
-            return false;
-        }
-        let place = |v: &View| (self.pick_id_in(v, n), v.line_of_pick(n), v.top);
         let known = !self.files.dropped.is_some_and(|at| no_later(made, at));
-        !known || self.frame_after(made).is_some_and(|i| place(&self.files.late[i].view) != place(&self.view))
+        !known || self.frame_after(made).is_some_and(|i| self.differs_at(n, &self.files.late[i]))
+    }
+
+    fn differs_at(&self, n: usize, late: &Late) -> bool {
+        let place = |v: &View| (self.pick_id_in(v, n), v.line_of_pick(n), v.top);
+        place(&late.view) != place(&self.view)
     }
 
     /// Up, down, left or right from what was selected on the screen when the key was pressed.
@@ -1753,7 +1757,7 @@ impl Session {
     fn use_file(&mut self, now: u64, path: FilePath, how: FileUse, out: &mut Vec<Effect>) {
         let ticket = self.next_ticket;
         self.next_ticket += 1;
-        self.opening.insert(ticket, path.clone());
+        self.opening.insert(ticket, (path.clone(), true));
         self.hide(now, false, out);
         out.push(Effect::Launch { ticket, request: LaunchRequest::File { path, how } });
     }
@@ -1885,6 +1889,7 @@ impl Session {
                     self.forget_files();
                     // While they are off nobody tells of changes.
                     self.files.gone.clear();
+                    self.opening.values_mut().for_each(|(_, news)| *news = false);
                     self.refresh(&mut out);
                 }
             }
@@ -1988,6 +1993,10 @@ impl Session {
                 }
             }
             Event::RowMenu(n) => {
+                // Another row than the one on the screen.
+                if self.files.late.last().is_some_and(|l| l.shown_at.is_none() && self.differs_at(n, l)) {
+                    return out;
+                }
                 // A content action has no item menu (the operator's decision 7.2 for 03); a named action has pin,
                 // unpin and removal from the recent area only (03's REQ-304).
                 if let (true, Some(Pick::Note(row))) = (self.visible, self.view.pick(n)) {
@@ -2140,10 +2149,10 @@ impl Session {
                 self.refresh(&mut out);
             }
             Event::LaunchFinished { ticket, outcome } => {
-                if let Some(path) = self.opening.remove(&ticket).filter(|_| matches!(outcome, LaunchOutcome::Failed | LaunchOutcome::Gone)) {
+                if let Some((path, news)) = self.opening.remove(&ticket).filter(|_| matches!(outcome, LaunchOutcome::Failed | LaunchOutcome::Gone)) {
                     let name = crate::pathkey::file_name(&path.text()).to_string();
                     out.push(Effect::Notify(Notice::FileFailed { name }));
-                    if outcome == LaunchOutcome::Gone && self.files.on {
+                    if outcome == LaunchOutcome::Gone && news {
                         // The window may show again already, with this file in it (14's REQ-1424).
                         self.files.gone.push(Gone { path: path.clone(), until: None });
                         self.show_files(&mut out);

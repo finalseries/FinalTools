@@ -555,6 +555,47 @@ fn a_click_on_a_file_that_stayed() {
     }
 }
 
+/// Files that come scroll the list to keep the selection in sight: what was pressed is somewhere else then.
+#[test]
+fn a_click_on_an_entry_that_was_scrolled_away() {
+    let mut h = H::new(&[r"D:\docs\报告 a.txt", r"D:\docs\报告 b.txt"]);
+    h.type_text("报告");
+    h.key(Key::Up, 5);
+    assert_eq!((h.selected().as_str(), h.s.view().top), (SAVE, 0));
+    h.ev(Event::Pressed { spot: ft_launcher_core::session::Spot::Elsewhere, double: false, double_click_ms: 500, made: 50 });
+    h.found("报告", false, 8, &refs(&names(8)));
+    assert!(h.s.view().top > 0);
+    assert!(h.ev(Event::RowClicked(1)).is_empty());
+}
+
+/// The menu is for the row that shows, not for one that comes with the next frame.
+#[test]
+fn no_menu_for_a_file_that_does_not_show_yet() {
+    let mut h = H::new(&[r"D:\docs\报告.txt"]);
+    h.type_text("报告");
+    h.found("报告", false, 1, &["报告 1.docx"]);
+    assert!(h.ev(Event::RowMenu(1)).is_empty(), "the web search stands there");
+    assert!(!h.ev(Event::RowMenu(0)).is_empty());
+    h.drawn(100);
+    assert!(!h.ev(Event::RowMenu(1)).is_empty());
+}
+
+/// Another entry may be one of the files that were found: they are asked for again, and stay until then.
+#[test]
+fn another_entry_leaves_enough_files() {
+    let mut h = H::new(&[]);
+    let all = names(201);
+    h.type_text("报告");
+    h.found("报告", false, 201, &refs(&all[..9]));
+    h.ev(Event::RowClicked(FEW_FILES));
+    h.found("报告", true, 201, &refs(&all[..200]));
+    let fx = h.ev(Event::FileMenuChosen { path: path(&all[0]), item: FileItem::AddUserItem });
+    assert_eq!(asked(&fx), Some(("报告".into(), true, 201)));
+    assert_eq!(h.s.view().files.len(), 199);
+    h.found("报告", true, 201, &refs(&all));
+    assert_eq!(h.s.view().files.len(), 200);
+}
+
 /// An arrow is for what showed, also when nothing is there any more.
 #[test]
 fn an_arrow_before_the_frame_without_files() {
@@ -575,18 +616,18 @@ fn an_arrow_before_the_frame_without_files() {
 /// What was gone before files were switched off is no news after that.
 #[test]
 fn switched_off_nothing_is_kept_of_files_that_were_gone() {
-    for off_first in [false, true] {
+    for when in 0..3 {
         let mut h = H::new(&[]);
         h.type_with("报告", &["报告 1.docx"]);
         let fx = h.key(Key::Enter, 9);
         let Some(Effect::Launch { ticket, .. }) = fx.iter().find(|e| matches!(e, Effect::Launch { .. })) else { panic!() };
         let gone = Event::LaunchFinished { ticket: *ticket, outcome: LaunchOutcome::Gone };
-        let events = if off_first { [Event::FilesOn(false), gone] } else { [gone, Event::FilesOn(false)] };
+        let mut events = vec![Event::FilesOn(false), Event::FilesOn(true)];
+        events.insert(when, gone);
         events.into_iter().for_each(|e| drop(h.ev(e)));
-        h.ev(Event::FilesOn(true));
         h.ev(Event::Hotkey { focused: false, at: AT });
         h.found("报告", false, 1, &["报告 1.docx"]);
-        assert_eq!(h.selected(), "报告 1.docx", "{off_first}");
+        assert_eq!(h.selected(), "报告 1.docx", "{when}");
     }
 }
 
