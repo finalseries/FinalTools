@@ -65,7 +65,7 @@ without the index, `Index::finish` brings the result back.
 
 A folder missing where it was may have moved. It is only marked, and `Index::settle` takes it away with everything in it
 when all changed folders have been read and it has turned up nowhere. Until then a search checks each hit: its folder must
-have a path, and it must not be an excluded folder. So the number of hits is right in between too.
+have a path, and neither it nor a folder of that path may be excluded. So the number of hits is right in between too.
 
 Rules can name a path deep down, such as `C:\new\project\private`. A folder on such a path is marked when it is read. When
 a marked folder moves, or one moves to such a path, it is read again, and so on down that path only.

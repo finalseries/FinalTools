@@ -68,7 +68,7 @@ struct Best {
     /// The worst one on top.
     hits: BinaryHeap<Hit>,
     /// For [`Index::has_path`].
-    known: Vec<u8>,
+    known: Vec<u16>,
 }
 
 impl Best {

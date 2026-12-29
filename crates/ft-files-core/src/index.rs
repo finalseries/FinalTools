@@ -268,25 +268,32 @@ impl Index {
         Some(parts.join("\\"))
     }
 
-    /// Whether names of this folder can be shown, for each folder once in `known`: 0 not looked at, 1 yes, 2 no.
-    pub(crate) fn has_path(&self, folder: u32, known: &mut Vec<u8>) -> bool {
+    /// Whether what is in this folder can be shown: it has a path, and none of the folders of it is excluded. `known`
+    /// has what was found out before: how many folders the path of each has, 0 when that was not asked yet.
+    pub(crate) fn has_path(&self, folder: u32, known: &mut Vec<u16>) -> bool {
+        const NO: u16 = u16::MAX;
         known.resize(self.dirs.len(), 0);
         let (mut chain, mut at) = (Vec::new(), folder);
-        let end = loop {
+        let mut depth = loop {
             match self.dirs.get(at as usize) {
-                _ if at == NONE => break 1,
-                Some(d) if !d.gone() && chain.len() <= DEEPEST => match known[at as usize] {
-                    0 => {
-                        chain.push(at);
-                        at = d.parent;
-                    }
-                    end => break end,
-                },
-                _ => break 2,
+                _ if at == NONE => break 0,
+                Some(d) if !d.gone() && known[at as usize] == 0 => {
+                    // It stands when the way up goes round in a circle and comes here again.
+                    known[at as usize] = NO;
+                    chain.push(at);
+                    at = d.parent;
+                }
+                Some(d) if !d.gone() => break known[at as usize],
+                _ => break NO,
             }
         };
-        chain.into_iter().for_each(|c| known[c as usize] = end);
-        end == 1
+        for id in chain.into_iter().rev() {
+            let d = &self.dirs[id as usize];
+            let left_out = || d.parent != NONE && self.is_excluded(d.parent, self.text(d.name));
+            depth = if usize::from(depth) >= DEEPEST || left_out() { NO } else { depth + 1 };
+            known[id as usize] = depth;
+        }
+        depth != NO
     }
 
     /// Whether the folder `name` in `folder` is one of those not to be searched.
@@ -941,4 +948,37 @@ fn split(kept: &[u8], room: usize) -> (usize, u32) {
         n += 1;
     }
     (at, n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::{tests::choice, Range};
+
+    /// The search and the path agree on what is too deep, whichever folder is asked about first.
+    #[test]
+    fn a_path_is_there_for_the_search_when_it_can_be_shown() {
+        let mut ix = Index::new(Rules::new(&choice(Range::All)), Tier::Plain);
+        let name = ix.keep_text(b"a");
+        let deep = DEEPEST as u32 + 3;
+        // One in the other, then two that are in each other, and one in those.
+        ix.dirs =
+            (0..deep).map(|n| Dir::new(0, n.into(), n.checked_sub(1).unwrap_or(NONE), name, Zone::Usual)).collect();
+        for (n, parent) in [(0, deep + 1), (1, deep), (2, deep)] {
+            ix.dirs.push(Dir::new(0, u64::from(deep) + n, parent, name, Zone::Usual));
+        }
+        let ask = [0, 7, deep - 5, deep - 4, deep - 3, deep - 1, deep, deep + 1, deep + 2];
+        let shown = ask.map(|d| ix.shown_path(d).is_some());
+        assert_eq!(shown, [true, true, true, true, false, false, false, false, false]);
+        for turn in 0..ask.len() {
+            let mut known = Vec::new();
+            for n in (turn..ask.len()).chain(0..turn) {
+                assert_eq!(ix.has_path(ask[n], &mut known), shown[n], "{n} after {turn}");
+            }
+            let mut known = Vec::new();
+            for n in (0..=turn).rev().chain((turn + 1..ask.len()).rev()) {
+                assert_eq!(ix.has_path(ask[n], &mut known), shown[n], "{n} back from {turn}");
+            }
+        }
+    }
 }

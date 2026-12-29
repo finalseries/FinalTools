@@ -247,17 +247,13 @@ fn choose(ix: &mut Index, w: &World, c: &Choice, store: &Memory) {
         .map(|f| Root { drive: 0, file: f, path: w.path(f).encode_utf16().collect() })
         .collect();
     let to_read = ix.set_rules(rules, &roots);
-    for hit in check_half_way(ix, c, store) {
-        let hit = hit.to_lowercase() + r"\";
-        assert!(!c.excluded.iter().any(|e| hit.starts_with(&(e.to_lowercase() + r"\"))), "{hit}");
-    }
+    check_half_way(ix, c, store);
     read(ix, w, to_read);
     ix.settle();
 }
 
-/// While folders are being read again: every hit has a path, is not excluded, and is counted once. Gives the paths.
-fn check_half_way(ix: &Index, c: &Choice, store: &Memory) -> Vec<String> {
-    let mut all = vec![];
+/// While folders are being read again: every hit has a path, is not excluded or in an excluded folder, and is counted.
+fn check_half_way(ix: &Index, c: &Choice, store: &Memory) {
     for q in ["re", "in", "new", "private", "desktop"] {
         let ask = |limit| {
             let query = Query::parse(q).unwrap();
@@ -269,10 +265,10 @@ fn check_half_way(ix: &Index, c: &Choice, store: &Memory) -> Vec<String> {
         for h in &found.hits {
             let (path, name) = (ix.shown_path(h.folder).expect("a path"), to_text(&h.name));
             assert!(!h.is_folder || !is_excluded(c, &path, &name), r"{path}\{name}");
-            all.push(format!(r"{path}\{name}"));
+            let inside = path.to_lowercase() + r"\";
+            assert!(!c.excluded.iter().any(|e| inside.starts_with(&(e.to_lowercase() + r"\"))), r"{path}\{name}");
         }
     }
-    all
 }
 
 fn catch_up(ix: &mut Index, w: &mut World, c: &Choice, store: &Memory) {
@@ -617,6 +613,28 @@ fn a_folder_moved_to_where_a_rule_reaches_into_it() {
         assert_eq!(search(&ix, "report", 9, &store).1, found, "{name}");
         assert_eq!(ix.folder(0, local).and_then(|f| ix.shown_path(f)).unwrap(), format!(r"C:\{name}\local"));
     }
+}
+
+/// What is in an excluded folder is not found from the moment its path is known, not only once all has been read.
+#[test]
+fn a_rename_that_makes_a_folder_an_excluded_one() {
+    let store = Memory::default();
+    let mut c = choice(Range::All);
+    c.excluded = vec![r"C:\new\private".into()];
+    let paths = [r"C:\old\", r"C:\old\report", r"C:\old\private\", r"C:\old\private\a\", r"C:\old\private\a\report"];
+    let (mut w, mut ix) = small(&paths, &c, &store);
+    assert_eq!(search(&ix, "report", 9, &store).1, 2);
+    let old = w.find(r"C:\old").unwrap();
+    w.nodes.get_mut(&old).unwrap().name = "new".into();
+    let top = ix.folder(0, 1).unwrap();
+    let to_read = ix.replace(top, (0, 1), &w.listing(1));
+    let left = (vec![(r"C:\new".to_owned(), "report".to_owned())], 1);
+    assert_eq!(search(&ix, "report", 9, &store), left);
+    assert_eq!(search(&ix, "private", 9, &store).1, 0);
+    read(&mut ix, &w, to_read);
+    ix.settle();
+    assert_eq!(search(&ix, "report", 9, &store), left);
+    compare(&ix, &w, &c, &store);
 }
 
 #[test]
