@@ -1,6 +1,6 @@
 # Builds a FinalTools release on this machine: the release launcher, the installer, the checksum file and the signed
 # update manifest. Publishes nothing unless -Publish is given; the owner runs that step (it needs the owner's `gh`
-# login and the owner's 1Password for the signing key).
+# login and, for the signing key, the 1Password service account of this machine or the owner's own 1Password).
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 [-SkipTests] [-SkipTagCheck] [-SkipSign] [-OutDir <folder>]
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release.ps1 -Publish -Notes <release notes file>
@@ -28,9 +28,9 @@
 #   8. <OutDir>\SHA256SUMS.txt (sha256sum format), and the installer's version resource reads back as <version>;
 #   9. the update manifest <OutDir>\FinalTools-update.json (the owner's decisions 8, 9 and 18 of 2026-12-18): the
 #      signing line `v1\n<version>\n<file>\n<size>\n<sha256>\n` signed with ECDSA P-256 over SHA-256, the signature
-#      in the 64-byte r||s form `BCryptVerifySignature` takes. The private key is read from the owner's 1Password with
-#      exactly one `op read` (each call asks the owner), imported into memory as a PKCS#8 blob, used, and cleared;
-#      it is never written to disk or printed. Before signing, the public key it derives is compared with
+#      in the 64-byte r||s form `BCryptVerifySignature` takes. The private key is read from 1Password with exactly
+#      one `op read` (by the service account where this machine has it, else by the owner, who is asked), imported
+#      into memory as a PKCS#8 blob, used, and cleared; it is never written to disk or printed. Before signing, the public key it derives is compared with
 #      `PUBLIC_KEY_HEX` in crates\ft-update-core\src\key.rs; the script stops on any difference. -SkipSign skips the
 #      manifest for a local dry run; it is refused together with -Publish. Optional -MinimumVersion X.Y.Z signs
 #      the v1 line plus "minimum_version=X.Y.Z\n" separately, keeping the v1 signature for older clients;
@@ -57,9 +57,9 @@ $Repo = 'finalseries/FinalTools'
 # The website reads the version and the download link from the latest release when it is built.
 $SiteRepo = 'finalseries/finalseries.app'
 # The private half of the release key, in the owner's 1Password (decision 18): PKCS#8 DER, base64, in a concealed
-# field. The public half is in crates\ft-update-core\src\key.rs. Not a secret: a reference, readable only with the
-# owner's 1Password unlocked.
-$KeyRef = 'op://Private/FinalTools release signing key/private_key_pkcs8'
+# field. The public half is in crates\ft-update-core\src\key.rs. Not a secret: a reference, by the ids of the vault for
+# automation and the item, readable only by the read-only service account (the owner's, 2026-12-29) and the owner.
+$KeyRef = 'op://3alez734txhi2vot2whbsz4bg4/e2fzjzflrzezudofhnrq66fv64/private_key_pkcs8'
 $ManifestName = 'FinalTools-update.json'
 $RemoteUrl = "https://github.com/$Repo.git"
 $root = Split-Path -Parent $PSScriptRoot
@@ -141,8 +141,11 @@ function Get-PublicKeyHex {
   return $Matches[1]
 }
 
-# The 1Password CLI: PATH first, then the WinGet package folder it installs into.
+# The 1Password CLI: signed in as the read-only service account where this machine has it, which asks nobody; else the
+# owner's, from PATH first, then the WinGet package folder it installs into.
 function Find-Op {
+  $agent = Join-Path $env:LOCALAPPDATA 'op-agent\op-agent.cmd'
+  if (Test-Path $agent) { return $agent }
   $cmd = Get-Command op.exe -ErrorAction SilentlyContinue
   if ($cmd) { return $cmd.Source }
   $packages = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
@@ -157,7 +160,7 @@ function Find-Op {
 # the 64-byte r||s signature. Stops when the key does not derive $publicHex.
 function Get-ManifestSignature([byte[]]$line, [string]$publicHex, [byte[]]$minimumLine) {
   $op = Find-Op
-  Write-Host "== op read (one call; approve it in 1Password)"
+  Write-Host "== op read (one call, with $op; the owner's own 1Password asks for approval)"
   $b64 = & $op read $KeyRef
   if ($LASTEXITCODE -ne 0 -or -not $b64) { throw "op read failed (exit code $LASTEXITCODE); nothing was signed" }
   $pkcs8 = [Convert]::FromBase64String(($b64 -join '').Trim())
