@@ -88,6 +88,8 @@ struct Account {
     reading: bool,
     /// The plug-ins removed meanwhile: what was read lets none of them use the account.
     removed: BTreeSet<String>,
+    /// How often each plug-in's leave was taken back: what it asked for before is not handed on, though it is allowed again.
+    taken_back: BTreeMap<String, u32>,
     /// The site said that this sign-in cannot be used for sending yet: the person allowed it before that was there.
     again: bool,
     /// It could not be begun: the window's next opening tries again.
@@ -100,7 +102,7 @@ struct Account {
 
 impl Account {
     fn new(site: Option<Site>, store: Store) -> Account {
-        Account { site, store, state: State::Out, turn: 0, said: None, asked: None, reading: false, removed: BTreeSet::new(), again: false, unread: false, look: None, tries: 0 }
+        Account { site, store, state: State::Out, turn: 0, said: None, asked: None, reading: false, removed: BTreeSet::new(), taken_back: BTreeMap::new(), again: false, unread: false, look: None, tries: 0 }
     }
 
     /// The site was not told of the sign-out; a file that could not be deleted is still said.
@@ -378,6 +380,7 @@ pub fn forbid(plugin: &str) {
         if a.reading {
             a.removed.insert(plugin.to_string());
         }
+        *a.taken_back.entry(plugin.to_string()).or_default() += 1;
     });
     if allowed(|all| all.remove(plugin).is_some()) {
         log(&format!("account: plugin {plugin} may not use it any more"));
@@ -401,11 +404,26 @@ fn allowed(change: impl FnOnce(&mut BTreeMap<String, String>) -> bool) -> bool {
     done == Some(true)
 }
 
-/// What gets `plugin` a pass, on a thread of its own, and the sign-in it is of, for [`lends`]; none unless it may use the account
-/// now.
-pub fn lend(plugin: &str) -> Option<(u32, impl FnOnce() -> Lent + Send + 'static)> {
-    let (turn, site, kept) = with(|a| match &a.state {
-        State::In(kept, _) if kept.allowed.contains_key(plugin) => Some((a.turn, a.site.clone()?, kept.clone())),
+/// The leave a pass is got with: of which sign-in, and after how many times that it was taken back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Leave {
+    turn: u32,
+    taken_back: u32,
+}
+
+impl Account {
+    /// The leave `plugin` has now.
+    fn leave(&self, plugin: &str) -> Option<Leave> {
+        let State::In(kept, _) = &self.state else { return None };
+        kept.allowed.contains_key(plugin).then(|| Leave { turn: self.turn, taken_back: self.taken_back.get(plugin).copied().unwrap_or(0) })
+    }
+}
+
+/// What gets `plugin` a pass, on a thread of its own, and the leave it is got with, for [`lends`]; none unless it may use the
+/// account now.
+pub fn lend(plugin: &str) -> Option<(Leave, impl FnOnce() -> Lent + Send + 'static)> {
+    let (leave, site, kept) = with(|a| match &a.state {
+        State::In(kept, _) => Some((a.leave(plugin)?, a.site.clone()?, kept.clone())),
         _ => None,
     })
     .flatten()?;
@@ -413,19 +431,19 @@ pub fn lend(plugin: &str) -> Option<(u32, impl FnOnce() -> Lent + Send + 'static
     let get = move || {
         let lent = kept.pass(&site);
         match &lent {
-            Lent::Gone => tell(&waker, turn, News::Gone),
-            Lent::Again => tell(&waker, turn, News::Again),
+            Lent::Gone => tell(&waker, leave.turn, News::Gone),
+            Lent::Again => tell(&waker, leave.turn, News::Again),
             _ => {}
         }
         lent
     };
-    Some((turn, get))
+    Some((leave, get))
 }
 
-/// Whether a pass of sign-in `turn` may be handed to `plugin` still: the person may have taken it back or signed out while the
+/// Whether a pass got with `leave` may be handed to `plugin` still: the person may have taken it back or signed out while the
 /// site was asked.
-pub fn lends(plugin: &str, turn: u32) -> bool {
-    with(|a| a.turn == turn && matches!(&a.state, State::In(kept, _) if kept.allowed.contains_key(plugin))) == Some(true)
+pub fn lends(plugin: &str, leave: Leave) -> bool {
+    with(|a| a.leave(plugin)).flatten() == Some(leave)
 }
 
 /// A plug-in has the sign-in opened: its page once more while it waits, and a new one in the place of a sign-in that cannot be
@@ -878,15 +896,17 @@ mod tests {
             with(|a| a.site = Site::for_tests());
             hear(0, News::Read(Some((account::kept_for_tests("夜羽"), None))));
             allow("send", "发链接");
-            let (turn, _) = lend("send").unwrap();
-            assert!(lends("send", turn) && !lends("other", turn));
+            let (before, _) = lend("send").unwrap();
+            assert!(lends("send", before) && !lends("other", before));
             forbid("send");
-            assert!(!lends("send", turn), "taken back");
+            assert!(!lends("send", before), "taken back");
             allow("send", "发链接");
+            let (leave, _) = lend("send").unwrap();
+            assert!(!lends("send", before) && lends("send", leave), "allowed again: for what it asks for from now on");
             hear(0, News::Gone);
             NEWS.lock().unwrap().push((0, News::Changed(account::kept_for_tests("新名"), None)));
             arrived();
-            assert_eq!((stands("send"), lends("send", turn)), (Some(AccountState::Out), false));
+            assert_eq!((stands("send"), lends("send", leave)), (Some(AccountState::Out), false));
             assert!(with(|a| a.store.load()).flatten().is_none(), "nothing of it is kept");
         });
     }

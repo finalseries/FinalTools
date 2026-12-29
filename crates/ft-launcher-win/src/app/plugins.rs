@@ -1406,7 +1406,7 @@ enum Back {
     /// Process `run` asked for a pass while it had no panel.
     Wants { run: u64, request: RequestId },
     /// The answer to a pass asked for by panel `gen`, or by process `run`.
-    Lent { gen: u64, run: u64, lent: (String, u32), request: RequestId, outcome: PassOutcome, pass: Vec<u8> },
+    Lent { gen: u64, run: u64, lent: (String, settings::AccountLeave), request: RequestId, outcome: PassOutcome, pass: Vec<u8> },
     /// Process `run` gave a notice while it had no panel to show it in.
     Said { run: u64, text: String },
     /// Process `run` is over ([`background`]): it was told to end, or for this.
@@ -2296,10 +2296,10 @@ const ALLOW: &str = "account/allow";
 /// is no answer to it.
 const READ_FIRST: Duration = Duration::from_millis(600);
 
-/// What the site gave for plug-in `id` with sign-in `turn`, as it is handed on: no pass once the person took that back or signed
+/// What the site gave for plug-in `id` got with `leave`, as it is handed on: no pass once the person took that back or signed
 /// out while it was on its way.
-fn still_lent(id: &str, turn: u32, outcome: PassOutcome, pass: Vec<u8>) -> (PassOutcome, Vec<u8>) {
-    if !matches!(outcome, PassOutcome::Granted { .. }) || settings::account_lends(id, turn) {
+fn still_lent(id: &str, leave: settings::AccountLeave, outcome: PassOutcome, pass: Vec<u8>) -> (PassOutcome, Vec<u8>) {
+    if !matches!(outcome, PassOutcome::Granted { .. }) || settings::account_lends(id, leave) {
         return (outcome, pass);
     }
     let signed_in = settings::account_name().is_some();
@@ -2955,7 +2955,7 @@ impl Plugins {
         let (id, stands) = (plugin.id.clone(), account_of(plugin));
         let outcome = match stands {
             Some(AccountState::Ready) => {
-                let Some((turn, lend)) = settings::lend_account(&id) else { return self.lent(gen, run, request, PassOutcome::Out, Vec::new()) };
+                let Some((leave, lend)) = settings::lend_account(&id) else { return self.lent(gen, run, request, PassOutcome::Out, Vec::new()) };
                 let (back, wake, mut once) = (self.results_to.clone(), self.wake.clone(), Some(lend));
                 let started = self.runner.run("plugin pass".into(), move |_| {
                     if let Some(lend) = once.take() {
@@ -2966,7 +2966,7 @@ impl Plugins {
                             Lent::Unavailable => (PassOutcome::Unavailable, Vec::new()),
                             Lent::Unreachable => (PassOutcome::Unreachable, Vec::new()),
                         };
-                        if back.send(Back::Lent { gen, run, lent: (id.clone(), turn), request, outcome, pass }).is_ok() {
+                        if back.send(Back::Lent { gen, run, lent: (id.clone(), leave), request, outcome, pass }).is_ok() {
                             wake();
                         }
                     }
@@ -3371,9 +3371,9 @@ impl Plugins {
                 self.pass(0, run, request, false);
                 Outcome::default()
             }
-            Back::Lent { gen, run, lent: (id, turn), request, outcome, pass } => {
+            Back::Lent { gen, run, lent: (id, leave), request, outcome, pass } => {
                 self.pending = self.pending.saturating_sub(1);
-                let (outcome, pass) = still_lent(&id, turn, outcome, pass);
+                let (outcome, pass) = still_lent(&id, leave, outcome, pass);
                 self.lent(gen, run, request, outcome, pass);
                 Outcome::default()
             }
@@ -5298,8 +5298,8 @@ mod panel_tests {
         p.input("!pass");
         until(&mut p, |p| echoed(p).starts_with("pass #1: Again"));
 
-        let (turn, _) = settings::lend_account("echo").unwrap();
-        let arrives = || still_lent("echo", turn, PassOutcome::Granted { seconds: 60 }, PASS.into());
+        let (leave, _) = settings::lend_account("echo").unwrap();
+        let arrives = || still_lent("echo", leave, PassOutcome::Granted { seconds: 60 }, PASS.into());
         assert_eq!(arrives(), (PassOutcome::Granted { seconds: 60 }, PASS.into()));
         settings::forbid_account("echo");
         assert_eq!(arrives(), (PassOutcome::Declined, Vec::new()), "taken back while it was on its way");
