@@ -1222,7 +1222,7 @@ impl Plan {
 /// Whether the bar has room beside the region, with the most it has to say at
 /// once. It is asked where it would be in the film.
 pub fn fits_beside(layout: &Layout, region: DesktopRect, shown: Shown) -> bool {
-    use super::bar::{passwords, rough, unheard, unmarked, unseen};
+    use super::bar::{cramped, instead, passwords, rough, unheard, unmarked, unseen};
     let Some(monitor) = bar::monitor(layout, region) else {
         return false;
     };
@@ -1240,7 +1240,14 @@ pub fn fits_beside(layout: &Layout, region: DesktopRect, shown: Shown) -> bool {
         },
         tools: Tools::Never,
     };
-    let longest = [rough(), unheard(), unmarked(), unseen()];
+    let longest = [
+        rough(),
+        unheard(),
+        unmarked(),
+        unseen(),
+        instead(),
+        cramped(),
+    ];
     longest.into_iter().all(|note| {
         let mut face = Face::running(0, &common, false);
         face.notes = vec![note];

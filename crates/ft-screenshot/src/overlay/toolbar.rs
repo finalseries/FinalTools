@@ -137,8 +137,6 @@ const TIP: i32 = 28;
 pub(crate) const PALETTE: (i32, i32) = (232, 258);
 /// How far shadows and the light of the glass reach.
 const SHADOW: i32 = 20;
-/// The first tool, and with it the second row, start here.
-const TOOLS: i32 = 150;
 /// The track in the size control, from its left edge.
 pub(crate) const TRACK: (i32, i32) = (24, 146);
 
@@ -185,6 +183,12 @@ fn main_row(recovery: bool) -> impl Iterator<Item = (Piece, i32)> {
     // that draw.
     .chain([rule, button(Button::Cancel), rule, button(Button::Pointer)])
     .chain([(Piece::Space, 8)])
+}
+
+/// Where the first tool begins, and with it the second row.
+fn tools() -> i32 {
+    let before = |(piece, _): &(Piece, i32)| !matches!(piece, Piece::Button(Button::Tool(_)));
+    width(main_row(false).take_while(before))
 }
 
 fn sub_row(sub: Sub) -> impl Iterator<Item = (Piece, i32)> {
@@ -316,7 +320,7 @@ impl Bar {
 
     fn sub_rect(self) -> Option<DesktopRect> {
         let w = self.px(width(sub_row(self.sub?)));
-        let left = self.rect.left + self.px(TOOLS);
+        let left = self.rect.left + self.px(tools());
         Some(self.beside(self.rect, left, (w, self.px(SUB)), self.above))
     }
 

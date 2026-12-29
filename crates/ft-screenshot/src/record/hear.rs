@@ -21,7 +21,7 @@ use windows::{
         Media::Audio::*,
         System::{
             Com::{
-                CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+                CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
                 StructuredStorage::{PropVariantClear, PropVariantToStringAlloc},
                 CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
             },
@@ -61,6 +61,8 @@ struct Shared {
     gain: AtomicU32,
     /// The same for the last sound that was heard.
     used: Mutex<f32>,
+    /// The next sound does not go on from that one.
+    anew: AtomicBool,
     /// Something was made louder than it is since that was last asked for.
     louder: AtomicBool,
     /// The device it should be. None for the default of Windows.
@@ -88,6 +90,7 @@ impl Ear {
             raw: AtomicU32::new(0),
             gain: AtomicU32::new(1f32.to_bits()),
             used: Mutex::new(1.),
+            anew: AtomicBool::new(true),
             louder: AtomicBool::new(false),
             device: Mutex::default(),
             changed: AtomicBool::new(false),
@@ -123,6 +126,9 @@ impl Ear {
 
     pub fn want(&self, wanted: bool) {
         let mut state = lock(&self.0.state);
+        if wanted && !self.wanted() {
+            self.0.anew.store(true, Ordering::Release);
+        }
         if self.0.wanted.swap(wanted, Ordering::AcqRel) != wanted {
             *state = if wanted { State::Opening } else { State::Off };
         }
@@ -189,8 +195,11 @@ impl Ear {
             let all = frames.as_flattened().iter();
             all.fold(0f32, |most, x| most.max(x.abs()))
         };
+        let anew = self.0.anew.swap(false, Ordering::AcqRel);
         let to = f32::from_bits(self.0.gain.load(Ordering::Relaxed));
-        let from = std::mem::replace(&mut *lock(&self.0.used), to);
+        let before = std::mem::replace(&mut *lock(&self.0.used), to);
+        // What was turned down while it was off is not heard as it was before.
+        let from = if anew { to } else { before };
         let made = if from == 1. && to == 1. {
             Cow::Borrowed(frames)
         } else {
@@ -221,9 +230,28 @@ impl Ear {
     }
 }
 
+/// COM for one thread. Make it before the first object, so that it goes last.
+// https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-couninitialize
+struct Com(bool);
+
+impl Com {
+    fn new() -> Self {
+        // SAFETY: it is given back on the same thread, for this can not be sent.
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: once for the one that succeeded.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 fn work(ear: &Weak<Shared>) {
-    // SAFETY: once for this thread, which ends after the last object it made.
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com = Com::new();
     let there = || ear.upgrade().map(Ear);
     let mut next = 0;
     while let Some(ear) = there() {
@@ -234,6 +262,7 @@ fn work(ear: &Weak<Shared>) {
             match Device::open(ear.source(), chosen.as_deref()) {
                 Ok((device, instead)) => {
                     ear.0.instead.store(instead, Ordering::Relaxed);
+                    ear.0.anew.store(true, Ordering::Release);
                     drop(ear);
                     device.listen(&there);
                     // At once, for it can be another one now.
@@ -456,6 +485,16 @@ pub struct Found {
     pub default: Option<String>,
 }
 
+impl Found {
+    /// What a place in the list stands for: the name Windows knows it by, or
+    /// None for the default. An error if it is not there any more.
+    pub fn at(&self, which: Option<usize>) -> Result<Option<&str>, ()> {
+        which
+            .map(|n| self.all.get(n).map(|one| one.id.as_str()).ok_or(()))
+            .transpose()
+    }
+}
+
 /// Keeps up with which microphones there are, on a thread of its own, without
 /// opening any of them. The thread ends with this.
 pub struct Microphones(Arc<Mutex<Found>>);
@@ -480,8 +519,7 @@ impl Microphones {
 }
 
 fn list(to: &Weak<Mutex<Found>>) {
-    // SAFETY: once for this thread, which ends after the last object it made.
-    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com = Com::new();
     let mut next = 0;
     while to.strong_count() > 0 {
         if now() >= next {

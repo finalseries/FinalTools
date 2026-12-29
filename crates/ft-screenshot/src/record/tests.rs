@@ -1,20 +1,21 @@
 use super::{
     bar::Hint,
-    controls::{Button, LISTED},
+    controls::{Button, Face, LISTED},
     encode::{decoded, heard, pictures, probe, put_in_order, there, Error, Film, Writer},
     files,
     grab::{Look, Screen},
     hear::{Ear, Found, Microphones, State as Hearing},
     job::{now, Job, Order, Plan, Stage, View},
     mouse::{note, Heard, On},
-    Ears, Open, Recording,
+    Ears, Open, Recording, Strip,
 };
 use crate::{overlay::toolbar::Button as Mark, pin_window::NATIVE_TEST};
 use ft_shot_core::{
     annotate::{AnnotateSession, Color, Mark as Shape, Tool},
     notice::Notice,
     record::{
-        nv12, sample, Ended, Microphone, Rate, Sounds, Source, Switches, Volume, HEARD, SECOND,
+        nv12, sample, Ended, Microphone, Rate, Shown, Sounds, Source, Switches, Volume, HEARD,
+        SECOND,
     },
     region::{DesktopRect, Layout, Monitor, Point},
     settings::Settings,
@@ -346,6 +347,27 @@ fn loud(sound: &(u64, Vec<[i16; 2]>)) -> Vec<u64> {
         }
     }
     all
+}
+
+/// SC-REQ-1139: turned down while it was off.
+#[test]
+fn nothing_is_as_loud_as_it_was_before_it_was_off() {
+    let ear = Ear::of_test(Source::Microphone);
+    let hear = |at| {
+        ear.hear(at, &[[0.5; 2]; 480], false);
+        ear.peaks().0
+    };
+    assert_eq!(hear(SECOND), 0.5);
+    ear.want(false);
+    ear.set_volume(Volume::at(0.));
+    ear.want(true);
+    assert_eq!(hear(2 * SECOND), 0.);
+    // While it goes on, a change does not click.
+    ear.set_volume(Volume::PLAIN);
+    assert!(hear(2 * SECOND + SECOND / 100) > 0.4);
+    ear.set_volume(Volume::at(0.));
+    assert!(hear(2 * SECOND + SECOND / 50) > 0.4);
+    assert_eq!(hear(2 * SECOND + SECOND / 33), 0.);
 }
 
 /// Without a playback device, as on some servers, it says so and goes on trying.
@@ -812,6 +834,10 @@ const REGION: DesktopRect = DesktopRect {
 /// A recording that has not begun, without any sound. None where Windows can
 /// not leave a window out.
 fn recording() -> Option<Recording> {
+    recording_of(REGION, Shown::Shortcuts)
+}
+
+fn recording_of(region: DesktopRect, shown: Shown) -> Option<Recording> {
     if !crate::scroll::can_leave_out() {
         eprintln!("NOT RUN: Windows can not leave a window out here");
         return None;
@@ -819,6 +845,7 @@ fn recording() -> Option<Recording> {
     let settings = Settings {
         record_system: false,
         record_microphone: false,
+        record_shown: shown,
         ..Settings::defaults(&ft_shot_core::settings::Context {
             pictures: "",
             videos: "",
@@ -827,7 +854,7 @@ fn recording() -> Option<Recording> {
     };
     let layout = Layout::new(vec![AWAY]).unwrap();
     let (marks, sounds) = (AnnotateSession::default(), Sounds::default());
-    Some(Recording::on(layout, REGION, marks, &settings, sounds, Vec::new()).unwrap())
+    Some(Recording::on(layout, region, marks, &settings, sounds, Vec::new()).unwrap())
 }
 
 fn poll(this: &mut Recording) {
@@ -954,6 +981,76 @@ fn a_volume_follows_the_mouse_and_is_kept() {
     assert_eq!(this.sounds().system_volume, Volume::PLAIN);
 }
 
+/// SC-REQ-1138: it can be unplugged, or another one plugged in, in between.
+#[test]
+fn a_click_chooses_the_microphone_that_was_pressed() {
+    let _guard = gdi();
+    let Some(mut this) = recording() else { return };
+    let plug = |this: &mut Recording, all: &[usize]| {
+        this.ears.microphones = Microphones::of_test(Found {
+            all: all.iter().copied().map(microphone).collect(),
+            default: None,
+        });
+        poll(this);
+    };
+    let chosen = |this: &Recording| this.sounds().microphone.clone();
+    plug(&mut this, &[1, 2]);
+    click(&mut this, Button::Sounds);
+    let first = Button::Microphone(Some(0));
+    let at = middle(slot(&this, first));
+    for (after, want) in [(&[2][..], None), (&[1, 3], Some(microphone(1)))] {
+        plug(&mut this, &[1, 2]);
+        send(&this, WM_LBUTTONDOWN, at);
+        poll(&mut this);
+        plug(&mut this, after);
+        send(&this, WM_LBUTTONUP, at);
+        poll(&mut this);
+        assert_eq!(chosen(&this), want);
+    }
+}
+
+/// SC-REQ-1111: where the bar would be in the film, a panel that pushes the
+/// notes into the region is not opened.
+#[test]
+fn a_panel_never_brings_a_note_into_the_film() {
+    let _guard = gdi();
+    let region = |below| DesktopRect {
+        top: AWAY.rect.top + 20,
+        bottom: AWAY.rect.bottom - below,
+        ..REGION
+    };
+    for (below, opens) in [(290, false), (400, true)] {
+        let Some(mut this) = recording_of(region(below), Shown::All) else {
+            return;
+        };
+        this.ears.microphones = Microphones::of_test(Found::default());
+        (this.strip.free, this.strip.stale) = (false, true);
+        poll(&mut this);
+        let plan = |this: &Recording| this.strip.plan.clone().unwrap();
+        assert!(!plan(&this).inside && plan(&this).notes.is_some());
+        click(&mut this, Button::Sounds);
+        assert_eq!((this.panel.is_some(), this.cramped), (opens, !opens));
+        assert!(!plan(&this).inside && plan(&this).notes.is_some());
+        let mut plates = this.strip.plates().into_iter().flatten();
+        assert!(plates.all(|r| r.intersection(region(below)).is_none()));
+    }
+}
+
+/// Until the new bar is on the screen, a click is on the old one.
+#[test]
+fn a_bar_that_can_not_be_drawn_stays_as_it_was() {
+    let _guard = gdi();
+    let mut strip = Strip::new(AWAY, REGION).unwrap();
+    let (first, next) = (Face::saving(), Face::told("x".to_owned()));
+    strip.show(first.clone(), [0; 2]).unwrap();
+    let plan = strip.plan.clone();
+    assert!(strip.shows(&first));
+    unsafe { DestroyWindow(strip.window.hwnd()) }.unwrap();
+    assert!(strip.show(next, [0; 2]).is_err());
+    assert_eq!(strip.face, Some(first.clone()));
+    assert!(strip.plan == plan && !strip.shows(&first));
+}
+
 /// SC-REQ-1111.
 #[test]
 fn the_bar_can_be_moved_and_stays_on_the_screen() {
@@ -1019,6 +1116,7 @@ fn the_first_press_after_a_text_counts() {
     pump(&mut this);
     if unsafe { GetForegroundWindow() } != editor {
         eprintln!("NOT RUN: the box may not come to the front here");
+        return;
     }
     let pen = Button::Mark(Mark::Tool(Tool::Freehand));
     let at = middle(slot(&this, pen));

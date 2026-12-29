@@ -177,23 +177,41 @@ impl Strip {
     }
 
     fn show(&mut self, face: Face, levels: [u8; 2]) -> Result<(), Notice> {
-        let same = !self.stale && self.face.as_ref() == Some(&face);
-        if same && self.levels == levels {
-            return Ok(());
-        }
-        if !same {
-            let plan = self.plan_of(&face);
-            self.pixels = plan.paint(&mut self.texts, self.hover, self.pressed)?;
-            (self.face, self.plan) = (Some(face), Some(plan));
-        }
-        let Some(plan) = &self.plan else {
-            return Ok(());
+        let plan = match &self.plan {
+            Some(_) if self.shows(&face) && self.levels == levels => return Ok(()),
+            Some(plan) if self.shows(&face) => {
+                return Self::light(&self.window, plan, &self.pixels, levels)
+                    .map(|()| self.levels = levels)
+            }
+            _ => self.plan_of(&face),
         };
-        let mut pixels = self.pixels.clone();
-        plan.light(&mut pixels, levels)?;
-        show(&self.window, plan.area(), &pixels)?;
+        // Until the new one is on the screen, a click is on the old one.
+        self.stale = true;
+        let pixels = plan.paint(&mut self.texts, self.hover, self.pressed)?;
+        Self::light(&self.window, &plan, &pixels, levels)?;
+        (self.face, self.plan, self.pixels) = (Some(face), Some(plan), pixels);
         (self.levels, self.stale) = (levels, false);
         Ok(())
+    }
+
+    /// It is on the screen like this, but for the levels.
+    fn shows(&self, face: &Face) -> bool {
+        !self.stale && self.face.as_ref() == Some(face)
+    }
+
+    fn light(window: &Window, plan: &Plan, pixels: &[u8], levels: [u8; 2]) -> Result<(), Notice> {
+        let mut pixels = pixels.to_vec();
+        plan.light(&mut pixels, levels)?;
+        show(window, plan.area(), &pixels)
+    }
+
+    /// The panel has room beside the bar, and what is in the film stays outside
+    /// the region (SC-REQ-1111).
+    fn has_room(&self, face: &Face) -> bool {
+        self.shows(face) || {
+            let plan = self.plan_of(face);
+            !plan.cramped && (self.free || !plan.inside)
+        }
     }
 
     /// Where it, its panel and its notes are.
@@ -613,6 +631,9 @@ pub struct Recording {
     panel: Option<Open>,
     /// The microphones in it when it was drawn.
     listed: Found,
+    /// The one in the list that was pressed, for another one can take its place
+    /// before the button is up.
+    aimed: Option<Option<String>>,
     /// Which part of the list of microphones is shown.
     page: usize,
     /// The panel was asked for, and there is no room for it (SC-REQ-1111).
@@ -707,6 +728,7 @@ impl Recording {
             prefs,
             panel: None,
             listed: Found::default(),
+            aimed: None,
             page: 0,
             cramped: false,
             settled: sounds,
@@ -894,6 +916,10 @@ impl Recording {
             _ if busy => (),
             Act::Press(button) => {
                 self.cramped = false;
+                if let Button::Microphone(which) = button {
+                    let id = self.listed.at(which).ok();
+                    self.aimed = id.map(|id| id.map(str::to_owned));
+                }
                 match (button, annotate) {
                     (Button::Mark(button), Some(annotate)) => annotate.press(button.styles()),
                     (Button::Style, Some(annotate)) => annotate.press(true),
@@ -933,8 +959,12 @@ impl Recording {
                 Button::Sounds => self.turn_panel(Open::Sounds),
                 Button::Next => self.page += 1,
                 Button::Microphone(which) => {
-                    self.ears.choose(which, &self.listed);
-                    self.settled = self.ears.sounds.clone();
+                    let aimed = self.aimed.take();
+                    let now = self.listed.at(which).ok();
+                    if now.is_some() && now == aimed.as_ref().map(Option::as_deref) {
+                        self.ears.choose(which, &self.listed);
+                        self.settled = self.ears.sounds.clone();
+                    }
                 }
                 _ => return Ok(Some(button)),
             },
@@ -1255,14 +1285,20 @@ impl Recording {
         if style.is_none() && self.panel == Some(Open::Style) {
             self.panel = None;
         }
-        self.listed = self.ears.microphones.found();
+        let found = self.ears.microphones.found();
+        let listed = std::mem::replace(&mut self.listed, found);
         let mut face = self.face();
-        if face.panel.is_some() && self.strip.plan_of(&face).cramped {
+        if face.panel.is_some() && !self.strip.has_room(&face) {
             (self.panel, self.cramped) = (None, true);
             face = self.face();
         }
         let levels = self.ears.levels();
-        self.strip.show(face, levels)
+        let shown = self.strip.show(face, levels);
+        if shown.is_err() {
+            // A click is still on what was shown before.
+            self.listed = listed;
+        }
+        shown
     }
 
     fn panel(&self) -> Option<Panel> {
