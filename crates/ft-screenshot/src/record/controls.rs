@@ -786,7 +786,7 @@ pub struct Plan {
     slots: Vec<Slot>,
     /// Some of it is over the region.
     pub inside: bool,
-    /// There is no room for the panel beside the region.
+    /// There is no room for the panel, or for the notes because of it.
     pub cramped: bool,
 }
 
@@ -921,6 +921,8 @@ impl Plan {
             let left = bar.right - size.0;
             // Why it can not start has to be said in any case.
             let r = room.find(&taken, left, size).or_else(|| {
+                // Without the panel it can have room beside the region.
+                this.cramped |= !free && this.panel.is_some();
                 this.inside = true;
                 room.apart = None;
                 room.find(&taken, left, size)

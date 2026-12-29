@@ -86,6 +86,8 @@ const TIMER: usize = 1;
 const EVERY: u32 = 50;
 /// What is left of a level after each of these, so that a short one is seen.
 const FALL: f32 = 0.7;
+/// How long each note is there, where there is room for only one.
+const NOTE: u64 = 4 * SECOND;
 /// How long the end is told.
 const TOLD: u64 = 10 * SECOND;
 
@@ -448,6 +450,7 @@ impl Ears {
 
     fn listen_anew(&mut self) {
         self.microphone.peaks();
+        self.peaks[1] = 0.;
         (self.quiet, self.unheard) = (Quiet::default(), false);
     }
 
@@ -479,6 +482,8 @@ impl Ears {
         let microphone = self.microphone.peaks();
         if std::mem::replace(&mut self.opened, microphone.opened) != microphone.opened {
             self.quiet = Quiet::default();
+            // That was the level of another device.
+            self.peaks[1] = 0.;
         }
         for (kept, new) in self.peaks.iter_mut().zip([system.film, microphone.film]) {
             *kept = new.max(*kept * FALL);
@@ -1392,8 +1397,11 @@ impl Recording {
             notes.push(bar::unmarked());
         }
         if !self.strip.free {
-            // There is only known to be room for so many (SC-REQ-1111).
-            notes.truncate(1);
+            // There is only known to be room for one (SC-REQ-1111). Why it can
+            // not start is the first of them, and stays until it can.
+            let refused = matches!(self.phase, Phase::Ready) && self.why_not().is_some();
+            let at = if refused { 0 } else { now() };
+            notes = one_of(&notes, at).into_iter().collect();
         }
         if self.drawn.keys && self.drawn.shown == Shown::All {
             notes.push(bar::passwords());
@@ -1402,6 +1410,12 @@ impl Recording {
         face.notes = notes;
         face
     }
+}
+
+/// Each of them for a while, one after the other.
+fn one_of(notes: &[&'static str], at: u64) -> Option<&'static str> {
+    let turn = at / NOTE % notes.len().max(1) as u64;
+    notes.get(turn as usize).copied()
 }
 
 const GIVE_UP: Words = Words {

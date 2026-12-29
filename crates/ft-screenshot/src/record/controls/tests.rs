@@ -415,11 +415,12 @@ fn nothing_is_over_the_region_without_need() {
                 if !filmed.inside {
                     assert_eq!(filmed.area().intersection(region), None, "{bottom}");
                 }
+                let kept =
+                    |r: Option<DesktopRect>| r.is_some_and(|r| r.intersection(region).is_none());
                 assert_eq!(
                     filmed.cramped,
                     face.panel.is_some()
-                        && (filmed.panel.is_none()
-                            || (filmed.notes.is_none() && !face.notes.is_empty()))
+                        && !(kept(filmed.panel) && (kept(filmed.notes) || face.notes.is_empty()))
                 );
             }
         }

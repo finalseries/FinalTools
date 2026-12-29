@@ -189,6 +189,23 @@ impl Ear {
         std::mem::replace(&mut *peaks, none)
     }
 
+    /// This is still the device it should be, and it is wanted.
+    fn is_for(&self, chosen: Option<&str>) -> bool {
+        self.wanted() && lock(&self.0.device).as_deref() == chosen
+    }
+
+    /// The device that was opened for this choice is heard from now on. False
+    /// if it is another choice by now.
+    pub fn begin(&self, chosen: Option<&str>, instead: bool) -> bool {
+        // Nothing is chosen or turned off in between.
+        let _state = lock(&self.0.state);
+        let is = self.is_for(chosen);
+        if is {
+            self.open(instead);
+        }
+        is
+    }
+
     /// Nothing of what was heard before is of this device.
     pub fn open(&self, instead: bool) {
         self.0.instead.store(instead, Ordering::Relaxed);
@@ -278,9 +295,19 @@ fn work(ear: &Weak<Shared>) {
             next = now() + AGAIN;
             ear.0.changed.store(false, Ordering::Release);
             let chosen = lock(&ear.0.device).clone();
-            match Device::open(ear.source(), chosen.as_deref()) {
-                Ok((device, instead)) => {
-                    ear.open(instead);
+            let chosen = chosen.as_deref();
+            // To open it can take seconds, and nothing is heard of it until it
+            // starts. By then another one can be chosen.
+            let begun = Device::open(ear.source(), chosen).and_then(|(device, instead)| {
+                let begins = ear.is_for(chosen) && {
+                    device.start()?;
+                    ear.begin(chosen, instead)
+                };
+                Ok(begins.then_some(device))
+            });
+            match begun {
+                Ok(None) => next = 0,
+                Ok(Some(device)) => {
                     drop(ear);
                     device.listen(&there);
                     // At once, for it can be another one now.
@@ -367,7 +394,7 @@ fn find(
 }
 
 impl Device {
-    /// It, and whether it is there instead of the chosen one.
+    /// It, not started yet, and whether it is there instead of the chosen one.
     fn open(source: Source, chosen: Option<&str>) -> windows::core::Result<(Self, bool)> {
         let (flow, loopback) = match source {
             Source::System => (eRender, AUDCLNT_STREAMFLAGS_LOOPBACK),
@@ -395,7 +422,6 @@ impl Device {
             let capture = client.GetService()?;
             let mut frequency = 0;
             QueryPerformanceFrequency(&mut frequency)?;
-            client.Start()?;
             let this = Self {
                 all,
                 flow,
@@ -406,6 +432,11 @@ impl Device {
             };
             Ok((this, instead))
         }
+    }
+
+    fn start(&self) -> windows::core::Result<()> {
+        // SAFETY: a call on an object of our own.
+        unsafe { self.client.Start() }
     }
 
     /// Until it is not wanted, not the one it should be or not there any more.

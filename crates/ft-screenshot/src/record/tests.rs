@@ -7,7 +7,7 @@ use super::{
     hear::{unknown, Ear, Found, Microphones, Peaks, State as Hearing},
     job::{now, Job, Order, Plan, Stage, View},
     mouse::{note, Heard, On},
-    Ears, Open, Recording, Strip,
+    one_of, Ears, Open, Recording, Strip, NOTE,
 };
 use crate::{overlay::toolbar::Button as Mark, pin_window::NATIVE_TEST};
 use ft_shot_core::{
@@ -1032,6 +1032,52 @@ fn another_microphone_has_to_be_heard_itself() {
     ears.flip(Source::Microphone);
     let left = ears.microphone.peaks();
     assert_eq!((left.film, left.raw), (0., 0.));
+}
+
+/// SC-REQ-1140: a level is that of the device that is heard now.
+#[test]
+fn another_microphone_has_a_level_of_its_own() {
+    let mut ears = ears(Sounds::default(), Found::default());
+    ears.microphone = Ear::of_test(Source::Microphone);
+    let loud = |ears: &mut Ears| {
+        ears.microphone.hear(now(), &[[0.5; 2]; 480], false);
+        ears.measure();
+        assert!(ears.levels()[1] > 0);
+    };
+    loud(&mut ears);
+    ears.microphone.open(false);
+    ears.measure();
+    assert_eq!(ears.levels()[1], 0);
+    loud(&mut ears);
+    ears.choose(None, &Found::default());
+    assert_eq!(ears.levels()[1], 0);
+}
+
+/// SC-REQ-1138: another one can be chosen while a device is opened.
+#[test]
+fn a_device_that_is_not_chosen_any_more_does_not_begin() {
+    let ear = Ear::of_test(Source::Microphone);
+    let opened = || ear.peaks().opened;
+    ear.choose(Some("a".to_owned()));
+    ear.choose(Some("b".to_owned()));
+    let before = opened();
+    assert!(!ear.begin(Some("a"), true) && !ear.begin(None, false));
+    assert_eq!(opened(), before);
+    assert!(ear.begin(Some("b"), false));
+    assert_eq!(opened(), before + 1);
+    ear.want(false);
+    assert!(!ear.begin(Some("b"), false));
+    assert_eq!(opened(), before + 1);
+}
+
+/// SC-REQ-1111, 1141: where there is room for one, none hides the others.
+#[test]
+fn every_note_has_its_turn() {
+    let notes = ["a", "b", "c"];
+    let said = |at| one_of(&notes, at * NOTE + 1).unwrap();
+    assert_eq!([0, 1, 2, 3].map(said), ["a", "b", "c", "a"]);
+    assert_eq!(one_of(&notes, NOTE - 1), Some("a"));
+    assert_eq!(one_of(&[], 5 * NOTE), None);
 }
 
 /// SC-EDGE-1117: only if it is not there.
