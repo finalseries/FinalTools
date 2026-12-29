@@ -245,6 +245,12 @@ option.
 - **The startup entry is read every time it is shown or acted on** (REQ-410): on entering the page, on returning to
   the window, before and after every click. Nothing is cached, so Task Manager's switch is seen on the next look; a
   click on values that changed meanwhile writes nothing and shows them as they are now.
+- **On by default, once (2026-12-30).** `setup::start_with_windows` writes the entry at the first start of a version with
+  this default, on a first install and after an update alike, also where the person had switched it off before: with no
+  entry the two cannot be told apart. `startup-set` in the data folder is written after it, and what the person chooses
+  from then on holds. An entry the system switched off is left, and so is one that starts another copy still on the disk.
+  A start with `--data-dir` and a development build do nothing. The uninstaller takes `startup-set` away together with
+  the entry, so an install on data that was kept goes on as it was: on is on again, off stays off.
 - **Three startup states beyond the switch.** `Absent` (a Run value with no approval twin) shows as enabled; `Unknown`
   (approval bytes off the observed rule) shows as enabled with 无法识别系统的启动开关状态，按已启用显示。 and logs the
   bytes in hex, once per distinct value; `NotProvided` (no entry seam handed to the program) shows the switch off with
@@ -1418,6 +1424,13 @@ behaves*? Then it is a setting.
 | The change | `language_sync` in `ft-launcher-win/src/app.rs` | Called where the settings are applied, so an import and 恢复默认 change it as the row on 常规 does |
 | The check | `crates/ft-common/tests/texts.rs` | Reads the sources: a text in one language only, or Chinese left in the English, fails |
 
+- **An update changes no language (2026-12-29).** Versions before 0.12 had only Chinese and no setting, so 跟随系统 turned
+  them English on any other Windows. `setup::keep_language` sets 简体中文 there, before the first text of a start, where the
+  setting is still 跟随系统 and a version before 0.12 ran on this data folder: the folder is older than 0.12.0, or the
+  `update: version` line of a start in `launcher.log` or `launcher.log.1` names one. Where neither says so, nothing is
+  changed. It looks once: `language-kept` in the data folder is written after it, on a first install too, and what the
+  person chooses from then on holds. The installer finds the same (`only_chinese_before`, `OnlyChineseBefore` in the
+  script), so it comes up in the language that will be used.
 - **One thread, one language.** A thread keeps the language of its first text until it asks again (`lang::follow`), so a
   sentence made of parts never mixes two. The window's thread changes with the setting; a worker that lives on follows
   between two jobs.

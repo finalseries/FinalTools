@@ -6,7 +6,7 @@
 //! <light|dark> [solid|contrast] [<seconds>]`. It takes no focus and ends by itself after the seconds given (20 at first).
 //! `pins` is what the empty input box shows, pinned icons over the entries used last; `plain` or `focus` in another look of
 //! theirs than the tray. `gauges` is the empty input row with what plug-ins show at its end; `pictures=<folder>` gives their icons (`<n>.png`, from 0),
-//! `glow` lets the last three say, each louder than the one before, that something is over soon; `glow=<look>` in another look
+//! `halo` puts light around some, `glow` lets three say, each louder than the one before, that something is over soon; `glow=<look>` in another look
 //! than stripes: `crumble`, `dust`, `count` or `fuse`.
 //! `renewal` is the input window while an update goes in: the offer, how far it is, and what says that it is in, one after
 //! the other (`RENEWAL` tells when); `renewal=plugins` is the same for plug-ins alone.
@@ -404,26 +404,28 @@ impl input::InputHost for Pins {
 }
 
 /// The empty input row with gauges at its end: these icons, or plain ones.
-struct Gauges(Vec<Option<Picture>>, Option<GlowLook>);
+struct Gauges(Vec<Option<Picture>>, Option<GlowLook>, bool);
 
 impl input::InputHost for Gauges {
     fn scene(&self, _: i32, _: i32, _: f32) -> input::Scene {
-        let rings: [&[(u8, Level)]; 5] = [
-            &[(76, Level::Info)],
-            &[(26, Level::Info)],
-            &[(75, Level::Info), (12, Level::Error)],
-            &[(38, Level::Warning)],
-            &[(14, Level::Error)],
+        let rings: [&[(u8, Level)]; 6] = [
+            &[(76, Level::Info), (12, Level::Error)],
+            &[(62, Level::Info), (91, Level::Info)],
+            &[(84, Level::Info)],
+            &[(81, Level::Info), (93, Level::Info)],
+            &[(56, Level::Info), (34, Level::Warning)],
+            &[(72, Level::Info), (48, Level::Warning), (90, Level::Info)],
         ];
         // Where they would be if all was used evenly, near the top for some.
-        let marks = [Some(98), Some(52), Some(3), Some(100), None];
+        let marks = [Some(98), Some(52), Some(3), Some(100), None, Some(65)];
         let gauges = rings.iter().zip(&self.0).enumerate().map(|(k, (rings, icon))| Gauge {
             plugin: "made-up".into(),
             icon: icon.clone(),
             rings: rings.iter().map(|&(value, level)| Ring { value, level, mark: marks[k] }).collect(),
             text: "本周剩 76%".into(),
-            badge: ["Y", "N"].get(k).filter(|_| self.1.is_some()).map_or(String::new(), |b| (*b).into()),
-            glow: self.1.filter(|_| k >= 2).map(|look| Glow { step: k as u8 - 1, left: [65, 41, 19][k - 2], of: 72, look }),
+            badge: ["Yo", "", "", "Na"].get(k).filter(|_| self.1.is_some() || self.2).map_or(String::new(), |b| (*b).into()),
+            halo: [Some(Level::Error), None, None, Some(Level::Info), None, Some(Level::Error)][k].filter(|_| self.2),
+            glow: self.1.filter(|_| (2..5).contains(&k)).map(|look| Glow { step: k as u8 - 1, left: [65, 41, 19][k - 2], of: 72, look }),
             ..Default::default()
         });
         let stickers = Some(ft_ui::gauge::Stickers { count: 3, text: "3 张贴图，点击管理".into() });
@@ -1099,6 +1101,7 @@ mod store {
             place: String::new(),
             may_run: true,
             app: None,
+            asks: false,
             update: None,
         }
     }
@@ -1227,6 +1230,7 @@ mod store {
                 wanted: Vec::new(),
                 busy: None,
                 getting: Vec::new(),
+                leaving: None,
                 alerts: Vec::new(),
                 outcomes: Vec::new(),
                 icons,
@@ -1534,13 +1538,13 @@ fn main() {
             "gauges" => {
                 let folder = args.iter().find_map(|a| a.strip_prefix("pictures="));
                 let sent = |n: usize| Picture::from_sent(&std::fs::read(std::path::Path::new(folder?).join(format!("{n}.png"))).ok()?);
-                let plain = [0xD97757, 0x8E8EF0, 0x9AA0AA, 0x4285F4, 0x35B37E];
+                let plain = [0xD97757, 0x8E8EF0, 0x9AA0AA, 0x4285F4, 0x35B37E, 0x7A7A80];
                 let icons = plain.iter().enumerate().map(|(n, colour)| sent(n).or_else(|| icon(*colour))).collect();
                 let glow = args.iter().find_map(|a| match a.as_str() {
                     "glow" => Some(GlowLook::Stripes),
                     a => serde_json::from_value(a.strip_prefix("glow=")?.into()).ok(),
                 });
-                input::open(cx, Rc::new(Gauges(icons, glow)), move |h| {
+                input::open(cx, Rc::new(Gauges(icons, glow, args.iter().any(|a| a == "halo"))), move |h| {
                     let h = h.expect("the window");
                     h.set_rounded(true);
                     show(h.hwnd(), 640.0, input::INPUT_HEIGHT + input::LINE_HEIGHT + footer::HEIGHT, &palette);

@@ -60,14 +60,18 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
 ## The language (04's REQ-442, 2026-12-27)
 
 - **Which one.** `Language` in `[Code]` and `language` in `app/setup_ui.rs` have one rule: a choice in
-  `setup-choices.txt` that FinalTools has not taken over yet, else 界面语言 in `preferences.json`, else Chinese on a
+  `setup-choices.txt` that FinalTools has not taken over yet, else 界面语言 in `preferences.json`, else Chinese where
+  a version before 0.12 ran, which had nothing else (section 17 of `docs/04-preferences/design.md`), else Chinese on a
   Windows shown in Chinese of either script and English on any other. Inno Setup's own detection does not do: it knows
   neither the settings nor that a Windows in Traditional Chinese gets the Simplified texts ("Simplified Chinese is
   excluded from consideration in this step if the user's UI language or locale ... is Traditional Chinese").
 - **The glass window** changes at once, in place. A language other than the one it came up in is written as
   `language\t<zh-CN|en>` with the other choices; coming back to that one writes none, so 跟随系统 stays. FinalTools takes it over
   before its first text (`setup::take_settings`). The silent Setup inside gets it as `/LANG=`, for its messages in `/TOLD=`.
-- **A silent run** writes no language and keeps one that waits.
+- **What it will be** stands on the first page of either window, in Chinese and in English, so whoever reads only one of
+  them learns it: the language FinalTools will have, and that it is the one of Windows where the setting stays 跟随系统.
+- **A silent run** writes no language and keeps one that waits. The Chinese of a version before 0.12 is kept by FinalTools
+  itself at its next start, whichever way it was updated.
 - **The wizard** has the choice in the line of its buttons, on the first page. Inno Setup reads its own texts once, so
   choosing the other language starts the wizard anew in it, with the plug-ins as they were checked. It
   is started anew in the same way where Setup came up in another language than the rule says. The new one gets the
@@ -104,9 +108,17 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
 - The startup entry (04's REQ-410) is never written by the installer. On uninstall the Run value `FinalTools` is
   deleted only when its command's executable is `{app}\finaltools.exe` (the same reading as `startup::exe_of`);
   an entry that starts another copy is kept and 04's page keeps saying 开机启动的是另一个位置的 FinalTools。
+  With the entry goes the file `startup-set` in the data folder, so FinalTools switches it on again at its next first
+  start; FinalTools itself writes the entry, on by default (04's section 5.1).
 - A FinalTools that does not close within 10 s stops Setup (at `ssInstall`, before any file is replaced) and the
   uninstaller (at `usUninstall`) with 「FinalTools 仍在运行，无法继续」: `Abort` from those two events ends them (the
   Abort help topic); the message is suppressed in silent runs, the log says why.
+- The plug-ins are heard first (2026-12-30; `docs/08-plugins/store.md`, section 4, "One that asks before it goes"). At `usUninstall`, before FinalTools
+  is closed and before anything is taken away, the uninstaller runs `finaltools.exe --before-uninstall`. A plug-in that says so in
+  its manifest is closed by the person and asks what it has to in its own window. Beside that stands a box with 不再等待 and 取消, gone with the answer, so
+  that one that never says anything holds up nothing. The run ends with 1 where the person would rather
+  stay, and then `Abort` leaves everything as it was. Any other end, a crash among them, holds up nothing. A silent run asks
+  no plug-in and shows no window, and what the plug-ins keep outside FinalTools' own folder stays. The test variant takes `/HEARPLUGINS=1` to run it silently.
 - The default screenshot program (2026-12-23). Setup registers FinalTools with Windows as a program that can open
   `ms-screenclip:` addresses: a class `FinalTools.ScreenClip`, `Software\FinalTools\Capabilities` and the name under
   `Software\RegisteredApplications`, all under HKCU, removed on uninstall, with `ChangesAssociations=yes`. Registering
@@ -128,9 +140,9 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
   run alone, the data root beside the install folder), twice: this version and the next patch. It installs into
   `%TEMP%\ft-installer-test-<pid>\app`, checks the files and that no uninstall entry exists; upgrades in place with the
   next version (same folder, one uninstall log, a stray file untouched); checks the choices a first install, an update and
-  `/PLUGINS=` leave, a language that waits among them, what `/TOLD=` is told and in which language, and the exit code when they cannot be written; then uninstalls three times: a foreign Run
+  `/PLUGINS=` leave, a language that waits among them, what `/TOLD=` is told and in which language, and the exit code when they cannot be written; then uninstalls: a foreign Run
   value and the whole data root are kept; the own Run value is removed and `/DELETEDATA=1` removes `launcher` while
-  the user's file beside it and the root stay; with only `launcher` under the root, the root goes too. The folder and
+  the user's file beside it and the root stay; with only `launcher` under the root, the root goes too; and once with a program in the launcher's place that says a plug-in is to stay: nothing is gone. The folder and
   the key are removed at the end, after a failing run too (`HKCU\Software\FinalTools` only when nothing else is under
   it). It needs Inno Setup on the machine and fails with a message when it is absent.
 - The gate (`src/gate.rs`) scans `Cargo.toml`, `build.rs`, `crates`, `src` and `tests`; `installer/` and `scripts/`
@@ -146,7 +158,7 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
 2. The window is FinalTools' own, in the language of Windows or of the settings, and changes with the choice on its first page; with `/CLASSIC=1` the dark wizard has the same steps; the program lands in `%LOCALAPPDATA%\Programs\FinalTools`; the Start menu
    has FinalTools; 关于 shows the version; Explorer's Details tab on `finaltools.exe` shows it.
 3. Install over a running FinalTools: it closes before the files are replaced and starts again at the end.
-4. 开机启动 on, sign out and in: the installed copy starts.
+4. 开机启动 is on after the first start; sign out and in: the installed copy starts.
 5. Uninstall: asked about the data, 否 keeps `%LOCALAPPDATA%\FinalTools`; the Run value is gone when it pointed at
    the installed copy.
 6. `scripts/release.ps1` without `-Publish` ends with the `gh` command printed and nothing published.

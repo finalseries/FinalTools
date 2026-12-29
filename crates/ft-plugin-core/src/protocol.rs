@@ -322,11 +322,14 @@ pub enum FromPlugin {
     /// the input window comes to the front, and has the keyboard again. The plug-in lets it first (the SDK does), for it is
     /// the one that was pressed. Passed over while the panel is no such window.
     Front,
+    /// The answer to [`crate::process::ToProcess::Removing`], after everything the plug-in had to do for it: whether it is to be
+    /// removed. The host ends it. Passed over where nothing was asked.
+    Removal { go: bool },
     /// The plug-in is done; the host closes the panel and ends it.
     Close,
 }
 
-/// An icon with up to two rings around it, each filled as far as something is left.
+/// An icon with up to three rings around it, each filled as far as something is left.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gauge {
     /// How many bytes of the payload are its icon.
@@ -484,9 +487,9 @@ pub enum Level {
 /// Characters in a notice.
 pub const MAX_NOTICE: usize = 256;
 /// Gauges the input row has room for.
-pub const MAX_GAUGES: usize = 5;
+pub const MAX_GAUGES: usize = 6;
 /// Rings around one icon.
-pub const MAX_RINGS: usize = 2;
+pub const MAX_RINGS: usize = 3;
 /// Characters of a gauge's badge.
 pub const MAX_BADGE: usize = 2;
 /// The loudest step of a [`Glow`].
@@ -595,7 +598,7 @@ impl FromPlugin {
         }
         match self {
             FromPlugin::Ui { tree } => tree.check().map_err(Fault::Tree),
-            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Save { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Front | FromPlugin::Close => Ok(()),
+            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Save { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Close => Ok(()),
             FromPlugin::Write { name, .. } => {
                 if !is_write_name(name) {
                     return Err(Fault::WriteName);
@@ -752,6 +755,7 @@ mod tests {
             FromPlugin::SignIn,
             FromPlugin::Notify { text: "done".into(), level: Level::Warning },
             FromPlugin::Front,
+            FromPlugin::Removal { go: true },
             FromPlugin::Close,
         ];
         for m in msgs {

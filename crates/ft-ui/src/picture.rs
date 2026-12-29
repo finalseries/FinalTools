@@ -37,7 +37,7 @@ struct Drawn {
 
 /// The five kinds a plug-in may send, named here: GPUI switches on more of the decoder's formats (TIFF and others),
 /// which a plug-in's bytes must not reach.
-fn reader(bytes: &[u8]) -> Option<ImageReader<Cursor<&[u8]>>> {
+pub(crate) fn reader(bytes: &[u8]) -> Option<ImageReader<Cursor<&[u8]>>> {
     let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif | ImageFormat::Bmp)).then_some(reader)
 }
@@ -184,7 +184,7 @@ impl Picture {
         Picture::from_premultiplied_bgra(w, h, &out)
     }
 
-    fn shrunk(&self, width: u32, height: u32) -> Option<Picture> {
+    pub(crate) fn shrunk(&self, width: u32, height: u32) -> Option<Picture> {
         let (w, h) = self.size();
         // What lies under no paint has a colour too, which must not run into its neighbours.
         let mut buffer = RgbaImage::from_raw(w, h, self.0.as_bytes(0)?.to_vec())?;

@@ -697,6 +697,8 @@ fn page_event(page: PageId, event: &Event) {
                 }
                 appearance::AppearanceSaid::Revert => appearance_revert(),
                 appearance::AppearanceSaid::Pick => appearance_pick(),
+                appearance::AppearanceSaid::PickPicture(of) => appearance_pick_picture(of),
+                appearance::AppearanceSaid::Picture(ask) => appearance_picture(ask),
             }
         }
         PageId::Account => account::event(event),
@@ -1350,6 +1352,7 @@ pub fn open(entry: Entry, page: Option<PageId>, look: Look, hooks: Hooks, opened
     }
     set_frame(hwnd);
     OPEN.with(|o| o.set(true));
+    crate::app::pictures_again();
     // SAFETY: showing, restoring and activating our own window.
     unsafe {
         if IsIconic(hwnd).as_bool() {
@@ -1610,6 +1613,7 @@ fn hide_now() {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
+    crate::app::pictures_again();
 }
 
 /// The window while it shows (PR 9's confirms are owned by it).
@@ -1666,6 +1670,7 @@ pub fn language_changed() {
     general::language_changed();
     launcher::language_changed();
     appearance::say("");
+    appearance::say_picture("");
     quiet::language_changed();
     command_hotkeys::language_changed();
     commands::language_changed();
@@ -2316,6 +2321,7 @@ fn appearance_apply(edit: AppearanceEdit, base: appearance::Stored) -> Option<ap
             }
             // The reason line speaks for the colour: a colour applied clears it, a theme leaves it.
             None if matches!(edit, AppearanceEdit::Accent(_)) => appearance::say(""),
+            None if matches!(edit, AppearanceEdit::Look(_)) => appearance::say_picture(""),
             None => {}
         }
     }
@@ -2422,6 +2428,39 @@ fn appearance_pick() {
         return;
     }
     let _ = appearance_apply(AppearanceEdit::Accent(ft_prefs_core::prefs::Accent::Custom(c.into())), opened.stored());
+}
+
+/// 选择背景图…, 选择人物…, and 我的图片 while there is none: the file dialog over this window. The picture chosen goes to the app,
+/// which answers later: by a refresh of the page, or through [`picture_said`].
+fn appearance_pick_picture(of: appearance::Picture) {
+    if !appearance_commit_typed() {
+        return;
+    }
+    let Some(owner) = window() else { return };
+    // The choice made in the list shows what is in use again while the dialog is up.
+    dirty();
+    let shows = (ft_common::tr!("图片", "Images"), "*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp");
+    let Some(path) = crate::dialogs::pick_file(owner, of.title(), shows) else { return };
+    appearance_picture(match of {
+        appearance::Picture::Background => appearance::PictureAsk::Background(path.into()),
+        appearance::Picture::Character => appearance::PictureAsk::Character(path.into()),
+    });
+}
+
+fn appearance_picture(ask: appearance::PictureAsk) {
+    if let Some(hooks) = APPEARANCE.with(|a| a.get()) {
+        (hooks.picture)(ask);
+    }
+}
+
+/// What came of a picture asked for, on the page's line for it; empty clears it. False when the page does not show.
+pub fn picture_said(text: &str) -> bool {
+    let shown = is_open() && shows(PageId::Appearance);
+    if shown {
+        appearance::say_picture(text);
+        dirty();
+    }
+    shown
 }
 
 // ---------------------------------------------------------------------------------------------------------------

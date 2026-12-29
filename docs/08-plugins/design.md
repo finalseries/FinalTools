@@ -162,7 +162,7 @@ would stop the plug-in for. A host from before `wait` and `after` ignores both: 
 seconds. A plug-in saves when something changes and not at its `close`, where nothing but its own `close` is heard any
 more. How the record is kept on disk: `panel.md`, section 6.
 
-**A gauge** is an icon with up to two rings around it. `icon` is how many bytes of the payload are its picture (1 byte to 64
+**A gauge** is an icon with up to three rings around it. `icon` is how many bytes of the payload are its picture (1 byte to 64
 KiB, at most 256 pixels a side); `rings`, the outer one first, each `{ value, level, mark }`: 0 to 100, how far it is filled from the top clockwise;
 `info`, `warning` or `error` for its colour; and, left out for none, where a mark stands across it, 0 to 100, which `value` is compared with: how much of the
 time is left, for one (an older FinalTools draws none); `text`, up to 64 characters on one line, what it says while the pointer is on it. No ring at all
@@ -174,7 +174,8 @@ first asked to be seen; and `look`, `stripes` (the default, and what an unknown 
 characters on one line. `halo`, left out for none, asks for it to be seen though nothing of it is over: light in the colour of a level, `info` being
 blue, where there is no `glow`. `others`, up to 24 and only with a `card`, are more with the same icon, the nearest first, which stand over it while the
 pointer is on it, each `{ title, note, rings, badge, glow, halo }`; so an account that needs no place of its own in the row is still a movement away. Only a
-host whose `hello` said `stacks` shows `others` and `halo`. Where they stand: `panel.md`, section 5.
+host whose `hello` said `stacks` shows `others` and `halo`. Only one whose `hello` said `six` takes six gauges and a third ring: one from before it takes
+five and two, and ends the plug-in for more. Where they stand: `panel.md`, section 5.
 
 **A strip** is one line for something that goes on beside what the person types, such as the music that plays
 (`ft_plugin_core::strip`). `picture` is how many bytes the payload has (up to 1 MiB; 0, and the plug-in's icon stands there); `title`;

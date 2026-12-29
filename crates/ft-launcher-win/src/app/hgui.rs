@@ -153,6 +153,7 @@ pub(super) fn place_at(x: i32, y: i32, width: i32, height: i32) {
 /// other half of a switch (REQ-255).
 pub(super) fn show() {
     let h = handles();
+    decor::history_shows();
     if let Some(w) = window() {
         w.comes_up();
     }

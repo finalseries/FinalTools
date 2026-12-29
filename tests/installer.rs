@@ -90,6 +90,10 @@ fn wait_log_closed(log: &Path) {
     panic!("{} was not closed within 120 s", log.display());
 }
 
+fn log_of(log: &Path) -> String {
+    std::fs::read_to_string(log).unwrap_or_default()
+}
+
 fn wait_gone(p: &Path) {
     let end = Instant::now() + Duration::from_secs(60);
     while p.exists() && Instant::now() < end {
@@ -165,6 +169,16 @@ fn uninstall(app: &Path, log: &Path, extra: &[&str]) {
     }
     wait_log_closed(log);
     wait_gone(&app.join("finaltools.exe"));
+}
+
+/// The folder as one made before FinalTools had a language to choose.
+fn make_older(dir: &Path) {
+    use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+    // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS, which opens a folder.
+    let folder = std::fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(dir).unwrap();
+    // 2026-12-20 00:00 UTC.
+    let then = std::time::UNIX_EPOCH + Duration::from_secs(1_797_724_800);
+    folder.set_times(std::fs::FileTimes::new().set_created(then)).unwrap();
 }
 
 /// The names in a folder, sorted.
@@ -272,19 +286,50 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     // It is said in the language asked for, else in the one of FinalTools' settings (04's REQ-442).
     let set = data.join("launcher").join("preferences.json");
     std::fs::write(&set, "{\r\n\t\"v\": 1,\r\n\t\"data\": { \"x\": [{ \"language\": \"en\" }], \"l\\u0061nguage\" :\r\n\t\t\"zh\\u002DCN\", \"language \": \"en\", \"y\": \"笔\\\"\" }, \"language\": \"en\" }").unwrap();
-    for (n, language, says) in [(1, Some("/LANG=en"), "FinalTools is installed, but your choices"), (2, None, "文件已装好")] {
+    // On an English Windows, whatever this one is.
+    let failed_on = |windows: u16, n: &str, language: Option<&str>| {
         let log = tmp.join(format!("setup-unwritten-{n}.log"));
         let status = Command::new(&setup_next)
             .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/PLUGINS=", &told_arg, &format!("/DIR={}", app.display()), &format!("/LOG={}", log.display())])
+            .arg(format!("/WINDOWS={windows}"))
             .args(language)
             .status()
             .expect("setup runs");
         wait_log_closed(&log);
         assert_eq!(status.code(), Some(10));
         let said = std::fs::read_to_string(&told).unwrap();
-        assert!(said.lines().any(|l| l.starts_with(&format!("failed\t{says}"))) && said.lines().any(|l| l.starts_with("app\t")), "{said}");
+        assert!(said.lines().any(|l| l.starts_with("app\t")), "{said}");
         std::fs::remove_file(&told).unwrap();
-    }
+        said.lines().find_map(|l| l.strip_prefix("failed\t").map(str::to_string)).expect("it is said")
+    };
+    let failed = |n: &str, language: Option<&str>| failed_on(0x0409, n, language);
+    let (english, chinese) = ("FinalTools is installed, but your choices", "文件已装好");
+    let says = failed("asked", Some("/LANG=en"));
+    assert!(says.starts_with(english), "{says}");
+    let says = failed("set", None);
+    assert!(says.starts_with(chinese), "{says}");
+    // Whoever had a version with only Chinese keeps it, until FinalTools has seen to that itself; else as Windows.
+    std::fs::write(&set, r#"{"v":1,"data":{"language":"system"}}"#).unwrap();
+    let says = failed("windows", None);
+    assert!(says.starts_with(english), "{says}");
+    let says = failed_on(0x0404, "windows-chinese", None);
+    assert!(says.starts_with(chinese), "{says}");
+    let old_log = data.join("launcher").join("launcher.log.1");
+    std::fs::write(&old_log, "1.0 update: version 0.11.0, an installed copy\n2.0 update: version 0.16.0, an installed copy\n").unwrap();
+    let says = failed("before", None);
+    assert!(says.starts_with(chinese), "{says}");
+    let kept = data.join("launcher").join("language-kept");
+    std::fs::write(&kept, "1").unwrap();
+    let says = failed("kept", None);
+    assert!(says.starts_with(english), "{says}");
+    std::fs::remove_file(&kept).unwrap();
+    std::fs::write(&old_log, "2.0 update: version 0.16.0, an installed copy\n").unwrap();
+    let says = failed("later", None);
+    assert!(says.starts_with(english), "{says}");
+    std::fs::remove_file(&old_log).unwrap();
+    make_older(&data.join("launcher"));
+    let says = failed("older", None);
+    assert!(says.starts_with(chinese), "{says}");
     std::fs::remove_file(&set).unwrap();
     read_only(false);
     assert_eq!(std::fs::read_to_string(&choices).unwrap(), before);
@@ -293,20 +338,34 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     lay_out_data(&data);
     let other = format!("\"{}\" --autostart", tmp.join("elsewhere").join("finaltools.exe").display());
     scratch.key.set(&other);
+    // The mark that 开机启动 was switched on once goes only with the entry (04's REQ-410).
+    let startup_set = data.join("launcher").join("startup-set");
+    std::fs::write(&startup_set, "1").unwrap();
     uninstall(&app, &tmp.join("unins-1.log"), &[]);
+    assert!(!log_of(&tmp.join("unins-1.log")).contains("plug-ins were heard"), "a silent run asks no plug-in");
     assert!(scratch.key.value().is_some_and(|v| v.contains("elsewhere")), "the foreign Run value is kept");
     assert_eq!(names(&data), ["backup.json", "launcher"], "the data root is untouched");
     assert!(data.join("launcher").join("settings.json").is_file());
     assert!(!app.join("unins000.exe").exists() && !app.join("LICENSE-APACHE").exists() && !app.join("NOTICE").exists(), "the installed files are gone");
     assert!(app.join("stale.txt").is_file(), "a file the installer did not put there stays");
+    assert!(startup_set.is_file(), "no entry of this copy was removed, so the mark stays");
     std::fs::remove_dir_all(&app).unwrap();
+
+    // The own entry goes, the data stays: the mark goes too, so a later install switches 开机启动 on again.
+    install(&setup, &app, &tmp.join("setup-startup.log"));
+    scratch.key.set(&format!("\"{}\" --autostart", app.join("finaltools.exe").display()));
+    uninstall(&app, &tmp.join("unins-startup.log"), &[]);
+    assert!(scratch.key.value().is_none() && !startup_set.exists(), "the entry and its mark are removed");
+    assert!(data.join("launcher").join("settings.json").is_file(), "the data stays");
+    let _ = std::fs::remove_dir_all(&app);
 
     // Uninstall 2: a Run value that starts the installed copy (the path spelt in another case) is removed, and
     // /DELETEDATA=1 removes exactly the owned folder: the user's file beside it and the root stay.
     install(&setup, &app, &tmp.join("setup-2.log"));
     let own = format!("\"{}\" --autostart", app.join("FINALTOOLS.EXE").display().to_string().to_uppercase());
     scratch.key.set(&own);
-    uninstall(&app, &tmp.join("unins-2.log"), &["/DELETEDATA=1"]);
+    uninstall(&app, &tmp.join("unins-2.log"), &["/DELETEDATA=1", "/HEARPLUGINS=1"]);
+    assert!(log_of(&tmp.join("unins-2.log")).contains("the plug-ins were heard: 0"), "none has anything to say");
     assert!(scratch.key.value().is_none(), "the own Run value is removed");
     assert_eq!(names(&data), ["backup.json"], "the owned folder is gone, the user's file stays");
 
@@ -318,4 +377,18 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     uninstall(&app, &tmp.join("unins-3.log"), &["/DELETEDATA=1"]);
     assert!(!data.exists(), "the empty data root is removed");
     assert!(!app.join("finaltools.exe").exists());
+
+    // A plug-in is to stay: the launcher asked says so with 1, as this program of Windows' does for an argument it does not know.
+    // Nothing is taken away, and the next uninstall that does not ask takes all of it.
+    let stays = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\whoami.exe");
+    let setup_stays = compile(&scratch, version, &stays, &tmp.join("out-stays"));
+    install(&setup_stays, &app, &tmp.join("setup-stays.log"));
+    scratch.key.set(&own);
+    let (before, log) = (names(&app), tmp.join("unins-stays.log"));
+    let _ = Command::new(app.join("unins000.exe")).args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DELETEDATA=1", "/HEARPLUGINS=1", &format!("/LOG={}", log.display())]).status().expect("the uninstaller runs");
+    wait_log_closed(&log);
+    assert!(log_of(&log).contains("a plug-in is to stay"), "{}", log_of(&log));
+    assert_eq!(names(&app), before, "every file is where it was");
+    assert!(scratch.key.value().is_some() && data.join("launcher").is_dir(), "so are the Run value and the data");
+    uninstall(&app, &tmp.join("unins-4.log"), &["/DELETEDATA=1"]);
 }

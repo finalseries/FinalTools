@@ -22,6 +22,7 @@ use crate::bar;
 use crate::glass::{self, Backdrop, Glassy};
 use crate::listing;
 use crate::picture::Picture;
+use crate::scenery::{self, Around};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{Theme, GLYPH_FONT, UI_FONT};
 
@@ -2109,7 +2110,7 @@ impl Render for Centre {
                     cx.stop_propagation();
                 }
             }))
-            .child(glass::ground(&t))
+            .child(scenery::ground(&t, |d| d.centre.as_ref(), Around { row: bar::HEIGHT, foot: 0.0, tallest: 0.0, by: scenery::CHARACTER_BY_CENTRE }, cx))
             .child(top)
             .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(
                 div()

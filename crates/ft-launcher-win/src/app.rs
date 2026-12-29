@@ -88,8 +88,11 @@ mod gui;
 mod hgui;
 mod notes;
 pub(crate) use notes::is_other as notes_is_other;
+pub(crate) use decor::again as pictures_again;
 mod notice;
 mod skins;
+mod own;
+mod decor;
 use notice::*;
 pub(crate) use notice::show_reminder;
 mod words;
@@ -128,6 +131,7 @@ mod row_icons;
 use row_icons::*;
 pub use row_icons::{icon_keep, prune_icons};
 mod plugins;
+pub use plugins::farewell::before_uninstall;
 mod pr9;
 mod setup;
 pub use setup::setup_keys;
@@ -674,6 +678,7 @@ pub fn run(opts: Options) -> i32 {
     });
     let Start { mut settings, clip: clip_settings, actions: action_settings, mut prefs, report } = store.cutoff();
     setup::take_settings(&store, &mut settings, &mut prefs);
+    setup::keep_language(&store, &mut prefs, fresh);
     crate::language::apply(prefs.language);
     setup::take_pins(&store, &mut user, settings.pinned_limit, fresh);
     pr9::start_log(&opts.data_dir, prefs.verbose_log);
@@ -729,6 +734,7 @@ pub fn run(opts: Options) -> i32 {
     // ends no menu, closes no window info and repaints nothing.
     LAST_RESOLVED.with(|l| l.set(Some(resolved)));
     gui::set_palette(resolved);
+    let pictures = worn.pictures(&prefs, look, &resolved);
     // A build with the desktop tests has no real system: nothing reaches a browser or a separate Explorer.
     // Terminal starts reach only the test's own helper copies, named by the desktop tests at spawn.
     #[cfg(feature = "desktop-tests")]
@@ -750,6 +756,13 @@ pub fn run(opts: Options) -> i32 {
     };
     #[cfg(not(feature = "desktop-tests"))]
     let startup = opts.startup;
+    // The entry names no data folder, so one given by hand is not what it would start; a development build writes none.
+    if let Some(startup) = startup.filter(|_| (cfg!(feature = "desktop-tests") || !opts.data_dir_given) && !opts.update.dev_build) {
+        match std::env::current_exe() {
+            Ok(exe) => setup::start_with_windows(&opts.data_dir, startup, &exe),
+            Err(e) => log(&format!("setup: the program's own path is unknown ({e})")),
+        }
+    }
     let app = App {
         session,
         plugins,
@@ -828,6 +841,7 @@ pub fn run(opts: Options) -> i32 {
         dialog_open: None,
     };
     APP.with(|c| *c.borrow_mut() = Some(app));
+    decor::follow(pictures);
     notes::start(&opts.data_dir);
     // SAFETY: plain query on our window.
     set_edit_font(unsafe { GetDpiForWindow(h.hwnd) });
@@ -843,7 +857,7 @@ pub fn run(opts: Options) -> i32 {
     // and shared by the tray and the settings window's class; the page's hooks; then the icon as the preferences say.
     crate::tray_icon::make_now();
     settings::install_general(settings::GeneralHooks { current: general_current, apply: general_apply });
-    settings::install_appearance(settings::AppearanceHooks { current: appearance_current, apply: appearance_apply });
+    settings::install_appearance(settings::AppearanceHooks { current: appearance_current, apply: appearance_apply, picture: own::ask });
     settings::install_hotkeys(settings::HotkeysHooks { current: hotkeys_current, apply: hotkeys_apply, retry: hotkeys_retry, switch: hotkeys_switch });
     settings::install_commands(settings::CommandsHooks { current: commands_current, apply: commands_apply, live: commands_live });
     settings::install_row_icons(icon_source);
@@ -1060,6 +1074,7 @@ fn drain_mailboxes_held() {
     // PR B: a check or download whose post failed arrives here; plug-ins PR 3: a fetch of the store's.
     update::drain();
     plugins::drain();
+    decor::drain();
     let Some((outcomes, acted, settings, clip, actions, prefs, kept)) = with(|a| {
         (a.launched.drain(), a.acted.drain(), a.settings_link.take(), a.clip_link.take(), a.actions_link.take(), a.prefs_link.take(), a.store.take_kept())
     }) else {
@@ -2566,6 +2581,7 @@ fn refresh_monitors() {
         log(&format!("monitors: changed, work areas {}", work.join(", ")));
         history_dispatch(clip::Event::MonitorsChanged(now.infos.clone()));
         dispatch(Event::MonitorsChanged(now.infos));
+        decor::again();
     }
 }
 
@@ -2617,9 +2633,10 @@ fn refresh_palette() {
     skins::follow();
     // R1: the one read of the system for this refresh, for the palette and the page alike.
     let system = theme::system();
-    let Some((resolved, now, dark)) = with(|a| {
+    let Some((resolved, now, dark, pictures)) = with(|a| {
         let skin = a.worn.skin();
-        (theme::worn(&a.prefs, system, skin), appearance_now(&a.prefs, system, skin), dark(&a.prefs, system, skin))
+        let resolved = theme::worn(&a.prefs, system, skin);
+        (resolved, appearance_now(&a.prefs, system, &a.worn, own::now(a.store.dir())), dark(&a.prefs, system, skin), a.worn.pictures(&a.prefs, system, &resolved))
     }) else {
         return;
     };
@@ -2648,6 +2665,8 @@ fn refresh_palette() {
         // R6 / Q13 (a): window info closes through the path a summon uses to end it; no edit of info.rs.
         drop(info::take_for_summon());
     }
+    // After the palette: a picture is drawn under the one it was made for only.
+    decor::follow(pictures);
 }
 
 thread_local! {
@@ -2893,6 +2912,14 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_ERASEBKGND => Some(LRESULT(1)),
         WM_INDEXER => {
             drain_indexer();
+            Some(LRESULT(0))
+        }
+        decor::WM_DECOR => {
+            decor::drain();
+            Some(LRESULT(0))
+        }
+        own::WM_OWN => {
+            own::drain();
             Some(LRESULT(0))
         }
         WM_ICON => {

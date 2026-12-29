@@ -314,16 +314,16 @@ after keystrokes.
   while a panel is open a showing leaves the box, the plug-in's input, alone.
 - **Gauges** (the owner's wish of 2026-12-25: seen without a click). What background plug-ins send as `gauges` (`design.md`,
   section 3) stands at the end of the input row, right of a pinned icon's name, in the order of the list of plug-ins and
-  at most five in all. They show while the box is empty with no chip, no panel and no step, and give way first where
+  at most six in all (the owner's wish of 2026-12-29). They show while the box is empty with no chip, no panel and no step, and give way first where
   the window is too narrow. While the pointer is on one, its text stands in a card under it, over
   what the line there shows (the owner's wish of 2026-12-25), or left of them in the row where the window is the row alone and a card would be cut off. One with a `card` says it one thing under another instead, in a small window
   of its own (`ft_ui::strip::card`): the icon, whose it is, each limit with how much is left as a bar and when it starts anew, and a last
   line in the colour of the glow (the owner's wish of 2026-12-26). It hangs under the gauge, past the input window's end where that is low, and
   over the row where the screen ends; the pointer goes through it, and it goes when the pointer leaves the gauge. A click opens the plug-in's panel. The outer
-  of two rings is about twice as thick as the inner one (the owner's wish of 2026-12-29: the week is what is read at a glance). In high contrast every
+  of the rings, of which there are up to three, is about twice as thick as the next one (the owner's wish of 2026-12-29: it is what is read at a glance). In high contrast every
   ring has the text's colour and the way left empty is a hairline. They go with the plug-in's process. Nothing is asked of
   a plug-in for them while the window comes up: the last ones sent are drawn, and `shown` follows the first frame.
-  A `badge` stands at the upper left, outside the rings. A gauge with `others` (the owner's wish of 2026-12-29: one ring for each company, its other
+  A `badge` stands at the upper left, outside the rings, as low as it can without covering one. A gauge with `others` (the owner's wish of 2026-12-29: one ring for each company, its other
   accounts only when they are looked for) has them over it while the pointer is on it, in another small window (`ft_ui::strip::stack`) that comes and goes with
   the card: their rings over the gauge's own, the nearest at the foot, and what each is at the left. It lies over the strip where there is one, and
   over the card where that is over the row. As many are there as the screen has room for, and a line says how many are not. When the card of a gauge names

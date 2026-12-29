@@ -199,7 +199,7 @@ impl Host {
             writer.stop();
         })?;
         let host = Host { process, job, out: started.outgoing, inbox, session: Session::new(limits), limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0 };
-        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, host: std::process::id() }, &[]));
+        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, host: std::process::id() }, &[]));
         Ok(host)
     }
 
@@ -281,6 +281,11 @@ impl Host {
     /// The person did this on the plug-in's strip.
     pub fn strip(&mut self, act: Act) {
         self.tell(|s| s.strip(act));
+    }
+
+    /// The person is about to remove the plug-in. [`Action::Removal`] is its answer, which takes as long as the person does.
+    pub fn removing(&mut self) {
+        self.tell(Session::removing);
     }
 
     /// What was typed after the keyword, whole.
@@ -474,6 +479,7 @@ impl Host {
                 Some(Outgoing::Theme(dark)) => break (wire::encode(&ToProcess::Theme { dark }, &[]), Vec::new()),
                 Some(Outgoing::Shown) => break (wire::encode(&ToProcess::Shown, &[]), Vec::new()),
                 Some(Outgoing::Strip(act)) => break (wire::encode(&ToProcess::Strip(act), &[]), Vec::new()),
+                Some(Outgoing::Removing) => break (wire::encode(&ToProcess::Removing, &[]), Vec::new()),
                 None => return,
             };
             let frame = wire::to_plugin(&message, &[]);

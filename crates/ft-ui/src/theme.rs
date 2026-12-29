@@ -2,7 +2,7 @@
 //! the system's, with the accent; the system's own colours under high contrast), handed over by the host.
 
 use ft_actions_core::tools::Rgb;
-use ft_prefs_core::glass::{Layer, Surface};
+use ft_prefs_core::glass::{Layer, Surface, Veil};
 use ft_prefs_core::palette::{Look, Material, Palette, Shade};
 use gpui::{black, white, App, Global, Hsla, Rgba};
 
@@ -51,6 +51,8 @@ pub struct Theme {
     pub(crate) accent: (Hsla, Hsla),
     /// The shadow an opaque shape casts.
     pub(crate) shadow: Hsla,
+    /// What a picture on the ground went through to lie under these texts ([`crate::scenery`]).
+    pub(crate) veil: Option<Veil>,
 }
 
 impl Global for Theme {}
@@ -104,6 +106,7 @@ impl From<Palette> for Theme {
             blank: rgba(p.placeholder).into(),
             accent: (rgba(p.selected_background).into(), rgba(p.selected_background).into()),
             shadow: none,
+            veil: None,
         };
         let Some(s) = Surface::of(&p) else { return plain };
         // The light helps the text on it: from above under dark text, fading to shade under light text.
@@ -133,6 +136,7 @@ impl From<Palette> for Theme {
             blank,
             accent,
             shadow,
+            veil: s.veil,
             ..plain
         }
     }
@@ -322,7 +326,7 @@ mod tests {
         for background in accents().into_iter().chain([0x6A, 0x74, 0x78, 0x80, 0x90].map(|v| Accent::Custom(Rgb(v, v, v)))) {
             let Accent::Custom(c) = background else { unreachable!() };
             // Texts of the background's own colour are the worst a theme can ask for.
-            let colours = Colours { background: Some(c), text: Some(c), secondary: Some(c), accent: None, border: None, warning: Some(c) };
+            let colours = Colours { background: Some(c), text: Some(c), secondary: Some(c), accent: None, border: None, warning: Some(c), pictured: false };
             reads(Some(&Skin { light: Some(colours), dark: None }));
         }
     }

@@ -41,6 +41,13 @@ pub trait Plugin: Default {
     /// The person did this on the plug-in's strip ([`Remote::strip`]). What it changes is sent with the next strip.
     fn strip(&mut self, _act: Act, _host: &mut Host) {}
 
+    /// The person is about to remove the plug-in, whose manifest has a `removal`. The process was started for this and no panel
+    /// opens: a window of the plug-in's own says what stays behind and asks what there is to ask, and [`Remote::removal`] tells
+    /// what came of it. Returns once that window is on its way: it lives on a thread of its own, and nobody hurries the person.
+    fn removing(&mut self, host: &mut Host) {
+        host.removal(true);
+    }
+
     /// The process ends when this returns, and soon in any case.
     fn quit(&mut self, _host: &mut Host) {}
 }
@@ -153,6 +160,15 @@ impl Remote {
         true
     }
 
+    /// Whether this FinalTools takes six gauges ([`Remote::gauges`]) and three rings around an icon, in the input row and in dials.
+    /// One from before takes five and two, and ends the plug-in for more.
+    pub fn takes_six(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_six());
+        #[cfg(not(windows))]
+        true
+    }
+
     /// Image indices refer to this slice, in order.
     pub fn blocks(&self, mut layout: ft_plugin_core::blocks::Layout, images: &[&[u8]]) {
         if !self.takes_blocks() {
@@ -227,6 +243,12 @@ impl Remote {
     /// handling an event, once for each: the host passes over any other.
     pub fn sign_in(&self) {
         self.send(&FromPlugin::SignIn, &[]);
+    }
+
+    /// The answer to [`Plugin::removing`]: whether the plug-in is to be removed. The last thing of all, after what was to be
+    /// deleted is and the person has seen what could not be: the host ends the process.
+    pub fn removal(&self, go: bool) {
+        self.send(&FromPlugin::Removal { go }, &[]);
     }
 
     pub fn close(&self) {

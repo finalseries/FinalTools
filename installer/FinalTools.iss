@@ -74,6 +74,8 @@ OutputBaseFilename=FinalTools-{#AppVersion}-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern dark
+; Higher than the 120,120 of this style: the first page has the languages, the plug-ins and what is said of them.
+WizardSizePercent=120,145
 DisableWelcomePage=no
 DisableReadyPage=yes
 #ifdef SideImages
@@ -244,6 +246,12 @@ zh_cn.FinishedLater=快捷键、默认截图程序和扩展，以后都可以在
 zh_cn.Language=语言：
 
 ; What Said reads: in both languages, whichever is Setup's own.
+LanguageAfter_en=Interface language after setup: %1
+LanguageAfter_zh_cn=装好后的界面语言：%1
+LanguageAsWindows_en=Interface language after setup: %1 (same as Windows)
+LanguageAsWindows_zh_cn=装好后的界面语言：%1（跟随 Windows 的显示语言）
+ChineseName_en=Simplified Chinese
+ChineseName_zh_cn=简体中文
 Preparing_en=Preparing to install FinalTools…
 Preparing_zh_cn=正在准备安装 FinalTools…
 NotChosen_en=FinalTools is installed, but your choices couldn’t be saved. FinalTools may not be able to write to the data folder.
@@ -358,9 +366,18 @@ const
   CHINESE_SET = 'zh-CN';
   LANG_CHINESE = $04;
   MAX_CHOICES_BYTES = 4096;
+  { app\setup.rs's STARTUP_SET: the file that is there once 开机启动 has been switched on by itself. }
+  STARTUP_SET = 'startup-set';
+  { Three of app\setup.rs: the file that is there once FinalTools has looked for a version with only Chinese, the first
+    version with more, and the upper half of the FILETIME just before that one was published. }
+  LANGUAGE_KEPT = 'language-kept';
+  FIRST_WITH_LANGUAGES = 12;
+  LANGUAGES_SINCE = 31299126;
 
 var
   LanguageInUse, LanguageFound: String;
+  { LanguageFound is only what Windows shows. }
+  LanguageOfWindows: Boolean;
 
 { The text of `language` in `data`, as FinalTools reads preferences.json; '' where there is none. It goes through the
   bytes: what this looks for has only ASCII letters, however they are written, and every quotation mark is one byte. }
@@ -434,9 +451,47 @@ begin
     Result := LoadStringsFromFile(Name, Lines);
 end;
 
+{ The language Windows shows itself in; to the test variant /WINDOWS= says which. }
+function WindowsLanguage: Integer;
+begin
+  Result := GetUILanguage;
+#ifdef TEST
+  Result := StrToIntDef(ExpandConstant('{param:WINDOWS|}'), Result);
+#endif
+end;
+
+{ Whether that log names a version of FinalTools that had only Chinese. FinalTools may have it open. }
+function LogOfOnlyChinese(const Name: String): Boolean;
+var
+  Read: AnsiString;
+  Minor: Integer;
+begin
+  Result := False;
+  if FileExists(Name) and LoadStringFromLockedFile(Name, Read) then
+    for Minor := 0 to FIRST_WITH_LANGUAGES - 1 do
+      Result := Result or (Pos('update: version 0.' + IntToStr(Minor) + '.', Read) > 0);
+end;
+
+{ Whether FinalTools is still to keep the Chinese of such a version, as only_chinese_before in app\setup.rs finds it: the
+  data folder is older than the first version with more, or a log names an earlier one. }
+function OnlyChineseBefore(const Folder: String): Boolean;
+var
+  Found: TFindRec;
+begin
+  Result := False;
+  if FileExists(Folder + LANGUAGE_KEPT) then
+    Exit;
+  if FindFirst(RemoveBackslash(Folder), Found) then
+  begin
+    Result := Found.CreationTime.dwHighDateTime < LANGUAGES_SINCE;
+    FindClose(Found);
+  end;
+  Result := Result or LogOfOnlyChinese(Folder + 'launcher.log') or LogOfOnlyChinese(Folder + 'launcher.log.1');
+end;
+
 { The language FinalTools has, or will have at its next start (04's REQ-442): chosen at an earlier install and not taken
-  over yet, or set in its settings, where the text stands as it is written there; else, as for 跟随系统, Chinese on a
-  Windows shown in Chinese of either script, and English on any other. }
+  over yet, or set in its settings, where the text stands as it is written there, or kept from a version that had only
+  Chinese; else, as for 跟随系统, Chinese on a Windows shown in Chinese of either script, and English on any other. }
 function LanguageSet: String;
 var
   Folder, Named: String;
@@ -466,8 +521,13 @@ begin
     else if Named = CHINESE_SET then
       Result := CHINESE;
   end;
+  if (Result = '') and OnlyChineseBefore(Folder) then
+    Result := CHINESE;
   if Result = '' then
-    if GetUILanguage and $3FF = LANG_CHINESE then Result := CHINESE else Result := ENGLISH;
+  begin
+    LanguageOfWindows := True;
+    if WindowsLanguage and $3FF = LANG_CHINESE then Result := CHINESE else Result := ENGLISH;
+  end;
   LanguageFound := Result;
 end;
 
@@ -640,6 +700,32 @@ begin
   Abort;
 end;
 
+{ The plug-ins with something to say before they go say it while everything is still there (finaltools.exe
+  --before-uninstall): one that runs is closed by the person, one that asks has its own window. Where the person would rather
+  stay, nothing is uninstalled. A silent run asks nobody, and what the plug-ins keep stays. A FinalTools that cannot be started
+  for this is no reason not to uninstall it. }
+procedure HearPluginsOrStop;
+var
+  Code: Integer;
+  Asks: Boolean;
+begin
+  Asks := AskedInOther or not UninstallSilent;
+#ifdef TEST
+  Asks := Asks or (ExpandConstant('{param:HEARPLUGINS|0}') = '1');
+#endif
+  if not Asks then
+    Exit;
+  if not Exec(ExpandConstant('{app}\finaltools.exe'), '--before-uninstall --data-dir ' + AddQuotes(AddBackslash(DataRoot) + 'launcher'), '', SW_SHOWNORMAL, ewWaitUntilTerminated, Code) then
+    Log('the plug-ins could not be heard: ' + SysErrorMessage(Code))
+  else if Code = 1 then
+  begin
+    Log('a plug-in is to stay; nothing is uninstalled');
+    Abort;
+  end
+  else
+    Log('the plug-ins were heard: ' + IntToStr(Code));
+end;
+
 { The executable a Run value's command names: the quoted first token, or the first token up to a space (the same
   reading as ft-prefs-core's startup::exe_of). }
 function ExeOfCommand(const Command: String): String;
@@ -664,7 +750,9 @@ begin
   Result := S;
 end;
 
-{ 04's 开机启动 entry is removed only when it starts the copy being uninstalled; one that names another copy is kept. }
+{ 04's 开机启动 entry is removed only when it starts the copy being uninstalled; one that names another copy is kept. With
+  it goes the mark that it was switched on once, so a later install on data that was kept switches it on again; where the
+  person had switched it off there is no entry, the mark stays, and so does off. }
 procedure RemoveOwnStartupEntry;
 var
   Command: String;
@@ -674,7 +762,10 @@ begin
     if SameText(ExeOfCommand(Command), ExpandConstant('{app}\finaltools.exe')) then
     begin
       if RegDeleteValue(HKEY_CURRENT_USER, '{#RunKey}', 'FinalTools') then
-        Log('startup entry removed')
+      begin
+        Log('startup entry removed');
+        DeleteFile(DataRoot + '\launcher\' + STARTUP_SET);
+      end
       else
         Log('startup entry could not be removed');
     end
@@ -1064,6 +1155,21 @@ begin
   LanguageBox.OnChange := @LanguageChosen;
 end;
 
+{ Which language FinalTools will have, in that one of the two: the one changed to here, else what it has left alone. }
+function LanguageAfter(const Speaks: String): String;
+var
+  Name, After: String;
+begin
+  Name := 'LanguageAfter_';
+  After := LanguageSet;
+  if Language <> LanguageShown then
+    After := Language
+  else if LanguageOfWindows then
+    Name := 'LanguageAsWindows_';
+  if After = ENGLISH then After := 'English' else After := CustomMessage('ChineseName_' + Speaks);
+  Result := FmtMessage(CustomMessage(Name + Speaks), [After]);
+end;
+
 procedure MakeWelcome;
 var
   Page: TWinControl;
@@ -1084,7 +1190,9 @@ begin
   WizardForm.WelcomeLabel1.AdjustHeight;
   WizardForm.WelcomeLabel2.Top := Below(WizardForm.WelcomeLabel1, 0);
   WizardForm.WelcomeLabel2.AdjustHeight;
-  Heading := NewText(Page, CustomMessage('PluginsHeading'), Left, Below(WizardForm.WelcomeLabel2, 12), Width);
+  Text := NewText(Page, LanguageAfter(CHINESE) + #13#10 + LanguageAfter(ENGLISH), Left, Below(WizardForm.WelcomeLabel2, 6), Width);
+  Tint(Text, 2);
+  Heading := NewText(Page, CustomMessage('PluginsHeading'), Left, Below(Text, 8), Width);
   Heading.Font.Style := [fsBold];
   Heading.AdjustHeight;
   Y := Below(Heading, 4);
@@ -1817,7 +1925,10 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   case CurUninstallStep of
     usUninstall:
-      CloseLaunchersOrStop;
+      begin
+        HearPluginsOrStop;
+        CloseLaunchersOrStop;
+      end;
     usPostUninstall:
       begin
         RemoveOwnStartupEntry;

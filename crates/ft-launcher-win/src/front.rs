@@ -2,6 +2,7 @@
 //! process's program path with no message sent to it, and when File Explorer's folder is read. A folder is read on a
 //! helper thread, one read at a time; this file decides which showing gets which answer.
 
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -77,6 +78,32 @@ pub(crate) fn program_of(pid: u32) -> Option<String> {
         named.ok()?;
         Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
+}
+
+/// Whether process `pid` runs a program of this folder, a canonical path.
+pub(crate) fn runs_from(pid: u32, folder: &Path) -> bool {
+    pid != 0 && program_of(pid).and_then(|p| Path::new(&p).canonicalize().ok()).is_some_and(|p| p.starts_with(folder))
+}
+
+/// Whether any process does that this account may ask about.
+pub(crate) fn any_runs_from(folder: &Path) -> bool {
+    use windows::Win32::System::ProcessStatus::EnumProcesses;
+    let Ok(folder) = folder.canonicalize() else { return false };
+    let mut pids = vec![0u32; 1024];
+    loop {
+        let (room, mut taken) = (std::mem::size_of_val(pids.as_slice()) as u32, 0);
+        // SAFETY: the buffer and its size in bytes; both outlive the call.
+        if unsafe { EnumProcesses(pids.as_mut_ptr(), room, &mut taken) }.is_err() {
+            return false;
+        }
+        // Full: there may be more.
+        if taken < room {
+            pids.truncate(taken as usize / size_of::<u32>());
+            break;
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+    pids.into_iter().any(|pid| runs_from(pid, &folder))
 }
 
 /// The one read that runs: for which showing and window, until when its showing waits for it, and whether that
