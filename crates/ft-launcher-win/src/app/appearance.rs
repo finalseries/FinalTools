@@ -3,20 +3,24 @@ use super::*;
 /// What the 外观 page shows: the two settings, the shade the theme mode gives on the system as it is, and high
 /// contrast. The page's own reads (at opening, at a page switch) read the system once here.
 pub(super) fn appearance_current() -> Option<settings::AppearanceNow> {
-    with(|a| appearance_now(&a.prefs, theme::system(), a.worn.skin()))
+    with(|a| appearance_now(&a.prefs, theme::system(), &a.worn, own::now(a.store.dir())))
 }
 
 /// The same from preferences and a system already read: [`refresh_palette`] reads the system once and hands it to
 /// both the palette and the page (R1, one reader, one read).
-pub(super) fn appearance_now(p: &Prefs, system: ft_prefs_core::palette::System, skin: Option<&ft_prefs_core::skin::Skin>) -> settings::AppearanceNow {
+pub(super) fn appearance_now(p: &Prefs, system: ft_prefs_core::palette::System, worn: &skins::Worn, own: settings::appearance::OwnNow) -> settings::AppearanceNow {
     let high_contrast = system.high_contrast.is_some();
     // High contrast goes before a theme (REQ-446).
-    let skin = skin.filter(|_| !high_contrast);
+    let skin = worn.skin().filter(|_| !high_contrast);
     settings::AppearanceNow {
         theme: p.theme,
         accent: ft_prefs_core::skin::accent(p, system.dark, skin),
         chosen: p.own_accent.then_some(p.accent),
         pins: p.pin_look,
+        look: settings::appearance::Look::of(&p.skin),
+        own,
+        character: p.show_character,
+        has_character: worn.has_character(),
         ground: ft_prefs_core::skin::Ground::of(p.theme, system.dark, skin),
         high_contrast,
     }
@@ -24,7 +28,8 @@ pub(super) fn appearance_now(p: &Prefs, system: ft_prefs_core::palette::System, 
 
 /// Whether the program's look is dark, for the plug-ins.
 pub(super) fn dark(p: &Prefs, system: ft_prefs_core::palette::System, skin: Option<&ft_prefs_core::skin::Skin>) -> bool {
-    appearance_now(p, system, skin).ground.shade == ft_prefs_core::palette::Shade::Dark
+    let skin = skin.filter(|_| system.high_contrast.is_none());
+    ft_prefs_core::skin::Ground::of(p.theme, system.dark, skin).shade == ft_prefs_core::palette::Shade::Dark
 }
 
 /// The hub of the 外观 page: one edit, applied against the values the page showed under the store's generation
@@ -40,8 +45,8 @@ pub(super) fn appearance_apply(edit: settings::AppearanceEdit, base: settings::a
         appearance_current().unwrap_or_else(|| {
             let system = theme::system();
             let defaults = Prefs::default();
-            let made_on = Prefs { theme: base.0, accent: base.1.unwrap_or(defaults.accent), own_accent: base.1.is_some(), pin_look: base.2, ..defaults };
-            appearance_now(&made_on, system, None)
+            let made_on = Prefs { theme: base.theme, accent: base.accent.unwrap_or(defaults.accent), own_accent: base.accent.is_some(), pin_look: base.pins, show_character: base.character, ..defaults };
+            appearance_now(&made_on, system, &skins::Worn::default(), Default::default())
         })
     };
     let refused = || AppearanceDone::Refused { reason: settings::general::text::NOT_SAVED.to_string(), now: fallback() };
@@ -60,6 +65,12 @@ pub(super) fn appearance_apply(edit: settings::AppearanceEdit, base: settings::a
                 AppearanceEdit::Theme(t) => p.theme = t,
                 AppearanceEdit::Accent(c) => (p.accent, p.own_accent) = (c, true),
                 AppearanceEdit::Pins(l) => p.pin_look = l,
+                AppearanceEdit::Look(l) => {
+                    if let Some(skin) = l.choice() {
+                        p.skin = skin;
+                    }
+                }
+                AppearanceEdit::Character(on) => p.show_character = on,
             }
             a.store.save_unless_accepted_since(ft_prefs_core::groups::Value::Preferences(p.clone()), seen).map(|()| p)
         }) else {

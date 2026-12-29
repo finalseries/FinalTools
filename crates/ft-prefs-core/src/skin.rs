@@ -22,6 +22,8 @@ pub enum SkinChoice {
     Default,
     /// An installed one.
     Installed(SkinId),
+    /// 我的图片: the person's own pictures (REQ-447).
+    Own,
 }
 
 /// The id of an installed theme, which is also its folder's name: 1 to 64 of `a-z`, `0-9` and `-`, a letter first. That

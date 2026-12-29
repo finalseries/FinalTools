@@ -91,6 +91,7 @@ pub(crate) use notes::is_other as notes_is_other;
 pub(crate) use decor::again as pictures_again;
 mod notice;
 mod skins;
+mod own;
 mod decor;
 use notice::*;
 pub(crate) use notice::show_reminder;
@@ -847,7 +848,7 @@ pub fn run(opts: Options) -> i32 {
     // and shared by the tray and the settings window's class; the page's hooks; then the icon as the preferences say.
     crate::tray_icon::make_now();
     settings::install_general(settings::GeneralHooks { current: general_current, apply: general_apply });
-    settings::install_appearance(settings::AppearanceHooks { current: appearance_current, apply: appearance_apply });
+    settings::install_appearance(settings::AppearanceHooks { current: appearance_current, apply: appearance_apply, picture: own::ask });
     settings::install_hotkeys(settings::HotkeysHooks { current: hotkeys_current, apply: hotkeys_apply, retry: hotkeys_retry, switch: hotkeys_switch });
     settings::install_commands(settings::CommandsHooks { current: commands_current, apply: commands_apply, live: commands_live });
     settings::install_row_icons(icon_source);
@@ -2626,7 +2627,7 @@ fn refresh_palette() {
     let Some((resolved, now, dark, pictures)) = with(|a| {
         let skin = a.worn.skin();
         let resolved = theme::worn(&a.prefs, system, skin);
-        (resolved, appearance_now(&a.prefs, system, skin), dark(&a.prefs, system, skin), a.worn.pictures(&a.prefs, system, &resolved))
+        (resolved, appearance_now(&a.prefs, system, &a.worn, own::now(a.store.dir())), dark(&a.prefs, system, skin), a.worn.pictures(&a.prefs, system, &resolved))
     }) else {
         return;
     };
@@ -2906,6 +2907,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         decor::WM_DECOR => {
             decor::drain();
+            Some(LRESULT(0))
+        }
+        own::WM_OWN => {
+            own::drain();
             Some(LRESULT(0))
         }
         WM_ICON => {

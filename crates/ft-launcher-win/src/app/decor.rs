@@ -107,7 +107,7 @@ pub(crate) fn again() {
         let work = move || {
             let from = Instant::now();
             let Some(made) = make(part, &order, &|| ROUNDS[part as usize].load(Ordering::SeqCst) != round) else { return };
-            log(&format!("theme: the pictures of {} for {part:?} took {} ms", order.pictures.id.as_str(), from.elapsed().as_millis()));
+            log(&format!("theme: the pictures of {} for {part:?} took {} ms", skins::called(&order.pictures.of), from.elapsed().as_millis()));
             MADE.lock().unwrap_or_else(PoisonError::into_inner).push((part, round, order.pictures, made));
             // SAFETY: a post by value to a window of this process; one that fails is made up for by the next message.
             let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_DECOR, WPARAM(0), LPARAM(0)) };
@@ -139,7 +139,7 @@ pub(super) fn drain() {
         match made {
             Made::Small(two) => STATE.with(|s| s.borrow_mut().small = Some(*two)),
             Made::Centre(one) => STATE.with(|s| s.borrow_mut().centre = Some(*one)),
-            Made::Not(why) => gone |= skins::not_drawn(&pictures.id, &why),
+            Made::Not(why) => gone |= skins::not_drawn(&pictures.of, &why),
         }
     }
     show();
@@ -213,7 +213,7 @@ mod tests {
     use ft_prefs_core::glass::Surface;
     use ft_prefs_core::palette::{Palette, System};
     use ft_prefs_core::prefs::{Prefs, ThemeMode};
-    use ft_prefs_core::skin::{Colours, Skin, SkinId};
+    use ft_prefs_core::skin::{Colours, Skin, SkinChoice};
     use std::path::PathBuf;
 
     /// Two by one pixels, black and white.
@@ -227,7 +227,7 @@ mod tests {
         let system = System { dark: false, high_contrast: None, transparency: true };
         let palette = Palette::resolve_in(ThemeMode::Light, Prefs::default().accent, system, Some(&Skin { light: side, dark: side }));
         let veil = Surface::of(&palette).and_then(|s| s.veil).unwrap();
-        Order { pictures: Pictures { id: SkinId::new("a").unwrap(), dir, images, character, veil }, scale: 100 }
+        Order { pictures: Pictures { of: SkinChoice::Own, dir, images, character, veil }, scale: 100 }
     }
 
     /// REQ-444: a window without a picture of its own has the theme's background, and each what else there is.

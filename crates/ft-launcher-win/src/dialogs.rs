@@ -219,15 +219,20 @@ pub fn track_menu_entries(owner: HWND, entries: &[MenuEntry], at: POINT) -> Menu
 
 /// The system file or folder dialog, owned by the launcher window.
 pub fn pick_path(owner: HWND, folder: bool) -> Option<String> {
-    pick(owner, folder, if folder { tr!("添加文件夹", "Add Folder") } else { tr!("添加文件", "Add Files") })
+    pick(owner, folder, None, if folder { tr!("添加文件夹", "Add Folder") } else { tr!("添加文件", "Add Files") })
 }
 
 /// [`pick_path`] for a folder that something goes to; `title` says what.
 pub fn pick_folder(owner: HWND, title: &str) -> Option<String> {
-    pick(owner, true, title)
+    pick(owner, true, None, title)
 }
 
-fn pick(owner: HWND, folder: bool, title: &str) -> Option<String> {
+/// One file, `shows` as in [`pick_files`].
+pub fn pick_file(owner: HWND, title: &str, shows: (&str, &str)) -> Option<String> {
+    pick(owner, false, Some(shows), title)
+}
+
+fn pick(owner: HWND, folder: bool, shows: Option<(&str, &str)>, title: &str) -> Option<String> {
     let _modal = Modal::enter();
     // SAFETY: COM calls on a dialog created here; the returned string is freed by `take_co_string`.
     unsafe {
@@ -237,11 +242,22 @@ fn pick(owner: HWND, folder: bool, title: &str) -> Option<String> {
         o |= if folder { FOS_PICKFOLDERS } else { FOS_FILEMUSTEXIST };
         d.SetOptions(o).ok()?;
         let _ = d.SetTitle(&HSTRING::from(title));
+        if let Some(shows) = shows {
+            show_at_first(&d, shows);
+        }
         d.Show(Some(owner)).ok()?;
         let item = d.GetResult().ok()?;
         let path = take_co_string(item.GetDisplayName(SIGDN_FILESYSPATH).ok()?);
         (!path.is_empty()).then_some(path)
     }
+}
+
+/// The files the dialog lists at first, by the name of their kind and their patterns; every file is one choice away.
+fn show_at_first(d: &IFileOpenDialog, (name, patterns): (&str, &str)) {
+    let (name, patterns) = (HSTRING::from(name), HSTRING::from(patterns));
+    let all = COMDLG_FILTERSPEC { pszName: ft_common::wtr!("所有文件", "All Files"), pszSpec: w!("*.*") };
+    // SAFETY: a COM call on a live dialog; the strings outlive it.
+    let _ = unsafe { d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(patterns.as_ptr()) }, all]) };
 }
 
 /// The items a multiple pick gave, as the system dialog hands them out (04-preferences' REQ-426): how many, and each
@@ -308,10 +324,8 @@ pub fn pick_files(owner: HWND, title: &str, shows: Option<(&str, &str)>) -> Pick
             let o = d.GetOptions().ok()? | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT;
             d.SetOptions(o).ok()?;
             let _ = d.SetTitle(&HSTRING::from(title));
-            if let Some((name, patterns)) = shows {
-                let (name, patterns) = (HSTRING::from(name), HSTRING::from(patterns));
-                let all = COMDLG_FILTERSPEC { pszName: ft_common::wtr!("所有文件", "All Files"), pszSpec: w!("*.*") };
-                let _ = d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(patterns.as_ptr()) }, all]);
+            if let Some(shows) = shows {
+                show_at_first(&d, shows);
             }
             d.Show(Some(owner)).ok()?;
             d.GetResults().ok()

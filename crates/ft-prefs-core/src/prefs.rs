@@ -43,6 +43,8 @@ pub struct Prefs {
     pub own_accent: bool,
     /// 外观主题 (REQ-443).
     pub skin: SkinChoice,
+    /// 显示人物: the character of an 外观主题 is drawn (REQ-445).
+    pub show_character: bool,
     /// 全屏免打扰 (REQ-420).
     pub fullscreen_dnd: bool,
     /// 不呼出名单 (REQ-422).
@@ -119,6 +121,7 @@ impl Default for Prefs {
             accent: Accent::Preset(Preset::Blue),
             own_accent: false,
             skin: SkinChoice::Default,
+            show_character: true,
             fullscreen_dnd: true,
             no_summon: NoSummonList::default(),
             command_hotkeys: CommandHotkeys::default(),
@@ -462,6 +465,7 @@ struct Raw {
     #[serde(skip_serializing_if = "Option::is_none")]
     own_accent: Option<bool>,
     skin: RawSkin,
+    show_character: bool,
     fullscreen_dnd: bool,
     no_summon: Vec<String>,
     command_hotkeys: Vec<RawCommandHotkey>,
@@ -486,6 +490,7 @@ enum RawAccent {
 enum RawSkin {
     Default,
     Installed(String),
+    Own,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -507,7 +512,9 @@ impl From<&Prefs> for Raw {
             skin: match &p.skin {
                 SkinChoice::Default => RawSkin::Default,
                 SkinChoice::Installed(id) => RawSkin::Installed(id.as_str().to_owned()),
+                SkinChoice::Own => RawSkin::Own,
             },
+            show_character: p.show_character,
             fullscreen_dnd: p.fullscreen_dnd,
             no_summon: p.no_summon.iter().map(|n| n.as_str().to_owned()).collect(),
             command_hotkeys: p.command_hotkeys.iter().map(|c| RawCommandHotkey { hotkey: c.hotkey, target: c.target.key().as_str().to_owned() }).collect(),
@@ -574,6 +581,7 @@ pub fn decode(text: &str) -> Result<Prefs, Refused> {
     };
     let skin = match &raw.skin {
         RawSkin::Default => SkinChoice::Default,
+        RawSkin::Own => SkinChoice::Own,
         RawSkin::Installed(id) => SkinChoice::Installed(SkinId::new(id).ok_or(Refused::Invalid(Field::Skin))?),
     };
     let names = raw
@@ -602,6 +610,7 @@ pub fn decode(text: &str) -> Result<Prefs, Refused> {
         accent,
         own_accent: raw.own_accent.unwrap_or(accent != Prefs::default().accent),
         skin,
+        show_character: raw.show_character,
         fullscreen_dnd: raw.fullscreen_dnd,
         no_summon: NoSummonList::new(names),
         command_hotkeys: CommandHotkeys::new(commands).map_err(|_| Refused::Invalid(Field::CommandHotkeysFull))?,
@@ -634,6 +643,7 @@ pub(crate) mod tests {
             accent: Accent::Custom(Rgb(0x3A, 0x7B, 0xD5)),
             own_accent: true,
             skin: SkinChoice::Installed(SkinId::new("sakura").unwrap()),
+            show_character: false,
             fullscreen_dnd: false,
             no_summon: NoSummonList::new(["Game.exe", "obs64.exe"].map(|n| ProgramName::new(n).unwrap())),
             command_hotkeys: CommandHotkeys::new(vec![command(CTRL_ALT_L, "action|lock"), command(bare_k, "item|C:\\TOOLS\\A.EXE")]).unwrap(),
@@ -724,6 +734,8 @@ pub(crate) mod tests {
         // 外观主题, and whether the accent was chosen: a file from before the two says it by the accent.
         assert_eq!(decode(&with_data(r#"{ "skin": "default" }"#)).map(|p| p.skin), Ok(SkinChoice::Default));
         assert_eq!(decode(&with_data(r#"{ "skin": { "installed": "sakura" } }"#)).map(|p| p.skin), Ok(p.skin.clone()));
+        assert_eq!(decode(&with_data(r#"{ "skin": "own" }"#)).map(|p| (p.skin, p.show_character)), Ok((SkinChoice::Own, true)));
+        assert_eq!(decode(&encode(&Prefs { skin: SkinChoice::Own, ..Prefs::default() })).map(|p| p.skin), Ok(SkinChoice::Own));
         for bad in ["", "..", "a/b", "Sakura"] {
             assert_eq!(decode(&with_data(&format!(r#"{{ "skin": {{ "installed": "{bad}" }} }}"#))), Err(Refused::Invalid(Field::Skin)), "{bad}");
         }

@@ -59,7 +59,7 @@ impl Picture {
             Fit::High(th) => of(th, h),
             Fit::Within(tw, th) => of(tw, w).min(of(th, h)),
         };
-        let whole = Picture::of_bgra(whole);
+        let whole = Picture::from_straight(whole);
         let whole = if scale < 1.0 {
             let to = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
             whole.shrunk(to(w), to(h))?
@@ -77,7 +77,7 @@ impl Picture {
         whole.veiled((left, w, h), veil, solid)
     }
 
-    fn of_bgra(pixels: RgbaImage) -> Picture {
+    pub(crate) fn from_straight(pixels: RgbaImage) -> Picture {
         Picture(std::sync::Arc::new(gpui::RenderImage::new(vec![Frame::new(pixels)])))
     }
 
@@ -101,7 +101,7 @@ impl Picture {
                 }
             }
         }
-        Some(Picture::of_bgra(RgbaImage::from_raw(width, height, out)?))
+        Some(Picture::from_straight(RgbaImage::from_raw(width, height, out)?))
     }
 }
 
@@ -333,7 +333,7 @@ mod tests {
     /// REQ-445: in its corner over the bar, inside the results, always as large; and only where 400 units are left.
     #[test]
     fn a_character_stands_in_its_corner() {
-        let picture = Picture::of_bgra(RgbaImage::new(70, 100));
+        let picture = Picture::from_straight(RgbaImage::new(70, 100));
         let of = |corner, height| Figure { picture: picture.clone(), corner, height };
         let results = at(0.0, 48.0, 640.0, 360.0);
         assert_eq!(standing(results, &of(Corner::Right, 50), 360.0), Some(at(514.0, 228.0, 126.0, 180.0)));
