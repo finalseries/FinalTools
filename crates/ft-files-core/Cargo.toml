@@ -1,0 +1,12 @@
+[package]
+name = "ft-files-core"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "File search with no operating-system calls: packed names, matching, ranking, readings, the folder table and the memory tiers."
+
+[dependencies]
+ft-common = { path = "../ft-common", version = "0.0.0" }
+unicode-general-category = "1.1"
