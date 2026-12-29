@@ -112,7 +112,7 @@ itself too. The messages about the process, `done` after each of the host's, and
 | `connect` | Show the person where that service is connected. As `reveal`: once for each `event`, while handling it. No answer | |
 | `picture { picture }` | An encoded image (PNG, JPEG, GIF, BMP, WebP; the host decodes) to show as a `picture` component | The image |
 | `notify { text, level }` | One line, up to 256 characters, shown outside the panel | |
-| `gauges { gauges }` | What the plug-in shows at the end of the input row, replacing what it showed before; none takes it away. Up to 5, each `{ icon, rings, text, badge, glow, card }` (below). With a panel open or not. Only to a host whose `hello` said `gauges` | The icons, one after another |
+| `gauges { gauges }` | What the plug-in shows at the end of the input row, replacing what it showed before; none takes it away. Up to 5, each `{ icon, rings, text, badge, glow, card, halo, others }` (below). With a panel open or not. Only to a host whose `hello` said `gauges` | The icons, one after another |
 | `strip { strip }` | What the plug-in shows over the input window (below), replacing what it showed before; none takes it away. With a panel open or not. Only to a host whose `hello` said `strip` | Its picture(s), or empty |
 | `front` | The plug-in's own window in the panel was pressed while another program was in front: the input window comes to the front and has the keyboard. Passed over when the panel is no such window. Only to a host whose `hello` said `hosted` | |
 | `close` | The plug-in is done; the host closes the panel and ends it | |
@@ -171,7 +171,10 @@ says that something of it is over soon: `{ step, left, of, look }`, `step` 1 to 
 first asked to be seen; and `look`, `stripes` (the default, and what an unknown one is taken for), `crumble`, `dust`, `count` or `fuse`. What a ring counts is the plug-in's to say in the text.
 `card`, which a FinalTools from before it leaves for the `text`, says it one thing under another: `title`; `subtitle`, whose it is; up to 4 `lines`, each
 `{ left, right, ring, note }`, a limit, how much of it is left, the same as a bar when there is a `ring`, and when it starts anew; and `foot`. Each up to 64
-characters on one line. Where they stand: `panel.md`, section 5.
+characters on one line. `halo`, left out for none, asks for it to be seen though nothing of it is over: light in the colour of a level, `info` being
+blue, where there is no `glow`. `others`, up to 24 and only with a `card`, are more with the same icon, the nearest first, which stand over it while the
+pointer is on it, each `{ title, note, rings, badge, glow, halo }`; so an account that needs no place of its own in the row is still a movement away. Only a
+host whose `hello` said `stacks` shows `others` and `halo`. Where they stand: `panel.md`, section 5.
 
 **A strip** is one line for something that goes on beside what the person types, such as the music that plays
 (`ft_plugin_core::strip`). `picture` is how many bytes the payload has (up to 1 MiB; 0, and the plug-in's icon stands there); `title`;
@@ -356,7 +359,10 @@ the one number that counts, in the ring's red at `error`; `label`, what the numb
 then takes no room. A line that is too long is cut off, so a plug-in breaks a long one itself. `strong` is for the one
 button the card is about, and `glow` says that what it offers is over soon, as on a gauge.
 `pale` (default off) draws the rings faint: what is known is old. No ring at all leaves the empty ways. A dial that has the
-same `id` in the same component of the next tree turns its rings from the old number to the new one. `stays` on the component (default off)
+same `id` in the same component of the next tree turns its rings from the old number to the new one. `halo` on a dial is a gauge's, around its card, and gives the `foot` its colour.
+`rest` on the component, up to 24 dials with no buttons, are small cards under the others for those there are too many of: rings, `value` with `unit`,
+`title` over that and the first line of `note` beside it, in the halo's colour. A press on one is `row_clicked`, with the component as the list, for the plug-in to say more
+about it, as by making it one of the large ones. Only for a host whose `hello` said `stacks`; one from before it shows none of them. `stays` on the component (default off)
 is for a tree about one of the dials before it, such as a question: the panel keeps the height it had, and the cards fill it.
 
 `arrows` is for the one choice a person makes again and again as they type, such as whom a question goes to. The first enabled

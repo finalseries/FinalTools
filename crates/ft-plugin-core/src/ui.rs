@@ -56,6 +56,8 @@ pub const MAX_COLUMNS: u8 = 8;
 pub const MAX_SPOTS: usize = 32;
 /// Dials side by side.
 pub const MAX_DIALS: usize = 5;
+/// Small ones under them.
+pub const MAX_SMALL_DIALS: usize = 24;
 /// Lines at the foot of a dial.
 pub const MAX_DIAL_LINES: usize = 3;
 /// Buttons of one dial.
@@ -208,8 +210,13 @@ pub enum Kind {
     /// Three or more stand; one or two lie, the rings beside the words. A press on one of its buttons is
     /// [`Event::RowButton`], with the dial as the row. `stays`: this is about one of the dials of the tree before, and the
     /// panel stays as high as it was for that one, which the cards fill (the first that say so, where several do).
+    /// `rest`: small cards under them, four side by side, for those there are too many of. The ones above are then less high
+    /// and always stand. A small one shows its rings, `title`, and under it `value` with `unit` and the first line of `note`; a press on it is
+    /// [`Event::RowClicked`], and it has no buttons. Only to a host whose `Hello` said `stacks`.
     Dials {
         dials: Vec<Dial>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rest: Vec<Dial>,
         #[serde(default, skip_serializing_if = "is_false")]
         stays: bool,
     },
@@ -365,6 +372,10 @@ pub struct Dial {
     /// What it shows is being asked for again, or old: its rings and its number are paler.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pale: bool,
+    /// The card asks to be seen, with light in this colour around it: `info` is blue. Its foot, or the note of a small one, has
+    /// the colour too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halo: Option<Level>,
 }
 
 /// Something and how much of it, at the two ends of a line.
@@ -598,6 +609,7 @@ pub enum Event {
     Slid { id: String, value: i32, done: bool },
     /// Files dropped on a drop zone. Each gets a [`FileId`] the plug-in reads it through; the host keeps the paths.
     Dropped { id: String, files: Vec<DroppedFile> },
+    /// A row of a list, or a small card of dials.
     RowClicked { list: String, row: String },
     /// A button of a list's row, or of a dial.
     RowButton { list: String, row: String, button: String },
@@ -679,7 +691,7 @@ pub enum Fault {
     Window(String),
     /// More spots than [`MAX_SPOTS`], or one that has no size or is not wholly on its picture.
     Spots(String),
-    /// No dials or more than [`MAX_DIALS`]; one with more rings, lines or buttons than it may have, a ring over 100, or a
+    /// No dials or more than [`MAX_DIALS`]; more than [`MAX_SMALL_DIALS`] small ones, or one with a button; one with more rings, lines or buttons than it may have, a ring over 100, or a
     /// button with a glow that does not fit ([`Glow::fits`]).
     Dials(String),
     /// A text area of no lines or more than [`MAX_LINES`].
@@ -783,6 +795,11 @@ impl Tree {
     /// Whether dials `id` are there and `dial` of them has `button`, enabled.
     pub fn dial_has(&self, id: &str, dial: &str, button: &str) -> bool {
         matches!(self.find(id).map(|n| &n.kind), Some(Kind::Dials { dials, .. }) if dials.iter().any(|d| d.id == dial && d.buttons.iter().any(|b| b.id == button && b.enabled)))
+    }
+
+    /// Whether dials `id` are there with the small card `dial`.
+    pub fn small_dial(&self, id: &str, dial: &str) -> bool {
+        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Dials { rest, .. }) if rest.iter().any(|d| d.id == dial))
     }
 
     /// Whether picture `id` is there and has `spot`.
@@ -1036,9 +1053,9 @@ impl Node {
                     return Err(Fault::Gallery(self.id.clone()));
                 }
             }
-            Kind::Dials { dials, .. } => {
-                unique(dials.iter().map(|d| d.id.as_str()))?;
-                for d in dials {
+            Kind::Dials { dials, rest, .. } => {
+                unique(dials.iter().chain(rest).map(|d| d.id.as_str()))?;
+                for d in dials.iter().chain(rest) {
                     unique(d.buttons.iter().map(|b| b.id.as_str()))?;
                     let lines = d.lines.iter().flat_map(|l| [&l.left, &l.right]);
                     let texts = [&d.title, &d.subtitle, &d.value, &d.unit, &d.label, &d.note, &d.foot].into_iter().chain(lines);
@@ -1047,7 +1064,8 @@ impl Node {
                 let fits = |d: &Dial| {
                     d.rings.len() <= MAX_RINGS && d.rings.iter().all(|r| r.fits()) && d.lines.len() <= MAX_DIAL_LINES && d.buttons.len() <= MAX_DIAL_BUTTONS && d.buttons.iter().all(|b| b.glow.is_none_or(|g| g.fits()))
                 };
-                if !(1..=MAX_DIALS).contains(&dials.len()) || !dials.iter().all(fits) {
+                let small = rest.len() <= MAX_SMALL_DIALS && rest.iter().all(|d| d.buttons.is_empty());
+                if !(1..=MAX_DIALS).contains(&dials.len()) || !small || !dials.iter().chain(rest).all(fits) {
                     return Err(Fault::Dials(self.id.clone()));
                 }
             }
@@ -1354,7 +1372,7 @@ mod tests {
         let glow = |step| Some(Glow { step, left: 1, of: 72, look: GlowLook::Dust });
         let ring = Ring { value: 100, ..Ring::default() };
         let dial = |id: &str| Dial { id: id.into(), rings: vec![ring; MAX_RINGS], title: "x".into(), buttons: vec![button("a", true, glow(MAX_GLOW)), button("b", false, None)], ..Dial::default() };
-        let tree = |dials: Vec<Dial>| Tree { root: node("d", Kind::Dials { dials, stays: false }) };
+        let tree = |dials: Vec<Dial>| Tree { root: node("d", Kind::Dials { dials, rest: vec![], stays: false }) };
         let ids = ["1", "2", "3", "4", "5", "6"];
         let all = |n: usize| tree(ids[..n].iter().map(|id| dial(id)).collect());
         assert_eq!((all(1).check(), all(MAX_DIALS).check()), (Ok(()), Ok(())));
@@ -1377,6 +1395,13 @@ mod tests {
         assert_eq!(tree(vec![Dial { note: "a\tb".into(), ..dial("1") }]).check(), Err(Fault::Text("d".into())));
         let t = all(2);
         assert!(t.dial_has("d", "2", "a"));
+        let small = |id: &str| Dial { buttons: vec![], ..dial(id) };
+        let with = |rest: Vec<Dial>| Tree { root: node("d", Kind::Dials { dials: vec![dial("1")], rest, stays: false }) };
+        let many = |n: usize| with((0..n).map(|k| small(&format!("s{k}"))).collect());
+        assert_eq!((many(MAX_SMALL_DIALS).check(), many(MAX_SMALL_DIALS + 1).check()), (Ok(()), Err(Fault::Dials("d".into()))));
+        assert_eq!(with(vec![dial("2")]).check(), Err(Fault::Dials("d".into())), "a small one has no buttons");
+        assert_eq!(with(vec![small("1")]).check(), Err(Fault::Duplicate("1".into())));
+        assert!(many(1).small_dial("d", "s0") && !many(1).small_dial("d", "1") && !many(1).small_dial("e", "s0"));
         for (id, of, button) in [("d", "2", "b"), ("d", "2", "c"), ("d", "3", "a"), ("e", "2", "a")] {
             assert!(!t.dial_has(id, of, button), "{id} {of} {button}");
         }

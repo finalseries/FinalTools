@@ -562,6 +562,7 @@ pub struct InputWindow {
     frames: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     /// The next picture of what glows is on its way.
     glowing: bool,
+    fronts: gauge::Fronts,
     /// The plug-in panel's state, kept by component id across trees; empty while no panel is open.
     pub(crate) panel: Panel,
     /// The tree drawn last, for the keys; `None` while no panel is open.
@@ -723,7 +724,7 @@ impl InputWindow {
         });
         let panel = Panel::new(field.focus_handle(cx), cx);
         let host: Rc<dyn InputHost> = Rc::new(Heard { host, shared: shared.clone() });
-        InputWindow { host, shared, field, logo: None, chip: false, pins: false, cells: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), glowing: false, panel, panel_tree: None, panel_kept: false, entered: false, cards: cards::Cards::default(), laid: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, pins: false, cells: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), glowing: false, fronts: gauge::Fronts::default(), panel, panel_tree: None, panel_kept: false, entered: false, cards: cards::Cards::default(), laid: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -1438,7 +1439,7 @@ impl Render for InputWindow {
             (None, Some(says), _) => Some(bar::hint(&t, "", &says, None, spare.max(0.0))),
             (None, None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref(), widest.min(spare).max(0.0))),
         };
-        let moving = gauges.iter().filter_map(|g| glow::pace(g.glow, scene.still)).chain(scene.panel.as_ref().and_then(|p| glows(&p.tree.root, scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.sound_pace(scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.talk_pace(scene.still)));
+        let moving = gauges.iter().filter_map(|g| glow::pace(g.glow, scene.still).or(glow::halo_pace(g.halo, scene.still))).chain(scene.panel.as_ref().and_then(|p| glows(&p.tree.root, scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.sound_pace(scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.talk_pace(scene.still)));
         // Its words go in time also where the window has no effect for them.
         let done = match &scene.footer.renewal {
             Some(footer::Renewal::Done { at, .. }) => Some(*at),
@@ -1460,9 +1461,22 @@ impl Render for InputWindow {
                     .cursor_pointer()
                     .on_click(move |_, _, _| host.event(InputEvent::StickersClicked))
             });
+            let now = std::time::Instant::now();
+            if !gauges.is_empty() {
+                self.fronts.see(gauges, now);
+            }
             let drawn = gauges.iter().enumerate().map(|(k, g)| {
                 let (host, plugin) = (self.host.clone(), g.plugin.clone());
-                gauge::draw(g, &t, scale, scene.still)
+                let comes = self.fronts.comes(k, now).filter(|_| !scene.still);
+                if comes.is_some() {
+                    window.request_animation_frame();
+                }
+                let gauge = match comes {
+                    Some((gauge::Came::All, there)) => gauge::coming(gauge::draw(g, &t, scale, scene.still, 1.0), there),
+                    Some((gauge::Came::Badge, there)) => gauge::draw(g, &t, scale, scene.still, there),
+                    None => gauge::draw(g, &t, scale, scene.still, 1.0),
+                };
+                gauge
                     .id(("ft-gauge", k))
                     .debug_selector(move || format!("ft-gauge-{k}"))
                     .occlude()
@@ -2225,7 +2239,7 @@ mod tests {
         let host = PanelHost::open(Tree { root: Node { id: "t".into(), kind: Kind::Divider } });
         let gauge = |k: usize| {
             let rings = [100, 38, 0].map(|value| Ring { value, level: Level::Warning, mark: Some(41) })[..k.min(2)].to_vec();
-            Gauge { plugin: format!("p{k}"), icon: None, rings, text: "每周剩 25%，周三重置".repeat(k), badge: "甲".repeat(k % 3), glow: (k > 0).then(|| Glow { step: k.min(3) as u8, left: 24, of: 72, look: LOOKS[k] }), card: None }
+            Gauge { plugin: format!("p{k}"), rings, text: "每周剩 25%，周三重置".repeat(k), badge: "甲".repeat(k % 3), halo: (k == 0).then_some(Level::Info), glow: (k > 0).then(|| Glow { step: k.min(3) as u8, left: 24, of: 72, look: LOOKS[k] }), ..Gauge::default() }
         };
         *host.gauges.borrow_mut() = (0..5).map(gauge).collect();
         let (shared, _, window) = window(cx, host.clone());
@@ -2289,7 +2303,7 @@ mod tests {
     fn the_stickers_pin_stands_before_the_gauges(cx: &mut TestAppContext) {
         let host = PanelHost::open(Tree { root: Node { id: "t".into(), kind: Kind::Divider } });
         *host.tree.borrow_mut() = None;
-        let gauge = |k: usize| Gauge { plugin: format!("p{k}"), icon: None, rings: vec![], text: "说明".into(), badge: String::new(), glow: None, card: (k == 1).then(Default::default) };
+        let gauge = |k: usize| Gauge { plugin: format!("p{k}"), text: "说明".into(), card: (k == 1).then(Default::default), ..Gauge::default() };
         *host.gauges.borrow_mut() = (0..2).map(gauge).collect();
         let (_, _, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
@@ -2980,7 +2994,7 @@ mod tests {
         let dial = |id: &str, buttons| pui::Dial { id: id.into(), rings: vec![Ring { value: 40, level: Level::Warning, mark: Some(60) }], title: "x".into(), value: "40".into(), buttons, ..pui::Dial::default() };
         let tree = |n: usize| {
             let dials = [dial("a", vec![button("use", true, glow(3, GlowLook::Stripes))]), dial("b", vec![button("use", false, glow(2, GlowLook::Dust))]), dial("c", vec![button("no", true, glow(1, GlowLook::Fuse)), button("use", true, None)])];
-            Tree { root: node("d", Kind::Dials { dials: dials[..n].to_vec(), stays: false }) }
+            Tree { root: node("d", Kind::Dials { dials: dials[..n].to_vec(), rest: vec![], stays: false }) }
         };
         let press = |dial: &str, button: &str| PanelEvent::Component(pui::Event::RowButton { list: "d".into(), row: dial.into(), button: button.into() });
         let host = PanelHost::open(tree(3));
@@ -3008,6 +3022,26 @@ mod tests {
         assert!(a.size == b.size && a.size.width > a.size.height, "{a:?}");
     }
 
+    /// Small cards stand under the others, four side by side, and each is pressed with the pointer, and with Tab and Enter.
+    #[gpui::test]
+    fn small_dials_are_pressed(cx: &mut TestAppContext) {
+        use ft_plugin_core::protocol::{Level, Ring};
+        let dial = |id: &str| pui::Dial { id: id.into(), rings: vec![Ring { value: 40, ..Ring::default() }], title: "很长的名字".repeat(4), value: "40".into(), unit: "%".into(), note: "9 小时后重置，还剩很多".into(), halo: Some(Level::Info), ..pui::Dial::default() };
+        let of = |ids: &[&str]| ids.iter().map(|id| dial(id)).collect::<Vec<_>>();
+        let host = PanelHost::open(Tree { root: node("d", Kind::Dials { dials: of(&["a", "b", "c"]), rest: of(&["p", "q", "r", "s", "t"]), stays: false }) });
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let drawn = |id: &str, cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap();
+        let [a, p, s, t] = ["d/a", "d/p", "d/s", "d/t"].map(|id| drawn(id, cx));
+        assert!(a.bottom() < p.top() && p.top() == s.top() && p.right() < s.left() && t.top() > p.bottom() && t.left() == p.left(), "{a:?} {p:?} {s:?} {t:?}");
+        let press = |row: &str| PanelEvent::Component(pui::Event::RowClicked { list: "d".into(), row: row.into() });
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(s.center(), Modifiers::none());
+        assert_eq!(host.told(), [press("s")]);
+        cx.simulate_keystrokes(window, "tab enter");
+        assert_eq!(host.told(), [press("t")]);
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(a.center(), Modifiers::none());
+        assert_eq!(host.told(), [], "a large one is no button");
+    }
+
     /// What is too long is cut off: a line's right part, and two buttons side by side on each of two cards.
     #[gpui::test]
     fn what_is_on_a_dial_stays_on_it(cx: &mut TestAppContext) {
@@ -3016,7 +3050,7 @@ mod tests {
         let button = |id: &str| pui::DialButton { id: id.into(), label: long.clone(), enabled: true, strong: false, glow: Some(Glow { step: 3, left: 9, of: 72, look: GlowLook::Stripes }) };
         let dial = |id: &str| pui::Dial { id: id.into(), title: "x".into(), lines: vec![pui::DialLine { left: "左".into(), right: long.clone(), level: Default::default() }], buttons: vec![button("a"), button("b")], ..pui::Dial::default() };
         for n in 1..=3 {
-            let host = PanelHost::open(Tree { root: node("d", Kind::Dials { dials: ["p", "q", "r"][..n].iter().map(|id| dial(id)).collect(), stays: false }) });
+            let host = PanelHost::open(Tree { root: node("d", Kind::Dials { dials: ["p", "q", "r"][..n].iter().map(|id| dial(id)).collect(), rest: vec![], stays: false }) });
             let (_shared, view, window) = panel_window(cx, host);
             let drawn = |id: &str, cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap();
             let card = drawn("d/p", cx);
@@ -3034,7 +3068,7 @@ mod tests {
     /// A card that is about one of those before it has the height they had.
     #[gpui::test]
     fn a_card_that_stays_fills_the_height_there_was(cx: &mut TestAppContext) {
-        let tree = |stays| Tree { root: node("d", Kind::Dials { dials: vec![pui::Dial { id: "a".into(), title: "x".into(), ..pui::Dial::default() }], stays }) };
+        let tree = |stays| Tree { root: node("d", Kind::Dials { dials: vec![pui::Dial { id: "a".into(), title: "x".into(), ..pui::Dial::default() }], rest: vec![], stays }) };
         let host = PanelHost::open(tree(false));
         host.least.set(330.0);
         let (_shared, view, window) = panel_window(cx, host.clone());
@@ -3048,7 +3082,7 @@ mod tests {
         // Two of them have what is left once.
         host.least.set(500.0);
         let Kind::Dials { dials, .. } = tree(true).root.kind else { unreachable!() };
-        let two = ["d", "e"].map(|id| node(id, Kind::Dials { dials: dials.clone(), stays: true }));
+        let two = ["d", "e"].map(|id| node(id, Kind::Dials { dials: dials.clone(), rest: vec![], stays: true }));
         *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("c", Kind::Column { children: two.to_vec() }) }));
         redraw(cx, &view, window);
         let other = f32::from(view.read_with(cx, |v, _| v.panel.drawn("e/a")).unwrap().size.height);
@@ -3059,7 +3093,7 @@ mod tests {
     #[gpui::test]
     fn what_is_in_a_window_on_its_way_is_laid_out_once(cx: &mut TestAppContext) {
         let button = Node { id: "b".into(), kind: Kind::Progress { value: Some(0.5) } };
-        let host = PanelHost::open(Tree { root: node("c", Kind::Column { children: vec![button.clone(), Node { id: "d".into(), kind: Kind::Dials { dials: vec![pui::Dial { id: "a".into(), title: "x".into(), ..pui::Dial::default() }], stays: false } }] }) });
+        let host = PanelHost::open(Tree { root: node("c", Kind::Column { children: vec![button.clone(), Node { id: "d".into(), kind: Kind::Dials { dials: vec![pui::Dial { id: "a".into(), title: "x".into(), ..pui::Dial::default() }], rest: vec![], stays: false } }] }) });
         let (_shared, view, window) = panel_window(cx, host.clone());
         let size_to = |w: f32, h: f32, cx: &mut TestAppContext| {
             gpui::VisualTestContext::from_window(window, cx).simulate_resize(size(px(w), px(h)));
@@ -3084,7 +3118,7 @@ mod tests {
     fn a_gauge_with_a_card_is_told_while_the_pointer_is_on_it(cx: &mut TestAppContext) {
         let host = PanelHost::open(Tree { root: node("t", Kind::Divider) });
         *host.tree.borrow_mut() = None;
-        let gauge = |k: usize| Gauge { plugin: format!("p{k}"), icon: None, rings: vec![], text: "说明".into(), badge: String::new(), glow: None, card: (k == 1).then(Default::default) };
+        let gauge = |k: usize| Gauge { plugin: format!("p{k}"), text: "说明".into(), card: (k == 1).then(Default::default), ..Gauge::default() };
         *host.gauges.borrow_mut() = (0..2).map(gauge).collect();
         let (_, _, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
@@ -3110,7 +3144,7 @@ mod tests {
     #[gpui::test]
     fn a_ring_is_its_component_s(cx: &mut TestAppContext) {
         use ft_plugin_core::protocol::Ring;
-        let dials = |id: &str, names: std::ops::Range<usize>, value| node(id, Kind::Dials { dials: names.map(|k| pui::Dial { id: k.to_string(), title: "x".into(), rings: vec![Ring { value, ..Ring::default() }; 2], ..pui::Dial::default() }).collect(), stays: false });
+        let dials = |id: &str, names: std::ops::Range<usize>, value| node(id, Kind::Dials { dials: names.map(|k| pui::Dial { id: k.to_string(), title: "x".into(), rings: vec![Ring { value, ..Ring::default() }; 2], ..pui::Dial::default() }).collect(), rest: vec![], stays: false });
         let tree = |children| Some(Rc::new(Tree { root: node("root", Kind::Column { children }) }));
         let host = PanelHost::open(Tree { root: node("none", Kind::Divider) });
         *host.tree.borrow_mut() = tree((0..7).map(|k| dials(&format!("d{k}"), 0..5, 10 * k as u8)).collect());
