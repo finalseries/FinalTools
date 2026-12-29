@@ -4,7 +4,7 @@ use super::{
     encode::{decoded, heard, pictures, probe, put_in_order, there, Error, Film, Writer},
     files,
     grab::{Look, Screen},
-    hear::{unknown, Ear, Found, Microphones, State as Hearing},
+    hear::{unknown, Ear, Found, Microphones, Peaks, State as Hearing},
     job::{now, Job, Order, Plan, Stage, View},
     mouse::{note, Heard, On},
     Ears, Open, Recording, Strip,
@@ -357,7 +357,7 @@ fn nothing_is_as_loud_as_it_was_before_it_was_off() {
     let ear = Ear::of_test(Source::Microphone);
     let hear = |at| {
         ear.hear(at, &[[0.5; 2]; 480], false);
-        ear.peaks().0
+        ear.peaks().film
     };
     assert_eq!(hear(SECOND), 0.5);
     ear.want(false);
@@ -799,7 +799,8 @@ fn a_source_is_as_loud_as_it_was_set() {
             ear.take(sample(at), &mut out);
             at += SECOND / 100;
         }
-        (out[240], ear.peaks())
+        let Peaks { film, raw, .. } = ear.peaks();
+        (out[240], (film, raw))
     };
     let near = |(frame, (film, raw)): ([f32; 2], (f32, f32)), want: f32, gave: f32| {
         let same = |a: f32, b: f32| (a - b).abs() < 0.001;
@@ -1029,7 +1030,8 @@ fn another_microphone_has_to_be_heard_itself() {
     loud(&ears);
     ears.flip(Source::Microphone);
     ears.flip(Source::Microphone);
-    assert_eq!(ears.microphone.peaks(), (0., 0.));
+    let left = ears.microphone.peaks();
+    assert_eq!((left.film, left.raw), (0., 0.));
 }
 
 /// SC-EDGE-1117: only if it is not there.

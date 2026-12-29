@@ -48,23 +48,29 @@ pub enum State {
     Deaf(Deaf),
 }
 
+/// The loudest since it was last asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Peaks {
+    /// As the film gets it.
+    pub film: f32,
+    /// As the device gave it.
+    pub raw: f32,
+    /// Which of the devices it had one after the other that was.
+    pub opened: u32,
+}
+
 struct Shared {
     source: Source,
     wanted: AtomicBool,
     state: Mutex<State>,
     line: Mutex<Line>,
-    /// The loudest since it was last asked for, as the bits of an f32: what the
-    /// film gets, and what the device gave.
-    peak: AtomicU32,
-    raw: AtomicU32,
+    peaks: Mutex<Peaks>,
     /// How many times as loud it gets into the film, as the bits of an f32.
     gain: AtomicU32,
     /// The same for the last sound that was heard.
     used: Mutex<f32>,
     /// The next sound does not go on from that one.
     anew: AtomicBool,
-    /// How many times a device was opened.
-    opened: AtomicU32,
     /// Something was made louder than it is since that was last asked for.
     louder: AtomicBool,
     /// The device it should be. None for the default of Windows.
@@ -88,12 +94,10 @@ impl Ear {
             wanted: AtomicBool::new(state != State::Off),
             state: Mutex::new(state),
             line: Mutex::default(),
-            peak: AtomicU32::new(0),
-            raw: AtomicU32::new(0),
+            peaks: Mutex::default(),
             gain: AtomicU32::new(1f32.to_bits()),
             used: Mutex::new(1.),
             anew: AtomicBool::new(true),
-            opened: AtomicU32::new(0),
             louder: AtomicBool::new(false),
             device: Mutex::default(),
             changed: AtomicBool::new(false),
@@ -175,24 +179,25 @@ impl Ear {
         self.0.louder.swap(false, Ordering::Relaxed)
     }
 
-    /// The loudest since the last call, as the film gets it and as the device
-    /// gave it.
-    pub fn peaks(&self) -> (f32, f32) {
-        let take = |peak: &AtomicU32| f32::from_bits(peak.swap(0, Ordering::Relaxed));
-        (take(&self.0.peak), take(&self.0.raw))
-    }
-
-    /// Which of the devices it had one after the other this is.
-    pub fn opened(&self) -> u32 {
-        self.0.opened.load(Ordering::Acquire)
+    pub fn peaks(&self) -> Peaks {
+        let mut peaks = lock(&self.0.peaks);
+        let opened = peaks.opened;
+        let none = Peaks {
+            opened,
+            ..Peaks::default()
+        };
+        std::mem::replace(&mut *peaks, none)
     }
 
     /// Nothing of what was heard before is of this device.
     pub fn open(&self, instead: bool) {
         self.0.instead.store(instead, Ordering::Relaxed);
         self.0.anew.store(true, Ordering::Release);
-        self.peaks();
-        self.0.opened.fetch_add(1, Ordering::AcqRel);
+        let mut peaks = lock(&self.0.peaks);
+        *peaks = Peaks {
+            opened: peaks.opened.wrapping_add(1),
+            ..Peaks::default()
+        };
     }
 
     /// The place up to which all is there. None while there is nothing to wait for.
@@ -228,12 +233,10 @@ impl Ear {
         if from.max(to) > 1. {
             self.0.louder.store(true, Ordering::Relaxed);
         }
-        // For numbers that are not negative the order of the bits is the same.
-        let keep = |peak: &AtomicU32, frames| {
-            peak.fetch_max(loudest(frames).to_bits(), Ordering::Relaxed);
-        };
-        keep(&self.0.raw, frames);
-        keep(&self.0.peak, &made);
+        let (film, raw) = (loudest(&made), loudest(frames));
+        let mut peaks = lock(&self.0.peaks);
+        (peaks.film, peaks.raw) = (peaks.film.max(film), peaks.raw.max(raw));
+        drop(peaks);
         lock(&self.0.line).hear(at, &made, broken);
     }
 

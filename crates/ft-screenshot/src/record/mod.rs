@@ -475,18 +475,16 @@ impl Ears {
 
     /// With each tick, how loud it was since the last one.
     fn measure(&mut self) {
-        let (system, _) = self.system.peaks();
-        // First, for what is heard after it is of this device or a later one.
-        let opened = self.microphone.opened();
-        if std::mem::replace(&mut self.opened, opened) != opened {
+        let system = self.system.peaks();
+        let microphone = self.microphone.peaks();
+        if std::mem::replace(&mut self.opened, microphone.opened) != microphone.opened {
             self.quiet = Quiet::default();
         }
-        let (microphone, raw) = self.microphone.peaks();
-        for (kept, new) in self.peaks.iter_mut().zip([system, microphone]) {
+        for (kept, new) in self.peaks.iter_mut().zip([system.film, microphone.film]) {
             *kept = new.max(*kept * FALL);
         }
         let hears = self.microphone.state() == Hearing::Hears;
-        self.unheard = self.quiet.look(now(), hears.then_some(raw));
+        self.unheard = self.quiet.look(now(), hears.then_some(microphone.raw));
     }
 
     fn levels(&self) -> [u8; 2] {
