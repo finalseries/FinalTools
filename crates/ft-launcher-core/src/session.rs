@@ -1987,7 +1987,7 @@ impl Session {
                     self.files.moved |= was.1 != self.view.selected;
                     if was != (self.view.top, self.view.selected) {
                         // A press made on what was there before opens nothing that came under the pointer since.
-                        self.last_press = None;
+                        self.swallow_release |= self.last_press.take().is_some();
                         out.push(Effect::Redraw);
                     }
                 }

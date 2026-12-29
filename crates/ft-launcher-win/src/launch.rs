@@ -44,7 +44,7 @@ fn open_found(path: &FilePath, how: FileUse) -> LaunchOutcome {
         return open_location(path);
     }
     let Ok(meta) = path.metadata() else { return LaunchOutcome::Failed };
-    if path.to_str().is_some_and(target_missing) {
+    if target_missing(path) {
         return LaunchOutcome::Failed;
     }
     // As with an entry, an executable starts in its own folder.
@@ -55,11 +55,11 @@ fn open_found(path: &FilePath, how: FileUse) -> LaunchOutcome {
 
 /// A file target that is gone, or a shortcut whose target file is gone, fails before the shell is asked, so
 /// the shell neither searches for a replacement nor shows a dialog of its own (REQ-74).
-fn target_missing(file: &str) -> bool {
-    if !Path::new(file).exists() {
+fn target_missing(file: &Path) -> bool {
+    if !file.exists() {
         return true;
     }
-    if Path::new(file).extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+    if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
         if let Some(link) = read_link(file) {
             return !link.target.is_empty() && !Path::new(&link.target).exists();
         }
@@ -84,7 +84,7 @@ fn open(target: &LaunchTarget, elevated: bool) -> LaunchOutcome {
         }
         LaunchTarget::ShellFile { file, working_dir } => {
             let is_address = !Path::new(file).is_absolute() && file.contains(':');
-            if !is_address && target_missing(file) {
+            if !is_address && target_missing(Path::new(file)) {
                 return LaunchOutcome::Failed;
             }
             shell_execute(&HSTRING::from(file), working_dir.as_deref().map(HSTRING::from).as_ref(), elevated)

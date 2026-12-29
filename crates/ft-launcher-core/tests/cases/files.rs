@@ -580,6 +580,27 @@ fn no_menu_for_a_file_that_does_not_show_yet() {
     assert!(!h.ev(Event::RowMenu(1)).is_empty());
 }
 
+/// A press is over when the list is scrolled: its release opens nothing that came under the pointer.
+#[test]
+fn a_click_across_a_scroll() {
+    let mut h = H::new(&[]);
+    let all = names(30);
+    h.type_text("报告");
+    h.found("报告", false, 30, &refs(&all[..9]));
+    h.ev(Event::RowClicked(FEW_FILES));
+    h.found("报告", true, 30, &refs(&all));
+    h.drawn(100);
+    let press = |h: &mut H, made| {
+        let spot = ft_launcher_core::session::Spot::Elsewhere;
+        h.ev(Event::Pressed { spot, double: false, double_click_ms: 500, made })
+    };
+    press(&mut h, 110);
+    h.ev(Event::Scrolled(3));
+    assert!(h.ev(Event::RowClicked(9)).is_empty());
+    press(&mut h, 120);
+    assert_eq!(launched(&h.ev(Event::RowClicked(9))), Some(&opened(&all[9])));
+}
+
 /// Another entry may be one of the files that were found: they are asked for again, and stay until then.
 #[test]
 fn another_entry_leaves_enough_files() {

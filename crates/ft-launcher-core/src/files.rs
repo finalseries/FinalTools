@@ -123,7 +123,7 @@ impl FilesFound {
 /// How many are asked for beside this many entries, each of which may be one of the files (14's REQ-1420). Among the first
 /// there is one more than shows, so that 显示更多文件 stands only where it has something to show.
 pub(crate) fn wanted(all: bool, entries: usize) -> usize {
-    entries.min(MAX_FILES) + if all { MAX_FILES } else { FEW_FILES + 1 }
+    entries + if all { MAX_FILES } else { FEW_FILES + 1 }
 }
 
 /// Files are looked for from two characters on, or for one with a reading (14's REQ-1413).
