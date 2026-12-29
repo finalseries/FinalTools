@@ -13,6 +13,7 @@
 //!   itself: [`TakeReply::paste`] tells the caller whether one may follow (phase 6 sends it).
 //! - **Expiry** (REQ-233, REQ-234): one timer for the earliest expiry, re-armed after every message and on
 //!   [`Engine::clock_changed`]; no periodic wake-up.
+//! - **Removal** (REQ-290, REQ-294): while the store owes cleanup, the same wait also covers its next retry.
 //! - **A taken image and its removal** (REQ-291): before the pixel file of the image that is on the clipboard as
 //!   a delayed format is removed, the clipboard thread renders it, so removing the item does not change the
 //!   clipboard.
@@ -23,7 +24,7 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ft_clip_core::capture::{Clipboard, Decision, Shape};
 use ft_clip_core::content::{Content, FilePath, FilesBody, ImageBody, TextShape};
@@ -503,11 +504,46 @@ impl Clipboard for Admitted {
     }
 }
 
+/// A failed kill (for example a locked blob) must get another turn even without a new change.
+/// Keep a monotonic deadline across messages so a busy receiver neither postpones nor repeats a retry.
+#[derive(Default)]
+struct Cleanup {
+    next: Option<(Instant, Duration)>,
+}
+
+impl Cleanup {
+    fn wait(&mut self, store: &mut FileStore) -> Option<Duration> {
+        const FIRST: Duration = Duration::from_millis(100);
+        const MAX: Duration = Duration::from_secs(5);
+
+        if store.kills_owed() != 0 {
+            let now = Instant::now();
+            let delay = match self.next {
+                None => FIRST,
+                Some((due, _)) if due > now => return Some(due - now),
+                // Give a waiting message a turn before continuing a backlog.
+                Some(_) if store.drain_one() => Duration::ZERO,
+                Some((_, last)) => (last * 2).clamp(FIRST, MAX),
+            };
+            if store.kills_owed() != 0 {
+                self.next = Some((Instant::now() + delay, delay));
+                return Some(delay);
+            }
+        }
+        self.next = None;
+        None
+    }
+}
+
 impl Core {
     fn run(mut self, rx: Receiver<Msg>) {
+        let mut cleanup = Cleanup::default();
         loop {
-            let wait = self.expire();
+            let mut wait = self.expire();
             self.announce();
+            if let Some(retry) = cleanup.wait(&mut self.store) {
+                wait = Some(wait.map_or(retry, |expiry| expiry.min(retry)));
+            }
             let msg = match wait {
                 Some(d) => rx.recv_timeout(d),
                 None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),

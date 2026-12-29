@@ -104,8 +104,8 @@ pub struct OpenReport {
     pub set_aside: Option<PathBuf>,
     /// The log in place could not be opened, read or set aside; the first write tries to set it aside again.
     pub log_unusable: bool,
-    /// A step of the recovery failed; the kills left are tried again after the next change, and the whole
-    /// recovery again at the next start.
+    /// A step of the recovery failed. The engine retries outstanding kills, as does the next change.
+    /// The whole recovery runs again at the next start.
     pub recovery_incomplete: bool,
     pub thumbs_rebuilt: u32,
     pub compacted: bool,
@@ -276,15 +276,23 @@ impl FileStore {
     /// Runs the kills owed, first in, first out. A kill whose step fails stays first, to be run again: every
     /// step can be repeated.
     fn drain(&mut self) {
-        let Some(head) = self.head else { return };
-        while let Some(kill) = self.queue.front() {
-            for step in kill.steps(head.sync) {
-                if self.disk.run(&step).is_err() {
-                    return;
+        while self.drain_one() {}
+    }
+
+    /// Finishes at most one kill so the engine can service messages between retries.
+    pub(crate) fn drain_one(&mut self) -> bool {
+        let (Some(head), Some(kill)) = (self.head, self.queue.front_mut()) else { return false };
+        for step in kill.steps(head.sync) {
+            if self.disk.run(&step).is_err() {
+                if matches!(step, Step::Delete { .. }) {
+                    // All record steps are already durable. A locked blob need not flush them again.
+                    kill.records.clear();
                 }
+                return false;
             }
-            self.queue.pop_front();
         }
+        self.queue.pop_front();
+        true
     }
 
     /// Undoes a change whose step failed: the log cut back to `at`, the blob files it made deleted.
