@@ -25,6 +25,7 @@ pub fn launch(request: &LaunchRequest) -> LaunchOutcome {
     match request {
         LaunchRequest::Open(target) => open(target, false),
         LaunchRequest::RunAsAdmin(target) => open(target, true),
+        LaunchRequest::OpenLocation { path } if !Path::new(path).exists() => LaunchOutcome::Failed,
         LaunchRequest::OpenLocation { path } => open_location(Path::new(path)),
         LaunchRequest::File { path, how } => open_found(path, *how),
     }
@@ -111,9 +112,6 @@ fn shell_execute(file: &HSTRING, dir: Option<&HSTRING>, elevated: bool) -> Launc
 
 /// The folder that holds `path`, opened with `path` selected (REQ-76).
 fn open_location(path: &Path) -> LaunchOutcome {
-    if !path.exists() {
-        return LaunchOutcome::Failed;
-    }
     let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
     // SAFETY: the item list comes from the shell and is freed once with the COM allocator.
     unsafe {

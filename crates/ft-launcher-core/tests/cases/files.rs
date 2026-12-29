@@ -301,7 +301,7 @@ fn a_file_that_shows_as_an_entry_is_not_there_twice() {
     h.type_text("报告");
     h.found("报告", false, 11, &refs(&all));
     let v = h.s.view();
-    assert_eq!((v.files.len(), v.files_total), (FEW_FILES, 10));
+    assert_eq!((v.files.len(), v.files_total), (FEW_FILES, 11));
     assert_eq!(h.picks().iter().filter(|p| *p == "报告.docx").count(), 1);
     h.type_text("报告.");
     h.found("报告.", false, 1, &["报告.docx"]);
@@ -385,8 +385,11 @@ fn a_file_that_is_gone_goes() {
     h.ev(Event::Hotkey { focused: false, at: AT });
     h.found("报告", false, 2, &["报告 1.docx", "报告 2.docx"]);
     assert_eq!(h.picks(), ["报告 2.docx", SEARCH, SAVE]);
+    // The answer to a question from before the change is no news of it.
     h.ev(Event::FilesChanged);
-    h.found("报告", false, 2, &["报告 1.docx", "报告 2.docx"]);
+    h.ev(Event::FilesChanged);
+    let ids: Vec<u64> = h.questions.iter().rev().take(2).map(|q| q.0).collect();
+    h.answer(ids[1], 2, &["报告 1.docx", "报告 2.docx"]);
     assert_eq!(h.picks().len(), 4, "it was put back");
 }
 
@@ -468,6 +471,75 @@ fn more_files_when_the_first_ones_are_entries() {
     h.ev(Event::RowClicked(at));
     h.found("报告", true, 17, &refs(&all));
     assert_eq!((h.s.view().files.len(), h.selected()), (1, all[16].clone()));
+
+    // Notes that come then stand above that line.
+    let mut h = H::new(&refs(&items));
+    h.type_text("报告");
+    h.found("报告", false, 17, &refs(&all[..16]));
+    h.ev(Event::NotesChanged);
+    let note = NoteRow { note: [1; 16], name: "笔记".into(), name_marks: vec![], text: String::new(), text_marks: vec![] };
+    h.ev(Event::NotesFound { text: "报告".into(), notes: vec![note] });
+    assert_eq!(h.picks()[16..], ["笔记", MORE, SEARCH, SAVE]);
+}
+
+/// REQ-1418: keys wait in the queue while files come more than once, and an arrow is for what showed too.
+#[test]
+fn keys_from_before_earlier_frames() {
+    let searches = |fx: &[Effect]| fx.iter().any(|e| matches!(e, Effect::Run { action: Action::Content(ContentAction::WebSearch(_)), .. }));
+    let twice = || {
+        let mut h = H::new(&[]);
+        h.type_text("报告");
+        h.found("报告", false, 1, &["报告 1.docx"]);
+        h.drawn(100);
+        h.ev(Event::FilesChanged);
+        h.found("报告", false, 2, &["报告 0.docx", "报告 1.docx"]);
+        h
+    };
+    let mut h = twice();
+    assert!(searches(&h.key(Key::Enter, 90)), "before any file showed");
+    let mut h = twice();
+    assert_eq!(launched(&h.key(Key::Enter, 105)), Some(&opened("报告 1.docx")), "the first ones showed");
+    let mut h = twice();
+    h.drawn(110);
+    assert!(searches(&h.key(Key::Enter, 90)));
+    let mut h = twice();
+    h.drawn(110);
+    assert_eq!(launched(&h.key(Key::Enter, 111)), Some(&opened("报告 0.docx")));
+
+    // From the web search one down is 存为笔记, before the files showed.
+    let mut h = twice();
+    h.key(Key::Down, 90);
+    assert_eq!(h.selected(), SAVE);
+    let fx = h.key(Key::Enter, 91);
+    assert!(fx.iter().any(|e| matches!(e, Effect::Run { action: Action::Content(ContentAction::SaveAsNote(_)), .. })), "{fx:?}");
+    let mut h = twice();
+    h.key(Key::Down, 105);
+    assert_eq!(h.selected(), SEARCH, "from the only file that showed");
+}
+
+/// An arrow that led nowhere is no choice of the person.
+#[test]
+fn an_arrow_that_stays_does_not_hold_the_selection() {
+    let mut h = H::new(&[]);
+    let mut off = ActionSettings::default();
+    off.disabled.insert(ContentKind::SaveAsNote.into());
+    h.ev(Event::ActionSettingsChanged(off));
+    h.type_text("报告");
+    h.key(Key::Down, 5);
+    assert_eq!(h.picks(), [SEARCH]);
+    h.found("报告", false, 1, &["报告 1.docx"]);
+    assert_eq!(h.selected(), "报告 1.docx");
+}
+
+/// A path that is no text is not the entry whose name it would read as.
+#[test]
+fn a_path_that_is_no_text_is_no_entry() {
+    let mut h = H::new(&["D:\\文件\\报告\u{FFFD}"]);
+    h.type_text("报告");
+    let id = h.questions.last().unwrap().0;
+    let odd = FileRow { path: FilePath([path("报告").0, vec![0xD800]].concat()), ..row("报告\u{FFFD}") };
+    h.ev(Event::FilesFound { id, total: 1, files: vec![odd] });
+    assert_eq!(h.s.view().files.len(), 1);
 }
 
 /// SAFE-1404: what may be written into a log says nothing about the files.

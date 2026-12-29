@@ -95,14 +95,14 @@ pub(crate) struct FilesFound {
 #[derive(Default)]
 pub(crate) struct FilesShown {
     pub files: Vec<FileRow>,
-    /// How many there are, without those that show as entries.
+    /// How many were found, also those that show as entries: of the ones not given here nobody could tell.
     pub total: u64,
     pub more: bool,
 }
 
 impl FilesFound {
     /// Those that no entry shows already, without those that turned out to be gone.
-    pub fn beside(&self, entries: &[Row], gone: &[FilePath]) -> FilesShown {
+    pub fn beside(&self, entries: &[Row], gone: impl Fn(&FilePath) -> bool) -> FilesShown {
         let mut known = HashSet::new();
         for e in entries.iter().map(|r| &r.entry) {
             known.extend(e.location.as_deref().map(PathKey::from_windows_path));
@@ -110,13 +110,14 @@ impl FilesFound {
                 known.insert(PathKey::from_windows_path(file));
             }
         }
-        let is_new = |f: &&FileRow| {
-            !gone.contains(&f.path) && (known.is_empty() || !known.contains(&PathKey::from_windows_path(&f.path.text())))
-        };
-        let mut files: Vec<FileRow> = self.files.iter().filter(is_new).cloned().collect();
-        let total = self.total.saturating_sub((self.files.len() - files.len()) as u64).max(files.len() as u64);
+        // An entry's path is text, so a path that is none is another one.
+        let shows = |f: &FileRow| String::from_utf16(&f.path.0).is_ok_and(|p| known.contains(&PathKey::from_windows_path(&p)));
+        let there: Vec<&FileRow> = self.files.iter().filter(|f| !gone(&f.path)).collect();
+        let total = self.total.saturating_sub((self.files.len() - there.len()) as u64);
+        let mut files: Vec<FileRow> = there.iter().filter(|f| known.is_empty() || !shows(f)).map(|f| (*f).clone()).collect();
+        let others = total.saturating_sub((there.len() - files.len()) as u64);
         files.truncate(if self.all { MAX_FILES } else { FEW_FILES });
-        let more = !self.all && total > files.len() as u64;
+        let more = !self.all && others > files.len() as u64;
         FilesShown { files, total, more }
     }
 }

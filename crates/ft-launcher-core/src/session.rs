@@ -1171,23 +1171,33 @@ struct Files {
     /// keep an answer from being shown, but an older one never replaces a newer one.
     last: u64,
     counts_from: u64,
-    /// Files that were found, and were gone when they were opened: left out until others are found.
-    gone: Vec<FilePath>,
+    /// Files that were found, and were gone when they were opened.
+    gone: Vec<Gone>,
     /// 显示更多文件 was chosen.
     all: bool,
     /// The person went to another pick than the one that was selected for the text.
     moved: bool,
     generation: u64,
-    /// Lines moved for files that came after the rest, until the text changes.
-    late: Option<Late>,
+    /// The last times lines moved for files that came after the rest, oldest first, until the text changes. Only the last
+    /// may not have shown yet.
+    late: Vec<Late>,
 }
 
-/// Input made before the frame that shows them is on the screen was made against what showed before (14's REQ-1418).
+/// Left out until the answer to a question from `until` on, which is asked after the files changed.
+struct Gone {
+    path: FilePath,
+    until: Option<u64>,
+}
+
+/// Input made before the frame that shows the files is on the screen was made against what showed before (14's REQ-1418).
 struct Late {
-    /// What was selected then.
-    was: Option<PickId>,
+    /// What showed before, with its selection.
+    view: View,
     shown_at: Option<u32>,
 }
+
+/// How many frames back a key that waits in the queue may have been made.
+const MAX_LATE: usize = 4;
 
 impl Late {
     fn before(&self, made: Option<u32>) -> bool {
@@ -1594,7 +1604,11 @@ impl Session {
     }
 
     fn pick_id(&self, n: usize) -> Option<PickId> {
-        match self.view.pick(n)? {
+        self.pick_id_in(&self.view, n)
+    }
+
+    fn pick_id_in(&self, view: &View, n: usize) -> Option<PickId> {
+        match view.pick(n)? {
             Pick::Extension(r) => Some(PickId::Entry(r.extension.key.clone(), r.section)),
             Pick::Entry(r) => Some(PickId::Entry(r.entry.key.clone(), r.section)),
             Pick::Action(a) => Some(match self.front_row(a) {
@@ -1643,8 +1657,39 @@ impl Session {
 
     /// The files whose lines no frame has shown yet. The window says so with [`Event::FilesShown`] once one has.
     pub fn files_unshown(&self) -> Option<u64> {
-        let unshown = self.files.late.as_ref().is_some_and(|l| l.shown_at.is_none());
+        let unshown = self.files.late.last().is_some_and(|l| l.shown_at.is_none());
         (unshown && self.asking.is_none()).then_some(self.files.generation)
+    }
+
+    /// The first frame with files that came later than `made`: its [`Late::view`] is what the person saw then.
+    fn frame_after(&self, made: Option<u32>) -> Option<usize> {
+        self.files.late.iter().position(|l| l.before(made))
+    }
+
+    /// Up, down, left or right from what was selected on the screen when the key was pressed.
+    fn move_selection(&mut self, key: Key, made: Option<u32>) {
+        let at = self.frame_after(made);
+        let seen = at.map_or(&self.view, |i| &self.files.late[i].view);
+        let Some(from) = seen.selected else { return };
+        let to = seen.beside(from, key);
+        if to == from {
+            return;
+        }
+        self.files.moved = true;
+        let Some(i) = at else {
+            self.view.selected = Some(to);
+            return;
+        };
+        // The same pick is selected in what showed since, where it still is.
+        let id = self.pick_id_in(seen, to);
+        let find = |v: &View| id.as_ref().and_then(|id| self.find_pick_in(v, id));
+        let later: Vec<_> = self.files.late[i + 1..].iter().map(|l| find(&l.view)).collect();
+        let now = find(&self.view);
+        self.files.late[i].view.selected = Some(to);
+        for (late, n) in self.files.late[i + 1..].iter_mut().zip(later) {
+            late.view.selected = n.or(late.view.selected);
+        }
+        self.view.selected = now.or(self.view.selected);
     }
 
     /// Other files are to show, after everything else may be on the screen: what stands above them stays where it is, and so
@@ -1654,7 +1699,7 @@ impl Session {
             return;
         }
         let was = self.view.selected.and_then(|n| self.pick_id(n));
-        let (selected, top, had) = (self.view.selected, self.view.top, (self.view.files.clone(), self.view.lines.clone()));
+        let before = self.view.clone();
         // Notes that are being looked for again stay until they are found.
         let old_notes = self.notes.is_none() && !self.view.notes.is_empty();
         if old_notes {
@@ -1666,19 +1711,20 @@ impl Session {
         }
         let stays = self.files.moved || self.view.picks_above_files() > 0;
         if stays {
-            let n = was.as_ref().and_then(|id| self.find_pick(id)).or(selected);
+            let n = was.as_ref().and_then(|id| self.find_pick(id)).or(before.selected);
             self.view.selected = n.map(|n| n.min(self.view.pick_count().saturating_sub(1))).filter(|_| self.view.pick_count() > 0);
-            self.view.top = top.min(self.view.lines.len().saturating_sub(self.visible_lines()));
+            self.view.top = before.top.min(self.view.lines.len().saturating_sub(self.visible_lines()));
             self.view.reveal(self.visible_lines());
         }
-        if had.0 != self.view.files || had.1 != self.view.lines {
-            // Of several answers before the next frame, the first found what is on the screen.
-            let was = match self.files.late.take() {
-                Some(late) if late.shown_at.is_none() => late.was,
-                _ => was,
-            };
+        if before.files != self.view.files || before.lines != self.view.lines {
             self.files.generation += 1;
-            self.files.late = Some(Late { was, shown_at: None });
+            // Of several answers before the next frame, the first found what is on the screen.
+            if self.files.late.last().is_none_or(|l| l.shown_at.is_some()) {
+                self.files.late.push(Late { view: before, shown_at: None });
+            }
+            if self.files.late.len() > MAX_LATE {
+                self.files.late.remove(0);
+            }
         }
         out.push(Effect::Redraw);
     }
@@ -1794,7 +1840,7 @@ impl Session {
                 // Check before caching the reply. A wanted query is visible and rebuilt on
                 // summon or edits. NotesChanged leaves only the note section out of date.
                 // With an entry present, changing notes cannot add or remove NoMatch.
-                let entries = !self.view.rows.is_empty() && self.view.files.is_empty() && self.view.one_per_line();
+                let entries = !self.view.rows.is_empty() && self.view.files.is_empty() && !self.view.lines.contains(&Line::MoreFiles) && self.view.one_per_line();
                 let update = (shown && entries && self.notes_wanted() == Some(&found.text)).then(|| found.rows());
                 self.notes = Some(found);
                 if self.visible && shown {
@@ -1823,16 +1869,20 @@ impl Session {
             Event::FilesFound { id, total, files } => {
                 if id >= self.files.counts_from {
                     self.files.counts_from = id + 1;
+                    self.files.gone.retain(|g| g.until.is_none_or(|until| id < until));
                     self.files.found = Some(FilesFound { all: self.files.all, total, files });
                     self.show_files(&mut out);
                 }
             }
             Event::FilesChanged => {
                 self.files.asked = None;
-                self.files.gone.clear();
+                let next = self.files.last + 1;
+                for g in &mut self.files.gone {
+                    g.until.get_or_insert(next);
+                }
             }
             Event::FilesShown { generation, at } => {
-                if let Some(late) = self.files.late.as_mut().filter(|l| generation == self.files.generation && l.shown_at.is_none()) {
+                if let Some(late) = self.files.late.last_mut().filter(|l| generation == self.files.generation && l.shown_at.is_none()) {
                     late.shown_at = Some(at);
                 }
             }
@@ -1893,7 +1943,7 @@ impl Session {
                 // The press this release ends; any change of the rows since cleared it.
                 let made = self.last_press.take();
                 // Files came and moved the lines from there on since the press.
-                let moved = self.files.late.as_ref().is_some_and(|l| l.before(made)) && n >= self.view.picks_above_files();
+                let moved = self.frame_after(made).is_some() && n >= self.view.picks_above_files();
                 if self.visible && !moved && n < self.view.pick_count() && self.may_open(n, made) {
                     self.view.selected = Some(n);
                     self.open(now_ms, n, &mut out);
@@ -2075,7 +2125,7 @@ impl Session {
                     out.push(Effect::Notify(Notice::FileFailed { name }));
                     if outcome == LaunchOutcome::Gone {
                         // The window may show again already, with this file in it (14's REQ-1424).
-                        self.files.gone.push(path.clone());
+                        self.files.gone.push(Gone { path: path.clone(), until: None });
                         self.show_files(&mut out);
                         out.push(Effect::FileGone { path });
                     }
@@ -2373,24 +2423,23 @@ impl Session {
     fn key_made(&mut self, now: u64, key: Key, made: Option<u32>, out: &mut Vec<Effect>) {
         match key {
             Key::Down | Key::Up | Key::Left | Key::Right => {
-                if let Some(s) = self.view.selected {
-                    self.view.selected = Some(self.view.beside(s, key));
-                    self.files.moved = true;
+                if self.view.selected.is_some() {
+                    self.move_selection(key, made);
                     self.view.reveal(self.visible_lines());
                     out.push(Effect::Redraw);
                 }
             }
             Key::Enter => {
                 // Files that came since did not show yet: what was selected before them is meant.
-                let late = self.files.late.as_ref().filter(|l| l.before(made)).map(|l| l.was.as_ref());
-                if let Some(Some(PickId::File(path))) = late {
-                    // It may not be among those that show now.
-                    let path = path.clone();
-                    self.use_file(now, path, FileUse::Open, out);
-                    return;
-                }
-                let late = late.map(|was| was.and_then(|id| self.find_pick(id)));
-                if let Some(s) = late.unwrap_or(self.view.selected).filter(|&s| self.may_open(s, made)) {
+                let target = match self.frame_after(made).map(|i| &self.files.late[i].view) {
+                    None => self.view.selected,
+                    Some(seen) => match seen.selected.and_then(|n| self.pick_id_in(seen, n)) {
+                        // It may not be among those that show now.
+                        Some(PickId::File(path)) => return self.use_file(now, path, FileUse::Open, out),
+                        id => id.and_then(|id| self.find_pick(&id)),
+                    },
+                };
+                if let Some(s) = target.filter(|&s| self.may_open(s, made)) {
                     self.open(now, s, out);
                 }
             }
@@ -2742,8 +2791,12 @@ impl Session {
 
     /// The pick that `id` is now.
     fn find_pick(&self, id: &PickId) -> Option<usize> {
+        self.find_pick_in(&self.view, id)
+    }
+
+    fn find_pick_in(&self, view: &View, id: &PickId) -> Option<usize> {
         // Compare as in pick_id, borrowing each candidate as we walk the picks in display order.
-        self.view.picks().position(|(_, pick)| match (id, pick) {
+        view.picks().position(|(_, pick)| match (id, pick) {
             (PickId::Entry(key, section), Pick::Entry(r)) => r.section == *section && r.entry.key == *key,
             (PickId::Entry(key, section), Pick::Extension(r)) => r.section == *section && r.extension.key == *key,
             (PickId::Action(action, section), Pick::Action(a)) => a.section == *section && self.front_row(a).is_none() && a.action == *action,
@@ -3050,7 +3103,7 @@ impl Session {
                 }
                 // 03's REQ-301: the recognized actions, the notes, the web searches and save as note, on the typed text.
                 let mut files = match &self.files.found {
-                    Some(found) if self.shows_files() => found.beside(&view.rows, &self.files.gone),
+                    Some(found) if self.shows_files() => found.beside(&view.rows, |p| self.files.gone.iter().any(|g| g.path == *p)),
                     _ => FilesShown::default(),
                 };
                 let all_files = self.files.found.as_ref().is_some_and(|f| f.all);
