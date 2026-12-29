@@ -708,14 +708,21 @@ impl Index {
         let now: HashSet<u32> = roots.iter().filter_map(|r| self.folder(r.drive, r.file)).collect();
         self.old_roots = self.children(NONE).filter(|d| !now.contains(d)).collect();
         // Each folder after the one over it.
-        let mut done = vec![false; self.dirs.len()];
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Visit {
+            New,
+            Seen,
+            Cache,
+        }
+        let mut visit = vec![Visit::New; self.dirs.len()];
+        let mut has_caches = false;
         let mut lost = HashSet::new();
         let mut chain = Vec::new();
         for id in 0..self.dirs.len() as u32 {
             let mut at = id;
-            while at != NONE && !done[at as usize] && chain.len() <= DEEPEST {
+            while at != NONE && visit[at as usize] == Visit::New && chain.len() <= DEEPEST {
                 chain.push(at);
-                done[at as usize] = true;
+                visit[at as usize] = Visit::Seen;
                 at = self.dirs[at as usize].parent;
             }
             while let Some(d) = chain.pop() {
@@ -730,7 +737,8 @@ impl Index {
                     None if self.own_zone(d).is_some() => {
                         self.forget_names(d);
                         self.dirs[d as usize].set(PARTIAL, true);
-                        lost.extend(self.children(d));
+                        visit[d as usize] = Visit::Cache;
+                        has_caches = true;
                     }
                     None => {
                         lost.insert(d);
@@ -745,6 +753,14 @@ impl Index {
                             to_read.0.push(d);
                         }
                     }
+                }
+            }
+        }
+        // Find the children of all caches in one pass. A move can put a child before its parent in the table.
+        if has_caches {
+            for (id, dir) in self.dirs.iter().enumerate() {
+                if !dir.gone() && dir.parent != NONE && visit[dir.parent as usize] == Visit::Cache {
+                    lost.insert(id as u32);
                 }
             }
         }
@@ -1041,6 +1057,45 @@ fn split(kept: &[u8], room: usize) -> (usize, u32) {
 mod tests {
     use super::*;
     use crate::rules::{tests::choice, Range};
+
+    #[test]
+    fn narrowing_keeps_the_caches_but_drops_their_trees() {
+        fn read(ix: &mut Index, file: u64, entries: &[(&str, Option<u64>)]) {
+            let mut listing = Listing::default();
+            for &(name, number) in entries {
+                listing.push(number.is_some(), &name.encode_utf16().collect::<Vec<_>>(), number);
+            }
+            ix.replace(ix.folder(0, file).unwrap(), (0, file), &listing);
+        }
+
+        let rules = |range| Rules::new(&choice(range));
+        let roots = [Root { drive: 0, file: 1, path: "C:".encode_utf16().collect() }];
+        let mut ix = Index::new(rules(Range::All), Tier::Plain);
+        let root = ix.set_rules(rules(Range::All), &roots).0[0];
+        // Move an older folder into a newer cache, so its number comes before its parent's.
+        read(&mut ix, 1, &[("moved", Some(2))]);
+        read(&mut ix, 1, &[("a", Some(3)), ("b", Some(4)), ("keep", Some(5))]);
+        let mark = ("CACHEDIR.TAG", None);
+        read(&mut ix, 3, &[mark, ("moved", Some(2)), ("gone", Some(6))]);
+        read(&mut ix, 4, &[mark, ("nested", Some(7))]);
+        read(&mut ix, 7, &[mark, ("inner", Some(8))]);
+        read(&mut ix, 8, &[("hidden.txt", None)]);
+        read(&mut ix, 5, &[("visible.txt", None)]);
+        ix.deleted(0, 6);
+        ix.settle();
+
+        let [a, b, keep] = [3, 4, 5].map(|file| ix.folder(0, file).unwrap());
+        assert!(ix.set_rules(rules(Range::Usual), &roots).0.is_empty());
+        assert_eq!(ix.folders(0).collect::<Vec<_>>(), [root, a, b, keep]);
+        assert_eq!([a, b, keep].map(|id| ix.entries(id)), [0, 0, 1]);
+        assert_eq!(ix.names(), 4);
+        assert_eq!(ix.shown_path(keep).as_deref(), Some(r"C:\keep"));
+        assert!(ix.set_rules(rules(Range::Usual), &roots).0.is_empty());
+
+        assert_eq!(ix.set_rules(rules(Range::All), &roots).0, [a, b]);
+        read(&mut ix, 3, &[mark, ("moved", Some(2))]);
+        assert_eq!(ix.shown_path(ix.folder(0, 2).unwrap()).as_deref(), Some(r"C:\a\moved"));
+    }
 
     /// The search and the path agree on what is too deep, whichever folder is asked about first.
     #[test]
