@@ -9,7 +9,7 @@ const OFF: f32 = 2.9;
 const THICK: [f32; 3] = [1.7, 2.6, 3.2];
 /// A gauge's sign: its height, and how far right of and below the middle.
 const SIGN: [f32; 3] = [9.0, 9.4, 9.9];
-const SIGN_OFF: [f32; 3] = [14.7, 15.0, 15.3];
+const SIGN_OFF: [f32; 3] = [16.2, 16.5, 16.8];
 /// The line around a sign that sets it off from what is under it.
 const SET_OFF: f32 = 2.6;
 const HUES: [u32; 3] = [0xffcc1a, 0xff8614, 0xe9262a];

@@ -644,7 +644,7 @@ mod tests {
     fn a_plugin_whose_gauges_have_no_room_is_not_told_of_a_showing() {
         let of = |each: &[(char, &[u8])]| fitting(each.iter().copied()).map(|(whose, g)| (whose, g.len())).collect::<Vec<_>>();
         assert_eq!(of(&[('a', &[1, 2]), ('b', &[]), ('c', &[3])]), [('a', 2), ('c', 1)]);
-        assert_eq!(of(&[('a', &[0; 3]), ('b', &[0; 4]), ('c', &[0])]), [('a', 3), ('b', 2)]);
+        assert_eq!(of(&[('a', &[0; 3]), ('b', &[0; 4]), ('c', &[0])]), [('a', 3), ('b', MAX_GAUGES - 3)]);
         assert_eq!(of(&[('a', &[0; MAX_GAUGES]), ('b', &[0])]), [('a', MAX_GAUGES)]);
     }
 
