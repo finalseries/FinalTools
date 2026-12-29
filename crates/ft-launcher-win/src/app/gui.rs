@@ -17,6 +17,7 @@ use std::rc::Rc;
 use ft_ui::input_window::{self as ui, InputEvent, InputHandle, InputHost};
 use ft_ui::picture::Picture;
 use ft_ui::plugin_panel::PanelEvent;
+use ft_ui::scenery::Decor;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 
@@ -47,6 +48,8 @@ thread_local! {
     static LAST_SCENE: RefCell<ui::Scene> = RefCell::new(ui::Scene::default());
     /// The palette for the window, kept until the window exists.
     static PALETTE: Cell<Option<ft_prefs_core::palette::Palette>> = const { Cell::new(None) };
+    /// The same for the pictures of the windows.
+    static DECOR: RefCell<Option<Decor>> = const { RefCell::new(None) };
     /// GPUI's own procedure of the input window, which ours stands in front of.
     static GPUI_PROC: Cell<WNDPROC> = const { Cell::new(None) };
     /// The own loop runs; one was asked for and its message is still queued.
@@ -192,6 +195,9 @@ fn ready(handle: InputHandle) {
     if let Some(p) = PALETTE.with(|p| p.take()) {
         handle.set_palette(p);
     }
+    if let Some(d) = DECOR.with(|d| d.take()) {
+        handle.set_decor(d);
+    }
     INPUT.with(|i| *i.borrow_mut() = Some(handle));
     log("input window: made");
     if HELD.with(|h| !h.borrow().is_empty()) {
@@ -289,6 +295,14 @@ pub(super) fn set_palette(palette: ft_prefs_core::palette::Palette) {
     match input() {
         Some(i) => i.set_palette(palette),
         None => PALETTE.with(|p| p.set(Some(palette))),
+    }
+}
+
+/// The pictures of every window GPUI draws ([`super::decor`]).
+pub(super) fn set_decor(decor: Decor) {
+    match input() {
+        Some(i) => i.set_decor(decor),
+        None => DECOR.with(|d| *d.borrow_mut() = Some(decor)),
     }
 }
 

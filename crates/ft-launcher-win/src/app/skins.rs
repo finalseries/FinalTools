@@ -2,15 +2,17 @@
 //! the preferences name another one than before, and kept for every palette after it. `docs/12-themes/design.md`.
 
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ft_common::trf;
 use ft_plugin_core::theme::{self as file, Refusal};
+use ft_prefs_core::glass::{Surface, Veil};
 use ft_prefs_core::groups::Value;
+use ft_prefs_core::palette::{self, Palette, Shade, System};
 use ft_prefs_core::prefs::Prefs;
 use ft_prefs_core::skin::{Colours, Skin, SkinChoice, SkinId};
 
-use super::{hold_or_show, log, with};
+use super::{hold_or_show, log, with, App};
 
 /// The folder of the installed themes, in the data folder.
 pub(super) const DIR: &str = "themes";
@@ -22,16 +24,44 @@ pub(super) struct Worn {
     choice: SkinChoice,
     /// `None` for the program's own look.
     skin: Option<Skin>,
+    /// Its folder, and what each of its sides draws.
+    dir: PathBuf,
+    light: Option<file::Side>,
+    dark: Option<file::Side>,
 }
 
 impl Worn {
     pub(super) fn skin(&self) -> Option<&Skin> {
         self.skin.as_ref()
     }
+
+    /// The pictures for these preferences on this system, made for `palette`; `None` when it has none on this side or the
+    /// palette lets none under its texts.
+    pub(super) fn pictures(&self, prefs: &Prefs, system: System, palette: &Palette) -> Option<Pictures> {
+        let veil = Surface::of(palette)?.veil?;
+        let (side, _) = self.skin.as_ref()?.side(palette::shade(prefs.theme, system.dark))?;
+        let side = match side {
+            Shade::Light => self.light.as_ref(),
+            Shade::Dark => self.dark.as_ref(),
+        }?;
+        let SkinChoice::Installed(id) = &self.choice else { return None };
+        Some(Pictures { id: id.clone(), dir: self.dir.clone(), images: side.images.clone(), character: side.character.clone(), veil })
+    }
+}
+
+/// The pictures of the theme in use, by their files.
+#[derive(Clone, PartialEq)]
+pub(super) struct Pictures {
+    pub(super) id: SkinId,
+    pub(super) dir: PathBuf,
+    pub(super) images: file::Images,
+    pub(super) character: Option<file::Character>,
+    pub(super) veil: Veil,
 }
 
 /// Why a theme cannot be worn.
-enum Why {
+#[derive(Debug)]
+pub(super) enum Why {
     /// Its folder or file is not there.
     Gone,
     /// It is of a later format.
@@ -69,13 +99,42 @@ impl Why {
     }
 }
 
+/// Whether the system says there is no such file.
+fn missing(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// The file of a theme's picture, no further than one may be long.
+pub(super) fn picture(dir: &Path, name: &str) -> Result<Vec<u8>, Why> {
+    let failed = |e: std::io::Error| if missing(&e) { Why::Broken(format!("{name} is not there")) } else { Why::Unread(e) };
+    let mut bytes = Vec::new();
+    std::fs::File::open(dir.join(name)).map_err(failed)?.take(file::MAX_PICTURE as u64 + 1).read_to_end(&mut bytes).map_err(failed)?;
+    if bytes.len() > file::MAX_PICTURE {
+        return Err(Why::Broken(format!("{name} is over {} bytes", file::MAX_PICTURE)));
+    }
+    Ok(bytes)
+}
+
+/// Every picture `side` names is a file of the size one may have. What is in it is seen when it is drawn.
+fn look_at(dir: &Path, side: &file::Side) -> Result<(), Why> {
+    let i = &side.images;
+    let named = [&i.background, &i.input, &i.history, &i.centre].into_iter().flatten().chain(side.character.as_ref().map(|c| &c.image));
+    for name in named {
+        match std::fs::symlink_metadata(dir.join(name)) {
+            Ok(m) if m.is_file() && m.len() <= file::MAX_PICTURE as u64 => {}
+            Ok(_) => return Err(Why::Broken(format!("{name} is no file, or over {} bytes", file::MAX_PICTURE))),
+            Err(e) if missing(&e) => return Err(Why::Broken(format!("{name} is not there"))),
+            Err(e) => return Err(Why::Unread(e)),
+        }
+    }
+    Ok(())
+}
+
 /// Reads the theme `id`, no further than a theme's file may be long.
-fn read(data_dir: &Path, id: &SkinId) -> Result<Skin, Why> {
-    let path = data_dir.join(DIR).join(id.as_str()).join(file::FILE);
-    let failed = |e: std::io::Error| match e.kind() {
-        ErrorKind::NotFound | ErrorKind::NotADirectory => Why::Gone,
-        _ => Why::Unread(e),
-    };
+fn read(data_dir: &Path, id: &SkinId) -> Result<Worn, Why> {
+    let dir = data_dir.join(DIR).join(id.as_str());
+    let path = dir.join(file::FILE);
+    let failed = |e: std::io::Error| if missing(&e) { Why::Gone } else { Why::Unread(e) };
     let mut bytes = Vec::new();
     std::fs::File::open(path).map_err(failed)?.take(file::MAX_THEME as u64 + 1).read_to_end(&mut bytes).map_err(failed)?;
     if bytes.len() > file::MAX_THEME {
@@ -89,12 +148,18 @@ fn read(data_dir: &Path, id: &SkinId) -> Result<Skin, Why> {
     if theme.id != id.as_str() {
         return Err(Why::Broken(format!("the file is the theme {}", theme.id)));
     }
-    Ok(Skin { light: theme.light.map(|s| colours(&s.colours)), dark: theme.dark.map(|s| colours(&s.colours)) })
+    for side in [&theme.light, &theme.dark].into_iter().flatten() {
+        look_at(&dir, side)?;
+    }
+    let skin = Skin { light: theme.light.as_ref().map(colours), dark: theme.dark.as_ref().map(colours) };
+    Ok(Worn { choice: SkinChoice::Installed(id.clone()), skin: Some(skin), dir, light: theme.light, dark: theme.dark })
 }
 
-fn colours(c: &file::Colours) -> Colours {
+fn colours(side: &file::Side) -> Colours {
+    let c = &side.colours;
+    let pictured = side.character.is_some() || side.images != file::Images::default();
     let of = |c: Option<file::Colour>| c.map(|c| ft_actions_core::tools::Rgb(c.0, c.1, c.2));
-    Colours { background: of(c.background), text: of(c.text), secondary: of(c.secondary), accent: of(c.accent), border: of(c.border), warning: of(c.warning) }
+    Colours { background: of(c.background), text: of(c.text), secondary: of(c.secondary), accent: of(c.accent), border: of(c.border), warning: of(c.warning), pictured }
 }
 
 /// The theme `prefs` choose, for the windows to wear. One that cannot be: the program's own look, what to tell the person,
@@ -102,33 +167,57 @@ fn colours(c: &file::Colours) -> Colours {
 pub(super) fn wear(data_dir: &Path, prefs: &mut Prefs) -> (Worn, Option<String>) {
     let SkinChoice::Installed(id) = prefs.skin.clone() else { return (Worn::default(), None) };
     let why = match read(data_dir, &id) {
-        Ok(skin) => {
+        Ok(worn) => {
             log(&format!("theme: {} is worn", id.as_str()));
-            return (Worn { choice: prefs.skin.clone(), skin: Some(skin) }, None);
+            return (worn, None);
         }
         Err(why) => why,
     };
+    let (worn, told) = refused(prefs, &id, &why);
+    (worn, Some(told))
+}
+
+/// The program's own look in the place of the theme `id`, and what the person is told.
+fn refused(prefs: &mut Prefs, id: &SkinId, why: &Why) -> (Worn, String) {
     log(&format!("theme: {} is not worn: {}", id.as_str(), why.detail()));
     if why.lasts() {
         prefs.skin = SkinChoice::Default;
     }
-    (Worn { choice: prefs.skin.clone(), skin: None }, Some(why.text(&id)))
+    (Worn { choice: prefs.skin.clone(), ..Worn::default() }, why.text(id))
 }
 
 /// Follows a change of the preferences: the theme they name is read, once, and one that cannot be worn is told.
 pub(super) fn follow() {
-    let Some((mut prefs, seen, dir)) = with(|a| {
-        let changed = a.worn.choice != a.prefs.skin;
-        changed.then(|| (a.prefs.clone(), a.store.accepted(ft_prefs_core::groups::Group::Preferences), a.store.dir().to_path_buf()))
-    })
-    .flatten() else {
-        return;
-    };
+    let Some((mut prefs, seen, dir)) = with(|a| (a.worn.choice != a.prefs.skin).then(|| (a.prefs.clone(), accepted(a), a.store.dir().to_path_buf()))).flatten() else { return };
     let chosen = prefs.skin.clone();
     let (worn, told) = wear(&dir, &mut prefs);
+    put(worn, prefs, &chosen, seen);
+    if let Some(text) = told {
+        hold_or_show(&text);
+    }
+}
+
+/// A picture of the theme in use cannot be drawn, which is seen only as it is made: the theme is worn no more. Whether it
+/// was still in use.
+pub(super) fn not_drawn(id: &SkinId, why: &Why) -> bool {
+    let of = |a: &mut App| matches!(&a.prefs.skin, SkinChoice::Installed(now) if now == id && a.worn.choice == a.prefs.skin && a.worn.skin.is_some()).then(|| (a.prefs.clone(), accepted(a)));
+    let Some((mut prefs, seen)) = with(of).flatten() else { return false };
+    let chosen = prefs.skin.clone();
+    let (worn, told) = refused(&mut prefs, id, why);
+    put(worn, prefs, &chosen, seen);
+    hold_or_show(&told);
+    true
+}
+
+fn accepted(a: &App) -> u64 {
+    a.store.accepted(ft_prefs_core::groups::Group::Preferences)
+}
+
+/// `worn` from now on; `prefs` saved when the choice is not the one there was.
+fn put(worn: Worn, prefs: Prefs, chosen: &SkinChoice, seen: u64) {
     with(|a| {
         a.worn = worn;
-        if prefs.skin == chosen {
+        if prefs.skin == *chosen {
             return;
         }
         a.prefs.skin = prefs.skin.clone();
@@ -137,16 +226,14 @@ pub(super) fn follow() {
             log("theme: 默认 is not saved");
         }
     });
-    if let Some(text) = told {
-        hold_or_show(&text);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ft_actions_core::tools::Rgb;
-    use std::path::PathBuf;
+    use ft_prefs_core::palette::SystemColours;
+    use ft_prefs_core::prefs::ThemeMode;
 
     const SAKURA: &str = r##"{"format":1,"id":"sakura","name":"樱花","version":"1.0.0","author":"A",
         "light":{"colours":{"background":"#FFF7FA","accent":"#B3326B"}}}"##;
@@ -214,6 +301,46 @@ mod tests {
             assert_eq!(p, Prefs { tray: false, ..Prefs::default() }, "{id}");
             assert_eq!(worn.choice, p.skin, "{id}: it is not read again");
         }
+    }
+
+    /// K-449: a picture that is not there, is a folder, or is over the size, on either side, is a damaged theme.
+    #[test]
+    fn a_theme_without_one_of_its_pictures_is_not_worn() {
+        const PAINTED: &str = r##"{"format":1,"id":"p","name":"P","version":"1.0.0","author":"A","art":{"source":"A","license":"CC0-1.0"},
+            "light":{"images":{"background":"day.jpg"}},"dark":{"character":{"image":"girl.png","side":"left","height":50}}}"##;
+        let f = Folder::new("pictures");
+        f.put("p", PAINTED.as_bytes());
+        let dir = f.0.join(DIR).join("p");
+        let worn = || {
+            let mut p = choosing("p");
+            let (worn, told) = wear(&f.0, &mut p);
+            assert_eq!((worn.skin().is_some(), p.skin == SkinChoice::Default), (told.is_none(), told.is_some()));
+            worn
+        };
+        assert!(worn().skin().is_none());
+        std::fs::write(dir.join("day.jpg"), b"1").unwrap();
+        assert!(worn().skin().is_none(), "the other side's is missing");
+        std::fs::create_dir(dir.join("girl.png")).unwrap();
+        assert!(worn().skin().is_none(), "a folder");
+        std::fs::remove_dir(dir.join("girl.png")).unwrap();
+        std::fs::write(dir.join("girl.png"), vec![0; file::MAX_PICTURE + 1]).unwrap();
+        assert!(worn().skin().is_none(), "too large");
+        std::fs::write(dir.join("girl.png"), vec![0; file::MAX_PICTURE]).unwrap();
+        let worn = worn();
+        assert!(worn.skin().is_some());
+
+        // Each mode has its own side's, made for its palette; high contrast has none (REQ-446).
+        let of = |theme: ThemeMode, high_contrast| {
+            let system = System { dark: false, high_contrast, transparency: true };
+            let prefs = Prefs { theme, ..choosing("p") };
+            worn.pictures(&prefs, system, &crate::theme::worn(&prefs, system, worn.skin()))
+        };
+        let (light, dark) = (of(ThemeMode::Light, None).unwrap(), of(ThemeMode::Dark, None).unwrap());
+        assert_eq!((light.images.background.as_deref(), light.character.is_some()), (Some("day.jpg"), false));
+        assert_eq!((dark.images.background, dark.character.is_some()), (None, true));
+        assert!(light.veil != dark.veil && light.dir == dir);
+        let c = SystemColours { window: Rgb(0, 0, 0), window_text: Rgb(255, 255, 255), gray_text: Rgb(0, 255, 0), highlight: Rgb(0, 255, 255), highlight_text: Rgb(0, 0, 0) };
+        assert!(of(ThemeMode::Light, Some(c)).is_none());
     }
 
     /// A file that is only held at the moment does not cost the person their choice.

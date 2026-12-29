@@ -22,6 +22,7 @@ pub mod notes_window;
 pub mod picture;
 pub mod picture_view;
 pub mod plugin_panel;
+pub mod scenery;
 pub mod setup_window;
 pub mod strip;
 pub mod text_field;
