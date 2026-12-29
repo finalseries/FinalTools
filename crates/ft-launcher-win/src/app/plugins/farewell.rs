@@ -40,6 +40,11 @@ impl Asking {
 }
 
 impl Farewell {
+    #[cfg(test)]
+    pub(super) fn of(id: &str) -> Farewell {
+        Farewell { id: id.into(), name: id.into(), told: String::new(), asking: Asking::new(), stop: Stop::default(), step: Leaving::Asked }
+    }
+
     pub(super) fn is_of(&self, id: &str) -> bool {
         self.id == id
     }
@@ -181,8 +186,10 @@ impl Launch {
         let stop = Stop::default();
         let (tell, said) = mpsc::channel();
         std::thread::scope(|s| {
-            s.spawn(|| tell.send(self.ask(&stop)));
-            let said = person.waits(text::asked_there(name), &said);
+            let work = || tell.send(self.ask(&stop));
+            std::thread::Builder::new().name("ft-plugins-farewell".into()).spawn_scoped(s, work).ok()?;
+            // What it said before the person gave up on it stands.
+            let said = person.waits(text::asked_there(name), &said).or_else(|| said.try_recv().ok());
             stop.stop();
             said
         })

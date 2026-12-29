@@ -45,13 +45,15 @@ pub(in crate::app) fn tick() {
 }
 
 fn advance() {
-    if !with_live(|l| l.auto.on && l.record.store_allowed && l.record.auto_update && l.releases.is_some() && l.key.is_some() && l.job.is_none() && l.getting.is_empty() && l.farewell.is_none() && !l.wanted.busy()).unwrap_or(false) {
+    if !with_live(|l| l.auto.on && l.record.store_allowed && l.record.auto_update && l.releases.is_some() && l.key.is_some() && l.job.is_none() && l.getting.is_empty() && !l.wanted.busy()).unwrap_or(false) {
         return;
     }
     let next = || {
         with_live(|l| {
             let index = l.index.as_ref().map(|i| (i.plugins.as_slice(), i.at));
-            l.auto.rules.next(now(), &l.record, &l.found, index, &|e| l.auto.ready.iter().any(|(of, _)| of == e), &in_use)
+            // One that is asked before its removal is left as it is; the others are not held up by it.
+            let held = |id: &str| l.farewell.as_ref().is_some_and(|f| f.is_of(id)) || in_use(id);
+            l.auto.rules.next(now(), &l.record, &l.found, index, &|e| l.auto.ready.iter().any(|(of, _)| of == e), &held)
         })
         .flatten()
     };
@@ -361,6 +363,10 @@ pub(super) mod tests {
         assert_eq!((version().as_str(), at_work()), ("0.1.0", false), "in use");
         assert!(ASKED.with(|a| a.get()) > before, "the last input is timed all the same");
         IN_USE.with(|u| u.set(""));
+        with_live(|l| l.farewell = Some(farewell::Farewell::of("echo")));
+        tick();
+        assert_eq!((version().as_str(), at_work()), ("0.1.0", false), "asked before its removal");
+        with_live(|l| l.farewell = None);
         // The person's own copy, in place of the store's. Written there: a folder of fresh files may not be renamed while
         // a virus scanner reads them.
         let folder = data.join("plugins").join("echo");
@@ -373,6 +379,17 @@ pub(super) mod tests {
         tick();
         assert_eq!((version().as_str(), at_work(), asked().len()), ("0.1.0", false, 0));
         assert!(with_live(|l| l.auto.ready.is_empty()).unwrap(), "let go");
+        over(&data);
+    }
+
+    /// However long the person takes over one, the others are kept up to date.
+    #[test]
+    fn a_waiting_update_goes_in_while_another_plug_in_is_asked_before_its_removal() {
+        let (data, _) = waiting("auto-other-asked");
+        with_live(|l| l.farewell = Some(farewell::Farewell::of("other")));
+        AWAY.with(|a| a.set(true));
+        tick();
+        assert_eq!(version(), "0.2.0");
         over(&data);
     }
 
