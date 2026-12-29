@@ -163,6 +163,13 @@ impl Native {
         let _ = unsafe { AllowSetForegroundWindow(self.host.pid()) };
     }
 
+    /// The person is about to remove it: what came until now, and [`Action::Removal`] once it has its answer.
+    pub fn removing(&mut self) -> Result<Vec<Action>, Fault> {
+        self.may_come_forward();
+        self.host.removing();
+        self.more()
+    }
+
     /// What came until now. The end comes in a look of its own, after everything the plug-in sent before it.
     fn look(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();

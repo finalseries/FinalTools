@@ -4,7 +4,7 @@
 //! be one, and it can ask for a file), and files taken from another window with the button held down, on their way to a panel
 //! that takes them.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use ft_plugin_core::ui::{Kind, Node};
 use ft_plugin_store::install;
@@ -120,7 +120,7 @@ pub(super) fn look() {
         Front::Ours
     } else if fg.is_invalid() {
         Front::Nobody
-    } else if folder.is_some_and(|f| runs_from(hosted::process_of(fg), &f)) {
+    } else if folder.is_some_and(|f| crate::front::runs_from(hosted::process_of(fg), &f)) {
         Front::Plugin
     } else {
         Front::Other(fg.0 as isize)
@@ -150,11 +150,6 @@ fn takes_files(node: &Node) -> bool {
         Kind::DropZone { .. } => true,
         _ => false,
     }
-}
-
-/// Whether process `pid` runs a program of this folder.
-fn runs_from(pid: u32, folder: &Path) -> bool {
-    pid != 0 && crate::front::program_of(pid).and_then(|p| Path::new(&p).canonicalize().ok()).is_some_and(|p| p.starts_with(folder))
 }
 
 fn button_held() -> bool {

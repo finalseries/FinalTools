@@ -131,6 +131,7 @@ mod row_icons;
 use row_icons::*;
 pub use row_icons::{icon_keep, prune_icons};
 mod plugins;
+pub use plugins::farewell::before_uninstall;
 mod pr9;
 mod setup;
 pub use setup::setup_keys;

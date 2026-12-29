@@ -30,7 +30,9 @@
 //! takes one off it (`!gauges` takes it away); `!strip <title>` shows a strip over the input window with all there can be on
 //! it and the picture `strip.png` in its folder, whose second line says what the person did there last (`!strip` takes it away);
 //! `!window` makes its panel a window of its own ([`window`]), and says each key told and each press in a notice; once `keys` is typed there, every key is told until Esc. The command in `on-open.txt` in its folder is carried out at each `Open`,
-//! also where nothing is typed, and the one in `on-start.txt` when the process starts.
+//! also where nothing is typed, and the one in `on-start.txt` when the process starts. Before its removal it does as
+//! `on-removing.txt` says: `stay` answers that it is not to go, `later` that it is, a moment after and from a thread, `exit` ends
+//! without an answer and `silent` gives none; otherwise it may go.
 
 mod blocks;
 #[cfg(windows)]
@@ -125,6 +127,22 @@ impl Plugin for Echo {
             }
         };
         self.show_strip(host);
+    }
+
+    fn removing(&mut self, host: &mut Host) {
+        match std::fs::read_to_string(host.data_dir().join("on-removing.txt")).unwrap_or_default().trim_end() {
+            "stay" => host.removal(false),
+            "later" => {
+                let remote = host.remote();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    remote.removal(true);
+                });
+            }
+            "exit" => std::process::exit(0),
+            "silent" => {}
+            _ => host.removal(true),
+        }
     }
 
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {

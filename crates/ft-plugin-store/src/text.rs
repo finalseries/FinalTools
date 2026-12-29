@@ -1,6 +1,6 @@
 //! Every text the store shows, in the project's interface language and its house style (「」 around names).
 
-use ft_common::lang::{gap, Text};
+use ft_common::lang::{gap, sentences, Text};
 use ft_common::{tr, trf};
 use ft_plugin_core::version::Version;
 
@@ -254,6 +254,46 @@ pub fn remove_failed(why: &str) -> String {
 
 pub fn confirm_remove(name: &str) -> String {
     trf!("确定移除「{name}」？它的文件和设置都会删除。", "Remove “{name}”? Its files and settings will be deleted.")
+}
+
+/// Before the removal of one that says something of its own first, in a window of its own.
+pub fn asked_there(name: &str) -> String {
+    trf!("请在「{name}」打开的窗口里确认。", "Continue in the window that “{name}” opened.")
+}
+
+/// To go on without it, when there is no such window, say.
+pub const WAIT_NO_LONGER: Text = Text::new("不再等待", "Stop Waiting");
+
+/// It is to go, and another step is under way.
+pub fn goes_next(name: &str) -> String {
+    trf!("其他操作完成后移除「{name}」。", "“{name}” will be removed when the other tasks are done.")
+}
+
+/// It could not say it; `told` is what its manifest has for that.
+pub fn unheard(name: &str, told: &str) -> String {
+    sentences([&*trf!("「{name}」没有回应，无法由它自己说明移除后会留下什么。", "“{name}” didn’t respond, so it can’t explain what stays behind after it’s removed."), told, &*trf!("仍要移除「{name}」？它的文件和设置都会删除。", "Remove “{name}” anyway? Its files and settings will be deleted.")])
+}
+
+/// The same, asked while FinalTools is uninstalled.
+pub fn unheard_uninstall(name: &str, told: &str) -> String {
+    sentences([&*trf!("扩展「{name}」没有回应，无法由它自己说明移除后会留下什么。", "The extension “{name}” didn’t respond, so it can’t explain what stays behind after it’s removed."), told, tr!("仍要继续卸载 FinalTools？", "Continue uninstalling FinalTools?")])
+}
+
+pub fn not_removed(name: &str) -> String {
+    trf!("没有移除「{name}」。", "“{name}” wasn’t removed.")
+}
+
+/// One that the person closes, since it is not ended for this while it runs.
+pub fn close_to_remove(name: &str) -> String {
+    trf!("「{name}」正在运行。请先完全退出它，再移除。", "“{name}” is running. Quit it completely, then remove it.")
+}
+
+pub fn close_to_update(name: &str) -> String {
+    trf!("「{name}」正在运行，没有更新，现在的版本可以继续使用。请先完全退出它，再更新。", "“{name}” is running, so it wasn’t updated. You can keep using the current version. To update, quit it completely, then try again.")
+}
+
+pub fn close_to_uninstall(name: &str) -> String {
+    trf!("扩展「{name}」正在运行。请先完全退出它，再点「重试」。", "The extension “{name}” is running. Quit it completely, then click Retry.")
 }
 
 /// The store lists an older version than the one installed.

@@ -59,6 +59,8 @@ pub enum Action {
     Strip(Option<(Box<Strip>, Vec<u8>)>),
     /// The panel, a window of the plug-in's own, was pressed behind another program: the input window comes to the front.
     Front,
+    /// What came of [`crate::Host::removing`]: whether the plug-in is to be removed. Once.
+    Removal { go: bool },
     /// The plug-in is done with its panel: close it.
     Close,
 }

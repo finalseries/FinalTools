@@ -115,7 +115,7 @@ mod tests {
 
     fn found(id: &str, version: &str) -> Found {
         let plugin = Ok(manifest::check(&made(id, version, false)).unwrap());
-        Found { id: id.into(), plugin, outdated: false, outdated_version: None, mark: Some("1".into()), kept: None, place: Some(format!("at-{id}")) }
+        Found { id: id.into(), plugin, removal: None, outdated: false, outdated_version: None, mark: Some("1".into()), kept: None, place: Some(format!("at-{id}")) }
     }
 
     /// The record of a store that made each of these folders.

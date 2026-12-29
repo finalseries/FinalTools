@@ -268,6 +268,8 @@ fn as_manifest(e: &EntryFile) -> Manifest {
         icon: None,
         app: e.app.clone(),
         account: None,
+        close_first: false,
+        removal: None,
     }
 }
 

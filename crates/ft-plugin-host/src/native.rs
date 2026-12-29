@@ -283,6 +283,11 @@ impl Host {
         self.tell(|s| s.strip(act));
     }
 
+    /// The person is about to remove the plug-in. [`Action::Removal`] is its answer, which takes as long as the person does.
+    pub fn removing(&mut self) {
+        self.tell(Session::removing);
+    }
+
     /// What was typed after the keyword, whole.
     pub fn input(&mut self, text: &str) {
         self.tell(|s| s.input(text));
@@ -474,6 +479,7 @@ impl Host {
                 Some(Outgoing::Theme(dark)) => break (wire::encode(&ToProcess::Theme { dark }, &[]), Vec::new()),
                 Some(Outgoing::Shown) => break (wire::encode(&ToProcess::Shown, &[]), Vec::new()),
                 Some(Outgoing::Strip(act)) => break (wire::encode(&ToProcess::Strip(act), &[]), Vec::new()),
+                Some(Outgoing::Removing) => break (wire::encode(&ToProcess::Removing, &[]), Vec::new()),
                 None => return,
             };
             let frame = wire::to_plugin(&message, &[]);

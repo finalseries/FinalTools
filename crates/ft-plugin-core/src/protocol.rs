@@ -322,6 +322,9 @@ pub enum FromPlugin {
     /// the input window comes to the front, and has the keyboard again. The plug-in lets it first (the SDK does), for it is
     /// the one that was pressed. Passed over while the panel is no such window.
     Front,
+    /// The answer to [`crate::process::ToProcess::Removing`], after everything the plug-in had to do for it: whether it is to be
+    /// removed. The host ends it. Passed over where nothing was asked.
+    Removal { go: bool },
     /// The plug-in is done; the host closes the panel and ends it.
     Close,
 }
@@ -595,7 +598,7 @@ impl FromPlugin {
         }
         match self {
             FromPlugin::Ui { tree } => tree.check().map_err(Fault::Tree),
-            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Save { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Front | FromPlugin::Close => Ok(()),
+            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Save { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Close => Ok(()),
             FromPlugin::Write { name, .. } => {
                 if !is_write_name(name) {
                     return Err(Fault::WriteName);
@@ -752,6 +755,7 @@ mod tests {
             FromPlugin::SignIn,
             FromPlugin::Notify { text: "done".into(), level: Level::Warning },
             FromPlugin::Front,
+            FromPlugin::Removal { go: true },
             FromPlugin::Close,
         ];
         for m in msgs {

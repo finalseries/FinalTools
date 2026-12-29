@@ -57,6 +57,10 @@ pub enum ToProcess {
     Shown,
     /// The person did this on the plug-in's strip, which offered it.
     Strip(Act),
+    /// The person is about to remove the plug-in, whose manifest has a `removal`, and no panel opens: it says what stays behind
+    /// and asks what it has to in a window of its own, and answers with [`crate::protocol::FromPlugin::Removal`] once that is done.
+    /// However long the person takes over it, this message is handled when the window is up.
+    Removing,
     /// End now. Sent whether or not the plug-in is at work; soon after it the host ends the process itself.
     Quit,
 }
@@ -178,7 +182,7 @@ mod tests {
 
     #[test]
     fn a_process_message_is_never_read_as_a_plug_ins_nor_the_other_way() {
-        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, host: 7 }, ToProcess::Theme { dark: false }, ToProcess::Shown, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Quit];
+        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, host: 7 }, ToProcess::Theme { dark: false }, ToProcess::Shown, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Removing, ToProcess::Quit];
         for m in to {
             let frame = wire::encode(&m, &[]);
             assert_eq!(wire::decode::<ToProcess>(&frame).unwrap().0, m);

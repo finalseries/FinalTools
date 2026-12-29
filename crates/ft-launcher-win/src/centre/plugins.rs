@@ -88,6 +88,8 @@ pub mod ids {
     pub const VIEW: Id = 1633;
     pub const UPDATE_ALL: Id = 1635;
     pub const IN_ROW: Id = 1636;
+    /// To go on without the plug-in that is asked before its removal.
+    pub const WAIT_NO_LONGER: Id = 1637;
 }
 
 /// The index as the app holds it.
@@ -134,6 +136,8 @@ pub struct InstalledNow {
     pub may_run: bool,
     /// The service of the person's it works with, and what it does there.
     pub app: Option<App>,
+    /// It has something to say before it is removed, and asks itself.
+    pub asks: bool,
     /// The index's entry for a newer version: what an update would install.
     pub update: Option<Entry>,
 }
@@ -154,6 +158,8 @@ pub struct BrokenNow {
     pub why: String,
     /// It was made for an earlier host API: an update puts it right, and nothing else is wrong.
     pub outdated: bool,
+    /// As with [`InstalledNow::asks`].
+    pub asks: bool,
     /// The index's entry under its id, when the index in hand lists one: what 重新安装 would install.
     pub entry: Option<Entry>,
 }
@@ -166,6 +172,24 @@ pub struct GettingNow {
     pub line: String,
     /// Others go first.
     pub waits: bool,
+}
+
+/// The plug-in that is asked before its removal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeavingNow {
+    pub id: String,
+    pub step: Leaving,
+}
+
+/// How far that is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Leaving {
+    /// It has the word.
+    Asked,
+    /// It gave no answer: this is what the person is told, and they decide without it.
+    Unheard(String),
+    /// It is to go, once no other step is under way. There is no way back: it may have deleted its data already.
+    Goes,
 }
 
 /// What a step came to.
@@ -198,6 +222,7 @@ pub struct PluginsNow {
     pub busy: Option<String>,
     /// The plug-ins being fetched, those of that step among them, and those that wait for it.
     pub getting: Vec<GettingNow>,
+    pub leaving: Option<LeavingNow>,
     /// What is wrong whatever the plug-in, until it is put right: files of settings not read or not written.
     pub alerts: Vec<String>,
     /// What the last step came to, or each of several that were under way together; the last one last.
@@ -247,7 +272,14 @@ pub enum PluginsAct {
     UpdateAll,
     /// Install the plug-in with this id as the store lists it, the index fetched first if there is none (快速设置).
     Want(String),
+    /// The person said on the page that it is to go.
     Remove(String),
+    /// The page asked nothing, since the plug-in does ([`InstalledNow::asks`]): it never goes without another answer.
+    AskToLeave(String),
+    /// The person does not wait any longer for the plug-in that is asked before its removal.
+    WaitNoLonger(String),
+    /// The person decided about that plug-in: to remove it though it could not say anything, or not to.
+    Leave(String, bool),
     /// Bring the plug-in up in the input window, which is there.
     Open(String),
     /// Its source, in the browser.
@@ -532,7 +564,7 @@ pub(super) fn can_connect(now: &PluginsNow) -> bool {
 
 /// Whether the list is on its way, or plug-in `id` is: it is not installed or updated now.
 fn is_held(now: &PluginsNow, id: &str) -> bool {
-    now.index == IndexNow::Fetching || now.getting(id).is_some()
+    now.index == IndexNow::Fetching || now.getting(id).is_some() || leaving_of(now, id).is_some()
 }
 
 /// Whether plug-in `id` may be installed or updated now, whatever others are on their way.
@@ -542,7 +574,17 @@ pub(super) fn can_get(now: &PluginsNow, id: &str) -> bool {
 
 /// Whether plug-in `id`, which is here, may be changed or removed now.
 fn is_free(now: &PluginsNow, id: &str) -> bool {
-    now.busy.is_none() && now.getting(id).is_none()
+    now.busy.is_none() && now.getting(id).is_none() && leaving_of(now, id).is_none()
+}
+
+/// Plug-in `id`, while it is asked before its removal.
+fn leaving_of<'a>(now: &'a PluginsNow, id: &str) -> Option<&'a LeavingNow> {
+    now.leaving.as_ref().filter(|l| l.id == id)
+}
+
+/// Whether plug-in `id` asks itself before it is removed: then the page does not.
+fn asks_itself(now: &PluginsNow, id: &str) -> bool {
+    installed_of(now, id).map(|p| p.asks).or_else(|| broken_of(now, id).map(|b| b.asks)).unwrap_or(false)
 }
 
 fn installed_of<'a>(now: &'a PluginsNow, id: &str) -> Option<&'a InstalledNow> {
@@ -869,6 +911,7 @@ fn page_event(event: &Event) -> bool {
 fn installed_event(event: &Event) -> bool {
     let loaded_id = || with_live(|l| loaded(l).map(|p| p.id.clone())).flatten();
     let free = || with_live(|l| l.chosen.as_ref().is_some_and(|id| is_free(&l.now, id))).unwrap_or(false);
+    let leaving = || with_live(|l| leaving_of(&l.now, l.chosen.as_deref()?).cloned()).flatten();
     match event {
         Event::Click(ids::CHECK_UPDATES) => fetch_index(),
         Event::Click(ids::UPDATE_ALL) => bring_all(),
@@ -904,14 +947,30 @@ fn installed_event(event: &Event) -> bool {
             update(with_live(|l| l.chosen.as_deref().filter(|id| can_get(&l.now, id) && l.confirm_remove.is_none()).and_then(|id| reinstall_entry(&l.now, id)).cloned()).flatten());
         }
         Event::Click(ids::REMOVE) => {
-            if free() && with_live(|l| l.confirm_remove.clone_from(&l.chosen)).is_some() {
+            if !free() {
+                return true;
+            }
+            match with_live(|l| l.chosen.clone().filter(|id| asks_itself(&l.now, id))).flatten() {
+                Some(id) => act(PluginsAct::AskToLeave(id)),
+                None => drop(with_live(|l| l.confirm_remove.clone_from(&l.chosen))),
+            }
+            super::focus_on(ids::CANCEL_REMOVE);
+        }
+        Event::Click(ids::CANCEL_REMOVE) => match leaving() {
+            Some(l) => act(PluginsAct::Leave(l.id, false)),
+            None => drop(with_live(|l| l.confirm_remove = None)),
+        },
+        Event::Click(ids::WAIT_NO_LONGER) => {
+            if let Some(l) = leaving() {
+                act(PluginsAct::WaitNoLonger(l.id));
                 super::focus_on(ids::CANCEL_REMOVE);
             }
         }
-        Event::Click(ids::CANCEL_REMOVE) => {
-            with_live(|l| l.confirm_remove = None);
-        }
         Event::Click(ids::CONFIRM_REMOVE) => {
+            if let Some(l) = leaving().filter(|l| matches!(l.step, Leaving::Unheard(_))) {
+                act(PluginsAct::Leave(l.id, true));
+                return true;
+            }
             let id = with_live(|l| l.confirm_remove.take()).flatten();
             if let Some(id) = id.filter(|_| free()) {
                 act(PluginsAct::Remove(id));
@@ -1274,14 +1333,22 @@ fn installed_drawn(l: &Live) -> Drawn {
     Drawn { items, foot, lead: update_all(l).into_iter().chain([check]).collect(), sheet: None }
 }
 
-/// 移除…, and what it asks first.
+/// 移除…, and what it asks first, unless the plug-in does.
 fn remove_items(l: &Live, id: &str, name: &str, items: &mut Vec<Item>) {
     let confirming = l.confirm_remove.as_deref() == Some(id);
+    let cancel = || kit::button(ids::CANCEL_REMOVE, text::CANCEL.s());
     items.push(Item::Gap);
     items.push(kit::buttons([kit::button_if(ids::REMOVE, text::REMOVE.s(), is_free(&l.now, id) && !confirming)]));
     if confirming {
         items.push(kit::warn(&text::confirm_remove(name)));
-        items.push(kit::buttons([kit::button(ids::CONFIRM_REMOVE, text::CONFIRM_REMOVE.s()), kit::button(ids::CANCEL_REMOVE, text::CANCEL.s())]));
+        items.push(kit::buttons([kit::button(ids::CONFIRM_REMOVE, text::CONFIRM_REMOVE.s()), cancel()]));
+    }
+    match leaving_of(&l.now, id).map(|l| &l.step) {
+        Some(Leaving::Unheard(unheard)) => items.extend([kit::warn(unheard), kit::buttons([kit::button(ids::CONFIRM_REMOVE, text::CONFIRM_REMOVE.s()), cancel()])]),
+        // 取消 stands where 移除 comes, so that a second press of 不再等待 removes nothing.
+        Some(Leaving::Asked) => items.extend([kit::note(&text::asked_there(name)), kit::buttons([cancel(), kit::button(ids::WAIT_NO_LONGER, text::WAIT_NO_LONGER.s())])]),
+        Some(Leaving::Goes) => items.push(kit::note(&text::goes_next(name))),
+        None => {}
     }
 }
 
@@ -1482,16 +1549,17 @@ pub(crate) mod tests {
             place: "1".into(),
             may_run: true,
             app: None,
+            asks: false,
             update: None,
         }
     }
 
     fn broken_now(id: &str, entry: Option<Entry>) -> BrokenNow {
-        BrokenNow { id: id.into(), why: "plugin.json: no".into(), outdated: false, entry }
+        BrokenNow { id: id.into(), why: "plugin.json: no".into(), outdated: false, asks: false, entry }
     }
 
     pub(crate) fn now() -> PluginsNow {
-        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], together: 0, wanted: vec![], busy: None, getting: vec![], alerts: vec![], outcomes: vec![], icons: HashMap::new(), pictures: HashMap::new() }
+        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], together: 0, wanted: vec![], busy: None, getting: vec![], leaving: None, alerts: vec![], outcomes: vec![], icons: HashMap::new(), pictures: HashMap::new() }
     }
 
     fn came(id: &str, ok: bool, text: &str) -> LastStep {
@@ -1535,11 +1603,14 @@ pub(crate) mod tests {
             PluginsAct::UpdateAll => n.together = 0,
             PluginsAct::Want(id) => n.wanted.push(id),
             PluginsAct::Look(_) | PluginsAct::Open(_) | PluginsAct::Source(_) => {}
+            PluginsAct::AskToLeave(id) => n.leaving = Some(LeavingNow { id, step: Leaving::Asked }),
+            PluginsAct::WaitNoLonger(id) => n.leaving = Some(LeavingNow { id, step: Leaving::Unheard("it is silent".into()) }),
             PluginsAct::Remove(id) => {
                 n.installed.retain(|p| p.id != id);
                 n.broken.retain(|b| b.id != id);
                 n.outcomes = vec![came(&id, true, &format!("removed {id}"))];
             }
+            PluginsAct::Leave(..) => n.leaving = None,
             PluginsAct::Enable(id, on) => {
                 if let Some(p) = n.installed.iter_mut().find(|p| p.id == id) {
                     p.enabled = Some(on);
@@ -2121,6 +2192,44 @@ pub(crate) mod tests {
             click(ids::REMOVE);
             click(ids::CONFIRM_REMOVE);
             assert!(fold(None, "", false).is_none() && drawn().lead.is_empty() && says(text::EMPTY_INSTALLED.s()) == 1 && enabled(ids::TO_STORE));
+        });
+    }
+
+    /// One that asks itself is not asked about here as well: the page says where, and has a way back. When it could not be
+    /// asked, the page does, with what there is to know.
+    #[test]
+    fn one_that_asks_before_its_removal_is_asked_about_once() {
+        let mut n = now();
+        n.installed = vec![InstalledNow { asks: true, ..installed_now("echo", "0.1.0") }, installed_now("unit", "1.0.0")];
+        with_fake(n, || {
+            enter(PageId::PluginsInstalled);
+            choose_row(0);
+            click(ids::REMOVE);
+            assert_eq!(asked(), [PluginsAct::AskToLeave("echo".into())]);
+            assert!(says(&text::asked_there("echo tool")) == 1 && says(&text::confirm_remove("echo tool")) == 0);
+            assert!(enabled(ids::CANCEL_REMOVE) && button(ids::CONFIRM_REMOVE).is_none() && !enabled(ids::REMOVE) && !enabled(ids::SAVE_KEYWORDS));
+            click(ids::REMOVE);
+            click(ids::CONFIRM_REMOVE);
+            assert_eq!(asked(), [], "what is not on the page is not done");
+            // The person need not wait for one that has no window, and it does not go for that.
+            click(ids::WAIT_NO_LONGER);
+            assert_eq!(asked(), [PluginsAct::WaitNoLonger("echo".into())]);
+            assert!(says("it is silent") == 1 && button(ids::WAIT_NO_LONGER).is_none());
+            // It is to go, and waits: nothing more to press.
+            set(PluginsNow { leaving: Some(LeavingNow { id: "echo".into(), step: Leaving::Goes }), ..current().unwrap() });
+            refresh();
+            assert!(says(&text::goes_next("echo tool")) == 1 && button(ids::CANCEL_REMOVE).is_none() && button(ids::CONFIRM_REMOVE).is_none());
+            for (press, go) in [(ids::CANCEL_REMOVE, false), (ids::CONFIRM_REMOVE, true)] {
+                set(PluginsNow { leaving: Some(LeavingNow { id: "echo".into(), step: Leaving::Unheard("it is silent".into()) }), ..current().unwrap() });
+                refresh();
+                assert!(says("it is silent") == 1 && enabled(ids::CONFIRM_REMOVE) && enabled(ids::CANCEL_REMOVE));
+                // The other one is asked about here, and what is said of the first stays with it.
+                choose_row(1);
+                assert!(says("it is silent") == 0 && enabled(ids::REMOVE));
+                choose_row(0);
+                click(press);
+                assert_eq!(asked(), [PluginsAct::Leave("echo".into(), go)]);
+            }
         });
     }
 

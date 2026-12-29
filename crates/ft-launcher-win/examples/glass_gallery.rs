@@ -1101,6 +1101,7 @@ mod store {
             place: String::new(),
             may_run: true,
             app: None,
+            asks: false,
             update: None,
         }
     }
@@ -1229,6 +1230,7 @@ mod store {
                 wanted: Vec::new(),
                 busy: None,
                 getting: Vec::new(),
+                leaving: None,
                 alerts: Vec::new(),
                 outcomes: Vec::new(),
                 icons,

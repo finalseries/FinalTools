@@ -190,6 +190,7 @@ pub fn run<P: Plugin>() -> ! {
             }
             Ok((ToProcess::Shown, _)) => plugin.shown(&mut host),
             Ok((ToProcess::Strip(act), _)) => plugin.strip(act, &mut host),
+            Ok((ToProcess::Removing, _)) => plugin.removing(&mut host),
             Ok((ToProcess::Quit, _)) => {
                 plugin.quit(&mut host);
                 // `exit` drops nothing, and what the plug-in holds may write on its way out.
