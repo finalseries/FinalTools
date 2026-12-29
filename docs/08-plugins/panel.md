@@ -107,6 +107,18 @@ of another only fades to its colours. A question that is taken opens a ring of l
 While only the lights drift there are 15 pictures a second, while an answer comes 30, and as many as the screen has while something is on its way.
 After 45 seconds without a key or the pointer the lights come to rest and nothing is drawn until there is something new. With 动画效果 off in Windows nothing moves and the colours only change; in high contrast there are no colours.
 
+**A ticket.** A large panel whose tree has a `ticket` (`design.md`, section 3) is drawn as one (`plugin_panel/ticket.rs`).
+
+- The ticket is 760 by 312 units, its stub 250 of them, with round corners and a bite at both ends of the line it is torn along. It is on
+  paper whatever the person's theme is, a little darker beside a dark window, with brown ink and an orange red (`Theme::paper`). The stubs of those before are at the bottom, at most five
+  side by side; in a dark window they are the paper's shade (`Theme::stub`). In high contrast all of them are lines on the system's ground.
+- Buttons and selects on it are words without a frame until the pointer or the focus is on them; only the strong button has a shape.
+- A stub's buttons are in the place of its two small lines while the pointer is on it or the keys chose it. The keys are those of any list.
+- The next one looks out 42 units from under it.
+
+What moves, in 0.42 seconds each: the stub goes off a little to the right and down when the ticket is torn, and a new one comes from above. What is there when the
+panel opens does not move, and with 动画效果 off in Windows nothing does.
+
 ## 3. Keyboard and focus
 
 The focus is GPUI's own. The input box, the enabled buttons, sliders, choices, selects and toggles, the text fields and areas, the lists with rows and the galleries with tiles are the stops,

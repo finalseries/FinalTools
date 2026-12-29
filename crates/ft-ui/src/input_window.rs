@@ -4066,6 +4066,119 @@ mod tests {
         tree
     }
 
+    /// A panel that is a ticket, with a list of stubs under it.
+    fn ticket(torn: bool, on_it: bool) -> Tree {
+        let text = |id: &str, style| node(id, Kind::Text { text: id.into(), style });
+        let button = |id: &str, strong| node(id, Kind::Button { label: id.into(), enabled: true, strong });
+        let days = vec![RowButton { id: "one".into(), label: "1 天".into() }, RowButton { id: "week".into(), label: "7 天".into() }];
+        let mut children = vec![node("drop", Kind::DropZone { label: "x".into(), accept: vec![], multiple: true, slim: false })];
+        if on_it {
+            children.extend([
+                text("name", TextStyle::Title),
+                node("files", Kind::List { rows: (0..3).map(|i| row(&format!("f{i}"), "很长的文件名".repeat(9).as_str(), &["cross"])).collect() }),
+                text("left", TextStyle::Hint),
+                node("bar", Kind::Progress { value: Some(0.4) }),
+                node("days", Kind::Select { label: "保留".into(), options: days, chosen: "week".into(), placeholder: String::new(), enabled: true }),
+                button("go", true),
+                button("stop", false),
+                text("waits", TextStyle::Body),
+            ]);
+        }
+        children.push(node("kept", Kind::List { rows: (0..23).map(|i| row(&format!("k{i}"), "海报", &["copy", "delete"])).collect() }));
+        let ids = |ids: &[&str]| if on_it { ids.iter().map(|i| i.to_string()).collect() } else { Vec::new() };
+        let ticket = pui::Ticket { paper: ids(&["name", "files", "left", "bar"]), stub: ids(&["days", "go", "stop"]), torn, stopped: false, next: ids(&["waits"]), kept: "kept".into(), soon: vec!["k1".into()], over: vec!["k2".into()] };
+        children.push(node("ticket", Kind::Ticket(Box::new(ticket))));
+        let tree = Tree { root: node("root", Kind::Column { children }) };
+        tree.check().expect("a tree");
+        tree
+    }
+
+    /// The parts of a ticket stand on it, are pressed as anywhere, and the stub goes off when it is torn.
+    #[gpui::test]
+    fn a_ticket_has_its_parts_on_it_and_loses_its_stub(cx: &mut TestAppContext) {
+        let host = PanelHost::open(ticket(false, true));
+        host.room.set(Some(500.0));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(gpui::size(px(980.0), px(640.0)));
+        redraw(cx, &view, window);
+        host.events.borrow_mut().clear();
+        let drawn = |cx: &mut TestAppContext, id: &str| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap_or_else(|| panic!("{id} was drawn"));
+        let row_button = |list: &str, row: &str, button: &str| [PanelEvent::Component(pui::Event::RowButton { list: list.into(), row: row.into(), button: button.into() })];
+        let click = |cx: &mut TestAppContext, id: &str| {
+            // The buttons of a row are there once the pointer is on it.
+            let at = centre_of(cx, &view, id);
+            gpui::VisualTestContext::from_window(window, cx).simulate_mouse_move(at, None, Modifiers::none());
+            redraw(cx, &view, window);
+            gpui::VisualTestContext::from_window(window, cx).simulate_click(at, Modifiers::none());
+            redraw(cx, &view, window);
+        };
+
+        let (bar, left, files, go, days, waits, kept) = (drawn(cx, "bar"), drawn(cx, "left"), drawn(cx, "files"), drawn(cx, "go"), drawn(cx, "days"), drawn(cx, "waits"), drawn(cx, "kept"));
+        assert!(files.bottom() <= left.top() && left.bottom() <= bar.top() && bar.bottom() < waits.top() && waits.bottom() < kept.top(), "{files:?} {left:?} {bar:?} {waits:?} {kept:?}");
+        assert!(bar.right() < go.left() && days.bottom() < go.top() && go.size.width > px(180.0), "{bar:?} {days:?} {go:?}");
+        assert!(view.read_with(cx, |v, _| v.panel.drawn("drop")).is_none(), "the whole panel takes files");
+        let (first, second, third) = (drawn(cx, "files/f0"), drawn(cx, "files/f1"), drawn(cx, "files/f2"));
+        assert!(first.right() <= second.left() + px(0.5) && first.top() == second.top() && third.top() >= first.bottom() && second.right() < go.left(), "two side by side: {first:?} {second:?} {third:?}");
+        let (one, five, six) = (drawn(cx, "kept/k0"), drawn(cx, "kept/k4"), drawn(cx, "kept/k5"));
+        assert!(one.top() == five.top() && six.top() > one.bottom() && five.right() <= px(980.0), "{one:?} {five:?} {six:?}");
+
+        click(cx, "files/f1/cross");
+        assert_eq!(host.told(), row_button("files", "f1", "cross"));
+        click(cx, "go");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Clicked { id: "go".into() })]);
+        // A select is its words, and opens a menu as any does.
+        click(cx, "days/box");
+        let menu = drawn(cx, "days/menu/week");
+        assert!(menu.right() <= px(980.0) && menu.bottom() <= px(640.0), "{menu:?}");
+        cx.simulate_keystrokes(window, "up enter");
+        redraw(cx, &view, window);
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Chosen { id: "days".into(), option: "one".into() })]);
+
+        // The keys go through the stubs, which are scrolled to, and to their buttons.
+        click(cx, "kept/k0");
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::RowClicked { list: "kept".into(), row: "k0".into() })]);
+        cx.simulate_keystrokes(window, "shift-tab tab");
+        redraw(cx, &view, window);
+        while focused_control(cx, &view, window) != Some("kept".into()) {
+            cx.simulate_keystrokes(window, "tab");
+            redraw(cx, &view, window);
+        }
+        for _ in 0..22 {
+            cx.simulate_keystrokes(window, "down");
+            redraw(cx, &view, window);
+        }
+        redraw(cx, &view, window);
+        let (last, panel) = (drawn(cx, "kept/k22"), view.read_with(cx, |v, _| v.panel.view_bounds()));
+        assert!(last.top() >= panel.top() && last.bottom() <= panel.bottom(), "{last:?} {panel:?}");
+        cx.simulate_keystrokes(window, "right enter");
+        assert_eq!(host.told(), row_button("kept", "k22", "copy"));
+
+        // Torn, the stub goes; a new ticket has its own.
+        let before = drawn(cx, "go").left() - drawn(cx, "bar").right();
+        let settle = |cx: &mut TestAppContext| {
+            for _ in 0..12 {
+                std::thread::sleep(std::time::Duration::from_millis(45));
+                redraw(cx, &view, window);
+            }
+        };
+        host.tree.replace(Some(Rc::new(ticket(true, true))));
+        settle(cx);
+        assert_eq!(drawn(cx, "go").left() - drawn(cx, "bar").right(), before + px(20.0));
+        host.tree.replace(Some(Rc::new(ticket(false, true))));
+        settle(cx);
+        assert_eq!(drawn(cx, "go").left() - drawn(cx, "bar").right(), before);
+
+        // With nothing on the ticket the stubs have the panel, and one that is not large has all of it one under the other.
+        host.tree.replace(Some(Rc::new(ticket(false, false))));
+        redraw(cx, &view, window);
+        redraw(cx, &view, window);
+        assert!(drawn(cx, "kept/k22").bottom() <= px(640.0 - footer::HEIGHT));
+        host.tree.replace(Some(Rc::new(ticket(false, true))));
+        host.room.set(None);
+        redraw(cx, &view, window);
+        assert!(drawn(cx, "drop").bottom() <= drawn(cx, "name").top() && drawn(cx, "bar").bottom() <= drawn(cx, "days").top());
+    }
+
     fn type_in(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, text: &str) {
         gpui::VisualTestContext::from_window(window, cx).simulate_input(text);
     }

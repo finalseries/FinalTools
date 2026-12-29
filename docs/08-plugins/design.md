@@ -300,6 +300,7 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `picture` | `picture` (`{ source: "file", file }` for a dropped file, which the host reads itself, or `{ source: "sent", picture }` for one the plug-in sent), `caption`, `large` (default off: for the picture the panel is about), `spots: [{ id, x, y, width, height, round }]` (up to 32, default none: places on it that are buttons, in parts of its own width and height from its top left corner; `round`, default off, is the ellipse in that box) | `spot_clicked { id, spot }` |
 | `icon` | `picture`, as above: a logo or a sign in a row, in its own colours, so the plug-in sends the one for the theme | |
 | `chat` | `who`, `faces`, `model`, `groups`, `open`, `waiting`, `turns`, `begins`, `busy`, `taken`: what of the panel is what of a talk (below) | |
+| `ticket` | `paper`, `stub`, `torn`, `stopped`, `next`, `kept`, `soon`, `over`: what of the panel is what of a ticket (below) | |
 | `divider` | | |
 | `window` | `window` (the handle of a window of the plug-in's own process), `height` (units under the input row; with `large` in the manifest it is as high as that), `back` (default off: Esc is the plug-in's), `keys` (default off: every key but Alt+F4 is the plug-in's, and the box takes none). The whole tree alone: in another component it is a fault | `key { key, ctrl, alt, shift, win, held }` |
 
@@ -382,6 +383,25 @@ At most one in a tree. The parts it names stand in the column itself, not deeper
 | `begins` | Nothing was asked yet |
 | `busy` | The last turn is being answered |
 | `taken` | How many questions the plug-in took from the input box since the panel opened. With one more the program empties the box, unless something else was typed there since Enter or the first action was pressed; the plug-in is told of the empty box as of any other text |
+
+**A ticket.** `ticket` is like `chat`: it names other components of the tree's column, and a panel that is `large` is then drawn as a
+piece of paper with a stub that is torn off when it is done (`panel.md`, section 2). It is for one thing that is made ready, goes on for a while and is
+over, such as files that are sent. Their events are the same ones, a plug-in puts it last, and a program before this one shows the panel without it.
+At most one in a tree, not beside a `chat`. The parts it names are children of the tree's `column` itself; a name of nothing, one named twice, and a row that is not there are a fault.
+
+| Field | |
+| --- | --- |
+| `paper` | What is on the paper, from its top: the first `title` is its large text, alone or as the first of a `row` of texts, which are small beside it, a `list` is names side by side, a `progress` the bars at its foot, with a `hint` just before it over them |
+| `stub` | What is on the stub, from its top; from the first `button` on it stands at the bottom. The `strong` button is as wide as the stub, and says Enter while the focus is in the input box: the plug-in does on `entered` what that button does |
+| `torn` | It is done: the stub is off. A ticket that is not torn after one that was is a new one |
+| `stopped` | Something keeps it from going on: its hints are in the colour of a warning |
+| `next` | What is seen of the one after it, or nothing |
+| `kept` | The `list` of those before, or empty: each row a small stub, whose buttons are there under the pointer |
+| `soon`, `over` | The rows of `kept` that are over soon, and those that are over |
+
+Without anything in `paper` and `stub` the stubs have the panel for themselves. A `drop_zone` is not drawn in such a panel: the whole panel takes
+the files, and the ticket has a ring while they are over it. There are no more than about eight names, three lines of settings and one strong button on a ticket; what
+is more is cut off, so a plug-in says "还有 29 个" itself.
 
 **Actions.** What can be done on the panel, said once: at most one `actions` in a tree, wherever in it, and it is drawn in
 the bar at the bottom of the window, which does not scroll. The first action is the main one: a button, which Ctrl+Enter presses from
