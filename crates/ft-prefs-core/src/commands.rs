@@ -181,8 +181,8 @@ impl Row {
 
     /// Whether the row can be asked for `op`: only what it allows is offered.
     pub fn allows(&self, op: Op) -> bool {
-        if self.absent.is_some() || op == Op::Retarget {
-            return self.absent.is_some() && op == Op::Retarget;
+        if self.absent.is_some() {
+            return op == Op::Retarget;
         }
         match (op, &self.id) {
             // REQ-425: anything but a content action can be pinned and be a command hotkey's target; a disabled one too
