@@ -300,10 +300,13 @@ pub fn show(key: &EntryKey) -> bool {
     })
 }
 
-/// Narrows the column to what has a hotkey, what waits for the person first. A list over the window goes: it would cover
-/// the column.
+/// Narrows the column to what has a hotkey, what waits for the person first. What lies over the window would cover the
+/// column: a list goes, and a question is answered no.
 pub fn show_hotkeys() {
     command_hotkeys::close();
+    if asking() {
+        flow_step(|f, w| f.close(w));
+    }
     with_state(|st| {
         st.over = Over::Nothing;
         st.stop_typing();
@@ -314,6 +317,7 @@ pub fn show_hotkeys() {
         st.at = 0;
         st.list();
     });
+    recording_stays();
 }
 
 fn say(t: &str) {
@@ -1335,6 +1339,12 @@ mod tests {
             did(no);
             assert_eq!((asked(), listed().0.len()), (None, 4));
         }
+        // A notice about a hotkey brings the page up while the question stands.
+        did(Event::Press(ID_LIST, 2));
+        show_hotkeys();
+        did(Event::Choose(ID_FILTER, 2));
+        assert_eq!((asked(), listed().0.len(), chosen().unwrap().name), (None, 4, "gone1.txt".into()));
+        did(Event::Select(ID_LIST, 2));
         did(Event::Click(ID_REMOVE));
         did(Event::Click(ID_CONFIRM_OK));
         assert_eq!((asked(), listed()), (None, (vec!["gone1.txt".into(), "gone2.txt".into(), "b.txt".into()], "b.txt".into())));
