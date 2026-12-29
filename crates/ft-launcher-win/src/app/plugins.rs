@@ -120,6 +120,7 @@ use ft_ui::plugin_panel::{self, Notice, PanelEvent, PanelScene};
 mod amount;
 pub(super) mod auto;
 mod background;
+pub(in crate::app) mod farewell;
 mod getting;
 mod kept;
 #[cfg(any(test, feature = "desktop-tests"))]
@@ -1385,6 +1386,8 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
             Action::Notify { text, level } => Some(Step::Notify { text, level }),
             // Taken out before.
             Action::Gauges(_) | Action::Strip(_) => None,
+            // Nobody asked it: that is [`farewell`]'s, whose plug-in has no panel.
+            Action::Removal { .. } => None,
             Action::Close => Some(Step::Close),
         })
         .collect()
@@ -2575,7 +2578,7 @@ impl Plugins {
     /// background only while it is at work.
     pub(super) fn busy(&self) -> bool {
         self.is_open() || self.pending != 0 || self.alive.load(Ordering::Acquire) > self.background.resting()
-            || LIVE.with(|live| live.try_borrow().map_or(true, |state| state.as_ref().is_some_and(|s| s.job.is_some() || !s.getting.is_empty())))
+            || LIVE.with(|live| live.try_borrow().map_or(true, |state| state.as_ref().is_some_and(|s| s.job.is_some() || !s.getting.is_empty() || s.farewell.is_some())))
     }
 
     /// Whether plug-in `id` is open or at work, or may be: its files are then not changed unasked.
@@ -2585,6 +2588,12 @@ impl Plugins {
             || self.pending != 0
             || self.closing.iter().any(|(w, stop)| w == id && !stop.is_gone(Duration::ZERO))
             || self.background.works(id)
+            || self.runs(id) && self.runtime.plugins().iter().any(|p| p.id == id && p.close_first)
+    }
+
+    /// Whether the program of plug-in `id` runs, with a panel or not, at work or not.
+    pub(super) fn runs(&self, id: &str) -> bool {
+        self.running().iter().any(|(r, _)| r == id) || self.closing.iter().any(|(w, stop)| w == id && !stop.is_gone(Duration::ZERO))
     }
 
     /// What the open panel shows, once the plug-in has shown something.
@@ -3792,6 +3801,8 @@ mod panel_tests {
             icon: None,
             app: None,
             account: None,
+            close_first: false,
+            removal: None,
         }
     }
 
@@ -6456,6 +6467,7 @@ mod panel_tests {
             pictures: StorePictures::default(),
             auto: auto::Unasked::default(),
             together: together::Together::default(),
+            farewell: None,
         };
         LIVE.with(|l| *l.borrow_mut() = Some(live));
         rescan();
@@ -8201,6 +8213,8 @@ enum Arrived {
     Package(String, Result<Box<Package>, String>),
     /// The same, for one of those the person asked for ([`getting`]).
     Got(String, Result<Box<Package>, String>),
+    /// What this plug-in said to its removal.
+    Farewell(String, farewell::Said),
 }
 
 /// The step under way: one at a time, beside those in [`getting`].
@@ -8266,6 +8280,8 @@ struct Live {
     auto: auto::Unasked,
     /// 全部更新.
     together: together::Together,
+    /// The plug-in that is asked before its removal.
+    farewell: Option<farewell::Farewell>,
 }
 
 impl Live {
@@ -8289,6 +8305,11 @@ impl Live {
     fn unsaid(&mut self, id: Option<&str>) {
         let several = !self.getting.is_empty() || self.together.under_way().is_some();
         self.outcomes.retain(|o| several && o.plugin.as_deref() != id);
+    }
+
+    /// What the installed plug-in `id` is called.
+    fn name_of(&self, id: &str) -> String {
+        self.found.iter().find(|f| f.id == id).and_then(|f| f.plugin.as_ref().ok()).map_or_else(|| id.to_string(), |p| p.name.clone())
     }
 
     /// The last step's own words.
@@ -8487,6 +8508,7 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         pictures: StorePictures::default(),
         auto: auto::Unasked::new(auto_update),
         together: together::Together::default(),
+        farewell: None,
     };
     LIVE.with(|l| *l.borrow_mut() = Some(live));
     if !forgotten.is_empty() || !recorded.is_empty() {
@@ -8651,6 +8673,7 @@ pub(super) fn drain() {
                 if with_live(|l| std::mem::take(&mut l.auto.step)).unwrap_or(false) {
                     auto::fetched(&id, result, stopped);
                     go_on();
+                    farewell::go_on();
                     changed();
                     continue;
                 }
@@ -8673,8 +8696,10 @@ pub(super) fn drain() {
                 together::go_on();
             }
             Arrived::Got(id, result) => getting::came(&id, result),
+            Arrived::Farewell(id, said) => farewell::came(&id, said),
         }
         go_on();
+        farewell::go_on();
         changed();
     }
 }
@@ -8870,6 +8895,11 @@ fn index_now(fetching: bool, index: &Option<StoreIndex>, failed: &Option<FetchFa
 /// another installation does not take over the settings of one removed: [`install::install_recorded`]), the pages
 /// told.
 fn install_package(package: &Package, name: &str) {
+    if farewell::is_kept_by_running(&package.plugin.id, false) {
+        log(&format!("plugins: {} not installed: it runs, and the person closes it first", package.plugin.id));
+        with_live(|l| l.say_of(&package.plugin.id, false, text::close_to_update(name)));
+        return;
+    }
     let had = with_live(|l| l.found.iter().any(|f| f.id == package.plugin.id && f.plugin.is_ok())).unwrap_or(false);
     let result = ready_for(&package.plugin.id).and_then(|()| {
         with_live(|l| install::install_recorded(&StdFs, &l.plugins_dir, &mut l.record, package, &nonce())).unwrap_or_else(|| Err(install::Failure::Folder("no state".into()))).map_err(|e| e.to_string())
@@ -9104,7 +9134,7 @@ fn remove(id: &str) {
             l.say_of(id, false, text::BUSY);
             return None;
         }
-        let name = l.found.iter().find(|f| f.id == id).and_then(|f| f.plugin.as_ref().ok()).map(|p| p.name.clone()).unwrap_or_else(|| id.to_string());
+        let name = l.name_of(id);
         // Asked while the folder is there: what is kept goes only if this installation saved it.
         let data_dir = l.plugins_dir.parent().map(Path::to_path_buf).unwrap_or_default();
         let kept = kept::mark_of(&data_dir, id);
@@ -9229,6 +9259,7 @@ pub(super) fn stop() {
     let Some((cancel, job_stop, workers)) = with_live(|l| {
         l.pictures.stop();
         l.together.stop();
+        farewell::stop(l);
         getting::stop(l);
         let workers = l.worker.take().into_iter().chain(l.getters.drain(..)).chain(l.pictures.workers.drain(..)).chain(l.together.workers()).collect::<Vec<_>>();
         (l.cancel.clone(), l.job_stop.clone(), workers)
@@ -9283,10 +9314,11 @@ fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
                     may_run: !l.record_known || f.may_run(&l.record),
                     place: f.place.clone().unwrap_or_default(),
                     app: p.app.clone(),
+                    asks: farewell::asks(l, f),
                     update: ft_plugin_store::catalog::update_for(p, index).cloned(),
                 });
             }
-            Err(why) => broken.push(BrokenNow { id: f.id.clone(), why: why.clone(), outdated: f.outdated, entry: index.iter().find(|e| e.id == f.id).cloned() }),
+            Err(why) => broken.push(BrokenNow { id: f.id.clone(), why: why.clone(), outdated: f.outdated, asks: farewell::asks(l, f), entry: index.iter().find(|e| e.id == f.id).cloned() }),
         }
     }
     (loaded, broken)
@@ -9332,6 +9364,7 @@ fn now_of(l: &Live) -> PluginsNow {
         wanted: l.wanted.now.iter().chain(&l.wanted.ids).cloned().collect(),
         busy,
         getting,
+        leaving: l.farewell.as_ref().map(farewell::Farewell::now),
         alerts,
         outcomes: l.outcomes.clone(),
         // Asked of the window, as what runs ([`current`]).
@@ -9376,7 +9409,7 @@ pub(super) fn update_these(these: &[(String, Version)]) {
 
 /// Whether a step of the store is under way, or those chosen in the installer are still to come.
 pub(super) fn stepping() -> bool {
-    LIVE.with(|l| l.try_borrow().is_ok_and(|l| l.as_ref().is_some_and(|l| l.job.is_some() || !l.getting.is_empty() || l.wanted.busy())))
+    LIVE.with(|l| l.try_borrow().is_ok_and(|l| l.as_ref().is_some_and(|l| l.job.is_some() || !l.getting.is_empty() || l.farewell.is_some() || l.wanted.busy())))
 }
 
 /// How far 全部更新 is.
@@ -9418,11 +9451,14 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
             });
             go_on();
         }
-        PluginsAct::Remove(id) => remove(&id),
+        PluginsAct::Remove(id) => farewell::begin(&id),
+        PluginsAct::Leave(id, go) => farewell::decide(&id, go),
         PluginsAct::Enable(id, on) => set_enabled(&StdFs, &id, on),
         PluginsAct::Background(id, on) => set_background(&id, on),
         PluginsAct::InRow(id, on) => set_gauges(&id, on),
         PluginsAct::End(id) => {
+            // Such as that it runs and is to be closed first.
+            with_live(|l| l.unsaid(Some(&id)));
             #[cfg(not(test))]
             super::gui::end_plugin(&id);
             #[cfg(test)]
@@ -9464,7 +9500,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
     }
     super::write_test_state();
-    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), together: 0, wanted: Vec::new(), busy: None, getting: Vec::new(), alerts: Vec::new(), outcomes: Vec::new(), icons: HashMap::new(), pictures: HashMap::new() })
+    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), together: 0, wanted: Vec::new(), busy: None, getting: Vec::new(), leaving: None, alerts: Vec::new(), outcomes: Vec::new(), icons: HashMap::new(), pictures: HashMap::new() })
 }
 
 /// The source of the plug-in the index lists under `id`, in the person's browser.
@@ -9595,6 +9631,8 @@ mod tests {
             icon: None,
             app: None,
             account: None,
+            close_first: false,
+            removal: None,
         }
     }
 
@@ -9900,6 +9938,7 @@ mod tests {
             pictures: StorePictures::default(),
             auto: auto::Unasked::default(),
             together: together::Together::default(),
+            farewell: None,
         }
     }
 

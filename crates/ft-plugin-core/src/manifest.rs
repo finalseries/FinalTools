@@ -92,6 +92,14 @@ pub struct Manifest {
     /// ([`crate::protocol::FromPlugin::Pass`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountUse>,
+    /// Whether its program is never ended for an update: while it runs, the person is asked to close it first.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub close_first: bool,
+    /// That there is something to say or to ask before the plug-in is removed, which its own program does
+    /// ([`crate::process::ToProcess::Removing`]). The text is what the person is told in its place where that program cannot be
+    /// asked. Such a plug-in is not ended for its removal either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal: Option<String>,
 }
 
 /// A use of the person's account that FinalTools gives passes for.
@@ -156,6 +164,8 @@ pub struct Plugin {
     pub icon: Option<String>,
     pub app: Option<App>,
     pub account: Option<AccountUse>,
+    pub close_first: bool,
+    pub removal: Option<String>,
 }
 
 impl Plugin {
@@ -187,6 +197,8 @@ impl Plugin {
             icon: self.icon.clone(),
             app: self.app.clone(),
             account: self.account,
+            close_first: self.close_first,
+            removal: self.removal.clone(),
         }
     }
 }
@@ -311,6 +323,7 @@ pub enum Refusal {
     Icon,
     /// The service or a tool is not a name of one, or there are no tools, too many, or a repeat.
     App,
+    Removal,
 }
 
 impl fmt::Display for Refusal {
@@ -332,6 +345,7 @@ impl fmt::Display for Refusal {
             Refusal::Permissions => write!(f, "permissions are not part of host API {API}: a plug-in runs with everything the person can do"),
             Refusal::Icon => write!(f, "icon is not a plain .png file name"),
             Refusal::App => write!(f, "app is not a service of 1 to {MAX_SERVICE} of a-z, 0-9, _ and - with 1 to {MAX_TOOLS} distinct tools of 1 to {MAX_TOOL} of A-Z, 0-9 and _"),
+            Refusal::Removal => write!(f, "removal is empty, longer than {MAX_DESCRIPTION} characters, or has control characters or outer spaces"),
         }
     }
 }
@@ -402,6 +416,9 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
             return Err(Refusal::App);
         }
     }
+    if m.removal.as_ref().is_some_and(|text| !is_text(text, MAX_DESCRIPTION, true)) {
+        return Err(Refusal::Removal);
+    }
     Ok(Plugin {
         api: m.api,
         id: m.id.clone(),
@@ -422,7 +439,16 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
         icon: m.icon.clone(),
         app: m.app.clone(),
         account: m.account,
+        close_first: m.close_first,
+        removal: m.removal.clone(),
     })
+}
+
+/// What a `plugin.json` says is to be told before its plug-in is removed, also where the rest of it does not pass [`decode`]:
+/// the person may remove one that does not load.
+pub fn removal_in(text: &str) -> Option<String> {
+    let whole = (text.len() <= MAX_MANIFEST).then(|| serde_json::from_str::<Value>(text).ok()).flatten()?;
+    whole.get("removal")?.as_str().filter(|said| is_text(said, MAX_DESCRIPTION, true)).map(str::to_string)
 }
 
 fn repeats(items: &[String]) -> bool {
@@ -466,6 +492,8 @@ mod tests {
             icon: Some("icon.png".into()),
             app: Some(app("gmail", &["GMAIL_FETCH_EMAILS"])),
             account: Some(AccountUse::Send),
+            close_first: true,
+            removal: Some("It keeps its notes in Documents.".into()),
         }
     }
 
@@ -480,6 +508,26 @@ mod tests {
         assert_eq!(with(r#""of a later host""#), Ok(Some(AccountUse::Unknown)));
         assert_eq!(with("null"), Ok(None));
         assert!(!encode(&Manifest { account: None, ..good() }).contains("account"), "what is not there is not written");
+    }
+
+    #[test]
+    fn what_is_said_before_a_removal_is_a_text_and_is_found_in_a_broken_manifest_too() {
+        let with = |said: &str| Manifest { removal: Some(said.into()), ..good() };
+        let longest = "停".repeat(MAX_DESCRIPTION);
+        assert_eq!(check(&with(&longest)).map(|p| p.removal), Ok(Some(longest)));
+        for bad in ["", " a", "a\nb", &"停".repeat(MAX_DESCRIPTION + 1)] {
+            assert_eq!(check(&with(bad)), Err(Refusal::Removal), "{bad:?}");
+            assert_eq!(removal_in(&encode(&with(bad))), None, "{bad:?}");
+        }
+        let other = encode(&Manifest { api: API + 1, ..with("Items stay off.") });
+        assert_eq!(decode(&other), Err(Refusal::Api(API + 1)));
+        assert_eq!(removal_in(&other).as_deref(), Some("Items stay off."));
+        assert_eq!(removal_in(r#"{"removal":"Items stay off."}"#).as_deref(), Some("Items stay off."));
+        for none in ["", "[]", "{", r#"{"removal":true}"#, &encode(&Manifest { removal: None, ..good() })] {
+            assert_eq!(removal_in(none), None, "{none:?}");
+        }
+        let plain = encode(&Manifest { removal: None, close_first: false, ..good() });
+        assert!(!plain.contains("removal") && !plain.contains("close_first"), "what is not there is not written");
     }
 
     #[test]

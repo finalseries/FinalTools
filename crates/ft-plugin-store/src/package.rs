@@ -212,6 +212,8 @@ pub(crate) mod tests {
             icon: None,
             app: None,
             account: None,
+            close_first: false,
+            removal: None,
         }
     }
 

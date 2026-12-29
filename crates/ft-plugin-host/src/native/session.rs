@@ -33,6 +33,7 @@ pub(crate) enum Outgoing {
     Theme(bool),
     Shown,
     Strip(Act),
+    Removing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +122,8 @@ pub(crate) struct Session {
     unheard: Vec<Typed>,
     /// The person is yet to be told that something was not.
     untold: bool,
+    /// It was asked about its removal, and has not answered.
+    removing: bool,
     queue: VecDeque<Outgoing>,
 }
 
@@ -148,6 +151,7 @@ impl Session {
             answered: None,
             unheard: Vec::new(),
             untold: false,
+            removing: false,
             queue: VecDeque::new(),
         }
     }
@@ -359,6 +363,12 @@ impl Session {
     pub(crate) fn strip(&mut self, act: Act) {
         self.queue.retain(|o| !matches!(o, Outgoing::Strip(was) if was.gives_way(&act)));
         self.queue.push_back(Outgoing::Strip(act));
+    }
+
+    pub(crate) fn removing(&mut self) {
+        if !std::mem::replace(&mut self.removing, true) {
+            self.queue.push_back(Outgoing::Removing);
+        }
     }
 
     pub(crate) fn input(&mut self, text: &str) {
@@ -595,6 +605,12 @@ impl Session {
         if let FromPlugin::Strip { strip } = message {
             return Ok(Some(Action::Strip(strip.map(|s| (s, payload.to_vec())))));
         }
+        if let FromPlugin::Removal { go } = message {
+            // No answer to a question that is still on its way.
+            let asked = self.removing && !self.queue.contains(&Outgoing::Removing);
+            self.removing &= !asked;
+            return Ok(asked.then_some(Action::Removal { go }));
+        }
         if let FromPlugin::Pass { request } = message {
             // With a panel or not: a plug-in that goes on without one may be sending a file still.
             if self.account.is_none() {
@@ -612,7 +628,7 @@ impl Session {
                 FromPlugin::Http { request, .. } => self.answer(Pending::Http.failed(request)),
                 FromPlugin::Save { request } => self.answer(Pending::Save.failed(request)),
                 FromPlugin::Tool { request, .. } => self.answer(Pending::Tool.failed(request)),
-                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Front | FromPlugin::Close => Ok(None),
+                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Close => Ok(None),
             };
         }
         let action = match message {
@@ -680,7 +696,7 @@ impl Session {
             FromPlugin::Notify { text, level } => Action::Notify { text, level },
             FromPlugin::Pass { .. } | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } => return Ok(None),
             FromPlugin::Front if self.tree.as_ref().is_some_and(Tree::is_window) => Action::Front,
-            FromPlugin::Front => return Ok(None),
+            FromPlugin::Front | FromPlugin::Removal { .. } => return Ok(None),
             FromPlugin::Close => {
                 self.shut(false);
                 Action::Close
@@ -699,7 +715,7 @@ fn has_extension(name: &str, extension: &str) -> bool {
 fn asks(message: &FromPlugin) -> Option<RequestId> {
     match message {
         FromPlugin::Read { request, .. } | FromPlugin::Write { request, .. } | FromPlugin::Http { request, .. } | FromPlugin::Save { request } | FromPlugin::Tool { request, .. } | FromPlugin::Pass { request } => Some(*request),
-        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Front | FromPlugin::Notify { .. } | FromPlugin::Close => None,
+        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Notify { .. } | FromPlugin::Close => None,
     }
 }
 
@@ -1100,6 +1116,22 @@ mod tests {
         }
         let told: Vec<_> = std::iter::from_fn(|| s.hand_over()).collect();
         assert_eq!(told, [press(), Act::Sought { at: 2 }, press()].map(Outgoing::Strip));
+    }
+
+    /// Its answer to the question about its removal counts once it was handed that, and once. A panel is not needed.
+    #[test]
+    fn a_removal_is_answered_once_and_only_when_it_was_asked_for() {
+        let mut s = Session::new(Limits::default());
+        let answer = |s: &mut Session, go| s.receive(FromPlugin::Removal { go }, &[]);
+        assert_eq!(answer(&mut s, true), Ok(None), "nobody asked");
+        s.removing();
+        s.removing();
+        assert_eq!(answer(&mut s, true), Ok(None), "sent before it knew of the question");
+        assert_eq!(s.hand_over(), Some(Outgoing::Removing));
+        assert_eq!(s.hand_over(), None, "asked once");
+        s.done();
+        assert_eq!(answer(&mut s, false), Ok(Some(Action::Removal { go: false })), "however late");
+        assert_eq!(answer(&mut s, true), Ok(None));
     }
 
     /// The input window comes to the front for the plug-in's window in the panel, and for nothing else of its.
