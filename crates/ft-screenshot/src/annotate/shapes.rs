@@ -1,21 +1,41 @@
 use super::{blend, coverage, opaque, Canvas, Color, LocalPoint, LocalRect};
 
+/// Opaque spans in paint order. Clip after computing the inset so that a
+/// frame crossing the edge of the picture doesn't acquire a new border.
+pub(super) fn rectangle_spans(
+    bounds: LocalRect,
+    width: u32,
+    height: u32,
+    stroke: u32,
+) -> impl Iterator<Item = (i32, i32, i32)> {
+    let rows = bounds.clip(width, height).map_or(0..0, |a| a.top..a.bottom);
+    let (l, r) = (i64::from(bounds.left), i64::from(bounds.right));
+    let s = i64::from(stroke);
+    let clip = move |x: i64| x.clamp(0, i64::from(width)) as i32;
+    rows.flat_map(move |y| {
+        let row = i64::from(y);
+        let (first, second) = if r - l <= 2 * s
+            || row < i64::from(bounds.top) + s
+            || row >= i64::from(bounds.bottom) - s
+        {
+            (l..r, None)
+        } else {
+            (l..l + s, Some(r - s..r))
+        };
+        std::iter::once(first)
+            .chain(second)
+            .filter_map(move |span| {
+                let (left, right) = (clip(span.start), clip(span.end));
+                (left < right).then_some((y, left, right))
+            })
+    })
+}
+
 impl Canvas<'_> {
     pub(super) fn rectangle(&mut self, bounds: LocalRect, color: Color, stroke: u32) {
-        let Some(area) = bounds.clip(self.width, self.height) else {
-            return;
-        };
-        let (l, r) = (i64::from(bounds.left), i64::from(bounds.right));
-        let s = i64::from(stroke);
-        for y in area.top..area.bottom {
-            let y = i64::from(y);
-            if r - l <= 2 * s || y < i64::from(bounds.top) + s || y >= i64::from(bounds.bottom) - s
-            {
-                self.span(y, l, r).fill(opaque(color));
-            } else {
-                self.span(y, l, l + s).fill(opaque(color));
-                self.span(y, r - s, r).fill(opaque(color));
-            }
+        for (y, left, right) in rectangle_spans(bounds, self.width, self.height, stroke) {
+            self.span(y.into(), left.into(), right.into())
+                .fill(opaque(color));
         }
     }
 
