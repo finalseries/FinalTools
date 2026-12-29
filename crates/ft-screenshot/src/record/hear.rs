@@ -133,6 +133,8 @@ impl Ear {
 
     pub fn want(&self, wanted: bool) {
         let mut state = lock(&self.0.state);
+        // Not while a device is started.
+        let _device = lock(&self.0.device);
         if wanted && !self.wanted() {
             self.0.anew.store(true, Ordering::Release);
         }
@@ -189,21 +191,23 @@ impl Ear {
         std::mem::replace(&mut *peaks, none)
     }
 
-    /// This is still the device it should be, and it is wanted.
-    fn is_for(&self, chosen: Option<&str>) -> bool {
-        self.wanted() && lock(&self.0.device).as_deref() == chosen
-    }
-
-    /// The device that was opened for this choice is heard from now on. False
-    /// if it is another choice by now.
-    pub fn begin(&self, chosen: Option<&str>, instead: bool) -> bool {
-        // Nothing is chosen or turned off in between.
-        let _state = lock(&self.0.state);
-        let is = self.is_for(chosen);
+    /// Starts the device that was opened for this choice. False if it is
+    /// another choice by now, or none is wanted: it is not started then.
+    pub fn begin(
+        &self,
+        chosen: Option<&str>,
+        instead: bool,
+        start: impl FnOnce() -> windows::core::Result<()>,
+    ) -> windows::core::Result<bool> {
+        // Until it is done, nothing is chosen or turned off. The state is not
+        // held, for the bar reads it all the time.
+        let device = lock(&self.0.device);
+        let is = self.wanted() && device.as_deref() == chosen;
         if is {
+            start()?;
             self.open(instead);
         }
-        is
+        Ok(is)
     }
 
     /// Nothing of what was heard before is of this device.
@@ -296,13 +300,9 @@ fn work(ear: &Weak<Shared>) {
             ear.0.changed.store(false, Ordering::Release);
             let chosen = lock(&ear.0.device).clone();
             let chosen = chosen.as_deref();
-            // To open it can take seconds, and nothing is heard of it until it
-            // starts. By then another one can be chosen.
+            // To open it can take seconds. By then another one can be chosen.
             let begun = Device::open(ear.source(), chosen).and_then(|(device, instead)| {
-                let begins = ear.is_for(chosen) && {
-                    device.start()?;
-                    ear.begin(chosen, instead)
-                };
+                let begins = ear.begin(chosen, instead, || device.start())?;
                 Ok(begins.then_some(device))
             });
             match begun {

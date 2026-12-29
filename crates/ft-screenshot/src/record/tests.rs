@@ -1061,12 +1061,15 @@ fn a_device_that_is_not_chosen_any_more_does_not_begin() {
     ear.choose(Some("a".to_owned()));
     ear.choose(Some("b".to_owned()));
     let before = opened();
-    assert!(!ear.begin(Some("a"), true) && !ear.begin(None, false));
+    let never = || -> windows::core::Result<()> { panic!("it was started") };
+    assert!(!ear.begin(Some("a"), true, never).unwrap());
+    assert!(!ear.begin(None, false, never).unwrap());
     assert_eq!(opened(), before);
-    assert!(ear.begin(Some("b"), false));
+    assert!(ear.begin(Some("b"), false, || Ok(())).unwrap());
     assert_eq!(opened(), before + 1);
+    assert!(ear.begin(Some("b"), false, || Err(E_FAIL.into())).is_err());
     ear.want(false);
-    assert!(!ear.begin(Some("b"), false));
+    assert!(!ear.begin(Some("b"), false, never).unwrap());
     assert_eq!(opened(), before + 1);
 }
 
