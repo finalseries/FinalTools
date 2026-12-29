@@ -135,6 +135,55 @@ fn a_mark_over_any_picture_looks_as_if_it_was_painted_there() {
     }
 }
 
+#[test]
+fn live_rectangles_match_two_pass_layers_pixel_for_pixel() {
+    let area = rect(0, 0, 32, 24);
+    let mut stack = Stack::new((32, 24));
+    let mut marks = vec![
+        Mark::Ellipse {
+            bounds: rect(2, 1, 29, 22),
+            color: Color::RED,
+            stroke: 3,
+        },
+        Mark::Rect {
+            bounds: rect(7, 5, 21, 25),
+            color: Color {
+                r: 10,
+                g: 20,
+                b: 30,
+            },
+            stroke: 2,
+        },
+    ];
+    for (bounds, stroke) in [
+        (rect(-8, -3, 18, 17), 4),
+        (rect(4, 9, 42, 36), 3),
+        (rect(-9, -9, 42, 36), 1),
+        (rect(8, 3, 12, 16), 2),
+        (rect(18, 7, 19, 8), u32::MAX),
+        (rect(9, 9, 9, 20), 6),
+        (rect(7, 8, 21, 22), 0),
+    ] {
+        marks.push(Mark::Rect {
+            bounds,
+            color: Color::RED,
+            stroke,
+        });
+        for _ in 0..marks.len() {
+            marks.rotate_left(1);
+            stack.set(&marks, &Font, measure).unwrap();
+            let mut want = vec![0; 32 * 24 * 4];
+            for mark in &marks {
+                Drawn::of(area, |pixels| apply_mark(32, 24, pixels, mark, &Font))
+                    .unwrap()
+                    .lay(&mut want, area);
+            }
+            assert!(stack.over(area, None).unwrap() == want, "{marks:?}");
+        }
+        marks.pop();
+    }
+}
+
 /// SC-REQ-1125.
 #[test]
 fn a_redaction_is_made_of_every_new_picture_in_its_place() {

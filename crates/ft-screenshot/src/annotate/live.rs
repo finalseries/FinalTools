@@ -1,7 +1,10 @@
 //! Marks over a picture that keeps changing. What a mark looks like is worked
 //! out once, and laid over each new picture. A redaction is worked out from the
 //! picture that is there, every time.
-use super::{apply_mark, LocalRect, Mark, Notice, Pixel, TextRasterizer};
+use super::{
+    apply_mark, opaque, shapes::rectangle_spans, Color, LocalRect, Mark, Notice, Pixel,
+    TextRasterizer,
+};
 use ft_shot_core::annotate::Measure;
 
 fn grown(r: LocalRect, by: u32) -> LocalRect {
@@ -38,6 +41,30 @@ pub struct Drawn {
 }
 
 impl Drawn {
+    /// Rectangle strokes are opaque, so the canvas spans are already the runs.
+    fn rectangle(
+        area: LocalRect,
+        bounds: LocalRect,
+        color: Color,
+        stroke: u32,
+    ) -> Result<Self, Notice> {
+        let mut runs = Vec::new();
+        let mut pixels = Vec::new();
+        for (y, left, right) in rectangle_spans(bounds, area.width(), area.height(), stroke) {
+            let len = (right - left) as usize;
+            let start = pixels.len();
+            runs.try_reserve(1).map_err(|_| Notice::OutOfMemory)?;
+            pixels.try_reserve(len).map_err(|_| Notice::OutOfMemory)?;
+            pixels.resize(start + len, opaque(color));
+            runs.push(Run {
+                x: area.left + left,
+                y: area.top + y,
+                pixels: start..pixels.len(),
+            });
+        }
+        Ok(Self { area, runs, pixels })
+    }
+
     /// `draw` gets an opaque picture of the area, twice. How much of a pixel
     /// shows through is what is left between black and white.
     pub fn of(
@@ -225,7 +252,14 @@ impl Stack {
         }
         let here = mark.moved(-area.left, -area.top);
         let (w, h) = (area.width(), area.height());
-        let drawn = Drawn::of(area, |pixels| apply_mark(w, h, pixels, &here, text))?;
+        let drawn = match here {
+            Mark::Rect {
+                bounds,
+                color,
+                stroke,
+            } => Drawn::rectangle(area, bounds, color, stroke)?,
+            _ => Drawn::of(area, |pixels| apply_mark(w, h, pixels, &here, text))?,
+        };
         Ok(Layer::Drawn(Some(drawn)))
     }
 
