@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::centre::plugins::tests::{app_entry, entry, installed_now, now};
-use crate::centre::plugins::{LastStep, PluginsHooks};
+use crate::centre::plugins::{GettingNow, LastStep, PluginsHooks};
 use crate::composio::tests::{gmail, with_site};
 
 const BEGUN: (u16, &str) = (200, r#"{"id":"cli_1","code":"AB12","code_challenge_method":"S256"}"#);
@@ -24,7 +24,7 @@ fn set(f: impl FnOnce(&mut PluginsNow)) {
 fn act(a: PluginsAct) -> PluginsNow {
     ASKED.with(|asked| asked.borrow_mut().push(a.clone()));
     if let PluginsAct::Install { id, .. } = a {
-        set(|n| (n.busy, n.busy_plugin) = (Some("下载".into()), Some(id)));
+        set(|n| n.getting = vec![GettingNow { id, line: "下载".into(), waits: false }]);
     }
     if let PluginsAct::Enable(_, on) = last_asked() {
         set(|n| n.installed.iter_mut().for_each(|p| p.enabled = Some(on)));
@@ -60,7 +60,7 @@ fn alone(apps: Apps, test: impl FnOnce() + Send + 'static) {
 fn mail_installed() {
     set(|n| {
         n.installed = vec![InstalledNow { app: Some(gmail()), ..installed_now("mail", "1.0.0") }];
-        (n.busy, n.busy_plugin) = (None, None);
+        n.getting.clear();
     });
     plugins_changed();
 }
@@ -156,8 +156,8 @@ fn a_plugin_that_is_not_installed_ends_it_and_says_why() {
         event(&Event::Press(ids::LIST, 1));
         click(ids::JOIN);
         set(|n| {
-            (n.busy, n.busy_plugin) = (None, None);
-            n.outcome = Some(LastStep { plugin: Some("mail".into()), ok: false, text: "下载失败".into() });
+            n.getting.clear();
+            n.outcomes = vec![LastStep { plugin: Some("mail".into()), ok: false, text: "下载失败".into() }];
         });
         plugins_changed();
         assert_eq!(rows()[1], ("mail tool".into(), "下载失败".into(), text::JOIN.into()));

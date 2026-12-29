@@ -89,9 +89,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use super::hosted::Window as Hosted;
+use crate::account::Lent;
 use crate::centre as settings;
 use crate::centre::general::StoreSwitches;
-use crate::centre::plugins::{BrokenNow, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsNow};
+use crate::centre::plugins::{BrokenNow, GettingNow, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsNow};
 use crate::composio::Apps;
 use crate::util::log;
 
@@ -103,9 +104,9 @@ use std::sync::mpsc;
 use ft_launcher_core::catalog::EntryKey;
 pub(super) use ft_launcher_core::session::plugin_key as pin_key;
 use ft_launcher_core::session::{Extension, PIN_PLACE, PLUGIN_PREFIX};
-use ft_plugin_core::manifest::{App, Plugin};
+use ft_plugin_core::manifest::{AccountUse, App, Plugin};
 use ft_plugin_core::strip::Act;
-use ft_plugin_core::protocol::{AppState, FileId, FileOutcome, Header, HttpOutcome, Level, Method, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome, MAX_GAUGES};
+use ft_plugin_core::protocol::{AccountState, AppState, FileId, FileOutcome, Header, HttpOutcome, Level, Method, PassOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome, MAX_GAUGES};
 use ft_plugin_core::ui::{self as pui, Kind, Node, TextStyle, Tree};
 use ft_plugin_core::url::Url;
 use ft_plugin_core::wire::{HEADER, MAX_JSON, MAX_PAYLOAD};
@@ -119,6 +120,7 @@ use ft_ui::plugin_panel::{self, Notice, PanelEvent, PanelScene};
 mod amount;
 pub(super) mod auto;
 mod background;
+mod getting;
 mod kept;
 #[cfg(any(test, feature = "desktop-tests"))]
 pub mod mock;
@@ -166,6 +168,13 @@ pub trait Running: Send {
     fn tool_done(&mut self, _request: RequestId, _outcome: ToolOutcome, _result: Vec<u8>) -> Result<Vec<Action>, Fault> {
         Ok(Vec::new())
     }
+    /// How the person's account stands for a plug-in that uses it.
+    fn account(&mut self, _account: AccountState) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
+    fn passed(&mut self, _request: RequestId, _outcome: PassOutcome, _pass: Vec<u8>) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
     /// The panel closed: the last call. The plug-in is over once it is not at work with it any more.
     fn close(&mut self) -> Result<Vec<Action>, Fault>;
     /// Whether it is not done with what it was told last.
@@ -203,6 +212,8 @@ pub struct Start<'a> {
     pub dark: bool,
     /// How the service stands that it is an app of; none for one that is no app.
     pub app: Option<AppState>,
+    /// How the person's account stands for it; none for one that does not use it.
+    pub account: Option<AccountState>,
     /// The plug-in's earlier openings that may still run: it shares its folder with them, so it waits for them.
     pub before: Vec<Stop>,
 }
@@ -446,6 +457,9 @@ impl Runtime for Installed {
             drop(held);
             if let Some(app) = start.app {
                 plugin.app(app)?;
+            }
+            if let Some(account) = start.account {
+                plugin.account(account)?;
             }
             let actions = if start.open { plugin.open(record)? } else { Vec::new() };
             Ok((Box::new(plugin) as Box<dyn Running>, actions))
@@ -1220,6 +1234,10 @@ enum Call {
     Strip(Act),
     /// How one of the person's services stands may have changed.
     Services,
+    /// How the person's account stands for this plug-in now.
+    Account(AccountState),
+    /// With what a pass was got with, if the site was asked for one.
+    Pass { request: RequestId, outcome: PassOutcome, pass: Vec<u8>, leave: Option<settings::AccountLeave> },
     /// Panel `gen` opens in the process that runs, or the plug-in, which has windows of its own, was chosen again.
     Open { gen: u64, books: Arc<Books> },
     /// The panel closed, and the process goes on.
@@ -1250,6 +1268,10 @@ enum Step {
     Tool { request: RequestId, job: Option<(ToolJob, Held)> },
     /// 应用, at the plug-in's service.
     Connect,
+    /// A pass for the use of the person's account; `ask`: they may be asked for it now.
+    Pass { request: RequestId, ask: bool },
+    /// The account's sign-in, in the browser.
+    SignIn,
     /// The input window to the front.
     Front,
     /// The record was saved, or not: carried out on the plug-in's thread already, to be answered.
@@ -1357,6 +1379,8 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
                 Some(Step::Tool { request, job })
             }
             Action::Connect => Some(Step::Connect),
+            Action::Pass { request, ask } => Some(Step::Pass { request, ask }),
+            Action::SignIn => Some(Step::SignIn),
             Action::Front => Some(Step::Front),
             Action::Notify { text, level } => Some(Step::Notify { text, level }),
             // Taken out before.
@@ -1379,6 +1403,12 @@ enum Back {
     Plugin { gen: u64, calls: usize, result: Result<Vec<Step>, Fault> },
     /// How one of the person's services stands may have changed.
     Services,
+    /// How the person's account stands may have.
+    Account,
+    /// Process `run` asked for a pass while it had no panel.
+    Wants { run: u64, request: RequestId },
+    /// The answer to a pass asked for by panel `gen`, or by process `run`.
+    Lent { gen: u64, run: u64, leave: settings::AccountLeave, request: RequestId, outcome: PassOutcome, pass: Vec<u8> },
     /// Process `run` gave a notice while it had no panel to show it in.
     Said { run: u64, text: String },
     /// Process `run` is over ([`background`]): it was told to end, or for this.
@@ -1535,6 +1565,8 @@ struct PluginLoop {
     keeper: Option<Keeper>,
     /// The service it is an app of, and who knows how that stands.
     app: Option<(App, Apps)>,
+    /// How the person's account stood for it as this was made; what changes since comes as a call.
+    account: Option<AccountState>,
     stop: Stop,
     dark: bool,
     before: Vec<Stop>,
@@ -1588,7 +1620,7 @@ impl PluginLoop {
                 let _ = looks.as_ref().map(|l| l.send(Call::Look));
             });
             let app = self.service();
-            let start = Start { stop: self.stop.clone(), open: self.gen != 0, keeper: self.keeper.as_mut(), wake, dark: self.dark, app, before: std::mem::take(&mut self.before) };
+            let start = Start { stop: self.stop.clone(), open: self.gen != 0, keeper: self.keeper.as_mut(), wake, dark: self.dark, app, account: self.account, before: std::mem::take(&mut self.before) };
             return match opener(start) {
                 Ok((running, actions)) => {
                     self.running = Some(running);
@@ -1690,6 +1722,15 @@ impl PluginLoop {
             Call::Tool { request, outcome, result, held } => {
                 taken = held;
                 running.tool_done(request, outcome, result)
+            }
+            Call::Account(account) => running.account(account),
+            Call::Pass { request, outcome, pass, leave } => {
+                // Looked at only now: the plug-in may have been at work for long since the site gave it.
+                let (outcome, pass) = match leave.and_then(|l| l.ended()) {
+                    Some(ended) if matches!(outcome, PassOutcome::Granted { .. }) => (ended, Vec::new()),
+                    _ => (outcome, pass),
+                };
+                running.passed(request, outcome, pass)
             }
             Call::Theme(dark) => running.theme(dark),
             Call::Shown => running.shown(),
@@ -1874,7 +1915,13 @@ impl PluginLoop {
                 Step::Write { request, .. } => answers.push(Call::Written { request, outcome: Err(WriteOutcome::Failed) }),
                 Step::Http { request, .. } => answers.push(Call::Http { request, outcome: HttpOutcome::Unreachable, body: Vec::new(), held: None }),
                 Step::Tool { request, .. } => answers.push(Call::Tool { request, outcome: ToolOutcome::Unreachable, result: Vec::new(), held: None }),
-                Step::Ui { .. } | Step::Picture { .. } | Step::Reveal { .. } | Step::Connect | Step::Front | Step::Close => {}
+                // The window knows whether it may, and asks nobody.
+                Step::Pass { request, .. } => {
+                    if self.back.send(Back::Wants { run: self.status.run, request }).is_ok() {
+                        (self.wake)();
+                    }
+                }
+                Step::Ui { .. } | Step::Picture { .. } | Step::Reveal { .. } | Step::Connect | Step::SignIn | Step::Front | Step::Close => {}
             }
         }
         answers.into_iter().rev().for_each(|a| self.waiting.push_front(a));
@@ -1936,7 +1983,12 @@ fn keeping<'a>(keeper: &'a Option<Keeper>, stop: &'a Stop, newest: &'a AtomicU64
 
 /// Whether a plug-in without a panel is to hear this too.
 fn no_panels(call: &Call) -> bool {
-    matches!(call, Call::Theme(_) | Call::Shown | Call::Strip(_) | Call::Services | Call::Tool { .. } | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
+    matches!(call, Call::Theme(_) | Call::Shown | Call::Strip(_) | Call::Services | Call::Account(_) | Call::Pass { .. } | Call::Tool { .. } | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
+}
+
+/// How the person's account stands for `plugin`; none for one that does not use it.
+fn account_of(plugin: &Plugin) -> Option<AccountState> {
+    (plugin.account == Some(AccountUse::Send)).then(|| settings::account_stands(&plugin.id)).flatten()
 }
 
 /// Whether an event still fits the latest tree the session gave (none before its first). Enter in the box is of no tree.
@@ -2235,6 +2287,33 @@ struct Open {
     /// The dropped files being decoded.
     decoding: Vec<FileId>,
     notice: Option<Notice>,
+    /// The person is being asked, in the panel's place, whether the plug-in may use their account.
+    asking: Option<Asking>,
+}
+
+/// The question whether a plug-in may use the person's account ([`Plugins::question`]).
+struct Asking {
+    since: Instant,
+    /// The passes that wait for the answer.
+    requests: Vec<RequestId>,
+}
+
+/// The question's buttons. No plug-in can have such an id, so neither the focus nor a press of its own panel lands on them.
+const REFUSE: &str = "account/refuse";
+const ALLOW: &str = "account/allow";
+/// How long the question stands before it can be answered with yes: the second press of a double click meant for what was there
+/// is no answer to it.
+const READ_FIRST: Duration = Duration::from_millis(600);
+
+/// `name`, cut to at most `most` columns: a character of Latin's takes one, a wider one two.
+fn in_width(name: &str, most: usize) -> String {
+    let wide = |c: char| if c < '\u{1100}' { 1 } else { 2 };
+    if name.chars().map(wide).sum::<usize>() <= most {
+        return name.to_string();
+    }
+    let mut left = most - 1;
+    let kept = name.chars().take_while(|c| left.checked_sub(wide(*c)).inspect(|l| left = *l).is_some());
+    format!("{}…", kept.collect::<String>().trim_end())
 }
 
 impl Open {
@@ -2257,6 +2336,7 @@ impl Open {
     /// tree.
     fn halt(&mut self) {
         self.calls = None;
+        self.asking = None;
         self.busy = 0;
         self.newest.clear();
         self.decoding.clear();
@@ -2436,6 +2516,12 @@ impl Plugins {
                 wake();
             });
         }
+        let (back, told) = (results_to.clone(), wake.clone());
+        settings::on_account_change(Rc::new(move || {
+            if back.send(Back::Account).is_ok() {
+                told();
+            }
+        }));
         Plugins {
             runtime,
             scan: None,
@@ -2489,7 +2575,7 @@ impl Plugins {
     /// background only while it is at work.
     pub(super) fn busy(&self) -> bool {
         self.is_open() || self.pending != 0 || self.alive.load(Ordering::Acquire) > self.background.resting()
-            || LIVE.with(|live| live.try_borrow().map_or(true, |state| state.as_ref().is_some_and(|s| s.job.is_some())))
+            || LIVE.with(|live| live.try_borrow().map_or(true, |state| state.as_ref().is_some_and(|s| s.job.is_some() || !s.getting.is_empty())))
     }
 
     /// Whether plug-in `id` is open or at work, or may be: its files are then not changed unasked.
@@ -2503,7 +2589,7 @@ impl Plugins {
 
     /// What the open panel shows, once the plug-in has shown something.
     pub fn open_tree(&self) -> Option<&Tree> {
-        self.open.as_ref()?.tree.as_deref()
+        self.open.as_ref().filter(|o| o.asking.is_none())?.tree.as_deref()
     }
 
     /// The open plug-in's manifest.
@@ -2802,6 +2888,7 @@ impl Plugins {
             decoded: HashMap::new(),
             decoding: Vec::new(),
             notice: None,
+            asking: None,
         });
         if !rest.is_empty() {
             self.call(Call::Input(rest.to_string()));
@@ -2831,6 +2918,7 @@ impl Plugins {
             opener: Some(opener),
             keeper,
             app,
+            account: self.runtime.plugins().get(index).and_then(account_of),
             stop: stop.clone(),
             dark: self.dark,
             before,
@@ -2856,6 +2944,113 @@ impl Plugins {
             _alive: Alive(self.alive.clone()),
         };
         self.runner.run(format!("plugin {id}"), move |block| plugin_loop.turn(block)).then_some((calls, stop))
+    }
+
+    /// Asks for a pass for the plug-in whose panel is `gen`, or whose process is `run`. Where the person has not allowed it yet,
+    /// the panel asks them if it is to `ask`.
+    fn pass(&mut self, gen: u64, run: u64, request: RequestId, ask: bool) {
+        let open = self.open_plugin().filter(|_| self.open.as_ref().is_some_and(|o| o.gen == gen));
+        let Some(plugin) = open.or_else(|| self.background.plugin(run)) else { return };
+        let (id, stands) = (plugin.id.clone(), account_of(plugin));
+        let outcome = match stands {
+            Some(AccountState::Ready) => {
+                let Some((leave, lend)) = settings::lend_account(&id) else { return self.lent(gen, run, request, PassOutcome::Out, Vec::new(), None) };
+                let (back, wake, mut once) = (self.results_to.clone(), self.wake.clone(), Some(lend));
+                let started = self.runner.run("plugin pass".into(), move |_| {
+                    if let Some(lend) = once.take() {
+                        let (outcome, pass) = match lend() {
+                            Lent::Pass { pass, seconds } => (PassOutcome::Granted { seconds }, pass.into_bytes()),
+                            Lent::Again => (PassOutcome::Again, Vec::new()),
+                            Lent::Gone => (PassOutcome::Out, Vec::new()),
+                            Lent::Unavailable => (PassOutcome::Unavailable, Vec::new()),
+                            Lent::Unreachable => (PassOutcome::Unreachable, Vec::new()),
+                        };
+                        if back.send(Back::Lent { gen, run, leave: leave.clone(), request, outcome, pass }).is_ok() {
+                            wake();
+                        }
+                    }
+                    Turn::Ended
+                });
+                if started {
+                    self.pending += 1;
+                    return;
+                }
+                PassOutcome::Unreachable
+            }
+            Some(AccountState::Ask) => match self.open.as_mut().filter(|o| ask && o.gen == gen) {
+                Some(open) => {
+                    log(&format!("plugin {id}: asks to use the account"));
+                    open.asking.get_or_insert_with(|| Asking { since: Instant::now(), requests: Vec::new() }).requests.push(request);
+                    return;
+                }
+                None => PassOutcome::Declined,
+            },
+            Some(AccountState::Out | AccountState::Waiting) | None => PassOutcome::Out,
+        };
+        self.lent(gen, run, request, outcome, Vec::new(), None);
+    }
+
+    /// The answer to a pass, for whoever asked. A panel closed since is answered by then.
+    fn lent(&mut self, gen: u64, run: u64, request: RequestId, outcome: PassOutcome, pass: Vec<u8>, leave: Option<settings::AccountLeave>) {
+        let call = Call::Pass { request, outcome, pass, leave };
+        if self.open.as_ref().is_some_and(|o| o.gen == gen || run != 0 && o.run == run) {
+            self.call(call);
+        } else if run != 0 {
+            self.background.tell_one(run, call);
+        }
+    }
+
+    /// The person's answer to the question; the passes that waited for it are got, or not.
+    fn answer(&mut self, yes: bool) {
+        let Some(plugin) = self.open_plugin().map(|p| (p.id.clone(), p.name.clone())) else { return };
+        let Some(open) = self.open.as_mut() else { return };
+        let (gen, run) = (open.gen, open.run);
+        let Some(asking) = open.asking.take() else { return };
+        log(&format!("plugin {}: {} to use the account", plugin.0, if yes { "allowed" } else { "not allowed" }));
+        if yes {
+            settings::allow_account(&plugin.0, &plugin.1);
+        }
+        for request in asking.requests {
+            match yes {
+                true => self.pass(gen, run, request, false),
+                false => self.lent(gen, run, request, PassOutcome::Declined, Vec::new(), None),
+            }
+        }
+    }
+
+    /// How the account stands may have changed: each plug-in that uses it is told, and a question that there is nothing left to
+    /// ask is over.
+    fn account_changed(&mut self) {
+        for (run, id) in self.background.others(self.open.as_ref().map_or(0, |o| o.run)) {
+            if let Some(account) = self.runtime.plugins().iter().find(|p| p.id == id).and_then(account_of) {
+                self.background.tell_one(run, Call::Account(account));
+            }
+        }
+        let Some(account) = self.open_plugin().and_then(account_of) else { return };
+        self.call(Call::Account(account));
+        let over = self.open.as_mut().filter(|_| account != AccountState::Ask).and_then(|o| Some((o.gen, o.run, o.asking.take()?)));
+        if let Some((gen, run, asking)) = over {
+            for request in asking.requests {
+                self.pass(gen, run, request, false);
+            }
+        }
+    }
+
+    /// What the panel shows in the plug-in's place while the person is asked. Each line fits the panel's width: the height is
+    /// worked out without knowing how a text wraps ([`plugin_panel::wanted_height`]), and the answers are to be in sight.
+    fn question(&self) -> Option<Tree> {
+        self.open.as_ref()?.asking.as_ref()?;
+        let plugin = in_width(&self.open_plugin()?.name, 24);
+        let account = in_width(&settings::account_name().unwrap_or_default(), 40);
+        let text = |id: &str, text: String, style| Node { id: id.into(), kind: Kind::Text { text, style } };
+        let button = |id: &str, label: &str, strong| Node { id: id.into(), kind: Kind::Button { label: label.into(), enabled: true, strong } };
+        let children = vec![
+            text("account/title", trf!("允许「{plugin}」用你的账号发文件吗？", "Allow “{plugin}” to send files with your account?"), TextStyle::Title),
+            text("account/may", trf!("账号：{account}（yohaneowo.com）\n它可以用这个账号发文件，查看和删除用这个账号发过的文件。", "Account: {account} (yohaneowo.com)\nIt can send files with this account, and view and delete files sent with it."), TextStyle::Body),
+            text("account/note", tr!("它得不到你的登录信息、名称和头像。你可以随时在账号页收回。", "It doesn’t get your sign-in information, name, or picture.\nYou can remove its access at any time on the Account page.").into(), TextStyle::Hint),
+            Node { id: "account/answers".into(), kind: Kind::Row { children: vec![button(REFUSE, tr!("不允许", "Don’t Allow"), true), button(ALLOW, tr!("允许", "Allow"), false)] } },
+        ];
+        Some(Tree { root: Node { id: "account/question".into(), kind: Kind::Column { children } } })
     }
 
     /// A call to the open plug-in's thread. Nothing once the plug-in has stopped.
@@ -2885,11 +3080,17 @@ impl Plugins {
     }
 
     /// Enter in the box while the panel is open. Its text is the one last told as [`Plugins::input`], since both come in the
-    /// order of the person's keys: the box itself may hold what was typed after them by now.
-    pub fn entered(&mut self) {
-        let Some(open) = &self.open else { return };
+    /// order of the person's keys: the box itself may hold what was typed after them by now. True when it answered the question
+    /// in the panel's place instead, with no.
+    pub fn entered(&mut self) -> bool {
+        let Some(open) = &self.open else { return false };
+        if open.asking.is_some() {
+            self.answer(false);
+            return true;
+        }
         let (text, tree) = (open.input.clone(), open.tree_number);
         self.call(Call::Event { event: pui::Event::Entered { text }, tree });
+        false
     }
 
     /// What the person did in the panel. Checked against the tree on screen first: an event for a component that
@@ -2897,6 +3098,18 @@ impl Plugins {
     /// the event again against the latest tree before the session gets it. The paths of a drop are looked at on the
     /// I/O thread, which hands the files the zone takes to the plug-in's thread.
     pub fn panel_event(&mut self, event: PanelEvent) -> Outcome {
+        let Some(open) = self.open.as_ref() else { return Outcome::default() };
+        if let Some(asking) = &open.asking {
+            match &event {
+                PanelEvent::Component(pui::Event::Clicked { id }) if id == REFUSE => self.answer(false),
+                PanelEvent::Component(pui::Event::Clicked { id }) if id == ALLOW && asking.since.elapsed() >= READ_FIRST => self.answer(true),
+                _ => {}
+            }
+            // What was typed in the plug-in's own panel just before is its to hear.
+            if !matches!(event, PanelEvent::Component(pui::Event::Changed { .. } | pui::Event::Slid { .. })) {
+                return Outcome::default();
+            }
+        }
         let Some(open) = self.open.as_ref() else { return Outcome::default() };
         let Some(tree) = open.tree.clone() else { return Outcome::default() };
         let stamp = Stamp { gen: open.gen, tree: open.tree_number };
@@ -3059,6 +3272,9 @@ impl Plugins {
     /// The panel's picture for the window while one is open: the plug-in's tree, or 正在打开插件… until it comes.
     pub fn panel_scene(&self) -> Option<PanelScene> {
         let open = self.open.as_ref()?;
+        if let Some(question) = self.question() {
+            return Some(PanelScene { tree: Rc::new(question), pictures: Vec::new(), notice: None, room: None, least: 0.0 });
+        }
         // Where the plug-in's window is gone, as with one that stopped, the keys are nobody's.
         let Some(tree) = open.tree.clone().filter(|t| !t.is_window() || self.window().is_some()) else {
             let text = if open.calls.is_some() && open.tree.is_none() { STARTING.s() } else { "" };
@@ -3080,9 +3296,9 @@ impl Plugins {
         Some(PanelScene { tree, pictures, notice: open.notice.clone(), room: None, least: open.stood })
     }
 
-    /// The plug-in's own window that is the open panel, if it is one, and still there.
+    /// The plug-in's own window that is the open panel, if it is one, still there and not in the place of a question.
     pub fn window(&self) -> Option<Hosted> {
-        self.open.as_ref().filter(|o| o.calls.is_some())?.own.filter(|w| w.is_there())
+        self.open.as_ref().filter(|o| o.calls.is_some() && o.asking.is_none())?.own.filter(|w| w.is_there())
     }
 
     /// Whether the open panel's plug-in asked for a large one, from the moment it opens.
@@ -3144,6 +3360,19 @@ impl Plugins {
             Back::Services => {
                 self.call(Call::Services);
                 self.background.tell(|| Call::Services, self.open.as_ref().map_or(0, |o| o.run));
+                Outcome::default()
+            }
+            Back::Account => {
+                self.account_changed();
+                Outcome::default()
+            }
+            Back::Wants { run, request } => {
+                self.pass(0, run, request, false);
+                Outcome::default()
+            }
+            Back::Lent { gen, run, leave, request, outcome, pass } => {
+                self.pending = self.pending.saturating_sub(1);
+                self.lent(gen, run, request, outcome, pass, Some(leave));
                 Outcome::default()
             }
             Back::Due { run } => {
@@ -3425,6 +3654,14 @@ impl Plugins {
             }
             // As a `Reveal`: once for what the person did.
             Step::Connect => return Outcome { connect: true, ..Outcome::default() },
+            Step::Pass { request, ask } => {
+                let run = open.run;
+                self.pass(stamp.gen, run, request, ask);
+            }
+            Step::SignIn => {
+                log(&format!("plugin {id}: opens the account's sign-in"));
+                settings::sign_in_asked();
+            }
             // The session knows of a `window` in the tree, and not whether that is one of the plug-in's.
             Step::Front => return Outcome { front: open.own.filter(|w| w.is_there()), ..Outcome::default() },
             Step::Notify { text, level } => open.notice = Some(Notice { text, level }),
@@ -3554,6 +3791,7 @@ mod panel_tests {
             hosted: false,
             icon: None,
             app: None,
+            account: None,
         }
     }
 
@@ -4994,6 +5232,85 @@ mod panel_tests {
         assert!(asked.len() == 2 && asked[0].contains(r#""arguments":{"q":"x"}"#), "the tool it does not name is asked of nobody: {asked:?}");
     }
 
+    #[test]
+    fn a_long_name_is_cut_to_the_question_s_line() {
+        assert_eq!(in_width("发链接", 6), "发链接");
+        assert_eq!(in_width("发链接吧", 7), "发链接…");
+        assert_eq!(in_width("发链接吧", 6), "发链…");
+        assert_eq!(in_width("Send a Link", 6), "Send…");
+    }
+
+    /// A plug-in that uses the account gets a pass once the person let it, who is asked for what they did in its panel, with no as
+    /// the answer of Enter; it hears of every change, and is asked about again once that was taken back or they signed out.
+    #[test]
+    fn the_person_is_asked_before_a_plugin_uses_their_account() {
+        const PASS: &str = "ysp_0123.1798761600.0123456789abcdef";
+        let good = format!(r#"{{"pass":"{PASS}","seconds":3600}}"#);
+        let (site, asked) = crate::account::Site::that_answers(&[(200, &good), (200, &good), (403, r#"{"error":"signInAgain"}"#), (200, &good), (200, "{}")]);
+        let _account = settings::account::signed_in_for_tests(site);
+        let data = temp_dir("native-account");
+        install_kind(&data, "echo", &std::fs::read(echo_program()).unwrap(), r#","account":"send""#);
+        let mut p = native(&data, Limits::default());
+        let stands = |p: &Plugins| match p.panel_scene().unwrap().tree.find("account").map(|n| n.kind.clone()) {
+            Some(Kind::Text { text, .. }) => text,
+            _ => String::new(),
+        };
+        let asks = |p: &Plugins| p.panel_scene().unwrap().tree.find(ALLOW).is_some();
+        let press = |p: &mut Plugins, id: &str| p.panel_event(PanelEvent::Component(pui::Event::Clicked { id: id.into() }));
+        let granted = |n: u32| {
+            let sum = PASS.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+            format!("pass #{n}: Granted {{ seconds: 3600 }}, FNV {sum:016x}")
+        };
+        assert!(p.open_row(0, "echo").is_some());
+        p.settle();
+        assert_eq!(stands(&p), "account: Ask");
+        p.input("!pass");
+        until(&mut p, |p| echoed(p).starts_with("pass #0: Declined"));
+        assert!(!asks(&p), "nobody is asked for what the plug-in does by itself");
+
+        press(&mut p, "pass");
+        until(&mut p, asks);
+        let question = p.panel_scene().unwrap().tree;
+        let Some(Kind::Text { text, .. }) = question.find("account/title").map(|n| &n.kind) else { panic!() };
+        assert!(text.contains("echo 插件"), "{text}");
+        let Some(Kind::Text { text, .. }) = question.find("account/may").map(|n| &n.kind) else { panic!() };
+        assert!(text.contains("夜羽"), "{text}");
+        assert!(p.open_tree().is_none() && question.check().is_err(), "no plug-in has a panel with these ids");
+        press(&mut p, "pass");
+        assert!(asks(&p) && p.entered(), "the plug-in's own buttons are not there");
+        until(&mut p, |p| !asks(p) && echoed(p).starts_with("pass #1: Declined"));
+
+        press(&mut p, "pass");
+        until(&mut p, asks);
+        press(&mut p, ALLOW);
+        assert!(asks(&p), "too soon to have been read");
+        p.open.as_mut().unwrap().asking.as_mut().unwrap().since = Instant::now() - READ_FIRST;
+        press(&mut p, ALLOW);
+        until(&mut p, |p| !asks(p) && echoed(p) == granted(2) && stands(p) == "account: Ready");
+        p.close();
+        assert!(p.open_row(0, "echo").is_some());
+        p.settle();
+        assert_eq!(stands(&p), "account: Ready");
+        press(&mut p, "pass");
+        until(&mut p, |p| echoed(p) == granted(0));
+        p.input("!pass");
+        until(&mut p, |p| echoed(p).starts_with("pass #1: Again"));
+
+        press(&mut p, "pass");
+        until(&mut p, |p| p.pending == 1);
+        settings::forbid_account("echo");
+        // The site gives it, and the plug-in does not get it.
+        until(&mut p, |p| echoed(p).starts_with("pass #2: Declined") && stands(p) == "account: Ask");
+        press(&mut p, "pass");
+        until(&mut p, asks);
+        settings::account::sign_out_for_tests();
+        until(&mut p, |p| !asks(p) && echoed(p).starts_with("pass #3: Out") && stands(p) == "account: Out");
+        drop(p);
+        gone(&data);
+        let asked = asked.join().unwrap();
+        assert!(asked[..4].iter().all(|a| a.starts_with("POST /api/app-login/send [Bearer ")) && asked[4].starts_with("POST /api/app-login/sign-out"), "nothing for what was not allowed: {asked:?}");
+    }
+
     /// The data folder of a test goes, once the processes that worked in it have.
     pub(super) fn gone(data: &Path) {
         let t = Instant::now();
@@ -5138,7 +5455,7 @@ mod panel_tests {
     fn a_plugin_is_not_started_beside_one_that_does_not_end() {
         let data = echo_installed("native-beside");
         let installed = Installed::scan(&data, Limits::default());
-        let start = |stop: &Stop, before: Vec<Stop>| installed.opener("echo").unwrap()(Start { stop: stop.clone(), open: true, keeper: None, wake: Arc::new(|| {}), dark: false, app: None, before });
+        let start = |stop: &Stop, before: Vec<Stop>| installed.opener("echo").unwrap()(Start { stop: stop.clone(), open: true, keeper: None, wake: Arc::new(|| {}), dark: false, app: None, account: None, before });
         let (first, second, third) = (Stop::default(), Stop::default(), Stop::default());
         let _running = start(&first, Vec::new()).unwrap();
         assert!(!first.is_gone(Duration::ZERO));
@@ -5960,7 +6277,7 @@ mod panel_tests {
             let backup = plugins.join(install::STAGING).join(install::staged_name("spin", "1", install::Kind::Backup));
             std::fs::rename(&live, &backup).unwrap();
             install_package(&spinning_package("spin", "0.2.0", "Spin"), "Spin");
-            assert!(current().unwrap().outcome.unwrap().ok);
+            assert!(current().unwrap().outcomes[0].ok);
             assert_eq!(std::fs::read(live.join(install::MARK)).unwrap(), mark);
             assert_eq!(std::fs::read(work.join("db")).unwrap(), b"saved");
             LIVE.with(|l| *l.borrow_mut() = None);
@@ -6111,7 +6428,9 @@ mod panel_tests {
             index: None,
             index_failed: None,
             job: None,
-            outcome: None,
+            outcomes: Vec::new(),
+            getting: Vec::new(),
+            getters: Vec::new(),
             hwnd: 0,
             mailbox: Arc::new(Mutex::new(Vec::new())),
             worker: None,
@@ -7862,15 +8181,17 @@ enum Arrived {
     /// The picture with this SHA-256, and the stop of the round that fetched it.
     Picture(Arc<AtomicBool>, String, Picture),
     Index(Result<Index, FetchFailure>),
-    /// The package of the plug-in with this id, verified, or the line that says why not.
+    /// The package of the plug-in with this id, verified, or the line that says why not: what the step under way fetched.
     Package(String, Result<Box<Package>, String>),
+    /// The same, for one of those the person asked for ([`getting`]).
+    Got(String, Result<Box<Package>, String>),
 }
 
-/// The step under way.
+/// The step under way: one at a time, beside those in [`getting`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Job {
     Index,
-    /// Fetching, then installing, the plug-in with this id and name.
+    /// Fetching, then installing, the plug-in with this id and name: for 全部更新 or 自动更新插件.
     Install { id: String, name: String },
 }
 
@@ -7910,8 +8231,11 @@ struct Live {
     /// The last fetch failed; with an index in hand, the page shows that index under a 刷新失败 line.
     index_failed: Option<FetchFailure>,
     job: Option<Job>,
-    /// What the last step came to, until the next begins.
-    outcome: Option<LastStep>,
+    /// What the last step came to, until the next begins; of several under way together, what each came to.
+    outcomes: Vec<LastStep>,
+    /// The plug-ins the person asked for one by one, in that order, and the threads that fetch them.
+    getting: Vec<getting::Getting>,
+    getters: Vec<JoinHandle<()>>,
     hwnd: isize,
     mailbox: Arc<Mutex<Vec<Arrived>>>,
     worker: Option<JoinHandle<()>>,
@@ -7931,27 +8255,45 @@ struct Live {
 impl Live {
     /// The last step, about no one plug-in's row of the store, did not come to what was asked.
     fn say(&mut self, text: impl Into<String>) {
-        self.outcome = Some(LastStep { plugin: None, ok: false, text: text.into() });
+        self.tell(LastStep { plugin: None, ok: false, text: text.into() });
     }
 
     /// What came of a step for plug-in `id`.
     fn say_of(&mut self, id: &str, ok: bool, text: impl Into<String>) {
-        self.outcome = Some(LastStep { plugin: Some(id.to_string()), ok, text: text.into() });
+        self.tell(LastStep { plugin: Some(id.to_string()), ok, text: text.into() });
+    }
+
+    fn tell(&mut self, step: LastStep) {
+        self.unsaid(step.plugin.clone().as_deref());
+        self.outcomes.push(step);
+    }
+
+    /// What was said of plug-in `id` (`None`: of no one plug-in, as of 全部更新) holds no more; nor what was said of any
+    /// other, unless several are under way: then each keeps its own.
+    fn unsaid(&mut self, id: Option<&str>) {
+        let several = !self.getting.is_empty() || self.together.under_way().is_some();
+        self.outcomes.retain(|o| several && o.plugin.as_deref() != id);
     }
 
     /// The last step's own words.
     fn said(&self) -> String {
-        self.outcome.as_ref().map(|o| o.text.clone()).unwrap_or_default()
+        self.outcomes.last().map(|o| o.text.clone()).unwrap_or_default()
+    }
+
+    /// What came of the step for plug-in `id`.
+    fn came_of(&self, id: &str) -> Option<&LastStep> {
+        self.outcomes.iter().find(|o| o.plugin.as_deref() == Some(id))
     }
 }
 
-/// Plug-ins installed one after another without a page for each: those chosen in the installer ([`super::setup`]) and
+/// Plug-ins installed without a page for each: those chosen in the installer ([`super::setup`]) and
 /// on 快速设置. Everything goes through the steps of the store page, with its checks.
 #[derive(Default)]
 struct Wanted {
-    /// Still to be fetched.
+    /// Still to be asked for.
     ids: Vec<String>,
-    now: Option<String>,
+    /// Asked for ([`getting`]).
+    now: Vec<String>,
     /// The index was asked for since the first of them.
     asked: bool,
     done: Vec<String>,
@@ -7963,11 +8305,11 @@ struct Wanted {
 
 impl Wanted {
     fn busy(&self) -> bool {
-        !self.ids.is_empty() || self.now.is_some() || !self.done.is_empty() || !self.failed.is_empty()
+        !self.ids.is_empty() || !self.now.is_empty() || !self.done.is_empty() || !self.failed.is_empty()
     }
 
     fn has(&self, id: &str) -> bool {
-        self.now.as_deref() == Some(id) || self.ids.iter().any(|w| w == id)
+        self.now.iter().chain(&self.ids).any(|w| w == id)
     }
 
     fn add(&mut self, id: &str) {
@@ -8117,7 +8459,9 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         index: None,
         index_failed: None,
         job: None,
-        outcome: None,
+        outcomes: Vec::new(),
+        getting: Vec::new(),
+        getters: Vec::new(),
         hwnd: hwnd.0 as isize,
         mailbox: Arc::new(Mutex::new(Vec::new())),
         worker: None,
@@ -8162,7 +8506,7 @@ fn save_record() -> bool {
 
 /// What was said is in the language from before: it goes, and why a plug-in cannot be used is read again.
 pub(super) fn language_changed() {
-    with_live(|l| l.outcome = None);
+    with_live(|l| l.outcomes.clear());
     rescan();
     crate::centre::plugins_changed();
 }
@@ -8195,7 +8539,7 @@ fn set_enabled(fs: &dyn Fs, id: &str, on: bool) {
             log(&format!("plugins: {id} {}", if on { "enabled" } else { "disabled" }));
             with_live(|l| {
                 l.disabled = Some(list);
-                l.outcome = None;
+                l.unsaid(Some(id));
                 if still_runs {
                     l.say(text::OFF_STILL_RUNS);
                 }
@@ -8224,7 +8568,7 @@ fn set_background(id: &str, on: bool) {
         return;
     }
     log(&format!("plugins: {id} {} the background", if on { "runs in" } else { "no longer runs in" }));
-    with_live(|l| l.outcome = None);
+    with_live(|l| l.unsaid(Some(id)));
     installed_changed();
 }
 
@@ -8240,7 +8584,7 @@ fn set_gauges(id: &str, on: bool) {
         return;
     }
     log(&format!("plugins: {id} {} the input row", if on { "shows in" } else { "no longer shows in" }));
-    with_live(|l| l.outcome = None);
+    with_live(|l| l.unsaid(Some(id)));
     installed_changed();
 }
 
@@ -8312,6 +8656,7 @@ pub(super) fn drain() {
                 with_live(|l| l.job = None);
                 together::go_on();
             }
+            Arrived::Got(id, result) => getting::came(&id, result),
         }
         go_on();
         changed();
@@ -8355,7 +8700,7 @@ pub(super) fn take_setup(data_dir: &Path) {
     go_on();
 }
 
-/// The next step of the wanted plug-ins, while no step is under way.
+/// On with the wanted plug-ins: those that have come, or not, are done with, and the others are asked for, all at once.
 fn go_on() {
     enum Next {
         Again,
@@ -8365,21 +8710,35 @@ fn go_on() {
     }
     loop {
         let next = with_live(|l| {
-            if l.job.is_some() || !l.wanted.busy() {
+            if !l.wanted.busy() {
                 return None;
             }
             let here = |id: &str| l.found.iter().any(|f| f.id == id && f.plugin.is_ok());
-            if let Some(id) = l.wanted.now.take() {
+            if let Some(at) = l.wanted.now.iter().position(|id| !l.is_getting(id)) {
+                let id = l.wanted.now.remove(at);
                 if here(&id) {
                     l.wanted.done.push(id);
                 } else {
-                    l.wanted.failed.push((id, l.said()));
+                    let why = l.came_of(&id).map(|o| o.text.clone()).unwrap_or_default();
+                    l.wanted.failed.push((id, why));
                 }
                 return Some(Next::Again);
             }
-            let Some(id) = l.wanted.ids.first().cloned() else { return Some(Next::Done(std::mem::take(&mut l.wanted))) };
+            let Some(id) = l.wanted.ids.first().cloned() else { return l.wanted.now.is_empty().then(|| Next::Done(std::mem::take(&mut l.wanted))) };
+            if l.is_getting(&id) {
+                // Asked for on the store's page too.
+                l.wanted.now.push(l.wanted.ids.remove(0));
+                return Some(Next::Again);
+            }
             let listed = l.index.as_ref().and_then(|i| i.plugins.iter().find(|e| e.id == id)).map(|e| e.version);
+            // Until the list is here, or what has this one in hand is through with it.
+            if !here(&id) && (l.job == Some(Job::Index) || l.in_hand(&id)) {
+                return None;
+            }
             if !here(&id) && listed.is_none() && !l.wanted.asked {
+                if l.job.is_some() {
+                    return None;
+                }
                 l.wanted.asked = true;
                 return Some(Next::Index);
             }
@@ -8390,7 +8749,7 @@ fn go_on() {
                     Next::Again
                 }
                 Some(version) => {
-                    l.wanted.now = Some(id.clone());
+                    l.wanted.now.push(id.clone());
                     Next::Install(id, version)
                 }
                 None => {
@@ -8413,7 +8772,7 @@ fn go_on() {
             None => return,
             Some(Next::Again) => {}
             Some(Next::Index) => start_index(),
-            Some(Next::Install(id, version)) => start_install(&id, version),
+            Some(Next::Install(id, version)) => getting::get(&id, version),
             Some(Next::Done(wanted)) => {
                 wanted_done(&wanted);
                 return;
@@ -8424,11 +8783,12 @@ fn go_on() {
 
 /// What came of the installer's plug-ins is said once, since no page shows it; 快速设置 shows its own.
 fn wanted_done(wanted: &Wanted) {
-    let done: Vec<_> = wanted.done.iter().filter(|id| wanted.setup.contains(id)).cloned().collect();
+    // In the order they were chosen: they come as they come.
+    let done: Vec<_> = wanted.setup.iter().filter(|id| wanted.done.contains(id)).cloned().collect();
     let mut failed = Vec::new();
-    // Those with the same reason together, in the order they were tried.
+    // Those with the same reason together.
     let mut why: Vec<(&str, Vec<String>)> = Vec::new();
-    for (id, reason) in wanted.failed.iter().filter(|(id, _)| wanted.setup.contains(id)) {
+    for (id, reason) in wanted.setup.iter().filter_map(|id| wanted.failed.iter().find(|(of, _)| of == id)) {
         failed.push(id.clone());
         match why.iter_mut().find(|(r, _)| r == reason) {
             Some((_, ids)) => ids.push(id.clone()),
@@ -8502,6 +8862,10 @@ fn install_package(package: &Package, name: &str) {
         Ok(_) => {
             let v = package.plugin.version;
             log(&format!("plugins: {} {} installed", package.plugin.id, v));
+            if !had {
+                // What was allowed to one of this name whose folder went without a word is not this one's.
+                settings::forbid_account(&package.plugin.id);
+            }
             with_live(|l| l.say_of(&package.plugin.id, true, if had { text::updated(name, &v) } else { text::installed(name, &v) }));
             save_record();
         }
@@ -8590,11 +8954,28 @@ fn new_stop(l: &mut Live) -> Arc<AtomicBool> {
     l.job_stop.clone()
 }
 
-/// Whether a network step may start: the switch on, an address and a key, no step under way. Else why not.
+/// Whether a network step may start: [`may_reach`], and no step under way. Else why not.
 fn may_connect(l: &Live) -> Result<(), &'static str> {
     if l.job.is_some() {
         return Err(text::BUSY.s());
     }
+    may_reach(l)
+}
+
+/// The entry of plug-in `id`, as long as the list in hand has it at `version` and this build runs it. Else why not.
+fn listed(l: &Live, id: &str, version: Version) -> Result<Entry, &'static str> {
+    let entry = l.index.as_ref().and_then(|i| i.plugins.iter().find(|e| e.id == id)).ok_or(text::NOT_LISTED.s())?;
+    if entry.version != version {
+        return Err(text::LIST_CHANGED.s());
+    }
+    if !entry.runnable() {
+        return Err(text::NEEDS_NEWER.s());
+    }
+    Ok(entry.clone())
+}
+
+/// Whether the store may be reached: the switch on, an address and a key. Else why not.
+fn may_reach(l: &Live) -> Result<(), &'static str> {
     if !l.record.store_allowed {
         return Err(text::STORE_OFF.s());
     }
@@ -8658,29 +9039,21 @@ fn start_index() {
     });
 }
 
-/// The package of the index entry `id` at `version` (the one the page showed and the person agreed to) on a thread of
-/// its own; installed when it comes back verified. An index that lists another version now is not installed from.
+/// A step of 全部更新 or 自动更新插件: the package of the index entry `id` at `version` on a thread of its own; installed
+/// when it comes back verified. An index that lists another version now is not installed from. What the person asks for
+/// by itself is [`getting::get`]'s.
 fn start_install(id: &str, version: Version) {
     let Some((entry, ahead, releases, agent, mailbox, cancel, stop, hwnd)) = with_live(|l| {
-        if let Err(why) = may_connect(l) {
-            l.say_of(id, false, why);
-            return None;
-        }
-        let Some(entry) = l.index.as_ref().and_then(|i| i.plugins.iter().find(|e| e.id == id)).cloned() else {
-            l.say_of(id, false, text::NOT_LISTED);
-            return None;
+        let entry = match may_connect(l).and_then(|()| listed(l, id, version)) {
+            Ok(entry) => entry,
+            Err(why) => {
+                l.say_of(id, false, why);
+                return None;
+            }
         };
-        if entry.version != version {
-            l.say_of(id, false, text::LIST_CHANGED);
-            return None;
-        }
-        if !entry.runnable() {
-            l.say_of(id, false, text::NEEDS_NEWER);
-            return None;
-        }
         let releases = l.releases.clone()?;
         l.job = Some(Job::Install { id: entry.id.clone(), name: entry.name.clone() });
-        l.outcome = None;
+        l.unsaid(Some(id));
         let ahead = l.together.ahead(&entry);
         Some((entry, ahead, releases, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), new_stop(l), l.hwnd))
     })
@@ -8704,14 +9077,14 @@ fn start_install(id: &str, version: Version) {
 /// so), then its settings, then the renamed folder removed, or left for the next start if a file of it is held
 /// ([`install::remove_recorded`]); and what was kept for it ([`kept`]).
 fn remove(id: &str) {
-    if with_live(|l| l.job.is_none()).unwrap_or(false) && !withdraw(id) {
+    if with_live(|l| l.job.is_none() && !l.is_getting(id)).unwrap_or(false) && !withdraw(id) {
         log(&format!("plugins: {id} not removed: its process is still there"));
         with_live(|l| l.say_of(id, false, text::remove_failed(text::STILL_RUNS.s())));
         rescan();
         return installed_changed();
     }
     let Some(result) = with_live(|l| {
-        if l.job.is_some() {
+        if l.job.is_some() || l.is_getting(id) {
             l.say_of(id, false, text::BUSY);
             return None;
         }
@@ -8743,6 +9116,7 @@ fn remove(id: &str) {
                     Removed::Deferred => "; some of its files are held and go at the next start",
                 }
             ));
+            settings::forbid_account(id);
             // One that will not move now has to before another installation of it runs ([`kept::settle`]).
             discard(kept::set_aside(&data_dir, id).ok().flatten().into_iter().collect());
             with_live(|l| {
@@ -8804,7 +9178,7 @@ fn allow(id: &str, place: &str) {
     };
     with_live(|l| {
         if kept {
-            l.outcome = None;
+            l.unsaid(Some(id));
         } else {
             if let Some(s) = l.record.plugins.get_mut(id) {
                 s.allowed = None;
@@ -8839,7 +9213,8 @@ pub(super) fn stop() {
     let Some((cancel, job_stop, workers)) = with_live(|l| {
         l.pictures.stop();
         l.together.stop();
-        let workers = l.worker.take().into_iter().chain(l.pictures.workers.drain(..)).chain(l.together.workers()).collect::<Vec<_>>();
+        getting::stop(l);
+        let workers = l.worker.take().into_iter().chain(l.getters.drain(..)).chain(l.pictures.workers.drain(..)).chain(l.together.workers()).collect::<Vec<_>>();
         (l.cancel.clone(), l.job_stop.clone(), workers)
     }) else {
         return;
@@ -8916,10 +9291,11 @@ fn now_of(l: &Live) -> PluginsNow {
         Some(Job::Install { id, name }) => Some(l.together.place(id).map_or_else(|| text::downloading(name), |(at, of)| text::downloading_of(name, at, of))),
         None => None,
     };
-    let busy_plugin = match &l.job {
-        Some(Job::Install { id, .. }) => Some(id.clone()),
+    let step = match (&l.job, &busy) {
+        (Some(Job::Install { id, .. }), Some(line)) => Some(GettingNow { id: id.clone(), line: line.clone(), waits: false }),
         _ => None,
     };
+    let getting = step.into_iter().chain(l.together.waiting()).chain(l.getting_now()).collect();
     let mut alerts = Vec::new();
     if !l.record_known {
         alerts.push(text::RECORD_UNKNOWN.to_string());
@@ -8940,9 +9316,9 @@ fn now_of(l: &Live) -> PluginsNow {
         together: together::updates(l).len(),
         wanted: l.wanted.now.iter().chain(&l.wanted.ids).cloned().collect(),
         busy,
-        busy_plugin,
+        getting,
         alerts,
-        outcome: l.outcome.clone(),
+        outcomes: l.outcomes.clone(),
         // Asked of the window, as what runs ([`current`]).
         icons: HashMap::new(),
         pictures: l.pictures.have.clone(),
@@ -8985,7 +9361,7 @@ pub(super) fn update_these(these: &[(String, Version)]) {
 
 /// Whether a step of the store is under way, or those chosen in the installer are still to come.
 pub(super) fn stepping() -> bool {
-    LIVE.with(|l| l.try_borrow().is_ok_and(|l| l.as_ref().is_some_and(|l| l.job.is_some() || l.wanted.busy())))
+    LIVE.with(|l| l.try_borrow().is_ok_and(|l| l.as_ref().is_some_and(|l| l.job.is_some() || !l.getting.is_empty() || l.wanted.busy())))
 }
 
 /// How far 全部更新 is.
@@ -9003,7 +9379,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
     match a {
         PluginsAct::Shot(on) => super::shot::launcher::switch(on),
         PluginsAct::Refresh => {
-            with_live(|l| l.outcome = None);
+            with_live(|l| l.unsaid(None));
             start_index();
         }
         PluginsAct::Renew => start_index(),
@@ -9015,12 +9391,12 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
             log(&format!("plugins: {id} asked to open"));
         }
         PluginsAct::Source(id) => show_source(&id),
-        PluginsAct::Install { id, version } => start_install(&id, version),
+        PluginsAct::Install { id, version } => getting::get(&id, version),
         PluginsAct::UpdateAll => together::start(None),
         PluginsAct::Want(id) => {
             with_live(|l| {
                 if !l.wanted.busy() {
-                    l.outcome = None;
+                    l.unsaid(Some(&id));
                     l.wanted.asked = false;
                 }
                 l.wanted.add(&id);
@@ -9061,7 +9437,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
             .unwrap_or_else(|| Err(text::NOT_SAVED.to_string()));
             match result {
                 Ok(()) => {
-                    with_live(|l| l.outcome = None);
+                    with_live(|l| l.unsaid(Some(&id)));
                     log(&format!("plugins: keywords of {id} changed"));
                     save_record();
                     installed_changed();
@@ -9073,7 +9449,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
     }
     super::write_test_state();
-    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), together: 0, wanted: Vec::new(), busy: None, busy_plugin: None, alerts: Vec::new(), outcome: None, icons: HashMap::new(), pictures: HashMap::new() })
+    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), together: 0, wanted: Vec::new(), busy: None, getting: Vec::new(), alerts: Vec::new(), outcomes: Vec::new(), icons: HashMap::new(), pictures: HashMap::new() })
 }
 
 /// The source of the plug-in the index lists under `id`, in the person's browser.
@@ -9099,7 +9475,7 @@ fn store_switch_current() -> Option<bool> {
 }
 
 /// 允许连接插件商店 clicked. The record is written first; a write that fails leaves the switch as it was.
-/// Turned off, it stops the step under way, the index or a package: no request after this, and its result dropped.
+/// Turned off, it stops what is under way, the index or a package: no request after this, and its result dropped.
 fn store_switch_apply(on: bool) -> Result<bool, String> {
     let Some(was) = store_switch_current() else { return Err(text::NOT_SAVED.to_string()) };
     with_live(|l| l.record.store_allowed = on);
@@ -9114,6 +9490,7 @@ fn store_switch_apply(on: bool) -> Result<bool, String> {
                 l.job_stop.store(true, Ordering::SeqCst);
                 log("plugins: the step under way stops");
             }
+            getting::stop(l);
             l.pictures.stop();
             l.auto.ready.clear();
             l.together.stop();
@@ -9156,7 +9533,7 @@ pub(super) fn test_lines() -> String {
             IndexNow::Ready { entries, refresh_failed: Some(_), .. } => format!("stale:{}", entries.len()),
             IndexNow::Failed(_) => "failed".to_string(),
         };
-        let mut out = format!("plugins\t{}\t{index}\t{}\t{}\n", if now.store_allowed { "on" } else { "off" }, if now.busy.is_some() { "busy" } else { "idle" }, esc(&now.line()));
+        let mut out = format!("plugins\t{}\t{index}\t{}\t{}\n", if now.store_allowed { "on" } else { "off" }, if now.busy.is_some() || !now.getting.is_empty() { "busy" } else { "idle" }, esc(&now.line()));
         for p in &now.installed {
             out.push_str(&format!("plugin\t{}\t{}\t{}\t{}\n", p.id, p.version, match p.enabled {
                 Some(true) => "on",
@@ -9202,6 +9579,7 @@ mod tests {
             hosted: false,
             icon: None,
             app: None,
+            account: None,
         }
     }
 
@@ -9495,7 +9873,9 @@ mod tests {
             index: Some(StoreIndex::new(index, Instant::now())),
             index_failed: None,
             job: None,
-            outcome: None,
+            outcomes: Vec::new(),
+            getting: Vec::new(),
+            getters: Vec::new(),
             hwnd: 0,
             mailbox: Arc::new(Mutex::new(Vec::new())),
             worker: None,
@@ -9572,11 +9952,10 @@ mod tests {
         act(PluginsAct::Install { id: "echo".into(), version });
         assert!(asked_rx.recv_timeout(Duration::from_secs(20)).unwrap().ends_with("/echo.zip"));
         assert_eq!(store_switch_apply(false), Ok(false));
-        assert!(with_live(|l| l.job_stop.load(Ordering::SeqCst)).unwrap(), "the package's stop is set");
         go_tx.send(()).unwrap();
         wait_and_drain();
         assert!(!target.exists(), "nothing installed");
-        assert_eq!(with_live(|l| (l.job.clone(), l.said(), l.record.store_allowed)).unwrap(), (None, text::DOWNLOAD_STOPPED.to_string(), false));
+        assert_eq!(with_live(|l| (l.is_getting("echo"), l.said(), l.record.store_allowed)).unwrap(), (false, text::DOWNLOAD_STOPPED.to_string(), false));
         assert_eq!(asked_rx.recv_timeout(Duration::from_millis(300)), Err(mpsc::RecvTimeoutError::Timeout), "no request after the stop");
         assert_eq!(act(PluginsAct::Install { id: "echo".into(), version }).line(), text::STORE_OFF, "and none started while off");
 
@@ -9653,7 +10032,7 @@ mod tests {
         assert_eq!(current().unwrap().wanted, ["echo", "ghost"]);
         leave();
         wait_and_drain();
-        assert_eq!(with_live(|l| l.wanted.now.clone()).unwrap().as_deref(), Some("echo"));
+        assert_eq!(with_live(|l| l.wanted.now.clone()).unwrap(), ["echo"]);
         wait_and_drain();
         assert!(has() && current().unwrap().wanted.is_empty());
         let said = SAID.with(|s| s.borrow().clone());

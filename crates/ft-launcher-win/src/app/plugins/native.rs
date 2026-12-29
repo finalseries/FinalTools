@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use ft_plugin_core::protocol::{AppState, FileId, FileOutcome, HttpOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
+use ft_plugin_core::protocol::{AccountState, AppState, FileId, FileOutcome, HttpOutcome, PassOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
 use ft_plugin_core::strip::Act;
 use ft_plugin_core::ui::Event;
 use ft_plugin_host::{Action, Dropped, End, Ender, Host, Launch, Limits, Record, Step};
@@ -253,6 +253,14 @@ impl Running for Native {
     }
     fn app(&mut self, app: AppState) -> Result<Vec<Action>, Fault> {
         self.host.app(app);
+        self.more()
+    }
+    fn account(&mut self, account: AccountState) -> Result<Vec<Action>, Fault> {
+        self.host.account(account);
+        self.more()
+    }
+    fn passed(&mut self, request: RequestId, outcome: PassOutcome, pass: Vec<u8>) -> Result<Vec<Action>, Fault> {
+        self.host.passed(request, outcome, pass);
         self.more()
     }
     fn tool_done(&mut self, request: RequestId, outcome: ToolOutcome, result: Vec<u8>) -> Result<Vec<Action>, Fault> {
