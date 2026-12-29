@@ -187,7 +187,11 @@ fn word_starts(name: &[u8]) -> Vec<usize> {
         if prev.is_none_or(|prev| between_words(prev, shown)) {
             out.push(at);
         }
-        at += fold(&name[p..p + len]).len();
+        at += match &name[p..p + len] {
+            // Folding printable ASCII can change its case but never its byte length.
+            [b' '..=b'~'] => 1,
+            bytes => fold(bytes).len(),
+        };
         p += len;
         prev = Some(shown);
     }
@@ -306,6 +310,20 @@ mod tests {
         assert_eq!(order("ＲＥport", &["REPORT", "ｒｅｐｏｒｔ.txt"]), ["REPORT", "ｒｅｐｏｒｔ.txt"]);
         assert_eq!(order("é1", &["É1.txt", "e1"]), ["É1.txt"]);
         assert!(order("newfile", &["new file.txt"]).is_empty());
+    }
+
+    #[test]
+    fn word_offsets_follow_the_folded_bytes() {
+        for byte in b' '..=b'~' {
+            assert_eq!(fold(&[byte]).len(), 1);
+        }
+        // A full-width letter, ASCII, an expanding lowercase mapping, a control and a lone surrogate.
+        let mut kept = Vec::new();
+        let units: Vec<_> = "Ａbcİ".encode_utf16().chain([1, 0xD800]).chain("-A".encode_utf16()).collect();
+        push_entry(&mut kept, false, &units);
+        let (name, folded, _) = entry(&kept[1..]);
+        assert_eq!(word_starts(name).last().copied(), Some(folded.unwrap().len() - 1));
+        assert_eq!(order("report", &["xreport", "ＡnnualReport"]), ["ＡnnualReport", "xreport"]);
     }
 
     #[test]
