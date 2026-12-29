@@ -146,13 +146,15 @@ pub enum Face {
 pub struct Shown {
     pub step: Option<u64>,
     pub front: Option<(u64, u8)>,
+    /// Files that came after the other results (14's REQ-1418).
+    pub files: Option<u64>,
     /// A showing the host is timing: handed back with the first frame drawn after the window was shown.
     pub showing: Option<u64>,
 }
 
 impl Shown {
     fn any(&self) -> bool {
-        self.step.is_some() || self.front.is_some() || self.showing.is_some()
+        self.step.is_some() || self.front.is_some() || self.files.is_some() || self.showing.is_some()
     }
 }
 

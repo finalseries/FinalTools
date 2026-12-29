@@ -109,6 +109,10 @@ pub(super) fn displayed_action(session: &Session, row: &ActionRow) -> (Marked, M
     labelled_action_text(row, name)
 }
 
+fn file_glyph(is_folder: bool) -> char {
+    if is_folder { '\u{E8B7}' } else { '\u{E8A5}' }
+}
+
 /// How many pinned icons the longest line of them holds, which is the first.
 pub(super) fn pins_on_first_line(v: &ft_launcher_core::session::View) -> usize {
     if let Some(Line::Pins { len, .. }) = v.lines.first() { *len } else { 1 }
@@ -131,7 +135,8 @@ fn launcher_footer(a: &App) -> Footer {
     let (enter, more) = match v.selected.and_then(|n| v.pick(n)) {
         _ if plugin_selected(a).is_some() => (tr!("打开", "Open"), true),
         None => return Footer::default(),
-        Some(Pick::Entry(_) | Pick::Extension(_) | Pick::Note(_)) => (tr!("打开", "Open"), true),
+        Some(Pick::Entry(_) | Pick::Extension(_) | Pick::Note(_) | Pick::File(_)) => (tr!("打开", "Open"), true),
+        Some(Pick::MoreFiles) => (tr!("显示", "Show"), false),
         Some(Pick::Action(row)) => match &row.action {
             Action::Named(_) => (tr!("执行", "Run"), true),
             // It has no menu (03).
@@ -152,7 +157,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
         if let Some(held) = glide::holds(a).then(|| glide::held_scene(chip.clone(), plugin_footer(a))).flatten() {
             return held;
         }
-        let shown = Shown { step: None, front: None, showing: None };
+        let shown = Shown::default();
         let room = a.session.placement().and_then(|p| large_room(a, &shown_at(a, *p, strip_height(a))));
         let footer = plugin_footer(a);
         return match a.plugins.panel_scene() {
@@ -166,6 +171,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let shown = Shown {
         step: a.session.confirm_unshown(),
         front: a.session.front_unshown(lines_inside(height_px, dpi, shown_lines(a)).saturating_sub(plugin_rows)),
+        files: a.session.files_unshown(),
         showing: None,
     };
     if let Some(c) = a.session.confirm() {
@@ -187,7 +193,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     // The pick each visible row or action line is: picks above the first visible line come first.
     let mut pick = v.picks().take_while(|(l, _)| *l < v.top).count();
     for (at, line) in v.lines.iter().enumerate().skip(v.top).take(n) {
-        let one_pick = matches!(line, Line::Row(_) | Line::Action(_) | Line::Extension(_) | Line::Note(_));
+        let one_pick = matches!(line, Line::Row(_) | Line::Action(_) | Line::Extension(_) | Line::Note(_) | Line::File(_) | Line::MoreFiles);
         let selected = one_pick && v.selected == Some(pick) && !plugin_selected;
         if one_pick {
             pick += 1;
@@ -217,7 +223,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                                 (name.text, Face::Glyph(glyph), false)
                             }
                             // It has no key to be pinned by.
-                            Pick::Note(_) => return None,
+                            Pick::Note(_) | Pick::File(_) | Pick::MoreFiles => return None,
                         };
                         Some(Pin { key: key.as_str().into(), selected: v.selected == Some(k) && !plugin_selected, name, detail: v.pinned_detail(k).map(str::to_string), face, gone })
                     })
@@ -237,6 +243,10 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
             }
             Line::PinName => SceneLine::PinName,
             Line::Header(Section::Recent) => SceneLine::Header(tr!("最近", "Recent").into()),
+            Line::Header(Section::Files) => {
+                let n = v.files_total;
+                SceneLine::Header(trf!("文件（共找到 {n} 个）", "Files ({n} found)"))
+            }
             Line::Header(
                 Section::Pinned | Section::Results | Section::Recognized | Section::Notes | Section::WebSearch | Section::SaveNote | Section::Front,
             ) => SceneLine::Header(String::new()),
@@ -272,6 +282,15 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                 };
                 let name = Marked { text: row.name.clone(), marks: row.name_marks.clone() };
                 SceneLine::Action { selected, name, second: Some(second), glyph: named_glyph(Named::Notes), pinned: false }
+            }
+            Line::File(j) => {
+                let row = &v.files[*j];
+                let name = Marked { text: row.name.clone(), marks: row.name_marks.clone() };
+                SceneLine::Action { selected, name, second: Some(Marked::plain(row.folder.clone())), glyph: file_glyph(row.is_folder), pinned: false }
+            }
+            Line::MoreFiles => {
+                let name = Marked::plain(tr!("显示更多文件", "Show More Files"));
+                SceneLine::Action { selected, name, second: None, glyph: '\u{E712}', pinned: false }
             }
             Line::Row(r) => {
                 let row = &v.rows[*r];

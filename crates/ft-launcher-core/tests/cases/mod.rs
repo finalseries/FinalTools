@@ -6,6 +6,7 @@ mod common_reading;
 mod cost;
 mod disabled;
 mod extensions;
+mod files;
 mod forms;
 mod front;
 mod named;

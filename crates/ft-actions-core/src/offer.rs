@@ -94,6 +94,11 @@ pub struct CopyPath {
 }
 
 impl CopyPath {
+    /// The path of one file, which the launcher found itself (14's REQ-1422).
+    pub fn of(path: String) -> CopyPath {
+        CopyPath { text: Ok(path) }
+    }
+
     /// One path per line, joined by CRLF. An error when the front window gave no folder, which fails when run
     /// (REQ-307).
     pub fn text(&self) -> Result<&str, Unread> {

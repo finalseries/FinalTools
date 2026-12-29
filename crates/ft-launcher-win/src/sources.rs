@@ -1,6 +1,7 @@
 //! Scans of the REQ-20 sources: shortcut folders and the packaged apps of the applications folder. Each scan
 //! runs on a thread inside a COM apartment and returns raw items for the core catalog builder.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use ft_launcher_core::catalog::{RawItem, RawTarget, ScanOutcome, SourceId};
@@ -208,11 +209,11 @@ fn whole(buf: &[u16]) -> Option<String> {
 
 /// Target path (environment variables expanded), arguments and start directory of a shortcut file; `None`
 /// when any of them could not be read whole.
-pub fn read_link(path: &str) -> Option<Link> {
+pub fn read_link(path: impl AsRef<OsStr>) -> Option<Link> {
     // SAFETY: COM calls on objects created here; buffers outlive the calls.
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(path), STGM_READ).ok()?;
+        link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(path.as_ref()), STGM_READ).ok()?;
         let mut target = vec![0u16; LONGEST];
         // A shortcut to something that is not a file has no path: that is an empty target, not an error.
         link.GetPath(&mut target, std::ptr::null_mut(), 0).ok()?;

@@ -2,11 +2,13 @@
 //! the packaged apps of this machine (read only), storage, launch failures, and the indexer's refresh. Nothing
 //! here touches the operator's Start menu, desktop or settings.
 
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use ft_launcher_core::catalog::{CatalogBuilder, CatalogSnapshot, LaunchTarget, ScanOutcome, SourceHealth, SourceId, SOURCES};
+use ft_launcher_core::files::{FilePath, FileUse};
 use ft_launcher_core::persist::{SETTINGS_FILE, USER_DATA_FILE};
 use ft_launcher_core::session::{LaunchOutcome, LaunchRequest};
 use ft_launcher_core::settings::Settings;
@@ -179,7 +181,7 @@ fn a_shortcut_keeps_its_arguments_and_start_directory() {
     std::fs::write(&exe, b"").unwrap();
     let lnk = t.0.join("Tool.lnk");
     make_lnk(&lnk, &exe.display().to_string(), "--safe", &work.display().to_string());
-    let link = sources::read_link(&lnk.display().to_string()).unwrap();
+    let link = sources::read_link(&lnk).unwrap();
     assert_eq!(link.arguments, "--safe");
     assert_eq!(Path::new(&link.working_dir), work);
     let item = sources::read_item(SourceId::StartMenuUser, &lnk).unwrap();
@@ -201,6 +203,21 @@ fn launching_what_is_gone_fails() {
     let lnk = t.0.join("Gone.lnk");
     make_lnk(&lnk, &gone, "", "");
     assert_eq!(open(lnk.display().to_string()), LaunchOutcome::Failed);
+    for how in [FileUse::Open, FileUse::RunAsAdmin, FileUse::OpenLocation] {
+        // One of them has a name that is no text.
+        for name in [vec![], vec![0xD800]] {
+            let path = FilePath(gone.encode_utf16().chain(name).collect());
+            assert_eq!(launch(&LaunchRequest::File { path, how }), LaunchOutcome::Gone);
+        }
+    }
+    // Also a shortcut whose own name is no text.
+    let mut odd: Vec<u16> = t.0.as_os_str().encode_wide().collect();
+    odd.extend([u16::from(b'\\'), 0xD800]);
+    odd.extend(".lnk".encode_utf16());
+    std::fs::copy(&lnk, std::ffi::OsString::from_wide(&odd)).unwrap();
+    for path in [lnk.as_os_str().encode_wide().collect(), odd] {
+        assert_eq!(launch(&LaunchRequest::File { path: FilePath(path), how: FileUse::Open }), LaunchOutcome::Failed);
+    }
     assert_eq!(launch(&LaunchRequest::OpenLocation { path: gone }), LaunchOutcome::Failed);
     let bad_app = LaunchRequest::Open(LaunchTarget::Packaged { app_id: "FinalTools.NoSuchPackage_0000000000000!App".into() });
     assert_eq!(launch(&bad_app), LaunchOutcome::Failed);

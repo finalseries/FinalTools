@@ -60,7 +60,7 @@ pub(super) fn notice_text(n: &Notice) -> String {
             "FinalTools: Another app is using {}, so it can’t open the launcher for now. {HOTKEY_LINK} and change the shortcut. Until then, open FinalTools again to show the launcher.",
             hotkey_text(*hk)
         ),
-        Notice::LaunchFailed { name } => trf!("无法打开「{name}」：目标不存在、没有权限，或系统拒绝了启动。", "“{name}” couldn’t be opened. It may not exist, you may not have permission, or Windows may have blocked it."),
+        Notice::LaunchFailed { name } | Notice::FileFailed { name } => trf!("无法打开「{name}」：目标不存在、没有权限，或系统拒绝了启动。", "“{name}” couldn’t be opened. It may not exist, you may not have permission, or Windows may have blocked it."),
         Notice::ActionFailed { action, failure } => action_failed_text(action, *failure),
         Notice::NoRoomToConfirm(n) => trf!(
             "没有执行「{}」：这里放不下它的确认步骤。请把输入窗移到更高的屏幕上，或缩小显示比例，再试一次。",
@@ -304,6 +304,16 @@ pub(super) fn item_look(item: &MenuItem) -> (u8, char, String) {
         MenuItem::RemoveAlias(a) => return (1, '\u{E711}', trf!("移除别名「{a}」", "Remove Alias “{a}”")),
         MenuItem::RemoveFromRecents => (2, '\u{E738}', tr!("从最近区移除", "Remove from Recent")),
         MenuItem::RemoveUserItem => (2, '\u{E74D}', tr!("移除条目", "Remove Item")),
+    };
+    (group, glyph, label.into())
+}
+
+pub(super) fn file_look(item: &FileItem) -> (u8, char, String) {
+    let (group, glyph, label) = match item {
+        FileItem::OpenLocation => return item_look(&MenuItem::OpenLocation),
+        FileItem::RunAsAdmin => return item_look(&MenuItem::RunAsAdmin),
+        FileItem::CopyPath => (1, '\u{E8C8}', tr!("复制路径", "Copy Path")),
+        FileItem::AddUserItem => (1, '\u{E710}', tr!("加为自添条目", "Add as an Item")),
     };
     (group, glyph, label.into())
 }

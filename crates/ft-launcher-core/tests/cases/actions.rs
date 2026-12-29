@@ -70,6 +70,8 @@ impl H {
                 Pick::Entry(r) => r.entry.name.display.to_string(),
                 Pick::Extension(r) => r.extension.display.to_string(),
                 Pick::Note(n) => n.name.clone(),
+                Pick::File(f) => f.name.clone(),
+                Pick::MoreFiles => "显示更多文件".into(),
                 Pick::Action(a) => a.action.display().into_owned(),
             })
             .collect()
@@ -83,6 +85,7 @@ impl H {
                 Pick::Entry(r) => r.section,
                 Pick::Extension(r) => r.section,
                 Pick::Note(_) => Section::Notes,
+                Pick::File(_) | Pick::MoreFiles => Section::Files,
                 Pick::Action(a) => a.section,
             })
             .collect()

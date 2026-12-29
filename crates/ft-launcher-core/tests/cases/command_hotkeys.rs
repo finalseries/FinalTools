@@ -395,6 +395,8 @@ fn shown(s: &Session) -> (Vec<String>, Option<String>) {
         Pick::Entry(r) => format!("entry {}", r.entry.name.display),
         Pick::Extension(r) => format!("extension {}", r.extension.display),
         Pick::Note(n) => format!("note {}", n.name),
+        Pick::File(f) => format!("file {}", f.name),
+        Pick::MoreFiles => "more files".into(),
         Pick::Action(a) => format!("action {}", a.action.display()),
     };
     let picks: Vec<String> = v.picks().map(|(_, p)| label(p)).collect();

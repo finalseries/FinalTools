@@ -935,10 +935,10 @@ fn on_event(event: InputEvent, at: u32) {
         // D10 and K-410: Alt+F4 acts as Esc; held down while a confirm step shows, its repeats are no fresh close.
         // 08-plugins: with a panel open it closes the panel, as Esc does.
         InputEvent::CloseKey { held } => close_asked(held, "Alt+F4"),
-        InputEvent::RowMenuKey => row_menu(MenuAt::Row),
+        InputEvent::RowMenuKey => row_menu(MenuAt::Row, at),
         InputEvent::MoreMenu => {
             if !panel_open {
-                row_menu(MenuAt::Footer);
+                row_menu(MenuAt::Footer, at);
             }
         }
         InputEvent::FooterMenu => footer_menu(),
@@ -995,7 +995,7 @@ fn on_event(event: InputEvent, at: u32) {
                 (Some(key), _) => dispatch(Event::PluginMenu(key)),
                 (None, Some(r)) => {
                     with(|a| a.plugins.set_selected(None));
-                    dispatch(Event::RowMenu(r));
+                    dispatch(Event::RowMenuMade { n: Some(r), made: at });
                 }
                 (None, None) => dispatch(Event::WindowMenu),
             }
@@ -1199,7 +1199,7 @@ fn presented(shown: ui::Shown, at: u32) {
             taken.elapsed().as_secs_f64() * 1000.0
         ));
     }
-    if shown.step.is_none() && shown.front.is_none() {
+    if shown.step.is_none() && shown.front.is_none() && shown.files.is_none() {
         return;
     }
     // SAFETY: waiting for the compositor to put the frame on the screen.
@@ -1211,6 +1211,10 @@ fn presented(shown: ui::Shown, at: u32) {
     if let Some((generation, rows)) = front_to_report(shown.front, true, composed, with(|a| a.reported_front).flatten()) {
         with(|a| a.reported_front = Some((generation, rows)));
         dispatch(Event::FrontShown { front: generation, rows, at });
+    }
+    // The session counts the first frame alone.
+    if let Some(generation) = shown.files.filter(|_| composed) {
+        dispatch(Event::FilesShown { generation, at });
     }
 }
 

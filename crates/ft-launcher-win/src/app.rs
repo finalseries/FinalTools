@@ -27,6 +27,7 @@ use ft_clip_win::paste::Delivered;
 use ft_clip_win::tap::{self, Brought, Tap};
 use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::chip;
+use ft_launcher_core::files::FileItem;
 use ft_common::placement::{centred_under, enlarged, launcher_corner, under_strip, LARGE_PANEL_SURFACE, PIN_CELL_DIP};
 use ft_launcher_core::placement::{pins_left, slot_rect, window_height, PlaceInput, PointPx, FOOTER_HEIGHT_DIP, INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
@@ -2004,9 +2005,21 @@ fn apply(effect: Effect) {
                 dispatch(Event::NoteMenuChosen(note));
             }
         }
+        // The files are looked for by a program of their own, which nothing starts yet.
+        Effect::FindFiles { .. } | Effect::FileGone { .. } => {}
+        Effect::ShowFileMenu { path, items } => {
+            if let Some(item) = show_menu(items, file_look, menu_point()) {
+                dispatch(Event::FileMenuChosen { path, item });
+            }
+            after_modal();
+        }
         // An action's notice names its target, which the log never holds.
         Effect::Notify(n @ Notice::ActionFailed { .. }) => {
             log("notice: an action failed");
+            place_notice(&notice_text(&n));
+        }
+        Effect::Notify(n @ Notice::FileFailed { .. }) => {
+            log("notice: a file did not open");
             place_notice(&notice_text(&n));
         }
         // A picked colour is read from the user's screen: the log never holds it.
@@ -2542,14 +2555,14 @@ impl App {
     }
 }
 
-/// The item menu of the selected row, from the keyboard or the bar at the bottom.
-fn row_menu(at: MenuAt) {
+/// The item menu of the selected row, from the keyboard or the bar at the bottom, asked for at `made` on the message clock.
+fn row_menu(at: MenuAt, made: u32) {
     // 08-plugins: a selected plug-in row has its own; the session's pick under it is not the one shown.
     let menu = with(|a| {
         a.menu_at = at;
         match plugin_selected(a) {
             Some(row) => a.plugins.key_of_row(row, a.session.text()).map(Event::PluginMenu),
-            None => a.session.view().selected.map(Event::RowMenu),
+            None => a.session.view().selected.map(|_| Event::RowMenuMade { n: None, made }),
         }
     });
     if let Some(event) = menu.flatten() {
