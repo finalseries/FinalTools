@@ -24,7 +24,7 @@
 //! own and the theme; `!tick <n>` sends `n` notices and a tree from a thread, a few milliseconds apart; `!chatter` sends
 //! trees from a thread without end; `!print` prints; `!exit [code]` ends the process; `!child` starts a program that waits and
 //! shows its number, `!outlive` one that stays when the plug-in ends; `!later <file>` reveals from a thread, a moment
-//! after; `!gauges <percent>` shows a ring of that much with a card in the input row, and from then on each showing of the window
+//! after; `!gauges <percent>` shows a ring of that much with a card, and three that stand over it, in the input row, and from then on each showing of the window
 //! takes one off it (`!gauges` takes it away); `!strip <title>` shows a strip over the input window with all there can be on
 //! it and the picture `strip.png` in its folder, whose second line says what the person did there last (`!strip` takes it away);
 //! `!window` makes its panel a window of its own ([`window`]), and says each key told and each press in a notice; once `keys` is typed there, every key is told until Esc. The command in `on-open.txt` in its folder is carried out at each `Open`,
@@ -35,7 +35,7 @@ mod blocks;
 pub mod window;
 
 use ft_plugin_guest::core::manifest::{is_tool, plugin_url};
-use ft_plugin_guest::core::protocol::{object, AppState, FileId, FileOutcome, FromPlugin, Gauge, GaugeCard, GaugeLine, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, Ring, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
+use ft_plugin_guest::core::protocol::{object, AppState, FileId, FileOutcome, FromPlugin, Gauge, GaugeCard, GaugeLine, GaugeOther, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, Ring, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
 use ft_plugin_guest::core::strip::{self, Act, Amount, Choice, Icon, Item, ItemButton, Progress, Strip, STEPS};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin};
@@ -239,7 +239,9 @@ impl Echo {
     fn show_gauge(&self, host: &Host) {
         let line = |left: &str, value: u8, note: &str| GaugeLine { left: left.into(), right: format!("剩 {value}%"), ring: Some(Ring { value, ..Ring::default() }), note: note.into() };
         let card = |value: u8| GaugeCard { title: "Echo".into(), subtitle: "示例额度".into(), lines: vec![line("5 小时", value, "3 小时后重置"), line("7 天", value / 2, "周日 08:00 重置")], foot: "每次显示少 1%".into() };
-        let gauges: Vec<_> = self.gauge.iter().map(|&value| (DOT, Gauge { rings: vec![Ring { value, ..Ring::default() }], text: format!("{value}%"), card: Some(card(value)), ..Gauge::default() })).collect();
+        let other = |badge: &str, value: u8, note: &str, halo| GaugeOther { title: format!("echo {badge} · {value}%"), note: note.into(), rings: vec![Ring { value, ..Ring::default() }], badge: badge.into(), halo, ..GaugeOther::default() };
+        let others = || vec![other("Ab", 64, "9小时后重置，还剩很多", Some(Level::Info)), other("Cd", 12, "快用完", Some(Level::Error)), other("Ef", 91, "5天后重置", None)];
+        let gauges: Vec<_> = self.gauge.iter().map(|&value| (DOT, Gauge { rings: vec![Ring { value, ..Ring::default() }], text: format!("{value}%"), card: Some(card(value)), others: others(), ..Gauge::default() })).collect();
         host.gauges(&gauges);
     }
 

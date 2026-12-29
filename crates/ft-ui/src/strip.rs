@@ -6,6 +6,7 @@ mod card;
 mod cue;
 mod glide;
 mod list;
+mod stack;
 
 use ft_common::tr;
 use std::cell::Cell;
@@ -43,8 +44,10 @@ pub(crate) fn unsung(t: &Theme) -> Hsla {
 }
 
 pub use card::{card_height, Says, CARD_WIDTH};
+use card::most_wide;
 use ft_plugin_core::blocks::{Click, STEPS};
 pub use list::{list_height, LIST_WIDTH};
+pub use stack::{stack_fits, stack_height, stack_width, STACK_RIGHT};
 
 /// Its height, and the gap to the input window under it, in logical units.
 const INITIAL_HEIGHT: f32 = 72.0;
@@ -196,6 +199,7 @@ impl Handle<StripWindow> {
 pub type StripHandle = Handle<StripWindow>;
 pub type ListHandle = Handle<list::ListWindow>;
 pub type CardHandle = Handle<card::CardWindow>;
+pub type StackHandle = Handle<stack::StackWindow>;
 
 /// Makes the strip's window, hidden. `ready` gets it from outside GPUI's state, a moment later.
 pub fn open(cx: &mut App, host: Rc<dyn StripHost>, ready: impl FnOnce(gpui::Result<StripHandle>) + 'static) {
@@ -210,6 +214,11 @@ pub fn open_list(cx: &mut App, host: Rc<dyn StripHost>, ready: impl FnOnce(gpui:
 /// Makes the window of what a gauge says, hidden.
 pub fn open_card(cx: &mut App, host: Rc<dyn StripHost>, ready: impl FnOnce(gpui::Result<CardHandle>) + 'static) {
     make(cx, size(px(CARD_WIDTH), px(INITIAL_HEIGHT)), ready, move |rounded, _| card::CardWindow::new(host, rounded));
+}
+
+/// Makes the window of those that stand over a gauge, hidden.
+pub fn open_stack(cx: &mut App, host: Rc<dyn StripHost>, ready: impl FnOnce(gpui::Result<StackHandle>) + 'static) {
+    make(cx, size(px(CARD_WIDTH), px(INITIAL_HEIGHT)), ready, move |rounded, _| stack::StackWindow::new(host, rounded));
 }
 
 /// A way into GPUI for a host that is outside it.
