@@ -122,7 +122,7 @@ found). Each file is read at most one byte past its limit (`Fs::read` takes the 
 `disabled.txt` 64 KiB (`install::MAX_DISABLED`, as long as a manifest) and `plugins.json` 1 MiB (`record::MAX_FILE`,
 as long as the index); a longer `disabled.txt` or `plugins.json` is one that cannot be read. So neither is written
 longer than its limit: a write that would pass it is refused before anything is written (it could not be read
-back), the file stays as it was, and the page says the change was not saved (设置未保存。, 插件设置未能写入文件。). A
+back), the file stays as it was, and the page says the change was not saved (设置未保存。, 扩展设置未能写入文件。). A
 step that needs the
 answer stops before it changes anything and says why (`Failure::Unknown`): an install,
 an update or a removal (each asks the disk everything it needs first: the staging listing, whether `plugins/<id>` is
@@ -135,7 +135,7 @@ that cannot be read keeps the one last read, or, with none read yet, shows each 
 line 无法读取停用列表…, and 停用/启用 is not offered (what 停用 or 启用 just wrote is shown, even when the first read
 after it fails); a `plugins.json` that cannot be read, or that is there and cannot be understood (bytes that are not UTF-8, decoded
 strictly; not JSON; not a record; a format this build does not know), leaves the settings unknown: the file is kept byte for byte, the start makes no
-settings, the store does not connect this run, no save writes over it, and the page says 无法读取插件设置文件….
+settings, the store does not connect this run, no save writes over it, and the page says 无法读取扩展设置文件….
 
 `install::install` over an `Fs` (the real disk is `StdFs`, whose folder renames wait up to two seconds for a file in the
 folder that somebody has open: the virus scanner reads a program just written; the tests drive a disk in memory that
@@ -302,8 +302,8 @@ A plug-in without a page of its own shows its manifest's words. Back leads to th
 and the row; or to 我的扩展, whichever it was opened from.
 
 **What asks first.** 安装 and 更新 on either page open a question over the window: the version, the size, who made it,
-此插件会在后台持续运行 where it does (or, for an update that starts to, that the installed version does not), and
-插件以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的插件 (`text::TRUST`). The keyboard is on 取消, so a second Enter
+此扩展会在后台持续运行 where it does (or, for an update that starts to, that the installed version does not), and
+扩展以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的扩展 (`text::TRUST`). The keyboard is on 取消, so a second Enter
 installs nothing. So every install and update there is two presses, never three, and nothing is fetched before the second. The
 version confirmed is the one shown; a list that lists another closes the question.
 

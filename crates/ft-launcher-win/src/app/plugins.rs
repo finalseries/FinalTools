@@ -6872,7 +6872,7 @@ mod panel_tests {
 
     /// #61 review, round 2: a write the store refuses because it could not be read back says so on the page: 停用
     /// that would make `disabled.txt` longer than its limit shows 设置未保存。 and leaves the list and the plug-in as
-    /// they were; settings that would make `plugins.json` longer than its limit show 插件设置未能写入文件。 and leave
+    /// they were; settings that would make `plugins.json` longer than its limit show 扩展设置未能写入文件。 and leave
     /// the file as it was.
     #[test]
     fn a_write_past_its_limit_is_refused_and_the_page_says_so() {

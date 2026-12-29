@@ -196,7 +196,7 @@ installer could not be started, the background ones are started again, but for t
   nothing is changed and the person is told to try again. A rename does fail while the virus
   scanner reads a program just written, so it is tried again for up to two seconds.
 - **What the store says.** 插件在沙盒中运行，只能读取你交给它的文件 is no longer true and goes, here and in both READMEs. In its place,
-  before 安装: **插件以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的插件。** A background plug-in adds: 会在后台持续运行.
+  before 安装: **扩展以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的扩展。** A background plug-in adds: 会在后台持续运行.
 - **An update that becomes a background plug-in** asks first, as an update that added permissions did.
 - **A folder the store did not put there** is listed with 不是从商店安装 and is not started until the person allows it once.
   Which ones the store made is what `plugins.json` says (`placed`), not the mark in the folder: a folder copied from
