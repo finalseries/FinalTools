@@ -7,7 +7,7 @@ startup entry and the 常规 page (section 5); PR 4 adds the theme mode, the acc
 (section 6); PR 5 adds the hotkey table, the recorder and the 快捷键 page (section 7).
 
 **GPUI (2026-12-18).** The settings window of section 1 is replaced by the management centre: a GPUI window
-(`crates/ft-ui/src/centre.rs`) with a rail of functions (指令, 剪贴板历史, 插件, 设置) and the pages under each, hosted
+(`crates/ft-ui/src/centre.rs`) with a rail of functions (应用与动作, 剪贴板历史, 插件, 设置) and the pages under each, hosted
 by `crates/ft-launcher-win/src/centre/` (one file per page where this document says `settings/…`; `centre/page.rs`
 keeps the page order of section 13). What each page shows and does, the fields, the hub, the recorder, the tray, the
 theme, the backup and the diagnostics are as the sections below say (section 14 has what the window became on
@@ -1337,7 +1337,7 @@ reparented; what the person sees is one surface changing its size:
 ## 15. 快速设置 (2026-12-23)
 
 The owner's request: what the installer's hotkey step has, for someone who installed long ago. The page is the second under
-系统 in 设置 (`centre/guide.rs`): 呼出快捷键, 截图快捷键, Windows 默认截图程序 and 推荐插件, each with how it stands and the button
+系统 in 设置 (`centre/guide.rs`): 呼出快捷键, 截图快捷键, Windows 默认截图程序 and 推荐扩展, each with how it stands and the button
 that leads to where it is set; its first line says how many are open. Nothing on it has to be set. While it shows, the
 registrations that failed are tried again and Windows' choice is read every two seconds, so a combination another program
 let go of appears without a click. The plug-ins and their words are the installer's (`guide::PLUGINS`; a test compares
@@ -1353,22 +1353,32 @@ behaves*? Then it is a setting.
 
 | Side | Group | Pages |
 |---|---|---|
-| 管理中心 | 指令 | 指令, 指令快捷键, 动作与搜索引擎 |
-| 管理中心 | 插件 | 我的插件, 商店 |
+| 管理中心 | 扩展 | 商店, 我的扩展, 服务 |
+| 管理中心 | 搜索 | 应用与动作, 搜索引擎 |
 | 设置 | 系统 | 常规, 快速设置, 外观, 快捷键, 免打扰 |
 | 设置 | 功能 | 输入窗, 动作, 剪贴板历史, 截图与贴图 |
 | 设置 | 维护 | 数据, 关于 |
 
-- **Two pages held both and were cut.** 快捷键 keeps the two hotkeys that summon a window, with a button to 指令快捷键,
-  the list a person keeps. The built-in actions' switches and the search engines are 动作与搜索引擎; 带入时限 and 终端 stay in 设置 as
-  动作.
+- **Two pages held both and were cut.** 快捷键 keeps the two hotkeys that summon a window, with a button to 应用与动作.
+  The search engines have a page of their own; 带入时限 and 终端 stay in 设置 as 动作.
+- **One page for one list** (2026-12-29, the owner's wish). 指令快捷键 was the hotkeys of 指令 by hotkey, and the switches of 动作与搜索引擎
+  were 启用 of its actions: the same values, each on two pages. Both went into 指令, now 应用与动作, for most of what it lists is no
+  command to a reader. 有快捷键 in its column lists every hotkey, each row with all of its own. A hotkey whose command is gone has a
+  row there too, under 需要处理 (REQ-419): it can be recorded over, given to another command or deleted. A hotkey's own menu gives it to
+  another command. The page 应用 of the plug-ins became 服务, so that 应用 means one thing. 指令 stays the word of the spec and
+  the code.
+- **扩展 comes first, and is the word** (2026-12-29, the owner's wish). What a person adds to the program is an 扩展 (Extension) in every
+  text of the interface. 插件 stays the word of the spec, the code, the files and the docs for authors, and is still found when
+  typed. 商店 stands first in the column, and 管理中心 opens on it, so opening 管理中心 fetches the list from GitHub while 允许连接扩展商店
+  is on. The switch's note and the README say so.
 - **管理中心 is home.** The logo leads there: from the input window, and from anywhere in the centre. In 设置 a row at the top
   of the column does the same.
-- **The store has the window to itself** (2026-12-24): 商店 and a plug-in's page show no column, the chip names the store, and its box
-  searches the plug-ins (`docs/08-plugins/store.md`, section 6). They lie one and two steps deeper than 我的插件, so back leads through them in order.
+- **The store is a page beside the column** (2026-12-29, the owner's wish; since 2026-12-24 it had the window to itself). On 商店 the box
+  searches the plug-ins (`docs/08-plugins/store.md`, section 6), not the pages. A plug-in's page has no box and lies deeper: the chip says
+  the page it was opened from and leads back there, and the column keeps that page marked.
   How a page was left comes back with it: `TRAIL` keeps each page's visit, by which its place and search are found again.
-- **我的插件 lists the installed plug-ins under its row** (2026-12-28, the owner's wish; the page was 已安装, with a column of its own beside
-  the pages). The page has the room to the right for the plug-in chosen (`docs/08-plugins/store.md`, section 6). 指令 keeps its column: its
+- **我的扩展 lists the installed plug-ins under its row** (2026-12-28, the owner's wish; the page was 已安装, with a column of its own beside
+  the pages). The page has the room to the right for the plug-in chosen (`docs/08-plugins/store.md`, section 6). 应用与动作 keeps its column: its
   rows are hundreds, of many kinds.
 - **What was open comes back** (2026-12-28, the owner's wish). A press on another program covers 管理中心, which stays open as REQ-402 has
   it. The summon hotkey, or a tap of the Win key, then brings it to the front again, on its page and as it was left, instead of the input window
@@ -1379,9 +1389,9 @@ behaves*? Then it is a setting.
 - **Back goes up, never sideways** (`TRAIL`). 管理中心, 设置, the account are three depths. Going deeper remembers the page
   left; moving on one level or up forgets what is below. So at most three steps back lead out.
 - **A search goes through both sides**, the one open first; the hits of the other are one group that says where they are.
-- **A notice opens the page its hotkey is changed on**: 指令快捷键 for a command's, 快捷键 for the other two.
+- **A notice opens the page its hotkey is changed on**: 应用与动作, narrowed to 有快捷键, for a command's, 快捷键 for the other two.
 - **The account** is the person's at yohaneowo.com (the owner's decision of 2026-12-23), and everything works without. It adds
-  their name and picture; what else it may be for later is not decided (`account.rs`, `centre/account.rs`). 登录 waits at a port
+  their name and picture, and lets the plug-ins they allow send files with it (REQ-451, 2026-12-29; `account.rs`, `centre/account.rs`). 登录 waits at a port
   of 127.0.0.1 and opens the site's page in the browser; the person signs in there, with Google or Discord, and allows it, and the
   browser brings a code back to that port, which the program trades for a token (RFC 8252, RFC 7636). No password and
   no browser session comes near the program. A code to compare by eye, the first design, was dropped: it is one step
@@ -1391,7 +1401,11 @@ behaves*? Then it is a setting.
   backup takes it along. Nothing is asked of the site before the first 登录; after it, once an hour at most as the centre opens and
   once a minute at most as the account's page does. A site that does not answer signs nobody out; one that no longer knows the
   token does. 退出登录 is at once here, and says so when the site could not be told. A test build reaches only a loopback
-  address (`account-test.txt`) and opens no browser. The spec has it as REQ-438 (定稿 2, which resolved
+  address (`account-test.txt`) and opens no browser. The plug-ins allowed are kept by id and name in `account.bin` too, so they go with the
+  sign-in, and no backup, import or 恢复默认 touches them. The page lists them, each with 收回; a row leads to the plug-in under 我的扩展. What a plug-in gets is a pass of an hour at
+  most, which the token is traded for each time (`POST /api/app-login/send`); the question and the messages are in
+  `docs/08-plugins/native.md`, section 3. A sign-in made before the site knew of sending gets no pass: the plug-in's
+  button then signs it out and opens a new one. The spec has it as REQ-438 (定稿 2, which resolved
   the question it came with).
 
 ## 17. The language of the interface (REQ-442, 2026-12-27)

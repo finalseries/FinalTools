@@ -6,24 +6,24 @@ use ft_plugin_core::version::Version;
 
 /// The two pages under 插件.
 pub const STORE: Text = Text::new("商店", "Store");
-pub const INSTALLED: Text = Text::new("我的插件", "My Plug-ins");
+pub const INSTALLED: Text = Text::new("我的扩展", "My Extensions");
 
 /// The store switch on 常规 and the line under it.
-pub const SWITCH: Text = Text::new("允许连接插件商店", "Allow connections to the Plug-in Store");
-pub const SWITCH_NOTE: Text = Text::new("打开商店、应用或插件的页面、点击「刷新」、检查插件更新、安装插件、自动更新插件，或启动时补装安装程序里选的插件，会连接 GitHub 获取插件列表、图标、截图与插件包，不上报任何使用情况。关闭后不会连接插件商店。", "FinalTools connects to GitHub to get the plug-in list, icons, screenshots, and packages when you open the store or the page of an app or plug-in, click Refresh, check for plug-in updates, or install a plug-in; when plug-ins update automatically; and when plug-ins you chose in the installer are installed at startup. No usage data is sent. When this is off, FinalTools never connects to the Plug-in Store.");
+pub const SWITCH: Text = Text::new("允许连接扩展商店", "Allow connections to the Extension Store");
+pub const SWITCH_NOTE: Text = Text::new("打开管理中心（首页是商店）、打开服务或扩展的页面、点击「刷新」、检查扩展更新、安装扩展、自动更新扩展，或启动时补装安装程序里选的扩展，会连接 GitHub 获取扩展列表、图标、截图与扩展包，不上报任何使用情况。关闭后不会连接扩展商店。", "FinalTools connects to GitHub to get the extension list, icons, screenshots, and packages when you open the Management Center, which starts on the store, open the page of a service or extension, click Refresh, check for extension updates, or install an extension; when extensions update automatically; and when extensions you chose in the installer are installed at startup. No usage data is sent. When this is off, FinalTools never connects to the Extension Store.");
 /// The switch under it, and its line.
-pub const AUTO_UPDATE: Text = Text::new("自动更新插件", "Automatically update plug-ins");
-pub const AUTO_UPDATE_NOTE: Text = Text::new("启动后和之后每小时检查一次，在你离开键盘鼠标、插件没在使用时更新从商店安装的插件。新版本要改为在后台持续运行，或要在你接入的服务里做更多事时，仍由你在「我的插件」确认。", "FinalTools checks for updates after it starts and every hour. It updates plug-ins installed from the store when you’re away from the keyboard and mouse and the plug-in isn’t in use. If a new version starts running in the background or does more with the services you connected, it waits for your approval in My Plug-ins.");
-pub const STORE_OFF: Text = Text::new("已关闭「允许连接插件商店」，不会连接商店。可在「设置 › 常规」开启。", "“Allow connections to the Plug-in Store” is turned off. To browse the store, turn it on in Settings › General.");
+pub const AUTO_UPDATE: Text = Text::new("自动更新扩展", "Automatically update extensions");
+pub const AUTO_UPDATE_NOTE: Text = Text::new("启动后和之后每小时检查一次，在你离开键盘鼠标、扩展没在使用时更新从商店安装的扩展。新版本要改为在后台持续运行，或要在你接入的服务里做更多事时，仍由你在「我的扩展」确认。", "FinalTools checks for updates after it starts and every hour. It updates extensions installed from the store when you’re away from the keyboard and mouse and the extension isn’t in use. If a new version starts running in the background or does more with the services you connected, it waits for your approval in My Extensions.");
+pub const STORE_OFF: Text = Text::new("已关闭「允许连接扩展商店」，不会连接商店。可在「设置 › 常规」开启。", "“Allow connections to the Extension Store” is turned off. To browse the store, turn it on in Settings › General.");
 
 /// The store as the window's top row names it, and what its empty box says.
-pub const STORE_TITLE: Text = Text::new("插件商店", "Plug-in Store");
-pub const SEARCH: Text = Text::new("搜索插件商店", "Search Plug-in Store");
+pub const STORE_TITLE: Text = Text::new("扩展商店", "Extension Store");
+pub const SEARCH: Text = Text::new("搜索扩展商店", "Search Extension Store");
 pub const REFRESH: Text = Text::new("刷新", "Refresh");
 /// Which of its plug-ins the store lists.
 pub const ALL: Text = Text::new("全部", "All");
 pub const NOT_HERE: Text = Text::new("还没装的", "Not Installed");
-pub const ALL_HERE: Text = Text::new("商店里的插件都已安装。", "You’ve installed all the plug-ins in the store.");
+pub const ALL_HERE: Text = Text::new("商店里的扩展都已安装。", "You’ve installed all the extensions in the store.");
 pub const GO_TO_STORE: Text = Text::new("逛商店", "Browse Store");
 /// To a plug-in's own page.
 pub const VIEW: Text = Text::new("在商店查看", "View in Store");
@@ -41,7 +41,7 @@ pub const UPDATE_ALL: Text = Text::new("全部更新", "Update All");
 pub const REMOVE: Text = Text::new("移除…", "Remove…");
 pub const CONFIRM_REMOVE: Text = Text::new("移除", "Remove");
 pub const CANCEL: Text = Text::new("取消", "Cancel");
-/// To a plug-in on 我的插件.
+/// To a plug-in on 我的扩展.
 pub const MANAGE: Text = Text::new("管理", "Manage");
 pub const CLEAR_SEARCH: Text = Text::new("清空搜索", "Clear Search");
 pub const RETRY: Text = Text::new("重试", "Try Again");
@@ -49,14 +49,14 @@ pub const RETRY: Text = Text::new("重试", "Try Again");
 pub const FETCHING: Text = Text::new("下载中…", "Downloading…");
 /// The same, on one that is fetched once others have come.
 pub const WAITING: Text = Text::new("等待中…", "Waiting…");
-pub const ENABLE: Text = Text::new("启用", "Use this plug-in");
+pub const ENABLE: Text = Text::new("启用", "Use this extension");
 pub const KEYWORDS: Text = Text::new("触发关键字（用空格分隔）", "Keywords (separated by spaces)");
 pub const SAVE_KEYWORDS: Text = Text::new("保存关键字", "Save Keywords");
 pub const DEFAULT_KEYWORDS: Text = Text::new("恢复默认关键字", "Restore Default Keywords");
-pub const CHECK_UPDATES: Text = Text::new("检查插件更新", "Check for Plug-in Updates");
+pub const CHECK_UPDATES: Text = Text::new("检查扩展更新", "Check for Extension Updates");
 /// Before every install and update.
-pub const TRUST: Text = Text::new("插件以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的插件。", "Plug-ins run with your Windows account and can access your files, network, and other apps. Install only plug-ins you trust.");
-pub const BACKGROUND: Text = Text::new("此插件会在后台持续运行。", "This plug-in keeps running in the background.");
+pub const TRUST: Text = Text::new("扩展以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的扩展。", "Extensions run with your Windows account and can access your files, network, and other apps. Install only extensions you trust.");
+pub const BACKGROUND: Text = Text::new("此扩展会在后台持续运行。", "This extension keeps running in the background.");
 /// The switch of an installed plug-in that is made to.
 pub const STAYS: Text = Text::new("在后台运行", "Run in background");
 /// The switch of one that shows something at the end of the input row.
@@ -66,36 +66,36 @@ pub const NOT_RUNNING: Text = Text::new("目前没有运行。从输入窗打开
 pub const END: Text = Text::new("结束", "Quit");
 pub const SOURCE: Text = Text::new("来源：GitHub 上的 finalseries/FinalTools-plugins，由 FinalTools 的发布密钥签名。", "Source: finalseries/FinalTools-plugins on GitHub, signed with the FinalTools release key.");
 
-pub const LOADING: Text = Text::new("正在获取插件列表…", "Loading plug-ins…");
-pub const NOT_FETCHED: Text = Text::new("尚未获取插件列表。", "The plug-in list hasn’t been loaded yet.");
-pub const EMPTY_STORE: Text = Text::new("商店里还没有插件。", "There are no plug-ins in the store yet.");
-pub const NO_MATCH: Text = Text::new("没有匹配的插件。", "No matching plug-ins.");
-pub const EMPTY_INSTALLED: Text = Text::new("还没有安装插件。", "No plug-ins installed yet.");
-pub const UNREACHABLE: Text = Text::new("无法连接到 GitHub，未能获取插件列表。", "Couldn’t connect to GitHub, so the plug-in list couldn’t be loaded.");
-pub const UNVERIFIABLE: Text = Text::new("插件列表无法验证，已忽略。", "The plug-in list couldn’t be verified, so it wasn’t used.");
-pub const NO_KEY: Text = Text::new("此版本没有内置验证密钥，无法使用插件商店。", "This version has no built-in verification key, so it can’t use the Plug-in Store.");
-pub const DEV_BUILD: Text = Text::new("开发版本不连接插件商店。", "Development versions don’t connect to the Plug-in Store.");
+pub const LOADING: Text = Text::new("正在获取扩展列表…", "Loading extensions…");
+pub const NOT_FETCHED: Text = Text::new("尚未获取扩展列表。", "The extension list hasn’t been loaded yet.");
+pub const EMPTY_STORE: Text = Text::new("商店里还没有扩展。", "There are no extensions in the store yet.");
+pub const NO_MATCH: Text = Text::new("没有匹配的扩展。", "No matching extensions.");
+pub const EMPTY_INSTALLED: Text = Text::new("还没有安装扩展。", "No extensions installed yet.");
+pub const UNREACHABLE: Text = Text::new("无法连接到 GitHub，未能获取扩展列表。", "Couldn’t connect to GitHub, so the extension list couldn’t be loaded.");
+pub const UNVERIFIABLE: Text = Text::new("扩展列表无法验证，已忽略。", "The extension list couldn’t be verified, so it wasn’t used.");
+pub const NO_KEY: Text = Text::new("此版本没有内置验证密钥，无法使用扩展商店。", "This version has no built-in verification key, so it can’t use the Extension Store.");
+pub const DEV_BUILD: Text = Text::new("开发版本不连接扩展商店。", "Development versions don’t connect to the Extension Store.");
 pub const BUSY: Text = Text::new("请等待当前操作完成。", "Wait for the current operation to finish.");
 /// An install or a removal of a plug-in whose program could not be ended.
-pub const STILL_RUNS: Text = Text::new("插件还没有退出，请稍后再试。", "The plug-in is still quitting. Try again later.");
+pub const STILL_RUNS: Text = Text::new("扩展还没有退出，请稍后再试。", "The extension is still quitting. Try again later.");
 /// 停用 of one whose program could not be ended: it is off, and will not be started again.
-pub const OFF_STILL_RUNS: Text = Text::new("插件已停用，但还没有退出。", "The plug-in is turned off, but it’s still quitting.");
+pub const OFF_STILL_RUNS: Text = Text::new("扩展已停用，但还没有退出。", "The extension is turned off, but it’s still quitting.");
 /// 允许运行 of a folder that is not the one the page showed any more.
-pub const FOLDER_CHANGED: Text = Text::new("插件文件夹已变化，请重新查看后再允许。", "The plug-in’s folder has changed. Review it again before you allow it to run.");
+pub const FOLDER_CHANGED: Text = Text::new("扩展文件夹已变化，请重新查看后再允许。", "The extension’s folder has changed. Review it again before you allow it to run.");
 /// 全部更新 found the folder of one not as it was when the button was pressed: gone, or another.
-pub const CHANGED_MEANWHILE: Text = Text::new("插件文件夹在此期间有变化。", "The plug-in’s folder changed during this time.");
+pub const CHANGED_MEANWHILE: Text = Text::new("扩展文件夹在此期间有变化。", "The extension’s folder changed during this time.");
 /// An install while the folder the plug-in worked in before it was removed cannot be put away.
-pub const DATA_HELD: Text = Text::new("插件以前的数据还在使用中，请稍后再试。", "The plug-in’s previous data is still in use. Try again later.");
-pub const LIST_CHANGED: Text = Text::new("插件列表已变化，请重新查看后再安装。", "The plug-in list has changed. Review it again before you install.");
-pub const NEEDS_NEWER: Text = Text::new("需要更新 FinalTools 才能安装此插件。", "To install this plug-in, update FinalTools.");
+pub const DATA_HELD: Text = Text::new("扩展以前的数据还在使用中，请稍后再试。", "The extension’s previous data is still in use. Try again later.");
+pub const LIST_CHANGED: Text = Text::new("扩展列表已变化，请重新查看后再安装。", "The extension list has changed. Review it again before you install.");
+pub const NEEDS_NEWER: Text = Text::new("需要更新 FinalTools 才能安装此扩展。", "To install this extension, update FinalTools.");
 /// Listed, and still built for an earlier host API.
-pub const NOT_UPDATED: Text = Text::new("插件尚未更新，暂时无法安装。", "This plug-in hasn’t been updated for this version of FinalTools, so it can’t be installed yet.");
-pub const HASH_FAILED: Text = Text::new("下载的插件包校验失败，已删除。", "The downloaded package couldn’t be verified, so it was deleted.");
-pub const DOWNLOAD_FAILED: Text = Text::new("下载插件包失败。", "The plug-in package couldn’t be downloaded.");
+pub const NOT_UPDATED: Text = Text::new("扩展尚未更新，暂时无法安装。", "This extension hasn’t been updated for this version of FinalTools, so it can’t be installed yet.");
+pub const HASH_FAILED: Text = Text::new("下载的扩展包校验失败，已删除。", "The downloaded package couldn’t be verified, so it was deleted.");
+pub const DOWNLOAD_FAILED: Text = Text::new("下载扩展包失败。", "The extension package couldn’t be downloaded.");
 pub const NOT_SAVED: Text = Text::new("设置未保存。", "Your change wasn’t saved.");
-pub const RECORD_NOT_SAVED: Text = Text::new("插件设置未能写入文件。", "The plug-in settings couldn’t be saved.");
+pub const RECORD_NOT_SAVED: Text = Text::new("扩展设置未能写入文件。", "The extension settings couldn’t be saved.");
 /// The plug-in's installation could not be read when its keywords were saved: nothing saved.
-pub const KEYWORDS_LATER: Text = Text::new("暂时无法读取插件文件夹，关键字未保存，请稍后再试。", "The plug-in’s folder can’t be read right now, so the keywords weren’t saved. Try again later.");
+pub const KEYWORDS_LATER: Text = Text::new("暂时无法读取扩展文件夹，关键字未保存，请稍后再试。", "The extension’s folder can’t be read right now, so the keywords weren’t saved. Try again later.");
 pub const KEYWORDS_REFUSED: Text = Text::new("关键字须为 1 到 8 个，每个不超过 32 个字符，不含空格，互不重复。", "Enter 1 to 8 different keywords, each up to 32 characters with no spaces.");
 pub const INSTALLED_MARK: Text = Text::new("已安装", "Installed");
 /// Beside the name of one that runs all the time.
@@ -103,23 +103,23 @@ pub const BACKGROUND_TAG: Text = Text::new("后台常驻", "Runs in Background")
 pub const DISABLED_MARK: Text = Text::new("已停用", "Off");
 pub const BROKEN_MARK: Text = Text::new("无法加载", "Can’t Be Loaded");
 /// Installed, and built for an earlier host API.
-pub const OUTDATED_MARK: Text = Text::new("需要更新插件", "Update Required");
-pub const OUTDATED: Text = Text::new("此插件是为旧版 FinalTools 制作的，更新后才能使用。它保存的数据会保留。", "This plug-in was made for an earlier version of FinalTools. Update it to use it again. Its saved data is kept.");
+pub const OUTDATED_MARK: Text = Text::new("需要更新扩展", "Update Required");
+pub const OUTDATED: Text = Text::new("此扩展是为旧版 FinalTools 制作的，更新后才能使用。它保存的数据会保留。", "This extension was made for an earlier version of FinalTools. Update it to use it again. Its saved data is kept.");
 /// A folder the store did not make, until the person allows it once.
 pub const HAND_MADE_MARK: Text = Text::new("尚未允许", "Not Allowed Yet");
 pub const HAND_MADE: Text = Text::new("不是从商店安装。", "Not installed from the store.");
 pub const ALLOW: Text = Text::new("允许运行", "Allow");
 /// The list of plug-ins turned off could not be read: a plug-in is shown neither on nor off.
 pub const STATE_UNKNOWN_MARK: Text = Text::new("状态未知", "Unknown");
-pub const STATE_UNKNOWN: Text = Text::new("无法读取停用列表，插件的启用状态未知，暂时不能启用或停用。", "The list of turned-off plug-ins can’t be read, so FinalTools can’t tell which plug-ins are on. You can’t turn plug-ins on or off right now.");
+pub const STATE_UNKNOWN: Text = Text::new("无法读取停用列表，扩展的启用状态未知，暂时不能启用或停用。", "The list of turned-off extensions can’t be read, so FinalTools can’t tell which extensions are on. You can’t turn extensions on or off right now.");
 /// `plugins.json` could not be read at the start: nothing is known of the settings, so the store stays off and
 /// nothing is written over the file.
-pub const RECORD_UNKNOWN: Text = Text::new("无法读取插件设置文件：本次不运行插件，不连接插件商店，也不保存插件设置。", "The plug-in settings file can’t be read. Until FinalTools is reopened, plug-ins don’t run, the store isn’t available, and plug-in settings aren’t saved.");
+pub const RECORD_UNKNOWN: Text = Text::new("无法读取扩展设置文件：本次不运行扩展，不连接扩展商店，也不保存扩展设置。", "The extension settings file can’t be read. Until FinalTools is reopened, extensions don’t run, the store isn’t available, and extension settings aren’t saved.");
 pub const REINSTALL: Text = Text::new("重新安装", "Reinstall");
-pub const NOT_LISTED: Text = Text::new("商店列表里没有这个插件。", "This plug-in isn’t in the store.");
-pub const NOT_IN_STORE: Text = Text::new("商店列表里没有这个插件，无法重新安装；可以移除它。", "This plug-in isn’t in the store, so it can’t be reinstalled. You can remove it.");
-pub const REINSTALL_NEEDS_LIST: Text = Text::new("获取插件列表后可以重新安装（点击「检查插件更新」）；也可以移除它。", "To reinstall this plug-in, click “Check for Plug-in Updates” to load the plug-in list. You can also remove it.");
-pub const DOWNLOAD_STOPPED: Text = Text::new("已停止下载插件包。", "The plug-in download was stopped.");
+pub const NOT_LISTED: Text = Text::new("商店列表里没有这个扩展。", "This extension isn’t in the store.");
+pub const NOT_IN_STORE: Text = Text::new("商店列表里没有这个扩展，无法重新安装；可以移除它。", "This extension isn’t in the store, so it can’t be reinstalled. You can remove it.");
+pub const REINSTALL_NEEDS_LIST: Text = Text::new("获取扩展列表后可以重新安装（点击「检查扩展更新」）；也可以移除它。", "To reinstall this extension, click “Check for Extension Updates” to load the extension list. You can also remove it.");
+pub const DOWNLOAD_STOPPED: Text = Text::new("已停止下载扩展包。", "The extension download was stopped.");
 
 /// An installed plug-in runs, with so many bytes of memory of its own, when that is known.
 pub fn running(memory: Option<u64>) -> String {
@@ -127,12 +127,12 @@ pub fn running(memory: Option<u64>) -> String {
 }
 
 pub fn http(status: u32) -> String {
-    trf!("未能获取插件列表：GitHub 返回了 {status}。", "The plug-in list couldn’t be loaded: GitHub returned {status}.")
+    trf!("未能获取扩展列表：GitHub 返回了 {status}。", "The extension list couldn’t be loaded: GitHub returned {status}.")
 }
 
 /// Over the store's rows: how many there are, and how fresh the list is.
 pub fn listed(plugins: usize, age_secs: u64) -> String {
-    trf!(zh: ("{plugins} 个 · {}更新", ft_update_core::text::age(age_secs)), en: ("{} · updated {}", ft_common::lang::count(plugins, "plug-in", "plug-ins"), ft_update_core::text::age(age_secs)))
+    trf!(zh: ("{plugins} 个 · {}更新", ft_update_core::text::age(age_secs)), en: ("{} · updated {}", ft_common::lang::count(plugins, "extension", "extensions"), ft_update_core::text::age(age_secs)))
 }
 
 /// The heading of what asks before an install, an update or a reinstall.
@@ -241,15 +241,15 @@ pub fn removed(name: &str) -> String {
 }
 
 pub fn package_refused(why: &str) -> String {
-    trf!("插件包不符合要求，没有安装：{why}", "The plug-in wasn’t installed because its package doesn’t meet the requirements: {why}")
+    trf!("扩展包不符合要求，没有安装：{why}", "The extension wasn’t installed because its package doesn’t meet the requirements: {why}")
 }
 
 pub fn install_failed(why: &str) -> String {
-    trf!("安装失败，已恢复原状：{why}", "The plug-in couldn’t be installed, and all changes were undone: {why}")
+    trf!("安装失败，已恢复原状：{why}", "The extension couldn’t be installed, and all changes were undone: {why}")
 }
 
 pub fn remove_failed(why: &str) -> String {
-    trf!("移除失败：{why}", "The plug-in couldn’t be removed: {why}")
+    trf!("移除失败：{why}", "The extension couldn’t be removed: {why}")
 }
 
 pub fn confirm_remove(name: &str) -> String {
@@ -292,7 +292,7 @@ mod tests {
 
     #[test]
     fn a_failed_refresh_says_what_is_shown() {
-        assert_eq!(refresh_failed(UNREACHABLE.s()), "刷新失败：无法连接到 GitHub，未能获取插件列表。下面是上次获取的列表。");
+        assert_eq!(refresh_failed(UNREACHABLE.s()), "刷新失败：无法连接到 GitHub，未能获取扩展列表。下面是上次获取的列表。");
     }
 
     #[test]
@@ -306,17 +306,17 @@ mod tests {
         }
         let (a, b, c) = (|| "A".to_string(), || "B".to_string(), || "C".to_string());
         assert_eq!(updated_all(&[(a(), v), (b(), v)], &[], &[]), "已更新：「A」0.1.0、「B」0.1.0。");
-        assert_eq!(updated_all(&[(a(), v)], &[(b(), DOWNLOAD_FAILED.into()), (c(), DOWNLOAD_FAILED.into())], &[]), "已更新：「A」0.1.0。「B」「C」没有更新：下载插件包失败。");
+        assert_eq!(updated_all(&[(a(), v)], &[(b(), DOWNLOAD_FAILED.into()), (c(), DOWNLOAD_FAILED.into())], &[]), "已更新：「A」0.1.0。「B」「C」没有更新：下载扩展包失败。");
         assert_eq!(updated_all(&[], &[(a(), "x".into()), (b(), "y".into())], &[c()]), "「A」没有更新：x。「B」没有更新：y。「C」需要选中后单独更新。");
         assert_eq!(updated_all(&[], &[(a(), "路径不能是 ..".into())], &[]), "「A」没有更新：路径不能是 ..。", "no end of a sentence");
         ft_common::lang::with(ft_common::lang::Lang::En, || {
             assert_eq!(
                 updated_all(&[(a(), v)], &[(b(), DOWNLOAD_FAILED.into()), (c(), DOWNLOAD_FAILED.into())], &["D".into(), "E".into()]),
-                "Updated: “A” 0.1.0. Not updated: “B”, “C”. The plug-in package couldn’t be downloaded. To update these, select each one separately: “D”, “E”."
+                "Updated: “A” 0.1.0. Not updated: “B”, “C”. The extension package couldn’t be downloaded. To update these, select each one separately: “D”, “E”."
             );
             assert_eq!(updated_all(&[], &[(a(), "The path cannot be file.".into())], &[]), "Not updated: “A”. The path cannot be file.");
             assert_eq!(updated_all(&[], &[], &["D".into()]), "To update these, select each one separately: “D”.");
-            assert_eq!((updated_all(&[(a(), v)], &[], &[]), listed(1, 180)), ("Updated: “A” 0.1.0.".into(), "1 plug-in · updated 3 min ago".into()));
+            assert_eq!((updated_all(&[(a(), v)], &[], &[]), listed(1, 180)), ("Updated: “A” 0.1.0.".into(), "1 extension · updated 3 min ago".into()));
             assert_eq!(day("2026-12-04"), "2026-12-04");
         });
         assert_eq!([size(1), size(518_144), size(1 << 20), size(3 << 19)], ["1 KB", "506 KB", "1.0 MB", "1.5 MB"]);

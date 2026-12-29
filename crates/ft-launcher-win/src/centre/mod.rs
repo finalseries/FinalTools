@@ -11,7 +11,7 @@
 //! A hotkey is recorded from the key messages of the thread's own loop, before they are dispatched; no keyboard hook
 //! is installed. While a field records, the app's own loop runs instead of GPUI's ([`swallowing`]).
 
-mod account;
+pub(crate) mod account;
 pub mod appearance;
 pub mod apps;
 pub mod command_hotkeys;
@@ -75,13 +75,13 @@ pub const CLASS: &str = "Zed::Window";
 
 /// The window told something: the events wait in this thread's queue.
 const WM_CENTRE_EVENTS: u32 = WM_APP + 29;
-/// The 指令 page's check came back.
+/// The 应用与动作 page's check came back.
 const WM_CENTRE_CHECKED: u32 = WM_APP + 30;
 /// PR 9's pages show the app's values again, once the message in hand is done.
 const WM_CENTRE_MORE: u32 = WM_APP + 31;
 /// The window's timer while 快速设置 shows.
 const GUIDE_TIMER: usize = 0x4654_4755;
-/// The timer that has the 我的插件 page of the plug-ins look again at what runs, on while it shows.
+/// The timer that has the 我的扩展 page of the plug-ins look again at what runs, on while it shows.
 const RUNNING_TIMER: usize = 0x4654_5055;
 const RUNNING_EVERY_MS: u32 = 2000;
 
@@ -216,7 +216,7 @@ thread_local! {
     static SEARCHED: RefCell<String> = const { RefCell::new(String::new()) };
     /// Of this window and the input window, this one was in use last ([`come_back`]).
     static RETURNS: Cell<bool> = const { Cell::new(false) };
-    /// The person closed the list under 我的插件. It is open again on the next page, and for another text in the box.
+    /// The person closed the list under 我的扩展. It is open again on the next page, and for another text in the box.
     static FOLDED: Cell<bool> = const { Cell::new(false) };
     /// Counts the times this module put a text in the box: the store's box and the other pages' hold their own.
     static BOXED: Cell<u32> = const { Cell::new(0) };
@@ -383,7 +383,7 @@ fn cancel_drag() {
 pub(crate) struct Waker(isize);
 
 impl Waker {
-    /// The 指令 page's check has its answer. False when the message could not be posted.
+    /// The 应用与动作 page's check has its answer. False when the message could not be posted.
     pub fn checked(&self) -> bool {
         self.post(WM_CENTRE_CHECKED)
     }
@@ -606,7 +606,7 @@ fn on_told(told: Told) {
             }
         }
         Told::Ui(Event::Account) => switch_to(PageId::Account),
-        // 我的插件 pressed while it shows closes the list under it, and opens it again.
+        // 我的扩展 pressed while it shows closes the list under it, and opens it again.
         Told::Ui(Event::Page(key)) if page == PageId::PluginsInstalled && key == page.key() => FOLDED.with(|f| f.set(!f.get())),
         Told::Ui(Event::Page(key)) => {
             if let Some(id) = pages_shown().into_iter().find(|p| p.key() == key) {
@@ -645,7 +645,7 @@ fn on_told(told: Told) {
     }
 }
 
-/// The page the person went to in the column; 我的插件 shows the first plug-in the box's text found, if it found any.
+/// The page the person went to in the column; 我的扩展 shows the first plug-in the box's text found, if it found any.
 fn go_to(id: PageId) {
     let first = SEARCHED.with(|s| plugins::found(&s.borrow())).into_iter().next().filter(|_| id == PageId::PluginsInstalled);
     match first {
@@ -715,14 +715,10 @@ fn page_event(page: PageId, event: &Event) {
                 hotkeys::HotkeysSaid::TakeBack => hotkeys_switch(|now| HotkeysSwitch::TakeBack(!now.take_back)),
                 hotkeys::HotkeysSaid::WinTap => hotkeys_switch(|now| HotkeysSwitch::WinTap(!now.win_tap)),
                 hotkeys::HotkeysSaid::FullscreenWinTap(to) => hotkeys_switch(|_| HotkeysSwitch::FullscreenWinTap(to)),
-                hotkeys::HotkeysSaid::ToCommands => switch_to(PageId::CommandHotkeys),
-            }
-        }
-        PageId::CommandHotkeys => {
-            let said = command_hotkeys::said(event);
-            command_recording_ends(event);
-            if let Some(said) = said {
-                command_said(said);
+                hotkeys::HotkeysSaid::ToCommands => {
+                    switch_to(PageId::Commands);
+                    show_command_hotkeys();
+                }
             }
         }
         PageId::Quiet => {
@@ -742,7 +738,7 @@ fn page_event(page: PageId, event: &Event) {
                 on_told(Told::Ui(Event::Leave));
             }
         }
-        PageId::Clipboard | PageId::Actions | PageId::ActionSettings | PageId::Data | PageId::About => {
+        PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => {
             let _ = more::event(event);
         }
         PageId::Screenshot => screenshot::event(event),
@@ -868,6 +864,7 @@ fn build_scene() -> Scene {
     let side = side_shown();
     let app = plugins::current();
     let updates = app.as_ref().map_or(0, |n| n.updates());
+    let up = TRAIL.with(|t| t.borrow().last().map(|(p, _)| *p));
     let group = |name: &str, holds: &dyn Fn(PageId) -> bool| {
         let pages: Vec<NavPage> = searched
             .iter()
@@ -878,9 +875,9 @@ fn build_scene() -> Scene {
                 label: p.title().to_string(),
                 note: (*note).to_string(),
                 count: if *p == PageId::PluginsInstalled { updates } else { 0 },
-                leads: p.is_store(),
                 fold: if *p == PageId::PluginsInstalled { SEARCHED.with(|s| plugins::fold(app.as_ref(), &s.borrow(), FOLDED.with(|f| f.get()))) } else { None },
-                selected: *p == page,
+                // A plug-in's page is in no column: the one it was opened from stays marked.
+                selected: *p == page || (page == PageId::PluginPage && up == Some(*p)),
             })
             .collect();
         (!pages.is_empty()).then(|| NavGroup { name: name.to_string(), pages })
@@ -916,11 +913,6 @@ fn build_scene() -> Scene {
                 hotkeys::items(&now, recording, said, &mut items);
             }
         }
-        PageId::CommandHotkeys => {
-            command_hotkeys::items(recording, said, &mut items);
-            drawn.lead = vec![command_hotkeys::lead()];
-            drawn.sheet = command_hotkeys::sheet();
-        }
         PageId::Quiet => {
             if let Some(now) = SHOWN_QUIET.with(|q| q.borrow().clone()) {
                 quiet::items(&now, &mut items);
@@ -930,7 +922,7 @@ fn build_scene() -> Scene {
             let page = commands::drawn(recording, said.filter(|(slot, _)| matches!(slot, Slot::Command(_))).map(|(_, text)| text));
             (roster, items, drawn.sheet) = (Some(page.roster), page.items, page.sheet);
         }
-        PageId::Clipboard | PageId::Actions | PageId::ActionSettings | PageId::Data | PageId::About => more::items(&mut items),
+        PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => more::items(&mut items),
         PageId::Screenshot => screenshot::items(&mut items),
         PageId::Guide => {
             let said = said.filter(|(slot, _)| *slot == Slot::Summon).map(|(_, text)| text);
@@ -945,11 +937,10 @@ fn build_scene() -> Scene {
             items = std::mem::take(&mut drawn.items);
         }
     }
-    let store = ft_plugin_store::text::STORE_TITLE.s();
-    let from_store = TRAIL.with(|t| t.borrow().last().is_some_and(|(p, _)| *p == PageId::PluginStore));
     let (chip, search) = match page {
-        PageId::PluginStore => (store, ft_plugin_store::text::SEARCH.s()),
-        PageId::PluginPage => (if from_store { store } else { side.title() }, ""),
+        PageId::PluginStore => (side.title(), ft_plugin_store::text::SEARCH.s()),
+        // It leads back there.
+        PageId::PluginPage => (up.map_or(side.title(), PageId::title), ""),
         _ => (side.title(), side.search()),
     };
     let text = if page == PageId::PluginStore { plugins::query() } else { SEARCHED.with(|s| s.borrow().clone()) };
@@ -960,7 +951,6 @@ fn build_scene() -> Scene {
         back: page == PageId::PluginPage,
         search: search.to_string(),
         typed: (text, BOXED.with(|b| b.get())),
-        wide: page.is_store(),
         roster,
         lead: drawn.lead,
         foot: drawn.foot,
@@ -982,14 +972,14 @@ fn side_shown() -> Side {
     page.side().or_else(|| TRAIL.with(|t| t.borrow().last().and_then(|(p, _)| p.side()))).unwrap_or(Side::Manage)
 }
 
-/// The first page of `side` the window lists.
+/// The page `side` opens on: the first the window lists.
 fn first_of(side: Side) -> PageId {
     side.sections().flat_map(section_pages).next().unwrap_or(PageId::Launcher)
 }
 
 /// The page of `side` the person came from, else its first.
 fn last_of(side: Side) -> PageId {
-    TRAIL.with(|t| t.borrow().iter().map(|(p, _)| *p).find(|p| p.side() == Some(side) && !p.is_store())).unwrap_or_else(|| first_of(side))
+    TRAIL.with(|t| t.borrow().iter().map(|(p, _)| *p).find(|p| p.side() == Some(side))).unwrap_or_else(|| first_of(side))
 }
 
 /// The pages with hotkeys to record, on one recorder.
@@ -997,9 +987,9 @@ fn on_hotkeys(id: PageId) -> bool {
     id == PageId::Hotkeys || shows_commands(id)
 }
 
-/// The pages that show the command hotkeys: all of them, and each with its command.
+/// The page that shows the command hotkeys, each with its command.
 fn shows_commands(id: PageId) -> bool {
-    matches!(id, PageId::CommandHotkeys | PageId::Commands)
+    id == PageId::Commands
 }
 
 /// The window gives the keyboard to button or text field `id` of the page shown and brings it into view: a question's 取消,
@@ -1021,10 +1011,9 @@ fn listed(id: PageId) -> bool {
         PageId::General => GENERAL.with(|g| g.get().is_some()),
         PageId::Appearance => APPEARANCE.with(|a| a.get().is_some()),
         PageId::Hotkeys => HOTKEYS.with(|h| h.get().is_some()),
-        PageId::CommandHotkeys => HOTKEYS.with(|h| h.get().is_some()) && command_hotkeys::hooks().is_some(),
         PageId::Commands => commands::installed(),
         PageId::Quiet => QUIET.with(|q| q.get().is_some()),
-        PageId::Clipboard | PageId::Actions | PageId::ActionSettings | PageId::Data | PageId::About => more::installed(),
+        PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => more::installed(),
     }
 }
 
@@ -1049,7 +1038,7 @@ fn found() -> Vec<(PageId, &'static str)> {
     MATCHER.with(|m| {
         let mut m = m.borrow_mut();
         let m = m.get_or_insert_with(Matcher::new);
-        // 我的插件 is found by what is listed under it, too.
+        // 我的扩展 is found by what is listed under it, too.
         let plugins = !plugins::found(&text).is_empty();
         pages.filter_map(|p| p.found(&q, m).or((plugins && p == PageId::PluginsInstalled).then_some("")).map(|note| (p, note))).collect()
     })
@@ -1442,7 +1431,7 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
     let ready = match id {
         PageId::General => general.is_some(),
         PageId::Appearance => appearance.is_some(),
-        PageId::Hotkeys | PageId::CommandHotkeys => hotkeys.is_some(),
+        PageId::Hotkeys => hotkeys.is_some(),
         PageId::Quiet => quiet.is_some(),
         PageId::Commands => commands::installed(),
         PageId::Launcher | PageId::Account => true,
@@ -1450,13 +1439,13 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         PageId::Guide => hotkeys.is_some(),
         PageId::Apps => apps::installed() && plugins::installed(),
         PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => plugins::create(id, visit.is_some()),
-        PageId::Clipboard | PageId::Actions | PageId::ActionSettings | PageId::Data | PageId::About => more::create(id),
+        PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => more::create(id),
     };
     if !ready {
         log("settings: a page could not be shown");
         return false;
     }
-    // What the page left held goes with it: the 程序文件名 box's text (Q11 a), the 指令 page's rows and check.
+    // What the page left held goes with it: the 程序文件名 box's text (Q11 a), the 应用与动作 page's rows and check.
     if !more::is_more(id) {
         more::forget();
     }
@@ -1492,7 +1481,6 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
                 appearance::enter(&a);
             }
         }
-        PageId::CommandHotkeys => command_hotkeys::enter(),
         PageId::Screenshot | PageId::Guide => screenshot::enter(),
         PageId::Quiet => quiet::enter(),
         PageId::Commands => {
@@ -1501,7 +1489,7 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         }
         PageId::Hotkeys
         | PageId::Clipboard
-        | PageId::Actions
+        | PageId::Engines
         | PageId::ActionSettings
         | PageId::Data
         | PageId::About
@@ -1592,7 +1580,7 @@ fn hide_now() {
     }
     LAST_CUSTOM.with(|c| c.set(None));
     SHOWN.with(|s| *s.borrow_mut() = None);
-    // The 指令 page lets go of its rows, names and pending work before any later refresh could reach it.
+    // The 应用与动作 page lets go of its rows, names and pending work before any later refresh could reach it.
     commands::dispose();
     row_icons::forget();
     if let Some(h) = CENTRE.with(|c| c.borrow().clone()) {
@@ -1734,6 +1722,10 @@ pub fn install_account(data_dir: &std::path::Path, user_agent: String) {
     account::install(data_dir, user_agent);
 }
 
+/// The account as plug-ins use it (04's REQ-451): how it stands for one, whose it is, the person's leave, the passes, and the
+/// sign-in. On the window's thread.
+pub use account::{allow as allow_account, forbid as forbid_account, lend as lend_account, name as account_name, on_change as on_account_change, sign_in_asked, stands as account_stands, Leave as AccountLeave};
+
 /// Installs what 应用 signs in and connects with; from then on the window lists it. Called once, before the window is made.
 pub fn install_apps(apps: crate::composio::Apps) {
     apps::install(apps);
@@ -1747,10 +1739,18 @@ pub fn show_app(id: &str) {
     }
 }
 
-/// 我的插件, if it is shown, has plug-in `id` chosen.
+/// 我的扩展, if it is shown, has plug-in `id` chosen.
 pub fn show_installed(id: &str) {
     if shows(PageId::PluginsInstalled) {
         plugins::choose_installed(id);
+        dirty();
+    }
+}
+
+/// 应用与动作, if it is shown, lists what has a hotkey (REQ-417).
+pub fn show_command_hotkeys() {
+    if shows(PageId::Commands) {
+        commands::show_hotkeys();
         dirty();
     }
 }
@@ -1764,7 +1764,7 @@ fn general_now() -> Option<GeneralNow> {
     GENERAL.with(|g| g.get()).and_then(|h| (h.current)())
 }
 
-/// Installs the 指令 page's hooks; from then on the window lists 指令. Called once, before the message loop.
+/// Installs the 应用与动作 page's hooks; from then on the window lists 应用与动作. Called once, before the message loop.
 pub fn install_commands(hooks: CommandsHooks) {
     commands::install(hooks);
 }
@@ -1774,19 +1774,16 @@ pub fn install_row_icons(source: row_icons::Source) {
     row_icons::install(source);
 }
 
-/// The app's command data changed (04's REQ-424): the 指令 page shows it, if it is shown.
+/// The app's command data changed (04's REQ-424): the 应用与动作 page shows it, if it is shown.
 pub fn commands_changed() {
     row_icons::changed();
     commands::changed();
     if shows(PageId::Commands) {
         dirty();
-    } else if shows(PageId::CommandHotkeys) {
-        // Its rows name entries too: one that is back has its icon again.
-        redraw();
     }
 }
 
-/// Installs the 插件 pages' hooks; from then on the window lists 商店 and 我的插件. Called once, before the message loop.
+/// Installs the 插件 pages' hooks; from then on the window lists 商店 and 我的扩展. Called once, before the message loop.
 pub fn install_plugins(hooks: plugins::PluginsHooks) {
     plugins::install(hooks);
 }
@@ -2096,32 +2093,6 @@ fn command_recording_ends(event: &Event) {
     }
 }
 
-/// What the person did on the 指令快捷键 page (REQ-417).
-fn command_said(said: command_hotkeys::CommandSaid) {
-    use command_hotkeys::{CommandEdit, CommandSaid};
-    match said {
-        CommandSaid::Add if command_hotkeys::shown_count() >= ft_prefs_core::prefs::COMMAND_HOTKEY_CAP => command_say(&command_hotkeys::text::full()),
-        CommandSaid::Add => command_hotkeys::choose(None),
-        CommandSaid::Record(b) => command_record_over(b),
-        CommandSaid::Picked(pick) => command_record(pick),
-        CommandSaid::Retarget(b, key) => command_edit(CommandEdit::Retarget(b, key)),
-        CommandSaid::Open(key) => {
-            switch_to(PageId::Commands);
-            if shows(PageId::Commands) {
-                commands::show(&key);
-            }
-        }
-        CommandSaid::Menu(b, at) => {
-            let entries = [command_hotkeys::text::MENU_RETARGET, command_hotkeys::text::MENU_REMOVE].map(crate::dialogs::MenuEntry::plain);
-            match popup(&entries, at).filter(|_| shows(PageId::CommandHotkeys)) {
-                Some(0) => command_hotkeys::choose(Some(b)),
-                Some(_) => command_edit(CommandEdit::Remove(b)),
-                None => {}
-            }
-        }
-    }
-}
-
 /// A menu at `at`, in physical pixels of the window; the entry chosen. The page is drawn as it stands first.
 pub(super) fn popup(entries: &[crate::dialogs::MenuEntry], at: (i32, i32)) -> Option<usize> {
     let owner = window()?;
@@ -2144,7 +2115,7 @@ pub(super) fn command_record(pick: command_hotkeys::Pick) {
     hotkeys_arm(Slot::Command(Binding::NEW));
 }
 
-/// The 指令 page shows `chosen` now: a hotkey being recorded for another command, one that is gone, is so no longer.
+/// The 应用与动作 page shows `chosen` now: a hotkey being recorded for another command, one that is gone, is so no longer.
 pub(super) fn command_recording_stays_with(chosen: Option<&ft_launcher_core::catalog::EntryKey>) {
     let Some(Slot::Command(b)) = RECORDING.with(|r| r.get()).slot else { return };
     let of = if b == Binding::NEW { command_hotkeys::pending().map(|p| p.key) } else { command_hotkeys::shown_command(b).map(|c| c.target_key) };
@@ -2158,14 +2129,18 @@ pub(super) fn command_record_over(b: Binding) {
     hotkeys_arm(Slot::Command(b));
 }
 
-/// One edit of the command hotkeys (REQ-417). What was done shows by itself; why it was not is said.
-pub(super) fn command_edit(edit: command_hotkeys::CommandEdit) {
-    let Some(hooks) = command_hotkeys::hooks() else { return };
+/// One edit of the command hotkeys (REQ-417); whether it was made. What was done shows by itself; why it was not is said.
+pub(super) fn command_edit(edit: command_hotkeys::CommandEdit) -> bool {
+    let Some(hooks) = command_hotkeys::hooks() else { return false };
     match (hooks.apply)(edit) {
-        command_hotkeys::CommandDone::Done { said, .. } => log(&format!("settings: {said}")),
+        command_hotkeys::CommandDone::Done { said, .. } => {
+            log(&format!("settings: {said}"));
+            true
+        }
         command_hotkeys::CommandDone::Refused(reason) | command_hotkeys::CommandDone::Dropped(reason) => {
-            log(&format!("settings: 指令快捷键 change not made: {reason}"));
+            log(&format!("settings: command hotkey change not made: {reason}"));
             command_say(&reason);
+            false
         }
     }
 }
@@ -2185,12 +2160,12 @@ fn command_add(hk: ft_common::summon::Hotkey) {
         command_hotkeys::CommandDone::Dropped(reason) => {
             command_hotkeys::set_pending(None);
             hotkeys_say(slot, None);
-            log(&format!("settings: 指令快捷键 not added: {reason}"));
+            log(&format!("settings: command hotkey not added: {reason}"));
             command_say(&reason);
         }
         command_hotkeys::CommandDone::Refused(reason) => {
             rearm(slot);
-            log(&format!("settings: 指令快捷键 change not made: {reason}"));
+            log(&format!("settings: command hotkey change not made: {reason}"));
             hotkeys_say(slot, Some(reason));
         }
     }
@@ -2844,10 +2819,6 @@ pub fn test_lines() -> String {
                 }
                 items.extend(rows.iter().map(|row| kit::text(&row.line)));
             }
-            Item::Keys { ref rows, .. } => {
-                items.extend(rows.iter().map(|r| kit::text(&r.note)));
-                items.push(item);
-            }
             Item::Hero(hero) => items.extend([Item::Heading(hero.name), kit::text(&hero.line), kit::note(&hero.note)]),
             Item::Strip(strip) => items.push(kit::note(&strip.text)),
             Item::About { blocks, .. } => items.extend(blocks.iter().flat_map(|b| b.lines.iter().map(|l| kit::text(l)))),
@@ -2887,7 +2858,6 @@ pub fn test_lines() -> String {
             Item::Hotkey { id, text, .. } => out.push_str(&format!("settings_hotkey_{id}\t{}\n", esc(text))),
             Item::List { id, rows, selected, .. } => out.push_str(&format!("settings_list_{id}\t{}\t{}\n", selected.map_or(-1, |s| s as i64), rows.len())),
             Item::Tokens { id, tokens, entering, .. } => out.push_str(&format!("settings_tokens_{id}\t{}\t{}\n", tokens.len(), u8::from(entering.is_some()))),
-            Item::Keys { id, rows, .. } => out.push_str(&format!("settings_list_{id}\t-1\t{}\n", rows.len())),
             _ => {}
         }
     }
@@ -3137,7 +3107,7 @@ mod tests {
     }
 
     /// With only the 插件 pages' hooks installed, the window lists what needs no other hooks: 输入窗 in 设置, and 商店
-    /// and 我的插件 in 管理中心. The column shows the side of the page shown; a group with no page is not in it.
+    /// and 我的扩展 in 管理中心. The column shows the side of the page shown; a group with no page is not in it.
     #[test]
     fn the_column_lists_the_pages_in_their_groups() {
         std::thread::spawn(|| {
@@ -3146,14 +3116,18 @@ mod tests {
             assert_eq!(column(&scene), (vec![("功能".to_string(), vec!["输入窗".to_string()])], vec!["输入窗".to_string()]));
             assert_eq!((scene.title.as_str(), scene.chip.as_str(), scene.search.as_str()), ("输入窗", "设置", "搜索设置"));
             assert_eq!((scene.home.as_deref(), scene.in_settings), (Some("管理中心"), true));
-            assert_eq!(pages_shown(), [PageId::PluginsInstalled, PageId::PluginStore, PageId::Launcher]);
+            assert_eq!(pages_shown(), [PageId::PluginStore, PageId::PluginsInstalled, PageId::Launcher]);
             let before = scene.page;
             go(PageId::PluginsInstalled);
             let scene = build_scene();
             assert_eq!(shown_page(), Some(PageId::PluginsInstalled));
-            assert_eq!(column(&scene), (vec![("插件".to_string(), vec!["我的插件".to_string(), "商店".to_string()])], vec!["我的插件".to_string()]));
+            assert_eq!(column(&scene), (vec![("扩展".to_string(), vec!["商店".to_string(), "我的扩展".to_string()])], vec!["我的扩展".to_string()]));
             assert_eq!((scene.chip.as_str(), scene.home.as_deref(), scene.in_settings), ("管理中心", None, false));
             assert_ne!(scene.page, before, "a new visit begins");
+            assert_eq!(first_of(Side::Manage), PageId::PluginStore, "what 管理中心 opens on");
+            go(PageId::PluginStore);
+            assert_eq!(column(&build_scene()).1, ["商店"]);
+            go(PageId::PluginsInstalled);
             // A page that is not listed here keeps the page shown.
             go(PageId::Commands);
             assert_eq!(shown_page(), Some(PageId::PluginsInstalled));
@@ -3162,9 +3136,10 @@ mod tests {
         .unwrap();
     }
 
-    /// The store has the window to itself, with a box of its own; a plug-in's page leads back to it as it was left.
+    /// The store has a box of its own beside the column; a plug-in's page leads back to it as it was left, and it stays marked
+    /// in the column meanwhile.
     #[test]
-    fn the_store_has_the_window_to_itself_and_is_come_back_to() {
+    fn the_store_has_its_own_box_and_is_come_back_to() {
         std::thread::spawn(|| {
             let entries = vec![plugins::tests::entry("echo", "0.2.0"), plugins::tests::entry("unit", "1.0.0")];
             thread_local!(static ENTRIES: RefCell<Vec<ft_plugin_store::index::Entry>> = const { RefCell::new(Vec::new()) });
@@ -3176,25 +3151,29 @@ mod tests {
             told(Event::Search("商店".into()));
             told(Event::Enter(SEARCH));
             let store = build_scene();
-            assert_eq!((store.chip.as_str(), store.back, store.wide, store.search.as_str(), store.typed.0.as_str()), ("插件商店", false, true, "搜索插件商店", ""));
+            assert_eq!((store.chip.as_str(), store.back, store.search.as_str(), store.typed.0.as_str()), ("管理中心", false, "搜索扩展商店", ""));
             told(Event::Search("unit".into()));
             told(Event::Step(1));
             assert_eq!(shown_page(), Some(PageId::PluginStore));
             told(Event::Select(plugins::ids::STORE_LIST, 0));
             let page = build_scene();
-            assert_eq!((shown_page(), page.chip.as_str(), page.back, page.wide, page.search.as_str()), (Some(PageId::PluginPage), "插件商店", true, true, ""));
+            assert_eq!((shown_page(), page.chip.as_str(), page.back, page.search.as_str(), column(&page).1), (Some(PageId::PluginPage), "商店", true, "", vec!["商店".to_string()]));
             assert_ne!(page.page, store.page);
             told(Event::Leave);
             let back = build_scene();
             assert_eq!((back.page, back.typed.0.as_str()), (store.page, "unit"));
             assert_ne!(back.typed.1, page.typed.1, "the box is filled again");
-            told(Event::Leave);
+            // The row marked in the column leads back too.
+            told(Event::Select(plugins::ids::STORE_LIST, 0));
+            go(PageId::PluginStore);
+            assert_eq!(build_scene().page, store.page);
+            go(PageId::PluginsInstalled);
             let scene = build_scene();
-            assert_eq!((shown_page(), scene.typed.0.as_str(), scene.wide), (Some(PageId::PluginsInstalled), "", false));
+            assert_eq!((shown_page(), scene.typed.0.as_str()), (Some(PageId::PluginsInstalled), ""));
             assert_ne!(scene.page, store.page, "from the store it is a new visit");
-            // From 我的插件 the page of a plug-in leads back there.
+            // From 我的扩展 the page of a plug-in leads back there.
             leads_to(plugins::Way::Page("echo".into()));
-            assert_eq!(build_scene().chip, "管理中心");
+            assert_eq!(build_scene().chip, "我的扩展");
             told(Event::Leave);
             assert_eq!((shown_page(), build_scene().page), (Some(PageId::PluginsInstalled), scene.page));
             leads_to(plugins::Way::Store("echo".into()));
@@ -3256,14 +3235,14 @@ mod tests {
             told(Event::Step(1));
             assert_eq!(shown_page(), Some(PageId::Launcher), "the arrows stay on the side shown");
             go(PageId::PluginsInstalled);
-            told(Event::Step(-1));
-            assert_eq!(shown_page(), Some(PageId::PluginsInstalled), "the first page is the end");
+            told(Event::Step(1));
+            assert_eq!(shown_page(), Some(PageId::PluginsInstalled), "the last page is the end");
         })
         .join()
         .unwrap();
     }
 
-    /// Under 我的插件 the installed ones are listed while its page shows; a second press closes the list and opens it again. The
+    /// Under 我的扩展 the installed ones are listed while its page shows; a second press closes the list and opens it again. The
     /// box over the column finds them too, from any page, and one chosen there is the one its page shows.
     #[test]
     fn my_plug_ins_are_listed_under_their_page_and_found_from_the_others() {
@@ -3286,7 +3265,7 @@ mod tests {
             assert_eq!(list(), None, "on the other side");
             go(PageId::PluginsInstalled);
             assert_eq!(list(), Some((true, all.clone(), Some(0), "echo tool".into())));
-            assert_eq!(build_scene().title, "我的插件");
+            assert_eq!(build_scene().title, "我的扩展");
             told(row(2));
             assert_eq!(list(), Some((true, all.clone(), Some(2), "unit tool".into())));
             go(PageId::PluginsInstalled);
@@ -3310,7 +3289,7 @@ mod tests {
                 told(Event::Search(String::new()));
             }
             // The page's own name brings all of them.
-            told(Event::Search("我的插件".into()));
+            told(Event::Search("我的扩展".into()));
             assert_eq!(list(), Some((true, all, Some(2), "unit tool".into())));
         })
         .join()
@@ -3404,7 +3383,7 @@ mod tests {
     }
 
     /// REQ-401's entries: the tray's 设置 and the 设置 action name no page and mean 设置; a notice names
-    /// 快捷键; the logo names 指令. A page the window does not list falls back to the first of 设置.
+    /// 快捷键; the logo names 应用与动作. A page the window does not list falls back to the first of 设置.
     #[test]
     fn an_entry_lands_on_its_page() {
         std::thread::spawn(|| {
@@ -3412,7 +3391,7 @@ mod tests {
             install_hotkeys(HotkeysHooks { current: || None, apply: |_, _| unreachable!(), retry: || None, switch: |_| unreachable!() });
             assert_eq!(landing(None, None), Some(PageId::Hotkeys), "closed: the first page of 设置 listed");
             assert_eq!(landing(None, Some(PageId::Hotkeys)), Some(PageId::Hotkeys));
-            assert_eq!(landing(None, Some(PageId::Commands)), Some(PageId::Hotkeys), "指令 is not listed without its hooks");
+            assert_eq!(landing(None, Some(PageId::Commands)), Some(PageId::Hotkeys), "应用与动作 is not listed without its hooks");
             assert_eq!(landing(Some(PageId::Launcher), None), None, "open on a page of 设置: it stays");
             assert_eq!(landing(Some(PageId::PluginStore), None), Some(PageId::Hotkeys), "open elsewhere: 设置 comes up");
             assert_eq!(landing(Some(PageId::Launcher), Some(PageId::Launcher)), None);
@@ -3462,7 +3441,7 @@ mod tests {
         RECORDING.with(|r| r.set(hotkeys::Recording { slot: Some(slot), recorder }));
     }
 
-    /// REQ-414: the keyboard going to a text field of the page (查找指令) ends a recording, so what is typed next is
+    /// REQ-414: the keyboard going to a text field of the page (查找应用或动作) ends a recording, so what is typed next is
     /// the field's and is never taken as a combination. A click on the field that records does not end it.
     #[test]
     fn the_keyboard_going_to_a_text_field_ends_a_recording() {
@@ -3505,37 +3484,23 @@ mod tests {
         .unwrap();
     }
 
-    /// REQ-414, REQ-417: on both pages with the command hotkeys anything done elsewhere ends the recording, what was said of
-    /// it, and the new hotkey that waited for it; and what was pressed is the row that was under the pointer, though the row
-    /// of the new one went from above it.
+    /// REQ-414, REQ-417: anything done elsewhere on the page with the command hotkeys ends the recording, what was said of it, and
+    /// the new hotkey that waited for it.
     #[test]
     fn anything_done_elsewhere_ends_a_new_command_hotkey() {
         use ft_launcher_core::catalog::EntryKey;
-        use ft_launcher_core::session::{TargetKind, TargetState};
+        use ft_launcher_core::session::TargetKind;
         std::thread::spawn(|| {
-            let line = |key: &str| command_hotkeys::CommandLine {
-                binding: Binding::NEW,
-                row: ft_prefs_core::table::Row { stored: ft_common::summon::Hotkey::DEFAULT, status: ft_prefs_core::table::Status::Yielded },
-                target_key: EntryKey::new(key),
-                target: key.to_string(),
-                kind: Some(TargetKind::Named),
-                state: TargetState::Gone,
-            };
             OPEN.with(|o| o.set(true));
-            for page in [PageId::Commands, PageId::CommandHotkeys] {
-                PAGE.with(|p| p.set(page));
-                command_hotkeys::set_shown(vec![line("a"), line("b")]);
-                for event in [Event::Select(command_hotkeys::ID_LIST, 2), Event::Click(commands::ID_BACK), Event::Focus(commands::ID_QUERY), Event::Dropped(vec![])] {
-                    command_record(command_hotkeys::Pick { key: EntryKey::new("action|lock"), name: "锁屏".to_string(), kind: TargetKind::Named });
-                    assert!(recording() && command_hotkeys::pending().is_some());
-                    hotkeys_say(Slot::Command(Binding::NEW), Some("x".to_string()));
-                    page_event(page, &event);
-                    assert!(!recording() && command_hotkeys::pending().is_none(), "{event:?}");
-                    assert!(HOTKEY_SAID.with(|s| s.borrow().is_none()));
-                }
+            PAGE.with(|p| p.set(PageId::Commands));
+            for event in [Event::Select(commands::ID_LIST, 2), Event::Click(commands::ID_BACK), Event::Focus(commands::ID_QUERY), Event::Dropped(vec![])] {
+                command_record(command_hotkeys::Pick { key: EntryKey::new("action|lock"), name: "锁屏".to_string(), kind: TargetKind::Named });
+                assert!(recording() && command_hotkeys::pending().is_some());
+                hotkeys_say(Slot::Command(Binding::NEW), Some("x".to_string()));
+                page_event(PageId::Commands, &event);
+                assert!(!recording() && command_hotkeys::pending().is_none(), "{event:?}");
+                assert!(HOTKEY_SAID.with(|s| s.borrow().is_none()));
             }
-            // Row 2 as it stood was b's, whose command is gone: another is chosen for it.
-            assert!(command_hotkeys::sheet().is_some());
         })
         .join()
         .unwrap();

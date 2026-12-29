@@ -44,6 +44,8 @@ section 4 reuses.
 | `strip` | | `false` by default. `true`: shows a strip over the input window while it runs, on the same terms (2026-12-26) |
 | `hosted` | | `false` by default. `true` with `panel` `false`: its window stands in FinalTools' panel, and it is opened and closed as one (2026-12-26) |
 
+| `account` | | Absent by default. `send`: the plug-in sends files with the person's FinalTools account (section 3, 2026-12-29). A host that does not know the value lends nothing |
+
 The other fields and their rules are unchanged.
 
 **The index keeps format 1.** Old hosts ignore the two new fields, and `check_entry` already lists an entry of another API
@@ -93,6 +95,8 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 | `reveal` | Unchanged: once per event, so no plug-in throws windows at the person |
 | `connect` | Once per event, as `reveal` (`apps.md`) |
 
+| `pass`, `sign_in` | New, for a plug-in with an `account` in its manifest: below |
+
 A plug-in may do its own file and network work instead of using the services. They remain because they are shorter to use and
 because both published plug-ins then need no change to their logic (section 9).
 
@@ -102,8 +106,35 @@ The SDK skips unsupported sends. Both forms use the same callback and queue. Whi
 include a fresh clock position if it moves. Keep the control id when sending an update during a drag.
 The host ignores an unknown block kind and rejects an oversized layout as a strip protocol error.
 
+**The person's account** (REQ-451, 2026-12-29). A plug-in with `"account": "send"` can have the site at yohaneowo.com take its files
+under the account the person signed in to in FinalTools. It never gets the sign-in, the name or the picture: only a *pass*, which
+the site makes for this one use and which ends after an hour at most.
+
+| Message | |
+| --- | --- |
+| `open { account }`, `account { account }` | How the account stands: `ready`, `ask` (signed in, not allowed to this plug-in yet), `waiting` (the site's page is open in the browser) or `out`. Absent from `open` when the manifest names no use, or this FinalTools knows of none: then the plug-in sends neither of the two below |
+| `pass { request }` | Asks for a pass. The answer is `pass { request, outcome }`: `granted { seconds }` with the pass as the frame's payload, or `declined`, `out`, `again` (this sign-in is from before an account could be used for sending: `sign_in` makes a new one), `unavailable`, `unreachable`, `refused` (the manifest names no use) |
+| `sign_in` | Opens the site's sign-in in the browser, or its page again while it waits. No answer: `account` says how it goes on |
+
+- **The person is asked once for each plug-in**, by FinalTools and in the place of the plug-in's panel: which plug-in, whose
+  account, and what it may do. 不允许 is the default and Enter is it. 允许 takes no press in the first 600 ms, so the second press
+  of a double click is no answer. Its ids hold a `/`, which no plug-in's id may, so neither the focus nor a press carries over from the
+  plug-in's own buttons. Closing the panel is no answer either; the next `pass` asks again.
+- **Only what the person did asks.** A `pass` sent while handling an event may bring up the question and a `sign_in` sent then may open
+  the browser, one of either for each event, as `reveal`. Any other `pass` with no leave given is `declined`, any other `sign_in` is passed over.
+- **A pass is a credential.** A plug-in keeps it in memory only: not in a file, in its record, in a log or on the panel. It is fetched anew when it is
+  about to end. FinalTools holds it only on its way to the plug-in and never writes it to its log.
+- **With no panel open** a plug-in with the person's leave still gets passes, so that a file on its way goes on. It is never asked about then.
+- **It ends** when the person takes it back on the account's page, signs out, or removes the plug-in; a plug-in installed anew is asked
+  about anew. A pass FinalTools has not handed over by then is not given, and the plug-in is told `Declined` or `Out` instead. One
+  given before lasts out its time, an hour at most (REQ-451 ④); after a sign-out the site takes it no more once it hears of that,
+  which is at once unless there is no connection. A plug-in's folder
+  deleted by hand leaves its row on the account's page until it is taken back there or the plug-in is installed again.
+- **What it does not do.** As with an app's tools (`apps.md`, section 1), this keeps an honest plug-in to what it said. A plug-in runs as
+  the person (section 5), so it is no fence against another kind.
+
 **With no panel open**, a plug-in's notices, gauges and strip still pass. A tree or a picture is dropped, and a request is answered at once
-with `missing`, `failed` or `unreachable`, as is every request still open when a panel closes. A background plug-in can
+with `missing`, `failed` or `unreachable`, as is every request still open when a panel closes. A `pass` is the exception: asked for with no panel open, it is seen to. A background plug-in can
 `save` only with its panel open; what it gathers without one it writes in its own folder. A `reveal` that is not for the
 event being handled is passed over, since a thread may be late with one; it no longer stops the plug-in. What was read before
 `open` was handed over is not for that panel either.
@@ -165,7 +196,7 @@ installer could not be started, the background ones are started again, but for t
   nothing is changed and the person is told to try again. A rename does fail while the virus
   scanner reads a program just written, so it is tried again for up to two seconds.
 - **What the store says.** 插件在沙盒中运行，只能读取你交给它的文件 is no longer true and goes, here and in both READMEs. In its place,
-  before 安装: **插件以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的插件。** A background plug-in adds: 会在后台持续运行.
+  before 安装: **扩展以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的扩展。** A background plug-in adds: 会在后台持续运行.
 - **An update that becomes a background plug-in** asks first, as an update that added permissions did.
 - **A folder the store did not put there** is listed with 不是从商店安装 and is not started until the person allows it once.
   Which ones the store made is what `plugins.json` says (`placed`), not the mark in the folder: a folder copied from
@@ -175,7 +206,7 @@ installer could not be started, the background ones are started again, but for t
   folder on it; the one FinalTools makes is on the system's drive, which is never FAT. Marks, manifest and answer are looked at once
   more right before a start, with the program held open so that neither it nor its folder is replaced until it runs. A
   `plugins.json` that cannot be read starts nothing.
-- **我的插件** shows for each running plug-in its private memory and 结束, and for a background one the switch 在后台运行. The memory
+- **我的扩展** shows for each running plug-in its private memory and 结束, and for a background one the switch 在后台运行. The memory
   is read every two seconds, and only while the page is open. One ended with 结束 starts again when the person opens it, or with
   FinalTools. Switched off, 在后台运行 ends the plug-in, or lets it go on until its open panel closes; from then on it runs as if
   its manifest did not say `background`. The answer is kept in `plugins.json` (`background`) for that installation, through its
@@ -229,7 +260,7 @@ Review also covers dependencies: a crate runs with the same rights as the plug-i
 | 1. Process code | Out of `shot.rs` into `ft-win-common`. The screenshot process behaves as before |
 | 2. The host and the SDK | Frames over pipes, `hello`, `done`, unasked frames, the job, the close; the echo plug-in as a program. Not yet used by the app |
 | 3. The switch | API 2, the manifest, the package check, the store's words, folders put there by hand. `wasmi` and the WebAssembly ABI go |
-| 4. Background and own windows | `panel`, `background`, restarts, the plug-in's folder, 我的插件's memory and switches, `busy` |
+| 4. Background and own windows | `panel`, `background`, restarts, the plug-in's folder, 我的扩展's memory and switches, `busy` |
 | Plug-in repository | CI on Windows, TinyImg and AI 生图 at API 2, READMEs |
 
 The release comes after all of them, since API 2 promises all of it. PR 3 takes `wasmi` and the crates only it uses out of
@@ -240,7 +271,7 @@ The release comes after all of them, since API 2 promises all of it. PR 3 takes 
 | Person has | Sees |
 | --- | --- |
 | Old FinalTools, plug-ins installed | They go on working. The store says 需要更新 FinalTools for their new versions |
-| New FinalTools, old plug-ins | They do not load. 我的插件 marks them 需要更新插件 with 更新, not 无法加载. Nothing is fetched until it is pressed |
+| New FinalTools, old plug-ins | They do not load. 我的扩展 marks them 需要更新插件 with 更新, not 无法加载. Nothing is fetched until it is pressed |
 
 **Nothing saved is lost on the way.** The start deletes records only of plug-ins whose folder is gone. A folder whose manifest no
 longer loads is still listed by `scan`, so its record stays. The update keeps the folder's mark, and with it the record and
@@ -291,7 +322,7 @@ left two seconds after its panel closed.
 - **The first new plug-in is volume.** It needs no background, and from the host only the slider. The rest of the volume
   design (its permission, `watch`, the host's audio thread) belongs in the plug-in. The counter of keys and mouse comes
   second and proves the background.
-- **Background plug-ins do not count toward PERF-07's 30 MB.** They are counted apart, each shown in 我的插件.
+- **Background plug-ins do not count toward PERF-07's 30 MB.** They are counted apart, each shown in 我的扩展.
 - **在后台运行 is on after installing**, since 安装 has just said that it runs in the background.
 
 ## 12. Set aside

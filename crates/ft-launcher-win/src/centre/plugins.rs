@@ -1,6 +1,6 @@
-//! The 插件 function's three pages. 插件商店 has the window to itself: the box at the top searches it, and each plug-in
+//! The 扩展 group's three pages. 商店 has the box at the top to itself, which searches it, and each plug-in
 //! is one row with one button. A row opens the plug-in's own page: its screenshots, what it does, what is new, and the
-//! facts about it. 我的插件 is in 管理中心: the installed ones are listed under its row in the column of pages ([`fold`]), and
+//! facts about it. 我的扩展 is in 管理中心: the installed ones are listed under its row in the column of pages ([`fold`]), and
 //! the page is the one chosen (enable or disable, update, remove, the trigger keywords). As every page, these hold no value of their own: what they show comes
 //! from the app through [`PluginsHooks`] ([`PluginsNow`]), and what the person does goes back as a [`PluginsAct`],
 //! answered with the values as they stand after it. A network step the app starts (the index, a package, a picture)
@@ -11,7 +11,7 @@
 //! removal waiting for its confirm (an inline row whose 取消 gets the keyboard, SAFE-404); and an install or update
 //! waiting for its. That one lies over the window ([`Ask`]), the same from either page of the store: what a plug-in can
 //! do ([`text::TRUST`]) and whether it runs all the time stand on it, and nothing is fetched before its button is
-//! pressed. On 我的插件 what a plug-in can do stands beside 更新, which asks again only when the update starts to run all
+//! pressed. On 我的扩展 what a plug-in can do stands beside 更新, which asks again only when the update starts to run all
 //! the time.
 //!
 //! What a step is doing, and what it came to, the store says on the row of the plug-in it is for; while that row is not
@@ -83,7 +83,7 @@ pub mod ids {
     /// 打开: the plug-in comes up in the input window.
     pub const OPEN: Id = 1629;
     pub const SOURCE: Id = 1630;
-    /// To the store from 我的插件: to all of it, and to the plug-in chosen.
+    /// To the store from 我的扩展: to all of it, and to the plug-in chosen.
     pub const TO_STORE: Id = 1632;
     pub const VIEW: Id = 1633;
     pub const UPDATE_ALL: Id = 1635;
@@ -102,7 +102,7 @@ pub enum IndexNow {
     Failed(String),
 }
 
-/// One installed plug-in as the 我的插件 page shows it.
+/// One installed plug-in as the 我的扩展 page shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledNow {
     pub id: String,
@@ -117,8 +117,6 @@ pub struct InstalledNow {
     /// Whether it is on; `None` when the list of plug-ins turned off could not be read (状态未知: shown neither on nor
     /// off, and 启用 not offered).
     pub enabled: Option<bool>,
-    /// It has something to open.
-    pub panel: bool,
     /// It is made to run all the time.
     pub background: bool,
     /// And does, as far as the person is concerned.
@@ -141,13 +139,13 @@ pub struct InstalledNow {
 }
 
 impl InstalledNow {
-    /// Whether its keyword brings it up.
-    pub(super) fn opens(&self) -> bool {
-        self.panel && self.may_run && self.enabled == Some(true)
+    /// Whether its keyword brings it up, in a panel or in a window of its own.
+    pub(crate) fn opens(&self) -> bool {
+        self.may_run && self.enabled == Some(true)
     }
 }
 
-/// A folder under `plugins/` named like an id that does not load, as the 我的插件 page shows it, apart from the
+/// A folder under `plugins/` named like an id that does not load, as the 我的扩展 page shows it, apart from the
 /// plug-ins that do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BrokenNow {
@@ -237,7 +235,7 @@ impl PluginsNow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PluginsAct {
     Shot(bool),
-    /// Fetch the index (刷新, 检查插件更新).
+    /// Fetch the index (刷新, 检查扩展更新).
     Refresh,
     /// The same because a page opened. What the last step came to is still said.
     Renew,
@@ -282,7 +280,7 @@ pub enum Way {
     Store(String),
     /// The page of this plug-in.
     Page(String),
-    /// 我的插件, with this plug-in chosen.
+    /// 我的扩展, with this plug-in chosen.
     Manage(String),
     /// The input window, with this plug-in up.
     Open(String),
@@ -341,7 +339,7 @@ fn with_live<R>(f: impl FnOnce(&mut Live) -> R) -> Option<R> {
 /// A list this old, in seconds, is what a fetch would bring: going from one page to the other asks for none.
 const FRESH: u64 = 10;
 
-/// Whether entering `id` fetches the index: 商店 and 我的插件 each time, so that what is new shows without a press; a plug-in's
+/// Whether entering `id` fetches the index: 商店 and 我的扩展 each time, so that what is new shows without a press; a plug-in's
 /// page only when there is no list at all.
 fn wants_index(id: PageId, back: bool, now: &PluginsNow) -> bool {
     let listed = id != PageId::PluginPage;
@@ -354,7 +352,7 @@ fn wants_index(id: PageId, back: bool, now: &PluginsNow) -> bool {
         }
 }
 
-/// Page `id` is entered; `back` from the page of one of its plug-ins, and then as it was left. 商店 and 我的插件 fetch the
+/// Page `id` is entered; `back` from the page of one of its plug-ins, and then as it was left. 商店 and 我的扩展 fetch the
 /// index ([`wants_index`]) when the app may connect: opening the page is one of the three moments the store goes online.
 pub fn create(id: PageId, back: bool) -> bool {
     let Some(h) = hooks() else { return false };
@@ -427,7 +425,7 @@ fn take(l: &mut Live, now: PluginsNow) {
     l.now = now;
 }
 
-/// The 我的插件 page looks again at what runs, now and then; whether anything it shows is another.
+/// The 我的扩展 page looks again at what runs, now and then; whether anything it shows is another.
 pub(super) fn look() -> bool {
     let before = with_live(|l| l.now.clone());
     refresh();
@@ -513,7 +511,7 @@ pub fn turn_to(id: &str) {
     with_live(|l| l.of = Some(id.to_string()));
 }
 
-/// 我的插件 shows plug-in `id`, if it is there.
+/// 我的扩展 shows plug-in `id`, if it is there.
 pub fn choose_installed(id: &str) {
     with_live(|l| {
         if is_here(&l.now, id) {
@@ -678,7 +676,7 @@ fn matching(now: &PluginsNow, text: &str) -> Vec<String> {
     rows
 }
 
-/// The rows under 我的插件 for `text` in the box: what it finds, and all of them when it finds none (it is empty, or it is
+/// The rows under 我的扩展 for `text` in the box: what it finds, and all of them when it finds none (it is empty, or it is
 /// the page it found).
 fn rows(now: &PluginsNow, text: &str) -> Vec<String> {
     Some(matching(now, text)).filter(|m| !m.is_empty()).unwrap_or_else(|| listed(now))
@@ -689,12 +687,12 @@ pub(super) fn found(text: &str) -> Vec<String> {
     if text.trim().is_empty() { Vec::new() } else { current().map(|now| matching(&now, text)).unwrap_or_default() }
 }
 
-/// The plug-in on this row under 我的插件, for the same text.
+/// The plug-in on this row under 我的扩展, for the same text.
 pub fn on_row(text: &str, row: usize) -> Option<String> {
     with_live(|l| rows(&l.now, text)).or_else(|| current().map(|now| rows(&now, text)))?.into_iter().nth(row)
 }
 
-/// What the column lists under 我的插件; `app` is what the app shows now, `folded` that the person closed it. Nothing with no
+/// What the column lists under 我的扩展; `app` is what the app shows now, `folded` that the person closed it. Nothing with no
 /// plug-in here. It is open on its own page, and wherever the box's text finds some of them.
 pub fn fold(app: Option<&PluginsNow>, text: &str, folded: bool) -> Option<Fold> {
     let made = |now: &PluginsNow, entries: &[Entry], chosen: Option<&String>| {
@@ -741,7 +739,7 @@ fn ask(id: &str) {
     }
 }
 
-/// 更新 or 重新安装 pressed on 我的插件, where what it does stands beside it: at once, unless it starts to run all the time or
+/// 更新 or 重新安装 pressed on 我的扩展, where what it does stands beside it: at once, unless it starts to run all the time or
 /// does more with a service of the person's.
 fn update(entry: Option<Entry>) {
     let Some(e) = entry else { return };
@@ -813,7 +811,7 @@ fn fetch_index() {
     }
 }
 
-/// 全部更新 pressed, on 商店 or on 我的插件.
+/// 全部更新 pressed, on 商店 or on 我的扩展.
 fn bring_all() {
     if with_live(|l| update_all(l).is_some_and(|b| b.enabled)).unwrap_or(false) {
         act(PluginsAct::UpdateAll);
@@ -1171,7 +1169,7 @@ fn page_items(l: &Live) -> Vec<Item> {
         fact(tr!("开发者", "Developer"), e.author.clone()),
         fact(tr!("版本", "Version"), e.version.to_string()),
         fact(tr!("大小", "Size"), text::size(e.size)),
-        installed.map_or(e.panel, |p| p.panel).then(|| Fact { name: tr!("打开方式", "Opens with").into(), text: text::TYPE_IT.into(), keys, ..Fact::default() }),
+        Some(Fact { name: tr!("打开方式", "Opens with").into(), text: text::TYPE_IT.into(), keys, ..Fact::default() }),
         fact(tr!("需要", "Requires"), page.needs),
         fact(tr!("联网", "Network"), page.network),
         fact(tr!("后台", "Background"), running),
@@ -1475,7 +1473,6 @@ pub(crate) mod tests {
             keywords: vec![id.into()],
             custom_keywords: false,
             enabled: Some(true),
-            panel: true,
             background: false,
             stays: true,
             in_row: None,
@@ -1663,7 +1660,7 @@ pub(crate) mod tests {
         Some(Act { label: label.into(), strong: false, enabled: true, sign: None })
     }
 
-    /// The rows under 我的插件, each a name and a note, and the one chosen.
+    /// The rows under 我的扩展, each a name and a note, and the one chosen.
     fn column() -> (Vec<(String, String)>, Option<usize>) {
         let f = fold(None, "", false).expect("the list");
         (f.rows.into_iter().map(|r| (r.name, r.note)).collect(), f.selected)
@@ -1797,7 +1794,7 @@ pub(crate) mod tests {
             assert_eq!((query().as_str(), names()), ("off", vec!["off".to_string()]));
             enter(PageId::PluginStore);
             assert_eq!((query().as_str(), names().len()), ("", 3));
-            // 我的插件.
+            // 我的扩展.
             enter(PageId::PluginsInstalled);
             assert_eq!(leads(&Event::Click(ids::VIEW)), Some(Way::Page("echo".into())));
             assert_eq!(leads(&Event::Click(ids::OPEN)), Some(Way::Open("echo".into())));
@@ -2074,7 +2071,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// 我的插件: those an update waits for stand first, one is always chosen, and each thing done to it is asked of the app.
+    /// 我的扩展: those an update waits for stand first, one is always chosen, and each thing done to it is asked of the app.
     #[test]
     fn the_installed_page_enables_disables_updates_and_removes_after_a_confirm() {
         let mut n = now();
@@ -2303,7 +2300,7 @@ pub(crate) mod tests {
             let failed = text::refresh_failed(text::UNREACHABLE.s());
             assert!(says(&failed) == 1 && names() == ["echo"] && enabled(ids::REFRESH));
             enter(PageId::PluginsInstalled);
-            assert_eq!(says(&failed), 1, "检查插件更新 failing says so too");
+            assert_eq!(says(&failed), 1, "检查扩展更新 failing says so too");
         });
     }
 
@@ -2311,7 +2308,7 @@ pub(crate) mod tests {
     fn leaving_the_pages_tells_the_app_once_and_only_when_a_page_was_shown() {
         with_fake(now(), || {
             leave();
-            assert_eq!(*LEFT.lock().unwrap(), 0, "no 插件 page shown: nothing to stop");
+            assert_eq!(*LEFT.lock().unwrap(), 0, "no 扩展 page shown: nothing to stop");
             enter(PageId::PluginStore);
             assert_eq!(asked(), [PluginsAct::Renew]);
             leave();

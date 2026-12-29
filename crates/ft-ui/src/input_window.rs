@@ -2631,7 +2631,7 @@ mod tests {
                 takes_lines: self.lines.get(),
                 lines: vec![Line::Status("no panel".into())],
                 extent: Extent::default(),
-                chip: tree.as_ref().map(|_| "插件".to_string()),
+                chip: tree.as_ref().map(|_| "扩展".to_string()),
                 chip_close: tree.is_some(),
                 hint: None,
                 pins_stamp: 0,
@@ -2642,7 +2642,7 @@ mod tests {
                 covered,
                 panel: tree.map(|tree| PanelScene { tree, pictures: self.pictures.borrow().clone(), notice: None, room: self.room.get(), least: self.least.get() }),
                 pin_look: PinLook::default(),
-                footer: Footer { plugin: Some(("插件".into(), None)), back: true, ..Footer::default() },
+                footer: Footer { plugin: Some(("扩展".into(), None)), back: true, ..Footer::default() },
                 travel: self.travel.get(),
                 fresh: None,
             }
@@ -4935,7 +4935,7 @@ mod tests {
         let mark = |cx: &mut TestAppContext, id: &'static str| gpui::VisualTestContext::from_window(window, cx).debug_bounds(id);
         assert!(mark(cx, "ft-footer-renewal").is_none());
         for (renewal, told) in [
-            (footer::Renewal::Offer { verb: "更新并重启".into(), what: "0.14.0 + 2 个插件".into(), restarts: true }, vec![InputEvent::RenewClicked(7)]),
+            (footer::Renewal::Offer { verb: "更新并重启".into(), what: "0.14.0 + 2 个扩展".into(), restarts: true }, vec![InputEvent::RenewClicked(7)]),
             (footer::Renewal::Failed { says: "更新失败".into(), verb: Some("重试".into()), why: "下载失败".into() }, vec![InputEvent::RenewClicked(7)]),
             (footer::Renewal::Failed { says: "更新失败".into(), verb: None, why: "下载失败".into() }, vec![]),
             (footer::Renewal::Under { says: "正在重启…".into(), part: None }, vec![]),
@@ -4952,7 +4952,7 @@ mod tests {
             let heard: Vec<_> = host.1.borrow().iter().filter(|e| !matches!(e, InputEvent::LeftDown { .. } | InputEvent::LeftUp { .. })).cloned().collect();
             assert_eq!(heard, told);
         }
-        host.0.borrow_mut().footer = Footer { plugin: Some(("插件".into(), None)), back: true, ..Footer::default() };
+        host.0.borrow_mut().footer = Footer { plugin: Some(("扩展".into(), None)), back: true, ..Footer::default() };
         redraw(cx, &view, window);
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         assert!(cx.debug_bounds("ft-footer-enter").is_none() && cx.debug_bounds("ft-footer-more").is_none());

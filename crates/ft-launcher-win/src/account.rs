@@ -3,12 +3,14 @@
 //! The program never sees a password. It waits at a port of 127.0.0.1 ([`Door`]) and opens the site's page in the
 //! browser, where the person signs in and allows it; the browser then brings a code to that port, and the program
 //! trades it for a token (OAuth's way for desktop programs: RFC 8252, with RFC 7636's proof that the one who trades the
-//! code is the one who asked). The token reads the account's name and picture and signs itself out. The token, the name
-//! and the picture are kept in one file of the data folder, encrypted for the person's Windows account; neither the
-//! token nor the code is ever logged.
+//! code is the one who asked). The token reads the account's name and picture, gets the passes a plug-in sends files with
+//! ([`Site::pass`]) and signs itself out. The token, the name, the picture and the plug-ins the person let use the account
+//! are kept in one file of the data folder, encrypted for the person's Windows account; neither the token, the code nor a
+//! pass is ever logged, and a pass is kept nowhere.
 //!
 //! Nothing here runs on the thread of the windows, except [`Store`]'s small file.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -46,6 +48,8 @@ const LOOK: Duration = Duration::from_millis(100);
 const SAID_WITHIN: Duration = Duration::from_secs(10);
 const LONGEST_REQUEST: usize = 16 << 10;
 const MOST_VISITORS: usize = 16;
+/// The longest a pass may be good for, in seconds.
+const LONGEST_PASS: u32 = 60 * 60;
 /// The longest name shown, in characters.
 const MAX_NAME: usize = 60;
 
@@ -64,9 +68,28 @@ pub struct Kept {
     pub profile: Profile,
     /// The picture's file, a PNG or a JPEG; empty without one.
     pub picture: Vec<u8>,
+    /// The plug-ins the person let use the account, each id with the name it was asked about by. They go with the sign-in.
+    pub allowed: BTreeMap<String, String>,
+}
+
+/// What came of asking the site for a pass. No `Debug`: a pass is a credential.
+pub enum Lent {
+    Pass { pass: String, seconds: u32 },
+    /// The person allowed this sign-in before it could be used for sending: they are to sign in once more.
+    Again,
+    /// The site no longer knows the sign-in.
+    Gone,
+    /// The site gives none now.
+    Unavailable,
+    Unreachable,
 }
 
 impl Kept {
+    /// A pass for sending files with this account, from `site`.
+    pub fn pass(&self, site: &Site) -> Lent {
+        site.pass(&self.token)
+    }
+
     /// Tells `site` to forget this sign-in. False when it did not say it has.
     pub fn sign_out(&self, site: &Site) -> bool {
         site.sign_out(&self.token)
@@ -208,7 +231,7 @@ impl Site {
         }
         end("ok");
         let picture = if profile.picture.is_some() { self.picture(&token).unwrap_or_default() } else { Vec::new() };
-        Ok(Kept { token, profile, picture })
+        Ok(Kept { token, profile, picture, allowed: BTreeMap::new() })
     }
 
     /// Asks the site whose token it is now, and for the picture when it is another one or never came.
@@ -230,7 +253,7 @@ impl Site {
                 kept.picture.clone()
             }),
         };
-        let now = Kept { token: kept.token.clone(), profile, picture };
+        let now = Kept { token: kept.token.clone(), profile, picture, allowed: kept.allowed.clone() };
         if now == *kept {
             Standing::Same
         } else {
@@ -242,6 +265,27 @@ impl Site {
     fn sign_out(&self, token: &str) -> bool {
         // A token the site does not know is one it has forgotten.
         matches!(self.ask(Method::Post, "sign-out", Some(token), None, MAX_ANSWER), Ok((200 | 401, _)))
+    }
+
+    fn pass(&self, token: &str) -> Lent {
+        let (status, answer) = match self.ask(Method::Post, "send", Some(token), None, MAX_ANSWER) {
+            Ok(got) => got,
+            Err(_) => return Lent::Unreachable,
+        };
+        let said = serde_json::from_slice::<Value>(&answer).unwrap_or_default();
+        match status {
+            200 => {
+                let seconds = said["seconds"].as_u64().and_then(|s| u32::try_from(s).ok()).filter(|s| (1..=LONGEST_PASS).contains(s));
+                match (pass(&said["pass"]), seconds) {
+                    (Some(pass), Some(seconds)) => return Lent::Pass { pass, seconds },
+                    _ => log("account: the site's pass is not one"),
+                }
+            }
+            401 => return Lent::Gone,
+            403 if said["error"] == "signInAgain" => return Lent::Again,
+            _ => log(&format!("account: the site gave no pass ({status})")),
+        }
+        Lent::Unavailable
     }
 
     /// The picture, when what came can be shown as one.
@@ -368,7 +412,12 @@ fn encoded(text: &str) -> String {
 
 /// A credential as the site makes them: it goes into a header or back to the site as it is.
 fn secret(v: &Value) -> Option<String> {
-    v.as_str().filter(|s| (16..=256).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')).map(str::to_string)
+    pass(v).filter(|s| !s.contains('.'))
+}
+
+/// A pass as the site makes them, for a header too: a credential in parts, with a dot between two.
+fn pass(v: &Value) -> Option<String> {
+    v.as_str().filter(|s| (16..=256).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))).map(str::to_string)
 }
 
 fn token_and_profile(answer: &[u8]) -> Option<(String, Profile)> {
@@ -443,9 +492,9 @@ impl Store {
     }
 }
 
-/// The length of the first part in four bytes, that part (the token and the profile), the picture.
+/// The length of the first part in four bytes, that part (the token, the profile and the plug-ins allowed), the picture.
 fn encode(kept: &Kept) -> Vec<u8> {
-    let head = json!({ "token": kept.token, "account": { "name": kept.profile.name, "avatar": kept.profile.picture } }).to_string();
+    let head = json!({ "token": kept.token, "account": { "name": kept.profile.name, "avatar": kept.profile.picture }, "allowed": kept.allowed }).to_string();
     let mut out = (head.len() as u32).to_le_bytes().to_vec();
     out.extend_from_slice(head.as_bytes());
     out.extend_from_slice(&kept.picture);
@@ -456,7 +505,9 @@ fn decode(plain: &[u8]) -> Option<Kept> {
     let (len, rest) = plain.split_first_chunk::<4>()?;
     let (head, picture) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
     let v: Value = serde_json::from_slice(head).ok()?;
-    Some(Kept { token: secret(&v["token"])?, profile: profile(&v["account"])?, picture: picture.to_vec() })
+    // None were asked about in a sign-in from before there were any.
+    let allowed = serde_json::from_value(v["allowed"].clone()).unwrap_or_default();
+    Some(Kept { token: secret(&v["token"])?, profile: profile(&v["account"])?, picture: picture.to_vec(), allowed })
 }
 
 #[cfg(test)]
@@ -465,11 +516,16 @@ impl Site {
     pub(crate) fn for_tests() -> Option<Site> {
         Some(Site { origin: "http://127.0.0.1:1".into(), user_agent: "test".into() })
     }
+
+    /// One that gives these answers in turn, with the thread that tells what it was asked.
+    pub(crate) fn that_answers(all: &[(u16, &str)]) -> (Site, std::thread::JoinHandle<Vec<String>>) {
+        tests::site(tests::answers(all))
+    }
 }
 
 #[cfg(test)]
 pub(crate) fn kept_for_tests(name: &str) -> Kept {
-    Kept { token: "yat_0123456789abcdef".into(), profile: Profile { name: name.into(), picture: None }, picture: Vec::new() }
+    Kept { token: "yat_0123456789abcdef".into(), profile: Profile { name: name.into(), picture: None }, picture: Vec::new(), allowed: BTreeMap::new() }
 }
 
 #[cfg(test)]
@@ -484,7 +540,7 @@ mod tests {
 
     /// A site that gives `answers` in turn, then goes; what it was asked, each as its first line, its `Authorization`
     /// and its body.
-    fn site(answers: Vec<(u16, Vec<u8>)>) -> (Site, std::thread::JoinHandle<Vec<String>>) {
+    pub(super) fn site(answers: Vec<(u16, Vec<u8>)>) -> (Site, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let asked = std::thread::spawn(move || {
@@ -516,7 +572,7 @@ mod tests {
         (Site { origin, user_agent: "test".into() }, asked)
     }
 
-    fn answers(all: &[(u16, &str)]) -> Vec<(u16, Vec<u8>)> {
+    pub(super) fn answers(all: &[(u16, &str)]) -> Vec<(u16, Vec<u8>)> {
         all.iter().map(|(s, b)| (*s, b.as_bytes().to_vec())).collect()
     }
 
@@ -642,7 +698,7 @@ mod tests {
     #[test]
     fn a_look_again_follows_the_site() {
         let me = |name: &str, avatar: &str| format!(r#"{{"name":"{name}","avatar":{avatar}}}"#);
-        let kept = Kept { token: TOKEN.into(), profile: Profile { name: "夜羽".into(), picture: Some("a1".into()) }, picture: b"old".to_vec() };
+        let kept = Kept { token: TOKEN.into(), profile: Profile { name: "夜羽".into(), picture: Some("a1".into()) }, picture: b"old".to_vec(), allowed: BTreeMap::new() };
         let (site_, asked) = site(vec![
             (200, me("夜羽", r#""a1""#).into()),
             (200, me("夜羽", r#""a2""#).into()),
@@ -677,12 +733,50 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_is_the_sites_and_every_other_answer_says_why_there_is_none() {
+        const PASS: &str = "ysp_0123-abc.1798761600.0123456789_abcdef";
+        let given = |pass: &str, seconds: &str| format!(r#"{{"pass":"{pass}","seconds":{seconds}}}"#);
+        let (good, long, odd) = (given(PASS, "3600"), given(PASS, "3601"), given("a\r\nb: 0123456789abcdef", "60"));
+        let (site, asked) = site(answers(&[
+            (200, &good),
+            (403, r#"{"error":"signInAgain"}"#),
+            (403, "{}"),
+            (401, r#"{"error":"signedOut"}"#),
+            (404, "<html>"),
+            (200, &long),
+            (200, &odd),
+            (200, "<html>"),
+        ]));
+        let got: Vec<String> = (0..8)
+            .map(|_| match site.pass(TOKEN) {
+                Lent::Pass { pass, seconds } => format!("{pass} {seconds}"),
+                Lent::Again => "again".into(),
+                Lent::Gone => "gone".into(),
+                Lent::Unavailable => "-".into(),
+                Lent::Unreachable => "unreachable".into(),
+            })
+            .collect();
+        assert_eq!(got, [&format!("{PASS} 3600"), "again", "-", "gone", "-", "-", "-", "-"]);
+        assert_eq!(asked.join().unwrap()[0], format!("POST /api/app-login/send [Bearer {TOKEN}] "));
+        assert!(matches!(Site::for_tests().unwrap().pass(TOKEN), Lent::Unreachable));
+    }
+
+    #[test]
+    fn a_sign_in_kept_before_plug_ins_could_use_it_has_none_allowed() {
+        let head = format!(r#"{{"token":"{TOKEN}","account":{{"name":"夜羽","avatar":null}}}}"#);
+        let mut plain = (head.len() as u32).to_le_bytes().to_vec();
+        plain.extend_from_slice(head.as_bytes());
+        assert!(decode(&plain) == Some(kept_for_tests("夜羽")));
+    }
+
+    #[test]
     fn the_sign_in_is_kept_unreadable_and_goes_whole() {
         let dir = std::env::temp_dir().join(format!("ft-account-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::new(&dir);
         assert!(store.load().is_none());
-        let kept = Kept { token: TOKEN.into(), profile: Profile { name: "夜羽".into(), picture: Some("a1".into()) }, picture: vec![7; 5000] };
+        let allowed = BTreeMap::from([("echo".to_string(), "Echo".to_string())]);
+        let kept = Kept { token: TOKEN.into(), profile: Profile { name: "夜羽".into(), picture: Some("a1".into()) }, picture: vec![7; 5000], allowed };
         store.save(&kept).unwrap();
         assert!(store.load() == Some(kept));
         let raw = std::fs::read(dir.join("account.bin")).unwrap();

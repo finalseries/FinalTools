@@ -103,6 +103,23 @@ impl Background {
         self.list.retain(|r| r.run != run);
     }
 
+    /// The plug-in process `run` is.
+    pub(super) fn plugin(&self, run: u64) -> Option<&Plugin> {
+        self.list.iter().find(|r| r.run == run).map(|r| &r.plugin)
+    }
+
+    /// Tells process `run`.
+    pub(super) fn tell_one(&self, run: u64, call: Call) {
+        if let Some(State::Runs { calls, .. }) = self.list.iter().find(|r| r.run == run).map(|r| &r.state) {
+            let _ = calls.send(call);
+        }
+    }
+
+    /// The plug-ins whose processes run, but for the open panel's, by those.
+    pub(super) fn others(&self, open: u64) -> Vec<(u64, String)> {
+        self.list.iter().filter(|r| r.run != open && matches!(r.state, State::Runs { .. })).map(|r| (r.run, r.plugin.id.clone())).collect()
+    }
+
     /// Tells all but the open panel's process, which its panel tells.
     pub(super) fn tell(&self, call: impl Fn() -> Call, open: u64) {
         for r in self.list.iter().filter(|r| r.run != open) {
@@ -346,7 +363,7 @@ impl Plugins {
         }
     }
 
-    /// 结束 on the 我的插件 page: the plug-in's process ends, with its panel if that is open. One kept in the background is
+    /// 结束 on the 我的扩展 page: the plug-in's process ends, with its panel if that is open. One kept in the background is
     /// started again when the person opens it, or with FinalTools.
     pub fn end_plugin(&mut self, id: &str) -> Outcome {
         let open = self.open_plugin().is_some_and(|p| p.id == id);
@@ -454,6 +471,42 @@ mod tests {
             State::Runs { stop, status, .. } => (stop, status.is_idle()),
             _ => panic!("it does not run"),
         }
+    }
+
+    /// A file may take longer to send than a panel is open: a plug-in that goes on gets its next pass without one, and never a
+    /// question.
+    #[test]
+    fn a_plugin_in_the_background_gets_a_pass_with_no_panel() {
+        let pass = r#"{"pass":"ysp_0123.1798761600.0123456789abcdef","seconds":60}"#;
+        let (site, asked) = crate::account::Site::that_answers(&[(200, pass)]);
+        let _account = settings::account::signed_in_for_tests(site);
+        let data = echo("background-pass", r#","background":true,"account":"send""#);
+        let mut p = begun(&data, Limits::default());
+        let mut without_a_panel = |n: u32| {
+            open(&mut p, "echo !pass 200");
+            p.close();
+            let mut told = || {
+                open(&mut p, "echo");
+                let said = echoed(&p);
+                p.close();
+                said
+            };
+            let t = Instant::now();
+            loop {
+                let said = told();
+                if let Some(rest) = said.strip_prefix(&format!("pass #{n}: ")) {
+                    return rest.split(',').next().unwrap_or_default().to_string();
+                }
+                assert!(t.elapsed() < Duration::from_secs(20), "{said}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        assert_eq!(without_a_panel(0), "Declined");
+        settings::allow_account("echo", "Echo");
+        assert_eq!(without_a_panel(1), "Granted { seconds: 60 }");
+        drop(p);
+        gone(&data);
+        assert_eq!(asked.join().unwrap().len(), 1);
     }
 
     /// Waits for what comes from no thread's message.

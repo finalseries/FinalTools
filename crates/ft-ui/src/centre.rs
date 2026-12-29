@@ -30,7 +30,7 @@ mod roster;
 mod shop;
 pub(crate) mod sign;
 
-pub use roster::{Entering, KeyRow, Member, PickRow, Roster, RosterLine, Token};
+pub use roster::{Entering, Member, PickRow, Roster, RosterLine, Token};
 pub use shop::{Act, Block, Fact, Hero, Sheet, Shot, Strip, Ware, SHEET};
 pub use sign::Sign;
 
@@ -194,13 +194,10 @@ pub enum Item {
     /// What a thing does, with the facts about it beside that where there is room.
     About { blocks: Vec<Block>, facts: Vec<Fact> },
     /// What a setting was given, each a token on its line: a press on one is [`Event::Select`], on its cross
-    /// [`Event::Press`]. `entering` is the token being made or changed, with its place among them; `button` makes one.
+    /// [`Event::Press`], a right click [`Event::Menu`]. `entering` is the token being made or changed, with its place among them; `button` makes one.
     Tokens { id: Id, label: String, tokens: Vec<Token>, entering: Option<(usize, Entering)>, button: Option<Button> },
     /// Something about the page's thing that is not set here, whole.
     Fact { label: String, text: String },
-    /// Hotkeys with what each is bound to: a press on that is [`Event::Select`], on the keys [`Event::Press`], and a
-    /// right click or the button at the end [`Event::Menu`]. With no row it shows `empty`.
-    Keys { id: Id, rows: Vec<KeyRow>, empty: String },
     /// A text to read, in a box `rows` lines high that scrolls.
     Box { text: String, rows: u8 },
 }
@@ -230,8 +227,6 @@ pub struct NavPage {
     pub note: String,
     /// How much on the page waits for the person: a number at the row's end, none when it is 0.
     pub count: usize,
-    /// The page takes the whole window, this column with it: a mark at the row's end says so.
-    pub leads: bool,
     /// What the page is about, one at a time: listed under its row.
     pub fold: Option<Fold>,
     pub selected: bool,
@@ -293,8 +288,6 @@ pub struct Scene {
     pub search: String,
     /// What the host last put in the box: put there again whenever the number changes.
     pub typed: (String, u32),
-    /// The page has the window to itself: no column of pages, no foot.
-    pub wide: bool,
     /// Between the column of pages and the page: things of many kinds, of which the page shows the one chosen.
     pub roster: Option<Roster>,
     /// The name of the side that is home, on a row above the pages of the other.
@@ -392,8 +385,8 @@ pub enum Event {
     Choose(Id, usize),
     /// Row `usize` of a list, a shelf, the column beside the page, or of what a page of the column lists under it.
     Select(Id, usize),
-    /// The button at the end of row `usize` of a shelf, the cross of a token, the keys of a [`Item::Keys`] row; Delete on
-    /// a row of a [`Roster`].
+    /// The button at the end of row `usize` of a shelf, the cross of a token; Delete on a row of a
+    /// [`Roster`].
     Press(Id, usize),
     /// A menu is asked for: about row `row`, or by a button that brings one up. `at` is where it comes up, in physical
     /// pixels of the window.
@@ -863,7 +856,7 @@ fn parts(items: &[Item]) -> Vec<(bool, Part)> {
                 flush(&mut run, &mut apart, items, &mut out);
                 apart = true;
             }
-            Item::List { .. } | Item::Box { .. } | Item::Shelf { .. } | Item::Strip(_) | Item::Hero(_) | Item::Shots { .. } | Item::About { .. } | Item::Keys { .. } => {
+            Item::List { .. } | Item::Box { .. } | Item::Shelf { .. } | Item::Strip(_) | Item::Hero(_) | Item::Shots { .. } | Item::About { .. } => {
                 flush(&mut run, &mut apart, items, &mut out);
                 out.push((std::mem::take(&mut apart), Part::Own(at)));
             }
@@ -1272,7 +1265,6 @@ impl Centre {
                             .children((!p.note.is_empty()).then(|| div().overflow_hidden().text_ellipsis().text_size(px(SMALL)).line_height(px(16.0)).text_color(second).child(shared(&p.note)))),
                     )
                     .children((p.count > 0).then(|| div().flex_none().text_size(px(SMALL)).line_height(px(16.0)).text_color(if marked { look.on_accent } else { t.accent.0 }).child(shared(&p.count.to_string()))))
-                    .children(p.leads.then(|| Self::glyph("\u{E76C}", 10.0).text_color(second)))
                     // ChevronUp and ChevronDown.
                     .children(p.fold.as_ref().map(|f| Self::glyph(if f.open { "\u{E70E}" } else { "\u{E70D}" }, 10.0).text_color(second)));
                 let leaves = p.fold.as_ref().filter(|f| f.open && !f.rows.is_empty()).map(|f| self.leaves(f, reveal, look, scale));
@@ -1883,9 +1875,8 @@ impl Centre {
                 Item::Shelf { id, rows, empty } => Some(self.shelf(*id, rows, empty, look, window, cx)),
                 Item::Strip(strip) => Some(self.strip(strip, look, window, cx)),
                 Item::Hero(hero) => Some(self.hero(hero, look, window, cx)),
-                Item::Keys { id, rows, empty } => Some(self.key_rows(*id, rows, empty, look, window.scale_factor())),
                 Item::Shots { id, shots } => Some(self.shots(*id, shots, look, window.scale_factor())),
-                Item::About { blocks, facts } => Some(self.about(blocks, facts, look, f32::from(window.viewport_size().width))),
+                Item::About { blocks, facts } => Some(self.about(blocks, facts, look, f32::from(window.viewport_size().width) - NAV)),
                 _ => self.own(*at, scene, look, cx),
             },
         }
@@ -1996,7 +1987,7 @@ impl Render for Centre {
             window.on_next_frame(move |_, _| host.event(Event::Frame));
         }
         let top = self.top(&scene, &look, travel.map_or(1.0, |t| t.seen), scale, cx);
-        let nav = (!scene.wide).then(|| self.nav(&scene, &look, scale).into_any_element());
+        let nav = self.nav(&scene, &look, scale).into_any_element();
         let turned = self.turn(scene.roster.as_ref(), window, cx);
         self.follow_sheet(scene.sheet.as_ref(), window, cx);
         // A button the host names for the first time gets the keyboard before the items are made, so that it draws
@@ -2074,7 +2065,7 @@ impl Render for Centre {
             .px(px(pad))
             .pt(px(pad_top))
             .pb(px(PAGE_PAD))
-            .children(children.into_iter().map(|child| div().w_full().when(!scene.wide, |d| d.max_w(px(PAGE_WIDE))).flex_none().child(child)));
+            .children(children.into_iter().map(|child| div().w_full().max_w(px(PAGE_WIDE)).flex_none().child(child)));
         div()
             .id("ft-centre")
             .key_context("FtCentre")
@@ -2129,7 +2120,7 @@ impl Render for Centre {
                     })
                     .flex()
                     .flex_row()
-                    .children(nav)
+                    .child(nav)
                     .children(roster)
                     .children((!covered).then(|| {
                         div()
@@ -2188,13 +2179,13 @@ mod tests {
 
     impl CentreHost for Pages {
         fn scene(&self) -> Rc<Scene> {
-            let page = |key: u32, label: &str| NavPage { key, glyph: '\u{E713}', label: label.to_string(), note: String::new(), count: 0, leads: false, fold: None, selected: key == self.shown.get() };
+            let page = |key: u32, label: &str| NavPage { key, glyph: '\u{E713}', label: label.to_string(), note: String::new(), count: 0, fold: None, selected: key == self.shown.get() };
             let mut nav = vec![
                 NavGroup { name: "设置".to_string(), pages: vec![page(0, "常规"), page(1, "外观")] },
-                NavGroup { name: "插件".to_string(), pages: vec![page(2, "商店")] },
+                NavGroup { name: "扩展".to_string(), pages: vec![page(2, "商店")] },
             ];
             if self.leaves.get() > 0 {
-                let rows = (0..self.leaves.get()).map(|r| Leaf { name: format!("插件{r}"), ..Leaf::default() }).collect();
+                let rows = (0..self.leaves.get()).map(|r| Leaf { name: format!("扩展{r}"), ..Leaf::default() }).collect();
                 nav[0].pages[1].fold = Some(Fold { id: LEAVES, open: self.unfolded.get(), rows, selected: (self.shown.get() == 1).then(|| self.leaf.get()) });
             }
             if self.long.get() {
@@ -2590,7 +2581,7 @@ mod tests {
             } else {
                 self.look.get().map(|at| Sheet::Look { shot: Shot { title: "图".to_string(), picture: self.shot.get().and_then(|(w, h)| Picture::from_premultiplied_bgra(w, h, &vec![255; (w * h * 4) as usize])) }, at, of: 2 })
             };
-            let base = Scene { chip: "商店".to_string(), wide: true, sheet, focus: self.named.get().or(self.ask.get().then_some((NO, 1))), ..Scene::default() };
+            let base = Scene { chip: "商店".to_string(), sheet, focus: self.named.get().or(self.ask.get().then_some((NO, 1))), ..Scene::default() };
             Rc::new(match self.page.get() {
                 None => Scene {
                     search: "搜索".to_string(),
@@ -2685,7 +2676,6 @@ mod tests {
     const TOKENS: Id = 37;
     const WORD: Id = 38;
     const MORE: Id = 39;
-    const KEYS: Id = 40;
     const PICK: Id = 41;
     const PICK_FIND: Id = 42;
     const DONE: Id = 43;
@@ -2698,9 +2688,8 @@ mod tests {
         fn scene(&self) -> Rc<Scene> {
             let way = |id, label: &str| Button { enabled: !self.off.get(), ..Button::new(id, label) };
             let mut lines = vec![RosterLine::Group("需要处理".to_string(), Some(way(CLEAN, "全部移除…")))];
-            lines.extend((0..self.rows.get()).map(|r| RosterLine::Row(Member { name: format!("{r}"), note: "说明".repeat(60), pinned: true, keys: vec!["Ctrl".to_string(), "K".to_string()], more: 1, ..Member::default() })));
+            lines.extend((0..self.rows.get()).map(|r| RosterLine::Row(Member { name: format!("{r}"), note: "说明".repeat(60), pinned: true, keys: vec!["Ctrl".to_string(), "K".to_string()], under: vec!["Ctrl".to_string(), "J".to_string()], more: 1, ..Member::default() })));
             let entering = self.typing.get().then(|| (1, Entering::Word(Box::new(plain_field(WORD)))));
-            let row = |name: &str| KeyRow { name: name.to_string(), keys: vec!["F5".to_string()], ..KeyRow::default() };
             Rc::new(Scene {
                 search: "搜索".to_string(),
                 roster: Some(Roster {
@@ -2712,13 +2701,12 @@ mod tests {
                     selected: Some(self.chosen.get()),
                     foot: Some(('A', way(ALL, "全部别名"))),
                     open: self.open.get(),
-                    back: Button::new(BACK, "指令"),
+                    back: Button::new(BACK, "应用与动作"),
                     ..Roster::default()
                 }),
                 items: vec![
                     Item::Tokens { id: TOKENS, label: "别名".to_string(), tokens: vec![Token::Keys(vec!["F5".to_string()]), Token::Word("乙".to_string())], entering, button: Some(Button::new(MORE, "添加…")) },
                     Item::Fact { label: "位置".to_string(), text: "C:".to_string() },
-                    Item::Keys { id: KEYS, rows: vec![row("甲"), row("乙")], empty: String::new() },
                 ],
                 sheet: self.picking.get().then(|| Sheet::Pick {
                     id: PICK,
@@ -2881,19 +2869,30 @@ mod tests {
         assert_eq!(host.told(), [Event::Click(BACK), Event::Leave]);
     }
 
-    /// A token and its cross are told apart, the one being typed has a field in its place that can be given the keyboard,
-    /// and a hotkey's name, keys and menu are three.
+    /// A token and its cross are told apart, a right click and the menu key ask for a menu on the token itself, and the one
+    /// being typed has a field in its place that can be given the keyboard.
     #[gpui::test]
-    fn tokens_and_hotkeys_tell_their_parts(cx: &mut TestAppContext) {
+    fn tokens_tell_their_parts(cx: &mut TestAppContext) {
         let (host, view, mut cx) = column(cx, 3, 980.0);
         click(&mut cx, "ft-token-37-0");
         click(&mut cx, "ft-token-cross-37-1");
         click(&mut cx, "ft-item-39");
         assert_eq!(host.told(), [Event::Select(TOKENS, 0), Event::Press(TOKENS, 1), Event::Click(MORE)]);
-        click(&mut cx, "ft-key-name-40-1");
-        click(&mut cx, "ft-key-keys-40-0");
-        click(&mut cx, "ft-key-more-40-1");
-        assert!(matches!(host.told()[..], [Event::Select(KEYS, 1), Event::Press(KEYS, 0), Event::Menu { id: KEYS, row: 1, .. }]));
+        let at = middle(&mut cx, "ft-token-37-0");
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        assert!(matches!(host.told()[..], [Event::Menu { id: TOKENS, row: 0, .. }]));
+        click(&mut cx, "ft-token-37-1");
+        host.told();
+        cx.simulate_keystrokes("ctrl-shift-f10");
+        assert_eq!(host.told(), [], "another key of its own");
+        cx.simulate_keystrokes("shift-f10");
+        let told = host.told();
+        let [Event::Menu { id: TOKENS, row: 1, at }] = told[..] else { panic!("{told:?}") };
+        let (token, scale) = (cx.debug_bounds("ft-token-37-1").unwrap(), cx.update(|window, _| window.scale_factor()));
+        let under = (at.0 as f32 / scale, at.1 as f32 / scale);
+        assert!((under.0 - f32::from(token.left())).abs() < 4.0 && (under.1 - f32::from(token.bottom())).abs() < 4.0, "{under:?} under {token:?}");
         host.typing.set(true);
         host.focus.set(Some((WORD, 1)));
         redraw(&view, &mut cx);
@@ -2940,7 +2939,7 @@ mod tests {
     fn a_shelf_tells_its_rows_from_their_buttons(cx: &mut TestAppContext) {
         let (host, view, mut cx) = shop(cx, 3);
         assert_eq!(cx.debug_bounds("ft-item-20").unwrap().size.height, px(3.0 * 56.0));
-        assert!(cx.debug_bounds("ft-nav-0").is_none() && cx.debug_bounds("ft-gear").is_none(), "no column");
+        assert!(cx.debug_bounds("ft-gear").is_some(), "beside the column");
         click(&mut cx, "ft-strip-19-1");
         click(&mut cx, "ft-item-18");
         assert_eq!(host.told(), [Event::Choose(19, 1), Event::Click(18)]);

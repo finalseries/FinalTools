@@ -1,7 +1,7 @@
-//! The 指令 page (04-preferences' REQ-424 to REQ-427): a column of every command the program knows, searched by name and
-//! narrowed by kind, and beside it the one chosen with all that can be set for it: its hotkeys, its aliases, 固定, 启用, and
-//! 移除 for a user item. The page holds no value of its own: the rows come from the app through [`CommandsHooks`], an
-//! edit goes back through them, and the answer is the rows as they stand after it.
+//! The 应用与动作 page (04-preferences' REQ-417 to REQ-419, REQ-424 to REQ-427): a column of every command the program knows,
+//! searched by name and narrowed by kind or to those with a hotkey, and beside it the one chosen with all
+//! that can be set for it: its hotkeys, its aliases, 固定, 启用, and 移除 for a user item. The page holds no value of its
+//! own: the rows come from the app through [`CommandsHooks`], an edit goes back through them, and the answer is the rows as they stand after it.
 //!
 //! A destructive edit (移除, 全部移除) asks first, in a sheet over the window with the keyboard on 取消, its default
 //! (SAFE-404); no nested message loop is entered for it.
@@ -15,7 +15,7 @@ use ft_common::lang::Text;
 use ft_common::matcher::Matcher;
 use ft_launcher_core::catalog::EntryKey;
 use ft_prefs_core::bulk::{Answer, Flow, Found, Live, Lost, Row as Confirm, Said, World};
-use ft_prefs_core::commands::{self, filter_title, text, AliasRow, Category, CommandId, Group, Op, Row, FILTERS};
+use ft_prefs_core::commands::{self, text, Absent, AliasRow, Category, CommandId, Filter, Group, Op, Row, FILTERS};
 use ft_prefs_core::table::{Binding, Slot};
 
 use ft_ui::centre::{Entering, Hero, Member, PickRow, Roster, RosterLine, Sheet, Token, SHEET};
@@ -51,6 +51,8 @@ pub const ID_ALIAS_NEW: Id = 321;
 pub const ID_DONE: Id = 322;
 pub const ID_ENTRY_FIND: Id = 323;
 pub const ID_ENTRIES: Id = 324;
+/// The hotkeys of a command that is gone, given to another.
+pub const ID_RETARGET: Id = 325;
 
 /// What the page shows: every command, and every alias with its entry.
 #[derive(Clone, Debug, Default)]
@@ -131,7 +133,7 @@ struct State {
     groups: Vec<(Group, Vec<usize>)>,
     shown: Vec<usize>,
     aliases: Vec<AliasRow>,
-    filter: Option<Category>,
+    filter: Filter,
     query: FieldText,
     /// The command chosen, by what it is, so a refresh keeps it where it still is; and its place in the column, which the
     /// one after it takes when it goes.
@@ -192,12 +194,12 @@ impl State {
 
     /// The entries a new alias can be for.
     fn look_up(&mut self) {
-        self.found = matching(&self.rows, None, self.find.text()).into_iter().filter(|&i| self.rows[i].allows(Op::Alias)).collect();
+        self.found = matching(&self.rows, Filter::All, self.find.text()).into_iter().filter(|&i| self.rows[i].allows(Op::Alias)).collect();
         self.marked = 0;
     }
 }
 
-fn matching(rows: &[Row], filter: Option<Category>, query: &str) -> Vec<usize> {
+fn matching(rows: &[Row], filter: Filter, query: &str) -> Vec<usize> {
     MATCHER.with(|m| commands::filter(rows, filter, query, m.borrow_mut().get_or_insert_with(Matcher::new)))
 }
 
@@ -229,7 +231,7 @@ pub fn dispose() {
     });
 }
 
-/// Installs the page's hooks; from then on the window lists 指令. Called once, before the message loop.
+/// Installs the page's hooks; from then on the window lists 应用与动作. Called once, before the message loop.
 pub fn install(hooks: CommandsHooks) {
     HOOKS.with(|h| h.set(Some(hooks)));
 }
@@ -289,13 +291,33 @@ pub fn show(key: &EntryKey) -> bool {
         let Some(id) = st.rows.iter().find(|r| r.id.key().as_ref() == Some(key)).map(|r| r.id.clone()) else { return false };
         if !st.shown.iter().any(|&i| st.rows[i].id == id) {
             st.query.show("");
-            st.filter = None;
+            st.filter = Filter::All;
         }
         st.choose(Some(id));
         st.list();
         st.open = true;
         true
     })
+}
+
+/// Narrows the column to what has a hotkey, what waits for the person first. What lies over the window would cover the
+/// column: a list goes, and a question is answered no.
+pub fn show_hotkeys() {
+    command_hotkeys::close();
+    if asking() {
+        flow_step(|f, w| f.close(w));
+    }
+    with_state(|st| {
+        st.over = Over::Nothing;
+        st.stop_typing();
+        st.query.show("");
+        st.filter = Filter::Bound;
+        st.open = false;
+        st.choose(None);
+        st.at = 0;
+        st.list();
+    });
+    recording_stays();
 }
 
 fn say(t: &str) {
@@ -390,6 +412,12 @@ pub fn event(event: &Event) -> bool {
 
 /// The work of an event other than the answer to a question. False when the page has no use for it.
 fn act(event: &Event) -> bool {
+    if let Some(choice) = command_hotkeys::choice(event) {
+        if let command_hotkeys::Choice::Retarget(of, key) = choice {
+            retarget(&of, &key);
+        }
+        return true;
+    }
     match event {
         Event::Typed(ID_QUERY, text) => with_state(|st| {
             st.query.typed(text.clone());
@@ -411,7 +439,7 @@ fn act(event: &Event) -> bool {
         }
         Event::Enter(ID_QUERY | ID_LIST) => with_state(|st| st.open = st.selected.is_some()),
         Event::Choose(ID_FILTER, r) => with_state(|st| {
-            st.filter = FILTERS.get(*r).copied().flatten();
+            st.filter = FILTERS.get(*r).copied().unwrap_or_default();
             st.list();
         }),
         Event::Select(ID_LIST, r) => select(*r),
@@ -440,9 +468,11 @@ fn act(event: &Event) -> bool {
         }
         Event::Press(ID_KEYS, i) => {
             if let Some(line) = chosen_hotkeys().get(*i) {
-                super::command_edit(command_hotkeys::CommandEdit::Remove(line.binding));
+                let _ = super::command_edit(command_hotkeys::CommandEdit::Remove(line.binding));
             }
         }
+        Event::Menu { id: ID_KEYS, row, at } => hotkey_menu(*row, *at),
+        Event::Click(ID_RETARGET) => command_hotkeys::choose(chosen_hotkeys().iter().map(|l| l.binding).collect()),
         Event::Click(ID_ALIAS_ADD) => type_alias(Typing::New),
         Event::Select(ID_ALIASES, i) => {
             if let Some(old) = chosen().and_then(|r| r.aliases.get(*i).cloned()) {
@@ -552,6 +582,36 @@ fn chosen_hotkeys() -> Vec<command_hotkeys::CommandLine> {
     chosen().and_then(|r| r.id.key()).map(|k| command_hotkeys::lines_of(&k)).unwrap_or_default()
 }
 
+/// What else can be done to hotkey `i` of the command shown: a menu.
+fn hotkey_menu(i: usize, at: (i32, i32)) {
+    let Some(line) = chosen_hotkeys().get(i).cloned() else { return };
+    let picked = super::popup(&[command_hotkeys::text::MENU_RETARGET, command_hotkeys::text::MENU_REMOVE].map(MenuEntry::plain), at);
+    if shows() {
+        hotkey_menu_does(line.binding, picked);
+    }
+}
+
+/// While a menu is up the program goes on: nothing is done to a hotkey the command shown no longer has.
+fn hotkey_menu_does(b: Binding, picked: Option<usize>) {
+    if !chosen_hotkeys().iter().any(|l| l.binding == b) {
+        return;
+    }
+    match picked {
+        Some(0) => command_hotkeys::choose(vec![b]),
+        Some(_) => {
+            let _ = super::command_edit(command_hotkeys::CommandEdit::Remove(b));
+        }
+        None => {}
+    }
+}
+
+/// The hotkeys `of` are for the command `key` from now on, which is then shown; at the first that could not be, why is said.
+fn retarget(of: &[Binding], key: &EntryKey) {
+    if of.iter().all(|b| super::command_edit(command_hotkeys::CommandEdit::Retarget(*b, key.clone()))) {
+        show(key);
+    }
+}
+
 /// An alias of the command shown is typed from now on.
 fn type_alias(typing: Typing) {
     if !chosen().is_some_and(|r| r.allows(Op::Alias)) {
@@ -595,6 +655,9 @@ fn alias_for(r: usize) {
 fn menu(at: (i32, i32)) {
     let Some(row) = chosen() else { return };
     let entries = menu_of(&row);
+    if entries.is_empty() {
+        return;
+    }
     let labels: Vec<MenuEntry> = entries.iter().map(|e| e.as_ref().map_or(MenuEntry::Separator, |(label, _)| MenuEntry::plain(*label))).collect();
     let picked = super::popup(&labels, at);
     if !shows() {
@@ -622,6 +685,7 @@ fn menu_of(row: &Row) -> Vec<Option<(&'static str, Id)>> {
     let first = [
         (Op::Pin, if row.pinned { text::MENU_UNPIN } else { text::PIN }, ID_PIN),
         (Op::Bind, text::MENU_RECORD, ID_RECORD),
+        (Op::Retarget, command_hotkeys::text::MENU_RETARGET, ID_RETARGET),
         (Op::Alias, text::MENU_ALIAS, ID_ALIAS_ADD),
     ];
     let last = [(Op::Disable, if row.disabled { text::ENABLE } else { text::MENU_DISABLE }, ID_DISABLE), (Op::Remove, text::REMOVE, ID_REMOVE)];
@@ -837,7 +901,7 @@ impl World for PageWorld {
 /// Adds paths as user items (files dropped on the page, REQ-426), each a folder when it is one on disk.
 pub fn add_paths(paths: Vec<String>) {
     if !shows() {
-        log("settings: files dropped while the 指令 page is not shown; nothing added");
+        log("settings: files dropped while the 应用与动作 page is not shown; nothing added");
         return;
     }
     if paths.is_empty() {
@@ -872,11 +936,16 @@ pub fn drawn(recording: Option<Slot>, said: Option<&str>) -> Drawn {
 fn roster(st: &State) -> Roster {
     let mut lines = Vec::with_capacity(st.shown.len() + st.groups.len());
     for (group, rows) in &st.groups {
-        let button = (*group == Group::Broken).then(|| kit::button(ID_REMOVE_BROKEN, text::REMOVE_BROKEN.s()));
+        let files = *group == Group::Broken && rows.iter().any(|&i| st.rows[i].lost_file());
+        let button = files.then(|| kit::button(ID_REMOVE_BROKEN, text::REMOVE_BROKEN.s()));
         lines.push(RosterLine::Group(group.title().to_string(), button));
-        lines.extend(rows.iter().map(|&i| RosterLine::Row(member(&st.rows[i]))));
+        lines.extend(rows.iter().map(|&i| RosterLine::Row(member(&st.rows[i], st.filter))));
     }
-    let empty = if st.query.text().trim().is_empty() { text::NO_ITEMS } else { text::NO_MATCH };
+    let empty = match st.filter {
+        _ if !st.query.text().trim().is_empty() => text::NO_MATCH,
+        Filter::Bound => text::NO_HOTKEYS,
+        _ => text::NO_ITEMS,
+    };
     // While a question stands, what the flow says is in it.
     let status = if st.question.is_some() { "" } else { &st.status };
     Roster {
@@ -884,7 +953,7 @@ fn roster(st: &State) -> Roster {
         field: Some(st.query.wide(ID_QUERY, "", text::QUERY.s())),
         // Add.
         add: Some(kit::button(ID_ADD, "\u{E710}")),
-        kinds: Some((ID_FILTER, FILTERS.iter().map(|f| filter_title(*f).to_string()).collect(), FILTERS.iter().position(|f| *f == st.filter).unwrap_or(0))),
+        kinds: Some((ID_FILTER, FILTERS.iter().map(|f| f.title().to_string()).collect(), FILTERS.iter().position(|f| *f == st.filter).unwrap_or(0))),
         lines,
         selected: st.selected.as_ref().and_then(|id| st.shown.iter().position(|&i| st.rows[i].id == *id)),
         empty: empty.to_string(),
@@ -896,16 +965,24 @@ fn roster(st: &State) -> Roster {
     }
 }
 
-fn member(row: &Row) -> Member {
+/// One row of the column. Under 有快捷键 it says every hotkey it has; elsewhere the first and how many more.
+fn member(row: &Row, filter: Filter) -> Member {
+    let shown = if filter == Filter::Bound { 2 } else { 1 };
+    let keys = |at: usize| row.hotkeys.get(at).filter(|_| at < shown).map(|k| command_hotkeys::keycaps(k)).unwrap_or_default();
+    let off = !row.hotkeys.is_empty() && row.id.key().is_some_and(|k| command_hotkeys::unavailable(&k));
+    let mut notes = Vec::new();
+    notes.extend(off.then(|| text::HOTKEY_OFF.to_string()));
+    notes.extend(Some(row.note()).filter(|n| !n.is_empty()));
     Member {
         icon: Some(row_icons::of_command(&row.id)),
         name: row.name.clone(),
-        note: row.note(),
-        warns: row.broken,
+        note: notes.join(text::JOIN),
+        warns: row.broken || off || row.absent == Some(Absent::Gone),
         dim: row.disabled,
         pinned: row.pinned,
-        keys: row.hotkeys.first().map(|k| command_hotkeys::keycaps(k)).unwrap_or_default(),
-        more: row.hotkeys.len().saturating_sub(1),
+        keys: keys(0),
+        under: keys(1),
+        more: row.hotkeys.len().saturating_sub(shown),
     }
 }
 
@@ -915,8 +992,13 @@ fn detail(st: &State, row: &Row, recording: Option<Slot>, said: Option<&str>, ou
     if row.broken {
         out.extend([Item::Gap, kit::text(text::MISSING_FILE.s()), kit::buttons([kit::button(ID_REMOVE, text::REMOVE.s())]), kit::note(text::MISSING_NOTE.s())]);
     }
+    if let Some(absent) = row.absent {
+        out.extend([Item::Gap, kit::text(absent.title()), kit::buttons([kit::button(ID_RETARGET, command_hotkeys::text::MENU_RETARGET.s())])]);
+        out.extend((absent == Absent::Gone).then(|| kit::note(text::ABSENT_NOTE.s())));
+    }
     out.push(Item::Gap);
-    if row.allows(Op::Bind) {
+    let binds = row.allows(Op::Bind);
+    if binds || row.absent.is_some() {
         let lines = row.id.key().map(|k| command_hotkeys::lines_of(&k)).unwrap_or_default();
         let at = match recording {
             Some(Slot::Command(Binding::NEW)) => command_hotkeys::pending().filter(|p| Some(&p.key) == row.id.key().as_ref()).map(|_| lines.len()),
@@ -928,11 +1010,15 @@ fn detail(st: &State, row: &Row, recording: Option<Slot>, said: Option<&str>, ou
             label: text::HOTKEY.to_string(),
             tokens: lines.iter().map(|l| Token::Keys(command_hotkeys::keycaps(&crate::hotkeys::text(l.row.stored)))).collect(),
             entering: at.map(|at| (at, Entering::Keys(command_hotkeys::text::PRESS.to_string()))),
-            button: at.is_none().then(|| kit::button(ID_RECORD, if lines.is_empty() { text::RECORD.s() } else { text::RECORD_MORE.s() })),
+            button: (binds && at.is_none()).then(|| kit::button(ID_RECORD, if lines.is_empty() { text::RECORD.s() } else { text::RECORD_MORE.s() })),
         });
         out.push(kit::warn(said.unwrap_or_default()));
         out.push(kit::warn(&command_hotkeys::status_text()));
         out.extend(lines.iter().map(|l| kit::warn(&command_hotkeys::hotkey_line(l))));
+        if !binds {
+            // Nothing else can be set for what is not there.
+            return;
+        }
         out.push(kit::note(text::HOTKEY_NOTE.s()));
     }
     if row.allows(Op::Alias) {
@@ -986,7 +1072,7 @@ fn sheet(st: &State) -> Option<Sheet> {
         Some(Sheet::Pick { id, title: title.to_string(), field, rows: std::rc::Rc::new(rows), selected, empty: empty.to_string(), said: st.over_said.clone(), buttons })
     };
     match st.over {
-        Over::Nothing => None,
+        Over::Nothing => command_hotkeys::sheet(),
         Over::Aliases => {
             let rows = st.aliases.iter().map(|a| PickRow { icon: Some(row_icons::of(&a.key)), name: a.alias.clone(), note: a.owner_line(), warns: a.lost, edits: a.owner.is_some(), removes: true }).collect();
             pick(ID_ALIAS_LIST, text::ALIASES_TITLE.s(), None, rows, None, text::NO_ALIASES.s(), vec![kit::button(ID_ALIAS_NEW, text::NEW_ALIAS.s()), kit::strong_if(ID_DONE, text::DONE.s(), true)])
@@ -1040,6 +1126,7 @@ mod tests {
     thread_local! {
         static USER: RefCell<UserData> = RefCell::new(UserData::default());
         static REVISION: Cell<u64> = const { Cell::new(0) };
+        static PREFS: RefCell<ft_prefs_core::prefs::Prefs> = RefCell::new(Default::default());
     }
 
     /// Two applications, and the user's items with the files of [`GONE`] missing.
@@ -1061,8 +1148,8 @@ mod tests {
         USER.with(|u| {
             let user = u.borrow();
             let set = entries(&user);
-            let (actions, prefs) = (Default::default(), Default::default());
-            let rows = rows(&Inputs { entries: &set, user: &user, actions: &actions, prefs: &prefs, runs: |_| true, hotkey_name: &|_| String::new() });
+            let (actions, prefs) = (Default::default(), PREFS.with(|p| p.borrow().clone()));
+            let rows = rows(&Inputs { entries: &set, user: &user, actions: &actions, prefs: &prefs, runs: |_| true, scanned: true, hotkey_name: &crate::hotkeys::text });
             Some(CommandsNow { rows, aliases: alias_rows(&set, &user, true) })
         })
     }
@@ -1252,6 +1339,12 @@ mod tests {
             did(no);
             assert_eq!((asked(), listed().0.len()), (None, 4));
         }
+        // A notice about a hotkey brings the page up while the question stands.
+        did(Event::Press(ID_LIST, 2));
+        show_hotkeys();
+        did(Event::Choose(ID_FILTER, 2));
+        assert_eq!((asked(), listed().0.len(), chosen().unwrap().name), (None, 4, "gone1.txt".into()));
+        did(Event::Select(ID_LIST, 2));
         did(Event::Click(ID_REMOVE));
         did(Event::Click(ID_CONFIRM_OK));
         assert_eq!((asked(), listed()), (None, (vec!["gone1.txt".into(), "gone2.txt".into(), "b.txt".into()], "b.txt".into())));
@@ -1312,5 +1405,86 @@ mod tests {
         did(Event::Click(ID_ALIAS_ADD));
         did(Event::Select(ID_LIST, 1));
         assert_eq!(tokens(), Some((1, None, true)));
+    }
+
+    /// Publishes the hotkeys of [`PREFS`] as the app does; the one for `off` is taken by another program.
+    fn publish(off: Option<u16>) {
+        use ft_prefs_core::table::{Row, Status, Why};
+        let list = PREFS.with(|p| p.borrow().command_hotkeys.clone());
+        let lines = command_hotkeys::tests::bindings(&list).into_iter().zip(list.iter()).map(|(binding, c)| {
+            let status = if off == Some(c.hotkey.virtual_key) { Status::Unavailable(Why::Taken) } else { Status::Yielded };
+            command_hotkeys::CommandLine { binding, row: Row { stored: c.hotkey, status }, target_key: c.target.key().clone(), target: String::new() }
+        });
+        command_hotkeys::set_shown(lines.collect());
+        changed();
+    }
+
+    /// REQ-417, REQ-419: 有快捷键 lists every hotkey, those whose command is gone first; these can be given to another
+    /// command, which is then shown, or deleted, and nothing else is offered. One hotkey of several is given away by its own
+    /// menu. A hotkey not in force is marked in the column (REQ-416 ③).
+    #[test]
+    fn the_hotkeys_are_listed_and_given_to_another_command() {
+        use ft_common::summon::Hotkey;
+        use ft_prefs_core::prefs::{CommandHotkey, CommandHotkeys, CommandTarget};
+        use command_hotkeys::{CommandDone, CommandEdit, CommandHooks};
+        fn retargets(edit: CommandEdit) -> CommandDone {
+            let CommandEdit::Retarget(b, key) = edit else { panic!("{edit:?}") };
+            let list = PREFS.with(|p| p.borrow().command_hotkeys.clone());
+            let at = command_hotkeys::tests::bindings(&list).iter().position(|x| *x == b).expect("the row");
+            let list = list.iter().enumerate().map(|(i, c)| if i == at { CommandHotkey { target: CommandTarget::new(key.clone()).unwrap(), ..c.clone() } } else { c.clone() });
+            let list = CommandHotkeys::new(list.collect()).unwrap();
+            PREFS.with(|p| p.borrow_mut().command_hotkeys = list);
+            publish(None);
+            CommandDone::Done { said: String::new(), added: None }
+        }
+        let find = |_: &str| vec![Pick { key: EntryKey::for_named(Named::Lock), name: "锁屏".into(), kind: ft_launcher_core::session::TargetKind::Named }];
+        command_hotkeys::install(CommandHooks { current: || None, find, apply: retargets, detach_input_method: false });
+        page(&[]);
+        show_hotkeys();
+        assert_eq!((listed().0.len(), drawn(None, None).roster.empty), (0, text::NO_HOTKEYS.to_string()));
+        let alpha = with_state(|st| st.rows.iter().find(|r| r.name == "Alpha").and_then(|r| r.id.key())).unwrap();
+        let bind = |vk, target: &EntryKey| CommandHotkey { hotkey: Hotkey { ctrl: true, alt: true, shift: false, win: false, virtual_key: vk }, target: CommandTarget::new(target.clone()).unwrap() };
+        let list = CommandHotkeys::new(vec![bind(0x41, &alpha), bind(0x42, &EntryKey::new("lnk|gone")), bind(0x43, &alpha)]).unwrap();
+        PREFS.with(|p| p.borrow_mut().command_hotkeys = list);
+        publish(Some(0x43));
+        show_hotkeys();
+        assert_eq!(listed(), (vec!["gone".into(), "Alpha".into()], "gone".into()));
+        let d = drawn(None, None);
+        assert!(matches!(&d.roster.lines[0], RosterLine::Group(name, None) if name == "需要处理"), "no file is lost");
+        assert_eq!(labels(&d.items), ["换给其他应用或动作…", "快捷键"]);
+        assert!(d.items.iter().any(|i| matches!(i, Item::Tokens { id: ID_KEYS, tokens, button: None, .. } if tokens.len() == 1)));
+        assert_eq!(menu_of(&chosen().unwrap()).iter().map(|e| e.map_or("-", |(l, _)| l)).collect::<Vec<_>>(), ["换给其他应用或动作…"]);
+        let row_of_alpha = || drawn(None, None).roster.lines.into_iter().find_map(|l| if let RosterLine::Row(m) = l { (m.name == "Alpha").then_some(m) } else { None }).unwrap();
+        let m = row_of_alpha();
+        assert!(m.warns && m.more == 0 && m.under == ["Ctrl", "Alt", "C"] && m.note.starts_with("快捷键不可用 · "), "{m:?}");
+        did(Event::Choose(ID_FILTER, 0));
+        let m = row_of_alpha();
+        assert!(m.more == 1 && m.under.is_empty(), "{m:?}");
+
+        assert!(show(&EntryKey::new("lnk|gone")));
+        did(Event::Click(ID_RETARGET));
+        assert!(matches!(drawn(None, None).sheet, Some(Sheet::Pick { id: command_hotkeys::ID_PICKS, .. })));
+        // A notice about a hotkey brings the page up while a list is over it.
+        show_hotkeys();
+        assert!(drawn(None, None).sheet.is_none());
+        with_state(|st| st.over = Over::Aliases);
+        assert!(drawn(None, None).sheet.is_some());
+        show_hotkeys();
+        assert!(drawn(None, None).sheet.is_none());
+        assert!(show(&EntryKey::new("lnk|gone")));
+        did(Event::Click(ID_RETARGET));
+        did(Event::Enter(command_hotkeys::ID_FIND));
+        assert!(drawn(None, None).sheet.is_none());
+        assert_eq!((listed().1, chosen().unwrap().hotkeys), ("锁屏".into(), vec!["Ctrl+Alt+B".into()]));
+        assert!(!listed().0.contains(&"gone".into()));
+
+        assert!(show(&alpha));
+        let of_alpha = chosen_hotkeys();
+        hotkey_menu_does(of_alpha[1].binding, Some(0));
+        did(Event::Select(command_hotkeys::ID_PICKS, 0));
+        assert_eq!((listed().1, chosen().unwrap().hotkeys), ("锁屏".into(), vec!["Ctrl+Alt+B".into(), "Ctrl+Alt+C".into()]));
+        // The menu was up while the hotkey went to another command: nothing is done to it.
+        hotkey_menu_does(of_alpha[0].binding, Some(0));
+        assert!(drawn(None, None).sheet.is_none());
     }
 }

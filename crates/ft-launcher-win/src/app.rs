@@ -1131,7 +1131,7 @@ fn apply_prefs(p: Prefs) {
     }
     // A disabled set or a list changed: the rows' marks as they stand.
     cmd_hotkeys_publish();
-    // The bound command hotkeys show on the 指令 page.
+    // The bound command hotkeys show on the 应用与动作 page.
     settings::commands_changed();
     tray_sync();
     if let Some(now) = general_current() {
@@ -1450,7 +1450,7 @@ fn dispatch(event: Event) {
 /// For an add or removal, count the change in the same step, before any effect can re-enter the app.
 /// A dropped or panicking session event has no count.
 fn dispatch_counted(event: Event) -> Option<usize> {
-    // 04's 指令 page shows what these change: the catalog, the user items, the user data, the actions and the
+    // 04's 应用与动作 page shows what these change: the catalog, the user items, the user data, the actions and the
     // disabled set; it is read again after them, if it is shown.
     let commands = matches!(
         event,
@@ -2100,7 +2100,7 @@ fn run_tool(ticket: u64, tool: Tool) {
         // 04-preferences' REQ-401 way 1: the window opens, or the open one comes forward; the start's answer
         // completes the ticket, as window info's does. A command hotkey pressed with another window in front opens it
         // through the entry with no foreground precondition, the tray's (C2).
-        // 08-plugins' 我的插件 is a page of it.
+        // 08-plugins' 我的扩展 is a page of it.
         Tool::Settings | Tool::MyPlugins => {
             let page = (tool == Tool::MyPlugins).then_some(settings::PageId::PluginsInstalled);
             retry_unavailable("settings opened");
@@ -3064,7 +3064,7 @@ mod tests {
         use lang::{with, Lang};
         for (then, now) in [(Lang::Zh, Lang::En), (Lang::En, Lang::Zh), (Lang::En, Lang::En)] {
             let said = with(then, || command_target_text(OLD, "x", TargetState::Gone));
-            assert_eq!(with(now, || notice_page(&said)), settings::PageId::CommandHotkeys, "{said}");
+            assert_eq!(with(now, || notice_page(&said)), settings::PageId::Commands, "{said}");
         }
         assert_eq!(notice_page("FinalTools："), settings::PageId::Hotkeys);
     }

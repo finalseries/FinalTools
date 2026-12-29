@@ -55,6 +55,7 @@ fn shell_manifest() -> Manifest {
         lines: false,
         icon: None,
         app: None,
+        account: None,
     }
 }
 
@@ -265,12 +266,12 @@ fn read_record(setup: &Setup) -> Option<record::Record> {
 
 /// The store through the pages: nothing fetched at start; 商店 opened fetches the index and its signature once and
 /// lists the shell plug-in; its row leads to its page, whose 安装 asks first and says what a plug-in can do; 安装 there fetches the package
-/// and puts it under `plugins/shell/`; 我的插件 lists it, 停用 and 启用 put it on and take it off `plugins/disabled.txt`; 检查插件更新 finds 0.2.0,
+/// and puts it under `plugins/shell/`; 我的扩展 lists it, 停用 and 启用 put it on and take it off `plugins/disabled.txt`; 检查扩展更新 finds 0.2.0,
 /// which starts to run all the time: that, the source and what a plug-in can do are shown, 更新 asks again
-/// and fetches nothing until 更新 there; a 检查插件更新 that fails keeps the list under 刷新失败; 移除… asks, 移除 removes
+/// and fetches nothing until 更新 there; a 检查扩展更新 that fails keeps the list under 刷新失败; 移除… asks, 移除 removes
 /// the folder and the entry; a folder that does not load (found by the rescan after the removal) stands apart with
 /// the reason, no version and nothing to enable, says the list has nothing to reinstall it from, and 移除 removes it;
-/// 允许连接插件商店 off on 常规 makes 刷新 dead and no request goes out; after a restart with `plugins/disabled.txt`
+/// 允许连接扩展商店 off on 常规 makes 刷新 dead and no request goes out; after a restart with `plugins/disabled.txt`
 /// unreadable (a folder in its place), the installed plug-in is shown 状态未知, never on, with the line that says why.
 #[test]
 fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
@@ -318,7 +319,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     query(&l, &setup, "the page says it is installed, and how to open it", |m| says(m, &came));
     capture(&l, "store-installed");
 
-    // 我的插件: the row; 停用 then 启用; the keywords.
+    // 我的扩展: the row; 停用 then 启用; the keywords.
     show_page(&l, &setup, text::INSTALLED.s());
     choose(&l, ids::INSTALLED_LIST, 0);
     let m = query(&l, &setup, "the installed details", |m| says(m, "0.1.0 · FinalTools"));
@@ -331,7 +332,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     wait_store(&l, &setup, "enabled again", |s| s.plugins.iter().any(|p| p[0] == "shell" && p[2] == "on"));
     assert!(wait_until(WAIT, || std::fs::read_to_string(&disabled).is_ok_and(|t| t.is_empty())), "plugins/disabled.txt no longer lists it");
 
-    // 检查插件更新: 0.2.0 is listed, which runs all the time, as the installed version does not.
+    // 检查扩展更新: 0.2.0 is listed, which runs all the time, as the installed version does not.
     let newer = newer_manifest();
     let newer_package = package_of(&newer);
     let (index2, sig2) = signed_index_of(&pair, &server.releases(), &newer, NEWER_PATH, &newer_package);
@@ -357,12 +358,12 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     capture(&l, "updated");
     assert_eq!(server.paths().last().map(String::as_str), Some(NEWER_PATH));
     assert!(!install::folder(&setup.data).join(install::STAGING).exists() || std::fs::read_dir(install::folder(&setup.data).join(install::STAGING)).unwrap().next().is_none(), "nothing left under staging");
-    // A 检查插件更新 that fails (the index is gone): the list stays, under 刷新失败 and the reason.
+    // A 检查扩展更新 that fails (the index is gone): the list stays, under 刷新失败 and the reason.
     server.set(vec![]);
     click(&l, ids::CHECK_UPDATES);
     wait_store(&l, &setup, "the refresh failed", |s| s.index == "stale:1" && s.job == "idle");
     query(&l, &setup, "刷新失败 shown", |m| says(m, text::refresh_failed(&text::http(404))));
-    // 商店 then 我的插件 again: a new visit of the page, which starts scrolled to the top, so the status line with
+    // 商店 then 我的扩展 again: a new visit of the page, which starts scrolled to the top, so the status line with
     // 刷新失败 is in view for the picture.
     show_page(&l, &setup, text::STORE.s());
     query(&l, &setup, "刷新失败 shown on 商店 too", |m| says(m, text::refresh_failed(&text::http(404))));
@@ -604,7 +605,7 @@ fn p02_the_input_window_follows_the_store_without_a_restart() {
     capture_input(&l, "shell-row-after-install");
     hidden(&l);
 
-    // 停用 on 我的插件: the row goes; 启用: it comes back.
+    // 停用 on 我的扩展: the row goes; 启用: it comes back.
     show_page(&l, &setup, text::INSTALLED.s());
     let shell_row = store_lines(&setup).unwrap().plugins.iter().position(|p| p[0] == "shell").unwrap();
     choose(&l, ids::INSTALLED_LIST, shell_row);
@@ -1277,9 +1278,9 @@ fn p11_the_window_glides_to_a_panel_and_a_ring_shows_its_card() {
 
 // ------------------------------------------------------------------------------------------ the updates nobody asks for
 
-/// 自动更新插件 in the real program: 0.1.0 put in from 商店; the switch on 常规 turned off and on, and kept in
+/// 自动更新扩展 in the real program: 0.1.0 put in from 商店; the switch on 常规 turned off and on, and kept in
 /// `plugins.json`; started again with the server listing 0.2.0, the program fetches the list by itself, and installs 0.2.0
-/// once nobody has touched the keyboard or mouse for a minute, which 我的插件 says. The test touches nothing meanwhile; a person
+/// once nobody has touched the keyboard or mouse for a minute, which 我的扩展 says. The test touches nothing meanwhile; a person
 /// who does makes it wait, for [`AWAY_WAIT`] at most.
 #[test]
 fn p03_a_plug_in_is_updated_while_the_person_is_away() {
@@ -1345,7 +1346,7 @@ fn p03_a_plug_in_is_updated_while_the_person_is_away() {
     l.quit();
 }
 
-/// 全部更新 on 我的插件 in the real program: of three plug-ins an update waits for, the two that need no answer go in one after
+/// 全部更新 on 我的扩展 in the real program: of three plug-ins an update waits for, the two that need no answer go in one after
 /// the other on one press, each fetched once; the one that starts to run all the time stays under 有更新 and is named.
 #[test]
 fn p05_all_the_updates_go_in_on_one_press() {
