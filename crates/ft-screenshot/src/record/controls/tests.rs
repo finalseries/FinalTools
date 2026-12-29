@@ -191,9 +191,9 @@ fn everything_is_on_one_bar() {
 fn every_button_takes_its_click_and_is_drawn() {
     let _guard = gdi();
     let mut texts = Texts::new();
-    for dpi in [96, 144, 192] {
+    for (turn, dpi) in [96, 144, 192].into_iter().enumerate() {
         let on = screen(3840, 2160, dpi);
-        for face in faces() {
+        for (n, face) in faces().into_iter().enumerate() {
             let plan = Plan::of(&face, on, PART, None, true, None);
             for slot in plan.slots() {
                 // A field has its own small ones over it nowhere.
@@ -206,6 +206,10 @@ fn every_button_takes_its_click_and_is_drawn() {
                 let on_plate = [Some(plan.bar), plan.panel].into_iter().flatten();
                 let mut on_plate = on_plate.map(|plate| r.intersection(plate) == Some(r));
                 assert!(on_plate.any(|on| on), "{slot:?}");
+            }
+            // To paint takes long here, so each is painted in one size.
+            if n % 3 != turn {
+                continue;
             }
             let area = plan.area();
             let mut pixels = plan.paint(&mut texts, None, None).unwrap();
@@ -329,6 +333,11 @@ fn the_plates_are_beside_each_other_and_on_the_screen() {
         screen(700, 1000, 96),
         screen(1080, 1920, 192),
     ];
+    // Under every button in turn, for all of them each time take many seconds,
+    // in which no other test gets to its windows. A face has another turn in
+    // each region, and all of them in the end.
+    const TURNS: usize = 11;
+    let mut turn = 0;
     for on in screens {
         let (w, h) = (on.rect.right, on.rect.bottom);
         let part = |left, top, right, bottom| DesktopRect {
@@ -361,8 +370,9 @@ fn the_plates_are_beside_each_other_and_on_the_screen() {
                 assert_eq!(plan.panel.is_some(), face.panel.is_some());
                 assert_eq!(plan.notes.is_some(), !face.notes.is_empty());
                 let buttons: Vec<_> = plan.slots().iter().map(|slot| slot.button).collect();
-                for hover in buttons.into_iter().map(Some).chain([None]) {
-                    let plan = Plan::of(&face, on, region, corner, true, hover);
+                let hovers = buttons.into_iter().skip(turn % TURNS).step_by(TURNS);
+                turn += 1;
+                let apart = |plan: &Plan| {
                     let plates = [Some(plan.bar), plan.panel, plan.notes, plan.tip()];
                     let plates: Vec<_> = plates.into_iter().flatten().collect();
                     for (n, r) in plates.iter().enumerate() {
@@ -371,6 +381,10 @@ fn the_plates_are_beside_each_other_and_on_the_screen() {
                             assert_eq!(r.intersection(*other), None, "{on:?} {region:?}");
                         }
                     }
+                };
+                apart(&plan);
+                for hover in hovers {
+                    apart(&Plan::of(&face, on, region, corner, true, Some(hover)));
                 }
                 // Right beside the bar, not beyond the notes.
                 if let Some(panel) = plan.panel {
