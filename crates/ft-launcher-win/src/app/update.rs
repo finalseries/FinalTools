@@ -92,29 +92,59 @@ enum Arrived {
     Downloaded(Result<PathBuf, DownloadFailure>, String),
 }
 
-/// Written as an installer the person asked for starts, read once by the next start: that start brings the input window
-/// up. An installer started on its own (idle, exit, a waiting one) leaves none, and the new version starts unseen.
+/// Written as an installer starts, read once by the next start: `<version>\t<time>`, and `\tunasked` for one started on its
+/// own (idle, exit, a waiting one). After one the person asked for the input window comes up; after another it starts unseen,
+/// and the first window the person calls up says it.
 const SHOW_FILE: &str = "update-show.txt";
 /// How long after the click such a start still counts.
 const SHOW_WITHIN_SECS: u64 = 15 * 60;
 
-/// Whether `text` was left by a click for `version`, not long before `now`.
-fn asked_to_show(text: &str, version: &str, now: u64) -> bool {
-    text.trim_end()
-        .split_once('\t')
-        .is_some_and(|(v, at)| v == version && at.parse::<u64>().is_ok_and(|at| at <= now && now - at <= SHOW_WITHIN_SECS))
+const UNASKED: &str = "unasked";
+
+/// Whose update a start follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Follows {
+    /// The person's click, not long before.
+    Asked,
+    /// One that came in on its own, whenever that was.
+    Unasked,
 }
 
-/// This start follows an update the person asked for: its input window comes up. The note is removed whatever it says,
-/// and one that cannot be removed counts for nothing: it would bring the window up at every start.
-pub(super) fn show_after_update(version: &str, data_dir: &Path) -> bool {
-    let file = data_dir.join(SHOW_FILE);
-    let Ok(text) = std::fs::read_to_string(&file) else { return false };
-    if let Err(e) = std::fs::remove_file(&file) {
-        log(&format!("update: {SHOW_FILE} not removed ({e}); the window stays away"));
-        return false;
+/// What `text` says of the start of `version` at `now`.
+fn follows(text: &str, version: &str, now: u64) -> Option<Follows> {
+    let mut parts = text.trim_end().split('\t');
+    let (v, at, how) = (parts.next()?, parts.next()?.parse::<u64>().ok()?, parts.next());
+    match how {
+        _ if v != version || parts.next().is_some() => None,
+        None => (at <= now && now - at <= SHOW_WITHIN_SECS).then_some(Follows::Asked),
+        Some(UNASKED) => Some(Follows::Unasked),
+        Some(_) => None,
     }
-    asked_to_show(&text, version, now_secs())
+}
+
+/// The update this start follows, if it does. The note is removed whatever it says, and one that cannot be removed counts for
+/// nothing: it would be told at every start.
+pub(super) fn follows_update(version: &str, data_dir: &Path) -> Option<Follows> {
+    let file = data_dir.join(SHOW_FILE);
+    let text = std::fs::read_to_string(&file).ok()?;
+    if let Err(e) = std::fs::remove_file(&file) {
+        log(&format!("update: {SHOW_FILE} not removed ({e}); nothing is told of the update"));
+        return None;
+    }
+    follows(&text, version, now_secs())
+}
+
+/// Leaves the note for the start of `version`, before its installer starts: that may close this program at once.
+fn leave_note(data_dir: &Path, version: &Version, by: Follows) {
+    let how = if by == Follows::Unasked { format!("\t{UNASKED}") } else { String::new() };
+    if let Err(e) = std::fs::write(data_dir.join(SHOW_FILE), format!("{version}\t{}{how}\n", now_secs())) {
+        log(&format!("update: {SHOW_FILE} not written ({e}); the new version does not tell of the update"));
+    }
+}
+
+/// The installer did not start after all.
+fn take_note_back(data_dir: &Path) {
+    let _ = std::fs::remove_file(data_dir.join(SHOW_FILE));
 }
 
 struct Live {
@@ -211,6 +241,7 @@ pub(super) fn pending_at_start(opts: &UpdateOptions, data_dir: &Path, data_dir_g
         return false;
     }
     let log_file = installer::log_file(data_dir);
+    leave_note(data_dir, &release.version, Follows::Unasked);
     // Held over the start of the installer, then given to it: other starts meanwhile leave it alone.
     let mark = instance::begin_install(data_dir);
     #[cfg(not(feature = "desktop-tests"))]
@@ -240,6 +271,9 @@ pub(super) fn pending_at_start(opts: &UpdateOptions, data_dir: &Path, data_dir_g
         }
         hand_in(data_dir, "install-at-start", &format!("{}\t{}", setup.display(), installer::args(&log_file).join("\t")))
     };
+    if !started {
+        take_note_back(data_dir);
+    }
     started
 }
 
@@ -663,7 +697,8 @@ fn deliver(mailbox: &Mutex<Vec<Arrived>>, hwnd: isize, arrived: Arrived) {
 /// 重新启动以更新: starts the verified installer silently; it closes FinalTools itself and starts the new version at
 /// its end (decision 15). A test build records what it would have started and starts nothing.
 fn install(version: &Version, file: &Path, asked: bool) {
-    let Some((log_file, show)) = LIVE.with(|l| l.borrow().as_ref().map(|live| (installer::log_file(&live.data_dir), live.data_dir.join(SHOW_FILE)))) else { return };
+    let Some(data_dir) = LIVE.with(|l| l.borrow().as_ref().map(|live| live.data_dir.clone())) else { return };
+    let log_file = installer::log_file(&data_dir);
     if SESSION_ENDING.load(Ordering::SeqCst) {
         log(&format!("update: installer {version} not started: the Windows session ends"));
         run(drive(|u, now| u.install_started(now, false)));
@@ -679,12 +714,7 @@ fn install(version: &Version, file: &Path, asked: bool) {
         run(drive(|u, now| u.install_started(now, false)));
         return;
     }
-    // Before the installer starts: it may close this program at once.
-    if asked {
-        if let Err(e) = std::fs::write(&show, format!("{version}\t{}\n", now_secs())) {
-            log(&format!("update: {SHOW_FILE} not written ({e}); the new version starts without its window"));
-        }
-    }
+    leave_note(&data_dir, version, if asked { Follows::Asked } else { Follows::Unasked });
     // The plug-ins that run in the background end by themselves, before they are ended with this program.
     super::with(|a| a.plugins.end_all());
     // As at a start: another start while it runs leaves it alone.
@@ -708,7 +738,7 @@ fn install(version: &Version, file: &Path, asked: bool) {
         super::pr9::hand("install", &format!("{}\t{}", file.display(), installer::args(&log_file).join("\t")))
     };
     if !ok {
-        let _ = std::fs::remove_file(&show);
+        take_note_back(&data_dir);
         super::with(|a| a.plugins.resume());
     }
     run(drive(|u, now| u.install_started(now, ok)));
@@ -718,11 +748,16 @@ fn install(version: &Version, file: &Path, asked: bool) {
 /// (`/NOSTART=1`); FinalTools goes on exiting, and nothing is reported back. The file stays in the record: should the
 /// installer not run, the next start installs it.
 fn install_at_exit(version: &Version, file: &Path) {
-    let Some(log_file) = LIVE.with(|l| l.borrow().as_ref().map(|live| installer::log_file(&live.data_dir))) else { return };
+    let Some(data_dir) = LIVE.with(|l| l.borrow().as_ref().map(|live| live.data_dir.clone())) else { return };
+    let log_file = installer::log_file(&data_dir);
+    leave_note(&data_dir, version, Follows::Unasked);
     #[cfg(not(feature = "desktop-tests"))]
     match ft_update_win::installer::start_at_exit(file, &log_file) {
         Ok(pid) => log(&format!("update: installer {version} started at exit (process {pid}); it does not start FinalTools")),
-        Err(e) => log(&format!("update: the installer {version} could not be started at exit ({e}); it waits for the next start")),
+        Err(e) => {
+            log(&format!("update: the installer {version} could not be started at exit ({e}); it waits for the next start"));
+            take_note_back(&data_dir);
+        }
     }
     #[cfg(feature = "desktop-tests")]
     {
@@ -905,17 +940,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_recent_click_for_this_version_shows_the_window() {
-        for (text, shows) in [
-            ("0.7.0\t1000\n", true),
-            ("0.7.0\t100\n", true),
-            ("0.7.0\t99\n", false),
-            ("0.7.0\t1001\n", false),
-            ("0.6.0\t1000\n", false),
-            ("0.7.0", false),
-            ("", false),
+    fn a_start_follows_a_recent_click_or_an_update_on_its_own_for_this_version() {
+        for (text, by) in [
+            ("0.7.0\t1000\n", Some(Follows::Asked)),
+            ("0.7.0\t100\n", Some(Follows::Asked)),
+            ("0.7.0\t99\n", None),
+            ("0.7.0\t1001\n", None),
+            ("0.6.0\t1000\n", None),
+            ("0.7.0\t1000\tunasked\n", Some(Follows::Unasked)),
+            ("0.7.0\t1\tunasked\n", Some(Follows::Unasked)),
+            ("0.6.0\t1000\tunasked\n", None),
+            ("0.7.0\t1000\tother\n", None),
+            ("0.7.0\t1000\tunasked\tmore\n", None),
+            ("0.7.0", None),
+            ("", None),
         ] {
-            assert_eq!(asked_to_show(text, "0.7.0", 1000), shows, "{text:?}");
+            assert_eq!(follows(text, "0.7.0", 1000), by, "{text:?}");
         }
     }
 
@@ -926,10 +966,12 @@ mod tests {
             .map(|n| std::env::temp_dir().join(format!("ft-update-show-{}-{n}", std::process::id())))
             .find(|dir| std::fs::create_dir(dir).is_ok())
             .expect("a new folder");
-        assert!(!show_after_update("0.7.0", &dir));
-        std::fs::write(dir.join(SHOW_FILE), format!("0.7.0\t{}\n", now_secs())).unwrap();
-        assert!(show_after_update("0.7.0", &dir));
-        assert!(!show_after_update("0.7.0", &dir));
+        assert_eq!(follows_update("0.7.0", &dir), None);
+        for by in [Follows::Asked, Follows::Unasked] {
+            leave_note(&dir, &Version::parse("0.7.0").unwrap(), by);
+            assert_eq!(follows_update("0.7.0", &dir), Some(by));
+            assert_eq!(follows_update("0.7.0", &dir), None);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

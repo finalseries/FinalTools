@@ -194,7 +194,8 @@ pub struct Scene {
     pub covered: bool,
     /// The window is on its way to another size: what is under the row is drawn at the size it ends with, and comes up.
     pub travel: Option<Travel>,
-    /// An update the person asked for is in: how long ago the window first showed that, in seconds.
+    /// An update the person asked for is in: how long ago the window first showed that, in seconds. The window has its effect
+    /// then; one that came in on its own has the words in the bar alone.
     pub fresh: Option<f32>,
 }
 
@@ -1438,7 +1439,12 @@ impl Render for InputWindow {
             (None, None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref(), widest.min(spare).max(0.0))),
         };
         let moving = gauges.iter().filter_map(|g| glow::pace(g.glow, scene.still)).chain(scene.panel.as_ref().and_then(|p| glows(&p.tree.root, scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.sound_pace(scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.talk_pace(scene.still)));
-        let moving = moving.chain(scene.fresh.map(|at| fresh::pace(at, scene.still || t.high_contrast))).chain(scene.footer.renewal.as_ref().and_then(footer::pace)).min();
+        // Its words go in time also where the window has no effect for them.
+        let done = match &scene.footer.renewal {
+            Some(footer::Renewal::Done { at, .. }) => Some(*at),
+            _ => None,
+        };
+        let moving = moving.chain(done.map(|at| fresh::pace(at, scene.still || t.high_contrast))).chain(scene.footer.renewal.as_ref().and_then(footer::pace)).min();
         if moving == Some(std::time::Duration::ZERO) {
             window.request_animation_frame();
         } else if let Some(after) = moving {

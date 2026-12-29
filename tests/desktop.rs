@@ -318,6 +318,25 @@ fn a_start_shows_the_window_only_after_an_update_that_was_asked_for() {
     l.quit();
 }
 
+/// After an update that came in on its own the start brings nothing up, and the first window the person calls up says it.
+#[test]
+fn a_start_after_an_update_on_its_own_says_so_only_in_the_next_window() {
+    let _one = serial();
+    let _desk = Desk::new();
+    let setup = Setup::new("update-unasked");
+    setup.write_settings();
+    let note = setup.data.join("update-show.txt");
+    std::fs::write(&note, format!("{}\t1\tunasked\n", env!("CARGO_PKG_VERSION"))).unwrap();
+    let l = setup.start_as_written();
+    assert!(wait_until(WAIT, || !note.exists()));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!l.shown(), "nobody asked for it");
+    l.summon();
+    let says = format!("renewal\tdone\t已自动更新到 {}", env!("CARGO_PKG_VERSION"));
+    assert!(wait_until(WAIT, || std::fs::read_to_string(setup.state_file()).is_ok_and(|t| t.contains(&says))), "{}", l.log_text());
+    l.quit();
+}
+
 /// PERF-07: the launcher executable carries a manifest asking for the segment heap, which gives freed memory
 /// back to the system (without it the default heap kept up to 15 MB of freed memory committed after use).
 #[test]
