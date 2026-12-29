@@ -50,6 +50,7 @@ fn main() {
         hosted: false,
         icon: None,
         app: None,
+        account: None,
     };
     let text = manifest::encode(&m);
     let program = std::env::current_exe().and_then(std::fs::read).expect("this program's own file");

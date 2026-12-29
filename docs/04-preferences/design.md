@@ -1381,7 +1381,7 @@ behaves*? Then it is a setting.
 - **A search goes through both sides**, the one open first; the hits of the other are one group that says where they are.
 - **A notice opens the page its hotkey is changed on**: 指令快捷键 for a command's, 快捷键 for the other two.
 - **The account** is the person's at yohaneowo.com (the owner's decision of 2026-12-23), and everything works without. It adds
-  their name and picture; what else it may be for later is not decided (`account.rs`, `centre/account.rs`). 登录 waits at a port
+  their name and picture, and lets the plug-ins they allow send files with it (REQ-451, 2026-12-29; `account.rs`, `centre/account.rs`). 登录 waits at a port
   of 127.0.0.1 and opens the site's page in the browser; the person signs in there, with Google or Discord, and allows it, and the
   browser brings a code back to that port, which the program trades for a token (RFC 8252, RFC 7636). No password and
   no browser session comes near the program. A code to compare by eye, the first design, was dropped: it is one step
@@ -1391,7 +1391,11 @@ behaves*? Then it is a setting.
   backup takes it along. Nothing is asked of the site before the first 登录; after it, once an hour at most as the centre opens and
   once a minute at most as the account's page does. A site that does not answer signs nobody out; one that no longer knows the
   token does. 退出登录 is at once here, and says so when the site could not be told. A test build reaches only a loopback
-  address (`account-test.txt`) and opens no browser. The spec has it as REQ-438 (定稿 2, which resolved
+  address (`account-test.txt`) and opens no browser. The plug-ins allowed are kept by id and name in `account.bin` too, so they go with the
+  sign-in, and no backup, import or 恢复默认 touches them. The page lists them, each with 收回; a row leads to the plug-in under 我的插件. What a plug-in gets is a pass of an hour at
+  most, which the token is traded for each time (`POST /api/app-login/send`); the question and the messages are in
+  `docs/08-plugins/native.md`, section 3. A sign-in made before the site knew of sending gets no pass: the plug-in's
+  button then signs it out and opens a new one. The spec has it as REQ-438 (定稿 2, which resolved
   the question it came with).
 
 ## 17. The language of the interface (REQ-442, 2026-12-27)
