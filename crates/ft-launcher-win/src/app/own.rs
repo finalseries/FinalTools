@@ -77,7 +77,7 @@ impl Own {
             side["character"] = serde_json::json!({ "image": image, "side": at, "height": HEIGHT });
         }
         let doc = serde_json::json!({
-            "format": file::FORMAT, "id": ID, "name": "我的图片", "version": "1.0.0", "author": "FinalTools",
+            "format": file::FORMAT, "id": ID, "name": ID, "version": "1.0.0", "author": "FinalTools",
             "art": { "source": "local", "license": "local" }, "light": side, "dark": side
         });
         doc.to_string()
