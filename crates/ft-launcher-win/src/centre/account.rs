@@ -3,6 +3,7 @@
 //! the person signs in.
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -85,6 +86,8 @@ struct Account {
     asked: Option<Instant>,
     /// What an earlier run kept is being read: until then it is not known whether the person is signed in.
     reading: bool,
+    /// The plug-ins removed meanwhile: what was read lets none of them use the account.
+    removed: BTreeSet<String>,
     /// The site said that this sign-in cannot be used for sending yet: the person allowed it before that was there.
     again: bool,
     /// It could not be begun: the window's next opening tries again.
@@ -97,7 +100,7 @@ struct Account {
 
 impl Account {
     fn new(site: Option<Site>, store: Store) -> Account {
-        Account { site, store, state: State::Out, turn: 0, said: None, asked: None, reading: false, again: false, unread: false, look: None, tries: 0 }
+        Account { site, store, state: State::Out, turn: 0, said: None, asked: None, reading: false, removed: BTreeSet::new(), again: false, unread: false, look: None, tries: 0 }
     }
 
     /// The site was not told of the sign-out; a file that could not be deleted is still said.
@@ -267,7 +270,13 @@ pub fn arrived() -> bool {
                 News::Read(kept) => {
                     a.reading = false;
                     look = a.look.take();
-                    if let Some((k, p)) = kept {
+                    let removed = std::mem::take(&mut a.removed);
+                    if let Some((mut k, p)) = kept {
+                        let before = k.allowed.len();
+                        k.allowed.retain(|id, _| !removed.contains(id));
+                        if k.allowed.len() < before {
+                            a.said = keep(&a.store, &k);
+                        }
                         a.state = State::In(k, p);
                     }
                 }
@@ -300,6 +309,8 @@ pub fn arrived() -> bool {
                     log("account: the site no longer knows this sign-in");
                     a.said = Some(forget(&a.store).unwrap_or(text::SIGNED_OUT_THERE));
                     a.state = State::Out;
+                    // What was asked about it before and is answered after does not bring it back.
+                    a.turn += 1;
                 }
                 News::NotTold => a.not_told(),
                 News::NoBrowser(n) if n == a.tries => a.said = Some(text::NO_BROWSER),
@@ -363,13 +374,18 @@ pub fn allow(plugin: &str, name: &str) {
 
 /// The person took that back, or `plugin` was removed.
 pub fn forbid(plugin: &str) {
+    with(|a| {
+        if a.reading {
+            a.removed.insert(plugin.to_string());
+        }
+    });
     if allowed(|all| all.remove(plugin).is_some()) {
         log(&format!("account: plugin {plugin} may not use it any more"));
     }
 }
 
 /// Changes who may use the account with `change`, which says whether it did.
-fn allowed(change: impl FnOnce(&mut std::collections::BTreeMap<String, String>) -> bool) -> bool {
+fn allowed(change: impl FnOnce(&mut BTreeMap<String, String>) -> bool) -> bool {
     let done = with(|a| {
         let State::In(kept, _) = &mut a.state else { return false };
         if !change(&mut kept.allowed) {
@@ -385,15 +401,16 @@ fn allowed(change: impl FnOnce(&mut std::collections::BTreeMap<String, String>) 
     done == Some(true)
 }
 
-/// What gets `plugin` a pass, on a thread of its own; none unless it may use the account now.
-pub fn lend(plugin: &str) -> Option<impl FnOnce() -> Lent + Send + 'static> {
+/// What gets `plugin` a pass, on a thread of its own, and the sign-in it is of, for [`lends`]; none unless it may use the account
+/// now.
+pub fn lend(plugin: &str) -> Option<(u32, impl FnOnce() -> Lent + Send + 'static)> {
     let (turn, site, kept) = with(|a| match &a.state {
         State::In(kept, _) if kept.allowed.contains_key(plugin) => Some((a.turn, a.site.clone()?, kept.clone())),
         _ => None,
     })
     .flatten()?;
     let waker = super::waker();
-    Some(move || {
+    let get = move || {
         let lent = kept.pass(&site);
         match &lent {
             Lent::Gone => tell(&waker, turn, News::Gone),
@@ -401,7 +418,14 @@ pub fn lend(plugin: &str) -> Option<impl FnOnce() -> Lent + Send + 'static> {
             _ => {}
         }
         lent
-    })
+    };
+    Some((turn, get))
+}
+
+/// Whether a pass of sign-in `turn` may be handed to `plugin` still: the person may have taken it back or signed out while the
+/// site was asked.
+pub fn lends(plugin: &str, turn: u32) -> bool {
+    with(|a| a.turn == turn && matches!(&a.state, State::In(kept, _) if kept.allowed.contains_key(plugin))) == Some(true)
 }
 
 /// A plug-in has the sign-in opened: its page once more while it waits, and a new one in the place of a sign-in that cannot be
@@ -644,11 +668,15 @@ mod tests {
     use super::*;
 
     /// On a thread of its own, with an account of its own in a folder that is not there; `NEWS` is given in by hand.
+    /// It is not there, unless the test makes it.
+    fn folder() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ft-account-page-{}", std::process::id()))
+    }
+
     fn alone(test: impl FnOnce() + Send + 'static) {
         let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         std::thread::spawn(|| {
-            let dir = std::env::temp_dir().join(format!("ft-account-page-{}", std::process::id()));
-            let store = Store::new(&dir);
+            let store = Store::new(&folder());
             ACCOUNT.with(|a| *a.borrow_mut() = Some(Account::new(None, store)));
             test();
         })
@@ -822,6 +850,44 @@ mod tests {
             assert_eq!((stands("other"), listed()), (Some(AccountState::Out), None));
             hear(2, News::Read(Some((account::kept_for_tests("夜羽"), None))));
             assert_eq!(stands("other"), Some(AccountState::Ask));
+        });
+    }
+
+    /// A plug-in removed before the kept sign-in was read is not let use it by what is read.
+    #[test]
+    fn a_plug_in_removed_while_the_sign_in_is_read_is_not_allowed_by_it() {
+        alone(|| {
+            std::fs::create_dir_all(folder()).unwrap();
+            with(|a| (a.site, a.reading) = (Site::for_tests(), true));
+            forbid("send");
+            let mut kept = account::kept_for_tests("夜羽");
+            kept.allowed = ["send", "other"].map(|id| (id.to_string(), id.to_string())).into();
+            hear(0, News::Read(Some((kept, None))));
+            assert_eq!((stands("send"), stands("other")), (Some(AccountState::Ask), Some(AccountState::Ready)));
+            assert_eq!(with(|a| a.store.load()).flatten().map(|k| k.allowed.into_keys().collect::<Vec<_>>()), Some(vec!["other".to_string()]), "on the disk too");
+            clicked(ID_SIGN_OUT);
+            std::fs::remove_dir_all(folder()).unwrap();
+        });
+    }
+
+    /// What was asked before the site said that it no longer knows the sign-in, and is answered after, does not bring it back; and
+    /// no pass got meanwhile is handed on.
+    #[test]
+    fn a_sign_in_the_site_does_not_know_stays_gone() {
+        alone(|| {
+            with(|a| a.site = Site::for_tests());
+            hear(0, News::Read(Some((account::kept_for_tests("夜羽"), None))));
+            allow("send", "发链接");
+            let (turn, _) = lend("send").unwrap();
+            assert!(lends("send", turn) && !lends("other", turn));
+            forbid("send");
+            assert!(!lends("send", turn), "taken back");
+            allow("send", "发链接");
+            hear(0, News::Gone);
+            NEWS.lock().unwrap().push((0, News::Changed(account::kept_for_tests("新名"), None)));
+            arrived();
+            assert_eq!((stands("send"), lends("send", turn)), (Some(AccountState::Out), false));
+            assert!(with(|a| a.store.load()).flatten().is_none(), "nothing of it is kept");
         });
     }
 

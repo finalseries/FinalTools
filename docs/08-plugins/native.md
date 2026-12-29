@@ -126,7 +126,7 @@ the site makes for this one use and which ends after an hour at most.
   about to end. FinalTools holds it only on its way to the plug-in and never writes it to its log.
 - **With no panel open** a plug-in with the person's leave still gets passes, so that a file on its way goes on. It is never asked about then.
 - **It ends** when the person takes it back on the account's page, signs out, or removes the plug-in; a plug-in installed anew is asked
-  about anew. A pass given before that lasts out its time, an hour at most. A plug-in's folder deleted by hand leaves its row on the
+  about anew. A pass still on its way then is not handed on; one given before lasts out its time, an hour at most. A plug-in's folder deleted by hand leaves its row on the
   account's page until it is taken back there or the plug-in is installed again.
 - **What it does not do.** As with an app's tools (`apps.md`, section 1), this keeps an honest plug-in to what it said. A plug-in runs as
   the person (section 5), so it is no fence against another kind.
