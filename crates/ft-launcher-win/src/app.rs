@@ -887,9 +887,12 @@ pub fn run(opts: Options) -> i32 {
     links.prefs.attach(h.hwnd, WM_PREFS);
     with(|a| a.store.announce_to(h.hwnd, WM_STORE));
     // What this start was made for goes the way a second start's request does: it waits for the windows.
-    let shows = update::show_after_update(opts.update.version, &opts.data_dir);
-    if shows {
-        renew::came(ft_update_core::text::updated_to(opts.update.version));
+    let follows = update::follows_update(opts.update.version, &opts.data_dir);
+    let shows = follows == Some(update::Follows::Asked);
+    match follows {
+        Some(update::Follows::Asked) => renew::came(ft_update_core::text::updated_to(opts.update.version)),
+        Some(update::Follows::Unasked) => renew::program_came_unasked(opts.update.version),
+        None => {}
     }
     for (what, wanted) in [(instance::FOR_CAPTURE, opts.capture), (instance::FOR_UPDATED, shows && !opts.capture)] {
         // SAFETY: posting a number to our own window.

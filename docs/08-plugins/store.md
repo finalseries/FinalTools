@@ -265,7 +265,7 @@ keywords, 停用 and 在后台运行 stay.
 - One made for an earlier host API is brought over, since it does not run before that: to the same version or a newer one,
   never an older one, and not when its version cannot be read.
 - A failure is logged and not shown. The next step waits an hour, also after a 刷新 that failed, and a version is tried three times in a run. What was
-  updated is said on the 插件 pages, and by no notice.
+  updated is said on the 插件 pages and in the next input window (`docs/06-update/design.md`, "In the input window"), and by no notice.
 - Leaving the pages does not stop such an index fetch; 刷新 pressed meanwhile takes it over, with its failure shown.
   Turning either switch off stops the step under way.
 

@@ -3,9 +3,11 @@
 //!
 //! One press brings in all there is: the plug-ins first, as 全部更新 does and with no restart, then the program, whose
 //! installer starts the new version. Once it is in, the input window comes up, with an effect and the words for it. That is
-//! for what the person asked for here (and for 重新启动以更新, whose new version shows its window too): an update that came in
-//! on its own shows nothing. The window comes up without the foreground, for the person may be typing elsewhere by then, and
-//! goes again if nobody takes it.
+//! for what the person asked for here (and for 重新启动以更新, whose new version shows its window too). The window comes up without
+//! the foreground, for the person may be typing elsewhere by then, and goes again if nobody takes it.
+//!
+//! An update that came in on its own brings nothing up. The next time the person has the window, the bar says it where the
+//! button was, with no effect ([`Unasked`]): else a button they saw would be gone, and nothing would say why.
 //!
 //! Nothing here reaches a network or changes a file: `update.rs` and `plugins.rs` do, by their own rules.
 
@@ -77,6 +79,30 @@ struct Fresh {
     seen: Option<Instant>,
 }
 
+/// What came in on its own, for the next window the person calls up, however late that is.
+struct Unasked {
+    /// The version of the program that runs now.
+    program: Option<String>,
+    /// Each with its id and its name.
+    plugins: Vec<(String, String, Version)>,
+    /// The first and the latest frame that said it.
+    seen: Option<(Instant, Instant)>,
+}
+
+impl Unasked {
+    const NOTHING: Unasked = Unasked { program: None, plugins: Vec::new(), seen: None };
+
+    /// It was up for long enough.
+    fn is_read(&self) -> bool {
+        self.seen.is_some_and(|(since, last)| last.saturating_duration_since(since) >= READ)
+    }
+}
+
+/// Words that were up for this long were read. A window that went sooner says them again the next time.
+const READ: Duration = Duration::from_secs(2);
+/// Frames that say it are never this far apart, unless the bar had no place for it in between.
+const APART: Duration = Duration::from_secs(1);
+
 /// What the ring shows: it goes only forwards, and never faster than [`FILLS`].
 struct Ring {
     says: String,
@@ -92,6 +118,7 @@ thread_local! {
     /// The program's part begins just now: [`program`] itself says what comes of that.
     static BEGINS: Cell<bool> = const { Cell::new(false) };
     static FRESH: RefCell<Option<Fresh>> = const { RefCell::new(None) };
+    static UNASKED: RefCell<Unasked> = const { RefCell::new(Unasked::NOTHING) };
     static FAILURE: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) };
     static RING: RefCell<Option<Ring>> = const { RefCell::new(None) };
     /// The bytes of the plug-ins this press has brought in: the ring goes on from there with the program's.
@@ -223,8 +250,21 @@ pub(super) fn draw(a: &App, scene: &mut ft_ui::input_window::Scene) {
         scene.fresh = Some(at);
         scene.footer.renewal = Some(Renewal::Done { says, at });
     } else {
-        (scene.footer.renewal, scene.footer.asks) = shows(!a.plugins.is_open() && a.session.confirm().is_none(), now);
+        let free = !a.plugins.is_open() && a.session.confirm().is_none();
+        (scene.footer.renewal, scene.footer.asks) = shows(free, now);
+        // It stands before an offer for its few seconds, and never before what is under way or has failed.
+        if shown && free && scene.footer.says.is_none() && matches!(scene.footer.renewal, None | Some(Renewal::Offer { .. })) {
+            if let Some((says, at)) = told_unasked(now, plugins::has) {
+                (scene.footer.renewal, scene.footer.asks) = (Some(Renewal::Done { says, at }), 0);
+            }
+        }
     }
+}
+
+/// What the next window will say of what came in on its own.
+#[cfg(test)]
+pub(super) fn unasked() -> Option<String> {
+    UNASKED.with(|u| unasked_say(&u.borrow()))
 }
 
 /// As a frame drawn now would have it.
@@ -468,6 +508,60 @@ pub(super) fn came(says: String) {
     FRESH.with(|f| *f.borrow_mut() = Some(Fresh { says, since: Instant::now(), seen: None }));
 }
 
+/// Plug-in `id` was updated on its own, while no window was up: what the last one said for long enough is not said again with it.
+pub(super) fn plugin_came_unasked(id: &str, name: &str, version: Version) {
+    UNASKED.with(|u| {
+        let mut u = u.borrow_mut();
+        if u.is_read() {
+            *u = Unasked::NOTHING;
+        }
+        u.plugins.retain(|(of, ..)| of != id);
+        u.plugins.push((id.to_string(), name.to_string(), version));
+        u.seen = None;
+    });
+}
+
+/// This version of the program was installed on its own.
+pub(super) fn program_came_unasked(version: &str) {
+    UNASKED.with(|u| u.borrow_mut().program = Some(version.to_string()));
+}
+
+/// What the bar says now of what came in on its own, and for how long already, in seconds. `has`: the plug-in is still here in
+/// that version.
+fn told_unasked(now: Instant, has: impl Fn(&str, &Version) -> bool) -> Option<(String, f32)> {
+    UNASKED.with(|u| {
+        let mut u = u.borrow_mut();
+        u.plugins.retain(|(id, _, version)| has(id, version));
+        let says = unasked_say(&u)?;
+        let since = match u.seen {
+            Some((since, last)) if now.saturating_duration_since(last) < APART => since,
+            // It was gone meanwhile.
+            Some(_) if u.is_read() => {
+                *u = Unasked::NOTHING;
+                return None;
+            }
+            _ => now,
+        };
+        let at = now.saturating_duration_since(since).as_secs_f32();
+        if at >= TELLS {
+            *u = Unasked::NOTHING;
+            return None;
+        }
+        u.seen = Some((since, now));
+        Some((says, at))
+    })
+}
+
+fn unasked_say(u: &Unasked) -> Option<String> {
+    Some(match (&u.program, u.plugins.as_slice()) {
+        (None, []) => return None,
+        (Some(v), []) => trf!("已自动更新到 {v}", "Updated automatically to {v}"),
+        (None, [(_, name, v)]) => trf!("「{name}」已自动更新到 {v}", "“{name}” updated automatically to {v}"),
+        (None, all) => trf!("已自动更新 {}", "Updated automatically: {}", count(all.len())),
+        (Some(v), all) => trf!("已自动更新到 {v} + {}", "Updated automatically to {v} + {}", count(all.len())),
+    })
+}
+
 fn look_after(ms: Option<u32>) {
     // SAFETY: our own timer.
     unsafe {
@@ -549,6 +643,8 @@ pub(super) fn test_line() -> String {
         Some(Renewal::Done { says, .. }) => ("done", says),
         Some(Renewal::Failed { says, why, .. }) => ("failed", format!("{says} {why}")),
     };
+    let unasked = UNASKED.with(|u| unasked_say(&u.borrow())).filter(|_| matches!(kind, "none" | "offer"));
+    let (kind, says) = unasked.map_or((kind, says), |says| ("done", says));
     format!("renewal\t{kind}\t{says}\n")
 }
 
@@ -783,9 +879,68 @@ mod tests {
     }
 
     #[test]
-    fn what_was_updated_on_its_own_or_from_the_pages_is_not_told_here() {
+    fn what_was_updated_from_the_pages_is_not_told_here() {
         plugins_came(&[("Echo".into(), Version::parse("0.2.0").unwrap())], 0, None);
         assert_eq!(told(true, Instant::now()), None);
+    }
+
+    fn v(s: &str) -> Version {
+        Version::parse(s).unwrap()
+    }
+
+    #[test]
+    fn what_came_in_on_its_own_is_said_once_in_the_next_window_however_late() {
+        let start = Instant::now() + 6 * WAITS;
+        let at = |ms| told_unasked(start + Duration::from_millis(ms), |_, _| true);
+        assert_eq!(at(0), None, "nothing came");
+        plugin_came_unasked("echo", "Echo", v("0.2.0"));
+        assert_eq!(told(true, start), None, "not as what the person asked for");
+        assert_eq!(at(0), Some(("「Echo」已自动更新到 0.2.0".into(), 0.0)));
+        assert!((1..17).all(|k| at(k * 400).is_some_and(|t| (t.1 - k as f32 * 0.4).abs() < 0.01)));
+        assert_eq!(at(7_000), None);
+        assert_eq!(at(7_100), None, "once");
+    }
+
+    #[test]
+    fn a_window_that_goes_at_once_leaves_it_to_the_next_one() {
+        let start = Instant::now();
+        let at = |ms| told_unasked(start + Duration::from_millis(ms), |_, _| true).map(|t| t.1);
+        plugin_came_unasked("echo", "Echo", v("0.2.0"));
+        assert_eq!((at(0), at(900)), (Some(0.0), Some(0.9)));
+        assert_eq!(at(60_000), Some(0.0), "from the beginning");
+        assert!((1..=5).all(|k| at(60_000 + k * 400).is_some()));
+        assert_eq!(at(120_000), None, "it was there to be read");
+        assert_eq!(at(120_100), None);
+    }
+
+    #[test]
+    fn what_was_read_is_not_said_again_with_what_comes_later() {
+        let start = Instant::now();
+        let at = |ms| told_unasked(start + Duration::from_millis(ms), |_, _| true).map(|t| t.0);
+        program_came_unasked("0.15.0");
+        plugin_came_unasked("echo", "Echo", v("0.2.0"));
+        assert!(at(0).is_some() && at(900).is_some(), "gone before it was read");
+        plugin_came_unasked("unit", "Unit", v("1.0.0"));
+        assert_eq!(at(60_000).as_deref(), Some("已自动更新到 0.15.0 + 2 个插件"));
+        assert!((1..=5).all(|k| at(60_000 + k * 400).is_some()), "read, and gone before its time");
+        plugin_came_unasked("unit", "Unit", v("1.1.0"));
+        assert_eq!(at(120_000).as_deref(), Some("「Unit」已自动更新到 1.1.0"));
+    }
+
+    #[test]
+    fn it_says_all_that_came_in_on_its_own_and_only_what_is_still_so() {
+        let now = Instant::now();
+        let says = |has: fn(&str, &Version) -> bool| told_unasked(now, has).map(|t| t.0);
+        plugin_came_unasked("echo", "Echo", v("0.2.0"));
+        plugin_came_unasked("echo", "Echo", v("0.3.0"));
+        assert_eq!(says(|_, _| true).as_deref(), Some("「Echo」已自动更新到 0.3.0"), "the later one");
+        plugin_came_unasked("unit", "Unit", v("1.0.0"));
+        assert_eq!(says(|_, _| true).as_deref(), Some("已自动更新 2 个插件"));
+        program_came_unasked("0.15.0");
+        assert_eq!(says(|_, _| true).as_deref(), Some("已自动更新到 0.15.0 + 2 个插件"));
+        let en = ft_common::lang::with(ft_common::lang::Lang::En, || says(|_, _| true));
+        assert_eq!(en.as_deref(), Some("Updated automatically to 0.15.0 + 2 plug-ins"));
+        assert_eq!(says(|_, _| false).as_deref(), Some("已自动更新到 0.15.0"), "the plug-ins are gone, or were updated again by hand");
     }
 
     #[test]

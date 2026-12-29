@@ -1,10 +1,12 @@
 //! 自动更新插件 (`docs/08-plugins/store.md`, section 5): the steps of [`ft_plugin_store::auto`], run on the update's
 //! clock through the store's own checked path. A check may come at any time. A package is fetched and installed only
 //! while the person is away and the plug-in is not in use, since that ends the plug-in's process, on the window's
-//! thread. What fails is logged and never shown: nobody asked.
+//! thread. What fails is logged and never shown: nobody asked. What went in is said in the next input window
+//! (`renew.rs`), so that an update the person saw there does not just go.
 
 use ft_plugin_store::auto::{self, Auto, Next};
 
+use super::super::renew;
 use super::*;
 
 /// The person has touched neither the keyboard nor the mouse for this long.
@@ -129,8 +131,12 @@ fn bring_in(package: &Package) {
     let (id, name, version) = (&package.plugin.id, &package.plugin.name, package.plugin.version);
     let outcome = with_live(|l| l.outcome.clone()).flatten();
     install_package(package, name);
+    let is_in = has(id, &version);
+    if is_in {
+        renew::plugin_came_unasked(id, name, version);
+    }
     with_live(|l| {
-        if l.found.iter().any(|f| f.id == *id && f.plugin.as_ref().is_ok_and(|p| p.version == version)) {
+        if is_in {
             l.auto.done.push((name.clone(), version));
             l.outcome = Some(LastStep { plugin: None, ok: true, text: text::auto_updated(&l.auto.done) });
         } else {
@@ -321,11 +327,13 @@ pub(super) mod tests {
         wait_and_drain();
         tick();
         assert_eq!((version().as_str(), line().as_str(), asked().len()), ("0.1.0", "as it was", 1));
+        assert_eq!(renew::unasked(), None, "not before it is in");
         AWAY.with(|a| a.set(true));
         tick();
         assert_eq!((version(), line()), ("0.2.0".into(), text::auto_updated(&[(manifest().name, Version::parse("0.2.0").unwrap())])));
         let now = current().unwrap().installed.remove(0);
         assert_eq!((now.keywords, now.enabled), (vec!["mine".to_string()], Some(false)), "its settings stay");
+        assert_eq!(renew::unasked().as_deref(), Some("「Echo」已自动更新到 0.2.0"), "for the next input window");
         tick();
         assert!(!at_work() && asked().is_empty() && SAID.with(|s| s.borrow().is_empty()));
         act(PluginsAct::Refresh);
