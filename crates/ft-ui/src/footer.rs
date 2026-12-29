@@ -53,7 +53,7 @@ pub const TELLS: f32 = 7.0;
 pub(crate) const FADES: f32 = 0.24;
 /// When the check is drawn, from its beginning to its end; how long the ring around it goes out, and how far.
 const CHECKS: (f32, f32) = (0.14, 0.38);
-const GOES_OUT: f32 = 0.65;
+pub(crate) const GOES_OUT: f32 = 0.65;
 const OUT: f32 = 6.0;
 
 /// What the bar says of an update of the program or of its plug-ins.
@@ -63,7 +63,7 @@ pub enum Renewal {
     Offer { verb: String, what: String, restarts: bool },
     /// It is being brought in. `part` is how much is done, from 0 to 1; `None` while nobody knows.
     Under { says: String, part: Option<f32> },
-    /// The one the person asked for is in, and the window says so for this many seconds already.
+    /// It is in, and the window says so for this many seconds already.
     Done { says: String, at: f32 },
     /// The one the person asked for did not come in; a press tries it again, while there is a `verb` for that. `why` comes up under a
     /// resting pointer.
@@ -71,7 +71,7 @@ pub enum Renewal {
 }
 
 /// How soon the bar looks again: how much is here, for a ring that fills without steps, and whether a failure was said for
-/// long enough. The rest is told when it changes ([`Renewal::Done`] goes with the window's own effect).
+/// long enough. The rest is told when it changes ([`Renewal::Done`] has the pace of `input_window/fresh.rs`).
 pub(crate) fn pace(r: &Renewal) -> Option<Duration> {
     match r {
         Renewal::Under { part: Some(_), .. } => Some(Duration::from_millis(40)),

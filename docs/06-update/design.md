@@ -117,7 +117,8 @@ publishes. `specs/` is unchanged.
 9. The window after it. When the person started the install (重新启动以更新, 立即更新), `update-show.txt`
    in the data folder names the version and the time before the installer starts. The new version removes the file at its
    start, whatever it says, and shows the input window if it names this version and is at most 15 minutes old. An install
-   on its own (idle, at exit, at the next start) writes no file, and nothing comes up.
+   on its own (idle, at exit, at the next start) marks the file `unasked`: nothing comes up then, and the first input window
+   the person calls up says it, however late ("In the input window", below).
 10. Every change of the record is written to `update.json` whole (a temporary file renamed over it).
 
 ## In the input window
@@ -154,8 +155,14 @@ only the edge shines. For the program that is the window the new version shows a
 A window that comes up by itself does not take the foreground or the keyboard, for the person may be typing elsewhere, and takes
 in nothing that was copied. It goes again when its words are gone, unless the person has clicked it, called it or moved the pointer
 onto it. It does not come up where a summon would be refused (a full-screen program), or while the history or a question of ours
-is up; then the next showing within ten minutes tells it. An update that came in on its own, or 全部更新 pressed on the pages, shows
-none of this.
+is up; then the next showing within ten minutes tells it. 全部更新 pressed on the pages shows none of this.
+
+What came in on its own (2026-12-29, the owner's; before that it was not said here, and a button the person had seen was gone
+without a word): no window comes up and nothing shines. The next input window says it where the button was, for the same seven
+seconds and however late: 「Roon」已自动更新到 0.11.2, or how many plug-ins, or the program's version, or both. A window that goes within
+two seconds leaves it to the next one. It stands before an offer meanwhile, but not before an update that is under way or has
+failed, nor in a confirm step, under a plug-in's panel, or while the bar has something else to say. A plug-in that has gone or changed since is not named. That of plug-ins is kept
+in memory alone: a restart before the window was up forgets it, and the 插件 pages say it no longer either.
 
 ## The signature
 

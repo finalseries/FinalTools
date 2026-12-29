@@ -25,10 +25,12 @@ const LONG: f32 = 120.0;
 const HIGH: f32 = 1.5;
 const LOOK_AGAIN: Duration = Duration::from_millis(400);
 
-/// Until the next picture: at once while something moves, else now and then.
-pub(super) fn pace(at: f32, still: bool) -> Duration {
+/// Until the next picture: at once while something moves, else now and then. Without the window's `effect` only the sign beside
+/// the words does.
+pub(super) fn pace(at: f32, still: bool, effect: bool) -> Duration {
+    let moves = if effect { LASTS } else { footer::GOES_OUT };
     let goes = if still { footer::TELLS } else { footer::TELLS - footer::FADES };
-    if (at < LASTS && !still) || at >= goes {
+    if (at < moves && !still) || at >= goes {
         return Duration::ZERO;
     }
     // In time for the words to go.
@@ -102,13 +104,14 @@ mod tests {
 
     #[test]
     fn it_goes_by_once_and_then_the_words_are_looked_after() {
-        assert_eq!(pace(0.0, false), Duration::ZERO);
-        assert_eq!(pace(LASTS, false), LOOK_AGAIN);
-        assert_eq!(pace(0.0, true), LOOK_AGAIN, "nothing moves");
+        assert_eq!((pace(0.0, false, true), pace(0.0, false, false)), (Duration::ZERO, Duration::ZERO));
+        assert_eq!(pace(LASTS, false, true), LOOK_AGAIN);
+        assert_eq!((pace(footer::GOES_OUT, false, true), pace(footer::GOES_OUT, false, false)), (Duration::ZERO, LOOK_AGAIN), "the words alone are still sooner");
+        assert_eq!(pace(0.0, true, true), LOOK_AGAIN, "nothing moves");
         let goes = footer::TELLS - footer::FADES;
-        assert!(pace(goes - 0.1, false) <= Duration::from_millis(101), "in time for the words to go");
-        assert_eq!(pace(goes, false), Duration::ZERO);
-        assert!(pace(goes, true) > Duration::from_millis(200), "they go at once where nothing moves");
+        assert!(pace(goes - 0.1, false, false) <= Duration::from_millis(101), "in time for the words to go");
+        assert_eq!(pace(goes, false, false), Duration::ZERO);
+        assert!(pace(goes, true, true) > Duration::from_millis(200), "they go at once where nothing moves");
         assert_eq!((shine(LASTS, false), shine(LASTS, true), shine(-1.0, false)), (0.0, 0.0, 0.0));
     }
 

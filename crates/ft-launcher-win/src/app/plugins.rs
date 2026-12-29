@@ -8973,6 +8973,11 @@ pub(super) fn offered() -> Vec<(String, Version)> {
     .unwrap_or_default()
 }
 
+/// Whether plug-in `id` is here in this very `version`. While that cannot be read, nothing says it is not.
+pub(super) fn has(id: &str, version: &Version) -> bool {
+    LIVE.with(|l| l.try_borrow().map_or(true, |l| l.as_ref().is_some_and(|l| l.found.iter().any(|f| f.id == id && f.plugin.as_ref().is_ok_and(|p| p.version == *version)))))
+}
+
 /// 全部更新 for these alone.
 pub(super) fn update_these(these: &[(String, Version)]) {
     together::start(Some(these));
