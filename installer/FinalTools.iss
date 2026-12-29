@@ -75,7 +75,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern dark
 ; Higher than the 120,120 of this style: the first page has the languages, the plug-ins and what is said of them.
-WizardSizePercent=120,140
+WizardSizePercent=120,145
 DisableWelcomePage=no
 DisableReadyPage=yes
 #ifdef SideImages
